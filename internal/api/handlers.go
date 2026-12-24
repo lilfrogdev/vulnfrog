@@ -39,7 +39,6 @@ type authStatusResponse struct {
 	Initialized          bool      `json:"initialized"`
 	HTTPBootstrapEnabled bool      `json:"http_bootstrap_enabled"`
 	Authenticated        bool      `json:"authenticated"`
-	DemoMode             bool      `json:"demo_mode"`
 	BaseURL              string    `json:"base_url"`
 	Version              string    `json:"version"`
 	User                 *userView `json:"user,omitempty"`
@@ -171,7 +170,6 @@ func (s *Server) evaluateHealth(ctx context.Context, fresh bool) (bool, map[stri
 	response := map[string]any{
 		"version":             version.Version,
 		"mode":                "headless",
-		"demo_mode":           s.demoMode,
 		"fips_build":          version.IsFIPS(),
 		"fips_enabled":        version.FIPSEnabled(),
 		"fips_enforced":       version.FIPSEnforced(),
@@ -253,7 +251,6 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		NeedsSetup:           needsSetup,
 		Initialized:          !needsSetup,
 		HTTPBootstrapEnabled: s.allowHTTPBootstrap && !s.oidcDisablesPasswordLogin(),
-		DemoMode:             s.demoMode,
 		BaseURL:              s.configuredBaseURL(),
 		Version:              version.Version,
 		OIDCEnabled:          s.oidc != nil,

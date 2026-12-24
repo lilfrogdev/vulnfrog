@@ -14,7 +14,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
-	"github.com/lilfrogdev/vulnfrog/internal/demo"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/mcp"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -22,6 +21,255 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
+
+func testCollectorReports(at time.Time) map[string]models.CollectorReport {
+	names := []string{
+		"host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim",
+		"compliance", "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries",
+	}
+	reports := make(map[string]models.CollectorReport, len(names))
+	for _, name := range names {
+		reports[name] = models.CollectorReport{Status: models.CollectorStatusComplete, CollectedAt: at, Authoritative: true}
+	}
+	return reports
+}
+
+func seedServiceTestFleet(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAuth, _ logstore.LogStore) (string, error) {
+	const wid = models.DefaultWorkspaceID
+	_, rawKey, err := authenticator.CreateAPIKey(ctx, wid, "service-test-admin", []string{auth.ScopeRead, auth.ScopeWrite, auth.ScopeAdmin}, nil)
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UTC()
+	prevAt := now.Add(-6 * time.Hour)
+
+	metaA := models.HostMetadata{
+		Hostname: "prod-api-1", OS: "linux", Distro: "Ubuntu", DistroVersion: "24.04.1 LTS",
+		Kernel: "6.8.0-45-generic", Arch: "amd64", UptimeSeconds: 1382400,
+		IPs: []string{"203.0.113.41", "10.0.1.10"}, AgentVersion: "0.14.0",
+	}
+	port22A := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 912, Process: "sshd", User: "root", Public: true}
+	port443A := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, PID: 1205, Process: "nginx", User: "www-data", Public: true}
+	rule22A := models.FirewallRule{Action: "allow", Direction: "in", Protocol: "tcp", Port: "22", From: "0.0.0.0/0"}
+	rule443A := models.FirewallRule{Action: "allow", Direction: "in", Protocol: "tcp", Port: "443", From: "0.0.0.0/0"}
+	factsA := models.SnapshotFacts{
+		Host:  metaA,
+		Ports: []models.ListeningSocket{port22A, port443A},
+		Firewall: models.FirewallPosture{
+			Backend: "ufw", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow",
+			Rules: []models.FirewallRule{rule22A, rule443A},
+		},
+		SSH: models.SSHConfig{
+			Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes",
+			PubkeyAuthentication: "yes", PermitEmptyPasswords: "no", MaxAuthTries: 6,
+			X11Forwarding: "no", ConfigFiles: []string{"/etc/ssh/sshd_config"},
+		},
+		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{}},
+		Packages: []models.PackageInfo{
+			{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Arch: "amd64", Ecosystem: "Ubuntu", Manager: "dpkg"},
+			{Name: "openssl", Version: "3.0.13-0ubuntu3.1", Arch: "amd64", Ecosystem: "Ubuntu", Manager: "dpkg"},
+		},
+		TLSCerts: []models.TLSCertInfo{{
+			Source: "probe", Target: "api.acme-prod.dev:443", Subject: "CN=api.acme-prod.dev",
+			Issuer: "Let's Encrypt R3", NotBefore: now.Add(-85 * 24 * time.Hour), NotAfter: now.Add(5 * 24 * time.Hour),
+			DaysRemaining: 5, TLSVersion: "TLS 1.3",
+		}},
+		Processes: []models.ProcessInfo{
+			{PID: 912, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},
+			{PID: 1205, PPID: 1, User: "www-data", Comm: "nginx", Args: "nginx: master process"},
+		},
+		Services: []models.ServiceInfo{
+			{Unit: "ssh.service", ActiveState: "active", SubState: "running", Description: "OpenBSD Secure Shell server", PID: 912, Process: "sshd", User: "root"},
+			{Unit: "nginx.service", ActiveState: "active", SubState: "running", Description: "A high performance web server", PID: 1205, Process: "nginx", User: "www-data"},
+		},
+		Compliance: &models.CompliancePosture{
+			FIPSEnabled: false, CryptoPolicy: "DEFAULT", AuditdActive: false, MACFramework: "apparmor",
+			MACMode: "enforcing", PassMaxDays: 99999, PassMinLen: 8, TimeSyncActive: true,
+			AutoUpdatesEnabled: false, FapolicydMode: "absent",
+		},
+		FIM: []models.FIMEntry{{
+			Path: "/etc/ssh/sshd_config", SHA256: "a7c9c6f20a11bc5855b4704e409fa35defe2f38b503cfdea1b344b693b7bb0c0",
+			Size: 3142, Mode: "0600", UID: 0, GID: 0, ModTime: now.Add(-21 * 24 * time.Hour), Exists: true,
+		}},
+		RuntimeSensor: &models.RuntimeSensorStatus{
+			Enabled: true, Active: true, Mode: models.RuntimeModeCoreEBPF, KernelVersion: metaA.Kernel,
+			BTFAvailable: true, ProbesAttached: []string{"sched/sched_process_exec"}, EventsCaptured: 48210,
+			UpdatedAt: now.Add(-4 * time.Minute),
+		},
+		SnapshotMode:     models.SnapshotModeFull,
+		CollectorReports: testCollectorReports(now),
+	}
+	prevFactsA := factsA
+	prevFactsA.Ports = []models.ListeningSocket{port22A}
+	prevFactsA.Firewall.Rules = []models.FirewallRule{rule22A}
+	prevFactsA.CollectorReports = testCollectorReports(prevAt)
+
+	metaB := models.HostMetadata{
+		Hostname: "prod-db-2", OS: "linux", Distro: "Ubuntu", DistroVersion: "22.04.5 LTS",
+		Kernel: "6.8.0-45-generic", Arch: "amd64", UptimeSeconds: 2419200,
+		IPs: []string{"198.51.100.22", "10.0.1.24"}, AgentVersion: "0.14.0",
+	}
+	port22B := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 733, Process: "sshd", User: "root", Public: true}
+	port5432B := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 5432, PID: 1811, Process: "postgres", User: "postgres", Public: true}
+	rule22B := models.FirewallRule{Action: "allow", Direction: "in", Protocol: "tcp", Port: "22", From: "0.0.0.0/0"}
+	rule5432B := models.FirewallRule{Action: "allow", Direction: "in", Protocol: "tcp", Port: "5432", From: "0.0.0.0/0"}
+	factsB := models.SnapshotFacts{
+		Host:  metaB,
+		Ports: []models.ListeningSocket{port22B, port5432B},
+		Firewall: models.FirewallPosture{
+			Backend: "ufw", Active: true, DefaultInbound: "deny", DefaultOutbound: "allow",
+			Rules: []models.FirewallRule{rule22B, rule5432B},
+		},
+		SSH: models.SSHConfig{
+			Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no",
+			PubkeyAuthentication: "yes", PermitEmptyPasswords: "no", MaxAuthTries: 3,
+			X11Forwarding: "no", ConfigFiles: []string{"/etc/ssh/sshd_config"},
+		},
+		Docker: models.DockerPosture{Available: false, Containers: []models.DockerContainer{}},
+		Packages: []models.PackageInfo{
+			{Name: "postgresql-15", Version: "15.6-0ubuntu0.22.04.1", Arch: "amd64", Ecosystem: "Ubuntu", Manager: "dpkg"},
+			{Name: "openssl", Version: "3.0.13-0ubuntu3.1", Arch: "amd64", Ecosystem: "Ubuntu", Manager: "dpkg"},
+		},
+		TLSCerts: []models.TLSCertInfo{{
+			Source: "probe", Target: "prod-db-2:5432", Subject: "CN=prod-db-2",
+			Issuer: "CN=Vulnfrog Internal CA", NotBefore: now.Add(-275 * 24 * time.Hour), NotAfter: now.Add(90 * 24 * time.Hour),
+			DaysRemaining: 90, TLSVersion: "TLS 1.3",
+		}},
+		Processes: []models.ProcessInfo{
+			{PID: 733, PPID: 1, User: "root", Comm: "sshd", Args: "/usr/sbin/sshd -D"},
+			{PID: 1811, PPID: 1, User: "postgres", Comm: "postgres", Args: "/usr/lib/postgresql/15/bin/postgres"},
+		},
+		Services: []models.ServiceInfo{
+			{Unit: "ssh.service", ActiveState: "active", SubState: "running", Description: "OpenBSD Secure Shell server", PID: 733, Process: "sshd", User: "root"},
+			{Unit: "postgresql.service", ActiveState: "active", SubState: "running", Description: "PostgreSQL RDBMS", PID: 1811, Process: "postgres", User: "postgres"},
+		},
+		Compliance: &models.CompliancePosture{
+			FIPSEnabled: false, CryptoPolicy: "DEFAULT", AuditdActive: true, AuditRuleCount: 18,
+			MACFramework: "apparmor", MACMode: "enforcing", PassMaxDays: 90, PassMinLen: 14,
+			TimeSyncActive: false, AutoUpdatesEnabled: true, FapolicydMode: "absent",
+		},
+		FIM: []models.FIMEntry{{
+			Path: "/etc/passwd", SHA256: "0d6be69b264717f2dd33652e212b173104b4a647b7c11ae72e9885f11cd312fb",
+			Size: 2841, Mode: "0644", UID: 0, GID: 0, ModTime: now.Add(-58 * 24 * time.Hour), Exists: true,
+		}},
+		RuntimeSensor: &models.RuntimeSensorStatus{
+			Enabled: true, Active: true, Mode: models.RuntimeModeCoreEBPF, KernelVersion: metaB.Kernel,
+			BTFAvailable: true, ProbesAttached: []string{"sched/sched_process_exec"}, EventsCaptured: 31450,
+			UpdatedAt: now.Add(-3 * time.Minute),
+		},
+		SnapshotMode:     models.SnapshotModeFull,
+		CollectorReports: testCollectorReports(now),
+	}
+	prevFactsB := factsB
+	prevFactsB.Ports = []models.ListeningSocket{port22B, {Protocol: "tcp", BindAddress: "127.0.0.1", Port: 5432, PID: 1811, Process: "postgres", User: "postgres", Public: false}}
+	prevFactsB.Firewall.Rules = []models.FirewallRule{rule22B}
+	prevFactsB.CollectorReports = testCollectorReports(prevAt)
+
+	hostA := models.Host{
+		ID: "hst_test_prod_api_1", WorkspaceID: wid, Hostname: metaA.Hostname, OS: metaA.OS,
+		Distro: metaA.Distro, DistroVersion: metaA.DistroVersion, Kernel: metaA.Kernel, Arch: metaA.Arch,
+		UptimeSeconds: metaA.UptimeSeconds, IPs: metaA.IPs, AgentVersion: metaA.AgentVersion,
+		Tags: map[string]string{"env": "prod", "role": "api"}, Status: models.HostStatusOnline,
+		CreatedAt: now.Add(-45 * 24 * time.Hour), LastHeartbeatAt: now, LastSnapshotAt: &now,
+	}
+	hostB := models.Host{
+		ID: "hst_test_prod_db_2", WorkspaceID: wid, Hostname: metaB.Hostname, OS: metaB.OS,
+		Distro: metaB.Distro, DistroVersion: metaB.DistroVersion, Kernel: metaB.Kernel, Arch: metaB.Arch,
+		UptimeSeconds: metaB.UptimeSeconds, IPs: metaB.IPs, AgentVersion: metaB.AgentVersion,
+		Tags: map[string]string{"env": "prod", "role": "database"}, Status: models.HostStatusOnline,
+		CreatedAt: now.Add(-63 * 24 * time.Hour), LastHeartbeatAt: now, LastSnapshotAt: &now,
+	}
+
+	finding := func(id, fingerprint, ruleID, title string, category models.FindingCategory, severity models.Severity, port int, service string) models.Finding {
+		return models.Finding{
+			ID: id, WorkspaceID: wid, Fingerprint: fingerprint, RuleID: ruleID,
+			Category: category, Severity: severity, Status: models.FindingStatusOpen,
+			Title: title, Description: title, Remediation: "Apply the documented remediation.",
+			Port: port, Service: service,
+		}
+	}
+	findingsA := []models.Finding{
+		finding("fnd_test_cve_6387", "fp_test_cve_6387", "cve.critical", "OpenSSH regreSSHion remote code execution", models.CategoryCVE, models.SeverityCritical, 22, "sshd"),
+		finding("fnd_test_cve_5535", "fp_test_cve_5535", "cve.high", "OpenSSL SSL_select_next_proto buffer overread", models.CategoryCVE, models.SeverityHigh, 443, "nginx"),
+		finding("fnd_test_exp_ssh", "fp_test_exp_ssh", "exposure.ssh", "Public SSH exposed to the internet", models.CategoryExposure, models.SeverityHigh, 22, "sshd"),
+		finding("fnd_test_ssh_root", "fp_test_ssh_root", "ssh.root_login", "SSH root password login enabled", models.CategorySSH, models.SeverityHigh, 22, "sshd"),
+		finding("fnd_test_toxic_ssh", "fp_test_toxic_ssh", "toxic.ssh_root_public", "Public SSH with root password login", models.CategoryToxicCombo, models.SeverityCritical, 22, "sshd"),
+		finding("fnd_test_comp_auditd", "fp_test_comp_auditd", "compliance.auditd", "Audit daemon is not active", models.CategoryCompliance, models.SeverityHigh, 0, ""),
+		finding("fnd_test_fim_sshd", "fp_test_fim_sshd", "fim.sshd_config", "sshd_config checksum changed", models.CategoryFIM, models.SeverityMedium, 0, ""),
+		finding("fnd_test_runtime_exec", "fp_test_runtime_exec", "runtime.suspicious_exec", "Suspicious shell exec with network tooling", models.CategoryRuntime, models.SeverityHigh, 0, "bash"),
+		finding("fnd_test_logs_brute", "fp_test_logs_brute", "logs.ssh_bruteforce", "Repeated SSH authentication failures detected", models.CategoryLogs, models.SeverityHigh, 22, "sshd"),
+	}
+	findingsB := []models.Finding{
+		finding("fnd_test_cve_7348", "fp_test_cve_7348", "cve.high", "PostgreSQL pg_dump TOCTOU race condition", models.CategoryCVE, models.SeverityHigh, 5432, "postgres"),
+		finding("fnd_test_exp_pg", "fp_test_exp_pg", "exposure.database", "PostgreSQL exposed publicly on port 5432", models.CategoryExposure, models.SeverityHigh, 5432, "postgres"),
+		finding("fnd_test_ssh_b", "fp_test_ssh_b", "ssh.hardening", "SSH hardening drift on database host", models.CategorySSH, models.SeverityMedium, 22, "sshd"),
+		finding("fnd_test_comp_timesync", "fp_test_comp_timesync", "compliance.timesync", "Time synchronization is inactive", models.CategoryCompliance, models.SeverityMedium, 0, ""),
+		finding("fnd_test_fim_passwd", "fp_test_fim_passwd", "fim.passwd", "Passwd file modified", models.CategoryFIM, models.SeverityMedium, 0, ""),
+		finding("fnd_test_runtime_shell", "fp_test_runtime_shell", "runtime.reverse_shell", "Reverse shell behavior detected", models.CategoryRuntime, models.SeverityCritical, 0, "bash"),
+	}
+
+	seeds := []struct {
+		host      models.Host
+		prevAt    time.Time
+		prevFacts models.SnapshotFacts
+		facts     models.SnapshotFacts
+		findings  []models.Finding
+	}{
+		{host: hostA, prevAt: prevAt, prevFacts: prevFactsA, facts: factsA, findings: findingsA},
+		{host: hostB, prevAt: prevAt, prevFacts: prevFactsB, facts: factsB, findings: findingsB},
+	}
+	for _, seed := range seeds {
+		seed.host.LatestSnapshotID = seed.host.ID + "_snap_curr"
+		if err := st.UpsertHost(ctx, seed.host); err != nil {
+			return "", err
+		}
+		if err := st.CreateSnapshot(ctx, models.Snapshot{
+			ID: seed.host.ID + "_snap_prev", WorkspaceID: wid, HostID: seed.host.ID,
+			CollectedAt: seed.prevAt, CreatedAt: seed.prevAt, Facts: seed.prevFacts,
+		}); err != nil {
+			return "", err
+		}
+		if err := st.CreateSnapshot(ctx, models.Snapshot{
+			ID: seed.host.ID + "_snap_curr", WorkspaceID: wid, HostID: seed.host.ID,
+			CollectedAt: now, CreatedAt: now, Facts: seed.facts,
+		}); err != nil {
+			return "", err
+		}
+		for i := range seed.findings {
+			seed.findings[i].HostID = seed.host.ID
+			seed.findings[i].Hostname = seed.host.Hostname
+			seed.findings[i].SnapshotID = seed.host.LatestSnapshotID
+		}
+		if _, err := st.ReplaceHostFindings(ctx, wid, seed.host.ID, seed.findings, now); err != nil {
+			return "", err
+		}
+		seed.host.PostureScore = analyzer.ComputePostureScore(seed.findings)
+		seed.host.FindingCounts = analyzer.CountOpenFindings(seed.findings)
+		if err := st.UpsertHost(ctx, seed.host); err != nil {
+			return "", err
+		}
+	}
+	drift := []models.DriftEvent{
+		{
+			ID: "drift_test_api_port_443", WorkspaceID: wid, HostID: hostA.ID, Hostname: hostA.Hostname,
+			PrevSnapshotID: hostA.ID + "_snap_prev", CurrSnapshotID: hostA.ID + "_snap_curr",
+			Kind: "port_opened", Severity: models.SeverityHigh, Title: "Public port 443 opened",
+			Detail:    "nginx began listening on 0.0.0.0:443 and the firewall allows inbound access.",
+			CreatedAt: now.Add(-4 * time.Minute),
+		},
+		{
+			ID: "drift_test_db_port_5432", WorkspaceID: wid, HostID: hostB.ID, Hostname: hostB.Hostname,
+			PrevSnapshotID: hostB.ID + "_snap_prev", CurrSnapshotID: hostB.ID + "_snap_curr",
+			Kind: "port_exposed", Severity: models.SeverityHigh, Title: "PostgreSQL exposed publicly",
+			Detail:    "postgres moved from loopback to 0.0.0.0 and the firewall allows inbound access.",
+			CreatedAt: now.Add(-3 * time.Minute),
+		},
+	}
+	if err := st.CreateDriftEvents(ctx, drift); err != nil {
+		return "", err
+	}
+	return rawKey, nil
+}
 
 func BenchmarkFleetServiceGetOverview(b *testing.B) {
 	ctx := context.Background()
@@ -31,10 +279,10 @@ func BenchmarkFleetServiceGetOverview(b *testing.B) {
 	}
 	b.Cleanup(func() { _ = st.Close() })
 	authenticator := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
-	if _, err := demo.Seed(ctx, st, authenticator); err != nil {
+	if _, err := seedServiceTestFleet(ctx, st, authenticator, nil); err != nil {
 		b.Fatal(err)
 	}
-	fleet := service.New(service.Options{Store: st, DemoMode: true}).Fleet
+	fleet := service.New(service.Options{Store: st, DisableOSVNetwork: true}).Fleet
 	principal := &auth.Principal{WorkspaceID: models.DefaultWorkspaceID, Permissions: []string{models.PermHostsRead, models.PermFindingsRead, models.PermComplianceRead, models.PermRuntimeRead, models.PermFIMRead}}
 	b.ReportAllocs()
 	for b.Loop() {
@@ -102,7 +350,7 @@ func getRESTJSON(t *testing.T, handler http.Handler, token, path string) []byte 
 	return rec.Body.Bytes()
 }
 
-func TestRESTAndMCPParityDemoOverviewSurfaceHostDetailAndRBAC(t *testing.T) {
+func TestRESTAndMCPParityOverviewSurfaceHostDetailAndRBAC(t *testing.T) {
 	ctx := context.Background()
 	st, err := sqlite.Open(":memory:")
 	if err != nil {
@@ -117,13 +365,15 @@ func TestRESTAndMCPParityDemoOverviewSurfaceHostDetailAndRBAC(t *testing.T) {
 	t.Cleanup(func() { _ = ls.Close() })
 
 	authenticator := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
-	seedRes, err := demo.Seed(ctx, st, authenticator, ls)
+	rawKey, err := seedServiceTestFleet(ctx, st, authenticator, ls)
 	if err != nil {
-		t.Fatalf("demo seed: %v", err)
+		t.Fatalf("seed test fleet: %v", err)
 	}
 	triage := analyzer.NewTriageEngine(analyzer.TriageOptions{
-		DemoFixtures: analyzer.DefaultDemoAdvisories(),
-		OfflineOnly:  true,
+		StaticAdvisories: map[string]models.TriageAdvisory{
+			"CVE-2024-6387": {ID: "CVE-2024-6387", Severity: models.SeverityCritical, Source: "static"},
+		},
+		OfflineOnly: true,
 	})
 
 	var apiSrv *api.Server
@@ -133,7 +383,6 @@ func TestRESTAndMCPParityDemoOverviewSurfaceHostDetailAndRBAC(t *testing.T) {
 		Auth:              authenticator,
 		Triage:            triage,
 		BaseURL:           "http://127.0.0.1:8080",
-		DemoMode:          true,
 		DisableOSVNetwork: true,
 		AdvisoryHealth: func() service.AdvisoryHealth {
 			return apiSrv.AdvisoryHealth()
@@ -146,29 +395,25 @@ func TestRESTAndMCPParityDemoOverviewSurfaceHostDetailAndRBAC(t *testing.T) {
 		Analyzer:          analyzer.New(nil),
 		Triage:            triage,
 		BaseURL:           "http://127.0.0.1:8080",
-		DemoMode:          true,
 		DisableOSVNetwork: true,
 		MCPHandler:        mcpSrv,
 		DisableRateLimit:  true,
 	})
 	handler := apiSrv.Handler()
 
-	// Overview parity including demo_mode and evidence_confidence.
+	// Overview parity including evidence_confidence.
 	var restOverview, mcpOverview models.FleetOverview
-	if err := json.Unmarshal(getRESTJSON(t, handler, seedRes.DemoAPIKey, "/api/v1/overview"), &restOverview); err != nil {
+	if err := json.Unmarshal(getRESTJSON(t, handler, rawKey, "/api/v1/overview"), &restOverview); err != nil {
 		t.Fatalf("decode rest overview: %v", err)
 	}
-	if err := json.Unmarshal(callMCPToolJSON(t, handler, seedRes.DemoAPIKey, "get_fleet_overview", nil), &mcpOverview); err != nil {
+	if err := json.Unmarshal(callMCPToolJSON(t, handler, rawKey, "get_fleet_overview", nil), &mcpOverview); err != nil {
 		t.Fatalf("decode mcp overview: %v", err)
-	}
-	if !restOverview.DemoMode || !mcpOverview.DemoMode {
-		t.Fatalf("demo_mode parity failed: rest=%t mcp=%t", restOverview.DemoMode, mcpOverview.DemoMode)
 	}
 	if restOverview.EvidenceConfidence == nil || mcpOverview.EvidenceConfidence == nil {
 		t.Fatalf("evidence_confidence missing: rest=%v mcp=%v", restOverview.EvidenceConfidence, mcpOverview.EvidenceConfidence)
 	}
 	if restOverview.EvidenceConfidence.Level != models.EvidenceLevelHigh {
-		t.Fatalf("demo evidence confidence level = %q, want high (%+v)", restOverview.EvidenceConfidence.Level, restOverview.EvidenceConfidence)
+		t.Fatalf("evidence confidence level = %q, want high (%+v)", restOverview.EvidenceConfidence.Level, restOverview.EvidenceConfidence)
 	}
 	if !reflect.DeepEqual(restOverview, mcpOverview) {
 		t.Fatalf("REST vs MCP overview mismatch:\nREST=%+v\nMCP=%+v", restOverview, mcpOverview)
@@ -178,10 +423,10 @@ func TestRESTAndMCPParityDemoOverviewSurfaceHostDetailAndRBAC(t *testing.T) {
 	var restSurf, mcpSurf struct {
 		Entries []models.AttackSurfaceEntry `json:"entries"`
 	}
-	if err := json.Unmarshal(getRESTJSON(t, handler, seedRes.DemoAPIKey, "/api/v1/attack-surface"), &restSurf); err != nil {
+	if err := json.Unmarshal(getRESTJSON(t, handler, rawKey, "/api/v1/attack-surface"), &restSurf); err != nil {
 		t.Fatalf("decode rest surface: %v", err)
 	}
-	if err := json.Unmarshal(callMCPToolJSON(t, handler, seedRes.DemoAPIKey, "get_attack_surface", nil), &mcpSurf); err != nil {
+	if err := json.Unmarshal(callMCPToolJSON(t, handler, rawKey, "get_attack_surface", nil), &mcpSurf); err != nil {
 		t.Fatalf("decode mcp surface: %v", err)
 	}
 	if len(restSurf.Entries) == 0 || !reflect.DeepEqual(restSurf.Entries, mcpSurf.Entries) {
@@ -191,21 +436,65 @@ func TestRESTAndMCPParityDemoOverviewSurfaceHostDetailAndRBAC(t *testing.T) {
 	// Host detail & drift parity.
 	hostID := restOverview.Hosts[0].ID
 	var restDetail, mcpDetail api.HostDetailResponse
-	if err := json.Unmarshal(getRESTJSON(t, handler, seedRes.DemoAPIKey, "/api/v1/hosts/"+hostID), &restDetail); err != nil {
+	if err := json.Unmarshal(getRESTJSON(t, handler, rawKey, "/api/v1/hosts/"+hostID), &restDetail); err != nil {
 		t.Fatalf("decode rest host detail: %v", err)
 	}
-	if err := json.Unmarshal(callMCPToolJSON(t, handler, seedRes.DemoAPIKey, "get_host_detail", map[string]any{"host_id": hostID}), &mcpDetail); err != nil {
+	if err := json.Unmarshal(callMCPToolJSON(t, handler, rawKey, "get_host_detail", map[string]any{"host_id": hostID}), &mcpDetail); err != nil {
 		t.Fatalf("decode mcp host detail: %v", err)
 	}
 	if !reflect.DeepEqual(restDetail, mcpDetail) {
 		t.Fatalf("REST vs MCP host detail mismatch for %s", hostID)
 	}
 
-	// Findings parity with narrow RBAC (hosts:read + findings:read, without compliance/fim/runtime).
+	// Findings parity with narrow RBAC (hosts:read + findings:read, without compliance/fim/runtime/logs).
+	var adminFindings struct {
+		Findings []models.Finding `json:"findings"`
+	}
+	if err := json.Unmarshal(getRESTJSON(t, handler, rawKey, "/api/v1/findings?limit=100"), &adminFindings); err != nil {
+		t.Fatalf("decode admin findings: %v", err)
+	}
+	hiddenCategories := map[models.FindingCategory]bool{
+		models.CategoryCompliance: false,
+		models.CategoryFIM:        false,
+		models.CategoryRuntime:    false,
+		models.CategoryLogs:       false,
+	}
+	wantRestricted := 0
+	for _, f := range adminFindings.Findings {
+		if _, hidden := hiddenCategories[f.Category]; hidden {
+			hiddenCategories[f.Category] = true
+		} else {
+			wantRestricted++
+		}
+	}
+	for cat, seen := range hiddenCategories {
+		if !seen {
+			t.Fatalf("unrestricted baseline missing category %q", cat)
+		}
+	}
+
 	_, restrictedKey, err := authenticator.CreateAPIKey(ctx, models.DefaultWorkspaceID, "narrow-findings", []string{models.PermHostsRead, models.PermFindingsRead}, nil)
 	if err != nil {
 		t.Fatalf("create scoped key: %v", err)
 	}
+	var restAllRestricted, mcpAllRestricted struct {
+		Findings []models.Finding `json:"findings"`
+	}
+	if err := json.Unmarshal(getRESTJSON(t, handler, restrictedKey, "/api/v1/findings?limit=100"), &restAllRestricted); err != nil {
+		t.Fatalf("decode full restricted rest findings: %v", err)
+	}
+	if err := json.Unmarshal(callMCPToolJSON(t, handler, restrictedKey, "list_findings", map[string]any{"limit": 100}), &mcpAllRestricted); err != nil {
+		t.Fatalf("decode full restricted mcp findings: %v", err)
+	}
+	if len(restAllRestricted.Findings) != wantRestricted || !reflect.DeepEqual(restAllRestricted.Findings, mcpAllRestricted.Findings) {
+		t.Fatalf("full restricted findings mismatch: rest=%d mcp=%d want=%d", len(restAllRestricted.Findings), len(mcpAllRestricted.Findings), wantRestricted)
+	}
+	for _, f := range restAllRestricted.Findings {
+		if _, hidden := hiddenCategories[f.Category]; hidden {
+			t.Fatalf("restricted findings leaked category %q", f.Category)
+		}
+	}
+
 	var restFindings, mcpFindings struct {
 		Findings []models.Finding `json:"findings"`
 	}
@@ -219,8 +508,8 @@ func TestRESTAndMCPParityDemoOverviewSurfaceHostDetailAndRBAC(t *testing.T) {
 		t.Fatalf("REST vs MCP restricted findings mismatch: rest=%d mcp=%d", len(restFindings.Findings), len(mcpFindings.Findings))
 	}
 	for _, f := range restFindings.Findings {
-		if f.Category == models.CategoryCompliance || f.Category == models.CategoryFIM || f.Category == models.CategoryRuntime || f.Category == models.CategoryLogs {
-			t.Fatalf("restricted findings leaked category %q", f.Category)
+		if _, hidden := hiddenCategories[f.Category]; hidden {
+			t.Fatalf("restricted paginated findings leaked category %q", f.Category)
 		}
 	}
 

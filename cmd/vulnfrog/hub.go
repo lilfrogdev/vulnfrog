@@ -27,7 +27,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
-	"github.com/lilfrogdev/vulnfrog/internal/demo"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/mcp"
@@ -100,7 +99,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	metricsListen := fs.String("metrics-listen", "", "loopback address for Prometheus /metrics listener (e.g. 127.0.0.1:9091; disabled by default)")
 	baseURL := fs.String("base-url", "", "public base URL")
 	dbPath := fs.String("db", "", "path to SQLite database")
-	demoMode := fs.Bool("demo", false, "enable demo mode with seeded data")
 	allowHTTPBootstrap := fs.Bool("allow-http-bootstrap", false, "allow HTTP POST /api/v1/auth/setup admin bootstrap (closed by default)")
 	adminEmail := fs.String("admin-email", "", "bootstrap admin email")
 	adminPassword := fs.String("admin-password", "", "bootstrap admin password")
@@ -158,9 +156,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	if set["db"] {
 		cfg.DBPath = *dbPath
 	}
-	if set["demo"] {
-		cfg.Demo = *demoMode
-	}
 	if set["allow-http-bootstrap"] {
 		cfg.AllowHTTPBootstrap = *allowHTTPBootstrap
 	}
@@ -202,7 +197,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	listenExplicit := set["listen"] || strings.TrimSpace(os.Getenv("VULNFROG_LISTEN_ADDR")) != ""
-	applyDemoDefaults(&cfg, listenExplicit)
 	applyTLSDefaults(&cfg, listenExplicit)
 	if err := validateServeStartup(&cfg, stderr); err != nil {
 		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
@@ -323,14 +317,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	persistDeclarativeAudit(ctx, st, ls, report.Actions)
 
 	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
-	if cfg.Demo {
-		res, err := demo.Seed(ctx, st, authenticator, ls)
-		if err != nil {
-			log.Printf("seed demo data: %v", err)
-			return 1
-		}
-		logDemoBanner(cfg.EffectiveBaseURL(), cfg.DBPath, res.AdminEmail, res.AdminPass, res.DemoAPIKey, res.Seeded)
-	} else if err := bootstrapConfiguredAdmin(ctx, st, authenticator, cfg.AdminEmail, cfg.AdminPassword); err != nil {
+	if err := bootstrapConfiguredAdmin(ctx, st, authenticator, cfg.AdminEmail, cfg.AdminPassword); err != nil {
 		log.Printf("%v", err)
 		return 1
 	}
@@ -351,13 +338,11 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		bundleVerified = verifiedBundle.Verified
 	}
 	if bundle != nil {
-		if !cfg.Demo {
-			osvClient = analyzer.NewOSVClientWithTLS("", nil, outboundTLSMin)
-			osvClient.SetOfflineBundle(bundle, cfg.AirgapMode || !cfg.EnableOSV)
-			osvQuerier = osvClient
-			advisoryFetcher = osvClient
-		}
-	} else if !cfg.Demo && cfg.EnableOSV && !cfg.AirgapMode {
+		osvClient = analyzer.NewOSVClientWithTLS("", nil, outboundTLSMin)
+		osvClient.SetOfflineBundle(bundle, cfg.AirgapMode || !cfg.EnableOSV)
+		osvQuerier = osvClient
+		advisoryFetcher = osvClient
+	} else if cfg.EnableOSV && !cfg.AirgapMode {
 		osvClient = analyzer.NewOSVClientWithTLS("", nil, outboundTLSMin)
 		osvQuerier = osvClient
 		advisoryFetcher = osvClient
@@ -366,10 +351,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	alertRouter := alerts.NewRouterWithTLS(st, nil, outboundTLSMin)
 
 	triageOpts := analyzer.TriageOptions{OSV: advisoryFetcher, OfflineBundle: bundle, OfflineOnly: cfg.AirgapMode, TLSMinVersion: outboundTLSMin}
-	if cfg.Demo {
-		triageOpts.DemoFixtures = analyzer.DefaultDemoAdvisories()
-		triageOpts.OfflineOnly = true
-	}
 	triageEngine := analyzer.NewTriageEngine(triageOpts)
 	effectiveURL := cfg.EffectiveBaseURL()
 	wakeupDispatcher := wakeups.NewDispatcherWithTLS(st, authenticator, nil, outboundTLSMin)
@@ -381,7 +362,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	svcs := service.New(service.Options{
 		Store:             st,
 		LogStore:          ls,
-		DemoMode:          cfg.Demo,
 		AirgapMode:        cfg.AirgapMode,
 		DisableOSVNetwork: cfg.AirgapMode || !cfg.EnableOSV,
 		IsKEV:             triageEngine.IsKEV,
@@ -422,7 +402,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		PublicURL:               cfg.PublicURL,
 		TrustedProxies:          append([]string(nil), cfg.RateLimit.TrustedProxies...),
 		AgentDownloadURL:        cfg.AgentDownloadURL,
-		DemoMode:                cfg.Demo,
 		AirgapMode:              cfg.AirgapMode,
 		DisableOSVNetwork:       cfg.AirgapMode || !cfg.EnableOSV,
 		OfflineBundlePath:       cfg.OfflineBundlePath,
@@ -459,16 +438,14 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	go func() { defer close(outboxDone); apiSrv.RunDeliveryOutboxLoop(outboxCtx) }()
 	defer stopOutbox()
 
-	if !cfg.Demo {
-		go runOfflineDetector(ctx, st, alertRouter, effectiveURL)
-		go runAuthArtifactPruner(ctx, st)
-		go runSignalPruner(ctx, st)
-		if cfg.LogStore.RetentionDays > 0 {
-			go runRetentionPruner(ctx, st, ls, cfg.LogStore.RetentionDays)
-		}
-		if cfg.AdvisoryRefreshInterval > 0 && ((!cfg.AirgapMode && cfg.EnableOSV) || cfg.OfflineBundlePath != "") {
-			go apiSrv.RunAdvisoryReevalLoop(ctx)
-		}
+	go runOfflineDetector(ctx, st, alertRouter, effectiveURL)
+	go runAuthArtifactPruner(ctx, st)
+	go runSignalPruner(ctx, st)
+	if cfg.LogStore.RetentionDays > 0 {
+		go runRetentionPruner(ctx, st, ls, cfg.LogStore.RetentionDays)
+	}
+	if cfg.AdvisoryRefreshInterval > 0 && ((!cfg.AirgapMode && cfg.EnableOSV) || cfg.OfflineBundlePath != "") {
+		go apiSrv.RunAdvisoryReevalLoop(ctx)
 	}
 
 	log.Printf("vulnfrog server %s listening on %s (base URL %s, tls %s, log store %s)", version.Version, cfg.ListenAddr, redactServerURL(effectiveURL), cfg.TLS.Mode, ls.Driver())
@@ -610,19 +587,8 @@ func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
 		strings.HasPrefix(strings.ToLower(effectiveURL), "http://") {
 		fmt.Fprintf(stderr, "warning: tls.mode %q is active but base_url %q still uses http://; set it to your https:// URL so clients do not downgrade\n", mode, redactServerURL(effectiveURL))
 	}
-	if cfg.Demo {
-		if cfg.SessionSecret != "" {
-			if err := secret.ValidateHMACSecret("session_secret", strings.TrimSpace(cfg.SessionSecret)); err != nil {
-				return err
-			}
-		}
-		if !isLoopbackListenAddr(cfg.ListenAddr) {
-			fmt.Fprintf(stderr, "WARNING: --demo is bound to non-loopback address %q; demo mode is for local evaluation only and must not be exposed on a network\n", cfg.ListenAddr)
-		}
-		return nil
-	}
 	if strings.TrimSpace(cfg.SessionSecret) == "" {
-		return errors.New("non-demo `vulnfrog serve` requires a persistent session_secret; without it every restart randomizes sessions and breaks logins/OAuth. Set one with:\n  export VULNFROG_SESSION_SECRET=$(openssl rand -hex 32)\n  # or set server.session_secret in your config file")
+		return errors.New("`vulnfrog serve` requires a persistent session_secret; without it every restart randomizes sessions and breaks logins/OAuth. Set one with:\n  export VULNFROG_SESSION_SECRET=$(openssl rand -hex 32)\n  # or set server.session_secret in your config file")
 	}
 	if err := secret.ValidateHMACSecret("session_secret", cfg.SessionSecret); err != nil {
 		return err
@@ -650,25 +616,6 @@ func logWakeupBaseURLWarning(baseURL string, err error) {
 
 func validateWakeupCanonicalBaseURL(baseURL string) error {
 	return wakeups.NewDispatcher(nil, nil, nil).SetCanonicalBaseURL(baseURL)
-}
-
-// applyDemoDefaults keeps --demo local-only unless the operator overrides the listen address.
-func applyDemoDefaults(cfg *config.HubConfig, listenExplicit bool) {
-	if !cfg.Demo {
-		return
-	}
-	mode := strings.ToLower(strings.TrimSpace(cfg.TLS.Mode))
-	if mode != "" && mode != "off" {
-		return
-	}
-	defaults := config.DefaultHubConfig()
-	if listenExplicit || strings.TrimSpace(cfg.ListenAddr) != defaults.ListenAddr {
-		return
-	}
-	cfg.ListenAddr = "127.0.0.1:8080"
-	if strings.TrimSpace(cfg.BaseURL) == defaults.BaseURL {
-		cfg.BaseURL = "http://127.0.0.1:8080"
-	}
 }
 
 func bootstrapConfiguredAdmin(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAuth, email, password string) error {
@@ -720,29 +667,6 @@ func shellSingleQuote(value string) string {
 		return r
 	}, value)
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
-}
-
-func logDemoBanner(baseURL, dbPath, adminEmail, adminPass, demoAPIKey string, seeded bool) {
-	serverURL := strings.TrimRight(baseURL, "/")
-	log.Printf("demo mode enabled (headless)")
-	log.Printf("  server:   %s", serverURL)
-	log.Printf("  mcp:      %s/mcp", serverURL)
-	if adminPass != "" {
-		if adminEmail != "" {
-			log.Printf("  admin:    %s", adminEmail)
-		}
-		log.Printf("  password: %s", adminPass)
-	}
-	if seeded && demoAPIKey != "" {
-		log.Printf("  api key:  %s", demoAPIKey)
-		log.Printf("  env:      export VULNFROG_URL=%s VULNFROG_API_KEY=%s", shellSingleQuote(serverURL), shellSingleQuote(demoAPIKey))
-		log.Printf("  try:      vulnfrog status")
-		log.Printf("            vulnfrog triage CVE-2024-6387")
-		log.Printf("            vulnfrog topology")
-	}
-	if !seeded {
-		log.Printf("  note:     using existing demo database (re-run with a fresh --db or run: vulnfrog server key create --db %s --name demo)", shellSingleQuote(dbPath))
-	}
 }
 
 func hubRateLimitConfig(cfg config.RateLimitConfig) *api.RateLimitConfig {

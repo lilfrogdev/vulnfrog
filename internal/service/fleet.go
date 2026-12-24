@@ -51,7 +51,7 @@ func (s *FleetService) evidenceInput(ctx context.Context, workspaceID string, ho
 		switch {
 		case s.opts.AirgapMode:
 			in.Advisory.Status = models.AdvisoryStatusAirgap
-		case s.opts.DemoMode || s.opts.DisableOSVNetwork:
+		case s.opts.DisableOSVNetwork:
 			in.Advisory.Status = models.AdvisoryStatusDisabled
 		}
 	}
@@ -148,7 +148,6 @@ func (s *FleetService) GetOverviewWithOptions(ctx context.Context, workspaceID s
 		return models.FleetOverview{}, err
 	}
 	o := summarizeHosts(hosts, opts.Tags)
-	o.DemoMode = s.opts.DemoMode
 	var ids []string
 	if len(opts.Tags) > 0 {
 		ids = hostIDs(o.Hosts)

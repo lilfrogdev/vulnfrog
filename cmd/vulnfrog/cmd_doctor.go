@@ -85,7 +85,6 @@ type doctorServerInfo struct {
 	FIPSEnabled       *bool                `json:"fips_enabled,omitempty"`
 	FIPSEnforced      *bool                `json:"fips_enforced,omitempty"`
 	FIPSModuleVersion string               `json:"fips_module_version,omitempty"`
-	DemoMode          bool                 `json:"demo_mode"`
 	AirgapMode        bool                 `json:"airgap_mode"`
 	OIDCEnabled       bool                 `json:"oidc_enabled,omitempty"`
 	OIDCDisplayName   string               `json:"oidc_display_name,omitempty"`
@@ -388,7 +387,6 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	info.FIPSEnabled = health.FIPSEnabled
 	info.FIPSEnforced = health.FIPSEnforced
 	info.FIPSModuleVersion = health.FIPSModuleVersion
-	info.DemoMode = health.DemoMode
 	info.AirgapMode = health.AirgapMode
 	info.OIDCEnabled = health.OIDCEnabled
 	info.OIDCDisplayName = health.OIDCDisplayName
@@ -466,9 +464,6 @@ func (a *cliApp) doctorHealthCheck(cfg CLIConfig, r *doctorReport) (bool, Health
 	}
 	if health.FIPSModuleVersion != "" {
 		details = append(details, fmt.Sprintf("fips_module_version: %s", health.FIPSModuleVersion))
-	}
-	if health.DemoMode {
-		details = append(details, "demo_mode: true")
 	}
 	if health.AirgapMode {
 		details = append(details, "airgap_mode: true")
@@ -905,7 +900,6 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 		if report.Server.FIPSModuleVersion != "" {
 			fmt.Fprintf(w, "- fips_module_version: %s\n", report.Server.FIPSModuleVersion)
 		}
-		fmt.Fprintf(w, "- demo_mode: %t\n", report.Server.DemoMode)
 		fmt.Fprintf(w, "- airgap_mode: %t\n", report.Server.AirgapMode)
 		if report.Server.OIDCEnabled {
 			fmt.Fprintf(w, "- sso: enabled (%s)\n", valueOrDash(report.Server.OIDCDisplayName))

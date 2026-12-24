@@ -63,7 +63,6 @@ type Options struct {
 	PublicURL               string
 	TrustedProxies          []string
 	AgentDownloadURL        string
-	DemoMode                bool
 	AirgapMode              bool
 	DisableOSVNetwork       bool
 	MCPHandler              http.Handler
@@ -125,7 +124,6 @@ type Server struct {
 	configuredURL        string
 	trustedProxies       []netip.Prefix
 	agentDownloadURL     string
-	demoMode             bool
 	airgapMode           bool
 	disableOSVNetwork    bool
 	mcpHandler           http.Handler
@@ -221,16 +219,7 @@ func NewServer(opts Options) *Server {
 	triage := opts.Triage
 	if triage == nil {
 		if opts.AirgapMode {
-			triageOpts := analyzer.TriageOptions{OfflineOnly: true}
-			if opts.DemoMode {
-				triageOpts.DemoFixtures = analyzer.DefaultDemoAdvisories()
-			}
-			triage = analyzer.NewTriageEngine(triageOpts)
-		} else if opts.DemoMode {
-			triage = analyzer.NewTriageEngine(analyzer.TriageOptions{
-				DemoFixtures: analyzer.DefaultDemoAdvisories(),
-				OfflineOnly:  true,
-			})
+			triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OfflineOnly: true})
 		} else {
 			triage = analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: analyzer.NewOSVClient("", nil)})
 		}
@@ -292,7 +281,6 @@ func NewServer(opts Options) *Server {
 		logStore:             opts.LogStore,
 		configuredURL:        configuredURL,
 		agentDownloadURL:     opts.AgentDownloadURL,
-		demoMode:             opts.DemoMode,
 		airgapMode:           opts.AirgapMode,
 		disableOSVNetwork:    opts.DisableOSVNetwork,
 		mcpHandler:           opts.MCPHandler,
@@ -382,7 +370,7 @@ func NewServer(opts Options) *Server {
 		s.services = opts.Services
 	} else {
 		s.services = service.New(service.Options{
-			Store: s.store, LogStore: s.logStore, DemoMode: s.demoMode, AirgapMode: s.airgapMode,
+			Store: s.store, LogStore: s.logStore, AirgapMode: s.airgapMode,
 			DisableOSVNetwork: s.disableOSVNetwork, IsKEV: s.isKEV, AdvisoryHealth: s.AdvisoryHealth,
 			StaleSnapshotThreshold: s.staleSnapshotThreshold, OutboxLeaseDuration: s.outboxLeaseDuration,
 			OutboxRetryBackoff: s.outboxRetryBackoff, WakeOutbox: s.wakeDeliveryOutboxWorkers,
@@ -558,7 +546,7 @@ func (s *Server) advisoryHealthWithBundle(bs bundleHealthState) service.Advisory
 		a.LastError = msg
 	case s.airgapMode && ((s.offlineBundlePath == "" && !bs.loaded) || !degraded):
 		a.Status = models.AdvisoryStatusAirgap
-	case !s.airgapMode && (s.demoMode || (s.disableOSVNetwork && s.offlineBundlePath == "")):
+	case !s.airgapMode && s.disableOSVNetwork && s.offlineBundlePath == "":
 		a.Status = models.AdvisoryStatusDisabled
 	case degraded:
 		a.Status = models.AdvisoryStatusDegraded
@@ -688,7 +676,7 @@ func withOSVAttemptTracker(ctx context.Context) (context.Context, *osvAttemptSta
 }
 
 func (s *Server) osvOutcomeRecorded(policy *models.Policy, attempt *osvAttemptState, hasPackages bool) bool {
-	if !s.osvTracked || policy == nil || !policy.EnableOSV || s.demoMode {
+	if !s.osvTracked || policy == nil || !policy.EnableOSV {
 		return false
 	}
 	if s.airgapMode && !s.hasVerifiedOfflineBundle() {

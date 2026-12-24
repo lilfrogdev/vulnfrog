@@ -16,17 +16,17 @@ type AdvisoryHealth struct {
 	LastError     string
 }
 type Options struct {
-	Store                                   store.Store
-	LogStore                                logstore.LogStore
-	DemoMode, AirgapMode, DisableOSVNetwork bool
-	IsKEV                                   func(string) bool
-	AnalysisPending                         func(string, []string) int
-	AdvisoryHealth                          func() AdvisoryHealth
-	StaleSnapshotThreshold                  time.Duration
-	OutboxLeaseDuration                     time.Duration
-	OutboxRetryBackoff                      time.Duration
-	Now                                     func() time.Time
-	WakeOutbox                              func()
+	Store                         store.Store
+	LogStore                      logstore.LogStore
+	AirgapMode, DisableOSVNetwork bool
+	IsKEV                         func(string) bool
+	AnalysisPending               func(string, []string) int
+	AdvisoryHealth                func() AdvisoryHealth
+	StaleSnapshotThreshold        time.Duration
+	OutboxLeaseDuration           time.Duration
+	OutboxRetryBackoff            time.Duration
+	Now                           func() time.Time
+	WakeOutbox                    func()
 }
 type Services struct {
 	Fleet   *FleetService

@@ -101,12 +101,14 @@ BOOT_URL="http://127.0.0.1:${BOOT_PORT}"
 DECL_URL="http://127.0.0.1:${DECL_PORT}"
 MOCK_BASE="http://127.0.0.1:${MOCK_PORT}"
 
+unset VULNFROG_ADMIN_EMAIL VULNFROG_ADMIN_PASSWORD
+
 AIRGAP_PORT="$(alloc_port)" || fail "could not allocate an airgap port"
 USED_PORTS="${USED_PORTS} ${AIRGAP_PORT}"
 AIRGAP_URL="http://127.0.0.1:${AIRGAP_PORT}"
 AIRGAP_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 EXPECTED_VERSION="${VERSION:-0.19.2}"
-env -u VULNFROG_DEMO VULNFROG_SESSION_SECRET="${AIRGAP_SECRET}" \
+env VULNFROG_SESSION_SECRET="${AIRGAP_SECRET}" \
     "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${AIRGAP_PORT}" --base-url "${AIRGAP_URL}" \
     --db "${WORK_DIR}/airgap.db" --log-dir "${WORK_DIR}/airgap-logs" >"${WORK_DIR}/airgap.log" 2>&1 &
 AIRGAP_PID=$!
@@ -148,11 +150,110 @@ if kill -0 "${AIRGAP_PID}" 2>/dev/null; then
 fi
 AIRGAP_PID=""
 
-# --- demo server runs through `vulnfrog serve` ----------------------------------------------
-env -u VULNFROG_ALLOW_HTTP_BOOTSTRAP -u VULNFROG_SESSION_SECRET \
+# --- smoke server runs through `vulnfrog serve` on a real server database --------------------
+SMOKE_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" || fail "could not generate smoke session secret"
+
+"$CLI_BIN" bundle keygen --private-key "${WORK_DIR}/smoke-bundle.key" \
+    --bundle-pubkey "${WORK_DIR}/smoke-bundle.pub" >/dev/null \
+    || fail "vulnfrog bundle keygen failed"
+cat >"${WORK_DIR}/smoke-bundle.json" <<'JSON'
+{
+  "generated_at": "2026-01-01T00:00:00Z",
+  "advisories": [
+    {
+      "id": "CVE-2024-6387",
+      "aliases": ["CVE-2024-6387"],
+      "summary": "OpenSSH regreSSHion: unauthenticated remote code execution in sshd",
+      "severity": "critical",
+      "cvss_score": 8.1,
+      "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "attack_vector": "network",
+      "kev": true,
+      "kev_date_added": "2024-07-01",
+      "epss_score": 0.41,
+      "epss_percentile": 0.97,
+      "fixed_versions": ["1:9.6p1-3ubuntu13.3"],
+      "affected_packages": [
+        {"name": "openssh-server", "ecosystem": "ubuntu", "introduced": "4.4p1", "fixed": "1:9.6p1-3ubuntu13.3"}
+      ],
+      "source": "offline_bundle"
+    },
+    {
+      "id": "CVE-2024-5535",
+      "aliases": ["CVE-2024-5535"],
+      "summary": "OpenSSL SSL_select_next_proto buffer overread",
+      "severity": "high",
+      "cvss_score": 7.5,
+      "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+      "attack_vector": "network",
+      "epss_score": 0.19,
+      "epss_percentile": 0.87,
+      "fixed_versions": ["3.0.13-0ubuntu3.2"],
+      "affected_packages": [
+        {"name": "openssl", "ecosystem": "ubuntu", "introduced": "3.0.0", "fixed": "3.0.13-0ubuntu3.2"}
+      ],
+      "source": "offline_bundle"
+    }
+  ],
+  "kev_cves": {"CVE-2024-6387": "2024-07-01"},
+  "epss_scores": {
+    "CVE-2024-6387": {"score": 0.41, "percentile": 0.97},
+    "CVE-2024-5535": {"score": 0.19, "percentile": 0.87}
+  }
+}
+JSON
+"$CLI_BIN" bundle sign "${WORK_DIR}/smoke-bundle.json" --private-key "${WORK_DIR}/smoke-bundle.key" >/dev/null \
+    || fail "vulnfrog bundle sign failed"
+
+cat >"${WORK_DIR}/smoke-server.yaml" <<EOF
+server:
+  listen_addr: "127.0.0.1:${PORT}"
+  base_url: "${BASE_URL}"
+  db_path: "${WORK_DIR}/smoke.db"
+  session_secret: "${SMOKE_SECRET}"
+declarative:
+  workspaces:
+    - slug: "default"
+      name: "Default"
+      policy:
+        default_triage_prompt: "Investigate {{rule_id}} ({{severity}}) on {{hostname}}. Before proposing remediation, call get_host_detail for current posture, query_runtime_events for the last 24h of process/network activity, and get_crypto_posture to confirm the affected TLS/SSH surface. Cite concrete evidence and keep the blast radius minimal."
+        canary_paths:
+          - "/etc/vulnfrog/canary-creds.txt"
+          - "/opt/vulnfrog/honeypot"
+        fapolicyd_policy: "auto"
+        default_alert_severity: "high"
+  wakeups:
+    - workspace: "ws_default"
+      name: "smoke-declarative-wakeup"
+      target_type: "agent_webhook"
+      enabled: true
+      events:
+        - "fim_change"
+      config:
+        url: "https://example.invalid/smoke-wakeup"
+EOF
+
+INIT_OUT="$("$CLI_BIN" server init \
+    --db "${WORK_DIR}/smoke.db" --base-url "${BASE_URL}" --email "admin@vulnfrog.local" 2>&1)" \
+    || { printf '%s\n' "${INIT_OUT}" | grep -Ev 'vfk_|password:' >&2 || true; fail "server init failed"; }
+API_KEY="$(printf '%s\n' "${INIT_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | head -n 1 || true)"
+if [ -z "${API_KEY}" ]; then
+    fail "server init did not emit an API key"
+fi
+ADMIN_PASSWORD="$(printf '%s\n' "${INIT_OUT}" | sed -n 's/^  password: //p' | head -n 1 || true)"
+if [ -z "${ADMIN_PASSWORD}" ]; then
+    fail "server init did not emit a generated admin password"
+fi
+if [ "${ADMIN_PASSWORD}" = "vulnfrog-demo" ]; then
+    fail "server init still uses a removed static password"
+fi
+
+env -u VULNFROG_ALLOW_HTTP_BOOTSTRAP VULNFROG_SESSION_SECRET="${SMOKE_SECRET}" \
     VULNFROG_RATE_LIMIT_API_BURST=300 VULNFROG_RATE_LIMIT_API_PER_MINUTE=600 \
-    "$CLI_BIN" serve --demo --listen "127.0.0.1:${PORT}" --base-url "${BASE_URL}" \
-    --db "${WORK_DIR}/demo.db" --log-dir "${WORK_DIR}/logs" >"${WORK_DIR}/server.log" 2>&1 &
+    "$CLI_BIN" serve --config "${WORK_DIR}/smoke-server.yaml" --airgap-mode \
+    --offline-bundle "${WORK_DIR}/smoke-bundle.json" --bundle-pubkey "${WORK_DIR}/smoke-bundle.pub" \
+    --listen "127.0.0.1:${PORT}" --base-url "${BASE_URL}" \
+    --db "${WORK_DIR}/smoke.db" --log-dir "${WORK_DIR}/logs" >"${WORK_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
 
 ready=0
@@ -174,19 +275,584 @@ if [ "${ready}" -ne 1 ]; then
     fail "server did not become healthy at ${BASE_URL}"
 fi
 
-API_KEY="$(grep -Eo 'vfk_[A-Za-z0-9_-]+' "${WORK_DIR}/server.log" | head -n 1 || true)"
-if [ -z "${API_KEY}" ]; then
-    cat "${WORK_DIR}/server.log" >&2 || true
-    fail "demo API key not found in server.log"
-fi
-DEMO_PASSWORD="$(grep -F '  password: ' "${WORK_DIR}/server.log" | head -n 1 | sed 's/^.*  password: //' || true)"
-if [ -z "${DEMO_PASSWORD}" ]; then
-    cat "${WORK_DIR}/server.log" >&2 || true
-    fail "ephemeral demo admin password not found in server.log"
-fi
-if [ "${DEMO_PASSWORD}" = "vulnfrog-demo" ]; then
-    fail "demo server still uses the static vulnfrog-demo password"
-fi
+# Seed real hosts, logs, runtime events, and an MCP write over authenticated REST/MCP APIs.
+cat >"${WORK_DIR}/seed-smoke.py" <<'PY'
+import datetime
+import json
+import sys
+import urllib.error
+import urllib.request
+
+base, api_key, expected_version, work_dir = sys.argv[1:5]
+
+def request(method, path, token, payload=None, expect=(200, 201)):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(base + path, data=data, method=method)
+    req.add_header("Authorization", "Bearer " + token)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            code = resp.status
+            body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:3000]
+        raise SystemExit(f"{method} {path} failed HTTP {exc.code}: {detail}")
+    except Exception as exc:
+        raise SystemExit(f"{method} {path} failed: {exc}")
+    if code not in expect:
+        raise SystemExit(f"{method} {path} returned HTTP {code}, want {expect}: {body[:1000]}")
+    return json.loads(body) if body.strip() else {}
+
+def mcp_call(tool, arguments):
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    }
+    req = urllib.request.Request(base + "/mcp", data=json.dumps(payload).encode("utf-8"), method="POST")
+    req.add_header("Authorization", "Bearer " + api_key)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json, text/event-stream")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:3000]
+        raise SystemExit(f"MCP tools/call {tool} failed HTTP {exc.code}: {detail}")
+    doc = json.loads(body)
+    if doc.get("error"):
+        raise SystemExit(f"MCP tools/call {tool} error: {doc['error']}")
+    result = doc.get("result") or {}
+    if result.get("isError"):
+        raise SystemExit(f"MCP tools/call {tool} returned tool error: {result}")
+    return result
+
+COLLECTORS = [
+    "host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim",
+    "compliance", "packages", "tls", "container_packages", "stale_libraries",
+]
+
+def complete_reports():
+    return {name: {"status": "complete", "authoritative": True} for name in COLLECTORS}
+
+now = datetime.datetime.now(datetime.timezone.utc)
+def stamp(days=0):
+    return (now + datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def sysctls(aslr=2, ip_forward=0):
+    return {
+        "aslr": aslr,
+        "ip_forward": ip_forward,
+        "rp_filter": 1,
+        "accept_redirects": 0,
+        "tcp_syncookies": 1,
+        "suid_dumpable": 0,
+        "dmesg_restrict": 1,
+    }
+
+def enroll_and_snapshot(hostname, enroll_body, facts):
+    token_doc = request(
+        "POST",
+        "/api/v1/enrollment-tokens",
+        api_key,
+        {"label": "smoke-" + hostname, "ttl_minutes": 15},
+        expect=(201,),
+    )
+    enroll_token = token_doc.get("raw_token") or ""
+    if not enroll_token:
+        raise SystemExit("enrollment token response missing raw_token")
+    body = dict(enroll_body)
+    body["hostname"] = hostname
+    enroll_doc = request("POST", "/api/v1/ingest/enroll", enroll_token, body)
+    host_id = enroll_doc.get("host_id") or ""
+    agent_token = enroll_doc.get("agent_token") or ""
+    if not host_id or not agent_token:
+        raise SystemExit(f"enroll response for {hostname} missing host_id/agent_token")
+    snap_doc = request("POST", "/api/v1/ingest/snapshot", agent_token, {"facts": facts})
+    return host_id, agent_token, snap_doc
+
+prod_tags = {
+    "env": "prod",
+    "role": "api",
+    "region": "eu-central",
+    "owner": "platform-team",
+    "tier": "web",
+    "compliance": "fedramp_moderate",
+}
+
+prod_facts = {
+    "host": {
+        "hostname": "prod-api-1",
+        "os": "linux",
+        "distro": "Ubuntu",
+        "distro_version": "24.04",
+        "kernel": "6.8.0-45-generic",
+        "arch": "amd64",
+        "uptime_seconds": 86400,
+        "ips": ["203.0.113.41", "10.0.1.10"],
+        "agent_version": expected_version,
+    },
+    "ports": [
+        {"protocol": "tcp", "bind_address": "0.0.0.0", "port": 22, "pid": 912, "process": "sshd", "user": "root", "public": True},
+        {"protocol": "tcp", "bind_address": "0.0.0.0", "port": 443, "pid": 1204, "process": "nginx", "user": "www-data", "public": True},
+    ],
+    "firewall": {"backend": "ufw", "active": False, "default_inbound": "allow", "default_outbound": "allow", "rules": []},
+    "ssh": {
+        "present": True,
+        "port": 22,
+        "permit_root_login": "yes",
+        "password_authentication": "yes",
+        "pubkey_authentication": "yes",
+        "permit_empty_passwords": "no",
+        "max_auth_tries": 6,
+        "x11_forwarding": "no",
+        "config_files": ["/etc/ssh/sshd_config"],
+    },
+    "docker": {
+        "available": True,
+        "containers": [
+            {
+                "id": "ctr-prod-web",
+                "name": "prod-web",
+                "image": "ghcr.io/acme/prod-api:1.0",
+                "state": "running",
+                "user": "app",
+                "running_as_root": False,
+                "privileged": False,
+                "docker_sock": False,
+                "host_network": False,
+                "mounts": [],
+            }
+        ],
+    },
+    "packages": [
+        {"name": "openssh-server", "version": "1:9.6p1-3ubuntu13.2", "arch": "amd64", "ecosystem": "ubuntu", "manager": "apt"},
+        {"name": "openssl", "version": "3.0.13-0ubuntu3.1", "arch": "amd64", "ecosystem": "ubuntu", "manager": "apt"},
+        {"name": "nginx", "version": "1.24.0-2ubuntu7", "arch": "amd64", "ecosystem": "ubuntu", "manager": "apt"},
+        {"name": "curl", "version": "8.5.0-2ubuntu10.2", "arch": "amd64", "ecosystem": "ubuntu", "manager": "apt"},
+    ],
+    "services": [
+        {"unit": "ssh.service", "active_state": "active", "sub_state": "running", "description": "OpenBSD Secure Shell server", "pid": 912, "process": "sshd", "user": "root"},
+        {"unit": "nginx.service", "active_state": "active", "sub_state": "running", "description": "A high performance web server", "pid": 1204, "process": "nginx", "user": "www-data"},
+    ],
+    "processes": [
+        {"pid": 912, "ppid": 1, "user": "root", "comm": "sshd", "args": "/usr/sbin/sshd -D"},
+        {"pid": 1204, "ppid": 1, "user": "www-data", "comm": "nginx", "args": "nginx: worker process"},
+        {"pid": 1205, "ppid": 1, "user": "www-data", "comm": "nginx", "args": "nginx: worker process"},
+    ],
+    "stale_libraries": [
+        {
+            "pid": 1204,
+            "comm": "nginx",
+            "user": "www-data",
+            "service": "nginx.service",
+            "listening_ports": [443],
+            "deleted_libs": [
+                "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+                "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+            ],
+        },
+        {
+            "pid": 1205,
+            "comm": "nginx",
+            "user": "www-data",
+            "service": "nginx.service",
+            "listening_ports": [443],
+            "deleted_libs": [
+                "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+                "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+            ],
+        },
+    ],
+    "tls_certs": [
+        {
+            "source": "probe",
+            "target": "api.acme-prod.dev:443",
+            "subject": "CN=api.acme-prod.dev",
+            "issuer": "Let's Encrypt R3",
+            "sans": ["api.acme-prod.dev"],
+            "not_before": stamp(-85),
+            "not_after": stamp(5),
+            "days_remaining": 5,
+            "self_signed": False,
+            "tls_version": "TLS 1.3",
+            "cipher_suite": "TLS_AES_256_GCM_SHA384",
+            "key_exchange": "X25519MLKEM768",
+            "pqc_key_exchange": True,
+            "public_key_algo": "ECDSA",
+            "public_key_bits": 256,
+            "signature_algo": "ECDSA-SHA256",
+        },
+        {
+            "source": "probe",
+            "target": "legacy.acme-prod.dev:8443",
+            "subject": "CN=legacy.acme-prod.dev",
+            "issuer": "CN=legacy-edge-ca",
+            "sans": ["legacy.acme-prod.dev"],
+            "not_before": stamp(-800),
+            "not_after": stamp(200),
+            "days_remaining": 200,
+            "self_signed": False,
+            "tls_version": "TLS 1.1",
+            "cipher_suite": "TLS_RSA_WITH_AES_128_CBC_SHA",
+            "key_exchange": "X25519",
+            "pqc_key_exchange": False,
+            "public_key_algo": "RSA",
+            "public_key_bits": 1024,
+            "signature_algo": "SHA1-RSA",
+        },
+    ],
+    "compliance": {
+        "fips_enabled": False,
+        "crypto_policy": "DEFAULT",
+        "weak_ssh_crypto": ["cipher:aes128-cbc", "mac:hmac-sha1"],
+        "ssh_kex_algorithms": ["sntrup761x25519-sha512@openssh.com"],
+        "ssh_pqc_kex": True,
+        "auditd_active": False,
+        "audit_rule_count": 0,
+        "mac_framework": "apparmor",
+        "mac_mode": "enforcing",
+        "sysctls": sysctls(2, 1),
+        "pass_max_days": 99999,
+        "pass_min_len": 8,
+        "time_sync_active": True,
+        "time_sync_service": "systemd-timesyncd.service",
+        "auto_updates_enabled": False,
+        "fapolicyd_mode": "absent",
+    },
+    "fim": [],
+    "runtime_sensor": {
+        "enabled": True,
+        "active": True,
+        "mode": "core_ebpf",
+        "kernel_version": "6.8.0-45-generic",
+        "btf_available": True,
+        "probes_attached": ["sched/sched_process_exec", "syscalls/sys_enter_openat", "syscalls/sys_enter_connect"],
+        "events_captured": 42000,
+        "events_dropped": 0,
+        "updated_at": stamp(0),
+    },
+    "snapshot_mode": "full",
+    "collector_reports": complete_reports(),
+}
+
+prod_host_id, prod_agent_token, _ = enroll_and_snapshot(
+    "prod-api-1",
+    {
+        "os": "linux",
+        "distro": "Ubuntu",
+        "distro_version": "24.04",
+        "kernel": "6.8.0-45-generic",
+        "arch": "amd64",
+        "agent_version": expected_version,
+        "ips": ["203.0.113.41", "10.0.1.10"],
+        "tags": prod_tags,
+    },
+    prod_facts,
+)
+
+request("PUT", f"/api/v1/hosts/{prod_host_id}/tags", api_key, {"tags": prod_tags})
+
+worker_facts = {
+    "host": {
+        "hostname": "worker-edge-3",
+        "os": "linux",
+        "distro": "Debian",
+        "distro_version": "12.5",
+        "kernel": "6.8.12-amd64",
+        "arch": "amd64",
+        "uptime_seconds": 907200,
+        "ips": ["203.0.113.77", "10.0.3.30"],
+        "agent_version": "0.9.0",
+    },
+    "ports": [
+        {"protocol": "tcp", "bind_address": "127.0.0.1", "port": 22, "pid": 688, "process": "sshd", "user": "root", "public": False},
+    ],
+    "firewall": {"backend": "nftables", "active": True, "default_inbound": "deny", "default_outbound": "allow", "rules": []},
+    "ssh": {
+        "present": True,
+        "port": 22,
+        "permit_root_login": "no",
+        "password_authentication": "no",
+        "pubkey_authentication": "yes",
+        "permit_empty_passwords": "no",
+        "max_auth_tries": 4,
+        "x11_forwarding": "no",
+        "config_files": ["/etc/ssh/sshd_config"],
+    },
+    "docker": {"available": False, "containers": []},
+    "packages": [
+        {"name": "curl", "version": "8.5.0", "arch": "amd64", "ecosystem": "debian", "manager": "apt"},
+    ],
+    "services": [
+        {"unit": "ssh.service", "active_state": "active", "sub_state": "running", "description": "OpenBSD Secure Shell server", "pid": 688, "process": "sshd", "user": "root"},
+    ],
+    "processes": [
+        {"pid": 688, "ppid": 1, "user": "root", "comm": "sshd", "args": "/usr/sbin/sshd -D"},
+        {"pid": 1422, "ppid": 1, "user": "worker", "comm": "worker", "args": "/usr/local/bin/worker --queue=edge"},
+    ],
+    "compliance": {
+        "fips_enabled": False,
+        "crypto_policy": "DEFAULT",
+        "ssh_kex_algorithms": ["curve25519-sha256"],
+        "ssh_pqc_kex": False,
+        "auditd_active": True,
+        "audit_rule_count": 12,
+        "mac_framework": "apparmor",
+        "mac_mode": "enforcing",
+        "sysctls": sysctls(2, 0),
+        "pass_max_days": 90,
+        "pass_min_len": 12,
+        "time_sync_active": True,
+        "time_sync_service": "chronyd.service",
+        "auto_updates_enabled": False,
+        "fapolicyd_mode": "absent",
+    },
+    "fim": [],
+    "runtime_sensor": {
+        "enabled": True,
+        "active": True,
+        "mode": "core_ebpf",
+        "kernel_version": "6.8.12-amd64",
+        "btf_available": True,
+        "probes_attached": ["sched/sched_process_exec"],
+        "events_captured": 19840,
+        "events_dropped": 0,
+        "updated_at": stamp(0),
+    },
+    "snapshot_mode": "full",
+    "collector_reports": complete_reports(),
+}
+
+enroll_and_snapshot(
+    "worker-edge-3",
+    {
+        "os": "linux",
+        "distro": "Debian",
+        "distro_version": "12.5",
+        "kernel": "6.8.12-amd64",
+        "arch": "amd64",
+        "agent_version": "0.9.0",
+        "ips": ["203.0.113.77", "10.0.3.30"],
+    },
+    worker_facts,
+)
+
+db_facts = {
+    "host": {
+        "hostname": "db-01",
+        "os": "linux",
+        "distro": "Red Hat Enterprise Linux",
+        "distro_version": "9.4",
+        "kernel": "5.14.0-427.13.1.el9_4.x86_64",
+        "arch": "x86_64",
+        "uptime_seconds": 1762800,
+        "ips": ["10.20.4.11"],
+        "agent_version": expected_version,
+    },
+    "ports": [
+        {"protocol": "tcp", "bind_address": "127.0.0.1", "port": 22, "pid": 811, "process": "sshd", "user": "root", "public": False},
+        {"protocol": "tcp", "bind_address": "127.0.0.1", "port": 5432, "pid": 1604, "process": "postgres", "user": "postgres", "public": False},
+    ],
+    "firewall": {"backend": "firewalld", "active": True, "default_inbound": "deny", "default_outbound": "allow", "rules": []},
+    "ssh": {
+        "present": True,
+        "port": 22,
+        "permit_root_login": "no",
+        "password_authentication": "no",
+        "pubkey_authentication": "yes",
+        "permit_empty_passwords": "no",
+        "max_auth_tries": 3,
+        "x11_forwarding": "no",
+        "allow_users": ["dba", "deploy"],
+        "config_files": ["/etc/ssh/sshd_config"],
+    },
+    "docker": {"available": False, "containers": []},
+    "packages": [
+        {"name": "openssh-server", "version": "9.6p1-1.el9", "arch": "x86_64", "ecosystem": "rhel", "manager": "dnf"},
+        {"name": "openssl", "version": "3.5.0-1.el9", "arch": "x86_64", "ecosystem": "rhel", "manager": "dnf"},
+        {"name": "postgresql-15", "version": "15.8-1.el9", "arch": "x86_64", "ecosystem": "rhel", "manager": "dnf"},
+    ],
+    "tls_certs": [
+        {
+            "source": "probe",
+            "target": "db-01:5432",
+            "subject": "CN=db-01",
+            "issuer": "CN=Vulnfrog Internal CA",
+            "sans": ["db-01", "10.20.4.11"],
+            "not_before": stamp(-275),
+            "not_after": stamp(90),
+            "days_remaining": 90,
+            "self_signed": False,
+            "tls_version": "TLS 1.3",
+            "cipher_suite": "TLS_AES_256_GCM_SHA384",
+            "key_exchange": "X25519MLKEM768",
+            "pqc_key_exchange": True,
+            "public_key_algo": "ML-DSA-65",
+            "public_key_bits": 0,
+            "signature_algo": "ML-DSA-65",
+        },
+    ],
+    "processes": [
+        {"pid": 811, "ppid": 1, "user": "root", "comm": "sshd", "args": "/usr/sbin/sshd -D"},
+        {"pid": 1604, "ppid": 1, "user": "postgres", "comm": "postgres", "args": "/usr/pgsql-15/bin/postgres -D /var/lib/pgsql/15/data"},
+    ],
+    "services": [
+        {"unit": "sshd.service", "active_state": "active", "sub_state": "running", "description": "OpenSSH server daemon", "pid": 811, "process": "sshd", "user": "root"},
+        {"unit": "postgresql-15.service", "active_state": "active", "sub_state": "running", "description": "PostgreSQL 15 database server", "pid": 1604, "process": "postgres", "user": "postgres"},
+        {"unit": "auditd.service", "active_state": "active", "sub_state": "running", "description": "Security Auditing Service", "pid": 704, "process": "auditd", "user": "root"},
+        {"unit": "fapolicyd.service", "active_state": "active", "sub_state": "running", "description": "File Access Policy Daemon", "pid": 918, "process": "fapolicyd", "user": "root"},
+    ],
+    "compliance": {
+        "fips_enabled": True,
+        "crypto_policy": "FIPS",
+        "ssh_kex_algorithms": ["mlkem768x25519-sha256", "sntrup761x25519-sha512"],
+        "ssh_pqc_kex": True,
+        "auditd_active": True,
+        "audit_rule_count": 42,
+        "audit_max_log_action": "syslog",
+        "audit_space_left_action": "email",
+        "mac_framework": "selinux",
+        "mac_mode": "enforcing",
+        "sysctls": sysctls(2, 0),
+        "pass_max_days": 60,
+        "pass_min_len": 15,
+        "time_sync_active": True,
+        "time_sync_service": "chronyd.service",
+        "auto_updates_enabled": True,
+        "auto_updates_service": "dnf-automatic",
+        "fapolicyd_mode": "enforcing",
+        "fapolicyd_integrity": "sha256",
+    },
+    "fim": [],
+    "runtime_sensor": {
+        "enabled": False,
+        "active": False,
+        "mode": "disabled",
+        "kernel_version": "5.14.0-427.13.1.el9_4.x86_64",
+        "btf_available": True,
+        "probes_attached": [],
+        "events_captured": 0,
+        "events_dropped": 0,
+        "reason": "eBPF runtime sensor disabled by configuration",
+        "updated_at": stamp(0),
+    },
+    "snapshot_mode": "full",
+    "collector_reports": complete_reports(),
+}
+
+enroll_and_snapshot(
+    "db-01",
+    {
+        "os": "linux",
+        "distro": "Red Hat Enterprise Linux",
+        "distro_version": "9.4",
+        "kernel": "5.14.0-427.13.1.el9_4.x86_64",
+        "arch": "x86_64",
+        "agent_version": expected_version,
+        "ips": ["10.20.4.11"],
+    },
+    db_facts,
+)
+
+request(
+    "POST",
+    "/api/v1/agent/logs",
+    prod_agent_token,
+    {
+        "events": [
+            {
+                "source": "auth",
+                "category": "ssh_failed",
+                "severity": "medium",
+                "actor": "root",
+                "src_ip": "185.220.101.47",
+                "process": "sshd",
+                "message": "Failed password for root from 185.220.101.47 port 51000 ssh2",
+                "fields": {"auth_method": "password"},
+            },
+            {
+                "source": "auth",
+                "category": "ssh_failed",
+                "severity": "medium",
+                "actor": "admin",
+                "src_ip": "185.220.101.47",
+                "process": "sshd",
+                "message": "Failed password for admin from 185.220.101.47 port 51017 ssh2",
+                "fields": {"auth_method": "password"},
+            },
+            {
+                "source": "auth",
+                "category": "ssh_accepted",
+                "severity": "info",
+                "actor": "deploy",
+                "src_ip": "10.0.1.5",
+                "process": "sshd",
+                "message": "Accepted publickey for deploy from 10.0.1.5 port 40222 ssh2",
+                "fields": {"auth_method": "publickey"},
+            },
+            {
+                "source": "auth",
+                "category": "sudo",
+                "severity": "low",
+                "actor": "deploy",
+                "process": "sudo",
+                "message": "deploy : TTY=pts/0 ; PWD=/srv/api ; USER=root ; COMMAND=/usr/bin/systemctl reload nginx",
+                "fields": {"target_user": "root", "command": "/usr/bin/systemctl reload nginx"},
+            },
+        ]
+    },
+)
+
+request(
+    "POST",
+    "/api/v1/agent/runtime",
+    prod_agent_token,
+    {
+        "events": [
+            {
+                "kind": "exec",
+                "comm": "worker",
+                "exe": "/usr/local/bin/worker",
+                "args": "/usr/local/bin/worker --queue=prod --health",
+                "pid": 4242,
+                "ppid": 1,
+                "uid": 1000,
+                "severity": "info",
+            },
+            {
+                "kind": "file_open",
+                "comm": "cat",
+                "exe": "/usr/bin/cat",
+                "file_path": "/etc/hostname",
+                "pid": 4243,
+                "ppid": 4242,
+                "uid": 1000,
+                "severity": "info",
+            },
+        ]
+    },
+)
+
+# A real MCP write ensures the governance audit log carries the mcp transport.
+mcp_call("set_host_tags", {"host_id": prod_host_id, "tags": prod_tags})
+
+with open(work_dir + "/prod-api-host-id", "w", encoding="utf-8") as handle:
+    handle.write(prod_host_id + "\n")
+PY
+
+python3 "${WORK_DIR}/seed-smoke.py" "${BASE_URL}" "${API_KEY}" "${EXPECTED_VERSION}" "${WORK_DIR}" \
+    2>"${WORK_DIR}/seed-smoke.err" || {
+    cat "${WORK_DIR}/seed-smoke.err" >&2 || true
+    printf '%s\n' "--- server.log ---" >&2
+    tail -n 80 "${WORK_DIR}/server.log" >&2 || true
+    fail "seeding smoke hosts over REST/MCP failed"
+}
+PROD_API_HOST_ID="$(cat "${WORK_DIR}/prod-api-host-id" 2>/dev/null || true)"
+[ -n "${PROD_API_HOST_ID}" ] || fail "seeding did not record the prod-api-1 host ID"
+
 
 export XDG_CONFIG_HOME="${WORK_DIR}/xdg"
 export NO_COLOR=1
@@ -241,6 +907,9 @@ import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 v = json.load(open(sys.argv[2], encoding="utf-8"))
 assert d.get("mode") == "headless", d
+assert "demo_mode" not in d, d
+assert d.get("airgap_mode") is True, d
+assert d.get("offline_bundle_verified") is True, d
 for key in ("fips_build", "fips_enabled", "fips_enforced", "fips_module_version"):
     assert type(d.get(key)) is type(v.get(key)) and d.get(key) == v.get(key), (key, d, v)
 assert d.get("ready") is True, d
@@ -354,12 +1023,12 @@ PY
 
 "$CLI_BIN" findings --tag smoke_tier=gold --json >"${WORK_DIR}/findings-tag.json" \
     || fail "vulnfrog findings --tag smoke_tier=gold failed"
-python3 - "${WORK_DIR}/findings-tag.json" <<'PY' || fail "findings --tag filter returned foreign hosts"
+python3 - "${WORK_DIR}/findings-tag.json" "${PROD_API_HOST_ID}" <<'PY' || fail "findings --tag filter returned foreign hosts"
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 items = d.get("findings") if isinstance(d, dict) else d
 assert items, "no findings matched the host tag"
-assert all(f.get("host_id") == "hst_demo_prod_api_1" for f in items), sorted({f.get("host_id") for f in items})
+assert all(f.get("host_id") == sys.argv[2] for f in items), sorted({f.get("host_id") for f in items})
 PY
 
 "$CLI_BIN" compliance --tag smoke_tier=gold --json >"${WORK_DIR}/compliance-tag.json" \
@@ -387,7 +1056,7 @@ if printf '%s\n' "${HOST_TAG_TEXT}" | grep -q 'smoke_tier'; then
     fail "host detail still shows the smoke_tier tag after untag"
 fi
 
-# --- v0.10.0 version drift visibility (demo worker-edge-3 runs an older agent) ---------------
+# --- v0.10.0 version drift visibility (worker-edge-3 runs an older agent) --------------------
 STATUS_TEXT="$("$CLI_BIN" status 2>&1)" || fail "vulnfrog status failed (version drift check)"
 [[ "$STATUS_TEXT" == *"Evidence Confidence"* ]] || fail "status missing Evidence Confidence"
 printf '%s\n' "${STATUS_TEXT}" | grep -q 'Version Drift' \
@@ -680,8 +1349,8 @@ assert not re.search(r'<link[^>]+href=["\']https?://', html, re.I), "external st
 PY
 
 # --- v0.10.2 `doctor` and secret-redacted `doctor --bundle` ---------------------------------
-"$CLI_BIN" doctor >/dev/null || fail "vulnfrog doctor failed against the demo server"
-DOCTOR_JSON="$("$CLI_BIN" doctor --json 2>&1)" || fail "vulnfrog doctor --json failed against the demo server"
+"$CLI_BIN" doctor >/dev/null || fail "vulnfrog doctor failed against the server"
+DOCTOR_JSON="$("$CLI_BIN" doctor --json 2>&1)" || fail "vulnfrog doctor --json failed against the server"
 DOCTOR_JSON="${DOCTOR_JSON}" python3 - <<'PY' || fail "doctor JSON does not report 5 checks including the MCP endpoint"
 import json, os
 d = json.loads(os.environ["DOCTOR_JSON"])
@@ -728,7 +1397,7 @@ PY
 # --- v0.9.0 workspace policy: default triage prompt + canary paths -------------------
 "$CLI_BIN" policy get >/dev/null || fail "vulnfrog policy get failed"
 "$CLI_BIN" policy get --json >"${WORK_DIR}/policy-before.json" || fail "vulnfrog policy get --json failed"
-python3 - "${WORK_DIR}/policy-before.json" <<'PY' || fail "demo policy is missing the seeded triage prompt/canary paths"
+python3 - "${WORK_DIR}/policy-before.json" <<'PY' || fail "server policy is missing the seeded triage prompt/canary paths"
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 policy = d.get("policy") or {}
@@ -829,6 +1498,9 @@ python3 - "${WORK_DIR}/advisories-refresh.json" <<'PY' || fail "vulnfrog advisor
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 assert d.get("hosts_evaluated", 0) >= 1, d
+assert d.get("offline_bundle_used") is True, d
+assert d.get("packages_queried", 0) > 0, d
+assert not d.get("skipped_reason"), d
 assert d.get("refreshed_at"), d
 PY
 
@@ -850,7 +1522,7 @@ matches = [e for e in events
 assert matches, events
 PY
 "$CLI_BIN" audit --limit 500 --json >"${WORK_DIR}/audit-all.json" || fail "vulnfrog audit --json failed"
-python3 - "${WORK_DIR}/audit-all.json" <<'PY' || fail "seeded demo audit events missing"
+python3 - "${WORK_DIR}/audit-all.json" <<'PY' || fail "seeded audit events missing"
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 events = d.get("events") or []
@@ -910,7 +1582,7 @@ check(page("audit"))
 check(page("runtime"))
 first = page("logs")
 check(first)
-assert first["matched_count"] > 1, "demo needs at least two security logs"
+assert first["matched_count"] > 1, "smoke test needs at least two security logs"
 assert first["truncated"] and first.get("next_cursor"), first
 second = page("logs", "--cursor", first["next_cursor"])
 check(second)
@@ -949,7 +1621,7 @@ rest, rpc = [json.load(open(path, encoding="utf-8")) for path in sys.argv[1:]]
 result = rpc["result"]
 assert not result.get("isError"), result
 mcp = json.loads(result["content"][0]["text"])
-assert rest["demo_mode"] is True and mcp["demo_mode"] is True
+assert "demo_mode" not in rest and "demo_mode" not in mcp
 for key in ("host_count", "posture_score", "evidence_confidence"):
     assert rest[key] == mcp[key], (key, rest[key], mcp[key])
 confidence = rest["evidence_confidence"]
@@ -1160,7 +1832,7 @@ for needle in ("--pair", "--enable-logs", "--enable-ebpf", "--canary-path", "--t
 PY
 
 # --- v0.10.2 MCP host tags: set, replace, and tag-scoped fleet reads ------------------------
-mcp_post '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"set_host_tags","arguments":{"host_id":"hst_demo_prod_api_1","tags":{"owner":"smoke-team","pci":""}}}}' \
+mcp_post "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"set_host_tags\",\"arguments\":{\"host_id\":\"${PROD_API_HOST_ID}\",\"tags\":{\"owner\":\"smoke-team\",\"pci\":\"\"}}}}" \
     "${WORK_DIR}/mcp-set-tags.json" "tools/call set_host_tags"
 python3 - "${WORK_DIR}/mcp-set-tags.json" <<'PY' || fail "MCP set_host_tags invalid"
 import json, sys
@@ -1209,7 +1881,7 @@ PY
 
 mcp_post '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"list_findings","arguments":{"tags":{"owner":"smoke-team"}}}}' \
     "${WORK_DIR}/mcp-tag-findings.json" "tools/call list_findings (tag filter)"
-python3 - "${WORK_DIR}/mcp-tag-findings.json" <<'PY' || fail "MCP list_findings tag filter invalid"
+python3 - "${WORK_DIR}/mcp-tag-findings.json" "${PROD_API_HOST_ID}" <<'PY' || fail "MCP list_findings tag filter invalid"
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 assert "error" not in d, d.get("error")
@@ -1219,7 +1891,7 @@ content = result.get("content") or []
 payload = json.loads(content[0]["text"])
 findings = payload.get("findings") or []
 assert findings, "no findings matched owner=smoke-team"
-assert all(f.get("host_id") == "hst_demo_prod_api_1" for f in findings), sorted({f.get("host_id") for f in findings})
+assert all(f.get("host_id") == sys.argv[2] for f in findings), sorted({f.get("host_id") for f in findings})
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"get_crypto_posture","arguments":{"tags":{"owner":"smoke-team"}}}}' \
@@ -1270,7 +1942,7 @@ WAKEUP_SHORT_SECRET_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WOR
 [ "${WAKEUP_SHORT_SECRET_CODE}" = "400" ] || fail "POST /api/v1/wakeups accepted a short secret (HTTP ${WAKEUP_SHORT_SECRET_CODE})"
 
 SHORT_SECRET_LOG="${WORK_DIR}/short-secret-log.txt"
-env -u VULNFROG_DEMO VULNFROG_SESSION_SECRET=too-short \
+env VULNFROG_SESSION_SECRET=too-short \
     "$CLI_BIN" serve --db "${WORK_DIR}/short-secret.db" >"${SHORT_SECRET_LOG}" 2>&1 &
 SHORT_SECRET_PID=$!
 short_exited=0
@@ -1301,7 +1973,7 @@ grep -Fq -- '--sha256' "${UPG_INSECURE_LOG}" \
 
 HOST_ID="$(curl -sS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer ${API_KEY}" \
     "${BASE_URL}/api/v1/hosts" | python3 -c 'import json,sys; d=json.load(sys.stdin); h=d.get("hosts") or []; print(h[0].get("id","") if h else "")' 2>/dev/null || true)"
-[ -n "${HOST_ID}" ] || fail "could not determine a demo host ID for RBAC projection checks"
+[ -n "${HOST_ID}" ] || fail "could not determine a host ID for RBAC projection checks"
 
 RBAC_KEY_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/rbac-key.json" -w '%{http_code}' \
     -X POST -H "Authorization: Bearer ${API_KEY}" -H "Content-Type: application/json" \
@@ -1457,7 +2129,7 @@ AUTH_POST_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "csrf_token=${CSRF_TOKEN}" \
     --data-urlencode "decision=approve" \
     --data-urlencode "email=admin@vulnfrog.local" \
-    --data-urlencode "password=${DEMO_PASSWORD}" \
+    --data-urlencode "password=${ADMIN_PASSWORD}" \
     --data-urlencode "workspace_id=")" || fail "POST /oauth/authorize failed"
 [ "${AUTH_POST_CODE}" = "302" ] || fail "POST /oauth/authorize returned HTTP ${AUTH_POST_CODE}, want 302"
 for headers in "${WORK_DIR}/oauth-authorize-get.headers" "${WORK_DIR}/oauth-authorize-post.headers"; do
@@ -1587,8 +2259,8 @@ EMPTY_KEY="$(printf '%s\n' "${EMPTY_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | 
 [ -n "${EMPTY_KEY}" ] || fail "empty workspace key create did not print a vfk_ key"
 printf '%s\n' "${EMPTY_KEY_OUT}" | grep -q 'workspace: ws_evidence-empty' || fail "empty workspace key was not scoped to ws_evidence-empty"
 
-# A non-demo server must fail fast when VULNFROG_SESSION_SECRET is unset.
-if NOSECRET_OUT="$(env -u VULNFROG_SESSION_SECRET -u VULNFROG_DEMO "$CLI_BIN" serve \
+# A server must fail fast when VULNFROG_SESSION_SECRET is unset.
+if NOSECRET_OUT="$(env -u VULNFROG_SESSION_SECRET "$CLI_BIN" serve \
     --listen "127.0.0.1:${BOOT_PORT}" --base-url "${BOOT_URL}" \
     --db "${WORK_DIR}/bootstrap-nosecret.db" --log-dir "${WORK_DIR}/bootstrap-nosecret-logs" 2>&1)"; then
     fail "vulnfrog serve started without VULNFROG_SESSION_SECRET"

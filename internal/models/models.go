@@ -791,7 +791,6 @@ type FleetOverview struct {
 	Hosts                 []Host              `json:"hosts"`
 	TopToxicFindings      []Finding           `json:"top_toxic_findings"`
 	RecentDrift           []DriftEvent        `json:"recent_drift"`
-	DemoMode              bool                `json:"demo_mode"`
 	EvidenceConfidence    *EvidenceConfidence `json:"evidence_confidence,omitempty"`
 	OtherWorkspaces       []WorkspaceHint     `json:"other_workspaces,omitempty"`
 }

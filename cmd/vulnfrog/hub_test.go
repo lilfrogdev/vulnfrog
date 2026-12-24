@@ -37,10 +37,10 @@ func clearHubEnv(t *testing.T) {
 	for _, key := range []string{
 		"VULNFROG_ADMIN_EMAIL",
 		"VULNFROG_ADMIN_PASSWORD",
+		"VULNFROG_DEMO",
 		"VULNFROG_DB_PATH",
 		"VULNFROG_BASE_URL",
 		"VULNFROG_PUBLIC_URL",
-		"VULNFROG_DEMO",
 		"VULNFROG_LISTEN_ADDR",
 		"VULNFROG_LOG_RETENTION_DAYS",
 		"VULNFROG_SESSION_SECRET",
@@ -58,6 +58,54 @@ func clearHubEnv(t *testing.T) {
 		t.Setenv(key, "")
 		_ = os.Unsetenv(key)
 	}
+}
+
+func TestServeRejectsLegacyDemoBeforeOpeningDB(t *testing.T) {
+	runCaptured := func(t *testing.T, args []string) (int, string) {
+		t.Helper()
+		var out, errOut, logOut bytes.Buffer
+		prev := log.Writer()
+		log.SetOutput(&logOut)
+		defer log.SetOutput(prev)
+		code := runServerServe(args, &out, &errOut)
+		return code, errOut.String() + logOut.String()
+	}
+	t.Run("yaml", func(t *testing.T) {
+		clearHubEnv(t)
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "legacy-demo.db")
+		cfgPath := filepath.Join(dir, "server.yaml")
+		body := "server:\n  demo: true\n  db_path: " + dbPath + "\n  session_secret: \"0123456789abcdef0123456789abcdef\"\n"
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, combined := runCaptured(t, []string{"--config", cfgPath})
+		if code == 0 {
+			t.Fatalf("runServerServe succeeded for legacy server.demo: true")
+		}
+		if !strings.Contains(combined, "demo mode was removed") {
+			t.Fatalf("expected demo removal message, got output: %s", combined)
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("expected database %s not to be created on rejected legacy demo config, stat err=%v", dbPath, err)
+		}
+	})
+	t.Run("env", func(t *testing.T) {
+		clearHubEnv(t)
+		dbPath := filepath.Join(t.TempDir(), "legacy-demo-env.db")
+		t.Setenv("VULNFROG_DEMO", "true")
+		t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+		code, combined := runCaptured(t, []string{"--db", dbPath})
+		if code == 0 {
+			t.Fatalf("runServerServe succeeded for VULNFROG_DEMO=true")
+		}
+		if !strings.Contains(combined, "demo mode was removed") {
+			t.Fatalf("expected demo removal message, got output: %s", combined)
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("expected database %s not to be created on rejected VULNFROG_DEMO, stat err=%v", dbPath, err)
+		}
+	})
 }
 
 func TestInitBootstrapsAdminAndAdminKey(t *testing.T) {
@@ -242,31 +290,6 @@ func TestBaseURLFlagOverridesInvalidConfiguredBaseURL(t *testing.T) {
 				}
 			})
 		})
-	}
-}
-
-func TestLogDemoBannerShellQuotesArguments(t *testing.T) {
-	var buf bytes.Buffer
-	origOut := log.Writer()
-	origFlags := log.Flags()
-	log.SetOutput(&buf)
-	log.SetFlags(0)
-	t.Cleanup(func() {
-		log.SetOutput(origOut)
-		log.SetFlags(origFlags)
-	})
-
-	logDemoBanner("https://demo.example.com", "/tmp/my db'$(id).db", "admin@example.com", "pw", "vfk_a'b$c", true)
-	out := buf.String()
-	if !strings.Contains(out, "export VULNFROG_URL='https://demo.example.com' VULNFROG_API_KEY='vfk_a'\\''b$c'") {
-		t.Fatalf("demo banner did not quote env exports:\n%s", out)
-	}
-
-	buf.Reset()
-	logDemoBanner("https://demo.example.com", "/tmp/my db'$(id).db", "", "", "", false)
-	out = buf.String()
-	if !strings.Contains(out, "vulnfrog server key create --db '/tmp/my db'\\''$(id).db' --name demo") {
-		t.Fatalf("demo banner did not quote db path:\n%s", out)
 	}
 }
 
@@ -904,10 +927,6 @@ func TestValidateServeStartup(t *testing.T) {
 			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
 		},
 		{
-			name: "demo mode skips secret requirement",
-			cfg:  config.HubConfig{Demo: true, BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
-		},
-		{
 			name: "allow http bootstrap over plaintext non-loopback warns",
 			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://hub.internal:8080", ListenAddr: ":8080", AllowHTTPBootstrap: true},
 			want: []string{"allow_http_bootstrap"},
@@ -945,16 +964,8 @@ func TestValidateServeStartupRejectsShortHMACSecrets(t *testing.T) {
 		cfg  config.HubConfig
 	}{
 		{
-			name: "non-demo",
+			name: "short session secret",
 			cfg:  config.HubConfig{SessionSecret: "short", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
-		},
-		{
-			name: "explicit demo secret",
-			cfg:  config.HubConfig{Demo: true, SessionSecret: "short", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
-		},
-		{
-			name: "whitespace-only demo secret",
-			cfg:  config.HubConfig{Demo: true, SessionSecret: "   ", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
 		},
 	}
 	for _, tc := range cases {
@@ -1023,56 +1034,6 @@ func TestWakeupCanonicalBaseURLValidation(t *testing.T) {
 		if err := validateWakeupCanonicalBaseURL(invalid); err == nil {
 			t.Errorf("validateWakeupCanonicalBaseURL(%q) = nil, want error", invalid)
 		}
-	}
-}
-
-func TestApplyDemoDefaultsBindsLoopback(t *testing.T) {
-	defaults := config.DefaultHubConfig()
-
-	cfg := defaults
-	cfg.Demo = true
-	applyDemoDefaults(&cfg, false)
-	if cfg.ListenAddr != "127.0.0.1:8080" {
-		t.Fatalf("listen addr = %q, want 127.0.0.1:8080", cfg.ListenAddr)
-	}
-	if cfg.BaseURL != "http://127.0.0.1:8080" {
-		t.Fatalf("base url = %q, want http://127.0.0.1:8080", cfg.BaseURL)
-	}
-
-	explicitDefault := defaults
-	explicitDefault.Demo = true
-	applyDemoDefaults(&explicitDefault, true)
-	if explicitDefault.ListenAddr != defaults.ListenAddr {
-		t.Fatalf("explicit default listen addr = %q, want preserved %q", explicitDefault.ListenAddr, defaults.ListenAddr)
-	}
-
-	explicitCustom := defaults
-	explicitCustom.Demo = true
-	explicitCustom.ListenAddr = ":9090"
-	applyDemoDefaults(&explicitCustom, true)
-	if explicitCustom.ListenAddr != ":9090" {
-		t.Fatalf("custom listen addr = %q, want :9090", explicitCustom.ListenAddr)
-	}
-
-	nonDemo := defaults
-	applyDemoDefaults(&nonDemo, false)
-	if nonDemo.ListenAddr != defaults.ListenAddr {
-		t.Fatalf("non-demo listen addr = %q, want %q", nonDemo.ListenAddr, defaults.ListenAddr)
-	}
-}
-
-func TestValidateServeStartupWarnsOnNonLoopbackDemo(t *testing.T) {
-	for _, listen := range []string{":8080", "0.0.0.0:8080"} {
-		t.Run(listen, func(t *testing.T) {
-			cfg := config.HubConfig{Demo: true, BaseURL: "http://127.0.0.1:8080", ListenAddr: listen}
-			var stderr bytes.Buffer
-			if err := validateServeStartup(&cfg, &stderr); err != nil {
-				t.Fatalf("validateServeStartup error: %v", err)
-			}
-			if !strings.Contains(stderr.String(), "non-loopback") || !strings.Contains(stderr.String(), listen) {
-				t.Fatalf("demo warning missing for %q:\n%s", listen, stderr.String())
-			}
-		})
 	}
 }
 
@@ -1960,11 +1921,12 @@ func TestOfflineAdminCommandsIgnoreShortSessionSecret(t *testing.T) {
 func TestServeProofSigningKeyFlagValidation(t *testing.T) {
 	t.Run("configured but empty path fails startup", func(t *testing.T) {
 		clearHubEnv(t)
+		t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
 		t.Setenv("VULNFROG_PROOF_SIGNING_KEY_FILE", "")
 		_ = os.Unsetenv("VULNFROG_PROOF_SIGNING_KEY_FILE")
 		dbPath := filepath.Join(t.TempDir(), "hub.db")
 		var out, errOut bytes.Buffer
-		code := runServerServe([]string{"--demo", "--db", dbPath, "--proof-signing-key="}, &out, &errOut)
+		code := runServerServe([]string{"--db", dbPath, "--proof-signing-key="}, &out, &errOut)
 		if code == 0 {
 			t.Fatalf("serve accepted empty --proof-signing-key")
 		}
@@ -1978,6 +1940,7 @@ func TestServeProofSigningKeyFlagValidation(t *testing.T) {
 
 	t.Run("invalid key file fails startup", func(t *testing.T) {
 		clearHubEnv(t)
+		t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
 		t.Setenv("VULNFROG_PROOF_SIGNING_KEY_FILE", "")
 		_ = os.Unsetenv("VULNFROG_PROOF_SIGNING_KEY_FILE")
 		keyPath := filepath.Join(t.TempDir(), "bad-key.pem")
@@ -1986,7 +1949,7 @@ func TestServeProofSigningKeyFlagValidation(t *testing.T) {
 		}
 		dbPath := filepath.Join(t.TempDir(), "hub.db")
 		var out, errOut bytes.Buffer
-		code := runServerServe([]string{"--demo", "--db", dbPath, "--proof-signing-key", keyPath}, &out, &errOut)
+		code := runServerServe([]string{"--db", dbPath, "--proof-signing-key", keyPath}, &out, &errOut)
 		if code == 0 {
 			t.Fatalf("serve accepted invalid proof signing key")
 		}
@@ -1998,9 +1961,10 @@ func TestServeProofSigningKeyFlagValidation(t *testing.T) {
 
 func TestServeRejectsNonLoopbackMetricsListenBeforeDatabase(t *testing.T) {
 	clearHubEnv(t)
+	t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 	var out, errOut bytes.Buffer
-	code := runServerServe([]string{"--demo", "--db", dbPath, "--metrics-listen", "0.0.0.0:9091"}, &out, &errOut)
+	code := runServerServe([]string{"--db", dbPath, "--metrics-listen", "0.0.0.0:9091"}, &out, &errOut)
 	if code != 1 {
 		t.Fatalf("serve exit code = %d, want 1 (stderr: %s)", code, errOut.String())
 	}

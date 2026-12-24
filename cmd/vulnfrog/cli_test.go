@@ -215,7 +215,7 @@ func newTestHub(t *testing.T) *testHub {
 		PostureScore: 74, HostCount: 3, OnlineHosts: 2, OfflineHosts: 1,
 		FindingCounts:    models.SeverityCounts{Critical: 1, High: 2, Medium: 1},
 		ExposedPortCount: 2, ToxicComboCount: 1,
-		Hosts: hosts, TopToxicFindings: findings[:1], DemoMode: false,
+		Hosts: hosts, TopToxicFindings: findings[:1],
 	}
 
 	compliance := models.ComplianceSummary{

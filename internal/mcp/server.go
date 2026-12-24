@@ -56,7 +56,6 @@ type Options struct {
 	LogStore               logstore.LogStore
 	Wakeups                *wakeups.Dispatcher
 	AnalysisPending        func(workspaceID string, hostIDs []string) int
-	DemoMode               bool
 	AirgapMode             bool
 	DisableOSVNetwork      bool
 	AdvisoryHealth         func() service.AdvisoryHealth
@@ -125,7 +124,7 @@ func NewServer(opts Options) *Server {
 	if s.services == nil {
 		s.services = service.New(service.Options{
 			Store: s.store, LogStore: s.logStore,
-			DemoMode: opts.DemoMode, AirgapMode: opts.AirgapMode,
+			AirgapMode:        opts.AirgapMode,
 			DisableOSVNetwork: opts.DisableOSVNetwork, IsKEV: s.isKEV,
 			AnalysisPending: opts.AnalysisPending, AdvisoryHealth: opts.AdvisoryHealth,
 			StaleSnapshotThreshold: opts.StaleSnapshotThreshold,
