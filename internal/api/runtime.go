@@ -428,7 +428,7 @@ func (s *Server) handleRuntimeSummary(w http.ResponseWriter, r *http.Request, p 
 		RecentDetections: []models.RuntimeEvent{},
 	}
 	hosts = filterHostsByID(hosts, hostFilter)
-	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
+	snapshots, err := s.latestSnapshotProjections(ctx, p.WorkspaceID, hosts, store.SnapshotProjectionRuntime)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
 		return

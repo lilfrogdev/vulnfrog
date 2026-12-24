@@ -80,6 +80,57 @@ func (s *SQLiteStore) ClaimPendingDeliveries(ctx context.Context, now time.Time,
 	return s.ClaimPendingDeliveriesByKinds(ctx, nil, now, leaseDuration, limit)
 }
 
+func claimPendingDeliveriesQuery(kinds []string, now time.Time, limit int) (string, []any) {
+	capLimit := min(limit, 100)
+	stamp := formatTime(now)
+	scope := ""
+	var kindArgs []any
+	if len(kinds) > 0 {
+		placeholders := make([]string, len(kinds))
+		for i, kind := range kinds {
+			placeholders[i] = "?"
+			kindArgs = append(kindArgs, kind)
+		}
+		scope = ` AND kind IN (` + strings.Join(placeholders, ",") + `)`
+	}
+	query := `WITH all_rows AS MATERIALIZED (
+SELECT ` + deliveryColumns + ` FROM (
+ SELECT ` + deliveryColumns + ` FROM delivery_outbox
+ WHERE status='pending' AND next_attempt_at<=?` + scope + `
+ ORDER BY next_attempt_at, created_at, id
+ LIMIT ?
+)
+UNION ALL
+SELECT ` + deliveryColumns + ` FROM (
+ SELECT ` + deliveryColumns + ` FROM delivery_outbox
+ WHERE status='leased' AND lease_until IS NULL` + scope + `
+ ORDER BY next_attempt_at, created_at, id
+ LIMIT ?
+)
+UNION ALL
+SELECT ` + deliveryColumns + ` FROM (
+ SELECT ` + deliveryColumns + ` FROM delivery_outbox
+ WHERE status='leased' AND lease_until IS NOT NULL AND lease_until<=?` + scope + `
+ ORDER BY next_attempt_at, created_at, id
+ LIMIT ?
+)
+)
+SELECT ` + deliveryColumns + ` FROM all_rows
+ORDER BY next_attempt_at, created_at, id
+LIMIT ?`
+	args := make([]any, 0, 6+3*len(kindArgs))
+	args = append(args, stamp)
+	args = append(args, kindArgs...)
+	args = append(args, capLimit)
+	args = append(args, kindArgs...)
+	args = append(args, capLimit)
+	args = append(args, stamp)
+	args = append(args, kindArgs...)
+	args = append(args, capLimit)
+	args = append(args, capLimit)
+	return query, args
+}
+
 func (s *SQLiteStore) ClaimPendingDeliveriesByKinds(ctx context.Context, kinds []string, now time.Time, leaseDuration time.Duration, limit int) ([]models.DeliveryOutboxItem, error) {
 	if limit <= 0 {
 		limit = 16
@@ -90,19 +141,7 @@ func (s *SQLiteStore) ClaimPendingDeliveriesByKinds(ctx context.Context, kinds [
 	}
 	defer tx.Rollback()
 	stamp := formatTime(now)
-	query := `SELECT ` + deliveryColumns + ` FROM delivery_outbox
- WHERE ((status='pending' AND next_attempt_at<=?) OR (status='leased' AND (lease_until IS NULL OR lease_until<=?)))`
-	args := []any{stamp, stamp}
-	if len(kinds) > 0 {
-		placeholders := make([]string, len(kinds))
-		for i, kind := range kinds {
-			placeholders[i] = "?"
-			args = append(args, kind)
-		}
-		query += ` AND kind IN (` + strings.Join(placeholders, ",") + `)`
-	}
-	query += ` ORDER BY next_attempt_at,created_at,id LIMIT ?`
-	args = append(args, min(limit, 100))
+	query, args := claimPendingDeliveriesQuery(kinds, now, limit)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

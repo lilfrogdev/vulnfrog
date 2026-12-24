@@ -160,14 +160,22 @@ func (s *FleetService) GetOverviewWithOptions(ctx context.Context, workspaceID s
 		o.AnalysisPending = max(o.AnalysisPending, *in.AnalysisPendingOverride)
 	}
 	if p.CanReadFindings {
-		overview, err := s.opts.Store.GetFleetFindingOverview(ctx, workspaceID, store.FindingFilter{Status: models.FindingStatusOpen, Categories: auth.VisibleFindingCategories(p), Tags: opts.Tags}, 8)
-		if err != nil {
-			return models.FleetOverview{}, err
+		if len(opts.Tags) == 0 || len(ids) > 0 {
+			filter := store.FindingFilter{Status: models.FindingStatusOpen, Categories: auth.VisibleFindingCategories(p)}
+			if len(opts.Tags) > 0 {
+				filter.HostIDs = ids
+			} else {
+				filter.Tags = opts.Tags
+			}
+			overview, err := s.opts.Store.GetFleetFindingOverview(ctx, workspaceID, filter, 8)
+			if err != nil {
+				return models.FleetOverview{}, err
+			}
+			o.FindingCounts = overview.Counts
+			o.ToxicComboCount = overview.ToxicComboCount
+			o.TopToxicFindings = auth.FilterFindings(overview.TopToxicFindings, p)
+			analyzer.EnrichFindingsCompliance(o.TopToxicFindings, now, s.opts.IsKEV)
 		}
-		o.FindingCounts = overview.Counts
-		o.ToxicComboCount = overview.ToxicComboCount
-		o.TopToxicFindings = auth.FilterFindings(overview.TopToxicFindings, p)
-		analyzer.EnrichFindingsCompliance(o.TopToxicFindings, now, s.opts.IsKEV)
 	}
 	if p.CanReadSnapshot {
 		in.Summaries, in.Snapshots, err = s.loadSummaries(ctx, workspaceID, o.Hosts, ids, false)

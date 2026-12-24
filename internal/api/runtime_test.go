@@ -165,7 +165,7 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 		"agent_wakeups", "alert_channels", "alert_events", "analysis_jobs", "api_keys", "auth_sessions",
 		"case_changes", "case_findings", "case_proofs", "cases",
 		"delivery_outbox", "drift_events", "enrollment_tokens",
-		"findings", "governance_chain", "governance_chain_dead_letters", "governance_chain_meta", "host_pairings", "host_tags", "hosts",
+		"findings", "governance_chain", "governance_chain_dead_letters", "governance_chain_meta", "host_pairings", "host_snapshot_projections", "host_tags", "hosts",
 		"inventory_containers", "inventory_packages", "inventory_services",
 		"maintenance_windows",
 		"mcp_signal_heads", "mcp_signals",

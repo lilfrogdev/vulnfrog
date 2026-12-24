@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -3564,6 +3566,1381 @@ func TestWALReadPoolPostureSummaryAndMoveHostSuppressionCache(t *testing.T) {
 	}
 }
 
+func explainPlanDetails(t *testing.T, s *SQLiteStore, query string, args ...any) string {
+	t.Helper()
+	rows, err := s.db.QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("explain query plan: %v", err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			t.Fatalf("scan query plan: %v", err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate query plan: %v", err)
+	}
+	return strings.Join(details, " | ")
+}
+
+func listFindingsPlanQuery(filter store.FindingFilter) (string, []any) {
+	whereOrder, args := listFindingsWhereOrder(models.DefaultWorkspaceID, filter)
+	return selectFindingRowsSQL(whereOrder, 10), append(args, 10)
+}
+
+func TestListFindingsQueryPlans(t *testing.T) {
+	ctx := context.Background()
+	s := newFreshTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "h_plan_1", "plan-1")
+	mustHost(t, s, ws, "h_plan_2", "plan-2")
+	for i := 3; i <= 12; i++ {
+		id := fmt.Sprintf("h_plan_%d", i)
+		mustHost(t, s, ws, id, "plan-"+fmt.Sprint(i))
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin seed: %v", err)
+	}
+	now := ts(2026, 5, 1, 10, 0, 0)
+	for i := 0; i < 240; i++ {
+		hostID := fmt.Sprintf("h_plan_%d", i%12+1)
+		category := string(models.CategoryExposure)
+		if i%6 == 0 {
+			category = string(models.CategoryToxicCombo)
+		}
+		severity := models.SeverityHigh
+		if i%8 == 0 {
+			severity = models.SeverityCritical
+		}
+		status := string(models.FindingStatusResolved)
+		if i%4 == 0 {
+			status = string(models.FindingStatusOpen)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO findings(id, workspace_id, host_id, snapshot_id, fingerprint, rule_id, category, severity, severity_rank, status, title, description, evidence_json, remediation, remediation_cmd, toxic_factors_json, cve_ids_json, port, service, first_seen_at, last_seen_at, resolved_at)
+			 VALUES(?, ?, ?, '', ?, 'rule', ?, ?, ?, ?, 'title', '', '{}', '', '', '[]', '[]', 0, '', ?, ?, NULL)`,
+			fmt.Sprintf("f_plan_%03d", i), ws, hostID, fmt.Sprintf("fp_plan_%03d", i), category, severity, models.SeverityRank(severity), status, formatTime(now), formatTime(now)); err != nil {
+			t.Fatalf("seed finding %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit seed: %v", err)
+	}
+
+	checkPlans := func(phase string) {
+		t.Helper()
+		singleStatus := store.FindingFilter{HostID: "h_plan_1", Status: models.FindingStatusOpen}
+		query, args := listFindingsPlanQuery(singleStatus)
+		plan := explainPlanDetails(t, s, query, args...)
+		if !strings.Contains(plan, "idx_findings_ws_status") || strings.Contains(plan, "idx_findings_ws_status_rank") {
+			t.Fatalf("%s single-host status plan = %s, want idx_findings_ws_status without rank index", phase, plan)
+		}
+
+		singleHostID := store.FindingFilter{HostIDs: []string{"h_plan_1"}}
+		where, _ := findingWhere(ws, singleHostID)
+		if strings.Contains(where, " IN ") || !strings.Contains(where, "f.host_id = ?") {
+			t.Fatalf("%s single HostIDs where = %s, want equality predicate", phase, where)
+		}
+		query, args = listFindingsPlanQuery(singleHostID)
+		plan = explainPlanDetails(t, s, query, args...)
+		if !strings.Contains(plan, "idx_findings_host") || strings.Contains(plan, "idx_findings_ws_status_rank") {
+			t.Fatalf("%s single-host no-status plan = %s, want idx_findings_host without rank index", phase, plan)
+		}
+
+		workspaceWide := store.FindingFilter{Status: models.FindingStatusOpen}
+		query, args = listFindingsPlanQuery(workspaceWide)
+		plan = explainPlanDetails(t, s, query, args...)
+		if !strings.Contains(plan, "idx_findings_ws_status_rank") {
+			t.Fatalf("%s workspace-wide plan = %s, want idx_findings_ws_status_rank", phase, plan)
+		}
+
+		overviewWhereOrder, overviewArgs := fleetFindingOverviewTopWhereOrder(ws, store.FindingFilter{})
+		overviewQuery := selectFindingRowsSQL(overviewWhereOrder, 10)
+		overviewArgs = append(overviewArgs, 10)
+		plan = explainPlanDetails(t, s, overviewQuery, overviewArgs...)
+		if !strings.Contains(plan, "idx_findings_overview_top") {
+			t.Fatalf("%s overview top plan = %s, want idx_findings_overview_top", phase, plan)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s overview top plan = %s, want no temp B-tree", phase, plan)
+		}
+
+		singleOverviewWhereOrder, singleOverviewArgs := fleetFindingOverviewTopWhereOrder(ws, store.FindingFilter{HostID: "h_plan_1"})
+		singleOverviewQuery := selectFindingRowsSQL(singleOverviewWhereOrder, 10)
+		singleOverviewArgs = append(singleOverviewArgs, 10)
+		plan = explainPlanDetails(t, s, singleOverviewQuery, singleOverviewArgs...)
+		if !strings.Contains(plan, "idx_findings_ws_status") || strings.Contains(plan, "idx_findings_overview_top") {
+			t.Fatalf("%s single-host overview top plan = %s, want idx_findings_ws_status without overview index", phase, plan)
+		}
+	}
+
+	checkPlans("before ANALYZE")
+	if _, err := s.db.ExecContext(ctx, `ANALYZE`); err != nil {
+		t.Fatalf("ANALYZE: %v", err)
+	}
+	checkPlans("after ANALYZE")
+
+	// Verify single-host and workspace-wide overview return identical top-8 findings on ties.
+	tieWS := "ws_overview_tie"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: tieWS, Name: "Tie"}); err != nil {
+		t.Fatalf("ensure tie ws: %v", err)
+	}
+	mustHost(t, s, tieWS, "h_tie", "tie-host")
+	tieAt := ts(2026, 5, 2, 12, 0, 0)
+	tieFindings := make([]models.Finding, 0, 16)
+	for i := 0; i < 8; i++ {
+		tieFindings = append(tieFindings, models.Finding{
+			ID: fmt.Sprintf("f_ssh_%02d", i), Fingerprint: fmt.Sprintf("fp_ssh_%02d", i),
+			RuleID: "ssh-rule", Category: models.CategorySSH, Severity: models.SeverityHigh, Title: "ssh",
+		})
+	}
+	for i := 0; i < 8; i++ {
+		tieFindings = append(tieFindings, models.Finding{
+			ID: fmt.Sprintf("f_cve_%02d", i), Fingerprint: fmt.Sprintf("fp_cve_%02d", i),
+			RuleID: "cve-rule", Category: models.CategoryCVE, Severity: models.SeverityHigh, Title: "cve",
+		})
+	}
+	if _, err := s.ReplaceHostFindings(ctx, tieWS, "h_tie", tieFindings, tieAt); err != nil {
+		t.Fatalf("seed tie findings: %v", err)
+	}
+	wsOv, err := s.GetFleetFindingOverview(ctx, tieWS, store.FindingFilter{}, 8)
+	if err != nil {
+		t.Fatalf("workspace overview: %v", err)
+	}
+	hostOv, err := s.GetFleetFindingOverview(ctx, tieWS, store.FindingFilter{HostID: "h_tie"}, 8)
+	if err != nil {
+		t.Fatalf("host overview: %v", err)
+	}
+	if len(wsOv.TopToxicFindings) != 8 || len(hostOv.TopToxicFindings) != 8 {
+		t.Fatalf("tie overview lens = %d, %d; want 8, 8", len(wsOv.TopToxicFindings), len(hostOv.TopToxicFindings))
+	}
+	for i := range wsOv.TopToxicFindings {
+		if wsOv.TopToxicFindings[i].ID != hostOv.TopToxicFindings[i].ID {
+			t.Fatalf("tie overview mismatch at %d: ws=%s host=%s", i, wsOv.TopToxicFindings[i].ID, hostOv.TopToxicFindings[i].ID)
+		}
+	}
+	sameTimePlan := explainPlanDetails(t, s, snapshotPruneCandidateSameTimeQuery, formatTime(tieAt), 0, 500)
+	if !strings.Contains(sameTimePlan, "idx_snapshots_created_at") || !strings.Contains(sameTimePlan, "rowid>?") {
+		t.Fatalf("same-time prune plan = %s, want idx_snapshots_created_at with rowid>? seek", sameTimePlan)
+	}
+}
+
+func TestSnapshotEvidenceMetaCascadeDeletesWithIndex(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "h_cascade", "cascade")
+	now := ts(2026, 5, 2, 10, 0, 0)
+	meta := &models.SnapshotEvidenceMeta{
+		EvidenceEpoch:  "epoch-1",
+		CollectorsJSON: "{}",
+		CreatedMs:      now.UnixMilli(),
+	}
+	if _, _, err := s.AcceptSnapshotWithEvidenceAtomic(ctx, ws,
+		models.Host{ID: "h_cascade", Hostname: "cascade"},
+		models.Snapshot{ID: "snap_cascade", CreatedAt: now, CollectedAt: now},
+		nil, nil, meta, false, "", 0); err != nil {
+		t.Fatalf("accept snapshot with evidence: %v", err)
+	}
+	plan := explainPlanDetails(t, s,
+		`SELECT workspace_id FROM snapshot_evidence_meta WHERE snapshot_id = ?`, "snap_cascade")
+	if !strings.Contains(plan, "idx_snapshot_evidence_meta_snapshot") {
+		t.Fatalf("snapshot evidence lookup plan = %s, want idx_snapshot_evidence_meta_snapshot", plan)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM snapshot_evidence_meta WHERE snapshot_id = ?`, "snap_cascade").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("evidence meta count before delete = %d, err=%v, want 1", count, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM snapshots WHERE workspace_id = ? AND id = ?`, ws, "snap_cascade"); err != nil {
+		t.Fatalf("delete snapshot: %v", err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM snapshot_evidence_meta WHERE snapshot_id = ?`, "snap_cascade").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("evidence meta count after cascade delete = %d, err=%v, want 0", count, err)
+	}
+}
+
+func TestSelectiveFindingPreloadParity(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_parity", "parity")
+
+	t0 := ts(2026, 4, 1, 10, 0, 0)
+	t1 := ts(2026, 4, 2, 10, 0, 0)
+	t2 := ts(2026, 4, 3, 10, 0, 0)
+	t3 := ts(2026, 4, 4, 10, 0, 0)
+	t4 := ts(2026, 4, 5, 10, 0, 0)
+
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, Fingerprint: "fp-sup-wild", Reason: "global", CreatedBy: "tester"}); err != nil {
+		t.Fatalf("upsert wildcard suppression: %v", err)
+	}
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, HostID: "host_parity", Fingerprint: "fp-sup-host", Reason: "host", CreatedBy: "tester"}); err != nil {
+		t.Fatalf("upsert host suppression: %v", err)
+	}
+
+	byFP := func(list []models.Finding) map[string]models.Finding {
+		out := make(map[string]models.Finding, len(list))
+		for _, f := range list {
+			out[f.Fingerprint] = f
+		}
+		return out
+	}
+
+	initial := []models.Finding{
+		{Fingerprint: "fp-reopen", Title: "reopen", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-keep", Title: "keep", Severity: models.SeverityMedium, Category: models.CategoryExposure},
+		{Fingerprint: "fp-kev", Title: "kev", Severity: models.SeverityHigh, Category: models.CategoryCVE, Evidence: map[string]any{"kev": false}},
+		{Fingerprint: "fp-log", Title: "log", Severity: models.SeverityHigh, Category: models.CategoryLogs},
+		{Fingerprint: "fp-runtime", Title: "runtime", Severity: models.SeverityHigh, Category: models.CategoryRuntime},
+		{Fingerprint: "fp-sup-wild", Title: "wild", Severity: models.SeverityLow, Category: models.CategoryExposure},
+		{Fingerprint: "fp-sup-host", Title: "host", Severity: models.SeverityLow, Category: models.CategoryExposure},
+	}
+	out, err := s.ReplaceHostFindings(ctx, ws, "host_parity", initial, t0)
+	if err != nil {
+		t.Fatalf("initial replace: %v", err)
+	}
+	initByFP := byFP(out)
+	for _, fp := range []string{"fp-reopen", "fp-keep", "fp-kev", "fp-log", "fp-runtime"} {
+		f := initByFP[fp]
+		if f.ID == "" || f.Status != models.FindingStatusOpen || f.Suppression != nil {
+			t.Fatalf("initial %s = %+v", fp, f)
+		}
+		assertTime(t, fp+" initial first seen", f.FirstSeenAt, t0)
+		assertTime(t, fp+" initial last seen", f.LastSeenAt, t0)
+	}
+	for _, fp := range []string{"fp-sup-wild", "fp-sup-host"} {
+		f := initByFP[fp]
+		if f.Status != models.FindingStatusSuppressed || f.Suppression == nil {
+			t.Fatalf("initial suppressed %s = %+v", fp, f)
+		}
+	}
+
+	out, err = s.ReplaceHostFindings(ctx, ws, "host_parity", []models.Finding{
+		{Fingerprint: "fp-keep", Title: "keep", Severity: models.SeverityMedium, Category: models.CategoryExposure},
+		{Fingerprint: "fp-kev", Title: "kev", Severity: models.SeverityHigh, Category: models.CategoryCVE, Evidence: map[string]any{"kev": false}},
+		{Fingerprint: "fp-sup-wild", Title: "wild", Severity: models.SeverityLow, Category: models.CategoryExposure},
+		{Fingerprint: "fp-sup-host", Title: "host", Severity: models.SeverityLow, Category: models.CategoryExposure},
+	}, t1)
+	if err != nil {
+		t.Fatalf("second replace: %v", err)
+	}
+	secondByFP := byFP(out)
+	resolved, err := s.GetFindingByFingerprint(ctx, ws, "fp-reopen")
+	if err != nil || resolved.Status != models.FindingStatusResolved || resolved.ID != initByFP["fp-reopen"].ID || resolved.ResolvedAt == nil {
+		t.Fatalf("fp-reopen after omission = %+v, err=%v", resolved, err)
+	}
+	assertTime(t, "fp-reopen resolved at", *resolved.ResolvedAt, t1)
+	if got := secondByFP["fp-keep"]; got.ID != initByFP["fp-keep"].ID || got.Status != models.FindingStatusOpen {
+		t.Fatalf("fp-keep after second replace = %+v", got)
+	}
+	assertTime(t, "fp-keep first seen", secondByFP["fp-keep"].FirstSeenAt, t0)
+	assertTime(t, "fp-keep last seen", secondByFP["fp-keep"].LastSeenAt, t1)
+	for _, fp := range []string{"fp-log", "fp-runtime"} {
+		got, err := s.GetFindingByFingerprint(ctx, ws, fp)
+		if err != nil || got.Status != models.FindingStatusOpen || got.ResolvedAt != nil || got.ID != initByFP[fp].ID {
+			t.Fatalf("%s exemption broken: %+v, err=%v", fp, got, err)
+		}
+		assertTime(t, fp+" first seen", got.FirstSeenAt, t0)
+		assertTime(t, fp+" last seen", got.LastSeenAt, t0)
+	}
+	for _, fp := range []string{"fp-sup-wild", "fp-sup-host"} {
+		got := secondByFP[fp]
+		if got.Status != models.FindingStatusSuppressed || got.Suppression == nil || got.ID != initByFP[fp].ID {
+			t.Fatalf("suppressed %s after second replace = %+v", fp, got)
+		}
+	}
+
+	out, err = s.ReplaceHostFindings(ctx, ws, "host_parity", []models.Finding{
+		{Fingerprint: "fp-keep", Title: "keep", Severity: models.SeverityMedium, Category: models.CategoryExposure},
+		{Fingerprint: "fp-kev", Title: "kev", Severity: models.SeverityHigh, Category: models.CategoryCVE, KEV: true},
+		{Fingerprint: "fp-reopen", Title: "reopen", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-sup-wild", Title: "wild", Severity: models.SeverityLow, Category: models.CategoryExposure},
+		{Fingerprint: "fp-sup-host", Title: "host", Severity: models.SeverityLow, Category: models.CategoryExposure},
+	}, t2)
+	if err != nil {
+		t.Fatalf("third replace: %v", err)
+	}
+	thirdByFP := byFP(out)
+	reopened := thirdByFP["fp-reopen"]
+	if reopened.ID != initByFP["fp-reopen"].ID || reopened.Status != models.FindingStatusOpen || reopened.ResolvedAt != nil {
+		t.Fatalf("reopened fp-reopen = %+v", reopened)
+	}
+	assertTime(t, "reopened first seen", reopened.FirstSeenAt, t2)
+	assertTime(t, "reopened last seen", reopened.LastSeenAt, t2)
+	kev := thirdByFP["fp-kev"]
+	if ev, _ := kev.Evidence["kev"].(bool); !ev {
+		t.Fatalf("kev promotion not persisted in evidence: %+v", kev.Evidence)
+	}
+	signals := readSignals(t, s, ws, store.SignalKindCVEKEV)
+	promoted := false
+	for _, rec := range signals {
+		if rec.FindingID == initByFP["fp-kev"].ID && rec.ChangeKind == store.SignalChangeKEVPromoted {
+			promoted = true
+		}
+	}
+	if !promoted {
+		t.Fatalf("kev promotion signal missing from %+v", signals)
+	}
+	for _, fp := range []string{"fp-log", "fp-runtime"} {
+		got, err := s.GetFindingByFingerprint(ctx, ws, fp)
+		if err != nil || got.Status != models.FindingStatusOpen || got.ID != initByFP[fp].ID {
+			t.Fatalf("%s after full replace = %+v, err=%v", fp, got, err)
+		}
+	}
+
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_parity", []models.Finding{
+		{Fingerprint: "fp-reopen", Title: "reopen", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-kev", Title: "kev", Severity: models.SeverityHigh, Category: models.CategoryCVE, KEV: true},
+		{Fingerprint: "fp-sup-wild", Title: "wild", Severity: models.SeverityLow, Category: models.CategoryExposure},
+		{Fingerprint: "fp-sup-host", Title: "host", Severity: models.SeverityLow, Category: models.CategoryExposure},
+	}, t3); err != nil {
+		t.Fatalf("fourth replace: %v", err)
+	}
+	keepResolved, err := s.GetFindingByFingerprint(ctx, ws, "fp-keep")
+	if err != nil || keepResolved.Status != models.FindingStatusResolved || keepResolved.ID != initByFP["fp-keep"].ID {
+		t.Fatalf("fp-keep after omission = %+v, err=%v", keepResolved, err)
+	}
+
+	out, err = s.UpsertFindings(ctx, ws, "host_parity", []models.Finding{
+		{Fingerprint: "fp-keep", Title: "keep", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-kev", Title: "kev", Severity: models.SeverityHigh, Category: models.CategoryCVE, KEV: true},
+		{Fingerprint: "fp-new", Title: "new", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-sup-wild", Title: "wild", Severity: models.SeverityLow, Category: models.CategoryExposure},
+		{Fingerprint: "fp-sup-host", Title: "host", Severity: models.SeverityLow, Category: models.CategoryExposure},
+	}, t4)
+	if err != nil {
+		t.Fatalf("partial upsert: %v", err)
+	}
+	upsertByFP := byFP(out)
+	keepReopened := upsertByFP["fp-keep"]
+	if keepReopened.ID != initByFP["fp-keep"].ID || keepReopened.Status != models.FindingStatusOpen || keepReopened.ResolvedAt != nil {
+		t.Fatalf("reopened fp-keep after upsert = %+v", keepReopened)
+	}
+	assertTime(t, "fp-keep reopened first seen", keepReopened.FirstSeenAt, t4)
+	assertTime(t, "fp-keep reopened last seen", keepReopened.LastSeenAt, t4)
+	keepAgain := upsertByFP["fp-kev"]
+	if keepAgain.ID != initByFP["fp-kev"].ID || keepAgain.Status != models.FindingStatusOpen {
+		t.Fatalf("fp-kev partial upsert = %+v", keepAgain)
+	}
+	assertTime(t, "fp-kev first seen", keepAgain.FirstSeenAt, t0)
+	assertTime(t, "fp-kev last seen", keepAgain.LastSeenAt, t4)
+	newFinding := upsertByFP["fp-new"]
+	if newFinding.ID == "" || newFinding.Status != models.FindingStatusOpen {
+		t.Fatalf("fp-new = %+v", newFinding)
+	}
+	assertTime(t, "fp-new first seen", newFinding.FirstSeenAt, t4)
+	for _, fp := range []string{"fp-sup-wild", "fp-sup-host"} {
+		got := upsertByFP[fp]
+		if got.Status != models.FindingStatusSuppressed || got.Suppression == nil || got.ID != initByFP[fp].ID {
+			t.Fatalf("suppressed %s after partial upsert = %+v", fp, got)
+		}
+		assertTime(t, fp+" suppressed first seen", got.FirstSeenAt, t0)
+		assertTime(t, fp+" suppressed last seen", got.LastSeenAt, t4)
+	}
+
+	earlierOut, err := s.UpsertFindings(ctx, ws, "host_parity", []models.Finding{
+		{Fingerprint: "fp-kev", Title: "kev", Severity: models.SeverityHigh, Category: models.CategoryCVE, KEV: true},
+	}, t4.Add(-time.Hour))
+	if err != nil || len(earlierOut) != 1 {
+		t.Fatalf("monotonic upsert = %+v, err=%v", earlierOut, err)
+	}
+	assertTime(t, "fp-kev monotonic first seen", earlierOut[0].FirstSeenAt, t0)
+	assertTime(t, "fp-kev monotonic last seen", earlierOut[0].LastSeenAt, t4)
+}
+
+func TestSelectiveFindingPreloadChunking(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_chunk", "chunk")
+
+	const total = 520
+	findings := make([]models.Finding, total)
+	for i := range findings {
+		findings[i] = models.Finding{
+			Fingerprint: fmt.Sprintf("fp-chunk-%04d", i),
+			Title:       fmt.Sprintf("chunk-%d", i),
+			Severity:    models.SeverityHigh,
+			Category:    models.CategoryExposure,
+		}
+	}
+	t0 := ts(2026, 4, 10, 10, 0, 0)
+	t1 := ts(2026, 4, 11, 10, 0, 0)
+	t2 := ts(2026, 4, 12, 10, 0, 0)
+
+	out, err := s.ReplaceHostFindings(ctx, ws, "host_chunk", findings, t0)
+	if err != nil || len(out) != total {
+		t.Fatalf("initial chunk replace len=%d err=%v", len(out), err)
+	}
+	ids := make(map[string]string, total)
+	for _, f := range out {
+		ids[f.Fingerprint] = f.ID
+		assertTime(t, "chunk initial first seen", f.FirstSeenAt, t0)
+		assertTime(t, "chunk initial last seen", f.LastSeenAt, t0)
+	}
+
+	out, err = s.UpsertFindings(ctx, ws, "host_chunk", findings, t1)
+	if err != nil || len(out) != total {
+		t.Fatalf("partial chunk upsert len=%d err=%v", len(out), err)
+	}
+	for _, f := range out {
+		if f.ID != ids[f.Fingerprint] {
+			t.Fatalf("chunk partial upsert ID changed for %s: %q != %q", f.Fingerprint, f.ID, ids[f.Fingerprint])
+		}
+		assertTime(t, "chunk partial first seen", f.FirstSeenAt, t0)
+		assertTime(t, "chunk partial last seen", f.LastSeenAt, t1)
+	}
+
+	if _, err := s.ReplaceHostFindings(ctx, ws, "host_chunk", nil, t1.Add(time.Hour)); err != nil {
+		t.Fatalf("resolve all chunks: %v", err)
+	}
+	out, err = s.ReplaceHostFindings(ctx, ws, "host_chunk", findings, t2)
+	if err != nil || len(out) != total {
+		t.Fatalf("reopen chunk replace len=%d err=%v", len(out), err)
+	}
+	for _, f := range out {
+		if f.ID != ids[f.Fingerprint] || f.Status != models.FindingStatusOpen {
+			t.Fatalf("chunk reopen mismatch for %s: %+v want ID %q", f.Fingerprint, f, ids[f.Fingerprint])
+		}
+		assertTime(t, "chunk reopen first seen", f.FirstSeenAt, t2)
+		assertTime(t, "chunk reopen last seen", f.LastSeenAt, t2)
+	}
+}
+
+func TestAdaptiveSuppressionLookup(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "host_adaptive_1", "adaptive-1")
+	mustHost(t, s, ws, "host_adaptive_2", "adaptive-2")
+	t0 := ts(2026, 4, 20, 10, 0, 0)
+
+	insertSup := func(workspaceID, hostID, fp string, expires *time.Time) {
+		t.Helper()
+		var exp any
+		if expires != nil {
+			exp = formatTime(*expires)
+		}
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO suppressions(id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at) VALUES(?, ?, ?, ?, 'reason', 'tester', ?, ?)`,
+			"sup_"+workspaceID+"_"+fp, workspaceID, hostID, fp, exp, formatTime(t0)); err != nil {
+			t.Fatalf("insert suppression %s: %v", fp, err)
+		}
+	}
+	expired := t0.Add(-time.Hour)
+	insertSup(ws, "", "fp-adaptive-wild", nil)
+	insertSup(ws, "host_adaptive_1", "fp-adaptive-host1", nil)
+	insertSup(ws, "host_adaptive_2", "fp-adaptive-host2", nil)
+	insertSup(ws, "", "fp-adaptive-exp", &expired)
+
+	setOf := func(sups []models.Suppression) map[string]models.Suppression {
+		out := make(map[string]models.Suppression, len(sups))
+		for _, sup := range sups {
+			out[sup.Fingerprint] = sup
+		}
+		return out
+	}
+
+	fps := []string{"fp-adaptive-wild", "fp-adaptive-host1", "fp-adaptive-host2", "fp-adaptive-exp", "fp-adaptive-wild"}
+	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), ws, "host_adaptive_1", fps, t0)
+	if err != nil {
+		t.Fatalf("adaptive small host lookup: %v", err)
+	}
+	got := setOf(sups)
+	if len(got) != 2 || got["fp-adaptive-wild"].HostID != "" || got["fp-adaptive-host1"].HostID != "host_adaptive_1" {
+		t.Fatalf("adaptive small host lookup = %+v", got)
+	}
+	sups, err = loadActiveSuppressionsAdaptive(ctx, s.reader(), ws, "", fps, t0)
+	if err != nil {
+		t.Fatalf("adaptive small all-hosts lookup: %v", err)
+	}
+	got = setOf(sups)
+	if len(got) != 3 || got["fp-adaptive-wild"].HostID != "" || got["fp-adaptive-host1"].HostID == "" || got["fp-adaptive-host2"].HostID == "" {
+		t.Fatalf("adaptive small all-hosts lookup = %+v", got)
+	}
+	sups, err = loadActiveSuppressionsAdaptive(ctx, s.reader(), ws, "host_adaptive_1", nil, t0)
+	if err != nil || len(sups) != 0 {
+		t.Fatalf("adaptive empty lookup = %+v, err=%v", sups, err)
+	}
+
+	seeded, err := s.UpsertFindings(ctx, ws, "host_adaptive_1", []models.Finding{
+		{Fingerprint: "fp-adaptive-wild", Title: "wild", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-adaptive-host1", Title: "host1", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-adaptive-host2", Title: "host2", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+		{Fingerprint: "fp-adaptive-exp", Title: "exp", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+	}, t0)
+	if err != nil {
+		t.Fatalf("upsert findings for adaptive lookup: %v", err)
+	}
+	seedByFP := map[string]models.Finding{}
+	for _, f := range seeded {
+		seedByFP[f.Fingerprint] = f
+	}
+	for _, fp := range []string{"fp-adaptive-wild", "fp-adaptive-host1"} {
+		f := seedByFP[fp]
+		if f.Status != models.FindingStatusSuppressed || f.Suppression == nil {
+			t.Fatalf("upsert finding %s = %+v, want suppressed", fp, f)
+		}
+	}
+	for _, fp := range []string{"fp-adaptive-host2", "fp-adaptive-exp"} {
+		f := seedByFP[fp]
+		if f.Status != models.FindingStatusOpen || f.Suppression != nil {
+			t.Fatalf("upsert finding %s = %+v, want open", fp, f)
+		}
+	}
+	listed, err := s.ListFindings(ctx, ws, store.FindingFilter{HostID: "host_adaptive_1"})
+	if err != nil || len(listed) != 4 {
+		t.Fatalf("ListFindings adaptive = %d, err=%v", len(listed), err)
+	}
+	for _, f := range listed {
+		switch f.Fingerprint {
+		case "fp-adaptive-wild", "fp-adaptive-host1":
+			if f.Suppression == nil {
+				t.Fatalf("ListFindings missing suppression for %s: %+v", f.Fingerprint, f)
+			}
+		default:
+			if f.Suppression != nil {
+				t.Fatalf("ListFindings unexpected suppression for %s: %+v", f.Fingerprint, f)
+			}
+		}
+	}
+	if _, err := s.UpsertFindings(ctx, ws, "host_adaptive_2", []models.Finding{
+		{Fingerprint: "fp-adaptive-host2", Title: "host2", Severity: models.SeverityHigh, Category: models.CategoryExposure},
+	}, t0); err != nil {
+		t.Fatalf("upsert host2 finding: %v", err)
+	}
+	host2List, err := s.ListFindings(ctx, ws, store.FindingFilter{HostID: "host_adaptive_2"})
+	if err != nil || len(host2List) != 1 || host2List[0].Suppression == nil || host2List[0].Status != models.FindingStatusSuppressed {
+		t.Fatalf("host2 ListFindings = %+v, err=%v", host2List, err)
+	}
+	allIDs := make([]string, 0, len(seeded)+1)
+	for _, f := range seeded {
+		allIDs = append(allIDs, f.ID)
+	}
+	allIDs = append(allIDs, host2List[0].ID)
+	byIDs, err := s.GetFindingsByIDs(ctx, ws, allIDs)
+	if err != nil || len(byIDs) != 5 {
+		t.Fatalf("GetFindingsByIDs adaptive len=%d err=%v", len(byIDs), err)
+	}
+	if f := byIDs[host2List[0].ID]; f.Suppression == nil || f.Status != models.FindingStatusSuppressed {
+		t.Fatalf("GetFindingsByIDs host2 finding = %+v", f)
+	}
+
+	const wsLarge = "ws_large_adaptive"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: wsLarge, Name: "Large"}); err != nil {
+		t.Fatalf("ensure large workspace: %v", err)
+	}
+	expectedHost1 := map[string]bool{}
+	expectedAny := map[string]bool{}
+	for i := 0; i < 140; i++ {
+		fp := fmt.Sprintf("fp-big-%03d", i)
+		hostID := ""
+		if i%5 != 0 {
+			if i%2 == 0 {
+				hostID = "host_adaptive_1"
+			} else {
+				hostID = "host_adaptive_2"
+			}
+		}
+		var exp *time.Time
+		if i == 2 {
+			e := t0.Add(-time.Hour)
+			exp = &e
+		}
+		insertSup(wsLarge, hostID, fp, exp)
+		if i < 65 && i != 2 {
+			expectedAny[fp] = true
+			if hostID == "" || hostID == "host_adaptive_1" {
+				expectedHost1[fp] = true
+			}
+		}
+	}
+	bigFPS := make([]string, 65)
+	for i := range bigFPS {
+		bigFPS[i] = fmt.Sprintf("fp-big-%03d", i)
+	}
+	sups, err = loadActiveSuppressionsAdaptive(ctx, s.reader(), wsLarge, "host_adaptive_1", bigFPS, t0)
+	if err != nil {
+		t.Fatalf("adaptive large host lookup: %v", err)
+	}
+	got = setOf(sups)
+	if len(got) != len(expectedHost1) {
+		t.Fatalf("adaptive large host lookup len=%d, want %d", len(got), len(expectedHost1))
+	}
+	for fp := range expectedHost1 {
+		if _, ok := got[fp]; !ok {
+			t.Fatalf("adaptive large host lookup missing %s", fp)
+		}
+	}
+	sups, err = loadActiveSuppressionsAdaptive(ctx, s.reader(), wsLarge, "", bigFPS, t0)
+	if err != nil {
+		t.Fatalf("adaptive large all-hosts lookup: %v", err)
+	}
+	got = setOf(sups)
+	if len(got) != len(expectedAny) {
+		t.Fatalf("adaptive large all-hosts lookup len=%d, want %d", len(got), len(expectedAny))
+	}
+	for fp := range expectedAny {
+		if _, ok := got[fp]; !ok {
+			t.Fatalf("adaptive large all-hosts lookup missing %s", fp)
+		}
+	}
+
+	const wsSmall = "ws_small_adaptive"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: wsSmall, Name: "Small"}); err != nil {
+		t.Fatalf("ensure small workspace: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		insertSup(wsSmall, "", fmt.Sprintf("fp-fallback-%03d", i), nil)
+	}
+	fallbackFPS := make([]string, 70)
+	for i := range fallbackFPS {
+		fallbackFPS[i] = fmt.Sprintf("fp-fallback-%03d", i)
+	}
+	sups, err = loadActiveSuppressionsAdaptive(ctx, s.reader(), wsSmall, "host_adaptive_1", fallbackFPS, t0)
+	if err != nil || len(sups) != 5 {
+		t.Fatalf("adaptive small-table fallback = %d, err=%v, want 5", len(sups), err)
+	}
+}
+
+func TestSelectiveSuppressionLookupSingleJSONEachQuery(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = "ws_many_suppressions"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: "Many Suppressions"}); err != nil {
+		t.Fatalf("ensure workspace: %v", err)
+	}
+	t0 := ts(2026, 6, 5, 8, 0, 0)
+	const targetCount = 650
+	const totalRows = 1400
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin suppression insert: %v", err)
+	}
+	for i := 0; i < totalRows; i++ {
+		var fp, hostID string
+		var expires any
+		if i < targetCount {
+			fp = fmt.Sprintf("fp-many-%04d", i)
+			switch i % 3 {
+			case 0:
+				hostID = "h_other"
+			case 1:
+				hostID = "h_many"
+			default:
+				hostID = ""
+			}
+			if i%17 == 0 {
+				expires = formatTime(t0.Add(-time.Hour))
+			}
+		} else {
+			fp = fmt.Sprintf("fp-filler-%04d", i)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO suppressions(id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at) VALUES(?, ?, ?, ?, 'reason', 'tester', ?, ?)`,
+			fmt.Sprintf("sup_many_%04d", i), ws, hostID, fp, expires, formatTime(t0)); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert suppression %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit suppression insert: %v", err)
+	}
+
+	fps := make([]string, targetCount)
+	expectedHost := map[string]bool{}
+	expectedAll := map[string]bool{}
+	for i := 0; i < targetCount; i++ {
+		fp := fmt.Sprintf("fp-many-%04d", i)
+		fps[i] = fp
+		if i%17 == 0 {
+			continue
+		}
+		expectedAll[fp] = true
+		if i%3 != 0 {
+			expectedHost[fp] = true
+		}
+	}
+	matches := func(sups []models.Suppression) map[string]bool {
+		out := make(map[string]bool, len(sups))
+		for _, sup := range sups {
+			out[sup.Fingerprint] = true
+		}
+		return out
+	}
+	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), ws, "h_many", fps, t0)
+	if err != nil {
+		t.Fatalf("many-fingerprint host lookup: %v", err)
+	}
+	if got := matches(sups); !reflect.DeepEqual(got, expectedHost) {
+		t.Fatalf("many-fingerprint host lookup len=%d, want %d", len(got), len(expectedHost))
+	}
+	sups, err = loadActiveSuppressionsAdaptive(ctx, s.reader(), ws, "", fps, t0)
+	if err != nil {
+		t.Fatalf("many-fingerprint all-host lookup: %v", err)
+	}
+	if got := matches(sups); !reflect.DeepEqual(got, expectedAll) {
+		t.Fatalf("many-fingerprint all-host lookup len=%d, want %d", len(got), len(expectedAll))
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`EXPLAIN QUERY PLAN SELECT s.id, s.workspace_id, s.host_id, s.fingerprint, s.reason, s.created_by, s.expires_at, s.created_at
+		FROM json_each(?) req
+		CROSS JOIN suppressions s ON s.workspace_id = ? AND s.fingerprint = req.value
+		WHERE (s.expires_at IS NULL OR s.expires_at > ?)`,
+		encodeJSON(fps), ws, formatTime(t0))
+	if err != nil {
+		t.Fatalf("explain suppression query: %v", err)
+	}
+	var planLines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			rows.Close()
+			t.Fatalf("scan explain row: %v", err)
+		}
+		planLines = append(planLines, detail)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("explain rows: %v", err)
+	}
+	plan := strings.Join(planLines, "\n")
+	if !strings.Contains(plan, "sqlite_autoindex_suppressions_2") {
+		t.Fatalf("suppression lookup plan does not use unique workspace/fingerprint index:\n%s", plan)
+	}
+}
+
+func TestGetDBStatsOptimizeAndByteBudgetedPrune(t *testing.T) {
+	ctx := context.Background()
+	s := newFreshTestStore(t)
+	if s.dbPath == "" || !filepath.IsAbs(s.dbPath) {
+		t.Fatalf("dbPath = %q, want absolute path", s.dbPath)
+	}
+	if s.optimizeInterval != 6*time.Hour || s.snapshotPruneByteBudget != 16*1024*1024 {
+		t.Fatalf("defaults optimizeInterval=%v snapshotPruneByteBudget=%d", s.optimizeInterval, s.snapshotPruneByteBudget)
+	}
+	uriDir := t.TempDir()
+	realURIDir, err := filepath.EvalSymlinks(uriDir)
+	if err != nil {
+		realURIDir = uriDir
+	}
+	uriFile := filepath.Join(realURIDir, "space name.db")
+	uriStore, err := Open("file:" + filepath.ToSlash(filepath.Join(uriDir, "space%20name.db")) + "?mode=rwc")
+	if err != nil {
+		t.Fatalf("open escaped file uri: %v", err)
+	}
+	defer uriStore.Close()
+	if uriStore.dbPath != uriFile {
+		t.Fatalf("escaped uri dbPath = %q, want %q", uriStore.dbPath, uriFile)
+	}
+	if _, err := uriStore.db.ExecContext(ctx, `INSERT INTO workspaces(id, name, created_at) VALUES('ws_uri', 'URI', ?)`, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("write escaped uri db: %v", err)
+	}
+	uriStats, err := uriStore.GetDBStats(ctx)
+	if err != nil {
+		t.Fatalf("uri GetDBStats: %v", err)
+	}
+	if info, err := os.Stat(uriFile + "-wal"); err == nil && uriStats.WALBytes != info.Size() {
+		t.Fatalf("uri WALBytes = %d, want %d", uriStats.WALBytes, info.Size())
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat uri wal: %v", err)
+	}
+	stats, err := s.GetDBStats(ctx)
+	if err != nil {
+		t.Fatalf("GetDBStats: %v", err)
+	}
+	if stats.PageCount <= 0 || stats.PageSize <= 0 || stats.FreelistCount < 0 || stats.WALBytes < 0 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if info, err := os.Stat(s.dbPath + "-wal"); err == nil {
+		if stats.WALBytes != info.Size() {
+			t.Fatalf("WALBytes = %d, want %d", stats.WALBytes, info.Size())
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat wal: %v", err)
+	}
+
+	mem, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory: %v", err)
+	}
+	defer mem.Close()
+	if mem.dbPath != "" {
+		t.Fatalf("memory dbPath = %q, want empty", mem.dbPath)
+	}
+	memStats, err := mem.GetDBStats(ctx)
+	if err != nil || memStats.PageCount <= 0 || memStats.PageSize <= 0 || memStats.WALBytes != 0 {
+		t.Fatalf("memory stats = %+v, err=%v", memStats, err)
+	}
+
+	t0 := ts(2026, 7, 1, 0, 0, 0)
+	ran, err := s.OptimizeIfDue(ctx, t0)
+	if err != nil || !ran {
+		t.Fatalf("OptimizeIfDue first = %v, %v; want true", ran, err)
+	}
+	ran, err = s.OptimizeIfDue(ctx, t0.Add(time.Minute))
+	if err != nil || ran {
+		t.Fatalf("OptimizeIfDue early = %v, %v; want false", ran, err)
+	}
+	ran, err = s.OptimizeIfDue(ctx, t0.Add(6*time.Hour))
+	if err != nil || !ran {
+		t.Fatalf("OptimizeIfDue due = %v, %v; want true", ran, err)
+	}
+
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "h_budget", "budget")
+	now := ts(2026, 8, 1, 0, 0, 0)
+	older := now.AddDate(0, 0, -60)
+	sizes := []int{10, 20, 30, 40, 50, 100, 200, 500}
+
+	jobOld := acceptJobForTest(t, s, ws, "h_budget_job", "snap_budget_job_old", older)
+	if jobOld.SnapshotID != "snap_budget_job_old" {
+		t.Fatalf("job snapshot = %s", jobOld.SnapshotID)
+	}
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_budget_job", Hostname: "h_budget_job"},
+		models.Snapshot{ID: "snap_budget_job_new", CreatedAt: now, CollectedAt: now}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept newer job host snapshot: %v", err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin budget insert: %v", err)
+	}
+	for i, size := range sizes {
+		id := fmt.Sprintf("snap_budget_old_%d", i)
+		at := formatTime(older.Add(time.Duration(i) * time.Minute))
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, ?)`,
+			id, ws, "h_budget", at, at, strings.Repeat("x", size)); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert old snapshot %d: %v", i, err)
+		}
+	}
+	pinnedAt := formatTime(older.Add(-time.Hour))
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, '{}')`,
+		"snap_budget_pinned", ws, "h_budget", pinnedAt, pinnedAt); err != nil {
+		tx.Rollback()
+		t.Fatalf("insert pinned snapshot: %v", err)
+	}
+	freshAt := formatTime(now)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES(?, ?, ?, ?, ?, '{}')`,
+		"snap_budget_fresh", ws, "h_budget", freshAt, freshAt); err != nil {
+		tx.Rollback()
+		t.Fatalf("insert fresh snapshot: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE hosts SET latest_snapshot_id = 'snap_budget_pinned' WHERE workspace_id = ? AND id = 'h_budget'`, ws); err != nil {
+		tx.Rollback()
+		t.Fatalf("pin latest snapshot: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit budget insert: %v", err)
+	}
+
+	s.snapshotPruneByteBudget = 32
+	pruned, err := s.PruneExpiredHistory(ctx, 30, now)
+	if err != nil {
+		t.Fatalf("PruneExpiredHistory: %v", err)
+	}
+	if pruned != int64(len(sizes)) {
+		t.Fatalf("pruned = %d, want %d", pruned, len(sizes))
+	}
+	for i := range sizes {
+		id := fmt.Sprintf("snap_budget_old_%d", i)
+		if _, err := s.GetSnapshot(ctx, ws, id); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("old snapshot %s error = %v, want ErrNotFound", id, err)
+		}
+	}
+	for _, id := range []string{"snap_budget_pinned", "snap_budget_fresh", "snap_budget_job_old", "snap_budget_job_new"} {
+		if _, err := s.GetSnapshot(ctx, ws, id); err != nil {
+			t.Fatalf("preserved snapshot %s: %v", id, err)
+		}
+	}
+	ran, err = s.OptimizeIfDue(ctx, now.Add(time.Hour))
+	if err != nil || ran {
+		t.Fatalf("OptimizeIfDue after prune = %v, %v; want false", ran, err)
+	}
+}
+
+func TestSnapshotProjectionsNarrowAndFallback(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	mustHost(t, s, ws, "h_proj", "proj-host")
+	mustHost(t, s, ws, "h_empty", "empty-host")
+
+	t0 := ts(2026, 6, 1, 12, 0, 0)
+	reports := map[string]models.CollectorReport{
+		"ssh": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: t0},
+		"tls": {Status: models.CollectorStatusPartial, Error: "timeout"},
+	}
+	full := models.Snapshot{
+		ID:          "snap_proj",
+		WorkspaceID: ws,
+		HostID:      "h_proj",
+		CollectedAt: t0,
+		CreatedAt:   t0,
+		Facts: models.SnapshotFacts{
+			Host:             models.HostMetadata{Hostname: "proj-host", OS: "linux", IPs: []string{"10.0.0.1"}},
+			SnapshotMode:     "deep",
+			CollectionMode:   models.CollectionModeNodePosture,
+			CollectorReports: reports,
+			Collectors:       []models.CollectorStatus{{Name: "ssh", OK: true, DurationMs: 12}},
+			RuntimeSensor: &models.RuntimeSensorStatus{
+				Enabled: true, Active: true, Mode: models.RuntimeModeCoreEBPF, KernelVersion: "6.6",
+				BTFAvailable: true, ProbesAttached: []string{"sys_enter_execve"}, EventsCaptured: 42,
+				EventsDropped: 3, UpdatedAt: t0,
+			},
+			FIM: []models.FIMEntry{{Path: "/etc/passwd", SHA256: "abc", Size: 123, Mode: "0644", UID: 0, GID: 0, ModTime: t0, Exists: true}},
+			Compliance: &models.CompliancePosture{
+				FIPSEnabled: true, CryptoPolicy: "FUTURE", SSHKexAlgorithms: []string{"mlkem768x25519-sha256"},
+				SSHPQCKex: true, AuditdActive: true, MACFramework: "selinux",
+			},
+			SSH: models.SSHConfig{Present: true, Port: 22},
+			TLSCerts: []models.TLSCertInfo{{
+				Source: "probe", Target: "localhost:443", Subject: "CN=example", Issuer: "CN=issuer",
+				SANs: []string{"example.com"}, NotBefore: t0, NotAfter: t0.Add(24 * time.Hour),
+				DaysRemaining: 1, TLSVersion: "TLS 1.3", CipherSuite: "TLS_AES_256_GCM_SHA384",
+				KeyExchange: "X25519MLKEM768", PQCKeyExchange: true, PublicKeyAlgo: "ML-DSA-65", SignatureAlgo: "ML-DSA-65",
+			}},
+			Packages: []models.PackageInfo{
+				{Name: "openssl", Version: "3.5.0", Arch: "amd64", Ecosystem: "Ubuntu", Manager: "dpkg"},
+				{Name: "OpenSSL-Libs", Version: "3.0.1", Ecosystem: "rpm", Manager: "rpm"},
+				{Name: "golang-1.24", Version: "1.24.0", Ecosystem: "Ubuntu", Manager: "dpkg"},
+				{Name: "golang-1.24-go", Version: "1.24.0", Ecosystem: "Ubuntu", Manager: "dpkg"},
+				{Name: "go", Version: "1.25.0", Ecosystem: "Upstream", Manager: "tarball"},
+				{Name: "curl", Version: "8.0.0", Ecosystem: "Ubuntu", Manager: "dpkg"},
+				{Name: "golang-tools", Version: "1.0.0", Ecosystem: "Ubuntu", Manager: "dpkg"},
+				{Name: "libssl3", Version: "3.0.13", Ecosystem: "Ubuntu", Manager: "dpkg"},
+				{Name: "golang-1.24-x", Version: "1.0.0", Ecosystem: "Ubuntu", Manager: "dpkg"},
+			},
+			Processes: []models.ProcessInfo{
+				{PID: 1, PPID: 0, User: "root", Comm: "systemd", Args: "/sbin/init"},
+				{PID: 42, PPID: 1, User: "www", Comm: "nginx", Args: "nginx"},
+			},
+		},
+	}
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_proj", Hostname: "proj-host"}, full, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept full projection snapshot: %v", err)
+	}
+	fullMap, err := s.GetLatestSnapshots(ctx, ws, []string{"h_proj", "h_empty"})
+	if err != nil || len(fullMap) != 1 {
+		t.Fatalf("GetLatestSnapshots = %d, err=%v", len(fullMap), err)
+	}
+	gotFull := fullMap["h_proj"]
+	if gotFull == nil {
+		t.Fatal("full snapshot missing")
+	}
+
+	runtimeMap, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj", "h_empty"}, store.SnapshotProjectionRuntime)
+	if err != nil || len(runtimeMap) != 1 {
+		t.Fatalf("runtime projections = %d, err=%v", len(runtimeMap), err)
+	}
+	runtimeSnap := runtimeMap["h_proj"]
+	if runtimeSnap.ID != gotFull.ID || runtimeSnap.WorkspaceID != ws || runtimeSnap.HostID != "h_proj" || !runtimeSnap.CollectedAt.Equal(gotFull.CollectedAt) {
+		t.Fatalf("runtime projection header = %+v", runtimeSnap)
+	}
+	if !reflect.DeepEqual(runtimeSnap.Facts.RuntimeSensor, gotFull.Facts.RuntimeSensor) {
+		t.Fatalf("runtime projection sensor = %+v, want %+v", runtimeSnap.Facts.RuntimeSensor, gotFull.Facts.RuntimeSensor)
+	}
+	if runtimeSnap.Facts.Compliance != nil || len(runtimeSnap.Facts.Packages) != 0 || len(runtimeSnap.Facts.FIM) != 0 || len(runtimeSnap.Facts.Processes) != 0 {
+		t.Fatalf("runtime projection not narrow: %+v", runtimeSnap.Facts)
+	}
+
+	fimMap, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj"}, store.SnapshotProjectionFIM)
+	if err != nil || len(fimMap) != 1 {
+		t.Fatalf("fim projections = %d, err=%v", len(fimMap), err)
+	}
+	if !reflect.DeepEqual(fimMap["h_proj"].Facts.FIM, gotFull.Facts.FIM) || fimMap["h_proj"].Facts.RuntimeSensor != nil {
+		t.Fatalf("fim projection = %+v, want %+v", fimMap["h_proj"].Facts.FIM, gotFull.Facts.FIM)
+	}
+
+	complianceMap, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj"}, store.SnapshotProjectionCompliance)
+	if err != nil || len(complianceMap) != 1 {
+		t.Fatalf("compliance projections = %d, err=%v", len(complianceMap), err)
+	}
+	complianceSnap := complianceMap["h_proj"]
+	if complianceSnap.Facts.SnapshotMode != gotFull.Facts.SnapshotMode ||
+		!reflect.DeepEqual(complianceSnap.Facts.Compliance, gotFull.Facts.Compliance) ||
+		!reflect.DeepEqual(complianceSnap.Facts.Collectors, gotFull.Facts.Collectors) ||
+		!reflect.DeepEqual(complianceSnap.Facts.CollectorReports, gotFull.Facts.CollectorReports) {
+		t.Fatalf("compliance projection mismatch: %+v", complianceSnap.Facts)
+	}
+	if complianceSnap.Facts.RuntimeSensor != nil || len(complianceSnap.Facts.Packages) != 0 {
+		t.Fatalf("compliance projection not narrow: %+v", complianceSnap.Facts)
+	}
+
+	cryptoMap, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj"}, store.SnapshotProjectionCrypto)
+	if err != nil || len(cryptoMap) != 1 {
+		t.Fatalf("crypto projections = %d, err=%v", len(cryptoMap), err)
+	}
+	cryptoSnap := cryptoMap["h_proj"]
+	expectedCryptoPkgs := []models.PackageInfo{
+		{Name: "openssl", Version: "3.5.0"},
+		{Name: "OpenSSL-Libs", Version: "3.0.1"},
+		{Name: "golang-1.24", Version: "1.24.0"},
+		{Name: "golang-1.24-go", Version: "1.24.0"},
+		{Name: "go", Version: "1.25.0"},
+		{Name: "libssl3", Version: "3.0.13"},
+	}
+	if cryptoSnap.Facts.SnapshotMode != gotFull.Facts.SnapshotMode ||
+		!reflect.DeepEqual(cryptoSnap.Facts.Compliance, gotFull.Facts.Compliance) ||
+		cryptoSnap.Facts.SSH.Present != gotFull.Facts.SSH.Present ||
+		!reflect.DeepEqual(cryptoSnap.Facts.TLSCerts, gotFull.Facts.TLSCerts) ||
+		!reflect.DeepEqual(cryptoSnap.Facts.Packages, expectedCryptoPkgs) ||
+		!reflect.DeepEqual(cryptoSnap.Facts.Collectors, gotFull.Facts.Collectors) ||
+		!reflect.DeepEqual(cryptoSnap.Facts.CollectorReports, gotFull.Facts.CollectorReports) {
+		t.Fatalf("crypto projection mismatch: %+v", cryptoSnap.Facts)
+	}
+	if cryptoSnap.Facts.RuntimeSensor != nil || len(cryptoSnap.Facts.FIM) != 0 || len(cryptoSnap.Facts.Processes) != 0 {
+		t.Fatalf("crypto projection not narrow: %+v", cryptoSnap.Facts)
+	}
+
+	processMap, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj"}, store.SnapshotProjectionProcesses)
+	if err != nil || len(processMap) != 1 {
+		t.Fatalf("processes projections = %d, err=%v", len(processMap), err)
+	}
+	processSnap := processMap["h_proj"]
+	if processSnap.Facts.Host.Hostname != gotFull.Facts.Host.Hostname ||
+		!reflect.DeepEqual(processSnap.Facts.Processes, gotFull.Facts.Processes) ||
+		processSnap.Facts.RuntimeSensor != nil || len(processSnap.Facts.Packages) != 0 {
+		t.Fatalf("processes projection mismatch: %+v", processSnap.Facts)
+	}
+
+	unknownMap, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj"}, store.SnapshotProjectionKind("unknown"))
+	if err != nil || len(unknownMap) != 1 || unknownMap["h_proj"].ID != gotFull.ID || len(unknownMap["h_proj"].Facts.Packages) != len(gotFull.Facts.Packages) {
+		t.Fatalf("unknown projection kind fallback = %+v, err=%v", unknownMap, err)
+	}
+
+	restoreProjection := func() {
+		t.Helper()
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin restore projection: %v", err)
+		}
+		if err := upsertSnapshotProjection(ctx, tx, ws, "h_proj", gotFull.ID, gotFull.CollectedAt, buildSnapshotProjection(*gotFull)); err != nil {
+			tx.Rollback()
+			t.Fatalf("restore projection: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit restore projection: %v", err)
+		}
+	}
+
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM host_snapshot_projections WHERE host_id = 'h_proj'`); err != nil {
+		t.Fatalf("delete projection row: %v", err)
+	}
+	deletedFallback, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj"}, store.SnapshotProjectionRuntime)
+	if err != nil || len(deletedFallback) != 1 || deletedFallback["h_proj"].ID != gotFull.ID || len(deletedFallback["h_proj"].Facts.Packages) != len(gotFull.Facts.Packages) {
+		t.Fatalf("deleted projection fallback = %+v, err=%v", deletedFallback, err)
+	}
+
+	restoreProjection()
+	if _, err := s.db.ExecContext(ctx, `UPDATE host_snapshot_projections SET projection_version = 0 WHERE host_id = 'h_proj'`); err != nil {
+		t.Fatalf("stale projection version: %v", err)
+	}
+	versionFallback, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj"}, store.SnapshotProjectionRuntime)
+	if err != nil || len(versionFallback) != 1 || versionFallback["h_proj"].ID != gotFull.ID || len(versionFallback["h_proj"].Facts.Packages) != len(gotFull.Facts.Packages) {
+		t.Fatalf("version fallback = %+v, err=%v", versionFallback, err)
+	}
+
+	restoreProjection()
+	if _, err := s.db.ExecContext(ctx, `UPDATE host_snapshot_projections SET runtime_json = '{bad' WHERE host_id = 'h_proj'`); err != nil {
+		t.Fatalf("corrupt projection json: %v", err)
+	}
+	corruptFallback, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj"}, store.SnapshotProjectionRuntime)
+	if err != nil || len(corruptFallback) != 1 || corruptFallback["h_proj"].ID != gotFull.ID || len(corruptFallback["h_proj"].Facts.Packages) != len(gotFull.Facts.Packages) {
+		t.Fatalf("corrupt projection fallback = %+v, err=%v", corruptFallback, err)
+	}
+	restoreProjection()
+
+	const wsDest = "ws_proj_dest"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: wsDest, Name: "Projection Dest"}); err != nil {
+		t.Fatalf("ensure dest workspace: %v", err)
+	}
+	if err := s.MoveHost(ctx, ws, wsDest, "h_proj"); err != nil {
+		t.Fatalf("move projection host: %v", err)
+	}
+	var projectionWS string
+	if err := s.db.QueryRowContext(ctx, `SELECT workspace_id FROM host_snapshot_projections WHERE host_id = 'h_proj'`).Scan(&projectionWS); err != nil || projectionWS != wsDest {
+		t.Fatalf("projection workspace after move = %q, err=%v, want %q", projectionWS, err, wsDest)
+	}
+	oldWorkspaceProj, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_proj"}, store.SnapshotProjectionRuntime)
+	if err != nil || len(oldWorkspaceProj) != 0 {
+		t.Fatalf("moved host visible in old workspace = %+v, err=%v", oldWorkspaceProj, err)
+	}
+	movedProj, err := s.GetLatestSnapshotProjections(ctx, wsDest, []string{"h_proj"}, store.SnapshotProjectionRuntime)
+	if err != nil || len(movedProj) != 1 || movedProj["h_proj"].ID != gotFull.ID ||
+		!reflect.DeepEqual(movedProj["h_proj"].Facts.RuntimeSensor, gotFull.Facts.RuntimeSensor) {
+		t.Fatalf("moved host projection = %+v, err=%v", movedProj, err)
+	}
+
+	mustHost(t, s, ws, "h_posture_node", "posture-node")
+	nodeReports := map[string]models.CollectorReport{"ssh": {Status: models.CollectorStatusComplete, Authoritative: true}}
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_posture_node", Hostname: "posture-node"},
+		models.Snapshot{ID: "snap_posture_node", CreatedAt: t0, CollectedAt: t0, Facts: models.SnapshotFacts{
+			CollectionMode: models.CollectionModeNodePosture, CollectorReports: nodeReports,
+		}}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept node posture snapshot: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE snapshots SET facts_json = '{corrupt' WHERE workspace_id = ? AND id = 'snap_posture_node'`, ws); err != nil {
+		t.Fatalf("corrupt node posture facts: %v", err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin posture load: %v", err)
+	}
+	postureSnap, err := loadSnapshotForPostureTx(ctx, tx, ws, "snap_posture_node")
+	tx.Rollback()
+	if err != nil || postureSnap == nil {
+		t.Fatalf("loadSnapshotForPostureTx projection = %+v, err=%v", postureSnap, err)
+	}
+	if postureSnap.Facts.CollectionMode != models.CollectionModeNodePosture || postureSnap.Facts.CollectorReports["ssh"].Status != models.CollectorStatusComplete {
+		t.Fatalf("node posture projection facts = %+v", postureSnap.Facts)
+	}
+
+	mustHost(t, s, ws, "h_posture_std", "posture-std")
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_posture_std", Hostname: "posture-std"},
+		models.Snapshot{ID: "snap_posture_std", CreatedAt: t0, CollectedAt: t0, Facts: models.SnapshotFacts{
+			CollectionMode: models.CollectionModeStandard, Host: models.HostMetadata{Hostname: "posture-std"},
+		}}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept standard posture snapshot: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE snapshots SET facts_json = '{corrupt' WHERE workspace_id = ? AND id = 'snap_posture_std'`, ws); err != nil {
+		t.Fatalf("corrupt standard facts: %v", err)
+	}
+	tx, err = s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin standard posture load: %v", err)
+	}
+	stdPosture, err := loadSnapshotForPostureTx(ctx, tx, ws, "snap_posture_std")
+	tx.Rollback()
+	if err != nil || stdPosture != nil {
+		t.Fatalf("standard posture projection = %+v, err=%v, want nil", stdPosture, err)
+	}
+
+	mustHost(t, s, ws, "h_posture_legacy", "posture-legacy")
+	legacyFacts := encodeJSON(models.SnapshotFacts{
+		CollectionMode:   models.CollectionModeNodePosture,
+		CollectorReports: map[string]models.CollectorReport{"tls": {Status: models.CollectorStatusComplete, Authoritative: true}},
+	})
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO snapshots(id, workspace_id, host_id, collected_at, created_at, facts_json) VALUES('snap_posture_legacy', ?, 'h_posture_legacy', ?, ?, ?)`,
+		ws, formatTime(t0), formatTime(t0), legacyFacts); err != nil {
+		t.Fatalf("insert legacy posture snapshot: %v", err)
+	}
+	tx, err = s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin legacy posture load: %v", err)
+	}
+	legacySnap, err := loadSnapshotForPostureTx(ctx, tx, ws, "snap_posture_legacy")
+	tx.Rollback()
+	if err != nil || legacySnap == nil || legacySnap.Facts.CollectionMode != models.CollectionModeNodePosture || legacySnap.Facts.CollectorReports["tls"].Status != models.CollectorStatusComplete {
+		t.Fatalf("legacy posture fallback = %+v, err=%v", legacySnap, err)
+	}
+
+	mustHost(t, s, ws, "h_create_proj", "create-proj")
+	tCreateNew := ts(2026, 6, 2, 12, 0, 0)
+	tCreateOld := ts(2026, 6, 1, 12, 0, 0)
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "snap_create_new", WorkspaceID: ws, HostID: "h_create_proj", CollectedAt: tCreateNew, CreatedAt: tCreateNew}); err != nil {
+		t.Fatalf("create newer snapshot: %v", err)
+	}
+	var projSnapID string
+	if err := s.db.QueryRowContext(ctx, `SELECT snapshot_id FROM host_snapshot_projections WHERE host_id = 'h_create_proj'`).Scan(&projSnapID); err != nil || projSnapID != "snap_create_new" {
+		t.Fatalf("create projection snapshot = %q, err=%v, want snap_create_new", projSnapID, err)
+	}
+	if err := s.CreateSnapshot(ctx, models.Snapshot{ID: "snap_create_old", WorkspaceID: ws, HostID: "h_create_proj", CollectedAt: tCreateOld, CreatedAt: tCreateOld}); err != nil {
+		t.Fatalf("create older snapshot: %v", err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT snapshot_id FROM host_snapshot_projections WHERE host_id = 'h_create_proj'`).Scan(&projSnapID); err != nil || projSnapID != "snap_create_new" {
+		t.Fatalf("create older overwrote projection snapshot = %q, err=%v", projSnapID, err)
+	}
+
+	mustHost(t, s, ws, "h_accept_proj", "accept-proj")
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_accept_proj", Hostname: "accept-proj"},
+		models.Snapshot{ID: "snap_accept_new", CreatedAt: tCreateNew, CollectedAt: tCreateNew}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept newer snapshot: %v", err)
+	}
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_accept_proj", Hostname: "accept-proj"},
+		models.Snapshot{ID: "snap_accept_old", CreatedAt: tCreateOld, CollectedAt: tCreateOld}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept older snapshot: %v", err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT snapshot_id FROM host_snapshot_projections WHERE host_id = 'h_accept_proj'`).Scan(&projSnapID); err != nil || projSnapID != "snap_accept_old" {
+		t.Fatalf("accept projection snapshot = %q, err=%v, want snap_accept_old", projSnapID, err)
+	}
+}
+
+func TestSnapshotProjectionDeletedLatestFallsBackToCanonicalLatest(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	const hostID = "h_deleted_latest"
+	mustHost(t, s, ws, hostID, "deleted-latest")
+
+	t0 := ts(2026, 6, 1, 12, 0, 0)
+	t1 := t0.Add(time.Hour)
+	surviving := models.Snapshot{
+		ID: "snap_surviving", CreatedAt: t0, CollectedAt: t0,
+		Facts: models.SnapshotFacts{
+			CollectionMode:   models.CollectionModeNodePosture,
+			CollectorReports: map[string]models.CollectorReport{"ssh": {Status: models.CollectorStatusComplete}},
+			RuntimeSensor:    &models.RuntimeSensorStatus{Enabled: true, Active: true, EventsCaptured: 7},
+			Packages:         []models.PackageInfo{{Name: "curl", Version: "8.0.0"}},
+		},
+	}
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: hostID, Hostname: "deleted-latest"}, surviving, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept surviving snapshot: %v", err)
+	}
+	latest := models.Snapshot{ID: "snap_latest", CreatedAt: t1, CollectedAt: t1}
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: hostID, Hostname: "deleted-latest"}, latest, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept latest snapshot: %v", err)
+	}
+
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM snapshots WHERE workspace_id = ? AND id = 'snap_latest'`, ws); err != nil {
+		t.Fatalf("delete latest snapshot: %v", err)
+	}
+	var projCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM host_snapshot_projections WHERE host_id = ?`, hostID).Scan(&projCount); err != nil || projCount != 0 {
+		t.Fatalf("cascaded projections = %d, err=%v, want 0", projCount, err)
+	}
+	var latestSnapshotID string
+	if err := s.db.QueryRowContext(ctx, `SELECT latest_snapshot_id FROM hosts WHERE workspace_id = ? AND id = ?`, ws, hostID).Scan(&latestSnapshotID); err != nil || latestSnapshotID != "snap_latest" {
+		t.Fatalf("host latest_snapshot_id = %q, err=%v, want snap_latest", latestSnapshotID, err)
+	}
+
+	canonical, err := s.GetLatestSnapshots(ctx, ws, []string{hostID})
+	if err != nil || canonical[hostID] == nil || canonical[hostID].ID != "snap_surviving" {
+		t.Fatalf("canonical latest = %+v, err=%v", canonical, err)
+	}
+	projected, err := s.GetLatestSnapshotProjections(ctx, ws, []string{hostID}, store.SnapshotProjectionRuntime)
+	if err != nil || projected[hostID] == nil || projected[hostID].ID != canonical[hostID].ID {
+		t.Fatalf("projection fallback = %+v, err=%v, want ID %s", projected, err, canonical[hostID].ID)
+	}
+	if !reflect.DeepEqual(projected[hostID].Facts.RuntimeSensor, canonical[hostID].Facts.RuntimeSensor) {
+		t.Fatalf("projection runtime facts = %+v, want %+v", projected[hostID].Facts.RuntimeSensor, canonical[hostID].Facts.RuntimeSensor)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin projection restore: %v", err)
+	}
+	if err := upsertSnapshotProjection(ctx, tx, ws, hostID, canonical[hostID].ID, canonical[hostID].CollectedAt, buildSnapshotProjection(*canonical[hostID])); err != nil {
+		tx.Rollback()
+		t.Fatalf("upsert surviving projection: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit surviving projection: %v", err)
+	}
+	projected, err = s.GetLatestSnapshotProjections(ctx, ws, []string{hostID}, store.SnapshotProjectionRuntime)
+	if err != nil || projected[hostID] == nil || projected[hostID].ID != canonical[hostID].ID {
+		t.Fatalf("projection after restore = %+v, err=%v, want ID %s", projected, err, canonical[hostID].ID)
+	}
+	if len(projected[hostID].Facts.Packages) != 0 {
+		t.Fatalf("projection did not use narrow row for surviving snapshot: %+v", projected[hostID].Facts)
+	}
+}
+
+func TestSnapshotProjectionCorruptJSONFallback(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	t0 := ts(2026, 6, 3, 9, 0, 0)
+
+	proj := buildSnapshotProjection(models.Snapshot{Facts: models.SnapshotFacts{CollectionMode: models.CollectionModeNodePosture}})
+	if proj.nodeReportsJSON != "{}" {
+		t.Fatalf("nil node posture reports projection = %q, want {}", proj.nodeReportsJSON)
+	}
+
+	mustHost(t, s, ws, "h_posture_fallback", "posture-fallback")
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_posture_fallback", Hostname: "posture-fallback"},
+		models.Snapshot{ID: "snap_posture_fallback", CreatedAt: t0, CollectedAt: t0, Facts: models.SnapshotFacts{
+			CollectionMode: models.CollectionModeNodePosture,
+			CollectorReports: map[string]models.CollectorReport{
+				"ssh": {Status: models.CollectorStatusComplete, Authoritative: true},
+			},
+		}}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept node posture snapshot: %v", err)
+	}
+	for _, corrupt := range []string{"{bad", "null", ""} {
+		if _, err := s.db.ExecContext(ctx, `UPDATE host_snapshot_projections SET node_reports_json = ? WHERE host_id = 'h_posture_fallback'`, corrupt); err != nil {
+			t.Fatalf("corrupt posture projection %q: %v", corrupt, err)
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin posture tx: %v", err)
+		}
+		snap, err := loadSnapshotForPostureTx(ctx, tx, ws, "snap_posture_fallback")
+		tx.Rollback()
+		if err != nil || snap == nil || snap.Facts.CollectionMode != models.CollectionModeNodePosture {
+			t.Fatalf("posture fallback %q = %+v, err=%v", corrupt, snap, err)
+		}
+		rep, ok := snap.Facts.CollectorReports["ssh"]
+		if !ok || rep.Status != models.CollectorStatusComplete || !rep.Authoritative {
+			t.Fatalf("posture fallback %q reports = %+v", corrupt, snap.Facts.CollectorReports)
+		}
+	}
+	for _, tc := range []struct {
+		mode    string
+		reports string
+	}{
+		{"bogus", ""},
+		{models.CollectionModeStandard, `{"ssh":{"status":"complete"}}`},
+	} {
+		if _, err := s.db.ExecContext(ctx, `UPDATE host_snapshot_projections SET collection_mode = ?, node_reports_json = ? WHERE host_id = 'h_posture_fallback'`, tc.mode, tc.reports); err != nil {
+			t.Fatalf("corrupt posture mode %q: %v", tc.mode, err)
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin posture tx: %v", err)
+		}
+		snap, err := loadSnapshotForPostureTx(ctx, tx, ws, "snap_posture_fallback")
+		tx.Rollback()
+		if err != nil || snap == nil || snap.Facts.CollectionMode != models.CollectionModeNodePosture {
+			t.Fatalf("posture mode fallback (%q,%q) = %+v, err=%v", tc.mode, tc.reports, snap, err)
+		}
+	}
+
+	mustHost(t, s, ws, "h_null_proj", "null-proj")
+	if _, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_null_proj", Hostname: "null-proj"},
+		models.Snapshot{ID: "snap_null_proj", CreatedAt: t0, CollectedAt: t0, Facts: models.SnapshotFacts{
+			RuntimeSensor: &models.RuntimeSensorStatus{Enabled: true, Active: true, EventsCaptured: 11},
+			Compliance:    &models.CompliancePosture{FIPSEnabled: true},
+			Packages:      []models.PackageInfo{{Name: "openssl", Version: "3.5.0"}},
+		}}, nil, nil, false, "", 0); err != nil {
+		t.Fatalf("accept null projection snapshot: %v", err)
+	}
+	for _, tc := range []struct {
+		column string
+		kind   store.SnapshotProjectionKind
+	}{
+		{"runtime_json", store.SnapshotProjectionRuntime},
+		{"compliance_json", store.SnapshotProjectionCompliance},
+	} {
+		if _, err := s.db.ExecContext(ctx, `UPDATE host_snapshot_projections SET `+tc.column+` = 'null' WHERE host_id = 'h_null_proj'`); err != nil {
+			t.Fatalf("set %s null: %v", tc.column, err)
+		}
+		got, err := s.GetLatestSnapshotProjections(ctx, ws, []string{"h_null_proj"}, tc.kind)
+		snap := got["h_null_proj"]
+		if err != nil || snap == nil || snap.ID != "snap_null_proj" {
+			t.Fatalf("%s null fallback = %+v, err=%v", tc.column, got, err)
+		}
+		if len(snap.Facts.Packages) != 1 || snap.Facts.Packages[0].Name != "openssl" {
+			t.Fatalf("%s null fallback did not use canonical snapshot: %+v", tc.column, snap.Facts)
+		}
+	}
+}
+
 func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "v15.db"))
@@ -3573,8 +4950,8 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 21 {
-		t.Fatalf("schema version = %d (err=%v), want 21", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 22 {
+		t.Fatalf("schema version = %d (err=%v), want 22", version, err)
 	}
 	// Verify idx_findings_host is kept, idx_snapshots_host is dropped, and no raw log tables exist.
 	var hasFindingsHost, hasSnapshotsHost, hasRankIdx, rawTables int

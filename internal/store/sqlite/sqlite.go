@@ -31,14 +31,19 @@ const pragmaQuery = poolPragmas + "&_pragma=journal_mode(WAL)&_pragma=foreign_ke
 var _ store.Store = (*SQLiteStore)(nil)
 
 type SQLiteStore struct {
-	db                 *sql.DB
-	readDB             *sql.DB
-	suppressionMu      sync.RWMutex
-	suppressionGen     uint64
-	suppressionNextExp map[string]time.Time
-	signalObserverMu   sync.RWMutex
-	signalObserverSeq  uint64
-	signalObservers    []signalObserverEntry
+	db                      *sql.DB
+	readDB                  *sql.DB
+	dbPath                  string
+	optimizeMu              sync.Mutex
+	lastOptimizeAt          time.Time
+	optimizeInterval        time.Duration
+	snapshotPruneByteBudget int64
+	suppressionMu           sync.RWMutex
+	suppressionGen          uint64
+	suppressionNextExp      map[string]time.Time
+	signalObserverMu        sync.RWMutex
+	signalObserverSeq       uint64
+	signalObservers         []signalObserverEntry
 }
 
 type signalObserverEntry struct {
@@ -76,7 +81,13 @@ func Open(path string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &SQLiteStore{db: db, suppressionNextExp: make(map[string]time.Time)}
+	s := &SQLiteStore{
+		db:                      db,
+		dbPath:                  resolveMainDBPath(context.Background(), db),
+		optimizeInterval:        6 * time.Hour,
+		snapshotPruneByteBudget: 16 * 1024 * 1024,
+		suppressionNextExp:      make(map[string]time.Time),
+	}
 	if err := s.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -121,6 +132,25 @@ func sqliteDSN(path, pragmaQuery string) string {
 	}
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
 	return u.String() + "?" + pragmaQuery
+}
+
+func resolveMainDBPath(ctx context.Context, db *sql.DB) string {
+	rows, err := db.QueryContext(ctx, `PRAGMA database_list`)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return ""
+		}
+		if name == "main" {
+			return file
+		}
+	}
+	return ""
 }
 
 func (s *SQLiteStore) bootstrap(ctx context.Context) error {
@@ -1102,20 +1132,153 @@ func (s *SQLiteStore) PruneExpiredHistory(ctx context.Context, retentionDays int
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	n, err := s.pruneChunks(ctx, now.UTC().AddDate(0, 0, -retentionDays),
-		`DELETE FROM snapshots WHERE rowid IN (SELECT s.rowid FROM snapshots s INDEXED BY idx_snapshots_created_at
-WHERE s.created_at < ?
-AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.latest_snapshot_id=s.id)
-AND NOT EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.snapshot_id=s.id AND j.status IN ('pending','running'))
-AND EXISTS (SELECT 1 FROM snapshots s2 WHERE s2.workspace_id=s.workspace_id AND s2.host_id=s.host_id
-AND (s2.collected_at,s2.created_at,s2.id) > (s.collected_at,s.created_at,s.id)) LIMIT 500)`,
-		`DELETE FROM drift_events WHERE rowid IN (SELECT rowid FROM drift_events WHERE created_at < ? LIMIT 500)`,
-		`DELETE FROM posture_history WHERE rowid IN (SELECT rowid FROM posture_history WHERE recorded_at < ? LIMIT 500)`, pruneOutboxSQL)
+	cutoff := now.UTC().AddDate(0, 0, -retentionDays)
+	n, err := s.pruneSnapshots(ctx, cutoff)
 	if err != nil {
 		return n, err
 	}
-	m, err := s.pruneAuditDeadLetters(ctx)
-	return n + m, err
+	m, err := s.pruneChunks(ctx, cutoff,
+		`DELETE FROM drift_events WHERE rowid IN (SELECT rowid FROM drift_events WHERE created_at < ? LIMIT 500)`,
+		`DELETE FROM posture_history WHERE rowid IN (SELECT rowid FROM posture_history WHERE recorded_at < ? LIMIT 500)`, pruneOutboxSQL)
+	n += m
+	if err != nil {
+		return n, err
+	}
+	m, err = s.pruneAuditDeadLetters(ctx)
+	n += m
+	_, _ = s.OptimizeIfDue(ctx, now)
+	return n, err
+}
+
+func (s *SQLiteStore) OptimizeIfDue(ctx context.Context, now time.Time) (bool, error) {
+	s.optimizeMu.Lock()
+	defer s.optimizeMu.Unlock()
+	interval := s.optimizeInterval
+	if interval <= 0 {
+		interval = 6 * time.Hour
+	}
+	if !s.lastOptimizeAt.IsZero() && now.Sub(s.lastOptimizeAt) < interval {
+		return false, nil
+	}
+	if _, err := s.db.ExecContext(ctx, `PRAGMA optimize`); err != nil {
+		return false, err
+	}
+	s.lastOptimizeAt = now
+	return true, nil
+}
+
+const snapshotPruneEligibilityClause = `
+AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.latest_snapshot_id=s.id)
+AND NOT EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.snapshot_id=s.id AND j.status IN ('pending','running'))
+AND EXISTS (SELECT 1 FROM snapshots s2 WHERE s2.workspace_id=s.workspace_id AND s2.host_id=s.host_id
+AND (s2.collected_at,s2.created_at,s2.id) > (s.collected_at,s.created_at,s.id))`
+
+const snapshotPruneCandidateQuery = `SELECT s.rowid, s.created_at, octet_length(s.facts_json)
+FROM snapshots s INDEXED BY idx_snapshots_created_at
+WHERE s.created_at < ?` + snapshotPruneEligibilityClause + `
+ORDER BY s.created_at ASC, s.rowid ASC LIMIT ?`
+
+const snapshotPruneCandidateSameTimeQuery = `SELECT s.rowid, s.created_at, octet_length(s.facts_json)
+FROM snapshots s INDEXED BY idx_snapshots_created_at
+WHERE s.created_at = ? AND s.rowid > ?` + snapshotPruneEligibilityClause + `
+ORDER BY s.rowid ASC LIMIT ?`
+
+const snapshotPruneCandidateAfterTimeQuery = `SELECT s.rowid, s.created_at, octet_length(s.facts_json)
+FROM snapshots s INDEXED BY idx_snapshots_created_at
+WHERE s.created_at > ? AND s.created_at < ?` + snapshotPruneEligibilityClause + `
+ORDER BY s.created_at ASC, s.rowid ASC LIMIT ?`
+
+func (s *SQLiteStore) pruneSnapshots(ctx context.Context, cutoff time.Time) (int64, error) {
+	const maxRowsPerBatch = 500
+	stamp := formatTime(cutoff)
+	var total int64
+	var cursorCreatedAt string
+	var cursorRowID int64
+	hasCursor := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		var deleted int64
+		var nextCreatedAt string
+		var nextRowID int64
+		err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			var rowids []int64
+			var batchBytes int64
+			budgetHit := false
+			collect := func(query string, args ...any) error {
+				rows, err := conn.QueryContext(ctx, query, args...)
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var rowid, size int64
+					var createdAt string
+					if err := rows.Scan(&rowid, &createdAt, &size); err != nil {
+						return err
+					}
+					if len(rowids) > 0 && batchBytes+size > s.snapshotPruneByteBudget {
+						budgetHit = true
+						break
+					}
+					rowids = append(rowids, rowid)
+					batchBytes += size
+					nextCreatedAt = createdAt
+					nextRowID = rowid
+					if len(rowids) >= maxRowsPerBatch {
+						budgetHit = true
+						break
+					}
+				}
+				return rows.Err()
+			}
+			if !hasCursor {
+				if err := collect(snapshotPruneCandidateQuery, stamp, maxRowsPerBatch); err != nil {
+					return err
+				}
+			} else {
+				if err := collect(snapshotPruneCandidateSameTimeQuery, cursorCreatedAt, cursorRowID, maxRowsPerBatch); err != nil {
+					return err
+				}
+				if !budgetHit && len(rowids) < maxRowsPerBatch {
+					if err := collect(snapshotPruneCandidateAfterTimeQuery, cursorCreatedAt, stamp, maxRowsPerBatch-len(rowids)); err != nil {
+						return err
+					}
+				}
+			}
+			if len(rowids) == 0 {
+				return nil
+			}
+			placeholders := make([]string, len(rowids))
+			args := make([]any, len(rowids))
+			for i, rowid := range rowids {
+				placeholders[i] = "?"
+				args[i] = rowid
+			}
+			res, err := conn.ExecContext(ctx, `DELETE FROM snapshots WHERE rowid IN (`+strings.Join(placeholders, ",")+`)`, args...)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			deleted = n
+			return nil
+		})
+		if err != nil {
+			return total, wrapBusyError(err)
+		}
+		if deleted == 0 {
+			return total, nil
+		}
+		cursorCreatedAt = nextCreatedAt
+		cursorRowID = nextRowID
+		hasCursor = true
+		total += deleted
+		runtime.Gosched()
+	}
 }
 
 func (s *SQLiteStore) pruneChunks(ctx context.Context, cutoff time.Time, statements ...string) (int64, error) {
@@ -1172,6 +1335,227 @@ func snapshotSummary(snap models.Snapshot) store.HostSnapshotSummary {
 	return summary
 }
 
+type snapshotProjectionRow struct {
+	version         int
+	collectionMode  string
+	nodeReportsJSON string
+	runtimeJSON     string
+	fimJSON         string
+	complianceJSON  string
+	cryptoJSON      string
+	processesJSON   string
+}
+
+type snapshotRuntimeProjection struct {
+	RuntimeSensor *models.RuntimeSensorStatus `json:"runtime_sensor,omitempty"`
+}
+
+type snapshotFIMProjection struct {
+	FIM []models.FIMEntry `json:"fim,omitempty"`
+}
+
+type snapshotComplianceProjection struct {
+	SnapshotMode     string                            `json:"snapshot_mode"`
+	Compliance       *models.CompliancePosture         `json:"compliance"`
+	Collectors       []models.CollectorStatus          `json:"collectors"`
+	CollectorReports map[string]models.CollectorReport `json:"collector_reports"`
+}
+
+type snapshotCryptoProjection struct {
+	SnapshotMode     string                            `json:"snapshot_mode"`
+	Compliance       *models.CompliancePosture         `json:"compliance"`
+	SSHPresent       bool                              `json:"ssh_present"`
+	TLSCerts         []models.TLSCertInfo              `json:"tls_certs"`
+	CryptoPackages   []models.PackageInfo              `json:"crypto_packages"`
+	Collectors       []models.CollectorStatus          `json:"collectors"`
+	CollectorReports map[string]models.CollectorReport `json:"collector_reports"`
+}
+
+type snapshotProcessesProjection struct {
+	Hostname  string               `json:"hostname"`
+	Processes []models.ProcessInfo `json:"processes"`
+}
+
+func buildSnapshotProjection(snap models.Snapshot) snapshotProjectionRow {
+	facts := snap.Facts
+	nodeReports := ""
+	if facts.CollectionMode == models.CollectionModeNodePosture {
+		if facts.CollectorReports == nil {
+			nodeReports = "{}"
+		} else {
+			nodeReports = encodeJSON(facts.CollectorReports)
+		}
+	}
+	return snapshotProjectionRow{
+		version:         store.CurrentSnapshotProjectionVersion,
+		collectionMode:  facts.CollectionMode,
+		nodeReportsJSON: nodeReports,
+		runtimeJSON:     encodeJSON(snapshotRuntimeProjection{RuntimeSensor: facts.RuntimeSensor}),
+		fimJSON:         encodeJSON(snapshotFIMProjection{FIM: facts.FIM}),
+		complianceJSON: encodeJSON(snapshotComplianceProjection{
+			SnapshotMode:     facts.SnapshotMode,
+			Compliance:       facts.Compliance,
+			Collectors:       facts.Collectors,
+			CollectorReports: facts.CollectorReports,
+		}),
+		cryptoJSON: encodeJSON(snapshotCryptoProjection{
+			SnapshotMode:     facts.SnapshotMode,
+			Compliance:       facts.Compliance,
+			SSHPresent:       facts.SSH.Present,
+			TLSCerts:         facts.TLSCerts,
+			CryptoPackages:   filterCryptoLibraryPackages(facts.Packages),
+			Collectors:       facts.Collectors,
+			CollectorReports: facts.CollectorReports,
+		}),
+		processesJSON: encodeJSON(snapshotProcessesProjection{
+			Hostname:  facts.Host.Hostname,
+			Processes: facts.Processes,
+		}),
+	}
+}
+
+func filterCryptoLibraryPackages(packages []models.PackageInfo) []models.PackageInfo {
+	out := []models.PackageInfo{}
+	for _, pkg := range packages {
+		if isCryptoLibraryPackageName(strings.ToLower(strings.TrimSpace(pkg.Name))) {
+			out = append(out, models.PackageInfo{Name: pkg.Name, Version: pkg.Version})
+		}
+	}
+	return out
+}
+
+func isCryptoLibraryPackageName(name string) bool {
+	switch name {
+	case "openssl", "openssl-libs", "openssl3", "libssl3", "libssl3t64",
+		"libssl1.1", "libssl1.0.0", "libssl1.0.2", "libcrypto3", "libcrypto1.1",
+		"libopenssl3", "libopenssl1_1", "go", "golang", "golang-go", "golang-bin":
+		return true
+	}
+	rest, ok := strings.CutPrefix(name, "golang-")
+	if !ok {
+		return false
+	}
+	rest, ok = trimLeadingDigits(rest)
+	if !ok || rest == "" || rest[0] != '.' {
+		return false
+	}
+	rest, ok = trimLeadingDigits(rest[1:])
+	if !ok {
+		return false
+	}
+	return rest == "" || rest == "-go"
+}
+
+func trimLeadingDigits(s string) (string, bool) {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		if i >= 9 {
+			return s, false
+		}
+		i++
+	}
+	if i == 0 {
+		return s, false
+	}
+	return s[i:], true
+}
+
+func upsertSnapshotProjection(ctx context.Context, q execer, workspaceID, hostID, snapshotID string, collectedAt time.Time, proj snapshotProjectionRow) error {
+	_, err := q.ExecContext(ctx,
+		`INSERT INTO host_snapshot_projections(host_id, workspace_id, snapshot_id, collected_at, projection_version, collection_mode, node_reports_json, runtime_json, fim_json, compliance_json, crypto_json, processes_json)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(host_id) DO UPDATE SET
+			workspace_id = excluded.workspace_id,
+			snapshot_id = excluded.snapshot_id,
+			collected_at = excluded.collected_at,
+			projection_version = excluded.projection_version,
+			collection_mode = excluded.collection_mode,
+			node_reports_json = excluded.node_reports_json,
+			runtime_json = excluded.runtime_json,
+			fim_json = excluded.fim_json,
+			compliance_json = excluded.compliance_json,
+			crypto_json = excluded.crypto_json,
+			processes_json = excluded.processes_json`,
+		hostID, workspaceID, snapshotID, formatTime(collectedAt), proj.version, proj.collectionMode,
+		proj.nodeReportsJSON, proj.runtimeJSON, proj.fimJSON, proj.complianceJSON, proj.cryptoJSON, proj.processesJSON)
+	return err
+}
+
+func snapshotProjectionColumn(kind store.SnapshotProjectionKind) (string, bool) {
+	switch kind {
+	case store.SnapshotProjectionRuntime:
+		return "runtime_json", true
+	case store.SnapshotProjectionFIM:
+		return "fim_json", true
+	case store.SnapshotProjectionCompliance:
+		return "compliance_json", true
+	case store.SnapshotProjectionCrypto:
+		return "crypto_json", true
+	case store.SnapshotProjectionProcesses:
+		return "processes_json", true
+	}
+	return "", false
+}
+
+func decodeSnapshotProjection(kind store.SnapshotProjectionKind, hostID, workspaceID, snapshotID, collectedAt, raw string) (*models.Snapshot, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	snap := &models.Snapshot{
+		ID:          snapshotID,
+		WorkspaceID: workspaceID,
+		HostID:      hostID,
+		CollectedAt: parseTime(collectedAt),
+	}
+	switch kind {
+	case store.SnapshotProjectionRuntime:
+		var payload snapshotRuntimeProjection
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return nil, false
+		}
+		snap.Facts.RuntimeSensor = payload.RuntimeSensor
+	case store.SnapshotProjectionFIM:
+		var payload snapshotFIMProjection
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return nil, false
+		}
+		snap.Facts.FIM = payload.FIM
+	case store.SnapshotProjectionCompliance:
+		var payload snapshotComplianceProjection
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return nil, false
+		}
+		snap.Facts.SnapshotMode = payload.SnapshotMode
+		snap.Facts.Compliance = payload.Compliance
+		snap.Facts.Collectors = payload.Collectors
+		snap.Facts.CollectorReports = payload.CollectorReports
+	case store.SnapshotProjectionCrypto:
+		var payload snapshotCryptoProjection
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return nil, false
+		}
+		snap.Facts.SnapshotMode = payload.SnapshotMode
+		snap.Facts.Compliance = payload.Compliance
+		snap.Facts.SSH.Present = payload.SSHPresent
+		snap.Facts.TLSCerts = payload.TLSCerts
+		snap.Facts.Packages = payload.CryptoPackages
+		snap.Facts.Collectors = payload.Collectors
+		snap.Facts.CollectorReports = payload.CollectorReports
+	case store.SnapshotProjectionProcesses:
+		var payload snapshotProcessesProjection
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return nil, false
+		}
+		snap.Facts.Host.Hostname = payload.Hostname
+		snap.Facts.Processes = payload.Processes
+	default:
+		return nil, false
+	}
+	normalizeFacts(&snap.Facts)
+	return snap, true
+}
+
 func (s *SQLiteStore) GetHostSnapshotSummaries(ctx context.Context, workspaceID string, hostIDs []string, includeSurface bool) (map[string]store.HostSnapshotSummary, error) {
 	out := map[string]store.HostSnapshotSummary{}
 	query := `SELECT id,has_collector_gap,runtime_events_dropped,runtime_delivery_dropped,exposed_port_count,latest_collected_at,'' FROM hosts WHERE workspace_id=? AND latest_collected_at <> ''`
@@ -1198,6 +1582,89 @@ func (s *SQLiteStore) GetHostSnapshotSummaries(ctx context.Context, workspaceID 
 	return out, err
 }
 
+func (s *SQLiteStore) GetLatestSnapshotProjections(ctx context.Context, workspaceID string, hostIDs []string, kind store.SnapshotProjectionKind) (map[string]*models.Snapshot, error) {
+	column, ok := snapshotProjectionColumn(kind)
+	if !ok {
+		return s.GetLatestSnapshots(ctx, workspaceID, hostIDs)
+	}
+	out := map[string]*models.Snapshot{}
+	var missing []string
+	query := `SELECT h.id,
+		COALESCE(
+			(SELECT s1.id FROM snapshots s1 WHERE h.latest_snapshot_id <> '' AND s1.id = h.latest_snapshot_id AND s1.workspace_id = h.workspace_id AND s1.host_id = h.id),
+			(SELECT s2.id FROM snapshots s2 WHERE s2.workspace_id = h.workspace_id AND s2.host_id = h.id ORDER BY s2.collected_at DESC, s2.created_at DESC, s2.id DESC LIMIT 1),
+			''
+		),
+		COALESCE(p.snapshot_id, ''),
+		COALESCE(p.collected_at, ''),
+		COALESCE(p.projection_version, 0),
+		COALESCE(p.` + column + `, '')
+	 FROM hosts h
+	 LEFT JOIN host_snapshot_projections p ON p.host_id = h.id AND p.workspace_id = h.workspace_id
+	 WHERE h.workspace_id = ?`
+	err := forHostBatches(hostIDs, "h.id", func(filter string, args []any) error {
+		rows, err := s.reader().QueryContext(ctx, query+filter, append([]any{workspaceID}, args...)...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var hostID, expectedSnapID, projSnapID, projCollectedAt, raw string
+			var projVersion int
+			if err := rows.Scan(&hostID, &expectedSnapID, &projSnapID, &projCollectedAt, &projVersion, &raw); err != nil {
+				return err
+			}
+			if expectedSnapID == "" {
+				continue
+			}
+			if projSnapID == expectedSnapID && projVersion == store.CurrentSnapshotProjectionVersion && raw != "" {
+				if snap, ok := decodeSnapshotProjection(kind, hostID, workspaceID, expectedSnapID, projCollectedAt, raw); ok {
+					out[hostID] = snap
+					continue
+				}
+			}
+			missing = append(missing, hostID)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 {
+		fallback, err := s.GetLatestSnapshots(ctx, workspaceID, missing)
+		if err != nil {
+			return nil, err
+		}
+		for hostID, snap := range fallback {
+			out[hostID] = snap
+		}
+	}
+	return out, nil
+}
+
+func (s *SQLiteStore) GetDBStats(ctx context.Context) (store.DBStats, error) {
+	var stats store.DBStats
+	if err := s.reader().QueryRowContext(ctx, `PRAGMA page_count`).Scan(&stats.PageCount); err != nil {
+		return stats, err
+	}
+	if err := s.reader().QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&stats.FreelistCount); err != nil {
+		return stats, err
+	}
+	if err := s.reader().QueryRowContext(ctx, `PRAGMA page_size`).Scan(&stats.PageSize); err != nil {
+		return stats, err
+	}
+	if s.dbPath != "" {
+		info, err := os.Stat(s.dbPath + "-wal")
+		switch {
+		case err == nil:
+			stats.WALBytes = info.Size()
+		case !errors.Is(err, os.ErrNotExist):
+			return stats, err
+		}
+	}
+	return stats, nil
+}
+
 func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) error {
 	if snap.ID == "" {
 		snap.ID = id.New("snap")
@@ -1211,6 +1678,7 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 	normalizeFacts(&snap.Facts)
 	factsJSON := encodeJSON(snap.Facts)
 	summary := snapshotSummary(snap)
+	projection := buildSnapshotProjection(snap)
 	inv := prepareHostInventory(snap.Facts.Host.Hostname, snap.Facts)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1218,9 +1686,9 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 	}
 	defer tx.Rollback()
 
-	var hostname string
+	var hostname, latestSnapshotID, latestCollectedAt string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT hostname FROM hosts WHERE workspace_id = ? AND id = ?`, snap.WorkspaceID, snap.HostID).Scan(&hostname); err != nil {
+		`SELECT hostname, latest_snapshot_id, latest_collected_at FROM hosts WHERE workspace_id = ? AND id = ?`, snap.WorkspaceID, snap.HostID).Scan(&hostname, &latestSnapshotID, &latestCollectedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return store.ErrNotFound
 		}
@@ -1239,6 +1707,11 @@ func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap models.Snapshot) 
 	collected := formatTime(summary.LatestCollectedAt)
 	if _, err := tx.ExecContext(ctx, `UPDATE hosts SET `+summaryAssignments+` WHERE workspace_id=? AND id=? AND (latest_collected_at='' OR ? >= latest_collected_at OR latest_snapshot_id=?)`, summary.HasCollectorGap, summary.RuntimeEventsDropped, summary.RuntimeDeliveryDropped, summary.ExposedPortCount, collected, summary.SurfaceJSON, snap.WorkspaceID, snap.HostID, collected, snap.ID); err != nil {
 		return err
+	}
+	if latestSnapshotID == snap.ID || (latestSnapshotID == "" && (latestCollectedAt == "" || collected >= latestCollectedAt)) {
+		if err := upsertSnapshotProjection(ctx, tx, snap.WorkspaceID, snap.HostID, snap.ID, snap.CollectedAt, projection); err != nil {
+			return err
+		}
 	}
 	if err := replaceHostInventoryTx(ctx, tx, snap.WorkspaceID, snap.HostID, hostname, inv, snap.CollectedAt); err != nil {
 		return err
@@ -1371,36 +1844,30 @@ func syncHostFindingsWithSignalsTx(ctx context.Context, tx sqlTxConn, workspaceI
 	return syncHostFindingsWithSignalsCoreTx(ctx, tx, workspaceID, hostID, findings, now, resolveMissing, true)
 }
 
-func syncHostFindingsWithSignalsCoreTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool, bumpCase bool) ([]models.Finding, []store.SignalNotification, error) {
-	now = now.UTC()
-	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
-		return nil, nil, err
-	}
+type existingFinding struct {
+	id         string
+	firstSeen  time.Time
+	status     models.FindingStatus
+	category   models.FindingCategory
+	rank       int
+	snapshotID string
+	lastSeen   time.Time
+	kev        bool
+}
 
-	type existingFinding struct {
-		id         string
-		firstSeen  time.Time
-		status     models.FindingStatus
-		category   models.FindingCategory
-		rank       int
-		snapshotID string
-		lastSeen   time.Time
-		kev        bool
-	}
-	existing := map[string]existingFinding{}
-	rows, err := tx.QueryContext(ctx,
-		`SELECT id, fingerprint, first_seen_at, status, category, severity, snapshot_id, last_seen_at,
-		        CASE WHEN category = 'cve' THEN COALESCE(CAST(json_extract(evidence_json, '$.kev') AS TEXT), '') ELSE '' END
-		 FROM findings WHERE workspace_id = ? AND host_id = ?`,
-		workspaceID, hostID)
+const existingFindingColumns = `id, fingerprint, first_seen_at, status, category, severity, snapshot_id, last_seen_at,
+	CASE WHEN category = 'cve' THEN COALESCE(CAST(json_extract(evidence_json, '$.kev') AS TEXT), '') ELSE '' END`
+
+func loadExistingFindings(ctx context.Context, tx sqlTxConn, existing map[string]existingFinding, query string, args ...any) error {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var id, fingerprint, firstSeen, status, category, severity, snapshotID, lastSeen, prevKEV string
 		if err := rows.Scan(&id, &fingerprint, &firstSeen, &status, &category, &severity, &snapshotID, &lastSeen, &prevKEV); err != nil {
-			rows.Close()
-			return nil, nil, err
+			return err
 		}
 		existing[fingerprint] = existingFinding{
 			id:         id,
@@ -1413,18 +1880,85 @@ func syncHostFindingsWithSignalsCoreTx(ctx context.Context, tx sqlTxConn, worksp
 			kev:        isKEVText(prevKEV),
 		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	return rows.Err()
+}
+
+func loadExistingFindingsByFingerprints(ctx context.Context, tx sqlTxConn, existing map[string]existingFinding, workspaceID, hostID string, fingerprints []string) error {
+	for _, chunk := range chunkStrings(fingerprints, batchLoadChunkSize) {
+		query := `SELECT ` + existingFindingColumns + ` FROM findings WHERE workspace_id = ? AND host_id = ? AND fingerprint IN (` + sqlPlaceholders(len(chunk)) + `)`
+		args := make([]any, 0, 2+len(chunk))
+		args = append(args, workspaceID, hostID)
+		for _, fp := range chunk {
+			args = append(args, fp)
+		}
+		if err := loadExistingFindings(ctx, tx, existing, query, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncHostFindingsWithSignalsCoreTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool, bumpCase bool) ([]models.Finding, []store.SignalNotification, error) {
+	now = now.UTC()
+	if err := ensureHostExistsTx(ctx, tx, workspaceID, hostID); err != nil {
 		return nil, nil, err
 	}
 
-	sups, err := loadActiveSuppressions(ctx, tx, workspaceID, now)
+	findings = dedupeFindingsByFingerprint(findings)
+	fingerprints := make([]string, len(findings))
+	for i, f := range findings {
+		fingerprints[i] = f.Fingerprint
+	}
+	existing := map[string]existingFinding{}
+	if !resolveMissing {
+		if len(fingerprints) > 0 {
+			if err := loadExistingFindingsByFingerprints(ctx, tx, existing, workspaceID, hostID, fingerprints); err != nil {
+				return nil, nil, err
+			}
+		}
+	} else {
+		fullHostScan := false
+		if len(fingerprints) >= 500 {
+			var total int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM findings WHERE workspace_id = ? AND host_id = ?`,
+				workspaceID, hostID).Scan(&total); err != nil {
+				return nil, nil, err
+			}
+			fullHostScan = total > 0 && len(fingerprints)*2 >= total
+		}
+		if fullHostScan {
+			if err := loadExistingFindings(ctx, tx, existing,
+				`SELECT `+existingFindingColumns+` FROM findings WHERE workspace_id = ? AND host_id = ?`,
+				workspaceID, hostID); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			if err := loadExistingFindings(ctx, tx, existing,
+				`SELECT `+existingFindingColumns+` FROM findings WHERE workspace_id = ? AND host_id = ? AND status IN ('open', 'suppressed')`,
+				workspaceID, hostID); err != nil {
+				return nil, nil, err
+			}
+			remaining := make([]string, 0, len(fingerprints))
+			for _, fp := range fingerprints {
+				if _, ok := existing[fp]; !ok {
+					remaining = append(remaining, fp)
+				}
+			}
+			if len(remaining) > 0 {
+				if err := loadExistingFindingsByFingerprints(ctx, tx, existing, workspaceID, hostID, remaining); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+	}
+
+	sups, err := loadActiveSuppressionsAdaptive(ctx, tx, workspaceID, hostID, fingerprints, now)
 	if err != nil {
 		return nil, nil, err
 	}
 	suppressionFor := suppressionMatcher(sups)
 
-	findings = dedupeFindingsByFingerprint(findings)
 	out := make([]models.Finding, len(findings))
 	incoming := make(map[string]bool, len(findings))
 	var emitted map[string]int64
@@ -1544,12 +2078,21 @@ func syncHostFindingsWithSignalsCoreTx(ctx context.Context, tx sqlTxConn, worksp
 	return out, notifications, nil
 }
 
+func listFindingsWhereOrder(workspaceID string, filter store.FindingFilter) (string, []any) {
+	where, args := findingWhere(workspaceID, filter)
+	orderBy := ` ORDER BY f.severity_rank DESC, f.last_seen_at DESC`
+	if filter.HostID != "" || len(filter.HostIDs) == 1 {
+		orderBy = ` ORDER BY +f.severity_rank DESC, +f.last_seen_at DESC`
+	}
+	return where + orderBy, args
+}
+
 func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filter store.FindingFilter) ([]models.Finding, error) {
 	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
 		return nil, err
 	}
-	where, args := findingWhere(workspaceID, filter)
-	return s.queryFindings(ctx, workspaceID, where+` ORDER BY f.severity_rank DESC, f.last_seen_at DESC`, args, filter.Limit)
+	whereOrder, args := listFindingsWhereOrder(workspaceID, filter)
+	return s.queryFindings(ctx, workspaceID, whereOrder, args, filter.Limit)
 }
 
 func findingWhere(workspaceID string, filter store.FindingFilter) (string, []any) {
@@ -1560,16 +2103,21 @@ func findingWhere(workspaceID string, filter store.FindingFilter) (string, []any
 		query += ` AND f.host_id = ?`
 		args = append(args, filter.HostID)
 	}
-	if len(filter.HostIDs) > 500 {
-		query += ` AND f.host_id IN (SELECT value FROM json_each(?))`
-		args = append(args, encodeJSON(filter.HostIDs))
-	} else if len(filter.HostIDs) > 0 {
-		placeholders := make([]string, len(filter.HostIDs))
-		for i, hid := range filter.HostIDs {
-			placeholders[i] = "?"
-			args = append(args, hid)
+	if len(filter.HostIDs) > 0 {
+		if filter.HostID == "" && len(filter.HostIDs) == 1 {
+			query += ` AND f.host_id = ?`
+			args = append(args, filter.HostIDs[0])
+		} else if len(filter.HostIDs) > 500 {
+			query += ` AND f.host_id IN (SELECT value FROM json_each(?))`
+			args = append(args, encodeJSON(filter.HostIDs))
+		} else {
+			placeholders := make([]string, len(filter.HostIDs))
+			for i, hid := range filter.HostIDs {
+				placeholders[i] = "?"
+				args = append(args, hid)
+			}
+			query += ` AND f.host_id IN (` + strings.Join(placeholders, ",") + `)`
 		}
-		query += ` AND f.host_id IN (` + strings.Join(placeholders, ",") + `)`
 	}
 	if filter.Severity != "" {
 		query += ` AND f.severity = ?`
@@ -1613,6 +2161,19 @@ func findingWhere(workspaceID string, filter store.FindingFilter) (string, []any
 	return query, args
 }
 
+func fleetFindingOverviewTopOrderBy(filter store.FindingFilter) string {
+	if filter.HostID != "" || len(filter.HostIDs) == 1 {
+		return ` ORDER BY +(f.category='toxic_combo') DESC,+f.severity_rank DESC,+f.last_seen_at DESC,f.category ASC,f.id ASC`
+	}
+	return ` ORDER BY (f.category='toxic_combo') DESC,f.severity_rank DESC,f.last_seen_at DESC,f.category ASC,f.id ASC`
+}
+
+func fleetFindingOverviewTopWhereOrder(workspaceID string, filter store.FindingFilter) (string, []any) {
+	filter.Status = models.FindingStatusOpen
+	where, args := findingWhere(workspaceID, filter)
+	return where + ` AND (f.category='toxic_combo' OR f.severity_rank>=4)` + fleetFindingOverviewTopOrderBy(filter), args
+}
+
 func (s *SQLiteStore) GetFleetFindingOverview(ctx context.Context, workspaceID string, filter store.FindingFilter, topLimit int) (store.FleetFindingOverview, error) {
 	var out store.FleetFindingOverview
 	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
@@ -1625,14 +2186,22 @@ func (s *SQLiteStore) GetFleetFindingOverview(ctx context.Context, workspaceID s
 	if err != nil || topLimit <= 0 {
 		return out, err
 	}
-	out.TopToxicFindings, err = s.queryFindings(ctx, workspaceID, where+` AND (f.category='toxic_combo' OR f.severity_rank>=4) ORDER BY (f.category='toxic_combo') DESC,f.severity_rank DESC,f.last_seen_at DESC`, args, topLimit)
+	topWhereOrder, topArgs := fleetFindingOverviewTopWhereOrder(workspaceID, filter)
+	out.TopToxicFindings, err = s.queryFindings(ctx, workspaceID, topWhereOrder, topArgs, topLimit)
 	return out, err
 }
 
-func (s *SQLiteStore) queryFindingRows(ctx context.Context, where string, args []any, limit int) ([]models.Finding, error) {
-	query := `SELECT ` + findingColumns + `, COALESCE(h.hostname,'') FROM findings f LEFT JOIN hosts h ON h.workspace_id=f.workspace_id AND h.id=f.host_id` + where
+func selectFindingRowsSQL(whereOrder string, limit int) string {
+	query := `SELECT ` + findingColumns + `, COALESCE(h.hostname,'') FROM findings f LEFT JOIN hosts h ON h.workspace_id=f.workspace_id AND h.id=f.host_id` + whereOrder
 	if limit > 0 {
 		query += ` LIMIT ?`
+	}
+	return query
+}
+
+func (s *SQLiteStore) queryFindingRows(ctx context.Context, where string, args []any, limit int) ([]models.Finding, error) {
+	query := selectFindingRowsSQL(where, limit)
+	if limit > 0 {
 		args = append(args, limit)
 	}
 	rows, err := s.reader().QueryContext(ctx, query, args...)
@@ -1672,12 +2241,37 @@ func (s *SQLiteStore) queryFindingRowsByIDs(ctx context.Context, workspaceID str
 	return findings, rows.Err()
 }
 
+func commonFindingHostID(findings []models.Finding) string {
+	hostID := ""
+	for _, f := range findings {
+		if f.HostID == "" {
+			return ""
+		}
+		if hostID == "" {
+			hostID = f.HostID
+			continue
+		}
+		if f.HostID != hostID {
+			return ""
+		}
+	}
+	return hostID
+}
+
+func findingFingerprints(findings []models.Finding) []string {
+	out := make([]string, len(findings))
+	for i, f := range findings {
+		out[i] = f.Fingerprint
+	}
+	return out
+}
+
 func (s *SQLiteStore) queryFindings(ctx context.Context, workspaceID, where string, args []any, limit int) ([]models.Finding, error) {
 	findings, err := s.queryFindingRows(ctx, where, args, limit)
 	if err != nil {
 		return nil, err
 	}
-	sups, err := loadActiveSuppressions(ctx, s.reader(), workspaceID, time.Now().UTC())
+	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), workspaceID, commonFindingHostID(findings), findingFingerprints(findings), time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -1686,6 +2280,13 @@ func (s *SQLiteStore) queryFindings(ctx context.Context, workspaceID, where stri
 }
 
 const batchLoadChunkSize = 500
+
+func sqlPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return "?" + strings.Repeat(",?", n-1)
+}
 
 func normalizeBatchIDs(ids []string) []string {
 	out := make([]string, 0, len(ids))
@@ -1739,7 +2340,7 @@ func (s *SQLiteStore) GetFindingsByIDs(ctx context.Context, workspaceID string, 
 		}
 		findings = append(findings, rows...)
 	}
-	sups, err := loadActiveSuppressions(ctx, s.reader(), workspaceID, time.Now().UTC())
+	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), workspaceID, commonFindingHostID(findings), findingFingerprints(findings), time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -2424,6 +3025,7 @@ type execer interface {
 
 type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 type sqlTxConn interface {
@@ -2600,6 +3202,66 @@ func loadActiveSuppressions(ctx context.Context, q querier, workspaceID string, 
 	}
 	defer rows.Close()
 
+	sups := []models.Suppression{}
+	for rows.Next() {
+		sup, err := scanSuppression(rows)
+		if err != nil {
+			return nil, err
+		}
+		sups = append(sups, sup)
+	}
+	return sups, rows.Err()
+}
+
+func loadActiveSuppressionsAdaptive(ctx context.Context, q querier, workspaceID, hostID string, fingerprints []string, now time.Time) ([]models.Suppression, error) {
+	fps := make([]string, 0, len(fingerprints))
+	seen := make(map[string]struct{}, len(fingerprints))
+	for _, fp := range fingerprints {
+		if fp == "" {
+			continue
+		}
+		if _, ok := seen[fp]; ok {
+			continue
+		}
+		seen[fp] = struct{}{}
+		fps = append(fps, fp)
+	}
+	if len(fps) == 0 {
+		return nil, nil
+	}
+	selective := len(fps) <= 64
+	if !selective {
+		var probe int
+		err := q.QueryRowContext(ctx,
+			`SELECT 1 FROM suppressions WHERE workspace_id = ? LIMIT 1 OFFSET ?`,
+			workspaceID, len(fps)*2).Scan(&probe)
+		switch {
+		case err == nil:
+			selective = true
+		case errors.Is(err, sql.ErrNoRows):
+			selective = false
+		default:
+			return nil, err
+		}
+	}
+	if !selective {
+		return loadActiveSuppressions(ctx, q, workspaceID, now)
+	}
+	stamp := formatTime(now)
+	query := `SELECT s.id, s.workspace_id, s.host_id, s.fingerprint, s.reason, s.created_by, s.expires_at, s.created_at
+		FROM json_each(?) req
+		CROSS JOIN suppressions s ON s.workspace_id = ? AND s.fingerprint = req.value
+		WHERE (s.expires_at IS NULL OR s.expires_at > ?)`
+	args := []any{encodeJSON(fps), workspaceID, stamp}
+	if hostID != "" {
+		query += ` AND (s.host_id = '' OR s.host_id = ?)`
+		args = append(args, hostID)
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	sups := []models.Suppression{}
 	for rows.Next() {
 		sup, err := scanSuppression(rows)

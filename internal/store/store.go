@@ -370,6 +370,25 @@ func HasCollectorGap(facts models.SnapshotFacts) bool {
 	return false
 }
 
+const CurrentSnapshotProjectionVersion = 1
+
+type SnapshotProjectionKind string
+
+const (
+	SnapshotProjectionRuntime    SnapshotProjectionKind = "runtime"
+	SnapshotProjectionFIM        SnapshotProjectionKind = "fim"
+	SnapshotProjectionCompliance SnapshotProjectionKind = "compliance"
+	SnapshotProjectionCrypto     SnapshotProjectionKind = "crypto"
+	SnapshotProjectionProcesses  SnapshotProjectionKind = "processes"
+)
+
+type DBStats struct {
+	PageCount     int64 `json:"page_count"`
+	FreelistCount int64 `json:"freelist_count"`
+	PageSize      int64 `json:"page_size"`
+	WALBytes      int64 `json:"wal_bytes"`
+}
+
 type HostSnapshotSummary struct {
 	HostID                 string
 	HasCollectorGap        bool
@@ -425,7 +444,9 @@ type GovernanceAuditSnapshot struct {
 
 type Store interface {
 	GetHostSnapshotSummaries(ctx context.Context, workspaceID string, hostIDs []string, includeSurface bool) (map[string]HostSnapshotSummary, error)
+	GetLatestSnapshotProjections(ctx context.Context, workspaceID string, hostIDs []string, kind SnapshotProjectionKind) (map[string]*models.Snapshot, error)
 	GetFleetFindingOverview(ctx context.Context, workspaceID string, filter FindingFilter, topLimit int) (FleetFindingOverview, error)
+	GetDBStats(ctx context.Context) (DBStats, error)
 	Close() error
 	Ping(ctx context.Context) error
 

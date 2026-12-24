@@ -875,6 +875,37 @@ var migrations = []migration{
 		`CREATE INDEX IF NOT EXISTS idx_snapshot_evidence_meta_ws_host_epoch ON snapshot_evidence_meta(workspace_id, host_id, evidence_epoch)`,
 		`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_ws_dedupe ON delivery_outbox(workspace_id, dedupe_key)`,
 	}},
+	{version: 22, statements: []string{
+		`CREATE INDEX IF NOT EXISTS idx_snapshot_evidence_meta_snapshot ON snapshot_evidence_meta(snapshot_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_pending_ready ON delivery_outbox(status, next_attempt_at, created_at, id, kind) WHERE status = 'pending'`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_leased_null ON delivery_outbox(status, next_attempt_at, created_at, id, kind) WHERE status = 'leased' AND lease_until IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_leased_expired ON delivery_outbox(status, lease_until, next_attempt_at, created_at, id, kind) WHERE status = 'leased' AND lease_until IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_findings_overview_top ON findings(workspace_id, status, (category = 'toxic_combo') DESC, severity_rank DESC, last_seen_at DESC, category, id) WHERE category = 'toxic_combo' OR severity_rank >= 4`,
+		`DROP INDEX IF EXISTS idx_inv_packages_ws_sort`,
+		`CREATE INDEX IF NOT EXISTS idx_inv_packages_ws_sort ON inventory_packages(workspace_id, name COLLATE NOCASE, hostname, source, container_name, version, host_id, name COLLATE BINARY)`,
+		`CREATE TABLE IF NOT EXISTS host_snapshot_projections (
+			host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			snapshot_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+			collected_at TEXT NOT NULL DEFAULT '',
+			projection_version INTEGER NOT NULL DEFAULT 0,
+			collection_mode TEXT NOT NULL DEFAULT '',
+			node_reports_json TEXT NOT NULL DEFAULT '',
+			runtime_json TEXT NOT NULL DEFAULT '',
+			fim_json TEXT NOT NULL DEFAULT '',
+			compliance_json TEXT NOT NULL DEFAULT '',
+			crypto_json TEXT NOT NULL DEFAULT '',
+			processes_json TEXT NOT NULL DEFAULT ''
+		) STRICT`,
+		`CREATE INDEX IF NOT EXISTS idx_host_snapshot_projections_snapshot ON host_snapshot_projections(snapshot_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_host_snapshot_projections_ws_snap ON host_snapshot_projections(workspace_id, snapshot_id)`,
+		`CREATE TRIGGER IF NOT EXISTS trg_hosts_sync_projection_ws
+		 AFTER UPDATE OF workspace_id ON hosts
+		 WHEN OLD.workspace_id <> NEW.workspace_id
+		 BEGIN
+			UPDATE host_snapshot_projections SET workspace_id = NEW.workspace_id WHERE host_id = NEW.id;
+		 END`,
+	}, postMigrate: backfillMigration22Tx},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
@@ -1133,6 +1164,36 @@ func backfillMigration20Tx(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+func backfillMigration22Tx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(hosts)`)
+	if err != nil {
+		return err
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "inventory_packages_updated_at" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if hasCol {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `ALTER TABLE hosts ADD COLUMN inventory_packages_updated_at TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {

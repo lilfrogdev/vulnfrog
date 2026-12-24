@@ -25,13 +25,23 @@ func (s *Server) loadComplianceContext(ctx context.Context, workspaceID string, 
 		return nil, nil, nil, models.Policy{}, err
 	}
 	hosts = filterHostsByTags(hosts, tagFilter)
-	latest, err := s.latestSnapshots(ctx, workspaceID, hosts)
+	latest, err := s.latestSnapshotProjections(ctx, workspaceID, hosts, store.SnapshotProjectionCompliance)
 	if err != nil {
 		return nil, nil, nil, models.Policy{}, err
 	}
-	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{Tags: tagFilter})
-	if err != nil {
-		return nil, nil, nil, models.Policy{}, err
+	var findings []models.Finding
+	if len(tagFilter) == 0 || len(hosts) > 0 {
+		filter := store.FindingFilter{}
+		if len(tagFilter) > 0 {
+			filter.HostIDs = make([]string, len(hosts))
+			for i := range hosts {
+				filter.HostIDs[i] = hosts[i].ID
+			}
+		}
+		findings, err = s.store.ListFindings(ctx, workspaceID, filter)
+		if err != nil {
+			return nil, nil, nil, models.Policy{}, err
+		}
 	}
 	loaded, err := s.loadWorkspacePolicy(ctx, workspaceID)
 	if err != nil {
