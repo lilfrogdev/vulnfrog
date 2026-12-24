@@ -54,6 +54,41 @@ func withNoStore(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) requireHostTokenRequest(w http.ResponseWriter, r *http.Request) (string, bool) {
+	setNoStoreHeaders(w)
+	if !s.isTrustedHostTokenTransport(r) {
+		writeError(w, http.StatusBadRequest, "host token operations require HTTPS")
+		return "", false
+	}
+	hostID := strings.TrimSpace(r.PathValue("id"))
+	if hostID == "" {
+		writeError(w, http.StatusBadRequest, "host id is required")
+		return "", false
+	}
+	return hostID, true
+}
+
+func (s *Server) prepareHostTokenGovernanceAudit(event models.SecurityLogEvent, now time.Time, captured *models.SecurityLogEvent) (store.GovernanceAuditAppendParams, error) {
+	normEvent, auditParams, err := s.auditService().PrepareGovernanceAudit(event)
+	if err != nil {
+		return store.GovernanceAuditAppendParams{}, err
+	}
+	if captured != nil {
+		*captured = normEvent
+	}
+	auditParams.Now = now
+	return auditParams, nil
+}
+
+func (s *Server) hostTokenAdminAuditEvent(workspaceID string, p *auth.Principal, category, hostID, message string, now time.Time) models.SecurityLogEvent {
+	event := s.buildAuditEvent(workspaceID, p, category, "host", hostID, "success", message, false)
+	event.Timestamp = now
+	event.HostID = hostID
+	event.Fields["host_id"] = hostID
+	event.Fields["workspace_id"] = workspaceID
+	return event
+}
+
 func isLoopbackRemoteAddr(remoteAddr string) bool {
 	host := strings.TrimSpace(remoteAddr)
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -188,28 +223,14 @@ func (s *Server) agentTokenConfirmation(p *auth.Principal, trigger string, captu
 					"outcome":       "success",
 				},
 			}
-			normEvent, auditParams, err := s.auditService().PrepareGovernanceAudit(event)
-			if err != nil {
-				return store.GovernanceAuditAppendParams{}, err
-			}
-			if captured != nil {
-				*captured = normEvent
-			}
-			auditParams.Now = now
-			return auditParams, nil
+			return s.prepareHostTokenGovernanceAudit(event, now, captured)
 		},
 	}
 }
 
 func (s *Server) handleHostTokenStatus(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	setNoStoreHeaders(w)
-	if !s.isTrustedHostTokenTransport(r) {
-		writeError(w, http.StatusBadRequest, "host token operations require HTTPS")
-		return
-	}
-	hostID := strings.TrimSpace(r.PathValue("id"))
-	if hostID == "" {
-		writeError(w, http.StatusBadRequest, "host id is required")
+	hostID, ok := s.requireHostTokenRequest(w, r)
+	if !ok {
 		return
 	}
 	status, err := s.store.GetHostTokenStatus(r.Context(), p.WorkspaceID, hostID, s.currentTime())
@@ -241,14 +262,8 @@ func (s *Server) handleHostTokenStatus(w http.ResponseWriter, r *http.Request, p
 }
 
 func (s *Server) handleRotateHostToken(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	setNoStoreHeaders(w)
-	if !s.isTrustedHostTokenTransport(r) {
-		writeError(w, http.StatusBadRequest, "host token operations require HTTPS")
-		return
-	}
-	hostID := strings.TrimSpace(r.PathValue("id"))
-	if hostID == "" {
-		writeError(w, http.StatusBadRequest, "host id is required")
+	hostID, ok := s.requireHostTokenRequest(w, r)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -313,11 +328,7 @@ func (s *Server) handleRotateHostToken(w http.ResponseWriter, r *http.Request, p
 		Mode:               mode,
 		NowFunc:            s.currentTime,
 		BuildAudit: func(newGeneration int64, previousValidUntil *time.Time, now time.Time) (store.GovernanceAuditAppendParams, error) {
-			event := s.buildAuditEvent(p.WorkspaceID, p, "host.token.rotate", "host", hostID, "success", "rotated host agent token", false)
-			event.Timestamp = now
-			event.HostID = hostID
-			event.Fields["host_id"] = hostID
-			event.Fields["workspace_id"] = p.WorkspaceID
+			event := s.hostTokenAdminAuditEvent(p.WorkspaceID, p, "host.token.rotate", hostID, "rotated host agent token", now)
 			event.Fields["generation"] = strconv.FormatInt(newGeneration, 10)
 			event.Fields["mode"] = mode
 			if mode == store.HostTokenRotateModeOverlap {
@@ -326,13 +337,7 @@ func (s *Server) handleRotateHostToken(w http.ResponseWriter, r *http.Request, p
 			if previousValidUntil != nil {
 				event.Fields["previous_valid_until"] = previousValidUntil.UTC().Format(time.RFC3339Nano)
 			}
-			prepared, auditParams, prepErr := s.auditService().PrepareGovernanceAudit(event)
-			if prepErr != nil {
-				return store.GovernanceAuditAppendParams{}, prepErr
-			}
-			normEvent = prepared
-			auditParams.Now = now
-			return auditParams, nil
+			return s.prepareHostTokenGovernanceAudit(event, now, &normEvent)
 		},
 	})
 	unlockHost()
@@ -363,14 +368,8 @@ func (s *Server) handleRotateHostToken(w http.ResponseWriter, r *http.Request, p
 }
 
 func (s *Server) handleRevokeHostToken(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	setNoStoreHeaders(w)
-	if !s.isTrustedHostTokenTransport(r) {
-		writeError(w, http.StatusBadRequest, "host token operations require HTTPS")
-		return
-	}
-	hostID := strings.TrimSpace(r.PathValue("id"))
-	if hostID == "" {
-		writeError(w, http.StatusBadRequest, "host id is required")
+	hostID, ok := s.requireHostTokenRequest(w, r)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -411,22 +410,12 @@ func (s *Server) handleRevokeHostToken(w http.ResponseWriter, r *http.Request, p
 				category = "host.token.revoke_all"
 				message = "revoked host agent tokens"
 			}
-			event := s.buildAuditEvent(p.WorkspaceID, p, category, "host", hostID, "success", message, false)
-			event.Timestamp = now
-			event.HostID = hostID
-			event.Fields["host_id"] = hostID
-			event.Fields["workspace_id"] = p.WorkspaceID
+			event := s.hostTokenAdminAuditEvent(p.WorkspaceID, p, category, hostID, message, now)
 			event.Fields["generation"] = strconv.FormatInt(newGeneration, 10)
 			event.Fields["target"] = target
 			event.Fields["outcome"] = "success"
 			event.Fields["changed"] = strconv.FormatBool(changed)
-			prepared, auditParams, prepErr := s.auditService().PrepareGovernanceAudit(event)
-			if prepErr != nil {
-				return store.GovernanceAuditAppendParams{}, prepErr
-			}
-			normEvent = prepared
-			auditParams.Now = now
-			return auditParams, nil
+			return s.prepareHostTokenGovernanceAudit(event, now, &normEvent)
 		},
 	})
 	unlockHost()

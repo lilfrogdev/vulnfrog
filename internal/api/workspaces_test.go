@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
 type workspaceJSON struct {
@@ -1288,4 +1290,49 @@ func TestWorkspaceMutationRejectsRevokedSession(t *testing.T) {
 		"name": "revoked-update",
 	}, "", wsA, nil)
 	requireStatus(t, resp, http.StatusUnauthorized)
+}
+
+type workspaceHostStore struct {
+	*sqlite.SQLiteStore
+	countHosts atomic.Int64
+	listHosts  atomic.Int64
+}
+
+func (s *workspaceHostStore) CountHosts(ctx context.Context, workspaceID string) (int, error) {
+	s.countHosts.Add(1)
+	return s.SQLiteStore.CountHosts(ctx, workspaceID)
+}
+
+func (s *workspaceHostStore) ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error) {
+	s.listHosts.Add(1)
+	return s.SQLiteStore.ListHosts(ctx, workspaceID)
+}
+
+func TestListWorkspacesUsesCountHosts(t *testing.T) {
+	var tracking *workspaceHostStore
+	env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
+		tracking = &workspaceHostStore{SQLiteStore: st}
+		return tracking
+	})
+	var keyResp struct {
+		RawKey string `json:"raw_key"`
+	}
+	resp := env.wsRequest(env.client, http.MethodPost, "/api/v1/api-keys", map[string]any{
+		"name":   "workspace-count",
+		"scopes": []string{"admin"},
+	}, "", models.DefaultWorkspaceID, &keyResp)
+	requireStatus(t, resp, http.StatusCreated)
+	tracking.countHosts.Store(0)
+	tracking.listHosts.Store(0)
+	var list struct {
+		Workspaces []workspaceSummaryJSON `json:"workspaces"`
+	}
+	resp = env.wsRequest(&http.Client{}, http.MethodGet, "/api/v1/workspaces", nil, keyResp.RawKey, "", &list)
+	requireStatus(t, resp, http.StatusOK)
+	if gotCount, gotList := tracking.countHosts.Load(), tracking.listHosts.Load(); gotCount != 1 || gotList != 0 {
+		t.Fatalf("ListWorkspaces queries: CountHosts=%d ListHosts=%d, want 1 and 0", gotCount, gotList)
+	}
+	if len(list.Workspaces) != 1 || list.Workspaces[0].HostCount != 0 {
+		t.Fatalf("ListWorkspaces response = %+v", list.Workspaces)
+	}
 }

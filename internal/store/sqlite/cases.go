@@ -1,12 +1,15 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -348,13 +351,183 @@ func (s *SQLiteStore) ListCaseFindingCategories(ctx context.Context, workspaceID
 	return out, nil
 }
 
+const loadOpenCaseLinksQuery = `SELECT finding_id, first_seen_ms
+ FROM case_findings
+ WHERE workspace_id = ? AND case_id = ? AND active = 1`
+
+const openCaseFindingsByIDsQuery = `SELECT ` + findingColumns + `, COALESCE(h.hostname, '')
+ FROM json_each(?) req
+ CROSS JOIN findings f ON f.workspace_id = ? AND f.id = req.value
+ LEFT JOIN hosts h ON h.workspace_id = f.workspace_id AND h.id = f.host_id
+ WHERE f.status <> 'resolved'`
+
+const activeCasesForFindingsQuery = `SELECT cf.finding_id, c.id
+ FROM json_each(?) req
+ CROSS JOIN case_findings cf ON cf.workspace_id = ? AND cf.finding_id = req.value AND cf.active = 1
+ JOIN cases c ON c.workspace_id = cf.workspace_id AND c.id = cf.case_id
+ WHERE c.closed_ms IS NULL AND c.detached_ms IS NULL AND c.state <> 'closed'`
+
+const casesByIDsQuery = `SELECT ` + caseSelectColumns + `
+ FROM json_each(?) req
+ CROSS JOIN cases c ON c.workspace_id = ? AND c.id = req.value
+ LEFT JOIN hosts h ON h.workspace_id = c.workspace_id AND h.id = c.host_id`
+
+const activeSuppressionsByFingerprintsQuery = `SELECT sup.id, sup.workspace_id, sup.host_id, sup.fingerprint, sup.reason, sup.created_by, sup.expires_at, sup.created_at
+ FROM json_each(?) req
+ CROSS JOIN suppressions sup ON sup.workspace_id = ? AND sup.fingerprint = req.value
+ WHERE sup.expires_at IS NULL OR sup.expires_at > ?`
+
+func dedupeExactNonEmpty(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func (s *SQLiteStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, caseID string) (store.OpenCaseFindings, error) {
+	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
+		return store.OpenCaseFindings{}, err
+	}
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return store.OpenCaseFindings{}, err
+	}
+	defer tx.Rollback()
+
+	type caseLink struct {
+		findingID   string
+		firstSeenMs int64
+	}
+	rows, err := tx.QueryContext(ctx, loadOpenCaseLinksQuery, workspaceID, caseID)
+	if err != nil {
+		return store.OpenCaseFindings{}, err
+	}
+	var links []caseLink
+	for rows.Next() {
+		var link caseLink
+		if err := rows.Scan(&link.findingID, &link.firstSeenMs); err != nil {
+			rows.Close()
+			return store.OpenCaseFindings{}, err
+		}
+		links = append(links, link)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return store.OpenCaseFindings{}, err
+	}
+
+	res := store.OpenCaseFindings{
+		ActiveLinkCount: len(links),
+		Findings:        []models.Finding{},
+	}
+	if len(links) == 0 {
+		return res, nil
+	}
+	slices.SortFunc(links, func(a, b caseLink) int {
+		if c := cmp.Compare(a.firstSeenMs, b.firstSeenMs); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.findingID, b.findingID)
+	})
+
+	findingIDs := make([]string, 0, len(links))
+	for _, link := range links {
+		if link.findingID != "" {
+			findingIDs = append(findingIDs, link.findingID)
+		}
+	}
+	byID := make(map[string]models.Finding, len(findingIDs))
+	for _, chunk := range chunkStrings(dedupeExactNonEmpty(findingIDs), batchLoadChunkSize) {
+		fRows, err := tx.QueryContext(ctx, openCaseFindingsByIDsQuery, encodeJSON(chunk), workspaceID)
+		if err != nil {
+			return store.OpenCaseFindings{}, err
+		}
+		for fRows.Next() {
+			f, err := scanFinding(fRows)
+			if err != nil {
+				fRows.Close()
+				return store.OpenCaseFindings{}, err
+			}
+			byID[f.ID] = f
+		}
+		fRows.Close()
+		if err := fRows.Err(); err != nil {
+			return store.OpenCaseFindings{}, err
+		}
+	}
+
+	candidates := make([]models.Finding, 0, len(byID))
+	for _, link := range links {
+		if f, ok := byID[link.findingID]; ok {
+			candidates = append(candidates, f)
+		}
+	}
+	if len(candidates) == 0 {
+		return res, nil
+	}
+
+	fingerprints := make([]string, 0, len(candidates))
+	seenFingerprints := make(map[string]struct{}, len(candidates))
+	for _, f := range candidates {
+		if _, ok := seenFingerprints[f.Fingerprint]; ok {
+			continue
+		}
+		seenFingerprints[f.Fingerprint] = struct{}{}
+		fingerprints = append(fingerprints, f.Fingerprint)
+	}
+	var sups []models.Suppression
+	now := formatTime(time.Now().UTC())
+	for _, chunk := range chunkStrings(fingerprints, batchLoadChunkSize) {
+		supRows, err := tx.QueryContext(ctx, activeSuppressionsByFingerprintsQuery, encodeJSON(chunk), workspaceID, now)
+		if err != nil {
+			return store.OpenCaseFindings{}, err
+		}
+		for supRows.Next() {
+			sup, err := scanSuppression(supRows)
+			if err != nil {
+				supRows.Close()
+				return store.OpenCaseFindings{}, err
+			}
+			sups = append(sups, sup)
+		}
+		supRows.Close()
+		if err := supRows.Err(); err != nil {
+			return store.OpenCaseFindings{}, err
+		}
+	}
+	attachSuppressions(candidates, sups)
+
+	for _, f := range candidates {
+		if f.Status != models.FindingStatusOpen {
+			continue
+		}
+		res.Findings = append(res.Findings, f)
+		if models.SeverityRank(f.Severity) > models.SeverityRank(res.MaxSeverity) {
+			res.MaxSeverity = f.Severity
+		}
+	}
+	return res, nil
+}
+
 func (s *SQLiteStore) GetActiveCaseForFinding(ctx context.Context, workspaceID, findingID string) (*models.Case, error) {
 	c, err := scanCase(s.reader().QueryRowContext(ctx,
 		`SELECT `+caseSelectColumns+caseSelectFrom+`
 		 JOIN case_findings cf ON cf.workspace_id = c.workspace_id AND cf.case_id = c.id
 		 WHERE cf.workspace_id = ? AND cf.finding_id = ? AND cf.active = 1
-		   AND c.closed_ms IS NULL AND c.detached_ms IS NULL
-		 ORDER BY c.updated_ms DESC LIMIT 1`, workspaceID, findingID))
+		   AND c.closed_ms IS NULL AND c.detached_ms IS NULL AND c.state <> 'closed'
+		 LIMIT 1`, workspaceID, findingID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -362,6 +535,80 @@ func (s *SQLiteStore) GetActiveCaseForFinding(ctx context.Context, workspaceID, 
 		return nil, err
 	}
 	return &c, nil
+}
+
+func (s *SQLiteStore) GetActiveCasesForFindings(ctx context.Context, workspaceID string, findingIDs []string) (map[string]models.Case, error) {
+	out := map[string]models.Case{}
+	ids := dedupeExactNonEmpty(findingIDs)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	findingCase := make(map[string]string)
+	var caseIDs []string
+	seenCases := make(map[string]struct{})
+	for _, chunk := range chunkStrings(ids, batchLoadChunkSize) {
+		rows, err := tx.QueryContext(ctx, activeCasesForFindingsQuery, encodeJSON(chunk), workspaceID)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var findingID, caseID string
+			if err := rows.Scan(&findingID, &caseID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, ok := findingCase[findingID]; ok {
+				continue
+			}
+			findingCase[findingID] = caseID
+			if _, ok := seenCases[caseID]; ok {
+				continue
+			}
+			seenCases[caseID] = struct{}{}
+			caseIDs = append(caseIDs, caseID)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if len(caseIDs) == 0 {
+		return out, nil
+	}
+	hydrated := make(map[string]models.Case, len(caseIDs))
+	for _, chunk := range chunkStrings(caseIDs, batchLoadChunkSize) {
+		rows, err := tx.QueryContext(ctx, casesByIDsQuery, encodeJSON(chunk), workspaceID)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			c, err := scanCase(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			hydrated[c.ID] = c
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	for findingID, caseID := range findingCase {
+		c, ok := hydrated[caseID]
+		if !ok {
+			continue
+		}
+		c.DeliveryState = maps.Clone(c.DeliveryState)
+		out[findingID] = c
+	}
+	return out, nil
 }
 
 const listHostCaseMaxEpisodesQuery = `SELECT case_key, MAX(episode) FROM cases WHERE workspace_id = ? AND host_id = ? GROUP BY case_key`

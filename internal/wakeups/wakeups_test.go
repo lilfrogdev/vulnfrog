@@ -227,6 +227,91 @@ func (s *fakeStore) GetFinding(_ context.Context, workspaceID, findingID string)
 	return &f, nil
 }
 
+func (s *fakeStore) LoadOpenCaseFindings(_ context.Context, workspaceID, caseID string) (store.OpenCaseFindings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out store.OpenCaseFindings
+	members := []models.CaseFinding{{WorkspaceID: workspaceID, CaseID: caseID, FindingID: "fnd_1", Fingerprint: "fp-1", Active: true}}
+	if s.caseFindings != nil {
+		members = nil
+		for _, cf := range s.caseFindings[workspaceID+"\x00"+caseID] {
+			if !cf.Active {
+				continue
+			}
+			members = append(members, cf)
+		}
+	}
+	for _, member := range members {
+		if !member.Active {
+			continue
+		}
+		out.ActiveLinkCount++
+		if strings.TrimSpace(member.FindingID) == "" {
+			continue
+		}
+		var f *models.Finding
+		if s.findings != nil {
+			stored, ok := s.findings[workspaceID+"\x00"+member.FindingID]
+			if !ok || stored == nil {
+				continue
+			}
+			cp := *stored
+			f = &cp
+		} else {
+			cp := testFinding(models.CategoryExposure, models.SeverityHigh)
+			cp.ID = member.FindingID
+			cp.WorkspaceID = workspaceID
+			f = &cp
+		}
+		if f.Status != models.FindingStatusOpen {
+			continue
+		}
+		out.Findings = append(out.Findings, *f)
+		if models.SeverityRank(f.Severity) > models.SeverityRank(out.MaxSeverity) {
+			out.MaxSeverity = f.Severity
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) GetActiveCasesForFindings(_ context.Context, workspaceID string, findingIDs []string) (map[string]models.Case, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.missingCases {
+		return nil, store.ErrNotFound
+	}
+	out := make(map[string]models.Case, len(findingIDs))
+	for _, findingID := range findingIDs {
+		if _, exists := out[findingID]; exists {
+			continue
+		}
+		if s.activeCases != nil {
+			c, ok := s.activeCases[workspaceID+"\x00"+findingID]
+			if !ok || c == nil {
+				continue
+			}
+			out[findingID] = *c
+			continue
+		}
+		c := &models.Case{
+			WorkspaceID: workspaceID,
+			ID:          "case_" + findingID,
+			HostID:      "host_1",
+			State:       models.CaseStateOpen,
+			Severity:    models.SeverityHigh,
+			Version:     1,
+			CreatedMs:   fixedNow.Add(-time.Hour).UnixMilli(),
+			UpdatedMs:   fixedNow.Add(-time.Hour).UnixMilli(),
+		}
+		if s.casesByID == nil {
+			s.casesByID = map[string]*models.Case{}
+		}
+		s.casesByID[workspaceID+"\x00"+c.ID] = c
+		out[findingID] = *c
+	}
+	return out, nil
+}
+
 func (s *fakeStore) GetCase(_ context.Context, workspaceID, caseID string) (*models.Case, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -4094,4 +4179,153 @@ func TestLiveOpenOnlySeverityUsedForQueuedWakeups(t *testing.T) {
 		}
 		requireCaptured(t, requests)
 	})
+}
+
+func TestWakeupLocksSerializePerWakeupAndEvict(t *testing.T) {
+	var inFlight, maxInFlight int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := atomic.AddInt32(&inFlight, 1)
+		for {
+			max := atomic.LoadInt32(&maxInFlight)
+			if cur <= max || atomic.CompareAndSwapInt32(&maxInFlight, max, cur) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		atomic.AddInt32(&inFlight, -1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	c := &models.Case{
+		WorkspaceID: "ws_1", ID: "case_lock", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 2,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	f := testFinding(models.CategoryExposure, models.SeverityHigh)
+	f.ID, f.Fingerprint = "fnd_1", "fp-1"
+	st := &fakeStore{
+		wakeups:   []models.AgentWakeup{w},
+		casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: c},
+		hosts:     map[string]models.Host{"host_1": testHost()},
+		caseFindings: map[string][]models.CaseFinding{
+			"ws_1\x00" + c.ID: {{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: f.ID, Active: true}},
+		},
+		findings: map[string]*models.Finding{"ws_1\x00" + f.ID: &f},
+	}
+	d := newTestDispatcher(st, nil, srv.Client())
+	p := CaseWakeupOutboxPayload{
+		WakeupID: w.ID, EventID: "wakeup_lock", CaseID: c.ID, CaseVersion: c.Version,
+		FindingID: f.ID, Fingerprint: f.Fingerprint, Severity: string(models.SeverityHigh),
+		Trigger: models.WakeupEventFindingOpened, HostID: "host_1",
+		BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+	}
+	item := queuedCaseItem(t, w, p)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := d.DeliverOutboxItem(context.Background(), item); err != nil {
+				t.Errorf("DeliverOutboxItem: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := atomic.LoadInt32(&maxInFlight); got != 1 {
+		t.Fatalf("max in-flight = %d, want 1", got)
+	}
+	if got := d.wakeupLocks.Len(); got != 0 {
+		t.Fatalf("wakeupLocks.Len() = %d, want 0", got)
+	}
+}
+
+type mutatingOpenCaseStore struct {
+	*fakeStore
+	onSecondLoad func()
+	loads        atomic.Int64
+}
+
+func (s *mutatingOpenCaseStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, caseID string) (store.OpenCaseFindings, error) {
+	if s.loads.Add(1) == 2 && s.onSecondLoad != nil {
+		s.onSecondLoad()
+	}
+	return s.fakeStore.LoadOpenCaseFindings(ctx, workspaceID, caseID)
+}
+
+func TestTokenlessCaseWakeupRechecksSuppressionAndSeverityBeforeSend(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(trigger, sibling *models.Finding)
+	}{
+		{
+			name: "trigger finding suppressed before send",
+			mutate: func(trigger, _ *models.Finding) {
+				trigger.Status = models.FindingStatusSuppressed
+			},
+		},
+		{
+			name: "higher severity sibling suppressed below threshold",
+			mutate: func(_, sibling *models.Finding) {
+				sibling.Status = models.FindingStatusSuppressed
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+			w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+			w.IncludeMCPToken = false
+			w.MinSeverity = models.SeverityHigh
+			c := &models.Case{
+				WorkspaceID: "ws_1", ID: "case_recheck", HostID: "host_1", State: models.CaseStateOpen,
+				Severity: models.SeverityHigh, Version: 1,
+				CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+			}
+			trigger := testFinding(models.CategoryExposure, models.SeverityMedium)
+			trigger.ID, trigger.Fingerprint = "fnd_trigger", "fp-trigger"
+			sibling := testFinding(models.CategoryExposure, models.SeverityHigh)
+			sibling.ID, sibling.Fingerprint = "fnd_sibling", "fp-sibling"
+			base := &fakeStore{
+				wakeups:   []models.AgentWakeup{w},
+				casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: c},
+				hosts:     map[string]models.Host{"host_1": testHost()},
+				caseFindings: map[string][]models.CaseFinding{
+					"ws_1\x00" + c.ID: {
+						{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: trigger.ID, Active: true},
+						{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: sibling.ID, Active: true},
+					},
+				},
+				findings: map[string]*models.Finding{
+					"ws_1\x00" + trigger.ID: &trigger,
+					"ws_1\x00" + sibling.ID: &sibling,
+				},
+			}
+			st := &mutatingOpenCaseStore{
+				fakeStore: base,
+				onSecondLoad: func() {
+					tc.mutate(&trigger, &sibling)
+				},
+			}
+			d := withCanonicalBase(t, newTestDispatcher(st, nil, srv.Client()))
+			item := queuedCaseItem(t, w, CaseWakeupOutboxPayload{
+				WakeupID: w.ID, EventID: "evt_recheck", CaseID: c.ID, CaseVersion: c.Version,
+				FindingID: trigger.ID, Fingerprint: trigger.Fingerprint, Severity: string(models.SeverityHigh),
+				Trigger: models.WakeupEventFindingOpened, HostID: "host_1",
+				BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+			})
+			if err := d.DeliverOutboxItem(context.Background(), item); err != nil {
+				t.Fatalf("DeliverOutboxItem: %v", err)
+			}
+			if got := st.loads.Load(); got != 2 {
+				t.Fatalf("LoadOpenCaseFindings calls = %d, want 2", got)
+			}
+			if len(requests) != 0 {
+				t.Fatalf("captured %d HTTP requests, want 0 after suppression recheck", len(requests))
+			}
+			if len(base.events) != 0 {
+				t.Fatalf("wakeup events = %+v, want none", base.events)
+			}
+		})
+	}
 }

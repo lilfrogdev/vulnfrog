@@ -26,6 +26,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/keylock"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
@@ -76,24 +77,11 @@ type Dispatcher struct {
 	baseURLMu         sync.RWMutex
 	baseURLProvider   func() string
 	canonicalEndpoint string
-	wakeupMu          sync.Mutex
-	wakeupLocks       map[string]*sync.Mutex
+	wakeupLocks       keylock.Locker
 }
 
 func (d *Dispatcher) lockWakeup(workspaceID, wakeupID string) func() {
-	key := workspaceID + "\x00" + wakeupID
-	d.wakeupMu.Lock()
-	if d.wakeupLocks == nil {
-		d.wakeupLocks = map[string]*sync.Mutex{}
-	}
-	mu := d.wakeupLocks[key]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		d.wakeupLocks[key] = mu
-	}
-	d.wakeupMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	return d.wakeupLocks.Lock(workspaceID + "\x00" + wakeupID)
 }
 
 func NewDispatcher(st store.Store, minter TokenMinter, httpClient *http.Client) *Dispatcher {
@@ -731,30 +719,16 @@ func selectWakeupMatch(w models.AgentWakeup, findings []models.Finding, escalati
 }
 
 func (d *Dispatcher) DispatchFindings(ctx context.Context, workspaceID string, host models.Host, findings []models.Finding, baseURL string) []models.WakeupEvent {
-	type caseGroup struct {
-		c        models.Case
-		findings []models.Finding
-	}
-	var groups []caseGroup
-	index := map[string]int{}
+	openFindings := make([]models.Finding, 0, len(findings))
 	for _, f := range findings {
-		if f.Status != models.FindingStatusOpen {
-			continue
+		if f.Status == models.FindingStatusOpen {
+			openFindings = append(openFindings, f)
 		}
-		c, err := d.st.GetActiveCaseForFinding(ctx, workspaceID, f.ID)
-		if err != nil || c == nil || c.ClosedMs != nil || c.DetachedMs != nil {
-			continue
-		}
-		if idx, ok := index[c.ID]; ok {
-			groups[idx].findings = append(groups[idx].findings, f)
-			continue
-		}
-		index[c.ID] = len(groups)
-		groups = append(groups, caseGroup{c: *c, findings: []models.Finding{f}})
 	}
+	resolved := store.ResolveActiveCaseFindingGroups(ctx, d.st, workspaceID, openFindings, nil)
 	var events []models.WakeupEvent
-	for _, g := range groups {
-		events = append(events, d.dispatchCaseFindingsMode(ctx, workspaceID, host, g.c, g.findings, "", baseURL, false)...)
+	for _, g := range resolved.Groups {
+		events = append(events, d.dispatchCaseFindingsMode(ctx, workspaceID, host, g.Case, g.Findings, "", baseURL, false)...)
 	}
 	return events
 }
@@ -856,6 +830,38 @@ func (d *Dispatcher) DispatchCase(ctx context.Context, workspaceID string, host 
 	return d.dispatchCaseFindingsMode(ctx, workspaceID, host, c, findings, trigger, baseURL, true)
 }
 
+func (d *Dispatcher) isRateLimited(ctx context.Context, workspaceID string, w models.AgentWakeup, now time.Time) (bool, error) {
+	if w.MaxPerHour <= 0 {
+		return false, nil
+	}
+	count, err := d.st.CountWakeupEventsSince(ctx, workspaceID, w.ID, now.Add(-time.Hour))
+	if err != nil {
+		return false, err
+	}
+	return count >= w.MaxPerHour, nil
+}
+
+func (d *Dispatcher) isRepeatOnceSuppressed(ctx context.Context, workspaceID string, w models.AgentWakeup, caseID, findingFP, trigger string, firstSeen, caseCreated time.Time, useCaseCreated bool) (bool, error) {
+	if NormalizeRepeatMode(w.RepeatMode) != models.WakeupRepeatOnce {
+		return false, nil
+	}
+	caseFP := caseEventFingerprint(caseID, trigger)
+	for _, repeatFP := range repeatOnceFingerprints(caseID, findingFP, trigger) {
+		last, err := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, repeatFP)
+		if err != nil {
+			return false, err
+		}
+		threshold := firstSeen
+		if useCaseCreated && !isEscalationTrigger(trigger) && repeatFP == caseFP {
+			threshold = caseCreated
+		}
+		if last != nil && (threshold.IsZero() || !last.Before(threshold)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (d *Dispatcher) dispatchCaseWakeup(ctx context.Context, workspaceID string, host models.Host, c models.Case, w models.AgentWakeup, finding *models.Finding, trigger, baseURL, workspacePrompt string, policy *models.Policy, now time.Time, caseSeverity models.Severity, useMaxSeverity bool) ([]models.WakeupEvent, bool) {
 	if !w.Enabled {
 		return nil, false
@@ -913,19 +919,17 @@ func (d *Dispatcher) dispatchCaseWakeup(ctx context.Context, workspaceID string,
 		}
 	}
 
-	if w.MaxPerHour > 0 {
-		count, err := d.st.CountWakeupEventsSince(ctx, workspaceID, w.ID, now.Add(-time.Hour))
-		if err != nil {
-			ev.Status = statusFailed
-			ev.Error = collectors.ScrubSecrets("wakeup: rate limit check failed: " + err.Error())
-			_ = d.st.CreateWakeupEvent(ctx, ev)
-			return []models.WakeupEvent{ev}, true
-		}
-		if count >= w.MaxPerHour {
-			ev.Status = statusRateLimited
-			_ = d.st.CreateWakeupEvent(ctx, ev)
-			return []models.WakeupEvent{ev}, true
-		}
+	limited, err := d.isRateLimited(ctx, workspaceID, w, now)
+	if err != nil {
+		ev.Status = statusFailed
+		ev.Error = collectors.ScrubSecrets("wakeup: rate limit check failed: " + err.Error())
+		_ = d.st.CreateWakeupEvent(ctx, ev)
+		return []models.WakeupEvent{ev}, true
+	}
+	if limited {
+		ev.Status = statusRateLimited
+		_ = d.st.CreateWakeupEvent(ctx, ev)
+		return []models.WakeupEvent{ev}, true
 	}
 
 	if !isEscalationTrigger(trigger) {
@@ -1437,19 +1441,12 @@ func (d *Dispatcher) enqueueCaseWakeups(ctx context.Context, workspaceID string,
 		}
 		skippedStatus := ""
 		if NormalizeRepeatMode(w.RepeatMode) == models.WakeupRepeatOnce {
-			for _, repeatFP := range repeatOnceFingerprints(c.ID, selected.Fingerprint, trigger) {
-				last, lerr := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, repeatFP)
-				if lerr != nil {
-					return lerr
-				}
-				threshold := firstSeen
-				if !isEscalationTrigger(trigger) && repeatFP == fingerprint {
-					threshold = caseCreated
-				}
-				if last != nil && (threshold.IsZero() || !last.Before(threshold)) {
-					skippedStatus = statusOnceSkipped
-					break
-				}
+			suppressed, serr := d.isRepeatOnceSuppressed(ctx, workspaceID, w, c.ID, selected.Fingerprint, trigger, firstSeen, caseCreated, true)
+			if serr != nil {
+				return serr
+			}
+			if suppressed {
+				skippedStatus = statusOnceSkipped
 			}
 		} else if w.CooldownMinutes > 0 {
 			last, lerr := d.st.GetLastWakeupSentAt(ctx, workspaceID, w.ID, fingerprint)
@@ -1457,12 +1454,12 @@ func (d *Dispatcher) enqueueCaseWakeups(ctx context.Context, workspaceID string,
 				skippedStatus = statusCooldownSkipped
 			}
 		}
-		if skippedStatus == "" && w.MaxPerHour > 0 {
-			count, cerr := d.st.CountWakeupEventsSince(ctx, workspaceID, w.ID, now.Add(-time.Hour))
-			if cerr != nil {
-				return cerr
+		if skippedStatus == "" {
+			limited, lerr := d.isRateLimited(ctx, workspaceID, w, now)
+			if lerr != nil {
+				return lerr
 			}
-			if count >= w.MaxPerHour {
+			if limited {
 				skippedStatus = statusRateLimited
 			}
 		}
@@ -1501,29 +1498,36 @@ func (d *Dispatcher) enqueueCaseWakeups(ctx context.Context, workspaceID string,
 			Severity:        string(caseSeverity),
 			Trigger:         trigger,
 			HostID:          host.ID,
-			BaseURL:         secret.SanitizeURLSecrets(canonicalBase),
-			WorkspacePrompt: collectors.ScrubSecrets(strings.TrimSpace(workspacePrompt)),
+			BaseURL:         canonicalBase,
+			WorkspacePrompt: workspacePrompt,
 			FirstSeenAt:     firstSeen,
 		}
-		data, err := json.Marshal(p)
-		if err != nil {
-			return err
-		}
-		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_, err = d.st.EnqueueDelivery(save, models.DeliveryOutboxItem{
-			WorkspaceID:   workspaceID,
-			Kind:          models.DeliveryKindCaseWakeup,
-			DedupeKey:     dedupeKey,
-			PayloadJSON:   string(data),
-			Attempts:      1,
-			NextAttemptAt: now.Add(5 * time.Second),
-		})
-		cancel()
-		if err != nil {
+		if err := d.enqueueCaseWakeupPayload(ctx, workspaceID, dedupeKey, p, now.Add(5*time.Second), ""); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (d *Dispatcher) enqueueCaseWakeupPayload(ctx context.Context, workspaceID, dedupeKey string, p CaseWakeupOutboxPayload, nextAttemptAt time.Time, lastError string) error {
+	p.BaseURL = secret.SanitizeURLSecrets(p.BaseURL)
+	p.WorkspacePrompt = collectors.ScrubSecrets(strings.TrimSpace(p.WorkspacePrompt))
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err = d.st.EnqueueDelivery(save, models.DeliveryOutboxItem{
+		WorkspaceID:   workspaceID,
+		Kind:          models.DeliveryKindCaseWakeup,
+		DedupeKey:     dedupeKey,
+		PayloadJSON:   string(data),
+		Attempts:      1,
+		NextAttemptAt: nextAttemptAt,
+		LastError:     lastError,
+	})
+	return err
 }
 
 func (d *Dispatcher) enqueueCaseWakeup(ctx context.Context, w models.AgentWakeup, ev models.WakeupEvent, c models.Case, finding *models.Finding, baseURL, workspacePrompt string) error {
@@ -1537,55 +1541,44 @@ func (d *Dispatcher) enqueueCaseWakeup(ctx context.Context, w models.AgentWakeup
 		Severity:        string(ev.Severity),
 		Trigger:         ev.TriggerEvent,
 		HostID:          ev.HostID,
-		BaseURL:         secret.SanitizeURLSecrets(baseURL),
-		WorkspacePrompt: collectors.ScrubSecrets(strings.TrimSpace(workspacePrompt)),
+		BaseURL:         baseURL,
+		WorkspacePrompt: workspacePrompt,
 		FirstSeenAt:     time.UnixMilli(c.CreatedMs).UTC(),
 	}
 	if finding != nil && !finding.FirstSeenAt.IsZero() {
 		p.FirstSeenAt = finding.FirstSeenAt
 	}
-	data, err := json.Marshal(p)
-	if err != nil {
-		return err
-	}
-	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
 	dedupeKey := "case_wakeup:" + c.ID + ":" + ev.WakeupID + ":" + ev.Fingerprint + ":" + ev.ID
 	if NormalizeRepeatMode(w.RepeatMode) == models.WakeupRepeatOnce {
 		dedupeKey = fmt.Sprintf("case_wakeup:%s:once:%s:%s:%d", c.ID, ev.WakeupID, ev.Fingerprint, p.FirstSeenAt.UTC().UnixNano())
 	}
-	_, err = d.st.EnqueueDelivery(save, models.DeliveryOutboxItem{
-		WorkspaceID:   ev.WorkspaceID,
-		Kind:          models.DeliveryKindCaseWakeup,
-		DedupeKey:     dedupeKey,
-		PayloadJSON:   string(data),
-		Attempts:      1,
-		NextAttemptAt: ev.SentAt.Add(5 * time.Second),
-		LastError:     ev.Error,
-	})
-	return err
+	return d.enqueueCaseWakeupPayload(ctx, ev.WorkspaceID, dedupeKey, p, ev.SentAt.Add(5*time.Second), ev.Error)
 }
 
 func (d *Dispatcher) DeliverOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
-	var meta struct {
-		WakeupID string `json:"wakeup_id"`
-	}
-	_ = json.Unmarshal([]byte(item.PayloadJSON), &meta)
-	if meta.WakeupID != "" {
-		unlock := d.lockWakeup(item.WorkspaceID, meta.WakeupID)
-		defer unlock()
-	}
 	if item.Kind == models.DeliveryKindCaseWakeup {
-		return d.deliverCaseOutboxItem(ctx, item)
+		var p CaseWakeupOutboxPayload
+		if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
+			return err
+		}
+		if p.WakeupID != "" {
+			unlock := d.lockWakeup(item.WorkspaceID, p.WakeupID)
+			defer unlock()
+		}
+		return d.deliverCaseOutboxItem(ctx, item, p)
 	}
-	return d.deliverLegacyWakeupOutboxItem(ctx, item)
-}
-
-func (d *Dispatcher) deliverCaseOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
-	var p CaseWakeupOutboxPayload
+	var p WakeupOutboxPayload
 	if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
 		return err
 	}
+	if p.WakeupID != "" {
+		unlock := d.lockWakeup(item.WorkspaceID, p.WakeupID)
+		defer unlock()
+	}
+	return d.deliverLegacyWakeupOutboxItem(ctx, item, p)
+}
+
+func (d *Dispatcher) deliverCaseOutboxItem(ctx context.Context, item models.DeliveryOutboxItem, p CaseWakeupOutboxPayload) error {
 	w, err := d.st.GetAgentWakeup(ctx, item.WorkspaceID, p.WakeupID)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
@@ -1633,60 +1626,50 @@ func (d *Dispatcher) deliverCaseOutboxItem(ctx context.Context, item models.Deli
 	if !ValidTriggerEvent(trigger) || !wakeupSubscribes(*w, trigger) {
 		return nil
 	}
-	openFindings, err := d.liveOpenCaseFindings(ctx, item.WorkspaceID, c.ID)
+	finding, openSeverity, ok, err := d.loadLiveCaseTrigger(ctx, item.WorkspaceID, c.ID, p.FindingID)
 	if err != nil {
 		return err
 	}
-	openSeverity := maxFindingSeverity(openFindings)
-	if p.FindingID == "" || openSeverity == "" {
-		return nil
-	}
-	var finding *models.Finding
-	for i := range openFindings {
-		if openFindings[i].ID == p.FindingID {
-			finding = &openFindings[i]
-			break
-		}
-	}
-	if finding == nil {
+	if !ok {
 		return nil
 	}
 	policy := d.workspacePolicy(ctx, item.WorkspaceID)
-	if models.SeverityRank(openSeverity) < models.SeverityRank(effectiveMinSeverity(*w, policy)) {
+	minSeverity := effectiveMinSeverity(*w, policy)
+	if models.SeverityRank(openSeverity) < models.SeverityRank(minSeverity) {
 		return nil
 	}
 	ev := newCaseWakeupEvent(item.WorkspaceID, *w, host, finding, trigger, now, p.Fingerprint)
 	ev.Severity = openSeverity
-	if w.MaxPerHour > 0 {
-		count, cerr := d.st.CountWakeupEventsSince(ctx, item.WorkspaceID, w.ID, now.Add(-time.Hour))
-		if cerr != nil {
-			return cerr
-		}
-		if count >= w.MaxPerHour {
-			ev.Status = statusRateLimited
-			_ = d.st.CreateWakeupEvent(ctx, ev)
-			return nil
-		}
+	limited, err := d.isRateLimited(ctx, item.WorkspaceID, *w, now)
+	if err != nil {
+		return err
 	}
-	if NormalizeRepeatMode(w.RepeatMode) == models.WakeupRepeatOnce {
-		caseFP := caseEventFingerprint(c.ID, trigger)
-		caseCreated := time.UnixMilli(c.CreatedMs).UTC()
-		for _, repeatFP := range repeatOnceFingerprints(c.ID, finding.Fingerprint, trigger) {
-			last, lerr := d.st.GetLastWakeupSentAt(ctx, item.WorkspaceID, w.ID, repeatFP)
-			if lerr != nil {
-				return lerr
-			}
-			threshold := p.FirstSeenAt
-			if !isEscalationTrigger(trigger) && repeatFP == caseFP {
-				threshold = caseCreated
-			}
-			if last != nil && (threshold.IsZero() || !last.Before(threshold)) {
-				ev.Status = statusOnceSkipped
-				_ = d.st.CreateWakeupEvent(ctx, ev)
-				return nil
-			}
-		}
+	if limited {
+		ev.Status = statusRateLimited
+		_ = d.st.CreateWakeupEvent(ctx, ev)
+		return nil
 	}
+	suppressed, err := d.isRepeatOnceSuppressed(ctx, item.WorkspaceID, *w, c.ID, finding.Fingerprint, trigger, p.FirstSeenAt, time.UnixMilli(c.CreatedMs).UTC(), true)
+	if err != nil {
+		return err
+	}
+	if suppressed {
+		ev.Status = statusOnceSkipped
+		_ = d.st.CreateWakeupEvent(ctx, ev)
+		return nil
+	}
+	// Recheck live trigger and severity with a fresh read before sending.
+	freshFinding, freshSeverity, ok, err := d.loadLiveCaseTrigger(ctx, item.WorkspaceID, c.ID, p.FindingID)
+	if err != nil {
+		return err
+	}
+	if !ok || models.SeverityRank(freshSeverity) < models.SeverityRank(minSeverity) {
+		return nil
+	}
+	finding = freshFinding
+	openSeverity = freshSeverity
+	ev = newCaseWakeupEvent(item.WorkspaceID, *w, host, finding, trigger, now, p.Fingerprint)
+	ev.Severity = openSeverity
 	req := deliveryRequest{
 		workspaceID:      item.WorkspaceID,
 		wakeup:           *w,
@@ -1706,40 +1689,35 @@ func (d *Dispatcher) deliverCaseOutboxItem(ctx context.Context, item models.Deli
 	return d.deliverRetry(ctx, req, ev)
 }
 
+func (d *Dispatcher) loadLiveCaseTrigger(ctx context.Context, workspaceID, caseID, triggerFindingID string) (*models.Finding, models.Severity, bool, error) {
+	if triggerFindingID == "" {
+		return nil, "", false, nil
+	}
+	openRes, err := d.st.LoadOpenCaseFindings(ctx, workspaceID, caseID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, "", false, nil
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	if openRes.MaxSeverity == "" {
+		return nil, "", false, nil
+	}
+	for i := range openRes.Findings {
+		if openRes.Findings[i].ID == triggerFindingID {
+			f := openRes.Findings[i]
+			return &f, openRes.MaxSeverity, true, nil
+		}
+	}
+	return nil, "", false, nil
+}
+
 func (d *Dispatcher) deliverRetry(ctx context.Context, req deliveryRequest, ev models.WakeupEvent) error {
 	err := d.deliverRequest(ctx, req, &ev)
 	if cerr := d.st.CreateWakeupEvent(ctx, ev); err == nil && cerr != nil {
 		return cerr
 	}
 	return err
-}
-
-func (d *Dispatcher) liveOpenCaseFindings(ctx context.Context, workspaceID, caseID string) ([]models.Finding, error) {
-	members, err := d.st.ListCaseFindings(ctx, workspaceID, caseID, true)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	open := make([]models.Finding, 0, len(members))
-	for _, member := range members {
-		if !member.Active || strings.TrimSpace(member.FindingID) == "" {
-			continue
-		}
-		f, err := d.st.GetFinding(ctx, workspaceID, member.FindingID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if f == nil || f.Status != models.FindingStatusOpen {
-			continue
-		}
-		open = append(open, *f)
-	}
-	return open, nil
 }
 
 type wakeupHostPayload struct {
@@ -1776,11 +1754,7 @@ type WakeupOutboxPayload struct {
 	FirstSeenAt     time.Time            `json:"first_seen_at"`
 }
 
-func (d *Dispatcher) deliverLegacyWakeupOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
-	var p WakeupOutboxPayload
-	if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
-		return err
-	}
+func (d *Dispatcher) deliverLegacyWakeupOutboxItem(ctx context.Context, item models.DeliveryOutboxItem, p WakeupOutboxPayload) error {
 	w, err := d.st.GetAgentWakeup(ctx, item.WorkspaceID, p.WakeupID)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
@@ -1841,29 +1815,23 @@ func (d *Dispatcher) deliverLegacyWakeupOutboxItem(ctx context.Context, item mod
 	fp := dedupFingerprint(f.Fingerprint, trigger)
 	ev := newCaseWakeupEvent(item.WorkspaceID, *w, h, f, trigger, now, fp)
 	ev.ID = id.New("wev")
-	if w.MaxPerHour > 0 {
-		sentCount, cerr := d.st.CountWakeupEventsSince(ctx, item.WorkspaceID, w.ID, now.Add(-time.Hour))
-		if cerr != nil {
-			return cerr
-		}
-		if sentCount >= w.MaxPerHour {
-			ev.Status = statusRateLimited
-			_ = d.st.CreateWakeupEvent(ctx, ev)
-			return nil
-		}
+	limited, err := d.isRateLimited(ctx, item.WorkspaceID, *w, now)
+	if err != nil {
+		return err
 	}
-	if NormalizeRepeatMode(w.RepeatMode) == models.WakeupRepeatOnce {
-		for _, repeatFP := range repeatOnceFingerprints(c.ID, f.Fingerprint, trigger) {
-			last, lerr := d.st.GetLastWakeupSentAt(ctx, item.WorkspaceID, w.ID, repeatFP)
-			if lerr != nil {
-				return lerr
-			}
-			if last != nil && (p.FirstSeenAt.IsZero() || !last.Before(p.FirstSeenAt)) {
-				ev.Status = statusOnceSkipped
-				_ = d.st.CreateWakeupEvent(ctx, ev)
-				return nil
-			}
-		}
+	if limited {
+		ev.Status = statusRateLimited
+		_ = d.st.CreateWakeupEvent(ctx, ev)
+		return nil
+	}
+	suppressed, err := d.isRepeatOnceSuppressed(ctx, item.WorkspaceID, *w, c.ID, f.Fingerprint, trigger, p.FirstSeenAt, time.Time{}, false)
+	if err != nil {
+		return err
+	}
+	if suppressed {
+		ev.Status = statusOnceSkipped
+		_ = d.st.CreateWakeupEvent(ctx, ev)
+		return nil
 	}
 	req := deliveryRequest{
 		workspaceID:      item.WorkspaceID,
@@ -2054,11 +2022,4 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func nonNilStrings(values []string) []string {
-	if values == nil {
-		return []string{}
-	}
-	return values
 }

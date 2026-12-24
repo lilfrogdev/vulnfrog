@@ -5054,3 +5054,589 @@ func TestCaseLifecycleTransitionsNeverMoveUpdatedMsBackward(t *testing.T) {
 		t.Fatalf("AcceptCaseRisk moved timestamp backward: updated_ms=%d, want >= %d", accepted.UpdatedMs, advRisk)
 	}
 }
+
+func TestLoadOpenCaseFindings(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	const hostID = "host_case_open"
+	const caseID = "case_open_load"
+	mustHost(t, s, ws, hostID, "case-open-host")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+	insertCaseTestRow(t, s, ws, hostID, caseID, "case-open-key", "open", 1, nowMs, nil, nil)
+
+	insertCaseLink := func(workspaceID, linkCaseID, findingID, fingerprint string, firstSeenMs int64, active int) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO case_findings(workspace_id, case_id, finding_id, fingerprint, rule_id, category, target_hash, first_seen_ms, last_seen_ms, active)
+			 VALUES(?, ?, ?, ?, ?, 'cve', ?, ?, ?, ?)`,
+			workspaceID, linkCaseID, findingID, fingerprint, "rule-"+findingID, caseTestHash("target-"+workspaceID+"-"+findingID), firstSeenMs, firstSeenMs+1, active); err != nil {
+			t.Fatalf("insert case link %s: %v", findingID, err)
+		}
+	}
+	insertFindingFor := func(f models.Finding) {
+		t.Helper()
+		f.WorkspaceID = ws
+		f.HostID = hostID
+		if f.RuleID == "" {
+			f.RuleID = "rule-" + f.ID
+		}
+		if f.Category == "" {
+			f.Category = models.CategoryCVE
+		}
+		if f.Title == "" {
+			f.Title = "title-" + f.ID
+		}
+		if f.FirstSeenAt.IsZero() {
+			f.FirstSeenAt = now.Add(-time.Hour)
+		}
+		if f.LastSeenAt.IsZero() {
+			f.LastSeenAt = now
+		}
+		if err := insertFinding(ctx, s.db, f); err != nil {
+			t.Fatalf("insert finding %s: %v", f.ID, err)
+		}
+	}
+
+	insertFindingFor(models.Finding{
+		ID: "fnd_b", Fingerprint: "fp-b", Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+		SnapshotID: "snap-open", Description: "desc-b", Evidence: map[string]any{"key": "value"},
+		ToxicFactors: []string{"exposed:true"}, CVEIDs: []string{"CVE-2026-0001"}, Port: 443, Service: "https",
+	})
+	insertFindingFor(models.Finding{ID: "fnd_a", Fingerprint: "fp-a", Severity: models.SeverityMedium, Status: models.FindingStatusOpen})
+	insertFindingFor(models.Finding{ID: "fnd_expired", Fingerprint: "fp-expired", Severity: models.SeverityLow, Status: models.FindingStatusSuppressed})
+	insertFindingFor(models.Finding{ID: "fnd_resolved", Fingerprint: "fp-resolved", Severity: models.SeverityCritical, Status: models.FindingStatusResolved, ResolvedAt: &now})
+	insertFindingFor(models.Finding{ID: "fnd_sup_active", Fingerprint: "fp-active", Severity: models.SeverityCritical, Status: models.FindingStatusSuppressed})
+	insertFindingFor(models.Finding{ID: "fnd_inactive", Fingerprint: "fp-inactive", Severity: models.SeverityCritical, Status: models.FindingStatusOpen})
+
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, HostID: hostID, Fingerprint: "fp-expired", Reason: "expired", CreatedAt: now, ExpiresAt: &past}); err != nil {
+		t.Fatalf("upsert expired suppression: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'suppressed' WHERE workspace_id = ? AND id = 'fnd_expired'`, ws); err != nil {
+		t.Fatalf("mark expired finding suppressed: %v", err)
+	}
+	if err := s.UpsertSuppression(ctx, models.Suppression{WorkspaceID: ws, HostID: hostID, Fingerprint: "fp-active", Reason: "active", CreatedAt: now, ExpiresAt: &future}); err != nil {
+		t.Fatalf("upsert active suppression: %v", err)
+	}
+
+	insertCaseLink(ws, caseID, "fnd_b", "fp-b", 100, 1)
+	insertCaseLink(ws, caseID, "fnd_a", "fp-a", 100, 1)
+	insertCaseLink(ws, caseID, "fnd_expired", "fp-expired", 50, 1)
+	insertCaseLink(ws, caseID, "fnd_resolved", "fp-resolved", 75, 1)
+	insertCaseLink(ws, caseID, "fnd_dangling", "fp-dangling", 80, 1)
+	insertCaseLink(ws, caseID, "fnd_sup_active", "fp-active", 90, 1)
+	insertCaseLink(ws, caseID, "fnd_inactive", "fp-inactive", 10, 0)
+
+	const otherWS = "ws_case_open_other"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: otherWS, Name: "Other Open"}); err != nil {
+		t.Fatalf("ensure other workspace: %v", err)
+	}
+	const otherHost = "host_case_open_other"
+	mustHost(t, s, otherWS, otherHost, "other-open-host")
+	insertCaseTestRow(t, s, otherWS, otherHost, caseID, "case-open-other-key", "open", 1, nowMs, nil, nil)
+	otherFinding := models.Finding{
+		ID: "fnd_other_ws", WorkspaceID: otherWS, HostID: otherHost, Fingerprint: "fp-b", RuleID: "rule-other",
+		Category: models.CategoryCVE, Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Title: "other", FirstSeenAt: now.Add(-time.Hour), LastSeenAt: now,
+	}
+	if err := insertFinding(ctx, s.db, otherFinding); err != nil {
+		t.Fatalf("insert other workspace finding: %v", err)
+	}
+	if err := s.UpsertSuppression(ctx, models.Suppression{
+		WorkspaceID: otherWS, HostID: otherHost, Fingerprint: "fp-b", Reason: "other workspace", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert other workspace suppression: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'open' WHERE workspace_id = ? AND id = ?`, otherWS, otherFinding.ID); err != nil {
+		t.Fatalf("reopen other workspace finding: %v", err)
+	}
+	insertCaseLink(otherWS, caseID, otherFinding.ID, "fp-b", 25, 1)
+
+	got, err := s.LoadOpenCaseFindings(ctx, ws, caseID)
+	if err != nil {
+		t.Fatalf("LoadOpenCaseFindings: %v", err)
+	}
+	if got.ActiveLinkCount != 6 {
+		t.Fatalf("ActiveLinkCount = %d, want 6", got.ActiveLinkCount)
+	}
+	if len(got.Findings) != 3 {
+		t.Fatalf("findings = %+v, want 3", got.Findings)
+	}
+	order := []string{got.Findings[0].ID, got.Findings[1].ID, got.Findings[2].ID}
+	if !slices.Equal(order, []string{"fnd_expired", "fnd_a", "fnd_b"}) {
+		t.Fatalf("finding order = %v, want [fnd_expired fnd_a fnd_b]", order)
+	}
+	if got.MaxSeverity != models.SeverityHigh {
+		t.Fatalf("MaxSeverity = %q, want high", got.MaxSeverity)
+	}
+	for _, f := range got.Findings {
+		if f.Status != models.FindingStatusOpen || f.Suppression != nil {
+			t.Fatalf("finding %s status=%q suppression=%+v, want open without suppression", f.ID, f.Status, f.Suppression)
+		}
+	}
+	b := got.Findings[2]
+	if b.Hostname != "case-open-host" || b.SnapshotID != "snap-open" || b.Description != "desc-b" ||
+		b.Port != 443 || b.Service != "https" || b.Severity != models.SeverityHigh ||
+		!b.FirstSeenAt.Equal(now.Add(-time.Hour)) || !b.LastSeenAt.Equal(now) ||
+		b.Evidence["key"] != "value" || !slices.Equal(b.ToxicFactors, []string{"exposed:true"}) ||
+		!slices.Equal(b.CVEIDs, []string{"CVE-2026-0001"}) {
+		t.Fatalf("fnd_b decode = %+v", b)
+	}
+	var storedStatus string
+	if err := s.db.QueryRowContext(ctx, `SELECT status FROM findings WHERE workspace_id = ? AND id = 'fnd_expired'`, ws).Scan(&storedStatus); err != nil || storedStatus != string(models.FindingStatusOpen) {
+		t.Fatalf("stored expired finding status = %q, %v, want open", storedStatus, err)
+	}
+
+	otherGot, err := s.LoadOpenCaseFindings(ctx, otherWS, caseID)
+	if err != nil {
+		t.Fatalf("LoadOpenCaseFindings other workspace: %v", err)
+	}
+	if otherGot.ActiveLinkCount != 1 || len(otherGot.Findings) != 1 || otherGot.Findings[0].ID != otherFinding.ID ||
+		otherGot.Findings[0].Hostname != "other-open-host" || otherGot.MaxSeverity != models.SeverityCritical ||
+		otherGot.Findings[0].Suppression == nil {
+		t.Fatalf("other workspace LoadOpenCaseFindings = %+v", otherGot)
+	}
+	missing, err := s.LoadOpenCaseFindings(ctx, ws, "case_missing_open")
+	if err != nil || missing.ActiveLinkCount != 0 || len(missing.Findings) != 0 || missing.MaxSeverity != "" || missing.Findings == nil {
+		t.Fatalf("missing case LoadOpenCaseFindings = %+v, %v", missing, err)
+	}
+
+	// Preserve exact finding IDs containing leading/trailing whitespace.
+	const paddedCaseID = "case_open_padded"
+	const paddedFindingID = " fnd_open_padded "
+	insertFindingFor(models.Finding{
+		ID:          paddedFindingID,
+		Severity:    models.SeverityHigh,
+		RuleID:      "rule-padded",
+		Title:       "Padded Finding",
+		Fingerprint: "fp-padded",
+		Status:      models.FindingStatusOpen,
+	})
+	insertCaseTestRow(t, s, ws, hostID, paddedCaseID, "key-open-padded", "open", 1, 150, nil, nil)
+	insertCaseLink(ws, paddedCaseID, paddedFindingID, "fp-padded", 100, 1)
+	paddedGot, err := s.LoadOpenCaseFindings(ctx, ws, paddedCaseID)
+	if err != nil {
+		t.Fatalf("LoadOpenCaseFindings(padded): %v", err)
+	}
+	if paddedGot.ActiveLinkCount != 1 || len(paddedGot.Findings) != 1 || paddedGot.Findings[0].ID != paddedFindingID || paddedGot.MaxSeverity != models.SeverityHigh {
+		t.Fatalf("padded LoadOpenCaseFindings = %+v", paddedGot)
+	}
+}
+
+func TestGetActiveCasesForFindings(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	ws := models.DefaultWorkspaceID
+	const hostID = "host_active_cases"
+	mustHost(t, s, ws, hostID, "active-cases-host")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+
+	insertCaseLink := func(workspaceID, caseID, findingID string, active int) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO case_findings(workspace_id, case_id, finding_id, fingerprint, rule_id, category, target_hash, first_seen_ms, last_seen_ms, active)
+			 VALUES(?, ?, ?, ?, ?, 'cve', ?, ?, ?, ?)`,
+			workspaceID, caseID, findingID, "fp-"+findingID, "rule-"+findingID, caseTestHash("target-"+workspaceID+"-"+findingID), int64(100), int64(101), active); err != nil {
+			t.Fatalf("insert case link %s/%s: %v", caseID, findingID, err)
+		}
+	}
+
+	insertCaseTestRow(t, s, ws, hostID, "case_shared", "key-shared", "open", 1, 200, nil, nil)
+	sharedState := map[string]models.CaseChannelDeliveryState{
+		"chan_a": {DedupKey: "dedup-a", Triggered: true, DesiredAction: "acknowledge"},
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE cases SET delivery_state_json = ? WHERE workspace_id = ? AND id = 'case_shared'`, encodeJSON(sharedState), ws); err != nil {
+		t.Fatalf("set shared delivery state: %v", err)
+	}
+	insertCaseLink(ws, "case_shared", "fnd_shared_a", 1)
+	insertCaseLink(ws, "case_shared", "fnd_shared_b", 1)
+	insertCaseLink(ws, "case_shared", " fnd_shared_padded ", 1)
+	insertCaseLink(ws, "case_shared", "fnd_shared_inactive", 0)
+
+	closedMs := nowMs - 1000
+	insertCaseTestRow(t, s, ws, hostID, "case_closed", "key-closed", "open", 1, 210, nil, &closedMs)
+	insertCaseTestRow(t, s, ws, hostID, "case_closed_state", "key-closed-state", "closed", 1, 220, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_detached", "key-detached", "open", 1, 230, nil, nil)
+	if _, err := s.db.ExecContext(ctx, `UPDATE cases SET detached_ms = ? WHERE workspace_id = ? AND id = 'case_detached'`, nowMs, ws); err != nil {
+		t.Fatalf("mark case detached: %v", err)
+	}
+	insertCaseTestRow(t, s, ws, hostID, "case_inactive", "key-inactive", "open", 1, 240, nil, nil)
+	insertCaseLink(ws, "case_closed", "fnd_closed", 1)
+	insertCaseLink(ws, "case_closed_state", "fnd_closed_state", 1)
+	insertCaseLink(ws, "case_detached", "fnd_detached", 1)
+	insertCaseLink(ws, "case_inactive", "fnd_inactive", 0)
+
+	got, err := s.GetActiveCasesForFindings(ctx, ws, []string{
+		" fnd_shared_a ", "fnd_shared_a", "fnd_shared_b", "fnd_shared_a", " fnd_shared_padded ", "fnd_shared_padded",
+		"fnd_closed", "fnd_closed_state", "fnd_detached", "fnd_inactive", "fnd_missing", "", "   ",
+	})
+	if err != nil {
+		t.Fatalf("GetActiveCasesForFindings: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("active cases = %+v, want 3 exact active findings", got)
+	}
+	if _, ok := got[" fnd_shared_a "]; ok {
+		t.Fatalf("whitespace-padded lookup erroneously aliased untrimmed finding")
+	}
+	if _, ok := got["fnd_shared_padded"]; ok {
+		t.Fatalf("trimmed lookup erroneously aliased whitespace-padded finding")
+	}
+	for _, findingID := range []string{"fnd_shared_a", "fnd_shared_b", " fnd_shared_padded "} {
+		c, ok := got[findingID]
+		if !ok {
+			t.Fatalf("missing active case for %q", findingID)
+		}
+		if c.ID != "case_shared" || c.WorkspaceID != ws || c.HostID != hostID || c.Hostname != "active-cases-host" ||
+			c.ActiveFindingCount != 3 || c.State != models.CaseStateOpen || c.UpdatedMs != 200 ||
+			c.DeliveryState["chan_a"].DedupKey != "dedup-a" || !c.DeliveryState["chan_a"].Triggered {
+			t.Fatalf("%s hydrated case = %+v", findingID, c)
+		}
+	}
+	mutated := got["fnd_shared_a"]
+	mutated.DeliveryState["mutated"] = models.CaseChannelDeliveryState{DedupKey: "mutated"}
+	got["fnd_shared_a"] = mutated
+	if _, leaked := got["fnd_shared_b"].DeliveryState["mutated"]; leaked {
+		t.Fatal("shared case delivery state maps are aliased")
+	}
+
+	empty, err := s.GetActiveCasesForFindings(ctx, ws, nil)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty GetActiveCasesForFindings = %+v, %v", empty, err)
+	}
+
+	const otherWS = "ws_active_cases_other"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: otherWS, Name: "Other Active"}); err != nil {
+		t.Fatalf("ensure other workspace: %v", err)
+	}
+	const otherHost = "host_active_cases_other"
+	mustHost(t, s, otherWS, otherHost, "other-active-host")
+	insertCaseTestRow(t, s, otherWS, otherHost, "case_shared", "key-shared-other", "open", 1, 999, nil, nil)
+	insertCaseLink(otherWS, "case_shared", "fnd_other_ws", 1)
+	leak, err := s.GetActiveCasesForFindings(ctx, ws, []string{"fnd_other_ws"})
+	if err != nil || len(leak) != 0 {
+		t.Fatalf("cross-workspace GetActiveCasesForFindings = %+v, %v", leak, err)
+	}
+	otherGot, err := s.GetActiveCasesForFindings(ctx, otherWS, []string{"fnd_other_ws"})
+	if err != nil || len(otherGot) != 1 {
+		t.Fatalf("other workspace GetActiveCasesForFindings = %+v, %v", otherGot, err)
+	}
+	if c := otherGot["fnd_other_ws"]; c.ID != "case_shared" || c.Hostname != "other-active-host" || c.WorkspaceID != otherWS || c.UpdatedMs != 999 {
+		t.Fatalf("other workspace hydrated case = %+v", c)
+	}
+
+	chunkCount := batchLoadChunkSize + 1
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin chunk tx: %v", err)
+	}
+	defer tx.Rollback()
+	caseStmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO cases(workspace_id, id, host_id, case_key, episode, kind, target_json, state, severity, version, member_hash, created_ms, updated_ms, last_seen_ms, delivery_state_json, open_notified, open_notified_severity)
+		 VALUES(?, ?, ?, ?, 1, 'fallback', '{}', 'open', 'high', 1, ?, ?, ?, ?, '{}', 0, '')`)
+	if err != nil {
+		t.Fatalf("prepare chunk case insert: %v", err)
+	}
+	linkStmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO case_findings(workspace_id, case_id, finding_id, fingerprint, rule_id, category, target_hash, first_seen_ms, last_seen_ms, active)
+		 VALUES(?, ?, ?, ?, ?, 'cve', ?, ?, ?, 1)`)
+	if err != nil {
+		caseStmt.Close()
+		t.Fatalf("prepare chunk link insert: %v", err)
+	}
+	for i := 0; i < chunkCount; i++ {
+		findingID := fmt.Sprintf("fnd_chunk_%03d", i)
+		caseID := fmt.Sprintf("case_chunk_%03d", i)
+		if _, err := caseStmt.ExecContext(ctx, ws, caseID, hostID, caseTestHash("chunk-key-"+caseID), caseTestHash("chunk-member-"+caseID), int64(1000+i), int64(1000+i), int64(1000+i)); err != nil {
+			t.Fatalf("insert chunk case %d: %v", i, err)
+		}
+		if _, err := linkStmt.ExecContext(ctx, ws, caseID, findingID, "fp-"+findingID, "rule-"+findingID, caseTestHash("chunk-target-"+findingID), int64(i), int64(i+1)); err != nil {
+			t.Fatalf("insert chunk link %d: %v", i, err)
+		}
+	}
+	if err := caseStmt.Close(); err != nil {
+		t.Fatalf("close chunk case stmt: %v", err)
+	}
+	if err := linkStmt.Close(); err != nil {
+		t.Fatalf("close chunk link stmt: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit chunk seed: %v", err)
+	}
+	chunkFindingIDs := make([]string, 0, chunkCount)
+	for i := 0; i < chunkCount; i++ {
+		chunkFindingIDs = append(chunkFindingIDs, fmt.Sprintf("fnd_chunk_%03d", i))
+	}
+	chunkGot, err := s.GetActiveCasesForFindings(ctx, ws, chunkFindingIDs)
+	if err != nil || len(chunkGot) != chunkCount {
+		t.Fatalf("chunked GetActiveCasesForFindings = %d, %v; want %d", len(chunkGot), err, chunkCount)
+	}
+	for _, i := range []int{0, chunkCount - 1} {
+		findingID := fmt.Sprintf("fnd_chunk_%03d", i)
+		caseID := fmt.Sprintf("case_chunk_%03d", i)
+		c, ok := chunkGot[findingID]
+		if !ok || c.ID != caseID || c.Hostname != "active-cases-host" || c.ActiveFindingCount != 1 || c.UpdatedMs != int64(1000+i) {
+			t.Fatalf("chunked mapping %s = %+v, present=%t", findingID, c, ok)
+		}
+	}
+}
+
+type detachChannelLookupCounter struct {
+	*sql.Tx
+	channelLookups int
+}
+
+func (c *detachChannelLookupCounter) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if strings.Contains(query, "SELECT channel_type FROM alert_channels") {
+		c.channelLookups++
+	}
+	return c.Tx.QueryRowContext(ctx, query, args...)
+}
+
+func TestDetachHostCasesBatchedOutboxAndChannelTypeCache(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	t.Run("move host deletes exact keys in batches and preserves shared prefixes", func(t *testing.T) {
+		s := newTestStore(t)
+		defer s.Close()
+		const src = "ws_detach_batch_src"
+		const dst = "ws_detach_batch_dst"
+		const hostID = "host_detach_batch"
+		const otherHost = "host_detach_batch_other"
+		for _, ws := range []string{src, dst} {
+			if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: ws}); err != nil {
+				t.Fatalf("ensure workspace %s: %v", ws, err)
+			}
+		}
+		mustHost(t, s, src, hostID, "detach-batch-host")
+		mustHost(t, s, src, otherHost, "detach-batch-other")
+		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: src, Hostname: "detach-batch-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
+			t.Fatalf("set host: %v", err)
+		}
+		nowMs := now.UnixMilli()
+		for _, c := range []struct{ id, host, key string }{
+			{"case_p", hostID, "key-p"},
+			{"case_b", hostID, "key-b"},
+			{"case_done", hostID, "key-done"},
+			{"case_p2", otherHost, "key-p2"},
+			{"case_p0", otherHost, "key-p0"},
+		} {
+			insertCaseTestRow(t, s, src, c.host, c.id, c.key, "open", 1, nowMs, nil, nil)
+		}
+		type outboxSeed struct {
+			id, ws, kind, dedupeKey, status string
+		}
+		seeds := []outboxSeed{
+			{"dlv_p_wake_exact", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p", "retry"},
+			{"dlv_p_wake_range", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p:wkp_1:fp:evt", models.DeliveryStatusPending},
+			{"dlv_p_open_exact", src, models.DeliveryKindCaseOpened, "case_opened:case_p", models.DeliveryStatusPending},
+			{"dlv_p_open_range", src, models.DeliveryKindCaseOpened, "case_opened:case_p:mw_1:host:case_p", models.DeliveryStatusPending},
+			{"dlv_b_wake_exact", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_b", models.DeliveryStatusLeased},
+			{"dlv_b_wake_range", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_b:wkp_1:fp:evt", models.DeliveryStatusPending},
+			{"dlv_b_open_exact", src, models.DeliveryKindCaseOpened, "case_opened:case_b", models.DeliveryStatusPending},
+			{"dlv_b_open_range", src, models.DeliveryKindCaseOpened, "case_opened:case_b:mw_1:host:case_b", models.DeliveryStatusPending},
+			{"dlv_done_delivered", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_done", models.DeliveryStatusDelivered},
+			{"dlv_p2_wake_exact", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p2", models.DeliveryStatusPending},
+			{"dlv_p2_wake_range", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p2:wkp_1:fp:evt", models.DeliveryStatusPending},
+			{"dlv_p2_open_exact", src, models.DeliveryKindCaseOpened, "case_opened:case_p2", models.DeliveryStatusPending},
+			{"dlv_p2_open_range", src, models.DeliveryKindCaseOpened, "case_opened:case_p2:mw_1:host:case_p2", models.DeliveryStatusPending},
+			{"dlv_p0_wake_range", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p0:wkp_1:fp:evt", models.DeliveryStatusPending},
+			{"dlv_p0_open_range", src, models.DeliveryKindCaseOpened, "case_opened:case_p0:mw_1:host:case_p0", models.DeliveryStatusPending},
+			{"dlv_dst_same_key", dst, models.DeliveryKindCaseWakeup, "case_wakeup:case_p", models.DeliveryStatusPending},
+		}
+		wantDeleted := map[string]bool{
+			"dlv_p_wake_exact": true, "dlv_p_wake_range": true, "dlv_p_open_exact": true, "dlv_p_open_range": true,
+			"dlv_b_wake_exact": true, "dlv_b_wake_range": true, "dlv_b_open_exact": true, "dlv_b_open_range": true,
+		}
+		for _, seed := range seeds {
+			if ok, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+				ID: seed.id, WorkspaceID: seed.ws, Kind: seed.kind, DedupeKey: seed.dedupeKey,
+				PayloadJSON: "{}", Status: seed.status, CreatedAt: now, UpdatedAt: now, NextAttemptAt: now,
+			}); err != nil || !ok {
+				t.Fatalf("enqueue %s: ok=%t err=%v", seed.id, ok, err)
+			}
+		}
+		if err := s.MoveHost(ctx, src, dst, hostID); err != nil {
+			t.Fatalf("move host: %v", err)
+		}
+		for _, caseID := range []string{"case_p", "case_b", "case_done"} {
+			c, err := s.GetCase(ctx, src, caseID)
+			if err != nil || c.DetachedMs == nil {
+				t.Fatalf("target case %s after move = %+v, %v", caseID, c, err)
+			}
+		}
+		for _, caseID := range []string{"case_p2", "case_p0"} {
+			c, err := s.GetCase(ctx, src, caseID)
+			if err != nil || c.DetachedMs != nil {
+				t.Fatalf("unrelated case %s after move = %+v, %v", caseID, c, err)
+			}
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT id FROM delivery_outbox WHERE workspace_id IN (?, ?)`, src, dst)
+		if err != nil {
+			t.Fatalf("query outbox: %v", err)
+		}
+		defer rows.Close()
+		remaining := map[string]bool{}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan outbox id: %v", err)
+			}
+			remaining[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("outbox rows err: %v", err)
+		}
+		for _, seed := range seeds {
+			_, present := remaining[seed.id]
+			if wantDeleted[seed.id] && present {
+				t.Fatalf("outbox item %s survived detach", seed.id)
+			}
+			if !wantDeleted[seed.id] && !present {
+				t.Fatalf("outbox item %s unexpectedly deleted", seed.id)
+			}
+		}
+		if len(remaining) != len(seeds)-len(wantDeleted) {
+			t.Fatalf("remaining outbox count = %d, want %d", len(remaining), len(seeds)-len(wantDeleted))
+		}
+	})
+
+	t.Run("delete host uses configured channel type and falls back to pagerduty", func(t *testing.T) {
+		s := newTestStore(t)
+		defer s.Close()
+		const ws = models.DefaultWorkspaceID
+		const hostID = "host_detach_channel_types"
+		const caseID = "case_detach_channel_types"
+		mustHost(t, s, ws, hostID, "detach-channel-host")
+		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "detach-channel-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
+			t.Fatalf("set host: %v", err)
+		}
+		if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
+			ID: "chan_slack_detach", WorkspaceID: ws, Name: "Slack", Type: models.AlertChannelSlack,
+			Enabled: true, MinSeverity: models.SeverityHigh,
+		}); err != nil {
+			t.Fatalf("create slack channel: %v", err)
+		}
+		insertCaseTestRow(t, s, ws, hostID, caseID, "key-chan", "open", 1, now.UnixMilli(), nil, nil)
+		states := map[string]models.CaseChannelDeliveryState{
+			"chan_slack_detach":   {DedupKey: "dedup-slack", Triggered: true, DesiredAction: "acknowledge"},
+			"chan_missing_detach": {DedupKey: "dedup-missing", Triggered: true, DesiredAction: "acknowledge"},
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE cases SET delivery_state_json = ? WHERE workspace_id = ? AND id = ?`, encodeJSON(states), ws, caseID); err != nil {
+			t.Fatalf("set delivery state: %v", err)
+		}
+		if err := s.DeleteHost(ctx, ws, hostID); err != nil {
+			t.Fatalf("delete host: %v", err)
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT payload_json FROM delivery_outbox WHERE workspace_id = ? AND kind = ?`, ws, models.DeliveryKindCaseAlert)
+		if err != nil {
+			t.Fatalf("query resolve outbox: %v", err)
+		}
+		defer rows.Close()
+		channelTypes := map[string]string{}
+		for rows.Next() {
+			var payload string
+			if err := rows.Scan(&payload); err != nil {
+				t.Fatalf("scan resolve payload: %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+				t.Fatalf("decode resolve payload: %v", err)
+			}
+			if decoded["action"] != "resolve" || decoded["case_id"] != caseID {
+				t.Fatalf("resolve payload = %+v", decoded)
+			}
+			channelID, _ := decoded["channel_id"].(string)
+			channelType, _ := decoded["channel_type"].(string)
+			channelTypes[channelID] = channelType
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("resolve rows err: %v", err)
+		}
+		if len(channelTypes) != 2 || channelTypes["chan_slack_detach"] != string(models.AlertChannelSlack) ||
+			channelTypes["chan_missing_detach"] != string(models.AlertChannelPagerDuty) {
+			t.Fatalf("resolve channel types = %v", channelTypes)
+		}
+	})
+
+	t.Run("channel type lookups are cached per detach transaction", func(t *testing.T) {
+		s := newTestStore(t)
+		defer s.Close()
+		const ws = models.DefaultWorkspaceID
+		const hostID = "host_detach_cache"
+		mustHost(t, s, ws, hostID, "detach-cache-host")
+		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "detach-cache-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
+			t.Fatalf("set host: %v", err)
+		}
+		if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
+			ID: "chan_slack_cache", WorkspaceID: ws, Name: "Slack Cache", Type: models.AlertChannelSlack,
+			Enabled: true, MinSeverity: models.SeverityHigh,
+		}); err != nil {
+			t.Fatalf("create slack channel: %v", err)
+		}
+		states := map[string]models.CaseChannelDeliveryState{
+			"chan_slack_cache":   {DedupKey: "dedup-slack", Triggered: true, DesiredAction: "acknowledge"},
+			"chan_missing_cache": {DedupKey: "dedup-missing", Triggered: true, DesiredAction: "acknowledge"},
+		}
+		nowMs := now.UnixMilli()
+		for _, caseID := range []string{"case_cache_a", "case_cache_b"} {
+			insertCaseTestRow(t, s, ws, hostID, caseID, "key-"+caseID, "open", 1, nowMs, nil, nil)
+			if _, err := s.db.ExecContext(ctx, `UPDATE cases SET delivery_state_json = ? WHERE workspace_id = ? AND id = ?`, encodeJSON(states), ws, caseID); err != nil {
+				t.Fatalf("set state %s: %v", caseID, err)
+			}
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin tx: %v", err)
+		}
+		defer tx.Rollback()
+		counter := &detachChannelLookupCounter{Tx: tx}
+		if err := detachHostCasesConn(ctx, counter, ws, hostID, now); err != nil {
+			t.Fatalf("detach host cases: %v", err)
+		}
+		if counter.channelLookups != 3 {
+			t.Fatalf("alert channel lookups = %d, want 3", counter.channelLookups)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit detach: %v", err)
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT payload_json FROM delivery_outbox WHERE workspace_id = ? AND kind = ?`, ws, models.DeliveryKindCaseAlert)
+		if err != nil {
+			t.Fatalf("query resolve outbox: %v", err)
+		}
+		defer rows.Close()
+		resolveCounts := map[string]int{}
+		for rows.Next() {
+			var payload string
+			if err := rows.Scan(&payload); err != nil {
+				t.Fatalf("scan resolve payload: %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+				t.Fatalf("decode resolve payload: %v", err)
+			}
+			channelID, _ := decoded["channel_id"].(string)
+			channelType, _ := decoded["channel_type"].(string)
+			if channelID == "chan_slack_cache" && channelType != string(models.AlertChannelSlack) {
+				t.Fatalf("slack resolve channel_type = %q", channelType)
+			}
+			if channelID == "chan_missing_cache" && channelType != string(models.AlertChannelPagerDuty) {
+				t.Fatalf("missing resolve channel_type = %q", channelType)
+			}
+			resolveCounts[channelID]++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("resolve rows err: %v", err)
+		}
+		if resolveCounts["chan_slack_cache"] != 2 || resolveCounts["chan_missing_cache"] != 2 {
+			t.Fatalf("resolve counts = %v, want 2 per channel", resolveCounts)
+		}
+	})
+}

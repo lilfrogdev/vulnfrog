@@ -75,21 +75,117 @@ func validateCredentialAuditParams(params store.GovernanceAuditAppendParams, wor
 	return nil
 }
 
+const hostCredentialColumns = `agent_token_hash, previous_agent_token_hash, previous_agent_token_expires_at, agent_token_generation`
+
+type hostCredentialState struct {
+	primaryHash string
+	prevHash    sql.NullString
+	prevExpRaw  sql.NullString
+	generation  int64
+}
+
+func (c *hostCredentialState) scanDest() []any {
+	return []any{&c.primaryHash, &c.prevHash, &c.prevExpRaw, &c.generation}
+}
+
+func scanHostCredentialState(row rowScanner) (hostCredentialState, error) {
+	var cred hostCredentialState
+	err := row.Scan(cred.scanDest()...)
+	return cred, err
+}
+
+func loadHostCredentialStateConn(ctx context.Context, q rowQuerier, workspaceID, hostID string) (hostCredentialState, error) {
+	cred, err := scanHostCredentialState(q.QueryRowContext(ctx,
+		`SELECT `+hostCredentialColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`,
+		workspaceID, hostID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return hostCredentialState{}, store.ErrNotFound
+	}
+	if err != nil {
+		return hostCredentialState{}, err
+	}
+	return cred, nil
+}
+
+func (c hostCredentialState) previousActive(now time.Time) (*time.Time, bool) {
+	prevExp := parseNullTime(c.prevExpRaw)
+	return prevExp, c.prevHash.Valid && prevExp != nil && now.Before(*prevExp)
+}
+
+func resolveCredentialNow(nowFn func() time.Time, fallback time.Time) time.Time {
+	var now time.Time
+	if nowFn != nil {
+		now = nowFn()
+	}
+	if now.IsZero() {
+		now = fallback
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return now.UTC()
+}
+
+type hostCredentialConfirmPlan struct {
+	matchedPrimary bool
+	fenceHash      string
+	generation     int64
+	clearPrevious  bool
+	confirmNow     time.Time
+}
+
+func prepareCredentialConfirmation(cred hostCredentialState, confirm store.AgentTokenConfirmation, fallbackNow time.Time) (hostCredentialConfirmPlan, error) {
+	confirmNow := resolveCredentialNow(confirm.NowFunc, fallbackNow)
+	matchedPrimary, matchedPrev, _, ambiguous := matchCredentialSlots(confirm.PresentedHash, cred.primaryHash, cred.prevHash, cred.prevExpRaw, confirmNow)
+	if ambiguous || (!matchedPrimary && !matchedPrev) {
+		return hostCredentialConfirmPlan{}, store.ErrHostTokenUnauthorized
+	}
+	plan := hostCredentialConfirmPlan{
+		matchedPrimary: matchedPrimary,
+		generation:     cred.generation,
+		clearPrevious:  matchedPrimary && cred.prevHash.Valid,
+		confirmNow:     confirmNow,
+	}
+	if matchedPrimary {
+		plan.fenceHash = cred.primaryHash
+	} else {
+		plan.fenceHash = cred.prevHash.String
+	}
+	return plan, nil
+}
+
+func (p hostCredentialConfirmPlan) fenceWhereClause() string {
+	if p.matchedPrimary {
+		return " AND agent_token_hash = ? AND agent_token_generation = ?"
+	}
+	return " AND previous_agent_token_hash = ? AND agent_token_generation = ?"
+}
+
+func persistCredentialConfirmationAuditConn(ctx context.Context, conn *sql.Conn, workspaceID, hostID string, plan hostCredentialConfirmPlan, confirm store.AgentTokenConfirmation) (*store.AgentTokenConfirmResult, error) {
+	res := &store.AgentTokenConfirmResult{Confirmed: plan.clearPrevious, Generation: plan.generation}
+	if !plan.clearPrevious {
+		return res, nil
+	}
+	if confirm.BuildAudit == nil {
+		return nil, fmt.Errorf("host token confirmation: governance audit builder is required")
+	}
+	auditParams, err := confirm.BuildAudit(workspaceID, hostID, plan.generation, plan.confirmNow)
+	if err != nil {
+		return nil, err
+	}
+	auditRes, err := appendFreshCredentialAuditConn(ctx, conn, workspaceID, auditParams)
+	if err != nil {
+		return nil, err
+	}
+	res.AuditResult = auditRes
+	return res, nil
+}
+
 func appendFreshCredentialAuditConn(ctx context.Context, conn *sql.Conn, workspaceID string, params store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
 	if err := validateCredentialAuditParams(params, workspaceID); err != nil {
 		return nil, err
 	}
-	var existing int
-	err := conn.QueryRowContext(ctx,
-		`SELECT 1 FROM governance_chain WHERE workspace_id = ? AND event_id = ?`,
-		workspaceID, params.EventID).Scan(&existing)
-	if err == nil {
-		return nil, store.ErrConflict
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	return appendGovernanceAuditConn(ctx, conn, params)
+	return appendGovernanceAuditConnWithMode(ctx, conn, params, governanceAuditAppendFresh)
 }
 
 func matchCredentialSlots(presentedHash, primaryHash string, prevHash sql.NullString, prevExpiresAt sql.NullString, now time.Time) (matchedPrimary bool, matchedPrev bool, prevExp *time.Time, ambiguous bool) {
@@ -138,15 +234,13 @@ func (s *SQLiteStore) MatchHostByAgentTokenHash(ctx context.Context, tokenHash s
 		hostID      string
 		workspaceID string
 		hostname    string
-		primary     string
-		previous    sql.NullString
-		prevExpires sql.NullString
-		generation  int64
+		cred        hostCredentialState
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.hostID, &c.workspaceID, &c.hostname, &c.primary, &c.previous, &c.prevExpires, &c.generation); err != nil {
+		dest := append([]any{&c.hostID, &c.workspaceID, &c.hostname}, c.cred.scanDest()...)
+		if err := rows.Scan(dest...); err != nil {
 			return nil, wrapBusyError(err)
 		}
 		candidates = append(candidates, c)
@@ -158,7 +252,7 @@ func (s *SQLiteStore) MatchHostByAgentTokenHash(ctx context.Context, tokenHash s
 		return nil, store.ErrNotFound
 	}
 	c := candidates[0]
-	matchedPrimary, matchedPrev, prevExp, ambiguous := matchCredentialSlots(tokenHash, c.primary, c.previous, c.prevExpires, now)
+	matchedPrimary, matchedPrev, prevExp, ambiguous := matchCredentialSlots(tokenHash, c.cred.primaryHash, c.cred.prevHash, c.cred.prevExpRaw, now)
 	if ambiguous || (!matchedPrimary && !matchedPrev) {
 		return nil, store.ErrNotFound
 	}
@@ -166,7 +260,7 @@ func (s *SQLiteStore) MatchHostByAgentTokenHash(ctx context.Context, tokenHash s
 		HostID:            c.hostID,
 		WorkspaceID:       c.workspaceID,
 		Hostname:          c.hostname,
-		Generation:        c.generation,
+		Generation:        c.cred.generation,
 		Previous:          matchedPrev,
 		PreviousExpiresAt: prevExp,
 	}, nil
@@ -174,20 +268,20 @@ func (s *SQLiteStore) MatchHostByAgentTokenHash(ctx context.Context, tokenHash s
 
 func (s *SQLiteStore) ValidateHostAgentToken(ctx context.Context, workspaceID, hostID, tokenHash string, now time.Time) (*store.AgentCredentialMatch, error) {
 	now = normalizeTokenTime(now)
-	var hostIDVal, workspaceIDVal, hostname, primary string
-	var previous, prevExpires sql.NullString
-	var generation int64
+	var hostIDVal, workspaceIDVal, hostname string
+	var cred hostCredentialState
+	dest := append([]any{&hostIDVal, &workspaceIDVal, &hostname}, cred.scanDest()...)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, workspace_id, hostname, agent_token_hash, previous_agent_token_hash, previous_agent_token_expires_at, agent_token_generation
+		`SELECT id, workspace_id, hostname, `+hostCredentialColumns+`
 		 FROM hosts WHERE workspace_id = ? AND id = ?`,
-		workspaceID, hostID).Scan(&hostIDVal, &workspaceIDVal, &hostname, &primary, &previous, &prevExpires, &generation)
+		workspaceID, hostID).Scan(dest...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
 		return nil, wrapBusyError(err)
 	}
-	matchedPrimary, matchedPrev, prevExp, ambiguous := matchCredentialSlots(tokenHash, primary, previous, prevExpires, now)
+	matchedPrimary, matchedPrev, prevExp, ambiguous := matchCredentialSlots(tokenHash, cred.primaryHash, cred.prevHash, cred.prevExpRaw, now)
 	if ambiguous || (!matchedPrimary && !matchedPrev) {
 		return nil, store.ErrHostTokenUnauthorized
 	}
@@ -195,7 +289,7 @@ func (s *SQLiteStore) ValidateHostAgentToken(ctx context.Context, workspaceID, h
 		HostID:            hostIDVal,
 		WorkspaceID:       workspaceIDVal,
 		Hostname:          hostname,
-		Generation:        generation,
+		Generation:        cred.generation,
 		Previous:          matchedPrev,
 		PreviousExpiresAt: prevExp,
 	}, nil
@@ -203,26 +297,25 @@ func (s *SQLiteStore) ValidateHostAgentToken(ctx context.Context, workspaceID, h
 
 func (s *SQLiteStore) GetHostTokenStatus(ctx context.Context, workspaceID, hostID string, now time.Time) (*store.HostTokenStatus, error) {
 	now = normalizeTokenTime(now)
-	var hostIDVal, workspaceIDVal, primary string
-	var previous, prevExpires sql.NullString
-	var generation int64
+	var hostIDVal, workspaceIDVal string
+	var cred hostCredentialState
+	dest := append([]any{&hostIDVal, &workspaceIDVal}, cred.scanDest()...)
 	err := s.reader().QueryRowContext(ctx,
-		`SELECT id, workspace_id, agent_token_hash, previous_agent_token_hash, previous_agent_token_expires_at, agent_token_generation
+		`SELECT id, workspace_id, `+hostCredentialColumns+`
 		 FROM hosts WHERE workspace_id = ? AND id = ?`,
-		workspaceID, hostID).Scan(&hostIDVal, &workspaceIDVal, &primary, &previous, &prevExpires, &generation)
+		workspaceID, hostID).Scan(dest...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
 		return nil, wrapBusyError(err)
 	}
-	prevExp := parseNullTime(prevExpires)
-	overlapActive := previous.Valid && prevExp != nil && now.Before(*prevExp)
+	prevExp, overlapActive := cred.previousActive(now)
 	status := &store.HostTokenStatus{
 		HostID:        hostIDVal,
 		WorkspaceID:   workspaceIDVal,
-		Generation:    generation,
-		Active:        primary != "",
+		Generation:    cred.generation,
+		Active:        cred.primaryHash != "",
 		OverlapActive: overlapActive,
 	}
 	if overlapActive {
@@ -261,45 +354,30 @@ func (s *SQLiteStore) RotateHostToken(ctx context.Context, params store.RotateHo
 
 	var result store.RotateHostTokenResult
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		nowFn := params.NowFunc
-		if nowFn == nil {
-			nowFn = time.Now
-		}
-		now := nowFn().UTC()
-
-		var currentPrimary string
-		var prevHash, prevExpRaw sql.NullString
-		var currentGen int64
-		err := conn.QueryRowContext(ctx,
-			`SELECT agent_token_hash, previous_agent_token_hash, previous_agent_token_expires_at, agent_token_generation
-			 FROM hosts WHERE workspace_id = ? AND id = ?`,
-			params.WorkspaceID, params.HostID).Scan(&currentPrimary, &prevHash, &prevExpRaw, &currentGen)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrNotFound
-		}
+		now := resolveCredentialNow(params.NowFunc, time.Time{})
+		cred, err := loadHostCredentialStateConn(ctx, conn, params.WorkspaceID, params.HostID)
 		if err != nil {
 			return err
 		}
-		if currentGen != params.ExpectedGeneration {
+		if cred.generation != params.ExpectedGeneration {
 			return store.ErrHostTokenStaleGeneration
 		}
-		if currentPrimary == "" {
+		if cred.primaryHash == "" {
 			return store.ErrHostTokenInactive
 		}
 
-		prevExp := parseNullTime(prevExpRaw)
-		prevActive := prevHash.Valid && prevExp != nil && now.Before(*prevExp)
+		prevExp, prevActive := cred.previousActive(now)
 
 		newPrimary := params.NewHash
 		var newPrev, newPrevExp sql.NullString
 		var prevValidUntil *time.Time
-		newGen := currentGen + 1
+		newGen := cred.generation + 1
 		switch params.Mode {
 		case store.HostTokenRotateModeOverlap:
 			if prevActive {
 				return store.ErrHostTokenOverlapActive
 			}
-			newPrev = sql.NullString{String: currentPrimary, Valid: true}
+			newPrev = sql.NullString{String: cred.primaryHash, Valid: true}
 			exp := now.Add(params.Grace)
 			newPrevExp = sql.NullString{String: formatTime(exp), Valid: true}
 			prevValidUntil = &exp
@@ -309,19 +387,19 @@ func (s *SQLiteStore) RotateHostToken(ctx context.Context, params store.RotateHo
 			if !prevActive {
 				return store.ErrHostTokenNoOverlap
 			}
-			newPrev = prevHash
-			newPrevExp = prevExpRaw
+			newPrev = cred.prevHash
+			newPrevExp = cred.prevExpRaw
 			prevValidUntil = prevExp
 		}
 
-		if newPrimary == currentPrimary || (newPrev.Valid && newPrimary == newPrev.String) {
+		if newPrimary == cred.primaryHash || (newPrev.Valid && newPrimary == newPrev.String) {
 			return store.ErrConflict
 		}
 
 		res, err := conn.ExecContext(ctx,
 			`UPDATE hosts SET agent_token_hash = ?, previous_agent_token_hash = ?, previous_agent_token_expires_at = ?, agent_token_generation = ?
 			 WHERE workspace_id = ? AND id = ? AND agent_token_generation = ?`,
-			newPrimary, newPrev, newPrevExp, newGen, params.WorkspaceID, params.HostID, currentGen)
+			newPrimary, newPrev, newPrevExp, newGen, params.WorkspaceID, params.HostID, cred.generation)
 		if err != nil {
 			return mapConflict(err)
 		}
@@ -379,41 +457,26 @@ func (s *SQLiteStore) RevokeHostToken(ctx context.Context, params store.RevokeHo
 	}
 	var result store.RevokeHostTokenResult
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		nowFn := params.NowFunc
-		if nowFn == nil {
-			nowFn = time.Now
-		}
-		now := nowFn().UTC()
-
-		var currentPrimary string
-		var prevHash, prevExpRaw sql.NullString
-		var currentGen int64
-		err := conn.QueryRowContext(ctx,
-			`SELECT agent_token_hash, previous_agent_token_hash, previous_agent_token_expires_at, agent_token_generation
-			 FROM hosts WHERE workspace_id = ? AND id = ?`,
-			params.WorkspaceID, params.HostID).Scan(&currentPrimary, &prevHash, &prevExpRaw, &currentGen)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrNotFound
-		}
+		now := resolveCredentialNow(params.NowFunc, time.Time{})
+		cred, err := loadHostCredentialStateConn(ctx, conn, params.WorkspaceID, params.HostID)
 		if err != nil {
 			return err
 		}
-		if currentGen != params.ExpectedGeneration {
+		if cred.generation != params.ExpectedGeneration {
 			return store.ErrHostTokenStaleGeneration
 		}
 
-		newGen := currentGen
+		newGen := cred.generation
 		changed := false
 		switch params.Target {
 		case store.HostTokenRevokeTargetPrevious:
-			prevExp := parseNullTime(prevExpRaw)
-			prevActive := prevHash.Valid && prevExp != nil && now.Before(*prevExp)
+			_, prevActive := cred.previousActive(now)
 			changed = prevActive
-			if prevHash.Valid {
+			if cred.prevHash.Valid {
 				res, err := conn.ExecContext(ctx,
 					`UPDATE hosts SET previous_agent_token_hash = NULL, previous_agent_token_expires_at = NULL
 					 WHERE workspace_id = ? AND id = ? AND agent_token_generation = ?`,
-					params.WorkspaceID, params.HostID, currentGen)
+					params.WorkspaceID, params.HostID, cred.generation)
 				if err != nil {
 					return err
 				}
@@ -424,12 +487,12 @@ func (s *SQLiteStore) RevokeHostToken(ctx context.Context, params store.RevokeHo
 				}
 			}
 		case store.HostTokenRevokeTargetAll:
-			newGen = currentGen + 1
+			newGen = cred.generation + 1
 			changed = true
 			res, err := conn.ExecContext(ctx,
 				`UPDATE hosts SET agent_token_hash = '', previous_agent_token_hash = NULL, previous_agent_token_expires_at = NULL, agent_token_generation = ?
 				 WHERE workspace_id = ? AND id = ? AND agent_token_generation = ?`,
-				newGen, params.WorkspaceID, params.HostID, currentGen)
+				newGen, params.WorkspaceID, params.HostID, cred.generation)
 			if err != nil {
 				return mapConflict(err)
 			}

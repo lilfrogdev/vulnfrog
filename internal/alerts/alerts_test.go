@@ -314,6 +314,76 @@ func (f *fakeStore) GetActiveCaseForFinding(_ context.Context, workspaceID, find
 	return nil, store.ErrNotFound
 }
 
+func (f *fakeStore) LoadOpenCaseFindings(_ context.Context, workspaceID, caseID string) (store.OpenCaseFindings, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out store.OpenCaseFindings
+	for _, cf := range f.caseFindings[caseID] {
+		if workspaceID != "" && cf.WorkspaceID != "" && cf.WorkspaceID != workspaceID {
+			continue
+		}
+		if !cf.Active {
+			continue
+		}
+		out.ActiveLinkCount++
+		fnd, ok := f.findings[cf.FindingID]
+		if !ok || (fnd.WorkspaceID != "" && fnd.WorkspaceID != workspaceID) {
+			continue
+		}
+		if fnd.Status != models.FindingStatusOpen {
+			continue
+		}
+		out.Findings = append(out.Findings, fnd)
+		if models.SeverityRank(fnd.Severity) > models.SeverityRank(out.MaxSeverity) {
+			out.MaxSeverity = fnd.Severity
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) GetActiveCasesForFindings(_ context.Context, workspaceID string, findingIDs []string) (map[string]models.Case, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]models.Case{}
+	for _, findingID := range findingIDs {
+		if _, done := out[findingID]; done {
+			continue
+		}
+		for caseID, cfs := range f.caseFindings {
+			matched := false
+			for _, cf := range cfs {
+				if cf.FindingID != findingID || !cf.Active {
+					continue
+				}
+				if workspaceID != "" && cf.WorkspaceID != "" && cf.WorkspaceID != workspaceID {
+					continue
+				}
+				c, ok := f.cases[caseID]
+				if !ok || (c.WorkspaceID != "" && c.WorkspaceID != workspaceID) {
+					continue
+				}
+				if c.State == models.CaseStateClosed || c.ClosedMs != nil || c.DetachedMs != nil {
+					continue
+				}
+				cp := c
+				if c.DeliveryState != nil {
+					cp.DeliveryState = make(map[string]models.CaseChannelDeliveryState, len(c.DeliveryState))
+					for k, v := range c.DeliveryState {
+						cp.DeliveryState[k] = v
+					}
+				}
+				out[findingID] = cp
+				matched = true
+				break
+			}
+			if matched {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
 func (f *fakeStore) ListActiveMaintenanceWindows(_ context.Context, workspaceID string, at time.Time) ([]models.MaintenanceWindow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -3807,9 +3877,7 @@ func TestIncidentLocksSerializeAndEvict(t *testing.T) {
 	wg.Wait()
 	requireEqual(t, atomic.LoadInt32(&maxInFlight), int32(1))
 	checkEmpty := func() {
-		r.incidentMu.Lock()
-		defer r.incidentMu.Unlock()
-		requireEqual(t, len(r.incidentLocks), 0)
+		requireEqual(t, r.incidentLocks.Len(), 0)
 	}
 	checkEmpty()
 
@@ -3867,7 +3935,5 @@ func TestIncidentLockSerializesDeliverOutboxItem(t *testing.T) {
 	}
 	wg.Wait()
 	requireEqual(t, atomic.LoadInt32(&maxInFlight), int32(1))
-	r.incidentMu.Lock()
-	defer r.incidentMu.Unlock()
-	requireEqual(t, len(r.incidentLocks), 0)
+	requireEqual(t, r.incidentLocks.Len(), 0)
 }

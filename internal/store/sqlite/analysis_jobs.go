@@ -67,37 +67,14 @@ func (s *SQLiteStore) RecordHostHeartbeatWithTokenConfirm(ctx context.Context, w
 	var updated *models.Host
 	var confirmRes *store.AgentTokenConfirmResult
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var now time.Time
-		if confirm.NowFunc != nil {
-			now = confirm.NowFunc()
-		}
-		if now.IsZero() {
-			now = at
-		}
-		if now.IsZero() {
-			now = time.Now()
-		}
-		now = now.UTC()
-
-		var primaryHash string
-		var prevHash, prevExpRaw sql.NullString
-		var currentGen int64
-		err := conn.QueryRowContext(ctx,
-			`SELECT agent_token_hash, previous_agent_token_hash, previous_agent_token_expires_at, agent_token_generation
-			 FROM hosts WHERE workspace_id = ? AND id = ?`,
-			workspaceID, hostID).Scan(&primaryHash, &prevHash, &prevExpRaw, &currentGen)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrNotFound
-		}
+		cred, err := loadHostCredentialStateConn(ctx, conn, workspaceID, hostID)
 		if err != nil {
 			return err
 		}
-		matchedPrimary, matchedPrev, _, ambiguous := matchCredentialSlots(confirm.PresentedHash, primaryHash, prevHash, prevExpRaw, now)
-		if ambiguous || (!matchedPrimary && !matchedPrev) {
-			return store.ErrHostTokenUnauthorized
+		plan, err := prepareCredentialConfirmation(cred, confirm, at)
+		if err != nil {
+			return err
 		}
-		shouldClearPrev := matchedPrimary && prevHash.Valid
-		shouldConfirm := matchedPrimary && prevHash.Valid
 
 		set := []string{
 			`last_heartbeat_at = ?`,
@@ -116,18 +93,11 @@ func (s *SQLiteStore) RecordHostHeartbeatWithTokenConfirm(ctx context.Context, w
 			set = append(set, `uptime_seconds = ?`)
 			args = append(args, *uptimeSeconds)
 		}
-		if shouldClearPrev {
+		if plan.clearPrevious {
 			set = append(set, `previous_agent_token_hash = NULL`, `previous_agent_token_expires_at = NULL`)
 		}
-		where := `WHERE workspace_id = ? AND id = ?`
-		args = append(args, workspaceID, hostID)
-		if matchedPrimary {
-			where += ` AND agent_token_hash = ? AND agent_token_generation = ?`
-			args = append(args, primaryHash, currentGen)
-		} else {
-			where += ` AND previous_agent_token_hash = ? AND agent_token_generation = ?`
-			args = append(args, prevHash.String, currentGen)
-		}
+		where := `WHERE workspace_id = ? AND id = ?` + plan.fenceWhereClause()
+		args = append(args, workspaceID, hostID, plan.fenceHash, plan.generation)
 		row := conn.QueryRowContext(ctx, `UPDATE hosts SET `+strings.Join(set, ", ")+` `+where+` RETURNING `+hostColumns, args...)
 		host, err := scanHost(row)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -137,20 +107,9 @@ func (s *SQLiteStore) RecordHostHeartbeatWithTokenConfirm(ctx context.Context, w
 			return mapConflict(err)
 		}
 
-		confirmRes = &store.AgentTokenConfirmResult{Confirmed: shouldConfirm, Generation: currentGen}
-		if shouldConfirm {
-			if confirm.BuildAudit == nil {
-				return fmt.Errorf("host token confirmation: governance audit builder is required")
-			}
-			auditParams, err := confirm.BuildAudit(workspaceID, hostID, currentGen, now)
-			if err != nil {
-				return err
-			}
-			auditRes, err := appendFreshCredentialAuditConn(ctx, conn, workspaceID, auditParams)
-			if err != nil {
-				return err
-			}
-			confirmRes.AuditResult = auditRes
+		confirmRes, err = persistCredentialConfirmationAuditConn(ctx, conn, workspaceID, hostID, plan, confirm)
+		if err != nil {
+			return err
 		}
 		updated = &host
 		return nil
@@ -258,9 +217,11 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var currentRev int64
 		var currentHostname string
+		var cred hostCredentialState
+		dest := append([]any{&currentRev, &currentHostname}, cred.scanDest()...)
 		err := conn.QueryRowContext(ctx,
-			`SELECT revision, hostname FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, host.ID).
-			Scan(&currentRev, &currentHostname)
+			`SELECT revision, hostname, `+hostCredentialColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`,
+			workspaceID, host.ID).Scan(dest...)
 		if errors.Is(err, sql.ErrNoRows) {
 			return store.ErrNotFound
 		}
@@ -268,49 +229,12 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 			return err
 		}
 
-		var (
-			matchedPrimary  bool
-			matchedPrev     bool
-			shouldClearPrev bool
-			shouldConfirm   bool
-			currentGen      int64
-			fenceHash       string
-		)
-		var confirmNow time.Time
+		var plan hostCredentialConfirmPlan
 		if confirm != nil {
-			confirmNow = now
-			if confirm.NowFunc != nil {
-				confirmNow = confirm.NowFunc()
-			}
-			if confirmNow.IsZero() {
-				confirmNow = now
-			}
-			confirmNow = confirmNow.UTC()
-			var primaryHash string
-			var prevHash, prevExpRaw sql.NullString
-			err := conn.QueryRowContext(ctx,
-				`SELECT agent_token_hash, previous_agent_token_hash, previous_agent_token_expires_at, agent_token_generation
-				 FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, host.ID).
-				Scan(&primaryHash, &prevHash, &prevExpRaw, &currentGen)
-			if errors.Is(err, sql.ErrNoRows) {
-				return store.ErrNotFound
-			}
+			plan, err = prepareCredentialConfirmation(cred, *confirm, now)
 			if err != nil {
 				return err
 			}
-			var ambiguous bool
-			matchedPrimary, matchedPrev, _, ambiguous = matchCredentialSlots(confirm.PresentedHash, primaryHash, prevHash, prevExpRaw, confirmNow)
-			if ambiguous || (!matchedPrimary && !matchedPrev) {
-				return store.ErrHostTokenUnauthorized
-			}
-			shouldClearPrev = matchedPrimary && prevHash.Valid
-			shouldConfirm = matchedPrimary && prevHash.Valid
-			if matchedPrimary {
-				fenceHash = primaryHash
-			} else {
-				fenceHash = prevHash.String
-			}
-			confirmResult = &store.AgentTokenConfirmResult{Confirmed: shouldConfirm, Generation: currentGen}
 		}
 
 		if enqueueJob && maxPending > 0 {
@@ -375,7 +299,7 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 
 		newRev := currentRev + 1
 		updateSQL := `UPDATE hosts SET hostname = ?, os = ?, distro = ?, distro_version = ?, kernel = ?, arch = ?, uptime_seconds = ?, ips_json = ?, agent_version = ?, status = ?, latest_snapshot_id = ?, last_snapshot_at = ?, last_heartbeat_at = ?, revision = ?, ` + summaryAssignments
-		if shouldClearPrev {
+		if confirm != nil && plan.clearPrevious {
 			updateSQL += `, previous_agent_token_hash = NULL, previous_agent_token_expires_at = NULL`
 		}
 		updateSQL += ` WHERE workspace_id = ? AND id = ?`
@@ -386,12 +310,8 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 			string(models.HostStatusOnline), snap.ID, formatTime(now), formatTime(now), newRev, summary.HasCollectorGap, summary.RuntimeEventsDropped, summary.RuntimeDeliveryDropped, summary.ExposedPortCount, formatTime(summary.LatestCollectedAt), summary.SurfaceJSON, workspaceID, host.ID,
 		}
 		if confirm != nil {
-			if matchedPrimary {
-				updateSQL += ` AND agent_token_hash = ? AND agent_token_generation = ?`
-			} else {
-				updateSQL += ` AND previous_agent_token_hash = ? AND agent_token_generation = ?`
-			}
-			updateArgs = append(updateArgs, fenceHash, currentGen)
+			updateSQL += plan.fenceWhereClause()
+			updateArgs = append(updateArgs, plan.fenceHash, plan.generation)
 		}
 		res, err := conn.ExecContext(ctx, updateSQL, updateArgs...)
 		if err != nil {
@@ -409,19 +329,11 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 			return store.ErrNotFound
 		}
 
-		if confirm != nil && shouldConfirm {
-			if confirm.BuildAudit == nil {
-				return fmt.Errorf("host token confirmation: governance audit builder is required")
-			}
-			auditParams, err := confirm.BuildAudit(workspaceID, host.ID, currentGen, confirmNow)
+		if confirm != nil {
+			confirmResult, err = persistCredentialConfirmationAuditConn(ctx, conn, workspaceID, host.ID, plan, *confirm)
 			if err != nil {
 				return err
 			}
-			auditRes, err := appendFreshCredentialAuditConn(ctx, conn, workspaceID, auditParams)
-			if err != nil {
-				return err
-			}
-			confirmResult.AuditResult = auditRes
 		}
 
 		if len(drift) > 0 {

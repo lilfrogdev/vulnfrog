@@ -490,47 +490,29 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 			if len(escalations) == 0 {
 				continue
 			}
-			type caseEscalationGroup struct {
-				c        models.Case
-				findings []models.Finding
-			}
-			groups := map[string]*caseEscalationGroup{}
-			groupOrder := make([]string, 0)
-			unassociated := make([]models.Finding, 0, len(escalations))
-			for _, finding := range escalations {
-				if s.cases != nil {
-					c, cerr := s.store.GetActiveCaseForFinding(ctx, workspaceID, finding.ID)
-					if cerr == nil && c != nil {
-						group := groups[c.ID]
-						if group == nil {
-							group = &caseEscalationGroup{c: *c}
-							groups[c.ID] = group
-							groupOrder = append(groupOrder, c.ID)
-						}
-						group.findings = append(group.findings, finding)
-						continue
-					}
-					if cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
-						log.Printf("api: advisory reeval active case lookup for finding %s: %v", finding.ID, cerr)
-						recordFailure("case lookup failed")
-						continue
-					}
+			var groups []store.ActiveCaseFindingGroup
+			unassociated := escalations
+			if s.cases != nil {
+				resolved := store.ResolveActiveCaseFindingGroups(ctx, s.store, workspaceID, escalations, nil)
+				groups = resolved.Groups
+				unassociated = resolved.Unassociated
+				for _, lookupErr := range resolved.LookupErrors {
+					log.Printf("api: advisory reeval active case lookup for finding %s: %v", lookupErr.FindingID, lookupErr.Err)
+					recordFailure("case lookup failed")
 				}
-				unassociated = append(unassociated, finding)
 			}
 			configured := s.configuredBaseURL()
 			queuedCaseEscalation := false
-			for _, caseID := range groupOrder {
-				group := groups[caseID]
+			for _, group := range groups {
 				if s.alerts != nil {
-					if err := s.alerts.DispatchCaseEscalation(ctx, workspaceID, host, group.c, group.findings, *policy, configured); err != nil {
-						log.Printf("api: case escalation alert failed for case %s: %v", group.c.ID, err)
+					if err := s.alerts.DispatchCaseEscalation(ctx, workspaceID, host, group.Case, group.Findings, *policy, configured); err != nil {
+						log.Printf("api: case escalation alert failed for case %s: %v", group.Case.ID, err)
 						recordFailure("case escalation alert failed")
 					}
 				}
 				if s.wakeups != nil {
-					if err := s.wakeups.EnqueueCaseEscalations(ctx, workspaceID, host, group.c, group.findings, configured); err != nil {
-						log.Printf("api: case escalation wakeup enqueue failed for case %s: %v", group.c.ID, err)
+					if err := s.wakeups.EnqueueCaseEscalations(ctx, workspaceID, host, group.Case, group.Findings, configured); err != nil {
+						log.Printf("api: case escalation wakeup enqueue failed for case %s: %v", group.Case.ID, err)
 						recordFailure("case escalation wakeup enqueue failed")
 					} else {
 						queuedCaseEscalation = true
