@@ -47,7 +47,7 @@ func (s *Server) queryRecentRuntimeEvents(ctx context.Context, workspaceID, host
 		return nil
 	}
 	if mq, ok := s.logStore.(logstore.MultiHostRuntimeQuerier); ok {
-		byHost, err := mq.QueryRuntimeByHosts(ctx, workspaceID, logstore.MultiHostRuntimeQuery{
+		res, err := mq.QueryRuntimeByHosts(ctx, workspaceID, logstore.MultiHostRuntimeQuery{
 			HostIDs:      []string{hostID},
 			Since:        time.Now().UTC().Add(-window),
 			PerHostLimit: 500,
@@ -56,7 +56,7 @@ func (s *Server) queryRecentRuntimeEvents(ctx context.Context, workspaceID, host
 			log.Printf("api: query runtime events for graph: %v", err)
 			return nil
 		}
-		return logEventsToRuntime(byHost[hostID])
+		return logEventsToRuntime(res.Events[hostID])
 	}
 	res, err := s.logStore.Query(ctx, workspaceID, models.LogQuery{
 		HostID: hostID,
@@ -94,9 +94,10 @@ func (s *Server) queryRecentRuntimeEventsByHost(ctx context.Context, workspaceID
 		for hid := range hostIDs {
 			ids = append(ids, hid)
 		}
-		byHost, err := mq.QueryRuntimeByHosts(ctx, workspaceID, logstore.MultiHostRuntimeQuery{
+		since := time.Now().UTC().Add(-window)
+		res, err := mq.QueryRuntimeByHosts(ctx, workspaceID, logstore.MultiHostRuntimeQuery{
 			HostIDs:      ids,
-			Since:        time.Now().UTC().Add(-window),
+			Since:        since,
 			PerHostLimit: perHostLimit,
 			MaxScanRows:  multiHostMaxScanRows,
 		})
@@ -105,7 +106,60 @@ func (s *Server) queryRecentRuntimeEventsByHost(ctx context.Context, workspaceID
 			return out
 		}
 		for _, hid := range ids {
-			out[hid] = logEventsToRuntime(byHost[hid])
+			out[hid] = logEventsToRuntime(res.Events[hid])
+		}
+		if res.Truncated {
+			missing := make([]string, 0)
+			for _, hid := range ids {
+				if len(out[hid]) == 0 {
+					missing = append(missing, hid)
+				}
+			}
+			if len(missing) > 0 {
+				if res.NextCursor != "" {
+					// Continue once from NextCursor for starved hosts using a bounded reserve budget.
+					reserveBudget := min(len(missing), maxPages) * 50_000
+					cont, contErr := mq.QueryRuntimeByHosts(ctx, workspaceID, logstore.MultiHostRuntimeQuery{
+						HostIDs:      missing,
+						Since:        since,
+						Cursor:       res.NextCursor,
+						PerHostLimit: perHostLimit,
+						MaxScanRows:  reserveBudget,
+					})
+					if contErr != nil {
+						log.Printf("api: runtime graph continuation scan: %v", contErr)
+					} else {
+						for _, hid := range missing {
+							out[hid] = logEventsToRuntime(cont.Events[hid])
+						}
+						if cont.Truncated {
+							stillEmpty := 0
+							for _, hid := range missing {
+								if len(out[hid]) == 0 {
+									stillEmpty++
+								}
+							}
+							if stillEmpty > 0 {
+								log.Printf("api: runtime graph scan truncated with %d host(s) still missing runtime events", stillEmpty)
+							}
+						}
+					}
+				} else {
+					for _, hid := range missing {
+						resHost, qErr := s.logStore.Query(ctx, workspaceID, models.LogQuery{
+							HostID: hid,
+							Source: "ebpf",
+							Since:  since,
+							Limit:  perHostLimit,
+						})
+						if qErr != nil {
+							log.Printf("api: query runtime events for graph: %v", qErr)
+							continue
+						}
+						out[hid] = logEventsToRuntime(resHost.Events)
+					}
+				}
+			}
 		}
 		return out
 	}

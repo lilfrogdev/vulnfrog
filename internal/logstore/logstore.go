@@ -27,12 +27,19 @@ type MultiHostRuntimeQuery struct {
 	HostIDs      []string
 	Since        time.Time
 	Until        time.Time
+	Cursor       string
 	PerHostLimit int
 	MaxScanRows  int
 }
 
+type MultiHostRuntimeResult struct {
+	Events     map[string][]models.SecurityLogEvent
+	Truncated  bool
+	NextCursor string
+}
+
 type MultiHostRuntimeQuerier interface {
-	QueryRuntimeByHosts(ctx context.Context, workspaceID string, q MultiHostRuntimeQuery) (map[string][]models.SecurityLogEvent, error)
+	QueryRuntimeByHosts(ctx context.Context, workspaceID string, q MultiHostRuntimeQuery) (MultiHostRuntimeResult, error)
 }
 
 type PruneBeforeResult struct {

@@ -419,16 +419,31 @@ type graphMultiHostLogStore struct {
 	mu           sync.Mutex
 	multiCalls   int
 	multiQueries []logstore.MultiHostRuntimeQuery
+	hook         func(call int, q logstore.MultiHostRuntimeQuery) (logstore.MultiHostRuntimeResult, bool, error)
 }
 
-func (m *graphMultiHostLogStore) QueryRuntimeByHosts(_ context.Context, _ string, q logstore.MultiHostRuntimeQuery) (map[string][]models.SecurityLogEvent, error) {
+func (m *graphMultiHostLogStore) QueryRuntimeByHosts(_ context.Context, _ string, q logstore.MultiHostRuntimeQuery) (logstore.MultiHostRuntimeResult, error) {
 	m.mu.Lock()
 	m.multiCalls++
+	call := m.multiCalls
 	m.multiQueries = append(m.multiQueries, q)
+	hook := m.hook
 	m.mu.Unlock()
+	if hook != nil {
+		if res, handled, err := hook(call, q); handled {
+			return res, err
+		}
+	}
+	want := make(map[string]struct{}, len(q.HostIDs))
+	for _, hid := range q.HostIDs {
+		want[hid] = struct{}{}
+	}
 	_, events := m.snapshot()
 	out := make(map[string][]models.SecurityLogEvent, len(q.HostIDs))
 	for _, ev := range events {
+		if _, ok := want[ev.HostID]; !ok {
+			continue
+		}
 		if !q.Since.IsZero() && ev.Timestamp.Before(q.Since) {
 			continue
 		}
@@ -437,7 +452,7 @@ func (m *graphMultiHostLogStore) QueryRuntimeByHosts(_ context.Context, _ string
 		}
 		out[ev.HostID] = append(out[ev.HostID], ev)
 	}
-	return out, nil
+	return logstore.MultiHostRuntimeResult{Events: out}, nil
 }
 
 func (m *graphMultiHostLogStore) multi() (int, []logstore.MultiHostRuntimeQuery) {
@@ -597,6 +612,86 @@ func TestAttackPathsMultiHostRuntimeDispatch(t *testing.T) {
 		}
 		hostsWithRuntime := runtimePathHosts(resp.Paths)
 		if !hostsWithRuntime[hostA] || !hostsWithRuntime[hostB] || len(hostsWithRuntime) != 2 {
+			t.Fatalf("runtime path hosts = %v, want %s and %s", hostsWithRuntime, hostA, hostB)
+		}
+	})
+
+	t.Run("truncated multi-host scan continues from NextCursor for starved hosts", func(t *testing.T) {
+		st := openGraphPerfSQLite(t)
+		base := &graphMockLogStore{}
+		ls := &graphMultiHostLogStore{graphMockLogStore: base}
+		env := newGraphPerfEnv(t, st, st, ls)
+		env.setupAdmin()
+
+		hostA := ingestTaggedGraphHost(t, env, "starved-cur-a", "prod")
+		hostB := ingestTaggedGraphHost(t, env, "starved-cur-b", "prod")
+		now := time.Now().UTC()
+		evtA := runtimeLogEvent("evt-cur-a", hostA, "ebpf", now)
+		evtB := runtimeLogEvent("evt-cur-b", hostB, "ebpf", now.Add(-2*time.Hour))
+		cursor := logstore.EncodeCursor(now.Add(-time.Hour), "boundary-1")
+		ls.hook = func(call int, q logstore.MultiHostRuntimeQuery) (logstore.MultiHostRuntimeResult, bool, error) {
+			if call == 1 {
+				return logstore.MultiHostRuntimeResult{
+					Events:     map[string][]models.SecurityLogEvent{hostA: {evtA}},
+					Truncated:  true,
+					NextCursor: cursor,
+				}, true, nil
+			}
+			return logstore.MultiHostRuntimeResult{
+				Events: map[string][]models.SecurityLogEvent{hostB: {evtB}},
+			}, true, nil
+		}
+
+		var resp models.AttackPathsResponse
+		r := env.request(http.MethodGet, "/api/v1/attack-paths", nil, "", &resp)
+		requireStatus(t, r, http.StatusOK)
+
+		calls, multiQueries := ls.multi()
+		if calls != 2 || len(multiQueries) != 2 {
+			t.Fatalf("QueryRuntimeByHosts calls = %d, want 2", calls)
+		}
+		if multiQueries[1].Cursor != cursor || len(multiQueries[1].HostIDs) != 1 || multiQueries[1].HostIDs[0] != hostB || multiQueries[1].MaxScanRows != 50_000 {
+			t.Fatalf("continuation query = %+v, want cursor=%q host=[%s] maxScan=50000", multiQueries[1], cursor, hostB)
+		}
+		if queries, _ := base.snapshot(); len(queries) != 0 {
+			t.Fatalf("unexpected fallback Query calls = %d", len(queries))
+		}
+		hostsWithRuntime := runtimePathHosts(resp.Paths)
+		if !hostsWithRuntime[hostA] || !hostsWithRuntime[hostB] {
+			t.Fatalf("runtime path hosts = %v, want %s and %s", hostsWithRuntime, hostA, hostB)
+		}
+	})
+
+	t.Run("truncated multi-host scan without cursor falls back to per-host Query only for empty hosts", func(t *testing.T) {
+		st := openGraphPerfSQLite(t)
+		base := &graphMockLogStore{}
+		ls := &graphMultiHostLogStore{graphMockLogStore: base}
+		env := newGraphPerfEnv(t, st, st, ls)
+		env.setupAdmin()
+
+		hostA := ingestTaggedGraphHost(t, env, "starved-fb-a", "prod")
+		hostB := ingestTaggedGraphHost(t, env, "starved-fb-b", "prod")
+		now := time.Now().UTC()
+		evtA := runtimeLogEvent("evt-fb-a", hostA, "ebpf", now)
+		evtB := runtimeLogEvent("evt-fb-b", hostB, "ebpf", now.Add(-2*time.Hour))
+		base.Append(context.Background(), models.DefaultWorkspaceID, []models.SecurityLogEvent{evtA, evtB})
+		ls.hook = func(call int, q logstore.MultiHostRuntimeQuery) (logstore.MultiHostRuntimeResult, bool, error) {
+			return logstore.MultiHostRuntimeResult{
+				Events:    map[string][]models.SecurityLogEvent{hostA: {evtA}},
+				Truncated: true,
+			}, true, nil
+		}
+
+		var resp models.AttackPathsResponse
+		r := env.request(http.MethodGet, "/api/v1/attack-paths", nil, "", &resp)
+		requireStatus(t, r, http.StatusOK)
+
+		queries, _ := base.snapshot()
+		if len(queries) != 1 || queries[0].HostID != hostB || queries[0].Source != "ebpf" {
+			t.Fatalf("fallback queries = %+v, want single ebpf query for %s", queries, hostB)
+		}
+		hostsWithRuntime := runtimePathHosts(resp.Paths)
+		if !hostsWithRuntime[hostA] || !hostsWithRuntime[hostB] {
 			t.Fatalf("runtime path hosts = %v, want %s and %s", hostsWithRuntime, hostA, hostB)
 		}
 	})

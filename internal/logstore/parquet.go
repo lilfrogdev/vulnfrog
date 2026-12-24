@@ -67,25 +67,27 @@ type parquetMetaEntry struct {
 	lastUsed           uint64
 }
 type ParquetStore struct {
-	statsMu            sync.Mutex
-	statsCache         map[string]models.LogStoreStats
-	metaMu             sync.Mutex
-	metaCache          map[parquetMetaKey]parquetMetaEntry
-	metaPathKey        map[string]parquetMetaKey
-	metaSeq            uint64
-	footerReads        atomic.Int64
-	prunedRowGroups    atomic.Int64
-	lastRuntimeScanned atomic.Int64
-	baseDir            string
-	wsLocksMu          sync.Mutex
-	wsLocks            map[string]*sync.RWMutex
-	disableAutoCompact bool
-	compactSem         chan struct{}
-	closeMu            sync.Mutex
-	closeCtx           context.Context
-	cancel             context.CancelFunc
-	wg                 sync.WaitGroup
-	metaEpoch          uint64
+	statsMu             sync.Mutex
+	statsCache          map[string]models.LogStoreStats
+	metaMu              sync.Mutex
+	metaCache           map[parquetMetaKey]parquetMetaEntry
+	metaPathKey         map[string]parquetMetaKey
+	metaSeq             uint64
+	footerReads         atomic.Int64
+	prunedRowGroups     atomic.Int64
+	lastRuntimeScanned  atomic.Int64
+	baseDir             string
+	wsLocksMu           sync.Mutex
+	wsLocks             map[string]*sync.RWMutex
+	disableAutoCompact  bool
+	compactSem          chan struct{}
+	closeMu             sync.Mutex
+	closeCtx            context.Context
+	cancel              context.CancelFunc
+	wg                  sync.WaitGroup
+	metaEpoch           uint64
+	onRuntimeBeforeMeta func(attempt int)
+	onRuntimeBeforeScan func(attempt int)
 }
 
 type writtenPartitionFile struct {
@@ -674,10 +676,14 @@ func (s *ParquetStore) ScanAuditEvents(ctx context.Context, workspaceID string, 
 	return partial, warnings, nil
 }
 
-func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID string, q MultiHostRuntimeQuery) (map[string][]models.SecurityLogEvent, error) {
-	out := map[string][]models.SecurityLogEvent{}
+func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID string, q MultiHostRuntimeQuery) (MultiHostRuntimeResult, error) {
+	res := MultiHostRuntimeResult{Events: map[string][]models.SecurityLogEvent{}}
 	if err := validateWorkspaceID(workspaceID); err != nil {
-		return out, err
+		return res, err
+	}
+	cursorTS, cursorID, err := ParseCursor(q.Cursor)
+	if err != nil {
+		return res, err
 	}
 	want := make(map[string]struct{}, len(q.HostIDs))
 	for _, hostID := range q.HostIDs {
@@ -687,7 +693,7 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 	}
 	if len(want) == 0 || (!q.Since.IsZero() && !q.Until.IsZero() && q.Since.After(q.Until)) {
 		s.lastRuntimeScanned.Store(0)
-		return out, nil
+		return res, nil
 	}
 	perHostLimit := q.PerHostLimit
 	if perHostLimit <= 0 {
@@ -699,19 +705,22 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 		maxScan = parquetMaxScanRows
 	}
 
-	var sinceDate, untilDate time.Time
+	var sinceDate, untilDate, cursorDate time.Time
 	if !q.Since.IsZero() {
 		sinceDate = utcDate(q.Since)
 	}
 	if !q.Until.IsZero() {
 		untilDate = utcDate(q.Until)
 	}
-	snapshot, err := s.snapshotPartitions(workspaceID, sinceDate, untilDate, time.Time{})
+	if !cursorTS.IsZero() {
+		cursorDate = utcDate(cursorTS)
+	}
+	snapshot, err := s.snapshotPartitions(workspaceID, sinceDate, untilDate, cursorDate)
 	if err != nil {
-		return out, err
+		return res, err
 	}
 
-	bounds := scanBounds{}
+	bounds := scanBounds{hasCursor: !cursorTS.IsZero(), cursorNS: cursorTS.UnixNano(), cursorID: cursorID}
 	if !q.Since.IsZero() {
 		bounds.hasSince, bounds.sinceNS = true, q.Since.UTC().UnixNano()
 	}
@@ -719,6 +728,9 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 		bounds.hasUntil, bounds.untilNS = true, q.Until.UTC().UnixNano()
 	}
 	scanned, fullHosts := 0, 0
+	var hasLastScanned bool
+	var lastScannedTS int64
+	var lastScannedID string
 	defer func() { s.lastRuntimeScanned.Store(int64(scanned)) }()
 	scanCapHit, allFull, missingFile := false, false, false
 	recordSkip := func(path string, err error) {
@@ -731,34 +743,57 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 		files := ps.files
 		for attempt := 0; attempt < 2; attempt++ {
 			beforeScanned, beforeFullHosts, beforeScanCapHit, beforeAllFull := scanned, fullHosts, scanCapHit, allFull
-			beforeLens := make(map[string]int, len(out))
-			for hostID, events := range out {
+			beforeHasLast, beforeTS, beforeID := hasLastScanned, lastScannedTS, lastScannedID
+			beforeLens := make(map[string]int, len(res.Events))
+			for hostID, events := range res.Events {
 				beforeLens[hostID] = len(events)
 			}
 			missingFile = false
+			if s.onRuntimeBeforeMeta != nil {
+				s.onRuntimeBeforeMeta(attempt)
+			}
 
 			eligible, err := s.eligiblePartitionFiles(ctx, files, bounds, recordSkip)
 			if err != nil {
-				return out, err
+				return res, err
+			}
+			if missingFile && attempt == 0 {
+				refreshed, listErr := s.partitionFilesLocked(workspaceID, ps.dir)
+				if listErr != nil {
+					return res, listErr
+				}
+				files = refreshed
+				continue
+			}
+			if s.onRuntimeBeforeScan != nil {
+				s.onRuntimeBeforeScan(attempt)
 			}
 			if err := scanPartitionMerged(ctx, eligible, bounds, &s.prunedRowGroups, recordSkip, func(row parquetRow) bool {
+				if missingFile && attempt == 0 {
+					return false
+				}
 				if scanned >= maxScan {
 					scanCapHit = true
 					return false
 				}
 				scanned++
+				if !hasLastScanned || row.Timestamp < lastScannedTS || (row.Timestamp == lastScannedTS && row.ID < lastScannedID) {
+					hasLastScanned = true
+					lastScannedTS = row.Timestamp
+					lastScannedID = row.ID
+				}
 				if (bounds.hasSince && row.Timestamp < bounds.sinceNS) || (bounds.hasUntil && row.Timestamp > bounds.untilNS) || !strings.EqualFold(row.Source, "ebpf") {
 					return true
 				}
 				if _, ok := want[row.HostID]; !ok {
 					return true
 				}
-				cur := out[row.HostID]
+				cur := res.Events[row.HostID]
 				if len(cur) >= perHostLimit {
 					return true
 				}
 				cur = append(cur, eventFromRow(row))
-				out[row.HostID] = cur
+				res.Events[row.HostID] = cur
 				if len(cur) == perHostLimit {
 					fullHosts++
 					if fullHosts >= len(want) {
@@ -768,24 +803,30 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 				}
 				return true
 			}); err != nil {
-				return out, err
+				return res, err
 			}
 			if !missingFile {
 				break
 			}
 			if attempt == 0 {
-				scanned, fullHosts, scanCapHit, allFull = beforeScanned, beforeFullHosts, beforeScanCapHit, beforeAllFull
-				for hostID := range out {
+				if scanned > beforeScanned && scanned >= maxScan {
+					scanCapHit = true
+					break
+				}
+				// Keep scanned monotonic across retries so total visited rows stay within maxScan.
+				fullHosts, scanCapHit, allFull = beforeFullHosts, beforeScanCapHit, beforeAllFull
+				hasLastScanned, lastScannedTS, lastScannedID = beforeHasLast, beforeTS, beforeID
+				for hostID := range res.Events {
 					n := beforeLens[hostID]
 					if n == 0 {
-						delete(out, hostID)
+						delete(res.Events, hostID)
 					} else {
-						out[hostID] = out[hostID][:n]
+						res.Events[hostID] = res.Events[hostID][:n]
 					}
 				}
 				refreshed, listErr := s.partitionFilesLocked(workspaceID, ps.dir)
 				if listErr != nil {
-					return out, listErr
+					return res, listErr
 				}
 				files = refreshed
 				continue
@@ -795,7 +836,11 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 			break
 		}
 	}
-	return out, nil
+	res.Truncated = scanCapHit
+	if scanCapHit && hasLastScanned {
+		res.NextCursor = EncodeCursor(time.Unix(0, lastScannedTS).UTC(), lastScannedID)
+	}
+	return res, nil
 }
 
 type partitionFileMeta struct {

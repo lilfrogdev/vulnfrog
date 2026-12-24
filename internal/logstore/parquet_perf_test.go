@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net/http"
@@ -429,11 +430,15 @@ func TestQueryRuntimeByHostsParityAndBounds(t *testing.T) {
 	}
 
 	since, until := base.Add(50*time.Second), base.Add(250*time.Second)
-	got, err := st.QueryRuntimeByHosts(ctx, wsRT, MultiHostRuntimeQuery{
+	gotRes, err := st.QueryRuntimeByHosts(ctx, wsRT, MultiHostRuntimeQuery{
 		HostIDs: []string{"h1", "h2", "h3", "missing", ""}, Since: since, Until: until, PerHostLimit: 500,
 	})
 	if err != nil {
 		t.Fatalf("QueryRuntimeByHosts: %v", err)
+	}
+	got := gotRes.Events
+	if gotRes.Truncated {
+		t.Fatalf("expected non-truncated result, got %+v", gotRes)
 	}
 	if _, exists := got[""]; exists {
 		t.Fatal("empty host id should be skipped")
@@ -462,12 +467,13 @@ func TestQueryRuntimeByHostsParityAndBounds(t *testing.T) {
 		t.Fatalf("missing host returned %d events", len(got["missing"]))
 	}
 
-	gotLimit, err := st.QueryRuntimeByHosts(ctx, wsRT, MultiHostRuntimeQuery{
+	gotLimitRes, err := st.QueryRuntimeByHosts(ctx, wsRT, MultiHostRuntimeQuery{
 		HostIDs: []string{"h1", "h2", "h3"}, Since: since, Until: until, PerHostLimit: 7,
 	})
 	if err != nil {
 		t.Fatalf("QueryRuntimeByHosts limit: %v", err)
 	}
+	gotLimit := gotLimitRes.Events
 	for _, host := range []string{"h1", "h2", "h3"} {
 		ref := mustQuery(t, st, wsRT, models.LogQuery{HostID: host, Source: "ebpf", Since: since, Until: until, Limit: 7})
 		if !eventsEqual(gotLimit[host], ref.Events) {
@@ -478,9 +484,10 @@ func TestQueryRuntimeByHostsParityAndBounds(t *testing.T) {
 		}
 	}
 
-	other, err := st.QueryRuntimeByHosts(ctx, "ws_other_rt", MultiHostRuntimeQuery{
+	otherRes, err := st.QueryRuntimeByHosts(ctx, "ws_other_rt", MultiHostRuntimeQuery{
 		HostIDs: []string{"h1"}, Since: base, Until: base.Add(time.Hour), PerHostLimit: 50,
 	})
+	other := otherRes.Events
 	if err != nil || len(other["h1"]) != 1 || other["h1"][0].ID != "other_rt" {
 		t.Fatalf("other workspace result=%+v err=%v", other, err)
 	}
@@ -505,11 +512,15 @@ func TestQueryRuntimeByHostsParityAndBounds(t *testing.T) {
 	if err := st.Append(ctx, wsEarly, early); err != nil {
 		t.Fatalf("Append early: %v", err)
 	}
-	rEarly, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{
+	rEarlyRes, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{
 		HostIDs: []string{"h1", "h2"}, Since: base, Until: base.Add(time.Hour), PerHostLimit: 2, MaxScanRows: 10000,
 	})
 	if err != nil {
 		t.Fatalf("QueryRuntimeByHosts early: %v", err)
+	}
+	rEarly := rEarlyRes.Events
+	if rEarlyRes.Truncated {
+		t.Fatalf("early exit unexpectedly truncated: %+v", rEarlyRes)
 	}
 	if len(rEarly["h1"]) != 2 || len(rEarly["h2"]) != 2 {
 		t.Fatalf("early result sizes h1=%d h2=%d", len(rEarly["h1"]), len(rEarly["h2"]))
@@ -522,33 +533,50 @@ func TestQueryRuntimeByHostsParityAndBounds(t *testing.T) {
 		t.Fatalf("early result order h2=%v h1=%v", rEarly["h2"], rEarly["h1"])
 	}
 
-	rCap, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{
+	rCapRes, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{
 		HostIDs: []string{"h1", "h2"}, Since: base, Until: base.Add(time.Hour), PerHostLimit: 500, MaxScanRows: 10,
 	})
 	if err != nil {
 		t.Fatalf("QueryRuntimeByHosts cap: %v", err)
 	}
+	rCap := rCapRes.Events
 	if st.lastRuntimeScanned.Load() != 10 {
 		t.Fatalf("cap lastRuntimeScanned=%d, want 10", st.lastRuntimeScanned.Load())
+	}
+	if !rCapRes.Truncated || rCapRes.NextCursor == "" {
+		t.Fatalf("cap result expected Truncated=true and NextCursor, got %+v", rCapRes)
 	}
 	if len(rCap["h1"]) != 5 || len(rCap["h2"]) != 5 {
 		t.Fatalf("cap result sizes h1=%d h2=%d, want 5/5", len(rCap["h1"]), len(rCap["h2"]))
 	}
+	// Continuation from NextCursor must yield the next non-overlapping rows in descending order.
+	rContRes, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{
+		HostIDs: []string{"h1", "h2"}, Since: base, Until: base.Add(time.Hour), Cursor: rCapRes.NextCursor, PerHostLimit: 500, MaxScanRows: 4,
+	})
+	if err != nil {
+		t.Fatalf("QueryRuntimeByHosts continuation: %v", err)
+	}
+	if !rContRes.Truncated || len(rContRes.Events["h2"]) != 2 || rContRes.Events["h2"][0].ID != "early_0989" || len(rContRes.Events["h1"]) != 2 || rContRes.Events["h1"][0].ID != "early_0988" {
+		t.Fatalf("continuation result = %+v, want early_0989/early_0988", rContRes)
+	}
 
 	st.lastRuntimeScanned.Store(99)
-	empty, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{HostIDs: []string{""}})
-	if err != nil || len(empty) != 0 || st.lastRuntimeScanned.Load() != 0 {
-		t.Fatalf("empty host result=%+v err=%v scanned=%d", empty, err, st.lastRuntimeScanned.Load())
+	emptyRes, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{HostIDs: []string{""}})
+	if err != nil || len(emptyRes.Events) != 0 || st.lastRuntimeScanned.Load() != 0 {
+		t.Fatalf("empty host result=%+v err=%v scanned=%d", emptyRes, err, st.lastRuntimeScanned.Load())
 	}
 	st.lastRuntimeScanned.Store(99)
-	badRange, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{
+	badRangeRes, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{
 		HostIDs: []string{"h1"}, Since: base.Add(time.Hour), Until: base,
 	})
-	if err != nil || len(badRange) != 0 || st.lastRuntimeScanned.Load() != 0 {
-		t.Fatalf("bad range result=%+v err=%v scanned=%d", badRange, err, st.lastRuntimeScanned.Load())
+	if err != nil || len(badRangeRes.Events) != 0 || st.lastRuntimeScanned.Load() != 0 {
+		t.Fatalf("bad range result=%+v err=%v scanned=%d", badRangeRes, err, st.lastRuntimeScanned.Load())
 	}
 	if _, err := st.QueryRuntimeByHosts(ctx, "../bad", MultiHostRuntimeQuery{HostIDs: []string{"h1"}}); err == nil {
 		t.Fatal("invalid workspace id accepted")
+	}
+	if _, err := st.QueryRuntimeByHosts(ctx, wsEarly, MultiHostRuntimeQuery{HostIDs: []string{"h1"}, Cursor: "not-a-valid-cursor"}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("invalid cursor err=%v, want ErrInvalidCursor", err)
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -566,11 +594,95 @@ func TestQueryRuntimeByHostsParityAndBounds(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("s3 Append: %v", err)
 	}
-	s3got, err := s3st.QueryRuntimeByHosts(ctx, "ws_s3_rt", MultiHostRuntimeQuery{
+	s3gotRes, err := s3st.QueryRuntimeByHosts(ctx, "ws_s3_rt", MultiHostRuntimeQuery{
 		HostIDs: []string{"h1"}, Since: s3Base.Add(-time.Minute), Until: s3Base.Add(time.Minute), PerHostLimit: 5,
 	})
+	s3got := s3gotRes.Events
 	if err != nil || len(s3got["h1"]) != 1 || s3got["h1"][0].ID != "s3_rt_1" {
 		t.Fatalf("s3 runtime result=%+v err=%v", s3got, err)
+	}
+}
+
+func TestQueryRuntimeByHostsCompactionRetryRespectsScanCap(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	makeRows := func(prefix string, start, n int) []parquetRow {
+		rows := make([]parquetRow, n)
+		for i := 0; i < n; i++ {
+			rows[i] = parquetRow{
+				ID:        fmt.Sprintf("%s_%04d", prefix, start+i),
+				HostID:    "h1",
+				Timestamp: base.Add(time.Duration(start+i) * time.Second).UnixNano(),
+				Source:    "ebpf",
+				Message:   "ok",
+			}
+		}
+		return rows
+	}
+
+	for _, tc := range []struct {
+		name             string
+		deleteAt         string
+		f1Start          int
+		f2Start          int
+		wantMetaAttempts int
+		wantScanAttempts int
+		wantEvents       int
+	}{
+		{"missing during metadata collection", "meta", 20, 0, 2, 1, 10},
+		{"missing on first scanner open", "scan", 20, 0, 2, 2, 10},
+		{"missing mid-scan after partial progress", "scan", 15, 20, 2, 2, 5},
+		{"missing after budget already filled preserves scanned rows", "scan", 10, 20, 1, 1, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := NewParquetStore(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewParquetStore: %v", err)
+			}
+			defer st.Close()
+
+			const ws = "ws_retry_cap"
+			partDir := filepath.Join(st.baseDir, ws, "dt="+base.Format(partitionDateFmt))
+			f1 := writePerfParquetFile(t, partDir, "01.parquet", makeRows("a", tc.f1Start, 20))
+			_ = writePerfParquetFile(t, partDir, "02.parquet", makeRows("b", tc.f2Start, 20))
+
+			removed := false
+			metaAttempts, scanAttempts := 0, 0
+			st.onRuntimeBeforeMeta = func(attempt int) {
+				metaAttempts++
+				if tc.deleteAt == "meta" && attempt == 0 && !removed {
+					removed = true
+					_ = os.Remove(f1)
+				}
+			}
+			st.onRuntimeBeforeScan = func(attempt int) {
+				scanAttempts++
+				if tc.deleteAt == "scan" && attempt == 0 && !removed {
+					removed = true
+					_ = os.Remove(f1)
+				}
+			}
+
+			res, err := st.QueryRuntimeByHosts(ctx, ws, MultiHostRuntimeQuery{
+				HostIDs: []string{"h1"}, Since: base.Add(-time.Minute), Until: base.Add(time.Hour), PerHostLimit: 50, MaxScanRows: 10,
+			})
+			if err != nil {
+				t.Fatalf("QueryRuntimeByHosts retry: %v", err)
+			}
+			if !removed || metaAttempts != tc.wantMetaAttempts {
+				t.Fatalf("removed=%v metaAttempts=%d, want true/%d", removed, metaAttempts, tc.wantMetaAttempts)
+			}
+			if scanAttempts != tc.wantScanAttempts {
+				t.Fatalf("scanAttempts=%d, want %d", scanAttempts, tc.wantScanAttempts)
+			}
+			if got := st.lastRuntimeScanned.Load(); got != 10 {
+				t.Fatalf("lastRuntimeScanned = %d, want 10 (never exceeding MaxScanRows=10 across retry)", got)
+			}
+			if !res.Truncated || res.NextCursor == "" || len(res.Events["h1"]) != tc.wantEvents {
+				t.Fatalf("retry result truncated=%v cursor=%q len=%d, want truncated=true non-empty cursor len=%d",
+					res.Truncated, res.NextCursor, len(res.Events["h1"]), tc.wantEvents)
+			}
+		})
 	}
 }
 

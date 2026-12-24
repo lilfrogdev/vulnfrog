@@ -634,7 +634,7 @@ func (s *S3ParquetStore) ScanAuditEvents(ctx context.Context, workspaceID string
 	return s.local.ScanAuditEvents(ctx, workspaceID, visit)
 }
 
-func (s *S3ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID string, q MultiHostRuntimeQuery) (map[string][]models.SecurityLogEvent, error) {
+func (s *S3ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID string, q MultiHostRuntimeQuery) (MultiHostRuntimeResult, error) {
 	return s.local.QueryRuntimeByHosts(ctx, workspaceID, q)
 }
 
