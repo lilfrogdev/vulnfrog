@@ -37,6 +37,7 @@ func clearHubEnv(t *testing.T) {
 	for _, key := range []string{
 		"VULNFROG_ADMIN_EMAIL",
 		"VULNFROG_ADMIN_PASSWORD",
+		"VULNFROG_DEMO",
 		"VULNFROG_DB_PATH",
 		"VULNFROG_BASE_URL",
 		"VULNFROG_PUBLIC_URL",
@@ -57,6 +58,54 @@ func clearHubEnv(t *testing.T) {
 		t.Setenv(key, "")
 		_ = os.Unsetenv(key)
 	}
+}
+
+func TestServeRejectsLegacyDemoBeforeOpeningDB(t *testing.T) {
+	runCaptured := func(t *testing.T, args []string) (int, string) {
+		t.Helper()
+		var out, errOut, logOut bytes.Buffer
+		prev := log.Writer()
+		log.SetOutput(&logOut)
+		defer log.SetOutput(prev)
+		code := runServerServe(args, &out, &errOut)
+		return code, errOut.String() + logOut.String()
+	}
+	t.Run("yaml", func(t *testing.T) {
+		clearHubEnv(t)
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "legacy-demo.db")
+		cfgPath := filepath.Join(dir, "server.yaml")
+		body := "server:\n  demo: true\n  db_path: " + dbPath + "\n  session_secret: \"0123456789abcdef0123456789abcdef\"\n"
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, combined := runCaptured(t, []string{"--config", cfgPath})
+		if code == 0 {
+			t.Fatalf("runServerServe succeeded for legacy server.demo: true")
+		}
+		if !strings.Contains(combined, "demo mode was removed") {
+			t.Fatalf("expected demo removal message, got output: %s", combined)
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("expected database %s not to be created on rejected legacy demo config, stat err=%v", dbPath, err)
+		}
+	})
+	t.Run("env", func(t *testing.T) {
+		clearHubEnv(t)
+		dbPath := filepath.Join(t.TempDir(), "legacy-demo-env.db")
+		t.Setenv("VULNFROG_DEMO", "true")
+		t.Setenv("VULNFROG_SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+		code, combined := runCaptured(t, []string{"--db", dbPath})
+		if code == 0 {
+			t.Fatalf("runServerServe succeeded for VULNFROG_DEMO=true")
+		}
+		if !strings.Contains(combined, "demo mode was removed") {
+			t.Fatalf("expected demo removal message, got output: %s", combined)
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("expected database %s not to be created on rejected VULNFROG_DEMO, stat err=%v", dbPath, err)
+		}
+	})
 }
 
 func TestInitBootstrapsAdminAndAdminKey(t *testing.T) {

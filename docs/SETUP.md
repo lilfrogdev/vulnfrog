@@ -188,10 +188,10 @@ docker compose up -d
 docker compose exec vulnfrog /vulnfrog server init --email ops@example.com
 ```
 
-Non-demo servers refuse to start without `VULNFROG_SESSION_SECRET` (or
+Servers refuse to start without `VULNFROG_SESSION_SECRET` (or
 `session_secret` in `server.yaml`); the compose file reads it from `.env`. The
 secret must be at least 16 bytes (32+ recommended); `openssl rand -hex 32` above
-produces 32 bytes. Demo mode (`--demo`) is exempt and creates an ephemeral secret.
+produces 32 bytes.
 
 Pin the image by digest in production, terminate TLS at a reverse proxy, and keep
 `/data` on a backed-up volume. The image is distroless, runs as non-root, and
@@ -219,7 +219,7 @@ helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog \
 ```bash
 make build         # bin/vulnfrog and bin/vulnfrog-agent (GOFIPS140=v1.0.0, FIPS 140-3 on by default)
 make test          # go vet and the Go test suite
-make demo          # seeded demo fleet at http://localhost:8080
+make test-cli      # end-to-end CLI, server, agent, and MCP smoke suite
 ```
 
 | Target | Result |
@@ -229,31 +229,29 @@ make demo          # seeded demo fleet at http://localhost:8080
 | `make build-windows` | Windows CLI binaries for amd64 and arm64 |
 | `make test` | `go vet` and Go tests |
 | `make test-cli` | Builds the binaries and runs `scripts/smoke-cli.sh`, an end-to-end two-binary CLI, `serve`/`server`, host tags, zero-secret pairing, PagerDuty/wakeup, declarative reconciliation, OAuth 2.1/MCP, multi-workspace RBAC, fleet CBOM/PQC, governance audit, behavioral agentic detection, and canary trap smoke test |
-| `make demo` | Builds both binaries and runs `vulnfrog serve --demo` with demo data |
-| `make demo-start` / `make demo-stop` | Start or stop the demo server in the background |
 | `make clean` | Removes `bin/` |
 
-The demo seeds security log events and FIM baselines so `vulnfrog logs`,
-`vulnfrog fim`, and the HTML report are populated. `vulnfrog serve --demo` binds
-`127.0.0.1:8080` by default, so the demo is reachable only on loopback unless you
-explicitly pass `--listen` (which prints a warning for a non-loopback address).
-Each fresh demo run generates an ephemeral random admin password and a 32-byte
-session secret; the password is printed in the startup banner and the static
-`vulnfrog-demo` credentials no longer exist. The demo API key is printed to the
-terminal:
+To run a local server from source on loopback:
 
 ```bash
-export VULNFROG_URL=http://localhost:8080
-export VULNFROG_API_KEY=vfk_...          # printed by make demo
+export VULNFROG_SESSION_SECRET=$(openssl rand -hex 32)
+./bin/vulnfrog server init --db /tmp/vulnfrog-local.db \
+  --base-url http://127.0.0.1:8080 --email ops@example.com
+./bin/vulnfrog serve --db /tmp/vulnfrog-local.db --log-dir /tmp/vulnfrog-local-logs \
+  --listen 127.0.0.1:8080 --base-url http://127.0.0.1:8080
+```
+
+Then sign in with the API key printed by `server init` (or `vulnfrog login http://127.0.0.1:8080`):
+
+```bash
+export VULNFROG_URL=http://127.0.0.1:8080
+export VULNFROG_API_KEY=vfk_...          # printed by server init
 
 ./bin/vulnfrog status
 ./bin/vulnfrog topology
 ./bin/vulnfrog triage CVE-2024-6387
 ./bin/vulnfrog report --out report.html
 ```
-
-Use `make demo-start` / `make demo-stop` to run the demo in the background. Do not
-expose demo mode publicly.
 
 ### FIPS 140-3 builds
 
@@ -391,7 +389,7 @@ vulnfrog server key create --config /etc/vulnfrog/server.yaml \
 vulnfrog serve --config /etc/vulnfrog/server.yaml
 ```
 
-`vulnfrog server version` prints the server build version. A non-demo server needs
+`vulnfrog server version` prints the server build version. Every server needs
 a session secret: set `session_secret` in `server.yaml` (`openssl rand -hex 32`,
 which yields 32 bytes) or export `VULNFROG_SESSION_SECRET`; `vulnfrog serve` fails
 fast without one. Vulnfrog enforces a 16-byte (128-bit) minimum (exceeding Go
@@ -554,7 +552,7 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `--client-tls-min-versi
 
 | Command | What it does |
 | --- | --- |
-| `vulnfrog serve [--config server.yaml] [--demo] [--tls-min-version 1.2\|1.3] [--tls-outbound-min-version 1.2\|1.3]` | Run the Vulnfrog Server (REST, MCP, OAuth 2.1, `/install.sh`, declarative reconciliation) |
+| `vulnfrog serve [--config server.yaml] [--tls-min-version 1.2\|1.3] [--tls-outbound-min-version 1.2\|1.3]` | Run the Vulnfrog Server (REST, MCP, OAuth 2.1, `/install.sh`, declarative reconciliation) |
 | `vulnfrog upgrade [--version latest\|vX.Y.Z] [--verify-signature] [--restart] [--dry-run] [--json]` | Preview or apply a CLI/server upgrade |
 | `vulnfrog server init\|key create\|workspace create\|workspace list\|auth approve` | Headless bootstrap and administration against the local database |
 | `vulnfrog server version` | Print the server build version |

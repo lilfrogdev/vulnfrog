@@ -128,6 +128,7 @@ type hubYAML struct {
 	SessionSecret           string            `yaml:"session_secret"`
 	AdminEmail              string            `yaml:"admin_email"`
 	AdminPassword           string            `yaml:"admin_password"`
+	LegacyDemo              *bool             `yaml:"demo"`
 	CookieSecure            *bool             `yaml:"cookie_secure"`
 	EnableOSV               *bool             `yaml:"enable_osv"`
 	AgentDownloadURL        string            `yaml:"agent_download_url"`
@@ -456,6 +457,9 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	}
 	if src.AdminPassword != "" {
 		dst.AdminPassword = src.AdminPassword
+	}
+	if src.LegacyDemo != nil && *src.LegacyDemo {
+		return errors.New("server.demo: demo mode was removed in v0.20.0; remove demo: true and configure an explicit listen_addr and session_secret")
 	}
 	if src.AgentDownloadURL != "" {
 		dst.AgentDownloadURL = src.AgentDownloadURL
@@ -812,6 +816,12 @@ func applyHubEnv(cfg *HubConfig) error {
 	}
 	if v := os.Getenv("VULNFROG_ADMIN_PASSWORD"); v != "" {
 		cfg.AdminPassword = v
+	}
+	if v := strings.TrimSpace(os.Getenv("VULNFROG_DEMO")); v != "" {
+		b, ok := parseEnvBool(v)
+		if !ok || b {
+			return errors.New("VULNFROG_DEMO: demo mode was removed in v0.20.0; unset VULNFROG_DEMO and configure an explicit listen address and VULNFROG_SESSION_SECRET")
+		}
 	}
 	if v := os.Getenv("VULNFROG_COOKIE_SECURE"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
