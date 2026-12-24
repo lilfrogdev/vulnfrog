@@ -479,6 +479,10 @@ func boundSnapshotRequest(req *SnapshotRequest) error {
 }
 
 func submitWithRetry[T any](ctx context.Context, client *Client, path string, payload any, timeout time.Duration) (T, error) {
+	return submitWithRetryAbort[T](ctx, nil, client, path, payload, timeout)
+}
+
+func submitWithRetryAbort[T any](ctx context.Context, abort <-chan struct{}, client *Client, path string, payload any, timeout time.Duration) (T, error) {
 	var result T
 	body, uncompressed, err := gzipJSON(path, payload)
 	if err != nil {
@@ -487,7 +491,7 @@ func submitWithRetry[T any](ctx context.Context, client *Client, path string, pa
 	if path == snapshotPath+"?async=1" && uncompressed > maxSnapshotUncompressedBytes {
 		return result, fmt.Errorf("snapshot envelope %d bytes exceeds %d byte limit", uncompressed, maxSnapshotUncompressedBytes)
 	}
-	err = withRetry(ctx, func() error {
+	err = withRetryUntil(ctx, abort, func() error {
 		var resp T
 		if err := client.sendWithTimeout(ctx, http.MethodPost, path, true, bytes.NewReader(body.Bytes()), "gzip", timeout, &resp); err != nil {
 			return err

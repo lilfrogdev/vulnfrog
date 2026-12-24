@@ -350,6 +350,27 @@ verify_sha256() {
 	printf 'Verified SHA-256: %s\n' "$_actual"
 }
 
+tar_supports_gzip_extract() {
+	command -v tar >/dev/null 2>&1 || return 1
+	_probe="${TMP_DIR}/tar-probe.tar.gz"
+	# Minimal valid gzip-compressed ustar archive with a single 1-byte regular file "p" ("x").
+	printf '\037\213\010\000\000\000\000\000\002\377\355\316\313\011\200\100\014\004\320\224\142\011\273\040\333\217\035\210\037\260\174\243\047\361\256\040\276\167\231\060\227\311\030\317\053\251\365\375\231\351\236\251\136\356\243\157\265\266\350\312\013\277\305\072\057\303\224\223\361\117\133\000\000\000\000\000\000\000\000\000\360\105\073\363\214\352\117\000\050\000\000' >"$_probe" || return 1
+	_p_list="$(tar -tzf "$_probe" 2>/dev/null)" || { rm -f "$_probe"; return 1; }
+	[ "$_p_list" = "p" ] || { rm -f "$_probe"; return 1; }
+	_p_verb="$(tar -tvzf "$_probe" 2>/dev/null)" || { rm -f "$_probe"; return 1; }
+	case "$_p_verb" in
+	-*) ;;
+	*) rm -f "$_probe"; return 1 ;;
+	esac
+	if tar --no-same-owner --version >/dev/null 2>&1; then
+		_p_out="$(tar --no-same-owner -xOzf "$_probe" -- p 2>/dev/null)" || { rm -f "$_probe"; return 1; }
+	else
+		_p_out="$(tar -xOozf "$_probe" -- p 2>/dev/null)" || { rm -f "$_probe"; return 1; }
+	fi
+	rm -f "$_probe"
+	[ "$_p_out" = "x" ]
+}
+
 extract_verified_archive() {
 	_archive="$1"
 	_asset="$2"
@@ -597,7 +618,7 @@ else
 	fi
 	ARCHIVE_EXPECTED="$(lookup_checksum "$CHECKSUMS" "$ARCHIVE_ASSET")" || exit 1
 	RAW_EXPECTED="$(lookup_checksum "$CHECKSUMS" "$ASSET")" || exit 1
-	if [ -n "$ARCHIVE_EXPECTED" ] && command -v tar >/dev/null 2>&1; then
+	if [ -n "$ARCHIVE_EXPECTED" ] && tar_supports_gzip_extract; then
 		printf 'Downloading vulnfrog %s (%s)\n' "$VERSION_LABEL" "$ARCHIVE_URL"
 		fetch "$ARCHIVE_URL" "${TMP_DIR}/${ARCHIVE_ASSET}"
 		ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_ASSET}"

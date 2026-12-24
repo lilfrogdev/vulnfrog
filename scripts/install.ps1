@@ -228,7 +228,17 @@ try {
                 }
             }
         }
+        $CanUseZip = $false
         if ($ZipSha256) {
+            try {
+                Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+                Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+                $CanUseZip = $null -ne [System.IO.Compression.ZipArchiveEntry].GetProperty('ExternalAttributes')
+            } catch {
+                $CanUseZip = $false
+            }
+        }
+        if ($ZipSha256 -and $CanUseZip) {
             $TmpZip = Join-Path $TempDir $ZipAsset
             Invoke-SafeDownload $ZipUrl $TmpZip $false
             if (-not (Test-Path -LiteralPath $TmpZip -PathType Leaf) -or (Get-Item -LiteralPath $TmpZip).Length -eq 0) {
@@ -236,7 +246,6 @@ try {
             }
             $ZipActual = (Get-FileHash -LiteralPath $TmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($ZipActual -cne $ZipSha256) { throw "SHA-256 mismatch for $ZipAsset." }
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
             $Archive = [System.IO.Compression.ZipFile]::OpenRead($TmpZip)
             $EntryStream = $null
             $OutStream = $null

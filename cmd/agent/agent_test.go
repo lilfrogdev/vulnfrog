@@ -542,6 +542,156 @@ func TestDeterministicPhaseOffset(t *testing.T) {
 	}
 }
 
+func TestInitialTickDelayWithinFirstInterval(t *testing.T) {
+	const interval = 30 * time.Second
+	for _, tc := range []struct {
+		name  string
+		phase time.Duration
+		want  time.Duration
+	}{
+		{"zero phase", 0, interval},
+		{"negative phase", -5 * time.Second, interval},
+		{"mid phase", 12 * time.Second, 12 * time.Second},
+		{"near interval phase", interval - time.Millisecond, interval - time.Millisecond},
+		{"exact interval wraps", interval, interval},
+		{"over interval wraps", interval + 7*time.Second, 7 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := initialTickDelay(interval, tc.phase)
+			if got != tc.want {
+				t.Fatalf("initialTickDelay(%s, %s) = %s, want %s", interval, tc.phase, got, tc.want)
+			}
+			if got <= 0 || got > interval {
+				t.Fatalf("initialTickDelay(%s, %s) = %s, want in (0, %s]", interval, tc.phase, got, interval)
+			}
+		})
+	}
+	if got := initialTickDelay(0, time.Second); got != 0 {
+		t.Fatalf("initialTickDelay(0, 1s) = %s, want 0", got)
+	}
+
+	for _, lane := range []string{"heartbeat", "runtime", "logs"} {
+		for i := range 50 {
+			phase := deterministicPhaseOffset("host:stagger-"+strconv.Itoa(i), lane, interval)
+			delay := initialTickDelay(interval, phase)
+			if delay <= 0 || delay > interval {
+				t.Fatalf("lane=%s host=%d delay=%s, want in (0, %s]", lane, i, delay, interval)
+			}
+		}
+	}
+
+	// Verify runTicksWithPhase enters staggered cadence within (0, interval], not interval+phase.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const tickInterval = 120 * time.Millisecond
+	const largePhase = 90 * time.Millisecond
+	ticks := make(chan time.Time, 4)
+	started := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runTicksWithPhase(ctx, tickInterval, largePhase, func() {
+			ticks <- time.Now()
+		})
+	}()
+	select {
+	case first := <-ticks:
+		elapsed := first.Sub(started)
+		if elapsed < largePhase-15*time.Millisecond || elapsed >= tickInterval+largePhase-25*time.Millisecond {
+			t.Fatalf("first staggered tick elapsed = %s, want near %s and strictly < %s", elapsed, largePhase, tickInterval+largePhase)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first staggered tick")
+	}
+	select {
+	case second := <-ticks:
+		elapsed := second.Sub(started)
+		if elapsed < tickInterval+largePhase-25*time.Millisecond {
+			t.Fatalf("second staggered tick elapsed = %s, want >= ~%s", elapsed, tickInterval+largePhase)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second staggered tick")
+	}
+	cancel()
+	<-done
+}
+
+func TestRunDaemonHeartbeatFirstPeriodicTickWithinInterval(t *testing.T) {
+	origCollect, origID := collectFactsFn, scheduleIdentityFn
+	t.Cleanup(func() {
+		collectFactsFn, scheduleIdentityFn = origCollect, origID
+	})
+
+	const hbInterval = 140 * time.Millisecond
+	identity := ""
+	for i := range 500 {
+		cand := "hb-large-phase-" + strconv.Itoa(i)
+		p := deterministicPhaseOffset(cand, "heartbeat", hbInterval)
+		if p >= hbInterval*3/4 && p <= hbInterval-10*time.Millisecond {
+			identity = cand
+			break
+		}
+	}
+	if identity == "" {
+		t.Fatal("failed to find identity with large heartbeat phase")
+	}
+	phase := deterministicPhaseOffset(identity, "heartbeat", hbInterval)
+	scheduleIdentityFn = func(config.AgentConfig) string { return identity }
+	collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+		return models.SnapshotFacts{SnapshotMode: mode, Host: models.HostMetadata{Hostname: "hb-stagger"}}
+	}
+
+	hbTimes := make(chan time.Time, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/ingest/heartbeat":
+			hbTimes <- time.Now()
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
+		case snapshotPath:
+			_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_1", PostureScore: 100})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := config.DefaultAgentConfig()
+	cfg.ServerURL = srv.URL
+	cfg.AgentToken = "agent-tok"
+	cfg.Heartbeat = hbInterval
+	cfg.Interval = time.Hour
+	cfg.InventoryInterval = time.Hour
+	cfg.LogsEnabled = false
+	cfg.EBPFEnabled = false
+
+	done := make(chan int, 1)
+	go func() {
+		done <- runDaemonWithTrigger(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}), make(chan os.Signal, 1))
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	var first, second time.Time
+	select {
+	case first = <-hbTimes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for startup heartbeat")
+	}
+	select {
+	case second = <-hbTimes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first periodic heartbeat")
+	}
+	gap := second.Sub(first)
+	if gap < phase-20*time.Millisecond || gap >= hbInterval+phase-25*time.Millisecond {
+		t.Fatalf("gap between startup and first periodic heartbeat = %s (phase=%s, interval=%s), want within first interval", gap, phase, hbInterval)
+	}
+}
+
 func TestRunDaemonPromptSnapshotsWithPhaseOffset(t *testing.T) {
 	origCollect := collectFactsFn
 	origIdentity := scheduleIdentityFn
@@ -650,7 +800,14 @@ func TestRunDaemonPromptSnapshotsWithPhaseOffset(t *testing.T) {
 	}
 
 	servedEpoch.Store("epoch-prompt-1")
-	epochSnap := waitSnap("fresh evidence epoch", func(req SnapshotRequest) bool { return req.Facts.EvidenceEpoch == "epoch-prompt-1" })
+	select {
+	case req := <-snaps:
+		t.Fatalf("heartbeat epoch unexpectedly triggered immediate scan: %+v", req)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	trigger <- os.Interrupt
+	epochSnap := waitSnap("locally triggered fresh evidence epoch", func(req SnapshotRequest) bool { return req.Facts.EvidenceEpoch == "epoch-prompt-1" })
 	if epochSnap.SnapshotMode != models.SnapshotModeFull {
 		t.Fatalf("epoch snapshot mode = %q, want full", epochSnap.SnapshotMode)
 	}
@@ -1918,27 +2075,7 @@ func TestDaemonRetryAfterCooldownSuppressesImmediateResubmit(t *testing.T) {
 	}
 }
 
-func TestDaemonRetryAfterCooldownBlocksQueuedSameEpochAllowsNewerEpoch(t *testing.T) {
-	cases := []struct {
-		name      string
-		epoch     string
-		uploaded  string
-		attempted string
-		cooldown  bool
-		want      bool
-	}{
-		{"empty epoch", "", "", "", false, false},
-		{"already uploaded", "epoch-1", "epoch-1", "epoch-1", false, false},
-		{"queued same epoch during active cooldown", "epoch-1", "", "epoch-1", true, false},
-		{"same epoch after cooldown expires", "epoch-1", "", "epoch-1", false, true},
-		{"newer epoch bypasses active cooldown", "epoch-2", "", "epoch-1", true, true},
-	}
-	for _, tc := range cases {
-		if got := shouldTriggerEpochScan(tc.epoch, tc.uploaded, tc.attempted, tc.cooldown); got != tc.want {
-			t.Errorf("%s: shouldTriggerEpochScan() = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-
+func TestDaemonHeartbeatEpochNoImmediateScanAndAbortsSupersededRetry(t *testing.T) {
 	origCollect, origSleep, origJitter, origNow, origID := collectFactsFn, retrySleepFn, retryJitterUnitFn, agentNowFn, scheduleIdentityFn
 	t.Cleanup(func() {
 		collectFactsFn, retrySleepFn, retryJitterUnitFn, agentNowFn, scheduleIdentityFn = origCollect, origSleep, origJitter, origNow, origID
@@ -1946,32 +2083,58 @@ func TestDaemonRetryAfterCooldownBlocksQueuedSameEpochAllowsNewerEpoch(t *testin
 
 	fakeNow := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	agentNowFn = func() time.Time { return fakeNow }
-	retrySleepFn = func(context.Context, time.Duration) error { return nil }
 	retryJitterUnitFn = func() float64 { return 0 }
 	scheduleIdentityFn = func(config.AgentConfig) string { return "" }
 
-	hbSeen := make(chan struct{}, 1)
-	var servedEpoch atomic.Value
-	servedEpoch.Store("epoch-1")
-	collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
-		// Wait briefly on initial scan so heartbeat already stores epoch-1 and queues epochCh before scan finishes.
+	sleepEntered := make(chan time.Duration, 4)
+	sleepCanceled := make(chan struct{}, 4)
+	retrySleepFn = func(ctx context.Context, d time.Duration) error {
 		select {
-		case <-hbSeen:
-		case <-time.After(time.Second):
+		case sleepEntered <- d:
+		default:
 		}
-		return models.SnapshotFacts{SnapshotMode: mode, Host: models.HostMetadata{Hostname: "cool-epoch"}}
+		<-ctx.Done()
+		select {
+		case sleepCanceled <- struct{}{}:
+		default:
+		}
+		return ctx.Err()
 	}
 
-	var epoch1Calls, epoch2Calls atomic.Int32
-	epoch2Done := make(chan struct{}, 1)
+	var hbEpochACount, hbEpochBCount atomic.Int32
+	hbEpochAReady := make(chan struct{}, 1)
+	hbEpochBReady := make(chan struct{}, 1)
+	var servedEpoch atomic.Value
+	servedEpoch.Store("")
+	collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
+		return models.SnapshotFacts{SnapshotMode: mode, Host: models.HostMetadata{Hostname: "superseded-host"}}
+	}
+
+	var epochACalls, epochBCalls atomic.Int32
+	initialDone := make(chan struct{}, 1)
+	epochBDone := make(chan SnapshotRequest, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/ingest/heartbeat":
-			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true, EvidenceEpoch: servedEpoch.Load().(string)})
-			select {
-			case hbSeen <- struct{}{}:
-			default:
+			ep := servedEpoch.Load().(string)
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true, EvidenceEpoch: ep})
+			switch ep {
+			case "epoch-a":
+				// Second heartbeat for epoch-a guarantees the first response's epochs.set completed.
+				if hbEpochACount.Add(1) == 2 {
+					select {
+					case hbEpochAReady <- struct{}{}:
+					default:
+					}
+				}
+			case "epoch-b":
+				if hbEpochBCount.Add(1) == 2 {
+					select {
+					case hbEpochBReady <- struct{}{}:
+					default:
+					}
+				}
 			}
 		case snapshotPath:
 			zr, err := gzip.NewReader(r.Body)
@@ -1983,20 +2146,27 @@ func TestDaemonRetryAfterCooldownBlocksQueuedSameEpochAllowsNewerEpoch(t *testin
 			_ = zr.Close()
 			var req SnapshotRequest
 			_ = json.Unmarshal(raw, &req)
-			if req.Facts.EvidenceEpoch == "epoch-2" {
-				epoch2Calls.Add(1)
-				_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_e2", PostureScore: 100})
+			switch req.Facts.EvidenceEpoch {
+			case "":
+				_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_init", PostureScore: 100})
 				select {
-				case epoch2Done <- struct{}{}:
+				case initialDone <- struct{}{}:
 				default:
 				}
-				return
+			case "epoch-a":
+				epochACalls.Add(1)
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case "epoch-b":
+				epochBCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_eb", PostureScore: 100})
+				select {
+				case epochBDone <- req:
+				default:
+				}
+			default:
+				w.WriteHeader(http.StatusBadRequest)
 			}
-			if req.Facts.EvidenceEpoch == "epoch-1" {
-				epoch1Calls.Add(1)
-			}
-			w.Header().Set("Retry-After", "30")
-			w.WriteHeader(http.StatusTooManyRequests)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2013,34 +2183,75 @@ func TestDaemonRetryAfterCooldownBlocksQueuedSameEpochAllowsNewerEpoch(t *testin
 	cfg.LogsEnabled = false
 	cfg.EBPFEnabled = false
 
+	reload := make(chan os.Signal, 1)
 	done := make(chan int, 1)
 	go func() {
-		done <- runDaemonWithTrigger(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}), make(chan os.Signal, 1))
+		done <- runDaemonWithTrigger(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}), reload)
 	}()
 	defer func() {
 		cancel()
 		<-done
 	}()
 
-	// Wait for epoch-1's 3 retry attempts; a queued notification for the same epoch must not trigger another round during cooldown.
-	deadline := time.Now().Add(2 * time.Second)
-	for epoch1Calls.Load() < 3 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if got := epoch1Calls.Load(); got != 3 {
-		t.Fatalf("epoch-1 attempts during cooldown = %d, want 3 (queued same-epoch must not bypass cooldown)", got)
+	select {
+	case <-initialDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial snapshot did not complete")
 	}
 
-	// A genuinely newer epoch bypasses cooldown immediately.
-	servedEpoch.Store("epoch-2")
+	// (a) Heartbeat returning epoch-a must NOT trigger a scan on its own.
+	servedEpoch.Store("epoch-a")
 	select {
-	case <-epoch2Done:
+	case <-hbEpochAReady:
 	case <-time.After(2 * time.Second):
-		t.Fatal("newer epoch-2 did not bypass cooldown promptly")
+		t.Fatal("heartbeat did not store epoch-a")
 	}
-	if got := epoch2Calls.Load(); got != 1 {
-		t.Fatalf("epoch2Calls = %d, want 1", got)
+	time.Sleep(80 * time.Millisecond)
+	if got := epochACalls.Load(); got != 0 {
+		t.Fatalf("epoch-a attempts before local trigger = %d, want 0 (heartbeat must not trigger scan)", got)
+	}
+
+	// (b) Locally triggered scan for epoch-a hits 503 Retry-After: 60 and enters retry sleep.
+	reload <- os.Interrupt
+	select {
+	case d := <-sleepEntered:
+		if d != 60*time.Second {
+			t.Fatalf("retry sleep = %s, want 60s", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("epoch-a did not enter retry backoff sleep")
+	}
+
+	// Advancing the stored epoch to epoch-b aborts stale epoch-a retries immediately.
+	servedEpoch.Store("epoch-b")
+	select {
+	case <-sleepCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale epoch-a retry sleep was not canceled when epoch advanced to epoch-b")
+	}
+	select {
+	case <-hbEpochBReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat did not store epoch-b")
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	if got := epochACalls.Load(); got != 1 {
+		t.Fatalf("epoch-a attempts = %d, want 1 (superseded retries must abort early)", got)
+	}
+	if got := epochBCalls.Load(); got != 0 {
+		t.Fatalf("epoch-b attempts before local trigger = %d, want 0 (heartbeat must not trigger scan)", got)
+	}
+
+	// Next local trigger collects and uploads fresh epoch-b in full mode.
+	reload <- os.Interrupt
+	select {
+	case req := <-epochBDone:
+		if req.SnapshotMode != models.SnapshotModeFull {
+			t.Fatalf("epoch-b snapshot mode = %q, want full", req.SnapshotMode)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("locally triggered scan did not upload fresh epoch-b")
 	}
 }
 

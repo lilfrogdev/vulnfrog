@@ -1030,8 +1030,9 @@ func deterministicPhaseOffset(identity, lane string, interval time.Duration) tim
 }
 
 type evidenceEpochStore struct {
-	mu    sync.RWMutex
-	epoch string
+	mu      sync.RWMutex
+	epoch   string
+	changed chan struct{}
 }
 
 func (s *evidenceEpochStore) set(epoch string) bool {
@@ -1044,6 +1045,10 @@ func (s *evidenceEpochStore) set(epoch string) bool {
 		return false
 	}
 	s.epoch = epoch
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
 	return true
 }
 
@@ -1051,6 +1056,16 @@ func (s *evidenceEpochStore) get() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.epoch
+}
+
+// snapshotState returns the current epoch and a channel closed when a newer epoch is stored.
+func (s *evidenceEpochStore) snapshotState() (string, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed == nil {
+		s.changed = make(chan struct{})
+	}
+	return s.epoch, s.changed
 }
 
 type evidenceEpochContextKey struct{}
@@ -1094,7 +1109,6 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	}
 	agentStartedAt := time.Now()
 	epochs := &evidenceEpochStore{}
-	epochCh := make(chan struct{}, 1)
 	scheduleID := scheduleIdentityFn(cfg)
 	logsState := "disabled"
 	if cfg.LogsEnabled {
@@ -1129,11 +1143,8 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 			cooldown.record(agentNowFn(), err, retryJitterUnitFn())
 			if err != nil {
 				log.Printf("heartbeat: %v", err)
-			} else if epochs.set(resp.EvidenceEpoch) {
-				select {
-				case epochCh <- struct{}{}:
-				default:
-				}
+			} else {
+				epochs.set(resp.EvidenceEpoch)
 			}
 		}
 		sendHeartbeat()
@@ -1150,11 +1161,11 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 		var cooldown retryCooldown
 		var lastFullScan time.Time
 		var lastUploadAt time.Time
-		var lastPkgFingerprint, lastFastHash, lastUploadedEpoch, lastAttemptedEpoch string
+		var lastPkgFingerprint, lastFastHash, lastUploadedEpoch string
 		scan := func(forceFull bool) {
 			now := agentNowFn()
-			// Fence the epoch before collection: a fresh epoch forces an immediate full upload and is never suppressed by fast dedup.
-			capturedEpoch := epochs.get()
+			// Fence the epoch before collection: a fresh epoch forces full mode and is never suppressed by fast dedup.
+			capturedEpoch, epochChangedCh := epochs.snapshotState()
 			epochChanged := capturedEpoch != "" && capturedEpoch != lastUploadedEpoch
 			currHash := snapshotPackageDBFingerprint(cfg)
 			mode := models.SnapshotModeFast
@@ -1173,8 +1184,7 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 					return
 				}
 			}
-			lastAttemptedEpoch = capturedEpoch
-			resp, err := submitSnapshotWithRetry(ctx, cfg, client, facts)
+			resp, err := submitSnapshotWithRetryAbort(ctx, epochChangedCh, cfg, client, facts)
 			cooldown.record(agentNowFn(), err, retryJitterUnitFn())
 			if err != nil {
 				log.Printf("%s snapshot: %v", mode, err)
@@ -1230,10 +1240,6 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 				if !cooldown.active(agentNowFn()) {
 					scan(false)
 				}
-			case <-epochCh:
-				if shouldTriggerEpochScan(epochs.get(), lastUploadedEpoch, lastAttemptedEpoch, cooldown.active(agentNowFn())) {
-					scan(false)
-				}
 			case <-reload:
 				log.Printf("received SIGHUP: triggering on-demand full snapshot")
 				scan(true)
@@ -1281,6 +1287,22 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	return 0
 }
 
+func initialTickDelay(interval, phase time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	if phase <= 0 {
+		return interval
+	}
+	if phase >= interval {
+		phase %= interval
+		if phase == 0 {
+			return interval
+		}
+	}
+	return phase
+}
+
 func runTicks(ctx context.Context, interval time.Duration, fn func()) {
 	runTicksWithPhase(ctx, interval, 0, fn)
 }
@@ -1290,14 +1312,9 @@ func runTicksWithPhase(ctx context.Context, interval, phase time.Duration, fn fu
 		<-ctx.Done()
 		return
 	}
-	if phase < 0 {
-		phase = 0
-	}
-	if phase >= interval {
-		phase %= interval
-	}
-	if phase > 0 {
-		timer := time.NewTimer(interval + phase)
+	delay := initialTickDelay(interval, phase)
+	if delay < interval {
+		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
@@ -1540,6 +1557,10 @@ func fastSnapshotFingerprint(facts models.SnapshotFacts, tags map[string]string)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 func submitSnapshotWithRetry(ctx context.Context, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts) (SnapshotResponse, error) {
+	return submitSnapshotWithRetryAbort(ctx, nil, cfg, client, facts)
+}
+
+func submitSnapshotWithRetryAbort(ctx context.Context, abort <-chan struct{}, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts) (SnapshotResponse, error) {
 	req := SnapshotRequest{
 		CollectedAt:   time.Now().UTC(),
 		Facts:         facts,
@@ -1550,7 +1571,7 @@ func submitSnapshotWithRetry(ctx context.Context, cfg config.AgentConfig, client
 	if err := boundSnapshotRequest(&req); err != nil {
 		return SnapshotResponse{}, err
 	}
-	return submitWithRetry[SnapshotResponse](ctx, client, snapshotPath+"?async=1", req, snapshotSubmitTimeout)
+	return submitWithRetryAbort[SnapshotResponse](ctx, abort, client, snapshotPath+"?async=1", req, snapshotSubmitTimeout)
 }
 
 func cryptoJitterUnit() float64 {
@@ -1587,13 +1608,6 @@ func retryBackoffDelay(attempt int, err error, jitterUnit float64) time.Duration
 	return min(max(delay, minRetryBackoff), maxRetryDelay)
 }
 
-func shouldTriggerEpochScan(epoch, lastUploadedEpoch, lastAttemptedEpoch string, cooldownActive bool) bool {
-	if epoch == "" || epoch == lastUploadedEpoch {
-		return false
-	}
-	return !cooldownActive || epoch != lastAttemptedEpoch
-}
-
 type retryCooldown struct {
 	until time.Time
 }
@@ -1618,6 +1632,10 @@ func pairPollRetryDelay(attempt int, interval time.Duration, err error, jitterUn
 }
 
 func withRetry(ctx context.Context, fn func() error) error {
+	return withRetryUntil(ctx, nil, fn)
+}
+
+func withRetryUntil(ctx context.Context, abort <-chan struct{}, fn func() error) error {
 	const attempts = 3
 	var err error
 	for i := 0; i < attempts; i++ {
@@ -1627,11 +1645,49 @@ func withRetry(ctx context.Context, fn func() error) error {
 		if ctx.Err() != nil || i == attempts-1 || !isRetryable(err) {
 			return err
 		}
+		if abort != nil {
+			select {
+			case <-abort:
+				return err
+			default:
+			}
+		}
 		delay := retryBackoffDelay(i, err, retryJitterUnitFn())
-		if sleepErr := retrySleepFn(ctx, delay); sleepErr != nil {
+		if sleepErr := waitRetryDelay(ctx, abort, delay); sleepErr != nil {
 			return err
 		}
+		if abort != nil {
+			select {
+			case <-abort:
+				return err
+			default:
+			}
+		}
 	}
+	return err
+}
+
+func waitRetryDelay(ctx context.Context, abort <-chan struct{}, delay time.Duration) error {
+	if abort == nil {
+		return retrySleepFn(ctx, delay)
+	}
+	select {
+	case <-abort:
+		return context.Canceled
+	default:
+	}
+	sleepCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-abort:
+			cancel()
+		case <-done:
+		}
+	}()
+	err := retrySleepFn(sleepCtx, delay)
+	close(done)
+	cancel()
 	return err
 }
 

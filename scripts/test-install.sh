@@ -55,21 +55,34 @@ cat > "$SHIM_DIR/tar" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$MOCK_TAR_LOG"
 case "${MOCK_TAR_MODE:-}" in
+  busybox-no-gzip)
+    case "$*" in
+      *z*)
+        printf '%s\n' "tar: invalid option -- 'z'" >&2
+        exit 1
+        ;;
+      --no-same-owner*) exit 1 ;;
+    esac
+    ;;
   busybox-*)
-    case "${1:-}" in
-      --no-same-owner) exit 1 ;;
-      -tzf)
-        printf '%s\n' "vulnfrog-linux-amd64"
-        if [ "$MOCK_TAR_MODE" = "busybox-warning" ]; then
-          printf '%s\n' "tar: removing leading '../' from member names" >&2
-        fi
-        exit 0
+    case "$*" in
+      *vulnfrog-linux-amd64.tar.gz*)
+        case "${1:-}" in
+          --no-same-owner) exit 1 ;;
+          -tzf)
+            printf '%s\n' "vulnfrog-linux-amd64"
+            if [ "$MOCK_TAR_MODE" = "busybox-warning" ]; then
+              printf '%s\n' "tar: removing leading '../' from member names" >&2
+            fi
+            exit 0
+            ;;
+          -tvzf)
+            printf '%s\n' "-rwxr-xr-x 0/0 0 2026-01-01 00:00:00 vulnfrog-linux-amd64 -> /etc/passwd"
+            exit 0
+            ;;
+          *) exit 1 ;;
+        esac
         ;;
-      -tvzf)
-        printf '%s\n' "-rwxr-xr-x 0/0 0 2026-01-01 00:00:00 vulnfrog-linux-amd64 -> /etc/passwd"
-        exit 0
-        ;;
-      *) exit 1 ;;
     esac
     ;;
 esac
@@ -271,8 +284,25 @@ printf '%s  %s\n%s  %s\n' "$archive_sha" "$ARCHIVE" "$raw_sha" "$ASSET" > "$MOCK
 run_install
 assert_failure "tampered archive"
 case "$RUN_OUT" in *"SHA-256 mismatch"*) ;; *) fail "tampered archive: unexpected output: $RUN_OUT" ;; esac
-[ ! -s "$TAR_LOG" ] || fail "tampered archive: tar was invoked: $(cat "$TAR_LOG")"
+if grep -Fq -- "$ARCHIVE" "$TAR_LOG"; then
+  fail "tampered archive: tar was invoked on archive: $(cat "$TAR_LOG")"
+fi
 assert_not_installed "tampered archive"
+
+new_case busybox-no-gzip-fallback
+TAR_MODE="busybox-no-gzip"
+raw="$CASE_DIR/raw.bin"
+printf '#!/bin/sh\necho fallback-raw\n' > "$raw"
+package_tar "$MOCK_DIR/$ARCHIVE" "$ASSET" "$raw"
+cp "$raw" "$MOCK_DIR/$ASSET"
+raw_sha="$(sha256_of "$raw")"
+archive_sha="$(sha256_of "$MOCK_DIR/$ARCHIVE")"
+printf '%s  %s\n%s  %s\n' "$archive_sha" "$ARCHIVE" "$raw_sha" "$ASSET" > "$MOCK_DIR/SHA256SUMS"
+run_install
+assert_success "busybox tar without gzip falls back to raw binary"
+assert_installed "busybox tar without gzip falls back to raw binary" "$raw"
+assert_urls "busybox tar without gzip falls back to raw binary" "${BASE_URL}/SHA256SUMS
+${BASE_URL}/${ASSET}"
 
 for kind in symlink traversal two hardlink; do
   label="malicious-$kind"

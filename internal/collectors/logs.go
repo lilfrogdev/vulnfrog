@@ -256,14 +256,16 @@ func CollectLogs(ctx context.Context, opts LogCollectorOptions) (LogCollectResul
 				continue
 			}
 			budgetBefore := remainingBytes
-			events, next, readBytes, truncated := collectJournaldEvents(ctx, cursor.JournalCursor, remainingBytes, maxEvents-len(result.Events), nowFn)
+			eventBudgetBefore := maxEvents - len(result.Events)
+			events, next, readBytes, truncated := collectJournaldEvents(ctx, cursor.JournalCursor, remainingBytes, eventBudgetBefore, nowFn)
 			remainingBytes = max(0, remainingBytes-readBytes)
 			result.Events = append(result.Events, events...)
 			if next != "" && next != cursor.JournalCursor {
 				result.CursorChanged = true
 				result.Cursor.JournalCursor = next
 			}
-			if truncated && len(events) == 0 && next == cursor.JournalCursor && budgetBefore < maxBytes && nextResume == "" {
+			hitReducedBudget := (truncated && budgetBefore < maxBytes) || (len(events) >= eventBudgetBefore && eventBudgetBefore < maxEvents)
+			if hitReducedBudget && nextResume == "" {
 				nextResume = journaldResumeToken
 			}
 			continue
@@ -328,16 +330,10 @@ func openRegularLog(path string) (*os.File, os.FileInfo, error) {
 		return nil, nil, fs.ErrInvalid
 	}
 	base := filepath.Base(cleanPath)
-	if base == "" || base == "." || base == string(filepath.Separator) || strings.HasSuffix(path, string(filepath.Separator)) {
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) || strings.HasSuffix(path, string(filepath.Separator)) {
 		return nil, nil, fs.ErrInvalid
 	}
-	root, err := os.OpenRoot(filepath.Dir(cleanPath))
-	if err != nil {
-		return nil, nil, err
-	}
-	file, info, err := openRegularFileInRoot(root, base)
-	_ = root.Close()
-	return file, info, err
+	return openRegularFileNoFollow(cleanPath)
 }
 
 func isReadableRegularLog(path string) bool {
@@ -368,7 +364,6 @@ func readLogFile(ctx context.Context, path string, parse logLineParser, prior Fi
 	inode := fileInode(info)
 	size := info.Size()
 	offset := int64(0)
-	fromTail := false
 	switch {
 	case hasPrior && (prior.Inode != inode || size < prior.Offset):
 		offset = 0 // rotated or truncated
@@ -376,7 +371,6 @@ func readLogFile(ctx context.Context, path string, parse logLineParser, prior Fi
 		offset = prior.Offset
 	case size > fullBudget:
 		offset = size - fullBudget
-		fromTail = true
 	}
 	if offset >= size {
 		atStart, inPartial := offset == 0, false
@@ -397,24 +391,20 @@ func readLogFile(ctx context.Context, path string, parse logLineParser, prior Fi
 	skipPartialFirst := false
 	probeBytes := int64(0)
 	if offset > 0 {
-		if !fromTail && hasPrior && prior.Inode == inode && prior.Offset == offset && (prior.AtLineStart || prior.InPartialLine) {
-			atLineStart = prior.AtLineStart
-			inPartialLine = prior.InPartialLine
-			skipPartialFirst = prior.InPartialLine
-		} else {
-			var prev [1]byte
-			nPrev, err := file.ReadAt(prev[:], offset-1)
-			probeBytes = int64(nPrev)
-			if err == nil {
-				atLineStart = prev[0] == '\n'
-				inPartialLine = !atLineStart
-				skipPartialFirst = inPartialLine
-			}
+		// Always probe offset-1 so same-inode copytruncate regrowth cannot reuse stale boundary flags.
+		var prev [1]byte
+		nPrev, err := file.ReadAt(prev[:], offset-1)
+		probeBytes = int64(nPrev)
+		if err != nil {
+			return logFileResult{readable: true, bytesRead: probeBytes}
 		}
+		atLineStart = prev[0] == '\n'
+		inPartialLine = !atLineStart
+		skipPartialFirst = inPartialLine
 	}
 	streamBudget := byteBudget - probeBytes
-	if fromTail && byteBudget == fullBudget {
-		// Initial tail allows 1 lookbehind probe byte so MaxBytes covers full tail records.
+	if byteBudget == fullBudget {
+		// Full-budget reads allow 1 lookbehind probe byte so exact-budget and 1-byte reads never stall.
 		streamBudget = byteBudget
 	}
 	maxRead := min(size-offset, streamBudget)
