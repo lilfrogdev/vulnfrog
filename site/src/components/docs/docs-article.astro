@@ -17,6 +17,7 @@ if (useSectionTitle) source = source.replace("<h2 ", "<h1 ").replace("</h2>", "<
 const intro = source.indexOf(`<h2 id="${setupIntroId}">`);
 const introEnd = intro < 0 ? 0 : source.indexOf("<h2 ", intro + 1);
 const blocks = source.slice(introEnd).split(/(<pre\b[^>]*>[\s\S]*?<\/pre>|<table\b[^>]*>[\s\S]*?<\/table>)/g);
+const hasOwnTitle = /^<h1\b/.test(source.trimStart());
 
 function formatProse(html: string) {
   return html
@@ -29,7 +30,7 @@ function formatProse(html: string) {
 ---
 
 <article class="docs-prose">
-  {nested && !useSectionTitle && <h1>{page.title}</h1>}
+  {nested && !useSectionTitle && !hasOwnTitle && <h1>{page.title}</h1>}
   {intro >= 0 && (
     <>
       <Fragment set:html={formatProse(source.slice(0, intro))} />

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import type { Loader, LoaderContext } from "astro/loaders";
-import { DOCS_META, OMITTED_DOC_SECTIONS, type SearchHeading } from "./docs.ts";
+import { DOCS_META, OMITTED_DOC_SECTIONS, setupHeadings, setupIntroId, type SearchHeading } from "./docs.ts";
 import { rewriteDocsHref } from "./docs-links.ts";
 import { REPO_URL } from "./site.ts";
 
@@ -59,34 +59,62 @@ type Page = ReturnType<typeof splitDoc>[number];
 
 export function linkDocPages(pages: Page[]) {
   const repoDocs = `${REPO_URL}/blob/main/docs/`;
-  const routes = new Map<string, string>();
+  const idToFile = new Map(DOCS_META.map((doc) => [doc.slug, doc.file]));
+  const registeredSlugs = new Set(DOCS_META.map((doc) => doc.slug));
+  const pageRoutes = new Map<string, string>();
+  const fileRoutes = new Map<string, string>();
+  const splitGuideRoutes = new Map<string, string>();
   for (const { id, headings } of pages) {
+    const file = idToFile.get(id);
+    if (!file) continue;
     const [guide] = id.split("/");
     for (const { slug } of headings) {
-      routes.set(`${guide}#${slug}`, id);
-      routes.set(`${id}#${slug}`, id);
+      const headingSlugs = slug === setupIntroId ? setupHeadings.map((heading) => heading.slug) : [slug];
+      for (const headingSlug of headingSlugs) {
+        pageRoutes.set(`${id}#${headingSlug}`, id);
+        fileRoutes.set(`${file}#${headingSlug}`, id);
+        if (!file.includes("/")) splitGuideRoutes.set(`${guide}#${headingSlug}`, id);
+      }
     }
   }
-  return pages.map(({ id, html, headings }) => ({
-    id,
-    headings,
-    html: html.replace(/(<a\b[^>]*?\shref=")([^"]+)"/g, (_, start: string, href: string) => {
-      const url = rewriteDocsHref(href.startsWith(repoDocs) ? href.slice(repoDocs.length) : href);
-      const target = /^(?:\/docs\/([^?#]+))?(\?[^#]*)?#(.+)$/.exec(url);
-      if (!target) return `${start}${url}"`;
-      const [, guide = id.split("/")[0], query = "", anchor] = target;
-      const route = routes.get(`${guide}#${decodeURIComponent(anchor)}`);
-      if (!route) {
-        const meta = DOCS_META.find((d) => d.slug === guide || d.slug.startsWith(`${guide}/`));
-        const omitted = meta ? OMITTED_DOC_SECTIONS[meta.file] ?? [] : [];
-        if (meta && omitted.includes(decodeURIComponent(anchor))) {
-          return `${start}${REPO_URL}/blob/main/docs/${meta.file}#${anchor}"`;
+  return pages.map(({ id, html, headings }) => {
+    const fromFile = idToFile.get(id);
+    return {
+      id,
+      headings,
+      html: html.replace(/(<a\b[^>]*?\shref=")([^"]+)"/g, (_, start: string, href: string) => {
+        const fromRepoDocs = href.startsWith(repoDocs);
+        const raw = fromRepoDocs ? href.slice(repoDocs.length) : href;
+        let url: string;
+        if (fromRepoDocs) {
+          const rewritten = rewriteDocsHref(raw);
+          const candidate = /^\/docs\/([^?#]+)/.exec(rewritten)?.[1];
+          url = candidate && registeredSlugs.has(candidate) ? rewritten : href;
+        } else {
+          url = rewriteDocsHref(raw, fromFile ? { fromFile } : undefined);
         }
-        throw new Error(`Unknown docs anchor from ${id}: ${href}`);
-      }
-      return `${start}/docs/${route}${query}#${anchor}"`;
-    }),
-  }));
+        const target = /^(?:\/docs\/([^?#]+))?(\?[^#]*)?#(.+)$/.exec(url);
+        if (!target) return `${start}${url}"`;
+        const [, targetDoc, query = "", anchor] = target;
+        const decodedAnchor = decodeURIComponent(anchor);
+        const route = targetDoc
+          ? pageRoutes.get(`${targetDoc}#${decodedAnchor}`) ??
+            splitGuideRoutes.get(`${targetDoc}#${decodedAnchor}`)
+          : pageRoutes.get(`${id}#${decodedAnchor}`) ??
+            (fromFile ? fileRoutes.get(`${fromFile}#${decodedAnchor}`) : undefined);
+        if (!route) {
+          const guide = targetDoc ?? id.split("/")[0];
+          const meta = DOCS_META.find((d) => d.slug === guide || d.slug.startsWith(`${guide}/`));
+          const omitted = meta ? OMITTED_DOC_SECTIONS[meta.file] ?? [] : [];
+          if (meta && omitted.includes(decodedAnchor)) {
+            return `${start}${REPO_URL}/blob/main/docs/${meta.file}${query}#${anchor}"`;
+          }
+          throw new Error(`Unknown docs anchor from ${id}: ${href}`);
+        }
+        return `${start}/docs/${route}${query}#${anchor}"`;
+      }),
+    };
+  });
 }
 
 export const docsLoader: Loader = {

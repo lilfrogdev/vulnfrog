@@ -1,12 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createSatteriMarkdownProcessor } from "@astrojs/markdown-satteri";
 
-import { docFilenameToSlug, rewriteDocsHref } from "./docs-links.ts";
+import {
+  createDocsLinkRewriterPlugin,
+  docFilenameToSlug,
+  extractDocsFromFile,
+  rewriteDocsHref,
+} from "./docs-links.ts";
 
 test("docFilenameToSlug normalizes uppercase markdown filenames to lowercase hyphen slugs", () => {
   assert.equal(docFilenameToSlug("QUICKSTART.md"), "quickstart");
   assert.equal(docFilenameToSlug("DETECTION_AND_COMPLIANCE.md"), "detection-and-compliance");
   assert.equal(docFilenameToSlug("./SECURITY_AUDIT.md"), "security-audit");
+  assert.equal(docFilenameToSlug("distribution/helm.md"), "distribution/helm");
+  assert.equal(docFilenameToSlug("./evidence/cbom.md"), "evidence/cbom");
 });
 
 test("rewriteDocsHref rewrites sibling markdown links with and without anchors", () => {
@@ -44,27 +52,58 @@ test("rewriteDocsHref maps parent repo paths to GitHub blob URLs", () => {
   );
 });
 
-test("rewriteDocsHref maps subdirectory doc links to GitHub blob URLs", () => {
-  assert.equal(
-    rewriteDocsHref("distribution/helm.md"),
-    "https://github.com/lilfrogdev/vulnfrog/blob/main/docs/distribution/helm.md",
-  );
-  assert.equal(
-    rewriteDocsHref("./evidence/cbom.md#pqc"),
-    "https://github.com/lilfrogdev/vulnfrog/blob/main/docs/evidence/cbom.md#pqc",
-  );
+test("rewriteDocsHref rewrites registered subdirectory docs to docs routes", () => {
+  assert.equal(rewriteDocsHref("distribution/helm.md"), "/docs/distribution/helm");
+  assert.equal(rewriteDocsHref("./evidence/cbom.md#pqc"), "/docs/evidence/cbom#pqc");
   assert.equal(
     rewriteDocsHref("remediation/cases-and-verified-remediation.md#fresh-verification-and-signed-proofs"),
-    "https://github.com/lilfrogdev/vulnfrog/blob/main/docs/remediation/cases-and-verified-remediation.md#fresh-verification-and-signed-proofs",
+    "/docs/remediation/cases-and-verified-remediation#fresh-verification-and-signed-proofs",
   );
   assert.equal(
     rewriteDocsHref("../docs/evidence/egress-and-benchmarks.md?ref=main#benchmarks"),
-    "https://github.com/lilfrogdev/vulnfrog/blob/main/docs/evidence/egress-and-benchmarks.md?ref=main#benchmarks",
+    "/docs/evidence/egress-and-benchmarks?ref=main#benchmarks",
   );
+});
+
+test("rewriteDocsHref maps unregistered subdirectory docs to GitHub blob URLs", () => {
   assert.equal(
     rewriteDocsHref("distribution/README.md?ref=v0.18.0"),
     "https://github.com/lilfrogdev/vulnfrog/blob/main/docs/distribution/README.md?ref=v0.18.0",
   );
+  assert.equal(
+    rewriteDocsHref("evidence/README.md"),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/docs/evidence/README.md",
+  );
+  assert.equal(
+    rewriteDocsHref("other/unregistered.md"),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/docs/other/unregistered.md",
+  );
+});
+
+test("rewriteDocsHref resolves relative links from subdirectory docs", () => {
+  const fromHelm = { fromFile: "distribution/helm.md" };
+  assert.equal(rewriteDocsHref("vps-web.md", fromHelm), "/docs/distribution/vps-web");
+  assert.equal(
+    rewriteDocsHref("./mcp-clients.md#clients", fromHelm),
+    "/docs/distribution/mcp-clients#clients",
+  );
+  assert.equal(
+    rewriteDocsHref("README.md", fromHelm),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/docs/distribution/README.md",
+  );
+  assert.equal(rewriteDocsHref("../SETUP.md#install", fromHelm), "/docs/setup#install");
+  assert.equal(rewriteDocsHref("../evidence/cbom.md#pqc", fromHelm), "/docs/evidence/cbom#pqc");
+  assert.equal(
+    rewriteDocsHref("../../README.md", fromHelm),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/README.md",
+  );
+  assert.equal(
+    rewriteDocsHref("nested/guide.md?ref=v1#start", fromHelm),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/docs/distribution/nested/guide.md?ref=v1#start",
+  );
+  assert.equal(rewriteDocsHref("../evidence/%2e%2e/file.md", fromHelm), "../evidence/%2e%2e/file.md");
+  assert.equal(rewriteDocsHref("..\\SETUP.md", fromHelm), "..\\SETUP.md");
+  assert.equal(rewriteDocsHref("values.yaml", fromHelm), "values.yaml");
 });
 
 test("rewriteDocsHref leaves invalid, backslash, dot-segment, and non-markdown subdir paths untouched", () => {
@@ -102,4 +141,31 @@ test("rewriteDocsHref leaves external URLs, root paths, and local anchors untouc
   assert.equal(rewriteDocsHref("/docs/quickstart"), "/docs/quickstart");
   assert.equal(rewriteDocsHref("/docs/distribution/helm.md"), "/docs/distribution/helm.md");
   assert.equal(rewriteDocsHref("#local-heading"), "#local-heading");
+});
+
+test("extractDocsFromFile resolves paths relative to docs and handles repeated docs segments", () => {
+  const repoDocs = new URL("../../../docs/", import.meta.url);
+  assert.equal(extractDocsFromFile(new URL("distribution/helm.md", repoDocs)), "distribution/helm.md");
+  assert.equal(extractDocsFromFile(new URL("SETUP.md", repoDocs)), "SETUP.md");
+  assert.equal(
+    extractDocsFromFile(new URL("file:///work/docs/repo/docs/distribution/helm.md")),
+    "distribution/helm.md",
+  );
+  assert.equal(extractDocsFromFile(new URL("file:///work/outside/helm.md")), undefined);
+  assert.equal(extractDocsFromFile(repoDocs), undefined);
+});
+
+test("docs link plugin extracts fromFile from real and nested-checkout file URLs", async () => {
+  const processor = await createSatteriMarkdownProcessor({
+    syntaxHighlight: false,
+    hastPlugins: [createDocsLinkRewriterPlugin()],
+  });
+  const repoDocs = new URL("../../../docs/", import.meta.url);
+  for (const fileURL of [
+    new URL("distribution/helm.md", repoDocs),
+    new URL("file:///work/docs/repo/docs/distribution/helm.md"),
+  ]) {
+    const { code } = await processor.render("[VPS](vps-web.md)\n", { fileURL });
+    assert.match(code, /href="\/docs\/distribution\/vps-web"/);
+  }
 });
