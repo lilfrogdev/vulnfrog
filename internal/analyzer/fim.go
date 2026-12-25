@@ -8,6 +8,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 )
 
 const (
@@ -417,12 +418,21 @@ func applyFIMSuppressions(findings []models.Finding, hostID string, suppressions
 	}
 }
 
+func SSHBruteforceQuietWindowForPolicy(policy *models.Policy) time.Duration {
+	return time.Duration(notification.EffectiveSSHQuietHours(policy)) * time.Hour
+}
+
 // DetectLogAnomalies flags source IPs with a burst of failed SSH authentications.
 func DetectLogAnomalies(workspaceID string, host models.Host, events []models.SecurityLogEvent, now time.Time) []models.Finding {
+	return DetectLogAnomaliesWithPolicy(workspaceID, host, events, nil, now)
+}
+
+func DetectLogAnomaliesWithPolicy(workspaceID string, host models.Host, events []models.SecurityLogEvent, policy *models.Policy, now time.Time) []models.Finding {
 	now = now.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	threshold := notification.EffectiveSSHFailedThreshold(policy)
 
 	counts := make(map[string]int)
 	actors := make(map[string]map[string]struct{})
@@ -445,7 +455,7 @@ func DetectLogAnomalies(workspaceID string, host models.Host, events []models.Se
 
 	ips := make([]string, 0, len(counts))
 	for srcIP, count := range counts {
-		if count >= SSHBruteforceThreshold {
+		if count >= threshold {
 			ips = append(ips, srcIP)
 		}
 	}

@@ -31,7 +31,11 @@ func (s *FindingService) ListFindings(ctx context.Context, workspaceID string, p
 	if limit > 0 && len(visible) > limit {
 		visible = visible[:limit]
 	}
-	analyzer.EnrichFindingsCompliance(visible, s.opts.Now(), s.opts.IsKEV)
+	policy, err := loadWorkspacePolicy(ctx, s.opts.Store, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	analyzer.EnrichFindingsComplianceWithPolicy(visible, policy, s.opts.Now(), s.opts.IsKEV)
 	return visible, nil
 }
 
@@ -48,6 +52,10 @@ func (s *FindingService) GetFinding(ctx context.Context, workspaceID, findingID 
 	if len(visible) == 0 {
 		return nil, auth.ErrForbidden
 	}
-	analyzer.EnrichFindingsCompliance(visible, s.opts.Now(), s.opts.IsKEV)
+	policy, err := loadWorkspacePolicy(ctx, s.opts.Store, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	analyzer.EnrichFindingsComplianceWithPolicy(visible, policy, s.opts.Now(), s.opts.IsKEV)
 	return &visible[0], nil
 }

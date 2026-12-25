@@ -17,14 +17,18 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
-	maxLogBatchEvents  = 500
-	maxLogBodyBytes    = 1 << 20
-	maxLogMessageBytes = 4096
-	maxFIMRecent       = 50
+	maxLogBatchEvents     = 500
+	maxLogBodyBytes       = 1 << 20
+	maxLogMessageBytes    = 4096
+	maxFIMRecent          = 50
+	sshBurstWindow        = 15 * time.Minute
+	sshBurstQueryLimit    = 2000
+	sshBurstQueryMaxPages = 6
 )
 
 func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -92,6 +96,11 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 		writeJSON(w, http.StatusOK, map[string]any{"accepted": 0, "findings_created": 0})
 		return
 	}
+	policy, err := s.loadWorkspacePolicy(ctx, p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		return
+	}
 
 	for i := range req.Events {
 		event := &req.Events[i]
@@ -127,7 +136,30 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 		return
 	}
 
-	anomalies := analyzer.DetectLogAnomalies(p.WorkspaceID, *host, req.Events, now)
+	threshold := notification.EffectiveSSHFailedThreshold(policy)
+	cutoff := now.Add(-sshBurstWindow)
+	seen := map[string]bool{}
+	counts := map[string]int{}
+	windowEvents := filterSSHBurstEvents(req.Events, cutoff, nil, seen)
+	for _, event := range windowEvents {
+		counts[strings.TrimSpace(event.SrcIP)]++
+	}
+	if threshold > 1 && s.logStore != nil {
+		for ip := range counts {
+			if counts[ip] < threshold {
+				if recent, err := s.querySSHBurstWindow(ctx, p.WorkspaceID, host.ID, cutoff); err == nil {
+					windowEvents = append(windowEvents, filterSSHBurstEvents(recent, cutoff, counts, seen)...)
+				} else {
+					log.Printf("api: query ssh burst window: %v", err)
+				}
+				break
+			}
+		}
+	}
+	var anomalies []models.Finding
+	if len(counts) > 0 {
+		anomalies = analyzer.DetectLogAnomaliesWithPolicy(p.WorkspaceID, *host, windowEvents, policy, now)
+	}
 	anomalies = s.correlateAuthBurst(ctx, p.WorkspaceID, *host, anomalies, now)
 	var persisted []models.Finding
 	if len(anomalies) > 0 {
@@ -146,10 +178,43 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, nil, r, false)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"accepted":         len(req.Events),
-		"findings_created": len(anomalies),
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"accepted": len(req.Events), "findings_created": len(anomalies)})
+}
+
+func filterSSHBurstEvents(events []models.SecurityLogEvent, cutoff time.Time, allowed map[string]int, seen map[string]bool) []models.SecurityLogEvent {
+	var out []models.SecurityLogEvent
+	for _, event := range events {
+		ip := strings.TrimSpace(event.SrcIP)
+		if ip == "" || !strings.EqualFold(strings.TrimSpace(event.Category), "ssh_failed") || event.Timestamp.Before(cutoff) {
+			continue
+		}
+		if _, ok := allowed[ip]; allowed != nil && !ok {
+			continue
+		}
+		if seen[event.ID] {
+			continue
+		}
+		seen[event.ID] = true
+		out = append(out, event)
+	}
+	return out
+}
+
+func (s *Server) querySSHBurstWindow(ctx context.Context, workspaceID, hostID string, since time.Time) ([]models.SecurityLogEvent, error) {
+	var events []models.SecurityLogEvent
+	cursor := ""
+	for range sshBurstQueryMaxPages {
+		res, err := s.logStore.Query(ctx, workspaceID, models.LogQuery{HostID: hostID, Category: "ssh_failed", Since: since, Limit: sshBurstQueryLimit, Cursor: cursor})
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, res.Events...)
+		if res.NextCursor == "" || res.NextCursor == cursor {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	return events, nil
 }
 
 func (s *Server) correlateAuthBurst(ctx context.Context, workspaceID string, host models.Host, anomalies []models.Finding, now time.Time) []models.Finding {
@@ -194,11 +259,7 @@ func evidenceInt(value any) int {
 
 func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	if s.logStore == nil {
-		writeJSON(w, http.StatusOK, models.LogQueryResult{
-			Events: []models.SecurityLogEvent{},
-			Total:  0,
-			Stats:  models.LogStoreStats{Driver: "none"},
-		})
+		writeJSON(w, http.StatusOK, models.LogQueryResult{Events: []models.SecurityLogEvent{}, Total: 0, Stats: models.LogStoreStats{Driver: "none"}})
 		return
 	}
 
@@ -267,11 +328,7 @@ func (s *Server) handleFIMStatus(w http.ResponseWriter, r *http.Request, p *auth
 		writeError(w, http.StatusInternalServerError, "unable to list hosts")
 		return
 	}
-	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{
-		HostID:   hostFilter,
-		Category: models.CategoryFIM,
-		Status:   models.FindingStatusOpen,
-	})
+	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: hostFilter, Category: models.CategoryFIM, Status: models.FindingStatusOpen})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to list findings")
 		return
@@ -292,11 +349,7 @@ func (s *Server) handleFIMStatus(w http.ResponseWriter, r *http.Request, p *auth
 		openByPath[key] = append(openByPath[key], finding)
 	}
 	driftByPath := make(map[string][]models.DriftEvent, len(driftEvents))
-	resp := models.FIMStatusResponse{
-		Hosts:         []models.FIMHostSummary{},
-		Entries:       []models.FIMFileStatus{},
-		RecentChanges: []models.DriftEvent{},
-	}
+	resp := models.FIMStatusResponse{Hosts: []models.FIMHostSummary{}, Entries: []models.FIMFileStatus{}, RecentChanges: []models.DriftEvent{}}
 	for _, event := range driftEvents {
 		if !strings.HasPrefix(event.Kind, "fim_") {
 			continue
@@ -324,27 +377,14 @@ func (s *Server) handleFIMStatus(w http.ResponseWriter, r *http.Request, p *auth
 			continue
 		}
 
-		summary := models.FIMHostSummary{
-			HostID:     host.ID,
-			Hostname:   host.Hostname,
-			HostStatus: host.Status,
-		}
+		summary := models.FIMHostSummary{HostID: host.ID, Hostname: host.Hostname, HostStatus: host.Status}
 		for _, entry := range snap.Facts.FIM {
 			key := host.ID + "\x00" + entry.Path
 			status, lastChange := fimEntryStatus(entry, snap.ID, openByPath[key], driftByPath[key])
 			file := models.FIMFileStatus{
-				HostID:        host.ID,
-				Hostname:      host.Hostname,
-				Path:          entry.Path,
-				SHA256:        entry.SHA256,
-				Size:          entry.Size,
-				Mode:          entry.Mode,
-				UID:           entry.UID,
-				GID:           entry.GID,
-				Exists:        entry.Exists,
-				MissingReason: entry.MissingReason,
-				Status:        status,
-				LastChange:    lastChange,
+				HostID: host.ID, Hostname: host.Hostname, Path: entry.Path, SHA256: entry.SHA256,
+				Size: entry.Size, Mode: entry.Mode, UID: entry.UID, GID: entry.GID,
+				Exists: entry.Exists, MissingReason: entry.MissingReason, Status: status, LastChange: lastChange,
 			}
 			if !entry.ModTime.IsZero() {
 				modTime := entry.ModTime
@@ -386,10 +426,7 @@ func (s *Server) handleFIMStatus(w http.ResponseWriter, r *http.Request, p *auth
 		return left.Path < right.Path
 	})
 
-	resp.Summary = models.FIMSummary{
-		TotalHosts:    len(resp.Hosts),
-		RecentChanges: len(resp.RecentChanges),
-	}
+	resp.Summary = models.FIMSummary{TotalHosts: len(resp.Hosts), RecentChanges: len(resp.RecentChanges)}
 	for _, host := range resp.Hosts {
 		resp.Summary.MonitoredFiles += host.MonitoredFiles
 		resp.Summary.VerifiedFiles += host.VerifiedFiles
@@ -448,10 +485,8 @@ func fimStatusPriority(status string) int {
 }
 
 func fimFindingPath(finding models.Finding) string {
-	if finding.Evidence != nil {
-		if path, ok := finding.Evidence["path"].(string); ok && path != "" {
-			return path
-		}
+	if path, ok := finding.Evidence["path"].(string); ok && path != "" {
+		return path
 	}
 	return finding.Service
 }

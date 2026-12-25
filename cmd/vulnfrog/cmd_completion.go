@@ -42,6 +42,7 @@ var completionCommands = []completionItem{
 	{"crypto", "Show post-quantum and TLS/SSH crypto posture or export CBOM"},
 	{"audit", "Query or verify the audit log"},
 	{"policy", "Show or update workspace policy"},
+	{"config", "Export, validate, or apply declarative config"},
 	{"logs", "Query security logs"},
 	{"fim", "Show file integrity status"},
 	{"runtime", "Show runtime sensor summary or events"},
@@ -112,6 +113,11 @@ var completionSubcommands = map[string][]completionItem{
 		{"get", "Show the workspace policy"},
 		{"set", "Update the workspace policy"},
 	},
+	"config": {
+		{"export", "Export declarative config"},
+		{"validate", "Validate a declarative config file"},
+		{"apply", "Apply a declarative config file"},
+	},
 	"workspace": {
 		{"list", "List workspaces"},
 		{"create", "Create a workspace"},
@@ -180,9 +186,12 @@ var completionSubcommands = map[string][]completionItem{
 var completionGlobalFlags = []string{"--url", "--key", "--workspace", "--json", "--help"}
 
 var completionCommandFlags = map[string][]string{
-	"alert":  {"--name", "--type", "--min-severity", "--enabled", "--webhook-url", "--routing-key", "--endpoint", "--bot-token", "--chat-id", "--api-base", "--smtp-host", "--smtp-port", "--from", "--to", "--username", "--password", "--secret", "--auth-header", "--host-tag", "--category", "--clear-host-tags", "--clear-categories", "--cooldown", "--inherit-cooldown", "--require-starttls", "--timeout", "--payload-mode", "--id", "--limit"},
-	"wakeup": {"--name", "--type", "--target-url", "--webhook-url", "--min-severity", "--events", "--cooldown", "--max-per-hour", "--include-mcp-token", "--enabled", "--token", "--secret", "--auth-header", "--agent-id", "--wake-mode", "--endpoint-mode", "--deliver", "--prompt-template", "--prompt-file", "--host-tag", "--category", "--clear-host-tags", "--clear-categories", "--repeat-mode", "--timeout", "--payload-mode", "--id", "--limit"},
-	"policy": {"--default-triage-prompt", "--prompt-file", "--canary-paths", "--canary-path", "--runtime-allowlist", "--min-alert-severity", "--alert-severity", "--alert-cooldown", "--cert-warn-days", "--cert-high-days", "--heartbeat-offline", "--enable-osv", "--fedramp-mode", "--compliance-baseline", "--fapolicyd-policy", "--enforce-min-alert-severity", "--storm-window", "--storm-threshold", "--storm-pause", "--notification-max-attempts", "--notification-retry-seconds", "--verification-freshness-minutes"},
+	"alert":      {"--name", "--type", "--min-severity", "--enabled", "--webhook-url", "--routing-key", "--endpoint", "--bot-token", "--chat-id", "--api-base", "--smtp-host", "--smtp-port", "--from", "--to", "--username", "--password", "--secret", "--auth-header", "--host-tag", "--category", "--clear-host-tags", "--clear-categories", "--cooldown", "--inherit-cooldown", "--require-starttls", "--timeout", "--payload-mode", "--id", "--limit"},
+	"wakeup":     {"--name", "--type", "--target-url", "--webhook-url", "--min-severity", "--events", "--cooldown", "--max-per-hour", "--include-mcp-token", "--enabled", "--token", "--secret", "--auth-header", "--agent-id", "--wake-mode", "--endpoint-mode", "--deliver", "--prompt-template", "--prompt-file", "--host-tag", "--category", "--clear-host-tags", "--clear-categories", "--repeat-mode", "--timeout", "--payload-mode", "--id", "--limit"},
+	"policy":     {"--default-triage-prompt", "--prompt-file", "--canary-paths", "--canary-path", "--runtime-allowlist", "--min-alert-severity", "--alert-severity", "--alert-cooldown", "--cert-warn-days", "--cert-high-days", "--heartbeat-offline", "--enable-osv", "--fedramp-mode", "--compliance-baseline", "--fapolicyd-policy", "--enforce-min-alert-severity", "--storm-window", "--storm-threshold", "--storm-pause", "--notification-max-attempts", "--notification-retry-seconds", "--verification-freshness-minutes", "--scan-fail-on", "--scan-fail-on-kev", "--scan-fail-on-unknown", "--scan-exceptions-file", "--sla-kev-days", "--sla-critical-days", "--sla-high-days", "--sla-medium-days", "--sla-low-days", "--sla-due-soon-days", "--additional-sensitive-port", "--ssh-failed-threshold", "--ssh-quiet-hours", "--require-suppression-reason", "--max-suppression-hours"},
+	"compliance": {"--out", "--include-verified", "--columns"},
+	"scan":       {"--policy-file", "--offline", "--bundle", "--top", "--ssh-port", "--ssh-identity", "--sudo", "--timeout"},
+	"config":     {"--out", "--file", "--dry-run"},
 }
 
 func (a *cliApp) cmdCompletion(args []string, g globalFlags) int {

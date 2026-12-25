@@ -26,13 +26,11 @@ type Subject struct {
 	Digest string `json:"digest,omitempty"`
 	Ref    string `json:"ref,omitempty"`
 }
-
 type Policy struct {
 	FailOn        models.Severity `json:"fail_on,omitempty"`
 	FailOnKEV     bool            `json:"fail_on_kev"`
 	FailOnUnknown *bool           `json:"fail_on_unknown,omitempty"`
 }
-
 type EvaluateRequest struct {
 	Format        string          `json:"format"`
 	Subject       *Subject        `json:"subject,omitempty"`
@@ -40,7 +38,32 @@ type EvaluateRequest struct {
 	CorrelateLive bool            `json:"correlate_live,omitempty"`
 	Report        json.RawMessage `json:"report"`
 }
-
+type PolicyInput struct {
+	FailOn        *models.Severity `json:"fail_on,omitempty"`
+	FailOnKEV     *bool            `json:"fail_on_kev,omitempty"`
+	FailOnUnknown *bool            `json:"fail_on_unknown,omitempty"`
+}
+type EvaluateRequestInput struct {
+	Format        string          `json:"format"`
+	Subject       *Subject        `json:"subject,omitempty"`
+	Policy        *PolicyInput    `json:"policy,omitempty"`
+	CorrelateLive bool            `json:"correlate_live,omitempty"`
+	Report        json.RawMessage `json:"report"`
+}
+type EffectivePolicy struct {
+	FailOn        models.Severity `json:"fail_on"`
+	FailOnKEV     bool            `json:"fail_on_kev"`
+	FailOnUnknown bool            `json:"fail_on_unknown"`
+}
+type AppliedException struct {
+	ExceptionID string    `json:"exception_id"`
+	FindingID   string    `json:"finding_id"`
+	RuleID      string    `json:"rule_id"`
+	PackageName string    `json:"package_name"`
+	Ecosystem   string    `json:"ecosystem"`
+	Reason      string    `json:"reason"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
 type Summary struct {
 	Critical int `json:"critical"`
 	High     int `json:"high"`
@@ -48,12 +71,10 @@ type Summary struct {
 	Low      int `json:"low,omitempty"`
 	Unknown  int `json:"unknown"`
 }
-
 type AdvisorySourceInfo struct {
 	Kind   string `json:"kind"`
 	Digest string `json:"digest,omitempty"`
 }
-
 type LiveMatch struct {
 	HostID        string `json:"host_id"`
 	Hostname      string `json:"hostname"`
@@ -66,7 +87,6 @@ type LiveMatch struct {
 	Version       string `json:"version,omitempty"`
 	Architecture  string `json:"architecture,omitempty"`
 }
-
 type Violation struct {
 	ID           string          `json:"id"`
 	RuleID       string          `json:"rule_id"`
@@ -79,13 +99,11 @@ type Violation struct {
 	Reason       string          `json:"reason"`
 	LiveMatched  bool            `json:"live_matched,omitempty"`
 }
-
 type GraphOverlay struct {
 	Source string             `json:"source"`
 	Nodes  []models.GraphNode `json:"nodes,omitempty"`
 	Edges  []models.GraphEdge `json:"edges,omitempty"`
 }
-
 type EvaluateResponse struct {
 	SchemaVersion      int                 `json:"schema_version"`
 	Decision           string              `json:"decision"`
@@ -96,15 +114,15 @@ type EvaluateResponse struct {
 	Violations         []Violation         `json:"violations"`
 	AdvisorySource     *AdvisorySourceInfo `json:"advisory_source,omitempty"`
 	Overlay            *GraphOverlay       `json:"overlay,omitempty"`
+	EffectivePolicy    *EffectivePolicy    `json:"effective_policy,omitempty"`
+	ExceptionsApplied  []AppliedException  `json:"exceptions_applied,omitempty"`
 	Warnings           []string            `json:"warnings,omitempty"`
 	ReportDigest       string              `json:"report_digest,omitempty"`
 }
-
 type LiveHostInput struct {
 	Host     models.Host
 	Snapshot *models.Snapshot
 }
-
 type EvaluateOptions struct {
 	Live                 []LiveHostInput
 	OfflineBundle        *analyzer.OfflineBundle
@@ -114,8 +132,10 @@ type EvaluateOptions struct {
 	IsKEV                func(cveID string) bool
 	KEVUnavailableReason string
 	Timeout              time.Duration
+	WorkspaceScanGate    *models.ScanGatePolicy
+	PolicyInput          *PolicyInput
+	Now                  func() time.Time
 }
-
 type finding struct {
 	ID           string
 	RuleID       string

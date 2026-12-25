@@ -9,6 +9,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/collectors"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"io"
 	"net/http"
 	"os"
@@ -17,21 +22,17 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
-	"github.com/lilfrogdev/vulnfrog/internal/collectors"
-	"github.com/lilfrogdev/vulnfrog/internal/models"
-	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 const maxBundleBytes = 64 << 20
 
 type scanOptions struct {
-	Target, BundlePath, SSHIdentity string
-	Offline, UseSudo                bool
-	Top, SSHPort                    int
-	Timeout                         time.Duration
-	TLSMinVer                       uint16
+	Target, BundlePath, SSHIdentity, PolicyFile string
+	Policy                                      *models.Policy
+	Offline, UseSudo                            bool
+	Top, SSHPort                                int
+	Timeout                                     time.Duration
+	TLSMinVer                                   uint16
 }
 type scanDeps struct {
 	localOS      string
@@ -48,6 +49,7 @@ func (a *cliApp) cmdScanWithDeps(args []string, g globalFlags, deps scanDeps) in
 	p := a.newParser("scan", &g)
 	offline, bundlePath, top := p.fs.Bool("offline", false, "disable OSV network lookups"), p.fs.String("bundle", "", "path to offline advisory bundle (.json or .tar.gz)"), p.fs.Int("top", 3, "maximum risks to display in brief (0 shows all)")
 	sshPort, sshIdentity, useSudo, timeout := p.fs.Int("ssh-port", 22, "SSH port for remote target"), p.fs.String("ssh-identity", "", "SSH private key path for remote target"), p.fs.Bool("sudo", false, "use sudo -n on remote target for richer socket/firewall/sshd reads"), p.fs.Duration("timeout", 45*time.Second, "overall scan timeout")
+	policyFile := p.fs.String("policy-file", "", "scan policy YAML/JSON file")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
@@ -62,6 +64,14 @@ func (a *cliApp) cmdScanWithDeps(args []string, g globalFlags, deps scanDeps) in
 		return a.usagef("--top must be >= 0 and --timeout must be positive")
 	} else if len(pos) == 0 && sshFlagSet {
 		return a.usagef("--ssh-port, --ssh-identity, and --sudo require a remote user@host target")
+	}
+	var policy *models.Policy
+	if *policyFile != "" {
+		loaded, err := loadScanPolicy(*policyFile)
+		if err != nil {
+			return a.usagef("%v", err)
+		}
+		policy = &loaded
 	}
 	target := ""
 	if len(pos) == 1 {
@@ -81,10 +91,7 @@ func (a *cliApp) cmdScanWithDeps(args []string, g globalFlags, deps scanDeps) in
 		}
 	}
 	if len(pos) == 0 {
-		localOS := deps.localOS
-		if localOS == "" {
-			localOS = runtime.GOOS
-		}
+		localOS := briefFirstNonEmpty(deps.localOS, runtime.GOOS)
 		if localOS != "linux" {
 			fmt.Fprintf(a.stderr, "vulnfrog: local scan targets Linux servers (detected %s).\nScan a remote Linux host over SSH with zero install footprint:\n  vulnfrog scan user@your-server\n", localOS)
 			return 2
@@ -92,7 +99,7 @@ func (a *cliApp) cmdScanWithDeps(args []string, g globalFlags, deps scanDeps) in
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	brief, err := runScan(ctx, scanOptions{Target: target, Offline: *offline, BundlePath: *bundlePath, Top: *top, SSHPort: *sshPort, SSHIdentity: *sshIdentity, UseSudo: *useSudo, Timeout: *timeout, TLSMinVer: tlsMinVer}, deps)
+	brief, err := runScan(ctx, scanOptions{Target: target, Offline: *offline, BundlePath: *bundlePath, Top: *top, SSHPort: *sshPort, SSHIdentity: *sshIdentity, UseSudo: *useSudo, Timeout: *timeout, TLSMinVer: tlsMinVer, Policy: policy}, deps)
 	if err != nil {
 		return a.errf("scan: %v", err)
 	} else if g.JSON {
@@ -308,7 +315,18 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 		analyzeCtx, cancelAnalyze = context.WithTimeout(ctx, osvBudget)
 	}
 	defer cancelAnalyze()
-	analysis := analyzer.New(osvQuerier).Analyze(analyzeCtx, "scan", host, snap, nil, models.Policy{EnableOSV: enableOSV, CertWarnDays: 30, CertHighDays: 7, ComplianceBaseline: models.BaselineStandard}, nil)
+	policy := models.Policy{EnableOSV: enableOSV, CertWarnDays: 30, CertHighDays: 7, ComplianceBaseline: models.BaselineStandard}
+	if opts.Policy != nil {
+		policy = *opts.Policy
+	} else if opts.PolicyFile != "" {
+		loaded, err := loadScanPolicy(opts.PolicyFile)
+		if err != nil {
+			return SecurityBrief{}, fmt.Errorf("load policy file: %w", err)
+		}
+		policy = loaded
+	}
+	policy.EnableOSV = enableOSV
+	analysis := analyzer.New(osvQuerier).Analyze(analyzeCtx, "scan", host, snap, nil, policy, nil)
 	if analysis.OSVFailed {
 		if opts.Offline && bundle != nil {
 			advisories, notes = "bundle (incomplete)", append(notes, "advisories: offline bundle matching failed or timed out; showing posture checks")
@@ -352,4 +370,19 @@ func scanHasEvidence(f models.SnapshotFacts) bool {
 		}
 	}
 	return false
+}
+func loadScanPolicy(path string) (models.Policy, error) {
+	raw, err := readBoundedRegularFile(path, 64<<10)
+	if err != nil {
+		return models.Policy{}, err
+	}
+	var spec config.DeclarativePolicy
+	if err := decodeStrictYAML(raw, &spec); err != nil {
+		return models.Policy{}, fmt.Errorf("invalid policy file %q: %w", path, err)
+	}
+	policy := models.Policy{CertWarnDays: 30, CertHighDays: 7, ComplianceBaseline: models.BaselineStandard}
+	if err := config.ApplyDeclarativePolicy(&policy, &spec, time.Now().UTC()); err != nil {
+		return models.Policy{}, fmt.Errorf("invalid policy file %q: %w", path, err)
+	}
+	return policy, nil
 }

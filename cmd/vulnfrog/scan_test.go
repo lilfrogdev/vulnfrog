@@ -2949,3 +2949,159 @@ func TestScanGreptileRegressions(t *testing.T) {
 		}
 	})
 }
+
+func writeScanPolicyTestFile(t *testing.T, name, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatalf("write scan policy file: %v", err)
+	}
+	return p
+}
+
+func TestScanPolicyFileLoader(t *testing.T) {
+	t.Parallel()
+	yamlPath := writeScanPolicyTestFile(t, "policy.yaml", "cert_warn_days: 90\ncert_high_days: 60\ncompliance_baseline: fedramp_moderate\nadditional_sensitive_ports: [8888, 5432, 8888]\n")
+	policy, err := loadScanPolicy(yamlPath)
+	if err != nil {
+		t.Fatalf("load yaml policy: %v", err)
+	}
+	if policy.CertWarnDays != 90 || policy.CertHighDays != 60 || policy.ComplianceBaseline != models.BaselineFedRAMPModerate || !reflect.DeepEqual(policy.AdditionalSensitivePorts, []int{5432, 8888}) {
+		t.Fatalf("yaml policy = %+v", policy)
+	}
+	jsonPath := writeScanPolicyTestFile(t, "policy.json", `{"cert_warn_days": 45, "additional_sensitive_ports": [9000]}`)
+	policy, err = loadScanPolicy(jsonPath)
+	if err != nil {
+		t.Fatalf("load json policy: %v", err)
+	}
+	if policy.CertWarnDays != 45 || policy.CertHighDays != 7 || policy.ComplianceBaseline != models.BaselineStandard || !reflect.DeepEqual(policy.AdditionalSensitivePorts, []int{9000}) {
+		t.Fatalf("json policy defaults/overrides = %+v", policy)
+	}
+	defaultPath := writeScanPolicyTestFile(t, "empty.yaml", "{}\n")
+	policy, err = loadScanPolicy(defaultPath)
+	if err != nil {
+		t.Fatalf("load default policy: %v", err)
+	}
+	if policy.CertWarnDays != 30 || policy.CertHighDays != 7 || policy.ComplianceBaseline != models.BaselineStandard || len(policy.AdditionalSensitivePorts) != 0 {
+		t.Fatalf("default policy = %+v", policy)
+	}
+
+	dir := t.TempDir()
+	invalid := map[string]string{
+		"negative warn":      "cert_warn_days: -1\n",
+		"negative high":      "cert_high_days: -1\n",
+		"bad baseline":       "compliance_baseline: bogus\n",
+		"bad port":           "additional_sensitive_ports: [0]\n",
+		"oversize port":      "additional_sensitive_ports: [70000]\n",
+		"unknown field":      "cert_warn_days: 30\nunknown: true\n",
+		"malformed":          "cert_warn_days: [\n",
+		"duplicate document": "cert_warn_days: 30\n---\ncert_high_days: 7\n",
+	}
+	for name, body := range invalid {
+		path := writeScanPolicyTestFile(t, "bad.yaml", body)
+		if _, err := loadScanPolicy(path); err == nil {
+			t.Fatalf("invalid policy %q accepted", name)
+		}
+	}
+	big := writeScanPolicyTestFile(t, "big.yaml", strings.Repeat("a", (64<<10)+1))
+	if _, err := loadScanPolicy(big); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversize policy error = %v", err)
+	}
+	if _, err := loadScanPolicy(dir); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("directory policy error = %v", err)
+	}
+}
+
+func TestCmdScanPolicyFileAppliedToAnalyzer(t *testing.T) {
+	t.Parallel()
+	scanTestClearTLSEnv(t)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	policyPath := writeScanPolicyTestFile(t, "policy.yaml", "cert_warn_days: 90\ncert_high_days: 60\nadditional_sensitive_ports: [8888]\n")
+	facts := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "policy-host", OS: "linux", Distro: "ubuntu", DistroVersion: "24.04", Arch: "amd64"},
+		Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8888, Public: true}},
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: false, DefaultInbound: "allow"},
+		TLSCerts: []models.TLSCertInfo{{Source: "tls", Target: "https://policy-host:443", Subject: "policy-host", DaysRemaining: 80, NotAfter: now.Add(80 * 24 * time.Hour)}},
+		CollectorReports: map[string]models.CollectorReport{
+			"ssh":      {Status: models.CollectorStatusComplete, Authoritative: true},
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true},
+		},
+	}
+	deps := scanDeps{
+		localOS: "linux",
+		collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts {
+			return facts
+		},
+		osvFactory: func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier {
+			t.Error("offline scan without bundle must not construct OSV client")
+			return nil
+		},
+		now: func() time.Time { return now },
+	}
+	brief, err := runScan(context.Background(), scanOptions{Offline: true, Top: 50, Timeout: 20 * time.Second, TLSMinVer: tls.VersionTLS12, PolicyFile: policyPath}, deps)
+	if err != nil {
+		t.Fatalf("runScan with policy file: %v", err)
+	}
+	foundSensitive, foundCert := false, false
+	for _, risk := range brief.TopRisks {
+		if strings.Contains(strings.ToLower(risk.Title), "sensitive") && strings.Contains(risk.Title, "8888") {
+			foundSensitive = true
+		}
+		if strings.Contains(risk.Title, "TLS certificate expires soon") || risk.RuleID == analyzer.RuleTLSExpiringSoon {
+			foundCert = true
+		}
+	}
+	if !foundSensitive || !foundCert {
+		t.Fatalf("policy file not applied to analyzer: sensitive=%t cert=%t risks=%+v", foundSensitive, foundCert, brief.TopRisks)
+	}
+
+	var out, errBuf bytes.Buffer
+	app := newApp(&out, &errBuf)
+	app.configPath = filepath.Join(t.TempDir(), "config.yaml")
+	bad := writeScanPolicyTestFile(t, "bad.yaml", "cert_warn_days: -1\n")
+	if code := app.cmdScanWithDeps([]string{"--offline", "--policy-file", bad}, globalFlags{}, scanDeps{localOS: "linux"}); code != 2 {
+		t.Fatalf("invalid scan policy exit=%d stderr=%s", code, errBuf.String())
+	}
+	missing := filepath.Join(t.TempDir(), "missing.yaml")
+	code := app.cmdScanWithDeps([]string{"--offline", "--policy-file", missing}, globalFlags{}, scanDeps{localOS: "linux"})
+	if code != 2 || !strings.Contains(errBuf.String(), "no such file") {
+		t.Fatalf("missing scan policy exit=%d stderr=%s", code, errBuf.String())
+	}
+}
+
+func TestCmdScanReadsPolicyFileOnce(t *testing.T) {
+	t.Parallel()
+	scanTestClearTLSEnv(t)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	policyPath := writeScanPolicyTestFile(t, "policy.yaml", "cert_warn_days: 90\nadditional_sensitive_ports: [8888]\n")
+	facts := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "policy-host", OS: "linux", Arch: "amd64"},
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: true},
+		CollectorReports: map[string]models.CollectorReport{
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true},
+		},
+	}
+	deps := scanDeps{
+		localOS: "linux",
+		collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts {
+			if err := os.Remove(policyPath); err != nil {
+				t.Errorf("remove policy file during collect: %v", err)
+			}
+			return facts
+		},
+		osvFactory: func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier {
+			t.Error("offline scan without bundle must not construct OSV client")
+			return nil
+		},
+		now: func() time.Time { return now },
+	}
+	var out, errBuf bytes.Buffer
+	app := newApp(&out, &errBuf)
+	app.configPath = filepath.Join(t.TempDir(), "config.yaml")
+	if code := app.cmdScanWithDeps([]string{"--offline", "--policy-file", policyPath}, globalFlags{}, deps); code != 0 {
+		t.Fatalf("scan with policy file exit=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(policyPath); !os.IsNotExist(err) {
+		t.Fatalf("policy file was not removed during collect: %v", err)
+	}
+}

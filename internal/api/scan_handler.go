@@ -143,6 +143,20 @@ func encodeEvaluateResponse(resp *externalscan.EvaluateResponse, limit int) (*bo
 			return nil, err
 		}
 	}
+	if resp.EffectivePolicy != nil {
+		raw, err := json.Marshal(resp.EffectivePolicy)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeRaw("effective_policy", raw); err != nil {
+			return nil, err
+		}
+	}
+	if len(resp.ExceptionsApplied) > 0 {
+		if err := writeElems("exceptions_applied", len(resp.ExceptionsApplied), func(i int) ([]byte, error) { return json.Marshal(resp.ExceptionsApplied[i]) }); err != nil {
+			return nil, err
+		}
+	}
 	if len(resp.Warnings) > 0 {
 		if err := writeElems("warnings", len(resp.Warnings), func(i int) ([]byte, error) { return json.Marshal(resp.Warnings[i]) }); err != nil {
 			return nil, err
@@ -220,9 +234,14 @@ func (s *Server) handleEvaluateScan(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, externalscan.MapErrorStatus(err), err.Error())
 		return
 	}
-	var req externalscan.EvaluateRequest
+	var req externalscan.EvaluateRequestInput
 	if err := json.Unmarshal(raw, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	wsPolicy, err := s.loadWorkspacePolicy(ctx, workspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
 		return
 	}
 
@@ -288,7 +307,10 @@ func (s *Server) handleEvaluateScan(w http.ResponseWriter, r *http.Request, p *a
 		}
 	}
 
-	opts := externalscan.EvaluateOptions{Live: liveInputs}
+	opts := externalscan.EvaluateOptions{Live: liveInputs, Now: s.currentTime}
+	if wsPolicy != nil {
+		opts.WorkspaceScanGate = wsPolicy.ScanGate
+	}
 	var isKEV func(string) bool
 	switch {
 	case bundleExpired:
@@ -329,7 +351,7 @@ func (s *Server) handleEvaluateScan(w http.ResponseWriter, r *http.Request, p *a
 	}
 	opts.IsKEV = isKEV
 
-	resp, err := externalscan.Evaluate(ctx, req, opts)
+	resp, err := externalscan.EvaluateInput(ctx, req, opts)
 	if err != nil {
 		status := externalscan.MapErrorStatus(err)
 		writeError(w, status, err.Error())
@@ -345,18 +367,18 @@ func (s *Server) handleEvaluateScan(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 
-	failOn := req.Policy.FailOn
-	if failOn == "" {
-		failOn = models.SeverityHigh
-	}
+	failOn := models.SeverityHigh
+	failOnKEV := false
 	failOnUnknown := true
-	if req.Policy.FailOnUnknown != nil {
-		failOnUnknown = *req.Policy.FailOnUnknown
+	if resp.EffectivePolicy != nil {
+		failOn = resp.EffectivePolicy.FailOn
+		failOnKEV = resp.EffectivePolicy.FailOnKEV
+		failOnUnknown = resp.EffectivePolicy.FailOnUnknown
 	}
-	summaryMsg := fmt.Sprintf("decision=%s complete=%t critical=%d high=%d medium=%d low=%d unknown=%d violations=%d matches=%d fail_on=%s fail_on_kev=%t fail_on_unknown=%t correlate_live=%t report_digest=%s",
+	summaryMsg := fmt.Sprintf("decision=%s complete=%t critical=%d high=%d medium=%d low=%d unknown=%d violations=%d matches=%d fail_on=%s fail_on_kev=%t fail_on_unknown=%t exceptions_applied=%d correlate_live=%t report_digest=%s",
 		resp.Decision, resp.Complete, resp.Summary.Critical, resp.Summary.High, resp.Summary.Medium,
 		resp.Summary.Low, resp.Summary.Unknown, len(resp.Violations), len(resp.Matches),
-		failOn, req.Policy.FailOnKEV, failOnUnknown, req.CorrelateLive, resp.ReportDigest)
+		failOn, failOnKEV, failOnUnknown, len(resp.ExceptionsApplied), req.CorrelateLive, resp.ReportDigest)
 	s.recordAudit(ctx, workspaceID, p, "scans.evaluate", "external_scan", resp.ReportDigest, resp.Decision, summaryMsg)
 
 	if resp != nil {

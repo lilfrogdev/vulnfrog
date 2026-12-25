@@ -8,17 +8,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/lilfrogdev/vulnfrog/internal/models"
-	"github.com/lilfrogdev/vulnfrog/internal/netutil"
-	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 type APIError struct {
@@ -71,11 +75,9 @@ func (h HealthResponse) fipsEffectiveEnabled() bool {
 	}
 	return h.FIPSBuild
 }
-
 func (h HealthResponse) fipsEnforced() bool {
 	return h.FIPSEnforced != nil && *h.FIPSEnforced
 }
-
 func (h HealthResponse) fipsStatusLabel() string {
 	if !h.fipsEffectiveEnabled() {
 		if h.FIPSModuleVersion != "" {
@@ -103,25 +105,21 @@ type HostDetailResponse struct {
 	AttackSurface    []models.AttackSurfaceEntry `json:"attack_surface"`
 	Drift            []models.DriftEvent         `json:"drift"`
 }
-
 type InventoryPackagesResponse struct {
 	Type  string                    `json:"type"`
 	Items []models.InventoryPackage `json:"items"`
 	Total int                       `json:"total"`
 }
-
 type InventoryContainersResponse struct {
 	Type  string                      `json:"type"`
 	Items []models.InventoryContainer `json:"items"`
 	Total int                         `json:"total"`
 }
-
 type InventoryServicesResponse struct {
 	Type  string                    `json:"type"`
 	Items []models.InventoryService `json:"items"`
 	Total int                       `json:"total"`
 }
-
 type CreateEnrollmentTokenResponse struct {
 	Token          models.EnrollmentToken `json:"token"`
 	RawToken       string                 `json:"raw_token"`
@@ -129,7 +127,6 @@ type CreateEnrollmentTokenResponse struct {
 	PairCommand    string                 `json:"pair_command,omitempty"`
 	ServerURL      string                 `json:"server_url"`
 }
-
 type AuthMeResponse struct {
 	Principal struct {
 		Kind          string   `json:"kind"`
@@ -143,7 +140,6 @@ type AuthMeResponse struct {
 		AllWorkspaces bool     `json:"all_workspaces"`
 	} `json:"principal"`
 }
-
 type optionalInt struct {
 	Set   bool
 	Value *int
@@ -164,12 +160,10 @@ type AlertChannelUpsertRequest struct {
 	PayloadMode     *string                   `json:"payload_mode,omitempty"`
 	Config          map[string]string         `json:"config,omitempty"`
 }
-
 type TestResultResponse struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
 }
-
 type WakeupUpsertRequest struct {
 	ID              string                    `json:"id,omitempty"`
 	Name            string                    `json:"name"`
@@ -187,7 +181,6 @@ type WakeupUpsertRequest struct {
 	RepeatMode      string                    `json:"repeat_mode,omitempty"`
 	Config          map[string]string         `json:"config,omitempty"`
 }
-
 type WakeupUpdateRequest struct {
 	Name            *string                   `json:"name,omitempty"`
 	TargetType      *string                   `json:"target_type,omitempty"`
@@ -204,40 +197,15 @@ type WakeupUpdateRequest struct {
 	RepeatMode      *string                   `json:"repeat_mode,omitempty"`
 	Config          map[string]string         `json:"config,omitempty"`
 }
-
-type StormPolicyPatch struct {
-	WindowSeconds *int `json:"window_seconds,omitempty"`
-	Threshold     *int `json:"threshold,omitempty"`
-	PauseSeconds  *int `json:"pause_seconds,omitempty"`
-}
-
-type PolicyUpdateRequest struct {
-	MinAlertSeverity             *string           `json:"min_alert_severity,omitempty"`
-	DefaultAlertSeverity         *string           `json:"default_alert_severity,omitempty"`
-	AlertCooldownMinutes         *int              `json:"alert_cooldown_minutes,omitempty"`
-	CertWarnDays                 *int              `json:"cert_warn_days,omitempty"`
-	CertHighDays                 *int              `json:"cert_high_days,omitempty"`
-	HeartbeatOfflineMins         *int              `json:"heartbeat_offline_mins,omitempty"`
-	EnableOSV                    *bool             `json:"enable_osv,omitempty"`
-	FedRAMPMode                  *bool             `json:"fedramp_mode,omitempty"`
-	ComplianceBaseline           *string           `json:"compliance_baseline,omitempty"`
-	FapolicydPolicy              *string           `json:"fapolicyd_policy,omitempty"`
-	RuntimeAllowlist             *[]string         `json:"runtime_allowlist,omitempty"`
-	DefaultTriagePrompt          *string           `json:"default_triage_prompt,omitempty"`
-	CanaryPaths                  *[]string         `json:"canary_paths,omitempty"`
-	EnforceMinAlertSeverity      *bool             `json:"enforce_min_alert_severity,omitempty"`
-	Storm                        *StormPolicyPatch `json:"storm,omitempty"`
-	NotificationMaxAttempts      *int              `json:"notification_max_attempts,omitempty"`
-	NotificationRetrySeconds     *int              `json:"notification_retry_seconds,omitempty"`
-	VerificationFreshnessMinutes *int              `json:"verification_freshness_minutes,omitempty"`
-}
-
+type StormPolicyPatch = config.DeclarativeStormPolicy
+type ScanGatePolicyPatch = config.DeclarativeScanGatePolicy
+type SLAPolicyPatch = config.DeclarativeSLAPolicy
+type PolicyUpdateRequest = config.DeclarativePolicy
 type WakeupTestResponse struct {
 	OK    bool                `json:"ok"`
 	Event *models.WakeupEvent `json:"event,omitempty"`
 	Error string              `json:"error,omitempty"`
 }
-
 type DeviceAuthResponse struct {
 	DeviceCode              string `json:"device_code"`
 	UserCode                string `json:"user_code"`
@@ -246,7 +214,6 @@ type DeviceAuthResponse struct {
 	ExpiresIn               int    `json:"expires_in"`
 	Interval                int    `json:"interval"`
 }
-
 type OAuthTokenResponse struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
@@ -254,13 +221,11 @@ type OAuthTokenResponse struct {
 	ExpiresIn    int    `json:"expires_in"`
 	Scope        string `json:"scope"`
 }
-
 type MoveHostResponse struct {
 	HostID          string `json:"host_id"`
 	FromWorkspaceID string `json:"from_workspace_id,omitempty"`
 	ToWorkspaceID   string `json:"to_workspace_id"`
 }
-
 type HostTokenStatusResponse struct {
 	HostID             string `json:"host_id"`
 	WorkspaceID        string `json:"workspace_id"`
@@ -269,13 +234,11 @@ type HostTokenStatusResponse struct {
 	OverlapActive      bool   `json:"overlap_active"`
 	PreviousValidUntil string `json:"previous_valid_until,omitempty"`
 }
-
 type RotateHostTokenRequest struct {
 	ExpectedGeneration int64  `json:"expected_generation"`
 	GraceSeconds       *int64 `json:"grace_seconds,omitempty"`
 	Mode               string `json:"mode,omitempty"`
 }
-
 type RotateHostTokenResponse struct {
 	HostID             string `json:"host_id"`
 	WorkspaceID        string `json:"workspace_id"`
@@ -283,23 +246,19 @@ type RotateHostTokenResponse struct {
 	AgentToken         string `json:"agent_token"`
 	PreviousValidUntil string `json:"previous_valid_until,omitempty"`
 }
-
 type RevokeHostTokenRequest struct {
 	ExpectedGeneration int64  `json:"expected_generation"`
 	Target             string `json:"target"`
 }
-
 type RevokeHostTokenResponse struct {
 	OK         bool  `json:"ok"`
 	Generation int64 `json:"generation"`
 }
-
 type CreateInviteResponse struct {
 	Invite    models.WorkspaceInvite `json:"invite"`
 	RawToken  string                 `json:"raw_token"`
 	InviteURL string                 `json:"invite_url"`
 }
-
 type AcceptInviteResponse struct {
 	Workspace    models.Workspace `json:"workspace"`
 	Role         string           `json:"role"`
@@ -308,7 +267,6 @@ type AcceptInviteResponse struct {
 	Created      bool             `json:"created"`
 	LoginCommand string           `json:"login_command,omitempty"`
 }
-
 type hubClient struct {
 	baseURL        string
 	apiKey         string
@@ -324,7 +282,6 @@ type hubClient struct {
 	refreshMu      sync.Mutex
 }
 
-// maxResponseBytes caps response bodies to bound memory use on hostile servers.
 const maxResponseBytes = 64 << 20
 
 func validateServerURL(raw string) error {
@@ -338,7 +295,6 @@ func validateServerURL(raw string) error {
 	}
 	return nil
 }
-
 func validateTrustedHostTokenURL(raw string) error {
 	if err := validateServerURL(raw); err != nil {
 		return err
@@ -355,7 +311,6 @@ func validateTrustedHostTokenURL(raw string) error {
 	}
 	return errors.New("host token operations require HTTPS for non-loopback server URLs")
 }
-
 func newHubClient(baseURL, apiKey string, httpClient *http.Client, tlsMinVersion ...uint16) *hubClient {
 	normalized := normalizeServerURL(baseURL)
 	if httpClient == nil {
@@ -392,7 +347,6 @@ func newHubClient(baseURL, apiKey string, httpClient *http.Client, tlsMinVersion
 		httpClient: httpClient,
 	}
 }
-
 func newHubClientFromConfig(cfg CLIConfig, configPath string, httpClient *http.Client) *hubClient {
 	minVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
 	if err != nil {
@@ -415,24 +369,25 @@ func newHubClientFromConfig(cfg CLIConfig, configPath string, httpClient *http.C
 	}
 	return c
 }
-
+func (c *hubClient) withWorkspace(wsID string) *hubClient {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return &hubClient{baseURL: c.baseURL, apiKey: c.apiKey, bearerToken: c.bearerToken, refreshToken: c.refreshToken, tokenExpiresAt: c.tokenExpiresAt, workspace: strings.TrimSpace(wsID), configPath: c.configPath, onTokenRefresh: c.onTokenRefresh, httpClient: c.httpClient}
+}
 func (c *hubClient) shouldRefreshWithin(window time.Duration) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.refreshToken != "" && !c.tokenExpiresAt.IsZero() &&
 		time.Now().UTC().Add(window).After(c.tokenExpiresAt)
 }
-
 func (c *hubClient) shouldRefresh() bool {
 	return c.shouldRefreshWithin(2 * time.Minute)
 }
-
 func (c *hubClient) hasRefreshToken() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return strings.TrimSpace(c.refreshToken) != ""
 }
-
 func (c *hubClient) activeAuthToken() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -441,20 +396,17 @@ func (c *hubClient) activeAuthToken() string {
 	}
 	return c.apiKey
 }
-
 func (c *hubClient) authSnapshot() (baseURL, workspace, bearer, apiKey string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.baseURL, c.workspace, c.bearerToken, c.apiKey
 }
-
 func (c *hubClient) reloadFromConfig(explicitKey bool) bool {
 	if c.configPath == "" || explicitKey {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
 	diskCfg, err := loadConfigFile(c.configPath)
 	if err != nil {
 		return false
@@ -477,7 +429,6 @@ func (c *hubClient) reloadFromConfig(explicitKey bool) bool {
 	if nextToken == "" {
 		nextToken = diskAPIKey
 	}
-
 	c.baseURL = diskCfg.ServerURL
 	c.apiKey = diskAPIKey
 	c.bearerToken = diskBearer
@@ -492,8 +443,6 @@ func (c *hubClient) reloadFromConfig(explicitKey bool) bool {
 	}
 	return nextToken != prevToken || diskRefresh != prevRefresh
 }
-
-// tokenRotatedUsable reports whether a disk token is fresh enough to adopt instead of refreshing.
 func tokenRotatedUsable(expiresAt string, current time.Time) bool {
 	exp, err := time.Parse(time.RFC3339, strings.TrimSpace(expiresAt))
 	if err != nil {
@@ -505,11 +454,9 @@ func tokenRotatedUsable(expiresAt string, current time.Time) bool {
 	}
 	return time.Now().UTC().Add(30*time.Second).Before(exp) || exp.After(current)
 }
-
 func (c *hubClient) refreshTokens(ctx context.Context) error {
 	return c.refreshTokensIfMatching(ctx, "")
 }
-
 func (c *hubClient) refreshTokensIfMatching(ctx context.Context, failedAccessToken string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -518,7 +465,6 @@ func (c *hubClient) refreshTokensIfMatching(ctx context.Context, failedAccessTok
 	defer c.refreshMu.Unlock()
 	return c.refreshTokensLocked(ctx, failedAccessToken)
 }
-
 func (c *hubClient) proactiveRefreshTokens(ctx context.Context, window time.Duration) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -531,7 +477,6 @@ func (c *hubClient) proactiveRefreshTokens(ctx context.Context, window time.Dura
 	err := c.refreshTokensLocked(ctx, "")
 	return true, err
 }
-
 func (c *hubClient) refreshTokensLocked(ctx context.Context, failedAccessToken string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -544,7 +489,6 @@ func (c *hubClient) refreshTokensLocked(ctx context.Context, failedAccessToken s
 	configPath := c.configPath
 	dirty := c.tokensDirty
 	c.mu.Unlock()
-
 	if failedAccessToken != "" && oldAccess != "" && oldAccess != failedAccessToken && !dirty &&
 		(curExpires.IsZero() || time.Now().UTC().Before(curExpires)) {
 		return nil
@@ -552,7 +496,6 @@ func (c *hubClient) refreshTokensLocked(ctx context.Context, failedAccessToken s
 	if strings.TrimSpace(oldRefresh) == "" {
 		return fmt.Errorf("no refresh token available")
 	}
-
 	refresh := func() error {
 		refreshTokenToUse := oldRefresh
 		if configPath != "" && !dirty {
@@ -586,7 +529,6 @@ func (c *hubClient) refreshTokensLocked(ctx context.Context, failedAccessToken s
 				}
 			}
 		}
-
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -618,7 +560,6 @@ func (c *hubClient) refreshTokensLocked(ctx context.Context, failedAccessToken s
 		}
 		return nil
 	}
-
 	if configPath != "" {
 		return withConfigLock(configPath, refresh)
 	}
@@ -645,7 +586,6 @@ func (c *hubClient) persistTokens(access, refresh string, expiresAt time.Time) e
 	c.mu.Unlock()
 	return nil
 }
-
 func saveOAuthTokens(path, access, refresh string, expiresAt time.Time) error {
 	latest, err := loadConfigFile(path)
 	if err != nil {
@@ -656,71 +596,32 @@ func saveOAuthTokens(path, access, refresh string, expiresAt time.Time) error {
 	latest.TokenExpiresAt = expiresAt.UTC().Format(time.RFC3339)
 	return saveConfigFile(path, latest)
 }
-
-func (c *hubClient) Health(ctx context.Context) (out HealthResponse, err error) {
-	err = c.getJSON(ctx, "/api/v1/health", nil, &out, "")
-	return
+func (c *hubClient) Health(ctx context.Context) (HealthResponse, error) {
+	return getInto[HealthResponse](c, ctx, "/api/v1/health", nil)
 }
-
-func (c *hubClient) AuthMe(ctx context.Context) (out AuthMeResponse, err error) {
-	err = c.getJSON(ctx, "/api/v1/auth/me", nil, &out, "")
-	return
+func (c *hubClient) AuthMe(ctx context.Context) (AuthMeResponse, error) {
+	return getInto[AuthMeResponse](c, ctx, "/api/v1/auth/me", nil)
 }
-
-func (c *hubClient) Overview(ctx context.Context) (out models.FleetOverview, err error) {
-	err = c.getJSON(ctx, "/api/v1/overview", nil, &out, "")
-	return
+func (c *hubClient) Overview(ctx context.Context) (models.FleetOverview, error) {
+	return getInto[models.FleetOverview](c, ctx, "/api/v1/overview", nil)
 }
-
 func (c *hubClient) ListHosts(ctx context.Context, tags ...string) ([]models.Host, error) {
-	var out struct {
-		Hosts []models.Host `json:"hosts"`
-	}
 	params := url.Values{}
 	addTagParams(params, tags)
-	if err := c.getJSON(ctx, "/api/v1/hosts", params, &out, ""); err != nil {
-		return nil, err
-	}
-	if out.Hosts == nil {
-		out.Hosts = []models.Host{}
-	}
-	return out.Hosts, nil
+	return getKeyedList[models.Host](c, ctx, "/api/v1/hosts", "hosts", params)
 }
-
 func (c *hubClient) GetHostTags(ctx context.Context, hostID string) (map[string]string, error) {
-	data, err := c.do(ctx, http.MethodGet, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", nil, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	return decodeTags(data)
+	return doTags(c, ctx, http.MethodGet, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", nil)
 }
-
 func (c *hubClient) SetHostTags(ctx context.Context, hostID string, tags map[string]string) (map[string]string, error) {
-	body := map[string]any{"tags": tags}
-	data, err := c.do(ctx, http.MethodPut, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", nil, body, "")
-	if err != nil {
-		return nil, err
-	}
-	return decodeTags(data)
+	return doTags(c, ctx, http.MethodPut, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", map[string]any{"tags": tags})
 }
-
 func (c *hubClient) UpdateHostTags(ctx context.Context, hostID string, set map[string]string, unset []string) (map[string]string, error) {
-	body := map[string]any{"set": set, "unset": unset}
-	data, err := c.do(ctx, http.MethodPatch, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", nil, body, "")
-	if err != nil {
-		return nil, err
-	}
-	return decodeTags(data)
+	return doTags(c, ctx, http.MethodPatch, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", map[string]any{"set": set, "unset": unset})
 }
-
 func (c *hubClient) DeleteHostTag(ctx context.Context, hostID, key string) (map[string]string, error) {
-	data, err := c.do(ctx, http.MethodDelete, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags/"+url.PathEscape(key), nil, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	return decodeTags(data)
+	return doTags(c, ctx, http.MethodDelete, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags/"+url.PathEscape(key), nil)
 }
-
 func decodeTags(data []byte) (map[string]string, error) {
 	var out struct {
 		Tags map[string]string `json:"tags"`
@@ -733,7 +634,6 @@ func decodeTags(data []byte) (map[string]string, error) {
 	}
 	return out.Tags, nil
 }
-
 func addTagParams(params url.Values, tags []string) {
 	for _, t := range tags {
 		if v := strings.TrimSpace(t); v != "" {
@@ -741,12 +641,9 @@ func addTagParams(params url.Values, tags []string) {
 		}
 	}
 }
-
-func (c *hubClient) HostDetail(ctx context.Context, hostID string) (out HostDetailResponse, err error) {
-	err = c.getJSON(ctx, "/api/v1/hosts/"+url.PathEscape(hostID), nil, &out, "")
-	return
+func (c *hubClient) HostDetail(ctx context.Context, hostID string) (HostDetailResponse, error) {
+	return getInto[HostDetailResponse](c, ctx, "/api/v1/hosts/"+url.PathEscape(hostID), nil)
 }
-
 func isValidWorkspaceID(ws string) bool {
 	if !strings.HasPrefix(ws, "ws_") || len(ws) <= 3 || len(ws) > 1024 {
 		return false
@@ -760,7 +657,6 @@ func isValidWorkspaceID(ws string) bool {
 	}
 	return true
 }
-
 func isValidAgentToken(tok string) bool {
 	if !strings.HasPrefix(tok, "vfa_") || len(tok) != 36 {
 		return false
@@ -772,7 +668,6 @@ func isValidAgentToken(tok string) bool {
 	}
 	return base64.RawURLEncoding.EncodeToString(raw) == encoded
 }
-
 func isValidRFC3339Timestamp(ts string) bool {
 	if ts == "" || ts != strings.TrimSpace(ts) {
 		return false
@@ -780,7 +675,6 @@ func isValidRFC3339Timestamp(ts string) bool {
 	_, err := time.Parse(time.RFC3339Nano, ts)
 	return err == nil
 }
-
 func (c *hubClient) GetHostTokenStatus(ctx context.Context, hostID string) (HostTokenStatusResponse, error) {
 	var out HostTokenStatusResponse
 	data, err := c.doHostTokenRequest(ctx, http.MethodGet, "/api/v1/hosts/"+url.PathEscape(hostID)+"/token-status", nil)
@@ -831,7 +725,6 @@ func (c *hubClient) GetHostTokenStatus(ctx context.Context, hostID string) (Host
 		PreviousValidUntil: prevValidUntil,
 	}, nil
 }
-
 func (c *hubClient) RotateHostToken(ctx context.Context, hostID string, req RotateHostTokenRequest) (RotateHostTokenResponse, error) {
 	var out RotateHostTokenResponse
 	data, err := c.doHostTokenRequest(ctx, http.MethodPost, "/api/v1/hosts/"+url.PathEscape(hostID)+"/rotate-token", req)
@@ -891,7 +784,6 @@ func (c *hubClient) RotateHostToken(ctx context.Context, hostID string, req Rota
 		PreviousValidUntil: prevValidUntil,
 	}, nil
 }
-
 func (c *hubClient) RevokeHostToken(ctx context.Context, hostID string, req RevokeHostTokenRequest) (RevokeHostTokenResponse, error) {
 	var out RevokeHostTokenResponse
 	data, err := c.doHostTokenRequest(ctx, http.MethodPost, "/api/v1/hosts/"+url.PathEscape(hostID)+"/revoke-token", req)
@@ -927,7 +819,6 @@ func (c *hubClient) RevokeHostToken(ctx context.Context, hostID string, req Revo
 	}
 	return RevokeHostTokenResponse{OK: *raw.OK, Generation: *raw.Generation}, nil
 }
-
 func decodeHostTokenObject(data []byte, out any) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -938,7 +829,6 @@ func decodeHostTokenObject(data []byte, out any) error {
 	}
 	return nil
 }
-
 func (c *hubClient) doHostTokenRequest(ctx context.Context, method, path string, body any) ([]byte, error) {
 	baseURL, _, _, _ := c.authSnapshot()
 	if err := validateTrustedHostTokenURL(baseURL); err != nil {
@@ -964,7 +854,6 @@ func (c *hubClient) doHostTokenRequest(ctx context.Context, method, path string,
 	}
 	return data, nil
 }
-
 func (c *hubClient) hostTokenHTTPClient() *http.Client {
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if c.httpClient == nil {
@@ -1009,7 +898,6 @@ func allowlistHostTokenAPIError(msg string) (string, bool) {
 	_, ok := allowedHostTokenAPIErrors[normalized]
 	return normalized, ok
 }
-
 func newSanitizedAPIError(status int, data []byte) *APIError {
 	payload, decoded := decodeAPIErrorPayload(data)
 	return &APIError{
@@ -1018,12 +906,10 @@ func newSanitizedAPIError(status int, data []byte) *APIError {
 		Code:       sanitizedAPIErrorCodeFromPayload(payload, decoded),
 	}
 }
-
 func sanitizedAPIErrorMessage(status int, data []byte) string {
 	payload, decoded := decodeAPIErrorPayload(data)
 	return sanitizedAPIErrorMessageFromPayload(status, payload, decoded)
 }
-
 func sanitizedAPIErrorMessageFromPayload(status int, payload apiErrorPayload, decoded bool) string {
 	if decoded {
 		for _, candidate := range []string{payload.ErrorDescription, payload.Error} {
@@ -1039,12 +925,10 @@ func sanitizedAPIErrorMessageFromPayload(status int, payload apiErrorPayload, de
 	}
 	return http.StatusText(status)
 }
-
 func sanitizedAPIErrorCode(data []byte) string {
 	payload, decoded := decodeAPIErrorPayload(data)
 	return sanitizedAPIErrorCodeFromPayload(payload, decoded)
 }
-
 func sanitizedAPIErrorCodeFromPayload(payload apiErrorPayload, decoded bool) string {
 	if decoded {
 		if code, ok := allowlistHostTokenAPIError(payload.Error); ok {
@@ -1053,104 +937,42 @@ func sanitizedAPIErrorCodeFromPayload(payload apiErrorPayload, decoded bool) str
 	}
 	return ""
 }
-
 func (c *hubClient) AttackSurface(ctx context.Context, hostID, severity, q string) ([]models.AttackSurfaceEntry, error) {
 	params := url.Values{}
-	setQueryParam(params, "host_id", hostID)
-	setQueryParam(params, "severity", severity)
-	setQueryParam(params, "q", q)
-
-	var out struct {
-		Entries []models.AttackSurfaceEntry `json:"entries"`
-	}
-	if err := c.getJSON(ctx, "/api/v1/attack-surface", params, &out, ""); err != nil {
-		return nil, err
-	}
-	if out.Entries == nil {
-		out.Entries = []models.AttackSurfaceEntry{}
-	}
-	return out.Entries, nil
+	setParams(params, "host_id", hostID, "severity", severity, "q", q)
+	return getKeyedList[models.AttackSurfaceEntry](c, ctx, "/api/v1/attack-surface", "entries", params)
 }
-
 func (c *hubClient) ListFindings(ctx context.Context, hostID, severity, category, status, q string, limit int, tags ...string) ([]models.Finding, error) {
 	params := url.Values{}
-	setQueryParam(params, "host_id", hostID)
-	setQueryParam(params, "severity", severity)
-	setQueryParam(params, "category", category)
-	setQueryParam(params, "status", status)
-	setQueryParam(params, "q", q)
+	setParams(params, "host_id", hostID, "severity", severity, "category", category, "status", status, "q", q)
 	addTagParams(params, tags)
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
-
-	var out struct {
-		Findings []models.Finding `json:"findings"`
-	}
-	if err := c.getJSON(ctx, "/api/v1/findings", params, &out, ""); err != nil {
-		return nil, err
-	}
-	if out.Findings == nil {
-		out.Findings = []models.Finding{}
-	}
-	return out.Findings, nil
+	setPositiveInt(params, "limit", limit)
+	return getKeyedList[models.Finding](c, ctx, "/api/v1/findings", "findings", params)
 }
-
 func (c *hubClient) AttackPaths(ctx context.Context, hostID, severity string, limit int, tags ...string) (models.AttackPathsResponse, error) {
-	var out models.AttackPathsResponse
 	params := url.Values{}
-	setQueryParam(params, "host_id", hostID)
-	setQueryParam(params, "severity", severity)
+	setParams(params, "host_id", hostID, "severity", severity)
 	addTagParams(params, tags)
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
-	err := c.getJSON(ctx, "/api/v1/attack-paths", params, &out, "")
-	if out.Paths == nil {
-		out.Paths = []models.AttackPath{}
-	}
-	return out, err
+	setPositiveInt(params, "limit", limit)
+	return getInto[models.AttackPathsResponse](c, ctx, "/api/v1/attack-paths", params)
 }
-
 func (c *hubClient) HostRiskGraph(ctx context.Context, hostID string) (models.HostRiskExplanation, error) {
-	var out models.HostRiskExplanation
-	err := c.getJSON(ctx, "/api/v1/hosts/"+url.PathEscape(hostID)+"/risk-graph", nil, &out, "")
-	return out, err
+	return getInto[models.HostRiskExplanation](c, ctx, "/api/v1/hosts/"+url.PathEscape(hostID)+"/risk-graph", nil)
 }
-
-func (c *hubClient) RefreshAdvisories(ctx context.Context) (out models.AdvisoryRefreshResult, err error) {
-	err = c.postJSON(ctx, "/api/v1/advisories/refresh", struct{}{}, &out)
-	return
+func (c *hubClient) RefreshAdvisories(ctx context.Context) (models.AdvisoryRefreshResult, error) {
+	return postInto[models.AdvisoryRefreshResult](c, ctx, "/api/v1/advisories/refresh", struct{}{})
 }
-
 func (c *hubClient) SuppressFinding(ctx context.Context, fingerprint, reason, hostID string, expiresHours int) error {
-	body := struct {
-		Fingerprint  string `json:"fingerprint"`
-		Reason       string `json:"reason"`
-		HostID       string `json:"host_id"`
-		ExpiresHours int    `json:"expires_hours"`
-	}{
-		Fingerprint:  fingerprint,
-		Reason:       reason,
-		HostID:       hostID,
-		ExpiresHours: expiresHours,
-	}
-	return c.postJSON(ctx, "/api/v1/findings/suppress", body, nil)
+	return c.postJSON(ctx, "/api/v1/findings/suppress", map[string]any{"fingerprint": fingerprint, "reason": reason, "host_id": hostID, "expires_hours": expiresHours}, nil)
 }
-
 func (c *hubClient) UnsuppressFinding(ctx context.Context, fingerprint string) error {
-	body := struct {
-		Fingerprint string `json:"fingerprint"`
-	}{Fingerprint: fingerprint}
-	return c.postJSON(ctx, "/api/v1/findings/unsuppress", body, nil)
+	return c.postJSON(ctx, "/api/v1/findings/unsuppress", map[string]string{"fingerprint": fingerprint}, nil)
 }
-
 func (c *hubClient) ResolveFinding(ctx context.Context, findingID string) (*models.Finding, error) {
-	var out struct {
-		OK      bool            `json:"ok"`
+	out, err := postInto[struct {
 		Finding *models.Finding `json:"finding"`
-	}
-	if err := c.postJSON(ctx, "/api/v1/findings/"+url.PathEscape(findingID)+"/resolve", struct{}{}, &out); err != nil {
+	}](c, ctx, "/api/v1/findings/"+url.PathEscape(findingID)+"/resolve", struct{}{})
+	if err != nil {
 		return nil, err
 	}
 	if out.Finding == nil {
@@ -1158,342 +980,199 @@ func (c *hubClient) ResolveFinding(ctx context.Context, findingID string) (*mode
 	}
 	return out.Finding, nil
 }
-
-func (c *hubClient) Triage(ctx context.Context, req models.TriageRequest) (out models.TriageResponse, err error) {
-	err = c.postJSON(ctx, "/api/v1/triage", req, &out)
-	return
+func (c *hubClient) Triage(ctx context.Context, req models.TriageRequest) (models.TriageResponse, error) {
+	return postInto[models.TriageResponse](c, ctx, "/api/v1/triage", req)
 }
-
 func (c *hubClient) InventoryPackages(ctx context.Context, hostID, q string, limit int) (InventoryPackagesResponse, error) {
-	var out InventoryPackagesResponse
-	params := url.Values{}
-	params.Set("type", "packages")
-	setQueryParam(params, "host_id", hostID)
-	setQueryParam(params, "q", q)
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
-	err := c.getJSON(ctx, "/api/v1/inventory", params, &out, "")
-	return out, err
+	params := url.Values{"type": {"packages"}}
+	setParams(params, "host_id", hostID, "q", q)
+	setPositiveInt(params, "limit", limit)
+	return getInto[InventoryPackagesResponse](c, ctx, "/api/v1/inventory", params)
 }
-
 func (c *hubClient) InventoryContainers(ctx context.Context, hostID, q string, publicOnly bool, limit int) (InventoryContainersResponse, error) {
-	var out InventoryContainersResponse
-	params := url.Values{}
-	params.Set("type", "containers")
-	setQueryParam(params, "host_id", hostID)
-	setQueryParam(params, "q", q)
+	params := url.Values{"type": {"containers"}}
+	setParams(params, "host_id", hostID, "q", q)
 	if publicOnly {
 		params.Set("public_only", "true")
 	}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
+	setPositiveInt(params, "limit", limit)
+	return getInto[InventoryContainersResponse](c, ctx, "/api/v1/inventory", params)
+}
+func (c *hubClient) InventoryServices(ctx context.Context, hostID, q string, publicOnly bool, limit int) (InventoryServicesResponse, error) {
+	params := url.Values{"type": {"services"}}
+	setParams(params, "host_id", hostID, "q", q)
+	if publicOnly {
+		params.Set("public_only", "true")
 	}
-	err := c.getJSON(ctx, "/api/v1/inventory", params, &out, "")
-	return out, err
+	setPositiveInt(params, "limit", limit)
+	return getInto[InventoryServicesResponse](c, ctx, "/api/v1/inventory", params)
 }
 
-func (c *hubClient) InventoryServices(ctx context.Context, hostID, q string, publicOnly bool, limit int) (InventoryServicesResponse, error) {
-	var out InventoryServicesResponse
-	params := url.Values{}
-	params.Set("type", "services")
-	setQueryParam(params, "host_id", hostID)
-	setQueryParam(params, "q", q)
-	if publicOnly {
-		params.Set("public_only", "true")
-	}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
-	err := c.getJSON(ctx, "/api/v1/inventory", params, &out, "")
-	return out, err
+type ComplianceSummaryResponse struct {
+	models.ComplianceSummary
+	SLASchedule models.SLAPolicy `json:"sla_schedule"`
+	CustomSLAs  bool             `json:"custom_slas,omitempty"`
 }
 
 func (c *hubClient) ComplianceSummary(ctx context.Context, tags ...string) (models.ComplianceSummary, error) {
-	var out models.ComplianceSummary
-	params := url.Values{}
-	addTagParams(params, tags)
-	err := c.getJSON(ctx, "/api/v1/compliance/summary", params, &out, "")
-	return out, err
+	resp, err := c.ComplianceSummaryWithSLA(ctx, tags...)
+	return resp.ComplianceSummary, err
 }
-
-func (c *hubClient) CompliancePOAMCSV(ctx context.Context, tags ...string) ([]byte, error) {
+func (c *hubClient) ComplianceSummaryWithSLA(ctx context.Context, tags ...string) (ComplianceSummaryResponse, error) {
 	params := url.Values{}
 	addTagParams(params, tags)
+	return getInto[ComplianceSummaryResponse](c, ctx, "/api/v1/compliance/summary", params)
+}
+func (c *hubClient) CompliancePOAMCSVWithOptions(ctx context.Context, includeVerified bool, columns []string, tags ...string) ([]byte, error) {
+	params := url.Values{}
+	addTagParams(params, tags)
+	if includeVerified {
+		params.Set("include_verified", "true")
+	}
+	if len(columns) > 0 {
+		params.Set("columns", strings.Join(columns, ","))
+	}
 	return c.do(ctx, http.MethodGet, "/api/v1/compliance/poam.csv", params, nil, "text/csv")
 }
-
-func (c *hubClient) ComplianceOSCAL(ctx context.Context, tags ...string) ([]byte, error) {
+func (c *hubClient) ComplianceOSCALWithOptions(ctx context.Context, includeVerified bool, tags ...string) ([]byte, error) {
 	params := url.Values{}
 	addTagParams(params, tags)
+	if includeVerified {
+		params.Set("include_verified", "true")
+	}
 	return c.do(ctx, http.MethodGet, "/api/v1/compliance/oscal.json", params, nil, "application/json")
 }
-
 func (c *hubClient) QueryLogs(ctx context.Context, hostID, source, category, severity, q, since string, limit int, cursor ...string) (models.LogQueryResult, error) {
-	var out models.LogQueryResult
 	params := url.Values{}
-	setQueryParam(params, "host_id", hostID)
-	setQueryParam(params, "source", source)
-	setQueryParam(params, "category", category)
-	setQueryParam(params, "severity", severity)
-	setQueryParam(params, "q", q)
-	setQueryParam(params, "since", since)
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
+	setParams(params, "host_id", hostID, "source", source, "category", category, "severity", severity, "q", q, "since", since)
+	setPositiveInt(params, "limit", limit)
 	if len(cursor) > 0 {
 		setQueryParam(params, "cursor", cursor[0])
 	}
-	err := c.getJSON(ctx, "/api/v1/logs", params, &out, "")
-	return out, err
+	return getInto[models.LogQueryResult](c, ctx, "/api/v1/logs", params)
 }
-
 func (c *hubClient) CryptoPosture(ctx context.Context, host string, tags ...string) (models.CryptoPostureResponse, error) {
-	var out models.CryptoPostureResponse
 	params := url.Values{}
 	setQueryParam(params, "host", host)
 	addTagParams(params, tags)
-	err := c.getJSON(ctx, "/api/v1/crypto", params, &out, "")
-	return out, err
+	return getInto[models.CryptoPostureResponse](c, ctx, "/api/v1/crypto", params)
 }
-
 func (c *hubClient) QueryAuditLog(ctx context.Context, action, actor, query, since string, limit int, cursor ...string) (models.LogQueryResult, error) {
-	var out models.LogQueryResult
 	params := url.Values{}
-	setQueryParam(params, "action", action)
-	setQueryParam(params, "actor", actor)
-	setQueryParam(params, "q", query)
-	setQueryParam(params, "since", since)
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
+	setParams(params, "action", action, "actor", actor, "q", query, "since", since)
+	setPositiveInt(params, "limit", limit)
 	if len(cursor) > 0 {
 		setQueryParam(params, "cursor", cursor[0])
 	}
-	err := c.getJSON(ctx, "/api/v1/audit", params, &out, "")
-	return out, err
+	return getInto[models.LogQueryResult](c, ctx, "/api/v1/audit", params)
 }
-
 func (c *hubClient) VerifyAuditLog(ctx context.Context, checkpoint string) (models.AuditVerifyResult, error) {
-	var out models.AuditVerifyResult
 	params := url.Values{}
 	if cp := strings.TrimSpace(checkpoint); cp != "" {
 		params.Set("checkpoint", cp)
 	}
-	err := c.getJSON(ctx, "/api/v1/audit/verify", params, &out, "")
-	return out, err
+	return getInto[models.AuditVerifyResult](c, ctx, "/api/v1/audit/verify", params)
 }
-
 func (c *hubClient) GetPolicy(ctx context.Context) (models.Policy, error) {
-	var out struct {
-		Policy models.Policy `json:"policy"`
-	}
-	err := c.getJSON(ctx, "/api/v1/policy", nil, &out, "")
-	return out.Policy, err
+	return doKeyed[models.Policy](c, ctx, http.MethodGet, "/api/v1/policy", "policy", nil)
 }
-
 func (c *hubClient) UpdatePolicy(ctx context.Context, req PolicyUpdateRequest) (models.Policy, error) {
-	data, err := c.do(ctx, http.MethodPut, "/api/v1/policy", nil, req, "")
-	if err != nil {
-		return models.Policy{}, err
-	}
-	return decodeObject[models.Policy](data, "policy")
+	return doKeyed[models.Policy](c, ctx, http.MethodPut, "/api/v1/policy", "policy", req)
 }
-
 func (c *hubClient) FIMStatus(ctx context.Context, hostID string) (models.FIMStatusResponse, error) {
-	var out models.FIMStatusResponse
 	params := url.Values{}
 	setQueryParam(params, "host_id", hostID)
-	err := c.getJSON(ctx, "/api/v1/fim", params, &out, "")
-	return out, err
+	return getInto[models.FIMStatusResponse](c, ctx, "/api/v1/fim", params)
 }
-
 func (c *hubClient) RuntimeSummary(ctx context.Context, hostID string) (models.RuntimeSummaryResponse, error) {
-	var out models.RuntimeSummaryResponse
 	params := url.Values{}
 	setQueryParam(params, "host_id", hostID)
-	err := c.getJSON(ctx, "/api/v1/runtime/summary", params, &out, "")
-	return out, err
+	return getInto[models.RuntimeSummaryResponse](c, ctx, "/api/v1/runtime/summary", params)
 }
-
 func (c *hubClient) RuntimeEvents(ctx context.Context, hostID, kind, severity, ruleID, q, since string, limit int, cursor ...string) (models.RuntimeEventsResponse, error) {
-	var out models.RuntimeEventsResponse
 	params := url.Values{}
-	setQueryParam(params, "host_id", hostID)
-	setQueryParam(params, "kind", kind)
-	setQueryParam(params, "severity", severity)
-	setQueryParam(params, "rule_id", ruleID)
-	setQueryParam(params, "q", q)
-	setQueryParam(params, "since", since)
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
+	setParams(params, "host_id", hostID, "kind", kind, "severity", severity, "rule_id", ruleID, "q", q, "since", since)
+	setPositiveInt(params, "limit", limit)
 	if len(cursor) > 0 {
 		setQueryParam(params, "cursor", cursor[0])
 	}
-	err := c.getJSON(ctx, "/api/v1/runtime/events", params, &out, "")
-	return out, err
+	return getInto[models.RuntimeEventsResponse](c, ctx, "/api/v1/runtime/events", params)
 }
-
-func (c *hubClient) CreateEnrollmentToken(ctx context.Context, label string, ttlMinutes int) (out CreateEnrollmentTokenResponse, err error) {
-	body := struct {
+func (c *hubClient) CreateEnrollmentToken(ctx context.Context, label string, ttlMinutes int) (CreateEnrollmentTokenResponse, error) {
+	return postInto[CreateEnrollmentTokenResponse](c, ctx, "/api/v1/enrollment-tokens", struct {
 		Label      string `json:"label"`
 		TTLMinutes int    `json:"ttl_minutes,omitempty"`
-	}{Label: label, TTLMinutes: ttlMinutes}
-	err = c.postJSON(ctx, "/api/v1/enrollment-tokens", body, &out)
-	return
+	}{label, ttlMinutes})
 }
-
 func (c *hubClient) ListEnrollmentTokens(ctx context.Context) ([]models.EnrollmentToken, error) {
-	var out struct {
-		Tokens []models.EnrollmentToken `json:"tokens"`
-	}
-	if err := c.getJSON(ctx, "/api/v1/enrollment-tokens", nil, &out, ""); err != nil {
-		return nil, err
-	}
-	if out.Tokens == nil {
-		out.Tokens = []models.EnrollmentToken{}
-	}
-	return out.Tokens, nil
+	return getListParams[models.EnrollmentToken](c, ctx, "/api/v1/enrollment-tokens", "tokens", nil)
 }
-
 func (c *hubClient) ListPairings(ctx context.Context, status string) ([]models.HostPairing, error) {
 	params := url.Values{}
 	setQueryParam(params, "status", status)
-
-	var out struct {
-		Pairings []models.HostPairing `json:"pairings"`
-	}
-	if err := c.getJSON(ctx, "/api/v1/pairings", params, &out, ""); err != nil {
-		return nil, err
-	}
-	return nonNilSlice(out.Pairings), nil
+	return getKeyedList[models.HostPairing](c, ctx, "/api/v1/pairings", "pairings", params)
 }
-
 func (c *hubClient) ApprovePairing(ctx context.Context, code, workspace string) (models.HostPairing, error) {
 	body := map[string]string{}
 	if ref := strings.TrimSpace(workspace); ref != "" {
 		body["workspace"] = ref
 	}
-	var out struct {
-		Pairing models.HostPairing `json:"pairing"`
-	}
-	err := c.postJSON(ctx, "/api/v1/pairings/"+url.PathEscape(code)+"/approve", body, &out)
-	return out.Pairing, err
+	return doKeyed[models.HostPairing](c, ctx, http.MethodPost, "/api/v1/pairings/"+url.PathEscape(code)+"/approve", "pairing", body)
 }
-
 func (c *hubClient) RejectPairing(ctx context.Context, code string) (models.HostPairing, error) {
-	var out struct {
-		Pairing models.HostPairing `json:"pairing"`
-	}
-	err := c.postJSON(ctx, "/api/v1/pairings/"+url.PathEscape(code)+"/reject", struct{}{}, &out)
-	return out.Pairing, err
+	return doKeyed[models.HostPairing](c, ctx, http.MethodPost, "/api/v1/pairings/"+url.PathEscape(code)+"/reject", "pairing", struct{}{})
 }
-
 func (c *hubClient) ListAlertChannels(ctx context.Context) ([]models.AlertChannel, error) {
-	var out struct {
-		Channels []models.AlertChannel `json:"channels"`
-	}
-	if err := c.getJSON(ctx, "/api/v1/alert-channels", nil, &out, ""); err != nil {
-		return nil, err
-	}
-	return nonNilSlice(out.Channels), nil
+	return getListParams[models.AlertChannel](c, ctx, "/api/v1/alert-channels", "channels", nil)
 }
-
 func (c *hubClient) UpsertAlertChannel(ctx context.Context, req AlertChannelUpsertRequest) (models.AlertChannel, error) {
+	return doKeyed[models.AlertChannel](c, ctx, http.MethodPost, "/api/v1/alert-channels", "channel", req)
+}
+func (c *hubClient) upsertAlertChannelWithStatus(ctx context.Context, req AlertChannelUpsertRequest) (models.AlertChannel, bool, error) {
+	data, err := c.do(ctx, http.MethodPost, "/api/v1/alert-channels", nil, req, "")
+	if err != nil {
+		return models.AlertChannel{}, false, err
+	}
 	var out struct {
-		Channel models.AlertChannel `json:"channel"`
+		Channel   models.AlertChannel `json:"channel"`
+		Unchanged bool                `json:"unchanged"`
 	}
-	if err := c.postJSON(ctx, "/api/v1/alert-channels", req, &out); err != nil {
-		return models.AlertChannel{}, err
+	if err := json.Unmarshal(data, &out); err != nil {
+		return models.AlertChannel{}, false, err
 	}
-	return out.Channel, nil
+	return out.Channel, out.Unchanged, nil
 }
-
 func (c *hubClient) DeleteAlertChannel(ctx context.Context, id string) error {
-	_, err := c.do(ctx, http.MethodDelete, "/api/v1/alert-channels/"+url.PathEscape(id), nil, nil, "")
-	return err
+	return delPath(c, ctx, "/api/v1/alert-channels/"+url.PathEscape(id))
 }
-
 func (c *hubClient) TestAlertChannel(ctx context.Context, id string) (TestResultResponse, error) {
-	var out TestResultResponse
-	err := c.postJSON(ctx, "/api/v1/alert-channels/"+url.PathEscape(id)+"/test", struct{}{}, &out)
-	return out, err
+	return postInto[TestResultResponse](c, ctx, "/api/v1/alert-channels/"+url.PathEscape(id)+"/test", struct{}{})
 }
-
 func (c *hubClient) ListAlertEvents(ctx context.Context, limit int) ([]models.AlertEvent, error) {
 	params := url.Values{}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
-	var out struct {
-		Events []models.AlertEvent `json:"events"`
-	}
-	if err := c.getJSON(ctx, "/api/v1/alert-events", params, &out, ""); err != nil {
-		return nil, err
-	}
-	return nonNilSlice(out.Events), nil
+	setPositiveInt(params, "limit", limit)
+	return getListParams[models.AlertEvent](c, ctx, "/api/v1/alert-events", "events", params)
 }
-
 func (c *hubClient) ListWakeups(ctx context.Context) ([]models.AgentWakeup, error) {
-	var out struct {
-		Wakeups []models.AgentWakeup `json:"wakeups"`
-	}
-	if err := c.getJSON(ctx, "/api/v1/wakeups", nil, &out, ""); err != nil {
-		return nil, err
-	}
-	return nonNilSlice(out.Wakeups), nil
+	return getListParams[models.AgentWakeup](c, ctx, "/api/v1/wakeups", "wakeups", nil)
 }
-
 func (c *hubClient) UpsertWakeup(ctx context.Context, req WakeupUpsertRequest) (models.AgentWakeup, error) {
-	var out struct {
-		Wakeup models.AgentWakeup `json:"wakeup"`
-	}
-	if err := c.postJSON(ctx, "/api/v1/wakeups", req, &out); err != nil {
-		return models.AgentWakeup{}, err
-	}
-	return out.Wakeup, nil
+	return doKeyed[models.AgentWakeup](c, ctx, http.MethodPost, "/api/v1/wakeups", "wakeup", req)
 }
-
 func (c *hubClient) UpdateWakeup(ctx context.Context, id string, req WakeupUpdateRequest) (models.AgentWakeup, error) {
-	var out struct {
-		Wakeup models.AgentWakeup `json:"wakeup"`
-	}
-	data, err := c.do(ctx, http.MethodPut, "/api/v1/wakeups/"+url.PathEscape(id), nil, req, "")
-	if err != nil {
-		return models.AgentWakeup{}, err
-	}
-	if err := decodeAPIResponse(data, &out); err != nil {
-		return models.AgentWakeup{}, err
-	}
-	return out.Wakeup, nil
+	return doKeyed[models.AgentWakeup](c, ctx, http.MethodPut, "/api/v1/wakeups/"+url.PathEscape(id), "wakeup", req)
 }
-
 func (c *hubClient) DeleteWakeup(ctx context.Context, id string) error {
-	_, err := c.do(ctx, http.MethodDelete, "/api/v1/wakeups/"+url.PathEscape(id), nil, nil, "")
-	return err
+	return delPath(c, ctx, "/api/v1/wakeups/"+url.PathEscape(id))
 }
-
 func (c *hubClient) TestWakeup(ctx context.Context, id string) (WakeupTestResponse, error) {
-	var out WakeupTestResponse
-	err := c.postJSON(ctx, "/api/v1/wakeups/"+url.PathEscape(id)+"/test", struct{}{}, &out)
-	return out, err
+	return postInto[WakeupTestResponse](c, ctx, "/api/v1/wakeups/"+url.PathEscape(id)+"/test", struct{}{})
 }
-
 func (c *hubClient) ListWakeupEvents(ctx context.Context, limit int) ([]models.WakeupEvent, error) {
 	params := url.Values{}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
-	}
-	var out struct {
-		Events []models.WakeupEvent `json:"events"`
-	}
-	if err := c.getJSON(ctx, "/api/v1/wakeups/events", params, &out, ""); err != nil {
-		return nil, err
-	}
-	return nonNilSlice(out.Events), nil
+	setPositiveInt(params, "limit", limit)
+	return getListParams[models.WakeupEvent](c, ctx, "/api/v1/wakeups/events", "events", params)
 }
-
 func (c *hubClient) ResolveHostID(ctx context.Context, hostRef string) (string, error) {
 	ref := strings.TrimSpace(hostRef)
 	if ref == "" {
@@ -1508,7 +1187,6 @@ func (c *hubClient) ResolveHostID(ctx context.Context, hostRef string) (string, 
 			return h.ID, nil
 		}
 	}
-
 	exact := make([]models.Host, 0)
 	for _, h := range hosts {
 		if strings.EqualFold(strings.TrimSpace(h.Hostname), ref) {
@@ -1527,7 +1205,6 @@ func (c *hubClient) ResolveHostID(ctx context.Context, hostRef string) (string, 
 		}
 		return "", fmt.Errorf("host %q is ambiguous: multiple hosts share that hostname (IDs: %s)", ref, strings.Join(ids, ", "))
 	}
-
 	lowerRef := strings.ToLower(ref)
 	var matches []models.Host
 	for _, h := range hosts {
@@ -1548,7 +1225,6 @@ func (c *hubClient) ResolveHostID(ctx context.Context, hostRef string) (string, 
 		return "", fmt.Errorf("host %q is ambiguous: %s", ref, strings.Join(names, ", "))
 	}
 }
-
 func (c *hubClient) StartDeviceAuth(ctx context.Context, clientID, scope string) (DeviceAuthResponse, error) {
 	var out DeviceAuthResponse
 	body := map[string]string{"client_id": clientID, "scope": scope}
@@ -1564,7 +1240,6 @@ func (c *hubClient) StartDeviceAuth(ctx context.Context, clientID, scope string)
 	}
 	return out, nil
 }
-
 func (c *hubClient) PollDeviceToken(ctx context.Context, deviceCode, clientID string) (OAuthTokenResponse, string, error) {
 	var out OAuthTokenResponse
 	body := map[string]string{
@@ -1588,7 +1263,6 @@ func (c *hubClient) PollDeviceToken(ctx context.Context, deviceCode, clientID st
 	}
 	return out, "", nil
 }
-
 func (c *hubClient) RefreshOAuthToken(ctx context.Context, refreshToken string) (OAuthTokenResponse, error) {
 	var out OAuthTokenResponse
 	body := map[string]string{"grant_type": "refresh_token", "refresh_token": refreshToken}
@@ -1604,7 +1278,6 @@ func (c *hubClient) RefreshOAuthToken(ctx context.Context, refreshToken string) 
 	}
 	return out, nil
 }
-
 func (c *hubClient) RevokeOAuthToken(ctx context.Context, token string) error {
 	if strings.TrimSpace(token) == "" {
 		return nil
@@ -1619,55 +1292,24 @@ func (c *hubClient) RevokeOAuthToken(ctx context.Context, token string) error {
 	}
 	return nil
 }
-
 func (c *hubClient) ListWorkspaces(ctx context.Context) ([]models.WorkspaceSummary, error) {
-	data, err := c.do(ctx, http.MethodGet, "/api/v1/workspaces", nil, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	return decodeList[models.WorkspaceSummary](data, "workspaces")
+	return getListParams[models.WorkspaceSummary](c, ctx, "/api/v1/workspaces", "workspaces", nil)
 }
-
 func (c *hubClient) CreateWorkspace(ctx context.Context, name, slug string) (models.Workspace, error) {
-	body := map[string]string{"name": name, "slug": slug}
-	data, err := c.do(ctx, http.MethodPost, "/api/v1/workspaces", nil, body, "")
-	if err != nil {
-		return models.Workspace{}, err
-	}
-	return decodeObject[models.Workspace](data, "workspace")
+	return doKeyed[models.Workspace](c, ctx, http.MethodPost, "/api/v1/workspaces", "workspace", map[string]string{"name": name, "slug": slug})
 }
-
 func (c *hubClient) DeleteWorkspace(ctx context.Context, id string) error {
-	_, err := c.do(ctx, http.MethodDelete, "/api/v1/workspaces/"+url.PathEscape(id), nil, nil, "")
-	return err
+	return delPath(c, ctx, "/api/v1/workspaces/"+url.PathEscape(id))
 }
-
 func (c *hubClient) MoveHost(ctx context.Context, hostID, targetWorkspace string) (MoveHostResponse, error) {
-	body := map[string]string{"target_workspace_id": targetWorkspace}
-	data, err := c.do(ctx, http.MethodPost, "/api/v1/hosts/"+url.PathEscape(hostID)+"/move", nil, body, "")
-	if err != nil {
-		return MoveHostResponse{}, err
-	}
-	return decodeObject[MoveHostResponse](data, "")
+	return doKeyed[MoveHostResponse](c, ctx, http.MethodPost, "/api/v1/hosts/"+url.PathEscape(hostID)+"/move", "", map[string]string{"target_workspace_id": targetWorkspace})
 }
-
 func (c *hubClient) ListRoles(ctx context.Context) ([]models.WorkspaceRole, error) {
-	data, err := c.do(ctx, http.MethodGet, "/api/v1/roles", nil, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	return decodeList[models.WorkspaceRole](data, "roles")
+	return getListParams[models.WorkspaceRole](c, ctx, "/api/v1/roles", "roles", nil)
 }
-
 func (c *hubClient) CreateRole(ctx context.Context, name, description string, permissions []string) (models.WorkspaceRole, error) {
-	body := map[string]any{"name": name, "description": description, "permissions": permissions}
-	data, err := c.do(ctx, http.MethodPost, "/api/v1/roles", nil, body, "")
-	if err != nil {
-		return models.WorkspaceRole{}, err
-	}
-	return decodeObject[models.WorkspaceRole](data, "role")
+	return doKeyed[models.WorkspaceRole](c, ctx, http.MethodPost, "/api/v1/roles", "role", map[string]any{"name": name, "description": description, "permissions": permissions})
 }
-
 func (c *hubClient) UpdateRole(ctx context.Context, id string, name, description *string, permissions *[]string) (models.WorkspaceRole, error) {
 	body := map[string]any{}
 	if name != nil {
@@ -1679,81 +1321,34 @@ func (c *hubClient) UpdateRole(ctx context.Context, id string, name, description
 	if permissions != nil {
 		body["permissions"] = *permissions
 	}
-	data, err := c.do(ctx, http.MethodPatch, "/api/v1/roles/"+url.PathEscape(id), nil, body, "")
-	if err != nil {
-		return models.WorkspaceRole{}, err
-	}
-	return decodeObject[models.WorkspaceRole](data, "role")
+	return doKeyed[models.WorkspaceRole](c, ctx, http.MethodPatch, "/api/v1/roles/"+url.PathEscape(id), "role", body)
 }
-
 func (c *hubClient) DeleteRole(ctx context.Context, id string) error {
-	_, err := c.do(ctx, http.MethodDelete, "/api/v1/roles/"+url.PathEscape(id), nil, nil, "")
-	return err
+	return delPath(c, ctx, "/api/v1/roles/"+url.PathEscape(id))
 }
-
 func (c *hubClient) ListMembers(ctx context.Context) ([]models.WorkspaceMember, error) {
-	data, err := c.do(ctx, http.MethodGet, "/api/v1/members", nil, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	return decodeList[models.WorkspaceMember](data, "members")
+	return getListParams[models.WorkspaceMember](c, ctx, "/api/v1/members", "members", nil)
 }
-
 func (c *hubClient) SetMemberRole(ctx context.Context, userID, roleRef string) (models.WorkspaceMember, error) {
-	body := map[string]string{}
-	if strings.HasPrefix(roleRef, "rol_") {
-		body["role_id"] = roleRef
-	} else {
-		body["role_name"] = roleRef
-	}
-	data, err := c.do(ctx, http.MethodPatch, "/api/v1/members/"+url.PathEscape(userID), nil, body, "")
-	if err != nil {
-		return models.WorkspaceMember{}, err
-	}
-	return decodeObject[models.WorkspaceMember](data, "member")
+	return doKeyed[models.WorkspaceMember](c, ctx, http.MethodPatch, "/api/v1/members/"+url.PathEscape(userID), "member", roleBody(roleRef))
 }
-
 func (c *hubClient) RemoveMember(ctx context.Context, userID string) error {
-	_, err := c.do(ctx, http.MethodDelete, "/api/v1/members/"+url.PathEscape(userID), nil, nil, "")
-	return err
+	return delPath(c, ctx, "/api/v1/members/"+url.PathEscape(userID))
 }
-
 func (c *hubClient) ListInvites(ctx context.Context) ([]models.WorkspaceInvite, error) {
-	data, err := c.do(ctx, http.MethodGet, "/api/v1/invites", nil, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	return decodeList[models.WorkspaceInvite](data, "invites")
+	return getListParams[models.WorkspaceInvite](c, ctx, "/api/v1/invites", "invites", nil)
 }
-
 func (c *hubClient) CreateInvite(ctx context.Context, email, roleRef string, ttlHours int) (CreateInviteResponse, error) {
-	body := map[string]any{"email": email, "ttl_hours": ttlHours}
-	if strings.HasPrefix(roleRef, "rol_") {
-		body["role_id"] = roleRef
-	} else {
-		body["role_name"] = roleRef
-	}
-	data, err := c.do(ctx, http.MethodPost, "/api/v1/invites", nil, body, "")
-	if err != nil {
-		return CreateInviteResponse{}, err
-	}
-	return decodeObject[CreateInviteResponse](data, "")
+	body := roleBody(roleRef)
+	body["email"], body["ttl_hours"] = email, ttlHours
+	return doKeyed[CreateInviteResponse](c, ctx, http.MethodPost, "/api/v1/invites", "", body)
 }
-
 func (c *hubClient) RevokeInvite(ctx context.Context, id string) error {
-	_, err := c.do(ctx, http.MethodDelete, "/api/v1/invites/"+url.PathEscape(id), nil, nil, "")
-	return err
+	return delPath(c, ctx, "/api/v1/invites/"+url.PathEscape(id))
 }
-
 func (c *hubClient) AcceptInvite(ctx context.Context, token, password string) (AcceptInviteResponse, error) {
-	body := map[string]string{"token": token, "password": password}
-	data, err := c.do(ctx, http.MethodPost, "/api/v1/invites/accept", nil, body, "")
-	if err != nil {
-		return AcceptInviteResponse{}, err
-	}
-	return decodeObject[AcceptInviteResponse](data, "")
+	return doKeyed[AcceptInviteResponse](c, ctx, http.MethodPost, "/api/v1/invites/accept", "", map[string]string{"token": token, "password": password})
 }
-
 func (c *hubClient) getJSON(ctx context.Context, path string, params url.Values, out any, accept string) error {
 	data, err := c.do(ctx, http.MethodGet, path, params, nil, accept)
 	if err != nil {
@@ -1761,7 +1356,6 @@ func (c *hubClient) getJSON(ctx context.Context, path string, params url.Values,
 	}
 	return decodeAPIResponse(data, out)
 }
-
 func (c *hubClient) postJSON(ctx context.Context, path string, body, out any) error {
 	data, err := c.do(ctx, http.MethodPost, path, nil, body, "")
 	if err != nil {
@@ -1769,17 +1363,14 @@ func (c *hubClient) postJSON(ctx context.Context, path string, body, out any) er
 	}
 	return decodeAPIResponse(data, out)
 }
-
 func (c *hubClient) do(ctx context.Context, method, path string, params url.Values, body any, accept string) ([]byte, error) {
 	return c.doWithHeaders(ctx, method, path, params, body, accept, nil)
 }
-
 func (c *hubClient) doWithHeaders(ctx context.Context, method, path string, params url.Values, body any, accept string, headers map[string]string) ([]byte, error) {
 	baseURL, _, _, _ := c.authSnapshot()
 	if err := validateServerURL(baseURL); err != nil {
 		return nil, err
 	}
-
 	authenticated := strings.HasPrefix(path, "/api/v1/")
 	proactiveRefreshed := false
 	if authenticated && c.shouldRefresh() {
@@ -1790,12 +1381,10 @@ func (c *hubClient) doWithHeaders(ctx context.Context, method, path string, para
 		}
 		proactiveRefreshed = err == nil
 	}
-
 	data, status, err := c.sendWithHeaders(ctx, method, path, params, body, accept, headers)
 	if err != nil {
 		return nil, err
 	}
-
 	if status == http.StatusUnauthorized && authenticated && !proactiveRefreshed && c.hasRefreshToken() {
 		if rerr := c.refreshTokens(ctx); errors.Is(rerr, errTokenPersist) {
 			return nil, rerr
@@ -1806,28 +1395,23 @@ func (c *hubClient) doWithHeaders(ctx context.Context, method, path string, para
 			}
 		}
 	}
-
 	if status < 200 || status >= 300 {
 		return nil, newAPIError(status, data)
 	}
 	return data, nil
 }
-
 func (c *hubClient) send(ctx context.Context, method, path string, params url.Values, body any, accept string) ([]byte, int, error) {
 	return c.sendWithHeaders(ctx, method, path, params, body, accept, nil)
 }
-
 func (c *hubClient) sendWithHeaders(ctx context.Context, method, path string, params url.Values, body any, accept string, headers map[string]string) ([]byte, int, error) {
 	return c.sendWithClient(ctx, c.httpClient, method, path, params, body, accept, headers)
 }
-
 func (c *hubClient) sendWithClient(ctx context.Context, client *http.Client, method, path string, params url.Values, body any, accept string, headers map[string]string) ([]byte, int, error) {
 	baseURL, workspace, bearer, apiKey := c.authSnapshot()
 	endpoint := baseURL + path
 	if len(params) > 0 {
 		endpoint += "?" + params.Encode()
 	}
-
 	var payload io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -1836,7 +1420,6 @@ func (c *hubClient) sendWithClient(ctx context.Context, client *http.Client, met
 		}
 		payload = bytes.NewReader(encoded)
 	}
-
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, payload)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s %s: %w", method, path, err)
@@ -1863,13 +1446,11 @@ func (c *hubClient) sendWithClient(ctx context.Context, client *http.Client, met
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
-
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
-
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("read response: %w", err)
@@ -1902,7 +1483,6 @@ func decodeAPIErrorPayload(data []byte) (apiErrorPayload, bool) {
 	}
 	return payload, true
 }
-
 func newAPIError(status int, data []byte) *APIError {
 	payload, decoded := decodeAPIErrorPayload(data)
 	return &APIError{
@@ -1911,19 +1491,16 @@ func newAPIError(status int, data []byte) *APIError {
 		Code:       apiErrorCodeFromPayload(payload, decoded),
 	}
 }
-
 func apiErrorCodeFromPayload(payload apiErrorPayload, decoded bool) string {
 	if decoded {
 		return strings.TrimSpace(payload.Error)
 	}
 	return ""
 }
-
 func apiErrorMessage(status int, data []byte) string {
 	payload, decoded := decodeAPIErrorPayload(data)
 	return apiErrorMessageFromPayload(status, data, payload, decoded)
 }
-
 func apiErrorMessageFromPayload(status int, data []byte, payload apiErrorPayload, decoded bool) string {
 	if decoded {
 		if msg := strings.TrimSpace(payload.ErrorDescription); msg != "" {
@@ -1938,7 +1515,6 @@ func apiErrorMessageFromPayload(status int, data []byte, payload apiErrorPayload
 	}
 	return http.StatusText(status)
 }
-
 func shortenMessage(s string) string {
 	s = strings.TrimSpace(s)
 	runes := []rune(s)
@@ -1947,7 +1523,6 @@ func shortenMessage(s string) string {
 	}
 	return s
 }
-
 func decodeAPIResponse(data []byte, out any) error {
 	if out == nil {
 		return nil
@@ -1957,7 +1532,6 @@ func decodeAPIResponse(data []byte, out any) error {
 	}
 	return nil
 }
-
 func decodeList[T any](data []byte, key string) ([]T, error) {
 	var env map[string]json.RawMessage
 	if err := json.Unmarshal(data, &env); err == nil {
@@ -1983,7 +1557,6 @@ func decodeList[T any](data []byte, key string) ([]T, error) {
 	}
 	return nil, fmt.Errorf("decode response: unexpected list shape")
 }
-
 func decodeObject[T any](data []byte, key string) (T, error) {
 	var out T
 	var env map[string]json.RawMessage
@@ -2000,16 +1573,558 @@ func decodeObject[T any](data []byte, key string) (T, error) {
 	}
 	return out, nil
 }
-
 func nonNilSlice[T any](in []T) []T {
 	if in == nil {
 		return []T{}
 	}
 	return in
 }
-
+func getInto[T any](c *hubClient, ctx context.Context, path string, params url.Values) (out T, err error) {
+	err = c.getJSON(ctx, path, params, &out, "")
+	return
+}
+func postInto[T any](c *hubClient, ctx context.Context, path string, body any) (out T, err error) {
+	err = c.postJSON(ctx, path, body, &out)
+	return
+}
+func doKeyed[T any](c *hubClient, ctx context.Context, method, path, key string, body any) (T, error) {
+	data, err := c.do(ctx, method, path, nil, body, "")
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return decodeObject[T](data, key)
+}
+func getListParams[T any](c *hubClient, ctx context.Context, path, key string, params url.Values) ([]T, error) {
+	data, err := c.do(ctx, http.MethodGet, path, params, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeList[T](data, key)
+}
+func delPath(c *hubClient, ctx context.Context, path string) error {
+	_, err := c.do(ctx, http.MethodDelete, path, nil, nil, "")
+	return err
+}
+func setPositiveInt(p url.Values, key string, v int) {
+	if v > 0 {
+		p.Set(key, strconv.Itoa(v))
+	}
+}
+func setParams(p url.Values, kv ...string) {
+	for i := 0; i+1 < len(kv); i += 2 {
+		setQueryParam(p, kv[i], kv[i+1])
+	}
+}
+func getKeyedList[T any](c *hubClient, ctx context.Context, path, key string, params url.Values) ([]T, error) {
+	data, err := c.do(ctx, http.MethodGet, path, params, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	var env map[string]json.RawMessage
+	_ = json.Unmarshal(data, &env)
+	var out []T
+	if err := json.Unmarshal(env[key], &out); err == nil {
+		return nonNilSlice(out), nil
+	}
+	return getListParams[T](c, ctx, path, key, params)
+}
+func doTags(c *hubClient, ctx context.Context, method, path string, body any) (map[string]string, error) {
+	data, err := c.do(ctx, method, path, nil, body, "")
+	if err != nil {
+		return nil, err
+	}
+	return decodeTags(data)
+}
+func roleBody(roleRef string) map[string]any {
+	if strings.HasPrefix(roleRef, "rol_") {
+		return map[string]any{"role_id": roleRef}
+	}
+	return map[string]any{"role_name": roleRef}
+}
+func findBy[A any](list []A, name string, getName func(A) string) *A {
+	if i := slices.IndexFunc(list, func(v A) bool { return strings.EqualFold(getName(v), name) }); i >= 0 {
+		return &list[i]
+	}
+	return nil
+}
+func mapSlice[A, B any](in []A, fn func(A) B) []B {
+	out := make([]B, 0, len(in))
+	for _, v := range in {
+		out = append(out, fn(v))
+	}
+	return out
+}
+func sortedStrings(v []string) []string { return slices.Sorted(slices.Values(v)) }
 func setQueryParam(params url.Values, key, value string) {
 	if v := strings.TrimSpace(value); v != "" {
 		params.Set(key, v)
 	}
 }
+func sanitizeExportURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if raw == "" || err != nil || config.IsDeclarativeMasked(raw) || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	u.User, u.RawQuery, u.ForceQuery, u.Fragment = nil, "", false, ""
+	return u.String()
+}
+func exportConfig(cfg map[string]string, keys []string) map[string]string {
+	out := map[string]string{}
+	for _, k := range keys {
+		v, ok := cfg[k]
+		if !ok || config.IsDeclarativeSecretKey(k) || config.IsDeclarativeMasked(v) {
+			continue
+		}
+		if !exportURLKeys[k] {
+			out[k] = v
+		} else if s := sanitizeExportURL(v); s != "" {
+			out[k] = s
+		}
+	}
+	return out
+}
+func jsonOut[T any](in any) (out T) {
+	raw, _ := json.Marshal(in)
+	_ = json.Unmarshal(raw, &out)
+	return
+}
+func declPolicyFromModel(p models.Policy) *config.DeclarativePolicy {
+	out := addr(jsonOut[config.DeclarativePolicy](p))
+	if sg := out.ScanGate; sg != nil && sg.Exceptions != nil {
+		active := slices.DeleteFunc(*sg.Exceptions, func(ex models.ScanException) bool { return !ex.ExpiresAt.After(time.Now().UTC()) })
+		sg.Exceptions = nil
+		if len(active) > 0 {
+			sg.Exceptions = &active
+		}
+	}
+	return out
+}
+func declChannelFromModel(ch models.AlertChannel) config.DeclarativeAlertChannel {
+	out := jsonOut[config.DeclarativeAlertChannel](ch)
+	out.Workspace, out.Config = ch.WorkspaceID, exportConfig(ch.Config, alertExportKeys[strings.ToLower(string(ch.Type))])
+	return out
+}
+func declWakeupFromModel(wk models.AgentWakeup) config.DeclarativeWakeup {
+	out := jsonOut[config.DeclarativeWakeup](wk)
+	out.Workspace, out.Config = wk.WorkspaceID, exportConfig(wk.Config, wakeupExportKeys[strings.ToLower(string(wk.TargetType))])
+	return out
+}
+func declRolesFromModels(wsID string, roles []models.WorkspaceRole) []config.DeclarativeRole {
+	kept := slices.DeleteFunc(slices.Clone(roles), func(r models.WorkspaceRole) bool { _, system := models.SystemRolePermissions(r.Name); return system })
+	return mapSlice(kept, func(r models.WorkspaceRole) config.DeclarativeRole {
+		return config.DeclarativeRole{Workspace: wsID, Name: r.Name, Description: r.Description, Permissions: sortedStrings(r.Permissions)}
+	})
+}
+
+type configPlanItem struct {
+	Kind, Action, Workspace, Name string
+	Err                           error
+}
+type configRuntimeError struct{ error }
+
+func (e configRuntimeError) Unwrap() error { return e.error }
+
+type httpDeclarativeStore struct {
+	c                 *hubClient
+	dryRun            bool
+	items             []configPlanItem
+	ws                map[string]models.WorkspaceSummary
+	existed, failedWS map[string]bool
+	roles             map[string][]models.WorkspaceRole
+	chans             map[string][]models.AlertChannel
+	wakeups           map[string][]models.AgentWakeup
+	policies          map[string]*config.DeclarativePolicy
+	preserved         map[string]map[string]bool
+	prepareErr        error
+}
+
+func newHTTPDeclarativeStore(c *hubClient, dryRun bool) *httpDeclarativeStore {
+	return &httpDeclarativeStore{c: c, dryRun: dryRun, existed: map[string]bool{}, failedWS: map[string]bool{}, roles: map[string][]models.WorkspaceRole{},
+		chans: map[string][]models.AlertChannel{}, wakeups: map[string][]models.AgentWakeup{}, policies: map[string]*config.DeclarativePolicy{}, preserved: map[string]map[string]bool{}}
+}
+func blankMaskedSecrets(cfg map[string]string) map[string]string {
+	out := maps.Clone(cfg)
+	for k, v := range out {
+		if config.IsDeclarativeSecretKey(k) && config.IsDeclarativeMasked(v) {
+			out[k] = ""
+		}
+	}
+	return out
+}
+func (s *httpDeclarativeStore) preserveConfig(key string, raw, existing map[string]string) {
+	out := map[string]bool{}
+	for _, k := range strings.Fields("routing_key secret bot_token password auth_header webhook_url token bearer_token webhook_secret") {
+		if config.IsDeclarativeUnresolvedEnv(raw[k]) {
+			continue
+		}
+		masked := config.IsDeclarativeMasked(raw[k])
+		out[k] = raw[k] == "" || masked
+		if _, ok := existing[k]; ok && masked {
+			raw[k] = ""
+		}
+	}
+	s.preserved[key] = out
+}
+func configsMatch(incoming, existing map[string]string) bool {
+	out := map[string]string{}
+	maps.Copy(out, existing)
+	for k, v := range incoming {
+		if !config.IsDeclarativeMasked(v) && !(exportURLKeys[k] && v != "" && existing[k] != "" && v == sanitizeExportURL(existing[k])) {
+			out[k] = v
+		}
+	}
+	return maps.Equal(existing, out)
+}
+func alertChannelEqual(e, d models.AlertChannel, desired map[string]string) bool {
+	orig := e.Config
+	e.ID, e.WorkspaceID, e.CreatedAt, e.UpdatedAt, e.Config = "", "", time.Time{}, time.Time{}, nil
+	d.ID, d.WorkspaceID, d.CreatedAt, d.UpdatedAt, d.Config = "", "", time.Time{}, time.Time{}, nil
+	return reflect.DeepEqual(e, d) && configsMatch(desired, orig)
+}
+func wakeupEqual(e, d models.AgentWakeup, desired map[string]string) bool {
+	orig := e.Config
+	e.ID, e.WorkspaceID, e.CreatedAt, e.UpdatedAt, e.Config = "", "", time.Time{}, time.Time{}, nil
+	d.ID, d.WorkspaceID, d.CreatedAt, d.UpdatedAt, d.Config = "", "", time.Time{}, time.Time{}, nil
+	e.DelegatedByType, e.DelegatedByUserID, e.DelegatedByKeyID, e.DelegatedPerms = "", "", "", nil
+	d.DelegatedByType, d.DelegatedByUserID, d.DelegatedByKeyID, d.DelegatedPerms = "", "", "", nil
+	return reflect.DeepEqual(e, d) && configsMatch(desired, orig)
+}
+func policiesEqual(a, b models.Policy) bool {
+	a.UpdatedAt, b.UpdatedAt = time.Time{}, time.Time{}
+	a.RuntimeAllowlist, b.RuntimeAllowlist = append([]string{}, a.RuntimeAllowlist...), append([]string{}, b.RuntimeAllowlist...)
+	a.CanaryPaths, b.CanaryPaths = append([]string{}, a.CanaryPaths...), append([]string{}, b.CanaryPaths...)
+	ra, _ := json.Marshal(a)
+	rb, _ := json.Marshal(b)
+	return bytes.Equal(ra, rb)
+}
+func policyReqFromDecl(p models.Policy, dp *config.DeclarativePolicy) PolicyUpdateRequest {
+	req := jsonOut[PolicyUpdateRequest](dp)
+	if dp == nil {
+		return req
+	}
+	fillPatch(reflect.ValueOf(&req).Elem(), reflect.ValueOf(p))
+	if dp.Storm != nil {
+		req.Storm = addr(jsonOut[StormPolicyPatch](dp.Storm))
+	}
+	return req
+}
+func fillPatch(dst, src reflect.Value) {
+	for i := 0; i < dst.NumField(); i++ {
+		df := dst.Field(i)
+		if df.IsNil() {
+			continue
+		}
+		sf := src.FieldByName(dst.Type().Field(i).Name)
+		if sf.Kind() == reflect.Pointer && sf.IsNil() {
+			df.Elem().SetZero()
+			if df.Elem().Kind() != reflect.Struct {
+				df.SetZero()
+			}
+			continue
+		}
+		if sf.Kind() == reflect.Pointer {
+			sf = sf.Elem()
+		}
+		switch {
+		case sf.Kind() == reflect.Struct:
+			fillPatch(df.Elem(), sf)
+		case sf.Kind() == reflect.Slice:
+			df.Elem().Set(reflect.AppendSlice(reflect.MakeSlice(df.Elem().Type(), 0, sf.Len()), sf))
+		default:
+			df.Elem().Set(sf.Convert(df.Elem().Type()))
+		}
+	}
+}
+func (s *httpDeclarativeStore) record(kind, action, ws, name string, err error) error {
+	s.items = append(s.items, configPlanItem{kind, action, ws, name, err})
+	return nil
+}
+func (s *httpDeclarativeStore) upsert(kind, ws, name string, exists, same bool, write func() error) error {
+	if s.failedWS[ws] {
+		return s.record(kind, "failed", ws, name, errWorkspaceFailed)
+	}
+	action := map[bool]string{true: "created", false: map[bool]string{true: "unchanged", false: "updated"}[same]}[!exists]
+	if action != "unchanged" && !s.dryRun {
+		if err := write(); err != nil {
+			return s.record(kind, "failed", ws, name, err)
+		}
+	}
+	return s.record(kind, action, ws, name, nil)
+}
+func (s *httpDeclarativeStore) loadWS(ctx context.Context) error {
+	if s.ws != nil {
+		return nil
+	}
+	list, err := s.c.ListWorkspaces(ctx)
+	if err != nil {
+		return err
+	}
+	s.ws, s.existed = map[string]models.WorkspaceSummary{}, map[string]bool{}
+	for _, w := range list {
+		id := strings.ToLower(w.ID)
+		s.ws[id], s.existed[w.ID] = w, true
+		for _, k := range []string{strings.ToLower(strings.TrimSpace(w.Name)), strings.TrimPrefix(id, "ws_")} {
+			if _, ok := s.ws[k]; k != "" && !ok {
+				s.ws[k] = w
+			}
+		}
+	}
+	return nil
+}
+func (s *httpDeclarativeStore) lookupWS(ctx context.Context, ref string) (*models.Workspace, error) {
+	if err := s.loadWS(ctx); err != nil {
+		return nil, configRuntimeError{err}
+	}
+	if w, ok := s.ws[strings.ToLower(strings.TrimSpace(ref))]; ok {
+		return &models.Workspace{ID: w.ID, Name: w.Name}, nil
+	}
+	return nil, models.ErrNotFound
+}
+func (s *httpDeclarativeStore) GetWorkspace(ctx context.Context, id string) (*models.Workspace, error) {
+	return s.lookupWS(ctx, id)
+}
+func (s *httpDeclarativeStore) GetWorkspaceByName(ctx context.Context, name string) (*models.Workspace, error) {
+	return s.lookupWS(ctx, name)
+}
+func (s *httpDeclarativeStore) EnsureWorkspace(ctx context.Context, ws models.Workspace) error {
+	if err := s.loadWS(ctx); err != nil {
+		return configRuntimeError{err}
+	}
+	if s.existed[ws.ID] {
+		return s.record("workspace", "unchanged", ws.ID, ws.Name, nil)
+	}
+	slug, ok := strings.CutPrefix(ws.ID, "ws_")
+	if !ok || slug == "" || strings.Trim(slug, "abcdefghijklmnopqrstuvwxyz0123456789_-") != "" {
+		s.failedWS[ws.ID] = true
+		return s.record("workspace", "failed", ws.ID, ws.Name, fmt.Errorf("workspace %q cannot be created by the API (id must be ws_<slug>)", ws.ID))
+	}
+	if !s.dryRun {
+		if created, err := s.c.CreateWorkspace(ctx, ws.Name, slug); err != nil || created.ID != ws.ID {
+			s.failedWS[ws.ID] = true
+			if err == nil {
+				err = fmt.Errorf("created workspace id %q did not match %q", created.ID, ws.ID)
+			}
+			return s.record("workspace", "failed", ws.ID, ws.Name, err)
+		}
+	}
+	s.ws[strings.ToLower(ws.ID)] = models.WorkspaceSummary{ID: ws.ID, Name: ws.Name}
+	return s.record("workspace", "created", ws.ID, ws.Name, nil)
+}
+func (s *httpDeclarativeStore) GetPolicy(ctx context.Context, wsID string) (*models.Policy, error) {
+	if err := s.loadWS(ctx); err != nil {
+		return nil, configRuntimeError{err}
+	}
+	if !s.existed[wsID] {
+		return nil, models.ErrNotFound
+	}
+	p, err := s.c.withWorkspace(wsID).GetPolicy(ctx)
+	if err != nil {
+		return nil, configRuntimeError{err}
+	}
+	return &p, nil
+}
+func (s *httpDeclarativeStore) UpsertPolicy(ctx context.Context, p models.Policy) error {
+	ws, existing := p.WorkspaceID, models.DefaultPolicy(p.WorkspaceID)
+	if s.existed[ws] {
+		got, err := s.GetPolicy(ctx, ws)
+		if err != nil {
+			return s.record("policy", "failed", ws, ws, err)
+		}
+		existing = *got
+	}
+	return s.upsert("policy", ws, ws, true, policiesEqual(p, existing), func() error {
+		return ignoreFirst(s.c.withWorkspace(ws).UpdatePolicy(ctx, policyReqFromDecl(p, s.policies[ws])))
+	})
+}
+func loadList[T any](ctx context.Context, s *httpDeclarativeStore, wsID string, cache map[string][]T, fetch func(string) ([]T, error), scrub func(*T)) ([]T, error) {
+	if list, ok := cache[wsID]; ok {
+		return list, nil
+	}
+	if err := s.loadWS(ctx); err != nil {
+		return nil, configRuntimeError{err}
+	}
+	raw := []T{}
+	if s.existed[wsID] {
+		var err error
+		if raw, err = fetch(wsID); err != nil {
+			return nil, configRuntimeError{err}
+		}
+	}
+	for i := range raw {
+		scrub(&raw[i])
+	}
+	cache[wsID] = raw
+	return raw, nil
+}
+func (s *httpDeclarativeStore) GetWorkspaceRoleByName(ctx context.Context, wsID, name string) (*models.WorkspaceRole, error) {
+	if _, err := loadList(ctx, s, wsID, s.roles, func(id string) ([]models.WorkspaceRole, error) { return s.c.withWorkspace(id).ListRoles(ctx) }, func(*models.WorkspaceRole) {}); err != nil {
+		return nil, configRuntimeError{err}
+	}
+	if r := findBy(s.roles[wsID], name, func(v models.WorkspaceRole) string { return v.Name }); r != nil && !r.IsSystem {
+		return r, nil
+	}
+	return nil, models.ErrNotFound
+}
+func (s *httpDeclarativeStore) CreateWorkspaceRole(ctx context.Context, r models.WorkspaceRole) error {
+	return s.upsert("role", r.WorkspaceID, r.Name, false, false, func() error {
+		return ignoreFirst(s.c.withWorkspace(r.WorkspaceID).CreateRole(ctx, r.Name, r.Description, r.Permissions))
+	})
+}
+func (s *httpDeclarativeStore) UpdateWorkspaceRole(ctx context.Context, r models.WorkspaceRole) error {
+	e := findBy(s.roles[r.WorkspaceID], r.Name, func(v models.WorkspaceRole) string { return v.Name })
+	same := e != nil && e.Description == r.Description && slices.Equal(sortedStrings(e.Permissions), sortedStrings(r.Permissions))
+	perms := r.Permissions
+	return s.upsert("role", r.WorkspaceID, r.Name, true, same, func() error {
+		return ignoreFirst(s.c.withWorkspace(r.WorkspaceID).UpdateRole(ctx, r.ID, nil, &r.Description, &perms))
+	})
+}
+func (s *httpDeclarativeStore) ListAlertChannels(ctx context.Context, wsID string) ([]models.AlertChannel, error) {
+	return loadList(ctx, s, wsID, s.chans, func(id string) ([]models.AlertChannel, error) { return s.c.withWorkspace(id).ListAlertChannels(ctx) }, func(ch *models.AlertChannel) { ch.Config = blankMaskedSecrets(ch.Config) })
+}
+func (s *httpDeclarativeStore) UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error {
+	ws, name := ch.WorkspaceID, ch.Name
+	if s.failedWS[ws] {
+		return s.record("alert_channel", "failed", ws, name, errWorkspaceFailed)
+	}
+	existing := findBy(s.chans[ws], name, func(c models.AlertChannel) string { return c.Name })
+	var existingCfg map[string]string
+	if existing != nil {
+		existingCfg = existing.Config
+	}
+	desired := s.outgoingConfig("alert_channel\x00"+ws+"\x00"+strings.ToLower(strings.TrimSpace(name)), ch.Config, existingCfg)
+	if existing != nil && alertChannelEqual(*existing, ch, desired) {
+		return s.record("alert_channel", "unchanged", ws, name, nil)
+	}
+	action := map[bool]string{true: "created", false: "updated"}[existing == nil]
+	if s.dryRun {
+		return s.record("alert_channel", action, ws, name, nil)
+	}
+	enabled, minSev, mode := ch.Enabled, string(ch.MinSeverity), ch.RouteOptions.PayloadMode
+	req := AlertChannelUpsertRequest{Name: name, Type: string(ch.Type), Enabled: &enabled, MinSeverity: &minSev, HostTags: &ch.RouteOptions.HostTags, Categories: &ch.RouteOptions.Categories, CooldownMinutes: optionalInt{Set: true, Value: ch.CooldownMinutes}, TimeoutSeconds: ch.RouteOptions.TimeoutSeconds, PayloadMode: &mode, Config: desired}
+	if existing != nil {
+		req.ID = existing.ID
+	}
+	_, unchanged, err := s.c.withWorkspace(ws).upsertAlertChannelWithStatus(ctx, req)
+	if err != nil {
+		return s.record("alert_channel", "failed", ws, name, err)
+	}
+	if unchanged {
+		action = "unchanged"
+	}
+	return s.record("alert_channel", action, ws, name, nil)
+}
+func (s *httpDeclarativeStore) ListAgentWakeups(ctx context.Context, wsID string) ([]models.AgentWakeup, error) {
+	return loadList(ctx, s, wsID, s.wakeups, func(id string) ([]models.AgentWakeup, error) { return s.c.withWorkspace(id).ListWakeups(ctx) }, func(wk *models.AgentWakeup) { wk.Config = blankMaskedSecrets(wk.Config) })
+}
+func (s *httpDeclarativeStore) UpsertAgentWakeup(ctx context.Context, w models.AgentWakeup) error {
+	ws, name := w.WorkspaceID, w.Name
+	existing := findBy(s.wakeups[ws], name, func(v models.AgentWakeup) string { return v.Name })
+	var existingCfg map[string]string
+	if existing != nil {
+		existingCfg = existing.Config
+	}
+	desired := s.outgoingConfig("wakeup\x00"+ws+"\x00"+strings.ToLower(strings.TrimSpace(name)), w.Config, existingCfg)
+	same := existing != nil && wakeupEqual(*existing, w, desired)
+	return s.upsert("wakeup", ws, name, existing != nil, same, func() error {
+		enabled, minSev, cooldown, maxPer, include, mode := w.Enabled, string(w.MinSeverity), w.CooldownMinutes, w.MaxPerHour, w.IncludeMCPToken, w.RouteOptions.PayloadMode
+		req := WakeupUpsertRequest{Name: name, TargetType: string(w.TargetType), Enabled: &enabled, MinSeverity: minSev, HostTags: &w.RouteOptions.HostTags, Categories: &w.RouteOptions.Categories, CooldownMinutes: &cooldown, MaxPerHour: &maxPer, IncludeMCPToken: include, RepeatMode: w.RepeatMode, Events: w.Events, TimeoutSeconds: w.RouteOptions.TimeoutSeconds, PayloadMode: &mode, Config: desired}
+		if existing != nil {
+			req.ID = existing.ID
+		}
+		return ignoreFirst(s.c.withWorkspace(ws).UpsertWakeup(ctx, req))
+	})
+}
+func (s *httpDeclarativeStore) outgoingConfig(rk string, cfg, existing map[string]string) map[string]string {
+	out := maps.Clone(cfg)
+	maps.DeleteFunc(out, func(k, v string) bool {
+		return s.preserved[rk][k] || (exportURLKeys[k] && v != "" && existing[k] != "" && v == sanitizeExportURL(existing[k]))
+	})
+	return out
+}
+func (s *httpDeclarativeStore) declWSID(ws config.DeclarativeWorkspace) (string, string) {
+	id, slug := strings.TrimSpace(ws.ID), strings.TrimSpace(ws.Slug)
+	name := briefFirstNonEmpty(strings.TrimSpace(ws.Name), id, slug)
+	if id == "" && slug != "" {
+		id = "ws_" + strings.ToLower(slug)
+	}
+	if id == "" && name != "" {
+		if w, ok := s.ws[strings.ToLower(name)]; ok {
+			return w.ID, name
+		}
+		id = "ws_" + briefFirstNonEmpty(strings.Trim(regexp.MustCompile("[^a-z0-9_-]+").ReplaceAllString(strings.ToLower(name), "-"), "-"), "workspace")
+	}
+	return id, name
+}
+func existingConfig[T any](list []T, name string, pick func(T) (string, map[string]string)) map[string]string {
+	if e := findBy(list, name, func(v T) string { n, _ := pick(v); return n }); e != nil {
+		_, cfg := pick(*e)
+		return cfg
+	}
+	return nil
+}
+func (s *httpDeclarativeStore) prepare(ctx context.Context, decl *config.DeclarativeConfig) {
+	if err := s.loadWS(ctx); err != nil {
+		s.prepareErr = err
+		return
+	}
+	s.ws[""] = models.WorkspaceSummary{ID: models.DefaultWorkspaceID}
+	liveNames := map[string]string{}
+	for _, w := range s.ws {
+		if w.ID != "" && strings.TrimSpace(w.Name) != "" {
+			liveNames[strings.ToLower(strings.TrimSpace(w.Name))] = w.ID
+		}
+	}
+	declAliases := maps.Clone(s.ws)
+	for _, ws := range decl.Workspaces {
+		id, name := s.declWSID(ws)
+		if id == "" {
+			continue
+		}
+		s.policies[id] = ws.Policy
+		if other, ok := liveNames[strings.ToLower(strings.TrimSpace(name))]; ok && other != id {
+			s.prepareErr = fmt.Errorf("workspace %q cannot be created: name %q is already used by workspace %s", id, strings.TrimSpace(name), other)
+			return
+		}
+		if !s.existed[id] {
+			if slug, ok := strings.CutPrefix(id, "ws_"); !ok || !validSlug(slug) {
+				s.prepareErr = fmt.Errorf("workspace %q cannot be created by the API (id must be ws_<slug>)", id)
+				return
+			}
+		}
+		aliases := []string{id, strings.TrimSpace(ws.Slug), strings.TrimPrefix(strings.ToLower(id), "ws_"), strings.TrimSpace(name)}
+		if slug := strings.ToLower(strings.TrimSpace(ws.Slug)); slug != "" {
+			aliases = append(aliases, "ws_"+slug)
+		}
+		for _, alias := range aliases {
+			if k := strings.ToLower(strings.TrimSpace(alias)); k != "" {
+				declAliases[k] = models.WorkspaceSummary{ID: id, Name: name}
+			}
+		}
+	}
+	wsRef := func(ref string) string {
+		ref = strings.ToLower(strings.TrimSpace(ref))
+		if w, ok := declAliases[ref]; ok {
+			return w.ID
+		}
+		return "ws_" + ref
+	}
+	for i := range decl.AlertChannels {
+		c := &decl.AlertChannels[i]
+		ws := wsRef(c.Workspace)
+		list, _ := s.ListAlertChannels(ctx, ws)
+		s.preserveConfig("alert_channel\x00"+ws+"\x00"+strings.ToLower(strings.TrimSpace(c.Name)), c.Config, existingConfig(list, c.Name, func(v models.AlertChannel) (string, map[string]string) { return v.Name, v.Config }))
+	}
+	for i := range decl.Wakeups {
+		w := &decl.Wakeups[i]
+		ws := wsRef(w.Workspace)
+		list, _ := s.ListAgentWakeups(ctx, ws)
+		s.preserveConfig("wakeup\x00"+ws+"\x00"+strings.ToLower(strings.TrimSpace(w.Name)), w.Config, existingConfig(list, w.Name, func(v models.AgentWakeup) (string, map[string]string) { return v.Name, v.Config }))
+	}
+}
+
+var alertExportKeys = map[string][]string{"discord": {}, "slack": {}, "telegram": {"chat_id", "api_base"}, "pagerduty": {"endpoint"}, "email": {"smtp_host", "smtp_port", "from", "to", "username", "require_starttls"}, "webhook": {"url"}}
+var wakeupExportKeys = map[string][]string{"openclaw": {"url", "agent_id", "wake_mode", "endpoint_mode", "deliver", "prompt_template"}, "hermes": {"url", "prompt_template"}, "agent_webhook": {"url", "prompt_template"}}
+var exportURLKeys = map[string]bool{"url": true, "api_base": true, "endpoint": true}
+var errWorkspaceFailed = errors.New("workspace creation failed")

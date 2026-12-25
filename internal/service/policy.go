@@ -40,6 +40,20 @@ type PolicyReconcileResult struct {
 	Errors          []PolicyReconcileHostError
 }
 
+func loadWorkspacePolicy(ctx context.Context, st store.Store, workspaceID string) (*models.Policy, error) {
+	if st == nil || workspaceID == "" {
+		return nil, nil
+	}
+	policy, err := st.GetPolicy(ctx, workspaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return policy, nil
+}
+
 type PolicyService struct {
 	store store.Store
 	opts  PolicyReconcileOptions
