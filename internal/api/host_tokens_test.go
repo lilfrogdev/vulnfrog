@@ -279,6 +279,7 @@ func doHTTP(client *http.Client, baseURL, method, path string, body []byte, toke
 }
 
 func TestHostTokenAuthzAndRBAC(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -287,24 +288,24 @@ func TestHostTokenAuthzAndRBAC(t *testing.T) {
 	resp := env.request(http.MethodGet, statusPath, nil, "", nil)
 	requireStatus(t, resp, http.StatusOK)
 
-	ownerClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "owner-tokens@example.com", models.SystemRoleOwner, "supersecret")
+	ownerClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "owner-tokens@example.com", models.SystemRoleOwner)
 	resp = env.wsRequest(ownerClient, http.MethodGet, statusPath, nil, "", models.DefaultWorkspaceID, nil)
 	requireStatus(t, resp, http.StatusOK)
 
-	adminClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "admin-tokens@example.com", models.SystemRoleAdmin, "supersecret")
+	adminClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "admin-tokens@example.com", models.SystemRoleAdmin)
 	resp = env.wsRequest(adminClient, http.MethodGet, statusPath, nil, "", models.DefaultWorkspaceID, nil)
 	requireStatus(t, resp, http.StatusOK)
 
-	memberClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "member-tokens@example.com", models.SystemRoleMember, "supersecret")
+	memberClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "member-tokens@example.com", models.SystemRoleMember)
 	resp = env.wsRequest(memberClient, http.MethodGet, statusPath, nil, "", models.DefaultWorkspaceID, nil)
 	requireStatus(t, resp, http.StatusForbidden)
 
-	viewerClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "viewer-tokens@example.com", models.SystemRoleViewer, "supersecret")
+	viewerClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "viewer-tokens@example.com", models.SystemRoleViewer)
 	resp = env.wsRequest(viewerClient, http.MethodGet, statusPath, nil, "", models.DefaultWorkspaceID, nil)
 	requireStatus(t, resp, http.StatusForbidden)
 
 	env.createRole(t, models.DefaultWorkspaceID, "token-rotator", []string{models.PermHostsRotateToken})
-	rotatorClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "rotator@example.com", "token-rotator", "supersecret")
+	rotatorClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "rotator@example.com", "token-rotator")
 	resp = env.wsRequest(rotatorClient, http.MethodGet, statusPath, nil, "", models.DefaultWorkspaceID, nil)
 	requireStatus(t, resp, http.StatusOK)
 
@@ -353,7 +354,9 @@ func TestHostTokenAuthzAndRBAC(t *testing.T) {
 }
 
 func TestHostTokenLifecycleAndValidation(t *testing.T) {
+	t.Parallel()
 	t.Run("status and invalid requests", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		hostID, _ := env.enrollNamedHost("lifecycle-status")
 		status := env.tokenStatus(hostID)
@@ -408,6 +411,7 @@ func TestHostTokenLifecycleAndValidation(t *testing.T) {
 	})
 
 	t.Run("overlap default grace conflict replace_pending and immediate", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		start := env.clock.Now()
 		hostID, oldToken, initial, rotated := enrollAndRotateOverlap(t, env, "lifecycle-overlap", 0)
@@ -467,6 +471,7 @@ func TestHostTokenLifecycleAndValidation(t *testing.T) {
 	})
 
 	t.Run("custom grace and immediate rotation", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		start := env.clock.Now()
 		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "lifecycle-grace", 120)
@@ -492,6 +497,7 @@ func TestHostTokenLifecycleAndValidation(t *testing.T) {
 	})
 
 	t.Run("revoke previous all and inactive host", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "lifecycle-revoke", 0)
 		resp, revokeResp := env.revokeToken(hostID, map[string]any{
@@ -552,7 +558,9 @@ func TestHostTokenLifecycleAndValidation(t *testing.T) {
 }
 
 func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
+	t.Parallel()
 	t.Run("first committed heartbeat confirms once", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "confirm-heartbeat", 600)
 		requireStatus(t, env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.2.0"}, oldToken, nil), http.StatusOK)
@@ -601,6 +609,7 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 				wantStatus = http.StatusAccepted
 			}
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				env := newHostTokenEnv(t)
 				hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "confirm-snapshot-"+name, 600)
 				requireStatus(t, env.request(http.MethodPost, path, map[string]any{"facts": testSnapshotFacts()}, oldToken, nil), wantStatus)
@@ -627,6 +636,7 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 	})
 
 	t.Run("malformed new token request does not retire previous", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "rollback-malformed", 600)
 		resp, body := env.rawRequest(http.MethodPost, "/api/v1/ingest/heartbeat", []byte(`{"agent_version":`), rotated.AgentToken, nil)
@@ -646,6 +656,7 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 	})
 
 	t.Run("rate limited new token request does not retire previous", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t, func(opts *api.Options) {
 			opts.DisableRateLimit = false
 			opts.RateLimit = &api.RateLimitConfig{
@@ -673,6 +684,7 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 	})
 
 	t.Run("queue full async snapshot does not retire previous", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t, func(opts *api.Options) {
 			opts.AsyncMaxPending = 1
 		})
@@ -689,6 +701,7 @@ func TestHostTokenAutoConfirmAndFailureRollback(t *testing.T) {
 }
 
 func TestHostTokenRevalidationUnderLock(t *testing.T) {
+	t.Parallel()
 	newRateLimitedEnv := func(t *testing.T, wrap func(*sqlite.SQLiteStore) store.Store) *hostTokenEnv {
 		t.Helper()
 		return newHostTokenEnvWithWrapper(t, wrap, func(opts *api.Options) {
@@ -705,6 +718,7 @@ func TestHostTokenRevalidationUnderLock(t *testing.T) {
 	}
 
 	t.Run("expired previous token rejected with cached principal", func(t *testing.T) {
+		t.Parallel()
 		env := newRateLimitedEnv(t, nil)
 		_, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "revalidate-expired", 60)
 		env.clock.Advance(60 * time.Second)
@@ -716,6 +730,7 @@ func TestHostTokenRevalidationUnderLock(t *testing.T) {
 	})
 
 	t.Run("revoked token rejected for logs and runtime", func(t *testing.T) {
+		t.Parallel()
 		env := newRateLimitedEnv(t, nil)
 		hostID, oldToken := env.enrollNamedHost("revalidate-revoked")
 		initial := env.tokenStatus(hostID)
@@ -726,6 +741,7 @@ func TestHostTokenRevalidationUnderLock(t *testing.T) {
 	})
 
 	t.Run("cached principal revoked in store rejected for logs and runtime", func(t *testing.T) {
+		t.Parallel()
 		var stale *staleAgentCredentialStore
 		env := newRateLimitedEnv(t, func(st *sqlite.SQLiteStore) store.Store {
 			stale = &staleAgentCredentialStore{Store: st}
@@ -747,6 +763,7 @@ func TestHostTokenRevalidationUnderLock(t *testing.T) {
 }
 
 func TestHostTokenPreviousValidUntilSubsecondPrecision(t *testing.T) {
+	t.Parallel()
 	base := time.Now().UTC().Truncate(time.Second).Add(time.Hour + 750*time.Millisecond)
 	clock := &hostTokenClock{now: base}
 	env := newHostTokenEnvAtClock(t, clock, nil)
@@ -779,6 +796,7 @@ func TestHostTokenPreviousValidUntilSubsecondPrecision(t *testing.T) {
 }
 
 func TestHostTokenRuntimeRevalidatesAfterHostLockWait(t *testing.T) {
+	t.Parallel()
 	var gate *gatedHostTokenStore
 	env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 		gate = &gatedHostTokenStore{
@@ -887,6 +905,7 @@ func TestHostTokenRuntimeRevalidatesAfterHostLockWait(t *testing.T) {
 }
 
 func TestHostTokenRateLimitedResponseNoStoreHeaders(t *testing.T) {
+	t.Parallel()
 	env := newHostTokenEnv(t, func(opts *api.Options) {
 		opts.DisableRateLimit = false
 		opts.RateLimit = &api.RateLimitConfig{
@@ -910,6 +929,7 @@ func TestHostTokenRateLimitedResponseNoStoreHeaders(t *testing.T) {
 }
 
 func TestHostTokenStatusBusyReturnsServiceUnavailable(t *testing.T) {
+	t.Parallel()
 	env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 		return &busyTokenStatusStore{Store: st}
 	})
@@ -1043,6 +1063,7 @@ func (s *busyTokenStatusStore) MatchHostByAgentTokenHash(ctx context.Context, to
 }
 
 func TestAgentAuthBusyReturnsServiceUnavailable(t *testing.T) {
+	t.Parallel()
 	var wrapped *busyTokenStatusStore
 	env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 		wrapped = &busyTokenStatusStore{Store: st}
@@ -1060,7 +1081,9 @@ func TestAgentAuthBusyReturnsServiceUnavailable(t *testing.T) {
 }
 
 func TestHostTokenWorkspaceMoveAndDeleteSerialization(t *testing.T) {
+	t.Parallel()
 	t.Run("move blocked during overlap then succeeds after confirm", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		wsB := env.createWorkspace(t, "Move Target", "move-target")
 		hostID, _, _, rotated := enrollAndRotateOverlap(t, env, "move-overlap", 600)
@@ -1083,6 +1106,7 @@ func TestHostTokenWorkspaceMoveAndDeleteSerialization(t *testing.T) {
 	})
 
 	t.Run("delete waits for in-flight snapshot", func(t *testing.T) {
+		t.Parallel()
 		var gate *gatedHostTokenStore
 		env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 			gate = &gatedHostTokenStore{Store: st, syncGate: newSyncGate()}
@@ -1134,6 +1158,7 @@ func TestHostTokenWorkspaceMoveAndDeleteSerialization(t *testing.T) {
 }
 
 func TestHostTokenSecretContainmentAndAuditChain(t *testing.T) {
+	t.Parallel()
 	env := newHostTokenEnv(t)
 	hostID, firstToken, _, rotated := enrollAndRotateOverlap(t, env, "secret-containment", 600)
 	secondToken := rotated.AgentToken
@@ -1207,7 +1232,7 @@ func TestHostTokenSecretContainmentAndAuditChain(t *testing.T) {
 	requireNoStoreHeaders(t, badRevokeResp)
 	assertClean("bad revoke error", badRevokeBody)
 
-	memberClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "secret-viewer@example.com", models.SystemRoleMember, "supersecret")
+	memberClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "secret-viewer@example.com", models.SystemRoleMember)
 	forbiddenResp := env.wsRequest(memberClient, http.MethodGet, "/api/v1/hosts/"+hostID+"/token-status", nil, "", models.DefaultWorkspaceID, nil)
 	requireStatus(t, forbiddenResp, http.StatusForbidden)
 	requireNoStoreHeaders(t, forbiddenResp)
@@ -1262,6 +1287,7 @@ func TestHostTokenSecretContainmentAndAuditChain(t *testing.T) {
 }
 
 func TestHostTokenConcurrencyRace(t *testing.T) {
+	t.Parallel()
 	env := newHostTokenEnv(t)
 	hostID, oldToken := env.enrollNamedHost("race-host")
 	adminKey := v09CreateScopedKey(t, env.testEnv, "race-admin", []string{"admin"})
@@ -1434,7 +1460,9 @@ func TestHostTokenConcurrencyRace(t *testing.T) {
 }
 
 func TestHostTokenRequiresTrustedTransport(t *testing.T) {
+	t.Parallel()
 	t.Run("direct non-loopback plaintext rejected", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		hostID, _ := env.enrollNamedHost("transport-direct")
 		adminKey := v09CreateScopedKey(t, env.testEnv, "transport-admin", []string{"admin"})
@@ -1462,6 +1490,7 @@ func TestHostTokenRequiresTrustedTransport(t *testing.T) {
 	})
 
 	t.Run("untrusted forwarded proto https rejected", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		hostID, _ := env.enrollNamedHost("transport-untrusted-xfp")
 		adminKey := v09CreateScopedKey(t, env.testEnv, "transport-untrusted-admin", []string{"admin"})
@@ -1480,6 +1509,7 @@ func TestHostTokenRequiresTrustedTransport(t *testing.T) {
 	})
 
 	t.Run("trusted proxy https allowed", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t, func(opts *api.Options) {
 			opts.TrustedProxies = []string{"127.0.0.1/32"}
 		})
@@ -1508,6 +1538,7 @@ func TestHostTokenRequiresTrustedTransport(t *testing.T) {
 	})
 
 	t.Run("trusted proxy plaintext rejected even without remote forwarded ip", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t, func(opts *api.Options) {
 			opts.TrustedProxies = []string{"127.0.0.1/32"}
 		})
@@ -1541,6 +1572,7 @@ func TestHostTokenRequiresTrustedTransport(t *testing.T) {
 	})
 
 	t.Run("loopback plaintext with forwarded headers rejected", func(t *testing.T) {
+		t.Parallel()
 		env := newHostTokenEnv(t)
 		hostID, _ := env.enrollNamedHost("transport-loopback-forwarded")
 		adminKey := v09CreateScopedKey(t, env.testEnv, "transport-loopback-fwd-admin", []string{"admin"})
@@ -1572,6 +1604,7 @@ func TestHostTokenRequiresTrustedTransport(t *testing.T) {
 }
 
 func TestHostTokenHeartbeatRejectsTrailingData(t *testing.T) {
+	t.Parallel()
 	env := newHostTokenEnv(t)
 	hostID, oldToken, _, rotated := enrollAndRotateOverlap(t, env, "heartbeat-trailing", 600)
 	for _, raw := range []string{
@@ -1629,6 +1662,7 @@ func (s *expiryGateStore) GetPolicy(ctx context.Context, workspaceID string) (*m
 }
 
 func TestHostTokenPreviousExpiryRecheckedBeforeSideEffects(t *testing.T) {
+	t.Parallel()
 	logBody := []byte(`{"events":[{"source":"ssh","category":"auth","severity":"high","message":"Failed password for invalid user root from 203.0.113.50 port 22 ssh2"}]}`)
 	runtimeRaw, err := json.Marshal(map[string]any{"events": []models.RuntimeEvent{runtimeReverseShellEvent()}})
 	if err != nil {
@@ -1648,6 +1682,7 @@ func TestHostTokenPreviousExpiryRecheckedBeforeSideEffects(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var gate *expiryGateStore
 			env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 				gate = &expiryGateStore{
@@ -1696,6 +1731,7 @@ func TestHostTokenPreviousExpiryRecheckedBeforeSideEffects(t *testing.T) {
 	}
 
 	t.Run("runtime policy wait expiry does not mutate behavioral state", func(t *testing.T) {
+		t.Parallel()
 		var gate *expiryGateStore
 		env := newHostTokenEnvWithWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 			gate = &expiryGateStore{

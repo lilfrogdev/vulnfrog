@@ -512,6 +512,7 @@ func TestMCPStdioAdoptsRotatedRefreshTokenWhenDiskAccessExpired(t *testing.T) {
 }
 
 func TestWithConfigLockOwnershipAndStaleEviction(t *testing.T) {
+	t.Parallel()
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	lockPath := cfgPath + ".lock"
 
@@ -555,6 +556,7 @@ func TestWithConfigLockOwnershipAndStaleEviction(t *testing.T) {
 }
 
 func TestMCPStdioReloadsDiskCredentialsAfterNonRefreshable401(t *testing.T) {
+	t.Parallel()
 	srv := newMCPOAuthServer(t, 0)
 
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")

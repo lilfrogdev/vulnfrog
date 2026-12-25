@@ -17,16 +17,13 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 func newAirgapTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{Store: st, Auth: a, AirgapMode: true, AllowHTTPBootstrap: true})
 	ts := httptest.NewServer(server.Handler())
@@ -35,7 +32,7 @@ func newAirgapTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	return &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	return &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
 }
 
 func testCompliancePosture() models.CompliancePosture {
@@ -113,6 +110,7 @@ func seedOtherWorkspace(t *testing.T, env *testEnv) {
 }
 
 func TestHealthReportsFIPSAndAirgapBooleans(t *testing.T) {
+	t.Parallel()
 	type health struct {
 		Status            string `json:"status"`
 		FIPSBuild         bool   `json:"fips_build"`
@@ -158,6 +156,7 @@ func TestHealthReportsFIPSAndAirgapBooleans(t *testing.T) {
 }
 
 func TestComplianceSummaryEndpoint(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, token := env.enrollHost()
@@ -209,6 +208,7 @@ func TestComplianceSummaryEndpoint(t *testing.T) {
 }
 
 func TestCompliancePOAMCSVEndpoint(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, token := env.enrollHost()
@@ -278,6 +278,7 @@ func TestCompliancePOAMCSVEndpoint(t *testing.T) {
 }
 
 func TestComplianceOSCALEndpoint(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, token := env.enrollHost()
@@ -335,6 +336,7 @@ func oscalObservationCount(t *testing.T, body []byte) int {
 }
 
 func TestComplianceExportPermissionBoundaries(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -485,6 +487,7 @@ func TestComplianceExportPermissionBoundaries(t *testing.T) {
 }
 
 func TestComplianceIncludeVerifiedClosureProjection(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	hostID, agentToken := env.enrollNamedHost("compliance-closure-host")
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -557,6 +560,7 @@ func TestComplianceIncludeVerifiedClosureProjection(t *testing.T) {
 }
 
 func TestPolicyComplianceBaselineValidationAndReconcile(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, token := env.enrollHost()
@@ -640,6 +644,7 @@ func TestPolicyComplianceBaselineValidationAndReconcile(t *testing.T) {
 }
 
 func TestFindingsExposeComplianceEnrichment(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, token := env.enrollHost()
@@ -670,6 +675,7 @@ func TestFindingsExposeComplianceEnrichment(t *testing.T) {
 }
 
 func TestFastSnapshotCarriesForwardComplianceFacts(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, token := env.enrollHost()

@@ -22,6 +22,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type streamNoNotifyStore struct{ store.Store }
@@ -40,10 +41,7 @@ func newNoNotifyStreamServer(t *testing.T, st store.Store, a *auth.LocalAdminAut
 
 func newShutdownStreamServer(t *testing.T, shutdownCtx context.Context) (*Server, store.Store, *auth.LocalAdminAuth) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
+	st := testdb.OpenMemory(t, mcpTestTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	s := NewServer(Options{
 		Store:       st,
@@ -52,10 +50,7 @@ func newShutdownStreamServer(t *testing.T, shutdownCtx context.Context) (*Server
 		BaseURL:     "https://vulnfrog.test",
 		ShutdownCtx: shutdownCtx,
 	})
-	t.Cleanup(func() {
-		s.Close()
-		_ = st.Close()
-	})
+	t.Cleanup(s.Close)
 	return s, st, a
 }
 
@@ -580,6 +575,7 @@ func streamExpectLimitError(t *testing.T, ts *httptest.Server, token, idRaw, eve
 }
 
 func TestStreamActiveHeartbeatEventAndResume(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	hostID := "hst_stream_live"
 	streamSeedHost(t, st, hostID, time.Now().UTC())
@@ -695,6 +691,7 @@ func TestStreamActiveHeartbeatEventAndResume(t *testing.T) {
 }
 
 func TestStreamGapDuringDelivery(t *testing.T) {
+	t.Parallel()
 	_, st, a := newTestServer(t)
 	noNotify := newNoNotifyStreamServer(t, st, a)
 	ts := httptest.NewServer(noNotify)
@@ -755,6 +752,7 @@ func TestStreamGapDuringDelivery(t *testing.T) {
 }
 
 func TestStreamTokenExpiryRevocationAndRoleLoss(t *testing.T) {
+	t.Parallel()
 	eventName := store.SignalKindRuntimeDetected
 
 	t.Run("token expiry", func(t *testing.T) {
@@ -843,6 +841,7 @@ func TestStreamTokenExpiryRevocationAndRoleLoss(t *testing.T) {
 }
 
 func TestStreamConcurrentLimitsAndSlotRelease(t *testing.T) {
+	t.Parallel()
 	eventName := store.SignalKindRuntimeDetected
 
 	t.Run("defaults", func(t *testing.T) {
@@ -979,6 +978,7 @@ func (w *blockingSSEWriter) Flush() {}
 func (w *blockingSSEWriter) SetWriteDeadline(time.Time) error { return nil }
 
 func TestStreamSlowConsumerCannotBlockIngest(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	hostID := "hst_stream_slow"
 	streamSeedHost(t, st, hostID, time.Now().UTC())
@@ -1129,6 +1129,7 @@ func waitProbeWrites(t *testing.T, w *deadlineProbeWriter, want int, timeout tim
 }
 
 func TestStreamNoGzipAndRollingWriteDeadline(t *testing.T) {
+	t.Parallel()
 	eventName := store.SignalKindRuntimeDetected
 
 	t.Run("api handler does not gzip SSE", func(t *testing.T) {
@@ -1302,6 +1303,7 @@ func TestStreamNoGzipAndRollingWriteDeadline(t *testing.T) {
 }
 
 func TestStreamDisconnectAndGracefulShutdown(t *testing.T) {
+	t.Parallel()
 	eventName := store.SignalKindRuntimeDetected
 
 	t.Run("client disconnect releases slot", func(t *testing.T) {
@@ -1414,6 +1416,7 @@ func TestStreamDisconnectAndGracefulShutdown(t *testing.T) {
 }
 
 func TestStreamMultiWorkspacePinnedToInitialWorkspace(t *testing.T) {
+	t.Parallel()
 	eventName := store.SignalKindRuntimeDetected
 	s, st, a := newTestServer(t)
 	s.streamHeartbeatDefault = 30 * time.Millisecond
@@ -1447,6 +1450,7 @@ func TestStreamMultiWorkspacePinnedToInitialWorkspace(t *testing.T) {
 }
 
 func TestStreamTimePruneBoundsActiveCursorBelowSurvivor(t *testing.T) {
+	t.Parallel()
 	eventName := store.SignalKindRuntimeDetected
 	s, st, a := newTestServer(t)
 	hostID := "hst_stream_time_prune"
@@ -1510,6 +1514,7 @@ func TestStreamTimePruneBoundsActiveCursorBelowSurvivor(t *testing.T) {
 }
 
 func TestStreamHeartbeatFallbackResetsTimerWithoutImmediateHeartbeat(t *testing.T) {
+	t.Parallel()
 	eventName := store.SignalKindRuntimeDetected
 	_, st, a := newTestServer(t)
 	hostID := "hst_stream_hb_fallback"
@@ -1549,6 +1554,7 @@ func TestStreamHeartbeatFallbackResetsTimerWithoutImmediateHeartbeat(t *testing.
 }
 
 func TestStreamShutdownDuringMultiPageReplay(t *testing.T) {
+	t.Parallel()
 	eventName := store.SignalKindRuntimeDetected
 	s, st, a := newTestServer(t)
 	hostID := "hst_stream_replay_shutdown"
@@ -1622,6 +1628,7 @@ func TestStreamShutdownDuringMultiPageReplay(t *testing.T) {
 }
 
 func TestStreamMaxAgeZeroLiveDelivery(t *testing.T) {
+	t.Parallel()
 	eventName := store.SignalKindRuntimeDetected
 
 	assertLiveEvent := func(t *testing.T, event sseFrame, liveAt time.Time) {
@@ -1753,6 +1760,7 @@ func TestStreamMaxAgeZeroLiveDelivery(t *testing.T) {
 }
 
 func TestEventStreamRPCIDSizeBounds(t *testing.T) {
+	t.Parallel()
 	t.Run("valid 256 byte string id", func(t *testing.T) {
 		s, _, a := newTestServer(t)
 		s.streamHeartbeatMin = 20 * time.Millisecond

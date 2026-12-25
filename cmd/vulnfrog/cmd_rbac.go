@@ -208,14 +208,6 @@ func (a *cliApp) promptPassword(prompt string) (string, error) {
 	return readPasswordPrompt(a.stdin, a.stderr, prompt)
 }
 
-func mustConfigPath(a *cliApp) string {
-	path, err := a.effectiveConfigPath()
-	if err != nil {
-		return ""
-	}
-	return path
-}
-
 func (a *cliApp) cmdWorkspace(args []string, g globalFlags) int {
 	p := a.newParser("workspace", &g)
 	slug := p.fs.String("slug", "", "workspace slug")

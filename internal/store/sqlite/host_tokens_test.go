@@ -90,6 +90,7 @@ func roleHasPermission(role *models.WorkspaceRole, perm string) bool {
 }
 
 func TestHostTokenMigrationV20FreshUpgradeAndRoleBackfill(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fresh := newTestStore(t)
 	var version int
@@ -256,6 +257,7 @@ func TestHostTokenMigrationV20FreshUpgradeAndRoleBackfill(t *testing.T) {
 }
 
 func TestHostTokenConstraintsTriggersAndUpsertPreservation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -344,6 +346,7 @@ func TestHostTokenConstraintsTriggersAndUpsertPreservation(t *testing.T) {
 }
 
 func TestDualSlotMatchingExpiryBoundaryAndValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -439,6 +442,7 @@ func TestDualSlotMatchingExpiryBoundaryAndValidation(t *testing.T) {
 }
 
 func TestRotateHostTokenModesValidationAndAuditAtomicity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -646,6 +650,7 @@ func tokenAuditParamsWithEmptyEvent(ws string, now time.Time) store.GovernanceAu
 }
 
 func TestRevokeHostTokenTargetsFencingAndRetention(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -817,6 +822,7 @@ func TestRevokeHostTokenTargetsFencingAndRetention(t *testing.T) {
 }
 
 func TestHostTokenConfirmOnHeartbeatAndSnapshot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -1094,6 +1100,7 @@ func TestHostTokenConfirmOnHeartbeatAndSnapshot(t *testing.T) {
 }
 
 func TestPruneExpiredHostPreviousTokens(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -1175,6 +1182,7 @@ func TestPruneExpiredHostPreviousTokens(t *testing.T) {
 }
 
 func TestMoveHostRejectsActiveTokenOverlapAndClearsExpiredSecondary(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -1241,6 +1249,7 @@ func TestMoveHostRejectsActiveTokenOverlapAndClearsExpiredSecondary(t *testing.T
 }
 
 func TestMatchHostByAgentTokenHashQueryPlanUsesPartialIndexes(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	rows, err := s.db.QueryContext(context.Background(),
 		"EXPLAIN QUERY PLAN "+matchHostByAgentTokenHashQuery, hostTokenHex("plan-primary"), hostTokenHex("plan-previous"))
@@ -1273,6 +1282,7 @@ func TestMatchHostByAgentTokenHashQueryPlanUsesPartialIndexes(t *testing.T) {
 }
 
 func TestHostTokenPreviousHashRejectsBlobAndNulSuffix(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -1301,6 +1311,7 @@ func TestHostTokenPreviousHashRejectsBlobAndNulSuffix(t *testing.T) {
 }
 
 func TestHostTokenCrossSlotTriggersRejectNullHostIDConflicts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -1360,6 +1371,7 @@ func TestHostTokenCrossSlotTriggersRejectNullHostIDConflicts(t *testing.T) {
 }
 
 func TestCredentialTransitionsRequireValidWorkspaceScopedAudit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -1530,6 +1542,7 @@ func TestCredentialTransitionsRequireValidWorkspaceScopedAudit(t *testing.T) {
 }
 
 func TestCredentialAuditParamsRejectMalformedValuesAndRollBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -1576,6 +1589,7 @@ func TestCredentialAuditParamsRejectMalformedValuesAndRollBack(t *testing.T) {
 }
 
 func TestCredentialAuditRejectsReusedEventIDAndRollsBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -1715,6 +1729,7 @@ func TestCredentialAuditRejectsReusedEventIDAndRollsBack(t *testing.T) {
 }
 
 func TestHostTokenMigrationV20RejectsMalformedCredentialState(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -1792,6 +1807,7 @@ func TestHostTokenMigrationV20RejectsMalformedCredentialState(t *testing.T) {
 }
 
 func TestHostTokenConfirmClearsExpiredUnprunedPreviousSlot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID

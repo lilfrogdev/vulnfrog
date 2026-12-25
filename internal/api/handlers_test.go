@@ -8,6 +8,7 @@ import (
 )
 
 func TestPolicyCanaryPathsValidation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -54,6 +55,7 @@ func TestPolicyCanaryPathsValidation(t *testing.T) {
 }
 
 func TestPolicyFapolicydValidation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 

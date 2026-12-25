@@ -14,14 +14,12 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 func TestHealthLivenessVsReadyProbe(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	defer st.Close()
+	t.Parallel()
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
 	srv := api.NewServer(api.Options{
@@ -101,6 +99,7 @@ func TestHealthLivenessVsReadyProbe(t *testing.T) {
 }
 
 func TestOverviewEvidenceConfidenceCollectorGapAndRuntimeDrops(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, token1 := env.enrollHost()
@@ -136,15 +135,12 @@ func TestOverviewEvidenceConfidenceCollectorGapAndRuntimeDrops(t *testing.T) {
 }
 
 func TestReevaluateWorkspacePagedAndContextCanceled(t *testing.T) {
+	t.Parallel()
 	fx := newAdvisoryFixture(t)
 	fx.setVulns("openssl", advisoryVuln("CVE-2024-5555"))
 	fx.setEPSS("CVE-2024-5555", 0.35)
 
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
 	osv := analyzer.NewOSVClient(fx.server.URL, fx.server.Client())
@@ -172,7 +168,7 @@ func TestReevaluateWorkspacePagedAndContextCanceled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
 	env.setupAdmin()
 
 	// Enroll 5 hosts (spans 3 pages at pageSize=2) sharing the same packages.

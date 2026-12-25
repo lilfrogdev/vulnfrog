@@ -403,22 +403,6 @@ func sshPatternStaticDir(pattern string) (string, bool) {
 	return filepath.Dir(pattern), true
 }
 
-func hasSSHInclude(content string) bool {
-	for _, raw := range strings.Split(content, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if idx := strings.Index(line, " #"); idx >= 0 {
-			line = strings.TrimSpace(line[:idx])
-		}
-		if key, _ := splitSSHDirective(line); key == "include" {
-			return true
-		}
-	}
-	return false
-}
-
 func splitSSHDirective(line string) (string, string) {
 	fields := strings.Fields(line)
 	if len(fields) == 0 {

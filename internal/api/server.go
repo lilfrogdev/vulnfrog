@@ -862,12 +862,6 @@ func (s *Server) latestSnapshotProjections(ctx context.Context, workspaceID stri
 	return s.store.GetLatestSnapshotProjections(ctx, workspaceID, ids, kind)
 }
 
-func (s *Server) updateDeliveryQueueMetrics(ctx context.Context) {
-	s.outboxMetricsMu.Lock()
-	defer s.outboxMetricsMu.Unlock()
-	s.updateDeliveryQueueMetricsLocked(ctx)
-}
-
 func (s *Server) updateDeliveryQueueMetricsLocked(ctx context.Context) bool {
 	if s.metrics == nil || s.store == nil {
 		return false

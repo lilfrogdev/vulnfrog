@@ -94,6 +94,7 @@ func cursorMarshaled(t *testing.T, cur eventCursor) []byte {
 }
 
 func TestEventCursorV1DefaultWriterRoundTripAndPoll(t *testing.T) {
+	t.Parallel()
 	s, _, a, fake := newEventsTestServer(t)
 	token := createKey(t, a, "cursor-v1", auth.ScopeRead)
 
@@ -139,6 +140,7 @@ func TestEventCursorV1DefaultWriterRoundTripAndPoll(t *testing.T) {
 }
 
 func TestEventCursorV2WriterRoundTripPollAndStreamResume(t *testing.T) {
+	t.Parallel()
 	sV1, st, a, fake := newEventsTestServer(t)
 	aV2 := a.WithTokenFormatV2ForTest()
 	sV2 := newCursorServer(t, sV1.store, aV2, sV1)
@@ -235,6 +237,7 @@ func TestEventCursorV2WriterRoundTripPollAndStreamResume(t *testing.T) {
 }
 
 func TestEventCursorV1V2CrossVersionInterop(t *testing.T) {
+	t.Parallel()
 	sV1, _, a, fake := newEventsTestServer(t)
 	aV2 := a.WithTokenFormatV2ForTest()
 	sV2 := newCursorServer(t, sV1.store, aV2, sV1)
@@ -292,6 +295,7 @@ func TestEventCursorV1V2CrossVersionInterop(t *testing.T) {
 }
 
 func TestEventCursorCrossPurposeRejection(t *testing.T) {
+	t.Parallel()
 	sV1, sV2, aV2 := cursorTestServerPair(t)
 	payload := cursorMarshaled(t, eventCursor{
 		Purpose:     cursorPurpose,
@@ -317,6 +321,7 @@ func TestEventCursorCrossPurposeRejection(t *testing.T) {
 }
 
 func TestEventCursorFailClosedGrammarAndCanonicalEncoding(t *testing.T) {
+	t.Parallel()
 	sV1, sV2, _ := cursorTestServerPair(t)
 	v1, err := sV1.sealEventCursor(cursorTestWorkspace, cursorTestSubject, cursorTestEvent, cursorTestArgsHash, 17)
 	if err != nil {
@@ -381,6 +386,7 @@ func TestEventCursorFailClosedGrammarAndCanonicalEncoding(t *testing.T) {
 }
 
 func TestEventCursorV2BindingAndPayloadValidation(t *testing.T) {
+	t.Parallel()
 	_, sV2, aV2 := cursorTestServerPair(t)
 	cur, err := sV2.sealEventCursor(cursorTestWorkspace, cursorTestSubject, cursorTestEvent, cursorTestArgsHash, 55)
 	if err != nil {

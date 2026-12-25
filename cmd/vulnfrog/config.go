@@ -230,10 +230,6 @@ func removeOwnedLock(lockPath, expected string) {
 	}
 }
 
-func resolveConfig(flagURL, flagKey, flagWorkspace, configPath string) (CLIConfig, error) {
-	return resolveConfigWithTLS(flagURL, flagKey, flagWorkspace, "", false, configPath)
-}
-
 func resolveConfigWithTLS(flagURL, flagKey, flagWorkspace, flagClientTLSMinVersion string, flagClientTLSMinVersionSet bool, configPath string) (CLIConfig, error) {
 	saved := CLIConfig{}
 	if configPath != "" {

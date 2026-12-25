@@ -18,6 +18,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type wave1APIStore struct {
@@ -165,11 +166,7 @@ func (c *wave1APIStore) findingFilterCount() int {
 
 func newWave1APITestEnv(t *testing.T, configure ...func(*api.Options)) (*testEnv, *wave1APIStore, *sqlite.SQLiteStore) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	wrapped := newWave1APIStore(st)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
@@ -228,7 +225,9 @@ func seedWave1Outbox(t *testing.T, st *sqlite.SQLiteStore, count int) {
 }
 
 func TestWave1OutboxQueueMetricsDebounce(t *testing.T) {
+	t.Parallel()
 	t.Run("full batches debounce then idle drain refreshes", func(t *testing.T) {
+		t.Parallel()
 		fixedNow := time.Now().UTC().Truncate(time.Second)
 		reg := metrics.NewRegistry()
 		env, counted, st := newWave1APITestEnv(t, func(o *api.Options) {
@@ -287,6 +286,7 @@ func TestWave1OutboxQueueMetricsDebounce(t *testing.T) {
 	})
 
 	t.Run("partial final batch refreshes immediately", func(t *testing.T) {
+		t.Parallel()
 		fixedNow := time.Now().UTC().Truncate(time.Second)
 		reg := metrics.NewRegistry()
 		env, counted, st := newWave1APITestEnv(t, func(o *api.Options) {
@@ -324,6 +324,7 @@ func TestWave1OutboxQueueMetricsDebounce(t *testing.T) {
 	})
 
 	t.Run("failed drain refresh retries on next poll", func(t *testing.T) {
+		t.Parallel()
 		fixedNow := time.Now().UTC().Truncate(time.Second)
 		reg := metrics.NewRegistry()
 		env, counted, st := newWave1APITestEnv(t, func(o *api.Options) {
@@ -361,6 +362,7 @@ func TestWave1OutboxQueueMetricsDebounce(t *testing.T) {
 	})
 
 	t.Run("refresh resumes after min interval", func(t *testing.T) {
+		t.Parallel()
 		now := time.Now().UTC().Truncate(time.Second)
 		reg := metrics.NewRegistry()
 		env, counted, st := newWave1APITestEnv(t, func(o *api.Options) {
@@ -388,6 +390,7 @@ func TestWave1OutboxQueueMetricsDebounce(t *testing.T) {
 }
 
 func TestWave1RESTSnapshotProjections(t *testing.T) {
+	t.Parallel()
 	env, counted, st := newWave1APITestEnv(t)
 	env.setupAdmin()
 	hostID := seedRBACHost(t, st)

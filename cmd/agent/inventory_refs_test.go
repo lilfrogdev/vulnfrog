@@ -171,7 +171,9 @@ func writeInventorySnapshotResponse(w http.ResponseWriter, refs models.SnapshotI
 }
 
 func TestInventoryRefsCapabilityNegotiation(t *testing.T) {
+	t.Parallel()
 	t.Run("heartbeat header toggles capability and clears confirmed digests", func(t *testing.T) {
+		t.Parallel()
 		var mu sync.Mutex
 		headerCap := true
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -223,6 +225,7 @@ func TestInventoryRefsCapabilityNegotiation(t *testing.T) {
 	})
 
 	t.Run("snapshot header enables capability", func(t *testing.T) {
+		t.Parallel()
 		state := &inventoryRefsState{}
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			req, _, ok := decodeSnapshotBody(t, r)
@@ -265,6 +268,7 @@ func TestInventoryRefsCapabilityNegotiation(t *testing.T) {
 	})
 
 	t.Run("older hub without header always gets inline payloads", func(t *testing.T) {
+		t.Parallel()
 		var mu sync.Mutex
 		var snapshots []SnapshotRequest
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -318,6 +322,7 @@ func TestInventoryRefsCapabilityNegotiation(t *testing.T) {
 }
 
 func TestInventoryRefsUnchangedFullUploadShrinksWireBytes(t *testing.T) {
+	t.Parallel()
 	facts := inventoryTestFacts(1200, 300)
 	state := &inventoryRefsState{}
 	var mu sync.Mutex
@@ -413,6 +418,7 @@ func TestInventoryRefsUnchangedFullUploadShrinksWireBytes(t *testing.T) {
 }
 
 func TestInventoryRefsPartialChangeSendsInlineChangedBlock(t *testing.T) {
+	t.Parallel()
 	facts := inventoryTestFacts(4, 2)
 	changed := facts
 	changed.Packages = append([]models.PackageInfo(nil), facts.Packages...)
@@ -474,6 +480,7 @@ func TestInventoryRefsPartialChangeSendsInlineChangedBlock(t *testing.T) {
 }
 
 func TestInventoryRefsMissing409ClearsAndRetriesOnce(t *testing.T) {
+	t.Parallel()
 	entries := []struct {
 		name   string
 		submit func(client *Client, facts models.SnapshotFacts) (SnapshotResponse, error)
@@ -497,7 +504,9 @@ func TestInventoryRefsMissing409ClearsAndRetriesOnce(t *testing.T) {
 	}
 	for _, entry := range entries {
 		t.Run(entry.name, func(t *testing.T) {
+			t.Parallel()
 			t.Run("retries once with full inline payload", func(t *testing.T) {
+				t.Parallel()
 				facts := inventoryTestFacts(4, 2)
 				state := &inventoryRefsState{}
 				var mu sync.Mutex
@@ -570,6 +579,7 @@ func TestInventoryRefsMissing409ClearsAndRetriesOnce(t *testing.T) {
 			})
 
 			t.Run("does not loop when 409 repeats", func(t *testing.T) {
+				t.Parallel()
 				facts := inventoryTestFacts(4, 2)
 				state := &inventoryRefsState{}
 				var mu sync.Mutex
@@ -1017,6 +1027,7 @@ func TestInventoryRefsDaemonFullIntervalsCollectEveryTime(t *testing.T) {
 }
 
 func TestInventoryRefsUnsupportedErrorDetection(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
 		err := fmt.Errorf("wrapped: %w", &apiStatusError{StatusCode: code})
 		if !isInventoryRefsUnsupportedError(err) {
@@ -1032,6 +1043,7 @@ func TestInventoryRefsUnsupportedErrorDetection(t *testing.T) {
 }
 
 func TestInventoryRefsLegacyHubDowngradeFallsBackInline(t *testing.T) {
+	t.Parallel()
 	entries := []struct {
 		name   string
 		submit func(client *Client, facts models.SnapshotFacts) (SnapshotResponse, error)
@@ -1055,6 +1067,7 @@ func TestInventoryRefsLegacyHubDowngradeFallsBackInline(t *testing.T) {
 	}
 	for _, entry := range entries {
 		t.Run(entry.name, func(t *testing.T) {
+			t.Parallel()
 			facts := inventoryTestFacts(4, 2)
 			state := &inventoryRefsState{}
 			var mu sync.Mutex
@@ -1148,6 +1161,7 @@ func TestInventoryRefsLegacyHubDowngradeFallsBackInline(t *testing.T) {
 }
 
 func TestInventoryRefsEpochAdvanceCancelsStaleFallback(t *testing.T) {
+	t.Parallel()
 	facts := inventoryTestFacts(4, 2)
 	state := &inventoryRefsState{}
 	abortCh := make(chan struct{})
@@ -1199,6 +1213,7 @@ func TestInventoryRefsEpochAdvanceCancelsStaleFallback(t *testing.T) {
 }
 
 func TestInventoryRefsFallbackDoesNotRetry(t *testing.T) {
+	t.Parallel()
 	entries := []struct {
 		name   string
 		submit func(client *Client, facts models.SnapshotFacts) (SnapshotResponse, error)
@@ -1222,6 +1237,7 @@ func TestInventoryRefsFallbackDoesNotRetry(t *testing.T) {
 	}
 	for _, entry := range entries {
 		t.Run(entry.name, func(t *testing.T) {
+			t.Parallel()
 			facts := inventoryTestFacts(4, 2)
 			state := &inventoryRefsState{}
 			var mu sync.Mutex
@@ -1287,6 +1303,7 @@ func TestInventoryRefsFallbackDoesNotRetry(t *testing.T) {
 }
 
 func TestInventoryRefsBoundingDoesNotMutateCallerReports(t *testing.T) {
+	t.Parallel()
 	entries := []struct {
 		name   string
 		submit func(client *Client, facts models.SnapshotFacts) (SnapshotResponse, error)
@@ -1319,6 +1336,7 @@ func TestInventoryRefsBoundingDoesNotMutateCallerReports(t *testing.T) {
 
 	for _, entry := range entries {
 		t.Run(entry.name+"/inline", func(t *testing.T) {
+			t.Parallel()
 			facts := models.SnapshotFacts{
 				Host:         models.HostMetadata{Hostname: "web-01", OS: "linux"},
 				Packages:     buildOversizedPackages(),
@@ -1358,6 +1376,7 @@ func TestInventoryRefsBoundingDoesNotMutateCallerReports(t *testing.T) {
 		})
 
 		t.Run(entry.name+"/fallback", func(t *testing.T) {
+			t.Parallel()
 			initial := inventoryTestFacts(4, 2)
 			changed := inventoryTestFacts(0, 2)
 			changed.Packages = buildOversizedPackages()
@@ -2070,6 +2089,7 @@ func TestInventoryRefsTruncatedInventoryDoesNotSpinFullScans(t *testing.T) {
 }
 
 func TestInventoryRefsEmptyResponseClearsConfirmedDigests(t *testing.T) {
+	t.Parallel()
 	entries := []struct {
 		name         string
 		responseBody string
@@ -2079,6 +2099,7 @@ func TestInventoryRefsEmptyResponseClearsConfirmedDigests(t *testing.T) {
 	}
 	for _, entry := range entries {
 		t.Run(entry.name, func(t *testing.T) {
+			t.Parallel()
 			initial := inventoryTestFacts(4, 2)
 			changed := inventoryTestFacts(6, 3)
 			state := &inventoryRefsState{}
@@ -2175,7 +2196,9 @@ func TestInventoryRefsEmptyResponseClearsConfirmedDigests(t *testing.T) {
 }
 
 func TestInventoryRefsFastResponseStaleConfirmations(t *testing.T) {
+	t.Parallel()
 	t.Run("null inventory_refs clears both confirmations", func(t *testing.T) {
+		t.Parallel()
 		initial := inventoryTestFacts(4, 2)
 		fast := inventoryTestFacts(0, 0)
 		fast.SnapshotMode = models.SnapshotModeFast
@@ -2261,6 +2284,7 @@ func TestInventoryRefsFastResponseStaleConfirmations(t *testing.T) {
 	})
 
 	t.Run("changed packages digest clears only stale packages confirmation", func(t *testing.T) {
+		t.Parallel()
 		initial := inventoryTestFacts(4, 2)
 		fast := inventoryTestFacts(0, 0)
 		fast.SnapshotMode = models.SnapshotModeFast

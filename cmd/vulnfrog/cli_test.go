@@ -1355,6 +1355,7 @@ func TestDoctorReportsOIDCStatus(t *testing.T) {
 }
 
 func TestReadPasswordPrompt(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		in   string
@@ -1366,6 +1367,7 @@ func TestReadPasswordPrompt(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var out bytes.Buffer
 			got, err := readPasswordPrompt(strings.NewReader(tc.in), &out, "Password: ")
 			if err != nil {
@@ -1412,6 +1414,7 @@ func TestVersionJSONReportsFIPS(t *testing.T) {
 }
 
 func TestHealthResponseFIPSStatusLabel(t *testing.T) {
+	t.Parallel()
 	tru, fal := true, false
 	cases := []struct {
 		name      string
@@ -1461,6 +1464,7 @@ func TestHealthResponseFIPSStatusLabel(t *testing.T) {
 }
 
 func TestVersionDriftHelpers(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		agent, hub string
 		want       bool
@@ -2359,6 +2363,7 @@ func TestReportHTML(t *testing.T) {
 }
 
 func TestSaveConfigFileTightensPermissions(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "nested", "vulnfrog")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -2387,6 +2392,7 @@ func TestSaveConfigFileTightensPermissions(t *testing.T) {
 }
 
 func TestClassifyIPZones(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		zone string
@@ -2413,6 +2419,7 @@ func TestClassifyIPZones(t *testing.T) {
 }
 
 func TestResolveHostIDDuplicateHostname(t *testing.T) {
+	t.Parallel()
 	hub := newTestHub(t)
 	dup := hub.hosts[0]
 	dup.Hostname = "dup-host"
@@ -2605,6 +2612,7 @@ func TestReportEmptyFleet(t *testing.T) {
 }
 
 func TestReportTemplateCaseInsensitiveFamilyStatus(t *testing.T) {
+	t.Parallel()
 	tmpl, err := reportParseTemplate()
 	if err != nil {
 		t.Fatalf("parse report template: %v", err)
@@ -2631,6 +2639,7 @@ func TestReportTemplateCaseInsensitiveFamilyStatus(t *testing.T) {
 }
 
 func TestReportFindingsCapAnnotation(t *testing.T) {
+	t.Parallel()
 	findings := make([]models.Finding, reportFindingLimit)
 	for i := range findings {
 		findings[i] = models.Finding{Severity: models.SeverityLow, Title: "finding"}
@@ -3990,7 +3999,9 @@ func TestPathsCommands(t *testing.T) {
 }
 
 func TestAttackPathChainFormatting(t *testing.T) {
+	t.Parallel()
 	t.Run("topological order from scrambled ids", func(t *testing.T) {
+		t.Parallel()
 		path := models.AttackPath{
 			Nodes: []models.GraphNode{
 				{ID: "cve:UBUNTU-CVE-2024-6387", Kind: models.GraphNodeCVE, Label: "UBUNTU-CVE-2024-6387"},
@@ -4015,6 +4026,7 @@ func TestAttackPathChainFormatting(t *testing.T) {
 	})
 
 	t.Run("many cves collapse", func(t *testing.T) {
+		t.Parallel()
 		nodes := []models.GraphNode{
 			{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
 			{ID: "host:hst_1", Kind: models.GraphNodeHost, Label: "web-01"},
@@ -4037,6 +4049,7 @@ func TestAttackPathChainFormatting(t *testing.T) {
 	})
 
 	t.Run("runtime signals compact and deduplicate", func(t *testing.T) {
+		t.Parallel()
 		duplicate := models.AttackPath{
 			Nodes: []models.GraphNode{
 				{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
@@ -5166,6 +5179,7 @@ func TestReportCryptoFapolicydAndTags(t *testing.T) {
 }
 
 func TestServerCommandRenameAndNoShim(t *testing.T) {
+	t.Parallel()
 	var out, errOut bytes.Buffer
 	if code := runBinary("vulnfrog", []string{"hub"}, &out, &errOut); code != 2 {
 		t.Fatalf("vulnfrog hub exit code = %d, want 2 (stderr: %s)", code, errOut.String())
@@ -5188,6 +5202,7 @@ func TestServerCommandRenameAndNoShim(t *testing.T) {
 }
 
 func TestNewHubClientConfiguresPQCTLS(t *testing.T) {
+	t.Parallel()
 	c := newHubClient("https://hub.example", "key", nil)
 	transport, ok := c.httpClient.Transport.(*http.Transport)
 	if !ok {

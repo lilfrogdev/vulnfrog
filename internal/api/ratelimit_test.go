@@ -58,6 +58,7 @@ func tierTestConfig() RateLimitConfig {
 }
 
 func TestRateLimitTiersRejectAndAdvertiseHeaders(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()}
 	limiter := newTestLimiter(t, tierTestConfig(), clock)
 	handler := (&Server{rateLimiter: limiter}).rateLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +119,7 @@ func TestRateLimitTiersRejectAndAdvertiseHeaders(t *testing.T) {
 }
 
 func TestRateLimitIgnoresSpoofedForwardedForFromUntrustedPeer(t *testing.T) {
+	t.Parallel()
 	limiter := newTestLimiter(t, tierTestConfig(), &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()})
 	handler := (&Server{rateLimiter: limiter}).rateLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -166,6 +168,7 @@ func TestRateLimitIgnoresSpoofedForwardedForFromUntrustedPeer(t *testing.T) {
 }
 
 func TestRateLimitBucketMapIsBounded(t *testing.T) {
+	t.Parallel()
 	cfg := tierTestConfig()
 	cfg.MaxBuckets = 8
 	limiter := newTestLimiter(t, cfg, &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()})
@@ -185,6 +188,7 @@ func TestRateLimitBucketMapIsBounded(t *testing.T) {
 }
 
 func TestRateLimitTokensRefillOverTime(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()}
 	cfg := tierTestConfig()
 	cfg.Auth = RateLimitTier{PerMinute: 60, Burst: 1}
@@ -218,6 +222,7 @@ func TestRateLimitTokensRefillOverTime(t *testing.T) {
 }
 
 func TestHandlerAppliesRateLimitMiddleware(t *testing.T) {
+	t.Parallel()
 	cfg := tierTestConfig()
 	cfg.Public = RateLimitTier{PerMinute: 1, Burst: 1}
 	server := &Server{rateLimiter: newTestLimiter(t, cfg, &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()})}
@@ -236,6 +241,7 @@ func TestHandlerAppliesRateLimitMiddleware(t *testing.T) {
 }
 
 func TestRateLimitForgedCredentialsCannotBypassIPLimit(t *testing.T) {
+	t.Parallel()
 	limiter := newTestLimiter(t, tierTestConfig(), &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()})
 	limiter.principalKey = func(*http.Request) string { return "" }
 	handler := (&Server{rateLimiter: limiter}).rateLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -265,6 +271,7 @@ func TestRateLimitForgedCredentialsCannotBypassIPLimit(t *testing.T) {
 }
 
 func TestRateLimitVerifiedPrincipalsGetIndependentBuckets(t *testing.T) {
+	t.Parallel()
 	limiter := newTestLimiter(t, tierTestConfig(), &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()})
 	limiter.principalKey = func(r *http.Request) string {
 		switch bearerValue(r) {
@@ -305,6 +312,7 @@ func TestRateLimitVerifiedPrincipalsGetIndependentBuckets(t *testing.T) {
 }
 
 func TestRateLimitAgentRefsSharedIPIndependentPrincipals(t *testing.T) {
+	t.Parallel()
 	cfg := tierTestConfig()
 	cfg.Agent = RateLimitTier{PerMinute: 10, Burst: 2}
 	cfg.API = RateLimitTier{PerMinute: 1, Burst: 1}
@@ -376,6 +384,7 @@ func TestRateLimitAgentRefsSharedIPIndependentPrincipals(t *testing.T) {
 }
 
 func TestClassifyRateLimitTierCoversRoutes(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		method string
 		path   string
@@ -423,6 +432,7 @@ func TestClassifyRateLimitTierCoversRoutes(t *testing.T) {
 }
 
 func TestRateLimiterBatchEviction(t *testing.T) {
+	t.Parallel()
 	clk := &fakeClock{now: time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)}
 	cfg := DefaultRateLimitConfig()
 	cfg.MaxBuckets = 16
@@ -447,6 +457,7 @@ func TestRateLimiterBatchEviction(t *testing.T) {
 }
 
 func TestGzipResponseMiddlewareAndReadMaybeGzipJSON(t *testing.T) {
+	t.Parallel()
 	large := strings.Repeat(`{"k":"value"}`, 128)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /large", func(w http.ResponseWriter, r *http.Request) {

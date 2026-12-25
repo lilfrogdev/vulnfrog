@@ -89,6 +89,7 @@ func markFindingStatus(t *testing.T, s *SQLiteStore, ws, fingerprint string, sta
 }
 
 func TestSignalMigrationV17SchemaIndexesAndCascade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 
@@ -134,6 +135,7 @@ func TestSignalMigrationV17SchemaIndexesAndCascade(t *testing.T) {
 }
 
 func TestSignalRuntimeDetectedRules(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -176,6 +178,7 @@ func TestSignalRuntimeDetectedRules(t *testing.T) {
 }
 
 func TestSignalFIMRulesAndSnapshotCoalescing(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
 	mustHost(t, s, ws, "h_fim", "fim")
@@ -242,6 +245,7 @@ func TestSignalFIMRulesAndSnapshotCoalescing(t *testing.T) {
 }
 
 func TestSignalFIMCoalescingAcrossAcceptAndCommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -277,6 +281,7 @@ func TestSignalFIMCoalescingAcrossAcceptAndCommit(t *testing.T) {
 }
 
 func TestSignalAttackPathAndFindingCriticalRules(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
 	mustHost(t, s, ws, "h_rules", "rules")
@@ -327,6 +332,7 @@ func TestSignalAttackPathAndFindingCriticalRules(t *testing.T) {
 }
 
 func TestSignalCVEKEVAndFallthrough(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -369,6 +375,7 @@ func TestSignalCVEKEVAndFallthrough(t *testing.T) {
 }
 
 func TestSignalRollbackAndSuppressionOnlyEditsEmitNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -416,6 +423,7 @@ func TestSignalRollbackAndSuppressionOnlyEditsEmitNothing(t *testing.T) {
 }
 
 func TestSignalDeleteHostAndMoveHostPurge(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -480,6 +488,7 @@ func TestSignalDeleteHostAndMoveHostPurge(t *testing.T) {
 }
 
 func TestSignalPruneRetentionAndMonotonicHeads(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -523,6 +532,7 @@ func TestSignalPruneRetentionAndMonotonicHeads(t *testing.T) {
 }
 
 func TestSignalPruneBatchAndPerKindCap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -572,6 +582,7 @@ func TestSignalPruneBatchAndPerKindCap(t *testing.T) {
 }
 
 func TestSignalPollPaginationFilteringAndMaxAge(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -692,6 +703,7 @@ func TestSignalPollPaginationFilteringAndMaxAge(t *testing.T) {
 }
 
 func TestSignalRuntimeOutOfOrderDoesNotRegressLastSeen(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -719,6 +731,7 @@ func TestSignalRuntimeOutOfOrderDoesNotRegressLastSeen(t *testing.T) {
 }
 
 func TestSignalFIMEmptySnapshotAndSuppressionExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -756,6 +769,7 @@ func TestSignalFIMEmptySnapshotAndSuppressionExpiry(t *testing.T) {
 }
 
 func TestSignalPreservesIdentifiersAndRuleAllowlist(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
 	mustHost(t, s, ws, "h_ident", "ident")
@@ -811,6 +825,7 @@ func TestSignalPreservesIdentifiersAndRuleAllowlist(t *testing.T) {
 }
 
 func TestSignalNoncanonicalLongHostIDPurged(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -847,6 +862,7 @@ func TestSignalNoncanonicalLongHostIDPurged(t *testing.T) {
 }
 
 func TestSignalKEVWhitespaceEvidenceNoReemit(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
 	mustHost(t, s, ws, "h_kev_ws", "kev-ws")
@@ -866,6 +882,7 @@ func TestSignalKEVWhitespaceEvidenceNoReemit(t *testing.T) {
 }
 
 func TestSignalPollAtHeadShortCircuit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -891,6 +908,7 @@ func TestSignalPollAtHeadShortCircuit(t *testing.T) {
 }
 
 func TestSignalMultiKindRetentionAndWorkspaceCap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -968,6 +986,7 @@ func TestSignalMultiKindRetentionAndWorkspaceCap(t *testing.T) {
 }
 
 func TestSignalPruneExpiryQueryPlanUsesOccurredAtIndex(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	rows, err := s.db.QueryContext(ctx,
@@ -995,6 +1014,7 @@ func TestSignalPruneExpiryQueryPlanUsesOccurredAtIndex(t *testing.T) {
 }
 
 func TestSignalOnSignalCommittedFiresAfterCommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID

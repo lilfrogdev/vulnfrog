@@ -71,6 +71,7 @@ const scanGateSARIF = `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"tri
 const scanGateCDX = `{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"bom-ref":"c1","type":"library","name":"openssl","version":"3.0.7","purl":"pkg:rpm/redhat/openssl@3.0.7?arch=x86_64"}]}`
 
 func TestCmdScanGateExitCodes(t *testing.T) {
+	t.Parallel()
 	hub := newScanGateFakeHub(t)
 	reportPath := writeScanFile(t, scanGateSARIF)
 	baseArgs := func(extra ...string) []string {
@@ -156,6 +157,7 @@ func TestCmdScanGateExitCodes(t *testing.T) {
 }
 
 func TestCmdScanGateStdinAutoDetectAndCorrelate(t *testing.T) {
+	t.Parallel()
 	hub := newScanGateFakeHub(t)
 	hub.response = externalscan.EvaluateResponse{SchemaVersion: 1, Decision: externalscan.DecisionPass, Complete: true}
 

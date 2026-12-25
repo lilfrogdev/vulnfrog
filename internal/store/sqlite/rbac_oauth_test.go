@@ -29,6 +29,7 @@ func mustUser(t *testing.T, s *SQLiteStore, workspaceID, userID, email string) {
 }
 
 func TestMigrationV4Backfill(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
 
@@ -136,6 +137,7 @@ func TestMigrationV4Backfill(t *testing.T) {
 }
 
 func TestWorkspaceRoleCRUD(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -225,6 +227,7 @@ func TestWorkspaceRoleCRUD(t *testing.T) {
 }
 
 func TestWorkspaceMembersAndGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -311,6 +314,7 @@ func TestWorkspaceMembersAndGuards(t *testing.T) {
 }
 
 func TestMoveHostTransfersData(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const src = models.DefaultWorkspaceID
@@ -380,6 +384,7 @@ func TestMoveHostTransfersData(t *testing.T) {
 }
 
 func TestWorkspaceInvitesLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -437,6 +442,7 @@ func TestWorkspaceInvitesLifecycle(t *testing.T) {
 }
 
 func TestOAuthFlowSingleUseAndTokens(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -600,6 +606,7 @@ func TestOpenRelativePath(t *testing.T) {
 }
 
 func TestDeleteWorkspaceRoleAfterAcceptedInvite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -641,6 +648,7 @@ func TestDeleteWorkspaceRoleAfterAcceptedInvite(t *testing.T) {
 }
 
 func TestCreateWorkspaceInviteRejectsForeignRole(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -660,6 +668,7 @@ func TestCreateWorkspaceInviteRejectsForeignRole(t *testing.T) {
 }
 
 func TestDeleteWorkspaceNotFoundIsDistinctFromLastWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 
@@ -675,6 +684,7 @@ func TestDeleteWorkspaceNotFoundIsDistinctFromLastWorkspace(t *testing.T) {
 }
 
 func TestDeleteWorkspaceMemberRevokesPinnedTokens(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -711,6 +721,7 @@ func TestDeleteWorkspaceMemberRevokesPinnedTokens(t *testing.T) {
 }
 
 func TestRevokeOAuthTokenFamilyIsolatesFamilies(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC()
@@ -748,6 +759,7 @@ func TestRevokeOAuthTokenFamilyIsolatesFamilies(t *testing.T) {
 }
 
 func TestRevokeOAuthTokensByAuthCodeHash(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC()
@@ -782,6 +794,7 @@ func TestRevokeOAuthTokensByAuthCodeHash(t *testing.T) {
 }
 
 func TestGetOAuthAuthCodeReadDoesNotConsume(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -822,6 +835,7 @@ func TestGetOAuthAuthCodeReadDoesNotConsume(t *testing.T) {
 }
 
 func TestAcceptWorkspaceInviteAtomicity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -931,6 +945,7 @@ func TestAcceptWorkspaceInviteAtomicity(t *testing.T) {
 }
 
 func TestExchangeOAuthAuthCodeIsAtomic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -969,6 +984,7 @@ func TestExchangeOAuthAuthCodeIsAtomic(t *testing.T) {
 }
 
 func TestPruneExpiredOAuthArtifacts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1050,6 +1066,7 @@ func TestPruneExpiredOAuthArtifacts(t *testing.T) {
 }
 
 func TestBootstrapInitialAdmin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1095,6 +1112,7 @@ func TestBootstrapInitialAdmin(t *testing.T) {
 }
 
 func TestReconcileOIDCUser(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1173,6 +1191,7 @@ func TestReconcileOIDCUser(t *testing.T) {
 }
 
 func TestAuthSessionsLifecycleAndPasswordRevocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1282,6 +1301,7 @@ func TestAuthSessionsLifecycleAndPasswordRevocation(t *testing.T) {
 func ptrTime(t time.Time) *time.Time { return &t }
 
 func TestDynamicOAuthClientCapPruningAndPreservation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1378,6 +1398,7 @@ func TestDynamicOAuthClientCapPruningAndPreservation(t *testing.T) {
 }
 
 func TestCreateAuthSessionIfPasswordHashAndDeviceCodeExchange(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1435,6 +1456,7 @@ func TestCreateAuthSessionIfPasswordHashAndDeviceCodeExchange(t *testing.T) {
 }
 
 func TestExchangeOAuthDeviceCodeRejectsExpiredApprovedCode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -1456,6 +1478,7 @@ func TestExchangeOAuthDeviceCodeRejectsExpiredApprovedCode(t *testing.T) {
 }
 
 func TestDynamicOAuthClientApprovedDeviceCodeAndPruneCommitOnLimit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -1510,6 +1533,7 @@ func TestDynamicOAuthClientApprovedDeviceCodeAndPruneCommitOnLimit(t *testing.T)
 }
 
 func TestExchangeOAuthDeviceCodeRollbackAndAuthCodePasswordGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC().Truncate(time.Second)

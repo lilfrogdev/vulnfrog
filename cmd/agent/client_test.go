@@ -103,6 +103,7 @@ func TestSubmitSnapshotGzipAndLongTimeout(t *testing.T) {
 }
 
 func TestSubmitSnapshotAsyncAccepted(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		status int
@@ -121,6 +122,7 @@ func TestSubmitSnapshotAsyncAccepted(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			type requestInfo struct {
 				path  string
 				async string
@@ -154,6 +156,7 @@ func TestSubmitSnapshotAsyncAccepted(t *testing.T) {
 }
 
 func TestSubmitSnapshotBoundsOversizedEnvelopeHonestly(t *testing.T) {
+	t.Parallel()
 	big := strings.Repeat("payload-", 512)
 	cases := []struct {
 		name      string
@@ -193,6 +196,7 @@ func TestSubmitSnapshotBoundsOversizedEnvelopeHonestly(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			type captured struct {
 				body []byte
 			}
@@ -280,6 +284,7 @@ func TestHeartbeatRespectsDefaultTimeout(t *testing.T) {
 }
 
 func TestClientHeartbeatEvidenceEpoch(t *testing.T) {
+	t.Parallel()
 	want := HeartbeatResponse{OK: true, HostID: "node-1", Status: "online", EvidenceEpoch: "epoch-2026-12-22"}
 	srv, requests := captureServer(t, http.StatusOK, want)
 	client := NewClient(srv.URL, "secret-token", false)
@@ -294,6 +299,7 @@ func TestClientHeartbeatEvidenceEpoch(t *testing.T) {
 }
 
 func TestParseRetryAfter(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	date := func(d time.Duration) string {
 		return now.Add(d).UTC().Format(http.TimeFormat)
@@ -319,6 +325,7 @@ func TestParseRetryAfter(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got, ok := parseRetryAfter(tc.header, now)
 			if ok != tc.ok || got != tc.want {
 				t.Fatalf("parseRetryAfter(%q) = (%s, %v), want (%s, %v)", tc.header, got, ok, tc.want, tc.ok)
@@ -328,6 +335,7 @@ func TestParseRetryAfter(t *testing.T) {
 }
 
 func TestClientRetryAfterStatusErrors(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		method string
@@ -344,6 +352,7 @@ func TestClientRetryAfterStatusErrors(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Retry-After", tc.header)
 				w.WriteHeader(tc.status)

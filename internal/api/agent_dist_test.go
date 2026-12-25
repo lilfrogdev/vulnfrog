@@ -29,6 +29,7 @@ func writeAgentFixture(t *testing.T, dir, name string, body []byte) {
 }
 
 func TestAgentBinaryDistribution(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	fixtures := map[string][]byte{
 		"vulnfrog-agent-linux-amd64": {0x7f, 'E', 'L', 'F', 0x01},
@@ -97,6 +98,7 @@ func TestAgentBinaryDistribution(t *testing.T) {
 }
 
 func TestAgentBinaryRejectsDisallowedFiles(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeAgentFixture(t, dir, "vulnfrog", []byte("nope"))
 	writeAgentFixture(t, dir, "secret.txt", []byte("nope"))
@@ -121,6 +123,7 @@ func TestAgentBinaryRejectsDisallowedFiles(t *testing.T) {
 }
 
 func TestAgentBinaryRejectsSymlink(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "outside-agent")
 	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
@@ -143,6 +146,7 @@ func TestAgentBinaryRejectsSymlink(t *testing.T) {
 }
 
 func TestAgentBinaryRejectsZeroByteFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeAgentFixture(t, dir, "vulnfrog-agent-linux-amd64", nil)
 	ts := newAgentDistServer(t, dir)
@@ -159,6 +163,7 @@ func TestAgentBinaryRejectsZeroByteFile(t *testing.T) {
 }
 
 func TestAgentBinaryRejectsDirectory(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "vulnfrog-agent-linux-amd64"), 0o755); err != nil {
 		t.Fatalf("mkdir agent directory: %v", err)
@@ -177,6 +182,7 @@ func TestAgentBinaryRejectsDirectory(t *testing.T) {
 }
 
 func TestAgentBinaryRejectsWorldWritableFile(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("world-writable permission bits are POSIX-specific")
 	}
@@ -200,6 +206,7 @@ func TestAgentBinaryRejectsWorldWritableFile(t *testing.T) {
 }
 
 func TestAgentBinaryRateLimitTier(t *testing.T) {
+	t.Parallel()
 	req := &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/agent/SHA256SUMS"}}
 	if got := classifyRateLimitTier(req); got != "public" {
 		t.Fatalf("tier = %q, want public", got)
@@ -207,6 +214,7 @@ func TestAgentBinaryRateLimitTier(t *testing.T) {
 }
 
 func TestInstallScriptSelfHostedAndUpgradePaths(t *testing.T) {
+	t.Parallel()
 	server := NewServer(Options{
 		BaseURL:          "https://hub.example.com/",
 		AgentDownloadURL: "https://dl.example.com/vulnfrog/",
@@ -266,6 +274,7 @@ func TestInstallScriptSelfHostedAndUpgradePaths(t *testing.T) {
 }
 
 func TestInstallScriptLifecycleFlagsAndCosign(t *testing.T) {
+	t.Parallel()
 	server := NewServer(Options{
 		BaseURL:          "https://hub.example.com/",
 		DisableRateLimit: true,

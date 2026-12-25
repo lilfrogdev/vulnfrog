@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +20,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type gatedOSV struct {
@@ -85,11 +85,7 @@ func (g *firstQueryGate) close() {
 
 func newAsyncTestEnv(t *testing.T, an *analyzer.Analyzer) (*testEnv, *api.Server) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
@@ -112,6 +108,7 @@ func newAsyncTestEnv(t *testing.T, an *analyzer.Analyzer) (*testEnv, *api.Server
 		server: ts,
 		client: &http.Client{Jar: jar},
 		store:  st,
+		auth:   a,
 	}, server
 }
 
@@ -136,6 +133,7 @@ func cleanAsyncSnapshotFacts() models.SnapshotFacts {
 }
 
 func TestAsyncSnapshotStaleAnalysisDoesNotOverwriteNewer(t *testing.T) {
+	t.Parallel()
 	gate := newFirstQueryGate()
 	env, server := newAsyncTestEnv(t, analyzer.New(gate))
 	t.Cleanup(gate.close)
@@ -198,6 +196,7 @@ func TestAsyncSnapshotStaleAnalysisDoesNotOverwriteNewer(t *testing.T) {
 }
 
 func TestAsyncSnapshotIngestTracksPendingAnalysis(t *testing.T) {
+	t.Parallel()
 	gate := newGatedOSV()
 	env, server := newAsyncTestEnv(t, analyzer.New(gate))
 	t.Cleanup(gate.close)
@@ -296,6 +295,7 @@ func TestAsyncSnapshotIngestTracksPendingAnalysis(t *testing.T) {
 }
 
 func TestSnapshotIngestWithoutAsyncStaysSynchronous(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -323,6 +323,7 @@ func TestSnapshotIngestWithoutAsyncStaysSynchronous(t *testing.T) {
 }
 
 func TestHealthExposesTLSMode(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want string
@@ -359,6 +360,7 @@ func TestHealthExposesTLSMode(t *testing.T) {
 }
 
 func TestAsyncSnapshotQueueBoundsAndCoalescesPerHost(t *testing.T) {
+	t.Parallel()
 	started := make(chan struct{}, 8)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -369,11 +371,7 @@ func TestAsyncSnapshotQueueBoundsAndCoalescesPerHost(t *testing.T) {
 		release: release,
 		calls:   &calls,
 	})
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "queue.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	authSvc := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
 		Store:              st,
@@ -395,7 +393,7 @@ func TestAsyncSnapshotQueueBoundsAndCoalescesPerHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, store: st, server: ts, client: &http.Client{Jar: jar}}
+	env := &testEnv{t: t, store: st, server: ts, client: &http.Client{Jar: jar}, auth: authSvc}
 	env.setupAdmin()
 	_, tok1 := env.enrollHost()
 	_, tok2 := env.enrollHost()
@@ -473,6 +471,7 @@ func openFindingsByRule(t *testing.T, st store.Store, hostID, ruleID string) []m
 }
 
 func TestCollectorUnavailablePreservesPackageCVEFindings(t *testing.T) {
+	t.Parallel()
 	osv := staticOSV{
 		"openssl@3.0.0": []analyzer.Vulnerability{{
 			ID: "CVE-2024-1111", Summary: "openssl issue", Severity: models.SeverityCritical, Fixed: "3.0.2",
@@ -535,17 +534,14 @@ func TestCollectorUnavailablePreservesPackageCVEFindings(t *testing.T) {
 }
 
 func TestDurableAnalysisJobRestartRecovery(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "restart.db")
+	t.Parallel()
 	osv := staticOSV{
 		"openssl@3.0.0": []analyzer.Vulnerability{{
 			ID: "CVE-2024-2222", Summary: "openssl issue", Severity: models.SeverityCritical, Fixed: "3.0.2",
 		}},
 	}
 
-	st1, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
+	st1, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "restart.db", sqlite.Open)
 	auth1 := auth.NewLocalAdminAuth(st1, "test-session-secret", false)
 	srv1 := api.NewServer(api.Options{
 		Store:                  st1,
@@ -560,7 +556,7 @@ func TestDurableAnalysisJobRestartRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	env1 := &testEnv{t: t, store: st1, server: ts1, client: &http.Client{Jar: jar}}
+	env1 := &testEnv{t: t, store: st1, server: ts1, client: &http.Client{Jar: jar}, auth: auth1}
 	env1.setupAdmin()
 	hostID, agentToken := env1.enrollHost()
 
@@ -638,7 +634,7 @@ func (c *countingOSV) QueryBatch(context.Context, []models.PackageInfo) (map[str
 }
 
 func TestCoalescedAsyncAnalysisPreservesDriftAndFIMTransitions(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "coalesce.db")
+	t.Parallel()
 	logStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -652,10 +648,7 @@ func TestCoalescedAsyncAnalysisPreservesDriftAndFIMTransitions(t *testing.T) {
 		},
 	}
 
-	st1, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
+	st1, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "coalesce.db", sqlite.Open)
 	auth1 := auth.NewLocalAdminAuth(st1, "test-session-secret", false)
 	srv1 := api.NewServer(api.Options{
 		Store:                  st1,
@@ -671,7 +664,7 @@ func TestCoalescedAsyncAnalysisPreservesDriftAndFIMTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	env1 := &testEnv{t: t, store: st1, server: ts1, client: &http.Client{Jar: jar}}
+	env1 := &testEnv{t: t, store: st1, server: ts1, client: &http.Client{Jar: jar}, auth: auth1}
 	env1.setupAdmin()
 	hostID, agentToken := env1.enrollHost()
 
@@ -775,11 +768,8 @@ func (p policyErrorStore) GetPolicy(context.Context, string) (*models.Policy, er
 }
 
 func TestPolicyStorageErrorsFailExplicitly(t *testing.T) {
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "policy.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Parallel()
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	logStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -804,7 +794,7 @@ func TestPolicyStorageErrorsFailExplicitly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, store: st, server: ts, client: &http.Client{Jar: jar}}
+	env := &testEnv{t: t, store: st, server: ts, client: &http.Client{Jar: jar}, auth: authSvc}
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
 

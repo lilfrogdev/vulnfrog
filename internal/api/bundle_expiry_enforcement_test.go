@@ -19,6 +19,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 var oscalKEVTruePattern = regexp.MustCompile(`(?s)"name": "kev",\s+"value": "true"`)
@@ -95,6 +96,7 @@ func expiryGraphNode(resp models.HostRiskExplanation, cveID string) (models.Grap
 }
 
 func TestOfflineBundleExpiryEnforcementAcrossSurfaces(t *testing.T) {
+	t.Parallel()
 	const cveID = "CVE-2025-7777"
 	ctx := context.Background()
 	priv := newScanSigningKey(t)
@@ -126,11 +128,7 @@ func TestOfflineBundleExpiryEnforcementAcrossSurfaces(t *testing.T) {
 	}))
 	t.Cleanup(mockServer.Close)
 
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	osvClient := analyzer.NewOSVClient(mockServer.URL, mockServer.Client())
 	triage := analyzer.NewTriageEngine(analyzer.TriageOptions{

@@ -617,6 +617,7 @@ func TestDeployExternalTLSTerminationNote(t *testing.T) {
 }
 
 func TestDeployValidation(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		opts deployOptions
@@ -647,6 +648,7 @@ func TestDeployValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			if tt.opts.SSHPort == 0 {
 				tt.opts.SSHPort = 22
 			}
@@ -665,6 +667,7 @@ func TestDeployValidation(t *testing.T) {
 }
 
 func TestDeployFreshOrderAndCredentials(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{
 		probe:   "VF_OS=Linux\nVF_ARCH=x86_64\nVF_TAILSCALE=0\nVF_BINARY=0\nVF_DB=0\n",
 		initOut: "api key created\n  key:      vfk_testkey123\n",
@@ -804,6 +807,7 @@ func TestDeployDryRunDeferredPairingIncludesConfig(t *testing.T) {
 }
 
 func TestDeployIdempotentSkipsInit(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{
 		probe:   "VF_OS=Linux\nVF_ARCH=aarch64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
 		initOut: "key: vfk_shouldnotbeused\n",
@@ -832,6 +836,7 @@ func TestDeployIdempotentSkipsInit(t *testing.T) {
 }
 
 func TestDeployRenderACME(t *testing.T) {
+	t.Parallel()
 	opts := deployOptions{
 		Target:  "root@frog.example.com",
 		SSHPort: 22,
@@ -881,6 +886,7 @@ func TestDeployRenderACME(t *testing.T) {
 }
 
 func TestDeployTailscaleAutoDetection(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{
 		probe:   "VF_OS=Linux\nVF_ARCH=arm64\nVF_TAILSCALE=1\nVF_TAILSCALE_DNS=vps.tailnet.ts.net.\nVF_BINARY=1\nVF_DB=0\n",
 		initOut: "api key created\n  key:      vfk_tailscale\n",
@@ -909,6 +915,7 @@ func TestDeployTailscaleAutoDetection(t *testing.T) {
 }
 
 func TestDeployDryRunPlan(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		opts    deployOptions
@@ -955,6 +962,7 @@ func TestDeployDryRunPlan(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			runner := &mockDeployRunner{}
 			deps, configPath := baseDeployDeps(t, runner)
 			deps.SaveConfig = func(string, CLIConfig) error {
@@ -986,6 +994,7 @@ func TestDeployDryRunPlan(t *testing.T) {
 }
 
 func TestDeployLoopbackHealthCheckOverSSH(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{
 		probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
 	}
@@ -1012,6 +1021,7 @@ func TestDeployLoopbackHealthCheckOverSSH(t *testing.T) {
 }
 
 func TestDeployCaddyUploadsConfigAndGuidance(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{
 		probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
 	}
@@ -1043,6 +1053,7 @@ func TestDeployCaddyUploadsConfigAndGuidance(t *testing.T) {
 }
 
 func TestDeployPostInitFailureKeepsCredentials(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{
 		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\n",
 		initOut: "created admin ops@example.com\n  password: s3cretpass\n\napi key created\n  key:      vfk_bootstrap\n",
@@ -1123,6 +1134,7 @@ func (f *failingAgentMirrorRunner) Run(ctx context.Context, name string, args ..
 }
 
 func TestDeployAgentBinMirrorLocalUploadAndYAML(t *testing.T) {
+	t.Parallel()
 	opts := deployOptions{
 		Target:  "root@vps.example.com",
 		SSHPort: 22,
@@ -1193,7 +1205,9 @@ func TestDeployAgentBinMirrorLocalUploadAndYAML(t *testing.T) {
 }
 
 func TestDeployAgentBinMirrorRemoteFallbackNonFatalAndSkip(t *testing.T) {
+	t.Parallel()
 	t.Run("unrecognized local keys fall through to GitHub fallback", func(t *testing.T) {
+		t.Parallel()
 		runner := &mockDeployRunner{
 			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
 		}
@@ -1212,6 +1226,7 @@ func TestDeployAgentBinMirrorRemoteFallbackNonFatalAndSkip(t *testing.T) {
 	})
 
 	t.Run("remote mirror failure warns without failing deploy", func(t *testing.T) {
+		t.Parallel()
 		runner := &failingAgentMirrorRunner{
 			mockDeployRunner: mockDeployRunner{
 				probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
@@ -1229,6 +1244,7 @@ func TestDeployAgentBinMirrorRemoteFallbackNonFatalAndSkip(t *testing.T) {
 	})
 
 	t.Run("skip-agent-mirror suppresses mirror in live and dry-run", func(t *testing.T) {
+		t.Parallel()
 		runner := &mockDeployRunner{
 			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
 		}
@@ -1257,6 +1273,7 @@ func TestDeployAgentBinMirrorRemoteFallbackNonFatalAndSkip(t *testing.T) {
 	})
 
 	t.Run("partial local upload preserves untouched architecture checksum", func(t *testing.T) {
+		t.Parallel()
 		binDir := t.TempDir()
 		amd64Path := filepath.Join(binDir, "vulnfrog-agent-linux-amd64")
 		if err := os.WriteFile(amd64Path, []byte("amd64-elf"), 0o755); err != nil {
@@ -1324,6 +1341,7 @@ func (t *deployRouteTransport) requestSnapshot() []string {
 }
 
 func TestDeployVpsWebValidation(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		opts deployOptions
@@ -1342,6 +1360,7 @@ func TestDeployVpsWebValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			opts := tt.opts
 			opts.SSHPort = 22
 			runner := &mockDeployRunner{}
@@ -1388,6 +1407,7 @@ func TestSetupDeployVpsWebFlagValidationAndHandoff(t *testing.T) {
 }
 
 func TestDeployVpsWebServerYAML(t *testing.T) {
+	t.Parallel()
 	opts := deployOptions{
 		Target:           "root@frog.example.com",
 		SSHPort:          22,
@@ -1458,6 +1478,7 @@ func TestDeployVpsWebServerYAML(t *testing.T) {
 }
 
 func TestDeployVpsWebFullFlow(t *testing.T) {
+	t.Parallel()
 	assertNoFirewall := func(t *testing.T, calls []deployCall) {
 		t.Helper()
 		for _, call := range calls {
@@ -1471,6 +1492,7 @@ func TestDeployVpsWebFullFlow(t *testing.T) {
 	}
 
 	t.Run("pending first snapshot", func(t *testing.T) {
+		t.Parallel()
 		runner := &mockDeployRunner{
 			probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
 			initOut:   "api key created\n  key:      vfk_vpskey\n",
@@ -1595,6 +1617,7 @@ func TestDeployVpsWebFullFlow(t *testing.T) {
 	})
 
 	t.Run("first snapshot observed", func(t *testing.T) {
+		t.Parallel()
 		runner := &mockDeployRunner{
 			probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
 			initOut:   "api key created\n  key:      vfk_vpskey\n",
@@ -1640,6 +1663,7 @@ func containsString(values []string, want string) bool {
 }
 
 func TestDeployVpsWebIdempotentRerun(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{
 		probe:   "VF_OS=Linux\nVF_ARCH=arm64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
 		initOut: "key: vfk_should_not_be_used\n",
@@ -1693,6 +1717,7 @@ func TestDeployVpsWebIdempotentRerun(t *testing.T) {
 }
 
 func TestDeployVpsWebDryRunDeterministicAndRedacted(t *testing.T) {
+	t.Parallel()
 	opts := deployOptions{Target: "root@frog.example.com", SSHPort: 22, Profile: "vps-web", TLS: "acme", BaseURL: "https://frog.example.com", Email: "ops@example.com", AlertSeverity: "high", DryRun: true}
 	run := func(o deployOptions) (string, deployResult, *mockDeployRunner) {
 		runner := &mockDeployRunner{}
@@ -1858,6 +1883,7 @@ exec cp "$FIXTURE_DIR/$name" "$out"
 `
 
 func TestDeployAgentBinaryInstallScriptVerification(t *testing.T) {
+	t.Parallel()
 	script := renderDeployAgentBinaryInstallScript("amd64")
 	for _, want := range []string{
 		"set -eu",
@@ -1911,6 +1937,7 @@ func TestDeployAgentBinaryInstallScriptVerification(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			mockBin := filepath.Join(root, "mockbin")
 			fixtureDir := filepath.Join(root, "fixture")
@@ -1963,6 +1990,7 @@ func TestDeployAgentBinaryInstallScriptVerification(t *testing.T) {
 }
 
 func TestPreserveSessionSecretScriptExecutable(t *testing.T) {
+	t.Parallel()
 	oldOpts := deployOptions{
 		Target:           "root@frog.example.com",
 		SSHPort:          22,
@@ -2022,6 +2050,7 @@ func TestPreserveSessionSecretScriptExecutable(t *testing.T) {
 	}
 	for _, tc := range secrets {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			existingYAML, err := renderDeployServerYAML(oldProfile, tc.secret)
 			if err != nil {
 				t.Fatal(err)
@@ -2039,6 +2068,7 @@ func TestPreserveSessionSecretScriptExecutable(t *testing.T) {
 	}
 
 	t.Run("single quoted existing scalar", func(t *testing.T) {
+		t.Parallel()
 		existingYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: 'abc''def'\n  cookie_secure: true\n  log_store:\n    retention_days: 30\n"
 		stagedYAML, err := renderDeployServerYAML(newProfile, strings.Repeat("ef", 32))
 		if err != nil {
@@ -2052,6 +2082,7 @@ func TestPreserveSessionSecretScriptExecutable(t *testing.T) {
 	})
 
 	t.Run("missing session_secret fails closed", func(t *testing.T) {
+		t.Parallel()
 		existingYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n"
 		stagedYAML, err := renderDeployServerYAML(newProfile, strings.Repeat("ef", 32))
 		if err != nil {
@@ -2071,6 +2102,7 @@ func TestPreserveSessionSecretScriptExecutable(t *testing.T) {
 	})
 
 	t.Run("malformed multiline session_secret fails closed", func(t *testing.T) {
+		t.Parallel()
 		existingYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  session_secret: |-\n    line1\n    line2\n"
 		stagedYAML, err := renderDeployServerYAML(newProfile, strings.Repeat("ef", 32))
 		if err != nil {
@@ -2106,6 +2138,7 @@ func deployAssertNoSecrets(t *testing.T, stdout, stderr string, secrets ...strin
 }
 
 func TestDeployVpsWebNeverPrintsSecrets(t *testing.T) {
+	t.Parallel()
 	const adminPassword = "s3cretAdmin!Pass"
 	const apiKey = "vfk_vps_secret_key_987"
 	initOut := "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n"
@@ -2141,6 +2174,7 @@ func TestDeployVpsWebNeverPrintsSecrets(t *testing.T) {
 	}
 
 	t.Run("success output", func(t *testing.T) {
+		t.Parallel()
 		runner := newRunner()
 		deps, configPath := makeDeps(t, runner, http.StatusOK)
 		var out, errOut bytes.Buffer
@@ -2155,6 +2189,7 @@ func TestDeployVpsWebNeverPrintsSecrets(t *testing.T) {
 	})
 
 	t.Run("json output", func(t *testing.T) {
+		t.Parallel()
 		runner := newRunner()
 		deps, configPath := makeDeps(t, runner, http.StatusOK)
 		jsonOpts := opts
@@ -2175,6 +2210,7 @@ func TestDeployVpsWebNeverPrintsSecrets(t *testing.T) {
 	})
 
 	t.Run("post-init failure", func(t *testing.T) {
+		t.Parallel()
 		runner := newRunner()
 		deps, configPath := makeDeps(t, runner, http.StatusInternalServerError)
 		var out, errOut bytes.Buffer
@@ -2192,6 +2228,7 @@ func TestDeployVpsWebNeverPrintsSecrets(t *testing.T) {
 	})
 
 	t.Run("save config failure", func(t *testing.T) {
+		t.Parallel()
 		runner := newRunner()
 		deps, configPath := makeDeps(t, runner, http.StatusOK)
 		deps.SaveConfig = func(string, CLIConfig) error { return errors.New("disk full") }
@@ -2205,6 +2242,7 @@ func TestDeployVpsWebNeverPrintsSecrets(t *testing.T) {
 }
 
 func TestDeployFreshCaddyDefersAgentEnrollment(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{
 		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
 		initOut: "api key created\n  key:      vfk_caddykey\n",
@@ -2271,6 +2309,7 @@ printf '%s' "$status"
 `
 
 func TestDeployRemoteReadinessProbeScript(t *testing.T) {
+	t.Parallel()
 	mockBin := t.TempDir()
 	deployWriteExecutable(t, filepath.Join(mockBin, "curl"), deployMockStatusCurlScript)
 	primary := "http://127.0.0.1:8080/api/v1/ready"
@@ -2292,6 +2331,7 @@ func TestDeployRemoteReadinessProbeScript(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cmd := exec.Command("sh", "-c", script)
 			cmd.Env = []string{
 				"PATH=" + mockBin + ":" + toolBin,
@@ -2310,6 +2350,7 @@ func TestDeployRemoteReadinessProbeScript(t *testing.T) {
 }
 
 func TestWaitForDeployReadyRequiresReady200(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name          string
 		readyStatus   int
@@ -2325,6 +2366,7 @@ func TestWaitForDeployReadyRequiresReady200(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			transport := &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
 				if path == "/api/v1/ready" {
 					return tc.readyStatus, `{}`
@@ -2359,6 +2401,7 @@ func TestWaitForDeployReadyRequiresReady200(t *testing.T) {
 }
 
 func TestObserveDeployFirstSnapshotUsesEnrolledHost(t *testing.T) {
+	t.Parallel()
 	baseURL := "https://frog.example.com"
 	apiKey := "vfk_observe_key"
 	hostID := "hst_enrolled"
@@ -2448,6 +2491,7 @@ func TestObserveDeployFirstSnapshotUsesEnrolledHost(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			transport := &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
 				if path != "/api/v1/hosts/"+hostID {
 					t.Errorf("unexpected path = %q", path)
@@ -2474,6 +2518,7 @@ func TestObserveDeployFirstSnapshotUsesEnrolledHost(t *testing.T) {
 }
 
 func TestDeployValidationCanonicalURLAndLoopbackListen(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		opts deployOptions
@@ -2491,6 +2536,7 @@ func TestDeployValidationCanonicalURLAndLoopbackListen(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if err := validateDeployOptions(tc.opts); err == nil {
 				t.Fatalf("validateDeployOptions accepted %+v", tc.opts)
 			}
@@ -2511,6 +2557,7 @@ func TestDeployValidationCanonicalURLAndLoopbackListen(t *testing.T) {
 }
 
 func TestDeployCredentialURLRejectsPlaintextAndLoopback(t *testing.T) {
+	t.Parallel()
 	if err := validateDeployCredentialBaseURL("http://frog.example.com"); err == nil {
 		t.Fatalf("expected plaintext remote HTTP credential refusal")
 	}
@@ -2559,6 +2606,7 @@ func deployProbeWithPaths(t *testing.T, binPath, tokenPath, statOut string) map[
 }
 
 func TestDeployProbeValidatesAgentBinaryAndToken(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "vulnfrog-agent")
 	if err := os.WriteFile(binary, []byte("agent"), 0o755); err != nil {
@@ -2688,6 +2736,7 @@ func TestDeployProbeValidatesAgentBinaryAndToken(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			binPath, tokenPath := tc.setup(t)
 			values := deployProbeWithPaths(t, binPath, tokenPath, tc.statOut)
 			if got := values["VF_AGENT_BINARY"]; got != tc.wantBinary {
@@ -2701,6 +2750,7 @@ func TestDeployProbeValidatesAgentBinaryAndToken(t *testing.T) {
 }
 
 func TestDeployPreserveSessionSecretStrictFallbackAndPyYAML(t *testing.T) {
+	t.Parallel()
 	newOpts := deployOptions{
 		Target:           "root@frog.example.com",
 		SSHPort:          22,
@@ -2728,6 +2778,7 @@ func TestDeployPreserveSessionSecretStrictFallbackAndPyYAML(t *testing.T) {
 	}
 	standardYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: plainhex123\n  cookie_secure: true\n  log_store:\n    retention_days: 30\n"
 	t.Run("fallback accepts standard plain scalar", func(t *testing.T) {
+		t.Parallel()
 		existingPath, stagedPath, _ := writePair(t, standardYAML)
 		if out, err := runScript(existingPath, stagedPath, toolBin); err != nil {
 			t.Fatalf("fallback failed for standard scalar: %v\n%s", err, out)
@@ -2763,6 +2814,7 @@ func TestDeployPreserveSessionSecretStrictFallbackAndPyYAML(t *testing.T) {
 	}
 	for _, tc := range unsupported {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			existingPath, stagedPath, stagedYAML := writePair(t, tc.existing)
 			if out, err := runScript(existingPath, stagedPath, toolBin); err == nil {
 				t.Fatalf("fallback unexpectedly accepted unsupported syntax:\n%s", out)
@@ -2801,6 +2853,7 @@ func TestDeployPreserveSessionSecretStrictFallbackAndPyYAML(t *testing.T) {
 }
 
 func TestDeployInstallAgentRefusesPlaintextRemoteHTTP(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		probe string
@@ -2810,6 +2863,7 @@ func TestDeployInstallAgentRefusesPlaintextRemoteHTTP(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			runner := &mockDeployRunner{probe: tc.probe}
 			deps, _ := baseDeployDeps(t, runner)
 			opts := deployOptions{
@@ -2838,6 +2892,7 @@ func TestDeployInstallAgentRefusesPlaintextRemoteHTTP(t *testing.T) {
 		})
 	}
 	t.Run("derived plaintext base URL with existing token", func(t *testing.T) {
+		t.Parallel()
 		runner := &mockDeployRunner{probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n"}
 		deps, _ := baseDeployDeps(t, runner)
 		opts := deployOptions{Target: "ops@vps.example.com", SSHPort: 22, TLS: "none", InstallAgent: true, Email: "ops@example.com"}
@@ -2864,6 +2919,7 @@ func TestDeployInstallAgentRefusesPlaintextRemoteHTTP(t *testing.T) {
 }
 
 func TestDeploySanitizesCredentialErrors(t *testing.T) {
+	t.Parallel()
 	const adminPassword = "s3cretAdmin!Pass"
 	const apiKey = "vfk_super_secret_key_42"
 	const rawToken = "vfe_super_secret_token_42"
@@ -2877,6 +2933,7 @@ func TestDeploySanitizesCredentialErrors(t *testing.T) {
 	}
 
 	t.Run("enrollment token API error echoes secrets", func(t *testing.T) {
+		t.Parallel()
 		for _, jsonMode := range []bool{false, true} {
 			runner := &mockDeployRunner{
 				probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=0\n",
@@ -2903,6 +2960,7 @@ func TestDeploySanitizesCredentialErrors(t *testing.T) {
 	})
 
 	t.Run("SSH enroll stderr echoes raw token", func(t *testing.T) {
+		t.Parallel()
 		for _, jsonMode := range []bool{false, true} {
 			runner := &mockDeployRunner{
 				probe:        "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=0\n",
@@ -2935,6 +2993,7 @@ func TestDeploySanitizesCredentialErrors(t *testing.T) {
 }
 
 func TestDeployPartialInitPersistsBootstrapCredentials(t *testing.T) {
+	t.Parallel()
 	const adminPassword = "partialAdminPass!42"
 	runner := &mockDeployRunner{
 		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
@@ -2961,6 +3020,7 @@ func TestDeployPartialInitPersistsBootstrapCredentials(t *testing.T) {
 }
 
 func TestDeployBootstrapFilesNeverOverwrite(t *testing.T) {
+	t.Parallel()
 	runnerFor := func(password, apiKey string) *mockDeployRunner {
 		return &mockDeployRunner{
 			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
@@ -3010,6 +3070,7 @@ func TestDeployBootstrapFilesNeverOverwrite(t *testing.T) {
 }
 
 func TestDeployProbeEmptyTokenDoesNotSkipEnrollment(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "vulnfrog-agent")
 	if err := os.WriteFile(binary, []byte("agent"), 0o755); err != nil {
@@ -3025,6 +3086,7 @@ func TestDeployProbeEmptyTokenDoesNotSkipEnrollment(t *testing.T) {
 	}
 	probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=" + values["VF_AGENT_TOKEN"] + "\n"
 	t.Run("enrolls when token file is empty", func(t *testing.T) {
+		t.Parallel()
 		runner := &mockDeployRunner{
 			probe:     probe,
 			initOut:   "api key created\n  key:      vfk_enroll_key\n",
@@ -3053,6 +3115,7 @@ func TestDeployProbeEmptyTokenDoesNotSkipEnrollment(t *testing.T) {
 		}
 	})
 	t.Run("does not start service when post-enroll token verification fails", func(t *testing.T) {
+		t.Parallel()
 		runner := &mockDeployRunner{
 			probe:      probe,
 			initOut:    "api key created\n  key:      vfk_enroll_key\n",
@@ -3078,6 +3141,7 @@ func TestDeployProbeEmptyTokenDoesNotSkipEnrollment(t *testing.T) {
 		}
 	})
 	t.Run("does not start service when empty token and no api key", func(t *testing.T) {
+		t.Parallel()
 		probeNoInit := strings.Replace(probe, "VF_DB=0\nVF_CONFIG=0", "VF_DB=1\nVF_CONFIG=1", 1)
 		runner := &mockDeployRunner{probe: probeNoInit}
 		deps, _ := baseDeployDeps(t, runner)
@@ -3096,6 +3160,7 @@ func TestDeployProbeEmptyTokenDoesNotSkipEnrollment(t *testing.T) {
 }
 
 func TestDeployReadinessCanonicalURLACMEAndIPv6Loopback(t *testing.T) {
+	t.Parallel()
 	invalid := []deployOptions{
 		{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://frog.example.com?"},
 		{Target: "root@frog.example.com", SSHPort: 22, TLS: "acme", BaseURL: "https://frog..example.com"},
@@ -3167,6 +3232,7 @@ func (t *deployRedirectTransport) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 func TestDeployReadinessDoesNotFollowRedirects(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		fromPath string
@@ -3178,6 +3244,7 @@ func TestDeployReadinessDoesNotFollowRedirects(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			transport := &deployRedirectTransport{fromPath: tc.fromPath, toPath: tc.toPath}
 			client := &http.Client{Transport: transport}
 			deps := deployDeps{Health: client, Sleep: func(time.Duration) {}}
@@ -3197,6 +3264,7 @@ func TestDeployReadinessDoesNotFollowRedirects(t *testing.T) {
 }
 
 func TestDeployDryRunNonProfileInstallAgentIncludesSteps(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{}
 	deps, configPath := baseDeployDeps(t, runner)
 	opts := deployOptions{
@@ -3240,8 +3308,10 @@ func (tr deployForbiddenTransport) RoundTrip(req *http.Request) (*http.Response,
 }
 
 func TestDeployRemoteLoopbackNeverContactsOperatorLocalHTTP(t *testing.T) {
+	t.Parallel()
 	for _, baseURL := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
 		t.Run(baseURL, func(t *testing.T) {
+			t.Parallel()
 			const adminPassword = "loopbackAdminPass!1"
 			const apiKey = "vfk_loopback_secret_key"
 			runner := &mockDeployRunner{
@@ -3298,6 +3368,7 @@ func TestDeployRemoteLoopbackNeverContactsOperatorLocalHTTP(t *testing.T) {
 }
 
 func TestDeployInstallAgentBootstrapProtected(t *testing.T) {
+	t.Parallel()
 	const adminPassword = "standaloneAdmin!Pass"
 	const apiKey = "vfk_standalone_secret_key"
 	initOut := "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n"
@@ -3313,6 +3384,7 @@ func TestDeployInstallAgentBootstrapProtected(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			runner := &mockDeployRunner{
 				probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
 				initOut:   initOut,
@@ -3697,6 +3769,7 @@ func TestDeployExplicitTLSMinimumOverridesProbedValues(t *testing.T) {
 }
 
 func TestDeployProbeExtractsExistingTLSMinimums(t *testing.T) {
+	t.Parallel()
 	const secret = "super_secret_session_hex_9f8e7d6c"
 	cases := []struct {
 		name       string
@@ -3733,6 +3806,7 @@ func TestDeployProbeExtractsExistingTLSMinimums(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			serverPath := filepath.Join(dir, "server.yaml")
 			agentPath := filepath.Join(dir, "agent.yaml")
@@ -3767,6 +3841,7 @@ func TestDeployProbeFallbackBlockYAMLAndFlowRejection(t *testing.T) {
 		return runDeployProbeFallback(t, serverYAML, agentYAML)
 	}
 	t.Run("block config with braces in quoted secret and flat tls", func(t *testing.T) {
+		t.Parallel()
 		serverYAML := "session_secret: \"abc{def}ghi\"\nlisten_addr: 127.0.0.1:8080\ntls:\n  mode: acme\n  min_version: \"1.3\"\n  outbound_min_version: \"1.3\"\n"
 		agentYAML := "tls_min_version: \"1.3\"\nagent:\n  server_url: https://frog.example.com\n"
 		values, stdout, stderr, err := runProbe(t, serverYAML, agentYAML)
@@ -3784,6 +3859,7 @@ func TestDeployProbeFallbackBlockYAMLAndFlowRejection(t *testing.T) {
 		}
 	})
 	t.Run("server mapping does not fall back to top-level tls", func(t *testing.T) {
+		t.Parallel()
 		serverYAML := "server:\n  session_secret: \"" + secret + "\"\ntls:\n  min_version: \"1.3\"\n  outbound_min_version: \"1.3\"\n"
 		values, stdout, stderr, err := runProbe(t, serverYAML, "server_url: https://frog.example.com\n")
 		if err != nil {
@@ -3797,6 +3873,7 @@ func TestDeployProbeFallbackBlockYAMLAndFlowRejection(t *testing.T) {
 		}
 	})
 	t.Run("server and agent mappings prefer nested values", func(t *testing.T) {
+		t.Parallel()
 		serverYAML := "server:\n  session_secret: \"" + secret + "\"\n  tls:\n    min_version: \"1.2\"\n    outbound_min_version: \"1.3\"\ntls:\n  min_version: \"1.3\"\n  outbound_min_version: \"1.2\"\n"
 		agentYAML := "agent:\n  server_url: https://frog.example.com\n  tls_min_version: \"1.2\"\ntls_min_version: \"1.3\"\n"
 		values, stdout, stderr, err := runProbe(t, serverYAML, agentYAML)
@@ -3811,6 +3888,7 @@ func TestDeployProbeFallbackBlockYAMLAndFlowRejection(t *testing.T) {
 		}
 	})
 	t.Run("null wrappers fall back to top level", func(t *testing.T) {
+		t.Parallel()
 		serverYAML := "server: null\nsession_secret: \"" + secret + "\"\ntls:\n  min_version: \"1.3\"\n  outbound_min_version: \"1.3\"\n"
 		agentYAML := "agent: ~\ntls_min_version: \"1.3\"\n"
 		values, stdout, stderr, err := runProbe(t, serverYAML, agentYAML)
@@ -3837,6 +3915,7 @@ func TestDeployProbeFallbackBlockYAMLAndFlowRejection(t *testing.T) {
 		}
 	})
 	t.Run("flow style rejected without PyYAML", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name       string
 			serverYAML string
@@ -3888,6 +3967,7 @@ func TestDeployProbeFallbackBlockYAMLAndFlowRejection(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				values, stdout, stderr, err := runProbe(t, tc.serverYAML, tc.agentYAML)
 				if err == nil {
 					t.Fatalf("flow-style probe unexpectedly succeeded: %+v\n%s%s", values, stdout, stderr)
@@ -4105,6 +4185,7 @@ func TestDeployProbeFlowStyleWithPyYAML(t *testing.T) {
 }
 
 func TestDeployProbeRejectsUnreadableExistingConfig(t *testing.T) {
+	t.Parallel()
 	const configYAML = "server:\n  tls:\n    min_version: \"1.3\"\n    outbound_min_version: \"1.3\"\n"
 	dir := t.TempDir()
 	serverPath := filepath.Join(dir, "server.yaml")
@@ -4134,6 +4215,7 @@ func TestDeployProbeRejectsUnreadableExistingConfig(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			values, stdout, stderr, err := runDeployProbeWithConfigPaths(t, tc.server, tc.agent,
 				filepath.Join(dir, "missing-vulnfrog"), filepath.Join(dir, "missing-vulnfrog-agent"),
 				deployProbeRunOptions{extraBins: map[string]string{"sudo": "#!/bin/sh\nexit 1\n"}})
@@ -4156,11 +4238,13 @@ func TestDeployProbeRejectsUnreadableExistingConfig(t *testing.T) {
 }
 
 func TestDeployProbeAwkFallbackBlockConfigs(t *testing.T) {
+	t.Parallel()
 	runProbe := func(t *testing.T, serverYAML, agentYAML string) (map[string]string, string, string, error) {
 		t.Helper()
 		return runDeployProbeFallback(t, serverYAML, agentYAML)
 	}
 	t.Run("repository example yaml", func(t *testing.T) {
+		t.Parallel()
 		examplePath, err := filepath.Abs(filepath.Join("..", "..", "vulnfrog.example.yaml"))
 		if err != nil {
 			t.Fatal(err)
@@ -4181,6 +4265,7 @@ func TestDeployProbeAwkFallbackBlockConfigs(t *testing.T) {
 		}
 	})
 	t.Run("block server yaml with flow list under tls", func(t *testing.T) {
+		t.Parallel()
 		serverYAML := "server:\n  tls:\n    domains: []\n    min_version: \"1.3\"\n    outbound_min_version: \"1.3\"\n"
 		values, stdout, stderr, err := runProbe(t, serverYAML, "")
 		if err != nil {
@@ -4191,6 +4276,7 @@ func TestDeployProbeAwkFallbackBlockConfigs(t *testing.T) {
 		}
 	})
 	t.Run("block agent yaml with flow lists and mapping", func(t *testing.T) {
+		t.Parallel()
 		agentYAML := "agent:\n  tls_paths: []\n  tls_endpoints: []\n  tags: {}\n  tls_min_version: \"1.3\"\n"
 		values, stdout, stderr, err := runProbe(t, "", agentYAML)
 		if err != nil {
@@ -4201,6 +4287,7 @@ func TestDeployProbeAwkFallbackBlockConfigs(t *testing.T) {
 		}
 	})
 	t.Run("flat agent yaml with flow lists and mapping", func(t *testing.T) {
+		t.Parallel()
 		agentYAML := "tls_paths: []\ntls_endpoints: []\ntags: {}\ntls_min_version: \"1.3\"\n"
 		values, stdout, stderr, err := runProbe(t, "", agentYAML)
 		if err != nil {
@@ -4213,11 +4300,13 @@ func TestDeployProbeAwkFallbackBlockConfigs(t *testing.T) {
 }
 
 func TestDeployProbeAwkQuotedKeysAndTLSMinScalars(t *testing.T) {
+	t.Parallel()
 	runProbe := func(t *testing.T, serverYAML, agentYAML string) (map[string]string, string, string, error) {
 		t.Helper()
 		return runDeployProbeFallback(t, serverYAML, agentYAML)
 	}
 	t.Run("quoted keys and trimmed quoted scalars", func(t *testing.T) {
+		t.Parallel()
 		values, stdout, stderr, err := runProbe(t,
 			"\"server\":\n  'tls':\n    \"min_version\": \" 1.3 \"\n    \"outbound_min_version\": \"\"\n",
 			"'agent':\n  \"tls_min_version\": ' 1.3 '\n")
@@ -4235,6 +4324,7 @@ func TestDeployProbeAwkQuotedKeysAndTLSMinScalars(t *testing.T) {
 		}
 	})
 	t.Run("unset scalar forms are not errors", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name string
 			raw  string
@@ -4249,6 +4339,7 @@ func TestDeployProbeAwkQuotedKeysAndTLSMinScalars(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				serverYAML := "server:\n  tls:\n    min_version: " + tc.raw + "\n    outbound_min_version: " + tc.raw + "\n"
 				agentYAML := "tls_min_version: " + tc.raw + "\n"
 				values, stdout, stderr, err := runProbe(t, serverYAML, agentYAML)
@@ -4264,6 +4355,7 @@ func TestDeployProbeAwkQuotedKeysAndTLSMinScalars(t *testing.T) {
 		}
 	})
 	t.Run("malformed quoted and unsupported scalar values rejected", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name string
 			raw  string
@@ -4282,6 +4374,7 @@ func TestDeployProbeAwkQuotedKeysAndTLSMinScalars(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				serverYAML := "server:\n  tls:\n    min_version: " + tc.raw + "\n"
 				values, stdout, stderr, err := runProbe(t, serverYAML, "")
 				if err == nil {
@@ -4294,6 +4387,7 @@ func TestDeployProbeAwkQuotedKeysAndTLSMinScalars(t *testing.T) {
 		}
 	})
 	t.Run("document-start inline flow and explicit keys rejected", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name       string
 			serverYAML string
@@ -4306,6 +4400,7 @@ func TestDeployProbeAwkQuotedKeysAndTLSMinScalars(t *testing.T) {
 			{"agent explicit key", "", "? agent\n: {tls_min_version: \"1.3\"}\n", "agent.yaml"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				values, stdout, stderr, err := runProbe(t, tc.serverYAML, tc.agentYAML)
 				if err == nil {
 					t.Fatalf("expected error for %s, got values=%+v\n%s%s", tc.name, values, stdout, stderr)
@@ -4326,6 +4421,7 @@ func TestDeployProbeAwkQuotedKeysAndTLSMinScalars(t *testing.T) {
 }
 
 func TestDeployProbeDetectsBinaryTLSMinSupport(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	serverPath := filepath.Join(dir, "server.yaml")
 	agentPath := filepath.Join(dir, "agent.yaml")
@@ -4360,6 +4456,7 @@ func TestDeployProbeDetectsBinaryTLSMinSupport(t *testing.T) {
 		{"older binaries", oldServer, oldAgent, "0", "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			values, _ := deployProbeWithConfigPaths(t, serverPath, agentPath, tc.binary, tc.agent)
 			if values["VF_BINARY"] != "1" || values["VF_AGENT_BINARY"] != "1" {
 				t.Fatalf("binary probe values = %+v", values)
@@ -4375,6 +4472,7 @@ func TestDeployProbeDetectsBinaryTLSMinSupport(t *testing.T) {
 }
 
 func TestSystemdUnitParityWithCheckedInFiles(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		path string
@@ -4385,6 +4483,7 @@ func TestSystemdUnitParityWithCheckedInFiles(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			want, err := os.ReadFile(tc.path)
 			if err != nil {
 				t.Fatalf("read %s: %v", tc.path, err)
@@ -4431,6 +4530,7 @@ func deployAssertStageCleaned(t *testing.T, calls []deployCall, stage string) {
 }
 
 func TestDeployRemoteStagingCleanupOnFailure(t *testing.T) {
+	t.Parallel()
 	serverProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n"
 	agentProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n"
 	serverOpts := deployOptions{
@@ -4464,6 +4564,7 @@ func TestDeployRemoteStagingCleanupOnFailure(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			runner := &mockDeployRunner{
 				probe:      tc.probe,
 				failSubstr: tc.failSubstr,
@@ -4483,6 +4584,7 @@ func TestDeployRemoteStagingCleanupOnFailure(t *testing.T) {
 }
 
 func TestDeployDryRunPreservesSessionSecretBeforeInstall(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		opts deployOptions
@@ -4495,6 +4597,7 @@ func TestDeployDryRunPreservesSessionSecretBeforeInstall(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			runner := &mockDeployRunner{}
 			deps, _ := baseDeployDeps(t, runner)
 			var out, errOut bytes.Buffer
@@ -4512,6 +4615,7 @@ func TestDeployDryRunPreservesSessionSecretBeforeInstall(t *testing.T) {
 }
 
 func TestDeployProbeAwkFallbackRejectsIndentedFlowAndMultilineTLS(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		serverYAML string
@@ -4536,6 +4640,7 @@ func TestDeployProbeAwkFallbackRejectsIndentedFlowAndMultilineTLS(t *testing.T) 
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			values, stdout, stderr, err := runDeployProbeFallback(t, tc.serverYAML, tc.agentYAML)
 			if err == nil {
 				t.Fatalf("unsupported YAML unexpectedly succeeded: %+v\n%s%s", values, stdout, stderr)
@@ -4551,7 +4656,9 @@ func TestDeployProbeAwkFallbackRejectsIndentedFlowAndMultilineTLS(t *testing.T) 
 }
 
 func TestDeployProbeAwkFallbackAcceptsIndentlessSequencesAndUTF8BOM(t *testing.T) {
+	t.Parallel()
 	t.Run("indentless sequences alongside TLS 1.3", func(t *testing.T) {
+		t.Parallel()
 		serverYAML := "server:\n  domains:\n  - frog.example.com # scope: primary\n  - backup.example.com\n  tls:\n    acme_domains:\n    - frog.example.com # role: main\n    - backup.example.com\n    min_version: \"1.3\"\n    outbound_min_version: \"1.3\"\n"
 		agentYAML := "agent:\n  tls_paths:\n  - /etc/ssl # scope: primary\n  - /etc/pki\n  tls_min_version: \"1.3\"\n"
 		values, stdout, stderr, err := runDeployProbeFallback(t, serverYAML, agentYAML)
@@ -4563,6 +4670,7 @@ func TestDeployProbeAwkFallbackAcceptsIndentlessSequencesAndUTF8BOM(t *testing.T
 		}
 	})
 	t.Run("next-line flow lists under non-tls fields alongside TLS 1.3", func(t *testing.T) {
+		t.Parallel()
 		serverYAML := "server:\n  domains:\n    [\"frog.example.com\"]\n  tls:\n    min_version: \"1.3\"\n"
 		agentYAML := "agent:\n  tls_paths:\n    [\"/etc/ssl\"]\n  tls_min_version: \"1.3\"\n"
 		values, stdout, stderr, err := runDeployProbeFallback(t, serverYAML, agentYAML)
@@ -4574,6 +4682,7 @@ func TestDeployProbeAwkFallbackAcceptsIndentlessSequencesAndUTF8BOM(t *testing.T
 		}
 	})
 	t.Run("utf8 bom extracts TLS 1.3", func(t *testing.T) {
+		t.Parallel()
 		const bom = "\xef\xbb\xbf"
 		serverYAML := bom + "server:\n  tls:\n    min_version: \"1.3\"\n"
 		agentYAML := bom + "tls_min_version: \"1.3\"\n"
@@ -4588,6 +4697,7 @@ func TestDeployProbeAwkFallbackAcceptsIndentlessSequencesAndUTF8BOM(t *testing.T
 }
 
 func TestPreserveSessionSecretAwkRejectsNullAndMalformedPlainScalars(t *testing.T) {
+	t.Parallel()
 	newOpts := deployOptions{
 		Target:           "root@frog.example.com",
 		SSHPort:          22,
@@ -4617,6 +4727,7 @@ func TestPreserveSessionSecretAwkRejectsNullAndMalformedPlainScalars(t *testing.
 	}
 	for _, tc := range malformedSecrets {
 		t.Run("extract "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			existingYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: " + tc.value + "\n  cookie_secure: true\n"
 			existingPath, stagedPath := writePreserveSessionSecretPair(t, existingYAML, stagedYAML)
 			out, err := runPreserveSessionSecretScript(t, existingPath, stagedPath, toolBin)
@@ -4635,6 +4746,7 @@ func TestPreserveSessionSecretAwkRejectsNullAndMalformedPlainScalars(t *testing.
 			}
 		})
 		t.Run("verify "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			existingYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: " + tc.existing + "\n  cookie_secure: true\n"
 			stagedMalformed := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: " + tc.value + "\n  cookie_secure: true\n"
 			existingPath, stagedPath := writePreserveSessionSecretPair(t, existingYAML, stagedMalformed)
@@ -4653,6 +4765,7 @@ func TestPreserveSessionSecretAwkRejectsNullAndMalformedPlainScalars(t *testing.
 		})
 	}
 	t.Run("quoted and plain colons still accepted", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name   string
 			value  string
@@ -4663,6 +4776,7 @@ func TestPreserveSessionSecretAwkRejectsNullAndMalformedPlainScalars(t *testing.
 			{"plain colon without space", "abc:def", "abc:def"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				existingYAML := "server:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: " + tc.value + "\n  cookie_secure: true\n"
 				existingPath, stagedPath := writePreserveSessionSecretPair(t, existingYAML, stagedYAML)
 				if out, err := runPreserveSessionSecretScript(t, existingPath, stagedPath, toolBin); err != nil {
@@ -4679,6 +4793,7 @@ func TestPreserveSessionSecretAwkRejectsNullAndMalformedPlainScalars(t *testing.
 		}
 	})
 	t.Run("bom prefixed existing config preserves secret", func(t *testing.T) {
+		t.Parallel()
 		existingYAML := "\xef\xbb\xbfserver:\n  listen_addr: 127.0.0.1:8080\n  base_url: https://frog.example.com\n  db_path: /tmp/db\n  session_secret: bomsecret123\n  cookie_secure: true\n"
 		existingPath, stagedPath := writePreserveSessionSecretPair(t, existingYAML, stagedYAML)
 		if out, err := runPreserveSessionSecretScript(t, existingPath, stagedPath, toolBin); err != nil {
@@ -4714,8 +4829,10 @@ func (r *deployStageRunner) Run(ctx context.Context, name string, args ...string
 }
 
 func TestWithRemoteStageCleanupOwnership(t *testing.T) {
+	t.Parallel()
 	baseOpts := deployOptions{Target: "root@vps.example.com", SSHPort: 22}
 	t.Run("cleanup runs with uncanceled context when fn cancels ctx", func(t *testing.T) {
+		t.Parallel()
 		runner := &deployStageRunner{}
 		var cleanupCtxErr error
 		var cleanupCmd string
@@ -4752,6 +4869,7 @@ func TestWithRemoteStageCleanupOwnership(t *testing.T) {
 		}
 	})
 	t.Run("cleanup failure warns without aborting successful install", func(t *testing.T) {
+		t.Parallel()
 		runner := &deployStageRunner{onRun: func(ctx context.Context, text string) error {
 			if strings.Contains(text, "rm -rf ") {
 				return errors.New("exit status 1")
@@ -4771,6 +4889,7 @@ func TestWithRemoteStageCleanupOwnership(t *testing.T) {
 		}
 	})
 	t.Run("cleanup failure warns while preserving primary error", func(t *testing.T) {
+		t.Parallel()
 		runner := &deployStageRunner{onRun: func(ctx context.Context, text string) error {
 			if strings.Contains(text, "rm -rf ") {
 				return errors.New("exit status 1")
@@ -4791,6 +4910,7 @@ func TestWithRemoteStageCleanupOwnership(t *testing.T) {
 		}
 	})
 	t.Run("mark cleaned skips fallback cleanup on success", func(t *testing.T) {
+		t.Parallel()
 		cleanupCalls := 0
 		runner := &deployStageRunner{onRun: func(ctx context.Context, text string) error {
 			if strings.Contains(text, "rm -rf ") {
@@ -4813,6 +4933,7 @@ func TestWithRemoteStageCleanupOwnership(t *testing.T) {
 }
 
 func TestDeployStagingDirectoryCleanedExactlyOnce(t *testing.T) {
+	t.Parallel()
 	runner := &mockDeployRunner{
 		probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
 		initOut:   "created admin ops@example.com\n  password: s3cretAdmin!Pass\n\napi key created\n  key:      vfk_stage_key\n",
@@ -4864,6 +4985,7 @@ func TestDeployStagingDirectoryCleanedExactlyOnce(t *testing.T) {
 }
 
 func TestRetryDeployProbeBackoffCapsAtFourSeconds(t *testing.T) {
+	t.Parallel()
 	var sleeps []time.Duration
 	err := retryDeployProbe(context.Background(), func(d time.Duration) {
 		sleeps = append(sleeps, d)
@@ -4895,6 +5017,7 @@ func TestRetryDeployProbeBackoffCapsAtFourSeconds(t *testing.T) {
 }
 
 func TestDeployProbeAwkFallbackYAMLVersionDirective(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		serverYAML string
@@ -4918,6 +5041,7 @@ func TestDeployProbeAwkFallbackYAMLVersionDirective(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			values, stdout, stderr, err := runDeployProbeFallback(t, tc.serverYAML, tc.agentYAML)
 			if err != nil {
 				t.Fatalf("valid %%YAML directive rejected: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
@@ -4950,6 +5074,7 @@ func TestDeployProbeAwkFallbackYAMLVersionDirective(t *testing.T) {
 		{"dangling YAML directive at EOF", "", "%YAML 1.1\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if _, stdout, stderr, err := runDeployProbeFallback(t, tc.serverYAML, tc.agentYAML); err == nil {
 				t.Fatalf("invalid directive unexpectedly succeeded\nstdout=%s\nstderr=%s", stdout, stderr)
 			}
@@ -4958,11 +5083,13 @@ func TestDeployProbeAwkFallbackYAMLVersionDirective(t *testing.T) {
 }
 
 func TestDeployProbeSkipsUnusedYAMLProbes(t *testing.T) {
+	t.Parallel()
 	noPyYAML := map[string]string{"python3": "#!/bin/sh\nexit 1\n"}
 	multilineServer := "server:\n  tls:\n    min_version:\n      \"1.3\"\n"
 	multilineAgent := "agent:\n  tls_min_version:\n    \"1.3\"\n"
 
 	t.Run("server-only deploy ignores multiline agent.yaml", func(t *testing.T) {
+		t.Parallel()
 		opts := deployOptions{Profile: "vps-web", SkipAgentInstall: true}
 		values, stdout, stderr, err := runDeployProbeWithYAML(t, "server:\n  tls:\n    min_version: \"1.3\"\n", multilineAgent, deployProbeRunOptions{
 			extraBins:  noPyYAML,
@@ -4976,6 +5103,7 @@ func TestDeployProbeSkipsUnusedYAMLProbes(t *testing.T) {
 		}
 	})
 	t.Run("explicit agent TLS flag bypasses agent.yaml probe", func(t *testing.T) {
+		t.Parallel()
 		opts := deployOptions{InstallAgent: true, AgentTLSMinVersion: "1.3"}
 		if _, stdout, stderr, err := runDeployProbeWithYAML(t, "", multilineAgent, deployProbeRunOptions{
 			extraBins:  noPyYAML,
@@ -4985,6 +5113,7 @@ func TestDeployProbeSkipsUnusedYAMLProbes(t *testing.T) {
 		}
 	})
 	t.Run("explicit server TLS flags bypass server.yaml probe", func(t *testing.T) {
+		t.Parallel()
 		opts := deployOptions{TLSMinVersion: "1.3", TLSOutboundMinVersion: "1.3"}
 		if _, stdout, stderr, err := runDeployProbeWithYAML(t, multilineServer, "", deployProbeRunOptions{
 			extraBins:  noPyYAML,
@@ -4996,6 +5125,7 @@ func TestDeployProbeSkipsUnusedYAMLProbes(t *testing.T) {
 }
 
 func TestPreserveSessionSecretAwkUsesDirectSudoWithoutShell(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	existing := filepath.Join(dir, "existing.yaml")
 	staged := filepath.Join(dir, "staged.yaml")
@@ -5042,6 +5172,7 @@ func TestPreserveSessionSecretAwkUsesDirectSudoWithoutShell(t *testing.T) {
 }
 
 func TestDeployLocalHostRiskBriefFromObservedSnapshot(t *testing.T) {
+	t.Parallel()
 	const apiKey = "vfk_local_brief_key"
 	const hostID = "hst_local_brief"
 	detailJSON := `{
@@ -5124,6 +5255,7 @@ func TestDeployLocalHostRiskBriefFromObservedSnapshot(t *testing.T) {
 }
 
 func TestDeployOpportunisticMCPClients(t *testing.T) {
+	t.Parallel()
 	type mcpRun struct {
 		code     int
 		stdout   string
@@ -5177,6 +5309,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	}
 
 	t.Run("mcp-auto writes detected clients and keeps write errors non-fatal", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) {
 			o.MCPAuto = true
 			o.JSON = true
@@ -5196,6 +5329,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("mcp-auto summary reports configured clients and warnings", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) { o.MCPAuto = true })
 		if got.code != 0 {
 			t.Fatalf("exit = %d, stderr=%s", got.code, got.stderr)
@@ -5208,6 +5342,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("no-mcp skips detection and writes nothing", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) {
 			o.NoMCP = true
 			o.JSON = true
@@ -5228,6 +5363,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("mcp-auto and no-mcp rejected with exit 2", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) {
 			o.MCPAuto = true
 			o.NoMCP = true
@@ -5238,6 +5374,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("interactive prompt wires on yes and empty enter", func(t *testing.T) {
+		t.Parallel()
 		for _, input := range []string{"y\n", "\n"} {
 			got := run(t, func(o *deployOptions, d *deployDeps) {
 				o.IsInteractive = true
@@ -5259,6 +5396,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("interactive prompt skips on decline", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) {
 			o.IsInteractive = true
 			o.Stdin = strings.NewReader("n\n")
@@ -5275,6 +5413,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("zero detected clients skips silently without prompting", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) {
 			o.IsInteractive = true
 			o.Stdin = strings.NewReader("y\n")
@@ -5289,6 +5428,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("non-TTY never prompts or writes", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) {
 			o.Stdin = strings.NewReader("y\n")
 			o.JSON = true
@@ -5305,6 +5445,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("json includes empty detected_mcp_clients when detection ran", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) {
 			o.JSON = true
 			d.DetectedMCPClients = func() []string { return nil }
@@ -5321,6 +5462,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("non-interactive never prompts or writes even when interactive", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) {
 			o.IsInteractive = true
 			o.NonInteractive = true
@@ -5335,6 +5477,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	})
 
 	t.Run("json without mcp-auto never prompts or writes and includes detected clients", func(t *testing.T) {
+		t.Parallel()
 		got := run(t, func(o *deployOptions, d *deployDeps) {
 			o.IsInteractive = true
 			o.JSON = true
@@ -5353,6 +5496,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 }
 
 func TestDeployRemoteEnrollTargets(t *testing.T) {
+	t.Parallel()
 	const apiKey = "vfk_deploy_key"
 	const rawToken = "vfe_remote_token"
 	detailFor := func(hostID, hostname string, posture int, titles ...string) string {
@@ -5439,6 +5583,7 @@ func TestDeployRemoteEnrollTargets(t *testing.T) {
 	}
 
 	t.Run("skip local agent and enroll both hosts with posture and top risks", func(t *testing.T) {
+		t.Parallel()
 		for _, jsonOut := range []bool{true, false} {
 			code, out, errOut, result, runner, transport := run(t, jsonOut, []string{"ops@web-1", "ops@db-1"}, "")
 			if code != 0 {
@@ -5504,6 +5649,7 @@ func TestDeployRemoteEnrollTargets(t *testing.T) {
 	})
 
 	t.Run("partial failure returns exit 1 after enrolling healthy host", func(t *testing.T) {
+		t.Parallel()
 		code, _, errOut, result, runner, _ := run(t, true, []string{"ops@bad-1", "ops@web-1"}, "ops@bad-1")
 		if code != 1 {
 			t.Fatalf("exit = %d, want 1, stderr=%s", code, errOut)
@@ -5574,8 +5720,10 @@ func TestDeployRemoteEnrollPreservesExistingTLSMinVersion(t *testing.T) {
 }
 
 func TestDeployEnrollHubOriginPolicy(t *testing.T) {
+	t.Parallel()
 	profile := deployProfile{BaseURL: "https://frog.example.com", TLSMode: "acme"}
 	t.Run("rejects credentials saved for another origin", func(t *testing.T) {
+		t.Parallel()
 		transport := &deployRouteTransport{handler: func(method, path, auth string, body []byte) (int, string) {
 			t.Errorf("unexpected Hub request %s %s auth=%q", method, path, auth)
 			return http.StatusOK, `{}`
@@ -5597,6 +5745,7 @@ func TestDeployEnrollHubOriginPolicy(t *testing.T) {
 		}
 	})
 	t.Run("reuses same-origin credentials and workspace", func(t *testing.T) {
+		t.Parallel()
 		deps := deployDeps{
 			Health:         &http.Client{Transport: deployStubTransport{}},
 			ConfigPath:     filepath.Join(t.TempDir(), "config.yaml"),
@@ -5611,6 +5760,7 @@ func TestDeployEnrollHubOriginPolicy(t *testing.T) {
 		}
 	})
 	t.Run("explicit key reuses credentials and clears foreign workspace", func(t *testing.T) {
+		t.Parallel()
 		deps := deployDeps{
 			Health:         &http.Client{Transport: deployStubTransport{}},
 			ConfigPath:     filepath.Join(t.TempDir(), "config.yaml"),
@@ -5816,6 +5966,7 @@ func TestDeployEnrollRejectsCaddyModeBeforeRemoteCalls(t *testing.T) {
 }
 
 func TestDeploySummaryStdioMCPLoginNote(t *testing.T) {
+	t.Parallel()
 	result := deployResult{
 		BaseURL:              "https://frog.example.com",
 		TLSMode:              "acme",

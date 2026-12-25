@@ -53,6 +53,7 @@ func runtimeBenignEvent() models.RuntimeEvent {
 }
 
 func TestRuntimeAgentIngestAndFindings(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -155,6 +156,9 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 		if err := rows.Scan(&name); err != nil {
 			t.Fatalf("scan sqlite table name: %v", err)
 		}
+		if strings.HasPrefix(name, "sqlite_stat") {
+			continue
+		}
 		tables = append(tables, name)
 	}
 	if err := rows.Err(); err != nil {
@@ -188,6 +192,7 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 }
 
 func TestRuntimeAuthAndLimits(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -224,6 +229,7 @@ func TestRuntimeAuthAndLimits(t *testing.T) {
 }
 
 func TestRuntimeUnmatchedEventCannotSpoofDetection(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -278,6 +284,7 @@ func TestRuntimeUnmatchedEventCannotSpoofDetection(t *testing.T) {
 }
 
 func TestRuntimeLongArgsDetectedBeforeTruncation(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -318,6 +325,7 @@ func TestRuntimeLongArgsDetectedBeforeTruncation(t *testing.T) {
 }
 
 func TestRuntimeCompressedBodyOverLimit(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -331,6 +339,7 @@ func TestRuntimeCompressedBodyOverLimit(t *testing.T) {
 }
 
 func TestRuntimeSummaryEventsAndCarryForward(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -458,6 +467,7 @@ func TestRuntimeSummaryEventsAndCarryForward(t *testing.T) {
 }
 
 func TestRuntimeAllowlistSuppressesMatchingEvents(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -505,6 +515,7 @@ func TestRuntimeAllowlistSuppressesMatchingEvents(t *testing.T) {
 }
 
 func TestRuntimeIngestRedactsSecretsAfterDetection(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -573,6 +584,7 @@ func TestRuntimeIngestRedactsSecretsAfterDetection(t *testing.T) {
 }
 
 func TestRuntimeAllowlistPathGlob(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -632,6 +644,7 @@ func TestRuntimeAllowlistPathGlob(t *testing.T) {
 }
 
 func TestRuntimeAllowlistBracketedIPv6(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	want := []string{"[2001:db8::1]:443", "runtime-suspicious-outbound:[2001:db8::1]:443"}

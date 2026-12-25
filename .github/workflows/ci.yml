@@ -17,12 +17,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      site: ${{ steps.filter.outputs.site }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - name: Detect non-site changes
+      - name: Detect changed paths
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -32,37 +33,56 @@ jobs:
           PUSH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          changed=""
+          diff_spec=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ]; then
-            changed="$(git diff --name-only "${PR_BASE}...${PR_HEAD}" || true)"
+            diff_spec="${PR_BASE}...${PR_HEAD}"
           elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            changed="$(git diff --name-only "${PUSH_BEFORE}..${PUSH_SHA}" || true)"
-          fi
-          if [ -z "$changed" ] || grep -v '^site/' <<<"$changed" >/dev/null; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
+            diff_spec="${PUSH_BEFORE}..${PUSH_SHA}"
           fi
 
-  test:
+          code=true
+          site=true
+          if [ -n "$diff_spec" ]; then
+            set +e
+            git diff --no-renames --quiet "$diff_spec" --
+            any_rc=$?
+            set -e
+            if [ "$any_rc" -eq 1 ]; then
+              set +e
+              git diff --no-renames --quiet "$diff_spec" -- ':(exclude)site'
+              code_rc=$?
+              set -e
+              if [ "$code_rc" -eq 0 ]; then
+                code=false
+              fi
+
+              if [ "$EVENT_NAME" != "push" ]; then
+                set +e
+                git diff --no-renames --quiet "$diff_spec" -- site docs
+                site_rc=$?
+                set -e
+                if [ "$site_rc" -eq 0 ]; then
+                  site=false
+                fi
+              fi
+            fi
+          fi
+          echo "code=${code}" >> "$GITHUB_OUTPUT"
+          echo "site=${site}" >> "$GITHUB_OUTPUT"
+
+  lint-and-fips:
     runs-on: ubuntu-latest
     needs: changes
+    if: needs.changes.outputs.code == 'true'
     steps:
-      - name: Skip Go checks for site-only changes
-        if: needs.changes.outputs.code != 'true'
-        run: echo "Only site/** files changed; skipping Go and packaging checks."
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: needs.changes.outputs.code == 'true'
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        if: needs.changes.outputs.code == 'true'
         with:
           go-version: '1.26.12'
           cache: true
 
       - name: Format check
-        if: needs.changes.outputs.code == 'true'
         run: |
           if ! gofmt_output="$(gofmt -l cmd/ internal/)"; then
             echo "gofmt failed" >&2
@@ -75,7 +95,6 @@ jobs:
           fi
 
       - name: Vet (linux/amd64, linux/arm64, darwin/arm64, windows/amd64, windows/arm64)
-        if: needs.changes.outputs.code == 'true'
         run: |
           GOOS=linux GOARCH=amd64 go vet ./...
           GOOS=linux GOARCH=arm64 go vet ./...
@@ -83,28 +102,89 @@ jobs:
           GOOS=windows GOARCH=amd64 go vet ./cmd/vulnfrog/...
           GOOS=windows GOARCH=arm64 go vet ./cmd/vulnfrog/...
 
-      - name: Test (pure-Go FIPS 140-3)
-        if: needs.changes.outputs.code == 'true'
-        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
-
-      - name: Test (strict FIPS 140-only runtime)
-        if: needs.changes.outputs.code == 'true'
-        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
-
-      - name: Test (race detector)
-        if: needs.changes.outputs.code == 'true'
-        run: CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -timeout 20m -count=1 ./...
-
       - name: Agent dependency isolation
-        if: needs.changes.outputs.code == 'true'
         run: |
           if GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent | grep -E 'modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|api|alerts|wakeups|mcp|compliance|cases|proof|externalscan)|cmd/vulnfrog|golang\.org/x/term'; then
             echo "Agent isolation violated!"
             exit 1
           fi
 
+      - name: SQLite zero raw-log/runtime/audit tables
+        run: |
+          if grep -Eiq 'CREATE TABLE (IF NOT EXISTS )?(security_logs|runtime_events|audit_logs|raw_logs)' internal/store/sqlite/migrations.go; then
+            echo "Forbidden raw log/runtime/audit table in SQLite migrations!"
+            exit 1
+          fi
+
+      - name: Test (pure-Go FIPS 140-3)
+        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
+
+  fips-strict:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Test (strict FIPS 140-only runtime)
+        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
+
+  race-api:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Test (race detector, internal/api)
+        run: CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -timeout 15m -count=1 ./internal/api/...
+
+  race-core:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Test (race detector, all non-api packages)
+        run: |
+          set -euo pipefail
+          all_pkgs="$(CGO_ENABLED=1 GOFIPS140=v1.0.0 go list -race ./...)"
+          mapfile -t pkgs < <(printf '%s\n' "$all_pkgs" | grep -vE '^github\.com/lilfrogdev/vulnfrog/internal/api(/|$)' || true)
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "race-core resolved zero packages" >&2
+            exit 1
+          fi
+          CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -timeout 15m -count=1 "${pkgs[@]}"
+
+  smoke-and-packaging:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+
       - name: Benchmark harness syntax check
-        if: needs.changes.outputs.code == 'true'
         run: |
           export PYTHONDONTWRITEBYTECODE=1
           for script in bench/*.sh; do
@@ -117,7 +197,6 @@ jobs:
           PY
 
       - name: PR microbenchmark smoke check
-        if: needs.changes.outputs.code == 'true'
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
@@ -150,7 +229,6 @@ jobs:
           PY
 
       - name: CycloneDX 1.6 CBOM schema validation
-        if: needs.changes.outputs.code == 'true'
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
@@ -173,26 +251,23 @@ jobs:
           python3 bench/validate-cbom-1.6.py --schema-dir "$tmp" "$tmp/test-cbom.json"
           CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 -v ./internal/compliance -run TestCBOM
 
-      - name: SQLite zero raw-log/runtime/audit tables
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          if grep -Eiq 'CREATE TABLE (IF NOT EXISTS )?(security_logs|runtime_events|audit_logs|raw_logs)' internal/store/sqlite/migrations.go; then
-            echo "Forbidden raw log/runtime/audit table in SQLite migrations!"
-            exit 1
-          fi
-
       - name: Build native and Linux binaries with checksums
-        if: needs.changes.outputs.code == 'true'
         run: make build && make build-linux && (cd bin && sha256sum -c SHA256SUMS)
 
+      - name: Build Windows CLI (amd64 & arm64)
+        run: |
+          set -euo pipefail
+          trap 'rm -f /tmp/vulnfrog-windows-{amd64,arm64}.exe' EXIT
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOFIPS140=v1.0.0 GOOS=windows GOARCH="$arch" go build -o "/tmp/vulnfrog-windows-$arch.exe" ./cmd/vulnfrog
+          done
+
       - name: Install strace for zero-telemetry egress proof
-        if: needs.changes.outputs.code == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y strace
 
       - name: Zero-telemetry egress proof
-        if: needs.changes.outputs.code == 'true'
         run: ./bench/egress-proof.sh --require-enforcement --out "${RUNNER_TEMP}/egress-proof-summary.json"
 
       - name: Upload sanitized egress-proof summary
@@ -204,7 +279,6 @@ jobs:
           if-no-files-found: ignore
 
       - name: Validate packaging (.deb/.rpm via nfpm) and shell syntax
-        if: needs.changes.outputs.code == 'true'
         run: |
           set -euo pipefail
           sh -n scripts/install.sh
@@ -226,7 +300,12 @@ jobs:
           )
           NFPM="$tmp/nfpm"
           cp bin/vulnfrog*-linux-* dist/
-          export VERSION=0.17.0
+          VERSION="$(sed -nE 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"([^"]+)".*$/\1/p' internal/version/version.go)"
+          if [ "$(printf '%s\n' "$VERSION" | wc -l | tr -d ' ')" -ne 1 ] || [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Could not determine valid single VERSION from internal/version/version.go: '$VERSION'" >&2
+            exit 1
+          fi
+          export VERSION
           for arch in amd64 arm64; do
             for pkg in deb rpm; do
               for name in vulnfrog vulnfrog-agent; do
@@ -237,18 +316,100 @@ jobs:
             done
           done
 
-      - name: Build Windows CLI (amd64 & arm64)
-        if: needs.changes.outputs.code == 'true'
+      - name: End-to-end CLI smoke suite
+        run: ./scripts/smoke-cli.sh
+
+  site-check:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.site == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: site/package-lock.json
+
+      - name: Test and build site
+        run: cd site && npm ci && npm test && npm run build
+
+  test:
+    runs-on: ubuntu-latest
+    needs: [changes, lint-and-fips, fips-strict, race-api, race-core, smoke-and-packaging, site-check]
+    if: always()
+    env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      CODE_CHANGED: ${{ needs.changes.outputs.code }}
+      SITE_CHANGED: ${{ needs.changes.outputs.site }}
+      LINT_AND_FIPS_RESULT: ${{ needs.lint-and-fips.result }}
+      FIPS_STRICT_RESULT: ${{ needs.fips-strict.result }}
+      RACE_API_RESULT: ${{ needs.race-api.result }}
+      RACE_CORE_RESULT: ${{ needs.race-core.result }}
+      SMOKE_AND_PACKAGING_RESULT: ${{ needs.smoke-and-packaging.result }}
+      SITE_CHECK_RESULT: ${{ needs.site-check.result }}
+    steps:
+      - name: Verify required CI results
         run: |
           set -euo pipefail
-          trap 'rm -f /tmp/vulnfrog-windows-{amd64,arm64}.exe' EXIT
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOFIPS140=v1.0.0 GOOS=windows GOARCH="$arch" go build -o "/tmp/vulnfrog-windows-$arch.exe" ./cmd/vulnfrog
-          done
+          echo "CI results:"
+          echo "  changes: ${CHANGES_RESULT}"
+          echo "  code_changed: ${CODE_CHANGED}"
+          echo "  site_changed: ${SITE_CHANGED}"
+          echo "  lint-and-fips: ${LINT_AND_FIPS_RESULT}"
+          echo "  fips-strict: ${FIPS_STRICT_RESULT}"
+          echo "  race-api: ${RACE_API_RESULT}"
+          echo "  race-core: ${RACE_CORE_RESULT}"
+          echo "  smoke-and-packaging: ${SMOKE_AND_PACKAGING_RESULT}"
+          echo "  site-check: ${SITE_CHECK_RESULT}"
 
-      - name: End-to-end CLI smoke suite
-        if: needs.changes.outputs.code == 'true'
-        run: ./scripts/smoke-cli.sh
+          failed=0
+          fail() {
+            echo "ERROR: $1" >&2
+            failed=1
+          }
+          check_result() {
+            if [ "$3" != "$2" ]; then
+              fail "$1: expected '$2', got '$3'"
+            fi
+          }
+
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            fail "changes job result was '${CHANGES_RESULT}', expected 'success'"
+          fi
+
+          if [ "$CODE_CHANGED" != "true" ] && [ "$CODE_CHANGED" != "false" ]; then
+            fail "code output was '${CODE_CHANGED}', expected 'true' or 'false'"
+          fi
+          if [ "$SITE_CHANGED" != "true" ] && [ "$SITE_CHANGED" != "false" ]; then
+            fail "site output was '${SITE_CHANGED}', expected 'true' or 'false'"
+          fi
+
+          if [ "$CODE_CHANGED" = "true" ]; then
+            check_result "lint-and-fips" success "$LINT_AND_FIPS_RESULT"
+            check_result "fips-strict" success "$FIPS_STRICT_RESULT"
+            check_result "race-api" success "$RACE_API_RESULT"
+            check_result "race-core" success "$RACE_CORE_RESULT"
+            check_result "smoke-and-packaging" success "$SMOKE_AND_PACKAGING_RESULT"
+          elif [ "$CODE_CHANGED" = "false" ]; then
+            check_result "lint-and-fips" skipped "$LINT_AND_FIPS_RESULT"
+            check_result "fips-strict" skipped "$FIPS_STRICT_RESULT"
+            check_result "race-api" skipped "$RACE_API_RESULT"
+            check_result "race-core" skipped "$RACE_CORE_RESULT"
+            check_result "smoke-and-packaging" skipped "$SMOKE_AND_PACKAGING_RESULT"
+          fi
+
+          if [ "$SITE_CHANGED" = "true" ]; then
+            check_result "site-check" success "$SITE_CHECK_RESULT"
+          elif [ "$SITE_CHANGED" = "false" ]; then
+            check_result "site-check" skipped "$SITE_CHECK_RESULT"
+          fi
+
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All required CI jobs passed or were correctly skipped."
 
   docker:
     runs-on: ubuntu-latest

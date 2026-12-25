@@ -12,8 +12,8 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,6 +43,28 @@ func (v versionedCaseOSV) QueryBatch(_ context.Context, pkgs []models.PackageInf
 	return out, nil
 }
 
+type proofTestKey struct {
+	priv  *ecdsa.PrivateKey
+	pub   *ecdsa.PublicKey
+	keyID string
+}
+
+var testProofKey = sync.OnceValues(func() (*proofTestKey, error) {
+	privPEM, pubPEM, keyID, err := proof.GenerateKeyPair()
+	if err != nil {
+		return nil, err
+	}
+	priv, err := proof.ParsePrivateKeyPEM(privPEM)
+	if err != nil {
+		return nil, err
+	}
+	pub, err := proof.ParsePublicKeyPEM(pubPEM)
+	if err != nil {
+		return nil, err
+	}
+	return &proofTestKey{priv: priv, pub: pub, keyID: keyID}, nil
+})
+
 type casesTestEnv struct {
 	*testEnv
 	srv     *api.Server
@@ -61,18 +83,11 @@ func newCasesTestEnv(t *testing.T) *casesTestEnv {
 func newCasesTestEnvWithStoreWrapper(t *testing.T, wrap func(*sqlite.SQLiteStore) store.Store, configure ...func(*api.Options)) *casesTestEnv {
 	t.Helper()
 	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
-	privPEM, pubPEM, keyID, err := proof.GenerateKeyPair()
+	key, err := testProofKey()
 	if err != nil {
-		t.Fatalf("generate proof key: %v", err)
+		t.Fatalf("load proof key: %v", err)
 	}
-	priv, err := proof.ParsePrivateKeyPEM(privPEM)
-	if err != nil {
-		t.Fatalf("parse private key: %v", err)
-	}
-	pub, err := proof.ParsePublicKeyPEM(pubPEM)
-	if err != nil {
-		t.Fatalf("parse public key: %v", err)
-	}
+	priv, pub, keyID := key.priv, key.pub, key.keyID
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	osv := versionedCaseOSV{
 		"openssl@3.0.0": []analyzer.Vulnerability{{
@@ -217,6 +232,7 @@ func freshSnapshotBody(version, epoch string, startedAt, collectedAt time.Time) 
 }
 
 func TestVerifiedCaseEndToEndAndComplianceClosures(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	hostID, agentToken := env.enrollNamedHost("case-host")
 	_ = hostID
@@ -523,6 +539,7 @@ func cloneMap(in map[string]any) map[string]any {
 }
 
 func TestCaseCategoryProjectionAndMaintenanceWindows(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("case-host")
 
@@ -555,7 +572,7 @@ func TestCaseCategoryProjectionAndMaintenanceWindows(t *testing.T) {
 		models.PermFindingsSuppress,
 		models.PermHostsRead,
 	})
-	limitedClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "limited@example.com", role.Name, "supersecret")
+	limitedClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "limited@example.com", role.Name)
 
 	var visible caseListResponse
 	resp = env.wsRequest(limitedClient, http.MethodGet, "/api/v1/cases", nil, "", models.DefaultWorkspaceID, &visible)
@@ -699,6 +716,7 @@ func caseDeployChangeBody(expectedVersion int64) map[string]any {
 }
 
 func TestSnapshotCollectorAuthorityAndMalformedMetadata(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("case-authority-host")
 
@@ -763,19 +781,12 @@ func TestSnapshotCollectorAuthorityAndMalformedMetadata(t *testing.T) {
 }
 
 func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "restart.db")
-	privPEM, pubPEM, keyID, err := proof.GenerateKeyPair()
+	t.Parallel()
+	key, err := testProofKey()
 	if err != nil {
-		t.Fatalf("generate proof key: %v", err)
+		t.Fatalf("load proof key: %v", err)
 	}
-	priv, err := proof.ParsePrivateKeyPEM(privPEM)
-	if err != nil {
-		t.Fatalf("parse private key: %v", err)
-	}
-	pub, err := proof.ParsePublicKeyPEM(pubPEM)
-	if err != nil {
-		t.Fatalf("parse public key: %v", err)
-	}
+	priv, pub, keyID := key.priv, key.pub, key.keyID
 	osv := versionedCaseOSV{
 		"openssl@3.0.0": []analyzer.Vulnerability{{
 			ID:       "CVE-2026-0001",
@@ -784,11 +795,7 @@ func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
 			Fixed:    "3.0.1",
 		}},
 	}
-	open := func(disableWorkers bool) (*api.Server, *casesTestEnv, func()) {
-		st, err := sqlite.Open(dbPath)
-		if err != nil {
-			t.Fatalf("open sqlite: %v", err)
-		}
+	open := func(st *sqlite.SQLiteStore, disableWorkers bool) (*api.Server, *casesTestEnv, func()) {
 		a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 		dispatcher := wakeups.NewDispatcher(st, a, nil)
 		if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
@@ -841,7 +848,8 @@ func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
 		return srv, env, closeFn
 	}
 
-	_, env1, close1 := open(true)
+	st1, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "restart.db", sqlite.Open)
+	_, env1, close1 := open(st1, true)
 	env1.setupAdmin()
 	_, agentToken := env1.enrollNamedHost("restart-host")
 	resp := env1.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -870,7 +878,11 @@ func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
 	}
 	close1()
 
-	srv2, env2, close2 := open(false)
+	st2, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	srv2, env2, close2 := open(st2, false)
 	defer func() {
 		_ = srv2.WaitBackgroundTimeout(10 * time.Second)
 		close2()
@@ -911,6 +923,7 @@ func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
 }
 
 func TestCaseRESTProjectionScrubsHiddenPredicatesAndProofAuth(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	hostID, agentToken := env.enrollNamedHost("case-projection-host")
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -962,7 +975,7 @@ func TestCaseRESTProjectionScrubsHiddenPredicatesAndProofAuth(t *testing.T) {
 		models.PermFindingsSuppress,
 		models.PermHostsRead,
 	})
-	limitedClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "limited-case@example.com", role.Name, "supersecret")
+	limitedClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "limited-case@example.com", role.Name)
 	resp, raw := env.rawRequestWithClient(limitedClient, http.MethodGet, "/api/v1/cases/"+c.ID, nil, "")
 	requireStatus(t, resp, http.StatusOK)
 	if bytes.Contains(raw, []byte(hidden.ID)) || bytes.Contains(raw, []byte("Hidden compliance finding")) {
@@ -1010,6 +1023,7 @@ func TestCaseRESTProjectionScrubsHiddenPredicatesAndProofAuth(t *testing.T) {
 }
 
 func TestVerifiedClosureExportDerivesFromSignedPredicatesAndEnrichesCVE(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	hostID, agentToken := env.enrollNamedHost("case-closure-host")
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -1158,6 +1172,7 @@ func TestVerifiedClosureExportDerivesFromSignedPredicatesAndEnrichesCVE(t *testi
 }
 
 func TestCaseNotificationsNotDuplicatedAcrossSnapshotsAndAdvisoryRefresh(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("case-dedup-host")
 	alertSrv, alertRec := newRequestRecorder(t)
@@ -1195,6 +1210,7 @@ func TestCaseNotificationsNotDuplicatedAcrossSnapshotsAndAdvisoryRefresh(t *test
 }
 
 func TestCaseAcknowledgementStrictVersionAndPolicyPromptValidation(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("case-ack-host")
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -1253,8 +1269,10 @@ func (s *missingEvidenceMetaStore) GetSnapshotEvidenceMeta(ctx context.Context, 
 }
 
 func TestSnapshotEvidenceFailureAndMissingMetadataCommitZeroProofs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("evidence write failure aborts snapshot and commits zero proofs", func(t *testing.T) {
+		t.Parallel()
 		var wrapped *failingEvidenceSnapshotStore
 		env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 			wrapped = &failingEvidenceSnapshotStore{SQLiteStore: st}
@@ -1288,6 +1306,7 @@ func TestSnapshotEvidenceFailureAndMissingMetadataCommitZeroProofs(t *testing.T)
 	})
 
 	t.Run("missing evidence metadata blocks verification with zero proofs", func(t *testing.T) {
+		t.Parallel()
 		env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 			return &missingEvidenceMetaStore{SQLiteStore: st}
 		})
@@ -1319,6 +1338,7 @@ func TestSnapshotEvidenceFailureAndMissingMetadataCommitZeroProofs(t *testing.T)
 }
 
 func TestMixedCategoryProofAndRestrictedExportsHideRestrictedMembers(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	hostID, agentToken := env.enrollNamedHost("mixed-proof-host")
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -1430,6 +1450,7 @@ func TestMixedCategoryProofAndRestrictedExportsHideRestrictedMembers(t *testing.
 }
 
 func TestCaseCategoryProjectionSeverityFiltersAndMutationResponses(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	hostID, agentToken := env.enrollNamedHost("projection-mutations-host")
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.1")}, agentToken, nil)
@@ -1496,7 +1517,7 @@ func TestCaseCategoryProjectionSeverityFiltersAndMutationResponses(t *testing.T)
 		models.PermFindingsSuppress,
 		models.PermHostsRead,
 	})
-	restrictedClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "projection@example.com", role.Name, "supersecret")
+	restrictedClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "projection@example.com", role.Name)
 
 	var criticalList caseListResponse
 	resp = env.wsRequest(restrictedClient, http.MethodGet, "/api/v1/cases?severity=critical", nil, "", models.DefaultWorkspaceID, &criticalList)
@@ -1591,6 +1612,7 @@ func findPackageCaseByName(t *testing.T, env *casesTestEnv, pkg string) models.C
 }
 
 func TestVerifiedClosureExportKeepsImmutableEpisodeFactsAfterRecurrence(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	hostID, agentToken := env.enrollNamedHost("closure-recurrence-host")
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -1705,6 +1727,7 @@ func TestVerifiedClosureExportKeepsImmutableEpisodeFactsAfterRecurrence(t *testi
 }
 
 func TestBlockedWakeupReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("blocked-wakeup-host")
 
@@ -1729,6 +1752,9 @@ func TestBlockedWakeupReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *tes
 		}
 	}))
 	defer blockedSrv.Close()
+	var releaseOnce sync.Once
+	releaseReceiver := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseReceiver()
 
 	resp := env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
 		"name":              "blocked-agent",
@@ -1758,7 +1784,7 @@ func TestBlockedWakeupReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *tes
 	case <-time.After(12 * time.Second):
 		t.Fatal("wakeup delivery never reached receiver")
 	}
-	close(release)
+	releaseReceiver()
 	select {
 	case <-finished:
 	case <-time.After(3 * time.Second):
@@ -1770,6 +1796,7 @@ func TestBlockedWakeupReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *tes
 }
 
 func TestLegacyUnsafeTriagePromptDoesNotBlockUnrelatedPolicyUpdate(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	ctx := context.Background()
 	policy := models.DefaultPolicy(models.DefaultWorkspaceID)
@@ -1791,6 +1818,7 @@ func TestLegacyUnsafeTriagePromptDoesNotBlockUnrelatedPolicyUpdate(t *testing.T)
 }
 
 func TestAdvisoryCaseEscalationUsesCaseDedupAndOutboxWithoutFindingOpened(t *testing.T) {
+	t.Parallel()
 	fx := newAdvisoryFixture(t)
 	fx.setVulns("openssl", advisoryVuln("CVE-2024-1111"))
 	fx.setVulns("bash")
@@ -1921,6 +1949,7 @@ func requireVerificationBlockedWithoutProofs(t *testing.T, env *casesTestEnv, ca
 }
 
 func TestVerificationBlocksMissingCollectedAtWithZeroProofs(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("missing-collected-host")
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -1934,6 +1963,7 @@ func TestVerificationBlocksMissingCollectedAtWithZeroProofs(t *testing.T) {
 }
 
 func TestVerificationBlocksUnwiredAnalyzerOSVWithZeroProofs(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnvWithStoreWrapper(t, nil, func(opts *api.Options) {
 		opts.Analyzer = analyzer.New(nil)
 		opts.OSVQuerier = nil
@@ -2030,6 +2060,7 @@ func TestVerificationBlocksUnwiredAnalyzerOSVWithZeroProofs(t *testing.T) {
 }
 
 func TestVerificationBlocksSkippedOSVWithZeroProofs(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("osv-skipped-host")
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -2159,6 +2190,7 @@ func portCaseSnapshotBody(epoch string, ports []models.ListeningSocket, startedA
 }
 
 func TestVerificationBlocksTLSTrustErrorsAndDuplicates(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	trustedTrue := true
 	trustedFalse := false
@@ -2204,6 +2236,7 @@ func TestVerificationBlocksTLSTrustErrorsAndDuplicates(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			env := newCasesTestEnv(t)
 			_, agentToken := env.enrollNamedHost("tls-trust-host")
 
@@ -2248,6 +2281,7 @@ func TestVerificationBlocksTLSTrustErrorsAndDuplicates(t *testing.T) {
 }
 
 func TestRejectedSnapshotDoesNotMutateHostTags(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	hostID, agentToken := env.enrollNamedHost("tag-reject-host")
 	now := time.Now().UTC()
@@ -2320,6 +2354,7 @@ func sshCaseSnapshotBody(epoch string, ssh models.SSHConfig, startedAt, collecte
 }
 
 func TestSSHVerificationRejectsSupplementalEffectiveObservedWithoutFactsEvidence(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("ssh-supp-host")
 	now := time.Now().UTC()
@@ -2373,6 +2408,7 @@ func TestSSHVerificationRejectsSupplementalEffectiveObservedWithoutFactsEvidence
 }
 
 func TestVerifiedPortCaseEndToEndWithDockerUnsupported(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("port-case-host")
 	now := time.Now().UTC()
@@ -2430,7 +2466,9 @@ func TestVerifiedPortCaseEndToEndWithDockerUnsupported(t *testing.T) {
 }
 
 func TestCaseOpenedDuringMaintenanceDefersThenDelivers(t *testing.T) {
+	t.Parallel()
 	t.Run("cancel wakes deferred case opening", func(t *testing.T) {
+		t.Parallel()
 		env := newCasesTestEnv(t)
 		alertRec, wakeRec := setupCaseNotificationReceivers(t, env)
 		_, agentToken := env.enrollNamedHost("maint-cancel-host")
@@ -2452,6 +2490,7 @@ func TestCaseOpenedDuringMaintenanceDefersThenDelivers(t *testing.T) {
 	})
 
 	t.Run("expiry delivers deferred case opening", func(t *testing.T) {
+		t.Parallel()
 		env := newCasesTestEnv(t)
 		alertRec, wakeRec := setupCaseNotificationReceivers(t, env)
 		_, agentToken := env.enrollNamedHost("maint-expiry-host")
@@ -2472,6 +2511,7 @@ func TestCaseOpenedDuringMaintenanceDefersThenDelivers(t *testing.T) {
 }
 
 func TestCaseResolvedDuringMaintenanceProducesNoNotifications(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	alertRec, wakeRec := setupCaseNotificationReceivers(t, env)
 	_, agentToken := env.enrollNamedHost("maint-resolve-host")
@@ -2506,6 +2546,7 @@ func TestCaseResolvedDuringMaintenanceProducesNoNotifications(t *testing.T) {
 }
 
 func TestUnreadableSSHIncludeDoesNotBlockPackageVerification(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("ssh-unreadable-pkg-host")
 	now := time.Now().UTC()
@@ -2555,6 +2596,7 @@ func TestUnreadableSSHIncludeDoesNotBlockPackageVerification(t *testing.T) {
 }
 
 func TestQueueFullSnapshotRejectionDoesNotMutateHostTags(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnvWithStoreWrapper(t, nil, func(opts *api.Options) {
 		opts.DisableAnalysisWorkers = true
 		opts.AsyncMaxPending = 1
@@ -2590,6 +2632,7 @@ func TestQueueFullSnapshotRejectionDoesNotMutateHostTags(t *testing.T) {
 }
 
 func TestIngestAcceptsManyLongTLSEndpointsWithoutCollectorMetaOverflow(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("many-tls-host")
 	now := time.Now().UTC()
@@ -2615,6 +2658,7 @@ func TestIngestAcceptsManyLongTLSEndpointsWithoutCollectorMetaOverflow(t *testin
 }
 
 func TestCaseSeverityEscalationNotifiesHighThresholdDestinations(t *testing.T) {
+	t.Parallel()
 	osv := versionedCaseOSV{
 		"openssl@3.0.0": []analyzer.Vulnerability{{
 			ID:       "CVE-2026-1001",
@@ -2810,6 +2854,7 @@ func (s *caseQueryCountingStore) GetFindingsByIDs(ctx context.Context, workspace
 }
 
 func TestCaseListBatchesCaseProjectionQueries(t *testing.T) {
+	t.Parallel()
 	var counting *caseQueryCountingStore
 	env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 		counting = &caseQueryCountingStore{SQLiteStore: st}
@@ -2931,6 +2976,7 @@ func TestCaseListBatchesCaseProjectionQueries(t *testing.T) {
 }
 
 func TestCaseListBoundedBatchesPastFilteredTail(t *testing.T) {
+	t.Parallel()
 	var counting *caseQueryCountingStore
 	env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 		counting = &caseQueryCountingStore{SQLiteStore: st}
@@ -3055,6 +3101,7 @@ func TestCaseListBoundedBatchesPastFilteredTail(t *testing.T) {
 }
 
 func TestCaseDeployLoadsActiveFindingsInBatch(t *testing.T) {
+	t.Parallel()
 	var counting *caseQueryCountingStore
 	env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 		counting = &caseQueryCountingStore{SQLiteStore: st}

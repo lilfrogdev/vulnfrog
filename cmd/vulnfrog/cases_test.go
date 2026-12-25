@@ -20,6 +20,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type cliCasesEnv struct {
@@ -45,20 +46,14 @@ func newCLICasesEnv(t *testing.T) *cliCasesEnv {
 		t.Setenv(key, "")
 		_ = os.Unsetenv(key)
 	}
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, cliTestDBTemplate, sqlite.Open)
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID
 	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: "Default"}); err != nil {
 		t.Fatalf("ensure workspace: %v", err)
 	}
 	authn := auth.NewLocalAdminAuth(st, "test-session-secret", false)
-	if _, err := authn.SetupAdmin(ctx, ws, "admin@example.com", "supersecret"); err != nil {
-		t.Fatalf("setup admin: %v", err)
-	}
+	seedCLIAdminUser(t, st, ws)
 	_, rawKey, err := authn.CreateAPIKey(ctx, ws, "cases-cli-test", []string{auth.ScopeAdmin}, nil)
 	if err != nil {
 		t.Fatalf("create api key: %v", err)

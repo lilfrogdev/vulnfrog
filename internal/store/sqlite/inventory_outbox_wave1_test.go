@@ -128,6 +128,7 @@ func wave1SeedOutboxPlans(t *testing.T, s *SQLiteStore, ws string, now time.Time
 }
 
 func TestInventoryWave1QueryPlans(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -176,6 +177,7 @@ func TestInventoryWave1QueryPlans(t *testing.T) {
 }
 
 func TestOutboxWave1ClaimQueryPlans(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -272,6 +274,7 @@ func wave1SearchPackages(t *testing.T, s *SQLiteStore, ws string, filter store.I
 }
 
 func TestReplaceHostInventoryWave1Semantics(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -433,6 +436,7 @@ func wave1PackageSignatures(pkgs []models.InventoryPackage) []string {
 }
 
 func TestInventoryWave1LowChurnOrderingParity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	wsLow := "ws_order_low"
@@ -621,6 +625,7 @@ func wave1DeliveryIDs(items []models.DeliveryOutboxItem) []string {
 }
 
 func TestClaimPendingDeliveriesWave1Ordering(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := ts(2026, 10, 2, 12, 0, 0)
@@ -660,6 +665,7 @@ func TestClaimPendingDeliveriesWave1Ordering(t *testing.T) {
 }
 
 func TestClaimPendingDeliveriesWave1Limit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := ts(2026, 10, 2, 12, 0, 0)
@@ -688,6 +694,7 @@ func TestClaimPendingDeliveriesWave1Limit(t *testing.T) {
 }
 
 func TestClaimPendingDeliveriesWave1KindFilter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := ts(2026, 10, 2, 12, 0, 0)
@@ -710,6 +717,7 @@ func TestClaimPendingDeliveriesWave1KindFilter(t *testing.T) {
 }
 
 func TestClaimPendingDeliveriesWave1Exhaustion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := ts(2026, 10, 2, 12, 0, 0)

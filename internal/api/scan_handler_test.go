@@ -25,6 +25,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 func newScanHandlerServer(t *testing.T, triage *analyzer.TriageEngine) (*Server, *sqlite.SQLiteStore) {
@@ -40,11 +41,7 @@ func newScanHandlerServer(t *testing.T, triage *analyzer.TriageEngine) (*Server,
 
 func newScanHandlerServerWithOptions(t *testing.T, opts Options) (*Server, *sqlite.SQLiteStore) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	opts.Store = st
 	opts.Auth = auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	if opts.Analyzer == nil {
@@ -179,6 +176,7 @@ func scanBundle(t *testing.T) *analyzer.OfflineBundle {
 }
 
 func TestHandleEvaluateScanSARIFPassFail(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServer(t, nil)
 	p := scanPrincipal(models.PermHostsRead, models.PermFindingsRead)
 
@@ -292,6 +290,7 @@ func TestHandleEvaluateScanCycloneDXWithOfflineBundle(t *testing.T) {
 }
 
 func TestHandleEvaluateScanOfflineBundleExpiryHealthAndRecovery(t *testing.T) {
+	t.Parallel()
 	priv := newScanSigningKey(t)
 	bundleData := scanBundleBytes(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
@@ -407,6 +406,7 @@ func TestHandleEvaluateScanOfflineBundleExpiryHealthAndRecovery(t *testing.T) {
 }
 
 func TestHandleEvaluateScanLiveCorrelationPermissions(t *testing.T) {
+	t.Parallel()
 	s, st := newScanHandlerServer(t, nil)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -488,6 +488,7 @@ func TestHandleEvaluateScanLiveCorrelationPermissions(t *testing.T) {
 }
 
 func TestHandleEvaluateScanPayloadAndJSONLimits(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServer(t, nil)
 	p := scanPrincipal(models.PermHostsRead, models.PermFindingsRead)
 
@@ -531,6 +532,7 @@ func TestHandleEvaluateScanPayloadAndJSONLimits(t *testing.T) {
 }
 
 func TestHandleEvaluateScanIsStateless(t *testing.T) {
+	t.Parallel()
 	s, st := newScanHandlerServer(t, nil)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -595,6 +597,7 @@ func TestHandleEvaluateScanIsStateless(t *testing.T) {
 }
 
 func TestHandleEvaluateScanConcurrentBundleReloadProvenance(t *testing.T) {
+	t.Parallel()
 	privPEM, pubPEM, _, err := analyzer.GenerateBundleKeyPair()
 	if err != nil {
 		t.Fatalf("GenerateBundleKeyPair: %v", err)
@@ -829,6 +832,7 @@ func TestHandleEvaluateScanConcurrentBundleReloadProvenance(t *testing.T) {
 }
 
 func TestHandleEvaluateScanAirgapWithoutBundleFailsKEVCoverage(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServerWithOptions(t, Options{AirgapMode: true})
 	p := scanPrincipal(models.PermHostsRead, models.PermFindingsRead)
 	body := encodeScanRequest(t, externalscan.EvaluateRequest{

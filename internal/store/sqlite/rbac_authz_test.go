@@ -85,6 +85,7 @@ func (f *authzFixture) addMember(t *testing.T, userID, roleID string) {
 }
 
 func TestAuthorizedMemberMutations(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 	f.addMember(t, "usr_target", f.viewerRole)
@@ -180,6 +181,7 @@ func TestAuthorizedMemberMutations(t *testing.T) {
 }
 
 func TestAuthorizedRoleMutations(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 	adminRoleObj, err := f.s.GetWorkspaceRoleByName(ctx, f.ws, models.SystemRoleAdmin)
@@ -445,6 +447,7 @@ func TestAuthorizedRoleMutations(t *testing.T) {
 }
 
 func TestAuthorizedInviteMutations(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 
@@ -502,6 +505,7 @@ func TestAuthorizedInviteMutations(t *testing.T) {
 }
 
 func TestAuthorizedActorPermissionResolution(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 	const otherWS = "ws_other"
@@ -717,6 +721,7 @@ func TestAuthorizedActorPermissionResolution(t *testing.T) {
 }
 
 func TestAcceptWorkspaceInviteRejectsExpiredAfterExpansion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 	role, err := f.s.CreateWorkspaceRoleAuthorized(ctx, f.adminActor, models.WorkspaceRole{
@@ -753,6 +758,7 @@ func TestAcceptWorkspaceInviteRejectsExpiredAfterExpansion(t *testing.T) {
 }
 
 func TestUpdateWorkspaceRoleExpansionRevokesPendingInvites(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 	if err := f.s.CreateWorkspaceRole(ctx, models.WorkspaceRole{
@@ -846,6 +852,7 @@ func TestUpdateWorkspaceRoleExpansionRevokesPendingInvites(t *testing.T) {
 }
 
 func TestAuthorizedUserSessionVerification(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 	role, err := f.s.CreateWorkspaceRoleAuthorized(ctx, f.adminActor, models.WorkspaceRole{
@@ -1005,6 +1012,7 @@ func TestAuthorizedUserSessionVerification(t *testing.T) {
 }
 
 func TestAuthorizedCallerDowngradeRace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 	role, err := f.s.CreateWorkspaceRoleAuthorized(ctx, f.ownerActor, models.WorkspaceRole{
@@ -1073,6 +1081,7 @@ func TestAuthorizedCallerDowngradeRace(t *testing.T) {
 }
 
 func TestAcceptWorkspaceInviteWithNewUserRejectsMissingAndExpiredInvite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 
@@ -1115,6 +1124,7 @@ func TestAcceptWorkspaceInviteWithNewUserRejectsMissingAndExpiredInvite(t *testi
 }
 
 func TestAcceptWorkspaceInviteWithNewUserCreatesAtomically(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newAuthzFixture(t)
 

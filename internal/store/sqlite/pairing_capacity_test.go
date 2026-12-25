@@ -56,6 +56,7 @@ func seedHostPairings(t *testing.T, s *SQLiteStore, workspaceID, prefix string, 
 }
 
 func TestHostPairingCapacityPerWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	base := time.Now().UTC().Truncate(time.Second)
@@ -88,6 +89,7 @@ func TestHostPairingCapacityPerWorkspace(t *testing.T) {
 }
 
 func TestHostPairingCapacityGlobal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	base := time.Now().UTC().Truncate(time.Second)
@@ -122,6 +124,7 @@ func TestHostPairingCapacityGlobal(t *testing.T) {
 }
 
 func TestHostPairingExpiredPruneRecoversCapacity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC()
@@ -166,6 +169,7 @@ func TestHostPairingExpiredPruneRecoversCapacity(t *testing.T) {
 }
 
 func TestHostPairingUnauthorizedReservedCapacityPerWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	base := time.Now().UTC().Truncate(time.Second)
@@ -198,6 +202,7 @@ func TestHostPairingUnauthorizedReservedCapacityPerWorkspace(t *testing.T) {
 }
 
 func TestHostPairingUnauthorizedReservedCapacityGlobal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	base := time.Now().UTC().Truncate(time.Second)
@@ -243,6 +248,7 @@ func TestHostPairingUnauthorizedReservedCapacityGlobal(t *testing.T) {
 }
 
 func TestHostPairingFutureCreatedAtDoesNotPruneLivePairings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC()
@@ -266,6 +272,7 @@ func TestHostPairingFutureCreatedAtDoesNotPruneLivePairings(t *testing.T) {
 }
 
 func TestHostPairingConcurrentCapacity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	base := time.Now().UTC().Truncate(time.Second)

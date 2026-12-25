@@ -23,16 +23,13 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 func newAdvisoryLoopServer(t *testing.T, baseURL string, client *http.Client, opts api.Options) (*api.Server, *testEnv) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	osvClient := analyzer.NewOSVClient(baseURL, client)
@@ -60,10 +57,11 @@ func newAdvisoryLoopServer(t *testing.T, baseURL string, client *http.Client, op
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	return server, &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	return server, &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
 }
 
 func TestRunAdvisoryReevalLoopStartupWarmup(t *testing.T) {
+	t.Parallel()
 	fx := newAdvisoryFixture(t)
 	fx.setVulns("openssl", advisoryVuln("CVE-2026-1001"))
 
@@ -125,6 +123,7 @@ func TestRunAdvisoryReevalLoopStartupWarmup(t *testing.T) {
 }
 
 func TestRunAdvisoryReevalLoopSkipsWarmupOfflineModes(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		opts api.Options
@@ -134,6 +133,7 @@ func TestRunAdvisoryReevalLoopSkipsWarmupOfflineModes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var calls atomic.Int64
 			feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -214,11 +214,7 @@ func newOfflineBundleServerWithStore(t *testing.T, opts api.Options, offlineTria
 	}))
 	t.Cleanup(feed.Close)
 
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	osvClient := analyzer.NewOSVClient(feed.URL, feed.Client())
@@ -254,7 +250,7 @@ func newOfflineBundleServerWithStore(t *testing.T, opts api.Options, offlineTria
 	}
 	return &offlineBundleServer{
 		srv:       server,
-		env:       &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st},
+		env:       &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a},
 		osv:       osvClient,
 		feedCalls: &feedCalls,
 	}
@@ -334,6 +330,7 @@ func assertHealthField(t *testing.T, health map[string]any, key string, want any
 }
 
 func TestOfflineBundleSignedHotReloadRotationAirgap(t *testing.T) {
+	t.Parallel()
 	priv := newBundleSigningKey(t)
 	dir := t.TempDir()
 	bundlePath := filepath.Join(dir, "bundle.json")
@@ -416,6 +413,7 @@ func findingsHaveCVE(t *testing.T, env *testEnv, hostID, cveID string) bool {
 }
 
 func TestOfflineBundleFailedReloadRetainsVerifiedBundleAndDegrades(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		airgap      bool
@@ -426,6 +424,7 @@ func TestOfflineBundleFailedReloadRetainsVerifiedBundleAndDegrades(t *testing.T)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			priv := newBundleSigningKey(t)
 			dir := t.TempDir()
 			bundlePath := filepath.Join(dir, "bundle.json")
@@ -527,6 +526,7 @@ func assertRetainedAdvisory(t *testing.T, srv *offlineBundleServer, cveID, wantS
 }
 
 func TestOfflineBundleAirgapWithoutPublicKeyFailsClosed(t *testing.T) {
+	t.Parallel()
 	priv := newBundleSigningKey(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
 	writeSignedOfflineBundle(t, priv, bundlePath, testOfflineBundleBytes(t, testOfflineBundleAdvisory("CVE-2026-0001", "first vulnerability summary")))
@@ -581,6 +581,7 @@ func (g *gatedHostsStore) ListHostsPage(ctx context.Context, workspaceID, afterH
 }
 
 func TestConcurrentRefreshDoesNotEraseBundleDegradedHealth(t *testing.T) {
+	t.Parallel()
 	priv := newBundleSigningKey(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
 	v1 := testOfflineBundleBytes(t, testOfflineBundleAdvisory("CVE-2026-0001", "first vulnerability summary"))
@@ -655,6 +656,7 @@ func TestConcurrentRefreshDoesNotEraseBundleDegradedHealth(t *testing.T) {
 }
 
 func TestFailedBundleReloadDoesNotStampAdvisoryDegraded(t *testing.T) {
+	t.Parallel()
 	priv := newBundleSigningKey(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
 	v1 := testOfflineBundleBytes(t, testOfflineBundleAdvisory("CVE-2026-0001", "first vulnerability summary"))
@@ -720,6 +722,7 @@ func TestFailedBundleReloadDoesNotStampAdvisoryDegraded(t *testing.T) {
 }
 
 func TestOfflineBundleUnchangedSkipsReparseAndCatchesDeletedSig(t *testing.T) {
+	t.Parallel()
 	priv := newBundleSigningKey(t)
 	dir := t.TempDir()
 	bundlePath := filepath.Join(dir, "bundle.json")
@@ -783,6 +786,7 @@ func TestOfflineBundleUnchangedSkipsReparseAndCatchesDeletedSig(t *testing.T) {
 }
 
 func TestOfflineBundleKeyringRotationLiveReload(t *testing.T) {
+	t.Parallel()
 	keyA := newBundleSigningKey(t)
 	keyB := newBundleSigningKey(t)
 	keyring, err := analyzer.NewBundleKeyring(&keyA.PublicKey, &keyB.PublicKey)
@@ -847,6 +851,7 @@ func TestOfflineBundleKeyringRotationLiveReload(t *testing.T) {
 }
 
 func TestOfflineBundleSameDigestResignRefreshesMetadata(t *testing.T) {
+	t.Parallel()
 	keyA := newBundleSigningKey(t)
 	keyB := newBundleSigningKey(t)
 	keyring, err := analyzer.NewBundleKeyring(&keyA.PublicKey, &keyB.PublicKey)
@@ -904,6 +909,7 @@ func TestOfflineBundleSameDigestResignRefreshesMetadata(t *testing.T) {
 }
 
 func TestOfflineBundleExpiredReloadWithUnchangedDigestPreservesRetained(t *testing.T) {
+	t.Parallel()
 	key := newBundleSigningKey(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
 	signedAt := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
@@ -952,6 +958,7 @@ func TestOfflineBundleExpiredReloadWithUnchangedDigestPreservesRetained(t *testi
 }
 
 func TestOfflineBundleExpiryDegradesHealthAndReloadRecovers(t *testing.T) {
+	t.Parallel()
 	key := newBundleSigningKey(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
 	signedAt := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
@@ -1008,6 +1015,7 @@ func TestOfflineBundleExpiryDegradesHealthAndReloadRecovers(t *testing.T) {
 }
 
 func TestOfflineBundleExpiryDegradesHealthWithDisabledOSVNetwork(t *testing.T) {
+	t.Parallel()
 	key := newBundleSigningKey(t)
 	signedAt := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	const maxAge = time.Hour
@@ -1045,6 +1053,7 @@ func TestOfflineBundleExpiryDegradesHealthWithDisabledOSVNetwork(t *testing.T) {
 }
 
 func TestEvaluateHealthUsesConsistentBundleSnapshot(t *testing.T) {
+	t.Parallel()
 	key := newBundleSigningKey(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
 	signedAt := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
@@ -1106,6 +1115,7 @@ func TestEvaluateHealthUsesConsistentBundleSnapshot(t *testing.T) {
 }
 
 func TestOfflineBundlePathOnlyKeyringPinnedAtServerInit(t *testing.T) {
+	t.Parallel()
 	privAPEM, pubAPEM, _, err := analyzer.GenerateBundleKeyPair()
 	if err != nil {
 		t.Fatalf("GenerateBundleKeyPair A: %v", err)

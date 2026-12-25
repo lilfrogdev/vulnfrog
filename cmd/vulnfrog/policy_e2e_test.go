@@ -13,6 +13,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type policyE2EHarness struct {
@@ -25,19 +26,12 @@ type policyE2EHarness struct {
 
 func newPolicyE2EHarness(t *testing.T) *policyE2EHarness {
 	t.Helper()
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "vulnfrog.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
+	st := testdb.OpenMemory(t, cliTestDBTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	ctx := context.Background()
-	if _, err := a.SetupAdmin(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret"); err != nil {
-		_ = st.Close()
-		t.Fatalf("setup admin: %v", err)
-	}
+	seedCLIAdminUser(t, st, models.DefaultWorkspaceID)
 	_, rawKey, err := a.CreateAPIKey(ctx, models.DefaultWorkspaceID, "policy-e2e", []string{auth.ScopeRead, auth.ScopeWrite}, nil)
 	if err != nil {
-		_ = st.Close()
 		t.Fatalf("create api key: %v", err)
 	}
 	server := api.NewServer(api.Options{
@@ -50,10 +44,7 @@ func newPolicyE2EHarness(t *testing.T) *policyE2EHarness {
 		DisableOutboxWorkers:   true,
 	})
 	ts := httptest.NewServer(server.Handler())
-	t.Cleanup(func() {
-		ts.Close()
-		_ = st.Close()
-	})
+	t.Cleanup(ts.Close)
 	h := &policyE2EHarness{
 		store: st,
 		base:  []string{"--url", ts.URL, "--key", rawKey},
@@ -104,6 +95,7 @@ func requireCanaryPaths(t *testing.T, got, want []string) {
 }
 
 func TestPolicyCanaryPathsE2E(t *testing.T) {
+	t.Parallel()
 	h := newPolicyE2EHarness(t)
 	want := []string{"/etc/secret", "/root/trap"}
 

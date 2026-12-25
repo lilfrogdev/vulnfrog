@@ -60,6 +60,7 @@ func v09ReconEvents(uid uint32) []models.RuntimeEvent {
 }
 
 func TestCryptoPostureEndpoint(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -152,6 +153,7 @@ func TestCryptoPostureEndpoint(t *testing.T) {
 }
 
 func TestCryptoPostureSplitDimensionsJSON(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 
@@ -316,6 +318,7 @@ func TestCryptoPostureSplitDimensionsJSON(t *testing.T) {
 }
 
 func TestPolicyTriagePromptCanaryRoundTripAndAudit(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 
@@ -356,6 +359,7 @@ func TestPolicyTriagePromptCanaryRoundTripAndAudit(t *testing.T) {
 }
 
 func TestWakeupRepeatModeAndAudit(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 
@@ -413,6 +417,7 @@ func TestWakeupRepeatModeAndAudit(t *testing.T) {
 }
 
 func TestRuntimeReconBurstAndCanaryChain(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -459,6 +464,7 @@ func TestRuntimeReconBurstAndCanaryChain(t *testing.T) {
 }
 
 func TestCrossSignalSSHBruteforceAndRuntimeRecon(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -497,6 +503,7 @@ func TestCrossSignalSSHBruteforceAndRuntimeRecon(t *testing.T) {
 }
 
 func TestAuditQueryFiltersAndSecretRedaction(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 
@@ -586,6 +593,7 @@ func TestAuditQueryFiltersAndSecretRedaction(t *testing.T) {
 }
 
 func TestInstallScriptIncludesCanaryPaths(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	resp, raw := env.rawRequest(http.MethodGet, "/install.sh", nil, "")
 	requireStatus(t, resp, http.StatusOK)
@@ -599,6 +607,7 @@ func TestInstallScriptIncludesCanaryPaths(t *testing.T) {
 }
 
 func TestAuditEndpointWithoutLogStore(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	var audit models.LogQueryResult
@@ -610,6 +619,7 @@ func TestAuditEndpointWithoutLogStore(t *testing.T) {
 }
 
 func TestAgentCannotForgeAuditSource(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()

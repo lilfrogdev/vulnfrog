@@ -60,14 +60,6 @@ func decodeStrictBoundedJSON(w http.ResponseWriter, r *http.Request, dst any, li
 	return nil
 }
 
-func decodeOptionalStrictBoundedJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
-	err := decodeStrictBoundedJSON(w, r, dst, limit)
-	if errors.Is(err, io.EOF) {
-		return nil
-	}
-	return err
-}
-
 func principalActor(p *auth.Principal) string {
 	if p == nil {
 		return "system"

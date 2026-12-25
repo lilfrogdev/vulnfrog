@@ -298,6 +298,7 @@ func (f *fakeSignalStore) PruneExpiredSignals(_ context.Context, now time.Time) 
 }
 
 func TestRunSignalPruneOnceCallsPruneExpiredSignals(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	fake := &fakeSignalStore{pruned: 3}
 	runSignalPruneOnce(context.Background(), fake, now)
@@ -310,6 +311,7 @@ func TestRunSignalPruneOnceCallsPruneExpiredSignals(t *testing.T) {
 }
 
 func TestRunSignalPruneOnceIgnoresError(t *testing.T) {
+	t.Parallel()
 	fake := &fakeSignalStore{err: errors.New("boom")}
 	runSignalPruneOnce(context.Background(), fake, time.Now().UTC())
 	if !fake.called {
@@ -1593,6 +1595,7 @@ func TestMCPStdioUnreadStdoutEOFShutdownNoDeadlock(t *testing.T) {
 }
 
 func TestMCPStdioStdoutFailureInterruptsIdleStdin(t *testing.T) {
+	t.Parallel()
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := saveConfigFile(configPath, CLIConfig{ServerURL: "http://127.0.0.1:1", AccessToken: "access-1"}); err != nil {
 		t.Fatalf("save config: %v", err)

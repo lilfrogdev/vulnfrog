@@ -11,6 +11,7 @@ import (
 )
 
 func TestDeliveryOutboxLifecycleDedupeLeaseCASAndPrune(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID

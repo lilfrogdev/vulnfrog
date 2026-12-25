@@ -13,6 +13,7 @@ import (
 )
 
 func TestOverviewCountsAwaitingFirstSnapshotHosts(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	enrolledID, _ := env.enrollHost()
@@ -59,6 +60,7 @@ func TestOverviewCountsAwaitingFirstSnapshotHosts(t *testing.T) {
 }
 
 func TestOverviewPostureIgnoresAwaitingFirstSnapshotHosts(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	scannedID, scannedToken := env.enrollHost()
@@ -118,6 +120,7 @@ func TestOverviewPostureIgnoresAwaitingFirstSnapshotHosts(t *testing.T) {
 }
 
 func TestOverviewOfflineUnscannedHostNotDoubleCounted(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, _ := env.enrollHost()
@@ -137,6 +140,7 @@ func TestOverviewOfflineUnscannedHostNotDoubleCounted(t *testing.T) {
 }
 
 func TestIngestSnapshotGzipAndTooLarge(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()

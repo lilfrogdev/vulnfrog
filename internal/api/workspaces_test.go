@@ -10,11 +10,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
@@ -177,20 +181,84 @@ func (e *testEnv) loginAs(t *testing.T, email, password string) *http.Client {
 	return client
 }
 
-func (e *testEnv) createWorkspaceUser(t *testing.T, workspaceID, email, roleName, password string) (*http.Client, string) {
-	t.Helper()
-	raw := e.createInvite(t, workspaceID, email, roleName)
-	client := newJarClient(t)
-	var out acceptInviteJSON
-	resp := e.wsRequest(client, http.MethodPost, "/api/v1/invites/accept", map[string]any{
-		"token":    raw,
-		"password": password,
-	}, "", "", &out)
-	requireStatus(t, resp, http.StatusOK)
-	if !out.Created || out.UserID == "" {
-		t.Fatalf("invite accept did not create a user: %+v", out)
+type passwordHashEntry struct {
+	once sync.Once
+	hash string
+	err  error
+}
+
+var testPasswordHashes = struct {
+	sync.Mutex
+	m map[string]*passwordHashEntry
+}{m: map[string]*passwordHashEntry{}}
+
+func prehashedPassword(password string) (string, error) {
+	testPasswordHashes.Lock()
+	entry := testPasswordHashes.m[password]
+	if entry == nil {
+		entry = &passwordHashEntry{}
+		testPasswordHashes.m[password] = entry
 	}
-	return e.loginAs(t, email, password), out.UserID
+	testPasswordHashes.Unlock()
+	entry.once.Do(func() {
+		entry.hash, entry.err = auth.HashPassword(password)
+	})
+	return entry.hash, entry.err
+}
+
+func (e *testEnv) seedWorkspaceUser(t *testing.T, workspaceID, email, roleName string) (*http.Client, string) {
+	t.Helper()
+	hash, err := prehashedAdminPassword()
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	return e.seedWorkspaceUserWithHash(t, workspaceID, email, roleName, hash)
+}
+
+func (e *testEnv) seedWorkspaceUserWithPassword(t *testing.T, workspaceID, email, roleName, password string) (*http.Client, string) {
+	t.Helper()
+	hash, err := prehashedPassword(password)
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	return e.seedWorkspaceUserWithHash(t, workspaceID, email, roleName, hash)
+}
+
+func (e *testEnv) seedWorkspaceUserWithHash(t *testing.T, workspaceID, email, roleName, hash string) (*http.Client, string) {
+	t.Helper()
+	ctx := context.Background()
+	role, err := e.store.GetWorkspaceRoleByName(ctx, workspaceID, roleName)
+	if err != nil {
+		t.Fatalf("load workspace role %q: %v", roleName, err)
+	}
+	user := models.User{
+		ID:           id.New("usr"),
+		WorkspaceID:  workspaceID,
+		Email:        email,
+		PasswordHash: hash,
+		Role:         role.Name,
+		AuthProvider: "local",
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := e.store.CreateUser(ctx, user); err != nil {
+		t.Fatalf("create workspace user: %v", err)
+	}
+	if err := e.store.UpsertWorkspaceMember(ctx, workspaceID, user.ID, role.ID); err != nil {
+		t.Fatalf("add workspace member: %v", err)
+	}
+	token, err := e.auth.CreateSessionTokenContext(ctx, user)
+	if err != nil {
+		t.Fatalf("create session token: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	e.auth.SetSessionCookie(rec, token)
+	client := newJarClient(t)
+	u, err := url.Parse(e.server.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	client.Jar.SetCookies(u, rec.Result().Cookies())
+	return client, user.ID
 }
 
 func (e *testEnv) memberIDByEmail(t *testing.T, workspaceID, email string) string {
@@ -213,6 +281,7 @@ func (e *testEnv) memberIDByEmail(t *testing.T, workspaceID, email string) strin
 }
 
 func TestWorkspaceCRUDAndIsolation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -300,6 +369,7 @@ func TestWorkspaceCRUDAndIsolation(t *testing.T) {
 }
 
 func TestCustomRoleCRUD(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
@@ -380,7 +450,7 @@ func TestCustomRoleCRUD(t *testing.T) {
 	}, "", wsA, nil)
 	requireStatus(t, resp, http.StatusBadRequest)
 
-	_, auditorID := env.createWorkspaceUser(t, wsA, "auditor@example.com", "auditor", "supersecret")
+	_, auditorID := env.seedWorkspaceUser(t, wsA, "auditor@example.com", "auditor")
 
 	resp = env.wsRequest(env.client, http.MethodDelete, "/api/v1/roles/"+auditor.ID, nil, "", wsA, nil)
 	requireStatus(t, resp, http.StatusConflict)
@@ -449,6 +519,7 @@ func TestCustomRoleCRUD(t *testing.T) {
 }
 
 func TestWorkspaceInviteFlowAndPermissions(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
@@ -500,11 +571,14 @@ func TestWorkspaceInviteFlowAndPermissions(t *testing.T) {
 		"password": "supersecret",
 	}, "", "", &accepted)
 	requireStatus(t, resp, http.StatusOK)
-	if !accepted.Created || accepted.Email != "auditor@example.com" || accepted.Role != "auditor" {
+	if !accepted.Created || accepted.UserID == "" || accepted.Email != "auditor@example.com" || accepted.Role != "auditor" {
 		t.Fatalf("unexpected accept response: %+v", accepted)
 	}
 	if accepted.Workspace.ID != wsA || accepted.LoginCommand != "vulnfrog login 'http://hub.test'" {
 		t.Fatalf("unexpected accept response: %+v", accepted)
+	}
+	if memberID := env.memberIDByEmail(t, wsA, accepted.Email); memberID != accepted.UserID {
+		t.Fatalf("accepted user_id = %q, persisted member id = %q", accepted.UserID, memberID)
 	}
 
 	resp = env.wsRequest(anon, http.MethodPost, "/api/v1/invites/accept", map[string]any{
@@ -601,10 +675,11 @@ func TestWorkspaceInviteFlowAndPermissions(t *testing.T) {
 }
 
 func TestWorkspaceAdminCannotEscalatePrivileges(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
-	adminClient, adminID := env.createWorkspaceUser(t, wsA, "wsadmin@example.com", models.SystemRoleAdmin, "supersecret")
+	adminClient, adminID := env.seedWorkspaceUser(t, wsA, "wsadmin@example.com", models.SystemRoleAdmin)
 
 	resp := env.wsRequest(adminClient, http.MethodPatch, "/api/v1/members/"+adminID, map[string]any{
 		"role_name": models.SystemRoleOwner,
@@ -655,6 +730,7 @@ func TestWorkspaceAdminCannotEscalatePrivileges(t *testing.T) {
 }
 
 func TestLastOwnerInviteAcceptDoesNotBurnInvite(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
@@ -666,7 +742,7 @@ func TestLastOwnerInviteAcceptDoesNotBurnInvite(t *testing.T) {
 	}, "", "", nil)
 	requireStatus(t, resp, http.StatusConflict)
 
-	_, secondID := env.createWorkspaceUser(t, wsA, "second@example.com", models.SystemRoleMember, "supersecret")
+	_, secondID := env.seedWorkspaceUser(t, wsA, "second@example.com", models.SystemRoleMember)
 	resp = env.wsRequest(env.client, http.MethodPatch, "/api/v1/members/"+secondID, map[string]any{
 		"role_name": models.SystemRoleOwner,
 	}, "", wsA, nil)
@@ -700,13 +776,14 @@ func roleIDByName(t *testing.T, env *testEnv, workspaceID, name string) string {
 }
 
 func TestCrossWorkspaceRoleIsolation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
 	wsB := env.createWorkspace(t, "Team B", "teamb")
 	wsC := env.createWorkspace(t, "Team C", "teamc")
 
-	user, _ := env.createWorkspaceUser(t, wsA, "iso@example.com", models.SystemRoleOwner, "supersecret")
+	user, _ := env.seedWorkspaceUser(t, wsA, "iso@example.com", models.SystemRoleOwner)
 	wsBInvite := env.createInvite(t, wsB, "iso@example.com", models.SystemRoleViewer)
 
 	var accepted acceptInviteJSON
@@ -762,6 +839,7 @@ func TestCrossWorkspaceRoleIsolation(t *testing.T) {
 }
 
 func TestHostMoveAcrossWorkspaces(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
@@ -792,7 +870,7 @@ func TestHostMoveAcrossWorkspaces(t *testing.T) {
 	}, "", &enroll)
 	requireStatus(t, resp, http.StatusOK)
 
-	mover, _ := env.createWorkspaceUser(t, wsA, "mover@example.com", models.SystemRoleOwner, "supersecret")
+	mover, _ := env.seedWorkspaceUser(t, wsA, "mover@example.com", models.SystemRoleOwner)
 	viewerInvite := env.createInvite(t, wsB, "mover@example.com", models.SystemRoleViewer)
 	resp = env.wsRequest(mover, http.MethodPost, "/api/v1/invites/accept", map[string]any{
 		"token": viewerInvite,
@@ -864,11 +942,12 @@ func TestHostMoveAcrossWorkspaces(t *testing.T) {
 }
 
 func TestWorkspaceManageOnlyRoleCannotCreateWorkspace(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Manage Only", "manage-only")
 	env.createRole(t, wsA, "manager", []string{models.PermWorkspaceManage})
-	manager, _ := env.createWorkspaceUser(t, wsA, "manager@example.com", "manager", "supersecret")
+	manager, _ := env.seedWorkspaceUser(t, wsA, "manager@example.com", "manager")
 
 	resp := env.wsRequest(manager, http.MethodPost, "/api/v1/workspaces", map[string]string{
 		"name": "Escalated",
@@ -878,6 +957,7 @@ func TestWorkspaceManageOnlyRoleCannotCreateWorkspace(t *testing.T) {
 }
 
 func TestRevokedInviteLeavesNoMembership(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Revoked Invite", "revoked-invite")
@@ -917,6 +997,7 @@ func TestRevokedInviteLeavesNoMembership(t *testing.T) {
 }
 
 func TestFailedInviteAcceptLeavesNoOrphanAccount(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Invite Retry", "invite-retry")
@@ -999,6 +1080,7 @@ func TestFailedInviteAcceptLeavesNoOrphanAccount(t *testing.T) {
 }
 
 func TestMoveHostUnknownTargetWorkspaceIsForbidden(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, _ := env.enrollHost()
@@ -1010,13 +1092,14 @@ func TestMoveHostUnknownTargetWorkspaceIsForbidden(t *testing.T) {
 }
 
 func TestWorkspaceAdminCannotManageHigherAuthority(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
-	adminClient, _ := env.createWorkspaceUser(t, wsA, "wsadmin@example.com", models.SystemRoleAdmin, "supersecret")
-	_, memberID := env.createWorkspaceUser(t, wsA, "member@example.com", models.SystemRoleMember, "supersecret")
-	_, admin2ID := env.createWorkspaceUser(t, wsA, "wsadmin2@example.com", models.SystemRoleAdmin, "supersecret")
-	_, admin3ID := env.createWorkspaceUser(t, wsA, "wsadmin3@example.com", models.SystemRoleAdmin, "supersecret")
+	adminClient, _ := env.seedWorkspaceUser(t, wsA, "wsadmin@example.com", models.SystemRoleAdmin)
+	_, memberID := env.seedWorkspaceUser(t, wsA, "member@example.com", models.SystemRoleMember)
+	_, admin2ID := env.seedWorkspaceUser(t, wsA, "wsadmin2@example.com", models.SystemRoleAdmin)
+	_, admin3ID := env.seedWorkspaceUser(t, wsA, "wsadmin3@example.com", models.SystemRoleAdmin)
 	ownerID := env.memberIDByEmail(t, wsA, "admin@example.com")
 	wsManager := env.createRole(t, wsA, "workspace-manager", []string{models.PermWorkspaceManage, models.PermHostsRead})
 
@@ -1144,11 +1227,12 @@ func TestWorkspaceAdminCannotManageHigherAuthority(t *testing.T) {
 }
 
 func TestWorkspaceMemberUpdateRequiresExistingMembership(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
 	wsB := env.createWorkspace(t, "Team B", "teamb")
-	_, outsiderID := env.createWorkspaceUser(t, wsA, "outsider@example.com", models.SystemRoleMember, "supersecret")
+	_, outsiderID := env.seedWorkspaceUser(t, wsA, "outsider@example.com", models.SystemRoleMember)
 
 	resp := env.wsRequest(env.client, http.MethodPatch, "/api/v1/members/"+outsiderID, map[string]any{
 		"role_name": models.SystemRoleAdmin,
@@ -1161,6 +1245,7 @@ func TestWorkspaceMemberUpdateRequiresExistingMembership(t *testing.T) {
 }
 
 func TestWorkspaceOAuthTokenCannotGrantBeyondCeiling(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
@@ -1168,7 +1253,7 @@ func TestWorkspaceOAuthTokenCannotGrantBeyondCeiling(t *testing.T) {
 	alertRole := env.createRole(t, wsA, "alert-writer", []string{models.PermHostsRead, models.PermAlertsWrite})
 	env.createRole(t, wsA, "hosts-reader", []string{models.PermHostsRead})
 	scopedRole := env.createRole(t, wsA, "scoped-member", []string{models.PermHostsRead, models.PermMembersManage})
-	_, memberID := env.createWorkspaceUser(t, wsA, "member@example.com", "hosts-reader", "supersecret")
+	_, memberID := env.seedWorkspaceUser(t, wsA, "member@example.com", "hosts-reader")
 
 	tokenPerms := []string{models.PermMembersManage, models.PermHostsRead}
 	rawToken := "vfo_restricted-mutation-token"
@@ -1220,6 +1305,7 @@ func TestWorkspaceOAuthTokenCannotGrantBeyondCeiling(t *testing.T) {
 }
 
 func TestWorkspaceRoleExpansionBlockedByPendingInvite(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
@@ -1266,6 +1352,7 @@ func TestWorkspaceRoleExpansionBlockedByPendingInvite(t *testing.T) {
 }
 
 func TestWorkspaceMutationRejectsRevokedSession(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Revoked Session", "revoked-session")
@@ -1309,6 +1396,7 @@ func (s *workspaceHostStore) ListHosts(ctx context.Context, workspaceID string) 
 }
 
 func TestListWorkspacesUsesCountHosts(t *testing.T) {
+	t.Parallel()
 	var tracking *workspaceHostStore
 	env := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 		tracking = &workspaceHostStore{SQLiteStore: st}

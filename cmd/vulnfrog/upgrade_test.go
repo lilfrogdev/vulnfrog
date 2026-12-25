@@ -81,6 +81,7 @@ func stubCLIUpgradeHooks(t *testing.T) {
 }
 
 func TestUpgradeHTTPClientTLSConfig(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name           string
 		insecure       bool
@@ -94,6 +95,7 @@ func TestUpgradeHTTPClientTLSConfig(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			client := upgradeHTTPClient(tc.insecure, false, tc.tlsMin...)
 			transport, ok := client.Transport.(*http.Transport)
 			if !ok || transport.TLSClientConfig == nil {
@@ -223,6 +225,7 @@ func TestCLIUpgradeDryRunAndFailClosedChecks(t *testing.T) {
 }
 
 func TestCLIUpgradeWindowsMagicAndReplacement(t *testing.T) {
+	t.Parallel()
 	if err := verifyCLIUpgradeMagic("windows", []byte{'M', 'Z', 0x00, 0x00}); err != nil {
 		t.Fatalf("valid PE magic rejected: %v", err)
 	}

@@ -461,10 +461,6 @@ func socketUnattributed(socket models.ListeningSocket) bool {
 	return socket.Process == "" && socket.PID == 0 && socket.ContainerID == ""
 }
 
-func sameKnownInode(a, b string) bool {
-	return a != "" && b != "" && a == b
-}
-
 func distinctInodes(a, b string) bool {
 	return a != "" && b != "" && a != b
 }

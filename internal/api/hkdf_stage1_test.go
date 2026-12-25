@@ -16,6 +16,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type stage1OIDCFixture struct {
@@ -27,11 +28,7 @@ type stage1OIDCFixture struct {
 func newStage1OIDCFixture(t *testing.T) *stage1OIDCFixture {
 	t.Helper()
 	idp := newOIDCMockIdP(t, oidcTestClientID)
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	aV1 := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	aV2 := aV1.WithTokenFormatV2ForTest()
 	return &stage1OIDCFixture{
@@ -79,6 +76,7 @@ func stage1NewOIDCServer(t *testing.T, st *sqlite.SQLiteStore, idp *oidcMockIdP,
 			server: ts,
 			client: idp.browserClient(),
 			store:  st,
+			auth:   a,
 		},
 		idp:      idp,
 		logStore: logStore,
@@ -112,6 +110,7 @@ func stage1RequireSSODeniedReason(t *testing.T, env *oidcTestEnv, want string) {
 }
 
 func TestHKDFStage1OIDCTxWriterFormatAndReplayProtection(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		v2   bool
@@ -121,6 +120,7 @@ func TestHKDFStage1OIDCTxWriterFormatAndReplayProtection(t *testing.T) {
 		{"v2 writer", true, func(fx *stage1OIDCFixture) *oidcTestEnv { return fx.v2 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fx := newStage1OIDCFixture(t)
 			env := tc.pick(fx)
 			browser := env.idp.browserClient()
@@ -150,7 +150,9 @@ func TestHKDFStage1OIDCTxWriterFormatAndReplayProtection(t *testing.T) {
 }
 
 func TestHKDFStage1OIDCTxRollingInterop(t *testing.T) {
+	t.Parallel()
 	t.Run("v1 tx accepted by v2 server", func(t *testing.T) {
+		t.Parallel()
 		fx := newStage1OIDCFixture(t)
 		browser := fx.idp.browserClient()
 		authURL, txCookie := fx.v1.beginLogin(t, browser, "/interop-v1-to-v2")
@@ -169,6 +171,7 @@ func TestHKDFStage1OIDCTxRollingInterop(t *testing.T) {
 	})
 
 	t.Run("v2 tx accepted by v1 server", func(t *testing.T) {
+		t.Parallel()
 		fx := newStage1OIDCFixture(t)
 		browser := fx.idp.browserClient()
 		authURL, txCookie := fx.v2.beginLogin(t, browser, "/interop-v2-to-v1")
@@ -204,6 +207,7 @@ func stage1EventCursorForTx(t *testing.T, fx *stage1OIDCFixture, realCookie stri
 }
 
 func TestHKDFStage1OIDCTxCrossPurposeAndTamperRejected(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		pick   func(*stage1OIDCFixture) *oidcTestEnv
@@ -260,6 +264,7 @@ func TestHKDFStage1OIDCTxCrossPurposeAndTamperRejected(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fx := newStage1OIDCFixture(t)
 			env := tc.pick(fx)
 			browser := env.idp.browserClient()
@@ -281,11 +286,7 @@ type stage1OAuthFixture struct {
 
 func newStage1OAuthFixture(t *testing.T) *stage1OAuthFixture {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	aV1 := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	aV2 := aV1.WithTokenFormatV2ForTest()
 	fx := &stage1OAuthFixture{
@@ -318,6 +319,7 @@ func stage1NewAPIEnv(t *testing.T, st *sqlite.SQLiteStore, a *auth.LocalAdminAut
 		server: ts,
 		client: &http.Client{Jar: jar},
 		store:  st,
+		auth:   a,
 	}
 }
 
@@ -380,6 +382,7 @@ func stage1PostFormWithCookie(t *testing.T, rawURL, cookieHeader string, values 
 }
 
 func TestHKDFStage1OAuthCSRFWriterFormatAndApproval(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		state string
@@ -390,6 +393,7 @@ func TestHKDFStage1OAuthCSRFWriterFormatAndApproval(t *testing.T) {
 		{"v2 writer", "writer-v2", true, func(fx *stage1OAuthFixture) *testEnv { return fx.v2 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fx := newStage1OAuthFixture(t)
 			env := tc.pick(fx)
 			redirectURI := "http://127.0.0.1:9999/hkdf-stage1-" + tc.state
@@ -424,7 +428,9 @@ func TestHKDFStage1OAuthCSRFWriterFormatAndApproval(t *testing.T) {
 }
 
 func TestHKDFStage1OAuthCSRFRollingInterop(t *testing.T) {
+	t.Parallel()
 	t.Run("v2 csrf accepted by v1 server", func(t *testing.T) {
+		t.Parallel()
 		fx := newStage1OAuthFixture(t)
 		redirectURI := "http://127.0.0.1:9999/hkdf-interop-v2-v1"
 		clientID := oauthRegisterClient(t, fx.v1, redirectURI)["client_id"].(string)
@@ -464,6 +470,7 @@ func TestHKDFStage1OAuthCSRFRollingInterop(t *testing.T) {
 	})
 
 	t.Run("v1 csrf accepted by v2 server", func(t *testing.T) {
+		t.Parallel()
 		fx := newStage1OAuthFixture(t)
 		redirectURI := "http://127.0.0.1:9999/hkdf-interop-v1-v2"
 		clientID := oauthRegisterClient(t, fx.v1, redirectURI)["client_id"].(string)
@@ -504,6 +511,7 @@ func TestHKDFStage1OAuthCSRFRollingInterop(t *testing.T) {
 }
 
 func TestHKDFStage1OAuthCSRFV2SessionBinding(t *testing.T) {
+	t.Parallel()
 	fx := newStage1OAuthFixture(t)
 	redirectURI := "http://127.0.0.1:9999/hkdf-v2-session-binding"
 	clientID := oauthRegisterClient(t, fx.v2, redirectURI)["client_id"].(string)
@@ -543,6 +551,7 @@ func TestHKDFStage1OAuthCSRFV2SessionBinding(t *testing.T) {
 }
 
 func TestHKDFStage1OAuthCSRFTamperAndUnknownTagRejected(t *testing.T) {
+	t.Parallel()
 	fx := newStage1OAuthFixture(t)
 	redirectURI := "http://127.0.0.1:9999/hkdf-csrf-tamper"
 	clientID := oauthRegisterClient(t, fx.v1, redirectURI)["client_id"].(string)

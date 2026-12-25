@@ -1316,6 +1316,7 @@ func TestDetectInstalledMCPClientsZeroFalsePositives(t *testing.T) {
 }
 
 func TestDetectInstalledMCPClientsSpecificDirs(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	cwd := t.TempDir()
 	for _, rel := range []string{".claude", ".codex", ".cursor", ".config/zed", ".hermes"} {

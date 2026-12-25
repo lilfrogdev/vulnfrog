@@ -46,6 +46,7 @@ func ingestSnapshotTags(t *testing.T, env *testEnv, token string, tags map[strin
 }
 
 func TestHostTagEndpointsAndAudit(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	hostID, _ := enrollTaggedHost(t, env.testEnv, "tags-1", map[string]string{"env": "dev"})
@@ -158,6 +159,7 @@ func TestHostTagEndpointsAndAudit(t *testing.T) {
 }
 
 func TestHostTagPermissions(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	wsID := env.createWorkspace(t, "Tag Team", "tagteam")
@@ -179,8 +181,8 @@ func TestHostTagPermissions(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	tagsPath := "/api/v1/hosts/" + enrollResp.HostID + "/tags"
 
-	reader, _ := env.createWorkspaceUser(t, wsID, "reader@example.com", "reader", "supersecret")
-	tagger, _ := env.createWorkspaceUser(t, wsID, "tagger@example.com", "tagger", "supersecret")
+	reader, _ := env.seedWorkspaceUser(t, wsID, "reader@example.com", "reader")
+	tagger, _ := env.seedWorkspaceUser(t, wsID, "tagger@example.com", "tagger")
 
 	var got hostTagsResponse
 	resp = env.wsRequest(reader, http.MethodGet, tagsPath, nil, "", wsID, &got)
@@ -206,6 +208,7 @@ func TestHostTagPermissions(t *testing.T) {
 }
 
 func TestAgentSnapshotTagMergeSemantics(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := enrollTaggedHost(t, env, "merge-1", map[string]string{"env": "dev", "role": "web"})
@@ -258,6 +261,7 @@ func TestAgentSnapshotTagMergeSemantics(t *testing.T) {
 }
 
 func TestTagFiltersAcrossEndpoints(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	prodHost, prodToken := enrollTaggedHost(t, env, "prod-host", map[string]string{"env": "prod", "role": "web"})
