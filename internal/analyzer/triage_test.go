@@ -155,11 +155,11 @@ func TestTriageKEVEPSSEnrichment(t *testing.T) {
 		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "example", Fixed: "1.2.3"}},
 	}}
 	engine := NewTriageEngine(TriageOptions{
-		OSV:          fetcher,
-		HTTPClient:   server.Client(),
-		KEVURL:       server.URL + "/kev.json",
-		EPSSBaseURL:  server.URL + "/epss",
-		DemoFixtures: map[string]models.TriageAdvisory{},
+		OSV:              fetcher,
+		HTTPClient:       server.Client(),
+		KEVURL:           server.URL + "/kev.json",
+		EPSSBaseURL:      server.URL + "/epss",
+		StaticAdvisories: map[string]models.TriageAdvisory{},
 	})
 
 	hosts := []TriageHostInput{{Host: models.Host{ID: "h1", Hostname: "web1", Status: models.HostStatusOnline}, Snapshot: &models.Snapshot{Facts: models.SnapshotFacts{}}}}
@@ -199,11 +199,11 @@ func TestTriageGracefulOfflineFallback(t *testing.T) {
 		Source:       "osv",
 	}}
 	engine := NewTriageEngine(TriageOptions{
-		OSV:          fetcher,
-		HTTPClient:   server.Client(),
-		KEVURL:       server.URL + "/kev.json",
-		EPSSBaseURL:  server.URL + "/epss",
-		DemoFixtures: map[string]models.TriageAdvisory{},
+		OSV:              fetcher,
+		HTTPClient:       server.Client(),
+		KEVURL:           server.URL + "/kev.json",
+		EPSSBaseURL:      server.URL + "/epss",
+		StaticAdvisories: map[string]models.TriageAdvisory{},
 	})
 	hosts := []TriageHostInput{{Host: models.Host{ID: "h1", Hostname: "web1"}, Snapshot: &models.Snapshot{Facts: models.SnapshotFacts{}}}}
 	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-1111"}, hosts)
@@ -259,7 +259,7 @@ func TestTriageVerdicts(t *testing.T) {
 		{Host: models.Host{ID: "h_nosnapshot", Hostname: "nosnap"}},
 	}
 
-	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: DefaultDemoAdvisories()})
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, StaticAdvisories: testStaticAdvisories()})
 	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "cve-2024-6387"}, hosts)
 	if err != nil {
 		t.Fatalf("Evaluate error: %v", err)
@@ -339,11 +339,11 @@ func TestTriageAuthGatedSSHMitigation(t *testing.T) {
 		},
 	}
 
-	advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+	advisory := testStaticAdvisories()["CVE-2024-6387"]
 	advisory.AuthGated = true
 	engine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
 	})
 	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{hostInput("auth-gated", facts)})
 	if err != nil {
@@ -364,7 +364,7 @@ func TestTriageMultiRangeAdvisory(t *testing.T) {
 		Summary:       "multi-range advisory",
 		Severity:      models.SeverityCritical,
 		AttackVector:  "network",
-		Source:        "demo",
+		Source:        "static",
 		FixedVersions: []string{"2.0.0", "3.5.0"},
 		AffectedPackages: []models.AdvisoryAffectedPackage{
 			{Name: "example", Introduced: "1.0.0", Fixed: "2.0.0"},
@@ -373,8 +373,8 @@ func TestTriageMultiRangeAdvisory(t *testing.T) {
 		},
 	}
 	engine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-4242": advisory},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-4242": advisory},
 	})
 
 	facts := func(version string) models.SnapshotFacts {
@@ -428,14 +428,14 @@ func TestTriageExactVersionList(t *testing.T) {
 		Summary:      "exact versions advisory",
 		Severity:     models.SeverityHigh,
 		AttackVector: "network",
-		Source:       "demo",
+		Source:       "static",
 		AffectedPackages: []models.AdvisoryAffectedPackage{
 			{Name: "exact-only", Versions: []string{"1.0.0"}},
 		},
 	}
 	engine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-4343": advisory},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-4343": advisory},
 	})
 	facts := func(version string) models.SnapshotFacts {
 		return models.SnapshotFacts{
@@ -482,14 +482,60 @@ func TestTriageVersionsWithRangeUnion(t *testing.T) {
 	}
 }
 
-func TestTriageEngineHasNoImplicitDemoFixtures(t *testing.T) {
+func TestTriageEngineHasNoImplicitStaticAdvisories(t *testing.T) {
 	engine := NewTriageEngine(TriageOptions{})
-	if len(engine.demo) != 0 {
-		t.Fatalf("demo fixtures = %d, want 0", len(engine.demo))
+	if len(engine.static) != 0 {
+		t.Fatalf("static advisories = %d, want 0", len(engine.static))
 	}
 	if _, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, nil); err == nil {
-		t.Fatal("expected production engine to fail loading a demo CVE")
+		t.Fatal("expected production engine to fail loading an unknown CVE offline")
 	}
+}
+
+func testStaticAdvisories() map[string]models.TriageAdvisory {
+	fixtures := map[string]models.TriageAdvisory{}
+	fixtures["CVE-2024-6387"] = models.TriageAdvisory{
+		ID:             "CVE-2024-6387",
+		Aliases:        []string{"CVE-2024-6387"},
+		Summary:        "OpenSSH regreSSHion: unauthenticated remote code execution in sshd",
+		Severity:       models.SeverityCritical,
+		CVSSScore:      8.1,
+		CVSSVector:     "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		AttackVector:   "network",
+		KEV:            false,
+		EPSSScore:      0.41,
+		EPSSPercentile: 0.97,
+		FixedVersions:  []string{"1:9.6p1-3ubuntu13.3"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{{
+			Name:       "openssh-server",
+			Ecosystem:  "Ubuntu",
+			Introduced: "4.4p1",
+			Fixed:      "1:9.6p1-3ubuntu13.3",
+		}},
+		Source: "static",
+	}
+	fixtures["CVE-2024-3094"] = models.TriageAdvisory{
+		ID:             "CVE-2024-3094",
+		Aliases:        []string{"CVE-2024-3094"},
+		Summary:        "XZ Utils / liblzma supply chain backdoor",
+		Severity:       models.SeverityCritical,
+		CVSSScore:      10.0,
+		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		AttackVector:   "network",
+		KEV:            true,
+		KEVDateAdded:   "2024-03-29",
+		EPSSScore:      0.94,
+		EPSSPercentile: 0.999,
+		FixedVersions:  []string{"5.6.1+really5.4.5-1"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{
+			{Name: "xz-utils", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+			{Name: "liblzma5", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+			{Name: "xz-utils", Ecosystem: "Ubuntu", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+			{Name: "liblzma5", Ecosystem: "Ubuntu", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+		},
+		Source: "static",
+	}
+	return fixtures
 }
 
 func TestTriageKEVSingleflight(t *testing.T) {
@@ -517,11 +563,11 @@ func TestTriageKEVSingleflight(t *testing.T) {
 		Source:       "osv",
 	}}
 	engine := NewTriageEngine(TriageOptions{
-		OSV:          fetcher,
-		HTTPClient:   server.Client(),
-		KEVURL:       server.URL + "/kev.json",
-		EPSSBaseURL:  server.URL + "/epss",
-		DemoFixtures: map[string]models.TriageAdvisory{},
+		OSV:              fetcher,
+		HTTPClient:       server.Client(),
+		KEVURL:           server.URL + "/kev.json",
+		EPSSBaseURL:      server.URL + "/epss",
+		StaticAdvisories: map[string]models.TriageAdvisory{},
 	})
 
 	const workers = 8
@@ -547,7 +593,7 @@ func TestTriageKEVSingleflight(t *testing.T) {
 }
 
 func TestTriageZeroDay(t *testing.T) {
-	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{}})
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, StaticAdvisories: map[string]models.TriageAdvisory{}})
 
 	t.Run("package version_lt", func(t *testing.T) {
 		facts := models.SnapshotFacts{
@@ -655,7 +701,7 @@ func TestTriageZeroDay(t *testing.T) {
 }
 
 func TestTriageValidationAndFallback(t *testing.T) {
-	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{}})
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, StaticAdvisories: map[string]models.TriageAdvisory{}})
 	if _, err := engine.Evaluate(context.Background(), models.TriageRequest{}, nil); err == nil {
 		t.Fatal("expected zero-day validation error")
 	}
@@ -670,11 +716,11 @@ func TestTriageValidationAndFallback(t *testing.T) {
 	}))
 	defer failingServer.Close()
 	fetcherEngine := NewTriageEngine(TriageOptions{
-		OSV:          failing,
-		HTTPClient:   failingServer.Client(),
-		KEVURL:       failingServer.URL + "/kev.json",
-		EPSSBaseURL:  failingServer.URL + "/epss",
-		DemoFixtures: map[string]models.TriageAdvisory{},
+		OSV:              failing,
+		HTTPClient:       failingServer.Client(),
+		KEVURL:           failingServer.URL + "/kev.json",
+		EPSSBaseURL:      failingServer.URL + "/epss",
+		StaticAdvisories: map[string]models.TriageAdvisory{},
 	})
 	if _, err := fetcherEngine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-0001"}, nil); err == nil {
 		t.Fatal("expected advisory lookup error without package fallback")
@@ -775,7 +821,7 @@ func TestTriageAttachesReachabilityWithoutChangingVerdict(t *testing.T) {
 			},
 		}
 	}
-	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: DefaultDemoAdvisories()})
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, StaticAdvisories: testStaticAdvisories()})
 
 	resp, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2024-6387"}, []TriageHostInput{
 		hostInput("verified", baseFacts()),
@@ -826,10 +872,10 @@ func TestTriageAttachesReachabilityWithoutChangingVerdict(t *testing.T) {
 func TestTriageMixedHostAndContainerInventoryReachability(t *testing.T) {
 	now := time.Now().UTC()
 	advisoryEngine := func() *TriageEngine {
-		advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+		advisory := testStaticAdvisories()["CVE-2024-6387"]
 		return NewTriageEngine(TriageOptions{
-			OfflineOnly:  true,
-			DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+			OfflineOnly:      true,
+			StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
 		})
 	}
 	baseFacts := func() models.SnapshotFacts {
@@ -901,11 +947,11 @@ func TestTriageMixedHostAndContainerInventoryReachability(t *testing.T) {
 }
 
 func TestTriageSSHMitigationRequiresResolvedConfig(t *testing.T) {
-	advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+	advisory := testStaticAdvisories()["CVE-2024-6387"]
 	advisory.AuthGated = true
 	engine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
 	})
 	baseFacts := func() models.SnapshotFacts {
 		return models.SnapshotFacts{
@@ -947,11 +993,11 @@ func TestTriageSSHMitigationRequiresResolvedConfig(t *testing.T) {
 }
 
 func TestTriageSSHMitigationRequiresAuthoritativeSSHCollector(t *testing.T) {
-	advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+	advisory := testStaticAdvisories()["CVE-2024-6387"]
 	advisory.AuthGated = true
 	engine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
 	})
 	baseFacts := func() models.SnapshotFacts {
 		return models.SnapshotFacts{
@@ -1017,10 +1063,10 @@ func TestTriageSSHMitigationRequiresAuthoritativeSSHCollector(t *testing.T) {
 }
 
 func TestTriageNodePostureDoesNotInferStoppedPackage(t *testing.T) {
-	advisory := DefaultDemoAdvisories()["CVE-2024-6387"]
+	advisory := testStaticAdvisories()["CVE-2024-6387"]
 	engine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2024-6387": advisory},
 	})
 	facts := models.SnapshotFacts{
 		Host:           models.HostMetadata{Hostname: "node-posture"},
@@ -1285,10 +1331,10 @@ func TestTriageRefreshKEVConditionalRequests(t *testing.T) {
 	defer server.Close()
 
 	engine := NewTriageEngine(TriageOptions{
-		HTTPClient:   server.Client(),
-		KEVURL:       server.URL + "/kev.json",
-		EPSSBaseURL:  server.URL + "/epss",
-		DemoFixtures: map[string]models.TriageAdvisory{},
+		HTTPClient:       server.Client(),
+		KEVURL:           server.URL + "/kev.json",
+		EPSSBaseURL:      server.URL + "/epss",
+		StaticAdvisories: map[string]models.TriageAdvisory{},
 	})
 
 	modified, err := engine.RefreshKEV(context.Background())
@@ -1614,14 +1660,14 @@ func TestTriageContainerThirdPartyAndVersionLTOverrideEcosystem(t *testing.T) {
 		Summary:      "ubuntu nodejs advisory",
 		Severity:     models.SeverityHigh,
 		AttackVector: "network",
-		Source:       "demo",
+		Source:       "static",
 		AffectedPackages: []models.AdvisoryAffectedPackage{{
 			Name: "nodejs", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "18.19.1+dfsg-6ubuntu5",
 		}},
 	}
 	engine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-6666": advisory},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-6666": advisory},
 	})
 
 	thirdPartyFacts := models.SnapshotFacts{
@@ -1700,7 +1746,7 @@ func TestTriageMultiPackageNoFixBorrowingAndPatchedAssetRemediation(t *testing.T
 		Summary:       "multi-package advisory",
 		Severity:      models.SeverityHigh,
 		AttackVector:  "network",
-		Source:        "demo",
+		Source:        "static",
 		FixedVersions: []string{"15.8-0ubuntu0.22.04.1"},
 		AffectedPackages: []models.AdvisoryAffectedPackage{
 			{Name: "postgresql-15", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "15.8-0ubuntu0.22.04.1"},
@@ -1708,8 +1754,8 @@ func TestTriageMultiPackageNoFixBorrowingAndPatchedAssetRemediation(t *testing.T
 		},
 	}
 	engine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-7778": advisory},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-7778": advisory},
 	})
 	// Patched postgresql-15 comes first; affected redis-server has no fix and must not borrow the advisory fix.
 	facts := models.SnapshotFacts{
@@ -1735,14 +1781,14 @@ func TestTriageMultiPackageNoFixBorrowingAndPatchedAssetRemediation(t *testing.T
 		Summary:      "unfixed container package",
 		Severity:     models.SeverityHigh,
 		AttackVector: "network",
-		Source:       "demo",
+		Source:       "static",
 		AffectedPackages: []models.AdvisoryAffectedPackage{{
 			Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0",
 		}},
 	}
 	containerEngine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-7779": containerAdvisory},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-7779": containerAdvisory},
 	})
 	containerFacts := models.SnapshotFacts{
 		ContainerPackages: []models.ContainerPackageInfo{{
@@ -1813,10 +1859,10 @@ func TestTriageExactPackageNameBeforeAlias(t *testing.T) {
 			Summary:          "postgresql advisory",
 			Severity:         models.SeverityHigh,
 			AttackVector:     "network",
-			Source:           "demo",
+			Source:           "static",
 			AffectedPackages: order,
 		}
-		engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-9001": advisory}})
+		engine := NewTriageEngine(TriageOptions{OfflineOnly: true, StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-9001": advisory}})
 		facts := models.SnapshotFacts{Packages: []models.PackageInfo{{
 			Name: "postgresql-15", Version: "15.5-0ubuntu0.24.04.1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
 		}}}
@@ -1843,15 +1889,15 @@ func TestTriageUnfixableRemediationAndThirdPartyPackages(t *testing.T) {
 		Summary:      "unfixed distro package",
 		Severity:     models.SeverityHigh,
 		AttackVector: "network",
-		Source:       "demo",
+		Source:       "static",
 		AffectedPackages: []models.AdvisoryAffectedPackage{
 			{Name: "openssh-server", Ecosystem: "Ubuntu", Introduced: "0"},
 			{Name: "nodejs", Ecosystem: "Ubuntu", Introduced: "0"},
 		},
 	}
 	engine := NewTriageEngine(TriageOptions{
-		OfflineOnly:  true,
-		DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-5555": unfixable},
+		OfflineOnly:      true,
+		StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-5555": unfixable},
 	})
 
 	sshFacts := models.SnapshotFacts{
@@ -1905,13 +1951,13 @@ func TestTriageAliasMatchingRespectsEcosystemAndVersionLTPreservesUnqualified(t 
 		Summary:      "openssl cross-distro alias ordering",
 		Severity:     models.SeverityHigh,
 		AttackVector: "network",
-		Source:       "demo",
+		Source:       "static",
 		AffectedPackages: []models.AdvisoryAffectedPackage{
 			{Name: "libssl3", Ecosystem: "Debian:12", Introduced: "0", Fixed: "3.0.15-1~deb12u1"},
 			{Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "3.0.13-0ubuntu3.5"},
 		},
 	}
-	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-9101": advisory}})
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true, StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-9101": advisory}})
 	facts := models.SnapshotFacts{Packages: []models.PackageInfo{{
 		Name: "libssl3t64", Version: "3.0.13-0ubuntu3.1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
 	}}}
@@ -1938,10 +1984,10 @@ func TestTriageAliasMatchingRespectsEcosystemAndVersionLTPreservesUnqualified(t 
 			Summary:          "multi-alias same-ecosystem ordering",
 			Severity:         models.SeverityHigh,
 			AttackVector:     "network",
-			Source:           "demo",
+			Source:           "static",
 			AffectedPackages: order,
 		}
-		multiEngine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-9103": multiAlias}})
+		multiEngine := NewTriageEngine(TriageOptions{OfflineOnly: true, StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-9103": multiAlias}})
 		resp, err := multiEngine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-9103"}, []TriageHostInput{hostInput("ubuntu-host", facts)})
 		if err != nil {
 			t.Fatalf("Evaluate multi-alias error: %v", err)
@@ -1956,13 +2002,13 @@ func TestTriageAliasMatchingRespectsEcosystemAndVersionLTPreservesUnqualified(t 
 		Summary:      "mixed qualified and unqualified ranges",
 		Severity:     models.SeverityHigh,
 		AttackVector: "network",
-		Source:       "demo",
+		Source:       "static",
 		AffectedPackages: []models.AdvisoryAffectedPackage{
 			{Name: "nodejs", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "18.19.1+dfsg-6ubuntu6"},
 			{Name: "nodejs", Introduced: "0", Fixed: "22.25.0"},
 		},
 	}
-	mixedEngine := NewTriageEngine(TriageOptions{OfflineOnly: true, DemoFixtures: map[string]models.TriageAdvisory{"CVE-2025-9102": mixed}})
+	mixedEngine := NewTriageEngine(TriageOptions{OfflineOnly: true, StaticAdvisories: map[string]models.TriageAdvisory{"CVE-2025-9102": mixed}})
 	thirdPartyFacts := models.SnapshotFacts{Packages: []models.PackageInfo{{
 		Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: models.EcosystemThirdParty, Manager: "dpkg", Origin: "NodeSource",
 	}}}

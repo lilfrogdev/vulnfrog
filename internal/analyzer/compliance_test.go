@@ -851,13 +851,13 @@ func TestTriageEngineOfflineBundle(t *testing.T) {
 		t.Fatal("nil engine IsKEV = true, want false")
 	}
 
-	demoEngine := NewTriageEngine(TriageOptions{
-		HTTPClient:   &http.Client{Transport: transport},
-		OfflineOnly:  true,
-		DemoFixtures: DefaultDemoAdvisories(),
+	staticEngine := NewTriageEngine(TriageOptions{
+		HTTPClient:       &http.Client{Transport: transport},
+		OfflineOnly:      true,
+		StaticAdvisories: testStaticAdvisories(),
 	})
-	if !demoEngine.IsKEV("CVE-2024-3094") {
-		t.Fatal("demo IsKEV = false, want true")
+	if !staticEngine.IsKEV("CVE-2024-3094") {
+		t.Fatal("static IsKEV = false, want true")
 	}
 	if calls := transport.calls.Load(); calls != 0 {
 		t.Fatalf("IsKEV made %d HTTP calls, want 0", calls)

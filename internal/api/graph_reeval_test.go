@@ -473,7 +473,7 @@ func TestProactiveAdvisoryReevalEndToEnd(t *testing.T) {
 	}
 }
 
-func TestAdvisoriesRefreshDemoModeMakesNoNetworkCalls(t *testing.T) {
+func TestAdvisoriesRefreshAirgapWithoutBundleMakesNoNetworkCalls(t *testing.T) {
 	srv, rec := newRequestRecorder(t)
 
 	st, err := sqlite.Open(":memory:")
@@ -485,19 +485,18 @@ func TestAdvisoriesRefreshDemoModeMakesNoNetworkCalls(t *testing.T) {
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	osvClient := analyzer.NewOSVClient(srv.URL, srv.Client())
 	triage := analyzer.NewTriageEngine(analyzer.TriageOptions{
-		OSV:          osvClient,
-		HTTPClient:   srv.Client(),
-		KEVURL:       srv.URL + "/kev.json",
-		EPSSBaseURL:  srv.URL + "/epss",
-		DemoFixtures: analyzer.DefaultDemoAdvisories(),
-		OfflineOnly:  true,
+		OSV:         osvClient,
+		HTTPClient:  srv.Client(),
+		KEVURL:      srv.URL + "/kev.json",
+		EPSSBaseURL: srv.URL + "/epss",
+		OfflineOnly: true,
 	})
 	server := api.NewServer(api.Options{
 		Store:              st,
 		Auth:               a,
 		Analyzer:           analyzer.New(osvClient),
 		Triage:             triage,
-		DemoMode:           true,
+		AirgapMode:         true,
 		DisableRateLimit:   true,
 		OSVClient:          osvClient,
 		AllowHTTPBootstrap: true,
@@ -517,15 +516,15 @@ func TestAdvisoriesRefreshDemoModeMakesNoNetworkCalls(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	curated := models.Finding{
-		ID:          "fnd_demo_curated",
+		ID:          "fnd_curated",
 		WorkspaceID: models.DefaultWorkspaceID,
 		HostID:      hostID,
-		Fingerprint: "fp-demo-curated",
-		RuleID:      "cve-openssl-demo",
+		Fingerprint: "fp-curated",
+		RuleID:      "cve-openssl-curated",
 		Category:    models.CategoryCVE,
 		Severity:    models.SeverityCritical,
 		Status:      models.FindingStatusOpen,
-		Title:       "Demo curated finding",
+		Title:       "Curated finding",
 		FirstSeenAt: now,
 		LastSeenAt:  now,
 	}
@@ -537,11 +536,11 @@ func TestAdvisoriesRefreshDemoModeMakesNoNetworkCalls(t *testing.T) {
 	var result models.AdvisoryRefreshResult
 	resp = env.request(http.MethodPost, "/api/v1/advisories/refresh", nil, "", &result)
 	requireStatus(t, resp, http.StatusOK)
-	if result.SkippedReason != "demo mode" {
+	if result.SkippedReason != "airgap mode without offline bundle" {
 		t.Fatalf("skipped reason = %q", result.SkippedReason)
 	}
 	if reqs := len(rec.all()) - requestsBefore; reqs != 0 {
-		t.Fatalf("demo refresh made %d outbound request(s)", reqs)
+		t.Fatalf("airgap refresh made %d outbound request(s)", reqs)
 	}
 
 	findings, err := env.store.ListFindings(ctx, models.DefaultWorkspaceID, store.FindingFilter{HostID: hostID})
@@ -555,14 +554,14 @@ func TestAdvisoriesRefreshDemoModeMakesNoNetworkCalls(t *testing.T) {
 		}
 		found = true
 		if finding.Status != models.FindingStatusOpen {
-			t.Fatalf("demo refresh changed curated finding status to %q", finding.Status)
+			t.Fatalf("airgap refresh changed curated finding status to %q", finding.Status)
 		}
 		if finding.Title != curated.Title {
-			t.Fatalf("demo refresh rewrote curated finding title to %q", finding.Title)
+			t.Fatalf("airgap refresh rewrote curated finding title to %q", finding.Title)
 		}
 	}
 	if !found {
-		t.Fatal("demo refresh removed the curated finding")
+		t.Fatal("airgap refresh removed the curated finding")
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -101,6 +102,12 @@ type deployOptions struct {
 	DryRun                bool
 	JSON                  bool
 	LogRetentionDays      int
+	EnrollTargets         []string
+	MCPAuto               bool
+	NoMCP                 bool
+	NonInteractive        bool
+	Stdin                 io.Reader
+	IsInteractive         bool
 }
 
 type deployRunner interface {
@@ -120,6 +127,11 @@ type deployDeps struct {
 	SaveConfig         func(path string, cfg CLIConfig) error
 	LocalBinary        func(goos, goarch string) string
 	Random             io.Reader
+	DetectedMCPClients func() []string
+	WriteMCPClient     func(name, baseURL string) (string, error)
+	ExistingConfig     *CLIConfig
+	ExplicitKey        bool
+	ExplicitWorkspace  bool
 }
 
 type execDeployRunner struct{}
@@ -180,23 +192,28 @@ type deployProbeState struct {
 }
 
 type deployResult struct {
-	Target                   string   `json:"target"`
-	Profile                  string   `json:"profile,omitempty"`
-	TLSMode                  string   `json:"tls_mode"`
-	BaseURL                  string   `json:"base_url"`
-	ListenAddr               string   `json:"listen_addr"`
-	AlertSeverity            string   `json:"alert_severity,omitempty"`
-	DryRun                   bool     `json:"dry_run"`
-	APIKeySaved              bool     `json:"api_key_saved"`
-	ServerReady              bool     `json:"server_ready,omitempty"`
-	AgentInstalled           bool     `json:"agent_installed,omitempty"`
-	AgentEnrolled            bool     `json:"agent_enrolled,omitempty"`
-	EnrolledHostID           string   `json:"enrolled_host_id,omitempty"`
-	FirstSnapshotObserved    bool     `json:"first_snapshot_observed,omitempty"`
-	FirstSnapshotStatus      string   `json:"first_snapshot_status,omitempty"`
-	BootstrapCredentialsFile string   `json:"bootstrap_credentials_file,omitempty"`
-	Steps                    []string `json:"steps,omitempty"`
-	NextSteps                []string `json:"next_steps"`
+	Target                   string                `json:"target"`
+	Profile                  string                `json:"profile,omitempty"`
+	TLSMode                  string                `json:"tls_mode"`
+	BaseURL                  string                `json:"base_url"`
+	ListenAddr               string                `json:"listen_addr"`
+	AlertSeverity            string                `json:"alert_severity,omitempty"`
+	DryRun                   bool                  `json:"dry_run"`
+	APIKeySaved              bool                  `json:"api_key_saved"`
+	ServerReady              bool                  `json:"server_ready,omitempty"`
+	AgentInstalled           bool                  `json:"agent_installed,omitempty"`
+	AgentEnrolled            bool                  `json:"agent_enrolled,omitempty"`
+	EnrolledHostID           string                `json:"enrolled_host_id,omitempty"`
+	FirstSnapshotObserved    bool                  `json:"first_snapshot_observed,omitempty"`
+	FirstSnapshotStatus      string                `json:"first_snapshot_status,omitempty"`
+	BootstrapCredentialsFile string                `json:"bootstrap_credentials_file,omitempty"`
+	Steps                    []string              `json:"steps,omitempty"`
+	NextSteps                []string              `json:"next_steps"`
+	HostBrief                *hostRiskBrief        `json:"host_brief,omitempty"`
+	RemoteEnrollments        []enrollSSHHostResult `json:"remote_enrollments,omitempty"`
+	DetectedMCPClients       *[]string             `json:"detected_mcp_clients,omitempty"`
+	ConfiguredMCPClients     []string              `json:"configured_mcp_clients,omitempty"`
+	MCPConfigWarnings        []string              `json:"mcp_config_warnings,omitempty"`
 }
 
 type deployServerYAML struct {
@@ -241,15 +258,23 @@ func (a *cliApp) cmdSetupDeploy(opts deployOptions, g globalFlags) int {
 		return a.errf("%v", err)
 	}
 	opts.ClientTLSMinVersion = clientTLSMinVer
+	opts.Stdin = a.stdin
+	_, isTTY := isTerminalReader(a.stdin)
+	opts.IsInteractive = isTTY && isTerminalWriter(a.stdout)
 	deps := deployDeps{
 		Runner:             execDeployRunner{},
 		Health:             a.doctorHTTPClient(clientTLSMinVer),
-		Sleep:              a.snooze,
+		Sleep:              a.sleep,
 		ConfigPath:         configPath,
 		SaveConfig:         saveConfigFile,
 		LocalBinary:        localVulnfrogBinary,
 		LocalAgentBinaries: localAgentBinaries,
 		Random:             rand.Reader,
+		DetectedMCPClients: detectInstalledMCPClients,
+		WriteMCPClient:     writeDetectedMCPClient,
+		ExistingConfig:     &cfg,
+		ExplicitKey:        strings.TrimSpace(g.Key) != "" || strings.TrimSpace(os.Getenv("VULNFROG_API_KEY")) != "",
+		ExplicitWorkspace:  strings.TrimSpace(g.Workspace) != "" || strings.TrimSpace(os.Getenv("VULNFROG_WORKSPACE")) != "",
 	}
 	return runDeploy(context.Background(), opts, deps, a.stdout, a.stderr)
 }
@@ -384,42 +409,19 @@ func localVulnfrogBinary(goos, goarch string) string {
 	return ""
 }
 
-func validateDeployTarget(target string) error {
-	if target == "" {
-		return errors.New("--deploy requires user@host")
-	}
-	if strings.HasPrefix(target, "-") {
-		return fmt.Errorf("invalid --deploy target %q: must not start with '-'", target)
-	}
-	if strings.Count(target, "@") != 1 {
-		return fmt.Errorf("invalid --deploy target %q: expected user@host", target)
-	}
-	user, host, _ := strings.Cut(target, "@")
-	if user == "" || host == "" {
-		return fmt.Errorf("invalid --deploy target %q: user and host are required", target)
-	}
-	if strings.HasPrefix(user, "-") || strings.HasPrefix(host, "-") {
-		return fmt.Errorf("invalid --deploy target %q: user and host must not start with '-'", target)
-	}
-	if deployHasUnsafeChars(target) {
-		return fmt.Errorf("invalid --deploy target %q: contains whitespace, control, or shell metacharacters", target)
-	}
-	return nil
-}
-
 func validateDeployOptions(opts deployOptions) error {
-	if err := validateDeployTarget(strings.TrimSpace(opts.Target)); err != nil {
+	if err := validateSSHHostTarget("--deploy", strings.TrimSpace(opts.Target)); err != nil {
 		return err
 	}
-	if opts.SSHPort < 1 || opts.SSHPort > 65535 {
-		return fmt.Errorf("invalid --ssh-port %d (must be 1..65535)", opts.SSHPort)
+	if err := validateSSHConnection(opts.SSHPort, opts.SSHIdentity); err != nil {
+		return err
 	}
-	if identity := opts.SSHIdentity; identity != "" {
-		if strings.HasPrefix(identity, "-") {
-			return errors.New("invalid --ssh-identity: must not start with '-'")
-		}
-		if deployHasControlChars(identity) {
-			return errors.New("invalid --ssh-identity: must not contain control characters")
+	if opts.MCPAuto && opts.NoMCP {
+		return errors.New("--mcp-auto and --no-mcp cannot be combined")
+	}
+	for _, target := range opts.EnrollTargets {
+		if err := validateSSHHostTarget("--enroll", target); err != nil {
+			return err
 		}
 	}
 	mode := strings.ToLower(strings.TrimSpace(opts.TLS))
@@ -427,6 +429,9 @@ func validateDeployOptions(opts deployOptions) error {
 	case "", "acme", "tailscale", "caddy", "none":
 	default:
 		return fmt.Errorf("invalid --tls %q (use acme, tailscale, caddy, or none)", opts.TLS)
+	}
+	if len(opts.EnrollTargets) > 0 && mode == "caddy" {
+		return errors.New("--enroll cannot be combined with --tls caddy because Caddy must be started manually after deploy; start Caddy then run 'vulnfrog enroll ssh ...'")
 	}
 	profile := strings.ToLower(strings.TrimSpace(opts.Profile))
 	switch profile {
@@ -513,6 +518,14 @@ func validateDeployOptions(opts deployOptions) error {
 			return errors.New("--base-url must not include a path prefix")
 		}
 		if opts.InstallAgent {
+			if err := validateDeployCredentialBaseURL(rawBase); err != nil {
+				return err
+			}
+		}
+		if len(opts.EnrollTargets) > 0 {
+			if isLoopbackBaseURL(rawBase) {
+				return errors.New("--enroll requires a non-loopback --base-url reachable from enrolled hosts")
+			}
 			if err := validateDeployCredentialBaseURL(rawBase); err != nil {
 				return err
 			}
@@ -915,20 +928,7 @@ type deployAgentYAML struct {
 }
 
 func renderDeployAgentYAML(profile deployProfile) (string, error) {
-	doc := deployAgentYAML{
-		ServerURL:         profile.BaseURL,
-		TLSMinVersion:     profile.AgentTLSMinVersion,
-		Interval:          "5m",
-		InventoryInterval: "60m",
-		LogsEnabled:       false,
-		EBPFEnabled:       false,
-		RetainProcessArgs: false,
-	}
-	data, err := yaml.Marshal(doc)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
+	return renderAgentYAML(profile.BaseURL, profile.AgentTLSMinVersion, false, false, nil)
 }
 
 func renderDeployAgentServiceUnit() string {
@@ -936,46 +936,7 @@ func renderDeployAgentServiceUnit() string {
 }
 
 func renderDeployAgentBinaryInstallScript(arch string) string {
-	asset := "vulnfrog-agent-linux-" + arch
-	privileged := `set -eu
-asset=$1
-base=$2
-target=$3
-tmp_target="${target}.tmp.$$"
-dir=$(mktemp -d)
-cleanup() { rm -rf "$dir"; rm -f "$tmp_target" || true; }
-trap cleanup 0
-chown root:root "$dir"
-chmod 0700 "$dir"
-cd "$dir"
-curl --proto '=https' --proto-redir '=https' -fsSL --max-time 60 "$base/SHA256SUMS" -o SHA256SUMS
-curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 "$base/$asset" -o "$asset"
-if command -v cosign >/dev/null 2>&1; then
-  curl --proto '=https' --proto-redir '=https' -fsSL --max-time 60 "$base/SHA256SUMS.sigstore.json" -o SHA256SUMS.sigstore.json
-  cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-    --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
-    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-    SHA256SUMS >/dev/null
-fi
-line=$(awk -v name="$asset" '($2 == name || $2 == "*" name) && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {print tolower($1) "  " name; n++} END {exit (n != 1)}' SHA256SUMS)
-printf '%s\n' "$line" > "$asset.sha256"
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum -c "$asset.sha256"
-else
-  shasum -a 256 -c "$asset.sha256"
-fi
-install -o root -g root -m 0755 "$dir/$asset" "$tmp_target"
-mv -f "$tmp_target" "$target"
-`
-	return strings.Join([]string{
-		`set -eu`,
-		`asset=` + posixQuote(asset),
-		`base=` + posixQuote(deployReleaseDownloadBase),
-		`target="${VULNFROG_AGENT_INSTALL_PATH:-` + deployRemoteAgentBinary + `}"`,
-		`sudo -n sh -s -- "$asset" "$base" "$target" <<'VULNFROG_AGENT_INSTALL'`,
-		strings.TrimSuffix(privileged, "\n"),
-		`VULNFROG_AGENT_INSTALL`,
-	}, "\n")
+	return renderAgentBinaryInstallScript(arch, "")
 }
 
 func isLoopbackBaseURL(raw string) bool {
@@ -984,24 +945,6 @@ func isLoopbackBaseURL(raw string) bool {
 		return false
 	}
 	return netutil.IsLoopbackHost(u.Hostname())
-}
-
-func mintDeployEnrollmentToken(ctx context.Context, deps deployDeps, baseURL, apiKey string, tlsMinVersion ...uint16) (string, error) {
-	if err := validateDeployCredentialBaseURL(baseURL); err != nil {
-		return "", err
-	}
-	if isLoopbackBaseURL(baseURL) {
-		return "", errors.New("refusing to mint enrollment token for a remote loopback base URL")
-	}
-	client := newHubClient(baseURL, apiKey, deps.Health, tlsMinVersion...)
-	resp, err := client.CreateEnrollmentToken(ctx, "vps-web-local-agent", 15)
-	if err != nil {
-		return "", sanitizeDeployError(fmt.Errorf("mint enrollment token: %w", err), apiKey)
-	}
-	if strings.TrimSpace(resp.RawToken) == "" {
-		return "", errors.New("enrollment token response missing raw_token")
-	}
-	return resp.RawToken, nil
 }
 
 func parseDeployEnrolledHostID(out string) string {
@@ -1016,52 +959,17 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 	if err := validateDeployCredentialBaseURL(profile.BaseURL); err != nil {
 		return false, false, "", nil, err
 	}
-	err = withRemoteStage(remote, deps.Random, "/tmp/vulnfrog-agent-deploy-", "create agent staging directory", func(stage *remoteStage) error {
-		localDir, err := os.MkdirTemp("", "vulnfrog-agent-deploy-")
-		if err != nil {
-			return fmt.Errorf("create local agent staging directory: %w", err)
-		}
-		defer os.RemoveAll(localDir)
-
-		agentYAML, err := renderDeployAgentYAML(profile)
-		if err != nil {
-			return fmt.Errorf("render agent config: %w", err)
-		}
-		agentLocal := filepath.Join(localDir, "agent.yaml")
-		agentUnitLocal := filepath.Join(localDir, "vulnfrog-agent.service")
-		if err := writeSetupFile(agentLocal, agentYAML, 0o600); err != nil {
-			return fmt.Errorf("write %s: %w", agentLocal, err)
-		}
-		if err := writeSetupFile(agentUnitLocal, renderDeployAgentServiceUnit(), 0o644); err != nil {
-			return fmt.Errorf("write %s: %w", agentLocal, err)
-		}
-		if _, err := remote.mustSCP("upload agent config", agentLocal, stage.Dir+"/agent.yaml"); err != nil {
-			return err
-		}
-		if _, err := remote.mustSCP("upload agent systemd unit", agentUnitLocal, stage.Dir+"/vulnfrog-agent.service"); err != nil {
-			return err
-		}
-		if !profile.AgentBinaryExists {
-			if _, err := remote.mustSSH("install local agent binary (verified from HTTPS release manifest)", renderDeployAgentBinaryInstallScript(profile.Arch)); err != nil {
-				return err
-			}
-		}
-		installLines := []string{
-			"sudo install -d -o root -g root -m 0750 " + deployRemoteAgentStateDir,
-			"sudo install -o root -g root -m 0600 " + posixQuote(stage.Dir+"/agent.yaml") + " " + deployRemoteAgentConfig,
-			"sudo install -o root -g root -m 0644 " + posixQuote(stage.Dir+"/vulnfrog-agent.service") + " " + deployRemoteAgentUnit,
-		}
-		script := remoteStageTrapCommand(stage.Dir, strings.Join(installLines, " && "))
-		if _, err := remote.mustSSH("install local agent", script); err != nil {
-			return err
-		}
-		stage.MarkCleaned()
-		installed = true
-		return nil
+	err = stageAndInstallAgent(remote, deps.Random, "/tmp/vulnfrog-agent-deploy-", agentInstallSpec{
+		Arch:          profile.Arch,
+		ServerURL:     profile.BaseURL,
+		HubBinaryBase: "",
+		TLSMinVersion: profile.AgentTLSMinVersion,
+		InstallBinary: !profile.AgentBinaryExists,
 	})
 	if err != nil {
 		return false, false, "", nil, err
 	}
+	installed = true
 
 	base := strings.TrimRight(strings.TrimSpace(profile.BaseURL), "/")
 	switch {
@@ -1081,21 +989,12 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 		)
 		return installed, false, "", nextSteps, nil
 	case apiKey != "":
-		rawToken, err := mintDeployEnrollmentToken(ctx, deps, profile.BaseURL, apiKey, remote.opts.ClientTLSMinVersion)
+		hub := newHubClient(profile.BaseURL, apiKey, deps.Health, remote.opts.ClientTLSMinVersion)
+		enrolledHostID, err = enrollAgentWithToken(ctx, remote, hub, "vps-web-local-agent")
 		if err != nil {
 			return installed, false, "", nil, sanitizeDeployError(err, apiKey)
 		}
-		enrollScript := "sudo " + deployRemoteAgentBinary + " enroll --config " + deployRemoteAgentConfig +
-			" --state-file " + deployRemoteAgentToken + " --enroll-stdin"
-		out, err := remote.mustSSHStdin("enroll local agent", strings.NewReader(rawToken+"\n"), enrollScript)
-		if err != nil {
-			return installed, false, "", nil, sanitizeDeployError(err, rawToken, apiKey)
-		}
-		if _, err := remote.mustSSH("verify enrolled agent token", deployAgentTokenCheckSnippet()); err != nil {
-			return installed, false, "", nil, sanitizeDeployError(err, rawToken, apiKey)
-		}
 		enrolled = true
-		enrolledHostID = parseDeployEnrolledHostID(out)
 	default:
 		nextSteps = append(nextSteps,
 			"pair the local agent: sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+base+" --state-file "+deployRemoteAgentToken,
@@ -1127,16 +1026,7 @@ func observeDeployFirstSnapshot(ctx context.Context, deps deployDeps, baseURL, a
 	if err != nil {
 		return false, "unverified"
 	}
-	snap := detail.LatestSnapshot
-	if snap == nil || strings.TrimSpace(snap.ID) == "" {
-		return false, "pending"
-	}
-	for _, rep := range snap.Facts.CollectorReports {
-		if rep.Authoritative && strings.EqualFold(strings.TrimSpace(rep.Status), models.CollectorStatusComplete) {
-			return true, "observed"
-		}
-	}
-	return false, "received_unverified"
+	return evaluateSnapshotStatus(detail)
 }
 
 func posixQuote(value string) string {
@@ -1213,30 +1103,7 @@ func deployProbeScriptForOptions(opts deployOptions) string {
 		`if sudo -n test -e ` + deployRemoteConfig + ` 2>/dev/null || [ -e ` + deployRemoteConfig + ` ]; then printf 'VF_CONFIG=1\n'; else printf 'VF_CONFIG=0\n'; fi`,
 	}
 	if needServerTLS || needAgentTLS {
-		lines = append(lines,
-			`vf_read_config() { if [ -r "$1" ]; then cat "$1" 2>/dev/null; else sudo -n cat "$1" 2>/dev/null; fi; }`,
-			`vf_has_pyyaml=0`,
-			`if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then vf_has_pyyaml=1; fi`,
-			`vf_tmp=""`,
-			`trap 'rm -f "${vf_tmp:-}"' 0`,
-			`vf_py_helpers=`+posixQuote(probeTLSHelpersPython),
-			`vf_awk_helpers=`+posixQuote(probeTLSHelpersAwk),
-			`vf_probe_yaml() {`,
-			`  vf_cfg="$1"; vf_label="$2"; vf_py="$3"; vf_awk="$4"`,
-			`  vf_tmp=$(umask 077 && mktemp) || exit 1`,
-			`  if ! vf_read_config "$vf_cfg" > "$vf_tmp"; then`,
-			`    printf 'probe remote %s: unreadable (need read permission or passwordless sudo)\n' "$vf_label" >&2`,
-			`    exit 1`,
-			`  fi`,
-			`  if [ "$vf_has_pyyaml" = "1" ]; then`,
-			`    python3 -c "$vf_py_helpers`+"\n"+`$vf_py" "$vf_label" < "$vf_tmp" || exit 1`,
-			`  else`,
-			`    LC_ALL=C awk "$vf_awk_helpers`+"\n"+`$vf_awk" < "$vf_tmp" || exit 1`,
-			`  fi`,
-			`  rm -f "$vf_tmp"`,
-			`  vf_tmp=""`,
-			`}`,
-		)
+		lines = append(lines, deployYAMLProbeSetupLines()...)
 	}
 	if needServerTLS {
 		lines = append(lines,
@@ -1252,33 +1119,7 @@ func deployProbeScriptForOptions(opts deployOptions) string {
 			`fi`,
 		)
 	}
-	lines = append(lines,
-		`agent_ok=0`,
-		`if [ -f `+deployRemoteAgentBinary+` ] && [ ! -L `+deployRemoteAgentBinary+` ] && [ -x `+deployRemoteAgentBinary+` ]; then`,
-		`  agent_stat=$(stat -c '%u %a' `+deployRemoteAgentBinary+` 2>/dev/null || stat -f '%u %Lp' `+deployRemoteAgentBinary+` 2>/dev/null || true)`,
-		`  agent_uid=${agent_stat%% *}`,
-		`  agent_mode=${agent_stat##* }`,
-		`  if [ "$agent_uid" = "0" ] && [ -n "$agent_mode" ] && [ "$agent_stat" != "$agent_mode" ]; then`,
-		`    if [ $((0$agent_mode & 0022)) -eq 0 ]; then agent_ok=1; fi`,
-		`  fi`,
-		`fi`,
-		`if [ "$agent_ok" = "1" ]; then`,
-		`  printf 'VF_AGENT_BINARY=1\n'`,
-		`  if `+deployRemoteAgentBinary+` run --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-min-version([[:space:]=]|$)'; then`,
-		`    printf 'VF_AGENT_BINARY_TLS_MIN=1\n'`,
-		`  else`,
-		`    printf 'VF_AGENT_BINARY_TLS_MIN=0\n'`,
-		`  fi`,
-		`else`,
-		`  printf 'VF_AGENT_BINARY=0\n'`,
-		`  printf 'VF_AGENT_BINARY_TLS_MIN=0\n'`,
-		`fi`,
-		`agent_token_ok=0`,
-		`if `+deployAgentTokenCheckSnippet()+`; then`,
-		`  agent_token_ok=1`,
-		`fi`,
-		`if [ "$agent_token_ok" = "1" ]; then printf 'VF_AGENT_TOKEN=1\n'; else printf 'VF_AGENT_TOKEN=0\n'; fi`,
-	)
+	lines = append(lines, deployAgentProbeLines(false)...)
 	return strings.Join(lines, "\n")
 }
 
@@ -1328,6 +1169,12 @@ func normalizeDeployOptions(opts deployOptions, deps deployDeps) (deployOptions,
 	opts.TLS = strings.ToLower(strings.TrimSpace(opts.TLS))
 	opts.Profile = strings.ToLower(strings.TrimSpace(opts.Profile))
 	opts.AlertSeverity = strings.ToLower(strings.TrimSpace(opts.AlertSeverity))
+	for i := range opts.EnrollTargets {
+		opts.EnrollTargets[i] = strings.TrimSpace(opts.EnrollTargets[i])
+	}
+	if opts.Stdin == nil {
+		opts.Stdin = strings.NewReader("")
+	}
 	if opts.Email == "" {
 		opts.Email = "admin@vulnfrog.local"
 	}
@@ -1373,6 +1220,12 @@ func normalizeDeployOptions(opts deployOptions, deps deployDeps) (deployOptions,
 	}
 	if deps.Random == nil {
 		deps.Random = rand.Reader
+	}
+	if deps.DetectedMCPClients == nil {
+		deps.DetectedMCPClients = detectInstalledMCPClients
+	}
+	if deps.WriteMCPClient == nil {
+		deps.WriteMCPClient = writeDetectedMCPClient
 	}
 	return opts, deps, nil
 }
@@ -1702,6 +1555,16 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 				return 2
 			}
 		}
+		if len(opts.EnrollTargets) > 0 {
+			if isLoopbackBaseURL(profile.BaseURL) {
+				fmt.Fprintln(stderr, "vulnfrog: --enroll requires a non-loopback --base-url")
+				return 2
+			}
+			if err := validateDeployCredentialBaseURL(profile.BaseURL); err != nil {
+				fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+				return 2
+			}
+		}
 		return printDeployPlan(opts, profile, stdout, stderr)
 	}
 
@@ -1721,6 +1584,16 @@ func runDeploy(ctx context.Context, opts deployOptions, deps deployDeps, stdout,
 	if profile.InstallAgent {
 		if err := validateDeployCredentialBaseURL(profile.BaseURL); err != nil {
 			fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+			return 2
+		}
+	}
+	if len(opts.EnrollTargets) > 0 {
+		if _, err := validateEnrollSSHServerURL(profile.BaseURL); err != nil {
+			fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
+			return 2
+		}
+		if profile.TLSMode == "caddy" {
+			fmt.Fprintf(stderr, "vulnfrog: --enroll cannot be combined with --tls caddy because Caddy must be started manually after deploy\n")
 			return 2
 		}
 	}
@@ -1880,9 +1753,62 @@ func finishDeploy(ctx context.Context, opts deployOptions, profile deployProfile
 	}
 	firstSnapshotObserved := false
 	firstSnapshotStatus := "unverified"
+	var hostBrief *hostRiskBrief
 	if bootstrap.apiKey != "" && agentEnrolled && enrolledHostID != "" && !isLoopbackBaseURL(profile.BaseURL) {
-		firstSnapshotObserved, firstSnapshotStatus = observeDeployFirstSnapshot(ctx, deps, profile.BaseURL, bootstrap.apiKey, enrolledHostID, opts.ClientTLSMinVersion)
+		hub := newHubClient(profile.BaseURL, bootstrap.apiKey, deps.Health, opts.ClientTLSMinVersion)
+		firstSnapshotObserved, firstSnapshotStatus, _, hostBrief = waitForHostSnapshotAndBrief(ctx, hub, enrolledHostID, nil, 15*time.Second, deps.Sleep)
 	}
+
+	progress := stdout
+	if opts.JSON {
+		progress = stderr
+	}
+	var remoteEnrollments []enrollSSHHostResult
+	remoteEnrollFailed := false
+	if len(opts.EnrollTargets) > 0 {
+		enrollOpts := enrollSSHOptions{SSHPort: opts.SSHPort, SSHIdentity: opts.SSHIdentity, AgentTLSMinVersion: opts.AgentTLSMinVersion, ServerURL: profile.BaseURL, ClientTLSMinVersion: opts.ClientTLSMinVersion}
+		hub, blocked := deployEnrollHub(profile, bootstrap.apiKey, deps, opts.ClientTLSMinVersion)
+		for _, target := range opts.EnrollTargets {
+			if blocked != "" {
+				remoteEnrollments = append(remoteEnrollments, enrollSSHHostResult{Target: target, State: "failed", Error: strings.ReplaceAll(blocked, "<target>", target)})
+				remoteEnrollFailed = true
+				continue
+			}
+			res := enrollSSHHost(ctx, enrollOpts, target, enrollSSHDeps{Runner: deps.Runner, Sleep: deps.Sleep, Random: deps.Random}, hub, progress, stderr)
+			remoteEnrollments = append(remoteEnrollments, res)
+			remoteEnrollFailed = remoteEnrollFailed || res.Error != "" || res.State == "failed" || (!res.Enrolled && !res.AlreadyEnrolled)
+		}
+	}
+
+	var detectedMCPClients *[]string
+	var configuredMCPClients, mcpConfigWarnings []string
+	if !opts.NoMCP && !isLoopbackBaseURL(profile.BaseURL) && validateDeployCredentialBaseURL(profile.BaseURL) == nil {
+		detected := deps.DetectedMCPClients()
+		if detected == nil {
+			detected = []string{}
+		}
+		detectedMCPClients = &detected
+		shouldWrite := opts.MCPAuto && len(detected) > 0
+		if !opts.MCPAuto && !opts.NonInteractive && opts.IsInteractive && !opts.JSON && len(detected) > 0 {
+			fmt.Fprintf(stdout, "Detected local AI clients: %s. Connect them to %s? [Y/n] ", strings.Join(detected, ", "), strings.TrimRight(profile.BaseURL, "/"))
+			scanner := bufio.NewScanner(opts.Stdin)
+			if scanner.Scan() {
+				answer := strings.ToLower(strings.TrimSpace(scanner.Text()))
+				shouldWrite = answer == "" || answer == "y" || answer == "yes"
+			}
+			fmt.Fprintln(stdout)
+		}
+		if shouldWrite {
+			for _, client := range detected {
+				if _, err := deps.WriteMCPClient(client, profile.BaseURL); err != nil {
+					mcpConfigWarnings = append(mcpConfigWarnings, fmt.Sprintf("%s: %v", client, err))
+				} else {
+					configuredMCPClients = append(configuredMCPClients, client)
+				}
+			}
+		}
+	}
+
 	result := deployResult{
 		Target:                   opts.Target,
 		Profile:                  profile.Profile,
@@ -1897,18 +1823,54 @@ func finishDeploy(ctx context.Context, opts deployOptions, profile deployProfile
 		EnrolledHostID:           enrolledHostID,
 		FirstSnapshotObserved:    firstSnapshotObserved,
 		FirstSnapshotStatus:      firstSnapshotStatus,
+		RemoteEnrollments:        remoteEnrollments,
+		DetectedMCPClients:       detectedMCPClients,
+		ConfiguredMCPClients:     configuredMCPClients,
+		MCPConfigWarnings:        mcpConfigWarnings,
 		BootstrapCredentialsFile: bootstrap.bootstrapPath,
 		NextSteps:                nextSteps,
+	}
+	if firstSnapshotObserved {
+		result.HostBrief = hostBrief
+	}
+	exitCode := 0
+	if remoteEnrollFailed {
+		exitCode = 1
 	}
 	if opts.JSON {
 		if err := writeJSONOut(stdout, result); err != nil {
 			fmt.Fprintf(stderr, "vulnfrog: %v\n", err)
 			return 1
 		}
-		return 0
+		return exitCode
 	}
 	printDeploySummary(stdout, result, bootstrap.saved, profile.DBExists, deps.ConfigPath)
-	return 0
+	return exitCode
+}
+
+func deployEnrollHub(profile deployProfile, apiKey string, deps deployDeps, tlsMinVersion uint16) (*hubClient, string) {
+	base := strings.TrimRight(strings.TrimSpace(profile.BaseURL), "/")
+	if profile.TLSMode == "caddy" {
+		return nil, "Caddy is not yet serving " + base + "; start Caddy then run 'vulnfrog enroll ssh <target>'"
+	}
+	if _, err := validateEnrollSSHServerURL(profile.BaseURL); err != nil {
+		return nil, err.Error()
+	}
+	if strings.TrimSpace(apiKey) != "" {
+		return newHubClient(profile.BaseURL, apiKey, deps.Health, tlsMinVersion), ""
+	}
+	if deps.ExistingConfig != nil {
+		cfg := *deps.ExistingConfig
+		sameOrigin := strings.TrimSpace(cfg.ServerURL) != "" && sameServerOrigin(cfg.ServerURL, profile.BaseURL)
+		if (deps.ExplicitKey || sameOrigin) && (strings.TrimSpace(cfg.APIKey) != "" || strings.TrimSpace(cfg.AccessToken) != "") {
+			cfg.ServerURL = profile.BaseURL
+			if !deps.ExplicitWorkspace && !sameOrigin {
+				cfg.Workspace = ""
+			}
+			return newHubClientFromConfig(cfg, deps.ConfigPath, deps.Health), ""
+		}
+	}
+	return nil, "no Hub credentials available for " + base + "; run 'vulnfrog login " + base + "' then 'vulnfrog enroll ssh <target>'"
 }
 
 func probeDeploy(ctx context.Context, opts deployOptions, deps deployDeps) (deployProfile, error) {
@@ -2180,9 +2142,39 @@ func printDeploySummary(w io.Writer, result deployResult, saved, dbExisted bool,
 				fmt.Fprintln(w, "  first authoritative snapshot: unverified (local agent not yet enrolled)")
 			}
 		}
+		if result.HostBrief != nil {
+			printHostRiskBrief(w, "  ", "Local host risk brief", true, "observed", result.HostBrief)
+		}
 		if result.AgentInstalled {
 			fmt.Fprintln(w, "  local agent: installed")
 		}
+	} else if result.HostBrief != nil {
+		printHostRiskBrief(w, "  ", "Local host risk brief", true, "observed", result.HostBrief)
+	}
+	if len(result.RemoteEnrollments) > 0 {
+		fmt.Fprintln(w, "Remote host enrollments:")
+		for _, enrollment := range result.RemoteEnrollments {
+			state := enrollment.State
+			if state == "" {
+				state = "unknown"
+			}
+			if enrollment.Error != "" {
+				state = "failed: " + enrollment.Error
+			}
+			fmt.Fprintf(w, "  %s: %s\n", enrollment.Target, state)
+			if enrollment.Error == "" && (enrollment.Enrolled || enrollment.AlreadyEnrolled) {
+				printHostRiskBrief(w, "  ", "Remote host risk brief ("+enrollment.Target+")", enrollment.FirstSnapshotObserved, enrollment.FirstSnapshotStatus, enrollment.HostBrief)
+			}
+		}
+	}
+	if len(result.ConfiguredMCPClients) > 0 {
+		fmt.Fprintf(w, "Configured local MCP clients: %s\n", strings.Join(result.ConfiguredMCPClients, ", "))
+		if !saved {
+			fmt.Fprintf(w, "  Note: stdio MCP clients need Hub credentials; run 'vulnfrog login %s' so they can authenticate.\n", strings.TrimRight(result.BaseURL, "/"))
+		}
+	}
+	for _, warning := range result.MCPConfigWarnings {
+		fmt.Fprintf(w, "  MCP config warning: %s\n", warning)
 	}
 	if saved {
 		fmt.Fprintf(w, "Saved CLI credentials to %s (0600)\n", configPath)
@@ -2320,6 +2312,20 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 	}
 	if profile.Profile == "vps-web" {
 		steps = append(steps, "first authoritative snapshot check (non-fatal): GET "+strings.TrimRight(profile.BaseURL, "/")+"/api/v1/hosts/<enrolled-host-id>; status observed|received_unverified|pending|unverified (observed requires latest_snapshot with an authoritative complete collector report)")
+	}
+	enrollCmdParts := []string{"vulnfrog", "enroll", "ssh", "--url", strings.TrimRight(profile.BaseURL, "/")}
+	if opts.SSHPort != 22 {
+		enrollCmdParts = append(enrollCmdParts, "--ssh-port", strconv.Itoa(opts.SSHPort))
+	}
+	if opts.SSHIdentity != "" {
+		enrollCmdParts = append(enrollCmdParts, "--ssh-identity", opsShellQuoteIfNeeded(opts.SSHIdentity))
+	}
+	if opts.AgentTLSMinVersion != "" {
+		enrollCmdParts = append(enrollCmdParts, "--agent-tls-min-version", opts.AgentTLSMinVersion)
+	}
+	for _, target := range opts.EnrollTargets {
+		cmd := strings.Join(append(append([]string(nil), enrollCmdParts...), target), " ")
+		steps = append(steps, "enroll remote host "+target+" over SSH with Hub credentials: "+cmd+" (enrollment token <redacted>, delivered via stdin)")
 	}
 	if note := deployExternalTLSNote(profile.TLSMode, profile.ListenAddr); note != "" {
 		steps = append(steps, "tls note: "+note)

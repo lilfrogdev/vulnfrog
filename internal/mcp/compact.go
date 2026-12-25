@@ -100,7 +100,6 @@ type compactFleetOverview struct {
 	FindingCounts             models.SeverityCounts      `json:"finding_counts"`
 	ExposedPortCount          int                        `json:"exposed_port_count"`
 	ToxicComboCount           int                        `json:"toxic_combo_count"`
-	DemoMode                  bool                       `json:"demo_mode"`
 	EvidenceConfidence        *models.EvidenceConfidence `json:"evidence_confidence,omitempty"`
 	OtherWorkspaces           []models.WorkspaceHint     `json:"other_workspaces,omitempty"`
 	Compact                   bool                       `json:"compact"`
@@ -217,7 +216,6 @@ func compactFleetOverviewView(o models.FleetOverview) compactFleetOverview {
 		FindingCounts:         o.FindingCounts,
 		ExposedPortCount:      o.ExposedPortCount,
 		ToxicComboCount:       o.ToxicComboCount,
-		DemoMode:              o.DemoMode,
 		EvidenceConfidence:    o.EvidenceConfidence,
 		OtherWorkspaces:       o.OtherWorkspaces,
 		Compact:               true,

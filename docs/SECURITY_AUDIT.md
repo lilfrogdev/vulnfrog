@@ -278,7 +278,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | JSON auth endpoints reject simple-request CSRF | `rejectUnsafeAuthRequest` rejects `Sec-Fetch-Site: cross-site` and form/text/multipart content types on setup/login, before body decoding. | `internal/api.TestAuthEndpointsRejectCSRFSimpleRequests` |
 | Argon2id work is concurrency-capped across login, setup, and invite acceptance | `argonMaxConcurrent = 8`, `acquireArgonSlot` enforces a 2-second wait and returns `auth.ErrAuthBusy` in `Login`, `AuthenticateCredentials`, `SetupAdmin`, `CreateUserWithPassword`, and `VerifyPasswordContext`; handlers map `ErrAuthBusy` to `429` with `Retry-After: 2`. | `internal/auth.TestSaturatedArgonSlotsReturnBusy`, `TestCanceledContextDoesNotWaitForArgonSlot`, `TestPasswordHashing` |
 | Universal tiered rate limiting with verified-principal isolation | `rateLimitMiddleware` wraps the entire mux across 5 tiers (`auth`, `pairing`, `public`, `agent`, `api`); unverified/forged `Authorization` headers and cookies always fall back to the single per-IP bucket (zero bypass or bucket spray); verified principals on `agent`/`api` get isolated buckets behind an outer 4x per-IP NAT ceiling; `429` carries `Retry-After` and every response carries `X-RateLimit-Limit` / `X-RateLimit-Remaining`. | `internal/api.TestRateLimitTiersRejectAndAdvertiseHeaders`, `TestClassifyRateLimitTierCoversRoutes`, `TestRateLimitForgedCredentialsCannotBypassIPLimit`, `TestRateLimitVerifiedPrincipalsGetIndependentBuckets`, `TestRateLimitIgnoresSpoofedForwardedForFromUntrustedPeer`, `TestRateLimitBucketMapIsBounded`, `TestHandlerAppliesRateLimitMiddleware` |
-| Expired auth/pairing artifacts are pruned periodically | `PruneExpiredOAuthArtifacts` deletes expired auth/device codes and tokens revoked or expired >7 days ago; `PruneExpiredHostPairings` deletes expired pending and unpolled approved pairings. `cmd/vulnfrog/hub.go` runs `runAuthArtifactPruner` every 15 minutes in non-demo mode. | `internal/store/sqlite.TestPruneExpiredOAuthArtifacts`, `TestPruneExpiredHostPairings`; `cmd/vulnfrog/hub.go` (`runAuthArtifactPruner`) |
+| Expired auth/pairing artifacts are pruned periodically | `PruneExpiredOAuthArtifacts` deletes expired auth/device codes and tokens revoked or expired >7 days ago; `PruneExpiredHostPairings` deletes expired pending and unpolled approved pairings. `cmd/vulnfrog/hub.go` runs `runAuthArtifactPruner` every 15 minutes. | `internal/store/sqlite.TestPruneExpiredOAuthArtifacts`, `TestPruneExpiredHostPairings`; `cmd/vulnfrog/hub.go` (`runAuthArtifactPruner`) |
 
 ### I4. SSRF, injection, XSS, and DoS resilience
 
@@ -702,12 +702,12 @@ set are unchanged and are not claimed as remediated here.
 
 | Finding | Area | Status | Remediation in v0.12.1 | Evidence |
 | --- | --- | --- | --- | --- |
-| **01** | Admin bootstrap / HTTP setup | **Resolved** | Initial admin creation is one SQLite transaction; HTTP setup is closed by default; non-demo startup fails closed on a real admin-bootstrap error. | `internal/store/sqlite/workspaces.go` (`BootstrapInitialAdmin`), `internal/auth/local.go` (`SetupAdmin`), `internal/api/handlers.go` (`handleAuthSetup`), `server.allow_http_bootstrap` / `VULNFROG_ALLOW_HTTP_BOOTSTRAP` / `--allow-http-bootstrap` |
+| **01** | Admin bootstrap / HTTP setup | **Resolved** | Initial admin creation is one SQLite transaction; HTTP setup is closed by default; startup fails closed on a real admin-bootstrap error (historical demo mode was removed in v0.20.0). | `internal/store/sqlite/workspaces.go` (`BootstrapInitialAdmin`), `internal/auth/local.go` (`SetupAdmin`), `internal/api/handlers.go` (`handleAuthSetup`), `server.allow_http_bootstrap` / `VULNFROG_ALLOW_HTTP_BOOTSTRAP` / `--allow-http-bootstrap` |
 | **02** | Field-level RBAC projections | **Resolved** | Host detail and fleet overview apply principal-aware projections before sensitive sub-sections are queried or serialized. | `internal/auth/projection.go` (`HostDetailProjectionFor`, `ProjectSnapshot`, `FilterFindings`, `FilterDrift`), `GET /api/v1/hosts/{id}`, `GET /api/v1/overview`, MCP `get_host_detail` / `get_fleet_overview` |
 | **03** | Process arguments and outbound secrets | **Resolved** | Routine process inventory strips arguments by default; the opt-in still scrubs secrets; eBPF evaluates raw args first, then redacts retained events and outbound payloads. | `internal/collectors/processes.go`, `internal/collectors/redact.go`, `internal/ebpf/detector.go` (`EvaluateAndRedactEvent`), `internal/ebpf/record.go` (`RedactRuntimeEvent`), `internal/alerts`, `internal/wakeups` |
 | **08** | OIDC role reconciliation | **Resolved** | Mapped roles are canonicalized, resolved only against built-in system roles, and reconciled atomically with fail-closed errors. | `internal/auth/oidc.go` (`CanonicalOIDCRole`, `ValidOIDCRole`), `internal/auth/local.go` (`LoginOrProvisionOIDCUser`), `internal/store/sqlite/workspaces.go` (`ReconcileOIDCUser`) |
 | **12** | FIPS 140-3 HMAC key lengths | **Resolved** | A centralized 16-byte (128-bit) minimum is enforced for session, webhook, and wakeup HMAC secrets, with delivery paths refusing legacy short secrets. | `internal/secret/secret.go` (`MinHMACSecretBytes`), `internal/auth/crypto_validate.go`, `internal/alerts/notifiers.go`, `internal/wakeups/wakeups.go`, `internal/config/declarative.go` |
-| **18** | Demo defaults / agent upgrade | **Resolved** | Demo binds loopback by default with ephemeral credentials; `upgrade --insecure` and non-loopback plaintext downloads require an explicit `--sha256`. | `cmd/vulnfrog/hub.go`, `internal/demo/demo.go`, `cmd/agent/upgrade.go` |
+| **18** | Demo defaults / agent upgrade | **Resolved** | Historical v0.12.1 demo mode was hardened to loopback with ephemeral credentials and later removed completely in v0.20.0; `upgrade --insecure` and non-loopback plaintext downloads require an explicit `--sha256`. | `cmd/vulnfrog/hub.go`, `cmd/agent/upgrade.go` |
 
 ### Finding 01: Atomic admin bootstrap and closed-by-default HTTP setup
 
@@ -724,10 +724,10 @@ unless `server.allow_http_bootstrap: true`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP=true`
 or `--allow-http-bootstrap=true` explicitly opts in. `GET /api/v1/auth/status`
 reports `initialized`, `needs_setup`, and `http_bootstrap_enabled`, so operators
 and clients can distinguish a fresh database from a disabled setup surface.
-Non-demo startup also refuses to boot (non-zero exit) when configured
+Startup also refuses to boot (non-zero exit) when configured
 `VULNFROG_ADMIN_EMAIL` / `VULNFROG_ADMIN_PASSWORD` (or `server.admin_*`) bootstrap
 fails with a real error; an already-initialized database remains an idempotent
-no-op, and demo seeding stays on its separate path.
+no-op. Historical demo seeding was removed in v0.20.0.
 
 Regression coverage: `internal/store/sqlite.TestBootstrapInitialAdmin`,
 `internal/api.TestHTTPBootstrapClosedByDefault`,
@@ -836,13 +836,13 @@ mode per Go's `crypto/fips140` documentation) panics when an HMAC key is shorter
 than 112 bits (14 bytes). Vulnfrog enforces a centralized 16-byte
 (128-bit) minimum, with 32+ bytes recommended, through
 `secret.MinHMACSecretBytes` and `secret.ValidateHMACSecret` /
-`ValidateOptionalHMACSecret`. The rule covers `server.session_secret` (non-demo
-startup, and any explicitly supplied demo secret), webhook alert channel
-`secret` when non-empty, and agent wakeup `secret` / `webhook_secret` when
-non-empty. REST returns `400 Bad Request`, MCP returns a JSON-RPC tool error,
-and startup or declarative reconciliation returns a validation error; delivery
-paths also re-validate before signing so a legacy short secret stored before
-the upgrade cannot panic under strict FIPS mode.
+`ValidateOptionalHMACSecret`. The rule covers `server.session_secret` on
+startup (demo mode was removed in v0.20.0, so there is no separate demo secret
+path), webhook alert channel `secret` when non-empty, and agent wakeup `secret` /
+`webhook_secret` when non-empty. REST returns `400 Bad Request`, MCP returns a
+JSON-RPC tool error, and startup or declarative reconciliation returns a
+validation error; delivery paths also re-validate before signing so a legacy
+short secret stored before the upgrade cannot panic under strict FIPS mode.
 
 Regression coverage: `internal/secret.TestValidateHMACSecret`;
 `internal/api.TestShortHMACSecretsRejected`;
@@ -854,12 +854,11 @@ Regression coverage: `internal/secret.TestValidateHMACSecret`;
 
 ### Finding 18: Hardened demo defaults and agent upgrade digest guard
 
-`vulnfrog serve --demo` now binds `127.0.0.1:8080` (loopback-only) by default
-when neither `--listen` nor `VULNFROG_LISTEN_ADDR` is explicitly set, and emits a
-loud stderr warning when it is explicitly bound to a non-loopback interface. The
-static `vulnfrog-demo` password and static demo session secret are gone: every
-fresh `--demo` run generates an ephemeral random admin password and prints it in
-the local startup banner, and uses an ephemeral 32-byte session secret.
+In v0.12.1, demo mode was hardened to bind `127.0.0.1:8080` (loopback-only) by
+default, warn on explicit non-loopback bindings, and generate ephemeral random
+admin passwords and session secrets instead of static values. Demo mode was
+removed completely in v0.20.0; the agent upgrade digest guard below remains in
+force.
 
 `vulnfrog-agent upgrade` fails closed when `--insecure` is used without an
 explicit `--sha256` digest, and when the asset is downloaded from a non-loopback
@@ -867,8 +866,7 @@ explicit `--sha256` digest, and when the asset is downloaded from a non-loopback
 unverified TLS or plaintext transport; checksum, binary-magic, and atomic-replace
 verification still run after the digest is pinned.
 
-Regression coverage: `internal/demo.TestSeedCreatesRichDemoEnvironment`;
-`cmd/agent.TestUpgradeInsecureWithoutSHA256FailsClosed`,
+Regression coverage: `cmd/agent.TestUpgradeInsecureWithoutSHA256FailsClosed`,
 `TestUpgradeInsecureWithExplicitSHA256Succeeds`,
 `TestUpgradeInsecureWrongSHA256LeavesTargetUntouched`,
 `TestUpgradeRejectsPlaintextNonLoopbackDownload`,
@@ -1102,7 +1100,7 @@ Regression coverage: `internal/ebpf.TestSensorDeliveryDroppedSeparateFromCapture
 
 | Finding | Area | Status | Remediation in v0.15.0 | Evidence |
 |---|---|---|---|---|
-| **19** | REST/MCP drift | Closed | REST (`internal/api`) and MCP (`internal/mcp`) use transport-independent `FleetService`, `HostService` and `FindingService` in `internal/service`. | Fleet overviews agree on `demo_mode`, host count, posture score and `evidence_confidence`. The MCP surface remains exactly 37 tools. Counting-store checks preserve RBAC query skipping. |
+| **19** | REST/MCP drift | Closed | REST (`internal/api`) and MCP (`internal/mcp`) use transport-independent `FleetService`, `HostService` and `FindingService` in `internal/service`. | Fleet overviews agree on host count, posture score, and `evidence_confidence` (historical demo flag removed in v0.20.0). The MCP surface remains exactly 37 tools. Counting-store checks preserve RBAC query skipping. |
 | **20** | Fleet-scale storage | Closed | Migration 14 adds `hosts.inventory_hash` and composite indexes. Unchanged inventories skip replacement. `GetLatestSnapshots` batches authorized reads and `ListHostsPage` bounds advisory re-evaluation. | SQLite contains no raw log, audit or runtime tables. Parquet caches footer statistics in bounded memory. `Append` encodes and stages data before locking for atomic rename. |
 | **21** | Evidence quality and probe semantics | Closed | `EvidenceConfidence` distinguishes incomplete evidence from service availability. REST, MCP, CLI `status`, `doctor` (still five checks) and offline HTML reports surface confidence. | `GET /api/v1/ready` returns `200` or `503`. `GET /api/v1/health` returns `200` with `ready`, `evidence_level` (pipeline-only), `analysis_pending`, `analysis_failed`, `advisory_status`, plus `readiness_reasons` and `oldest_pending_seconds` when non-empty/non-zero. Neither public probe enumerates hosts. |
 

@@ -29,6 +29,52 @@ var mcpTestTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) {
 	return sqlite.Open(path)
 })
 
+func mcpTestStaticAdvisories() map[string]models.TriageAdvisory {
+	return map[string]models.TriageAdvisory{
+		"CVE-2024-6387": {
+			ID:             "CVE-2024-6387",
+			Aliases:        []string{"CVE-2024-6387"},
+			Summary:        "OpenSSH regreSSHion: unauthenticated remote code execution in sshd",
+			Severity:       models.SeverityCritical,
+			CVSSScore:      8.1,
+			CVSSVector:     "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+			AttackVector:   "network",
+			KEV:            false,
+			EPSSScore:      0.41,
+			EPSSPercentile: 0.97,
+			FixedVersions:  []string{"1:9.6p1-3ubuntu13.3"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{
+				Name:       "openssh-server",
+				Ecosystem:  "Ubuntu",
+				Introduced: "4.4p1",
+				Fixed:      "1:9.6p1-3ubuntu13.3",
+			}},
+			Source: "static",
+		},
+		"CVE-2024-3094": {
+			ID:             "CVE-2024-3094",
+			Aliases:        []string{"CVE-2024-3094"},
+			Summary:        "XZ Utils / liblzma supply chain backdoor",
+			Severity:       models.SeverityCritical,
+			CVSSScore:      10.0,
+			CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+			AttackVector:   "network",
+			KEV:            true,
+			KEVDateAdded:   "2024-03-29",
+			EPSSScore:      0.94,
+			EPSSPercentile: 0.999,
+			FixedVersions:  []string{"5.6.1+really5.4.5-1"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{
+				{Name: "xz-utils", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+				{Name: "liblzma5", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+				{Name: "xz-utils", Ecosystem: "Ubuntu", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+				{Name: "liblzma5", Ecosystem: "Ubuntu", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
+			},
+			Source: "static",
+		},
+	}
+}
+
 func newTestServer(t *testing.T) (*Server, store.Store, *auth.LocalAdminAuth) {
 	t.Helper()
 	return newTestServerWithLogStore(t, nil)
@@ -42,8 +88,8 @@ func newTestServerWithLogStore(t *testing.T, ls logstore.LogStore) (*Server, sto
 		Store: st,
 		Auth:  a,
 		Triage: analyzer.NewTriageEngine(analyzer.TriageOptions{
-			DemoFixtures: analyzer.DefaultDemoAdvisories(),
-			OfflineOnly:  true,
+			StaticAdvisories: mcpTestStaticAdvisories(),
+			OfflineOnly:      true,
 		}),
 		BaseURL:  "https://vulnfrog.test",
 		LogStore: ls,

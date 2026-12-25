@@ -512,10 +512,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	fmt.Fprintf(a.stdout, "  Version:    %s (mode %s)\n", health.Version, health.Mode)
 	fmt.Fprintf(a.stdout, "  FIPS 140-3: %s\n", health.fipsStatusLabel())
 	fmt.Fprintf(a.stdout, "  Log driver: %s\n", health.LogDriver)
-	tags := make([]string, 0, 2)
-	if health.DemoMode {
-		tags = append(tags, "demo")
-	}
+	tags := make([]string, 0, 1)
 	if health.AirgapMode {
 		tags = append(tags, "airgap")
 	}

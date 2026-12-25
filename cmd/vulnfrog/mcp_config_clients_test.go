@@ -1252,9 +1252,15 @@ func TestMCPConfigNewClientsRejectQueryAndFragment(t *testing.T) {
 	}
 }
 
+func setTestHome(t *testing.T, home string) {
+	t.Helper()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+}
+
 func TestMCPConfigDefaultPathsForNewClients(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	cases := map[string]string{
 		"hermes":   filepath.Join(home, ".hermes", "config.yaml"),
 		"cursor":   filepath.Join(home, ".cursor", "mcp.json"),
@@ -1285,5 +1291,185 @@ func TestMCPConfigDefaultPathsForNewClients(t *testing.T) {
 		code, out, _ := h.run("mcp-config", "--client", client, "--url", "https://hub.example")
 		requireCode(t, code, 0)
 		requireContains(t, out, title+" MCP configuration")
+	}
+}
+
+func TestDetectInstalledMCPClientsZeroFalsePositives(t *testing.T) {
+	home := t.TempDir()
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".config"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	setTestHome(t, home)
+	t.Chdir(cwd)
+	if got := detectInstalledMCPClients(); len(got) != 0 {
+		t.Fatalf("detected clients in empty home = %v, want none", got)
+	}
+	if got := detectInstalledMCPClientsIn(home, cwd); len(got) != 0 {
+		t.Fatalf("detected clients in empty home = %v, want none", got)
+	}
+	for _, rel := range []string{".claude.json", ".claude", ".codex", ".cursor", ".config/opencode", ".config/zed", ".codeium/windsurf", ".cline", ".gemini/config", ".pi/agent", ".hermes"} {
+		if _, err := os.Stat(filepath.Join(home, rel)); !os.IsNotExist(err) {
+			t.Fatalf("detection must not create %s", rel)
+		}
+	}
+}
+
+func TestDetectInstalledMCPClientsSpecificDirs(t *testing.T) {
+	home := t.TempDir()
+	cwd := t.TempDir()
+	for _, rel := range []string{".claude", ".codex", ".cursor", ".config/zed", ".hermes"} {
+		if err := os.MkdirAll(filepath.Join(home, filepath.FromSlash(rel)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := detectInstalledMCPClientsIn(home, cwd); strings.Join(got, ",") != "claude,codex,cursor,zed,hermes" {
+		t.Fatalf("detected = %v, want claude,codex,cursor,zed,hermes", got)
+	}
+	for _, rel := range []string{".config/opencode", ".codeium/windsurf", ".cline", ".gemini/config", ".pi/agent"} {
+		if _, err := os.Stat(filepath.Join(home, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Fatalf("detection must not create %s", rel)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "opencode.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectInstalledMCPClientsIn(home, cwd); strings.Join(got, ",") != "claude,codex,cursor,opencode,zed,hermes" {
+		t.Fatalf("detected with cwd opencode = %v", got)
+	}
+}
+
+func TestWriteDetectedMCPClient(t *testing.T) {
+	original := resolveExecutable
+	t.Cleanup(func() { resolveExecutable = original })
+	bin := "/opt/vulnfrog/bin/vulnfrog"
+	resolveExecutable = func() (string, error) { return bin, nil }
+
+	serverURL := "https://hub.example"
+	cases := []struct {
+		client  string
+		relPath string
+		seed    string
+	}{
+		{client: "claude", relPath: ".claude.json", seed: `{"theme":"dark","mcpServers":{"other":{"url":"https://other.example/mcp"}}}` + "\n"},
+		{client: "codex", relPath: ".codex/config.toml", seed: "model = \"gpt-5\"\n\n[mcp_servers.other]\nurl = \"https://other.example/mcp\"\n"},
+		{client: "cursor", relPath: ".cursor/mcp.json", seed: `{"theme":"dark","mcpServers":{"other":{"command":"other-bin"}}}` + "\n"},
+		{client: "windsurf", relPath: ".codeium/windsurf/mcp_config.json", seed: `{"theme":"dark","mcpServers":{"other":{"command":"other-bin"}}}` + "\n"},
+		{client: "cline", relPath: ".cline/data/settings/cline_mcp_settings.json", seed: `{"theme":"dark","mcpServers":{"other":{"command":"other-bin"}}}` + "\n"},
+		{client: "hermes", relPath: ".hermes/config.yaml", seed: "theme: dark\nmcp_servers:\n  other:\n    command: other-bin\n"},
+		{client: "zed", relPath: ".config/zed/settings.json", seed: `{"theme":"dark","context_servers":{"other":{"command":"other-bin"}}}` + "\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.client, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			path := filepath.Join(home, filepath.FromSlash(tc.relPath))
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			target, err := writeDetectedMCPClient(tc.client, serverURL+"/")
+			if err != nil {
+				t.Fatalf("writeDetectedMCPClient(%s): %v", tc.client, err)
+			}
+			if target != path {
+				t.Fatalf("target = %q, want %q", target, path)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(raw)
+			for _, forbidden := range []string{"Authorization", "VULNFROG_API_KEY", "YOUR_API_KEY"} {
+				requireNotContains(t, text, forbidden)
+			}
+			switch tc.client {
+			case "codex":
+				requireContains(t, text, `model = "gpt-5"`)
+				requireContains(t, text, "[mcp_servers.other]")
+				requireContains(t, text, "[mcp_servers.vulnfrog]")
+				requireContains(t, text, `url = "https://hub.example/mcp"`)
+			case "hermes":
+				var cfg map[string]any
+				if err := yaml.Unmarshal(raw, &cfg); err != nil {
+					t.Fatalf("decode hermes config: %v", err)
+				}
+				if cfg["theme"] != "dark" {
+					t.Fatalf("hermes unrelated key lost: %v", cfg)
+				}
+				mcpServerEntry(t, cfg, "mcp_servers", "other")
+				entry := mcpServerEntry(t, cfg, "mcp_servers", "vulnfrog")
+				if entry["command"] != bin {
+					t.Fatalf("hermes vulnfrog entry = %v", entry)
+				}
+				args, _ := entry["args"].([]any)
+				if len(args) != 3 || args[0] != "mcp" || args[1] != "--url" || args[2] != serverURL {
+					t.Fatalf("hermes pinned args = %v", entry["args"])
+				}
+			default:
+				key := "mcpServers"
+				if tc.client == "zed" {
+					key = "context_servers"
+				}
+				var cfg map[string]any
+				if err := json.Unmarshal(raw, &cfg); err != nil {
+					t.Fatalf("decode %s config: %v", tc.client, err)
+				}
+				if cfg["theme"] != "dark" {
+					t.Fatalf("%s unrelated key lost: %v", tc.client, cfg)
+				}
+				mcpServerEntry(t, cfg, key, "other")
+				entry := mcpServerEntry(t, cfg, key, "vulnfrog")
+				if tc.client == "claude" {
+					if entry["url"] != "https://hub.example/mcp" {
+						t.Fatalf("claude vulnfrog entry = %v", entry)
+					}
+				} else if entry["command"] != bin {
+					t.Fatalf("%s vulnfrog entry = %v", tc.client, entry)
+				} else {
+					args, _ := entry["args"].([]any)
+					if len(args) != 3 || args[0] != "mcp" || args[1] != "--url" || args[2] != serverURL {
+						t.Fatalf("%s pinned args = %v", tc.client, entry["args"])
+					}
+				}
+			}
+			if got := detectInstalledMCPClientsIn(home, t.TempDir()); !strings.Contains(","+strings.Join(got, ",")+",", ","+tc.client+",") {
+				t.Fatalf("%s not detected after write: %v", tc.client, got)
+			}
+		})
+	}
+	t.Run("manual mcp-config keeps unpinned args", func(t *testing.T) {
+		home := t.TempDir()
+		setTestHome(t, home)
+		h := newCLI(t)
+		code, _, errOut := h.run("mcp-config", "--client", "cursor", "--write", "--url", serverURL)
+		if code != 0 {
+			t.Fatalf("manual mcp-config code=%d err=%s", code, errOut)
+		}
+		raw, err := os.ReadFile(filepath.Join(home, ".cursor", "mcp.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("decode manual cursor config: %v", err)
+		}
+		entry := mcpServerEntry(t, cfg, "mcpServers", "vulnfrog")
+		args, _ := entry["args"].([]any)
+		if len(args) != 1 || args[0] != "mcp" {
+			t.Fatalf("manual cursor args = %v, want [mcp]", entry["args"])
+		}
+	})
+}
+
+func TestWriteDetectedMCPClientRejectsInstructionOnly(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	for _, name := range []string{"t3-code", "openclaw"} {
+		target, err := writeDetectedMCPClient(name, "https://hub.example")
+		if err == nil || target != "" {
+			t.Fatalf("%s: target=%q err=%v, want refusal", name, target, err)
+		}
 	}
 }

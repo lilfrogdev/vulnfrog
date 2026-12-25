@@ -20,6 +20,43 @@ func writeHubYAML(t *testing.T, body string) string {
 	return path
 }
 
+func TestLoadHubConfigLegacyDemoRejected(t *testing.T) {
+	t.Run("wrapped true rejected", func(t *testing.T) {
+		_, err := LoadHubConfig(writeHubYAML(t, "server:\n  demo: true\n  session_secret: \"0123456789abcdef0123456789abcdef\"\n"))
+		if err == nil || !strings.Contains(err.Error(), "demo mode was removed") {
+			t.Fatalf("LoadHubConfig(demo: true) err = %v, want removal error", err)
+		}
+	})
+	t.Run("direct true rejected", func(t *testing.T) {
+		_, err := LoadHubConfig(writeHubYAML(t, "demo: true\n"))
+		if err == nil || !strings.Contains(err.Error(), "demo mode was removed") {
+			t.Fatalf("LoadHubConfig(direct demo: true) err = %v, want removal error", err)
+		}
+	})
+	t.Run("yaml false accepted", func(t *testing.T) {
+		if _, err := LoadHubConfig(writeHubYAML(t, "server:\n  demo: false\n")); err != nil {
+			t.Fatalf("LoadHubConfig(demo: false) err = %v", err)
+		}
+	})
+	for _, raw := range []string{"true", "1", "yes", "invalid"} {
+		t.Run("env "+raw+" rejected", func(t *testing.T) {
+			t.Setenv("VULNFROG_DEMO", raw)
+			_, err := LoadHubConfig("")
+			if err == nil || !strings.Contains(err.Error(), "demo mode was removed") {
+				t.Fatalf("LoadHubConfig(VULNFROG_DEMO=%q) err = %v, want removal error", raw, err)
+			}
+		})
+	}
+	for _, raw := range []string{"false", "0", "no", ""} {
+		t.Run("env "+raw+" accepted", func(t *testing.T) {
+			t.Setenv("VULNFROG_DEMO", raw)
+			if _, err := LoadHubConfig(""); err != nil {
+				t.Fatalf("LoadHubConfig(VULNFROG_DEMO=%q) err = %v", raw, err)
+			}
+		})
+	}
+}
+
 func TestLoadHubConfigOfflineFields(t *testing.T) {
 	cases := map[string]string{
 		"wrapped": `

@@ -122,7 +122,7 @@ func TestSnapshotIngestPreservesPriorAdvisoryEvidenceAcrossColdCache(t *testing.
 			}}}
 			warmTriage := analyzer.NewTriageEngine(analyzer.TriageOptions{
 				OfflineOnly: true,
-				DemoFixtures: map[string]models.TriageAdvisory{
+				StaticAdvisories: map[string]models.TriageAdvisory{
 					"CVE-2024-1111": {ID: "CVE-2024-1111", KEV: true, EPSSScore: 0.85, EPSSPercentile: 0.95},
 				},
 			})
@@ -142,8 +142,8 @@ func TestSnapshotIngestPreservesPriorAdvisoryEvidenceAcrossColdCache(t *testing.
 			close1()
 
 			coldTriage := analyzer.NewTriageEngine(analyzer.TriageOptions{
-				OfflineOnly:  true,
-				DemoFixtures: map[string]models.TriageAdvisory{},
+				OfflineOnly:      true,
+				StaticAdvisories: map[string]models.TriageAdvisory{},
 			})
 			secondOSV := staticOSV{"openssl@3.0.0": []analyzer.Vulnerability{{
 				ID: tc.secondCVE, Summary: "openssl issue", Severity: models.SeverityCritical,
@@ -236,7 +236,7 @@ func TestSnapshotIngestToxicPublicServiceDropsStaleAdvisoryOnCVEChange(t *testin
 			}}}
 			warmTriage := analyzer.NewTriageEngine(analyzer.TriageOptions{
 				OfflineOnly: true,
-				DemoFixtures: map[string]models.TriageAdvisory{
+				StaticAdvisories: map[string]models.TriageAdvisory{
 					"CVE-2024-1111": {ID: "CVE-2024-1111", KEV: true, EPSSScore: 0.85, EPSSPercentile: 0.95},
 				},
 			})
@@ -250,8 +250,8 @@ func TestSnapshotIngestToxicPublicServiceDropsStaleAdvisoryOnCVEChange(t *testin
 			close1()
 
 			coldTriage := analyzer.NewTriageEngine(analyzer.TriageOptions{
-				OfflineOnly:  true,
-				DemoFixtures: map[string]models.TriageAdvisory{},
+				OfflineOnly:      true,
+				StaticAdvisories: map[string]models.TriageAdvisory{},
 			})
 			secondOSV := staticOSV{"openssl@3.0.0": []analyzer.Vulnerability{{
 				ID: tc.secondCVE, Summary: "openssl issue", Severity: models.SeverityCritical,

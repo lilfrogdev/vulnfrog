@@ -68,12 +68,11 @@ surface.
 | `needs_setup` | The workspace has zero users (`CountUsers == 0`), so bootstrap is still required |
 | `http_bootstrap_enabled` | Whether `POST /api/v1/auth/setup` is currently allowed |
 
-Non-demo startup also validates configured admin bootstrap. If
+Startup also validates configured admin bootstrap. If
 `VULNFROG_ADMIN_EMAIL` / `VULNFROG_ADMIN_PASSWORD` (or `server.admin_email` /
 `server.admin_password`) are set and bootstrap fails for a real reason, the
 server exits non-zero instead of starting without an admin. An already
-initialized database makes the same configuration an idempotent no-op. Demo
-seeding is separate and never uses the production admin bootstrap path.
+initialized database makes the same configuration an idempotent no-op.
 
 ## OAuth 2.1 authorization server
 

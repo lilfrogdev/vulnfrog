@@ -707,3 +707,43 @@ func TestCompletionScripts(t *testing.T) {
 		t.Fatalf("missing shell exit = %d, want 2", code)
 	}
 }
+
+func TestSetupDeployEnrollAndMCPFlagValidation(t *testing.T) {
+	h := newOnboardingHarness(t)
+	bad := [][]string{
+		{"setup", "--enroll", "ops@web-1"},
+		{"setup", "--mcp-auto"},
+		{"setup", "--deploy", "root@frog.example.com", "--profile", "vps-web", "--dry-run", "--base-url", "https://frog.example.com", "--mcp-auto", "--no-mcp"},
+		{"setup", "--deploy", "root@frog.example.com", "--dry-run", "--enroll", "bad-target"},
+		{"setup", "--deploy", "root@frog.example.com", "--dry-run", "--tls", "none", "--base-url", "http://frog.example.com", "--enroll", "ops@web-1"},
+		{"setup", "--deploy", "root@frog.example.com", "--dry-run", "--tls", "none", "--base-url", "https://127.0.0.1", "--enroll", "ops@web-1"},
+		{"setup", "--deploy", "root@frog.example.com", "--dry-run", "--tls", "caddy", "--base-url", "https://frog.example.com", "--enroll", "ops@web-1"},
+		{"setup", "--deploy", "root@host", "--ssh-port=0", "--dry-run"},
+	}
+	for _, args := range bad {
+		code, _, errOut := h.run(args...)
+		if code != 2 {
+			t.Fatalf("%v exit = %d, want 2 (stderr=%s)", args, code, errOut)
+		}
+	}
+	_, _, errOut := h.run("setup", "--enroll", "ops@web-1")
+	requireOnboardingContains(t, errOut, "--enroll and --mcp-auto require --deploy")
+	_, _, errOut = h.run("setup", "--mcp-auto", "--no-mcp")
+	requireOnboardingContains(t, errOut, "--mcp-auto and --no-mcp cannot be combined")
+
+	code, out, errOut := h.run("setup", "--deploy", "root@frog.example.com", "--profile", "vps-web", "--base-url", "https://frog.example.com", "--dry-run", "--skip-agent-install", "--enroll", "ops@web-1", "--enroll", "ops@db-1", "--no-mcp")
+	if code != 0 {
+		t.Fatalf("enroll dry-run exit = %d, stderr=%s", code, errOut)
+	}
+	requireOnboardingContains(t, out, "local agent installation: skipped (--skip-agent-install)")
+	requireOnboardingContains(t, out, "enroll remote host ops@web-1")
+	requireOnboardingContains(t, out, "enroll remote host ops@db-1")
+	requireOnboardingNotContains(t, out, "vfe_")
+	requireOnboardingNotContains(t, out, "vfk_")
+
+	dir := filepath.Join(t.TempDir(), "no-mcp-local")
+	code, _, errOut = h.run("setup", "--no-mcp", "--non-interactive", "--mode", "local", "--dir", dir, "--email", "ops@example.com")
+	if code != 0 {
+		t.Fatalf("--no-mcp non-deploy setup exit = %d, stderr=%s", code, errOut)
+	}
+}

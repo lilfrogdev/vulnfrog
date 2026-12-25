@@ -721,7 +721,7 @@ func (s *Server) analyzeSnapshot(
 		analyzer.ApplySuppressions(fimFindings, host.ID, suppressions, now)
 		res.Findings = append(res.Findings, fimFindings...)
 	}
-	if ctx.Err() == nil && (aborted == nil || !aborted()) && !s.demoMode && !s.airgapMode && policy.EnableOSV && osvFailed {
+	if ctx.Err() == nil && (aborted == nil || !aborted()) && !s.airgapMode && policy.EnableOSV && osvFailed {
 		s.recordAdvisoryOutcome(now, "OSV lookup failed")
 	}
 	if aborted != nil && aborted() {

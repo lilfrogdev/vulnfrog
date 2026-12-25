@@ -97,7 +97,6 @@ type HubConfig struct {
 	SessionSecret                 string        `yaml:"session_secret"`
 	AdminEmail                    string        `yaml:"admin_email"`
 	AdminPassword                 string        `yaml:"admin_password"`
-	Demo                          bool          `yaml:"demo"`
 	CookieSecure                  bool          `yaml:"cookie_secure"`
 	EnableOSV                     bool          `yaml:"enable_osv"`
 	AgentDownloadURL              string        `yaml:"agent_download_url"`
@@ -129,7 +128,7 @@ type hubYAML struct {
 	SessionSecret           string            `yaml:"session_secret"`
 	AdminEmail              string            `yaml:"admin_email"`
 	AdminPassword           string            `yaml:"admin_password"`
-	Demo                    *bool             `yaml:"demo"`
+	LegacyDemo              *bool             `yaml:"demo"`
 	CookieSecure            *bool             `yaml:"cookie_secure"`
 	EnableOSV               *bool             `yaml:"enable_osv"`
 	AgentDownloadURL        string            `yaml:"agent_download_url"`
@@ -459,6 +458,9 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	if src.AdminPassword != "" {
 		dst.AdminPassword = src.AdminPassword
 	}
+	if src.LegacyDemo != nil && *src.LegacyDemo {
+		return errors.New("server.demo: demo mode was removed in v0.20.0; remove demo: true and configure an explicit listen_addr and session_secret")
+	}
 	if src.AgentDownloadURL != "" {
 		dst.AgentDownloadURL = src.AgentDownloadURL
 	}
@@ -496,9 +498,6 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	if proofKeyFilePresent {
 		dst.ProofSigningKeyFileConfigured = true
 		dst.ProofSigningKeyFile = proofKeyFile
-	}
-	if src.Demo != nil {
-		dst.Demo = *src.Demo
 	}
 	if src.CookieSecure != nil {
 		dst.CookieSecure = *src.CookieSecure
@@ -818,9 +817,10 @@ func applyHubEnv(cfg *HubConfig) error {
 	if v := os.Getenv("VULNFROG_ADMIN_PASSWORD"); v != "" {
 		cfg.AdminPassword = v
 	}
-	if v := os.Getenv("VULNFROG_DEMO"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Demo = b
+	if v := strings.TrimSpace(os.Getenv("VULNFROG_DEMO")); v != "" {
+		b, ok := parseEnvBool(v)
+		if !ok || b {
+			return errors.New("VULNFROG_DEMO: demo mode was removed in v0.20.0; unset VULNFROG_DEMO and configure an explicit listen address and VULNFROG_SESSION_SECRET")
 		}
 	}
 	if v := os.Getenv("VULNFROG_COOKIE_SECURE"); v != "" {

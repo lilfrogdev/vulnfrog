@@ -7,7 +7,6 @@ server:
   session_secret: ""  # set via openssl rand -hex 32 in production
   admin_email: ""     # set via headless bootstrap: vulnfrog server init --email
   admin_password: ""
-  demo: false
   cookie_secure: true
   enable_osv: true
   offline_bundle_path: ""
