@@ -1489,7 +1489,8 @@ func TestStatusVersionDrift(t *testing.T) {
 
 	code, out, _ := h.run(append([]string{"status"}, base...)...)
 	requireCode(t, code, 0)
-	requireContains(t, out, "Version Drift      1/3 hosts differ from server 0.6.0 (prod-api-2:0.5.2) - run 'vulnfrog-agent upgrade' or 'vulnfrog enroll ssh --upgrade user@host' (repeat --tag/--enable-* flags)")
+	requireContains(t, out, "Version Drift      1/3 hosts differ from server 0.6.0 (prod-api-2:0.5.2) - run 'vulnfrog-agent upgrade'")
+	requireNotContains(t, out, "enroll ssh --upgrade")
 
 	code, out, _ = h.run(append([]string{"status", "--json"}, base...)...)
 	requireCode(t, code, 0)

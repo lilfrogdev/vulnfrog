@@ -1076,7 +1076,7 @@ assert server >= 0, "status missing Server:"
 assert posture < server, f"Posture: at {posture} is not before Server: at {server}"
 assert "run 'vulnfrog doctor' for diagnostics" in text, "status missing doctor diagnostics hint"
 drift_line = next((line for line in text.splitlines() if "Version Drift" in line), "")
-assert "vulnfrog enroll ssh --upgrade user@host" in drift_line and "repeat --tag/--enable-* flags" in drift_line, f"drift line missing enroll ssh upgrade guidance: {drift_line!r}"
+assert "vulnfrog-agent upgrade" in drift_line and "enroll ssh --upgrade" not in drift_line, f"drift line should recommend binary-only upgrade: {drift_line!r}"
 PY
 "$CLI_BIN" status --json >"${WORK_DIR}/status.json" || fail "vulnfrog status --json failed (version drift check)"
 python3 - "${WORK_DIR}/status.json" <<'PY' || fail "status --json version drift payload invalid"

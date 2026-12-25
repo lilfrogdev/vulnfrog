@@ -1193,7 +1193,7 @@ func TestSecurityBriefSignalVsNoiseRankingAndSanitization(t *testing.T) {
 	sshBrief := BuildSecurityBrief(SecurityBriefInput{Hostname: "user@host", Target: "user@host", Mode: "ssh", Facts: cleanFacts})
 	var sshOut bytes.Buffer
 	RenderSecurityBrief(&sshOut, sshBrief, false)
-	wantNext := "Next: continuous monitoring on user@host -> vulnfrog enroll ssh user@host (new host; repeat --tag/--enable-* if already enrolled, or deploy a hub: vulnfrog setup --deploy user@host --install-agent --base-url https://<domain>)"
+	wantNext := "Next: continuous monitoring on user@host -> vulnfrog enroll ssh user@host (for unenrolled hosts, or deploy a hub: vulnfrog setup --deploy user@host --install-agent --base-url https://<domain>)"
 	if !strings.Contains(sshOut.String(), wantNext) {
 		t.Fatalf("ssh render missing next step:\n%s", sshOut.String())
 	}
@@ -2551,7 +2551,7 @@ func TestScanGreptileRegressions(t *testing.T) {
 			SSHPort:     2222,
 			SSHIdentity: "/tmp/my key.pem",
 		})
-		want := "continuous monitoring on ops@prod-1 -> vulnfrog enroll ssh ops@prod-1 --ssh-port 2222 --ssh-identity '/tmp/my key.pem' (new host; repeat --tag/--enable-* if already enrolled, or deploy a hub: vulnfrog setup --deploy ops@prod-1 --install-agent --base-url https://<domain> --ssh-port 2222 --ssh-identity '/tmp/my key.pem')"
+		want := "continuous monitoring on ops@prod-1 -> vulnfrog enroll ssh ops@prod-1 --ssh-port 2222 --ssh-identity '/tmp/my key.pem' (for unenrolled hosts, or deploy a hub: vulnfrog setup --deploy ops@prod-1 --install-agent --base-url https://<domain> --ssh-port 2222 --ssh-identity '/tmp/my key.pem')"
 		if brief.NextStep != want {
 			t.Fatalf("NextStep = %q, want %q", brief.NextStep, want)
 		}

@@ -198,11 +198,12 @@ vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
 token and existing `tls_min_version` (unless overridden with
 `--agent-tls-min-version` or `VULNFROG_AGENT_TLS_MIN_VERSION`) on re-run, and
 waits for the first authoritative snapshot before printing a host risk brief. It rewrites `/etc/vulnfrog/agent.yaml`
-and the systemd sensor overrides on every run, including `--upgrade`, so
-operators must repeat the host's desired `--tag`, `--enable-logs`, and
-`--enable-ebpf` flags when running `--upgrade`; to replace only the agent binary
-without rewriting `agent.yaml`, run `sudo vulnfrog-agent upgrade` on the host
-instead. Useful flags: `--dry-run`, `--upgrade`, `--enable-ebpf`, `--ssh-port`,
+and the systemd sensor overrides on every run, including `--upgrade`, so it
+replaces any custom `agent.yaml` settings (such as `fim_paths` or
+`canary_paths`) and requires repeating desired `--tag`, `--enable-logs`, and
+`--enable-ebpf` flags. For binary-only upgrades that preserve existing host
+configuration, run `sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart`
+on the host instead. Useful flags: `--dry-run`, `--upgrade`, `--enable-ebpf`, `--ssh-port`,
 `--ssh-identity`, `--no-wait`, and `--json`. It refuses loopback or plaintext
 non-loopback server URLs.
 
@@ -276,18 +277,18 @@ evidence is retained).
 vulnfrog upgrade --dry-run --json
 vulnfrog upgrade --verify-signature --restart
 
-# Push-upgrade enrolled hosts over SSH (v0.20.0+). enroll ssh rewrites
-# /etc/vulnfrog/agent.yaml and sensor overrides on every run, so repeat the
-# host's desired settings; to replace only the binary on the host, run
-# `sudo vulnfrog-agent upgrade` (below) instead.
-vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
-
-# Linux agent self-upgrade: replaces only the binary (no agent.yaml rewrite).
-# latest without --verify-signature prefers <server>/agent/
+# Linux agent self-upgrade (default for configured hosts): replaces only the
+# binary and preserves existing agent.yaml settings (including fim_paths and
+# canary_paths). latest without --verify-signature prefers <server>/agent/
 # (falls back to GitHub Releases on 404); --verify-signature bypasses <server>/agent/
 # and downloads directly from GitHub Releases to verify SHA256SUMS against
 # SHA256SUMS.sigstore.json (requires cosign on PATH; cannot combine with --sha256)
 sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --verify-signature --restart
+
+# Push-reconfigure + binary refresh over SSH (v0.20.0+; rewrites agent.yaml and
+# does not preserve custom fim_paths/canary_paths, so use only on hosts managed
+# solely with enroll ssh flags)
+vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
 
 # Idempotent agent re-run or uninstall via your server's /install.sh
 curl -fsSL https://vulnfrog.example.com/install.sh | sudo sh -s -- --upgrade

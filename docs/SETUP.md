@@ -604,7 +604,7 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `--client-tls-min-versi
 | `vulnfrog enroll create [--label <name>] [--ttl 15m]` | Issue a one-time enrollment token (default 15m) and print both env-token and `--pair` install commands |
 | `vulnfrog enroll list` | List outstanding enrollment tokens |
 | `vulnfrog enroll pending [--status pending\|all] [--json]` | List zero-secret pairing requests waiting for operator approval |
-| `vulnfrog enroll ssh <user@host> [user@host2 ...] [--ssh-port N] [--ssh-identity FILE] [--tag k=v]... [--enable-logs] [--enable-ebpf] [--agent-tls-min-version 1.2\|1.3] [--upgrade] [--no-wait] [--dry-run]` | (v0.20.0+) Install, configure, and enroll Linux hosts over SSH, then wait for the first authoritative snapshot and print a host risk brief (refuses loopback or plaintext non-loopback server URLs). Rewrites `/etc/vulnfrog/agent.yaml` and systemd sensor overrides on every run, including `--upgrade`, while preserving the existing host token and `tls_min_version` (unless overridden by `--agent-tls-min-version` or `VULNFROG_AGENT_TLS_MIN_VERSION`): repeat `--tag`, `--enable-logs`, and `--enable-ebpf` on upgrades, or run `sudo vulnfrog-agent upgrade` on the host to replace only the binary |
+| `vulnfrog enroll ssh <user@host> [user@host2 ...] [--ssh-port N] [--ssh-identity FILE] [--tag k=v]... [--enable-logs] [--enable-ebpf] [--agent-tls-min-version 1.2\|1.3] [--upgrade] [--no-wait] [--dry-run]` | (v0.20.0+) Install, configure, and enroll Linux hosts over SSH, then wait for the first authoritative snapshot and print a host risk brief (refuses loopback or plaintext non-loopback server URLs). Rewrites `/etc/vulnfrog/agent.yaml` and systemd sensor overrides on every run, including `--upgrade` (preserving host token and `tls_min_version`, but replacing custom `agent.yaml` settings such as `fim_paths` or `canary_paths`). For binary-only upgrades on configured hosts, use `sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart` on the host |
 | `vulnfrog enroll approve <PAIR-CODE> [--workspace <ws>] [--wait]` | Approve a pairing request and register the host (`--wait` requires v0.20.0+ and waits up to 20s for the first snapshot and prints a risk brief) |
 | `vulnfrog enroll reject <PAIR-CODE>` | Reject a pending pairing request |
 | `vulnfrog alert list\|create\|delete\|test\|history` | Manage Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels |
@@ -682,7 +682,7 @@ vulnfrog enroll ssh ops@edge-1 --enable-ebpf --agent-tls-min-version 1.3
 # Preview the per-host plan without running or writing anything
 vulnfrog enroll ssh --dry-run ops@app-1
 
-# Push-upgrade an enrolled host while repeating its tags and collectors
+# Push-reconfigure + binary refresh (only for hosts managed solely via enroll ssh flags; rewrites agent.yaml)
 vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
 
 # Non-blocking JSON output for automation
@@ -693,10 +693,10 @@ vulnfrog enroll ssh --no-wait --json --tag env=staging ops@stage-1
 overrides on every run, including `--upgrade`. It preserves the existing host
 token and existing `tls_min_version` when `--agent-tls-min-version` and
 `VULNFROG_AGENT_TLS_MIN_VERSION` are unset, but does not preserve previous
-`--tag`, `--enable-logs`, or `--enable-ebpf` settings. Operators must repeat
-the host's desired `--tag`, `--enable-logs`, and `--enable-ebpf` flags when
-running `--upgrade`, or run `sudo vulnfrog-agent upgrade` on the host to
-replace only the binary without rewriting `agent.yaml`.
+`--tag`, `--enable-logs`, `--enable-ebpf`, `fim_paths`, `canary_paths`, or
+other custom `agent.yaml` settings. For binary-only upgrades on hosts with an
+existing configuration, run `sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart`
+on the host instead.
 
 `--dry-run` prints the per-host plan without running or writing anything.
 `--upgrade` refreshes the agent binary on the remote host as part of that full
@@ -955,20 +955,19 @@ vulnfrog upgrade --version v0.19.2 --verify-signature
 sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart --verify-signature
 ```
 
-On v0.20.0+, you can also push-upgrade enrolled hosts over SSH (repeat the
-host's desired `--tag`, `--enable-logs`, and `--enable-ebpf` flags, because
-`vulnfrog enroll ssh` rewrites `/etc/vulnfrog/agent.yaml` and systemd sensor
-overrides on every run while preserving the existing host token and existing
-`tls_min_version` unless overridden by `--agent-tls-min-version` or
-`VULNFROG_AGENT_TLS_MIN_VERSION`):
+On v0.20.0+, for hosts managed solely through `enroll ssh` flags (no custom
+`fim_paths`, `canary_paths`, or hand-edited `agent.yaml` settings), you can
+also refresh the binary and regenerate `agent.yaml` over SSH by repeating the
+host's desired `--tag`, `--enable-logs`, and `--enable-ebpf` flags:
 
 ```bash
 vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
 ```
 
-Use `--restart` when upgrading a running service. To replace only the agent
-binary without rewriting `agent.yaml` or sensor overrides, run
-`sudo vulnfrog-agent upgrade` on the host instead. For package installs, use your
+For hosts with any existing custom `agent.yaml` configuration, keep
+`sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart` as
+the default upgrade path so only the binary is replaced. Use `--restart` when
+upgrading a running service. For package installs, use your
 package manager for upgrades and removal. For script installs, run `sh install.sh --uninstall`
 with the public CLI installer or `.\install.ps1 -Uninstall` on Windows. For the Linux
 agent, use the installer from **your server** instead:

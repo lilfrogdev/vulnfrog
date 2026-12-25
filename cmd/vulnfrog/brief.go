@@ -166,7 +166,7 @@ func BuildSecurityBrief(in SecurityBriefInput) SecurityBrief {
 		if id := strings.TrimSpace(in.SSHIdentity); id != "" {
 			sshFlags += " --ssh-identity " + posixQuote(id)
 		}
-		nextStep = fmt.Sprintf("continuous monitoring on %s -> vulnfrog enroll ssh %s%s (new host; repeat --tag/--enable-* if already enrolled, or deploy a hub: vulnfrog setup --deploy %s --install-agent --base-url https://<domain>%s)",
+		nextStep = fmt.Sprintf("continuous monitoring on %s -> vulnfrog enroll ssh %s%s (for unenrolled hosts, or deploy a hub: vulnfrog setup --deploy %s --install-agent --base-url https://<domain>%s)",
 			target, target, sshFlags, target, sshFlags)
 	}
 	return SecurityBrief{Hostname: hostname, Target: target, Mode: mode, Offline: in.Offline, Advisories: in.Advisories, CollectedAt: in.CollectedAt, PostureScore: min(max(posture, 0), 100), RiskLevel: risk, Counts: counts, Checks: checks, TopRisks: append([]BriefRisk{}, all[:limit]...), TotalRisks: len(all), NextStep: nextStep, Notes: in.Notes}

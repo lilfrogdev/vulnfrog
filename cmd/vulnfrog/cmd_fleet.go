@@ -531,7 +531,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 		fmt.Fprintln(a.stdout, line)
 	}
 	if len(drifted) > 0 {
-		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from server %s (%s) - run 'vulnfrog-agent upgrade' or 'vulnfrog enroll ssh --upgrade user@host' (repeat --tag/--enable-* flags)\n",
+		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from server %s (%s) - run 'vulnfrog-agent upgrade'\n",
 			len(drifted), len(overview.Hosts), sanitizePlainTerminal(normalizeVersion(health.Version)), sanitizePlainTerminal(formatVersionDriftHosts(drifted, 3)))
 	}
 	fmt.Fprintln(a.stdout)
