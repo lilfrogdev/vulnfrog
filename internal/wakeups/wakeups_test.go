@@ -5419,6 +5419,116 @@ func TestLeasedDeliveryContentionRequeuesWithoutConsumingAttempts(t *testing.T) 
 	}
 }
 
+func TestConcurrentFastCaseWakeupsSerializeWithoutRequeue(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var closeOnce sync.Once
+	closeRelease := func() { closeOnce.Do(func() { close(release) }) }
+	var active, maxActive, hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer active.Add(-1)
+		if hits.Add(1) == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	defer closeRelease()
+
+	c1 := models.Case{
+		WorkspaceID: "ws_1", ID: "case_fast_1", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityCritical, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	c2 := c1
+	c2.ID = "case_fast_2"
+	f1 := testFinding(models.CategoryRuntime, models.SeverityCritical)
+	f1.ID, f1.Fingerprint = "fnd_fast_1", "fp-fast-1"
+	f2 := testFinding(models.CategoryRuntime, models.SeverityCritical)
+	f2.ID, f2.Fingerprint = "fnd_fast_2", "fp-fast-2"
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.MinSeverity = models.SeverityHigh
+	w.RepeatMode = models.WakeupRepeatOnce
+	w.Events = []string{models.WakeupEventRuntimeDetection}
+	st := &fakeStore{
+		hosts:     map[string]models.Host{"host_1": testHost()},
+		wakeups:   []models.AgentWakeup{w},
+		casesByID: map[string]*models.Case{"ws_1\x00" + c1.ID: &c1, "ws_1\x00" + c2.ID: &c2},
+		caseFindings: map[string][]models.CaseFinding{
+			"ws_1\x00" + c1.ID: {{WorkspaceID: "ws_1", CaseID: c1.ID, FindingID: f1.ID, Active: true}},
+			"ws_1\x00" + c2.ID: {{WorkspaceID: "ws_1", CaseID: c2.ID, FindingID: f2.ID, Active: true}},
+		},
+		findings: map[string]*models.Finding{"ws_1\x00" + f1.ID: &f1, "ws_1\x00" + f2.ID: &f2},
+	}
+	d := newTestDispatcher(st, nil, srv.Client())
+	d.inFlightWait = 500 * time.Millisecond
+	var requeues atomic.Int32
+	d.SetOnRequeue(func(time.Duration) { requeues.Add(1) })
+	p1 := CaseWakeupOutboxPayload{
+		WakeupID: w.ID, EventID: "evt_fast_1", CaseID: c1.ID, CaseVersion: c1.Version,
+		FindingID: f1.ID, Fingerprint: caseEventFingerprint(c1.ID, models.WakeupEventRuntimeDetection),
+		Severity: string(models.SeverityCritical), Trigger: models.WakeupEventRuntimeDetection,
+		HostID: "host_1", BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+	}
+	p2 := p1
+	p2.EventID, p2.CaseID, p2.FindingID = "evt_fast_2", c2.ID, f2.ID
+	p2.Fingerprint = caseEventFingerprint(c2.ID, models.WakeupEventRuntimeDetection)
+	first := queuedCaseItem(t, w, p1)
+	first.ID, first.Status, first.Attempts, first.MaxAttempts = "dlv_fast_1", models.DeliveryStatusLeased, 1, 1
+	second := queuedCaseItem(t, w, p2)
+	second.ID, second.Status, second.Attempts, second.MaxAttempts = "dlv_fast_2", models.DeliveryStatusLeased, 1, 1
+	second.DedupeKey = "case_wakeup:" + c2.ID + ":0:" + w.ID
+	st.outbox = []models.DeliveryOutboxItem{first, second}
+
+	err1 := make(chan error, 1)
+	go func() {
+		handled, err := d.DeliverOutboxItemWithOutcome(ctx, first)
+		if err == nil && handled {
+			err = errors.New("first delivery unexpectedly handled without sending")
+		}
+		err1 <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first delivery did not reach receiver")
+	}
+	err2 := make(chan error, 1)
+	go func() {
+		handled, err := d.DeliverOutboxItemWithOutcome(ctx, second)
+		if err == nil && handled {
+			err = errors.New("second delivery unexpectedly requeued instead of delivering after fast release")
+		}
+		err2 <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	closeRelease()
+	if err := <-err1; err != nil {
+		t.Fatalf("first delivery: %v", err)
+	}
+	if err := <-err2; err != nil {
+		t.Fatalf("second delivery: %v", err)
+	}
+	if got := maxActive.Load(); got != 1 {
+		t.Fatalf("max concurrent sends = %d, want 1", got)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("receiver hits = %d, want 2", got)
+	}
+	if got := requeues.Load(); got != 0 {
+		t.Fatalf("requeue notifications = %d, want 0", got)
+	}
+}
+
 func TestLegacyPendingDedupeKeyPreventsDuplicateEnqueue(t *testing.T) {
 	ctx := context.Background()
 	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)

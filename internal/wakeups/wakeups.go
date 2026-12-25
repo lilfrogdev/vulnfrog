@@ -72,20 +72,76 @@ type Dispatcher struct {
 	canonicalEndpoint string
 	wakeupLocks       keylock.Locker
 	inFlightMu        sync.Mutex
-	inFlight          map[string]struct{}
+	inFlight          map[string]chan struct{}
+	inFlightWait      time.Duration
+	onRequeue         func(time.Duration)
 }
+
+const defaultWakeupInFlightWait = 150 * time.Millisecond
 
 func (d *Dispatcher) lockWakeup(workspaceID, wakeupID string) func() {
 	return d.wakeupLocks.Lock(workspaceID + "\x00" + wakeupID)
 }
-func (d *Dispatcher) tryAcquireWakeup(workspaceID, wakeupID string) (func(), bool) {
-	d.inFlightMu.Lock()
-	defer d.inFlightMu.Unlock()
-	if _, busy := d.inFlight[workspaceID+"\x00"+wakeupID]; busy {
-		return nil, false
+func (d *Dispatcher) SetOnRequeue(fn func(time.Duration)) {
+	if d == nil {
+		return
 	}
-	d.inFlight[workspaceID+"\x00"+wakeupID] = struct{}{}
-	return func() { d.inFlightMu.Lock(); delete(d.inFlight, workspaceID+"\x00"+wakeupID); d.inFlightMu.Unlock() }, true
+	d.inFlightMu.Lock()
+	d.onRequeue = fn
+	d.inFlightMu.Unlock()
+}
+func (d *Dispatcher) notifyRequeue(delay time.Duration) {
+	d.inFlightMu.Lock()
+	fn := d.onRequeue
+	d.inFlightMu.Unlock()
+	if fn != nil {
+		fn(delay)
+	}
+}
+func (d *Dispatcher) acquireWakeup(ctx context.Context, workspaceID, wakeupID string) (func(), bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	key := workspaceID + "\x00" + wakeupID
+	maxWait := d.inFlightWait
+	if maxWait <= 0 {
+		maxWait = defaultWakeupInFlightWait
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		d.inFlightMu.Lock()
+		if d.inFlight == nil {
+			d.inFlight = map[string]chan struct{}{}
+		}
+		waitCh, busy := d.inFlight[key]
+		if !busy {
+			done := make(chan struct{})
+			d.inFlight[key] = done
+			d.inFlightMu.Unlock()
+			return func() {
+				d.inFlightMu.Lock()
+				delete(d.inFlight, key)
+				close(done)
+				d.inFlightMu.Unlock()
+			}, true, nil
+		}
+		d.inFlightMu.Unlock()
+		if timer == nil {
+			timer = time.NewTimer(maxWait)
+		}
+		select {
+		case <-waitCh:
+		case <-timer.C:
+			return nil, false, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
 }
 func NewDispatcher(st store.Store, minter TokenMinter, httpClient *http.Client) *Dispatcher {
 	return NewDispatcherWithTLS(st, minter, httpClient, tls.VersionTLS12)
@@ -103,7 +159,7 @@ func NewDispatcherWithTLS(st store.Store, minter TokenMinter, httpClient *http.C
 		minter:     minter,
 		httpClient: httpClient,
 		now:        time.Now,
-		inFlight:   map[string]struct{}{},
+		inFlight:   map[string]chan struct{}{},
 	}
 }
 
@@ -1597,10 +1653,17 @@ func (d *Dispatcher) DeliverOutboxItemWithOutcome(ctx context.Context, item mode
 	}
 	lockPreSend := false
 	if cp.WakeupID != "" && item.ID != "" && item.Status == models.DeliveryStatusLeased && item.Attempts > 0 {
-		if release, ok := d.tryAcquireWakeup(item.WorkspaceID, cp.WakeupID); ok {
+		release, ok, aerr := d.acquireWakeup(ctx, item.WorkspaceID, cp.WakeupID)
+		if aerr != nil {
+			return false, aerr
+		}
+		if ok {
 			defer release()
 			lockPreSend = true
-		} else if err := d.st.RequeueDeliveryFenced(ctx, item.ID, item.Attempts, d.now().UTC().Add(500*time.Millisecond), d.now().UTC()); err == nil || errors.Is(err, store.ErrNotFound) {
+		} else if err := d.st.RequeueDeliveryFenced(ctx, item.ID, item.Attempts, d.now().UTC().Add(500*time.Millisecond), d.now().UTC()); err == nil {
+			d.notifyRequeue(500 * time.Millisecond)
+			return true, nil
+		} else if errors.Is(err, store.ErrNotFound) {
 			return true, nil
 		} else {
 			return false, err

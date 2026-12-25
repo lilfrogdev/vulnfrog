@@ -135,6 +135,10 @@ type Server struct {
 	bgCtx                context.Context
 	bgCancel             context.CancelFunc
 	bgWG                 sync.WaitGroup
+	outboxWakeMu         sync.Mutex
+	outboxWakeTimer      *time.Timer
+	outboxWakeAt         time.Time
+	outboxNextWakeAt     time.Time
 	routeConfigLocks     keylock.Locker
 	rateLimiter          *rateLimiter
 	oidc                 *auth.OIDCClient
@@ -392,6 +396,7 @@ func NewServer(opts Options) *Server {
 		}
 	}
 	if s.wakeups != nil {
+		s.wakeups.SetOnRequeue(s.scheduleDeliveryOutboxWake)
 		if configured := s.configuredBaseURL(); configured != "" {
 			if _, err := auth.CanonicalMCPEndpoint(configured); err != nil {
 				log.Printf("api: canonical base_url invalid for token wakeups: %v", err)
@@ -612,6 +617,7 @@ func (s *Server) WaitBackgroundTimeout(d time.Duration) bool {
 		return true
 	case <-timer.C:
 		s.bgCancel()
+		s.stopOutboxWakeTimer()
 		return false
 	}
 }
@@ -723,11 +729,76 @@ func (s *Server) wakeDeliveryOutboxWorkers() {
 	default:
 	}
 }
+func (s *Server) scheduleDeliveryOutboxWake(delay time.Duration) {
+	if delay <= 0 {
+		if s.bgCtx.Err() == nil {
+			s.wakeDeliveryOutboxWorkers()
+		}
+		return
+	}
+	s.outboxWakeMu.Lock()
+	defer s.outboxWakeMu.Unlock()
+	if s.bgCtx.Err() != nil {
+		return
+	}
+	target := time.Now().Add(delay)
+	if s.outboxWakeTimer == nil {
+		s.armOutboxWakeLocked(target, delay)
+		return
+	}
+	if target.Before(s.outboxWakeAt) {
+		if s.outboxWakeAt.After(s.outboxNextWakeAt) {
+			s.outboxNextWakeAt = s.outboxWakeAt
+		}
+		s.outboxWakeTimer.Stop()
+		s.armOutboxWakeLocked(target, delay)
+		return
+	}
+	if target.After(s.outboxNextWakeAt) {
+		s.outboxNextWakeAt = target
+	}
+}
+func (s *Server) stopOutboxWakeTimer() {
+	s.outboxWakeMu.Lock()
+	if s.outboxWakeTimer != nil {
+		s.outboxWakeTimer.Stop()
+		s.outboxWakeTimer = nil
+	}
+	s.outboxWakeAt = time.Time{}
+	s.outboxNextWakeAt = time.Time{}
+	s.outboxWakeMu.Unlock()
+}
+func (s *Server) armOutboxWakeLocked(target time.Time, delay time.Duration) {
+	s.outboxWakeAt = target
+	var t *time.Timer
+	t = time.AfterFunc(delay, func() {
+		s.outboxWakeMu.Lock()
+		if s.outboxWakeTimer != t {
+			s.outboxWakeMu.Unlock()
+			return
+		}
+		next := s.outboxNextWakeAt
+		s.outboxWakeTimer = nil
+		s.outboxWakeAt = time.Time{}
+		s.outboxNextWakeAt = time.Time{}
+		if !next.IsZero() && s.bgCtx.Err() == nil {
+			if rem := time.Until(next); rem > 0 {
+				s.armOutboxWakeLocked(next, rem)
+			}
+		}
+		s.outboxWakeMu.Unlock()
+		if s.bgCtx.Err() == nil {
+			s.wakeDeliveryOutboxWorkers()
+		}
+	})
+	s.outboxWakeTimer = t
+}
 func (s *Server) WakeDeliveryOutboxWorkers() { s.wakeDeliveryOutboxWorkers() }
 func (s *Server) RunDeliveryOutboxLoop(ctx context.Context) {
 	if s.disableOutboxWorkers || s.store == nil {
 		return
 	}
+	defer s.stopOutboxWakeTimer()
 	ticker := time.NewTicker(s.outboxPollInterval)
 	defer ticker.Stop()
 	for {
