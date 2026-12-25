@@ -1,4 +1,14 @@
-import { Fingerprint, Radar, Server, ShieldCheck, SlidersHorizontal, type LucideIcon } from "lucide-react";
+import {
+  CheckCircle2,
+  FileSearch,
+  Fingerprint,
+  Package,
+  Radar,
+  Server,
+  ShieldCheck,
+  SlidersHorizontal,
+  type LucideIcon,
+} from "lucide-react";
 import { docFilenameToSlug } from "./docs-links.ts";
 import { REPO_URL } from "./site.ts";
 
@@ -24,6 +34,24 @@ function guide(file: string, title: string, description: string, icon: LucideIco
     file,
     description,
     sections: page.sections,
+  }));
+  return { id, title, description, icon, docs };
+}
+
+function filesGuide(
+  id: string,
+  title: string,
+  description: string,
+  icon: LucideIcon,
+  files: { file: string; title: string; sections: string[] }[],
+) {
+  const docs: DocMeta[] = files.map(({ file, title: pageTitle, sections }) => ({
+    slug: docFilenameToSlug(file),
+    title: pageTitle,
+    group: title,
+    file,
+    description,
+    sections,
   }));
   return { id, title, description, icon, docs };
 }
@@ -131,6 +159,43 @@ export const guideGroups = [
       ],
     },
   ]),
+  filesGuide(
+    "remediation",
+    "Remediation",
+    "Track remediation cases, fresh verification, and signed proofs.",
+    CheckCircle2,
+    [
+      {
+        file: "remediation/cases-and-verified-remediation.md",
+        title: "Cases & Verified Remediation",
+        sections: [],
+      },
+    ],
+  ),
+  filesGuide(
+    "distribution",
+    "Distribution",
+    "Deploy on VPS web hosts, Kubernetes Helm, packages, and MCP clients.",
+    Package,
+    [
+      { file: "distribution/vps-web.md", title: "VPS Web Profile", sections: [] },
+      { file: "distribution/mcp-clients.md", title: "MCP Clients", sections: [] },
+      { file: "distribution/helm.md", title: "Helm Chart", sections: [] },
+      { file: "distribution/packaging.md", title: "Packaging & Ansible", sections: [] },
+    ],
+  ),
+  filesGuide(
+    "evidence",
+    "Evidence",
+    "Inspect reachability, external scan gates, CBOMs, and egress proofs.",
+    FileSearch,
+    [
+      { file: "evidence/reachability.md", title: "Reachability", sections: [] },
+      { file: "evidence/external-scan.md", title: "External Scan Gate", sections: [] },
+      { file: "evidence/cbom.md", title: "CBOM & PQC", sections: [] },
+      { file: "evidence/egress-and-benchmarks.md", title: "Egress & Benchmarks", sections: [] },
+    ],
+  ),
 ];
 
 // Historical release addenda stay on GitHub rather than cluttering current web docs.
@@ -158,6 +223,10 @@ export function getDocMeta(slug: string) {
   const doc = DOCS_META.find((doc) => doc.slug === slug);
   if (!doc) throw new Error(`Missing docs metadata for ${slug}`);
   return doc;
+}
+
+export function getDocGroupHref(groupId: string) {
+  return DOCS_META.some((doc) => doc.slug === groupId) ? `/docs/${groupId}` : `/docs#${groupId}`;
 }
 
 export function getDocEditUrl(file: string) {
