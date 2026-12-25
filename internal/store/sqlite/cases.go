@@ -163,6 +163,12 @@ func listCasesQuery(workspaceID string, filter store.CaseFilter, cursorUpdatedMs
 	if limit > 1000 {
 		limit = 1000
 	}
+	if filter.OrderByID {
+		if filter.Cursor != "" {
+			where, filterArgs = where+` AND c.id > ?`, append(filterArgs, filter.Cursor)
+		}
+		return `SELECT ` + caseSelectColumns + caseSelectFrom + ` WHERE c.workspace_id = ?` + where + ` ORDER BY c.id ASC LIMIT ?`, append(append([]any{workspaceID}, filterArgs...), limit)
+	}
 	if filter.Cursor == "" {
 		query := `SELECT ` + caseSelectColumns + caseSelectFrom + ` WHERE c.workspace_id = ?` + where +
 			` ORDER BY c.updated_ms DESC, c.id ASC LIMIT ?`
@@ -193,7 +199,7 @@ func listCasesQuery(workspaceID string, filter store.CaseFilter, cursorUpdatedMs
 func (s *SQLiteStore) ListCases(ctx context.Context, workspaceID string, filter store.CaseFilter) ([]models.Case, error) {
 	var cursorUpdatedMs int64
 	var cursorID string
-	if filter.Cursor != "" {
+	if filter.Cursor != "" && !filter.OrderByID {
 		err := s.reader().QueryRowContext(ctx,
 			`SELECT updated_ms, id FROM cases WHERE workspace_id = ? AND id = ?`, workspaceID, filter.Cursor).Scan(&cursorUpdatedMs, &cursorID)
 		if errors.Is(err, sql.ErrNoRows) {

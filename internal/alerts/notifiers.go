@@ -18,6 +18,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 )
 
@@ -31,19 +32,20 @@ func (r *Router) notifierFor(ch models.AlertChannel) (notifier, error) {
 	if HasUnresolvedMask(ch.Config) {
 		return nil, errors.New("alert channel config contains an unresolved masked secret")
 	}
+	client := r.clientForTimeout(notification.EffectiveTimeout(ch.RouteOptions))
 	switch ch.Type {
 	case models.AlertChannelDiscord:
-		return newDiscordNotifier(ch.Config, r.httpClient)
+		return newDiscordNotifier(ch.Config, client)
 	case models.AlertChannelSlack:
-		return newSlackNotifier(ch.Config, r.httpClient)
+		return newSlackNotifier(ch.Config, client)
 	case models.AlertChannelTelegram:
-		return newTelegramNotifier(ch.Config, r.httpClient)
+		return newTelegramNotifier(ch.Config, client)
 	case models.AlertChannelEmail:
 		return newEmailNotifier(ch.Config, r.smtpSend, r.tlsMinVersion)
 	case models.AlertChannelPagerDuty:
-		return newPagerDutyNotifier(ch.Config, r.httpClient)
+		return newPagerDutyNotifier(ch.Config, client)
 	case models.AlertChannelWebhook:
-		return newWebhookNotifier(ch.Config, r.httpClient)
+		return newWebhookNotifier(ch.Config, client, notification.EffectivePayloadMode(ch.RouteOptions))
 	default:
 		return nil, fmt.Errorf("unsupported alert channel type %q", ch.Type)
 	}
@@ -477,13 +479,11 @@ func sanitizeHeader(v string) string {
 }
 
 type webhookNotifier struct {
-	client     *http.Client
-	url        string
-	secret     string
-	authHeader string
+	client                               *http.Client
+	url, secret, authHeader, payloadMode string
 }
 
-func newWebhookNotifier(cfg map[string]string, client *http.Client) (notifier, error) {
+func newWebhookNotifier(cfg map[string]string, client *http.Client, payloadMode string) (notifier, error) {
 	u := strings.TrimSpace(cfg["url"])
 	if u == "" {
 		return nil, errors.New("webhook: url is required")
@@ -496,15 +496,37 @@ func newWebhookNotifier(cfg map[string]string, client *http.Client) (notifier, e
 		return nil, fmt.Errorf("webhook: %w", err)
 	}
 	return &webhookNotifier{
-		client:     client,
-		url:        u,
-		secret:     signingSecret,
-		authHeader: strings.TrimSpace(cfg["auth_header"]),
+		client: client, url: u, secret: signingSecret,
+		authHeader: strings.TrimSpace(cfg["auth_header"]), payloadMode: payloadMode,
 	}, nil
 }
 
+type compactWebhookPayload struct {
+	WorkspaceID string                 `json:"workspace_id"`
+	HostID      string                 `json:"host_id,omitempty"`
+	Hostname    string                 `json:"hostname"`
+	Fingerprint string                 `json:"fingerprint"`
+	Title       string                 `json:"title"`
+	URL         string                 `json:"url,omitempty"`
+	Severity    models.Severity        `json:"severity"`
+	Category    models.FindingCategory `json:"category,omitempty"`
+	RuleID      string                 `json:"rule_id,omitempty"`
+	SentAt      time.Time              `json:"sent_at"`
+	EventAction string                 `json:"event_action,omitempty"`
+	DedupKey    string                 `json:"dedup_key,omitempty"`
+	CaseID      string                 `json:"case_id,omitempty"`
+}
+
 func (n *webhookNotifier) Notify(ctx context.Context, p AlertPayload) error {
-	body, err := json.Marshal(p)
+	var payload any = p
+	if n.payloadMode == notification.PayloadModeCompact {
+		payload = compactWebhookPayload{
+			WorkspaceID: p.WorkspaceID, HostID: p.HostID, Hostname: p.Hostname, Fingerprint: p.Fingerprint,
+			Title: p.Title, URL: p.URL, Severity: p.Severity, Category: p.Category,
+			RuleID: p.RuleID, SentAt: p.SentAt, EventAction: p.EventAction, DedupKey: p.DedupKey, CaseID: p.CaseID,
+		}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("webhook: encode payload: %w", err)
 	}

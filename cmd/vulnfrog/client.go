@@ -144,13 +144,25 @@ type AuthMeResponse struct {
 	} `json:"principal"`
 }
 
+type optionalInt struct {
+	Set   bool
+	Value *int
+}
+
+func (o optionalInt) MarshalJSON() ([]byte, error) { return json.Marshal(o.Value) }
+
 type AlertChannelUpsertRequest struct {
-	ID          string            `json:"id,omitempty"`
-	Name        string            `json:"name"`
-	Type        string            `json:"type"`
-	Enabled     bool              `json:"enabled"`
-	MinSeverity string            `json:"min_severity"`
-	Config      map[string]string `json:"config,omitempty"`
+	ID              string                    `json:"id,omitempty"`
+	Name            string                    `json:"name,omitempty"`
+	Type            string                    `json:"type,omitempty"`
+	Enabled         *bool                     `json:"enabled,omitempty"`
+	MinSeverity     *string                   `json:"min_severity,omitempty"`
+	HostTags        *map[string]string        `json:"host_tags,omitempty"`
+	Categories      *[]models.FindingCategory `json:"categories,omitempty"`
+	CooldownMinutes optionalInt               `json:"cooldown_minutes,omitzero"`
+	TimeoutSeconds  *int                      `json:"timeout_seconds,omitempty"`
+	PayloadMode     *string                   `json:"payload_mode,omitempty"`
+	Config          map[string]string         `json:"config,omitempty"`
 }
 
 type TestResultResponse struct {
@@ -159,46 +171,65 @@ type TestResultResponse struct {
 }
 
 type WakeupUpsertRequest struct {
-	ID              string            `json:"id,omitempty"`
-	Name            string            `json:"name"`
-	TargetType      string            `json:"target_type"`
-	Enabled         *bool             `json:"enabled,omitempty"`
-	MinSeverity     string            `json:"min_severity"`
-	Events          []string          `json:"events,omitempty"`
-	CooldownMinutes *int              `json:"cooldown_minutes,omitempty"`
-	MaxPerHour      *int              `json:"max_per_hour,omitempty"`
-	IncludeMCPToken bool              `json:"include_mcp_token"`
-	RepeatMode      string            `json:"repeat_mode,omitempty"`
-	Config          map[string]string `json:"config,omitempty"`
+	ID              string                    `json:"id,omitempty"`
+	Name            string                    `json:"name"`
+	TargetType      string                    `json:"target_type"`
+	Enabled         *bool                     `json:"enabled,omitempty"`
+	MinSeverity     string                    `json:"min_severity"`
+	HostTags        *map[string]string        `json:"host_tags,omitempty"`
+	Categories      *[]models.FindingCategory `json:"categories,omitempty"`
+	TimeoutSeconds  *int                      `json:"timeout_seconds,omitempty"`
+	PayloadMode     *string                   `json:"payload_mode,omitempty"`
+	Events          []string                  `json:"events,omitempty"`
+	CooldownMinutes *int                      `json:"cooldown_minutes,omitempty"`
+	MaxPerHour      *int                      `json:"max_per_hour,omitempty"`
+	IncludeMCPToken bool                      `json:"include_mcp_token"`
+	RepeatMode      string                    `json:"repeat_mode,omitempty"`
+	Config          map[string]string         `json:"config,omitempty"`
 }
 
 type WakeupUpdateRequest struct {
-	Name            *string           `json:"name,omitempty"`
-	TargetType      *string           `json:"target_type,omitempty"`
-	Enabled         *bool             `json:"enabled,omitempty"`
-	MinSeverity     *string           `json:"min_severity,omitempty"`
-	Events          *[]string         `json:"events,omitempty"`
-	CooldownMinutes *int              `json:"cooldown_minutes,omitempty"`
-	MaxPerHour      *int              `json:"max_per_hour,omitempty"`
-	IncludeMCPToken *bool             `json:"include_mcp_token,omitempty"`
-	RepeatMode      *string           `json:"repeat_mode,omitempty"`
-	Config          map[string]string `json:"config,omitempty"`
+	Name            *string                   `json:"name,omitempty"`
+	TargetType      *string                   `json:"target_type,omitempty"`
+	Enabled         *bool                     `json:"enabled,omitempty"`
+	MinSeverity     *string                   `json:"min_severity,omitempty"`
+	HostTags        *map[string]string        `json:"host_tags,omitempty"`
+	Categories      *[]models.FindingCategory `json:"categories,omitempty"`
+	TimeoutSeconds  *int                      `json:"timeout_seconds,omitempty"`
+	PayloadMode     *string                   `json:"payload_mode,omitempty"`
+	Events          *[]string                 `json:"events,omitempty"`
+	CooldownMinutes *int                      `json:"cooldown_minutes,omitempty"`
+	MaxPerHour      *int                      `json:"max_per_hour,omitempty"`
+	IncludeMCPToken *bool                     `json:"include_mcp_token,omitempty"`
+	RepeatMode      *string                   `json:"repeat_mode,omitempty"`
+	Config          map[string]string         `json:"config,omitempty"`
+}
+
+type StormPolicyPatch struct {
+	WindowSeconds *int `json:"window_seconds,omitempty"`
+	Threshold     *int `json:"threshold,omitempty"`
+	PauseSeconds  *int `json:"pause_seconds,omitempty"`
 }
 
 type PolicyUpdateRequest struct {
-	MinAlertSeverity     *string   `json:"min_alert_severity,omitempty"`
-	DefaultAlertSeverity *string   `json:"default_alert_severity,omitempty"`
-	AlertCooldownMinutes *int      `json:"alert_cooldown_minutes,omitempty"`
-	CertWarnDays         *int      `json:"cert_warn_days,omitempty"`
-	CertHighDays         *int      `json:"cert_high_days,omitempty"`
-	HeartbeatOfflineMins *int      `json:"heartbeat_offline_mins,omitempty"`
-	EnableOSV            *bool     `json:"enable_osv,omitempty"`
-	FedRAMPMode          *bool     `json:"fedramp_mode,omitempty"`
-	ComplianceBaseline   *string   `json:"compliance_baseline,omitempty"`
-	FapolicydPolicy      *string   `json:"fapolicyd_policy,omitempty"`
-	RuntimeAllowlist     *[]string `json:"runtime_allowlist,omitempty"`
-	DefaultTriagePrompt  *string   `json:"default_triage_prompt,omitempty"`
-	CanaryPaths          *[]string `json:"canary_paths,omitempty"`
+	MinAlertSeverity             *string           `json:"min_alert_severity,omitempty"`
+	DefaultAlertSeverity         *string           `json:"default_alert_severity,omitempty"`
+	AlertCooldownMinutes         *int              `json:"alert_cooldown_minutes,omitempty"`
+	CertWarnDays                 *int              `json:"cert_warn_days,omitempty"`
+	CertHighDays                 *int              `json:"cert_high_days,omitempty"`
+	HeartbeatOfflineMins         *int              `json:"heartbeat_offline_mins,omitempty"`
+	EnableOSV                    *bool             `json:"enable_osv,omitempty"`
+	FedRAMPMode                  *bool             `json:"fedramp_mode,omitempty"`
+	ComplianceBaseline           *string           `json:"compliance_baseline,omitempty"`
+	FapolicydPolicy              *string           `json:"fapolicyd_policy,omitempty"`
+	RuntimeAllowlist             *[]string         `json:"runtime_allowlist,omitempty"`
+	DefaultTriagePrompt          *string           `json:"default_triage_prompt,omitempty"`
+	CanaryPaths                  *[]string         `json:"canary_paths,omitempty"`
+	EnforceMinAlertSeverity      *bool             `json:"enforce_min_alert_severity,omitempty"`
+	Storm                        *StormPolicyPatch `json:"storm,omitempty"`
+	NotificationMaxAttempts      *int              `json:"notification_max_attempts,omitempty"`
+	NotificationRetrySeconds     *int              `json:"notification_retry_seconds,omitempty"`
+	VerificationFreshnessMinutes *int              `json:"verification_freshness_minutes,omitempty"`
 }
 
 type WakeupTestResponse struct {
@@ -626,22 +657,19 @@ func saveOAuthTokens(path, access, refresh string, expiresAt time.Time) error {
 	return saveConfigFile(path, latest)
 }
 
-func (c *hubClient) Health(ctx context.Context) (HealthResponse, error) {
-	var out HealthResponse
-	err := c.getJSON(ctx, "/api/v1/health", nil, &out, "")
-	return out, err
+func (c *hubClient) Health(ctx context.Context) (out HealthResponse, err error) {
+	err = c.getJSON(ctx, "/api/v1/health", nil, &out, "")
+	return
 }
 
-func (c *hubClient) AuthMe(ctx context.Context) (AuthMeResponse, error) {
-	var out AuthMeResponse
-	err := c.getJSON(ctx, "/api/v1/auth/me", nil, &out, "")
-	return out, err
+func (c *hubClient) AuthMe(ctx context.Context) (out AuthMeResponse, err error) {
+	err = c.getJSON(ctx, "/api/v1/auth/me", nil, &out, "")
+	return
 }
 
-func (c *hubClient) Overview(ctx context.Context) (models.FleetOverview, error) {
-	var out models.FleetOverview
-	err := c.getJSON(ctx, "/api/v1/overview", nil, &out, "")
-	return out, err
+func (c *hubClient) Overview(ctx context.Context) (out models.FleetOverview, err error) {
+	err = c.getJSON(ctx, "/api/v1/overview", nil, &out, "")
+	return
 }
 
 func (c *hubClient) ListHosts(ctx context.Context, tags ...string) ([]models.Host, error) {
@@ -714,10 +742,9 @@ func addTagParams(params url.Values, tags []string) {
 	}
 }
 
-func (c *hubClient) HostDetail(ctx context.Context, hostID string) (HostDetailResponse, error) {
-	var out HostDetailResponse
-	err := c.getJSON(ctx, "/api/v1/hosts/"+url.PathEscape(hostID), nil, &out, "")
-	return out, err
+func (c *hubClient) HostDetail(ctx context.Context, hostID string) (out HostDetailResponse, err error) {
+	err = c.getJSON(ctx, "/api/v1/hosts/"+url.PathEscape(hostID), nil, &out, "")
+	return
 }
 
 func isValidWorkspaceID(ws string) bool {
@@ -1091,10 +1118,9 @@ func (c *hubClient) HostRiskGraph(ctx context.Context, hostID string) (models.Ho
 	return out, err
 }
 
-func (c *hubClient) RefreshAdvisories(ctx context.Context) (models.AdvisoryRefreshResult, error) {
-	var out models.AdvisoryRefreshResult
-	err := c.postJSON(ctx, "/api/v1/advisories/refresh", struct{}{}, &out)
-	return out, err
+func (c *hubClient) RefreshAdvisories(ctx context.Context) (out models.AdvisoryRefreshResult, err error) {
+	err = c.postJSON(ctx, "/api/v1/advisories/refresh", struct{}{}, &out)
+	return
 }
 
 func (c *hubClient) SuppressFinding(ctx context.Context, fingerprint, reason, hostID string, expiresHours int) error {
@@ -1133,10 +1159,9 @@ func (c *hubClient) ResolveFinding(ctx context.Context, findingID string) (*mode
 	return out.Finding, nil
 }
 
-func (c *hubClient) Triage(ctx context.Context, req models.TriageRequest) (models.TriageResponse, error) {
-	var out models.TriageResponse
-	err := c.postJSON(ctx, "/api/v1/triage", req, &out)
-	return out, err
+func (c *hubClient) Triage(ctx context.Context, req models.TriageRequest) (out models.TriageResponse, err error) {
+	err = c.postJSON(ctx, "/api/v1/triage", req, &out)
+	return
 }
 
 func (c *hubClient) InventoryPackages(ctx context.Context, hostID, q string, limit int) (InventoryPackagesResponse, error) {
@@ -1263,10 +1288,8 @@ func (c *hubClient) GetPolicy(ctx context.Context) (models.Policy, error) {
 	var out struct {
 		Policy models.Policy `json:"policy"`
 	}
-	if err := c.getJSON(ctx, "/api/v1/policy", nil, &out, ""); err != nil {
-		return models.Policy{}, err
-	}
-	return out.Policy, nil
+	err := c.getJSON(ctx, "/api/v1/policy", nil, &out, "")
+	return out.Policy, err
 }
 
 func (c *hubClient) UpdatePolicy(ctx context.Context, req PolicyUpdateRequest) (models.Policy, error) {
@@ -1312,14 +1335,13 @@ func (c *hubClient) RuntimeEvents(ctx context.Context, hostID, kind, severity, r
 	return out, err
 }
 
-func (c *hubClient) CreateEnrollmentToken(ctx context.Context, label string, ttlMinutes int) (CreateEnrollmentTokenResponse, error) {
-	var out CreateEnrollmentTokenResponse
+func (c *hubClient) CreateEnrollmentToken(ctx context.Context, label string, ttlMinutes int) (out CreateEnrollmentTokenResponse, err error) {
 	body := struct {
 		Label      string `json:"label"`
 		TTLMinutes int    `json:"ttl_minutes,omitempty"`
 	}{Label: label, TTLMinutes: ttlMinutes}
-	err := c.postJSON(ctx, "/api/v1/enrollment-tokens", body, &out)
-	return out, err
+	err = c.postJSON(ctx, "/api/v1/enrollment-tokens", body, &out)
+	return
 }
 
 func (c *hubClient) ListEnrollmentTokens(ctx context.Context) ([]models.EnrollmentToken, error) {

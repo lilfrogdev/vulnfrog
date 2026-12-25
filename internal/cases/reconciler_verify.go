@@ -12,6 +12,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -466,6 +467,14 @@ func buildProofClosureFindings(change models.CaseChange, caseFindings []models.C
 
 func (r *Reconciler) reconcileDeployedCases(ctx context.Context, workspaceID, hostID string, host *models.Host, state *models.HostCaseState, activeCases []models.Case, expectedVersions map[string]int64, hadDeployedOrBlocked bool, result *ReconcileHostResult, vc *verificationContext, now time.Time, nowMs int64) error {
 	blockedPlans := make([]blockedCasePlan, 0)
+	freshnessBudget := DefaultFreshnessBudget
+	if hadDeployedOrBlocked {
+		if policy, perr := r.store.GetPolicy(ctx, workspaceID); perr == nil && policy != nil {
+			freshnessBudget = min(notification.EffectiveVerificationFreshness(policy), DefaultFreshnessBudget)
+		} else if perr != nil && !errors.Is(perr, store.ErrNotFound) {
+			return perr
+		}
+	}
 	for _, c := range activeCases {
 		if c.State != models.CaseStateDeployed && c.State != models.CaseStateVerificationBlocked {
 			continue
@@ -491,6 +500,7 @@ func (r *Reconciler) reconcileDeployedCases(ctx context.Context, workspaceID, ho
 			CurrentMemberHash:     c.MemberHash,
 			Observation:           obs,
 			Now:                   now,
+			FreshnessBudget:       freshnessBudget,
 		}, vc)
 		if outcome.Status == models.VerificationStatusPassed && (r.signingKey == nil || change.PredicateVersion == nil) {
 			outcome.Status = models.VerificationStatusUnknown

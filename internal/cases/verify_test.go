@@ -10,6 +10,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 )
 
 func ptrBool(v bool) *bool { return &v }
@@ -2658,6 +2659,52 @@ func TestObservationTLSTrustCompleteOverridesFailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := observe(tc.durable, tc.override); !boolPtrEqual(got, tc.want) {
 				t.Fatalf("TLSTrustComplete = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluateVerificationFreshnessBudgetStricterOnly(t *testing.T) {
+	budgetFor := func(minutes int) time.Duration {
+		m := minutes
+		policy := &models.Policy{PolicyOptions: models.PolicyOptions{VerificationFreshnessMinutes: &m}}
+		return notification.EffectiveVerificationFreshness(policy)
+	}
+	makeInput := func(age time.Duration, budget time.Duration) VerificationInput {
+		in := newValidInput(emptyPortSet(), models.SnapshotFacts{})
+		in.FreshnessBudget = budget
+		started := in.Now.Add(-age - time.Minute)
+		collected := in.Now.Add(-age)
+		for name, c := range in.Observation.Collectors {
+			c.StartedAt = started
+			c.CollectedAt = collected
+			in.Observation.Collectors[name] = c
+		}
+		in.Observation.SnapshotCollectedAt = collected
+		in.Observation.SnapshotIngestedAt = in.Now.Add(-time.Second)
+		return in
+	}
+	if got := budgetFor(5); got != 5*time.Minute {
+		t.Fatalf("budgetFor(5) = %v, want 5m", got)
+	}
+	if got := budgetFor(30); got != DefaultFreshnessBudget {
+		t.Fatalf("budgetFor(30) = %v, want clamped %v", got, DefaultFreshnessBudget)
+	}
+	if got := EvaluateVerification(makeInput(3*time.Minute, budgetFor(5))); got.Status != models.VerificationStatusPassed {
+		t.Fatalf("3 minute snapshot with 5 minute policy = %+v, want passed", got)
+	}
+	for _, tc := range []struct {
+		name   string
+		age    time.Duration
+		budget time.Duration
+	}{
+		{"7 minute snapshot with 5 minute policy", 7 * time.Minute, budgetFor(5)},
+		{"16 minute snapshot with 30 minute policy clamped", 16 * time.Minute, budgetFor(30)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateVerification(makeInput(tc.age, tc.budget))
+			if got.Status != models.VerificationStatusUnknown || got.ReasonCode != "stale_or_skewed_evidence" {
+				t.Fatalf("outcome = %+v, want stale_or_skewed_evidence", got)
 			}
 		})
 	}

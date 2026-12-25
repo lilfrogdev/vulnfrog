@@ -1,13 +1,16 @@
 package cases
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,11 +19,12 @@ import (
 )
 
 const (
-	CaseKeyDomain       = "vulnfrog.case.v1\x00"
-	MemberHashDomain    = "vulnfrog.case-members.v1\x00"
-	EvidenceHashDomain  = "vulnfrog.case-evidence.v1\x00"
-	ruleSSHX11Forward   = "ssh-x11-forwarding"
-	ruleSSHMaxAuthTries = "ssh-max-auth-tries"
+	CaseKeyDomain         = "vulnfrog.case.v1\x00"
+	MemberHashDomain      = "vulnfrog.case-members.v1\x00"
+	EvidenceHashDomain    = "vulnfrog.case-evidence.v1\x00"
+	RouteInputsHashDomain = "vulnfrog.case-route-inputs.v1\x00"
+	ruleSSHX11Forward     = "ssh-x11-forwarding"
+	ruleSSHMaxAuthTries   = "ssh-max-auth-tries"
 )
 
 type GroupedCase struct {
@@ -700,6 +704,34 @@ func groupHostFindingsWithIndex(workspaceID, hostID string, findings []models.Fi
 	}
 	sort.Slice(grouped, func(i, j int) bool { return grouped[i].CaseKeyHex < grouped[j].CaseKeyHex })
 	return grouped, nil
+}
+
+func ComputeRouteInputsHash(findings []models.Finding) string {
+	return computeRouteInputsHash(findings, nil)
+}
+
+func computeRouteInputsHash(findings []models.Finding, hostTags map[string]string) string {
+	open := slices.DeleteFunc(slices.Clone(findings), func(f models.Finding) bool { return f.Status != models.FindingStatusOpen })
+	slices.SortFunc(open, func(a, b models.Finding) int {
+		return cmp.Or(cmp.Compare(a.ID, b.ID), cmp.Compare(a.Category, b.Category), cmp.Compare(a.Status, b.Status), cmp.Compare(a.Severity, b.Severity))
+	})
+	buf := append(make([]byte, 0, len(RouteInputsHashDomain)+len(open)*96), RouteInputsHashDomain...)
+	for _, f := range open {
+		kev := "0"
+		if f.KEV || f.Evidence["kev"] == true {
+			kev = "1"
+		} else if s, ok := f.Evidence["kev"].(string); ok && slices.Contains([]string{"true", "yes", "1"}, strings.ToLower(strings.TrimSpace(s))) {
+			kev = "1"
+		}
+		for _, s := range [...]string{f.ID, string(f.Category), string(f.Status), string(f.Severity), kev} {
+			buf = appendLenPrefixed(buf, s)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(hostTags)) {
+		buf = appendLenPrefixed(appendLenPrefixed(buf, k), hostTags[k])
+	}
+	sum := sha256.Sum256(buf)
+	return hex.EncodeToString(sum[:])
 }
 
 func ComputeFindingTargetHash(targetJSON string) []byte {

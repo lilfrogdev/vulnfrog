@@ -52,6 +52,11 @@ type fakeStore struct {
 	stormPaused    bool
 	stormPauseAt   int
 	stormCalls     int
+	stormWindow    time.Duration
+	stormThreshold int
+	stormPause     time.Duration
+	stormNow       time.Time
+	stormWakeupID  string
 	stormErr       error
 	hostErr        error
 	maintenanceErr error
@@ -350,10 +355,15 @@ func (s *fakeStore) ListActiveMaintenanceWindows(_ context.Context, _ string, _ 
 	return s.maintenance, nil
 }
 
-func (s *fakeStore) RecordWakeupStorm(_ context.Context, _ string, _ string, _ time.Time, _ time.Duration, _ int, _ time.Duration) (bool, bool, models.StormState, error) {
+func (s *fakeStore) RecordWakeupStorm(_ context.Context, _ string, wakeupID string, now time.Time, window time.Duration, threshold int, pause time.Duration) (bool, bool, models.StormState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stormCalls++
+	s.stormWakeupID = wakeupID
+	s.stormNow = now
+	s.stormWindow = window
+	s.stormThreshold = threshold
+	s.stormPause = pause
 	if s.stormErr != nil {
 		return false, false, models.StormState{}, s.stormErr
 	}
@@ -364,6 +374,45 @@ func (s *fakeStore) RecordWakeupStorm(_ context.Context, _ string, _ string, _ t
 		return true, s.stormCalls == s.stormPauseAt, models.StormState{}, nil
 	}
 	return false, false, models.StormState{}, nil
+}
+
+func (s *fakeStore) RequeueDeliveryFenced(_ context.Context, itemID string, expectedAttempts int, nextAttemptAt, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.outbox {
+		existing := &s.outbox[i]
+		if existing.ID != itemID || existing.Status != models.DeliveryStatusLeased {
+			continue
+		}
+		if expectedAttempts > 0 && existing.Attempts != expectedAttempts {
+			continue
+		}
+		existing.Status = models.DeliveryStatusPending
+		existing.LeaseUntil = nil
+		if existing.Attempts > 0 {
+			existing.Attempts--
+		}
+		existing.NextAttemptAt = nextAttemptAt
+		existing.UpdatedAt = now
+		return nil
+	}
+	return store.ErrNotFound
+}
+
+func (s *fakeStore) CancelDeliveryFenced(_ context.Context, itemID string, expectedAttempts int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, existing := range s.outbox {
+		if existing.ID != itemID || existing.Status != models.DeliveryStatusLeased {
+			continue
+		}
+		if expectedAttempts > 0 && existing.Attempts != expectedAttempts {
+			continue
+		}
+		s.outbox = append(s.outbox[:i], s.outbox[i+1:]...)
+		return nil
+	}
+	return store.ErrNotFound
 }
 
 type mintCall struct {
@@ -3372,7 +3421,7 @@ func TestEnqueueCaseFindingsEnqueuesSecretFreeOutboxWithoutDelivery(t *testing.T
 	if item.Kind != models.DeliveryKindCaseWakeup {
 		t.Fatalf("outbox kind = %q, want case_wakeup", item.Kind)
 	}
-	if want := "case_wakeup:" + c.ID + ":" + w.ID + ":" + models.WakeupEventFindingOpened; item.DedupeKey != want {
+	if want := "case_wakeup:" + c.ID + ":0:" + w.ID; item.DedupeKey != want {
 		t.Fatalf("dedupe key = %q, want %q", item.DedupeKey, want)
 	}
 	for _, leak := range []string{"gw-secret-token-12345", "vfo_", "\"token\""} {
@@ -4254,14 +4303,16 @@ func (s *mutatingOpenCaseStore) LoadOpenCaseFindings(ctx context.Context, worksp
 
 func TestTokenlessCaseWakeupRechecksSuppressionAndSeverityBeforeSend(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		mutate func(trigger, sibling *models.Finding)
+		name          string
+		mutate        func(trigger, sibling *models.Finding)
+		wantDelivered bool
 	}{
 		{
 			name: "trigger finding suppressed before send",
 			mutate: func(trigger, _ *models.Finding) {
 				trigger.Status = models.FindingStatusSuppressed
 			},
+			wantDelivered: true,
 		},
 		{
 			name: "higher severity sibling suppressed below threshold",
@@ -4318,6 +4369,14 @@ func TestTokenlessCaseWakeupRechecksSuppressionAndSeverityBeforeSend(t *testing.
 			if got := st.loads.Load(); got != 2 {
 				t.Fatalf("LoadOpenCaseFindings calls = %d, want 2", got)
 			}
+			if tc.wantDelivered {
+				requireCaptured(t, requests)
+				assertNoRequest(t, requests)
+				if len(base.events) != 1 || base.events[0].Status != statusSent || base.events[0].Severity != models.SeverityHigh {
+					t.Fatalf("wakeup events = %+v, want sent high replacement finding", base.events)
+				}
+				return
+			}
 			if len(requests) != 0 {
 				t.Fatalf("captured %d HTTP requests, want 0 after suppression recheck", len(requests))
 			}
@@ -4326,4 +4385,1287 @@ func TestTokenlessCaseWakeupRechecksSuppressionAndSeverityBeforeSend(t *testing.
 			}
 		})
 	}
+}
+
+func TestRouteSelectorsFilterPerWakeupWithoutStormCounters(t *testing.T) {
+	ctx := context.Background()
+	host := testHost()
+	host.Tags = map[string]string{"env": "prod", "team": ""}
+	finding := testFinding(models.CategoryExposure, models.SeverityHigh)
+	finding.ID, finding.Fingerprint = "fnd_route", "fp-route"
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_route", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	newWakeups := func(url string) []models.AgentWakeup {
+		exact := baseWakeup(models.WakeupTargetAgentWebhook, url)
+		exact.ID = "wk_tag_exact"
+		exact.RouteOptions.HostTags = map[string]string{"env": "prod"}
+		presence := baseWakeup(models.WakeupTargetAgentWebhook, url)
+		presence.ID = "wk_tag_presence"
+		presence.RouteOptions.HostTags = map[string]string{"team": ""}
+		mismatch := baseWakeup(models.WakeupTargetAgentWebhook, url)
+		mismatch.ID = "wk_tag_mismatch"
+		mismatch.RouteOptions.HostTags = map[string]string{"env": "staging"}
+		wrongCat := baseWakeup(models.WakeupTargetAgentWebhook, url)
+		wrongCat.ID = "wk_cat_mismatch"
+		wrongCat.RouteOptions.Categories = []models.FindingCategory{models.CategoryRuntime}
+		matchCat := baseWakeup(models.WakeupTargetAgentWebhook, url)
+		matchCat.ID = "wk_cat_match"
+		matchCat.RouteOptions.HostTags = map[string]string{"env": "prod"}
+		matchCat.RouteOptions.Categories = []models.FindingCategory{models.CategoryExposure}
+		return []models.AgentWakeup{exact, presence, mismatch, wrongCat, matchCat}
+	}
+	wantSent := map[string]bool{"wk_tag_exact": true, "wk_tag_presence": true, "wk_cat_match": true}
+
+	t.Run("dispatch", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{wakeups: newWakeups(srv.URL)}
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchCaseFindings(ctx, "ws_1", host, c, []models.Finding{finding}, "https://vulnfrog.example")
+		if len(events) != len(wantSent) {
+			t.Fatalf("events = %+v, want %d", events, len(wantSent))
+		}
+		for _, ev := range events {
+			if !wantSent[ev.WakeupID] || ev.Status != statusSent {
+				t.Fatalf("event = %+v, want sent for matched wakeup", ev)
+			}
+		}
+		if st.stormCalls != len(wantSent) {
+			t.Fatalf("storm calls = %d, want %d", st.stormCalls, len(wantSent))
+		}
+		for range wantSent {
+			requireCaptured(t, requests)
+		}
+		assertNoRequest(t, requests)
+	})
+
+	t.Run("enqueue", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := &fakeStore{wakeups: newWakeups(srv.URL)}
+		d := newTestDispatcher(st, nil, srv.Client())
+		if err := d.EnqueueCaseFindings(ctx, "ws_1", host, c, []models.Finding{finding}, "https://vulnfrog.example"); err != nil {
+			t.Fatalf("EnqueueCaseFindings: %v", err)
+		}
+		if len(st.outbox) != len(wantSent) {
+			t.Fatalf("outbox len = %d, want %d", len(st.outbox), len(wantSent))
+		}
+		for _, item := range st.outbox {
+			matched := false
+			for id := range wantSent {
+				if strings.HasSuffix(item.DedupeKey, ":"+id) {
+					matched = true
+				}
+			}
+			if !matched {
+				t.Fatalf("unexpected outbox item for excluded wakeup: %q", item.DedupeKey)
+			}
+		}
+		if st.stormCalls != len(wantSent) {
+			t.Fatalf("storm calls = %d, want %d", st.stormCalls, len(wantSent))
+		}
+		assertNoRequest(t, requests)
+	})
+}
+
+func TestMixedCategoryCaseSeverityIsolation(t *testing.T) {
+	ctx := context.Background()
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_mixed", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityCritical, Version: 2,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	cve := testFinding(models.CategoryCVE, models.SeverityCritical)
+	cve.ID, cve.Fingerprint = "fnd_cve", "fp-cve"
+	runtimeMedium := testFinding(models.CategoryRuntime, models.SeverityMedium)
+	runtimeMedium.ID, runtimeMedium.Fingerprint = "fnd_rt_med", "fp-rt-med"
+	runtimeHigh := testFinding(models.CategoryRuntime, models.SeverityHigh)
+	runtimeHigh.ID, runtimeHigh.Fingerprint = "fnd_rt_high", "fp-rt-high"
+	runtimeWakeup := func(url string) models.AgentWakeup {
+		w := baseWakeup(models.WakeupTargetAgentWebhook, url)
+		w.ID = "wk_runtime_only"
+		w.MinSeverity = models.SeverityHigh
+		w.RouteOptions.Categories = []models.FindingCategory{models.CategoryRuntime}
+		return w
+	}
+
+	t.Run("critical cve does not inflate medium runtime", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		w := runtimeWakeup(srv.URL)
+		st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{cve, runtimeMedium}, "https://vulnfrog.example")
+		if len(events) != 0 || st.stormCalls != 0 {
+			t.Fatalf("events = %+v stormCalls = %d, want none", events, st.stormCalls)
+		}
+		assertNoRequest(t, requests)
+
+		st2 := &fakeStore{wakeups: []models.AgentWakeup{w}}
+		d2 := newTestDispatcher(st2, nil, srv.Client())
+		if err := d2.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{cve, runtimeMedium}, "https://vulnfrog.example"); err != nil {
+			t.Fatalf("EnqueueCaseFindings: %v", err)
+		}
+		if len(st2.outbox) != 0 || st2.stormCalls != 0 {
+			t.Fatalf("outbox = %d stormCalls = %d, want none", len(st2.outbox), st2.stormCalls)
+		}
+	})
+
+	t.Run("high runtime wakes with high severity", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		w := runtimeWakeup(srv.URL)
+		st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{cve, runtimeHigh}, "https://vulnfrog.example")
+		if len(events) != 1 || events[0].Status != statusSent || events[0].Severity != models.SeverityHigh {
+			t.Fatalf("events = %+v, want sent with high severity", events)
+		}
+		req := requireCaptured(t, requests)
+		var payload incidentPayload
+		if err := json.Unmarshal(req.body, &payload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		if payload.Severity != string(models.SeverityHigh) || payload.Event != models.WakeupEventRuntimeDetection {
+			t.Fatalf("payload = %+v, want high runtime_detection", payload)
+		}
+
+		st2 := &fakeStore{wakeups: []models.AgentWakeup{w}}
+		d2 := newTestDispatcher(st2, nil, srv.Client())
+		if err := d2.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{cve, runtimeHigh}, "https://vulnfrog.example"); err != nil {
+			t.Fatalf("EnqueueCaseFindings: %v", err)
+		}
+		if len(st2.outbox) != 1 {
+			t.Fatalf("outbox len = %d, want 1", len(st2.outbox))
+		}
+		var queued CaseWakeupOutboxPayload
+		if err := json.Unmarshal([]byte(st2.outbox[0].PayloadJSON), &queued); err != nil {
+			t.Fatalf("decode queued payload: %v", err)
+		}
+		if queued.Severity != string(models.SeverityHigh) || queued.FindingID != runtimeHigh.ID {
+			t.Fatalf("queued payload = %+v, want high runtime finding", queued)
+		}
+	})
+}
+
+func TestEnforcedMinAlertSeverityFloor(t *testing.T) {
+	ctx := context.Background()
+	policy := &models.Policy{
+		DefaultAlertSeverity: models.SeverityHigh,
+		MinAlertSeverity:     models.SeverityHigh,
+		PolicyOptions:        models.PolicyOptions{EnforceMinAlertSeverity: true},
+	}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, "https://gw.example.com/hook")
+	w.MinSeverity = models.SeverityLow
+	if got := effectiveMinSeverity(w, policy); got != models.SeverityHigh {
+		t.Fatalf("effectiveMinSeverity = %q, want high floor", got)
+	}
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	w.Config["url"] = srv.URL
+	st := &fakeStore{
+		wakeups:  []models.AgentWakeup{w},
+		policies: map[string]*models.Policy{"ws_1": policy},
+	}
+	d := newTestDispatcher(st, nil, srv.Client())
+	events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityMedium)}, "")
+	if len(events) != 0 {
+		t.Fatalf("events = %+v, want none below enforced floor", events)
+	}
+	assertNoRequest(t, requests)
+
+	events = d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+	if len(events) != 1 || events[0].Status != statusSent {
+		t.Fatalf("events = %+v, want one sent", events)
+	}
+	requireCaptured(t, requests)
+}
+
+func TestPolicyStormAndRetrySettingsApplyToWakeups(t *testing.T) {
+	ctx := context.Background()
+	maxAttempts, retrySeconds := 3, 9
+	policy := &models.Policy{
+		DefaultAlertSeverity: models.SeverityHigh,
+		PolicyOptions: models.PolicyOptions{
+			Storm:                    &models.StormPolicy{WindowSeconds: 120, Threshold: 7, PauseSeconds: 300},
+			NotificationMaxAttempts:  &maxAttempts,
+			NotificationRetrySeconds: &retrySeconds,
+		},
+	}
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_policy", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 2,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	finding := testFinding(models.CategoryExposure, models.SeverityHigh)
+	finding.ID, finding.Fingerprint = "fnd_policy", "fp-policy"
+
+	t.Run("queued initial delivery", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		st := &fakeStore{
+			wakeups:  []models.AgentWakeup{w},
+			policies: map[string]*models.Policy{"ws_1": policy},
+		}
+		d := newTestDispatcher(st, nil, srv.Client())
+		if err := d.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{finding}, "https://vulnfrog.example"); err != nil {
+			t.Fatalf("EnqueueCaseFindings: %v", err)
+		}
+		if len(st.outbox) != 1 {
+			t.Fatalf("outbox len = %d, want 1", len(st.outbox))
+		}
+		item := st.outbox[0]
+		if item.Attempts != 0 || item.MaxAttempts != maxAttempts || !item.NextAttemptAt.Equal(fixedNow) || item.LastError != "" {
+			t.Fatalf("outbox item = %+v, want attempts=0 max=%d next=now", item, maxAttempts)
+		}
+		if st.stormCalls != 1 || st.stormWindow != 120*time.Second || st.stormThreshold != 7 || st.stormPause != 300*time.Second {
+			t.Fatalf("storm call = (%d, %s, %d, %s), want policy bounds", st.stormCalls, st.stormWindow, st.stormThreshold, st.stormPause)
+		}
+		assertNoRequest(t, requests)
+	})
+
+	t.Run("single attempt budget starts unclaimed", func(t *testing.T) {
+		one := 1
+		onePolicy := &models.Policy{PolicyOptions: models.PolicyOptions{NotificationMaxAttempts: &one}}
+		w := baseWakeup(models.WakeupTargetAgentWebhook, "https://gw.example.com/hook")
+		st := &fakeStore{
+			wakeups:  []models.AgentWakeup{w},
+			policies: map[string]*models.Policy{"ws_1": onePolicy},
+		}
+		d := newTestDispatcher(st, nil, http.DefaultClient)
+		if err := d.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{finding}, "https://vulnfrog.example"); err != nil {
+			t.Fatalf("EnqueueCaseFindings: %v", err)
+		}
+		if len(st.outbox) != 1 || st.outbox[0].Attempts != 0 || st.outbox[0].MaxAttempts != 1 {
+			t.Fatalf("outbox = %+v, want attempts=0 max=1", st.outbox)
+		}
+	})
+
+	t.Run("failed direct retry", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusInternalServerError, `{}`)
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		st := &fakeStore{
+			wakeups:  []models.AgentWakeup{w},
+			policies: map[string]*models.Policy{"ws_1": policy},
+		}
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{finding}, "https://vulnfrog.example")
+		if len(events) != 1 || events[0].Status != statusFailed {
+			t.Fatalf("events = %+v, want one failed", events)
+		}
+		requireCaptured(t, requests)
+		if len(st.outbox) != 1 {
+			t.Fatalf("outbox len = %d, want 1", len(st.outbox))
+		}
+		item := st.outbox[0]
+		wantNext := fixedNow.Add(9 * time.Second)
+		if item.Attempts != 1 || item.MaxAttempts != maxAttempts || !item.NextAttemptAt.Equal(wantNext) || item.LastError == "" {
+			t.Fatalf("outbox item = %+v, want attempts=1 max=%d next=%s with error", item, maxAttempts, wantNext)
+		}
+		if st.stormCalls != 1 || st.stormWindow != 120*time.Second || st.stormThreshold != 7 || st.stormPause != 300*time.Second {
+			t.Fatalf("storm call = (%d, %s, %d, %s), want policy bounds", st.stormCalls, st.stormWindow, st.stormThreshold, st.stormPause)
+		}
+	})
+}
+
+func TestSQLiteLeasedCaseWakeupCancelsWhenRevalidationFails(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, st *sqlite.SQLiteStore, ws, findingFingerprint string)
+	}{
+		{
+			name: "host retagged",
+			mutate: func(t *testing.T, st *sqlite.SQLiteStore, ws, _ string) {
+				t.Helper()
+				h, err := st.GetHost(ctx, ws, "host_1")
+				if err != nil {
+					t.Fatalf("GetHost: %v", err)
+				}
+				h.Tags = map[string]string{"env": "dev"}
+				h.Revision++
+				if err := st.UpsertHost(ctx, *h); err != nil {
+					t.Fatalf("UpsertHost: %v", err)
+				}
+			},
+		},
+		{
+			name: "selector narrowed",
+			mutate: func(t *testing.T, st *sqlite.SQLiteStore, ws, _ string) {
+				t.Helper()
+				w, err := st.GetAgentWakeup(ctx, ws, "wk_live")
+				if err != nil {
+					t.Fatalf("GetAgentWakeup: %v", err)
+				}
+				w.RouteOptions.Categories = []models.FindingCategory{models.CategoryRuntime}
+				if err := st.UpsertAgentWakeup(ctx, *w); err != nil {
+					t.Fatalf("UpsertAgentWakeup: %v", err)
+				}
+			},
+		},
+		{
+			name: "finding suppressed",
+			mutate: func(t *testing.T, st *sqlite.SQLiteStore, ws, findingFingerprint string) {
+				t.Helper()
+				if err := st.UpsertSuppression(ctx, models.Suppression{
+					WorkspaceID: ws,
+					Fingerprint: findingFingerprint,
+					Reason:      "test suppression",
+				}); err != nil {
+					t.Fatalf("UpsertSuppression: %v", err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+			_, st, ws, _ := setupWakeupAuthEnv(t)
+			seedActiveCase(t, st, ws, "host_1", "case_1", "fnd_1")
+			h, err := st.GetHost(ctx, ws, "host_1")
+			if err != nil {
+				t.Fatalf("GetHost: %v", err)
+			}
+			h.Tags = map[string]string{"env": "prod"}
+			h.Revision++
+			if err := st.UpsertHost(ctx, *h); err != nil {
+				t.Fatalf("UpsertHost tags: %v", err)
+			}
+			openRes, err := st.LoadOpenCaseFindings(ctx, ws, "case_1")
+			if err != nil {
+				t.Fatalf("LoadOpenCaseFindings: %v", err)
+			}
+			if len(openRes.Findings) == 0 {
+				t.Fatal("seed case has no open findings")
+			}
+			finding := openRes.Findings[0]
+			w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+			w.ID = "wk_live"
+			w.WorkspaceID = ws
+			w.RouteOptions.HostTags = map[string]string{"env": "prod"}
+			if err := st.UpsertAgentWakeup(ctx, w); err != nil {
+				t.Fatalf("UpsertAgentWakeup: %v", err)
+			}
+			c, err := st.GetCase(ctx, ws, "case_1")
+			if err != nil {
+				t.Fatalf("GetCase: %v", err)
+			}
+			p := CaseWakeupOutboxPayload{
+				WakeupID:    w.ID,
+				EventID:     "wakeup_live",
+				CaseID:      c.ID,
+				CaseVersion: c.Version,
+				FindingID:   finding.ID,
+				Fingerprint: finding.Fingerprint,
+				Severity:    string(models.SeverityHigh),
+				Trigger:     models.WakeupEventFindingOpened,
+				HostID:      "host_1",
+				BaseURL:     "https://vulnfrog.example",
+				FirstSeenAt: fixedNow.Add(-time.Hour),
+			}
+			data, err := json.Marshal(p)
+			if err != nil {
+				t.Fatalf("marshal payload: %v", err)
+			}
+			key := "case_wakeup:case_1:wk_live:finding_opened"
+			if _, err := st.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+				WorkspaceID:   ws,
+				Kind:          models.DeliveryKindCaseWakeup,
+				DedupeKey:     key,
+				PayloadJSON:   string(data),
+				MaxAttempts:   5,
+				NextAttemptAt: fixedNow.UTC(),
+				CreatedAt:     fixedNow.UTC(),
+				UpdatedAt:     fixedNow.UTC(),
+			}); err != nil {
+				t.Fatalf("EnqueueDelivery: %v", err)
+			}
+			if exists, err := st.HasDeliveryDedupeKey(ctx, ws, key); err != nil || !exists {
+				t.Fatalf("HasDeliveryDedupeKey before = %v, %v; want true", exists, err)
+			}
+			claimed, err := st.ClaimPendingDeliveries(ctx, fixedNow.UTC(), time.Minute, 10)
+			if err != nil {
+				t.Fatalf("ClaimPendingDeliveries: %v", err)
+			}
+			if len(claimed) != 1 || claimed[0].Status != models.DeliveryStatusLeased || claimed[0].ID == "" {
+				t.Fatalf("claimed = %+v, want one leased item", claimed)
+			}
+			tc.mutate(t, st, ws, finding.Fingerprint)
+			d := withCanonicalBase(t, newTestDispatcher(st, nil, srv.Client()))
+			cancelled, err := d.DeliverOutboxItemWithOutcome(ctx, claimed[0])
+			if err != nil || !cancelled {
+				t.Fatalf("DeliverOutboxItemWithOutcome = (%v, %v), want cancelled", cancelled, err)
+			}
+			assertNoRequest(t, requests)
+			if exists, err := st.HasDeliveryDedupeKey(ctx, ws, key); err != nil || exists {
+				t.Fatalf("HasDeliveryDedupeKey after = %v, %v; want false", exists, err)
+			}
+			again, err := st.ClaimPendingDeliveries(ctx, fixedNow.Add(time.Hour), time.Minute, 10)
+			if err != nil {
+				t.Fatalf("ClaimPendingDeliveries after cancel: %v", err)
+			}
+			if len(again) != 0 {
+				t.Fatalf("claimed after cancel = %+v, want none", again)
+			}
+		})
+	}
+}
+
+func TestWakeupTimeoutSecondsBoundsSlowReceiver(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+	timeoutSeconds := 1
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.RouteOptions.TimeoutSeconds = &timeoutSeconds
+	st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+	d := newTestDispatcher(st, nil, nil)
+	start := time.Now()
+	events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "")
+	elapsed := time.Since(start)
+	if len(events) != 1 || events[0].Status != statusFailed {
+		t.Fatalf("events = %+v, want one failed", events)
+	}
+	if elapsed > 2500*time.Millisecond {
+		t.Fatalf("delivery elapsed %s, want bounded by 1s timeout", elapsed)
+	}
+	lowerErr := strings.ToLower(events[0].Error)
+	if !strings.Contains(lowerErr, "deadline") && !strings.Contains(lowerErr, "timeout") {
+		t.Fatalf("error = %q, want timeout or deadline", events[0].Error)
+	}
+
+	orig := &http.Client{Timeout: 50 * time.Millisecond, Transport: http.DefaultTransport}
+	cd := NewDispatcher(st, nil, orig)
+	widened := cd.clientForTimeout(2 * time.Second)
+	if widened == orig || widened.Timeout != 0 || widened.Transport != orig.Transport || orig.Timeout != 50*time.Millisecond {
+		t.Fatalf("widened client = %+v, orig timeout = %s; want copy with timeout 0 and preserved transport", widened, orig.Timeout)
+	}
+	if got := cd.clientForTimeout(20 * time.Millisecond); got != orig {
+		t.Fatalf("clientForTimeout(20ms) = %p, want original %p", got, orig)
+	}
+}
+
+func TestCompactPayloadModeAndValidation(t *testing.T) {
+	ctx := context.Background()
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	minter := &fakeMinter{token: "vfo_compact_token"}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.Config["secret"] = "compact-secret-key-16b"
+	w.Config["token"] = "gw-token"
+	w.IncludeMCPToken = true
+	w.RouteOptions.PayloadMode = "compact"
+	st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+	d := withCanonicalBase(t, newTestDispatcher(st, minter, srv.Client()))
+	events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{testFinding(models.CategoryExposure, models.SeverityHigh)}, "https://vulnfrog.example")
+	if len(events) != 1 || events[0].Status != statusSent {
+		t.Fatalf("events = %+v, want one sent", events)
+	}
+	req := requireCaptured(t, requests)
+	var body map[string]any
+	if err := json.Unmarshal(req.body, &body); err != nil {
+		t.Fatalf("decode compact payload: %v", err)
+	}
+	for _, forbidden := range []string{"prompt", "evidence"} {
+		if _, ok := body[forbidden]; ok {
+			t.Fatalf("compact payload contains %q: %s", forbidden, req.body)
+		}
+	}
+	for _, field := range []string{"event_id", "event", "severity", "workspace_id", "case_id", "resource_uri", "mcp", "sent_at"} {
+		if _, ok := body[field]; !ok {
+			t.Fatalf("compact payload missing %q: %s", field, req.body)
+		}
+	}
+	if body["event_id"] != events[0].ID || body["severity"] != string(models.SeverityHigh) {
+		t.Fatalf("compact payload = %+v, want event id and high severity", body)
+	}
+	mac := hmac.New(sha256.New, []byte("compact-secret-key-16b"))
+	_, _ = mac.Write(req.body)
+	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if got := req.headers.Get("X-Vulnfrog-Signature"); got != wantSig {
+		t.Fatalf("X-Vulnfrog-Signature = %q, want %q", got, wantSig)
+	}
+	if got := req.headers.Get("X-Hub-Signature-256"); got != "" {
+		t.Fatalf("agent_webhook compact set X-Hub-Signature-256 = %q, want empty", got)
+	}
+	if got := req.headers.Get("Authorization"); got != "Bearer gw-token" {
+		t.Fatalf("Authorization = %q, want bearer token", got)
+	}
+	if got := req.headers.Get(mcpTokenHeader); got != "vfo_compact_token" {
+		t.Fatalf("%s = %q, want minted token", mcpTokenHeader, got)
+	}
+	if got := req.headers.Get("Idempotency-Key"); got != events[0].ID {
+		t.Fatalf("Idempotency-Key = %q, want %q", got, events[0].ID)
+	}
+
+	for _, target := range []models.WakeupTargetType{models.WakeupTargetOpenClaw, models.WakeupTargetHermes} {
+		vw := baseWakeup(target, "https://gw.example.com")
+		vw.RouteOptions.PayloadMode = "compact"
+		if err := ValidateWakeup(&vw); err == nil {
+			t.Fatalf("ValidateWakeup(%s compact) = nil, want error", target)
+		}
+	}
+	vw := baseWakeup(models.WakeupTargetAgentWebhook, "https://gw.example.com")
+	vw.RouteOptions.PayloadMode = "compact"
+	if err := ValidateWakeup(&vw); err != nil {
+		t.Fatalf("ValidateWakeup(agent_webhook compact): %v", err)
+	}
+}
+
+func TestEventOnlyEligibilityBeforeMaxSeverity(t *testing.T) {
+	ctx := context.Background()
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_event_only", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityCritical, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	cve := testFinding(models.CategoryCVE, models.SeverityCritical)
+	cve.ID, cve.Fingerprint = "fnd_cve", "fp-cve"
+	runtimeMedium := testFinding(models.CategoryRuntime, models.SeverityMedium)
+	runtimeMedium.ID, runtimeMedium.Fingerprint = "fnd_rt_med", "fp-rt-med"
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.ID = "wk_event_only"
+	w.MinSeverity = models.SeverityHigh
+	w.Events = []string{models.WakeupEventRuntimeDetection}
+	w.RouteOptions.Categories = nil
+
+	st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+	d := newTestDispatcher(st, nil, srv.Client())
+	events := d.DispatchCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{cve, runtimeMedium}, "https://vulnfrog.example")
+	if len(events) != 0 || st.stormCalls != 0 {
+		t.Fatalf("dispatch events = %+v stormCalls = %d, want none", events, st.stormCalls)
+	}
+	if err := d.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{cve, runtimeMedium}, "https://vulnfrog.example"); err != nil {
+		t.Fatalf("EnqueueCaseFindings: %v", err)
+	}
+	if len(st.outbox) != 0 || st.stormCalls != 0 {
+		t.Fatalf("outbox = %d stormCalls = %d, want none", len(st.outbox), st.stormCalls)
+	}
+	item := queuedCaseItem(t, w, CaseWakeupOutboxPayload{
+		WakeupID: w.ID, EventID: "evt_event_only", CaseID: c.ID, CaseVersion: c.Version,
+		FindingID: runtimeMedium.ID, Fingerprint: runtimeMedium.Fingerprint, Severity: string(models.SeverityCritical),
+		Trigger: models.WakeupEventRuntimeDetection, HostID: "host_1", BaseURL: "https://vulnfrog.example",
+		FirstSeenAt: fixedNow.Add(-time.Hour),
+	})
+	base := &fakeStore{
+		wakeups:   []models.AgentWakeup{w},
+		casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: &c},
+		hosts:     map[string]models.Host{"host_1": testHost()},
+		caseFindings: map[string][]models.CaseFinding{
+			"ws_1\x00" + c.ID: {
+				{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: cve.ID, Active: true},
+				{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: runtimeMedium.ID, Active: true},
+			},
+		},
+		findings: map[string]*models.Finding{
+			"ws_1\x00" + cve.ID:           &cve,
+			"ws_1\x00" + runtimeMedium.ID: &runtimeMedium,
+		},
+	}
+	if err := withCanonicalBase(t, newTestDispatcher(base, nil, srv.Client())).DeliverOutboxItem(ctx, item); err != nil {
+		t.Fatalf("DeliverOutboxItem: %v", err)
+	}
+	assertNoRequest(t, requests)
+}
+
+func TestPolicyLookupFailureFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	policyErr := errors.New("policy db unavailable")
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_policy_err", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	finding := testFinding(models.CategoryExposure, models.SeverityHigh)
+	finding.ID, finding.Fingerprint = "fnd_1", "fp-1"
+	newStore := func(url string) *fakeStore {
+		return &fakeStore{
+			wakeups:   []models.AgentWakeup{baseWakeup(models.WakeupTargetAgentWebhook, url)},
+			policies:  map[string]*models.Policy{"ws_1": {DefaultTriagePrompt: "should not be used"}},
+			policyErr: policyErr,
+			casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: &c},
+			hosts:     map[string]models.Host{"host_1": testHost()},
+		}
+	}
+	t.Run("dispatch aborts", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := newStore(srv.URL)
+		d := newTestDispatcher(st, nil, srv.Client())
+		events := d.DispatchCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{finding}, "https://vulnfrog.example")
+		if len(events) != 0 {
+			t.Fatalf("events = %+v, want none", events)
+		}
+		assertNoRequest(t, requests)
+	})
+	t.Run("enqueue propagates", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := newStore(srv.URL)
+		d := newTestDispatcher(st, nil, srv.Client())
+		if err := d.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{finding}, "https://vulnfrog.example"); !errors.Is(err, policyErr) {
+			t.Fatalf("EnqueueCaseFindings error = %v, want %v", err, policyErr)
+		}
+		if len(st.outbox) != 0 {
+			t.Fatalf("outbox = %+v, want none", st.outbox)
+		}
+		assertNoRequest(t, requests)
+	})
+	t.Run("case delivery propagates", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := newStore(srv.URL)
+		w := st.wakeups[0]
+		d := withCanonicalBase(t, newTestDispatcher(st, nil, srv.Client()))
+		item := queuedCaseItem(t, w, CaseWakeupOutboxPayload{
+			WakeupID: w.ID, EventID: "evt_policy", CaseID: c.ID, CaseVersion: c.Version,
+			FindingID: finding.ID, Fingerprint: finding.Fingerprint, Severity: string(models.SeverityHigh),
+			Trigger: models.WakeupEventFindingOpened, HostID: "host_1", BaseURL: "https://vulnfrog.example",
+			FirstSeenAt: fixedNow.Add(-time.Hour),
+		})
+		if err := d.DeliverOutboxItem(ctx, item); !errors.Is(err, policyErr) {
+			t.Fatalf("DeliverOutboxItem error = %v, want %v", err, policyErr)
+		}
+		assertNoRequest(t, requests)
+	})
+	t.Run("legacy delivery propagates", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		st := newStore(srv.URL)
+		w := st.wakeups[0]
+		d := withCanonicalBase(t, newTestDispatcher(st, nil, srv.Client()))
+		data, err := json.Marshal(WakeupOutboxPayload{
+			WakeupID: w.ID, EventID: "evt_legacy_policy", Trigger: models.WakeupEventFindingOpened,
+			BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+			Host:    wakeupHostPayload{ID: "host_1", Hostname: "web-1"},
+			Finding: wakeupFindingPayload{ID: finding.ID, Fingerprint: finding.Fingerprint, Severity: string(models.SeverityHigh)},
+		})
+		if err != nil {
+			t.Fatalf("marshal legacy payload: %v", err)
+		}
+		item := models.DeliveryOutboxItem{WorkspaceID: "ws_1", Kind: models.DeliveryKindWakeup, PayloadJSON: string(data)}
+		if err := d.DeliverOutboxItem(ctx, item); !errors.Is(err, policyErr) {
+			t.Fatalf("DeliverOutboxItem legacy error = %v, want %v", err, policyErr)
+		}
+		assertNoRequest(t, requests)
+	})
+}
+
+func TestRouteRecheckSkipsSentCaseWakeupWithPrunedOutbox(t *testing.T) {
+	ctx := context.Background()
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_recheck_sent", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, "https://gw.example.com/hook")
+	w.CooldownMinutes = 0
+	st := &fakeStore{wakeups: []models.AgentWakeup{w}}
+	d := newTestDispatcher(st, nil, http.DefaultClient)
+	exposure := testFinding(models.CategoryExposure, models.SeverityHigh)
+	exposure.ID, exposure.Fingerprint = "fnd_exposure", "fp-exposure"
+	if err := d.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{exposure}, "https://vulnfrog.example"); err != nil {
+		t.Fatalf("EnqueueCaseFindings: %v", err)
+	}
+	if len(st.outbox) != 1 || st.stormCalls != 1 {
+		t.Fatalf("outbox = %d stormCalls = %d, want 1/1", len(st.outbox), st.stormCalls)
+	}
+	sentAt := fixedNow.Add(-time.Minute)
+	st.outbox = nil
+	st.lastSent = map[string]*time.Time{w.ID + "/case:" + c.ID: &sentAt}
+	runtimeFinding := testFinding(models.CategoryRuntime, models.SeverityHigh)
+	runtimeFinding.ID, runtimeFinding.Fingerprint = "fnd_rt", "fp-rt"
+	if err := d.EnqueueCaseFindingsFiltered(ctx, "ws_1", testHost(), c, []models.Finding{runtimeFinding}, "https://vulnfrog.example", w.ID, true); err != nil {
+		t.Fatalf("EnqueueCaseFindingsFiltered: %v", err)
+	}
+	if len(st.outbox) != 0 || st.stormCalls != 1 {
+		t.Fatalf("outbox = %d stormCalls = %d, want none queued and storm unchanged", len(st.outbox), st.stormCalls)
+	}
+}
+
+func TestQueuedCaseWakeupReplacesSuppressedTriggerFinding(t *testing.T) {
+	ctx := context.Background()
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_replace", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	first := testFinding(models.CategoryExposure, models.SeverityHigh)
+	first.ID, first.Fingerprint, first.Title = "fnd_first", "fp-first", "First finding"
+	first.Status = models.FindingStatusSuppressed
+	replacement := testFinding(models.CategoryExposure, models.SeverityHigh)
+	replacement.ID, replacement.Fingerprint, replacement.Title = "fnd_replacement", "fp-replacement", "Replacement finding"
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.MinSeverity = models.SeverityHigh
+	st := &fakeStore{
+		wakeups:   []models.AgentWakeup{w},
+		casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: &c},
+		hosts:     map[string]models.Host{"host_1": testHost()},
+		caseFindings: map[string][]models.CaseFinding{
+			"ws_1\x00" + c.ID: {
+				{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: first.ID, Active: true},
+				{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: replacement.ID, Active: true},
+			},
+		},
+		findings: map[string]*models.Finding{
+			"ws_1\x00" + first.ID:       &first,
+			"ws_1\x00" + replacement.ID: &replacement,
+		},
+	}
+	d := withCanonicalBase(t, newTestDispatcher(st, nil, srv.Client()))
+	item := queuedCaseItem(t, w, CaseWakeupOutboxPayload{
+		WakeupID: w.ID, EventID: "evt_replace", CaseID: c.ID, CaseVersion: c.Version,
+		FindingID: first.ID, Fingerprint: first.Fingerprint, Severity: string(models.SeverityHigh),
+		Trigger: models.WakeupEventFindingOpened, HostID: "host_1", BaseURL: "https://vulnfrog.example",
+		FirstSeenAt: fixedNow.Add(-time.Hour),
+	})
+	if err := d.DeliverOutboxItem(ctx, item); err != nil {
+		t.Fatalf("DeliverOutboxItem: %v", err)
+	}
+	requireCaptured(t, requests)
+	if len(st.events) != 1 || st.events[0].Status != statusSent || st.events[0].Title != replacement.Title {
+		t.Fatalf("events = %+v, want sent replacement finding", st.events)
+	}
+}
+
+type slowDedupeStore struct {
+	*fakeStore
+}
+
+func (s *slowDedupeStore) HasDeliveryDedupeKey(ctx context.Context, workspaceID, dedupeKey string) (bool, error) {
+	time.Sleep(10 * time.Millisecond)
+	return s.fakeStore.HasDeliveryDedupeKey(ctx, workspaceID, dedupeKey)
+}
+
+func TestConcurrentDuplicateRechecksSerializeStormCounter(t *testing.T) {
+	ctx := context.Background()
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_concurrent", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	finding := testFinding(models.CategoryExposure, models.SeverityHigh)
+	finding.ID, finding.Fingerprint = "fnd_concurrent", "fp-concurrent"
+	w := baseWakeup(models.WakeupTargetAgentWebhook, "https://gw.example.com/hook")
+	st := &slowDedupeStore{fakeStore: &fakeStore{wakeups: []models.AgentWakeup{w}}}
+	d := newTestDispatcher(st, nil, http.DefaultClient)
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- d.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{finding}, "https://vulnfrog.example")
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("EnqueueCaseFindings: %v", err)
+		}
+	}
+	if len(st.outbox) != 1 || st.stormCalls != 1 {
+		t.Fatalf("outbox = %d stormCalls = %d, want 1/1", len(st.outbox), st.stormCalls)
+	}
+}
+
+func TestQueuedWakeupUsesLiveWorkspaceTriagePrompt(t *testing.T) {
+	ctx := context.Background()
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_live_prompt", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	finding := testFinding(models.CategoryExposure, models.SeverityHigh)
+	finding.ID, finding.Fingerprint = "fnd_live_prompt", "fp-live-prompt"
+	run := func(t *testing.T, wakeupPromptTemplate string, wantPrompt string) {
+		t.Helper()
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		if wakeupPromptTemplate != "" {
+			w.Config["prompt_template"] = wakeupPromptTemplate
+		}
+		st := &fakeStore{
+			wakeups:   []models.AgentWakeup{w},
+			policies:  map[string]*models.Policy{"ws_1": {DefaultTriagePrompt: "old prompt {{case_id}}"}},
+			casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: &c},
+			hosts:     map[string]models.Host{"host_1": testHost()},
+			caseFindings: map[string][]models.CaseFinding{
+				"ws_1\x00" + c.ID: {{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: finding.ID, Active: true}},
+			},
+			findings: map[string]*models.Finding{"ws_1\x00" + finding.ID: &finding},
+		}
+		d := withCanonicalBase(t, newTestDispatcher(st, nil, srv.Client()))
+		if err := d.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{finding}, "https://vulnfrog.example"); err != nil {
+			t.Fatalf("EnqueueCaseFindings: %v", err)
+		}
+		if len(st.outbox) != 1 {
+			t.Fatalf("outbox len = %d, want 1", len(st.outbox))
+		}
+		st.policies["ws_1"] = &models.Policy{DefaultTriagePrompt: "live prompt {{case_id}}"}
+		if err := d.DeliverOutboxItem(ctx, st.outbox[0]); err != nil {
+			t.Fatalf("DeliverOutboxItem: %v", err)
+		}
+		req := requireCaptured(t, requests)
+		var payload incidentPayload
+		if err := json.Unmarshal(req.body, &payload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		if payload.Prompt != wantPrompt {
+			t.Fatalf("prompt = %q, want %q", payload.Prompt, wantPrompt)
+		}
+	}
+	t.Run("live workspace prompt", func(t *testing.T) {
+		run(t, "", "live prompt "+c.ID)
+	})
+	t.Run("wakeup prompt template precedence", func(t *testing.T) {
+		run(t, "target prompt {{case_id}}", "target prompt "+c.ID)
+	})
+}
+
+func TestQueuedWakeupReselectsWhenSubscriptionChanges(t *testing.T) {
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	c := &models.Case{
+		WorkspaceID: "ws_1", ID: "case_reselect", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	exposure := testFinding(models.CategoryExposure, models.SeverityHigh)
+	exposure.ID, exposure.Fingerprint, exposure.Title = "fnd_exposure", "fp-exposure", "Old exposure finding"
+	runtime := testFinding(models.CategoryRuntime, models.SeverityHigh)
+	runtime.ID, runtime.Fingerprint, runtime.Title = "fnd_runtime", "fp-runtime", "Runtime replacement finding"
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.MinSeverity = models.SeverityHigh
+	w.Events = []string{models.WakeupEventRuntimeDetection}
+	st := &fakeStore{
+		wakeups:   []models.AgentWakeup{w},
+		casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: c},
+		hosts:     map[string]models.Host{"host_1": testHost()},
+		caseFindings: map[string][]models.CaseFinding{
+			"ws_1\x00" + c.ID: {
+				{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: exposure.ID, Active: true},
+				{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: runtime.ID, Active: true},
+			},
+		},
+		findings: map[string]*models.Finding{
+			"ws_1\x00" + exposure.ID: &exposure,
+			"ws_1\x00" + runtime.ID:  &runtime,
+		},
+	}
+	d := newTestDispatcher(st, nil, srv.Client())
+	p := CaseWakeupOutboxPayload{
+		WakeupID: w.ID, EventID: "evt_reselect", CaseID: c.ID, CaseVersion: c.Version,
+		FindingID: exposure.ID, Fingerprint: "stale", Severity: string(models.SeverityHigh),
+		Trigger: models.WakeupEventFindingOpened, HostID: "host_1",
+		BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+	}
+	if err := d.DeliverOutboxItem(context.Background(), queuedCaseItem(t, w, p)); err != nil {
+		t.Fatalf("DeliverOutboxItem: %v", err)
+	}
+	req := requireCaptured(t, requests)
+	var body incidentPayload
+	if err := json.Unmarshal(req.body, &body); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if body.Event != models.WakeupEventRuntimeDetection {
+		t.Fatalf("event = %q, want runtime_detection", body.Event)
+	}
+	wantFP := caseEventFingerprint(c.ID, models.WakeupEventRuntimeDetection)
+	if len(st.events) != 1 || st.events[0].Title != runtime.Title || st.events[0].TriggerEvent != models.WakeupEventRuntimeDetection || st.events[0].Fingerprint != wantFP {
+		t.Fatalf("events = %+v, want runtime replacement with fingerprint %q", st.events, wantFP)
+	}
+}
+
+func TestEscalationThresholdAppliedBeforePriority(t *testing.T) {
+	ctx := context.Background()
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_esc_mix", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	medium := testFinding(models.CategoryCVE, models.SeverityMedium)
+	medium.ID, medium.Fingerprint = "fnd_medium", "fp-medium"
+	medium.Evidence = map[string]any{"kev_promoted": true}
+	critical := testFinding(models.CategoryCVE, models.SeverityCritical)
+	critical.ID, critical.Fingerprint = "fnd_critical", "fp-critical"
+	critical.Evidence = map[string]any{"epss_spike": true}
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.MinSeverity = models.SeverityHigh
+	st := &fakeStore{
+		wakeups:   []models.AgentWakeup{w},
+		casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: &c},
+		hosts:     map[string]models.Host{"host_1": testHost()},
+		caseFindings: map[string][]models.CaseFinding{
+			"ws_1\x00" + c.ID: {
+				{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: medium.ID, Active: true},
+				{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: critical.ID, Active: true},
+			},
+		},
+		findings: map[string]*models.Finding{
+			"ws_1\x00" + medium.ID:   &medium,
+			"ws_1\x00" + critical.ID: &critical,
+		},
+	}
+	d := newTestDispatcher(st, nil, srv.Client())
+	if err := d.EnqueueCaseEscalations(ctx, "ws_1", testHost(), c, []models.Finding{medium, critical}, "https://vulnfrog.example"); err != nil {
+		t.Fatalf("EnqueueCaseEscalations: %v", err)
+	}
+	if len(st.outbox) != 1 {
+		t.Fatalf("outbox len = %d, want 1", len(st.outbox))
+	}
+	var queued CaseWakeupOutboxPayload
+	if err := json.Unmarshal([]byte(st.outbox[0].PayloadJSON), &queued); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if queued.FindingID != critical.ID || queued.Trigger != models.WakeupEventEPSSSpike {
+		t.Fatalf("queued payload = %+v, want critical epss_spike", queued)
+	}
+	if err := d.DeliverOutboxItem(ctx, st.outbox[0]); err != nil {
+		t.Fatalf("DeliverOutboxItem: %v", err)
+	}
+	req := requireCaptured(t, requests)
+	var body incidentPayload
+	if err := json.Unmarshal(req.body, &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body.Event != models.WakeupEventEPSSSpike || body.Severity != string(models.SeverityCritical) {
+		t.Fatalf("payload = %+v, want critical epss_spike", body)
+	}
+}
+
+func TestLeasedDeliveryContentionRequeuesWithoutConsumingAttempts(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var hits atomic.Int32
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		once.Do(func() { close(started) })
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := &models.Case{
+		WorkspaceID: "ws_1", ID: "case_lease", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	f := testFinding(models.CategoryExposure, models.SeverityHigh)
+	f.ID, f.Fingerprint = "fnd_lease", "fp-lease"
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.MinSeverity = models.SeverityHigh
+	st := &fakeStore{
+		wakeups:   []models.AgentWakeup{w},
+		casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: c},
+		hosts:     map[string]models.Host{"host_1": testHost()},
+		caseFindings: map[string][]models.CaseFinding{
+			"ws_1\x00" + c.ID: {{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: f.ID, Active: true}},
+		},
+		findings: map[string]*models.Finding{"ws_1\x00" + f.ID: &f},
+	}
+	d := newTestDispatcher(st, nil, srv.Client())
+	p := CaseWakeupOutboxPayload{
+		WakeupID: w.ID, EventID: "evt_lease", CaseID: c.ID, CaseVersion: c.Version,
+		FindingID: f.ID, Fingerprint: f.Fingerprint, Severity: string(models.SeverityHigh),
+		Trigger: models.WakeupEventFindingOpened, HostID: "host_1",
+		BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+	}
+	first := queuedCaseItem(t, w, p)
+	first.ID, first.Status, first.Attempts, first.MaxAttempts = "dlv_first", models.DeliveryStatusLeased, 1, 1
+	p2 := p
+	p2.EventID = "evt_lease_second"
+	second := queuedCaseItem(t, w, p2)
+	second.ID, second.Status, second.Attempts, second.MaxAttempts = "dlv_second", models.DeliveryStatusLeased, 1, 1
+	second.DedupeKey = "case_wakeup:" + c.ID + ":0:" + w.ID
+	st.outbox = []models.DeliveryOutboxItem{first, second}
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.DeliverOutboxItemWithOutcome(ctx, first)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first delivery did not reach receiver")
+	}
+	handled, err := d.DeliverOutboxItemWithOutcome(ctx, second)
+	if err != nil || !handled {
+		t.Fatalf("second delivery = (%v, %v), want handled", handled, err)
+	}
+	requeued := st.outbox[1]
+	if requeued.Status != models.DeliveryStatusPending || requeued.Attempts != 0 || requeued.LeaseUntil != nil || !requeued.NextAttemptAt.Equal(fixedNow.Add(500*time.Millisecond)) {
+		t.Fatalf("requeued item = %+v, want pending attempts=0 next=now+500ms", requeued)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("first delivery: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("receiver hits = %d, want 1", got)
+	}
+	second.Attempts = 1
+	second.Status = models.DeliveryStatusLeased
+	if handled, err := d.DeliverOutboxItemWithOutcome(ctx, second); err != nil || handled {
+		t.Fatalf("redelivery after release = (%v, %v), want delivered", handled, err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("receiver hits after release = %d, want 2", got)
+	}
+}
+
+func TestConcurrentFastCaseWakeupsSerializeWithoutRequeue(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var closeOnce sync.Once
+	closeRelease := func() { closeOnce.Do(func() { close(release) }) }
+	var active, maxActive, hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer active.Add(-1)
+		if hits.Add(1) == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	defer closeRelease()
+
+	c1 := models.Case{
+		WorkspaceID: "ws_1", ID: "case_fast_1", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityCritical, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	c2 := c1
+	c2.ID = "case_fast_2"
+	f1 := testFinding(models.CategoryRuntime, models.SeverityCritical)
+	f1.ID, f1.Fingerprint = "fnd_fast_1", "fp-fast-1"
+	f2 := testFinding(models.CategoryRuntime, models.SeverityCritical)
+	f2.ID, f2.Fingerprint = "fnd_fast_2", "fp-fast-2"
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.MinSeverity = models.SeverityHigh
+	w.RepeatMode = models.WakeupRepeatOnce
+	w.Events = []string{models.WakeupEventRuntimeDetection}
+	st := &fakeStore{
+		hosts:     map[string]models.Host{"host_1": testHost()},
+		wakeups:   []models.AgentWakeup{w},
+		casesByID: map[string]*models.Case{"ws_1\x00" + c1.ID: &c1, "ws_1\x00" + c2.ID: &c2},
+		caseFindings: map[string][]models.CaseFinding{
+			"ws_1\x00" + c1.ID: {{WorkspaceID: "ws_1", CaseID: c1.ID, FindingID: f1.ID, Active: true}},
+			"ws_1\x00" + c2.ID: {{WorkspaceID: "ws_1", CaseID: c2.ID, FindingID: f2.ID, Active: true}},
+		},
+		findings: map[string]*models.Finding{"ws_1\x00" + f1.ID: &f1, "ws_1\x00" + f2.ID: &f2},
+	}
+	d := newTestDispatcher(st, nil, srv.Client())
+	d.inFlightWait = 500 * time.Millisecond
+	var requeues atomic.Int32
+	d.SetOnRequeue(func(time.Duration) { requeues.Add(1) })
+	p1 := CaseWakeupOutboxPayload{
+		WakeupID: w.ID, EventID: "evt_fast_1", CaseID: c1.ID, CaseVersion: c1.Version,
+		FindingID: f1.ID, Fingerprint: caseEventFingerprint(c1.ID, models.WakeupEventRuntimeDetection),
+		Severity: string(models.SeverityCritical), Trigger: models.WakeupEventRuntimeDetection,
+		HostID: "host_1", BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+	}
+	p2 := p1
+	p2.EventID, p2.CaseID, p2.FindingID = "evt_fast_2", c2.ID, f2.ID
+	p2.Fingerprint = caseEventFingerprint(c2.ID, models.WakeupEventRuntimeDetection)
+	first := queuedCaseItem(t, w, p1)
+	first.ID, first.Status, first.Attempts, first.MaxAttempts = "dlv_fast_1", models.DeliveryStatusLeased, 1, 1
+	second := queuedCaseItem(t, w, p2)
+	second.ID, second.Status, second.Attempts, second.MaxAttempts = "dlv_fast_2", models.DeliveryStatusLeased, 1, 1
+	second.DedupeKey = "case_wakeup:" + c2.ID + ":0:" + w.ID
+	st.outbox = []models.DeliveryOutboxItem{first, second}
+
+	err1 := make(chan error, 1)
+	go func() {
+		handled, err := d.DeliverOutboxItemWithOutcome(ctx, first)
+		if err == nil && handled {
+			err = errors.New("first delivery unexpectedly handled without sending")
+		}
+		err1 <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first delivery did not reach receiver")
+	}
+	err2 := make(chan error, 1)
+	go func() {
+		handled, err := d.DeliverOutboxItemWithOutcome(ctx, second)
+		if err == nil && handled {
+			err = errors.New("second delivery unexpectedly requeued instead of delivering after fast release")
+		}
+		err2 <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	closeRelease()
+	if err := <-err1; err != nil {
+		t.Fatalf("first delivery: %v", err)
+	}
+	if err := <-err2; err != nil {
+		t.Fatalf("second delivery: %v", err)
+	}
+	if got := maxActive.Load(); got != 1 {
+		t.Fatalf("max concurrent sends = %d, want 1", got)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("receiver hits = %d, want 2", got)
+	}
+	if got := requeues.Load(); got != 0 {
+		t.Fatalf("requeue notifications = %d, want 0", got)
+	}
+}
+
+func TestLegacyPendingDedupeKeyPreventsDuplicateEnqueue(t *testing.T) {
+	ctx := context.Background()
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_legacy_dedupe", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	finding := testFinding(models.CategoryExposure, models.SeverityHigh)
+	finding.ID, finding.Fingerprint = "fnd_legacy", "fp-legacy"
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.MinSeverity = models.SeverityHigh
+	legacyKey := "case_wakeup:" + c.ID + ":" + w.ID + ":" + models.WakeupEventFindingOpened
+	st := &fakeStore{
+		wakeups: []models.AgentWakeup{w},
+		outbox:  []models.DeliveryOutboxItem{{WorkspaceID: "ws_1", Kind: models.DeliveryKindCaseWakeup, DedupeKey: legacyKey, PayloadJSON: `{}`, MaxAttempts: 5}},
+	}
+	d := newTestDispatcher(st, nil, srv.Client())
+	if err := d.EnqueueCaseFindingsFiltered(ctx, "ws_1", testHost(), c, []models.Finding{finding}, "https://vulnfrog.example", w.ID, true); err != nil {
+		t.Fatalf("EnqueueCaseFindingsFiltered: %v", err)
+	}
+	if len(st.outbox) != 1 || st.stormCalls != 0 || len(st.events) != 0 {
+		t.Fatalf("outbox=%d stormCalls=%d events=%d, want 1/0/0", len(st.outbox), st.stormCalls, len(st.events))
+	}
+	assertNoRequest(t, requests)
+}
+
+func TestAcceptedRiskCaseSkippedAcrossWakeupPaths(t *testing.T) {
+	ctx := context.Background()
+	srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_risk", HostID: "host_1", State: models.CaseStateAcceptedRisk,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	f := testFinding(models.CategoryExposure, models.SeverityHigh)
+	f.ID, f.Fingerprint = "fnd_risk", "fp-risk"
+	w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+	w.MinSeverity = models.SeverityHigh
+	st := &fakeStore{
+		wakeups:     []models.AgentWakeup{w},
+		casesByID:   map[string]*models.Case{"ws_1\x00" + c.ID: &c},
+		activeCases: map[string]*models.Case{"ws_1\x00" + f.ID: &c},
+		hosts:       map[string]models.Host{"host_1": testHost()},
+		findings:    map[string]*models.Finding{"ws_1\x00" + f.ID: &f},
+	}
+	d := newTestDispatcher(st, nil, srv.Client())
+	if events := d.DispatchCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{f}, "https://vulnfrog.example"); len(events) != 0 {
+		t.Fatalf("DispatchCaseFindings events = %+v, want none", events)
+	}
+	if events := d.DispatchFindings(ctx, "ws_1", testHost(), []models.Finding{f}, "https://vulnfrog.example"); len(events) != 0 {
+		t.Fatalf("DispatchFindings events = %+v, want none", events)
+	}
+	if err := d.EnqueueCaseFindings(ctx, "ws_1", testHost(), c, []models.Finding{f}, "https://vulnfrog.example"); err != nil {
+		t.Fatalf("EnqueueCaseFindings: %v", err)
+	}
+	if len(st.outbox) != 0 || st.stormCalls != 0 {
+		t.Fatalf("outbox=%d stormCalls=%d, want 0/0", len(st.outbox), st.stormCalls)
+	}
+	data, err := json.Marshal(WakeupOutboxPayload{
+		WakeupID: w.ID, EventID: "evt_risk", Trigger: models.WakeupEventFindingOpened,
+		BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+		Host:    wakeupHostPayload{ID: f.HostID, Hostname: f.Hostname},
+		Finding: wakeupFindingPayload{ID: f.ID, Fingerprint: f.Fingerprint, Severity: string(f.Severity)},
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy payload: %v", err)
+	}
+	item := models.DeliveryOutboxItem{WorkspaceID: "ws_1", Kind: models.DeliveryKindWakeup, PayloadJSON: string(data)}
+	if err := d.DeliverOutboxItem(ctx, item); err != nil {
+		t.Fatalf("DeliverOutboxItem legacy: %v", err)
+	}
+	assertNoRequest(t, requests)
+}
+
+func TestDurableSentHistoryRecheckedAtDelivery(t *testing.T) {
+	ctx := context.Background()
+	c := &models.Case{
+		WorkspaceID: "ws_1", ID: "case_history", HostID: "host_1", State: models.CaseStateOpen,
+		Severity: models.SeverityHigh, Version: 1,
+		CreatedMs: fixedNow.Add(-time.Hour).UnixMilli(), UpdatedMs: fixedNow.Add(-time.Minute).UnixMilli(),
+	}
+	f := testFinding(models.CategoryExposure, models.SeverityHigh)
+	f.ID, f.Fingerprint = "fnd_history", "fp-history"
+	makeStore := func(w models.AgentWakeup, sent *time.Time) *fakeStore {
+		st := &fakeStore{
+			wakeups:   []models.AgentWakeup{w},
+			casesByID: map[string]*models.Case{"ws_1\x00" + c.ID: c},
+			hosts:     map[string]models.Host{"host_1": testHost()},
+			caseFindings: map[string][]models.CaseFinding{
+				"ws_1\x00" + c.ID: {{WorkspaceID: "ws_1", CaseID: c.ID, FindingID: f.ID, Active: true}},
+			},
+			findings: map[string]*models.Finding{"ws_1\x00" + f.ID: &f},
+		}
+		if sent != nil {
+			st.lastSent = map[string]*time.Time{w.ID + "/" + caseEventFingerprint(c.ID, models.WakeupEventFindingOpened): sent}
+		}
+		return st
+	}
+	payload := CaseWakeupOutboxPayload{
+		WakeupID: "wk_1", EventID: "evt_history", CaseID: c.ID, CaseVersion: c.Version,
+		FindingID: f.ID, Fingerprint: caseEventFingerprint(c.ID, models.WakeupEventFindingOpened),
+		Severity: string(models.SeverityHigh), Trigger: models.WakeupEventFindingOpened, HostID: "host_1",
+		BaseURL: "https://vulnfrog.example", FirstSeenAt: fixedNow.Add(-time.Hour),
+	}
+
+	t.Run("route recheck cancels already sent lease", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		sent := fixedNow.Add(-time.Minute)
+		st := makeStore(w, &sent)
+		p := payload
+		p.RouteRecheck = true
+		item := queuedCaseItem(t, w, p)
+		item.ID, item.Status, item.Attempts = "dlv_recheck", models.DeliveryStatusLeased, 1
+		st.outbox = []models.DeliveryOutboxItem{item}
+		d := newTestDispatcher(st, nil, srv.Client())
+		cancelled, err := d.DeliverOutboxItemWithOutcome(ctx, item)
+		if err != nil || !cancelled {
+			t.Fatalf("delivery = (%v, %v), want cancelled", cancelled, err)
+		}
+		assertNoRequest(t, requests)
+	})
+
+	t.Run("cooldown recheck records skipped lease", func(t *testing.T) {
+		srv, requests := newCaptureServer(t, http.StatusOK, `{}`)
+		w := baseWakeup(models.WakeupTargetAgentWebhook, srv.URL)
+		w.CooldownMinutes = 30
+		sent := fixedNow.Add(-5 * time.Minute)
+		st := makeStore(w, &sent)
+		d := newTestDispatcher(st, nil, srv.Client())
+		if err := d.DeliverOutboxItem(ctx, queuedCaseItem(t, w, payload)); err != nil {
+			t.Fatalf("DeliverOutboxItem: %v", err)
+		}
+		assertNoRequest(t, requests)
+		if len(st.events) != 1 || st.events[0].Status != statusCooldownSkipped {
+			t.Fatalf("events = %+v, want one cooldown_skipped", st.events)
+		}
+	})
 }

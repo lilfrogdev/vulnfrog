@@ -9,6 +9,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 )
 
 type stringListFlag []string
@@ -19,6 +20,8 @@ func (s *stringListFlag) Set(v string) error {
 	*s = append(*s, v)
 	return nil
 }
+
+func addr[T any](v T) *T { return &v }
 
 func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	p := a.newParser("policy", &g)
@@ -37,6 +40,14 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	fedRAMPMode := p.fs.Bool("fedramp-mode", false, "enable FedRAMP mode")
 	complianceBaseline := p.fs.String("compliance-baseline", "", "compliance baseline")
 	fapolicydPolicy := p.fs.String("fapolicyd-policy", "", "fapolicyd enforcement policy (off|auto|required)")
+	enforceMinAlertSeverity := p.fs.Bool("enforce-min-alert-severity", false, "enforce the minimum alert severity floor")
+	stormWindow := p.fs.String("storm-window", "", "storm window duration")
+	stormThreshold := p.fs.Int("storm-threshold", 0, "storm threshold (2..1000)")
+	stormPause := p.fs.String("storm-pause", "", "storm pause duration")
+	notificationMaxAttempts := p.fs.Int("notification-max-attempts", 0, "max notification attempts (1..10)")
+	notificationRetrySeconds := p.fs.Int("notification-retry-seconds", 0, "notification retry seconds (1..300)")
+	verificationFreshnessMinutes := p.fs.Int("verification-freshness-minutes", 0, "verification freshness minutes (1..15)")
+	promptFile := p.fs.String("prompt-file", "", "read the default triage prompt from a file")
 
 	pos, code, ok := p.parse(args)
 	if !ok {
@@ -72,11 +83,8 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("get policy: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"policy": policy}); err != nil {
-				return a.errf("encode policy: %v", err)
-			}
-			return 0
+		if code, done := writeJSONField(a, g, map[string]any{"policy": policy}, "policy"); done {
+			return code
 		}
 		fmt.Fprintln(a.stdout, "Policy")
 		opsPrintPolicy(a.stdout, policy)
@@ -85,8 +93,7 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 
 	req := PolicyUpdateRequest{}
 	if visited["min-alert-severity"] {
-		v := strings.ToLower(strings.TrimSpace(*minAlertSeverity))
-		req.MinAlertSeverity = &v
+		req.MinAlertSeverity = addr(strings.ToLower(strings.TrimSpace(*minAlertSeverity)))
 	}
 	if visited["alert-severity"] {
 		v := strings.ToLower(strings.TrimSpace(*alertSeverity))
@@ -96,43 +103,96 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 		req.DefaultAlertSeverity = &v
 	}
 	if visited["alert-cooldown"] {
-		v := *alertCooldown
-		req.AlertCooldownMinutes = &v
+		req.AlertCooldownMinutes = addr(*alertCooldown)
 	}
 	if visited["cert-warn-days"] {
-		v := *certWarnDays
-		req.CertWarnDays = &v
+		req.CertWarnDays = addr(*certWarnDays)
 	}
 	if visited["cert-high-days"] {
-		v := *certHighDays
-		req.CertHighDays = &v
+		req.CertHighDays = addr(*certHighDays)
 	}
 	if visited["heartbeat-offline"] {
-		v := *heartbeatOffline
-		req.HeartbeatOfflineMins = &v
+		req.HeartbeatOfflineMins = addr(*heartbeatOffline)
 	}
 	if visited["enable-osv"] {
-		v := *enableOSV
-		req.EnableOSV = &v
+		req.EnableOSV = addr(*enableOSV)
 	}
 	if visited["fedramp-mode"] {
-		v := *fedRAMPMode
-		req.FedRAMPMode = &v
+		req.FedRAMPMode = addr(*fedRAMPMode)
 	}
 	if visited["compliance-baseline"] {
-		v := strings.TrimSpace(*complianceBaseline)
-		req.ComplianceBaseline = &v
+		req.ComplianceBaseline = addr(strings.TrimSpace(*complianceBaseline))
 	}
 	if visited["fapolicyd-policy"] {
-		v := strings.ToLower(strings.TrimSpace(*fapolicydPolicy))
-		req.FapolicydPolicy = &v
+		req.FapolicydPolicy = addr(strings.ToLower(strings.TrimSpace(*fapolicydPolicy)))
 	}
 	if visited["runtime-allowlist"] {
-		v := splitCSVList(*runtimeAllowlist)
-		req.RuntimeAllowlist = &v
+		req.RuntimeAllowlist = addr(splitCSVList(*runtimeAllowlist))
 	}
-	if visited["default-triage-prompt"] {
-		v := *defaultTriagePrompt
+	if visited["default-triage-prompt"] && visited["prompt-file"] {
+		return a.usagef("--default-triage-prompt and --prompt-file are mutually exclusive")
+	}
+	if visited["enforce-min-alert-severity"] {
+		req.EnforceMinAlertSeverity = addr(*enforceMinAlertSeverity)
+	}
+	if visited["storm-window"] || visited["storm-threshold"] || visited["storm-pause"] {
+		patch := &StormPolicyPatch{}
+		window, threshold, pause := notification.DefaultStormWindowSeconds, notification.DefaultStormThreshold, notification.DefaultStormPauseSeconds
+		if visited["storm-window"] {
+			v, err := parseWholeSecondsDuration("--storm-window", *stormWindow, notification.MinStormWindowSeconds, notification.MaxStormWindowSeconds)
+			if err != nil {
+				return a.usagef("%v", err)
+			}
+			window, patch.WindowSeconds = v, &v
+		}
+		if visited["storm-threshold"] {
+			threshold = *stormThreshold
+			patch.Threshold = &threshold
+		}
+		if visited["storm-pause"] {
+			v, err := parseWholeSecondsDuration("--storm-pause", *stormPause, notification.MinStormPauseSeconds, notification.MaxStormPauseSeconds)
+			if err != nil {
+				return a.usagef("%v", err)
+			}
+			pause, patch.PauseSeconds = v, &v
+		}
+		if err := notification.ValidateStormPolicy(&models.StormPolicy{WindowSeconds: window, Threshold: threshold, PauseSeconds: pause}); err != nil {
+			return a.usagef("%v", err)
+		}
+		req.Storm = patch
+	}
+	if visited["notification-max-attempts"] {
+		v := *notificationMaxAttempts
+		if err := notification.ValidateNotificationMaxAttempts(&v); err != nil {
+			return a.usagef("%v", err)
+		}
+		req.NotificationMaxAttempts = &v
+	}
+	if visited["notification-retry-seconds"] {
+		v := *notificationRetrySeconds
+		if err := notification.ValidateNotificationRetrySeconds(&v); err != nil {
+			return a.usagef("%v", err)
+		}
+		req.NotificationRetrySeconds = &v
+	}
+	if visited["verification-freshness-minutes"] {
+		v := *verificationFreshnessMinutes
+		if err := notification.ValidateVerificationFreshnessMinutes(&v); err != nil {
+			return a.usagef("%v", err)
+		}
+		req.VerificationFreshnessMinutes = &v
+	}
+	if visited["prompt-file"] {
+		prompt, err := loadPromptFile(*promptFile)
+		if err != nil {
+			return a.usagef("%v", err)
+		}
+		req.DefaultTriagePrompt = &prompt
+	} else if visited["default-triage-prompt"] {
+		v := strings.TrimSpace(*defaultTriagePrompt)
+		if err := notification.ValidatePromptTemplate(v); err != nil {
+			return a.usagef("%v", err)
+		}
 		req.DefaultTriagePrompt = &v
 	}
 	if visited["canary-paths"] || visited["canary-path"] {
@@ -156,11 +216,8 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	if err != nil {
 		return a.errf("update policy: %v", err)
 	}
-	if g.JSON {
-		if err := writeJSONOut(a.stdout, map[string]any{"policy": policy}); err != nil {
-			return a.errf("encode policy: %v", err)
-		}
-		return 0
+	if code, done := writeJSONField(a, g, map[string]any{"policy": policy}, "policy"); done {
+		return code
 	}
 	fmt.Fprintln(a.stdout, "Policy updated")
 	opsPrintPolicy(a.stdout, policy)
@@ -168,13 +225,7 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 }
 
 func hasPolicyFlagVisited(visited map[string]bool) bool {
-	for _, name := range []string{
-		"min-alert-severity", "alert-severity", "alert-cooldown",
-		"cert-warn-days", "cert-high-days", "heartbeat-offline",
-		"enable-osv", "fedramp-mode", "compliance-baseline",
-		"fapolicyd-policy", "runtime-allowlist", "default-triage-prompt",
-		"canary-paths", "canary-path",
-	} {
+	for _, name := range strings.Fields("min-alert-severity alert-severity alert-cooldown cert-warn-days cert-high-days heartbeat-offline enable-osv fedramp-mode compliance-baseline fapolicyd-policy runtime-allowlist default-triage-prompt canary-paths canary-path enforce-min-alert-severity storm-window storm-threshold storm-pause notification-max-attempts notification-retry-seconds verification-freshness-minutes prompt-file") {
 		if visited[name] {
 			return true
 		}
@@ -183,40 +234,19 @@ func hasPolicyFlagVisited(visited map[string]bool) bool {
 }
 
 func hasPolicyUpdates(req PolicyUpdateRequest) bool {
-	return req.MinAlertSeverity != nil ||
-		req.DefaultAlertSeverity != nil ||
-		req.AlertCooldownMinutes != nil ||
-		req.CertWarnDays != nil ||
-		req.CertHighDays != nil ||
-		req.HeartbeatOfflineMins != nil ||
-		req.EnableOSV != nil ||
-		req.FedRAMPMode != nil ||
-		req.ComplianceBaseline != nil ||
-		req.FapolicydPolicy != nil ||
-		req.RuntimeAllowlist != nil ||
-		req.DefaultTriagePrompt != nil ||
-		req.CanaryPaths != nil
+	return req != (PolicyUpdateRequest{})
 }
 
 func opsPrintPolicy(w io.Writer, policy models.Policy) {
-	fmt.Fprintf(w, "  Workspace:            %s\n", orDash(policy.WorkspaceID))
-	fmt.Fprintf(w, "  Min alert severity:   %s\n", orDash(string(policy.MinAlertSeverity)))
-	fmt.Fprintf(w, "  Default alert severity: %s\n", orDash(string(policy.EffectiveDefaultAlertSeverity())))
-	fmt.Fprintf(w, "  Alert cooldown:       %dm\n", policy.AlertCooldownMinutes)
-	fmt.Fprintf(w, "  Cert warn days:       %d\n", policy.CertWarnDays)
-	fmt.Fprintf(w, "  Cert high days:       %d\n", policy.CertHighDays)
-	fmt.Fprintf(w, "  Heartbeat offline:    %dm\n", policy.HeartbeatOfflineMins)
-	fmt.Fprintf(w, "  Enable OSV:           %s\n", opsYesNo(policy.EnableOSV))
-	fmt.Fprintf(w, "  FedRAMP mode:         %s\n", opsYesNo(policy.FedRAMPMode))
-	fmt.Fprintf(w, "  Compliance baseline:  %s\n", orDash(policy.ComplianceBaseline))
+	fmt.Fprintf(w, "  Workspace:            %s\n  Min alert severity:   %s\n  Default alert severity: %s\n  Alert cooldown:       %dm\n  Cert warn days:       %d\n  Cert high days:       %d\n  Heartbeat offline:    %dm\n  Enable OSV:           %s\n  FedRAMP mode:         %s\n  Compliance baseline:  %s\n", orDash(policy.WorkspaceID), orDash(string(policy.MinAlertSeverity)), orDash(string(policy.EffectiveDefaultAlertSeverity())), policy.AlertCooldownMinutes, policy.CertWarnDays, policy.CertHighDays, policy.HeartbeatOfflineMins, opsYesNo(policy.EnableOSV), opsYesNo(policy.FedRAMPMode), orDash(policy.ComplianceBaseline))
 	fapolicydPolicy := policy.FapolicydPolicy
 	if fapolicydPolicy == "" {
 		fapolicydPolicy = models.FapolicydPolicyAuto
 	}
-	fmt.Fprintf(w, "  Fapolicyd policy:     %s\n", fapolicydPolicy)
-	fmt.Fprintf(w, "  Runtime allowlist:    %s\n", joinOrDash(policy.RuntimeAllowlist))
-	fmt.Fprintf(w, "  Default triage prompt: %s\n", orDash(policy.DefaultTriagePrompt))
-	fmt.Fprintf(w, "  Canary paths:         %s\n", joinOrDash(policy.CanaryPaths))
+	fmt.Fprintf(w, "  Fapolicyd policy:     %s\n  Runtime allowlist:    %s\n  Default triage prompt: %s\n  Canary paths:         %s\n", fapolicydPolicy, joinOrDash(policy.RuntimeAllowlist), orDash(policy.DefaultTriagePrompt), joinOrDash(policy.CanaryPaths))
+	stormWindow, stormThreshold, stormPause := notification.EffectiveStormPolicy(&policy)
+	fmt.Fprintf(w, "  Enforce min alert severity: %s\n  Storm:                window=%ds threshold=%d pause=%ds\n", opsYesNo(policy.EnforceMinAlertSeverity), int(stormWindow.Seconds()), stormThreshold, int(stormPause.Seconds()))
+	fmt.Fprintf(w, "  Notification max attempts: %d\n  Notification retry:   %ds\n  Verification freshness: %ds\n", notification.EffectiveMaxAttempts(&policy), int(notification.EffectiveRetryDelay(&policy).Seconds()), int(notification.EffectiveVerificationFreshness(&policy).Seconds()))
 }
 
 func splitCSVList(raw string) []string {

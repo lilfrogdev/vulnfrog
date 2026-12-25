@@ -212,6 +212,65 @@ func (s *fakeStore) CompleteCaseAlertDelivery(_ context.Context, params store.Co
 	return next, nil
 }
 
+func (f *fakeStore) CancelDeliveryFenced(_ context.Context, itemID string, expectedAttempts int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, item := range f.outbox {
+		if item.ID != itemID {
+			continue
+		}
+		if item.Status != models.DeliveryStatusLeased || (expectedAttempts > 0 && item.Attempts != expectedAttempts) {
+			return store.ErrNotFound
+		}
+		f.outbox = append(f.outbox[:i], f.outbox[i+1:]...)
+		return nil
+	}
+	return store.ErrNotFound
+}
+
+func (f *fakeStore) CancelPendingCaseAlertTriggerFenced(_ context.Context, workspaceID, caseID, channelID, expectedDedupKey, itemID string, expectedAttempts int, _ time.Time) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	removed := false
+	for i, item := range f.outbox {
+		if item.ID != itemID {
+			continue
+		}
+		if item.Status != models.DeliveryStatusLeased || (expectedAttempts > 0 && item.Attempts != expectedAttempts) {
+			return false, store.ErrNotFound
+		}
+		f.outbox = append(f.outbox[:i], f.outbox[i+1:]...)
+		removed = true
+		break
+	}
+	if !removed {
+		return false, store.ErrNotFound
+	}
+	c, ok := f.cases[caseID]
+	if !ok || (c.WorkspaceID != "" && c.WorkspaceID != workspaceID) {
+		return false, nil
+	}
+	states := make(map[string]models.CaseChannelDeliveryState, len(c.DeliveryState)+1)
+	for k, v := range c.DeliveryState {
+		states[k] = v
+	}
+	cur, ok := states[channelID]
+	if !ok || cur.Triggered || cur.TriggerAttempted || cur.Acknowledged || cur.Resolved ||
+		cur.DesiredAction != "trigger" ||
+		(expectedDedupKey != "" && cur.DedupKey != "" && cur.DedupKey != expectedDedupKey) {
+		return false, nil
+	}
+	cur.DesiredAction = ""
+	if cur.LastAction == "" {
+		delete(states, channelID)
+	} else {
+		states[channelID] = cur
+	}
+	c.DeliveryState = states
+	f.cases[caseID] = c
+	return true, nil
+}
+
 func (f *fakeStore) seedOpenCaseFinding(caseID string, severity models.Severity) models.Finding {
 	finding := testFinding(severity)
 	finding.ID = "fnd_" + caseID
@@ -233,7 +292,25 @@ func (f *fakeStore) seedOpenCaseFinding(caseID string, severity models.Severity)
 	return finding
 }
 func (s *fakeStore) GetHost(_ context.Context, workspaceID, hostID string) (*models.Host, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h, ok := s.hosts[hostID]; ok {
+		cp := h
+		return &cp, nil
+	}
 	return &models.Host{ID: hostID, WorkspaceID: workspaceID}, nil
+}
+
+func (s *fakeStore) GetFindingByFingerprint(_ context.Context, workspaceID, fingerprint string) (*models.Finding, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, fnd := range s.findings {
+		if fnd.Fingerprint == fingerprint && (fnd.WorkspaceID == "" || fnd.WorkspaceID == workspaceID) {
+			cp := fnd
+			return &cp, nil
+		}
+	}
+	return nil, store.ErrNotFound
 }
 
 type fakeStormState struct {
@@ -254,6 +331,7 @@ type fakeStore struct {
 	findings           map[string]models.Finding
 	maintenanceWindows []models.MaintenanceWindow
 	storms             map[string]*fakeStormState
+	hosts              map[string]models.Host
 }
 
 func (f *fakeStore) ListCaseFindings(_ context.Context, workspaceID, caseID string, activeOnly bool) ([]models.CaseFinding, error) {
@@ -3079,8 +3157,8 @@ func TestDispatchCaseEscalationUsesCaseDedupKey(t *testing.T) {
 	wantKey := CasePagerDutyDedupKey(models.DefaultWorkspaceID, ch.ID, c.ID, c.Episode)
 
 	open := testFinding(models.SeverityHigh)
-	open.ID = "fnd_open"
-	open.Fingerprint = "fp-open"
+	open.ID = "fnd_case_escalate"
+	open.Fingerprint = "fp_case_escalate"
 	suppressed := testFinding(models.SeverityCritical)
 	suppressed.ID = "fnd_suppressed"
 	suppressed.Fingerprint = "fp-suppressed"

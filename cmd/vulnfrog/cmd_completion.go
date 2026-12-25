@@ -136,18 +136,17 @@ var completionSubcommands = map[string][]completionItem{
 	},
 	"alert": {
 		{"list", "List alert channels"},
-		{"add", "Add an alert channel"},
+		{"create", "Create or update an alert channel"},
 		{"delete", "Delete an alert channel"},
 		{"test", "Send a test alert"},
-		{"events", "Show alert history"},
+		{"history", "Show alert history"},
 	},
 	"wakeup": {
 		{"list", "List wakeups"},
-		{"add", "Add a wakeup"},
-		{"update", "Update a wakeup"},
+		{"create", "Create or update a wakeup"},
 		{"delete", "Delete a wakeup"},
 		{"test", "Send a test wakeup"},
-		{"events", "Show wakeup history"},
+		{"history", "Show wakeup history"},
 	},
 	"bundle": {
 		{"keygen", "Generate a P-256 signing key pair"},
@@ -179,6 +178,12 @@ var completionSubcommands = map[string][]completionItem{
 }
 
 var completionGlobalFlags = []string{"--url", "--key", "--workspace", "--json", "--help"}
+
+var completionCommandFlags = map[string][]string{
+	"alert":  {"--name", "--type", "--min-severity", "--enabled", "--webhook-url", "--routing-key", "--endpoint", "--bot-token", "--chat-id", "--api-base", "--smtp-host", "--smtp-port", "--from", "--to", "--username", "--password", "--secret", "--auth-header", "--host-tag", "--category", "--clear-host-tags", "--clear-categories", "--cooldown", "--inherit-cooldown", "--require-starttls", "--timeout", "--payload-mode", "--id", "--limit"},
+	"wakeup": {"--name", "--type", "--target-url", "--webhook-url", "--min-severity", "--events", "--cooldown", "--max-per-hour", "--include-mcp-token", "--enabled", "--token", "--secret", "--auth-header", "--agent-id", "--wake-mode", "--endpoint-mode", "--deliver", "--prompt-template", "--prompt-file", "--host-tag", "--category", "--clear-host-tags", "--clear-categories", "--repeat-mode", "--timeout", "--payload-mode", "--id", "--limit"},
+	"policy": {"--default-triage-prompt", "--prompt-file", "--canary-paths", "--canary-path", "--runtime-allowlist", "--min-alert-severity", "--alert-severity", "--alert-cooldown", "--cert-warn-days", "--cert-high-days", "--heartbeat-offline", "--enable-osv", "--fedramp-mode", "--compliance-baseline", "--fapolicyd-policy", "--enforce-min-alert-severity", "--storm-window", "--storm-threshold", "--storm-pause", "--notification-max-attempts", "--notification-retry-seconds", "--verification-freshness-minutes"},
+}
 
 func (a *cliApp) cmdCompletion(args []string, g globalFlags) int {
 	p := a.newParser("completion", &g)
@@ -223,10 +228,11 @@ func sortedSubcommandKeys() []string {
 
 func completionSubcommandNames(command string) string {
 	items := completionSubcommands[command]
-	names := make([]string, 0, len(items)+len(completionGlobalFlags))
+	names := make([]string, 0, len(items)+len(completionGlobalFlags)+len(completionCommandFlags[command]))
 	for _, item := range items {
 		names = append(names, item.Name)
 	}
+	names = append(names, completionCommandFlags[command]...)
 	names = append(names, completionGlobalFlags...)
 	return strings.Join(names, " ")
 }
@@ -296,10 +302,11 @@ func zshCompletionScript() string {
 	b.WriteString("  fi\n")
 	b.WriteString("  case $cmd in\n")
 	for _, command := range sortedSubcommandKeys() {
-		names := make([]string, 0, len(completionSubcommands[command]))
+		names := make([]string, 0, len(completionSubcommands[command])+len(completionCommandFlags[command]))
 		for _, item := range completionSubcommands[command] {
 			names = append(names, item.Name)
 		}
+		names = append(names, completionCommandFlags[command]...)
 		fmt.Fprintf(&b, "    %s) _values '%s command' %s ;;\n", command, command, strings.Join(names, " "))
 	}
 	b.WriteString("    *) _arguments '--url[Server URL]:URL:_urls' '--key[API key]:KEY:' '--workspace[Workspace ID]:WORKSPACE:' '--json[Emit JSON output]' '--help[Show help]' ;;\n")
@@ -332,6 +339,9 @@ func fishCompletionScript() string {
 			names = append(names, item.Name)
 		}
 		fmt.Fprintf(&b, "complete -c vulnfrog -n '__fish_seen_subcommand_from %s' -a '%s'\n", command, strings.Join(names, " "))
+		if flags := completionCommandFlags[command]; len(flags) > 0 {
+			fmt.Fprintf(&b, "complete -c vulnfrog -n '__fish_seen_subcommand_from %s' -a '%s'\n", command, strings.Join(flags, " "))
+		}
 	}
 	return b.String()
 }

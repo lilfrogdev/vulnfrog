@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -48,15 +49,23 @@ func writeHostTagStoreError(w http.ResponseWriter, err error) {
 	}
 }
 
+func (s *Server) loadHostTagsForWrite(w http.ResponseWriter, r *http.Request, workspaceID, hostID string) (map[string]string, bool) {
+	previous, err := s.store.GetHostTags(r.Context(), workspaceID, hostID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "host not found")
+		return nil, false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load host tags")
+		return nil, false
+	}
+	return previous, true
+}
+
 func (s *Server) handleGetHostTags(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	hostID := r.PathValue("id")
-	tags, err := s.store.GetHostTags(r.Context(), p.WorkspaceID, hostID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "host not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to load host tags")
+	tags, ok := s.loadHostTagsForWrite(w, r, p.WorkspaceID, hostID)
+	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"host_id": hostID, "tags": tags})
@@ -79,10 +88,17 @@ func (s *Server) handlePutHostTags(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	hostID := r.PathValue("id")
+	previous, ok := s.loadHostTagsForWrite(w, r, p.WorkspaceID, hostID)
+	if !ok {
+		return
+	}
 	tags, err := s.store.SetHostTags(r.Context(), p.WorkspaceID, hostID, *req.Tags, time.Now().UTC())
 	if err != nil {
 		writeHostTagStoreError(w, err)
 		return
+	}
+	if !maps.Equal(previous, tags) {
+		_ = s.enqueueRouteRecheckSweep(r.Context(), p.WorkspaceID, hostID, "", "", "host_tags")
 	}
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "host.tags.update", "host", hostID, "success", "replaced server host tags")
 	writeJSON(w, http.StatusOK, map[string]any{"host_id": hostID, "tags": tags})
@@ -118,10 +134,17 @@ func (s *Server) handlePatchHostTags(w http.ResponseWriter, r *http.Request, p *
 		}
 	}
 	hostID := r.PathValue("id")
+	previous, ok := s.loadHostTagsForWrite(w, r, p.WorkspaceID, hostID)
+	if !ok {
+		return
+	}
 	tags, err := s.store.UpdateHostTags(r.Context(), p.WorkspaceID, hostID, req.Set, req.Unset, time.Now().UTC())
 	if err != nil {
 		writeHostTagStoreError(w, err)
 		return
+	}
+	if !maps.Equal(previous, tags) {
+		_ = s.enqueueRouteRecheckSweep(r.Context(), p.WorkspaceID, hostID, "", "", "host_tags")
 	}
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "host.tags.update", "host", hostID, "success", "updated host tags")
 	writeJSON(w, http.StatusOK, map[string]any{"host_id": hostID, "tags": tags})
@@ -134,12 +157,7 @@ func (s *Server) handleDeleteHostTag(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, err := s.store.GetHost(r.Context(), p.WorkspaceID, hostID); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "host not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to load host")
+	if _, ok := s.loadHostTagsForWrite(w, r, p.WorkspaceID, hostID); !ok {
 		return
 	}
 	tags, err := s.store.DeleteHostTag(r.Context(), p.WorkspaceID, hostID, key)
@@ -151,6 +169,7 @@ func (s *Server) handleDeleteHostTag(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusInternalServerError, "unable to delete host tag")
 		return
 	}
+	_ = s.enqueueRouteRecheckSweep(r.Context(), p.WorkspaceID, hostID, "", "", "host_tags")
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "host.tags.update", "host", hostID, "success", "deleted host tag "+key)
 	writeJSON(w, http.StatusOK, map[string]any{"host_id": hostID, "tags": tags})
 }

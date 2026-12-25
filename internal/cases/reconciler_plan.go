@@ -3,6 +3,7 @@ package cases
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
@@ -114,12 +115,13 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 	outboxItems := make([]models.DeliveryOutboxItem, 0)
 	retiredIDs := make(map[string]bool)
 	retiredList := make([]string, 0)
-	enqueueCaseOpened := func(caseID string, episode int, severity models.Severity, dedupeKey string) error {
+	enqueueCaseOpened := func(caseID string, episode int, severity models.Severity, dedupeKey string, routeRecheck bool) error {
 		payloadJSON, marshalErr := json.Marshal(CaseOpenedOutboxPayload{
 			CaseID:       caseID,
 			HostID:       hostID,
 			Episode:      episode,
 			OpenSeverity: severity,
+			RouteRecheck: routeRecheck,
 		})
 		if marshalErr != nil {
 			return marshalErr
@@ -156,6 +158,8 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 				updated.Severity = g.Severity
 				updated.MemberHash = append([]byte(nil), g.MemberHash...)
 				updated.MemberHashHex = g.MemberHashHex
+				routeInputsHash := computeRouteInputsHash(g.Findings, host.Tags)
+				updated.RouteInputsHash = routeInputsHash
 				updated.LastSeenMs = nowMs
 				updated.UpdatedMs = nowMs
 				updated.ActiveFindingCount = len(g.Findings)
@@ -167,6 +171,7 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 					updated.AcceptedUntilMs = nil
 					reopenedIDs = append(reopenedIDs, updated.ID)
 				}
+				reopenedFromAcceptedRisk := active.State == models.CaseStateAcceptedRisk && updated.State == models.CaseStateOpen
 				openFindings := openFindingsOnly(g.Findings)
 				openSeverity := findingsOpenSeverity(openFindings)
 				notifiedSeverity := active.OpenNotifiedSeverity
@@ -180,17 +185,28 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 					updated.State != models.CaseStateClosed &&
 					len(openFindings) > 0 &&
 					models.SeverityRank(openSeverity) > models.SeverityRank(notifiedSeverity)
+				routeInputsChanged := active.OpenNotified &&
+					updated.State != models.CaseStateAcceptedRisk &&
+					updated.State != models.CaseStateVerified &&
+					updated.State != models.CaseStateClosed &&
+					len(openFindings) > 0 &&
+					(reopenedFromAcceptedRisk || active.RouteInputsHash != routeInputsHash)
 				if needsInitialOpen || severityEscalated {
 					dedupeKey := "case_opened:" + updated.ID
 					if severityEscalated {
 						dedupeKey += ":severity:" + string(openSeverity)
 					}
-					if err := enqueueCaseOpened(updated.ID, updated.Episode, openSeverity, dedupeKey); err != nil {
+					if err := enqueueCaseOpened(updated.ID, updated.Episode, openSeverity, dedupeKey, false); err != nil {
 						return nil, err
 					}
 					if severityEscalated || active.MemberHashHex != g.MemberHashHex {
 						openedPlans[updated.ID] = openedCasePlan{findings: openFindings, severity: openSeverity}
 						notifyOpenedIDs = append(notifyOpenedIDs, updated.ID)
+					}
+				} else if routeInputsChanged {
+					dedupeKey := "case_opened:" + updated.ID + ":route_recheck:" + strconv.FormatInt(updated.Version+1, 10) + ":" + routeInputsHash
+					if err := enqueueCaseOpened(updated.ID, updated.Episode, openSeverity, dedupeKey, true); err != nil {
+						return nil, err
 					}
 				}
 				for i := range caseFindingsList {
@@ -221,6 +237,7 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 			Version:            0,
 			MemberHash:         append([]byte(nil), g.MemberHash...),
 			MemberHashHex:      g.MemberHashHex,
+			RouteInputsHash:    computeRouteInputsHash(g.Findings, host.Tags),
 			CreatedMs:          nowMs,
 			UpdatedMs:          nowMs,
 			LastSeenMs:         nowMs,
@@ -239,12 +256,13 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 		openSeverity := findingsOpenSeverity(openFindings)
 		openedPlans[newCase.ID] = openedCasePlan{findings: openFindings, severity: openSeverity}
 		if len(openFindings) > 0 {
-			if err := enqueueCaseOpened(newCase.ID, episode, openSeverity, "case_opened:"+newCase.ID); err != nil {
+			if err := enqueueCaseOpened(newCase.ID, episode, openSeverity, "case_opened:"+newCase.ID, false); err != nil {
 				return nil, err
 			}
 			notifyOpenedIDs = append(notifyOpenedIDs, newCase.ID)
 		}
 	}
+	emptyRouteHash := computeRouteInputsHash(nil, host.Tags)
 	for _, c := range existingActive {
 		if c.ClosedMs != nil || c.DetachedMs != nil {
 			continue
@@ -257,18 +275,22 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 				continue
 			}
 		}
-		if c.State == models.CaseStateAcceptedRisk && (c.AcceptedUntilMs == nil || nowMs >= *c.AcceptedUntilMs) {
+		expiredRisk := c.State == models.CaseStateAcceptedRisk && (c.AcceptedUntilMs == nil || nowMs >= *c.AcceptedUntilMs)
+		if c.State != models.CaseStateVerified && c.ResolutionKind != models.CaseResolutionVerified && (expiredRisk || c.RouteInputsHash != emptyRouteHash) {
 			updated := c
-			updated.State = models.CaseStateOpen
-			updated.AcceptedUntilMs = nil
-			updated.UpdatedMs = nowMs
+			if expiredRisk {
+				updated.State = models.CaseStateOpen
+				updated.AcceptedUntilMs = nil
+				reopenedIDs = append(reopenedIDs, c.ID)
+				updatedIDs[c.ID] = true
+			}
+			updated.RouteInputsHash = emptyRouteHash
 			updated.ActiveFindingCount = 0
+			updated.UpdatedMs = nowMs
 			updated.DeliveryState = nil
 			updated.DeliveryStateJSON = ""
 			upserts = append(upserts, updated)
-			updatedIDs[c.ID] = true
 			plannedByID[c.ID] = updated
-			reopenedIDs = append(reopenedIDs, c.ID)
 		}
 		// Deactivate findings without closing the case; verification or manual resolution closes it.
 		caseFindings[c.ID] = []models.CaseFinding{}

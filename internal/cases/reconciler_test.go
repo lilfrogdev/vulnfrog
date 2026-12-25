@@ -2889,3 +2889,479 @@ func TestReconcilerPendingBatchCursorRotatesPastFailures(t *testing.T) {
 		t.Fatalf("wrap-around batch = count %d err %v, want persistent failures retried", count, err)
 	}
 }
+
+func TestComputeRouteInputsHashDeterministicOpenOnly(t *testing.T) {
+	base := []models.Finding{
+		{ID: "f2", Category: models.CategoryCVE, Status: models.FindingStatusOpen, Severity: models.SeverityHigh},
+		{ID: "f1", Category: models.CategoryExposure, Status: models.FindingStatusOpen, Severity: models.SeverityCritical},
+	}
+	hash := ComputeRouteInputsHash(base)
+	if len(hash) != 64 {
+		t.Fatalf("hash length = %d, want 64", len(hash))
+	}
+	reversed := []models.Finding{base[1], base[0]}
+	if got := ComputeRouteInputsHash(reversed); got != hash {
+		t.Fatalf("order-dependent hash: %s != %s", got, hash)
+	}
+	if base[0].ID != "f2" {
+		t.Fatalf("input slice mutated: %+v", base)
+	}
+	for _, status := range []models.FindingStatus{models.FindingStatusSuppressed, models.FindingStatusResolved} {
+		withNonOpen := append([]models.Finding(nil), base...)
+		withNonOpen = append(withNonOpen, models.Finding{ID: "f3", Category: models.CategoryCVE, Status: status, Severity: models.SeverityCritical})
+		if got := ComputeRouteInputsHash(withNonOpen); got != hash {
+			t.Fatalf("%s finding changed hash: %s != %s", status, got, hash)
+		}
+	}
+	mutations := []struct {
+		name   string
+		mutate func([]models.Finding)
+	}{
+		{"id", func(f []models.Finding) { f[0].ID = "f2-changed" }},
+		{"category", func(f []models.Finding) { f[0].Category = models.CategoryTLS }},
+		{"severity", func(f []models.Finding) { f[0].Severity = models.SeverityLow }},
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := append([]models.Finding(nil), base...)
+			tc.mutate(changed)
+			if got := ComputeRouteInputsHash(changed); got == hash {
+				t.Fatalf("changing open finding %s did not change hash %s", tc.name, got)
+			}
+		})
+	}
+	memberBefore := memberHashForTarget(base, models.CaseTarget{})
+	_ = ComputeRouteInputsHash(base)
+	memberAfter := memberHashForTarget(base, models.CaseTarget{})
+	if !bytes.Equal(memberBefore, memberAfter) {
+		t.Fatalf("route hash altered member hash: %x != %x", memberBefore, memberAfter)
+	}
+}
+
+func TestReconcilerRouteRecheckOnNewOpenMember(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	var openedCalls int
+	rec := env.newReconciler(func(o *ReconcilerOptions) {
+		o.OnCaseOpened = func(ctx context.Context, workspaceID string, host models.Host, c models.Case, findings []models.Finding) {
+			openedCalls++
+		}
+	})
+	critical := opensslFinding("fp-openssl-critical", "CVE-2026-0001")
+	critical.Severity = models.SeverityCritical
+	env.now = env.baseTime
+	env.ingestSnapshot("snap_critical", opensslPackages("1.0.0"), []models.Finding{critical})
+	env.now = env.baseTime.Add(time.Minute)
+	first, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	if len(first.OpenedCases) != 1 || openedCalls != 1 {
+		t.Fatalf("initial opened=%d calls=%d", len(first.OpenedCases), openedCalls)
+	}
+	caseID := first.OpenedCases[0].ID
+	findings, err := env.store.ListFindings(env.ctx, env.ws, store.FindingFilter{HostID: env.hostID})
+	if err != nil {
+		t.Fatalf("list findings: %v", err)
+	}
+	initialHash := ComputeRouteInputsHash(findings)
+	opened, err := env.store.GetCase(env.ctx, env.ws, caseID)
+	if err != nil {
+		t.Fatalf("get opened case: %v", err)
+	}
+	if opened.RouteInputsHash != initialHash {
+		t.Fatalf("opened route hash = %q, want %q", opened.RouteInputsHash, initialHash)
+	}
+	items, err := env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+	if err != nil || len(items) != 1 || items[0].DedupeKey != "case_opened:"+caseID {
+		t.Fatalf("initial case_opened outbox = %+v, %v", items, err)
+	}
+	var initialPayload CaseOpenedOutboxPayload
+	if err := json.Unmarshal([]byte(items[0].PayloadJSON), &initialPayload); err != nil {
+		t.Fatalf("decode initial payload: %v", err)
+	}
+	if initialPayload.RouteRecheck || initialPayload.OpenSeverity != models.SeverityCritical {
+		t.Fatalf("initial payload = %+v", initialPayload)
+	}
+	if err := env.store.MarkDeliverySucceeded(env.ctx, items[0].ID, env.now.Add(2*time.Second)); err != nil {
+		t.Fatalf("mark initial delivered: %v", err)
+	}
+	if _, err := env.store.PruneDeliveryOutbox(env.ctx, env.now.Add(time.Hour)); err != nil {
+		t.Fatalf("prune initial outbox: %v", err)
+	}
+
+	high := opensslFinding("fp-openssl-high", "CVE-2026-0002")
+	high.Severity = models.SeverityHigh
+	env.now = env.baseTime.Add(2*time.Minute + 30*time.Second)
+	env.ingestSnapshot("snap_member_added", opensslPackages("1.0.0"), []models.Finding{critical, high})
+	env.now = env.baseTime.Add(3 * time.Minute)
+	second, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil {
+		t.Fatalf("member added reconcile: %v", err)
+	}
+	if len(second.OpenedCases) != 0 || openedCalls != 1 {
+		t.Fatalf("member added opened=%d calls=%d, want no new case or callback", len(second.OpenedCases), openedCalls)
+	}
+	findings, err = env.store.ListFindings(env.ctx, env.ws, store.FindingFilter{HostID: env.hostID})
+	if err != nil {
+		t.Fatalf("list findings after add: %v", err)
+	}
+	newHash := ComputeRouteInputsHash(findings)
+	if newHash == initialHash {
+		t.Fatalf("route hash did not change after member add: %s", newHash)
+	}
+	updated, err := env.store.GetCase(env.ctx, env.ws, caseID)
+	if err != nil {
+		t.Fatalf("get updated case: %v", err)
+	}
+	if updated.RouteInputsHash != newHash {
+		t.Fatalf("updated route hash = %q, want %q", updated.RouteInputsHash, newHash)
+	}
+	if !updated.OpenNotified || updated.OpenNotifiedSeverity != models.SeverityCritical {
+		t.Fatalf("updated notify state notified=%v severity=%q, want unchanged critical", updated.OpenNotified, updated.OpenNotifiedSeverity)
+	}
+	items, err = env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("route recheck outbox = %+v, %v", items, err)
+	}
+	if want := "case_opened:" + caseID + ":route_recheck:2:" + newHash; items[0].DedupeKey != want {
+		t.Fatalf("route recheck dedupe key = %q, want %q", items[0].DedupeKey, want)
+	}
+	var recheckPayload CaseOpenedOutboxPayload
+	if err := json.Unmarshal([]byte(items[0].PayloadJSON), &recheckPayload); err != nil {
+		t.Fatalf("decode route recheck payload: %v", err)
+	}
+	if !recheckPayload.RouteRecheck || recheckPayload.CaseID != caseID || recheckPayload.HostID != env.hostID ||
+		recheckPayload.Episode != 1 || recheckPayload.OpenSeverity != models.SeverityCritical {
+		t.Fatalf("route recheck payload = %+v", recheckPayload)
+	}
+	if err := env.store.MarkDeliverySucceeded(env.ctx, items[0].ID, env.now.Add(2*time.Second)); err != nil {
+		t.Fatalf("mark route recheck delivered: %v", err)
+	}
+	if _, err := env.store.PruneDeliveryOutbox(env.ctx, env.now.Add(time.Hour)); err != nil {
+		t.Fatalf("prune route recheck outbox: %v", err)
+	}
+
+	env.now = env.baseTime.Add(4 * time.Minute)
+	third, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil {
+		t.Fatalf("idempotent reconcile: %v", err)
+	}
+	if len(third.OpenedCases) != 0 || openedCalls != 1 {
+		t.Fatalf("idempotent opened=%d calls=%d", len(third.OpenedCases), openedCalls)
+	}
+	items, err = env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("idempotent case_opened outbox = %+v, %v, want none", items, err)
+	}
+	reloaded, err := env.store.GetCase(env.ctx, env.ws, caseID)
+	if err != nil {
+		t.Fatalf("get reloaded case: %v", err)
+	}
+	if reloaded.RouteInputsHash != newHash || reloaded.OpenNotified != updated.OpenNotified ||
+		reloaded.OpenNotifiedSeverity != updated.OpenNotifiedSeverity {
+		t.Fatalf("reloaded case = %+v, want unchanged route and notify state", reloaded)
+	}
+}
+
+func TestReconcilerRouteRecheckRecurringTransitionsDoNotCollide(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	rec := env.newReconciler()
+	critical := opensslFinding("fp-openssl-critical", "CVE-2026-0001")
+	critical.Severity = models.SeverityCritical
+	high := opensslFinding("fp-openssl-high", "CVE-2026-0002")
+	high.Severity = models.SeverityHigh
+
+	claimOne := func(stage string) models.DeliveryOutboxItem {
+		t.Helper()
+		items, err := env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("%s outbox = %+v, %v", stage, items, err)
+		}
+		if err := env.store.MarkDeliverySucceeded(env.ctx, items[0].ID, env.now.Add(2*time.Second)); err != nil {
+			t.Fatalf("mark %s delivered: %v", stage, err)
+		}
+		return items[0]
+	}
+	routeHash := func() string {
+		t.Helper()
+		findings, err := env.store.ListFindings(env.ctx, env.ws, store.FindingFilter{HostID: env.hostID})
+		if err != nil {
+			t.Fatalf("list findings: %v", err)
+		}
+		return ComputeRouteInputsHash(findings)
+	}
+
+	env.now = env.baseTime
+	env.ingestSnapshot("snap_route_a1", opensslPackages("1.0.0"), []models.Finding{critical})
+	env.now = env.baseTime.Add(time.Minute)
+	first, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	if len(first.OpenedCases) != 1 {
+		t.Fatalf("initial opened cases = %+v", first.OpenedCases)
+	}
+	caseID := first.OpenedCases[0].ID
+	hashA := routeHash()
+	initial := claimOne("initial")
+	if initial.DedupeKey != "case_opened:"+caseID {
+		t.Fatalf("initial dedupe key = %q", initial.DedupeKey)
+	}
+
+	env.now = env.baseTime.Add(2 * time.Minute)
+	env.ingestSnapshot("snap_route_b1", opensslPackages("1.0.0"), []models.Finding{critical, high})
+	env.now = env.baseTime.Add(2*time.Minute + 30*time.Second)
+	if _, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil); err != nil {
+		t.Fatalf("first branch reconcile: %v", err)
+	}
+	hashB := routeHash()
+	if hashB == hashA {
+		t.Fatalf("route hash did not change after adding member: %s", hashB)
+	}
+	itemB1 := claimOne("first branch")
+	wantB1 := "case_opened:" + caseID + ":route_recheck:2:" + hashB
+	if itemB1.DedupeKey != wantB1 {
+		t.Fatalf("first branch dedupe key = %q, want %q", itemB1.DedupeKey, wantB1)
+	}
+	var payloadB1 CaseOpenedOutboxPayload
+	if err := json.Unmarshal([]byte(itemB1.PayloadJSON), &payloadB1); err != nil || !payloadB1.RouteRecheck {
+		t.Fatalf("first branch payload = %+v, %v", payloadB1, err)
+	}
+
+	env.now = env.baseTime.Add(3 * time.Minute)
+	env.ingestSnapshot("snap_route_a2", opensslPackages("1.0.0"), []models.Finding{critical})
+	env.now = env.baseTime.Add(3*time.Minute + 30*time.Second)
+	if _, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil); err != nil {
+		t.Fatalf("return branch reconcile: %v", err)
+	}
+	hashA2 := routeHash()
+	if hashA2 != hashA {
+		t.Fatalf("returned route hash = %q, want %q", hashA2, hashA)
+	}
+	itemA2 := claimOne("return branch")
+	wantA2 := "case_opened:" + caseID + ":route_recheck:3:" + hashA
+	if itemA2.DedupeKey != wantA2 {
+		t.Fatalf("return branch dedupe key = %q, want %q", itemA2.DedupeKey, wantA2)
+	}
+
+	env.now = env.baseTime.Add(4 * time.Minute)
+	env.ingestSnapshot("snap_route_b2", opensslPackages("1.0.0"), []models.Finding{critical, high})
+	env.now = env.baseTime.Add(4*time.Minute + 30*time.Second)
+	if _, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil); err != nil {
+		t.Fatalf("second branch reconcile: %v", err)
+	}
+	hashB2 := routeHash()
+	if hashB2 != hashB {
+		t.Fatalf("second branch route hash = %q, want %q", hashB2, hashB)
+	}
+	itemB2 := claimOne("second branch")
+	wantB2 := "case_opened:" + caseID + ":route_recheck:4:" + hashB
+	if itemB2.DedupeKey != wantB2 {
+		t.Fatalf("second branch dedupe key = %q, want %q", itemB2.DedupeKey, wantB2)
+	}
+	if itemB2.DedupeKey == itemB1.DedupeKey {
+		t.Fatalf("second branch collided with first branch dedupe key %q", itemB1.DedupeKey)
+	}
+	var payloadB2 CaseOpenedOutboxPayload
+	if err := json.Unmarshal([]byte(itemB2.PayloadJSON), &payloadB2); err != nil || !payloadB2.RouteRecheck {
+		t.Fatalf("second branch payload = %+v, %v", payloadB2, err)
+	}
+	reloaded, err := env.store.GetCase(env.ctx, env.ws, caseID)
+	if err != nil {
+		t.Fatalf("get case after recurring transitions: %v", err)
+	}
+	if reloaded.RouteInputsHash != hashB || !reloaded.OpenNotified || reloaded.OpenNotifiedSeverity != models.SeverityCritical {
+		t.Fatalf("reloaded case = %+v", reloaded)
+	}
+}
+
+func TestReconcilerRouteRecheckAfterEmptyTransition(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	rec := env.newReconciler()
+	critical := opensslFinding("fp-openssl-critical", "CVE-2026-0001")
+	critical.Severity = models.SeverityCritical
+	env.now = env.baseTime
+	env.ingestSnapshot("snap_a", opensslPackages("1.0.0"), []models.Finding{critical})
+	env.now = env.baseTime.Add(time.Minute)
+	first, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil || len(first.OpenedCases) != 1 {
+		t.Fatalf("initial reconcile = %+v, %v", first, err)
+	}
+	caseID := first.OpenedCases[0].ID
+	findings, err := env.store.ListFindings(env.ctx, env.ws, store.FindingFilter{HostID: env.hostID})
+	if err != nil {
+		t.Fatalf("list initial findings: %v", err)
+	}
+	initialHash := ComputeRouteInputsHash(findings)
+	opened, err := env.store.GetCase(env.ctx, env.ws, caseID)
+	if err != nil {
+		t.Fatalf("get opened case: %v", err)
+	}
+	if opened.RouteInputsHash != initialHash || !opened.OpenNotified {
+		t.Fatalf("opened case hash=%q notified=%v", opened.RouteInputsHash, opened.OpenNotified)
+	}
+	initialMemberHash := append([]byte(nil), opened.MemberHash...)
+	items, err := env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+	if err != nil || len(items) != 1 || items[0].DedupeKey != "case_opened:"+caseID {
+		t.Fatalf("initial outbox = %+v, %v", items, err)
+	}
+	if err := env.store.MarkDeliverySucceeded(env.ctx, items[0].ID, env.now.Add(2*time.Second)); err != nil {
+		t.Fatalf("mark initial delivered: %v", err)
+	}
+
+	env.now = env.baseTime.Add(2 * time.Minute)
+	env.ingestSnapshot("snap_a_empty", opensslPackages("1.0.0"), nil)
+	env.now = env.baseTime.Add(2*time.Minute + 10*time.Second)
+	second, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil || len(second.OpenedCases) != 0 {
+		t.Fatalf("empty reconcile = %+v, %v", second, err)
+	}
+	emptied, err := env.store.GetCase(env.ctx, env.ws, caseID)
+	if err != nil {
+		t.Fatalf("get emptied case: %v", err)
+	}
+	emptyHash := ComputeRouteInputsHash(nil)
+	if emptied.RouteInputsHash != emptyHash || emptied.ActiveFindingCount != 0 || !bytes.Equal(emptied.MemberHash, initialMemberHash) {
+		t.Fatalf("emptied case hash=%q empty=%q count=%d memberMatch=%v", emptied.RouteInputsHash, emptyHash, emptied.ActiveFindingCount, bytes.Equal(emptied.MemberHash, initialMemberHash))
+	}
+	items, err = env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("empty transition outbox = %+v, %v, want none", items, err)
+	}
+
+	returned := opensslFinding("fp-openssl-critical", "CVE-2026-0001")
+	returned.Severity = models.SeverityCritical
+	env.now = env.baseTime.Add(3 * time.Minute)
+	env.ingestSnapshot("snap_a_return", opensslPackages("1.0.0"), []models.Finding{returned})
+	env.now = env.baseTime.Add(3*time.Minute + 10*time.Second)
+	third, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil || len(third.OpenedCases) != 0 {
+		t.Fatalf("return reconcile = %+v, %v", third, err)
+	}
+	reloaded, err := env.store.GetCase(env.ctx, env.ws, caseID)
+	if err != nil {
+		t.Fatalf("get returned case: %v", err)
+	}
+	if reloaded.RouteInputsHash != initialHash {
+		t.Fatalf("returned route hash = %q, want %q", reloaded.RouteInputsHash, initialHash)
+	}
+	items, err = env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("return route_recheck outbox = %+v, %v", items, err)
+	}
+	wantKey := "case_opened:" + caseID + ":route_recheck:" + fmt.Sprintf("%d", reloaded.Version) + ":" + initialHash
+	if items[0].DedupeKey != wantKey {
+		t.Fatalf("return dedupe key = %q, want %q", items[0].DedupeKey, wantKey)
+	}
+	var payload CaseOpenedOutboxPayload
+	if err := json.Unmarshal([]byte(items[0].PayloadJSON), &payload); err != nil {
+		t.Fatalf("decode return payload: %v", err)
+	}
+	if !payload.RouteRecheck || payload.CaseID != caseID || payload.HostID != env.hostID || payload.Episode != 1 {
+		t.Fatalf("return payload = %+v", payload)
+	}
+}
+
+func TestReconcilerRouteRecheckOnExpiredAcceptedRisk(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	rec := env.newReconciler()
+	critical := opensslFinding("fp-openssl-critical", "CVE-2026-0001")
+	critical.Severity = models.SeverityCritical
+	env.now = env.baseTime
+	env.ingestSnapshot("snap_vuln", opensslPackages("1.0.0"), []models.Finding{critical})
+	env.now = env.baseTime.Add(time.Minute)
+	first, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil || len(first.OpenedCases) != 1 {
+		t.Fatalf("initial reconcile = %+v, %v", first, err)
+	}
+	caseID := first.OpenedCases[0].ID
+	items, err := env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+	if err != nil || len(items) != 1 || items[0].DedupeKey != "case_opened:"+caseID {
+		t.Fatalf("initial outbox = %+v, %v", items, err)
+	}
+	if err := env.store.MarkDeliverySucceeded(env.ctx, items[0].ID, env.now.Add(2*time.Second)); err != nil {
+		t.Fatalf("mark initial delivered: %v", err)
+	}
+	until := env.now.Add(10 * time.Minute).UnixMilli()
+	if _, err := env.store.AcceptCaseRisk(env.ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID:         env.ws,
+		CaseID:              caseID,
+		ExpectedCaseVersion: first.OpenedCases[0].Version,
+		Actor:               "alice",
+		Reason:              "temporary exposure",
+		AcceptedUntilMs:     &until,
+		NowMs:               env.now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("accept risk: %v", err)
+	}
+	accepted, err := env.store.GetCase(env.ctx, env.ws, caseID)
+	if err != nil || accepted.State != models.CaseStateAcceptedRisk || !accepted.OpenNotified {
+		t.Fatalf("accepted case = %+v, %v", accepted, err)
+	}
+	env.now = time.UnixMilli(until + 1).UTC()
+	second, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+	if err != nil || len(second.OpenedCases) != 0 {
+		t.Fatalf("expiry reconcile = %+v, %v", second, err)
+	}
+	reopened, err := env.store.GetCase(env.ctx, env.ws, caseID)
+	if err != nil || reopened.State != models.CaseStateOpen || reopened.RouteInputsHash != accepted.RouteInputsHash {
+		t.Fatalf("reopened case = %+v, %v", reopened, err)
+	}
+	items, err = env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expiry route_recheck outbox = %+v, %v", items, err)
+	}
+	wantKey := "case_opened:" + caseID + ":route_recheck:" + fmt.Sprintf("%d", reopened.Version) + ":" + reopened.RouteInputsHash
+	if items[0].DedupeKey != wantKey {
+		t.Fatalf("expiry dedupe key = %q, want %q", items[0].DedupeKey, wantKey)
+	}
+	var payload CaseOpenedOutboxPayload
+	if err := json.Unmarshal([]byte(items[0].PayloadJSON), &payload); err != nil {
+		t.Fatalf("decode expiry payload: %v", err)
+	}
+	if !payload.RouteRecheck || payload.CaseID != caseID || payload.HostID != env.hostID || payload.Episode != 1 {
+		t.Fatalf("expiry payload = %+v", payload)
+	}
+}
+
+func TestReconcilerVerificationFreshnessPolicyStricterOnly(t *testing.T) {
+	tests := []struct {
+		name     string
+		minutes  int
+		age      time.Duration
+		verified bool
+		reason   string
+	}{
+		{"stricter policy accepts 3 minute snapshot", 5, 3 * time.Minute, true, ""},
+		{"stricter policy rejects 7 minute snapshot", 5, 7 * time.Minute, false, "stale_or_skewed_evidence"},
+		{"over ceiling policy clamps and rejects 16 minute snapshot", 30, 16 * time.Minute, false, "stale_or_skewed_evidence"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newReconcilerTestEnv(t)
+			rec := env.newReconciler(func(o *ReconcilerOptions) {
+				o.FreshObservation = env.freshPackagesObservation
+			})
+			fixture := env.openAndDeploy(t, rec)
+			policy := models.DefaultPolicy(env.ws)
+			policy.VerificationFreshnessMinutes = &tc.minutes
+			policy.UpdatedAt = env.baseTime
+			if err := env.store.UpsertPolicy(env.ctx, policy); err != nil {
+				t.Fatalf("upsert policy: %v", err)
+			}
+			env.now = env.deployAt.Add(tc.age)
+			env.ingestSnapshot("snap_patched", opensslPackages("3.0.1"), nil)
+			res, err := rec.ReconcileHost(env.ctx, env.ws, env.hostID, nil)
+			if err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			if tc.verified {
+				if len(res.VerifiedCases) != 1 || len(res.BlockedCases) != 0 || len(res.Proofs) != 1 {
+					t.Fatalf("verified result = %+v", res)
+				}
+				return
+			}
+			assertVerificationBlocked(t, env, res, fixture.caseID, tc.reason)
+		})
+	}
+}
