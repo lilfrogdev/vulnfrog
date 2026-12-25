@@ -263,7 +263,7 @@ endef
 
 export BUILD_ARCHIVES_PY
 
-.PHONY: all build build-go build-linux build-windows build-archives test test-cli verify-reproducible demo demo-start demo-stop clean
+.PHONY: all build build-go build-linux build-windows build-archives test test-cli verify-reproducible clean
 
 all: build
 
@@ -307,29 +307,6 @@ test-cli: build
 
 verify-reproducible:
 	./scripts/verify-reproducible.sh
-
-demo: build
-	@rm -rf /tmp/vulnfrog-demo.db /tmp/vulnfrog-demo.db-wal /tmp/vulnfrog-demo.db-shm /tmp/vulnfrog-demo-logs
-	./$(BIN_DIR)/vulnfrog serve --demo --db /tmp/vulnfrog-demo.db --log-dir /tmp/vulnfrog-demo-logs --listen 127.0.0.1:8080 --base-url http://127.0.0.1:8080
-
-demo-start: build demo-stop
-	@rm -rf /tmp/vulnfrog-demo.db /tmp/vulnfrog-demo.db-wal /tmp/vulnfrog-demo.db-shm /tmp/vulnfrog-demo-logs
-	@nohup ./$(BIN_DIR)/vulnfrog serve --demo --db /tmp/vulnfrog-demo.db --log-dir /tmp/vulnfrog-demo-logs --listen 127.0.0.1:8080 --base-url http://127.0.0.1:8080 </dev/null >/tmp/vulnfrog-demo.log 2>&1 & \
-		echo $$! > /tmp/vulnfrog-demo.pid
-	@for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
-		curl -fsS http://localhost:8080/api/v1/health >/dev/null 2>&1 && break; \
-		sleep 0.2; \
-	done
-	@curl -fsS http://localhost:8080/api/v1/health >/dev/null || (cat /tmp/vulnfrog-demo.log; exit 1)
-	@cat /tmp/vulnfrog-demo.log
-	@echo "PID: $$(cat /tmp/vulnfrog-demo.pid)  Logs: /tmp/vulnfrog-demo.log  Stop: make demo-stop"
-
-demo-stop:
-	@if [ -f /tmp/vulnfrog-demo.pid ]; then \
-		pid=$$(cat /tmp/vulnfrog-demo.pid); \
-		if kill -0 "$$pid" 2>/dev/null; then kill "$$pid"; fi; \
-		rm -f /tmp/vulnfrog-demo.pid; \
-	fi
 
 clean:
 	rm -rf $(BIN_DIR)

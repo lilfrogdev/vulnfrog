@@ -106,8 +106,8 @@ func newWave1MCPTestServer(t *testing.T) (*Server, *sqlite.SQLiteStore, *auth.Lo
 		Store: wrapped,
 		Auth:  a,
 		Triage: analyzer.NewTriageEngine(analyzer.TriageOptions{
-			DemoFixtures: analyzer.DefaultDemoAdvisories(),
-			OfflineOnly:  true,
+			StaticAdvisories: mcpTestStaticAdvisories(),
+			OfflineOnly:      true,
 		}),
 		BaseURL: "https://vulnfrog.test",
 	})

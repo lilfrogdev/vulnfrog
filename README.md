@@ -25,8 +25,10 @@ Vulnfrog turns your Linux servers, configurations, and runtime activity into liv
 # Install CLI and server (Linux and macOS)
 curl -fsSL https://vulnfrog.com/install.sh | sh
 
-# Try it locally in 10 seconds with a seeded demo fleet
-vulnfrog serve --demo
+# Run a local server on loopback
+export VULNFROG_SESSION_SECRET=$(openssl rand -hex 32)
+vulnfrog server init --db ./vulnfrog.db --base-url http://127.0.0.1:8080 --email ops@example.com
+vulnfrog serve --db ./vulnfrog.db --listen 127.0.0.1:8080 --base-url http://127.0.0.1:8080
 
 # Or deploy to a VPS over SSH with built-in Let's Encrypt TLS
 # (v0.20.0+ adds --profile vps-web for hardened defaults and local agent install)

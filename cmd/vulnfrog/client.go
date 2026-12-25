@@ -49,7 +49,6 @@ type HealthResponse struct {
 	Status               string   `json:"status"`
 	Version              string   `json:"version"`
 	Mode                 string   `json:"mode"`
-	DemoMode             bool     `json:"demo_mode"`
 	FIPSBuild            bool     `json:"fips_build"`
 	FIPSEnabled          *bool    `json:"fips_enabled,omitempty"`
 	FIPSEnforced         *bool    `json:"fips_enforced,omitempty"`

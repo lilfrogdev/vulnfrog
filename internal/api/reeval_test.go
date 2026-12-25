@@ -129,7 +129,6 @@ func TestRunAdvisoryReevalLoopSkipsWarmupOfflineModes(t *testing.T) {
 		name string
 		opts api.Options
 	}{
-		{name: "demo", opts: api.Options{DemoMode: true}},
 		{name: "airgap", opts: api.Options{AirgapMode: true}},
 		{name: "osv-network-disabled", opts: api.Options{DisableOSVNetwork: true}},
 	}
@@ -1008,18 +1007,18 @@ func TestOfflineBundleExpiryDegradesHealthAndReloadRecovers(t *testing.T) {
 	assertRetainedAdvisory(t, srv, "CVE-2026-0002", "second vulnerability summary")
 }
 
-func TestOfflineBundleExpiryDegradesHealthInDemoMode(t *testing.T) {
+func TestOfflineBundleExpiryDegradesHealthWithDisabledOSVNetwork(t *testing.T) {
 	key := newBundleSigningKey(t)
 	signedAt := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	const maxAge = time.Hour
 	now := signedAt.Add(15 * time.Minute)
 
 	srv := newOfflineBundleServer(t, api.Options{
-		DemoMode:              true,
+		DisableOSVNetwork:     true,
 		OfflineBundlePath:     filepath.Join(t.TempDir(), "bundle.json"),
 		OfflineBundlePubKey:   &key.PublicKey,
 		OfflineBundleMaxAge:   maxAge,
-		OfflineBundleSHA256:   "sha256:demo",
+		OfflineBundleSHA256:   "sha256:static",
 		OfflineBundleVerified: true,
 		OfflineBundleSignedAt: signedAt,
 		Now:                   func() time.Time { return now },
@@ -1027,17 +1026,17 @@ func TestOfflineBundleExpiryDegradesHealthInDemoMode(t *testing.T) {
 	env := srv.env
 	env.setupAdmin()
 
-	if adv := srv.srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusDisabled {
-		t.Fatalf("demo AdvisoryHealth before expiry = %+v, want disabled", adv)
+	if adv := srv.srv.AdvisoryHealth(); adv.Status != models.AdvisoryStatusFresh {
+		t.Fatalf("AdvisoryHealth before expiry = %+v, want fresh", adv)
 	}
 	health := offlineBundleHealth(t, env)
-	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusDisabled)
+	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusFresh)
 	assertHealthField(t, health, "offline_bundle_expired", false)
 
 	now = signedAt.Add(maxAge + time.Minute)
 	adv := srv.srv.AdvisoryHealth()
 	if adv.Status != models.AdvisoryStatusDegraded || !strings.Contains(adv.LastError, "expired") {
-		t.Fatalf("demo AdvisoryHealth with expired bundle = %+v, want degraded expiry", adv)
+		t.Fatalf("AdvisoryHealth with expired bundle = %+v, want degraded expiry", adv)
 	}
 	health = offlineBundleHealth(t, env)
 	assertHealthField(t, health, "advisory_status", models.AdvisoryStatusDegraded)

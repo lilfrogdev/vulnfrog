@@ -44,14 +44,14 @@ type TriageHostInput struct {
 }
 
 type TriageOptions struct {
-	OSV           AdvisoryFetcher
-	HTTPClient    *http.Client
-	KEVURL        string
-	EPSSBaseURL   string
-	DemoFixtures  map[string]models.TriageAdvisory
-	OfflineOnly   bool
-	OfflineBundle *OfflineBundle
-	TLSMinVersion uint16
+	OSV              AdvisoryFetcher
+	HTTPClient       *http.Client
+	KEVURL           string
+	EPSSBaseURL      string
+	StaticAdvisories map[string]models.TriageAdvisory
+	OfflineOnly      bool
+	OfflineBundle    *OfflineBundle
+	TLSMinVersion    uint16
 }
 
 type TriageEngine struct {
@@ -59,7 +59,7 @@ type TriageEngine struct {
 	httpClient  *http.Client
 	kevURL      string
 	epssBaseURL string
-	demo        map[string]models.TriageAdvisory
+	static      map[string]models.TriageAdvisory
 	offline     bool
 	bundle      *OfflineBundle
 	bundleValid func() bool
@@ -162,17 +162,17 @@ func NewTriageEngine(opts TriageOptions) *TriageEngine {
 	if engine.epssBaseURL == "" {
 		engine.epssBaseURL = defaultEPSSURL
 	}
-	engine.demo = make(map[string]models.TriageAdvisory, len(opts.DemoFixtures)*2)
-	for id, advisory := range opts.DemoFixtures {
+	engine.static = make(map[string]models.TriageAdvisory, len(opts.StaticAdvisories)*2)
+	for id, advisory := range opts.StaticAdvisories {
 		if advisory.ID == "" {
 			advisory.ID = id
 		}
-		engine.demo[strings.ToUpper(id)] = advisory
+		engine.static[strings.ToUpper(id)] = advisory
 		if advisory.ID != "" {
-			engine.demo[strings.ToUpper(advisory.ID)] = advisory
+			engine.static[strings.ToUpper(advisory.ID)] = advisory
 		}
 		for _, alias := range advisory.Aliases {
-			engine.demo[strings.ToUpper(alias)] = advisory
+			engine.static[strings.ToUpper(alias)] = advisory
 		}
 	}
 	return engine
@@ -229,13 +229,13 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 	}
 
 	var advisory models.TriageAdvisory
-	fromDemo := false
+	fromStatic := false
 	if req.CVEID != "" {
 		response.Mode = "cve"
 		id := strings.ToUpper(req.CVEID)
-		if fixture, ok := e.demo[id]; ok {
+		if fixture, ok := e.static[id]; ok {
 			advisory = cloneTriageAdvisory(fixture)
-			fromDemo = true
+			fromStatic = true
 		} else {
 			loaded := false
 			var loadErr error
@@ -282,7 +282,7 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 		if advisory.AttackVector == "" {
 			advisory.AttackVector = attackVectorFromCVSS(advisory.CVSSVector)
 		}
-		if !fromDemo {
+		if !fromStatic {
 			e.enrichFromBundle(&advisory)
 			if !e.offline {
 				e.enrich(ctx, &advisory)
@@ -1647,7 +1647,7 @@ func (e *TriageEngine) enrichFromBundle(advisory *models.TriageAdvisory) {
 	}
 }
 
-// IsKEV reports whether a CVE is known-exploited using only local data (bundle, demo fixtures, cache).
+// IsKEV reports whether a CVE is known-exploited using only local data (bundle, static advisories, cache).
 func (e *TriageEngine) IsKEV(cveID string) bool {
 	if e == nil {
 		return false
@@ -1662,7 +1662,7 @@ func (e *TriageEngine) IsKEV(cveID string) bool {
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if advisory, ok := e.demo[cveID]; ok && advisory.KEV {
+	if advisory, ok := e.static[cveID]; ok && advisory.KEV {
 		return true
 	}
 
@@ -1904,7 +1904,7 @@ func (e *TriageEngine) LookupEPSSBatch(ctx context.Context, cveIDs []string, for
 			out[id] = EPSSScore{Score: score, Percentile: percentile}
 			continue
 		}
-		if advisory, ok := e.demo[id]; ok && (advisory.EPSSScore > 0 || advisory.EPSSPercentile > 0) {
+		if advisory, ok := e.static[id]; ok && (advisory.EPSSScore > 0 || advisory.EPSSPercentile > 0) {
 			out[id] = EPSSScore{Score: advisory.EPSSScore, Percentile: advisory.EPSSPercentile}
 			continue
 		}
@@ -1997,7 +1997,7 @@ func (e *TriageEngine) EPSSScore(cveID string) (float64, bool) {
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if advisory, ok := e.demo[id]; ok && (advisory.EPSSScore > 0 || advisory.EPSSPercentile > 0) {
+	if advisory, ok := e.static[id]; ok && (advisory.EPSSScore > 0 || advisory.EPSSPercentile > 0) {
 		return advisory.EPSSScore, true
 	}
 
@@ -2107,114 +2107,6 @@ func (e *TriageEngine) fetchEPSS(ctx context.Context, cveID string) (float64, fl
 	}
 	percentile, _ := strconv.ParseFloat(strings.TrimSpace(payload.Data[0].Percentile), 64)
 	return score, percentile, true, nil
-}
-
-func DefaultDemoAdvisories() map[string]models.TriageAdvisory {
-	fixtures := map[string]models.TriageAdvisory{}
-	fixtures["CVE-2024-6387"] = models.TriageAdvisory{
-		ID:             "CVE-2024-6387",
-		Aliases:        []string{"CVE-2024-6387"},
-		Summary:        "OpenSSH regreSSHion: unauthenticated remote code execution in sshd",
-		Severity:       models.SeverityCritical,
-		CVSSScore:      8.1,
-		CVSSVector:     "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
-		AttackVector:   "network",
-		KEV:            false,
-		EPSSScore:      0.41,
-		EPSSPercentile: 0.97,
-		FixedVersions:  []string{"1:9.6p1-3ubuntu13.3"},
-		AffectedPackages: []models.AdvisoryAffectedPackage{{
-			Name:       "openssh-server",
-			Ecosystem:  "Ubuntu",
-			Introduced: "4.4p1",
-			Fixed:      "1:9.6p1-3ubuntu13.3",
-		}},
-		Source: "demo",
-	}
-	fixtures["CVE-2024-3094"] = models.TriageAdvisory{
-		ID:             "CVE-2024-3094",
-		Aliases:        []string{"CVE-2024-3094"},
-		Summary:        "XZ Utils / liblzma supply chain backdoor",
-		Severity:       models.SeverityCritical,
-		CVSSScore:      10.0,
-		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
-		AttackVector:   "network",
-		KEV:            true,
-		KEVDateAdded:   "2024-03-29",
-		EPSSScore:      0.94,
-		EPSSPercentile: 0.999,
-		FixedVersions:  []string{"5.6.1+really5.4.5-1"},
-		AffectedPackages: []models.AdvisoryAffectedPackage{
-			{Name: "xz-utils", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
-			{Name: "liblzma5", Ecosystem: "Debian", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
-			{Name: "xz-utils", Ecosystem: "Ubuntu", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
-			{Name: "liblzma5", Ecosystem: "Ubuntu", Introduced: "5.6.0", Fixed: "5.6.1+really5.4.5-1"},
-		},
-		Source: "demo",
-	}
-	fixtures["CVE-2024-21626"] = models.TriageAdvisory{
-		ID:             "CVE-2024-21626",
-		Aliases:        []string{"CVE-2024-21626"},
-		Summary:        "runc leaked file descriptor container breakout",
-		Severity:       models.SeverityHigh,
-		CVSSScore:      8.6,
-		CVSSVector:     "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:H",
-		AttackVector:   "local",
-		KEV:            true,
-		KEVDateAdded:   "2024-02-01",
-		EPSSScore:      0.78,
-		EPSSPercentile: 0.98,
-		FixedVersions:  []string{"1.1.12"},
-		AffectedPackages: []models.AdvisoryAffectedPackage{
-			{Name: "runc", Ecosystem: "Go", Introduced: "1.0.0", Fixed: "1.1.12"},
-			{Name: "runc", Ecosystem: "Ubuntu", Introduced: "1.0.0", Fixed: "1.1.12"},
-			{Name: "runc", Ecosystem: "Debian", Introduced: "1.0.0", Fixed: "1.1.12"},
-			{Name: "docker.io", Ecosystem: "Ubuntu", Introduced: "0", Fixed: "1.1.12"},
-			{Name: "containerd", Ecosystem: "Ubuntu", Introduced: "0", Fixed: "1.1.12"},
-		},
-		Source: "demo",
-	}
-	fixtures["CVE-2024-5535"] = models.TriageAdvisory{
-		ID:             "CVE-2024-5535",
-		Aliases:        []string{"CVE-2024-5535"},
-		Summary:        "OpenSSL SSL_select_next_proto buffer overread",
-		Severity:       models.SeverityHigh,
-		CVSSScore:      7.5,
-		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
-		AttackVector:   "network",
-		KEV:            false,
-		EPSSScore:      0.19,
-		EPSSPercentile: 0.87,
-		FixedVersions:  []string{"3.0.13-0ubuntu3.2"},
-		AffectedPackages: []models.AdvisoryAffectedPackage{{
-			Name:       "openssl",
-			Ecosystem:  "Ubuntu",
-			Introduced: "3.0.0",
-			Fixed:      "3.0.13-0ubuntu3.2",
-		}},
-		Source: "demo",
-	}
-	fixtures["CVE-2024-7348"] = models.TriageAdvisory{
-		ID:             "CVE-2024-7348",
-		Aliases:        []string{"CVE-2024-7348"},
-		Summary:        "PostgreSQL pg_dump TOCTOU race condition",
-		Severity:       models.SeverityHigh,
-		CVSSScore:      8.8,
-		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
-		AttackVector:   "network",
-		KEV:            false,
-		EPSSScore:      0.14,
-		EPSSPercentile: 0.86,
-		FixedVersions:  []string{"15.8-0ubuntu0.22.04.1"},
-		AffectedPackages: []models.AdvisoryAffectedPackage{{
-			Name:       "postgresql-15",
-			Ecosystem:  "Ubuntu",
-			Introduced: "0",
-			Fixed:      "15.8-0ubuntu0.22.04.1",
-		}},
-		Source: "demo",
-	}
-	return fixtures
 }
 
 type parsedPackageVersion struct {

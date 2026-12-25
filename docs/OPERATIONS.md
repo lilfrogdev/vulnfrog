@@ -354,7 +354,7 @@ agent:
 ### Server keys
 
 `listen_addr`, `metrics_listen`, `base_url`, `public_url`, `db_path`,
-`session_secret`, `admin_email`, `admin_password`, `demo`,
+`session_secret`, `admin_email`, `admin_password`,
 `allow_http_bootstrap`, `cookie_secure`, `enable_osv`,
 `offline_bundle_path`, `offline_bundle_pubkey` (alias `bundle_pubkey`),
 `offline_bundle_max_age`, `proof_signing_key_file`, `agent_download_url`,
@@ -514,7 +514,7 @@ server:
 
 | Component | Variables |
 | --- | --- |
-| Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_DEMO`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_PUBLIC_URL`, `VULNFROG_METRICS_LISTEN`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_OFFLINE_BUNDLE_MAX_AGE`, `VULNFROG_BUNDLE_PUBKEY`, `VULNFROG_PROOF_SIGNING_KEY_FILE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_MIN_VERSION`, `VULNFROG_TLS_OUTBOUND_MIN_VERSION`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
+| Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_PUBLIC_URL`, `VULNFROG_METRICS_LISTEN`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_OFFLINE_BUNDLE_MAX_AGE`, `VULNFROG_BUNDLE_PUBKEY`, `VULNFROG_PROOF_SIGNING_KEY_FILE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_MIN_VERSION`, `VULNFROG_TLS_OUTBOUND_MIN_VERSION`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
 | Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
 | Server OIDC SSO | `VULNFROG_OIDC_ENABLED`, `VULNFROG_OIDC_DISPLAY_NAME`, `VULNFROG_OIDC_ISSUER_URL`, `VULNFROG_OIDC_CLIENT_ID`, `VULNFROG_OIDC_CLIENT_SECRET`, `VULNFROG_OIDC_SCOPES`, `VULNFROG_OIDC_ALLOWED_DOMAINS`, `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED`, `VULNFROG_OIDC_GROUP_CLAIM`, `VULNFROG_OIDC_GROUP_ROLE_MAP`, `VULNFROG_OIDC_DEFAULT_ROLE`, `VULNFROG_OIDC_AUTO_PROVISION`, `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN`, `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` |
 | Server rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
@@ -582,7 +582,7 @@ Leave it `false` in production. The
 `http_bootstrap_enabled` so provisioning automation can check state without
 probing the setup endpoint. Initial admin bootstrap itself is atomic: the admin,
 built-in system roles, and `owner` membership are committed in one SQLite
-transaction, and a non-demo server exits non-zero if a configured admin bootstrap
+transaction, and the server exits non-zero if a configured admin bootstrap
 fails for a real reason.
 
 ### Process arguments and outbound secret scrubbing
@@ -619,8 +619,7 @@ Go 1.26 strict FIPS mode (`GODEBUG=fips140=only`) panics on HMAC keys shorter th
 112 bits, so Vulnfrog enforces a centralized **16-byte (128-bit) minimum** and
 recommends 32+ bytes. The rule applies to:
 
-- `server.session_secret` on non-demo startup and to any explicitly supplied demo
-  secret;
+- `server.session_secret` on server startup;
 - a webhook alert channel `secret` when non-empty;
 - an agent wakeup `secret` or `webhook_secret` when non-empty.
 
@@ -628,16 +627,6 @@ REST returns `400 Bad Request`, MCP returns a JSON-RPC tool error, and startup
 or declarative reconciliation returns a validation error for short values;
 delivery paths also re-check before signing so a legacy short secret stored
 before the upgrade is rejected instead of panicking in strict FIPS mode. `openssl rand -hex 32` produces a 32-byte value (64 hex characters).
-
-### Demo mode defaults
-
-`vulnfrog serve --demo` binds `127.0.0.1:8080` by default when `--listen` /
-`VULNFROG_LISTEN_ADDR` is not explicitly set. Binding demo mode to a non-loopback
-interface requires an explicit listen address and prints a loud stderr warning.
-The static `vulnfrog-demo` password and static demo session secret are gone: each
-fresh demo run generates an ephemeral random admin password (printed in the local
-startup banner) and an ephemeral 32-byte session secret. Treat the banner as a
-local secret and do not expose a demo server publicly.
 
 ### Agent upgrade digest guard
 
@@ -1196,7 +1185,6 @@ telemetry and no hosted control plane: diagnostics are local unless you send the
 | `400` for a secret value | HMAC secrets need at least 16 bytes; use `openssl rand -hex 32` for `session_secret`, webhook `secret`, and wakeup `secret` / `webhook_secret` |
 | Process arguments are missing from inventory | Expected: args are stripped by default; opt in with `--retain-process-args` / `retain_process_args` / `VULNFROG_RETAIN_PROCESS_ARGS` |
 | `upgrade: --insecure requires --sha256` | Pin the digest explicitly when using `--insecure` or a non-loopback plaintext `http://` download |
-| Demo server reachable off-host | Demo binds `127.0.0.1:8080` by default; remove an explicit non-loopback `--listen` and treat the printed ephemeral password as local-only |
 | Pairing request expired | Codes last 15 minutes; rerun `vulnfrog-agent pair` and approve promptly |
 | Host offline after upgrade | fapolicyd may be blocking the new binary; `fapolicyd-cli --file add` then `--update` |
 | Host shows version drift | `vulnfrog hosts --filter drift`, then `vulnfrog-agent upgrade --version latest` |
@@ -1212,7 +1200,6 @@ make test              # go vet ./... && go test ./...
 make test-cli          # build binaries, then run scripts/smoke-cli.sh end to end
 make build             # FIPS-default vulnfrog and vulnfrog-agent
 make verify-reproducible  # build twice in clean dirs and compare SHA-256 digests
-make demo              # seeded fleet at http://localhost:8080 via vulnfrog serve --demo
 ```
 
 GitHub Actions keeps the release honest. Every action is pinned to a commit SHA.
