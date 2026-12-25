@@ -329,6 +329,11 @@ func TestCollectRemoteSSHAgentPresentAndZeroInstallFallback(t *testing.T) {
 			"===VF_SECTION:PORTS===",
 			`tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=101,fd=3))`,
 			`tcp LISTEN 0 128 0.0.0.0:6379 0.0.0.0:* users:(("redis-server",pid=202,fd=6))`,
+			"===VF_SECTION:SSHD_T===",
+			"port 22",
+			"permitrootlogin yes",
+			"passwordauthentication yes",
+			"pubkeyauthentication yes",
 			"===VF_SECTION:SSHD_CONFIG===",
 			"---FILE:/etc/ssh/sshd_config---",
 			"Port 22",
@@ -789,7 +794,7 @@ func TestLoadScanBundleRejectsUnsafeArchives(t *testing.T) {
 		scanTestWriteTarGzEntries(t, path, []scanTestTarEntry{{
 			Name: "../evil.json", Data: []byte(scanTestBundleJSON),
 		}})
-		if _, err := loadScanBundle(path); err == nil {
+		if _, err := loadScanBundle(context.Background(), path); err == nil {
 			t.Fatal("loadScanBundle accepted archive entry with path traversal")
 		}
 	})
@@ -808,7 +813,7 @@ func TestLoadScanBundleRejectsUnsafeArchives(t *testing.T) {
 		if err := os.WriteFile(path, raw, 0o600); err != nil {
 			t.Fatalf("write corrupt bundle archive: %v", err)
 		}
-		if _, err := loadScanBundle(path); err == nil {
+		if _, err := loadScanBundle(context.Background(), path); err == nil {
 			t.Fatal("loadScanBundle accepted archive with corrupted gzip trailer")
 		}
 	})
@@ -821,7 +826,7 @@ func TestLoadScanBundleRejectsUnsafeArchives(t *testing.T) {
 			{Name: "padding/two.bin", Size: half},
 			{Name: "advisories/bundle.json", Data: []byte(scanTestBundleJSON)},
 		})
-		if _, err := loadScanBundle(path); err == nil {
+		if _, err := loadScanBundle(context.Background(), path); err == nil {
 			t.Fatal("loadScanBundle accepted archive exceeding cumulative decompression limit")
 		}
 	})
@@ -1145,8 +1150,8 @@ func TestSecurityBriefSignalVsNoiseRankingAndSanitization(t *testing.T) {
 			t.Fatalf("covered or low-signal finding leaked into risks: %+v", risk)
 		}
 	}
-	if brief.Checks.CheckedItems != 15 || brief.Checks.ReachableRisk != 3 || brief.Checks.FilteredFindings != 2 {
-		t.Fatalf("checks = %+v, want checked=15 reachable=3 filtered_findings=2", brief.Checks)
+	if brief.Checks.CheckedItems != 15 || brief.Checks.ReachableRisk != 2 || brief.Checks.FilteredFindings != 2 {
+		t.Fatalf("checks = %+v, want checked=15 reachable=2 filtered_findings=2", brief.Checks)
 	}
 	if brief.Checks.FilteredFindings == brief.Checks.CheckedItems-brief.Checks.ReachableRisk {
 		t.Fatalf("filtered findings derived from checked items: %+v", brief.Checks)
@@ -1967,7 +1972,7 @@ func TestLoadScanBundleSkipsUnrelatedManifestJSON(t *testing.T) {
 			{Name: "manifest.json", Data: []byte(`{"version":1}`)},
 			{Name: "advisories/bundle.json", Data: []byte(scanTestBundleJSON)},
 		})
-		bundle, err := loadScanBundle(path)
+		bundle, err := loadScanBundle(context.Background(), path)
 		if err != nil {
 			t.Fatalf("loadScanBundle: %v", err)
 		}
@@ -1980,7 +1985,7 @@ func TestLoadScanBundleSkipsUnrelatedManifestJSON(t *testing.T) {
 		scanTestWriteTarGzEntries(t, path, []scanTestTarEntry{
 			{Name: "manifest.json", Data: []byte(`{"version":1}`)},
 		})
-		_, err := loadScanBundle(path)
+		_, err := loadScanBundle(context.Background(), path)
 		if err == nil || !strings.Contains(err.Error(), "no valid advisory bundle JSON") {
 			t.Fatalf("loadScanBundle error = %v, want no valid advisory bundle JSON", err)
 		}
@@ -2305,7 +2310,7 @@ func TestScanRound3Regressions(t *testing.T) {
 					{Name: "manifest.json", Data: []byte(tc.manifest)},
 					{Name: "advisories/bundle.json", Data: []byte(scanTestBundleJSON)},
 				})
-				bundle, err := loadScanBundle(p)
+				bundle, err := loadScanBundle(context.Background(), p)
 				if err != nil {
 					t.Fatalf("loadScanBundle: %v", err)
 				}
@@ -2318,10 +2323,310 @@ func TestScanRound3Regressions(t *testing.T) {
 				scanTestWriteTarGzEntries(t, p, []scanTestTarEntry{
 					{Name: "manifest.json", Data: []byte(tc.manifest)},
 				})
-				if _, err := loadScanBundle(p); err == nil {
+				if _, err := loadScanBundle(context.Background(), p); err == nil {
 					t.Fatalf("expected error for invalid manifest-only archive %s", tc.manifest)
 				}
 			})
+		}
+	})
+}
+
+func TestScanGreptileRegressions(t *testing.T) {
+	t.Run("ssh error output sanitized of ANSI and control sequences", func(t *testing.T) {
+		opts := scanSSHOptions{Target: "ops@host", Port: 22, Timeout: 5 * time.Second}
+		_, _, err := collectRemoteSSH(context.Background(), opts, func(_ context.Context, _ []string, _ int) ([]byte, string, bool, error) {
+			return nil, "\x1b[31mPermission denied\x1b[0m\x07\r\nbanner\x1b]0;pwn\x07", false, errors.New("exit status 255")
+		})
+		if err == nil {
+			t.Fatal("expected ssh error")
+		}
+		if strings.ContainsAny(err.Error(), "\x1b\x07\r") {
+			t.Fatalf("unsanitized control sequence in ssh error: %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "Permission denied") {
+			t.Fatalf("sanitized ssh error lost diagnostic text: %q", err.Error())
+		}
+	})
+
+	t.Run("ssh args disable forwarding and script disables ebpf on agent fast path", func(t *testing.T) {
+		args := buildScanSSHArgs(scanSSHOptions{Target: "ops@host", Port: 2222, Identity: "/tmp/id_ed25519"}, "true")
+		joined := strings.Join(args, " ")
+		if !strings.Contains(joined, "-o ClearAllForwardings=yes") {
+			t.Fatalf("ssh args missing ClearAllForwardings=yes: %v", args)
+		}
+		for _, useSudo := range []bool{false, true} {
+			script := buildRemoteScanScript(useSudo)
+			if !strings.Contains(script, "VULNFROG_ENABLE_EBPF=false") || !strings.Contains(script, "--enable-ebpf=false") {
+				t.Fatalf("remote script (sudo=%t) missing explicit eBPF disable override:\n%s", useSudo, script)
+			}
+		}
+	})
+
+	t.Run("iptables ipv4 drop with ip6tables allow exposes public ipv6 service", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"===VF_FALLBACK===",
+			"===VF_SECTION:HOST===",
+			"os=Linux",
+			"hostname=dualstack-1",
+			"===VF_SECTION:PORTS===",
+			`tcp LISTEN 0 128 0.0.0.0:5432 0.0.0.0:* users:(("postgres",pid=10,fd=3))`,
+			`tcp LISTEN 0 128 [2001:db8::1]:6379 [::]:* users:(("redis-server",pid=11,fd=4))`,
+			"===VF_SECTION:FW_IPTABLES===",
+			"-P INPUT DROP",
+			"-P OUTPUT ACCEPT",
+			"===VF_SECTION:FW_IP6TABLES===",
+			"-P INPUT ACCEPT",
+			"-P OUTPUT ACCEPT",
+		}, "\n")
+		facts, notes, err := parseRemoteScanOutput([]byte(raw), "ops@dualstack-1")
+		if err != nil {
+			t.Fatalf("parseRemoteScanOutput: %v", err)
+		}
+		if facts.CollectorReports["firewall"].Status != models.CollectorStatusComplete {
+			t.Fatalf("firewall report = %+v, want complete when both families inspected (notes=%v)", facts.CollectorReports["firewall"], notes)
+		}
+		now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+		host := models.Host{ID: "h1", WorkspaceID: "scan", Hostname: "dualstack-1"}
+		snap := models.Snapshot{ID: "s1", WorkspaceID: "scan", HostID: "h1", CollectedAt: now, Facts: facts}
+		res := analyzer.New(nil).Analyze(context.Background(), "scan", host, snap, nil, models.Policy{ComplianceBaseline: models.BaselineStandard}, nil)
+		foundV6Exposed := false
+		for _, f := range res.Findings {
+			if f.RuleID == analyzer.RuleExposureSensitive && f.Port == 6379 {
+				foundV6Exposed = true
+			}
+			if f.RuleID == analyzer.RuleExposureSensitive && f.Port == 5432 {
+				t.Fatalf("IPv4 postgres should remain firewalled, got exposed finding: %+v", f)
+			}
+		}
+		if !foundV6Exposed {
+			t.Fatalf("expected exposed IPv6 redis finding, got: %+v", res.Findings)
+		}
+	})
+
+	t.Run("iptables without ip6tables marks partial and does not hide ipv6 listener", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"===VF_FALLBACK===",
+			"===VF_SECTION:HOST===",
+			"os=Linux",
+			"hostname=v4only-probe",
+			"===VF_SECTION:PORTS===",
+			`tcp LISTEN 0 128 [::]:6379 [::]:* users:(("redis-server",pid=11,fd=4))`,
+			"===VF_SECTION:FW_IPTABLES===",
+			"-P INPUT DROP",
+			"-P OUTPUT ACCEPT",
+			"===VF_SECTION:FW_IP6TABLES===",
+		}, "\n")
+		facts, notes, err := parseRemoteScanOutput([]byte(raw), "ops@v4only-probe")
+		if err != nil {
+			t.Fatalf("parseRemoteScanOutput: %v", err)
+		}
+		if rep := facts.CollectorReports["firewall"]; rep.Status != models.CollectorStatusPartial || rep.Authoritative {
+			t.Fatalf("firewall report = %+v, want partial non-authoritative", rep)
+		}
+		if !strings.Contains(strings.Join(notes, "\n"), "ip6tables unavailable") {
+			t.Fatalf("notes missing ip6tables warning: %v", notes)
+		}
+		now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+		host := models.Host{ID: "h1", WorkspaceID: "scan", Hostname: "v4only-probe"}
+		snap := models.Snapshot{ID: "s1", WorkspaceID: "scan", HostID: "h1", CollectedAt: now, Facts: facts}
+		res := analyzer.New(nil).Analyze(context.Background(), "scan", host, snap, nil, models.Policy{ComplianceBaseline: models.BaselineStandard}, nil)
+		foundV6Exposed := false
+		for _, f := range res.Findings {
+			if f.RuleID == analyzer.RuleExposureSensitive && f.Port == 6379 {
+				foundV6Exposed = true
+			}
+			if f.RuleID == analyzer.RuleFirewallInactive {
+				t.Fatalf("unexpected false fw-inactive on partial firewall: %+v", f)
+			}
+		}
+		if !foundV6Exposed {
+			t.Fatalf("uninspected IPv6 listener should not be hidden as blocked, findings=%+v", res.Findings)
+		}
+	})
+
+	t.Run("sshd_config without sshd -T and unreadable include avoids false password-auth finding", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"===VF_FALLBACK===",
+			"===VF_SECTION:HOST===",
+			"os=Linux",
+			"hostname=ubuntu-hardened",
+			"===VF_SECTION:PORTS===",
+			`tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=10,fd=3))`,
+			"===VF_SECTION:SSHD_T===",
+			"===VF_SECTION:SSHD_CONFIG===",
+			"---FILE:/etc/ssh/sshd_config---",
+			"Include /etc/ssh/sshd_config.d/*.conf",
+			"Port 22",
+			"---UNREADABLE:/etc/ssh/sshd_config.d/50-cloud-init.conf---",
+		}, "\n")
+		facts, notes, err := parseRemoteScanOutput([]byte(raw), "ops@ubuntu-hardened")
+		if err != nil {
+			t.Fatalf("parseRemoteScanOutput: %v", err)
+		}
+		if rep := facts.CollectorReports["ssh"]; rep.Status != models.CollectorStatusPartial || rep.Authoritative {
+			t.Fatalf("ssh report = %+v, want partial non-authoritative", rep)
+		}
+		if len(facts.SSH.UnreadableIncludes) == 0 {
+			t.Fatalf("expected UnreadableIncludes populated, got %+v", facts.SSH)
+		}
+		if facts.SSH.PasswordAuthentication != "" {
+			t.Fatalf("synthesized PasswordAuthentication = %q, want empty when unconfirmed", facts.SSH.PasswordAuthentication)
+		}
+		if !strings.Contains(strings.Join(notes, "\n"), "ssh config incomplete") {
+			t.Fatalf("expected ssh incomplete note, got %v", notes)
+		}
+		now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+		host := models.Host{ID: "h1", WorkspaceID: "scan", Hostname: "ubuntu-hardened"}
+		snap := models.Snapshot{ID: "s1", WorkspaceID: "scan", HostID: "h1", CollectedAt: now, Facts: facts}
+		res := analyzer.New(nil).Analyze(context.Background(), "scan", host, snap, nil, models.Policy{ComplianceBaseline: models.BaselineStandard}, nil)
+		for _, f := range res.Findings {
+			if f.RuleID == analyzer.RuleSSHPasswordAuth {
+				t.Fatalf("unexpected false ssh-password-auth finding when include unreadable: %+v", f)
+			}
+		}
+	})
+
+	t.Run("bundle loader rejects non-regular files and honors cancelled context", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := loadScanBundle(context.Background(), dir); err == nil || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("loadScanBundle(dir) err = %v, want regular file error", err)
+		}
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := loadScanBundle(cancelled, filepath.Join(dir, "bundle.json")); !errors.Is(err, context.Canceled) {
+			t.Fatalf("loadScanBundle(cancelled) err = %v, want context.Canceled", err)
+		}
+		if mkfifoBin, err := exec.LookPath("mkfifo"); err == nil {
+			fifoPath := filepath.Join(dir, "pipe.json")
+			if err := exec.Command(mkfifoBin, fifoPath).Run(); err == nil {
+				ctx, c := context.WithTimeout(context.Background(), 2*time.Second)
+				defer c()
+				if _, err := loadScanBundle(ctx, fifoPath); err == nil || !strings.Contains(err.Error(), "regular file") {
+					t.Fatalf("loadScanBundle(fifo) err = %v, want regular file error without blocking", err)
+				}
+			}
+		}
+	})
+
+	t.Run("standalone posture finding without reachability evidence does not count as reachable", func(t *testing.T) {
+		fwFinding := models.Finding{
+			ID: "f-fw", RuleID: analyzer.RuleFirewallDefaultAllow, Category: models.CategoryFirewall,
+			Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title: "Firewall default inbound policy is allow", Evidence: map[string]any{"backend": "ufw"},
+		}
+		expFinding := models.Finding{
+			ID: "f-exp", RuleID: analyzer.RuleExposureSensitive, Category: models.CategoryExposure,
+			Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+			Title: "Sensitive service port 6379 exposed", Evidence: map[string]any{"firewall_status": analyzer.FirewallStatusExposed, "port": 6379},
+		}
+		brief := BuildSecurityBrief(SecurityBriefInput{
+			Hostname: "loopback-only",
+			Facts:    models.SnapshotFacts{Firewall: models.FirewallPosture{Backend: "ufw", Active: true}},
+			Analysis: analyzer.AnalysisResult{Findings: []models.Finding{fwFinding}, PostureScore: 70},
+		})
+		if brief.TotalRisks != 1 || brief.Checks.ReachableRisk != 0 {
+			t.Fatalf("loopback posture brief = total %d reachable %d, want 1/0", brief.TotalRisks, brief.Checks.ReachableRisk)
+		}
+		var out bytes.Buffer
+		RenderSecurityBrief(&out, brief, false)
+		if !strings.Contains(out.String(), "0 reachable, 1 total risk") {
+			t.Fatalf("unexpected render output:\n%s", out.String())
+		}
+		brief2 := BuildSecurityBrief(SecurityBriefInput{
+			Hostname: "exposed-host",
+			Analysis: analyzer.AnalysisResult{Findings: []models.Finding{fwFinding, expFinding}, PostureScore: 40},
+		})
+		if brief2.TotalRisks != 2 || brief2.Checks.ReachableRisk != 1 {
+			t.Fatalf("mixed brief = total %d reachable %d, want 2/1", brief2.TotalRisks, brief2.Checks.ReachableRisk)
+		}
+	})
+
+	t.Run("ssh next-step command preserves port and identity", func(t *testing.T) {
+		brief := BuildSecurityBrief(SecurityBriefInput{
+			Hostname:    "prod-1",
+			Target:      "ops@prod-1",
+			Mode:        "ssh",
+			SSHPort:     2222,
+			SSHIdentity: "/tmp/my key.pem",
+		})
+		want := "continuous monitoring on ops@prod-1 -> vulnfrog setup --deploy ops@prod-1 --install-agent --ssh-port 2222 --ssh-identity '/tmp/my key.pem'"
+		if brief.NextStep != want {
+			t.Fatalf("NextStep = %q, want %q", brief.NextStep, want)
+		}
+		defaultBrief := BuildSecurityBrief(SecurityBriefInput{Hostname: "prod-1", Target: "ops@prod-1", Mode: "ssh", SSHPort: 22})
+		if strings.Contains(defaultBrief.NextStep, "--ssh-port") || strings.Contains(defaultBrief.NextStep, "--ssh-identity") {
+			t.Fatalf("default ssh NextStep should omit default port/empty identity: %q", defaultBrief.NextStep)
+		}
+	})
+
+	t.Run("ip6tables missing INPUT policy marks partial and does not hide ipv6 listener", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"===VF_FALLBACK===",
+			"===VF_SECTION:HOST===",
+			"os=Linux",
+			"hostname=partial-ip6",
+			"===VF_SECTION:PORTS===",
+			`tcp LISTEN 0 128 [2001:db8::1]:6379 [::]:* users:(("redis-server",pid=11,fd=4))`,
+			"===VF_SECTION:FW_IPTABLES===",
+			"-P INPUT DROP",
+			"-P OUTPUT ACCEPT",
+			"===VF_SECTION:FW_IP6TABLES===",
+			"-P OUTPUT ACCEPT",
+		}, "\n")
+		facts, _, err := parseRemoteScanOutput([]byte(raw), "ops@partial-ip6")
+		if err != nil {
+			t.Fatalf("parseRemoteScanOutput: %v", err)
+		}
+		if rep := facts.CollectorReports["firewall"]; rep.Status != models.CollectorStatusPartial || rep.Authoritative {
+			t.Fatalf("firewall report = %+v, want partial non-authoritative when ip6tables lacks INPUT policy", rep)
+		}
+		now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+		host := models.Host{ID: "h1", WorkspaceID: "scan", Hostname: "partial-ip6"}
+		snap := models.Snapshot{ID: "s1", WorkspaceID: "scan", HostID: "h1", CollectedAt: now, Facts: facts}
+		res := analyzer.New(nil).Analyze(context.Background(), "scan", host, snap, nil, models.Policy{ComplianceBaseline: models.BaselineStandard}, nil)
+		foundV6Exposed := false
+		for _, f := range res.Findings {
+			if f.RuleID == analyzer.RuleExposureSensitive && f.Port == 6379 {
+				foundV6Exposed = true
+			}
+		}
+		if !foundV6Exposed {
+			t.Fatalf("public IPv6 listener hidden when ip6tables lacked INPUT policy: %+v", res.Findings)
+		}
+	})
+
+	t.Run("quoted Include without sshd -T does not emit false password-auth finding", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"===VF_FALLBACK===",
+			"===VF_SECTION:HOST===",
+			"os=Linux",
+			"hostname=quoted-include",
+			"===VF_SECTION:PORTS===",
+			`tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=10,fd=3))`,
+			"===VF_SECTION:SSHD_T===",
+			"===VF_SECTION:SSHD_CONFIG===",
+			"---FILE:/etc/ssh/sshd_config---",
+			`Include "/etc/ssh/sshd_config.d/*.conf"`,
+			"Port 22",
+			"---FILE:/etc/ssh/sshd_config.d/50-hardening.conf---",
+			"PasswordAuthentication no",
+		}, "\n")
+		facts, _, err := parseRemoteScanOutput([]byte(raw), "ops@quoted-include")
+		if err != nil {
+			t.Fatalf("parseRemoteScanOutput: %v", err)
+		}
+		if facts.SSH.PasswordAuthentication != "" {
+			t.Fatalf("quoted include kept synthesized PasswordAuthentication = %q, want empty", facts.SSH.PasswordAuthentication)
+		}
+		if len(facts.SSH.UnreadableIncludes) == 0 {
+			t.Fatalf("expected quoted include recorded in UnreadableIncludes: %+v", facts.SSH)
+		}
+	})
+
+	t.Run("remote script checks sshd_config.d permissions at shell glob privilege level", func(t *testing.T) {
+		script := buildRemoteScanScript(true)
+		if !strings.Contains(script, "if [ -r /etc/ssh/sshd_config.d ] && [ -x /etc/ssh/sshd_config.d ]; then") {
+			t.Fatalf("remote script should test sshd_config.d readability at shell glob privilege level:\n%s", script)
 		}
 	})
 }

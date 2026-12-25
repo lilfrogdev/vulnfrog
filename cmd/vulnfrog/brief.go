@@ -59,6 +59,8 @@ type SecurityBrief struct {
 }
 type SecurityBriefInput struct {
 	Hostname, Target, Mode, Advisories string
+	SSHPort                            int
+	SSHIdentity                        string
 	Offline                            bool
 	TopN                               int
 	CollectedAt                        time.Time
@@ -157,7 +159,14 @@ func BuildSecurityBrief(in SecurityBriefInput) SecurityBrief {
 		limit = min(limit, in.TopN)
 	}
 	if mode == "ssh" && target != "" {
-		nextStep = fmt.Sprintf("continuous monitoring on %s -> vulnfrog setup --deploy %s --install-agent", target, target)
+		deployCmd := fmt.Sprintf("vulnfrog setup --deploy %s --install-agent", target)
+		if in.SSHPort > 0 && in.SSHPort != 22 {
+			deployCmd += " --ssh-port " + strconv.Itoa(in.SSHPort)
+		}
+		if id := strings.TrimSpace(in.SSHIdentity); id != "" {
+			deployCmd += " --ssh-identity " + posixQuote(id)
+		}
+		nextStep = fmt.Sprintf("continuous monitoring on %s -> %s", target, deployCmd)
 	}
 	return SecurityBrief{Hostname: hostname, Target: target, Mode: mode, Offline: in.Offline, Advisories: in.Advisories, CollectedAt: in.CollectedAt, PostureScore: min(max(posture, 0), 100), RiskLevel: risk, Counts: counts, Checks: checks, TopRisks: append([]BriefRisk{}, all[:limit]...), TotalRisks: len(all), NextStep: nextStep, Notes: in.Notes}
 }
@@ -242,7 +251,10 @@ func briefReachable(f models.Finding) bool {
 			return briefBool(f.Evidence, k)
 		}
 	}
-	return f.Category != models.CategoryCVE
+	if status := strings.ToLower(briefStr(f.Evidence, "firewall_status")); status != "" {
+		return status == analyzer.FirewallStatusExposed
+	}
+	return f.Category == models.CategoryToxicCombo
 }
 func briefPriority(f models.Finding) int {
 	rank := 1

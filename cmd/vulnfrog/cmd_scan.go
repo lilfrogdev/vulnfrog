@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
@@ -88,23 +89,102 @@ func (a *cliApp) cmdScanWithDeps(args []string, g globalFlags, deps scanDeps) in
 	RenderSecurityBrief(a.stdout, brief, a.useColor())
 	return 0
 }
-func loadScanBundle(path string) (*analyzer.OfflineBundle, error) {
+func loadScanBundle(ctx context.Context, path string) (*analyzer.OfflineBundle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	trimmed := strings.TrimSpace(path)
-	if lower := strings.ToLower(trimmed); !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tgz") {
-		return analyzer.LoadOfflineBundle(trimmed)
+	type bundleLoadRes struct {
+		bundle *analyzer.OfflineBundle
+		err    error
+	}
+	var (
+		mu         sync.Mutex
+		openedFile *os.File
+		cancelled  bool
+	)
+	setFile := func(f *os.File) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if cancelled {
+			_ = f.Close()
+			return false
+		}
+		openedFile = f
+		return true
+	}
+	resCh := make(chan bundleLoadRes, 1)
+	go func() {
+		b, err := loadScanBundleSync(ctx, trimmed, setFile)
+		resCh <- bundleLoadRes{bundle: b, err: err}
+	}()
+	select {
+	case res := <-resCh:
+		return res.bundle, res.err
+	case <-ctx.Done():
+		mu.Lock()
+		cancelled = true
+		f := openedFile
+		mu.Unlock()
+		if f != nil {
+			_ = f.Close()
+		}
+		return nil, ctx.Err()
+	}
+}
+func loadScanBundleSync(ctx context.Context, trimmed string, registerFile func(*os.File) bool) (*analyzer.OfflineBundle, error) {
+	info, err := os.Stat(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("offline bundle path %q must be a regular file", trimmed)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	file, err := os.Open(trimmed)
 	if err != nil {
 		return nil, err
 	}
+	if !registerFile(file) {
+		return nil, ctx.Err()
+	}
 	defer file.Close()
+	if fInfo, err := file.Stat(); err != nil {
+		return nil, err
+	} else if !fInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("offline bundle path %q must be a regular file", trimmed)
+	}
+	if lower := strings.ToLower(trimmed); !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tgz") {
+		raw, err := io.ReadAll(io.LimitReader(file, maxBundleBytes+1))
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		if len(raw) > maxBundleBytes {
+			return nil, fmt.Errorf("offline bundle exceeds %d bytes", maxBundleBytes)
+		}
+		return analyzer.ParseOfflineBundle(raw)
+	}
 	gz, err := gzip.NewReader(file)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("open bundle archive: %w", err)
 	}
 	defer gz.Close()
 	limited := &io.LimitedReader{R: gz, N: maxBundleBytes + 1}
 	wrapErr := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if limited.N == 0 {
 			return fmt.Errorf("offline bundle archive exceeds %d bytes", maxBundleBytes)
 		}
@@ -112,6 +192,9 @@ func loadScanBundle(path string) (*analyzer.OfflineBundle, error) {
 	}
 	tr, bundle := tar.NewReader(limited), (*analyzer.OfflineBundle)(nil)
 	for hdr, err := tr.Next(); err != io.EOF; hdr, err = tr.Next() {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			return nil, wrapErr(err)
 		}
@@ -156,7 +239,7 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 	}
 	if path := strings.TrimSpace(opts.BundlePath); path != "" {
 		var err error
-		if bundle, err = loadScanBundle(path); err != nil {
+		if bundle, err = loadScanBundle(ctx, path); err != nil {
 			return SecurityBrief{}, fmt.Errorf("load bundle: %w", err)
 		}
 	}
@@ -228,7 +311,7 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 	if bundle != nil {
 		graphOpts.IsKEV, graphOpts.EPSSScore = func(id string) bool { _, ok := bundle.LookupKEV(id); return ok }, func(id string) float64 { s, _, _ := bundle.LookupEPSS(id); return s }
 	}
-	return BuildSecurityBrief(SecurityBriefInput{Hostname: hostname, Target: opts.Target, Mode: mode, Offline: opts.Offline, Advisories: advisories, CollectedAt: now, Facts: facts, Analysis: analysis, Explanation: analyzer.BuildHostRiskExplanation(analyzer.GraphHostInput{Host: host, Snapshot: &snap, Findings: analysis.Findings}, graphOpts), TopN: opts.Top, Notes: notes}), nil
+	return BuildSecurityBrief(SecurityBriefInput{Hostname: hostname, Target: opts.Target, Mode: mode, SSHPort: opts.SSHPort, SSHIdentity: opts.SSHIdentity, Offline: opts.Offline, Advisories: advisories, CollectedAt: now, Facts: facts, Analysis: analysis, Explanation: analyzer.BuildHostRiskExplanation(analyzer.GraphHostInput{Host: host, Snapshot: &snap, Findings: analysis.Findings}, graphOpts), TopN: opts.Top, Notes: notes}), nil
 }
 func defaultScanOSVFactory(base *http.Client) func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier {
 	return func(tlsMinVer uint16, bundle *analyzer.OfflineBundle, airgap bool, timeout time.Duration) analyzer.OSVQuerier {

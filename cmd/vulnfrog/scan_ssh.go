@@ -47,7 +47,7 @@ func buildScanSSHArgs(opts scanSSHOptions, remoteScript string) []string {
 	if opts.Timeout > 0 {
 		timeout = min(15, max(1, int(opts.Timeout.Seconds())))
 	}
-	args := []string{"-p", strconv.Itoa(opts.Port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=" + strconv.Itoa(timeout)}
+	args := []string{"-p", strconv.Itoa(opts.Port), "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=" + strconv.Itoa(timeout)}
 	if opts.Identity != "" {
 		args = append(args, "-i", opts.Identity)
 	}
@@ -76,7 +76,7 @@ func defaultScanSSHRunner(ctx context.Context, args []string, maxStdout int) ([]
 }
 
 const scanSSHScriptTemplate = `@R@
-AGENT_BIN=$(command -v vulnfrog-agent 2>/dev/null || true); [ -x /usr/local/bin/vulnfrog-agent ] && AGENT_BIN=/usr/local/bin/vulnfrog-agent; if [ -n "$AGENT_BIN" ]; then printf '%s\n' '===VF_AGENT_JSON==='; VULNFROG_RETAIN_PROCESS_ARGS=false r "$AGENT_BIN" scan --json --retain-process-args=false && exit 0; fi; printf '%s\n' '===VF_FALLBACK===' '===VF_SECTION:HOST==='; printf 'os=%s\nkernel=%s\narch=%s\nhostname=%s\n' "$(uname -s 2>/dev/null)" "$(uname -r 2>/dev/null)" "$(uname -m 2>/dev/null)" "$(hostname 2>/dev/null)"; printf '%s\n' '===VF_SECTION:OS_RELEASE==='; cat /etc/os-release 2>/dev/null || true; printf '\n'; printf '%s\n' '===VF_SECTION:UPTIME==='; cat /proc/uptime 2>/dev/null || true; printf '%s\n' '===VF_SECTION:IPS==='; hostname -I 2>/dev/null || true; if command -v dpkg-query >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_DPKG_QUERY==='; dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\t${Status}\t${source:Package}\t${Origin}\t${Maintainer}\n' 2>/dev/null | head -n 10001; elif [ -r /var/lib/dpkg/status ]; then printf '%s\n' '===VF_SECTION:PKG_DPKG_STATUS==='; head -c 8388609 /var/lib/dpkg/status 2>/dev/null; printf '\n'; elif command -v rpm >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_RPM==='; rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' 2>/dev/null | head -n 10001; elif [ -r /lib/apk/db/installed ]; then printf '%s\n' '===VF_SECTION:PKG_APK_DB==='; head -c 4194305 /lib/apk/db/installed 2>/dev/null; printf '\n'; elif command -v apk >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_APK_LIST==='; apk info -v 2>/dev/null | head -n 10001; fi; printf '%s\n' '===VF_SECTION:PORTS==='; (r ss -H -lntup || r ss -H -lntu || true); printf '%s\n' '===VF_SECTION:SSHD_T==='; (r sshd -T || true); printf '%s\n' '===VF_SECTION:SSHD_CONFIG==='; rd() { r test -r "$1" || return 0; printf '%s\n' "---FILE:$1---"; r cat "$1" || true; printf '\n'; }; rd /etc/ssh/sshd_config; i=0; for f in /etc/ssh/sshd_config.d/*.conf; do [ "$i" -ge 32 ] && break; r test -r "$f" || continue; rd "$f"; i=$((i+1)); done; printf '%s\n' '===VF_SECTION:FW_UFW==='; (r ufw status verbose || true); printf '%s\n' '===VF_SECTION:FW_NFT==='; (r nft list ruleset || true) | head -c 524289; printf '\n'; printf '%s\n' '===VF_SECTION:FW_IPTABLES==='; (r iptables -S INPUT || true); (r iptables -S OUTPUT || true); printf '%s\n' '===VF_SECTION:FW_FIREWALLD==='; (r firewall-cmd --state || true); printf '%s\n' '===VF_SECTION:PROCS==='; ps -eo pid=,uid=,comm= 2>/dev/null | head -n 501; printf '%s\n' '===VF_SECTION:CONTAINERS==='; (r docker ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Ports}}' || r podman ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Ports}}' || true) | head -n 201; exit 0`
+AGENT_BIN=$(command -v vulnfrog-agent 2>/dev/null || true); [ -x /usr/local/bin/vulnfrog-agent ] && AGENT_BIN=/usr/local/bin/vulnfrog-agent; if [ -n "$AGENT_BIN" ]; then printf '%s\n' '===VF_AGENT_JSON==='; VULNFROG_RETAIN_PROCESS_ARGS=false VULNFROG_ENABLE_EBPF=false r "$AGENT_BIN" scan --json --retain-process-args=false --enable-ebpf=false && exit 0; fi; printf '%s\n' '===VF_FALLBACK===' '===VF_SECTION:HOST==='; printf 'os=%s\nkernel=%s\narch=%s\nhostname=%s\n' "$(uname -s 2>/dev/null)" "$(uname -r 2>/dev/null)" "$(uname -m 2>/dev/null)" "$(hostname 2>/dev/null)"; printf '%s\n' '===VF_SECTION:OS_RELEASE==='; cat /etc/os-release 2>/dev/null || true; printf '\n'; printf '%s\n' '===VF_SECTION:UPTIME==='; cat /proc/uptime 2>/dev/null || true; printf '%s\n' '===VF_SECTION:IPS==='; hostname -I 2>/dev/null || true; if command -v dpkg-query >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_DPKG_QUERY==='; dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\t${Status}\t${source:Package}\t${Origin}\t${Maintainer}\n' 2>/dev/null | head -n 10001; elif [ -r /var/lib/dpkg/status ]; then printf '%s\n' '===VF_SECTION:PKG_DPKG_STATUS==='; head -c 8388609 /var/lib/dpkg/status 2>/dev/null; printf '\n'; elif command -v rpm >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_RPM==='; rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' 2>/dev/null | head -n 10001; elif [ -r /lib/apk/db/installed ]; then printf '%s\n' '===VF_SECTION:PKG_APK_DB==='; head -c 4194305 /lib/apk/db/installed 2>/dev/null; printf '\n'; elif command -v apk >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_APK_LIST==='; apk info -v 2>/dev/null | head -n 10001; fi; printf '%s\n' '===VF_SECTION:PORTS==='; (r ss -H -lntup || r ss -H -lntu || true); printf '%s\n' '===VF_SECTION:SSHD_T==='; (r sshd -T || true); printf '%s\n' '===VF_SECTION:SSHD_CONFIG==='; rd() { if r test -r "$1"; then printf '%s\n' "---FILE:$1---"; r cat "$1" || true; printf '\n'; elif r test -e "$1"; then printf '%s\n' "---UNREADABLE:$1---"; fi; }; rd /etc/ssh/sshd_config; if r test -d /etc/ssh/sshd_config.d; then if [ -r /etc/ssh/sshd_config.d ] && [ -x /etc/ssh/sshd_config.d ]; then i=0; for f in /etc/ssh/sshd_config.d/*.conf; do [ "$f" = '/etc/ssh/sshd_config.d/*.conf' ] && break; if [ "$i" -ge 32 ]; then printf '%s\n' '---TRUNCATED:/etc/ssh/sshd_config.d/*.conf---'; break; fi; rd "$f"; i=$((i+1)); done; else printf '%s\n' '---UNREADABLE:/etc/ssh/sshd_config.d---'; fi; fi; printf '%s\n' '===VF_SECTION:FW_UFW==='; (r ufw status verbose || true); printf '%s\n' '===VF_SECTION:FW_NFT==='; (r nft list ruleset || true) | head -c 524289; printf '\n'; printf '%s\n' '===VF_SECTION:FW_IPTABLES==='; (r iptables -S INPUT || true); (r iptables -S OUTPUT || true); printf '%s\n' '===VF_SECTION:FW_IP6TABLES==='; (r ip6tables -S INPUT || true); (r ip6tables -S OUTPUT || true); printf '%s\n' '===VF_SECTION:FW_FIREWALLD==='; (r firewall-cmd --state || true); printf '%s\n' '===VF_SECTION:PROCS==='; ps -eo pid=,uid=,comm= 2>/dev/null | head -n 501; printf '%s\n' '===VF_SECTION:CONTAINERS==='; (r docker ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Ports}}' || r podman ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Ports}}' || true) | head -n 201; exit 0`
 
 func buildRemoteScanScript(useSudo bool) string {
 	if useSudo {
@@ -93,7 +93,7 @@ func collectRemoteSSH(ctx context.Context, opts scanSSHOptions, runner scanSSHRu
 	}
 	stdout, stderr, truncated, err := runner(ctx, buildScanSSHArgs(opts, buildRemoteScanScript(opts.UseSudo)), maxScanSSHOutputBytes)
 	if err != nil {
-		if msg := truncateText(strings.TrimSpace(stderr), 512); msg != "" {
+		if msg := truncateText(strings.TrimSpace(stripANSI(sanitizeTerminal(stderr))), 512); msg != "" {
 			return models.SnapshotFacts{}, nil, fmt.Errorf("remote ssh scan failed: %w: %s", err, msg)
 		}
 		return models.SnapshotFacts{}, nil, fmt.Errorf("remote ssh scan failed: %w", err)
@@ -208,9 +208,14 @@ func parseScanSSHFallback(content, target string) (models.SnapshotFacts, []strin
 	} else {
 		finish("ports", false, false, "listening sockets unavailable")
 	}
-	facts.SSH = parseScanSSHConfig(sec["SSHD_CONFIG"], sec["SSHD_T"])
-	finish("ssh", false, facts.SSH.Present, "ssh configuration unavailable")
-	fw, fwOK, fwPartial := parseScanSSHFirewall(sec)
+	sshCfg, sshPartial, sshTrunc := parseScanSSHConfig(sec["SSHD_CONFIG"], sec["SSHD_T"])
+	facts.SSH = sshCfg
+	if sshPartial != "" {
+		scanSSHPartialReport(&facts, "ssh", sshPartial, sshTrunc)
+	} else {
+		finish("ssh", false, facts.SSH.Present, "ssh configuration unavailable")
+	}
+	fw, fwOK, fwPartial := parseScanSSHFirewall(sec, facts.Ports)
 	facts.Firewall = fw
 	if fwPartial != "" {
 		scanSSHPartialReport(&facts, "firewall", fwPartial, false)
@@ -230,9 +235,24 @@ func parseScanSSHFallback(content, target string) (models.SnapshotFacts, []strin
 	finish("docker", scanCountNonEmptyLines(sec["CONTAINERS"]) > maxScanSSHContainers, facts.Docker.Available, "docker unavailable")
 	return facts, normalizeScanFacts(&facts), nil
 }
-func parseScanSSHFirewall(sec map[string]string) (models.FirewallPosture, bool, string) {
-	parsers, first := map[string]func(string) models.FirewallPosture{"FW_UFW": collectors.ParseUFWStatus, "FW_NFT": collectors.ParseNftRuleset, "FW_IPTABLES": collectors.ParseIPTablesSave}, (*models.FirewallPosture)(nil)
+func parseScanSSHFirewall(sec map[string]string, ports []models.ListeningSocket) (models.FirewallPosture, bool, string) {
+	parsers, first, firstPartial := map[string]func(string) models.FirewallPosture{"FW_UFW": collectors.ParseUFWStatus, "FW_NFT": collectors.ParseNftRuleset}, (*models.FirewallPosture)(nil), ""
 	for _, name := range []string{"FW_UFW", "FW_NFT", "FW_IPTABLES", "FW_FIREWALLD"} {
+		if name == "FW_IPTABLES" {
+			v4Raw, v6Raw := sec["FW_IPTABLES"], sec["FW_IP6TABLES"]
+			if strings.TrimSpace(v4Raw) == "" && strings.TrimSpace(v6Raw) == "" {
+				continue
+			}
+			p, partial := parseScanSSHIPTables(v4Raw, v6Raw, ports)
+			if p.Active || partial != "" {
+				return p, true, partial
+			}
+			if first == nil {
+				cp := p
+				first, firstPartial = &cp, partial
+			}
+			continue
+		}
 		if raw := strings.TrimSpace(sec[name]); raw != "" {
 			p := models.FirewallPosture{Backend: "firewalld", DefaultInbound: "unknown", Rules: []models.FirewallRule{}}
 			if fn := parsers[name]; fn != nil {
@@ -248,9 +268,80 @@ func parseScanSSHFirewall(sec map[string]string) (models.FirewallPosture, bool, 
 		}
 	}
 	if first != nil {
-		return *first, true, ""
+		return *first, true, firstPartial
 	}
 	return models.FirewallPosture{Backend: "none", DefaultInbound: "unknown", Rules: []models.FirewallRule{}}, false, ""
+}
+func parseScanSSHIPTables(v4Raw, v6Raw string, ports []models.ListeningSocket) (models.FirewallPosture, string) {
+	isKnownPolicy := func(pol string) bool {
+		switch strings.ToLower(strings.TrimSpace(pol)) {
+		case "allow", "deny", "drop", "reject":
+			return true
+		}
+		return false
+	}
+	var v4, v6 models.FirewallPosture
+	rules := []models.FirewallRule{}
+	addFamily := func(p models.FirewallPosture, fam string) {
+		for _, r := range p.Rules {
+			r.Family = fam
+			rules = append(rules, r)
+		}
+		if pol := strings.ToLower(strings.TrimSpace(p.DefaultInbound)); pol == "deny" || pol == "drop" || pol == "reject" {
+			rules = append(rules, models.FirewallRule{Action: "DROP", Direction: "in", Protocol: "any", Port: "any", From: "Anywhere", Family: fam})
+		} else if pol == "allow" {
+			rules = append(rules, models.FirewallRule{Action: "ALLOW", Direction: "in", Protocol: "any", Port: "any", From: "Anywhere", Family: fam})
+		}
+	}
+	if strings.TrimSpace(v4Raw) != "" {
+		v4 = collectors.ParseIPTablesSave(v4Raw)
+		addFamily(v4, "v4")
+	}
+	if strings.TrimSpace(v6Raw) != "" {
+		v6 = collectors.ParseIPTablesSave(v6Raw)
+		addFamily(v6, "v6")
+	}
+	hasV4, hasV6 := isKnownPolicy(v4.DefaultInbound), isKnownPolicy(v6.DefaultInbound)
+	out := models.FirewallPosture{Backend: "iptables", Active: (hasV4 && v4.Active) || (hasV6 && v6.Active), DefaultInbound: "unknown", Rules: rules}
+	if hasV4 && hasV6 {
+		p4, p6 := strings.ToLower(strings.TrimSpace(v4.DefaultInbound)), strings.ToLower(strings.TrimSpace(v6.DefaultInbound))
+		if p4 == "allow" || p6 == "allow" {
+			out.DefaultInbound = "allow"
+		} else {
+			out.DefaultInbound = "deny"
+		}
+		return out, ""
+	}
+	if !hasV4 && !hasV6 {
+		out.Active, out.DefaultInbound = false, "unknown"
+		return out, "iptables/ip6tables inbound policy unavailable; firewall rules incomplete"
+	}
+	missingFam, partial := "v6", "ip6tables unavailable; IPv6 firewall rules not inspected"
+	if !hasV4 {
+		missingFam, partial = "v4", "iptables unavailable; IPv4 firewall rules not inspected"
+	}
+	if scanHasPublicFamilyPort(ports, missingFam) {
+		// Avoid marking uninspected-family public listeners as blocked.
+		out.Active, out.DefaultInbound = false, "unknown"
+	} else if hasV4 {
+		out.DefaultInbound = v4.DefaultInbound
+	} else {
+		out.DefaultInbound = v6.DefaultInbound
+	}
+	return out, partial
+}
+func scanHasPublicFamilyPort(ports []models.ListeningSocket, family string) bool {
+	for _, s := range ports {
+		if !s.Public {
+			continue
+		}
+		b := strings.TrimSpace(s.BindAddress)
+		dual := b == "" || b == "*" || b == "::" || b == "0:0:0:0:0:0:0:0"
+		if dual || (family == "v6" && strings.Contains(b, ":")) || (family == "v4" && !strings.Contains(b, ":")) {
+			return true
+		}
+	}
+	return false
 }
 func parseScanSSHHost(body, ipsBody, target string) models.HostMetadata {
 	host, seen := models.HostMetadata{IPs: []string{}}, map[string]bool{}
@@ -310,17 +401,40 @@ func parseScanSSHPackages(sec map[string]string, distro, version string) ([]mode
 	}
 	return append([]models.PackageInfo{}, pkgs...), true, truncated
 }
-func parseScanSSHConfig(cfgBody, sshdT string) models.SSHConfig {
-	files, ordered := map[string]string{}, []string{}
-	for _, part := range strings.Split(cfgBody, "---FILE:")[1:] {
-		if header, content, _ := strings.Cut(part, "\n"); strings.HasSuffix(strings.TrimSpace(header), "---") {
-			if path := strings.TrimSuffix(strings.TrimSpace(header), "---"); path != "" {
-				if _, exists := files[path]; !exists {
-					files[path], ordered = content, append(ordered, path)
-				}
+func parseScanSSHConfig(cfgBody, sshdT string) (models.SSHConfig, string, bool) {
+	files, ordered, unreadable, truncated := map[string]string{}, []string{}, map[string]bool{}, false
+	var curFile string
+	var curLines []string
+	flush := func() {
+		if curFile != "" {
+			if _, exists := files[curFile]; !exists {
+				files[curFile], ordered = strings.Join(curLines, "\n"), append(ordered, curFile)
 			}
 		}
+		curFile, curLines = "", nil
 	}
+	for raw := range strings.SplitSeq(cfgBody, "\n") {
+		t := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(t, "---FILE:") && strings.HasSuffix(t, "---"):
+			flush()
+			curFile = strings.TrimSuffix(strings.TrimPrefix(t, "---FILE:"), "---")
+		case strings.HasPrefix(t, "---UNREADABLE:") && strings.HasSuffix(t, "---"):
+			flush()
+			if p := strings.TrimSuffix(strings.TrimPrefix(t, "---UNREADABLE:"), "---"); p != "" {
+				unreadable[p] = true
+			}
+		case strings.HasPrefix(t, "---TRUNCATED:") && strings.HasSuffix(t, "---"):
+			flush()
+			truncated = true
+			if p := strings.TrimSuffix(strings.TrimPrefix(t, "---TRUNCATED:"), "---"); p != "" {
+				unreadable[p] = true
+			}
+		case curFile != "":
+			curLines = append(curLines, raw)
+		}
+	}
+	flush()
 	cfg, applied := models.SSHConfig{}, false
 	if _, ok := files["/etc/ssh/sshd_config"]; ok {
 		cfg = collectors.ParseSSHConfig(files, ordered)
@@ -340,8 +454,96 @@ func parseScanSSHConfig(cfgBody, sshdT string) models.SSHConfig {
 	}
 	if applied {
 		cfg.Present, cfg.EffectiveObserved = true, true
+		return cfg, "", false
 	}
-	return cfg
+	if !cfg.Present {
+		return models.SSHConfig{}, "", false
+	}
+	confirmed, activeUnreadable, activeTrunc, blocked := map[string]bool{}, map[string]bool{}, false, false
+	checkFileDirectives := func(content string, allowDropin bool) {
+		for raw := range strings.SplitSeq(content, "\n") {
+			line := strings.TrimSpace(raw)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if idx := strings.Index(line, " #"); idx >= 0 {
+				line = strings.TrimSpace(line[:idx])
+			}
+			f := strings.Fields(strings.ReplaceAll(line, "=", " "))
+			if len(f) < 2 {
+				continue
+			}
+			key := strings.ToLower(f[0])
+			if key == "match" {
+				blocked = true
+				return
+			}
+			if key == "include" {
+				for _, rawPat := range f[1:] {
+					isStdDropin := rawPat == "/etc/ssh/sshd_config.d/*.conf" || rawPat == "sshd_config.d/*.conf"
+					if !isStdDropin || !allowDropin {
+						activeUnreadable[rawPat], blocked = true, true
+					} else if len(unreadable) > 0 || truncated {
+						for p := range unreadable {
+							activeUnreadable[p] = true
+						}
+						activeTrunc = activeTrunc || truncated
+						blocked = true
+					} else {
+						for _, path := range ordered {
+							if strings.HasPrefix(path, "/etc/ssh/sshd_config.d/") && slices.Contains(cfg.ConfigFiles, path) {
+								for dr := range strings.SplitSeq(files[path], "\n") {
+									dl := strings.TrimSpace(dr)
+									if dl == "" || strings.HasPrefix(dl, "#") {
+										continue
+									}
+									if i := strings.Index(dl, " #"); i >= 0 {
+										dl = strings.TrimSpace(dl[:i])
+									}
+									df := strings.Fields(strings.ReplaceAll(dl, "=", " "))
+									if len(df) < 2 {
+										continue
+									}
+									dk := strings.ToLower(df[0])
+									if dk == "match" || dk == "include" {
+										if dk == "include" {
+											for _, p := range df[1:] {
+												activeUnreadable[p] = true
+											}
+										}
+										blocked = true
+										break
+									}
+									if !blocked {
+										confirmed[dk] = true
+									}
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
+			if !blocked {
+				confirmed[key] = true
+			}
+		}
+	}
+	checkFileDirectives(files["/etc/ssh/sshd_config"], true)
+	// Clear synthesized or unconfirmed defaults when sshd -T is unavailable.
+	for k, ptr := range strs {
+		if !confirmed[k] {
+			*ptr = ""
+		}
+	}
+	if len(activeUnreadable) > 0 {
+		cfg.UnreadableIncludes = slices.Sorted(maps.Keys(activeUnreadable))
+		return cfg, "ssh config incomplete: sshd -T unavailable and includes unreadable or skipped", activeTrunc
+	}
+	if cfg.HasMatchBlocks {
+		return cfg, "ssh config incomplete: sshd -T unavailable and Match blocks present", false
+	}
+	return cfg, "ssh config incomplete: sshd -T unavailable; evaluated explicit sshd_config directives only", false
 }
 func parseScanSSHContainers(body string) []models.DockerContainer {
 	ctrs := []models.DockerContainer{}
