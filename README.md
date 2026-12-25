@@ -30,11 +30,11 @@ curl -fsSL https://vulnfrog.com/install.sh | sh
 **2. Instant read-only scan** (zero setup, zero daemon, nothing left behind; `vulnfrog scan` requires `v0.20.0+`):
 
 ```sh
-vulnfrog scan                       # v0.20.0+: read-only local posture + CVE brief
-vulnfrog scan ops@web-1             # v0.20.0+: read-only SSH scan, nothing installed on target
+vulnfrog scan                       # v0.20.0+: read-only local Linux posture + CVE brief
+vulnfrog scan ops@web-1             # v0.20.0+: read-only SSH scan from macOS/Windows/Linux, nothing installed
 ```
 
-`--offline` disables OSV advisory lookups (remote SSH targets still connect over SSH, and local Docker inspection tries the local socket first before falling back to the active Docker CLI context). Add `--json` for scripts or agents. On `v0.19.2` and earlier, `vulnfrog scan` is unavailable; install a `v0.20.0+` release or continue to step 3.
+Local scan targets Linux servers (on macOS or Windows, scan a remote Linux host with `vulnfrog scan user@your-server`). `--offline` disables OSV advisory lookups (remote SSH targets still connect over SSH, and local Docker inspection tries the local socket first before falling back to the active Docker CLI context). Add `--json` for scripts or agents. On `v0.19.2` and earlier, `vulnfrog scan` is unavailable; install a `v0.20.0+` release or continue to step 3.
 
 **3. Continuous monitoring** (pick your topology):
 
@@ -120,8 +120,8 @@ Follow https://vulnfrog.com/setup.md to deploy Vulnfrog and enroll my servers.
 ## Common Commands
 
 ```sh
-vulnfrog scan                           # (v0.20.0+) zero-setup read-only local security brief
-vulnfrog scan ops@web-1                 # (v0.20.0+) zero-setup read-only SSH security brief
+vulnfrog scan                           # (v0.20.0+) zero-setup read-only local Linux security brief
+vulnfrog scan ops@web-1                 # (v0.20.0+) zero-setup read-only SSH security brief (macOS/Windows/Linux)
 vulnfrog enroll ssh ops@web-1 --tag env=prod  # (v0.20.0+) push-install and enroll Linux hosts over SSH
 vulnfrog status                         # fleet posture and at-risk hosts
 vulnfrog paths explain web-01           # host attack graph and ranked fixes

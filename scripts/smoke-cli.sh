@@ -1190,24 +1190,9 @@ if printf '%s\n' "${ENROLL_TOKEN_CMD_OUT}" | grep -Fq -- '--pair'; then
 fi
 
 # --- v0.20.0 offline local scan brief and JSON --------------------------------------------
-SCAN_LOCAL_OK=1
-if ! "$CLI_BIN" scan --offline --json >"${WORK_DIR}/scan-local.json" 2>"${WORK_DIR}/scan-local.err"; then
-    case "$(uname -s)" in
-        Linux|Darwin)
-            cat "${WORK_DIR}/scan-local.err" >&2 || true
-            fail "vulnfrog scan --offline --json failed on $(uname -s)"
-            ;;
-        *)
-            if grep -Fq 'no host security evidence collected' "${WORK_DIR}/scan-local.err"; then
-                SCAN_LOCAL_OK=0
-            else
-                cat "${WORK_DIR}/scan-local.err" >&2 || true
-                fail "vulnfrog scan --offline --json failed"
-            fi
-            ;;
-    esac
-fi
-if [ "${SCAN_LOCAL_OK}" = "1" ]; then
+if [ "$(uname -s)" = "Linux" ]; then
+    "$CLI_BIN" scan --offline --json >"${WORK_DIR}/scan-local.json" 2>"${WORK_DIR}/scan-local.err" \
+        || { cat "${WORK_DIR}/scan-local.err" >&2 || true; fail "vulnfrog scan --offline --json failed on Linux"; }
     python3 - "${WORK_DIR}/scan-local.json" <<'PY' || fail "vulnfrog scan --offline --json output invalid"
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -1220,11 +1205,21 @@ assert d.get("mode") == "local", d.get("mode")
 assert d.get("offline") is True, d.get("offline")
 assert isinstance(d.get("top_risks"), list), d.get("top_risks")
 PY
-    "$CLI_BIN" scan --offline >"${WORK_DIR}/scan-local.txt" || fail "vulnfrog scan --offline failed"
+    "$CLI_BIN" scan --offline >"${WORK_DIR}/scan-local.txt" 2>"${WORK_DIR}/scan-local.err" \
+        || { cat "${WORK_DIR}/scan-local.err" >&2 || true; fail "vulnfrog scan --offline failed on Linux"; }
     grep -Fq 'Vulnfrog Security Brief:' "${WORK_DIR}/scan-local.txt" \
         || fail "scan --offline text brief missing Vulnfrog Security Brief header"
     grep -Fq 'Posture:' "${WORK_DIR}/scan-local.txt" \
         || fail "scan --offline text brief missing Posture:"
+else
+    SCAN_LOCAL_CODE=0
+    "$CLI_BIN" scan --offline >"${WORK_DIR}/scan-local.txt" 2>"${WORK_DIR}/scan-local.err" || SCAN_LOCAL_CODE=$?
+    [ "${SCAN_LOCAL_CODE}" -eq 2 ] \
+        || fail "vulnfrog scan --offline on $(uname -s) exited ${SCAN_LOCAL_CODE}, want 2"
+    grep -Fq 'local scan targets Linux servers' "${WORK_DIR}/scan-local.err" \
+        || fail "scan --offline non-Linux output missing local scan targets diagnostic: $(cat "${WORK_DIR}/scan-local.err")"
+    grep -Fq 'vulnfrog scan user@your-server' "${WORK_DIR}/scan-local.err" \
+        || fail "scan --offline non-Linux output missing SSH scan guidance"
 fi
 
 # --- v0.20.0 `enroll ssh --dry-run` loopback guard and HTTPS plan -------------------------

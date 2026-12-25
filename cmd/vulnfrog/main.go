@@ -434,6 +434,7 @@ Global flags:
 
 Commands:
   Setup
+    scan [target] Run a zero-setup read-only Linux or remote SSH security scan
     setup         Interactive first-run setup
     upgrade       Upgrade the vulnfrog binary from verified releases
     version       Print CLI version and build info
@@ -442,7 +443,6 @@ Commands:
     join          Accept a workspace invite and join the server
     status        Show server health and fleet overview
     doctor        Diagnose configuration and connectivity
-    scan [target] Run a zero-setup read-only local or SSH security scan
     completion    Print shell completion scripts
 
   Workspace administration
@@ -492,7 +492,7 @@ Commands:
     serve         Run the VulnFrog server in this process
     server        Server administration (init, key, workspace, auth, db, version)
     enroll        Create enrollment tokens, approve pairings, or print commands
-                  (create, command, list, pending, approve, reject)
+                  (create, command, ssh, list, pending, approve, reject)
     alert         Manage alert channels and view alert history
     wakeup        Manage agent wakeups and view wakeup history
     mcp           Run stdio MCP bridge for local MCP clients

@@ -6,7 +6,7 @@ import DocsSidebar from "@/components/docs/docs-sidebar.astro";
 import DocsToc from "@/components/docs/docs-toc.astro";
 import SiteHeader from "@/components/site-header.astro";
 import BaseLayout from "@/layouts/BaseLayout.astro";
-import { getDocNeighbors, type SearchDocItem, type SearchHeading } from "@/lib/docs";
+import { getDocGroupHref, getDocNeighbors, type SearchDocItem, type SearchHeading } from "@/lib/docs";
 import { REPO_URL } from "@/lib/site";
 import "@/styles/docs.css";
 
@@ -62,7 +62,7 @@ const { prev, next } = getDocNeighbors(currentSlug ?? "");
           {currentGroup && (
             <span class="inline-flex items-center gap-1.5">
               <ChevronRight aria-hidden className="size-3.5" />
-              <a href={`/docs/${currentSlug.split("/")[0]}`} class="transition-colors hover:text-foreground">{currentGroup}</a>
+              <a href={getDocGroupHref(currentSlug.split("/")[0])} class="transition-colors hover:text-foreground">{currentGroup}</a>
             </span>
           )}
           <span aria-current="page" class="inline-flex items-center gap-1.5 text-foreground">

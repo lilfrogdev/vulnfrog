@@ -138,6 +138,41 @@ func normalizeScanFacts(facts *models.SnapshotFacts) []string {
 	}
 	if !facts.SSH.Present {
 		facts.SSH = models.SSHConfig{}
+	} else if !facts.SSH.EffectiveObserved {
+		explicit := map[string]bool{}
+		for _, d := range facts.SSH.ExplicitDirectives {
+			explicit[strings.ToLower(strings.TrimSpace(d))] = true
+		}
+		clearAll := len(facts.SSH.UnreadableIncludes) > 0 || facts.SSH.HasMatchBlocks
+		policy := []struct {
+			key string
+			ptr *string
+		}{
+			{"permitrootlogin", &facts.SSH.PermitRootLogin},
+			{"passwordauthentication", &facts.SSH.PasswordAuthentication},
+			{"pubkeyauthentication", &facts.SSH.PubkeyAuthentication},
+			{"permitemptypasswords", &facts.SSH.PermitEmptyPasswords},
+			{"x11forwarding", &facts.SSH.X11Forwarding},
+		}
+		for _, f := range policy {
+			if clearAll || !explicit[f.key] {
+				*f.ptr = ""
+			}
+		}
+		rep, ok := facts.CollectorReports["ssh"]
+		status := strings.ToLower(strings.TrimSpace(rep.Status))
+		if !ok || status == models.CollectorStatusComplete || (status == "" && rep.Authoritative) {
+			rep.Status = models.CollectorStatusPartial
+			rep.Authoritative = false
+			rep.Error = briefFirstNonEmpty(rep.Error, "ssh config incomplete: sshd -T unavailable; evaluated explicit sshd_config directives only")
+			facts.CollectorReports["ssh"] = rep
+		} else if rep.Authoritative || (status != "" && status != rep.Status) {
+			if status != "" {
+				rep.Status = status
+			}
+			rep.Authoritative = false
+			facts.CollectorReports["ssh"] = rep
+		}
 	}
 	for i := range facts.Processes {
 		facts.Processes[i].Args = ""

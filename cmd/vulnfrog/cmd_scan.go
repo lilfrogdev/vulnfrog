@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ type scanOptions struct {
 	TLSMinVer                       uint16
 }
 type scanDeps struct {
+	localOS      string
 	collectLocal func(ctx context.Context, opts collectors.Options) models.SnapshotFacts
 	collectSSH   func(ctx context.Context, opts scanSSHOptions) (models.SnapshotFacts, []string, error)
 	osvFactory   func(tlsMinVer uint16, bundle *analyzer.OfflineBundle, airgap bool, timeout time.Duration) analyzer.OSVQuerier
@@ -76,6 +78,16 @@ func (a *cliApp) cmdScanWithDeps(args []string, g globalFlags, deps scanDeps) in
 		var err error
 		if _, tlsMinVer, err = netutil.ParseExplicitTLSMinVersion(tlsRaw); err != nil {
 			return a.usagef("%v", err)
+		}
+	}
+	if len(pos) == 0 {
+		localOS := deps.localOS
+		if localOS == "" {
+			localOS = runtime.GOOS
+		}
+		if localOS != "linux" {
+			fmt.Fprintf(a.stderr, "vulnfrog: local scan targets Linux servers (detected %s).\nScan a remote Linux host over SSH with zero install footprint:\n  vulnfrog scan user@your-server\n", localOS)
+			return 2
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)

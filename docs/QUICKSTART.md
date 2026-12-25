@@ -52,14 +52,14 @@ An Ansible role and Homebrew formula generator are documented in
 Requires v0.20.0+. Get an immediate security brief before deploying anything:
 
 ```bash
-vulnfrog scan                                  # local posture + CVE brief
-vulnfrog scan ops@web-1                        # remote SSH scan, zero-install read-only
+vulnfrog scan                                  # local Linux posture + CVE brief
+vulnfrog scan ops@web-1                        # remote SSH scan (from macOS, Windows, or Linux), zero-install read-only
 vulnfrog scan ops@web-1 --sudo                 # richer socket/firewall/sshd reads
 vulnfrog scan --offline --json                 # disable OSV lookups, machine-readable JSON
 vulnfrog scan --offline --bundle ./bundle.json # offline advisory bundle
 ```
 
-There is no daemon, no account, and nothing installed or left behind on the
+Local scan targets Linux servers (on macOS or Windows, `vulnfrog scan` exits with code `2` and directs you to `vulnfrog scan user@your-server`). There is no daemon, no account, and nothing installed or left behind on the
 scanned host. The remote scan runs read-only commands over SSH and writes
 nothing to the target. This works for both terminal operators and coding agents
 before deploying a server. `--offline` disables OSV advisory lookups (remote

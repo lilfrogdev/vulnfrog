@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -219,7 +220,7 @@ func TestCollectRemoteSSHAgentPresentAndZeroInstallFallback(t *testing.T) {
 			Ports: []models.ListeningSocket{{
 				Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true,
 			}},
-			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no"},
+			SSH:      models.SSHConfig{Present: true, EffectiveObserved: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no"},
 			Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.2-0ubuntu1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}},
 		}
 		payload := want
@@ -651,6 +652,7 @@ func TestRunScanLocalOfflineAndJSONContract(t *testing.T) {
 			},
 		}
 		deps := scanDeps{
+			localOS: "linux",
 			collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts {
 				return facts
 			},
@@ -707,6 +709,321 @@ func TestRunScanLocalOfflineAndJSONContract(t *testing.T) {
 					t.Fatalf("human scan output contains em/en dash:\n%s", human)
 				}
 			})
+		}
+	})
+}
+
+func scanTestLocalSSHFacts(ssh models.SSHConfig) models.SnapshotFacts {
+	return models.SnapshotFacts{
+		Host: models.HostMetadata{
+			Hostname: "local-ssh-host", OS: "linux", Distro: "ubuntu", DistroVersion: "24.04", Arch: "amd64",
+		},
+		Ports: []models.ListeningSocket{{
+			Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true,
+		}},
+		SSH:      ssh,
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.2-0ubuntu1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}},
+		CollectorReports: map[string]models.CollectorReport{
+			"ssh":      {Status: models.CollectorStatusComplete, Authoritative: true},
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true},
+		},
+	}
+}
+
+func scanTestRunLocalBrief(t *testing.T, facts models.SnapshotFacts) SecurityBrief {
+	t.Helper()
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	deps := scanDeps{
+		localOS: "linux",
+		collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts {
+			return facts
+		},
+		collectSSH: func(context.Context, scanSSHOptions) (models.SnapshotFacts, []string, error) {
+			t.Error("local scan must not invoke SSH collector")
+			return models.SnapshotFacts{}, nil, nil
+		},
+		osvFactory: func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier {
+			t.Error("offline scan without bundle must not construct OSV client")
+			return nil
+		},
+		now: func() time.Time { return now },
+	}
+	brief, err := runScan(context.Background(), scanOptions{
+		Offline: true, Top: 0, Timeout: 20 * time.Second, TLSMinVer: tls.VersionTLS12,
+	}, deps)
+	if err != nil {
+		t.Fatalf("runScan local offline: %v", err)
+	}
+	return brief
+}
+
+func scanTestLocalSSHFindings(t *testing.T, facts models.SnapshotFacts) []models.Finding {
+	t.Helper()
+	normalizeScanFacts(&facts)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	host := models.Host{
+		ID: "scan-host", WorkspaceID: "scan", Hostname: facts.Host.Hostname, OS: facts.Host.OS, Status: models.HostStatusOnline,
+	}
+	snap := models.Snapshot{ID: "scan-snapshot", WorkspaceID: "scan", HostID: host.ID, CollectedAt: now, CreatedAt: now, Facts: facts}
+	policy := models.DefaultPolicy("scan")
+	policy.EnableOSV = false
+	return analyzer.New(nil).Analyze(context.Background(), "scan", host, snap, nil, policy, nil).Findings
+}
+
+func scanTestHasFindingRule(findings []models.Finding, rule string) bool {
+	for _, f := range findings {
+		if f.RuleID == rule {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCmdScanLocalNonLinuxGuidance(t *testing.T) {
+	scanTestClearTLSEnv(t)
+	cases := []struct {
+		name, localOS, detected string
+	}{
+		{"darwin", "darwin", "darwin"},
+		{"windows", "windows", "windows"},
+	}
+	if runtime.GOOS != "linux" {
+		cases = append(cases, struct {
+			name, localOS, detected string
+		}{"default runtime os", "", runtime.GOOS})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			app := &cliApp{stdout: &out, stderr: &errOut, noColor: true}
+			deps := scanDeps{
+				localOS: tc.localOS,
+				collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts {
+					t.Error("non-Linux local scan must not invoke local collector")
+					return models.SnapshotFacts{}
+				},
+				collectSSH: func(context.Context, scanSSHOptions) (models.SnapshotFacts, []string, error) {
+					t.Error("local scan must not invoke SSH collector")
+					return models.SnapshotFacts{}, nil, nil
+				},
+			}
+			for _, args := range [][]string{{"--offline"}, {"--offline", "--json"}} {
+				out.Reset()
+				errOut.Reset()
+				code := app.cmdScanWithDeps(args, globalFlags{}, deps)
+				if code != 2 {
+					t.Fatalf("args %v exit code = %d, want 2; stderr=%q", args, code, errOut.String())
+				}
+				want := fmt.Sprintf("vulnfrog: local scan targets Linux servers (detected %s).\n"+
+					"Scan a remote Linux host over SSH with zero install footprint:\n"+
+					"  vulnfrog scan user@your-server\n", tc.detected)
+				if errOut.String() != want {
+					t.Fatalf("args %v stderr = %q, want %q", args, errOut.String(), want)
+				}
+				if out.Len() != 0 {
+					t.Fatalf("args %v stdout = %q, want empty", args, out.String())
+				}
+			}
+		})
+	}
+}
+
+func TestCmdScanNonLinuxRemoteTarget(t *testing.T) {
+	scanTestClearTLSEnv(t)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	facts := scanTestLocalSSHFacts(models.SSHConfig{
+		Present: true, EffectiveObserved: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no",
+	})
+	facts.Host.Hostname = "remote-host"
+	var out, errOut bytes.Buffer
+	app := &cliApp{stdout: &out, stderr: &errOut, noColor: true}
+	var gotOpts scanSSHOptions
+	deps := scanDeps{
+		localOS: "darwin",
+		collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts {
+			t.Error("remote scan must not invoke local collector")
+			return models.SnapshotFacts{}
+		},
+		collectSSH: func(_ context.Context, opts scanSSHOptions) (models.SnapshotFacts, []string, error) {
+			gotOpts = opts
+			return facts, nil, nil
+		},
+		osvFactory: func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier {
+			t.Error("offline scan without bundle must not construct OSV client")
+			return nil
+		},
+		now: func() time.Time { return now },
+	}
+	code := app.cmdScanWithDeps([]string{"ubuntu@remote-host", "--offline", "--timeout", "20s"}, globalFlags{}, deps)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, errOut.String())
+	}
+	if gotOpts.Target != "ubuntu@remote-host" || gotOpts.Port != 22 {
+		t.Fatalf("scan ssh opts = %+v", gotOpts)
+	}
+	if !strings.Contains(out.String(), "Vulnfrog Security Brief:") {
+		t.Fatalf("remote scan output missing brief header: %q", out.String())
+	}
+}
+
+func TestCmdScanLinuxLocalSucceeds(t *testing.T) {
+	scanTestClearTLSEnv(t)
+	facts := scanTestLocalSSHFacts(models.SSHConfig{
+		Present: true, EffectiveObserved: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no",
+	})
+	var out, errOut bytes.Buffer
+	app := &cliApp{stdout: &out, stderr: &errOut, noColor: true}
+	localCalls := 0
+	deps := scanDeps{
+		localOS: "linux",
+		collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts {
+			localCalls++
+			return facts
+		},
+		collectSSH: func(context.Context, scanSSHOptions) (models.SnapshotFacts, []string, error) {
+			t.Error("local scan must not invoke SSH collector")
+			return models.SnapshotFacts{}, nil, nil
+		},
+		osvFactory: func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier {
+			t.Error("offline scan without bundle must not construct OSV client")
+			return nil
+		},
+		now: func() time.Time { return time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC) },
+	}
+	code := app.cmdScanWithDeps([]string{"--offline", "--timeout", "20s"}, globalFlags{}, deps)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, errOut.String())
+	}
+	if localCalls != 1 {
+		t.Fatalf("collectLocal calls = %d, want 1", localCalls)
+	}
+	if !strings.Contains(out.String(), "Vulnfrog Security Brief:") {
+		t.Fatalf("local scan output missing brief header: %q", out.String())
+	}
+}
+
+func TestNormalizeScanFactsUnprivilegedSSHDefaults(t *testing.T) {
+	const incomplete = "sshd -T unavailable"
+	t.Run("synthesized defaults cleared and report downgraded", func(t *testing.T) {
+		sshCfg := models.SSHConfig{
+			Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "yes",
+			PubkeyAuthentication: "yes", PermitEmptyPasswords: "no", X11Forwarding: "yes",
+			ExplicitDirectives: []string{"port"},
+		}
+		facts := scanTestLocalSSHFacts(sshCfg)
+		normalizeScanFacts(&facts)
+		if facts.SSH.PermitRootLogin != "" || facts.SSH.PasswordAuthentication != "" ||
+			facts.SSH.PubkeyAuthentication != "" || facts.SSH.PermitEmptyPasswords != "" || facts.SSH.X11Forwarding != "" {
+			t.Fatalf("synthesized ssh policies not cleared: %+v", facts.SSH)
+		}
+		rep := facts.CollectorReports["ssh"]
+		if rep.Status != models.CollectorStatusPartial || rep.Authoritative || !strings.Contains(rep.Error, incomplete) {
+			t.Fatalf("ssh collector report = %+v, want partial non-authoritative with incomplete error", rep)
+		}
+		findings := scanTestLocalSSHFindings(t, scanTestLocalSSHFacts(sshCfg))
+		if scanTestHasFindingRule(findings, analyzer.RuleSSHPasswordAuth) {
+			t.Fatalf("synthesized password authentication emitted ssh-password-auth finding: %+v", findings)
+		}
+		brief := scanTestRunLocalBrief(t, scanTestLocalSSHFacts(sshCfg))
+		for _, risk := range brief.TopRisks {
+			if risk.RuleID == analyzer.RuleSSHPasswordAuth {
+				t.Fatalf("local brief emitted false ssh-password-auth risk: %+v", risk)
+			}
+		}
+		if !strings.Contains(strings.Join(brief.Notes, "\n"), incomplete) {
+			t.Fatalf("local brief notes = %v, want %q", brief.Notes, incomplete)
+		}
+	})
+
+	t.Run("explicit password authentication preserved", func(t *testing.T) {
+		sshCfg := models.SSHConfig{
+			Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "yes",
+			PubkeyAuthentication: "yes", PermitEmptyPasswords: "no", X11Forwarding: "no",
+			ExplicitDirectives: []string{"PasswordAuthentication"},
+		}
+		facts := scanTestLocalSSHFacts(sshCfg)
+		normalizeScanFacts(&facts)
+		if facts.SSH.PasswordAuthentication != "yes" {
+			t.Fatalf("explicit PasswordAuthentication = %q, want yes", facts.SSH.PasswordAuthentication)
+		}
+		if facts.SSH.PermitRootLogin != "" || facts.SSH.PubkeyAuthentication != "" ||
+			facts.SSH.PermitEmptyPasswords != "" || facts.SSH.X11Forwarding != "" {
+			t.Fatalf("non-explicit ssh policies not cleared: %+v", facts.SSH)
+		}
+		rep := facts.CollectorReports["ssh"]
+		if rep.Status != models.CollectorStatusPartial || rep.Authoritative || !strings.Contains(rep.Error, incomplete) {
+			t.Fatalf("ssh collector report = %+v, want partial non-authoritative with incomplete error", rep)
+		}
+		findings := scanTestLocalSSHFindings(t, scanTestLocalSSHFacts(sshCfg))
+		if !scanTestHasFindingRule(findings, analyzer.RuleSSHPasswordAuth) {
+			t.Fatalf("explicit password authentication did not emit ssh-password-auth finding: %+v", findings)
+		}
+	})
+
+	allPolicyDirectives := []string{"permitrootlogin", "passwordauthentication", "pubkeyauthentication", "permitemptypasswords", "x11forwarding"}
+	for _, tc := range []struct {
+		name string
+		ssh  models.SSHConfig
+	}{
+		{"unreadable includes clear all policies", models.SSHConfig{
+			Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "yes",
+			PubkeyAuthentication: "yes", PermitEmptyPasswords: "no", X11Forwarding: "yes",
+			ExplicitDirectives: allPolicyDirectives, UnreadableIncludes: []string{"/etc/ssh/sshd_config.d/00-extra.conf"},
+		}},
+		{"match blocks clear all policies", models.SSHConfig{
+			Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "yes",
+			PubkeyAuthentication: "yes", PermitEmptyPasswords: "no", X11Forwarding: "yes",
+			ExplicitDirectives: allPolicyDirectives, HasMatchBlocks: true,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := scanTestLocalSSHFacts(tc.ssh)
+			normalizeScanFacts(&facts)
+			if facts.SSH.PermitRootLogin != "" || facts.SSH.PasswordAuthentication != "" ||
+				facts.SSH.PubkeyAuthentication != "" || facts.SSH.PermitEmptyPasswords != "" || facts.SSH.X11Forwarding != "" {
+				t.Fatalf("ssh policies not cleared: %+v", facts.SSH)
+			}
+			rep := facts.CollectorReports["ssh"]
+			if rep.Status != models.CollectorStatusPartial || rep.Authoritative || !strings.Contains(rep.Error, incomplete) {
+				t.Fatalf("ssh collector report = %+v, want partial non-authoritative with incomplete error", rep)
+			}
+			findings := scanTestLocalSSHFindings(t, scanTestLocalSSHFacts(tc.ssh))
+			if scanTestHasFindingRule(findings, analyzer.RuleSSHPasswordAuth) {
+				t.Fatalf("cleared ssh config emitted ssh-password-auth finding: %+v", findings)
+			}
+		})
+	}
+
+	t.Run("missing and partial ssh collector reports downgraded", func(t *testing.T) {
+		sshCfg := models.SSHConfig{Present: true, Port: 22, PasswordAuthentication: "yes"}
+		missing := scanTestLocalSSHFacts(sshCfg)
+		delete(missing.CollectorReports, "ssh")
+		normalizeScanFacts(&missing)
+		rep, ok := missing.CollectorReports["ssh"]
+		if !ok || rep.Status != models.CollectorStatusPartial || rep.Authoritative || !strings.Contains(rep.Error, incomplete) {
+			t.Fatalf("missing ssh report normalized to %+v (ok=%v)", rep, ok)
+		}
+		partial := scanTestLocalSSHFacts(sshCfg)
+		partial.CollectorReports["ssh"] = models.CollectorReport{Status: models.CollectorStatusPartial, Authoritative: true, Error: "custom partial"}
+		normalizeScanFacts(&partial)
+		rep = partial.CollectorReports["ssh"]
+		if rep.Status != models.CollectorStatusPartial || rep.Authoritative || rep.Error != "custom partial" {
+			t.Fatalf("partial ssh report normalized to %+v", rep)
+		}
+		nonCanonical := scanTestLocalSSHFacts(sshCfg)
+		nonCanonical.CollectorReports["ssh"] = models.CollectorReport{Status: " COMPLETE ", Authoritative: true, Truncated: true}
+		normalizeScanFacts(&nonCanonical)
+		rep = nonCanonical.CollectorReports["ssh"]
+		if rep.Status != models.CollectorStatusPartial || rep.Authoritative || !rep.Truncated || !strings.Contains(rep.Error, incomplete) {
+			t.Fatalf("noncanonical complete ssh report normalized to %+v", rep)
+		}
+		emptyAuth := scanTestLocalSSHFacts(sshCfg)
+		emptyAuth.CollectorReports["ssh"] = models.CollectorReport{Status: "", Authoritative: true}
+		normalizeScanFacts(&emptyAuth)
+		rep = emptyAuth.CollectorReports["ssh"]
+		if rep.Status != models.CollectorStatusPartial || rep.Authoritative || !strings.Contains(rep.Error, incomplete) {
+			t.Fatalf("empty authoritative ssh report normalized to %+v", rep)
 		}
 	})
 }
@@ -952,7 +1269,7 @@ func TestRunScanOSVTimeoutGracefulDegradation(t *testing.T) {
 		Ports: []models.ListeningSocket{{
 			Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true,
 		}},
-		SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+		SSH:      models.SSHConfig{Present: true, EffectiveObserved: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
 		Firewall: models.FirewallPosture{Backend: "ufw", Active: false, DefaultInbound: "allow"},
 		Packages: []models.PackageInfo{{
 			Name: "openssl", Version: "3.0.2-0ubuntu1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
@@ -1023,7 +1340,7 @@ func TestRunScanOfflineBundleFailureReportsIncomplete(t *testing.T) {
 		Ports: []models.ListeningSocket{{
 			Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true,
 		}},
-		SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
+		SSH:      models.SSHConfig{Present: true, EffectiveObserved: true, Port: 22, PermitRootLogin: "yes", PasswordAuthentication: "yes"},
 		Firewall: models.FirewallPosture{Backend: "ufw", Active: false, DefaultInbound: "allow"},
 		Packages: []models.PackageInfo{{
 			Name: "openssl", Version: "3.0.2-0ubuntu1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
