@@ -1193,12 +1193,14 @@ func TestSecurityBriefSignalVsNoiseRankingAndSanitization(t *testing.T) {
 	sshBrief := BuildSecurityBrief(SecurityBriefInput{Hostname: "user@host", Target: "user@host", Mode: "ssh", Facts: cleanFacts})
 	var sshOut bytes.Buffer
 	RenderSecurityBrief(&sshOut, sshBrief, false)
-	wantNext := "Next: continuous monitoring on user@host -> vulnfrog setup --deploy user@host --install-agent"
+	wantNext := "Next: continuous monitoring on user@host -> vulnfrog enroll ssh user@host (for unenrolled hosts, or deploy a hub: vulnfrog setup --deploy user@host --install-agent --base-url https://<domain>)"
 	if !strings.Contains(sshOut.String(), wantNext) {
 		t.Fatalf("ssh render missing next step:\n%s", sshOut.String())
 	}
-	if strings.Contains(sshOut.String(), "enroll ssh") {
-		t.Fatalf("ssh render contains unsupported enroll ssh command:\n%s", sshOut.String())
+	for _, want := range []string{"vulnfrog enroll ssh user@host", "vulnfrog setup --deploy user@host --install-agent"} {
+		if !strings.Contains(sshOut.String(), want) {
+			t.Fatalf("ssh render missing %q:\n%s", want, sshOut.String())
+		}
 	}
 
 	poisonHostname := "safehost\x1b]0;pwned title\x07\x1b[2J"
@@ -2549,7 +2551,7 @@ func TestScanGreptileRegressions(t *testing.T) {
 			SSHPort:     2222,
 			SSHIdentity: "/tmp/my key.pem",
 		})
-		want := "continuous monitoring on ops@prod-1 -> vulnfrog setup --deploy ops@prod-1 --install-agent --ssh-port 2222 --ssh-identity '/tmp/my key.pem'"
+		want := "continuous monitoring on ops@prod-1 -> vulnfrog enroll ssh ops@prod-1 --ssh-port 2222 --ssh-identity '/tmp/my key.pem' (for unenrolled hosts, or deploy a hub: vulnfrog setup --deploy ops@prod-1 --install-agent --base-url https://<domain> --ssh-port 2222 --ssh-identity '/tmp/my key.pem')"
 		if brief.NextStep != want {
 			t.Fatalf("NextStep = %q, want %q", brief.NextStep, want)
 		}

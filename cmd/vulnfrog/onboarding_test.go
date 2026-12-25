@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -698,6 +699,40 @@ func TestCompletionScripts(t *testing.T) {
 		}
 		for _, want := range []string{"vulnfrog", "server", "doctor", "completion", "mcp", "mcp-config", "unsuppress", "enroll", "approve", "oscal", "paths", "advisories"} {
 			requireOnboardingContains(t, out, want)
+		}
+		switch shell {
+		case "bash":
+			if !strings.Contains(out, " scan ") {
+				t.Fatalf("bash completion missing standalone scan entry:\n%s", out)
+			}
+		case "zsh":
+			requireOnboardingContains(t, out, "'scan:")
+		case "fish":
+			requireOnboardingContains(t, out, "-a 'scan'")
+		}
+		enrollLine := ""
+		for _, line := range strings.Split(out, "\n") {
+			switch shell {
+			case "bash":
+				if strings.Contains(line, "enroll) COMPREPLY=") {
+					enrollLine = line
+				}
+			case "zsh":
+				if strings.Contains(line, "enroll) _values") {
+					enrollLine = line
+				}
+			case "fish":
+				if strings.Contains(line, "__fish_seen_subcommand_from enroll") {
+					enrollLine = line
+				}
+			}
+		}
+		if enrollLine == "" {
+			t.Fatalf("%s completion missing enroll subcommand entry", shell)
+		}
+		enrollTokens := strings.Fields(strings.NewReplacer("'", " ", "\"", " ", "(", " ", ")", " ", "[", " ", "]", " ", "{", " ", "}", " ", ";", " ").Replace(enrollLine))
+		if !slices.Contains(enrollTokens, "ssh") {
+			t.Fatalf("%s completion enroll subcommands missing ssh: %s", shell, enrollLine)
 		}
 	}
 	if code, _, _ := h.run("completion", "powershell"); code != 2 {

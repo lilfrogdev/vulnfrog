@@ -453,6 +453,10 @@ func formatVersionDriftHosts(hosts []versionDriftHost, max int) string {
 	return strings.Join(parts, ", ")
 }
 
+func sanitizePlainTerminal(s string) string {
+	return stripANSI(sanitizeTerminal(s))
+}
+
 func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	p := a.newParser("status", &g)
 	pos, code, ok := p.parse(args)
@@ -464,16 +468,16 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	}
 	c, cfg, err := a.client(g)
 	if err != nil {
-		return a.errf("%v", err)
+		return a.errf("%s", sanitizePlainTerminal(err.Error()))
 	}
 	ctx := context.Background()
 	health, err := c.Health(ctx)
 	if err != nil {
-		return a.errf("cannot reach server: %v", err)
+		return a.errf("cannot reach server: %s", sanitizePlainTerminal(err.Error()))
 	}
 	overview, err := c.Overview(ctx)
 	if err != nil {
-		return a.errf("cannot load fleet overview: %v", err)
+		return a.errf("cannot load fleet overview: %s", sanitizePlainTerminal(err.Error()))
 	}
 
 	var compPtr *models.ComplianceSummary
@@ -507,56 +511,85 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	}
 
 	color := a.useColor()
-	fmt.Fprintln(a.stdout, "Vulnfrog Fleet Security Overview")
-	fmt.Fprintf(a.stdout, "  Server:     %s\n", cfg.ServerURL)
-	fmt.Fprintf(a.stdout, "  Version:    %s (mode %s)\n", health.Version, health.Mode)
-	fmt.Fprintf(a.stdout, "  FIPS 140-3: %s\n", health.fipsStatusLabel())
-	fmt.Fprintf(a.stdout, "  Log driver: %s\n", health.LogDriver)
-	tags := make([]string, 0, 1)
-	if health.AirgapMode {
-		tags = append(tags, "airgap")
-	}
-	if len(tags) > 0 {
-		fmt.Fprintf(a.stdout, "  Mode tags:  %s\n", strings.Join(tags, ", "))
-	}
-	fmt.Fprintln(a.stdout)
-
-	fmt.Fprintf(a.stdout, "Posture            %d/100\n", overview.PostureScore)
-	if e := overview.EvidenceConfidence; e != nil {
-		line := fmt.Sprintf("Evidence Confidence %s (%d/%d hosts observed, advisories %s)", e.Level, e.ObservedHosts, e.TotalHosts, e.AdvisoryStatus)
-		if len(e.Reasons) > 0 {
-			line += " - " + strings.Join(e.Reasons, "; ")
-		}
-		fmt.Fprintln(a.stdout, line)
-	}
+	fmt.Fprintf(a.stdout, "Vulnfrog Fleet Security Overview   Posture: %d/100\n", overview.PostureScore)
 	if overview.AwaitingFirstSnapshot > 0 {
 		fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d awaiting first snapshot / %d total\n",
 			overview.OnlineHosts, overview.OfflineHosts, overview.AwaitingFirstSnapshot, overview.HostCount)
 	} else {
 		fmt.Fprintf(a.stdout, "Servers            %d online / %d offline / %d total\n", overview.OnlineHosts, overview.OfflineHosts, overview.HostCount)
 	}
+	if e := overview.EvidenceConfidence; e != nil {
+		reasons := make([]string, 0, len(e.Reasons))
+		for _, r := range e.Reasons {
+			reasons = append(reasons, sanitizePlainTerminal(r))
+		}
+		line := fmt.Sprintf("Evidence Confidence %s (%d/%d hosts observed, advisories %s)",
+			sanitizePlainTerminal(e.Level), e.ObservedHosts, e.TotalHosts, sanitizePlainTerminal(e.AdvisoryStatus))
+		if len(reasons) > 0 {
+			line += " - " + strings.Join(reasons, "; ")
+		}
+		fmt.Fprintln(a.stdout, line)
+	}
 	if len(drifted) > 0 {
 		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from server %s (%s) - run 'vulnfrog-agent upgrade'\n",
-			len(drifted), len(overview.Hosts), normalizeVersion(health.Version), formatVersionDriftHosts(drifted, 3))
+			len(drifted), len(overview.Hosts), sanitizePlainTerminal(normalizeVersion(health.Version)), sanitizePlainTerminal(formatVersionDriftHosts(drifted, 3)))
 	}
-	fmt.Fprintf(a.stdout, "Exposed Ports      %d\n", overview.ExposedPortCount)
-	fmt.Fprintf(a.stdout, "Attack Paths       %d\n", overview.ToxicComboCount)
 	fmt.Fprintln(a.stdout)
 
-	fc := overview.FindingCounts
-	fmt.Fprintf(a.stdout, "Open Findings      %s %d   %s %d   %s %d   %s %d   %s %d\n",
-		colorSev(models.SeverityCritical, color), fc.Critical,
-		colorSev(models.SeverityHigh, color), fc.High,
-		colorSev(models.SeverityMedium, color), fc.Medium,
-		colorSev(models.SeverityLow, color), fc.Low,
-		colorSev(models.SeverityInfo, color), fc.Info,
-	)
+	if overview.HostCount == 0 {
+		fmt.Fprintln(a.stdout, "No servers enrolled yet:")
+		if _, err := validateEnrollSSHServerURL(cfg.ServerURL); err != nil {
+			fmt.Fprintln(a.stdout, "  Push over SSH:       vulnfrog enroll ssh user@host (requires a reachable https:// server URL)")
+		} else {
+			fmt.Fprintln(a.stdout, "  Push over SSH:       vulnfrog enroll ssh user@host")
+		}
+		fmt.Fprintln(a.stdout, "  Pull / zero-secret:  vulnfrog enroll command")
+	} else {
+		fmt.Fprintf(a.stdout, "Attack Paths       %d\n", overview.ToxicComboCount)
+		fmt.Fprintf(a.stdout, "Exposed Ports      %d\n", overview.ExposedPortCount)
+		fc := overview.FindingCounts
+		lowSignal := fc.Low + fc.Info
+		lowNote := ""
+		if lowSignal > 0 {
+			lowNote = fmt.Sprintf(" (%d low-signal)", lowSignal)
+		}
+		fmt.Fprintf(a.stdout, "Open Findings      %s %d   %s %d   %s %d   %s %d   %s %d%s\n",
+			colorSev(models.SeverityCritical, color), fc.Critical,
+			colorSev(models.SeverityHigh, color), fc.High,
+			colorSev(models.SeverityMedium, color), fc.Medium,
+			colorSev(models.SeverityLow, color), fc.Low,
+			colorSev(models.SeverityInfo, color), fc.Info,
+			lowNote,
+		)
+		if len(overview.TopToxicFindings) > 0 {
+			fmt.Fprintln(a.stdout)
+			fmt.Fprintln(a.stdout, "Top Priority Findings / Attack Paths")
+			n := len(overview.TopToxicFindings)
+			if n > 5 {
+				n = 5
+			}
+			for i := 0; i < n; i++ {
+				f := overview.TopToxicFindings[i]
+				host := f.Hostname
+				if host == "" {
+					host = f.HostID
+				}
+				sev := models.Severity(sanitizePlainTerminal(string(f.Severity)))
+				fmt.Fprintf(a.stdout, "  %d. %s  %s - %s\n", i+1, colorSev(sev, color), sanitizePlainTerminal(host), sanitizePlainTerminal(f.Title))
+			}
+		}
+	}
 
+	if compPtr != nil || rtPtr != nil {
+		fmt.Fprintln(a.stdout)
+	}
 	if compPtr != nil {
 		baseline := compPtr.Baseline
 		if baseline == "" {
 			baseline = models.BaselineStandard
 		}
+		baseline = sanitizePlainTerminal(baseline)
+		assessmentStatus := sanitizePlainTerminal(compPtr.AssessmentStatus)
 		if compPtr.AssessmentStatus == models.AssessmentStatusInsufficientEvidence {
 			fmt.Fprintf(a.stdout, "Compliance         %s: %d/%d hosts observed, insufficient evidence (readiness %d%%, controls %d%%, overdue %d, due soon %d, KEV open %d)\n",
 				baseline, compPtr.ObservedHosts, compPtr.TotalHosts, compPtr.ReadinessScore, compPtr.ControlPassRate,
@@ -564,7 +597,7 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 		} else {
 			statusPart := ""
 			if compPtr.AssessmentStatus != "" {
-				statusPart = fmt.Sprintf(", status %s", compPtr.AssessmentStatus)
+				statusPart = fmt.Sprintf(", status %s", assessmentStatus)
 			}
 			fmt.Fprintf(a.stdout, "Compliance         %s: readiness %d%%, controls %d%%, observed %d/%d hosts, unknown controls %d%s, overdue %d, due soon %d, KEV open %d\n",
 				baseline, compPtr.ReadinessScore, compPtr.ControlPassRate, compPtr.ObservedHosts, compPtr.TotalHosts,
@@ -577,22 +610,19 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 			rtPtr.ActiveSensors, rtPtr.TotalHosts, rtPtr.TotalEvents, len(rtPtr.MITREBreakdown))
 	}
 
-	if len(overview.TopToxicFindings) > 0 {
-		fmt.Fprintln(a.stdout)
-		fmt.Fprintln(a.stdout, "Top Priority Findings / Attack Paths")
-		n := len(overview.TopToxicFindings)
-		if n > 5 {
-			n = 5
-		}
-		for i := 0; i < n; i++ {
-			f := overview.TopToxicFindings[i]
-			host := f.Hostname
-			if host == "" {
-				host = f.HostID
-			}
-			fmt.Fprintf(a.stdout, "  %d. %s  %s - %s\n", i+1, colorSev(f.Severity, color), host, f.Title)
-		}
+	fmt.Fprintln(a.stdout)
+	airgapTag := ""
+	if health.AirgapMode {
+		airgapTag = " | airgap"
 	}
+	fmt.Fprintf(a.stdout, "Server: %s | %s (%s) | FIPS 140-3: %s | logs: %s%s  (run 'vulnfrog doctor' for diagnostics)\n",
+		sanitizePlainTerminal(cfg.ServerURL),
+		sanitizePlainTerminal(health.Version),
+		sanitizePlainTerminal(health.Mode),
+		sanitizePlainTerminal(health.fipsStatusLabel()),
+		sanitizePlainTerminal(health.LogDriver),
+		airgapTag,
+	)
 	return 0
 }
 
