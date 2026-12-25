@@ -548,7 +548,33 @@ func opsRuntimeDetail(ev models.RuntimeEvent) string {
 	return strings.Join(parts, " ")
 }
 
+func splitEnrollSSHSubcommand(args []string) ([]string, bool) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return nil, false
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			return append(args[:i:i], args[i+1:]...), strings.EqualFold(arg, "ssh")
+		}
+		name, inline := flagTokenName(arg)
+		if name == "json" {
+			continue
+		}
+		if name != "url" && name != "key" && name != "workspace" && name != "client-tls-min-version" {
+			return nil, false
+		}
+		if !inline {
+			i++
+		}
+	}
+	return nil, false
+}
+
 func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
+	if subArgs, ok := splitEnrollSSHSubcommand(args); ok {
+		return a.cmdEnrollSSH(subArgs, g)
+	}
 	p := a.newParser("enroll", &g)
 	label := p.fs.String("label", "", "token label")
 	ttl := p.fs.String("ttl", "15m", "token lifetime (e.g. 15m, 1h, 24h, 7d; max 168h)")
@@ -556,6 +582,7 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 	enableLogs := p.fs.Bool("enable-logs", false, "enable the logs collector in the generated command")
 	enableEBPF := p.fs.Bool("enable-ebpf", false, "enable the eBPF sensor in the generated command")
 	useToken := p.fs.Bool("token", false, "mint a one-time enrollment token for the generated command")
+	wait := p.fs.Bool("wait", false, "with approve, wait up to 20s for the host's first snapshot and print risk brief")
 	var canaryPaths, fimPaths opsPathFlags
 	p.fs.Var(&canaryPaths, "canary-path", "canary path for the generated command (repeatable)")
 	p.fs.Var(&fimPaths, "fim-path", "FIM path for the generated command (repeatable)")
@@ -566,7 +593,7 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 		return code
 	}
 	usage := func() int {
-		fmt.Fprintln(a.stderr, "usage: vulnfrog enroll <create|command|list|pending|approve|reject> [flags]")
+		fmt.Fprintln(a.stderr, "usage: vulnfrog enroll <create|command|ssh|list|pending|approve|reject> [flags]")
 		return 2
 	}
 	if len(pos) == 0 {
@@ -815,15 +842,53 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("approve pairing: %v", err)
 		}
+		var observed bool
+		var snapStatus string
+		var brief *hostRiskBrief
+		if *wait {
+			resolveApprovedHost := func(pollCtx context.Context) string {
+				code := strings.TrimSpace(pairing.PairingCode)
+				if pairing.ID == "" && code == "" {
+					return ""
+				}
+				pairings, err := c.ListPairings(pollCtx, "consumed")
+				if err != nil {
+					return ""
+				}
+				for _, p := range pairings {
+					if ((pairing.ID != "" && p.ID == pairing.ID) || (pairing.ID == "" && strings.EqualFold(strings.TrimSpace(p.PairingCode), code))) && strings.TrimSpace(p.HostID) != "" {
+						return strings.TrimSpace(p.HostID)
+					}
+				}
+				return ""
+			}
+			var resolvedHostID string
+			observed, snapStatus, resolvedHostID, brief = waitForHostSnapshotAndBrief(ctx, c, pairing.HostID, resolveApprovedHost, 20*time.Second, a.sleep)
+			if resolvedHostID != "" && pairing.HostID == "" {
+				pairing.HostID = resolvedHostID
+			}
+		}
 		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"pairing": pairing}); err != nil {
+			out := map[string]any{"pairing": pairing}
+			if *wait {
+				out["first_snapshot_observed"] = observed
+				out["first_snapshot_status"] = snapStatus
+				if brief != nil {
+					out["host_brief"] = brief
+				}
+			}
+			if err := writeJSONOut(a.stdout, out); err != nil {
 				return a.errf("encode pairing: %v", err)
 			}
 			return 0
 		}
 		fmt.Fprintln(a.stdout, "Pairing approved")
 		opsPrintPairing(a.stdout, pairing)
-		fmt.Fprintln(a.stdout, "Next: wait a moment for the agent's initial snapshot, then run 'vulnfrog hosts' or 'vulnfrog host <hostname>'")
+		if *wait {
+			printHostRiskBrief(a.stdout, "  ", "Initial scan", observed, snapStatus, brief)
+			return 0
+		}
+		fmt.Fprintln(a.stdout, "Next: run 'vulnfrog status' once the agent's initial snapshot arrives")
 		return 0
 	case "reject":
 		pairing, err := c.RejectPairing(ctx, pos[1])
