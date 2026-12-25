@@ -11,7 +11,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
-const agentWakeupColumns = `id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, repeat_mode, config_json, delegated_by_user_id, delegated_by_type, delegated_by_key_id, delegated_perms_json, created_at, updated_at`
+const agentWakeupColumns = `id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, repeat_mode, config_json, route_json, delegated_by_user_id, delegated_by_type, delegated_by_key_id, delegated_perms_json, created_at, updated_at`
 
 const wakeupEventColumns = `e.id, e.workspace_id, e.wakeup_id, COALESCE(w.name, ''), e.host_id, e.hostname, COALESCE(h.hostname, ''), e.trigger_event, e.fingerprint, e.severity, e.title, e.status, e.http_status, e.response_id, e.error, e.sent_at`
 
@@ -62,9 +62,14 @@ func (s *SQLiteStore) UpsertAgentWakeupIfAuthorized(ctx context.Context, w model
 	}
 	defer tx.Rollback()
 
+	routeJSON, err := encodeWakeupRoute(w)
+	if err != nil {
+		return err
+	}
+	hasRouteUpdate := w.RouteOptions.HasUpdate()
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO agent_wakeups(id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, repeat_mode, config_json, delegated_by_user_id, delegated_by_type, delegated_by_key_id, delegated_perms_json, created_at, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO agent_wakeups(id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, repeat_mode, config_json, route_json, delegated_by_user_id, delegated_by_type, delegated_by_key_id, delegated_perms_json, created_at, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			target_type = excluded.target_type,
@@ -76,6 +81,7 @@ func (s *SQLiteStore) UpsertAgentWakeupIfAuthorized(ctx context.Context, w model
 			include_mcp_token = excluded.include_mcp_token,
 			repeat_mode = excluded.repeat_mode,
 			config_json = excluded.config_json,
+			route_json = CASE WHEN ? = 1 THEN excluded.route_json ELSE agent_wakeups.route_json END,
 			delegated_by_user_id = excluded.delegated_by_user_id,
 			delegated_by_type = excluded.delegated_by_type,
 			delegated_by_key_id = excluded.delegated_by_key_id,
@@ -84,9 +90,9 @@ func (s *SQLiteStore) UpsertAgentWakeupIfAuthorized(ctx context.Context, w model
 		 WHERE agent_wakeups.workspace_id = excluded.workspace_id
 		   AND (? = 1 OR agent_wakeups.include_mcp_token = 0)`,
 		w.ID, w.WorkspaceID, w.Name, string(w.TargetType), boolInt(w.Enabled), string(w.MinSeverity), encodeStrings(w.Events),
-		w.CooldownMinutes, w.MaxPerHour, boolInt(w.IncludeMCPToken), w.RepeatMode, encodeStringMap(w.Config),
+		w.CooldownMinutes, w.MaxPerHour, boolInt(w.IncludeMCPToken), w.RepeatMode, encodeStringMap(w.Config), routeJSON,
 		w.DelegatedByUserID, w.DelegatedByType, w.DelegatedByKeyID, encodeStrings(w.DelegatedPerms),
-		formatTime(w.CreatedAt), formatTime(w.UpdatedAt), boolInt(allowTokenWakeup))
+		formatTime(w.CreatedAt), formatTime(w.UpdatedAt), boolInt(hasRouteUpdate), boolInt(allowTokenWakeup))
 	if err != nil {
 		return mapConflict(err)
 	}
@@ -220,10 +226,10 @@ func (s *SQLiteStore) CountWakeupEventsSince(ctx context.Context, workspaceID, w
 
 func scanAgentWakeup(row rowScanner) (models.AgentWakeup, error) {
 	var w models.AgentWakeup
-	var targetType, severity, events, repeatMode, config, delegatedPerms, createdAt, updatedAt string
+	var targetType, severity, events, repeatMode, config, route, delegatedPerms, createdAt, updatedAt string
 	var enabled, includeMCPToken int
 	err := row.Scan(&w.ID, &w.WorkspaceID, &w.Name, &targetType, &enabled, &severity, &events, &w.CooldownMinutes,
-		&w.MaxPerHour, &includeMCPToken, &repeatMode, &config,
+		&w.MaxPerHour, &includeMCPToken, &repeatMode, &config, &route,
 		&w.DelegatedByUserID, &w.DelegatedByType, &w.DelegatedByKeyID, &delegatedPerms,
 		&createdAt, &updatedAt)
 	if err != nil {
@@ -239,6 +245,9 @@ func scanAgentWakeup(row rowScanner) (models.AgentWakeup, error) {
 		w.RepeatMode = models.WakeupRepeatCooldown
 	}
 	w.Config = decodeStringMap(config)
+	if err := decodeWakeupRoute(route, &w); err != nil {
+		return w, err
+	}
 	w.DelegatedPerms = decodeStrings(delegatedPerms)
 	w.CreatedAt = parseTime(createdAt)
 	w.UpdatedAt = parseTime(updatedAt)

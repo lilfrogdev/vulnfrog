@@ -222,6 +222,7 @@ type Case struct {
 	OpenNotified         bool                                `json:"-"`
 	OpenNotifiedSeverity Severity                            `json:"-"`
 	ActiveFindingCount   int                                 `json:"active_finding_count,omitempty"`
+	RouteInputsHash      string                              `json:"route_inputs_hash,omitempty"`
 }
 
 type CaseFinding struct {

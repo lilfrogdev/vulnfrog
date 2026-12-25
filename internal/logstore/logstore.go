@@ -82,21 +82,41 @@ type Config struct {
 	S3AccessKey        string
 	S3SecretKey        string
 	TLSMinVersion      uint16
+
+	ParquetCompactMinFiles     int
+	ParquetAutoCompactMinFiles int
+	ParquetCompactBatchBytes   int64
+	S3Timeout                  time.Duration
+	S3ReconcileInterval        time.Duration
+	S3UploadConcurrency        int
+	S3UploadsPerPass           int
+	S3PassBudget               time.Duration
+	ClickHouseTimeout          time.Duration
+	ClickHouseMaxInsertRows    int
 }
 
 func Open(cfg Config) (LogStore, error) {
 	switch cfg.Driver {
 	case "", DriverParquet:
-		return NewParquetStore(cfg.Dir)
+		return NewParquetStoreWithOptions(cfg.Dir, ParquetOptions{
+			CompactMinFiles:     cfg.ParquetCompactMinFiles,
+			AutoCompactMinFiles: cfg.ParquetAutoCompactMinFiles,
+			CompactBatchBytes:   cfg.ParquetCompactBatchBytes,
+		})
 	case DriverS3Parquet:
 		return NewS3ParquetStore(cfg.Dir, S3Config{
-			Endpoint:      cfg.S3Endpoint,
-			Region:        cfg.S3Region,
-			Bucket:        cfg.S3Bucket,
-			Prefix:        cfg.S3Prefix,
-			AccessKey:     cfg.S3AccessKey,
-			SecretKey:     cfg.S3SecretKey,
-			TLSMinVersion: cfg.TLSMinVersion,
+			ReconcileInterval: cfg.S3ReconcileInterval,
+			Timeout:           cfg.S3Timeout,
+			UploadConcurrency: cfg.S3UploadConcurrency,
+			UploadsPerPass:    cfg.S3UploadsPerPass,
+			PassBudget:        cfg.S3PassBudget,
+			Endpoint:          cfg.S3Endpoint,
+			Region:            cfg.S3Region,
+			Bucket:            cfg.S3Bucket,
+			Prefix:            cfg.S3Prefix,
+			AccessKey:         cfg.S3AccessKey,
+			SecretKey:         cfg.S3SecretKey,
+			TLSMinVersion:     cfg.TLSMinVersion,
 		})
 	case DriverClickHouse:
 		return NewClickHouseStore(ClickHouseConfig{
@@ -104,6 +124,8 @@ func Open(cfg Config) (LogStore, error) {
 			Database:      cfg.ClickHouseDB,
 			User:          cfg.ClickHouseUser,
 			Password:      cfg.ClickHousePassword,
+			Timeout:       cfg.ClickHouseTimeout,
+			MaxInsertRows: cfg.ClickHouseMaxInsertRows,
 			TLSMinVersion: cfg.TLSMinVersion,
 		})
 	default:
@@ -118,6 +140,15 @@ func validateWorkspaceID(ws string) error {
 		return fmt.Errorf("logstore: invalid workspace id %q", ws)
 	}
 	return nil
+}
+
+func retentionCutoffDay(now time.Time, retentionDays int) time.Time {
+	day := time.Date(now.UTC().Year(), now.UTC().Month(), now.UTC().Day(), 0, 0, 0, 0, time.UTC)
+	maxDays := int(day.Sub(time.Unix(0, 0).UTC()) / (24 * time.Hour))
+	if retentionDays >= maxDays {
+		return time.Unix(0, 0).UTC()
+	}
+	return day.AddDate(0, 0, -retentionDays)
 }
 
 func EncodeCursor(ts time.Time, eventID string) string {

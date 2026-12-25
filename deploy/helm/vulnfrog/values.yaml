@@ -27,6 +27,36 @@ server:
     port: 8080
   airgapMode: true
   logRetentionDays: 30
+  logStore:
+    driver: parquet
+    dir: /data/logs
+    parquet:
+      compactMinFiles: 16
+      autoCompactMinFiles: 32
+      compactBatchMiB: 16
+    s3:
+      endpoint: ""
+      region: us-east-1
+      bucket: ""
+      prefix: ""
+      existingSecret: ""
+      secretKeys:
+        accessKey: s3-access-key
+        secretKey: s3-secret-key
+      timeout: 60s
+      reconcileInterval: 30s
+      uploadConcurrency: 4
+      uploadsPerPass: 32
+      passBudget: 5s
+    clickhouse:
+      url: ""
+      database: default
+      existingSecret: ""
+      secretKeys:
+        user: clickhouse-user
+        password: clickhouse-password
+      timeout: 30s
+      maxInsertRows: 0
   resources: {}
   nodeSelector: {}
   tolerations: []

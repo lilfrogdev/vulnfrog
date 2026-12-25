@@ -4383,8 +4383,8 @@ func TestGetDBStatsOptimizeAndByteBudgetedPrune(t *testing.T) {
 	if s.dbPath == "" || !filepath.IsAbs(s.dbPath) {
 		t.Fatalf("dbPath = %q, want absolute path", s.dbPath)
 	}
-	if s.optimizeInterval != 6*time.Hour || s.snapshotPruneByteBudget != 16*1024*1024 {
-		t.Fatalf("defaults optimizeInterval=%v snapshotPruneByteBudget=%d", s.optimizeInterval, s.snapshotPruneByteBudget)
+	if s.optimizeInterval != 6*time.Hour || s.snapshotPruneByteBudget.Load() != 16*1024*1024 {
+		t.Fatalf("defaults optimizeInterval=%v snapshotPruneByteBudget=%d", s.optimizeInterval, s.snapshotPruneByteBudget.Load())
 	}
 	uriDir := t.TempDir()
 	realURIDir, err := filepath.EvalSymlinks(uriDir)
@@ -4505,7 +4505,7 @@ func TestGetDBStatsOptimizeAndByteBudgetedPrune(t *testing.T) {
 		t.Fatalf("commit budget insert: %v", err)
 	}
 
-	s.snapshotPruneByteBudget = 32
+	s.snapshotPruneByteBudget.Store(32)
 	pruned, err := s.PruneExpiredHistory(ctx, 30, now)
 	if err != nil {
 		t.Fatalf("PruneExpiredHistory: %v", err)
@@ -5011,8 +5011,8 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 23 {
-		t.Fatalf("schema version = %d (err=%v), want 23", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 24 {
+		t.Fatalf("schema version = %d (err=%v), want 24", version, err)
 	}
 	// Verify idx_findings_host is kept, idx_snapshots_host is dropped, and no raw log tables exist.
 	var hasFindingsHost, hasSnapshotsHost, hasRankIdx, rawTables int

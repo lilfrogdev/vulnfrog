@@ -855,48 +855,65 @@ func TestServeFailsFastWithoutSessionSecret(t *testing.T) {
 	}
 }
 
+func validServeTestConfig() config.HubConfig {
+	cfg := config.DefaultHubConfig()
+	cfg.SessionSecret = "0123456789abcdef0123456789abcdef"
+	cfg.BaseURL = "http://127.0.0.1:8080"
+	cfg.ListenAddr = "127.0.0.1:8080"
+	return cfg
+}
+
 func TestValidateServeStartup(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name string
-		cfg  config.HubConfig
-		want []string
+		name   string
+		mutate func(*config.HubConfig)
+		want   []string
 	}{
 		{
-			name: "placeholder base url warns",
-			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "https://vulnfrog.example.com", ListenAddr: "127.0.0.1:8080"},
-			want: []string{"vulnfrog.example.com"},
+			name:   "placeholder base url warns",
+			mutate: func(c *config.HubConfig) { c.BaseURL = "https://vulnfrog.example.com" },
+			want:   []string{"vulnfrog.example.com"},
 		},
 		{
-			name: "loopback base url with all-interface listen warns",
-			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://127.0.0.1:8080", ListenAddr: ":8080"},
-			want: []string{"loopback"},
+			name:   "loopback base url with all-interface listen warns",
+			mutate: func(c *config.HubConfig) { c.ListenAddr = ":8080" },
+			want:   []string{"loopback"},
 		},
 		{
-			name: "loopback base url with 0.0.0.0 listen warns",
-			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://127.0.0.1:8080", ListenAddr: "0.0.0.0:8080"},
-			want: []string{"loopback"},
+			name:   "loopback base url with 0.0.0.0 listen warns",
+			mutate: func(c *config.HubConfig) { c.ListenAddr = "0.0.0.0:8080" },
+			want:   []string{"loopback"},
 		},
 		{
 			name: "loopback base url with loopback listen is quiet",
-			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
 		},
 		{
 			name: "allow http bootstrap over plaintext non-loopback warns",
-			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://hub.internal:8080", ListenAddr: ":8080", AllowHTTPBootstrap: true},
+			mutate: func(c *config.HubConfig) {
+				c.BaseURL = "http://hub.internal:8080"
+				c.ListenAddr = ":8080"
+				c.AllowHTTPBootstrap = true
+			},
 			want: []string{"allow_http_bootstrap"},
 		},
 		{
 			name: "non-loopback plaintext base url warns token-bearing wakeups unusable",
-			cfg:  config.HubConfig{SessionSecret: "0123456789abcdef0123456789abcdef", BaseURL: "http://hub.internal:8080", ListenAddr: "127.0.0.1:8080"},
+			mutate: func(c *config.HubConfig) {
+				c.BaseURL = "http://hub.internal:8080"
+			},
 			want: []string{"token-bearing wakeups", "canonical https:// or loopback http://"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			cfg := validServeTestConfig()
+			if tc.mutate != nil {
+				tc.mutate(&cfg)
+			}
 			var stderr bytes.Buffer
-			if err := validateServeStartup(&tc.cfg, &stderr); err != nil {
+			if err := validateServeStartup(&cfg, &stderr); err != nil {
 				t.Fatalf("validateServeStartup error: %v", err)
 			}
 			if len(tc.want) == 0 {
@@ -914,41 +931,53 @@ func TestValidateServeStartup(t *testing.T) {
 	}
 }
 
-func TestValidateServeStartupRejectsShortHMACSecrets(t *testing.T) {
+func TestValidateServeStartupRejectsOutOfBoundsOperationsConfig(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name string
-		cfg  config.HubConfig
+		name   string
+		mutate func(*config.HubConfig)
+		want   string
 	}{
-		{
-			name: "short session secret",
-			cfg:  config.HubConfig{SessionSecret: "short", BaseURL: "http://127.0.0.1:8080", ListenAddr: "127.0.0.1:8080"},
-		},
+		{"analysis workers", func(c *config.HubConfig) { c.Analysis.Workers = 0 }, "analysis.workers"},
+		{"delivery workers", func(c *config.HubConfig) { c.Delivery.Workers = 65 }, "delivery.workers"},
+		{"stale threshold", func(c *config.HubConfig) { c.StaleSnapshotThreshold = time.Minute }, "stale_snapshot_threshold"},
+		{"prune budget", func(c *config.HubConfig) { c.Retention.SnapshotPruneBudgetMiB = 0 }, "snapshot_prune_budget_mib"},
+		{"history days", func(c *config.HubConfig) { v := -1; c.Retention.HistoryDays = &v }, "retention.history_days"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			cfg := validServeTestConfig()
+			tc.mutate(&cfg)
 			var stderr bytes.Buffer
-			err := validateServeStartup(&tc.cfg, &stderr)
-			if err == nil {
-				t.Fatal("validateServeStartup accepted a 5-byte session_secret")
-			}
-			for _, want := range []string{"16 bytes", "128 bits"} {
-				if !strings.Contains(err.Error(), want) {
-					t.Fatalf("error missing %q: %v", want, err)
-				}
+			err := validateServeStartup(&cfg, &stderr)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("validateServeStartup error = %v, want error containing %q", err, tc.want)
 			}
 		})
 	}
 }
 
+func TestValidateServeStartupRejectsShortHMACSecrets(t *testing.T) {
+	t.Parallel()
+	cfg := validServeTestConfig()
+	cfg.SessionSecret = "short"
+	var stderr bytes.Buffer
+	err := validateServeStartup(&cfg, &stderr)
+	if err == nil {
+		t.Fatal("validateServeStartup accepted a 5-byte session_secret")
+	}
+	for _, want := range []string{"16 bytes", "128 bits"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error missing %q: %v", want, err)
+		}
+	}
+}
+
 func TestValidateServeStartupRedactsBaseURLCredentials(t *testing.T) {
 	clearHubEnv(t)
-	cfg := config.HubConfig{
-		SessionSecret: "0123456789abcdef0123456789abcdef",
-		BaseURL:       "https://user:supersecretpass@hub.example.com",
-		ListenAddr:    "127.0.0.1:8080",
-	}
+	cfg := validServeTestConfig()
+	cfg.BaseURL = "https://user:supersecretpass@hub.example.com"
 	var stderr bytes.Buffer
 	err := validateServeStartup(&cfg, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "userinfo") {
@@ -959,11 +988,8 @@ func TestValidateServeStartupRedactsBaseURLCredentials(t *testing.T) {
 		t.Fatalf("error/stderr leaked URL credentials: err=%v stderr=%s", err, stderr.String())
 	}
 
-	warnCfg := config.HubConfig{
-		SessionSecret: "0123456789abcdef0123456789abcdef",
-		BaseURL:       "http://hub.example.com",
-		ListenAddr:    "127.0.0.1:8080",
-	}
+	warnCfg := validServeTestConfig()
+	warnCfg.BaseURL = "http://hub.example.com"
 	var warnStderr bytes.Buffer
 	if err := validateServeStartup(&warnCfg, &warnStderr); err != nil {
 		t.Fatalf("validateServeStartup(http): %v", err)
@@ -1084,6 +1110,149 @@ func TestRunRetentionPruneOnce(t *testing.T) {
 	}
 	if len(unchanged) != 1 || unchanged[0].ID != "snap_recent" {
 		t.Fatalf("retention 0 pruned history: %+v", unchanged)
+	}
+}
+
+func seedRetentionPruneFixture(t *testing.T) (*sqlite.SQLiteStore, logstore.LogStore, *audit.Service, context.Context, time.Time) {
+	t.Helper()
+	st := testdb.OpenMemory(t, cliTestDBTemplate, sqlite.Open)
+	ls, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open parquet store: %v", err)
+	}
+	t.Cleanup(func() { _ = ls.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	old := now.AddDate(0, 0, -40)
+	recent := now.AddDate(0, 0, -1)
+	const hostID = "hst_opts"
+	if err := st.UpsertHost(ctx, models.Host{
+		ID: hostID, WorkspaceID: models.DefaultWorkspaceID, Hostname: "opts-host",
+		Status: models.HostStatusOnline, LastHeartbeatAt: now, CreatedAt: old,
+	}); err != nil {
+		t.Fatalf("seed host: %v", err)
+	}
+	for _, snap := range []models.Snapshot{
+		{ID: "snap_opts_old", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, CollectedAt: old, CreatedAt: old},
+		{ID: "snap_opts_recent", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, CollectedAt: recent, CreatedAt: recent},
+	} {
+		if err := st.CreateSnapshot(ctx, snap); err != nil {
+			t.Fatalf("seed snapshot %s: %v", snap.ID, err)
+		}
+	}
+	if err := st.CreateDriftEvents(ctx, []models.DriftEvent{
+		{ID: "drift_opts_old", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, Kind: "port_opened", Severity: models.SeverityHigh, Title: "old", CreatedAt: old},
+		{ID: "drift_opts_recent", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, Kind: "port_opened", Severity: models.SeverityHigh, Title: "recent", CreatedAt: recent},
+	}); err != nil {
+		t.Fatalf("seed drift events: %v", err)
+	}
+	for _, recorded := range []time.Time{old, recent} {
+		if err := st.RecordPostureHistory(ctx, models.PosturePoint{WorkspaceID: models.DefaultWorkspaceID, RecordedAt: recorded, PostureScore: 90}); err != nil {
+			t.Fatalf("seed posture history: %v", err)
+		}
+	}
+	svc := audit.NewService(audit.ServiceOptions{Store: st, LogStore: ls})
+	if _, err := svc.Record(ctx, models.SecurityLogEvent{
+		ID: "aud_opts_old", WorkspaceID: models.DefaultWorkspaceID, Timestamp: old,
+		Source: "audit", Category: "policy.update", Severity: models.SeverityInfo,
+		Actor: "admin@example.com", Message: "old audit event",
+	}); err != nil {
+		t.Fatalf("seed audit event: %v", err)
+	}
+	return st, ls, svc, ctx, now
+}
+
+func TestRunRetentionPruneOnceWithOptionsIndependentRetention(t *testing.T) {
+	t.Run("history only leaves logs and snapshots", func(t *testing.T) {
+		st, ls, svc, ctx, now := seedRetentionPruneFixture(t)
+		runRetentionPruneOnceWithOptions(ctx, st, ls, 0, 7, 0, now)
+
+		drifts, err := st.ListDriftEvents(ctx, models.DefaultWorkspaceID, "", 0)
+		if err != nil {
+			t.Fatalf("list drift: %v", err)
+		}
+		if len(drifts) != 1 || drifts[0].ID != "drift_opts_recent" {
+			t.Fatalf("drift after history prune = %+v, want only drift_opts_recent", drifts)
+		}
+		points, err := st.ListPostureHistory(ctx, models.DefaultWorkspaceID, time.Time{}, 0)
+		if err != nil {
+			t.Fatalf("list posture: %v", err)
+		}
+		if len(points) != 1 {
+			t.Fatalf("posture count after history prune = %d, want 1", len(points))
+		}
+		snaps, err := st.ListHostSnapshots(ctx, models.DefaultWorkspaceID, "hst_opts", 0)
+		if err != nil {
+			t.Fatalf("list snapshots: %v", err)
+		}
+		if len(snaps) != 2 {
+			t.Fatalf("snapshot count after history prune = %d, want 2", len(snaps))
+		}
+		verify, err := svc.Verify(ctx, models.DefaultWorkspaceID, audit.VerifyOptions{})
+		if err != nil || !verify.Valid || verify.PrunedCount != 0 {
+			t.Fatalf("audit verify after history prune = %+v, err=%v", verify, err)
+		}
+	})
+
+	t.Run("snapshot only leaves logs and history", func(t *testing.T) {
+		st, ls, svc, ctx, now := seedRetentionPruneFixture(t)
+		runRetentionPruneOnceWithOptions(ctx, st, ls, 0, 0, 7, now)
+
+		snaps, err := st.ListHostSnapshots(ctx, models.DefaultWorkspaceID, "hst_opts", 0)
+		if err != nil {
+			t.Fatalf("list snapshots: %v", err)
+		}
+		if len(snaps) != 1 || snaps[0].ID != "snap_opts_recent" {
+			t.Fatalf("snapshots after snapshot prune = %+v, want only snap_opts_recent", snaps)
+		}
+		drifts, err := st.ListDriftEvents(ctx, models.DefaultWorkspaceID, "", 0)
+		if err != nil {
+			t.Fatalf("list drift: %v", err)
+		}
+		if len(drifts) != 2 {
+			t.Fatalf("drift count after snapshot prune = %d, want 2", len(drifts))
+		}
+		points, err := st.ListPostureHistory(ctx, models.DefaultWorkspaceID, time.Time{}, 0)
+		if err != nil {
+			t.Fatalf("list posture: %v", err)
+		}
+		if len(points) != 2 {
+			t.Fatalf("posture count after snapshot prune = %d, want 2", len(points))
+		}
+		verify, err := svc.Verify(ctx, models.DefaultWorkspaceID, audit.VerifyOptions{})
+		if err != nil || !verify.Valid || verify.PrunedCount != 0 {
+			t.Fatalf("audit verify after snapshot prune = %+v, err=%v", verify, err)
+		}
+	})
+}
+
+func TestServeRejectsInvalidOperationsFlags(t *testing.T) {
+	clearHubEnv(t)
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"analysis workers", []string{"--analysis-workers", "0"}},
+		{"snapshot prune budget", []string{"--snapshot-prune-budget-mib", "999"}},
+		{"stale snapshot threshold out of bounds", []string{"--stale-snapshot-threshold", "1m"}},
+		{"negative history retention", []string{"--history-retention-days", "-1"}},
+		{"negative log retention", []string{"--log-retention-days", "-1"}},
+		{"invalid duration", []string{"--offline-check-interval", "not-a-duration"}},
+		{"invalid prune duration", []string{"--prune-interval", "not-a-duration"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "hub.db")
+			args := append([]string{"--db", dbPath}, tc.args...)
+			var out, errOut bytes.Buffer
+			code := runServerServe(args, &out, &errOut)
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2 (stderr: %s)", code, errOut.String())
+			}
+			if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+				t.Fatalf("invalid flags created database (stat err %v)", err)
+			}
+		})
 	}
 }
 
@@ -1372,7 +1541,10 @@ func TestServeTLSAndBundleFlags(t *testing.T) {
 
 	t.Run("valid flags pass validation", func(t *testing.T) {
 		var out, errOut bytes.Buffer
-		code := runServerServe([]string{"--tls-min-version", "1.3", "--tls-outbound-min-version", "1.3", "--bundle-max-age", "0"}, &out, &errOut)
+		code := runServerServe([]string{
+			"--tls-min-version", "1.3", "--tls-outbound-min-version", "1.3", "--bundle-max-age", "0",
+			"--stale-snapshot-threshold", "2h", "--offline-check-interval", "30s", "--prune-interval", "24h",
+		}, &out, &errOut)
 		if code != 1 {
 			t.Fatalf("valid flags with missing session secret exit code = %d, want 1 (stderr: %s)", code, errOut.String())
 		}
@@ -1550,7 +1722,8 @@ func TestLoadStartupOfflineBundleMaxAgeAndKeyring(t *testing.T) {
 	})
 
 	t.Run("negative max age rejected", func(t *testing.T) {
-		cfg := config.HubConfig{OfflineBundleMaxAge: -time.Hour}
+		cfg := validServeTestConfig()
+		cfg.OfflineBundleMaxAge = -time.Hour
 		var stderr bytes.Buffer
 		if _, _, err := loadStartupOfflineBundle(&cfg, &stderr); err == nil {
 			t.Fatal("loadStartupOfflineBundle accepted negative max age")

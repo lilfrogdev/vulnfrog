@@ -17,7 +17,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
-const caseSelectColumns = `c.workspace_id, c.id, c.host_id, COALESCE(h.hostname, ''), c.case_key, c.episode, c.kind, c.target_json, c.state, c.severity, c.version, c.member_hash, c.created_ms, c.updated_ms, c.last_seen_ms, c.acknowledged_by, c.acknowledged_ms, c.active_change_id, c.blocked_reason, c.accepted_until_ms, c.resolution_kind, c.resolution_reason, c.closed_ms, c.detached_ms, c.delivery_state_json, c.open_notified, c.open_notified_severity, (SELECT COUNT(*) FROM case_findings cf WHERE cf.workspace_id = c.workspace_id AND cf.case_id = c.id AND cf.active = 1)`
+const caseSelectColumns = `c.workspace_id, c.id, c.host_id, COALESCE(h.hostname, ''), c.case_key, c.episode, c.kind, c.target_json, c.state, c.severity, c.version, c.member_hash, c.created_ms, c.updated_ms, c.last_seen_ms, c.acknowledged_by, c.acknowledged_ms, c.active_change_id, c.blocked_reason, c.accepted_until_ms, c.resolution_kind, c.resolution_reason, c.closed_ms, c.detached_ms, c.delivery_state_json, c.open_notified, c.open_notified_severity, (SELECT COUNT(*) FROM case_findings cf WHERE cf.workspace_id = c.workspace_id AND cf.case_id = c.id AND cf.active = 1), c.route_inputs_hash`
 
 const caseSelectFrom = ` FROM cases c LEFT JOIN hosts h ON h.workspace_id = c.workspace_id AND h.id = c.host_id`
 
@@ -76,7 +76,7 @@ func scanCase(row rowScanner) (models.Case, error) {
 	var ackMs, acceptedUntil, closedMs, detachedMs sql.NullInt64
 	err := row.Scan(&c.WorkspaceID, &c.ID, &c.HostID, &hostname, &caseKey, &c.Episode, &kind, &targetJSON, &state, &severity,
 		&c.Version, &memberHash, &c.CreatedMs, &c.UpdatedMs, &c.LastSeenMs, &ackBy, &ackMs, &activeChange, &blockedReason,
-		&acceptedUntil, &resKind, &resReason, &closedMs, &detachedMs, &deliveryJSON, &c.OpenNotified, &openNotifiedSeverity, &c.ActiveFindingCount)
+		&acceptedUntil, &resKind, &resReason, &closedMs, &detachedMs, &deliveryJSON, &c.OpenNotified, &openNotifiedSeverity, &c.ActiveFindingCount, &c.RouteInputsHash)
 	if err != nil {
 		return c, err
 	}

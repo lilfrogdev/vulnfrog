@@ -19,19 +19,22 @@ import (
 )
 
 type LogStoreConfig struct {
-	Driver             string `yaml:"driver"`
-	Dir                string `yaml:"dir"`
-	RetentionDays      int    `yaml:"retention_days"`
-	ClickHouseURL      string `yaml:"clickhouse_url"`
-	ClickHouseDB       string `yaml:"clickhouse_db"`
-	ClickHouseUser     string `yaml:"clickhouse_user"`
-	ClickHousePassword string `yaml:"clickhouse_password"`
-	S3Endpoint         string `yaml:"s3_endpoint"`
-	S3Region           string `yaml:"s3_region"`
-	S3Bucket           string `yaml:"s3_bucket"`
-	S3Prefix           string `yaml:"s3_prefix"`
-	S3AccessKey        string `yaml:"s3_access_key"`
-	S3SecretKey        string `yaml:"s3_secret_key"`
+	Driver             string                   `yaml:"driver"`
+	Dir                string                   `yaml:"dir"`
+	RetentionDays      int                      `yaml:"retention_days"`
+	ClickHouseURL      string                   `yaml:"clickhouse_url"`
+	ClickHouseDB       string                   `yaml:"clickhouse_db"`
+	ClickHouseUser     string                   `yaml:"clickhouse_user"`
+	ClickHousePassword string                   `yaml:"clickhouse_password"`
+	S3Endpoint         string                   `yaml:"s3_endpoint"`
+	S3Region           string                   `yaml:"s3_region"`
+	S3Bucket           string                   `yaml:"s3_bucket"`
+	S3Prefix           string                   `yaml:"s3_prefix"`
+	S3AccessKey        string                   `yaml:"s3_access_key"`
+	S3SecretKey        string                   `yaml:"s3_secret_key"`
+	Parquet            ParquetLogStoreConfig    `yaml:"parquet"`
+	S3                 S3LogStoreConfig         `yaml:"s3"`
+	ClickHouse         ClickHouseLogStoreConfig `yaml:"clickhouse"`
 }
 
 type RateLimitTierConfig struct {
@@ -112,6 +115,12 @@ type HubConfig struct {
 	// AdvisoryRefreshInterval is the background advisory refresh cadence; 0 disables the loop.
 	AdvisoryRefreshInterval time.Duration     `yaml:"advisory_refresh_interval"`
 	EPSSSpikeThreshold      float64           `yaml:"epss_spike_threshold"`
+	AutoCloseVerifiedCases  bool              `yaml:"auto_close_verified_cases"`
+	StaleSnapshotThreshold  time.Duration     `yaml:"stale_snapshot_threshold"`
+	OfflineCheckInterval    time.Duration     `yaml:"offline_check_interval"`
+	Analysis                AnalysisConfig    `yaml:"analysis"`
+	Delivery                DeliveryConfig    `yaml:"delivery"`
+	Retention               RetentionConfig   `yaml:"retention"`
 	LogStore                LogStoreConfig    `yaml:"log_store"`
 	Declarative             DeclarativeConfig `yaml:"declarative"`
 	RateLimit               RateLimitConfig   `yaml:"rate_limit"`
@@ -120,28 +129,29 @@ type HubConfig struct {
 }
 
 type hubYAML struct {
-	ListenAddr              string            `yaml:"listen_addr"`
-	MetricsListenAddr       string            `yaml:"metrics_listen"`
-	BaseURL                 string            `yaml:"base_url"`
-	PublicURL               string            `yaml:"public_url"`
-	DBPath                  string            `yaml:"db_path"`
-	SessionSecret           string            `yaml:"session_secret"`
-	AdminEmail              string            `yaml:"admin_email"`
-	AdminPassword           string            `yaml:"admin_password"`
-	LegacyDemo              *bool             `yaml:"demo"`
-	CookieSecure            *bool             `yaml:"cookie_secure"`
-	EnableOSV               *bool             `yaml:"enable_osv"`
-	AgentDownloadURL        string            `yaml:"agent_download_url"`
-	AgentBinaryDir          string            `yaml:"agent_binary_dir"`
-	OfflineBundlePath       string            `yaml:"offline_bundle_path"`
-	OfflineBundlePubKeyPath yaml.Node         `yaml:"offline_bundle_pubkey"`
-	BundlePubKeyPath        yaml.Node         `yaml:"bundle_pubkey"`
-	ProofSigningKeyFile     yaml.Node         `yaml:"proof_signing_key_file"`
-	AirgapMode              *bool             `yaml:"airgap_mode"`
-	AllowHTTPBootstrap      *bool             `yaml:"allow_http_bootstrap"`
-	OfflineBundleMaxAge     yaml.Node         `yaml:"offline_bundle_max_age"`
-	AdvisoryRefreshInterval *string           `yaml:"advisory_refresh_interval"`
-	EPSSSpikeThreshold      *float64          `yaml:"epss_spike_threshold"`
+	ListenAddr              string    `yaml:"listen_addr"`
+	MetricsListenAddr       string    `yaml:"metrics_listen"`
+	BaseURL                 string    `yaml:"base_url"`
+	PublicURL               string    `yaml:"public_url"`
+	DBPath                  string    `yaml:"db_path"`
+	SessionSecret           string    `yaml:"session_secret"`
+	AdminEmail              string    `yaml:"admin_email"`
+	AdminPassword           string    `yaml:"admin_password"`
+	LegacyDemo              *bool     `yaml:"demo"`
+	CookieSecure            *bool     `yaml:"cookie_secure"`
+	EnableOSV               *bool     `yaml:"enable_osv"`
+	AgentDownloadURL        string    `yaml:"agent_download_url"`
+	AgentBinaryDir          string    `yaml:"agent_binary_dir"`
+	OfflineBundlePath       string    `yaml:"offline_bundle_path"`
+	OfflineBundlePubKeyPath yaml.Node `yaml:"offline_bundle_pubkey"`
+	BundlePubKeyPath        yaml.Node `yaml:"bundle_pubkey"`
+	ProofSigningKeyFile     yaml.Node `yaml:"proof_signing_key_file"`
+	AirgapMode              *bool     `yaml:"airgap_mode"`
+	AllowHTTPBootstrap      *bool     `yaml:"allow_http_bootstrap"`
+	OfflineBundleMaxAge     yaml.Node `yaml:"offline_bundle_max_age"`
+	AdvisoryRefreshInterval *string   `yaml:"advisory_refresh_interval"`
+	EPSSSpikeThreshold      *float64  `yaml:"epss_spike_threshold"`
+	hubOperationsYAML       `yaml:",inline"`
 	LogStore                *logStoreYAML     `yaml:"log_store"`
 	Declarative             DeclarativeConfig `yaml:"declarative"`
 	RateLimit               *rateLimitYAML    `yaml:"rate_limit"`
@@ -213,19 +223,22 @@ type oidcYAML struct {
 }
 
 type logStoreYAML struct {
-	Driver             string `yaml:"driver"`
-	Dir                string `yaml:"dir"`
-	RetentionDays      *int   `yaml:"retention_days"`
-	ClickHouseURL      string `yaml:"clickhouse_url"`
-	ClickHouseDB       string `yaml:"clickhouse_db"`
-	ClickHouseUser     string `yaml:"clickhouse_user"`
-	ClickHousePassword string `yaml:"clickhouse_password"`
-	S3Endpoint         string `yaml:"s3_endpoint"`
-	S3Region           string `yaml:"s3_region"`
-	S3Bucket           string `yaml:"s3_bucket"`
-	S3Prefix           string `yaml:"s3_prefix"`
-	S3AccessKey        string `yaml:"s3_access_key"`
-	S3SecretKey        string `yaml:"s3_secret_key"`
+	Driver             string                 `yaml:"driver"`
+	Dir                string                 `yaml:"dir"`
+	RetentionDays      yaml.Node              `yaml:"retention_days"`
+	ClickHouseURL      string                 `yaml:"clickhouse_url"`
+	ClickHouseDB       string                 `yaml:"clickhouse_db"`
+	ClickHouseUser     string                 `yaml:"clickhouse_user"`
+	ClickHousePassword string                 `yaml:"clickhouse_password"`
+	S3Endpoint         string                 `yaml:"s3_endpoint"`
+	S3Region           string                 `yaml:"s3_region"`
+	S3Bucket           string                 `yaml:"s3_bucket"`
+	S3Prefix           string                 `yaml:"s3_prefix"`
+	S3AccessKey        string                 `yaml:"s3_access_key"`
+	S3SecretKey        string                 `yaml:"s3_secret_key"`
+	Parquet            parquetLogStoreYAML    `yaml:"parquet"`
+	S3                 s3LogStoreYAML         `yaml:"s3"`
+	ClickHouse         clickHouseLogStoreYAML `yaml:"clickhouse"`
 }
 
 func DefaultHubConfig() HubConfig {
@@ -236,9 +249,38 @@ func DefaultHubConfig() HubConfig {
 		EnableOSV:               true,
 		AdvisoryRefreshInterval: 30 * time.Minute,
 		EPSSSpikeThreshold:      0.20,
+		StaleSnapshotThreshold:  time.Hour,
+		OfflineCheckInterval:    30 * time.Second,
+		Analysis: AnalysisConfig{
+			Workers:    4,
+			MaxPending: 128,
+		},
+		Delivery: DeliveryConfig{
+			Workers:      4,
+			PollInterval: 5 * time.Second,
+		},
+		Retention: RetentionConfig{
+			PruneInterval:          24 * time.Hour,
+			SnapshotPruneBudgetMiB: 16,
+		},
 		LogStore: LogStoreConfig{
 			Driver:        "parquet",
 			RetentionDays: 30,
+			Parquet: ParquetLogStoreConfig{
+				CompactMinFiles:     16,
+				AutoCompactMinFiles: 32,
+				CompactBatchMiB:     16,
+			},
+			S3: S3LogStoreConfig{
+				Timeout:           60 * time.Second,
+				ReconcileInterval: 30 * time.Second,
+				UploadConcurrency: 4,
+				UploadsPerPass:    32,
+				PassBudget:        5 * time.Second,
+			},
+			ClickHouse: ClickHouseLogStoreConfig{
+				Timeout: 30 * time.Second,
+			},
 		},
 		TLS: TLSConfig{
 			Mode:               "off",
@@ -309,6 +351,9 @@ func LoadHubConfig(path string) (HubConfig, error) {
 	}
 	expandHubConfig(&cfg)
 	if err := applyHubEnv(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := cfg.ValidateOperations(); err != nil {
 		return cfg, err
 	}
 	if err := ValidateTLSConfig(&cfg.TLS); err != nil {
@@ -532,8 +577,13 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	if src.EPSSSpikeThreshold != nil {
 		dst.EPSSSpikeThreshold = *src.EPSSSpikeThreshold
 	}
+	if err := mergeOperationsYAML(dst, src.hubOperationsYAML); err != nil {
+		return err
+	}
 	if src.LogStore != nil {
-		mergeLogStore(dst, *src.LogStore)
+		if err := mergeLogStore(dst, *src.LogStore); err != nil {
+			return err
+		}
 	}
 	if src.RateLimit != nil {
 		mergeRateLimit(dst, *src.RateLimit)
@@ -686,15 +736,12 @@ func mergeRateLimitTier(dst *RateLimitTierConfig, src rateLimitTierYAML) {
 	}
 }
 
-func mergeLogStore(dst *HubConfig, src logStoreYAML) {
+func mergeLogStore(dst *HubConfig, src logStoreYAML) error {
 	if src.Driver != "" {
 		dst.LogStore.Driver = src.Driver
 	}
 	if src.Dir != "" {
 		dst.LogStore.Dir = src.Dir
-	}
-	if src.RetentionDays != nil {
-		dst.LogStore.RetentionDays = *src.RetentionDays
 	}
 	if src.ClickHouseURL != "" {
 		dst.LogStore.ClickHouseURL = src.ClickHouseURL
@@ -726,6 +773,10 @@ func mergeLogStore(dst *HubConfig, src logStoreYAML) {
 	if src.S3SecretKey != "" {
 		dst.LogStore.S3SecretKey = src.S3SecretKey
 	}
+	return errors.Join(
+		assignYAML(src.RetentionDays, "server: log_store.retention_days", &dst.LogStore.RetentionDays, parseInt),
+		mergeLogStoreTuningYAML(&dst.LogStore, src),
+	)
 }
 
 func expandHubConfig(cfg *HubConfig) {
@@ -883,11 +934,6 @@ func applyHubEnv(cfg *HubConfig) error {
 	if v := os.Getenv("VULNFROG_LOG_DIR"); v != "" {
 		cfg.LogStore.Dir = v
 	}
-	if v := os.Getenv("VULNFROG_LOG_RETENTION_DAYS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			cfg.LogStore.RetentionDays = n
-		}
-	}
 	if v := os.Getenv("VULNFROG_CLICKHOUSE_URL"); v != "" {
 		cfg.LogStore.ClickHouseURL = v
 	}
@@ -980,6 +1026,9 @@ func applyHubEnv(cfg *HubConfig) error {
 			return fmt.Errorf("VULNFROG_OFFLINE_BUNDLE_MAX_AGE: %w", err)
 		}
 		cfg.OfflineBundleMaxAge = age
+	}
+	if err := applyOperationsEnv(cfg); err != nil {
+		return err
 	}
 	applyOIDCEnv(&cfg.OIDC)
 	return nil

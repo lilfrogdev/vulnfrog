@@ -481,6 +481,21 @@ log_store:
 				S3Prefix:           "logs/",
 				S3AccessKey:        "access",
 				S3SecretKey:        "secret",
+				Parquet: ParquetLogStoreConfig{
+					CompactMinFiles:     16,
+					AutoCompactMinFiles: 32,
+					CompactBatchMiB:     16,
+				},
+				S3: S3LogStoreConfig{
+					Timeout:           60 * time.Second,
+					ReconcileInterval: 30 * time.Second,
+					UploadConcurrency: 4,
+					UploadsPerPass:    32,
+					PassBudget:        5 * time.Second,
+				},
+				ClickHouse: ClickHouseLogStoreConfig{
+					Timeout: 30 * time.Second,
+				},
 			}
 			if got != want {
 				t.Errorf("LogStore = %+v, want %+v", got, want)
@@ -535,6 +550,21 @@ func TestLoadHubConfigLogStoreEnv(t *testing.T) {
 		S3Prefix:           "env/prefix",
 		S3AccessKey:        "env-access",
 		S3SecretKey:        "env-secret",
+		Parquet: ParquetLogStoreConfig{
+			CompactMinFiles:     16,
+			AutoCompactMinFiles: 32,
+			CompactBatchMiB:     16,
+		},
+		S3: S3LogStoreConfig{
+			Timeout:           60 * time.Second,
+			ReconcileInterval: 30 * time.Second,
+			UploadConcurrency: 4,
+			UploadsPerPass:    32,
+			PassBudget:        5 * time.Second,
+		},
+		ClickHouse: ClickHouseLogStoreConfig{
+			Timeout: 30 * time.Second,
+		},
 	}
 	if cfg.LogStore != want {
 		t.Errorf("LogStore = %+v, want %+v", cfg.LogStore, want)
@@ -1945,4 +1975,444 @@ server:
 			t.Fatalf("default TrustedProxies = %v, want empty", defaults.RateLimit.TrustedProxies)
 		}
 	})
+}
+
+func TestOperationsConfigDefaults(t *testing.T) {
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoCloseVerifiedCases {
+		t.Error("AutoCloseVerifiedCases = true, want false")
+	}
+	if cfg.StaleSnapshotThreshold != time.Hour {
+		t.Errorf("StaleSnapshotThreshold = %s, want 1h", cfg.StaleSnapshotThreshold)
+	}
+	if cfg.OfflineCheckInterval != 30*time.Second {
+		t.Errorf("OfflineCheckInterval = %s, want 30s", cfg.OfflineCheckInterval)
+	}
+	if cfg.Analysis != (AnalysisConfig{Workers: 4, MaxPending: 128}) {
+		t.Errorf("Analysis = %+v", cfg.Analysis)
+	}
+	if cfg.Delivery != (DeliveryConfig{Workers: 4, PollInterval: 5 * time.Second}) {
+		t.Errorf("Delivery = %+v", cfg.Delivery)
+	}
+	if cfg.Retention.PruneInterval != 24*time.Hour || cfg.Retention.SnapshotPruneBudgetMiB != 16 {
+		t.Errorf("Retention = %+v", cfg.Retention)
+	}
+	if cfg.Retention.HistoryDays != nil || cfg.Retention.SnapshotDays != nil {
+		t.Errorf("retention day overrides = %v/%v, want nil", cfg.Retention.HistoryDays, cfg.Retention.SnapshotDays)
+	}
+	if cfg.EffectiveHistoryRetentionDays() != 30 || cfg.EffectiveSnapshotRetentionDays() != 30 {
+		t.Errorf("effective retention = %d/%d, want 30/30", cfg.EffectiveHistoryRetentionDays(), cfg.EffectiveSnapshotRetentionDays())
+	}
+	wantParquet := ParquetLogStoreConfig{CompactMinFiles: 16, AutoCompactMinFiles: 32, CompactBatchMiB: 16}
+	if cfg.LogStore.Parquet != wantParquet {
+		t.Errorf("LogStore.Parquet = %+v, want %+v", cfg.LogStore.Parquet, wantParquet)
+	}
+	wantS3 := S3LogStoreConfig{Timeout: 60 * time.Second, ReconcileInterval: 30 * time.Second, UploadConcurrency: 4, UploadsPerPass: 32, PassBudget: 5 * time.Second}
+	if cfg.LogStore.S3 != wantS3 {
+		t.Errorf("LogStore.S3 = %+v, want %+v", cfg.LogStore.S3, wantS3)
+	}
+	wantCH := ClickHouseLogStoreConfig{Timeout: 30 * time.Second}
+	if cfg.LogStore.ClickHouse != wantCH {
+		t.Errorf("LogStore.ClickHouse = %+v, want %+v", cfg.LogStore.ClickHouse, wantCH)
+	}
+	if err := cfg.ValidateOperations(); err != nil {
+		t.Errorf("default config ValidateOperations: %v", err)
+	}
+}
+
+func TestLoadHubConfigOperationsYAML(t *testing.T) {
+	t.Setenv("OPS_STALE", "2h")
+	t.Setenv("OPS_POLL", "12s")
+	t.Setenv("OPS_CH_TIMEOUT", "45s")
+	serverBody := `
+server:
+  auto_close_verified_cases: true
+  stale_snapshot_threshold: "${OPS_STALE}"
+  offline_check_interval: "45s"
+  analysis:
+    workers: 8
+    max_pending: 256
+  delivery:
+    workers: 6
+    poll_interval: "${OPS_POLL}"
+  retention:
+    prune_interval: "48h"
+    snapshot_prune_budget_mib: 32
+    history_days: 14
+    snapshot_days: 0
+  log_store:
+    parquet:
+      compact_min_files: 8
+      auto_compact_min_files: 12
+      compact_batch_mib: 32
+    s3:
+      timeout: "90s"
+      reconcile_interval: "45s"
+      upload_concurrency: 8
+      uploads_per_pass: 64
+      pass_budget: "10s"
+    clickhouse:
+      timeout: "${OPS_CH_TIMEOUT}"
+      max_insert_rows: 500
+`
+	directBody := strings.Replace(serverBody, "\nserver:\n", "\n", 1)
+	directBody = strings.ReplaceAll(directBody, "\n  ", "\n")
+	for name, body := range map[string]string{"wrapped": serverBody, "direct": directBody} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadHubConfig(writeHubYAML(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.AutoCloseVerifiedCases {
+				t.Error("AutoCloseVerifiedCases = false, want true")
+			}
+			if cfg.StaleSnapshotThreshold != 2*time.Hour {
+				t.Errorf("StaleSnapshotThreshold = %s, want 2h", cfg.StaleSnapshotThreshold)
+			}
+			if cfg.OfflineCheckInterval != 45*time.Second {
+				t.Errorf("OfflineCheckInterval = %s, want 45s", cfg.OfflineCheckInterval)
+			}
+			if cfg.Analysis != (AnalysisConfig{Workers: 8, MaxPending: 256}) {
+				t.Errorf("Analysis = %+v", cfg.Analysis)
+			}
+			if cfg.Delivery != (DeliveryConfig{Workers: 6, PollInterval: 12 * time.Second}) {
+				t.Errorf("Delivery = %+v", cfg.Delivery)
+			}
+			if cfg.Retention.PruneInterval != 48*time.Hour || cfg.Retention.SnapshotPruneBudgetMiB != 32 {
+				t.Errorf("Retention = %+v", cfg.Retention)
+			}
+			if cfg.Retention.HistoryDays == nil || *cfg.Retention.HistoryDays != 14 {
+				t.Errorf("HistoryDays = %v, want 14", cfg.Retention.HistoryDays)
+			}
+			if cfg.Retention.SnapshotDays == nil || *cfg.Retention.SnapshotDays != 0 {
+				t.Errorf("SnapshotDays = %v, want explicit 0", cfg.Retention.SnapshotDays)
+			}
+			if cfg.EffectiveHistoryRetentionDays() != 14 || cfg.EffectiveSnapshotRetentionDays() != 0 {
+				t.Errorf("effective retention = %d/%d, want 14/0", cfg.EffectiveHistoryRetentionDays(), cfg.EffectiveSnapshotRetentionDays())
+			}
+			wantParquet := ParquetLogStoreConfig{CompactMinFiles: 8, AutoCompactMinFiles: 12, CompactBatchMiB: 32}
+			if cfg.LogStore.Parquet != wantParquet {
+				t.Errorf("LogStore.Parquet = %+v, want %+v", cfg.LogStore.Parquet, wantParquet)
+			}
+			wantS3 := S3LogStoreConfig{Timeout: 90 * time.Second, ReconcileInterval: 45 * time.Second, UploadConcurrency: 8, UploadsPerPass: 64, PassBudget: 10 * time.Second}
+			if cfg.LogStore.S3 != wantS3 {
+				t.Errorf("LogStore.S3 = %+v, want %+v", cfg.LogStore.S3, wantS3)
+			}
+			wantCH := ClickHouseLogStoreConfig{Timeout: 45 * time.Second, MaxInsertRows: 500}
+			if cfg.LogStore.ClickHouse != wantCH {
+				t.Errorf("LogStore.ClickHouse = %+v, want %+v", cfg.LogStore.ClickHouse, wantCH)
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigOperationsEnv(t *testing.T) {
+	t.Setenv("VULNFROG_AUTO_CLOSE_VERIFIED_CASES", "yes")
+	t.Setenv("VULNFROG_STALE_SNAPSHOT_THRESHOLD", "3h")
+	t.Setenv("VULNFROG_OFFLINE_CHECK_INTERVAL", "20s")
+	t.Setenv("VULNFROG_ANALYSIS_WORKERS", "6")
+	t.Setenv("VULNFROG_ANALYSIS_MAX_PENDING", "64")
+	t.Setenv("VULNFROG_DELIVERY_WORKERS", "7")
+	t.Setenv("VULNFROG_DELIVERY_POLL_INTERVAL", "3s")
+	t.Setenv("VULNFROG_PRUNE_INTERVAL", "12h")
+	t.Setenv("VULNFROG_SNAPSHOT_PRUNE_BUDGET_MIB", "8")
+	t.Setenv("VULNFROG_HISTORY_RETENTION_DAYS", "0")
+	t.Setenv("VULNFROG_SNAPSHOT_RETENTION_DAYS", "5")
+	t.Setenv("VULNFROG_PARQUET_COMPACT_MIN_FILES", "8")
+	t.Setenv("VULNFROG_PARQUET_AUTO_COMPACT_MIN_FILES", "8")
+	t.Setenv("VULNFROG_PARQUET_COMPACT_BATCH_MIB", "4")
+	t.Setenv("VULNFROG_S3_TIMEOUT", "15s")
+	t.Setenv("VULNFROG_S3_RECONCILE_INTERVAL", "10s")
+	t.Setenv("VULNFROG_S3_UPLOAD_CONCURRENCY", "2")
+	t.Setenv("VULNFROG_S3_UPLOADS_PER_PASS", "16")
+	t.Setenv("VULNFROG_S3_PASS_BUDGET", "2s")
+	t.Setenv("VULNFROG_CLICKHOUSE_TIMEOUT", "20s")
+	t.Setenv("VULNFROG_CLICKHOUSE_MAX_INSERT_ROWS", "100")
+
+	cfg, err := LoadHubConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AutoCloseVerifiedCases || cfg.StaleSnapshotThreshold != 3*time.Hour || cfg.OfflineCheckInterval != 20*time.Second {
+		t.Errorf("top-level ops = %v/%s/%s", cfg.AutoCloseVerifiedCases, cfg.StaleSnapshotThreshold, cfg.OfflineCheckInterval)
+	}
+	if cfg.Analysis != (AnalysisConfig{Workers: 6, MaxPending: 64}) {
+		t.Errorf("Analysis = %+v", cfg.Analysis)
+	}
+	if cfg.Delivery != (DeliveryConfig{Workers: 7, PollInterval: 3 * time.Second}) {
+		t.Errorf("Delivery = %+v", cfg.Delivery)
+	}
+	if cfg.Retention.PruneInterval != 12*time.Hour || cfg.Retention.SnapshotPruneBudgetMiB != 8 {
+		t.Errorf("Retention = %+v", cfg.Retention)
+	}
+	if cfg.Retention.HistoryDays == nil || *cfg.Retention.HistoryDays != 0 {
+		t.Errorf("HistoryDays = %v, want explicit 0", cfg.Retention.HistoryDays)
+	}
+	if cfg.Retention.SnapshotDays == nil || *cfg.Retention.SnapshotDays != 5 {
+		t.Errorf("SnapshotDays = %v, want 5", cfg.Retention.SnapshotDays)
+	}
+	if cfg.EffectiveHistoryRetentionDays() != 0 || cfg.EffectiveSnapshotRetentionDays() != 5 {
+		t.Errorf("effective retention = %d/%d, want 0/5", cfg.EffectiveHistoryRetentionDays(), cfg.EffectiveSnapshotRetentionDays())
+	}
+	if cfg.LogStore.Parquet != (ParquetLogStoreConfig{CompactMinFiles: 8, AutoCompactMinFiles: 8, CompactBatchMiB: 4}) {
+		t.Errorf("LogStore.Parquet = %+v", cfg.LogStore.Parquet)
+	}
+	wantS3 := S3LogStoreConfig{Timeout: 15 * time.Second, ReconcileInterval: 10 * time.Second, UploadConcurrency: 2, UploadsPerPass: 16, PassBudget: 2 * time.Second}
+	if cfg.LogStore.S3 != wantS3 {
+		t.Errorf("LogStore.S3 = %+v, want %+v", cfg.LogStore.S3, wantS3)
+	}
+	if cfg.LogStore.ClickHouse != (ClickHouseLogStoreConfig{Timeout: 20 * time.Second, MaxInsertRows: 100}) {
+		t.Errorf("LogStore.ClickHouse = %+v", cfg.LogStore.ClickHouse)
+	}
+}
+
+func TestOperationsRetentionInheritance(t *testing.T) {
+	ip := func(v int) *int { return &v }
+	cfg := DefaultHubConfig()
+	cfg.Retention.HistoryDays = ip(7)
+	if cfg.EffectiveHistoryRetentionDays() != 7 || cfg.EffectiveSnapshotRetentionDays() != 7 {
+		t.Fatalf("history override: history=%d snapshot=%d, want 7/7", cfg.EffectiveHistoryRetentionDays(), cfg.EffectiveSnapshotRetentionDays())
+	}
+	cfg.Retention.HistoryDays = ip(0)
+	if cfg.EffectiveHistoryRetentionDays() != 0 || cfg.EffectiveSnapshotRetentionDays() != 0 {
+		t.Fatalf("history zero: history=%d snapshot=%d, want 0/0", cfg.EffectiveHistoryRetentionDays(), cfg.EffectiveSnapshotRetentionDays())
+	}
+	cfg.Retention.SnapshotDays = ip(3)
+	if cfg.EffectiveHistoryRetentionDays() != 0 || cfg.EffectiveSnapshotRetentionDays() != 3 {
+		t.Fatalf("snapshot override: history=%d snapshot=%d, want 0/3", cfg.EffectiveHistoryRetentionDays(), cfg.EffectiveSnapshotRetentionDays())
+	}
+
+	cfg, err := LoadHubConfig(writeHubYAML(t, "retention:\n  history_days: 0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Retention.HistoryDays == nil || *cfg.Retention.HistoryDays != 0 || cfg.EffectiveSnapshotRetentionDays() != 0 {
+		t.Fatalf("yaml history_days 0: %v effective snapshot=%d", cfg.Retention.HistoryDays, cfg.EffectiveSnapshotRetentionDays())
+	}
+
+	cfg, err = LoadHubConfig(writeHubYAML(t, "retention:\n  snapshot_days: 0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Retention.SnapshotDays == nil || *cfg.Retention.SnapshotDays != 0 || cfg.EffectiveSnapshotRetentionDays() != 0 || cfg.EffectiveHistoryRetentionDays() != 30 {
+		t.Fatalf("yaml snapshot_days 0: %v history=%d", cfg.Retention.SnapshotDays, cfg.EffectiveHistoryRetentionDays())
+	}
+}
+
+func TestValidateOperationsRejectsOutOfBounds(t *testing.T) {
+	ip := func(v int) *int { return &v }
+	cases := []struct {
+		name   string
+		mutate func(*HubConfig)
+	}{
+		{"stale_low", func(c *HubConfig) { c.StaleSnapshotThreshold = 5*time.Minute - time.Second }},
+		{"stale_high", func(c *HubConfig) { c.StaleSnapshotThreshold = 24*time.Hour + time.Second }},
+		{"offline_low", func(c *HubConfig) { c.OfflineCheckInterval = 5*time.Second - time.Millisecond }},
+		{"offline_high", func(c *HubConfig) { c.OfflineCheckInterval = 300*time.Second + time.Second }},
+		{"analysis_workers_low", func(c *HubConfig) { c.Analysis.Workers = 0 }},
+		{"analysis_workers_high", func(c *HubConfig) { c.Analysis.Workers = 65 }},
+		{"analysis_max_pending_low", func(c *HubConfig) { c.Analysis.MaxPending = 0 }},
+		{"analysis_max_pending_high", func(c *HubConfig) { c.Analysis.MaxPending = 4097 }},
+		{"delivery_workers_low", func(c *HubConfig) { c.Delivery.Workers = 0 }},
+		{"delivery_workers_high", func(c *HubConfig) { c.Delivery.Workers = 65 }},
+		{"poll_low", func(c *HubConfig) { c.Delivery.PollInterval = 999 * time.Millisecond }},
+		{"poll_high", func(c *HubConfig) { c.Delivery.PollInterval = 61 * time.Second }},
+		{"prune_low", func(c *HubConfig) { c.Retention.PruneInterval = 14 * time.Minute }},
+		{"prune_high", func(c *HubConfig) { c.Retention.PruneInterval = 169 * time.Hour }},
+		{"budget_low", func(c *HubConfig) { c.Retention.SnapshotPruneBudgetMiB = 0 }},
+		{"budget_high", func(c *HubConfig) { c.Retention.SnapshotPruneBudgetMiB = 129 }},
+		{"history_negative", func(c *HubConfig) { c.Retention.HistoryDays = ip(-1) }},
+		{"snapshot_negative", func(c *HubConfig) { c.Retention.SnapshotDays = ip(-1) }},
+		{"retention_days_negative", func(c *HubConfig) { c.LogStore.RetentionDays = -1 }},
+		{"compact_min_low", func(c *HubConfig) { c.LogStore.Parquet.CompactMinFiles = 3 }},
+		{"compact_min_high", func(c *HubConfig) { c.LogStore.Parquet.CompactMinFiles = 4097 }},
+		{"auto_compact_low", func(c *HubConfig) { c.LogStore.Parquet.AutoCompactMinFiles = 3 }},
+		{"auto_compact_high", func(c *HubConfig) { c.LogStore.Parquet.AutoCompactMinFiles = 4097 }},
+		{"auto_compact_below_min", func(c *HubConfig) {
+			c.LogStore.Parquet.CompactMinFiles = 16
+			c.LogStore.Parquet.AutoCompactMinFiles = 15
+		}},
+		{"compact_batch_low", func(c *HubConfig) { c.LogStore.Parquet.CompactBatchMiB = 0 }},
+		{"compact_batch_high", func(c *HubConfig) { c.LogStore.Parquet.CompactBatchMiB = 129 }},
+		{"s3_timeout_low", func(c *HubConfig) { c.LogStore.S3.Timeout = 4 * time.Second }},
+		{"s3_timeout_high", func(c *HubConfig) { c.LogStore.S3.Timeout = 121 * time.Second }},
+		{"s3_reconcile_low", func(c *HubConfig) { c.LogStore.S3.ReconcileInterval = 4 * time.Second }},
+		{"s3_reconcile_high", func(c *HubConfig) { c.LogStore.S3.ReconcileInterval = 301 * time.Second }},
+		{"s3_concurrency_low", func(c *HubConfig) { c.LogStore.S3.UploadConcurrency = 0 }},
+		{"s3_concurrency_high", func(c *HubConfig) { c.LogStore.S3.UploadConcurrency = 17 }},
+		{"s3_uploads_low", func(c *HubConfig) { c.LogStore.S3.UploadsPerPass = 0 }},
+		{"s3_uploads_high", func(c *HubConfig) { c.LogStore.S3.UploadsPerPass = 257 }},
+		{"s3_pass_budget_low", func(c *HubConfig) { c.LogStore.S3.PassBudget = 999 * time.Millisecond }},
+		{"s3_pass_budget_high", func(c *HubConfig) { c.LogStore.S3.PassBudget = 61 * time.Second }},
+		{"clickhouse_timeout_low", func(c *HubConfig) { c.LogStore.ClickHouse.Timeout = 4 * time.Second }},
+		{"clickhouse_timeout_high", func(c *HubConfig) { c.LogStore.ClickHouse.Timeout = 121 * time.Second }},
+		{"clickhouse_rows_negative", func(c *HubConfig) { c.LogStore.ClickHouse.MaxInsertRows = -1 }},
+		{"clickhouse_rows_high", func(c *HubConfig) { c.LogStore.ClickHouse.MaxInsertRows = 10001 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultHubConfig()
+			tc.mutate(&cfg)
+			if err := cfg.ValidateOperations(); err == nil {
+				t.Fatal("ValidateOperations accepted out-of-bounds config")
+			}
+		})
+	}
+
+	cfg := DefaultHubConfig()
+	cfg.Analysis = AnalysisConfig{Workers: 1, MaxPending: 4096}
+	cfg.Delivery = DeliveryConfig{Workers: 64, PollInterval: 60 * time.Second}
+	cfg.Retention.PruneInterval = 168 * time.Hour
+	cfg.Retention.HistoryDays = ip(0)
+	cfg.Retention.SnapshotDays = ip(100000)
+	cfg.LogStore.RetentionDays = 100000
+	cfg.LogStore.ClickHouse.MaxInsertRows = 10000
+	if err := cfg.ValidateOperations(); err != nil {
+		t.Fatalf("boundary config rejected: %v", err)
+	}
+}
+
+func TestLoadHubConfigOperationsRejectsInvalid(t *testing.T) {
+	yamlCases := map[string]string{
+		"bad_duration":        "server:\n  stale_snapshot_threshold: \"soon\"\n",
+		"stale_low":           "server:\n  stale_snapshot_threshold: \"4m\"\n",
+		"offline_high":        "server:\n  offline_check_interval: \"301s\"\n",
+		"poll_low":            "server:\n  delivery:\n    poll_interval: \"500ms\"\n",
+		"prune_high":          "server:\n  retention:\n    prune_interval: \"169h\"\n",
+		"history_negative":    "server:\n  retention:\n    history_days: -1\n",
+		"snapshot_negative":   "server:\n  retention:\n    snapshot_days: -1\n",
+		"retention_negative":  "server:\n  log_store:\n    retention_days: -1\n",
+		"workers_high":        "server:\n  analysis:\n    workers: 65\n",
+		"auto_below_min":      "server:\n  log_store:\n    parquet:\n      compact_min_files: 16\n      auto_compact_min_files: 8\n",
+		"batch_mib_low":       "server:\n  log_store:\n    parquet:\n      compact_batch_mib: 0\n",
+		"s3_bad_duration":     "server:\n  log_store:\n    s3:\n      timeout: \"nope\"\n",
+		"s3_concurrency_high": "server:\n  log_store:\n    s3:\n      upload_concurrency: 17\n",
+		"s3_uploads_high":     "server:\n  log_store:\n    s3:\n      uploads_per_pass: 257\n",
+		"ch_rows_high":        "server:\n  log_store:\n    clickhouse:\n      max_insert_rows: 10001\n",
+		"ch_timeout_low":      "server:\n  log_store:\n    clickhouse:\n      timeout: \"1s\"\n",
+	}
+	for name, body := range yamlCases {
+		t.Run("yaml_"+name, func(t *testing.T) {
+			if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
+				t.Fatal("expected invalid YAML config to be rejected")
+			}
+		})
+	}
+
+	envCases := map[string]string{
+		"VULNFROG_AUTO_CLOSE_VERIFIED_CASES":      "maybe",
+		"VULNFROG_STALE_SNAPSHOT_THRESHOLD":       "soon",
+		"VULNFROG_OFFLINE_CHECK_INTERVAL":         "-1s",
+		"VULNFROG_ANALYSIS_WORKERS":               "many",
+		"VULNFROG_ANALYSIS_MAX_PENDING":           "0",
+		"VULNFROG_DELIVERY_WORKERS":               "65",
+		"VULNFROG_DELIVERY_POLL_INTERVAL":         "500ms",
+		"VULNFROG_PRUNE_INTERVAL":                 "10m",
+		"VULNFROG_SNAPSHOT_PRUNE_BUDGET_MIB":      "129",
+		"VULNFROG_HISTORY_RETENTION_DAYS":         "-1",
+		"VULNFROG_SNAPSHOT_RETENTION_DAYS":        "x",
+		"VULNFROG_PARQUET_COMPACT_MIN_FILES":      "3",
+		"VULNFROG_PARQUET_AUTO_COMPACT_MIN_FILES": "4",
+		"VULNFROG_PARQUET_COMPACT_BATCH_MIB":      "129",
+		"VULNFROG_S3_TIMEOUT":                     "bad",
+		"VULNFROG_S3_RECONCILE_INTERVAL":          "4s",
+		"VULNFROG_S3_UPLOAD_CONCURRENCY":          "17",
+		"VULNFROG_S3_UPLOADS_PER_PASS":            "257",
+		"VULNFROG_S3_PASS_BUDGET":                 "0s",
+		"VULNFROG_CLICKHOUSE_TIMEOUT":             "1s",
+		"VULNFROG_CLICKHOUSE_MAX_INSERT_ROWS":     "10001",
+	}
+	for key, value := range envCases {
+		t.Run("env_"+key, func(t *testing.T) {
+			t.Setenv(key, value)
+			_, err := LoadHubConfig("")
+			if err == nil {
+				t.Fatalf("expected invalid env %s=%q to be rejected", key, value)
+			}
+			if !strings.Contains(err.Error(), key) && !strings.Contains(err.Error(), "parquet") && !strings.Contains(err.Error(), "must") {
+				t.Fatalf("unexpected error for %s: %v", key, err)
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigOperationsExpandsEnvScalars(t *testing.T) {
+	t.Setenv("MY_WORKERS", "7")
+	t.Setenv("MY_AUTO_CLOSE", "yes")
+	t.Setenv("MY_POLL", "12s")
+	t.Setenv("MY_TIMEOUT", "25s")
+	body := `server:
+  auto_close_verified_cases: "${MY_AUTO_CLOSE}"
+  analysis:
+    workers: "${MY_WORKERS}"
+  delivery:
+    workers: ${MY_WORKERS}
+    poll_interval: "${MY_POLL}"
+  log_store:
+    s3:
+      timeout: "${MY_TIMEOUT}"
+`
+	cfg, err := LoadHubConfig(writeHubYAML(t, body))
+	if err != nil {
+		t.Fatalf("LoadHubConfig: %v", err)
+	}
+	if !cfg.AutoCloseVerifiedCases {
+		t.Error("AutoCloseVerifiedCases = false, want true")
+	}
+	if cfg.Analysis.Workers != 7 || cfg.Delivery.Workers != 7 {
+		t.Errorf("workers = %d/%d, want 7/7", cfg.Analysis.Workers, cfg.Delivery.Workers)
+	}
+	if cfg.Delivery.PollInterval != 12*time.Second || cfg.LogStore.S3.Timeout != 25*time.Second {
+		t.Errorf("durations = %s/%s, want 12s/25s", cfg.Delivery.PollInterval, cfg.LogStore.S3.Timeout)
+	}
+}
+
+func TestLoadHubConfigOperationsRejectsFractionalYAMLNumbers(t *testing.T) {
+	cases := map[string]string{
+		"workers_float":        "server:\n  analysis:\n    workers: 2.5\n",
+		"max_pending_float":    "server:\n  analysis:\n    max_pending: 10.0\n",
+		"history_days_float":   "server:\n  retention:\n    history_days: -0.5\n",
+		"snapshot_days_float":  "server:\n  retention:\n    snapshot_days: 0.5\n",
+		"log_days_float":       "server:\n  log_store:\n    retention_days: 1.5\n",
+		"s3_concurrency_float": "server:\n  log_store:\n    s3:\n      upload_concurrency: 2.5\n",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadHubConfig(writeHubYAML(t, body)); err == nil {
+				t.Fatal("expected fractional YAML number to be rejected")
+			}
+		})
+	}
+}
+
+func TestLoadHubConfigRetentionDaysValidation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env, value string
+	}{
+		"env_malformed":         {"VULNFROG_LOG_RETENTION_DAYS", "abc"},
+		"env_log_negative":      {"VULNFROG_LOG_RETENTION_DAYS", "-1"},
+		"env_history_negative":  {"VULNFROG_HISTORY_RETENTION_DAYS", "-1"},
+		"env_snapshot_negative": {"VULNFROG_SNAPSHOT_RETENTION_DAYS", "-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(tc.env, tc.value)
+			if _, err := LoadHubConfig(""); err == nil {
+				t.Fatalf("expected %s=%q to be rejected", tc.env, tc.value)
+			}
+		})
+	}
+	for name, body := range map[string]string{
+		"yaml_log_large":      "server:\n  log_store:\n    retention_days: 999999\n",
+		"yaml_history_large":  "server:\n  retention:\n    history_days: 999999\n",
+		"yaml_snapshot_large": "server:\n  retention:\n    snapshot_days: 999999\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadHubConfig(writeHubYAML(t, body)); err != nil {
+				t.Fatalf("expected large non-negative retention days to be accepted: %v", err)
+			}
+		})
+	}
 }
