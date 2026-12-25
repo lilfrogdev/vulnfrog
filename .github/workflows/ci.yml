@@ -81,6 +81,9 @@ jobs:
         with:
           go-version: '1.26.12'
           cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/fips-native
 
       - name: Format check
         run: |
@@ -93,14 +96,6 @@ jobs:
             printf '%s\n' "$gofmt_output" >&2
             exit 1
           fi
-
-      - name: Vet (linux/amd64, linux/arm64, darwin/arm64, windows/amd64, windows/arm64)
-        run: |
-          GOOS=linux GOARCH=amd64 go vet ./...
-          GOOS=linux GOARCH=arm64 go vet ./...
-          GOOS=darwin GOARCH=arm64 go vet ./...
-          GOOS=windows GOARCH=amd64 go vet ./cmd/vulnfrog/...
-          GOOS=windows GOARCH=arm64 go vet ./cmd/vulnfrog/...
 
       - name: Agent dependency isolation
         run: |
@@ -118,83 +113,6 @@ jobs:
 
       - name: Test (pure-Go FIPS 140-3)
         run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
-
-  fips-strict:
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: '1.26.12'
-          cache: true
-
-      - name: Test (strict FIPS 140-only runtime)
-        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
-
-  race-api:
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: '1.26.12'
-          cache: true
-
-      - name: Test (race detector, internal/api)
-        run: CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -timeout 15m -count=1 ./internal/api/...
-
-  race-core:
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: '1.26.12'
-          cache: true
-
-      - name: Test (race detector, all non-api packages)
-        run: |
-          set -euo pipefail
-          all_pkgs="$(CGO_ENABLED=1 GOFIPS140=v1.0.0 go list -race ./...)"
-          mapfile -t pkgs < <(printf '%s\n' "$all_pkgs" | grep -vE '^github\.com/lilfrogdev/vulnfrog/internal/api(/|$)' || true)
-          if [ "${#pkgs[@]}" -eq 0 ]; then
-            echo "race-core resolved zero packages" >&2
-            exit 1
-          fi
-          CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -timeout 15m -count=1 "${pkgs[@]}"
-
-  smoke-and-packaging:
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: '1.26.12'
-          cache: true
-
-      - name: Benchmark harness syntax check
-        run: |
-          export PYTHONDONTWRITEBYTECODE=1
-          for script in bench/*.sh; do
-            bash -n "$script"
-          done
-          python3 - bench/compare.py bench/validate-cbom-1.6.py <<'PY'
-          import pathlib, sys
-          for path in sys.argv[1:]:
-              compile(pathlib.Path(path).read_text(encoding="utf-8"), path, "exec")
-          PY
 
       - name: PR microbenchmark smoke check
         run: |
@@ -244,23 +162,176 @@ jobs:
           EOF
           (cd "$tmp" && sha256sum -c SHA256SUMS)
           python3 -c 'import jsonschema' 2>/dev/null || python3 -m pip install --quiet jsonschema
-          go run ./bench/cbomfixture > "$tmp/fixture-cbom.json"
+          CGO_ENABLED=0 GOFIPS140=v1.0.0 go run ./bench/cbomfixture > "$tmp/fixture-cbom.json"
           VULNFROG_CBOM_FIXTURE_OUT="$tmp/test-cbom.json" CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./internal/compliance -run '^TestCBOMValidateCycloneDX16Schema$'
           test -s "$tmp/test-cbom.json"
           python3 bench/validate-cbom-1.6.py --schema-dir "$tmp" "$tmp/fixture-cbom.json"
           python3 bench/validate-cbom-1.6.py --schema-dir "$tmp" "$tmp/test-cbom.json"
           CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 -v ./internal/compliance -run TestCBOM
 
-      - name: Build native and Linux binaries with checksums
-        run: make build && make build-linux && (cd bin && sha256sum -c SHA256SUMS)
+  fips-strict:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Build Windows CLI (amd64 & arm64)
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/fips-native
+
+      - name: Test (strict FIPS 140-only runtime)
+        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
+
+  vet-unix:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/vet-unix
+
+      - name: Vet (linux/amd64, linux/arm64, darwin/arm64)
         run: |
-          set -euo pipefail
-          trap 'rm -f /tmp/vulnfrog-windows-{amd64,arm64}.exe' EXIT
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOFIPS140=v1.0.0 GOOS=windows GOARCH="$arch" go build -o "/tmp/vulnfrog-windows-$arch.exe" ./cmd/vulnfrog
+          GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+
+  vet-windows:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/vet-windows
+
+      - name: Vet (windows/amd64, windows/arm64)
+        run: |
+          GOOS=windows GOARCH=amd64 go vet ./cmd/vulnfrog/...
+          GOOS=windows GOARCH=arm64 go vet ./cmd/vulnfrog/...
+
+  race-api:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/race
+
+      - name: Verify race partition
+        run: bash scripts/ci-race.sh verify
+
+      - name: Test (race detector, api shard)
+        run: bash scripts/ci-race.sh api
+
+  race-store:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/race
+
+      - name: Test (race detector, store shard)
+        run: bash scripts/ci-race.sh store
+
+  race-cli:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/race
+
+      - name: Test (race detector, cli shard)
+        run: bash scripts/ci-race.sh cli
+
+  race-core:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/race
+
+      - name: Test (race detector, core shard)
+        run: bash scripts/ci-race.sh core
+
+  smoke-native:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/smoke-native
+
+      - name: Benchmark harness syntax check
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          for script in bench/*.sh; do
+            bash -n "$script"
           done
+          python3 - bench/compare.py bench/validate-cbom-1.6.py <<'PY'
+          import pathlib, sys
+          for path in sys.argv[1:]:
+              compile(pathlib.Path(path).read_text(encoding="utf-8"), path, "exec")
+          PY
+
+      - name: Build native binaries
+        run: make build
 
       - name: Install strace for zero-telemetry egress proof
         run: |
@@ -278,7 +349,28 @@ jobs:
           path: ${{ runner.temp }}/egress-proof-summary.json
           if-no-files-found: ignore
 
-      - name: Validate packaging (.deb/.rpm via nfpm) and shell syntax
+      - name: End-to-end CLI smoke suite
+        run: ./scripts/smoke-cli.sh
+
+  linux-packaging:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/linux-cross
+
+      - name: Build Linux binaries with checksums
+        run: make build-linux && (cd bin && sha256sum -c SHA256SUMS)
+
+      - name: Validate shell syntax and CI/install/VEX/Ansible gate suites
         run: |
           set -euo pipefail
           sh -n scripts/install.sh
@@ -288,7 +380,17 @@ jobs:
           bash -n scripts/verify-reproducible.sh
           bash -n scripts/generate-vex.sh
           bash -n scripts/test-vex.sh
-          ./scripts/test-vex.sh
+          bash -n scripts/test-install.sh
+          bash -n scripts/ci-race.sh
+          bash -n scripts/test-ci-gates.sh
+          bash scripts/test-install.sh
+          bash scripts/test-vex.sh
+          bash deploy/ansible/tests/validate.sh
+          bash scripts/test-ci-gates.sh
+
+      - name: Validate packaging (.deb/.rpm via nfpm)
+        run: |
+          set -euo pipefail
           mkdir -p dist
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp" dist' EXIT
@@ -316,8 +418,27 @@ jobs:
             done
           done
 
-      - name: End-to-end CLI smoke suite
-        run: ./scripts/smoke-cli.sh
+  windows-cli:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/windows-cross
+
+      - name: Build Windows CLI (amd64 and arm64)
+        run: |
+          set -euo pipefail
+          make build-windows
+          test -s bin/vulnfrog-windows-amd64.exe
+          test -s bin/vulnfrog-windows-arm64.exe
 
   site-check:
     runs-on: ubuntu-latest
@@ -337,7 +458,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    needs: [changes, lint-and-fips, fips-strict, race-api, race-core, smoke-and-packaging, site-check]
+    needs: [changes, lint-and-fips, fips-strict, vet-unix, vet-windows, race-api, race-store, race-cli, race-core, smoke-native, linux-packaging, windows-cli, site-check]
     if: always()
     env:
       CHANGES_RESULT: ${{ needs.changes.result }}
@@ -345,24 +466,36 @@ jobs:
       SITE_CHANGED: ${{ needs.changes.outputs.site }}
       LINT_AND_FIPS_RESULT: ${{ needs.lint-and-fips.result }}
       FIPS_STRICT_RESULT: ${{ needs.fips-strict.result }}
+      VET_UNIX_RESULT: ${{ needs.vet-unix.result }}
+      VET_WINDOWS_RESULT: ${{ needs.vet-windows.result }}
       RACE_API_RESULT: ${{ needs.race-api.result }}
+      RACE_STORE_RESULT: ${{ needs.race-store.result }}
+      RACE_CLI_RESULT: ${{ needs.race-cli.result }}
       RACE_CORE_RESULT: ${{ needs.race-core.result }}
-      SMOKE_AND_PACKAGING_RESULT: ${{ needs.smoke-and-packaging.result }}
+      SMOKE_NATIVE_RESULT: ${{ needs.smoke-native.result }}
+      LINUX_PACKAGING_RESULT: ${{ needs.linux-packaging.result }}
+      WINDOWS_CLI_RESULT: ${{ needs.windows-cli.result }}
       SITE_CHECK_RESULT: ${{ needs.site-check.result }}
     steps:
       - name: Verify required CI results
         run: |
           set -euo pipefail
           echo "CI results:"
-          echo "  changes: ${CHANGES_RESULT}"
-          echo "  code_changed: ${CODE_CHANGED}"
-          echo "  site_changed: ${SITE_CHANGED}"
-          echo "  lint-and-fips: ${LINT_AND_FIPS_RESULT}"
-          echo "  fips-strict: ${FIPS_STRICT_RESULT}"
-          echo "  race-api: ${RACE_API_RESULT}"
-          echo "  race-core: ${RACE_CORE_RESULT}"
-          echo "  smoke-and-packaging: ${SMOKE_AND_PACKAGING_RESULT}"
-          echo "  site-check: ${SITE_CHECK_RESULT}"
+          echo "  changes: ${CHANGES_RESULT:-}"
+          echo "  code_changed: ${CODE_CHANGED:-}"
+          echo "  site_changed: ${SITE_CHANGED:-}"
+          echo "  lint-and-fips: ${LINT_AND_FIPS_RESULT:-}"
+          echo "  fips-strict: ${FIPS_STRICT_RESULT:-}"
+          echo "  vet-unix: ${VET_UNIX_RESULT:-}"
+          echo "  vet-windows: ${VET_WINDOWS_RESULT:-}"
+          echo "  race-api: ${RACE_API_RESULT:-}"
+          echo "  race-store: ${RACE_STORE_RESULT:-}"
+          echo "  race-cli: ${RACE_CLI_RESULT:-}"
+          echo "  race-core: ${RACE_CORE_RESULT:-}"
+          echo "  smoke-native: ${SMOKE_NATIVE_RESULT:-}"
+          echo "  linux-packaging: ${LINUX_PACKAGING_RESULT:-}"
+          echo "  windows-cli: ${WINDOWS_CLI_RESULT:-}"
+          echo "  site-check: ${SITE_CHECK_RESULT:-}"
 
           failed=0
           fail() {
@@ -370,40 +503,55 @@ jobs:
             failed=1
           }
           check_result() {
-            if [ "$3" != "$2" ]; then
-              fail "$1: expected '$2', got '$3'"
+            if [ "${3:-}" != "$2" ]; then
+              fail "$1: expected '$2', got '${3:-<empty>}'"
             fi
           }
 
-          if [ "$CHANGES_RESULT" != "success" ]; then
-            fail "changes job result was '${CHANGES_RESULT}', expected 'success'"
+          if [ "${CHANGES_RESULT:-}" != "success" ]; then
+            fail "changes job result was '${CHANGES_RESULT:-<empty>}', expected 'success'"
           fi
 
-          if [ "$CODE_CHANGED" != "true" ] && [ "$CODE_CHANGED" != "false" ]; then
-            fail "code output was '${CODE_CHANGED}', expected 'true' or 'false'"
+          if [ "${CODE_CHANGED:-}" != "true" ] && [ "${CODE_CHANGED:-}" != "false" ]; then
+            fail "code output was '${CODE_CHANGED:-<empty>}', expected 'true' or 'false'"
           fi
-          if [ "$SITE_CHANGED" != "true" ] && [ "$SITE_CHANGED" != "false" ]; then
-            fail "site output was '${SITE_CHANGED}', expected 'true' or 'false'"
+          if [ "${SITE_CHANGED:-}" != "true" ] && [ "${SITE_CHANGED:-}" != "false" ]; then
+            fail "site output was '${SITE_CHANGED:-<empty>}', expected 'true' or 'false'"
           fi
-
-          if [ "$CODE_CHANGED" = "true" ]; then
-            check_result "lint-and-fips" success "$LINT_AND_FIPS_RESULT"
-            check_result "fips-strict" success "$FIPS_STRICT_RESULT"
-            check_result "race-api" success "$RACE_API_RESULT"
-            check_result "race-core" success "$RACE_CORE_RESULT"
-            check_result "smoke-and-packaging" success "$SMOKE_AND_PACKAGING_RESULT"
-          elif [ "$CODE_CHANGED" = "false" ]; then
-            check_result "lint-and-fips" skipped "$LINT_AND_FIPS_RESULT"
-            check_result "fips-strict" skipped "$FIPS_STRICT_RESULT"
-            check_result "race-api" skipped "$RACE_API_RESULT"
-            check_result "race-core" skipped "$RACE_CORE_RESULT"
-            check_result "smoke-and-packaging" skipped "$SMOKE_AND_PACKAGING_RESULT"
+          if [ "${CODE_CHANGED:-}" = "false" ] && [ "${SITE_CHANGED:-}" = "false" ]; then
+            fail "both code and site outputs were 'false'; refusing all-skipped pass"
           fi
 
-          if [ "$SITE_CHANGED" = "true" ]; then
-            check_result "site-check" success "$SITE_CHECK_RESULT"
-          elif [ "$SITE_CHANGED" = "false" ]; then
-            check_result "site-check" skipped "$SITE_CHECK_RESULT"
+          if [ "${CODE_CHANGED:-}" = "true" ]; then
+            check_result "lint-and-fips" success "${LINT_AND_FIPS_RESULT:-}"
+            check_result "fips-strict" success "${FIPS_STRICT_RESULT:-}"
+            check_result "vet-unix" success "${VET_UNIX_RESULT:-}"
+            check_result "vet-windows" success "${VET_WINDOWS_RESULT:-}"
+            check_result "race-api" success "${RACE_API_RESULT:-}"
+            check_result "race-store" success "${RACE_STORE_RESULT:-}"
+            check_result "race-cli" success "${RACE_CLI_RESULT:-}"
+            check_result "race-core" success "${RACE_CORE_RESULT:-}"
+            check_result "smoke-native" success "${SMOKE_NATIVE_RESULT:-}"
+            check_result "linux-packaging" success "${LINUX_PACKAGING_RESULT:-}"
+            check_result "windows-cli" success "${WINDOWS_CLI_RESULT:-}"
+          elif [ "${CODE_CHANGED:-}" = "false" ]; then
+            check_result "lint-and-fips" skipped "${LINT_AND_FIPS_RESULT:-}"
+            check_result "fips-strict" skipped "${FIPS_STRICT_RESULT:-}"
+            check_result "vet-unix" skipped "${VET_UNIX_RESULT:-}"
+            check_result "vet-windows" skipped "${VET_WINDOWS_RESULT:-}"
+            check_result "race-api" skipped "${RACE_API_RESULT:-}"
+            check_result "race-store" skipped "${RACE_STORE_RESULT:-}"
+            check_result "race-cli" skipped "${RACE_CLI_RESULT:-}"
+            check_result "race-core" skipped "${RACE_CORE_RESULT:-}"
+            check_result "smoke-native" skipped "${SMOKE_NATIVE_RESULT:-}"
+            check_result "linux-packaging" skipped "${LINUX_PACKAGING_RESULT:-}"
+            check_result "windows-cli" skipped "${WINDOWS_CLI_RESULT:-}"
+          fi
+
+          if [ "${SITE_CHANGED:-}" = "true" ]; then
+            check_result "site-check" success "${SITE_CHECK_RESULT:-}"
+          elif [ "${SITE_CHANGED:-}" = "false" ]; then
+            check_result "site-check" skipped "${SITE_CHECK_RESULT:-}"
           fi
 
           if [ "$failed" -ne 0 ]; then
