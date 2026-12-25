@@ -74,6 +74,10 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	installAgent := p.fs.Bool("install-agent", false, "with --deploy, install and enroll the local agent on the remote host")
 	skipAgentInstall := p.fs.Bool("skip-agent-install", false, "with --deploy, skip local agent installation even when the profile enables it")
 	dryRun := p.fs.Bool("dry-run", false, "with --deploy, print the execution plan without running it")
+	var enrollTargets opsPathFlags
+	p.fs.Var(&enrollTargets, "enroll", "with --deploy, enroll additional remote Linux hosts over SSH (user@host; repeatable)")
+	mcpAuto := p.fs.Bool("mcp-auto", false, "with --deploy, automatically configure detected local MCP clients without prompting")
+	noMCP := p.fs.Bool("no-mcp", false, "skip local MCP client detection and prompting")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
@@ -123,16 +127,25 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	if *installAgent && *skipAgentInstall {
 		return a.usagef("--install-agent and --skip-agent-install cannot be combined")
 	}
+	if *mcpAuto && *noMCP {
+		return a.usagef("--mcp-auto and --no-mcp cannot be combined")
+	}
 	if normalizedProfile != "" && deployTarget == "" {
 		return a.usagef("--deploy is required with --profile")
 	}
 	if deployTarget == "" {
+		if len(enrollTargets) > 0 || *mcpAuto {
+			return a.usagef("--enroll and --mcp-auto require --deploy")
+		}
 		if *skipAgentMirror || *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 || *installAgent || *skipAgentInstall || set["tls-min-version"] || set["tls-outbound-min-version"] || set["agent-tls-min-version"] {
 			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, --tls, --tls-min-version, --tls-outbound-min-version, --agent-tls-min-version, --skip-agent-mirror, --install-agent, or --skip-agent-install")
 		}
 	} else {
 		if opts.Mode != "" {
 			return a.usagef("--deploy cannot be combined with --mode")
+		}
+		if *sshPort < 1 || *sshPort > 65535 {
+			return a.usagef("invalid --ssh-port %d (must be 1..65535)", *sshPort)
 		}
 		deployTLSMinVersion, err := resolveSetupTLSMinVersion("tls-min-version", *tlsMinVersion, set["tls-min-version"], "VULNFROG_TLS_MIN_VERSION")
 		if err != nil {
@@ -165,6 +178,10 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 			Listen:                opts.Listen,
 			DryRun:                *dryRun,
 			LogRetentionDays:      opts.LogRetentionDays,
+			EnrollTargets:         append([]string(nil), enrollTargets...),
+			MCPAuto:               *mcpAuto,
+			NoMCP:                 *noMCP,
+			NonInteractive:        opts.NonInteractive,
 		}
 		return a.cmdSetupDeploy(deployOpts, g)
 	}

@@ -136,11 +136,15 @@ func opsYAMLSeq(values ...string) *yaml.Node {
 	return n
 }
 
-func opsHermesEntryNode(serverURL, mcpURL string, apiKeyMode bool, transport string) *yaml.Node {
+func opsHermesEntryNode(serverURL, mcpURL string, apiKeyMode bool, transport string, pinURL bool) *yaml.Node {
 	if transport == "stdio" {
+		args := []string{"mcp"}
+		if pinURL && serverURL != "" {
+			args = append(args, "--url", serverURL)
+		}
 		pairs := []opsYAMLKV{
 			{key: "command", val: opsYAMLScalar(resolveVulnfrogBinaryPath())},
-			{key: "args", val: opsYAMLSeq("mcp")},
+			{key: "args", val: opsYAMLSeq(args...)},
 		}
 		if apiKeyMode {
 			pairs = append(pairs, opsYAMLKV{key: "env", val: opsYAMLMap(
@@ -179,7 +183,7 @@ func opsHermesSnippet(serverURL, mcpURL string, apiKeyMode bool, transport strin
 		key: "mcp_servers",
 		val: opsYAMLMap(opsYAMLKV{
 			key: "vulnfrog",
-			val: opsHermesEntryNode(serverURL, mcpURL, apiKeyMode, transport),
+			val: opsHermesEntryNode(serverURL, mcpURL, apiKeyMode, transport, false),
 		}),
 	})
 	data, err := opsEncodeYAMLNode(root)
@@ -237,8 +241,8 @@ func opsYAMLFindKey(mapping *yaml.Node, key string) int {
 	return -1
 }
 
-func opsMergeHermesYAML(existing []byte, target, serverURL, mcpURL string, apiKeyMode bool, transport string) ([]byte, error) {
-	entry := opsHermesEntryNode(serverURL, mcpURL, apiKeyMode, transport)
+func opsMergeHermesYAML(existing []byte, target, serverURL, mcpURL string, apiKeyMode bool, transport string, pinURL bool) ([]byte, error) {
+	entry := opsHermesEntryNode(serverURL, mcpURL, apiKeyMode, transport, pinURL)
 	var root *yaml.Node
 	if len(bytes.TrimSpace(existing)) > 0 {
 		dec := yaml.NewDecoder(bytes.NewReader(existing))
@@ -521,6 +525,79 @@ var opsMCPConfigWriteSpecs = map[string]opsMCPConfigWriteSpec{
 	"zed":      {format: "json", jsonKey: "context_servers", entry: opsNewMCPJSONEntry, refuseBeforePath: opsRefuseHTTPAPIKeyConfig("Zed")},
 }
 
+func writeMCPConfigFile(name, authMode, pathOverride, serverURL, mcpURL, apiKey, snippet, transport string, pinURL bool) (target, backup string, err error) {
+	spec, ok := opsMCPConfigWriteSpecs[name]
+	if !ok {
+		return "", "", fmt.Errorf("unknown client %q", name)
+	}
+	if spec.format == "instruction" {
+		return "", "", fmt.Errorf("client %q does not support file-based MCP config", name)
+	}
+	if spec.refuseBeforePath != nil {
+		if msg := spec.refuseBeforePath(authMode, transport); msg != "" {
+			return "", "", errors.New(msg)
+		}
+	}
+
+	target = pathOverride
+	if target == "" {
+		resolved, err := opsDefaultMCPConfigPath(name)
+		if err != nil {
+			return "", "", fmt.Errorf("resolve MCP config path: %v", err)
+		}
+		if spec.refuseDefaultPath != nil {
+			if msg := spec.refuseDefaultPath(authMode, resolved); msg != "" {
+				return "", "", errors.New(msg)
+			}
+		}
+		target = resolved
+	}
+	target, err = opsExpandHome(target)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve MCP config path: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return "", "", fmt.Errorf("create config directory: %v", err)
+	}
+
+	existing, readErr := os.ReadFile(target)
+	exists := readErr == nil
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("read %s: %v", target, readErr)
+	}
+
+	var out []byte
+	switch spec.format {
+	case "toml":
+		out = []byte(mergeCodexTOML(string(existing), snippet))
+	case "yaml":
+		out, err = opsMergeHermesYAML(existing, target, serverURL, mcpURL, authMode == "api-key", transport, pinURL)
+		if err != nil {
+			return "", "", err
+		}
+	case "json":
+		entry := spec.entry(name, serverURL, mcpURL, apiKey, authMode, transport)
+		if pinURL && transport == "stdio" && serverURL != "" {
+			entry["args"] = []string{"mcp", "--url", serverURL}
+		}
+		out, err = opsMergeMCPJSONClient(existing, target, spec.jsonKey, entry)
+		if err != nil {
+			return "", "", err
+		}
+	}
+
+	if exists {
+		backup = target + ".bak"
+		if err := opsWriteFileAtomic(backup, existing, 0o600); err != nil {
+			return "", "", fmt.Errorf("back up %s: %v", target, err)
+		}
+	}
+	if err := opsWriteFileAtomic(target, out, 0o600); err != nil {
+		return "", "", fmt.Errorf("write %s: %v", target, err)
+	}
+	return target, backup, nil
+}
+
 func (a *cliApp) writeMCPConfig(name, authMode, pathOverride, serverURL, mcpURL, apiKey, snippet, transport string, g globalFlags) int {
 	spec, ok := opsMCPConfigWriteSpecs[name]
 	if !ok {
@@ -550,70 +627,9 @@ func (a *cliApp) writeMCPConfig(name, authMode, pathOverride, serverURL, mcpURL,
 		fmt.Fprintln(a.stdout, snippet)
 		return 0
 	}
-	if spec.refuseBeforePath != nil {
-		if msg := spec.refuseBeforePath(authMode, transport); msg != "" {
-			return a.errf("%s", msg)
-		}
-	}
-
-	target := pathOverride
-	if target == "" {
-		resolved, err := opsDefaultMCPConfigPath(name)
-		if err != nil {
-			return a.errf("resolve MCP config path: %v", err)
-		}
-		if spec.refuseDefaultPath != nil {
-			if msg := spec.refuseDefaultPath(authMode, resolved); msg != "" {
-				return a.errf("%s", msg)
-			}
-		}
-		target = resolved
-	}
-	target, err := opsExpandHome(target)
+	target, backup, err := writeMCPConfigFile(name, authMode, pathOverride, serverURL, mcpURL, apiKey, snippet, transport, false)
 	if err != nil {
-		return a.errf("resolve MCP config path: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-		return a.errf("create config directory: %v", err)
-	}
-
-	var existing []byte
-	exists := false
-	if data, err := os.ReadFile(target); err == nil {
-		existing = data
-		exists = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return a.errf("read %s: %v", target, err)
-	}
-
-	var out []byte
-	switch spec.format {
-	case "toml":
-		out = []byte(mergeCodexTOML(string(existing), snippet))
-	case "yaml":
-		merged, err := opsMergeHermesYAML(existing, target, serverURL, mcpURL, authMode == "api-key", transport)
-		if err != nil {
-			return a.errf("%v", err)
-		}
-		out = merged
-	case "json":
-		entry := spec.entry(name, serverURL, mcpURL, apiKey, authMode, transport)
-		merged, err := opsMergeMCPJSONClient(existing, target, spec.jsonKey, entry)
-		if err != nil {
-			return a.errf("%v", err)
-		}
-		out = merged
-	}
-
-	backup := ""
-	if exists {
-		backup = target + ".bak"
-		if err := opsWriteFileAtomic(backup, existing, 0o600); err != nil {
-			return a.errf("back up %s: %v", target, err)
-		}
-	}
-	if err := opsWriteFileAtomic(target, out, 0o600); err != nil {
-		return a.errf("write %s: %v", target, err)
+		return a.errf("%v", err)
 	}
 	if g.JSON {
 		if err := writeJSONOut(a.stdout, map[string]any{
@@ -635,4 +651,67 @@ func (a *cliApp) writeMCPConfig(name, authMode, pathOverride, serverURL, mcpURL,
 		fmt.Fprintf(a.stdout, "Backup: %s\n", backup)
 	}
 	return 0
+}
+
+var opsMCPDetectClients = []struct {
+	name  string
+	paths []string
+}{
+	{"claude", []string{".claude.json", ".claude"}},
+	{"codex", []string{".codex/config.toml", ".codex"}},
+	{"cursor", []string{".cursor/mcp.json", ".cursor"}},
+	{"opencode", []string{".config/opencode/opencode.json", ".config/opencode"}},
+	{"zed", []string{".config/zed/settings.json", ".config/zed"}},
+	{"windsurf", []string{".codeium/windsurf/mcp_config.json", ".codeium/windsurf"}},
+	{"cline", []string{".cline/data/settings/cline_mcp_settings.json", ".cline"}},
+	{"antigravity", []string{".gemini/config/mcp_config.json", ".gemini/config"}},
+	{"pi", []string{".pi/agent/mcp.json", ".pi/agent"}},
+	{"hermes", []string{".hermes/config.yaml", ".hermes"}},
+}
+
+var opsPathExists = func(path string) bool { _, err := os.Stat(path); return err == nil }
+
+func detectInstalledMCPClients() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	cwd, _ := os.Getwd()
+	return detectInstalledMCPClientsIn(home, cwd)
+}
+
+func detectInstalledMCPClientsIn(home, cwd string) (detected []string) {
+	if home == "" {
+		return nil
+	}
+	for _, c := range opsMCPDetectClients {
+		found := c.name == "opencode" && cwd != "" && opsPathExists(filepath.Join(cwd, "opencode.json"))
+		for _, rel := range c.paths {
+			found = found || opsPathExists(filepath.Join(home, filepath.FromSlash(rel)))
+		}
+		if found {
+			detected = append(detected, c.name)
+		}
+	}
+	return detected
+}
+
+func writeDetectedMCPClient(name, serverURL string) (string, error) {
+	name, serverURL = opsNormalizeMCPClient(name), strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	if spec, ok := opsMCPConfigWriteSpecs[name]; !ok || spec.format == "instruction" {
+		return "", fmt.Errorf("client %q does not support automatic MCP config writes", name)
+	}
+	if msg := opsValidateMCPServerURL(serverURL, name, "oauth"); msg != "" {
+		return "", errors.New(msg)
+	}
+	transport, mcpURL := "http", serverURL+"/mcp"
+	if opsIsNewMCPClient(name) {
+		transport = "stdio"
+	}
+	snippet, err := opsMCPConfigSnippet(name, serverURL, mcpURL, "", "oauth", transport)
+	if err != nil {
+		return "", err
+	}
+	target, _, err := writeMCPConfigFile(name, "oauth", "", serverURL, mcpURL, "", snippet, transport, true)
+	return target, err
 }
