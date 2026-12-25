@@ -68,6 +68,7 @@ func (s *pruneRecordingStore) PruneExpiredHostPreviousTokens(_ context.Context, 
 }
 
 func TestPruneAuthArtifactsOncePrunesHostPreviousTokens(t *testing.T) {
+	t.Parallel()
 	st := &pruneRecordingStore{}
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	pruneAuthArtifactsOnce(context.Background(), st, now)
@@ -1062,6 +1063,7 @@ func TestHostsRotateTokenStdoutWriteFailureRecovery(t *testing.T) {
 }
 
 func TestHostTokenErrorSanitizationStrictAllowlist(t *testing.T) {
+	t.Parallel()
 	digest := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 	boundarySecret := strings.Repeat("x", 190) + digest + "tail"
 	disallowed := []struct {
@@ -1077,6 +1079,7 @@ func TestHostTokenErrorSanitizationStrictAllowlist(t *testing.T) {
 	}
 	for _, tc := range disallowed {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			msg := sanitizedAPIErrorMessage(tc.status, []byte(tc.body))
 			if msg != http.StatusText(tc.status) {
 				t.Fatalf("sanitized message = %q, want %q", msg, http.StatusText(tc.status))
@@ -1102,6 +1105,7 @@ func TestHostTokenErrorSanitizationStrictAllowlist(t *testing.T) {
 	}
 	for _, tc := range allowed {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if msg := sanitizedAPIErrorMessage(tc.status, []byte(tc.body)); msg != tc.wantMsg {
 				t.Fatalf("sanitized message = %q, want %q", msg, tc.wantMsg)
 			}
@@ -1266,6 +1270,7 @@ func TestHostsTokenOperationsAcceptLongWorkspaceIDAndCanonicalToken(t *testing.T
 }
 
 func TestValidateTrustedHostTokenURL(t *testing.T) {
+	t.Parallel()
 	allowed := []string{
 		"https://example.invalid:8443",
 		"http://localhost:8080",
@@ -1528,6 +1533,7 @@ func TestHostTokenRotateStdoutClosedPipeSubprocess(t *testing.T) {
 }
 
 func TestHostsRotateTokenStdoutClosedPipeRecovery(t *testing.T) {
+	t.Parallel()
 	token := testAgentToken(3)
 	cases := []struct {
 		name     string
@@ -1552,6 +1558,7 @@ func TestHostsRotateTokenStdoutClosedPipeRecovery(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			requestSeen := make(chan struct{}, 1)
 			release := make(chan struct{})
 			var mu sync.Mutex
@@ -1680,6 +1687,7 @@ func TestClientTLSMinVersionWithHostSubcommandsAndCases(t *testing.T) {
 }
 
 func TestAPIErrorPreservesCodeWithNonStringDescription(t *testing.T) {
+	t.Parallel()
 	err := newAPIError(http.StatusBadRequest, []byte(`{"error":"authorization_pending","error_description":123}`))
 	if err.Code != "authorization_pending" {
 		t.Fatalf("Code = %q, want authorization_pending", err.Code)

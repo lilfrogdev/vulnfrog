@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,9 +14,11 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 func TestIngestHeartbeatAgentUptimeZeroOverwritesAndOmittedPreserves(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -64,12 +65,8 @@ func TestIngestHeartbeatAgentUptimeZeroOverwritesAndOmittedPreserves(t *testing.
 	}
 }
 
-func openSnapshotEvidenceServer(t *testing.T, dbPath string, triage *analyzer.TriageEngine, osv analyzer.OSVQuerier) (*api.Server, *testEnv, func()) {
+func openSnapshotEvidenceServer(t *testing.T, st *sqlite.SQLiteStore, triage *analyzer.TriageEngine, osv analyzer.OSVQuerier) (*api.Server, *testEnv, func()) {
 	t.Helper()
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	srv := api.NewServer(api.Options{
 		Store:              st,
@@ -95,10 +92,11 @@ func openSnapshotEvidenceServer(t *testing.T, dbPath string, triage *analyzer.Tr
 		ts.Close()
 		_ = st.Close()
 	}
-	return srv, &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}, closeAll
+	return srv, &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}, closeAll
 }
 
 func TestSnapshotIngestPreservesPriorAdvisoryEvidenceAcrossColdCache(t *testing.T) {
+	t.Parallel()
 	facts := cleanAsyncSnapshotFacts()
 	facts.Packages = []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu", Manager: "apt"}}
 
@@ -116,7 +114,8 @@ func TestSnapshotIngestPreservesPriorAdvisoryEvidenceAcrossColdCache(t *testing.
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dbPath := filepath.Join(t.TempDir(), "state.db")
+			t.Parallel()
+			st1, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "state.db", sqlite.Open)
 			firstOSV := staticOSV{"openssl@3.0.0": []analyzer.Vulnerability{{
 				ID: "CVE-2024-1111", Summary: "openssl issue", Severity: models.SeverityCritical,
 			}}}
@@ -126,7 +125,7 @@ func TestSnapshotIngestPreservesPriorAdvisoryEvidenceAcrossColdCache(t *testing.
 					"CVE-2024-1111": {ID: "CVE-2024-1111", KEV: true, EPSSScore: 0.85, EPSSPercentile: 0.95},
 				},
 			})
-			_, env1, close1 := openSnapshotEvidenceServer(t, dbPath, warmTriage, firstOSV)
+			_, env1, close1 := openSnapshotEvidenceServer(t, st1, warmTriage, firstOSV)
 			defer close1()
 			env1.setupAdmin()
 			hostID, agentToken := env1.enrollHost()
@@ -148,7 +147,11 @@ func TestSnapshotIngestPreservesPriorAdvisoryEvidenceAcrossColdCache(t *testing.
 			secondOSV := staticOSV{"openssl@3.0.0": []analyzer.Vulnerability{{
 				ID: tc.secondCVE, Summary: "openssl issue", Severity: models.SeverityCritical,
 			}}}
-			srv2, env2, close2 := openSnapshotEvidenceServer(t, dbPath, coldTriage, secondOSV)
+			st2, err := sqlite.Open(dbPath)
+			if err != nil {
+				t.Fatalf("reopen sqlite: %v", err)
+			}
+			srv2, env2, close2 := openSnapshotEvidenceServer(t, st2, coldTriage, secondOSV)
 			defer func() {
 				_ = srv2.WaitBackgroundTimeout(5 * time.Second)
 				close2()
@@ -215,6 +218,7 @@ func TestSnapshotIngestPreservesPriorAdvisoryEvidenceAcrossColdCache(t *testing.
 }
 
 func TestSnapshotIngestToxicPublicServiceDropsStaleAdvisoryOnCVEChange(t *testing.T) {
+	t.Parallel()
 	facts := cleanAsyncSnapshotFacts()
 	facts.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 443, Process: "nginx", Public: true}}
 	facts.Firewall = models.FirewallPosture{Backend: "ufw", Active: false}
@@ -230,7 +234,8 @@ func TestSnapshotIngestToxicPublicServiceDropsStaleAdvisoryOnCVEChange(t *testin
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dbPath := filepath.Join(t.TempDir(), "state.db")
+			t.Parallel()
+			st1, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "state.db", sqlite.Open)
 			firstOSV := staticOSV{"openssl@3.0.0": []analyzer.Vulnerability{{
 				ID: "CVE-2024-1111", Summary: "openssl issue", Severity: models.SeverityCritical,
 			}}}
@@ -240,7 +245,7 @@ func TestSnapshotIngestToxicPublicServiceDropsStaleAdvisoryOnCVEChange(t *testin
 					"CVE-2024-1111": {ID: "CVE-2024-1111", KEV: true, EPSSScore: 0.85, EPSSPercentile: 0.95},
 				},
 			})
-			_, env1, close1 := openSnapshotEvidenceServer(t, dbPath, warmTriage, firstOSV)
+			_, env1, close1 := openSnapshotEvidenceServer(t, st1, warmTriage, firstOSV)
 			defer close1()
 			env1.setupAdmin()
 			hostID, agentToken := env1.enrollHost()
@@ -256,7 +261,11 @@ func TestSnapshotIngestToxicPublicServiceDropsStaleAdvisoryOnCVEChange(t *testin
 			secondOSV := staticOSV{"openssl@3.0.0": []analyzer.Vulnerability{{
 				ID: tc.secondCVE, Summary: "openssl issue", Severity: models.SeverityCritical,
 			}}}
-			srv2, env2, close2 := openSnapshotEvidenceServer(t, dbPath, coldTriage, secondOSV)
+			st2, err := sqlite.Open(dbPath)
+			if err != nil {
+				t.Fatalf("reopen sqlite: %v", err)
+			}
+			srv2, env2, close2 := openSnapshotEvidenceServer(t, st2, coldTriage, secondOSV)
 			defer func() {
 				_ = srv2.WaitBackgroundTimeout(5 * time.Second)
 				close2()

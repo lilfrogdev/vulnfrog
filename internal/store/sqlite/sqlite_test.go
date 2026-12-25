@@ -50,7 +50,7 @@ func newTestStore(t *testing.T) *SQLiteStore {
 	if requiresFreshSQLiteStore(t.Name()) {
 		return newFreshTestStore(t)
 	}
-	s, _ := testdb.OpenFile(t, sqliteTestTemplate, "vulnfrog.db", Open)
+	s := testdb.OpenMemory(t, sqliteTestTemplate, Open)
 	return s
 }
 
@@ -86,6 +86,7 @@ func assertNotFound(t *testing.T, label string, err error) {
 }
 
 func TestOpenMigrationsAndBootstrap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "nested", "dir", "vulnfrog.db")
 
@@ -143,6 +144,7 @@ func TestOpenMigrationsAndBootstrap(t *testing.T) {
 }
 
 func TestOpenMemory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(":memory:")
 	if err != nil {
@@ -171,6 +173,7 @@ func TestOpenMemory(t *testing.T) {
 }
 
 func TestCrossWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws1 = models.DefaultWorkspaceID
@@ -356,6 +359,7 @@ func findFingerprint(t *testing.T, findings []models.Finding, fingerprint string
 }
 
 func TestReplaceHostFindings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -475,6 +479,7 @@ func TestReplaceHostFindings(t *testing.T) {
 }
 
 func TestReplaceHostFindingsPreservesLogs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -520,6 +525,7 @@ func TestReplaceHostFindingsPreservesLogs(t *testing.T) {
 }
 
 func TestReplaceHostFindingsPreservesRuntime(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -618,6 +624,7 @@ func TestReplaceHostFindingsPreservesRuntime(t *testing.T) {
 }
 
 func TestSuppressionStatusSync(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -701,6 +708,7 @@ func TestSuppressionStatusSync(t *testing.T) {
 }
 
 func TestEnrollmentTokens(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws1 = models.DefaultWorkspaceID
@@ -752,6 +760,7 @@ func TestEnrollmentTokens(t *testing.T) {
 }
 
 func TestAlertChannelsEventsAndCooldown(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws1 = models.DefaultWorkspaceID
@@ -866,6 +875,7 @@ func TestAlertChannelsEventsAndCooldown(t *testing.T) {
 }
 
 func TestListFindingsFilters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -930,6 +940,7 @@ func TestListFindingsFilters(t *testing.T) {
 }
 
 func TestMarkEnrollmentTokenUsedIsSingleUse(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -961,6 +972,7 @@ func TestMarkEnrollmentTokenUsedIsSingleUse(t *testing.T) {
 }
 
 func TestExpiredSuppressionReadNormalization(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1012,6 +1024,7 @@ func TestExpiredSuppressionReadNormalization(t *testing.T) {
 }
 
 func TestReplaceHostFindingsDeduplicatesFingerprints(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1044,6 +1057,7 @@ func TestReplaceHostFindingsDeduplicatesFingerprints(t *testing.T) {
 }
 
 func TestCreateSnapshotMaterializesInventory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1176,6 +1190,7 @@ func TestCreateSnapshotMaterializesInventory(t *testing.T) {
 }
 
 func TestInventoryServicesFromListeningPorts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1211,6 +1226,7 @@ func TestInventoryServicesFromListeningPorts(t *testing.T) {
 }
 
 func TestInventorySearchFiltersAndWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws1 = models.DefaultWorkspaceID
@@ -1312,6 +1328,7 @@ func TestInventorySearchFiltersAndWorkspaceIsolation(t *testing.T) {
 }
 
 func TestDeleteHostCascadesInventory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1363,6 +1380,7 @@ func TestDeleteHostCascadesInventory(t *testing.T) {
 }
 
 func TestCrossWorkspaceSnapshotAndInventoryOwnership(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws1 = models.DefaultWorkspaceID
@@ -1406,6 +1424,7 @@ func TestCrossWorkspaceSnapshotAndInventoryOwnership(t *testing.T) {
 }
 
 func TestCreateSnapshotDefaultsCollectedAt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1424,6 +1443,7 @@ func TestCreateSnapshotDefaultsCollectedAt(t *testing.T) {
 }
 
 func TestCreateSnapshotDedupesInventory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1461,6 +1481,7 @@ func TestCreateSnapshotDedupesInventory(t *testing.T) {
 }
 
 func TestPostureHistoryBucketsRangeAndOrder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1518,6 +1539,7 @@ func TestPostureHistoryBucketsRangeAndOrder(t *testing.T) {
 }
 
 func TestPolicyComplianceRoundTrip(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws1 = models.DefaultWorkspaceID
@@ -1569,6 +1591,7 @@ func TestPolicyComplianceRoundTrip(t *testing.T) {
 }
 
 func TestPolicyMigrationV3OnPreV3Database(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
 
@@ -1638,6 +1661,7 @@ func TestPolicyMigrationV3OnPreV3Database(t *testing.T) {
 }
 
 func TestPolicyMigrationV8OnV7Database(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
 
@@ -1722,6 +1746,7 @@ func TestPolicyMigrationV8OnV7Database(t *testing.T) {
 }
 
 func TestPolicyMigrationV11DefaultAlertSeverity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
 
@@ -1822,6 +1847,7 @@ func TestPolicyMigrationV11DefaultAlertSeverity(t *testing.T) {
 }
 
 func TestHostTagsMigrationV9Backfill(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
 
@@ -1917,6 +1943,7 @@ func TestHostTagsMigrationV9Backfill(t *testing.T) {
 }
 
 func TestUpsertHostSyncsAgentTagsWithoutClobberingServer(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1966,6 +1993,7 @@ func TestUpsertHostSyncsAgentTagsWithoutClobberingServer(t *testing.T) {
 }
 
 func TestHostTagsAgentSyncAndServerOverrides(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2046,6 +2074,7 @@ func TestHostTagsAgentSyncAndServerOverrides(t *testing.T) {
 }
 
 func TestSetHostTagsReplacesServerTags(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2079,6 +2108,7 @@ func TestSetHostTagsReplacesServerTags(t *testing.T) {
 }
 
 func TestUpdateHostTagsSetUnsetAndLimit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2145,6 +2175,7 @@ func TestUpdateHostTagsSetUnsetAndLimit(t *testing.T) {
 }
 
 func TestDeleteHostTag(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2173,6 +2204,7 @@ func TestDeleteHostTag(t *testing.T) {
 }
 
 func TestListFindingsTagFilters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2226,6 +2258,7 @@ func TestListFindingsTagFilters(t *testing.T) {
 }
 
 func TestMoveHostMovesTags(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws1 = models.DefaultWorkspaceID
@@ -2271,6 +2304,7 @@ func TestMoveHostMovesTags(t *testing.T) {
 }
 
 func TestDeleteHostCascadesTags(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2298,6 +2332,7 @@ func TestDeleteHostCascadesTags(t *testing.T) {
 }
 
 func TestIdentityLinkingMigrationV10(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
 
@@ -2367,6 +2402,7 @@ func TestIdentityLinkingMigrationV10(t *testing.T) {
 }
 
 func TestOIDCIdentityLinking(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2444,6 +2480,7 @@ func TestOIDCIdentityLinking(t *testing.T) {
 }
 
 func TestHostTagsSyncCapsExcessAgentKeys(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2476,6 +2513,7 @@ func TestHostTagsSyncCapsExcessAgentKeys(t *testing.T) {
 }
 
 func TestPruneExpiredHistory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2570,6 +2608,7 @@ func TestPruneExpiredHistory(t *testing.T) {
 }
 
 func TestMigrationV12HostRevisionAndAnalysisJobs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
 
@@ -2714,6 +2753,7 @@ func TestMigrationV12HostRevisionAndAnalysisJobs(t *testing.T) {
 }
 
 func TestRecordHostHeartbeatNarrowUpdate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2797,6 +2837,7 @@ func TestRecordHostHeartbeatNarrowUpdate(t *testing.T) {
 }
 
 func TestAcceptSnapshotAtomicQueueAndRevision(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2895,6 +2936,7 @@ func TestAcceptSnapshotAtomicQueueAndRevision(t *testing.T) {
 }
 
 func TestCommitHostAnalysisIfRevision(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3007,6 +3049,7 @@ func acceptJobForTest(t *testing.T, s *SQLiteStore, ws, hostID, snapID string, a
 }
 
 func TestAnalysisJobLeaseBackoffAndRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3116,6 +3159,7 @@ func TestAnalysisJobLeaseBackoffAndRecovery(t *testing.T) {
 }
 
 func TestLeaseAnalysisJobExpiredLeaseReclamation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3168,6 +3212,7 @@ func TestLeaseAnalysisJobExpiredLeaseReclamation(t *testing.T) {
 }
 
 func TestCompleteAnalysisJobIgnoresSupersededSnapshot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3206,6 +3251,7 @@ func TestCompleteAnalysisJobIgnoresSupersededSnapshot(t *testing.T) {
 }
 
 func TestPruneExpiredHistoryKeepsActiveJobSnapshots(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3246,6 +3292,7 @@ func TestPruneExpiredHistoryKeepsActiveJobSnapshots(t *testing.T) {
 }
 
 func TestReplaceHostInventorySkipsUnchangedPackagesAndUpdatesOnChange(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3342,6 +3389,7 @@ func TestReplaceHostInventorySkipsUnchangedPackagesAndUpdatesOnChange(t *testing
 }
 
 func TestGetLatestSnapshotsBatchedAndFallback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3398,6 +3446,7 @@ func TestGetLatestSnapshotsBatchedAndFallback(t *testing.T) {
 }
 
 func TestAnalysisJobStatsListHostsPageAndPing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3492,6 +3541,7 @@ func TestAnalysisJobStatsListHostsPageAndPing(t *testing.T) {
 }
 
 func TestWALReadPoolPostureSummaryAndMoveHostSuppressionCache(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newFreshTestStore(t)
 	if s.readDB == nil {
@@ -3594,6 +3644,7 @@ func listFindingsPlanQuery(filter store.FindingFilter) (string, []any) {
 }
 
 func TestListFindingsQueryPlans(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newFreshTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3733,6 +3784,7 @@ func TestListFindingsQueryPlans(t *testing.T) {
 }
 
 func TestSnapshotEvidenceMetaCascadeDeletesWithIndex(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3767,6 +3819,7 @@ func TestSnapshotEvidenceMetaCascadeDeletesWithIndex(t *testing.T) {
 }
 
 func TestSelectiveFindingPreloadParity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3956,6 +4009,7 @@ func TestSelectiveFindingPreloadParity(t *testing.T) {
 }
 
 func TestSelectiveFindingPreloadChunking(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -4015,6 +4069,7 @@ func TestSelectiveFindingPreloadChunking(t *testing.T) {
 }
 
 func TestAdaptiveSuppressionLookup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -4211,6 +4266,7 @@ func TestAdaptiveSuppressionLookup(t *testing.T) {
 }
 
 func TestSelectiveSuppressionLookupSingleJSONEachQuery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = "ws_many_suppressions"
@@ -4321,6 +4377,7 @@ func TestSelectiveSuppressionLookupSingleJSONEachQuery(t *testing.T) {
 }
 
 func TestGetDBStatsOptimizeAndByteBudgetedPrune(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newFreshTestStore(t)
 	if s.dbPath == "" || !filepath.IsAbs(s.dbPath) {
@@ -4474,6 +4531,7 @@ func TestGetDBStatsOptimizeAndByteBudgetedPrune(t *testing.T) {
 }
 
 func TestSnapshotProjectionsNarrowAndFallback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -4782,6 +4840,7 @@ func TestSnapshotProjectionsNarrowAndFallback(t *testing.T) {
 }
 
 func TestSnapshotProjectionDeletedLatestFallsBackToCanonicalLatest(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -4852,6 +4911,7 @@ func TestSnapshotProjectionDeletedLatestFallsBackToCanonicalLatest(t *testing.T)
 }
 
 func TestSnapshotProjectionCorruptJSONFallback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -4942,6 +5002,7 @@ func TestSnapshotProjectionCorruptJSONFallback(t *testing.T) {
 }
 
 func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "v15.db"))
 	if err != nil {
@@ -5094,6 +5155,7 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 }
 
 func TestResolveFindingUpdatesStatusAndHostPosture(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -5166,6 +5228,7 @@ func TestResolveFindingUpdatesStatusAndHostPosture(t *testing.T) {
 }
 
 func TestResolveStaleHostFindingsGuardsAndPosture(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -5287,6 +5350,7 @@ func TestResolveStaleHostFindingsGuardsAndPosture(t *testing.T) {
 }
 
 func TestListDriftEventsByHostsFiltersBeforeLimit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID

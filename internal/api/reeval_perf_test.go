@@ -17,15 +17,12 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 func newReevalOfflineBundleServer(t *testing.T, bundlePath string, key *ecdsa.PrivateKey, maxAge time.Duration, now func() time.Time) (*Server, *analyzer.OSVClient, *sqlite.SQLiteStore) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	osvClient := analyzer.NewOSVClient("http://127.0.0.1:1", nil)
 	triage := analyzer.NewTriageEngine(analyzer.TriageOptions{OSV: osvClient, OfflineOnly: true})
 	s := NewServer(Options{
@@ -142,6 +139,7 @@ func hostHasFindingCVE(t *testing.T, st *sqlite.SQLiteStore, hostID, cveID strin
 }
 
 func TestReevalOfflineBundleMatchCacheParityAndReuse(t *testing.T) {
+	t.Parallel()
 	key := newScanSigningKey(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
 	signedAt := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
@@ -237,6 +235,7 @@ func TestReevalOfflineBundleMatchCacheParityAndReuse(t *testing.T) {
 }
 
 func TestReevalOfflineBundleExpiryMidPassAndReloadGeneration(t *testing.T) {
+	t.Parallel()
 	key := newScanSigningKey(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
 	signedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)

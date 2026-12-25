@@ -337,6 +337,7 @@ func applyInitialReconcile(t *testing.T, s *SQLiteStore, ws, hostID string, case
 }
 
 func TestMigrationV19FreshAndUpgrade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	var version int
@@ -490,6 +491,7 @@ func TestMigrationV19FreshAndUpgrade(t *testing.T) {
 }
 
 func TestCaseReconciliationLifecycleAndVerification(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -816,6 +818,7 @@ func TestCaseReconciliationLifecycleAndVerification(t *testing.T) {
 }
 
 func TestCaseEpisodeRecurrenceAndManualResolution(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -889,6 +892,7 @@ func TestCaseEpisodeRecurrenceAndManualResolution(t *testing.T) {
 }
 
 func TestMoveHostDetachesCasesRetainsProofsAndRevokesTokens(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const src = "ws_move_src"
@@ -1091,10 +1095,12 @@ func setupWakeupCaseEnv(t *testing.T, s *SQLiteStore, ws string, delegatorType, 
 }
 
 func TestMintAndRevalidateCaseWakeupToken(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
 	t.Run("mint and validations", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		wakeup, _, caseID := setupWakeupCaseEnv(t, s, ws, models.WakeupDelegatorSession, "usr_wakeup_delegator", "")
@@ -1176,6 +1182,7 @@ func TestMintAndRevalidateCaseWakeupToken(t *testing.T) {
 	})
 
 	t.Run("revalidate deleted user", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		wakeup, _, caseID := setupWakeupCaseEnv(t, s, ws, models.WakeupDelegatorSession, "usr_wakeup_delegator", "")
@@ -1198,6 +1205,7 @@ func TestMintAndRevalidateCaseWakeupToken(t *testing.T) {
 	})
 
 	t.Run("revalidate api key expiry and wakeup url change", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		if err := s.CreateAPIKey(ctx, models.APIKey{ID: "key_wake", WorkspaceID: ws, Name: "Key", KeyHash: "key-wake-hash", KeyPrefix: "vf_", Scopes: []string{"read", "write"}}); err != nil {
@@ -1240,6 +1248,7 @@ func TestMintAndRevalidateCaseWakeupToken(t *testing.T) {
 }
 
 func TestMaintenanceWindowsAndStormPause(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1325,6 +1334,7 @@ func TestMaintenanceWindowsAndStormPause(t *testing.T) {
 }
 
 func TestCommitCaseVerificationRollbackOnFinalOutboxFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	nowMs := now.UnixMilli()
@@ -1357,6 +1367,7 @@ func TestCommitCaseVerificationRollbackOnFinalOutboxFailure(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			s := newTestStore(t)
 			defer s.Close()
 			ws := models.DefaultWorkspaceID
@@ -1415,6 +1426,7 @@ func TestCommitCaseVerificationRollbackOnFinalOutboxFailure(t *testing.T) {
 }
 
 func TestSnapshotVerificationGenerationEligibility(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -1479,6 +1491,7 @@ func TestSnapshotVerificationGenerationEligibility(t *testing.T) {
 }
 
 func TestCaseNotificationTransactions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -1539,6 +1552,7 @@ func TestCaseNotificationTransactions(t *testing.T) {
 }
 
 func TestCaseChannelDesiredActionAndDeliveryStateMerge(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -1593,6 +1607,7 @@ func TestCaseChannelDesiredActionAndDeliveryStateMerge(t *testing.T) {
 }
 
 func TestSnapshotEvidenceMetaAndProofPagination(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -1690,6 +1705,7 @@ func TestSnapshotEvidenceMetaAndProofPagination(t *testing.T) {
 }
 
 func TestCommitCaseVerificationRejectsInvalidProof(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -1810,6 +1826,7 @@ func TestCommitCaseVerificationRejectsInvalidProof(t *testing.T) {
 }
 
 func TestRecordCaseChangeDeployedValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	nowMs := now.UnixMilli()
@@ -1976,6 +1993,7 @@ func TestRecordCaseChangeDeployedValidation(t *testing.T) {
 }
 
 func TestApplyHostCaseReconciliationActiveVersionsAndStaleCases(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -2114,6 +2132,7 @@ func TestApplyHostCaseReconciliationActiveVersionsAndStaleCases(t *testing.T) {
 }
 
 func TestSuppressionChangesInvalidateVerificationEligibility(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -2212,6 +2231,7 @@ func TestSuppressionChangesInvalidateVerificationEligibility(t *testing.T) {
 }
 
 func TestAcceptSnapshotWithEvidenceAtomicAndOSVOutcome(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -2376,6 +2396,7 @@ func TestAcceptSnapshotWithEvidenceAtomicAndOSVOutcome(t *testing.T) {
 }
 
 func TestVerifiedCaseImmutability(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -2480,9 +2501,11 @@ func TestVerifiedCaseImmutability(t *testing.T) {
 }
 
 func TestDetachHostSetsPagerDutyDesiredResolveAndCancelsOutbox(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	t.Run("move host", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		const src = "ws_detach_src"
@@ -2578,6 +2601,7 @@ func TestDetachHostSetsPagerDutyDesiredResolveAndCancelsOutbox(t *testing.T) {
 		}
 	})
 	t.Run("delete host", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		const ws = models.DefaultWorkspaceID
@@ -2610,6 +2634,7 @@ func TestDetachHostSetsPagerDutyDesiredResolveAndCancelsOutbox(t *testing.T) {
 }
 
 func TestListHostsWithPendingCasesAfterPagination(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -2668,6 +2693,7 @@ func TestListHostsWithPendingCasesAfterPagination(t *testing.T) {
 }
 
 func TestListHostsWithPendingCasesAtAfterIncludesExpiredAcceptedRisk(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -2699,6 +2725,7 @@ func TestListHostsWithPendingCasesAtAfterIncludesExpiredAcceptedRisk(t *testing.
 }
 
 func TestCaseQueryPlansUseIndexes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -3016,6 +3043,7 @@ func TestCaseQueryPlansUseIndexes(t *testing.T) {
 }
 
 func TestCommitCaseVerificationClosureFindingsStrict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -3122,6 +3150,7 @@ func TestCommitCaseVerificationClosureFindingsStrict(t *testing.T) {
 }
 
 func TestRecordCaseChangeContainerPackageFamily(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	run := func(t *testing.T, family string, wantErr error) {
 		t.Helper()
@@ -3182,6 +3211,7 @@ func TestRecordCaseChangeContainerPackageFamily(t *testing.T) {
 }
 
 func TestCompleteCaseAlertDeliveryAfterDeferredAcknowledgement(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -3214,6 +3244,7 @@ func TestCompleteCaseAlertDeliveryAfterDeferredAcknowledgement(t *testing.T) {
 }
 
 func TestCompleteCaseAlertDeliveryAtomic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -3290,6 +3321,7 @@ func TestCompleteCaseAlertDeliveryAtomic(t *testing.T) {
 }
 
 func TestCaseLifecycleAtomicDesiredActions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -3432,6 +3464,7 @@ func TestCaseLifecycleAtomicDesiredActions(t *testing.T) {
 }
 
 func TestCaseLifecycleTransitionBuildsChannelOutboxInTx(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -3521,6 +3554,7 @@ func TestCaseLifecycleTransitionBuildsChannelOutboxInTx(t *testing.T) {
 }
 
 func TestDeferDeliveryFencedRechecksMaintenanceWindow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -3574,6 +3608,7 @@ func TestDeferDeliveryFencedRechecksMaintenanceWindow(t *testing.T) {
 }
 
 func TestDeferDeliveryFencedAndWakeDeferred(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -3672,6 +3707,7 @@ func TestDeferDeliveryFencedAndWakeDeferred(t *testing.T) {
 }
 
 func TestMintWakeupOAuthTokenAtomicStrictGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	s := newTestStore(t)
@@ -3738,6 +3774,7 @@ func TestMintWakeupOAuthTokenAtomicStrictGuards(t *testing.T) {
 }
 
 func TestNodePostureScorePersistsThroughAnalysisAndResolution(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3792,6 +3829,7 @@ func TestNodePostureScorePersistsThroughAnalysisAndResolution(t *testing.T) {
 }
 
 func TestCompleteNodePostureUsesPersistedCollectorReports(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3830,6 +3868,7 @@ func TestCompleteNodePostureUsesPersistedCollectorReports(t *testing.T) {
 }
 
 func TestCountPendingDeliveriesByKind(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3875,6 +3914,7 @@ func insertCaseTestRow(t *testing.T, s *SQLiteStore, ws, hostID, caseID, keySeed
 }
 
 func TestCaseBatchLoaders(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -4107,6 +4147,7 @@ func TestCaseBatchLoaders(t *testing.T) {
 }
 
 func TestCaseFindingCategoriesPreserveFindingExistence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -4154,6 +4195,7 @@ func TestCaseFindingCategoriesPreserveFindingExistence(t *testing.T) {
 }
 
 func TestCaseAndProofCursorPaginationWithTies(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -4227,6 +4269,7 @@ func TestCaseAndProofCursorPaginationWithTies(t *testing.T) {
 }
 
 func TestCaseCursorPaginationManyTimestampTies(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -4272,6 +4315,7 @@ func TestCaseCursorPaginationManyTimestampTies(t *testing.T) {
 }
 
 func TestListHostsWithPendingCasesAtAfterFiltersAndPages(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -4322,6 +4366,7 @@ func TestListHostsWithPendingCasesAtAfterFiltersAndPages(t *testing.T) {
 }
 
 func TestListHostsWithPendingCasesExpiredRiskPaginationAndFutureScan(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -4407,6 +4452,7 @@ func TestListHostsWithPendingCasesExpiredRiskPaginationAndFutureScan(t *testing.
 }
 
 func TestListHostsWithPendingCasesSparseAndDenseExpirationModes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	nowMs := now.UnixMilli()
@@ -4414,6 +4460,7 @@ func TestListHostsWithPendingCasesSparseAndDenseExpirationModes(t *testing.T) {
 	futureUntil := nowMs + int64(time.Hour/time.Millisecond)
 
 	t.Run("sparse", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		ws := models.DefaultWorkspaceID
@@ -4462,6 +4509,7 @@ func TestListHostsWithPendingCasesSparseAndDenseExpirationModes(t *testing.T) {
 	})
 
 	t.Run("dense", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		ws := models.DefaultWorkspaceID
@@ -4518,6 +4566,7 @@ func TestListHostsWithPendingCasesSparseAndDenseExpirationModes(t *testing.T) {
 }
 
 func TestListHostsWithPendingCasesDenseSkipsOrphanExpiredRisk(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -4580,6 +4629,7 @@ func TestListHostsWithPendingCasesDenseSkipsOrphanExpiredRisk(t *testing.T) {
 }
 
 func TestListHostsWithPendingCasesDenseBoundsExpiredScanOnPendingPages(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -4675,6 +4725,7 @@ func TestListHostsWithPendingCasesDenseBoundsExpiredScanOnPendingPages(t *testin
 }
 
 func TestApplyHostCaseReconciliationBatchedFindings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -4825,6 +4876,7 @@ func TestApplyHostCaseReconciliationBatchedFindings(t *testing.T) {
 }
 
 func TestCommitCaseVerificationBatchedClosureFindingsAndPrecedence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID
 	buildParams := func(fx *verifiableCaseFixture, signer caseTestSigner, closed []models.CaseProofClosureFinding) store.CommitCaseVerificationParams {
@@ -4849,6 +4901,7 @@ func TestCommitCaseVerificationBatchedClosureFindingsAndPrecedence(t *testing.T)
 		}
 	}
 	t.Run("multi finding success", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		now := time.Now().UTC().Truncate(time.Millisecond)
@@ -4876,6 +4929,7 @@ func TestCommitCaseVerificationBatchedClosureFindingsAndPrecedence(t *testing.T)
 		}
 	})
 	t.Run("closure error precedence", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		now := time.Now().UTC().Truncate(time.Millisecond)
@@ -4907,6 +4961,7 @@ func TestCommitCaseVerificationBatchedClosureFindingsAndPrecedence(t *testing.T)
 		}
 	})
 	t.Run("missing case finding", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		now := time.Now().UTC().Truncate(time.Millisecond)
@@ -4927,6 +4982,7 @@ func TestCommitCaseVerificationBatchedClosureFindingsAndPrecedence(t *testing.T)
 		}
 	})
 	t.Run("missing persisted finding", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		now := time.Now().UTC().Truncate(time.Millisecond)
@@ -4954,6 +5010,7 @@ func TestCommitCaseVerificationBatchedClosureFindingsAndPrecedence(t *testing.T)
 }
 
 func TestCaseLifecycleTransitionsNeverMoveUpdatedMsBackward(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID
 
@@ -5056,6 +5113,7 @@ func TestCaseLifecycleTransitionsNeverMoveUpdatedMsBackward(t *testing.T) {
 }
 
 func TestLoadOpenCaseFindings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -5228,6 +5286,7 @@ func TestLoadOpenCaseFindings(t *testing.T) {
 }
 
 func TestGetActiveCasesForFindings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
@@ -5400,10 +5459,12 @@ func (c *detachChannelLookupCounter) QueryRowContext(ctx context.Context, query 
 }
 
 func TestDetachHostCasesBatchedOutboxAndChannelTypeCache(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
 	t.Run("move host deletes exact keys in batches and preserves shared prefixes", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		const src = "ws_detach_batch_src"
@@ -5509,6 +5570,7 @@ func TestDetachHostCasesBatchedOutboxAndChannelTypeCache(t *testing.T) {
 	})
 
 	t.Run("delete host uses configured channel type and falls back to pagerduty", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		const ws = models.DefaultWorkspaceID
@@ -5567,6 +5629,7 @@ func TestDetachHostCasesBatchedOutboxAndChannelTypeCache(t *testing.T) {
 	})
 
 	t.Run("channel type lookups are cached per detach transaction", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		defer s.Close()
 		const ws = models.DefaultWorkspaceID

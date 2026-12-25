@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -27,6 +26,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
@@ -367,6 +367,7 @@ func requireInventoryRefsOutcomeEqual(t *testing.T, label string, want, got inve
 }
 
 func TestIngestInventoryRefsCapabilityAndRoundTripIdentity(t *testing.T) {
+	t.Parallel()
 	osv := staticOSV{
 		"openssl@3.0.0": []analyzer.Vulnerability{{
 			ID:       "CVE-2026-9001",
@@ -474,6 +475,7 @@ func TestIngestInventoryRefsCapabilityAndRoundTripIdentity(t *testing.T) {
 }
 
 func TestIngestInventoryRefsLegacyInlineCompatibility(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -547,6 +549,7 @@ func TestIngestInventoryRefsLegacyInlineCompatibility(t *testing.T) {
 }
 
 func TestIngestInventoryRefsValidationAndFailClosed(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	ctx := context.Background()
@@ -670,6 +673,7 @@ func TestIngestInventoryRefsValidationAndFailClosed(t *testing.T) {
 	}
 
 	t.Run("storage error fails closed", func(t *testing.T) {
+		t.Parallel()
 		errEnv := newCasesTestEnvWithStoreWrapper(t, func(st *sqlite.SQLiteStore) store.Store {
 			return &inventoryLookupErrorStore{
 				Store:        st,
@@ -750,6 +754,7 @@ func enrollTestHostInWorkspace(t *testing.T, env *testEnv, workspaceID, hostname
 }
 
 func TestIngestInventoryRefsHostAndWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	ctx := context.Background()
@@ -828,6 +833,7 @@ func TestIngestInventoryRefsHostAndWorkspaceIsolation(t *testing.T) {
 }
 
 func TestIngestInventoryRefsDedicatedRoute(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -892,6 +898,7 @@ func TestIngestInventoryRefsDedicatedRoute(t *testing.T) {
 }
 
 func TestIngestInventoryRefsRejectExplicitEmptyInlineAndDigest(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -960,6 +967,7 @@ func TestIngestInventoryRefsRejectExplicitEmptyInlineAndDigest(t *testing.T) {
 }
 
 func TestIngestInventoryRefsSignedCaseClosureProofParity(t *testing.T) {
+	t.Parallel()
 	type closureSummary struct {
 		Result     string
 		State      models.CaseState
@@ -1070,19 +1078,12 @@ func TestIngestInventoryRefsSignedCaseClosureProofParity(t *testing.T) {
 }
 
 func TestIngestInventoryRefsCorruptEvidenceMetaBlocksRefCaseClosure(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "corrupt-ref-meta.db")
-	privPEM, pubPEM, keyID, err := proof.GenerateKeyPair()
+	t.Parallel()
+	key, err := testProofKey()
 	if err != nil {
-		t.Fatalf("generate proof key: %v", err)
+		t.Fatalf("load proof key: %v", err)
 	}
-	priv, err := proof.ParsePrivateKeyPEM(privPEM)
-	if err != nil {
-		t.Fatalf("parse private key: %v", err)
-	}
-	pub, err := proof.ParsePublicKeyPEM(pubPEM)
-	if err != nil {
-		t.Fatalf("parse public key: %v", err)
-	}
+	priv, pub, keyID := key.priv, key.pub, key.keyID
 	osv := versionedCaseOSV{
 		"openssl@3.0.0": []analyzer.Vulnerability{{
 			ID:       "CVE-2026-0001",
@@ -1091,12 +1092,8 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksRefCaseClosure(t *testing.T
 			Fixed:    "3.0.1",
 		}},
 	}
-	open := func(disableWorkers bool) (*api.Server, *casesTestEnv, func()) {
+	open := func(st *sqlite.SQLiteStore, disableWorkers bool) (*api.Server, *casesTestEnv, func()) {
 		t.Helper()
-		st, err := sqlite.Open(dbPath)
-		if err != nil {
-			t.Fatalf("open sqlite: %v", err)
-		}
 		a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 		dispatcher := wakeups.NewDispatcher(st, a, nil)
 		if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
@@ -1149,7 +1146,8 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksRefCaseClosure(t *testing.T
 		return srv, env, closeFn
 	}
 
-	_, env1, close1 := open(true)
+	st1, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "db", sqlite.Open)
+	_, env1, close1 := open(st1, true)
 	env1.setupAdmin()
 	_, agentToken := env1.enrollNamedHost("corrupt-ref-meta-host")
 
@@ -1216,7 +1214,11 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksRefCaseClosure(t *testing.T
 		t.Fatalf("close corruption db: %v", err)
 	}
 
-	srv2, env2, close2 := open(false)
+	st2, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	srv2, env2, close2 := open(st2, false)
 	defer func() {
 		_ = srv2.WaitBackgroundTimeout(10 * time.Second)
 		close2()
@@ -1248,19 +1250,12 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksRefCaseClosure(t *testing.T
 }
 
 func TestIngestInventoryRefsCorruptEvidenceMetaBlocksCaseClosure(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "corrupt-meta.db")
-	privPEM, pubPEM, keyID, err := proof.GenerateKeyPair()
+	t.Parallel()
+	key, err := testProofKey()
 	if err != nil {
-		t.Fatalf("generate proof key: %v", err)
+		t.Fatalf("load proof key: %v", err)
 	}
-	priv, err := proof.ParsePrivateKeyPEM(privPEM)
-	if err != nil {
-		t.Fatalf("parse private key: %v", err)
-	}
-	pub, err := proof.ParsePublicKeyPEM(pubPEM)
-	if err != nil {
-		t.Fatalf("parse public key: %v", err)
-	}
+	priv, pub, keyID := key.priv, key.pub, key.keyID
 	osv := versionedCaseOSV{
 		"openssl@3.0.0": []analyzer.Vulnerability{{
 			ID:       "CVE-2026-0001",
@@ -1269,12 +1264,8 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksCaseClosure(t *testing.T) {
 			Fixed:    "3.0.1",
 		}},
 	}
-	open := func(disableWorkers bool) (*api.Server, *casesTestEnv, func()) {
+	open := func(st *sqlite.SQLiteStore, disableWorkers bool) (*api.Server, *casesTestEnv, func()) {
 		t.Helper()
-		st, err := sqlite.Open(dbPath)
-		if err != nil {
-			t.Fatalf("open sqlite: %v", err)
-		}
 		a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 		dispatcher := wakeups.NewDispatcher(st, a, nil)
 		if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
@@ -1327,7 +1318,8 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksCaseClosure(t *testing.T) {
 		return srv, env, closeFn
 	}
 
-	_, env1, close1 := open(true)
+	st1, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "db", sqlite.Open)
+	_, env1, close1 := open(st1, true)
 	env1.setupAdmin()
 	_, agentToken := env1.enrollNamedHost("corrupt-meta-host")
 
@@ -1382,7 +1374,11 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksCaseClosure(t *testing.T) {
 		t.Fatalf("close corruption db: %v", err)
 	}
 
-	srv2, env2, close2 := open(false)
+	st2, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	srv2, env2, close2 := open(st2, false)
 	defer func() {
 		_ = srv2.WaitBackgroundTimeout(10 * time.Second)
 		close2()
@@ -1415,11 +1411,7 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksCaseClosure(t *testing.T) {
 
 func newIngestRecoveryEnv(t *testing.T) (*testEnv, string) {
 	t.Helper()
-	dbPath := apiTestDBTemplate.CloneFile(t, "ingest-recovery.db")
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open recovery sqlite %s: %v", dbPath, err)
-	}
+	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "ingest-recovery.db", sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
 		Store:                  st,
@@ -1435,7 +1427,6 @@ func newIngestRecoveryEnv(t *testing.T) (*testEnv, string) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		ts.Close()
-		_ = st.Close()
 		t.Fatalf("create cookie jar: %v", err)
 	}
 	env := &testEnv{
@@ -1450,7 +1441,6 @@ func newIngestRecoveryEnv(t *testing.T) (*testEnv, string) {
 	t.Cleanup(func() {
 		server.WaitBackground()
 		ts.Close()
-		_ = st.Close()
 	})
 	return env, dbPath
 }
@@ -1488,6 +1478,7 @@ func countIngestRecoveryRows(t *testing.T, db *sql.DB, query string, args ...any
 }
 
 func TestIngestInventoryRefsMissingLatestBlockInlineRecovery(t *testing.T) {
+	t.Parallel()
 	env, dbPath := newIngestRecoveryEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollNamedHost("missing-latest-block-host")
@@ -1567,6 +1558,7 @@ func TestIngestInventoryRefsMissingLatestBlockInlineRecovery(t *testing.T) {
 }
 
 func TestIngestInventoryRefsCorruptLatestBlockInlineRecovery(t *testing.T) {
+	t.Parallel()
 	env, dbPath := newIngestRecoveryEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollNamedHost("corrupt-latest-block-host")
@@ -1653,6 +1645,7 @@ func TestIngestInventoryRefsCorruptLatestBlockInlineRecovery(t *testing.T) {
 }
 
 func TestIngestInventoryRefsUnrelatedCorruptionStillFailsClosed(t *testing.T) {
+	t.Parallel()
 	base := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute)
 	ws := models.DefaultWorkspaceID
 	seed := func(t *testing.T, hostname string) (*testEnv, *sql.DB, string, string, snapshotAcceptedResponse, models.SnapshotFacts) {
@@ -1671,6 +1664,7 @@ func TestIngestInventoryRefsUnrelatedCorruptionStillFailsClosed(t *testing.T) {
 	}
 
 	t.Run("corrupt facts blob", func(t *testing.T) {
+		t.Parallel()
 		env, db, hostID, agentToken, seeded, _ := seed(t, "corrupt-facts-host")
 		if n := execIngestRecoverySQL(t, db, `UPDATE snapshots SET facts_blob = X'00' WHERE workspace_id = ? AND id = ?`, ws, seeded.SnapshotID); n != 1 {
 			t.Fatalf("corrupted facts_blob rows = %d, want 1", n)
@@ -1689,6 +1683,7 @@ func TestIngestInventoryRefsUnrelatedCorruptionStillFailsClosed(t *testing.T) {
 	})
 
 	t.Run("non-authoritative fast snapshot still fails closed on corrupt inventory block", func(t *testing.T) {
+		t.Parallel()
 		env, db, hostID, agentToken, _, _ := seed(t, "corrupt-fast-host")
 		if n := execIngestRecoverySQL(t, db, `UPDATE snapshot_inventory_blocks SET payload_blob = X'00' WHERE workspace_id = ? AND host_id = ? AND kind = ?`,
 			ws, hostID, models.InventoryBlockKindPackages); n != 1 {
@@ -1717,6 +1712,7 @@ func TestIngestInventoryRefsUnrelatedCorruptionStillFailsClosed(t *testing.T) {
 	})
 
 	t.Run("authoritative full upload with changed packages self-heals missing or corrupt historical block", func(t *testing.T) {
+		t.Parallel()
 		env, db, hostID, agentToken, _, _ := seed(t, "changed-baseline-host")
 		if n := execIngestRecoverySQL(t, db, `DELETE FROM snapshot_inventory_blocks WHERE workspace_id = ? AND host_id = ? AND kind = ?`,
 			ws, hostID, models.InventoryBlockKindPackages); n != 1 {
@@ -1774,6 +1770,7 @@ func TestIngestInventoryRefsUnrelatedCorruptionStillFailsClosed(t *testing.T) {
 	})
 
 	t.Run("authoritative empty container packages self-heals missing historical container block", func(t *testing.T) {
+		t.Parallel()
 		env, db, hostID, agentToken, _, _ := seed(t, "empty-containers-heal-host")
 		if n := execIngestRecoverySQL(t, db, `DELETE FROM snapshot_inventory_blocks WHERE workspace_id = ? AND host_id = ? AND kind = ?`,
 			ws, hostID, models.InventoryBlockKindContainerPackage); n != 1 {

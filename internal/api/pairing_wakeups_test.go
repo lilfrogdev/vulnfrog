@@ -19,6 +19,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
@@ -68,11 +69,7 @@ func decodeBodyMap(t *testing.T, raw []byte) map[string]any {
 
 func newPairingWakeupEnv(t *testing.T) (*testEnv, *api.Server) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	logStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
@@ -110,6 +107,7 @@ func newPairingWakeupEnv(t *testing.T) (*testEnv, *api.Server) {
 		server: ts,
 		client: &http.Client{Jar: jar},
 		store:  st,
+		auth:   a,
 	}, server
 }
 
@@ -179,6 +177,7 @@ func startPairingWithWorkspace(t *testing.T, env *testEnv, hostname, workspaceID
 }
 
 func TestHostPairingEndToEnd(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	wsID := env.createWorkspace(t, "Pairing Team", "pairing-team")
@@ -263,6 +262,7 @@ func TestHostPairingEndToEnd(t *testing.T) {
 }
 
 func TestHostPairingRejectionAndPollSecret(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 
@@ -291,13 +291,14 @@ func TestHostPairingRejectionAndPollSecret(t *testing.T) {
 }
 
 func TestPairingAuthorization(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Pair A", "pair-a")
 	wsB := env.createWorkspace(t, "Pair B", "pair-b")
 
-	otherAdmin, _ := env.createWorkspaceUser(t, wsB, "pair-admin@example.com", "admin", "supersecret")
-	viewer, _ := env.createWorkspaceUser(t, wsB, "pair-viewer@example.com", "viewer", "supersecret")
+	otherAdmin, _ := env.seedWorkspaceUser(t, wsB, "pair-admin@example.com", "admin")
+	viewer, _ := env.seedWorkspaceUser(t, wsB, "pair-viewer@example.com", "viewer")
 
 	start := startPairingWithWorkspace(t, env, "cross-host", wsB)
 
@@ -324,13 +325,14 @@ func TestPairingAuthorization(t *testing.T) {
 }
 
 func TestPairingListIsolatesFinishedPairingsByWorkspace(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Pair Iso A", "pair-iso-a")
 	wsB := env.createWorkspace(t, "Pair Iso B", "pair-iso-b")
 
-	adminA, _ := env.createWorkspaceUser(t, wsA, "pair-iso-a@example.com", "admin", "supersecret")
-	adminB, _ := env.createWorkspaceUser(t, wsB, "pair-iso-b@example.com", "admin", "supersecret")
+	adminA, _ := env.seedWorkspaceUser(t, wsA, "pair-iso-a@example.com", "admin")
+	adminB, _ := env.seedWorkspaceUser(t, wsB, "pair-iso-b@example.com", "admin")
 
 	startA := startPairingWithWorkspace(t, env, "iso-host-a", wsA)
 	resp := env.wsRequest(adminA, http.MethodPost, "/api/v1/pairings/"+startA.PairingCode+"/approve", map[string]any{
@@ -364,6 +366,7 @@ func TestPairingListIsolatesFinishedPairingsByWorkspace(t *testing.T) {
 }
 
 func TestPairStartWorkspaceValidation(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 
@@ -386,6 +389,7 @@ func TestPairStartWorkspaceValidation(t *testing.T) {
 }
 
 func TestPairStartAutoBindsSingleWorkspace(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 
@@ -411,7 +415,7 @@ func TestPairStartAutoBindsSingleWorkspace(t *testing.T) {
 		t.Fatalf("multi-workspace error = %q", errBody["error"])
 	}
 
-	adminSecond, _ := env.createWorkspaceUser(t, wsSecond, "second-admin@example.com", "admin", "supersecret")
+	adminSecond, _ := env.seedWorkspaceUser(t, wsSecond, "second-admin@example.com", "admin")
 	for _, action := range []string{"approve", "reject"} {
 		var out map[string]string
 		resp = env.wsRequest(adminSecond, http.MethodPost, "/api/v1/pairings/"+start.PairingCode+"/"+action, nil, "", wsSecond, &out)
@@ -432,12 +436,13 @@ func TestPairStartAutoBindsSingleWorkspace(t *testing.T) {
 }
 
 func TestPairingWorkspaceIsolationNoOracle(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Iso A", "iso-a")
 	wsB := env.createWorkspace(t, "Iso B", "iso-b")
-	adminA, _ := env.createWorkspaceUser(t, wsA, "iso-a@example.com", "admin", "supersecret")
-	adminB, _ := env.createWorkspaceUser(t, wsB, "iso-b@example.com", "admin", "supersecret")
+	adminA, _ := env.seedWorkspaceUser(t, wsA, "iso-a@example.com", "admin")
+	adminB, _ := env.seedWorkspaceUser(t, wsB, "iso-b@example.com", "admin")
 
 	now := time.Now().UTC()
 	seeded := []models.HostPairing{
@@ -521,6 +526,7 @@ func TestPairingWorkspaceIsolationNoOracle(t *testing.T) {
 }
 
 func TestConcurrentPairingApproveRace(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	start := startPairing(t, env, "race-host")
@@ -575,6 +581,7 @@ func TestConcurrentPairingApproveRace(t *testing.T) {
 }
 
 func TestPagerDutyAlertChannelMaskingAndDispatch(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -657,6 +664,7 @@ type wakeupResponse struct {
 }
 
 func TestWakeupCRUDAndSecretMasking(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 
@@ -752,6 +760,7 @@ func TestWakeupCRUDAndSecretMasking(t *testing.T) {
 }
 
 func TestWakeupDispatchAsyncAndMCPToken(t *testing.T) {
+	t.Parallel()
 	env, server := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -851,12 +860,13 @@ func TestWakeupDispatchAsyncAndMCPToken(t *testing.T) {
 }
 
 func TestWorkspaceBoundPairingIsolationAndSingleConsume(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Bound A", "bound-a")
 	wsB := env.createWorkspace(t, "Bound B", "bound-b")
-	adminA, _ := env.createWorkspaceUser(t, wsA, "bound-a@example.com", "admin", "supersecret")
-	adminB, _ := env.createWorkspaceUser(t, wsB, "bound-b@example.com", "admin", "supersecret")
+	adminA, _ := env.seedWorkspaceUser(t, wsA, "bound-a@example.com", "admin")
+	adminB, _ := env.seedWorkspaceUser(t, wsB, "bound-b@example.com", "admin")
 
 	start := startPairingWithWorkspace(t, env, "bound-host", wsA)
 
@@ -940,6 +950,7 @@ func TestWorkspaceBoundPairingIsolationAndSingleConsume(t *testing.T) {
 }
 
 func TestShortHMACSecretsRejected(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 

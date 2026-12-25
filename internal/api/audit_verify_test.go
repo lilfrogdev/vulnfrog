@@ -29,6 +29,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 func auditVerifyRequest(t *testing.T, env *testEnv, path, token string) (int, models.AuditVerifyResult) {
@@ -45,6 +46,7 @@ func auditVerifyRequest(t *testing.T, env *testEnv, path, token string) (int, mo
 }
 
 func TestAuditVerifyRequiresLogsReadAndChainsRESTWrites(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 
@@ -116,6 +118,7 @@ func TestAuditVerifyRequiresLogsReadAndChainsRESTWrites(t *testing.T) {
 }
 
 func TestAuditVerifyCheckpointsAndWorkspaceScoping(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 
@@ -213,12 +216,7 @@ func TestAuditVerifyCheckpointsAndWorkspaceScoping(t *testing.T) {
 
 func newAuditVerifyEnvWithLogDir(t *testing.T) (*testEnv, string) {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "vulnfrog.db")
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	logDir := t.TempDir()
 	logStore, err := logstore.NewParquetStore(logDir)
 	if err != nil {
@@ -243,7 +241,7 @@ func newAuditVerifyEnvWithLogDir(t *testing.T) (*testEnv, string) {
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	return &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}, logDir
+	return &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}, logDir
 }
 
 type auditVerifyParquetRow struct {
@@ -321,6 +319,7 @@ func rewriteAuditVerifyParquet(t *testing.T, logDir string, mutate func(*auditVe
 }
 
 func TestAuditVerifyDetectsTamperedParquetEvent(t *testing.T) {
+	t.Parallel()
 	env, logDir := newAuditVerifyEnvWithLogDir(t)
 	env.setupAdmin()
 	logsKey := v09CreateScopedKey(t, env, "verify-reader", []string{models.PermLogsRead})
@@ -359,6 +358,7 @@ func TestAuditVerifyDetectsTamperedParquetEvent(t *testing.T) {
 }
 
 func TestDeleteDefaultWorkspaceAuditsOnSurvivingWorkspace(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	wsB := env.createWorkspace(t, "Team B", "teamb")
@@ -398,6 +398,7 @@ func TestDeleteDefaultWorkspaceAuditsOnSurvivingWorkspace(t *testing.T) {
 }
 
 func TestAPIKeyDeleteOwnWorkspaceAuditsOnSurvivingWorkspace(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	wsA := env.createWorkspace(t, "Team A", "teama")
@@ -449,10 +450,11 @@ func TestAPIKeyDeleteOwnWorkspaceAuditsOnSurvivingWorkspace(t *testing.T) {
 }
 
 func TestSingleMembershipUserDeleteWorkspaceAuditsOnSurvivingWorkspace(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	wsSolo := env.createWorkspace(t, "Team Solo", "solo")
-	soloClient, soloUserID := env.createWorkspaceUser(t, wsSolo, "solo@example.com", models.SystemRoleOwner, "solopassword")
+	soloClient, soloUserID := env.seedWorkspaceUser(t, wsSolo, "solo@example.com", models.SystemRoleOwner)
 
 	resp := env.wsRequest(soloClient, http.MethodDelete, "/api/v1/workspaces/"+wsSolo, nil, "", "", nil)
 	requireStatus(t, resp, http.StatusOK)
@@ -493,6 +495,7 @@ func TestSingleMembershipUserDeleteWorkspaceAuditsOnSurvivingWorkspace(t *testin
 }
 
 func TestDeleteLastWorkspaceStillRejectedBeforeMutation(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 
@@ -559,12 +562,7 @@ func (s *auditDeleteFaultStore) DeleteWorkspaceWithAudit(ctx context.Context, wo
 
 func newAuditFaultEnv(t *testing.T, logs logstore.LogStore) (*testEnv, *api.Server, *auditDeleteFaultStore, string) {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "vulnfrog.db")
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
 	wrapped := &auditDeleteFaultStore{Store: st}
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
@@ -585,13 +583,15 @@ func newAuditFaultEnv(t *testing.T, logs logstore.LogStore) (*testEnv, *api.Serv
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
 	env.setupAdmin()
 	return env, server, wrapped, dbPath
 }
 
 func TestDeleteWorkspaceFailsClosedWhenAuditLookupFails(t *testing.T) {
+	t.Parallel()
 	t.Run("GetWorkspace", func(t *testing.T) {
+		t.Parallel()
 		env, _, wrapped, _ := newAuditFaultEnv(t, nil)
 		wsTarget := env.createWorkspace(t, "Team Target", "target")
 		wrapped.getWorkspaceErrFor = models.DefaultWorkspaceID
@@ -608,9 +608,10 @@ func TestDeleteWorkspaceFailsClosedWhenAuditLookupFails(t *testing.T) {
 	})
 
 	t.Run("ListUserWorkspaces", func(t *testing.T) {
+		t.Parallel()
 		env, _, wrapped, _ := newAuditFaultEnv(t, nil)
 		wsTarget := env.createWorkspace(t, "Team Solo Target", "solotarget")
-		soloClient, _ := env.createWorkspaceUser(t, wsTarget, "solo@example.com", models.SystemRoleOwner, "solopassword")
+		soloClient, _ := env.seedWorkspaceUser(t, wsTarget, "solo@example.com", models.SystemRoleOwner)
 		wrapped.listUserWorkspacesErr = errors.New("injected list user workspaces failure")
 
 		resp := env.wsRequest(soloClient, http.MethodDelete, "/api/v1/workspaces/"+wsTarget, nil, "", "", nil)
@@ -624,6 +625,7 @@ func TestDeleteWorkspaceFailsClosedWhenAuditLookupFails(t *testing.T) {
 	})
 
 	t.Run("ListWorkspaces", func(t *testing.T) {
+		t.Parallel()
 		env, _, wrapped, _ := newAuditFaultEnv(t, nil)
 		wsTarget := env.createWorkspace(t, "Team Key Target", "keytarget")
 		var keyResp struct {
@@ -648,7 +650,9 @@ func TestDeleteWorkspaceFailsClosedWhenAuditLookupFails(t *testing.T) {
 }
 
 func TestDeleteWorkspaceAuditTargetTieBreaking(t *testing.T) {
+	t.Parallel()
 	t.Run("EqualCreatedAtPicksSmallestID", func(t *testing.T) {
+		t.Parallel()
 		parquetStore, err := logstore.NewParquetStore(t.TempDir())
 		if err != nil {
 			t.Fatalf("open parquet store: %v", err)
@@ -684,6 +688,7 @@ func TestDeleteWorkspaceAuditTargetTieBreaking(t *testing.T) {
 	})
 
 	t.Run("DefaultWorkspacePreferred", func(t *testing.T) {
+		t.Parallel()
 		parquetStore, err := logstore.NewParquetStore(t.TempDir())
 		if err != nil {
 			t.Fatalf("open parquet store: %v", err)
@@ -732,6 +737,7 @@ func TestDeleteWorkspaceAuditTargetTieBreaking(t *testing.T) {
 }
 
 func TestDeleteWorkspaceRecoversFromConcurrentAuditDestinationDeletion(t *testing.T) {
+	t.Parallel()
 	parquetStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet store: %v", err)
@@ -788,6 +794,7 @@ func TestDeleteWorkspaceRecoversFromConcurrentAuditDestinationDeletion(t *testin
 }
 
 func TestDeleteWorkspacePreCommitAuditFailureRollsBack(t *testing.T) {
+	t.Parallel()
 	parquetStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet store: %v", err)
@@ -818,6 +825,7 @@ func TestDeleteWorkspacePreCommitAuditFailureRollsBack(t *testing.T) {
 }
 
 func TestDeleteWorkspaceCommittedAuditDeliveryFailureRetriesWithoutDuplicate(t *testing.T) {
+	t.Parallel()
 	parquetStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet store: %v", err)
@@ -893,12 +901,8 @@ func opaqueTestWorkspaceID(workspaceID string) string {
 }
 
 func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "vulnfrog.db")
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Parallel()
+	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	nilServer := api.NewServer(api.Options{
@@ -919,7 +923,7 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
 	env.setupAdmin()
 	wsTarget := env.createWorkspace(t, "Team Deferred", "deferred")
 
@@ -1021,7 +1025,7 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 
 	tsRec := httptest.NewServer(recoveredServer.Handler())
 	t.Cleanup(tsRec.Close)
-	envRec := &testEnv{t: t, server: tsRec, client: env.client, store: st}
+	envRec := &testEnv{t: t, server: tsRec, client: env.client, store: st, auth: a}
 	status, res := auditVerifyRequest(t, envRec, "/api/v1/audit/verify", "")
 	if status != http.StatusOK || !res.Valid || res.Status != models.AuditVerifyStatusValid || len(res.Issues) != 0 {
 		t.Fatalf("recovered audit verify status=%d result=%+v", status, res)

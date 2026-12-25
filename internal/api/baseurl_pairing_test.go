@@ -8,19 +8,46 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
+
+var testAdminHash = sync.OnceValues(func() (string, error) {
+	return auth.HashPassword("supersecret")
+})
+
+func seedAdminAuthUser(t *testing.T, st *sqlite.SQLiteStore) models.User {
+	t.Helper()
+	hash, err := testAdminHash()
+	if err != nil {
+		t.Fatalf("hash admin password: %v", err)
+	}
+	user := models.User{
+		ID:           id.New("usr"),
+		WorkspaceID:  models.DefaultWorkspaceID,
+		Email:        "admin@example.com",
+		PasswordHash: hash,
+		Role:         models.SystemRoleAdmin,
+		AuthProvider: "local",
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := st.BootstrapInitialAdmin(context.Background(), models.DefaultWorkspaceID, user); err != nil {
+		t.Fatalf("bootstrap admin: %v", err)
+	}
+	return user
+}
 
 func serveTestRequest(t *testing.T, h http.Handler, method, path, host, remoteAddr string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -76,6 +103,7 @@ func assertBaseURLOnEndpoints(t *testing.T, h http.Handler, host, remoteAddr str
 }
 
 func TestTrustedProxyRejectsSpoofedForwardedProto(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		opts   Options
@@ -123,6 +151,7 @@ func TestTrustedProxyRejectsSpoofedForwardedProto(t *testing.T) {
 }
 
 func TestTrustedProxyHonorsForwardedProtoFromTrustedPeer(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		opts Options
@@ -169,6 +198,7 @@ func TestTrustedProxyHonorsForwardedProtoFromTrustedPeer(t *testing.T) {
 }
 
 func TestEffectiveBaseURLPublicURLPrecedenceAndFallback(t *testing.T) {
+	t.Parallel()
 	server := NewServer(Options{
 		PublicURL:              " https://public.example.com/ ",
 		BaseURL:                "https://hub.example.com/",
@@ -232,16 +262,11 @@ func TestEffectiveBaseURLPublicURLPrecedenceAndFallback(t *testing.T) {
 }
 
 func TestEffectiveBaseURLPublicURLPrecedenceAcrossEndpoints(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Parallel()
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	ctx := context.Background()
-	if _, err := a.SetupAdmin(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret"); err != nil {
-		t.Fatalf("setup admin: %v", err)
-	}
+	seedAdminAuthUser(t, st)
 	_, rawKey, err := a.CreateAPIKey(ctx, models.DefaultWorkspaceID, "test", []string{auth.ScopeAdmin}, nil)
 	if err != nil {
 		t.Fatalf("create api key: %v", err)
@@ -303,6 +328,7 @@ func TestEffectiveBaseURLPublicURLPrecedenceAcrossEndpoints(t *testing.T) {
 }
 
 func TestSanitizeRequestHost(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		host string
 		want string
@@ -332,6 +358,7 @@ func TestSanitizeRequestHost(t *testing.T) {
 }
 
 func TestEffectiveBaseURLNormalization(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want string
@@ -358,11 +385,8 @@ func TestEffectiveBaseURLNormalization(t *testing.T) {
 }
 
 func TestPairingCapacityQuotaAndRecovery(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Parallel()
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := NewServer(Options{
 		Store:                  st,
@@ -440,11 +464,7 @@ func (m *countingWakeupMinter) MintCaseWakeupMCPToken(ctx context.Context, works
 func setupWakeupAPITestEnv(t *testing.T) (*auth.LocalAdminAuth, *sqlite.SQLiteStore, string, *models.User) {
 	t.Helper()
 	ctx := context.Background()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	const ws = "ws_deleg"
 	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: "Delegation"}); err != nil {
@@ -453,9 +473,21 @@ func setupWakeupAPITestEnv(t *testing.T) (*auth.LocalAdminAuth, *sqlite.SQLiteSt
 	if err := st.EnsureSystemRoles(ctx, ws); err != nil {
 		t.Fatalf("EnsureSystemRoles: %v", err)
 	}
-	user, err := a.CreateUserWithPassword(ctx, ws, "delegator@example.com", "supersecret", models.SystemRoleAdmin)
+	hash, err := testAdminHash()
 	if err != nil {
-		t.Fatalf("CreateUserWithPassword: %v", err)
+		t.Fatalf("hash admin password: %v", err)
+	}
+	user := &models.User{
+		ID:           id.New("usr"),
+		WorkspaceID:  ws,
+		Email:        "delegator@example.com",
+		PasswordHash: hash,
+		Role:         models.SystemRoleAdmin,
+		AuthProvider: "local",
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := st.CreateUser(ctx, *user); err != nil {
+		t.Fatalf("CreateUser: %v", err)
 	}
 	adminRole, err := st.GetWorkspaceRoleByName(ctx, ws, models.SystemRoleAdmin)
 	if err != nil {
@@ -539,6 +571,7 @@ func seedWakeupHostAndCase(t *testing.T, ctx context.Context, st *sqlite.SQLiteS
 }
 
 func TestPublicURLPrecedenceForTokenBearingWakeups(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	requests := make(chan capturedWakeupHTTP, 2)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -595,6 +628,7 @@ func TestPublicURLPrecedenceForTokenBearingWakeups(t *testing.T) {
 }
 
 func TestTokenBearingWakeupFailsClosedWithoutConfiguredBaseURL(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	requests := make(chan struct{}, 2)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -652,11 +686,8 @@ func TestTokenBearingWakeupFailsClosedWithoutConfiguredBaseURL(t *testing.T) {
 }
 
 func TestWorkspaceMutationHandlersRejectRevokedSessionPrincipal(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Parallel()
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := NewServer(Options{
 		Store:                  st,
@@ -666,11 +697,8 @@ func TestWorkspaceMutationHandlersRejectRevokedSessionPrincipal(t *testing.T) {
 		DisableOutboxWorkers:   true,
 	})
 	ctx := context.Background()
-	user, err := a.SetupAdmin(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
-	if err != nil {
-		t.Fatalf("setup admin: %v", err)
-	}
-	token, err := a.CreateSessionToken(*user)
+	user := seedAdminAuthUser(t, st)
+	token, err := a.CreateSessionToken(user)
 	if err != nil {
 		t.Fatalf("create session token: %v", err)
 	}
@@ -731,6 +759,7 @@ func TestWorkspaceMutationHandlersRejectRevokedSessionPrincipal(t *testing.T) {
 }
 
 func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	requests := make(chan capturedWakeupHTTP, 4)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -847,6 +876,7 @@ func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
 }
 
 func TestOIDCCookieSecureFlagBehindHTTPSProxy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		baseURL    string
@@ -857,11 +887,8 @@ func TestOIDCCookieSecureFlagBehindHTTPSProxy(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			st, err := sqlite.Open(":memory:")
-			if err != nil {
-				t.Fatalf("open sqlite: %v", err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
+			t.Parallel()
+			st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 			a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 			server := NewServer(Options{
 				Store:                  st,
@@ -894,11 +921,8 @@ func TestOIDCCookieSecureFlagBehindHTTPSProxy(t *testing.T) {
 }
 
 func TestPairingReservedQuotaForAuthorizedCallers(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Parallel()
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := NewServer(Options{
 		Store:                  st,
@@ -967,12 +991,8 @@ func TestPairingReservedQuotaForAuthorizedCallers(t *testing.T) {
 }
 
 func TestPairingPollReturns410AfterNewPairingFreesExpiredSlot(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "pairing.db")
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Parallel()
+	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "pairing.db", sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := NewServer(Options{
 		Store:                  st,

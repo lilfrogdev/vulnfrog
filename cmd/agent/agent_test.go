@@ -63,6 +63,7 @@ func captureServer(t *testing.T, status int, response any) (*httptest.Server, <-
 }
 
 func TestClientEnroll(t *testing.T) {
+	t.Parallel()
 	want := EnrollResponse{HostID: "host-1", AgentToken: "agent-token-1", WorkspaceID: "ws-1"}
 	srv, requests := captureServer(t, http.StatusOK, want)
 	client := NewClient(srv.URL, "", false)
@@ -111,6 +112,7 @@ func TestClientEnroll(t *testing.T) {
 }
 
 func TestClientHeartbeat(t *testing.T) {
+	t.Parallel()
 	want := HeartbeatResponse{OK: true, HostID: "host-1", Status: "online"}
 	srv, requests := captureServer(t, http.StatusOK, want)
 	client := NewClient(srv.URL, "secret-token", false)
@@ -141,6 +143,7 @@ func TestClientHeartbeat(t *testing.T) {
 }
 
 func TestHeartbeatRequestAgentUptimeZeroIsSerialized(t *testing.T) {
+	t.Parallel()
 	zero := int64(0)
 	raw, err := json.Marshal(HeartbeatRequest{AgentVersion: "0.1.0", AgentUptimeSeconds: &zero})
 	if err != nil {
@@ -160,6 +163,7 @@ func TestHeartbeatRequestAgentUptimeZeroIsSerialized(t *testing.T) {
 }
 
 func TestClientSubmitSnapshot(t *testing.T) {
+	t.Parallel()
 	collectedAt := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
 	want := SnapshotResponse{
 		SnapshotID:    "snap-1",
@@ -223,6 +227,7 @@ func TestClientSubmitSnapshot(t *testing.T) {
 }
 
 func TestClientErrors(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		status int
@@ -272,6 +277,7 @@ func TestClientErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			srv, _ := captureServer(t, tc.status, map[string]string{"error": "boom"})
 			err := tc.call(NewClient(srv.URL, "secret-token", false))
 			if err == nil {
@@ -288,6 +294,7 @@ func TestClientErrors(t *testing.T) {
 }
 
 func TestClientRequiresToken(t *testing.T) {
+	t.Parallel()
 	client := NewClient("http://127.0.0.1:1", "", false)
 	if _, err := client.Heartbeat(context.Background(), HeartbeatRequest{}); err == nil {
 		t.Fatal("Heartbeat() error = nil, want missing token error")
@@ -298,6 +305,7 @@ func TestClientRequiresToken(t *testing.T) {
 }
 
 func TestAgentTokenStateRoundTrip(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "nested", "agent.token")
 	if err := saveAgentToken(path, "token-123"); err != nil {
 		t.Fatalf("saveAgentToken() error = %v", err)
@@ -321,6 +329,7 @@ func TestAgentTokenStateRoundTrip(t *testing.T) {
 }
 
 func TestLoadAgentTokenMissing(t *testing.T) {
+	t.Parallel()
 	got, err := loadAgentToken(filepath.Join(t.TempDir(), "missing.token"))
 	if err != nil {
 		t.Fatalf("loadAgentToken() error = %v", err)
@@ -331,6 +340,7 @@ func TestLoadAgentTokenMissing(t *testing.T) {
 }
 
 func TestWithRetryDoesNotRetry4xx(t *testing.T) {
+	t.Parallel()
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&calls, 1)
@@ -360,6 +370,7 @@ func TestWithRetryDoesNotRetry4xx(t *testing.T) {
 }
 
 func TestRetryBackoffDelay(t *testing.T) {
+	t.Parallel()
 	retryAfter5 := &apiStatusError{StatusCode: http.StatusTooManyRequests, RetryAfter: 5 * time.Second}
 	retryAfter300 := &apiStatusError{StatusCode: http.StatusTooManyRequests, RetryAfter: 300 * time.Second}
 	transient := &apiStatusError{StatusCode: http.StatusServiceUnavailable}
@@ -382,6 +393,7 @@ func TestRetryBackoffDelay(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if got := retryBackoffDelay(tc.attempt, tc.err, tc.jitterUnit); got != tc.want {
 				t.Fatalf("retryBackoffDelay() = %s, want %s", got, tc.want)
 			}
@@ -396,6 +408,7 @@ func TestRetryBackoffDelay(t *testing.T) {
 }
 
 func TestRetryBackoffDelayNonFiniteJitter(t *testing.T) {
+	t.Parallel()
 	retryAfter5 := &apiStatusError{StatusCode: http.StatusTooManyRequests, RetryAfter: 5 * time.Second}
 	transient := &apiStatusError{StatusCode: http.StatusServiceUnavailable}
 	for _, jitter := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
@@ -492,6 +505,7 @@ func TestWithRetryBackoffUsesRetryAfterAndJitter(t *testing.T) {
 }
 
 func TestDeterministicPhaseOffset(t *testing.T) {
+	t.Parallel()
 	const interval = time.Hour
 	const identity = "host:edge-01"
 	for _, lane := range []string{"heartbeat", "snapshot", "logs", "runtime"} {
@@ -557,6 +571,7 @@ func TestInitialTickDelayWithinFirstInterval(t *testing.T) {
 		{"over interval wraps", interval + 7*time.Second, 7 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got := initialTickDelay(interval, tc.phase)
 			if got != tc.want {
 				t.Fatalf("initialTickDelay(%s, %s) = %s, want %s", interval, tc.phase, got, tc.want)
@@ -821,6 +836,7 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestShouldRunFullInventory(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	hour := time.Hour
 
@@ -842,6 +858,7 @@ func TestShouldRunFullInventory(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if got := shouldRunFullInventory(now, tc.lastFull, tc.interval, tc.prevHash, tc.currHash); got != tc.want {
 				t.Fatalf("shouldRunFullInventory() = %v, want %v", got, tc.want)
 			}
@@ -850,6 +867,7 @@ func TestShouldRunFullInventory(t *testing.T) {
 }
 
 func TestSnapshotRequestJSONModeAndHash(t *testing.T) {
+	t.Parallel()
 	req := SnapshotRequest{
 		CollectedAt:   time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC),
 		Facts:         models.SnapshotFacts{Host: models.HostMetadata{Hostname: "web-01"}},
@@ -904,6 +922,7 @@ func TestNewClientHandlesNonTransportDefault(t *testing.T) {
 }
 
 func TestNewClientTLSConfig(t *testing.T) {
+	t.Parallel()
 	for _, insecure := range []bool{false, true} {
 		client := NewClient("https://example.test", "token", insecure)
 		transport, ok := client.HTTP.Transport.(*http.Transport)
@@ -942,6 +961,7 @@ func hasPQCCurve(curves []tls.CurveID) bool {
 }
 
 func TestClientSubmitLogs(t *testing.T) {
+	t.Parallel()
 	want := LogsResponse{Accepted: 1, FindingsCreated: 1}
 	srv, requests := captureServer(t, http.StatusOK, want)
 	client := NewClient(srv.URL, "secret-token", false)
@@ -998,6 +1018,7 @@ func TestClientSubmitLogs(t *testing.T) {
 }
 
 func TestClientSubmitLogsRequiresToken(t *testing.T) {
+	t.Parallel()
 	client := NewClient("http://127.0.0.1:1", "", false)
 	if _, err := client.SubmitLogs(context.Background(), LogsRequest{}); err == nil {
 		t.Fatal("SubmitLogs() error = nil, want missing token error")
@@ -1024,6 +1045,7 @@ func testLogOptions(t *testing.T) (collectors.LogCollectorOptions, string) {
 }
 
 func TestCollectAndShipLogsPersistsCursorOnSuccess(t *testing.T) {
+	t.Parallel()
 	opts, cursorPath := testLogOptions(t)
 	var submissions int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1059,6 +1081,7 @@ func TestCollectAndShipLogsPersistsCursorOnSuccess(t *testing.T) {
 }
 
 func TestCollectAndShipLogsKeepsCursorOnServerError(t *testing.T) {
+	t.Parallel()
 	opts, cursorPath := testLogOptions(t)
 	var submissions int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1092,6 +1115,7 @@ func TestCollectAndShipLogsKeepsCursorOnServerError(t *testing.T) {
 }
 
 func TestRunFlagsOptIn(t *testing.T) {
+	t.Parallel()
 	fs, rv := newRunFlagSet()
 	if err := fs.Parse(nil); err != nil {
 		t.Fatalf("parse: %v", err)
@@ -1138,6 +1162,7 @@ func TestRunFlagsOptIn(t *testing.T) {
 }
 
 func TestRunFlagsPreserveConfigWhenUnset(t *testing.T) {
+	t.Parallel()
 	fs, rv := newRunFlagSet()
 	if err := fs.Parse([]string{"--state-file", ""}); err != nil {
 		t.Fatalf("parse: %v", err)
@@ -1185,6 +1210,7 @@ func testRuntimeEvents() []models.RuntimeEvent {
 }
 
 func TestClientSubmitRuntimeEvents(t *testing.T) {
+	t.Parallel()
 	want := RuntimeResponse{Accepted: 2, FindingsCreated: 1}
 	srv, requests := captureServer(t, http.StatusOK, want)
 	client := NewClient(srv.URL, "secret-token", false)
@@ -1233,6 +1259,7 @@ func TestClientSubmitRuntimeEvents(t *testing.T) {
 }
 
 func TestShipRuntimeEventsRequeuesOnServerFailure(t *testing.T) {
+	t.Parallel()
 	events := testRuntimeEvents()
 	var fail int32 = 1
 	var shipped int32
@@ -1289,6 +1316,7 @@ func TestShipRuntimeEventsRequeuesOnServerFailure(t *testing.T) {
 }
 
 func TestClientSubmitRuntimeEventsRequiresToken(t *testing.T) {
+	t.Parallel()
 	client := NewClient("http://127.0.0.1:1", "", false)
 	if _, err := client.SubmitRuntimeEvents(context.Background(), RuntimeRequest{}); err == nil {
 		t.Fatal("SubmitRuntimeEvents() error = nil, want missing token error")
@@ -1296,6 +1324,7 @@ func TestClientSubmitRuntimeEventsRequiresToken(t *testing.T) {
 }
 
 func TestRunFlagsRuntimeSensorOptIn(t *testing.T) {
+	t.Parallel()
 	fs, rv := newRunFlagSet()
 	if err := fs.Parse(nil); err != nil {
 		t.Fatalf("parse: %v", err)
@@ -1568,6 +1597,7 @@ func TestPairCommandRejectsInvalidWorkspace(t *testing.T) {
 }
 
 func TestPairPollUnexpectedStatusIsError(t *testing.T) {
+	t.Parallel()
 	srv, requests := captureServer(t, http.StatusInternalServerError, map[string]string{"error": "boom"})
 	client := NewClient(srv.URL, "", false)
 
@@ -2323,6 +2353,7 @@ func TestResolveAgentTokenPendingPairingRejectedAndExpired(t *testing.T) {
 }
 
 func TestResolveAgentTokenClearsStalePendingWhenTokenExists(t *testing.T) {
+	t.Parallel()
 	stateFile := filepath.Join(t.TempDir(), "agent.token")
 	if err := saveAgentToken(stateFile, "vfa_existing"); err != nil {
 		t.Fatalf("saveAgentToken() error = %v", err)
@@ -2345,6 +2376,7 @@ func TestResolveAgentTokenClearsStalePendingWhenTokenExists(t *testing.T) {
 }
 
 func TestIsRetryableStatusCodes(t *testing.T) {
+	t.Parallel()
 	cases := map[int]bool{
 		http.StatusMovedPermanently:    false,
 		http.StatusNotModified:         false,
@@ -2542,6 +2574,7 @@ func assertSavedToken(t *testing.T, path, want string) {
 }
 
 func TestScanFlagsFimPathAliasAndTags(t *testing.T) {
+	t.Parallel()
 	fs, sv := newScanFlagSet()
 	if err := fs.Parse([]string{
 		"--fim-paths", "/etc/a.conf",
@@ -2561,6 +2594,7 @@ func TestScanFlagsFimPathAliasAndTags(t *testing.T) {
 }
 
 func TestScanFlagsCanaryPathMerge(t *testing.T) {
+	t.Parallel()
 	fs, sv := newScanFlagSet()
 	if err := fs.Parse([]string{
 		"--canary-path", "/etc/vulnfrog/canary",
@@ -2579,6 +2613,7 @@ func TestScanFlagsCanaryPathMerge(t *testing.T) {
 }
 
 func TestRunFlagsCanaryPathMerge(t *testing.T) {
+	t.Parallel()
 	fs, rv := newRunFlagSet()
 	if err := fs.Parse([]string{
 		"--canary-path", "/etc/canary-a",
@@ -2596,6 +2631,7 @@ func TestRunFlagsCanaryPathMerge(t *testing.T) {
 }
 
 func TestRunFlagsFimPathAliasAndTags(t *testing.T) {
+	t.Parallel()
 	fs, rv := newRunFlagSet()
 	if err := fs.Parse([]string{
 		"--fim-paths", "/etc/a.conf",
@@ -2618,9 +2654,11 @@ func TestRunFlagsFimPathAliasAndTags(t *testing.T) {
 }
 
 func TestShipRuntimeEvents(t *testing.T) {
+	t.Parallel()
 	events := testRuntimeEvents()
 
 	t.Run("ships and drains buffered events", func(t *testing.T) {
+		t.Parallel()
 		srv, requests := captureServer(t, http.StatusOK, RuntimeResponse{Accepted: len(events)})
 		client := NewClient(srv.URL, "secret-token", false)
 		sensor := ebpf.NewSensor(ebpf.SensorOptions{})
@@ -2660,6 +2698,7 @@ func TestShipRuntimeEvents(t *testing.T) {
 	})
 
 	t.Run("no-op when empty", func(t *testing.T) {
+		t.Parallel()
 		var requests int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			atomic.AddInt32(&requests, 1)
@@ -2678,6 +2717,7 @@ func TestShipRuntimeEvents(t *testing.T) {
 	})
 
 	t.Run("batches up to 500 events", func(t *testing.T) {
+		t.Parallel()
 		var mu sync.Mutex
 		var sizes []int
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2726,6 +2766,7 @@ func TestShipRuntimeEvents(t *testing.T) {
 }
 
 func TestServerFlagOverridesConfig(t *testing.T) {
+	t.Parallel()
 	scanFs, sv := newScanFlagSet()
 	if err := scanFs.Parse([]string{"--server", "http://scan.example:9000"}); err != nil {
 		t.Fatalf("parse scan --server: %v", err)
@@ -2764,6 +2805,7 @@ func TestHubFlagRejected(t *testing.T) {
 }
 
 func TestTagFlagsAWSStyle(t *testing.T) {
+	t.Parallel()
 	fs, sv := newScanFlagSet()
 	if err := fs.Parse([]string{"--tag", "env=prod", "--tag", "pci", "--tag", "empty="}); err != nil {
 		t.Fatalf("parse: %v", err)
@@ -2960,6 +3002,7 @@ func TestResolveAgentTokenRestoresPendingServerOverDefault(t *testing.T) {
 }
 
 func TestRunFlagRetainProcessArgs(t *testing.T) {
+	t.Parallel()
 	fs, rv := newRunFlagSet()
 	if err := fs.Parse(nil); err != nil {
 		t.Fatalf("parse: %v", err)
@@ -3507,6 +3550,7 @@ func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 }
 
 func TestFastSnapshotFingerprintIgnoresTimestampsKeepsEvidenceEpoch(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
 	a := models.SnapshotFacts{
 		SnapshotMode:  models.SnapshotModeFast,
@@ -3673,6 +3717,7 @@ func TestRunDaemonHeartbeatEvidenceEpochForcesFullUpload(t *testing.T) {
 }
 
 func TestRunFlagsNodePostureDisablesProbes(t *testing.T) {
+	t.Parallel()
 	fs, rv := newRunFlagSet()
 	err := fs.Parse([]string{
 		"--node-posture",
@@ -3949,6 +3994,7 @@ func TestNodePosturePackageDBFingerprintConfinedToHostRoot(t *testing.T) {
 }
 
 func TestEBPFSensorOptionsNodePostureDisablesProcAndCanaries(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultAgentConfig()
 	cfg.NodePosture = true
 	cfg.CanaryPaths = []string{"/etc/vulnfrog/canary"}
@@ -3964,6 +4010,7 @@ func TestEBPFSensorOptionsNodePostureDisablesProcAndCanaries(t *testing.T) {
 }
 
 func TestShipRuntimeEventsNodePostureStripsProcessArgs(t *testing.T) {
+	t.Parallel()
 	events := testRuntimeEvents()
 	if events[0].Args == "" {
 		t.Fatal("fixture missing args")
@@ -4020,6 +4067,7 @@ func TestShipRuntimeEventsNodePostureStripsProcessArgs(t *testing.T) {
 }
 
 func TestResolveAgentTokenForRunNodePostureFailsClosed(t *testing.T) {
+	t.Parallel()
 	stateFile := filepath.Join(t.TempDir(), "agent.token")
 	if err := savePendingPairing(pendingPairingPath(stateFile), PendingPairing{
 		PairingID:  "pair-1",
@@ -4070,6 +4118,7 @@ func newTLSVersionTestServer(t *testing.T, version uint16, handler http.Handler)
 }
 
 func TestNewClientTLSMinVersionDefaultsAndEnforcement(t *testing.T) {
+	t.Parallel()
 	defaultClient := NewClient("https://example.test", "token", false)
 	defaultTLS := defaultClient.HTTP.Transport.(*http.Transport).TLSClientConfig
 	if defaultTLS.InsecureSkipVerify {

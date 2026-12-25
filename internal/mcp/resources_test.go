@@ -240,6 +240,7 @@ func readResourceContent(t *testing.T, result map[string]any) map[string]any {
 }
 
 func TestResourceCapabilitiesAndDiscovery(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedCaseResourceFixture(t, st, models.DefaultWorkspaceID, "hst_disc", "case_disc", "fnd_disc", models.CategoryExposure)
 	token := createKey(t, a, "reader", auth.ScopeRead)
@@ -309,6 +310,7 @@ func TestResourceCapabilitiesAndDiscovery(t *testing.T) {
 }
 
 func TestResourceURIParser(t *testing.T) {
+	t.Parallel()
 	valid := map[string]resourceKind{
 		"vulnfrog://cases/case_1":          resourceKindCaseSummary,
 		"vulnfrog://cases/case-1/evidence": resourceKindCaseEvidence,
@@ -360,6 +362,7 @@ func TestResourceURIParser(t *testing.T) {
 }
 
 func TestResourcesReadPermissionsAndProjection(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedCasesWithFindings(t, st, models.DefaultWorkspaceID, "hst_res", []string{"case_res"}, map[string][]models.Finding{
 		"case_res": {
@@ -450,6 +453,7 @@ func TestResourcesReadPermissionsAndProjection(t *testing.T) {
 }
 
 func TestCaseBoundTokenResourceSecurity(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedCasesWithFindings(t, st, models.DefaultWorkspaceID, "hst_case", []string{"case_a", "case_b"}, map[string][]models.Finding{
 		"case_a": {{ID: "fnd_a", Category: models.CategoryExposure}},
@@ -625,6 +629,7 @@ func TestCaseBoundTokenResourceSecurity(t *testing.T) {
 }
 
 func TestCaseBoundTokenHostProjectionRestricted(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedCasesWithFindings(t, st, models.DefaultWorkspaceID, "hst_bound", []string{"case_bound"}, map[string][]models.Finding{
 		"case_bound": {{ID: "fnd_bound", Category: models.CategoryExposure}},
@@ -697,6 +702,7 @@ func decodeResultErr(rec *httptest.ResponseRecorder) (map[string]any, *evError) 
 }
 
 func TestCaseBoundTokenRevokedOnDelegatorRevocation(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedCaseResourceFixture(t, st, models.DefaultWorkspaceID, "hst_revoke", "case_revoke", "fnd_revoke", models.CategoryExposure)
 	rawKey := createKey(t, a, "delegator-key", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
@@ -718,6 +724,7 @@ func TestCaseBoundTokenRevokedOnDelegatorRevocation(t *testing.T) {
 }
 
 func TestResourceListPaginationAndCursorBinding(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	caseIDs := make([]string, 0, 120)
 	findings := make(map[string][]models.Finding, 120)
@@ -785,6 +792,7 @@ func TestResourceListPaginationAndCursorBinding(t *testing.T) {
 }
 
 func TestResourceReadEnforces512KiBLimit(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedCasesWithFindings(t, st, models.DefaultWorkspaceID, "hst_big", []string{"case_big"}, map[string][]models.Finding{
 		"case_big": {{
@@ -801,6 +809,7 @@ func TestResourceReadEnforces512KiBLimit(t *testing.T) {
 }
 
 func TestResourceCategoryProjectionHidesRestrictedCasesAndPredicates(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedCasesWithFindings(t, st, models.DefaultWorkspaceID, "hst_cat", []string{"case_logs", "case_comp", "case_mixed", "case_empty"}, map[string][]models.Finding{
 		"case_logs": {{ID: "fnd_logs", Category: models.CategoryLogs, Severity: models.SeverityCritical}},
@@ -944,6 +953,7 @@ func TestResourceCategoryProjectionHidesRestrictedCasesAndPredicates(t *testing.
 }
 
 func TestResourceReadRejectsEscaped512KiBOverflow(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedCasesWithFindings(t, st, models.DefaultWorkspaceID, "hst_escape", []string{"case_escape"}, map[string][]models.Finding{
 		"case_escape": {{
@@ -960,6 +970,7 @@ func TestResourceReadRejectsEscaped512KiBOverflow(t *testing.T) {
 }
 
 func TestResourceListPaginationBeyondThousandCases(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	const caseCount = 1001
 	caseIDs := make([]string, 0, caseCount)
@@ -1004,6 +1015,7 @@ func TestResourceListPaginationBeyondThousandCases(t *testing.T) {
 }
 
 func TestResourceReadDetailModes(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedCaseResourceFixture(t, st, models.DefaultWorkspaceID, "hst_detail", "case_detail", "fnd_detail", models.CategoryExposure)
 	token := createKey(t, a, "reader", models.PermFindingsRead, models.PermHostsRead)
@@ -1049,6 +1061,7 @@ func TestResourceReadDetailModes(t *testing.T) {
 }
 
 func TestCaseWakeupDeliveredTokenScopesBothProtocols(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
 	if err := s.wakeups.SetCanonicalBaseURL(s.baseURL); err != nil {
@@ -1352,6 +1365,7 @@ func createVerifiedProofFixture(t *testing.T, st store.Store, workspaceID, hostI
 }
 
 func TestResourceProofsEnvelopeVerifiesDirectly(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	fx := createVerifiedProofFixture(t, st, models.DefaultWorkspaceID, "hst_proof_verify", "case_proof_verify", []proofFixtureFinding{
 		{id: "fnd_proof_verify", category: models.CategoryCVE},
@@ -1388,6 +1402,7 @@ func TestResourceProofsEnvelopeVerifiesDirectly(t *testing.T) {
 }
 
 func TestResourceProofsWithholdMixedCategoryProofs(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	fx := createVerifiedProofFixture(t, st, models.DefaultWorkspaceID, "hst_mixed_proof", "case_mixed_proof", []proofFixtureFinding{
 		{id: "fnd_exp_proof", category: models.CategoryExposure},
@@ -1434,6 +1449,7 @@ func TestResourceProofsWithholdMixedCategoryProofs(t *testing.T) {
 }
 
 func TestResourceEvidenceSummaryAndFullProjection(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID
@@ -1549,6 +1565,7 @@ func TestResourceEvidenceSummaryAndFullProjection(t *testing.T) {
 }
 
 func TestResourceProofsSummaryAndFullProjection(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	fx := createVerifiedProofFixture(t, st, models.DefaultWorkspaceID, "hst_proof_summary", "case_proof_summary", []proofFixtureFinding{
 		{id: "fnd_proof_summary", category: models.CategoryCVE},
@@ -1603,6 +1620,7 @@ func TestResourceProofsSummaryAndFullProjection(t *testing.T) {
 }
 
 func TestResourceRead512KiBExactBoundary(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID
@@ -1680,6 +1698,7 @@ func (s *incrementalListStore) ListHosts(ctx context.Context, workspaceID string
 }
 
 func TestResourceListIncrementalPaginationAcrossSections(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID
@@ -1962,6 +1981,7 @@ func assertRuntimeReachabilityLoaded(t *testing.T, value any, path string) {
 }
 
 func TestRuntimeRedactedToolAndResourceProjection(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -2071,6 +2091,7 @@ func findTriageHost(t *testing.T, result map[string]any, hostID string) map[stri
 }
 
 func TestCryptoCBOMResourceProjectionAndCaseTokenDenied(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host := seedRuntimeProjectionFixture(t, st, nil)
 	seedCaseResourceFixture(t, st, models.DefaultWorkspaceID, host.ID, "case_cbom", "fnd_cbom_case", models.CategoryExposure)
@@ -2314,6 +2335,7 @@ func assertNoHiddenComplianceLeak(t *testing.T, label string, value any) {
 }
 
 func TestHiddenComplianceDoesNotAffectMCPScores(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	plain := seedComplianceProjectionHost(t, st, "hst_comp_plain", "comp-plain", nil)
 	hidden := seedComplianceProjectionHost(t, st, "hst_comp_hidden", "comp-hidden", []string{"backdoor"})
@@ -2418,6 +2440,7 @@ func (c *caseVisibilityCountingStore) GetFindingsByIDs(ctx context.Context, work
 }
 
 func TestResourceListCaseVisibilityBatchesPerRawPage(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	const caseCount = 30
 	const findingsPerCase = 4
@@ -2494,6 +2517,7 @@ func (c *countingLogStore) Query(ctx context.Context, workspaceID string, q mode
 }
 
 func TestHostRiskResourceAndToolSkipRuntimeQueriesWithoutPermission(t *testing.T) {
+	t.Parallel()
 	rawLogStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -2567,6 +2591,7 @@ func (c *complianceReadCountingStore) ListHostSnapshots(ctx context.Context, wor
 }
 
 func TestComplianceSummaryTagFilterPushdown(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID

@@ -325,6 +325,7 @@ func enrollSSHFreshOptions(jsonMode bool) enrollSSHOptions {
 }
 
 func TestEnrollSSHFreshHostTextAndJSON(t *testing.T) {
+	t.Parallel()
 	run := func(t *testing.T, jsonMode bool) (int, string, string, enrollSSHHostResult, *enrollSSHMockRunner, *enrollSSHTestServer) {
 		t.Helper()
 		hub := newEnrollSSHFreshHub(t)
@@ -386,6 +387,7 @@ func TestEnrollSSHFreshHostTextAndJSON(t *testing.T) {
 			name = "json"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			code, out, errOut, res, runner, hub := run(t, jsonMode)
 			if code != 0 {
 				t.Fatalf("exit = %d", code)
@@ -568,6 +570,7 @@ func containsEnrollSSHString(values []string, want string) bool {
 }
 
 func TestEnrollSSHTokenErrorSanitized(t *testing.T) {
+	t.Parallel()
 	const rawToken = "vfe_super_secret_enroll_42"
 	for _, jsonMode := range []bool{false, true} {
 		name := "text"
@@ -575,6 +578,7 @@ func TestEnrollSSHTokenErrorSanitized(t *testing.T) {
 			name = "json"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			hub := newEnrollSSHTestServer(t, func(s *enrollSSHTestServer) {
 				s.tokenRaw = rawToken
 			})
@@ -618,6 +622,7 @@ func TestEnrollSSHTokenErrorSanitized(t *testing.T) {
 }
 
 func TestEnrollSSHAlreadyEnrolledPreservesTokenAndTLS(t *testing.T) {
+	t.Parallel()
 	hub := newEnrollSSHTestServer(t, func(s *enrollSSHTestServer) {
 		s.tokenRaw = "vfe_must_not_be_minted"
 	})
@@ -701,7 +706,9 @@ func TestEnrollSSHAlreadyEnrolledPreservesTokenAndTLS(t *testing.T) {
 }
 
 func TestEnrollSSHUpgradeAndTLSGuard(t *testing.T) {
+	t.Parallel()
 	t.Run("upgrade refreshes binary and sets upgraded state", func(t *testing.T) {
+		t.Parallel()
 		hub := newEnrollSSHTestServer(t, nil)
 		probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=web-up\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://hub.example.com\nVF_AGENT_TLS_MIN=1.3\n"
 		runner := &enrollSSHMockRunner{probe: probe}
@@ -740,6 +747,7 @@ func TestEnrollSSHUpgradeAndTLSGuard(t *testing.T) {
 	})
 
 	t.Run("TLS 1.3 without upgrade advises --upgrade", func(t *testing.T) {
+		t.Parallel()
 		hub := newEnrollSSHTestServer(t, nil)
 		probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=web-old\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://hub.example.com\n"
 		runner := &enrollSSHMockRunner{probe: probe}
@@ -765,6 +773,7 @@ func TestEnrollSSHUpgradeAndTLSGuard(t *testing.T) {
 }
 
 func TestEnrollSSHMultiHostPartialFailure(t *testing.T) {
+	t.Parallel()
 	newRunner := func() *enrollSSHMockRunner {
 		return &enrollSSHMockRunner{
 			probes:     map[string]string{"root@good-host": enrollSSHFreshProbe},
@@ -791,6 +800,7 @@ func TestEnrollSSHMultiHostPartialFailure(t *testing.T) {
 	}
 
 	t.Run("text continues after failure", func(t *testing.T) {
+		t.Parallel()
 		code, out, runner, hub := run(t, false)
 		if code != 1 {
 			t.Fatalf("exit = %d, want 1", code)
@@ -810,6 +820,7 @@ func TestEnrollSSHMultiHostPartialFailure(t *testing.T) {
 	})
 
 	t.Run("json reports both hosts", func(t *testing.T) {
+		t.Parallel()
 		code, out, _, _ := run(t, true)
 		if code != 1 {
 			t.Fatalf("exit = %d, want 1", code)
@@ -1003,6 +1014,7 @@ func TestEnrollSSHValidationAndLoopbackRefusal(t *testing.T) {
 }
 
 func TestEnrollSSHAgentBinaryInstallScript(t *testing.T) {
+	t.Parallel()
 	releaseScript := renderAgentBinaryInstallScript("amd64", "")
 	for _, want := range []string{
 		"set -eu",
@@ -1140,6 +1152,7 @@ exec cp "$src" "$out"
 	}
 
 	t.Run("hub-first installs hub payload", func(t *testing.T) {
+		t.Parallel()
 		hubDir := t.TempDir()
 		releaseDir := t.TempDir()
 		writeFixture(t, hubDir, payloadHub, digest(payloadHub)+"  vulnfrog-agent-linux-amd64\n")
@@ -1163,6 +1176,7 @@ exec cp "$src" "$out"
 	})
 
 	t.Run("hub checksum mismatch fails hard without fallback", func(t *testing.T) {
+		t.Parallel()
 		hubDir := t.TempDir()
 		releaseDir := t.TempDir()
 		writeFixture(t, hubDir, payloadHub, digest([]byte("different-hub-payload"))+"  vulnfrog-agent-linux-amd64\n")
@@ -1180,6 +1194,7 @@ exec cp "$src" "$out"
 	})
 
 	t.Run("hub missing falls back to release with strict checksum", func(t *testing.T) {
+		t.Parallel()
 		hubDir := t.TempDir()
 		releaseDir := t.TempDir()
 		writeFixture(t, releaseDir, payloadRelease, digest(payloadRelease)+"  vulnfrog-agent-linux-amd64\n")
@@ -1197,6 +1212,7 @@ exec cp "$src" "$out"
 	})
 
 	t.Run("release fallback rejects mismatched checksum", func(t *testing.T) {
+		t.Parallel()
 		hubDir := t.TempDir()
 		releaseDir := t.TempDir()
 		writeFixture(t, releaseDir, payloadRelease, digest([]byte("different-release"))+"  vulnfrog-agent-linux-amd64\n")
@@ -1233,6 +1249,7 @@ func enrollSSHToolBin(t *testing.T, names ...string) string {
 }
 
 func TestEnrollSSHWaitPendingBoundedAndStatusHint(t *testing.T) {
+	t.Parallel()
 	hub := newEnrollSSHTestServer(t, func(s *enrollSSHTestServer) {
 		s.hosts = []models.Host{{ID: "hst_pending", Hostname: "edge-pending"}}
 		s.detail = HostDetailResponse{Host: models.Host{ID: "hst_pending", Hostname: "edge-pending"}}
@@ -1439,6 +1456,7 @@ func TestEnrollSSHWaitBoundedByDeadlineAndCancellation(t *testing.T) {
 }
 
 func TestEnrollSSHInstallScriptConfigDirAndDropIn(t *testing.T) {
+	t.Parallel()
 	runInstall := func(t *testing.T, precreateMode os.FileMode, spec agentInstallSpec, precreateDropIn bool) (string, string) {
 		t.Helper()
 		root := t.TempDir()
@@ -1520,6 +1538,7 @@ cat "$src" > "$dst" && chmod "$mode" "$dst"
 	}
 
 	t.Run("fresh host creates /etc/vulnfrog mode 0750 and installs drop-in", func(t *testing.T) {
+		t.Parallel()
 		spec := agentInstallSpec{ManageSensors: true, EBPFEnabled: true, LogsEnabled: true}
 		root, configDir := runInstall(t, 0, spec, false)
 		info, err := os.Stat(configDir)
@@ -1549,6 +1568,7 @@ cat "$src" > "$dst" && chmod "$mode" "$dst"
 	})
 
 	t.Run("existing /etc/vulnfrog mode is preserved", func(t *testing.T) {
+		t.Parallel()
 		spec := agentInstallSpec{ManageSensors: true, EBPFEnabled: false}
 		root, configDir := runInstall(t, 0o755, spec, true)
 		info, err := os.Stat(configDir)
@@ -1569,6 +1589,7 @@ cat "$src" > "$dst" && chmod "$mode" "$dst"
 }
 
 func TestEnrollSSHSensorsDropInToggle(t *testing.T) {
+	t.Parallel()
 	run := func(t *testing.T, ebpf, logs bool) (*enrollSSHMockRunner, []enrollSSHCall) {
 		t.Helper()
 		hub := newEnrollSSHFreshHub(t)
@@ -1584,6 +1605,7 @@ func TestEnrollSSHSensorsDropInToggle(t *testing.T) {
 	}
 
 	t.Run("ebpf enabled uploads and installs sensors drop-in", func(t *testing.T) {
+		t.Parallel()
 		runner, calls := run(t, true, true)
 		conf := string(runner.scpFiles["sensors.conf"])
 		for _, want := range []string{
@@ -1615,6 +1637,7 @@ func TestEnrollSSHSensorsDropInToggle(t *testing.T) {
 	})
 
 	t.Run("ebpf without logs omits logs environment", func(t *testing.T) {
+		t.Parallel()
 		runner, _ := run(t, true, false)
 		conf := string(runner.scpFiles["sensors.conf"])
 		if !strings.Contains(conf, "Environment=VULNFROG_ENABLE_EBPF=true") {
@@ -1626,6 +1649,7 @@ func TestEnrollSSHSensorsDropInToggle(t *testing.T) {
 	})
 
 	t.Run("ebpf disabled removes stale drop-in", func(t *testing.T) {
+		t.Parallel()
 		runner, calls := run(t, false, false)
 		if len(runner.scpFiles["sensors.conf"]) != 0 {
 			t.Fatalf("sensors.conf uploaded while ebpf disabled")
@@ -1645,6 +1669,7 @@ func TestEnrollSSHSensorsDropInToggle(t *testing.T) {
 }
 
 func TestEnrollSSHWaitAsyncAnalysisPending(t *testing.T) {
+	t.Parallel()
 	completeSnap := func(id string) *models.Snapshot {
 		return &models.Snapshot{
 			ID: id,
@@ -1657,6 +1682,7 @@ func TestEnrollSSHWaitAsyncAnalysisPending(t *testing.T) {
 	}
 
 	t.Run("keeps polling until analysis finishes", func(t *testing.T) {
+		t.Parallel()
 		hub := newEnrollSSHTestServer(t, func(s *enrollSSHTestServer) {
 			s.detailQueue = []HostDetailResponse{
 				{
@@ -1691,6 +1717,7 @@ func TestEnrollSSHWaitAsyncAnalysisPending(t *testing.T) {
 	})
 
 	t.Run("exhausted retries print analysis pending instead of posture", func(t *testing.T) {
+		t.Parallel()
 		hub := newEnrollSSHTestServer(t, func(s *enrollSSHTestServer) {
 			s.detail = HostDetailResponse{
 				Host:           models.Host{ID: "hst_async2", Hostname: "edge-async", Status: models.HostStatusAwaitingFirstSnapshot, LatestSnapshotID: "snap_new"},
@@ -1712,6 +1739,7 @@ func TestEnrollSSHWaitAsyncAnalysisPending(t *testing.T) {
 	})
 
 	t.Run("online zero posture and empty counts wait for analysis commit", func(t *testing.T) {
+		t.Parallel()
 		hub := newEnrollSSHTestServer(t, func(s *enrollSSHTestServer) {
 			s.findings = []models.Finding{
 				{ID: "f1", HostID: "hst_sqlite", RuleID: "cve.kev", Severity: models.SeverityCritical, Status: models.FindingStatusOpen, Title: "Public KEV exposure", KEV: true},
@@ -1757,7 +1785,9 @@ func TestEnrollSSHWaitAsyncAnalysisPending(t *testing.T) {
 }
 
 func TestFetchHostRiskBriefMergesAndPreservesTotals(t *testing.T) {
+	t.Parallel()
 	t.Run("merges detail and list findings without duplicates", func(t *testing.T) {
+		t.Parallel()
 		hub := newEnrollSSHTestServer(t, func(s *enrollSSHTestServer) {
 			s.findings = []models.Finding{
 				{ID: "d1", Fingerprint: "fp1", HostID: "hst_merge", RuleID: "r1", Severity: models.SeverityCritical, Status: models.FindingStatusOpen, Title: "Detail only"},
@@ -1784,6 +1814,7 @@ func TestFetchHostRiskBriefMergesAndPreservesTotals(t *testing.T) {
 	})
 
 	t.Run("more than 20 findings and total paths above five", func(t *testing.T) {
+		t.Parallel()
 		hub := newEnrollSSHTestServer(t, func(s *enrollSSHTestServer) {
 			for i := 1; i <= 20; i++ {
 				s.findings = append(s.findings, models.Finding{
@@ -1822,6 +1853,7 @@ func TestFetchHostRiskBriefMergesAndPreservesTotals(t *testing.T) {
 }
 
 func TestEnrollSSHResolveExactHostByHostname(t *testing.T) {
+	t.Parallel()
 	hub := newEnrollSSHTestServer(t, func(s *enrollSSHTestServer) {
 		s.hosts = []models.Host{
 			{ID: "hst_prefix", Hostname: "edge-wait-old"},
@@ -1896,6 +1928,7 @@ func TestEnrollApproveWaitResolvesConsumedPairingWithoutPrefixMatch(t *testing.T
 }
 
 func TestEnrollSSHRejectsHubMismatchBeforeStaging(t *testing.T) {
+	t.Parallel()
 	hub := newEnrollSSHTestServer(t, nil)
 	for _, tc := range []struct {
 		name  string
@@ -1914,6 +1947,7 @@ func TestEnrollSSHRejectsHubMismatchBeforeStaging(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			runner := &enrollSSHMockRunner{probe: tc.probe}
 			res := enrollSSHHost(context.Background(), enrollSSHOptions{
 				ServerURL: "https://hub.example.com",
@@ -1933,6 +1967,7 @@ func TestEnrollSSHRejectsHubMismatchBeforeStaging(t *testing.T) {
 }
 
 func TestEnrollSSHRejectsFreshHostMissingCredentialsBeforeStaging(t *testing.T) {
+	t.Parallel()
 	hub := newEnrollSSHTestServer(t, nil)
 	runner := &enrollSSHMockRunner{
 		probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=edge-1\nVF_AGENT_BINARY=0\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
@@ -1954,6 +1989,7 @@ func TestEnrollSSHRejectsFreshHostMissingCredentialsBeforeStaging(t *testing.T) 
 }
 
 func TestWaitForHostSnapshotPreservesBriefOnEnrichmentTimeout(t *testing.T) {
+	t.Parallel()
 	var attackPathsCalled atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

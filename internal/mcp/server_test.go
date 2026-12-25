@@ -13,6 +13,7 @@ import (
 )
 
 func TestUpdatePolicyFapolicyd(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
 
@@ -41,6 +42,7 @@ func TestUpdatePolicyFapolicyd(t *testing.T) {
 }
 
 func TestGetPolicyFillsDefaultAlertSeverity(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	if err := st.UpsertPolicy(ctx, models.Policy{WorkspaceID: models.DefaultWorkspaceID}); err != nil {
@@ -58,6 +60,7 @@ func TestGetPolicyFillsDefaultAlertSeverity(t *testing.T) {
 }
 
 func TestDefaultAlertSeverityInheritance(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	ctx := context.Background()
 	writer := createKey(t, a, "policy-writer", models.PermComplianceRead, models.PermCompliancePolicy, models.PermAlertsWrite)
@@ -145,6 +148,7 @@ func TestDefaultAlertSeverityInheritance(t *testing.T) {
 }
 
 func TestGetFleetOverviewAnalysisPending(t *testing.T) {
+	t.Parallel()
 	base, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -222,6 +226,7 @@ func TestGetFleetOverviewAnalysisPending(t *testing.T) {
 }
 
 func TestUpsertByIDPreservesMinSeverity(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	writer := createKey(t, a, "alerts-writer", models.PermAlertsWrite)
 
@@ -273,6 +278,7 @@ func TestUpsertByIDPreservesMinSeverity(t *testing.T) {
 }
 
 func TestMCPContextAuthAndCompactJSON(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "reader", models.PermHostsRead)
 

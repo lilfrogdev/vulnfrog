@@ -39,6 +39,7 @@ func appendTestAudit(t *testing.T, s *SQLiteStore, ws, eventID string, eventTime
 }
 
 func TestGovernanceChainAppendOnlyTriggersAndWorkspaceDeletion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -91,6 +92,7 @@ func TestGovernanceChainAppendOnlyTriggersAndWorkspaceDeletion(t *testing.T) {
 }
 
 func TestGovernanceChainMetaTriggersAndPruneBoundary(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -175,6 +177,7 @@ func TestGovernanceChainMetaTriggersAndPruneBoundary(t *testing.T) {
 }
 
 func TestGovernanceChainConcurrentWritersAcrossHandles(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "gov-concurrent.db")
 	const handleCount = 4
@@ -262,6 +265,7 @@ func TestGovernanceChainConcurrentWritersAcrossHandles(t *testing.T) {
 }
 
 func TestGovernanceChainDuplicateConflictIdempotentAndDelivered(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -355,6 +359,7 @@ func TestGovernanceChainDuplicateConflictIdempotentAndDelivered(t *testing.T) {
 }
 
 func TestMarkDeliverySucceededClearsAuditPayloadOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -494,6 +499,7 @@ func TestMarkDeliverySucceededClearsAuditPayloadOnly(t *testing.T) {
 }
 
 func TestGovernanceChainMigrationUpgradeAndFreshDB(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	freshStore, err := Open(filepath.Join(t.TempDir(), "fresh.db"))
@@ -581,6 +587,7 @@ func TestGovernanceChainMigrationUpgradeAndFreshDB(t *testing.T) {
 }
 
 func TestGovernanceChainStrictBlobChecks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -602,6 +609,7 @@ func TestGovernanceChainStrictBlobChecks(t *testing.T) {
 }
 
 func TestGovernanceChainMetaReplaceAndWorkspaceMutationBlocked(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -627,6 +635,7 @@ func TestGovernanceChainMetaReplaceAndWorkspaceMutationBlocked(t *testing.T) {
 }
 
 func TestFencedDeliveryTransitionsAndLeaseGenerations(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -688,6 +697,7 @@ func TestFencedDeliveryTransitionsAndLeaseGenerations(t *testing.T) {
 }
 
 func TestGovernanceDeadLettersWorkspaceDeletionAndIDReservation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := "ws_deleted_chain_guard"
@@ -743,6 +753,7 @@ func TestGovernanceDeadLettersWorkspaceDeletionAndIDReservation(t *testing.T) {
 }
 
 func TestGovernancePruneBoundariesStrictSeqAndRetentionIncrease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
@@ -802,6 +813,7 @@ func TestGovernancePruneBoundariesStrictSeqAndRetentionIncrease(t *testing.T) {
 }
 
 func TestGovernancePruneActiveToggleAndWorkspaceIDs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := "ws_prune_toggle"
@@ -871,6 +883,7 @@ func TestGovernancePruneActiveToggleAndWorkspaceIDs(t *testing.T) {
 }
 
 func TestGovernancePruneAbandonedRecoveryAndLeaseExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := "ws_prune_recover"
@@ -925,6 +938,7 @@ func TestGovernancePruneAbandonedRecoveryAndLeaseExpiry(t *testing.T) {
 }
 
 func TestBootstrapDoesNotResurrectDeletedDefaultWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bootstrap-deleted-default.db")
 	s, err := Open(path)
@@ -960,6 +974,7 @@ func TestBootstrapDoesNotResurrectDeletedDefaultWorkspace(t *testing.T) {
 }
 
 func TestDeleteWorkspaceWithAuditAtomicity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := ts(2026, 9, 7, 10, 0, 0)
@@ -1021,6 +1036,7 @@ func TestDeleteWorkspaceWithAuditAtomicity(t *testing.T) {
 }
 
 func TestPruneDeliveryOutboxPreservesDeadLetterMarkersUntilPruneBoundary(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID

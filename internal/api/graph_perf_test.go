@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +19,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 func newGraphPerfEnv(t *testing.T, base *sqlite.SQLiteStore, wrapped store.Store, ls logstore.LogStore) *testEnv {
@@ -40,7 +40,7 @@ func newGraphPerfEnv(t *testing.T, base *sqlite.SQLiteStore, wrapped store.Store
 	if err != nil {
 		t.Fatalf("cookie jar: %v", err)
 	}
-	return &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: base}
+	return &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: base, auth: a}
 }
 
 func ingestTaggedGraphHost(t *testing.T, env *testEnv, name, envTag string) string {
@@ -129,16 +129,14 @@ func sortedStrings(in []string) []string {
 
 func openGraphPerfSQLite(t *testing.T) *sqlite.SQLiteStore {
 	t.Helper()
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "vulnfrog.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	return st
 }
 
 func TestAttackPathsTagFilterMultiHostFindings(t *testing.T) {
+	t.Parallel()
 	t.Run("passes host ids and tags", func(t *testing.T) {
+		t.Parallel()
 		st := openGraphPerfSQLite(t)
 		wrapped := &tagFilterStore{Store: st}
 		env := newGraphPerfEnv(t, st, wrapped, nil)
@@ -193,6 +191,7 @@ func TestAttackPathsTagFilterMultiHostFindings(t *testing.T) {
 	})
 
 	t.Run("mid-request retag excludes retagged host findings", func(t *testing.T) {
+		t.Parallel()
 		st := openGraphPerfSQLite(t)
 		wrapped := &tagFilterStore{Store: st}
 		env := newGraphPerfEnv(t, st, wrapped, nil)
@@ -276,6 +275,7 @@ func TestAttackPathsTagFilterMultiHostFindings(t *testing.T) {
 	})
 
 	t.Run("projection for restricted key", func(t *testing.T) {
+		t.Parallel()
 		st := openGraphPerfSQLite(t)
 		env := newGraphPerfEnv(t, st, st, nil)
 		env.setupAdmin()
@@ -491,7 +491,9 @@ func runtimePathHosts(paths []models.AttackPath) map[string]bool {
 }
 
 func TestAttackPathsMultiHostRuntimeDispatch(t *testing.T) {
+	t.Parallel()
 	t.Run("uses multi-host querier once", func(t *testing.T) {
+		t.Parallel()
 		st := openGraphPerfSQLite(t)
 		base := &graphMockLogStore{}
 		ls := &graphMultiHostLogStore{graphMockLogStore: base}
@@ -539,6 +541,7 @@ func TestAttackPathsMultiHostRuntimeDispatch(t *testing.T) {
 	})
 
 	t.Run("preserves multi-host coverage past 50000 non-ebpf rows", func(t *testing.T) {
+		t.Parallel()
 		st := openGraphPerfSQLite(t)
 		ls, err := logstore.NewParquetStore(t.TempDir())
 		if err != nil {
@@ -584,6 +587,7 @@ func TestAttackPathsMultiHostRuntimeDispatch(t *testing.T) {
 	})
 
 	t.Run("falls back to Query without multi-host support", func(t *testing.T) {
+		t.Parallel()
 		st := openGraphPerfSQLite(t)
 		ls := &graphMockLogStore{}
 		env := newGraphPerfEnv(t, st, st, ls)
@@ -617,6 +621,7 @@ func TestAttackPathsMultiHostRuntimeDispatch(t *testing.T) {
 	})
 
 	t.Run("truncated multi-host scan continues from NextCursor for starved hosts", func(t *testing.T) {
+		t.Parallel()
 		st := openGraphPerfSQLite(t)
 		base := &graphMockLogStore{}
 		ls := &graphMultiHostLogStore{graphMockLogStore: base}
@@ -663,6 +668,7 @@ func TestAttackPathsMultiHostRuntimeDispatch(t *testing.T) {
 	})
 
 	t.Run("truncated multi-host scan without cursor falls back to per-host Query only for empty hosts", func(t *testing.T) {
+		t.Parallel()
 		st := openGraphPerfSQLite(t)
 		base := &graphMockLogStore{}
 		ls := &graphMultiHostLogStore{graphMockLogStore: base}

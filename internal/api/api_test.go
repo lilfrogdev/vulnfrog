@@ -260,6 +260,7 @@ func (e *testEnv) setupAdminViaHTTP() {
 }
 
 func TestAuthSetupLoginAndAPIKeyScopes(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	var health struct {
@@ -443,6 +444,7 @@ func TestAuthSetupLoginAndAPIKeyScopes(t *testing.T) {
 }
 
 func TestIngestSnapshotAndReportingRoundTrip(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -726,6 +728,7 @@ func TestIngestSnapshotAndReportingRoundTrip(t *testing.T) {
 }
 
 func TestHeadlessRootDiscoveryAndJSONNotFound(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	var discovery struct {
@@ -803,6 +806,7 @@ func TestHeadlessRootDiscoveryAndJSONNotFound(t *testing.T) {
 }
 
 func TestMCPMountRouting(t *testing.T) {
+	t.Parallel()
 	mcpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"path":"` + r.URL.Path + `"}`))
@@ -831,6 +835,7 @@ func (s conflictEnrollmentStore) MarkEnrollmentTokenUsed(context.Context, string
 }
 
 func TestEnrollRollsBackHostWhenTokenAlreadyUsed(t *testing.T) {
+	t.Parallel()
 	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
@@ -895,6 +900,7 @@ func TestEnrollRollsBackHostWhenTokenAlreadyUsed(t *testing.T) {
 }
 
 func TestInstallScriptEndpoint(t *testing.T) {
+	t.Parallel()
 	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 
@@ -1017,6 +1023,7 @@ func TestInstallScriptEndpoint(t *testing.T) {
 }
 
 func TestEnrollmentTokenInstallCommand(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -1058,6 +1065,7 @@ func TestEnrollmentTokenInstallCommand(t *testing.T) {
 }
 
 func TestEnrollmentTokenInstallCommandHTTPS(t *testing.T) {
+	t.Parallel()
 	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
@@ -1097,6 +1105,7 @@ func TestEnrollmentTokenInstallCommandHTTPS(t *testing.T) {
 }
 
 func TestEnrollmentTokenInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		baseURL    string
@@ -1110,6 +1119,7 @@ func TestEnrollmentTokenInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 			a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 			user := seedAdminUser(t)
@@ -1148,6 +1158,7 @@ func TestEnrollmentTokenInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
 }
 
 func TestFastSnapshotCarryForward(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -1213,6 +1224,7 @@ func TestFastSnapshotCarryForward(t *testing.T) {
 }
 
 func TestFullSnapshotCarriesForwardOnFailedCollectors(t *testing.T) {
+	t.Parallel()
 	osv := staticOSV{
 		"openssl@3.0.0": []analyzer.Vulnerability{{
 			ID: "CVE-2024-1111", Summary: "openssl issue", Severity: models.SeverityCritical, Fixed: "3.0.2",
@@ -1314,6 +1326,7 @@ func TestFullSnapshotCarriesForwardOnFailedCollectors(t *testing.T) {
 }
 
 func TestInventoryEndpoints(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -1381,6 +1394,7 @@ func TestInventoryEndpoints(t *testing.T) {
 }
 
 func TestTriageEndpoint(t *testing.T) {
+	t.Parallel()
 	env := newTestEnvWithAnalyzerAndTriage(t, analyzer.New(nil), analyzer.NewTriageEngine(analyzer.TriageOptions{
 		StaticAdvisories: map[string]models.TriageAdvisory{
 			"CVE-2024-6387": {
@@ -1443,6 +1457,7 @@ func TestTriageEndpoint(t *testing.T) {
 }
 
 func TestTrendsEndpoint(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -1614,6 +1629,7 @@ func (s staticOSV) QueryBatch(context.Context, []models.PackageInfo) (map[string
 }
 
 func TestAuthEndpointsRejectCSRFSimpleRequests(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	credentials := []byte(`{"email":"admin@example.com","password":"supersecret"}`)
 
@@ -1662,6 +1678,7 @@ func TestAuthEndpointsRejectCSRFSimpleRequests(t *testing.T) {
 }
 
 func TestIngestSnapshotRejectsOversizedPackageLists(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -1678,6 +1695,7 @@ func TestIngestSnapshotRejectsOversizedPackageLists(t *testing.T) {
 }
 
 func TestAlertChannelRejectsSSRFURLsAtWrite(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -1701,6 +1719,7 @@ func TestAlertChannelRejectsSSRFURLsAtWrite(t *testing.T) {
 }
 
 func TestLogRetentionDaysExposure(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		configured int
@@ -1712,6 +1731,7 @@ func TestLogRetentionDaysExposure(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 			srv := api.NewServer(api.Options{
@@ -1752,11 +1772,7 @@ func TestLogRetentionDaysExposure(t *testing.T) {
 
 func newBootstrapTestEnv(t *testing.T, allowHTTPBootstrap bool) *testEnv {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
@@ -1780,6 +1796,7 @@ type authStatusJSON struct {
 }
 
 func TestHTTPBootstrapClosedByDefault(t *testing.T) {
+	t.Parallel()
 	env := newBootstrapTestEnv(t, false)
 
 	var status authStatusJSON
@@ -1808,6 +1825,7 @@ func TestHTTPBootstrapClosedByDefault(t *testing.T) {
 }
 
 func TestHTTPBootstrapEnabledAllowsSetup(t *testing.T) {
+	t.Parallel()
 	env := newBootstrapTestEnv(t, true)
 
 	var status authStatusJSON
@@ -1873,6 +1891,7 @@ func requestWithSessionCookie(t *testing.T, env *testEnv, method, path, cookie s
 }
 
 func TestLogoutRevokesServerSession(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -1888,6 +1907,7 @@ func TestLogoutRevokesServerSession(t *testing.T) {
 }
 
 func TestReloginRevokesReplacedSession(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -1926,6 +1946,7 @@ func TestReloginRevokesReplacedSession(t *testing.T) {
 }
 
 func TestInviteAcceptRejectsCrossOriginSession(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -1955,6 +1976,7 @@ func TestInviteAcceptRejectsCrossOriginSession(t *testing.T) {
 }
 
 func TestPasswordChangeRevokesActiveSession(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -1980,6 +2002,7 @@ func TestPasswordChangeRevokesActiveSession(t *testing.T) {
 }
 
 func TestLegacySidlessSessionCookieRejected(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -2037,6 +2060,7 @@ func wakeupRequestForTest(name string, includeMCPToken bool, url string) map[str
 }
 
 func TestWakeupIncludeMCPTokenAuthorization(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	srv, rec := newRequestRecorder(t)
@@ -2145,13 +2169,14 @@ func TestWakeupIncludeMCPTokenAuthorization(t *testing.T) {
 }
 
 func TestWakeupMCPTokenDelegationFailsClosed(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	srv, rec := newRequestRecorder(t)
 
 	delegatorPerms := append(models.ReadOnlyPermissions(), models.PermAlertsWrite)
 	role := env.createRole(t, models.DefaultWorkspaceID, "wakeup-delegator", delegatorPerms)
-	userClient, userID := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "delegator@example.com", role.Name, "supersecret")
+	userClient, userID := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "delegator@example.com", role.Name)
 
 	var userWakeup wakeupResponse
 	resp := env.wsRequest(userClient, http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("user-token", true, srv.URL), "", "", &userWakeup)
@@ -2213,6 +2238,7 @@ func TestWakeupMCPTokenDelegationFailsClosed(t *testing.T) {
 }
 
 func TestCrossOriginRejectsCookieBackedMutations(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	cookie := sessionCookieFromLogin(t, env)
@@ -2249,6 +2275,7 @@ func TestCrossOriginRejectsCookieBackedMutations(t *testing.T) {
 }
 
 func TestWakeupRESTIgnoresSpoofedProvenance(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	srv, _ := newRequestRecorder(t)
@@ -2281,6 +2308,7 @@ func TestWakeupRESTIgnoresSpoofedProvenance(t *testing.T) {
 }
 
 func TestDeclarativeWakeupEditRequiresTokenAuthorizationAndOverwritesProvenance(t *testing.T) {
+	t.Parallel()
 	env, _ := newPairingWakeupEnv(t)
 	env.setupAdmin()
 	srv, _ := newRequestRecorder(t)
@@ -2351,6 +2379,6 @@ func processOutboxUntil(t *testing.T, server *api.Server, timeout time.Duration,
 		if time.Now().After(deadline) {
 			t.Fatal("outbox delivery condition not met before timeout")
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 }

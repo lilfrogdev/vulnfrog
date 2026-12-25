@@ -145,6 +145,7 @@ func storageTestFacts(packages []models.PackageInfo, containerPackages []models.
 }
 
 func TestSnapshotStorageSizeReduction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const snapshotCount = 30
 	packages := storageTestPackages()
@@ -276,6 +277,7 @@ func realisticCollectorObservations(seed int) map[string]cases.CollectorObservat
 }
 
 func TestEvidenceMetaStorageSizeReduction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const metaCount = 50
 	collectorsJSON := make([]string, metaCount)
@@ -403,6 +405,7 @@ func compareFactsJSONRoundTrip(t *testing.T, want, got models.SnapshotFacts) {
 }
 
 func TestMigration23UpgradeAndDualFormatCoexistence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "upgrade-v22.db")
 	raw := openLegacyV22Database(t, path)
@@ -699,6 +702,7 @@ func TestMigration23UpgradeAndDualFormatCoexistence(t *testing.T) {
 }
 
 func TestSnapshotStorageFailClosedCodecSecurity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	raw := []byte(`{"host":{"hostname":"codec-host"},"packages":null}`)
 	blob, rawLen, sum, err := compressZlibV1(raw)
@@ -805,6 +809,7 @@ func TestSnapshotStorageFailClosedCodecSecurity(t *testing.T) {
 	})
 
 	t.Run("database fail closed", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		mustHost(t, s, ws, "h_failclosed", "failclosed-host")
@@ -869,6 +874,7 @@ func TestSnapshotStorageFailClosedCodecSecurity(t *testing.T) {
 	})
 
 	t.Run("corrupt dynamic facts blob", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		mustHost(t, s, ws, "h_corrupt_facts", "corrupt-facts")
@@ -899,6 +905,7 @@ func TestSnapshotStorageFailClosedCodecSecurity(t *testing.T) {
 }
 
 func TestEvidenceMetaPreservesCollectorObservationFields(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1037,6 +1044,7 @@ func TestEvidenceMetaPreservesCollectorObservationFields(t *testing.T) {
 }
 
 func TestEvidenceMetaCorruptBlobFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1088,6 +1096,7 @@ func TestEvidenceMetaCorruptBlobFailsClosed(t *testing.T) {
 }
 
 func TestInventoryBlockTenantAndHostIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const wsA = models.DefaultWorkspaceID
@@ -1205,6 +1214,7 @@ func TestInventoryBlockTenantAndHostIsolation(t *testing.T) {
 }
 
 func TestInventoryBlockMoveHostLifecycleAndEvidenceInvalidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const wsSrc = models.DefaultWorkspaceID
@@ -1325,6 +1335,7 @@ func TestInventoryBlockMoveHostLifecycleAndEvidenceInvalidation(t *testing.T) {
 }
 
 func TestInventoryBlockPruneGC(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1491,6 +1502,7 @@ func TestInventoryBlockPruneGC(t *testing.T) {
 }
 
 func TestInventoryBlockDeleteHostAndWorkspaceCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newFreshTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1625,6 +1637,7 @@ func storeDynamicFactsRawForTest(t *testing.T, s *SQLiteStore, ws, snapshotID st
 }
 
 func TestSnapshotInventoryDigestBindingFailClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1729,9 +1742,11 @@ func TestSnapshotInventoryDigestBindingFailClosed(t *testing.T) {
 }
 
 func TestSnapshotDynamicFactsAndBlockValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("writer rejects over-cardinality inventory", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		mustHost(t, s, ws, "h_over_card", "over-card-host")
@@ -1761,6 +1776,7 @@ func TestSnapshotDynamicFactsAndBlockValidation(t *testing.T) {
 	})
 
 	t.Run("reader rejects empty inventory blocks", func(t *testing.T) {
+		t.Parallel()
 		for _, kind := range []string{models.InventoryBlockKindPackages, models.InventoryBlockKindContainerPackage} {
 			for _, rawBlock := range []struct {
 				name string
@@ -1770,6 +1786,7 @@ func TestSnapshotDynamicFactsAndBlockValidation(t *testing.T) {
 				{"null", []byte("null")},
 			} {
 				t.Run(kind+"/"+rawBlock.name, func(t *testing.T) {
+					t.Parallel()
 					s := newTestStore(t)
 					const ws = models.DefaultWorkspaceID
 					const hostID = "h_empty_block"
@@ -1812,6 +1829,7 @@ func TestSnapshotDynamicFactsAndBlockValidation(t *testing.T) {
 	})
 
 	t.Run("null dynamic facts rejected", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_null_facts"
@@ -1872,6 +1890,7 @@ func TestSnapshotDynamicFactsAndBlockValidation(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			s := newTestStore(t)
 			const ws = models.DefaultWorkspaceID
 			const hostID = "h_inline_inventory"
@@ -1907,6 +1926,7 @@ func TestSnapshotDynamicFactsAndBlockValidation(t *testing.T) {
 	}
 
 	t.Run("strict dynamic facts json", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_strict_facts"
@@ -1935,6 +1955,7 @@ func TestSnapshotDynamicFactsAndBlockValidation(t *testing.T) {
 }
 
 func TestInventoryBlockSelfRepairOnReingest(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2004,6 +2025,7 @@ func TestInventoryBlockSelfRepairOnReingest(t *testing.T) {
 }
 
 func TestLegacyEvidenceCollectorsByteLengthFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2044,6 +2066,7 @@ func TestLegacyEvidenceCollectorsByteLengthFailsClosed(t *testing.T) {
 }
 
 func TestInventoryBlockGCQueryPlanUsesPartialIndexes(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	for _, tc := range []struct {
 		kind  string
@@ -2063,6 +2086,7 @@ func TestInventoryBlockGCQueryPlanUsesPartialIndexes(t *testing.T) {
 }
 
 func TestSnapshotInventoryBlockDigestCheckRejectsEmbeddedNUL(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2086,6 +2110,7 @@ func TestSnapshotInventoryBlockDigestCheckRejectsEmbeddedNUL(t *testing.T) {
 }
 
 func TestListHostSnapshotsSliceIndependence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2124,6 +2149,7 @@ func TestListHostSnapshotsSliceIndependence(t *testing.T) {
 }
 
 func TestConcurrentWALPruningAndSnapshotReads(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newFreshTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2211,6 +2237,7 @@ func TestConcurrentWALPruningAndSnapshotReads(t *testing.T) {
 }
 
 func TestSnapshotInventoryCardinalityBoundaryRoundTrip(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2257,8 +2284,10 @@ func TestSnapshotInventoryCardinalityBoundaryRoundTrip(t *testing.T) {
 }
 
 func TestSnapshotDowngradeGuardAndLegacyRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("guard blocks legacy insert and downgrade restores legacy format", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_downgrade_guard"
@@ -2377,6 +2406,7 @@ func TestSnapshotDowngradeGuardAndLegacyRollback(t *testing.T) {
 	})
 
 	t.Run("corrupt v23 row fails closed without partial downgrade", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_downgrade_corrupt"
@@ -2411,6 +2441,7 @@ func TestSnapshotDowngradeGuardAndLegacyRollback(t *testing.T) {
 }
 
 func TestZeroedEncodingDiscriminatorFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2512,6 +2543,7 @@ func TestZeroedEncodingDiscriminatorFailsClosed(t *testing.T) {
 }
 
 func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	pkgs := []models.PackageInfo{
 		{Name: "recover-pkg", Version: "1.0.0", Arch: "amd64", Ecosystem: "Ubuntu", Manager: "dpkg"},
@@ -2538,6 +2570,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 	}
 
 	t.Run("normal decode and not found", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_normal"
@@ -2552,6 +2585,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 	})
 
 	t.Run("missing packages block recovers from matching inline", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_missing_pkg_block"
@@ -2579,6 +2613,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 	})
 
 	t.Run("corrupt container block recovers from matching inline", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_corrupt_cpkg_block"
@@ -2606,6 +2641,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 	})
 
 	t.Run("mismatched inline inventory fails closed without allow missing", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_mismatch_pkg"
@@ -2622,6 +2658,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 	})
 
 	t.Run("mismatched inline container inventory fails closed without allow missing", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_mismatch_cpkg"
@@ -2640,6 +2677,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 	})
 
 	t.Run("allow missing marks previous collector partial while preserving intact data", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_allow_missing"
@@ -2670,6 +2708,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 	})
 
 	t.Run("corrupt dynamic facts blob fails closed", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_corrupt_facts"
@@ -2688,6 +2727,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 	})
 
 	t.Run("legacy encoding corruption is not recovered", func(t *testing.T) {
+		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_recover_legacy"
@@ -2707,6 +2747,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 }
 
 func TestSnapshotPruneByteBudgetIncludesInventoryBlocks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newFreshTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2857,6 +2898,7 @@ func TestSnapshotPruneByteBudgetIncludesInventoryBlocks(t *testing.T) {
 }
 
 func TestSnapshotBoundedInventoryBlockDecode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("helper rejects malformed arrays", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -2900,6 +2942,7 @@ func TestSnapshotBoundedInventoryBlockDecode(t *testing.T) {
 		{"trailing json", trailingArray, "trailing"},
 	} {
 		t.Run("crafted zlib block "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			s := newTestStore(t)
 			const ws = models.DefaultWorkspaceID
 			hostID := "h_bounded_" + strings.ReplaceAll(tc.name, " ", "_")
@@ -2928,6 +2971,7 @@ func TestSnapshotBoundedInventoryBlockDecode(t *testing.T) {
 }
 
 func TestSnapshotDynamicFactsRejectExplicitEmptyInlineArrays(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -2964,6 +3008,7 @@ func TestSnapshotDynamicFactsRejectExplicitEmptyInlineArrays(t *testing.T) {
 }
 
 func TestDowngradePreflightRejectsInconsistentLegacyRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	seed := func(t *testing.T) (*SQLiteStore, string, string) {
 		t.Helper()
@@ -3040,6 +3085,7 @@ func TestDowngradePreflightRejectsInconsistentLegacyRows(t *testing.T) {
 }
 
 func TestForwardSchemaVersionGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "forward-schema.db")
 	s, err := Open(path)
@@ -3066,6 +3112,7 @@ func TestForwardSchemaVersionGuard(t *testing.T) {
 }
 
 func TestEvidenceMetaDowngradeInsertGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3097,6 +3144,7 @@ func TestEvidenceMetaDowngradeInsertGuard(t *testing.T) {
 }
 
 func TestDowngradeSnapshotsToLegacyJSONBatched(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3173,6 +3221,7 @@ func TestDowngradeSnapshotsToLegacyJSONBatched(t *testing.T) {
 }
 
 func TestDowngradePreflightRejectsEmptyAndNullSnapshotIDs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name string
@@ -3182,6 +3231,7 @@ func TestDowngradePreflightRejectsEmptyAndNullSnapshotIDs(t *testing.T) {
 		{name: "null_id", id: nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			s := newTestStore(t)
 			const ws = models.DefaultWorkspaceID
 			const hostID = "h_invalid_dg_id"
@@ -3219,6 +3269,7 @@ func TestDowngradePreflightRejectsEmptyAndNullSnapshotIDs(t *testing.T) {
 }
 
 func TestInventoryBlockCorruptError(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -3269,7 +3320,6 @@ type pruneBatchRecord struct {
 }
 
 type pruneCandidateRecord struct {
-	id             string
 	createdAt      string
 	size           int64
 	pkgDigest      string
@@ -3279,6 +3329,7 @@ type pruneCandidateRecord struct {
 }
 
 func TestPruneBatchBoundariesAndSharedBlockCharge(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	makePkgs := func(prefix string, count int) []models.PackageInfo {
 		pkgs := make([]models.PackageInfo, 0, count)

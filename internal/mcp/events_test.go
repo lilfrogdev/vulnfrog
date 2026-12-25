@@ -424,6 +424,7 @@ func evFleetOperatorPermissions() []string {
 }
 
 func TestLegacyProtocolPreservedAndDiscoverInterleaved(t *testing.T) {
+	t.Parallel()
 	s, _, a, _ := newEventsTestServer(t)
 	token := createKey(t, a, "triage", auth.ScopeRead)
 
@@ -561,6 +562,7 @@ func TestLegacyProtocolPreservedAndDiscoverInterleaved(t *testing.T) {
 }
 
 func TestOriginValidation(t *testing.T) {
+	t.Parallel()
 	s, _, a, _ := newEventsTestServer(t)
 	token := createKey(t, a, "triage", auth.ScopeRead)
 
@@ -659,6 +661,7 @@ func TestOriginValidation(t *testing.T) {
 }
 
 func TestProtocolAndHeaderValidation(t *testing.T) {
+	t.Parallel()
 	s, st, a, _ := newEventsTestServer(t)
 	token := createKey(t, a, "triage", auth.ScopeRead)
 
@@ -899,6 +902,7 @@ func TestProtocolAndHeaderValidation(t *testing.T) {
 }
 
 func TestModernProtocolMetaRequirement(t *testing.T) {
+	t.Parallel()
 	s, _, a, _ := newEventsTestServer(t)
 	token := createKey(t, a, "triage", auth.ScopeRead)
 	modernHeaders := map[string]string{
@@ -981,6 +985,7 @@ func TestModernProtocolMetaRequirement(t *testing.T) {
 }
 
 func TestModernRemovedMethodsAndUnknownNamedMethods(t *testing.T) {
+	t.Parallel()
 	s, _, a, _ := newEventsTestServer(t)
 	token := createKey(t, a, "triage", auth.ScopeRead)
 
@@ -1012,6 +1017,7 @@ func TestModernRemovedMethodsAndUnknownNamedMethods(t *testing.T) {
 }
 
 func TestModernEnvelopeValidationAndNotificationID(t *testing.T) {
+	t.Parallel()
 	s, _, a, _ := newEventsTestServer(t)
 	token := createKey(t, a, "triage", auth.ScopeRead)
 	headers := map[string]string{
@@ -1075,6 +1081,7 @@ func TestModernEnvelopeValidationAndNotificationID(t *testing.T) {
 }
 
 func TestEventsListRBACAndPollAuthorization(t *testing.T) {
+	t.Parallel()
 	s, _, a, fake := newEventsTestServer(t)
 	now := time.Now().UTC()
 	for i, kind := range []string{
@@ -1198,6 +1205,7 @@ func TestEventsListRBACAndPollAuthorization(t *testing.T) {
 }
 
 func TestEventsPollValidationAndArguments(t *testing.T) {
+	t.Parallel()
 	s, _, a, fake := newEventsTestServer(t)
 	token := createKey(t, a, "triage", auth.ScopeRead)
 
@@ -1297,6 +1305,7 @@ func TestEventsPollValidationAndArguments(t *testing.T) {
 }
 
 func TestMinimalEventPayload(t *testing.T) {
+	t.Parallel()
 	s, _, a, fake := newEventsTestServer(t)
 	now := time.Now().UTC()
 	token := createKey(t, a, "triage", auth.ScopeRead)
@@ -1373,6 +1382,7 @@ func TestMinimalEventPayload(t *testing.T) {
 }
 
 func TestEventPayloadCatalogAndIdentifierValidation(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	valid := store.SignalRecord{
 		WorkspaceID:  models.DefaultWorkspaceID,
@@ -1461,6 +1471,7 @@ func TestEventPayloadCatalogAndIdentifierValidation(t *testing.T) {
 }
 
 func TestRound3ProtocolEnvelopeAndNamedMethodFixes(t *testing.T) {
+	t.Parallel()
 	s, _, a, _ := newEventsTestServer(t)
 	token := createKey(t, a, "triage", auth.ScopeRead)
 
@@ -1552,6 +1563,7 @@ func evNonCanonicalCursor(t *testing.T, cursor string) string {
 }
 
 func TestEventCursorSecurity(t *testing.T) {
+	t.Parallel()
 	s, st, a, fake := newEventsTestServer(t)
 	now := time.Now().UTC()
 	fake.records = []store.SignalRecord{
@@ -1707,6 +1719,7 @@ func differentBase64Char(c byte) byte {
 }
 
 func TestEventPaginationLimitsAndTruncation(t *testing.T) {
+	t.Parallel()
 	s, _, a, fake := newEventsTestServer(t)
 	now := time.Now().UTC()
 	token := createKey(t, a, "triage", auth.ScopeRead)
@@ -1881,6 +1894,7 @@ func TestEventPaginationLimitsAndTruncation(t *testing.T) {
 }
 
 func TestEventsRealSQLiteOAuthPaginationAndSanitizedPayload(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	userID := evCreateOAuthUser(t, st, a, models.DefaultWorkspaceID, "events-real@example.com")
@@ -2060,6 +2074,7 @@ func TestEventsRealSQLiteOAuthPaginationAndSanitizedPayload(t *testing.T) {
 }
 
 func TestPolicyUpdatePreservesRuntimeFindings(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -2128,6 +2143,7 @@ func TestPolicyUpdatePreservesRuntimeFindings(t *testing.T) {
 }
 
 func TestRPCIDLengthLimit(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "rpc-id-length", auth.ScopeRead)
 	headers := evModernHeaders("tools/list", "")

@@ -913,10 +913,6 @@ func renderPreserveSessionSecretScript(existingPath, stagedPath string) string {
 	}, "\n")
 }
 
-func preserveDeploySessionSecretScript(stagedPath, remotePath string) string {
-	return renderPreserveSessionSecretScript(remotePath, stagedPath)
-}
-
 type deployAgentYAML struct {
 	ServerURL         string `yaml:"server_url"`
 	TLSMinVersion     string `yaml:"tls_min_version,omitempty"`

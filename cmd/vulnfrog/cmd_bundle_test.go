@@ -28,6 +28,7 @@ func writeBundleTestFile(t *testing.T, path string, data []byte) {
 }
 
 func TestBundleKeygenSignVerifyRoundtrip(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	privPath := filepath.Join(dir, "bundle-key.pem")
 	pubPath := filepath.Join(dir, "bundle-key.pub.pem")
@@ -91,6 +92,7 @@ func TestBundleKeygenSignVerifyRoundtrip(t *testing.T) {
 }
 
 func TestBundleCustomOutputSignAndVerify(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	privPath := filepath.Join(dir, "priv.pem")
 	pubPath := filepath.Join(dir, "pub.pem")
@@ -155,6 +157,7 @@ func TestBundleVerifyUsesEnvPubKeyFallback(t *testing.T) {
 }
 
 func TestBundleVerifyRejectsTamperingAndWrongKey(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	privPath := filepath.Join(dir, "priv.pem")
 	pubPath := filepath.Join(dir, "pub.pem")
@@ -209,6 +212,7 @@ func TestBundleVerifyRejectsTamperingAndWrongKey(t *testing.T) {
 }
 
 func TestBundleRejectsGlobalKeyFlag(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	privPath := filepath.Join(dir, "priv.pem")
 	pubPath := filepath.Join(dir, "pub.pem")
@@ -233,6 +237,7 @@ func TestBundleRejectsGlobalKeyFlag(t *testing.T) {
 }
 
 func TestBundleKeygenRefusesOverwriteAndSamePaths(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	privPath := filepath.Join(dir, "priv.pem")
 	pubPath := filepath.Join(dir, "pub.pem")
@@ -282,6 +287,7 @@ func TestBundleKeygenRefusesOverwriteAndSamePaths(t *testing.T) {
 }
 
 func TestBundleSignRefusesToOverwriteInputs(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	privPath := filepath.Join(dir, "priv.pem")
 	pubPath := filepath.Join(dir, "pub.pem")
@@ -331,6 +337,7 @@ func TestBundleSignRefusesToOverwriteInputs(t *testing.T) {
 }
 
 func TestBundleKeygenRejectsSymlinkedParentAlias(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	realDir := filepath.Join(dir, "real")
 	if err := os.Mkdir(realDir, 0o755); err != nil {
@@ -351,6 +358,7 @@ func TestBundleKeygenRejectsSymlinkedParentAlias(t *testing.T) {
 }
 
 func TestBundleKeygenForcePreservesPrivateKeyOnPublicFailure(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	privPath := filepath.Join(dir, "priv.pem")
 	pubPath := filepath.Join(dir, "pub.pem")
@@ -400,6 +408,7 @@ func TestBundleVerifyExplicitEmptyPubKeyFlagRejected(t *testing.T) {
 }
 
 func TestBundleSignRejectsSymlinkDotDotAlias(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	realDir := filepath.Join(dir, "real")
 	deepDir := filepath.Join(realDir, "deep")
@@ -442,6 +451,7 @@ func TestBundleSignRejectsSymlinkDotDotAlias(t *testing.T) {
 }
 
 func TestBundleKeygenForceRejectsCaseCollidingAbsentPaths(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	probe := filepath.Join(dir, "probe-case")
 	if err := os.WriteFile(probe, []byte("x"), 0o600); err != nil {
@@ -663,6 +673,7 @@ func signBundleAt(t *testing.T, bundlePath, privPath string, signedAt time.Time)
 }
 
 func TestBundleUsageAndErrors(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{{"bundle"}, {"bundle", "help"}, {"bundle", "-h"}, {"bundle", "--help"}} {
 		code, out, errOut := runBundleCLI(args...)
 		if code != 0 {

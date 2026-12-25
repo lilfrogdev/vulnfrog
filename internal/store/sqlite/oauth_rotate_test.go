@@ -30,6 +30,7 @@ func seedOAuthRotationFixture(t *testing.T, s *SQLiteStore) (ws string, now time
 }
 
 func TestRotateOAuthRefreshTokenAtomicAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws, now := seedOAuthRotationFixture(t, s)

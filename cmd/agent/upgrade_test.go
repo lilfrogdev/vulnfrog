@@ -111,6 +111,7 @@ func TestUpgradeDryRunStagesOutsideReadOnlyTargetDir(t *testing.T) {
 }
 
 func TestUpgradeReplacesTargetAtomically(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	srv := newUpgradeTestServer(t, asset, binary, upgradeTestSums(asset, binary))
@@ -145,6 +146,7 @@ func TestUpgradeReplacesTargetAtomically(t *testing.T) {
 }
 
 func TestUpgradeChecksumMismatchLeavesTargetUntouched(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	wrong := []byte{0xde, 0xad, 0xbe, 0xef}
@@ -176,6 +178,7 @@ func TestUpgradeChecksumMismatchLeavesTargetUntouched(t *testing.T) {
 }
 
 func TestUpgradeRejectsInvalidBinaryMagic(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	html := []byte("<html><body>404 page not found, not an executable at all</body></html>")
 	srv := newUpgradeTestServer(t, asset, html, upgradeTestSums(asset, html))
@@ -203,6 +206,7 @@ func TestUpgradeRejectsInvalidBinaryMagic(t *testing.T) {
 }
 
 func TestUpgradeDryRunLeavesTargetUntouched(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	srv := newUpgradeTestServer(t, asset, binary, upgradeTestSums(asset, binary))
@@ -233,6 +237,7 @@ func TestUpgradeDryRunLeavesTargetUntouched(t *testing.T) {
 }
 
 func TestUpgradeExplicitSHA256WithoutSumsEndpoint(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	srv := newUpgradeTestServer(t, asset, binary, nil)
@@ -264,6 +269,7 @@ func TestUpgradeExplicitSHA256WithoutSumsEndpoint(t *testing.T) {
 }
 
 func TestUpgradePlaintextHTTPPolicy(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{
 		"http://127.0.0.1:8080/vulnfrog-agent-linux-amd64",
 		"http://localhost:8080/vulnfrog-agent-linux-amd64",
@@ -284,6 +290,7 @@ func TestUpgradePlaintextHTTPPolicy(t *testing.T) {
 }
 
 func TestUpgradeRejectsPlaintextNonLoopbackDownload(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	target := filepath.Join(dir, "vulnfrog-agent")
 	if err := os.WriteFile(target, []byte("old binary"), 0o755); err != nil {
@@ -326,6 +333,7 @@ func nonLoopbackTestServer(t *testing.T, handler http.Handler) *httptest.Server 
 }
 
 func TestUpgradeAllowsPlaintextHTTPWithDigest(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	mux := http.NewServeMux()
@@ -364,6 +372,7 @@ func TestUpgradeAllowsPlaintextHTTPWithDigest(t *testing.T) {
 }
 
 func TestUpgradeClientBlocksHTTPSDowngrade(t *testing.T) {
+	t.Parallel()
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("plaintext"))
 	}))
@@ -385,6 +394,7 @@ func TestUpgradeClientBlocksHTTPSDowngrade(t *testing.T) {
 }
 
 func TestUpgradeQueryStringDirectURL(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	sums := upgradeTestSums(asset, binary)
@@ -446,6 +456,7 @@ func newUpgradeTLSServer(t *testing.T, asset string, binary, sums []byte, hits *
 }
 
 func TestUpgradeInsecureWithoutSHA256FailsClosed(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	var hits int32
@@ -480,6 +491,7 @@ func TestUpgradeInsecureWithoutSHA256FailsClosed(t *testing.T) {
 }
 
 func TestUpgradeInsecureWithExplicitSHA256Succeeds(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	var hits int32
@@ -516,6 +528,7 @@ func TestUpgradeInsecureWithExplicitSHA256Succeeds(t *testing.T) {
 }
 
 func TestUpgradeInsecureWrongSHA256LeavesTargetUntouched(t *testing.T) {
+	t.Parallel()
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	var hits int32
@@ -552,6 +565,7 @@ func TestUpgradeInsecureWrongSHA256LeavesTargetUntouched(t *testing.T) {
 }
 
 func TestFetchChecksumsRejectsNonLoopbackPlaintextHTTP(t *testing.T) {
+	t.Parallel()
 	if _, err := fetchChecksums(context.Background(), http.DefaultClient, "http://updates.example.com/SHA256SUMS"); err == nil {
 		t.Fatal("fetchChecksums accepted a non-loopback plaintext http URL")
 	} else if !strings.Contains(err.Error(), "plaintext http") {
@@ -812,6 +826,7 @@ func newUpgradeTLSVersionServer(t *testing.T, version uint16, handler http.Handl
 }
 
 func TestUpgradeHTTPClientTLSDefaultsAndMinVersion(t *testing.T) {
+	t.Parallel()
 	defaultClient := upgradeHTTPClient(false, false)
 	transport, ok := defaultClient.Transport.(*http.Transport)
 	if !ok || transport.TLSClientConfig == nil {
@@ -834,6 +849,7 @@ func TestUpgradeHTTPClientTLSDefaultsAndMinVersion(t *testing.T) {
 }
 
 func TestUpgradeHTTPClientTLS13RejectsTLS12OnlyServer(t *testing.T) {
+	t.Parallel()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	})

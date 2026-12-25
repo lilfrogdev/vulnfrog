@@ -154,6 +154,7 @@ func projectionScanRequest() map[string]any {
 }
 
 func TestLeafHandlersAuthAndCaseTokenRejection(t *testing.T) {
+	t.Parallel()
 	env := newProjectionTestEnv(t, nil)
 	scanReq := projectionScanRequest()
 
@@ -175,14 +176,14 @@ func TestLeafHandlersAuthAndCaseTokenRejection(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 
 	env.createRole(t, models.DefaultWorkspaceID, "leaf-no-perms", []string{models.PermHostsRead})
-	noPermClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "leaf-no-perms@example.com", "leaf-no-perms", "supersecret")
+	noPermClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "leaf-no-perms@example.com", "leaf-no-perms")
 	resp, _ = env.rawRequestWithClient(noPermClient, http.MethodPost, "/api/v1/scans/evaluate", scanReq, "")
 	requireStatus(t, resp, http.StatusForbidden)
 	resp, _ = env.rawRequestWithClient(noPermClient, http.MethodGet, "/api/v1/crypto/cbom", nil, "")
 	requireStatus(t, resp, http.StatusForbidden)
 
 	env.createRole(t, models.DefaultWorkspaceID, "leaf-export-only", []string{models.PermComplianceExport})
-	exportOnlyClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "leaf-export-only@example.com", "leaf-export-only", "supersecret")
+	exportOnlyClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "leaf-export-only@example.com", "leaf-export-only")
 	resp, _ = env.rawRequestWithClient(exportOnlyClient, http.MethodGet, "/api/v1/crypto/cbom", nil, "")
 	requireStatus(t, resp, http.StatusForbidden)
 
@@ -193,13 +194,14 @@ func TestLeafHandlersAuthAndCaseTokenRejection(t *testing.T) {
 }
 
 func TestRuntimeRedactedProjectionAndMetrics(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	env := newProjectionTestEnv(t, reg)
 
 	env.createRole(t, models.DefaultWorkspaceID, "projection-no-runtime", []string{models.PermHostsRead, models.PermFindingsRead})
-	noRuntimeClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "no-runtime@example.com", "projection-no-runtime", "supersecret")
+	noRuntimeClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "no-runtime@example.com", "projection-no-runtime")
 	env.createRole(t, models.DefaultWorkspaceID, "projection-runtime", []string{models.PermHostsRead, models.PermFindingsRead, models.PermRuntimeRead})
-	runtimeClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "runtime@example.com", "projection-runtime", "supersecret")
+	runtimeClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "runtime@example.com", "projection-runtime")
 
 	resp, noRuntimeTriage := env.rawRequestWithClient(noRuntimeClient, http.MethodPost, "/api/v1/triage", map[string]any{"package": "openssl"}, "")
 	requireStatus(t, resp, http.StatusOK)
@@ -378,10 +380,11 @@ func assertReachabilityUnknown(t *testing.T, label string, decisions []*models.R
 }
 
 func TestAttackPathsLimitPreservesProjectedTotals(t *testing.T) {
+	t.Parallel()
 	env := newProjectionTestEnv(t, nil)
 
 	env.createRole(t, models.DefaultWorkspaceID, "paths-no-runtime", []string{models.PermHostsRead, models.PermFindingsRead})
-	noRuntimeClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "paths-no-runtime@example.com", "paths-no-runtime", "supersecret")
+	noRuntimeClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "paths-no-runtime@example.com", "paths-no-runtime")
 
 	_, secondAgentToken := env.enrollNamedHost("second-host")
 	now := time.Now().UTC()
@@ -412,6 +415,7 @@ func TestAttackPathsLimitPreservesProjectedTotals(t *testing.T) {
 }
 
 func TestAnalysisQueueDepthMetricAcrossWorkspaces(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	env := newCasesTestEnvWithStoreWrapper(t, nil, func(o *api.Options) {
 		o.Metrics = reg
@@ -506,6 +510,7 @@ func assertHiddenComplianceScoreDelta(t *testing.T, label string, without, with 
 }
 
 func TestHiddenComplianceDoesNotAffectGraphScoresAndRiskGraphRequiresFindingsRead(t *testing.T) {
+	t.Parallel()
 	env := newCasesTestEnv(t)
 	hostID, agentToken := env.enrollNamedHost("compliance-score-host")
 	now := time.Now().UTC()
@@ -519,11 +524,11 @@ func TestHiddenComplianceDoesNotAffectGraphScoresAndRiskGraphRequiresFindingsRea
 	env.srv.WaitBackground()
 
 	env.createRole(t, models.DefaultWorkspaceID, "proj-no-compliance", []string{models.PermHostsRead, models.PermFindingsRead})
-	noComplianceClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "no-compliance@example.com", "proj-no-compliance", "supersecret")
+	noComplianceClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "no-compliance@example.com", "proj-no-compliance")
 	env.createRole(t, models.DefaultWorkspaceID, "proj-with-compliance", []string{models.PermHostsRead, models.PermFindingsRead, models.PermComplianceRead})
-	complianceClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "with-compliance@example.com", "proj-with-compliance", "supersecret")
+	complianceClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "with-compliance@example.com", "proj-with-compliance")
 	env.createRole(t, models.DefaultWorkspaceID, "proj-hosts-only", []string{models.PermHostsRead})
-	hostsOnlyClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "hosts-only@example.com", "proj-hosts-only", "supersecret")
+	hostsOnlyClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "hosts-only@example.com", "proj-hosts-only")
 
 	resp, _ = env.rawRequestWithClient(hostsOnlyClient, http.MethodGet, "/api/v1/hosts/"+hostID+"/risk-graph", nil, "")
 	requireStatus(t, resp, http.StatusForbidden)

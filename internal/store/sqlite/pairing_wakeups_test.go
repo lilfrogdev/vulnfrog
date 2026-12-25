@@ -15,6 +15,7 @@ import (
 )
 
 func TestMigrationV5Upgrade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
 
@@ -190,6 +191,7 @@ func TestMigrationV5Upgrade(t *testing.T) {
 }
 
 func TestMigrationV6UpgradePreservesDataAndDefaults(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "vulnfrog.db")
 
@@ -362,6 +364,7 @@ func TestMigrationV6UpgradePreservesDataAndDefaults(t *testing.T) {
 }
 
 func TestHostPairingLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	base := time.Now().UTC().Truncate(time.Second)
@@ -483,6 +486,7 @@ func TestHostPairingLifecycle(t *testing.T) {
 }
 
 func TestAgentWakeupCRUDAndIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -568,6 +572,7 @@ func TestAgentWakeupCRUDAndIsolation(t *testing.T) {
 }
 
 func TestWakeupEventsQueries(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -661,6 +666,7 @@ func TestWakeupEventsQueries(t *testing.T) {
 }
 
 func TestLegacyUnboundPairingRequiresMatchingWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -691,6 +697,7 @@ func TestLegacyUnboundPairingRequiresMatchingWorkspace(t *testing.T) {
 }
 
 func TestApproveHostPairingRejectsWorkspaceRebind(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC()
@@ -724,6 +731,7 @@ func TestApproveHostPairingRejectsWorkspaceRebind(t *testing.T) {
 }
 
 func TestHostPairingWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -837,6 +845,7 @@ func TestHostPairingWorkspaceIsolation(t *testing.T) {
 }
 
 func TestApproveHostPairingConcurrentRace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC()
@@ -879,6 +888,7 @@ func TestApproveHostPairingConcurrentRace(t *testing.T) {
 }
 
 func TestPruneExpiredHostPairings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	now := time.Now().UTC()
@@ -912,6 +922,7 @@ func TestPruneExpiredHostPairings(t *testing.T) {
 }
 
 func TestMigrationV18WakeupDelegatorProvenanceAndLegacyUpgrade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "v18.db")
 
@@ -1020,6 +1031,7 @@ func TestMigrationV18WakeupDelegatorProvenanceAndLegacyUpgrade(t *testing.T) {
 }
 
 func TestUpsertAgentWakeupIfAuthorizedProtectsTokenWakeup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1060,6 +1072,7 @@ func TestUpsertAgentWakeupIfAuthorizedProtectsTokenWakeup(t *testing.T) {
 }
 
 func TestMintWakeupOAuthTokenAtomic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -1177,6 +1190,7 @@ func TestMintWakeupOAuthTokenAtomic(t *testing.T) {
 	}
 }
 func TestWakeupCaseLiveSeverity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()

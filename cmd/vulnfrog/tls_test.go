@@ -29,6 +29,7 @@ import (
 )
 
 func TestApplyTLSDefaults(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name           string
 		mode           string
@@ -46,6 +47,7 @@ func TestApplyTLSDefaults(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cfg := config.HubConfig{ListenAddr: tc.listen, TLS: config.TLSConfig{Mode: tc.mode}}
 			applyTLSDefaults(&cfg, tc.listenExplicit)
 			if cfg.ListenAddr != tc.wantListen {
@@ -59,6 +61,7 @@ func TestApplyTLSDefaults(t *testing.T) {
 }
 
 func TestHTTPSRedirectHandler(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		host    string
@@ -75,6 +78,7 @@ func TestHTTPSRedirectHandler(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			req := httptest.NewRequest(http.MethodGet, "http://placeholder"+tc.uri, nil)
 			req.Host = tc.host
 			rec := httptest.NewRecorder()
@@ -123,6 +127,7 @@ func TestHTTPSRedirectHandler(t *testing.T) {
 }
 
 func TestNewACMEAutocertManager(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 	cfg := config.TLSConfig{
 		Mode:    "acme",
@@ -334,6 +339,7 @@ func TestDoctorSurfacesTLSMode(t *testing.T) {
 }
 
 func TestNewServerTLSConfigTLS13Enforcement(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -368,6 +374,7 @@ func TestNewServerTLSConfigTLS13Enforcement(t *testing.T) {
 }
 
 func TestNewACMEAutocertManagerOutboundMinVersion(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		directoryURL string
@@ -381,6 +388,7 @@ func TestNewACMEAutocertManagerOutboundMinVersion(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			manager, _, err := newACMEAutocertManager(config.TLSConfig{
 				Mode:               "acme",
 				Domains:            []string{"example.com"},

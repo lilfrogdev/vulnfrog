@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +18,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type lifecycleLogStore struct {
@@ -90,11 +90,7 @@ func (l *lifecycleLogStore) recentQueries() []models.LogQuery {
 
 func newFindingLifecycleEnv(t *testing.T, ls logstore.LogStore) (*testEnv, *api.Server) {
 	t.Helper()
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "vulnfrog.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
@@ -118,6 +114,7 @@ func newFindingLifecycleEnv(t *testing.T, ls logstore.LogStore) (*testEnv, *api.
 		server: ts,
 		client: &http.Client{Jar: jar},
 		store:  st,
+		auth:   a,
 	}
 	env.setupAdmin()
 	return env, server
@@ -208,12 +205,14 @@ func setHostPostureForFindings(t *testing.T, st *sqlite.SQLiteStore, hostID stri
 }
 
 func TestAutoResolveStaleSSHBruteforceOnSyncAndAsyncSnapshots(t *testing.T) {
+	t.Parallel()
 	for _, async := range []bool{false, true} {
 		name := "sync"
 		if async {
 			name = "async"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			ls := &lifecycleLogStore{}
 			env, server := newFindingLifecycleEnv(t, ls)
 			hostID, agentToken := env.enrollHost()
@@ -263,6 +262,7 @@ func TestAutoResolveStaleSSHBruteforceOnSyncAndAsyncSnapshots(t *testing.T) {
 }
 
 func TestAutoResolveStaleSSHBruteforceFailsClosedWithoutLogStore(t *testing.T) {
+	t.Parallel()
 	env, _ := newFindingLifecycleEnv(t, nil)
 	hostID, agentToken := env.enrollHost()
 	now := time.Now().UTC()
@@ -279,6 +279,7 @@ func TestAutoResolveStaleSSHBruteforceFailsClosedWithoutLogStore(t *testing.T) {
 }
 
 func TestAutoResolveStaleSSHBruteforceBlockedAndRestrictedVariants(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		facts func() models.SnapshotFacts
@@ -288,6 +289,7 @@ func TestAutoResolveStaleSSHBruteforceBlockedAndRestrictedVariants(t *testing.T)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ls := &lifecycleLogStore{}
 			env, _ := newFindingLifecycleEnv(t, ls)
 			hostID, agentToken := env.enrollHost()
@@ -307,6 +309,7 @@ func TestAutoResolveStaleSSHBruteforceBlockedAndRestrictedVariants(t *testing.T)
 }
 
 func TestAutoResolveStaleSSHBruteforceSafetyGates(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	cases := []struct {
 		name        string
@@ -404,6 +407,7 @@ func TestAutoResolveStaleSSHBruteforceSafetyGates(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ls := &lifecycleLogStore{partial: tc.partial, truncated: tc.truncated}
 			env, _ := newFindingLifecycleEnv(t, ls)
 			hostID, agentToken := env.enrollHost()
@@ -442,6 +446,7 @@ func TestAutoResolveStaleSSHBruteforceSafetyGates(t *testing.T) {
 }
 
 func TestReconcileCompliancePolicyPreservesLogsAndRuntimeFindings(t *testing.T) {
+	t.Parallel()
 	ls := &lifecycleLogStore{}
 	env, _ := newFindingLifecycleEnv(t, ls)
 	hostID, agentToken := env.enrollHost()
@@ -519,6 +524,7 @@ func TestReconcileCompliancePolicyPreservesLogsAndRuntimeFindings(t *testing.T) 
 }
 
 func TestResolveFindingEndpoint(t *testing.T) {
+	t.Parallel()
 	ls := &lifecycleLogStore{}
 	env, _ := newFindingLifecycleEnv(t, ls)
 	hostID, _ := env.enrollHost()
@@ -551,7 +557,7 @@ func TestResolveFindingEndpoint(t *testing.T) {
 
 	t.Run("requires findings suppress permission", func(t *testing.T) {
 		env.createRole(t, models.DefaultWorkspaceID, "resolve-no-suppress", []string{models.PermFindingsRead, models.PermLogsRead, models.PermRuntimeRead})
-		client, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "no-suppress@example.com", "resolve-no-suppress", "supersecret")
+		client, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "no-suppress@example.com", "resolve-no-suppress")
 		resp, raw := env.rawRequestWithClient(client, http.MethodPost, "/api/v1/findings/fnd_logs_resolve/resolve", nil, "")
 		requireStatus(t, resp, http.StatusForbidden)
 		if !strings.Contains(string(raw), models.PermFindingsSuppress) {
@@ -561,7 +567,7 @@ func TestResolveFindingEndpoint(t *testing.T) {
 
 	t.Run("enforces category visibility and resolves runtime", func(t *testing.T) {
 		env.createRole(t, models.DefaultWorkspaceID, "resolve-runtime", []string{models.PermFindingsRead, models.PermFindingsSuppress, models.PermRuntimeRead})
-		client, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "runtime-resolver@example.com", "resolve-runtime", "supersecret")
+		client, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "runtime-resolver@example.com", "resolve-runtime")
 		resp, _ := env.rawRequestWithClient(client, http.MethodPost, "/api/v1/findings/fnd_logs_resolve/resolve", nil, "")
 		requireStatus(t, resp, http.StatusForbidden)
 
@@ -596,7 +602,7 @@ func TestResolveFindingEndpoint(t *testing.T) {
 
 	t.Run("enforces logs visibility and resolves logs", func(t *testing.T) {
 		env.createRole(t, models.DefaultWorkspaceID, "resolve-logs", []string{models.PermFindingsRead, models.PermFindingsSuppress, models.PermLogsRead})
-		client, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "logs-resolver@example.com", "resolve-logs", "supersecret")
+		client, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "logs-resolver@example.com", "resolve-logs")
 		resp, _ := env.rawRequestWithClient(client, http.MethodPost, "/api/v1/findings/fnd_runtime_resolve/resolve", nil, "")
 		requireStatus(t, resp, http.StatusForbidden)
 
@@ -636,7 +642,7 @@ func TestResolveFindingEndpoint(t *testing.T) {
 			t.Fatalf("seed hostread finding: %v", err)
 		}
 		env.createRole(t, models.DefaultWorkspaceID, "resolve-hosts-read", []string{models.PermFindingsRead, models.PermFindingsSuppress, models.PermLogsRead, models.PermHostsRead})
-		client, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "hosts-reader@example.com", "resolve-hosts-read", "supersecret")
+		client, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "hosts-reader@example.com", "resolve-hosts-read")
 
 		var out struct {
 			OK      bool           `json:"ok"`
@@ -707,6 +713,7 @@ func TestResolveFindingEndpoint(t *testing.T) {
 }
 
 func TestAutoResolveDeferredAfterWorkspaceMove(t *testing.T) {
+	t.Parallel()
 	ls := &lifecycleLogStore{}
 	env, _ := newFindingLifecycleEnv(t, ls)
 	ctx := context.Background()
@@ -820,6 +827,7 @@ func TestAutoResolveDeferredAfterWorkspaceMove(t *testing.T) {
 }
 
 func TestAutoResolveSkipsDelayedOlderSnapshotAfterNewerExposedSnapshot(t *testing.T) {
+	t.Parallel()
 	ls := &lifecycleLogStore{}
 	env, _ := newFindingLifecycleEnv(t, ls)
 	ctx := context.Background()

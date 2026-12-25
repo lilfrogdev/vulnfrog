@@ -1890,11 +1890,6 @@ func newAPIError(status int, data []byte) *APIError {
 	}
 }
 
-func apiErrorCode(data []byte) string {
-	payload, decoded := decodeAPIErrorPayload(data)
-	return apiErrorCodeFromPayload(payload, decoded)
-}
-
 func apiErrorCodeFromPayload(payload apiErrorPayload, decoded bool) string {
 	if decoded {
 		return strings.TrimSpace(payload.Error)

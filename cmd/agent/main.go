@@ -1052,12 +1052,6 @@ func (s *evidenceEpochStore) set(epoch string) bool {
 	return true
 }
 
-func (s *evidenceEpochStore) get() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.epoch
-}
-
 // snapshotState returns the current epoch and a channel closed when a newer epoch is stored.
 func (s *evidenceEpochStore) snapshotState() (string, <-chan struct{}) {
 	s.mu.Lock()
@@ -1303,10 +1297,6 @@ func initialTickDelay(interval, phase time.Duration) time.Duration {
 		}
 	}
 	return phase
-}
-
-func runTicks(ctx context.Context, interval time.Duration, fn func()) {
-	runTicksWithPhase(ctx, interval, 0, fn)
 }
 
 func runTicksWithPhase(ctx context.Context, interval, phase time.Duration, fn func()) {
@@ -1558,14 +1548,6 @@ func fastSnapshotFingerprint(facts models.SnapshotFacts, tags map[string]string)
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
-func submitSnapshotWithRetry(ctx context.Context, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts) (SnapshotResponse, error) {
-	return submitSnapshotWithRetryAbort(ctx, nil, cfg, client, facts)
-}
-
-func submitSnapshotWithRetryAbort(ctx context.Context, abort <-chan struct{}, cfg config.AgentConfig, client *Client, facts models.SnapshotFacts) (SnapshotResponse, error) {
-	return submitSnapshotWithRetryAbortOpts(ctx, abort, cfg, client, facts, false)
-}
-
 func sendSnapshotInlineOnce(ctx context.Context, abort <-chan struct{}, client *Client, req SnapshotRequest) (SnapshotResponse, snapshotInlineDigests, error) {
 	sendCtx := ctx
 	var cancel context.CancelFunc

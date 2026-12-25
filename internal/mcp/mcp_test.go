@@ -343,6 +343,7 @@ func asSlice(t *testing.T, value any) []any {
 }
 
 func TestRejectsUnauthenticatedAndAgentTokens(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 
 	if rec := rpc(t, s, "", "initialize", nil); rec.Code != http.StatusUnauthorized {
@@ -367,6 +368,7 @@ func TestRejectsUnauthenticatedAndAgentTokens(t *testing.T) {
 }
 
 func TestInitializeAndToolsList(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "read", auth.ScopeRead)
 
@@ -495,6 +497,7 @@ func TestInitializeAndToolsList(t *testing.T) {
 }
 
 func TestReadTools(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, _ := seedHost(t, st)
 	token := createKey(t, a, "read", auth.ScopeRead)
@@ -671,6 +674,7 @@ func asStrings(t *testing.T, value any) []string {
 }
 
 func TestSearchInventory(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, _ := seedHost(t, st)
 	token := createKey(t, a, "read", auth.ScopeRead)
@@ -834,6 +838,7 @@ func TestSearchInventory(t *testing.T) {
 }
 
 func TestAssessCVE(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, _ := seedHost(t, st)
 	public := seedPublicHost(t, st)
@@ -993,6 +998,7 @@ func TestAssessCVE(t *testing.T) {
 }
 
 func TestReadOnlyKeyCannotWrite(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, finding := seedHost(t, st)
 	token := createKey(t, a, "read-only", auth.ScopeRead)
@@ -1019,6 +1025,7 @@ func TestReadOnlyKeyCannotWrite(t *testing.T) {
 }
 
 func TestWriteTools(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	host, finding := seedHost(t, st)
@@ -1190,6 +1197,7 @@ func TestWriteTools(t *testing.T) {
 }
 
 func TestProtocolBehaviors(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "read", auth.ScopeRead)
 
@@ -1239,6 +1247,7 @@ func TestProtocolBehaviors(t *testing.T) {
 }
 
 func TestComplianceSummary(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, _ := seedHost(t, st)
 	ctx := context.Background()
@@ -1307,6 +1316,7 @@ func TestComplianceSummary(t *testing.T) {
 }
 
 func TestExportPOAM(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, finding := seedHost(t, st)
 	token := createKey(t, a, "read", auth.ScopeRead)
@@ -1398,6 +1408,7 @@ func TestExportPOAM(t *testing.T) {
 }
 
 func TestUpdatePolicyComplianceSettings(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
 
@@ -1438,6 +1449,7 @@ func TestUpdatePolicyComplianceSettings(t *testing.T) {
 }
 
 func TestListFindingsComplianceCategory(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, _ := seedHost(t, st)
 	ctx := context.Background()
@@ -1470,6 +1482,7 @@ func TestListFindingsComplianceCategory(t *testing.T) {
 }
 
 func TestQuerySecurityLogs(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -1636,6 +1649,7 @@ func seedFIMHost(t *testing.T, st store.Store, workspaceID, hostID, hostname str
 }
 
 func TestGetFIMStatus(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	host := seedFIMHost(t, st, models.DefaultWorkspaceID, "hst_fim", "fim-1")
@@ -1769,6 +1783,7 @@ func TestGetFIMStatus(t *testing.T) {
 }
 
 func TestListFindingsFIMAndLogsCategories(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, _ := seedHost(t, st)
 	ctx := context.Background()
@@ -1854,6 +1869,7 @@ func runtimeDetection(workspaceID, hostID, hostname, id string, kind, comm, exe,
 }
 
 func TestGetRuntimeSummary(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -1986,6 +2002,7 @@ func TestGetRuntimeSummary(t *testing.T) {
 }
 
 func TestQueryRuntimeEvents(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -2109,6 +2126,7 @@ func TestQueryRuntimeEvents(t *testing.T) {
 }
 
 func TestQueryRuntimeEventsRuleBeyondRecentLimit(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -2156,6 +2174,7 @@ func TestQueryRuntimeEventsRuleBeyondRecentLimit(t *testing.T) {
 }
 
 func TestListFindingsRuntimeCategory(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, _ := seedHost(t, st)
 	ctx := context.Background()
@@ -2229,6 +2248,7 @@ func createOAuthToken(t *testing.T, st store.Store, a *auth.LocalAdminAuth, user
 }
 
 func TestUnauthenticatedRequestsAdvertiseOAuthDiscovery(t *testing.T) {
+	t.Parallel()
 	s, _, _ := newTestServer(t)
 	want := `Bearer resource_metadata="https://vulnfrog.test/.well-known/oauth-protected-resource"`
 
@@ -2250,6 +2270,7 @@ func TestUnauthenticatedRequestsAdvertiseOAuthDiscovery(t *testing.T) {
 }
 
 func TestGranularAPIKeyPermissions(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, _ := seedHost(t, st)
 	token := createKey(t, a, "hosts-reader", models.PermHostsRead)
@@ -2279,6 +2300,7 @@ func TestGranularAPIKeyPermissions(t *testing.T) {
 }
 
 func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "workspace-admin", models.PermWorkspaceManage)
 
@@ -2336,6 +2358,7 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 }
 
 func TestOAuthTokenAccessAndWorkspaceTools(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	seedHost(t, st)
 	createWorkspaceUser(t, st, "usr_oauth", models.DefaultWorkspaceID, "oauth@example.com", models.SystemRoleViewer)
@@ -2400,6 +2423,7 @@ func TestOAuthTokenAccessAndWorkspaceTools(t *testing.T) {
 }
 
 func TestMultiWorkspaceOAuthTokenSwitching(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -2501,6 +2525,7 @@ func TestMultiWorkspaceOAuthTokenSwitching(t *testing.T) {
 }
 
 func TestPagerDutyAlertChannelMasking(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	token := createKey(t, a, "alert-writer", models.PermAlertsRead, models.PermAlertsWrite)
@@ -2575,6 +2600,7 @@ func TestPagerDutyAlertChannelMasking(t *testing.T) {
 }
 
 func TestUpsertAlertChannelRejectsMetadataURL(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "alert-writer", models.PermAlertsRead, models.PermAlertsWrite)
 
@@ -2608,6 +2634,7 @@ func seedPairing(t *testing.T, st store.Store, id, code string, expiresAt time.T
 }
 
 func TestPairingTools(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	now := time.Now().UTC()
 	seedPairing(t, st, "pair_live", "PAIR-LIVE", now.Add(time.Hour))
@@ -2676,6 +2703,7 @@ func TestPairingTools(t *testing.T) {
 }
 
 func TestPairingToolsWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -2772,6 +2800,7 @@ func newWakeupTarget(t *testing.T) (*httptest.Server, <-chan map[string]any) {
 }
 
 func TestWakeupTools(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
 	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
@@ -2987,6 +3016,7 @@ func seedActiveCaseForWakeup(t *testing.T, st store.Store, host models.Host) (mo
 }
 
 func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
 	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
@@ -3078,6 +3108,7 @@ func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
 }
 
 func TestWakeupToolsIncludeMCPTokenAuthorization(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
 	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
@@ -3202,6 +3233,7 @@ func TestWakeupToolsIncludeMCPTokenAuthorization(t *testing.T) {
 }
 
 func TestWakeupToolsAlertsWriteOnlyAndProvenance(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	s.wakeups = wakeups.NewDispatcher(st, a, nil)
 	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
@@ -3368,6 +3400,7 @@ func TestWakeupToolsAlertsWriteOnlyAndProvenance(t *testing.T) {
 }
 
 func TestMCPCookieCrossOriginRejected(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	user, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "crossorigin@example.com", "supersecret", models.SystemRoleOwner)
@@ -3416,6 +3449,7 @@ func TestMCPCookieCrossOriginRejected(t *testing.T) {
 }
 
 func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
+	t.Parallel()
 	scopes := append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)
 
 	t.Run("api key deleted", func(t *testing.T) {
@@ -3524,6 +3558,7 @@ func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
 }
 
 func TestMCPSessionRevocationAfterLogout(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	user, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "session@example.com", "supersecret", models.SystemRoleOwner)
@@ -3556,6 +3591,7 @@ func TestMCPSessionRevocationAfterLogout(t *testing.T) {
 }
 
 func TestGetCryptoPosture(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -3689,6 +3725,7 @@ func TestGetCryptoPosture(t *testing.T) {
 }
 
 func TestUpdatePolicyTriageAndCanary(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
 
@@ -3738,6 +3775,7 @@ func TestUpdatePolicyTriageAndCanary(t *testing.T) {
 }
 
 func TestWakeupRepeatMode(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	writer := createKey(t, a, "wakeup-writer", models.PermAlertsRead, models.PermAlertsWrite)
@@ -3794,6 +3832,7 @@ func TestWakeupRepeatMode(t *testing.T) {
 }
 
 func TestQueryAuditLog(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -3937,6 +3976,7 @@ func TestQueryAuditLog(t *testing.T) {
 }
 
 func TestVerifyAuditLog(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -4075,6 +4115,7 @@ func getPromptText(t *testing.T, s *Server, token, name string, args map[string]
 }
 
 func TestMCPPrompts(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "read", auth.ScopeRead)
 
@@ -4213,6 +4254,7 @@ func TestMCPPrompts(t *testing.T) {
 }
 
 func TestInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		baseURL string
 		wantErr bool
@@ -4249,6 +4291,7 @@ func TestInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
 }
 
 func TestGetAgentInstallCommand(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -4379,6 +4422,7 @@ func TestGetAgentInstallCommand(t *testing.T) {
 }
 
 func TestSetHostTags(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -4495,6 +4539,7 @@ func TestSetHostTags(t *testing.T) {
 }
 
 func TestTagFiltering(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	host, _ := seedHost(t, st)
@@ -4637,6 +4682,7 @@ func TestTagFiltering(t *testing.T) {
 }
 
 func TestGetFleetOverviewAwaitingFirstSnapshot(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	scanned, _ := seedHost(t, st)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -4732,6 +4778,7 @@ func seedGraphCVEFinding(t *testing.T, st store.Store, hostID, id string, severi
 }
 
 func TestGetAttackPaths(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	prod := seedGraphHost(t, st, "hst_path_prod", "prod-api", map[string]string{"env": "prod", "role": "api"}, true)
 	dev := seedGraphHost(t, st, "hst_path_dev", "dev-worker", map[string]string{"env": "dev", "role": "worker"}, true)
@@ -4823,6 +4870,7 @@ func TestGetAttackPaths(t *testing.T) {
 }
 
 func TestExplainHostRisk(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	risky := seedGraphHost(t, st, "hst_explain_risky", "risky-web", map[string]string{"env": "prod"}, true)
 	clean := seedGraphHost(t, st, "hst_explain_clean", "clean-web", nil, false)
@@ -4886,6 +4934,7 @@ func TestExplainHostRisk(t *testing.T) {
 }
 
 func TestExplainHostRiskRuntimeWindow(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -5055,6 +5104,7 @@ func seedProjectionHost(t *testing.T, st store.Store) models.Host {
 }
 
 func TestGetHostDetailOmitsUnpermittedData(t *testing.T) {
+	t.Parallel()
 	s, st, a, counting := newProjectionTestServer(t)
 	host, _ := seedHost(t, st)
 
@@ -5109,6 +5159,7 @@ func TestGetHostDetailOmitsUnpermittedData(t *testing.T) {
 }
 
 func TestGetHostDetailProjectsSnapshotAndGeneralFindings(t *testing.T) {
+	t.Parallel()
 	s, st, a, _ := newProjectionTestServer(t)
 	host := seedProjectionHost(t, st)
 
@@ -5140,6 +5191,7 @@ func TestGetHostDetailProjectsSnapshotAndGeneralFindings(t *testing.T) {
 }
 
 func TestGetHostDetailFullViewerReturnsAllCategories(t *testing.T) {
+	t.Parallel()
 	s, st, a, _ := newProjectionTestServer(t)
 	host := seedProjectionHost(t, st)
 
@@ -5178,6 +5230,7 @@ func TestGetHostDetailFullViewerReturnsAllCategories(t *testing.T) {
 }
 
 func TestUpsertRejectsShortHMACSecrets(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	writer := createKey(t, a, "alerts-writer", models.PermAlertsWrite)
 	strong := strings.Repeat("a", 16)
@@ -5212,6 +5265,7 @@ func TestUpsertRejectsShortHMACSecrets(t *testing.T) {
 }
 
 func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewParquetStore: %v", err)
@@ -5275,6 +5329,7 @@ func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
 }
 
 func TestUpdatePolicyRejectsUnsafeTriagePromptPlaceholders(t *testing.T) {
+	t.Parallel()
 	s, _, a := newTestServer(t)
 	token := createKey(t, a, "policy-writer", auth.ScopeRead, auth.ScopeWrite)
 

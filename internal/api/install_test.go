@@ -274,6 +274,7 @@ func assertInstallFailed(t *testing.T, out string, err error, binPath string, wa
 }
 
 func TestInstallScriptDefaultHardening(t *testing.T) {
+	t.Parallel()
 	script := renderInstallScript(t)
 	scriptPath := filepath.Join(t.TempDir(), "install.sh")
 	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
@@ -299,10 +300,12 @@ func TestInstallScriptDefaultHardening(t *testing.T) {
 }
 
 func TestInstallScriptRejectsPlaintextHTTPMirrors(t *testing.T) {
+	t.Parallel()
 	good := []byte("#!/bin/sh\necho agent\n")
 	sum := sha256Hex(good)
 
 	t.Run("download-url http without sha256", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -318,6 +321,7 @@ func TestInstallScriptRejectsPlaintextHTTPMirrors(t *testing.T) {
 	})
 
 	t.Run("download-url http with skip-checksum without sha256", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -329,6 +333,7 @@ func TestInstallScriptRejectsPlaintextHTTPMirrors(t *testing.T) {
 	})
 
 	t.Run("checksums-url http rejected with and without sha256", func(t *testing.T) {
+		t.Parallel()
 		for _, withSHA := range []bool{false, true} {
 			h := newInstallHarness(t)
 			h.precreateToken()
@@ -342,6 +347,7 @@ func TestInstallScriptRejectsPlaintextHTTPMirrors(t *testing.T) {
 	})
 
 	t.Run("non-http schemes rejected even with sha256", func(t *testing.T) {
+		t.Parallel()
 		for _, bad := range []string{"file:///etc/passwd", "ftp://mirror.test/vf", "gopher://mirror.test/vf"} {
 			h := newInstallHarness(t)
 			h.precreateToken()
@@ -351,6 +357,7 @@ func TestInstallScriptRejectsPlaintextHTTPMirrors(t *testing.T) {
 	})
 
 	t.Run("missing host rejected", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			url  string
 			want string
@@ -369,10 +376,12 @@ func TestInstallScriptRejectsPlaintextHTTPMirrors(t *testing.T) {
 }
 
 func TestInstallScriptRejectsHTTPSDowngradeRedirects(t *testing.T) {
+	t.Parallel()
 	good := []byte("#!/bin/sh\necho agent\n")
 	sum := sha256Hex(good)
 
 	t.Run("binary redirect to http", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -395,6 +404,7 @@ func TestInstallScriptRejectsHTTPSDowngradeRedirects(t *testing.T) {
 	})
 
 	t.Run("checksums redirect to http", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -422,10 +432,12 @@ func TestInstallScriptRejectsHTTPSDowngradeRedirects(t *testing.T) {
 }
 
 func TestInstallScriptPinnedHTTPDownloadAndHTTPSFlow(t *testing.T) {
+	t.Parallel()
 	good := []byte("#!/bin/sh\necho agent\n")
 	sum := sha256Hex(good)
 
 	t.Run("http download-url with matching sha256 succeeds", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -450,6 +462,7 @@ func TestInstallScriptPinnedHTTPDownloadAndHTTPSFlow(t *testing.T) {
 	})
 
 	t.Run("http download-url with wrong sha256 fails closed", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -462,6 +475,7 @@ func TestInstallScriptPinnedHTTPDownloadAndHTTPSFlow(t *testing.T) {
 	})
 
 	t.Run("https download with valid SHA256SUMS succeeds", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		tlsSrv := newTestTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -489,6 +503,7 @@ func TestInstallScriptPinnedHTTPDownloadAndHTTPSFlow(t *testing.T) {
 	})
 
 	t.Run("https download with tampered binary fails closed", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		tlsSrv := newTestTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -508,6 +523,7 @@ func TestInstallScriptPinnedHTTPDownloadAndHTTPSFlow(t *testing.T) {
 }
 
 func TestInstallScriptCurlPinnedHTTPRedirectHardening(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Fatalf("curl is required for pinned HTTP redirect tests: %v", err)
 	}
@@ -515,6 +531,7 @@ func TestInstallScriptCurlPinnedHTTPRedirectHardening(t *testing.T) {
 	sum := sha256Hex(good)
 
 	t.Run("rejects https upgrade then http downgrade", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		evilHits := 0
@@ -547,6 +564,7 @@ func TestInstallScriptCurlPinnedHTTPRedirectHardening(t *testing.T) {
 	})
 
 	t.Run("follows http upgrade to https", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		var tlsSrv *httptest.Server
@@ -581,7 +599,9 @@ func TestInstallScriptCurlPinnedHTTPRedirectHardening(t *testing.T) {
 }
 
 func TestInstallScriptWgetNormalizesRelativeDotSegments(t *testing.T) {
+	t.Parallel()
 	t.Run("agent installer wget", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		writeGNUWgetShim(t, h.shimDir)
@@ -617,6 +637,7 @@ func TestInstallScriptWgetNormalizesRelativeDotSegments(t *testing.T) {
 	})
 
 	t.Run("cli installer wget", func(t *testing.T) {
+		t.Parallel()
 		root, shimDir, toolDir := newCLIInstallDirs(t)
 		good := []byte("#!/bin/sh\necho wget-cli\n")
 		assetPath := filepath.Join(root, "asset")
@@ -688,6 +709,7 @@ func TestInstallScriptWgetNormalizesRelativeDotSegments(t *testing.T) {
 	})
 
 	t.Run("fragment dot segments are not normalized as path", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		writeGNUWgetShim(t, h.shimDir)
@@ -774,9 +796,11 @@ func writeGNUWgetShim(t *testing.T, dir string) {
 }
 
 func TestInstallScriptWgetHardening(t *testing.T) {
+	t.Parallel()
 	good := []byte("#!/bin/sh\necho agent\n")
 
 	t.Run("busybox wget without https-only fails closed", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		writeBusyboxWget(t, h.shimDir)
@@ -788,6 +812,7 @@ func TestInstallScriptWgetHardening(t *testing.T) {
 	})
 
 	t.Run("gnu wget rejects https-to-http redirect", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		writeGNUWgetShim(t, h.shimDir)
@@ -816,6 +841,7 @@ func TestInstallScriptWgetHardening(t *testing.T) {
 	})
 
 	t.Run("gnu wget follows https-to-https redirect", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		writeGNUWgetShim(t, h.shimDir)
@@ -846,6 +872,7 @@ func TestInstallScriptWgetHardening(t *testing.T) {
 	})
 
 	t.Run("gnu wget resolves relative redirect against host-only URL", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		writeGNUWgetShim(t, h.shimDir)
@@ -880,6 +907,7 @@ func TestInstallScriptWgetHardening(t *testing.T) {
 	})
 
 	t.Run("gnu wget resolves query-only redirect preserving path", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		writeGNUWgetShim(t, h.shimDir)
@@ -919,6 +947,7 @@ func TestInstallScriptWgetHardening(t *testing.T) {
 	})
 
 	t.Run("pinned http wget rejects redirect to unsupported scheme", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		writeGNUWgetShim(t, h.shimDir)
@@ -935,6 +964,7 @@ func TestInstallScriptWgetHardening(t *testing.T) {
 	})
 
 	t.Run("pinned http wget rejects upgrade then downgrade", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		h.precreateToken()
 		writeGNUWgetShim(t, h.shimDir)
@@ -969,6 +999,7 @@ func TestInstallScriptWgetHardening(t *testing.T) {
 }
 
 func TestInstallScriptWorkspacePairing(t *testing.T) {
+	t.Parallel()
 	runPair := func(t *testing.T, extraArgs []string, extraEnv []string) []string {
 		t.Helper()
 		h := newInstallHarness(t)
@@ -1017,6 +1048,7 @@ func TestInstallScriptWorkspacePairing(t *testing.T) {
 	}
 
 	t.Run("workspace flag", func(t *testing.T) {
+		t.Parallel()
 		args := runPair(t, []string{"--workspace", "ws_team_a"}, nil)
 		if args[0] != "pair" {
 			t.Fatalf("expected pair subcommand, got %v", args)
@@ -1027,6 +1059,7 @@ func TestInstallScriptWorkspacePairing(t *testing.T) {
 	})
 
 	t.Run("workspace from environment", func(t *testing.T) {
+		t.Parallel()
 		args := runPair(t, nil, []string{"VULNFROG_WORKSPACE=ws_env_b"})
 		if got := flagValue(args, "--workspace"); got != "ws_env_b" {
 			t.Fatalf("pair --workspace = %q, want ws_env_b; args=%v", got, args)
@@ -1034,6 +1067,7 @@ func TestInstallScriptWorkspacePairing(t *testing.T) {
 	})
 
 	t.Run("workspace equals form", func(t *testing.T) {
+		t.Parallel()
 		args := runPair(t, []string{"--workspace=ws_eq_c"}, nil)
 		if got := flagValue(args, "--workspace"); got != "ws_eq_c" {
 			t.Fatalf("pair --workspace = %q, want ws_eq_c; args=%v", got, args)
@@ -1041,6 +1075,7 @@ func TestInstallScriptWorkspacePairing(t *testing.T) {
 	})
 
 	t.Run("invalid workspace values fail closed", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name string
 			args []string
@@ -1055,6 +1090,7 @@ func TestInstallScriptWorkspacePairing(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				h := newInstallHarness(t)
 				h.precreateToken()
 				out, err := h.run(append([]string{"--download-url", "https://dl.example.com"}, tc.args...), "", "", tc.env...)
@@ -1064,6 +1100,7 @@ func TestInstallScriptWorkspacePairing(t *testing.T) {
 	})
 
 	t.Run("inherited workspace display name ignored outside pair mode", func(t *testing.T) {
+		t.Parallel()
 		h := newInstallHarness(t)
 		out, err := h.run([]string{"--uninstall"}, "", "", "VULNFROG_WORKSPACE=Production Team")
 		if err != nil {
@@ -1073,6 +1110,7 @@ func TestInstallScriptWorkspacePairing(t *testing.T) {
 }
 
 func TestInstallScriptCLIAndPowerShellHardening(t *testing.T) {
+	t.Parallel()
 	scriptBytes, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
 	if err != nil {
 		t.Fatalf("read scripts/install.sh: %v", err)
@@ -1114,6 +1152,7 @@ func TestInstallScriptCLIAndPowerShellHardening(t *testing.T) {
 	}
 
 	t.Run("busybox wget fail closed", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		shimDir := filepath.Join(root, "shim")
 		toolDir := filepath.Join(root, "tools")
@@ -1147,6 +1186,7 @@ func TestInstallScriptCLIAndPowerShellHardening(t *testing.T) {
 	})
 
 	t.Run("curl passes protocol restrictions", func(t *testing.T) {
+		t.Parallel()
 		root, shimDir, toolDir := newCLIInstallDirs(t)
 		good := []byte("#!/bin/sh\necho installed\n")
 		assetPath := filepath.Join(root, "asset")
@@ -1199,6 +1239,7 @@ func TestInstallScriptCLIAndPowerShellHardening(t *testing.T) {
 	})
 
 	t.Run("wget rejects https-to-http downgrade", func(t *testing.T) {
+		t.Parallel()
 		root, shimDir, toolDir := newCLIInstallDirs(t)
 		writeCLIUnameshim(t, shimDir)
 		wgetShim := "#!/bin/sh\n" +
@@ -1235,6 +1276,7 @@ func TestInstallScriptCLIAndPowerShellHardening(t *testing.T) {
 	})
 
 	t.Run("wget preserves authority on relative redirect", func(t *testing.T) {
+		t.Parallel()
 		root, shimDir, toolDir := newCLIInstallDirs(t)
 		good := []byte("#!/bin/sh\necho installed\n")
 		assetPath := filepath.Join(root, "asset")
@@ -1360,6 +1402,7 @@ func TestInstallScriptCLIAndPowerShellHardening(t *testing.T) {
 
 	assetName := "vulnfrog-windows-" + runtime.GOARCH + ".exe"
 	t.Run("pwsh rejects unpinned http", func(t *testing.T) {
+		t.Parallel()
 		hits := 0
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits++
@@ -1382,6 +1425,7 @@ func TestInstallScriptCLIAndPowerShellHardening(t *testing.T) {
 	})
 
 	t.Run("pwsh pinned http follows http redirect", func(t *testing.T) {
+		t.Parallel()
 		good := []byte("MZ fake windows binary\n")
 		sum := sha256Hex(good)
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1412,6 +1456,7 @@ func TestInstallScriptCLIAndPowerShellHardening(t *testing.T) {
 	})
 
 	t.Run("pwsh rejects https to http downgrade", func(t *testing.T) {
+		t.Parallel()
 		evilHits := 0
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			evilHits++

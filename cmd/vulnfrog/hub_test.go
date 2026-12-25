@@ -30,6 +30,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/metrics"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 func clearHubEnv(t *testing.T) {
@@ -128,10 +129,9 @@ func TestInitBootstrapsAdminAndAdminKey(t *testing.T) {
 
 	st, err := sqlite.Open(dbPath)
 	if err != nil {
-		t.Fatalf("open database: %v", err)
+		t.Fatalf("open db: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
-
+	defer st.Close()
 	ctx := context.Background()
 	if _, err := st.GetUserByEmail(ctx, models.DefaultWorkspaceID, "admin@example.com"); err != nil {
 		t.Fatalf("admin user was not created: %v", err)
@@ -295,7 +295,7 @@ func TestBaseURLFlagOverridesInvalidConfiguredBaseURL(t *testing.T) {
 
 func TestInitReusesExistingWorkspace(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 	dir := []string{"init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com"}
 
 	var firstOut, firstErr bytes.Buffer
@@ -317,12 +317,6 @@ func TestInitReusesExistingWorkspace(t *testing.T) {
 		t.Fatal("second init reused the previous raw key instead of minting a new one")
 	}
 
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-
 	ctx := context.Background()
 	a := auth.NewLocalAdminAuth(st, "", false)
 	if _, err := a.VerifyAPIKey(ctx, secondKey); err != nil {
@@ -335,7 +329,7 @@ func TestInitReusesExistingWorkspace(t *testing.T) {
 
 func TestKeyCreateScopedKey(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 	var initOut, initErr bytes.Buffer
 	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
 		t.Fatalf("init exit code = %d, stderr: %s", code, initErr.String())
@@ -350,12 +344,6 @@ func TestKeyCreateScopedKey(t *testing.T) {
 		t.Fatalf("key create output missing scopes:\n%s", out.String())
 	}
 	rawKey := extractKey(t, out.String())
-
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
 
 	principal, err := auth.NewLocalAdminAuth(st, "", false).VerifyAPIKey(context.Background(), rawKey)
 	if err != nil {
@@ -393,7 +381,7 @@ func TestKeyCreateRejectsInvalidScopesWithoutCreatingDatabase(t *testing.T) {
 
 func TestInitReusesWorkspaceWithoutEmail(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 
 	var initOut, initErr bytes.Buffer
 	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com", "--password", "original"}, &initOut, &initErr); code != 0 {
@@ -412,12 +400,6 @@ func TestInitReusesWorkspaceWithoutEmail(t *testing.T) {
 		t.Fatalf("reuse init did not note the ignored password:\n%s", out.String())
 	}
 
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-
 	ctx := context.Background()
 	if count, err := st.CountUsers(ctx, models.DefaultWorkspaceID); err != nil || count != 1 {
 		t.Fatalf("expected exactly one admin user, got %d (err %v)", count, err)
@@ -428,6 +410,7 @@ func TestInitReusesWorkspaceWithoutEmail(t *testing.T) {
 }
 
 func TestHubRateLimitConfigMapsEveryTier(t *testing.T) {
+	t.Parallel()
 	in := config.RateLimitConfig{
 		Enabled:        true,
 		TrustedProxies: []string{"10.0.0.0/8", "192.168.0.0/16"},
@@ -495,7 +478,7 @@ func TestInitPromptPasswordPipedInput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dbPath := filepath.Join(t.TempDir(), "hub.db")
+			st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 			var out, errOut bytes.Buffer
 			code := runInitWithInput(
 				[]string{"--db", dbPath, "--email", "admin@example.com", "--prompt-password"},
@@ -521,11 +504,6 @@ func TestInitPromptPasswordPipedInput(t *testing.T) {
 				t.Fatalf("prompted password was echoed to stdout:\n%s", out.String())
 			}
 
-			st, err := sqlite.Open(dbPath)
-			if err != nil {
-				t.Fatalf("open database: %v", err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
 			if _, err := auth.NewLocalAdminAuth(st, "", false).AuthenticateCredentials(context.Background(), "admin@example.com", password); err != nil {
 				t.Fatalf("admin password did not authenticate: %v", err)
 			}
@@ -535,7 +513,7 @@ func TestInitPromptPasswordPipedInput(t *testing.T) {
 
 func TestInitAutoGeneratesWithNonTTYStdout(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 	var out, errOut bytes.Buffer
 	code := runInitWithInput(
 		[]string{"--db", dbPath, "--email", "admin@example.com"},
@@ -552,11 +530,6 @@ func TestInitAutoGeneratesWithNonTTYStdout(t *testing.T) {
 		t.Fatal("generated password was not printed")
 	}
 
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
 	if _, err := auth.NewLocalAdminAuth(st, "", false).AuthenticateCredentials(context.Background(), "admin@example.com", password); err != nil {
 		t.Fatalf("admin password did not authenticate: %v", err)
 	}
@@ -636,7 +609,7 @@ func TestWorkspaceCreateAndList(t *testing.T) {
 
 func TestKeyCreateGranularScopesInNamedWorkspace(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 
 	var initOut, initErr bytes.Buffer
 	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
@@ -657,12 +630,6 @@ func TestKeyCreateGranularScopesInNamedWorkspace(t *testing.T) {
 	}
 	rawKey := extractKey(t, out.String())
 
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-
 	principal, err := auth.NewLocalAdminAuth(st, "", false).VerifyAPIKey(context.Background(), rawKey)
 	if err != nil {
 		t.Fatalf("minted key did not authenticate: %v", err)
@@ -677,7 +644,7 @@ func TestKeyCreateGranularScopesInNamedWorkspace(t *testing.T) {
 
 func TestAuthApproveDeviceCode(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 
 	var initOut, initErr bytes.Buffer
 	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
@@ -685,10 +652,6 @@ func TestAuthApproveDeviceCode(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
 	admin, err := st.GetUserByEmail(ctx, models.DefaultWorkspaceID, "admin@example.com")
 	if err != nil {
 		t.Fatalf("load admin: %v", err)
@@ -703,7 +666,9 @@ func TestAuthApproveDeviceCode(t *testing.T) {
 			t.Fatalf("create device code %s: %v", dc.UserCode, err)
 		}
 	}
-	_ = st.Close()
+	if err := st.Close(); err != nil {
+		t.Fatalf("close db before approve: %v", err)
+	}
 
 	// Positional user code first, no --email, all workspaces.
 	var out, errOut bytes.Buffer
@@ -723,13 +688,13 @@ func TestAuthApproveDeviceCode(t *testing.T) {
 		t.Fatalf("flags-first approve output missing workspace:\n%s", flagsOut.String())
 	}
 
-	st, err = sqlite.Open(dbPath)
+	reopened, err := sqlite.Open(dbPath)
 	if err != nil {
-		t.Fatalf("reopen database: %v", err)
+		t.Fatalf("reopen db after approve: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	defer reopened.Close()
 
-	dc, err := st.GetOAuthDeviceCodeByUserCode(ctx, "ABCD-1234")
+	dc, err := reopened.GetOAuthDeviceCodeByUserCode(ctx, "ABCD-1234")
 	if err != nil {
 		t.Fatalf("load approved device code: %v", err)
 	}
@@ -741,7 +706,7 @@ func TestAuthApproveDeviceCode(t *testing.T) {
 		t.Fatalf("device code permissions = %q, want %q", got, wantPerms)
 	}
 
-	dc, err = st.GetOAuthDeviceCodeByUserCode(ctx, "EFGH-5678")
+	dc, err = reopened.GetOAuthDeviceCodeByUserCode(ctx, "EFGH-5678")
 	if err != nil {
 		t.Fatalf("load scoped device code: %v", err)
 	}
@@ -752,7 +717,7 @@ func TestAuthApproveDeviceCode(t *testing.T) {
 
 func TestInitCreatesWorkspaceWithOwnerAndKey(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 
 	var out, errOut bytes.Buffer
 	code := runServerCommand([]string{"init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com", "--workspace", "staging"}, &out, &errOut)
@@ -763,12 +728,6 @@ func TestInitCreatesWorkspaceWithOwnerAndKey(t *testing.T) {
 		t.Fatalf("init output missing login command:\n%s", out.String())
 	}
 	rawKey := extractKey(t, out.String())
-
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
 
 	ctx := context.Background()
 	ws, err := st.GetWorkspaceByName(ctx, "staging")
@@ -824,12 +783,7 @@ func TestHelpAndUnknownCommand(t *testing.T) {
 
 func TestSweepOfflineHostsAcrossWorkspaces(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, cliTestDBTemplate, sqlite.Open)
 
 	ctx := context.Background()
 	secondID := "ws_second"
@@ -902,6 +856,7 @@ func TestServeFailsFastWithoutSessionSecret(t *testing.T) {
 }
 
 func TestValidateServeStartup(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		cfg  config.HubConfig
@@ -939,6 +894,7 @@ func TestValidateServeStartup(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var stderr bytes.Buffer
 			if err := validateServeStartup(&tc.cfg, &stderr); err != nil {
 				t.Fatalf("validateServeStartup error: %v", err)
@@ -959,6 +915,7 @@ func TestValidateServeStartup(t *testing.T) {
 }
 
 func TestValidateServeStartupRejectsShortHMACSecrets(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		cfg  config.HubConfig
@@ -970,6 +927,7 @@ func TestValidateServeStartupRejectsShortHMACSecrets(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var stderr bytes.Buffer
 			err := validateServeStartup(&tc.cfg, &stderr)
 			if err == nil {
@@ -1025,6 +983,7 @@ func TestValidateServeStartupRedactsBaseURLCredentials(t *testing.T) {
 }
 
 func TestWakeupCanonicalBaseURLValidation(t *testing.T) {
+	t.Parallel()
 	for _, valid := range []string{"", "https://hub.example", "https://hub.example/", "http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
 		if err := validateWakeupCanonicalBaseURL(valid); err != nil {
 			t.Errorf("validateWakeupCanonicalBaseURL(%q) = %v, want nil", valid, err)
@@ -1039,11 +998,7 @@ func TestWakeupCanonicalBaseURLValidation(t *testing.T) {
 
 func TestBootstrapConfiguredAdmin(t *testing.T) {
 	clearHubEnv(t)
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "hub.db"))
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, cliTestDBTemplate, sqlite.Open)
 	authenticator := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
 	ctx := context.Background()
 
@@ -1073,12 +1028,7 @@ func TestBootstrapConfiguredAdmin(t *testing.T) {
 func TestRunRetentionPruneOnce(t *testing.T) {
 	clearHubEnv(t)
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, cliTestDBTemplate, sqlite.Open)
 
 	now := time.Now().UTC()
 	hostID := "hst_retention"
@@ -1240,15 +1190,12 @@ func TestLegacyHubNameDoesNotDispatchServer(t *testing.T) {
 }
 
 func TestPersistDeclarativeAudit(t *testing.T) {
+	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet store: %v", err)
 	}
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, cliTestDBTemplate, sqlite.Open)
 	ctx := context.Background()
 	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_prod", Name: "Prod", CreatedAt: time.Now().UTC()}); err != nil {
 		t.Fatalf("ensure prod workspace: %v", err)
@@ -1304,11 +1251,8 @@ func TestPersistDeclarativeAudit(t *testing.T) {
 }
 
 func TestRunRetentionPruneOnceRecordsAuditPruneBoundary(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Parallel()
+	st := testdb.OpenMemory(t, cliTestDBTemplate, sqlite.Open)
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet store: %v", err)
@@ -1889,7 +1833,7 @@ func TestOfflineAdminCommandsIgnoreShortSessionSecret(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte("server:\n  session_secret: \"short\"\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	dbPath := filepath.Join(dir, "hub.db")
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 
 	var initOut, initErr bytes.Buffer
 	if code := runServerCommand([]string{"init", "--config", cfgPath, "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
@@ -1902,12 +1846,6 @@ func TestOfflineAdminCommandsIgnoreShortSessionSecret(t *testing.T) {
 		t.Fatalf("key create with short session_secret failed: code=%d stderr=%s", code, keyErr.String())
 	}
 	scopedKey := extractKey(t, keyOut.String())
-
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
 
 	a := auth.NewLocalAdminAuth(st, "", false)
 	if _, err := a.VerifyAPIKey(context.Background(), initKey); err != nil {

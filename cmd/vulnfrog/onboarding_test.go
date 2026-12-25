@@ -18,6 +18,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -246,9 +247,10 @@ func TestSetupNonInteractiveLocal(t *testing.T) {
 func TestSetupDefaultAlertSeverity(t *testing.T) {
 	h := newOnboardingHarness(t)
 	dir := filepath.Join(t.TempDir(), "severity")
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "vulnfrog.db", sqlite.Open)
 
 	code, out, errOut := h.run("setup", "--non-interactive", "--mode", "local",
-		"--dir", dir, "--email", "admin@example.com", "--alert-severity", "critical")
+		"--dir", dir, "--db", dbPath, "--email", "admin@example.com", "--alert-severity", "critical")
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, errOut)
 	}
@@ -270,11 +272,6 @@ func TestSetupDefaultAlertSeverity(t *testing.T) {
 		t.Fatalf("declarative default_alert_severity = %q, want critical", got)
 	}
 
-	st, err := sqlite.Open(filepath.Join(dir, "vulnfrog.db"))
-	if err != nil {
-		t.Fatalf("open local database: %v", err)
-	}
-	defer st.Close()
 	policy, err := st.GetPolicy(context.Background(), models.DefaultWorkspaceID)
 	if err != nil {
 		t.Fatalf("get policy: %v", err)

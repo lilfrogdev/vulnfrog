@@ -36,6 +36,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 var oauthCSRFTokenPattern = regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
@@ -190,6 +191,7 @@ func oauthTokenRequest(t *testing.T, env *testEnv, values url.Values) (*http.Res
 }
 
 func TestOAuthDiscoveryEndpoints(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"} {
@@ -255,6 +257,7 @@ func TestOAuthDiscoveryEndpoints(t *testing.T) {
 }
 
 func TestOAuthClientRegistration(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	for _, redirect := range []string{"http://127.0.0.1:9999/cb", "https://app.example/cb", "cursor://auth"} {
@@ -299,6 +302,7 @@ func TestOAuthClientRegistration(t *testing.T) {
 }
 
 func TestOAuthAuthorizationCodePKCEFlow(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -420,6 +424,7 @@ func TestOAuthAuthorizationCodePKCEFlow(t *testing.T) {
 }
 
 func TestOAuthDeviceFlow(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -530,6 +535,7 @@ func TestOAuthDeviceFlow(t *testing.T) {
 }
 
 func TestInviteAcceptancePage(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -593,6 +599,7 @@ func TestInviteAcceptancePage(t *testing.T) {
 }
 
 func TestOAuthAuthorizeRejectsInvalidClientOrRedirect(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -632,6 +639,7 @@ func TestOAuthAuthorizeRejectsInvalidClientOrRedirect(t *testing.T) {
 }
 
 func TestOAuthCSRFIsRequired(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -663,6 +671,7 @@ func TestOAuthCSRFIsRequired(t *testing.T) {
 }
 
 func TestOAuthTokenRejectsMismatchedRedirectURI(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -686,6 +695,7 @@ func TestOAuthTokenRejectsMismatchedRedirectURI(t *testing.T) {
 }
 
 func TestOAuthRegisterRejectsUnsupportedMetadata(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	for _, tc := range []struct {
 		name      string
@@ -715,6 +725,7 @@ func TestOAuthRegisterRejectsUnsupportedMetadata(t *testing.T) {
 }
 
 func TestOAuthRefreshReuseRevokesTokenFamily(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -771,6 +782,7 @@ func TestOAuthRefreshReuseRevokesTokenFamily(t *testing.T) {
 }
 
 func TestOAuthAuthCodeReplayRevokesMintedTokens(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -817,6 +829,7 @@ func TestOAuthAuthCodeReplayRevokesMintedTokens(t *testing.T) {
 }
 
 func TestOAuthBadPKCEDoesNotBurnAuthCode(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -852,6 +865,7 @@ func TestOAuthBadPKCEDoesNotBurnAuthCode(t *testing.T) {
 }
 
 func TestOAuthConcurrentAuthCodeExchangeSucceedsOnce(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -928,6 +942,7 @@ func TestOAuthConcurrentAuthCodeExchangeSucceedsOnce(t *testing.T) {
 }
 
 func TestOAuthDeviceApproveRequiresExplicitDecision(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -965,9 +980,10 @@ func TestOAuthDeviceApproveRequiresExplicitDecision(t *testing.T) {
 }
 
 func TestOAuthViewerCannotEscalateToAdminScope(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
-	env.createWorkspaceUser(t, "ws_default", "viewer@example.com", models.SystemRoleViewer, "viewerpass123")
+	env.seedWorkspaceUserWithPassword(t, "ws_default", "viewer@example.com", models.SystemRoleViewer, "viewerpass123")
 
 	redirectURI := "http://127.0.0.1:43991/callback"
 	client := oauthRegisterClient(t, env, redirectURI)
@@ -1215,6 +1231,7 @@ func oauthAssertReadOnlyScope(t *testing.T, scope string) {
 }
 
 func TestOAuthAuthorizeCSPFormAction(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -1286,6 +1303,7 @@ func TestOAuthAuthorizeCSPFormAction(t *testing.T) {
 }
 
 func TestOAuthCSPStrictOnErrorsAndDevice(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	_, challenge := oauthPKCE(t)
@@ -1345,6 +1363,7 @@ func TestOAuthCSPStrictOnErrorsAndDevice(t *testing.T) {
 }
 
 func TestOAuthAuthorizePermissionDownscoping(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -1377,6 +1396,7 @@ func TestOAuthAuthorizePermissionDownscoping(t *testing.T) {
 }
 
 func TestOAuthAuthorizeReadOnlyDecision(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -1505,6 +1525,7 @@ func oauthAssertPresetConsentHTML(t *testing.T, body string) {
 }
 
 func TestOAuthAuthorizeOperatorPreset(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -1561,6 +1582,7 @@ func TestOAuthAuthorizeOperatorPreset(t *testing.T) {
 }
 
 func TestOAuthDeviceOperatorPreset(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	browser := oauthBrowser(t)
@@ -1599,6 +1621,7 @@ func TestOAuthDeviceOperatorPreset(t *testing.T) {
 }
 
 func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -1606,7 +1629,7 @@ func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
 	verifier, challenge := oauthPKCE(t)
 
 	t.Run("member gets only granted operational scopes", func(t *testing.T) {
-		env.createWorkspaceUser(t, models.DefaultWorkspaceID, "operator@example.com", models.SystemRoleMember, "memberpass123")
+		env.seedWorkspaceUserWithPassword(t, models.DefaultWorkspaceID, "operator@example.com", models.SystemRoleMember, "memberpass123")
 		browser := oauthBrowser(t)
 		oauthSessionLogin(t, env, browser, "operator@example.com", "memberpass123")
 		params := oauthAuthorizeValues(clientID, redirectURI, "admin", "member-operator", challenge)
@@ -1637,7 +1660,7 @@ func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
 	})
 
 	t.Run("viewer cannot escalate and sees no operator preset", func(t *testing.T) {
-		env.createWorkspaceUser(t, models.DefaultWorkspaceID, "viewer-operator@example.com", models.SystemRoleViewer, "viewerpass123")
+		env.seedWorkspaceUserWithPassword(t, models.DefaultWorkspaceID, "viewer-operator@example.com", models.SystemRoleViewer, "viewerpass123")
 		browser := oauthBrowser(t)
 		oauthSessionLogin(t, env, browser, "viewer-operator@example.com", "viewerpass123")
 		params := oauthAuthorizeValues(clientID, redirectURI, "admin", "viewer-operator", challenge)
@@ -1687,6 +1710,7 @@ func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
 }
 
 func TestOAuthAuthorizeEmptyPermissionSelectionRejected(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -1707,6 +1731,7 @@ func TestOAuthAuthorizeEmptyPermissionSelectionRejected(t *testing.T) {
 }
 
 func TestOAuthPermissionEscalationStripped(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -1729,7 +1754,7 @@ func TestOAuthPermissionEscalationStripped(t *testing.T) {
 	})
 
 	t.Run("viewer cannot self-elevate", func(t *testing.T) {
-		env.createWorkspaceUser(t, models.DefaultWorkspaceID, "viewer2@example.com", models.SystemRoleViewer, "viewerpass123")
+		env.seedWorkspaceUserWithPassword(t, models.DefaultWorkspaceID, "viewer2@example.com", models.SystemRoleViewer, "viewerpass123")
 		browser := oauthBrowser(t)
 		oauthSessionLogin(t, env, browser, "viewer2@example.com", "viewerpass123")
 		params := oauthAuthorizeValues(clientID, redirectURI, "admin", "escalate-viewer", challenge)
@@ -1747,7 +1772,7 @@ func TestOAuthPermissionEscalationStripped(t *testing.T) {
 	})
 
 	t.Run("legacy approve with zero RBAC overlap fails closed", func(t *testing.T) {
-		env.createWorkspaceUser(t, models.DefaultWorkspaceID, "viewer3@example.com", models.SystemRoleViewer, "viewerpass123")
+		env.seedWorkspaceUserWithPassword(t, models.DefaultWorkspaceID, "viewer3@example.com", models.SystemRoleViewer, "viewerpass123")
 		browser := oauthBrowser(t)
 		oauthSessionLogin(t, env, browser, "viewer3@example.com", "viewerpass123")
 		params := oauthAuthorizeValues(clientID, redirectURI, "hosts:delete", "no-overlap", challenge)
@@ -1764,6 +1789,7 @@ func TestOAuthPermissionEscalationStripped(t *testing.T) {
 }
 
 func TestOAuthDevicePermissionDownscoping(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	browser := oauthBrowser(t)
@@ -1796,6 +1822,7 @@ func TestOAuthDevicePermissionDownscoping(t *testing.T) {
 }
 
 func TestOAuthDeviceReadOnlyAndEmptySelection(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	browser := oauthBrowser(t)
@@ -2096,11 +2123,7 @@ func newOIDCTestEnv(t *testing.T, mutate func(*auth.OIDCConfig)) *oidcTestEnv {
 		t.Fatalf("create OIDC client: %v", err)
 	}
 
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	logStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
@@ -2128,6 +2151,7 @@ func newOIDCTestEnv(t *testing.T, mutate func(*auth.OIDCConfig)) *oidcTestEnv {
 			server: ts,
 			client: idp.browserClient(),
 			store:  st,
+			auth:   a,
 		},
 		idp:      idp,
 		logStore: logStore,
@@ -2226,6 +2250,7 @@ func oidcTestLocationPath(t *testing.T, location string) string {
 }
 
 func TestOIDCSSOLoginResumesAuthorizeAndDeviceFlows(t *testing.T) {
+	t.Parallel()
 	env := newOIDCTestEnv(t, nil)
 
 	client := oauthRegisterClient(t, env.testEnv, "http://127.0.0.1:9876/callback")
@@ -2369,6 +2394,7 @@ func TestOIDCSSOLoginResumesAuthorizeAndDeviceFlows(t *testing.T) {
 }
 
 func TestOIDCOpenRedirectReturnToBlocked(t *testing.T) {
+	t.Parallel()
 	env := newOIDCTestEnv(t, nil)
 	browser := env.idp.browserClient()
 	for _, returnTo := range []string{"//evil.com", "https://evil.com", `/\evil.com`, "javascript:alert(1)", "/%5cevil.com", "/%00", "/%0d%0a"} {
@@ -2390,6 +2416,7 @@ func TestOIDCOpenRedirectReturnToBlocked(t *testing.T) {
 }
 
 func TestOIDCStateAndTransactionCookieValidation(t *testing.T) {
+	t.Parallel()
 	env := newOIDCTestEnv(t, nil)
 	browser := env.idp.browserClient()
 
@@ -2451,6 +2478,7 @@ func TestOIDCStateAndTransactionCookieValidation(t *testing.T) {
 }
 
 func TestOIDCDomainAndAutoProvisionDenials(t *testing.T) {
+	t.Parallel()
 	t.Run("domain not allowed", func(t *testing.T) {
 		env := newOIDCTestEnv(t, func(cfg *auth.OIDCConfig) {
 			cfg.AllowedDomains = []string{"allowed.example"}
@@ -2494,6 +2522,7 @@ func TestOIDCDomainAndAutoProvisionDenials(t *testing.T) {
 }
 
 func TestOIDCDisablePasswordLogin(t *testing.T) {
+	t.Parallel()
 	env := newOIDCTestEnv(t, func(cfg *auth.OIDCConfig) {
 		cfg.DisablePasswordLogin = true
 	})
@@ -2602,6 +2631,7 @@ func TestOIDCDisablePasswordLogin(t *testing.T) {
 }
 
 func TestOIDCPasswordlessUserCannotUsePasswordLogin(t *testing.T) {
+	t.Parallel()
 	env := newOIDCTestEnv(t, nil)
 	browser := env.idp.browserClient()
 	resp, body := env.login(t, browser, "/")
@@ -2618,6 +2648,7 @@ func TestOIDCPasswordlessUserCannotUsePasswordLogin(t *testing.T) {
 }
 
 func TestOIDCDiscoverySurfaceExposesNoSecrets(t *testing.T) {
+	t.Parallel()
 	env := newOIDCTestEnv(t, func(cfg *auth.OIDCConfig) {
 		cfg.DisablePasswordLogin = true
 	})
@@ -2670,8 +2701,10 @@ func TestOIDCDiscoverySurfaceExposesNoSecrets(t *testing.T) {
 }
 
 func TestOIDCRateLimitTiers(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"/auth/oidc/login", "/auth/oidc/callback"} {
 		t.Run(path, func(t *testing.T) {
+			t.Parallel()
 			server := api.NewServer(api.Options{
 				Auth: auth.NewLocalAdminAuth(nil, "test-session-secret", false),
 				RateLimit: &api.RateLimitConfig{
@@ -2697,6 +2730,7 @@ func TestOIDCRateLimitTiers(t *testing.T) {
 }
 
 func TestOAuthDeviceFreshBrowserShowsPermissionConsentAfterLogin(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -2782,11 +2816,8 @@ func (f *failingRotateStore) RotateOAuthRefreshToken(ctx context.Context, oldTok
 }
 
 func TestOAuthRefreshRotationFailureReturns500AndKeepsOldTokenUsable(t *testing.T) {
-	baseStore, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = baseStore.Close() })
+	t.Parallel()
+	baseStore := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	wrapped := &failingRotateStore{Store: baseStore}
 	a := auth.NewLocalAdminAuth(wrapped, "test-session-secret", false)
@@ -2806,7 +2837,7 @@ func TestOAuthRefreshRotationFailureReturns500AndKeepsOldTokenUsable(t *testing.
 	if err != nil {
 		t.Fatalf("cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: baseStore}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: baseStore, auth: a}
 	env.setupAdmin()
 
 	redirectURI := "http://127.0.0.1:9999/cb"
@@ -2862,12 +2893,7 @@ type oauthCapEnv struct {
 
 func newOAuthCapEnv(t *testing.T, maxDynamicClients int) *oauthCapEnv {
 	t.Helper()
-	dbPath := t.TempDir() + "/vulnfrog.db"
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	server := api.NewServer(api.Options{
@@ -2893,6 +2919,7 @@ func newOAuthCapEnv(t *testing.T, maxDynamicClients int) *oauthCapEnv {
 			server: ts,
 			client: &http.Client{Jar: jar},
 			store:  st,
+			auth:   a,
 		},
 		dbPath: dbPath,
 	}
@@ -2913,6 +2940,7 @@ func (e *oauthCapEnv) countDynamicClients(t *testing.T) int {
 }
 
 func TestOAuthRegisterRejectsOversizedAndInvalidMetadata(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	validURI := "https://app.example/cb"
 
@@ -3031,6 +3059,7 @@ func TestOAuthRegisterRejectsOversizedAndInvalidMetadata(t *testing.T) {
 }
 
 func TestOAuthRegisterDeviceOnlyClientAllowsNoRedirectURIs(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 
 	var out map[string]any
@@ -3057,6 +3086,7 @@ func TestOAuthRegisterDeviceOnlyClientAllowsNoRedirectURIs(t *testing.T) {
 }
 
 func TestOAuthRegisterDynamicClientCap(t *testing.T) {
+	t.Parallel()
 	env := newOAuthCapEnv(t, 2)
 	redirectURI := "https://app.example/cb"
 	first := oauthRegisterClient(t, env.testEnv, redirectURI)
@@ -3082,6 +3112,7 @@ func TestOAuthRegisterDynamicClientCap(t *testing.T) {
 }
 
 func TestOAuthRegisterDynamicClientPrunesStale(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	redirectURI := "https://app.example/cb"
 	now := time.Now().UTC()
@@ -3207,6 +3238,7 @@ func TestOAuthRegisterDynamicClientPrunesStale(t *testing.T) {
 }
 
 func TestOAuthDeviceApproveReusesActiveSession(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -3268,6 +3300,7 @@ func TestOAuthDeviceApproveReusesActiveSession(t *testing.T) {
 }
 
 func TestOAuthRegisterConcurrentClientCap(t *testing.T) {
+	t.Parallel()
 	env := newOAuthCapEnv(t, 5)
 	payload := []byte(`{"client_name":"Concurrent","redirect_uris":["https://app.example/cb"]}`)
 
@@ -3335,12 +3368,9 @@ func (f *failingDeviceExchangeStore) ExchangeOAuthDeviceCode(ctx context.Context
 }
 
 func TestOAuthDeviceExchangeDBFailureReturns500AndAllowsRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	baseStore, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = baseStore.Close() })
+	baseStore := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	wrapped := &failingDeviceExchangeStore{Store: baseStore, dupHash: "existing-device-tok-hash"}
 	a := auth.NewLocalAdminAuth(wrapped, "test-session-secret", false)
@@ -3360,7 +3390,7 @@ func TestOAuthDeviceExchangeDBFailureReturns500AndAllowsRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: baseStore}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: baseStore, auth: a}
 	env.setupAdmin()
 	user, err := baseStore.GetUserByEmailGlobal(ctx, "admin@example.com")
 	if err != nil {

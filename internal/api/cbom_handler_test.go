@@ -13,6 +13,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 func cbomTestPrincipal(perms ...string) *auth.Principal {
@@ -70,11 +71,7 @@ func seedCBOMHost(t *testing.T, st *sqlite.SQLiteStore, host models.Host, snap *
 
 func newCBOMTestServer(t *testing.T) *Server {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	return &Server{store: st}
 }
 
@@ -132,6 +129,7 @@ func callCBOM(t *testing.T, s *Server, target string, p *auth.Principal) (*httpt
 }
 
 func TestHandleCryptoCBOMPermissions(t *testing.T) {
+	t.Parallel()
 	s := newCBOMTestServer(t)
 	seedCBOMFixtures(t, s)
 	all := []string{
@@ -165,6 +163,7 @@ func TestHandleCryptoCBOMPermissions(t *testing.T) {
 }
 
 func TestHandleCryptoCBOMProjection(t *testing.T) {
+	t.Parallel()
 	s := newCBOMTestServer(t)
 	seedCBOMFixtures(t, s)
 
@@ -207,6 +206,7 @@ func TestHandleCryptoCBOMProjection(t *testing.T) {
 }
 
 func TestHandleCryptoCBOMProjectionMinimumPermissions(t *testing.T) {
+	t.Parallel()
 	s := newCBOMTestServer(t)
 	seedCBOMFixtures(t, s)
 
@@ -232,6 +232,7 @@ func TestHandleCryptoCBOMProjectionMinimumPermissions(t *testing.T) {
 }
 
 func TestHandleCryptoCBOMFilters(t *testing.T) {
+	t.Parallel()
 	s := newCBOMTestServer(t)
 	seedCBOMFixtures(t, s)
 	p := cbomTestPrincipal(

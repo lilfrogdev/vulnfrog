@@ -24,10 +24,12 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 func TestAttackPathsAndHostRiskGraphAPI(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -279,11 +281,7 @@ type reevalEnv struct {
 
 func newAdvisoryReevalEnv(t *testing.T, fx *advisoryFixture) *reevalEnv {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	osvClient := analyzer.NewOSVClient(fx.server.URL, fx.server.Client())
@@ -322,6 +320,7 @@ func newAdvisoryReevalEnv(t *testing.T, fx *advisoryFixture) *reevalEnv {
 			server: ts,
 			client: &http.Client{Jar: jar},
 			store:  st,
+			auth:   a,
 		},
 		osv: osvClient,
 		srv: server,
@@ -351,6 +350,7 @@ func reevalFacts() models.SnapshotFacts {
 }
 
 func TestProactiveAdvisoryReevalEndToEnd(t *testing.T) {
+	t.Parallel()
 	fx := newAdvisoryFixture(t)
 	fx.setVulns("openssl", advisoryVuln("CVE-2024-1111"))
 	fx.setVulns("bash")
@@ -474,13 +474,10 @@ func TestProactiveAdvisoryReevalEndToEnd(t *testing.T) {
 }
 
 func TestAdvisoriesRefreshAirgapWithoutBundleMakesNoNetworkCalls(t *testing.T) {
+	t.Parallel()
 	srv, rec := newRequestRecorder(t)
 
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
 	osvClient := analyzer.NewOSVClient(srv.URL, srv.Client())
@@ -507,7 +504,7 @@ func TestAdvisoriesRefreshAirgapWithoutBundleMakesNoNetworkCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": reevalFacts()}, agentToken, nil)
@@ -580,6 +577,7 @@ func findOpenFinding(t *testing.T, env *testEnv, hostID string, match func(model
 }
 
 func TestAdvisoryRefreshPreservesOpenFIMFindings(t *testing.T) {
+	t.Parallel()
 	fx := newAdvisoryFixture(t)
 	env := newAdvisoryReevalEnv(t, fx)
 	env.setupAdmin()
@@ -621,6 +619,7 @@ func TestAdvisoryRefreshPreservesOpenFIMFindings(t *testing.T) {
 }
 
 func TestAdvisoryRefreshPreservesCVEFindingsOnOSVOutage(t *testing.T) {
+	t.Parallel()
 	fx := newAdvisoryFixture(t)
 	fx.setVulns("openssl", advisoryVuln("CVE-2024-3333"))
 	fx.setEPSS("CVE-2024-3333", 0.30)
@@ -662,6 +661,7 @@ func TestAdvisoryRefreshPreservesCVEFindingsOnOSVOutage(t *testing.T) {
 }
 
 func TestAdvisoryRefreshBatchesEPSSPerWorkspace(t *testing.T) {
+	t.Parallel()
 	fx := newAdvisoryFixture(t)
 	fx.setVulns("openssl", advisoryVuln("CVE-2024-4444"))
 	fx.setEPSS("CVE-2024-4444", 0.40)
@@ -684,6 +684,7 @@ func TestAdvisoryRefreshBatchesEPSSPerWorkspace(t *testing.T) {
 }
 
 func TestAdvisoriesRefreshRBAC(t *testing.T) {
+	t.Parallel()
 	fx := newAdvisoryFixture(t)
 	env := newAdvisoryReevalEnv(t, fx)
 	env.setupAdmin()
@@ -691,16 +692,17 @@ func TestAdvisoriesRefreshRBAC(t *testing.T) {
 	adminResp := env.request(http.MethodPost, "/api/v1/advisories/refresh", nil, "", nil)
 	requireStatus(t, adminResp, http.StatusOK)
 
-	memberClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "member@example.com", models.SystemRoleMember, "memberpass123")
+	memberClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "member@example.com", models.SystemRoleMember)
 	resp, _ := env.rawRequestWithClient(memberClient, http.MethodPost, "/api/v1/advisories/refresh", nil, "")
 	requireStatus(t, resp, http.StatusForbidden)
 
-	viewerClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "viewer@example.com", models.SystemRoleViewer, "viewerpass123")
+	viewerClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "viewer@example.com", models.SystemRoleViewer)
 	resp, _ = env.rawRequestWithClient(viewerClient, http.MethodPost, "/api/v1/advisories/refresh", nil, "")
 	requireStatus(t, resp, http.StatusForbidden)
 }
 
 func TestAlertAndWakeupSeverityPreservedOnUpdateByID(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -757,6 +759,7 @@ func TestAlertAndWakeupSeverityPreservedOnUpdateByID(t *testing.T) {
 }
 
 func TestPolicyDefaultAlertSeverityAndInheritance(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	env.setupAdmin()
 
@@ -862,6 +865,7 @@ func TestPolicyDefaultAlertSeverityAndInheritance(t *testing.T) {
 }
 
 func TestAdvisoriesRefreshPreservesDisableOSVNetworkOnBundleReload(t *testing.T) {
+	t.Parallel()
 	var osvCalls atomic.Int32
 	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		osvCalls.Add(1)
@@ -879,11 +883,7 @@ func TestAdvisoriesRefreshPreservesDisableOSVNetworkOnBundleReload(t *testing.T)
 		t.Fatalf("load bundle: %v", err)
 	}
 
-	st, err := sqlite.Open(t.TempDir() + "/test.db")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	authenticator := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
 	osvClient := analyzer.NewOSVClient(osvSrv.URL, osvSrv.Client())
 	osvClient.SetOfflineBundle(bundle, true)
@@ -903,7 +903,7 @@ func TestAdvisoriesRefreshPreservesDisableOSVNetworkOnBundleReload(t *testing.T)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	jar, _ := cookiejar.New(nil)
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: authenticator}
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": reevalFacts()}, agentToken, nil)
@@ -923,6 +923,7 @@ func TestAdvisoriesRefreshPreservesDisableOSVNetworkOnBundleReload(t *testing.T)
 }
 
 func TestAdvisoriesRefreshSerializedWithConcurrentIngest(t *testing.T) {
+	t.Parallel()
 	fx := newAdvisoryFixture(t)
 	fx.setVulns("openssl", advisoryVuln("CVE-2024-7777"))
 	env := newAdvisoryReevalEnv(t, fx)
@@ -968,11 +969,8 @@ func TestAdvisoriesRefreshSerializedWithConcurrentIngest(t *testing.T) {
 }
 
 func TestAttackPathsBatchedRuntimePreservesPerHostCoverage(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Parallel()
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet: %v", err)
@@ -996,7 +994,7 @@ func TestAttackPathsBatchedRuntimePreservesPerHostCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
 	env.setupAdmin()
 
 	noisyHost, noisyTok := env.enrollHost()

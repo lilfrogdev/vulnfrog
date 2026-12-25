@@ -26,6 +26,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
@@ -149,13 +150,9 @@ func readOutboxPayloads(t *testing.T, dbPath string) []string {
 }
 
 func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	dbPath := t.TempDir() + "/vulnfrog.db"
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
 
 	parquetStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
@@ -224,7 +221,7 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
 	env.setupAdmin()
 
 	const (
@@ -363,12 +360,7 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 
 func newWakeupOutboxEnv(t *testing.T) (*testEnv, *api.Server, string) {
 	t.Helper()
-	dbPath := t.TempDir() + "/vulnfrog.db"
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
 
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
@@ -396,7 +388,7 @@ func newWakeupOutboxEnv(t *testing.T) (*testEnv, *api.Server, string) {
 	if err != nil {
 		t.Fatalf("cookie jar: %v", err)
 	}
-	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
 	env.setupAdmin()
 	seedOutboxActiveCase(t, st,
 		models.Host{ID: "hst_outbox", WorkspaceID: models.DefaultWorkspaceID, Hostname: "web-01", Status: models.HostStatusOnline},
@@ -443,9 +435,11 @@ func countOAuthTokens(t *testing.T, dbPath string) int {
 }
 
 func TestWakeupOutboxDeadLetterAndTransientRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("revoked delegator dead letters without HTTP or minted tokens", func(t *testing.T) {
+		t.Parallel()
 		var requests atomic.Int32
 		wakeupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
@@ -456,7 +450,7 @@ func TestWakeupOutboxDeadLetterAndTransientRetry(t *testing.T) {
 
 		delegatorPerms := append(models.ReadOnlyPermissions(), models.PermAlertsWrite)
 		role := env.createRole(t, models.DefaultWorkspaceID, "wakeup-delegator", delegatorPerms)
-		userClient, userID := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "delegator@example.com", role.Name, "supersecret")
+		userClient, userID := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "delegator@example.com", role.Name)
 		var created wakeupResponse
 		resp := env.wsRequest(userClient, http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("revoked-delegator", true, wakeupSrv.URL), "", "", &created)
 		requireStatus(t, resp, http.StatusCreated)
@@ -497,6 +491,7 @@ func TestWakeupOutboxDeadLetterAndTransientRetry(t *testing.T) {
 	})
 
 	t.Run("transient HTTP 500 stays pending for retry", func(t *testing.T) {
+		t.Parallel()
 		var requests atomic.Int32
 		wakeupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)

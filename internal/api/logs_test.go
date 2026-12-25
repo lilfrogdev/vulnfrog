@@ -22,6 +22,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type logTestEnv struct {
@@ -32,12 +33,7 @@ type logTestEnv struct {
 
 func newLogTestEnv(t *testing.T) *logTestEnv {
 	t.Helper()
-	dbPath := t.TempDir() + "/vulnfrog.db"
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
 
 	logStore, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
@@ -67,6 +63,7 @@ func newLogTestEnv(t *testing.T) *logTestEnv {
 			server: ts,
 			client: &http.Client{Jar: jar},
 			store:  st,
+			auth:   a,
 		},
 		logStore: logStore,
 		dbPath:   dbPath,
@@ -130,6 +127,7 @@ func sshFailureEvents(hostname, srcIP string, count int) []models.SecurityLogEve
 }
 
 func TestAgentLogsIngestAndQuery(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -271,6 +269,7 @@ func TestAgentLogsIngestAndQuery(t *testing.T) {
 }
 
 func TestAgentLogsSSHBruteforceFinding(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -361,6 +360,7 @@ func TestAgentLogsSSHBruteforceFinding(t *testing.T) {
 }
 
 func TestAgentLogsRejectsOversizedAndUnauthenticated(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	_, agentToken := env.enrollHost()
@@ -381,6 +381,7 @@ func TestAgentLogsRejectsOversizedAndUnauthenticated(t *testing.T) {
 }
 
 func TestFIMStatusAndLogEvents(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
@@ -473,6 +474,7 @@ func TestFIMStatusAndLogEvents(t *testing.T) {
 }
 
 func TestHealthReportsLogDriver(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	var health struct {
 		Status    string `json:"status"`
@@ -486,6 +488,7 @@ func TestHealthReportsLogDriver(t *testing.T) {
 }
 
 func TestLogsAndFIMWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 	ctx := t.Context()

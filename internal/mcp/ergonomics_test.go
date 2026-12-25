@@ -13,6 +13,7 @@ import (
 )
 
 func TestCompactFleetOverviewCutsPayloadAndHonorsDriftLimit(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	host, _ := seedHost(t, st)
@@ -145,6 +146,7 @@ func TestCompactFleetOverviewCutsPayloadAndHonorsDriftLimit(t *testing.T) {
 }
 
 func TestCompactHostDetailSummariesAndRBAC(t *testing.T) {
+	t.Parallel()
 	s, st, a, counting := newProjectionTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -422,6 +424,7 @@ func TestCompactHostDetailSummariesAndRBAC(t *testing.T) {
 }
 
 func TestCompactComplianceSummaryFiltersAndCaps(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -610,6 +613,7 @@ func TestCompactComplianceSummaryFiltersAndCaps(t *testing.T) {
 }
 
 func TestCompactHostDetailBoundsFindingsAtFetchLimit(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -661,6 +665,7 @@ func TestCompactHostDetailBoundsFindingsAtFetchLimit(t *testing.T) {
 }
 
 func TestCompactSnapshotSummaryReportsNonAuthoritativeCollectors(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -728,6 +733,7 @@ func TestCompactSnapshotSummaryReportsNonAuthoritativeCollectors(t *testing.T) {
 }
 
 func TestUpdatePolicyPreservesLogsAndRuntimeFindings(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -811,6 +817,7 @@ func TestUpdatePolicyPreservesLogsAndRuntimeFindings(t *testing.T) {
 }
 
 func TestCompactComplianceSummaryOmitsPassingControlsFromSLAItems(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -891,6 +898,7 @@ func TestCompactComplianceSummaryOmitsPassingControlsFromSLAItems(t *testing.T) 
 }
 
 func TestOtherWorkspacesHintsOnOverviewAndListHosts(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -998,6 +1006,7 @@ func TestOtherWorkspacesHintsOnOverviewAndListHosts(t *testing.T) {
 }
 
 func TestErgonomicsToolCountAndSchemas(t *testing.T) {
+	t.Parallel()
 	s, _, _ := newTestServer(t)
 	tools := s.toolList()
 	if len(tools) != 38 {
@@ -1029,6 +1038,7 @@ func TestErgonomicsToolCountAndSchemas(t *testing.T) {
 }
 
 func TestDetailModeAliasesAndConflictsAcrossTools(t *testing.T) {
+	t.Parallel()
 	s, st, a := newTestServer(t)
 	host, _ := seedHost(t, st)
 	graphHost := seedGraphHost(t, st, "hst_detail_graph", "detail-graph", map[string]string{"env": "prod"}, true)

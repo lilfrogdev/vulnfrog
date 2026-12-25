@@ -173,6 +173,7 @@ func requireStringSliceEqual(t *testing.T, label string, got, want []string) {
 }
 
 func TestWave1SearchProcessesBatchesAndEarlyStops(t *testing.T) {
+	t.Parallel()
 	s, st, a, counted := newWave1MCPTestServer(t)
 	seedWave1ProcessHosts(t, st, 25)
 	ctx := context.Background()
@@ -249,6 +250,7 @@ func TestWave1SearchProcessesBatchesAndEarlyStops(t *testing.T) {
 }
 
 func TestWave1SearchProcessesHostnameFallback(t *testing.T) {
+	t.Parallel()
 	s, st, a, _ := newWave1MCPTestServer(t)
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID
@@ -296,6 +298,7 @@ func TestWave1SearchProcessesHostnameFallback(t *testing.T) {
 }
 
 func TestWave1GetAttackPathsTagFilterUsesHostIDs(t *testing.T) {
+	t.Parallel()
 	s, st, a, counted := newWave1MCPTestServer(t)
 	prod := seedGraphHost(t, st, "hst_wave1_prod", "wave1-prod", map[string]string{"env": "prod"}, true)
 	dev := seedGraphHost(t, st, "hst_wave1_dev", "wave1-dev", map[string]string{"env": "dev"}, true)
@@ -348,6 +351,7 @@ func TestWave1GetAttackPathsTagFilterUsesHostIDs(t *testing.T) {
 }
 
 func TestWave1MCPSnapshotProjections(t *testing.T) {
+	t.Parallel()
 	s, st, a, counted := newWave1MCPTestServer(t)
 	host := seedProjectionHost(t, st)
 	token := createKey(t, a, "wave1-reader", auth.ScopeRead)

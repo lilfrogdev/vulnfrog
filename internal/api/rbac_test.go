@@ -16,6 +16,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 type countingStore struct {
@@ -91,11 +92,7 @@ func (c *countingStore) counts() (findings, snapshots, drift int) {
 
 func newRBACTestEnv(t *testing.T) (*testEnv, *countingStore, *sqlite.SQLiteStore) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 
 	counted := &countingStore{Store: st}
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
@@ -114,7 +111,7 @@ func newRBACTestEnv(t *testing.T) (*testEnv, *countingStore, *sqlite.SQLiteStore
 	if err != nil {
 		t.Fatalf("create cookie jar: %v", err)
 	}
-	return &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st}, counted, st
+	return &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}, counted, st
 }
 
 func rbacFinding(hostID, id string, category models.FindingCategory, title, fingerprint string, now time.Time) models.Finding {
@@ -242,12 +239,13 @@ func (e *testEnv) createScopedKey(t *testing.T, name string, scopes []string) st
 }
 
 func TestHostDetailRBACHostsReadOnly(t *testing.T) {
+	t.Parallel()
 	env, counted, st := newRBACTestEnv(t)
 	env.setupAdmin()
 	hostID := seedRBACHost(t, st)
 
 	env.createRole(t, models.DefaultWorkspaceID, "host-reader", []string{models.PermHostsRead})
-	readerClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "reader@example.com", "host-reader", "supersecret")
+	readerClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "reader@example.com", "host-reader")
 	hostsReadKey := env.createScopedKey(t, "hosts-read-only", []string{models.PermHostsRead})
 
 	cases := []struct {
@@ -333,6 +331,7 @@ func TestHostDetailRBACHostsReadOnly(t *testing.T) {
 }
 
 func TestHostDetailRBACHostsAndFindingsRead(t *testing.T) {
+	t.Parallel()
 	env, _, st := newRBACTestEnv(t)
 	env.setupAdmin()
 	hostID := seedRBACHost(t, st)
@@ -373,10 +372,11 @@ func TestHostDetailRBACHostsAndFindingsRead(t *testing.T) {
 }
 
 func TestHostDetailRBACViewerSeesEverything(t *testing.T) {
+	t.Parallel()
 	env, _, st := newRBACTestEnv(t)
 	env.setupAdmin()
 	hostID := seedRBACHost(t, st)
-	viewerClient, _ := env.createWorkspaceUser(t, models.DefaultWorkspaceID, "viewer@example.com", models.SystemRoleViewer, "supersecret")
+	viewerClient, _ := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "viewer@example.com", models.SystemRoleViewer)
 
 	resp, raw := env.rawRequestWithClient(viewerClient, http.MethodGet, "/api/v1/hosts/"+hostID, nil, "")
 	requireStatus(t, resp, http.StatusOK)
