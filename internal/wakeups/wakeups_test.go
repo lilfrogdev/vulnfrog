@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +24,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 var fixedNow = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
@@ -2186,14 +2186,12 @@ func (m *countingMinter) MintCaseWakeupMCPToken(ctx context.Context, workspaceID
 	return token, expiresAt, err
 }
 
+var wakeupsTestDBTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) { return sqlite.Open(path) })
+
 func setupWakeupAuthEnv(t *testing.T) (*auth.LocalAdminAuth, *sqlite.SQLiteStore, string, *models.User) {
 	t.Helper()
 	ctx := context.Background()
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "wakeups-auth.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st, _ := testdb.OpenFile(t, wakeupsTestDBTemplate, "wakeups-auth.db", sqlite.Open)
 	a := auth.NewLocalAdminAuth(st, "test-session-secret-16b", false)
 	const ws = "ws_deleg"
 	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: ws, Name: "Delegation"}); err != nil {

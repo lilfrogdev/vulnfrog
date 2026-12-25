@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -259,31 +261,26 @@ type testEnv struct {
 	svc    *audit.Service
 }
 
+var auditTestDBTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) { return sqlite.Open(path) })
+
 func setupEnv(t *testing.T, clock *testClock) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
 	e := &testEnv{
 		dir:    dir,
-		dbPath: filepath.Join(dir, "vulnfrog.db"),
 		logDir: filepath.Join(dir, "logs"),
 		clock:  clock,
 	}
-	st, err := sqlite.Open(e.dbPath)
-	if err != nil {
-		t.Fatalf("sqlite.Open: %v", err)
-	}
+	st, dbPath := testdb.OpenFile(t, auditTestDBTemplate, "vulnfrog.db", sqlite.Open)
+	e.dbPath = dbPath
 	e.store = st
 	ls, err := logstore.NewParquetStore(e.logDir)
 	if err != nil {
-		st.Close()
 		t.Fatalf("NewParquetStore: %v", err)
 	}
 	e.ls = ls
 	e.svc = audit.NewService(audit.ServiceOptions{Store: e.store, LogStore: e.ls, Now: e.clock.Now})
-	t.Cleanup(func() {
-		_ = e.ls.Close()
-		_ = e.store.Close()
-	})
+	t.Cleanup(func() { _ = e.ls.Close() })
 	return e
 }
 

@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +35,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 var alertsTestServerCertificate tls.Certificate
@@ -2612,13 +2612,11 @@ func TestQueuedAlertsRecheckMaintenanceBeforeDelivery(t *testing.T) {
 	})
 }
 
+var alertsTestDBTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) { return sqlite.Open(path) })
+
 func newAlertSQLite(t *testing.T) *sqlite.SQLiteStore {
 	t.Helper()
-	s, err := sqlite.Open(filepath.Join(t.TempDir(), "alerts.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
+	s, _ := testdb.OpenFile(t, alertsTestDBTemplate, "alerts.db", sqlite.Open)
 	return s
 }
 

@@ -1533,7 +1533,6 @@ func TestHostTokenRotateStdoutClosedPipeSubprocess(t *testing.T) {
 }
 
 func TestHostsRotateTokenStdoutClosedPipeRecovery(t *testing.T) {
-	t.Parallel()
 	token := testAgentToken(3)
 	cases := []struct {
 		name     string
@@ -1585,7 +1584,7 @@ func TestHostsRotateTokenStdoutClosedPipeRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatalf("create stdout pipe: %v", err)
 			}
-			var stderr bytes.Buffer
+			var stderr lockedTestBuffer
 			cmd := exec.Command(os.Args[0], "-test.run=TestHostTokenRotateStdoutClosedPipeSubprocess")
 			cmd.Env = append(os.Environ(),
 				"VULNFROG_TEST_CLOSED_PIPE_HELPER=1",

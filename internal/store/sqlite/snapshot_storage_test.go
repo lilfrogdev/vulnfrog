@@ -18,6 +18,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/cases"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
 
 func openLegacyV22Database(t *testing.T, path string) *sql.DB {
@@ -1504,7 +1505,7 @@ func TestInventoryBlockPruneGC(t *testing.T) {
 func TestInventoryBlockDeleteHostAndWorkspaceCleanup(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	s := newFreshTestStore(t)
+	s, _ := testdb.OpenFile(t, sqliteTestTemplate, "vulnfrog.db", Open)
 	const ws = models.DefaultWorkspaceID
 	const hostID = "h_delete_cleanup"
 	mustHost(t, s, ws, hostID, "delete-host")
@@ -2749,7 +2750,7 @@ func TestGetLatestSnapshotWithInlineRecovery(t *testing.T) {
 func TestSnapshotPruneByteBudgetIncludesInventoryBlocks(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	s := newFreshTestStore(t)
+	s, _ := testdb.OpenFile(t, sqliteTestTemplate, "vulnfrog.db", Open)
 	const ws = models.DefaultWorkspaceID
 	const hostID = "h_prune_block_budget"
 	mustHost(t, s, ws, hostID, hostID)
@@ -3346,7 +3347,7 @@ func TestPruneBatchBoundariesAndSharedBlockCharge(t *testing.T) {
 	}
 	seedOld := func(t *testing.T, prefix string, shared bool) (*SQLiteStore, []string, time.Time) {
 		t.Helper()
-		s := newFreshTestStore(t)
+		s, _ := testdb.OpenFile(t, sqliteTestTemplate, "vulnfrog.db", Open)
 		const ws = models.DefaultWorkspaceID
 		const hostID = "h_prune_batch"
 		mustHost(t, s, ws, hostID, hostID)
