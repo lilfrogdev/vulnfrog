@@ -45,7 +45,7 @@ var completionCommands = []completionItem{
 	{"logs", "Query security logs"},
 	{"fim", "Show file integrity status"},
 	{"runtime", "Show runtime sensor summary or events"},
-	{"enroll", "Create enrollment tokens or approve host pairings"},
+	{"enroll", "Create enrollment tokens, approve pairings, or enroll over SSH"},
 	{"alert", "Manage alert channels and view alert history"},
 	{"wakeup", "Manage agent wakeups and view wakeup history"},
 	{"mcp", "Run stdio MCP bridge for local MCP clients"},
@@ -90,6 +90,7 @@ var completionSubcommands = map[string][]completionItem{
 		{"approve", "Approve a pairing"},
 		{"reject", "Reject a pairing"},
 		{"command", "Print an enrollment command"},
+		{"ssh", "Install and enroll Linux hosts over SSH"},
 	},
 	"compliance": {
 		{"summary", "Show the compliance summary"},

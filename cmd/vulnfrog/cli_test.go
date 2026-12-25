@@ -1489,7 +1489,7 @@ func TestStatusVersionDrift(t *testing.T) {
 
 	code, out, _ := h.run(append([]string{"status"}, base...)...)
 	requireCode(t, code, 0)
-	requireContains(t, out, "Version Drift      1/3 hosts differ from server 0.6.0 (prod-api-2:0.5.2)")
+	requireContains(t, out, "Version Drift      1/3 hosts differ from server 0.6.0 (prod-api-2:0.5.2) - run 'vulnfrog-agent upgrade' or 'vulnfrog enroll ssh --upgrade user@host' (repeat --tag/--enable-* flags)")
 
 	code, out, _ = h.run(append([]string{"status", "--json"}, base...)...)
 	requireCode(t, code, 0)
@@ -1510,6 +1510,165 @@ func TestStatusVersionDrift(t *testing.T) {
 	code, out, _ = h.run(append([]string{"status", "--json"}, base...)...)
 	requireCode(t, code, 0)
 	requireNotContains(t, out, `"version_drift"`)
+}
+
+func TestStatusSignalBeforeDiagnostics(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	posture := strings.Index(out, "Posture: 74/100")
+	findings := strings.Index(out, "Open Findings")
+	top := strings.Index(out, "Top Priority Findings / Attack Paths")
+	footer := strings.Index(out, "Server: ")
+	if posture < 0 || findings < 0 || top < 0 || footer < 0 {
+		t.Fatalf("missing expected sections in status output:\n%s", out)
+	}
+	if !(posture < findings && findings < top && top < footer) {
+		t.Fatalf("expected signal before footer, got posture=%d findings=%d top=%d footer=%d\n%s", posture, findings, top, footer, out)
+	}
+	requireContains(t, out, "(run 'vulnfrog doctor' for diagnostics)")
+	requireNotContains(t, out, " | airgap")
+
+	hub.health.AirgapMode = true
+	code, out, _ = h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, " | airgap  (run 'vulnfrog doctor' for diagnostics)")
+}
+
+func TestStatusLowSignalCallout(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Open Findings      CRITICAL 1   HIGH 2   MEDIUM 1   LOW 0   INFO 0")
+	requireNotContains(t, out, "low-signal")
+
+	hub.overview.FindingCounts = models.SeverityCounts{Critical: 1, High: 2, Medium: 3, Low: 4, Info: 1}
+	code, out, _ = h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Open Findings      CRITICAL 1   HIGH 2   MEDIUM 3   LOW 4   INFO 1 (5 low-signal)")
+}
+
+func TestStatusEmptyFleetGuidance(t *testing.T) {
+	hub := newTestHub(t)
+	hub.hosts = nil
+	hub.overview = models.FleetOverview{}
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "No servers enrolled yet:")
+	requireContains(t, out, "Push over SSH:       vulnfrog enroll ssh user@host (requires a reachable https:// server URL)")
+	requireContains(t, out, "Pull / zero-secret:  vulnfrog enroll command")
+	sshGuide := strings.Index(out, "Push over SSH:       vulnfrog enroll ssh user@host")
+	pullGuide := strings.Index(out, "vulnfrog enroll command")
+	footer := strings.Index(out, "Server: ")
+	if sshGuide < 0 || pullGuide < 0 || footer < 0 || !(sshGuide < pullGuide && pullGuide < footer) {
+		t.Fatalf("unexpected empty fleet guidance ordering:\n%s", out)
+	}
+	requireNotContains(t, out, "Attack Paths")
+	requireNotContains(t, out, "Open Findings")
+	requireNotContains(t, out, "Top Priority Findings / Attack Paths")
+}
+
+func TestStatusSanitizesUntrustedFields(t *testing.T) {
+	hub := newTestHub(t)
+	hub.health.Mode = "prod\x1b[31m\x1b]0;x\x07mode"
+	hub.health.LogDriver = "parquet\x1b[32m\x07"
+	hub.overview.EvidenceConfidence = &models.EvidenceConfidence{
+		Level:          models.EvidenceLevelDegraded,
+		ObservedHosts:  2,
+		TotalHosts:     3,
+		AdvisoryStatus: models.AdvisoryStatusDegraded,
+		Reasons:        []string{"reason\x1b[31m\x07one"},
+	}
+	hub.overview.TopToxicFindings = []models.Finding{{
+		Hostname: "bad\x1b[35m\x1b]0;title\x07host",
+		Severity: models.Severity("\x1b[31mhigh"),
+		Title:    "Evil\x1b[2J\x1b[34mtitle",
+	}}
+
+	for _, tc := range []struct {
+		name    string
+		noColor bool
+	}{
+		{"no color", true},
+		{"color enabled", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCLI(t)
+			h.app.noColor = tc.noColor
+			base := []string{"--url", hub.url(), "--key", "test-key"}
+			code, out, _ := h.run(append([]string{"status"}, base...)...)
+			requireCode(t, code, 0)
+			if strings.Contains(out, "\x07") || strings.Contains(out, "\x1b[31M") || strings.Contains(out, "\x1b[35m") || strings.Contains(out, "\x1b[34m") || strings.Contains(out, "\x1b[32m") {
+				t.Fatalf("status output retained untrusted terminal escape: %q", out)
+			}
+			if tc.noColor && strings.Contains(out, "\x1b") {
+				t.Fatalf("no-color status output retained ANSI escape: %q", out)
+			}
+			plain := stripANSI(out)
+			requireContains(t, plain, "HIGH  badhost - Eviltitle")
+			requireContains(t, plain, "reasonone")
+			requireContains(t, plain, "(prodmode)")
+			requireContains(t, plain, "logs: parquet  (run 'vulnfrog doctor' for diagnostics)")
+			if !tc.noColor {
+				requireContains(t, out, "\x1b[31mHIGH\x1b[0m  badhost - Eviltitle")
+			}
+		})
+	}
+
+	t.Run("server errors strip escapes", func(t *testing.T) {
+		for _, failPath := range []string{"/api/v1/health", "/api/v1/overview"} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == failPath {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"error":"boom\u001b[31m\u001b]0;pwn\u0007err"}`))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"ready","version":"0.19.2","mode":"standard"}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			h := newCLI(t)
+			code, _, errOut := h.run("status", "--url", srv.URL, "--key", "test-key")
+			if code == 0 {
+				t.Fatalf("expected non-zero status exit on %s error", failPath)
+			}
+			if strings.ContainsAny(errOut, "\x1b\x07") {
+				t.Fatalf("stderr for %s retained terminal escape: %q", failPath, errOut)
+			}
+			requireContains(t, errOut, "boomerr")
+		}
+	})
+}
+
+func TestStatusJSONSchemaUnchanged(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"status", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode status json: %v\n%s", err, out)
+	}
+	for _, key := range []string{"health", "overview", "compliance", "runtime", "version_drift"} {
+		if _, ok := payload[key]; !ok {
+			t.Errorf("missing json key %q in %s", key, out)
+		}
+	}
+	if len(payload) != 5 {
+		t.Fatalf("status json keys = %d, want 5: %s", len(payload), out)
+	}
 }
 
 func TestHostsVersionDrift(t *testing.T) {

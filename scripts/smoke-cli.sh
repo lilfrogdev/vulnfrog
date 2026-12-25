@@ -31,7 +31,10 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 "$CLI_BIN" help 2>&1 | grep -q 'maintenance' || fail "vulnfrog help does not advertise the maintenance command"
 "$CLI_BIN" help 2>&1 | grep -q 'scan-gate' || fail "vulnfrog help does not advertise the scan-gate command"
 "$CLI_BIN" cases verify-proof --help >/dev/null || fail "vulnfrog cases verify-proof --help failed"
+"$CLI_BIN" help 2>&1 | grep -Eq '^[[:space:]]*scan[[:space:]]' || fail "vulnfrog help does not advertise the scan command"
 "$CLI_BIN" scan-gate --help >/dev/null || fail "vulnfrog scan-gate --help failed"
+"$CLI_BIN" scan --help >/dev/null || fail "vulnfrog scan --help failed"
+"$CLI_BIN" enroll ssh --help >/dev/null || fail "vulnfrog enroll ssh --help failed"
 "$CLI_BIN" crypto cbom --help >/dev/null || fail "vulnfrog crypto cbom --help failed"
 if "$CLI_BIN" hub >/dev/null 2>&1; then
     fail "the removed hub subcommand still succeeds"
@@ -1063,6 +1066,18 @@ printf '%s\n' "${STATUS_TEXT}" | grep -q 'Version Drift' \
     || fail "vulnfrog status does not surface version drift"
 printf '%s\n' "${STATUS_TEXT}" | grep -q 'worker-edge-3' \
     || fail "vulnfrog status drift summary omits worker-edge-3"
+STATUS_TEXT="${STATUS_TEXT}" python3 - <<'PY' || fail "vulnfrog status ordering or next-step checks failed"
+import os
+text = os.environ["STATUS_TEXT"]
+posture = text.find("Posture:")
+server = text.find("Server:")
+assert posture >= 0, "status missing Posture:"
+assert server >= 0, "status missing Server:"
+assert posture < server, f"Posture: at {posture} is not before Server: at {server}"
+assert "run 'vulnfrog doctor' for diagnostics" in text, "status missing doctor diagnostics hint"
+drift_line = next((line for line in text.splitlines() if "Version Drift" in line), "")
+assert "vulnfrog enroll ssh --upgrade user@host" in drift_line and "repeat --tag/--enable-* flags" in drift_line, f"drift line missing enroll ssh upgrade guidance: {drift_line!r}"
+PY
 "$CLI_BIN" status --json >"${WORK_DIR}/status.json" || fail "vulnfrog status --json failed (version drift check)"
 python3 - "${WORK_DIR}/status.json" <<'PY' || fail "status --json version drift payload invalid"
 import json, sys
@@ -1173,6 +1188,65 @@ printf '%s\n' "${ENROLL_TOKEN_CMD_OUT}" | grep -Fq 'VULNFROG_ENROLL_TOKEN=' \
 if printf '%s\n' "${ENROLL_TOKEN_CMD_OUT}" | grep -Fq -- '--pair'; then
     fail "enroll command --token output must not contain --pair"
 fi
+
+# --- v0.20.0 offline local scan brief and JSON --------------------------------------------
+SCAN_LOCAL_OK=1
+if ! "$CLI_BIN" scan --offline --json >"${WORK_DIR}/scan-local.json" 2>"${WORK_DIR}/scan-local.err"; then
+    case "$(uname -s)" in
+        Linux|Darwin)
+            cat "${WORK_DIR}/scan-local.err" >&2 || true
+            fail "vulnfrog scan --offline --json failed on $(uname -s)"
+            ;;
+        *)
+            if grep -Fq 'no host security evidence collected' "${WORK_DIR}/scan-local.err"; then
+                SCAN_LOCAL_OK=0
+            else
+                cat "${WORK_DIR}/scan-local.err" >&2 || true
+                fail "vulnfrog scan --offline --json failed"
+            fi
+            ;;
+    esac
+fi
+if [ "${SCAN_LOCAL_OK}" = "1" ]; then
+    python3 - "${WORK_DIR}/scan-local.json" <<'PY' || fail "vulnfrog scan --offline --json output invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert isinstance(d, dict), type(d)
+hostname = d.get("hostname")
+assert isinstance(hostname, str) and hostname.strip(), hostname
+score = d.get("posture_score")
+assert isinstance(score, int) and not isinstance(score, bool) and 0 <= score <= 100, score
+assert d.get("mode") == "local", d.get("mode")
+assert d.get("offline") is True, d.get("offline")
+assert isinstance(d.get("top_risks"), list), d.get("top_risks")
+PY
+    "$CLI_BIN" scan --offline >"${WORK_DIR}/scan-local.txt" || fail "vulnfrog scan --offline failed"
+    grep -Fq 'Vulnfrog Security Brief:' "${WORK_DIR}/scan-local.txt" \
+        || fail "scan --offline text brief missing Vulnfrog Security Brief header"
+    grep -Fq 'Posture:' "${WORK_DIR}/scan-local.txt" \
+        || fail "scan --offline text brief missing Posture:"
+fi
+
+# --- v0.20.0 `enroll ssh --dry-run` loopback guard and HTTPS plan -------------------------
+ENROLL_LOOPBACK_CODE=0
+"$CLI_BIN" enroll ssh ops@example.test --dry-run --json >"${WORK_DIR}/enroll-ssh-loopback.out" 2>"${WORK_DIR}/enroll-ssh-loopback.err" \
+    || ENROLL_LOOPBACK_CODE=$?
+[ "${ENROLL_LOOPBACK_CODE}" -eq 2 ] \
+    || fail "enroll ssh --dry-run loopback guard exited ${ENROLL_LOOPBACK_CODE}, want 2"
+grep -qi 'loopback' "${WORK_DIR}/enroll-ssh-loopback.err" \
+    || fail "enroll ssh loopback rejection missing loopback diagnostic: $(cat "${WORK_DIR}/enroll-ssh-loopback.err")"
+"$CLI_BIN" enroll ssh --url "https://vf.example.test" ops@example.test --dry-run --json >"${WORK_DIR}/enroll-ssh-dryrun.json" \
+    || fail "vulnfrog enroll ssh --dry-run --json failed"
+python3 - "${WORK_DIR}/enroll-ssh-dryrun.json" <<'PY' || fail "enroll ssh dry-run JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("dry_run") is True, d
+assert d.get("server_url") == "https://vf.example.test", d
+hosts = d.get("hosts") or []
+assert len(hosts) == 1, hosts
+assert hosts[0].get("target") == "ops@example.test", hosts[0]
+assert hosts[0].get("state") == "planned", hosts[0]
+PY
 
 # --- v0.7.0 MCP client configuration: OAuth default + api-key fallback -----------------------
 for client in claude codex opencode antigravity pi t3-code; do

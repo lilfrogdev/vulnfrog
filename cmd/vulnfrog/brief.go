@@ -159,14 +159,15 @@ func BuildSecurityBrief(in SecurityBriefInput) SecurityBrief {
 		limit = min(limit, in.TopN)
 	}
 	if mode == "ssh" && target != "" {
-		deployCmd := fmt.Sprintf("vulnfrog setup --deploy %s --install-agent", target)
+		sshFlags := ""
 		if in.SSHPort > 0 && in.SSHPort != 22 {
-			deployCmd += " --ssh-port " + strconv.Itoa(in.SSHPort)
+			sshFlags += " --ssh-port " + strconv.Itoa(in.SSHPort)
 		}
 		if id := strings.TrimSpace(in.SSHIdentity); id != "" {
-			deployCmd += " --ssh-identity " + posixQuote(id)
+			sshFlags += " --ssh-identity " + posixQuote(id)
 		}
-		nextStep = fmt.Sprintf("continuous monitoring on %s -> %s", target, deployCmd)
+		nextStep = fmt.Sprintf("continuous monitoring on %s -> vulnfrog enroll ssh %s%s (new host; repeat --tag/--enable-* if already enrolled, or deploy a hub: vulnfrog setup --deploy %s --install-agent --base-url https://<domain>%s)",
+			target, target, sshFlags, target, sshFlags)
 	}
 	return SecurityBrief{Hostname: hostname, Target: target, Mode: mode, Offline: in.Offline, Advisories: in.Advisories, CollectedAt: in.CollectedAt, PostureScore: min(max(posture, 0), 100), RiskLevel: risk, Counts: counts, Checks: checks, TopRisks: append([]BriefRisk{}, all[:limit]...), TotalRisks: len(all), NextStep: nextStep, Notes: in.Notes}
 }

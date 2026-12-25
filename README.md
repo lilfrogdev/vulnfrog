@@ -21,20 +21,70 @@ Vulnfrog turns your Linux servers, configurations, and runtime activity into liv
 
 ## Quickstart
 
+**1. Install** the CLI and server (Linux and macOS):
+
 ```sh
-# Install CLI and server (Linux and macOS)
 curl -fsSL https://vulnfrog.com/install.sh | sh
+```
 
-# Run a local server on loopback
-export VULNFROG_SESSION_SECRET=$(openssl rand -hex 32)
-vulnfrog server init --db ./vulnfrog.db --base-url http://127.0.0.1:8080 --email ops@example.com
-vulnfrog serve --db ./vulnfrog.db --listen 127.0.0.1:8080 --base-url http://127.0.0.1:8080
+**2. Instant read-only scan** (zero setup, zero daemon, nothing left behind; `vulnfrog scan` requires `v0.20.0+`):
 
-# Or deploy to a VPS over SSH with built-in Let's Encrypt TLS
-# (v0.20.0+ adds --profile vps-web for hardened defaults and local agent install)
+```sh
+vulnfrog scan                       # v0.20.0+: read-only local posture + CVE brief
+vulnfrog scan ops@web-1             # v0.20.0+: read-only SSH scan, nothing installed on target
+```
+
+`--offline` disables OSV advisory lookups (remote SSH targets still connect over SSH, and local Docker inspection tries the local socket first before falling back to the active Docker CLI context). Add `--json` for scripts or agents. On `v0.19.2` and earlier, `vulnfrog scan` is unavailable; install a `v0.20.0+` release or continue to step 3.
+
+**3. Continuous monitoring** (pick your topology):
+
+Single VPS (server; `v0.19.2`-compatible line):
+
+```sh
 vulnfrog setup --deploy ops@vps --tls acme \
   --base-url https://vulnfrog.example.com --email ops@example.com
+# v0.20.0+: add --profile vps-web for hardened defaults and a local agent:
+# vulnfrog setup --deploy ops@vps --profile vps-web --tls acme \
+#   --base-url https://vulnfrog.example.com --email ops@example.com
+```
+
+Dedicated Hub + remote SSH fleet (`v0.20.0+` for `--profile vps-web`, `--enroll`, and `vulnfrog enroll ssh`):
+
+```sh
+vulnfrog setup --deploy ops@hub --profile vps-web --skip-agent-install \
+  --enroll ops@web-1 --enroll ops@db-1 --tls acme \
+  --base-url https://vulnfrog.example.com --email ops@example.com
+# Add more hosts later over SSH:
+vulnfrog enroll ssh ops@web-2 --tag env=prod
+```
+
+**Local loopback** (no TLS, single host):
+
+```sh
+vulnfrog setup --mode local
+vulnfrog serve --config ./vulnfrog-local/server.yaml
+vulnfrog login http://127.0.0.1:8080
+```
+
+**Docker Compose** (generates `./vulnfrog-docker` with `.env`, `server.yaml`, and `docker-compose.yml`; put an HTTPS reverse proxy in front before remote access):
+
+```sh
+vulnfrog setup --mode docker
+cd vulnfrog-docker
+sudo chown -R 65532:65532 data server.yaml
+docker compose run --rm --entrypoint /vulnfrog vulnfrog server init --config /data/server.yaml --email ops@example.com
+docker compose up -d
+```
+
+**Remote pull / zero-secret pairing** (requires a reachable `https://` server URL, for example after deploying with ACME, Caddy, Tailscale Serve, Docker behind a reverse proxy, or Helm):
+
+```sh
 vulnfrog login https://vulnfrog.example.com
+vulnfrog enroll command
+# Run the printed command on the Linux host, then approve the displayed code:
+vulnfrog enroll approve PAIR-XXXX             # add --wait on v0.20.0+ for the first snapshot and risk brief
+
+# Optional for coding agents:
 vulnfrog mcp-config --write --client claude
 ```
 
@@ -70,6 +120,9 @@ Follow https://vulnfrog.com/setup.md to deploy Vulnfrog and enroll my servers.
 ## Common Commands
 
 ```sh
+vulnfrog scan                           # (v0.20.0+) zero-setup read-only local security brief
+vulnfrog scan ops@web-1                 # (v0.20.0+) zero-setup read-only SSH security brief
+vulnfrog enroll ssh ops@web-1 --tag env=prod  # (v0.20.0+) push-install and enroll Linux hosts over SSH
 vulnfrog status                         # fleet posture and at-risk hosts
 vulnfrog paths explain web-01           # host attack graph and ranked fixes
 vulnfrog cases list --state open        # open remediation cases and verification status
