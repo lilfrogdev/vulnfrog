@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 )
 
 const (
@@ -124,22 +125,40 @@ func ControlsForRule(ruleID, category string) []string {
 }
 
 func SLADaysForFinding(sev models.Severity, kev bool) int {
-	if kev {
-		return 15
-	}
+	return SLADaysForFindingWithPolicy(sev, kev, nil)
+}
+
+func SLADaysForFindingWithPolicy(sev models.Severity, kev bool, policy *models.Policy) int {
+	sla := notification.EffectiveSLAPolicy(policy)
+	var sevDays int
 	switch sev {
-	case models.SeverityCritical, models.SeverityHigh:
-		return 30
+	case models.SeverityCritical:
+		sevDays = sla.Critical
+	case models.SeverityHigh:
+		sevDays = sla.High
 	case models.SeverityMedium:
-		return 90
+		sevDays = sla.Medium
 	case models.SeverityLow:
-		return 180
-	default:
-		return 0
+		sevDays = sla.Low
 	}
+	if kev {
+		if sevDays > 0 {
+			return min(sla.KEV, sevDays)
+		}
+		return sla.KEV
+	}
+	return sevDays
+}
+
+func SLADueSoonWindow(policy *models.Policy) time.Duration {
+	return time.Duration(notification.EffectiveSLAPolicy(policy).DueSoon) * 24 * time.Hour
 }
 
 func EnrichFindingCompliance(f *models.Finding, now time.Time, isKEV func(cveID string) bool) {
+	EnrichFindingComplianceWithPolicy(f, nil, now, isKEV)
+}
+
+func EnrichFindingComplianceWithPolicy(f *models.Finding, policy *models.Policy, now time.Time, isKEV func(cveID string) bool) {
 	if f == nil {
 		return
 	}
@@ -158,7 +177,7 @@ func EnrichFindingCompliance(f *models.Finding, now time.Time, isKEV func(cveID 
 			}
 		}
 	}
-	slaDays := SLADaysForFinding(f.Severity, f.KEV)
+	slaDays := SLADaysForFindingWithPolicy(f.Severity, f.KEV, policy)
 	if slaDays <= 0 || f.FirstSeenAt.IsZero() {
 		f.SLADays = 0
 		f.SLADueAt = nil
@@ -178,7 +197,7 @@ func EnrichFindingCompliance(f *models.Finding, now time.Time, isKEV func(cveID 
 		f.SLAStatus = models.SLAStatusOverdue
 	case f.KEV:
 		f.SLAStatus = models.SLAStatusKEVUrgent
-	case remaining <= 7*24*time.Hour:
+	case remaining <= SLADueSoonWindow(policy):
 		f.SLAStatus = models.SLAStatusDueSoon
 	default:
 		f.SLAStatus = models.SLAStatusOnTrack
@@ -186,8 +205,12 @@ func EnrichFindingCompliance(f *models.Finding, now time.Time, isKEV func(cveID 
 }
 
 func EnrichFindingsCompliance(findings []models.Finding, now time.Time, isKEV func(cveID string) bool) {
+	EnrichFindingsComplianceWithPolicy(findings, nil, now, isKEV)
+}
+
+func EnrichFindingsComplianceWithPolicy(findings []models.Finding, policy *models.Policy, now time.Time, isKEV func(cveID string) bool) {
 	for i := range findings {
-		EnrichFindingCompliance(&findings[i], now, isKEV)
+		EnrichFindingComplianceWithPolicy(&findings[i], policy, now, isKEV)
 	}
 }
 

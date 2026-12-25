@@ -171,7 +171,11 @@ func (s *FleetService) GetOverviewWithOptions(ctx context.Context, workspaceID s
 			o.FindingCounts = overview.Counts
 			o.ToxicComboCount = overview.ToxicComboCount
 			o.TopToxicFindings = auth.FilterFindings(overview.TopToxicFindings, p)
-			analyzer.EnrichFindingsCompliance(o.TopToxicFindings, now, s.opts.IsKEV)
+			policy, err := loadWorkspacePolicy(ctx, s.opts.Store, workspaceID)
+			if err != nil {
+				return models.FleetOverview{}, err
+			}
+			analyzer.EnrichFindingsComplianceWithPolicy(o.TopToxicFindings, policy, now, s.opts.IsKEV)
 		}
 	}
 	if p.CanReadSnapshot {

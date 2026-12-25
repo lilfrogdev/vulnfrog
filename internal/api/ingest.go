@@ -1155,12 +1155,17 @@ func (s *Server) autoResolveStaleSSHBruteforce(ctx context.Context, workspaceID 
 	if !authoritative || exposed {
 		return host
 	}
+	policy, err := s.loadWorkspacePolicy(ctx, workspaceID)
+	if err != nil {
+		log.Printf("api: load workspace policy for SSH auto-resolve: %v", err)
+		return host
+	}
 	findings, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID, Category: models.CategoryLogs, Status: models.FindingStatusOpen})
 	if err != nil {
 		log.Printf("api: list SSH brute-force findings: %v", err)
 		return host
 	}
-	cutoff := now.UTC().Add(-analyzer.SSHBruteforceQuietWindow)
+	cutoff := now.UTC().Add(-analyzer.SSHBruteforceQuietWindowForPolicy(policy))
 	candidates := make([]models.Finding, 0, len(findings))
 	for _, f := range findings {
 		if f.RuleID != analyzer.RuleLogsSSHBruteforce {

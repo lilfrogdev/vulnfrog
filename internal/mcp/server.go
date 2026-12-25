@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,15 +21,18 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/audit"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
@@ -236,9 +241,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodDelete:
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-	case http.MethodGet:
-		w.Header().Set("Allow", "POST, DELETE")
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	case http.MethodPost:
 		s.handlePost(w, r, principal)
 	default:
@@ -264,10 +266,7 @@ func (s *Server) authenticate(r *http.Request) (*auth.Principal, error) {
 		}
 		return nil, auth.ErrUnauthorized
 	}
-	if principal == nil {
-		return nil, auth.ErrUnauthorized
-	}
-	if principal.Kind == auth.PrincipalAgent {
+	if principal == nil || principal.Kind == auth.PrincipalAgent {
 		return nil, auth.ErrUnauthorized
 	}
 	return principal, nil
@@ -472,16 +471,9 @@ func (s *Server) recordAudit(ctx context.Context, p *auth.Principal, action, res
 	if p == nil {
 		return
 	}
-	actor := "system"
-	switch {
-	case strings.TrimSpace(p.Email) != "":
-		actor = strings.TrimSpace(p.Email)
-	case strings.TrimSpace(p.Name) != "":
-		actor = strings.TrimSpace(p.Name)
-	case strings.TrimSpace(p.ClientID) != "":
-		actor = strings.TrimSpace(p.ClientID)
-	case strings.TrimSpace(p.ID) != "":
-		actor = strings.TrimSpace(p.ID)
+	actor := firstNonEmpty(p.Email, p.Name, p.ClientID, p.ID)
+	if actor == "" {
+		actor = "system"
 	}
 	actorID := p.UserID
 	if actorID == "" {
@@ -532,433 +524,232 @@ func (s *Server) buildToolList() []map[string]any {
 }
 
 func (s *Server) registerTools() {
+	s.register("list_hosts", "List hosts in the workspace with status, posture score, finding counts, and heartbeat timestamps, optionally filtered by AWS-style host tags.", models.PermHostsRead, objectSchema(map[string]any{
+		"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+	}), s.listHosts)
+	s.register("get_host_detail", "Return a host with its latest and previous snapshot, findings, computed attack surface, and recent drift. Pass compact: true for routine agent triage to get snapshot summaries and compact findings instead of full payloads.", models.PermHostsRead, objectSchema(map[string]any{
+		"host_id":           stringSchema("Host ID to inspect."),
+		"detail":            stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
+		"compact":           boolSchema("When true, replace full snapshots with metadata summaries and return compact active findings and drift (recommended for routine triage)."),
+		"include_snapshots": boolSchema("Include full latest_snapshot and previous_snapshot payloads (defaults to true when compact is false, false when compact is true)."),
+	}, "host_id"), s.getHostDetail)
+	s.register("get_attack_surface", "List public listeners and exposure risk across hosts, optionally filtered by host, severity, or free-text query.", models.PermHostsRead, objectSchema(map[string]any{
+		"host_id":  stringSchema("Only include entries for this host ID."),
+		"severity": enumSchema("Only include entries with this exposure risk.", "critical", "high", "medium", "low", "info"),
+		"query":    stringSchema("Case-insensitive text matched against host, process, container, and summary."),
+	}), s.getAttackSurface)
+	s.register("get_attack_paths", "Return ranked multi-layer security context graph attack paths across the fleet (combining internet exposure, CVEs/KEV/EPSS, misconfigurations, stale loaded libraries, and recent eBPF runtime signals), optionally filtered by host tags, host_id, severity, or limit.", models.PermFindingsRead, objectSchema(map[string]any{
+		"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."), "host_id": stringSchema("Optional host ID or hostname to restrict attack paths to a single host."),
+		"severity": enumSchema("Optional minimum or exact severity filter.", "critical", "high", "medium", "low"), "limit": integerSchema("Maximum number of attack paths to return.", 1),
+		"detail": stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."), "compact": boolSchema("When true, omit full node/edge graphs and return bounded path summaries (alias for detail='summary')."),
+	}), s.getAttackPaths)
 	s.add(&tool{
-		name:        "list_hosts",
-		description: "List hosts in the workspace with status, posture score, finding counts, and heartbeat timestamps, optionally filtered by AWS-style host tags.",
-		inputSchema: objectSchema(map[string]any{
-			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
-		}),
-		perm: models.PermHostsRead,
-		run:  s.listHosts,
-	})
-	s.add(&tool{
-		name:        "get_host_detail",
-		description: "Return a host with its latest and previous snapshot, findings, computed attack surface, and recent drift. Pass compact: true for routine agent triage to get snapshot summaries and compact findings instead of full payloads.",
-		inputSchema: objectSchema(map[string]any{
-			"host_id":           stringSchema("Host ID to inspect."),
-			"detail":            stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
-			"compact":           boolSchema("When true, replace full snapshots with metadata summaries and return compact active findings and drift (recommended for routine triage)."),
-			"include_snapshots": boolSchema("Include full latest_snapshot and previous_snapshot payloads (defaults to true when compact is false, false when compact is true)."),
-		}, "host_id"),
-		perm: models.PermHostsRead,
-		run:  s.getHostDetail,
-	})
-	s.add(&tool{
-		name:        "get_attack_surface",
-		description: "List public listeners and exposure risk across hosts, optionally filtered by host, severity, or free-text query.",
-		inputSchema: objectSchema(map[string]any{
-			"host_id":  stringSchema("Only include entries for this host ID."),
-			"severity": enumSchema("Only include entries with this exposure risk.", "critical", "high", "medium", "low", "info"),
-			"query":    stringSchema("Case-insensitive text matched against host, process, container, and summary."),
-		}),
-		perm: models.PermHostsRead,
-		run:  s.getAttackSurface,
-	})
-	s.add(&tool{
-		name:        "get_attack_paths",
-		description: "Return ranked multi-layer security context graph attack paths across the fleet (combining internet exposure, CVEs/KEV/EPSS, misconfigurations, stale loaded libraries, and recent eBPF runtime signals), optionally filtered by host tags, host_id, severity, or limit.",
-		inputSchema: objectSchema(map[string]any{
-			"tags":     configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
-			"host_id":  stringSchema("Optional host ID or hostname to restrict attack paths to a single host."),
-			"severity": enumSchema("Optional minimum or exact severity filter.", "critical", "high", "medium", "low"),
-			"limit":    integerSchema("Maximum number of attack paths to return.", 1),
-			"detail":   stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
-			"compact":  boolSchema("When true, omit full node/edge graphs and return bounded path summaries (alias for detail='summary')."),
-		}),
-		perm: models.PermFindingsRead,
-		run:  s.getAttackPaths,
-	})
-	s.add(&tool{
-		name:        "explain_host_risk",
-		description: "Return a single host's security context graph, ranked attack paths, risk level summary, and prioritized remediation steps.",
-		inputSchema: objectSchema(map[string]any{
+		name: "explain_host_risk", description: "Return a single host's security context graph, ranked attack paths, risk level summary, and prioritized remediation steps.", inputSchema: objectSchema(map[string]any{
 			"host_id": stringSchema("Host ID or hostname to explain."),
 		}, "host_id"),
 		perm:     models.PermHostsRead,
-		allPerms: []string{models.PermFindingsRead},
-		run:      s.explainHostRisk,
+		allPerms: []string{models.PermFindingsRead}, run: s.explainHostRisk,
 	})
+	s.register("list_findings", "List findings, optionally filtered by host, severity, status, category, text, host tags, or result limit.", models.PermFindingsRead, objectSchema(map[string]any{
+		"host_id":  stringSchema("Only include findings for this host ID."),
+		"severity": enumSchema("Only include findings with this severity.", "critical", "high", "medium", "low", "info"),
+		"status":   enumSchema("Only include findings with this status.", "open", "suppressed", "resolved"),
+		"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls", "compliance", "fim", "logs", "runtime"),
+		"query":    stringSchema("Case-insensitive text matched against finding fields."),
+		"limit":    integerSchema("Maximum number of findings to return.", 1),
+		"tags":     configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+	}), s.listFindings)
+	s.register("search_inventory", "Search indexed packages, container images, active services, or running processes across the fleet.", models.PermHostsRead, objectSchema(map[string]any{
+		"type":        enumSchema("Asset type to search.", "packages", "containers", "services", "processes"),
+		"query":       stringSchema("Case-insensitive substring matched against relevant asset fields."),
+		"host_id":     stringSchema("Only include results for this host ID."),
+		"public_only": boolSchema("Only include publicly exposed containers and services."),
+		"limit":       integerSchema("Maximum number of results to return, default 200.", 1),
+	}), s.searchInventory)
+	s.register("assess_cve", "Assess whether a CVE/GHSA or Zero-Day package/image/service/port is present and exploitable across the fleet, returning a 4-tier per-host verdict (exploitable_now, internal_only, present_mitigated, not_affected), concrete evidence, amplifiers, and patch commands.", models.PermFindingsRead, objectSchema(map[string]any{
+		"cve_id":     stringSchema("CVE or GHSA identifier, for example CVE-2024-6387."),
+		"package":    stringSchema("Zero-Day or raw package name to match."),
+		"version_lt": stringSchema("Version ceiling for Zero-Day package mode; installed versions below it are vulnerable."),
+		"image":      stringSchema("Container image substring to match."),
+		"service":    stringSchema("Service or process name to match."),
+		"port":       integerSchema("Listening port to match.", 1),
+	}), s.assessCVE)
+	s.register("get_host_drift", "Return recent drift events for a host, newest first.", models.PermHostsRead, objectSchema(map[string]any{
+		"host_id": stringSchema("Host ID to inspect."),
+		"limit":   integerSchema("Maximum number of drift events to return, default 50.", 1),
+	}, "host_id"), s.getHostDrift)
+	s.register("create_enrollment_token", "Issue a one-time enrollment token and a secure install command for onboarding a new host.", models.PermHostsEnroll, objectSchema(map[string]any{
+		"label":       stringSchema("Human-readable label for the host being enrolled."),
+		"ttl_minutes": map[string]any{"type": "integer", "description": "Token lifetime in minutes, default 15, max 10080 (168h).", "minimum": 1, "maximum": 10080},
+		"ttl_hours":   integerSchema("Token lifetime in hours (legacy, max 168).", 1),
+	}), s.createEnrollmentToken)
+	s.register("get_agent_install_command", "Build a copy-paste install command for enrolling a remote Linux host, with tailored /install.sh flags, AWS-style tags, and zero-secret pairing or a one-time enrollment token.", models.PermHostsEnroll, objectSchema(map[string]any{
+		"enable_logs": boolSchema("Enable security log shipping (--enable-logs)."), "enable_ebpf": boolSchema("Enable the Linux CO-RE eBPF runtime sensor (--enable-ebpf)."),
+		"canary_paths": stringArraySchema("Canary trap paths to monitor (--canary-path)."), "fim_paths": stringArraySchema("Additional file integrity monitoring paths (--fim-path)."),
+		"tags": configSchema("Baseline host tags emitted as --tag k=v flags."), "log_paths": stringArraySchema("Log paths as auth|audit|firewall=/abs/path (--log-path)."),
+		"auth_log_paths": stringArraySchema("Auth log paths (--log-path auth=...)."), "audit_log_paths": stringArraySchema("Audit log paths (--log-path audit=...)."),
+		"firewall_log_paths": stringArraySchema("Firewall log paths (--log-path firewall=...)."), "tls_paths": stringArraySchema("TLS certificate paths (--tls-paths)."),
+		"tls_endpoints": stringArraySchema("TLS endpoints to probe (--tls-endpoints)."), "use_default_tls_paths": boolSchema("Use default TLS certificate paths."),
+		"interval": stringSchema("Inventory scan interval duration (--interval)."), "inventory_interval": stringSchema("Inventory interval duration (--inventory-interval)."),
+		"heartbeat": stringSchema("Heartbeat interval duration (--heartbeat)."), "logs_interval": stringSchema("Log collection interval duration (--logs-interval)."),
+		"runtime_interval": stringSchema("eBPF runtime interval duration (--runtime-interval)."), "log_cursor_file": stringSchema("Managed log cursor file path (--log-cursor)."),
+		"journald_fallback": boolSchema("Enable journald fallback (--journald-fallback)."), "log_max_bytes": map[string]any{"type": "integer", "description": "Max log batch bytes (--log-max-bytes)."},
+		"log_max_events": map[string]any{"type": "integer", "description": "Max log batch events (--log-max-events)."}, "docker_socket": stringSchema("Docker socket path (--docker-socket)."),
+		"podman_socket": stringSchema("Podman socket path (--podman-socket)."), "retain_process_args": boolSchema("Retain full process arguments (--retain-process-args)."),
+		"tls_min_version": stringSchema("Minimum TLS version (--agent-tls-min-version)."), "replace_config": boolSchema("Replace existing agent config (--replace-agent-config)."),
+		"use_enroll_token": boolSchema("When false (default) generate a zero-secret --pair command; when true mint a one-time enrollment token."),
+		"label":            stringSchema("Human-readable label for the token when use_enroll_token is true."), "ttl_minutes": map[string]any{"type": "integer", "description": "Token lifetime in minutes when use_enroll_token is true, default 15, max 10080.", "minimum": 1, "maximum": 10080},
+	}), s.getAgentInstallCommand)
+	s.register("set_host_tags", "Replace or patch the server-managed AWS-style tags on a host.", models.PermHostsEnroll, objectSchema(map[string]any{
+		"host_id": stringSchema("Host ID to tag."),
+		"tags":    configSchema("Replace all server-managed tags on the host; cannot be combined with set/unset."),
+		"set":     configSchema("Add or override server-managed tags."),
+		"unset":   stringArraySchema("Tag keys to remove."),
+	}, "host_id"), s.setHostTags)
+	s.register("get_fleet_overview", "Return the fleet posture dashboard: posture score, online/offline hosts, open finding counts, exposed ports, toxic combos, pending async analyses, top toxic findings, and recent drift. Pass compact: true for routine agent triage to keep payloads small.", models.PermHostsRead, objectSchema(map[string]any{
+		"tags":        configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+		"detail":      stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
+		"compact":     boolSchema("When true, return a compact posture summary with trimmed top_toxic_findings and recent_drift (recommended for routine triage)."),
+		"drift_limit": map[string]any{"type": "integer", "description": "Maximum number of recent drift events to return (0-50; defaults to 5 when compact is true, 15 otherwise).", "minimum": 0, "maximum": 50},
+	}), s.getFleetOverview)
+	s.register("suppress_finding", "Record accepted risk for a finding fingerprint with a reason and optional expiry.", models.PermFindingsSuppress, objectSchema(map[string]any{
+		"fingerprint":   stringSchema("Finding fingerprint to suppress."),
+		"reason":        stringSchema("Why the finding is being accepted as risk."),
+		"host_id":       stringSchema("Restrict the suppression to this host ID."),
+		"expires_hours": integerSchema("Hours until the suppression expires; omit for no expiry.", 1),
+	}, "fingerprint"), s.suppressFinding)
+	s.register("unsuppress_finding", "Remove a suppression by fingerprint and reopen the affected findings.", models.PermFindingsSuppress, objectSchema(map[string]any{
+		"fingerprint": stringSchema("Finding fingerprint to unsuppress."),
+	}, "fingerprint"), s.unsuppressFinding)
+	s.register("list_alert_channels", "List configured Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels with secrets masked.", models.PermAlertsRead, objectSchema(map[string]any{}), s.listAlertChannels)
+	s.register("upsert_alert_channel", "Create or update an alert channel and return the stored channel with secrets masked.", models.PermAlertsWrite, objectSchema(map[string]any{
+		"id":           stringSchema("Existing channel ID to update; omit to create a channel."),
+		"name":         stringSchema("Display name for the channel."),
+		"type":         enumSchema("Delivery type.", "discord", "slack", "telegram", "email", "pagerduty", "webhook"),
+		"enabled":      boolSchema("Whether the channel is active."),
+		"min_severity": enumSchema("Minimum severity that triggers an alert. Omit to inherit the workspace policy default_alert_severity (default high).", "critical", "high", "medium", "low", "info"),
+		"config":       configSchema("Type-specific configuration such as webhook URLs, bot tokens, routing keys, or SMTP settings."),
+		"host_tags":    nullableConfigSchema("Only route findings from hosts matching these tags; null or {} clears."), "categories": nullableStringArraySchema("Only route these finding categories; null or [] clears."),
+		"cooldown_minutes": map[string]any{"type": []string{"integer", "null"}, "description": "Per-channel cooldown minutes; null clears to inherit workspace default."}, "timeout_seconds": map[string]any{"type": []string{"integer", "null"}, "description": "Delivery timeout seconds; null clears."},
+		"payload_mode": nullableEnumSchema("Payload format; null or empty clears.", "standard", "compact"), "clear_host_tags": boolSchema("Clear existing route host_tags."), "clear_categories": boolSchema("Clear existing route categories."),
+	}, "name", "type", "config"), s.upsertAlertChannel)
+	s.register("get_policy", "Return alert thresholds, certificate windows, heartbeat timeout, and OSV settings.", models.PermComplianceRead, objectSchema(map[string]any{}), s.getPolicy)
+	s.register("update_policy", "Merge fields onto the current policy and return the saved policy.", models.PermCompliancePolicy, objectSchema(map[string]any{
+		"min_alert_severity":         enumSchema("Minimum severity that triggers alerts.", "critical", "high", "medium", "low", "info"),
+		"default_alert_severity":     enumSchema("Default minimum severity inherited by new alert channels and agent wakeups when min_severity is omitted.", "critical", "high", "medium", "low"),
+		"alert_cooldown_minutes":     integerSchema("Minutes between repeat alerts for the same fingerprint.", 0),
+		"cert_warn_days":             integerSchema("Days before certificate expiry to warn.", 0),
+		"cert_high_days":             integerSchema("Days before certificate expiry to raise a high finding.", 0),
+		"heartbeat_offline_mins":     integerSchema("Minutes without a heartbeat before a host is offline.", 0),
+		"enable_osv":                 boolSchema("Enable OSV vulnerability lookups."),
+		"fedramp_mode":               boolSchema("Enable FedRAMP compliance severity elevations and ConMon mode."),
+		"compliance_baseline":        enumSchema("Compliance baseline profile.", "standard", "fedramp_moderate", "fedramp_high", "stig"),
+		"fapolicyd_policy":           enumSchema("Application allowlisting (fapolicyd) posture policy.", "off", "auto", "required"),
+		"runtime_allowlist":          stringArraySchema("eBPF runtime allowlist entries; replaced wholesale when provided."),
+		"default_triage_prompt":      stringSchema("Default prompt used when triaging findings."),
+		"canary_paths":               stringArraySchema("eBPF canary trap paths; normalized and replaced wholesale when provided."),
+		"enforce_min_alert_severity": boolSchema("Enforce min_alert_severity as a floor for alert and wakeup routing."),
+		"storm":                      nullableObjectSchema(map[string]any{"window_seconds": integerSchema("Storm window seconds.", 10), "threshold": integerSchema("Storm event threshold.", 2), "pause_seconds": integerSchema("Storm pause seconds.", 30)}),
+		"notification_max_attempts":  map[string]any{"type": []string{"integer", "null"}, "description": "Max delivery attempts; null clears."}, "notification_retry_seconds": map[string]any{"type": []string{"integer", "null"}, "description": "Retry delay seconds; null clears."},
+		"verification_freshness_minutes": map[string]any{"type": []string{"integer", "null"}, "description": "Verification freshness minutes; null clears."}, "additional_sensitive_ports": map[string]any{"type": []string{"array", "null"}, "description": "Additional sensitive ports; null or [] clears.", "items": map[string]any{"type": "integer"}},
+		"scan_gate":            nullableObjectSchema(map[string]any{"fail_on": enumSchema("Minimum severity that fails a scan.", "critical", "high", "medium", "low"), "fail_on_kev": boolSchema("Fail when KEV findings are present."), "fail_on_unknown": boolSchema("Fail on unknown fix status."), "exceptions": map[string]any{"type": "array", "description": "Scan gate exceptions.", "items": map[string]any{"type": "object"}}}),
+		"sla_days":             nullableObjectSchema(map[string]any{"kev": integerSchema("KEV SLA days.", 1), "critical": integerSchema("Critical SLA days.", 1), "high": integerSchema("High SLA days.", 1), "medium": integerSchema("Medium SLA days.", 1), "low": integerSchema("Low SLA days.", 1), "due_soon": integerSchema("Due soon window days.", 1)}),
+		"ssh_failed_threshold": map[string]any{"type": []string{"integer", "null"}, "description": "Failed SSH attempts threshold; null clears."}, "ssh_quiet_hours": map[string]any{"type": []string{"integer", "null"}, "description": "SSH alert quiet hours; null clears."},
+		"require_suppression_reason": boolSchema("Require a reason when suppressing findings."), "max_suppression_hours": map[string]any{"type": []string{"integer", "null"}, "description": "Maximum suppression lifetime hours; null clears."},
+	}), s.updatePolicy)
+	s.register("get_compliance_summary", "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP readiness and ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix, optionally filtered by host tags. Pass compact: true for routine agent triage to keep payloads small.", models.PermComplianceRead, objectSchema(map[string]any{
+		"tags":    configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
+		"detail":  stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
+		"compact": boolSchema("When true, return readiness summary, control family counts, non-passing controls only, and top urgent SLA items without passing control metadata (recommended for routine triage)."),
+	}), s.getComplianceSummary)
 	s.add(&tool{
-		name:        "list_findings",
-		description: "List findings, optionally filtered by host, severity, status, category, text, host tags, or result limit.",
-		inputSchema: objectSchema(map[string]any{
-			"host_id":  stringSchema("Only include findings for this host ID."),
-			"severity": enumSchema("Only include findings with this severity.", "critical", "high", "medium", "low", "info"),
-			"status":   enumSchema("Only include findings with this status.", "open", "suppressed", "resolved"),
-			"category": enumSchema("Only include findings in this category.", "exposure", "toxic_combo", "ssh", "firewall", "docker", "cve", "tls", "compliance", "fim", "logs", "runtime"),
-			"query":    stringSchema("Case-insensitive text matched against finding fields."),
-			"limit":    integerSchema("Maximum number of findings to return.", 1),
-			"tags":     configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
-		}),
-		perm: models.PermFindingsRead,
-		run:  s.listFindings,
-	})
-	s.add(&tool{
-		name:        "search_inventory",
-		description: "Search indexed packages, container images, active services, or running processes across the fleet.",
-		inputSchema: objectSchema(map[string]any{
-			"type":        enumSchema("Asset type to search.", "packages", "containers", "services", "processes"),
-			"query":       stringSchema("Case-insensitive substring matched against relevant asset fields."),
-			"host_id":     stringSchema("Only include results for this host ID."),
-			"public_only": boolSchema("Only include publicly exposed containers and services."),
-			"limit":       integerSchema("Maximum number of results to return, default 200.", 1),
-		}),
-		perm: models.PermHostsRead,
-		run:  s.searchInventory,
-	})
-	s.add(&tool{
-		name:        "assess_cve",
-		description: "Assess whether a CVE/GHSA or Zero-Day package/image/service/port is present and exploitable across the fleet, returning a 4-tier per-host verdict (exploitable_now, internal_only, present_mitigated, not_affected), concrete evidence, amplifiers, and patch commands.",
-		inputSchema: objectSchema(map[string]any{
-			"cve_id":     stringSchema("CVE or GHSA identifier, for example CVE-2024-6387."),
-			"package":    stringSchema("Zero-Day or raw package name to match."),
-			"version_lt": stringSchema("Version ceiling for Zero-Day package mode; installed versions below it are vulnerable."),
-			"image":      stringSchema("Container image substring to match."),
-			"service":    stringSchema("Service or process name to match."),
-			"port":       integerSchema("Listening port to match.", 1),
-		}),
-		perm: models.PermFindingsRead,
-		run:  s.assessCVE,
-	})
-	s.add(&tool{
-		name:        "get_host_drift",
-		description: "Return recent drift events for a host, newest first.",
-		inputSchema: objectSchema(map[string]any{
-			"host_id": stringSchema("Host ID to inspect."),
-			"limit":   integerSchema("Maximum number of drift events to return, default 50.", 1),
-		}, "host_id"),
-		perm: models.PermHostsRead,
-		run:  s.getHostDrift,
-	})
-	s.add(&tool{
-		name:        "create_enrollment_token",
-		description: "Issue a one-time enrollment token and a secure install command for onboarding a new host.",
-		inputSchema: objectSchema(map[string]any{
-			"label":       stringSchema("Human-readable label for the host being enrolled."),
-			"ttl_minutes": map[string]any{"type": "integer", "description": "Token lifetime in minutes, default 15, max 10080 (168h).", "minimum": 1, "maximum": 10080},
-			"ttl_hours":   integerSchema("Token lifetime in hours (legacy, max 168).", 1),
-		}),
-		perm: models.PermHostsEnroll,
-		run:  s.createEnrollmentToken,
-	})
-	s.add(&tool{
-		name:        "get_agent_install_command",
-		description: "Build a copy-paste install command for enrolling a remote Linux host, with tailored /install.sh flags, AWS-style tags, and zero-secret pairing or a one-time enrollment token.",
-		inputSchema: objectSchema(map[string]any{
-			"enable_logs":      boolSchema("Enable security log shipping (--enable-logs)."),
-			"enable_ebpf":      boolSchema("Enable the Linux CO-RE eBPF runtime sensor (--enable-ebpf)."),
-			"canary_paths":     stringArraySchema("Canary trap paths to monitor (--canary-path)."),
-			"fim_paths":        stringArraySchema("Additional file integrity monitoring paths (--fim-path)."),
-			"tags":             configSchema("Baseline host tags emitted as --tag k=v flags."),
-			"use_enroll_token": boolSchema("When false (default) generate a zero-secret --pair command; when true mint a one-time enrollment token."),
-			"label":            stringSchema("Human-readable label for the token when use_enroll_token is true."),
-			"ttl_minutes":      map[string]any{"type": "integer", "description": "Token lifetime in minutes when use_enroll_token is true, default 15, max 10080.", "minimum": 1, "maximum": 10080},
-		}),
-		perm: models.PermHostsEnroll,
-		run:  s.getAgentInstallCommand,
-	})
-	s.add(&tool{
-		name:        "set_host_tags",
-		description: "Replace or patch the server-managed AWS-style tags on a host.",
-		inputSchema: objectSchema(map[string]any{
-			"host_id": stringSchema("Host ID to tag."),
-			"tags":    configSchema("Replace all server-managed tags on the host; cannot be combined with set/unset."),
-			"set":     configSchema("Add or override server-managed tags."),
-			"unset":   stringArraySchema("Tag keys to remove."),
-		}, "host_id"),
-		perm: models.PermHostsEnroll,
-		run:  s.setHostTags,
-	})
-	s.add(&tool{
-		name:        "get_fleet_overview",
-		description: "Return the fleet posture dashboard: posture score, online/offline hosts, open finding counts, exposed ports, toxic combos, pending async analyses, top toxic findings, and recent drift. Pass compact: true for routine agent triage to keep payloads small.",
-		inputSchema: objectSchema(map[string]any{
-			"tags":        configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
-			"detail":      stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
-			"compact":     boolSchema("When true, return a compact posture summary with trimmed top_toxic_findings and recent_drift (recommended for routine triage)."),
-			"drift_limit": map[string]any{"type": "integer", "description": "Maximum number of recent drift events to return (0-50; defaults to 5 when compact is true, 15 otherwise).", "minimum": 0, "maximum": 50},
-		}),
-		perm: models.PermHostsRead,
-		run:  s.getFleetOverview,
-	})
-	s.add(&tool{
-		name:        "suppress_finding",
-		description: "Record accepted risk for a finding fingerprint with a reason and optional expiry.",
-		inputSchema: objectSchema(map[string]any{
-			"fingerprint":   stringSchema("Finding fingerprint to suppress."),
-			"reason":        stringSchema("Why the finding is being accepted as risk."),
-			"host_id":       stringSchema("Restrict the suppression to this host ID."),
-			"expires_hours": integerSchema("Hours until the suppression expires; omit for no expiry.", 1),
-		}, "fingerprint", "reason"),
-		perm: models.PermFindingsSuppress,
-		run:  s.suppressFinding,
-	})
-	s.add(&tool{
-		name:        "unsuppress_finding",
-		description: "Remove a suppression by fingerprint and reopen the affected findings.",
-		inputSchema: objectSchema(map[string]any{
-			"fingerprint": stringSchema("Finding fingerprint to unsuppress."),
-		}, "fingerprint"),
-		perm: models.PermFindingsSuppress,
-		run:  s.unsuppressFinding,
-	})
-	s.add(&tool{
-		name:        "list_alert_channels",
-		description: "List configured Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels with secrets masked.",
-		inputSchema: objectSchema(map[string]any{}),
-		perm:        models.PermAlertsRead,
-		run:         s.listAlertChannels,
-	})
-	s.add(&tool{
-		name:        "upsert_alert_channel",
-		description: "Create or update an alert channel and return the stored channel with secrets masked.",
-		inputSchema: objectSchema(map[string]any{
-			"id":           stringSchema("Existing channel ID to update; omit to create a channel."),
-			"name":         stringSchema("Display name for the channel."),
-			"type":         enumSchema("Delivery type.", "discord", "slack", "telegram", "email", "pagerduty", "webhook"),
-			"enabled":      boolSchema("Whether the channel is active."),
-			"min_severity": enumSchema("Minimum severity that triggers an alert. Omit to inherit the workspace policy default_alert_severity (default high).", "critical", "high", "medium", "low", "info"),
-			"config":       configSchema("Type-specific configuration such as webhook URLs, bot tokens, routing keys, or SMTP settings."),
-		}, "name", "type", "enabled", "config"),
-		perm: models.PermAlertsWrite,
-		run:  s.upsertAlertChannel,
-	})
-	s.add(&tool{
-		name:        "get_policy",
-		description: "Return alert thresholds, certificate windows, heartbeat timeout, and OSV settings.",
-		inputSchema: objectSchema(map[string]any{}),
-		perm:        models.PermComplianceRead,
-		run:         s.getPolicy,
-	})
-	s.add(&tool{
-		name:        "update_policy",
-		description: "Merge fields onto the current policy and return the saved policy.",
-		inputSchema: objectSchema(map[string]any{
-			"min_alert_severity":     enumSchema("Minimum severity that triggers alerts.", "critical", "high", "medium", "low", "info"),
-			"default_alert_severity": enumSchema("Default minimum severity inherited by new alert channels and agent wakeups when min_severity is omitted.", "critical", "high", "medium", "low"),
-			"alert_cooldown_minutes": integerSchema("Minutes between repeat alerts for the same fingerprint.", 0),
-			"cert_warn_days":         integerSchema("Days before certificate expiry to warn.", 0),
-			"cert_high_days":         integerSchema("Days before certificate expiry to raise a high finding.", 0),
-			"heartbeat_offline_mins": integerSchema("Minutes without a heartbeat before a host is offline.", 0),
-			"enable_osv":             boolSchema("Enable OSV vulnerability lookups."),
-			"fedramp_mode":           boolSchema("Enable FedRAMP compliance severity elevations and ConMon mode."),
-			"compliance_baseline":    enumSchema("Compliance baseline profile.", "standard", "fedramp_moderate", "fedramp_high", "stig"),
-			"fapolicyd_policy":       enumSchema("Application allowlisting (fapolicyd) posture policy.", "off", "auto", "required"),
-			"runtime_allowlist":      stringArraySchema("eBPF runtime allowlist entries; replaced wholesale when provided."),
-			"default_triage_prompt":  stringSchema("Default prompt used when triaging findings."),
-			"canary_paths":           stringArraySchema("eBPF canary trap paths; normalized and replaced wholesale when provided."),
-		}),
-		perm: models.PermCompliancePolicy,
-		run:  s.updatePolicy,
-	})
-	s.add(&tool{
-		name:        "get_compliance_summary",
-		description: "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP readiness and ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix, optionally filtered by host tags. Pass compact: true for routine agent triage to keep payloads small.",
-		inputSchema: objectSchema(map[string]any{
-			"tags":    configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
-			"detail":  stringSchema("Detail level: 'summary' or 'full' (compact=true is an alias for summary)."),
-			"compact": boolSchema("When true, return readiness summary, control family counts, non-passing controls only, and top urgent SLA items without passing control metadata (recommended for routine triage)."),
-		}),
-		perm: models.PermComplianceRead,
-		run:  s.getComplianceSummary,
-	})
-	s.add(&tool{
-		name:        "get_crypto_posture",
-		description: "Return the fleet cryptographic bill of materials: legacy PQC readiness plus split evidence-based readiness dimensions (kex_ready, signature_ready, and capability-only library_ready), TLS/SSH posture, weak certificates, legacy TLS, and CNSA 2.0 transition visibility, optionally scoped to one host.",
-		inputSchema: objectSchema(map[string]any{
+		name: "get_crypto_posture", description: "Return the fleet cryptographic bill of materials: legacy PQC readiness plus split evidence-based readiness dimensions (kex_ready, signature_ready, and capability-only library_ready), TLS/SSH posture, weak certificates, legacy TLS, and CNSA 2.0 transition visibility, optionally scoped to one host.", inputSchema: objectSchema(map[string]any{
 			"host": stringSchema("Optional host ID or hostname to scope the posture to a single host."),
 			"tags": configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
 		}),
-		anyPerms: []string{models.PermComplianceRead, models.PermHostsRead},
-		run:      s.getCryptoPosture,
+		anyPerms: []string{models.PermComplianceRead, models.PermHostsRead}, run: s.getCryptoPosture,
 	})
-	s.add(&tool{
-		name:        "export_poam",
-		description: "Export structured FedRAMP readiness POA&M evidence rows with SLA clocks, NIST 800-53 controls, KEV indicators, and suppression deviation rationales.",
-		inputSchema: objectSchema(map[string]any{
-			"status": enumSchema("Filter POA&M rows by finding status (default all).", "open", "suppressed", "all"),
-			"family": enumSchema("Filter POA&M rows to a NIST 800-53 control family.", "AC", "AU", "CM", "IA", "RA", "SC", "SI"),
-		}),
-		perm: models.PermComplianceExport,
-		run:  s.exportPOAM,
-	})
-	s.add(&tool{
-		name:        "query_security_logs",
-		description: "Query centralized security log events (auth, auditd, firewall, journald, fim) from the external log store with optional host, source, category, severity, text, and time filters.",
-		inputSchema: objectSchema(map[string]any{
-			"cursor":   stringSchema("Next cursor from a previous page."),
-			"host_id":  stringSchema("Only include log events for this host ID."),
-			"source":   enumSchema("Filter by log source.", "auth", "auditd", "firewall", "journald", "fim", "ebpf"),
-			"category": enumSchema("Filter by event category.", "ssh_failed", "ssh_accepted", "sudo", "firewall_block", "audit_event", "user_change", "fim_change", "docker_event"),
-			"severity": enumSchema("Filter by severity.", "critical", "high", "medium", "low", "info"),
-			"query":    stringSchema("Case-insensitive text matched against message, actor, source IP, process, hostname, and structured fields."),
-			"since":    stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
-			"limit":    integerSchema("Maximum number of events to return, default 100, max 500.", 1),
-		}),
-		perm: models.PermLogsRead,
-		run:  s.querySecurityLogs,
-	})
-	s.add(&tool{
-		name:        "query_audit_log",
-		description: "Query the server governance audit trail of MCP write actions with optional action, actor, text, and time filters.",
-		inputSchema: objectSchema(map[string]any{
-			"cursor": stringSchema("Next cursor from a previous page."),
-			"action": stringSchema("Only include audit events for this action, e.g. policy.update."),
-			"actor":  stringSchema("Only include audit events from this actor (email, name, actor ID, or client ID)."),
-			"query":  stringSchema("Case-insensitive text matched against message, actor, process, hostname, and structured fields."),
-			"since":  stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
-			"limit":  map[string]any{"type": "integer", "description": "Maximum number of events to return, default 50, max 500.", "minimum": 1, "maximum": 500, "default": 50},
-		}),
-		perm: models.PermLogsRead,
-		run:  s.queryAuditLog,
-	})
-	s.add(&tool{
-		name:        "verify_audit_log",
-		description: "Verify the cryptographic hash chain of the workspace governance audit trail against the external log store, optionally anchoring to an external checkpoint.",
-		inputSchema: objectSchema(map[string]any{
-			"checkpoint":      stringSchema("Optional external checkpoint in '<seq>:<head_hash>' or '<workspace_id>:<seq>:<head_hash>' format."),
-			"checkpoint_seq":  integerSchema("Optional checkpoint sequence number (must be paired with checkpoint_hash).", 1),
-			"checkpoint_hash": stringSchema("Optional 64-character hex SHA-256 head hash (must be paired with checkpoint_seq)."),
-		}),
-		perm: models.PermLogsRead,
-		run:  s.verifyAuditLog,
-	})
-	s.add(&tool{
-		name:        "get_fim_status",
-		description: "Return File Integrity Monitoring (FIM) summary, per-host integrity counts, monitored file hashes and statuses, and recent FIM drift changes across the workspace or a single host.",
-		inputSchema: objectSchema(map[string]any{
-			"host_id": stringSchema("Optional host ID to scope FIM status to a single host."),
-		}),
-		perm: models.PermFIMRead,
-		run:  s.getFIMStatus,
-	})
-	s.add(&tool{
-		name:        "get_runtime_summary",
-		description: "Return fleet Linux CO-RE eBPF runtime sensor status, active coverage, MITRE ATT&CK technique breakdown, severity counts, and recent runtime detections.",
-		inputSchema: objectSchema(map[string]any{
-			"host_id": stringSchema("Optional host ID to scope the runtime summary to a single host."),
-		}),
-		perm: models.PermRuntimeRead,
-		run:  s.getRuntimeSummary,
-	})
-	s.add(&tool{
-		name:        "query_runtime_events",
-		description: "Query Linux eBPF runtime telemetry and threat detections from the external log store filtered by host, event kind, severity, rule ID, time window, or free text.",
-		inputSchema: objectSchema(map[string]any{
-			"cursor":   stringSchema("Next cursor from a previous page."),
-			"host_id":  stringSchema("Only include runtime events for this host ID."),
-			"kind":     enumSchema("Filter by runtime event kind.", "exec", "net_connect", "file_open", "priv_esc"),
-			"severity": enumSchema("Filter by severity.", "critical", "high", "medium", "low", "info"),
-			"rule_id":  stringSchema("Only include events matching this runtime detection rule ID."),
-			"query":    stringSchema("Case-insensitive text matched against event message, process, executable, IP, and structured fields."),
-			"since":    stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
-			"limit":    integerSchema("Maximum number of events to return, default 100, max 500.", 1),
-		}),
-		perm: models.PermRuntimeRead,
-		run:  s.queryRuntimeEvents,
-	})
-	s.add(&tool{
-		name:        "list_pending_pairings",
-		description: "List host pairing requests, optionally filtered by status, excluding expired pending requests.",
-		inputSchema: objectSchema(map[string]any{
-			"status": enumSchema("Only include pairings with this status, default pending.", "pending", "approved", "rejected", "consumed", "all"),
-			"limit":  map[string]any{"type": "integer", "description": "Maximum number of pairings to return, default 100, max 500.", "minimum": 1, "maximum": 500, "default": 100},
-		}),
-		perm: models.PermHostsEnroll,
-		run:  s.listPendingPairings,
-	})
-	s.add(&tool{
-		name:        "approve_pairing",
-		description: "Approve a pending pairing request, assigning the host to the calling workspace.",
-		inputSchema: objectSchema(map[string]any{
-			"code": stringSchema("Pairing code (e.g. PAIR-7K4M) or pairing ID."),
-		}, "code"),
-		perm: models.PermHostsEnroll,
-		run:  s.approvePairing,
-	})
-	s.add(&tool{
-		name:        "reject_pairing",
-		description: "Reject a pending pairing request.",
-		inputSchema: objectSchema(map[string]any{
-			"code": stringSchema("Pairing code (e.g. PAIR-7K4M) or pairing ID."),
-		}, "code"),
-		perm: models.PermHostsEnroll,
-		run:  s.rejectPairing,
-	})
-	s.add(&tool{
-		name:        "list_wakeups",
-		description: "List configured external agent wakeups with secrets masked.",
-		inputSchema: objectSchema(map[string]any{}),
-		perm:        models.PermAlertsRead,
-		run:         s.listWakeups,
-	})
-	s.add(&tool{
-		name:        "upsert_wakeup",
-		description: "Create or update an external agent wakeup and return it with secrets masked.",
-		inputSchema: objectSchema(map[string]any{
-			"id":                stringSchema("Existing wakeup ID to update; omit to create one."),
-			"name":              stringSchema("Display name for the wakeup."),
-			"target_type":       enumSchema("Wakeup target type.", "openclaw", "hermes", "agent_webhook"),
-			"enabled":           map[string]any{"type": "boolean", "description": "Whether the wakeup is active, default true.", "default": true},
-			"min_severity":      enumSchema("Minimum severity that triggers a wakeup. Omit to inherit the workspace policy default_alert_severity (default high).", "critical", "high", "medium", "low", "info"),
-			"events":            stringArraySchema("Trigger events: runtime_detection, attack_path, fim_change, kev_cve, kev_promoted, epss_spike, finding_opened."),
-			"cooldown_minutes":  map[string]any{"type": "integer", "description": "Minutes between repeat wakeups for the same fingerprint, default 30.", "minimum": 0, "default": 30},
-			"max_per_hour":      map[string]any{"type": "integer", "description": "Maximum wakeups per hour, default 10.", "minimum": 0, "default": 10},
-			"repeat_mode":       enumSchema("Whether repeat wakeups follow the cooldown window or fire once per fingerprint.", "cooldown", "once"),
-			"include_mcp_token": boolSchema("When true, mint a 15-minute single-workspace read-only MCP OAuth token for the woken agent."),
-			"config":            configSchema("Target config including url, token/secret, OpenClaw agent_id/wake_mode/endpoint_mode/deliver, or prompt_template."),
-		}, "name", "target_type", "config"),
-		perm: models.PermAlertsWrite,
-		run:  s.upsertWakeup,
-	})
-	s.add(&tool{
-		name:        "delete_wakeup",
-		description: "Delete an external agent wakeup by ID.",
-		inputSchema: objectSchema(map[string]any{
-			"id": stringSchema("Wakeup ID to delete."),
-		}, "id"),
-		perm: models.PermAlertsWrite,
-		run:  s.deleteWakeup,
-	})
-	s.add(&tool{
-		name:        "test_wakeup",
-		description: "Send a test wakeup event to the configured target and return the delivery result.",
-		inputSchema: objectSchema(map[string]any{
-			"id": stringSchema("Wakeup ID to test."),
-		}, "id"),
-		perm: models.PermAlertsWrite,
-		run:  s.testWakeup,
-	})
-	s.add(&tool{
-		name:        "list_workspaces",
-		description: "List workspaces accessible to the authenticated caller with their role and permissions.",
-		inputSchema: objectSchema(map[string]any{}),
-		run:         s.listWorkspaces,
-	})
-	s.add(&tool{
-		name:        "list_roles",
-		description: "List system and custom RBAC roles and their granular permissions in the workspace.",
-		inputSchema: objectSchema(map[string]any{}),
-		perm:        models.PermMembersRead,
-		run:         s.listRoles,
-	})
-	s.add(&tool{
-		name:        "list_members",
-		description: "List workspace members with their assigned roles and granular permissions.",
-		inputSchema: objectSchema(map[string]any{}),
-		perm:        models.PermMembersRead,
-		run:         s.listMembers,
-	})
+	s.register("export_poam", "Export structured FedRAMP readiness POA&M evidence rows with SLA clocks, NIST 800-53 controls, KEV indicators, and suppression deviation rationales.", models.PermComplianceExport, objectSchema(map[string]any{
+		"status":           enumSchema("Filter POA&M rows by finding status (default all).", "open", "suppressed", "verified", "all"),
+		"family":           enumSchema("Filter POA&M rows to a NIST 800-53 control family.", "AC", "AU", "CM", "IA", "RA", "SC", "SI"),
+		"include_verified": boolSchema("Include verified closure rows with proof metadata (requires compliance:export and findings:read)."),
+		"tags":             configSchema("Optional AWS-style host tag filter map (AND semantics)."), "columns": stringArraySchema("Optional POA&M columns to project each row into."),
+	}), s.exportPOAM)
+	s.register("query_security_logs", "Query centralized security log events (auth, auditd, firewall, journald, fim) from the external log store with optional host, source, category, severity, text, and time filters.", models.PermLogsRead, objectSchema(map[string]any{
+		"cursor": stringSchema("Next cursor from a previous page."), "host_id": stringSchema("Only include log events for this host ID."),
+		"source": enumSchema("Filter by log source.", "auth", "auditd", "firewall", "journald", "fim", "ebpf"), "category": enumSchema("Filter by event category.", "ssh_failed", "ssh_accepted", "sudo", "firewall_block", "audit_event", "user_change", "fim_change", "docker_event"),
+		"severity": enumSchema("Filter by severity.", "critical", "high", "medium", "low", "info"), "query": stringSchema("Case-insensitive text matched against message, actor, source IP, process, hostname, and structured fields."),
+		"since": stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."), "limit": integerSchema("Maximum number of events to return, default 100, max 500.", 1),
+	}), s.querySecurityLogs)
+	s.register("query_audit_log", "Query the server governance audit trail of MCP write actions with optional action, actor, text, and time filters.", models.PermLogsRead, objectSchema(map[string]any{
+		"cursor": stringSchema("Next cursor from a previous page."),
+		"action": stringSchema("Only include audit events for this action, e.g. policy.update."),
+		"actor":  stringSchema("Only include audit events from this actor (email, name, actor ID, or client ID)."),
+		"query":  stringSchema("Case-insensitive text matched against message, actor, process, hostname, and structured fields."),
+		"since":  stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
+		"limit":  map[string]any{"type": "integer", "description": "Maximum number of events to return, default 50, max 500.", "minimum": 1, "maximum": 500, "default": 50},
+	}), s.queryAuditLog)
+	s.register("verify_audit_log", "Verify the cryptographic hash chain of the workspace governance audit trail against the external log store, optionally anchoring to an external checkpoint.", models.PermLogsRead, objectSchema(map[string]any{
+		"checkpoint":      stringSchema("Optional external checkpoint in '<seq>:<head_hash>' or '<workspace_id>:<seq>:<head_hash>' format."),
+		"checkpoint_seq":  integerSchema("Optional checkpoint sequence number (must be paired with checkpoint_hash).", 1),
+		"checkpoint_hash": stringSchema("Optional 64-character hex SHA-256 head hash (must be paired with checkpoint_seq)."),
+	}), s.verifyAuditLog)
+	s.register("get_fim_status", "Return File Integrity Monitoring (FIM) summary, per-host integrity counts, monitored file hashes and statuses, and recent FIM drift changes across the workspace or a single host.", models.PermFIMRead, objectSchema(map[string]any{
+		"host_id": stringSchema("Optional host ID to scope FIM status to a single host."),
+	}), s.getFIMStatus)
+	s.register("get_runtime_summary", "Return fleet Linux CO-RE eBPF runtime sensor status, active coverage, MITRE ATT&CK technique breakdown, severity counts, and recent runtime detections.", models.PermRuntimeRead, objectSchema(map[string]any{
+		"host_id": stringSchema("Optional host ID to scope the runtime summary to a single host."),
+	}), s.getRuntimeSummary)
+	s.register("query_runtime_events", "Query Linux eBPF runtime telemetry and threat detections from the external log store filtered by host, event kind, severity, rule ID, time window, or free text.", models.PermRuntimeRead, objectSchema(map[string]any{
+		"cursor":   stringSchema("Next cursor from a previous page."),
+		"host_id":  stringSchema("Only include runtime events for this host ID."),
+		"kind":     enumSchema("Filter by runtime event kind.", "exec", "net_connect", "file_open", "priv_esc"),
+		"severity": enumSchema("Filter by severity.", "critical", "high", "medium", "low", "info"),
+		"rule_id":  stringSchema("Only include events matching this runtime detection rule ID."),
+		"query":    stringSchema("Case-insensitive text matched against event message, process, executable, IP, and structured fields."),
+		"since":    stringSchema("Only include events since this RFC3339 timestamp or relative duration (e.g. '1h', '24h', '7d')."),
+		"limit":    integerSchema("Maximum number of events to return, default 100, max 500.", 1),
+	}), s.queryRuntimeEvents)
+	s.register("list_pending_pairings", "List host pairing requests, optionally filtered by status, excluding expired pending requests.", models.PermHostsEnroll, objectSchema(map[string]any{
+		"status": enumSchema("Only include pairings with this status, default pending.", "pending", "approved", "rejected", "consumed", "all"),
+		"limit":  map[string]any{"type": "integer", "description": "Maximum number of pairings to return, default 100, max 500.", "minimum": 1, "maximum": 500, "default": 100},
+	}), s.listPendingPairings)
+	s.register("approve_pairing", "Approve a pending pairing request, assigning the host to the calling workspace.", models.PermHostsEnroll, objectSchema(map[string]any{
+		"code": stringSchema("Pairing code (e.g. PAIR-7K4M) or pairing ID."),
+	}, "code"), s.approvePairing)
+	s.register("reject_pairing", "Reject a pending pairing request.", models.PermHostsEnroll, objectSchema(map[string]any{
+		"code": stringSchema("Pairing code (e.g. PAIR-7K4M) or pairing ID."),
+	}, "code"), s.rejectPairing)
+	s.register("list_wakeups", "List configured external agent wakeups with secrets masked.", models.PermAlertsRead, objectSchema(map[string]any{}), s.listWakeups)
+	s.register("upsert_wakeup", "Create or update an external agent wakeup and return it with secrets masked.", models.PermAlertsWrite, objectSchema(map[string]any{
+		"id":                stringSchema("Existing wakeup ID to update; omit to create one."),
+		"name":              stringSchema("Display name for the wakeup."),
+		"target_type":       enumSchema("Wakeup target type.", "openclaw", "hermes", "agent_webhook"),
+		"enabled":           map[string]any{"type": "boolean", "description": "Whether the wakeup is active, default true.", "default": true},
+		"min_severity":      enumSchema("Minimum severity that triggers a wakeup. Omit to inherit the workspace policy default_alert_severity (default high).", "critical", "high", "medium", "low", "info"),
+		"events":            stringArraySchema("Trigger events: runtime_detection, attack_path, fim_change, kev_cve, kev_promoted, epss_spike, finding_opened."),
+		"cooldown_minutes":  map[string]any{"type": []string{"integer", "null"}, "description": "Minutes between repeat wakeups for the same fingerprint, default 30.", "minimum": 0, "default": 30},
+		"max_per_hour":      map[string]any{"type": "integer", "description": "Maximum wakeups per hour, default 10.", "minimum": 0, "default": 10},
+		"repeat_mode":       enumSchema("Whether repeat wakeups follow the cooldown window or fire once per fingerprint.", "cooldown", "once"),
+		"include_mcp_token": boolSchema("When true, mint a 15-minute single-workspace read-only MCP OAuth token for the woken agent."),
+		"config":            configSchema("Target config including url, token/secret, OpenClaw agent_id/wake_mode/endpoint_mode/deliver, or prompt_template."),
+		"host_tags":         nullableConfigSchema("Only wake on findings from hosts matching these tags; null or {} clears."), "categories": nullableStringArraySchema("Only wake on these finding categories; null or [] clears."),
+		"timeout_seconds": map[string]any{"type": []string{"integer", "null"}, "description": "Delivery timeout seconds; null clears."}, "payload_mode": nullableEnumSchema("Payload format; null or empty clears.", "standard", "compact"),
+		"clear_host_tags": boolSchema("Clear existing route host_tags."), "clear_categories": boolSchema("Clear existing route categories."),
+	}, "name", "target_type", "config"), s.upsertWakeup)
+	s.register("delete_wakeup", "Delete an external agent wakeup by ID.", models.PermAlertsWrite, objectSchema(map[string]any{
+		"id": stringSchema("Wakeup ID to delete."),
+	}, "id"), s.deleteWakeup)
+	s.register("test_wakeup", "Send a test wakeup event to the configured target and return the delivery result.", models.PermAlertsWrite, objectSchema(map[string]any{
+		"id": stringSchema("Wakeup ID to test."),
+	}, "id"), s.testWakeup)
+	s.register("list_workspaces", "List workspaces accessible to the authenticated caller with their role and permissions.", "", objectSchema(map[string]any{}), s.listWorkspaces)
+	s.register("list_roles", "List system and custom RBAC roles and their granular permissions in the workspace.", models.PermMembersRead, objectSchema(map[string]any{}), s.listRoles)
+	s.register("list_members", "List workspace members with their assigned roles and granular permissions.", models.PermMembersRead, objectSchema(map[string]any{}), s.listMembers)
+}
+
+func (s *Server) register(name, description, perm string, schema map[string]any, run func(context.Context, *auth.Principal, json.RawMessage) (any, error)) {
+	s.add(&tool{name: name, description: description, inputSchema: schema, perm: perm, run: run})
 }
 
 func (s *Server) add(t *tool) {
@@ -986,13 +777,7 @@ func (s *Server) listHosts(ctx context.Context, p *auth.Principal, raw json.RawM
 		return nil, err
 	}
 	if len(args.Tags) > 0 {
-		filtered := make([]models.Host, 0, len(hosts))
-		for _, host := range hosts {
-			if models.MatchHostTags(host.Tags, args.Tags) {
-				filtered = append(filtered, host)
-			}
-		}
-		hosts = filtered
+		hosts = filterHostsByTags(hosts, args.Tags)
 	}
 	otherWorkspaces, err := service.OtherWorkspaces(ctx, s.store, p.WorkspaceID, p)
 	if err != nil {
@@ -1354,16 +1139,17 @@ func (s *Server) loadGraphHostInputsForHosts(ctx context.Context, workspaceID st
 	if hostID != "" {
 		findingFilter.HostID = hostID
 	} else if len(tags) > 0 {
-		findingFilter.HostIDs = make([]string, len(hosts))
-		for i := range hosts {
-			findingFilter.HostIDs[i] = hosts[i].ID
-		}
+		findingFilter.HostIDs = hostIDs(hosts)
 	}
 	findings, err := s.store.ListFindings(ctx, workspaceID, findingFilter)
 	if err != nil {
 		return nil, err
 	}
-	analyzer.EnrichFindingsCompliance(findings, now, s.isKEV)
+	policy, err := s.policyOrDefault(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	analyzer.EnrichFindingsComplianceWithPolicy(findings, policy, now, s.isKEV)
 	findingsByHost := make(map[string][]models.Finding, len(hosts))
 	for _, finding := range findings {
 		findingsByHost[finding.HostID] = append(findingsByHost[finding.HostID], finding)
@@ -2340,25 +2126,39 @@ func (s *Server) listAlertChannels(ctx context.Context, p *auth.Principal, raw j
 }
 
 func (s *Server) getPolicy(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
-	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
-	if errors.Is(err, store.ErrNotFound) {
-		fallback := models.DefaultPolicy(p.WorkspaceID)
-		fallback.CanaryPaths = []string{}
-		return map[string]any{"policy": fallback}, nil
-	}
+	policy, err := s.policyOrDefault(ctx, p.WorkspaceID)
 	if err != nil {
 		return nil, err
+	}
+	if policy.RuntimeAllowlist == nil {
+		policy.RuntimeAllowlist = []string{}
 	}
 	if policy.CanaryPaths == nil {
 		policy.CanaryPaths = []string{}
 	}
+	applyPolicyDefaults(policy)
+	return map[string]any{"policy": policy}, nil
+}
+
+func (s *Server) policyOrDefault(ctx context.Context, workspaceID string) (*models.Policy, error) {
+	policy, err := s.store.GetPolicy(ctx, workspaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		fallback := models.DefaultPolicy(workspaceID)
+		return &fallback, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return policy, nil
+}
+
+func applyPolicyDefaults(policy *models.Policy) {
 	if policy.FapolicydPolicy == "" {
 		policy.FapolicydPolicy = models.FapolicydPolicyAuto
 	}
 	if policy.DefaultAlertSeverity == "" {
 		policy.DefaultAlertSeverity = models.SeverityHigh
 	}
-	return map[string]any{"policy": policy}, nil
 }
 
 func (s *Server) createEnrollmentToken(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -2424,54 +2224,104 @@ func (s *Server) createEnrollmentToken(ctx context.Context, p *auth.Principal, r
 
 func (s *Server) getAgentInstallCommand(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		EnableLogs     bool              `json:"enable_logs"`
-		EnableEBPF     bool              `json:"enable_ebpf"`
-		CanaryPaths    []string          `json:"canary_paths"`
-		FIMPaths       []string          `json:"fim_paths"`
-		Tags           map[string]string `json:"tags"`
-		UseEnrollToken bool              `json:"use_enroll_token"`
-		Label          string            `json:"label"`
-		TTLMinutes     int               `json:"ttl_minutes"`
+		LogPaths       []string `json:"log_paths"`
+		UseEnrollToken bool     `json:"use_enroll_token"`
+		Label          string   `json:"label"`
+		TTLMinutes     int      `json:"ttl_minutes"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if err := models.ValidateHostTags(args.Tags); err != nil {
+	var fields map[string]json.RawMessage
+	if err := decodeArgs(raw, &fields); err != nil {
 		return nil, err
 	}
-	canaryPaths, err := cleanInstallPaths("--canary-path", args.CanaryPaths)
-	if err != nil {
-		return nil, err
-	}
-	fimPaths, err := cleanInstallPaths("--fim-path", args.FIMPaths)
-	if err != nil {
-		return nil, err
-	}
-
-	flags := make([]string, 0, 2+len(args.Tags)+len(canaryPaths)+len(fimPaths))
-	if args.EnableLogs {
-		flags = append(flags, "--enable-logs")
-	}
-	if args.EnableEBPF {
-		flags = append(flags, "--enable-ebpf")
-	}
-	keys := make([]string, 0, len(args.Tags))
-	for key := range args.Tags {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		if args.Tags[key] == "" {
-			flags = append(flags, "--tag "+shellQuote(key))
-		} else {
-			flags = append(flags, "--tag "+shellQuote(key+"="+args.Tags[key]))
+	spec := config.AgentProvisionSpec{}
+	for _, f := range []struct {
+		name string
+		dst  any
+	}{
+		{"enable_logs", &spec.EnableLogs}, {"enable_ebpf", &spec.EnableEBPF}, {"tags", &spec.Tags}, {"journald_fallback", &spec.JournaldFallback},
+		{"use_default_tls_paths", &spec.UseDefaultTLSPaths}, {"retain_process_args", &spec.RetainProcessArgs}, {"replace_config", &spec.ReplaceConfig},
+		{"log_max_bytes", &spec.LogMaxBytes}, {"log_max_events", &spec.LogMaxEvents}, {"canary_paths", &spec.CanaryPaths}, {"fim_paths", &spec.FIMPaths},
+		{"auth_log_paths", &spec.AuthLogPaths}, {"audit_log_paths", &spec.AuditLogPaths}, {"firewall_log_paths", &spec.FirewallLogPaths},
+		{"tls_paths", &spec.TLSPaths}, {"tls_endpoints", &spec.TLSEndpoints},
+	} {
+		if rawField, ok := fields[f.name]; ok {
+			if err := json.Unmarshal(rawField, f.dst); err != nil {
+				return nil, err
+			}
 		}
 	}
-	for _, path := range canaryPaths {
-		flags = append(flags, "--canary-path "+shellQuote(path))
+	for _, pathField := range []struct {
+		flag string
+		dst  **[]string
+	}{
+		{"--canary-path", &spec.CanaryPaths}, {"--fim-path", &spec.FIMPaths},
+	} {
+		if *pathField.dst != nil {
+			cleaned, err := cleanInstallPaths(pathField.flag, **pathField.dst)
+			if err != nil {
+				return nil, err
+			}
+			*pathField.dst = nil
+			if len(cleaned) > 0 {
+				*pathField.dst = &cleaned
+			}
+		}
 	}
-	for _, path := range fimPaths {
-		flags = append(flags, "--fim-path "+shellQuote(path))
+	logPaths := map[string]**[]string{"auth": &spec.AuthLogPaths, "audit": &spec.AuditLogPaths, "firewall": &spec.FirewallLogPaths}
+	for _, rawPath := range args.LogPaths {
+		entry, err := config.ParseAgentLogPath(rawPath)
+		if err != nil {
+			return nil, err
+		}
+		dst := logPaths[entry.Kind]
+		if *dst == nil {
+			*dst = new([]string)
+		}
+		**dst = append(**dst, entry.Path)
+	}
+	for _, d := range []struct {
+		name string
+		dst  **time.Duration
+	}{
+		{"interval", &spec.Interval}, {"inventory_interval", &spec.InventoryInterval}, {"heartbeat", &spec.Heartbeat}, {"logs_interval", &spec.LogsInterval}, {"runtime_interval", &spec.RuntimeInterval},
+	} {
+		var v string
+		if rawField, ok := fields[d.name]; ok {
+			if err := json.Unmarshal(rawField, &v); err != nil {
+				return nil, err
+			}
+		}
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		parsed, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s: %w", d.name, err)
+		}
+		*d.dst = &parsed
+	}
+	for _, opt := range []struct {
+		name string
+		dst  **string
+	}{
+		{"log_cursor_file", &spec.LogCursorFile}, {"docker_socket", &spec.DockerSocket}, {"podman_socket", &spec.PodmanSocket}, {"tls_min_version", &spec.TLSMinVersion},
+	} {
+		var v string
+		if rawField, ok := fields[opt.name]; ok {
+			if err := json.Unmarshal(rawField, &v); err != nil {
+				return nil, err
+			}
+		}
+		if v = strings.TrimSpace(v); v != "" {
+			*opt.dst = &v
+		}
+	}
+	flags, err := api.InstallScriptFlags(spec)
+	if err != nil {
+		return nil, err
 	}
 
 	installCmd, err := curlInstallCmd(strings.TrimRight(s.baseURL, "/") + "/install.sh")
@@ -2479,8 +2329,8 @@ func (s *Server) getAgentInstallCommand(ctx context.Context, p *auth.Principal, 
 		return nil, err
 	}
 	result := map[string]any{"server_url": s.baseURL}
-	if len(args.Tags) > 0 {
-		result["tags"] = args.Tags
+	if len(spec.Tags) > 0 {
+		result["tags"] = spec.Tags
 	}
 	if !args.UseEnrollToken {
 		command := []string{"--pair"}
@@ -2644,7 +2494,13 @@ func (s *Server) suppressFinding(ctx context.Context, p *auth.Principal, raw jso
 	if err := requireValue("fingerprint", args.Fingerprint); err != nil {
 		return nil, err
 	}
-	if err := requireValue("reason", args.Reason); err != nil {
+	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		policy = nil
+	} else if err != nil {
+		return nil, err
+	}
+	if err := notification.ValidateSuppressionRequest(policy, args.Reason, args.ExpiresHours); err != nil {
 		return nil, err
 	}
 
@@ -2700,12 +2556,14 @@ func (s *Server) unsuppressFinding(ctx context.Context, p *auth.Principal, raw j
 
 func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		ID          string            `json:"id"`
-		Name        string            `json:"name"`
-		Type        string            `json:"type"`
-		Enabled     bool              `json:"enabled"`
-		MinSeverity string            `json:"min_severity"`
-		Config      map[string]string `json:"config"`
+		routeOptionsPatch
+		ID              string              `json:"id"`
+		Name            string              `json:"name"`
+		Type            string              `json:"type"`
+		Enabled         optionalField[bool] `json:"enabled"`
+		MinSeverity     string              `json:"min_severity"`
+		CooldownMinutes optionalField[int]  `json:"cooldown_minutes"`
+		Config          map[string]string   `json:"config"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -2722,6 +2580,7 @@ func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw 
 	}
 	var existing *models.AlertChannel
 	if args.ID != "" {
+		defer api.LockRouteConfig("alert_channel:" + p.WorkspaceID + ":" + args.ID)()
 		found, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, args.ID)
 		if err != nil {
 			return nil, notFoundError(err, "alert channel", args.ID)
@@ -2738,39 +2597,64 @@ func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw 
 	} else if existing != nil && strings.TrimSpace(string(existing.MinSeverity)) != "" {
 		minSeverity = existing.MinSeverity
 	} else {
-		policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
-		if errors.Is(err, store.ErrNotFound) {
-			minSeverity = models.SeverityHigh
-		} else if err != nil {
+		policy, err := s.policyOrDefault(ctx, p.WorkspaceID)
+		if err != nil {
 			return nil, err
-		} else {
-			minSeverity = policy.EffectiveDefaultAlertSeverity()
 		}
+		minSeverity = policy.EffectiveDefaultAlertSeverity()
 	}
 
 	now := time.Now().UTC()
 	channel := models.AlertChannel{
-		ID:          args.ID,
+		ID:          id.New("chan"),
 		WorkspaceID: p.WorkspaceID,
 		Name:        strings.TrimSpace(args.Name),
 		Type:        channelType,
-		Enabled:     args.Enabled,
+		Enabled:     !args.Enabled.Null && args.Enabled.Value,
 		MinSeverity: minSeverity,
 		Config:      args.Config,
+		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if channel.ID != "" {
-		channel.CreatedAt = existing.CreatedAt
+	if existing != nil {
+		channel = *existing
+		channel.WorkspaceID = p.WorkspaceID
+		channel.Name = strings.TrimSpace(args.Name)
+		channel.Type = channelType
+		channel.MinSeverity = minSeverity
 		channel.Config = alerts.MergeMaskedConfig(args.Config, existing.Config)
-	} else {
-		channel.ID = id.New("chan")
-		channel.CreatedAt = now
+		channel.UpdatedAt = now
+		if args.Enabled.Set {
+			channel.Enabled = !args.Enabled.Null && args.Enabled.Value
+		}
+	}
+	channel.RouteOptions = args.routeOptionsPatch.applyTo(channel.RouteOptions)
+	if err := applyOptionalInt(&channel.CooldownMinutes, args.CooldownMinutes, notification.ValidateAlertCooldown); err != nil {
+		return nil, err
+	}
+	if err := notification.ValidateAlertCooldown(channel.CooldownMinutes); err != nil {
+		return nil, err
 	}
 	if err := alerts.ValidateChannelConfig(string(channel.Type), channel.Config); err != nil {
 		return nil, fmt.Errorf("invalid channel config: %w", err)
 	}
+	if err := notification.ValidateAlertRouteOptions(channel.Type, &channel.RouteOptions); err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		channel.ClearRouteOptions = !channel.RouteOptions.HasUpdate() && channel.CooldownMinutes == nil && (existing.RouteOptions.HasUpdate() || existing.CooldownMinutes != nil)
+	}
 	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
 		return nil, err
+	}
+	if existing != nil && channel.Enabled && (!existing.Enabled || channel.MinSeverity != existing.MinSeverity || !maps.Equal(channel.HostTags, existing.HostTags) || !slices.Equal(channel.Categories, existing.Categories)) {
+		if err := api.StageRouteRecheckSweep(ctx, s.store, p.WorkspaceID, "", "alert_channel", channel.ID, "channel_route", api.AlertRouteSig(channel)); err != nil {
+			return nil, rollbackRoute(ctx, err, func(rbCtx context.Context) error {
+				rb := *existing
+				rb.ClearRouteOptions = !rb.RouteOptions.HasUpdate() && rb.CooldownMinutes == nil && (channel.RouteOptions.HasUpdate() || channel.CooldownMinutes != nil)
+				return s.store.UpsertAlertChannel(rbCtx, rb)
+			}, "alert channel")
+		}
 	}
 	s.recordAudit(ctx, p, "alert.upsert", "alert_channel", channel.ID, "success", "upserted alert channel")
 	return map[string]any{"channel": alerts.MaskChannelSecrets(channel)}, nil
@@ -2878,15 +2762,21 @@ func (s *Server) rejectPairing(ctx context.Context, p *auth.Principal, raw json.
 	return map[string]any{"pairing": pairing}, nil
 }
 
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 func pairingActor(p *auth.Principal) string {
 	if p == nil {
 		return ""
 	}
-	if email := strings.TrimSpace(p.Email); email != "" {
-		return email
-	}
-	if name := strings.TrimSpace(p.Name); name != "" {
-		return name
+	if actor := firstNonEmpty(p.Email, p.Name); actor != "" {
+		return actor
 	}
 	return p.ID
 }
@@ -2915,16 +2805,17 @@ func (s *Server) listWakeups(ctx context.Context, p *auth.Principal, raw json.Ra
 
 func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
+		routeOptionsPatch
 		ID              string            `json:"id"`
 		Name            string            `json:"name"`
 		TargetType      string            `json:"target_type"`
 		Enabled         *bool             `json:"enabled"`
 		MinSeverity     string            `json:"min_severity"`
-		Events          []string          `json:"events"`
+		Events          *[]string         `json:"events"`
 		CooldownMinutes *int              `json:"cooldown_minutes"`
 		MaxPerHour      *int              `json:"max_per_hour"`
 		RepeatMode      *string           `json:"repeat_mode"`
-		IncludeMCPToken bool              `json:"include_mcp_token"`
+		IncludeMCPToken *bool             `json:"include_mcp_token"`
 		Config          map[string]string `json:"config"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
@@ -2948,42 +2839,40 @@ func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.R
 		TargetType:      models.WakeupTargetType(args.TargetType),
 		Enabled:         true,
 		MinSeverity:     models.Severity(args.MinSeverity),
-		Events:          args.Events,
 		CooldownMinutes: wakeups.DefaultCooldownMinutes,
 		MaxPerHour:      wakeups.DefaultMaxPerHour,
-		IncludeMCPToken: args.IncludeMCPToken,
 		Config:          args.Config,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
-	if args.Enabled != nil {
-		w.Enabled = *args.Enabled
-	}
-	if args.CooldownMinutes != nil {
-		w.CooldownMinutes = *args.CooldownMinutes
-	}
-	if args.MaxPerHour != nil {
-		w.MaxPerHour = *args.MaxPerHour
-	}
 	var existing *models.AgentWakeup
 	if w.ID != "" {
-		var err error
-		existing, err = s.store.GetAgentWakeup(ctx, p.WorkspaceID, w.ID)
+		defer api.LockRouteConfig("wakeup:" + p.WorkspaceID + ":" + w.ID)()
+		loaded, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, w.ID)
 		if err != nil {
 			return nil, notFoundError(err, "wakeup", w.ID)
 		}
-		w.CreatedAt = existing.CreatedAt
-		w.Config = wakeups.MergeMaskedWakeupConfig(args.Config, existing.Config)
-		w.RepeatMode = existing.RepeatMode
-		if strings.TrimSpace(args.MinSeverity) == "" && strings.TrimSpace(string(existing.MinSeverity)) != "" {
-			w.MinSeverity = existing.MinSeverity
+		existing = loaded
+		w = *existing
+		w.WorkspaceID = p.WorkspaceID
+		w.Name = strings.TrimSpace(args.Name)
+		w.TargetType = models.WakeupTargetType(args.TargetType)
+		if strings.TrimSpace(args.MinSeverity) != "" {
+			w.MinSeverity = models.Severity(args.MinSeverity)
 		}
+		w.Config = wakeups.MergeMaskedWakeupConfig(args.Config, existing.Config)
+		w.UpdatedAt = now
 	} else {
 		w.ID = id.New("wkp")
 	}
-	if args.RepeatMode != nil {
-		w.RepeatMode = *args.RepeatMode
-	}
+	setIfSet(&w.Enabled, args.Enabled)
+	setIfSet(&w.Events, args.Events)
+	setIfSet(&w.CooldownMinutes, args.CooldownMinutes)
+	setIfSet(&w.MaxPerHour, args.MaxPerHour)
+	setIfSet(&w.RepeatMode, args.RepeatMode)
+	setIfSet(&w.IncludeMCPToken, args.IncludeMCPToken)
+	w.RouteOptions = args.routeOptionsPatch.applyTo(w.RouteOptions)
+	w.ClearRouteOptions = false
 	if (existing != nil && existing.IncludeMCPToken) || w.IncludeMCPToken {
 		if !auth.CanDelegateWakeupMCPToken(p) {
 			return nil, errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
@@ -2992,21 +2881,33 @@ func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.R
 	if err := auth.ApplyWakeupDelegation(&w, p); err != nil {
 		return nil, errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
 	}
-	defaultSeverity := models.SeverityHigh
-	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
-	if err == nil {
-		defaultSeverity = policy.EffectiveDefaultAlertSeverity()
-	} else if !errors.Is(err, store.ErrNotFound) {
+	policy, err := s.policyOrDefault(ctx, p.WorkspaceID)
+	if err != nil {
 		return nil, err
 	}
-	if err := wakeups.ValidateWakeupWithDefault(&w, defaultSeverity); err != nil {
+	if err := wakeups.ValidateWakeupWithDefault(&w, policy.EffectiveDefaultAlertSeverity()); err != nil {
 		return nil, err
+	}
+	if err := notification.ValidateWakeupRouteOptions(w.TargetType, &w.RouteOptions); err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		w.ClearRouteOptions = !w.RouteOptions.HasUpdate() && existing.RouteOptions.HasUpdate()
 	}
 	if err := s.store.UpsertAgentWakeupIfAuthorized(ctx, w, auth.CanDelegateWakeupMCPToken(p)); err != nil {
 		if errors.Is(err, store.ErrForbidden) {
 			return nil, errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
 		}
 		return nil, err
+	}
+	if existing != nil && w.Enabled && (!existing.Enabled || w.MinSeverity != existing.MinSeverity || !maps.Equal(w.HostTags, existing.HostTags) || !slices.Equal(w.Categories, existing.Categories) || !slices.Equal(w.Events, existing.Events)) {
+		if err := api.StageRouteRecheckSweep(ctx, s.store, p.WorkspaceID, "", "wakeup", w.ID, "wakeup_route", api.WakeupRouteSig(w)); err != nil {
+			return nil, rollbackRoute(ctx, err, func(rbCtx context.Context) error {
+				rb := *existing
+				rb.ClearRouteOptions = !rb.RouteOptions.HasUpdate() && w.RouteOptions.HasUpdate()
+				return s.store.UpsertAgentWakeupIfAuthorized(rbCtx, rb, auth.CanDelegateWakeupMCPToken(p))
+			}, "wakeup")
+		}
 	}
 	s.recordAudit(ctx, p, "wakeup.upsert", "wakeup", w.ID, "success", "upserted wakeup")
 	return map[string]any{"wakeup": wakeups.MaskWakeupSecrets(w)}, nil
@@ -3022,6 +2923,7 @@ func (s *Server) deleteWakeup(ctx context.Context, p *auth.Principal, raw json.R
 	if err := requireValue("id", args.ID); err != nil {
 		return nil, err
 	}
+	defer api.LockRouteConfig("wakeup:" + p.WorkspaceID + ":" + args.ID)()
 	if err := s.store.DeleteAgentWakeup(ctx, p.WorkspaceID, args.ID); err != nil {
 		return nil, notFoundError(err, "wakeup", args.ID)
 	}
@@ -3061,36 +2963,52 @@ func (s *Server) testWakeup(ctx context.Context, p *auth.Principal, raw json.Raw
 	return map[string]any{"ok": true, "event": ev}, nil
 }
 
+type scanGatePatch struct {
+	FailOn        *string                 `json:"fail_on"`
+	FailOnKEV     *bool                   `json:"fail_on_kev"`
+	FailOnUnknown *bool                   `json:"fail_on_unknown"`
+	Exceptions    *[]models.ScanException `json:"exceptions"`
+}
+
 func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		MinAlertSeverity     *string   `json:"min_alert_severity"`
-		DefaultAlertSeverity *string   `json:"default_alert_severity"`
-		AlertCooldownMinutes *int      `json:"alert_cooldown_minutes"`
-		CertWarnDays         *int      `json:"cert_warn_days"`
-		CertHighDays         *int      `json:"cert_high_days"`
-		HeartbeatOfflineMins *int      `json:"heartbeat_offline_mins"`
-		EnableOSV            *bool     `json:"enable_osv"`
-		FedRAMPMode          *bool     `json:"fedramp_mode"`
-		ComplianceBaseline   *string   `json:"compliance_baseline"`
-		FapolicydPolicy      *string   `json:"fapolicyd_policy"`
-		RuntimeAllowlist     *[]string `json:"runtime_allowlist"`
-		DefaultTriagePrompt  *string   `json:"default_triage_prompt"`
-		CanaryPaths          *[]string `json:"canary_paths"`
+		MinAlertSeverity             *string                        `json:"min_alert_severity"`
+		DefaultAlertSeverity         *string                        `json:"default_alert_severity"`
+		AlertCooldownMinutes         *int                           `json:"alert_cooldown_minutes"`
+		CertWarnDays                 *int                           `json:"cert_warn_days"`
+		CertHighDays                 *int                           `json:"cert_high_days"`
+		HeartbeatOfflineMins         *int                           `json:"heartbeat_offline_mins"`
+		EnableOSV                    *bool                          `json:"enable_osv"`
+		FedRAMPMode                  *bool                          `json:"fedramp_mode"`
+		ComplianceBaseline           *string                        `json:"compliance_baseline"`
+		FapolicydPolicy              *string                        `json:"fapolicyd_policy"`
+		RuntimeAllowlist             *[]string                      `json:"runtime_allowlist"`
+		DefaultTriagePrompt          *string                        `json:"default_triage_prompt"`
+		CanaryPaths                  *[]string                      `json:"canary_paths"`
+		EnforceMinAlertSeverity      *bool                          `json:"enforce_min_alert_severity"`
+		Storm                        optionalField[map[string]*int] `json:"storm"`
+		NotificationMaxAttempts      optionalField[int]             `json:"notification_max_attempts"`
+		NotificationRetrySeconds     optionalField[int]             `json:"notification_retry_seconds"`
+		VerificationFreshnessMinutes optionalField[int]             `json:"verification_freshness_minutes"`
+		ScanGate                     optionalField[scanGatePatch]   `json:"scan_gate"`
+		SLADays                      optionalField[map[string]*int] `json:"sla_days"`
+		AdditionalSensitivePorts     optionalField[[]int]           `json:"additional_sensitive_ports"`
+		SSHFailedThreshold           optionalField[int]             `json:"ssh_failed_threshold"`
+		SSHQuietHours                optionalField[int]             `json:"ssh_quiet_hours"`
+		RequireSuppressionReason     *bool                          `json:"require_suppression_reason"`
+		MaxSuppressionHours          optionalField[int]             `json:"max_suppression_hours"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
+	defer api.LockRouteConfig("policy:" + p.WorkspaceID)()
 
-	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
-	if errors.Is(err, store.ErrNotFound) {
-		fallback := models.DefaultPolicy(p.WorkspaceID)
-		policy = &fallback
-	} else if err != nil {
+	policy, err := s.policyOrDefault(ctx, p.WorkspaceID)
+	if err != nil {
 		return nil, err
 	}
 
 	previousPolicy := *policy
-	complianceChanged := false
 	if args.MinAlertSeverity != nil {
 		severity, err := parseSeverity(*args.MinAlertSeverity)
 		if err != nil {
@@ -3105,135 +3023,179 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 		}
 		policy.DefaultAlertSeverity = severity
 	}
-	if args.AlertCooldownMinutes != nil {
-		if *args.AlertCooldownMinutes < 0 {
-			return nil, errors.New("alert_cooldown_minutes must be zero or greater")
-		}
-		policy.AlertCooldownMinutes = *args.AlertCooldownMinutes
-	}
-	if args.CertWarnDays != nil {
-		if *args.CertWarnDays < 0 {
-			return nil, errors.New("cert_warn_days must be zero or greater")
-		}
-		policy.CertWarnDays = *args.CertWarnDays
-	}
-	if args.CertHighDays != nil {
-		if *args.CertHighDays < 0 {
-			return nil, errors.New("cert_high_days must be zero or greater")
-		}
-		policy.CertHighDays = *args.CertHighDays
-	}
-	if args.HeartbeatOfflineMins != nil {
-		if *args.HeartbeatOfflineMins < 0 {
-			return nil, errors.New("heartbeat_offline_mins must be zero or greater")
-		}
-		policy.HeartbeatOfflineMins = *args.HeartbeatOfflineMins
-	}
-	if args.EnableOSV != nil {
-		policy.EnableOSV = *args.EnableOSV
-	}
-	if args.FedRAMPMode != nil && policy.FedRAMPMode != *args.FedRAMPMode {
-		policy.FedRAMPMode = *args.FedRAMPMode
-		complianceChanged = true
-	}
-	if args.ComplianceBaseline != nil {
-		baseline := strings.ToLower(strings.TrimSpace(*args.ComplianceBaseline))
-		if !models.ValidComplianceBaseline(baseline) {
-			return nil, fmt.Errorf("invalid compliance_baseline %q", *args.ComplianceBaseline)
-		}
-		if policy.ComplianceBaseline != baseline {
-			policy.ComplianceBaseline = baseline
-			complianceChanged = true
+	for _, item := range []struct {
+		name string
+		src  *int
+		dst  *int
+	}{
+		{"alert_cooldown_minutes", args.AlertCooldownMinutes, &policy.AlertCooldownMinutes}, {"cert_warn_days", args.CertWarnDays, &policy.CertWarnDays},
+		{"cert_high_days", args.CertHighDays, &policy.CertHighDays}, {"heartbeat_offline_mins", args.HeartbeatOfflineMins, &policy.HeartbeatOfflineMins},
+	} {
+		if item.src != nil {
+			if *item.src < 0 {
+				return nil, fmt.Errorf("%s must be zero or greater", item.name)
+			}
+			*item.dst = *item.src
 		}
 	}
-	if args.FapolicydPolicy != nil {
-		fapolicydPolicy := strings.ToLower(strings.TrimSpace(*args.FapolicydPolicy))
-		if !models.ValidFapolicydPolicy(fapolicydPolicy) {
-			return nil, fmt.Errorf("invalid fapolicyd_policy %q", *args.FapolicydPolicy)
+	setIfSet(&policy.EnableOSV, args.EnableOSV)
+	setIfSet(&policy.FedRAMPMode, args.FedRAMPMode)
+	for _, item := range []struct {
+		name  string
+		raw   *string
+		dst   *string
+		valid func(string) bool
+	}{
+		{"compliance_baseline", args.ComplianceBaseline, &policy.ComplianceBaseline, models.ValidComplianceBaseline}, {"fapolicyd_policy", args.FapolicydPolicy, &policy.FapolicydPolicy, models.ValidFapolicydPolicy},
+	} {
+		if item.raw == nil {
+			continue
 		}
-		if policy.FapolicydPolicy != fapolicydPolicy {
-			policy.FapolicydPolicy = fapolicydPolicy
-			complianceChanged = true
+		normalized := strings.ToLower(strings.TrimSpace(*item.raw))
+		if !item.valid(normalized) {
+			return nil, fmt.Errorf("invalid %s %q", item.name, *item.raw)
 		}
+		*item.dst = normalized
 	}
-	if args.RuntimeAllowlist != nil {
-		policy.RuntimeAllowlist = normalizeAllowlist(*args.RuntimeAllowlist)
+	for _, item := range []struct {
+		raw      *[]string
+		dst      *[]string
+		validate func([]string) ([]string, error)
+	}{
+		{args.RuntimeAllowlist, &policy.RuntimeAllowlist, ebpf.ValidateRuntimeAllowlist}, {args.CanaryPaths, &policy.CanaryPaths, ebpf.ValidateCanaryPaths},
+	} {
+		if item.raw == nil {
+			continue
+		}
+		validated, err := item.validate(*item.raw)
+		if err != nil {
+			return nil, err
+		}
+		*item.dst = validated
 	}
 	if args.DefaultTriagePrompt != nil {
 		prompt := strings.TrimSpace(*args.DefaultTriagePrompt)
 		if prompt != "" {
-			if err := wakeups.ValidatePromptTemplate(prompt); err != nil {
+			if err := notification.ValidatePromptTemplate(prompt); err != nil {
 				return nil, fmt.Errorf("invalid default_triage_prompt: %w", err)
 			}
 		}
 		policy.DefaultTriagePrompt = prompt
 	}
-	if args.CanaryPaths != nil {
-		validated, err := ebpf.ValidateCanaryPaths(*args.CanaryPaths)
-		if err != nil {
+	setIfSet(&policy.EnforceMinAlertSeverity, args.EnforceMinAlertSeverity)
+	if args.Storm.Set {
+		if args.Storm.Null {
+			policy.Storm = nil
+		} else {
+			merged := models.StormPolicy{WindowSeconds: notification.DefaultStormWindowSeconds, Threshold: notification.DefaultStormThreshold, PauseSeconds: notification.DefaultStormPauseSeconds}
+			if policy.Storm != nil {
+				merged = *policy.Storm
+			}
+			mergeIntPatch(args.Storm.Value, map[string]*int{"window_seconds": &merged.WindowSeconds, "threshold": &merged.Threshold, "pause_seconds": &merged.PauseSeconds})
+			if err := notification.ValidateStormPolicy(&merged); err != nil {
+				return nil, err
+			}
+			policy.Storm = &merged
+		}
+	}
+	if args.ScanGate.Set {
+		if args.ScanGate.Null {
+			policy.ScanGate = nil
+		} else {
+			merged := notification.DefaultScanGatePolicy()
+			if policy.ScanGate != nil {
+				merged = *policy.ScanGate
+			}
+			patch := args.ScanGate.Value
+			if patch.FailOn != nil {
+				merged.FailOn = models.Severity(strings.ToLower(strings.TrimSpace(*patch.FailOn)))
+			}
+			setIfSet(&merged.FailOnKEV, patch.FailOnKEV)
+			setIfSet(&merged.FailOnUnknown, patch.FailOnUnknown)
+			if patch.Exceptions != nil {
+				merged.Exceptions = append([]models.ScanException{}, (*patch.Exceptions)...)
+			}
+			validated, err := notification.ValidateScanGatePolicyWithOptions(&merged, time.Now().UTC(), patch.Exceptions != nil)
+			if err != nil {
+				return nil, err
+			}
+			policy.ScanGate = validated
+		}
+	}
+	if args.SLADays.Set {
+		if args.SLADays.Null {
+			policy.SLADays = nil
+		} else {
+			merged := notification.DefaultSLAPolicy()
+			if policy.SLADays != nil {
+				merged = *policy.SLADays
+			}
+			mergeIntPatch(args.SLADays.Value, map[string]*int{"kev": &merged.KEV, "critical": &merged.Critical, "high": &merged.High, "medium": &merged.Medium, "low": &merged.Low, "due_soon": &merged.DueSoon})
+			if err := notification.ValidateSLAPolicy(&merged); err != nil {
+				return nil, err
+			}
+			policy.SLADays = &merged
+		}
+	}
+	if args.AdditionalSensitivePorts.Set {
+		if args.AdditionalSensitivePorts.Null || len(args.AdditionalSensitivePorts.Value) == 0 {
+			policy.AdditionalSensitivePorts = nil
+		} else {
+			ports, err := notification.ValidateAdditionalSensitivePorts(args.AdditionalSensitivePorts.Value)
+			if err != nil {
+				return nil, err
+			}
+			policy.AdditionalSensitivePorts = ports
+		}
+	}
+	for _, item := range []struct {
+		dst      **int
+		field    optionalField[int]
+		validate func(*int) error
+	}{
+		{&policy.NotificationMaxAttempts, args.NotificationMaxAttempts, notification.ValidateNotificationMaxAttempts}, {&policy.NotificationRetrySeconds, args.NotificationRetrySeconds, notification.ValidateNotificationRetrySeconds},
+		{&policy.VerificationFreshnessMinutes, args.VerificationFreshnessMinutes, notification.ValidateVerificationFreshnessMinutes}, {&policy.SSHFailedThreshold, args.SSHFailedThreshold, notification.ValidateSSHFailedThreshold},
+		{&policy.SSHQuietHours, args.SSHQuietHours, notification.ValidateSSHQuietHours}, {&policy.MaxSuppressionHours, args.MaxSuppressionHours, notification.ValidateMaxSuppressionHours},
+	} {
+		if err := applyOptionalInt(item.dst, item.field, item.validate); err != nil {
 			return nil, err
 		}
-		policy.CanaryPaths = validated
 	}
+	setIfSet(&policy.RequireSuppressionReason, args.RequireSuppressionReason)
+	applyPolicyDefaults(policy)
 	policy.UpdatedAt = time.Now().UTC()
 
 	if err := s.store.UpsertPolicy(ctx, *policy); err != nil {
 		return nil, err
 	}
-	if complianceChanged {
-		if err := s.reconcileCompliancePolicy(ctx, p.WorkspaceID, *policy); err != nil {
-			_ = s.store.UpsertPolicy(ctx, previousPolicy)
-			return nil, err
+	if previousPolicy.EnforceMinAlertSeverity != policy.EnforceMinAlertSeverity || previousPolicy.MinAlertSeverity != policy.MinAlertSeverity {
+		if err := api.StageRouteRecheckSweep(ctx, s.store, p.WorkspaceID, "", "", "", "policy_floor", api.PolicyRouteSig(*policy)); err != nil {
+			return nil, rollbackRoute(ctx, err, func(rbCtx context.Context) error {
+				return s.store.UpsertPolicy(rbCtx, previousPolicy)
+			}, "policy")
+		}
+	}
+	if notification.CompliancePolicyAffected(previousPolicy, *policy) {
+		if _, err := service.ReconcileCompliancePolicy(ctx, s.store, p.WorkspaceID, *policy, service.PolicyReconcileOptions{}); err != nil {
+			return nil, rollbackRoute(ctx, err, func(rbCtx context.Context) error {
+				return s.store.UpsertPolicy(rbCtx, previousPolicy)
+			}, "policy")
 		}
 	}
 	s.recordAudit(ctx, p, "policy.update", "policy", p.WorkspaceID, "success", "updated policy")
 	return map[string]any{"policy": policy}, nil
 }
 
-func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID string, policy models.Policy) error {
-	hosts, err := s.store.ListHosts(ctx, workspaceID)
-	if err != nil {
-		return err
-	}
-	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
-	if err != nil {
-		return err
-	}
-	now := time.Now().UTC()
-	for _, host := range hosts {
-		snap, err := s.store.GetLatestSnapshot(ctx, workspaceID, host.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if snap == nil || snap.Facts.Compliance == nil {
-			continue
-		}
-		existing, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID})
-		if err != nil {
-			return err
-		}
-		merged := make([]models.Finding, 0, len(existing)+9)
-		for _, finding := range existing {
-			if finding.Category == models.CategoryCompliance || finding.Category == models.CategoryLogs || finding.Category == models.CategoryRuntime {
-				continue
-			}
-			if finding.Status != models.FindingStatusOpen && finding.Status != models.FindingStatusSuppressed {
-				continue
-			}
-			merged = append(merged, finding)
-		}
-		merged = append(merged, analyzer.EvaluateComplianceFindings(workspaceID, host, *snap, policy, suppressions)...)
-		if _, _, err := s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, host.ID, host.Revision, merged, nil, now); err != nil {
-			if errors.Is(err, store.ErrStaleRevision) {
-				continue
-			}
-			return err
-		}
-	}
-	return nil
+type complianceSummaryResponse struct {
+	models.ComplianceSummary
+	SLASchedule models.SLAPolicy `json:"sla_schedule"`
+	CustomSLAs  bool             `json:"custom_slas"`
+}
+
+type compactComplianceSummaryResponse struct {
+	compactComplianceSummary
+	SLASchedule models.SLAPolicy `json:"sla_schedule"`
+	CustomSLAs  bool             `json:"custom_slas"`
 }
 
 func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -3257,10 +3219,12 @@ func (s *Server) getComplianceSummary(ctx context.Context, p *auth.Principal, ra
 		return nil, err
 	}
 	summary := compliance.BuildSummary(hosts, snapshots, findings, policy, time.Now().UTC(), s.isKEV)
+	slaSchedule := notification.EffectiveSLAPolicy(&policy)
+	customSLAs := notification.HasCustomSLAPolicy(&policy)
 	if !useSummary {
-		return summary, nil
+		return complianceSummaryResponse{ComplianceSummary: summary, SLASchedule: slaSchedule, CustomSLAs: customSLAs}, nil
 	}
-	return compactComplianceSummaryView(summary), nil
+	return compactComplianceSummaryResponse{compactComplianceSummary: compactComplianceSummaryView(summary), SLASchedule: slaSchedule, CustomSLAs: customSLAs}, nil
 }
 
 func (s *Server) getCryptoPosture(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -3297,14 +3261,27 @@ func (s *Server) getCryptoPosture(ctx context.Context, p *auth.Principal, raw js
 
 func (s *Server) exportPOAM(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		Status string `json:"status"`
-		Family string `json:"family"`
+		Status          string            `json:"status"`
+		Family          string            `json:"family"`
+		IncludeVerified bool              `json:"include_verified"`
+		Tags            map[string]string `json:"tags"`
+		Columns         []string          `json:"columns"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
+	if args.IncludeVerified && !(p.HasPermission(models.PermComplianceExport) && p.HasPermission(models.PermFindingsRead)) {
+		return nil, errors.New("forbidden: include_verified requires compliance:export and findings:read")
+	}
+	if err := validateTagFilter(args.Tags); err != nil {
+		return nil, err
+	}
+	cols, err := compliance.ValidatePOAMColumns(args.Columns)
+	if err != nil {
+		return nil, err
+	}
 
-	hosts, _, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID, false, nil)
+	hosts, _, findings, policy, err := s.loadComplianceInputs(ctx, p.WorkspaceID, false, args.Tags)
 	if err != nil {
 		return nil, err
 	}
@@ -3316,23 +3293,36 @@ func (s *Server) exportPOAM(ctx context.Context, p *auth.Principal, raw json.Raw
 	if family := strings.ToUpper(strings.TrimSpace(args.Family)); family != "" {
 		familyPrefix = family + "-"
 	}
-	rows := make([]models.ComplianceSLAItem, 0)
-	for _, row := range compliance.BuildPOAMRows(hosts, findings, now, s.isKEV) {
-		if status != "" && status != "all" && string(row.Status) != status {
-			continue
+	match := func(rowStatus models.FindingStatus, controls []string) bool {
+		if status != "" && status != "all" && string(rowStatus) != status {
+			return false
 		}
-		if familyPrefix != "" && !hasControlFamily(row.Controls, familyPrefix) {
-			continue
+		return familyPrefix == "" || hasControlFamily(controls, familyPrefix)
+	}
+	var rows any
+	var total int
+	if args.IncludeVerified {
+		filtered := auth.FilterFindings(findings, auth.HostDetailProjectionFor(p))
+		closures, err := api.BuildComplianceClosures(ctx, s.store, p, hosts, &policy, s.isKEV)
+		if err != nil {
+			return nil, err
 		}
-		rows = append(rows, row)
+		rows, total, err = filterPOAMRows(compliance.BuildPOAMRowsWithClosuresAndPolicy(hosts, filtered, closures, &policy, now, s.isKEV), func(r compliance.POAMClosureRow) models.ComplianceSLAItem { return r.Item }, match, cols)
+	} else {
+		rows, total, err = filterPOAMRows(compliance.BuildPOAMRowsWithPolicy(hosts, findings, &policy, now, s.isKEV), func(r models.ComplianceSLAItem) models.ComplianceSLAItem { return r }, match, cols)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	return map[string]any{
 		"baseline":     summary.Baseline,
 		"fedramp_mode": summary.FedRAMPMode,
 		"sla":          summary.SLA,
+		"sla_schedule": notification.EffectiveSLAPolicy(&policy),
+		"custom_slas":  notification.HasCustomSLAPolicy(&policy),
 		"rows":         rows,
-		"total":        len(rows),
+		"total":        total,
 		"generated_at": summary.GeneratedAt,
 	}, nil
 }
@@ -3343,20 +3333,12 @@ func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string, i
 		return nil, nil, nil, models.Policy{}, err
 	}
 	if len(tags) > 0 {
-		matched := make([]models.Host, 0, len(hosts))
-		for _, host := range hosts {
-			if models.MatchHostTags(host.Tags, tags) {
-				matched = append(matched, host)
-			}
-		}
-		hosts = matched
+		hosts = filterHostsByTags(hosts, tags)
 	}
-
 	var snapshots map[string]*models.Snapshot
 	var findings []models.Finding
 	if len(tags) > 0 && len(hosts) == 0 {
 		snapshots = map[string]*models.Snapshot{}
-		findings = nil
 	} else {
 		if includeSnapshots {
 			snapshots, err = s.latestSnapshotProjections(ctx, workspaceID, hosts, "", store.SnapshotProjectionCompliance)
@@ -3366,11 +3348,7 @@ func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string, i
 		}
 		filter := store.FindingFilter{}
 		if len(tags) > 0 {
-			hostIDs := make([]string, len(hosts))
-			for i, host := range hosts {
-				hostIDs[i] = host.ID
-			}
-			filter.HostIDs = hostIDs
+			filter.HostIDs = hostIDs(hosts)
 		}
 		findings, err = s.store.ListFindings(ctx, workspaceID, filter)
 		if err != nil {
@@ -3378,23 +3356,38 @@ func (s *Server) loadComplianceInputs(ctx context.Context, workspaceID string, i
 		}
 	}
 
-	policy, err := s.store.GetPolicy(ctx, workspaceID)
-	if errors.Is(err, store.ErrNotFound) {
-		return hosts, snapshots, findings, models.DefaultPolicy(workspaceID), nil
-	}
+	policy, err := s.policyOrDefault(ctx, workspaceID)
 	if err != nil {
 		return nil, nil, nil, models.Policy{}, err
 	}
 	return hosts, snapshots, findings, *policy, nil
 }
 
-func hasControlFamily(controls []string, prefix string) bool {
-	for _, control := range controls {
-		if strings.HasPrefix(strings.ToUpper(control), prefix) {
-			return true
+func filterPOAMRows[T any](rows []T, item func(T) models.ComplianceSLAItem, match func(models.FindingStatus, []string) bool, cols []string) (any, int, error) {
+	matched := make([]T, 0, len(rows))
+	for _, row := range rows {
+		if it := item(row); match(it.Status, it.Controls) {
+			matched = append(matched, row)
 		}
 	}
-	return false
+	if len(cols) == 0 {
+		return matched, len(matched), nil
+	}
+	projected := make([]map[string]any, 0, len(matched))
+	for _, row := range matched {
+		it, err := compliance.ProjectPOAMRow(item(row), cols)
+		if err != nil {
+			return nil, 0, err
+		}
+		projected = append(projected, it)
+	}
+	return projected, len(matched), nil
+}
+
+func hasControlFamily(controls []string, prefix string) bool {
+	return slices.ContainsFunc(controls, func(control string) bool {
+		return strings.HasPrefix(strings.ToUpper(control), prefix)
+	})
 }
 
 func (s *Server) recalcFingerprintHosts(ctx context.Context, workspaceID, fingerprint, hostID string) ([]models.Host, error) {
@@ -3459,11 +3452,7 @@ func writeRPC(w http.ResponseWriter, status int, id json.RawMessage, result any,
 func writeRPCWithOptions(w http.ResponseWriter, status int, id json.RawMessage, result any, rpcErr *rpcError, omitID bool) {
 	response := map[string]any{"jsonrpc": "2.0"}
 	if !omitID {
-		if id == nil {
-			response["id"] = nil
-		} else {
-			response["id"] = id
-		}
+		response["id"] = id
 	}
 	if rpcErr != nil {
 		response["error"] = rpcErr
@@ -3506,6 +3495,25 @@ func requireValue(name, value string) error {
 		return fmt.Errorf("%s is required", name)
 	}
 	return nil
+}
+
+func rollbackRoute(ctx context.Context, cause error, restore func(context.Context) error, label string) error {
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := restore(rbCtx); err != nil {
+		return errors.Join(cause, fmt.Errorf("rollback %s: %w", label, err))
+	}
+	return cause
+}
+
+func filterHostsByTags(hosts []models.Host, tags map[string]string) []models.Host {
+	matched := make([]models.Host, 0, len(hosts))
+	for _, host := range hosts {
+		if models.MatchHostTags(host.Tags, tags) {
+			matched = append(matched, host)
+		}
+	}
+	return matched
 }
 
 func validateTagFilter(tags map[string]string) error {
@@ -3567,53 +3575,51 @@ func notFoundError(err error, kind, id string) error {
 	return err
 }
 
-func parseSeverity(raw string) (models.Severity, error) {
-	value := models.Severity(strings.ToLower(strings.TrimSpace(raw)))
-	switch value {
-	case models.SeverityCritical, models.SeverityHigh, models.SeverityMedium, models.SeverityLow, models.SeverityInfo:
+func parseEnum[T ~string](raw, kind string, valid ...T) (T, error) {
+	value := T(strings.ToLower(strings.TrimSpace(raw)))
+	if slices.Contains(valid, value) {
 		return value, nil
-	default:
-		return "", fmt.Errorf("invalid severity %q", raw)
 	}
+	var zero T
+	return zero, fmt.Errorf("invalid %s %q", kind, raw)
+}
+
+func parseSeverity(raw string) (models.Severity, error) {
+	return parseEnum(raw, "severity", models.SeverityCritical, models.SeverityHigh, models.SeverityMedium, models.SeverityLow, models.SeverityInfo)
 }
 
 func parseStatus(raw string) (models.FindingStatus, error) {
-	value := models.FindingStatus(strings.ToLower(strings.TrimSpace(raw)))
-	switch value {
-	case models.FindingStatusOpen, models.FindingStatusSuppressed, models.FindingStatusResolved:
-		return value, nil
-	default:
-		return "", fmt.Errorf("invalid status %q", raw)
-	}
+	return parseEnum(raw, "status", models.FindingStatusOpen, models.FindingStatusSuppressed, models.FindingStatusResolved)
 }
 
 func parseCategory(raw string) (models.FindingCategory, error) {
-	value := models.FindingCategory(strings.ToLower(strings.TrimSpace(raw)))
-	switch value {
-	case models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance, models.CategoryFIM, models.CategoryLogs, models.CategoryRuntime:
-		return value, nil
-	default:
-		return "", fmt.Errorf("invalid category %q", raw)
-	}
+	return parseEnum(raw, "category", models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance, models.CategoryFIM, models.CategoryLogs, models.CategoryRuntime)
 }
 
 func parseChannelType(raw string) (models.AlertChannelType, error) {
-	value := models.AlertChannelType(strings.ToLower(strings.TrimSpace(raw)))
-	switch value {
-	case models.AlertChannelDiscord, models.AlertChannelSlack, models.AlertChannelTelegram, models.AlertChannelEmail, models.AlertChannelPagerDuty, models.AlertChannelWebhook:
-		return value, nil
-	default:
-		return "", fmt.Errorf("invalid channel type %q", raw)
-	}
+	return parseEnum(raw, "channel type", models.AlertChannelDiscord, models.AlertChannelSlack, models.AlertChannelTelegram, models.AlertChannelEmail, models.AlertChannelPagerDuty, models.AlertChannelWebhook)
 }
 
-func (s *Server) latestSnapshots(ctx context.Context, workspaceID string, hosts []models.Host, hostFilter string) (map[string]*models.Snapshot, error) {
+func hostIDs(hosts []models.Host) []string {
+	ids := make([]string, len(hosts))
+	for i, host := range hosts {
+		ids[i] = host.ID
+	}
+	return ids
+}
+
+func latestSnapshotIDs(hosts []models.Host, hostFilter string) []string {
 	ids := make([]string, 0, len(hosts))
 	for _, host := range hosts {
 		if hostFilter == "" || host.ID == hostFilter {
 			ids = append(ids, host.ID)
 		}
 	}
+	return ids
+}
+
+func (s *Server) latestSnapshots(ctx context.Context, workspaceID string, hosts []models.Host, hostFilter string) (map[string]*models.Snapshot, error) {
+	ids := latestSnapshotIDs(hosts, hostFilter)
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -3621,12 +3627,7 @@ func (s *Server) latestSnapshots(ctx context.Context, workspaceID string, hosts 
 }
 
 func (s *Server) latestSnapshotProjections(ctx context.Context, workspaceID string, hosts []models.Host, hostFilter string, kind store.SnapshotProjectionKind) (map[string]*models.Snapshot, error) {
-	ids := make([]string, 0, len(hosts))
-	for _, host := range hosts {
-		if hostFilter == "" || host.ID == hostFilter {
-			ids = append(ids, host.ID)
-		}
-	}
+	ids := latestSnapshotIDs(hosts, hostFilter)
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -3667,54 +3668,107 @@ func enumSchema(description string, values ...string) map[string]any {
 	return map[string]any{"type": "string", "description": description, "enum": values}
 }
 
+func nullableEnumSchema(description string, values ...string) map[string]any {
+	enum := make([]any, 0, len(values)+1)
+	for _, value := range values {
+		enum = append(enum, value)
+	}
+	enum = append(enum, nil)
+	return map[string]any{"type": []string{"string", "null"}, "description": description, "enum": enum}
+}
+
+func nullableObjectSchema(properties map[string]any) map[string]any {
+	return map[string]any{"type": []string{"object", "null"}, "properties": properties}
+}
+
+func nullableConfigSchema(description string) map[string]any {
+	return map[string]any{"type": []string{"object", "null"}, "description": description, "additionalProperties": map[string]any{"type": "string"}}
+}
+
+func nullableStringArraySchema(description string) map[string]any {
+	return map[string]any{"type": []string{"array", "null"}, "description": description, "items": map[string]any{"type": "string"}}
+}
+
 func stringArraySchema(description string) map[string]any {
-	return map[string]any{
-		"type":        "array",
-		"description": description,
-		"items":       map[string]any{"type": "string"},
+	return map[string]any{"type": "array", "description": description, "items": map[string]any{"type": "string"}}
+}
+
+type optionalField[T any] struct {
+	Set, Null bool
+	Value     T
+}
+
+func (o *optionalField[T]) UnmarshalJSON(data []byte) error {
+	o.Set, o.Null = true, string(bytes.TrimSpace(data)) == "null"
+	if o.Null {
+		return nil
+	}
+	return json.Unmarshal(data, &o.Value)
+}
+
+func setIfSet[T any](dst *T, v *T) {
+	if v != nil {
+		*dst = *v
 	}
 }
 
-func normalizeAllowlist(entries []string) []string {
-	out := make([]string, 0, len(entries))
-	seen := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
+func mergeIntPatch(patch map[string]*int, fields map[string]*int) {
+	for key, dst := range fields {
+		if v := patch[key]; v != nil {
+			*dst = *v
 		}
-		key := allowlistDedupKey(entry)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, entry)
 	}
-	return out
 }
 
-func allowlistDedupKey(entry string) string {
-	scope, pattern := "", entry
-	if idx := strings.IndexByte(entry, ':'); idx > 0 {
-		prefix := entry[:idx]
-		if !strings.ContainsAny(prefix, "/ \t\r\n") && strings.HasPrefix(strings.ToLower(prefix), "runtime-") {
-			scope = strings.ToLower(prefix)
-			pattern = strings.TrimSpace(entry[idx+1:])
+func applyOptionalInt(dst **int, f optionalField[int], validate func(*int) error) error {
+	if !f.Set {
+		return nil
+	}
+	*dst = nil
+	if f.Null {
+		return nil
+	}
+	v := f.Value
+	if err := validate(&v); err != nil {
+		return err
+	}
+	*dst = &v
+	return nil
+}
+
+type routeOptionsPatch struct {
+	HostTags        optionalField[map[string]string]        `json:"host_tags"`
+	Categories      optionalField[[]models.FindingCategory] `json:"categories"`
+	TimeoutSeconds  optionalField[int]                      `json:"timeout_seconds"`
+	PayloadMode     optionalField[string]                   `json:"payload_mode"`
+	ClearHostTags   bool                                    `json:"clear_host_tags"`
+	ClearCategories bool                                    `json:"clear_categories"`
+}
+
+func (p routeOptionsPatch) applyTo(o models.RouteOptions) models.RouteOptions {
+	if p.ClearHostTags || (p.HostTags.Set && len(p.HostTags.Value) == 0) {
+		o.HostTags = nil
+	} else if p.HostTags.Set {
+		o.HostTags = p.HostTags.Value
+	}
+	if p.ClearCategories || (p.Categories.Set && len(p.Categories.Value) == 0) {
+		o.Categories = nil
+	} else if p.Categories.Set {
+		o.Categories = p.Categories.Value
+	}
+	if p.TimeoutSeconds.Set {
+		o.TimeoutSeconds = nil
+		if !p.TimeoutSeconds.Null {
+			v := p.TimeoutSeconds.Value
+			o.TimeoutSeconds = &v
 		}
 	}
-	if strings.HasPrefix(pattern, "/") && (strings.Contains(pattern, " -") || strings.Contains(pattern, "\t-")) {
-		if scope != "" {
-			return scope + ":" + pattern
-		}
-		return pattern
+	if p.PayloadMode.Set {
+		o.PayloadMode = p.PayloadMode.Value
 	}
-	return strings.ToLower(entry)
+	return o
 }
 
 func configSchema(description string) map[string]any {
-	return map[string]any{
-		"type":                 "object",
-		"description":          description,
-		"additionalProperties": map[string]any{"type": "string"},
-	}
+	return map[string]any{"type": "object", "description": description, "additionalProperties": map[string]any{"type": "string"}}
 }

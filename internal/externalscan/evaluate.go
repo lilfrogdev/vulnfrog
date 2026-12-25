@@ -1,6 +1,7 @@
 package externalscan
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
@@ -44,62 +46,54 @@ func Evaluate(ctx context.Context, req EvaluateRequest, opts EvaluateOptions) (*
 	if err := ValidateJSONBounds(req.Report, MaxJSONDepth, MaxStringBytes); err != nil {
 		return nil, err
 	}
-	policy, err := normalizePolicy(req.Policy)
+	effPolicy, exceptions, err := resolveEvaluatePolicy(req.Policy, opts)
 	if err != nil {
 		return nil, err
 	}
-
-	resp := &EvaluateResponse{
-		SchemaVersion: 1,
-		Matches:       []LiveMatch{},
-		Violations:    []Violation{},
+	now := time.Now().UTC()
+	if opts.Now != nil {
+		now = opts.Now().UTC()
 	}
+
+	resp := &EvaluateResponse{SchemaVersion: 1, Matches: []LiveMatch{}, Violations: []Violation{}, EffectivePolicy: &effPolicy}
 	sum := sha256.Sum256(req.Report)
 	resp.ReportDigest = "sha256:" + hex.EncodeToString(sum[:])
 
 	var findings []finding
-	switch format {
-	case FormatTrivySARIF:
+	var warnings []string
+	var components int
+	var complete, usedOffline bool
+	if format == FormatTrivySARIF {
 		parsed, err := parseTrivySARIF(ctx, req.Report)
 		if err != nil {
 			return nil, err
 		}
-		findings = parsed.Findings
-		resp.ComponentsAssessed = parsed.ComponentsAssessed
-		resp.Complete = parsed.Complete
-		resp.Warnings = append(resp.Warnings, parsed.Warnings...)
+		findings, components, complete, warnings = parsed.Findings, parsed.ComponentsAssessed, parsed.Complete, parsed.Warnings
 		resp.AdvisorySource = &AdvisorySourceInfo{Kind: "supplied"}
-	case FormatCycloneDXJSON:
+	} else {
 		parsed, err := parseCycloneDX(ctx, req.Report, opts)
 		if err != nil {
 			return nil, err
 		}
-		findings = parsed.Findings
-		resp.ComponentsAssessed = parsed.ComponentsAssessed
-		resp.Complete = parsed.Complete
-		resp.Warnings = append(resp.Warnings, parsed.Warnings...)
-		if parsed.UsedOfflineBundle {
+		findings, components, complete, warnings, usedOffline = parsed.Findings, parsed.ComponentsAssessed, parsed.Complete, parsed.Warnings, parsed.UsedOfflineBundle
+		if usedOffline {
 			src := &AdvisorySourceInfo{Kind: "offline_bundle", Digest: opts.BundleDigest}
-			if opts.AdvisorySource != nil {
-				cp := *opts.AdvisorySource
-				if cp.Kind == "" {
-					cp.Kind = "offline_bundle"
-				}
-				if cp.Digest == "" {
-					cp.Digest = opts.BundleDigest
-				}
+			if a := opts.AdvisorySource; a != nil {
+				cp := *a
+				cp.Kind, cp.Digest = cmp.Or(cp.Kind, "offline_bundle"), cmp.Or(cp.Digest, opts.BundleDigest)
 				src = &cp
 			}
 			resp.AdvisorySource = src
-			if src.Kind != "signed_bundle" {
-				resp.Complete = false
-				resp.Warnings = append(resp.Warnings, "advisory bundle provenance is not signature-verified")
-			}
 		} else if len(findings) > 0 || parsed.Complete {
 			resp.AdvisorySource = &AdvisorySourceInfo{Kind: "supplied"}
 		} else {
 			resp.AdvisorySource = &AdvisorySourceInfo{Kind: "none"}
 		}
+	}
+	resp.ComponentsAssessed, resp.Complete = components, complete
+	resp.Warnings = append(resp.Warnings, warnings...)
+	if usedOffline && resp.AdvisorySource.Kind != "signed_bundle" {
+		resp.Complete, resp.Warnings = false, append(resp.Warnings, "advisory bundle provenance is not signature-verified")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -108,29 +102,31 @@ func Evaluate(ctx context.Context, req EvaluateRequest, opts EvaluateOptions) (*
 		return nil, fmt.Errorf("%w: findings exceed %d", ErrLimitExceeded, MaxVulnerabilities)
 	}
 
-	failOnUnknown := true
-	if policy.FailOnUnknown != nil {
-		failOnUnknown = *policy.FailOnUnknown
-	}
 	violationFindingIdx := make([]int, 0, len(findings))
 	for i := range findings {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		findings[i].KEV = findings[i].KEV || isKEVID(opts, findings[i].ID)
-		countSeverity(&resp.Summary, findings[i].Severity)
-		if violatesPolicy(findings[i], policy, failOnUnknown) {
+		f := &findings[i]
+		f.KEV = f.KEV || isKEVID(opts, f.ID)
+		countSeverity(&resp.Summary, f.Severity)
+		kevBlocked := f.KEV && effPolicy.FailOnKEV
+		violates := violatesEffectivePolicy(*f, effPolicy)
+		if violates && !kevBlocked {
+			if ex, ok := matchActiveException(*f, exceptions, now); ok {
+				resp.ExceptionsApplied = append(resp.ExceptionsApplied, AppliedException{
+					ExceptionID: ex.ID, FindingID: f.ID, RuleID: f.RuleID, PackageName: f.PackageName,
+					Ecosystem: f.Ecosystem, Reason: ex.Reason, ExpiresAt: ex.ExpiresAt.UTC(),
+				})
+				continue
+			}
+		}
+		if violates || kevBlocked {
 			violationFindingIdx = append(violationFindingIdx, i)
 			resp.Violations = append(resp.Violations, Violation{
-				ID:           findings[i].ID,
-				RuleID:       findings[i].RuleID,
-				Severity:     findings[i].Severity,
-				KEV:          findings[i].KEV,
-				PackageName:  findings[i].PackageName,
-				Version:      findings[i].Version,
-				FixedVersion: findings[i].FixedVersion,
-				Ecosystem:    findings[i].Ecosystem,
-				Reason:       findings[i].Reason,
+				ID: f.ID, RuleID: f.RuleID, Severity: f.Severity, KEV: f.KEV,
+				PackageName: f.PackageName, Version: f.Version, FixedVersion: f.FixedVersion,
+				Ecosystem: f.Ecosystem, Reason: f.Reason,
 			})
 		}
 	}
@@ -152,7 +148,7 @@ func Evaluate(ctx context.Context, req EvaluateRequest, opts EvaluateOptions) (*
 		return nil, err
 	}
 
-	if policy.FailOnKEV && strings.TrimSpace(opts.KEVUnavailableReason) != "" {
+	if effPolicy.FailOnKEV && strings.TrimSpace(opts.KEVUnavailableReason) != "" {
 		resp.Complete = false
 		resp.Warnings = append(resp.Warnings, strings.TrimSpace(opts.KEVUnavailableReason))
 	}
@@ -160,7 +156,7 @@ func Evaluate(ctx context.Context, req EvaluateRequest, opts EvaluateOptions) (*
 	case len(resp.Violations) > 0:
 		resp.Decision = DecisionFail
 	case !resp.Complete:
-		if failOnUnknown {
+		if effPolicy.FailOnUnknown {
 			resp.Decision = DecisionFail
 		} else {
 			resp.Decision = DecisionUnknown
@@ -175,15 +171,38 @@ func normalizePolicy(p Policy) (Policy, error) {
 	if p.FailOn == "" {
 		p.FailOn = models.SeverityHigh
 	}
-	switch p.FailOn {
-	case models.SeverityCritical, models.SeverityHigh, models.SeverityMedium, models.SeverityLow:
-	default:
+	if p.FailOn != models.SeverityCritical && p.FailOn != models.SeverityHigh && p.FailOn != models.SeverityMedium && p.FailOn != models.SeverityLow {
 		return Policy{}, fmt.Errorf("%w: fail_on must be critical, high, medium, or low", ErrInvalidInput)
 	}
 	return p, nil
 }
 
-func violatesPolicy(f finding, policy Policy, failOnUnknown bool) bool {
+func resolveEvaluatePolicy(p Policy, opts EvaluateOptions) (EffectivePolicy, []models.ScanException, error) {
+	if opts.PolicyInput != nil {
+		return ResolvePolicy(opts.PolicyInput, opts.WorkspaceScanGate)
+	}
+	if opts.WorkspaceScanGate != nil {
+		in := &PolicyInput{FailOnUnknown: p.FailOnUnknown}
+		if p.FailOn != "" {
+			in.FailOn = &p.FailOn
+		}
+		if p.FailOnKEV {
+			in.FailOnKEV = &p.FailOnKEV
+		}
+		return ResolvePolicy(in, opts.WorkspaceScanGate)
+	}
+	normalized, err := normalizePolicy(p)
+	if err != nil {
+		return EffectivePolicy{}, nil, err
+	}
+	eff := EffectivePolicy{FailOn: normalized.FailOn, FailOnKEV: normalized.FailOnKEV, FailOnUnknown: true}
+	if normalized.FailOnUnknown != nil {
+		eff.FailOnUnknown = *normalized.FailOnUnknown
+	}
+	return eff, nil, nil
+}
+
+func violatesEffectivePolicy(f finding, policy EffectivePolicy) bool {
 	if f.KEV && policy.FailOnKEV {
 		return true
 	}
@@ -193,7 +212,7 @@ func violatesPolicy(f finding, policy Policy, failOnUnknown bool) bool {
 	case models.SeverityInfo:
 		return models.SeverityRank(models.SeverityLow) >= models.SeverityRank(policy.FailOn)
 	default:
-		return failOnUnknown
+		return policy.FailOnUnknown
 	}
 }
 

@@ -510,6 +510,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 
 	firewall := facts.Firewall
 	sockets := groupedSockets(facts.Ports, idx.fwIdx)
+	extraSensitive := sensitivePortSet(policy.AdditionalSensitivePorts)
 
 	// An unavailable or partial firewall collector cannot prove the firewall is inactive.
 	firewallUnavailable := !facts.CollectorAuthoritative("firewall") && !firewall.Active
@@ -517,7 +518,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		severity := models.SeverityHigh
 		sensitive := make([]string, 0)
 		for _, socket := range sockets {
-			if socket.Public && isSensitivePort(socket.Port) {
+			if socket.Public && isSensitivePortWithAdditional(socket.Port, extraSensitive) {
 				sensitive = append(sensitive, fmt.Sprintf("%d/%s", socket.Port, normalizeProtocol(socket.Protocol)))
 			}
 		}
@@ -573,10 +574,13 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	}
 	for _, socket := range groupedSockets(exposurePorts, idx.fwIdx) {
 		status := idx.fwIdx.status(socket)
-		if isSensitivePort(socket.Port) {
+		if isSensitivePortWithAdditional(socket.Port, extraSensitive) {
 			service := sensitiveServiceName(socket.Port)
 			if socket.Process != "" {
 				service = socket.Process
+			}
+			if service == "" {
+				service = fmt.Sprintf("port-%d", socket.Port)
 			}
 			evidence := exposureEvidence(socket, status, firewall)
 			switch status {

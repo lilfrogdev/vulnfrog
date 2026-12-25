@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
@@ -262,6 +264,25 @@ func decodeEnvelope(t *testing.T, rec *httptest.ResponseRecorder) rpcEnvelope {
 func callTool(t *testing.T, s *Server, token, name string, args any) (map[string]any, string, bool) {
 	t.Helper()
 	rec := rpc(t, s, token, "tools/call", map[string]any{"name": name, "arguments": args})
+	return parseToolCall(t, rec, name)
+}
+
+func callToolWithContext(t *testing.T, ctx context.Context, s *Server, token, name string, args any) (map[string]any, string, bool) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": name, "arguments": args},
+	})
+	if err != nil {
+		t.Fatalf("marshal tools/call: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body)).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
 	return parseToolCall(t, rec, name)
 }
 
@@ -4319,7 +4340,7 @@ func TestGetAgentInstallCommand(t *testing.T) {
 	if result["server_url"] != "https://vulnfrog.test" {
 		t.Errorf("server_url = %v", result["server_url"])
 	}
-	wantCommand := `curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --workspace 'ws_default' --enable-logs --enable-ebpf --tag 'env=prod' --tag 'region' --tag 'role=api' --canary-path '/etc/vulnfrog/canary creds.txt' --canary-path '/tmp/it'\''s-canary' --fim-path '/etc/app conf'`
+	wantCommand := `curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --workspace 'ws_default' --enable-logs --enable-ebpf --tag 'env=prod' --tag 'region' --tag 'role=api' --fim-path '/etc/app conf' --canary-path '/etc/vulnfrog/canary creds.txt' --canary-path '/tmp/it'\''s-canary'`
 	if result["install_command"] != wantCommand {
 		t.Errorf("install_command = %q\nwant %q", result["install_command"], wantCommand)
 	}
@@ -5358,5 +5379,1352 @@ func TestUpdatePolicyRejectsUnsafeTriagePromptPlaceholders(t *testing.T) {
 	}
 	if got := asMap(t, result["policy"])["default_triage_prompt"]; got != safe {
 		t.Fatalf("default_triage_prompt = %v, want %q", got, safe)
+	}
+}
+
+func TestPolicyOptionsRoundTripValidationAndClearing(t *testing.T) {
+	t.Parallel()
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	token := createKey(t, a, "policy-writer", auth.ScopeRead, auth.ScopeWrite)
+
+	result, text, isErr := callTool(t, s, token, "update_policy", map[string]any{
+		"enforce_min_alert_severity":     true,
+		"storm":                          map[string]any{"window_seconds": 120, "threshold": 5, "pause_seconds": 600},
+		"notification_max_attempts":      3,
+		"notification_retry_seconds":     15,
+		"verification_freshness_minutes": 10,
+		"scan_gate":                      map[string]any{"fail_on": "critical", "fail_on_kev": true, "fail_on_unknown": false},
+		"sla_days":                       map[string]any{"kev": 7, "critical": 14, "high": 21, "medium": 45, "low": 90, "due_soon": 5},
+		"additional_sensitive_ports":     []int{3389, 22, 3389, 8080},
+		"ssh_failed_threshold":           20,
+		"ssh_quiet_hours":                12,
+		"require_suppression_reason":     true,
+		"max_suppression_hours":          48,
+		"runtime_allowlist":              []string{" /usr/bin/curl ", "/usr/bin/curl", "/opt/agent"},
+	})
+	if isErr {
+		t.Fatalf("update_policy options error: %s", text)
+	}
+	policy := asMap(t, result["policy"])
+	if policy["enforce_min_alert_severity"] != true || policy["require_suppression_reason"] != true {
+		t.Errorf("policy booleans = %+v", policy)
+	}
+	storm := asMap(t, policy["storm"])
+	if storm["window_seconds"] != float64(120) || storm["threshold"] != float64(5) || storm["pause_seconds"] != float64(600) {
+		t.Errorf("storm = %+v", storm)
+	}
+	scanGate := asMap(t, policy["scan_gate"])
+	if scanGate["fail_on"] != "critical" || scanGate["fail_on_kev"] != true || scanGate["fail_on_unknown"] != false {
+		t.Errorf("scan_gate = %+v", scanGate)
+	}
+	sla := asMap(t, policy["sla_days"])
+	for key, want := range map[string]float64{"kev": 7, "critical": 14, "high": 21, "medium": 45, "low": 90, "due_soon": 5} {
+		if sla[key] != want {
+			t.Errorf("sla_days[%s] = %v, want %v", key, sla[key], want)
+		}
+	}
+
+	stored, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("GetPolicy: %v", err)
+	}
+	if !stored.EnforceMinAlertSeverity || !stored.RequireSuppressionReason {
+		t.Errorf("stored booleans = %+v", stored.PolicyOptions)
+	}
+	if stored.Storm == nil || *stored.Storm != (models.StormPolicy{WindowSeconds: 120, Threshold: 5, PauseSeconds: 600}) {
+		t.Errorf("stored storm = %+v", stored.Storm)
+	}
+	if stored.ScanGate == nil || stored.ScanGate.FailOn != models.SeverityCritical || !stored.ScanGate.FailOnKEV || stored.ScanGate.FailOnUnknown {
+		t.Errorf("stored scan gate = %+v", stored.ScanGate)
+	}
+	if stored.SLADays == nil || *stored.SLADays != (models.SLAPolicy{KEV: 7, Critical: 14, High: 21, Medium: 45, Low: 90, DueSoon: 5}) {
+		t.Errorf("stored sla = %+v", stored.SLADays)
+	}
+	if len(stored.AdditionalSensitivePorts) != 3 || stored.AdditionalSensitivePorts[0] != 22 || stored.AdditionalSensitivePorts[1] != 3389 || stored.AdditionalSensitivePorts[2] != 8080 {
+		t.Errorf("stored sensitive ports = %v", stored.AdditionalSensitivePorts)
+	}
+	if stored.SSHFailedThreshold == nil || *stored.SSHFailedThreshold != 20 || stored.SSHQuietHours == nil || *stored.SSHQuietHours != 12 {
+		t.Errorf("stored ssh thresholds = %+v", stored.PolicyOptions)
+	}
+	if stored.NotificationMaxAttempts == nil || *stored.NotificationMaxAttempts != 3 ||
+		stored.NotificationRetrySeconds == nil || *stored.NotificationRetrySeconds != 15 ||
+		stored.VerificationFreshnessMinutes == nil || *stored.VerificationFreshnessMinutes != 10 ||
+		stored.MaxSuppressionHours == nil || *stored.MaxSuppressionHours != 48 {
+		t.Errorf("stored notification options = %+v", stored.PolicyOptions)
+	}
+	if len(stored.RuntimeAllowlist) != 2 || stored.RuntimeAllowlist[0] != "/usr/bin/curl" || stored.RuntimeAllowlist[1] != "/opt/agent" {
+		t.Errorf("stored runtime allowlist = %v", stored.RuntimeAllowlist)
+	}
+
+	result, text, isErr = callTool(t, s, token, "update_policy", map[string]any{
+		"storm":    map[string]any{"threshold": 7},
+		"sla_days": map[string]any{"high": 25},
+	})
+	if isErr {
+		t.Fatalf("partial options update error: %s", text)
+	}
+	stored, _ = st.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if stored.Storm == nil || stored.Storm.WindowSeconds != 120 || stored.Storm.Threshold != 7 || stored.Storm.PauseSeconds != 600 {
+		t.Errorf("partial storm merge = %+v", stored.Storm)
+	}
+	if stored.SLADays == nil || stored.SLADays.KEV != 7 || stored.SLADays.High != 25 || stored.SLADays.DueSoon != 5 {
+		t.Errorf("partial sla merge = %+v", stored.SLADays)
+	}
+
+	full, fullText, isErr := callTool(t, s, token, "get_compliance_summary", map[string]any{})
+	if isErr {
+		t.Fatalf("full compliance summary error: %s", fullText)
+	}
+	fullSchedule := asMap(t, full["sla_schedule"])
+	if full["custom_slas"] != true || fullSchedule["kev"] != float64(7) || fullSchedule["high"] != float64(25) {
+		t.Errorf("full summary sla fields = %+v", full)
+	}
+	compact, compactText, isErr := callTool(t, s, token, "get_compliance_summary", map[string]any{"compact": true})
+	if isErr {
+		t.Fatalf("compact compliance summary error: %s", compactText)
+	}
+	compactSchedule := asMap(t, compact["sla_schedule"])
+	if compact["custom_slas"] != true || compactSchedule["critical"] != float64(14) || compactSchedule["due_soon"] != float64(5) {
+		t.Errorf("compact summary sla fields = %+v", compact)
+	}
+
+	for name, args := range map[string]map[string]any{
+		"runtime allowlist":     {"runtime_allowlist": []string{"/etc/*"}},
+		"storm range":           {"storm": map[string]any{"threshold": 1}},
+		"scan gate severity":    {"scan_gate": map[string]any{"fail_on": "info"}},
+		"sla range":             {"sla_days": map[string]any{"kev": 0}},
+		"sensitive port":        {"additional_sensitive_ports": []int{70000}},
+		"ssh failed threshold":  {"ssh_failed_threshold": 0},
+		"ssh quiet hours":       {"ssh_quiet_hours": 200},
+		"max suppression hours": {"max_suppression_hours": 9000},
+		"notification attempts": {"notification_max_attempts": 11},
+	} {
+		if _, text, isErr := callTool(t, s, token, "update_policy", args); !isErr {
+			t.Errorf("update_policy %s accepted invalid value: %s", name, text)
+		}
+	}
+	stored, _ = st.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if stored.SLADays == nil || stored.SLADays.High != 25 {
+		t.Errorf("invalid updates changed stored policy: %+v", stored.PolicyOptions)
+	}
+
+	if _, text, isErr = callTool(t, s, token, "update_policy", map[string]any{
+		"additional_sensitive_ports": []int{443},
+	}); isErr {
+		t.Fatalf("set sensitive ports error: %s", text)
+	}
+	if _, text, isErr = callTool(t, s, token, "update_policy", map[string]any{
+		"additional_sensitive_ports": []int{},
+	}); isErr {
+		t.Fatalf("clear sensitive ports error: %s", text)
+	}
+	stored, _ = st.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if len(stored.AdditionalSensitivePorts) != 0 {
+		t.Errorf("empty additional_sensitive_ports did not clear: %v", stored.AdditionalSensitivePorts)
+	}
+
+	if _, text, isErr = callTool(t, s, token, "update_policy", map[string]any{
+		"enforce_min_alert_severity":     false,
+		"storm":                          nil,
+		"notification_max_attempts":      nil,
+		"notification_retry_seconds":     nil,
+		"verification_freshness_minutes": nil,
+		"scan_gate":                      nil,
+		"sla_days":                       nil,
+		"additional_sensitive_ports":     nil,
+		"ssh_failed_threshold":           nil,
+		"ssh_quiet_hours":                nil,
+		"require_suppression_reason":     false,
+		"max_suppression_hours":          nil,
+	}); isErr {
+		t.Fatalf("clear policy options error: %s", text)
+	}
+	stored, _ = st.GetPolicy(ctx, models.DefaultWorkspaceID)
+	if stored.Storm != nil || stored.ScanGate != nil || stored.SLADays != nil ||
+		stored.NotificationMaxAttempts != nil || stored.NotificationRetrySeconds != nil ||
+		stored.VerificationFreshnessMinutes != nil || stored.SSHFailedThreshold != nil ||
+		stored.SSHQuietHours != nil || stored.MaxSuppressionHours != nil {
+		t.Errorf("policy options not cleared: %+v", stored.PolicyOptions)
+	}
+	result, text, isErr = callTool(t, s, token, "get_policy", map[string]any{})
+	if isErr {
+		t.Fatalf("get_policy after clear error: %s", text)
+	}
+	cleared := asMap(t, result["policy"])
+	if _, ok := cleared["storm"]; ok {
+		t.Errorf("cleared policy still has storm: %+v", cleared["storm"])
+	}
+	if ports, ok := cleared["additional_sensitive_ports"]; ok && len(asSlice(t, ports)) != 0 {
+		t.Errorf("cleared policy ports = %+v", ports)
+	}
+	full, _, _ = callTool(t, s, token, "get_compliance_summary", map[string]any{})
+	if full["custom_slas"] != false {
+		t.Errorf("custom_slas after clear = %v, want false", full["custom_slas"])
+	}
+}
+
+type policyReconcileCountingStore struct {
+	store.Store
+	legacyListHosts    int
+	legacyGetLatest    int
+	legacyListFindings int
+	listHostsPage      int
+	bulkLatest         int
+}
+
+func (c *policyReconcileCountingStore) ListHosts(ctx context.Context, workspaceID string) ([]models.Host, error) {
+	c.legacyListHosts++
+	return c.Store.ListHosts(ctx, workspaceID)
+}
+
+func (c *policyReconcileCountingStore) ListHostsPage(ctx context.Context, workspaceID, afterHostID string, limit int) ([]models.Host, error) {
+	c.listHostsPage++
+	return c.Store.ListHostsPage(ctx, workspaceID, afterHostID, limit)
+}
+
+func (c *policyReconcileCountingStore) GetLatestSnapshot(ctx context.Context, workspaceID, hostID string) (*models.Snapshot, error) {
+	c.legacyGetLatest++
+	return c.Store.GetLatestSnapshot(ctx, workspaceID, hostID)
+}
+
+func (c *policyReconcileCountingStore) GetLatestSnapshots(ctx context.Context, workspaceID string, hostIDs []string) (map[string]*models.Snapshot, error) {
+	c.bulkLatest++
+	return c.Store.GetLatestSnapshots(ctx, workspaceID, hostIDs)
+}
+
+func (c *policyReconcileCountingStore) ListFindings(ctx context.Context, workspaceID string, filter store.FindingFilter) ([]models.Finding, error) {
+	c.legacyListFindings++
+	return c.Store.ListFindings(ctx, workspaceID, filter)
+}
+
+func TestUpdatePolicyReconcileUsesPagedService(t *testing.T) {
+	t.Parallel()
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	ws := models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Second)
+	for i := 0; i < 2; i++ {
+		host := models.Host{
+			ID:              fmt.Sprintf("hst_reconcile_%d", i),
+			WorkspaceID:     ws,
+			Hostname:        fmt.Sprintf("reconcile-%d", i),
+			OS:              "linux",
+			Distro:          "Ubuntu",
+			Status:          models.HostStatusOnline,
+			LastHeartbeatAt: now,
+			CreatedAt:       now,
+		}
+		if err := st.UpsertHost(ctx, host); err != nil {
+			t.Fatalf("UpsertHost: %v", err)
+		}
+		snap := models.Snapshot{
+			ID:          "snap_" + host.ID,
+			WorkspaceID: ws,
+			HostID:      host.ID,
+			CollectedAt: now,
+			CreatedAt:   now,
+			Facts: models.SnapshotFacts{
+				Host:       models.HostMetadata{Hostname: host.Hostname, OS: "linux", Distro: "Ubuntu"},
+				Compliance: &models.CompliancePosture{},
+			},
+		}
+		if err := st.CreateSnapshot(ctx, snap); err != nil {
+			t.Fatalf("CreateSnapshot: %v", err)
+		}
+		host.LatestSnapshotID = snap.ID
+		host.LastSnapshotAt = &snap.CollectedAt
+		if err := st.UpsertHost(ctx, host); err != nil {
+			t.Fatalf("UpsertHost snapshot: %v", err)
+		}
+	}
+	counting := &policyReconcileCountingStore{Store: st}
+	s.store = counting
+	token := createKey(t, a, "reconcile-writer", auth.ScopeRead, auth.ScopeWrite)
+	if _, text, isErr := callTool(t, s, token, "update_policy", map[string]any{
+		"compliance_baseline": models.BaselineFedRAMPModerate,
+	}); isErr {
+		t.Fatalf("update_policy error: %s", text)
+	}
+	if counting.legacyListHosts != 0 || counting.legacyGetLatest != 0 || counting.legacyListFindings != 0 {
+		t.Fatalf("reconcile used N+1 calls: listHosts=%d getLatest=%d listFindings=%d", counting.legacyListHosts, counting.legacyGetLatest, counting.legacyListFindings)
+	}
+	if counting.listHostsPage == 0 || counting.bulkLatest == 0 {
+		t.Fatalf("reconcile did not use paged/bulk store methods: listHostsPage=%d bulkLatest=%d", counting.listHostsPage, counting.bulkLatest)
+	}
+	findings, err := st.ListFindings(ctx, ws, store.FindingFilter{})
+	if err != nil {
+		t.Fatalf("ListFindings: %v", err)
+	}
+	complianceFindings := 0
+	for _, f := range findings {
+		if f.Category == models.CategoryCompliance {
+			complianceFindings++
+		}
+	}
+	if complianceFindings == 0 {
+		t.Fatal("reconcile did not persist compliance findings")
+	}
+}
+
+func TestAlertChannelAndWakeupRouteOptionsPreserveAndClear(t *testing.T) {
+	t.Parallel()
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	writer := createKey(t, a, "routing-writer", auth.ScopeRead, auth.ScopeWrite)
+
+	result, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+		"name":             "Routed webhook",
+		"type":             "webhook",
+		"enabled":          true,
+		"min_severity":     "high",
+		"host_tags":        map[string]string{"env": "prod", "role": "web"},
+		"categories":       []string{"cve", "exposure"},
+		"timeout_seconds":  12,
+		"payload_mode":     "compact",
+		"cooldown_minutes": 15,
+		"config":           map[string]string{"url": "https://example.com/hook"},
+	})
+	if isErr {
+		t.Fatalf("upsert_alert_channel route options error: %s", text)
+	}
+	channel := asMap(t, result["channel"])
+	channelID, _ := channel["id"].(string)
+	if channel["payload_mode"] != "compact" || channel["timeout_seconds"] != float64(12) || channel["cooldown_minutes"] != float64(15) {
+		t.Errorf("channel route fields = %+v", channel)
+	}
+	if tags := asMap(t, channel["host_tags"]); tags["env"] != "prod" || tags["role"] != "web" {
+		t.Errorf("channel host_tags = %+v", channel["host_tags"])
+	}
+	if cats := asStrings(t, channel["categories"]); !containsValue(cats, "cve") || !containsValue(cats, "exposure") {
+		t.Errorf("channel categories = %v", cats)
+	}
+
+	result, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+		"id":     channelID,
+		"name":   "Routed webhook v2",
+		"type":   "webhook",
+		"config": map[string]string{"url": "https://example.com/hook"},
+	})
+	if isErr {
+		t.Fatalf("update alert channel error: %s", text)
+	}
+	channel = asMap(t, result["channel"])
+	if channel["enabled"] != true || channel["min_severity"] != "high" ||
+		channel["payload_mode"] != "compact" || channel["timeout_seconds"] != float64(12) || channel["cooldown_minutes"] != float64(15) {
+		t.Errorf("alert update did not preserve fields: %+v", channel)
+	}
+	if tags := asMap(t, channel["host_tags"]); tags["env"] != "prod" {
+		t.Errorf("alert update did not preserve host_tags: %+v", channel["host_tags"])
+	}
+	if cats := asStrings(t, channel["categories"]); !containsValue(cats, "cve") {
+		t.Errorf("alert update did not preserve categories: %v", cats)
+	}
+
+	for name, args := range map[string]map[string]any{
+		"compact on discord": {
+			"name": "Bad compact", "type": "discord", "enabled": true, "payload_mode": "compact",
+			"config": map[string]string{"webhook_url": "https://example.com/hook"},
+		},
+		"invalid category": {
+			"name": "Bad category", "type": "webhook", "enabled": true, "categories": []string{"bogus"},
+			"config": map[string]string{"url": "https://example.com/hook"},
+		},
+		"timeout range": {
+			"name": "Bad timeout", "type": "webhook", "enabled": true, "timeout_seconds": 0,
+			"config": map[string]string{"url": "https://example.com/hook"},
+		},
+		"cooldown range": {
+			"name": "Bad cooldown", "type": "webhook", "enabled": true, "cooldown_minutes": 43201,
+			"config": map[string]string{"url": "https://example.com/hook"},
+		},
+	} {
+		if _, text, isErr := callTool(t, s, writer, "upsert_alert_channel", args); !isErr {
+			t.Errorf("upsert_alert_channel accepted %s: %s", name, text)
+		}
+	}
+
+	result, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+		"id":               channelID,
+		"name":             "Routed webhook v2",
+		"type":             "webhook",
+		"clear_host_tags":  true,
+		"clear_categories": true,
+		"config":           map[string]string{"url": "https://example.com/hook"},
+	})
+	if isErr {
+		t.Fatalf("clear alert route options error: %s", text)
+	}
+	channel = asMap(t, result["channel"])
+	if _, ok := channel["host_tags"]; ok {
+		t.Errorf("clear_host_tags did not clear: %+v", channel["host_tags"])
+	}
+	if _, ok := channel["categories"]; ok {
+		t.Errorf("clear_categories did not clear: %+v", channel["categories"])
+	}
+	result, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+		"id":               channelID,
+		"name":             "Routed webhook v2",
+		"type":             "webhook",
+		"timeout_seconds":  nil,
+		"payload_mode":     nil,
+		"cooldown_minutes": nil,
+		"config":           map[string]string{"url": "https://example.com/hook"},
+	})
+	if isErr {
+		t.Fatalf("clear alert route scalars error: %s", text)
+	}
+	channel = asMap(t, result["channel"])
+	for _, field := range []string{"timeout_seconds", "payload_mode", "cooldown_minutes"} {
+		if _, ok := channel[field]; ok {
+			t.Errorf("clearing %s left value: %+v", field, channel[field])
+		}
+	}
+	storedChannel, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
+	if err != nil {
+		t.Fatalf("GetAlertChannel: %v", err)
+	}
+	if storedChannel.RouteOptions.HasUpdate() || storedChannel.CooldownMinutes != nil {
+		t.Errorf("stored alert route not cleared: %+v", storedChannel.RouteOptions)
+	}
+
+	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"name":              "Routed wakeup",
+		"target_type":       "agent_webhook",
+		"enabled":           true,
+		"min_severity":      "critical",
+		"events":            []string{"kev_cve", "finding_opened"},
+		"cooldown_minutes":  7,
+		"max_per_hour":      3,
+		"repeat_mode":       "once",
+		"include_mcp_token": true,
+		"host_tags":         map[string]string{"env": "prod"},
+		"categories":        []string{"cve"},
+		"timeout_seconds":   9,
+		"payload_mode":      "compact",
+		"config":            map[string]string{"url": "https://hooks.example.com/wake"},
+	})
+	if isErr {
+		t.Fatalf("upsert_wakeup route options error: %s", text)
+	}
+	wakeup := asMap(t, result["wakeup"])
+	wakeupID, _ := wakeup["id"].(string)
+	if wakeup["host_tags"] == nil || wakeup["payload_mode"] != "compact" || wakeup["timeout_seconds"] != float64(9) {
+		t.Errorf("wakeup route fields = %+v", wakeup)
+	}
+
+	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"id":          wakeupID,
+		"name":        "Routed wakeup v2",
+		"target_type": "agent_webhook",
+		"config":      map[string]string{"url": "https://hooks.example.com/wake"},
+	})
+	if isErr {
+		t.Fatalf("update wakeup error: %s", text)
+	}
+	wakeup = asMap(t, result["wakeup"])
+	if wakeup["enabled"] != true || wakeup["min_severity"] != "critical" ||
+		wakeup["cooldown_minutes"] != float64(7) || wakeup["max_per_hour"] != float64(3) ||
+		wakeup["repeat_mode"] != "once" || wakeup["include_mcp_token"] != true ||
+		wakeup["payload_mode"] != "compact" || wakeup["timeout_seconds"] != float64(9) {
+		t.Errorf("wakeup update did not preserve fields: %+v", wakeup)
+	}
+	if events := asStrings(t, wakeup["events"]); len(events) != 2 || !containsValue(events, "kev_cve") {
+		t.Errorf("wakeup update events = %v", events)
+	}
+	if tags := asMap(t, wakeup["host_tags"]); tags["env"] != "prod" {
+		t.Errorf("wakeup update host_tags = %+v", wakeup["host_tags"])
+	}
+	if cats := asStrings(t, wakeup["categories"]); !containsValue(cats, "cve") {
+		t.Errorf("wakeup update categories = %v", cats)
+	}
+
+	for name, args := range map[string]map[string]any{
+		"compact on openclaw": {
+			"name": "Bad compact", "target_type": "openclaw", "payload_mode": "compact",
+			"config": map[string]string{"url": "https://hooks.example.com/wake"},
+		},
+		"invalid event": {
+			"name": "Bad event", "target_type": "agent_webhook", "events": []string{"bogus"},
+			"config": map[string]string{"url": "https://hooks.example.com/wake"},
+		},
+		"invalid category": {
+			"name": "Bad category", "target_type": "agent_webhook", "categories": []string{"bogus"},
+			"config": map[string]string{"url": "https://hooks.example.com/wake"},
+		},
+	} {
+		if _, text, isErr := callTool(t, s, writer, "upsert_wakeup", args); !isErr {
+			t.Errorf("upsert_wakeup accepted %s: %s", name, text)
+		}
+	}
+
+	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"id":                wakeupID,
+		"name":              "Routed wakeup v2",
+		"target_type":       "agent_webhook",
+		"enabled":           false,
+		"min_severity":      "low",
+		"events":            []string{"attack_path"},
+		"cooldown_minutes":  12,
+		"max_per_hour":      4,
+		"repeat_mode":       "cooldown",
+		"include_mcp_token": false,
+		"clear_host_tags":   true,
+		"clear_categories":  true,
+		"timeout_seconds":   nil,
+		"payload_mode":      nil,
+		"config":            map[string]string{"url": "https://hooks.example.com/wake"},
+	})
+	if isErr {
+		t.Fatalf("clear wakeup route options error: %s", text)
+	}
+	wakeup = asMap(t, result["wakeup"])
+	if wakeup["enabled"] != false || wakeup["min_severity"] != "low" ||
+		wakeup["cooldown_minutes"] != float64(12) || wakeup["max_per_hour"] != float64(4) ||
+		wakeup["repeat_mode"] != "cooldown" || wakeup["include_mcp_token"] != false {
+		t.Errorf("wakeup update did not apply fields: %+v", wakeup)
+	}
+	for _, field := range []string{"host_tags", "categories", "timeout_seconds", "payload_mode"} {
+		if _, ok := wakeup[field]; ok {
+			t.Errorf("cleared wakeup %s left value: %+v", field, wakeup[field])
+		}
+	}
+	storedWakeup, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
+	if err != nil {
+		t.Fatalf("GetAgentWakeup: %v", err)
+	}
+	if storedWakeup.RouteOptions.HasUpdate() {
+		t.Errorf("stored wakeup route not cleared: %+v", storedWakeup.RouteOptions)
+	}
+}
+
+func TestExportPOAMFiltersProjectionAndVerifiedClosures(t *testing.T) {
+	t.Parallel()
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	host, _ := seedHost(t, st)
+	if _, err := st.SetHostTags(ctx, models.DefaultWorkspaceID, host.ID, map[string]string{"env": "prod"}, time.Now().UTC()); err != nil {
+		t.Fatalf("SetHostTags: %v", err)
+	}
+	reader := createKey(t, a, "poam-reader", auth.ScopeRead)
+
+	result, text, isErr := callTool(t, s, reader, "export_poam", map[string]any{
+		"columns": []string{"poam_id", "controls", "severity", "kev", "status", "scheduled_completion_date"},
+	})
+	if isErr {
+		t.Fatalf("export_poam columns error: %s", text)
+	}
+	if result["total"] != float64(1) {
+		t.Fatalf("export_poam total = %v, want 1", result["total"])
+	}
+	rows := asSlice(t, result["rows"])
+	if len(rows) != 1 {
+		t.Fatalf("export_poam rows = %d, want 1", len(rows))
+	}
+	row := asMap(t, rows[0])
+	if len(row) != 6 {
+		t.Errorf("projected row keys = %+v, want 6 keys", row)
+	}
+	if controls := asStrings(t, row["controls"]); !containsValue(controls, "SC-7") {
+		t.Errorf("projected row controls = %v", controls)
+	}
+	if row["status"] != string(models.FindingStatusOpen) || row["kev"] != false {
+		t.Errorf("projected row status/kev = %+v", row)
+	}
+	if sched, _ := row["scheduled_completion_date"].(string); sched == "" {
+		t.Errorf("projected scheduled_completion_date = %q", sched)
+	}
+	if _, ok := result["sla_schedule"]; !ok {
+		t.Error("export_poam missing sla_schedule")
+	}
+	if result["custom_slas"] != false {
+		t.Errorf("export_poam custom_slas = %v", result["custom_slas"])
+	}
+
+	result, text, isErr = callTool(t, s, reader, "export_poam", map[string]any{"tags": map[string]string{"env": "prod"}})
+	if isErr {
+		t.Fatalf("export_poam tags error: %s", text)
+	}
+	if result["total"] != float64(1) {
+		t.Errorf("export_poam tags total = %v, want 1", result["total"])
+	}
+	result, text, isErr = callTool(t, s, reader, "export_poam", map[string]any{"tags": map[string]string{"env": "staging"}})
+	if isErr {
+		t.Fatalf("export_poam unmatched tags error: %s", text)
+	}
+	if result["total"] != float64(0) {
+		t.Errorf("export_poam unmatched tags total = %v, want 0", result["total"])
+	}
+	if _, text, isErr = callTool(t, s, reader, "export_poam", map[string]any{"columns": []string{"bogus"}}); !isErr {
+		t.Errorf("export_poam accepted invalid column: %s", text)
+	}
+	if _, text, isErr = callTool(t, s, reader, "export_poam", map[string]any{"tags": map[string]string{"bad key": "v"}}); !isErr {
+		t.Errorf("export_poam accepted invalid tags: %s", text)
+	}
+
+	exportOnly := createKey(t, a, "poam-export-only", models.PermComplianceExport)
+	_, text, isErr = callTool(t, s, exportOnly, "export_poam", map[string]any{"include_verified": true})
+	if !isErr || text != "forbidden: include_verified requires compliance:export and findings:read" {
+		t.Fatalf("include_verified without findings:read error = %q isErr = %v", text, isErr)
+	}
+	exportFindings := createKey(t, a, "poam-export-findings", models.PermComplianceExport, models.PermFindingsRead)
+
+	const closureCaseID = "case_poam_closure"
+	const closureHostID = "hst_poam_closure"
+	createVerifiedProofFixture(t, st, models.DefaultWorkspaceID, closureHostID, closureCaseID, []proofFixtureFinding{
+		{id: "fnd_poam_closure", category: models.CategoryCVE},
+	})
+
+	result, text, isErr = callTool(t, s, exportFindings, "export_poam", map[string]any{
+		"include_verified": true,
+		"status":           "verified",
+		"columns":          []string{"status", "asset_identifier", "controls"},
+	})
+	if isErr {
+		t.Fatalf("export_poam verified columns error: %s", text)
+	}
+	verifiedRows := asSlice(t, result["rows"])
+	if len(verifiedRows) != 1 || result["total"] != float64(1) {
+		t.Fatalf("verified rows = %d total = %v, want 1", len(verifiedRows), result["total"])
+	}
+	verified := asMap(t, verifiedRows[0])
+	if verified["status"] != "verified" || !strings.HasPrefix(fmt.Sprint(verified["asset_identifier"]), closureHostID) {
+		t.Errorf("verified projected row = %+v", verified)
+	}
+	if controls := asStrings(t, verified["controls"]); len(controls) == 0 {
+		t.Errorf("verified row missing controls: %+v", verified)
+	}
+
+	result, text, isErr = callTool(t, s, exportFindings, "export_poam", map[string]any{
+		"include_verified": true,
+		"status":           "verified",
+	})
+	if isErr {
+		t.Fatalf("export_poam verified closure rows error: %s", text)
+	}
+	closureRows := asSlice(t, result["rows"])
+	if len(closureRows) != 1 {
+		t.Fatalf("closure rows = %d, want 1", len(closureRows))
+	}
+	closureRow := asMap(t, closureRows[0])
+	if closureRow["CaseID"] != closureCaseID {
+		t.Errorf("closure row CaseID = %v, want %s", closureRow["CaseID"], closureCaseID)
+	}
+	if item := asMap(t, closureRow["Item"]); item["status"] != "verified" {
+		t.Errorf("closure row item status = %v, want verified", item["status"])
+	}
+	result, text, isErr = callTool(t, s, exportFindings, "export_poam", map[string]any{
+		"include_verified": true,
+		"status":           "open",
+		"columns":          []string{"status"},
+	})
+	if isErr {
+		t.Fatalf("export_poam open with verified error: %s", text)
+	}
+	for _, raw := range asSlice(t, result["rows"]) {
+		if asMap(t, raw)["status"] != string(models.FindingStatusOpen) {
+			t.Errorf("open filter returned non-open row: %+v", raw)
+		}
+	}
+}
+
+func TestGetAgentInstallCommandProvisioningFlags(t *testing.T) {
+	t.Parallel()
+	s, _, a := newTestServer(t)
+	writer := createKey(t, a, "install-writer", auth.ScopeRead, auth.ScopeWrite)
+
+	result, text, isErr := callTool(t, s, writer, "get_agent_install_command", map[string]any{
+		"enable_logs":           true,
+		"enable_ebpf":           true,
+		"canary_paths":          []string{"/etc/canary"},
+		"fim_paths":             []string{"/etc/app"},
+		"tags":                  map[string]string{"env": "prod"},
+		"log_paths":             []string{"auth=/var/log/auth.log", "audit=/var/log/audit/audit.log"},
+		"firewall_log_paths":    []string{"/var/log/firewall.log"},
+		"tls_paths":             []string{"/etc/ssl/*.pem"},
+		"tls_endpoints":         []string{"example.com:443"},
+		"use_default_tls_paths": false,
+		"interval":              "30s",
+		"inventory_interval":    "15m",
+		"heartbeat":             "45s",
+		"logs_interval":         "1m",
+		"runtime_interval":      "20s",
+		"log_cursor_file":       "/var/lib/vulnfrog-agent/log-cursor.json",
+		"journald_fallback":     false,
+		"log_max_bytes":         65536,
+		"log_max_events":        100,
+		"docker_socket":         "/run/docker.sock",
+		"podman_socket":         "/run/podman/podman.sock",
+		"retain_process_args":   true,
+		"tls_min_version":       "1.2",
+		"replace_config":        true,
+	})
+	if isErr {
+		t.Fatalf("get_agent_install_command provisioning error: %s", text)
+	}
+	command, _ := result["install_command"].(string)
+	prefix := `curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --workspace 'ws_default'`
+	if !strings.HasPrefix(command, prefix) {
+		t.Errorf("install command prefix = %q, want %q", command, prefix)
+	}
+	for _, want := range []string{
+		"--enable-logs", "--enable-ebpf",
+		"--agent-tls-min-version '1.2'",
+		"--interval '30s'", "--inventory-interval '15m'", "--heartbeat '45s'",
+		"--logs-interval '1m'", "--log-cursor '/var/lib/vulnfrog-agent/log-cursor.json'",
+		"--journald-fallback='false'", "--log-max-bytes '65536'", "--log-max-events '100'",
+		"--runtime-interval '20s'", "--use-default-tls-paths='false'",
+		"--docker-socket '/run/docker.sock'", "--podman-socket '/run/podman/podman.sock'",
+		"--retain-process-args='true'", "--tag 'env=prod'",
+		"--fim-path '/etc/app'", "--canary-path '/etc/canary'",
+		"--log-path 'auth=/var/log/auth.log'", "--log-path 'audit=/var/log/audit/audit.log'",
+		"--log-path 'firewall=/var/log/firewall.log'",
+		"--tls-paths '/etc/ssl/*.pem'", "--tls-endpoints 'example.com:443'",
+		"--replace-agent-config",
+	} {
+		if !strings.Contains(command, want) {
+			t.Errorf("install command missing %q: %s", want, command)
+		}
+	}
+
+	result, text, isErr = callTool(t, s, writer, "get_agent_install_command", map[string]any{
+		"use_enroll_token": true,
+		"enable_ebpf":      true,
+		"interval":         "10s",
+	})
+	if isErr {
+		t.Fatalf("get_agent_install_command token provisioning error: %s", text)
+	}
+	tokenCommand, _ := result["install_command"].(string)
+	if !strings.HasPrefix(tokenCommand, "export VULNFROG_ENROLL_TOKEN='vfe_") ||
+		!strings.HasSuffix(tokenCommand, " | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --enable-ebpf --interval '10s'") {
+		t.Errorf("token install command = %q", tokenCommand)
+	}
+
+	invalid := []map[string]any{
+		{"log_cursor_file": "/tmp/outside.cursor"},
+		{"log_cursor_file": "/var/lib/vulnfrog-agent/agent.token"},
+		{"log_paths": []string{"bad=/var/log/auth.log"}},
+		{"log_paths": []string{"/var/log/auth.log"}},
+		{"interval": "not-a-duration"},
+		{"log_max_bytes": 1},
+		{"log_max_events": 0},
+		{"tls_min_version": "1.1"},
+		{"tls_endpoints": []string{"bad endpoint"}},
+		{"canary_paths": []string{"relative/canary"}},
+		{"fim_paths": []string{"relative/fim"}},
+	}
+	for _, args := range invalid {
+		if _, text, isErr := callTool(t, s, writer, "get_agent_install_command", args); !isErr {
+			t.Errorf("get_agent_install_command accepted invalid args %v: %s", args, text)
+		}
+	}
+}
+
+func TestSuppressFindingPolicyEnforcement(t *testing.T) {
+	t.Parallel()
+	s, st, a := newTestServer(t)
+	host, finding := seedHost(t, st)
+	writer := createKey(t, a, "suppress-writer", auth.ScopeRead, auth.ScopeWrite)
+
+	if _, text, isErr := callTool(t, s, writer, "update_policy", map[string]any{
+		"require_suppression_reason": true,
+		"max_suppression_hours":      24,
+	}); isErr {
+		t.Fatalf("update_policy error: %s", text)
+	}
+
+	if _, text, isErr := callTool(t, s, writer, "suppress_finding", map[string]any{
+		"fingerprint":   finding.Fingerprint,
+		"host_id":       host.ID,
+		"expires_hours": 1,
+	}); !isErr || !strings.Contains(text, "suppression reason is required by workspace policy") {
+		t.Errorf("missing reason error = %q isErr = %v", text, isErr)
+	}
+	if _, text, isErr := callTool(t, s, writer, "suppress_finding", map[string]any{
+		"fingerprint":   finding.Fingerprint,
+		"reason":        "   ",
+		"host_id":       host.ID,
+		"expires_hours": 1,
+	}); !isErr || !strings.Contains(text, "suppression reason is required by workspace policy") {
+		t.Errorf("blank reason error = %q isErr = %v", text, isErr)
+	}
+	if _, text, isErr := callTool(t, s, writer, "suppress_finding", map[string]any{
+		"fingerprint": finding.Fingerprint,
+		"reason":      "accepted risk",
+		"host_id":     host.ID,
+	}); !isErr || !strings.Contains(text, "suppression expires_hours is required by workspace policy") || !strings.Contains(text, "24") {
+		t.Errorf("missing expiry error = %q isErr = %v", text, isErr)
+	}
+	if _, text, isErr := callTool(t, s, writer, "suppress_finding", map[string]any{
+		"fingerprint":   finding.Fingerprint,
+		"reason":        "accepted risk",
+		"host_id":       host.ID,
+		"expires_hours": 25,
+	}); !isErr || !strings.Contains(text, "exceeds workspace policy max_suppression_hours (24)") {
+		t.Errorf("over-cap expiry error = %q isErr = %v", text, isErr)
+	}
+	if _, text, isErr := callTool(t, s, writer, "suppress_finding", map[string]any{
+		"fingerprint":   finding.Fingerprint,
+		"reason":        "accepted risk",
+		"host_id":       host.ID,
+		"expires_hours": -1,
+	}); !isErr || !strings.Contains(text, "expires_hours must be zero or greater") {
+		t.Errorf("negative expiry error = %q isErr = %v", text, isErr)
+	}
+	if _, text, isErr := callTool(t, s, writer, "suppress_finding", map[string]any{
+		"fingerprint":   finding.Fingerprint,
+		"reason":        "accepted risk",
+		"host_id":       host.ID,
+		"expires_hours": 24,
+	}); isErr {
+		t.Fatalf("valid suppress error: %s", text)
+	}
+
+	if _, text, isErr := callTool(t, s, writer, "update_policy", map[string]any{
+		"require_suppression_reason": false,
+		"max_suppression_hours":      nil,
+	}); isErr {
+		t.Fatalf("clear suppression policy error: %s", text)
+	}
+	if _, text, isErr := callTool(t, s, writer, "suppress_finding", map[string]any{
+		"fingerprint": finding.Fingerprint,
+		"host_id":     host.ID,
+	}); isErr {
+		t.Fatalf("suppress without reason after policy clear error: %s", text)
+	}
+}
+
+type mcpRouteProbeStore struct {
+	store.Store
+	mu             sync.Mutex
+	failEnqueue    bool
+	armed          bool
+	expectRollback bool
+	cancelOnce     context.CancelFunc
+	enqueueCtxErr  error
+	rollbackCtxErr error
+	onEnqueue      func(models.DeliveryOutboxItem)
+}
+
+func (s *mcpRouteProbeStore) EnqueueDelivery(ctx context.Context, item models.DeliveryOutboxItem) (bool, error) {
+	s.mu.Lock()
+	onEnqueue := s.onEnqueue
+	fail := s.failEnqueue
+	s.enqueueCtxErr = ctx.Err()
+	s.mu.Unlock()
+	if onEnqueue != nil {
+		onEnqueue(item)
+	}
+	if fail {
+		return false, errors.New("injected route recheck enqueue failure")
+	}
+	return s.Store.EnqueueDelivery(ctx, item)
+}
+
+func (s *mcpRouteProbeStore) armRollback(cancel context.CancelFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failEnqueue = true
+	s.armed = true
+	s.expectRollback = false
+	s.cancelOnce = cancel
+	s.enqueueCtxErr = nil
+	s.rollbackCtxErr = nil
+}
+
+func (s *mcpRouteProbeStore) upsert(ctx context.Context, call func() error) error {
+	s.mu.Lock()
+	first := s.armed
+	if first {
+		s.armed = false
+		s.expectRollback = true
+	}
+	if !first && s.expectRollback {
+		s.expectRollback = false
+		s.rollbackCtxErr = ctx.Err()
+	}
+	cancel := s.cancelOnce
+	s.mu.Unlock()
+	err := call()
+	if first && err == nil && cancel != nil {
+		cancel()
+	}
+	return err
+}
+
+func (s *mcpRouteProbeStore) UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error {
+	return s.upsert(ctx, func() error { return s.Store.UpsertAlertChannel(ctx, ch) })
+}
+
+func (s *mcpRouteProbeStore) UpsertAgentWakeupIfAuthorized(ctx context.Context, w models.AgentWakeup, allow bool) error {
+	return s.upsert(ctx, func() error { return s.Store.UpsertAgentWakeupIfAuthorized(ctx, w, allow) })
+}
+
+func (s *mcpRouteProbeStore) UpsertPolicy(ctx context.Context, policy models.Policy) error {
+	return s.upsert(ctx, func() error { return s.Store.UpsertPolicy(ctx, policy) })
+}
+
+func TestMCPRouteUpdatesStageRecheckOutbox(t *testing.T) {
+	t.Parallel()
+	s, st, a := newTestServer(t)
+	ctx := context.Background()
+	writer := createKey(t, a, "route-writer", auth.ScopeRead, auth.ScopeWrite)
+	probe := &mcpRouteProbeStore{Store: st}
+	staged := 0
+	probe.onEnqueue = func(item models.DeliveryOutboxItem) {
+		staged++
+		var payload struct {
+			TargetKind       string `json:"target_kind"`
+			TargetID         string `json:"target_id"`
+			ExpectedRouteSig string `json:"expected_route_sig"`
+		}
+		if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
+			t.Fatalf("decode staged payload: %v", err)
+		}
+		switch payload.TargetKind {
+		case "alert_channel":
+			ch, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, payload.TargetID)
+			if err != nil || api.AlertRouteSig(*ch) != payload.ExpectedRouteSig {
+				t.Fatalf("alert channel not persisted before staging: err=%v", err)
+			}
+		case "wakeup":
+			w, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, payload.TargetID)
+			if err != nil || api.WakeupRouteSig(*w) != payload.ExpectedRouteSig {
+				t.Fatalf("wakeup not persisted before staging: err=%v", err)
+			}
+		default:
+			p, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
+			if err != nil || api.PolicyRouteSig(*p) != payload.ExpectedRouteSig {
+				t.Fatalf("policy not persisted before staging: err=%v", err)
+			}
+		}
+	}
+	s.store = probe
+
+	claimCaseOpened := func() []models.DeliveryOutboxItem {
+		t.Helper()
+		items, err := st.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseOpened}, time.Now().UTC().Add(time.Minute), time.Minute, 20)
+		if err != nil {
+			t.Fatalf("claim case_opened outbox: %v", err)
+		}
+		return items
+	}
+	decodePayload := func(item models.DeliveryOutboxItem) map[string]any {
+		t.Helper()
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
+			t.Fatalf("decode route recheck payload: %v", err)
+		}
+		return payload
+	}
+
+	result, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+		"name": "route-hook", "type": "webhook", "enabled": true, "min_severity": "high",
+		"config": map[string]string{"url": "https://example.com/hook"},
+	})
+	if isErr {
+		t.Fatalf("create alert channel error: %s", text)
+	}
+	channelID := asMap(t, result["channel"])["id"].(string)
+	if items := claimCaseOpened(); len(items) != 0 {
+		t.Fatalf("alert channel create staged route recheck: %+v", items)
+	}
+	if _, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+		"id": channelID, "name": "route-hook", "type": "webhook", "enabled": true, "min_severity": "medium",
+		"config": map[string]string{"url": "https://example.com/hook"},
+	}); isErr {
+		t.Fatalf("update alert channel error: %s", text)
+	}
+	items := claimCaseOpened()
+	if len(items) != 1 || items[0].Kind != models.DeliveryKindCaseOpened || !strings.Contains(items[0].DedupeKey, "route_recheck:channel_route:alert_channel:"+channelID) {
+		t.Fatalf("alert channel update outbox = %+v", items)
+	}
+	payload := decodePayload(items[0])
+	if payload["route_recheck"] != true || payload["target_kind"] != "alert_channel" || payload["target_id"] != channelID || payload["expected_route_sig"] == nil || payload["expected_route_sig"] == "" {
+		t.Fatalf("alert channel route recheck payload = %+v", payload)
+	}
+
+	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"name": "route-wakeup", "target_type": "agent_webhook", "min_severity": "high",
+		"config": map[string]string{"url": "https://example.com/wakeup"},
+	})
+	if isErr {
+		t.Fatalf("create wakeup error: %s", text)
+	}
+	wakeupID := asMap(t, result["wakeup"])["id"].(string)
+	if items := claimCaseOpened(); len(items) != 0 {
+		t.Fatalf("wakeup create staged route recheck: %+v", items)
+	}
+	if _, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
+		"id": wakeupID, "name": "route-wakeup", "target_type": "agent_webhook", "min_severity": "critical",
+		"config": map[string]string{"url": "https://example.com/wakeup"},
+	}); isErr {
+		t.Fatalf("update wakeup error: %s", text)
+	}
+	items = claimCaseOpened()
+	if len(items) != 1 || items[0].Kind != models.DeliveryKindCaseOpened || !strings.Contains(items[0].DedupeKey, "route_recheck:wakeup_route:wakeup:"+wakeupID) {
+		t.Fatalf("wakeup update outbox = %+v", items)
+	}
+	payload = decodePayload(items[0])
+	if payload["route_recheck"] != true || payload["target_kind"] != "wakeup" || payload["target_id"] != wakeupID || payload["expected_route_sig"] == nil || payload["expected_route_sig"] == "" {
+		t.Fatalf("wakeup route recheck payload = %+v", payload)
+	}
+
+	if _, text, isErr = callTool(t, s, writer, "update_policy", map[string]any{"min_alert_severity": "critical"}); isErr {
+		t.Fatalf("update policy floor error: %s", text)
+	}
+	items = claimCaseOpened()
+	if len(items) != 1 || items[0].Kind != models.DeliveryKindCaseOpened || !strings.Contains(items[0].DedupeKey, "route_recheck:policy_floor") {
+		t.Fatalf("policy floor update outbox = %+v", items)
+	}
+	payload = decodePayload(items[0])
+	if payload["route_recheck"] != true || payload["expected_route_sig"] == nil || payload["expected_route_sig"] == "" {
+		t.Fatalf("policy floor route recheck payload = %+v", payload)
+	}
+	if staged != 3 {
+		t.Fatalf("staged route recheck count = %d, want 3", staged)
+	}
+}
+
+func TestMCPRouteRecheckRollbackUsesUncancelledContext(t *testing.T) {
+	t.Parallel()
+	t.Run("alert channel", func(t *testing.T) {
+		t.Parallel()
+		s, st, a := newTestServer(t)
+		probe := &mcpRouteProbeStore{Store: st}
+		s.store = probe
+		ctx := context.Background()
+		writer := createKey(t, a, "rollback-channel-writer", auth.ScopeRead, auth.ScopeWrite)
+		result, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+			"name": "rollback-channel", "type": "webhook", "enabled": true, "min_severity": "high",
+			"config": map[string]string{"url": "https://example.com/hook"},
+		})
+		if isErr {
+			t.Fatalf("create alert channel error: %s", text)
+		}
+		channelID := asMap(t, result["channel"])["id"].(string)
+		reqCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		probe.armRollback(cancel)
+		_, text, isErr = callToolWithContext(t, reqCtx, s, writer, "upsert_alert_channel", map[string]any{
+			"id": channelID, "name": "rollback-channel", "type": "webhook", "min_severity": "critical",
+			"config": map[string]string{"url": "https://example.com/hook"},
+		})
+		if !isErr || !strings.Contains(text, "injected route recheck enqueue failure") {
+			t.Fatalf("update error = %q isError = %v", text, isErr)
+		}
+		probe.mu.Lock()
+		enqueueErr, rollbackErr := probe.enqueueCtxErr, probe.rollbackCtxErr
+		probe.mu.Unlock()
+		if enqueueErr != nil || rollbackErr != nil {
+			t.Fatalf("stage ctx err = %v, rollback ctx err = %v", enqueueErr, rollbackErr)
+		}
+		stored, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
+		if err != nil {
+			t.Fatalf("load alert channel: %v", err)
+		}
+		if stored.MinSeverity != models.SeverityHigh {
+			t.Fatalf("alert channel rollback min_severity = %q, want high", stored.MinSeverity)
+		}
+	})
+
+	t.Run("wakeup", func(t *testing.T) {
+		t.Parallel()
+		s, st, a := newTestServer(t)
+		probe := &mcpRouteProbeStore{Store: st}
+		s.store = probe
+		ctx := context.Background()
+		writer := createKey(t, a, "rollback-wakeup-writer", auth.ScopeRead, auth.ScopeWrite)
+		result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
+			"name": "rollback-wakeup", "target_type": "agent_webhook", "min_severity": "high",
+			"config": map[string]string{"url": "https://example.com/wakeup"},
+		})
+		if isErr {
+			t.Fatalf("create wakeup error: %s", text)
+		}
+		wakeupID := asMap(t, result["wakeup"])["id"].(string)
+		reqCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		probe.armRollback(cancel)
+		_, text, isErr = callToolWithContext(t, reqCtx, s, writer, "upsert_wakeup", map[string]any{
+			"id": wakeupID, "name": "rollback-wakeup", "target_type": "agent_webhook", "min_severity": "critical",
+			"config": map[string]string{"url": "https://example.com/wakeup"},
+		})
+		if !isErr || !strings.Contains(text, "injected route recheck enqueue failure") {
+			t.Fatalf("update error = %q isError = %v", text, isErr)
+		}
+		probe.mu.Lock()
+		enqueueErr, rollbackErr := probe.enqueueCtxErr, probe.rollbackCtxErr
+		probe.mu.Unlock()
+		if enqueueErr != nil || rollbackErr != nil {
+			t.Fatalf("stage ctx err = %v, rollback ctx err = %v", enqueueErr, rollbackErr)
+		}
+		stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
+		if err != nil {
+			t.Fatalf("load wakeup: %v", err)
+		}
+		if stored.MinSeverity != models.SeverityHigh {
+			t.Fatalf("wakeup rollback min_severity = %q, want high", stored.MinSeverity)
+		}
+	})
+
+	t.Run("policy floor", func(t *testing.T) {
+		t.Parallel()
+		s, st, a := newTestServer(t)
+		probe := &mcpRouteProbeStore{Store: st}
+		s.store = probe
+		ctx := context.Background()
+		writer := createKey(t, a, "rollback-policy-writer", auth.ScopeRead, auth.ScopeWrite)
+		_, text, isErr := callTool(t, s, writer, "update_policy", map[string]any{
+			"enforce_min_alert_severity": true, "min_alert_severity": "critical",
+		})
+		if isErr {
+			t.Fatalf("seed policy floor error: %s", text)
+		}
+		reqCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		probe.armRollback(cancel)
+		_, text, isErr = callToolWithContext(t, reqCtx, s, writer, "update_policy", map[string]any{"min_alert_severity": "high"})
+		if !isErr || !strings.Contains(text, "injected route recheck enqueue failure") {
+			t.Fatalf("policy update error = %q isError = %v", text, isErr)
+		}
+		probe.mu.Lock()
+		enqueueErr, rollbackErr := probe.enqueueCtxErr, probe.rollbackCtxErr
+		probe.mu.Unlock()
+		if enqueueErr != nil || rollbackErr != nil {
+			t.Fatalf("stage ctx err = %v, rollback ctx err = %v", enqueueErr, rollbackErr)
+		}
+		stored, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
+		if err != nil {
+			t.Fatalf("load policy: %v", err)
+		}
+		if stored.MinAlertSeverity != models.SeverityCritical || !stored.EnforceMinAlertSeverity {
+			t.Fatalf("policy rollback = (min=%q enforce=%v), want critical and true", stored.MinAlertSeverity, stored.EnforceMinAlertSeverity)
+		}
+	})
+}
+
+func TestMCPRouteRecheckRollbackClearsFirstHostTags(t *testing.T) {
+	t.Parallel()
+	t.Run("alert channel", func(t *testing.T) {
+		t.Parallel()
+		s, st, a := newTestServer(t)
+		probe := &mcpRouteProbeStore{Store: st}
+		s.store = probe
+		ctx := context.Background()
+		writer := createKey(t, a, "rollback-channel-tags-writer", auth.ScopeRead, auth.ScopeWrite)
+		result, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
+			"name": "rollback-channel-tags", "type": "webhook", "enabled": true, "min_severity": "high",
+			"config": map[string]string{"url": "https://example.com/hook"},
+		})
+		if isErr {
+			t.Fatalf("create alert channel error: %s", text)
+		}
+		channelID := asMap(t, result["channel"])["id"].(string)
+		reqCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		probe.armRollback(cancel)
+		_, text, isErr = callToolWithContext(t, reqCtx, s, writer, "upsert_alert_channel", map[string]any{
+			"id": channelID, "name": "rollback-channel-tags", "type": "webhook", "min_severity": "high",
+			"host_tags": map[string]string{"env": "prod"},
+			"config":    map[string]string{"url": "https://example.com/hook"},
+		})
+		if !isErr || !strings.Contains(text, "injected route recheck enqueue failure") {
+			t.Fatalf("update error = %q isError = %v", text, isErr)
+		}
+		stored, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
+		if err != nil {
+			t.Fatalf("load alert channel: %v", err)
+		}
+		if len(stored.HostTags) != 0 {
+			t.Fatalf("alert channel rollback host_tags = %+v, want empty", stored.HostTags)
+		}
+	})
+
+	t.Run("wakeup", func(t *testing.T) {
+		t.Parallel()
+		s, st, a := newTestServer(t)
+		probe := &mcpRouteProbeStore{Store: st}
+		s.store = probe
+		ctx := context.Background()
+		writer := createKey(t, a, "rollback-wakeup-tags-writer", auth.ScopeRead, auth.ScopeWrite)
+		result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
+			"name": "rollback-wakeup-tags", "target_type": "agent_webhook", "min_severity": "high",
+			"config": map[string]string{"url": "https://example.com/wakeup"},
+		})
+		if isErr {
+			t.Fatalf("create wakeup error: %s", text)
+		}
+		wakeupID := asMap(t, result["wakeup"])["id"].(string)
+		reqCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		probe.armRollback(cancel)
+		_, text, isErr = callToolWithContext(t, reqCtx, s, writer, "upsert_wakeup", map[string]any{
+			"id": wakeupID, "name": "rollback-wakeup-tags", "target_type": "agent_webhook", "min_severity": "high",
+			"host_tags": map[string]string{"env": "prod"},
+			"config":    map[string]string{"url": "https://example.com/wakeup"},
+		})
+		if !isErr || !strings.Contains(text, "injected route recheck enqueue failure") {
+			t.Fatalf("update error = %q isError = %v", text, isErr)
+		}
+		stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
+		if err != nil {
+			t.Fatalf("load wakeup: %v", err)
+		}
+		if len(stored.HostTags) != 0 {
+			t.Fatalf("wakeup rollback host_tags = %+v, want empty", stored.HostTags)
+		}
+	})
+}
+
+func TestMCPToolsSchemaNullableClearingAndScanGateMerging(t *testing.T) {
+	t.Parallel()
+	s, st, a := newTestServer(t)
+	reader := createKey(t, a, "schema-reader", auth.ScopeRead)
+
+	rec := rpc(t, s, reader, "tools/list", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tools/list status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	env := decodeEnvelope(t, rec)
+	if env.Error != nil {
+		t.Fatalf("tools/list error: %+v", env.Error)
+	}
+	var listing struct {
+		Tools []struct {
+			Name        string         `json:"name"`
+			InputSchema map[string]any `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(env.Result, &listing); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	nullableProps := map[string]bool{
+		"storm": true, "scan_gate": true, "sla_days": true, "additional_sensitive_ports": true,
+		"ssh_failed_threshold": true, "ssh_quiet_hours": true, "max_suppression_hours": true,
+		"notification_max_attempts": true, "notification_retry_seconds": true,
+		"verification_freshness_minutes": true, "host_tags": true, "categories": true,
+		"cooldown_minutes": true, "timeout_seconds": true, "payload_mode": true,
+	}
+	found := map[string]bool{}
+	for _, tool := range listing.Tools {
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		for name, raw := range props {
+			if !nullableProps[name] {
+				continue
+			}
+			found[name] = true
+			prop, ok := raw.(map[string]any)
+			if !ok {
+				t.Errorf("%s.%s schema is not an object: %T", tool.Name, name, raw)
+				continue
+			}
+			hasNull := false
+			switch types := prop["type"].(type) {
+			case []any:
+				for _, typ := range types {
+					if typ == "null" {
+						hasNull = true
+					}
+				}
+			case string:
+				hasNull = types == "null"
+			}
+			if !hasNull {
+				t.Errorf("%s.%s type = %v, want nullable including null", tool.Name, name, prop["type"])
+			}
+			if name == "payload_mode" {
+				enum, _ := prop["enum"].([]any)
+				hasNilEnum := false
+				for _, value := range enum {
+					if value == nil {
+						hasNilEnum = true
+					}
+				}
+				if !hasNilEnum {
+					t.Errorf("%s.payload_mode enum = %v, want null entry", tool.Name, prop["enum"])
+				}
+			}
+		}
+	}
+	for name := range nullableProps {
+		if !found[name] {
+			t.Errorf("tool schemas missing nullable property %q", name)
+		}
+	}
+
+	writer := createKey(t, a, "scan-gate-writer", auth.ScopeRead, auth.ScopeWrite)
+	result, text, isErr := callTool(t, s, writer, "update_policy", map[string]any{
+		"scan_gate": map[string]any{"fail_on": "critical"},
+	})
+	if isErr {
+		t.Fatalf("partial scan_gate update error: %s", text)
+	}
+	gate := asMap(t, asMap(t, result["policy"])["scan_gate"])
+	if gate["fail_on"] != "critical" || gate["fail_on_kev"] != false || gate["fail_on_unknown"] != true {
+		t.Fatalf("partial scan_gate merged policy = %+v", gate)
+	}
+
+	expires := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
+	if _, text, isErr = callTool(t, s, writer, "update_policy", map[string]any{
+		"scan_gate": map[string]any{"exceptions": []any{map[string]any{
+			"id": "EX-MCP", "rule_id": "CVE-2026-0001", "package_name": "openssl", "ecosystem": "rpm",
+			"reason": "risk accepted", "expires_at": expires,
+		}}},
+	}); isErr {
+		t.Fatalf("scan_gate exception update error: %s", text)
+	}
+	stored, err := st.GetPolicy(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	if stored.ScanGate == nil || len(stored.ScanGate.Exceptions) != 1 || !stored.ScanGate.FailOnUnknown {
+		t.Fatalf("stored scan_gate with exception = %+v", stored.ScanGate)
+	}
+	if _, text, isErr = callTool(t, s, writer, "update_policy", map[string]any{
+		"scan_gate": map[string]any{"fail_on": "high"},
+	}); isErr {
+		t.Fatalf("partial scan_gate patch after exception error: %s", text)
+	}
+	stored, err = st.GetPolicy(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get policy after partial patch: %v", err)
+	}
+	if stored.ScanGate == nil || stored.ScanGate.FailOn != models.SeverityHigh || len(stored.ScanGate.Exceptions) != 1 {
+		t.Fatalf("partial scan_gate clobbered exceptions: %+v", stored.ScanGate)
+	}
+	if _, text, isErr = callTool(t, s, writer, "update_policy", map[string]any{
+		"scan_gate": map[string]any{"exceptions": []any{}},
+	}); isErr {
+		t.Fatalf("clear scan_gate exceptions error: %s", text)
+	}
+	stored, err = st.GetPolicy(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get policy after clear: %v", err)
+	}
+	if stored.ScanGate == nil || len(stored.ScanGate.Exceptions) != 0 || stored.ScanGate.FailOn != models.SeverityHigh {
+		t.Fatalf("clear exceptions result = %+v", stored.ScanGate)
+	}
+
+	expired := models.ScanException{
+		ID: "EX-OLD", RuleID: "CVE-2026-0001", PackageName: "openssl", Ecosystem: "rpm", Reason: "expired risk",
+		ExpiresAt: time.Now().UTC().Add(-time.Hour),
+	}
+	stored.ScanGate = &models.ScanGatePolicy{FailOn: models.SeverityCritical, FailOnKEV: false, FailOnUnknown: true, Exceptions: []models.ScanException{expired}}
+	if err := st.UpsertPolicy(context.Background(), *stored); err != nil {
+		t.Fatalf("seed expired scan exception: %v", err)
+	}
+	if _, text, isErr = callTool(t, s, writer, "update_policy", map[string]any{
+		"scan_gate": map[string]any{"fail_on": "medium"},
+	}); isErr {
+		t.Fatalf("patch fail_on with inherited expired exception error: %s", text)
+	}
+	stored, err = st.GetPolicy(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("get policy after expired exception patch: %v", err)
+	}
+	if stored.ScanGate == nil || stored.ScanGate.FailOn != models.SeverityMedium || !stored.ScanGate.FailOnUnknown || len(stored.ScanGate.Exceptions) != 1 || stored.ScanGate.Exceptions[0].ID != "EX-OLD" {
+		t.Fatalf("inherited expired exception policy = %+v", stored.ScanGate)
 	}
 }

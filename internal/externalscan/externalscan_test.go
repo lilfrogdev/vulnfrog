@@ -8,9 +8,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 )
 
 func TestValidateJSONBounds(t *testing.T) {
@@ -1741,4 +1743,557 @@ func TestLiveOverlaySaturation(t *testing.T) {
 			t.Fatalf("overlay edges=%d want %d", len(resp.Overlay.Edges), maxOverlayEdges)
 		}
 	})
+}
+
+func testSeverityPtr(s models.Severity) *models.Severity { return &s }
+
+func testBoolPtr(b bool) *bool { return &b }
+
+func TestResolvePolicyPrecedence(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     *PolicyInput
+		workspace *models.ScanGatePolicy
+		want      EffectivePolicy
+		wantErr   bool
+	}{
+		{
+			name: "built-in defaults",
+			want: EffectivePolicy{FailOn: models.SeverityHigh, FailOnKEV: false, FailOnUnknown: true},
+		},
+		{
+			name: "workspace overrides defaults",
+			workspace: &models.ScanGatePolicy{
+				FailOn:        "  CRITICAL  ",
+				FailOnKEV:     true,
+				FailOnUnknown: false,
+			},
+			want: EffectivePolicy{FailOn: models.SeverityCritical, FailOnKEV: true, FailOnUnknown: false},
+		},
+		{
+			name:      "workspace blank fail_on keeps default",
+			workspace: &models.ScanGatePolicy{FailOn: "   ", FailOnKEV: true, FailOnUnknown: true},
+			want:      EffectivePolicy{FailOn: models.SeverityHigh, FailOnKEV: true, FailOnUnknown: true},
+		},
+		{
+			name:      "workspace zero bools apply",
+			workspace: &models.ScanGatePolicy{FailOn: models.SeverityMedium},
+			want:      EffectivePolicy{FailOn: models.SeverityMedium, FailOnKEV: false, FailOnUnknown: false},
+		},
+		{
+			name: "explicit request overrides workspace including false",
+			input: &PolicyInput{
+				FailOn:        testSeverityPtr("LOW"),
+				FailOnKEV:     testBoolPtr(false),
+				FailOnUnknown: testBoolPtr(false),
+			},
+			workspace: &models.ScanGatePolicy{
+				FailOn:        models.SeverityCritical,
+				FailOnKEV:     true,
+				FailOnUnknown: true,
+			},
+			want: EffectivePolicy{FailOn: models.SeverityLow, FailOnKEV: false, FailOnUnknown: false},
+		},
+		{
+			name:  "omitted request fields inherit workspace",
+			input: &PolicyInput{},
+			workspace: &models.ScanGatePolicy{
+				FailOn:        " medium ",
+				FailOnKEV:     true,
+				FailOnUnknown: true,
+			},
+			want: EffectivePolicy{FailOn: models.SeverityMedium, FailOnKEV: true, FailOnUnknown: true},
+		},
+		{
+			name:      "request empty fail_on falls back to workspace",
+			input:     &PolicyInput{FailOn: testSeverityPtr("  ")},
+			workspace: &models.ScanGatePolicy{FailOn: models.SeverityLow},
+			want:      EffectivePolicy{FailOn: models.SeverityLow, FailOnKEV: false, FailOnUnknown: false},
+		},
+		{
+			name:  "request empty fail_on falls back to built-in",
+			input: &PolicyInput{FailOn: testSeverityPtr("")},
+			want:  EffectivePolicy{FailOn: models.SeverityHigh, FailOnKEV: false, FailOnUnknown: true},
+		},
+		{
+			name:      "invalid request fail_on rejected",
+			input:     &PolicyInput{FailOn: testSeverityPtr("bogus")},
+			workspace: &models.ScanGatePolicy{FailOn: models.SeverityCritical},
+			wantErr:   true,
+		},
+		{
+			name:      "invalid workspace fail_on rejected",
+			workspace: &models.ScanGatePolicy{FailOn: "extreme"},
+			wantErr:   true,
+		},
+		{
+			name:      "valid request overrides invalid workspace fail_on",
+			input:     &PolicyInput{FailOn: testSeverityPtr("high")},
+			workspace: &models.ScanGatePolicy{FailOn: "extreme", FailOnKEV: true},
+			want:      EffectivePolicy{FailOn: models.SeverityHigh, FailOnKEV: true, FailOnUnknown: false},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, err := ResolvePolicy(tc.input, tc.workspace)
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidInput) {
+					t.Fatalf("ResolvePolicy error = %v, want ErrInvalidInput", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolvePolicy: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("ResolvePolicy = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluateRequestInputWireDTO(t *testing.T) {
+	var req EvaluateRequestInput
+	if err := json.Unmarshal([]byte(`{"format":"trivy-sarif","policy":{"fail_on_kev":false,"fail_on_unknown":false},"report":{}}`), &req); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if req.Policy == nil || req.Policy.FailOn != nil || req.Policy.FailOnKEV == nil || *req.Policy.FailOnKEV || req.Policy.FailOnUnknown == nil || *req.Policy.FailOnUnknown {
+		t.Fatalf("decoded policy pointers = %+v", req.Policy)
+	}
+	var omitted EvaluateRequestInput
+	if err := json.Unmarshal([]byte(`{"format":"trivy-sarif","policy":{},"report":{}}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted: %v", err)
+	}
+	if omitted.Policy == nil || omitted.Policy.FailOn != nil || omitted.Policy.FailOnKEV != nil || omitted.Policy.FailOnUnknown != nil {
+		t.Fatalf("omitted policy pointers = %+v", omitted.Policy)
+	}
+	data, err := json.Marshal(EffectivePolicy{FailOn: models.SeverityMedium, FailOnKEV: false, FailOnUnknown: false})
+	if err != nil {
+		t.Fatalf("marshal effective policy: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatalf("unmarshal effective policy: %v", err)
+	}
+	if fields["fail_on"] != "medium" || fields["fail_on_kev"] != false || fields["fail_on_unknown"] != false {
+		t.Fatalf("effective policy wire fields = %+v", fields)
+	}
+}
+
+func TestEvaluateInputUsesWorkspaceGate(t *testing.T) {
+	workspace := &models.ScanGatePolicy{FailOn: models.SeverityMedium, FailOnKEV: false, FailOnUnknown: true}
+	resp, err := EvaluateInput(context.Background(), EvaluateRequestInput{
+		Format: FormatTrivySARIF,
+		Report: sarifReportJSON([]map[string]any{}, []map[string]any{}),
+	}, EvaluateOptions{WorkspaceScanGate: workspace})
+	if err != nil {
+		t.Fatalf("EvaluateInput: %v", err)
+	}
+	want := EffectivePolicy{FailOn: models.SeverityMedium, FailOnKEV: false, FailOnUnknown: true}
+	if resp.EffectivePolicy == nil || *resp.EffectivePolicy != want {
+		t.Fatalf("effective policy = %+v, want %+v", resp.EffectivePolicy, want)
+	}
+	if resp.ExceptionsApplied != nil {
+		t.Fatalf("unexpected exceptions applied: %+v", resp.ExceptionsApplied)
+	}
+}
+
+func policyFindingSARIFReport() []byte {
+	rules := []map[string]any{
+		{"id": "CVE-2024-0001", "properties": map[string]any{"security-severity": "9.8"}},
+	}
+	results := []map[string]any{{
+		"ruleId": "CVE-2024-0001", "ruleIndex": 0, "level": "error",
+		"message":    map[string]any{"text": "openssl finding"},
+		"properties": map[string]any{"purl": "pkg:rpm/redhat/openssl@3.0.7?arch=x86_64"},
+	}}
+	return sarifReportJSON(results, rules)
+}
+
+func TestEvaluateInputActiveExceptionAndExpiry(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	expires := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	workspace := &models.ScanGatePolicy{
+		FailOn:        models.SeverityHigh,
+		FailOnKEV:     false,
+		FailOnUnknown: true,
+		Exceptions: []models.ScanException{{
+			ID:          "EX-1",
+			RuleID:      " cve-2024-0001 ",
+			PackageName: " OpenSSL ",
+			Ecosystem:   " RPM ",
+			Reason:      "risk accepted until patch window",
+			ExpiresAt:   expires,
+		}},
+	}
+	req := EvaluateRequestInput{Format: FormatTrivySARIF, Report: policyFindingSARIFReport()}
+	resp, err := EvaluateInput(context.Background(), req, EvaluateOptions{
+		WorkspaceScanGate: workspace,
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("EvaluateInput active exception: %v", err)
+	}
+	if !resp.Complete || resp.Decision != DecisionPass || len(resp.Violations) != 0 {
+		t.Fatalf("active exception resp=%+v", resp)
+	}
+	if len(resp.ExceptionsApplied) != 1 {
+		t.Fatalf("exceptions applied = %+v", resp.ExceptionsApplied)
+	}
+	got := resp.ExceptionsApplied[0]
+	want := AppliedException{
+		ExceptionID: "EX-1",
+		FindingID:   "CVE-2024-0001",
+		RuleID:      "CVE-2024-0001",
+		PackageName: "openssl",
+		Ecosystem:   "rpm",
+		Reason:      "risk accepted until patch window",
+		ExpiresAt:   expires,
+	}
+	if got != want {
+		t.Fatalf("applied exception = %+v, want %+v", got, want)
+	}
+
+	for _, tc := range []struct {
+		name string
+		now  time.Time
+	}{
+		{name: "at expiry boundary", now: expires},
+		{name: "after expiry", now: expires.Add(time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expiredResp, err := EvaluateInput(context.Background(), req, EvaluateOptions{
+				WorkspaceScanGate: workspace,
+				Now:               func() time.Time { return tc.now },
+			})
+			if err != nil {
+				t.Fatalf("EvaluateInput expired: %v", err)
+			}
+			if expiredResp.Decision != DecisionFail || len(expiredResp.Violations) != 1 || expiredResp.Violations[0].ID != "CVE-2024-0001" {
+				t.Fatalf("expired exception resp=%+v", expiredResp)
+			}
+			if len(expiredResp.ExceptionsApplied) != 0 {
+				t.Fatalf("expired exceptions applied=%+v", expiredResp.ExceptionsApplied)
+			}
+		})
+	}
+}
+
+func TestEvaluateInputActiveExceptionAllowsPatternCharsInReason(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	validated, err := notification.ValidateScanException(models.ScanException{
+		ID:          "EX-PAREN",
+		RuleID:      "CVE-2024-0001",
+		PackageName: "openssl",
+		Ecosystem:   "rpm",
+		Reason:      "Approved (temporary + tracked)",
+		ExpiresAt:   now.Add(48 * time.Hour),
+	}, now)
+	if err != nil {
+		t.Fatalf("ValidateScanException: %v", err)
+	}
+	resp, err := EvaluateInput(context.Background(), EvaluateRequestInput{
+		Format: FormatTrivySARIF,
+		Report: policyFindingSARIFReport(),
+	}, EvaluateOptions{
+		WorkspaceScanGate: &models.ScanGatePolicy{
+			FailOn:        models.SeverityHigh,
+			FailOnUnknown: true,
+			Exceptions:    []models.ScanException{validated},
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("EvaluateInput: %v", err)
+	}
+	if !resp.Complete || resp.Decision != DecisionPass || len(resp.Violations) != 0 {
+		t.Fatalf("active exception resp=%+v", resp)
+	}
+	if len(resp.ExceptionsApplied) != 1 || resp.ExceptionsApplied[0].ExceptionID != "EX-PAREN" || resp.ExceptionsApplied[0].Reason != "Approved (temporary + tracked)" {
+		t.Fatalf("exceptions applied = %+v", resp.ExceptionsApplied)
+	}
+}
+
+func TestMatchActiveExceptionRules(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	f := finding{ID: "CVE-2024-0001", RuleID: "CVE-2024-0001", PackageName: "openssl", Ecosystem: "rpm"}
+	base := models.ScanException{
+		ID:          "EX-1",
+		RuleID:      "CVE-2024-0001",
+		PackageName: "openssl",
+		Ecosystem:   "rpm",
+		Reason:      "accepted risk",
+		ExpiresAt:   now.Add(time.Hour),
+	}
+	if got, ok := matchActiveException(f, []models.ScanException{base}, now); !ok || got.ID != "EX-1" {
+		t.Fatalf("exact match = %+v ok=%v", got, ok)
+	}
+	if _, ok := matchActiveException(f, []models.ScanException{{
+		ID: "EX-1", RuleID: " cve-2024-0001 ", PackageName: " OpenSSL ", Ecosystem: " RPM ",
+		Reason: " accepted risk ", ExpiresAt: now.Add(time.Hour),
+	}}, now); !ok {
+		t.Fatal("trimmed case-insensitive exception did not match")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*models.ScanException)
+	}{
+		{"blank id", func(ex *models.ScanException) { ex.ID = "  " }},
+		{"blank rule", func(ex *models.ScanException) { ex.RuleID = "" }},
+		{"blank package", func(ex *models.ScanException) { ex.PackageName = " " }},
+		{"blank ecosystem", func(ex *models.ScanException) { ex.Ecosystem = "" }},
+		{"blank reason", func(ex *models.ScanException) { ex.Reason = "  " }},
+		{"zero expiry", func(ex *models.ScanException) { ex.ExpiresAt = time.Time{} }},
+		{"expired at now", func(ex *models.ScanException) { ex.ExpiresAt = now }},
+		{"expired before now", func(ex *models.ScanException) { ex.ExpiresAt = now.Add(-time.Hour) }},
+		{"mismatched rule", func(ex *models.ScanException) { ex.RuleID = "CVE-2024-0002" }},
+		{"mismatched package", func(ex *models.ScanException) { ex.PackageName = "curl" }},
+		{"mismatched ecosystem", func(ex *models.ScanException) { ex.Ecosystem = "deb" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := base
+			tc.mutate(&ex)
+			if _, ok := matchActiveException(f, []models.ScanException{ex}, now); ok {
+				t.Fatalf("exception unexpectedly matched: %+v", ex)
+			}
+		})
+	}
+
+	const meta = `*?[](){}^$+|\`
+	for _, ch := range meta {
+		for name, mutate := range map[string]func(*models.ScanException){
+			"rule":      func(ex *models.ScanException) { ex.RuleID = "CVE-2024-" + string(ch) },
+			"package":   func(ex *models.ScanException) { ex.PackageName = "openssl" + string(ch) },
+			"ecosystem": func(ex *models.ScanException) { ex.Ecosystem = "rpm" + string(ch) },
+		} {
+			ex := base
+			mutate(&ex)
+			if _, ok := matchActiveException(f, []models.ScanException{ex}, now); ok {
+				t.Fatalf("%s meta char %q unexpectedly matched: %+v", name, ch, ex)
+			}
+		}
+	}
+
+	for _, blank := range []finding{
+		{ID: "CVE-2024-0001", RuleID: "", PackageName: "openssl", Ecosystem: "rpm"},
+		{ID: "CVE-2024-0001", RuleID: "CVE-2024-0001", PackageName: "", Ecosystem: "rpm"},
+		{ID: "CVE-2024-0001", RuleID: "CVE-2024-0001", PackageName: "openssl", Ecosystem: ""},
+	} {
+		if _, ok := matchActiveException(blank, []models.ScanException{base}, now); ok {
+			t.Fatalf("blank finding field matched: %+v", blank)
+		}
+	}
+}
+
+func TestEvaluateInputWildcardAndMismatchedExceptionNeverMatches(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	base := models.ScanException{
+		ID:          "EX-1",
+		RuleID:      "CVE-2024-0001",
+		PackageName: "openssl",
+		Ecosystem:   "rpm",
+		Reason:      "accepted risk",
+		ExpiresAt:   now.Add(time.Hour),
+	}
+	cases := []struct {
+		name   string
+		mutate func(*models.ScanException)
+	}{
+		{"wildcard rule", func(ex *models.ScanException) { ex.RuleID = "CVE-*" }},
+		{"wildcard package", func(ex *models.ScanException) { ex.PackageName = "open*" }},
+		{"regex ecosystem", func(ex *models.ScanException) { ex.Ecosystem = "rp[m]" }},
+		{"mismatched rule", func(ex *models.ScanException) { ex.RuleID = "CVE-2024-9999" }},
+		{"mismatched package", func(ex *models.ScanException) { ex.PackageName = "curl" }},
+		{"mismatched ecosystem", func(ex *models.ScanException) { ex.Ecosystem = "deb" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := base
+			tc.mutate(&ex)
+			resp, err := EvaluateInput(context.Background(), EvaluateRequestInput{
+				Format: FormatTrivySARIF,
+				Report: policyFindingSARIFReport(),
+			}, EvaluateOptions{
+				WorkspaceScanGate: &models.ScanGatePolicy{
+					FailOn:        models.SeverityHigh,
+					FailOnUnknown: true,
+					Exceptions:    []models.ScanException{ex},
+				},
+				Now: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("EvaluateInput: %v", err)
+			}
+			if resp.Decision != DecisionFail || len(resp.Violations) != 1 || len(resp.ExceptionsApplied) != 0 {
+				t.Fatalf("unexpected match resp=%+v", resp)
+			}
+		})
+	}
+}
+
+func TestEvaluateExceptionNeverBypassesEnforcedKEV(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	expires := now.Add(48 * time.Hour)
+	rules := []map[string]any{
+		{"id": "CVE-2025-1111", "properties": map[string]any{"security-severity": "5.0"}},
+		{"id": "CVE-2025-2222", "properties": map[string]any{"security-severity": "9.8"}},
+	}
+	results := []map[string]any{
+		{
+			"ruleId": "CVE-2025-1111", "ruleIndex": 0, "level": "warning",
+			"message":    map[string]any{"text": "kev finding"},
+			"properties": map[string]any{"purl": "pkg:rpm/redhat/openssl@3.0.7?arch=x86_64"},
+		},
+		{
+			"ruleId": "CVE-2025-2222", "ruleIndex": 1, "level": "error",
+			"message":    map[string]any{"text": "non-kev critical"},
+			"properties": map[string]any{"purl": "pkg:rpm/redhat/openssl@3.0.7?arch=x86_64"},
+		},
+	}
+	req := EvaluateRequestInput{Format: FormatTrivySARIF, Report: sarifReportJSON(results, rules)}
+	opts := EvaluateOptions{
+		WorkspaceScanGate: &models.ScanGatePolicy{
+			FailOn:        models.SeverityCritical,
+			FailOnKEV:     true,
+			FailOnUnknown: true,
+			Exceptions: []models.ScanException{
+				{ID: "EX-KEV", RuleID: "CVE-2025-1111", PackageName: "openssl", Ecosystem: "rpm", Reason: "kev accepted", ExpiresAt: expires},
+				{ID: "EX-CRIT", RuleID: "CVE-2025-2222", PackageName: "openssl", Ecosystem: "rpm", Reason: "crit accepted", ExpiresAt: expires},
+			},
+		},
+		IsKEV: func(id string) bool { return id == "CVE-2025-1111" },
+		Now:   func() time.Time { return now },
+	}
+
+	resp, err := EvaluateInput(context.Background(), req, opts)
+	if err != nil {
+		t.Fatalf("EvaluateInput with fail_on_kev: %v", err)
+	}
+	if resp.Decision != DecisionFail || len(resp.Violations) != 1 || resp.Violations[0].ID != "CVE-2025-1111" || !resp.Violations[0].KEV {
+		t.Fatalf("kev invariant resp=%+v", resp)
+	}
+	if len(resp.ExceptionsApplied) != 1 || resp.ExceptionsApplied[0].ExceptionID != "EX-CRIT" {
+		t.Fatalf("kev invariant exceptions=%+v", resp.ExceptionsApplied)
+	}
+
+	overrideReq := req
+	overrideReq.Policy = &PolicyInput{FailOn: testSeverityPtr(models.SeverityMedium), FailOnKEV: testBoolPtr(false)}
+	overrideResp, err := EvaluateInput(context.Background(), overrideReq, opts)
+	if err != nil {
+		t.Fatalf("EvaluateInput with fail_on_kev false: %v", err)
+	}
+	if overrideResp.EffectivePolicy == nil || overrideResp.EffectivePolicy.FailOnKEV || overrideResp.EffectivePolicy.FailOn != models.SeverityMedium {
+		t.Fatalf("explicit override not applied: %+v", overrideResp.EffectivePolicy)
+	}
+	if overrideResp.Decision != DecisionPass || len(overrideResp.Violations) != 0 || len(overrideResp.ExceptionsApplied) != 2 {
+		t.Fatalf("explicit override resp=%+v", overrideResp)
+	}
+}
+
+func TestEvaluateExceptionNeverBypassesIncomplete(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	failedDoc := map[string]any{
+		"version": "2.1.0",
+		"runs": []map[string]any{{
+			"tool": map[string]any{"driver": map[string]any{
+				"name":  "Trivy",
+				"rules": []map[string]any{{"id": "CVE-2024-0001", "properties": map[string]any{"security-severity": "9.8"}}},
+			}},
+			"invocations": []map[string]any{{"executionSuccessful": false}},
+			"results": []map[string]any{{
+				"ruleId": "CVE-2024-0001", "ruleIndex": 0, "level": "error",
+				"message":    map[string]any{"text": "critical"},
+				"properties": map[string]any{"purl": "pkg:rpm/redhat/openssl@3.0.7?arch=x86_64"},
+			}},
+		}},
+	}
+	exceptions := []models.ScanException{{
+		ID: "EX-1", RuleID: "CVE-2024-0001", PackageName: "openssl", Ecosystem: "rpm",
+		Reason: "accepted risk", ExpiresAt: now.Add(time.Hour),
+	}}
+	for _, tc := range []struct {
+		name          string
+		failOnUnknown bool
+		wantDecision  string
+	}{
+		{name: "fail_on_unknown true", failOnUnknown: true, wantDecision: DecisionFail},
+		{name: "fail_on_unknown false", failOnUnknown: false, wantDecision: DecisionUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := EvaluateInput(context.Background(), EvaluateRequestInput{
+				Format: FormatTrivySARIF,
+				Report: mustJSON(t, failedDoc),
+			}, EvaluateOptions{
+				WorkspaceScanGate: &models.ScanGatePolicy{
+					FailOn:        models.SeverityHigh,
+					FailOnKEV:     false,
+					FailOnUnknown: tc.failOnUnknown,
+					Exceptions:    exceptions,
+				},
+				Now: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("EvaluateInput: %v", err)
+			}
+			if resp.Complete || len(resp.Violations) != 0 || len(resp.ExceptionsApplied) != 1 {
+				t.Fatalf("incomplete resp=%+v", resp)
+			}
+			if resp.Decision != tc.wantDecision {
+				t.Fatalf("decision = %s, want %s", resp.Decision, tc.wantDecision)
+			}
+		})
+	}
+}
+
+func TestEvaluateLegacyRequestWithWorkspaceGate(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	rules := []map[string]any{{"id": "CVE-2024-0001", "properties": map[string]any{"security-severity": "5.0"}}}
+	results := []map[string]any{{
+		"ruleId": "CVE-2024-0001", "ruleIndex": 0, "level": "warning",
+		"message":    map[string]any{"text": "medium finding"},
+		"properties": map[string]any{"purl": "pkg:rpm/redhat/openssl@3.0.7?arch=x86_64"},
+	}}
+	report := sarifReportJSON(results, rules)
+	workspace := &models.ScanGatePolicy{
+		FailOn:        models.SeverityMedium,
+		FailOnKEV:     false,
+		FailOnUnknown: true,
+		Exceptions: []models.ScanException{{
+			ID: "EX-1", RuleID: "CVE-2024-0001", PackageName: "openssl", Ecosystem: "rpm",
+			Reason: "accepted risk", ExpiresAt: now.Add(time.Hour),
+		}},
+	}
+
+	inherited, err := Evaluate(context.Background(), EvaluateRequest{Format: FormatTrivySARIF, Report: report}, EvaluateOptions{
+		WorkspaceScanGate: workspace,
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Evaluate inherited: %v", err)
+	}
+	if put := inherited.EffectivePolicy; put == nil || put.FailOn != models.SeverityMedium || put.FailOnKEV || !put.FailOnUnknown {
+		t.Fatalf("inherited effective policy = %+v", put)
+	}
+	if !inherited.Complete || inherited.Decision != DecisionPass || len(inherited.Violations) != 0 || len(inherited.ExceptionsApplied) != 1 {
+		t.Fatalf("inherited resp=%+v", inherited)
+	}
+
+	explicit, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatTrivySARIF,
+		Policy: Policy{FailOn: models.SeverityCritical},
+		Report: report,
+	}, EvaluateOptions{
+		WorkspaceScanGate: workspace,
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Evaluate explicit: %v", err)
+	}
+	if put := explicit.EffectivePolicy; put == nil || put.FailOn != models.SeverityCritical {
+		t.Fatalf("explicit effective policy = %+v", put)
+	}
+	if !explicit.Complete || explicit.Decision != DecisionPass || len(explicit.Violations) != 0 || len(explicit.ExceptionsApplied) != 0 {
+		t.Fatalf("explicit resp=%+v", explicit)
+	}
 }

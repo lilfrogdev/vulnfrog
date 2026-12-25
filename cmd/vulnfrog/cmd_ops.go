@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
@@ -23,6 +24,8 @@ import (
 func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 	p := a.newParser("compliance", &g)
 	out := p.fs.String("out", "", "write output to a file")
+	includeVerified := p.fs.Bool("include-verified", false, "include verified closure rows")
+	columns := p.fs.String("columns", "", "comma-separated POA&M columns")
 	var tagFilters cliTagFlags
 	p.fs.Var(&tagFilters, "tag", "filter by host tag (k=v or k; repeatable)")
 	pos, code, ok := p.parse(args)
@@ -43,6 +46,18 @@ func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 		fmt.Fprintln(a.stderr, "usage: vulnfrog compliance [summary|poam|oscal] [--out path] [--tag k=v]")
 		return 2
 	}
+	visited := map[string]bool{}
+	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if (mode != "poam" && visited["columns"]) || (mode == "summary" && visited["include-verified"]) {
+		return a.usagef("--columns is only valid with poam and --include-verified is not valid with summary")
+	}
+	var cols []string
+	if visited["columns"] {
+		var err error
+		if cols, err = compliance.ValidatePOAMColumns(strings.Split(*columns, ",")); err != nil {
+			return a.usagef("%v", err)
+		}
+	}
 
 	c, _, err := a.client(g)
 	if err != nil {
@@ -52,7 +67,7 @@ func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 
 	switch mode {
 	case "summary":
-		summary, err := c.ComplianceSummary(ctx, tagFilters...)
+		summary, err := c.ComplianceSummaryWithSLA(ctx, tagFilters...)
 		if err != nil {
 			return a.errf("compliance summary: %v", err)
 		}
@@ -64,16 +79,16 @@ func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 			return a.opsEmitBytes("compliance summary", buf.Bytes(), *out)
 		}
 		var text bytes.Buffer
-		opsRenderComplianceSummary(&text, summary, a.useColor(), time.Now().UTC())
+		opsRenderComplianceSummaryWithSLA(&text, summary, a.useColor(), time.Now().UTC())
 		return a.opsEmitText(text.String(), *out)
 	case "poam", "oscal":
 		var data []byte
 		var format string
 		if mode == "poam" {
-			data, err = c.CompliancePOAMCSV(ctx, tagFilters...)
+			data, err = c.CompliancePOAMCSVWithOptions(ctx, *includeVerified, cols, tagFilters...)
 			format = "poam_csv"
 		} else {
-			data, err = c.ComplianceOSCAL(ctx, tagFilters...)
+			data, err = c.ComplianceOSCALWithOptions(ctx, *includeVerified, tagFilters...)
 			format = "oscal"
 		}
 		if err != nil {
@@ -111,6 +126,11 @@ func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
 }
 
 func opsRenderComplianceSummary(w io.Writer, s models.ComplianceSummary, color bool, now time.Time) {
+	opsRenderComplianceSummaryWithSLA(w, ComplianceSummaryResponse{ComplianceSummary: s}, color, now)
+}
+
+func opsRenderComplianceSummaryWithSLA(w io.Writer, resp ComplianceSummaryResponse, color bool, now time.Time) {
+	s := resp.ComplianceSummary
 	fmt.Fprintln(w, "Compliance Readiness")
 	fmt.Fprintf(w, "  Baseline:           %s\n", s.Baseline)
 	fmt.Fprintf(w, "  FedRAMP mode:       %s\n", opsYesNo(s.FedRAMPMode))
@@ -150,6 +170,10 @@ func opsRenderComplianceSummary(w io.Writer, s models.ComplianceSummary, color b
 	fmt.Fprintln(w)
 
 	fmt.Fprintln(w, "FedRAMP ConMon SLAs")
+	if resp.CustomSLAs {
+		sla := resp.SLASchedule
+		fmt.Fprintf(w, "  Custom SLAs active: KEV=%dd Critical=%dd High=%dd Medium=%dd Low=%dd DueSoon=%dd\n", sla.KEV, sla.Critical, sla.High, sla.Medium, sla.Low, sla.DueSoon)
+	}
 	fmt.Fprintf(w, "  Total open: %d  Overdue: %d  Due soon: %d  On track: %d  KEV open: %d\n",
 		s.SLA.TotalOpen, s.SLA.Overdue, s.SLA.DueSoon, s.SLA.OnTrack, s.SLA.KEVOpen)
 	if len(s.SLAItems) == 0 {

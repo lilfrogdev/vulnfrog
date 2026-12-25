@@ -371,6 +371,23 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 			report.WorkspacesEnsured, report.PoliciesApplied, report.RolesReconciled, report.AlertChannelsUpserted, report.WakeupsUpserted)
 	}
 	persistDeclarativeAudit(ctx, st, ls, report.Actions)
+	for _, wsID := range report.CompliancePolicyChangedWorkspaces {
+		pol, err := st.GetPolicy(ctx, wsID)
+		if err == nil {
+			_, err = service.ReconcileCompliancePolicy(ctx, st, wsID, *pol, service.PolicyReconcileOptions{})
+		}
+		if err != nil {
+			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			for prevWS, prevPol := range report.PreviousPolicies {
+				if rbErr := st.UpsertPolicy(rbCtx, prevPol); rbErr != nil {
+					log.Printf("rollback declarative policy (%s): %v", prevWS, collectors.ScrubSecrets(rbErr.Error()))
+				}
+			}
+			rbCancel()
+			log.Printf("reconcile declarative compliance policy (%s): %v", wsID, collectors.ScrubSecrets(err.Error()))
+			return 1
+		}
+	}
 
 	authenticator := auth.NewLocalAdminAuth(st, cfg.SessionSecret, cfg.CookieSecure)
 	if err := bootstrapConfiguredAdmin(ctx, st, authenticator, cfg.AdminEmail, cfg.AdminPassword); err != nil {

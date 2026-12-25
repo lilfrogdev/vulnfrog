@@ -15,6 +15,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/cases"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -50,6 +51,12 @@ func (s *Server) loadComplianceContext(ctx context.Context, workspaceID string, 
 	return hosts, latest, findings, *loaded, nil
 }
 
+type complianceSummaryResponse struct {
+	models.ComplianceSummary
+	SLASchedule models.SLAPolicy `json:"sla_schedule"`
+	CustomSLAs  bool             `json:"custom_slas,omitempty"`
+}
+
 func (s *Server) handleComplianceSummary(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	tagFilter, err := parseTagFilterQuery(r)
 	if err != nil {
@@ -62,7 +69,19 @@ func (s *Server) handleComplianceSummary(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	summary := compliance.BuildSummary(hosts, latest, findings, policy, time.Now().UTC(), s.isKEV)
-	writeJSON(w, http.StatusOK, summary)
+	writeJSON(w, http.StatusOK, complianceSummaryResponse{ComplianceSummary: summary, SLASchedule: notification.EffectiveSLAPolicy(&policy), CustomSLAs: notification.HasCustomSLAPolicy(&policy)})
+}
+
+func parsePOAMColumns(r *http.Request) ([]string, error) {
+	values := r.URL.Query()["columns"]
+	if len(values) == 0 {
+		return nil, nil
+	}
+	columns := make([]string, 0, len(values))
+	for _, value := range values {
+		columns = append(columns, strings.Split(value, ",")...)
+	}
+	return compliance.ValidatePOAMColumns(columns)
 }
 
 func (s *Server) handleCompliancePOAMCSV(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -73,6 +92,16 @@ func (s *Server) handleCompliancePOAMCSV(w http.ResponseWriter, r *http.Request,
 	}
 	includeVerified := includeVerifiedFlag(r)
 	if includeVerified && !requireVerifiedClosurePermissions(w, p) {
+		return
+	}
+	columns, err := parsePOAMColumns(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	policy, err := s.loadWorkspacePolicy(r.Context(), p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
 		return
 	}
 	hosts, err := s.store.ListHosts(r.Context(), p.WorkspaceID)
@@ -89,14 +118,14 @@ func (s *Server) handleCompliancePOAMCSV(w http.ResponseWriter, r *http.Request,
 	now := time.Now().UTC()
 	if includeVerified {
 		findings = auth.FilterFindings(findings, auth.HostDetailProjectionFor(p))
-		closures, err := s.buildComplianceClosures(r.Context(), p, hosts)
+		closures, err := s.buildComplianceClosures(r.Context(), p, hosts, policy)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "unable to load compliance data")
 			return
 		}
-		rows := compliance.BuildPOAMRowsWithClosures(hosts, findings, closures, now, s.isKEV)
+		rows := compliance.BuildPOAMRowsWithClosuresAndPolicy(hosts, findings, closures, policy, now, s.isKEV)
 		var buf bytes.Buffer
-		if err := compliance.RenderPOAMCSVWithClosures(&buf, rows); err != nil {
+		if err := compliance.RenderPOAMCSVWithClosuresAndColumns(&buf, rows, columns); err != nil {
 			writeError(w, http.StatusInternalServerError, "unable to render POA&M")
 			return
 		}
@@ -106,9 +135,9 @@ func (s *Server) handleCompliancePOAMCSV(w http.ResponseWriter, r *http.Request,
 		_, _ = w.Write(buf.Bytes())
 		return
 	}
-	rows := compliance.BuildPOAMRows(hosts, findings, now, s.isKEV)
+	rows := compliance.BuildPOAMRowsWithPolicy(hosts, findings, policy, now, s.isKEV)
 	var buf bytes.Buffer
-	if err := compliance.RenderPOAMCSV(&buf, rows); err != nil {
+	if err := compliance.RenderPOAMCSVWithColumns(&buf, rows, columns); err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to render POA&M")
 		return
 	}
@@ -135,13 +164,13 @@ func requireVerifiedClosurePermissions(w http.ResponseWriter, p *auth.Principal)
 	return true
 }
 
-func (s *Server) listAllWorkspaceVerifiedProofs(ctx context.Context, workspaceID string) ([]models.CaseProof, error) {
+func listAllWorkspaceVerifiedProofs(ctx context.Context, st store.Store, workspaceID string) ([]models.CaseProof, error) {
 	const pageSize = 500
 	out := make([]models.CaseProof, 0)
 	var afterVerifiedMs int64
 	afterID := ""
 	for {
-		page, err := s.store.ListWorkspaceVerifiedProofsPage(ctx, workspaceID, afterVerifiedMs, afterID, pageSize)
+		page, err := st.ListWorkspaceVerifiedProofsPage(ctx, workspaceID, afterVerifiedMs, afterID, pageSize)
 		if err != nil {
 			return nil, err
 		}
@@ -155,8 +184,8 @@ func (s *Server) listAllWorkspaceVerifiedProofs(ctx context.Context, workspaceID
 	}
 }
 
-func (s *Server) buildComplianceClosures(ctx context.Context, p *auth.Principal, hosts []models.Host) ([]compliance.VerifiedClosure, error) {
-	proofs, err := s.listAllWorkspaceVerifiedProofs(ctx, p.WorkspaceID)
+func BuildComplianceClosures(ctx context.Context, st store.Store, p *auth.Principal, hosts []models.Host, policy *models.Policy, isKEV func(string) bool) ([]compliance.VerifiedClosure, error) {
+	proofs, err := listAllWorkspaceVerifiedProofs(ctx, st, p.WorkspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +204,7 @@ func (s *Server) buildComplianceClosures(ctx context.Context, p *auth.Principal,
 	out := make([]compliance.VerifiedClosure, 0, len(proofs))
 	appendClosure := func(c models.Case, host models.Host, hostname string, pr models.CaseProof, ch *models.CaseChange, f models.Finding, verifiedAt time.Time) {
 		enriched := []models.Finding{f}
-		analyzer.EnrichFindingsCompliance(enriched, now, s.isKEV)
+		analyzer.EnrichFindingsComplianceWithPolicy(enriched, policy, now, isKEV)
 		ef := enriched[0]
 		var slaDueAt *time.Time
 		if ef.SLADueAt != nil {
@@ -221,7 +250,7 @@ func (s *Server) buildComplianceClosures(ctx context.Context, p *auth.Principal,
 		if cached, ok := changeCache[pr.ChangeID]; ok {
 			ch = cached
 		} else {
-			loaded, err := s.store.GetCaseChange(ctx, p.WorkspaceID, pr.ChangeID)
+			loaded, err := st.GetCaseChange(ctx, p.WorkspaceID, pr.ChangeID)
 			if err == nil {
 				ch = loaded
 			} else if !errors.Is(err, store.ErrNotFound) {
@@ -232,7 +261,7 @@ func (s *Server) buildComplianceClosures(ctx context.Context, p *auth.Principal,
 		if ch == nil || ch.CaseID != pr.CaseID || ch.ID != pr.ChangeID {
 			continue
 		}
-		authorized, err := cases.ProofAuthorizedForPrincipal(ctx, s.store, p, pr, ch)
+		authorized, err := cases.ProofAuthorizedForPrincipal(ctx, st, p, pr, ch)
 		if err != nil {
 			return nil, err
 		}
@@ -241,7 +270,7 @@ func (s *Server) buildComplianceClosures(ctx context.Context, p *auth.Principal,
 		}
 		c, ok := caseCache[pr.CaseID]
 		if !ok {
-			loaded, err := s.store.GetCase(ctx, p.WorkspaceID, pr.CaseID)
+			loaded, err := st.GetCase(ctx, p.WorkspaceID, pr.CaseID)
 			if errors.Is(err, store.ErrNotFound) {
 				caseCache[pr.CaseID] = nil
 				continue
@@ -304,7 +333,7 @@ func (s *Server) buildComplianceClosures(ctx context.Context, p *auth.Principal,
 		for _, findingID := range findingIDs {
 			f := findingCache[findingID]
 			if f == nil {
-				loaded, err := s.store.GetFinding(ctx, p.WorkspaceID, findingID)
+				loaded, err := st.GetFinding(ctx, p.WorkspaceID, findingID)
 				if errors.Is(err, store.ErrNotFound) {
 					findingCache[findingID] = nil
 					continue
@@ -325,6 +354,10 @@ func (s *Server) buildComplianceClosures(ctx context.Context, p *auth.Principal,
 		}
 	}
 	return out, nil
+}
+
+func (s *Server) buildComplianceClosures(ctx context.Context, p *auth.Principal, hosts []models.Host, policy *models.Policy) ([]compliance.VerifiedClosure, error) {
+	return BuildComplianceClosures(ctx, s.store, p, hosts, policy, s.isKEV)
 }
 
 // proofClosureFindingIDs derives closure members from signed proof predicates matched against frozen change predicates.
@@ -398,7 +431,7 @@ func (s *Server) handleComplianceOSCAL(w http.ResponseWriter, r *http.Request, p
 	var data []byte
 	if includeVerified {
 		findings = auth.FilterFindings(findings, auth.HostDetailProjectionFor(p))
-		closures, err := s.buildComplianceClosures(r.Context(), p, hosts)
+		closures, err := s.buildComplianceClosures(r.Context(), p, hosts, &policy)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "unable to load compliance data")
 			return

@@ -364,6 +364,8 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdAudit(cmdArgs, g)
 	case "policy":
 		return a.cmdPolicy(cmdArgs, g)
+	case "config":
+		return a.cmdConfig(cmdArgs, g)
 	case "logs":
 		return a.cmdLogs(cmdArgs, g)
 	case "fim":
@@ -480,6 +482,7 @@ Commands:
     compliance    Show compliance summary or export POA&M/OSCAL
     crypto        Show post-quantum and TLS/SSH crypto posture or export CBOM
     policy        Show or update workspace policy
+    config        Export, validate, or apply declarative config
     advisories    Refresh advisory intel (KEV/EPSS)
 
   Telemetry

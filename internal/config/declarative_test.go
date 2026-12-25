@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -101,7 +102,6 @@ declarative:
     - workspace: "Acme"
       name: "OpenClaw"
       target_type: "openclaw"
-      include_mcp_token: true
       min_severity: "high"
       events: ["runtime_detection"]
       config:
@@ -110,6 +110,7 @@ declarative:
     - workspace: "Acme"
       name: "Hermes"
       target_type: "hermes"
+      include_mcp_token: true
       min_severity: "high"
       config:
         url: "https://hermes.example.com/hook"
@@ -198,7 +199,7 @@ declarative:
 		t.Fatal("OpenClaw wakeup not found")
 	}
 	if openClaw.TargetType != models.WakeupTargetOpenClaw ||
-		!openClaw.IncludeMCPToken ||
+		openClaw.IncludeMCPToken ||
 		openClaw.MinSeverity != models.SeverityHigh ||
 		openClaw.CooldownMinutes != 30 ||
 		openClaw.MaxPerHour != 10 ||
@@ -211,10 +212,8 @@ declarative:
 	if want := []string{models.WakeupEventRuntimeDetection}; !slices.Equal(openClaw.Events, want) {
 		t.Errorf("OpenClaw events = %v, want %v", openClaw.Events, want)
 	}
-	if openClaw.DelegatedByType != models.WakeupDelegatorDeclarative ||
-		openClaw.DelegatedByUserID != "" ||
-		openClaw.DelegatedByKeyID != "" ||
-		!slices.Equal(openClaw.DelegatedPerms, models.ReadOnlyPermissions()) {
+	if openClaw.DelegatedByType != "" || openClaw.DelegatedByUserID != "" ||
+		openClaw.DelegatedByKeyID != "" || len(openClaw.DelegatedPerms) != 0 {
 		t.Errorf("unexpected OpenClaw delegation: type=%q user=%q key=%q perms=%v",
 			openClaw.DelegatedByType, openClaw.DelegatedByUserID, openClaw.DelegatedByKeyID, openClaw.DelegatedPerms)
 	}
@@ -223,14 +222,18 @@ declarative:
 	if hermes == nil {
 		t.Fatal("Hermes wakeup not found")
 	}
-	if hermes.TargetType != models.WakeupTargetHermes || hermes.IncludeMCPToken {
+	if hermes.TargetType != models.WakeupTargetHermes || !hermes.IncludeMCPToken {
 		t.Errorf("unexpected Hermes wakeup: %+v", *hermes)
 	}
 	if got := hermes.Config["secret"]; got != "hermes-secret-16b" {
 		t.Errorf("Hermes secret = %q, want expanded secret", got)
 	}
-	if hermes.DelegatedByType != "" || len(hermes.DelegatedPerms) != 0 {
-		t.Errorf("Hermes delegation = type=%q perms=%v, want empty", hermes.DelegatedByType, hermes.DelegatedPerms)
+	if hermes.DelegatedByType != models.WakeupDelegatorDeclarative ||
+		hermes.DelegatedByUserID != "" ||
+		hermes.DelegatedByKeyID != "" ||
+		!slices.Equal(hermes.DelegatedPerms, models.ReadOnlyPermissions()) {
+		t.Errorf("unexpected Hermes delegation: type=%q user=%q key=%q perms=%v",
+			hermes.DelegatedByType, hermes.DelegatedByUserID, hermes.DelegatedByKeyID, hermes.DelegatedPerms)
 	}
 
 	firstRoleID := role.ID
@@ -532,7 +535,6 @@ declarative:
           - "/srv/canary/etc/passwd"
           - "/srv/canary/../canary/var/log/app.log"
           - ""
-          - "/"
           - "/srv/canary/etc/shadow"
 `
 	cfg, err := LoadHubConfig(writeHubYAML(t, body))
@@ -574,7 +576,7 @@ func TestDeclarativeFapolicydPolicy(t *testing.T) {
 	expandDeclarative(&decl)
 
 	policy := models.DefaultPolicy(models.DefaultWorkspaceID)
-	if err := applyDeclarativePolicy(&policy, decl.Workspaces[0].Policy); err != nil {
+	if err := ApplyDeclarativePolicy(&policy, decl.Workspaces[0].Policy, time.Now().UTC()); err != nil {
 		t.Fatalf("apply valid fapolicyd_policy: %v", err)
 	}
 	if policy.FapolicydPolicy != models.FapolicydPolicyRequired {
@@ -582,7 +584,7 @@ func TestDeclarativeFapolicydPolicy(t *testing.T) {
 	}
 
 	policy = models.DefaultPolicy(models.DefaultWorkspaceID)
-	err := applyDeclarativePolicy(&policy, &DeclarativePolicy{FapolicydPolicy: strPtr("sometimes")})
+	err := ApplyDeclarativePolicy(&policy, &DeclarativePolicy{FapolicydPolicy: strPtr("sometimes")}, time.Now().UTC())
 	if err == nil || !strings.Contains(err.Error(), "invalid fapolicyd_policy") {
 		t.Fatalf("invalid fapolicyd_policy error = %v", err)
 	}
@@ -969,7 +971,7 @@ func TestDeclarativeDefaultAlertSeverityRejectsInvalid(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			policy := models.DefaultPolicy(models.DefaultWorkspaceID)
-			err := applyDeclarativePolicy(&policy, &DeclarativePolicy{DefaultAlertSeverity: strPtr(invalid)})
+			err := ApplyDeclarativePolicy(&policy, &DeclarativePolicy{DefaultAlertSeverity: strPtr(invalid)}, time.Now().UTC())
 			if err == nil || !strings.Contains(err.Error(), "invalid default_alert_severity") {
 				t.Fatalf("error = %v, want invalid default_alert_severity", err)
 			}
@@ -1173,5 +1175,1138 @@ func TestReconcileDeclarativeRoleExpansionRevokesPendingInvites(t *testing.T) {
 	}
 	if _, err := st.GetWorkspaceInviteByHash(ctx, "decl_inv_pending_auditor"); err != nil {
 		t.Fatalf("unrelated auditor invite should remain intact: %v", err)
+	}
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func intPtr(v int) *int {
+	return &v
+}
+
+func TestDeclarativePolicyOptionsMergeAndValidation(t *testing.T) {
+	now := time.Now().UTC()
+	expires := now.Add(24 * time.Hour)
+	ports := []int{8443, 22, 8443}
+	exceptions := []models.ScanException{{
+		ID:          "ex-1",
+		RuleID:      "CVE-2026-0001",
+		PackageName: "openssl",
+		Ecosystem:   "deb",
+		Reason:      "Mitigated by vendor patch window",
+		ExpiresAt:   expires,
+	}}
+	spec := &DeclarativePolicy{
+		EnforceMinAlertSeverity:      boolPtr(true),
+		Storm:                        &DeclarativeStormPolicy{Threshold: intPtr(50)},
+		ScanGate:                     &DeclarativeScanGatePolicy{FailOn: strPtr("medium"), FailOnKEV: boolPtr(true), FailOnUnknown: boolPtr(true), Exceptions: &exceptions},
+		SLADays:                      &DeclarativeSLAPolicy{KEV: intPtr(10), DueSoon: intPtr(5)},
+		AdditionalSensitivePorts:     &ports,
+		SSHFailedThreshold:           intPtr(25),
+		SSHQuietHours:                intPtr(48),
+		RequireSuppressionReason:     boolPtr(true),
+		MaxSuppressionHours:          intPtr(72),
+		VerificationFreshnessMinutes: intPtr(5),
+		NotificationMaxAttempts:      intPtr(3),
+		NotificationRetrySeconds:     intPtr(10),
+	}
+	policy := models.DefaultPolicy(models.DefaultWorkspaceID)
+	if err := ApplyDeclarativePolicy(&policy, spec, now); err != nil {
+		t.Fatalf("apply policy options: %v", err)
+	}
+	if !policy.EnforceMinAlertSeverity || !policy.RequireSuppressionReason {
+		t.Fatalf("bool policy options not applied: %+v", policy.PolicyOptions)
+	}
+	if policy.Storm == nil || policy.Storm.WindowSeconds != 60 || policy.Storm.Threshold != 50 || policy.Storm.PauseSeconds != 900 {
+		t.Fatalf("merged storm = %+v", policy.Storm)
+	}
+	if policy.SLADays == nil || policy.SLADays.KEV != 10 || policy.SLADays.Critical != 30 || policy.SLADays.DueSoon != 5 {
+		t.Fatalf("merged sla = %+v", policy.SLADays)
+	}
+	if policy.ScanGate == nil || policy.ScanGate.FailOn != models.SeverityMedium || !policy.ScanGate.FailOnKEV || !policy.ScanGate.FailOnUnknown || len(policy.ScanGate.Exceptions) != 1 {
+		t.Fatalf("scan gate = %+v", policy.ScanGate)
+	}
+	if want := []int{22, 8443}; !slices.Equal(policy.AdditionalSensitivePorts, want) {
+		t.Fatalf("ports = %v, want %v", policy.AdditionalSensitivePorts, want)
+	}
+	if *policy.SSHFailedThreshold != 25 || *policy.SSHQuietHours != 48 || *policy.MaxSuppressionHours != 72 ||
+		*policy.VerificationFreshnessMinutes != 5 || *policy.NotificationMaxAttempts != 3 || *policy.NotificationRetrySeconds != 10 {
+		t.Fatalf("int policy options = %+v", policy.PolicyOptions)
+	}
+
+	partial := &DeclarativePolicy{
+		Storm:   &DeclarativeStormPolicy{WindowSeconds: intPtr(120)},
+		SLADays: &DeclarativeSLAPolicy{Critical: intPtr(45)},
+	}
+	if err := ApplyDeclarativePolicy(&policy, partial, now); err != nil {
+		t.Fatalf("apply partial options: %v", err)
+	}
+	if policy.Storm.Threshold != 50 || policy.Storm.WindowSeconds != 120 || policy.Storm.PauseSeconds != 900 {
+		t.Fatalf("partial storm = %+v", policy.Storm)
+	}
+	if policy.SLADays.KEV != 10 || policy.SLADays.Critical != 45 || policy.SLADays.DueSoon != 5 {
+		t.Fatalf("partial sla = %+v", policy.SLADays)
+	}
+	if *policy.SSHFailedThreshold != 25 || len(policy.AdditionalSensitivePorts) != 2 {
+		t.Fatalf("omitted options were not preserved: %+v", policy.PolicyOptions)
+	}
+
+	badCases := map[string]*DeclarativePolicy{
+		"storm_zero":               {Storm: &DeclarativeStormPolicy{WindowSeconds: intPtr(0)}},
+		"storm_threshold_low":      {Storm: &DeclarativeStormPolicy{Threshold: intPtr(1)}},
+		"storm_pause_high":         {Storm: &DeclarativeStormPolicy{PauseSeconds: intPtr(86401)}},
+		"scan_gate_bad_fail_on":    {ScanGate: &DeclarativeScanGatePolicy{FailOn: strPtr("bogus")}},
+		"scan_gate_bad_exception":  {ScanGate: &DeclarativeScanGatePolicy{Exceptions: &[]models.ScanException{{ID: "ex", RuleID: "CVE-1", PackageName: "p", Ecosystem: "deb", Reason: "ok", ExpiresAt: now.Add(-time.Hour)}}}},
+		"sla_zero":                 {SLADays: &DeclarativeSLAPolicy{KEV: intPtr(0)}},
+		"sla_due_soon_zero":        {SLADays: &DeclarativeSLAPolicy{DueSoon: intPtr(0)}},
+		"bad_sensitive_port":       {AdditionalSensitivePorts: &[]int{70000}},
+		"ssh_failed_zero":          {SSHFailedThreshold: intPtr(0)},
+		"ssh_quiet_zero":           {SSHQuietHours: intPtr(0)},
+		"max_suppression_negative": {MaxSuppressionHours: intPtr(-1)},
+		"freshness_zero":           {VerificationFreshnessMinutes: intPtr(0)},
+		"freshness_high":           {VerificationFreshnessMinutes: intPtr(16)},
+		"max_attempts_zero":        {NotificationMaxAttempts: intPtr(0)},
+		"max_attempts_high":        {NotificationMaxAttempts: intPtr(11)},
+		"retry_seconds_zero":       {NotificationRetrySeconds: intPtr(0)},
+		"retry_seconds_high":       {NotificationRetrySeconds: intPtr(301)},
+	}
+	for name, spec := range badCases {
+		t.Run(name, func(t *testing.T) {
+			p := models.DefaultPolicy(models.DefaultWorkspaceID)
+			if err := ApplyDeclarativePolicy(&p, spec, now); err == nil {
+				t.Fatalf("expected validation error for %+v", spec)
+			}
+		})
+	}
+}
+
+func TestDeclarativeSharedValidationParity(t *testing.T) {
+	now := time.Now().UTC()
+	policyCases := map[string]*DeclarativePolicy{
+		"invalid_canary_relative": {CanaryPaths: &[]string{"relative/path"}},
+		"invalid_canary_root":     {CanaryPaths: &[]string{"/"}},
+		"invalid_allowlist":       {RuntimeAllowlist: &[]string{"*"}},
+		"untrusted_policy_prompt": {DefaultTriagePrompt: strPtr("{{untrusted}}")},
+	}
+	for name, spec := range policyCases {
+		t.Run(name, func(t *testing.T) {
+			p := models.DefaultPolicy(models.DefaultWorkspaceID)
+			if err := ApplyDeclarativePolicy(&p, spec, now); err == nil {
+				t.Fatalf("expected validation error for %s", name)
+			}
+		})
+	}
+
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	wakeupCases := map[string]DeclarativeConfig{
+		"untrusted_wakeup_prompt": {
+			Wakeups: []DeclarativeWakeup{{
+				Name:       "BadPrompt",
+				TargetType: "hermes",
+				Config:     map[string]string{"url": "https://hermes.example.com/hook", "prompt_template": "{{untrusted}}"},
+			}},
+		},
+		"openclaw_include_mcp_token": {
+			Wakeups: []DeclarativeWakeup{{
+				Name:            "OpenClaw",
+				TargetType:      "openclaw",
+				IncludeMCPToken: boolPtr(true),
+				Config:          map[string]string{"url": "https://openclaw.example.com/hooks/agent"},
+			}},
+		},
+		"wakeup_compact_hermes": {
+			Wakeups: []DeclarativeWakeup{{
+				Name:        "Compacted",
+				TargetType:  "hermes",
+				PayloadMode: strPtr("compact"),
+				Config:      map[string]string{"url": "https://hermes.example.com/hook"},
+			}},
+		},
+		"wakeup_bad_categories": {
+			Wakeups: []DeclarativeWakeup{{
+				Name:       "BadCats",
+				TargetType: "hermes",
+				Categories: &[]models.FindingCategory{"nope"},
+				Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+			}},
+		},
+		"wakeup_bad_timeout": {
+			Wakeups: []DeclarativeWakeup{{
+				Name:           "BadTimeout",
+				TargetType:     "hermes",
+				TimeoutSeconds: intPtr(0),
+				Config:         map[string]string{"url": "https://hermes.example.com/hook"},
+			}},
+		},
+	}
+	for name, decl := range wakeupCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ReconcileDeclarative(ctx, st, decl); err == nil {
+				t.Fatalf("expected validation error for %s", name)
+			}
+		})
+	}
+
+	channelCases := map[string]DeclarativeConfig{
+		"channel_compact_slack": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name:        "Slack",
+				Type:        "slack",
+				PayloadMode: strPtr("compact"),
+				Config:      map[string]string{"webhook_url": "https://hooks.slack.com/services/x"},
+			}},
+		},
+		"channel_bad_payload_mode": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name:        "Hook",
+				Type:        "webhook",
+				PayloadMode: strPtr("tiny"),
+				Config:      map[string]string{"url": "https://hooks.example.com/hook"},
+			}},
+		},
+		"channel_bad_categories": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name:       "Hook",
+				Type:       "webhook",
+				Categories: &[]models.FindingCategory{"nope"},
+				Config:     map[string]string{"url": "https://hooks.example.com/hook"},
+			}},
+		},
+		"channel_bad_cooldown": {
+			AlertChannels: []DeclarativeAlertChannel{{
+				Name:            "Hook",
+				Type:            "webhook",
+				CooldownMinutes: intPtr(43201),
+				Config:          map[string]string{"url": "https://hooks.example.com/hook"},
+			}},
+		},
+	}
+	for name, decl := range channelCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ReconcileDeclarative(ctx, st, decl); err == nil {
+				t.Fatalf("expected validation error for %s", name)
+			}
+		})
+	}
+
+	valid := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{{
+			Name: "Acme",
+			Policy: &DeclarativePolicy{
+				ScanGate: &DeclarativeScanGatePolicy{FailOn: strPtr("high")},
+				SLADays:  &DeclarativeSLAPolicy{KEV: intPtr(15)},
+				Storm:    &DeclarativeStormPolicy{Threshold: intPtr(20)},
+			},
+		}},
+		Roles: []DeclarativeRole{{Workspace: "Acme", Name: "responder", Permissions: []string{"hosts:read"}}},
+		AlertChannels: []DeclarativeAlertChannel{{
+			Workspace:   "Acme",
+			Name:        "Hook",
+			Type:        "webhook",
+			PayloadMode: strPtr("compact"),
+			Config:      map[string]string{"url": "https://hooks.example.com/hook"},
+		}},
+		Wakeups: []DeclarativeWakeup{{
+			Workspace:   "Acme",
+			Name:        "Webhook",
+			TargetType:  "agent_webhook",
+			PayloadMode: strPtr("compact"),
+			Config:      map[string]string{"url": "https://agent.example.com/hook"},
+		}},
+	}
+	if err := ValidateDeclarativeConfig(valid, now); err != nil {
+		t.Fatalf("valid config rejected offline: %v", err)
+	}
+	invalid := DeclarativeConfig{Workspaces: []DeclarativeWorkspace{{
+		Name:   "Bad",
+		Policy: &DeclarativePolicy{SLADays: &DeclarativeSLAPolicy{KEV: intPtr(0)}},
+	}}}
+	if err := ValidateDeclarativeConfig(invalid, now); err == nil {
+		t.Fatal("invalid config accepted offline")
+	}
+}
+
+func TestReconcileDeclarativePreservesOmittedRouteAndThreshold(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	cats := []models.FindingCategory{models.CategoryCVE}
+	tags := map[string]string{"env": "prod"}
+	decl := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{{
+			Name:   "Acme",
+			Policy: &DeclarativePolicy{DefaultAlertSeverity: strPtr("high")},
+		}},
+		AlertChannels: []DeclarativeAlertChannel{{
+			Workspace:       "Acme",
+			Name:            "Hook",
+			Type:            "webhook",
+			MinSeverity:     "low",
+			HostTags:        &tags,
+			Categories:      &cats,
+			CooldownMinutes: intPtr(5),
+			TimeoutSeconds:  intPtr(15),
+			PayloadMode:     strPtr("compact"),
+			Config:          map[string]string{"url": "https://hooks.example.com/hook"},
+		}},
+		Wakeups: []DeclarativeWakeup{{
+			Workspace:       "Acme",
+			Name:            "Hermes",
+			TargetType:      "hermes",
+			MinSeverity:     "critical",
+			Events:          []string{models.WakeupEventRuntimeDetection},
+			CooldownMinutes: intPtr(5),
+			MaxPerHour:      intPtr(3),
+			RepeatMode:      "once",
+			HostTags:        &tags,
+			Categories:      &cats,
+			TimeoutSeconds:  intPtr(15),
+			PayloadMode:     strPtr("standard"),
+			Config:          map[string]string{"url": "https://hermes.example.com/hook"},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+
+	decl.Workspaces[0].Policy.DefaultAlertSeverity = strPtr("critical")
+	decl.AlertChannels[0].MinSeverity = ""
+	decl.AlertChannels[0].HostTags = nil
+	decl.AlertChannels[0].Categories = nil
+	decl.AlertChannels[0].CooldownMinutes = nil
+	decl.AlertChannels[0].TimeoutSeconds = nil
+	decl.AlertChannels[0].PayloadMode = nil
+	decl.AlertChannels[0].Config = nil
+	decl.Wakeups[0].MinSeverity = ""
+	decl.Wakeups[0].Events = nil
+	decl.Wakeups[0].CooldownMinutes = nil
+	decl.Wakeups[0].MaxPerHour = nil
+	decl.Wakeups[0].RepeatMode = ""
+	decl.Wakeups[0].HostTags = nil
+	decl.Wakeups[0].Categories = nil
+	decl.Wakeups[0].TimeoutSeconds = nil
+	decl.Wakeups[0].PayloadMode = nil
+	decl.Wakeups[0].Config = nil
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("update reconcile: %v", err)
+	}
+
+	channels, err := st.ListAlertChannels(ctx, "ws_acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := findAlertChannelByName(channels, "Hook")
+	if channel == nil {
+		t.Fatal("Hook channel not found")
+	}
+	if channel.MinSeverity != models.SeverityLow || channel.CooldownMinutes == nil || *channel.CooldownMinutes != 5 ||
+		channel.TimeoutSeconds == nil || *channel.TimeoutSeconds != 15 || channel.PayloadMode != "compact" ||
+		channel.HostTags["env"] != "prod" || !slices.Equal(channel.Categories, cats) ||
+		channel.Config["url"] != "https://hooks.example.com/hook" {
+		t.Fatalf("channel omitted fields not preserved: %+v", channel)
+	}
+
+	wakeups, err := st.ListAgentWakeups(ctx, "ws_acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wakeup := findWakeupByName(wakeups, "Hermes")
+	if wakeup == nil {
+		t.Fatal("Hermes wakeup not found")
+	}
+	if wakeup.MinSeverity != models.SeverityCritical || wakeup.CooldownMinutes != 5 || wakeup.MaxPerHour != 3 ||
+		wakeup.RepeatMode != models.WakeupRepeatOnce || !slices.Equal(wakeup.Events, []string{models.WakeupEventRuntimeDetection}) ||
+		wakeup.HostTags["env"] != "prod" || !slices.Equal(wakeup.Categories, cats) ||
+		wakeup.TimeoutSeconds == nil || *wakeup.TimeoutSeconds != 15 || wakeup.PayloadMode != "standard" {
+		t.Fatalf("wakeup omitted fields not preserved: %+v", *wakeup)
+	}
+
+	emptyTags := map[string]string{}
+	emptyCats := []models.FindingCategory{}
+	decl.AlertChannels[0].HostTags = &emptyTags
+	decl.AlertChannels[0].Categories = &emptyCats
+	decl.Wakeups[0].HostTags = &emptyTags
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("clear selectors reconcile: %v", err)
+	}
+	channels, err = st.ListAlertChannels(ctx, "ws_acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel = findAlertChannelByName(channels, "Hook")
+	if channel == nil || len(channel.HostTags) != 0 || len(channel.Categories) != 0 || channel.CooldownMinutes == nil || *channel.CooldownMinutes != 5 {
+		t.Fatalf("explicit empty route fields were not cleared: %+v", channel)
+	}
+	wakeups, err = st.ListAgentWakeups(ctx, "ws_acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wakeup = findWakeupByName(wakeups, "Hermes")
+	if wakeup == nil || len(wakeup.HostTags) != 0 || !slices.Equal(wakeup.Categories, cats) {
+		t.Fatalf("wakeup explicit empty host_tags not cleared or omitted categories lost: %+v", wakeup)
+	}
+}
+
+func TestReconcileDeclarativeRedactedRoundTripSafety(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	decl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{{
+			Name:   "PagerDuty",
+			Type:   "pagerduty",
+			Config: map[string]string{"routing_key": "pd-secret"},
+		}},
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "Hermes",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "hermes-secret-16b"},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	decl.AlertChannels[0].Config = map[string]string{"routing_key": secret.Masked}
+	decl.Wakeups[0].Config = map[string]string{"url": "https://hermes.example.com/hook", "secret": secret.Mask("hermes-secret-16b", 4)}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("masked update reconcile: %v", err)
+	}
+	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch := findAlertChannelByName(channels, "PagerDuty"); ch == nil || ch.Config["routing_key"] != "pd-secret" {
+		t.Fatalf("masked channel secret was not preserved: %+v", ch)
+	}
+	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wk := findWakeupByName(wakeups, "Hermes"); wk == nil || wk.Config["secret"] != "hermes-secret-16b" {
+		t.Fatalf("masked wakeup secret was not preserved: %+v", wk)
+	}
+
+	decl.AlertChannels[0].Config = map[string]string{"routing_key": secret.Masked, "token": secret.Masked}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+		t.Fatalf("masked secret without existing value error = %v", err)
+	}
+
+	newDecl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{{
+			Name:   "NewMasked",
+			Type:   "pagerduty",
+			Config: map[string]string{"routing_key": secret.Masked},
+		}},
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "NewMasked",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook", "token": secret.Masked},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, newDecl); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+		t.Fatalf("new masked secret error = %v", err)
+	}
+}
+
+func TestReconcileDeclarativeCompliancePolicyChangedWorkspaces(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	decl := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{{
+			ID:     "ws_acme",
+			Name:   "Acme",
+			Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")},
+		}},
+	}
+	report, err := ReconcileDeclarative(ctx, st, decl)
+	if err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	if len(report.CompliancePolicyChangedWorkspaces) != 0 {
+		t.Fatalf("non-compliance policy change reported: %v", report.CompliancePolicyChangedWorkspaces)
+	}
+
+	decl.Workspaces[0].Policy = &DeclarativePolicy{ComplianceBaseline: strPtr("fedramp_moderate")}
+	report, err = ReconcileDeclarative(ctx, st, decl)
+	if err != nil {
+		t.Fatalf("compliance reconcile: %v", err)
+	}
+	if want := []string{"ws_acme"}; !slices.Equal(report.CompliancePolicyChangedWorkspaces, want) {
+		t.Fatalf("compliance changed = %v, want %v", report.CompliancePolicyChangedWorkspaces, want)
+	}
+
+	report, err = ReconcileDeclarative(ctx, st, decl)
+	if err != nil {
+		t.Fatalf("unchanged reconcile: %v", err)
+	}
+	if len(report.CompliancePolicyChangedWorkspaces) != 0 {
+		t.Fatalf("unchanged compliance policy reported: %v", report.CompliancePolicyChangedWorkspaces)
+	}
+
+	decl.Workspaces[0].Policy = &DeclarativePolicy{ComplianceBaseline: strPtr("fedramp_moderate"), CertWarnDays: intPtr(21)}
+	report, err = ReconcileDeclarative(ctx, st, decl)
+	if err != nil {
+		t.Fatalf("cert window reconcile: %v", err)
+	}
+	if want := []string{"ws_acme"}; !slices.Equal(report.CompliancePolicyChangedWorkspaces, want) {
+		t.Fatalf("cert change not reported: %v", report.CompliancePolicyChangedWorkspaces)
+	}
+}
+
+func TestExpandDeclarativeNewStringFields(t *testing.T) {
+	t.Setenv("SCAN_FAIL_ON", "medium")
+	t.Setenv("SCAN_REASON", "approved exception")
+	t.Setenv("SCAN_PKG", "openssl")
+	t.Setenv("ROUTE_MODE", "compact")
+	t.Setenv("HOST_ENV", "prod")
+	decl := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{{
+			Name: "Acme",
+			Policy: &DeclarativePolicy{ScanGate: &DeclarativeScanGatePolicy{
+				FailOn: strPtr("${SCAN_FAIL_ON}"),
+				Exceptions: &[]models.ScanException{{
+					ID:          "ex-${SCAN_PKG}",
+					RuleID:      "CVE-1",
+					PackageName: "${SCAN_PKG}",
+					Ecosystem:   "deb",
+					Reason:      "${SCAN_REASON}",
+				}},
+			}},
+		}},
+		AlertChannels: []DeclarativeAlertChannel{{
+			Name:        "Hook",
+			Type:        "webhook",
+			PayloadMode: strPtr("${ROUTE_MODE}"),
+			HostTags:    &map[string]string{"env": "${HOST_ENV}"},
+		}},
+		Wakeups: []DeclarativeWakeup{{
+			Name:        "Hermes",
+			TargetType:  "hermes",
+			PayloadMode: strPtr("${ROUTE_MODE}"),
+			HostTags:    &map[string]string{"env": "${HOST_ENV}"},
+		}},
+	}
+	ExpandDeclarative(&decl)
+	sg := decl.Workspaces[0].Policy.ScanGate
+	if *sg.FailOn != "medium" || (*sg.Exceptions)[0].ID != "ex-openssl" || (*sg.Exceptions)[0].PackageName != "openssl" || (*sg.Exceptions)[0].Reason != "approved exception" {
+		t.Fatalf("scan gate strings not expanded: %+v", (*sg.Exceptions)[0])
+	}
+	if *decl.AlertChannels[0].PayloadMode != "compact" || (*decl.AlertChannels[0].HostTags)["env"] != "prod" {
+		t.Fatalf("channel strings not expanded: %+v", decl.AlertChannels[0])
+	}
+	if *decl.Wakeups[0].PayloadMode != "compact" || (*decl.Wakeups[0].HostTags)["env"] != "prod" {
+		t.Fatalf("wakeup strings not expanded: %+v", decl.Wakeups[0])
+	}
+}
+
+func TestDeclarativeScanGateExplicitEmptyExceptionsClears(t *testing.T) {
+	now := time.Now().UTC()
+	policy := models.DefaultPolicy(models.DefaultWorkspaceID)
+	policy.ScanGate = &models.ScanGatePolicy{
+		FailOn:        models.SeverityHigh,
+		FailOnUnknown: true,
+		Exceptions: []models.ScanException{{
+			ID:          "ex-1",
+			RuleID:      "CVE-2026-0001",
+			PackageName: "openssl",
+			Ecosystem:   "deb",
+			Reason:      "Mitigated by vendor patch window",
+			ExpiresAt:   now.Add(24 * time.Hour),
+		}},
+	}
+	empty := []models.ScanException{}
+	if err := ApplyDeclarativePolicy(&policy, &DeclarativePolicy{ScanGate: &DeclarativeScanGatePolicy{Exceptions: &empty}}, now); err != nil {
+		t.Fatalf("apply explicit empty exceptions: %v", err)
+	}
+	if policy.ScanGate == nil || policy.ScanGate.Exceptions == nil || len(policy.ScanGate.Exceptions) != 0 {
+		t.Fatalf("scan gate exceptions = %#v, want non-nil empty slice", policy.ScanGate)
+	}
+}
+
+func TestDeclarativeScanGatePartialDefaultsFailOnUnknown(t *testing.T) {
+	policy := models.DefaultPolicy(models.DefaultWorkspaceID)
+	if err := ApplyDeclarativePolicy(&policy, &DeclarativePolicy{ScanGate: &DeclarativeScanGatePolicy{FailOn: strPtr("critical")}}, time.Now().UTC()); err != nil {
+		t.Fatalf("apply partial scan gate: %v", err)
+	}
+	sg := policy.ScanGate
+	if sg == nil || sg.FailOn != models.SeverityCritical || !sg.FailOnUnknown || sg.FailOnKEV {
+		t.Fatalf("partial scan gate = %+v, want fail_on critical, fail_on_unknown true", sg)
+	}
+}
+
+func TestReconcileDeclarativePreservesDisabledEnabledOnUpdate(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	decl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{{
+			Name:    "Hook",
+			Type:    "webhook",
+			Enabled: boolPtr(false),
+			Config:  map[string]string{"url": "https://hooks.example.com/hook"},
+		}},
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "Wake",
+			TargetType: "hermes",
+			Enabled:    boolPtr(false),
+			Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+
+	decl.AlertChannels[0].Enabled = nil
+	decl.AlertChannels[0].MinSeverity = "low"
+	decl.AlertChannels = append(decl.AlertChannels, DeclarativeAlertChannel{
+		Name:   "NewHook",
+		Type:   "webhook",
+		Config: map[string]string{"url": "https://hooks.example.com/new"},
+	})
+	decl.Wakeups[0].Enabled = nil
+	decl.Wakeups[0].MinSeverity = "low"
+	decl.Wakeups = append(decl.Wakeups, DeclarativeWakeup{
+		Name:       "NewWake",
+		TargetType: "hermes",
+		Config:     map[string]string{"url": "https://hermes.example.com/new"},
+	})
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("update reconcile: %v", err)
+	}
+
+	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hook := findAlertChannelByName(channels, "Hook"); hook == nil || hook.Enabled {
+		t.Fatalf("disabled channel was reactivated: %+v", hook)
+	}
+	if newHook := findAlertChannelByName(channels, "NewHook"); newHook == nil || !newHook.Enabled {
+		t.Fatalf("new channel with omitted enabled not enabled by default: %+v", newHook)
+	}
+	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wake := findWakeupByName(wakeups, "Wake"); wake == nil || wake.Enabled {
+		t.Fatalf("disabled wakeup was reactivated: %+v", wake)
+	}
+	if newWake := findWakeupByName(wakeups, "NewWake"); newWake == nil || !newWake.Enabled {
+		t.Fatalf("new wakeup with omitted enabled not enabled by default: %+v", newWake)
+	}
+}
+
+type declarativeFailingStore struct {
+	*sqlite.SQLiteStore
+	failOp string
+}
+
+func (s declarativeFailingStore) CreateWorkspaceRole(ctx context.Context, role models.WorkspaceRole) error {
+	if s.failOp == "role" {
+		return errors.New("injected role failure")
+	}
+	return s.SQLiteStore.CreateWorkspaceRole(ctx, role)
+}
+
+func (s declarativeFailingStore) UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error {
+	if s.failOp == "channel" {
+		return errors.New("injected channel failure")
+	}
+	return s.SQLiteStore.UpsertAlertChannel(ctx, ch)
+}
+
+func (s declarativeFailingStore) UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error {
+	if s.failOp == "wakeup" {
+		return errors.New("injected wakeup failure")
+	}
+	return s.SQLiteStore.UpsertAgentWakeup(ctx, wakeup)
+}
+
+type declarativeCancelStore struct {
+	*sqlite.SQLiteStore
+	cancel context.CancelFunc
+}
+
+func (s declarativeCancelStore) CreateWorkspaceRole(ctx context.Context, role models.WorkspaceRole) error {
+	s.cancel()
+	return ctx.Err()
+}
+
+func TestReconcileDeclarativeRollsBackPolicyAfterContextCancel(t *testing.T) {
+	ctx := context.Background()
+	st := openDeclarativeStore(t)
+	initial := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{{
+			ID:     "ws_acme",
+			Name:   "Acme",
+			Policy: &DeclarativePolicy{ComplianceBaseline: strPtr("standard")},
+		}},
+	}
+	if _, err := ReconcileDeclarative(ctx, st, initial); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	updated := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{{
+			ID:     "ws_acme",
+			Name:   "Acme",
+			Policy: &DeclarativePolicy{ComplianceBaseline: strPtr("fedramp_moderate")},
+		}},
+		Roles: []DeclarativeRole{{
+			Workspace:   "ws_acme",
+			Name:        "responder",
+			Permissions: []string{"hosts:read"},
+		}},
+	}
+	report, err := ReconcileDeclarative(runCtx, declarativeCancelStore{SQLiteStore: st, cancel: cancel}, updated)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if report.PreviousPolicies == nil || report.PreviousPolicies["ws_acme"].ComplianceBaseline != models.BaselineStandard {
+		t.Fatalf("previous policies = %+v, want ws_acme standard baseline", report.PreviousPolicies)
+	}
+	after, err := st.GetPolicy(ctx, "ws_acme")
+	if err != nil {
+		t.Fatalf("get policy after rolled back cancel: %v", err)
+	}
+	if after.ComplianceBaseline != models.BaselineStandard {
+		t.Fatalf("policy not rolled back after cancel: baseline = %q, want %q", after.ComplianceBaseline, models.BaselineStandard)
+	}
+}
+
+func TestDeclarativeRejectsDuplicateWorkspaceNamesBeforeWrites(t *testing.T) {
+	decl := DeclarativeConfig{
+		Workspaces: []DeclarativeWorkspace{
+			{ID: "ws_a", Name: "Prod", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")}},
+			{ID: "ws_b", Name: "prod", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("high")}},
+		},
+	}
+	if err := ValidateDeclarativeConfig(decl, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "duplicate workspace name") {
+		t.Fatalf("ValidateDeclarativeConfig error = %v, want duplicate workspace name", err)
+	}
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	if _, err := ReconcileDeclarative(ctx, st, decl); err == nil || !strings.Contains(err.Error(), "duplicate workspace name") {
+		t.Fatalf("ReconcileDeclarative error = %v, want duplicate workspace name", err)
+	}
+	for _, wsID := range []string{"ws_a", "ws_b"} {
+		if _, err := st.GetWorkspace(ctx, wsID); !errors.Is(err, models.ErrNotFound) {
+			t.Fatalf("workspace %s written despite duplicate name error: %v", wsID, err)
+		}
+	}
+}
+
+func TestReconcileDeclarativeRollsBackPolicyOnLaterWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	for _, failOp := range []string{"role", "channel", "wakeup"} {
+		t.Run(failOp, func(t *testing.T) {
+			st := openDeclarativeStore(t)
+			initial := DeclarativeConfig{
+				Workspaces: []DeclarativeWorkspace{{
+					ID:     "ws_acme",
+					Name:   "Acme",
+					Policy: &DeclarativePolicy{ComplianceBaseline: strPtr("standard")},
+				}},
+			}
+			if _, err := ReconcileDeclarative(ctx, st, initial); err != nil {
+				t.Fatalf("initial reconcile: %v", err)
+			}
+			updated := DeclarativeConfig{
+				Workspaces: []DeclarativeWorkspace{{
+					ID:     "ws_acme",
+					Name:   "Acme",
+					Policy: &DeclarativePolicy{ComplianceBaseline: strPtr("fedramp_moderate")},
+				}},
+				Roles: []DeclarativeRole{{
+					Workspace:   "ws_acme",
+					Name:        "responder",
+					Permissions: []string{"hosts:read"},
+				}},
+				AlertChannels: []DeclarativeAlertChannel{{
+					Workspace: "ws_acme",
+					Name:      "Hook",
+					Type:      "webhook",
+					Config:    map[string]string{"url": "https://hooks.example.com/hook"},
+				}},
+				Wakeups: []DeclarativeWakeup{{
+					Workspace:  "ws_acme",
+					Name:       "Wake",
+					TargetType: "hermes",
+					Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+				}},
+			}
+			report, err := ReconcileDeclarative(ctx, declarativeFailingStore{SQLiteStore: st, failOp: failOp}, updated)
+			if err == nil || !strings.Contains(err.Error(), "injected "+failOp+" failure") {
+				t.Fatalf("error = %v, want injected %s failure", err, failOp)
+			}
+			if report.PreviousPolicies == nil || report.PreviousPolicies["ws_acme"].ComplianceBaseline != models.BaselineStandard {
+				t.Fatalf("previous policies = %+v, want ws_acme standard baseline", report.PreviousPolicies)
+			}
+			after, err := st.GetPolicy(ctx, "ws_acme")
+			if err != nil {
+				t.Fatalf("get policy after rollback: %v", err)
+			}
+			if after.ComplianceBaseline != models.BaselineStandard {
+				t.Fatalf("policy not rolled back: baseline = %q, want %q", after.ComplianceBaseline, models.BaselineStandard)
+			}
+		})
+	}
+}
+
+func TestDeclarativeRejectsDuplicateDeclarationsBeforeWrites(t *testing.T) {
+	cases := map[string]struct {
+		decl DeclarativeConfig
+		want string
+	}{
+		"workspace": {
+			decl: DeclarativeConfig{
+				Workspaces: []DeclarativeWorkspace{
+					{ID: "ws_acme", Name: "Acme", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")}},
+					{ID: "WS_ACME", Name: "Acme Two"},
+				},
+			},
+			want: "duplicate workspace",
+		},
+		"role": {
+			decl: DeclarativeConfig{
+				Workspaces: []DeclarativeWorkspace{{Name: "Acme", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")}}},
+				Roles: []DeclarativeRole{
+					{Workspace: "Acme", Name: "Responder", Permissions: []string{"hosts:read"}},
+					{Workspace: "Acme", Name: "responder", Permissions: []string{"findings:read"}},
+				},
+			},
+			want: "duplicate role",
+		},
+		"channel": {
+			decl: DeclarativeConfig{
+				Workspaces: []DeclarativeWorkspace{{Name: "Acme", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")}}},
+				AlertChannels: []DeclarativeAlertChannel{
+					{Workspace: "Acme", Name: "Hook", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/hook"}},
+					{Workspace: "Acme", Name: " hook ", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/hook2"}},
+				},
+			},
+			want: "duplicate alert channel",
+		},
+		"wakeup": {
+			decl: DeclarativeConfig{
+				Workspaces: []DeclarativeWorkspace{{Name: "Acme", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")}}},
+				Wakeups: []DeclarativeWakeup{
+					{Workspace: "Acme", Name: "Wake", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/hook"}},
+					{Workspace: "Acme", Name: " wake ", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/hook2"}},
+				},
+			},
+			want: "duplicate wakeup",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateDeclarativeConfig(tc.decl, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ValidateDeclarativeConfig error = %v, want %q", err, tc.want)
+			}
+			st := openDeclarativeStore(t)
+			ctx := context.Background()
+			if _, err := ReconcileDeclarative(ctx, st, tc.decl); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ReconcileDeclarative error = %v, want %q", err, tc.want)
+			}
+			if _, err := st.GetWorkspace(ctx, "ws_acme"); !errors.Is(err, models.ErrNotFound) {
+				t.Fatalf("workspace written despite duplicate validation error: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateDeclarativeConfigOfflineParity(t *testing.T) {
+	now := time.Now().UTC()
+	for _, ref := range []string{"ws_default", "default"} {
+		decl := DeclarativeConfig{
+			Roles: []DeclarativeRole{{Workspace: ref, Name: "responder", Permissions: []string{"hosts:read"}}},
+		}
+		if err := ValidateDeclarativeConfig(decl, now); err != nil {
+			t.Fatalf("explicit default workspace ref %q rejected offline: %v", ref, err)
+		}
+	}
+
+	httpToken := DeclarativeConfig{
+		Wakeups: []DeclarativeWakeup{{
+			Name:            "TokenHTTP",
+			TargetType:      "hermes",
+			IncludeMCPToken: boolPtr(true),
+			Config:          map[string]string{"url": "http://hermes.example.com/hook"},
+		}},
+	}
+	if err := ValidateDeclarativeConfig(httpToken, now); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("non-HTTPS token-bearing wakeup error = %v, want HTTPS requirement", err)
+	}
+
+	secretValue := strings.Repeat("s", 16)
+	padded := DeclarativeConfig{
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "PaddedSecret",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "  " + secretValue + "  "},
+		}},
+	}
+	if err := ValidateDeclarativeConfig(padded, now); err != nil {
+		t.Fatalf("whitespace-padded wakeup secret rejected offline: %v", err)
+	}
+	shortPadded := DeclarativeConfig{
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "ShortPadded",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "  " + strings.Repeat("s", 15) + "  "},
+		}},
+	}
+	if err := ValidateDeclarativeConfig(shortPadded, now); err == nil || !strings.Contains(err.Error(), "at least 16 bytes") {
+		t.Fatalf("short padded secret error = %v, want trimmed HMAC length error", err)
+	}
+
+	st := openDeclarativeStore(t)
+	webhookSecret := strings.Repeat("w", 20)
+	decl := DeclarativeConfig{
+		Wakeups: []DeclarativeWakeup{{
+			Name:       "PaddedSecret",
+			TargetType: "hermes",
+			Config: map[string]string{
+				"url":            "https://hermes.example.com/hook",
+				"secret":         "  " + secretValue + "  ",
+				"webhook_secret": "\t" + webhookSecret + "\n",
+			},
+		}},
+	}
+	if _, err := ReconcileDeclarative(context.Background(), st, decl); err != nil {
+		t.Fatalf("reconcile padded secrets: %v", err)
+	}
+	wakeups, err := st.ListAgentWakeups(context.Background(), models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wakeup := findWakeupByName(wakeups, "PaddedSecret")
+	if wakeup == nil {
+		t.Fatal("PaddedSecret wakeup not found")
+	}
+	if got := wakeup.Config["secret"]; got != secretValue {
+		t.Errorf("secret = %q, want trimmed %q", got, secretValue)
+	}
+	if got := wakeup.Config["webhook_secret"]; got != webhookSecret {
+		t.Errorf("webhook_secret = %q, want trimmed %q", got, webhookSecret)
+	}
+}
+
+func TestDeclarativePolicyUpdateIgnoresExpiredInheritedExceptions(t *testing.T) {
+	now := time.Now().UTC()
+	expired := []models.ScanException{{
+		ID:          "ex-expired",
+		RuleID:      "CVE-2026-0001",
+		PackageName: "openssl",
+		Ecosystem:   "deb",
+		Reason:      "Expired exception",
+		ExpiresAt:   now.Add(-time.Hour),
+	}}
+	cases := map[string]*DeclarativePolicy{
+		"sla_days": {SLADays: &DeclarativeSLAPolicy{KEV: intPtr(15)}},
+		"scan_gate_fail_on": {
+			ScanGate: &DeclarativeScanGatePolicy{FailOn: strPtr("critical")},
+		},
+	}
+	for name, spec := range cases {
+		t.Run(name, func(t *testing.T) {
+			st := openDeclarativeStore(t)
+			ctx := context.Background()
+			policy, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
+			if err != nil {
+				t.Fatalf("get policy: %v", err)
+			}
+			policy.ScanGate = &models.ScanGatePolicy{FailOn: models.SeverityHigh, FailOnUnknown: true, Exceptions: expired}
+			if err := st.UpsertPolicy(ctx, *policy); err != nil {
+				t.Fatalf("seed expired exception policy: %v", err)
+			}
+			decl := DeclarativeConfig{
+				Workspaces: []DeclarativeWorkspace{{
+					ID:     models.DefaultWorkspaceID,
+					Name:   "Default",
+					Policy: spec,
+				}},
+			}
+			if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+				t.Fatalf("policy update with expired inherited exception failed: %v", err)
+			}
+			updated, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
+			if err != nil {
+				t.Fatalf("get updated policy: %v", err)
+			}
+			if name == "sla_days" {
+				if updated.SLADays == nil || updated.SLADays.KEV != 15 {
+					t.Fatalf("sla_days = %+v, want kev 15", updated.SLADays)
+				}
+			} else {
+				if updated.ScanGate == nil || updated.ScanGate.FailOn != models.SeverityCritical {
+					t.Fatalf("scan_gate = %+v, want fail_on critical", updated.ScanGate)
+				}
+			}
+			if updated.ScanGate == nil || len(updated.ScanGate.Exceptions) != 1 || updated.ScanGate.Exceptions[0].ID != "ex-expired" {
+				t.Fatalf("inherited exception lost: %+v", updated.ScanGate)
+			}
+		})
+	}
+}
+
+func TestDeclarativeRejectsWorkspaceAliasConflictsBeforeWrites(t *testing.T) {
+	cases := map[string]DeclarativeConfig{
+		"name_matches_later_id": {Workspaces: []DeclarativeWorkspace{
+			{ID: "ws_a", Name: "ws_b"},
+			{ID: "ws_b", Name: "Beta"},
+		}},
+		"later_name_matches_earlier_id": {Workspaces: []DeclarativeWorkspace{
+			{ID: "ws_b", Name: "Beta"},
+			{ID: "ws_a", Name: "ws_b"},
+		}},
+	}
+	for name, decl := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateDeclarativeConfig(decl, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "alias") {
+				t.Fatalf("ValidateDeclarativeConfig error = %v, want alias conflict", err)
+			}
+			st := openDeclarativeStore(t)
+			ctx := context.Background()
+			if _, err := ReconcileDeclarative(ctx, st, decl); err == nil || !strings.Contains(err.Error(), "alias") {
+				t.Fatalf("ReconcileDeclarative error = %v, want alias conflict", err)
+			}
+			for _, wsID := range []string{"ws_a", "ws_b"} {
+				if _, err := st.GetWorkspace(ctx, wsID); !errors.Is(err, models.ErrNotFound) {
+					t.Fatalf("workspace %s written despite alias conflict: %v", wsID, err)
+				}
+			}
+		})
+	}
+}
+
+func TestExpandDeclarativeRejectsUnsetSecretEnvRefs(t *testing.T) {
+	const (
+		unsetSecretVar = "VULNFROG_TEST_DECLARATIVE_UNSET_SECRET"
+		unsetTokenVar  = "VULNFROG_TEST_DECLARATIVE_UNSET_TOKEN"
+	)
+	for _, name := range []string{unsetSecretVar, unsetTokenVar} {
+		t.Setenv(name, "placeholder")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := map[string]DeclarativeConfig{
+		"alert_channel_routing_key": {AlertChannels: []DeclarativeAlertChannel{{
+			Name:   "PagerDuty",
+			Type:   "pagerduty",
+			Config: map[string]string{"routing_key": "${" + unsetSecretVar + "}"},
+		}}},
+		"wakeup_token": {Wakeups: []DeclarativeWakeup{{
+			Name:       "Hermes",
+			TargetType: "hermes",
+			Config:     map[string]string{"url": "https://hermes.example.com/hook", "token": "${" + unsetTokenVar + "}"},
+		}}},
+	}
+	for name, decl := range cases {
+		t.Run(name, func(t *testing.T) {
+			expandDeclarative(&decl)
+			if err := ValidateDeclarativeConfig(decl, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+				t.Fatalf("ValidateDeclarativeConfig error = %v, want unresolved masked secret", err)
+			}
+			st := openDeclarativeStore(t)
+			ctx := context.Background()
+			if _, err := ReconcileDeclarative(ctx, st, decl); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+				t.Fatalf("ReconcileDeclarative error = %v, want unresolved masked secret", err)
+			}
+			channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(channels) != 0 {
+				t.Fatalf("alert channels written despite unresolved env secret: %+v", channels)
+			}
+			wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(wakeups) != 0 {
+				t.Fatalf("wakeups written despite unresolved env secret: %+v", wakeups)
+			}
+		})
+	}
+}
+
+func TestExpandDeclarativeUnsetNonSecretEnvExpandsNormally(t *testing.T) {
+	const unsetVar = "VULNFROG_TEST_DECLARATIVE_UNSET_NONSECRET"
+	t.Setenv(unsetVar, "placeholder")
+	if err := os.Unsetenv(unsetVar); err != nil {
+		t.Fatal(err)
+	}
+	decl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{{
+			Name: "PagerDuty",
+			Type: "pagerduty",
+			Config: map[string]string{
+				"routing_key": "${" + unsetVar + "}",
+				"endpoint":    "https://${" + unsetVar + "}.example.com",
+			},
+		}},
+	}
+	ExpandDeclarative(&decl)
+	cfg := decl.AlertChannels[0].Config
+	if got := cfg["routing_key"]; got != secret.MaskedPrefix+"unresolved_env" {
+		t.Fatalf("routing_key = %q, want unresolved marker", got)
+	}
+	if got := cfg["endpoint"]; got != "https://.example.com" {
+		t.Fatalf("endpoint = %q, want normal env expansion", got)
+	}
+}
+
+func TestExpandDeclarativeSecretEnvFallbackAndExistingResource(t *testing.T) {
+	const (
+		setVar   = "VULNFROG_TEST_SET_SECRET"
+		unsetVar = "VULNFROG_TEST_UNSET_SECRET"
+	)
+	t.Setenv(setVar, "primary-secret-value")
+	t.Setenv(unsetVar, "tmp")
+	if err := os.Unsetenv(unsetVar); err != nil {
+		t.Fatal(err)
+	}
+
+	decl := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{
+			{Name: "WithDefault", Type: "pagerduty", Config: map[string]string{"routing_key": "${" + unsetVar + ":-fallback-routing-key}"}},
+			{Name: "PrimarySet", Type: "pagerduty", Config: map[string]string{"routing_key": "${" + setVar + ":-${" + unsetVar + "}}"}},
+		},
+	}
+	ExpandDeclarative(&decl)
+	if got := decl.AlertChannels[0].Config["routing_key"]; got != "fallback-routing-key" {
+		t.Fatalf("fallback routing_key = %q, want fallback-routing-key", got)
+	}
+	if got := decl.AlertChannels[1].Config["routing_key"]; got != "primary-secret-value" {
+		t.Fatalf("primary routing_key = %q, want primary-secret-value", got)
+	}
+
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("seed reconcile: %v", err)
+	}
+	update := DeclarativeConfig{
+		AlertChannels: []DeclarativeAlertChannel{
+			{Name: "WithDefault", Type: "pagerduty", Config: map[string]string{"routing_key": "${" + unsetVar + "}"}},
+		},
+	}
+	ExpandDeclarative(&update)
+	if _, err := ReconcileDeclarative(ctx, st, update); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+		t.Fatalf("existing resource unset secret error = %v, want unresolved masked secret", err)
+	}
+	for _, expr := range []string{"${" + unsetVar + ":-}", "${" + unsetVar + ":-${" + unsetVar + ":-}}"} {
+		emptyFB := DeclarativeConfig{AlertChannels: []DeclarativeAlertChannel{{Name: "EmptyFB", Type: "pagerduty", Config: map[string]string{"routing_key": expr}}}}
+		ExpandDeclarative(&emptyFB)
+		if err := ValidateDeclarativeConfig(emptyFB, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+			t.Fatalf("empty fallback %q error = %v, want unresolved masked secret", expr, err)
+		}
+	}
+	wkUnset := DeclarativeConfig{Wakeups: []DeclarativeWakeup{{Name: "WkPass", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/hook", "password": "${" + unsetVar + "}"}}}}
+	ExpandDeclarative(&wkUnset)
+	if err := ValidateDeclarativeConfig(wkUnset, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+		t.Fatalf("wakeup unset password error = %v, want unresolved masked secret", err)
 	}
 }

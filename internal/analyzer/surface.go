@@ -70,6 +70,28 @@ func isSensitivePort(port int) bool {
 	return ok
 }
 
+func sensitivePortSet(additional []int) map[int]struct{} {
+	if len(additional) == 0 {
+		return nil
+	}
+	set := make(map[int]struct{}, len(additional))
+	for _, port := range additional {
+		if port < 1 || port > 65535 {
+			continue
+		}
+		set[port] = struct{}{}
+	}
+	return set
+}
+
+func isSensitivePortWithAdditional(port int, extra map[int]struct{}) bool {
+	if isSensitivePort(port) {
+		return true
+	}
+	_, ok := extra[port]
+	return ok
+}
+
 func portServiceName(port int) string {
 	if name, ok := portServiceNames[port]; ok {
 		return name

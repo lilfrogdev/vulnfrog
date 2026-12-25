@@ -16,6 +16,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -57,10 +58,9 @@ func BuildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapsh
 	}
 
 	enriched := cloneFindings(findings)
-	analyzer.EnrichFindingsCompliance(enriched, now, isKEV)
+	analyzer.EnrichFindingsComplianceWithPolicy(enriched, &policy, now, isKEV)
 	return buildSummary(hosts, latestSnapshots, enriched, policy, now)
 }
-
 func buildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapshot, enriched []models.Finding, policy models.Policy, now time.Time) models.ComplianceSummary {
 
 	baseline := policy.ComplianceBaseline
@@ -240,6 +240,7 @@ func buildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapsh
 
 	slaItems := make([]models.ComplianceSLAItem, 0)
 	sla := models.ComplianceSLABreakdown{}
+	dueSoonWindow := analyzer.SLADueSoonWindow(&policy)
 	for _, finding := range enriched {
 		if finding.Status != models.FindingStatusOpen {
 			continue
@@ -257,7 +258,7 @@ func buildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapsh
 		switch {
 		case remaining < 0:
 			sla.Overdue++
-		case remaining <= 7*24*time.Hour:
+		case remaining <= dueSoonWindow:
 			sla.DueSoon++
 		default:
 			sla.OnTrack++
@@ -385,12 +386,10 @@ func buildSummary(hosts []models.Host, latestSnapshots map[string]*models.Snapsh
 		GeneratedAt:           now,
 	}
 }
-
 func controlFailed(failed map[string]struct{}, control string) bool {
 	_, ok := failed[control]
 	return ok
 }
-
 func complianceObserved(snapshots []*models.Snapshot) bool {
 	if len(snapshots) == 0 {
 		return false
@@ -402,7 +401,6 @@ func complianceObserved(snapshots []*models.Snapshot) bool {
 	}
 	return true
 }
-
 func collectorObserved(snapshots []*models.Snapshot, name string) bool {
 	if len(snapshots) == 0 {
 		return false
@@ -414,7 +412,6 @@ func collectorObserved(snapshots []*models.Snapshot, name string) bool {
 	}
 	return true
 }
-
 func sc39EvidenceObserved(snapshots []*models.Snapshot) bool {
 	if len(snapshots) == 0 {
 		return false
@@ -431,7 +428,6 @@ func sc39EvidenceObserved(snapshots []*models.Snapshot) bool {
 	}
 	return applicable > 0
 }
-
 func controlEvidenceObserved(control string, snapshots []*models.Snapshot) bool {
 	if len(snapshots) == 0 {
 		return false
@@ -471,7 +467,6 @@ func controlEvidenceObserved(control string, snapshots []*models.Snapshot) bool 
 		return false
 	}
 }
-
 func sc39NotApplicable(snapshots []*models.Snapshot) bool {
 	if len(snapshots) == 0 {
 		return false
@@ -517,7 +512,6 @@ type VerifiedClosure struct {
 	GovernanceSeq       int64
 	GovernanceEntryHash string
 }
-
 type POAMClosureRow struct {
 	Item                models.ComplianceSLAItem
 	CaseID              string
@@ -531,7 +525,10 @@ type POAMClosureRow struct {
 
 // BuildPOAMRowsWithClosures returns open/suppressed rows plus verified closure rows.
 func BuildPOAMRowsWithClosures(hosts []models.Host, findings []models.Finding, closures []VerifiedClosure, now time.Time, isKEV func(string) bool) []POAMClosureRow {
-	openRows := BuildPOAMRows(hosts, findings, now, isKEV)
+	return BuildPOAMRowsWithClosuresAndPolicy(hosts, findings, closures, nil, now, isKEV)
+}
+func BuildPOAMRowsWithClosuresAndPolicy(hosts []models.Host, findings []models.Finding, closures []VerifiedClosure, policy *models.Policy, now time.Time, isKEV func(string) bool) []POAMClosureRow {
+	openRows := BuildPOAMRowsWithPolicy(hosts, findings, policy, now, isKEV)
 	rows := make([]POAMClosureRow, 0, len(openRows)+len(closures))
 	for _, item := range openRows {
 		rows = append(rows, POAMClosureRow{Item: item})
@@ -545,7 +542,7 @@ func BuildPOAMRowsWithClosures(hosts []models.Host, findings []models.Finding, c
 	valid := make([]VerifiedClosure, 0, len(closures))
 	for _, closure := range closures {
 		if validVerifiedClosure(closure) {
-			valid = append(valid, enrichVerifiedClosure(closure, now, isKEV))
+			valid = append(valid, enrichVerifiedClosureWithPolicy(closure, policy, now, isKEV))
 		}
 	}
 	sort.SliceStable(valid, func(i, j int) bool {
@@ -586,19 +583,13 @@ func BuildPOAMRowsWithClosures(hosts []models.Host, findings []models.Finding, c
 			item.SLADueAt = closure.SLADueAt.UTC()
 		}
 		rows = append(rows, POAMClosureRow{
-			Item:                item,
-			CaseID:              closure.CaseID,
-			ChangeRef:           closure.ChangeRef,
-			VerifiedAt:          &verifiedAt,
-			ProofPayloadHash:    closure.ProofPayloadHash,
-			SigningKeyID:        closure.SigningKeyID,
-			GovernanceSeq:       closure.GovernanceSeq,
-			GovernanceEntryHash: closure.GovernanceEntryHash,
+			Item: item, CaseID: closure.CaseID, ChangeRef: closure.ChangeRef,
+			VerifiedAt: &verifiedAt, ProofPayloadHash: closure.ProofPayloadHash, SigningKeyID: closure.SigningKeyID,
+			GovernanceSeq: closure.GovernanceSeq, GovernanceEntryHash: closure.GovernanceEntryHash,
 		})
 	}
 	return rows
 }
-
 func isLowerHex64(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -611,14 +602,12 @@ func isLowerHex64(s string) bool {
 	}
 	return true
 }
-
 func isValidProofPayloadHash(s string) bool {
 	if rest, ok := strings.CutPrefix(s, "sha256:"); ok {
 		return isLowerHex64(rest)
 	}
 	return isLowerHex64(s)
 }
-
 func validVerifiedClosure(closure VerifiedClosure) bool {
 	return strings.TrimSpace(closure.CaseID) != "" &&
 		strings.TrimSpace(closure.ProofID) != "" &&
@@ -629,27 +618,20 @@ func validVerifiedClosure(closure VerifiedClosure) bool {
 		isLowerHex64(closure.GovernanceEntryHash) &&
 		isValidProofPayloadHash(closure.ProofPayloadHash)
 }
-
 func enrichVerifiedClosure(closure VerifiedClosure, now time.Time, isKEV func(string) bool) VerifiedClosure {
+	return enrichVerifiedClosureWithPolicy(closure, nil, now, isKEV)
+}
+func enrichVerifiedClosureWithPolicy(closure VerifiedClosure, policy *models.Policy, now time.Time, isKEV func(string) bool) VerifiedClosure {
 	synthetic := models.Finding{
-		ID:          closure.FindingID,
-		HostID:      closure.HostID,
-		Hostname:    closure.Hostname,
-		Fingerprint: closure.Fingerprint,
-		RuleID:      closure.RuleID,
-		Category:    closure.Category,
-		Severity:    closure.Severity,
-		Title:       closure.Title,
-		Description: closure.Description,
-		Remediation: closure.Remediation,
-		CVEIDs:      append([]string(nil), closure.CVEIDs...),
-		Controls:    append([]string(nil), closure.Controls...),
-		KEV:         closure.KEV,
-		FirstSeenAt: closure.FirstSeenAt,
-		LastSeenAt:  closure.FirstSeenAt,
+		ID: closure.FindingID, HostID: closure.HostID, Hostname: closure.Hostname,
+		Fingerprint: closure.Fingerprint, RuleID: closure.RuleID, Category: closure.Category,
+		Severity: closure.Severity, Title: closure.Title, Description: closure.Description,
+		Remediation: closure.Remediation, CVEIDs: append([]string(nil), closure.CVEIDs...),
+		Controls: append([]string(nil), closure.Controls...), KEV: closure.KEV,
+		FirstSeenAt: closure.FirstSeenAt, LastSeenAt: closure.FirstSeenAt,
 	}
 	findings := []models.Finding{synthetic}
-	analyzer.EnrichFindingsCompliance(findings, now, isKEV)
+	analyzer.EnrichFindingsComplianceWithPolicy(findings, policy, now, isKEV)
 	enriched := findings[0]
 	if len(closure.Controls) == 0 && len(enriched.Controls) > 0 {
 		closure.Controls = enriched.Controls
@@ -663,7 +645,6 @@ func enrichVerifiedClosure(closure VerifiedClosure, now time.Time, isKEV func(st
 	}
 	return closure
 }
-
 func closurePOAMID(closure VerifiedClosure) string {
 	base := closure.Fingerprint
 	if len(base) < 8 {
@@ -681,14 +662,7 @@ func closurePOAMID(closure VerifiedClosure) string {
 // RenderPOAMCSVWithClosures writes POA&M rows with closure-proof columns.
 func RenderPOAMCSVWithClosures(w io.Writer, rows []POAMClosureRow) error {
 	cw := csv.NewWriter(w)
-	header := []string{
-		"POA&M ID", "Controls", "Weakness Name", "Asset Identifier", "Severity",
-		"KEV", "Original Detection Date", "Scheduled Completion Date", "SLA Status",
-		"Status", "Remediation Plan", "Deviation Rationale",
-		"Case ID", "Change Reference", "Verification Timestamp",
-		"Proof Payload Hash", "Signing Key ID", "Governance Sequence",
-		"Governance Entry Hash",
-	}
+	header := []string{"POA&M ID", "Controls", "Weakness Name", "Asset Identifier", "Severity", "KEV", "Original Detection Date", "Scheduled Completion Date", "SLA Status", "Status", "Remediation Plan", "Deviation Rationale", "Case ID", "Change Reference", "Verification Timestamp", "Proof Payload Hash", "Signing Key ID", "Governance Sequence", "Governance Entry Hash"}
 	if err := cw.Write(header); err != nil {
 		return err
 	}
@@ -737,6 +711,9 @@ func RenderPOAMCSVWithClosures(w io.Writer, rows []POAMClosureRow) error {
 
 // BuildPOAMRows returns actionable POA&M rows for open and suppressed findings.
 func BuildPOAMRows(hosts []models.Host, findings []models.Finding, now time.Time, isKEV func(string) bool) []models.ComplianceSLAItem {
+	return BuildPOAMRowsWithPolicy(hosts, findings, nil, now, isKEV)
+}
+func BuildPOAMRowsWithPolicy(hosts []models.Host, findings []models.Finding, policy *models.Policy, now time.Time, isKEV func(string) bool) []models.ComplianceSLAItem {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {
@@ -744,7 +721,7 @@ func BuildPOAMRows(hosts []models.Host, findings []models.Finding, now time.Time
 	}
 
 	enriched := cloneFindings(findings)
-	analyzer.EnrichFindingsCompliance(enriched, now, isKEV)
+	analyzer.EnrichFindingsComplianceWithPolicy(enriched, policy, now, isKEV)
 
 	hostNames := make(map[string]string, len(hosts))
 	for _, host := range hosts {
@@ -769,14 +746,127 @@ func BuildPOAMRows(hosts []models.Host, findings []models.Finding, now time.Time
 	return rows
 }
 
+type poamCol struct {
+	id, h string
+	c     func(models.ComplianceSLAItem) string
+	j     func(models.ComplianceSLAItem) any
+}
+
+func poamTextCol(id, header string, value func(models.ComplianceSLAItem) string) poamCol {
+	return poamCol{id: id, h: header, c: func(r models.ComplianceSLAItem) string { return sanitizeCSVCell(value(r)) }, j: func(r models.ComplianceSLAItem) any { return sanitizeCSVCell(value(r)) }}
+}
+
+var poamColumns = []poamCol{
+	poamTextCol("poam_id", "POA&M ID", func(r models.ComplianceSLAItem) string { return r.POAMID }),
+	{id: "controls", h: "Controls", c: func(r models.ComplianceSLAItem) string { return sanitizeCSVCell(strings.Join(r.Controls, "; ")) }, j: func(r models.ComplianceSLAItem) any { return append([]string(nil), r.Controls...) }},
+	poamTextCol("weakness_name", "Weakness Name", func(r models.ComplianceSLAItem) string { return r.Title }),
+	poamTextCol("asset_identifier", "Asset Identifier", func(r models.ComplianceSLAItem) string { return r.Hostname }),
+	poamTextCol("severity", "Severity", func(r models.ComplianceSLAItem) string { return string(r.Severity) }),
+	{id: "kev", h: "KEV", c: func(r models.ComplianceSLAItem) string { return poamYesNo[r.KEV] }, j: func(r models.ComplianceSLAItem) any { return r.KEV }},
+	poamTextCol("original_detection_date", "Original Detection Date", func(r models.ComplianceSLAItem) string { return formatCSVDate(r.FirstSeenAt) }),
+	poamTextCol("scheduled_completion_date", "Scheduled Completion Date", func(r models.ComplianceSLAItem) string { return formatCSVDate(r.SLADueAt) }),
+	poamTextCol("sla_status", "SLA Status", func(r models.ComplianceSLAItem) string { return r.SLAStatus }),
+	poamTextCol("status", "Status", func(r models.ComplianceSLAItem) string { return string(r.Status) }),
+	poamTextCol("remediation_plan", "Remediation Plan", func(r models.ComplianceSLAItem) string { return r.Remediation }),
+	poamTextCol("deviation_rationale", "Deviation Rationale", func(r models.ComplianceSLAItem) string { return r.DeviationNote }),
+}
+
+var poamYesNo = map[bool]string{true: "Yes", false: "No"}
+
+var defaultPOAMColumnIDs = []string{"poam_id", "controls", "weakness_name", "asset_identifier", "severity", "kev", "original_detection_date", "scheduled_completion_date", "sla_status", "status", "remediation_plan", "deviation_rationale"}
+
+var poamColumnByID = func() map[string]*poamCol {
+	index := make(map[string]*poamCol, len(poamColumns))
+	for i := range poamColumns {
+		index[poamColumns[i].id] = &poamColumns[i]
+	}
+	return index
+}()
+
+func DefaultPOAMColumns() []string { return append([]string(nil), defaultPOAMColumnIDs...) }
+
+func ValidatePOAMColumns(columns []string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range columns {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case c == "":
+			return nil, fmt.Errorf("compliance: poam column must not be empty")
+		case poamColumnByID[c] == nil:
+			return nil, fmt.Errorf("compliance: unknown poam column %q", c)
+		case seen[c]:
+			return nil, fmt.Errorf("compliance: duplicate poam column %q", c)
+		}
+		seen[c], out = true, append(out, c)
+	}
+	return out, nil
+}
+
+func compilePOAMColumns(columns []string) ([]*poamCol, error) {
+	ids, err := ValidatePOAMColumns(columns)
+	if err != nil {
+		return nil, err
+	}
+	cols := make([]*poamCol, len(ids))
+	for i, id := range ids {
+		cols[i] = poamColumnByID[id]
+	}
+	return cols, nil
+}
+
+func renderPOAMColumns[T any](w io.Writer, rows []T, columns []string, item func(T) models.ComplianceSLAItem, def func(io.Writer, []T) error) error {
+	if len(columns) == 0 {
+		return def(w, rows)
+	}
+	cols, err := compilePOAMColumns(columns)
+	if err != nil {
+		return err
+	}
+	cw := csv.NewWriter(w)
+	header := make([]string, len(cols))
+	for i, col := range cols {
+		header[i] = col.h
+	}
+	if err := cw.Write(header); err != nil {
+		return err
+	}
+	record := make([]string, len(cols))
+	for _, raw := range rows {
+		row := item(raw)
+		for i, col := range cols {
+			record[i] = col.c(row)
+		}
+		if err := cw.Write(record); err != nil {
+			return err
+		}
+	}
+	cw.Flush()
+	return cw.Error()
+}
+
+func RenderPOAMCSVWithColumns(w io.Writer, rows []models.ComplianceSLAItem, columns []string) error {
+	return renderPOAMColumns(w, rows, columns, func(r models.ComplianceSLAItem) models.ComplianceSLAItem { return r }, RenderPOAMCSV)
+}
+func RenderPOAMCSVWithClosuresAndColumns(w io.Writer, rows []POAMClosureRow, columns []string) error {
+	return renderPOAMColumns(w, rows, columns, func(r POAMClosureRow) models.ComplianceSLAItem { return r.Item }, RenderPOAMCSVWithClosures)
+}
+func ProjectPOAMRow(row models.ComplianceSLAItem, columns []string) (map[string]any, error) {
+	cols, err := compilePOAMColumns(columns)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, len(cols))
+	for _, col := range cols {
+		out[col.id] = col.j(row)
+	}
+	return out, nil
+}
+
 // RenderPOAMCSV writes POA&M rows as CSV with the FedRAMP-aligned header.
 func RenderPOAMCSV(w io.Writer, rows []models.ComplianceSLAItem) error {
 	cw := csv.NewWriter(w)
-	header := []string{
-		"POA&M ID", "Controls", "Weakness Name", "Asset Identifier", "Severity",
-		"KEV", "Original Detection Date", "Scheduled Completion Date", "SLA Status",
-		"Status", "Remediation Plan", "Deviation Rationale",
-	}
+	header := []string{"POA&M ID", "Controls", "Weakness Name", "Asset Identifier", "Severity", "KEV", "Original Detection Date", "Scheduled Completion Date", "SLA Status", "Status", "Remediation Plan", "Deviation Rationale"}
 	if err := cw.Write(header); err != nil {
 		return err
 	}
@@ -816,19 +906,18 @@ func RenderOSCALAssessmentResults(summary models.ComplianceSummary, hosts []mode
 	}
 
 	enriched := cloneFindings(findings)
-	analyzer.EnrichFindingsCompliance(enriched, now, nil)
-	return renderOSCAL(summary, hosts, enriched, nil, now)
+	analyzer.EnrichFindingsComplianceWithPolicy(enriched, nil, now, nil)
+	return renderOSCAL(summary, hosts, enriched, nil, nil, now)
 }
-
 func BuildOSCALAssessmentResults(hosts []models.Host, latest map[string]*models.Snapshot, findings []models.Finding, policy models.Policy, now time.Time, isKEV func(string) bool) ([]byte, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
 	now = now.UTC()
 	enriched := cloneFindings(findings)
-	analyzer.EnrichFindingsCompliance(enriched, now, isKEV)
+	analyzer.EnrichFindingsComplianceWithPolicy(enriched, &policy, now, isKEV)
 	summary := buildSummary(hosts, latest, enriched, policy, now)
-	return renderOSCAL(summary, hosts, enriched, nil, now)
+	return renderOSCAL(summary, hosts, enriched, nil, &policy, now)
 }
 
 // BuildOSCALAssessmentResultsWithClosures renders OSCAL including verified closures.
@@ -838,18 +927,17 @@ func BuildOSCALAssessmentResultsWithClosures(hosts []models.Host, latest map[str
 	}
 	now = now.UTC()
 	enriched := cloneFindings(findings)
-	analyzer.EnrichFindingsCompliance(enriched, now, isKEV)
+	analyzer.EnrichFindingsComplianceWithPolicy(enriched, &policy, now, isKEV)
 	summary := buildSummary(hosts, latest, enriched, policy, now)
 	enrichedClosures := make([]VerifiedClosure, 0, len(closures))
 	for _, closure := range closures {
 		if validVerifiedClosure(closure) {
-			enrichedClosures = append(enrichedClosures, enrichVerifiedClosure(closure, now, isKEV))
+			enrichedClosures = append(enrichedClosures, enrichVerifiedClosureWithPolicy(closure, &policy, now, isKEV))
 		}
 	}
-	return renderOSCAL(summary, hosts, enriched, enrichedClosures, now)
+	return renderOSCAL(summary, hosts, enriched, enrichedClosures, &policy, now)
 }
-
-func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched []models.Finding, closures []VerifiedClosure, now time.Time) ([]byte, error) {
+func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched []models.Finding, closures []VerifiedClosure, policy *models.Policy, now time.Time) ([]byte, error) {
 
 	hostNames := make(map[string]string, len(hosts))
 	for _, host := range hosts {
@@ -996,6 +1084,7 @@ func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched
 		})
 	}
 
+	sla := notification.EffectiveSLAPolicy(policy)
 	doc := oscalDocument{
 		AssessmentResults: oscalAssessmentResults{
 			UUID: deterministicUUID(fmt.Sprintf("assessment-results:%s:%s", summary.Baseline, timestamp)),
@@ -1015,6 +1104,8 @@ func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched
 					{Name: "coverage-percent", Value: fmt.Sprintf("%.1f", summary.CoveragePercent)},
 					{Name: "unknown-controls", Value: strconv.Itoa(summary.UnknownControls)},
 					{Name: "not-applicable-controls", Value: strconv.Itoa(summary.NotApplicableControls)},
+					{Name: "sla-custom", Value: strconv.FormatBool(notification.HasCustomSLAPolicy(policy))}, {Name: "sla-kev-days", Value: strconv.Itoa(sla.KEV)}, {Name: "sla-critical-days", Value: strconv.Itoa(sla.Critical)},
+					{Name: "sla-high-days", Value: strconv.Itoa(sla.High)}, {Name: "sla-medium-days", Value: strconv.Itoa(sla.Medium)}, {Name: "sla-low-days", Value: strconv.Itoa(sla.Low)}, {Name: "sla-due-soon-days", Value: strconv.Itoa(sla.DueSoon)},
 				},
 			},
 			ImportAP: oscalHref{Href: "#vulnfrog-conmon-plan"},
@@ -1039,43 +1130,29 @@ func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched
 	}
 	return append(data, '\n'), nil
 }
-
 func cloneFindings(findings []models.Finding) []models.Finding {
 	return append([]models.Finding(nil), findings...)
 }
-
 func hostName(finding models.Finding, hostNames map[string]string) string {
 	if finding.Hostname != "" {
 		return finding.Hostname
 	}
 	return hostNames[finding.HostID]
 }
-
 func slaItem(finding models.Finding, hostname string, now time.Time) models.ComplianceSLAItem {
 	due := *finding.SLADueAt
 	controls := make([]string, 0, len(finding.Controls))
 	controls = append(controls, finding.Controls...)
 	return models.ComplianceSLAItem{
-		POAMID:        poamID(finding),
-		FindingID:     finding.ID,
-		HostID:        finding.HostID,
-		Hostname:      hostname,
-		RuleID:        finding.RuleID,
-		Category:      finding.Category,
-		Severity:      finding.Severity,
-		Status:        finding.Status,
-		Title:         finding.Title,
-		Controls:      controls,
-		KEV:           finding.KEV,
-		FirstSeenAt:   finding.FirstSeenAt.UTC(),
-		SLADays:       finding.SLADays,
-		SLADueAt:      due.UTC(),
+		POAMID: poamID(finding), FindingID: finding.ID, HostID: finding.HostID,
+		Hostname: hostname, RuleID: finding.RuleID, Category: finding.Category,
+		Severity: finding.Severity, Status: finding.Status, Title: finding.Title,
+		Controls: controls, KEV: finding.KEV, FirstSeenAt: finding.FirstSeenAt.UTC(),
+		SLADays: finding.SLADays, SLADueAt: due.UTC(),
 		DaysRemaining: int(math.Floor(due.Sub(now).Hours() / 24.0)),
-		SLAStatus:     finding.SLAStatus,
-		Remediation:   finding.Remediation,
+		SLAStatus:     finding.SLAStatus, Remediation: finding.Remediation,
 	}
 }
-
 func poamID(finding models.Finding) string {
 	base := finding.Fingerprint
 	if len(base) < 8 {
@@ -1086,7 +1163,6 @@ func poamID(finding models.Finding) string {
 	}
 	return "POAM-" + strings.ToUpper(base)
 }
-
 func sortSLAItems(items []models.ComplianceSLAItem) {
 	sort.SliceStable(items, func(i, j int) bool {
 		left, right := items[i], items[j]

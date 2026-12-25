@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -709,5 +713,190 @@ func TestNotificationLocalValidationE2E(t *testing.T) {
 	}
 	if got := len(h.storedWakeups(t)); got != 0 {
 		t.Fatalf("invalid wakeup creates saved %d wakeups", got)
+	}
+}
+
+func writeScanExceptionsTestFile(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "exceptions.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatalf("write exceptions file: %v", err)
+	}
+	return p
+}
+
+func TestPolicyCustomizationFlagsE2E(t *testing.T) {
+	t.Parallel()
+	h := newPolicyE2EHarness(t)
+	expires := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
+	exFile := writeScanExceptionsTestFile(t, "exceptions:\n  - id: EX-1\n    rule_id: CVE-2026-0001\n    package_name: openssl\n    ecosystem: rpm\n    reason: risk accepted\n    expires_at: "+expires.Format(time.RFC3339)+"\n")
+	code, out, errOut := h.run("policy", "set",
+		"--scan-fail-on", " Medium ", "--scan-fail-on-kev", "--scan-fail-on-unknown=false", "--scan-exceptions-file", exFile,
+		"--sla-kev-days", "5", "--sla-critical-days", "10", "--sla-high-days", "12", "--sla-medium-days", "20", "--sla-low-days", "30", "--sla-due-soon-days", "2",
+		"--additional-sensitive-port", "8888,5432", "--additional-sensitive-port", "8888",
+		"--ssh-failed-threshold", "4", "--ssh-quiet-hours", "6", "--require-suppression-reason", "--max-suppression-hours", "24", "--json")
+	if code != 0 {
+		t.Fatalf("policy set flags exit=%d stderr=%s", code, errOut)
+	}
+	p := decodePolicyJSON(t, out)
+	if p.ScanGate == nil || p.ScanGate.FailOn != models.SeverityMedium || !p.ScanGate.FailOnKEV || p.ScanGate.FailOnUnknown || len(p.ScanGate.Exceptions) != 1 {
+		t.Fatalf("scan_gate = %+v", p.ScanGate)
+	}
+	if ex := p.ScanGate.Exceptions[0]; ex.ID != "EX-1" || ex.RuleID != "CVE-2026-0001" || ex.PackageName != "openssl" || ex.Ecosystem != "rpm" || ex.Reason != "risk accepted" || !ex.ExpiresAt.Equal(expires) {
+		t.Fatalf("scan exception = %+v, want expires %v", ex, expires)
+	}
+	if p.SLADays == nil || *p.SLADays != (models.SLAPolicy{KEV: 5, Critical: 10, High: 12, Medium: 20, Low: 30, DueSoon: 2}) {
+		t.Fatalf("sla_days = %+v", p.SLADays)
+	}
+	if len(p.AdditionalSensitivePorts) != 2 || p.AdditionalSensitivePorts[0] != 5432 || p.AdditionalSensitivePorts[1] != 8888 {
+		t.Fatalf("additional_sensitive_ports = %v", p.AdditionalSensitivePorts)
+	}
+	if p.SSHFailedThreshold == nil || *p.SSHFailedThreshold != 4 || p.SSHQuietHours == nil || *p.SSHQuietHours != 6 || !p.RequireSuppressionReason || p.MaxSuppressionHours == nil || *p.MaxSuppressionHours != 24 {
+		t.Fatalf("customization policy options = %+v", p.PolicyOptions)
+	}
+	stored := h.storedPolicy(t)
+	if stored.ScanGate == nil || stored.SLADays == nil || stored.SSHFailedThreshold == nil || *stored.SSHFailedThreshold != 4 || !stored.RequireSuppressionReason || stored.MaxSuppressionHours == nil || *stored.MaxSuppressionHours != 24 {
+		t.Fatalf("stored policy = %+v", stored)
+	}
+
+	code, out, errOut = h.run("policy", "set", "--sla-high-days", "15", "--scan-fail-on", "low", "--json")
+	if code != 0 {
+		t.Fatalf("partial policy set exit=%d stderr=%s", code, errOut)
+	}
+	p = decodePolicyJSON(t, out)
+	if p.SLADays == nil || p.SLADays.High != 15 || p.SLADays.KEV != 5 || p.SLADays.DueSoon != 2 || p.ScanGate == nil || p.ScanGate.FailOn != models.SeverityLow || !p.ScanGate.FailOnKEV || len(p.ScanGate.Exceptions) != 1 {
+		t.Fatalf("partial policy set clobbered fields: %+v", p)
+	}
+
+	listFile := writeScanExceptionsTestFile(t, "- id: EX-2\n  rule_id: CVE-2026-0002\n  package_name: curl\n  ecosystem: deb\n  reason: mitigated\n  expires_at: "+expires.Add(time.Hour).Format(time.RFC3339)+"\n")
+	code, out, errOut = h.run("policy", "set", "--scan-exceptions-file", listFile, "--json")
+	if code != 0 {
+		t.Fatalf("list exceptions file exit=%d stderr=%s", code, errOut)
+	}
+	p = decodePolicyJSON(t, out)
+	if p.ScanGate == nil || len(p.ScanGate.Exceptions) != 1 || p.ScanGate.Exceptions[0].ID != "EX-2" {
+		t.Fatalf("list exceptions update = %+v", p.ScanGate)
+	}
+
+	emptyFile := writeScanExceptionsTestFile(t, "exceptions: []\n")
+	code, out, errOut = h.run("policy", "set", "--scan-exceptions-file", emptyFile, "--additional-sensitive-port", "", "--json")
+	if code != 0 {
+		t.Fatalf("clear flags exit=%d stderr=%s", code, errOut)
+	}
+	p = decodePolicyJSON(t, out)
+	if p.ScanGate == nil || len(p.ScanGate.Exceptions) != 0 || len(p.AdditionalSensitivePorts) != 0 {
+		t.Fatalf("clear flags result = scan_gate %+v ports %v", p.ScanGate, p.AdditionalSensitivePorts)
+	}
+
+	code, out, errOut = h.run("policy", "get")
+	if code != 0 {
+		t.Fatalf("policy get exit=%d stderr=%s", code, errOut)
+	}
+	for _, want := range []string{"Scan gate:", "fail_on=low", "SLA days:", "Additional sensitive ports:", "SSH failed threshold: 4", "SSH quiet hours: 6h", "Require suppression reason: yes", "Max suppression hours: 24"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("policy get output missing %q:\n%s", want, out)
+		}
+	}
+
+	before := h.storedPolicy(t)
+	badEx := writeScanExceptionsTestFile(t, "- id: EX-OLD\n  rule_id: CVE-2026-0001\n  package_name: openssl\n  ecosystem: rpm\n  reason: old\n  expires_at: "+time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)+"\n")
+	unknownEx := writeScanExceptionsTestFile(t, "- id: EX-UNK\n  rule_id: CVE-2026-0001\n  package_name: openssl\n  ecosystem: rpm\n  reason: ok\n  expires_at: "+expires.Format(time.RFC3339)+"\n  bogus: true\n")
+	oversizeEx := writeScanExceptionsTestFile(t, strings.Repeat("a", (64<<10)+1))
+	badSets := [][]string{
+		{"policy", "set", "--scan-fail-on", "extreme"},
+		{"policy", "set", "--scan-exceptions-file", badEx},
+		{"policy", "set", "--scan-exceptions-file", unknownEx},
+		{"policy", "set", "--scan-exceptions-file", oversizeEx},
+		{"policy", "set", "--sla-kev-days", "0"},
+		{"policy", "set", "--sla-due-soon-days", "366"},
+		{"policy", "set", "--additional-sensitive-port", "70000"},
+		{"policy", "set", "--additional-sensitive-port", "notaport"},
+		{"policy", "set", "--ssh-failed-threshold", "0"},
+		{"policy", "set", "--ssh-quiet-hours", "169"},
+		{"policy", "set", "--max-suppression-hours", "8761"},
+	}
+	for _, args := range badSets {
+		code, _, errOut = h.run(args...)
+		if code != 2 || strings.TrimSpace(errOut) == "" {
+			t.Fatalf("%v exit=%d stderr=%q", args, code, errOut)
+		}
+	}
+	after := h.storedPolicy(t)
+	if !reflect.DeepEqual(before.ScanGate, after.ScanGate) || !reflect.DeepEqual(before.SLADays, after.SLADays) || !reflect.DeepEqual(before.AdditionalSensitivePorts, after.AdditionalSensitivePorts) ||
+		(before.SSHFailedThreshold == nil) != (after.SSHFailedThreshold == nil) || *before.SSHFailedThreshold != *after.SSHFailedThreshold ||
+		(before.SSHQuietHours == nil) != (after.SSHQuietHours == nil) || *before.SSHQuietHours != *after.SSHQuietHours ||
+		before.RequireSuppressionReason != after.RequireSuppressionReason || (before.MaxSuppressionHours == nil) != (after.MaxSuppressionHours == nil) || *before.MaxSuppressionHours != *after.MaxSuppressionHours {
+		t.Fatalf("invalid policy sets mutated stored policy: before=%+v after=%+v", before, after)
+	}
+
+	code, _, errOut = h.run("policy", "--scan-fail-on", "medium")
+	if code != 2 || !strings.Contains(errOut, "policy update flags require 'vulnfrog policy set'") {
+		t.Fatalf("policy get with update flag exit=%d stderr=%s", code, errOut)
+	}
+}
+
+func TestCompliancePOAMColumnsIncludeVerifiedE2E(t *testing.T) {
+	t.Parallel()
+	h := newPolicyE2EHarness(t)
+	code, out, errOut := h.run("compliance", "poam", "--columns", "poam_id,asset_identifier,severity", "--include-verified")
+	if code != 0 {
+		t.Fatalf("poam columns exit=%d stderr=%s", code, errOut)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) == 0 || lines[0] != "POA&M ID,Asset Identifier,Severity" {
+		t.Fatalf("poam custom header = %q, want %q", lines, "POA&M ID,Asset Identifier,Severity")
+	}
+	code, out, errOut = h.run("compliance", "oscal", "--include-verified")
+	if code != 0 || !strings.Contains(out, "assessment-results") {
+		t.Fatalf("oscal include-verified exit=%d stderr=%s out=%s", code, errOut, out)
+	}
+	code, _, errOut = h.run("policy", "set", "--sla-high-days", "15")
+	if code != 0 {
+		t.Fatalf("set custom SLA exit=%d stderr=%s", code, errOut)
+	}
+	code, out, errOut = h.run("compliance", "summary")
+	if code != 0 || !strings.Contains(out, "Custom SLAs active:") {
+		t.Fatalf("compliance summary custom SLA exit=%d stderr=%s out=%s", code, errOut, out)
+	}
+	for _, args := range [][]string{
+		{"compliance", "summary", "--columns", "poam_id"},
+		{"compliance", "summary", "--include-verified"},
+		{"compliance", "oscal", "--columns", "poam_id"},
+		{"compliance", "poam", "--columns", "bogus"},
+		{"compliance", "poam", "--columns", "poam_id,poam_id"},
+		{"compliance", "poam", "--columns", "poam_id,,severity"},
+	} {
+		code, _, errOut = h.run(args...)
+		if code != 2 || strings.TrimSpace(errOut) == "" {
+			t.Fatalf("%v exit=%d stderr=%q", args, code, errOut)
+		}
+	}
+}
+
+func TestPolicyScanExceptionsFIFORejectsImmediately(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mkfifo is unavailable on Windows")
+	}
+	h := newPolicyE2EHarness(t)
+	fifo := filepath.Join(t.TempDir(), "exceptions.fifo")
+	if out, err := exec.Command("mkfifo", fifo).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v (%s)", err, string(out))
+	}
+	type result struct {
+		code   int
+		errOut string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, _, errOut := h.run("policy", "set", "--scan-exceptions-file", fifo)
+		done <- result{code, errOut}
+	}()
+	select {
+	case r := <-done:
+		if r.code != 2 || strings.TrimSpace(r.errOut) == "" {
+			t.Fatalf("fifo scan exceptions exit=%d stderr=%q", r.code, r.errOut)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scan exceptions FIFO loader hung")
 	}
 }

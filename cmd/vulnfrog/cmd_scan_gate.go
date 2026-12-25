@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/externalscan"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -68,9 +69,24 @@ func (a *cliApp) cmdScanGate(args []string, g globalFlags) int {
 		return a.usagef("invalid --format %q (use auto, trivy-sarif, or cyclonedx-json)", *format)
 	}
 
-	failOnVal := models.Severity(strings.ToLower(strings.TrimSpace(*failOn)))
-	if !models.ValidAlertSeverity(failOnVal) {
-		return a.usagef("invalid --fail-on %q (use critical, high, medium, or low)", *failOn)
+	visited := map[string]bool{}
+	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	var policyInput *externalscan.PolicyInput
+	if visited["fail-on"] || visited["fail-on-kev"] || visited["fail-on-unknown"] {
+		policyInput = &externalscan.PolicyInput{}
+		if visited["fail-on"] {
+			failOnVal := models.Severity(strings.ToLower(strings.TrimSpace(*failOn)))
+			if !models.ValidAlertSeverity(failOnVal) {
+				return a.usagef("invalid --fail-on %q (use critical, high, medium, or low)", *failOn)
+			}
+			policyInput.FailOn = &failOnVal
+		}
+		if visited["fail-on-kev"] {
+			policyInput.FailOnKEV = failOnKEV
+		}
+		if visited["fail-on-unknown"] {
+			policyInput.FailOnUnknown = failOnUnknown
+		}
 	}
 
 	outputVal := strings.ToLower(strings.TrimSpace(*output))
@@ -87,13 +103,9 @@ func (a *cliApp) cmdScanGate(args []string, g globalFlags) int {
 		return a.usagef("invalid --output %q (use text, json, or sarif)", *output)
 	}
 
-	req := externalscan.EvaluateRequest{
-		Format: formatVal,
-		Policy: externalscan.Policy{
-			FailOn:        failOnVal,
-			FailOnKEV:     *failOnKEV,
-			FailOnUnknown: failOnUnknown,
-		},
+	req := externalscan.EvaluateRequestInput{
+		Format:        formatVal,
+		Policy:        policyInput,
 		CorrelateLive: *correlateLive,
 		Report:        json.RawMessage(raw),
 	}
@@ -221,5 +233,13 @@ func (a *cliApp) printScanGateText(resp *externalscan.EvaluateResponse) {
 	for _, m := range resp.Matches {
 		fmt.Fprintf(a.stdout, "  match: host=%s confidence=%s basis=%s\n",
 			sanitizeTerminal(m.Hostname), sanitizeTerminal(m.Confidence), sanitizeTerminal(m.MatchBasis))
+	}
+	if len(resp.ExceptionsApplied) > 0 {
+		fmt.Fprintf(a.stdout, "Exceptions applied: %d\n", len(resp.ExceptionsApplied))
+		for _, ex := range resp.ExceptionsApplied {
+			fmt.Fprintf(a.stdout, "- exception=%s finding=%s rule=%s package=%s ecosystem=%s reason=%s expires=%s\n",
+				sanitizeTerminal(ex.ExceptionID), sanitizeTerminal(ex.FindingID), sanitizeTerminal(ex.RuleID), sanitizeTerminal(ex.PackageName),
+				sanitizeTerminal(ex.Ecosystem), sanitizeTerminal(ex.Reason), ex.ExpiresAt.UTC().Format(time.RFC3339))
+		}
 	}
 }

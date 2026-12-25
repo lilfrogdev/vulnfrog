@@ -219,7 +219,7 @@ declarative:
     - slug: "default"
       name: "Default"
       policy:
-        default_triage_prompt: "Investigate {{rule_id}} ({{severity}}) on {{hostname}}. Before proposing remediation, call get_host_detail for current posture, query_runtime_events for the last 24h of process/network activity, and get_crypto_posture to confirm the affected TLS/SSH surface. Cite concrete evidence and keep the blast radius minimal."
+        default_triage_prompt: "Investigate {{case_id}} ({{severity}}) via {{resource_uri}}. Before proposing remediation, call get_host_detail for current posture, query_runtime_events for the last 24h of process/network activity, and get_crypto_posture to confirm the affected TLS/SSH surface. Cite concrete evidence and keep the blast radius minimal."
         canary_paths:
           - "/etc/vulnfrog/canary-creds.txt"
           - "/opt/vulnfrog/honeypot"

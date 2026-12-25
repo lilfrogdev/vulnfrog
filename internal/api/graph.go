@@ -262,6 +262,10 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		Limit:    limit,
 	}
 	if len(hosts) == 0 {
+		if err := s.enrichFindingsForWorkspace(ctx, p.WorkspaceID, nil); err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load policy")
+			return
+		}
 		response := analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions())
 		if projected := auth.ProjectAttackPathsResponse(&response, proj); projected != nil {
 			response = *projected
@@ -296,7 +300,10 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		writeError(w, http.StatusInternalServerError, "unable to list findings")
 		return
 	}
-	s.enrichFindings(findings)
+	if err := s.enrichFindingsForWorkspace(ctx, p.WorkspaceID, findings); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		return
+	}
 	findings = auth.FilterFindings(findings, proj)
 	byHost := make(map[string][]models.Finding, len(hosts))
 	for _, finding := range findings {
@@ -374,7 +381,10 @@ func (s *Server) handleHostRiskGraph(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusInternalServerError, "unable to list findings")
 		return
 	}
-	s.enrichFindings(findings)
+	if err := s.enrichFindingsForWorkspace(ctx, p.WorkspaceID, findings); err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		return
+	}
 	input.Findings = auth.FilterFindings(findings, proj)
 	if proj.CanReadRuntime {
 		input.RuntimeEvents = s.queryRecentRuntimeEvents(ctx, p.WorkspaceID, host.ID, 24*time.Hour)

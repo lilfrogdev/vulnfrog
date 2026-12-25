@@ -971,3 +971,219 @@ func TestGetOverviewWithOptionsDriftLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceFindingHostAndOverviewReflectWorkspaceSLAPolicy(t *testing.T) {
+	ctx := context.Background()
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
+	now := time.Now().UTC().Truncate(time.Second)
+	ws := models.DefaultWorkspaceID
+
+	policy := models.DefaultPolicy(ws)
+	policy.SLADays = &models.SLAPolicy{KEV: 3, Critical: 10, High: 5, Medium: 20, Low: 30, DueSoon: 2}
+	if err := st.UpsertPolicy(ctx, policy); err != nil {
+		t.Fatalf("upsert policy: %v", err)
+	}
+	if err := st.UpsertHost(ctx, models.Host{
+		ID: "hst_sla", WorkspaceID: ws, Hostname: "sla-1", Status: models.HostStatusOnline,
+		LatestSnapshotID: "snap_sla", LastHeartbeatAt: now, LastSnapshotAt: &now, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert host: %v", err)
+	}
+	if err := st.CreateSnapshot(ctx, models.Snapshot{
+		ID: "snap_sla", WorkspaceID: ws, HostID: "hst_sla", CollectedAt: now, CreatedAt: now,
+		Facts: models.SnapshotFacts{
+			Host:  models.HostMetadata{Hostname: "sla-1", OS: "linux", Distro: "Ubuntu"},
+			Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Public: true}},
+		},
+	}); err != nil {
+		t.Fatalf("create snapshot: %v", err)
+	}
+	firstSeen := now.Add(-10 * 24 * time.Hour)
+	if _, err := st.UpsertFindings(ctx, ws, "hst_sla", []models.Finding{{
+		ID: "fnd_sla", Fingerprint: "fp-sla", RuleID: "exposure.test", Category: models.CategoryExposure,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "Custom SLA finding",
+		Controls: []string{"SC-7"}, FirstSeenAt: firstSeen, LastSeenAt: firstSeen,
+	}}, firstSeen); err != nil {
+		t.Fatalf("upsert findings: %v", err)
+	}
+
+	p := &auth.Principal{WorkspaceID: ws, Permissions: []string{models.PermHostsRead, models.PermFindingsRead}}
+	p.IndexPermissions()
+	svcs := service.New(service.Options{Store: st, Now: func() time.Time { return now }})
+	wantDue := firstSeen.Add(5 * 24 * time.Hour)
+
+	checkFinding := func(label string, finding models.Finding) {
+		t.Helper()
+		if finding.SLADays != 5 {
+			t.Fatalf("%s SLADays = %d, want 5", label, finding.SLADays)
+		}
+		if finding.SLADueAt == nil || !finding.SLADueAt.Equal(wantDue) {
+			t.Fatalf("%s SLADueAt = %v, want %v", label, finding.SLADueAt, wantDue)
+		}
+		if finding.SLAStatus != models.SLAStatusOverdue {
+			t.Fatalf("%s SLAStatus = %q, want %q", label, finding.SLAStatus, models.SLAStatusOverdue)
+		}
+	}
+
+	listed, err := svcs.Finding.ListFindings(ctx, ws, p, store.FindingFilter{HostID: "hst_sla"})
+	if err != nil {
+		t.Fatalf("ListFindings: %v", err)
+	}
+	if len(listed) != 1 {
+		t.Fatalf("ListFindings returned %d findings, want 1", len(listed))
+	}
+	checkFinding("ListFindings", listed[0])
+
+	got, err := svcs.Finding.GetFinding(ctx, ws, "fnd_sla", p)
+	if err != nil {
+		t.Fatalf("GetFinding: %v", err)
+	}
+	checkFinding("GetFinding", *got)
+
+	detail, err := svcs.Host.GetHostDetail(ctx, ws, "hst_sla", p)
+	if err != nil {
+		t.Fatalf("GetHostDetail: %v", err)
+	}
+	if len(detail.Findings) != 1 {
+		t.Fatalf("GetHostDetail findings = %d, want 1", len(detail.Findings))
+	}
+	checkFinding("GetHostDetail", detail.Findings[0])
+
+	overview, err := svcs.Fleet.GetOverview(ctx, ws, p, nil)
+	if err != nil {
+		t.Fatalf("GetOverview: %v", err)
+	}
+	if len(overview.TopToxicFindings) != 1 {
+		t.Fatalf("TopToxicFindings = %d, want 1", len(overview.TopToxicFindings))
+	}
+	checkFinding("GetOverview", overview.TopToxicFindings[0])
+}
+
+type policyErrorStore struct {
+	store.Store
+	err error
+}
+
+func (s policyErrorStore) GetPolicy(context.Context, string) (*models.Policy, error) {
+	return nil, s.err
+}
+
+func TestReconcileCompliancePolicyReconcilesCompliancePreservingOtherFindings(t *testing.T) {
+	ctx := context.Background()
+	ws := models.DefaultWorkspaceID
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	later := now.Add(2 * time.Hour)
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
+	const hostID = "hst_compliance"
+	seedPolicyHost(t, ctx, st, hostID, policyHostCompliance, nil, now)
+	mk := func(id, fp, ruleID string, category models.FindingCategory, severity models.Severity) models.Finding {
+		return models.Finding{
+			ID: id, Fingerprint: fp, RuleID: ruleID, Category: category, Severity: severity,
+			Status: models.FindingStatusOpen, Title: id, Description: id, FirstSeenAt: now, LastSeenAt: now,
+		}
+	}
+	findings := []models.Finding{
+		mk("fnd_cve", "fp-cve", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh),
+		mk("fnd_fim", "fp-fim", "fim.checksum", models.CategoryFIM, models.SeverityMedium),
+		mk("fnd_logs", "fp-logs", analyzer.RuleLogsSSHBruteforce, models.CategoryLogs, models.SeverityHigh),
+		mk("fnd_runtime", "fp-runtime", "runtime.suspicious_exec", models.CategoryRuntime, models.SeverityHigh),
+		mk("fnd_fim_resolved", "fp-fim-resolved", "fim.checksum", models.CategoryFIM, models.SeverityMedium),
+		mk("fnd_stale_compliance", "fp-stale-compliance", "compliance.auditd", models.CategoryCompliance, models.SeverityHigh),
+	}
+	for i := range findings {
+		findings[i].WorkspaceID = ws
+		findings[i].HostID = hostID
+		findings[i].Hostname = hostID
+		findings[i].SnapshotID = hostID + "_snap"
+	}
+	if _, err := st.ReplaceHostFindings(ctx, ws, hostID, findings, now); err != nil {
+		t.Fatalf("replace findings: %v", err)
+	}
+	if _, _, err := st.ResolveFinding(ctx, ws, "fnd_fim_resolved", now.Add(time.Minute)); err != nil {
+		t.Fatalf("resolve seed finding: %v", err)
+	}
+	next := models.DefaultPolicy(ws)
+	next.ComplianceBaseline = models.BaselineFedRAMPHigh
+	res, err := service.ReconcileCompliancePolicy(ctx, st, ws, next, service.PolicyReconcileOptions{
+		Now: func() time.Time { return later },
+	})
+	if err != nil {
+		t.Fatalf("reconcile compliance: %v", err)
+	}
+	if res.HostsScanned != 1 || res.HostsReconciled != 1 || len(res.Errors) != 0 {
+		t.Fatalf("reconcile result = %+v", res)
+	}
+	rows, err := st.ListFindings(ctx, ws, store.FindingFilter{HostID: hostID})
+	if err != nil {
+		t.Fatalf("list findings: %v", err)
+	}
+	byFP := make(map[string]models.Finding, len(rows))
+	for _, row := range rows {
+		byFP[row.Fingerprint] = row
+	}
+	for fp, want := range map[string]models.FindingStatus{
+		"fp-cve":          models.FindingStatusOpen,
+		"fp-fim":          models.FindingStatusOpen,
+		"fp-logs":         models.FindingStatusOpen,
+		"fp-runtime":      models.FindingStatusOpen,
+		"fp-fim-resolved": models.FindingStatusResolved,
+	} {
+		got, ok := byFP[fp]
+		if !ok || got.Status != want {
+			t.Fatalf("preserved finding %s = %+v, want status %s", fp, got, want)
+		}
+		if !got.LastSeenAt.Equal(now) {
+			t.Fatalf("preserved finding %s last_seen_at = %s, want original %s", fp, got.LastSeenAt, now)
+		}
+	}
+	stale, ok := byFP["fp-stale-compliance"]
+	if !ok || stale.Status != models.FindingStatusResolved {
+		t.Fatalf("stale compliance finding = %+v, want resolved", stale)
+	}
+	fresh := false
+	for _, row := range rows {
+		if row.Category == models.CategoryCompliance && row.Status == models.FindingStatusOpen && row.Fingerprint != "fp-stale-compliance" {
+			if !row.LastSeenAt.Equal(later) {
+				t.Fatalf("fresh compliance finding last_seen_at = %s, want %s", row.LastSeenAt, later)
+			}
+			fresh = true
+			break
+		}
+	}
+	if !fresh {
+		t.Fatal("expected freshly evaluated compliance findings")
+	}
+}
+
+func TestServicePropagatesPolicyLoadErrors(t *testing.T) {
+	ctx := context.Background()
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
+	now := time.Now().UTC().Truncate(time.Second)
+	ws := models.DefaultWorkspaceID
+	if err := st.UpsertHost(ctx, models.Host{
+		ID: "hst_err", WorkspaceID: ws, Hostname: "err-1", Status: models.HostStatusOnline, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert host: %v", err)
+	}
+	if _, err := st.UpsertFindings(ctx, ws, "hst_err", []models.Finding{{
+		ID: "fnd_err", Fingerprint: "fp-err", RuleID: "exposure.test", Category: models.CategoryExposure,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "Policy error finding",
+		Controls: []string{"SC-7"}, FirstSeenAt: now, LastSeenAt: now,
+	}}, now); err != nil {
+		t.Fatalf("upsert findings: %v", err)
+	}
+	p := &auth.Principal{WorkspaceID: ws, Permissions: []string{models.PermHostsRead, models.PermFindingsRead}}
+	p.IndexPermissions()
+	policyErr := errors.New("policy backend unavailable")
+	svcs := service.New(service.Options{Store: policyErrorStore{Store: st, err: policyErr}, Now: func() time.Time { return now }})
+
+	if _, err := svcs.Finding.ListFindings(ctx, ws, p, store.FindingFilter{}); !errors.Is(err, policyErr) {
+		t.Fatalf("ListFindings error = %v, want policy error", err)
+	}
+	if _, err := svcs.Finding.GetFinding(ctx, ws, "fnd_err", p); !errors.Is(err, policyErr) {
+		t.Fatalf("GetFinding error = %v, want policy error", err)
+	}
+	if _, err := svcs.Fleet.GetOverview(ctx, ws, p, nil); !errors.Is(err, policyErr) {
+		t.Fatalf("GetOverview error = %v, want policy error", err)
+	}
+}

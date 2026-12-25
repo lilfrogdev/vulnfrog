@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/externalscan"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -18,7 +19,7 @@ type scanGateFakeHub struct {
 	server   *httptest.Server
 	status   int
 	response externalscan.EvaluateResponse
-	lastReq  externalscan.EvaluateRequest
+	lastReq  externalscan.EvaluateRequestInput
 	calls    int
 }
 
@@ -31,6 +32,7 @@ func newScanGateFakeHub(t *testing.T) *scanGateFakeHub {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
+		h.lastReq = externalscan.EvaluateRequestInput{}
 		if err := json.NewDecoder(r.Body).Decode(&h.lastReq); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
@@ -217,5 +219,63 @@ func TestCmdScanGateStdinAutoDetectAndCorrelate(t *testing.T) {
 	}
 	if resp.Decision != externalscan.DecisionFail {
 		t.Fatalf("json resp=%+v", resp)
+	}
+}
+
+func TestCmdScanGateVisitedPolicyFlags(t *testing.T) {
+	t.Parallel()
+	hub := newScanGateFakeHub(t)
+	reportPath := writeScanFile(t, scanGateSARIF)
+	hub.response = externalscan.EvaluateResponse{SchemaVersion: 1, Decision: externalscan.DecisionPass, Complete: true}
+	base := []string{"--url", hub.server.URL, "--key", "k", "--input", reportPath}
+
+	if code, _, errOut := runScanGate(t, "", base...); code != 0 {
+		t.Fatalf("default exit=%d stderr=%s", code, errOut)
+	}
+	if hub.lastReq.Policy != nil {
+		t.Fatalf("omitted policy flags sent policy=%+v, want nil", *hub.lastReq.Policy)
+	}
+
+	if code, _, errOut := runScanGate(t, "", append(base, "--fail-on-kev=false", "--fail-on-unknown=false")...); code != 0 {
+		t.Fatalf("explicit false exit=%d stderr=%s", code, errOut)
+	}
+	pol := hub.lastReq.Policy
+	if pol == nil || pol.FailOn != nil || pol.FailOnKEV == nil || *pol.FailOnKEV || pol.FailOnUnknown == nil || *pol.FailOnUnknown {
+		t.Fatalf("explicit false policy = %+v", pol)
+	}
+
+	if code, _, errOut := runScanGate(t, "", append(base, "--fail-on", " Medium ", "--fail-on-kev")...); code != 0 {
+		t.Fatalf("explicit flags exit=%d stderr=%s", code, errOut)
+	}
+	pol = hub.lastReq.Policy
+	if pol == nil || pol.FailOn == nil || *pol.FailOn != models.SeverityMedium || pol.FailOnKEV == nil || !*pol.FailOnKEV || pol.FailOnUnknown != nil {
+		t.Fatalf("explicit true policy = %+v", pol)
+	}
+
+	if code, _, _ := runScanGate(t, "", append(base, "--fail-on", "bogus")...); code != 2 {
+		t.Fatalf("invalid fail-on exit=%d, want 2", code)
+	}
+}
+
+func TestCmdScanGatePrintsAppliedExceptions(t *testing.T) {
+	t.Parallel()
+	hub := newScanGateFakeHub(t)
+	reportPath := writeScanFile(t, scanGateSARIF)
+	expires := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	hub.response = externalscan.EvaluateResponse{
+		SchemaVersion: 1, Decision: externalscan.DecisionPass, Complete: true,
+		ExceptionsApplied: []externalscan.AppliedException{{
+			ExceptionID: "EX-1", FindingID: "fnd_1", RuleID: "CVE-2025-0001", PackageName: "openssl",
+			Ecosystem: "rpm", Reason: "risk accepted", ExpiresAt: expires,
+		}},
+	}
+	code, out, errOut := runScanGate(t, "", "--url", hub.server.URL, "--key", "k", "--input", reportPath)
+	if code != 0 {
+		t.Fatalf("exception scan exit=%d stderr=%s", code, errOut)
+	}
+	for _, want := range []string{"Exceptions applied: 1", "exception=EX-1", "finding=fnd_1", "package=openssl", "risk accepted", expires.Format(time.RFC3339)} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("scan-gate output missing %q:\n%s", want, out)
+		}
 	}
 }

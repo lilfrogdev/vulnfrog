@@ -430,6 +430,24 @@ never converted into a pass by a CI wrapper; inspect stderr and stdout to
 distinguish policy failure (`1`) from input (`2`), transport (`3`), or
 incomplete/unsupported evaluation (`4`).
 
+**Workspace policy and precedence.** Gate settings resolve in three tiers:
+an explicit CLI or API request field wins, then workspace `policy.scan_gate`,
+then built-in defaults (`fail_on: high`, `fail_on_kev: false`,
+`fail_on_unknown: true`). Visited flags override workspace defaults, so
+`--fail-on-kev=false` or `--fail-on-unknown=false` disables a workspace `true`
+setting for that evaluation.
+
+**Expiring exceptions.** Workspace `policy.scan_gate.exceptions` holds governed
+exact-match `ScanException` entries: `id`, `rule_id`, `package_name`,
+`ecosystem`, `reason`, and `expires_at` (up to 365 days ahead, maximum 200
+entries, no wildcards or regular expressions). Applied exceptions are reported
+transparently in `exceptions_applied`. Exceptions never bypass an enforced
+`fail_on_kev` decision and never convert an incomplete evaluation into a pass.
+
+**Standalone policy file.** `vulnfrog scan --policy-file <path>` evaluates with
+a bounded YAML or JSON policy file (up to 64 KiB) supporting `cert_warn_days`,
+`cert_high_days`, `compliance_baseline`, and `additional_sensitive_ports`.
+
 ## Compliance baselines
 
 Workspace `policy.compliance_baseline` selects the mapping and severity posture:
@@ -450,6 +468,41 @@ exposed services and containers, `SC-8`/`SC-12`/`SC-13` for TLS and crypto, and
 
 FedRAMP ConMon remediation SLAs: `15d` KEV, `30d` Critical/High, `90d` Medium,
 `180d` Low.
+
+**Custom SLAs and workspace policy controls.** Workspace `policy.sla_days`
+customizes `kev`, `critical`, `high`, `medium`, `low`, and `due_soon`
+(defaults `15`, `30`, `30`, `90`, `180`, `7`). KEV findings use the more urgent
+of `kev` and the severity deadline (`min(kev, severity)`); informational
+findings remain without ordinary deadlines. Custom SLA schedules are reported
+clearly in the compliance summary and OSCAL metadata without redefining the
+named regulatory baselines (`standard`, `fedramp_moderate`, `fedramp_high`,
+`stig`).
+
+Other workspace policy controls: `additional_sensitive_ports` is additive on top
+of the 8 built-in sensitive ports; `ssh_failed_threshold` and
+`ssh_quiet_hours` tune SSH authentication failure alerting. SSH failed-login
+detection aggregates `ssh_failed` events over a bounded 15-minute observation
+window across batches, so thresholds up to `10000` trigger reliably when an
+agent delivers events in multiple log batches. Suppression governance uses
+`require_suppression_reason` and `max_suppression_hours`.
+
+### Declarative configuration
+
+`vulnfrog config` exports, validates, and applies workspace configuration:
+
+```bash
+vulnfrog config export --out config.yaml
+vulnfrog config validate --file config.yaml
+vulnfrog config apply --file config.yaml --dry-run
+vulnfrog config apply --file config.yaml
+```
+
+Exports use deterministic ordering, include only authorized resources, and never
+export secrets, tokens, or keys. `validate` checks the file before any write;
+`apply` validates first, never deletes resources absent from the file, and is
+idempotent on repeat apply. Partial failures are reported explicitly rather than
+silently ignored. Validation is shared across REST, MCP, and declarative config
+surfaces.
 
 Vulnfrog supports FedRAMP readiness and agency ATO evidence by mapping 19 NIST
 SP 800-53 Rev 5 controls, applying these ConMon remediation SLAs, and exporting
@@ -694,6 +747,14 @@ issuer is not leaf ML-DSA readiness.
 - `vulnfrog compliance poam --out poam.csv` writes an auditor-ready POA&M CSV
   (ConMon remediation SLAs, control mappings, owners, and status). The `export_poam`
   MCP tool and REST export return the same data.
+  - `--columns <col1,col2,...>` projects an ordered subset of the 12 approved
+    POA&M column IDs: `poam_id`, `controls`, `weakness_name`, `asset_identifier`,
+    `severity`, `kev`, `original_detection_date`, `scheduled_completion_date`,
+    `sla_status`, `status`, `remediation_plan`, `deviation_rationale`.
+  - `--include-verified` on `poam` and `oscal` includes verified closure rows and
+    requires both `compliance:export` and `findings:read`.
+  - The `export_poam` MCP tool supports matching `include_verified`, `tags`, and
+    `columns` parameters.
 - `vulnfrog compliance oscal --out oscal.json` writes NIST OSCAL 1.1.2 JSON.
 - `vulnfrog report --out report.html` writes a fully self-contained offline HTML
   executive report: posture, findings, compliance, fleet CBOM with split PQC

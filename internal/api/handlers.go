@@ -18,8 +18,10 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/cases"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/keylock"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
@@ -234,6 +236,15 @@ func (s *Server) logDriver() string {
 
 func (s *Server) enrichFindings(findings []models.Finding) {
 	analyzer.EnrichFindingsCompliance(findings, time.Now().UTC(), s.isKEV)
+}
+
+func (s *Server) enrichFindingsForWorkspace(ctx context.Context, workspaceID string, findings []models.Finding) error {
+	policy, err := s.loadWorkspacePolicy(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
+	analyzer.EnrichFindingsComplianceWithPolicy(findings, policy, s.currentTime(), s.isKEV)
+	return nil
 }
 
 func (s *Server) isKEV(cveID string) bool {
@@ -721,6 +732,15 @@ func (s *Server) handleSuppressFinding(w http.ResponseWriter, r *http.Request, p
 	}
 
 	ctx := r.Context()
+	policy, err := s.loadWorkspacePolicy(ctx, p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		return
+	}
+	if err := notification.ValidateSuppressionRequest(policy, req.Reason, req.ExpiresHours); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	now := time.Now().UTC()
 	var expiresAt *time.Time
 	if req.ExpiresHours > 0 {
@@ -966,7 +986,9 @@ func (s *Server) saveAlertChannel(w http.ResponseWriter, r *http.Request, p *aut
 	}
 	var existing *models.AlertChannel
 	if requestedID != "" {
-		defer s.routeConfigLocks.Lock("alert_channel:" + p.WorkspaceID + ":" + requestedID)()
+		key := "alert_channel:" + p.WorkspaceID + ":" + requestedID
+		defer LockRouteConfig(key)()
+		defer s.routeConfigLocks.Lock(key)()
 		loaded, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, requestedID)
 		switch {
 		case err == nil:
@@ -1031,6 +1053,10 @@ func (s *Server) saveAlertChannel(w http.ResponseWriter, r *http.Request, p *aut
 			return
 		}
 	}
+	if existing != nil && channel.Name == existing.Name && channel.Type == existing.Type && channel.Enabled == existing.Enabled && channel.MinSeverity == existing.MinSeverity && maps.Equal(channel.HostTags, existing.HostTags) && slices.Equal(channel.Categories, existing.Categories) && equalIntPtr(channel.TimeoutSeconds, existing.TimeoutSeconds) && channel.PayloadMode == existing.PayloadMode && equalIntPtr(channel.CooldownMinutes, existing.CooldownMinutes) && maps.Equal(channel.Config, existing.Config) {
+		writeJSON(w, http.StatusOK, map[string]any{"channel": alerts.MaskChannelSecrets(*existing), "unchanged": true})
+		return
+	}
 	if existing != nil {
 		channel.ClearRouteOptions = !channel.RouteOptions.HasUpdate() && channel.CooldownMinutes == nil && (existing.RouteOptions.HasUpdate() || existing.CooldownMinutes != nil)
 	}
@@ -1061,7 +1087,9 @@ func (s *Server) saveAlertChannel(w http.ResponseWriter, r *http.Request, p *aut
 
 func (s *Server) handleDeleteAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	channelID := r.PathValue("id")
-	defer s.routeConfigLocks.Lock("alert_channel:" + p.WorkspaceID + ":" + channelID)()
+	key := "alert_channel:" + p.WorkspaceID + ":" + channelID
+	defer LockRouteConfig(key)()
+	defer s.routeConfigLocks.Lock(key)()
 	err := s.store.DeleteAlertChannel(r.Context(), p.WorkspaceID, channelID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1142,6 +1170,22 @@ type stormPolicyPatch struct {
 	PauseSeconds  *int `json:"pause_seconds"`
 }
 
+type scanGatePolicyPatch struct {
+	FailOn        *string                 `json:"fail_on"`
+	FailOnKEV     *bool                   `json:"fail_on_kev"`
+	FailOnUnknown *bool                   `json:"fail_on_unknown"`
+	Exceptions    *[]models.ScanException `json:"exceptions"`
+}
+
+type slaPolicyPatch struct {
+	KEV      *int `json:"kev"`
+	Critical *int `json:"critical"`
+	High     *int `json:"high"`
+	Medium   *int `json:"medium"`
+	Low      *int `json:"low"`
+	DueSoon  *int `json:"due_soon"`
+}
+
 func applyOptionalInt(dst **int, f optionalField[int], validate func(*int) error) error {
 	if !f.Set {
 		return nil
@@ -1158,33 +1202,49 @@ func applyOptionalInt(dst **int, f optionalField[int], validate func(*int) error
 	return nil
 }
 
+func equalIntPtr(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	var req struct {
-		MinAlertSeverity             *string                         `json:"min_alert_severity"`
-		DefaultAlertSeverity         *string                         `json:"default_alert_severity"`
-		AlertCooldownMinutes         *int                            `json:"alert_cooldown_minutes"`
-		CertWarnDays                 *int                            `json:"cert_warn_days"`
-		CertHighDays                 *int                            `json:"cert_high_days"`
-		HeartbeatOfflineMins         *int                            `json:"heartbeat_offline_mins"`
-		EnableOSV                    *bool                           `json:"enable_osv"`
-		FedRAMPMode                  *bool                           `json:"fedramp_mode"`
-		ComplianceBaseline           *string                         `json:"compliance_baseline"`
-		FapolicydPolicy              *string                         `json:"fapolicyd_policy"`
-		RuntimeAllowlist             *[]string                       `json:"runtime_allowlist"`
-		DefaultTriagePrompt          *string                         `json:"default_triage_prompt"`
-		CanaryPaths                  *[]string                       `json:"canary_paths"`
-		EnforceMinAlertSeverity      *bool                           `json:"enforce_min_alert_severity"`
-		Storm                        optionalField[stormPolicyPatch] `json:"storm"`
-		NotificationMaxAttempts      optionalField[int]              `json:"notification_max_attempts"`
-		NotificationRetrySeconds     optionalField[int]              `json:"notification_retry_seconds"`
-		VerificationFreshnessMinutes optionalField[int]              `json:"verification_freshness_minutes"`
+		MinAlertSeverity             *string                            `json:"min_alert_severity"`
+		DefaultAlertSeverity         *string                            `json:"default_alert_severity"`
+		AlertCooldownMinutes         *int                               `json:"alert_cooldown_minutes"`
+		CertWarnDays                 *int                               `json:"cert_warn_days"`
+		CertHighDays                 *int                               `json:"cert_high_days"`
+		HeartbeatOfflineMins         *int                               `json:"heartbeat_offline_mins"`
+		EnableOSV                    *bool                              `json:"enable_osv"`
+		FedRAMPMode                  *bool                              `json:"fedramp_mode"`
+		ComplianceBaseline           *string                            `json:"compliance_baseline"`
+		FapolicydPolicy              *string                            `json:"fapolicyd_policy"`
+		RuntimeAllowlist             *[]string                          `json:"runtime_allowlist"`
+		DefaultTriagePrompt          *string                            `json:"default_triage_prompt"`
+		CanaryPaths                  *[]string                          `json:"canary_paths"`
+		EnforceMinAlertSeverity      *bool                              `json:"enforce_min_alert_severity"`
+		Storm                        optionalField[stormPolicyPatch]    `json:"storm"`
+		ScanGate                     optionalField[scanGatePolicyPatch] `json:"scan_gate"`
+		SLADays                      optionalField[slaPolicyPatch]      `json:"sla_days"`
+		AdditionalSensitivePorts     optionalField[[]int]               `json:"additional_sensitive_ports"`
+		SSHFailedThreshold           optionalField[int]                 `json:"ssh_failed_threshold"`
+		SSHQuietHours                optionalField[int]                 `json:"ssh_quiet_hours"`
+		RequireSuppressionReason     *bool                              `json:"require_suppression_reason"`
+		MaxSuppressionHours          optionalField[int]                 `json:"max_suppression_hours"`
+		NotificationMaxAttempts      optionalField[int]                 `json:"notification_max_attempts"`
+		NotificationRetrySeconds     optionalField[int]                 `json:"notification_retry_seconds"`
+		VerificationFreshnessMinutes optionalField[int]                 `json:"verification_freshness_minutes"`
 	}
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	ctx := r.Context()
-	defer s.routeConfigLocks.Lock("policy:" + p.WorkspaceID)()
+	key := "policy:" + p.WorkspaceID
+	defer LockRouteConfig(key)()
+	defer s.routeConfigLocks.Lock(key)()
 	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
@@ -1230,10 +1290,8 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		}
 	}
 	setIfSet(&policy.EnableOSV, req.EnableOSV)
-	complianceChanged := false
 	if req.FedRAMPMode != nil && policy.FedRAMPMode != *req.FedRAMPMode {
 		policy.FedRAMPMode = *req.FedRAMPMode
-		complianceChanged = true
 	}
 	if req.ComplianceBaseline != nil {
 		baseline := strings.ToLower(strings.TrimSpace(*req.ComplianceBaseline))
@@ -1241,10 +1299,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 			writeError(w, http.StatusBadRequest, "invalid compliance baseline")
 			return
 		}
-		if policy.ComplianceBaseline != baseline {
-			policy.ComplianceBaseline = baseline
-			complianceChanged = true
-		}
+		policy.ComplianceBaseline = baseline
 	}
 	if req.FapolicydPolicy != nil {
 		fapolicydPolicy := strings.ToLower(strings.TrimSpace(*req.FapolicydPolicy))
@@ -1252,10 +1307,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 			writeError(w, http.StatusBadRequest, "invalid fapolicyd_policy")
 			return
 		}
-		if policy.FapolicydPolicy != fapolicydPolicy {
-			policy.FapolicydPolicy = fapolicydPolicy
-			complianceChanged = true
-		}
+		policy.FapolicydPolicy = fapolicydPolicy
 	}
 	if req.RuntimeAllowlist != nil {
 		validated, err := ebpf.ValidateRuntimeAllowlist(*req.RuntimeAllowlist)
@@ -1302,7 +1354,74 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 			policy.Storm = &merged
 		}
 	}
+	if req.ScanGate.Set {
+		if req.ScanGate.Null {
+			policy.ScanGate = nil
+		} else {
+			merged := notification.DefaultScanGatePolicy()
+			if policy.ScanGate != nil {
+				merged = *policy.ScanGate
+			}
+			patch := req.ScanGate.Value
+			if patch.FailOn != nil {
+				merged.FailOn = models.Severity(*patch.FailOn)
+			}
+			if patch.FailOnKEV != nil {
+				merged.FailOnKEV = *patch.FailOnKEV
+			}
+			if patch.FailOnUnknown != nil {
+				merged.FailOnUnknown = *patch.FailOnUnknown
+			}
+			if patch.Exceptions != nil {
+				merged.Exceptions = append([]models.ScanException{}, (*patch.Exceptions)...)
+			}
+			validated, err := notification.ValidateScanGatePolicyWithOptions(&merged, s.currentTime(), patch.Exceptions != nil)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			policy.ScanGate = validated
+		}
+	}
+	if req.SLADays.Set {
+		if req.SLADays.Null {
+			policy.SLADays = nil
+		} else {
+			merged := notification.DefaultSLAPolicy()
+			if policy.SLADays != nil {
+				merged = *policy.SLADays
+			}
+			patch := req.SLADays.Value
+			setIfSet(&merged.KEV, patch.KEV)
+			setIfSet(&merged.Critical, patch.Critical)
+			setIfSet(&merged.High, patch.High)
+			setIfSet(&merged.Medium, patch.Medium)
+			setIfSet(&merged.Low, patch.Low)
+			setIfSet(&merged.DueSoon, patch.DueSoon)
+			if err := notification.ValidateSLAPolicy(&merged); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			policy.SLADays = &merged
+		}
+	}
+	if req.AdditionalSensitivePorts.Set {
+		if req.AdditionalSensitivePorts.Null {
+			policy.AdditionalSensitivePorts = nil
+		} else {
+			ports, err := notification.ValidateAdditionalSensitivePorts(req.AdditionalSensitivePorts.Value)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			policy.AdditionalSensitivePorts = ports
+		}
+	}
+	setIfSet(&policy.RequireSuppressionReason, req.RequireSuppressionReason)
 	for _, check := range []error{
+		applyOptionalInt(&policy.SSHFailedThreshold, req.SSHFailedThreshold, notification.ValidateSSHFailedThreshold),
+		applyOptionalInt(&policy.SSHQuietHours, req.SSHQuietHours, notification.ValidateSSHQuietHours),
+		applyOptionalInt(&policy.MaxSuppressionHours, req.MaxSuppressionHours, notification.ValidateMaxSuppressionHours),
 		applyOptionalInt(&policy.NotificationMaxAttempts, req.NotificationMaxAttempts, notification.ValidateNotificationMaxAttempts),
 		applyOptionalInt(&policy.NotificationRetrySeconds, req.NotificationRetrySeconds, notification.ValidateNotificationRetrySeconds),
 		applyOptionalInt(&policy.VerificationFreshnessMinutes, req.VerificationFreshnessMinutes, notification.ValidateVerificationFreshnessMinutes),
@@ -1318,6 +1437,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 	if policy.DefaultAlertSeverity == "" {
 		policy.DefaultAlertSeverity = models.SeverityHigh
 	}
+	complianceChanged := notification.CompliancePolicyAffected(previousPolicy, *policy)
 	policy.WorkspaceID = p.WorkspaceID
 	policy.UpdatedAt = time.Now().UTC()
 	floorChanged := previousPolicy.EnforceMinAlertSeverity != policy.EnforceMinAlertSeverity || previousPolicy.MinAlertSeverity != policy.MinAlertSeverity
@@ -1347,61 +1467,30 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
-// reconcileCompliancePolicy re-evaluates compliance findings on each host's latest snapshot without touching CVEs or making network calls.
+// reconcileCompliancePolicy re-evaluates compliance findings on each host's latest snapshot.
 func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID string, policy models.Policy) error {
+	_, err := service.ReconcileCompliancePolicy(ctx, s.store, workspaceID, policy, service.PolicyReconcileOptions{})
+	return err
+}
 
-	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
-	if err != nil {
-		return err
+var sharedRouteConfigLocks keylock.Locker
+
+func LockRouteConfig(key string) func()           { return sharedRouteConfigLocks.Lock(key) }
+func AlertRouteSig(ch models.AlertChannel) string { return alertRouteSig(ch) }
+func WakeupRouteSig(w models.AgentWakeup) string  { return wakeupRouteSig(w) }
+func PolicyRouteSig(p models.Policy) string       { return policyRouteSig(p) }
+
+func StageRouteRecheckSweep(ctx context.Context, st store.Store, workspaceID, hostID, targetKind, targetID, reason, expectedSig string) error {
+	payloadJSON, _ := json.Marshal(cases.CaseOpenedOutboxPayload{HostID: hostID, RouteRecheck: true, TargetKind: targetKind, TargetID: targetID, ExpectedRouteSig: expectedSig})
+	item := models.DeliveryOutboxItem{
+		WorkspaceID: workspaceID, Kind: models.DeliveryKindCaseOpened,
+		DedupeKey:   "route_recheck:" + reason + ":" + targetKind + ":" + targetID + ":" + hostID + ":" + id.New("rr"),
+		PayloadJSON: string(payloadJSON), NextAttemptAt: time.Now().UTC(),
 	}
-	afterHostID := ""
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		hosts, err := s.store.ListHostsPage(ctx, workspaceID, afterHostID, 50)
-		if err != nil {
-			return err
-		}
-		if len(hosts) == 0 {
-			return nil
-		}
-		afterHostID = hosts[len(hosts)-1].ID
-		byHost, err := s.pageFindings(ctx, workspaceID, hosts, store.FindingFilter{})
-		if err != nil {
-			return err
-		}
-		now := time.Now().UTC()
-		snapshots, err := s.latestSnapshots(ctx, workspaceID, hosts)
-		if err != nil {
-			return err
-		}
-		for _, host := range hosts {
-			snap := snapshots[host.ID]
-			if snap == nil || snap.Facts.Compliance == nil {
-				continue
-			}
-			existing := byHost[host.ID]
-			merged := make([]models.Finding, 0, len(existing)+9)
-			for _, finding := range existing {
-				if finding.Category == models.CategoryCompliance || finding.Category == models.CategoryLogs || finding.Category == models.CategoryRuntime {
-					continue
-				}
-				if finding.Status != models.FindingStatusOpen && finding.Status != models.FindingStatusSuppressed {
-					continue
-				}
-				merged = append(merged, finding)
-			}
-			merged = append(merged, analyzer.EvaluateComplianceFindings(workspaceID, host, *snap, policy, suppressions)...)
-			_, _, err = s.store.CommitHostAnalysisIfRevision(ctx, workspaceID, host.ID, host.Revision, merged, nil, now)
-			if errors.Is(err, store.ErrStaleRevision) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-		}
-	}
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := st.EnqueueDelivery(save, item)
+	return err
 }
 
 func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
