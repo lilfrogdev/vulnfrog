@@ -465,8 +465,8 @@ func TestMigration23UpgradeAndDualFormatCoexistence(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 23 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 23", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 24 {
+		t.Fatalf("upgraded schema version = %d (err=%v), want 24", version, err)
 	}
 	var tableSQL string
 	if err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='snapshot_inventory_blocks'`).Scan(&tableSQL); err != nil {
@@ -765,7 +765,7 @@ func TestSnapshotStorageFailClosedCodecSecurity(t *testing.T) {
 		if _, err := decodeDynamicFactsV1(2, blob, int64(rawLen), sum, "", ""); err == nil || !strings.Contains(err.Error(), "encoding") {
 			t.Fatalf("unknown facts encoding error = %v", err)
 		}
-		if _, err := decodeSnapshotFactsFromBlocks(storedSnapshotFields{factsEncoding: 2}, nil, nil); err == nil || !strings.Contains(err.Error(), "encoding") {
+		if _, err := decodeSnapshotFactsFromBlocks(storedSnapshotFields{factsEncoding: 2}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "encoding") {
 			t.Fatalf("unknown snapshot encoding error = %v", err)
 		}
 		if _, err := decodeEvidenceCollectors(2, "{}", blob, rawLen, sum); err == nil || !strings.Contains(err.Error(), "collectors_encoding") {
@@ -1435,7 +1435,7 @@ func TestInventoryBlockPruneGC(t *testing.T) {
 		t.Fatalf("v23 prune estimate = %d (json=%d blob=%d), want sum including facts_blob", estimatedLen, factsJSONLen, factsBlobLen)
 	}
 
-	s.snapshotPruneByteBudget = 1
+	s.snapshotPruneByteBudget.Store(1)
 	pruned, err := s.PruneExpiredHistory(ctx, 7, now)
 	if err != nil {
 		t.Fatalf("PruneExpiredHistory: %v", err)
@@ -2821,7 +2821,7 @@ func TestSnapshotPruneByteBudgetIncludesInventoryBlocks(t *testing.T) {
 		t.Fatalf("inventory blocks = %d, min payload = %d, want %d blocks with payload > 2", blockCount, minPayload, oldCount*2)
 	}
 	budget := minPayload / 2
-	s.snapshotPruneByteBudget = budget
+	s.snapshotPruneByteBudget.Store(budget)
 
 	payloadSizes := map[string]int64{}
 	blockRows, err := s.db.QueryContext(ctx,
@@ -3425,7 +3425,7 @@ func TestPruneBatchBoundariesAndSharedBlockCharge(t *testing.T) {
 		s.onPruneBatch = func(deleted, batchBytes int64) {
 			batches = append(batches, pruneBatchRecord{deleted: deleted, batchBytes: batchBytes})
 		}
-		s.snapshotPruneByteBudget = budget
+		s.snapshotPruneByteBudget.Store(budget)
 		pruned, err := s.PruneExpiredHistory(ctx, 7, now)
 		if err != nil || pruned != 4 {
 			t.Fatalf("PruneExpiredHistory = (%d, %v), want (4, nil)", pruned, err)
@@ -3475,7 +3475,7 @@ func TestPruneBatchBoundariesAndSharedBlockCharge(t *testing.T) {
 		s.onPruneBatch = func(deleted, batchBytes int64) {
 			batches = append(batches, pruneBatchRecord{deleted: deleted, batchBytes: batchBytes})
 		}
-		s.snapshotPruneByteBudget = budget
+		s.snapshotPruneByteBudget.Store(budget)
 		pruned, err := s.PruneExpiredHistory(ctx, 7, now)
 		if err != nil || pruned != 4 {
 			t.Fatalf("PruneExpiredHistory = (%d, %v), want (4, nil)", pruned, err)

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1738,5 +1739,467 @@ func TestContainsFoldLower(t *testing.T) {
 	}
 	if !containsFoldLower("ÜberAdmin login", "überadmin") {
 		t.Fatal("expected UTF-8 fallback match")
+	}
+}
+
+func TestOpenWiresTuningOptions(t *testing.T) {
+	ps, err := Open(Config{
+		Dir:                        t.TempDir(),
+		ParquetCompactMinFiles:     8,
+		ParquetAutoCompactMinFiles: 12,
+		ParquetCompactBatchBytes:   4 << 20,
+	})
+	if err != nil {
+		t.Fatalf("Open parquet: %v", err)
+	}
+	parquetStore, ok := ps.(*ParquetStore)
+	if !ok {
+		t.Fatalf("Open parquet returned %T", ps)
+	}
+	if parquetStore.compactMinFiles != 8 || parquetStore.autoCompactMinFiles != 12 || parquetStore.compactBatchBytes != 4<<20 {
+		t.Errorf("parquet options = %d/%d/%d", parquetStore.compactMinFiles, parquetStore.autoCompactMinFiles, parquetStore.compactBatchBytes)
+	}
+	if err := ps.Close(); err != nil {
+		t.Fatalf("Close parquet: %v", err)
+	}
+	if _, err := Open(Config{Dir: t.TempDir(), ParquetCompactMinFiles: 2}); err == nil {
+		t.Fatal("Open parquet must reject invalid options")
+	}
+
+	s3Store, err := Open(Config{
+		Driver:              DriverS3Parquet,
+		Dir:                 t.TempDir(),
+		S3Endpoint:          "http://127.0.0.1:9000",
+		S3Bucket:            "bucket",
+		S3AccessKey:         "access",
+		S3SecretKey:         "secret",
+		S3ReconcileInterval: -1,
+		S3Timeout:           15 * time.Second,
+		S3UploadConcurrency: 2,
+		S3UploadsPerPass:    7,
+		S3PassBudget:        2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Open s3: %v", err)
+	}
+	s3 := s3Store.(*S3ParquetStore)
+	if s3.client.Timeout != 15*time.Second || cap(s3.uploadSem) != 2 || s3.uploadsPerPass != 7 || s3.passBudget != 2*time.Second {
+		t.Errorf("s3 options = timeout:%s sem:%d perPass:%d budget:%s", s3.client.Timeout, cap(s3.uploadSem), s3.uploadsPerPass, s3.passBudget)
+	}
+	if err := s3Store.Close(); err != nil {
+		t.Fatalf("Close s3: %v", err)
+	}
+
+	chStore, err := Open(Config{
+		Driver:                  DriverClickHouse,
+		ClickHouseURL:           "http://localhost:8123",
+		ClickHouseTimeout:       15 * time.Second,
+		ClickHouseMaxInsertRows: 50,
+	})
+	if err != nil {
+		t.Fatalf("Open clickhouse: %v", err)
+	}
+	ch := chStore.(*ClickHouseStore)
+	if ch.client.Timeout != 15*time.Second || ch.maxInsertRows != 50 {
+		t.Errorf("clickhouse options = timeout:%s maxRows:%d", ch.client.Timeout, ch.maxInsertRows)
+	}
+}
+
+func TestParquetStoreOptionsValidationAndDefaults(t *testing.T) {
+	st, err := NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewParquetStore: %v", err)
+	}
+	if st.compactMinFiles != 16 || st.autoCompactMinFiles != 32 || st.compactBatchBytes != 16<<20 {
+		t.Errorf("defaults = %d/%d/%d", st.compactMinFiles, st.autoCompactMinFiles, st.compactBatchBytes)
+	}
+	_ = st.Close()
+
+	invalids := []ParquetOptions{
+		{CompactMinFiles: -1},
+		{CompactMinFiles: 3},
+		{CompactMinFiles: 4097},
+		{AutoCompactMinFiles: -1},
+		{AutoCompactMinFiles: 3},
+		{AutoCompactMinFiles: 4097},
+		{CompactMinFiles: 16, AutoCompactMinFiles: 15},
+		{CompactMinFiles: 8, AutoCompactMinFiles: 4},
+		{CompactBatchBytes: -1},
+		{CompactBatchBytes: 1<<20 - 1},
+		{CompactBatchBytes: 128<<20 + 1},
+	}
+	for _, opts := range invalids {
+		if _, err := NewParquetStoreWithOptions(t.TempDir(), opts); err == nil {
+			t.Fatalf("NewParquetStoreWithOptions(%+v) must fail", opts)
+		}
+	}
+
+	custom, err := NewParquetStoreWithOptions(t.TempDir(), ParquetOptions{CompactMinFiles: 4, AutoCompactMinFiles: 6, CompactBatchBytes: 2 << 20})
+	if err != nil {
+		t.Fatalf("custom options: %v", err)
+	}
+	if custom.compactMinFiles != 4 || custom.autoCompactMinFiles != 6 || custom.compactBatchBytes != 2<<20 {
+		t.Errorf("custom = %d/%d/%d", custom.compactMinFiles, custom.autoCompactMinFiles, custom.compactBatchBytes)
+	}
+	_ = custom.Close()
+
+	highMin, err := NewParquetStoreWithOptions(t.TempDir(), ParquetOptions{CompactMinFiles: 40})
+	if err != nil {
+		t.Fatalf("high min options: %v", err)
+	}
+	if highMin.autoCompactMinFiles != 40 {
+		t.Errorf("autoCompactMinFiles = %d, want 40 derived from compactMinFiles", highMin.autoCompactMinFiles)
+	}
+	_ = highMin.Close()
+}
+
+func TestParquetStoreCustomCompactionOptions(t *testing.T) {
+	t.Run("candidate_half_budget_limit", func(t *testing.T) {
+		st, err := NewParquetStoreWithOptions(t.TempDir(), ParquetOptions{CompactMinFiles: 4, AutoCompactMinFiles: 8, CompactBatchBytes: 1 << 20})
+		if err != nil {
+			t.Fatalf("NewParquetStoreWithOptions: %v", err)
+		}
+		defer st.Close()
+		dir := filepath.Join(st.baseDir, "ws_limit", "dt=2026-05-01")
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		small := filepath.Join(dir, "0000000000000000001-small.parquet")
+		atLimit := filepath.Join(dir, "0000000000000000002-limit.parquet")
+		if err := os.WriteFile(small, make([]byte, 128), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(atLimit, make([]byte, (1<<20)/2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		total, candidates, pendingJournal, err := st.listCompactionCandidates(dir)
+		if err != nil || pendingJournal || total != 2 || len(candidates) != 1 || candidates[0].path != small {
+			t.Fatalf("candidates total=%d len=%d pending=%v err=%v", total, len(candidates), pendingJournal, err)
+		}
+	})
+
+	t.Run("compact_min_files", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := NewParquetStoreWithOptions(t.TempDir(), ParquetOptions{CompactMinFiles: 4, AutoCompactMinFiles: 8, CompactBatchBytes: 1 << 20})
+		if err != nil {
+			t.Fatalf("NewParquetStoreWithOptions: %v", err)
+		}
+		defer st.Close()
+		st.disableAutoCompact = true
+		day := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+		for i := 0; i < 4; i++ {
+			if err := st.Append(ctx, "ws_min", []models.SecurityLogEvent{{
+				ID: fmt.Sprintf("min_%d", i), HostID: "h1", Timestamp: day.Add(time.Duration(i) * time.Second), Source: "sshd", Message: "min",
+			}}); err != nil {
+				t.Fatalf("append %d: %v", i, err)
+			}
+		}
+		st.disableAutoCompact = false
+		removed, err := st.CompactWorkspace(ctx, "ws_min", 0)
+		if err != nil || removed != 4 {
+			t.Fatalf("CompactWorkspace removed=%d err=%v, want 4", removed, err)
+		}
+		files, err := partitionFiles(filepath.Join(st.baseDir, "ws_min", "dt=2026-05-01"))
+		if err != nil || len(files) != 1 {
+			t.Fatalf("files after compact=%d err=%v, want 1", len(files), err)
+		}
+	})
+
+	t.Run("auto_compact_min_files", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := NewParquetStoreWithOptions(t.TempDir(), ParquetOptions{CompactMinFiles: 4, AutoCompactMinFiles: 4, CompactBatchBytes: 1 << 20})
+		if err != nil {
+			t.Fatalf("NewParquetStoreWithOptions: %v", err)
+		}
+		defer st.Close()
+		st.disableAutoCompact = true
+		day := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
+		for i := 0; i < 4; i++ {
+			if err := st.Append(ctx, "ws_auto", []models.SecurityLogEvent{{
+				ID: fmt.Sprintf("auto_%d", i), HostID: "h1", Timestamp: day.Add(time.Duration(i) * time.Second), Source: "sshd", Message: "auto",
+			}}); err != nil {
+				t.Fatalf("append %d: %v", i, err)
+			}
+		}
+		partDir := filepath.Join(st.baseDir, "ws_auto", "dt=2026-05-02")
+		st.disableAutoCompact = false
+		st.maybeCompact("ws_auto", partDir)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			files, err := partitionFiles(partDir)
+			if err == nil && len(files) == 1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		files, err := partitionFiles(partDir)
+		if err != nil || len(files) != 1 {
+			t.Fatalf("files after auto compact=%d err=%v, want 1", len(files), err)
+		}
+	})
+}
+
+func newChunkingServer(t *testing.T, failOn int) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var inserts []string
+	insertNum := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		sql := r.URL.Query().Get("query")
+		if sql == "" {
+			sql = string(body)
+		}
+		if strings.HasPrefix(sql, "CREATE TABLE") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if !strings.HasPrefix(sql, "INSERT INTO") {
+			t.Errorf("unexpected clickhouse query: %s", sql)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		inserts = append(inserts, string(body))
+		insertNum++
+		n := insertNum
+		mu.Unlock()
+		if failOn > 0 && n == failOn {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	get := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), inserts...)
+	}
+	return srv, get
+}
+
+func TestClickHouseAppendChunking(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	makeEvents := func(n int) []models.SecurityLogEvent {
+		events := make([]models.SecurityLogEvent, n)
+		for i := range events {
+			events[i] = models.SecurityLogEvent{
+				ID: fmt.Sprintf("evt_%d", i), HostID: "h1", Timestamp: base.Add(time.Duration(i) * time.Second), Source: "sshd", Message: "chunk",
+			}
+		}
+		return events
+	}
+	bodyLines := func(body string) []string {
+		return strings.Split(strings.TrimSpace(body), "\n")
+	}
+
+	t.Run("zero_is_single_request", func(t *testing.T) {
+		srv, getInserts := newChunkingServer(t, 0)
+		st, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(ctx, "ws_chunk", makeEvents(5)); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		inserts := getInserts()
+		if len(inserts) != 1 || len(bodyLines(inserts[0])) != 5 {
+			t.Fatalf("inserts=%d lines=%d, want 1/5", len(inserts), len(bodyLines(inserts[0])))
+		}
+	})
+
+	t.Run("len_at_limit_single_request", func(t *testing.T) {
+		srv, getInserts := newChunkingServer(t, 0)
+		st, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL, MaxInsertRows: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(ctx, "ws_chunk", makeEvents(5)); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		inserts := getInserts()
+		if len(inserts) != 1 || len(bodyLines(inserts[0])) != 5 {
+			t.Fatalf("inserts=%d lines=%d, want 1/5", len(inserts), len(bodyLines(inserts[0])))
+		}
+	})
+
+	t.Run("chunked_sequential_batches", func(t *testing.T) {
+		srv, getInserts := newChunkingServer(t, 0)
+		st, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL, MaxInsertRows: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(ctx, "ws_chunk", makeEvents(5)); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		inserts := getInserts()
+		if len(inserts) != 3 {
+			t.Fatalf("inserts=%d, want 3", len(inserts))
+		}
+		wantSizes := []int{2, 2, 1}
+		wantIDs := [][]string{{"evt_0", "evt_1"}, {"evt_2", "evt_3"}, {"evt_4"}}
+		for i, body := range inserts {
+			lines := bodyLines(body)
+			if len(lines) != wantSizes[i] {
+				t.Fatalf("insert[%d] lines=%d, want %d", i, len(lines), wantSizes[i])
+			}
+			for j, line := range lines {
+				var row map[string]any
+				if err := json.Unmarshal([]byte(line), &row); err != nil {
+					t.Fatalf("decode insert[%d][%d]: %v", i, j, err)
+				}
+				if row["id"] != wantIDs[i][j] {
+					t.Fatalf("insert[%d][%d] id=%v, want %s", i, j, row["id"], wantIDs[i][j])
+				}
+			}
+		}
+	})
+
+	t.Run("partial_error_stops_and_invalidates", func(t *testing.T) {
+		srv, getInserts := newChunkingServer(t, 2)
+		st, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL, MaxInsertRows: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		genBefore := st.generation
+		err = st.Append(ctx, "ws_chunk", makeEvents(5))
+		if err == nil {
+			t.Fatal("Append must propagate batch error")
+		}
+		if inserts := getInserts(); len(inserts) != 2 {
+			t.Fatalf("inserts=%d, want 2 before failing immediately", len(inserts))
+		}
+		if st.generation <= genBefore {
+			t.Fatalf("stats generation %d, want > %d after failed append", st.generation, genBefore)
+		}
+	})
+}
+
+func TestClickHouseAppendPartialFailureAndRetry(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	events := make([]models.SecurityLogEvent, 5)
+	for i := range events {
+		events[i] = models.SecurityLogEvent{
+			ID: fmt.Sprintf("evt_%d", i), HostID: "h1", Timestamp: base.Add(time.Duration(i) * time.Second), Source: "sshd", Message: "chunk",
+		}
+	}
+
+	var mu sync.Mutex
+	var committed []string
+	inserts := 0
+	failSecond := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		sql := r.URL.Query().Get("query")
+		if sql == "" {
+			sql = string(body)
+		}
+		if strings.HasPrefix(sql, "CREATE TABLE") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if !strings.HasPrefix(sql, "INSERT INTO") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		inserts++
+		fail := inserts == 2 && failSecond
+		if fail {
+			failSecond = false
+		}
+		if !fail {
+			for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+				var row struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal([]byte(line), &row); err == nil {
+					committed = append(committed, row.ID)
+				}
+			}
+		}
+		mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	st, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL, MaxInsertRows: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(ctx, "ws_partial", events); err == nil {
+		t.Fatal("Append must return error when chunk 2 fails")
+	}
+	mu.Lock()
+	got := append([]string(nil), committed...)
+	mu.Unlock()
+	if want := []string{"evt_0", "evt_1"}; !slices.Equal(got, want) {
+		t.Fatalf("committed after failed append = %v, want %v", got, want)
+	}
+
+	if err := st.Append(ctx, "ws_partial", events); err != nil {
+		t.Fatalf("retry Append: %v", err)
+	}
+	mu.Lock()
+	got = append([]string(nil), committed...)
+	mu.Unlock()
+	want := []string{"evt_0", "evt_1", "evt_0", "evt_1", "evt_2", "evt_3", "evt_4"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("committed after retry = %v, want %v", got, want)
+	}
+}
+
+func TestClickHouseStoreTuningValidationAndTimeout(t *testing.T) {
+	for _, cfg := range []ClickHouseConfig{
+		{URL: "http://localhost:8123", Timeout: -1},
+		{URL: "http://localhost:8123", MaxInsertRows: -1},
+		{URL: "http://localhost:8123", MaxInsertRows: 10001},
+	} {
+		if _, err := NewClickHouseStore(cfg); err == nil {
+			t.Fatalf("NewClickHouseStore(%+v) must fail", cfg)
+		}
+	}
+	def, err := NewClickHouseStore(ClickHouseConfig{URL: "http://localhost:8123"})
+	if err != nil {
+		t.Fatalf("default store: %v", err)
+	}
+	if def.client.Timeout != 30*time.Second || def.maxInsertRows != 0 {
+		t.Errorf("defaults timeout=%s maxRows=%d", def.client.Timeout, def.maxInsertRows)
+	}
+	custom, err := NewClickHouseStore(ClickHouseConfig{URL: "http://localhost:8123", Timeout: 45 * time.Second, MaxInsertRows: 3})
+	if err != nil {
+		t.Fatalf("custom store: %v", err)
+	}
+	if custom.client.Timeout != 45*time.Second || custom.maxInsertRows != 3 {
+		t.Errorf("custom timeout=%s maxRows=%d", custom.client.Timeout, custom.maxInsertRows)
+	}
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(300 * time.Millisecond):
+		}
+	}))
+	defer slow.Close()
+	timed, err := NewClickHouseStore(ClickHouseConfig{URL: slow.URL, Timeout: 30 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if timed.client.Timeout != 30*time.Millisecond {
+		t.Errorf("client timeout=%s, want 30ms", timed.client.Timeout)
+	}
+	err = timed.Append(context.Background(), "ws_timeout", []models.SecurityLogEvent{{
+		ID: "t1", HostID: "h1", Timestamp: time.Now().UTC(), Source: "sshd", Message: "timeout",
+	}})
+	if err == nil {
+		t.Fatal("Append must fail when request exceeds configured timeout")
 	}
 }

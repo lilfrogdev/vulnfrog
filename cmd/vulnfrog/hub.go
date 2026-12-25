@@ -112,6 +112,15 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	logDriver := fs.String("log-driver", "", "external log store driver (parquet, s3_parquet, clickhouse)")
 	logDir := fs.String("log-dir", "", "directory for local Parquet security log archive")
 	logRetentionDays := fs.Int("log-retention-days", 0, "security log and history retention in days (0 = keep forever)")
+	autoCloseVerifiedCases := fs.Bool("auto-close-verified-cases", false, "auto-close verified remediation cases")
+	staleSnapshotThreshold := fs.Duration("stale-snapshot-threshold", 0, "snapshot staleness threshold (Go duration, 5m..24h)")
+	offlineCheckInterval := fs.Duration("offline-check-interval", 0, "offline host sweep interval (Go duration, 5s..300s)")
+	analysisWorkers := fs.Int("analysis-workers", 0, "async analysis worker count (1..64)")
+	deliveryWorkers := fs.Int("delivery-workers", 0, "delivery outbox worker count (1..64)")
+	pruneInterval := fs.Duration("prune-interval", 0, "retention prune sweep interval (Go duration, 15m..168h)")
+	snapshotPruneBudgetMiB := fs.Int("snapshot-prune-budget-mib", 0, "per-batch snapshot prune byte budget in MiB (1..128)")
+	historyRetentionDays := fs.Int("history-retention-days", 0, "SQLite history retention in days (0 = keep forever)")
+	snapshotRetentionDays := fs.Int("snapshot-retention-days", 0, "SQLite snapshot retention in days (0 = keep forever)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -196,6 +205,39 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		log.Printf("invalid log_store.retention_days %d (must be >= 0; 0 keeps forever)", cfg.LogStore.RetentionDays)
 		return 2
 	}
+	if set["stale-snapshot-threshold"] {
+		cfg.StaleSnapshotThreshold = *staleSnapshotThreshold
+	}
+	if set["offline-check-interval"] {
+		cfg.OfflineCheckInterval = *offlineCheckInterval
+	}
+	if set["prune-interval"] {
+		cfg.Retention.PruneInterval = *pruneInterval
+	}
+	if set["auto-close-verified-cases"] {
+		cfg.AutoCloseVerifiedCases = *autoCloseVerifiedCases
+	}
+	if set["analysis-workers"] {
+		cfg.Analysis.Workers = *analysisWorkers
+	}
+	if set["delivery-workers"] {
+		cfg.Delivery.Workers = *deliveryWorkers
+	}
+	if set["snapshot-prune-budget-mib"] {
+		cfg.Retention.SnapshotPruneBudgetMiB = *snapshotPruneBudgetMiB
+	}
+	if set["history-retention-days"] {
+		v := *historyRetentionDays
+		cfg.Retention.HistoryDays = &v
+	}
+	if set["snapshot-retention-days"] {
+		v := *snapshotRetentionDays
+		cfg.Retention.SnapshotDays = &v
+	}
+	if err := cfg.ValidateOperations(); err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server: %v\n", err)
+		return 2
+	}
 	listenExplicit := set["listen"] || strings.TrimSpace(os.Getenv("VULNFROG_LISTEN_ADDR")) != ""
 	applyTLSDefaults(&cfg, listenExplicit)
 	if err := validateServeStartup(&cfg, stderr); err != nil {
@@ -269,6 +311,10 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
+	if err := st.SetSnapshotPruneByteBudget(int64(cfg.Retention.SnapshotPruneBudgetMiB) << 20); err != nil {
+		log.Printf("configure snapshot prune budget: %v", err)
+		return 1
+	}
 	if recovered, err := st.RecoverAbandonedGovernancePrunes(ctx, time.Now().UTC()); err != nil {
 		log.Printf("recover abandoned governance prune markers: %v", err)
 		return 1
@@ -277,20 +323,30 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	}
 
 	lsCfg := logstore.Config{
-		Driver:             cfg.LogStore.Driver,
-		Dir:                cfg.LogStore.Dir,
-		RetentionDays:      cfg.LogStore.RetentionDays,
-		ClickHouseURL:      cfg.LogStore.ClickHouseURL,
-		ClickHouseDB:       cfg.LogStore.ClickHouseDB,
-		ClickHouseUser:     cfg.LogStore.ClickHouseUser,
-		ClickHousePassword: cfg.LogStore.ClickHousePassword,
-		S3Endpoint:         cfg.LogStore.S3Endpoint,
-		S3Region:           cfg.LogStore.S3Region,
-		S3Bucket:           cfg.LogStore.S3Bucket,
-		S3Prefix:           cfg.LogStore.S3Prefix,
-		S3AccessKey:        cfg.LogStore.S3AccessKey,
-		S3SecretKey:        cfg.LogStore.S3SecretKey,
-		TLSMinVersion:      outboundTLSMin,
+		Driver:                     cfg.LogStore.Driver,
+		Dir:                        cfg.LogStore.Dir,
+		RetentionDays:              cfg.LogStore.RetentionDays,
+		ClickHouseURL:              cfg.LogStore.ClickHouseURL,
+		ClickHouseDB:               cfg.LogStore.ClickHouseDB,
+		ClickHouseUser:             cfg.LogStore.ClickHouseUser,
+		ClickHousePassword:         cfg.LogStore.ClickHousePassword,
+		S3Endpoint:                 cfg.LogStore.S3Endpoint,
+		S3Region:                   cfg.LogStore.S3Region,
+		S3Bucket:                   cfg.LogStore.S3Bucket,
+		S3Prefix:                   cfg.LogStore.S3Prefix,
+		S3AccessKey:                cfg.LogStore.S3AccessKey,
+		S3SecretKey:                cfg.LogStore.S3SecretKey,
+		TLSMinVersion:              outboundTLSMin,
+		ParquetCompactMinFiles:     cfg.LogStore.Parquet.CompactMinFiles,
+		ParquetAutoCompactMinFiles: cfg.LogStore.Parquet.AutoCompactMinFiles,
+		ParquetCompactBatchBytes:   int64(cfg.LogStore.Parquet.CompactBatchMiB) << 20,
+		S3Timeout:                  cfg.LogStore.S3.Timeout,
+		S3ReconcileInterval:        cfg.LogStore.S3.ReconcileInterval,
+		S3UploadConcurrency:        cfg.LogStore.S3.UploadConcurrency,
+		S3UploadsPerPass:           cfg.LogStore.S3.UploadsPerPass,
+		S3PassBudget:               cfg.LogStore.S3.PassBudget,
+		ClickHouseTimeout:          cfg.LogStore.ClickHouse.Timeout,
+		ClickHouseMaxInsertRows:    cfg.LogStore.ClickHouse.MaxInsertRows,
 	}
 	if lsCfg.Dir == "" && (lsCfg.Driver == "" || lsCfg.Driver == logstore.DriverParquet || lsCfg.Driver == logstore.DriverS3Parquet) {
 		lsCfg.Dir = defaultLogDir(cfg.DBPath)
@@ -360,11 +416,12 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 
 	var apiSrv *api.Server
 	svcs := service.New(service.Options{
-		Store:             st,
-		LogStore:          ls,
-		AirgapMode:        cfg.AirgapMode,
-		DisableOSVNetwork: cfg.AirgapMode || !cfg.EnableOSV,
-		IsKEV:             triageEngine.IsKEV,
+		Store:                  st,
+		LogStore:               ls,
+		AirgapMode:             cfg.AirgapMode,
+		DisableOSVNetwork:      cfg.AirgapMode || !cfg.EnableOSV,
+		StaleSnapshotThreshold: cfg.StaleSnapshotThreshold,
+		IsKEV:                  triageEngine.IsKEV,
 		AdvisoryHealth: func() service.AdvisoryHealth {
 			if apiSrv == nil {
 				return service.AdvisoryHealth{}
@@ -415,6 +472,12 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		AllowHTTPBootstrap:      cfg.AllowHTTPBootstrap,
 		EPSSSpikeThreshold:      cfg.EPSSSpikeThreshold,
 		AdvisoryRefreshInterval: cfg.AdvisoryRefreshInterval,
+		StaleSnapshotThreshold:  cfg.StaleSnapshotThreshold,
+		AutoCloseVerifiedCases:  cfg.AutoCloseVerifiedCases,
+		AsyncMaxWorkers:         cfg.Analysis.Workers,
+		AsyncMaxPending:         cfg.Analysis.MaxPending,
+		OutboxMaxWorkers:        cfg.Delivery.Workers,
+		OutboxPollInterval:      cfg.Delivery.PollInterval,
 		Services:                svcs,
 		MCPHandler:              mcpSrv,
 		Wakeups:                 wakeupDispatcher,
@@ -438,11 +501,12 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	go func() { defer close(outboxDone); apiSrv.RunDeliveryOutboxLoop(outboxCtx) }()
 	defer stopOutbox()
 
-	go runOfflineDetector(ctx, st, alertRouter, effectiveURL)
+	go runOfflineDetector(ctx, st, alertRouter, effectiveURL, cfg.OfflineCheckInterval)
 	go runAuthArtifactPruner(ctx, st)
 	go runSignalPruner(ctx, st)
-	if cfg.LogStore.RetentionDays > 0 {
-		go runRetentionPruner(ctx, st, ls, cfg.LogStore.RetentionDays)
+	logDays, historyDays, snapshotDays := cfg.LogStore.RetentionDays, cfg.EffectiveHistoryRetentionDays(), cfg.EffectiveSnapshotRetentionDays()
+	if logDays > 0 || historyDays > 0 || snapshotDays > 0 {
+		go runRetentionPruner(ctx, st, ls, logDays, historyDays, snapshotDays, cfg.Retention.PruneInterval)
 	}
 	if cfg.AdvisoryRefreshInterval > 0 && ((!cfg.AirgapMode && cfg.EnableOSV) || cfg.OfflineBundlePath != "") {
 		go apiSrv.RunAdvisoryReevalLoop(ctx)
@@ -564,6 +628,9 @@ func shutdownMetricsServer(metricsSrv *http.Server, metricsLn net.Listener) {
 }
 
 func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
+	if err := cfg.ValidateOperations(); err != nil {
+		return err
+	}
 	if err := cfg.ValidateMetricsListenAddr(); err != nil {
 		return err
 	}
@@ -1573,8 +1640,11 @@ func randomPassword() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-func runOfflineDetector(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL string) {
-	ticker := time.NewTicker(offlineCheckInterval)
+func runOfflineDetector(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL string, interval time.Duration) {
+	if interval <= 0 {
+		interval = offlineCheckInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -1688,40 +1758,45 @@ func defaultLogDir(dbPath string) string {
 	return filepath.Join(filepath.Dir(trimmed), "logs")
 }
 
-func runRetentionPruner(ctx context.Context, st store.Store, ls logstore.LogStore, retentionDays int) {
-	if retentionDays <= 0 {
+func runRetentionPruner(ctx context.Context, st store.Store, ls logstore.LogStore, logDays, historyDays, snapshotDays int, interval time.Duration) {
+	if logDays <= 0 && historyDays <= 0 && snapshotDays <= 0 {
 		return
+	}
+	if interval <= 0 {
+		interval = logPruneInterval
 	}
 	// Prune immediately so frequently restarted servers still clean up.
 	if ctx.Err() == nil {
-		runRetentionPruneOnce(ctx, st, ls, retentionDays, time.Now().UTC())
+		runRetentionPruneOnceWithOptions(ctx, st, ls, logDays, historyDays, snapshotDays, time.Now().UTC())
 	}
-	ticker := time.NewTicker(logPruneInterval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			runRetentionPruneOnce(ctx, st, ls, retentionDays, time.Now().UTC())
+			runRetentionPruneOnceWithOptions(ctx, st, ls, logDays, historyDays, snapshotDays, time.Now().UTC())
 		}
 	}
 }
 
 func runRetentionPruneOnce(ctx context.Context, st store.Store, ls logstore.LogStore, retentionDays int, now time.Time) {
-	if retentionDays <= 0 {
-		return
-	}
-	if ls != nil {
+	runRetentionPruneOnceWithOptions(ctx, st, ls, retentionDays, retentionDays, retentionDays, now)
+}
+
+func runRetentionPruneOnceWithOptions(ctx context.Context, st store.Store, ls logstore.LogStore, logDays, historyDays, snapshotDays int, now time.Time) {
+	if ls != nil && logDays > 0 {
 		svc := audit.NewService(audit.ServiceOptions{Store: st, LogStore: ls, Now: func() time.Time { return now }})
-		if pruned, err := svc.PruneLogs(ctx, retentionDays); err != nil {
+		if pruned, err := svc.PruneLogs(ctx, logDays); err != nil {
 			log.Printf("prune logs: %v", collectors.ScrubSecrets(err.Error()))
 		} else if pruned > 0 {
 			log.Printf("pruned %d expired log partition(s)", pruned)
 		}
 	}
-	if st != nil {
-		if pruned, err := st.PruneExpiredHistory(ctx, retentionDays, now); err != nil {
+	if st != nil && (historyDays > 0 || snapshotDays > 0) {
+		opts := store.HistoryRetentionOptions{HistoryDays: historyDays, SnapshotDays: snapshotDays}
+		if pruned, err := st.PruneExpiredHistoryWithOptions(ctx, opts, now); err != nil {
 			log.Printf("prune history: %v", err)
 		} else if pruned > 0 {
 			log.Printf("pruned %d expired history record(s)", pruned)

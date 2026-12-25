@@ -15,17 +15,18 @@ import (
 )
 
 type activeReconciledCase struct {
-	ID         string
-	Version    int64
-	CaseKey    []byte
-	TargetJSON string
-	Severity   models.Severity
-	MemberHash []byte
+	ID              string
+	Version         int64
+	CaseKey         []byte
+	TargetJSON      string
+	Severity        models.Severity
+	MemberHash      []byte
+	RouteInputsHash string
 }
 
 func loadActiveReconciledCasesTx(ctx context.Context, conn *sql.Conn, workspaceID, hostID string) (map[string]activeReconciledCase, error) {
 	rows, err := conn.QueryContext(ctx,
-		`SELECT id, version, case_key, target_json, severity, member_hash
+		`SELECT id, version, case_key, target_json, severity, member_hash, route_inputs_hash
 		 FROM cases WHERE workspace_id = ? AND host_id = ? AND closed_ms IS NULL AND detached_ms IS NULL`,
 		workspaceID, hostID)
 	if err != nil {
@@ -35,7 +36,7 @@ func loadActiveReconciledCasesTx(ctx context.Context, conn *sql.Conn, workspaceI
 	out := map[string]activeReconciledCase{}
 	for rows.Next() {
 		var ac activeReconciledCase
-		if err := rows.Scan(&ac.ID, &ac.Version, &ac.CaseKey, &ac.TargetJSON, &ac.Severity, &ac.MemberHash); err != nil {
+		if err := rows.Scan(&ac.ID, &ac.Version, &ac.CaseKey, &ac.TargetJSON, &ac.Severity, &ac.MemberHash, &ac.RouteInputsHash); err != nil {
 			return nil, err
 		}
 		out[ac.ID] = ac
@@ -125,13 +126,17 @@ func upsertReconciledCaseTx(ctx context.Context, conn *sql.Conn, workspaceID, ho
 		if lastSeen <= 0 {
 			lastSeen = nowMs
 		}
+		routeInputsHash := c.RouteInputsHash
+		if routeInputsHash == "" {
+			routeInputsHash = existing.RouteInputsHash
+		}
 		res, err := conn.ExecContext(ctx,
 			`UPDATE cases SET target_json = ?, severity = ?, version = version + 1,
-			 member_hash = ?, updated_ms = ?, last_seen_ms = ?,
+			 member_hash = ?, updated_ms = ?, last_seen_ms = ?, route_inputs_hash = ?,
 			 state = CASE WHEN state = 'accepted_risk' AND (accepted_until_ms IS NULL OR accepted_until_ms <= ?) THEN 'open' ELSE state END,
 			 accepted_until_ms = CASE WHEN state = 'accepted_risk' AND (accepted_until_ms IS NULL OR accepted_until_ms <= ?) THEN NULL ELSE accepted_until_ms END
 			 WHERE workspace_id = ? AND id = ? AND version = ? AND closed_ms IS NULL AND detached_ms IS NULL`,
-			targetJSON, string(severity), memberHash, nowMs, lastSeen, nowMs, nowMs,
+			targetJSON, string(severity), memberHash, nowMs, lastSeen, routeInputsHash, nowMs, nowMs,
 			workspaceID, existing.ID, c.Version)
 		if err != nil {
 			return "", mapConflict(err)
@@ -148,6 +153,7 @@ func upsertReconciledCaseTx(ctx context.Context, conn *sql.Conn, workspaceID, ho
 		updated.TargetJSON = targetJSON
 		updated.Severity = severity
 		updated.MemberHash = memberHash
+		updated.RouteInputsHash = routeInputsHash
 		activeCases[existing.ID] = updated
 		return existing.ID, nil
 	}
@@ -186,17 +192,18 @@ func upsertReconciledCaseTx(ctx context.Context, conn *sql.Conn, workspaceID, ho
 	if _, err := conn.ExecContext(ctx,
 		`INSERT INTO cases(workspace_id, id, host_id, case_key, episode, kind, target_json, state, severity, version, member_hash,
 		 created_ms, updated_ms, last_seen_ms, acknowledged_by, acknowledged_ms, active_change_id, blocked_reason,
-		 accepted_until_ms, resolution_kind, resolution_reason, closed_ms, detached_ms, delivery_state_json, open_notified, open_notified_severity)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
+		 accepted_until_ms, resolution_kind, resolution_reason, closed_ms, detached_ms, delivery_state_json, open_notified, open_notified_severity, route_inputs_hash)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
 		workspaceID, caseID, hostID, c.CaseKey, episode, string(c.Kind), targetJSON, string(state), string(c.Severity), 1,
 		memberHash, createdMs, nowMs, lastSeen, nullableString(c.AcknowledgedBy), nullableInt64Ptr(c.AcknowledgedMs),
 		nullableString(c.ActiveChangeID), nullableString(c.BlockedReason), nullableInt64Ptr(c.AcceptedUntilMs),
-		nullableString(c.ResolutionKind), nullableString(c.ResolutionReason), deliveryJSON, c.OpenNotified, string(c.OpenNotifiedSeverity)); err != nil {
+		nullableString(c.ResolutionKind), nullableString(c.ResolutionReason), deliveryJSON, c.OpenNotified, string(c.OpenNotifiedSeverity), c.RouteInputsHash); err != nil {
 		return "", mapConflict(err)
 	}
 	activeCases[caseID] = activeReconciledCase{
 		ID: caseID, Version: 1, CaseKey: append([]byte(nil), c.CaseKey...),
 		TargetJSON: targetJSON, Severity: c.Severity, MemberHash: append([]byte(nil), memberHash...),
+		RouteInputsHash: c.RouteInputsHash,
 	}
 	activeKeys[string(c.CaseKey)] = struct{}{}
 	return caseID, nil

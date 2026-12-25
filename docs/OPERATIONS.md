@@ -46,6 +46,10 @@ server:
     driver: "parquet"        # parquet | s3_parquet | clickhouse
     dir: ""                  # defaults to <db_dir>/logs
     retention_days: 30
+    parquet:
+      compact_min_files: 16
+      auto_compact_min_files: 32
+      compact_batch_mib: 16
 ```
 
 ### Driver 2: `s3_parquet`
@@ -66,6 +70,12 @@ server:
     s3_prefix: "vulnfrog/logs"
     s3_access_key: "${VULNFROG_S3_ACCESS_KEY}"
     s3_secret_key: "${VULNFROG_S3_SECRET_KEY}"
+    s3:
+      timeout: 60s
+      reconcile_interval: 30s
+      upload_concurrency: 4
+      uploads_per_pass: 32
+      pass_budget: 5s
 ```
 
 ```bash
@@ -135,6 +145,9 @@ server:
     clickhouse_db: "vulnfrog"
     clickhouse_user: "${VULNFROG_CLICKHOUSE_USER}"
     clickhouse_password: "${VULNFROG_CLICKHOUSE_PASSWORD}"
+    clickhouse:
+      timeout: 30s
+      max_insert_rows: 0
 ```
 
 ### Retention
@@ -149,6 +162,10 @@ server:
 
 It can also be set with `VULNFROG_LOG_RETENTION_DAYS` or at setup time with
 `vulnfrog setup --log-retention-days <n>`. The default is **30 days**.
+`retention_days` accepts any non-negative integer (`0` keeps events forever;
+negative values are rejected). `retention.history_days` and
+`retention.snapshot_days` also accept any non-negative integer and clamp huge
+windows safely to the Unix epoch before date arithmetic.
 
 | Window | Fits |
 | --- | --- |
@@ -171,9 +188,11 @@ It can also be set with `VULNFROG_LOG_RETENTION_DAYS` or at setup time with
 3. **Terminal delivery records** (`delivered` and `dead_letter`) older than the
    window. Pending and leased work is not aged out.
 
-Setting `retention_days: 0` disables these server-side prunes. Pruning is automatic; there is no
-separate cron job. The Parquet pruner deletes only whole expired day partitions, so
-retention is applied at day granularity.
+Setting `log_store.retention_days: 0` disables log pruning and any inherited
+history/snapshot pruning; explicit `retention.history_days > 0` or
+`retention.snapshot_days > 0` overrides still prune SQLite independently. Pruning
+is automatic; there is no separate cron job. The Parquet pruner deletes only whole
+expired day partitions, so retention is applied at day granularity.
 
 **Visibility.** `GET /api/v1/health` reports `log_driver` and
 `log_retention_days`; `vulnfrog doctor` prints the driver and retention window it
@@ -359,8 +378,75 @@ agent:
 `offline_bundle_path`, `offline_bundle_pubkey` (alias `bundle_pubkey`),
 `offline_bundle_max_age`, `proof_signing_key_file`, `agent_download_url`,
 `agent_binary_dir`, `airgap_mode`, `advisory_refresh_interval`,
-`epss_spike_threshold`, `log_store`, `rate_limit`, `tls`, `oidc`, and the
-top-level `declarative` block.
+`epss_spike_threshold`, `auto_close_verified_cases`, `stale_snapshot_threshold`,
+`offline_check_interval`, `analysis`, `delivery`, `retention`, `log_store`,
+`rate_limit`, `tls`, `oidc`, and the top-level `declarative` block.
+
+### Hub, retention, and pipeline tuning
+
+These keys live under `server:` in `server.yaml` (for example
+`server.analysis.workers`). Durations are Go duration strings such as `30s`, `5m`,
+or `24h`. Invalid or out-of-bounds values fail startup validation.
+
+```yaml
+server:
+  auto_close_verified_cases: false
+  stale_snapshot_threshold: 1h
+  offline_check_interval: 30s
+  analysis:
+    workers: 4
+    max_pending: 128
+  delivery:
+    workers: 4
+    poll_interval: 5s
+  retention:
+    prune_interval: 24h
+    snapshot_prune_budget_mib: 16
+    history_days: 30
+    snapshot_days: 30
+```
+
+| Key | Default | Bounds and behavior | Env var | `vulnfrog server serve` flag |
+| --- | --- | --- | --- | --- |
+| `server.auto_close_verified_cases` | `false` | Boolean. When true, a verified case transitions directly to `closed` after a verification proof is committed; otherwise it remains `verified`. | `VULNFROG_AUTO_CLOSE_VERIFIED_CASES` | `--auto-close-verified-cases` |
+| `server.stale_snapshot_threshold` | `1h` | Duration `5m..24h`. Host snapshots older than this count as stale in evidence confidence. | `VULNFROG_STALE_SNAPSHOT_THRESHOLD` | `--stale-snapshot-threshold` |
+| `server.offline_check_interval` | `30s` | Duration `5s..300s`. Cadence of the background offline-host detector sweep. | `VULNFROG_OFFLINE_CHECK_INTERVAL` | `--offline-check-interval` |
+| `server.analysis.workers` | `4` | Integer `1..64`. Concurrent async snapshot analysis workers. | `VULNFROG_ANALYSIS_WORKERS` | `--analysis-workers` |
+| `server.analysis.max_pending` | `128` | Integer `1..4096`. Pending analysis job cap; overflow returns `503` on async ingest. | `VULNFROG_ANALYSIS_MAX_PENDING` | config/env only |
+| `server.delivery.workers` | `4` | Integer `1..64`. Concurrent delivery outbox workers for alerts and wakeups. | `VULNFROG_DELIVERY_WORKERS` | `--delivery-workers` |
+| `server.delivery.poll_interval` | `5s` | Duration `1s..60s`. Delivery outbox poll cadence. | `VULNFROG_DELIVERY_POLL_INTERVAL` | config/env only |
+| `server.retention.prune_interval` | `24h` | Duration `15m..168h`. Cadence of log and SQLite history pruning. | `VULNFROG_PRUNE_INTERVAL` | `--prune-interval` |
+| `server.retention.snapshot_prune_budget_mib` | `16` | Integer `1..128`. Per-transaction-batch snapshot prune byte budget in MiB. | `VULNFROG_SNAPSHOT_PRUNE_BUDGET_MIB` | `--snapshot-prune-budget-mib` |
+| `server.retention.history_days` | inherits `log_store.retention_days` (`30`) | Integer `>= 0`. Days to keep drift and posture history; `0` disables history pruning. Active/latest host state is always preserved. | `VULNFROG_HISTORY_RETENTION_DAYS` | `--history-retention-days` |
+| `server.retention.snapshot_days` | inherits effective history retention (`30`) | Integer `>= 0`. Days to keep historical snapshots; `0` disables snapshot pruning. Latest and job-pinned snapshots are always preserved. | `VULNFROG_SNAPSHOT_RETENTION_DAYS` | `--snapshot-retention-days` |
+
+`server.logRetentionDays` (or `server.log_store.retention_days`) remains the log
+store retention window for the active backend; `server.retention.*` controls SQLite
+history and snapshot pruning independently. If `history_days` is omitted it
+inherits `log_store.retention_days`; if `snapshot_days` is omitted it inherits the
+effective history retention.
+
+### Log store tuning
+
+The selected driver reads its own nested tuning block under `server.log_store`.
+These values are separate from credentials and endpoint settings.
+
+| Key | Default | Bounds and behavior | Env var |
+| --- | --- | --- | --- |
+| `server.log_store.parquet.compact_min_files` | `16` | Integer `4..4096`. Minimum Parquet files before a workspace is eligible for compaction. | `VULNFROG_PARQUET_COMPACT_MIN_FILES` |
+| `server.log_store.parquet.auto_compact_min_files` | `32` | Integer `4..4096`, and must be >= `compact_min_files`. Minimum files before background auto-compaction runs. | `VULNFROG_PARQUET_AUTO_COMPACT_MIN_FILES` |
+| `server.log_store.parquet.compact_batch_mib` | `16` | Integer `1..128`. Compaction batch size cap in MiB. | `VULNFROG_PARQUET_COMPACT_BATCH_MIB` |
+| `server.log_store.s3.timeout` | `60s` | Duration `5s..120s`. S3 HTTP request timeout. | `VULNFROG_S3_TIMEOUT` |
+| `server.log_store.s3.reconcile_interval` | `30s` | Duration `5s..300s`. Background pending-upload reconciliation interval. | `VULNFROG_S3_RECONCILE_INTERVAL` |
+| `server.log_store.s3.upload_concurrency` | `4` | Integer `1..16`. Concurrent in-flight uploads. | `VULNFROG_S3_UPLOAD_CONCURRENCY` |
+| `server.log_store.s3.uploads_per_pass` | `32` | Integer `1..256`. Maximum uploads attempted per reconciliation pass. | `VULNFROG_S3_UPLOADS_PER_PASS` |
+| `server.log_store.s3.pass_budget` | `5s` | Duration `1s..60s`. Time budget for each reconciliation pass. | `VULNFROG_S3_PASS_BUDGET` |
+| `server.log_store.clickhouse.timeout` | `30s` | Duration `5s..120s`. ClickHouse HTTP request timeout. | `VULNFROG_CLICKHOUSE_TIMEOUT` |
+| `server.log_store.clickhouse.max_insert_rows` | `0` | Integer `0..10000`. Maximum rows per insert batch; `0` uses the driver default. When greater than `0`, chunks are committed synchronously per batch; a mid-batch failure leaves earlier chunks committed, so caller or agent retries may deliver duplicate rows. | `VULNFROG_CLICKHOUSE_MAX_INSERT_ROWS` |
+
+When `clickhouse.max_insert_rows` is greater than `0`, chunks are committed
+synchronously per batch. A mid-batch failure leaves earlier chunks committed, so
+caller or agent retries may deliver duplicate rows.
 
 ### TLS termination
 
@@ -515,7 +601,8 @@ server:
 | Component | Variables |
 | --- | --- |
 | Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_PUBLIC_URL`, `VULNFROG_METRICS_LISTEN`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_OFFLINE_BUNDLE_MAX_AGE`, `VULNFROG_BUNDLE_PUBKEY`, `VULNFROG_PROOF_SIGNING_KEY_FILE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_MIN_VERSION`, `VULNFROG_TLS_OUTBOUND_MIN_VERSION`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
-| Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY` |
+| Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_CLICKHOUSE_TIMEOUT`, `VULNFROG_CLICKHOUSE_MAX_INSERT_ROWS`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY`, `VULNFROG_S3_TIMEOUT`, `VULNFROG_S3_RECONCILE_INTERVAL`, `VULNFROG_S3_UPLOAD_CONCURRENCY`, `VULNFROG_S3_UPLOADS_PER_PASS`, `VULNFROG_S3_PASS_BUDGET`, `VULNFROG_PARQUET_COMPACT_MIN_FILES`, `VULNFROG_PARQUET_AUTO_COMPACT_MIN_FILES`, `VULNFROG_PARQUET_COMPACT_BATCH_MIB` |
+| Server tuning and retention | `VULNFROG_AUTO_CLOSE_VERIFIED_CASES`, `VULNFROG_STALE_SNAPSHOT_THRESHOLD`, `VULNFROG_OFFLINE_CHECK_INTERVAL`, `VULNFROG_ANALYSIS_WORKERS`, `VULNFROG_ANALYSIS_MAX_PENDING`, `VULNFROG_DELIVERY_WORKERS`, `VULNFROG_DELIVERY_POLL_INTERVAL`, `VULNFROG_PRUNE_INTERVAL`, `VULNFROG_SNAPSHOT_PRUNE_BUDGET_MIB`, `VULNFROG_HISTORY_RETENTION_DAYS`, `VULNFROG_SNAPSHOT_RETENTION_DAYS` |
 | Server OIDC SSO | `VULNFROG_OIDC_ENABLED`, `VULNFROG_OIDC_DISPLAY_NAME`, `VULNFROG_OIDC_ISSUER_URL`, `VULNFROG_OIDC_CLIENT_ID`, `VULNFROG_OIDC_CLIENT_SECRET`, `VULNFROG_OIDC_SCOPES`, `VULNFROG_OIDC_ALLOWED_DOMAINS`, `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED`, `VULNFROG_OIDC_GROUP_CLAIM`, `VULNFROG_OIDC_GROUP_ROLE_MAP`, `VULNFROG_OIDC_DEFAULT_ROLE`, `VULNFROG_OIDC_AUTO_PROVISION`, `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN`, `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` |
 | Server rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
 | CLI | `VULNFROG_URL`, `VULNFROG_API_KEY`, `VULNFROG_WORKSPACE`, `VULNFROG_CLIENT_TLS_MIN_VERSION`, `XDG_CONFIG_HOME`, `NO_COLOR` |

@@ -14,28 +14,32 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
-	snapshotEncodingLegacy        = 0
-	snapshotEncodingZlibV1        = 1
-	evidenceEncodingLegacy        = 0
-	evidenceEncodingZlibV1        = 1
-	inventoryBlockCodecZlibV1     = 1
-	maxEncodedDynamicFactsBytes   = 8 << 20
-	maxDecodedDynamicFactsBytes   = 12 << 20
-	maxEncodedInventoryBlockBytes = 4 << 20
-	maxDecodedInventoryBlockBytes = 8 << 20
-	maxReconstructedSnapshotBytes = 24 << 20
-	maxEncodedEvidenceMetaBytes   = 16384 + 1024
-	maxDecodedEvidenceMetaBytes   = 16384
-	maxSnapshotPackages           = 10000
-	emptySnapshotFactsJSON        = "{}"
-	snapshotJoinColumns           = `s.id, s.workspace_id, s.host_id, s.collected_at, s.created_at, s.facts_json, s.facts_encoding, s.facts_blob, s.facts_raw_len, s.facts_sha256, s.pkg_block_digest, s.container_pkg_block_digest, pb.codec, pb.raw_len, pb.payload_blob, cb.codec, cb.raw_len, cb.payload_blob`
-	snapshotBlockJoins            = `
+	snapshotEncodingLegacy               = 0
+	snapshotEncodingZlibV1               = 1
+	evidenceEncodingLegacy               = 0
+	evidenceEncodingZlibV1               = 1
+	inventoryBlockCodecZlibV1            = 1
+	maxEncodedDynamicFactsBytes          = 8 << 20
+	maxDecodedDynamicFactsBytes          = 12 << 20
+	maxEncodedInventoryBlockBytes        = 4 << 20
+	maxDecodedInventoryBlockBytes        = 8 << 20
+	maxReconstructedSnapshotBytes        = 24 << 20
+	maxEncodedEvidenceMetaBytes          = 16384 + 1024
+	maxDecodedEvidenceMetaBytes          = 16384
+	maxSnapshotPackages                  = 10000
+	emptySnapshotFactsJSON               = "{}"
+	latestSnapshotCacheMaxEntriesPerKind = 8
+	latestSnapshotCacheMaxEncodedBytes   = 2 << 20
+	latestSnapshotCacheMaxDecodedBytes   = 16 << 20
+	snapshotJoinColumns                  = `s.id, s.workspace_id, s.host_id, s.collected_at, s.created_at, s.facts_json, s.facts_encoding, s.facts_blob, s.facts_raw_len, s.facts_sha256, s.pkg_block_digest, s.container_pkg_block_digest, pb.codec, pb.raw_len, pb.payload_blob, cb.codec, cb.raw_len, cb.payload_blob`
+	snapshotBlockJoins                   = `
  LEFT JOIN snapshot_inventory_blocks pb ON s.pkg_block_digest <> '' AND pb.workspace_id = s.workspace_id AND pb.host_id = s.host_id AND pb.kind = 'packages' AND pb.digest = s.pkg_block_digest
  LEFT JOIN snapshot_inventory_blocks cb ON s.container_pkg_block_digest <> '' AND cb.workspace_id = s.workspace_id AND cb.host_id = s.host_id AND cb.kind = 'container_packages' AND cb.digest = s.container_pkg_block_digest`
 )
@@ -101,6 +105,119 @@ type inventoryBlockKey struct {
 	hostID      string
 	kind        string
 	digest      string
+}
+
+type cachedInventoryBlock struct {
+	codec       int64
+	rawLen      int64
+	encodedBlob []byte
+	decoded     *decodedInventoryBlock
+}
+
+type latestSnapshotInventoryCache struct {
+	packages                map[string]*cachedInventoryBlock
+	containerPackages       map[string]*cachedInventoryBlock
+	encodedBytes            int64
+	decodedBytes            int64
+	packagesHits            int
+	packagesMisses          int
+	containerPackagesHits   int
+	containerPackagesMisses int
+}
+
+func newLatestSnapshotInventoryCache() *latestSnapshotInventoryCache {
+	return &latestSnapshotInventoryCache{
+		packages:          map[string]*cachedInventoryBlock{},
+		containerPackages: map[string]*cachedInventoryBlock{},
+	}
+}
+
+func (c *latestSnapshotInventoryCache) lookup(entries map[string]*cachedInventoryBlock, digest string, block storedInventoryBlock) *cachedInventoryBlock {
+	entry, ok := entries[digest]
+	if !ok || entry.codec != block.codec || entry.rawLen != block.rawLen || !bytes.Equal(entry.encodedBlob, block.blob) {
+		return nil
+	}
+	return entry
+}
+
+func estimatePackagesBytes(rawLen int64, pkgs []models.PackageInfo) int64 {
+	est := int64(cap(pkgs)) * int64(unsafe.Sizeof(models.PackageInfo{}))
+	for _, p := range pkgs {
+		est += int64(len(p.Name) + len(p.Version) + len(p.Arch) + len(p.Ecosystem) + len(p.Manager) + len(p.Source) + len(p.Origin))
+	}
+	return max(rawLen, est)
+}
+
+func estimateContainerPackagesBytes(rawLen int64, pkgs []models.ContainerPackageInfo) int64 {
+	est := int64(cap(pkgs)) * int64(unsafe.Sizeof(models.ContainerPackageInfo{}))
+	for _, p := range pkgs {
+		est += int64(len(p.ContainerID) + len(p.ContainerName) + len(p.Image) + len(p.ImageDigest) + len(p.Name) + len(p.Version) + len(p.Arch) + len(p.Ecosystem) + len(p.Manager) + len(p.Origin))
+	}
+	return max(rawLen, est)
+}
+
+func (c *latestSnapshotInventoryCache) store(kind, digest string, block storedInventoryBlock, decoded *decodedInventoryBlock) bool {
+	entries := c.packages
+	decodedSize := estimatePackagesBytes(decoded.rawLen, decoded.packages)
+	if kind == models.InventoryBlockKindContainerPackage {
+		entries = c.containerPackages
+		decodedSize = estimateContainerPackagesBytes(decoded.rawLen, decoded.containerPackages)
+	}
+	if _, exists := entries[digest]; exists || len(entries) >= latestSnapshotCacheMaxEntriesPerKind {
+		return false
+	}
+	encodedSize := int64(len(block.blob))
+	if encodedSize > latestSnapshotCacheMaxEncodedBytes || c.encodedBytes+encodedSize > latestSnapshotCacheMaxEncodedBytes {
+		return false
+	}
+	if decoded.rawLen <= 0 || decodedSize > latestSnapshotCacheMaxDecodedBytes || c.decodedBytes+decodedSize > latestSnapshotCacheMaxDecodedBytes {
+		return false
+	}
+	entries[digest] = &cachedInventoryBlock{
+		codec:       block.codec,
+		rawLen:      block.rawLen,
+		encodedBlob: slices.Clone(block.blob),
+		decoded:     decoded,
+	}
+	c.encodedBytes += encodedSize
+	c.decodedBytes += decodedSize
+	return true
+}
+
+func (c *latestSnapshotInventoryCache) decodePackages(digest string, block storedInventoryBlock) ([]models.PackageInfo, error) {
+	if c != nil {
+		if entry := c.lookup(c.packages, digest, block); entry != nil {
+			c.packagesHits++
+			return slices.Clone(entry.decoded.packages), nil
+		}
+		c.packagesMisses++
+	}
+	packages, err := decodePackagesBlock(digest, block)
+	if err != nil {
+		return nil, err
+	}
+	if c != nil && c.store(models.InventoryBlockKindPackages, digest, block, &decodedInventoryBlock{rawLen: block.rawLen, packages: packages}) {
+		return slices.Clone(packages), nil
+	}
+	return packages, nil
+}
+
+func (c *latestSnapshotInventoryCache) decodeContainerPackages(digest string, block storedInventoryBlock) ([]models.ContainerPackageInfo, error) {
+	if c != nil {
+		if entry := c.lookup(c.containerPackages, digest, block); entry != nil {
+			c.containerPackagesHits++
+			return slices.Clone(entry.decoded.containerPackages), nil
+		}
+		c.containerPackagesMisses++
+	}
+	packages, err := decodeContainerPackagesBlock(digest, block)
+	if err != nil {
+		return nil, err
+	}
+	if c != nil && c.store(models.InventoryBlockKindContainerPackage, digest, block, &decodedInventoryBlock{rawLen: block.rawLen, containerPackages: packages}) {
+		return slices.Clone(packages), nil
+	}
+	return packages, nil
 }
 
 func compressZlibV1(raw []byte) (blob []byte, rawLen int, sum []byte, err error) {
@@ -435,21 +552,20 @@ func validateLegacySnapshotRow(fields storedSnapshotFields) error {
 	return nil
 }
 
-func decodeSnapshotFactsFromBlocks(fields storedSnapshotFields, pkgBlock, cpkgBlock *storedInventoryBlock) (models.SnapshotFacts, error) {
+func decodeSnapshotFactsFromBlocks(fields storedSnapshotFields, pkgBlock, cpkgBlock *storedInventoryBlock, cache *latestSnapshotInventoryCache) (models.SnapshotFacts, error) {
 	if fields.factsEncoding == snapshotEncodingLegacy {
 		if err := validateLegacySnapshotRow(fields); err != nil {
 			return models.SnapshotFacts{}, err
 		}
 		return decodeFacts(fields.factsJSON), nil
 	}
-	var pkgPresent, cpkgPresent bool
+	pkgPresent := pkgBlock != nil && fields.pkgBlockDigest != ""
+	cpkgPresent := cpkgBlock != nil && fields.containerPkgBlockDigest != ""
 	var pkgRawLen, cpkgRawLen int64
-	if pkgBlock != nil && fields.pkgBlockDigest != "" {
-		pkgPresent = true
+	if pkgPresent {
 		pkgRawLen = pkgBlock.rawLen
 	}
-	if cpkgBlock != nil && fields.containerPkgBlockDigest != "" {
-		cpkgPresent = true
+	if cpkgPresent {
 		cpkgRawLen = cpkgBlock.rawLen
 	}
 	if err := validateSnapshotBlockRefs(fields, pkgPresent, cpkgPresent, pkgRawLen, cpkgRawLen); err != nil {
@@ -460,52 +576,18 @@ func decodeSnapshotFactsFromBlocks(fields storedSnapshotFields, pkgBlock, cpkgBl
 		return models.SnapshotFacts{}, err
 	}
 	if fields.pkgBlockDigest != "" {
-		packages, err := decodePackagesBlock(fields.pkgBlockDigest, *pkgBlock)
+		packages, err := cache.decodePackages(fields.pkgBlockDigest, *pkgBlock)
 		if err != nil {
 			return models.SnapshotFacts{}, err
 		}
 		facts.Packages = packages
 	}
 	if fields.containerPkgBlockDigest != "" {
-		packages, err := decodeContainerPackagesBlock(fields.containerPkgBlockDigest, *cpkgBlock)
+		packages, err := cache.decodeContainerPackages(fields.containerPkgBlockDigest, *cpkgBlock)
 		if err != nil {
 			return models.SnapshotFacts{}, err
 		}
 		facts.ContainerPackages = packages
-	}
-	normalizeFacts(&facts)
-	return facts, nil
-}
-
-func decodeSnapshotFactsFromDecodedBlocks(fields storedSnapshotFields, pkgBlock, cpkgBlock *decodedInventoryBlock) (models.SnapshotFacts, error) {
-	if fields.factsEncoding == snapshotEncodingLegacy {
-		if err := validateLegacySnapshotRow(fields); err != nil {
-			return models.SnapshotFacts{}, err
-		}
-		return decodeFacts(fields.factsJSON), nil
-	}
-	var pkgPresent, cpkgPresent bool
-	var pkgRawLen, cpkgRawLen int64
-	if pkgBlock != nil && fields.pkgBlockDigest != "" {
-		pkgPresent = true
-		pkgRawLen = pkgBlock.rawLen
-	}
-	if cpkgBlock != nil && fields.containerPkgBlockDigest != "" {
-		cpkgPresent = true
-		cpkgRawLen = cpkgBlock.rawLen
-	}
-	if err := validateSnapshotBlockRefs(fields, pkgPresent, cpkgPresent, pkgRawLen, cpkgRawLen); err != nil {
-		return models.SnapshotFacts{}, err
-	}
-	facts, err := decodeDynamicFactsV1(fields.factsEncoding, fields.factsBlob, fields.factsRawLen, fields.factsSHA256, fields.pkgBlockDigest, fields.containerPkgBlockDigest)
-	if err != nil {
-		return models.SnapshotFacts{}, err
-	}
-	if fields.pkgBlockDigest != "" {
-		facts.Packages = slices.Clone(pkgBlock.packages)
-	}
-	if fields.containerPkgBlockDigest != "" {
-		facts.ContainerPackages = slices.Clone(cpkgBlock.containerPackages)
 	}
 	normalizeFacts(&facts)
 	return facts, nil
@@ -532,12 +614,12 @@ func scanStoredSnapshotWithBlocks(row rowScanner) (storedSnapshot, *storedInvent
 	return snap, pkgBlock, cpkgBlock, nil
 }
 
-func scanSnapshotWithBlocks(row rowScanner) (models.Snapshot, error) {
+func scanSnapshotWithBlocks(row rowScanner, cache *latestSnapshotInventoryCache) (models.Snapshot, error) {
 	stored, pkgBlock, cpkgBlock, err := scanStoredSnapshotWithBlocks(row)
 	if err != nil {
 		return models.Snapshot{}, err
 	}
-	facts, err := decodeSnapshotFactsFromBlocks(stored.fields, pkgBlock, cpkgBlock)
+	facts, err := decodeSnapshotFactsFromBlocks(stored.fields, pkgBlock, cpkgBlock, cache)
 	if err != nil {
 		return models.Snapshot{}, err
 	}
@@ -622,7 +704,7 @@ func loadStoredSnapshots(ctx context.Context, tx *sql.Tx, workspaceID string, st
 			return nil, err
 		}
 	}
-	decoded := map[inventoryBlockKey]*decodedInventoryBlock{}
+	blocks := map[inventoryBlockKey]storedInventoryBlock{}
 	for _, spec := range []struct {
 		kind    string
 		digests []string
@@ -650,34 +732,12 @@ func loadStoredSnapshots(ctx context.Context, tx *sql.Tx, workspaceID string, st
 			}
 			for rows.Next() {
 				var digest string
-				var codec, rawLen int64
-				var blob []byte
-				if err := rows.Scan(&digest, &codec, &rawLen, &blob); err != nil {
+				var block storedInventoryBlock
+				if err := rows.Scan(&digest, &block.codec, &block.rawLen, &block.blob); err != nil {
 					rows.Close()
 					return nil, err
 				}
-				block := storedInventoryBlock{codec: codec, rawLen: rawLen, blob: blob}
-				entry := &decodedInventoryBlock{rawLen: rawLen}
-				switch spec.kind {
-				case models.InventoryBlockKindPackages:
-					packages, err := decodePackagesBlock(digest, block)
-					if err != nil {
-						rows.Close()
-						return nil, err
-					}
-					entry.packages = packages
-				case models.InventoryBlockKindContainerPackage:
-					packages, err := decodeContainerPackagesBlock(digest, block)
-					if err != nil {
-						rows.Close()
-						return nil, err
-					}
-					entry.containerPackages = packages
-				default:
-					rows.Close()
-					return nil, fmt.Errorf("unsupported inventory block kind %q", spec.kind)
-				}
-				decoded[inventoryBlockKey{workspaceID: workspaceID, hostID: hostID, kind: spec.kind, digest: digest}] = entry
+				blocks[inventoryBlockKey{workspaceID: workspaceID, hostID: hostID, kind: spec.kind, digest: digest}] = block
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
@@ -685,24 +745,27 @@ func loadStoredSnapshots(ctx context.Context, tx *sql.Tx, workspaceID string, st
 			}
 			rows.Close()
 			for _, digest := range batch {
-				if _, ok := decoded[inventoryBlockKey{workspaceID: workspaceID, hostID: hostID, kind: spec.kind, digest: digest}]; !ok {
+				if _, ok := blocks[inventoryBlockKey{workspaceID: workspaceID, hostID: hostID, kind: spec.kind, digest: digest}]; !ok {
 					return nil, fmt.Errorf("missing %s inventory block for host %s", spec.kind, hostID)
 				}
 			}
 		}
 	}
+	cache := newLatestSnapshotInventoryCache()
 	out := make([]models.Snapshot, 0, len(stored))
 	for _, row := range stored {
-		var pkgBlock, cpkgBlock *decodedInventoryBlock
+		var pkgBlock, cpkgBlock *storedInventoryBlock
 		if row.fields.factsEncoding == snapshotEncodingZlibV1 {
 			if row.fields.pkgBlockDigest != "" {
-				pkgBlock = decoded[inventoryBlockKey{workspaceID: workspaceID, hostID: row.hostID, kind: models.InventoryBlockKindPackages, digest: row.fields.pkgBlockDigest}]
+				block := blocks[inventoryBlockKey{workspaceID: workspaceID, hostID: row.hostID, kind: models.InventoryBlockKindPackages, digest: row.fields.pkgBlockDigest}]
+				pkgBlock = &block
 			}
 			if row.fields.containerPkgBlockDigest != "" {
-				cpkgBlock = decoded[inventoryBlockKey{workspaceID: workspaceID, hostID: row.hostID, kind: models.InventoryBlockKindContainerPackage, digest: row.fields.containerPkgBlockDigest}]
+				block := blocks[inventoryBlockKey{workspaceID: workspaceID, hostID: row.hostID, kind: models.InventoryBlockKindContainerPackage, digest: row.fields.containerPkgBlockDigest}]
+				cpkgBlock = &block
 			}
 		}
-		facts, err := decodeSnapshotFactsFromDecodedBlocks(row.fields, pkgBlock, cpkgBlock)
+		facts, err := decodeSnapshotFactsFromBlocks(row.fields, pkgBlock, cpkgBlock, cache)
 		if err != nil {
 			return nil, err
 		}
@@ -761,7 +824,7 @@ func decodeEvidenceCollectors(encoding int, legacyJSON string, blob []byte, rawL
 	}
 }
 
-func decodeInventoryBlockPackages(ctx context.Context, q querier, workspaceID, hostID, digest string) ([]models.PackageInfo, error) {
+func decodeInventoryBlock[T any](ctx context.Context, q querier, workspaceID, hostID, kind, digest string, decode func(string, storedInventoryBlock) ([]T, error)) ([]T, error) {
 	if !models.IsValidInventoryDigest(digest) {
 		return nil, store.ErrNotFound
 	}
@@ -769,78 +832,45 @@ func decodeInventoryBlockPackages(ctx context.Context, q querier, workspaceID, h
 	var blob []byte
 	err := q.QueryRowContext(ctx,
 		`SELECT codec, raw_len, payload_blob FROM snapshot_inventory_blocks WHERE workspace_id = ? AND host_id = ? AND kind = ? AND digest = ?`,
-		workspaceID, hostID, models.InventoryBlockKindPackages, digest).Scan(&codec, &rawLen, &blob)
+		workspaceID, hostID, kind, digest).Scan(&codec, &rawLen, &blob)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	packages, err := decodePackagesBlock(digest, storedInventoryBlock{codec: codec, rawLen: rawLen, blob: blob})
+	items, err := decode(digest, storedInventoryBlock{codec: codec, rawLen: rawLen, blob: blob})
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", store.ErrInventoryBlockCorrupt, err)
 	}
-	return packages, nil
+	return items, nil
 }
 
-func decodeInventoryBlockContainerPackages(ctx context.Context, q querier, workspaceID, hostID, digest string) ([]models.ContainerPackageInfo, error) {
-	if !models.IsValidInventoryDigest(digest) {
-		return nil, store.ErrNotFound
+func decodeBlockOrRecoverInline[T any](digest string, block *storedInventoryBlock, inline []T, missing string, decode func(string, storedInventoryBlock) ([]T, error), canonical func([]T) ([]byte, string, error)) ([]T, int, error) {
+	origErr := error(errors.New(missing))
+	if block != nil {
+		items, err := decode(digest, *block)
+		if err == nil {
+			return items, int(block.rawLen), nil
+		}
+		origErr = err
 	}
-	var codec, rawLen int64
-	var blob []byte
-	err := q.QueryRowContext(ctx,
-		`SELECT codec, raw_len, payload_blob FROM snapshot_inventory_blocks WHERE workspace_id = ? AND host_id = ? AND kind = ? AND digest = ?`,
-		workspaceID, hostID, models.InventoryBlockKindContainerPackage, digest).Scan(&codec, &rawLen, &blob)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, store.ErrNotFound
+	if len(inline) == 0 || len(inline) > maxSnapshotPackages {
+		return nil, 0, origErr
 	}
-	if err != nil {
-		return nil, err
+	raw, inlineDigest, err := canonical(inline)
+	if err != nil || inlineDigest != digest || len(raw) > maxDecodedInventoryBlockBytes {
+		return nil, 0, origErr
 	}
-	packages, err := decodeContainerPackagesBlock(digest, storedInventoryBlock{codec: codec, rawLen: rawLen, blob: blob})
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", store.ErrInventoryBlockCorrupt, err)
-	}
-	return packages, nil
+	return slices.Clone(inline), len(raw), nil
 }
 
 func decodePackagesBlockOrRecoverInline(digest string, block *storedInventoryBlock, inline []models.PackageInfo) ([]models.PackageInfo, int, error) {
-	origErr := error(fmt.Errorf("missing packages inventory block"))
-	if block != nil {
-		packages, err := decodePackagesBlock(digest, *block)
-		if err == nil {
-			return packages, int(block.rawLen), nil
-		}
-		origErr = err
-	}
-	if len(inline) == 0 || len(inline) > maxSnapshotPackages {
-		return nil, 0, origErr
-	}
-	raw, inlineDigest, err := models.CanonicalPackagesJSON(inline)
-	if err != nil || inlineDigest != digest || len(raw) > maxDecodedInventoryBlockBytes {
-		return nil, 0, origErr
-	}
-	return slices.Clone(inline), len(raw), nil
+	return decodeBlockOrRecoverInline(digest, block, inline, "missing packages inventory block", decodePackagesBlock, models.CanonicalPackagesJSON)
 }
 
 func decodeContainerPackagesBlockOrRecoverInline(digest string, block *storedInventoryBlock, inline []models.ContainerPackageInfo) ([]models.ContainerPackageInfo, int, error) {
-	origErr := error(fmt.Errorf("missing container packages inventory block"))
-	if block != nil {
-		packages, err := decodeContainerPackagesBlock(digest, *block)
-		if err == nil {
-			return packages, int(block.rawLen), nil
-		}
-		origErr = err
-	}
-	if len(inline) == 0 || len(inline) > maxSnapshotPackages {
-		return nil, 0, origErr
-	}
-	raw, inlineDigest, err := models.CanonicalContainerPackagesJSON(inline)
-	if err != nil || inlineDigest != digest || len(raw) > maxDecodedInventoryBlockBytes {
-		return nil, 0, origErr
-	}
-	return slices.Clone(inline), len(raw), nil
+	return decodeBlockOrRecoverInline(digest, block, inline, "missing container packages inventory block", decodeContainerPackagesBlock, models.CanonicalContainerPackagesJSON)
 }
 
 func recoverSnapshotFactsWithInlineInventory(fields storedSnapshotFields, pkgBlock, cpkgBlock *storedInventoryBlock, recovery store.InlineSnapshotRecovery) (models.SnapshotFacts, error) {
@@ -966,7 +996,7 @@ func (s *SQLiteStore) DowngradeSnapshotsToLegacyJSON(ctx context.Context) (int64
 					rows.Close()
 					return err
 				}
-				facts, err := decodeSnapshotFactsFromBlocks(stored.fields, pkgBlock, cpkgBlock)
+				facts, err := decodeSnapshotFactsFromBlocks(stored.fields, pkgBlock, cpkgBlock, nil)
 				if err != nil {
 					rows.Close()
 					return fmt.Errorf("downgrade snapshot %s: %w", stored.id, err)

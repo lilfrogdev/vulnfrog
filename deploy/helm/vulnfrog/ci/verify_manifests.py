@@ -73,6 +73,51 @@ AGENT_SERVER_URL_RE = re.compile(
 SERVER_BASE_URL_RE = re.compile(
     r"^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$"
 )
+DATA_DIR_RE = re.compile(r"^/data(/[A-Za-z0-9._-]+)*$")
+CLICKHOUSE_URL_RE = re.compile(
+    r"^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[^\s?#]*)?$"
+)
+GO_DURATION_PART_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(ns|us|µs|ms|s|m|h)")
+GO_DURATION_UNITS_SEC = {
+    "ns": 1e-9,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "ms": 1e-3,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+}
+
+
+def _parse_go_duration_seconds(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    pos = 0
+    total = 0.0
+    for match in GO_DURATION_PART_RE.finditer(raw):
+        if match.start() != pos:
+            return None
+        total += float(match.group(1)) * GO_DURATION_UNITS_SEC[match.group(2)]
+        pos = match.end()
+    if pos != len(raw):
+        return None
+    return total
+
+
+def _valid_http_endpoint_url(raw):
+    if not isinstance(raw, str) or not raw:
+        return False
+    if CLICKHOUSE_URL_RE.fullmatch(raw) is None:
+        return False
+    if any(ch in raw for ch in "@?#") or any(ch.isspace() for ch in raw):
+        return False
+    hostport = raw.split("://", 1)[1].split("/", 1)[0]
+    if ":" in hostport:
+        port = int(hostport.rsplit(":", 1)[1])
+        if not (1 <= port <= 65535):
+            return False
+    return True
+LOG_STORE_DRIVERS = ("parquet", "s3_parquet", "clickhouse")
 NP_REQUIRED_MATCH_LABELS = {
     "app.kubernetes.io/name",
     "app.kubernetes.io/instance",
@@ -86,6 +131,44 @@ def _valid_node_token_path(path):
     if ".." in path or path.endswith("/."):
         return False
     return True
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _valid_data_dir(path):
+    if not isinstance(path, str) or DATA_DIR_RE.fullmatch(path) is None:
+        return False
+    if ".." in path:
+        return False
+    return True
+
+
+def _check_required_secret_env(env, env_name, errors):
+    entry = env.get(env_name)
+    if not isinstance(entry, dict):
+        errors.append(f"server container {env_name} env must be a mapping")
+        return
+    if "value" in entry:
+        errors.append(
+            f"server container {env_name} must not set inline value; use secretKeyRef"
+        )
+    value_from = entry.get("valueFrom")
+    if not isinstance(value_from, dict) or not isinstance(
+        value_from.get("secretKeyRef"), dict
+    ):
+        errors.append(f"server container {env_name} must use secretKeyRef")
+        return
+    ref = value_from["secretKeyRef"]
+    if ref.get("optional") is not False:
+        errors.append(
+            f"server container {env_name} secretKeyRef must be required (optional: false)"
+        )
+    if not isinstance(ref.get("name"), str) or not ref.get("name").strip():
+        errors.append(f"server container {env_name} secretKeyRef must set a non-empty name")
+    if not isinstance(ref.get("key"), str) or not ref.get("key").strip():
+        errors.append(f"server container {env_name} secretKeyRef must set a non-empty key")
 
 
 def _valid_agent_server_url(url):
@@ -559,6 +642,229 @@ def check_chart_dir(chart_dir):
                 v["agent"]["ebpf"]["seccompProfile"].__setitem__("localhostProfile", ""),
             ),
         ),
+        (
+            "server.logStore.dir /tmp/logs",
+            lambda v: v["server"]["logStore"].__setitem__("dir", "/tmp/logs"),
+        ),
+        (
+            "server.logStore.dir traversal",
+            lambda v: v["server"]["logStore"].__setitem__("dir", "/data/../etc"),
+        ),
+        (
+            "s3_parquet missing bucket",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "existingSecret", "vulnfrog-s3"
+                ),
+            ),
+        ),
+        (
+            "s3_parquet missing existingSecret",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "bucket", "vulnfrog-logs"
+                ),
+            ),
+        ),
+        (
+            "s3_parquet inline plaintext accessKey",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "bucket", "vulnfrog-logs"
+                ),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "existingSecret", "vulnfrog-s3"
+                ),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "accessKey", "plaintext-access-key"
+                ),
+            ),
+        ),
+        (
+            "s3_parquet inline plaintext secretKey",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "bucket", "vulnfrog-logs"
+                ),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "existingSecret", "vulnfrog-s3"
+                ),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "secretKey", "plaintext-secret-key"
+                ),
+            ),
+        ),
+        (
+            "s3.timeout below 5s",
+            lambda v: v["server"]["logStore"]["s3"].__setitem__("timeout", "4s"),
+        ),
+        (
+            "s3.timeout above 120s",
+            lambda v: v["server"]["logStore"]["s3"].__setitem__("timeout", "121s"),
+        ),
+        (
+            "s3.reconcileInterval below 5s",
+            lambda v: v["server"]["logStore"]["s3"].__setitem__(
+                "reconcileInterval", "4s"
+            ),
+        ),
+        (
+            "s3.reconcileInterval above 300s",
+            lambda v: v["server"]["logStore"]["s3"].__setitem__(
+                "reconcileInterval", "301s"
+            ),
+        ),
+        (
+            "s3.passBudget below 1s",
+            lambda v: v["server"]["logStore"]["s3"].__setitem__(
+                "passBudget", "0s"
+            ),
+        ),
+        (
+            "s3.passBudget above 60s",
+            lambda v: v["server"]["logStore"]["s3"].__setitem__(
+                "passBudget", "61s"
+            ),
+        ),
+        (
+            "clickhouse missing url",
+            lambda v: v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+        ),
+        (
+            "clickhouse credential-bearing url",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "url", "https://user:pass@clickhouse.example.com:8443"
+                ),
+            ),
+        ),
+        (
+            "clickhouse timeout 1s",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "url", "https://clickhouse.example.com:8443"
+                ),
+                v["server"]["logStore"]["clickhouse"].__setitem__("timeout", "1s"),
+            ),
+        ),
+        (
+            "clickhouse timeout above 120s",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "url", "https://clickhouse.example.com:8443"
+                ),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "timeout", "121s"
+                ),
+            ),
+        ),
+        (
+            "clickhouse inline plaintext user",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "url", "https://clickhouse.example.com:8443"
+                ),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "user", "plaintext-user"
+                ),
+            ),
+        ),
+        (
+            "clickhouse inline plaintext password",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "url", "https://clickhouse.example.com:8443"
+                ),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "password", "plaintext-password"
+                ),
+            ),
+        ),
+        (
+            "s3 endpoint malformed port",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+                v["server"]["logStore"]["s3"].__setitem__("bucket", "vulnfrog-logs"),
+                v["server"]["logStore"]["s3"].__setitem__("existingSecret", "s3-creds"),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "endpoint", "https://s3.example.com:bad"
+                ),
+            ),
+        ),
+        (
+            "s3 endpoint port 0",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+                v["server"]["logStore"]["s3"].__setitem__("bucket", "vulnfrog-logs"),
+                v["server"]["logStore"]["s3"].__setitem__("existingSecret", "s3-creds"),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "endpoint", "https://s3.example.com:0"
+                ),
+            ),
+        ),
+        (
+            "s3 endpoint port 65536",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+                v["server"]["logStore"]["s3"].__setitem__("bucket", "vulnfrog-logs"),
+                v["server"]["logStore"]["s3"].__setitem__("existingSecret", "s3-creds"),
+                v["server"]["logStore"]["s3"].__setitem__(
+                    "endpoint", "https://s3.example.com:65536"
+                ),
+            ),
+        ),
+        (
+            "s3 whitespace-only bucket",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+                v["server"]["logStore"]["s3"].__setitem__("bucket", "   "),
+                v["server"]["logStore"]["s3"].__setitem__("existingSecret", "s3-creds"),
+            ),
+        ),
+        (
+            "s3 whitespace-only existingSecret",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+                v["server"]["logStore"]["s3"].__setitem__("bucket", "vulnfrog-logs"),
+                v["server"]["logStore"]["s3"].__setitem__("existingSecret", "   "),
+            ),
+        ),
+        (
+            "clickhouse url malformed port",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "url", "https://clickhouse.example.com:bad"
+                ),
+            ),
+        ),
+        (
+            "clickhouse url port 0",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "url", "https://clickhouse.example.com:0"
+                ),
+            ),
+        ),
+        (
+            "clickhouse url port 65536",
+            lambda v: (
+                v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+                v["server"]["logStore"]["clickhouse"].__setitem__(
+                    "url", "https://clickhouse.example.com:65536"
+                ),
+            ),
+        ),
     ]
     for tls_section in ("server", "agent"):
         tls_keys = (
@@ -671,6 +977,46 @@ def check_chart_dir(chart_dir):
     )
     if validate_schema(http_off_candidate, schema, schema):
         errors.append("values.schema.json rejected valid http server.baseURL with tls off")
+    valid_s3_parquet = mutate_valid(
+        lambda v: (
+            v["server"]["logStore"].__setitem__("driver", "s3_parquet"),
+            v["server"]["logStore"]["s3"].__setitem__(
+                "endpoint", "https://s3.example.com"
+            ),
+            v["server"]["logStore"]["s3"].__setitem__("bucket", "vulnfrog-logs"),
+            v["server"]["logStore"]["s3"].__setitem__(
+                "existingSecret", "vulnfrog-s3"
+            ),
+            v["server"]["logStore"]["s3"].__setitem__("timeout", "2m"),
+            v["server"]["logStore"]["s3"].__setitem__(
+                "reconcileInterval", "5m"
+            ),
+            v["server"]["logStore"]["s3"].__setitem__("passBudget", "1m"),
+        )
+    )
+    errs = validate_schema(valid_s3_parquet, schema, schema)
+    if errs:
+        errors.append(
+            f"values.schema.json rejected valid s3_parquet values: {errs[0]}"
+        )
+    valid_clickhouse = mutate_valid(
+        lambda v: (
+            v["server"]["logStore"].__setitem__("driver", "clickhouse"),
+            v["server"]["logStore"]["clickhouse"].__setitem__(
+                "url", "https://clickhouse.example.com:8443"
+            ),
+            v["server"]["logStore"]["clickhouse"].__setitem__(
+                "existingSecret", "vulnfrog-clickhouse"
+            ),
+            v["server"]["logStore"]["clickhouse"].__setitem__("database", "vulnfrog"),
+            v["server"]["logStore"]["clickhouse"].__setitem__("timeout", "1m"),
+        )
+    )
+    errs = validate_schema(valid_clickhouse, schema, schema)
+    if errs:
+        errors.append(
+            f"values.schema.json rejected valid clickhouse values: {errs[0]}"
+        )
     for token_dir in (
         "/var/lib/vulnfrog/token",
         "/var/lib/vulnfrog-agent/token",
@@ -1126,6 +1472,7 @@ def verify_manifests(docs, mode):
     server_selector_labels = {}
     server_container_port = None
     server_tls_mode = None
+    server_env = {}
     mounts = {}
     probes = {}
     if statefulsets:
@@ -1174,6 +1521,7 @@ def verify_manifests(docs, mode):
                 for e in (server_c.get("env") or [])
                 if isinstance(e, dict)
             }
+            server_env = env
             session_env = env.get("VULNFROG_SESSION_SECRET")
             if not session_env:
                 errors.append("server container missing VULNFROG_SESSION_SECRET env")
@@ -1360,10 +1708,170 @@ def verify_manifests(docs, mode):
                     "server.yaml: base_url must be a set, canonical, credential-free http(s):// URL without @, ?, #, or '..'"
                 )
             ls = server_cfg.get("log_store") or {}
-            if ls.get("driver") != "parquet" or ls.get("dir") != "/data/logs":
-                errors.append("server.yaml: log_store must use parquet driver in /data/logs")
-            if not isinstance(ls.get("retention_days"), int):
-                errors.append("server.yaml: log_store.retention_days must be an integer")
+            if not isinstance(ls, dict):
+                errors.append("server.yaml: log_store must be a mapping")
+                ls = {}
+            driver = ls.get("driver")
+            if driver not in LOG_STORE_DRIVERS:
+                errors.append(
+                    f"server.yaml: log_store.driver must be one of {LOG_STORE_DRIVERS}, got {driver!r}"
+                )
+            retention_days = ls.get("retention_days")
+            if not _is_int(retention_days) or retention_days < 0:
+                errors.append(
+                    "server.yaml: log_store.retention_days must be a non-negative integer"
+                )
+            for forbidden_key in (
+                "s3_access_key",
+                "s3_secret_key",
+                "clickhouse_user",
+                "clickhouse_password",
+            ):
+                if forbidden_key in ls:
+                    errors.append(
+                        f"server.yaml: log_store.{forbidden_key} must not appear in the ConfigMap; use secretKeyRef env"
+                    )
+            if driver == "parquet":
+                log_dir = ls.get("dir") or "/data/logs"
+                if not _valid_data_dir(log_dir):
+                    errors.append(
+                        "server.yaml: log_store.dir must be under /data without '..' traversal for parquet"
+                    )
+                parquet_cfg = ls.get("parquet")
+                if parquet_cfg is None:
+                    parquet_cfg = {}
+                elif not isinstance(parquet_cfg, dict):
+                    errors.append("server.yaml: log_store.parquet must be a mapping")
+                    parquet_cfg = None
+                if isinstance(parquet_cfg, dict):
+                    compact_min = parquet_cfg.get("compact_min_files", 16)
+                    auto_compact_min = parquet_cfg.get("auto_compact_min_files", 32)
+                    batch_mib = parquet_cfg.get("compact_batch_mib", 16)
+                    if not _is_int(compact_min) or not (4 <= compact_min <= 4096):
+                        errors.append(
+                            "server.yaml: log_store.parquet.compact_min_files must be an integer in 4..4096"
+                        )
+                    if not _is_int(auto_compact_min) or not (4 <= auto_compact_min <= 4096):
+                        errors.append(
+                            "server.yaml: log_store.parquet.auto_compact_min_files must be an integer in 4..4096"
+                        )
+                    if not _is_int(batch_mib) or not (1 <= batch_mib <= 128):
+                        errors.append(
+                            "server.yaml: log_store.parquet.compact_batch_mib must be an integer in 1..128"
+                        )
+                    if (
+                        _is_int(compact_min)
+                        and _is_int(auto_compact_min)
+                        and auto_compact_min < compact_min
+                    ):
+                        errors.append(
+                            "server.yaml: log_store.parquet.auto_compact_min_files must be >= compact_min_files"
+                        )
+            elif driver == "s3_parquet":
+                log_dir = ls.get("dir") or "/data/logs"
+                if not _valid_data_dir(log_dir):
+                    errors.append(
+                        "server.yaml: log_store.dir must be under /data without '..' traversal for s3_parquet"
+                    )
+                bucket = ls.get("s3_bucket")
+                if not isinstance(bucket, str) or not bucket.strip():
+                    errors.append(
+                        "server.yaml: log_store.s3_bucket must be non-empty for s3_parquet"
+                    )
+                for env_name in ("VULNFROG_S3_ACCESS_KEY", "VULNFROG_S3_SECRET_KEY"):
+                    if env_name not in server_env:
+                        errors.append(
+                            f"server container missing {env_name} env for s3_parquet"
+                        )
+                    else:
+                        _check_required_secret_env(server_env, env_name, errors)
+                s3_endpoint = ls.get("s3_endpoint")
+                if s3_endpoint not in (None, "") and not _valid_http_endpoint_url(s3_endpoint):
+                    errors.append(
+                        "server.yaml: log_store.s3_endpoint must be a credential-free http(s) URL with valid port"
+                    )
+                s3_cfg = ls.get("s3")
+                if s3_cfg is not None and not isinstance(s3_cfg, dict):
+                    errors.append("server.yaml: log_store.s3 must be a mapping")
+                elif isinstance(s3_cfg, dict):
+                    for forbidden_key in (
+                        "access_key",
+                        "secret_key",
+                        "accessKey",
+                        "secretKey",
+                    ):
+                        if forbidden_key in s3_cfg:
+                            errors.append(
+                                f"server.yaml: log_store.s3.{forbidden_key} must not contain credentials"
+                            )
+                    if "upload_concurrency" in s3_cfg:
+                        v = s3_cfg["upload_concurrency"]
+                        if not _is_int(v) or not (1 <= v <= 16):
+                            errors.append(
+                                "server.yaml: log_store.s3.upload_concurrency must be in 1..16"
+                            )
+                    if "uploads_per_pass" in s3_cfg:
+                        v = s3_cfg["uploads_per_pass"]
+                        if not _is_int(v) or not (1 <= v <= 256):
+                            errors.append(
+                                "server.yaml: log_store.s3.uploads_per_pass must be in 1..256"
+                            )
+                    for key, lo, hi in (
+                        ("timeout", 5.0, 120.0),
+                        ("reconcile_interval", 5.0, 300.0),
+                        ("pass_budget", 1.0, 60.0),
+                    ):
+                        if key in s3_cfg:
+                            secs = _parse_go_duration_seconds(s3_cfg[key])
+                            if secs is None or not (lo <= secs <= hi):
+                                errors.append(
+                                    f"server.yaml: log_store.s3.{key} must be within {int(lo)}s..{int(hi)}s"
+                                )
+            elif driver == "clickhouse":
+                ch_url = ls.get("clickhouse_url")
+                if not isinstance(ch_url, str) or not ch_url.strip():
+                    errors.append(
+                        "server.yaml: log_store.clickhouse_url must be non-empty for clickhouse"
+                    )
+                elif not _valid_http_endpoint_url(ch_url):
+                    errors.append(
+                        "server.yaml: log_store.clickhouse_url must be a credential-free http(s) URL with valid port"
+                    )
+                ch_cfg = ls.get("clickhouse")
+                if ch_cfg is not None and not isinstance(ch_cfg, dict):
+                    errors.append("server.yaml: log_store.clickhouse must be a mapping")
+                elif isinstance(ch_cfg, dict):
+                    for forbidden_key in ("user", "password"):
+                        if forbidden_key in ch_cfg:
+                            errors.append(
+                                f"server.yaml: log_store.clickhouse.{forbidden_key} must not contain credentials"
+                            )
+                    if "max_insert_rows" in ch_cfg:
+                        v = ch_cfg["max_insert_rows"]
+                        if not _is_int(v) or not (0 <= v <= 10000):
+                            errors.append(
+                                "server.yaml: log_store.clickhouse.max_insert_rows must be in 0..10000"
+                            )
+                    if "timeout" in ch_cfg:
+                        secs = _parse_go_duration_seconds(ch_cfg["timeout"])
+                        if secs is None or not (5.0 <= secs <= 120.0):
+                            errors.append(
+                                "server.yaml: log_store.clickhouse.timeout must be within 5s..120s"
+                            )
+                present_ch_env = [
+                    env_name
+                    for env_name in (
+                        "VULNFROG_CLICKHOUSE_USER",
+                        "VULNFROG_CLICKHOUSE_PASSWORD",
+                    )
+                    if env_name in server_env
+                ]
+                if len(present_ch_env) == 1:
+                    errors.append(
+                        "server container must set both VULNFROG_CLICKHOUSE_USER and VULNFROG_CLICKHOUSE_PASSWORD when using credentials"
+                    )
+                for env_name in present_ch_env:
+                    _check_required_secret_env(server_env, env_name, errors)
             tls = server_cfg.get("tls") or {}
             server_tls_mode = tls.get("mode", "off")
             if server_tls_mode not in ("manual", "off"):
@@ -2054,6 +2562,10 @@ def _synthetic_valid_manifests(mode):
     driver: parquet
     dir: /data/logs
     retention_days: 30
+    parquet:
+      compact_min_files: 16
+      auto_compact_min_files: 32
+      compact_batch_mib: 16
   tls:
     mode: manual
     cert_file: /etc/vulnfrog/tls/tls.crt
@@ -2520,6 +3032,170 @@ def run_self_test():
     ebpf_errors = verify_manifests(_synthetic_valid_manifests("ebpf"), "ebpf")
     if ebpf_errors:
         failures.append("synthetic ebpf baseline rejected: " + "; ".join(ebpf_errors))
+
+    baseline_log_store_block = """  log_store:
+    driver: parquet
+    dir: /data/logs
+    retention_days: 30
+    parquet:
+      compact_min_files: 16
+      auto_compact_min_files: 32
+      compact_batch_mib: 16
+"""
+    s3_parquet = copy.deepcopy(baseline)
+    s3_cm = _find_doc(s3_parquet, "ConfigMap", "vulnfrog-server-config")
+    if baseline_log_store_block not in s3_cm["data"]["server.yaml"]:
+        failures.append("synthetic s3_parquet fixture could not locate baseline log_store block")
+    s3_cm["data"]["server.yaml"] = s3_cm["data"]["server.yaml"].replace(
+        baseline_log_store_block,
+        """  log_store:
+    driver: s3_parquet
+    dir: /data/logs
+    retention_days: 30
+    s3_endpoint: "https://s3.example.com"
+    s3_region: "us-east-1"
+    s3_bucket: "vulnfrog-logs"
+    s3_prefix: "vulnfrog/logs"
+    s3:
+      timeout: "60s"
+      reconcile_interval: "30s"
+      upload_concurrency: 4
+      uploads_per_pass: 32
+      pass_budget: "5s"
+""",
+        1,
+    )
+    s3_env = _find_doc(s3_parquet, "StatefulSet", "vulnfrog-server")["spec"][
+        "template"
+    ]["spec"]["containers"][0]["env"]
+    s3_env.extend(
+        [
+            {
+                "name": "VULNFROG_S3_ACCESS_KEY",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": "vulnfrog-s3",
+                        "key": "s3-access-key",
+                        "optional": False,
+                    }
+                },
+            },
+            {
+                "name": "VULNFROG_S3_SECRET_KEY",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": "vulnfrog-s3",
+                        "key": "s3-secret-key",
+                        "optional": False,
+                    }
+                },
+            },
+        ]
+    )
+
+    clickhouse = copy.deepcopy(baseline)
+    ch_cm = _find_doc(clickhouse, "ConfigMap", "vulnfrog-server-config")
+    ch_cm["data"]["server.yaml"] = ch_cm["data"]["server.yaml"].replace(
+        baseline_log_store_block,
+        """  log_store:
+    driver: clickhouse
+    retention_days: 30
+    clickhouse_url: "https://clickhouse.example.com:8443"
+    clickhouse_db: "default"
+    clickhouse:
+      timeout: "30s"
+      max_insert_rows: 0
+""",
+        1,
+    )
+    ch_env = _find_doc(clickhouse, "StatefulSet", "vulnfrog-server")["spec"][
+        "template"
+    ]["spec"]["containers"][0]["env"]
+    ch_env.extend(
+        [
+            {
+                "name": "VULNFROG_CLICKHOUSE_USER",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": "vulnfrog-clickhouse",
+                        "key": "clickhouse-user",
+                        "optional": False,
+                    }
+                },
+            },
+            {
+                "name": "VULNFROG_CLICKHOUSE_PASSWORD",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": "vulnfrog-clickhouse",
+                        "key": "clickhouse-password",
+                        "optional": False,
+                    }
+                },
+            },
+        ]
+    )
+
+    for label, docs in (("s3_parquet", s3_parquet), ("clickhouse", clickhouse)):
+        fixture_errors = verify_manifests(docs, "default")
+        if fixture_errors:
+            failures.append(
+                f"synthetic valid {label} fixture rejected: "
+                + "; ".join(fixture_errors)
+            )
+
+    clickhouse_no_secret = copy.deepcopy(clickhouse)
+    ch_no_secret_env = _find_doc(
+        clickhouse_no_secret, "StatefulSet", "vulnfrog-server"
+    )["spec"]["template"]["spec"]["containers"][0]["env"]
+    ch_no_secret_env[:] = [
+        entry
+        for entry in ch_no_secret_env
+        if entry.get("name")
+        not in ("VULNFROG_CLICKHOUSE_USER", "VULNFROG_CLICKHOUSE_PASSWORD")
+    ]
+    no_secret_errors = verify_manifests(clickhouse_no_secret, "default")
+    if no_secret_errors:
+        failures.append(
+            "synthetic valid clickhouse fixture without secret env rejected: "
+            + "; ".join(no_secret_errors)
+        )
+
+    def _mutate_server_yaml(docs, old, new):
+        cm = _find_doc(docs, "ConfigMap", "vulnfrog-server-config")
+        text = cm["data"]["server.yaml"]
+        if old not in text:
+            failures.append(f"self-test fixture missing server.yaml fragment {old!r}")
+            return
+        cm["data"]["server.yaml"] = text.replace(old, new, 1)
+
+    def _server_env_entries(docs):
+        return _find_doc(docs, "StatefulSet", "vulnfrog-server")["spec"][
+            "template"
+        ]["spec"]["containers"][0]["env"]
+
+    def _remove_server_env(docs, env_name):
+        entries = _server_env_entries(docs)
+        before = len(entries)
+        entries[:] = [entry for entry in entries if entry.get("name") != env_name]
+        if len(entries) == before:
+            failures.append(f"self-test fixture missing server env {env_name}")
+
+    def _set_server_env_optional(docs, env_name, optional):
+        for entry in _server_env_entries(docs):
+            if entry.get("name") == env_name:
+                ref = ((entry.get("valueFrom") or {}).get("secretKeyRef") or {})
+                ref["optional"] = optional
+                return
+        failures.append(f"self-test fixture missing server env {env_name}")
+
+    def _set_server_env_inline_value(docs, env_name, value):
+        for entry in _server_env_entries(docs):
+            if entry.get("name") == env_name:
+                entry.pop("valueFrom", None)
+                entry["value"] = value
+                return
+        failures.append(f"self-test fixture missing server env {env_name}")
 
     coalesced = coalesce_helm_nulls(
         {
@@ -3004,12 +3680,206 @@ def run_self_test():
         if not errors:
             failures.append(f"self-test mutation was NOT rejected: {label}")
 
+    driver_negative_cases = [
+        (
+            "parquet log_store.dir /tmp/logs",
+            baseline,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                "    dir: /data/logs\n",
+                "    dir: /tmp/logs\n",
+            ),
+        ),
+        (
+            "parquet log_store.dir traversal",
+            baseline,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                "    dir: /data/logs\n",
+                "    dir: /data/../etc\n",
+            ),
+        ),
+        (
+            "parquet auto_compact_min_files < compact_min_files",
+            baseline,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                "      auto_compact_min_files: 32\n",
+                "      auto_compact_min_files: 8\n",
+            ),
+        ),
+        (
+            "parquet negative retention_days",
+            baseline,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                "    retention_days: 30\n",
+                "    retention_days: -1\n",
+            ),
+        ),
+        (
+            "s3_parquet invalid upload_concurrency",
+            s3_parquet,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                "      upload_concurrency: 4\n",
+                "      upload_concurrency: 99\n",
+            ),
+        ),
+        (
+            "s3_parquet invalid pass_budget",
+            s3_parquet,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                '      pass_budget: "5s"\n',
+                '      pass_budget: "120s"\n',
+            ),
+        ),
+        (
+            "s3_parquet malformed endpoint port",
+            s3_parquet,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                '    s3_endpoint: "https://s3.example.com"\n',
+                '    s3_endpoint: "https://s3.example.com:bad"\n',
+            ),
+        ),
+        (
+            "clickhouse malformed url port",
+            clickhouse,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                '    clickhouse_url: "https://clickhouse.example.com:8443"\n',
+                '    clickhouse_url: "https://clickhouse.example.com:bad"\n',
+            ),
+        ),
+        (
+            "clickhouse invalid max_insert_rows",
+            clickhouse,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                "      max_insert_rows: 0\n",
+                "      max_insert_rows: 10001\n",
+            ),
+        ),
+        (
+            "clickhouse invalid timeout",
+            clickhouse,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                '      timeout: "30s"\n',
+                '      timeout: "1s"\n',
+            ),
+        ),
+        (
+            "s3_parquet credential in ConfigMap",
+            s3_parquet,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                '    s3_bucket: "vulnfrog-logs"\n',
+                '    s3_bucket: "vulnfrog-logs"\n    s3_access_key: "plaintext-key"\n',
+            ),
+        ),
+        (
+            "s3_parquet missing bucket",
+            s3_parquet,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                '    s3_bucket: "vulnfrog-logs"\n',
+                '    s3_bucket: ""\n',
+            ),
+        ),
+        (
+            "s3_parquet /tmp/logs dir",
+            s3_parquet,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                "    dir: /data/logs\n",
+                "    dir: /tmp/logs\n",
+            ),
+        ),
+        (
+            "s3_parquet missing S3 secretKeyRef",
+            s3_parquet,
+            lambda docs: _remove_server_env(docs, "VULNFROG_S3_SECRET_KEY"),
+        ),
+        (
+            "s3_parquet optional S3 secretKeyRef",
+            s3_parquet,
+            lambda docs: _set_server_env_optional(
+                docs, "VULNFROG_S3_ACCESS_KEY", True
+            ),
+        ),
+        (
+            "s3_parquet inline S3 env value",
+            s3_parquet,
+            lambda docs: _set_server_env_inline_value(
+                docs, "VULNFROG_S3_ACCESS_KEY", "plaintext-key"
+            ),
+        ),
+        (
+            "clickhouse credential in ConfigMap",
+            clickhouse,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                '    clickhouse_db: "default"\n',
+                '    clickhouse_db: "default"\n    clickhouse_password: "plaintext"\n',
+            ),
+        ),
+        (
+            "clickhouse credential-bearing url",
+            clickhouse,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                '    clickhouse_url: "https://clickhouse.example.com:8443"\n',
+                '    clickhouse_url: "https://user:pass@clickhouse.example.com:8443"\n',
+            ),
+        ),
+        (
+            "clickhouse missing url",
+            clickhouse,
+            lambda docs: _mutate_server_yaml(
+                docs,
+                '    clickhouse_url: "https://clickhouse.example.com:8443"\n',
+                '    clickhouse_url: ""\n',
+            ),
+        ),
+        (
+            "clickhouse optional secretKeyRef",
+            clickhouse,
+            lambda docs: _set_server_env_optional(
+                docs, "VULNFROG_CLICKHOUSE_USER", True
+            ),
+        ),
+        (
+            "clickhouse inline credential env value",
+            clickhouse,
+            lambda docs: _set_server_env_inline_value(
+                docs, "VULNFROG_CLICKHOUSE_PASSWORD", "plaintext-password"
+            ),
+        ),
+        (
+            "clickhouse missing password secretKeyRef",
+            clickhouse,
+            lambda docs: _remove_server_env(
+                docs, "VULNFROG_CLICKHOUSE_PASSWORD"
+            ),
+        ),
+    ]
+    for label, fixture, mutate in driver_negative_cases:
+        candidate = copy.deepcopy(fixture)
+        mutate(candidate)
+        errors = verify_manifests(candidate, "default")
+        if not errors:
+            failures.append(f"self-test mutation was NOT rejected: {label}")
+
     if failures:
         for failure in failures:
             print(f"ERROR: {failure}", file=sys.stderr)
         return 1
     print(
-        f"self-test OK: valid baselines accepted, {len(mutations)} negative mutations rejected"
+        f"self-test OK: valid baselines accepted, "
+        f"{len(mutations) + len(driver_negative_cases)} negative mutations rejected"
     )
     return 0
 

@@ -690,15 +690,17 @@ const (
 )
 
 type AlertChannel struct {
-	ID          string            `json:"id"`
-	WorkspaceID string            `json:"workspace_id"`
-	Name        string            `json:"name"`
-	Type        AlertChannelType  `json:"type"`
-	Enabled     bool              `json:"enabled"`
-	MinSeverity Severity          `json:"min_severity"`
-	Config      map[string]string `json:"config"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
+	RouteOptions    `yaml:",inline"`
+	ID              string            `json:"id"`
+	WorkspaceID     string            `json:"workspace_id"`
+	Name            string            `json:"name"`
+	Type            AlertChannelType  `json:"type"`
+	Enabled         bool              `json:"enabled"`
+	MinSeverity     Severity          `json:"min_severity"`
+	CooldownMinutes *int              `json:"cooldown_minutes,omitempty" yaml:"cooldown_minutes,omitempty"`
+	Config          map[string]string `json:"config"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
 }
 
 type AlertEvent struct {
@@ -729,6 +731,7 @@ type APIKey struct {
 }
 
 type Policy struct {
+	PolicyOptions        `yaml:",inline"`
 	WorkspaceID          string    `json:"workspace_id"`
 	MinAlertSeverity     Severity  `json:"min_alert_severity"`
 	DefaultAlertSeverity Severity  `json:"default_alert_severity"`
@@ -1314,6 +1317,7 @@ const (
 )
 
 type AgentWakeup struct {
+	RouteOptions    `yaml:",inline"`
 	ID              string            `json:"id"`
 	WorkspaceID     string            `json:"workspace_id"`
 	Name            string            `json:"name"`

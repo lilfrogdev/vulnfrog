@@ -3,6 +3,7 @@ package logstore
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,19 +36,22 @@ type ClickHouseConfig struct {
 	Database      string
 	User          string
 	Password      string
+	Timeout       time.Duration
+	MaxInsertRows int
 	HTTPClient    *http.Client
 	TLSMinVersion uint16
 }
 
 type ClickHouseStore struct {
-	baseURL    url.URL
-	statsMu    sync.Mutex
-	statsCache map[string]clickHouseCachedStats
-	generation uint64
-	db         string
-	user       string
-	pass       string
-	client     *http.Client
+	baseURL       url.URL
+	statsMu       sync.Mutex
+	statsCache    map[string]clickHouseCachedStats
+	generation    uint64
+	db            string
+	user          string
+	pass          string
+	client        *http.Client
+	maxInsertRows int
 
 	schemaMu    sync.Mutex
 	schemaReady bool
@@ -134,25 +138,30 @@ func NewClickHouseStore(cfg ClickHouseConfig) (*ClickHouseStore, error) {
 		return nil, fmt.Errorf("logstore: unsupported clickhouse url scheme %q", parsed.Scheme)
 	}
 
-	db := strings.TrimSpace(cfg.Database)
-	if db == "" {
-		db = clickHouseDefaultDB
-	}
+	db := cmp.Or(strings.TrimSpace(cfg.Database), clickHouseDefaultDB)
 	if !clickHouseDBPattern.MatchString(db) {
 		return nil, fmt.Errorf("logstore: invalid clickhouse database %q", db)
 	}
 
+	if cfg.Timeout < 0 {
+		return nil, errors.New("logstore: clickhouse timeout must be >= 0")
+	}
+	if cfg.MaxInsertRows < 0 || cfg.MaxInsertRows > 10000 {
+		return nil, fmt.Errorf("logstore: clickhouse max_insert_rows must be in 0..10000, got %d", cfg.MaxInsertRows)
+	}
+	timeout := cmp.Or(cfg.Timeout, clickHouseDefaultTimeout)
 	client := withLogClientPolicy(cfg.HTTPClient, cfg.TLSMinVersion)
 	if client == nil {
-		client = newLogHTTPClient(clickHouseDefaultTimeout, cfg.TLSMinVersion)
+		client = newLogHTTPClient(timeout, cfg.TLSMinVersion)
 	}
 
 	return &ClickHouseStore{
 		baseURL: *parsed, statsCache: make(map[string]clickHouseCachedStats),
-		db:     db,
-		user:   cfg.User,
-		pass:   cfg.Password,
-		client: client,
+		db:            db,
+		user:          cfg.User,
+		pass:          cfg.Password,
+		client:        client,
+		maxInsertRows: cfg.MaxInsertRows,
 	}, nil
 }
 
@@ -203,7 +212,20 @@ func (c *ClickHouseStore) Append(ctx context.Context, workspaceID string, events
 	if err := c.EnsureSchema(ctx); err != nil {
 		return err
 	}
+	// Chunks commit sequentially, so a mid-batch failure leaves earlier chunks committed.
+	if c.maxInsertRows > 0 && len(events) > c.maxInsertRows {
+		for start := 0; start < len(events); start += c.maxInsertRows {
+			end := min(start+c.maxInsertRows, len(events))
+			if err := c.appendBatch(ctx, workspaceID, events[start:end]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return c.appendBatch(ctx, workspaceID, events)
+}
 
+func (c *ClickHouseStore) appendBatch(ctx context.Context, workspaceID string, events []models.SecurityLogEvent) error {
 	var body bytes.Buffer
 	encoder := json.NewEncoder(&body)
 	encoder.SetEscapeHTML(false)

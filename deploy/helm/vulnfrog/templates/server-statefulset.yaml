@@ -1,4 +1,6 @@
 {{- if .Values.server.enabled }}
+{{- $logStore := .Values.server.logStore | default dict }}
+{{- $logDriver := $logStore.driver | default "parquet" }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -73,6 +75,39 @@ spec:
                   name: {{ .Values.server.existingSecret | quote }}
                   key: {{ .Values.server.secretKeys.adminPassword | quote }}
                   optional: true
+{{- if eq $logDriver "s3_parquet" }}
+{{- $s3 := $logStore.s3 | default dict }}
+{{- $s3Keys := $s3.secretKeys | default dict }}
+            - name: VULNFROG_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $s3.existingSecret | quote }}
+                  key: {{ $s3Keys.accessKey | default "s3-access-key" | quote }}
+                  optional: false
+            - name: VULNFROG_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $s3.existingSecret | quote }}
+                  key: {{ $s3Keys.secretKey | default "s3-secret-key" | quote }}
+                  optional: false
+{{- else if eq $logDriver "clickhouse" }}
+{{- $ch := $logStore.clickhouse | default dict }}
+{{- if $ch.existingSecret }}
+{{- $chKeys := $ch.secretKeys | default dict }}
+            - name: VULNFROG_CLICKHOUSE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ch.existingSecret | quote }}
+                  key: {{ $chKeys.user | default "clickhouse-user" | quote }}
+                  optional: false
+            - name: VULNFROG_CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ch.existingSecret | quote }}
+                  key: {{ $chKeys.password | default "clickhouse-password" | quote }}
+                  optional: false
+{{- end }}
+{{- end }}
           readinessProbe:
             httpGet:
               path: /api/v1/ready

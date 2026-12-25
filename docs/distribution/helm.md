@@ -133,6 +133,99 @@ CA certificate and reference it via `agent.tls.caConfigMap` and `agent.tls.caKey
 The chart mounts that key read-only at `/etc/ssl/certs/vulnfrog-ca.crt` and sets
 `SSL_CERT_FILE` for the agent.
 
+## Log store backends
+
+The chart renders `server.logStore.driver` into `server.yaml` and supports three
+backends:
+
+- `parquet` (default): local compressed Parquet partitions under
+  `server.logStore.dir` (`/data/logs` on the `data` PVC), with no external service.
+  Tune compaction with `server.logStore.parquet.compactMinFiles`,
+  `autoCompactMinFiles`, and `compactBatchMiB`. `server.logStore.dir` must remain
+  empty or under `/data` without `..` traversal (`/tmp/logs` is rejected).
+- `s3_parquet`: local Parquet cache plus upload outbox under `server.logStore.dir`,
+  uploading partitions to S3 or any S3-compatible bucket. Requires
+  `server.logStore.s3.bucket` and `server.logStore.s3.existingSecret`. Tune
+  `s3.endpoint`, `s3.region`, `s3.prefix`, `timeout`, `reconcileInterval`,
+  `uploadConcurrency`, `uploadsPerPass`, and `passBudget`. Remote object expiry
+  requires a bucket lifecycle rule; `server.logRetentionDays` prunes only the local
+  cache and protects partitions with pending uploads. `server.logStore.dir` must
+  remain empty or under `/data` without `..` traversal.
+- `clickhouse`: external ClickHouse HTTP backend. Requires
+  `server.logStore.clickhouse.url`; tune `database`, `timeout`, and `maxInsertRows`.
+  Set `clickhouse.existingSecret` to inject credentials; when set, both the `user`
+  and `password` secret keys are required (`optional: false`).
+
+The ConfigMap never contains log store credentials. For `s3_parquet` the chart
+injects `VULNFROG_S3_ACCESS_KEY` and `VULNFROG_S3_SECRET_KEY` with `secretKeyRef`
+and `optional: false`. For `clickhouse` with `clickhouse.existingSecret` set, it
+injects `VULNFROG_CLICKHOUSE_USER` and `VULNFROG_CLICKHOUSE_PASSWORD` with
+`secretKeyRef` and `optional: false`; both secret keys are required. Create those
+Secrets out of band, for example:
+
+```bash
+kubectl -n vulnfrog create secret generic vulnfrog-s3 \
+  --from-literal=s3-access-key='<access-key>' \
+  --from-literal=s3-secret-key='<secret-key>'
+
+kubectl -n vulnfrog create secret generic vulnfrog-clickhouse \
+  --from-literal=clickhouse-user='<user>' \
+  --from-literal=clickhouse-password='<password>'
+```
+
+```yaml
+server:
+  logStore:
+    driver: s3_parquet
+    s3:
+      endpoint: https://s3.example.com
+      region: us-east-1
+      bucket: acme-vulnfrog-logs
+      prefix: vulnfrog/logs
+      existingSecret: vulnfrog-s3
+      secretKeys:
+        accessKey: s3-access-key
+        secretKey: s3-secret-key
+networkPolicy:
+  extraServerEgress:
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.10/32
+      ports:
+        - protocol: TCP
+          port: 443
+```
+
+Alternatively, for ClickHouse:
+
+```yaml
+server:
+  logStore:
+    driver: clickhouse
+    clickhouse:
+      url: https://clickhouse.example.com:8443
+      database: vulnfrog
+      existingSecret: vulnfrog-clickhouse
+      secretKeys:
+        user: clickhouse-user
+        password: clickhouse-password
+networkPolicy:
+  extraServerEgress:
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.20/32
+      ports:
+        - protocol: TCP
+          port: 8443
+```
+
+`networkPolicy.extraServerEgress` is required for external S3 or ClickHouse
+endpoints because the default server egress list is empty (deny all). Add a DNS
+egress rule too when `s3.endpoint` or `clickhouse.url` uses a hostname. The schema
+rejects plaintext credential keys directly under `s3` or `clickhouse`, rejects
+`s3_parquet` without `bucket` and `existingSecret`, rejects `clickhouse` without a
+valid `url`, and rejects URLs containing `@`, `?`, or `#`.
+
 ## Install the chart
 
 Minimal values for the restricted node-posture profile:
@@ -213,7 +306,18 @@ placeholder Secret names and are intended for `helm template`/validation pipelin
   `http://` `server.baseURL` while `server.tls.mode` is `manual`,
 - `agent.ebpf.seccompProfile.type` of `Unconfined` (only `Localhost` and
   `RuntimeDefault` are accepted),
-- `Localhost` seccomp with an empty `localhostProfile`.
+- `Localhost` seccomp with an empty `localhostProfile`,
+- unknown fields under `server.logStore.*`, including plaintext credential keys such
+  as `s3.accessKey`, `s3.secretKey`, `clickhouse.user`, or `clickhouse.password`,
+- `server.logStore.dir` outside `/data` or containing `..` traversal (for example
+  `/tmp/logs` is rejected); empty uses the default `/data/logs`,
+- `server.logStore.driver: s3_parquet` without `s3.bucket` and
+  `s3.existingSecret` when `server.enabled` is true,
+- `server.logStore.driver: clickhouse` without a credential-free `clickhouse.url`
+  when `server.enabled` is true, or with `@`, `?`, or `#` in the URL,
+- `server.logStore.s3.timeout` and `server.logStore.clickhouse.timeout` outside
+  `5s..120s`, `server.logStore.s3.reconcileInterval` outside `5s..300s`, and
+  `server.logStore.s3.passBudget` outside `1s..60s`.
 
 Because the defaults contain empty secret names, `helm install` with defaults alone
 fails schema validation on purpose. Supply real secret names.
@@ -477,7 +581,21 @@ The eBPF profile preserves every restricted invariant:
 | `server.persistence.*` | enabled, `10Gi`, `ReadWriteOnce` | SQLite + Parquet volume. |
 | `server.service.type` / `port` | `ClusterIP` / `8080` | No public exposure. NetworkPolicies always target container port `8080`. |
 | `server.airgapMode` | `true` | Disables outbound advisory refresh. |
-| `server.logRetentionDays` | `30` | Parquet retention. |
+| `server.logRetentionDays` | `30` | Active log store and SQLite history retention in days (`>= 0`; `0` keeps forever). |
+| `server.logStore.driver` | `parquet` | `parquet`, `s3_parquet`, or `clickhouse`. |
+| `server.logStore.dir` | `/data/logs` | Local Parquet directory or `s3_parquet` cache/outbox under `/data`. Must be empty or under `/data` without `..` traversal; `/tmp/logs` is rejected. |
+| `server.logStore.parquet.compactMinFiles` / `autoCompactMinFiles` / `compactBatchMiB` | `16` / `32` / `16` | Compaction thresholds (`4..4096`, `4..4096`) and batch MiB cap (`1..128`). |
+| `server.logStore.s3.endpoint` | `""` | Optional credential-free `http(s)://` endpoint for S3/R2/MinIO. |
+| `server.logStore.s3.region` / `bucket` / `prefix` | `us-east-1` / `""` / `""` | Bucket and optional key prefix; `bucket` is required for `s3_parquet`. |
+| `server.logStore.s3.existingSecret` | `""` | Required for `s3_parquet`; supplies `VULNFROG_S3_ACCESS_KEY` and `VULNFROG_S3_SECRET_KEY` via `secretKeyRef`. |
+| `server.logStore.s3.secretKeys.*` | `s3-access-key` / `s3-secret-key` | Override Secret key names. |
+| `server.logStore.s3.timeout` / `reconcileInterval` / `passBudget` | `60s` / `30s` / `5s` | S3 request timeout (`5s..120s`), reconcile cadence (`5s..300s`), and pass time budget (`1s..60s`). |
+| `server.logStore.s3.uploadConcurrency` / `uploadsPerPass` | `4` / `32` | Concurrent uploads (`1..16`) and uploads per pass (`1..256`). |
+| `server.logStore.clickhouse.url` | `""` | Required for `clickhouse`; credential-free `http(s)://` endpoint. |
+| `server.logStore.clickhouse.database` | `default` | ClickHouse database identifier. |
+| `server.logStore.clickhouse.existingSecret` | `""` | Optional; supplies `VULNFROG_CLICKHOUSE_USER` and `VULNFROG_CLICKHOUSE_PASSWORD` via `secretKeyRef` with `optional: false`. When set, both `user` and `password` keys are required. |
+| `server.logStore.clickhouse.secretKeys.*` | `clickhouse-user` / `clickhouse-password` | Override Secret key names. |
+| `server.logStore.clickhouse.timeout` / `maxInsertRows` | `30s` / `0` | Request timeout (`5s..120s`) and per-insert row cap (`0..10000`; `0` uses the driver default). |
 | `agent.enabled` | `true` | Deploy agent DaemonSet. |
 | `agent.image.*` | GHCR agent `0.20.0` | Supports digest pinning. |
 | `agent.mode` | `node-posture` | Only allowed value. |

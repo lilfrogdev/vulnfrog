@@ -1,5 +1,23 @@
 {{- if .Values.server.enabled }}
 {{- $serverTLS := .Values.server.tls | default dict }}
+{{- $logStore := .Values.server.logStore | default dict }}
+{{- $logDriver := $logStore.driver | default "parquet" }}
+{{- $logDir := $logStore.dir | default "/data/logs" }}
+{{- $parquet := $logStore.parquet | default dict }}
+{{- $s3 := $logStore.s3 | default dict }}
+{{- $clickhouse := $logStore.clickhouse | default dict }}
+{{- if or (eq $logDriver "parquet") (eq $logDriver "s3_parquet") }}
+{{- if or (not (regexMatch "^/data(/[A-Za-z0-9._-]+)*$" $logDir)) (contains ".." $logDir) }}
+{{- fail (printf "server.logStore.dir (%q) must be under /data and must not contain '..' traversal" $logDir) }}
+{{- end }}
+{{- end }}
+{{- if eq $logDriver "parquet" }}
+{{- $compactMin := int (default 16 $parquet.compactMinFiles) }}
+{{- $autoMin := int (default 32 $parquet.autoCompactMinFiles) }}
+{{- if lt $autoMin $compactMin }}
+{{- fail (printf "server.logStore.parquet.autoCompactMinFiles (%d) must be >= compactMinFiles (%d)" $autoMin $compactMin) }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -17,9 +35,38 @@ data:
 {{ end }}      airgap_mode: {{ .Values.server.airgapMode }}
       allow_http_bootstrap: false
       log_store:
-        driver: parquet
-        dir: /data/logs
-        retention_days: {{ .Values.server.logRetentionDays }}
+        driver: {{ $logDriver }}
+{{- if or (eq $logDriver "parquet") (eq $logDriver "s3_parquet") }}
+        dir: {{ $logDir | quote }}
+{{- end }}
+        retention_days: {{ printf "%d" (int64 .Values.server.logRetentionDays) }}
+{{- if eq $logDriver "parquet" }}
+        parquet:
+          compact_min_files: {{ printf "%d" (int64 ($parquet.compactMinFiles | default 16)) }}
+          auto_compact_min_files: {{ printf "%d" (int64 ($parquet.autoCompactMinFiles | default 32)) }}
+          compact_batch_mib: {{ printf "%d" (int64 ($parquet.compactBatchMiB | default 16)) }}
+{{- else if eq $logDriver "s3_parquet" }}
+{{- if $s3.endpoint }}
+        s3_endpoint: {{ $s3.endpoint | quote }}
+{{- end }}
+        s3_region: {{ $s3.region | default "us-east-1" | quote }}
+        s3_bucket: {{ $s3.bucket | default "" | quote }}
+{{- if $s3.prefix }}
+        s3_prefix: {{ $s3.prefix | quote }}
+{{- end }}
+        s3:
+          timeout: {{ $s3.timeout | default "60s" | quote }}
+          reconcile_interval: {{ $s3.reconcileInterval | default "30s" | quote }}
+          upload_concurrency: {{ printf "%d" (int64 ($s3.uploadConcurrency | default 4)) }}
+          uploads_per_pass: {{ printf "%d" (int64 ($s3.uploadsPerPass | default 32)) }}
+          pass_budget: {{ $s3.passBudget | default "5s" | quote }}
+{{- else if eq $logDriver "clickhouse" }}
+        clickhouse_url: {{ $clickhouse.url | default "" | quote }}
+        clickhouse_db: {{ $clickhouse.database | default "default" | quote }}
+        clickhouse:
+          timeout: {{ $clickhouse.timeout | default "30s" | quote }}
+          max_insert_rows: {{ printf "%d" (int64 ($clickhouse.maxInsertRows | default 0)) }}
+{{- end }}
 {{ if eq $serverTLS.mode "manual" }}      tls:
         mode: manual
         cert_file: /etc/vulnfrog/tls/tls.crt

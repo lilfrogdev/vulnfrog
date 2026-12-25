@@ -200,6 +200,11 @@ func ComputeWakeupBindingHash(workspaceID, wakeupID, wakeupUpdatedAt, destinatio
 
 type PendingCaseHost = models.HostCaseState
 
+type HistoryRetentionOptions struct {
+	HistoryDays  int
+	SnapshotDays int
+}
+
 type CaseFindingCategory struct {
 	CaseID          string
 	FindingID       string
@@ -517,6 +522,7 @@ type Store interface {
 	AcceptSnapshotWithEvidenceAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
 	AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *AgentTokenConfirmResult, error)
 	CommitHostAnalysisIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
+	CommitHostComplianceIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, now time.Time) ([]models.Finding, *models.Host, error)
 	CommitHostAnalysisWithOrigin(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
 	CommitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
 	RecalculateHostPosture(ctx context.Context, workspaceID, hostID string, score int, counts models.SeverityCounts) error
@@ -679,6 +685,7 @@ type Store interface {
 
 	// Retention
 	PruneExpiredHistory(ctx context.Context, retentionDays int, now time.Time) (int64, error)
+	PruneExpiredHistoryWithOptions(ctx context.Context, opts HistoryRetentionOptions, now time.Time) (int64, error)
 
 	// Durable Finding Signals
 	SignalReader

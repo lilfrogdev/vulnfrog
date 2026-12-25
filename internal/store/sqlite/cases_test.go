@@ -341,8 +341,8 @@ func TestMigrationV19FreshAndUpgrade(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 23 {
-		t.Fatalf("fresh schema version = %d (err=%v), want 23", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 24 {
+		t.Fatalf("fresh schema version = %d (err=%v), want 24", version, err)
 	}
 	for _, table := range []string{"cases", "case_findings", "case_changes", "case_proofs", "maintenance_windows", "snapshot_evidence_meta"} {
 		var sqlText string
@@ -445,8 +445,8 @@ func TestMigrationV19FreshAndUpgrade(t *testing.T) {
 		t.Fatalf("open upgraded: %v", err)
 	}
 	defer upgraded.Close()
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 23 {
-		t.Fatalf("upgraded version = %d (err=%v), want 23", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 24 {
+		t.Fatalf("upgraded version = %d (err=%v), want 24", version, err)
 	}
 	legacyTok, err := upgraded.GetOAuthTokenByAccessHash(ctx, "legacy-hash")
 	if err != nil {

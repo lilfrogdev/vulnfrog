@@ -927,6 +927,7 @@ var migrations = []migration{
 			UPDATE snapshot_inventory_blocks SET workspace_id = NEW.workspace_id WHERE workspace_id = OLD.workspace_id AND host_id = NEW.id;
 		 END`,
 	}, postMigrate: backfillMigration23Tx},
+	{version: 24, postMigrate: backfillMigration24Tx},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
@@ -1252,6 +1253,27 @@ func ensureColumnsTx(ctx context.Context, tx *sql.Tx, table string, cols []colum
 		}
 	}
 	return nil
+}
+
+func backfillMigration24Tx(ctx context.Context, tx *sql.Tx) error {
+	if err := ensureColumnsTx(ctx, tx, "policies", []columnDDL{
+		{"options_json", `ALTER TABLE policies ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'`},
+	}); err != nil {
+		return err
+	}
+	if err := ensureColumnsTx(ctx, tx, "alert_channels", []columnDDL{
+		{"route_json", `ALTER TABLE alert_channels ADD COLUMN route_json TEXT NOT NULL DEFAULT '{}'`},
+	}); err != nil {
+		return err
+	}
+	if err := ensureColumnsTx(ctx, tx, "agent_wakeups", []columnDDL{
+		{"route_json", `ALTER TABLE agent_wakeups ADD COLUMN route_json TEXT NOT NULL DEFAULT '{}'`},
+	}); err != nil {
+		return err
+	}
+	return ensureColumnsTx(ctx, tx, "cases", []columnDDL{
+		{"route_inputs_hash", `ALTER TABLE cases ADD COLUMN route_inputs_hash TEXT NOT NULL DEFAULT ''`},
+	})
 }
 
 func backfillMigration23Tx(ctx context.Context, tx *sql.Tx) error {

@@ -30,12 +30,19 @@ import (
 )
 
 const (
-	s3DefaultRegion  = "us-east-1"
-	s3DefaultTimeout = 60 * time.Second
+	s3DefaultRegion            = "us-east-1"
+	s3DefaultTimeout           = 60 * time.Second
+	s3DefaultUploadConcurrency = 4
+	s3DefaultUploadsPerPass    = 32
+	s3DefaultPassBudget        = 5 * time.Second
 )
 
 type S3Config struct {
 	ReconcileInterval time.Duration
+	Timeout           time.Duration
+	UploadConcurrency int
+	UploadsPerPass    int
+	PassBudget        time.Duration
 	Endpoint          string
 	Region            string
 	Bucket            string
@@ -65,6 +72,8 @@ type S3ParquetStore struct {
 	access                  string
 	secret                  string
 	client                  *http.Client
+	uploadsPerPass          int
+	passBudget              time.Duration
 }
 
 func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
@@ -77,15 +86,25 @@ func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
 	if strings.TrimSpace(cfg.SecretKey) == "" {
 		return nil, errors.New("logstore: s3 secret key is required")
 	}
+	if cfg.Timeout < 0 {
+		return nil, errors.New("logstore: s3 timeout must be >= 0")
+	}
+	if cfg.PassBudget < 0 {
+		return nil, errors.New("logstore: s3 pass_budget must be >= 0")
+	}
+	if cfg.UploadConcurrency < 0 || cfg.UploadConcurrency > 16 {
+		return nil, fmt.Errorf("logstore: s3 upload_concurrency must be in 0..16, got %d", cfg.UploadConcurrency)
+	}
+	if cfg.UploadsPerPass < 0 || cfg.UploadsPerPass > 256 {
+		return nil, fmt.Errorf("logstore: s3 uploads_per_pass must be in 0..256, got %d", cfg.UploadsPerPass)
+	}
 
-	region := strings.TrimSpace(cfg.Region)
-	if region == "" {
-		region = s3DefaultRegion
-	}
-	endpoint := strings.TrimSpace(cfg.Endpoint)
-	if endpoint == "" {
-		endpoint = "https://s3." + region + ".amazonaws.com"
-	}
+	timeout := cmp.Or(cfg.Timeout, s3DefaultTimeout)
+	uploadConcurrency := cmp.Or(cfg.UploadConcurrency, s3DefaultUploadConcurrency)
+	uploadsPerPass := cmp.Or(cfg.UploadsPerPass, s3DefaultUploadsPerPass)
+	passBudget := cmp.Or(cfg.PassBudget, s3DefaultPassBudget)
+	region := cmp.Or(strings.TrimSpace(cfg.Region), s3DefaultRegion)
+	endpoint := cmp.Or(strings.TrimSpace(cfg.Endpoint), "https://s3."+region+".amazonaws.com")
 	parsed, err := url.Parse(endpoint)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return nil, fmt.Errorf("logstore: invalid s3 endpoint %q", endpoint)
@@ -101,21 +120,23 @@ func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
 
 	client := withLogClientPolicy(cfg.HTTPClient, cfg.TLSMinVersion)
 	if client == nil {
-		client = newLogHTTPClient(s3DefaultTimeout, cfg.TLSMinVersion)
+		client = newLogHTTPClient(timeout, cfg.TLSMinVersion)
 	}
 
 	local.disableAutoCompact = true
 	s := &S3ParquetStore{
-		inFlight: make(map[string]chan struct{}), uploadSem: make(chan struct{}, 4),
-		outbox:   filepath.Join(local.baseDir, ".s3-outbox"),
-		local:    local,
-		endpoint: parsed,
-		prefix:   strings.Trim(cfg.Prefix, "/"),
-		region:   region,
-		bucket:   cfg.Bucket,
-		access:   cfg.AccessKey,
-		secret:   cfg.SecretKey,
-		client:   client,
+		inFlight: make(map[string]chan struct{}), uploadSem: make(chan struct{}, uploadConcurrency),
+		outbox:         filepath.Join(local.baseDir, ".s3-outbox"),
+		local:          local,
+		endpoint:       parsed,
+		prefix:         strings.Trim(cfg.Prefix, "/"),
+		region:         region,
+		bucket:         cfg.Bucket,
+		access:         cfg.AccessKey,
+		secret:         cfg.SecretKey,
+		client:         client,
+		uploadsPerPass: uploadsPerPass,
+		passBudget:     passBudget,
 	}
 	if err := os.MkdirAll(s.outbox, 0750); err != nil {
 		return nil, err
@@ -126,10 +147,7 @@ func NewS3ParquetStore(localDir string, cfg S3Config) (*S3ParquetStore, error) {
 	for _, m := range s.readManifestsLocked() {
 		s.trackLocked(m)
 	}
-	interval := cfg.ReconcileInterval
-	if interval == 0 {
-		interval = 30 * time.Second
-	}
+	interval := cmp.Or(cfg.ReconcileInterval, 30*time.Second)
 	if interval > 0 {
 		ctx, cancel := context.WithCancel(context.Background())
 		s.cancel = cancel
@@ -381,30 +399,16 @@ func (s *S3ParquetStore) attemptWithData(ctx context.Context, name string, force
 		return ctx.Err(), nil
 	}
 	s.outboxMu.Lock()
-	m, err := readManifest(name)
-	if errors.Is(err, os.ErrNotExist) {
-		s.untrackLocked(name)
-	}
+	m, ok := s.readValidManifestLocked(name)
 	s.outboxMu.Unlock()
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		s.quarantineManifest(name)
+	if !ok {
 		return nil, nil
 	}
 	if !force && time.Now().Before(m.NextRetryAt) {
 		return nil, nil
 	}
-	if s.manifestPath(m.ObjectKey) != name || validateWorkspaceID(m.WorkspaceID) != nil || m.LocalPath != filepath.Join(s.local.baseDir, m.WorkspaceID, "dt="+m.Date, path.Base(m.ObjectKey)) {
-		s.quarantineManifest(name)
-		return nil, nil
-	}
-	if _, err := time.Parse(partitionDateFmt, m.Date); err != nil {
-		s.quarantineManifest(name)
-		return nil, nil
-	}
 	lastErrLabel := "S3 PUT failed"
+	var err error
 	if data == nil || digest != m.SHA256 {
 		data, err = os.ReadFile(m.LocalPath)
 		if err == nil {
@@ -457,12 +461,6 @@ func (s *S3ParquetStore) attemptWithData(ctx context.Context, name string, force
 		s.trackLocked(m)
 	}
 	return remoteErr, saveErr
-}
-
-func (s *S3ParquetStore) quarantineManifest(name string) {
-	s.outboxMu.Lock()
-	defer s.outboxMu.Unlock()
-	s.quarantineLocked(name)
 }
 
 func (s *S3ParquetStore) quarantineLocked(name string) {
@@ -549,21 +547,82 @@ func (s *S3ParquetStore) reconcileDueUploads(ctx context.Context) { _ = s.flush(
 
 func (s *S3ParquetStore) FlushPendingUploads(ctx context.Context) error { return s.flush(ctx, true) }
 
+func (s *S3ParquetStore) readValidManifestLocked(name string) (uploadManifest, bool) {
+	m, err := readManifest(name)
+	if errors.Is(err, os.ErrNotExist) {
+		s.untrackLocked(name)
+		return uploadManifest{}, false
+	}
+	if err != nil || s.manifestPath(m.ObjectKey) != name || validateWorkspaceID(m.WorkspaceID) != nil ||
+		m.LocalPath != filepath.Join(s.local.baseDir, m.WorkspaceID, "dt="+m.Date, path.Base(m.ObjectKey)) {
+		s.quarantineLocked(name)
+		return uploadManifest{}, false
+	}
+	if _, err := time.Parse(partitionDateFmt, m.Date); err != nil {
+		s.quarantineLocked(name)
+		return uploadManifest{}, false
+	}
+	return m, true
+}
+
+func (s *S3ParquetStore) readOrQuarantineManifest(name string) (uploadManifest, bool) {
+	s.outboxMu.Lock()
+	defer s.outboxMu.Unlock()
+	return s.readValidManifestLocked(name)
+}
+
 func (s *S3ParquetStore) flush(ctx context.Context, force bool) error {
-	ms := s.manifests()
+	deadline := time.Now().Add(s.passBudget)
+	passCtx := ctx
+	if !force {
+		var cancel context.CancelFunc
+		passCtx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	dir, err := os.Open(s.outbox)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
 	var errs []error
-	deadline := time.Now().Add(5 * time.Second)
 	count := 0
-	for _, m := range ms {
-		if ctx.Err() != nil {
-			return errors.Join(ctx.Err(), errors.Join(errs...))
+	for {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, errors.Join(errs...))
 		}
-		if !force && (time.Now().Before(m.NextRetryAt) || count >= 32 || time.Now().After(deadline)) {
-			continue
+		if !force && (count >= s.uploadsPerPass || time.Now().After(deadline)) {
+			break
 		}
-		remote, local := s.attempt(ctx, s.manifestPath(m.ObjectKey), force)
-		errs = append(errs, remote, local)
-		count++
+		entries, readErr := dir.ReadDir(64)
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(err, errors.Join(errs...))
+			}
+			if !force && (count >= s.uploadsPerPass || time.Now().After(deadline)) {
+				return errors.Join(errs...)
+			}
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			name := filepath.Join(s.outbox, entry.Name())
+			m, ok := s.readOrQuarantineManifest(name)
+			if !ok {
+				continue
+			}
+			if !force && time.Now().Before(m.NextRetryAt) {
+				continue
+			}
+			remote, local := s.attempt(passCtx, name, force)
+			errs = append(errs, remote, local)
+			count++
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			errs = append(errs, readErr)
+			break
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -642,7 +701,7 @@ func (s *S3ParquetStore) Prune(ctx context.Context, retentionDays int) (int, err
 	if retentionDays <= 0 {
 		return 0, nil
 	}
-	cutoff := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -retentionDays)
+	cutoff := retentionCutoffDay(time.Now().UTC(), retentionDays)
 	res, err := s.PruneBefore(ctx, cutoff)
 	return res.Deleted, err
 }

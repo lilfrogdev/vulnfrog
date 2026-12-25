@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"bytes"
+	"cmp"
 	"container/heap"
 	"context"
 	"crypto/rand"
@@ -29,12 +30,13 @@ import (
 )
 
 const (
-	defaultCompactionMinFiles = 16
-	autoCompactMinFiles       = 32
-	maxCompactionBatchBytes   = 16 << 20
-	defaultQueryLimit         = 200
-	maxQueryLimit             = 2000
-	partitionDateFmt          = "2006-01-02"
+	defaultCompactionMinFiles   = 16
+	defaultAutoCompactMinFiles  = 32
+	defaultCompactionBatchBytes = int64(16 << 20)
+	maxCompactionBatchBytes     = defaultCompactionBatchBytes
+	defaultQueryLimit           = 200
+	maxQueryLimit               = 2000
+	partitionDateFmt            = "2006-01-02"
 )
 
 var parquetMaxScanRows = 50_000
@@ -80,6 +82,9 @@ type ParquetStore struct {
 	wsLocksMu           sync.Mutex
 	wsLocks             map[string]*sync.RWMutex
 	disableAutoCompact  bool
+	compactMinFiles     int
+	autoCompactMinFiles int
+	compactBatchBytes   int64
 	compactSem          chan struct{}
 	closeMu             sync.Mutex
 	closeCtx            context.Context
@@ -102,9 +107,34 @@ type partition struct {
 	dir  string
 }
 
+type ParquetOptions struct {
+	CompactMinFiles     int
+	AutoCompactMinFiles int
+	CompactBatchBytes   int64
+}
+
 func NewParquetStore(baseDir string) (*ParquetStore, error) {
+	return NewParquetStoreWithOptions(baseDir, ParquetOptions{})
+}
+
+func NewParquetStoreWithOptions(baseDir string, opts ParquetOptions) (*ParquetStore, error) {
 	if strings.TrimSpace(baseDir) == "" {
 		return nil, errors.New("logstore: parquet base directory is required")
+	}
+	compactMinFiles := cmp.Or(opts.CompactMinFiles, defaultCompactionMinFiles)
+	if compactMinFiles < 4 || compactMinFiles > 4096 {
+		return nil, fmt.Errorf("logstore: parquet compact_min_files must be in 4..4096, got %d", compactMinFiles)
+	}
+	autoCompact := cmp.Or(opts.AutoCompactMinFiles, max(defaultAutoCompactMinFiles, compactMinFiles))
+	if autoCompact < 4 || autoCompact > 4096 {
+		return nil, fmt.Errorf("logstore: parquet auto_compact_min_files must be in 4..4096, got %d", autoCompact)
+	}
+	if autoCompact < compactMinFiles {
+		return nil, fmt.Errorf("logstore: parquet auto_compact_min_files (%d) must be >= compact_min_files (%d)", autoCompact, compactMinFiles)
+	}
+	batchBytes := cmp.Or(opts.CompactBatchBytes, defaultCompactionBatchBytes)
+	if batchBytes < 1<<20 || batchBytes > 128<<20 {
+		return nil, fmt.Errorf("logstore: parquet compact_batch_bytes must be in %d..%d, got %d", int64(1<<20), int64(128<<20), batchBytes)
 	}
 	if err := os.MkdirAll(baseDir, 0o750); err != nil {
 		return nil, fmt.Errorf("logstore: create base directory: %w", err)
@@ -113,6 +143,7 @@ func NewParquetStore(baseDir string) (*ParquetStore, error) {
 	recoverAllCompactions(baseDir)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ParquetStore{baseDir: baseDir, wsLocks: make(map[string]*sync.RWMutex), closeCtx: ctx, cancel: cancel, compactSem: make(chan struct{}, 1),
+		compactMinFiles: compactMinFiles, autoCompactMinFiles: autoCompact, compactBatchBytes: batchBytes,
 		statsCache:  make(map[string]models.LogStoreStats),
 		metaCache:   make(map[parquetMetaKey]parquetMetaEntry),
 		metaPathKey: make(map[string]parquetMetaKey),
@@ -1463,8 +1494,7 @@ func (s *ParquetStore) Prune(ctx context.Context, retentionDays int) (int, error
 	if retentionDays <= 0 {
 		return 0, nil
 	}
-	now := time.Now().UTC()
-	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -retentionDays)
+	cutoff := retentionCutoffDay(time.Now().UTC(), retentionDays)
 	res, err := s.PruneBefore(ctx, cutoff)
 	return res.Deleted, err
 }
@@ -1507,7 +1537,7 @@ func (s *ParquetStore) PruneBefore(ctx context.Context, cutoff time.Time) (Prune
 		}
 		result.WorkspaceCutoffs[ws] = cutoffDate
 		if budget > 0 && !s.disableAutoCompact {
-			attempted, _, err := s.compactWorkspace(ctx, ws, defaultCompactionMinFiles)
+			attempted, _, err := s.compactWorkspace(ctx, ws, s.compactMinFiles)
 			if attempted {
 				budget--
 			}
@@ -1589,9 +1619,9 @@ func (s *ParquetStore) maybeCompact(ws, dir string) {
 		defer func() { <-s.compactSem }()
 		lock := s.wsMu(ws)
 		lock.RLock()
-		totalFiles, candidates, pendingJournal, err := listCompactionCandidates(dir)
+		totalFiles, candidates, pendingJournal, err := s.listCompactionCandidates(dir)
 		lock.RUnlock()
-		if err != nil || pendingJournal || totalFiles < autoCompactMinFiles || len(candidates) < 4 {
+		if err != nil || pendingJournal || totalFiles < s.autoCompactMinFiles || len(candidates) < 4 {
 			return
 		}
 		_, _ = s.mergeCandidatesWithMin(s.closeCtx, ws, dir, candidates, 4)
@@ -1641,7 +1671,7 @@ func (s *ParquetStore) compactWorkspace(ctx context.Context, ws string, minFiles
 		return false, 0, nil
 	}
 	if minFiles <= 0 {
-		minFiles = defaultCompactionMinFiles
+		minFiles = s.compactMinFiles
 	}
 	lock := s.wsMu(ws)
 	lock.RLock()
@@ -1689,7 +1719,7 @@ func (s *ParquetStore) CompactPartition(ctx context.Context, ws, date string) (i
 	dir := filepath.Join(s.baseDir, ws, "dt="+date)
 	lock := s.wsMu(ws)
 	lock.RLock()
-	_, candidates, pendingJournal, err := listCompactionCandidates(dir)
+	_, candidates, pendingJournal, err := s.listCompactionCandidates(dir)
 	lock.RUnlock()
 	if err != nil || pendingJournal {
 		return 0, err
@@ -1703,6 +1733,14 @@ type compactionCandidate struct {
 }
 
 func listCompactionCandidates(dir string) (totalParquet int, candidates []compactionCandidate, pendingJournal bool, err error) {
+	return listCompactionCandidatesWithLimit(dir, maxCompactionBatchBytes/2)
+}
+
+func (s *ParquetStore) listCompactionCandidates(dir string) (totalParquet int, candidates []compactionCandidate, pendingJournal bool, err error) {
+	return listCompactionCandidatesWithLimit(dir, s.compactBatchBytes/2)
+}
+
+func listCompactionCandidatesWithLimit(dir string, maxCandidate int64) (totalParquet int, candidates []compactionCandidate, pendingJournal bool, err error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil, false, nil
@@ -1727,7 +1765,7 @@ func listCompactionCandidates(dir string) (totalParquet int, candidates []compac
 		present[name] = struct{}{}
 		totalParquet++
 		info, infoErr := entry.Info()
-		if infoErr != nil || !info.Mode().IsRegular() || info.Size() >= maxCompactionBatchBytes/2 {
+		if infoErr != nil || !info.Mode().IsRegular() || info.Size() >= maxCandidate {
 			continue
 		}
 		candidates = append(candidates, compactionCandidate{path: filepath.Join(dir, name), size: info.Size()})
@@ -1761,7 +1799,8 @@ func (s *ParquetStore) mergeCandidatesWithMin(ctx context.Context, ws, dir strin
 }
 
 func (s *ParquetStore) selectCompactionFiles(ctx context.Context, candidates []compactionCandidate, minGroup int) ([]partitionFileMeta, error) {
-	limits := [...]int64{256 << 10, 2 << 20, maxCompactionBatchBytes / 2}
+	maxCandidate := s.compactBatchBytes / 2
+	limits := [...]int64{min(int64(256<<10), maxCandidate), min(int64(2<<20), maxCandidate), maxCandidate}
 	var tiers [3][]compactionCandidate
 	for _, c := range candidates {
 		if c.size >= limits[2] {
@@ -1784,7 +1823,7 @@ func (s *ParquetStore) selectCompactionFiles(ctx context.Context, candidates []c
 			return tier[i].size < tier[j].size
 		})
 		var packed []partitionFileMeta
-		bytesLeft := int64(maxCompactionBatchBytes)
+		bytesLeft := s.compactBatchBytes
 		byteLimited := false
 		for _, c := range tier {
 			if len(packed) >= 32 {

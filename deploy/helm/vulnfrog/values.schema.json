@@ -23,6 +23,21 @@
       "type": "string",
       "minLength": 1,
       "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+    },
+    "duration5sTo120s": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^([5-9]|[1-9][0-9]|1[01][0-9]|120)s$|^1m([0-5]?[0-9]s)?$|^2m(0s)?$"
+    },
+    "duration5sTo300s": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^([5-9]|[1-9][0-9]|[12][0-9]{2}|300)s$|^[1-4]m([0-5]?[0-9]s)?$|^5m(0s)?$"
+    },
+    "duration1sTo60s": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^([1-9]|[1-5][0-9]|60)s$|^1m(0s)?$"
     }
   },
   "properties": {
@@ -129,6 +144,137 @@
         "logRetentionDays": {
           "type": "integer",
           "minimum": 0
+        },
+        "logStore": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "driver": {
+              "type": "string",
+              "enum": ["parquet", "s3_parquet", "clickhouse"],
+              "default": "parquet"
+            },
+            "dir": {
+              "type": "string",
+              "anyOf": [
+                { "const": "" },
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^/data(/[A-Za-z0-9._-]+)*$",
+                  "not": { "pattern": "\\.\\." }
+                }
+              ]
+            },
+            "parquet": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "compactMinFiles": {
+                  "type": "integer",
+                  "minimum": 4,
+                  "maximum": 4096
+                },
+                "autoCompactMinFiles": {
+                  "type": "integer",
+                  "minimum": 4,
+                  "maximum": 4096
+                },
+                "compactBatchMiB": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 128
+                }
+              }
+            },
+            "s3": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "endpoint": {
+                  "type": "string",
+                  "anyOf": [
+                    { "const": "" },
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[^\\s?#]*)?$",
+                      "not": { "pattern": "[@?#]" }
+                    }
+                  ]
+                },
+                "region": { "type": "string" },
+                "bucket": { "type": "string" },
+                "prefix": { "type": "string" },
+                "existingSecret": { "type": "string" },
+                "secretKeys": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "accessKey": { "type": "string", "minLength": 1 },
+                    "secretKey": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "timeout": { "$ref": "#/definitions/duration5sTo120s" },
+                "reconcileInterval": { "$ref": "#/definitions/duration5sTo300s" },
+                "uploadConcurrency": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                "uploadsPerPass": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 256
+                },
+                "passBudget": { "$ref": "#/definitions/duration1sTo60s" }
+              }
+            },
+            "clickhouse": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string",
+                  "anyOf": [
+                    { "const": "" },
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[^\\s?#]*)?$",
+                      "not": { "pattern": "[@?#]" }
+                    }
+                  ]
+                },
+                "database": {
+                  "type": "string",
+                  "anyOf": [
+                    { "const": "" },
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$"
+                    }
+                  ]
+                },
+                "existingSecret": { "type": "string" },
+                "secretKeys": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "user": { "type": "string", "minLength": 1 },
+                    "password": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "timeout": { "$ref": "#/definitions/duration5sTo120s" },
+                "maxInsertRows": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000
+                }
+              }
+            }
+          }
         },
         "resources": { "type": "object" },
         "nodeSelector": {
@@ -501,6 +647,88 @@
                         }
                       }
                     ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["server"],
+        "properties": {
+          "server": {
+            "required": ["enabled", "logStore"],
+            "properties": {
+              "enabled": { "const": true },
+              "logStore": {
+                "required": ["driver"],
+                "properties": {
+                  "driver": { "const": "s3_parquet" }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": {
+            "properties": {
+              "logStore": {
+                "required": ["s3"],
+                "properties": {
+                  "s3": {
+                    "required": ["bucket", "existingSecret"],
+                    "properties": {
+                      "bucket": { "type": "string", "minLength": 1, "pattern": "\\S" },
+                      "existingSecret": { "type": "string", "minLength": 1, "pattern": "\\S" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["server"],
+        "properties": {
+          "server": {
+            "required": ["enabled", "logStore"],
+            "properties": {
+              "enabled": { "const": true },
+              "logStore": {
+                "required": ["driver"],
+                "properties": {
+                  "driver": { "const": "clickhouse" }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": {
+            "properties": {
+              "logStore": {
+                "required": ["clickhouse"],
+                "properties": {
+                  "clickhouse": {
+                    "required": ["url"],
+                    "properties": {
+                      "url": {
+                        "type": "string",
+                        "minLength": 1,
+                        "pattern": "^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[^\\s?#]*)?$",
+                        "not": { "pattern": "[@?#]" }
+                      }
+                    }
                   }
                 }
               }
