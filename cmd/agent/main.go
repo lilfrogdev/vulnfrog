@@ -456,25 +456,10 @@ func cmdEnroll(args []string) int {
 }
 
 type scanFlagValues struct {
-	configPath    *string
-	jsonOut       *bool
-	submit        *bool
-	server        *string
-	token         *string
-	enroll        *string
-	enrollStdin   *bool
-	dockerSocket  *string
-	podmanSocket  *string
-	nodePosture   *bool
-	nodeName      *string
-	hostRoot      *string
-	stateFile     *string
-	tlsMinVersion *string
-	enableEBPF    *bool
-	retainArgs    *bool
-	fimPaths      stringList
-	canaryPaths   stringList
-	tags          tagFlags
+	configPath, server, token, enroll, dockerSocket, podmanSocket, nodeName, hostRoot, stateFile, tlsMinVersion *string
+	jsonOut, submit, enrollStdin, nodePosture, useDefaultTLSPaths, enableEBPF, retainArgs                       *bool
+	tlsPaths, tlsEndpoints, fimPaths, canaryPaths                                                               stringList
+	tags                                                                                                        tagFlags
 }
 
 func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
@@ -497,11 +482,41 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	sv.tlsMinVersion = fs.String("tls-min-version", "", "minimum TLS version for server connections (1.2 or 1.3)")
 	sv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
 	sv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
+	sv.useDefaultTLSPaths = fs.Bool("use-default-tls-paths", true, "scan default TLS certificate globs when --tls-paths is unset")
+	fs.Var(&sv.tlsPaths, "tls-paths", "TLS certificate path glob (repeatable or comma-separated)")
+	fs.Var(&sv.tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
 	fs.Var(&sv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
 	fs.Var(&sv.fimPaths, "fim-path", "additional FIM path (alias for --fim-paths)")
 	fs.Var(&sv.canaryPaths, "canary-path", "canary file path (repeatable or comma-separated)")
 	fs.Var(&sv.tags, "tag", "host tag k=v or k (repeatable)")
 	return fs, sv
+}
+
+func validateFlags(tlsPaths, tlsEndpoints, fimPaths, canaryPaths *stringList, dockerSocket, podmanSocket, logCursor *string, logMaxBytes *int64, logMaxEvents *int) error {
+	spec := config.AgentProvisionSpec{
+		FIMPaths: (*[]string)(fimPaths), CanaryPaths: (*[]string)(canaryPaths),
+		TLSPaths: (*[]string)(tlsPaths), TLSEndpoints: (*[]string)(tlsEndpoints),
+		DockerSocket: stringPtrIf(*dockerSocket != "", dockerSocket), PodmanSocket: stringPtrIf(*podmanSocket != "", podmanSocket),
+		LogCursorFile: stringPtrIf(logCursor != nil && *logCursor != "", logCursor),
+		LogMaxBytes:   logMaxBytes, LogMaxEvents: logMaxEvents,
+	}
+	validated, err := spec.Validate(config.AgentProvisionValidationOptions{})
+	if err == nil {
+		*tlsPaths = *validated.TLSPaths
+	}
+	return err
+}
+
+func applyTLSFlags(cfg *config.AgentConfig, set map[string]bool, tlsPaths, tlsEndpoints stringList, useDefaultTLSPaths *bool) {
+	if set["tls-paths"] {
+		cfg.SetExplicitTLSPaths([]string(tlsPaths))
+	}
+	if set["use-default-tls-paths"] {
+		cfg.SetUseDefaultTLSPaths(*useDefaultTLSPaths)
+	}
+	if set["tls-endpoints"] {
+		cfg.TLSEndpoints = []string(tlsEndpoints)
+	}
 }
 
 func cmdScan(args []string) int {
@@ -522,6 +537,10 @@ func cmdScan(args []string) int {
 		}
 		tlsMinOverride = normalized
 	}
+	if err := validateFlags(&sv.tlsPaths, &sv.tlsEndpoints, &sv.fimPaths, &sv.canaryPaths, sv.dockerSocket, sv.podmanSocket, nil, nil, nil); err != nil {
+		fmt.Fprintf(os.Stderr, "scan: %v\n", err)
+		return 2
+	}
 
 	cfg, err := config.LoadAgentConfig(*sv.configPath)
 	if err != nil {
@@ -533,6 +552,7 @@ func cmdScan(args []string) int {
 	}
 	overlayFlags(set, &cfg, *sv.server, *sv.token, *sv.enroll, *sv.dockerSocket, []string(sv.fimPaths))
 	mergeCanaryPaths(&cfg, set, sv.canaryPaths)
+	applyTLSFlags(&cfg, set, sv.tlsPaths, sv.tlsEndpoints, sv.useDefaultTLSPaths)
 	if set["podman-socket"] {
 		cfg.PodmanSocket = *sv.podmanSocket
 	}
@@ -677,6 +697,10 @@ func cmdRun(args []string) int {
 		}
 		tlsMinOverride = normalized
 	}
+	if err := rv.validate(fs); err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		return 2
+	}
 
 	cfg, err := config.LoadAgentConfig(*rv.configPath)
 	if err != nil {
@@ -687,6 +711,14 @@ func cmdRun(args []string) int {
 		cfg.TLSMinVersion = tlsMinOverride
 	}
 	rv.apply(fs, &cfg)
+	if *rv.stateFile != "" && cfg.LogCursorFile != "" {
+		c, err1 := filepath.Abs(cfg.LogCursorFile)
+		s, err2 := filepath.Abs(*rv.stateFile)
+		if err1 != nil || err2 != nil || c == s || c == pendingPairingPath(s) {
+			fmt.Fprintf(os.Stderr, "run: log cursor path %q must not match agent state file\n", cfg.LogCursorFile)
+			return 2
+		}
+	}
 	if cfg.NodePosture {
 		if err := finalizeNodePostureConfig(&cfg, set["host-root"]); err != nil {
 			fmt.Fprintf(os.Stderr, "run: %v\n", err)
@@ -728,32 +760,14 @@ func cmdRun(args []string) int {
 }
 
 type runFlagValues struct {
-	configPath        *string
-	server            *string
-	token             *string
-	enroll            *string
-	enrollStdin       *bool
-	stateFile         *string
-	tlsMinVersion     *string
-	interval          *time.Duration
-	inventoryInterval *time.Duration
-	heartbeat         *time.Duration
-	dockerSocket      *string
-	podmanSocket      *string
-	nodePosture       *bool
-	nodeName          *string
-	hostRoot          *string
-	tlsPaths          stringList
-	tlsEndpoints      stringList
-	fimPaths          stringList
-	canaryPaths       stringList
-	enableLogs        *bool
-	logsInterval      *time.Duration
-	logCursor         *string
-	enableEBPF        *bool
-	runtimeInterval   *time.Duration
-	retainArgs        *bool
-	tags              tagFlags
+	configPath, server, token, enroll, stateFile, tlsMinVersion, dockerSocket, podmanSocket, nodeName, hostRoot, logCursor *string
+	enrollStdin, nodePosture, useDefaultTLSPaths, journaldFallback, enableLogs, enableEBPF, retainArgs                     *bool
+	interval, fastInterval, inventoryInterval, heartbeat, logsInterval, runtimeInterval                                    *time.Duration
+	tlsPaths, tlsEndpoints, fimPaths, canaryPaths                                                                          stringList
+	logPaths                                                                                                               logPathFlags
+	logMaxBytes                                                                                                            *int64
+	logMaxEvents                                                                                                           *int
+	tags                                                                                                                   tagFlags
 }
 
 func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
@@ -768,6 +782,7 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	rv.tlsMinVersion = fs.String("tls-min-version", "", "minimum TLS version for server connections (1.2 or 1.3)")
 	rv.interval = fs.Duration("interval", 5*time.Minute, "scan interval")
+	rv.fastInterval = fs.Duration("fast-interval", 5*time.Minute, "alias for --interval")
 	rv.inventoryInterval = fs.Duration("inventory-interval", 60*time.Minute, "full inventory scan interval")
 	rv.heartbeat = fs.Duration("heartbeat", 60*time.Second, "heartbeat interval")
 	rv.dockerSocket = fs.String("docker-socket", "", "path to the Docker socket")
@@ -778,6 +793,11 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.enableLogs = fs.Bool("enable-logs", false, "enable opt-in security log shipping")
 	rv.logsInterval = fs.Duration("logs-interval", 60*time.Second, "log shipping interval")
 	rv.logCursor = fs.String("log-cursor", "", "path to persist the log offset cursor")
+	rv.journaldFallback = fs.Bool("journald-fallback", true, "fall back to journald when auth/audit log files are unavailable")
+	rv.logMaxBytes = fs.Int64("log-max-bytes", config.DefaultLogMaxBytes, "max bytes read per log collection cycle (4096..1048576)")
+	rv.logMaxEvents = fs.Int("log-max-events", config.DefaultLogMaxEvents, "max security log events per collection cycle (1..500)")
+	rv.useDefaultTLSPaths = fs.Bool("use-default-tls-paths", true, "scan default TLS certificate globs when --tls-paths is unset")
+	fs.Var(&rv.logPaths, "log-path", "security log path as auth|audit|firewall=/absolute/path (repeatable)")
 	rv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
 	rv.runtimeInterval = fs.Duration("runtime-interval", 30*time.Second, "runtime event shipping interval")
 	rv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
@@ -792,73 +812,46 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 
 func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	set := setFlags(fs)
-	if set["server"] {
-		cfg.ServerURL = *rv.server
-	}
-	if set["token"] {
-		cfg.AgentToken = *rv.token
-	}
-	if set["enroll"] {
-		cfg.EnrollmentToken = *rv.enroll
-	}
+	assignFlag(set, "server", &cfg.ServerURL, rv.server)
+	assignFlag(set, "token", &cfg.AgentToken, rv.token)
+	assignFlag(set, "enroll", &cfg.EnrollmentToken, rv.enroll)
 	if set["tls-min-version"] {
 		if normalized, _, err := netutil.ParseExplicitTLSMinVersion(*rv.tlsMinVersion); err == nil {
 			cfg.TLSMinVersion = normalized
 		}
 	}
-	if set["interval"] {
+	if set["fast-interval"] && !set["interval"] {
+		cfg.Interval = *rv.fastInterval
+	} else if set["interval"] {
 		cfg.Interval = *rv.interval
 	}
-	if set["inventory-interval"] {
-		cfg.InventoryInterval = *rv.inventoryInterval
-	}
-	if set["heartbeat"] {
-		cfg.Heartbeat = *rv.heartbeat
-	}
-	if set["docker-socket"] {
-		cfg.DockerSocket = *rv.dockerSocket
-	}
-	if set["podman-socket"] {
-		cfg.PodmanSocket = *rv.podmanSocket
-	}
-	if set["node-posture"] {
-		cfg.NodePosture = *rv.nodePosture
-	}
-	if set["node-name"] {
-		cfg.NodeName = *rv.nodeName
-	}
-	if set["host-root"] {
-		cfg.HostRoot = *rv.hostRoot
-	}
-	if set["tls-paths"] {
-		cfg.TLSPaths = []string(rv.tlsPaths)
-	}
-	if set["tls-endpoints"] {
-		cfg.TLSEndpoints = []string(rv.tlsEndpoints)
-	}
+	assignFlag(set, "inventory-interval", &cfg.InventoryInterval, rv.inventoryInterval)
+	assignFlag(set, "heartbeat", &cfg.Heartbeat, rv.heartbeat)
+	assignFlag(set, "docker-socket", &cfg.DockerSocket, rv.dockerSocket)
+	assignFlag(set, "podman-socket", &cfg.PodmanSocket, rv.podmanSocket)
+	assignFlag(set, "node-posture", &cfg.NodePosture, rv.nodePosture)
+	assignFlag(set, "node-name", &cfg.NodeName, rv.nodeName)
+	assignFlag(set, "host-root", &cfg.HostRoot, rv.hostRoot)
+	applyTLSFlags(cfg, set, rv.tlsPaths, rv.tlsEndpoints, rv.useDefaultTLSPaths)
 	if set["fim-paths"] || set["fim-path"] {
 		cfg.FIMPaths = []string(rv.fimPaths)
 	}
 	mergeCanaryPaths(cfg, set, rv.canaryPaths)
 	mergeTagFlags(cfg, &rv.tags)
-	if set["enable-logs"] {
-		cfg.LogsEnabled = *rv.enableLogs
+	assignFlag(set, "enable-logs", &cfg.LogsEnabled, rv.enableLogs)
+	assignFlag(set, "logs-interval", &cfg.LogsInterval, rv.logsInterval)
+	assignFlag(set, "log-cursor", &cfg.LogCursorFile, rv.logCursor)
+	for kind, dst := range map[string]*[]string{"auth": &cfg.AuthLogPaths, "audit": &cfg.AuditLogPaths, "firewall": &cfg.FirewallLogPaths} {
+		if paths := rv.logPaths[kind]; len(paths) > 0 {
+			*dst = slices.Clone(paths)
+		}
 	}
-	if set["logs-interval"] {
-		cfg.LogsInterval = *rv.logsInterval
-	}
-	if set["log-cursor"] {
-		cfg.LogCursorFile = *rv.logCursor
-	}
-	if set["enable-ebpf"] {
-		cfg.EBPFEnabled = *rv.enableEBPF
-	}
-	if set["runtime-interval"] {
-		cfg.RuntimeInterval = *rv.runtimeInterval
-	}
-	if set["retain-process-args"] {
-		cfg.RetainProcessArgs = *rv.retainArgs
-	}
+	assignFlag(set, "journald-fallback", &cfg.JournaldFallback, rv.journaldFallback)
+	assignFlag(set, "log-max-bytes", &cfg.LogMaxBytes, rv.logMaxBytes)
+	assignFlag(set, "log-max-events", &cfg.LogMaxEvents, rv.logMaxEvents)
+	assignFlag(set, "enable-ebpf", &cfg.EBPFEnabled, rv.enableEBPF)
+	assignFlag(set, "runtime-interval", &cfg.RuntimeInterval, rv.runtimeInterval)
+	assignFlag(set, "retain-process-args", &cfg.RetainProcessArgs, rv.retainArgs)
 	if cfg.Interval <= 0 {
 		cfg.Interval = 5 * time.Minute
 	}
@@ -882,12 +875,22 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	}
 }
 
+func (rv *runFlagValues) validate(fs *flag.FlagSet) error {
+	set := setFlags(fs)
+	if (set["interval"] && *rv.interval <= 0) || (set["fast-interval"] && *rv.fastInterval <= 0) ||
+		(set["inventory-interval"] && *rv.inventoryInterval <= 0) || (set["heartbeat"] && *rv.heartbeat <= 0) ||
+		(set["logs-interval"] && *rv.logsInterval <= 0) || (set["runtime-interval"] && *rv.runtimeInterval <= 0) {
+		return errors.New("--interval, --fast-interval, --inventory-interval, --heartbeat, --logs-interval, and --runtime-interval must be greater than zero")
+	}
+	if set["interval"] && set["fast-interval"] && *rv.interval != *rv.fastInterval {
+		return fmt.Errorf("--interval %s conflicts with --fast-interval %s", *rv.interval, *rv.fastInterval)
+	}
+	return validateFlags(&rv.tlsPaths, &rv.tlsEndpoints, &rv.fimPaths, &rv.canaryPaths, rv.dockerSocket, rv.podmanSocket, rv.logCursor, rv.logMaxBytes, rv.logMaxEvents)
+}
+
 func applyNodePosture(cfg *config.AgentConfig) {
-	cfg.LogsEnabled = false
-	cfg.RetainProcessArgs = false
-	cfg.FIMPaths = nil
-	cfg.TLSEndpoints = nil
-	cfg.TLSPaths = nil
+	cfg.LogsEnabled, cfg.RetainProcessArgs, cfg.JournaldFallback, cfg.UseDefaultTLSPaths = false, false, false, false
+	cfg.FIMPaths, cfg.TLSEndpoints, cfg.TLSPaths, cfg.CanaryPaths, cfg.AuthLogPaths, cfg.AuditLogPaths, cfg.FirewallLogPaths = nil, nil, nil, nil, nil, nil, nil
 }
 
 func finalizeNodePostureConfig(cfg *config.AgentConfig, explicitHostRoot bool) error {
@@ -963,6 +966,7 @@ func ebpfSensorOptions(enabled bool, cfg config.AgentConfig) ebpf.SensorOptions 
 var (
 	hostUptimeFn            = readHostUptimeSeconds
 	collectFactsFn          = collectFacts
+	collectAllFn            = collectors.CollectAll
 	packageDBFingerprintFn  = collectors.PackageDBFingerprint
 	maxTelemetryBatchBytes  = 512 << 10
 	maxTelemetryBatchEvents = 500
@@ -1245,7 +1249,11 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	if cfg.LogsEnabled {
 		wg.Go(func() {
 			var cooldown retryCooldown
-			opts := collectors.LogCollectorOptions{CursorPath: cfg.LogCursorFile, JournaldFallback: true}
+			opts := collectors.LogCollectorOptions{
+				CursorPath: cfg.LogCursorFile, MaxBytes: cfg.LogMaxBytes, MaxEvents: cfg.LogMaxEvents,
+				AuthLogPaths: cfg.AuthLogPaths, AuditLogPaths: cfg.AuditLogPaths,
+				FirewallPaths: cfg.FirewallLogPaths, JournaldFallback: cfg.JournaldFallback,
+			}
 			runTicksWithPhase(ctx, cfg.LogsInterval, deterministicPhaseOffset(scheduleID, "logs", cfg.LogsInterval), func() {
 				if cooldown.active(agentNowFn()) {
 					return
@@ -1748,23 +1756,24 @@ func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string, sens
 	}
 	epoch := evidenceEpochFromContext(ctx)
 	opts := collectors.Options{
-		DockerSocket:      cfg.DockerSocket,
-		TLSPaths:          cfg.TLSPaths,
-		TLSEndpoints:      cfg.TLSEndpoints,
-		FIMPaths:          cfg.FIMPaths,
-		RetainProcessArgs: cfg.RetainProcessArgs,
-		Mode:              mode,
-		PodmanSocket:      cfg.PodmanSocket,
-		NodePosture:       cfg.NodePosture,
-		NodeName:          cfg.NodeName,
-		HostRoot:          cfg.HostRoot,
-		EvidenceEpoch:     epoch,
+		DockerSocket:       cfg.DockerSocket,
+		TLSPaths:           cfg.TLSPaths,
+		UseDefaultTLSPaths: &cfg.UseDefaultTLSPaths,
+		TLSEndpoints:       cfg.TLSEndpoints,
+		FIMPaths:           cfg.FIMPaths,
+		RetainProcessArgs:  cfg.RetainProcessArgs,
+		Mode:               mode,
+		PodmanSocket:       cfg.PodmanSocket,
+		NodePosture:        cfg.NodePosture,
+		NodeName:           cfg.NodeName,
+		HostRoot:           cfg.HostRoot,
+		EvidenceEpoch:      epoch,
 	}
 	if sensor != nil {
 		status := sensor.Status()
 		opts.RuntimeSensor = &status
 	}
-	facts := collectors.CollectAll(ctx, opts)
+	facts := collectAllFn(ctx, opts)
 	if epoch != "" {
 		facts.EvidenceEpoch = epoch
 	}
@@ -2082,6 +2091,35 @@ func readEnrollStdin() (string, error) {
 		return "", errors.New("empty enrollment token on stdin")
 	}
 	return token, nil
+}
+
+type logPathFlags map[string][]string
+
+func (l logPathFlags) String() string { return "" }
+
+func (l *logPathFlags) Set(raw string) error {
+	entry, err := config.ParseAgentLogPath(raw)
+	if err != nil {
+		return err
+	}
+	if *l == nil {
+		*l = logPathFlags{}
+	}
+	(*l)[entry.Kind] = append((*l)[entry.Kind], entry.Path)
+	return nil
+}
+
+func stringPtrIf(ok bool, v *string) *string {
+	if !ok {
+		return nil
+	}
+	return v
+}
+
+func assignFlag[T any](set map[string]bool, name string, dst, src *T) {
+	if set[name] {
+		*dst = *src
+	}
 }
 
 type stringList []string

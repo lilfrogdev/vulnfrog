@@ -294,7 +294,7 @@ agent:
   server_url: "${VULNFROG_EXPAND_SERVER}"
   fim_paths:
     - "${VULNFROG_EXPAND_ROOT:-/etc}/**/*.conf"
-    - "$${VULNFROG_EXPAND_SERVER}"
+    - "/opt/$${VULNFROG_EXPAND_SERVER}"
   tags:
     env: "${VULNFROG_EXPAND_EMPTY_TAG:-prod}"
     server: "${VULNFROG_EXPAND_SERVER}"
@@ -306,7 +306,7 @@ agent:
 	if cfg.ServerURL != "https://server.example" {
 		t.Errorf("ServerURL = %q, want expanded value", cfg.ServerURL)
 	}
-	wantPaths := []string{"/opt/**/*.conf", "${VULNFROG_EXPAND_SERVER}"}
+	wantPaths := []string{"/opt/**/*.conf", "/opt/${VULNFROG_EXPAND_SERVER}"}
 	if !reflect.DeepEqual(cfg.FIMPaths, wantPaths) {
 		t.Errorf("FIMPaths = %v, want %v", cfg.FIMPaths, wantPaths)
 	}
@@ -494,12 +494,12 @@ func TestLoadAgentConfigCanaryPathsExpandsEnv(t *testing.T) {
 	cfg, err := LoadAgentConfig(writeAgentYAML(t, `
 canary_paths:
   - "${VULNFROG_CANARY_ROOT}/etc/passwd"
-  - "$${VULNFROG_CANARY_ROOT}/literal"
+  - "/srv/$${VULNFROG_CANARY_ROOT}/literal"
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"/srv/canary/etc/passwd", "${VULNFROG_CANARY_ROOT}/literal"}
+	want := []string{"/srv/canary/etc/passwd", "/srv/${VULNFROG_CANARY_ROOT}/literal"}
 	if !reflect.DeepEqual(cfg.CanaryPaths, want) {
 		t.Errorf("CanaryPaths = %v, want %v", cfg.CanaryPaths, want)
 	}
@@ -800,4 +800,401 @@ host_root: "/yaml/root"
 			t.Fatalf("env override cfg = %+v", cfg)
 		}
 	})
+}
+
+func TestAgentLogHardeningDefaults(t *testing.T) {
+	cfg := DefaultAgentConfig()
+	if !cfg.JournaldFallback {
+		t.Error("JournaldFallback = false, want true")
+	}
+	if cfg.LogMaxBytes != int64(512<<10) || DefaultLogMaxBytes != int64(512<<10) {
+		t.Errorf("LogMaxBytes = %d, want %d", cfg.LogMaxBytes, int64(512<<10))
+	}
+	if cfg.LogMaxEvents != 200 || DefaultLogMaxEvents != 200 {
+		t.Errorf("LogMaxEvents = %d, want 200", cfg.LogMaxEvents)
+	}
+	if MinLogMaxBytes != int64(4<<10) || MaxLogMaxBytes != int64(1<<20) {
+		t.Errorf("log byte bounds = [%d, %d]", MinLogMaxBytes, MaxLogMaxBytes)
+	}
+	if MinLogMaxEvents != 1 || MaxLogMaxEvents != 500 {
+		t.Errorf("log event bounds = [%d, %d]", MinLogMaxEvents, MaxLogMaxEvents)
+	}
+	if !cfg.UseDefaultTLSPaths {
+		t.Error("UseDefaultTLSPaths = false, want true")
+	}
+	if !reflect.DeepEqual(cfg.TLSPaths, DefaultAgentTLSPaths) {
+		t.Errorf("TLSPaths = %v, want defaults %v", cfg.TLSPaths, DefaultAgentTLSPaths)
+	}
+	if cfg.HasExplicitTLSPaths() {
+		t.Error("HasExplicitTLSPaths = true for default config")
+	}
+	if ManagedAgentStateDir != "/var/lib/vulnfrog-agent" || ManagedAgentTokenPath != "/var/lib/vulnfrog-agent/agent.token" {
+		t.Errorf("managed agent paths = %q, %q", ManagedAgentStateDir, ManagedAgentTokenPath)
+	}
+}
+
+func TestLoadAgentConfigLogHardeningYAML(t *testing.T) {
+	cases := map[string]string{
+		"wrapped_flat": `
+agent:
+  auth_log_paths:
+    - "/var/log/auth.log"
+    - "/var/log/auth.log"
+  audit_log_paths: ["/var/log/audit/audit.log"]
+  firewall_log_paths: ["/var/log/ufw.log"]
+  journald_fallback: false
+  log_max_bytes: 65536
+  log_max_events: 50
+`,
+		"direct_flat": `
+auth_log_paths: ["/var/log/auth.log"]
+audit_log_paths: ["/var/log/audit/audit.log"]
+firewall_log_paths: ["/var/log/ufw.log"]
+journald_fallback: false
+log_max_bytes: 65536
+log_max_events: 50
+`,
+		"wrapped_nested": `
+agent:
+  logs:
+    auth_paths: ["/var/log/auth.log"]
+    audit_paths: ["/var/log/audit/audit.log"]
+    firewall_paths: ["/var/log/ufw.log"]
+    journald_fallback: false
+    max_bytes: 65536
+    max_events: 50
+`,
+		"direct_nested": `
+logs:
+  auth_paths: ["/var/log/auth.log"]
+  audit_paths: ["/var/log/audit/audit.log"]
+  firewall_paths: ["/var/log/ufw.log"]
+  journald_fallback: false
+  max_bytes: 65536
+  max_events: 50
+`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadAgentConfig(writeAgentYAML(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(cfg.AuthLogPaths, []string{"/var/log/auth.log"}) {
+				t.Errorf("AuthLogPaths = %v", cfg.AuthLogPaths)
+			}
+			if !reflect.DeepEqual(cfg.AuditLogPaths, []string{"/var/log/audit/audit.log"}) {
+				t.Errorf("AuditLogPaths = %v", cfg.AuditLogPaths)
+			}
+			if !reflect.DeepEqual(cfg.FirewallLogPaths, []string{"/var/log/ufw.log"}) {
+				t.Errorf("FirewallLogPaths = %v", cfg.FirewallLogPaths)
+			}
+			if cfg.JournaldFallback {
+				t.Error("JournaldFallback = true, want explicit YAML false")
+			}
+			if cfg.LogMaxBytes != 65536 {
+				t.Errorf("LogMaxBytes = %d, want 65536", cfg.LogMaxBytes)
+			}
+			if cfg.LogMaxEvents != 50 {
+				t.Errorf("LogMaxEvents = %d, want 50", cfg.LogMaxEvents)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigTLSPathsDefaultsOptOut(t *testing.T) {
+	cases := map[string]struct {
+		body       string
+		wantPaths  []string
+		wantUse    bool
+		wantExists bool
+	}{
+		"omitted": {
+			body:       "server_url: https://example.test\n",
+			wantPaths:  DefaultAgentTLSPaths,
+			wantUse:    true,
+			wantExists: false,
+		},
+		"empty_inherits_defaults": {
+			body:       "tls_paths: []\n",
+			wantPaths:  DefaultAgentTLSPaths,
+			wantUse:    true,
+			wantExists: false,
+		},
+		"opt_out": {
+			body:       "use_default_tls_paths: false\n",
+			wantPaths:  nil,
+			wantUse:    false,
+			wantExists: false,
+		},
+		"opt_out_empty": {
+			body:       "use_default_tls_paths: false\ntls_paths: []\n",
+			wantPaths:  nil,
+			wantUse:    false,
+			wantExists: false,
+		},
+		"explicit_paths": {
+			body:       "tls_paths: [\"/etc/custom.pem\"]\n",
+			wantPaths:  []string{"/etc/custom.pem"},
+			wantUse:    true,
+			wantExists: true,
+		},
+		"explicit_paths_with_opt_out": {
+			body:       "use_default_tls_paths: false\ntls_paths: [\"/etc/custom.pem\"]\n",
+			wantPaths:  []string{"/etc/custom.pem"},
+			wantUse:    false,
+			wantExists: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadAgentConfig(writeAgentYAML(t, tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(cfg.TLSPaths, tc.wantPaths) {
+				t.Errorf("TLSPaths = %v, want %v", cfg.TLSPaths, tc.wantPaths)
+			}
+			if cfg.UseDefaultTLSPaths != tc.wantUse {
+				t.Errorf("UseDefaultTLSPaths = %v, want %v", cfg.UseDefaultTLSPaths, tc.wantUse)
+			}
+			if cfg.HasExplicitTLSPaths() != tc.wantExists {
+				t.Errorf("HasExplicitTLSPaths = %v, want %v", cfg.HasExplicitTLSPaths(), tc.wantExists)
+			}
+		})
+	}
+}
+
+func TestAgentConfigTLSHelperMethods(t *testing.T) {
+	cfg := DefaultAgentConfig()
+	cfg.SetUseDefaultTLSPaths(false)
+	if cfg.UseDefaultTLSPaths || cfg.TLSPaths != nil {
+		t.Fatalf("opt out cfg = %+v", cfg)
+	}
+	cfg.SetExplicitTLSPaths([]string{"/etc/a.pem", "/etc/b.pem"})
+	if !cfg.HasExplicitTLSPaths() || !reflect.DeepEqual(cfg.TLSPaths, []string{"/etc/a.pem", "/etc/b.pem"}) {
+		t.Fatalf("explicit cfg = %+v", cfg)
+	}
+	cfg.SetUseDefaultTLSPaths(true)
+	if !cfg.UseDefaultTLSPaths || !reflect.DeepEqual(cfg.TLSPaths, []string{"/etc/a.pem", "/etc/b.pem"}) {
+		t.Fatalf("explicit paths changed by default toggle: %+v", cfg)
+	}
+	cfg.SetExplicitTLSPaths(nil)
+	if cfg.HasExplicitTLSPaths() || !reflect.DeepEqual(cfg.TLSPaths, DefaultAgentTLSPaths) {
+		t.Fatalf("empty explicit paths cfg = %+v", cfg)
+	}
+	cfg.SetUseDefaultTLSPaths(false)
+	if cfg.TLSPaths != nil {
+		t.Fatalf("TLSPaths = %v, want nil", cfg.TLSPaths)
+	}
+}
+
+func TestLoadAgentConfigLogHardeningEnv(t *testing.T) {
+	t.Setenv("VULNFROG_AUTH_LOG_PATHS", "/env/auth.log, /env/secure")
+	t.Setenv("VULNFROG_AUDIT_LOG_PATHS", "/env/audit.log")
+	t.Setenv("VULNFROG_FIREWALL_LOG_PATHS", "/env/firewall.log")
+	t.Setenv("VULNFROG_JOURNALD_FALLBACK", "false")
+	t.Setenv("VULNFROG_LOG_MAX_BYTES", "131072")
+	t.Setenv("VULNFROG_LOG_MAX_EVENTS", "25")
+	t.Setenv("VULNFROG_USE_DEFAULT_TLS_PATHS", "false")
+
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, `
+auth_log_paths: ["/yaml/auth.log"]
+journald_fallback: true
+log_max_bytes: 4096
+log_max_events: 5
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.AuthLogPaths, []string{"/env/auth.log", "/env/secure"}) {
+		t.Errorf("AuthLogPaths = %v", cfg.AuthLogPaths)
+	}
+	if !reflect.DeepEqual(cfg.AuditLogPaths, []string{"/env/audit.log"}) {
+		t.Errorf("AuditLogPaths = %v", cfg.AuditLogPaths)
+	}
+	if !reflect.DeepEqual(cfg.FirewallLogPaths, []string{"/env/firewall.log"}) {
+		t.Errorf("FirewallLogPaths = %v", cfg.FirewallLogPaths)
+	}
+	if cfg.JournaldFallback {
+		t.Error("JournaldFallback = true, want env false")
+	}
+	if cfg.LogMaxBytes != 131072 {
+		t.Errorf("LogMaxBytes = %d, want 131072", cfg.LogMaxBytes)
+	}
+	if cfg.LogMaxEvents != 25 {
+		t.Errorf("LogMaxEvents = %d, want 25", cfg.LogMaxEvents)
+	}
+	if cfg.UseDefaultTLSPaths || cfg.TLSPaths != nil {
+		t.Errorf("TLS opt-out got UseDefaultTLSPaths=%v TLSPaths=%v", cfg.UseDefaultTLSPaths, cfg.TLSPaths)
+	}
+}
+
+func TestLoadAgentConfigLogEnvBooleanValues(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"true", true},
+		{"1", true},
+		{"yes", true},
+		{"TRUE", true},
+		{"false", false},
+		{"0", false},
+		{"no", false},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			t.Setenv("VULNFROG_JOURNALD_FALLBACK", tc.raw)
+			cfg, err := LoadAgentConfig("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.JournaldFallback != tc.want {
+				t.Errorf("JournaldFallback = %v, want %v", cfg.JournaldFallback, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigRejectsInvalidLogSettings(t *testing.T) {
+	yamlCases := map[string]string{
+		"auth_relative":           "auth_log_paths: [\"var/log/auth.log\"]\n",
+		"auth_glob":               "auth_log_paths: [\"/var/log/*.log\"]\n",
+		"audit_traversal":         "audit_log_paths: [\"/var/log/../etc/passwd\"]\n",
+		"firewall_root":           "firewall_log_paths: [\"/\"]\n",
+		"firewall_backslash":      "firewall_log_paths: [\"/var\\\\log\\\\ufw.log\"]\n",
+		"nested_auth_relative":    "logs:\n  auth_paths: [\"auth.log\"]\n",
+		"cursor_relative":         "log_cursor_file: \"logs.cursor\"\n",
+		"cursor_root":             "log_cursor_file: \"/\"\n",
+		"cursor_glob":             "log_cursor_file: \"/var/lib/vulnfrog/*.cursor\"\n",
+		"nested_cursor_traversal": "logs:\n  cursor_file: \"/var/lib/../../etc/cursor\"\n",
+		"max_bytes_zero":          "log_max_bytes: 0\n",
+		"max_bytes_low":           "log_max_bytes: 4095\n",
+		"max_bytes_high":          "log_max_bytes: 1048577\n",
+		"nested_max_bytes_low":    "logs:\n  max_bytes: 1024\n",
+		"max_events_zero":         "log_max_events: 0\n",
+		"max_events_negative":     "log_max_events: -1\n",
+		"max_events_high":         "log_max_events: 501\n",
+		"nested_max_events_high":  "logs:\n  max_events: 501\n",
+	}
+	for name, body := range yamlCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadAgentConfig(writeAgentYAML(t, body)); err == nil {
+				t.Fatalf("expected error for YAML:\n%s", body)
+			}
+		})
+	}
+
+	t.Run("parse bytes validates", func(t *testing.T) {
+		if _, err := ParseAgentConfigBytes([]byte("auth_log_paths: [\"relative.log\"]\n")); err == nil {
+			t.Fatal("ParseAgentConfigBytes should reject invalid log path")
+		}
+		if _, err := ParseAgentConfigBytes([]byte("log_max_bytes: 0\n")); err == nil {
+			t.Fatal("ParseAgentConfigBytes should reject out of range log_max_bytes")
+		}
+	})
+}
+
+func TestLoadAgentConfigRejectsInvalidLogEnv(t *testing.T) {
+	cases := map[string]map[string]string{
+		"auth_path_invalid":     {"VULNFROG_AUTH_LOG_PATHS": "relative/auth.log"},
+		"journald_bool_invalid": {"VULNFROG_JOURNALD_FALLBACK": "maybe"},
+		"tls_defaults_invalid":  {"VULNFROG_USE_DEFAULT_TLS_PATHS": "sometimes"},
+		"log_bytes_parse":       {"VULNFROG_LOG_MAX_BYTES": "not-a-number"},
+		"log_bytes_low":         {"VULNFROG_LOG_MAX_BYTES": "1024"},
+		"log_bytes_high":        {"VULNFROG_LOG_MAX_BYTES": "2097152"},
+		"log_events_parse":      {"VULNFROG_LOG_MAX_EVENTS": "many"},
+		"log_events_zero":       {"VULNFROG_LOG_MAX_EVENTS": "0"},
+		"log_events_high":       {"VULNFROG_LOG_MAX_EVENTS": "501"},
+	}
+	for name, env := range cases {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := LoadAgentConfig(""); err == nil {
+				t.Fatalf("expected env validation error for %v", env)
+			}
+		})
+	}
+}
+
+func TestLoadAgentConfigExpandsEnvInLogPaths(t *testing.T) {
+	t.Setenv("VULNFROG_LOG_ROOT", "/var/log")
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, `
+agent:
+  auth_log_paths:
+    - "${VULNFROG_LOG_ROOT}/auth.log"
+    - "/literal/$${VULNFROG_LOG_ROOT}/auth.log"
+  logs:
+    audit_paths: ["${VULNFROG_LOG_ROOT:-/fallback}/audit.log"]
+    firewall_paths: ["${VULNFROG_LOG_ROOT}/ufw.log"]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.AuthLogPaths, []string{"/var/log/auth.log", "/literal/${VULNFROG_LOG_ROOT}/auth.log"}) {
+		t.Errorf("AuthLogPaths = %v", cfg.AuthLogPaths)
+	}
+	if !reflect.DeepEqual(cfg.AuditLogPaths, []string{"/var/log/audit.log"}) {
+		t.Errorf("AuditLogPaths = %v", cfg.AuditLogPaths)
+	}
+	if !reflect.DeepEqual(cfg.FirewallLogPaths, []string{"/var/log/ufw.log"}) {
+		t.Errorf("FirewallLogPaths = %v", cfg.FirewallLogPaths)
+	}
+}
+
+func TestParseAgentConfigBytesDoesNotApplyEnvOverrides(t *testing.T) {
+	t.Setenv("VULNFROG_ENABLE_LOGS", "true")
+	t.Setenv("VULNFROG_JOURNALD_FALLBACK", "false")
+	t.Setenv("VULNFROG_LOG_MAX_BYTES", "8192")
+	t.Setenv("VULNFROG_LOG_MAX_EVENTS", "10")
+	cfg, err := ParseAgentConfigBytes([]byte("logs_enabled: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LogsEnabled {
+		t.Error("LogsEnabled = true, want YAML false without env override")
+	}
+	if !cfg.JournaldFallback {
+		t.Error("JournaldFallback = false, want default true without env override")
+	}
+	if cfg.LogMaxBytes != DefaultLogMaxBytes || cfg.LogMaxEvents != DefaultLogMaxEvents {
+		t.Errorf("Log limits = (%d, %d), want defaults", cfg.LogMaxBytes, cfg.LogMaxEvents)
+	}
+}
+
+func TestLoadAgentConfigRejectsInvalidSharedPaths(t *testing.T) {
+	yamlCases := map[string]string{
+		"fim_relative":         "fim_paths: [\"etc/**/*.conf\"]\n",
+		"tls_relative":         "tls_paths: [\"etc/cert.pem\"]\n",
+		"canary_relative":      "canary_paths: [\"etc/passwd\"]\n",
+		"docker_relative":      "docker_socket: \"var/run/docker.sock\"\n",
+		"podman_relative":      "podman_socket: \"run/podman/podman.sock\"\n",
+		"tls_endpoint_invalid": "tls_endpoints: [\"hub.example.com:0\"]\n",
+		"nested_auth_relative": "agent:\n  logs:\n    auth_paths: [\"var/log/auth.log\"]\n",
+	}
+	for name, body := range yamlCases {
+		t.Run("yaml_"+name, func(t *testing.T) {
+			if _, err := LoadAgentConfig(writeAgentYAML(t, body)); err == nil {
+				t.Fatalf("expected YAML validation error:\n%s", body)
+			}
+		})
+	}
+	envCases := map[string]struct{ name, value string }{
+		"fim_relative":         {"VULNFROG_FIM_PATHS", "etc/**/*.conf"},
+		"tls_relative":         {"VULNFROG_TLS_PATHS", "etc/cert.pem"},
+		"canary_relative":      {"VULNFROG_CANARY_PATHS", "etc/passwd"},
+		"docker_relative":      {"VULNFROG_DOCKER_SOCKET", "var/run/docker.sock"},
+		"podman_relative":      {"VULNFROG_PODMAN_SOCKET", "run/podman/podman.sock"},
+		"tls_endpoint_invalid": {"VULNFROG_TLS_ENDPOINTS", "hub.example.com:0"},
+	}
+	for name, tc := range envCases {
+		t.Run("env_"+name, func(t *testing.T) {
+			t.Setenv(tc.name, tc.value)
+			if _, err := LoadAgentConfig(""); err == nil {
+				t.Fatalf("expected env validation error for %s=%q", tc.name, tc.value)
+			}
+		})
+	}
 }

@@ -1,57 +1,98 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"gopkg.in/yaml.v3"
+	"maps"
 	"os"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/lilfrogdev/vulnfrog/internal/netutil"
-	"gopkg.in/yaml.v3"
 )
 
+const (
+	DefaultLogMaxBytes    int64 = 512 << 10
+	MinLogMaxBytes              = int64(4 << 10)
+	MaxLogMaxBytes              = int64(1 << 20)
+	DefaultLogMaxEvents         = 200
+	MinLogMaxEvents             = 1
+	MaxLogMaxEvents             = 500
+	ManagedAgentStateDir        = "/var/lib/vulnfrog-agent"
+	ManagedAgentTokenPath       = "/var/lib/vulnfrog-agent/agent.token"
+)
+
+var DefaultAgentTLSPaths = []string{"/etc/letsencrypt/live/*/fullchain.pem", "/etc/ssl/certs/vulnfrog-*.pem"}
+
 type AgentConfig struct {
-	ServerURL         string            `yaml:"server_url"`
-	AgentToken        string            `yaml:"agent_token"`
-	EnrollmentToken   string            `yaml:"enrollment_token"`
-	Interval          time.Duration     `yaml:"interval"`
-	InventoryInterval time.Duration     `yaml:"inventory_interval"`
-	Heartbeat         time.Duration     `yaml:"heartbeat"`
-	TLSPaths          []string          `yaml:"tls_paths"`
-	TLSEndpoints      []string          `yaml:"tls_endpoints"`
-	TLSMinVersion     string            `yaml:"tls_min_version"`
-	DockerSocket      string            `yaml:"docker_socket"`
-	Tags              map[string]string `yaml:"tags"`
-	InsecureSkipTLS   bool              `yaml:"insecure_skip_tls"`
-	FIMPaths          []string          `yaml:"fim_paths"`
-	CanaryPaths       []string          `yaml:"canary_paths"`
-	LogsEnabled       bool              `yaml:"logs_enabled"`
-	LogsInterval      time.Duration     `yaml:"logs_interval"`
-	LogCursorFile     string            `yaml:"log_cursor_file"`
-	EBPFEnabled       bool              `yaml:"ebpf_enabled"`
-	RuntimeInterval   time.Duration     `yaml:"runtime_interval"`
-	RetainProcessArgs bool              `yaml:"retain_process_args"`
-	PodmanSocket      string            `yaml:"podman_socket"`
-	NodePosture       bool              `yaml:"node_posture"`
-	NodeName          string            `yaml:"node_name"`
-	HostRoot          string            `yaml:"host_root"`
+	ServerURL          string            `yaml:"server_url"`
+	AgentToken         string            `yaml:"agent_token"`
+	EnrollmentToken    string            `yaml:"enrollment_token"`
+	Interval           time.Duration     `yaml:"interval"`
+	InventoryInterval  time.Duration     `yaml:"inventory_interval"`
+	Heartbeat          time.Duration     `yaml:"heartbeat"`
+	TLSPaths           []string          `yaml:"tls_paths"`
+	TLSEndpoints       []string          `yaml:"tls_endpoints"`
+	TLSMinVersion      string            `yaml:"tls_min_version"`
+	DockerSocket       string            `yaml:"docker_socket"`
+	Tags               map[string]string `yaml:"tags"`
+	InsecureSkipTLS    bool              `yaml:"insecure_skip_tls"`
+	FIMPaths           []string          `yaml:"fim_paths"`
+	CanaryPaths        []string          `yaml:"canary_paths"`
+	LogsEnabled        bool              `yaml:"logs_enabled"`
+	LogsInterval       time.Duration     `yaml:"logs_interval"`
+	LogCursorFile      string            `yaml:"log_cursor_file"`
+	AuthLogPaths       []string          `yaml:"auth_log_paths"`
+	AuditLogPaths      []string          `yaml:"audit_log_paths"`
+	FirewallLogPaths   []string          `yaml:"firewall_log_paths"`
+	JournaldFallback   bool              `yaml:"journald_fallback"`
+	LogMaxBytes        int64             `yaml:"log_max_bytes"`
+	LogMaxEvents       int               `yaml:"log_max_events"`
+	UseDefaultTLSPaths bool              `yaml:"use_default_tls_paths"`
+	EBPFEnabled        bool              `yaml:"ebpf_enabled"`
+	RuntimeInterval    time.Duration     `yaml:"runtime_interval"`
+	RetainProcessArgs  bool              `yaml:"retain_process_args"`
+	PodmanSocket       string            `yaml:"podman_socket"`
+	NodePosture        bool              `yaml:"node_posture"`
+	NodeName           string            `yaml:"node_name"`
+	HostRoot           string            `yaml:"host_root"`
+	tlsPathsExplicit   bool
 }
 
-type agentYAML struct {
-	AgentConfig  `yaml:",inline"`
-	LegacyHubURL string            `yaml:"hub_url"`
-	Logs         *agentLogsYAML    `yaml:"logs"`
-	Runtime      *agentRuntimeYAML `yaml:"runtime"`
+func (c *AgentConfig) HasExplicitTLSPaths() bool { return c.tlsPathsExplicit }
+func (c *AgentConfig) SetExplicitTLSPaths(paths []string) {
+	c.tlsPathsExplicit = len(paths) > 0
+	c.TLSPaths = slices.Clone(paths)
+	c.applyTLSPaths()
+}
+func (c *AgentConfig) SetUseDefaultTLSPaths(use bool) { c.UseDefaultTLSPaths = use; c.applyTLSPaths() }
+func (c *AgentConfig) applyTLSPaths() {
+	if c.tlsPathsExplicit {
+		return
+	}
+	if c.UseDefaultTLSPaths {
+		c.TLSPaths = slices.Clone(DefaultAgentTLSPaths)
+	} else {
+		c.TLSPaths = nil
+	}
 }
 
 type agentLogsYAML struct {
-	Enabled    *bool          `yaml:"enabled"`
-	Interval   *time.Duration `yaml:"interval"`
-	CursorFile string         `yaml:"cursor_file"`
+	Enabled          *bool          `yaml:"enabled"`
+	Interval         *time.Duration `yaml:"interval"`
+	CursorFile       *string        `yaml:"cursor_file"`
+	AuthPaths        *[]string      `yaml:"auth_paths"`
+	AuditPaths       *[]string      `yaml:"audit_paths"`
+	FirewallPaths    *[]string      `yaml:"firewall_paths"`
+	JournaldFallback *bool          `yaml:"journald_fallback"`
+	MaxBytes         *int64         `yaml:"max_bytes"`
+	MaxEvents        *int           `yaml:"max_events"`
 }
-
 type agentRuntimeYAML struct {
 	Enabled     *bool          `yaml:"enabled"`
 	Interval    *time.Duration `yaml:"interval"`
@@ -60,98 +101,103 @@ type agentRuntimeYAML struct {
 
 func DefaultAgentConfig() AgentConfig {
 	return AgentConfig{
-		ServerURL:         "http://127.0.0.1:8080",
-		Interval:          5 * time.Minute,
-		InventoryInterval: 60 * time.Minute,
-		Heartbeat:         60 * time.Second,
-		TLSPaths:          []string{"/etc/letsencrypt/live/*/fullchain.pem", "/etc/ssl/certs/vulnfrog-*.pem"},
-		TLSMinVersion:     netutil.DefaultTLSMinVersion,
-		DockerSocket:      "/var/run/docker.sock",
-		Tags:              map[string]string{},
-		LogsEnabled:       false,
-		LogsInterval:      60 * time.Second,
-		EBPFEnabled:       false,
-		RuntimeInterval:   30 * time.Second,
+		ServerURL: "http://127.0.0.1:8080", Interval: 5 * time.Minute, InventoryInterval: 60 * time.Minute, Heartbeat: 60 * time.Second,
+		TLSPaths: slices.Clone(DefaultAgentTLSPaths), TLSMinVersion: netutil.DefaultTLSMinVersion, DockerSocket: "/var/run/docker.sock",
+		Tags: map[string]string{}, LogsEnabled: false, LogsInterval: 60 * time.Second, JournaldFallback: true,
+		LogMaxBytes: DefaultLogMaxBytes, LogMaxEvents: DefaultLogMaxEvents, UseDefaultTLSPaths: true, EBPFEnabled: false, RuntimeInterval: 30 * time.Second,
 	}
 }
-
-type agentTLSMinNodeYAML struct {
-	TLSMinVersion yaml.Node `yaml:"tls_min_version"`
+func ParseAgentConfigBytes(raw []byte) (AgentConfig, error) { return loadAgentConfigYAML(raw) }
+func finalizeAgentConfig(cfg *AgentConfig) error {
+	cfg.applyTLSPaths()
+	normalized, err := netutil.NormalizeTLSMinVersion(cfg.TLSMinVersion)
+	if err != nil {
+		return fmt.Errorf("agent: tls_min_version: %w", err)
+	}
+	cfg.TLSMinVersion = normalized
+	return validateAgentConfig(cfg)
 }
-
 func LoadAgentConfig(path string) (AgentConfig, error) {
 	cfg := DefaultAgentConfig()
-	var explicitTLSMinVersion string
-	var hasExplicitTLSMinVersion bool
 	if path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return cfg, err
 		}
-		var wrapper struct {
-			Agent *agentYAML `yaml:"agent"`
-		}
-		if err := yaml.Unmarshal(raw, &wrapper); err != nil {
+		if cfg, err = loadAgentConfigYAML(raw); err != nil {
 			return cfg, err
 		}
-		var minNode *yaml.Node
-		if wrapper.Agent != nil {
-			if strings.TrimSpace(wrapper.Agent.LegacyHubURL) != "" {
-				return cfg, errors.New("agent config uses removed 'hub_url' key; rename it to 'server_url'")
-			}
-			mergeAgentYAML(&cfg, *wrapper.Agent)
-			var minWrapper struct {
-				Agent *agentTLSMinNodeYAML `yaml:"agent"`
-			}
-			if err := yaml.Unmarshal(raw, &minWrapper); err != nil {
-				return cfg, err
-			}
-			if minWrapper.Agent != nil {
-				minNode = &minWrapper.Agent.TLSMinVersion
-			}
-		} else {
-			var direct agentYAML
-			if err := yaml.Unmarshal(raw, &direct); err != nil {
-				return cfg, err
-			}
-			if strings.TrimSpace(direct.LegacyHubURL) != "" {
-				return cfg, errors.New("agent config uses removed 'hub_url' key; rename it to 'server_url'")
-			}
-			mergeAgentYAML(&cfg, direct)
-			var minDirect agentTLSMinNodeYAML
-			if err := yaml.Unmarshal(raw, &minDirect); err != nil {
-				return cfg, err
-			}
-			minNode = &minDirect.TLSMinVersion
-		}
-		if minNode != nil {
-			rawValue, present, err := decodeYAMLNodeString(*minNode)
-			if err != nil {
-				return cfg, fmt.Errorf("agent: tls_min_version: %w", err)
-			}
-			if present {
-				normalized, _, err := netutil.ParseExplicitTLSMinVersion(ExpandEnvVars(rawValue))
-				if err != nil {
-					return cfg, fmt.Errorf("agent: tls_min_version: %w", err)
-				}
-				explicitTLSMinVersion = normalized
-				hasExplicitTLSMinVersion = true
-			}
-		}
-	}
-	expandAgentConfig(&cfg)
-	if hasExplicitTLSMinVersion {
-		cfg.TLSMinVersion = explicitTLSMinVersion
 	}
 	if err := applyAgentEnv(&cfg); err != nil {
 		return cfg, err
 	}
-	normalized, err := netutil.NormalizeTLSMinVersion(cfg.TLSMinVersion)
+	return cfg, finalizeAgentConfig(&cfg)
+}
+func loadAgentConfigYAML(raw []byte) (AgentConfig, error) {
+	cfg := DefaultAgentConfig()
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return cfg, finalizeAgentConfig(&cfg)
+	}
+	_, node, err := loadAgentYAMLDoc(raw)
+	if err != nil {
+		return cfg, err
+	}
+	doc := struct {
+		AgentConfig  `yaml:",inline"`
+		Logs         *agentLogsYAML    `yaml:"logs"`
+		Runtime      *agentRuntimeYAML `yaml:"runtime"`
+		LegacyHubURL string            `yaml:"hub_url"`
+	}{AgentConfig: cfg}
+	if err := node.Decode(&doc); err != nil {
+		return cfg, err
+	}
+	var tlsDoc struct {
+		TLSMinVersion yaml.Node `yaml:"tls_min_version"`
+	}
+	if err := node.Decode(&tlsDoc); err != nil {
+		return cfg, err
+	}
+	if strings.TrimSpace(doc.LegacyHubURL) != "" {
+		return cfg, errors.New("agent config uses removed 'hub_url' key; rename it to 'server_url'")
+	}
+	cfg = doc.AgentConfig
+	if len(cfg.TLSPaths) > 0 {
+		tlsNode, err := findInheritedMapEntry(node, "tls_paths")
+		if err != nil {
+			return cfg, err
+		}
+		if tlsNode != nil {
+			cfg.SetExplicitTLSPaths(cfg.TLSPaths)
+		}
+	}
+	for _, p := range []*[]string{&cfg.FIMPaths, &cfg.TLSEndpoints, &cfg.CanaryPaths} {
+		if len(*p) == 0 {
+			*p = nil
+		}
+	}
+	def := DefaultAgentConfig()
+	for _, d := range []struct{ got, def *time.Duration }{
+		{&cfg.Interval, &def.Interval}, {&cfg.InventoryInterval, &def.InventoryInterval}, {&cfg.Heartbeat, &def.Heartbeat},
+		{&cfg.LogsInterval, &def.LogsInterval}, {&cfg.RuntimeInterval, &def.RuntimeInterval},
+	} {
+		if *d.got <= 0 {
+			*d.got = *d.def
+		}
+	}
+	mergeAgentYAML(&cfg, doc.Logs, doc.Runtime)
+	expandAgentConfig(&cfg)
+	rawValue, present, err := decodeYAMLNodeString(tlsDoc.TLSMinVersion)
 	if err != nil {
 		return cfg, fmt.Errorf("agent: tls_min_version: %w", err)
 	}
-	cfg.TLSMinVersion = normalized
-	return cfg, nil
+	if present {
+		normalized, _, err := netutil.ParseExplicitTLSMinVersion(ExpandEnvVars(rawValue))
+		if err != nil {
+			return cfg, fmt.Errorf("agent: tls_min_version: %w", err)
+		}
+		cfg.TLSMinVersion = normalized
+	}
+	return cfg, finalizeAgentConfig(&cfg)
 }
 
 // ExpandEnvVars expands ${VAR} and ${VAR:-default}; $$ stays a literal $.
@@ -182,14 +228,12 @@ func ExpandEnvVars(s string) string {
 			i++
 			continue
 		}
-		expr := s[i+2 : end]
-		name, fallback, hasFallback := strings.Cut(expr, ":-")
+		name, fallback, hasFallback := strings.Cut(s[i+2:end], ":-")
 		value, ok := os.LookupEnv(name)
 		if !ok || (hasFallback && value == "") {
+			value = ""
 			if hasFallback {
 				value = ExpandEnvVars(fallback)
-			} else {
-				value = ""
 			}
 		}
 		b.WriteString(value)
@@ -197,14 +241,12 @@ func ExpandEnvVars(s string) string {
 	}
 	return b.String()
 }
-
 func expandEnvVarEnd(s string, start int) int {
 	depth := 1
 	for i := start; i < len(s); i++ {
-		switch s[i] {
-		case '{':
+		if s[i] == '{' {
 			depth++
-		case '}':
+		} else if s[i] == '}' {
 			depth--
 			if depth == 0 {
 				return i
@@ -213,28 +255,14 @@ func expandEnvVarEnd(s string, start int) int {
 	}
 	return -1
 }
-
 func expandAgentConfig(cfg *AgentConfig) {
-	cfg.ServerURL = ExpandEnvVars(cfg.ServerURL)
-	cfg.AgentToken = ExpandEnvVars(cfg.AgentToken)
-	cfg.EnrollmentToken = ExpandEnvVars(cfg.EnrollmentToken)
-	cfg.TLSMinVersion = ExpandEnvVars(cfg.TLSMinVersion)
-	cfg.DockerSocket = ExpandEnvVars(cfg.DockerSocket)
-	cfg.PodmanSocket = ExpandEnvVars(cfg.PodmanSocket)
-	cfg.NodeName = ExpandEnvVars(cfg.NodeName)
-	cfg.HostRoot = ExpandEnvVars(cfg.HostRoot)
-	cfg.LogCursorFile = ExpandEnvVars(cfg.LogCursorFile)
-	for i := range cfg.TLSPaths {
-		cfg.TLSPaths[i] = ExpandEnvVars(cfg.TLSPaths[i])
+	for _, p := range []*string{&cfg.ServerURL, &cfg.AgentToken, &cfg.EnrollmentToken, &cfg.TLSMinVersion, &cfg.DockerSocket, &cfg.PodmanSocket, &cfg.NodeName, &cfg.HostRoot, &cfg.LogCursorFile} {
+		*p = ExpandEnvVars(*p)
 	}
-	for i := range cfg.TLSEndpoints {
-		cfg.TLSEndpoints[i] = ExpandEnvVars(cfg.TLSEndpoints[i])
-	}
-	for i := range cfg.FIMPaths {
-		cfg.FIMPaths[i] = ExpandEnvVars(cfg.FIMPaths[i])
-	}
-	for i := range cfg.CanaryPaths {
-		cfg.CanaryPaths[i] = ExpandEnvVars(cfg.CanaryPaths[i])
+	for _, list := range []*[]string{&cfg.TLSPaths, &cfg.TLSEndpoints, &cfg.FIMPaths, &cfg.CanaryPaths, &cfg.AuthLogPaths, &cfg.AuditLogPaths, &cfg.FirewallLogPaths} {
+		for i := range *list {
+			(*list)[i] = ExpandEnvVars((*list)[i])
+		}
 	}
 	if len(cfg.Tags) > 0 {
 		tags := make(map[string]string, len(cfg.Tags))
@@ -244,234 +272,183 @@ func expandAgentConfig(cfg *AgentConfig) {
 		cfg.Tags = tags
 	}
 }
-
-func mergeAgentYAML(dst *AgentConfig, src agentYAML) {
-	mergeAgentConfig(dst, src.AgentConfig)
-	if logs := src.Logs; logs != nil {
-		if logs.Enabled != nil {
-			dst.LogsEnabled = *logs.Enabled
-		}
-		if logs.Interval != nil && *logs.Interval > 0 {
-			dst.LogsInterval = *logs.Interval
-		}
-		if logs.CursorFile != "" {
-			dst.LogCursorFile = logs.CursorFile
-		}
+func setAgentPtr[T any](dst *T, src *T) {
+	if src != nil {
+		*dst = *src
 	}
-	if runtime := src.Runtime; runtime != nil {
-		if runtime.Enabled != nil {
-			dst.EBPFEnabled = *runtime.Enabled
+}
+func mergeAgentYAML(dst *AgentConfig, logs *agentLogsYAML, rt *agentRuntimeYAML) {
+	if logs != nil {
+		setAgentPtr(&dst.LogsEnabled, logs.Enabled)
+		setPositiveDuration(&dst.LogsInterval, logs.Interval)
+		if logs.CursorFile != nil && *logs.CursorFile != "" {
+			dst.LogCursorFile = *logs.CursorFile
 		}
-		if runtime.Interval != nil && *runtime.Interval > 0 {
-			dst.RuntimeInterval = *runtime.Interval
+		for _, l := range []struct{ dst, src *[]string }{{&dst.AuthLogPaths, logs.AuthPaths}, {&dst.AuditLogPaths, logs.AuditPaths}, {&dst.FirewallLogPaths, logs.FirewallPaths}} {
+			if l.src != nil {
+				*l.dst = slices.Clone(*l.src)
+			}
 		}
-		if len(runtime.CanaryPaths) > 0 {
-			dst.CanaryPaths = runtime.CanaryPaths
+		setAgentPtr(&dst.JournaldFallback, logs.JournaldFallback)
+		setAgentPtr(&dst.LogMaxBytes, logs.MaxBytes)
+		setAgentPtr(&dst.LogMaxEvents, logs.MaxEvents)
+	}
+	if rt != nil {
+		setAgentPtr(&dst.EBPFEnabled, rt.Enabled)
+		setPositiveDuration(&dst.RuntimeInterval, rt.Interval)
+		if len(rt.CanaryPaths) > 0 {
+			dst.CanaryPaths = rt.CanaryPaths
 		}
 	}
 }
-
-func mergeAgentConfig(dst *AgentConfig, src AgentConfig) {
-	if src.ServerURL != "" {
-		dst.ServerURL = src.ServerURL
-	}
-	if src.AgentToken != "" {
-		dst.AgentToken = src.AgentToken
-	}
-	if src.EnrollmentToken != "" {
-		dst.EnrollmentToken = src.EnrollmentToken
-	}
-	if src.Interval > 0 {
-		dst.Interval = src.Interval
-	}
-	if src.InventoryInterval > 0 {
-		dst.InventoryInterval = src.InventoryInterval
-	}
-	if src.Heartbeat > 0 {
-		dst.Heartbeat = src.Heartbeat
-	}
-	if len(src.TLSPaths) > 0 {
-		dst.TLSPaths = src.TLSPaths
-	}
-	if len(src.TLSEndpoints) > 0 {
-		dst.TLSEndpoints = src.TLSEndpoints
-	}
-	if src.TLSMinVersion != "" {
-		dst.TLSMinVersion = src.TLSMinVersion
-	}
-	if src.DockerSocket != "" {
-		dst.DockerSocket = src.DockerSocket
-	}
-	if len(src.Tags) > 0 {
-		dst.Tags = src.Tags
-	}
-	if src.InsecureSkipTLS {
-		dst.InsecureSkipTLS = true
-	}
-	if len(src.FIMPaths) > 0 {
-		dst.FIMPaths = src.FIMPaths
-	}
-	if len(src.CanaryPaths) > 0 {
-		dst.CanaryPaths = src.CanaryPaths
-	}
-	if src.LogsEnabled {
-		dst.LogsEnabled = true
-	}
-	if src.LogsInterval > 0 {
-		dst.LogsInterval = src.LogsInterval
-	}
-	if src.LogCursorFile != "" {
-		dst.LogCursorFile = src.LogCursorFile
-	}
-	if src.EBPFEnabled {
-		dst.EBPFEnabled = true
-	}
-	if src.RuntimeInterval > 0 {
-		dst.RuntimeInterval = src.RuntimeInterval
-	}
-	if src.RetainProcessArgs {
-		dst.RetainProcessArgs = true
-	}
-	if src.PodmanSocket != "" {
-		dst.PodmanSocket = src.PodmanSocket
-	}
-	if src.NodePosture {
-		dst.NodePosture = true
-	}
-	if src.NodeName != "" {
-		dst.NodeName = src.NodeName
-	}
-	if src.HostRoot != "" {
-		dst.HostRoot = src.HostRoot
+func setPositiveDuration(dst *time.Duration, src *time.Duration) {
+	if src != nil && *src > 0 {
+		*dst = *src
 	}
 }
-
-func applyAgentEnv(cfg *AgentConfig) error {
-	if v := os.Getenv("VULNFROG_SERVER_URL"); v != "" {
-		cfg.ServerURL = v
-	}
-	if v := os.Getenv("VULNFROG_AGENT_TOKEN"); v != "" {
-		cfg.AgentToken = v
-	}
-	if v := os.Getenv("VULNFROG_ENROLLMENT_TOKEN"); v != "" {
-		cfg.EnrollmentToken = v
-	}
-	if v := os.Getenv("VULNFROG_ENROLL_TOKEN"); v != "" {
-		cfg.EnrollmentToken = v
-	}
-	if v := os.Getenv("VULNFROG_TAGS"); v != "" {
-		mergeAgentTags(cfg, parseAgentTags(v))
-	}
-	if v := os.Getenv("VULNFROG_AGENT_TAGS"); v != "" {
-		mergeAgentTags(cfg, parseAgentTags(v))
-	}
-	if v := os.Getenv("VULNFROG_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			cfg.Interval = d
-		}
-	}
-	if v := os.Getenv("VULNFROG_INVENTORY_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			cfg.InventoryInterval = d
-		}
-	}
-	if v := os.Getenv("VULNFROG_HEARTBEAT"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			cfg.Heartbeat = d
-		}
-	}
-	if v := os.Getenv("VULNFROG_TLS_PATHS"); v != "" {
-		cfg.TLSPaths = splitCSV(v)
-	}
-	if v := os.Getenv("VULNFROG_TLS_ENDPOINTS"); v != "" {
-		cfg.TLSEndpoints = splitCSV(v)
-	}
-	if v := os.Getenv("VULNFROG_DOCKER_SOCKET"); v != "" {
-		cfg.DockerSocket = v
-	}
-	if v := os.Getenv("VULNFROG_INSECURE_SKIP_TLS"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.InsecureSkipTLS = b
-		}
-	}
-	if v := os.Getenv("VULNFROG_FIM_PATHS"); v != "" {
-		cfg.FIMPaths = splitCSV(v)
-	}
-	if v := os.Getenv("VULNFROG_CANARY_PATHS"); v != "" {
-		cfg.CanaryPaths = splitCSV(v)
-	}
-	if v := os.Getenv("VULNFROG_ENABLE_LOGS"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.LogsEnabled = b
-		}
-	}
-	if v := os.Getenv("VULNFROG_LOGS_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			cfg.LogsInterval = d
-		}
-	}
-	if v := os.Getenv("VULNFROG_LOG_CURSOR_FILE"); v != "" {
-		cfg.LogCursorFile = v
-	}
-	if v := os.Getenv("VULNFROG_ENABLE_EBPF"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.EBPFEnabled = b
-		}
-	}
-	if v := os.Getenv("VULNFROG_RUNTIME_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			cfg.RuntimeInterval = d
-		}
-	}
-	if v := os.Getenv("VULNFROG_RETAIN_PROCESS_ARGS"); v != "" {
-		switch strings.ToLower(strings.TrimSpace(v)) {
-		case "1", "true", "yes":
-			cfg.RetainProcessArgs = true
-		case "0", "false", "no":
-			cfg.RetainProcessArgs = false
-		}
-	}
-	if v := os.Getenv("VULNFROG_PODMAN_SOCKET"); v != "" {
-		cfg.PodmanSocket = v
-	}
-	if v := os.Getenv("VULNFROG_NODE_POSTURE"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.NodePosture = b
-		}
-	}
-	if v := os.Getenv("VULNFROG_NODE_NAME"); v != "" {
-		cfg.NodeName = v
-	}
-	if v := os.Getenv("VULNFROG_HOST_ROOT"); v != "" {
-		cfg.HostRoot = v
-	}
-	if v, ok := os.LookupEnv("VULNFROG_AGENT_TLS_MIN_VERSION"); ok {
-		normalized, _, err := netutil.ParseExplicitTLSMinVersion(v)
+func validateAgentConfig(cfg *AgentConfig) error {
+	for _, f := range []struct {
+		label string
+		dst   *[]string
+		globs bool
+	}{
+		{"auth_log_paths", &cfg.AuthLogPaths, false}, {"audit_log_paths", &cfg.AuditLogPaths, false}, {"firewall_log_paths", &cfg.FirewallLogPaths, false},
+		{"fim_paths", &cfg.FIMPaths, true}, {"tls_paths", &cfg.TLSPaths, true},
+	} {
+		cleaned, err := posixList(f.label, *f.dst, f.globs)
 		if err != nil {
-			return fmt.Errorf("VULNFROG_AGENT_TLS_MIN_VERSION: %w", err)
+			return err
 		}
-		cfg.TLSMinVersion = normalized
+		*f.dst = cleaned
+	}
+	if len(cfg.CanaryPaths) > 0 {
+		cleaned, err := ebpf.ValidateCanaryPaths(cfg.CanaryPaths)
+		if err != nil {
+			return err
+		}
+		cfg.CanaryPaths = cleaned
+	}
+	if len(cfg.TLSEndpoints) > 0 {
+		cleaned, err := dedupStrings(cfg.TLSEndpoints, ValidateTLSEndpoint)
+		if err != nil {
+			return err
+		}
+		cfg.TLSEndpoints = cleaned
+	}
+	for _, f := range []struct {
+		label string
+		dst   *string
+	}{
+		{"log_cursor_file", &cfg.LogCursorFile}, {"docker_socket", &cfg.DockerSocket}, {"podman_socket", &cfg.PodmanSocket},
+	} {
+		if *f.dst != "" {
+			cleaned, err := ValidateAbsolutePOSIXPath(f.label, *f.dst, false)
+			if err != nil {
+				return err
+			}
+			*f.dst = cleaned
+		}
+	}
+	if cfg.LogMaxBytes < MinLogMaxBytes || cfg.LogMaxBytes > MaxLogMaxBytes {
+		return fmt.Errorf("agent: log_max_bytes %d out of range [%d, %d]", cfg.LogMaxBytes, MinLogMaxBytes, MaxLogMaxBytes)
+	}
+	if cfg.LogMaxEvents < MinLogMaxEvents || cfg.LogMaxEvents > MaxLogMaxEvents {
+		return fmt.Errorf("agent: log_max_events %d out of range [%d, %d]", cfg.LogMaxEvents, MinLogMaxEvents, MaxLogMaxEvents)
 	}
 	return nil
 }
 
+var agentEnvVars = []struct{ env, field, kind string }{
+	{"VULNFROG_SERVER_URL", "ServerURL", "str"}, {"VULNFROG_AGENT_TOKEN", "AgentToken", "str"}, {"VULNFROG_ENROLLMENT_TOKEN", "EnrollmentToken", "str"}, {"VULNFROG_ENROLL_TOKEN", "EnrollmentToken", "str"},
+	{"VULNFROG_DOCKER_SOCKET", "DockerSocket", "str"}, {"VULNFROG_LOG_CURSOR_FILE", "LogCursorFile", "str"}, {"VULNFROG_PODMAN_SOCKET", "PodmanSocket", "str"}, {"VULNFROG_NODE_NAME", "NodeName", "str"}, {"VULNFROG_HOST_ROOT", "HostRoot", "str"},
+	{"VULNFROG_INTERVAL", "Interval", "dur"}, {"VULNFROG_INVENTORY_INTERVAL", "InventoryInterval", "dur"}, {"VULNFROG_HEARTBEAT", "Heartbeat", "dur"}, {"VULNFROG_LOGS_INTERVAL", "LogsInterval", "dur"}, {"VULNFROG_RUNTIME_INTERVAL", "RuntimeInterval", "dur"},
+	{"VULNFROG_TLS_ENDPOINTS", "TLSEndpoints", "list"}, {"VULNFROG_FIM_PATHS", "FIMPaths", "list"}, {"VULNFROG_CANARY_PATHS", "CanaryPaths", "list"}, {"VULNFROG_AUTH_LOG_PATHS", "AuthLogPaths", "list"}, {"VULNFROG_AUDIT_LOG_PATHS", "AuditLogPaths", "list"}, {"VULNFROG_FIREWALL_LOG_PATHS", "FirewallLogPaths", "list"},
+	{"VULNFROG_INSECURE_SKIP_TLS", "InsecureSkipTLS", "bool"}, {"VULNFROG_ENABLE_LOGS", "LogsEnabled", "bool"}, {"VULNFROG_ENABLE_EBPF", "EBPFEnabled", "bool"}, {"VULNFROG_NODE_POSTURE", "NodePosture", "bool"},
+	{"VULNFROG_USE_DEFAULT_TLS_PATHS", "UseDefaultTLSPaths", "boolStrict"}, {"VULNFROG_JOURNALD_FALLBACK", "JournaldFallback", "boolStrict"}, {"VULNFROG_LOG_MAX_BYTES", "LogMaxBytes", "logBytes"}, {"VULNFROG_LOG_MAX_EVENTS", "LogMaxEvents", "logEvents"},
+	{"VULNFROG_RETAIN_PROCESS_ARGS", "RetainProcessArgs", "boolLoose"}, {"VULNFROG_TLS_PATHS", "", "tlsPaths"}, {"VULNFROG_AGENT_TLS_MIN_VERSION", "TLSMinVersion", "tlsMin"},
+}
+
+func applyAgentEnv(cfg *AgentConfig) error {
+	rv := reflect.ValueOf(cfg).Elem()
+	for _, e := range agentEnvVars {
+		raw, ok := os.LookupEnv(e.env)
+		if !ok || (raw == "" && e.kind != "tlsMin") {
+			continue
+		}
+		if e.kind == "tlsPaths" {
+			cfg.SetExplicitTLSPaths(splitCSV(raw))
+			continue
+		}
+		f := rv.FieldByName(e.field)
+		switch e.kind {
+		case "str":
+			f.SetString(raw)
+		case "dur":
+			if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+				f.SetInt(int64(d))
+			}
+		case "list":
+			f.Set(reflect.ValueOf(splitCSV(raw)))
+		case "bool":
+			if b, err := strconv.ParseBool(raw); err == nil {
+				f.SetBool(b)
+			}
+		case "boolLoose":
+			if b, err := parseAgentEnvBool(e.env, raw); err == nil {
+				f.SetBool(b)
+			}
+		case "boolStrict":
+			b, err := parseAgentEnvBool(e.env, raw)
+			if err != nil {
+				return err
+			}
+			f.SetBool(b)
+		case "logBytes":
+			n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+			if err != nil || n < MinLogMaxBytes || n > MaxLogMaxBytes {
+				return fmt.Errorf("VULNFROG_LOG_MAX_BYTES: %q out of range [%d, %d]", raw, MinLogMaxBytes, MaxLogMaxBytes)
+			}
+			f.SetInt(n)
+		case "logEvents":
+			n, err := strconv.Atoi(strings.TrimSpace(raw))
+			if err != nil || n < MinLogMaxEvents || n > MaxLogMaxEvents {
+				return fmt.Errorf("VULNFROG_LOG_MAX_EVENTS: %q out of range [%d, %d]", raw, MinLogMaxEvents, MaxLogMaxEvents)
+			}
+			f.SetInt(int64(n))
+		case "tlsMin":
+			normalized, _, err := netutil.ParseExplicitTLSMinVersion(raw)
+			if err != nil {
+				return fmt.Errorf("VULNFROG_AGENT_TLS_MIN_VERSION: %w", err)
+			}
+			f.SetString(normalized)
+		}
+	}
+	for _, name := range []string{"VULNFROG_TAGS", "VULNFROG_AGENT_TAGS"} {
+		if v := os.Getenv(name); v != "" {
+			mergeAgentTags(cfg, parseAgentTags(v))
+		}
+	}
+	return nil
+}
+func parseAgentEnvBool(name, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes":
+		return true, nil
+	case "0", "false", "no":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s: invalid boolean %q", name, raw)
+}
 func parseAgentTags(s string) map[string]string {
 	tags := map[string]string{}
 	for _, entry := range strings.Split(s, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
+		key, value, _ := strings.Cut(strings.TrimSpace(entry), "=")
+		if key = strings.TrimSpace(key); key != "" {
+			tags[key] = strings.TrimSpace(value)
 		}
-		key, value, _ := strings.Cut(entry, "=")
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		tags[key] = strings.TrimSpace(value)
 	}
 	return tags
 }
-
 func mergeAgentTags(cfg *AgentConfig, tags map[string]string) {
 	if len(tags) == 0 {
 		return
@@ -479,11 +456,8 @@ func mergeAgentTags(cfg *AgentConfig, tags map[string]string) {
 	if cfg.Tags == nil {
 		cfg.Tags = map[string]string{}
 	}
-	for k, v := range tags {
-		cfg.Tags[k] = v
-	}
+	maps.Copy(cfg.Tags, tags)
 }
-
 func splitCSV(s string) []string {
 	parts := strings.Split(s, ",")
 	out := make([]string, 0, len(parts))
