@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -20,7 +21,10 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
+
+var serviceTestDBTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) { return sqlite.Open(path) })
 
 func testCollectorReports(at time.Time) map[string]models.CollectorReport {
 	names := []string{
@@ -352,11 +356,7 @@ func getRESTJSON(t *testing.T, handler http.Handler, token, path string) []byte 
 
 func TestRESTAndMCPParityOverviewSurfaceHostDetailAndRBAC(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
 
 	ls, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
@@ -631,11 +631,7 @@ func TestComputeEvidenceConfidenceLevelsAndSignals(t *testing.T) {
 
 func TestFindingServiceGetFindingEnforcesCategoryRBAC(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
 
 	now := time.Now().UTC()
 	if err := st.UpsertHost(ctx, models.Host{ID: "h1", WorkspaceID: models.DefaultWorkspaceID, Hostname: "srv-1", Status: models.HostStatusOnline, CreatedAt: now}); err != nil {
@@ -671,11 +667,7 @@ func (c *snapshotCountingStore) GetLatestSnapshots(ctx context.Context, workspac
 
 func TestFindingServiceSQLRBACLimitPushdownAndSummaryFastPath(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
 
 	now := time.Now().UTC()
 	const ws = models.DefaultWorkspaceID
@@ -734,11 +726,7 @@ func TestFindingServiceSQLRBACLimitPushdownAndSummaryFastPath(t *testing.T) {
 
 func TestOtherWorkspacesVisibilityHintsAndTokenIntersection(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
 	now := time.Now().UTC()
 
 	for _, ws := range []models.Workspace{
@@ -835,11 +823,7 @@ func TestOtherWorkspacesVisibilityHintsAndTokenIntersection(t *testing.T) {
 
 func TestGetOverviewWithOptionsTaggedDriftNotDropped(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
 	now := time.Now().UTC().Truncate(time.Second)
 	ws := models.DefaultWorkspaceID
 	for _, host := range []models.Host{
@@ -891,11 +875,7 @@ func TestGetOverviewWithOptionsTaggedDriftNotDropped(t *testing.T) {
 
 func TestGetHostDetailWithOptionsExcludesResolvedAndBoundsFindings(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
 	now := time.Now().UTC().Truncate(time.Second)
 	ws := models.DefaultWorkspaceID
 	if err := st.UpsertHost(ctx, models.Host{
@@ -948,11 +928,7 @@ func TestGetHostDetailWithOptionsExcludesResolvedAndBoundsFindings(t *testing.T)
 
 func TestGetOverviewWithOptionsDriftLimits(t *testing.T) {
 	ctx := context.Background()
-	st, err := sqlite.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
 	now := time.Now().UTC().Truncate(time.Second)
 	ws := models.DefaultWorkspaceID
 	if err := st.UpsertHost(ctx, models.Host{

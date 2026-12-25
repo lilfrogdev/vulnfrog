@@ -153,7 +153,7 @@ func TestInitUsesPublicURLAndShellQuotesBootstrapCommands(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte("server:\n  base_url: https://base.example.com\n  public_url: https://public.example.com/\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	dbPath := filepath.Join(dir, "hub.db")
+	dbPath := cliTestDBTemplate.CloneFile(t, "hub.db")
 	var out, errOut bytes.Buffer
 	code := runServerCommand([]string{"init", "--config", cfgPath, "--db", dbPath, "--email", "admin@example.com"}, &out, &errOut)
 	if code != 0 {
@@ -264,7 +264,7 @@ func TestBaseURLFlagOverridesInvalidConfiguredBaseURL(t *testing.T) {
 			})
 
 			t.Run("init accepts valid base-url override", func(t *testing.T) {
-				dbPath := filepath.Join(t.TempDir(), "hub.db")
+				dbPath := cliTestDBTemplate.CloneFile(t, "hub.db")
 				var out, errOut bytes.Buffer
 				code := runInitWithOptions([]string{"--config", configPath, "--db", dbPath, "--email", "admin@example.com", "--base-url", "https://hub.example.com/"}, strings.NewReader(""), &out, &errOut, false)
 				if code != 0 {
@@ -562,7 +562,7 @@ func TestVersionReportsFIPS(t *testing.T) {
 
 func TestWorkspaceCreateAndList(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	dbPath := cliTestDBTemplate.CloneFile(t, "hub.db")
 
 	var initOut, initErr bytes.Buffer
 	if code := runServerCommand([]string{"init", "--db", dbPath, "--email", "admin@example.com"}, &initOut, &initErr); code != 0 {
@@ -1113,7 +1113,7 @@ func TestServerCommandBareInvocationPrintsUsage(t *testing.T) {
 
 func TestServerCommandRoutesAllSubcommands(t *testing.T) {
 	clearHubEnv(t)
-	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	dbPath := cliTestDBTemplate.CloneFile(t, "hub.db")
 
 	var out, errOut bytes.Buffer
 	if code := runBinary("vulnfrog", []string{"server", "init", "--db", dbPath, "--base-url", "http://hub.test", "--email", "admin@example.com"}, &out, &errOut); code != 0 {

@@ -3646,7 +3646,7 @@ func listFindingsPlanQuery(filter store.FindingFilter) (string, []any) {
 func TestListFindingsQueryPlans(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	s := newFreshTestStore(t)
+	s, _ := testdb.OpenFile(t, sqliteTestTemplate, "vulnfrog.db", Open)
 	const ws = models.DefaultWorkspaceID
 	mustHost(t, s, ws, "h_plan_1", "plan-1")
 	mustHost(t, s, ws, "h_plan_2", "plan-2")

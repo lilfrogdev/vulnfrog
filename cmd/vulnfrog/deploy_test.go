@@ -3441,22 +3441,32 @@ func TestDeployInstallAgentBootstrapProtected(t *testing.T) {
 }
 
 type deployProbeRunOptions struct {
-	extraBins     map[string]string
-	includeSystem bool
-	deployOpts    *deployOptions
+	extraBins          map[string]string
+	includeSystem      bool
+	deployOpts         *deployOptions
+	shellFallbackMocks bool
 }
 
 func runDeployProbeWithConfigPaths(t *testing.T, serverConfig, agentConfig, binary, agentBinary string, opts deployProbeRunOptions) (map[string]string, string, string, error) {
 	t.Helper()
-	mockBin := t.TempDir()
-	deployWriteExecutable(t, filepath.Join(mockBin, "sudo"), "#!/bin/sh\nif [ \"$1\" = \"-n\" ]; then shift; fi\nexec \"$@\"\n")
-	deployWriteExecutable(t, filepath.Join(mockBin, "stat"), "#!/bin/sh\nprintf '0 755\\n'\n")
-	for name, content := range opts.extraBins {
-		deployWriteExecutable(t, filepath.Join(mockBin, name), content)
-	}
 	script := deployProbeScript()
 	if opts.deployOpts != nil {
 		script = deployProbeScriptForOptions(*opts.deployOpts)
+	}
+	pathEnv := "/usr/bin:/bin:/usr/sbin:/sbin"
+	if opts.shellFallbackMocks && len(opts.extraBins) == 0 && !opts.includeSystem {
+		script = "sudo() { if [ \"$1\" = \"-n\" ]; then shift; fi; \"$@\"; }\npython3() { return 1; }\nstat() { printf '0 755\\n'; }\n" + script
+	} else {
+		mockBin := t.TempDir()
+		deployWriteExecutable(t, filepath.Join(mockBin, "sudo"), "#!/bin/sh\nif [ \"$1\" = \"-n\" ]; then shift; fi\nexec \"$@\"\n")
+		deployWriteExecutable(t, filepath.Join(mockBin, "stat"), "#!/bin/sh\nprintf '0 755\\n'\n")
+		for name, content := range opts.extraBins {
+			deployWriteExecutable(t, filepath.Join(mockBin, name), content)
+		}
+		pathEnv = mockBin + ":/usr/bin:/bin:/usr/sbin:/sbin"
+		if opts.includeSystem {
+			pathEnv = mockBin + ":" + os.Getenv("PATH")
+		}
 	}
 	script = strings.ReplaceAll(script, deployRemoteAgentBinary, agentBinary)
 	script = strings.ReplaceAll(script, deployRemoteBinary, binary)
@@ -3464,10 +3474,6 @@ func runDeployProbeWithConfigPaths(t *testing.T, serverConfig, agentConfig, bina
 	script = strings.ReplaceAll(script, deployRemoteDB, filepath.Join(t.TempDir(), "vulnfrog.db"))
 	script = strings.ReplaceAll(script, deployRemoteAgentConfig, agentConfig)
 	script = strings.ReplaceAll(script, deployRemoteConfig, serverConfig)
-	pathEnv := mockBin + ":/usr/bin:/bin:/usr/sbin:/sbin"
-	if opts.includeSystem {
-		pathEnv = mockBin + ":" + os.Getenv("PATH")
-	}
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = []string{"PATH=" + pathEnv}
 	var stdout, stderr bytes.Buffer
@@ -3509,7 +3515,7 @@ func runDeployProbeWithYAML(t *testing.T, serverYAML, agentYAML string, opts dep
 
 func runDeployProbeFallback(t *testing.T, serverYAML, agentYAML string) (map[string]string, string, string, error) {
 	t.Helper()
-	return runDeployProbeWithYAML(t, serverYAML, agentYAML, deployProbeRunOptions{extraBins: map[string]string{"python3": "#!/bin/sh\nexit 1\n"}})
+	return runDeployProbeWithYAML(t, serverYAML, agentYAML, deployProbeRunOptions{shellFallbackMocks: true})
 }
 
 func deployProbeFixtureWithTLS(values map[string]string) string {

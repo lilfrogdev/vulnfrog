@@ -329,7 +329,8 @@ func TestSetupLogRetentionDays(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newOnboardingHarness(t)
 			dir := filepath.Join(t.TempDir(), "retention")
-			args := []string{"setup", "--non-interactive", "--mode", "local", "--dir", dir, "--email", "admin@example.com"}
+			dbPath := cliTestDBTemplate.CloneFile(t, "vulnfrog.db")
+			args := []string{"setup", "--non-interactive", "--mode", "local", "--dir", dir, "--db", dbPath, "--email", "admin@example.com"}
 			if tc.flag != "" {
 				args = append(args, "--log-retention-days", tc.flag)
 			}

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -2631,5 +2632,208 @@ func TestMCPStdioOversizedSingleOutputAndStrictFinalCorrelation(t *testing.T) {
 			t.Fatalf("cmdMCP exit code = %d, want 0 (stderr: %s)", code, s.stderr.String())
 		}
 		s.expectNoMoreLines()
+	})
+}
+
+func TestMCPOutputSpaceRetry(t *testing.T) {
+	const seed = "seed"
+	newBridge := func(t *testing.T) (*mcpStdioBridge, int) {
+		t.Helper()
+		queue := make([]string, maxMCPOutputQueueItems)
+		for i := range queue {
+			queue[i] = seed
+		}
+		b := &mcpStdioBridge{
+			app:          newApp(&bytes.Buffer{}, &bytes.Buffer{}),
+			rootCtx:      t.Context(),
+			outNotify:    make(chan struct{}, 1),
+			outSpace:     make(chan struct{}, 1),
+			outBroken:    make(chan struct{}),
+			shuttingDown: make(chan struct{}),
+			outQueue:     queue,
+			outBytes:     len(queue) * len(seed),
+		}
+		return b, len(queue) * len(seed)
+	}
+	startWrite := func(t *testing.T, b *mcpStdioBridge, payload string, bounded bool) <-chan bool {
+		t.Helper()
+		done := make(chan bool, 1)
+		go func() {
+			if bounded {
+				done <- b.writeStdoutBounded(b.rootCtx, payload)
+			} else {
+				done <- b.writeStdoutRaw(b.rootCtx, payload)
+			}
+		}()
+		synctest.Wait()
+		select {
+		case got := <-done:
+			t.Fatalf("write returned %v immediately while queue full", got)
+		default:
+		}
+		return done
+	}
+	requireResult := func(t *testing.T, b *mcpStdioBridge, start time.Time, done <-chan bool, want bool, what string) {
+		t.Helper()
+		synctest.Wait()
+		select {
+		case got := <-done:
+			if got != want {
+				t.Fatalf("%s = %v, want %v", what, got, want)
+			}
+		default:
+			t.Fatalf("%s remained blocked", what)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("%s elapsed = %s, want 0", what, elapsed)
+		}
+		if err := b.outErr(); err != nil {
+			t.Fatalf("%s unexpected outErr: %v", what, err)
+		}
+	}
+	sendSpuriousSpace := func(t *testing.T, b *mcpStdioBridge, done <-chan bool) {
+		t.Helper()
+		signalOutputChan(b.outSpace)
+		synctest.Wait()
+		if len(b.outSpace) != 0 {
+			t.Fatal("spurious outSpace signal was not consumed")
+		}
+		select {
+		case got := <-done:
+			t.Fatalf("write returned %v after spurious outSpace while queue still full", got)
+		default:
+		}
+	}
+	popOutput := func(t *testing.T, b *mcpStdioBridge) string {
+		t.Helper()
+		b.outQueueMu.Lock()
+		if len(b.outQueue) == 0 {
+			b.outQueueMu.Unlock()
+			t.Fatal("output queue is empty")
+		}
+		item := b.outQueue[0]
+		b.outQueue[0] = ""
+		b.outQueue = b.outQueue[1:]
+		b.outBytes -= len(item)
+		if b.outBytes < 0 {
+			b.outBytes = 0
+		}
+		b.outQueueMu.Unlock()
+		signalOutputChan(b.outSpace)
+		return item
+	}
+	markClosed := func(b *mcpStdioBridge) {
+		b.outQueueMu.Lock()
+		b.outClosed = true
+		b.outQueueMu.Unlock()
+		signalOutputChan(b.outSpace)
+	}
+	checkOutput := func(t *testing.T, b *mcpStdioBridge, wantItems, wantBytes int, wantPayload string) {
+		t.Helper()
+		b.outQueueMu.Lock()
+		defer b.outQueueMu.Unlock()
+		if len(b.outQueue) != wantItems || b.outBytes != wantBytes {
+			t.Fatalf("queue len/bytes = %d/%d, want %d/%d", len(b.outQueue), b.outBytes, wantItems, wantBytes)
+		}
+		if wantPayload != "" {
+			got := ""
+			if len(b.outQueue) > 0 {
+				got = b.outQueue[len(b.outQueue)-1]
+			}
+			if got != wantPayload {
+				t.Fatalf("last queued payload = %q, want %q", got, wantPayload)
+			}
+		}
+	}
+
+	t.Run("unbounded retries after spurious outSpace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			b, initialBytes := newBridge(t)
+			const payload = "retained-payload"
+			done := startWrite(t, b, payload, false)
+			sendSpuriousSpace(t, b, done)
+			if got := popOutput(t, b); got != seed {
+				t.Fatalf("popped item = %q, want %q", got, seed)
+			}
+			requireResult(t, b, start, done, true, "writeStdoutRaw")
+			checkOutput(t, b, maxMCPOutputQueueItems, initialBytes-len(seed)+len(payload), payload)
+		})
+	})
+
+	t.Run("shutdown retries after spurious outSpace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			b, initialBytes := newBridge(t)
+			const payload = "shutdown-payload"
+			done := startWrite(t, b, payload, false)
+			sendSpuriousSpace(t, b, done)
+			close(b.shuttingDown)
+			synctest.Wait()
+			select {
+			case got := <-done:
+				t.Fatalf("write returned %v upon shutdown while queue still full", got)
+			default:
+			}
+			sendSpuriousSpace(t, b, done)
+			if got := popOutput(t, b); got != seed {
+				t.Fatalf("popped item = %q, want %q", got, seed)
+			}
+			requireResult(t, b, start, done, true, "writeStdoutRaw during shutdown")
+			checkOutput(t, b, maxMCPOutputQueueItems, initialBytes-len(seed)+len(payload), payload)
+		})
+	})
+
+	t.Run("bounded retries after spurious outSpace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			b, initialBytes := newBridge(t)
+			const payload = "bounded-payload"
+			done := startWrite(t, b, payload, true)
+			sendSpuriousSpace(t, b, done)
+			if got := popOutput(t, b); got != seed {
+				t.Fatalf("popped item = %q, want %q", got, seed)
+			}
+			requireResult(t, b, start, done, true, "writeStdoutBounded")
+			checkOutput(t, b, maxMCPOutputQueueItems, initialBytes-len(seed)+len(payload), payload)
+		})
+	})
+
+	t.Run("closed queue while waiting unbounded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			b, initialBytes := newBridge(t)
+			done := startWrite(t, b, "closed-payload", false)
+			sendSpuriousSpace(t, b, done)
+			markClosed(b)
+			requireResult(t, b, start, done, false, "writeStdoutRaw on closed queue")
+			checkOutput(t, b, maxMCPOutputQueueItems, initialBytes, "")
+		})
+	})
+
+	t.Run("closed queue while waiting in shutdown", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			b, initialBytes := newBridge(t)
+			done := startWrite(t, b, "closed-shutdown-payload", false)
+			close(b.shuttingDown)
+			synctest.Wait()
+			sendSpuriousSpace(t, b, done)
+			markClosed(b)
+			requireResult(t, b, start, done, false, "writeStdoutRaw during shutdown on closed queue")
+			checkOutput(t, b, maxMCPOutputQueueItems, initialBytes, "")
+		})
+	})
+
+	t.Run("closed queue while waiting bounded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			b, initialBytes := newBridge(t)
+			done := startWrite(t, b, "closed-bounded-payload", true)
+			sendSpuriousSpace(t, b, done)
+			markClosed(b)
+			requireResult(t, b, start, done, false, "writeStdoutBounded on closed queue")
+			checkOutput(t, b, maxMCPOutputQueueItems, initialBytes, "")
+		})
 	})
 }

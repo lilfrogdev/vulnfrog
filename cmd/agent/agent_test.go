@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -501,6 +502,55 @@ func TestWithRetryBackoffUsesRetryAfterAndJitter(t *testing.T) {
 		if err == nil || calls != 1 || len(sleeps) != 0 {
 			t.Fatalf("result = (calls=%d sleeps=%v err=%v), want 1 call and no sleeps", calls, sleeps, err)
 		}
+	})
+}
+
+func TestRetryProductionTimer(t *testing.T) {
+	origJitter := retryJitterUnitFn
+	t.Cleanup(func() { retryJitterUnitFn = origJitter })
+
+	t.Run("backoff schedule", func(t *testing.T) {
+		retryJitterUnitFn = func() float64 { return 0.5 }
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			var times []time.Duration
+			err := withRetry(context.Background(), func() error {
+				times = append(times, time.Since(start))
+				return &apiStatusError{StatusCode: http.StatusServiceUnavailable}
+			})
+			if err == nil {
+				t.Fatal("withRetry error = nil, want failure")
+			}
+			want := []time.Duration{0, time.Second, 3 * time.Second}
+			if !reflect.DeepEqual(times, want) {
+				t.Fatalf("attempt times = %v, want %v", times, want)
+			}
+		})
+	})
+
+	t.Run("context cancellation", func(t *testing.T) {
+		retryJitterUnitFn = func() float64 { return 0.5 }
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			time.AfterFunc(100*time.Millisecond, cancel)
+			calls := 0
+			err := withRetry(ctx, func() error {
+				calls++
+				return &apiStatusError{StatusCode: http.StatusServiceUnavailable}
+			})
+			elapsed := time.Since(start)
+			if err == nil || calls != 1 {
+				t.Fatalf("result = (calls=%d err=%v), want 1 call and error", calls, err)
+			}
+			if elapsed != 100*time.Millisecond {
+				t.Fatalf("withRetry returned at %s, want 100ms", elapsed)
+			}
+			if ctx.Err() != context.Canceled {
+				t.Fatalf("ctx.Err() = %v, want context.Canceled", ctx.Err())
+			}
+		})
 	})
 }
 
@@ -3389,6 +3439,17 @@ func TestTelemetryBatchingAndAdaptive413AndDrops(t *testing.T) {
 	})
 
 	t.Run("partial 500 requeues only unsent runtime batches", func(t *testing.T) {
+		origSleep := retrySleepFn
+		t.Cleanup(func() { retrySleepFn = origSleep })
+		var sleeps []time.Duration
+		retrySleepFn = func(ctx context.Context, d time.Duration) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			sleeps = append(sleeps, d)
+			return nil
+		}
+
 		var batchNum atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if batchNum.Add(1) == 1 {
@@ -3415,6 +3476,18 @@ func TestTelemetryBatchingAndAdaptive413AndDrops(t *testing.T) {
 		}
 		if st := sensor.Status(); st.DeliveryDropped != 0 {
 			t.Fatalf("transient 500 must not increment DeliveryDropped: %+v", st)
+		}
+		if got := batchNum.Load(); got != 4 {
+			t.Fatalf("HTTP batch requests = %d, want 4", got)
+		}
+		if len(sleeps) != 2 {
+			t.Fatalf("retry sleeps = %v, want 2", sleeps)
+		}
+		if sleeps[0] < 500*time.Millisecond || sleeps[0] >= 1500*time.Millisecond {
+			t.Fatalf("first retry sleep = %s, want within [500ms, 1.5s)", sleeps[0])
+		}
+		if sleeps[1] < time.Second || sleeps[1] >= 3*time.Second {
+			t.Fatalf("second retry sleep = %s, want within [1s, 3s)", sleeps[1])
 		}
 	})
 }
@@ -4104,17 +4177,25 @@ func TestResolveAgentTokenForRunNodePostureFailsClosed(t *testing.T) {
 	}
 }
 
-func newTLSVersionTestServer(t *testing.T, version uint16, handler http.Handler) (*httptest.Server, *int32) {
+func newTLSVersionTestServer(t *testing.T, version uint16, handler http.Handler) (*httptest.Server, *int32, *atomic.Int32) {
 	t.Helper()
 	var hits int32
+	var handshakes atomic.Int32
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
 		handler.ServeHTTP(w, r)
 	}))
-	srv.TLS = &tls.Config{MinVersion: version, MaxVersion: version}
+	srv.TLS = &tls.Config{
+		MinVersion: version,
+		MaxVersion: version,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			handshakes.Add(1)
+			return nil, nil
+		},
+	}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
-	return srv, &hits
+	return srv, &hits, &handshakes
 }
 
 func TestNewClientTLSMinVersionDefaultsAndEnforcement(t *testing.T) {
@@ -4136,7 +4217,7 @@ func TestNewClientTLSMinVersionDefaultsAndEnforcement(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
-	srv12, hits12 := newTLSVersionTestServer(t, tls.VersionTLS12, handler)
+	srv12, hits12, _ := newTLSVersionTestServer(t, tls.VersionTLS12, handler)
 	defaultInsecure := NewClient(srv12.URL, "token", true)
 	if _, err := defaultInsecure.Heartbeat(context.Background(), HeartbeatRequest{}); err != nil {
 		t.Fatalf("default client failed against TLS 1.2 server: %v", err)
@@ -4152,7 +4233,7 @@ func TestNewClientTLSMinVersionDefaultsAndEnforcement(t *testing.T) {
 		t.Fatalf("TLS 1.3 client reached TLS 1.2 server, hits = %d", got)
 	}
 
-	srv13, hits13 := newTLSVersionTestServer(t, tls.VersionTLS13, handler)
+	srv13, hits13, _ := newTLSVersionTestServer(t, tls.VersionTLS13, handler)
 	client13OK := NewClient(srv13.URL, "token", true, tls.VersionTLS13)
 	if _, err := client13OK.Heartbeat(context.Background(), HeartbeatRequest{}); err != nil {
 		t.Fatalf("TLS 1.3 client failed against TLS 1.3 server: %v", err)
@@ -4163,6 +4244,17 @@ func TestNewClientTLSMinVersionDefaultsAndEnforcement(t *testing.T) {
 }
 
 func TestAgentCLITLSMinVersionPrecedence(t *testing.T) {
+	origSleep := retrySleepFn
+	t.Cleanup(func() { retrySleepFn = origSleep })
+	var sleeps []time.Duration
+	retrySleepFn = func(ctx context.Context, d time.Duration) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sleeps = append(sleeps, d)
+		return nil
+	}
+
 	type scenario struct {
 		name    string
 		flag    string
@@ -4200,7 +4292,8 @@ func TestAgentCLITLSMinVersionPrecedence(t *testing.T) {
 			}
 			for _, cmd := range commands {
 				t.Run(cmd, func(t *testing.T) {
-					srv, hits := newTLSVersionTestServer(t, tls.VersionTLS12, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					sleeps = nil
+					srv, hits, handshakes := newTLSVersionTestServer(t, tls.VersionTLS12, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						w.Header().Set("Content-Type", "application/json")
 						switch cmd {
 						case "pair":
@@ -4242,9 +4335,16 @@ func TestAgentCLITLSMinVersionPrecedence(t *testing.T) {
 						return runCLI(args)
 					})
 					gotHits := atomic.LoadInt32(hits)
+					gotHandshakes := handshakes.Load()
 					if tc.allowed {
 						if gotHits != 1 {
 							t.Fatalf("%s did not reach server with min TLS 1.2: hits=%d code=%d stderr=%s", cmd, gotHits, code, stderr)
+						}
+						if gotHandshakes != 1 {
+							t.Fatalf("%s TLS handshakes = %d, want 1", cmd, gotHandshakes)
+						}
+						if len(sleeps) != 0 {
+							t.Fatalf("%s retry sleeps = %v, want none", cmd, sleeps)
 						}
 						if cmd == "run" {
 							if code == 0 || !strings.Contains(stderr, "enroll rejected") {
@@ -4256,6 +4356,24 @@ func TestAgentCLITLSMinVersionPrecedence(t *testing.T) {
 					} else {
 						if gotHits != 0 {
 							t.Fatalf("%s reached TLS 1.2 server despite TLS 1.3 minimum: hits=%d stderr=%s", cmd, gotHits, stderr)
+						}
+						wantHandshakes, wantSleeps := int32(1), 0
+						if cmd == "run" {
+							wantHandshakes, wantSleeps = 3, 2
+						}
+						if gotHandshakes != wantHandshakes {
+							t.Fatalf("%s TLS handshakes = %d, want %d", cmd, gotHandshakes, wantHandshakes)
+						}
+						if len(sleeps) != wantSleeps {
+							t.Fatalf("%s retry sleeps = %v, want %d", cmd, sleeps, wantSleeps)
+						}
+						if wantSleeps == 2 {
+							if sleeps[0] < 500*time.Millisecond || sleeps[0] >= 1500*time.Millisecond {
+								t.Fatalf("%s first retry sleep = %s, want within [500ms, 1.5s)", cmd, sleeps[0])
+							}
+							if sleeps[1] < time.Second || sleeps[1] >= 3*time.Second {
+								t.Fatalf("%s second retry sleep = %s, want within [1s, 3s)", cmd, sleeps[1])
+							}
 						}
 						if code == 0 {
 							t.Fatalf("%s unexpectedly succeeded against TLS 1.2 server with TLS 1.3 minimum", cmd)

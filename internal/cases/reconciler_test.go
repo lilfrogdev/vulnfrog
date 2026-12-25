@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
+	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -42,6 +44,8 @@ type reconcilerTestEnv struct {
 	epoch    string
 }
 
+var casesTestDBTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) { return sqlite.Open(path) })
+
 func newReconcilerTestEnv(t *testing.T) *reconcilerTestEnv {
 	t.Helper()
 	env := &reconcilerTestEnv{
@@ -52,14 +56,10 @@ func newReconcilerTestEnv(t *testing.T) *reconcilerTestEnv {
 		baseTime: time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC),
 	}
 	dir := t.TempDir()
-	st, err := sqlite.Open(filepath.Join(dir, "vulnfrog.db"))
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
+	st, _ := testdb.OpenFile(t, casesTestDBTemplate, "vulnfrog.db", sqlite.Open)
 	env.store = st
 	ls, err := logstore.NewParquetStore(filepath.Join(dir, "logs"))
 	if err != nil {
-		_ = st.Close()
 		t.Fatalf("open parquet logstore: %v", err)
 	}
 	env.logs = ls
@@ -68,10 +68,7 @@ func newReconcilerTestEnv(t *testing.T) *reconcilerTestEnv {
 		LogStore: ls,
 		Now:      func() time.Time { return env.now },
 	})
-	t.Cleanup(func() {
-		_ = ls.Close()
-		_ = st.Close()
-	})
+	t.Cleanup(func() { _ = ls.Close() })
 
 	privPEM, pubPEM, keyID, err := proof.GenerateKeyPair()
 	if err != nil {
