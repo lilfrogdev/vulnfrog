@@ -3,22 +3,29 @@ package api
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
-func (s *Server) defaultAlertSeverity(ctx context.Context, workspaceID string) models.Severity {
-	if policy, err := s.store.GetPolicy(ctx, workspaceID); err == nil && policy != nil {
-		return policy.EffectiveDefaultAlertSeverity()
+func (s *Server) defaultAlertSeverity(ctx context.Context, workspaceID string) (models.Severity, error) {
+	policy, err := s.store.GetPolicy(ctx, workspaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return models.SeverityHigh, nil
 	}
-	return models.SeverityHigh
+	if err != nil {
+		return "", err
+	}
+	return policy.EffectiveDefaultAlertSeverity(), nil
 }
 
 func (s *Server) handleListWakeups(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -35,6 +42,7 @@ func (s *Server) handleListWakeups(w http.ResponseWriter, r *http.Request, p *au
 }
 
 type wakeupRequest struct {
+	routeOptionsPatch
 	ID              string            `json:"id"`
 	Name            string            `json:"name"`
 	TargetType      string            `json:"target_type"`
@@ -48,182 +56,132 @@ type wakeupRequest struct {
 	Config          map[string]string `json:"config"`
 }
 
+func applyWakeupRequest(existing *models.AgentWakeup, req wakeupRequest, workspaceID string, now time.Time) models.AgentWakeup {
+	wakeup := models.AgentWakeup{ID: req.ID, WorkspaceID: workspaceID, Enabled: true, CooldownMinutes: wakeups.DefaultCooldownMinutes, MaxPerHour: wakeups.DefaultMaxPerHour, CreatedAt: now, Config: req.Config}
+	if existing != nil {
+		wakeup = *existing
+		wakeup.WorkspaceID = workspaceID
+	}
+	setIfNonZero(&wakeup.Name, req.Name)
+	setIfNonZero(&wakeup.TargetType, models.WakeupTargetType(req.TargetType))
+	setIfNonZero(&wakeup.MinSeverity, models.Severity(req.MinSeverity))
+	if req.Events != nil {
+		wakeup.Events = req.Events
+	}
+	setIfSet(&wakeup.Enabled, req.Enabled)
+	setIfSet(&wakeup.CooldownMinutes, req.CooldownMinutes)
+	setIfSet(&wakeup.MaxPerHour, req.MaxPerHour)
+	setIfSet(&wakeup.IncludeMCPToken, req.IncludeMCPToken)
+	setIfSet(&wakeup.RepeatMode, req.RepeatMode)
+	if req.Config != nil && existing != nil {
+		wakeup.Config = wakeups.MergeMaskedWakeupConfig(req.Config, existing.Config)
+	}
+	wakeup.RouteOptions = req.routeOptionsPatch.applyTo(wakeup.RouteOptions)
+	wakeup.ClearRouteOptions = false
+	wakeup.UpdatedAt = now
+	return wakeup
+}
+
+func wakeupRoutingChanged(existing, updated models.AgentWakeup) bool {
+	return updated.Enabled && (!existing.Enabled || updated.MinSeverity != existing.MinSeverity || !maps.Equal(updated.HostTags, existing.HostTags) || !slices.Equal(updated.Categories, existing.Categories) || !slices.Equal(updated.Events, existing.Events))
+}
+
 func (s *Server) handleUpsertWakeup(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	s.saveWakeup(w, r, p, "")
+}
+
+func (s *Server) handleUpdateWakeup(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	s.saveWakeup(w, r, p, r.PathValue("id"))
+}
+
+func (s *Server) saveWakeup(w http.ResponseWriter, r *http.Request, p *auth.Principal, pathID string) {
+	ctx := r.Context()
+	var existing *models.AgentWakeup
+	if pathID != "" {
+		defer s.routeConfigLocks.Lock("wakeup:" + p.WorkspaceID + ":" + pathID)()
+		loaded, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, pathID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "wakeup not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load wakeup")
+			return
+		}
+		existing = loaded
+	}
 	var req wakeupRequest
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-
-	ctx := r.Context()
-	now := time.Now().UTC()
-	wakeup := models.AgentWakeup{
-		ID:              req.ID,
-		WorkspaceID:     p.WorkspaceID,
-		Name:            req.Name,
-		TargetType:      models.WakeupTargetType(req.TargetType),
-		Enabled:         true,
-		MinSeverity:     models.Severity(req.MinSeverity),
-		Events:          req.Events,
-		CooldownMinutes: wakeups.DefaultCooldownMinutes,
-		MaxPerHour:      wakeups.DefaultMaxPerHour,
-		IncludeMCPToken: req.IncludeMCPToken != nil && *req.IncludeMCPToken,
-		Config:          req.Config,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+	if pathID != "" && strings.TrimSpace(req.ID) != "" && strings.TrimSpace(req.ID) != pathID {
+		writeError(w, http.StatusBadRequest, "id mismatch")
+		return
 	}
-	if req.Enabled != nil {
-		wakeup.Enabled = *req.Enabled
-	}
-	if req.CooldownMinutes != nil {
-		wakeup.CooldownMinutes = *req.CooldownMinutes
-	}
-	if req.MaxPerHour != nil {
-		wakeup.MaxPerHour = *req.MaxPerHour
-	}
-	if req.RepeatMode != nil {
-		wakeup.RepeatMode = *req.RepeatMode
-	}
-
-	created := true
-	var existing *models.AgentWakeup
-	if wakeup.ID != "" {
-		loaded, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, wakeup.ID)
+	if pathID == "" && strings.TrimSpace(req.ID) != "" {
+		reqID := strings.TrimSpace(req.ID)
+		defer s.routeConfigLocks.Lock("wakeup:" + p.WorkspaceID + ":" + reqID)()
+		loaded, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, reqID)
 		if err == nil {
 			existing = loaded
-			created = false
-			wakeup.CreatedAt = existing.CreatedAt
-			wakeup.Config = wakeups.MergeMaskedWakeupConfig(req.Config, existing.Config)
-			if strings.TrimSpace(req.MinSeverity) == "" && strings.TrimSpace(string(existing.MinSeverity)) != "" {
-				wakeup.MinSeverity = existing.MinSeverity
-			}
 		} else if !errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusInternalServerError, "unable to load wakeup")
 			return
 		}
 	}
+	wakeup := applyWakeupRequest(existing, req, p.WorkspaceID, time.Now().UTC())
 	if wakeup.ID == "" {
 		wakeup.ID = id.New("wkp")
 	}
-	if (existing != nil && existing.IncludeMCPToken) || wakeup.IncludeMCPToken {
-		if !auth.CanDelegateWakeupMCPToken(p) {
-			writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
-			return
-		}
-	}
-	if err := auth.ApplyWakeupDelegation(&wakeup, p); err != nil {
+	if (existing != nil && existing.IncludeMCPToken && !auth.CanDelegateWakeupMCPToken(p)) || auth.ApplyWakeupDelegation(&wakeup, p) != nil {
 		writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
 		return
 	}
-
-	if err := wakeups.ValidateWakeupWithDefault(&wakeup, s.defaultAlertSeverity(ctx, p.WorkspaceID)); err != nil {
+	severity, err := s.defaultAlertSeverity(ctx, p.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load policy")
+		return
+	}
+	if err := errors.Join(wakeups.ValidateWakeupWithDefault(&wakeup, severity), notification.ValidateWakeupRouteOptions(wakeup.TargetType, &wakeup.RouteOptions)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if existing != nil {
+		wakeup.ClearRouteOptions = !wakeup.RouteOptions.HasUpdate() && existing.RouteOptions.HasUpdate()
+	}
+	needsRecheck := existing != nil && wakeupRoutingChanged(*existing, wakeup)
+	if needsRecheck {
+		if err := s.stageRouteRecheckSweep(ctx, p.WorkspaceID, "", "wakeup", wakeup.ID, "wakeup_route", wakeupRouteSig(wakeup)); err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to schedule route recheck")
+			return
+		}
+	}
 	if err := s.store.UpsertAgentWakeupIfAuthorized(ctx, wakeup, auth.CanDelegateWakeupMCPToken(p)); err != nil {
-		if errors.Is(err, store.ErrForbidden) {
+		switch {
+		case errors.Is(err, store.ErrForbidden):
 			writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
-			return
-		}
-		if errors.Is(err, store.ErrConflict) {
+		case errors.Is(err, store.ErrConflict):
 			writeError(w, http.StatusConflict, "wakeup id belongs to another workspace")
-			return
+		default:
+			writeError(w, http.StatusInternalServerError, "unable to save wakeup")
 		}
-		writeError(w, http.StatusInternalServerError, "unable to save wakeup")
 		return
 	}
+	if needsRecheck {
+		s.wakeDeliveryOutboxWorkers()
+	}
 	s.recordAudit(ctx, p.WorkspaceID, p, "wakeup.upsert", "wakeup", wakeup.ID, "success", "saved agent wakeup")
-
 	status := http.StatusOK
-	if created {
+	if existing == nil {
 		status = http.StatusCreated
 	}
 	writeJSON(w, status, map[string]any{"wakeup": wakeups.MaskWakeupSecrets(wakeup)})
 }
 
-func (s *Server) handleUpdateWakeup(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	ctx := r.Context()
-	existing, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "wakeup not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to load wakeup")
-		return
-	}
-
-	var req wakeupRequest
-	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	updated := *existing
-	if req.Name != "" {
-		updated.Name = req.Name
-	}
-	if req.TargetType != "" {
-		updated.TargetType = models.WakeupTargetType(req.TargetType)
-	}
-	if req.Enabled != nil {
-		updated.Enabled = *req.Enabled
-	}
-	if req.MinSeverity != "" {
-		updated.MinSeverity = models.Severity(req.MinSeverity)
-	}
-	if req.Events != nil {
-		updated.Events = req.Events
-	}
-	if req.CooldownMinutes != nil {
-		updated.CooldownMinutes = *req.CooldownMinutes
-	}
-	if req.MaxPerHour != nil {
-		updated.MaxPerHour = *req.MaxPerHour
-	}
-	if req.IncludeMCPToken != nil {
-		updated.IncludeMCPToken = *req.IncludeMCPToken
-	}
-	if req.RepeatMode != nil {
-		updated.RepeatMode = *req.RepeatMode
-	}
-	if req.Config != nil {
-		updated.Config = wakeups.MergeMaskedWakeupConfig(req.Config, existing.Config)
-	}
-	updated.UpdatedAt = time.Now().UTC()
-	if existing.IncludeMCPToken || updated.IncludeMCPToken {
-		if !auth.CanDelegateWakeupMCPToken(p) {
-			writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
-			return
-		}
-	}
-	if err := auth.ApplyWakeupDelegation(&updated, p); err != nil {
-		writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
-		return
-	}
-
-	if err := wakeups.ValidateWakeupWithDefault(&updated, s.defaultAlertSeverity(ctx, p.WorkspaceID)); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err := s.store.UpsertAgentWakeupIfAuthorized(ctx, updated, auth.CanDelegateWakeupMCPToken(p)); err != nil {
-		if errors.Is(err, store.ErrForbidden) {
-			writeError(w, http.StatusForbidden, "forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
-			return
-		}
-		if errors.Is(err, store.ErrConflict) {
-			writeError(w, http.StatusConflict, "wakeup id belongs to another workspace")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to save wakeup")
-		return
-	}
-	s.recordAudit(ctx, p.WorkspaceID, p, "wakeup.upsert", "wakeup", updated.ID, "success", "updated agent wakeup")
-	writeJSON(w, http.StatusOK, map[string]any{"wakeup": wakeups.MaskWakeupSecrets(updated)})
-}
-
 func (s *Server) handleDeleteWakeup(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	wakeupID := r.PathValue("id")
+	defer s.routeConfigLocks.Lock("wakeup:" + p.WorkspaceID + ":" + wakeupID)()
 	err := s.store.DeleteAgentWakeup(r.Context(), p.WorkspaceID, wakeupID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 )
 
 func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
@@ -31,6 +32,9 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 	endpointMode := p.fs.String("endpoint-mode", "", "OpenClaw endpoint mode (agent, wake)")
 	deliver := p.fs.Bool("deliver", true, "OpenClaw deliver flag")
 	promptTemplate := p.fs.String("prompt-template", "", "custom prompt template")
+	promptFile := p.fs.String("prompt-file", "", "read custom prompt template from file")
+	var routeFlags routeFlagValues
+	routeFlags.register(p.fs)
 	repeatMode := p.fs.String("repeat-mode", "cooldown", "repeat mode (cooldown, once)")
 	id := p.fs.String("id", "", "wakeup ID to update")
 	limit := p.fs.Int("limit", 50, "maximum history events")
@@ -43,30 +47,18 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 		fmt.Fprintln(a.stderr, "usage: vulnfrog wakeup <list|create|delete|test|history> [flags]")
 		return 2
 	}
-	if len(pos) == 0 {
-		return usage()
-	}
-	sub := strings.ToLower(strings.TrimSpace(pos[0]))
-	switch sub {
-	case "list", "history":
-		if len(pos) > 1 {
-			return usage()
-		}
-	case "create":
-		if len(pos) > 1 {
-			return usage()
-		}
-	case "delete", "test":
-		if len(pos) != 2 {
-			return usage()
-		}
-	default:
+	sub, validSub := notificationSubcommand(pos)
+	if !validSub {
 		return usage()
 	}
 
 	idRef := strings.TrimSpace(*id)
 	visited := map[string]bool{}
 	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	createErr := func(v any) int {
+		fmt.Fprintf(a.stderr, "vulnfrog wakeup create: %v\n", v)
+		return 2
+	}
 
 	repeat := strings.ToLower(strings.TrimSpace(*repeatMode))
 	switch repeat {
@@ -78,16 +70,48 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 
 	if sub == "create" && idRef == "" {
 		if strings.TrimSpace(*name) == "" {
-			fmt.Fprintln(a.stderr, "vulnfrog wakeup create: --name is required")
-			return 2
+			return createErr("--name is required")
 		}
 		if strings.TrimSpace(*targetType) == "" {
-			fmt.Fprintln(a.stderr, "vulnfrog wakeup create: --type is required")
-			return 2
+			return createErr("--type is required")
 		}
 		if opsFirstNonEmpty(*targetURL, *webhookURL) == "" {
-			fmt.Fprintln(a.stderr, "vulnfrog wakeup create: --target-url (or --webhook-url) is required")
-			return 2
+			return createErr("--target-url (or --webhook-url) is required")
+		}
+	}
+
+	var hostTags *map[string]string
+	var categories *[]models.FindingCategory
+	var timeoutSec *int
+	var payloadMode *string
+	promptValue := *promptTemplate
+	if sub == "create" {
+		if visited["prompt-file"] && visited["prompt-template"] {
+			return createErr("--prompt-file and --prompt-template are mutually exclusive")
+		}
+		if visited["prompt-file"] {
+			v, err := loadPromptFile(*promptFile)
+			if err != nil {
+				return createErr(err)
+			}
+			promptValue = v
+		} else if visited["prompt-template"] {
+			promptValue = strings.TrimSpace(promptValue)
+			if err := notification.ValidatePromptTemplate(promptValue); err != nil {
+				return createErr(err)
+			}
+		}
+		var err error
+		hostTags, categories, timeoutSec, payloadMode, err = routeFlags.parse(visited)
+		if err != nil {
+			return createErr(err)
+		}
+		t := strings.ToLower(strings.TrimSpace(*targetType))
+		if idRef != "" && !visited["type"] {
+			t = ""
+		}
+		if err := validateRouteFlags(t, true, hostTags, categories, timeoutSec, payloadMode); err != nil {
+			return createErr(err)
 		}
 	}
 
@@ -103,11 +127,8 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("list wakeups: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"wakeups": wakeups}); err != nil {
-				return a.errf("encode wakeups: %v", err)
-			}
-			return 0
+		if code, done := writeJSONField(a, g, map[string]any{"wakeups": wakeups}, "wakeups"); done {
+			return code
 		}
 		rows := make([][]string, 0, len(wakeups))
 		for _, wk := range wakeups {
@@ -137,35 +158,26 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 	case "create":
 		var wakeup models.AgentWakeup
 		if idRef != "" {
-			req, err := opsWakeupUpdateRequest(visited, *name, *targetType, *targetURL, *webhookURL,
-				*minSeverity, *eventsFlag, *cooldown, *maxPerHour, *includeMCPToken, *enabled,
-				*token, *secret, *authHeader, *agentID, *wakeMode, *endpointMode, *deliver, *promptTemplate, repeat)
+			req, err := opsWakeupUpdateRequest(visited, *name, *targetType, *targetURL, *webhookURL, *minSeverity, *eventsFlag, *cooldown, *maxPerHour, *includeMCPToken, *enabled, *token, *secret, *authHeader, *agentID, *wakeMode, *endpointMode, *deliver, promptValue, repeat, hostTags, categories, timeoutSec, payloadMode)
 			if err != nil {
-				fmt.Fprintf(a.stderr, "vulnfrog wakeup create: %v\n", err)
-				return 2
+				return createErr(err)
 			}
 			wakeup, err = c.UpdateWakeup(ctx, idRef, req)
 			if err != nil {
 				return a.errf("save wakeup: %v", err)
 			}
 		} else {
-			req, err := opsWakeupRequest(*id, *name, *targetType, *targetURL, *webhookURL,
-				*minSeverity, *eventsFlag, *cooldown, *maxPerHour, *includeMCPToken, *enabled,
-				*token, *secret, *authHeader, *agentID, *wakeMode, *endpointMode, *deliver, *promptTemplate, repeat)
+			req, err := opsWakeupRequest(*id, *name, *targetType, *targetURL, *webhookURL, *minSeverity, *eventsFlag, *cooldown, *maxPerHour, *includeMCPToken, *enabled, *token, *secret, *authHeader, *agentID, *wakeMode, *endpointMode, *deliver, promptValue, repeat, hostTags, categories, timeoutSec, payloadMode)
 			if err != nil {
-				fmt.Fprintf(a.stderr, "vulnfrog wakeup create: %v\n", err)
-				return 2
+				return createErr(err)
 			}
 			wakeup, err = c.UpsertWakeup(ctx, req)
 			if err != nil {
 				return a.errf("save wakeup: %v", err)
 			}
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"wakeup": wakeup}); err != nil {
-				return a.errf("encode wakeup: %v", err)
-			}
-			return 0
+		if code, done := writeJSONField(a, g, map[string]any{"wakeup": wakeup}, "wakeup"); done {
+			return code
 		}
 		action := "created"
 		if idRef != "" {
@@ -178,11 +190,8 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 		if err := c.DeleteWakeup(ctx, pos[1]); err != nil {
 			return a.errf("delete wakeup: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"ok": true, "deleted": pos[1]}); err != nil {
-				return a.errf("encode confirmation: %v", err)
-			}
-			return 0
+		if code, done := writeJSONField(a, g, map[string]any{"ok": true, "deleted": pos[1]}, "confirmation"); done {
+			return code
 		}
 		fmt.Fprintf(a.stdout, "Deleted wakeup %s\n", pos[1])
 		return 0
@@ -191,9 +200,9 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("test wakeup: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, res); err != nil {
-				return a.errf("encode test result: %v", err)
+		if code, done := writeJSONField(a, g, res, "test result"); done {
+			if code != 0 {
+				return code
 			}
 			if !res.OK {
 				return 1
@@ -224,11 +233,8 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("list wakeup events: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"events": events}); err != nil {
-				return a.errf("encode wakeup events: %v", err)
-			}
-			return 0
+		if code, done := writeJSONField(a, g, map[string]any{"events": events}, "wakeup events"); done {
+			return code
 		}
 		rows := make([][]string, 0, len(events))
 		for _, ev := range events {
@@ -258,60 +264,95 @@ func (a *cliApp) cmdWakeup(args []string, g globalFlags) int {
 	}
 }
 
+func validWakeupTargetType(t string) bool {
+	switch t {
+	case string(models.WakeupTargetOpenClaw), string(models.WakeupTargetHermes), string(models.WakeupTargetAgentWebhook):
+		return true
+	}
+	return false
+}
+
+func notificationSubcommand(pos []string) (string, bool) {
+	if len(pos) == 0 {
+		return "", false
+	}
+	sub := strings.ToLower(strings.TrimSpace(pos[0]))
+	switch sub {
+	case "list", "history", "create":
+		return sub, len(pos) == 1
+	case "delete", "test":
+		return sub, len(pos) == 2
+	}
+	return "", false
+}
+
+func writeJSONField(a *cliApp, g globalFlags, payload any, label string) (int, bool) {
+	if !g.JSON {
+		return 0, false
+	}
+	if err := writeJSONOut(a.stdout, payload); err != nil {
+		return a.errf("encode %s: %v", label, err), true
+	}
+	return 0, true
+}
+
+func parseWakeupEvents(raw string) []string {
+	events := make([]string, 0)
+	for _, part := range strings.Split(raw, ",") {
+		if ev := strings.ToLower(strings.TrimSpace(part)); ev != "" {
+			events = append(events, ev)
+		}
+	}
+	return events
+}
+
+func wakeupConfig(updating bool, visited map[string]bool, target string, deliver bool,
+	token, secret, authHeader, agentID, wakeMode, endpointMode, promptTemplate string,
+) map[string]string {
+	cfg := map[string]string{}
+	set := func(key, value string, flags ...string) {
+		seen := false
+		for _, flag := range flags {
+			seen = seen || visited[flag]
+		}
+		v := strings.TrimSpace(value)
+		if (!updating && v != "") || (updating && seen) {
+			cfg[key] = v
+		}
+	}
+	set("url", target, "target-url", "webhook-url")
+	set("deliver", strconv.FormatBool(deliver), "deliver")
+	set("token", token, "token")
+	set("secret", secret, "secret")
+	set("auth_header", authHeader, "auth-header")
+	set("agent_id", agentID, "agent-id")
+	set("wake_mode", wakeMode, "wake-mode")
+	set("endpoint_mode", endpointMode, "endpoint-mode")
+	set("prompt_template", promptTemplate, "prompt-template", "prompt-file")
+	return cfg
+}
+
 func opsWakeupRequest(id, name, targetType, targetURL, webhookURL, minSeverity, eventsFlag string,
 	cooldown, maxPerHour int, includeMCPToken, enabled bool,
 	token, secret, authHeader, agentID, wakeMode, endpointMode string, deliver bool, promptTemplate, repeatMode string,
+	hostTags *map[string]string, categories *[]models.FindingCategory, timeoutSec *int, payloadMode *string,
 ) (WakeupUpsertRequest, error) {
 	t := strings.ToLower(strings.TrimSpace(targetType))
-	switch t {
-	case string(models.WakeupTargetOpenClaw), string(models.WakeupTargetHermes), string(models.WakeupTargetAgentWebhook):
-	default:
+	if !validWakeupTargetType(t) {
 		return WakeupUpsertRequest{}, fmt.Errorf("invalid --type %q (valid: openclaw, hermes, agent_webhook)", targetType)
 	}
 	target := opsFirstNonEmpty(targetURL, webhookURL)
 	if target == "" {
 		return WakeupUpsertRequest{}, fmt.Errorf("--target-url (or --webhook-url) is required")
 	}
-
-	cfg := map[string]string{
-		"url":     target,
-		"deliver": strconv.FormatBool(deliver),
-	}
-	set := func(key, value string) {
-		if v := strings.TrimSpace(value); v != "" {
-			cfg[key] = v
-		}
-	}
-	set("token", token)
-	set("secret", secret)
-	set("auth_header", authHeader)
-	set("agent_id", agentID)
-	set("wake_mode", wakeMode)
-	set("endpoint_mode", endpointMode)
-	set("prompt_template", promptTemplate)
-
-	var events []string
-	for _, raw := range strings.Split(eventsFlag, ",") {
-		if ev := strings.ToLower(strings.TrimSpace(raw)); ev != "" {
-			events = append(events, ev)
-		}
-	}
-
-	enabledCopy := enabled
-	cooldownCopy := cooldown
-	maxPerHourCopy := maxPerHour
+	enabledCopy, cooldownCopy, maxPerHourCopy := enabled, cooldown, maxPerHour
 	req := WakeupUpsertRequest{
-		ID:              strings.TrimSpace(id),
-		Name:            strings.TrimSpace(name),
-		TargetType:      t,
-		Enabled:         &enabledCopy,
-		MinSeverity:     strings.ToLower(strings.TrimSpace(minSeverity)),
-		Events:          events,
-		CooldownMinutes: &cooldownCopy,
-		MaxPerHour:      &maxPerHourCopy,
-		IncludeMCPToken: includeMCPToken,
-		RepeatMode:      repeatMode,
-		Config:          cfg,
+		ID: strings.TrimSpace(id), Name: strings.TrimSpace(name), TargetType: t,
+		Enabled: &enabledCopy, MinSeverity: strings.ToLower(strings.TrimSpace(minSeverity)),
+		HostTags: hostTags, Categories: categories, TimeoutSeconds: timeoutSec, PayloadMode: payloadMode,
+		Events: parseWakeupEvents(eventsFlag), CooldownMinutes: &cooldownCopy, MaxPerHour: &maxPerHourCopy,
+		IncludeMCPToken: includeMCPToken, RepeatMode: repeatMode,
+		Config: wakeupConfig(false, nil, target, deliver, token, secret, authHeader, agentID, wakeMode, endpointMode, promptTemplate),
 	}
 	if req.MinSeverity != "" && models.SeverityRank(models.Severity(req.MinSeverity)) == 0 {
 		return WakeupUpsertRequest{}, fmt.Errorf("invalid --min-severity %q (valid: critical, high, medium, low, info)", minSeverity)
@@ -322,6 +363,7 @@ func opsWakeupRequest(id, name, targetType, targetURL, webhookURL, minSeverity, 
 func opsWakeupUpdateRequest(visited map[string]bool, name, targetType, targetURL, webhookURL, minSeverity, eventsFlag string,
 	cooldown, maxPerHour int, includeMCPToken, enabled bool,
 	token, secret, authHeader, agentID, wakeMode, endpointMode string, deliver bool, promptTemplate, repeatMode string,
+	hostTags *map[string]string, categories *[]models.FindingCategory, timeoutSec *int, payloadMode *string,
 ) (WakeupUpdateRequest, error) {
 	var req WakeupUpdateRequest
 	if visited["name"] {
@@ -330,49 +372,14 @@ func opsWakeupUpdateRequest(visited map[string]bool, name, targetType, targetURL
 	}
 	if visited["type"] {
 		t := strings.ToLower(strings.TrimSpace(targetType))
-		switch t {
-		case string(models.WakeupTargetOpenClaw), string(models.WakeupTargetHermes), string(models.WakeupTargetAgentWebhook):
-		default:
+		if !validWakeupTargetType(t) {
 			return WakeupUpdateRequest{}, fmt.Errorf("invalid --type %q (valid: openclaw, hermes, agent_webhook)", targetType)
 		}
 		req.TargetType = &t
 	}
-	if visited["target-url"] || visited["webhook-url"] {
-		target := opsFirstNonEmpty(targetURL, webhookURL)
-		if target == "" {
-			return WakeupUpdateRequest{}, fmt.Errorf("--target-url (or --webhook-url) must not be empty")
-		}
-		req.Config = map[string]string{"url": target}
-	}
-	cfg := func(key, value string) {
-		if req.Config == nil {
-			req.Config = map[string]string{}
-		}
-		req.Config[key] = value
-	}
-	if visited["token"] {
-		cfg("token", strings.TrimSpace(token))
-	}
-	if visited["secret"] {
-		cfg("secret", strings.TrimSpace(secret))
-	}
-	if visited["auth-header"] {
-		cfg("auth_header", strings.TrimSpace(authHeader))
-	}
-	if visited["agent-id"] {
-		cfg("agent_id", strings.TrimSpace(agentID))
-	}
-	if visited["wake-mode"] {
-		cfg("wake_mode", strings.TrimSpace(wakeMode))
-	}
-	if visited["endpoint-mode"] {
-		cfg("endpoint_mode", strings.TrimSpace(endpointMode))
-	}
-	if visited["prompt-template"] {
-		cfg("prompt_template", strings.TrimSpace(promptTemplate))
-	}
-	if visited["deliver"] {
-		cfg("deliver", strconv.FormatBool(deliver))
+	target := opsFirstNonEmpty(targetURL, webhookURL)
+	if (visited["target-url"] || visited["webhook-url"]) && target == "" {
+		return WakeupUpdateRequest{}, fmt.Errorf("--target-url (or --webhook-url) must not be empty")
 	}
 	if visited["min-severity"] {
 		v := strings.ToLower(strings.TrimSpace(minSeverity))
@@ -382,13 +389,8 @@ func opsWakeupUpdateRequest(visited map[string]bool, name, targetType, targetURL
 		req.MinSeverity = &v
 	}
 	if visited["events"] {
-		events := make([]string, 0)
-		for _, raw := range strings.Split(eventsFlag, ",") {
-			if ev := strings.ToLower(strings.TrimSpace(raw)); ev != "" {
-				events = append(events, ev)
-			}
-		}
-		req.Events = &events
+		v := parseWakeupEvents(eventsFlag)
+		req.Events = &v
 	}
 	if visited["cooldown"] {
 		v := cooldown
@@ -410,28 +412,23 @@ func opsWakeupUpdateRequest(visited map[string]bool, name, targetType, targetURL
 		v := enabled
 		req.Enabled = &v
 	}
+	req.HostTags, req.Categories, req.TimeoutSeconds, req.PayloadMode = hostTags, categories, timeoutSec, payloadMode
+	req.Config = wakeupConfig(true, visited, target, deliver, token, secret, authHeader, agentID, wakeMode, endpointMode, promptTemplate)
 	return req, nil
 }
 
 func opsPrintWakeup(w io.Writer, wk models.AgentWakeup) {
-	fmt.Fprintf(w, "  ID:              %s\n", wk.ID)
-	fmt.Fprintf(w, "  Name:            %s\n", wk.Name)
-	fmt.Fprintf(w, "  Type:            %s\n", wk.TargetType)
-	fmt.Fprintf(w, "  Enabled:         %s\n", opsYesNo(wk.Enabled))
-	fmt.Fprintf(w, "  Min severity:    %s\n", wk.MinSeverity)
+	fmt.Fprintf(w, "  ID:              %s\n  Name:            %s\n  Type:            %s\n  Enabled:         %s\n  Min severity:    %s\n", wk.ID, wk.Name, wk.TargetType, opsYesNo(wk.Enabled), wk.MinSeverity)
+	printRouteOptions(w, 17, wk.RouteOptions)
 	events := strings.Join(wk.Events, ", ")
 	if events == "" {
 		events = "all"
 	}
-	fmt.Fprintf(w, "  Events:          %s\n", events)
-	fmt.Fprintf(w, "  Cooldown:        %dm\n", wk.CooldownMinutes)
-	fmt.Fprintf(w, "  Max per hour:    %d\n", wk.MaxPerHour)
 	repeat := wk.RepeatMode
 	if repeat == "" {
 		repeat = models.WakeupRepeatCooldown
 	}
-	fmt.Fprintf(w, "  Repeat:          %s\n", repeat)
-	fmt.Fprintf(w, "  Include MCP token: %s\n", opsYesNo(wk.IncludeMCPToken))
+	fmt.Fprintf(w, "  Events:          %s\n  Cooldown:        %dm\n  Max per hour:    %d\n  Repeat:          %s\n  Include MCP token: %s\n", events, wk.CooldownMinutes, wk.MaxPerHour, repeat, opsYesNo(wk.IncludeMCPToken))
 	if summary := opsConfigSummary(wk.Config); summary != "" {
 		fmt.Fprintf(w, "  Config:          %s\n", summary)
 	}

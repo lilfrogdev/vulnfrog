@@ -221,13 +221,14 @@ type OpenCaseFindings struct {
 }
 
 type CaseFilter struct {
-	HostID   string
-	State    models.CaseState
-	States   []models.CaseState
-	Kind     models.CaseKind
-	Severity models.Severity
-	Cursor   string
-	Limit    int
+	HostID    string
+	State     models.CaseState
+	States    []models.CaseState
+	Kind      models.CaseKind
+	Severity  models.Severity
+	Cursor    string
+	Limit     int
+	OrderByID bool
 }
 
 type CaseBlockedUpdate struct {
@@ -719,6 +720,7 @@ type Store interface {
 	SetCaseChannelDesiredAction(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64) (models.CaseChannelDeliveryState, error)
 	SetCaseChannelDesiredActionWithOutbox(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64, item *models.DeliveryOutboxItem) (models.CaseChannelDeliveryState, error)
 	CompleteCaseAlertDelivery(ctx context.Context, params CompleteCaseAlertDeliveryParams) (models.CaseChannelDeliveryState, error)
+	CancelPendingCaseAlertTriggerFenced(ctx context.Context, workspaceID, caseID, channelID, expectedDedupKey, itemID string, expectedAttempts int, now time.Time) (bool, error)
 	CommitCaseVerification(ctx context.Context, params CommitCaseVerificationParams) (*CommitCaseVerificationResult, error)
 	ListCaseProofs(ctx context.Context, workspaceID, caseID string) ([]models.CaseProof, error)
 	ListWorkspaceVerifiedProofs(ctx context.Context, workspaceID string, limit int) ([]models.CaseProof, error)
@@ -758,6 +760,8 @@ type Store interface {
 	MarkDeliveryRetryOrDeadLetterFenced(ctx context.Context, itemID string, expectedAttempts int, errMsg string, nextAttemptAt time.Time, now time.Time) (bool, error)
 	MarkDeliveryDeadLetterFenced(ctx context.Context, itemID string, expectedAttempts int, errMsg string, now time.Time) error
 	DeferDeliveryFenced(ctx context.Context, itemID string, expectedAttempts int, nextAttemptAt time.Time, now time.Time) error
+	RequeueDeliveryFenced(ctx context.Context, itemID string, expectedAttempts int, nextAttemptAt, now time.Time) error
+	CancelDeliveryFenced(ctx context.Context, itemID string, expectedAttempts int) error
 	HasDeliveryDedupeKey(ctx context.Context, workspaceID, dedupeKey string) (bool, error)
 	WakeDeferredDeliveriesByKind(ctx context.Context, workspaceID, kind string, now time.Time) error
 	ListDeadLetterDeliveries(ctx context.Context, workspaceID string, limit int) ([]models.DeliveryOutboxItem, error)

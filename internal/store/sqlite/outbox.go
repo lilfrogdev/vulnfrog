@@ -289,6 +289,29 @@ func (s *SQLiteStore) MarkDeliveryDeadLetterFenced(ctx context.Context, itemID s
 	return tx.Commit()
 }
 
+func (s *SQLiteStore) RequeueDeliveryFenced(ctx context.Context, itemID string, expectedAttempts int, nextAttemptAt, now time.Time) error {
+	if itemID == "" || expectedAttempts <= 0 {
+		return store.ErrNotFound
+	}
+	return notFoundIfEmpty(s.db.ExecContext(ctx, `UPDATE delivery_outbox SET status = 'pending', lease_until = NULL, attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, next_attempt_at = ?, updated_at = ? WHERE id = ? AND status = 'leased' AND attempts = ?`, formatTime(nextAttemptAt), formatTime(now), itemID, expectedAttempts))
+}
+
+func (s *SQLiteStore) CancelDeliveryFenced(ctx context.Context, itemID string, expectedAttempts int) error {
+	if itemID == "" || expectedAttempts <= 0 {
+		return store.ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM delivery_outbox WHERE id = ? AND status = 'leased' AND attempts = ?`, itemID, expectedAttempts)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
 func (s *SQLiteStore) CountPendingDeliveriesByKind(ctx context.Context) (map[string]int, error) {
 	rows, err := s.reader().QueryContext(ctx,
 		`SELECT kind, COUNT(*) FROM delivery_outbox WHERE status IN ('pending','leased') GROUP BY kind`)

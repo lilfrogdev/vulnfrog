@@ -203,7 +203,7 @@ func recordStorm(ctx context.Context, s *SQLiteStore, table string, workspaceID,
 			paused = true
 			return nil
 		}
-		if state.StormBucketMs == 0 || nowMs-state.StormBucketMs >= windowMs {
+		if state.StormPausedUntilMs > 0 || state.StormBucketMs == 0 || nowMs-state.StormBucketMs >= windowMs {
 			state.StormBucketMs = nowMs
 			state.StormCount = 0
 		}

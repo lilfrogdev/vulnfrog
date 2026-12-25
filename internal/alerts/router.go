@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/keylock"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
@@ -58,18 +60,19 @@ type AlertPayload struct {
 }
 
 type CaseAlertOutboxPayload struct {
-	ChannelID   string          `json:"channel_id"`
-	CaseID      string          `json:"case_id"`
-	HostID      string          `json:"host_id"`
-	Hostname    string          `json:"hostname"`
-	Episode     int             `json:"episode"`
-	Action      string          `json:"action"`
-	DedupKey    string          `json:"dedup_key"`
-	Severity    models.Severity `json:"severity"`
-	Title       string          `json:"title"`
-	Description string          `json:"description,omitempty"`
-	URL         string          `json:"url,omitempty"`
-	Escalation  bool            `json:"escalation,omitempty"`
+	ChannelID            string          `json:"channel_id"`
+	CaseID               string          `json:"case_id"`
+	HostID               string          `json:"host_id"`
+	Hostname             string          `json:"hostname"`
+	Episode              int             `json:"episode"`
+	Action               string          `json:"action"`
+	DedupKey             string          `json:"dedup_key"`
+	Severity             models.Severity `json:"severity"`
+	Title                string          `json:"title"`
+	Description          string          `json:"description,omitempty"`
+	URL                  string          `json:"url,omitempty"`
+	Escalation           bool            `json:"escalation,omitempty"`
+	EscalationFindingIDs []string        `json:"escalation_finding_ids,omitempty"`
 }
 
 type Router struct {
@@ -93,16 +96,11 @@ func NewRouterWithTLS(st store.Store, httpClient *http.Client, tlsMinVersion uin
 		tlsMinVersion = tls.VersionTLS12
 	}
 	if httpClient == nil {
-		httpClient = netutil.DefaultWebhookEgressPolicy().Client(10*time.Second, netutil.ClientTLSConfigWithMinVersion(tlsMinVersion))
+		httpClient = netutil.DefaultWebhookEgressPolicy().Client(30*time.Second, netutil.ClientTLSConfigWithMinVersion(tlsMinVersion))
 	}
 	return &Router{
-		st:             st,
-		httpClient:     httpClient,
-		tlsMinVersion:  tlsMinVersion,
-		now:            time.Now,
-		stormWindow:    DefaultStormWindow,
-		stormThreshold: DefaultStormThreshold,
-		stormPause:     DefaultStormPause,
+		st: st, httpClient: httpClient, tlsMinVersion: tlsMinVersion, now: time.Now,
+		stormWindow: DefaultStormWindow, stormThreshold: DefaultStormThreshold, stormPause: DefaultStormPause,
 	}
 }
 
@@ -190,34 +188,42 @@ func SanitizeCaseBaseURL(raw string) string {
 	return strings.TrimRight(u.String(), "/")
 }
 
+func positive[T ~int | ~int64](v, def T) T {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
 func (r *Router) stormSettings() (time.Duration, int, time.Duration) {
-	window := r.stormWindow
-	if window <= 0 {
-		window = DefaultStormWindow
+	return positive(r.stormWindow, DefaultStormWindow), positive(r.stormThreshold, DefaultStormThreshold), positive(r.stormPause, DefaultStormPause)
+}
+
+func (r *Router) stormSettingsFor(policy models.Policy) (time.Duration, int, time.Duration) {
+	if policy.Storm != nil {
+		return notification.EffectiveStormPolicy(&policy)
 	}
-	threshold := r.stormThreshold
-	if threshold <= 0 {
-		threshold = DefaultStormThreshold
-	}
-	pause := r.stormPause
-	if pause <= 0 {
-		pause = DefaultStormPause
-	}
-	return window, threshold, pause
+	return r.stormSettings()
 }
 
 func alertSeverityThreshold(ch models.AlertChannel, policy models.Policy) models.Severity {
-	if ch.MinSeverity != "" {
-		return ch.MinSeverity
+	return notification.EffectiveThreshold(ch.MinSeverity, policy.DefaultAlertSeverity, policy.MinAlertSeverity, policy.EnforceMinAlertSeverity)
+}
+
+func effectiveCooldownMinutes(ch models.AlertChannel, policy models.Policy) int {
+	if ch.CooldownMinutes != nil {
+		return *ch.CooldownMinutes
 	}
-	switch {
-	case models.ValidAlertSeverity(policy.DefaultAlertSeverity):
-		return policy.DefaultAlertSeverity
-	case policy.MinAlertSeverity != "":
-		return policy.MinAlertSeverity
-	default:
-		return models.SeverityHigh
+	return policy.AlertCooldownMinutes
+}
+
+func (r *Router) clientForTimeout(timeout time.Duration) *http.Client {
+	if r.httpClient != nil && r.httpClient.Timeout > 0 && timeout > r.httpClient.Timeout {
+		c := *r.httpClient
+		c.Timeout = 0
+		return &c
 	}
+	return r.httpClient
 }
 
 func caseAlertOutboxDedupeKey(channelID, caseID string, episode int, action string) string {
@@ -329,17 +335,17 @@ func caseTargetLabel(c models.Case) string {
 	return string(c.Kind)
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func caseAlertHostname(c models.Case, host models.Host) string {
-	if c.Hostname != "" {
-		return c.Hostname
-	}
-	if host.Hostname != "" {
-		return host.Hostname
-	}
-	if host.ID != "" {
-		return host.ID
-	}
-	return c.HostID
+	return firstNonEmpty(c.Hostname, host.Hostname, host.ID, c.HostID)
 }
 
 func caseAlertTitle(c models.Case, hostname, action string) string {
@@ -376,17 +382,8 @@ func buildCaseAlertPayloadWithDedup(workspaceID string, host models.Host, c mode
 		dedupKey = CasePagerDutyDedupKey(workspaceID, channelID, c.ID, episode)
 	}
 	return CaseAlertOutboxPayload{
-		ChannelID:   channelID,
-		CaseID:      c.ID,
-		HostID:      host.ID,
-		Hostname:    hostname,
-		Episode:     episode,
-		Action:      action,
-		DedupKey:    dedupKey,
-		Severity:    c.Severity,
-		Title:       title,
-		Description: description,
-		URL:         caseURL,
+		ChannelID: channelID, CaseID: c.ID, HostID: host.ID, Hostname: hostname, Episode: episode,
+		Action: action, DedupKey: dedupKey, Severity: c.Severity, Title: title, Description: description, URL: caseURL,
 	}
 }
 
@@ -396,47 +393,34 @@ func newCaseAlertOutboxItem(workspaceID, dedupeKey string, payload CaseAlertOutb
 		return models.DeliveryOutboxItem{}, err
 	}
 	return models.DeliveryOutboxItem{
-		WorkspaceID:   workspaceID,
-		Kind:          models.DeliveryKindCaseAlert,
-		DedupeKey:     dedupeKey,
-		PayloadJSON:   string(data),
-		Attempts:      0,
-		NextAttemptAt: now,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		WorkspaceID: workspaceID, Kind: models.DeliveryKindCaseAlert, DedupeKey: dedupeKey, PayloadJSON: string(data),
+		Attempts: 0, NextAttemptAt: now, CreatedAt: now, UpdatedAt: now,
 	}, nil
 }
 
-func (r *Router) enqueueCaseAlertDedupe(ctx context.Context, workspaceID, channelID string, c models.Case, action string, payload CaseAlertOutboxPayload, now time.Time, dedupeKey string) (bool, error) {
+func (r *Router) enqueueCaseAlertDedupe(ctx context.Context, workspaceID, channelID string, c models.Case, action string, payload CaseAlertOutboxPayload, now time.Time, dedupeKey string, maxAttempts int) (bool, error) {
 	item, err := newCaseAlertOutboxItem(workspaceID, dedupeKey, payload, now)
 	if err != nil {
 		return false, err
 	}
+	item.MaxAttempts = max(item.MaxAttempts, maxAttempts)
 	return r.st.EnqueueDelivery(ctx, item)
 }
 
-func (r *Router) enqueueCaseAlert(ctx context.Context, workspaceID, channelID string, c models.Case, action string, payload CaseAlertOutboxPayload, now time.Time) error {
-	_, err := r.enqueueCaseAlertDedupe(ctx, workspaceID, channelID, c, action, payload, now, caseAlertOutboxDedupeKey(channelID, c.ID, c.Episode, action))
+func (r *Router) enqueueCaseAlert(ctx context.Context, workspaceID, channelID string, c models.Case, action string, payload CaseAlertOutboxPayload, now time.Time, maxAttempts int) error {
+	_, err := r.enqueueCaseAlertDedupe(ctx, workspaceID, channelID, c, action, payload, now, caseAlertOutboxDedupeKey(channelID, c.ID, c.Episode, action), maxAttempts)
 	return err
 }
 
-func (r *Router) enqueueStormPauseSummary(ctx context.Context, workspaceID string, ch models.AlertChannel, host models.Host, now time.Time, storm models.StormState, baseURL string, window time.Duration, threshold int, pause time.Duration) error {
-	hostname := host.Hostname
-	if hostname == "" {
-		hostname = host.ID
-	}
+func (r *Router) enqueueStormPauseSummary(ctx context.Context, workspaceID string, ch models.AlertChannel, host models.Host, now time.Time, storm models.StormState, baseURL string, policy models.Policy, window time.Duration, threshold int, pause time.Duration) error {
+	hostname := firstNonEmpty(host.Hostname, host.ID)
 	payload := AlertPayload{
-		WorkspaceID: workspaceID,
-		HostID:      host.ID,
-		Hostname:    hostname,
-		Fingerprint: "alert-storm:" + ch.ID,
+		WorkspaceID: workspaceID, HostID: host.ID, Hostname: hostname, Fingerprint: "alert-storm:" + ch.ID,
 		Title:       "Alert storm detected",
 		Description: fmt.Sprintf("%s exceeded %d alerts in %s; further triggers are paused for %s.", ch.Name, threshold, window, pause),
 		Remediation: "Investigate the source of the alert burst before the pause expires.",
-		URL:         joinURL(SanitizeCaseBaseURL(baseURL), "/settings/alerts"),
-		Severity:    models.SeverityHigh,
-		RuleID:      "alert-storm-pause",
-		SentAt:      now,
+		URL:         joinURL(SanitizeCaseBaseURL(baseURL), "/settings/alerts"), Severity: models.SeverityHigh,
+		RuleID: "alert-storm-pause", SentAt: now,
 	}
 	payload = scrubAlertPayload(payload)
 	data, err := json.Marshal(AlertOutboxPayload{ChannelID: ch.ID, HostID: host.ID, Payload: payload})
@@ -445,19 +429,14 @@ func (r *Router) enqueueStormPauseSummary(ctx context.Context, workspaceID strin
 	}
 	dedupe := "case_alert:storm:" + ch.ID + ":" + strconv.FormatInt(storm.StormBucketMs, 10)
 	_, err = r.st.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
-		WorkspaceID:   workspaceID,
-		Kind:          models.DeliveryKindAlert,
-		DedupeKey:     dedupe,
-		PayloadJSON:   string(data),
-		Attempts:      0,
-		NextAttemptAt: now,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		WorkspaceID: workspaceID, Kind: models.DeliveryKindAlert, DedupeKey: dedupe, PayloadJSON: string(data),
+		Attempts: 0, MaxAttempts: notification.EffectiveMaxAttempts(&policy),
+		NextAttemptAt: now, CreatedAt: now, UpdatedAt: now,
 	})
 	return err
 }
 
-func buildCaseActionOutboxItems(workspaceID string, host models.Host, c models.Case, action, baseURL string, now time.Time, eligible func(models.CaseChannelDeliveryState) bool) []models.DeliveryOutboxItem {
+func buildCaseActionOutboxItems(workspaceID string, host models.Host, c models.Case, action, baseURL string, now time.Time, maxAttempts int, eligible func(models.CaseChannelDeliveryState) bool) []models.DeliveryOutboxItem {
 	channelIDs := make([]string, 0, len(c.DeliveryState))
 	for channelID, state := range c.DeliveryState {
 		if eligible(state) {
@@ -467,75 +446,96 @@ func buildCaseActionOutboxItems(workspaceID string, host models.Host, c models.C
 	sort.Strings(channelIDs)
 	items := make([]models.DeliveryOutboxItem, 0, len(channelIDs))
 	for _, channelID := range channelIDs {
-		payload := buildCaseAlertPayload(workspaceID, host, c, channelID, action, baseURL)
-		item, err := newCaseAlertOutboxItem(workspaceID, caseAlertOutboxDedupeKey(channelID, c.ID, c.Episode, action), payload, now)
-		if err != nil {
-			continue
+		item := BuildCaseChannelOutboxItemWithMaxAttempts(workspaceID, host, c, channelID, action, baseURL, now, maxAttempts)
+		if item != nil {
+			items = append(items, *item)
 		}
-		items = append(items, item)
 	}
 	return items
 }
 
 func BuildCaseResolveOutboxItems(workspaceID string, host models.Host, c models.Case, baseURL string, now time.Time) []models.DeliveryOutboxItem {
-	return buildCaseActionOutboxItems(workspaceID, host, c, CaseAlertActionResolve, baseURL, now, func(state models.CaseChannelDeliveryState) bool {
-		if state.Resolved {
-			return false
-		}
-		return state.Triggered || state.TriggerAttempted || state.DesiredAction == CaseAlertActionTrigger || state.DesiredAction == CaseAlertActionAcknowledge || state.DesiredAction == CaseAlertActionResolve
+	return BuildCaseResolveOutboxItemsWithMaxAttempts(workspaceID, host, c, baseURL, now, 0)
+}
+
+func BuildCaseResolveOutboxItemsWithMaxAttempts(workspaceID string, host models.Host, c models.Case, baseURL string, now time.Time, maxAttempts int) []models.DeliveryOutboxItem {
+	return buildCaseActionOutboxItems(workspaceID, host, c, CaseAlertActionResolve, baseURL, now, maxAttempts, func(state models.CaseChannelDeliveryState) bool {
+		return !state.Resolved && (state.Triggered || state.TriggerAttempted || state.DesiredAction == CaseAlertActionTrigger || state.DesiredAction == CaseAlertActionAcknowledge || state.DesiredAction == CaseAlertActionResolve)
 	})
 }
 
 func BuildCaseChannelOutboxItem(workspaceID string, host models.Host, c models.Case, channelID, action, baseURL string, now time.Time) *models.DeliveryOutboxItem {
+	return BuildCaseChannelOutboxItemWithMaxAttempts(workspaceID, host, c, channelID, action, baseURL, now, 0)
+}
+
+func BuildCaseChannelOutboxItemWithMaxAttempts(workspaceID string, host models.Host, c models.Case, channelID, action, baseURL string, now time.Time, maxAttempts int) *models.DeliveryOutboxItem {
 	payload := buildCaseAlertPayload(workspaceID, host, c, channelID, action, baseURL)
 	item, err := newCaseAlertOutboxItem(workspaceID, caseAlertOutboxDedupeKey(channelID, c.ID, c.Episode, action), payload, now)
 	if err != nil {
 		return nil
 	}
+	item.MaxAttempts = max(item.MaxAttempts, maxAttempts)
 	return &item
 }
 
 func BuildCaseAcknowledgeOutboxItems(workspaceID string, host models.Host, c models.Case, baseURL string, now time.Time) []models.DeliveryOutboxItem {
-	return buildCaseActionOutboxItems(workspaceID, host, c, CaseAlertActionAcknowledge, baseURL, now, func(state models.CaseChannelDeliveryState) bool {
+	return buildCaseActionOutboxItems(workspaceID, host, c, CaseAlertActionAcknowledge, baseURL, now, 0, func(state models.CaseChannelDeliveryState) bool {
 		return !state.Acknowledged && !state.Resolved && state.DesiredAction != CaseAlertActionResolve && (state.Triggered || state.DesiredAction == CaseAlertActionTrigger)
 	})
 }
 
 func (r *Router) DispatchCaseEvent(ctx context.Context, workspaceID string, host models.Host, c models.Case, action string, policy models.Policy, baseURL string) error {
+	return r.DispatchCaseEventForChannel(ctx, workspaceID, host, c, action, policy, baseURL, "")
+}
+
+func (r *Router) DispatchCaseEventForChannel(ctx context.Context, workspaceID string, host models.Host, c models.Case, action string, policy models.Policy, baseURL, channelID string) error {
 	switch action {
 	case CaseAlertActionTrigger, CaseAlertActionAcknowledge, CaseAlertActionResolve:
 	default:
 		return fmt.Errorf("unsupported case alert action %q", action)
 	}
-	channels, err := r.st.ListAlertChannels(ctx, workspaceID)
-	if err != nil {
-		return err
+	var channels []models.AlertChannel
+	if channelID != "" {
+		ch, err := r.st.GetAlertChannel(ctx, workspaceID, channelID)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && ch == nil) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		channels = []models.AlertChannel{*ch}
+	} else {
+		var err error
+		channels, err = r.st.ListAlertChannels(ctx, workspaceID)
+		if err != nil {
+			return err
+		}
 	}
 	if fresh, ferr := r.st.GetCase(ctx, workspaceID, c.ID); ferr == nil && fresh != nil {
 		c = *fresh
 	}
 	now := r.now()
-	effectiveSeverity := c.Severity
+	var openRes store.OpenCaseFindings
 	if action == CaseAlertActionTrigger {
-		inMaint, err := IsHostInMaintenance(ctx, r.st, workspaceID, host, now)
-		if err != nil {
-			return err
-		}
-		if inMaint {
+		if c.State == models.CaseStateVerified || c.State == models.CaseStateClosed || c.State == models.CaseStateAcceptedRisk || c.ClosedMs != nil || c.DetachedMs != nil {
 			return nil
 		}
-		openRes, err := r.st.LoadOpenCaseFindings(ctx, workspaceID, c.ID)
+		if inMaint, err := IsHostInMaintenance(ctx, r.st, workspaceID, host, now); err != nil {
+			return err
+		} else if inMaint {
+			return nil
+		}
+		res, err := r.st.LoadOpenCaseFindings(ctx, workspaceID, c.ID)
 		if err != nil {
 			return err
 		}
-		if openRes.ActiveLinkCount > 0 {
-			if len(openRes.Findings) == 0 {
-				return nil
-			}
-			effectiveSeverity = openRes.MaxSeverity
+		openRes = res
+		if openRes.ActiveLinkCount > 0 && len(openRes.Findings) == 0 {
+			return nil
 		}
 	}
-	window, threshold, pause := r.stormSettings()
+	window, threshold, pause := r.stormSettingsFor(policy)
+	maxAttempts := notification.EffectiveMaxAttempts(&policy)
 	for _, ch := range channels {
 		if !ch.Enabled {
 			continue
@@ -544,32 +544,63 @@ func (r *Router) DispatchCaseEvent(ctx context.Context, workspaceID string, host
 		dedupKey := CasePagerDutyDedupKey(workspaceID, ch.ID, c.ID, c.Episode)
 		switch action {
 		case CaseAlertActionTrigger:
-			if models.SeverityRank(effectiveSeverity) < models.SeverityRank(alertSeverityThreshold(ch, policy)) {
+			if !notification.MatchesHostTags(ch.HostTags, host.Tags) {
 				continue
 			}
-			if state.Triggered || state.DesiredAction == CaseAlertActionTrigger || state.DesiredAction == CaseAlertActionAcknowledge || state.DesiredAction == CaseAlertActionResolve {
-				continue
-			}
-			paused, justPaused, storm, err := r.st.RecordAlertChannelStorm(ctx, workspaceID, ch.ID, now, window, threshold, pause)
-			if err != nil {
-				return err
-			}
-			if paused {
-				if justPaused {
-					if err := r.enqueueStormPauseSummary(ctx, workspaceID, ch, host, now, storm, baseURL, window, threshold, pause); err != nil {
-						return err
-					}
+			targetSeverity := c.Severity
+			if openRes.ActiveLinkCount > 0 || len(openRes.Findings) > 0 {
+				eligible := notification.FilterFindings(ch.RouteOptions, host.Tags, openRes.Findings)
+				if len(eligible) == 0 {
+					continue
 				}
+				targetSeverity = notification.MaxSeverity(eligible)
+			} else if len(ch.Categories) > 0 {
 				continue
 			}
-			payload := buildCaseAlertPayloadWithDedup(workspaceID, host, c, ch.ID, CaseAlertActionTrigger, baseURL, c.Episode, dedupKey)
-			payload.Severity = effectiveSeverity
-			payload.Description = fmt.Sprintf("Case %s (%s) is %s with severity %s.", c.ID, string(c.Kind), string(c.State), effectiveSeverity)
-			triggerItem, err := newCaseAlertOutboxItem(workspaceID, caseAlertOutboxDedupeKey(ch.ID, c.ID, c.Episode, CaseAlertActionTrigger), payload, now)
-			if err != nil {
-				return err
+			if models.SeverityRank(targetSeverity) < models.SeverityRank(alertSeverityThreshold(ch, policy)) {
+				continue
 			}
-			if _, err := r.st.SetCaseChannelDesiredActionWithOutbox(ctx, workspaceID, c.ID, ch.ID, CaseAlertActionTrigger, dedupKey, now.UTC().UnixMilli(), &triggerItem); err != nil {
+			unlock := r.lockIncident(workspaceID, c.ID, ch.ID)
+			if err := func() error {
+				defer unlock()
+				fresh, ferr := r.st.GetCase(ctx, workspaceID, c.ID)
+				if ferr != nil && !errors.Is(ferr, store.ErrNotFound) {
+					return ferr
+				}
+				if ferr != nil || fresh == nil || fresh.State == models.CaseStateVerified || fresh.State == models.CaseStateClosed || fresh.State == models.CaseStateAcceptedRisk || fresh.ClosedMs != nil || fresh.DetachedMs != nil {
+					return nil
+				}
+				st := fresh.DeliveryState[ch.ID]
+				if st.Triggered || st.DesiredAction == CaseAlertActionResolve {
+					return nil
+				}
+				outboxKey := caseAlertOutboxDedupeKey(ch.ID, c.ID, fresh.Episode, CaseAlertActionTrigger)
+				if exists, herr := r.st.HasDeliveryDedupeKey(ctx, workspaceID, outboxKey); herr != nil {
+					return herr
+				} else if exists {
+					return nil
+				}
+				paused, justPaused, storm, serr := r.st.RecordAlertChannelStorm(ctx, workspaceID, ch.ID, now, window, threshold, pause)
+				if serr != nil {
+					return serr
+				}
+				if paused && justPaused {
+					return r.enqueueStormPauseSummary(ctx, workspaceID, ch, host, now, storm, baseURL, policy, window, threshold, pause)
+				}
+				if paused {
+					return nil
+				}
+				payload := buildCaseAlertPayloadWithDedup(workspaceID, host, *fresh, ch.ID, CaseAlertActionTrigger, baseURL, fresh.Episode, dedupKey)
+				payload.Severity = targetSeverity
+				payload.Description = fmt.Sprintf("Case %s (%s) is %s with severity %s.", fresh.ID, string(fresh.Kind), string(fresh.State), targetSeverity)
+				triggerItem, terr := newCaseAlertOutboxItem(workspaceID, outboxKey, payload, now)
+				if terr != nil {
+					return terr
+				}
+				triggerItem.MaxAttempts = maxAttempts
+				_, terr = r.st.SetCaseChannelDesiredActionWithOutbox(ctx, workspaceID, fresh.ID, ch.ID, CaseAlertActionTrigger, dedupKey, now.UTC().UnixMilli(), &triggerItem)
+				return terr
+			}(); err != nil {
 				return err
 			}
 		case CaseAlertActionAcknowledge:
@@ -584,11 +615,10 @@ func (r *Router) DispatchCaseEvent(ctx context.Context, workspaceID string, host
 				return err
 			}
 			if !updated.Triggered || updated.Resolved || updated.Acknowledged {
-				// Trigger is still in flight; delivery reconciliation will enqueue acknowledge.
 				continue
 			}
 			payload := buildCaseAlertPayloadWithDedup(workspaceID, host, c, ch.ID, CaseAlertActionAcknowledge, baseURL, c.Episode, dedupKey)
-			if err := r.enqueueCaseAlert(ctx, workspaceID, ch.ID, c, CaseAlertActionAcknowledge, payload, now); err != nil {
+			if err := r.enqueueCaseAlert(ctx, workspaceID, ch.ID, c, CaseAlertActionAcknowledge, payload, now, maxAttempts); err != nil {
 				return err
 			}
 		case CaseAlertActionResolve:
@@ -602,18 +632,17 @@ func (r *Router) DispatchCaseEvent(ctx context.Context, workspaceID string, host
 			if err != nil {
 				return err
 			}
-			caseClosed := c.State == models.CaseStateVerified || c.State == models.CaseStateClosed || c.ClosedMs != nil || c.DetachedMs != nil
+			caseClosed := c.State == models.CaseStateVerified || c.State == models.CaseStateClosed || c.State == models.CaseStateAcceptedRisk || c.ClosedMs != nil || c.DetachedMs != nil
 			if (!updated.Triggered && !(updated.TriggerAttempted && caseClosed)) || updated.Resolved {
-				// Trigger is still in flight; delivery reconciliation will enqueue resolve.
 				continue
 			}
 			payload := buildCaseAlertPayloadWithDedup(workspaceID, host, c, ch.ID, CaseAlertActionResolve, baseURL, c.Episode, dedupKey)
-			inserted, err := r.enqueueCaseAlertDedupe(ctx, workspaceID, ch.ID, c, CaseAlertActionResolve, payload, now, caseAlertOutboxDedupeKey(ch.ID, c.ID, c.Episode, CaseAlertActionResolve))
+			inserted, err := r.enqueueCaseAlertDedupe(ctx, workspaceID, ch.ID, c, CaseAlertActionResolve, payload, now, caseAlertOutboxDedupeKey(ch.ID, c.ID, c.Episode, CaseAlertActionResolve), maxAttempts)
 			if err != nil {
 				return err
 			}
 			if !inserted {
-				if _, err := r.enqueueCaseAlertDedupe(ctx, workspaceID, ch.ID, c, CaseAlertActionResolve, payload, now, caseAlertReconciledOutboxDedupeKey(ch.ID, c.ID, c.Episode, CaseAlertActionResolve)); err != nil {
+				if _, err := r.enqueueCaseAlertDedupe(ctx, workspaceID, ch.ID, c, CaseAlertActionResolve, payload, now, caseAlertReconciledOutboxDedupeKey(ch.ID, c.ID, c.Episode, CaseAlertActionResolve), maxAttempts); err != nil {
 					return err
 				}
 			}
@@ -629,7 +658,7 @@ func (r *Router) DispatchCaseEscalation(ctx context.Context, workspaceID string,
 			open = append(open, f)
 		}
 	}
-	if len(open) == 0 || c.State == models.CaseStateClosed || c.ClosedMs != nil || c.DetachedMs != nil {
+	if len(open) == 0 || c.State == models.CaseStateClosed || c.State == models.CaseStateAcceptedRisk || c.ClosedMs != nil || c.DetachedMs != nil {
 		return nil
 	}
 	channels, err := r.st.ListAlertChannels(ctx, workspaceID)
@@ -639,28 +668,25 @@ func (r *Router) DispatchCaseEscalation(ctx context.Context, workspaceID string,
 	if fresh, ferr := r.st.GetCase(ctx, workspaceID, c.ID); ferr == nil && fresh != nil {
 		c = *fresh
 	}
-	if c.State == models.CaseStateClosed || c.ClosedMs != nil || c.DetachedMs != nil {
+	if c.State == models.CaseStateClosed || c.State == models.CaseStateAcceptedRisk || c.ClosedMs != nil || c.DetachedMs != nil {
 		return nil
 	}
 	now := r.now()
-	inMaint, err := IsHostInMaintenance(ctx, r.st, workspaceID, host, now)
-	if err != nil {
+	if inMaint, err := IsHostInMaintenance(ctx, r.st, workspaceID, host, now); err != nil {
 		return err
-	}
-	if inMaint {
+	} else if inMaint {
 		return nil
 	}
-	var escalationSeverity models.Severity
-	for _, f := range open {
-		if models.SeverityRank(f.Severity) > models.SeverityRank(escalationSeverity) {
-			escalationSeverity = f.Severity
-		}
-	}
-	escalationHash := escalationFingerprintHash(open)
+	maxAttempts := notification.EffectiveMaxAttempts(&policy)
 	for _, ch := range channels {
 		if !ch.Enabled {
 			continue
 		}
+		eligible := notification.FilterFindings(ch.RouteOptions, host.Tags, open)
+		if len(eligible) == 0 {
+			continue
+		}
+		escalationSeverity := notification.MaxSeverity(eligible)
 		if models.SeverityRank(escalationSeverity) < models.SeverityRank(alertSeverityThreshold(ch, policy)) {
 			continue
 		}
@@ -668,16 +694,22 @@ func (r *Router) DispatchCaseEscalation(ctx context.Context, workspaceID string,
 		if state.Resolved {
 			continue
 		}
+		escalationHash := escalationFingerprintHash(eligible)
 		dedupKey := CasePagerDutyDedupKey(workspaceID, ch.ID, c.ID, c.Episode)
 		payload := buildCaseAlertPayloadWithDedup(workspaceID, host, c, ch.ID, CaseAlertActionTrigger, baseURL, c.Episode, dedupKey)
 		payload.Severity = escalationSeverity
 		payload.Title = "Case escalated: " + caseTargetLabel(c)
-		payload.Description = fmt.Sprintf("Case %s escalated with %d open finding(s); max severity %s.", c.ID, len(open), escalationSeverity)
+		payload.Description = fmt.Sprintf("Case %s escalated with %d open finding(s); max severity %s.", c.ID, len(eligible), escalationSeverity)
 		payload.Escalation = true
+		payload.EscalationFindingIDs = make([]string, 0, len(eligible))
+		for _, f := range eligible {
+			payload.EscalationFindingIDs = append(payload.EscalationFindingIDs, f.ID)
+		}
 		item, err := newCaseAlertOutboxItem(workspaceID, caseAlertEscalationOutboxDedupeKey(ch.ID, c.ID, c.Episode, escalationHash), payload, now)
 		if err != nil {
 			return err
 		}
+		item.MaxAttempts = maxAttempts
 		if _, err := r.st.SetCaseChannelDesiredActionWithOutbox(ctx, workspaceID, c.ID, ch.ID, CaseAlertActionTrigger, dedupKey, now.UTC().UnixMilli(), &item); err != nil {
 			return err
 		}
@@ -718,7 +750,7 @@ func (r *Router) DispatchFindings(ctx context.Context, workspaceID string, host 
 		}
 		for _, f := range resolved.Unassociated {
 			payload := findingAlert(workspaceID, host, f, baseURL, r.now())
-			if ev := r.dispatch(ctx, ch, host, payload, policy); ev != nil {
+			if ev := r.dispatch(ctx, ch, host, payload, policy, baseURL, f.ID); ev != nil {
 				events = append(events, *ev)
 			}
 		}
@@ -738,28 +770,19 @@ func (r *Router) DispatchHostOffline(ctx context.Context, workspaceID string, ho
 	} else if inMaint {
 		return nil
 	}
-	hostname := host.Hostname
-	if hostname == "" {
-		hostname = host.ID
-	}
+	hostname := firstNonEmpty(host.Hostname, host.ID)
 	payload := AlertPayload{
-		WorkspaceID: workspaceID,
-		HostID:      host.ID,
-		Hostname:    hostname,
-		Fingerprint: "host-offline:" + host.ID,
-		Title:       "Host offline: " + hostname,
-		Description: fmt.Sprintf("%s has stopped sending heartbeats.", hostname),
+		WorkspaceID: workspaceID, HostID: host.ID, Hostname: hostname, Fingerprint: "host-offline:" + host.ID,
+		Title: "Host offline: " + hostname, Description: fmt.Sprintf("%s has stopped sending heartbeats.", hostname),
 		Remediation: "Check that the host is powered on and the Vulnfrog agent is running.",
-		URL:         joinURL(baseURL, "/hosts/"+host.ID),
-		Severity:    models.SeverityHigh,
-		SentAt:      now,
+		URL:         joinURL(baseURL, "/hosts/"+host.ID), Severity: models.SeverityHigh, SentAt: now,
 	}
 	var events []models.AlertEvent
 	for _, ch := range channels {
 		if !ch.Enabled {
 			continue
 		}
-		if ev := r.dispatch(ctx, ch, host, payload, policy); ev != nil {
+		if ev := r.dispatch(ctx, ch, host, payload, policy, baseURL, ""); ev != nil {
 			events = append(events, *ev)
 		}
 	}
@@ -768,52 +791,56 @@ func (r *Router) DispatchHostOffline(ctx context.Context, workspaceID string, ho
 
 func (r *Router) TestChannel(ctx context.Context, workspaceID string, ch models.AlertChannel, baseURL string) error {
 	payload := AlertPayload{
-		WorkspaceID: workspaceID,
-		Hostname:    "vulnfrog-test",
-		Fingerprint: "test:" + ch.ID,
+		WorkspaceID: workspaceID, Hostname: "vulnfrog-test", Fingerprint: "test:" + ch.ID,
 		Title:       "Vulnfrog test notification",
 		Description: "This is a test notification from Vulnfrog. If you can read this, the channel is configured correctly.",
-		Remediation: "No action required.",
-		URL:         joinURL(baseURL, "/settings/alerts"),
-		Severity:    models.SeverityInfo,
-		Category:    models.CategoryExposure,
-		RuleID:      "test-alert",
-		SentAt:      r.now(),
+		Remediation: "No action required.", URL: joinURL(baseURL, "/settings/alerts"), Severity: models.SeverityInfo,
+		Category: models.CategoryExposure, RuleID: "test-alert", SentAt: r.now(),
 	}
 	payload = scrubAlertPayload(payload)
 	_, err := r.sendAndRecordAlert(ctx, ch, "", payload, payload.SentAt)
 	return err
 }
 
-func (r *Router) dispatch(ctx context.Context, ch models.AlertChannel, host models.Host, payload AlertPayload, policy models.Policy) *models.AlertEvent {
+func (r *Router) dispatch(ctx context.Context, ch models.AlertChannel, host models.Host, payload AlertPayload, policy models.Policy, baseURL, findingID string) *models.AlertEvent {
 	payload = scrubAlertPayload(payload)
-	threshold := alertSeverityThreshold(ch, policy)
-	if models.SeverityRank(payload.Severity) < models.SeverityRank(threshold) {
+	if !notification.MatchesHostTags(ch.HostTags, host.Tags) {
+		return nil
+	}
+	if !notification.MatchesCategory(ch.Categories, payload.Category) {
+		return nil
+	}
+	if models.SeverityRank(payload.Severity) < models.SeverityRank(alertSeverityThreshold(ch, policy)) {
 		return nil
 	}
 	now := r.now()
-	lastSent, err := r.st.GetLastAlertSentAt(ctx, payload.WorkspaceID, ch.ID, payload.Fingerprint)
-	if err == nil && lastSent != nil && policy.AlertCooldownMinutes > 0 {
-		if now.Sub(*lastSent) < time.Duration(policy.AlertCooldownMinutes)*time.Minute {
+	cooldownMins := effectiveCooldownMinutes(ch, policy)
+	if cooldownMins > 0 {
+		lastSent, err := r.st.GetLastAlertSentAt(ctx, payload.WorkspaceID, ch.ID, payload.Fingerprint)
+		if err == nil && lastSent != nil && now.Sub(*lastSent) < time.Duration(cooldownMins)*time.Minute {
 			return nil
 		}
 	}
+	window, threshold, pause := r.stormSettingsFor(policy)
+	paused, justPaused, storm, stormErr := r.st.RecordAlertChannelStorm(ctx, payload.WorkspaceID, ch.ID, now, window, threshold, pause)
+	if stormErr == nil && paused {
+		if justPaused {
+			_ = r.enqueueStormPauseSummary(ctx, payload.WorkspaceID, ch, host, now, storm, baseURL, policy, window, threshold, pause)
+		}
+		return nil
+	}
 	event := r.sendAlert(ctx, ch, host.ID, payload, now)
 	if event.Status == "failed" {
-		data, err := json.Marshal(AlertOutboxPayload{ChannelID: ch.ID, HostID: host.ID, Payload: payload})
+		data, err := json.Marshal(AlertOutboxPayload{ChannelID: ch.ID, HostID: host.ID, Payload: payload, FindingID: findingID})
 		if err == nil {
-			window := time.Duration(max(1, policy.AlertCooldownMinutes)) * time.Minute
+			window := time.Duration(max(1, cooldownMins)) * time.Minute
 			key := fmt.Sprintf("alert:%s:%s:%s:%d", ch.ID, payload.Fingerprint, host.ID, now.Truncate(window).Unix())
 			save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			_, err = r.st.EnqueueDelivery(save, models.DeliveryOutboxItem{
-				WorkspaceID:   payload.WorkspaceID,
-				Kind:          models.DeliveryKindAlert,
-				DedupeKey:     key,
-				PayloadJSON:   string(data),
-				Attempts:      1,
-				NextAttemptAt: now.Add(5 * time.Second),
-				LastError:     event.Error,
+				WorkspaceID: payload.WorkspaceID, Kind: models.DeliveryKindAlert, DedupeKey: key, PayloadJSON: string(data),
+				Attempts: 1, MaxAttempts: notification.EffectiveMaxAttempts(&policy),
+				NextAttemptAt: r.now().Add(notification.EffectiveRetryDelay(&policy)), LastError: event.Error,
 			})
 		}
 		if err != nil {
@@ -827,6 +854,18 @@ type AlertOutboxPayload struct {
 	ChannelID string       `json:"channel_id"`
 	HostID    string       `json:"host_id"`
 	Payload   AlertPayload `json:"payload"`
+	FindingID string       `json:"finding_id,omitempty"`
+}
+
+func (r *Router) loadPolicy(ctx context.Context, workspaceID string) (models.Policy, error) {
+	p, err := r.st.GetPolicy(ctx, workspaceID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && p == nil) {
+		return models.DefaultPolicy(workspaceID), nil
+	}
+	if err != nil {
+		return models.Policy{}, err
+	}
+	return *p, nil
 }
 
 func (r *Router) loadDeliveryHost(ctx context.Context, workspaceID, hostID string) (models.Host, error) {
@@ -855,11 +894,43 @@ func caseAlertBaseURLFromItemURL(itemURL, caseID string) string {
 	return strings.TrimSuffix(itemURL, suffix)
 }
 
+func (r *Router) cancelLeasedDelivery(ctx context.Context, item models.DeliveryOutboxItem) (bool, error) {
+	if item.ID == "" || item.Status != models.DeliveryStatusLeased || item.Attempts <= 0 {
+		return false, nil
+	}
+	err := r.st.CancelDeliveryFenced(ctx, item.ID, item.Attempts)
+	if err == nil || errors.Is(err, store.ErrNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
+func (r *Router) cancelPendingCaseTrigger(ctx context.Context, item models.DeliveryOutboxItem, caseID, channelID, dedupKey string, now time.Time) (bool, error) {
+	if item.ID == "" || item.Status != models.DeliveryStatusLeased || item.Attempts <= 0 {
+		return false, nil
+	}
+	_, err := r.st.CancelPendingCaseAlertTriggerFenced(ctx, item.WorkspaceID, caseID, channelID, dedupKey, item.ID, item.Attempts, now)
+	if err == nil || errors.Is(err, store.ErrNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
 func (r *Router) DeliverOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
+	_, err := r.DeliverOutboxItemWithOutcome(ctx, item)
+	return err
+}
+
+var ErrInvalidAlertPayload = errors.New("alert channel id is required")
+
+func (r *Router) DeliverOutboxItemWithOutcome(ctx context.Context, item models.DeliveryOutboxItem) (bool, error) {
 	if item.Kind == models.DeliveryKindCaseAlert {
 		var p CaseAlertOutboxPayload
 		if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
-			return err
+			return false, err
+		}
+		if strings.TrimSpace(p.ChannelID) == "" || strings.TrimSpace(p.CaseID) == "" {
+			return false, ErrInvalidAlertPayload
 		}
 		unlock := r.lockIncident(item.WorkspaceID, p.CaseID, p.ChannelID)
 		defer unlock()
@@ -867,198 +938,258 @@ func (r *Router) DeliverOutboxItem(ctx context.Context, item models.DeliveryOutb
 	}
 	var p AlertOutboxPayload
 	if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
-		return err
+		return false, err
 	}
+	if strings.TrimSpace(p.ChannelID) == "" {
+		return false, ErrInvalidAlertPayload
+	}
+	return r.deliverAlertOutboxItem(ctx, item, p)
+}
+
+func (r *Router) deliverAlertOutboxItem(ctx context.Context, item models.DeliveryOutboxItem, p AlertOutboxPayload) (bool, error) {
 	ch, err := r.st.GetAlertChannel(ctx, item.WorkspaceID, p.ChannelID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
+	if errors.Is(err, store.ErrNotFound) || (err == nil && (ch == nil || !ch.Enabled)) {
+		return r.cancelLeasedDelivery(ctx, item)
 	}
 	if err != nil {
-		return err
-	}
-	if !ch.Enabled {
-		return nil
+		return false, err
 	}
 	now := r.now()
-	if p.Payload.EventAction != CaseAlertActionResolve && p.Payload.EventAction != CaseAlertActionAcknowledge {
-		host, err := r.loadDeliveryHost(ctx, item.WorkspaceID, p.HostID)
-		if err != nil {
-			return err
+	if p.Payload.EventAction != CaseAlertActionResolve && p.Payload.EventAction != CaseAlertActionAcknowledge && p.Payload.RuleID != "alert-storm-pause" {
+		host := models.Host{ID: p.HostID, WorkspaceID: item.WorkspaceID}
+		if p.HostID != "" {
+			h, herr := r.st.GetHost(ctx, item.WorkspaceID, p.HostID)
+			if errors.Is(herr, store.ErrNotFound) || (herr == nil && h == nil) {
+				return r.cancelLeasedDelivery(ctx, item)
+			}
+			if herr != nil {
+				return false, herr
+			}
+			host = *h
 		}
-		inMaint, err := IsHostInMaintenance(ctx, r.st, item.WorkspaceID, host, now)
-		if err != nil {
-			return err
+		if inMaint, merr := IsHostInMaintenance(ctx, r.st, item.WorkspaceID, host, now); merr != nil {
+			return false, merr
+		} else if inMaint {
+			return r.cancelLeasedDelivery(ctx, item)
 		}
-		if inMaint {
-			return nil
+		policy, perr := r.loadPolicy(ctx, item.WorkspaceID)
+		if perr != nil {
+			return false, perr
+		}
+		if strings.HasPrefix(p.Payload.Fingerprint, "host-offline:") {
+			if host.Status != models.HostStatusOffline {
+				return r.cancelLeasedDelivery(ctx, item)
+			}
+			hostname := firstNonEmpty(host.Hostname, host.ID)
+			p.Payload.Hostname, p.Payload.Title, p.Payload.Description = hostname, "Host offline: "+hostname, fmt.Sprintf("%s has stopped sending heartbeats.", hostname)
+		} else if p.FindingID != "" || p.Payload.Fingerprint != "" {
+			var f *models.Finding
+			var ferr error
+			if p.FindingID != "" {
+				f, ferr = r.st.GetFinding(ctx, item.WorkspaceID, p.FindingID)
+			} else if f, ferr = r.st.GetFindingByFingerprint(ctx, item.WorkspaceID, p.Payload.Fingerprint); ferr == nil && (f == nil || f.WorkspaceID != item.WorkspaceID || (p.HostID != "" && f.HostID != p.HostID)) {
+				f, ferr = nil, store.ErrNotFound
+			}
+			if errors.Is(ferr, store.ErrNotFound) || (ferr == nil && (f == nil || f.Status != models.FindingStatusOpen)) {
+				return r.cancelLeasedDelivery(ctx, item)
+			}
+			if ferr != nil {
+				return false, ferr
+			}
+			if activeCase, casErr := r.st.GetActiveCaseForFinding(ctx, item.WorkspaceID, f.ID); casErr != nil && !errors.Is(casErr, store.ErrNotFound) {
+				return false, casErr
+			} else if casErr == nil && activeCase != nil && activeCase.ClosedMs == nil && activeCase.DetachedMs == nil {
+				return r.cancelLeasedDelivery(ctx, item)
+			}
+			live := findingAlert(item.WorkspaceID, host, *f, "", p.Payload.SentAt)
+			live.Hostname, live.WorkspaceID, live.HostID, live.Fingerprint, live.URL, live.SentAt = firstNonEmpty(live.Hostname, host.ID), p.Payload.WorkspaceID, p.Payload.HostID, p.Payload.Fingerprint, p.Payload.URL, p.Payload.SentAt
+			live.EventAction, live.DedupKey, live.CaseID = p.Payload.EventAction, p.Payload.DedupKey, p.Payload.CaseID
+			p.Payload = live
+		}
+		if !notification.MatchesHostTags(ch.HostTags, host.Tags) || !notification.MatchesCategory(ch.Categories, p.Payload.Category) || models.SeverityRank(p.Payload.Severity) < models.SeverityRank(alertSeverityThreshold(*ch, policy)) {
+			return r.cancelLeasedDelivery(ctx, item)
 		}
 	}
 	p.Payload.WorkspaceID = item.WorkspaceID
 	event := r.sendAlert(ctx, *ch, p.HostID, scrubAlertPayload(p.Payload), now)
 	if event.Status == "failed" {
-		return errors.New(event.Error)
+		return false, errors.New(event.Error)
 	}
-	return nil
+	return false, nil
 }
 
-func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.DeliveryOutboxItem, p CaseAlertOutboxPayload) error {
+func (r *Router) caseAlertCancelDedupKey(ctx context.Context, item models.DeliveryOutboxItem, p CaseAlertOutboxPayload, episode int) string {
+	if p.DedupKey != "" {
+		return p.DedupKey
+	}
+	if c, err := r.st.GetCase(ctx, item.WorkspaceID, p.CaseID); err == nil && c != nil {
+		if st := c.DeliveryState[p.ChannelID]; st.DedupKey != "" {
+			return st.DedupKey
+		}
+		if episode == 0 {
+			episode = c.Episode
+		}
+	}
+	if episode == 0 {
+		episode = p.Episode
+	}
+	return CasePagerDutyDedupKey(item.WorkspaceID, p.ChannelID, p.CaseID, episode)
+}
+
+func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.DeliveryOutboxItem, p CaseAlertOutboxPayload) (bool, error) {
+	now := r.now()
+	cancelEarly := func() (bool, error) {
+		if p.Action != CaseAlertActionTrigger {
+			return r.cancelLeasedDelivery(ctx, item)
+		}
+		return r.cancelPendingCaseTrigger(ctx, item, p.CaseID, p.ChannelID, r.caseAlertCancelDedupKey(ctx, item, p, p.Episode), now)
+	}
 	ch, err := r.st.GetAlertChannel(ctx, item.WorkspaceID, p.ChannelID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
+	if errors.Is(err, store.ErrNotFound) || (err == nil && ch == nil) {
+		return cancelEarly()
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !ch.Enabled {
-		return nil
+		return cancelEarly()
 	}
 	c, err := r.st.GetCase(ctx, item.WorkspaceID, p.CaseID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
+	if errors.Is(err, store.ErrNotFound) || (err == nil && c == nil) {
+		return cancelEarly()
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	state := c.DeliveryState[p.ChannelID]
-	now := r.now()
-	hostID := p.HostID
-	if hostID == "" {
-		hostID = c.HostID
-	}
+	hostID := firstNonEmpty(p.HostID, c.HostID)
 	episode := p.Episode
 	if episode == 0 {
 		episode = c.Episode
 	}
-	dedupKey := p.DedupKey
-	if dedupKey == "" {
-		dedupKey = state.DedupKey
-	}
-	if dedupKey == "" {
-		dedupKey = CasePagerDutyDedupKey(item.WorkspaceID, ch.ID, c.ID, episode)
-	}
+	dedupKey := firstNonEmpty(p.DedupKey, state.DedupKey, CasePagerDutyDedupKey(item.WorkspaceID, ch.ID, c.ID, episode))
+	var policy *models.Policy
 	switch p.Action {
 	case CaseAlertActionTrigger:
-		if c.State == models.CaseStateVerified || c.State == models.CaseStateClosed || c.DetachedMs != nil {
-			return nil
+		if p.Escalation && len(p.EscalationFindingIDs) == 0 {
+			return r.cancelPendingCaseTrigger(ctx, item, c.ID, ch.ID, dedupKey, now)
 		}
-		if state.Resolved {
-			return nil
-		}
-		if state.Triggered && !p.Escalation {
-			return nil
+		if c.State == models.CaseStateVerified || c.State == models.CaseStateClosed || c.State == models.CaseStateAcceptedRisk || c.ClosedMs != nil || c.DetachedMs != nil || state.Resolved || (state.Triggered && !p.Escalation) {
+			return r.cancelPendingCaseTrigger(ctx, item, c.ID, ch.ID, dedupKey, now)
 		}
 		host, err := r.loadDeliveryHost(ctx, item.WorkspaceID, hostID)
 		if err != nil {
-			return err
+			return false, err
 		}
-		inMaint, err := IsHostInMaintenance(ctx, r.st, item.WorkspaceID, host, now)
-		if err != nil {
-			return err
-		}
-		if inMaint {
-			return nil
+		if inMaint, err := IsHostInMaintenance(ctx, r.st, item.WorkspaceID, host, now); err != nil {
+			return false, err
+		} else if inMaint {
+			return r.cancelPendingCaseTrigger(ctx, item, c.ID, ch.ID, dedupKey, now)
 		}
 		openRes, err := r.st.LoadOpenCaseFindings(ctx, item.WorkspaceID, c.ID)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if len(openRes.Findings) == 0 {
-			return nil
+		loadedPolicy, perr := r.loadPolicy(ctx, item.WorkspaceID)
+		if perr != nil {
+			return false, perr
 		}
-		openSeverity := openRes.MaxSeverity
-		policy, err := r.st.GetPolicy(ctx, item.WorkspaceID)
-		if err != nil {
-			return err
+		policy = &loadedPolicy
+		eligible := notification.FilterFindings(ch.RouteOptions, host.Tags, openRes.Findings)
+		if p.Escalation && len(p.EscalationFindingIDs) > 0 {
+			matched := make([]models.Finding, 0, len(eligible))
+			for _, f := range eligible {
+				if slices.Contains(p.EscalationFindingIDs, f.ID) {
+					matched = append(matched, f)
+				}
+			}
+			eligible = matched
 		}
-		if policy == nil {
-			return errors.New("alert policy not found")
+		if len(eligible) == 0 {
+			return r.cancelPendingCaseTrigger(ctx, item, c.ID, ch.ID, dedupKey, now)
 		}
+		openSeverity := notification.MaxSeverity(eligible)
 		if models.SeverityRank(openSeverity) < models.SeverityRank(alertSeverityThreshold(*ch, *policy)) {
-			return nil
+			return r.cancelPendingCaseTrigger(ctx, item, c.ID, ch.ID, dedupKey, now)
 		}
 		p.Severity = openSeverity
+		if p.Escalation {
+			p.Description = fmt.Sprintf("Case %s escalated with %d open finding(s); max severity %s.", c.ID, len(eligible), openSeverity)
+		} else {
+			p.Description = fmt.Sprintf("Case %s (%s) is %s with severity %s.", c.ID, string(c.Kind), string(c.State), openSeverity)
+		}
 	case CaseAlertActionAcknowledge:
 		if !state.Triggered {
 			if !state.Resolved && !state.Acknowledged && state.DesiredAction != CaseAlertActionResolve && (state.DesiredAction == CaseAlertActionTrigger || state.DesiredAction == CaseAlertActionAcknowledge) {
 				_, err := r.st.SetCaseChannelDesiredAction(ctx, item.WorkspaceID, c.ID, ch.ID, CaseAlertActionAcknowledge, dedupKey, now.UTC().UnixMilli())
-				return err
+				return false, err
 			}
-			return nil
+			return false, nil
 		}
 		if state.Resolved || state.Acknowledged {
-			return nil
+			return false, nil
 		}
 	case CaseAlertActionResolve:
 		if state.Resolved {
-			return nil
+			return false, nil
 		}
-		caseClosed := c.State == models.CaseStateVerified || c.State == models.CaseStateClosed || c.ClosedMs != nil || c.DetachedMs != nil
+		caseClosed := c.State == models.CaseStateVerified || c.State == models.CaseStateClosed || c.State == models.CaseStateAcceptedRisk || c.ClosedMs != nil || c.DetachedMs != nil
 		if !state.Triggered && !(state.TriggerAttempted && caseClosed) {
 			if state.DesiredAction == CaseAlertActionTrigger || state.DesiredAction == CaseAlertActionAcknowledge || state.DesiredAction == CaseAlertActionResolve {
 				_, err := r.st.SetCaseChannelDesiredAction(ctx, item.WorkspaceID, c.ID, ch.ID, CaseAlertActionResolve, dedupKey, now.UTC().UnixMilli())
-				return err
+				return false, err
 			}
-			return nil
+			return false, nil
 		}
 	default:
-		return nil
+		return false, nil
 	}
-	if p.HostID == "" {
-		p.HostID = hostID
-	}
-	if p.Hostname == "" {
-		p.Hostname = caseAlertHostname(*c, models.Host{})
-	}
+	p.HostID = firstNonEmpty(p.HostID, hostID)
+	p.Hostname = firstNonEmpty(p.Hostname, caseAlertHostname(*c, models.Host{}))
 	dedup := dedupKey
-	if p.Title == "" {
-		p.Title = caseAlertTitle(*c, p.Hostname, p.Action)
-	}
-	if p.Description == "" {
-		p.Description = fmt.Sprintf("Case %s (%s) %s.", c.ID, string(c.Kind), p.Action)
-	}
+	p.Title = firstNonEmpty(p.Title, caseAlertTitle(*c, p.Hostname, p.Action))
+	p.Description = firstNonEmpty(p.Description, fmt.Sprintf("Case %s (%s) %s.", c.ID, string(c.Kind), p.Action))
 	baseURL := caseAlertBaseURLFromItemURL(p.URL, c.ID)
+	if !strings.HasPrefix(p.URL, "/") {
+		p.URL = SanitizeCaseBaseURL(p.URL)
+	}
 	if p.URL == "" {
 		p.URL = "/cases/" + c.ID
-	} else if !strings.HasPrefix(p.URL, "/") {
-		if sanitized := SanitizeCaseBaseURL(p.URL); sanitized != "" {
-			p.URL = sanitized
-		} else {
-			p.URL = "/cases/" + c.ID
-		}
 	}
 	payload := AlertPayload{
-		WorkspaceID: item.WorkspaceID,
-		HostID:      p.HostID,
-		Hostname:    p.Hostname,
-		Fingerprint: dedup,
-		Title:       p.Title,
-		Description: p.Description,
-		URL:         p.URL,
-		Severity:    p.Severity,
-		RuleID:      "case:" + string(c.Kind),
-		SentAt:      now,
-		EventAction: p.Action,
-		DedupKey:    dedup,
-		CaseID:      p.CaseID,
+		WorkspaceID: item.WorkspaceID, HostID: p.HostID, Hostname: p.Hostname, Fingerprint: dedup,
+		Title: p.Title, Description: p.Description, URL: p.URL, Severity: p.Severity,
+		RuleID: "case:" + string(c.Kind), SentAt: now, EventAction: p.Action, DedupKey: dedup, CaseID: p.CaseID,
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	if p.Action == CaseAlertActionTrigger && !state.TriggerAttempted {
 		attempted := state
 		attempted.TriggerAttempted = true
 		attempted.DedupKey = dedup
 		if err := r.st.UpdateCaseDeliveryState(ctx, item.WorkspaceID, c.ID, ch.ID, attempted); err != nil {
-			return err
+			return false, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	event := r.sendAlert(ctx, *ch, p.HostID, scrubAlertPayload(payload), now)
 	if event.Status == "failed" {
-		return errors.New(event.Error)
+		return false, errors.New(event.Error)
 	}
 	var reconciledResolve, reconciledAck *models.DeliveryOutboxItem
 	if p.Action == CaseAlertActionTrigger || p.Action == CaseAlertActionAcknowledge {
 		host, herr := r.loadDeliveryHost(ctx, item.WorkspaceID, hostID)
 		if herr != nil {
-			return herr
+			return false, herr
 		}
+		if policy == nil {
+			loaded, _ := r.loadPolicy(ctx, item.WorkspaceID)
+			policy = &loaded
+		}
+		maxAttempts := notification.EffectiveMaxAttempts(policy)
 		for _, followAction := range []string{CaseAlertActionResolve, CaseAlertActionAcknowledge} {
 			followPayload := buildCaseAlertPayloadWithDedup(item.WorkspaceID, host, *c, ch.ID, followAction, baseURL, episode, dedup)
 			followDedupe := caseAlertReconciledOutboxDedupeKey(ch.ID, c.ID, episode, followAction)
@@ -1067,8 +1198,9 @@ func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.Delivery
 			}
 			followItem, merr := newCaseAlertOutboxItem(item.WorkspaceID, followDedupe, followPayload, now)
 			if merr != nil {
-				return merr
+				return false, merr
 			}
+			followItem.MaxAttempts = max(followItem.MaxAttempts, maxAttempts)
 			if followAction == CaseAlertActionResolve {
 				reconciledResolve = &followItem
 			} else {
@@ -1077,34 +1209,27 @@ func (r *Router) deliverCaseOutboxItem(ctx context.Context, item models.Delivery
 		}
 	}
 	_, err = r.st.CompleteCaseAlertDelivery(ctx, store.CompleteCaseAlertDeliveryParams{
-		WorkspaceID:             item.WorkspaceID,
-		CaseID:                  c.ID,
-		ChannelID:               ch.ID,
-		Action:                  p.Action,
-		DedupKey:                dedup,
-		NowMs:                   now.UTC().UnixMilli(),
-		ReconciledAckOutbox:     reconciledAck,
-		ReconciledResolveOutbox: reconciledResolve,
+		WorkspaceID: item.WorkspaceID, CaseID: c.ID, ChannelID: ch.ID, Action: p.Action, DedupKey: dedup,
+		NowMs: now.UTC().UnixMilli(), ReconciledAckOutbox: reconciledAck, ReconciledResolveOutbox: reconciledResolve,
 	})
-	return err
+	if err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 func (r *Router) sendAndRecordAlert(ctx context.Context, ch models.AlertChannel, hostID string, payload AlertPayload, now time.Time) (models.AlertEvent, error) {
 	event := models.AlertEvent{
-		ID:          id.New("alert"),
-		WorkspaceID: payload.WorkspaceID,
-		ChannelID:   ch.ID,
-		ChannelName: ch.Name,
-		HostID:      hostID,
-		Hostname:    payload.Hostname,
-		Fingerprint: payload.Fingerprint,
-		Severity:    payload.Severity,
-		Title:       payload.Title,
-		SentAt:      now,
+		ID: id.New("alert"), WorkspaceID: payload.WorkspaceID, ChannelID: ch.ID, ChannelName: ch.Name,
+		HostID: hostID, Hostname: payload.Hostname, Fingerprint: payload.Fingerprint,
+		Severity: payload.Severity, Title: payload.Title, SentAt: now,
 	}
+	timeout := notification.EffectiveTimeout(ch.RouteOptions)
+	sendCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	n, err := r.notifierFor(ch)
 	if err == nil {
-		err = n.Notify(ctx, payload)
+		err = n.Notify(sendCtx, payload)
 	}
 	if err != nil {
 		event.Status = "failed"
@@ -1122,26 +1247,13 @@ func (r *Router) sendAlert(ctx context.Context, ch models.AlertChannel, hostID s
 }
 
 func findingAlert(workspaceID string, host models.Host, f models.Finding, baseURL string, sentAt time.Time) AlertPayload {
-	hostname := f.Hostname
-	if hostname == "" {
-		hostname = host.Hostname
-	}
+	hostname := firstNonEmpty(f.Hostname, host.Hostname)
 	return AlertPayload{
-		WorkspaceID:    workspaceID,
-		HostID:         host.ID,
-		Hostname:       hostname,
-		Fingerprint:    f.Fingerprint,
-		Title:          f.Title,
-		Description:    f.Description,
-		Remediation:    f.Remediation,
-		URL:            joinURL(baseURL, "/findings/"+f.ID),
-		Severity:       f.Severity,
-		Category:       f.Category,
-		ToxicFactors:   f.ToxicFactors,
-		RuleID:         f.RuleID,
-		Controls:       f.Controls,
-		RemediationCmd: f.RemediationCmd,
-		SentAt:         sentAt,
+		WorkspaceID: workspaceID, HostID: host.ID, Hostname: hostname, Fingerprint: f.Fingerprint,
+		Title: f.Title, Description: f.Description, Remediation: f.Remediation,
+		URL: joinURL(baseURL, "/findings/"+f.ID), Severity: f.Severity, Category: f.Category,
+		ToxicFactors: f.ToxicFactors, RuleID: f.RuleID, Controls: f.Controls,
+		RemediationCmd: f.RemediationCmd, SentAt: sentAt,
 	}
 }
 

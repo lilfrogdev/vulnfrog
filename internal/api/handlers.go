@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,10 +23,10 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 type userView struct {
@@ -928,80 +930,119 @@ func (s *Server) handleListAlertChannels(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, map[string]any{"channels": nonNil(masked)})
 }
 
+type alertChannelRequest struct {
+	routeOptionsPatch
+	ID              string              `json:"id"`
+	Name            string              `json:"name"`
+	Type            string              `json:"type"`
+	Enabled         optionalField[bool] `json:"enabled"`
+	MinSeverity     string              `json:"min_severity"`
+	CooldownMinutes optionalField[int]  `json:"cooldown_minutes"`
+	Config          map[string]string   `json:"config"`
+}
+
 func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	var req struct {
-		ID          string            `json:"id"`
-		Name        string            `json:"name"`
-		Type        string            `json:"type"`
-		Enabled     bool              `json:"enabled"`
-		MinSeverity string            `json:"min_severity"`
-		Config      map[string]string `json:"config"`
-	}
+	s.saveAlertChannel(w, r, p, "")
+}
+
+func (s *Server) handleUpdateAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	s.saveAlertChannel(w, r, p, r.PathValue("id"))
+}
+
+func (s *Server) saveAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal, pathID string) {
+	var req alertChannelRequest
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
-		return
-	}
-	channelType := models.AlertChannelType(strings.ToLower(strings.TrimSpace(req.Type)))
-	if !validChannelType(channelType) {
-		writeError(w, http.StatusBadRequest, "invalid channel type")
-		return
-	}
 	ctx := r.Context()
-	var existingChannel *models.AlertChannel
-	if req.ID != "" {
-		existing, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, req.ID)
-		if err == nil {
-			existingChannel = existing
-		} else if !errors.Is(err, store.ErrNotFound) {
+	requestedID := strings.TrimSpace(req.ID)
+	if pathID != "" {
+		if requestedID != "" && requestedID != pathID {
+			writeError(w, http.StatusBadRequest, "id mismatch")
+			return
+		}
+		requestedID = pathID
+	}
+	var existing *models.AlertChannel
+	if requestedID != "" {
+		defer s.routeConfigLocks.Lock("alert_channel:" + p.WorkspaceID + ":" + requestedID)()
+		loaded, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, requestedID)
+		switch {
+		case err == nil:
+			existing = loaded
+		case !errors.Is(err, store.ErrNotFound):
 			writeError(w, http.StatusInternalServerError, "unable to load alert channel")
+			return
+		case pathID != "":
+			writeError(w, http.StatusNotFound, "alert channel not found")
 			return
 		}
 	}
-	minSeverity := models.Severity(strings.ToLower(strings.TrimSpace(req.MinSeverity)))
-	if minSeverity == "" {
-		if existingChannel != nil && existingChannel.MinSeverity != "" {
-			minSeverity = existingChannel.MinSeverity
-		} else {
-			minSeverity = models.SeverityHigh
-			if policy, err := s.store.GetPolicy(ctx, p.WorkspaceID); err == nil && policy != nil {
-				minSeverity = policy.EffectiveDefaultAlertSeverity()
-			}
-		}
-	} else if !validSeverity(minSeverity) {
-		writeError(w, http.StatusBadRequest, "invalid minimum severity")
+	now := time.Now().UTC()
+	channel := models.AlertChannel{ID: requestedID, WorkspaceID: p.WorkspaceID, CreatedAt: now, UpdatedAt: now}
+	if existing != nil {
+		channel = *existing
+		channel.WorkspaceID, channel.UpdatedAt = p.WorkspaceID, now
+	}
+	setIfNonZero(&channel.Name, strings.TrimSpace(req.Name))
+	if channel.Name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	config := req.Config
-	if config == nil {
-		config = map[string]string{}
+	setIfNonZero(&channel.Type, models.AlertChannelType(strings.ToLower(strings.TrimSpace(req.Type))))
+	if !validChannelType(channel.Type) {
+		writeError(w, http.StatusBadRequest, "invalid channel type")
+		return
 	}
-
-	now := time.Now().UTC()
-	channel := models.AlertChannel{
-		ID:          req.ID,
-		WorkspaceID: p.WorkspaceID,
-		Name:        name,
-		Type:        channelType,
-		Enabled:     req.Enabled,
-		MinSeverity: minSeverity,
-		Config:      config,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+	if req.Enabled.Set {
+		channel.Enabled = !req.Enabled.Null && req.Enabled.Value
+	}
+	if v := models.Severity(strings.ToLower(strings.TrimSpace(req.MinSeverity))); v != "" {
+		if !validSeverity(v) {
+			writeError(w, http.StatusBadRequest, "invalid minimum severity")
+			return
+		}
+		channel.MinSeverity = v
+	} else if channel.MinSeverity == "" {
+		severity, err := s.defaultAlertSeverity(ctx, p.WorkspaceID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load policy")
+			return
+		}
+		channel.MinSeverity = severity
+	}
+	if req.Config != nil {
+		channel.Config = req.Config
+		if existing != nil {
+			channel.Config = alerts.MergeMaskedConfig(req.Config, existing.Config)
+		}
+	} else if existing == nil {
+		channel.Config = map[string]string{}
+	}
+	channel.RouteOptions = req.routeOptionsPatch.applyTo(channel.RouteOptions)
+	if err := applyOptionalInt(&channel.CooldownMinutes, req.CooldownMinutes, notification.ValidateAlertCooldown); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	for _, err := range []error{alerts.ValidateChannelConfig(string(channel.Type), channel.Config), notification.ValidateAlertRouteOptions(channel.Type, &channel.RouteOptions)} {
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if existing != nil {
+		channel.ClearRouteOptions = !channel.RouteOptions.HasUpdate() && channel.CooldownMinutes == nil && (existing.RouteOptions.HasUpdate() || existing.CooldownMinutes != nil)
 	}
 	if channel.ID == "" {
 		channel.ID = id.New("ach")
-	} else if existingChannel != nil {
-		channel.CreatedAt = existingChannel.CreatedAt
-		channel.Config = alerts.MergeMaskedConfig(config, existingChannel.Config)
 	}
-	if err := alerts.ValidateChannelConfig(string(channel.Type), channel.Config); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	needsRecheck := existing != nil && channel.Enabled && (!existing.Enabled || channel.MinSeverity != existing.MinSeverity || !maps.Equal(channel.HostTags, existing.HostTags) || !slices.Equal(channel.Categories, existing.Categories))
+	if needsRecheck {
+		if err := s.stageRouteRecheckSweep(ctx, p.WorkspaceID, "", "alert_channel", channel.ID, "channel_route", alertRouteSig(channel)); err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to schedule route recheck")
+			return
+		}
 	}
 	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -1011,12 +1052,16 @@ func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "unable to save alert channel")
 		return
 	}
+	if needsRecheck {
+		s.wakeDeliveryOutboxWorkers()
+	}
 	s.recordAudit(ctx, p.WorkspaceID, p, "alert.upsert", "alert_channel", channel.ID, "success", "saved alert channel")
 	writeJSON(w, http.StatusOK, map[string]any{"channel": alerts.MaskChannelSecrets(channel)})
 }
 
 func (s *Server) handleDeleteAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	channelID := r.PathValue("id")
+	defer s.routeConfigLocks.Lock("alert_channel:" + p.WorkspaceID + ":" + channelID)()
 	err := s.store.DeleteAlertChannel(r.Context(), p.WorkspaceID, channelID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1091,27 +1136,55 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request, p *auth
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
+type stormPolicyPatch struct {
+	WindowSeconds *int `json:"window_seconds"`
+	Threshold     *int `json:"threshold"`
+	PauseSeconds  *int `json:"pause_seconds"`
+}
+
+func applyOptionalInt(dst **int, f optionalField[int], validate func(*int) error) error {
+	if !f.Set {
+		return nil
+	}
+	*dst = nil
+	if f.Null {
+		return nil
+	}
+	v := f.Value
+	if err := validate(&v); err != nil {
+		return err
+	}
+	*dst = &v
+	return nil
+}
+
 func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	var req struct {
-		MinAlertSeverity     *string   `json:"min_alert_severity"`
-		DefaultAlertSeverity *string   `json:"default_alert_severity"`
-		AlertCooldownMinutes *int      `json:"alert_cooldown_minutes"`
-		CertWarnDays         *int      `json:"cert_warn_days"`
-		CertHighDays         *int      `json:"cert_high_days"`
-		HeartbeatOfflineMins *int      `json:"heartbeat_offline_mins"`
-		EnableOSV            *bool     `json:"enable_osv"`
-		FedRAMPMode          *bool     `json:"fedramp_mode"`
-		ComplianceBaseline   *string   `json:"compliance_baseline"`
-		FapolicydPolicy      *string   `json:"fapolicyd_policy"`
-		RuntimeAllowlist     *[]string `json:"runtime_allowlist"`
-		DefaultTriagePrompt  *string   `json:"default_triage_prompt"`
-		CanaryPaths          *[]string `json:"canary_paths"`
+		MinAlertSeverity             *string                         `json:"min_alert_severity"`
+		DefaultAlertSeverity         *string                         `json:"default_alert_severity"`
+		AlertCooldownMinutes         *int                            `json:"alert_cooldown_minutes"`
+		CertWarnDays                 *int                            `json:"cert_warn_days"`
+		CertHighDays                 *int                            `json:"cert_high_days"`
+		HeartbeatOfflineMins         *int                            `json:"heartbeat_offline_mins"`
+		EnableOSV                    *bool                           `json:"enable_osv"`
+		FedRAMPMode                  *bool                           `json:"fedramp_mode"`
+		ComplianceBaseline           *string                         `json:"compliance_baseline"`
+		FapolicydPolicy              *string                         `json:"fapolicyd_policy"`
+		RuntimeAllowlist             *[]string                       `json:"runtime_allowlist"`
+		DefaultTriagePrompt          *string                         `json:"default_triage_prompt"`
+		CanaryPaths                  *[]string                       `json:"canary_paths"`
+		EnforceMinAlertSeverity      *bool                           `json:"enforce_min_alert_severity"`
+		Storm                        optionalField[stormPolicyPatch] `json:"storm"`
+		NotificationMaxAttempts      optionalField[int]              `json:"notification_max_attempts"`
+		NotificationRetrySeconds     optionalField[int]              `json:"notification_retry_seconds"`
+		VerificationFreshnessMinutes optionalField[int]              `json:"verification_freshness_minutes"`
 	}
 	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	ctx := r.Context()
+	defer s.routeConfigLocks.Lock("policy:" + p.WorkspaceID)()
 	policy, err := s.store.GetPolicy(ctx, p.WorkspaceID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
@@ -1138,37 +1211,25 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		}
 		policy.DefaultAlertSeverity = severity
 	}
-	if req.AlertCooldownMinutes != nil {
-		if *req.AlertCooldownMinutes < 0 {
-			writeError(w, http.StatusBadRequest, "alert_cooldown_minutes must be zero or greater")
-			return
+	for _, item := range []struct {
+		name string
+		src  *int
+		dst  *int
+	}{
+		{"alert_cooldown_minutes", req.AlertCooldownMinutes, &policy.AlertCooldownMinutes},
+		{"cert_warn_days", req.CertWarnDays, &policy.CertWarnDays},
+		{"cert_high_days", req.CertHighDays, &policy.CertHighDays},
+		{"heartbeat_offline_mins", req.HeartbeatOfflineMins, &policy.HeartbeatOfflineMins},
+	} {
+		if item.src != nil {
+			if *item.src < 0 {
+				writeError(w, http.StatusBadRequest, item.name+" must be zero or greater")
+				return
+			}
+			*item.dst = *item.src
 		}
-		policy.AlertCooldownMinutes = *req.AlertCooldownMinutes
 	}
-	if req.CertWarnDays != nil {
-		if *req.CertWarnDays < 0 {
-			writeError(w, http.StatusBadRequest, "cert_warn_days must be zero or greater")
-			return
-		}
-		policy.CertWarnDays = *req.CertWarnDays
-	}
-	if req.CertHighDays != nil {
-		if *req.CertHighDays < 0 {
-			writeError(w, http.StatusBadRequest, "cert_high_days must be zero or greater")
-			return
-		}
-		policy.CertHighDays = *req.CertHighDays
-	}
-	if req.HeartbeatOfflineMins != nil {
-		if *req.HeartbeatOfflineMins < 0 {
-			writeError(w, http.StatusBadRequest, "heartbeat_offline_mins must be zero or greater")
-			return
-		}
-		policy.HeartbeatOfflineMins = *req.HeartbeatOfflineMins
-	}
-	if req.EnableOSV != nil {
-		policy.EnableOSV = *req.EnableOSV
-	}
+	setIfSet(&policy.EnableOSV, req.EnableOSV)
 	complianceChanged := false
 	if req.FedRAMPMode != nil && policy.FedRAMPMode != *req.FedRAMPMode {
 		policy.FedRAMPMode = *req.FedRAMPMode
@@ -1207,7 +1268,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 	if req.DefaultTriagePrompt != nil {
 		prompt := strings.TrimSpace(*req.DefaultTriagePrompt)
 		if prompt != "" {
-			if err := wakeups.ValidatePromptTemplate(prompt); err != nil {
+			if err := notification.ValidatePromptTemplate(prompt); err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
@@ -1222,6 +1283,35 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 		}
 		policy.CanaryPaths = validated
 	}
+	setIfSet(&policy.EnforceMinAlertSeverity, req.EnforceMinAlertSeverity)
+	if req.Storm.Set {
+		if req.Storm.Null {
+			policy.Storm = nil
+		} else {
+			merged := models.StormPolicy{WindowSeconds: notification.DefaultStormWindowSeconds, Threshold: notification.DefaultStormThreshold, PauseSeconds: notification.DefaultStormPauseSeconds}
+			if policy.Storm != nil {
+				merged = *policy.Storm
+			}
+			setIfSet(&merged.WindowSeconds, req.Storm.Value.WindowSeconds)
+			setIfSet(&merged.Threshold, req.Storm.Value.Threshold)
+			setIfSet(&merged.PauseSeconds, req.Storm.Value.PauseSeconds)
+			if err := notification.ValidateStormPolicy(&merged); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			policy.Storm = &merged
+		}
+	}
+	for _, check := range []error{
+		applyOptionalInt(&policy.NotificationMaxAttempts, req.NotificationMaxAttempts, notification.ValidateNotificationMaxAttempts),
+		applyOptionalInt(&policy.NotificationRetrySeconds, req.NotificationRetrySeconds, notification.ValidateNotificationRetrySeconds),
+		applyOptionalInt(&policy.VerificationFreshnessMinutes, req.VerificationFreshnessMinutes, notification.ValidateVerificationFreshnessMinutes),
+	} {
+		if check != nil {
+			writeError(w, http.StatusBadRequest, check.Error())
+			return
+		}
+	}
 	if policy.FapolicydPolicy == "" {
 		policy.FapolicydPolicy = models.FapolicydPolicyAuto
 	}
@@ -1230,16 +1320,28 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *a
 	}
 	policy.WorkspaceID = p.WorkspaceID
 	policy.UpdatedAt = time.Now().UTC()
+	floorChanged := previousPolicy.EnforceMinAlertSeverity != policy.EnforceMinAlertSeverity || previousPolicy.MinAlertSeverity != policy.MinAlertSeverity
+	if floorChanged {
+		if err := s.stageRouteRecheckSweep(ctx, p.WorkspaceID, "", "", "", "policy_floor", policyRouteSig(*policy)); err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to schedule route recheck")
+			return
+		}
+	}
 	if err := s.store.UpsertPolicy(ctx, *policy); err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to save policy")
 		return
 	}
 	if complianceChanged {
 		if err := s.reconcileCompliancePolicy(ctx, p.WorkspaceID, *policy); err != nil {
-			_ = s.store.UpsertPolicy(ctx, previousPolicy)
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = s.store.UpsertPolicy(rbCtx, previousPolicy)
 			writeError(w, http.StatusInternalServerError, "unable to reconcile compliance policy")
 			return
 		}
+	}
+	if floorChanged {
+		s.wakeDeliveryOutboxWorkers()
 	}
 	s.recordAudit(ctx, p.WorkspaceID, p, "policy.update", "policy", p.WorkspaceID, "success", "updated workspace policy")
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})

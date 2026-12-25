@@ -452,11 +452,15 @@ func (s *SQLiteStore) ApplyHostCaseReconciliation(ctx context.Context, update st
 			var payload struct {
 				CaseID       string          `json:"case_id"`
 				OpenSeverity models.Severity `json:"open_severity"`
+				RouteRecheck bool            `json:"route_recheck"`
 			}
 			if strings.TrimSpace(item.PayloadJSON) != "" {
 				if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
 					return err
 				}
+			}
+			if payload.RouteRecheck {
+				continue
 			}
 			caseID := payload.CaseID
 			if caseID == "" {

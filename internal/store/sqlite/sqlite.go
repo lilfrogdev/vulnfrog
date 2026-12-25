@@ -1154,9 +1154,10 @@ func finalizeHostTagsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID str
 }
 
 func updateHostTagsJSONTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, tags map[string]string) error {
+	encoded := encodeStringMap(tags)
 	_, err := tx.ExecContext(ctx,
-		`UPDATE hosts SET tags_json = ? WHERE workspace_id = ? AND id = ?`,
-		encodeStringMap(tags), workspaceID, hostID)
+		`UPDATE hosts SET tags_json = ?, case_pending = CASE WHEN tags_json <> ? THEN 1 ELSE case_pending END, verification_case_gen = CASE WHEN tags_json <> ? AND verification_case_gen = case_generation AND verification_case_gen > 0 THEN case_generation + 1 ELSE verification_case_gen END, case_generation = CASE WHEN tags_json <> ? THEN case_generation + 1 ELSE case_generation END WHERE workspace_id = ? AND id = ?`,
+		encoded, encoded, encoded, encoded, workspaceID, hostID)
 	return err
 }
 

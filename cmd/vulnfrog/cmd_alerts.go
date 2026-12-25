@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 )
 
 func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
@@ -30,6 +33,11 @@ func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
 	password := p.fs.String("password", "", "SMTP password")
 	secret := p.fs.String("secret", "", "webhook HMAC secret")
 	authHeader := p.fs.String("auth-header", "", "webhook Authorization header")
+	requireStartTLS := p.fs.Bool("require-starttls", false, "require STARTTLS for email channels")
+	cooldown := p.fs.Int("cooldown", 0, "cooldown in minutes")
+	inheritCooldown := p.fs.Bool("inherit-cooldown", false, "inherit the workspace alert cooldown")
+	var routeFlags routeFlagValues
+	routeFlags.register(p.fs)
 	id := p.fs.String("id", "", "channel ID to update")
 	limit := p.fs.Int("limit", 50, "maximum history events")
 	pos, code, ok := p.parse(args)
@@ -41,35 +49,25 @@ func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
 		fmt.Fprintln(a.stderr, "usage: vulnfrog alert <list|create|delete|test|history> [flags]")
 		return 2
 	}
-	if len(pos) == 0 {
-		return usage()
-	}
-	sub := strings.ToLower(strings.TrimSpace(pos[0]))
-	switch sub {
-	case "list", "history":
-		if len(pos) > 1 {
-			return usage()
-		}
-	case "create":
-		if len(pos) > 1 {
-			return usage()
-		}
-	case "delete", "test":
-		if len(pos) != 2 {
-			return usage()
-		}
-	default:
+	sub, validSub := notificationSubcommand(pos)
+	if !validSub {
 		return usage()
 	}
 
-	if sub == "create" {
+	visited := map[string]bool{}
+	p.fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	idRef := strings.TrimSpace(*id)
+	createErr := func(v any) int {
+		fmt.Fprintf(a.stderr, "vulnfrog alert create: %v\n", v)
+		return 2
+	}
+
+	if sub == "create" && idRef == "" {
 		if strings.TrimSpace(*name) == "" {
-			fmt.Fprintln(a.stderr, "vulnfrog alert create: --name is required")
-			return 2
+			return createErr("--name is required")
 		}
 		if strings.TrimSpace(*channelType) == "" {
-			fmt.Fprintln(a.stderr, "vulnfrog alert create: --type is required")
-			return 2
+			return createErr("--type is required")
 		}
 	}
 
@@ -85,11 +83,8 @@ func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("list alert channels: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"channels": channels}); err != nil {
-				return a.errf("encode alert channels: %v", err)
-			}
-			return 0
+		if code, done := writeJSONField(a, g, map[string]any{"channels": channels}, "alert channels"); done {
+			return code
 		}
 		rows := make([][]string, 0, len(channels))
 		for _, ch := range channels {
@@ -105,25 +100,138 @@ func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
 		writeTable(a.stdout, []string{"ID", "NAME", "TYPE", "ENABLED", "MIN SEV", "CONFIG"}, rows)
 		return 0
 	case "create":
-		req, err := opsAlertChannelRequest(*id, *name, *channelType, *minSeverity, *enabled,
-			*webhookURL, *routingKey, *endpoint, *botToken, *chatID, *apiBase,
-			*smtpHost, *smtpPort, *from, *to, *username, *password, *secret, *authHeader)
+		if visited["cooldown"] && *inheritCooldown {
+			return createErr("--cooldown and --inherit-cooldown are mutually exclusive")
+		}
+		hostTags, categories, timeoutSec, payloadMode, err := routeFlags.parse(visited)
 		if err != nil {
-			fmt.Fprintf(a.stderr, "vulnfrog alert create: %v\n", err)
-			return 2
+			return createErr(err)
+		}
+		t := strings.ToLower(strings.TrimSpace(*channelType))
+		typeFlags := false
+		for _, name := range strings.Fields("webhook-url endpoint payload-mode require-starttls routing-key bot-token chat-id api-base smtp-host smtp-port from to username password secret auth-header") {
+			typeFlags = typeFlags || visited[name]
+		}
+		if idRef != "" && !visited["type"] && typeFlags {
+			channels, err := c.ListAlertChannels(ctx)
+			if err != nil {
+				return a.errf("list alert channels: %v", err)
+			}
+			t = ""
+			for _, ch := range channels {
+				if ch.ID == idRef {
+					t = string(ch.Type)
+					break
+				}
+			}
+			if t == "" {
+				return createErr(fmt.Sprintf("alert channel %s not found; pass --type to create or update", idRef))
+			}
+		}
+		if err := validateRouteFlags(t, false, hostTags, categories, timeoutSec, payloadMode); err != nil {
+			return createErr(err)
+		}
+		updating := idRef != ""
+		need, valid := alertRequiredConfig[t]
+		if t == "" {
+			if !updating || visited["type"] {
+				return createErr("--type is required")
+			}
+		} else if !valid {
+			return createErr(fmt.Errorf("invalid --type %q (valid: discord, slack, telegram, email, pagerduty, webhook)", *channelType))
+		}
+		enabledVal := *enabled
+		minSev := strings.ToLower(strings.TrimSpace(*minSeverity))
+		req := AlertChannelUpsertRequest{
+			ID: idRef, HostTags: hostTags, Categories: categories,
+			TimeoutSeconds: timeoutSec, PayloadMode: payloadMode,
+		}
+		if !updating || visited["name"] {
+			req.Name = strings.TrimSpace(*name)
+			if req.Name == "" {
+				if updating {
+					return createErr("--name must not be empty")
+				}
+				return createErr("--name is required")
+			}
+		}
+		if !updating || visited["type"] {
+			req.Type = t
+		}
+		if !updating || visited["enabled"] {
+			req.Enabled = &enabledVal
+		}
+		if !updating || visited["min-severity"] {
+			if minSev != "" && models.SeverityRank(models.Severity(minSev)) == 0 {
+				return createErr(fmt.Errorf("invalid --min-severity %q (valid: critical, high, medium, low, info)", *minSeverity))
+			}
+			req.MinSeverity = &minSev
+		}
+		if visited["cooldown"] {
+			v := *cooldown
+			if err := notification.ValidateAlertCooldown(&v); err != nil {
+				return createErr(err)
+			}
+			req.CooldownMinutes = optionalInt{Set: true, Value: &v}
+		} else if *inheritCooldown {
+			req.CooldownMinutes = optionalInt{Set: true, Value: nil}
+		}
+		cfg := map[string]string{}
+		addCfg := func(flagName, key, val string) {
+			val = strings.TrimSpace(val)
+			if (!updating && val != "") || (updating && visited[flagName]) {
+				cfg[key] = val
+			}
+		}
+		switch t {
+		case "discord", "slack":
+			addCfg("webhook-url", "webhook_url", *webhookURL)
+		case "pagerduty":
+			addCfg("routing-key", "routing_key", *routingKey)
+			addCfg("endpoint", "endpoint", *endpoint)
+		case "telegram":
+			addCfg("bot-token", "bot_token", *botToken)
+			addCfg("chat-id", "chat_id", *chatID)
+			addCfg("api-base", "api_base", *apiBase)
+		case "email":
+			addCfg("smtp-host", "smtp_host", *smtpHost)
+			addCfg("smtp-port", "smtp_port", *smtpPort)
+			addCfg("from", "from", *from)
+			addCfg("to", "to", *to)
+			addCfg("username", "username", *username)
+			addCfg("password", "password", *password)
+		case "webhook":
+			if visited["webhook-url"] || visited["endpoint"] {
+				target := opsFirstNonEmpty(*webhookURL, *endpoint)
+				if updating || target != "" {
+					cfg["url"] = target
+				}
+			}
+			addCfg("secret", "secret", *secret)
+			addCfg("auth-header", "auth_header", *authHeader)
+		}
+		if t == "email" && visited["require-starttls"] {
+			cfg["require_starttls"] = strconv.FormatBool(*requireStartTLS)
+		}
+		if !updating {
+			for _, key := range need {
+				if cfg[key] == "" {
+					return createErr(fmt.Errorf("--%s is required for %s", strings.ReplaceAll(key, "_", "-"), t))
+				}
+			}
+		}
+		if len(cfg) > 0 {
+			req.Config = cfg
 		}
 		channel, err := c.UpsertAlertChannel(ctx, req)
 		if err != nil {
 			return a.errf("save alert channel: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"channel": channel}); err != nil {
-				return a.errf("encode alert channel: %v", err)
-			}
-			return 0
+		if code, done := writeJSONField(a, g, map[string]any{"channel": channel}, "alert channel"); done {
+			return code
 		}
 		action := "created"
-		if strings.TrimSpace(*id) != "" {
+		if updating {
 			action = "updated"
 		}
 		fmt.Fprintf(a.stdout, "Alert channel %s\n", action)
@@ -133,11 +241,8 @@ func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
 		if err := c.DeleteAlertChannel(ctx, pos[1]); err != nil {
 			return a.errf("delete alert channel: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"ok": true, "deleted": pos[1]}); err != nil {
-				return a.errf("encode confirmation: %v", err)
-			}
-			return 0
+		if code, done := writeJSONField(a, g, map[string]any{"ok": true, "deleted": pos[1]}, "confirmation"); done {
+			return code
 		}
 		fmt.Fprintf(a.stdout, "Deleted alert channel %s\n", pos[1])
 		return 0
@@ -146,9 +251,9 @@ func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("test alert channel: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, res); err != nil {
-				return a.errf("encode test result: %v", err)
+		if code, done := writeJSONField(a, g, res, "test result"); done {
+			if code != 0 {
+				return code
 			}
 			if !res.OK {
 				return 1
@@ -170,11 +275,8 @@ func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
 		if err != nil {
 			return a.errf("list alert events: %v", err)
 		}
-		if g.JSON {
-			if err := writeJSONOut(a.stdout, map[string]any{"events": events}); err != nil {
-				return a.errf("encode alert events: %v", err)
-			}
-			return 0
+		if code, done := writeJSONField(a, g, map[string]any{"events": events}, "alert events"); done {
+			return code
 		}
 		rows := make([][]string, 0, len(events))
 		for _, ev := range events {
@@ -194,87 +296,17 @@ func (a *cliApp) cmdAlert(args []string, g globalFlags) int {
 	}
 }
 
-func opsAlertChannelRequest(id, name, channelType, minSeverity string, enabled bool,
-	webhookURL, routingKey, endpoint, botToken, chatID, apiBase,
-	smtpHost, smtpPort, from, to, username, password, secret, authHeader string,
-) (AlertChannelUpsertRequest, error) {
-	t := strings.ToLower(strings.TrimSpace(channelType))
-	cfg := map[string]string{}
-	set := func(key, value string) {
-		if v := strings.TrimSpace(value); v != "" {
-			cfg[key] = v
-		}
-	}
-	switch t {
-	case "discord", "slack":
-		set("webhook_url", webhookURL)
-	case "pagerduty":
-		set("routing_key", routingKey)
-		set("endpoint", endpoint)
-	case "telegram":
-		set("bot_token", botToken)
-		set("chat_id", chatID)
-		set("api_base", apiBase)
-	case "email":
-		set("smtp_host", smtpHost)
-		set("smtp_port", smtpPort)
-		set("from", from)
-		set("to", to)
-		set("username", username)
-		set("password", password)
-	case "webhook":
-		set("url", opsFirstNonEmpty(webhookURL, endpoint))
-		set("secret", secret)
-		set("auth_header", authHeader)
-	default:
-		return AlertChannelUpsertRequest{}, fmt.Errorf("invalid --type %q (valid: discord, slack, telegram, email, pagerduty, webhook)", channelType)
-	}
-
-	if strings.TrimSpace(id) == "" {
-		switch t {
-		case "discord", "slack":
-			if cfg["webhook_url"] == "" {
-				return AlertChannelUpsertRequest{}, fmt.Errorf("--webhook-url is required for %s", t)
-			}
-		case "pagerduty":
-			if cfg["routing_key"] == "" {
-				return AlertChannelUpsertRequest{}, fmt.Errorf("--routing-key is required for pagerduty")
-			}
-		case "telegram":
-			if cfg["bot_token"] == "" || cfg["chat_id"] == "" {
-				return AlertChannelUpsertRequest{}, fmt.Errorf("--bot-token and --chat-id are required for telegram")
-			}
-		case "email":
-			if cfg["smtp_host"] == "" || cfg["from"] == "" || cfg["to"] == "" {
-				return AlertChannelUpsertRequest{}, fmt.Errorf("--smtp-host, --from, and --to are required for email")
-			}
-		case "webhook":
-			if cfg["url"] == "" {
-				return AlertChannelUpsertRequest{}, fmt.Errorf("--webhook-url or --endpoint is required for webhook")
-			}
-		}
-	}
-
-	req := AlertChannelUpsertRequest{
-		ID:          strings.TrimSpace(id),
-		Name:        strings.TrimSpace(name),
-		Type:        t,
-		Enabled:     enabled,
-		MinSeverity: strings.ToLower(strings.TrimSpace(minSeverity)),
-		Config:      cfg,
-	}
-	if req.MinSeverity != "" && models.SeverityRank(models.Severity(req.MinSeverity)) == 0 {
-		return AlertChannelUpsertRequest{}, fmt.Errorf("invalid --min-severity %q (valid: critical, high, medium, low, info)", minSeverity)
-	}
-	return req, nil
+var alertRequiredConfig = map[string][]string{
+	"discord": {"webhook_url"}, "slack": {"webhook_url"}, "pagerduty": {"routing_key"},
+	"telegram": {"bot_token", "chat_id"}, "email": {"smtp_host", "from", "to"}, "webhook": {"url"},
 }
 
 func opsPrintAlertChannel(w io.Writer, ch models.AlertChannel) {
-	fmt.Fprintf(w, "  ID:           %s\n", ch.ID)
-	fmt.Fprintf(w, "  Name:         %s\n", ch.Name)
-	fmt.Fprintf(w, "  Type:         %s\n", ch.Type)
-	fmt.Fprintf(w, "  Enabled:      %s\n", opsYesNo(ch.Enabled))
-	fmt.Fprintf(w, "  Min severity: %s\n", ch.MinSeverity)
+	fmt.Fprintf(w, "  ID:           %s\n  Name:         %s\n  Type:         %s\n  Enabled:      %s\n  Min severity: %s\n", ch.ID, ch.Name, ch.Type, opsYesNo(ch.Enabled), ch.MinSeverity)
+	printRouteOptions(w, 14, ch.RouteOptions)
+	if ch.CooldownMinutes != nil {
+		fmt.Fprintf(w, "  Cooldown:     %dm\n", *ch.CooldownMinutes)
+	}
 	summary := opsConfigSummary(ch.Config)
 	if summary == "" {
 		summary = "-"

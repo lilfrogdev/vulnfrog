@@ -22,6 +22,65 @@ var gzipReaders sync.Pool
 
 var ErrBodyTooLarge = errors.New("request body too large")
 
+type optionalField[T any] struct {
+	Set, Null bool
+	Value     T
+}
+
+func (o *optionalField[T]) UnmarshalJSON(data []byte) error {
+	o.Set, o.Null = true, string(bytes.TrimSpace(data)) == "null"
+	if o.Null {
+		return nil
+	}
+	return json.Unmarshal(data, &o.Value)
+}
+
+type routeOptionsPatch struct {
+	HostTags       optionalField[map[string]string]        `json:"host_tags"`
+	Categories     optionalField[[]models.FindingCategory] `json:"categories"`
+	TimeoutSeconds optionalField[int]                      `json:"timeout_seconds"`
+	PayloadMode    optionalField[string]                   `json:"payload_mode"`
+}
+
+func setIfSet[T any](dst *T, v *T) {
+	if v != nil {
+		*dst = *v
+	}
+}
+
+func setIfNonZero[T comparable](dst *T, v T) {
+	var zero T
+	if v != zero {
+		*dst = v
+	}
+}
+
+func (p routeOptionsPatch) applyTo(o models.RouteOptions) models.RouteOptions {
+	if p.HostTags.Set {
+		o.HostTags = nil
+		if len(p.HostTags.Value) > 0 {
+			o.HostTags = p.HostTags.Value
+		}
+	}
+	if p.Categories.Set {
+		o.Categories = nil
+		if len(p.Categories.Value) > 0 {
+			o.Categories = p.Categories.Value
+		}
+	}
+	if p.TimeoutSeconds.Set {
+		o.TimeoutSeconds = nil
+		if !p.TimeoutSeconds.Null {
+			v := p.TimeoutSeconds.Value
+			o.TimeoutSeconds = &v
+		}
+	}
+	if p.PayloadMode.Set {
+		o.PayloadMode = p.PayloadMode.Value
+	}
+	return o
+}
+
 // readMaybeGzipRaw bounds compressed and decompressed payloads, preserving gzip-bomb safety.
 func readMaybeGzipRaw(w http.ResponseWriter, r *http.Request, maxCompressed, maxDecompressed int64) ([]byte, error) {
 	body := http.MaxBytesReader(w, r.Body, maxCompressed)
@@ -158,10 +217,8 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 	}
 	configured := s.configuredBaseURL()
 	if len(remaining) > 0 {
-		if s.alerts != nil && policy != nil {
-			alertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			s.alerts.DispatchFindings(alertCtx, workspaceID, *host, remaining, *policy, configured)
-			cancel()
+		if policy != nil {
+			s.dispatchAlertsAsync(workspaceID, *host, remaining, *policy, configured)
 		}
 		if s.cases == nil {
 			s.dispatchWakeupsAsync(workspaceID, *host, remaining, configured)

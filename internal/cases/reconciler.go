@@ -50,10 +50,15 @@ type ReconcileHostResult struct {
 }
 
 type CaseOpenedOutboxPayload struct {
-	CaseID       string          `json:"case_id"`
-	HostID       string          `json:"host_id"`
-	Episode      int             `json:"episode"`
-	OpenSeverity models.Severity `json:"open_severity"`
+	CaseID           string          `json:"case_id,omitempty"`
+	HostID           string          `json:"host_id,omitempty"`
+	Episode          int             `json:"episode,omitempty"`
+	OpenSeverity     models.Severity `json:"open_severity,omitempty"`
+	RouteRecheck     bool            `json:"route_recheck,omitempty"`
+	TargetKind       string          `json:"target_kind,omitempty"`
+	TargetID         string          `json:"target_id,omitempty"`
+	Cursor           string          `json:"cursor,omitempty"`
+	ExpectedRouteSig string          `json:"expected_route_sig,omitempty"`
 }
 
 type Reconciler struct {
@@ -265,11 +270,11 @@ func (r *Reconciler) reconcileHostAttempt(ctx context.Context, workspaceID, host
 	now := r.now().UTC()
 	nowMs := now.UnixMilli()
 
-	host, err := r.store.GetHost(ctx, workspaceID, hostID)
+	state, err := r.store.GetHostCaseState(ctx, workspaceID, hostID)
 	if err != nil {
 		return nil, err
 	}
-	state, err := r.store.GetHostCaseState(ctx, workspaceID, hostID)
+	host, err := r.store.GetHost(ctx, workspaceID, hostID)
 	if err != nil {
 		return nil, err
 	}

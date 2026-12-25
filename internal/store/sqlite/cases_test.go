@@ -1333,6 +1333,41 @@ func TestMaintenanceWindowsAndStormPause(t *testing.T) {
 	}
 }
 
+func TestRecordAlertChannelStormShortPauseResetsBucket(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	const ws = models.DefaultWorkspaceID
+	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
+		ID: "chan_short_storm", WorkspaceID: ws, Name: "Short Storm", Type: models.AlertChannelWebhook, Enabled: true, MinSeverity: models.SeverityHigh,
+	}); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	t0 := time.Now().UTC().Truncate(time.Millisecond)
+	window, pause := 2*time.Minute, 30*time.Second
+	paused, justPaused, state, err := s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0, window, 2, pause)
+	if err != nil || paused || justPaused || state.StormCount != 1 {
+		t.Fatalf("storm hit 1 = %v/%v/%+v/%v", paused, justPaused, state, err)
+	}
+	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0.Add(10*time.Second), window, 2, pause)
+	if err != nil || !paused || !justPaused || state.StormCount != 2 {
+		t.Fatalf("storm hit 2 = %v/%v/%+v/%v", paused, justPaused, state, err)
+	}
+	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0.Add(20*time.Second), window, 2, pause)
+	if err != nil || !paused || justPaused || state.StormCount != 2 {
+		t.Fatalf("storm during pause = %v/%v/%+v/%v", paused, justPaused, state, err)
+	}
+	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0.Add(45*time.Second), window, 2, pause)
+	if err != nil || paused || justPaused || state.StormCount != 1 || state.StormBucketMs != t0.Add(45*time.Second).UnixMilli() || state.StormPausedUntilMs != 0 {
+		t.Fatalf("storm after short pause = %v/%v/%+v/%v", paused, justPaused, state, err)
+	}
+	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0.Add(50*time.Second), window, 2, pause)
+	if err != nil || !paused || !justPaused || state.StormCount != 2 {
+		t.Fatalf("storm re-tripped = %v/%v/%+v/%v", paused, justPaused, state, err)
+	}
+}
+
 func TestCommitCaseVerificationRollbackOnFinalOutboxFailure(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1604,6 +1639,120 @@ func TestCaseChannelDesiredActionAndDeliveryStateMerge(t *testing.T) {
 	if st := got.DeliveryState["chan_2"]; st.DesiredAction != "trigger" {
 		t.Fatalf("chan_2 clobbered = %+v", st)
 	}
+}
+
+func TestCancelPendingCaseAlertTriggerFenced(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	payload := func(caseID, channelID, action, dedupKey string) string {
+		b, err := json.Marshal(map[string]string{
+			"action": action, "case_id": caseID, "channel_id": channelID, "dedup_key": dedupKey,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	setup := func(t *testing.T, suffix string) (*SQLiteStore, string) {
+		t.Helper()
+		s := newTestStore(t)
+		t.Cleanup(func() { s.Close() })
+		hostID, caseID := "host_"+suffix, "case_"+suffix
+		mustHost(t, s, ws, hostID, hostID)
+		c := makeCaseForReconcile(ws, hostID, caseID, "key_"+suffix)
+		c.DeliveryState = map[string]models.CaseChannelDeliveryState{
+			"chan_cancel": {DedupKey: "dedup-cancel", DesiredAction: "trigger"},
+		}
+		applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
+		return s, caseID
+	}
+	enqueuePending := func(t *testing.T, s *SQLiteStore, item models.DeliveryOutboxItem) {
+		t.Helper()
+		item.WorkspaceID, item.Kind, item.NextAttemptAt = ws, models.DeliveryKindCaseAlert, now
+		if ok, err := s.EnqueueDelivery(ctx, item); err != nil || !ok {
+			t.Fatalf("enqueue %s: ok=%v err=%v", item.ID, ok, err)
+		}
+	}
+	countItem := func(t *testing.T, s *SQLiteStore, itemID string) int {
+		t.Helper()
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE id = ?`, itemID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	t.Run("fencing and payload mismatch", func(t *testing.T) {
+		s, caseID := setup(t, "cancel_a")
+		item := models.DeliveryOutboxItem{
+			ID: "dlv_cancel_a", DedupeKey: "case_alert:chan_cancel:" + caseID + ":1:trigger",
+			PayloadJSON: payload(caseID, "chan_cancel", "trigger", "dedup-cancel"),
+		}
+		enqueuePending(t, s, item)
+		claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseAlert}, now, time.Minute, 10)
+		if err != nil || len(claimed) != 1 || claimed[0].Attempts != 1 {
+			t.Fatalf("claim = %+v, %v", claimed, err)
+		}
+		reject := func(label string, targetCase, targetChannel, expectedDedup string, attempts int) {
+			t.Helper()
+			cleared, err := s.CancelPendingCaseAlertTriggerFenced(ctx, ws, targetCase, targetChannel, expectedDedup, item.ID, attempts, now)
+			if cleared || !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("%s = %v/%v, want false/ErrNotFound", label, cleared, err)
+			}
+			if got := countItem(t, s, item.ID); got != 1 {
+				t.Fatalf("%s deleted item, count=%d", label, got)
+			}
+		}
+		reject("zero attempts", caseID, "chan_cancel", "dedup-cancel", 0)
+		reject("stale attempts", caseID, "chan_cancel", "dedup-cancel", 2)
+		reject("wrong case", "case_other", "chan_cancel", "dedup-cancel", 1)
+		reject("wrong channel", caseID, "chan_other", "dedup-cancel", 1)
+		reject("wrong dedup", caseID, "chan_cancel", "dedup-other", 1)
+		if got, err := s.GetCase(ctx, ws, caseID); err != nil || got.DeliveryState["chan_cancel"].DesiredAction != "trigger" {
+			t.Fatalf("desired action after rejects = %+v, %v", got, err)
+		}
+		cleared, err := s.CancelPendingCaseAlertTriggerFenced(ctx, ws, caseID, "chan_cancel", "dedup-cancel", item.ID, 1, now)
+		if err != nil || !cleared {
+			t.Fatalf("cancel = %v/%v, want true/nil", cleared, err)
+		}
+		if got := countItem(t, s, item.ID); got != 0 {
+			t.Fatalf("cancelled item count = %d", got)
+		}
+		if got, err := s.GetCase(ctx, ws, caseID); err != nil || got.DeliveryState["chan_cancel"].DesiredAction != "" {
+			t.Fatalf("desired action after cancel = %+v, %v", got, err)
+		}
+	})
+
+	t.Run("preserves desired action with sibling", func(t *testing.T) {
+		s, caseID := setup(t, "cancel_b")
+		item := models.DeliveryOutboxItem{
+			ID: "dlv_cancel_b1", DedupeKey: "case_alert:chan_cancel:" + caseID + ":1:trigger",
+			PayloadJSON: payload(caseID, "chan_cancel", "trigger", "dedup-cancel"),
+		}
+		enqueuePending(t, s, item)
+		if claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseAlert}, now, time.Minute, 10); err != nil || len(claimed) != 1 {
+			t.Fatalf("claim = %+v, %v", claimed, err)
+		}
+		enqueuePending(t, s, models.DeliveryOutboxItem{
+			ID: "dlv_cancel_b2", DedupeKey: "case_alert:chan_cancel:" + caseID + ":2:trigger",
+			PayloadJSON: payload(caseID, "chan_cancel", "trigger", "dedup-cancel"),
+		})
+		cleared, err := s.CancelPendingCaseAlertTriggerFenced(ctx, ws, caseID, "chan_cancel", "dedup-cancel", item.ID, 1, now)
+		if err != nil || cleared {
+			t.Fatalf("cancel with sibling = %v/%v, want false/nil", cleared, err)
+		}
+		if got := countItem(t, s, item.ID); got != 0 {
+			t.Fatalf("cancelled item count = %d", got)
+		}
+		if got := countItem(t, s, "dlv_cancel_b2"); got != 1 {
+			t.Fatalf("sibling count = %d", got)
+		}
+		if got, err := s.GetCase(ctx, ws, caseID); err != nil || got.DeliveryState["chan_cancel"].DesiredAction != "trigger" {
+			t.Fatalf("desired action with sibling = %+v, %v", got, err)
+		}
+	})
 }
 
 func TestSnapshotEvidenceMetaAndProofPagination(t *testing.T) {
@@ -5702,4 +5851,172 @@ func TestDetachHostCasesBatchedOutboxAndChannelTypeCache(t *testing.T) {
 			t.Fatalf("resolve counts = %v, want 2 per channel", resolveCounts)
 		}
 	})
+}
+
+func TestCancelPendingCaseAlertTriggerPreservesAttemptedState(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	s := newTestStore(t)
+	defer s.Close()
+	const hostID, caseID = "host_cancel_attempt", "case_cancel_attempt"
+	mustHost(t, s, ws, hostID, hostID)
+	c := makeCaseForReconcile(ws, hostID, caseID, "cancel-attempt-key")
+	c.DeliveryState = map[string]models.CaseChannelDeliveryState{
+		"chan_cancel": {DedupKey: "dedup-cancel", DesiredAction: "trigger", TriggerAttempted: true},
+	}
+	applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
+	item := models.DeliveryOutboxItem{
+		ID: "dlv_cancel_attempt", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert,
+		DedupeKey:     "case_alert:chan_cancel:" + caseID + ":1:trigger",
+		PayloadJSON:   `{"action":"trigger","case_id":"` + caseID + `","channel_id":"chan_cancel","dedup_key":"dedup-cancel"}`,
+		NextAttemptAt: now,
+	}
+	if ok, err := s.EnqueueDelivery(ctx, item); err != nil || !ok {
+		t.Fatalf("enqueue: %v %v", ok, err)
+	}
+	if claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseAlert}, now, time.Minute, 10); err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %+v %v", claimed, err)
+	}
+	cleared, err := s.CancelPendingCaseAlertTriggerFenced(ctx, ws, caseID, "chan_cancel", "dedup-cancel", item.ID, 1, now)
+	if err != nil || !cleared {
+		t.Fatalf("cancel = %v, %v; want true, nil", cleared, err)
+	}
+	got, err := s.GetCase(ctx, ws, caseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := got.DeliveryState["chan_cancel"]
+	if !ok || st.DesiredAction != "" || !st.TriggerAttempted || st.DedupKey != "dedup-cancel" || st.Triggered || st.Acknowledged || st.Resolved {
+		t.Fatalf("state after cancel = %+v (present=%v)", st, ok)
+	}
+}
+
+func TestListCasesOrderByIDPaginatesAcrossUpdatedMsMutations(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	const ws, hostID = models.DefaultWorkspaceID, "host_order_id"
+	mustHost(t, s, ws, hostID, "order-id-host")
+	insertCaseTestRow(t, s, ws, hostID, "case_ord_a", "ord-a", "open", 1, 400, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_ord_b", "ord-b", "open", 1, 300, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_ord_c", "ord-c", "open", 1, 200, nil, nil)
+	insertCaseTestRow(t, s, ws, hostID, "case_ord_d", "ord-d", "open", 1, 100, nil, nil)
+	page1, err := s.ListCases(ctx, ws, store.CaseFilter{OrderByID: true, Limit: 2})
+	if err != nil || len(page1) != 2 || page1[0].ID != "case_ord_a" || page1[1].ID != "case_ord_b" {
+		t.Fatalf("page1 = %+v, %v", page1, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE cases SET updated_ms = 999 WHERE workspace_id = ? AND id IN ('case_ord_a', 'case_ord_b')`, ws); err != nil {
+		t.Fatal(err)
+	}
+	page2, err := s.ListCases(ctx, ws, store.CaseFilter{OrderByID: true, Limit: 2, Cursor: page1[1].ID})
+	if err != nil || len(page2) != 2 || page2[0].ID != "case_ord_c" || page2[1].ID != "case_ord_d" {
+		t.Fatalf("page2 = %+v, %v", page2, err)
+	}
+}
+
+func TestRequeueDeliveryFencedDecrementsAttempts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	next := now.Add(time.Minute)
+	if _, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+		ID: "dlv_requeue", WorkspaceID: ws, Kind: models.DeliveryKindCaseOpened,
+		DedupeKey: "opened:requeue", PayloadJSON: `{}`, MaxAttempts: 1, NextAttemptAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseOpened}, now, time.Minute, 10)
+	if err != nil || len(claimed) != 1 || claimed[0].Attempts != 1 {
+		t.Fatalf("claim = %+v, %v", claimed, err)
+	}
+	if err := s.RequeueDeliveryFenced(ctx, "", 1, next, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("empty id err = %v, want ErrNotFound", err)
+	}
+	if err := s.RequeueDeliveryFenced(ctx, "dlv_requeue", 0, next, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("zero attempts err = %v, want ErrNotFound", err)
+	}
+	if err := s.RequeueDeliveryFenced(ctx, "dlv_requeue", 1, next, now); err != nil {
+		t.Fatalf("requeue: %v", err)
+	}
+	var status string
+	var attempts int
+	var lease sql.NullString
+	var nextAt string
+	if err := s.db.QueryRowContext(ctx, `SELECT status, attempts, lease_until, next_attempt_at FROM delivery_outbox WHERE id = 'dlv_requeue'`).Scan(&status, &attempts, &lease, &nextAt); err != nil {
+		t.Fatal(err)
+	}
+	if status != models.DeliveryStatusPending || attempts != 0 || lease.Valid || nextAt != formatTime(next) {
+		t.Fatalf("requeued row = status=%s attempts=%d lease=%v next=%s", status, attempts, lease, nextAt)
+	}
+	if err := s.RequeueDeliveryFenced(ctx, "dlv_requeue", 1, next, now); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stale requeue err = %v, want ErrNotFound", err)
+	}
+	claimed, err = s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseOpened}, next.Add(time.Second), time.Minute, 10)
+	if err != nil || len(claimed) != 1 || claimed[0].Attempts != 1 {
+		t.Fatalf("claim after requeue = %+v, %v", claimed, err)
+	}
+}
+
+func TestCaseLifecycleOutboxInheritsNotificationMaxAttempts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	defer s.Close()
+	const ws = models.DefaultWorkspaceID
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	maxAttempts := 3
+	policy := models.DefaultPolicy(ws)
+	policy.NotificationMaxAttempts = &maxAttempts
+	if err := s.UpsertPolicy(ctx, policy); err != nil {
+		t.Fatalf("upsert policy: %v", err)
+	}
+	setup := func(hostID, caseID string) {
+		t.Helper()
+		mustHost(t, s, ws, hostID, hostID)
+		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: hostID, Status: models.HostStatusOnline, Revision: 1}); err != nil {
+			t.Fatalf("upsert host: %v", err)
+		}
+		c := makeCaseForReconcile(ws, hostID, caseID, "key-"+caseID)
+		c.DeliveryState = map[string]models.CaseChannelDeliveryState{
+			"chan_live": {DedupKey: "d1", Triggered: true},
+		}
+		applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
+	}
+	build := func(c models.Case, channelID string) *models.DeliveryOutboxItem {
+		return &models.DeliveryOutboxItem{
+			WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert,
+			DedupeKey:   "case_alert:" + channelID + ":" + c.ID,
+			PayloadJSON: `{}`,
+		}
+	}
+	setup("host_attempts_ack", "case_attempts_ack")
+	if _, err := s.AcknowledgeCase(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID: ws, CaseID: "case_attempts_ack", ExpectedCaseVersion: 1, Actor: "alice",
+		NowMs: now.UnixMilli() + 1, BuildChannelOutboxItem: build,
+	}); err != nil {
+		t.Fatalf("acknowledge: %v", err)
+	}
+	setup("host_attempts_res", "case_attempts_res")
+	if _, err := s.ResolveCaseManual(ctx, store.CaseLifecycleTransitionParams{
+		WorkspaceID: ws, CaseID: "case_attempts_res", ExpectedCaseVersion: 1, Actor: "alice",
+		Reason: "fixed", ResolutionKind: models.CaseResolutionManual, NowMs: now.UnixMilli() + 2,
+		BuildChannelOutboxItem: build,
+	}); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	for _, key := range []string{"case_alert:chan_live:case_attempts_ack", "case_alert:chan_live:case_attempts_res"} {
+		var got int
+		if err := s.db.QueryRowContext(ctx, `SELECT max_attempts FROM delivery_outbox WHERE workspace_id = ? AND dedupe_key = ?`, ws, key).Scan(&got); err != nil {
+			t.Fatalf("query %s: %v", key, err)
+		}
+		if got != maxAttempts {
+			t.Fatalf("outbox %s max_attempts = %d, want %d", key, got, maxAttempts)
+		}
+	}
 }

@@ -29,7 +29,7 @@ func insertOutboxTx(ctx context.Context, exec execer, item models.DeliveryOutbox
 		item.Status = models.DeliveryStatusPending
 	}
 	if item.MaxAttempts <= 0 {
-		item.MaxAttempts = 5
+		item.MaxAttempts = outboxMaxAttempts(ctx, exec, item.WorkspaceID, item.Kind)
 	}
 	if item.CreatedAt.IsZero() {
 		item.CreatedAt = now
@@ -49,6 +49,16 @@ func insertOutboxTx(ctx context.Context, exec execer, item models.DeliveryOutbox
 	return err
 }
 
+func outboxMaxAttempts(ctx context.Context, exec execer, workspaceID, kind string) int {
+	q, _ := exec.(querier)
+	raw, opts := "", models.PolicyOptions{}
+	if q == nil || (kind != models.DeliveryKindAlert && kind != models.DeliveryKindCaseAlert && kind != models.DeliveryKindWakeup && kind != models.DeliveryKindCaseWakeup) ||
+		q.QueryRowContext(ctx, `SELECT options_json FROM policies WHERE workspace_id = ?`, workspaceID).Scan(&raw) != nil || decodeStrictOptions(raw, &opts) != nil || opts.NotificationMaxAttempts == nil || *opts.NotificationMaxAttempts < 1 || *opts.NotificationMaxAttempts > 10 {
+		return 5
+	}
+	return *opts.NotificationMaxAttempts
+}
+
 func insertOutboxItemsTx(ctx context.Context, exec execer, items []models.DeliveryOutboxItem, workspaceID string, nowMs int64) error {
 	if len(items) == 0 {
 		return nil
@@ -62,40 +72,51 @@ func insertOutboxItemsTx(ctx context.Context, exec execer, items []models.Delive
 	return nil
 }
 
+func loadCaseDeliveryStatesTx(ctx context.Context, conn *sql.Conn, workspaceID, caseID string) (map[string]models.CaseChannelDeliveryState, error) {
+	var raw string
+	err := conn.QueryRowContext(ctx,
+		`SELECT delivery_state_json FROM cases WHERE workspace_id = ? AND id = ?`, workspaceID, caseID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	states := map[string]models.CaseChannelDeliveryState{}
+	_ = json.Unmarshal([]byte(raw), &states)
+	if states == nil {
+		states = map[string]models.CaseChannelDeliveryState{}
+	}
+	return states, nil
+}
+
+func saveCaseDeliveryStatesTx(ctx context.Context, conn *sql.Conn, workspaceID, caseID string, states map[string]models.CaseChannelDeliveryState, nowMs int64) error {
+	b, err := json.Marshal(states)
+	if err != nil {
+		return err
+	}
+	if len(b) > models.MaxCaseDeliveryStateJSONBytes {
+		return fmt.Errorf("delivery_state_json exceeds %d bytes", models.MaxCaseDeliveryStateJSONBytes)
+	}
+	_, err = conn.ExecContext(ctx,
+		`UPDATE cases SET delivery_state_json = ?, updated_ms = ? WHERE workspace_id = ? AND id = ?`,
+		string(b), caseNowMs(nowMs), workspaceID, caseID)
+	return err
+}
+
 func (s *SQLiteStore) UpdateCaseDeliveryState(ctx context.Context, workspaceID, caseID, channelID string, state models.CaseChannelDeliveryState) error {
 	if strings.TrimSpace(channelID) == "" {
 		return fmt.Errorf("channel id is required")
 	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var raw string
-		err := conn.QueryRowContext(ctx,
-			`SELECT delivery_state_json FROM cases WHERE workspace_id = ? AND id = ?`, workspaceID, caseID).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrNotFound
-		}
+		states, err := loadCaseDeliveryStatesTx(ctx, conn, workspaceID, caseID)
 		if err != nil {
 			return err
 		}
-		states := map[string]models.CaseChannelDeliveryState{}
-		if raw != "" {
-			_ = json.Unmarshal([]byte(raw), &states)
-		}
-		if states == nil {
-			states = map[string]models.CaseChannelDeliveryState{}
-		}
 		if existing, ok := states[channelID]; ok {
-			if existing.TriggerAttempted {
-				state.TriggerAttempted = true
-			}
-			if existing.Triggered {
-				state.Triggered = true
-			}
-			if existing.Acknowledged {
-				state.Acknowledged = true
-			}
-			if existing.Resolved {
-				state.Resolved = true
-			}
+			state.TriggerAttempted = state.TriggerAttempted || existing.TriggerAttempted
+			state.Triggered = state.Triggered || existing.Triggered
+			state.Acknowledged = state.Acknowledged || existing.Acknowledged
+			state.Resolved = state.Resolved || existing.Resolved
 			if state.LastAction != existing.DesiredAction && caseAlertActionPriority(existing.DesiredAction) > caseAlertActionPriority(state.DesiredAction) {
 				state.DesiredAction = existing.DesiredAction
 			}
@@ -104,17 +125,7 @@ func (s *SQLiteStore) UpdateCaseDeliveryState(ctx context.Context, workspaceID, 
 			}
 		}
 		states[channelID] = state
-		b, err := json.Marshal(states)
-		if err != nil {
-			return err
-		}
-		if len(b) > models.MaxCaseDeliveryStateJSONBytes {
-			return fmt.Errorf("delivery_state_json exceeds %d bytes", models.MaxCaseDeliveryStateJSONBytes)
-		}
-		_, err = conn.ExecContext(ctx,
-			`UPDATE cases SET delivery_state_json = ?, updated_ms = ? WHERE workspace_id = ? AND id = ?`,
-			string(b), time.Now().UTC().UnixMilli(), workspaceID, caseID)
-		return err
+		return saveCaseDeliveryStatesTx(ctx, conn, workspaceID, caseID, states, 0)
 	})
 }
 
@@ -129,21 +140,9 @@ func (s *SQLiteStore) SetCaseChannelDesiredActionWithOutbox(ctx context.Context,
 	nowMs = caseNowMs(nowMs)
 	var result models.CaseChannelDeliveryState
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var raw string
-		err := conn.QueryRowContext(ctx,
-			`SELECT delivery_state_json FROM cases WHERE workspace_id = ? AND id = ?`, workspaceID, caseID).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrNotFound
-		}
+		states, err := loadCaseDeliveryStatesTx(ctx, conn, workspaceID, caseID)
 		if err != nil {
 			return err
-		}
-		states := map[string]models.CaseChannelDeliveryState{}
-		if raw != "" {
-			_ = json.Unmarshal([]byte(raw), &states)
-		}
-		if states == nil {
-			states = map[string]models.CaseChannelDeliveryState{}
 		}
 		cur := states[channelID]
 		if desiredAction != "" && caseAlertActionPriority(desiredAction) >= caseAlertActionPriority(cur.DesiredAction) {
@@ -153,16 +152,7 @@ func (s *SQLiteStore) SetCaseChannelDesiredActionWithOutbox(ctx context.Context,
 			cur.DedupKey = dedupKey
 		}
 		states[channelID] = cur
-		b, err := json.Marshal(states)
-		if err != nil {
-			return err
-		}
-		if len(b) > models.MaxCaseDeliveryStateJSONBytes {
-			return fmt.Errorf("delivery_state_json exceeds %d bytes", models.MaxCaseDeliveryStateJSONBytes)
-		}
-		if _, err := conn.ExecContext(ctx,
-			`UPDATE cases SET delivery_state_json = ?, updated_ms = ? WHERE workspace_id = ? AND id = ?`,
-			string(b), nowMs, workspaceID, caseID); err != nil {
+		if err := saveCaseDeliveryStatesTx(ctx, conn, workspaceID, caseID, states, nowMs); err != nil {
 			return err
 		}
 		result = cur
@@ -272,23 +262,20 @@ func (s *SQLiteStore) CompleteCaseAlertDelivery(ctx context.Context, params stor
 	nowMs := caseNowMs(params.NowMs)
 	var next models.CaseChannelDeliveryState
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var raw string
 		var acknowledgedMs, closedMs, detachedMs sql.NullInt64
 		var caseState models.CaseState
 		err := conn.QueryRowContext(ctx,
-			`SELECT delivery_state_json, acknowledged_ms, closed_ms, detached_ms, state
+			`SELECT acknowledged_ms, closed_ms, detached_ms, state
 			 FROM cases WHERE workspace_id = ? AND id = ?`, params.WorkspaceID, params.CaseID).
-			Scan(&raw, &acknowledgedMs, &closedMs, &detachedMs, &caseState)
+			Scan(&acknowledgedMs, &closedMs, &detachedMs, &caseState)
 		if errors.Is(err, sql.ErrNoRows) {
 			return store.ErrNotFound
-		}
-		if err != nil {
+		} else if err != nil {
 			return err
 		}
-		var states map[string]models.CaseChannelDeliveryState
-		_ = json.Unmarshal([]byte(raw), &states)
-		if states == nil {
-			states = map[string]models.CaseChannelDeliveryState{}
+		states, err := loadCaseDeliveryStatesTx(ctx, conn, params.WorkspaceID, params.CaseID)
+		if err != nil {
+			return err
 		}
 		cur := states[params.ChannelID]
 		next = cur
@@ -297,15 +284,11 @@ func (s *SQLiteStore) CompleteCaseAlertDelivery(ctx context.Context, params stor
 		}
 		next.LastAction = params.Action
 		next.LastActionAtMs = nowMs
-		switch params.Action {
-		case "trigger":
-			next.TriggerAttempted = true
-			next.Triggered = true
-			next.Acknowledged = false
-			next.Resolved = false
-		case "acknowledge":
+		if params.Action == "trigger" {
+			next.TriggerAttempted, next.Triggered, next.Acknowledged, next.Resolved = true, true, false, false
+		} else if params.Action == "acknowledge" {
 			next.Acknowledged = true
-		case "resolve":
+		} else if params.Action == "resolve" {
 			next.Resolved = true
 		}
 		if cur.DesiredAction != "" {
@@ -323,16 +306,7 @@ func (s *SQLiteStore) CompleteCaseAlertDelivery(ctx context.Context, params stor
 			}
 		}
 		states[params.ChannelID] = next
-		b, err := json.Marshal(states)
-		if err != nil {
-			return err
-		}
-		if len(b) > models.MaxCaseDeliveryStateJSONBytes {
-			return fmt.Errorf("delivery_state_json exceeds %d bytes", models.MaxCaseDeliveryStateJSONBytes)
-		}
-		if _, err := conn.ExecContext(ctx,
-			`UPDATE cases SET delivery_state_json = ?, updated_ms = ? WHERE workspace_id = ? AND id = ?`,
-			string(b), nowMs, params.WorkspaceID, params.CaseID); err != nil {
+		if err := saveCaseDeliveryStatesTx(ctx, conn, params.WorkspaceID, params.CaseID, states, nowMs); err != nil {
 			return err
 		}
 		if (params.Action == "trigger" || params.Action == "acknowledge") && next.Triggered && !next.Resolved && next.DesiredAction == "resolve" && params.ReconciledResolveOutbox != nil {
@@ -463,6 +437,70 @@ func (s *SQLiteStore) DeferDeliveryFenced(ctx context.Context, itemID string, ex
 		}
 		return nil
 	})
+}
+
+func (s *SQLiteStore) CancelPendingCaseAlertTriggerFenced(ctx context.Context, workspaceID, caseID, channelID, expectedDedupKey, itemID string, expectedAttempts int, now time.Time) (bool, error) {
+	if strings.TrimSpace(workspaceID) == "" || caseID == "" || channelID == "" || itemID == "" || expectedAttempts <= 0 {
+		return false, store.ErrNotFound
+	}
+	cleared := false
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var payloadJSON string
+		err := conn.QueryRowContext(ctx, `SELECT payload_json FROM delivery_outbox WHERE id = ? AND workspace_id = ? AND kind = 'case_alert' AND status = 'leased' AND attempts = ?`, itemID, workspaceID, expectedAttempts).Scan(&payloadJSON)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		var p struct {
+			Action    string `json:"action"`
+			CaseID    string `json:"case_id"`
+			ChannelID string `json:"channel_id"`
+			DedupKey  string `json:"dedup_key"`
+		}
+		_ = json.Unmarshal([]byte(payloadJSON), &p)
+		if p.Action != "trigger" || p.CaseID != caseID || p.ChannelID != channelID || (expectedDedupKey != "" && p.DedupKey != "" && p.DedupKey != expectedDedupKey) {
+			return store.ErrNotFound
+		}
+		res, err := conn.ExecContext(ctx, `DELETE FROM delivery_outbox WHERE id = ? AND workspace_id = ? AND kind = 'case_alert' AND status = 'leased' AND attempts = ?`, itemID, workspaceID, expectedAttempts)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return store.ErrNotFound
+		}
+		var sibling bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_outbox WHERE workspace_id = ? AND kind = 'case_alert' AND status IN ('pending','leased') AND json_extract(payload_json, '$.case_id') = ? AND json_extract(payload_json, '$.channel_id') = ? AND json_extract(payload_json, '$.action') = 'trigger')`, workspaceID, caseID, channelID).Scan(&sibling); err != nil {
+			return err
+		}
+		if sibling {
+			return nil
+		}
+		states, err := loadCaseDeliveryStatesTx(ctx, conn, workspaceID, caseID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		cur, ok := states[channelID]
+		if !ok || cur.Triggered || cur.Acknowledged || cur.Resolved || (cur.DesiredAction != "trigger" && cur.DesiredAction != "acknowledge") || (expectedDedupKey != "" && cur.DedupKey != "" && cur.DedupKey != expectedDedupKey) {
+			return nil
+		}
+		cur.DesiredAction = ""
+		if !cur.TriggerAttempted && cur.LastAction == "" {
+			delete(states, channelID)
+		} else {
+			states[channelID] = cur
+		}
+		if err := saveCaseDeliveryStatesTx(ctx, conn, workspaceID, caseID, states, now.UTC().UnixMilli()); err != nil {
+			return err
+		}
+		cleared = true
+		return nil
+	})
+	return cleared && err == nil, err
 }
 
 func (s *SQLiteStore) WakeDeferredDeliveriesByKind(ctx context.Context, workspaceID, kind string, now time.Time) error {

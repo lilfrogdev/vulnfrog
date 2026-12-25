@@ -179,9 +179,9 @@ func SendSMTP(ctx context.Context, msg SMTPMessage) error {
 		return errors.New("netutil: smtp host is not allowed")
 	}
 
-	opDeadline := time.Now().Add(10 * time.Second)
-	if d, ok := ctx.Deadline(); ok && d.Before(opDeadline) {
-		opDeadline = d
+	opDeadline, ok := ctx.Deadline()
+	if !ok {
+		opDeadline = time.Now().Add(10 * time.Second)
 	}
 	opCtx, cancelOp := context.WithDeadline(ctx, opDeadline)
 	defer cancelOp()

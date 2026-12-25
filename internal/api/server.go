@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,10 +27,13 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/cases"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
+	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/keylock"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/metrics"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
@@ -46,7 +50,6 @@ var errDeliveryDeferred = errors.New("delivery deferred")
 type deliveryQueueDepthReader interface {
 	CountPendingDeliveriesByKind(context.Context) (map[string]int, error)
 }
-
 type Options struct {
 	DisableOutboxWorkers    bool
 	OutboxMaxWorkers        int
@@ -132,6 +135,7 @@ type Server struct {
 	bgCtx                context.Context
 	bgCancel             context.CancelFunc
 	bgWG                 sync.WaitGroup
+	routeConfigLocks     keylock.Locker
 	rateLimiter          *rateLimiter
 	oidc                 *auth.OIDCClient
 	allowHTTPBootstrap   bool
@@ -422,14 +426,12 @@ func NewServer(opts Options) *Server {
 	}
 	return s
 }
-
 func (s *Server) currentTime() time.Time {
 	if s.now == nil {
 		return time.Now().UTC()
 	}
 	return s.now().UTC()
 }
-
 func (s *Server) bundleExpiredLocked(now time.Time) (bool, string) {
 	if s.offlineBundleMaxAge <= 0 || !s.bundleLoaded {
 		return false, ""
@@ -446,7 +448,6 @@ func (s *Server) bundleExpiredLocked(now time.Time) (bool, string) {
 	}
 	return false, ""
 }
-
 func (s *Server) offlineBundleUsable() bool {
 	s.bundleMu.Lock()
 	defer s.bundleMu.Unlock()
@@ -482,11 +483,8 @@ func (s *Server) snapshotBundleHealth(now time.Time) bundleHealthState {
 		expiredReason: reason,
 	}
 }
-
-func (s *Server) Services() *service.Services { return s.services }
-
+func (s *Server) Services() *service.Services        { return s.services }
 func (s *Server) CasesReconciler() *cases.Reconciler { return s.cases }
-
 func (s *Server) RunCaseReconcilerLoop(ctx context.Context) {
 	if s.cases == nil {
 		return
@@ -516,13 +514,10 @@ func (s *Server) RunCaseReconcilerLoop(ctx context.Context) {
 		}
 	}
 }
-
 func (s *Server) MarkShuttingDown() { s.shuttingDown.Store(true) }
-
 func (s *Server) AdvisoryHealth() service.AdvisoryHealth {
 	return s.advisoryHealthWithBundle(s.snapshotBundleHealth(s.currentTime()))
 }
-
 func (s *Server) advisoryHealthWithBundle(bs bundleHealthState) service.AdvisoryHealth {
 	s.advisoryMu.RLock()
 	at, msg, degraded := s.advisoryLastRefreshAt, s.advisoryLastError, s.advisoryDegraded
@@ -556,7 +551,6 @@ func (s *Server) advisoryHealthWithBundle(bs bundleHealthState) service.Advisory
 	}
 	return a
 }
-
 func (s *Server) recordAdvisoryOutcome(at time.Time, errMsg string) {
 	summary := []rune(collectors.ScrubSecrets(errMsg))
 	s.advisoryMu.Lock()
@@ -567,7 +561,6 @@ func (s *Server) recordAdvisoryOutcome(at time.Time, errMsg string) {
 		s.advisoryLastRefreshAt = at
 	}
 }
-
 func (s *Server) recordBundleOutcome(errMsg string) {
 	summary := []rune(collectors.ScrubSecrets(errMsg))
 	s.advisoryMu.Lock()
@@ -575,7 +568,6 @@ func (s *Server) recordBundleOutcome(errMsg string) {
 	s.bundleDegraded = errMsg != ""
 	s.bundleLastError = string(summary[:min(len(summary), 160)])
 }
-
 func (s *Server) rateLimitResolvePrincipal(r *http.Request, tier string) (string, *http.Request) {
 	if s.auth == nil {
 		return "", r
@@ -636,7 +628,6 @@ func (s *Server) loadWorkspacePolicy(ctx context.Context, workspaceID string) (*
 	}
 	return nil, err
 }
-
 func (s *Server) hasVerifiedOfflineBundle() bool {
 	s.bundleMu.Lock()
 	defer s.bundleMu.Unlock()
@@ -648,12 +639,10 @@ func (s *Server) hasVerifiedOfflineBundle() bool {
 }
 
 type osvAttemptKey struct{}
-
 type osvAttemptState struct {
 	executed atomic.Bool
 	failed   atomic.Bool
 }
-
 type trackedOSVQuerier struct {
 	inner analyzer.OSVQuerier
 }
@@ -669,12 +658,10 @@ func (t *trackedOSVQuerier) QueryBatch(ctx context.Context, pkgs []models.Packag
 	}
 	return res, err
 }
-
 func withOSVAttemptTracker(ctx context.Context) (context.Context, *osvAttemptState) {
 	st := &osvAttemptState{}
 	return context.WithValue(ctx, osvAttemptKey{}, st), st
 }
-
 func (s *Server) osvOutcomeRecorded(policy *models.Policy, attempt *osvAttemptState, hasPackages bool) bool {
 	if !s.osvTracked || policy == nil || !policy.EnableOSV {
 		return false
@@ -730,16 +717,13 @@ func (s *Server) currentWakeGen() uint64 {
 	defer s.asyncQueueMu.Unlock()
 	return s.asyncWakeGen
 }
-
 func (s *Server) wakeDeliveryOutboxWorkers() {
 	select {
 	case s.outboxWakeCh <- struct{}{}:
 	default:
 	}
 }
-
 func (s *Server) WakeDeliveryOutboxWorkers() { s.wakeDeliveryOutboxWorkers() }
-
 func (s *Server) RunDeliveryOutboxLoop(ctx context.Context) {
 	if s.disableOutboxWorkers || s.store == nil {
 		return
@@ -757,7 +741,6 @@ func (s *Server) RunDeliveryOutboxLoop(ctx context.Context) {
 		}
 	}
 }
-
 func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 	if s.store == nil || ctx.Err() != nil {
 		return 0
@@ -806,7 +789,6 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 	}
 	return len(items)
 }
-
 func deliveryMetricKind(kind string) string {
 	switch kind {
 	case models.DeliveryKindAudit:
@@ -819,7 +801,6 @@ func deliveryMetricKind(kind string) string {
 		return "other"
 	}
 }
-
 func (s *Server) maybeUpdateDeliveryQueueMetrics(ctx context.Context, draining bool, force bool) {
 	if s.metrics == nil || s.store == nil {
 		return
@@ -850,7 +831,6 @@ func (s *Server) maybeUpdateDeliveryQueueMetrics(ctx context.Context, draining b
 		s.outboxMetricsDraining = true
 	}
 }
-
 func (s *Server) latestSnapshotProjections(ctx context.Context, workspaceID string, hosts []models.Host, kind store.SnapshotProjectionKind) (map[string]*models.Snapshot, error) {
 	if len(hosts) == 0 {
 		return map[string]*models.Snapshot{}, nil
@@ -861,7 +841,6 @@ func (s *Server) latestSnapshotProjections(ctx context.Context, workspaceID stri
 	}
 	return s.store.GetLatestSnapshotProjections(ctx, workspaceID, ids, kind)
 }
-
 func (s *Server) updateDeliveryQueueMetricsLocked(ctx context.Context) bool {
 	if s.metrics == nil || s.store == nil {
 		return false
@@ -883,27 +862,31 @@ func (s *Server) updateDeliveryQueueMetricsLocked(ctx context.Context) bool {
 	}
 	return true
 }
-
 func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutboxItem) {
-	attempt, cancel := context.WithTimeout(ctx, s.outboxLeaseDuration)
+	deadline := time.Now().UTC().Add(s.outboxLeaseDuration)
+	if item.LeaseUntil != nil && item.LeaseUntil.Before(deadline) {
+		deadline = *item.LeaseUntil
+	}
+	attempt, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	err := errors.New("delivery handler unavailable")
+	var cancelled bool
 	switch item.Kind {
 	case models.DeliveryKindAudit:
 		err = s.deliverAuditOutboxItem(attempt, item)
 	case models.DeliveryKindAlert, models.DeliveryKindCaseAlert:
 		if s.alerts != nil {
-			err = s.alerts.DeliverOutboxItem(attempt, item)
+			cancelled, err = s.alerts.DeliverOutboxItemWithOutcome(attempt, item)
 		}
 	case models.DeliveryKindWakeup, models.DeliveryKindCaseWakeup:
 		if s.wakeups != nil {
-			err = s.wakeups.DeliverOutboxItem(attempt, item)
+			cancelled, err = s.wakeups.DeliverOutboxItemWithOutcome(attempt, item)
 		}
 	case models.DeliveryKindCaseOpened:
 		err = s.deliverCaseOpenedOutboxItem(attempt, item)
 	}
 	metricKind := deliveryMetricKind(item.Kind)
-	if errors.Is(err, errDeliveryDeferred) {
+	if errors.Is(err, errDeliveryDeferred) || (cancelled && err == nil) {
 		if s.metrics != nil {
 			s.metrics.IncDeliveryAttempt(metricKind, "suppressed")
 		}
@@ -921,13 +904,19 @@ func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutbox
 		if err == nil {
 			outcome = "delivered"
 		}
-	} else if errors.Is(err, auth.ErrWakeupDelegationDenied) || errors.Is(err, auth.ErrForbidden) {
+	} else if errors.Is(err, auth.ErrWakeupDelegationDenied) || errors.Is(err, auth.ErrForbidden) || errors.Is(err, alerts.ErrInvalidAlertPayload) {
 		err = s.store.MarkDeliveryDeadLetterFenced(save, item.ID, item.Attempts, collectors.ScrubSecrets(err.Error()), now)
 		if err == nil {
 			outcome = "dead_letter"
 		}
 	} else {
-		backoff := min(s.outboxRetryBackoff, 30*time.Minute) << min(max(item.Attempts-1, 0), 6)
+		base := s.outboxRetryBackoff
+		if slices.Contains([]string{models.DeliveryKindAlert, models.DeliveryKindCaseAlert, models.DeliveryKindWakeup, models.DeliveryKindCaseWakeup}, item.Kind) {
+			if p, perr := s.store.GetPolicy(save, item.WorkspaceID); perr == nil && p != nil && p.NotificationRetrySeconds != nil {
+				base = notification.EffectiveRetryDelay(p)
+			}
+		}
+		backoff := min(base, 30*time.Minute) << min(max(item.Attempts-1, 0), 6)
 		var deadLetter bool
 		deadLetter, err = s.store.MarkDeliveryRetryOrDeadLetterFenced(save, item.ID, item.Attempts, collectors.ScrubSecrets(err.Error()), now.Add(min(backoff, 30*time.Minute)), now)
 		if err == nil {
@@ -946,12 +935,163 @@ func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutbox
 	}
 }
 
+var routeRecheckCaseStates = []models.CaseState{models.CaseStateOpen, models.CaseStateInvestigating, models.CaseStateChangeProposed, models.CaseStateDeployed, models.CaseStateVerificationBlocked}
+
+func routeRecheckEligible(c models.Case) bool {
+	return c.ClosedMs == nil && c.DetachedMs == nil && slices.Contains(routeRecheckCaseStates, c.State)
+}
+func (s *Server) enqueueRouteRecheckOutbox(ctx context.Context, workspaceID, dedupeKey string, p cases.CaseOpenedOutboxPayload, next time.Time) error {
+	payloadJSON, _ := json.Marshal(p)
+	_, err := s.store.EnqueueDelivery(ctx, models.DeliveryOutboxItem{WorkspaceID: workspaceID, Kind: models.DeliveryKindCaseOpened, DedupeKey: dedupeKey, PayloadJSON: string(payloadJSON), NextAttemptAt: next})
+	return err
+}
+func alertRouteSig(ch models.AlertChannel) string {
+	b, _ := json.Marshal([]any{ch.Enabled, ch.MinSeverity, ch.HostTags, ch.Categories})
+	return string(b)
+}
+func wakeupRouteSig(w models.AgentWakeup) string {
+	b, _ := json.Marshal([]any{w.Enabled, w.MinSeverity, w.HostTags, w.Categories, w.Events})
+	return string(b)
+}
+func policyRouteSig(p models.Policy) string {
+	b, _ := json.Marshal([]any{p.EnforceMinAlertSeverity, p.MinAlertSeverity})
+	return string(b)
+}
+func (s *Server) routeRecheckOutboxItem(workspaceID, hostID, targetKind, targetID, reason, expectedSig string) models.DeliveryOutboxItem {
+	payloadJSON, _ := json.Marshal(cases.CaseOpenedOutboxPayload{HostID: hostID, RouteRecheck: true, TargetKind: targetKind, TargetID: targetID, ExpectedRouteSig: expectedSig})
+	return models.DeliveryOutboxItem{WorkspaceID: workspaceID, Kind: models.DeliveryKindCaseOpened, DedupeKey: "route_recheck:" + reason + ":" + targetKind + ":" + targetID + ":" + hostID + ":" + id.New("rr"), PayloadJSON: string(payloadJSON), NextAttemptAt: time.Now().UTC()}
+}
+func (s *Server) stageRouteRecheckSweep(ctx context.Context, workspaceID, hostID, targetKind, targetID, reason, expectedSig string) error {
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := s.store.EnqueueDelivery(save, s.routeRecheckOutboxItem(workspaceID, hostID, targetKind, targetID, reason, expectedSig))
+	return err
+}
+func (s *Server) enqueueRouteRecheckSweep(ctx context.Context, workspaceID, hostID, targetKind, targetID, reason string) error {
+	if err := s.stageRouteRecheckSweep(ctx, workspaceID, hostID, targetKind, targetID, reason, ""); err != nil {
+		return err
+	}
+	s.wakeDeliveryOutboxWorkers()
+	return nil
+}
+func (s *Server) routeRecheckConfigReady(ctx context.Context, workspaceID string, p cases.CaseOpenedOutboxPayload, policy models.Policy) (bool, error) {
+	if p.ExpectedRouteSig == "" {
+		return true, nil
+	}
+	switch p.TargetKind {
+	case "alert_channel":
+		ch, err := s.store.GetAlertChannel(ctx, workspaceID, p.TargetID)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && ch == nil) {
+			return false, nil
+		}
+		return err == nil && alertRouteSig(*ch) == p.ExpectedRouteSig, err
+	case "wakeup":
+		w, err := s.store.GetAgentWakeup(ctx, workspaceID, p.TargetID)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && w == nil) {
+			return false, nil
+		}
+		return err == nil && wakeupRouteSig(*w) == p.ExpectedRouteSig, err
+	default:
+		return policyRouteSig(policy) == p.ExpectedRouteSig, nil
+	}
+}
+
+func routeRecheckLockKey(workspaceID string, p cases.CaseOpenedOutboxPayload) string {
+	if p.TargetKind != "" && p.TargetID != "" {
+		return p.TargetKind + ":" + workspaceID + ":" + p.TargetID
+	}
+	if p.CaseID == "" && p.HostID == "" && p.RouteRecheck {
+		return "policy:" + workspaceID
+	}
+	return ""
+}
+func (s *Server) dispatchCaseOpenedForCase(ctx context.Context, workspaceID string, c models.Case, policy models.Policy, targetKind, targetID string, routeRecheck bool) error {
+	host, err := s.store.GetHost(ctx, workspaceID, c.HostID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if host == nil {
+		return nil
+	}
+	openRes, err := s.store.LoadOpenCaseFindings(ctx, workspaceID, c.ID)
+	if err != nil {
+		return err
+	}
+	if len(openRes.Findings) == 0 {
+		return nil
+	}
+	c.Severity = models.Severity(firstNonEmpty(string(openRes.MaxSeverity), string(models.SeverityInfo)))
+	configured := s.configuredBaseURL()
+	if (targetKind == "" || targetKind == "alert_channel") && s.alerts != nil {
+		if err := s.alerts.DispatchCaseEventForChannel(ctx, workspaceID, *host, c, alerts.CaseAlertActionTrigger, policy, configured, targetID); err != nil {
+			return err
+		}
+	}
+	if (targetKind == "" || targetKind == "wakeup") && s.wakeups != nil {
+		if err := s.wakeups.EnqueueCaseFindingsFiltered(ctx, workspaceID, *host, c, openRes.Findings, configured, targetID, routeRecheck); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (s *Server) hostInMaintenance(ctx context.Context, workspaceID, hostID string, now time.Time) (bool, time.Time, error) {
+	host, err := s.store.GetHost(ctx, workspaceID, hostID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, time.Time{}, nil
+	}
+	if err != nil || host == nil {
+		return false, time.Time{}, err
+	}
+	return alerts.ActiveMaintenanceEndsAt(ctx, s.store, workspaceID, *host, now)
+}
+
 func (s *Server) deliverCaseOpenedOutboxItem(ctx context.Context, item models.DeliveryOutboxItem) error {
 	var payload cases.CaseOpenedOutboxPayload
 	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
 		return err
 	}
+	if key := routeRecheckLockKey(item.WorkspaceID, payload); key != "" {
+		defer s.routeConfigLocks.Lock(key)()
+	}
+	policy, err := s.loadWorkspacePolicy(ctx, item.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	if ready, err := s.routeRecheckConfigReady(ctx, item.WorkspaceID, payload, *policy); err != nil || !ready {
+		return err
+	}
 	if strings.TrimSpace(payload.CaseID) == "" {
+		if !payload.RouteRecheck {
+			return nil
+		}
+		page, err := s.store.ListCases(ctx, item.WorkspaceID, store.CaseFilter{HostID: payload.HostID, States: routeRecheckCaseStates, Cursor: payload.Cursor, Limit: 100, OrderByID: true})
+		if err != nil {
+			return err
+		}
+		for _, c := range page {
+			inMaint, endsAt, err := s.hostInMaintenance(ctx, item.WorkspaceID, c.HostID, time.Now().UTC())
+			if err != nil {
+				return err
+			}
+			if inMaint {
+				p := payload
+				p.CaseID, p.HostID, p.Episode, p.OpenSeverity = c.ID, c.HostID, c.Episode, c.Severity
+				if err := s.enqueueRouteRecheckOutbox(ctx, item.WorkspaceID, item.DedupeKey+":m:"+c.ID, p, endsAt); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := s.dispatchCaseOpenedForCase(ctx, item.WorkspaceID, c, *policy, payload.TargetKind, payload.TargetID, true); err != nil {
+				return err
+			}
+		}
+		if len(page) == 100 {
+			payload.Cursor = page[len(page)-1].ID
+			if err := s.enqueueRouteRecheckOutbox(ctx, item.WorkspaceID, item.DedupeKey+":p:"+payload.Cursor, payload, time.Now().UTC()); err != nil {
+				return err
+			}
+		}
+		s.wakeDeliveryOutboxWorkers()
 		return nil
 	}
 	c, err := s.store.GetCase(ctx, item.WorkspaceID, payload.CaseID)
@@ -961,21 +1101,11 @@ func (s *Server) deliverCaseOpenedOutboxItem(ctx context.Context, item models.De
 	if err != nil {
 		return err
 	}
-	if c == nil || c.State == models.CaseStateClosed || c.State == models.CaseStateVerified || c.State == models.CaseStateAcceptedRisk || c.ClosedMs != nil || c.DetachedMs != nil {
-		return nil
-	}
-	host, err := s.store.GetHost(ctx, item.WorkspaceID, c.HostID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if host == nil {
+	if c == nil || !routeRecheckEligible(*c) {
 		return nil
 	}
 	now := time.Now().UTC()
-	inMaint, endsAt, err := alerts.ActiveMaintenanceEndsAt(ctx, s.store, item.WorkspaceID, *host, now)
+	inMaint, endsAt, err := s.hostInMaintenance(ctx, item.WorkspaceID, c.HostID, now)
 	if err != nil {
 		return err
 	}
@@ -985,43 +1115,12 @@ func (s *Server) deliverCaseOpenedOutboxItem(ctx context.Context, item models.De
 		}
 		return errDeliveryDeferred
 	}
-	policy, err := s.loadWorkspacePolicy(ctx, item.WorkspaceID)
-	if err != nil {
+	if err := s.dispatchCaseOpenedForCase(ctx, item.WorkspaceID, *c, *policy, payload.TargetKind, payload.TargetID, payload.RouteRecheck); err != nil {
 		return err
-	}
-	if policy == nil {
-		fallback := models.DefaultPolicy(item.WorkspaceID)
-		policy = &fallback
-	}
-	openRes, err := s.store.LoadOpenCaseFindings(ctx, item.WorkspaceID, c.ID)
-	if err != nil {
-		return err
-	}
-	if len(openRes.Findings) == 0 {
-		return nil
-	}
-	openFindings := openRes.Findings
-	openSeverity := openRes.MaxSeverity
-	if openSeverity == "" {
-		openSeverity = models.SeverityInfo
-	}
-	caseForNotify := *c
-	caseForNotify.Severity = openSeverity
-	configured := s.configuredBaseURL()
-	if s.alerts != nil {
-		if err := s.alerts.DispatchCaseEvent(ctx, item.WorkspaceID, *host, caseForNotify, alerts.CaseAlertActionTrigger, *policy, configured); err != nil {
-			return err
-		}
-	}
-	if s.wakeups != nil {
-		if err := s.wakeups.EnqueueCaseFindings(ctx, item.WorkspaceID, *host, caseForNotify, openFindings, configured); err != nil {
-			return err
-		}
 	}
 	s.wakeDeliveryOutboxWorkers()
 	return nil
 }
-
 func (s *Server) updateAnalysisQueueMetric(ctx context.Context) {
 	if s.metrics == nil || s.store == nil {
 		return
@@ -1052,7 +1151,20 @@ func (s *Server) RunAnalysisRecoveryLoop(ctx context.Context) {
 		}
 	}
 }
-
+func (s *Server) dispatchAlertsAsync(workspaceID string, host models.Host, findings []models.Finding, policy models.Policy, baseURL string) {
+	if s.alerts == nil || len(findings) == 0 {
+		return
+	}
+	copied := append([]models.Finding(nil), findings...)
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		ctx, cancel := context.WithTimeout(s.bgCtx, 35*time.Second)
+		defer cancel()
+		s.alerts.DispatchFindings(ctx, workspaceID, host, copied, policy, baseURL)
+		s.wakeDeliveryOutboxWorkers()
+	}()
+}
 func (s *Server) dispatchWakeupsAsync(workspaceID string, host models.Host, findings []models.Finding, _ string) {
 	if s.wakeups == nil || len(findings) == 0 {
 		return
@@ -1062,13 +1174,12 @@ func (s *Server) dispatchWakeupsAsync(workspaceID string, host models.Host, find
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
-		ctx, cancel := context.WithTimeout(s.bgCtx, 10*time.Second)
+		ctx, cancel := context.WithTimeout(s.bgCtx, 35*time.Second)
 		defer cancel()
 		s.wakeups.DispatchFindings(ctx, workspaceID, host, copied, baseURL)
 		s.wakeDeliveryOutboxWorkers()
 	}()
 }
-
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -1139,6 +1250,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/wakeups/events", s.withPerm(models.PermAlertsRead, s.handleListWakeupEvents))
 	mux.HandleFunc("GET /api/v1/alert-channels", s.withPerm(models.PermAlertsRead, s.handleListAlertChannels))
 	mux.HandleFunc("POST /api/v1/alert-channels", s.withPerm(models.PermAlertsWrite, s.handleUpsertAlertChannel))
+	mux.HandleFunc("PUT /api/v1/alert-channels/{id}", s.withPerm(models.PermAlertsWrite, s.handleUpdateAlertChannel))
+	mux.HandleFunc("PATCH /api/v1/alert-channels/{id}", s.withPerm(models.PermAlertsWrite, s.handleUpdateAlertChannel))
 	mux.HandleFunc("DELETE /api/v1/alert-channels/{id}", s.withPerm(models.PermAlertsWrite, s.handleDeleteAlertChannel))
 	mux.HandleFunc("POST /api/v1/alert-channels/{id}/test", s.withPerm(models.PermAlertsWrite, s.handleTestAlertChannel))
 	mux.HandleFunc("GET /api/v1/alert-events", s.withPerm(models.PermAlertsRead, s.handleListAlertEvents))
@@ -1207,7 +1320,6 @@ func acceptsGzip(h http.Header) bool {
 	}
 	return false
 }
-
 func gzipResponseMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add("Vary", "Accept-Encoding")
@@ -1220,7 +1332,6 @@ func gzipResponseMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(g, r)
 	})
 }
-
 func (g *gzipResponseWriter) finish() {
 	g.start(false)
 	if g.gz != nil {
@@ -1240,13 +1351,11 @@ type gzipResponseWriter struct {
 }
 
 func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
-
 func compressibleType(value string) bool {
 	kind, _, _ := strings.Cut(value, ";")
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	return (strings.HasPrefix(kind, "text/") && kind != "text/event-stream") || kind == "application/json" || strings.HasSuffix(kind, "+json") || kind == "application/javascript" || kind == "application/xml" || kind == "image/svg+xml"
 }
-
 func (g *gzipResponseWriter) WriteHeader(status int) {
 	if g.status != 0 {
 		return
@@ -1261,7 +1370,6 @@ func (g *gzipResponseWriter) WriteHeader(status int) {
 		g.start(false)
 	}
 }
-
 func (g *gzipResponseWriter) start(compress bool) error {
 	if g.dst != nil {
 		return nil
@@ -1292,7 +1400,6 @@ func (g *gzipResponseWriter) start(compress bool) error {
 	}
 	return nil
 }
-
 func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 	if g.status == 0 {
 		g.WriteHeader(http.StatusOK)
@@ -1319,7 +1426,6 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 	written, err := g.dst.Write(p[n:])
 	return n + written, err
 }
-
 func (g *gzipResponseWriter) Flush() {
 	g.start(false)
 	if g.gz != nil {
@@ -1327,7 +1433,6 @@ func (g *gzipResponseWriter) Flush() {
 	}
 	http.NewResponseController(g.ResponseWriter).Flush()
 }
-
 func (s *Server) userPrincipal(r *http.Request) (*auth.Principal, error) {
 	if p, ok := auth.PrincipalFromContext(r.Context()); ok && p.Kind != auth.PrincipalAgent {
 		return p, nil
@@ -1344,11 +1449,9 @@ func (s *Server) checkCrossOrigin(r *http.Request) error {
 	}
 	return cop.Check(r)
 }
-
 func crossOriginBlocked(r *http.Request, p *auth.Principal) bool {
 	return p != nil && p.Kind == auth.PrincipalUser && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
 }
-
 func (s *Server) authenticateRESTPrincipal(w http.ResponseWriter, r *http.Request) (*auth.Principal, bool) {
 	p, err := s.userPrincipal(r)
 	if err != nil {
@@ -1371,7 +1474,6 @@ func (s *Server) authenticateRESTPrincipal(w http.ResponseWriter, r *http.Reques
 	}
 	return p, true
 }
-
 func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := s.authenticateRESTPrincipal(w, r)
@@ -1385,7 +1487,6 @@ func (s *Server) withPerm(perm string, next userHandler) http.HandlerFunc {
 		next(w, r, p)
 	}
 }
-
 func (s *Server) withAnyPerm(perms []string, next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := s.authenticateRESTPrincipal(w, r)
@@ -1406,7 +1507,6 @@ func (s *Server) withAnyPerm(perms []string, next userHandler) http.HandlerFunc 
 		next(w, r, p)
 	}
 }
-
 func normalizeConfiguredBaseURL(raw string) string {
 	normalized, err := netutil.ValidateBaseURL(raw)
 	if err != nil {
@@ -1414,7 +1514,6 @@ func normalizeConfiguredBaseURL(raw string) string {
 	}
 	return normalized
 }
-
 func sanitizeRequestHost(r *http.Request) string {
 	if r == nil {
 		return "localhost"
@@ -1460,7 +1559,6 @@ func sanitizeRequestHost(r *http.Request) string {
 	}
 	return "localhost"
 }
-
 func strictIPAddr(raw string) (netip.Addr, bool) {
 	if raw == "" || strings.Contains(raw, "%") {
 		return netip.Addr{}, false
@@ -1471,7 +1569,6 @@ func strictIPAddr(raw string) (netip.Addr, bool) {
 	}
 	return addr, true
 }
-
 func validHostName(host string) bool {
 	if host == "" || strings.Contains(host, "%") {
 		return false
@@ -1481,7 +1578,6 @@ func validHostName(host string) bool {
 	}
 	return netutil.IsValidDNSName(host)
 }
-
 func validHostPort(port string) bool {
 	if port == "" {
 		return false
@@ -1494,18 +1590,15 @@ func validHostPort(port string) bool {
 	n, err := strconv.Atoi(port)
 	return err == nil && n >= 1 && n <= 65535
 }
-
 func (s *Server) configuredBaseURL() string {
 	return s.configuredURL
 }
-
 func (s *Server) effectiveBaseURL(r *http.Request) string {
 	if base := s.configuredBaseURL(); base != "" {
 		return base
 	}
 	return s.requestScheme(r) + "://" + sanitizeRequestHost(r)
 }
-
 func (s *Server) withAgent(next userHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := auth.PrincipalFromContext(r.Context())
@@ -1525,11 +1618,9 @@ func (s *Server) withAgent(next userHandler) http.HandlerFunc {
 		next(w, r, p)
 	}
 }
-
 func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, "not found")
 }
-
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 		writeError(w, http.StatusNotFound, "not found")
@@ -1562,22 +1653,18 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, response)
 }
-
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
-
 func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
 }
-
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	return json.NewDecoder(r.Body).Decode(dst)
 }
-
 func decodeOptionalBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
@@ -1592,7 +1679,6 @@ func decodeOptionalBody(w http.ResponseWriter, r *http.Request, dst any, limit i
 	}
 	return nil
 }
-
 func nonNil[T any](values []T) []T {
 	if values == nil {
 		return []T{}
