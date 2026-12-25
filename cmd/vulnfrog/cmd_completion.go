@@ -54,6 +54,7 @@ var completionCommands = []completionItem{
 	{"bundle", "Generate keys, sign, and verify offline advisory bundles"},
 	{"cases", "List, inspect, acknowledge, and resolve remediation cases"},
 	{"maintenance", "Manage maintenance windows"},
+	{"scan", "Run a zero-setup read-only local or SSH security scan"},
 	{"scan-gate", "Evaluate Trivy SARIF or CycloneDX SBOM against policy"},
 }
 

@@ -348,6 +348,8 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdCases(cmdArgs, g)
 	case "maintenance":
 		return a.cmdMaintenance(cmdArgs, g)
+	case "scan":
+		return a.cmdScan(cmdArgs, g)
 	case "scan-gate":
 		return a.cmdScanGate(cmdArgs, g)
 	case "triage":
@@ -440,6 +442,7 @@ Commands:
     join          Accept a workspace invite and join the server
     status        Show server health and fleet overview
     doctor        Diagnose configuration and connectivity
+    scan [target] Run a zero-setup read-only local or SSH security scan
     completion    Print shell completion scripts
 
   Workspace administration
