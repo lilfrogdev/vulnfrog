@@ -342,9 +342,23 @@ server, and starts the service. `--tls acme` includes the
 | `--dry-run` | Prints the ordered deploy plan and exits without installing, starting, or writing remote files |
 | `--non-interactive` | Takes every value from flags or environment variables, so it works in CI and configuration management |
 | `--alert-severity <s>` | Sets the workspace `default_alert_severity` inherited by channels and wakeups that omit `min_severity` |
-| `--log-retention-days <n>` | Sets `log_store.retention_days` (`0` keeps events forever in normal modes, except under `--profile vps-web` where `0` is overridden to `30` days; see [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention)) |
+| `--log-retention-days <n>` | Sets `log_store.retention_days` (default `30` days when omitted, both normally and under `--profile vps-web`); passing `--log-retention-days=0` explicitly keeps events forever, including under `--profile vps-web` (see [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention)) |
 
 `--alert-severity` can also be set later with `vulnfrog policy set --alert-severity`.
+
+`setup --deploy` exposes agent provisioning options under `--agent-*` names with
+the same parsing and validation as `enroll ssh` and `/install.sh`:
+`--agent-fast-interval`, `--agent-interval`,
+`--agent-inventory-interval`, `--agent-heartbeat`, `--agent-logs-interval`,
+`--agent-runtime-interval`, `--agent-log-path auth|audit|firewall=PATH`,
+`--agent-journald-fallback`, `--agent-log-max-bytes`, `--agent-log-max-events`,
+`--agent-use-default-tls-paths`, `--agent-log-cursor`, `--agent-fim-path`,
+`--agent-canary-path`, `--agent-tls-paths`, `--agent-tls-endpoints`,
+`--agent-docker-socket`, `--agent-podman-socket`, `--agent-retain-process-args`,
+`--agent-tag`, `--agent-enable-logs`, `--agent-enable-ebpf`, and
+`--agent-tls-min-version`. The provisioning-only `--replace-agent-config`
+(unprefixed) is accepted by `setup --deploy`, `enroll ssh`, and `/install.sh`,
+not by `vulnfrog-agent run`.
 
 The `vps-web` profile writes a unique `0600` `vps-web-bootstrap-<16-hex-chars>.txt`
 credentials file next to the CLI config, never changes host firewalls, preserves
@@ -604,7 +618,7 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `--client-tls-min-versi
 | `vulnfrog enroll create [--label <name>] [--ttl 15m]` | Issue a one-time enrollment token (default 15m) and print both env-token and `--pair` install commands |
 | `vulnfrog enroll list` | List outstanding enrollment tokens |
 | `vulnfrog enroll pending [--status pending\|all] [--json]` | List zero-secret pairing requests waiting for operator approval |
-| `vulnfrog enroll ssh <user@host> [user@host2 ...] [--ssh-port N] [--ssh-identity FILE] [--tag k=v]... [--enable-logs] [--enable-ebpf] [--agent-tls-min-version 1.2\|1.3] [--upgrade] [--no-wait] [--dry-run]` | (v0.20.0+) Install, configure, and enroll Linux hosts over SSH, then wait for the first authoritative snapshot and print a host risk brief (refuses loopback or plaintext non-loopback server URLs). Rewrites `/etc/vulnfrog/agent.yaml` and systemd sensor overrides on every run, including `--upgrade` (preserving host token and `tls_min_version`, but replacing custom `agent.yaml` settings such as `fim_paths` or `canary_paths`). For binary-only upgrades on configured hosts, use `sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart` on the host |
+| `vulnfrog enroll ssh <user@host> [user@host2 ...] [--ssh-port N] [--ssh-identity FILE] [--tag k=v]... [--enable-logs] [--enable-ebpf] [--agent-tls-min-version 1.2\|1.3] [--upgrade] [--replace-agent-config] [--no-wait] [--dry-run]` | (v0.20.0+) Install, configure, and enroll Linux hosts over SSH, then wait for the first authoritative snapshot and print a host risk brief (refuses loopback or plaintext non-loopback server URLs). Re-runs and `--upgrade` preserve existing `/etc/vulnfrog/agent.yaml`, the systemd unit, host token, and sensor drop-ins by default (binary refresh only when no provisioning flags are passed); passing explicit provisioning flags performs a validated surgical YAML merge with an `agent.yaml.bak` backup and TLS 1.3 downgrade protection, and `--replace-agent-config` opts into full config replacement |
 | `vulnfrog enroll approve <PAIR-CODE> [--workspace <ws>] [--wait]` | Approve a pairing request and register the host (`--wait` requires v0.20.0+ and waits up to 20s for the first snapshot and prints a risk brief) |
 | `vulnfrog enroll reject <PAIR-CODE>` | Reject a pending pairing request |
 | `vulnfrog alert list\|create\|delete\|test\|history` | Manage Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels |
@@ -682,30 +696,53 @@ vulnfrog enroll ssh ops@edge-1 --enable-ebpf --agent-tls-min-version 1.3
 # Preview the per-host plan without running or writing anything
 vulnfrog enroll ssh --dry-run ops@app-1
 
-# Push-reconfigure + binary refresh (only for hosts managed solely via enroll ssh flags; rewrites agent.yaml)
+# Refresh the binary and preserve existing agent.yaml, unit, token, and drop-ins
+vulnfrog enroll ssh --upgrade ops@web-1
+
+# Explicit provisioning flags apply a validated surgical YAML merge (agent.yaml.bak backup)
 vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
+
+# Opt into full config replacement (rewrites agent.yaml, unit, and sensor drop-ins)
+vulnfrog enroll ssh --upgrade --replace-agent-config ops@web-1
 
 # Non-blocking JSON output for automation
 vulnfrog enroll ssh --no-wait --json --tag env=staging ops@stage-1
 ```
 
-`vulnfrog enroll ssh` rewrites `/etc/vulnfrog/agent.yaml` and the systemd sensor
-overrides on every run, including `--upgrade`. It preserves the existing host
-token and existing `tls_min_version` when `--agent-tls-min-version` and
-`VULNFROG_AGENT_TLS_MIN_VERSION` are unset, but does not preserve previous
-`--tag`, `--enable-logs`, `--enable-ebpf`, `fim_paths`, `canary_paths`, or
-other custom `agent.yaml` settings. For binary-only upgrades on hosts with an
-existing configuration, run `sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart`
-on the host instead.
+`vulnfrog enroll ssh` verifies binary checksums, installs and configures the
+service, enrolls with a single-use 15m token, preserves an existing host token on
+re-runs, and waits for the first authoritative snapshot before printing a host
+risk brief. Re-runs and `--upgrade` with no provisioning flags refresh only the
+agent binary and preserve existing `/etc/vulnfrog/agent.yaml`, the systemd unit,
+host token, and systemd sensor drop-ins byte-for-byte. Passing explicit
+provisioning flags performs a validated surgical YAML merge into `agent.yaml`
+(writing `agent.yaml.bak` with mode `0600` first and rejecting accidental TLS
+1.3 to 1.2 downgrades unless explicitly requested); `--replace-agent-config`
+opts into full config replacement and refreshes the unit and sensor drop-ins.
+
+Provisioning flag parity is shared across `enroll ssh`, `setup --deploy` (under
+`--agent-*` names), `/install.sh`, and `vulnfrog-agent run`: `--fast-interval`
+(alias for `--interval`), `--heartbeat`, `--inventory-interval`,
+`--logs-interval`, `--runtime-interval`, `--log-path auth|audit|firewall=PATH`,
+`--journald-fallback`, `--log-max-bytes`, `--log-max-events`,
+`--use-default-tls-paths`, `--log-cursor`, `--fim-path`, `--canary-path`,
+`--tls-paths`, `--tls-endpoints`, `--docker-socket`, `--podman-socket`,
+`--retain-process-args`, `--enable-logs`, `--enable-ebpf`, and `--tag`. The
+install surfaces (`enroll ssh`, `setup --deploy`, and `/install.sh`, where
+`--reconfigure` aliases `--replace-agent-config`) also accept
+`--replace-agent-config`. For example, pass
+`--log-path auth=/var/log/auth.log --journald-fallback=false
+--log-max-bytes 65536 --log-max-events 200 --use-default-tls-paths=false
+--log-cursor /var/lib/vulnfrog-agent/logs.cursor`.
 
 `--dry-run` prints the per-host plan without running or writing anything.
-`--upgrade` refreshes the agent binary on the remote host as part of that full
-reconfiguration. `--tag`, `--enable-logs`, `--enable-ebpf`, and
-`--agent-tls-min-version` set baseline tags, collectors, and the agent TLS
-minimum; `--ssh-port` and `--ssh-identity` select custom SSH access; `--no-wait`
-skips the snapshot wait and `--json` emits structured results. The command
-refuses loopback server URLs and plaintext non-loopback server URLs so a remote
-host never enrolls against an unreachable or unencrypted endpoint.
+`--upgrade` refreshes the agent binary on the remote host. `--tag`,
+`--enable-logs`, `--enable-ebpf`, and `--agent-tls-min-version` set baseline tags,
+collectors, and the agent TLS minimum; `--ssh-port` and `--ssh-identity` select
+custom SSH access; `--no-wait` skips the snapshot wait and `--json` emits
+structured results. The command refuses loopback server URLs and plaintext
+non-loopback server URLs so a remote host never enrolls against an unreachable or
+unencrypted endpoint.
 
 ### Zero-secret agent pairing (Mode A)
 
@@ -781,13 +818,38 @@ history.
    self-hosted binary returns `404` or the download fails. Useful flags:
 
    ```bash
-   ... | sudo sh -s -- --enable-logs --enable-ebpf \
-     --fim-path '/var/www/**/*' --canary-path /etc/vulnfrog/canary-creds.txt \
+   ... | sudo sh -s -- --fast-interval 5m --heartbeat 30s --enable-logs --enable-ebpf \
+     --log-path auth=/var/log/auth.log --log-path audit=/var/log/audit/audit.log \
+     --journald-fallback=false --log-max-bytes 65536 --log-max-events 200 \
+     --use-default-tls-paths=false --log-cursor /var/lib/vulnfrog-agent/logs.cursor \
+     --fim-path /etc/nginx/nginx.conf --fim-path /etc/systemd/system/app.service \
+     --canary-path /etc/vulnfrog/canary-creds.txt \
+     --tls-paths '/etc/ssl/certs/vulnfrog-*.pem' --tls-endpoints vulnfrog.example.com:443 \
      --tag role=web --sha256 <hex>
    ```
 
    `--sha256` or `--checksums-url` pin the expected binary; `--skip-checksum` is
-   available but not recommended. Manual install:
+   available but not recommended. `/install.sh` is safe to re-run and upgrade:
+   an existing `/etc/vulnfrog/agent.yaml` is preserved byte-for-byte along with
+   the systemd unit, host token, and sensor drop-ins unless
+   `--replace-agent-config` (alias `--reconfigure`) is passed. Passing
+   provisioning flags without `--replace-agent-config` prints a preservation
+   notice; `--replace-agent-config` writes `agent.yaml.bak` (`0600`) before
+   rewriting and keeps an existing TLS 1.3 minimum (detected YAML-aware from
+   top-level, nested `agent:`, or flow-style `tls_min_version`) when
+   `--tls-min-version` / `--agent-tls-min-version` is omitted; if the existing
+   value cannot be determined it fails closed unless `--tls-min-version` is
+   passed explicitly. The full
+   provisioning flag set (including `--fast-interval`, `--log-path`,
+   `--journald-fallback`, `--log-max-bytes`, `--log-max-events`,
+   `--use-default-tls-paths`, `--log-cursor`, `--fim-path`, `--canary-path`,
+   `--tls-paths`, `--tls-endpoints`, `--docker-socket`, `--podman-socket`,
+   `--retain-process-args`, `--heartbeat`, `--logs-interval`,
+   `--runtime-interval`) matches `enroll ssh`, `setup --deploy` (`--agent-*`),
+   and `vulnfrog-agent run`. The provisioning-only `--replace-agent-config`
+   (accepted by `enroll ssh`, `setup --deploy`, and `/install.sh`) and the
+   `/install.sh` alias `--reconfigure` are not `vulnfrog-agent run` flags.
+   Manual install:
 
    ```bash
    make build-linux   # run on your workstation
@@ -814,6 +876,46 @@ history.
    sudo systemctl enable --now vulnfrog-agent
    ```
 
+   A fuller local `/etc/vulnfrog/agent.yaml` with typed log paths, explicit TLS
+   paths, FIM, and canary traps:
+
+   ```yaml
+   server_url: "https://vulnfrog.example.com"
+   interval: "5m"
+   inventory_interval: "60m"
+   heartbeat: "60s"
+   tls_min_version: "1.3"
+   use_default_tls_paths: false
+   tls_paths:
+     - "/etc/ssl/certs/vulnfrog-*.pem"
+   tls_endpoints:
+     - "vulnfrog.example.com:443"
+   fim_paths:
+     - "/etc/passwd"
+     - "/etc/ssh/sshd_config"
+   canary_paths:
+     - "/etc/vulnfrog/canary-creds.txt"
+   logs_enabled: true
+   logs:
+     interval: "30s"
+     cursor_file: "/var/lib/vulnfrog-agent/logs.cursor"
+     auth_paths:
+       - "/var/log/auth.log"
+     audit_paths:
+       - "/var/log/audit/audit.log"
+     firewall_paths:
+       - "/var/log/ufw.log"
+     journald_fallback: true
+     max_bytes: 524288
+     max_events: 200
+   ```
+
+   The nested block populates `logs.auth_paths`, `logs.audit_paths`,
+   `logs.firewall_paths`, `logs.journald_fallback`, `logs.max_bytes`, and
+   `logs.max_events`. The flat keys emitted by `/install.sh` (`auth_log_paths`,
+   `audit_log_paths`, `firewall_log_paths`, `journald_fallback`, `log_max_bytes`,
+   `log_max_events`) are equivalent and both forms are accepted.
+
 3. **Confirm the host is online** with `vulnfrog hosts`. The agent persists its
    issued token at `/var/lib/vulnfrog-agent/agent.token`, so you can remove the
    one-time `enrollment_token` from the config after the first successful run. The
@@ -822,9 +924,13 @@ history.
 Agent configuration is honored equally from `agent.yaml`, environment variables
 (`VULNFROG_ENROLL_TOKEN`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`,
 `VULNFROG_AGENT_TAGS`, `VULNFROG_RETAIN_PROCESS_ARGS`, `VULNFROG_ENABLE_LOGS`,
-`VULNFROG_ENABLE_EBPF`), command-line flags (`--fim-path`, `--canary-path`,
-`--tag`, `--retain-process-args`, `--enable-logs`, `--enable-ebpf`), and installer
-flags. Later sources win: file, then environment, then flags. Process arguments are
+`VULNFROG_ENABLE_EBPF`), command-line flags (`--fast-interval`,
+`--log-path auth|audit|firewall=PATH`, `--journald-fallback`, `--log-max-bytes`,
+`--log-max-events`, `--use-default-tls-paths`, `--log-cursor`, `--fim-path`,
+`--canary-path`, `--tag`, `--retain-process-args`, `--enable-logs`,
+`--enable-ebpf`), and installer flags (`/install.sh`, `enroll ssh`, and
+`setup --deploy` with `--agent-*` names). Later sources win: file, then
+environment, then flags. Process arguments are
 stripped by default; set `retain_process_args: true` only when the extra visibility
 is required, and note that retained values are still secret-scrubbed.
 
@@ -955,18 +1061,22 @@ vulnfrog upgrade --version v0.19.2 --verify-signature
 sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart --verify-signature
 ```
 
-On v0.20.0+, for hosts managed solely through `enroll ssh` flags (no custom
-`fim_paths`, `canary_paths`, or hand-edited `agent.yaml` settings), you can
-also refresh the binary and regenerate `agent.yaml` over SSH by repeating the
-host's desired `--tag`, `--enable-logs`, and `--enable-ebpf` flags:
+On v0.20.0+, `vulnfrog enroll ssh --upgrade` refreshes the agent binary and
+preserves existing `/etc/vulnfrog/agent.yaml`, the systemd unit, host token, and
+sensor drop-ins by default. Passing explicit provisioning flags such as
+`--fim-path`, `--canary-path`, `--enable-logs`, or `--tag env=prod` performs a
+validated surgical YAML merge (with an `agent.yaml.bak` backup and TLS 1.3
+downgrade protection), and `--replace-agent-config` opts into full config
+replacement:
 
 ```bash
+vulnfrog enroll ssh --upgrade ops@web-1
 vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
+vulnfrog enroll ssh --upgrade --replace-agent-config ops@web-1
 ```
 
-For hosts with any existing custom `agent.yaml` configuration, keep
-`sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart` as
-the default upgrade path so only the binary is replaced. Use `--restart` when
+`sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart`
+remains the direct host-side binary-only upgrade command; use `--restart` when
 upgrading a running service. For package installs, use your
 package manager for upgrades and removal. For script installs, run `sh install.sh --uninstall`
 with the public CLI installer or `.\install.ps1 -Uninstall` on Windows. For the Linux

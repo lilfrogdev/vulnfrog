@@ -7,19 +7,19 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"gopkg.in/yaml.v3"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
-
-	"gopkg.in/yaml.v3"
-
-	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
-	"github.com/lilfrogdev/vulnfrog/internal/models"
-	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 )
 
 type hostRiskItem struct {
@@ -29,7 +29,6 @@ type hostRiskItem struct {
 	RuleID   string `json:"rule_id,omitempty"`
 	KEV      bool   `json:"kev,omitempty"`
 }
-
 type hostRiskBrief struct {
 	HostID        string         `json:"host_id"`
 	Hostname      string         `json:"hostname,omitempty"`
@@ -42,7 +41,6 @@ type hostRiskBrief struct {
 	AttackPaths   int            `json:"attack_paths,omitempty"`
 	TopRisks      []hostRiskItem `json:"top_risks,omitempty"`
 }
-
 type enrollSSHOptions struct {
 	Targets                                               []string
 	SSHPort                                               int
@@ -50,8 +48,9 @@ type enrollSSHOptions struct {
 	Tags                                                  map[string]string
 	EnableLogs, EnableEBPF, Upgrade, NoWait, DryRun, JSON bool
 	ClientTLSMinVersion                                   uint16
+	Provision                                             config.AgentProvisionSpec
+	provisionBound                                        bool
 }
-
 type enrollSSHHostResult struct {
 	Target                string         `json:"target"`
 	HostID                string         `json:"host_id,omitempty"`
@@ -67,21 +66,39 @@ type enrollSSHHostResult struct {
 	HostBrief             *hostRiskBrief `json:"host_brief,omitempty"`
 	Error                 string         `json:"error,omitempty"`
 }
-
 type enrollSSHDeps struct {
 	Runner deployRunner
 	Sleep  func(time.Duration)
 	Random io.Reader
 }
-
 type agentInstallSpec struct {
-	Arch, ServerURL, HubBinaryBase, TLSMinVersion          string
-	LogsEnabled, EBPFEnabled, InstallBinary, ManageSensors bool
-	Tags                                                   map[string]string
+	Arch, ServerURL, HubBinaryBase, TLSMinVersion                                                                                          string
+	LogsEnabled, EBPFEnabled, InstallBinary, ManageSensors, SkipConfig, SkipUnit, SkipSensors, BackupConfig, AtomicConfig, PreserveSensors bool
+	Tags                                                                                                                                   map[string]string
+	ConfigYAML                                                                                                                             []byte
 }
 
+func normalizeEnrollSSHProvision(opts enrollSSHOptions) config.AgentProvisionSpec {
+	s := opts.Provision
+	if opts.provisionBound {
+		return s
+	}
+	if len(opts.Tags) > 0 && s.Tags == nil {
+		s.Tags = maps.Clone(opts.Tags)
+	}
+	enabled := true
+	if opts.EnableLogs && s.EnableLogs == nil {
+		s.EnableLogs = &enabled
+	}
+	if opts.EnableEBPF && s.EnableEBPF == nil {
+		s.EnableEBPF = &enabled
+	}
+	if tls := strings.TrimSpace(opts.AgentTLSMinVersion); tls != "" && s.TLSMinVersion == nil {
+		s.TLSMinVersion = &tls
+	}
+	return s
+}
 func stringOr(v, fallback string) string { return cmp.Or(strings.TrimSpace(v), fallback) }
-
 func validateSSHHostTarget(flagName, target string) error {
 	if target == "" {
 		return errors.New(flagName + " requires user@host")
@@ -94,7 +111,6 @@ func validateSSHHostTarget(flagName, target string) error {
 	}
 	return nil
 }
-
 func validateSSHConnection(port int, identity string) error {
 	if port < 1 || port > 65535 {
 		return fmt.Errorf("invalid --ssh-port %d (must be 1..65535)", port)
@@ -104,7 +120,6 @@ func validateSSHConnection(port int, identity string) error {
 	}
 	return nil
 }
-
 func validateEnrollSSHServerURL(raw string) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
@@ -118,7 +133,6 @@ func validateEnrollSSHServerURL(raw string) (string, error) {
 	}
 	return trimmed, nil
 }
-
 func renderAgentYAML(serverURL, tlsMinVersion string, logsEnabled, ebpfEnabled bool, tags map[string]string) (string, error) {
 	doc := map[string]any{"server_url": strings.TrimRight(strings.TrimSpace(serverURL), "/"), "interval": "5m", "inventory_interval": "60m", "logs_enabled": logsEnabled, "ebpf_enabled": ebpfEnabled, "retain_process_args": false}
 	if v := strings.TrimSpace(tlsMinVersion); v != "" {
@@ -130,7 +144,6 @@ func renderAgentYAML(serverURL, tlsMinVersion string, logsEnabled, ebpfEnabled b
 	data, err := yaml.Marshal(doc)
 	return string(data), err
 }
-
 func renderAgentBinaryInstallScript(arch, hubBaseURL string) string {
 	hubBlock, hubEnd := "", ""
 	if hubBase := strings.TrimRight(strings.TrimSpace(hubBaseURL), "/"); strings.HasPrefix(strings.ToLower(hubBase), "https://") {
@@ -169,7 +182,6 @@ verify_sha "$asset" SHA256SUMS
 %sinstall -o root -g root -m 0755 "$dir/$asset" "$tmp_target"; mv -f "$tmp_target" "$target"
 VULNFROG_AGENT_INSTALL`, posixQuote("vulnfrog-agent-linux-"+arch), posixQuote(deployReleaseDownloadBase), deployRemoteAgentBinary, hubBlock, hubEnd)
 }
-
 func deployYAMLProbeSetupLines() []string {
 	return []string{fmt.Sprintf(`vf_read_config() { if [ -r "$1" ]; then cat "$1" 2>/dev/null; else sudo -n cat "$1" 2>/dev/null; fi; }
 vf_has_pyyaml=0; if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then vf_has_pyyaml=1; fi
@@ -184,7 +196,6 @@ $vf_awk" < "$vf_tmp" || exit 1; fi
   rm -f "$vf_tmp"; vf_tmp=""
 }`, posixQuote(probeTLSHelpersPython), posixQuote(probeTLSHelpersAwk))}
 }
-
 func deployAgentProbeLines(includeHostname bool) []string {
 	hostLine, b := "", deployRemoteAgentBinary
 	if includeHostname {
@@ -200,25 +211,25 @@ if [ "$agent_ok" = "1" ]; then
   printf 'VF_AGENT_BINARY=1\n'
   if %s run --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-min-version([[:space:]=]|$)'; then printf 'VF_AGENT_BINARY_TLS_MIN=1\n'; else printf 'VF_AGENT_BINARY_TLS_MIN=0\n'; fi
 else printf 'VF_AGENT_BINARY=0\nVF_AGENT_BINARY_TLS_MIN=0\n'; fi
-if %s; then printf 'VF_AGENT_TOKEN=1\n'; else printf 'VF_AGENT_TOKEN=0\n'; fi`,
-		hostLine, b, b, b, b, b, b, deployAgentTokenCheckSnippet())}
+if %s; then printf 'VF_AGENT_TOKEN=1\n'; else printf 'VF_AGENT_TOKEN=0\n'; fi
+if sudo -n test -e %s 2>/dev/null || [ -e %s ]; then printf 'VF_AGENT_CONFIG=1\n'; else printf 'VF_AGENT_CONFIG=0\n'; fi
+if sudo -n test -e %s 2>/dev/null || [ -e %s ]; then printf 'VF_AGENT_UNIT=1\n'; else printf 'VF_AGENT_UNIT=0\n'; fi`,
+		hostLine, b, b, b, b, b, b, deployAgentTokenCheckSnippet(), deployRemoteAgentConfig, deployRemoteAgentConfig, deployRemoteAgentUnit, deployRemoteAgentUnit)}
 }
-
 func enrollSSHProbeScript(needAgentTLS bool) string {
-	c, tlsProbe := deployRemoteAgentConfig, ""
+	tlsProbe := ""
 	lines := append([]string{`printf 'VF_OS=%s\nVF_ARCH=%s\n' "$(uname -s)" "$(uname -m)"`}, deployAgentProbeLines(true)...)
 	if needAgentTLS {
 		lines = append(lines, deployYAMLProbeSetupLines()...)
-		tlsProbe = fmt.Sprintf("\n  vf_probe_yaml %s agent.yaml %s %s", c, posixQuote(probeTLSAgentPython), posixQuote(probeTLSAgentAwk))
+		tlsProbe = fmt.Sprintf("\n  vf_probe_yaml %s agent.yaml %s %s", deployRemoteAgentConfig, posixQuote(probeTLSAgentPython), posixQuote(probeTLSAgentAwk))
 	}
 	lines = append(lines, fmt.Sprintf(`if sudo -n test -e %s 2>/dev/null || [ -e %s ]; then
   vf_raw=$(if [ -r %s ]; then cat %s 2>/dev/null; else sudo -n cat %s 2>/dev/null; fi)
   vf_srv=$(printf '%%s\n' "$vf_raw" | awk '/^[[:space:]]*(server_url|hub_url)[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+#.*$/, ""); gsub(/^["'\'']|["'\'']$/, ""); print; exit}')
   printf 'VF_AGENT_SERVER_URL=%%s\n' "$vf_srv"%s
-fi`, c, c, c, c, c, tlsProbe))
+fi`, deployRemoteAgentConfig, deployRemoteAgentConfig, deployRemoteAgentConfig, deployRemoteAgentConfig, deployRemoteAgentConfig, tlsProbe))
 	return strings.Join(lines, "\n")
 }
-
 func evaluateSnapshotStatus(detail HostDetailResponse) (bool, string) {
 	if detail.LatestSnapshot == nil || strings.TrimSpace(detail.LatestSnapshot.ID) == "" {
 		return false, "pending"
@@ -230,11 +241,9 @@ func evaluateSnapshotStatus(detail HostDetailResponse) (bool, string) {
 	}
 	return false, "received_unverified"
 }
-
 func severityCountsTotal(c models.SeverityCounts) int {
 	return c.Critical + c.High + c.Medium + c.Low + c.Info
 }
-
 func fetchHostRiskBrief(ctx context.Context, client *hubClient, detail HostDetailResponse) *hostRiskBrief {
 	ctx = cmp.Or(ctx, context.Background())
 	brief := &hostRiskBrief{HostID: strings.TrimSpace(detail.Host.ID), Hostname: strings.TrimSpace(detail.Host.Hostname), PostureScore: detail.Host.PostureScore}
@@ -290,7 +299,6 @@ func fetchHostRiskBrief(ctx context.Context, client *hubClient, detail HostDetai
 	}
 	return brief
 }
-
 func resolveExactHostByHostname(ctx context.Context, client *hubClient, hostname string) string {
 	ref := strings.TrimSpace(hostname)
 	if client == nil || ref == "" {
@@ -313,7 +321,6 @@ func resolveExactHostByHostname(ctx context.Context, client *hubClient, hostname
 	}
 	return match
 }
-
 func waitForHostSnapshotAndBrief(
 	ctx context.Context, client *hubClient, hostID string,
 	resolveID func(context.Context) string, maxWait time.Duration, sleep func(time.Duration),
@@ -381,7 +388,6 @@ func waitForHostSnapshotAndBrief(
 	}
 	return false, lastStatus, hostID, nil
 }
-
 func printHostRiskBrief(w io.Writer, indent, label string, observed bool, status string, brief *hostRiskBrief) {
 	if w == nil {
 		return
@@ -418,22 +424,35 @@ func renderAgentSensorsDropIn(logsEnabled bool) string {
 	}
 	return s
 }
-
 func agentInstallScript(stageDir string, spec agentInstallSpec) string {
 	parts := []string{
 		"if ! sudo test -d /etc/vulnfrog; then sudo install -d -o root -g root -m 0750 /etc/vulnfrog; fi",
 		"sudo install -d -o root -g root -m 0750 " + deployRemoteAgentStateDir,
-		"sudo install -o root -g root -m 0600 " + posixQuote(stageDir+"/agent.yaml") + " " + deployRemoteAgentConfig,
-		"sudo install -o root -g root -m 0644 " + posixQuote(stageDir+"/vulnfrog-agent.service") + " " + deployRemoteAgentUnit,
 	}
-	if spec.ManageSensors && spec.EBPFEnabled {
-		parts = append(parts, "sudo install -d -o root -g root -m 0755 "+agentSensorsDropInDir, "sudo install -o root -g root -m 0644 "+posixQuote(stageDir+"/sensors.conf")+" "+agentSensorsDropInDir+"/sensors.conf")
-	} else if spec.ManageSensors {
+	if !spec.SkipConfig {
+		if spec.BackupConfig {
+			parts = append(parts, "if sudo test -e "+deployRemoteAgentConfig+"; then sudo install -o root -g root -m 0600 "+deployRemoteAgentConfig+" "+deployRemoteAgentConfig+".bak; fi")
+		}
+		if spec.AtomicConfig {
+			parts = append(parts, "sudo install -o root -g root -m 0600 "+posixQuote(stageDir+"/agent.yaml")+" "+deployRemoteAgentConfig+".tmp && sudo mv -f "+deployRemoteAgentConfig+".tmp "+deployRemoteAgentConfig)
+		} else {
+			parts = append(parts, "sudo install -o root -g root -m 0600 "+posixQuote(stageDir+"/agent.yaml")+" "+deployRemoteAgentConfig)
+		}
+	}
+	if !spec.SkipUnit {
+		parts = append(parts, "sudo install -o root -g root -m 0644 "+posixQuote(stageDir+"/vulnfrog-agent.service")+" "+deployRemoteAgentUnit)
+	}
+	if spec.ManageSensors && !spec.SkipSensors && spec.EBPFEnabled {
+		cmd := "sudo install -o root -g root -m 0644 " + posixQuote(stageDir+"/sensors.conf") + " " + agentSensorsDropInDir + "/sensors.conf"
+		if spec.PreserveSensors {
+			cmd = "if ! sudo test -f " + agentSensorsDropInDir + "/sensors.conf; then " + cmd + "; fi"
+		}
+		parts = append(parts, "sudo install -d -o root -g root -m 0755 "+agentSensorsDropInDir, cmd)
+	} else if spec.ManageSensors && !spec.SkipSensors {
 		parts = append(parts, "(sudo rm -f "+agentSensorsDropInDir+"/sensors.conf && (sudo rmdir "+agentSensorsDropInDir+" 2>/dev/null || true))")
 	}
 	return remoteStageTrapCommand(stageDir, strings.Join(parts, " && "))
 }
-
 func stageAndInstallAgent(remote *deployExec, randReader io.Reader, stagePrefix string, spec agentInstallSpec) error {
 	return withRemoteStage(remote, randReader, stagePrefix, "create agent staging directory", func(stage *remoteStage) error {
 		localDir, err := os.MkdirTemp("", "vulnfrog-agent-stage-")
@@ -441,8 +460,10 @@ func stageAndInstallAgent(remote *deployExec, randReader io.Reader, stagePrefix 
 			return fmt.Errorf("create local staging directory: %w", err)
 		}
 		defer os.RemoveAll(localDir)
-		agentYAML, err := renderAgentYAML(spec.ServerURL, spec.TLSMinVersion, spec.LogsEnabled, spec.EBPFEnabled, spec.Tags)
-		if err != nil {
+		var agentYAML string
+		if len(spec.ConfigYAML) > 0 {
+			agentYAML = string(spec.ConfigYAML)
+		} else if agentYAML, err = renderAgentYAML(spec.ServerURL, spec.TLSMinVersion, spec.LogsEnabled, spec.EBPFEnabled, spec.Tags); err != nil {
 			return fmt.Errorf("render agent config: %w", err)
 		}
 		upload := func(name, content string, mode os.FileMode) error {
@@ -453,12 +474,19 @@ func stageAndInstallAgent(remote *deployExec, randReader io.Reader, stagePrefix 
 			_, err := remote.mustSCP("upload "+name, local, stage.Dir+"/"+name)
 			return err
 		}
-		var sensorsErr error
-		if spec.ManageSensors && spec.EBPFEnabled {
-			sensorsErr = upload("sensors.conf", renderAgentSensorsDropIn(spec.LogsEnabled), 0o644)
+		var firstErr error
+		try := func(err error) { firstErr = cmp.Or(firstErr, err) }
+		if !spec.SkipConfig {
+			try(upload("agent.yaml", agentYAML, 0o600))
 		}
-		if err := cmp.Or(upload("agent.yaml", agentYAML, 0o600), upload("vulnfrog-agent.service", renderDeployAgentServiceUnit(), 0o644), sensorsErr); err != nil {
-			return err
+		if !spec.SkipUnit {
+			try(upload("vulnfrog-agent.service", renderDeployAgentServiceUnit(), 0o644))
+		}
+		if spec.ManageSensors && !spec.SkipSensors && spec.EBPFEnabled {
+			try(upload("sensors.conf", renderAgentSensorsDropIn(spec.LogsEnabled), 0o644))
+		}
+		if firstErr != nil {
+			return firstErr
 		}
 		if spec.InstallBinary {
 			if _, err := remote.mustSSH("install agent binary", renderAgentBinaryInstallScript(spec.Arch, spec.HubBinaryBase)); err != nil {
@@ -472,7 +500,6 @@ func stageAndInstallAgent(remote *deployExec, randReader io.Reader, stagePrefix 
 		return nil
 	})
 }
-
 func enrollAgentWithToken(ctx context.Context, remote *deployExec, client *hubClient, label string) (string, error) {
 	if client == nil {
 		return "", errors.New("server client is required to mint an enrollment token")
@@ -495,7 +522,6 @@ func enrollAgentWithToken(ctx context.Context, remote *deployExec, client *hubCl
 	}
 	return parseDeployEnrolledHostID(out), nil
 }
-
 func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, deps enrollSSHDeps, client *hubClient, progress, stderr io.Writer) enrollSSHHostResult {
 	ctx, progress, stderr = cmp.Or(ctx, context.Background()), cmp.Or(progress, io.Discard), cmp.Or(stderr, io.Discard)
 	target, opts.SSHPort = strings.TrimSpace(target), cmp.Or(opts.SSHPort, 22)
@@ -513,8 +539,13 @@ func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, de
 	if err != nil {
 		return fail(err)
 	}
+	provision, err := normalizeEnrollSSHProvision(opts).Validate(config.AgentProvisionValidationOptions{ManagedCursorContainment: true})
+	if err != nil {
+		return fail(err)
+	}
 	remote := &deployExec{ctx: ctx, out: progress, errOut: stderr, opts: deployOptions{Target: target, SSHPort: opts.SSHPort, SSHIdentity: opts.SSHIdentity}, deps: deployDeps{Runner: deps.Runner, Sleep: deps.Sleep, Random: deps.Random}}
-	probeOut, err := remote.mustSSH("probe remote host", enrollSSHProbeScript(strings.TrimSpace(opts.AgentTLSMinVersion) == ""))
+	needTLSProbe := provision.TLSMinVersion == nil || *provision.TLSMinVersion != "1.3"
+	probeOut, err := remote.mustSSH("probe remote host", enrollSSHProbeScript(needTLSProbe))
 	if err != nil {
 		return fail(err)
 	}
@@ -525,26 +556,62 @@ func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, de
 	}
 	res.Arch, res.Hostname = arch, stringOr(v["VF_HOSTNAME"], deployTargetHost(target))
 	binExists, binSupportsTLS, tokenExists := v["VF_AGENT_BINARY"] == "1", v["VF_AGENT_BINARY_TLS_MIN"] == "1", v["VF_AGENT_TOKEN"] == "1"
-	agentTLSMin := resolveDeployTLSMinVersion(opts.AgentTLSMinVersion, v["VF_AGENT_TLS_MIN"])
+	configExists := v["VF_AGENT_CONFIG"] == "1" || strings.TrimSpace(v["VF_AGENT_SERVER_URL"]) != ""
+	unitExists, unitMissing := v["VF_AGENT_UNIT"] == "1", v["VF_AGENT_UNIT"] == "0"
+	probedTLS := strings.TrimSpace(v["VF_AGENT_TLS_MIN"])
+	explicitTLS := ""
+	if provision.TLSMinVersion != nil {
+		explicitTLS = *provision.TLSMinVersion
+	}
+	if explicitTLS == "1.2" && resolveDeployTLSMinVersion("", probedTLS) == "1.3" && !provision.ReplaceConfig {
+		return fail(errors.New("refusing to downgrade existing agent tls_min_version from 1.3 to 1.2"))
+	}
+	agentTLSMin := resolveDeployTLSMinVersion(explicitTLS, probedTLS)
 	if agentTLSMin == "1.3" && binExists && !opts.Upgrade && !binSupportsTLS {
 		return fail(fmt.Errorf("existing remote %s binary predates TLS minimum-version enforcement and cannot use agent TLS 1.3; rerun with --upgrade or replace %s", deployRemoteAgentBinary, deployRemoteAgentBinary))
 	}
-	if tokenExists {
-		existingURL := strings.TrimSpace(v["VF_AGENT_SERVER_URL"])
-		if existingURL == "" {
-			return fail(fmt.Errorf("host has an existing agent token at %s but %s server_url could not be verified; remove %s before enrolling", deployRemoteAgentToken, deployRemoteAgentConfig, deployRemoteAgentToken))
+	mode, existingCfg := agentProvisionFresh, []byte(nil)
+	if tokenExists || configExists {
+		mode = agentProvisionPreserve
+		if provision.ReplaceConfig {
+			mode = agentProvisionReplace
+		} else if provision.HasConfigOverrides() {
+			mode = agentProvisionMerge
 		}
-		if !sameServerOrigin(existingURL, serverURL) {
-			return fail(fmt.Errorf("host is already enrolled with %s (target server is %s); remove %s on the host before re-enrolling against a different Hub", redactedDeployURL(existingURL), redactedDeployURL(serverURL), deployRemoteAgentToken))
+		if existingCfg, err = readRemoteConfigFile(remote, deployRemoteAgentConfig, "read existing agent config", false); err != nil {
+			return fail(err)
 		}
-	} else if client == nil || (strings.TrimSpace(apiKey) == "" && strings.TrimSpace(bearer) == "") {
+	}
+	if tokenExists || (configExists && !provision.ReplaceConfig) {
+		if strings.TrimSpace(string(existingCfg)) == "" {
+			if tokenExists {
+				return fail(fmt.Errorf("host has an existing agent token at %s but %s server_url could not be verified; remove %s before enrolling", deployRemoteAgentToken, deployRemoteAgentConfig, deployRemoteAgentToken))
+			}
+			return fail(fmt.Errorf("host has an existing empty %s whose server_url could not be verified; rerun with --replace-agent-config to overwrite it", deployRemoteAgentConfig))
+		}
+		cfg, parseErr := config.ParseAgentConfigBytes(existingCfg)
+		if parseErr != nil {
+			return fail(fmt.Errorf("parse existing %s: %w", deployRemoteAgentConfig, parseErr))
+		}
+		existingURL := strings.TrimSpace(cfg.ServerURL)
+		if existingURL == "" || !sameServerOrigin(existingURL, serverURL) {
+			if tokenExists {
+				return fail(fmt.Errorf("host is already enrolled with %s (target server is %s); remove %s on the host before re-enrolling against a different Hub", redactedDeployURL(existingURL), redactedDeployURL(serverURL), deployRemoteAgentToken))
+			}
+			return fail(fmt.Errorf("host has an existing %s with server_url %s (target server is %s); rerun with --replace-agent-config to retarget it", deployRemoteAgentConfig, redactedDeployURL(existingURL), redactedDeployURL(serverURL)))
+		}
+	}
+	if !tokenExists && (client == nil || (strings.TrimSpace(apiKey) == "" && strings.TrimSpace(bearer) == "")) {
 		return fail(errors.New("Hub credentials are required to enroll a fresh host; run 'vulnfrog login' or pass --key"))
 	}
-	spec := agentInstallSpec{Arch: arch, ServerURL: serverURL, TLSMinVersion: agentTLSMin, LogsEnabled: opts.EnableLogs, EBPFEnabled: opts.EnableEBPF, Tags: opts.Tags, InstallBinary: !binExists || opts.Upgrade, ManageSensors: true}
+	hubBase := ""
 	if strings.HasPrefix(strings.ToLower(serverURL), "https://") {
-		spec.HubBinaryBase = serverURL
+		hubBase = serverURL
 	}
-	if err := stageAndInstallAgent(remote, deps.Random, "/tmp/vulnfrog-agent-enroll-", spec); err != nil {
+	err = applyAgentProvisionPlan(agentProvisionPlan{Mode: mode, Remote: remote, Rand: deps.Random, StagePrefix: "/tmp/vulnfrog-agent-enroll-",
+		Arch: arch, ServerURL: serverURL, HubBinaryBase: hubBase, Spec: provision, Existing: existingCfg, ProbedTLS: probedTLS, TLSMin: agentTLSMin,
+		UnitExists: unitExists, UnitMissing: unitMissing, InstallBinary: !binExists || opts.Upgrade})
+	if err != nil {
 		return fail(err)
 	}
 	res.Installed, res.Upgraded, res.Enrolled, res.AlreadyEnrolled, res.State = true, binExists && opts.Upgrade, true, tokenExists, "updated"
@@ -570,7 +637,6 @@ func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, de
 	}
 	return res
 }
-
 func validateEnrollSSHOptions(opts *enrollSSHOptions) error {
 	opts.SSHPort = cmp.Or(opts.SSHPort, 22)
 	if len(opts.Targets) == 0 {
@@ -588,9 +654,12 @@ func validateEnrollSSHOptions(opts *enrollSSHOptions) error {
 			tlsErr = fmt.Errorf("invalid --agent-tls-min-version: %w", err)
 		}
 	}
-	return cmp.Or(validateSSHConnection(opts.SSHPort, opts.SSHIdentity), models.ValidateHostTags(opts.Tags), tlsErr)
+	var provisionErr error
+	if _, err := normalizeEnrollSSHProvision(*opts).Validate(config.AgentProvisionValidationOptions{ManagedCursorContainment: true}); err != nil {
+		provisionErr = err
+	}
+	return cmp.Or(validateSSHConnection(opts.SSHPort, opts.SSHIdentity), models.ValidateHostTags(opts.Tags), tlsErr, provisionErr)
 }
-
 func runEnrollSSH(ctx context.Context, opts enrollSSHOptions, deps enrollSSHDeps, client *hubClient, stdout, stderr io.Writer) int {
 	ctx, stdout, stderr = cmp.Or(ctx, context.Background()), cmp.Or(stdout, io.Discard), cmp.Or(stderr, io.Discard)
 	serverURL, urlErr := validateEnrollSSHServerURL(opts.ServerURL)
@@ -636,7 +705,6 @@ func runEnrollSSH(ctx context.Context, opts enrollSSHOptions, deps enrollSSHDeps
 	}
 	return 0
 }
-
 func printEnrollSSHPlan(opts enrollSSHOptions, serverURL string, stdout io.Writer) int {
 	if opts.JSON {
 		hosts := make([]enrollSSHHostResult, len(opts.Targets))
@@ -652,32 +720,42 @@ func printEnrollSSHPlan(opts enrollSSHOptions, serverURL string, stdout io.Write
 	if opts.Upgrade {
 		binVerb, missing = "refresh", ""
 	}
-	if !opts.NoWait {
-		waitLine = "    6. wait up to 15s for the first authoritative snapshot and print posture and top risks\n"
+	waitLine = map[bool]string{true: "    6. wait up to 15s for the first authoritative snapshot and print posture and top risks\n"}[!opts.NoWait]
+	planSpec := normalizeEnrollSSHProvision(opts)
+	logs := planSpec.EnableLogs != nil && *planSpec.EnableLogs
+	ebpf := planSpec.EnableEBPF != nil && *planSpec.EnableEBPF
+	agentTLS := *cmp.Or(planSpec.TLSMinVersion, &opts.AgentTLSMinVersion)
+	configMode, configStep := "preserve existing config when present (fresh hosts render agent.yaml)", "stage agent.yaml (0600) and vulnfrog-agent.service (0644) only when needed, preserving existing config on reruns"
+	switch {
+	case planSpec.ReplaceConfig:
+		configMode = "full replacement (rewrites agent.yaml, backs up agent.yaml.bak, preserves agent token)"
+		configStep = "back up existing agent.yaml to agent.yaml.bak (0600), atomically replace agent.yaml (0600), and install vulnfrog-agent.service (0644) via scp"
+	case planSpec.HasConfigOverrides():
+		configMode = "surgical validated YAML merge with backup (preserves custom keys and agent token; fresh hosts render agent.yaml)"
+		configStep = "read existing agent.yaml, surgically merge validated overrides, back up to agent.yaml.bak (0600), atomically replace agent.yaml (0600), and preserve existing vulnfrog-agent.service when present"
+	case opts.Upgrade:
+		configMode = "binary-only config-preserving upgrade (preserve existing agent.yaml, unit, sensors, and token)"
+		configStep = "refresh vulnfrog-agent binary only; leave existing agent.yaml, vulnfrog-agent.service, and sensors drop-in untouched (fresh hosts stage agent.yaml and vulnfrog-agent.service)"
 	}
-	fmt.Fprintf(stdout, "Vulnfrog enroll ssh plan (dry run; nothing will run or be written)\n  server: %s\n  ssh port: %d\n  identity: %s\n  tags: %s\n  logs: %t\n  ebpf: %t\n  agent tls min: %s\n  upgrade: %t\n",
-		serverURL, opts.SSHPort, stringOr(opts.SSHIdentity, "-"), stringOr(strings.Join(hostTagPairs(opts.Tags), ", "), "-"), opts.EnableLogs, opts.EnableEBPF, opts.AgentTLSMinVersion, opts.Upgrade)
-	const planBody = "  target %s:\n" +
-		"    1. probe remote host over SSH (Linux amd64 or arm64)\n" +
-		"    2. stage agent.yaml (0600) and vulnfrog-agent.service (0644) via scp, then install with root-owned modes\n" +
-		"    3. %s vulnfrog-agent from %s/agent/SHA256SUMS over HTTPS%s (fallback: verified GitHub Releases)\n" +
-		"    4. enroll via --enroll-stdin with a 15m single-use token only when %s is absent; preserve existing token otherwise\n" +
-		"    5. enable and restart vulnfrog-agent and verify it is active\n%s"
+	fmt.Fprintf(stdout, "Vulnfrog enroll ssh plan (dry run; nothing will run or be written)\n  server: %s\n  ssh port: %d\n  identity: %s\n  tags: %s\n  logs: %t\n  ebpf: %t\n  agent tls min: %s\n  upgrade: %t\n  config mode: %s\n  provisioning: %s\n",
+		serverURL, opts.SSHPort, stringOr(opts.SSHIdentity, "-"), stringOr(strings.Join(hostTagPairs(planSpec.Tags), ", "), "-"), logs, ebpf, agentTLS, opts.Upgrade, configMode, agentProvisionSummary(planSpec))
 	for _, target := range opts.Targets {
-		fmt.Fprintf(stdout, planBody, target, binVerb, serverURL, missing, deployRemoteAgentToken, waitLine)
+		fmt.Fprintf(stdout, "  target %s:\n"+
+			"    1. probe remote host over SSH (Linux amd64 or arm64)\n"+
+			"    2. %s\n"+
+			"    3. %s vulnfrog-agent from %s/agent/SHA256SUMS over HTTPS%s (fallback: verified GitHub Releases)\n"+
+			"    4. enroll via --enroll-stdin with a 15m single-use token only when %s is absent; preserve existing token otherwise\n"+
+			"    5. enable and restart vulnfrog-agent and verify it is active\n%s",
+			target, configStep, binVerb, serverURL, missing, deployRemoteAgentToken, waitLine)
 	}
 	return 0
 }
-
 func (a *cliApp) cmdEnrollSSH(args []string, g globalFlags) int {
 	var opts enrollSSHOptions
-	var tagFlags cliTagFlags
 	p := a.newParser("enroll ssh", &g)
+	agentFlags := bindAgentProvisionFlags(p.fs, "")
 	p.fs.IntVar(&opts.SSHPort, "ssh-port", 22, "SSH port")
 	p.fs.StringVar(&opts.SSHIdentity, "ssh-identity", "", "SSH identity file")
-	p.fs.Var(&tagFlags, "tag", "host tag (k=v or k; repeatable)")
-	p.fs.BoolVar(&opts.EnableLogs, "enable-logs", false, "enable the logs collector")
-	p.fs.BoolVar(&opts.EnableEBPF, "enable-ebpf", false, "enable the eBPF sensor")
 	p.fs.StringVar(&opts.AgentTLSMinVersion, "agent-tls-min-version", "", "minimum TLS version for the agent (1.2 or 1.3)")
 	p.fs.BoolVar(&opts.Upgrade, "upgrade", false, "refresh the agent binary on the remote host")
 	p.fs.BoolVar(&opts.NoWait, "no-wait", false, "do not wait for the first snapshot")
@@ -695,11 +773,17 @@ func (a *cliApp) cmdEnrollSSH(args []string, g globalFlags) int {
 	}
 	agentTLSFlagSet := false
 	p.fs.Visit(func(f *flag.Flag) { agentTLSFlagSet = agentTLSFlagSet || f.Name == "agent-tls-min-version" })
-	var tagErr, tlsErr error
-	opts.Tags, tagErr = models.ParseTagPairs(tagFlags)
+	provision, _, specErr := agentFlags.buildSpec(p.fs)
+	var tlsErr error
 	opts.AgentTLSMinVersion, tlsErr = resolveSetupTLSMinVersion("agent-tls-min-version", opts.AgentTLSMinVersion, agentTLSFlagSet, "VULNFROG_AGENT_TLS_MIN_VERSION")
+	if specErr == nil && opts.AgentTLSMinVersion != "" {
+		provision.TLSMinVersion = &opts.AgentTLSMinVersion
+		provision, specErr = provision.Validate(config.AgentProvisionValidationOptions{ManagedCursorContainment: true})
+	}
+	opts.Provision, opts.provisionBound = provision, true
+	opts.Tags = provision.Tags
 	opts.Targets, opts.JSON = append([]string(nil), pos...), g.JSON
-	if err := cmp.Or(tagErr, tlsErr, validateEnrollSSHOptions(&opts)); err != nil {
+	if err := cmp.Or(specErr, tlsErr, validateEnrollSSHOptions(&opts)); err != nil {
 		return a.usagef("%v", err)
 	}
 	var appClient *hubClient

@@ -195,17 +195,48 @@ vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
 ```
 
 `vulnfrog enroll ssh` verifies binary checksums, preserves the existing host
-token and existing `tls_min_version` (unless overridden with
-`--agent-tls-min-version` or `VULNFROG_AGENT_TLS_MIN_VERSION`) on re-run, and
-waits for the first authoritative snapshot before printing a host risk brief. It rewrites `/etc/vulnfrog/agent.yaml`
-and the systemd sensor overrides on every run, including `--upgrade`, so it
-replaces any custom `agent.yaml` settings (such as `fim_paths` or
-`canary_paths`) and requires repeating desired `--tag`, `--enable-logs`, and
-`--enable-ebpf` flags. For binary-only upgrades that preserve existing host
-configuration, run `sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart`
-on the host instead. Useful flags: `--dry-run`, `--upgrade`, `--enable-ebpf`, `--ssh-port`,
-`--ssh-identity`, `--no-wait`, and `--json`. It refuses loopback or plaintext
-non-loopback server URLs.
+token on re-runs, and waits for the first authoritative snapshot before printing
+a host risk brief. Re-runs and `--upgrade` with no provisioning flags refresh
+only the agent binary and preserve existing `/etc/vulnfrog/agent.yaml`, the
+systemd unit, host token, and sensor drop-ins by default. Passing explicit
+provisioning flags performs a validated surgical YAML merge with an
+`agent.yaml.bak` backup and TLS 1.3 downgrade protection. `--replace-agent-config`
+is a provisioning-only flag for `enroll ssh`, `setup --deploy`, and `/install.sh`
+(not a `vulnfrog-agent run` daemon flag) that opts into full config replacement.
+Provisioning flag parity is shared across `enroll ssh`, `setup --deploy`
+(`--agent-*` names), and `/install.sh`, including `--fast-interval`,
+`--log-path auth|audit|firewall=PATH`, `--journald-fallback`, `--log-max-bytes`,
+`--log-max-events`, `--use-default-tls-paths`, `--log-cursor`, `--fim-path`, and
+`--canary-path`. Useful flags: `--dry-run`,
+`--upgrade`, `--enable-logs`, `--enable-ebpf`, `--agent-tls-min-version`,
+`--ssh-port`, `--ssh-identity`, `--no-wait`, and `--json`. It refuses loopback
+or plaintext non-loopback server URLs.
+
+A local `/etc/vulnfrog/agent.yaml` can use typed log paths under `logs:`
+(`logs.auth_paths`, `logs.audit_paths`, `logs.firewall_paths`,
+`logs.journald_fallback`, `logs.max_bytes`, `logs.max_events`) alongside
+`use_default_tls_paths`, `fim_paths`, and `canary_paths`:
+
+```yaml
+server_url: "https://vulnfrog.example.com"
+tls_min_version: "1.3"
+use_default_tls_paths: false
+fim_paths:
+  - "/etc/passwd"
+canary_paths:
+  - "/etc/vulnfrog/canary-creds.txt"
+logs_enabled: true
+logs:
+  auth_paths:
+    - "/var/log/auth.log"
+  audit_paths:
+    - "/var/log/audit/audit.log"
+  firewall_paths:
+    - "/var/log/ufw.log"
+  journald_fallback: true
+  max_bytes: 524288
+  max_events: 200
+```
 
 ### Pull / Zero-Secret Pairing
 
@@ -285,13 +316,19 @@ vulnfrog upgrade --verify-signature --restart
 # SHA256SUMS.sigstore.json (requires cosign on PATH; cannot combine with --sha256)
 sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --verify-signature --restart
 
-# Push-reconfigure + binary refresh over SSH (v0.20.0+; rewrites agent.yaml and
-# does not preserve custom fim_paths/canary_paths, so use only on hosts managed
-# solely with enroll ssh flags)
+# Refresh binary and preserve config/unit/token/drop-ins over SSH (v0.20.0+);
+# explicit provisioning flags apply a validated surgical YAML merge with
+# agent.yaml.bak backup and TLS 1.3 downgrade protection; add
+# --replace-agent-config to rewrite agent.yaml fully
+vulnfrog enroll ssh --upgrade ops@web-1
 vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
+vulnfrog enroll ssh --upgrade --replace-agent-config ops@web-1
 
-# Idempotent agent re-run or uninstall via your server's /install.sh
+# Idempotent agent re-run or uninstall via your server's /install.sh; existing
+# agent.yaml, unit, token, and sensor drop-ins are preserved unless
+# --replace-agent-config is passed
 curl -fsSL https://vulnfrog.example.com/install.sh | sudo sh -s -- --upgrade
+curl -fsSL https://vulnfrog.example.com/install.sh | sudo sh -s -- --upgrade --replace-agent-config
 curl -fsSL https://vulnfrog.example.com/install.sh | sudo sh -s -- --uninstall          # keep config/state
 curl -fsSL https://vulnfrog.example.com/install.sh | sudo sh -s -- --uninstall --purge  # remove config/state
 

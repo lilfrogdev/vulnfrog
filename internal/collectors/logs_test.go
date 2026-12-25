@@ -423,6 +423,136 @@ func TestCollectLogsMaxBytesBound(t *testing.T) {
 	}
 }
 
+func TestCollectLogsCustomTypedPathsAndDeduplication(t *testing.T) {
+	dir := t.TempDir()
+	authPath := filepath.Join(dir, "auth-custom.log")
+	auditPath := filepath.Join(dir, "audit-custom.log")
+	firewallPath := filepath.Join(dir, "firewall-custom.log")
+	writeLogFile(t, authPath, sshFailLine("typedauth"))
+	auditLine := `type=USER_AUTH msg=audit(1733530000.123:456): pid=1234 uid=0 auid=1000 ses=3 subj=unconfined msg='op=PAM:authentication grantors=pam_unix acct="deploy" exe="/usr/sbin/sshd" hostname=10.0.0.1 addr=203.0.113.5 terminal=ssh res=success'`
+	writeLogFile(t, auditPath, auditLine)
+	firewallLine := "Dec  7 01:02:08 web01 kernel: [45678.123456] [UFW BLOCK] IN=eth0 OUT= MAC=aa:bb SRC=203.0.113.5 DST=10.0.0.5 PROTO=TCP SPT=44321 DPT=22"
+	writeLogFile(t, firewallPath, firewallLine)
+
+	opts := LogCollectorOptions{
+		CursorPath:       filepath.Join(dir, "cursor.json"),
+		AuthLogPaths:     []string{authPath, authPath},
+		AuditLogPaths:    []string{auditPath, authPath},
+		FirewallPaths:    []string{firewallPath, auditPath},
+		JournaldFallback: false,
+		Now:              func() time.Time { return testNow },
+	}
+	res, err := CollectLogs(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(res.Events) != 3 {
+		t.Fatalf("events = %+v, want 3 deduplicated events", res.Events)
+	}
+	want := []struct {
+		source   string
+		category string
+		actor    string
+	}{
+		{"auth", "ssh_failed", "typedauth"},
+		{"auditd", "audit_event", "deploy"},
+		{"firewall", "firewall_block", ""},
+	}
+	for i, w := range want {
+		event := res.Events[i]
+		if event.Source != w.source || event.Category != w.category || event.Actor != w.actor {
+			t.Errorf("event[%d] = source=%q category=%q actor=%q, want source=%q category=%q actor=%q",
+				i, event.Source, event.Category, event.Actor, w.source, w.category, w.actor)
+		}
+	}
+	if res.Events[2].SrcIP != "203.0.113.5" {
+		t.Errorf("firewall event src ip = %q, want 203.0.113.5", res.Events[2].SrcIP)
+	}
+}
+
+func TestCollectLogsJournaldFallbackFalseSkipsJournalctl(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	marker := filepath.Join(dir, "journalctl-called")
+	script := "#!/bin/sh\necho called > " + marker + "\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "journalctl"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake journalctl: %v", err)
+	}
+	originalBins := safeBinDirs
+	safeBinDirs = []string{binDir}
+	defer func() { safeBinDirs = originalBins }()
+
+	opts := LogCollectorOptions{
+		CursorPath:       filepath.Join(dir, "cursor.json"),
+		AuthLogPaths:     []string{filepath.Join(dir, "missing-auth.log")},
+		AuditLogPaths:    []string{filepath.Join(dir, "missing-audit.log")},
+		FirewallPaths:    []string{filepath.Join(dir, "missing-firewall.log")},
+		JournaldFallback: false,
+		Now:              func() time.Time { return testNow },
+	}
+	res, err := CollectLogs(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(res.Events) != 0 {
+		t.Fatalf("events = %+v, want none", res.Events)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("journalctl invoked with JournaldFallback false")
+	}
+}
+
+func TestCollectLogsClampsMaxBytesAndMaxEventsToUpperLimits(t *testing.T) {
+	t.Run("max bytes", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		lines := make([]string, 0, 1202)
+		lines = append(lines, sshFailLine("first"))
+		filler := strings.Repeat("x", 1023)
+		for range 1200 {
+			lines = append(lines, filler)
+		}
+		lines = append(lines, sshFailLine("last"))
+		writeLogFile(t, auth, lines...)
+		info, err := os.Stat(auth)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if info.Size() <= MaxLogBytesLimit {
+			t.Fatalf("test file size %d must exceed MaxLogBytesLimit %d", info.Size(), MaxLogBytesLimit)
+		}
+		opts := logTestOptions(dir, auth)
+		opts.MaxBytes = 4 * MaxLogBytesLimit
+		res := collectAndSave(t, opts)
+		if got := eventActors(res.Events); got != "last" {
+			t.Fatalf("actors = %q, want last (MaxBytes must clamp to %d)", got, MaxLogBytesLimit)
+		}
+	})
+
+	t.Run("max events", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth.log")
+		lines := make([]string, 0, MaxLogEventsLimit+100)
+		for i := range MaxLogEventsLimit + 100 {
+			lines = append(lines, sshFailLine(fmt.Sprintf("u%d", i)))
+		}
+		writeLogFile(t, auth, lines...)
+		opts := logTestOptions(dir, auth)
+		opts.MaxEvents = MaxLogEventsLimit + 100
+		first := collectAndSave(t, opts)
+		if len(first.Events) != MaxLogEventsLimit {
+			t.Fatalf("first tick events = %d, want clamped %d", len(first.Events), MaxLogEventsLimit)
+		}
+		second := collectAndSave(t, opts)
+		if len(second.Events) != 100 {
+			t.Fatalf("second tick events = %d, want remaining 100", len(second.Events))
+		}
+	})
+}
+
 func TestSaveLoadLogCursor(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "cursor.json")
 	state := LogCursorState{

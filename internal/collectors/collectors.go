@@ -29,6 +29,11 @@ var defaultInventoryPaths = []string{
 	"/var/lib/rpm/Packages",
 }
 
+var DefaultTLSPaths = []string{
+	"/etc/letsencrypt/live/*/fullchain.pem",
+	"/etc/ssl/certs/vulnfrog-*.pem",
+}
+
 func commandContext(ctx context.Context, name string, args ...string) *exec.Cmd {
 	path, found := lookupSafeBinary(name)
 	cmd := exec.CommandContext(ctx, path, args...)
@@ -124,19 +129,30 @@ func runCommandCapped(ctx context.Context, maxBytes int, name string, args ...st
 }
 
 type Options struct {
-	DockerSocket      string
-	PodmanSocket      string
-	TLSPaths          []string
-	TLSEndpoints      []string
-	FIMPaths          []string
-	CommandTimeout    time.Duration
-	RuntimeSensor     *models.RuntimeSensorStatus
-	RetainProcessArgs bool
-	Mode              string
-	NodePosture       bool
-	NodeName          string
-	HostRoot          string
-	EvidenceEpoch     string
+	DockerSocket       string
+	PodmanSocket       string
+	TLSPaths           []string
+	UseDefaultTLSPaths *bool
+	TLSEndpoints       []string
+	FIMPaths           []string
+	CommandTimeout     time.Duration
+	RuntimeSensor      *models.RuntimeSensorStatus
+	RetainProcessArgs  bool
+	Mode               string
+	NodePosture        bool
+	NodeName           string
+	HostRoot           string
+	EvidenceEpoch      string
+}
+
+func effectiveTLSPaths(opts Options) []string {
+	if len(opts.TLSPaths) > 0 {
+		return opts.TLSPaths
+	}
+	if opts.UseDefaultTLSPaths != nil && *opts.UseDefaultTLSPaths {
+		return DefaultTLSPaths
+	}
+	return nil
 }
 
 func parallelFor(count, limit int, fn func(int)) {
@@ -363,7 +379,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		})
 
 		record("tls", 1, func(ctx context.Context) error {
-			certs, err := CollectTLS(ctx, opts.TLSPaths, opts.TLSEndpoints)
+			certs, err := CollectTLS(ctx, effectiveTLSPaths(opts), opts.TLSEndpoints)
 			facts.TLSCerts = certs
 			return err
 		})

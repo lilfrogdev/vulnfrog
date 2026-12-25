@@ -104,6 +104,21 @@ func (m *enrollSSHMockRunner) Run(ctx context.Context, name string, args ...stri
 		}
 		return m.probe, "", nil
 	}
+	if name == "ssh" && strings.Contains(text, "cat /etc/vulnfrog/agent.yaml") {
+		probe := m.probe
+		if p, ok := m.probes[enrollSSHCommandTarget(args)]; ok {
+			probe = p
+		}
+		v := parseDeployProbe(probe)
+		if u := strings.TrimSpace(v["VF_AGENT_SERVER_URL"]); u != "" {
+			var b strings.Builder
+			fmt.Fprintf(&b, "server_url: %q\n", u)
+			if tls := strings.TrimSpace(v["VF_AGENT_TLS_MIN"]); tls != "" {
+				fmt.Fprintf(&b, "tls_min_version: %q\n", tls)
+			}
+			return b.String(), "", nil
+		}
+	}
 	return "", "", nil
 }
 

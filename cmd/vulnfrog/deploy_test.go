@@ -82,6 +82,16 @@ func (m *mockDeployRunner) Run(ctx context.Context, name string, args ...string)
 		return m.probe, "", nil
 	case name == "ssh" && strings.Contains(text, "server init"):
 		return m.initOut, "", m.initErr
+	case name == "ssh" && strings.Contains(text, "cat /etc/vulnfrog/agent.yaml"):
+		v := parseDeployProbe(m.probe)
+		if v["VF_AGENT_TOKEN"] == "1" || v["VF_AGENT_CONFIG"] == "1" || strings.TrimSpace(v["VF_AGENT_SERVER_URL"]) != "" {
+			var b strings.Builder
+			fmt.Fprintf(&b, "server_url: %q\n", stringOr(v["VF_AGENT_SERVER_URL"], "https://frog.example.com"))
+			if tls := strings.TrimSpace(v["VF_AGENT_TLS_MIN"]); tls != "" {
+				fmt.Fprintf(&b, "tls_min_version: %q\n", tls)
+			}
+			return b.String(), "", nil
+		}
 	}
 	return "", "", nil
 }
@@ -3724,12 +3734,8 @@ func TestDeployRedeployPreservesRemoteTLSMinimums(t *testing.T) {
 	if serverDoc.Server.TLS == nil || serverDoc.Server.TLS.MinVersion != "1.3" || serverDoc.Server.TLS.OutboundMinVersion != "1.3" {
 		t.Fatalf("uploaded server tls = %+v, want min_version and outbound_min_version 1.3", serverDoc.Server.TLS)
 	}
-	var agentDoc deployAgentYAML
-	if err := yaml.Unmarshal(runner.scpFiles["agent.yaml"], &agentDoc); err != nil {
-		t.Fatalf("parse uploaded agent yaml: %v", err)
-	}
-	if agentDoc.TLSMinVersion != "1.3" {
-		t.Fatalf("uploaded agent tls_min_version = %q, want 1.3", agentDoc.TLSMinVersion)
+	if _, ok := runner.scpFiles["agent.yaml"]; ok {
+		t.Fatalf("rerun without agent config flags rewrote agent.yaml; existing TLS 1.3 config should be preserved")
 	}
 }
 
@@ -4018,21 +4024,28 @@ func TestDeployAgentConfigPrecedenceDefaultTLSMin(t *testing.T) {
 		t.Fatalf("profile.AgentTLSMinVersion = %q, want default 1.2", profile.AgentTLSMinVersion)
 	}
 	runner := &mockDeployRunner{probe: deployProbeFixtureWithTLS(values)}
+	runner.runHook = func(name, text string) (bool, string, string, error) {
+		if name == "ssh" && !strings.Contains(text, "VF_OS=") && strings.Contains(text, "cat /etc/vulnfrog/agent.yaml") {
+			return true, agentYAML, "", nil
+		}
+		return false, "", "", nil
+	}
 	deps, _ := baseDeployDeps(t, runner)
 	var out, errOut bytes.Buffer
 	opts := deployOptions{
 		Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "https://vps.example.com",
 		Email: "ops@example.com", InstallAgent: true, SkipAgentMirror: true,
+		AgentProvision: config.AgentProvisionSpec{Tags: map[string]string{"env": "prod"}},
 	}
 	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
 		t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
 	}
-	var agentDoc deployAgentYAML
-	if err := yaml.Unmarshal(runner.scpFiles["agent.yaml"], &agentDoc); err != nil {
+	cfg, err := config.ParseAgentConfigBytes(runner.scpFiles["agent.yaml"])
+	if err != nil {
 		t.Fatalf("parse uploaded agent yaml: %v", err)
 	}
-	if agentDoc.TLSMinVersion != "1.2" {
-		t.Fatalf("uploaded agent tls_min_version = %q, want 1.2", agentDoc.TLSMinVersion)
+	if cfg.TLSMinVersion != "1.2" {
+		t.Fatalf("uploaded agent tls_min_version = %q, want 1.2", cfg.TLSMinVersion)
 	}
 }
 
@@ -4077,12 +4090,33 @@ func TestDeployProbeFlowStyleWithPyYAML(t *testing.T) {
 		if serverDoc.Server.TLS == nil || serverDoc.Server.TLS.MinVersion != "1.3" || serverDoc.Server.TLS.OutboundMinVersion != "1.3" {
 			t.Fatalf("uploaded server tls = %+v, want min_version and outbound_min_version 1.3", serverDoc.Server.TLS)
 		}
+		if _, uploaded := runner.scpFiles["agent.yaml"]; uploaded {
+			t.Fatalf("no-override redeploy uploaded agent.yaml; existing config should be preserved")
+		}
+		overrideOpts := opts
+		overrideOpts.AgentProvision = config.AgentProvisionSpec{Tags: map[string]string{"env": "prod"}}
+		overrideRunner := &mockDeployRunner{probe: runner.probe}
+		overrideRunner.runHook = func(name, text string) (bool, string, string, error) {
+			if name == "ssh" && strings.Contains(text, "cat /etc/vulnfrog/agent.yaml") {
+				return true, "server_url: https://vps.example.com\ntls_min_version: \"1.3\"\n", "", nil
+			}
+			return false, "", "", nil
+		}
+		overrideDeps, _ := baseDeployDeps(t, overrideRunner)
+		var overrideOut, overrideErr bytes.Buffer
+		if code := runDeploy(context.Background(), overrideOpts, overrideDeps, &overrideOut, &overrideErr); code != 0 {
+			t.Fatalf("override runDeploy exit = %d, stderr=%s", code, overrideErr.String())
+		}
 		var agentDoc deployAgentYAML
-		if err := yaml.Unmarshal(runner.scpFiles["agent.yaml"], &agentDoc); err != nil {
-			t.Fatalf("parse uploaded agent yaml: %v", err)
+		if err := yaml.Unmarshal(overrideRunner.scpFiles["agent.yaml"], &agentDoc); err != nil {
+			t.Fatalf("parse uploaded merged agent yaml: %v", err)
 		}
 		if agentDoc.TLSMinVersion != "1.3" {
-			t.Fatalf("uploaded agent tls_min_version = %q, want 1.3", agentDoc.TLSMinVersion)
+			t.Fatalf("uploaded merged agent tls_min_version = %q, want 1.3", agentDoc.TLSMinVersion)
+		}
+		mergedAgentCfg, mergeErr := config.ParseAgentConfigBytes(overrideRunner.scpFiles["agent.yaml"])
+		if mergeErr != nil || mergedAgentCfg.TLSMinVersion != "1.3" || mergedAgentCfg.Tags["env"] != "prod" {
+			t.Fatalf("merged agent config unexpected: cfg=%+v err=%v", mergedAgentCfg, mergeErr)
 		}
 
 		values, stdout, stderr, err = runProbe(t,
@@ -4565,7 +4599,7 @@ func TestDeployRemoteStagingCleanupOnFailure(t *testing.T) {
 	}{
 		{"server scp upload failure", serverOpts, serverProbe, "scp ", "/tmp/vulnfrog-deploy-"},
 		{"server prepare failure", serverOpts, serverProbe, "useradd --system", "/tmp/vulnfrog-deploy-"},
-		{"agent scp upload failure", agentOpts, agentProbe, "vulnfrog-agent.service", "/tmp/vulnfrog-agent-deploy-"},
+		{"agent scp upload failure", agentOpts, agentProbe, "vulnfrog-agent-stage-", "/tmp/vulnfrog-agent-deploy-"},
 		{"agent binary install failure", agentOpts, agentProbe, "VULNFROG_AGENT_INSTALL", "/tmp/vulnfrog-agent-deploy-"},
 	}
 	for _, tc := range cases {
@@ -5695,6 +5729,9 @@ func TestDeployRemoteEnrollPreservesExistingTLSMinVersion(t *testing.T) {
 			}
 			return true, deployProbe, "", nil
 		}
+		if name == "ssh" && strings.Contains(text, "ops@edge-1") && strings.Contains(text, "cat /etc/vulnfrog/agent.yaml") {
+			return true, "server_url: https://frog.example.com\ntls_min_version: \"1.3\"\n", "", nil
+		}
 		return false, "", "", nil
 	}
 	deps, _ := baseDeployDeps(t, runner)
@@ -5716,12 +5753,8 @@ func TestDeployRemoteEnrollPreservesExistingTLSMinVersion(t *testing.T) {
 	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
 		t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
 	}
-	var agentDoc deployAgentYAML
-	if err := yaml.Unmarshal(runner.scpFiles["agent.yaml"], &agentDoc); err != nil {
-		t.Fatalf("parse uploaded agent yaml: %v", err)
-	}
-	if agentDoc.TLSMinVersion != "1.3" {
-		t.Fatalf("remote agent tls_min_version = %q, want preserved 1.3", agentDoc.TLSMinVersion)
+	if _, ok := runner.scpFiles["agent.yaml"]; ok {
+		t.Fatalf("remote enroll without config flags rewrote existing agent.yaml; TLS 1.3 config should be preserved")
 	}
 }
 

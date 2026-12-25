@@ -21,6 +21,10 @@ import (
 const (
 	DefaultMaxLogBytes  = 512 << 10
 	DefaultMaxLogEvents = 200
+	MinLogBytes         = 4 << 10
+	MaxLogBytesLimit    = 1 << 20
+	MinLogEvents        = 1
+	MaxLogEventsLimit   = 500
 	logStreamChunkSize  = 32 << 10
 	maxLogLineBytes     = 64 << 10
 	maxLogCursorBytes   = 1 << 20
@@ -152,9 +156,15 @@ func CollectLogs(ctx context.Context, opts LogCollectorOptions) (LogCollectResul
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxLogBytes
 	}
+	if maxBytes > MaxLogBytesLimit {
+		maxBytes = MaxLogBytesLimit
+	}
 	maxEvents := opts.MaxEvents
 	if maxEvents <= 0 {
 		maxEvents = DefaultMaxLogEvents
+	}
+	if maxEvents > MaxLogEventsLimit {
+		maxEvents = MaxLogEventsLimit
 	}
 	nowFn := opts.Now
 	if nowFn == nil {

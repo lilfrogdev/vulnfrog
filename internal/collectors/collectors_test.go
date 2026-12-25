@@ -2824,6 +2824,116 @@ func TestCollectAllAssignsPartialTLSCerts(t *testing.T) {
 	}
 }
 
+func TestEffectiveTLSPaths(t *testing.T) {
+	yes, no := true, false
+	explicit := []string{"/etc/ssl/certs/custom.pem"}
+	cases := []struct {
+		name string
+		opts Options
+		want []string
+	}{
+		{"unset default opt-in", Options{}, nil},
+		{"explicit opt-out", Options{UseDefaultTLSPaths: &no}, nil},
+		{"explicit opt-in", Options{UseDefaultTLSPaths: &yes}, DefaultTLSPaths},
+		{"explicit paths override opt-out", Options{TLSPaths: explicit, UseDefaultTLSPaths: &no}, explicit},
+		{"explicit paths override opt-in", Options{TLSPaths: explicit, UseDefaultTLSPaths: &yes}, explicit},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := effectiveTLSPaths(tc.opts)
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("effectiveTLSPaths = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCollectAllSelectsDefaultTLSPaths(t *testing.T) {
+	defaultDir := t.TempDir()
+	defaultCert := filepath.Join(defaultDir, "default.pem")
+	explicitDir := t.TempDir()
+	explicitCert := filepath.Join(explicitDir, "explicit.pem")
+	now := time.Now().UTC()
+	for _, path := range []string{defaultCert, explicitCert} {
+		if err := os.WriteFile(path, newSelfSignedCert(t, now.Add(-time.Hour), now.Add(24*time.Hour), "tls.test"), 0o600); err != nil {
+			t.Fatalf("write cert: %v", err)
+		}
+	}
+
+	original := DefaultTLSPaths
+	DefaultTLSPaths = []string{defaultCert}
+	t.Cleanup(func() { DefaultTLSPaths = original })
+
+	yes, no := true, false
+	cases := []struct {
+		name     string
+		opts     Options
+		wantCert string
+	}{
+		{"opt-out scans nothing", Options{UseDefaultTLSPaths: &no}, ""},
+		{"opt-in inherits defaults", Options{UseDefaultTLSPaths: &yes}, defaultCert},
+		{"explicit overrides defaults", Options{TLSPaths: []string{explicitCert}, UseDefaultTLSPaths: &yes}, explicitCert},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			opts := tc.opts
+			opts.Mode = models.SnapshotModeFull
+			opts.CommandTimeout = 2 * time.Second
+			opts.DockerSocket = filepath.Join(t.TempDir(), "missing.sock")
+			opts.FIMPaths = []string{filepath.Join(t.TempDir(), "missing-fim")}
+			facts := CollectAll(ctx, opts)
+			if tc.wantCert == "" {
+				if len(facts.TLSCerts) != 0 {
+					t.Fatalf("TLSCerts = %+v, want none", facts.TLSCerts)
+				}
+				return
+			}
+			if len(facts.TLSCerts) != 1 || facts.TLSCerts[0].Target != tc.wantCert {
+				t.Fatalf("TLSCerts = %+v, want single cert %s", facts.TLSCerts, tc.wantCert)
+			}
+		})
+	}
+}
+
+func TestCollectAllNodePostureExcludesTLSAndFIM(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
+		t.Fatalf("mkdir etc: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "etc", "os-release"), []byte("ID=ubuntu\nVERSION_ID=\"24.04\"\n"), 0o600); err != nil {
+		t.Fatalf("write os-release: %v", err)
+	}
+	now := time.Now().UTC()
+	certPath := filepath.Join(t.TempDir(), "cert.pem")
+	if err := os.WriteFile(certPath, newSelfSignedCert(t, now.Add(-time.Hour), now.Add(24*time.Hour), "node.test"), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	fimPath := filepath.Join(t.TempDir(), "watched")
+	if err := os.WriteFile(fimPath, []byte("data"), 0o600); err != nil {
+		t.Fatalf("write fim file: %v", err)
+	}
+	yes := true
+	facts := CollectAll(context.Background(), Options{
+		NodePosture:        true,
+		NodeName:           "node-alpha",
+		HostRoot:           root,
+		Mode:               models.SnapshotModeFull,
+		TLSPaths:           []string{certPath},
+		UseDefaultTLSPaths: &yes,
+		FIMPaths:           []string{fimPath},
+	})
+	if len(facts.TLSCerts) != 0 || len(facts.FIM) != 0 {
+		t.Fatalf("node posture collected TLS/FIM: tls=%d fim=%d", len(facts.TLSCerts), len(facts.FIM))
+	}
+	for _, name := range []string{"tls", "fim"} {
+		if report := facts.CollectorReports[name]; report.Status != models.CollectorStatusUnsupported {
+			t.Errorf("%s report = %+v, want unsupported", name, report)
+		}
+	}
+}
+
 func TestMissingPodmanSocketReportsUnavailable(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "podman.sock")
 	_, err := collectDockerWithRuntime(context.Background(), "podman", missing)

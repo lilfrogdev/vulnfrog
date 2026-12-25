@@ -18,6 +18,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
@@ -78,6 +79,7 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	p.fs.Var(&enrollTargets, "enroll", "with --deploy, enroll additional remote Linux hosts over SSH (user@host; repeatable)")
 	mcpAuto := p.fs.Bool("mcp-auto", false, "with --deploy, automatically configure detected local MCP clients without prompting")
 	noMCP := p.fs.Bool("no-mcp", false, "skip local MCP client detection and prompting")
+	agentFlags := bindAgentProvisionFlags(p.fs, "agent-")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
@@ -137,8 +139,14 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 		if len(enrollTargets) > 0 || *mcpAuto {
 			return a.usagef("--enroll and --mcp-auto require --deploy")
 		}
-		if *skipAgentMirror || *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 || *installAgent || *skipAgentInstall || set["tls-min-version"] || set["tls-outbound-min-version"] || set["agent-tls-min-version"] {
-			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, --tls, --tls-min-version, --tls-outbound-min-version, --agent-tls-min-version, --skip-agent-mirror, --install-agent, or --skip-agent-install")
+		agentProvisionSet := false
+		for name := range set {
+			if name == "replace-agent-config" || strings.HasPrefix(name, "agent-") {
+				agentProvisionSet = true
+			}
+		}
+		if *skipAgentMirror || *dryRun || strings.TrimSpace(*sshIdentity) != "" || normalizedTLS != "" || *sshPort != 22 || *installAgent || *skipAgentInstall || set["tls-min-version"] || set["tls-outbound-min-version"] || set["agent-tls-min-version"] || agentProvisionSet {
+			return a.usagef("--deploy is required with --dry-run, --ssh-port, --ssh-identity, --tls, --tls-min-version, --tls-outbound-min-version, --agent-tls-min-version, --agent-*, --replace-agent-config, --skip-agent-mirror, --install-agent, or --skip-agent-install")
 		}
 	} else {
 		if opts.Mode != "" {
@@ -159,6 +167,19 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 		if err != nil {
 			return a.usagef("%v", err)
 		}
+		agentSpec, _, err := agentFlags.buildSpec(p.fs)
+		if err != nil {
+			return a.usagef("%v", err)
+		}
+		_, agentTLSEnvSet := os.LookupEnv("VULNFROG_AGENT_TLS_MIN_VERSION")
+		agentTLSMinExplicit := set["agent-tls-min-version"] || agentTLSEnvSet || deployAgentTLSMinVersion != ""
+		if deployAgentTLSMinVersion != "" {
+			tls := deployAgentTLSMinVersion
+			agentSpec.TLSMinVersion = &tls
+			if agentSpec, err = agentSpec.Validate(config.AgentProvisionValidationOptions{ManagedCursorContainment: true}); err != nil {
+				return a.usagef("%v", err)
+			}
+		}
 		installAgentEnabled := *installAgent || (normalizedProfile == "vps-web" && !*skipAgentInstall)
 		deployOpts := deployOptions{
 			Target:                deployTarget,
@@ -178,6 +199,9 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 			Listen:                opts.Listen,
 			DryRun:                *dryRun,
 			LogRetentionDays:      opts.LogRetentionDays,
+			LogRetentionDaysSet:   set["log-retention-days"],
+			AgentTLSMinExplicit:   agentTLSMinExplicit,
+			AgentProvision:        agentSpec,
 			EnrollTargets:         append([]string(nil), enrollTargets...),
 			MCPAuto:               *mcpAuto,
 			NoMCP:                 *noMCP,
