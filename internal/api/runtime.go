@@ -124,7 +124,7 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			evt.Kind = models.RuntimeKindExec
 		}
 		switch evt.Kind {
-		case models.RuntimeKindExec, models.RuntimeKindNetConnect, models.RuntimeKindFileOpen, models.RuntimeKindPrivEsc:
+		case models.RuntimeKindExec, models.RuntimeKindNetConnect, models.RuntimeKindFileOpen, models.RuntimeKindPrivEsc, models.RuntimeKindNetBind:
 		default:
 			evt.Kind = models.RuntimeKindExec
 		}
@@ -221,7 +221,11 @@ func runtimeFinding(workspaceID string, host models.Host, evt models.RuntimeEven
 		description += fmt.Sprintf(" and accessed %s", evt.FilePath)
 	}
 	if evt.DestIP != "" {
-		description += fmt.Sprintf(" and connected to %s:%d", evt.DestIP, evt.DestPort)
+		if evt.Kind == models.RuntimeKindNetBind {
+			description += fmt.Sprintf(" and attempted to bind %s:%d", evt.DestIP, evt.DestPort)
+		} else {
+			description += fmt.Sprintf(" and connected to %s:%d", evt.DestIP, evt.DestPort)
+		}
 	}
 	description += "."
 

@@ -1177,6 +1177,7 @@ const (
 	RuntimeKindNetConnect = "net_connect"
 	RuntimeKindFileOpen   = "file_open"
 	RuntimeKindPrivEsc    = "priv_esc"
+	RuntimeKindNetBind    = "net_bind"
 )
 
 type RuntimeSensorStatus struct {

@@ -19,8 +19,14 @@ func newRingBufMapSpec() *ebpf.MapSpec {
 	}
 }
 
+var extendedOpenatPrefixes = []string{"/proc/1/ns/", "/proc/1/root", "/proc/sys/kernel/", "/sys/kernel/uevent", "/sys/fs/cgroup/"}
+
 // buildTracepointProgramSpec emits a verifier-friendly tracepoint program that serializes a fixed 120-byte RingRecord.
 func buildTracepointProgramSpec(name string, ringBufFD int, eventType, selfPID uint32, canaries []string) *ebpf.ProgramSpec {
+	return buildTracepointProgramSpecWithOptions(name, ringBufFD, eventType, selfPID, canaries, false)
+}
+
+func buildTracepointProgramSpecWithOptions(name string, ringBufFD int, eventType, selfPID uint32, canaries []string, extended bool) *ebpf.ProgramSpec {
 	insns := asm.Instructions{
 		asm.Mov.Reg(asm.R7, asm.R1),
 		asm.FnGetCurrentPidTgid.Call(),
@@ -45,6 +51,35 @@ func buildTracepointProgramSpec(name string, ringBufFD int, eventType, selfPID u
 			asm.JNE.Imm(asm.R0, 0, "exit"),
 			asm.LoadMem(asm.R1, asm.R10, -16, asm.Half),
 			asm.JEq.Imm(asm.R1, int32(AFInet), "reserve"), asm.JNE.Imm(asm.R1, int32(AFInet6), "exit"))
+	case RingEventNetBind:
+		insns = append(insns,
+			asm.LoadMem(asm.R8, asm.R7, 24, asm.DWord),
+			asm.LoadMem(asm.R1, asm.R7, 32, asm.DWord),
+			asm.LSh.Imm(asm.R1, 32),
+			asm.ArSh.Imm(asm.R1, 32),
+			asm.JSLT.Imm(asm.R1, 16, "exit"),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.StoreMem(asm.R10, -16, asm.R0, asm.DWord),
+			asm.StoreMem(asm.R10, -8, asm.R0, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -16),
+			asm.Mov.Imm(asm.R2, 16),
+			asm.Mov.Reg(asm.R3, asm.R8),
+			asm.FnProbeReadUser.Call(),
+			asm.JNE.Imm(asm.R0, 0, "exit"),
+			asm.LoadMem(asm.R1, asm.R10, -16, asm.Half),
+			asm.JNE.Imm(asm.R1, int32(AFInet), "check_v6"),
+			asm.LoadMem(asm.R2, asm.R10, -14, asm.Half),
+			asm.JEq.Imm(asm.R2, 0, "exit"),
+			asm.Ja.Label("reserve"),
+			asm.JNE.Imm(asm.R1, int32(AFInet6), "exit").WithSymbol("check_v6"),
+			asm.LoadMem(asm.R2, asm.R7, 32, asm.DWord),
+			asm.LSh.Imm(asm.R2, 32),
+			asm.ArSh.Imm(asm.R2, 32),
+			asm.JSLT.Imm(asm.R2, 28, "exit"),
+			asm.LoadMem(asm.R2, asm.R10, -14, asm.Half),
+			asm.JEq.Imm(asm.R2, 0, "exit"),
+		)
 	case RingEventPrivEsc:
 		insns = append(insns,
 			asm.LoadMem(asm.R1, asm.R7, 16, asm.DWord),
@@ -66,7 +101,7 @@ func buildTracepointProgramSpec(name string, ringBufFD int, eventType, selfPID u
 			asm.FnProbeReadUserStr.Call(),
 			asm.JSLE.Imm(asm.R0, 1, "exit"),
 		)
-		insns = appendOpenFilter(insns, canaries)
+		insns = appendOpenFilterWithOptions(insns, canaries, extended)
 	}
 	insns = append(insns,
 		asm.LoadMapPtr(asm.R1, ringBufFD).WithSymbol("reserve"),
@@ -114,7 +149,7 @@ func buildTracepointProgramSpec(name string, ringBufFD int, eventType, selfPID u
 			)
 		}
 	}
-	if eventType == RingEventNetConnect {
+	if eventType == RingEventNetConnect || eventType == RingEventNetBind {
 		insns = append(insns,
 			asm.LoadMem(asm.R1, asm.R10, -16, asm.Half),
 			asm.StoreMem(asm.R6, 22, asm.R1, asm.Half),
@@ -139,7 +174,7 @@ func buildTracepointProgramSpec(name string, ringBufFD int, eventType, selfPID u
 		)
 	}
 
-	if eventType == RingEventNetConnect {
+	if eventType == RingEventNetConnect || eventType == RingEventNetBind {
 		insns = append(insns,
 			asm.Mov.Reg(asm.R1, asm.R6).WithSymbol("submit"),
 			asm.Mov.Imm(asm.R2, 0),
@@ -190,6 +225,15 @@ func sanitizeProgramName(name string) string {
 }
 
 func appendOpenFilter(insns asm.Instructions, canaries []string) asm.Instructions {
+	return appendOpenFilterWithOptions(insns, canaries, false)
+}
+
+type openPrefixRule struct {
+	prefix string
+	target string
+}
+
+func appendOpenFilterWithOptions(insns asm.Instructions, canaries []string, extended bool) asm.Instructions {
 	// Forward relative traversal/sensitive paths and non-canonical absolute paths so userspace filepath.Clean sees them.
 	insns = append(insns,
 		asm.LoadMem(asm.R1, asm.R10, -64, asm.Byte),
@@ -233,8 +277,13 @@ func appendOpenFilter(insns asm.Instructions, canaries []string) asm.Instruction
 	}
 
 	prefixes := openatAllowedPrefixes(canaries)
-	reject := 0
+	rules := make([]openPrefixRule, 0, len(prefixes)+len(extendedOpenatPrefixes)+8)
 	if prefixes[0] == "/" {
+		if extended {
+			for _, p := range extendedOpenatPrefixes {
+				rules = append(rules, openPrefixRule{prefix: p, target: "reserve"})
+			}
+		}
 		for _, noise := range []string{"/proc/", "/sys/", "/usr/", "/lib/", "/var/cache/", "/var/log/", "/dev/null"} {
 			covered := false
 			for _, p := range canaries {
@@ -244,23 +293,31 @@ func appendOpenFilter(insns asm.Instructions, canaries []string) asm.Instruction
 				}
 			}
 			if !covered {
-				prefixes = append(prefixes, noise)
-				reject++
+				rules = append(rules, openPrefixRule{prefix: noise, target: "exit"})
 			}
 		}
-		prefixes = append(prefixes[1:], "/")
+		rules = append(rules, openPrefixRule{prefix: "/", target: "reserve"})
+	} else {
+		for _, p := range prefixes {
+			rules = append(rules, openPrefixRule{prefix: p, target: "reserve"})
+		}
+		if extended {
+			for _, p := range extendedOpenatPrefixes {
+				rules = append(rules, openPrefixRule{prefix: p, target: "reserve"})
+			}
+		}
 	}
 	// Supported Linux eBPF targets (amd64, arm64) are little-endian.
-	for i, p := range prefixes {
+	for i, rule := range rules {
 		next := "prefix" + strconv.Itoa(i+1)
-		if i == len(prefixes)-1 {
+		if i == len(rules)-1 {
 			next = "exit"
 		}
-		for j := 0; j < len(p); j += 2 {
-			size, value := asm.Byte, int32(p[j])
-			if j+1 < len(p) {
+		for j := 0; j < len(rule.prefix); j += 2 {
+			size, value := asm.Byte, int32(rule.prefix[j])
+			if j+1 < len(rule.prefix) {
 				size = asm.Half
-				value = int32(binary.LittleEndian.Uint16([]byte(p[j : j+2])))
+				value = int32(binary.LittleEndian.Uint16([]byte(rule.prefix[j : j+2])))
 			}
 			load := asm.LoadMem(asm.R1, asm.R10, int16(j-64), size)
 			if j == 0 {
@@ -272,11 +329,7 @@ func appendOpenFilter(insns asm.Instructions, canaries []string) asm.Instruction
 			}
 			insns = append(insns, load, asm.JNE.Imm(asm.R1, value, next))
 		}
-		target := "reserve"
-		if i < reject {
-			target = "exit"
-		}
-		insns = append(insns, asm.Ja.Label(target))
+		insns = append(insns, asm.Ja.Label(rule.target))
 	}
 	return insns
 }

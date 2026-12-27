@@ -955,10 +955,11 @@ func runDaemonWithReload(ctx context.Context, cfg config.AgentConfig, reload <-c
 }
 
 func ebpfSensorOptions(enabled bool, cfg config.AgentConfig) ebpf.SensorOptions {
-	opts := ebpf.SensorOptions{Enabled: enabled, CanaryPaths: cfg.CanaryPaths}
+	opts := ebpf.SensorOptions{Enabled: enabled, CanaryPaths: cfg.CanaryPaths, EnableExtendedProbes: cfg.EBPFExtendedProbes}
 	if cfg.NodePosture {
 		opts.ProcRoot = "/dev/null"
 		opts.CanaryPaths = nil
+		opts.EnableExtendedProbes = false
 	}
 	return opts
 }

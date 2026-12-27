@@ -1476,6 +1476,10 @@ func scriptArgv0Matches(raw, tool string) bool {
 	return false
 }
 
+func StageForRule(ruleID string) (string, bool) {
+	return stageForRule(ruleID)
+}
+
 func stageForRule(ruleID string) (string, bool) {
 	switch ruleID {
 	case RuleOffensiveTooling:
@@ -1484,9 +1488,9 @@ func stageForRule(ruleID string) (string, bool) {
 		return StageCredentialAccess, true
 	case RuleCanaryAccess:
 		return StageCanaryAccess, true
-	case RuleSuspiciousOutbound:
+	case RuleSuspiciousOutbound, RuleSuspiciousDNS:
 		return StageOutboundC2, true
-	case RuleReverseShell:
+	case RuleReverseShell, RuleUnexpectedBind:
 		return StageReverseShell, true
 	case RuleContainerEscape:
 		return StageContainerEscape, true

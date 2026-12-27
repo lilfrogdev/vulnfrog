@@ -168,6 +168,57 @@ func TestDecodeRingRecordIPv6Connect(t *testing.T) {
 	}
 }
 
+func TestDecodeRingRecordNetBindIPv4(t *testing.T) {
+	rec := RingRecord{
+		EventType:  RingEventNetBind,
+		PID:        200,
+		DestPort:   4444,
+		AddrFamily: AFInet,
+		DestIP:     [16]byte{10, 0, 0, 5},
+	}
+	copy(rec.Comm[:], "nc")
+	evt, err := DecodeRingRecord(EncodeRingRecord(rec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evt.Kind != models.RuntimeKindNetBind {
+		t.Errorf("Kind = %q", evt.Kind)
+	}
+	if evt.DestIP != "10.0.0.5" {
+		t.Errorf("DestIP = %q", evt.DestIP)
+	}
+	if evt.DestPort != 4444 {
+		t.Errorf("DestPort = %d", evt.DestPort)
+	}
+	if evt.Comm != "nc" {
+		t.Errorf("Comm = %q", evt.Comm)
+	}
+}
+
+func TestDecodeRingRecordNetBindIPv6(t *testing.T) {
+	addr := netip.MustParseAddr("2001:db8::2").As16()
+	rec := RingRecord{
+		EventType:  RingEventNetBind,
+		DestPort:   8080,
+		AddrFamily: AFInet6,
+		DestIP:     addr,
+	}
+	copy(rec.Comm[:], "python3")
+	evt, err := DecodeRingRecord(EncodeRingRecord(rec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evt.Kind != models.RuntimeKindNetBind {
+		t.Errorf("Kind = %q", evt.Kind)
+	}
+	if evt.DestIP != "2001:db8::2" {
+		t.Errorf("DestIP = %q", evt.DestIP)
+	}
+	if evt.DestPort != 8080 {
+		t.Errorf("DestPort = %d", evt.DestPort)
+	}
+}
+
 func TestDecodeRingRecordFileOpen(t *testing.T) {
 	rec := RingRecord{EventType: RingEventFileOpen, PID: 7}
 	copy(rec.Comm[:], "cat")
@@ -206,7 +257,7 @@ func TestDecodeRingRecordErrors(t *testing.T) {
 	if _, err := DecodeRingRecord(make([]byte, RingRecordSize-1)); err == nil {
 		t.Error("expected error for truncated record")
 	}
-	for _, eventType := range []uint32{0, 5, 99} {
+	for _, eventType := range []uint32{0, 99} {
 		raw := make([]byte, RingRecordSize)
 		binary.LittleEndian.PutUint32(raw[0:4], eventType)
 		if _, err := DecodeRingRecord(raw); err == nil {

@@ -372,6 +372,12 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdFIM(cmdArgs, g)
 	case "runtime":
 		return a.cmdRuntime(cmdArgs, g)
+	case "rules":
+		return a.cmdRules(cmdArgs, g)
+	case "ingest":
+		return a.cmdIngest(cmdArgs, g)
+	case "migrate":
+		return a.cmdMigrate(cmdArgs, g)
 	case "enroll":
 		return a.cmdEnroll(cmdArgs, g)
 	case "alert":
@@ -490,6 +496,8 @@ Commands:
     audit         Query the audit log
     fim           Show file integrity status
     runtime       Show runtime sensor summary or events
+    rules         Validate, import, or backtest custom detection rules
+    ingest        Parse and ingest logs (syslog, cef, leef, json, otlp, datadog-s3)
 
   Administration
     serve         Run the VulnFrog server in this process
@@ -500,6 +508,7 @@ Commands:
     wakeup        Manage agent wakeups and view wakeup history
     mcp           Run stdio MCP bridge for local MCP clients
     mcp-config    Print or write MCP client configuration
+    migrate       Generate a Wazuh migration plan and parity artifacts
     report        Generate a fleet report
     bundle        Generate keys, sign, and verify offline advisory bundles
 

@@ -55,6 +55,7 @@ type AgentConfig struct {
 	LogMaxEvents       int               `yaml:"log_max_events"`
 	UseDefaultTLSPaths bool              `yaml:"use_default_tls_paths"`
 	EBPFEnabled        bool              `yaml:"ebpf_enabled"`
+	EBPFExtendedProbes bool              `yaml:"ebpf_extended_probes"`
 	RuntimeInterval    time.Duration     `yaml:"runtime_interval"`
 	RetainProcessArgs  bool              `yaml:"retain_process_args"`
 	PodmanSocket       string            `yaml:"podman_socket"`
@@ -94,9 +95,10 @@ type agentLogsYAML struct {
 	MaxEvents        *int           `yaml:"max_events"`
 }
 type agentRuntimeYAML struct {
-	Enabled     *bool          `yaml:"enabled"`
-	Interval    *time.Duration `yaml:"interval"`
-	CanaryPaths []string       `yaml:"canary_paths"`
+	Enabled        *bool          `yaml:"enabled"`
+	Interval       *time.Duration `yaml:"interval"`
+	CanaryPaths    []string       `yaml:"canary_paths"`
+	ExtendedProbes *bool          `yaml:"extended_probes"`
 }
 
 func DefaultAgentConfig() AgentConfig {
@@ -295,6 +297,7 @@ func mergeAgentYAML(dst *AgentConfig, logs *agentLogsYAML, rt *agentRuntimeYAML)
 	}
 	if rt != nil {
 		setAgentPtr(&dst.EBPFEnabled, rt.Enabled)
+		setAgentPtr(&dst.EBPFExtendedProbes, rt.ExtendedProbes)
 		setPositiveDuration(&dst.RuntimeInterval, rt.Interval)
 		if len(rt.CanaryPaths) > 0 {
 			dst.CanaryPaths = rt.CanaryPaths
