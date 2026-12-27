@@ -1219,6 +1219,10 @@ type RuntimeEvent struct {
 	Exe            string    `json:"exe,omitempty"`
 	Args           string    `json:"args,omitempty"`
 	ContainerID    string    `json:"container_id,omitempty"`
+	PodName        string    `json:"pod_name,omitempty"`
+	PodNamespace   string    `json:"pod_namespace,omitempty"`
+	ContainerName  string    `json:"container_name,omitempty"`
+	ImageDigest    string    `json:"image_digest,omitempty"`
 	DestIP         string    `json:"dest_ip,omitempty"`
 	DestPort       uint16    `json:"dest_port,omitempty"`
 	FilePath       string    `json:"file_path,omitempty"`
@@ -1453,25 +1457,36 @@ const (
 	GraphNodeMisconfig     = "misconfig"
 	GraphNodeRuntimeSignal = "runtime_signal"
 	GraphNodeContainer     = "container"
+	GraphNodeK8sPod        = "k8s_pod"
+	GraphNodeK8sSA         = "k8s_sa"
+	GraphNodeK8sRBAC       = "k8s_rbac"
+	GraphNodeOCIImage      = "oci_image"
 )
 
 const (
-	GraphEdgeExposes      = "exposes"
-	GraphEdgeRuns         = "runs"
-	GraphEdgeBinds        = "binds"
-	GraphEdgeDependsOn    = "depends_on"
-	GraphEdgeVulnerableTo = "vulnerable_to"
-	GraphEdgeWeakenedBy   = "weakened_by"
-	GraphEdgeTriggeredBy  = "triggered_by"
-	GraphEdgeProbedBy     = "probed_by"
+	GraphEdgeExposes         = "exposes"
+	GraphEdgeRuns            = "runs"
+	GraphEdgeBinds           = "binds"
+	GraphEdgeDependsOn       = "depends_on"
+	GraphEdgeVulnerableTo    = "vulnerable_to"
+	GraphEdgeWeakenedBy      = "weakened_by"
+	GraphEdgeTriggeredBy     = "triggered_by"
+	GraphEdgeProbedBy        = "probed_by"
+	GraphEdgeUsesSA          = "uses_sa"
+	GraphEdgeGrantsRBAC      = "grants_rbac"
+	GraphEdgeRunsImage       = "runs_image"
+	GraphEdgeContainsPackage = "contains_package"
 )
 
 const (
-	AttackPathInternetCVE      = "internet_cve_chain"
-	AttackPathInternetRuntime  = "internet_runtime_chain"
-	AttackPathExposedMisconfig = "exposed_misconfig_chain"
-	AttackPathStaleLibrary     = "stale_library_chain"
-	AttackPathActiveIntrusion  = "active_intrusion_chain"
+	AttackPathInternetCVE       = "internet_cve_chain"
+	AttackPathInternetRuntime   = "internet_runtime_chain"
+	AttackPathExposedMisconfig  = "exposed_misconfig_chain"
+	AttackPathStaleLibrary      = "stale_library_chain"
+	AttackPathActiveIntrusion   = "active_intrusion_chain"
+	AttackPathK8sRBACEscalation = "k8s_rbac_escalation_chain"
+	AttackPathK8sExposedImage   = "k8s_exposed_image_chain"
+	AttackPathK8sRuntimePod     = "k8s_runtime_pod_chain"
 )
 
 type GraphNode struct {

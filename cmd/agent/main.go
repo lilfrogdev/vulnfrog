@@ -611,7 +611,11 @@ func cmdScan(args []string) int {
 		cfg.EBPFEnabled = *sv.enableEBPF
 	}
 	if cfg.EBPFEnabled {
-		sensor = ebpf.NewSensor(ebpfSensorOptions(true, cfg))
+		podEnricher, stopPodEnricher := startPodEnricher(ctx, cfg)
+		defer stopPodEnricher()
+		sensorOpts := ebpfSensorOptions(true, cfg)
+		sensorOpts.PodEnricher = podEnricher
+		sensor = ebpf.NewSensor(sensorOpts)
 		if err := sensor.Start(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: ebpf sensor: %v\n", err)
 		}
@@ -939,6 +943,21 @@ func validateNodePostureHostRoot(root string) error {
 	return nil
 }
 
+func startPodEnricher(ctx context.Context, cfg config.AgentConfig) (ebpf.PodMetadataResolver, func()) {
+	if !cfg.EBPFEnabled || cfg.NodePosture {
+		return nil, func() {}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cache := ebpf.NewPodMetadataCache(0, 0)
+	_ = cache.RefreshFromPodLogDir("/var/log/pods")
+	stop := cache.StartRefreshLoop(ctx, 30*time.Second, func(context.Context) error {
+		return cache.RefreshFromPodLogDir("/var/log/pods")
+	})
+	return cache, stop
+}
+
 func runDaemonWithReload(ctx context.Context, cfg config.AgentConfig, reload <-chan os.Signal) int {
 	tlsMinVer, err := netutil.ParseTLSMinVersion(cfg.TLSMinVersion)
 	if err != nil {
@@ -946,7 +965,11 @@ func runDaemonWithReload(ctx context.Context, cfg config.AgentConfig, reload <-c
 		return 1
 	}
 	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS, tlsMinVer)
-	sensor := ebpf.NewSensor(ebpfSensorOptions(cfg.EBPFEnabled, cfg))
+	podEnricher, stopPodEnricher := startPodEnricher(ctx, cfg)
+	defer stopPodEnricher()
+	sensorOpts := ebpfSensorOptions(cfg.EBPFEnabled, cfg)
+	sensorOpts.PodEnricher = podEnricher
+	sensor := ebpf.NewSensor(sensorOpts)
 	if err := sensor.Start(ctx); err != nil {
 		log.Printf("ebpf sensor: %v", err)
 	}

@@ -352,6 +352,10 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdScan(cmdArgs, g)
 	case "scan-gate":
 		return a.cmdScanGate(cmdArgs, g)
+	case "k8s":
+		return a.cmdK8s(cmdArgs, g)
+	case "oci":
+		return a.cmdOCI(cmdArgs, g)
 	case "triage":
 		return a.cmdTriage(cmdArgs, g)
 	case "inventory":
@@ -481,6 +485,8 @@ Commands:
     cases         List, inspect, acknowledge, and resolve remediation cases
     maintenance   Manage maintenance windows
     scan-gate     Evaluate Trivy SARIF or CycloneDX SBOM against policy
+    k8s           Evaluate Kubernetes cluster posture or audit logs
+    oci           Scan OCI images from registries, archives, or layouts
     triage        Triage a CVE, package, image, service, or port
 
   Inventory and compliance

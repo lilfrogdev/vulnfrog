@@ -26,6 +26,7 @@ type SensorOptions struct {
 	ProcRoot             string
 	CanaryPaths          []string
 	EnableExtendedProbes bool
+	PodEnricher          PodMetadataResolver
 }
 
 // Sensor captures runtime events from the kernel and exposes a bounded queue.

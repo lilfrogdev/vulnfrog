@@ -1,6 +1,7 @@
 package analyzer
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strconv"
@@ -15,6 +16,8 @@ type GraphHostInput struct {
 	Snapshot      *models.Snapshot
 	Findings      []models.Finding
 	RuntimeEvents []models.RuntimeEvent
+	K8sCluster    *K8sGraphInput
+	OCIImages     []OCIGraphInput
 }
 
 type AttackPathFilter struct {
@@ -25,6 +28,7 @@ type AttackPathFilter struct {
 }
 
 type GraphOptions struct {
+	Context   context.Context
 	IsKEV     func(cveID string) bool
 	EPSSScore func(cveID string) float64
 	Now       time.Time
@@ -75,6 +79,8 @@ type graphBuilder struct {
 	exposedByContainer             map[string]models.ListeningSocket
 	reachIdx                       *reachabilityIndex
 	findingIDs                     map[string]models.Finding
+	k8sCluster                     *K8sGraphInput
+	ociImages                      []OCIGraphInput
 }
 
 func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
@@ -92,6 +98,8 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 		now:           now,
 		hostID:        input.Host.ID,
 		findingIDs:    make(map[string]models.Finding),
+		k8sCluster:    input.K8sCluster,
+		ociImages:     input.OCIImages,
 	}
 	if input.Snapshot != nil {
 		b.facts = input.Snapshot.Facts
@@ -1840,6 +1848,7 @@ func (b *graphBuilder) buildPaths() []models.AttackPath {
 	paths = append(paths, b.buildStaleLibraryPaths()...)
 	paths = append(paths, b.buildMisconfigPaths()...)
 	paths = append(paths, b.buildActiveIntrusionPaths()...)
+	paths = append(paths, b.buildK8sOCIPaths()...)
 	sortGraphAttackPaths(paths)
 	return paths
 }

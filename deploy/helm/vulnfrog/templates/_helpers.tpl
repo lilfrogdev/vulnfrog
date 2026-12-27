@@ -155,3 +155,25 @@ app.kubernetes.io/component: {{ "readiness-test" | quote }}
 {{- define "vulnfrog.tlsSecretName" -}}
 {{- .Values.server.tls.existingSecret -}}
 {{- end -}}
+
+{{- define "vulnfrog.k8sCollectorServiceAccountName" -}}
+{{- $collector := .Values.k8sCollector | default dict -}}
+{{- $sa := $collector.serviceAccount | default dict -}}
+{{- $create := true -}}
+{{- if hasKey $sa "create" -}}
+{{- $create = $sa.create -}}
+{{- end -}}
+{{- $name := $sa.name | default "" -}}
+{{- if eq (lower $name) "default" -}}
+{{- fail "k8sCollector.serviceAccount.name must not be \"default\"" -}}
+{{- end -}}
+{{- if eq (trim $name) "" -}}
+{{- if not $create -}}
+{{- fail "k8sCollector.serviceAccount.name is required when k8sCollector.serviceAccount.create is false" -}}
+{{- end -}}
+{{- $name = printf "%s-k8s-collector" (include "vulnfrog.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- else if or (gt (len $name) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $name)) -}}
+{{- fail (printf "k8sCollector.serviceAccount.name must be a DNS-1123 subdomain, got %q" $name) -}}
+{{- end -}}
+{{- $name -}}
+{{- end -}}

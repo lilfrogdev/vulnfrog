@@ -131,6 +131,7 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		if evt.SensorMode == "" {
 			evt.SensorMode = models.RuntimeModeCoreEBPF
 		}
+		sanitizeRuntimePodEvent(evt)
 
 		canaryMatch, matchedCanary, isCanary := ebpf.EvaluateCanaryAccess(evt, policy.CanaryPaths)
 		var match ebpf.DetectionMatch
@@ -153,6 +154,7 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		// Evaluate on the raw event, then scrub secrets before any persistence or alerting.
 		ebpf.RedactRuntimeEvent(evt)
 		for j := range behavioralAlerts {
+			sanitizeRuntimePodEvent(&behavioralAlerts[j].Event)
 			ebpf.RedactRuntimeEvent(&behavioralAlerts[j].Event)
 			scrubEvidenceSecrets(behavioralAlerts[j].Evidence)
 		}
@@ -363,7 +365,40 @@ func runtimeEvidence(evt models.RuntimeEvent, match ebpf.DetectionMatch) map[str
 	if evt.FilePath != "" {
 		evidence["file_path"] = evt.FilePath
 	}
+	if evt.PodName != "" {
+		evidence["pod_name"] = evt.PodName
+	}
+	if evt.PodNamespace != "" {
+		evidence["pod_namespace"] = evt.PodNamespace
+	}
+	if evt.ContainerName != "" {
+		evidence["container_name"] = evt.ContainerName
+	}
+	if evt.ImageDigest != "" {
+		evidence["image_digest"] = evt.ImageDigest
+	}
 	return evidence
+}
+
+func sanitizeRuntimePodEvent(evt *models.RuntimeEvent) {
+	if evt == nil {
+		return
+	}
+	evt.PodName = truncateRuntimePodField(evt.PodName, ebpf.MaxPodNameBytes)
+	evt.PodNamespace = truncateRuntimePodField(evt.PodNamespace, ebpf.MaxPodNamespaceBytes)
+	evt.ContainerName = truncateRuntimePodField(evt.ContainerName, ebpf.MaxContainerNameBytes)
+	evt.ImageDigest = truncateRuntimePodField(evt.ImageDigest, ebpf.MaxImageDigestBytes)
+}
+
+func truncateRuntimePodField(value string, limit int) string {
+	var b strings.Builder
+	b.Grow(len(value))
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c >= 0x20 && c != 0x7f {
+			b.WriteByte(c)
+		}
+	}
+	return truncateRuntimeBytes(b.String(), limit)
 }
 
 func runtimeFingerprintTarget(evt models.RuntimeEvent) string {

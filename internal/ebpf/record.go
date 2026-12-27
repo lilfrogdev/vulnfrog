@@ -51,6 +51,7 @@ type RingRecord struct {
 var (
 	containerIDRe       = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
 	containerIDPrefixes = []string{"docker-", "cri-containerd-", "containerd-", "libpod-", "crio-"}
+	cgroupPodUIDRe      = regexp.MustCompile(`(?i)pod([0-9a-f]{8}[_-][0-9a-f]{4}[_-][0-9a-f]{4}[_-][0-9a-f]{4}[_-][0-9a-f]{12})`)
 )
 
 // EncodeRingRecord serializes rec into the fixed 120-byte ring buffer layout.
@@ -130,12 +131,16 @@ func RedactRuntimeEvent(evt *models.RuntimeEvent) {
 
 // EnrichFromProc fills missing process metadata from procfs.
 func EnrichFromProc(procRoot string, evt *models.RuntimeEvent) {
-	enrichFromProcWithBuf(procRoot, evt, make([]byte, 4096))
+	enrichFromProcWithPodUID(procRoot, evt, make([]byte, 4096))
 }
 
 func enrichFromProcWithBuf(procRoot string, evt *models.RuntimeEvent, buf []byte) {
+	enrichFromProcWithPodUID(procRoot, evt, buf)
+}
+
+func enrichFromProcWithPodUID(procRoot string, evt *models.RuntimeEvent, buf []byte) string {
 	if evt == nil || evt.PID == 0 {
-		return
+		return ""
 	}
 	if procRoot == "" {
 		procRoot = "/proc"
@@ -169,11 +174,15 @@ func enrichFromProcWithBuf(procRoot string, evt *models.RuntimeEvent, buf []byte
 			evt.PPID = parsePPID(string(raw))
 		}
 	}
-	if evt.ContainerID == "" {
-		if raw, err := readLimitedInto(filepath.Join(base, "cgroup"), buf); err == nil {
-			evt.ContainerID = parseContainerID(string(raw))
+	podUID := ""
+	if raw, err := readLimitedInto(filepath.Join(base, "cgroup"), buf); err == nil {
+		cgroup := string(raw)
+		if evt.ContainerID == "" {
+			evt.ContainerID = parseContainerID(cgroup)
 		}
+		podUID = parsePodUID(cgroup)
 	}
+	return podUID
 }
 
 func kindForRingEvent(eventType uint32) (string, bool) {
@@ -241,6 +250,38 @@ func parseContainerID(cgroup string) string {
 		}
 		if id := containerIDFromPath(parts[2]); id != "" {
 			return id
+		}
+	}
+	return ""
+}
+
+func parsePodUID(cgroup string) string {
+	for _, line := range strings.Split(cgroup, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		path := line
+		if parts := strings.SplitN(line, ":", 3); len(parts) == 3 {
+			path = parts[2]
+		}
+		segments := strings.Split(strings.Trim(path, "/"), "/")
+		kubepods := false
+		for _, segment := range segments {
+			if strings.Contains(strings.ToLower(segment), "kubepods") {
+				kubepods = true
+				break
+			}
+		}
+		if !kubepods {
+			continue
+		}
+		for _, segment := range segments {
+			segment = strings.TrimSuffix(segment, ".slice")
+			segment = strings.TrimSuffix(segment, ".scope")
+			if match := cgroupPodUIDRe.FindStringSubmatch(segment); len(match) == 2 {
+				return strings.ToLower(strings.ReplaceAll(match[1], "_", "-"))
+			}
 		}
 	}
 	return ""
