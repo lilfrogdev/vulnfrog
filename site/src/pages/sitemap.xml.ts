@@ -13,7 +13,7 @@ function escapeXml(value: string): string {
 }
 
 export const GET: APIRoute = () => {
-  const paths = ["/", "/docs", ...DOCS_META.map((doc) => `/docs/${doc.slug}`)];
+  const paths = ["/", "/trust", "/docs", ...DOCS_META.map((doc) => `/docs/${doc.slug}`)];
   const entries = paths
     .map((path) => {
       const loc = escapeXml(new URL(path, SITE_URL).toString());

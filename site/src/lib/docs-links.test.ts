@@ -65,6 +65,28 @@ test("rewriteDocsHref rewrites registered subdirectory docs to docs routes", () 
   );
 });
 
+test("rewriteDocsHref maps covenant, threat model, and trust paths", () => {
+  assert.equal(
+    rewriteDocsHref("../CORE-COMMITMENT.md"),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/CORE-COMMITMENT.md",
+  );
+  assert.equal(
+    rewriteDocsHref("../THREAT_MODEL.md#trust-boundaries"),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/THREAT_MODEL.md#trust-boundaries",
+  );
+  assert.equal(rewriteDocsHref("/trust"), "/trust");
+  assert.equal(rewriteDocsHref("/.well-known/security.txt"), "/.well-known/security.txt");
+  const fromHelm = { fromFile: "distribution/helm.md" };
+  assert.equal(
+    rewriteDocsHref("../../CORE-COMMITMENT.md", fromHelm),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/CORE-COMMITMENT.md",
+  );
+  assert.equal(
+    rewriteDocsHref("../../THREAT_MODEL.md", fromHelm),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/THREAT_MODEL.md",
+  );
+});
+
 test("rewriteDocsHref maps unregistered subdirectory docs to GitHub blob URLs", () => {
   assert.equal(
     rewriteDocsHref("distribution/README.md?ref=v0.18.0"),
