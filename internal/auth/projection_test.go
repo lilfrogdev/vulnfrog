@@ -654,8 +654,16 @@ func TestScrubRuntimeSnapshotStripsLoadedLibrariesCoverageWithoutMutatingSource(
 	if got := ScrubRuntimeSnapshot(nil, false); got != nil {
 		t.Fatalf("nil snapshot = %+v, want nil", got)
 	}
-	if got := ScrubRuntimeSnapshot(source, true); got != source {
-		t.Fatal("runtime-authorized scrub cloned snapshot")
+	if authorized := ScrubRuntimeSnapshot(source, true); authorized == nil || authorized == source {
+		t.Fatal("runtime-authorized scrub did not return an independent copy")
+	} else if authorized.Facts.RuntimeSensor == nil || len(authorized.Facts.LoadedLibraries) != 1 {
+		t.Fatalf("runtime-authorized scrub altered facts: %+v", authorized.Facts)
+	} else {
+		authorized.Facts.CollectorReports["packages"] = models.CollectorReport{Status: models.CollectorStatusPartial}
+		authorized.Facts.Collectors[0].OK = false
+		if source.Facts.CollectorReports["packages"].Status != models.CollectorStatusComplete || !source.Facts.Collectors[0].OK {
+			t.Fatal("runtime-authorized scrub aliases source map or slice")
+		}
 	}
 
 	scrubbed := ScrubRuntimeSnapshot(source, false)
@@ -708,8 +716,19 @@ func TestProjectSnapshotForAnalysisDropsHiddenComplianceFIMAndRuntime(t *testing
 		t.Fatalf("nil snapshot = %+v, want nil", got)
 	}
 	all := HostDetailProjection{CanReadRuntime: true, CanReadCompliance: true, CanReadFIM: true}
-	if got := ProjectSnapshotForAnalysis(source, all); got != source {
-		t.Fatal("fully authorized analysis snapshot cloned")
+	if authorized := ProjectSnapshotForAnalysis(source, all); authorized == nil || authorized == source {
+		t.Fatal("fully authorized analysis snapshot did not return an independent copy")
+	} else if authorized.Facts.RuntimeSensor == nil || len(authorized.Facts.LoadedLibraries) != 1 ||
+		authorized.Facts.Compliance == nil || len(authorized.Facts.FIM) != 1 {
+		t.Fatalf("fully authorized analysis facts altered: %+v", authorized.Facts)
+	} else {
+		authorized.Facts.CollectorReports["packages"] = models.CollectorReport{Status: models.CollectorStatusPartial}
+		authorized.Facts.Collectors[0].OK = false
+		authorized.Facts.Compliance.ExtraUID0Accounts[0] = "mutated"
+		if source.Facts.CollectorReports["packages"].Status != models.CollectorStatusComplete || !source.Facts.Collectors[0].OK ||
+			source.Facts.Compliance.ExtraUID0Accounts[0] != "root" {
+			t.Fatal("fully authorized analysis snapshot aliases source")
+		}
 	}
 
 	hidden := ProjectSnapshotForAnalysis(source, HostDetailProjectionFor(principalWithPermissions(models.PermHostsRead, models.PermFindingsRead)))
@@ -750,6 +769,81 @@ func TestProjectSnapshotForAnalysisDropsHiddenComplianceFIMAndRuntime(t *testing
 	fimOnly := ProjectSnapshotForAnalysis(source, HostDetailProjection{CanReadFIM: true})
 	if fimOnly == nil || fimOnly.Facts.FIM == nil || fimOnly.Facts.Compliance != nil || fimOnly.Facts.RuntimeSensor != nil {
 		t.Fatalf("FIM-only projection = %+v", fimOnly)
+	}
+}
+
+func TestAuthorizedProjectionClonesWithoutAliasing(t *testing.T) {
+	source := &models.Snapshot{
+		ID:   "snap_auth_clone",
+		Tags: map[string]string{"env": "prod"},
+		Facts: models.SnapshotFacts{
+			Host:             models.HostMetadata{IPs: []string{"10.0.0.1"}},
+			StaleLibraries:   []models.StaleLibraryProcess{{PID: 7, ListeningPorts: []int{443}, DeletedLibs: []string{"/tmp/libssl.so"}}},
+			CryptoAssets:     cryptoProjectionFixture(),
+			Compliance:       &models.CompliancePosture{FIPSEnabled: true, ExtraUID0Accounts: []string{"root"}},
+			RuntimeSensor:    &models.RuntimeSensorStatus{Enabled: true, ProbesAttached: []string{"execve"}},
+			CollectorReports: map[string]models.CollectorReport{"crypto_assets": {Status: models.CollectorStatusComplete, Authoritative: true}},
+		},
+	}
+	all := HostDetailProjection{CanReadRuntime: true, CanReadCompliance: true, CanReadFIM: true}
+	for _, tc := range []struct {
+		name string
+		snap *models.Snapshot
+	}{
+		{name: "scrub authorized", snap: ScrubRuntimeSnapshot(source, true)},
+		{name: "analysis authorized", snap: ProjectSnapshotForAnalysis(source, all)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.snap
+			if got == nil || got == source {
+				t.Fatal("projection did not return independent snapshot")
+			}
+			if got.Facts.CryptoAssets == source.Facts.CryptoAssets || got.Facts.Compliance == source.Facts.Compliance ||
+				got.Facts.RuntimeSensor == source.Facts.RuntimeSensor {
+				t.Fatal("projection aliased pointer facts")
+			}
+			got.Tags["env"] = "mutated"
+			got.Facts.Host.IPs[0] = "10.0.0.2"
+			got.Facts.StaleLibraries[0].ListeningPorts[0] = 8443
+			got.Facts.StaleLibraries[0].DeletedLibs[0] = "/tmp/mutated.so"
+			got.Facts.Compliance.ExtraUID0Accounts[0] = "mutated"
+			got.Facts.RuntimeSensor.ProbesAttached[0] = "mutated"
+			got.Facts.CryptoAssets.LoadedLibs[0].SamplePIDs[0] = 99
+			got.Facts.CryptoAssets.TrustAnchors[0].Subject = "CN=Mutated"
+			got.Facts.CollectorReports["crypto_assets"] = models.CollectorReport{Status: models.CollectorStatusPartial}
+			if source.Tags["env"] != "prod" || source.Facts.Host.IPs[0] != "10.0.0.1" ||
+				source.Facts.StaleLibraries[0].ListeningPorts[0] != 443 ||
+				source.Facts.StaleLibraries[0].DeletedLibs[0] != "/tmp/libssl.so" ||
+				source.Facts.Compliance.ExtraUID0Accounts[0] != "root" ||
+				source.Facts.RuntimeSensor.ProbesAttached[0] != "execve" ||
+				source.Facts.CryptoAssets.LoadedLibs[0].SamplePIDs[0] != 10 ||
+				source.Facts.CryptoAssets.TrustAnchors[0].Subject != "CN=Test CA" ||
+				source.Facts.CollectorReports["crypto_assets"].Status != models.CollectorStatusComplete {
+				t.Fatal("source snapshot mutated through projected copy")
+			}
+		})
+	}
+
+	scrubbed := ScrubRuntimeSnapshot(source, false)
+	if scrubbed.Facts.CryptoAssets == nil || scrubbed.Facts.CryptoAssets == source.Facts.CryptoAssets {
+		t.Fatal("scrubbed CryptoAssets aliased source")
+	}
+	scrubbed.Facts.CryptoAssets.TrustAnchors[0].Subject = "CN=Scrubbed"
+	if source.Facts.CryptoAssets.TrustAnchors[0].Subject != "CN=Test CA" {
+		t.Fatal("scrubbed trust anchors aliased source")
+	}
+
+	cloned := cloneSnapshotFacts(source.Facts)
+	cryptoPtr := cloned.CryptoAssets
+	stripRuntimeFacts(&cloned)
+	if cloned.CryptoAssets == nil || cloned.CryptoAssets != cryptoPtr {
+		t.Fatal("stripRuntimeFacts did not mutate cloned CryptoAssets in place")
+	}
+	if cloned.CryptoAssets.LoadedLibs != nil || cloned.CryptoAssets.LoadedLibsTruncated {
+		t.Fatalf("loaded library facts not stripped: %+v", cloned.CryptoAssets)
+	}
+	if source.Facts.CryptoAssets.LoadedLibs == nil || len(source.Facts.CryptoAssets.LoadedLibs) != 1 {
+		t.Fatal("stripRuntimeFacts mutated source CryptoAssets")
 	}
 }
 
@@ -842,5 +936,204 @@ func TestHostDetailProjectionViewerKeepsEverything(t *testing.T) {
 	}
 	if got := FilterDrift([]models.DriftEvent{}, proj); got == nil || len(got) != 0 {
 		t.Fatalf("empty drift = %#v, want non-nil empty slice", got)
+	}
+}
+
+func cryptoProjectionFixture() *models.CryptoAssetEvidence {
+	return &models.CryptoAssetEvidence{
+		LoadedLibs: []models.LoadedCryptoLibrary{{
+			Library:      "libcrypto",
+			Path:         "/usr/lib/libcrypto.so.3",
+			Device:       "08:01",
+			Inode:        42,
+			NamespaceID:  "mnt:[1]",
+			Version:      "3.0.13",
+			Provenance:   "dpkg_owner",
+			ProcessCount: 2,
+			SamplePIDs:   []int{10, 20},
+			SampleComms:  []string{"nginx", "ssh"},
+		}},
+		TrustAnchors: []models.CATrustAnchor{{
+			SourcePath:    "/etc/ssl/certs/ca-certificates.crt",
+			Subject:       "CN=Test CA",
+			Issuer:        "CN=Test CA",
+			SHA256:        strings.Repeat("b", 64),
+			DaysRemaining: 20,
+			PublicKeyBits: 256,
+			IsCA:          true,
+		}},
+		TrustAnchorTotal:      1,
+		LoadedLibsTruncated:   false,
+		TrustAnchorsTruncated: false,
+	}
+}
+
+func TestProjectionDeepCopiesCryptoAssetsWithoutMutatingSource(t *testing.T) {
+	source := &models.Snapshot{
+		ID: "snap_crypto",
+		Facts: models.SnapshotFacts{
+			CryptoAssets: cryptoProjectionFixture(),
+			CollectorReports: map[string]models.CollectorReport{
+				"crypto_assets": {Status: models.CollectorStatusComplete, Authoritative: true},
+			},
+		},
+	}
+	all := HostDetailProjectionFor(principalWithPermissions(
+		models.PermHostsRead, models.PermFindingsRead, models.PermComplianceRead, models.PermFIMRead, models.PermRuntimeRead,
+	))
+	projected := ProjectSnapshot(source, all)
+	if projected == nil || projected.Facts.CryptoAssets == nil {
+		t.Fatalf("crypto assets missing: %+v", projected)
+	}
+	if projected.Facts.CryptoAssets == source.Facts.CryptoAssets {
+		t.Fatal("crypto assets pointer aliased source")
+	}
+	projected.Facts.CryptoAssets.LoadedLibs[0].SamplePIDs[0] = 999
+	projected.Facts.CryptoAssets.LoadedLibs[0].SampleComms[0] = "mutated"
+	projected.Facts.CryptoAssets.TrustAnchors[0].Subject = "CN=Mutated"
+	if source.Facts.CryptoAssets.LoadedLibs[0].SamplePIDs[0] != 10 ||
+		source.Facts.CryptoAssets.LoadedLibs[0].SampleComms[0] != "nginx" ||
+		source.Facts.CryptoAssets.TrustAnchors[0].Subject != "CN=Test CA" {
+		t.Fatalf("source crypto assets mutated: %+v", source.Facts.CryptoAssets)
+	}
+
+	analysis := ProjectSnapshotForAnalysis(source, HostDetailProjection{CanReadRuntime: true})
+	if analysis == nil || analysis.Facts.CryptoAssets == nil {
+		t.Fatal("analysis snapshot missing crypto assets")
+	}
+	analysis.Facts.CryptoAssets.LoadedLibs[0].SamplePIDs[0] = 888
+	if source.Facts.CryptoAssets.LoadedLibs[0].SamplePIDs[0] != 10 {
+		t.Fatal("ProjectSnapshotForAnalysis aliased crypto assets nested slices")
+	}
+}
+
+func TestStripRuntimeFactsScrubsCryptoAssetsAndReports(t *testing.T) {
+	withAnchors := &models.Snapshot{
+		ID: "snap_crypto_strip",
+		Facts: models.SnapshotFacts{
+			CryptoAssets: cryptoProjectionFixture(),
+			Collectors: []models.CollectorStatus{
+				{Name: "crypto_assets", OK: false, Error: "/proc/secret permission denied"},
+				{Name: "packages", OK: true},
+			},
+			CollectorReports: map[string]models.CollectorReport{
+				"crypto_assets": {Status: models.CollectorStatusPartial, Error: "/proc/secret permission denied"},
+				"packages":      {Status: models.CollectorStatusComplete, Authoritative: true},
+			},
+		},
+	}
+	scrubbed := ScrubRuntimeSnapshot(withAnchors, false)
+	if scrubbed == nil || scrubbed == withAnchors {
+		t.Fatal("ScrubRuntimeSnapshot did not copy")
+	}
+	got := scrubbed.Facts.CryptoAssets
+	if got == nil || got.LoadedLibs != nil || got.LoadedLibsTruncated {
+		t.Fatalf("runtime crypto library facts not stripped: %+v", got)
+	}
+	if len(got.TrustAnchors) != 1 || got.TrustAnchorTotal != 1 {
+		t.Fatalf("trust anchors not preserved: %+v", got)
+	}
+	rep, ok := scrubbed.Facts.CollectorReports["crypto_assets"]
+	if !ok || rep.Error != "" {
+		t.Fatalf("crypto_assets report not preserved/sanitized: %+v", rep)
+	}
+	for _, collector := range scrubbed.Facts.Collectors {
+		if collector.Name == "crypto_assets" && collector.Error != "" {
+			t.Fatalf("crypto_assets collector status error leaked: %+v", collector)
+		}
+	}
+	if withAnchors.Facts.CryptoAssets.LoadedLibs == nil || withAnchors.Facts.CollectorReports["crypto_assets"].Error == "" {
+		t.Fatal("source snapshot mutated by ScrubRuntimeSnapshot")
+	}
+
+	noAnchors := &models.Snapshot{
+		ID: "snap_crypto_libs_only",
+		Facts: models.SnapshotFacts{
+			CryptoAssets: &models.CryptoAssetEvidence{
+				LoadedLibs: cryptoProjectionFixture().LoadedLibs,
+			},
+			Collectors: []models.CollectorStatus{
+				{Name: "crypto_assets", OK: true},
+				{Name: "packages", OK: true},
+			},
+			CollectorReports: map[string]models.CollectorReport{
+				"crypto_assets": {Status: models.CollectorStatusComplete, Authoritative: true},
+				"packages":      {Status: models.CollectorStatusComplete, Authoritative: true},
+			},
+		},
+	}
+	stripped := ScrubRuntimeSnapshot(noAnchors, false)
+	if stripped.Facts.CryptoAssets != nil {
+		t.Fatalf("CryptoAssets = %+v, want nil when no trust anchors remain", stripped.Facts.CryptoAssets)
+	}
+	if _, exists := stripped.Facts.CollectorReports["crypto_assets"]; exists {
+		t.Fatal("crypto_assets collector report leaked without trust anchors")
+	}
+	for _, collector := range stripped.Facts.Collectors {
+		if collector.Name == "crypto_assets" {
+			t.Fatal("crypto_assets collector status leaked without trust anchors")
+		}
+	}
+}
+
+func TestProjectSnapshotForCryptoPermissions(t *testing.T) {
+	source := &models.Snapshot{
+		ID: "snap_crypto_view",
+		Facts: models.SnapshotFacts{
+			Compliance:   &models.CompliancePosture{FIPSEnabled: true},
+			FIM:          []models.FIMEntry{{Path: "/etc/passwd"}},
+			CryptoAssets: cryptoProjectionFixture(),
+			CollectorReports: map[string]models.CollectorReport{
+				"crypto_assets": {Status: models.CollectorStatusComplete, Authoritative: true, Error: "/proc/error"},
+			},
+		},
+	}
+	if got := ProjectSnapshotForCrypto(nil, principalWithPermissions(models.PermComplianceRead, models.PermHostsRead)); got != nil {
+		t.Fatalf("nil snapshot projected to %+v", got)
+	}
+	if got := ProjectSnapshotForCrypto(source, nil); got != nil {
+		t.Fatalf("nil principal projected to %+v", got)
+	}
+	for _, perms := range [][]string{
+		{models.PermComplianceRead},
+		{models.PermHostsRead},
+		{models.PermComplianceExport, models.PermComplianceRead},
+	} {
+		if got := ProjectSnapshotForCrypto(source, principalWithPermissions(perms...)); got != nil {
+			t.Fatalf("principal %v projected snapshot %+v, want nil", perms, got)
+		}
+	}
+
+	base := ProjectSnapshotForCrypto(source, principalWithPermissions(models.PermComplianceRead, models.PermHostsRead))
+	if base == nil || base.Facts.Compliance == nil {
+		t.Fatalf("base crypto projection = %+v", base)
+	}
+	if base.Facts.FIM != nil {
+		t.Fatalf("FIM leaked without fim:read: %+v", base.Facts.FIM)
+	}
+	if base.Facts.CryptoAssets == nil || base.Facts.CryptoAssets.LoadedLibs != nil || len(base.Facts.CryptoAssets.TrustAnchors) != 1 {
+		t.Fatalf("runtime projection wrong: %+v", base.Facts.CryptoAssets)
+	}
+	if base.Facts.CollectorReports["crypto_assets"].Error != "" {
+		t.Fatal("runtime error leaked in crypto_assets report")
+	}
+	if source.Facts.CryptoAssets.LoadedLibs == nil || len(source.Facts.FIM) != 1 ||
+		source.Facts.CollectorReports["crypto_assets"].Error == "" {
+		t.Fatal("ProjectSnapshotForCrypto mutated source")
+	}
+	base.Facts.CryptoAssets.TrustAnchors[0].Subject = "CN=Changed"
+	if source.Facts.CryptoAssets.TrustAnchors[0].Subject != "CN=Test CA" {
+		t.Fatal("ProjectSnapshotForCrypto aliased trust anchors")
+	}
+
+	full := ProjectSnapshotForCrypto(source, principalWithPermissions(
+		models.PermComplianceRead, models.PermHostsRead, models.PermRuntimeRead, models.PermFIMRead,
+	))
+	if full == nil || len(full.Facts.FIM) != 1 || full.Facts.CryptoAssets == nil ||
+		len(full.Facts.CryptoAssets.LoadedLibs) != 1 || full.Facts.CollectorReports["crypto_assets"].Error == "" {
+		t.Fatalf("full authorized crypto projection = %+v", full)
+	}
+	if full.Facts.CryptoAssets == source.Facts.CryptoAssets {
+		t.Fatal("ProjectSnapshotForCrypto aliased source crypto assets")
 	}
 }

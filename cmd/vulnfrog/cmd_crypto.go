@@ -7,12 +7,19 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 func (a *cliApp) cmdCrypto(args []string, g globalFlags) int {
 	if len(args) > 0 && args[0] == "cbom" {
 		return a.cmdCryptoCBOM(args[1:], g)
+	}
+	if len(args) > 0 && args[0] == "graph" {
+		return a.cmdCryptoGraph(args[1:], g)
+	}
+	if len(args) > 0 && args[0] == "plan" {
+		return a.cmdCryptoPlan(args[1:], g)
 	}
 	p := a.newParser("crypto", &g)
 	host := p.fs.String("host", "", "filter by host ID or hostname")
@@ -127,6 +134,151 @@ func (a *cliApp) cmdCryptoCBOM(args []string, g globalFlags) int {
 		return a.errf("write %s: %v", *output, err)
 	}
 	return 0
+}
+
+func (a *cliApp) cmdCryptoGraph(args []string, g globalFlags) int {
+	p := a.newParser("crypto graph", &g)
+	var tagFilters cliTagFlags
+	p.fs.Var(&tagFilters, "tag", "filter by host tag (k=v or k; repeatable)")
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("usage: vulnfrog crypto graph [--tag k=v] [--json]")
+	}
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	graph, err := c.CryptoGraph(context.Background(), tagFilters...)
+	if err != nil {
+		return a.errf("crypto graph: %v", err)
+	}
+	if g.JSON {
+		return a.emitJSON(graph, "encode crypto graph")
+	}
+	fmt.Fprintln(a.stdout, "Crypto Asset Graph")
+	fmt.Fprintf(a.stdout, "  Hosts:      %d total, %d observed\n", graph.TotalHosts, graph.ObservedHosts)
+	fmt.Fprintf(a.stdout, "  Nodes:      %d (%s)\n", len(graph.Nodes), cryptoNodeCounts(graph.NodeCounts))
+	fmt.Fprintf(a.stdout, "  Edges:      %d\n", len(graph.Edges))
+	fmt.Fprintf(a.stdout, "  KEX ready:        %s\n", formatPQCMetric(graph.KEXReady))
+	fmt.Fprintf(a.stdout, "  Signatures:       %s\n", formatPQCMetric(graph.SignatureReady))
+	fmt.Fprintf(a.stdout, "  Libraries:        %s\n", formatPQCMetric(graph.LibraryReady))
+	fmt.Fprintf(a.stdout, "  Protocol:         %s\n", formatPQCMetric(graph.ProtocolReady))
+	fmt.Fprintln(a.stdout)
+	rows := make([][]string, 0, len(graph.Hosts))
+	for _, h := range graph.Hosts {
+		hostname := h.Hostname
+		if hostname == "" {
+			hostname = h.HostID
+		}
+		rows = append(rows, []string{
+			hostname,
+			formatPQCReady(h.KEXReady),
+			formatPQCReady(h.SignatureReady),
+			formatPQCReady(h.LibraryReady),
+			formatPQCReady(h.ProtocolReady),
+			opsYesNo(h.FIPSEnabled),
+			orDash(h.CryptoPolicy),
+			strconv.Itoa(h.LoadedLibCount),
+			strconv.Itoa(h.TrustAnchorCount),
+		})
+	}
+	writeTable(a.stdout, []string{"HOST", "KEX", "SIGNATURES", "LIBRARIES", "PROTOCOL", "FIPS", "POLICY", "LIBS", "TRUST CAs"}, rows)
+	return 0
+}
+
+func cryptoNodeCounts(counts map[string]int) string {
+	if len(counts) == 0 {
+		return "-"
+	}
+	keys := make([]string, 0, len(counts))
+	for key := range counts {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", key, counts[key]))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (a *cliApp) cmdCryptoPlan(args []string, g globalFlags) int {
+	p := a.newParser("crypto plan", &g)
+	policyFlag := p.fs.String("policy", compliance.CryptoPolicyCNSA20, "migration policy (cnsa_2_0, nist_ir_8547, eu_dora)")
+	var tagFilters cliTagFlags
+	p.fs.Var(&tagFilters, "tag", "filter by host tag (k=v or k; repeatable)")
+	pos, code, ok := p.parse(args)
+	if !ok {
+		return code
+	}
+	if len(pos) > 0 {
+		return a.usagef("usage: vulnfrog crypto plan [--policy cnsa_2_0|nist_ir_8547|eu_dora] [--tag k=v] [--json]")
+	}
+	policyID := strings.TrimSpace(*policyFlag)
+	if !compliance.ValidCryptoPolicyID(policyID) {
+		return a.usagef("invalid policy %q (want cnsa_2_0, nist_ir_8547, or eu_dora)", policyID)
+	}
+	c, _, err := a.client(g)
+	if err != nil {
+		return a.errf("%v", err)
+	}
+	plan, err := c.CryptoPlan(context.Background(), policyID, tagFilters...)
+	if err != nil {
+		return a.errf("crypto plan: %v", err)
+	}
+	if g.JSON {
+		return a.emitJSON(plan, "encode crypto plan")
+	}
+	info := plan.Policy
+	fmt.Fprintf(a.stdout, "Policy:      %s (%s) %s\n", info.Name, info.ID, info.Version)
+	if strings.TrimSpace(info.Timeline) != "" {
+		fmt.Fprintf(a.stdout, "Timeline:    %s\n", info.Timeline)
+	}
+	if strings.TrimSpace(info.Description) != "" {
+		fmt.Fprintf(a.stdout, "Description: %s\n", info.Description)
+	}
+	fmt.Fprintln(a.stdout)
+	fmt.Fprintf(a.stdout, "Fleet: total=%d compliant=%d non_compliant=%d unknown=%d\n",
+		plan.TotalHosts, plan.CompliantHosts, plan.NonCompliant, plan.UnknownHosts)
+	fmt.Fprintf(a.stdout, "Gaps:  critical=%d high=%d medium=%d low=%d\n",
+		plan.CriticalCount, plan.HighCount, plan.MediumCount, plan.LowCount)
+	fmt.Fprintln(a.stdout)
+	rows := make([][]string, 0, len(plan.Hosts))
+	for _, item := range plan.Hosts {
+		hostname := item.Hostname
+		if hostname == "" {
+			hostname = item.HostID
+		}
+		top := "-"
+		if len(item.RemediationSteps) > 0 {
+			top = truncateText(item.RemediationSteps[0], 72)
+		}
+		rows = append(rows, []string{
+			strconv.Itoa(item.Rank),
+			hostname,
+			item.Urgency,
+			strconv.Itoa(item.UrgencyScore),
+			orDash(item.ExposureState),
+			cryptoPolicyCompliant(item.PolicyCompliant),
+			strconv.Itoa(len(item.Gaps)),
+			top,
+		})
+	}
+	writeTable(a.stdout, []string{"RANK", "HOST", "URGENCY", "SCORE", "EXPOSURE", "COMPLIANT", "GAPS", "TOP REMEDIATION"}, rows)
+	return 0
+}
+
+func cryptoPolicyCompliant(v *bool) string {
+	if v == nil {
+		return "unknown"
+	}
+	if *v {
+		return "yes"
+	}
+	return "no"
 }
 
 func formatPQCReady(v *bool) string {

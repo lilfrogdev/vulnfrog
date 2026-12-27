@@ -51,7 +51,7 @@ var (
 	analysisOutcomes  = []string{"completed", "failed", "retried", "stale", "other"}
 	deliveryKinds     = []string{"alert", "wakeup", "audit", "other"}
 	deliveryOutcomes  = []string{"delivered", "failed", "retried", "dead_letter", "suppressed", "other"}
-	collectorNames    = []string{"host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim", "compliance", "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries", "other"}
+	collectorNames    = []string{"host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim", "compliance", "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries", "crypto_assets", "other"}
 	collectorStatuses = []string{"complete", "partial", "unavailable", "unsupported", "skipped", "other"}
 	caseStates        = []string{"open", "investigating", "change_proposed", "deployed", "verification_blocked", "verified", "closed", "accepted_risk", "other"}
 	verificationOut   = []string{"passed", "failed", "unknown", "blocked", "other"}

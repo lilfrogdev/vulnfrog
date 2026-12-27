@@ -729,6 +729,9 @@ func markReportTruncated(facts *models.SnapshotFacts, name string) {
 func trimSnapshotToEnvelope(req *SnapshotRequest) bool {
 	facts := &req.Facts
 	switch {
+	case facts.CryptoAssets != nil:
+		facts.CryptoAssets = nil
+		markReportTruncated(facts, "crypto_assets")
 	case len(facts.LoadedLibraries) > 0:
 		facts.LoadedLibraries = nil
 		markReportTruncated(facts, "loaded_libraries")

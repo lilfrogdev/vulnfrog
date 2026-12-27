@@ -39,24 +39,27 @@ func collectCompliance(ctx context.Context, services []models.ServiceInfo, servi
 	}
 	var sshFiles map[string]string
 	var sshOrdered []string
-	sshdT, sshdErr := runComplianceCommand(ctx, "sshd", "-T")
+	var sshUnreadable map[string]bool
+	sshdT, sshdTruncated, sshdErr := runComplianceCommandStatus(ctx, "sshd", "-T")
 	if sshdErr == nil && strings.TrimSpace(sshdT) != "" {
 		collected = true
 	} else {
 		sshdT = ""
-		sshFiles, sshOrdered = loadSSHComplianceFiles()
+		sshFiles, sshOrdered, sshUnreadable = loadSSHComplianceFilesDetailed()
 		collected = collected || len(sshFiles) > 0
 	}
 
 	posture.WeakSSHCrypto = DetectWeakSSHCrypto(sshFiles, sshOrdered, sshdT)
 	posture.SSHKexAlgorithms, posture.SSHPQCKex = DetectSSHKexAlgorithms(sshFiles, sshOrdered, sshdT)
+	posture.SSHCryptoObserved = detectSSHCryptoObserved(sshFiles, sshOrdered, sshdT, sshdTruncated, sshUnreadable)
 
 	posture.AuditdActive = detectAuditdActive(ctx, services, servicesAuthoritative)
 	if raw, ok := readComplianceFile("/etc/audit/auditd.conf"); ok {
 		collected = true
+		posture.AuditdConfObserved = true
 		posture.AuditMaxLogAction, posture.AuditSpaceLeftAction = ParseAuditdConfig(raw)
 	}
-	posture.AuditRuleCount = collectAuditRuleCount(ctx)
+	posture.AuditRuleCount, posture.AuditRulesObserved = collectAuditRuleCountStatus(ctx)
 
 	fapConfRaw, fapConfOK := readComplianceFile("/etc/fapolicyd/fapolicyd.conf")
 	fapActive, fapUnitKnown := detectFapolicydStatus(ctx, services, fapConfOK, servicesAuthoritative)
@@ -79,14 +82,17 @@ func collectCompliance(ctx context.Context, services []models.ServiceInfo, servi
 
 	if raw, ok := readComplianceFile("/etc/passwd"); ok {
 		collected = true
+		posture.PasswdObserved = true
 		posture.ExtraUID0Accounts = ParseExtraUID0Accounts(raw)
 	}
 	if raw, ok := readComplianceFile("/etc/shadow"); ok {
 		collected = true
+		posture.ShadowObserved = true
 		posture.EmptyPasswordAccounts = CountEmptyPasswordAccounts(raw)
 	}
 	if raw, ok := readComplianceFile("/etc/login.defs"); ok {
 		collected = true
+		posture.LoginDefsObserved = true
 		posture.PassMaxDays, posture.PassMinLen = ParseLoginDefs(raw)
 	}
 
@@ -124,6 +130,11 @@ func readComplianceFile(path string) (string, bool) {
 }
 
 func runComplianceCommand(ctx context.Context, name string, args ...string) (string, error) {
+	out, _, err := runComplianceCommandStatus(ctx, name, args...)
+	return out, err
+}
+
+func runComplianceCommandStatus(ctx context.Context, name string, args ...string) (string, bool, error) {
 	cctx, cancel := context.WithTimeout(ctx, complianceCommandTimeout)
 	defer cancel()
 
@@ -132,15 +143,23 @@ func runComplianceCommand(ctx context.Context, name string, args ...string) (str
 	cmd := commandContext(cctx, name, args...)
 	cmd.Stdout = &out
 	err := cmd.Run()
-	return out.String(), err
+	return out.String(), out.truncated, err
 }
 
 func loadSSHComplianceFiles() (map[string]string, []string) {
+	files, ordered, _ := loadSSHComplianceFilesDetailed()
+	return files, ordered
+}
+
+func loadSSHComplianceFilesDetailed() (map[string]string, []string, map[string]bool) {
 	files := map[string]string{}
 	ordered := []string{}
+	unreadable := map[string]bool{}
 	if raw, ok := readComplianceFile(defaultSSHConfigPath); ok {
 		files[defaultSSHConfigPath] = raw
 		ordered = append(ordered, defaultSSHConfigPath)
+	} else if _, err := os.Stat(defaultSSHConfigPath); err == nil {
+		unreadable[defaultSSHConfigPath] = true
 	}
 	dropIns, err := filepath.Glob("/etc/ssh/sshd_config.d/*.conf")
 	if err != nil {
@@ -150,9 +169,11 @@ func loadSSHComplianceFiles() (map[string]string, []string) {
 	for _, path := range dropIns {
 		if raw, ok := readComplianceFile(path); ok {
 			files[path] = raw
+		} else {
+			unreadable[path] = true
 		}
 	}
-	return files, ordered
+	return files, ordered, unreadable
 }
 
 func ParseFIPSEnabled(raw string) bool {
@@ -301,6 +322,134 @@ func sshCryptoFromConfig(files map[string]string, orderedPaths []string) map[str
 		process(root)
 	}
 	return values
+}
+
+func detectSSHCryptoObserved(files map[string]string, orderedPaths []string, sshdTOutput string, sshdTruncated bool, unreadable map[string]bool) bool {
+	if strings.TrimSpace(sshdTOutput) != "" {
+		if sshdTruncated {
+			return false
+		}
+		values := map[string]string{}
+		for _, raw := range strings.Split(sshdTOutput, "\n") {
+			key, value := splitSSHDirective(strings.TrimSpace(raw))
+			switch key {
+			case "ciphers", "macs", "kexalgorithms":
+				if _, exists := values[key]; !exists {
+					values[key] = value
+				}
+			}
+		}
+		for _, family := range []string{"ciphers", "macs", "kexalgorithms"} {
+			trimmed := strings.Trim(strings.TrimSpace(values[family]), `"'`)
+			if trimmed == "" || strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "^") ||
+				len(splitSSHAlgorithms(trimmed)) == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return sshCryptoObservedFromConfig(files, orderedPaths, unreadable)
+}
+
+func sshCryptoObservedFromConfig(files map[string]string, orderedPaths []string, unreadable map[string]bool) bool {
+	values := map[string]string{}
+	visited := map[string]bool{}
+	unresolved := false
+
+	var process func(path string)
+	process = func(path string) {
+		if unresolved {
+			return
+		}
+		content, ok := files[path]
+		if !ok || visited[path] {
+			return
+		}
+		visited[path] = true
+		for _, raw := range strings.Split(content, "\n") {
+			line := strings.TrimSpace(raw)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if idx := strings.Index(line, " #"); idx >= 0 {
+				line = strings.TrimSpace(line[:idx])
+			}
+			key, value := splitSSHDirective(line)
+			switch key {
+			case "match":
+				unresolved = true
+				return
+			case "include":
+				for _, pattern := range strings.Fields(value) {
+					matches := expandSSHInclude(pattern, files)
+					if len(matches) == 0 {
+						unresolved = true
+						return
+					}
+					for path := range unreadable {
+						if sshIncludePatternMatches(pattern, path) {
+							unresolved = true
+							return
+						}
+					}
+					for _, include := range matches {
+						process(include)
+						if unresolved {
+							return
+						}
+					}
+				}
+			case "ciphers", "macs", "kexalgorithms":
+				if _, exists := values[key]; !exists {
+					values[key] = value
+				}
+			}
+		}
+	}
+
+	root := ""
+	if _, ok := files[defaultSSHConfigPath]; ok {
+		root = defaultSSHConfigPath
+	} else if len(orderedPaths) > 0 {
+		root = orderedPaths[0]
+	}
+	if root == "" {
+		return false
+	}
+	process(root)
+	if unresolved {
+		return false
+	}
+	for _, family := range []string{"ciphers", "macs", "kexalgorithms"} {
+		raw, ok := values[family]
+		if !ok {
+			return false
+		}
+		trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+		if trimmed == "" || strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "^") {
+			return false
+		}
+		if len(splitSSHAlgorithms(trimmed)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func sshIncludePatternMatches(pattern, path string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
+	}
+	if ok, err := filepath.Match(pattern, path); err == nil && ok {
+		return true
+	}
+	if !filepath.IsAbs(pattern) {
+		if ok, err := filepath.Match(filepath.Join("/etc/ssh", pattern), path); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }
 
 func splitSSHAlgorithms(value string) []string {
@@ -464,13 +613,20 @@ func fapolicydPidFileExists() bool {
 }
 
 func collectAuditRuleCount(ctx context.Context) int {
+	count, _ := collectAuditRuleCountStatus(ctx)
+	return count
+}
+
+var auditRulesDir = "/etc/audit/rules.d"
+
+func collectAuditRuleCountStatus(ctx context.Context) (int, bool) {
 	if out, err := runComplianceCommand(ctx, "auditctl", "-l"); err == nil {
-		return CountAuditRules(out)
+		return CountAuditRules(out), true
 	}
 	total := 0
-	matches, err := filepath.Glob("/etc/audit/rules.d/*.rules")
+	matches, err := filepath.Glob(filepath.Join(auditRulesDir, "*.rules"))
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	sort.Strings(matches)
 	for _, path := range matches {
@@ -478,7 +634,7 @@ func collectAuditRuleCount(ctx context.Context) int {
 			total += CountAuditRules(raw)
 		}
 	}
-	return total
+	return total, false
 }
 
 func ParseAuditdConfig(raw string) (string, string) {

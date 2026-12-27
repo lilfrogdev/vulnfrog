@@ -87,7 +87,7 @@ func TestCollectNodePostureReadsHostRootPackagesAndUnsupportedCollectors(t *test
 
 	for _, name := range []string{
 		"ports", "firewall", "ssh", "docker", "processes", "services", "fim",
-		"compliance", "tls", "container_packages", "stale_libraries", "loaded_libraries",
+		"compliance", "tls", "container_packages", "stale_libraries", "loaded_libraries", "crypto_assets",
 	} {
 		report, ok := facts.CollectorReports[name]
 		if !ok {
@@ -116,7 +116,7 @@ func TestCollectNodePostureReadsHostRootPackagesAndUnsupportedCollectors(t *test
 		t.Errorf("node-posture collected forbidden facts: fim=%d tls=%d procs=%d services=%d ports=%d",
 			len(facts.FIM), len(facts.TLSCerts), len(facts.Processes), len(facts.Services), len(facts.Ports))
 	}
-	if facts.Docker.Available || len(facts.ContainerPackages) != 0 || len(facts.LoadedLibraries) != 0 {
+	if facts.Docker.Available || len(facts.ContainerPackages) != 0 || len(facts.LoadedLibraries) != 0 || facts.CryptoAssets != nil {
 		t.Errorf("node-posture collected docker/container/libraries facts: %+v", facts.Docker)
 	}
 }
@@ -478,7 +478,7 @@ func TestCollectNodePostureRuntimeSensorAndUnsupportedCollectors(t *testing.T) {
 	}
 	for _, name := range []string{
 		"loaded_libraries", "stale_libraries", "ports", "ssh", "firewall", "docker",
-		"processes", "services", "tls", "fim", "compliance", "container_packages",
+		"processes", "services", "tls", "fim", "compliance", "container_packages", "crypto_assets",
 	} {
 		report := facts.CollectorReports[name]
 		if report.Status != models.CollectorStatusUnsupported || report.Authoritative {

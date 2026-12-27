@@ -2,6 +2,8 @@ package collectors
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -549,4 +551,138 @@ func TestParseAutoUpdates(t *testing.T) {
 			t.Errorf("%s: ParseAutoUpdates = (%v, %q), want (%v, %q)", tc.name, got, service, tc.want, tc.service)
 		}
 	}
+}
+
+func TestDetectSSHCryptoObservedFromSshdT(t *testing.T) {
+	complete := "ciphers aes256-ctr\nmacs hmac-sha2-256\nkexalgorithms curve25519-sha256\n"
+	if !detectSSHCryptoObserved(nil, nil, complete, false, nil) {
+		t.Fatal("complete sshd -T output must be observed")
+	}
+	if detectSSHCryptoObserved(nil, nil, complete, true, nil) {
+		t.Fatal("truncated sshd -T output must not be observed")
+	}
+	missing := "ciphers aes256-ctr\nmacs hmac-sha2-256\n"
+	if detectSSHCryptoObserved(nil, nil, missing, false, nil) {
+		t.Fatal("sshd -T output missing kex must not be observed")
+	}
+	emptyFamily := "ciphers aes256-ctr\nmacs \nkexalgorithms curve25519-sha256\n"
+	if detectSSHCryptoObserved(nil, nil, emptyFamily, false, nil) {
+		t.Fatal("sshd -T output with empty family must not be observed")
+	}
+	modifier := "ciphers +aes256-ctr\nmacs hmac-sha2-256\nkexalgorithms curve25519-sha256\n"
+	if detectSSHCryptoObserved(nil, nil, modifier, false, nil) {
+		t.Fatal("modifier sshd -T list must not be observed")
+	}
+}
+
+func TestDetectSSHCryptoObservedFromConfig(t *testing.T) {
+	root := defaultSSHConfigPath
+	complete := map[string]string{
+		root: "Ciphers aes256-ctr\nMACs hmac-sha2-256\nKexAlgorithms curve25519-sha256\n",
+	}
+	if !detectSSHCryptoObserved(complete, []string{root}, "", false, nil) {
+		t.Fatal("complete explicit replacement lists must be observed")
+	}
+	for _, family := range []string{
+		"Ciphers +aes256-ctr\nMACs hmac-sha2-256\nKexAlgorithms curve25519-sha256\n",
+		"Ciphers -aes128-cbc\nMACs hmac-sha2-256\nKexAlgorithms curve25519-sha256\n",
+		"Ciphers ^aes256-ctr\nMACs hmac-sha2-256\nKexAlgorithms curve25519-sha256\n",
+		"Ciphers aes256-ctr\nMACs hmac-sha2-256\n",
+		"Ciphers aes256-ctr\nMACs hmac-sha2-256\nKexAlgorithms \n",
+	} {
+		if detectSSHCryptoObserved(map[string]string{root: family}, []string{root}, "", false, nil) {
+			t.Fatalf("partial or modifier config marked observed: %q", family)
+		}
+	}
+
+	matchConfig := map[string]string{
+		root: "Ciphers aes256-ctr\nMACs hmac-sha2-256\nKexAlgorithms curve25519-sha256\nMatch User foo\n",
+	}
+	if detectSSHCryptoObserved(matchConfig, []string{root}, "", false, nil) {
+		t.Fatal("config with Match block must not be observed")
+	}
+
+	includeConfig := map[string]string{
+		root:                                    "Ciphers aes256-ctr\nInclude /etc/ssh/sshd_config.d/*.conf\n",
+		"/etc/ssh/sshd_config.d/10-crypto.conf": "MACs hmac-sha2-256\nKexAlgorithms curve25519-sha256\n",
+	}
+	if !detectSSHCryptoObserved(includeConfig, []string{root}, "", false, nil) {
+		t.Fatal("config with readable include must be observed")
+	}
+	if detectSSHCryptoObserved(includeConfig, []string{root}, "", false, map[string]bool{
+		"/etc/ssh/sshd_config.d/10-crypto.conf": true,
+	}) {
+		t.Fatal("config with unreadable include must not be observed")
+	}
+	unresolvedInclude := map[string]string{
+		root: "Ciphers aes256-ctr\nMACs hmac-sha2-256\nKexAlgorithms curve25519-sha256\nInclude /etc/ssh/missing.conf\n",
+	}
+	if detectSSHCryptoObserved(unresolvedInclude, []string{root}, "", false, nil) {
+		t.Fatal("config with unresolved include must not be observed")
+	}
+
+	modifierWeak := map[string]string{
+		root: "Ciphers +3des-cbc\nMACs hmac-sha2-256\nKexAlgorithms curve25519-sha256\n",
+	}
+	if got := DetectWeakSSHCrypto(modifierWeak, []string{root}, ""); !reflect.DeepEqual(got, []string{"cipher:3des-cbc"}) {
+		t.Fatalf("modifier weak detection = %v, want [cipher:3des-cbc]", got)
+	}
+	if detectSSHCryptoObserved(modifierWeak, []string{root}, "", false, nil) {
+		t.Fatal("modifier weak config must still report observed=false")
+	}
+}
+
+func TestCollectAuditRuleCountStatusObservedOnlyFromLiveAuditctl(t *testing.T) {
+	dir := t.TempDir()
+	rulesDir := filepath.Join(dir, "rules.d")
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatalf("mkdir rules dir: %v", err)
+	}
+	rule := "-a always,exit -F arch=b64 -S execve -k exec\n-D\n"
+	if err := os.WriteFile(filepath.Join(rulesDir, "10-base.rules"), []byte(rule), 0o644); err != nil {
+		t.Fatalf("write rules file: %v", err)
+	}
+	originalDir := auditRulesDir
+	auditRulesDir = rulesDir
+	defer func() { auditRulesDir = originalDir }()
+
+	t.Run("on-disk rules fallback is not observed", func(t *testing.T) {
+		emptyBin := filepath.Join(dir, "empty-bin")
+		if err := os.MkdirAll(emptyBin, 0o755); err != nil {
+			t.Fatalf("mkdir empty bin: %v", err)
+		}
+		originalBins := safeBinDirs
+		safeBinDirs = []string{emptyBin}
+		defer func() { safeBinDirs = originalBins }()
+
+		count, auditRulesObserved := collectAuditRuleCountStatus(context.Background())
+		if count != 1 {
+			t.Fatalf("fallback rule count = %d, want 1", count)
+		}
+		if auditRulesObserved {
+			t.Fatal("on-disk fallback must leave AuditRulesObserved false")
+		}
+	})
+
+	t.Run("live auditctl output is observed", func(t *testing.T) {
+		binDir := filepath.Join(dir, "live-bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatalf("mkdir live bin: %v", err)
+		}
+		script := "#!/bin/sh\necho '-a always,exit -F arch=b64 -S execve -k exec'\necho '-w /etc/shadow -p wa -k shadow'\n"
+		if err := os.WriteFile(filepath.Join(binDir, "auditctl"), []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake auditctl: %v", err)
+		}
+		originalBins := safeBinDirs
+		safeBinDirs = []string{binDir}
+		defer func() { safeBinDirs = originalBins }()
+
+		count, auditRulesObserved := collectAuditRuleCountStatus(context.Background())
+		if count != 2 {
+			t.Fatalf("live rule count = %d, want 2", count)
+		}
+		if !auditRulesObserved {
+			t.Fatal("live auditctl -l must set AuditRulesObserved true")
+		}
+	})
 }

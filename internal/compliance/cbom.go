@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -945,6 +946,32 @@ func formatCBOMMetric(m models.PQCMetric) string {
 	return fmt.Sprintf("ready=%d,assessed=%d,unknown=%d,pct=%s", m.Ready, m.Assessed, m.Unknown, pct)
 }
 
+func hashCBOMJSONSlice[T any](w io.Writer, items []T) error {
+	if items == nil {
+		_, err := w.Write([]byte("null"))
+		return err
+	}
+	if _, err := w.Write([]byte{'['}); err != nil {
+		return err
+	}
+	for i := range items {
+		if i > 0 {
+			if _, err := w.Write([]byte{','}); err != nil {
+				return err
+			}
+		}
+		raw, err := json.Marshal(items[i])
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(raw); err != nil {
+			return err
+		}
+	}
+	_, err := w.Write([]byte{']'})
+	return err
+}
+
 func BuildCBOM(hosts []models.Host, snapshots map[string]*models.Snapshot, opts CBOMOptions) (*CBOMDocument, error) {
 	timestamp := opts.Timestamp
 	if timestamp.IsZero() {
@@ -1061,17 +1088,13 @@ func BuildCBOM(hosts []models.Host, snapshots map[string]*models.Snapshot, opts 
 			_, _ = h.Write([]byte(part))
 			_, _ = h.Write([]byte{0})
 		}
-		compJSON, err := json.Marshal(components)
-		if err != nil {
+		if err := hashCBOMJSONSlice(h, components); err != nil {
 			return nil, err
 		}
-		_, _ = h.Write(compJSON)
 		_, _ = h.Write([]byte{0})
-		depJSON, err := json.Marshal(dependencies)
-		if err != nil {
+		if err := hashCBOMJSONSlice(h, dependencies); err != nil {
 			return nil, err
 		}
-		_, _ = h.Write(depJSON)
 		var digest [sha256.Size]byte
 		serial = "urn:uuid:" + deterministicUUIDFromDigest(h.Sum(digest[:0]))
 	}

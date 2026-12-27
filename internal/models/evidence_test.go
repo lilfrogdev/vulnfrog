@@ -68,6 +68,169 @@ func hasEvidenceIssue(result EvidenceValidationResult, code string) bool {
 	return false
 }
 
+func validCryptoEvidenceFixture() *CryptoAssetEvidence {
+	return &CryptoAssetEvidence{
+		LoadedLibs: []LoadedCryptoLibrary{{
+			Library:      "libcrypto",
+			Path:         "/usr/lib/x86_64-linux-gnu/libcrypto.so.3.0.13",
+			Device:       "08:01",
+			Inode:        12345,
+			NamespaceID:  "mnt:[4026531840]",
+			Version:      "3.0.13",
+			Provenance:   "dpkg_owner",
+			ProcessCount: 2,
+			SamplePIDs:   []int{10, 20},
+			SampleComms:  []string{"nginx", "ssh"},
+		}},
+		TrustAnchors: []CATrustAnchor{{
+			SourcePath:    "/etc/ssl/certs/ca-certificates.crt",
+			Subject:       "CN=Test CA",
+			Issuer:        "CN=Test CA",
+			SHA256:        strings.Repeat("a", 64),
+			DaysRemaining: 30,
+			PublicKeyBits: 256,
+			IsCA:          true,
+		}},
+		TrustAnchorTotal: 1,
+	}
+}
+
+func TestValidateSnapshotEvidenceCryptoAssetsValid(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	snap := validEvidenceSnapshot(now)
+	snap.Facts.CryptoAssets = validCryptoEvidenceFixture()
+	result := ValidateSnapshotEvidence(snap, validEvidenceOptions(now, now.Add(-5*time.Minute)))
+	if !result.Valid || len(result.Issues) != 0 {
+		t.Fatalf("valid crypto assets rejected: %+v", result)
+	}
+
+	deleted := validCryptoEvidenceFixture()
+	deleted.LoadedLibs[0] = LoadedCryptoLibrary{
+		Library:      "libssl",
+		Path:         "/usr/lib/libssl.so.3",
+		ProcessCount: 1,
+		SamplePIDs:   []int{99},
+		Deleted:      true,
+		Provenance:   "unknown",
+	}
+	deleted.TrustAnchors = nil
+	deleted.TrustAnchorTotal = 0
+	deleted.TrustAnchorsTruncated = true
+	snap.Facts.CryptoAssets = deleted
+	result = ValidateSnapshotEvidence(snap, validEvidenceOptions(now, now.Add(-5*time.Minute)))
+	if !result.Valid || len(result.Issues) != 0 {
+		t.Fatalf("deleted library and truncated anchors rejected: %+v", result)
+	}
+}
+
+func TestValidateSnapshotEvidenceCryptoAssetsLimitsAndBytes(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	base := validCryptoEvidenceFixture()
+
+	tooManyLibs := validCryptoEvidenceFixture()
+	for i := 0; i < MaxCryptoLoadedLibs+1; i++ {
+		tooManyLibs.LoadedLibs = append(tooManyLibs.LoadedLibs, base.LoadedLibs[0])
+	}
+	tooManyLibs.LoadedLibs = tooManyLibs.LoadedLibs[1:]
+	snap := validEvidenceSnapshot(now)
+	snap.Facts.CryptoAssets = tooManyLibs
+	result := ValidateSnapshotEvidence(snap, validEvidenceOptions(now, now.Add(-5*time.Minute)))
+	if result.Valid || !hasEvidenceIssue(result, "crypto_assets_loaded_libs_limit_exceeded") {
+		t.Fatalf("loaded libs limit result = %+v", result)
+	}
+
+	tooManyAnchors := validCryptoEvidenceFixture()
+	for i := 0; i < MaxCryptoTrustAnchors+1; i++ {
+		tooManyAnchors.TrustAnchors = append(tooManyAnchors.TrustAnchors, base.TrustAnchors[0])
+	}
+	tooManyAnchors.TrustAnchors = tooManyAnchors.TrustAnchors[1:]
+	tooManyAnchors.TrustAnchorTotal = len(tooManyAnchors.TrustAnchors)
+	snap.Facts.CryptoAssets = tooManyAnchors
+	result = ValidateSnapshotEvidence(snap, validEvidenceOptions(now, now.Add(-5*time.Minute)))
+	if result.Valid || !hasEvidenceIssue(result, "crypto_assets_trust_anchors_limit_exceeded") {
+		t.Fatalf("trust anchors limit result = %+v", result)
+	}
+
+	oversized := validCryptoEvidenceFixture()
+	oversized.LoadedLibs[0].Path = "/" + strings.Repeat("a", MaxCryptoAssetsJSONBytes)
+	snap.Facts.CryptoAssets = oversized
+	result = ValidateSnapshotEvidence(snap, validEvidenceOptions(now, now.Add(-5*time.Minute)))
+	if result.Valid || !hasEvidenceIssue(result, "crypto_assets_bytes_exceeded") {
+		t.Fatalf("oversized result = %+v", result)
+	}
+}
+
+func TestValidateSnapshotEvidenceInvalidCryptoAssets(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	mutate := map[string]func(*CryptoAssetEvidence){
+		"invalid library":    func(c *CryptoAssetEvidence) { c.LoadedLibs[0].Library = "libfoo" },
+		"empty path":         func(c *CryptoAssetEvidence) { c.LoadedLibs[0].Path = "" },
+		"control path":       func(c *CryptoAssetEvidence) { c.LoadedLibs[0].Path = "/usr/lib/\nlibssl.so.3" },
+		"overlong path":      func(c *CryptoAssetEvidence) { c.LoadedLibs[0].Path = "/" + strings.Repeat("a", 5000) },
+		"control device":     func(c *CryptoAssetEvidence) { c.LoadedLibs[0].Device = "08:\x0101" },
+		"control namespace":  func(c *CryptoAssetEvidence) { c.LoadedLibs[0].NamespaceID = "mnt:\x01" },
+		"overlong version":   func(c *CryptoAssetEvidence) { c.LoadedLibs[0].Version = strings.Repeat("v", 300) },
+		"zero process count": func(c *CryptoAssetEvidence) { c.LoadedLibs[0].ProcessCount = 0; c.LoadedLibs[0].SamplePIDs = nil },
+		"too many sample pids": func(c *CryptoAssetEvidence) {
+			c.LoadedLibs[0].ProcessCount = 10
+			c.LoadedLibs[0].SamplePIDs = []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
+		},
+		"too many sample comms": func(c *CryptoAssetEvidence) {
+			c.LoadedLibs[0].SampleComms = []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}
+		},
+		"sample pids exceed proc": func(c *CryptoAssetEvidence) {
+			c.LoadedLibs[0].ProcessCount = 1
+			c.LoadedLibs[0].SamplePIDs = []int{1, 2}
+		},
+		"non positive pid":   func(c *CryptoAssetEvidence) { c.LoadedLibs[0].SamplePIDs = []int{0} },
+		"invalid provenance": func(c *CryptoAssetEvidence) { c.LoadedLibs[0].Provenance = "guessed" },
+		"deleted with version": func(c *CryptoAssetEvidence) {
+			c.LoadedLibs[0].Deleted = true
+			c.LoadedLibs[0].Provenance = "unknown"
+			c.LoadedLibs[0].Version = "3.0"
+		},
+		"deleted with dpkg provenance": func(c *CryptoAssetEvidence) {
+			c.LoadedLibs[0].Deleted = true
+			c.LoadedLibs[0].Version = ""
+		},
+		"total below anchors":      func(c *CryptoAssetEvidence) { c.TrustAnchorTotal = 0 },
+		"total above without flag": func(c *CryptoAssetEvidence) { c.TrustAnchorTotal = 2 },
+		"invalid sha length":       func(c *CryptoAssetEvidence) { c.TrustAnchors[0].SHA256 = strings.Repeat("a", 63) },
+		"invalid sha uppercase":    func(c *CryptoAssetEvidence) { c.TrustAnchors[0].SHA256 = strings.Repeat("A", 64) },
+		"invalid sha hex":          func(c *CryptoAssetEvidence) { c.TrustAnchors[0].SHA256 = strings.Repeat("g", 64) },
+		"negative key bits":        func(c *CryptoAssetEvidence) { c.TrustAnchors[0].PublicKeyBits = -1 },
+		"empty source path":        func(c *CryptoAssetEvidence) { c.TrustAnchors[0].SourcePath = "" },
+		"empty subject":            func(c *CryptoAssetEvidence) { c.TrustAnchors[0].Subject = "   " },
+		"control issuer":           func(c *CryptoAssetEvidence) { c.TrustAnchors[0].Issuer = "CN=\x01" },
+		"overlong subject":         func(c *CryptoAssetEvidence) { c.TrustAnchors[0].Subject = strings.Repeat("s", 2000) },
+		"control public key algo":  func(c *CryptoAssetEvidence) { c.TrustAnchors[0].PublicKeyAlgo = "ECDSA\x01" },
+		"overlong public key algo": func(c *CryptoAssetEvidence) { c.TrustAnchors[0].PublicKeyAlgo = strings.Repeat("a", 129) },
+		"control signature algo":   func(c *CryptoAssetEvidence) { c.TrustAnchors[0].SignatureAlgo = "SHA256-RSA\x00" },
+		"overlong signature algo":  func(c *CryptoAssetEvidence) { c.TrustAnchors[0].SignatureAlgo = strings.Repeat("s", 129) },
+	}
+	for name, fn := range mutate {
+		t.Run(name, func(t *testing.T) {
+			snap := validEvidenceSnapshot(now)
+			crypto := validCryptoEvidenceFixture()
+			fn(crypto)
+			snap.Facts.CryptoAssets = crypto
+			result := ValidateSnapshotEvidence(snap, validEvidenceOptions(now, now.Add(-5*time.Minute)))
+			if result.Valid || !hasEvidenceIssue(result, "invalid_crypto_asset") {
+				t.Fatalf("result = %+v, want invalid_crypto_asset", result)
+			}
+		})
+	}
+
+	snap := validEvidenceSnapshot(now)
+	truncated := validCryptoEvidenceFixture()
+	truncated.TrustAnchorTotal = 5
+	truncated.TrustAnchorsTruncated = true
+	snap.Facts.CryptoAssets = truncated
+	if result := ValidateSnapshotEvidence(snap, validEvidenceOptions(now, now.Add(-5*time.Minute))); !result.Valid {
+		t.Fatalf("truncated total rejected: %+v", result)
+	}
+}
+
 func TestValidateSnapshotEvidenceValidPostDeployment(t *testing.T) {
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	snap := validEvidenceSnapshot(now)

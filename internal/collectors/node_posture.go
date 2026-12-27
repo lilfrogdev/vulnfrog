@@ -26,6 +26,7 @@ const (
 var nodePostureCollectorNames = []string{
 	"host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim",
 	"compliance", "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries",
+	"crypto_assets",
 }
 
 // CollectNodePosture collects only narrowly scoped read-only host-root metadata for Kubernetes node agents.

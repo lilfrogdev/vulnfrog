@@ -213,7 +213,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		SnapshotMode:      mode,
 		CollectionMode:    models.CollectionModeStandard,
 		EvidenceEpoch:     opts.EvidenceEpoch,
-		CollectorReports:  make(map[string]models.CollectorReport, 14),
+		CollectorReports:  make(map[string]models.CollectorReport, 15),
 	}
 
 	type task struct {
@@ -221,7 +221,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		report models.CollectorReport
 		run    func()
 	}
-	tasks := make([]*task, 0, 14)
+	tasks := make([]*task, 0, 15)
 	var independent, dependent []*task
 	resolveTask := func(name string, startedAt, start time.Time, err error) (models.CollectorStatus, models.CollectorReport) {
 		st := models.CollectorStatus{Name: name}
@@ -425,9 +425,20 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 			tStale.status, tStale.report = resolveTask("stale_libraries", startedAt, start, res.StaleErr)
 			tLoaded.status, tLoaded.report = resolveTask("loaded_libraries", startedAt, start, res.LoadedErr)
 		}})
+
+		record("crypto_assets", 2, func(ctx context.Context) error {
+			evidence, err := CollectCryptoAssets(ctx, facts.Processes, facts.Packages, facts.Host.Arch)
+			var statusErr collectorStatusError
+			unsupported := errors.As(err, &statusErr) && statusErr.status == models.CollectorStatusUnsupported
+			if !unsupported && (err == nil || len(evidence.LoadedLibs) > 0 || len(evidence.TrustAnchors) > 0 ||
+				evidence.TrustAnchorTotal > 0 || evidence.LoadedLibsTruncated || evidence.TrustAnchorsTruncated) {
+				facts.CryptoAssets = &evidence
+			}
+			return err
+		})
 	} else {
 		recordedAt := time.Now().UTC()
-		for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries", "loaded_libraries"} {
+		for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries", "loaded_libraries", "crypto_assets"} {
 			facts.CollectorReports[name] = models.CollectorReport{
 				Status:          models.CollectorStatusSkipped,
 				StartedAt:       recordedAt,

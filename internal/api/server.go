@@ -204,8 +204,9 @@ type Server struct {
 	outboxMetricsMinInterval time.Duration
 	outboxMetricsDraining    bool
 
-	cases   *cases.Reconciler
-	metrics *metrics.Registry
+	cases           *cases.Reconciler
+	metrics         *metrics.Registry
+	proofSigningKey *ecdsa.PrivateKey
 }
 
 func NewServer(opts Options) *Server {
@@ -328,6 +329,7 @@ func NewServer(opts Options) *Server {
 		postureLastAt:            make(map[string]time.Time),
 		outboxMetricsMinInterval: 5 * time.Second,
 		metrics:                  opts.Metrics,
+		proofSigningKey:          opts.ProofSigningKey,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -1302,6 +1304,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/audit/verify", s.withPerm(models.PermLogsRead, s.handleVerifyAudit))
 	mux.HandleFunc("GET /api/v1/crypto", s.withAnyPerm([]string{models.PermComplianceRead, models.PermHostsRead}, s.handleCryptoPosture))
 	mux.HandleFunc("GET /api/v1/crypto/cbom", s.withPerm(models.PermComplianceExport, s.handleCryptoCBOM))
+	mux.HandleFunc("GET /api/v1/crypto/graph", s.withPerm(models.PermComplianceRead, s.handleCryptoGraph))
+	mux.HandleFunc("GET /api/v1/crypto/plan", s.withPerm(models.PermComplianceRead, s.handleCryptoPlan))
 	mux.HandleFunc("POST /api/v1/scans/evaluate", s.withPerm(models.PermScansEvaluate, s.handleEvaluateScan))
 	mux.HandleFunc("GET /api/v1/fim", s.withPerm(models.PermFIMRead, s.handleFIMStatus))
 	mux.HandleFunc("GET /api/v1/runtime/summary", s.withPerm(models.PermRuntimeRead, s.handleRuntimeSummary))
@@ -1338,6 +1342,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/compliance/summary", s.withPerm(models.PermComplianceRead, s.handleComplianceSummary))
 	mux.HandleFunc("GET /api/v1/compliance/poam.csv", s.withPerm(models.PermComplianceExport, s.handleCompliancePOAMCSV))
 	mux.HandleFunc("GET /api/v1/compliance/oscal.json", s.withPerm(models.PermComplianceExport, s.handleComplianceOSCAL))
+	mux.HandleFunc("GET /api/v1/compliance/frameworks", s.withPerm(models.PermComplianceRead, s.handleComplianceFrameworks))
+	mux.HandleFunc("GET /api/v1/compliance/frameworks/{id}", s.withPerm(models.PermComplianceRead, s.handleComplianceFrameworkEvaluate))
+	mux.HandleFunc("POST /api/v1/compliance/evidence-pack", s.withPerm(models.PermComplianceExport, s.handleComplianceEvidencePack))
 	mux.HandleFunc("GET /api/v1/api-keys", s.withPerm(models.PermKeysManage, s.handleListAPIKeys))
 	mux.HandleFunc("POST /api/v1/api-keys", s.withPerm(models.PermKeysManage, s.handleCreateAPIKey))
 	mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.withPerm(models.PermKeysManage, s.handleDeleteAPIKey))
