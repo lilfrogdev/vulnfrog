@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"gopkg.in/yaml.v3"
 )
@@ -1034,5 +1035,100 @@ func TestParseAndMergePropagateDeepMergeErrors(t *testing.T) {
 	mb.WriteString("logs:\n  <<: *l66\n")
 	if _, _, err := MergeAgentYAML([]byte(mb.String()), AgentProvisionSpec{EnableLogs: agentTestPtr(true)}, AgentMergeOptions{}); err == nil {
 		t.Fatal("MergeAgentYAML suppressed depth error on nested merge chain")
+	}
+}
+
+func TestAgentProvisionSpecAutoUpgradeValidation(t *testing.T) {
+	spec := AgentProvisionSpec{
+		AutoUpgrade:     agentTestPtr(true),
+		AutoUpgradeWave: agentTestPtr(" Canary "),
+		UpgradePubKey:   agentTestPtr("/etc/vulnfrog//release.pub"),
+	}
+	out, err := spec.Validate(AgentProvisionValidationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !*out.AutoUpgrade || *out.AutoUpgradeWave != "canary" || *out.UpgradePubKey != "/etc/vulnfrog/release.pub" {
+		t.Errorf("validated = auto:%v wave:%q pubkey:%q", *out.AutoUpgrade, *out.AutoUpgradeWave, *out.UpgradePubKey)
+	}
+
+	badWaves := []string{"", "  ", "nightly"}
+	for _, wave := range badWaves {
+		if _, err := (AgentProvisionSpec{AutoUpgradeWave: agentTestPtr(wave)}).Validate(AgentProvisionValidationOptions{}); err == nil {
+			t.Errorf("wave %q unexpectedly accepted", wave)
+		}
+	}
+	badKeys := []string{"", "  ", "relative.pub", "/tmp/release.pub", "/home/u/release.pub", "/root/release.pub", "-----BEGIN PUBLIC KEY-----\nbad\n-----END PUBLIC KEY-----"}
+	for _, key := range badKeys {
+		if _, err := (AgentProvisionSpec{UpgradePubKey: agentTestPtr(key)}).Validate(AgentProvisionValidationOptions{}); err == nil {
+			t.Errorf("pubkey %q unexpectedly accepted", key)
+		}
+	}
+	_, pubPEM, _, err := keymaterial.GenerateP256KeyPair("provision")
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmedPEM := strings.TrimSpace(string(pubPEM))
+	out, err = (AgentProvisionSpec{UpgradePubKey: agentTestPtr(" \n" + string(pubPEM) + " ")}).Validate(AgentProvisionValidationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *out.UpgradePubKey != trimmedPEM {
+		t.Errorf("validated inline PEM = %q", *out.UpgradePubKey)
+	}
+}
+
+func TestMergeAndRenderAgentYAMLUpgradePolicy(t *testing.T) {
+	_, pubPEM, _, err := keymaterial.GenerateP256KeyPair("provision-merge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmedPEM := strings.TrimSpace(string(pubPEM))
+	spec := AgentProvisionSpec{
+		AutoUpgrade:     agentTestPtr(true),
+		AutoUpgradeWave: agentTestPtr("late"),
+		UpgradePubKey:   agentTestPtr(trimmedPEM),
+	}
+
+	out, cfg, err := MergeAgentYAML([]byte("server_url: https://hub.example\n"), spec, AgentMergeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	for _, want := range []string{"auto_upgrade: true", "auto_upgrade_wave: late", "upgrade_pubkey: |-"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("merged YAML missing %q:\n%s", want, text)
+		}
+	}
+	if !cfg.AutoUpgrade || cfg.AutoUpgradeWave != "late" || cfg.UpgradePubKey != trimmedPEM || !cfg.UpgradePubKeyConfigured {
+		t.Errorf("merged cfg = auto:%v wave:%q pubkeyConfigured:%v", cfg.AutoUpgrade, cfg.AutoUpgradeWave, cfg.UpgradePubKeyConfigured)
+	}
+
+	rendered, err := RenderAgentYAMLFromSpec(AgentProvisionSpec{
+		AutoUpgrade:     agentTestPtr(true),
+		AutoUpgradeWave: agentTestPtr("canary"),
+		UpgradePubKey:   agentTestPtr("/etc/vulnfrog/release.pub"),
+	}, AgentProvisionValidationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderedCfg, err := ParseAgentConfigBytes(rendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !renderedCfg.AutoUpgrade || renderedCfg.AutoUpgradeWave != "canary" || renderedCfg.UpgradePubKey != "/etc/vulnfrog/release.pub" || !renderedCfg.UpgradePubKeyConfigured {
+		t.Errorf("rendered cfg = auto:%v wave:%q pubkey:%q configured:%v", renderedCfg.AutoUpgrade, renderedCfg.AutoUpgradeWave, renderedCfg.UpgradePubKey, renderedCfg.UpgradePubKeyConfigured)
+	}
+
+	existing := "auto_upgrade: true\nauto_upgrade_wave: canary\nupgrade_pubkey: /etc/vulnfrog/existing.pub\n"
+	mergedOut, mergedCfg, err := MergeAgentYAML([]byte(existing), AgentProvisionSpec{EnableLogs: agentTestPtr(true)}, AgentMergeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mergedOut), "upgrade_pubkey: /etc/vulnfrog/existing.pub") {
+		t.Errorf("existing pubkey not preserved:\n%s", mergedOut)
+	}
+	if !mergedCfg.AutoUpgrade || mergedCfg.AutoUpgradeWave != "canary" || mergedCfg.UpgradePubKey != "/etc/vulnfrog/existing.pub" || !mergedCfg.UpgradePubKeyConfigured {
+		t.Errorf("preserved cfg = %+v", mergedCfg)
 	}
 }

@@ -51,22 +51,25 @@ var (
 )
 
 const (
-	deployRemoteAgentBinDir   = "/var/lib/vulnfrog/agent-bin"
-	deployReleaseDownloadBase = "https://github.com/lilfrogdev/vulnfrog/releases/latest/download"
-	deployRemoteBinary        = "/usr/local/bin/vulnfrog"
-	deployRemoteConfig        = "/etc/vulnfrog/server.yaml"
-	deployRemoteDataDir       = "/var/lib/vulnfrog"
-	deployRemoteDB            = "/var/lib/vulnfrog/vulnfrog.db"
-	deployRemoteUnit          = "/etc/systemd/system/vulnfrog-server.service"
-	deployRemoteCaddy         = "/etc/vulnfrog/Caddyfile"
-	deployRemoteACMEDir       = "/var/lib/vulnfrog/acme-certs"
-	deployRemoteAgentBinary   = "/usr/local/bin/vulnfrog-agent"
-	deployRemoteAgentConfig   = "/etc/vulnfrog/agent.yaml"
-	deployRemoteAgentStateDir = "/var/lib/vulnfrog-agent"
-	deployRemoteAgentToken    = "/var/lib/vulnfrog-agent/agent.token"
-	deployRemoteAgentUnit     = "/etc/systemd/system/vulnfrog-agent.service"
-	deployInstallURL          = "https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh"
-	deployHealthTries         = 20
+	deployRemoteAgentBinDir          = "/var/lib/vulnfrog/agent-bin"
+	deployReleaseDownloadBase        = "https://github.com/lilfrogdev/vulnfrog/releases/latest/download"
+	deployRemoteBinary               = "/usr/local/bin/vulnfrog"
+	deployRemoteConfig               = "/etc/vulnfrog/server.yaml"
+	deployRemoteDataDir              = "/var/lib/vulnfrog"
+	deployRemoteDB                   = "/var/lib/vulnfrog/vulnfrog.db"
+	deployRemoteUnit                 = "/etc/systemd/system/vulnfrog-server.service"
+	deployRemoteCaddy                = "/etc/vulnfrog/Caddyfile"
+	deployRemoteACMEDir              = "/var/lib/vulnfrog/acme-certs"
+	deployRemoteAgentBinary          = "/usr/local/bin/vulnfrog-agent"
+	deployRemoteAgentConfig          = "/etc/vulnfrog/agent.yaml"
+	deployRemoteAgentStateDir        = "/var/lib/vulnfrog-agent"
+	deployRemoteAgentToken           = "/var/lib/vulnfrog-agent/agent.token"
+	deployRemoteAgentUnit            = "/etc/systemd/system/vulnfrog-agent.service"
+	deployRemoteAgentUpgradeUnit     = "/etc/systemd/system/vulnfrog-agent-upgrade.service"
+	deployRemoteAgentUpgradeTimer    = "/etc/systemd/system/vulnfrog-agent-upgrade.timer"
+	deployRemoteAgentUpgradeStateDir = "/var/lib/vulnfrog-agent-upgrade"
+	deployInstallURL                 = "https://raw.githubusercontent.com/lilfrogdev/vulnfrog/main/scripts/install.sh"
+	deployHealthTries                = 20
 )
 
 var (
@@ -254,22 +257,73 @@ func mirrorDeployAgentBinaries(remote *deployExec, deps deployDeps, localDir str
 			return
 		}
 	}
-	const script = `set -eu
+	sudoScript := `set -eu
+mirror_dir=` + posixQuote(deployRemoteAgentBinDir) + `
+lock_file=` + deployRemoteAgentBinDir + `/mirror.lock
+src_dir=$1
+if ! command -v flock >/dev/null 2>&1; then echo "agent mirror: flock is required to serialize publication" >&2; exit 1; fi
+parent_dir=${mirror_dir%/*}
+test ! -L "$parent_dir" || { echo "agent mirror: $parent_dir must not be a symlink" >&2; exit 1; }
+test ! -L "$mirror_dir" || { echo "agent mirror: $mirror_dir must not be a symlink" >&2; exit 1; }
+install -d -o root -g vulnfrog -m 0750 "$mirror_dir"
+if [ ! -d "$mirror_dir" ]; then echo "agent mirror: $mirror_dir is not a real directory" >&2; exit 1; fi
+if [ -L "$lock_file" ] || [ -e "$lock_file" ]; then
+  test ! -L "$lock_file" || { echo "agent mirror: $lock_file must not be a symlink" >&2; exit 1; }
+  test -f "$lock_file" || { echo "agent mirror: $lock_file must be a regular file" >&2; exit 1; }
+  lock_links=$(stat -c %h "$lock_file" 2>/dev/null || true)
+  if [ "$lock_links" != "1" ]; then echo "agent mirror: $lock_file must have link count 1" >&2; exit 1; fi
+fi
+exec 9>>"$lock_file"
+flock -x 9
+test ! -L "$mirror_dir" || { echo "agent mirror: $mirror_dir must not be a symlink" >&2; exit 1; }
+test ! -L "$lock_file" || { echo "agent mirror: $lock_file must not be a symlink" >&2; exit 1; }
+install -o root -g vulnfrog -m 0644 "$src_dir/SHA256SUMS" "$mirror_dir/SHA256SUMS"
+install -o root -g vulnfrog -m 0644 "$src_dir/vulnfrog-agent-linux-amd64" "$mirror_dir/vulnfrog-agent-linux-amd64"
+install -o root -g vulnfrog -m 0644 "$src_dir/vulnfrog-agent-linux-arm64" "$mirror_dir/vulnfrog-agent-linux-arm64"
+if [ "$2" = "1" ]; then install -o root -g vulnfrog -m 0644 "$src_dir/SHA256SUMS.sigstore.json" "$mirror_dir/SHA256SUMS.sigstore.json"; fi
+if [ "$3" = "1" ]; then install -o root -g vulnfrog -m 0644 "$src_dir/SHA256SUMS.sig" "$mirror_dir/SHA256SUMS.sig"; fi
+rm -f "$mirror_dir/current.json"
+if [ "$3" != "1" ]; then rm -f "$mirror_dir/SHA256SUMS.sig"; fi
+if [ "$2" != "1" ]; then rm -f "$mirror_dir/SHA256SUMS.sigstore.json"; fi
+`
+	script := `set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cd "$dir"
+check_size() { size=$(wc -c < "$1" 2>/dev/null | tr -d ' '); if [ -z "$size" ] || [ "$size" -lt 1 ] || [ "$size" -gt "$2" ]; then echo "agent mirror: $1 has invalid size" >&2; return 1; fi; }
 base=` + deployReleaseDownloadBase + `
-curl -fsSL --max-time 60 "$base/SHA256SUMS" -o release.sums
+curl -fsSL --connect-timeout 15 --max-time 60 --max-filesize 262144 "$base/SHA256SUMS" -o SHA256SUMS
+check_size SHA256SUMS 262144
+: > verify.sums
 for asset in ` + deployAgentAssets + `; do
-  curl -fsSL --max-time 120 "$base/$asset" -o "$asset"
-  awk -v name="$asset" '($2 == name || $2 == "*" name) && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {print $1 "  " name; n++} END {exit (n != 1)}' release.sums >> SHA256SUMS
+  curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 134217728 "$base/$asset" -o "$asset"
+  check_size "$asset" 134217728
+  awk -v name="$asset" '
+    {
+      f = $2
+      base = f
+      sub(/^\*+/, "", base)
+      if (base == name) {
+        n++
+        if (NF != 2 || !(f == name || f == "*" name) || length($1) != 64 || $1 !~ /^[0-9a-fA-F]+$/) bad = 1
+        d = $1
+      }
+    }
+    END { if (bad || n != 1) exit 1; print d "  " name }
+  ' SHA256SUMS >> verify.sums
 done
 if command -v sha256sum >/dev/null; then
-  sha256sum -c SHA256SUMS
+  sha256sum -c verify.sums
 else
-  shasum -a 256 -c SHA256SUMS
+  shasum -a 256 -c verify.sums
 fi
-sudo install -o vulnfrog -g vulnfrog -m 0644 ` + deployAgentAssets + " SHA256SUMS " + deployRemoteAgentBinDir + "/"
+have_sigstore=0
+if curl -fsSL --connect-timeout 15 --max-time 60 --max-filesize 262144 "$base/SHA256SUMS.sigstore.json" -o SHA256SUMS.sigstore.json 2>/dev/null && check_size SHA256SUMS.sigstore.json 262144; then have_sigstore=1; else rm -f SHA256SUMS.sigstore.json; fi
+have_sig=0
+if curl -fsSL --connect-timeout 15 --max-time 60 --max-filesize 4096 "$base/SHA256SUMS.sig" -o SHA256SUMS.sig 2>/dev/null && check_size SHA256SUMS.sig 4096; then have_sig=1; else rm -f SHA256SUMS.sig; fi
+if ! command -v flock >/dev/null 2>&1; then echo "agent mirror: flock is required to serialize publication" >&2; exit 1; fi
+sudo sh -c ` + posixQuote(sudoScript) + ` sh "$dir" "$have_sigstore" "$have_sig"
+`
 	if _, err := remote.mustSSH("mirror agent binaries from GitHub Releases", script); err != nil {
 		fmt.Fprintf(stderr, "warning: could not mirror agent binaries from GitHub Releases (offline/airgapped?): %v\n", err)
 	}
@@ -316,7 +370,7 @@ func uploadDeployAgents(remote *deployExec, files map[string]string, localDir st
 	if _, err := remote.mustSSH("stage agent binaries", "mkdir -m 0700 "+posixQuote(stage)); err != nil {
 		return err
 	}
-	cleanup := "rm -rf " + posixQuote(stage)
+	cleanup := "sudo rm -rf " + posixQuote(stage)
 	for _, name := range append(names, "SHA256SUMS") {
 		path := files[name]
 		if name == "SHA256SUMS" {
@@ -327,14 +381,84 @@ func uploadDeployAgents(remote *deployExec, files map[string]string, localDir st
 			return err
 		}
 	}
-	preserve := ""
+	preserveBlock := ""
 	if len(untouched) > 0 {
-		preserve = "for asset in " + strings.Join(untouched, " ") + "; do " +
-			"if sudo test -f " + deployRemoteAgentBinDir + "/\"$asset\" && sudo test -f " + deployRemoteAgentBinDir + "/SHA256SUMS; then " +
-			"sudo awk -v name=\"$asset\" '($2 == name || $2 == \"*\" name) && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {print $1 \"  \" name; exit}' " + deployRemoteAgentBinDir + "/SHA256SUMS >> SHA256SUMS; " +
-			"fi; done && "
+		preserveBlock = `test ! -L "$mirror_dir/current.json" || { echo "agent mirror: current.json must not be a symlink" >&2; exit 1; }
+src_dir="$mirror_dir"
+if [ -f "$mirror_dir/current.json" ]; then
+  gen=$(awk -F'"' '{for (i = 1; i < NF; i++) if ($i == "generation") {print $(i + 2); exit}}' "$mirror_dir/current.json")
+  case "$gen" in ""|*[!A-Za-z0-9_-]*|[-]*) echo "agent mirror: invalid current.json generation" >&2; exit 1 ;; esac
+  if [ ${#gen} -gt 64 ]; then echo "agent mirror: invalid current.json generation" >&2; exit 1; fi
+  test ! -L "$mirror_dir/releases" || { echo "agent mirror: releases must not be a symlink" >&2; exit 1; }
+  test ! -L "$mirror_dir/releases/$gen" || { echo "agent mirror: generation must not be a symlink" >&2; exit 1; }
+  if [ -d "$mirror_dir/releases/$gen" ]; then src_dir="$mirror_dir/releases/$gen"; fi
+fi
+test ! -L "$src_dir/SHA256SUMS" || { echo "agent mirror: SHA256SUMS must not be a symlink" >&2; exit 1; }
+if [ ! -f "$src_dir/SHA256SUMS" ]; then echo "agent mirror: missing SHA256SUMS in $src_dir" >&2; exit 1; fi
+mkdir -m 0700 "$stage_dir/preserve"
+cp "$stage_dir/SHA256SUMS" "$stage_dir/final.SHA256SUMS"
+for asset in ` + strings.Join(untouched, " ") + `; do
+  test ! -L "$src_dir/$asset" || { echo "agent mirror: untouched $asset must not be a symlink" >&2; exit 1; }
+  if [ ! -f "$src_dir/$asset" ]; then echo "agent mirror: missing untouched $asset in $src_dir" >&2; exit 1; fi
+  digest=$(awk -v name="$asset" '
+    {
+      f = $2
+      base = f
+      sub(/^\*+/, "", base)
+      if (base == name) {
+        n++
+        if (NF != 2 || !(f == name || f == "*" name) || length($1) != 64 || $1 !~ /^[0-9a-fA-F]+$/) bad = 1
+        d = tolower($1)
+      }
+    }
+    END { if (bad || n != 1) exit 1; print d }
+  ' "$src_dir/SHA256SUMS") || { echo "agent mirror: missing unique checksum for untouched $asset" >&2; exit 1; }
+  cp "$src_dir/$asset" "$stage_dir/preserve/$asset"
+  if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$stage_dir/preserve/$asset" | awk '{print tolower($1)}'); else actual=$(shasum -a 256 "$stage_dir/preserve/$asset" | awk '{print tolower($1)}'); fi
+  if [ "$actual" != "$digest" ]; then echo "agent mirror: checksum mismatch for untouched $asset" >&2; exit 1; fi
+  printf '%s  %s\n' "$digest" "$asset" >> "$stage_dir/final.SHA256SUMS"
+done
+`
 	}
-	script := "trap " + posixQuote(cleanup) + " EXIT && cd " + posixQuote(stage) + " && " + preserve + "sudo install -o vulnfrog -g vulnfrog -m 0644 " + strings.Join(names, " ") + " SHA256SUMS " + deployRemoteAgentBinDir + "/"
+	installUpdated := ""
+	if len(names) > 0 {
+		installUpdated = `for asset in ` + strings.Join(names, " ") + `; do install -o root -g vulnfrog -m 0644 "$stage_dir/$asset" "$mirror_dir/$asset"; done
+`
+	}
+	installUntouched := ""
+	if len(untouched) > 0 {
+		installUntouched = `for asset in ` + strings.Join(untouched, " ") + `; do install -o root -g vulnfrog -m 0644 "$stage_dir/preserve/$asset" "$mirror_dir/$asset"; done
+`
+	}
+	manifestPath := "$stage_dir/SHA256SUMS"
+	if len(untouched) > 0 {
+		manifestPath = "$stage_dir/final.SHA256SUMS"
+	}
+	sudoScript := `set -eu
+mirror_dir=` + posixQuote(deployRemoteAgentBinDir) + `
+lock_file=` + deployRemoteAgentBinDir + `/mirror.lock
+stage_dir=$1
+if ! command -v flock >/dev/null 2>&1; then echo "agent mirror: flock is required to serialize publication" >&2; exit 1; fi
+parent_dir=${mirror_dir%/*}
+test ! -L "$parent_dir" || { echo "agent mirror: $parent_dir must not be a symlink" >&2; exit 1; }
+test ! -L "$mirror_dir" || { echo "agent mirror: $mirror_dir must not be a symlink" >&2; exit 1; }
+install -d -o root -g vulnfrog -m 0750 "$mirror_dir"
+if [ ! -d "$mirror_dir" ]; then echo "agent mirror: $mirror_dir is not a real directory" >&2; exit 1; fi
+if [ -L "$lock_file" ] || [ -e "$lock_file" ]; then
+  test ! -L "$lock_file" || { echo "agent mirror: $lock_file must not be a symlink" >&2; exit 1; }
+  test -f "$lock_file" || { echo "agent mirror: $lock_file must be a regular file" >&2; exit 1; }
+  lock_links=$(stat -c %h "$lock_file" 2>/dev/null || true)
+  if [ "$lock_links" != "1" ]; then echo "agent mirror: $lock_file must have link count 1" >&2; exit 1; fi
+fi
+exec 9>>"$lock_file"
+flock -x 9
+test ! -L "$mirror_dir" || { echo "agent mirror: $mirror_dir must not be a symlink" >&2; exit 1; }
+test ! -L "$lock_file" || { echo "agent mirror: $lock_file must not be a symlink" >&2; exit 1; }
+` + preserveBlock + installUpdated + installUntouched + `install -o root -g vulnfrog -m 0644 "` + manifestPath + `" "$mirror_dir/SHA256SUMS"
+rm -rf "$stage_dir/preserve"
+rm -f "$mirror_dir/current.json" "$mirror_dir/SHA256SUMS.sig" "$mirror_dir/SHA256SUMS.sigstore.json"
+`
+	script := "set -eu && trap " + posixQuote(cleanup) + " EXIT && if ! command -v flock >/dev/null 2>&1; then echo \"agent mirror: flock is required to serialize publication\" >&2; exit 1; fi && sudo sh -c " + posixQuote(sudoScript) + " sh " + posixQuote(stage)
 	_, err := remote.mustSSH("install agent binaries", script)
 	return err
 }
@@ -1034,7 +1158,7 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 				spec.TLSMinVersion = &explicitTLS
 			}
 		}
-		if mode == agentProvisionMerge || (profile.AgentConfigExists && !profile.AgentTokenExists && !spec.ReplaceConfig) {
+		if mode == agentProvisionMerge || (profile.AgentConfigExists && (spec.ReplaceConfig || !profile.AgentTokenExists)) {
 			if existingCfg, err = readRemoteConfigFile(remote, deployRemoteAgentConfig, "read existing agent config", false); err != nil {
 				return false, false, "", nil, err
 			}
@@ -1044,6 +1168,9 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 		if len(bytes.TrimSpace(existingCfg)) == 0 {
 			return false, false, "", nil, fmt.Errorf("existing %s is empty; rerun with --replace-agent-config to overwrite it", deployRemoteAgentConfig)
 		}
+		if _, _, _, inspectErr := config.InspectRemoteAgentUpgradePolicy(existingCfg); inspectErr != nil {
+			return false, false, "", nil, inspectErr
+		}
 		cfg, cfgErr := config.ParseAgentConfigBytes(existingCfg)
 		if cfgErr != nil {
 			return false, false, "", nil, cfgErr
@@ -1052,11 +1179,15 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 			return false, false, "", nil, fmt.Errorf("existing %s has server_url %q (target server is %s); rerun with --replace-agent-config to retarget it", deployRemoteAgentConfig, redactedDeployURL(cfg.ServerURL), redactedDeployURL(profile.BaseURL))
 		}
 	}
-	err = applyAgentProvisionPlan(agentProvisionPlan{Mode: mode, Remote: remote, Rand: deps.Random, StagePrefix: "/tmp/vulnfrog-agent-deploy-",
+	timerAction, err := applyAgentProvisionPlan(agentProvisionPlan{Mode: mode, Remote: remote, Rand: deps.Random, StagePrefix: "/tmp/vulnfrog-agent-deploy-",
 		Arch: profile.Arch, ServerURL: profile.BaseURL, Spec: spec, Existing: existingCfg, ProbedTLS: profile.AgentTLSMinVersion, TLSMin: profile.AgentTLSMinVersion,
 		UnitExists: profile.AgentUnitExists, UnitMissing: profile.AgentUnitMissing, InstallBinary: !profile.AgentBinaryExists, FullRender: mode == agentProvisionReplace, AllowTLSDowngrade: explicitTLS != ""})
 	if err != nil {
 		return false, false, "", nil, err
+	}
+	timerStep := ""
+	if timerAction == timerEnable {
+		timerStep = "enable auto-upgrade timer: sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-agent-upgrade.timer"
 	}
 	installed = true
 	base := strings.TrimRight(strings.TrimSpace(profile.BaseURL), "/")
@@ -1068,6 +1199,9 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 			"remote loopback base URL "+base+" is only reachable on the VPS; pair the local agent from the VPS: sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+base+" --state-file "+deployRemoteAgentToken,
 			"approve the pairing code in Vulnfrog, then run: sudo systemctl enable --now vulnfrog-agent",
 		)
+		if timerStep != "" {
+			nextSteps = append(nextSteps, timerStep)
+		}
 		return installed, false, "", nextSteps, nil
 	case profile.TLSMode == "caddy":
 		// Caddy is not serving yet on a fresh deploy; defer enrollment until after it starts.
@@ -1075,6 +1209,9 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 			"Caddy is not yet serving "+base+"; start Caddy first, then pair the local agent: sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+base+" --state-file "+deployRemoteAgentToken,
 			"approve the pairing code in Vulnfrog, then run: sudo systemctl enable --now vulnfrog-agent",
 		)
+		if timerStep != "" {
+			nextSteps = append(nextSteps, timerStep)
+		}
 		return installed, false, "", nextSteps, nil
 	case apiKey != "":
 		hub := newHubClient(profile.BaseURL, apiKey, deps.Health, remote.opts.ClientTLSMinVersion)
@@ -1088,9 +1225,15 @@ func installDeployAgent(ctx context.Context, remote *deployExec, deps deployDeps
 			"pair the local agent: sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+base+" --state-file "+deployRemoteAgentToken,
 			"approve the pairing code in Vulnfrog, then run: sudo systemctl enable --now vulnfrog-agent",
 		)
+		if timerStep != "" {
+			nextSteps = append(nextSteps, timerStep)
+		}
 	}
 	if enrolled {
 		serviceCmd := "sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-agent && sudo systemctl restart vulnfrog-agent"
+		if timerAction == timerEnable {
+			serviceCmd += " && sudo systemctl enable --now vulnfrog-agent-upgrade.timer"
+		}
 		if _, err := remote.mustSSH("enable and start vulnfrog-agent service", serviceCmd); err != nil {
 			return installed, enrolled, enrolledHostID, nextSteps, err
 		}
@@ -1398,8 +1541,10 @@ func buildServerInstallSteps(opts deployOptions, profile deployProfile, stage st
 	}
 	prepareLines := []string{
 		"(sudo useradd --system --home " + deployRemoteDataDir + " --shell /usr/sbin/nologin vulnfrog 2>/dev/null || true)",
+		"if sudo test -L " + deployRemoteDataDir + "; then echo \"refusing symlink data dir\" >&2; exit 1; fi",
 		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteDataDir,
-		"sudo install -d -o vulnfrog -g vulnfrog -m 0750 " + deployRemoteAgentBinDir,
+		"if sudo test -L " + deployRemoteAgentBinDir + "; then echo \"refusing symlink mirror dir\" >&2; exit 1; fi",
+		"sudo install -d -o root -g vulnfrog -m 0750 " + deployRemoteAgentBinDir,
 		"sudo install -d -o root -g vulnfrog -m 0750 /etc/vulnfrog",
 	}
 	if profile.TLSMode == "acme" {
@@ -1934,6 +2079,10 @@ func probeDeploy(ctx context.Context, opts deployOptions, deps deployDeps) (depl
 		return deployProfile{}, fmt.Errorf("probe remote host: %v: %s", err, strings.TrimSpace(errOut))
 	}
 	values := parseDeployProbe(out)
+	installAgent := opts.InstallAgent || (strings.EqualFold(strings.TrimSpace(opts.Profile), "vps-web") && !opts.SkipAgentInstall)
+	if cfgState, ok := values["VF_AGENT_CONFIG"]; (ok && cfgState != "0" && cfgState != "1") || (installAgent && (!ok || (cfgState != "0" && cfgState != "1"))) {
+		return deployProfile{}, errors.New("cannot verify whether /etc/vulnfrog/agent.yaml exists on remote host (check sudo permissions)")
+	}
 	if osName := strings.ToLower(strings.TrimSpace(values["VF_OS"])); osName != "linux" {
 		return deployProfile{}, fmt.Errorf("remote host must run Linux, detected %q", values["VF_OS"])
 	}
@@ -2331,6 +2480,12 @@ func printDeployPlan(opts deployOptions, profile deployProfile, stdout, stderr i
 			agentStep,
 			"create "+deployRemoteAgentStateDir+" (mode 0750 root:root)",
 		)
+		autoUpgradeEnabled := opts.AgentProvision.AutoUpgrade != nil && *opts.AgentProvision.AutoUpgrade
+		if autoUpgradeEnabled {
+			steps = append(steps,
+				"install vulnfrog-agent-upgrade.service and vulnfrog-agent-upgrade.timer (mode 0644 root:root), create "+deployRemoteAgentUpgradeStateDir+" (mode 0700 root:root), and enable vulnfrog-agent-upgrade.timer",
+			)
+		}
 		if isLoopbackBaseURL(profile.BaseURL) {
 			steps = append(steps,
 				"defer local agent enrollment for remote loopback base URL "+strings.TrimRight(profile.BaseURL, "/")+": pair from the VPS with sudo "+deployRemoteAgentBinary+" pair --config "+deployRemoteAgentConfig+" --server "+strings.TrimRight(profile.BaseURL, "/")+" --state-file "+deployRemoteAgentToken,

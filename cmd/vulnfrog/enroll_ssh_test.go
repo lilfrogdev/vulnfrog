@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/elliptic"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -287,8 +289,8 @@ func (s *enrollSSHTestServer) tokenSnapshot() []enrollSSHTokenRequest {
 }
 
 const (
-	enrollSSHFreshProbe = "VF_OS=Linux\nVF_ARCH=x86_64\nVF_HOSTNAME=web-01\nVF_AGENT_BINARY=0\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=0\n"
-	enrollSSHOptsProbe  = "VF_OS=Linux\nVF_ARCH=aarch64\nVF_HOSTNAME=web-update\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://hub.example.com\nVF_AGENT_TLS_MIN=1.3\n"
+	enrollSSHFreshProbe = "VF_OS=Linux\nVF_ARCH=x86_64\nVF_HOSTNAME=web-01\nVF_AGENT_BINARY=0\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n"
+	enrollSSHOptsProbe  = "VF_OS=Linux\nVF_ARCH=aarch64\nVF_HOSTNAME=web-update\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://hub.example.com\nVF_AGENT_TLS_MIN=1.3\nVF_AGENT_CONFIG=1\n"
 	enrollSSHFreshRaw   = "vfe_ssh_secret_token_123"
 )
 
@@ -725,7 +727,7 @@ func TestEnrollSSHUpgradeAndTLSGuard(t *testing.T) {
 	t.Run("upgrade refreshes binary and sets upgraded state", func(t *testing.T) {
 		t.Parallel()
 		hub := newEnrollSSHTestServer(t, nil)
-		probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=web-up\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://hub.example.com\nVF_AGENT_TLS_MIN=1.3\n"
+		probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=web-up\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://hub.example.com\nVF_AGENT_TLS_MIN=1.3\nVF_AGENT_CONFIG=1\n"
 		runner := &enrollSSHMockRunner{probe: probe}
 		opts := enrollSSHOptions{
 			Targets:            []string{"root@web-up.example.com"},
@@ -764,7 +766,7 @@ func TestEnrollSSHUpgradeAndTLSGuard(t *testing.T) {
 	t.Run("TLS 1.3 without upgrade advises --upgrade", func(t *testing.T) {
 		t.Parallel()
 		hub := newEnrollSSHTestServer(t, nil)
-		probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=web-old\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://hub.example.com\n"
+		probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=web-old\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://hub.example.com\nVF_AGENT_CONFIG=1\n"
 		runner := &enrollSSHMockRunner{probe: probe}
 		opts := enrollSSHOptions{
 			Targets:            []string{"root@web-old.example.com"},
@@ -1137,7 +1139,7 @@ url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
-    --proto|--proto-redir|--max-time) shift 2 ;;
+    --proto|--proto-redir|--max-time|--connect-timeout|--max-filesize) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
@@ -1150,10 +1152,11 @@ esac
 if [ -z "$out" ] || [ ! -f "$src" ]; then exit 22; fi
 exec cp "$src" "$out"
 `)
-		toolBin := enrollSSHToolBin(t, "sh", "awk", "mktemp", "rm", "mv", "install", "cp", "shasum", "sha256sum", "chmod", "cat")
+		toolBin := enrollSSHToolBin(t, "sh", "awk", "mktemp", "rm", "mv", "install", "cp", "shasum", "sha256sum", "chmod", "cat", "mkdir", "flock", "wc", "tr")
 		target := filepath.Join(root, "vulnfrog-agent")
 		logPath := filepath.Join(root, "curl.log")
-		cmd := exec.Command("sh", "-c", script)
+		runScript := strings.ReplaceAll(script, "/var/lib/vulnfrog-agent-upgrade", filepath.Join(root, "upgrade-state"))
+		cmd := exec.Command("sh", "-c", runScript)
 		cmd.Env = []string{
 			"PATH=" + mockBin + ":" + toolBin,
 			"HUB_DIR=" + hubDir,
@@ -1223,6 +1226,23 @@ exec cp "$src" "$out"
 		}
 		if !strings.Contains(log, "/agent/SHA256SUMS") || !strings.Contains(log, "releases/latest/download/SHA256SUMS") {
 			t.Fatalf("fallback did not try hub then release:\n%s", log)
+		}
+	})
+
+	t.Run("oversized release SHA256SUMS rejected", func(t *testing.T) {
+		t.Parallel()
+		hubDir := t.TempDir()
+		releaseDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(releaseDir, "SHA256SUMS"), bytes.Repeat([]byte("a"), 262145), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeFixture(t, releaseDir, payloadRelease, "")
+		out, _, target, err := runScript(t, execScript, hubDir, releaseDir)
+		if err == nil || !strings.Contains(out, "invalid size") {
+			t.Fatalf("oversized release checksums result err=%v out=%s", err, out)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("oversized release checksums installed target")
 		}
 	})
 
@@ -1514,9 +1534,11 @@ func TestEnrollSSHInstallScriptConfigDirAndDropIn(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		upgradeStateDir := filepath.Join(root, "var", "lib", "vulnfrog-agent-upgrade")
 		script := agentInstallScript(stage, spec)
 		replacer := strings.NewReplacer(
 			"/etc/vulnfrog", configDir,
+			"/var/lib/vulnfrog-agent-upgrade", upgradeStateDir,
 			"/var/lib/vulnfrog-agent", stateDir,
 			"/etc/systemd/system", systemDir,
 		)
@@ -1543,7 +1565,7 @@ done
 if [ "$dir" = "1" ]; then mkdir -p "$src" && chmod "$mode" "$src"; exit 0; fi
 cat "$src" > "$dst" && chmod "$mode" "$dst"
 `)
-		toolBin := enrollSSHToolBin(t, "sh", "test", "mkdir", "chmod", "rm", "rmdir", "cat")
+		toolBin := enrollSSHToolBin(t, "sh", "test", "mkdir", "chmod", "rm", "rmdir", "cat", "flock", "mv", "awk", "sha256sum")
 		cmd := exec.Command("sh", "-c", script)
 		cmd.Env = []string{"PATH=" + mockBin + ":" + toolBin}
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -1952,12 +1974,12 @@ func TestEnrollSSHRejectsHubMismatchBeforeStaging(t *testing.T) {
 	}{
 		{
 			name:  "different hub url",
-			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=edge-1\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://other-hub.example.com\n",
+			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=edge-1\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://other-hub.example.com\nVF_AGENT_CONFIG=1\n",
 			want:  "already enrolled with https://other-hub.example.com",
 		},
 		{
 			name:  "missing agent config or server_url",
-			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=edge-1\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\n",
+			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=edge-1\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n",
 			want:  "server_url could not be verified",
 		},
 	} {
@@ -2071,5 +2093,480 @@ func TestEnrollSSHTagNamedAgentTLSMinVersionDoesNotFail(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "agent-tls-min-version=1.3") {
 		t.Fatalf("dry-run plan missing tag:\n%s", out.String())
+	}
+}
+
+func enrollTestSHA256(data []byte) string {
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("%x", sum)
+}
+
+func writeECDSATestFixture(t *testing.T, payload []byte, sums string, sig []byte) string {
+	t.Helper()
+	dir := t.TempDir()
+	if sums != "" {
+		if err := os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(sums), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if payload != nil {
+		if err := os.WriteFile(filepath.Join(dir, "vulnfrog-agent-linux-amd64"), payload, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sig != nil {
+		if err := os.WriteFile(filepath.Join(dir, "SHA256SUMS.sig"), sig, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func runECDSATestScript(t *testing.T, script, hubDir, releaseDir string, env map[string]string) (string, string, string, string, error) {
+	t.Helper()
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Skip("openssl not available")
+	}
+	root := t.TempDir()
+	mockBin := filepath.Join(root, "mockbin")
+	if err := os.MkdirAll(mockBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	enrollSSHWriteExecutable(t, filepath.Join(mockBin, "sudo"), "#!/bin/sh\nif [ \"$1\" = \"-n\" ]; then shift; fi\nexec \"$@\"\n")
+	enrollSSHWriteExecutable(t, filepath.Join(mockBin, "chown"), "#!/bin/sh\nexit 0\n")
+	enrollSSHWriteExecutable(t, filepath.Join(mockBin, "install"), `#!/bin/sh
+mode=0755
+src=""
+dst=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-g) shift 2 ;;
+    -m) mode="$2"; shift 2 ;;
+    -*) shift ;;
+    *) if [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;
+  esac
+done
+cat "$src" > "$dst"
+chmod "$mode" "$dst"
+`)
+	enrollSSHWriteExecutable(t, filepath.Join(mockBin, "stat"), `#!/bin/sh
+target=""
+for arg in "$@"; do target="$arg"; done
+if [ -n "${PUB_STAT_ANCESTOR:-}" ] && [ -d "$target" ]; then printf '%s\n' "$PUB_STAT_ANCESTOR"; exit 0; fi
+printf '%s\n' "${PUB_STAT:-}"
+`)
+	enrollSSHWriteExecutable(t, filepath.Join(mockBin, "cosign"), "#!/bin/sh\nif [ -n \"${COSIGN_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$COSIGN_LOG\"; fi\nexit 0\n")
+	enrollSSHWriteExecutable(t, filepath.Join(mockBin, "curl"), `#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --proto|--proto-redir|--max-time|--connect-timeout|--max-filesize) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+if [ -n "${CURL_LOG:-}" ]; then printf '%s\n' "$url" >> "$CURL_LOG"; fi
+case "$url" in
+  */agent/*) src="$HUB_DIR/${url##*/}" ;;
+  *) src="$RELEASE_DIR/${url##*/}" ;;
+esac
+if [ -z "$out" ] || [ ! -f "$src" ]; then exit 22; fi
+exec cp "$src" "$out"
+`)
+	target := filepath.Join(root, "vulnfrog-agent")
+	cosignLogPath := filepath.Join(root, "cosign.log")
+	curlLogPath := filepath.Join(root, "curl.log")
+	runScript := strings.ReplaceAll(script, "/var/lib/vulnfrog-agent-upgrade", filepath.Join(root, "upgrade-state"))
+	cmd := exec.Command("sh", "-c", runScript)
+	cmd.Env = []string{
+		"PATH=" + mockBin + ":" + os.Getenv("PATH"),
+		"HUB_DIR=" + hubDir,
+		"RELEASE_DIR=" + releaseDir,
+		"CURL_LOG=" + curlLogPath,
+		"COSIGN_LOG=" + cosignLogPath,
+		"VULNFROG_AGENT_INSTALL_PATH=" + target,
+	}
+	for key, value := range env {
+		cmd.Env = append(cmd.Env, key+"="+value)
+	}
+	out, runErr := cmd.CombinedOutput()
+	cosignLog, _ := os.ReadFile(cosignLogPath)
+	curlLog, _ := os.ReadFile(curlLogPath)
+	return string(out), target, string(cosignLog), string(curlLog), runErr
+}
+
+func TestEnrollSSHECDSABinaryInstallScriptContract(t *testing.T) {
+	t.Parallel()
+	pinPEM, _ := testECDSAKeyPEM(t, elliptic.P256())
+	script := renderAgentBinaryInstallScriptWithPolicy("amd64", "https://hub.example.com", true, pinPEM)
+	for _, want := range []string{
+		"verify_ecdsa",
+		"openssl pkey -pubin",
+		"Public-Key: (256 bit)",
+		"ASN1 OID: prime256v1",
+		"NIST CURVE: P-256",
+		`test ! -L "$cur"`,
+		"stat -c '%u %a'",
+		"$((0$pub_mode & 0022))",
+		"wc -c",
+		"-gt 16384",
+		`cp "$src" "$dir/release.pub"`,
+		`chmod 0600 "$dir/release.pub"`,
+		"base64 -d",
+		"openssl dgst -sha256 -verify",
+		"lock_dir=/var/lib/vulnfrog-agent-upgrade",
+		"lock_file=/var/lib/vulnfrog-agent-upgrade/upgrade.lock",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("ECDSA install script missing %q:\n%s", want, script)
+		}
+	}
+	if strings.Contains(script, "VULNFROG_AGENT_UPGRADE_STATE_DIR") || strings.Contains(script, "cosign") {
+		t.Fatalf("ECDSA install script contains forbidden override or cosign path:\n%s", script)
+	}
+}
+
+func TestEnrollSSHECDSABinaryInstallExecution(t *testing.T) {
+	t.Parallel()
+	keyPEM, key := testECDSAKeyPEM(t, elliptic.P256())
+	script := renderAgentBinaryInstallScriptWithPolicy("amd64", "https://hub.example.com", true, keyPEM)
+	payload := []byte("ecdsa-agent-binary")
+	sums := enrollTestSHA256(payload) + "  vulnfrog-agent-linux-amd64\n"
+	sig := testSignReleaseSums(t, key, []byte(sums))
+
+	t.Run("inline key raw DER hub install", func(t *testing.T) {
+		t.Parallel()
+		hubDir := writeECDSATestFixture(t, payload, sums, sig)
+		releaseDir := t.TempDir()
+		out, target, cosignLog, curlLog, err := runECDSATestScript(t, script, hubDir, releaseDir, nil)
+		if err != nil {
+			t.Fatalf("install failed: %v\n%s", err, out)
+		}
+		got, readErr := os.ReadFile(target)
+		if readErr != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("installed payload = %q, %v", got, readErr)
+		}
+		if cosignLog != "" {
+			t.Fatalf("ECDSA install invoked cosign: %s", cosignLog)
+		}
+		if strings.Contains(curlLog, "releases/latest/download") || !strings.Contains(curlLog, "/agent/SHA256SUMS.sig") {
+			t.Fatalf("unexpected curl log:\n%s", curlLog)
+		}
+	})
+
+	t.Run("inline key base64 signature succeeds", func(t *testing.T) {
+		t.Parallel()
+		encoded := base64.StdEncoding.EncodeToString(sig) + "\n"
+		hubDir := writeECDSATestFixture(t, payload, sums, []byte(encoded))
+		out, target, cosignLog, _, err := runECDSATestScript(t, script, hubDir, t.TempDir(), nil)
+		if err != nil {
+			t.Fatalf("base64 signature install failed: %v\n%s", err, out)
+		}
+		got, readErr := os.ReadFile(target)
+		if readErr != nil || !bytes.Equal(got, payload) || cosignLog != "" {
+			t.Fatalf("base64 install target=%q err=%v cosign=%s", got, readErr, cosignLog)
+		}
+	})
+
+	t.Run("unsigned hub and release fail without cosign substitution", func(t *testing.T) {
+		t.Parallel()
+		hubDir := writeECDSATestFixture(t, payload, sums, nil)
+		releaseDir := writeECDSATestFixture(t, []byte("release-payload"), enrollTestSHA256([]byte("release-payload"))+"  vulnfrog-agent-linux-amd64\n", nil)
+		out, target, cosignLog, _, err := runECDSATestScript(t, script, hubDir, releaseDir, nil)
+		if err == nil {
+			t.Fatalf("unsigned install succeeded:\n%s", out)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("unsigned install wrote target: %v", statErr)
+		}
+		if cosignLog != "" {
+			t.Fatalf("unsigned ECDSA install substituted cosign: %s", cosignLog)
+		}
+	})
+
+	t.Run("bad signature fails", func(t *testing.T) {
+		t.Parallel()
+		_, otherKey := testECDSAKeyPEM(t, elliptic.P256())
+		badSig := testSignReleaseSums(t, otherKey, []byte(sums))
+		hubDir := writeECDSATestFixture(t, payload, sums, badSig)
+		out, target, cosignLog, _, err := runECDSATestScript(t, script, hubDir, t.TempDir(), nil)
+		if err == nil {
+			t.Fatalf("bad signature install succeeded:\n%s", out)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) || cosignLog != "" {
+			t.Fatalf("bad signature target stat=%v cosign=%s", statErr, cosignLog)
+		}
+	})
+
+	t.Run("release fallback uses raw DER signature", func(t *testing.T) {
+		t.Parallel()
+		releasePayload := []byte("release-ecdsa-payload")
+		releaseSums := enrollTestSHA256(releasePayload) + "  vulnfrog-agent-linux-amd64\n"
+		releaseDir := writeECDSATestFixture(t, releasePayload, releaseSums, testSignReleaseSums(t, key, []byte(releaseSums)))
+		out, target, cosignLog, curlLog, err := runECDSATestScript(t, script, t.TempDir(), releaseDir, nil)
+		if err != nil {
+			t.Fatalf("release fallback failed: %v\n%s", err, out)
+		}
+		got, readErr := os.ReadFile(target)
+		if readErr != nil || !bytes.Equal(got, releasePayload) || cosignLog != "" {
+			t.Fatalf("release fallback target=%q err=%v cosign=%s", got, readErr, cosignLog)
+		}
+		if !strings.Contains(curlLog, "releases/latest/download/SHA256SUMS.sig") {
+			t.Fatalf("release fallback curl log:\n%s", curlLog)
+		}
+	})
+
+	t.Run("duplicate checksum entry rejected", func(t *testing.T) {
+		t.Parallel()
+		dupSums := sums + sums
+		hubDir := writeECDSATestFixture(t, payload, dupSums, testSignReleaseSums(t, key, []byte(dupSums)))
+		releaseDir := writeECDSATestFixture(t, payload, dupSums, testSignReleaseSums(t, key, []byte(dupSums)))
+		out, target, _, _, err := runECDSATestScript(t, script, hubDir, releaseDir, nil)
+		if err == nil {
+			t.Fatalf("duplicate checksum install succeeded:\n%s", out)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("duplicate checksum wrote target")
+		}
+	})
+
+	t.Run("extra star marker rejected", func(t *testing.T) {
+		t.Parallel()
+		starSums := enrollTestSHA256(payload) + "  **vulnfrog-agent-linux-amd64\n"
+		hubDir := writeECDSATestFixture(t, payload, starSums, testSignReleaseSums(t, key, []byte(starSums)))
+		releaseDir := writeECDSATestFixture(t, payload, starSums, testSignReleaseSums(t, key, []byte(starSums)))
+		out, target, _, _, err := runECDSATestScript(t, script, hubDir, releaseDir, nil)
+		if err == nil {
+			t.Fatalf("extra star checksum install succeeded:\n%s", out)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("extra star checksum wrote target")
+		}
+	})
+
+	t.Run("RSA, Ed25519, and P-384 keys rejected", func(t *testing.T) {
+		t.Parallel()
+		p384PEM, _ := testECDSAKeyPEM(t, elliptic.P384())
+		for name, pemText := range map[string]string{"RSA": testRSAPubKeyPEM(t), "Ed25519": testEd25519PubKeyPEM(t), "P-384": p384PEM} {
+			name, pemText := name, pemText
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				badScript := renderAgentBinaryInstallScriptWithPolicy("amd64", "https://hub.example.com", true, pemText)
+				out, target, cosignLog, _, err := runECDSATestScript(t, badScript, writeECDSATestFixture(t, payload, sums, sig), t.TempDir(), nil)
+				if err == nil {
+					t.Fatalf("%s key install succeeded:\n%s", name, out)
+				}
+				if _, statErr := os.Stat(target); !os.IsNotExist(statErr) || cosignLog != "" {
+					t.Fatalf("%s key target stat=%v cosign=%s", name, statErr, cosignLog)
+				}
+			})
+		}
+	})
+
+	t.Run("path key validation", func(t *testing.T) {
+		t.Parallel()
+		keyPath := filepath.Join(t.TempDir(), "release.pub")
+		if err := os.WriteFile(keyPath, []byte(keyPEM), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pathScript := renderAgentBinaryInstallScriptWithPolicy("amd64", "https://hub.example.com", true, keyPath)
+		hubDir := writeECDSATestFixture(t, payload, sums, sig)
+
+		out, target, cosignLog, _, err := runECDSATestScript(t, pathScript, hubDir, t.TempDir(), map[string]string{"PUB_STAT": "0 644"})
+		if err != nil {
+			t.Fatalf("valid path key install failed: %v\n%s", err, out)
+		}
+		got, readErr := os.ReadFile(target)
+		if readErr != nil || !bytes.Equal(got, payload) || cosignLog != "" {
+			t.Fatalf("path key target=%q err=%v cosign=%s", got, readErr, cosignLog)
+		}
+
+		for name, tc := range map[string]struct {
+			stat string
+			path string
+		}{
+			"non-root owner": {"1000 644", keyPath},
+			"group writable": {"0 664", keyPath},
+			"world writable": {"0 646", keyPath},
+		} {
+			name, tc := name, tc
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				out, target, _, _, err := runECDSATestScript(t, pathScript, hubDir, t.TempDir(), map[string]string{"PUB_STAT": tc.stat})
+				if err == nil {
+					t.Fatalf("%s path key install succeeded:\n%s", name, out)
+				}
+				if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+					t.Fatalf("%s path key wrote target", name)
+				}
+			})
+		}
+
+		t.Run("file symlink rejected", func(t *testing.T) {
+			t.Parallel()
+			linkPath := filepath.Join(t.TempDir(), "release-link.pub")
+			if err := os.Symlink(keyPath, linkPath); err != nil {
+				t.Fatal(err)
+			}
+			linkScript := renderAgentBinaryInstallScriptWithPolicy("amd64", "https://hub.example.com", true, linkPath)
+			out, target, _, _, err := runECDSATestScript(t, linkScript, hubDir, t.TempDir(), map[string]string{"PUB_STAT": "0 644"})
+			if err == nil || !strings.Contains(out, "symlink") {
+				t.Fatalf("symlink file key result err=%v out=%s", err, out)
+			}
+			if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+				t.Fatalf("symlink file key wrote target")
+			}
+		})
+
+		t.Run("ancestor directory symlink rejected", func(t *testing.T) {
+			t.Parallel()
+			realDir := t.TempDir()
+			realKey := filepath.Join(realDir, "release.pub")
+			if err := os.WriteFile(realKey, []byte(keyPEM), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			linkParent := filepath.Join(t.TempDir(), "linked")
+			if err := os.Symlink(realDir, linkParent); err != nil {
+				t.Fatal(err)
+			}
+			linkScript := renderAgentBinaryInstallScriptWithPolicy("amd64", "https://hub.example.com", true, filepath.Join(linkParent, "release.pub"))
+			out, target, _, _, err := runECDSATestScript(t, linkScript, hubDir, t.TempDir(), map[string]string{"PUB_STAT": "0 644"})
+			if err == nil || !strings.Contains(out, "symlink") {
+				t.Fatalf("symlink ancestor key result err=%v out=%s", err, out)
+			}
+			if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+				t.Fatalf("symlink ancestor key wrote target")
+			}
+		})
+
+		t.Run("ancestor directory ownership and mode rejected", func(t *testing.T) {
+			t.Parallel()
+			for name, stat := range map[string]string{
+				"non-root ancestor":       "1000 755",
+				"group writable ancestor": "0 775",
+				"world writable ancestor": "0 757",
+			} {
+				name, stat := name, stat
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					out, target, _, _, err := runECDSATestScript(t, pathScript, hubDir, t.TempDir(), map[string]string{"PUB_STAT": "0 644", "PUB_STAT_ANCESTOR": stat})
+					if err == nil || !strings.Contains(out, "path component") {
+						t.Fatalf("%s key result err=%v out=%s", name, err, out)
+					}
+					if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+						t.Fatalf("%s key wrote target", name)
+					}
+				})
+			}
+		})
+
+		t.Run("oversized key rejected", func(t *testing.T) {
+			t.Parallel()
+			bigPath := filepath.Join(t.TempDir(), "big.pub")
+			if err := os.WriteFile(bigPath, bytes.Repeat([]byte("A"), 16385), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			bigScript := renderAgentBinaryInstallScriptWithPolicy("amd64", "https://hub.example.com", true, bigPath)
+			out, target, _, _, err := runECDSATestScript(t, bigScript, hubDir, t.TempDir(), map[string]string{"PUB_STAT": "0 644"})
+			if err == nil || !strings.Contains(out, "16384") {
+				t.Fatalf("oversized key result err=%v out=%s", err, out)
+			}
+			if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+				t.Fatalf("oversized key wrote target")
+			}
+		})
+	})
+}
+
+func TestEnrollSSHConfigExistenceProbeFailureFailsClosed(t *testing.T) {
+	t.Parallel()
+	runner := &enrollSSHMockRunner{
+		probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=web-1\nVF_AGENT_BINARY=0\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=err\n",
+	}
+	hub := newEnrollSSHTestServer(t, nil)
+	opts := enrollSSHOptions{Targets: []string{"root@web-1"}, ServerURL: "https://hub.example.com", NoWait: true, provisionBound: true}
+	deps := enrollSSHDeps{Runner: runner, Sleep: func(time.Duration) {}, Random: bytes.NewReader(make([]byte, 64))}
+	res := enrollSSHHost(context.Background(), opts, "root@web-1", deps, hub.client(), io.Discard, io.Discard)
+	want := "cannot verify whether /etc/vulnfrog/agent.yaml exists on remote host (check sudo permissions)"
+	if res.State != "failed" || !strings.Contains(res.Error, want) {
+		t.Fatalf("config probe failure result = %+v, want error %q", res, want)
+	}
+	if len(runner.scpFiles) != 0 || len(runner.stdinSnapshot()) != 0 {
+		t.Fatalf("config probe failure mutated host: scp=%v stdin=%d", runner.scpFiles, len(runner.stdinSnapshot()))
+	}
+	if enrollSSHFindCall(runner.callsSnapshot(), "ssh", "VULNFROG_AGENT_INSTALL") >= 0 {
+		t.Fatalf("config probe failure installed binary")
+	}
+}
+
+func TestEnrollSSHRemoteEnvUpgradePubKeyFailsClosedWithoutWorkstationExpansion(t *testing.T) {
+	t.Setenv("VULNFROG_TEST_PUB", "/tmp/leaked-workstation-key")
+	existing := provisionExistingAgentYAML + "upgrade_pubkey: \"${VULNFROG_TEST_PUB}\"\n"
+	runner := newProvisionAgentRunner(existing)
+	opts := enrollSSHOptions{Targets: []string{"root@web-1"}, ServerURL: "https://hub.example.com", Upgrade: true, NoWait: true, provisionBound: true}
+	res := runProvisionEnrollHost(t, opts, runner)
+	if res.State != "failed" || !strings.Contains(res.Error, "environment variable expansion") {
+		t.Fatalf("remote env upgrade_pubkey result = %+v", res)
+	}
+	if strings.Contains(res.Error, "leaked-workstation-key") {
+		t.Fatalf("remote env upgrade_pubkey error leaked workstation value: %s", res.Error)
+	}
+	if len(runner.scpFiles) != 0 || len(runner.stdinSnapshot()) != 0 {
+		t.Fatalf("remote env upgrade_pubkey mutated host: scp=%v stdin=%d", runner.scpFiles, len(runner.stdinSnapshot()))
+	}
+	if deployFindText(runner.snapshot(), "VULNFROG_AGENT_INSTALL") >= 0 {
+		t.Fatalf("remote env upgrade_pubkey installed binary")
+	}
+}
+
+func TestAgentInstallScriptLocksUnitAndSensorMutations(t *testing.T) {
+	t.Parallel()
+	const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cases := []struct {
+		name string
+		spec agentInstallSpec
+	}{
+		{
+			name: "missing unit repair with SkipConfig",
+			spec: agentInstallSpec{
+				SkipConfig:           true,
+				SkipUnit:             false,
+				TimerAction:          timerPreserve,
+				ExpectedConfigSHA256: digest,
+			},
+		},
+		{
+			name: "sensor drop-in update with SkipConfig and SkipUnit",
+			spec: agentInstallSpec{
+				SkipConfig:           true,
+				SkipUnit:             true,
+				TimerAction:          timerPreserve,
+				ManageSensors:        true,
+				SkipSensors:          false,
+				EBPFEnabled:          true,
+				ExpectedConfigSHA256: digest,
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := agentInstallScript("/tmp/vf-stage", tc.spec)
+			for _, want := range []string{"flock -x /var/lib/vulnfrog-agent-upgrade/upgrade.lock", digest, "VULNFROG_AGENT_STAGE_LOCK"} {
+				if !strings.Contains(script, want) {
+					t.Fatalf("script missing %q:\n%s", want, script)
+				}
+			}
+			for _, sh := range []string{"sh", "bash"} {
+				cmd := exec.Command(sh, "-n")
+				cmd.Stdin = strings.NewReader(script)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("%s -n failed: %v\n%s", sh, err, out)
+				}
+			}
+		})
 	}
 }

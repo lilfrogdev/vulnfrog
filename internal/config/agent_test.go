@@ -4,8 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
 )
 
 func writeAgentYAML(t *testing.T, body string) string {
@@ -1196,5 +1199,243 @@ func TestLoadAgentConfigRejectsInvalidSharedPaths(t *testing.T) {
 				t.Fatalf("expected env validation error for %s=%q", tc.name, tc.value)
 			}
 		})
+	}
+}
+
+func indentPEMBlock(pemText string) string {
+	lines := strings.Split(strings.TrimSpace(pemText), "\n")
+	for i := range lines {
+		lines[i] = "    " + lines[i]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestAgentAutoUpgradeDefaults(t *testing.T) {
+	cfg := DefaultAgentConfig()
+	if cfg.AutoUpgrade {
+		t.Error("AutoUpgrade = true, want opt-in default false")
+	}
+	if cfg.AutoUpgradeWave != "standard" {
+		t.Errorf("AutoUpgradeWave = %q, want standard", cfg.AutoUpgradeWave)
+	}
+	if cfg.UpgradePubKey != "" || cfg.UpgradePubKeyConfigured {
+		t.Errorf("unexpected upgrade pubkey defaults: %q configured=%v", cfg.UpgradePubKey, cfg.UpgradePubKeyConfigured)
+	}
+}
+
+func TestLoadAgentConfigAutoUpgradeAndWave(t *testing.T) {
+	t.Setenv("VULNFROG_AUTO_UPGRADE_WAVE", "")
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, `
+agent:
+  auto_upgrade: true
+  auto_upgrade_wave: " Canary "
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AutoUpgrade || cfg.AutoUpgradeWave != "canary" {
+		t.Errorf("cfg = auto_upgrade:%v wave:%q", cfg.AutoUpgrade, cfg.AutoUpgradeWave)
+	}
+
+	cfg, err = LoadAgentConfig(writeAgentYAML(t, "agent:\n  auto_upgrade: true\n  auto_upgrade_wave: \"\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoUpgradeWave != "standard" {
+		t.Errorf("empty wave = %q, want standard", cfg.AutoUpgradeWave)
+	}
+
+	t.Setenv("VULNFROG_AUTO_UPGRADE", "false")
+	cfg, err = LoadAgentConfig(writeAgentYAML(t, "auto_upgrade: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoUpgrade {
+		t.Error("AutoUpgrade = true after kill switch false")
+	}
+	for _, off := range []string{"0", "no", "NO"} {
+		t.Setenv("VULNFROG_AUTO_UPGRADE", off)
+		cfg, err = LoadAgentConfig(writeAgentYAML(t, "auto_upgrade: true\n"))
+		if err != nil {
+			t.Fatalf("kill switch %q: %v", off, err)
+		}
+		if cfg.AutoUpgrade {
+			t.Errorf("AutoUpgrade = true after kill switch %q", off)
+		}
+	}
+	for _, on := range []string{"true", "1", "yes"} {
+		t.Setenv("VULNFROG_AUTO_UPGRADE", on)
+		_, err := LoadAgentConfig(writeAgentYAML(t, "auto_upgrade: false\n"))
+		if err == nil || err.Error() != "VULNFROG_AUTO_UPGRADE cannot enable auto_upgrade via environment; set auto_upgrade: true in agent.yaml" {
+			t.Errorf("enable via env %q error = %v", on, err)
+		}
+	}
+	t.Setenv("VULNFROG_AUTO_UPGRADE", "maybe")
+	if _, err := LoadAgentConfig(writeAgentYAML(t, "auto_upgrade: false\n")); err == nil {
+		t.Error("expected invalid VULNFROG_AUTO_UPGRADE bool error")
+	}
+	t.Setenv("VULNFROG_AUTO_UPGRADE", "")
+
+	t.Setenv("MY_WAVE", "late")
+	cfg, err = LoadAgentConfig(writeAgentYAML(t, "auto_upgrade_wave: \"${MY_WAVE}\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoUpgradeWave != "late" {
+		t.Errorf("expanded wave = %q, want late", cfg.AutoUpgradeWave)
+	}
+	t.Setenv("VULNFROG_AUTO_UPGRADE_WAVE", "CANARY")
+	cfg, err = LoadAgentConfig(writeAgentYAML(t, "auto_upgrade_wave: late\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoUpgradeWave != "canary" {
+		t.Errorf("env wave = %q, want canary", cfg.AutoUpgradeWave)
+	}
+	t.Setenv("VULNFROG_AUTO_UPGRADE_WAVE", "sometimes")
+	if _, err := LoadAgentConfig(writeAgentYAML(t, "auto_upgrade_wave: standard\n")); err == nil {
+		t.Error("expected invalid env wave rejection")
+	}
+	if _, err := ParseAgentConfigBytes([]byte("auto_upgrade_wave: often\n")); err == nil {
+		t.Error("expected invalid YAML wave rejection")
+	}
+}
+
+func TestLoadAgentConfigUpgradePubKey(t *testing.T) {
+	_, pubPEM, _, err := keymaterial.GenerateP256KeyPair("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock := strings.TrimSpace(string(pubPEM))
+
+	raw := []byte("agent:\n  upgrade_pubkey: |-\n" + indentPEMBlock(pemBlock) + "\n")
+	cfg, err := LoadAgentConfigFromBytesWithEnv(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.UpgradePubKeyConfigured || cfg.UpgradePubKey != pemBlock {
+		t.Errorf("inline PEM config: configured=%v pubkey=%q", cfg.UpgradePubKeyConfigured, cfg.UpgradePubKey)
+	}
+
+	t.Setenv("PUB_DIR", "/etc/vulnfrog")
+	cfg, err = LoadAgentConfigFromBytesWithEnv([]byte("upgrade_pubkey: ${PUB_DIR}/release.pub\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.UpgradePubKeyConfigured || cfg.UpgradePubKey != "/etc/vulnfrog/release.pub" {
+		t.Errorf("path config: configured=%v pubkey=%q", cfg.UpgradePubKeyConfigured, cfg.UpgradePubKey)
+	}
+
+	emptyCases := map[string]string{
+		"empty":      "upgrade_pubkey: \"\"\n",
+		"blank":      "upgrade_pubkey: \"   \"\n",
+		"null":       "upgrade_pubkey:\n",
+		"tilde":      "upgrade_pubkey: ~\n",
+		"unset_var":  "upgrade_pubkey: ${UNSET_UPGRADE_PUBKEY_FOR_TEST}\n",
+		"merge_null": "defaults: &d\n  upgrade_pubkey: null\nagent:\n  <<: *d\n",
+	}
+	for name, body := range emptyCases {
+		t.Run("empty_"+name, func(t *testing.T) {
+			_, err := LoadAgentConfigFromBytesWithEnv([]byte(body))
+			if err == nil || err.Error() != "agent: upgrade_pubkey is configured but empty" {
+				t.Fatalf("error = %v, want configured but empty", err)
+			}
+		})
+	}
+
+	invalidCases := map[string]string{
+		"relative":    "upgrade_pubkey: etc/release.pub\n",
+		"tmp":         "upgrade_pubkey: /tmp/release.pub\n",
+		"home":        "upgrade_pubkey: /home/user/release.pub\n",
+		"root":        "upgrade_pubkey: /root/release.pub\n",
+		"agent_state": "upgrade_pubkey: /var/lib/vulnfrog-agent/release.pub\n",
+		"hub_state":   "upgrade_pubkey: /var/lib/vulnfrog/release.pub\n",
+		"bad_pem":     "upgrade_pubkey: \"-----BEGIN PUBLIC KEY-----\\nbad\\n-----END PUBLIC KEY-----\"\n",
+		"dotdot":      "upgrade_pubkey: /etc/../tmp/release.pub\n",
+	}
+	for name, body := range invalidCases {
+		t.Run("invalid_"+name, func(t *testing.T) {
+			if _, err := LoadAgentConfigFromBytesWithEnv([]byte(body)); err == nil {
+				t.Fatalf("expected validation error for:\n%s", body)
+			}
+		})
+	}
+
+	t.Setenv("VULNFROG_RELEASE_PUBKEY", "/etc/vulnfrog/env-release.pub")
+	cfg, err = LoadAgentConfigFromBytesWithEnv([]byte("upgrade_pubkey: /etc/vulnfrog/yaml-release.pub\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.UpgradePubKeyConfigured || cfg.UpgradePubKey != "/etc/vulnfrog/env-release.pub" {
+		t.Errorf("env override: configured=%v pubkey=%q", cfg.UpgradePubKeyConfigured, cfg.UpgradePubKey)
+	}
+	for _, empty := range []string{"", "   "} {
+		t.Setenv("VULNFROG_RELEASE_PUBKEY", empty)
+		_, err := LoadAgentConfigFromBytesWithEnv([]byte("upgrade_pubkey: /etc/vulnfrog/yaml-release.pub\n"))
+		if err == nil || err.Error() != "agent: upgrade_pubkey is configured but empty" {
+			t.Errorf("empty env %q error = %v", empty, err)
+		}
+	}
+	t.Setenv("VULNFROG_RELEASE_PUBKEY", "/etc/vulnfrog/env-release.pub")
+	if err := os.Unsetenv("VULNFROG_RELEASE_PUBKEY"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadAgentConfigFromBytesWithEnv([]byte("server_url: https://hub.example\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UpgradePubKeyConfigured || cfg.UpgradePubKey != "" {
+		t.Errorf("unset pubkey: configured=%v pubkey=%q", cfg.UpgradePubKeyConfigured, cfg.UpgradePubKey)
+	}
+}
+
+func TestValidatorsAutoUpgradeWaveAndPubKey(t *testing.T) {
+	for raw, want := range map[string]string{"canary": "canary", " Standard ": "standard", "LATE": "late"} {
+		got, err := ValidateAutoUpgradeWave(raw)
+		if err != nil || got != want {
+			t.Errorf("ValidateAutoUpgradeWave(%q) = %q, %v", raw, got, err)
+		}
+	}
+	for _, raw := range []string{"", "   ", "nightly"} {
+		if _, err := ValidateAutoUpgradeWave(raw); err == nil {
+			t.Errorf("ValidateAutoUpgradeWave(%q) unexpectedly succeeded", raw)
+		}
+	}
+	gotPath, err := ValidateUpgradePubKey(" /etc/vulnfrog//release.pub ")
+	if err != nil || gotPath != "/etc/vulnfrog/release.pub" {
+		t.Errorf("ValidateUpgradePubKey path = %q, %v", gotPath, err)
+	}
+	_, pubPEM, _, err := keymaterial.GenerateP256KeyPair("validator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotPEM, err := ValidateUpgradePubKey(" \n" + string(pubPEM) + " ")
+	if err != nil || gotPEM != strings.TrimSpace(string(pubPEM)) {
+		t.Errorf("ValidateUpgradePubKey PEM = %q, %v", gotPEM, err)
+	}
+	for _, raw := range []string{"", "   ", "/tmp/release.pub", "/root/release.pub", "relative.pub", "not-a-pem"} {
+		if _, err := ValidateUpgradePubKey(raw); err == nil {
+			t.Errorf("ValidateUpgradePubKey(%q) unexpectedly succeeded", raw)
+		}
+	}
+}
+
+func TestLoadAgentConfigFromBytesWithEnvAppliesEnv(t *testing.T) {
+	t.Setenv("VULNFROG_AUTO_UPGRADE", "false")
+	t.Setenv("VULNFROG_AUTO_UPGRADE_WAVE", "late")
+	raw := []byte("agent:\n  auto_upgrade: true\n  server_url: https://hub.example\n")
+	cfg, err := LoadAgentConfigFromBytesWithEnv(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoUpgrade || cfg.AutoUpgradeWave != "late" || cfg.ServerURL != "https://hub.example" {
+		t.Errorf("cfg = auto_upgrade:%v wave:%q server:%q", cfg.AutoUpgrade, cfg.AutoUpgradeWave, cfg.ServerURL)
+	}
+	fileCfg, err := LoadAgentConfig(writeAgentYAML(t, string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg, fileCfg) {
+		t.Errorf("bytes loader differs from file loader: %+v vs %+v", cfg, fileCfg)
 	}
 }

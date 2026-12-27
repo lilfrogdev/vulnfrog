@@ -22,20 +22,23 @@ import (
 const testInstallAgentName = "vulnfrog-agent-linux-amd64"
 
 type installHarness struct {
-	t           *testing.T
-	root        string
-	configDir   string
-	configFile  string
-	stateDir    string
-	tokenFile   string
-	binPath     string
-	unitPath    string
-	dropinDir   string
-	sensorsUnit string
-	shimDir     string
-	toolDir     string
-	tmpDir      string
-	scriptPath  string
+	t               *testing.T
+	root            string
+	configDir       string
+	configFile      string
+	stateDir        string
+	tokenFile       string
+	binPath         string
+	unitPath        string
+	upgradeUnit     string
+	upgradeTimer    string
+	upgradeStateDir string
+	dropinDir       string
+	sensorsUnit     string
+	shimDir         string
+	toolDir         string
+	tmpDir          string
+	scriptPath      string
 }
 
 func renderInstallScript(t *testing.T) string {
@@ -70,16 +73,19 @@ func newInstallHarness(t *testing.T) *installHarness {
 	t.Helper()
 	root := t.TempDir()
 	h := &installHarness{
-		t:         t,
-		root:      root,
-		configDir: filepath.Join(root, "config"),
-		stateDir:  filepath.Join(root, "state"),
-		binPath:   filepath.Join(root, "bin", "vulnfrog-agent"),
-		unitPath:  filepath.Join(root, "systemd", "vulnfrog-agent.service"),
-		dropinDir: filepath.Join(root, "systemd", "vulnfrog-agent.service.d"),
-		shimDir:   filepath.Join(root, "shim"),
-		toolDir:   filepath.Join(root, "tools"),
-		tmpDir:    filepath.Join(root, "tmp"),
+		t:               t,
+		root:            root,
+		configDir:       filepath.Join(root, "config"),
+		stateDir:        filepath.Join(root, "state"),
+		binPath:         filepath.Join(root, "bin", "vulnfrog-agent"),
+		unitPath:        filepath.Join(root, "systemd", "vulnfrog-agent.service"),
+		upgradeUnit:     filepath.Join(root, "systemd", "vulnfrog-agent-upgrade.service"),
+		upgradeTimer:    filepath.Join(root, "systemd", "vulnfrog-agent-upgrade.timer"),
+		upgradeStateDir: filepath.Join(root, "upgrade-state"),
+		dropinDir:       filepath.Join(root, "systemd", "vulnfrog-agent.service.d"),
+		shimDir:         filepath.Join(root, "shim"),
+		toolDir:         filepath.Join(root, "tools"),
+		tmpDir:          filepath.Join(root, "tmp"),
 	}
 	h.configFile = filepath.Join(h.configDir, "agent.yaml")
 	h.tokenFile = filepath.Join(h.stateDir, "agent.token")
@@ -98,6 +104,9 @@ func newInstallHarness(t *testing.T) *installHarness {
 	repls := [][2]string{
 		{"SENSORS_UNIT=/etc/systemd/system/vulnfrog-agent.service.d/sensors.conf", "SENSORS_UNIT=" + shQuoteTest(h.sensorsUnit)},
 		{"DROPIN_DIR=/etc/systemd/system/vulnfrog-agent.service.d", "DROPIN_DIR=" + shQuoteTest(h.dropinDir)},
+		{"UPGRADE_UNIT=/etc/systemd/system/vulnfrog-agent-upgrade.service", "UPGRADE_UNIT=" + shQuoteTest(h.upgradeUnit)},
+		{"UPGRADE_TIMER=/etc/systemd/system/vulnfrog-agent-upgrade.timer", "UPGRADE_TIMER=" + shQuoteTest(h.upgradeTimer)},
+		{"UPGRADE_STATE_DIR=/var/lib/vulnfrog-agent-upgrade", "UPGRADE_STATE_DIR=" + shQuoteTest(h.upgradeStateDir)},
 		{"UNIT=/etc/systemd/system/vulnfrog-agent.service", "UNIT=" + shQuoteTest(h.unitPath)},
 		{"CONFIG_FILE=/etc/vulnfrog/agent.yaml", "CONFIG_FILE=" + shQuoteTest(h.configFile)},
 		{"CONFIG_DIR=/etc/vulnfrog", "CONFIG_DIR=" + shQuoteTest(h.configDir)},
@@ -128,8 +137,8 @@ func writeTestExec(t *testing.T, path, content string) {
 func populateToolDir(t *testing.T, dir string) {
 	t.Helper()
 	for _, name := range []string{
-		"awk", "cat", "chmod", "cmp", "cp", "dirname", "grep", "head", "install",
-		"mkdir", "mktemp", "mv", "rm", "sed", "sh", "sha256sum", "shasum", "sleep", "tr", "uname", "wc",
+		"awk", "base64", "cat", "chmod", "cmp", "cp", "dirname", "flock", "grep", "head", "install",
+		"mkdir", "mktemp", "mv", "rm", "sed", "sh", "sha256sum", "shasum", "sleep", "timeout", "tr", "uname", "wc",
 	} {
 		target, err := exec.LookPath(name)
 		if err != nil {
@@ -783,9 +792,13 @@ func writeGNUWgetShim(t *testing.T, dir string) {
 		"    echo 'wget shim: unsupported scheme' >&2; exit 1\n" +
 		"    ;;\n" +
 		"esac\n" +
-		"hdr=\"${dest}.hdr.$$\"\n" +
+		"hdr=$(mktemp)\n" +
 		": > \"$hdr\"\n" +
-		shQuoteTest(realCurl) + " -sS -D \"$hdr\" -o \"$dest\" \"$url\" >/dev/null 2>&1\n" +
+		"if [ \"$dest\" = \"-\" ]; then\n" +
+		"  " + shQuoteTest(realCurl) + " -sS -D \"$hdr\" \"$url\" 2>/dev/null\n" +
+		"else\n" +
+		"  " + shQuoteTest(realCurl) + " -sS -D \"$hdr\" -o \"$dest\" \"$url\" >/dev/null 2>&1\n" +
+		"fi\n" +
 		"status=$(awk 'tolower($1) ~ /^http\\// { c=$2 } END { print c }' \"$hdr\" | tr -d '\\r')\n" +
 		"cat \"$hdr\" >&2\n" +
 		"rm -f \"$hdr\"\n" +
@@ -995,6 +1008,37 @@ func TestInstallScriptWgetHardening(t *testing.T) {
 		if evilHits != 0 {
 			t.Fatalf("downgraded target was fetched %d time(s)", evilHits)
 		}
+	})
+
+	t.Run("gnu wget without timeout fails closed", func(t *testing.T) {
+		t.Parallel()
+		h := newInstallHarness(t)
+		h.precreateToken()
+		writeGNUWgetShim(t, h.shimDir)
+		_ = os.Remove(filepath.Join(h.toolDir, "timeout"))
+		out, err := h.run([]string{"--download-url", "https://dl.example.com/vulnfrog"}, h.restrictedPath(), "")
+		assertInstallFailed(t, out, err, h.binPath, "requires timeout")
+	})
+
+	t.Run("gnu wget bounds streamed response size", func(t *testing.T) {
+		t.Parallel()
+		h := newInstallHarness(t)
+		h.precreateToken()
+		writeGNUWgetShim(t, h.shimDir)
+		good := []byte("#!/bin/sh\necho wget-bounded\n")
+		tlsSrv := newTestTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/SHA256SUMS":
+				_, _ = w.Write([]byte(strings.Repeat("a", 400000)))
+			case "/" + testInstallAgentName:
+				_, _ = w.Write(good)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		caFile := writeTLSCert(t, tlsSrv)
+		out, err := h.run([]string{"--download-url", tlsSrv.URL}, h.restrictedPath(), caFile)
+		assertInstallFailed(t, out, err, h.binPath, "download exceeded size limit")
 	})
 }
 

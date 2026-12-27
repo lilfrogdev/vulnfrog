@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"maps"
@@ -97,6 +98,23 @@ func InstallScriptFlags(spec config.AgentProvisionSpec) ([]string, error) {
 			}
 		}
 	}
+	if v.AutoUpgrade != nil {
+		if *v.AutoUpgrade {
+			flags = append(flags, "--enable-auto-upgrade")
+		} else {
+			flags = append(flags, "--enable-auto-upgrade=false")
+		}
+	}
+	if v.AutoUpgradeWave != nil {
+		addQ("--upgrade-wave", " ", *v.AutoUpgradeWave)
+	}
+	if v.UpgradePubKey != nil {
+		if strings.Contains(*v.UpgradePubKey, "-----BEGIN ") {
+			addQ("--upgrade-pubkey-b64", " ", base64.StdEncoding.EncodeToString([]byte(*v.UpgradePubKey)))
+		} else {
+			addQ("--upgrade-pubkey", " ", *v.UpgradePubKey)
+		}
+	}
 	if v.ReplaceConfig {
 		flags = append(flags, "--replace-agent-config")
 	}
@@ -114,6 +132,9 @@ STATE_DIR=/var/lib/vulnfrog-agent
 TOKEN_FILE=/var/lib/vulnfrog-agent/agent.token
 BIN=/usr/local/bin/vulnfrog-agent
 UNIT=/etc/systemd/system/vulnfrog-agent.service
+UPGRADE_UNIT=/etc/systemd/system/vulnfrog-agent-upgrade.service
+UPGRADE_TIMER=/etc/systemd/system/vulnfrog-agent-upgrade.timer
+UPGRADE_STATE_DIR=/var/lib/vulnfrog-agent-upgrade
 DROPIN_DIR=/etc/systemd/system/vulnfrog-agent.service.d
 SENSORS_UNIT=/etc/systemd/system/vulnfrog-agent.service.d/sensors.conf
 NL=$(printf '\n_')
@@ -122,9 +143,16 @@ CR=$(printf '\r')
 TMP_FILE=""
 CHECKSUM_TMP=""
 BUNDLE_TMP=""
+SIG_TMP=""
+KEY_TMP=""
+KEY_B64_TMP=""
+KEY_DER_TMP=""
+PUBKEY_B64_TMP=""
 STAGE_BIN=""
 TMP_CFG=""
 TMP_UNIT=""
+TMP_UPGRADE_UNIT=""
+TMP_UPGRADE_TIMER=""
 TMP_DROPIN=""
 HDR_TMP=""
 die() {
@@ -132,7 +160,7 @@ die() {
     exit 1
 }
 cleanup() {
-    for tmp in "$TMP_FILE" "$CHECKSUM_TMP" "$BUNDLE_TMP" "$STAGE_BIN" "$TMP_CFG" "$TMP_UNIT" "$TMP_DROPIN" "$HDR_TMP"; do
+    for tmp in "$TMP_FILE" "$CHECKSUM_TMP" "$BUNDLE_TMP" "$SIG_TMP" "$KEY_TMP" "$KEY_B64_TMP" "$KEY_DER_TMP" "$PUBKEY_B64_TMP" "$STAGE_BIN" "$TMP_CFG" "$TMP_UNIT" "$TMP_UPGRADE_UNIT" "$TMP_UPGRADE_TIMER" "$TMP_DROPIN" "$HDR_TMP"; do
         [ -z "$tmp" ] || rm -f "$tmp"
     done
 }
@@ -249,6 +277,535 @@ except Exception: sys.exit(1)' "$1"
     END { N = length(buf); p = 1; bd = 1; bi[1] = -1; bs[1] = "root"
       while (p <= N && !bad) { ind = 0; while (p <= N && (substr(buf, p, 1) == " " || substr(buf, p, 1) == "\t")) { ind++; p++ }; if (p > N) break; c = substr(buf, p, 1); if (c == "\n" || c == "#") { p = eol(p); continue }; while (bd > 1 && ind <= bi[bd]) bd--; ctx = bs[bd]; while (c == "-" && (p == N || substr(buf, p + 1, 1) ~ /[ \t\n\r]/)) { bd++; bi[bd] = ind; bs[bd] = "other"; ctx = "other"; ind++; p++; while (p <= N && (substr(buf, p, 1) == " " || substr(buf, p, 1) == "\t")) { ind++; p++ }; c = substr(buf, p, 1) }; if (p > N || c == "\n" || c == "#") { p = eol(p); continue }; if (c == "|" || c == ">") { p = skipblk(eol(p), bi[bd]); continue }; if (c == "}" || c == "]") { bad = 1; break }; if (c == "{") { p = fm(p, ctx); p = eol(p); continue }; if (c == "[") { p = skipseq(p); p = eol(p); continue }; p = rd(p, 1); k = rv; if (!rq && k == "<<") { bad = 1; break }; p = ws(p, 0); if (substr(buf, p, 1) != ":") { p = eol(p); continue }; p = ws(p + 1, 0); c = substr(buf, p, 1); if (c == "\n" || c == "#" || c == "") { bd++; bi[bd] = ind; bs[bd] = child(ctx, k); p = eol(p); continue }; if (c == "|" || c == ">") { p = skipblk(eol(p), ind); continue }; if (c == "{") { p = fm(p, child(ctx, k)); p = eol(p); continue }; if (c == "[") { p = skipseq(p); p = eol(p); continue }; p = rd(p, 0); rec(ctx, k, rv, rq); p = eol(p) }
       if (bad) exit 1; base = seen_agent ? "agent" : "root"; e = S[base ".runtime:enabled"] ? V[base ".runtime:enabled"] : V[base ":ebpf_enabled"]; l = S[base ".logs:enabled"] ? V[base ".logs:enabled"] : V[base ":logs_enabled"]; printf "ebpf=%d logs=%d\n", (e ? 1 : 0), (l ? 1 : 0) }' "$1"
+}
+detect_existing_upgrade_policy() {
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+        python3 -c 'import re,sys,yaml
+try:
+ if hasattr(yaml,"SafeLoader"):
+  class L(yaml.SafeLoader):
+   def compose_node(self,parent,index):
+    if self.check_event(yaml.AliasEvent): raise ValueError("alias")
+    ev=self.peek_event()
+    if getattr(ev,"anchor",None): raise ValueError("anchor")
+    return super().compose_node(parent,index)
+   def construct_mapping(self,node,deep=False):
+    if isinstance(node,yaml.MappingNode):
+     seen=set()
+     for k,v in node.value:
+      if isinstance(k,yaml.ScalarNode):
+       if k.tag=="tag:yaml.org,2002:merge" or k.value=="<<": raise ValueError("merge")
+       if k.value in seen: raise ValueError("duplicate")
+       seen.add(k.value)
+    return super().construct_mapping(node,deep)
+   def construct_yaml_bool(self,node):
+    v=node.value
+    if v in ("true","True","TRUE"): return True
+    if v in ("false","False","FALSE"): return False
+    raise ValueError("bool")
+  L.add_constructor("tag:yaml.org,2002:bool",L.construct_yaml_bool)
+  L.yaml_implicit_resolvers={k:[r for r in v if r[0]!="tag:yaml.org,2002:bool"] for k,v in L.yaml_implicit_resolvers.items()}
+  L.add_implicit_resolver("tag:yaml.org,2002:bool",re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),list("tTfF"))
+  d=yaml.load(open(sys.argv[1],encoding="utf-8-sig"),Loader=L)
+ else:
+  d=yaml.safe_load(open(sys.argv[1],encoding="utf-8-sig"))
+ if d is None: d={}
+ if not isinstance(d,dict): sys.exit(1)
+ a=d.get("agent"); m=a if isinstance(a,dict) else d
+ au=m.get("auto_upgrade")
+ if au is None: au=False
+ if not isinstance(au,bool): sys.exit(1)
+ kind="none"; pk=""
+ if "upgrade_pubkey" in m:
+  raw=m.get("upgrade_pubkey")
+  if not isinstance(raw,str): sys.exit(1)
+  raw=raw.strip()
+  if raw == "": sys.exit(1)
+  pk=raw
+  kind="pem" if "-----BEGIN " in raw else "path"
+ print("auto=%d" % int(au))
+ print("pubkey=%s" % kind)
+ if kind != "none": print(pk)
+except Exception: sys.exit(1)' "$1"
+        return $?
+    fi
+    LC_ALL=C awk -v bom="$(printf '\357\273\277')" '
+    { if (NR == 1 && bom != "" && substr($0, 1, length(bom)) == bom) $0 = substr($0, length(bom) + 1); sub(/\r$/, ""); buf = buf $0 "\n" }
+    function eol(p) { while (p <= N && substr(buf, p, 1) != "\n") p++; return (p <= N) ? p + 1 : N + 1 }
+    function skip_hspace(p,    c) { while (p <= N) { c = substr(buf, p, 1); if (c == " " || c == "\t") { p++; continue } break } return p }
+    function ws(p, nl,    c) { while (p <= N) { c = substr(buf, p, 1); if (c == " " || c == "\t" || (nl && (c == "\n" || c == "\r"))) { p++; continue } if (nl && c == "#") { p = eol(p); continue } break } return p }
+    function qe(p, q, ek,    c, nx) { p++; while (p <= N) { c = substr(buf, p, 1); if (c == "\n") { bad = 1; return 0 } if (q == "\"" && c == "\\") { if (ek) { bad = 1; return 0 }; if (p >= N) { bad = 1; return 0 }; nx = substr(buf, p + 1, 1); if (nx == "\"" || nx == "\\" || nx == "/" || nx == "n" || nx == "r" || nx == "t") { p += 2; continue } bad = 1; return 0 } if (c == q) return p + 1; p++ } bad = 1; return 0 }
+    function unesc(v,    out, i, c, nx) { out = ""; for (i = 1; i <= length(v); i++) { c = substr(v, i, 1); if (c == "\\" && i < length(v)) { nx = substr(v, i + 1, 1); if (nx == "n") { out = out "\n"; i++; continue } if (nx == "r") { out = out "\r"; i++; continue } if (nx == "t") { out = out "\t"; i++; continue } if (nx == "\\" || nx == "\"" || nx == "/") { out = out nx; i++; continue } } out = out c } return out }
+    function expecting(ctx, k) { return (ctx == "root" || ctx == "agent") && (k == "auto_upgrade" || k == "upgrade_pubkey") }
+    function child_ctx(ctx, k) { if (ctx == "root" && k == "agent") return "agent"; return "other" }
+    function mark_key(mid, k,    id) {
+        id = mid SUBSEP k
+        if (KDUP[id]) { bad = 1; return 0 }
+        KDUP[id] = 1
+        return 1
+    }
+    function record_value(ctx, k, v, quoted) {
+        if (!expecting(ctx, k)) return
+        if (k == "auto_upgrade") {
+            if (quoted) { bad = 1; return }
+            if (v == "true" || v == "True" || v == "TRUE") { SA[ctx] = 1; VA[ctx] = 1; return }
+            if (v == "false" || v == "False" || v == "FALSE" || v == "" || v == "~" || v == "null" || v == "Null" || v == "NULL") { SA[ctx] = 1; VA[ctx] = 0; return }
+            bad = 1; return
+        }
+        if (!quoted) {
+            if (v == "" || v == "~" || v == "null" || v == "Null" || v == "NULL" || v == "true" || v == "True" || v == "TRUE" || v == "false" || v == "False" || v == "FALSE") { bad = 1; return }
+            if (v ~ /^[-+]?[0-9]/ || v ~ /^[-+]?[.][0-9]/) { bad = 1; return }
+            if (v ~ /[ \t]/) { bad = 1; return }
+        }
+        SP[ctx] = 1; VP[ctx] = v
+    }
+    function finish_scalar_line(p,    c) { while (p <= N) { c = substr(buf, p, 1); if (c == " " || c == "\t" || c == "\r") { p++; continue } if (c == "#") { return eol(p) } if (c == "\n") return p + 1; bad = 1; return p } return N + 1 }
+    function ensure_no_deeper(p, base,    q, ls, ind, c) {
+        q = p
+        while (q <= N) {
+            ls = q; ind = 0
+            while (q <= N && substr(buf, q, 1) == " ") { ind++; q++ }
+            if (q <= N && substr(buf, q, 1) == "\t") { bad = 1; return q }
+            if (q > N) return N + 1
+            c = substr(buf, q, 1)
+            if (c == "\r" || c == "\n") { q = eol(q); continue }
+            if (c == "#") { q = eol(q); continue }
+            if (ind > base) { bad = 1; return ls }
+            return ls
+        }
+        return N + 1
+    }
+    function peek_content(start,    q, ind, c) {
+        q = start
+        while (q <= N) {
+            ind = 0
+            while (q <= N && substr(buf, q, 1) == " ") { ind++; q++ }
+            if (q <= N && substr(buf, q, 1) == "\t") { bad = 1; return N + 1 }
+            if (q > N) return N + 1
+            c = substr(buf, q, 1)
+            if (c == "\r" || c == "\n") { q++; continue }
+            if (c == "#") { q = eol(q); continue }
+            PL_START = q; PL_IND = ind
+            return q
+        }
+        return N + 1
+    }
+    function read_key(p, infl,    c, e, qpos, st, k) {
+        RK = ""; RQ = 0; RK_FOUND = 0
+        c = substr(buf, p, 1)
+        if (c == "\"" || c == "\047") {
+            e = qe(p, c, 1); if (!e) return N + 1
+            qpos = e; e = skip_hspace(e)
+            if (substr(buf, e, 1) != ":") return 0
+            if (!infl && (e >= N || substr(buf, e + 1, 1) !~ /[ \t\n\r]/)) { bad = 1; return N + 1 }
+            k = substr(buf, p + 1, qpos - p - 2)
+            if (k == "<<") { bad = 1; return N + 1 }
+            RK = k; RQ = 1; RK_FOUND = 1; return e + 1
+        }
+        if (c == "&" || c == "*" || c == "!" || c == "{" || c == "[" || c == "}" || c == "]" || c == "," || c == "?" || c == "|" || c == ">") { bad = 1; return N + 1 }
+        st = p
+        while (p <= N) {
+            c = substr(buf, p, 1)
+            if (c == "\n" || c == "\r") return 0
+            if (c == "#" && (p == st || substr(buf, p - 1, 1) ~ /[ \t]/)) return 0
+            if (c == ":" && (p >= N || substr(buf, p + 1, 1) ~ /[ \t\n\r]/)) break
+            if (infl && (c == "," || c == "}" || c == "]")) return 0
+            if (!infl && (c == "{" || c == "[")) { bad = 1; return N + 1 }
+            p++
+        }
+        if (p > N || substr(buf, p, 1) != ":") return 0
+        k = substr(buf, st, p - st); sub(/[ \t]+$/, "", k)
+        if (k == "" || k == "<<") { bad = 1; return N + 1 }
+        RK = k; RQ = 0; RK_FOUND = 1
+        return p + 1
+    }
+    function read_plain_scalar_block(p,    st, c, v) {
+        st = p
+        while (p <= N) {
+            c = substr(buf, p, 1)
+            if (c == "\n" || c == "\r") break
+            if (c == "#" && (p == st || substr(buf, p - 1, 1) ~ /[ \t]/)) break
+            if (c == ":" && (p >= N || substr(buf, p + 1, 1) ~ /[ \t\n\r]/)) { bad = 1; return p }
+            p++
+        }
+        v = substr(buf, st, p - st); sub(/[ \t]+$/, "", v)
+        p = finish_scalar_line(p)
+        RV = v; RQ = 0
+        return p
+    }
+    function parse_block_header(p,    c, d, chomp, explicit) {
+        c = substr(buf, p, 1)
+        if (c != "|" && c != ">") { bad = 1; return p }
+        BLK_MARK = c; p++; chomp = 0; explicit = 0
+        while (p <= N) {
+            d = substr(buf, p, 1)
+            if (d == "+" || d == "-") { if (chomp) { bad = 1; return p }; chomp = 1; p++; continue }
+            if (d >= "1" && d <= "9") { if (explicit) { bad = 1; return p }; explicit = 1; p++; continue }
+            break
+        }
+        p = skip_hspace(p)
+        if (p > N) return N + 1
+        d = substr(buf, p, 1)
+        if (d == "#") return eol(p)
+        if (d == "\n" || d == "\r") return p + 1
+        bad = 1; return p
+    }
+    function collect_block(p, base,    ls, e, raw, ind, arr, n, minind, out, i) {
+        n = 0; minind = -1
+        while (p <= N) {
+            ls = p; e = p; while (e <= N && substr(buf, e, 1) != "\n") e++
+            raw = substr(buf, p, e - p); sub(/\r$/, "", raw)
+            ind = 0; while (ind < length(raw) && substr(raw, ind + 1, 1) == " ") ind++
+            if (ind < length(raw) && substr(raw, ind + 1, 1) == "\t") { bad = 1; return ls }
+            if (raw ~ /^[ ]*$/) { arr[++n] = ""; p = (e <= N) ? e + 1 : N + 1; continue }
+            if (ind <= base) break
+            if (minind < 0) minind = ind
+            if (ind < minind) { bad = 1; return ls }
+            arr[++n] = substr(raw, minind + 1)
+            p = (e <= N) ? e + 1 : N + 1
+        }
+        while (n > 0 && arr[n] == "") n--
+        out = ""; for (i = 1; i <= n; i++) out = (i == 1) ? arr[i] : (out "\n" arr[i])
+        BLKV = out
+        return p
+    }
+    function fm(p, ctx,    mid, c, kp, k, child, e, v, start, expect_key) {
+        mid = ++mseq
+        p++; expect_key = 1
+        while (p <= N && !bad) {
+            p = ws(p, 1)
+            if (p > N) { bad = 1; return N + 1 }
+            c = substr(buf, p, 1)
+            if (c == "}") return p + 1
+            if (!expect_key) { if (c == ",") { p++; expect_key = 1; continue }; bad = 1; return p }
+            if (c == ",") { bad = 1; return p }
+            if (c == "&" || c == "*" || c == "!" || c == "{" || c == "[" || c == "]" || c == "|" || c == ">") { bad = 1; return p }
+            kp = read_key(p, 1); if (bad) return kp
+            if (!RK_FOUND) { bad = 1; return p }
+            if (!mark_key(mid, RK)) return p
+            k = RK; p = kp; p = ws(p, 1)
+            if (p > N) { bad = 1; return p }
+            c = substr(buf, p, 1); child = child_ctx(ctx, k)
+            if (c == "," || c == "}") { record_value(ctx, k, "", 0); if (c == "}") return p + 1; p++; expect_key = 1; continue }
+            if (c == "{") { if (expecting(ctx, k)) { bad = 1; return p }; if (child == "agent") seen_agent = 1; p = fm(p, child); if (bad) return p; expect_key = 0; continue }
+            if (c == "[") { if (expecting(ctx, k)) { bad = 1; return p }; p = skipseq(p); if (bad) return p; expect_key = 0; continue }
+            if (c == "|" || c == ">") { bad = 1; return p }
+            if (c == "\"" || c == "\047") { e = qe(p, c, 0); if (!e) return N + 1; v = substr(buf, p + 1, e - p - 2); if (c == "\"") v = unesc(v); record_value(ctx, k, v, 1); p = e; expect_key = 0; continue }
+            if (c == "&" || c == "*" || c == "!" || c == "]" || c == "}") { bad = 1; return p }
+            start = p
+            while (p <= N) {
+                c = substr(buf, p, 1)
+                if (c == "," || c == "}" || c == "]") break
+                if (c == "#" && (p == start || substr(buf, p - 1, 1) ~ /[ \t\n\r]/)) break
+                if (c == "\n" || c == "\r") break
+                if (c == ":" && (p >= N || substr(buf, p + 1, 1) ~ /[ \t\n\r,}\]]/)) { bad = 1; return p }
+                p++
+            }
+            v = substr(buf, start, p - start); sub(/[ \t]+$/, "", v)
+            if (v == "") { bad = 1; return p }
+            record_value(ctx, k, v, 0)
+            expect_key = 0
+        }
+        bad = 1; return N + 1
+    }
+    function skipseq(p,    c, e, start, expect_val, have) {
+        p++; expect_val = 1; have = 0
+        while (p <= N && !bad) {
+            p = ws(p, 1)
+            if (p > N) { bad = 1; return N + 1 }
+            c = substr(buf, p, 1)
+            if (c == "]") { if (expect_val == 1 && have) { bad = 1; return p }; return p + 1 }
+            if (!expect_val) { if (c == ",") { p++; expect_val = 1; continue }; bad = 1; return p }
+            if (c == ",") { bad = 1; return p }
+            if (c == "[") { p = skipseq(p); if (bad) return p; have = 1; expect_val = 0; continue }
+            if (c == "{") { p = fm(p, "other"); if (bad) return p; have = 1; expect_val = 0; continue }
+            if (c == "&" || c == "*" || c == "!" || c == "|" || c == ">") { bad = 1; return p }
+            if (c == "\"" || c == "\047") { e = qe(p, c, 0); if (!e) return N + 1; p = e; have = 1; expect_val = 0; continue }
+            start = p
+            while (p <= N) {
+                c = substr(buf, p, 1)
+                if (c == "," || c == "]" || c == "[") break
+                if (c == "}" || c == "{") { bad = 1; return p }
+                if (c == "#" && (p == start || substr(buf, p - 1, 1) ~ /[ \t\n\r]/)) break
+                if (c == "\n" || c == "\r") break
+                if (c == ":" && (p >= N || substr(buf, p + 1, 1) ~ /[ \t\n\r,}\]]/)) { bad = 1; return p }
+                if ((c == "&" || c == "*" || c == "!") && (p == start || substr(buf, p - 1, 1) ~ /[ \t\n\r,\[]/)) { bad = 1; return p }
+                p++
+            }
+            if (p == start) { bad = 1; return p }
+            have = 1; expect_val = 0
+        }
+        bad = 1; return N + 1
+    }
+    function parse_block_key_value(p, ind, ctx, k,    c, c2, e, v, np) {
+        p = skip_hspace(p)
+        c = (p <= N) ? substr(buf, p, 1) : ""
+        if (c == "\r") c = ""
+        if (c == "\n") { p = p + 1; c = "" }
+        else if (c == "#") { p = eol(p); c = "" }
+        if (c == "") {
+            if (expecting(ctx, k)) {
+                if (peek_content(p) > N || PL_IND <= ind) { record_value(ctx, k, "", 0); return p }
+                c2 = substr(buf, PL_START, 1)
+                if (c2 == "-" && (PL_START == N || substr(buf, PL_START + 1, 1) ~ /[ \t\n\r]/)) { bad = 1; return PL_START }
+                if (c2 == "?" && (PL_START == N || substr(buf, PL_START + 1, 1) ~ /[ \t\n\r]/)) { bad = 1; return PL_START }
+                if (c2 == "{" || c2 == "[" || c2 == "&" || c2 == "*" || c2 == "!") { bad = 1; return PL_START }
+                if (c2 == "|" || c2 == ">") {
+                    if (k == "auto_upgrade" || c2 == ">") { bad = 1; return PL_START }
+                    np = parse_block_header(PL_START); if (bad) return np
+                    np = collect_block(np, ind); if (bad) return np
+                    SP[ctx] = 1; VP[ctx] = BLKV; return np
+                }
+                if (c2 == "\"" || c2 == "\047") {
+                    e = qe(PL_START, c2, 0); if (!e) return N + 1
+                    v = substr(buf, PL_START + 1, e - PL_START - 2); if (c2 == "\"") v = unesc(v)
+                    np = finish_scalar_line(e); if (bad) return np
+                    record_value(ctx, k, v, 1); if (bad) return np
+                    return ensure_no_deeper(np, ind)
+                }
+                np = read_plain_scalar_block(PL_START); if (bad) return np
+                v = RV; record_value(ctx, k, v, 0); if (bad) return np
+                return ensure_no_deeper(np, ind)
+            }
+            bd++; bi[bd] = ind; bs[bd] = child_ctx(ctx, k); bid[bd] = ++mseq
+            return p
+        }
+        if (expecting(ctx, k)) {
+            if (c == "&" || c == "*" || c == "!" || c == "{" || c == "[" || c == "}" || c == "]" || c == ",") { bad = 1; return p }
+            if (c == "|" || c == ">") {
+                if (k == "auto_upgrade" || c == ">") { bad = 1; return p }
+                np = parse_block_header(p); if (bad) return np
+                np = collect_block(np, ind); if (bad) return np
+                SP[ctx] = 1; VP[ctx] = BLKV; return np
+            }
+            if (c == "\"" || c == "\047") {
+                e = qe(p, c, 0); if (!e) return N + 1
+                v = substr(buf, p + 1, e - p - 2); if (c == "\"") v = unesc(v)
+                np = finish_scalar_line(e); if (bad) return np
+                record_value(ctx, k, v, 1); if (bad) return np
+                return ensure_no_deeper(np, ind)
+            }
+            np = read_plain_scalar_block(p); if (bad) return np
+            v = RV; record_value(ctx, k, v, 0); if (bad) return np
+            return ensure_no_deeper(np, ind)
+        }
+        if (c == "&" || c == "*" || c == "!" || c == "}" || c == "]" || c == ",") { bad = 1; return p }
+        if (c == "|" || c == ">") { np = parse_block_header(p); if (bad) return np; return collect_block(np, ind) }
+        if (c == "{" || c == "[") {
+            if (c == "{") { if (child_ctx(ctx, k) == "agent") seen_agent = 1; np = fm(p, child_ctx(ctx, k)) } else np = skipseq(p)
+            if (bad) return np
+            np = finish_scalar_line(np); if (bad) return np
+            return ensure_no_deeper(np, ind)
+        }
+        if (c == "\"" || c == "\047") { e = qe(p, c, 0); if (!e) return N + 1; np = finish_scalar_line(e); if (bad) return np; return ensure_no_deeper(np, ind) }
+        np = read_plain_scalar_block(p); if (bad) return np
+        return ensure_no_deeper(np, ind)
+    }
+    function process_line_content(p, ind, ctx,    c, kp, e, np) {
+        c = substr(buf, p, 1)
+        if (c == "{" || c == "[") {
+            if (bd == 1 && ctx == "root") {
+                if (c == "[") { bad = 1; return p }
+                p = fm(p, "root"); if (bad) return p
+                p = finish_scalar_line(p); if (bad) return p
+                root_flow_done = 1; return p
+            }
+            if (c == "{") { if (ctx == "agent") seen_agent = 1; p = fm(p, ctx) } else p = skipseq(p)
+            if (bad) return p
+            p = finish_scalar_line(p); if (bad) return p
+            return ensure_no_deeper(p, bi[bd])
+        }
+        if (c == "|" || c == ">") { if (bd == 1 && ctx == "root") { bad = 1; return p }; np = parse_block_header(p); if (bad) return np; return collect_block(np, bi[bd]) }
+        if (c == "}" || c == "]") { bad = 1; return p }
+        kp = read_key(p, 0); if (bad) return kp
+        if (RK_FOUND) {
+            if (ctx == "agent") seen_agent = 1
+            if (!mark_key(bid[bd], RK)) return kp
+            return parse_block_key_value(kp, ind, ctx, RK)
+        }
+        if (bd == 1 && ctx == "root") { bad = 1; return p }
+        if (c == "&" || c == "*" || c == "!") { bad = 1; return p }
+        if (c == "\"" || c == "\047") { e = qe(p, c, 0); if (!e) return N + 1; return finish_scalar_line(e) }
+        return read_plain_scalar_block(p)
+    }
+    END {
+        N = length(buf); p = 1; bd = 1; bi[1] = -1; bs[1] = "root"; mseq = 0; bid[1] = ++mseq; bad = 0; seen_agent = 0; root_flow_done = 0
+        while (p <= N && !bad) {
+            ind = 0
+            while (p <= N && substr(buf, p, 1) == " ") { ind++; p++ }
+            if (p <= N && substr(buf, p, 1) == "\t") { bad = 1; break }
+            if (p > N) break
+            c = substr(buf, p, 1)
+            if (c == "\r" || c == "\n") { p++; continue }
+            if (c == "#") { p = eol(p); continue }
+            if (root_flow_done) { bad = 1; break }
+            while (bd > 1 && ind <= bi[bd]) bd--
+            ctx = bs[bd]
+            if (c == "-" && (p == N || substr(buf, p + 1, 1) ~ /[ \t\n\r]/)) {
+                if (bd == 1 && ctx == "root") { bad = 1; break }
+                dash_done = 0
+                while (c == "-" && (p == N || substr(buf, p + 1, 1) ~ /[ \t\n\r]/)) {
+                    bd++; bi[bd] = ind; bs[bd] = "other"; bid[bd] = ++mseq; ctx = "other"
+                    p++; ind++
+                    while (p <= N && (substr(buf, p, 1) == " " || substr(buf, p, 1) == "\t")) {
+                        if (substr(buf, p, 1) == "\t") { bad = 1; break }
+                        ind++; p++
+                    }
+                    if (bad) break
+                    if (p > N) { dash_done = 1; break }
+                    c = substr(buf, p, 1)
+                    if (c == "\r" || c == "\n" || c == "#") { p = eol(p); dash_done = 1; break }
+                }
+                if (bad) break
+                if (dash_done) continue
+                p = process_line_content(p, ind, ctx)
+                continue
+            }
+            p = process_line_content(p, ind, ctx)
+        }
+        if (bad) exit 1
+        base = seen_agent ? "agent" : "root"
+        a = SA[base] ? VA[base] : 0
+        kind = "none"; pk = ""
+        if (SP[base]) {
+            pk = VP[base]
+            sub(/^[ \t\r\n]+/, "", pk); sub(/[ \t\r\n]+$/, "", pk)
+            if (pk == "") exit 1
+            if (index(pk, "-----BEGIN ") > 0) kind = "pem"; else kind = "path"
+        }
+        print "auto=" a
+        print "pubkey=" kind
+        if (kind != "none") print pk
+    }' "$1"
+}
+parse_existing_upgrade_policy() {
+    policy=$1
+    first=${policy%%"$NL"*}
+    rest=${policy#*"$NL"}
+    [ "$rest" != "$policy" ] || die "unable to determine existing upgrade policy in $CONFIG_FILE"
+    second=${rest%%"$NL"*}
+    third=${rest#*"$NL"}
+    case "$first" in
+        auto=0) DETECTED_AUTO_UPGRADE=0 ;;
+        auto=1) DETECTED_AUTO_UPGRADE=1 ;;
+        *) die "unable to determine existing auto_upgrade in $CONFIG_FILE" ;;
+    esac
+    DETECTED_UPGRADE_PUBKEY=""
+    DETECTED_UPGRADE_PUBKEY_IS_PEM=0
+    case "$second" in
+        pubkey=none) ;;
+        pubkey=pem|pubkey=path)
+            [ "$third" != "$rest" ] || die "unable to determine existing upgrade_pubkey in $CONFIG_FILE"
+            [ -n "$third" ] || die "existing upgrade_pubkey in $CONFIG_FILE is empty"
+            DETECTED_UPGRADE_PUBKEY=$third
+            if [ "$second" = "pubkey=pem" ]; then DETECTED_UPGRADE_PUBKEY_IS_PEM=1; fi
+            ;;
+        *) die "unable to determine existing upgrade_pubkey in $CONFIG_FILE" ;;
+    esac
+}
+sig_url() {
+    case "$1" in
+        *\?*) printf '%s.sig?%s' "${1%%\?*}" "${1#*\?}" ;;
+        *) printf '%s.sig' "$1" ;;
+    esac
+}
+decode_base64_file_to_file() {
+    in=$1; out=$2
+    if command -v base64 >/dev/null 2>&1; then
+        base64 -d < "$in" > "$out" 2>/dev/null
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read(), validate=True))' < "$in" > "$out" 2>/dev/null
+    else
+        return 1
+    fi
+}
+decode_base64_string_to_file() {
+    encoded=$1; out=$2
+    if command -v base64 >/dev/null 2>&1; then
+        printf '%s' "$encoded" | base64 -d > "$out" 2>/dev/null
+    elif command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$encoded" | python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read(), validate=True))' > "$out" 2>/dev/null
+    else
+        return 1
+    fi
+}
+prepare_upgrade_pubkey() {
+    __pk_value=$1
+    __pk_is_pem=$2
+    [ -n "$__pk_value" ] || return 0
+    command -v openssl >/dev/null 2>&1 || die "upgrade_pubkey verification requires openssl"
+    if [ -z "$KEY_TMP" ]; then KEY_TMP=$(mktemp); fi
+    chmod 0600 "$KEY_TMP" || die "unable to secure upgrade_pubkey snapshot"
+    if [ "$__pk_is_pem" -eq 1 ]; then
+        case "$__pk_value" in *"-----BEGIN PUBLIC KEY-----"*) ;; *) die "--upgrade-pubkey inline PEM must be a PUBLIC KEY block" ;; esac
+        case "$__pk_value" in *"-----END PUBLIC KEY-----"*) ;; *) die "--upgrade-pubkey inline PEM must be a PUBLIC KEY block" ;; esac
+        printf '%s\n' "$__pk_value" > "$KEY_TMP" || die "unable to snapshot upgrade_pubkey"
+    else
+        validate_abs_path "--upgrade-pubkey" "$__pk_value" 0
+        __pk_value=$(normalize_posix_path "$__pk_value")
+        case "$__pk_value" in
+            /var/lib/vulnfrog-agent|/var/lib/vulnfrog-agent/*|/var/lib/vulnfrog|/var/lib/vulnfrog/*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*|/home|/home/*|/root|/root/*)
+                die "--upgrade-pubkey must not be inside an untrusted location" ;;
+        esac
+        command -v stat >/dev/null 2>&1 || die "stat is required to validate upgrade_pubkey path trust"
+        __pk_real_uid=$(stat -c '%u' "$KEY_TMP" 2>/dev/null) || die "unable to inspect upgrade_pubkey snapshot"
+        __pk_cur=""
+        __pk_rest=${__pk_value#/}
+        while [ -n "$__pk_rest" ]; do
+            __pk_comp=${__pk_rest%%/*}
+            case "$__pk_rest" in */*) __pk_rest=${__pk_rest#*/} ;; *) __pk_rest="" ;; esac
+            __pk_cur="${__pk_cur}/${__pk_comp}"
+            [ ! -L "$__pk_cur" ] || die "upgrade_pubkey must not use symlinks: $__pk_value"
+            if [ -n "$__pk_rest" ]; then
+                [ -d "$__pk_cur" ] || die "upgrade_pubkey directory not found: $__pk_cur"
+            else
+                [ -f "$__pk_cur" ] || die "upgrade_pubkey file not found: $__pk_value"
+            fi
+            __pk_mode=$(stat -c '%a' "$__pk_cur" 2>/dev/null) || die "unable to inspect upgrade_pubkey path: $__pk_cur"
+            __pk_uid=$(stat -c '%u' "$__pk_cur" 2>/dev/null) || die "unable to inspect upgrade_pubkey path: $__pk_cur"
+            case "$__pk_mode" in ""|*[!0-7]*) die "unable to inspect upgrade_pubkey permissions: $__pk_cur" ;; esac
+            [ "${#__pk_mode}" -ge 3 ] || die "unable to inspect upgrade_pubkey permissions: $__pk_cur"
+            __pk_grp=${__pk_mode%?}
+            __pk_oth=${__pk_mode#"${__pk_mode%?}"}
+            __pk_grp=${__pk_grp#"${__pk_grp%?}"}
+            case "$__pk_grp" in 2|3|6|7) die "upgrade_pubkey path must not be group-writable: $__pk_cur" ;; esac
+            case "$__pk_oth" in 2|3|6|7) die "upgrade_pubkey path must not be world-writable: $__pk_cur" ;; esac
+            if [ "$__pk_real_uid" = "0" ] && [ "$__pk_uid" != "0" ]; then
+                die "upgrade_pubkey path must be owned by root: $__pk_cur"
+            fi
+        done
+        __pk_size=$(wc -c < "$__pk_cur" 2>/dev/null | tr -d ' \t') || die "unable to inspect upgrade_pubkey file: $__pk_value"
+        case "$__pk_size" in ""|*[!0-9]*) die "unable to inspect upgrade_pubkey file: $__pk_value" ;; esac
+        [ "$__pk_size" -gt 0 ] || die "upgrade_pubkey file is empty: $__pk_value"
+        [ "$__pk_size" -le 16384 ] || die "upgrade_pubkey file exceeds 16384 bytes: $__pk_value"
+        cat "$__pk_cur" > "$KEY_TMP" || die "unable to read upgrade_pubkey: $__pk_value"
+    fi
+    __pk_size=$(wc -c < "$KEY_TMP" 2>/dev/null | tr -d ' \t') || die "unable to inspect upgrade_pubkey snapshot"
+    case "$__pk_size" in ""|*[!0-9]*) die "unable to inspect upgrade_pubkey snapshot" ;; esac
+    [ "$__pk_size" -gt 0 ] || die "upgrade_pubkey is empty"
+    [ "$__pk_size" -le 16384 ] || die "upgrade_pubkey exceeds 16384 bytes"
+    key_text=$(openssl pkey -pubin -in "$KEY_TMP" -text -noout 2>/dev/null) || die "upgrade_pubkey must be a valid ECDSA P-256 public key"
+    case "$key_text" in *"Public-Key: (256 bit)"*) ;; *) die "upgrade_pubkey must be an ECDSA P-256 public key" ;; esac
+    case "$key_text" in *prime256v1*|*"P-256"*) ;; *) die "upgrade_pubkey must be an ECDSA P-256 public key" ;; esac
+}
+verify_ecdsa_signature() {
+    sig_file=$1
+    [ -s "$sig_file" ] || return 1
+    if openssl dgst -sha256 -verify "$KEY_TMP" -signature "$sig_file" "$CHECKSUM_TMP" >/dev/null 2>&1; then return 0; fi
+    if [ -z "$KEY_B64_TMP" ]; then KEY_B64_TMP=$(mktemp); fi
+    if [ -z "$KEY_DER_TMP" ]; then KEY_DER_TMP=$(mktemp); fi
+    tr -d ' \t\r\n' < "$sig_file" > "$KEY_B64_TMP" 2>/dev/null || return 1
+    [ -s "$KEY_B64_TMP" ] || return 1
+    decode_base64_file_to_file "$KEY_B64_TMP" "$KEY_DER_TMP" || return 1
+    [ -s "$KEY_DER_TMP" ] || return 1
+    openssl dgst -sha256 -verify "$KEY_TMP" -signature "$KEY_DER_TMP" "$CHECKSUM_TMP" >/dev/null 2>&1
+}
+acquire_upgrade_lock() {
+    command -v flock >/dev/null 2>&1 || die "flock is required to serialize agent installs and upgrades"
+    install -d -m 0700 "$UPGRADE_STATE_DIR" || die "unable to create $UPGRADE_STATE_DIR"
+    exec 9>"$UPGRADE_STATE_DIR/upgrade.lock" || die "unable to open $UPGRADE_STATE_DIR/upgrade.lock"
+    chmod 0600 "$UPGRADE_STATE_DIR/upgrade.lock" 2>/dev/null || true
+    flock -x 9 || die "unable to acquire upgrade lock $UPGRADE_STATE_DIR/upgrade.lock"
 }
 parse_duration_ns() {
     label=$1; value=$2
@@ -397,16 +954,22 @@ redirect_status_and_location() {
             exit
         }' "$HDR_TMP")
 }
+check_download_size() {
+    __dl_file=$1; __dl_max=$2
+    __dl_size=$(wc -c < "$__dl_file" 2>/dev/null | tr -d ' \t') || die "unable to determine downloaded file size"
+    case "$__dl_size" in ""|*[!0-9]*) die "unable to determine downloaded file size" ;; esac
+    [ "$__dl_size" -le "$__dl_max" ] || die "download exceeded size limit ($__dl_size > $__dl_max bytes)"
+}
 curl_pinned_http_download() {
-    url=$1; dest=$2; cur_url=$url; hops=0
+    url=$1; dest=$2; max_time=$3; max_bytes=$4; cur_url=$url; hops=0
     while [ "$hops" -le 10 ]; do
         case "$cur_url" in
             https://*)
-                curl -fsSL --proto '=https' --proto-redir '=https' -o "$dest" -- "$cur_url" 2>/dev/null
+                curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time "$max_time" --max-filesize "$max_bytes" -o "$dest" -- "$cur_url" 2>/dev/null
                 return $? ;;
         esac
         HDR_TMP=$(mktemp)
-        if ! curl -fsS --proto '=http' --max-redirs 0 -D "$HDR_TMP" -o "$dest" -- "$cur_url" 2>/dev/null; then
+        if ! curl -fsS --proto '=http' --max-redirs 0 --connect-timeout 15 --max-time "$max_time" --max-filesize "$max_bytes" -D "$HDR_TMP" -o "$dest" -- "$cur_url" 2>/dev/null; then
             rm -f "$HDR_TMP"; HDR_TMP=""; return 1
         fi
         redirect_status_and_location
@@ -425,17 +988,39 @@ curl_pinned_http_download() {
     done
     return 1
 }
+wget_attempt() {
+    __wa_mode=$1; __wa_dest=$2; __wa_url=$3; __wa_hdr=$4; __wa_max_time=$5; __wa_max_bytes=$6
+    if [ "$__wa_mode" = "https" ]; then
+        set -- wget -q --https-only --max-redirect=0 --connect-timeout=15 --timeout="$__wa_max_time" --tries=1 -S -O - -- "$__wa_url"
+    else
+        set -- wget -q --max-redirect=0 --connect-timeout=15 --timeout="$__wa_max_time" --tries=1 -S -O - -- "$__wa_url"
+    fi
+    __wa_rc_file=$(mktemp)
+    __wa_limit=$((__wa_max_time + 5))
+    __wa_cap=$((__wa_max_bytes + 1))
+    {
+        __wa_rc=0
+        timeout "$__wa_limit" "$@" 2>"$__wa_hdr" || __wa_rc=$?
+        printf '%s\n' "$__wa_rc" > "$__wa_rc_file"
+    } | head -c "$__wa_cap" > "$__wa_dest"
+    __wa_rc=$(cat "$__wa_rc_file" 2>/dev/null || true)
+    rm -f "$__wa_rc_file"
+    __wa_size=$(wc -c < "$__wa_dest" 2>/dev/null | tr -d ' \t') || return 1
+    case "$__wa_size" in ""|*[!0-9]*) return 1 ;; esac
+    if [ "$__wa_size" -gt "$__wa_max_bytes" ]; then
+        die "download exceeded size limit ($__wa_size > $__wa_max_bytes bytes)"
+    fi
+    case "$__wa_rc" in ""|*[!0-9]*) return 1 ;; esac
+    [ "$__wa_rc" -eq 0 ] || return "$__wa_rc"
+    return 0
+}
 wget_download() {
-    url=$1; dest=$2; allow_http=$3; cur_url=$url; hops=0
+    url=$1; dest=$2; allow_http=$3; max_time=$4; max_bytes=$5; cur_url=$url; hops=0
     while [ "$hops" -le 10 ]; do
         cur_scheme=https
         case "$cur_url" in http://*) cur_scheme=http ;; esac
         HDR_TMP=$(mktemp)
-        if [ "$cur_scheme" = "https" ]; then
-            if wget -q --https-only --max-redirect=0 -S -O "$dest" -- "$cur_url" 2>"$HDR_TMP"; then
-                rm -f "$HDR_TMP"; HDR_TMP=""; return 0
-            fi
-        elif wget -q --max-redirect=0 -S -O "$dest" -- "$cur_url" 2>"$HDR_TMP"; then
+        if wget_attempt "$cur_scheme" "$dest" "$cur_url" "$HDR_TMP" "$max_time" "$max_bytes"; then
             rm -f "$HDR_TMP"; HDR_TMP=""; return 0
         fi
         redirect_status_and_location
@@ -453,11 +1038,13 @@ wget_download() {
     done
     return 1
 }
-download() { url=$1; dest=$2; allow_http=${3:-0}; try_download "$url" "$dest" "$allow_http" || die "unable to download $url"; }
+download() { url=$1; dest=$2; allow_http=${3:-0}; max_time=${4:-120}; max_bytes=${5:-134217728}; try_download "$url" "$dest" "$allow_http" "$max_time" "$max_bytes" || die "unable to download $url"; }
 try_download() {
     url=$1
     dest=$2
     allow_http=${3:-0}
+    max_time=${4:-120}
+    max_bytes=${5:-134217728}
     if has_unsafe_chars "$url"; then
         die "download URL contains unsafe characters"
     fi
@@ -471,20 +1058,29 @@ try_download() {
             ;;
         *) die "unsupported download URL scheme: $url" ;;
     esac
+    rc=0
     if command -v curl >/dev/null 2>&1; then
         if [ "$use_http" -eq 1 ]; then
-            curl_pinned_http_download "$url" "$dest"
+            curl_pinned_http_download "$url" "$dest" "$max_time" "$max_bytes" || rc=$?
         else
-            curl -fsSL --proto '=https' --proto-redir '=https' -o "$dest" -- "$url" 2>/dev/null
+            curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time "$max_time" --max-filesize "$max_bytes" -o "$dest" -- "$url" 2>/dev/null || rc=$?
         fi
     elif command -v wget >/dev/null 2>&1; then
         if ! wget_supports_safe_redirects; then
             die "installed wget cannot enforce safe redirect limits (missing --https-only/--max-redirect); install curl or GNU wget"
         fi
-        wget_download "$url" "$dest" "$use_http"
+        if ! command -v timeout >/dev/null 2>&1; then
+            die "installed wget requires timeout to enforce download deadlines; install curl or coreutils timeout"
+        fi
+        if ! command -v head >/dev/null 2>&1; then
+            die "installed wget requires head to bound download sizes; install curl or coreutils head"
+        fi
+        wget_download "$url" "$dest" "$use_http" "$max_time" "$max_bytes" || rc=$?
     else
         die "curl or wget is required to download the agent"
     fi
+    [ "$rc" -eq 0 ] || return 1
+    check_download_size "$dest" "$max_bytes"
 }
 sha256_file() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
@@ -504,22 +1100,57 @@ sigstore_url() {
 read_checksums() {
     checksums_url=$1
     verify=$VERIFY_SIGNATURE
+    if [ "$MANDATORY_VERIFY" -eq 1 ] && [ -z "$VERIFY_PUBKEY" ]; then verify=1; fi
     case "$checksums_url" in
         https://github.com/lilfrogdev/vulnfrog/releases/*)
-            if command -v cosign >/dev/null 2>&1; then verify=1; fi
+            if [ "$MANDATORY_VERIFY" -eq 0 ] && [ -z "$VERIFY_PUBKEY" ] && command -v cosign >/dev/null 2>&1; then verify=1; fi
             ;;
     esac
-    if [ "$verify" -eq 1 ]; then
+    if [ -n "$VERIFY_PUBKEY" ]; then
+        if [ -z "$SIG_TMP" ]; then SIG_TMP=$(mktemp); fi
+        download "$(sig_url "$checksums_url")" "$SIG_TMP" 0 30 4096
+        verify_ecdsa_signature "$SIG_TMP" || die "ECDSA signature verification failed for $checksums_url"
+    elif [ "$verify" -eq 1 ]; then
+        command -v cosign >/dev/null 2>&1 || die "signature verification requires cosign"
         if [ -z "$BUNDLE_TMP" ]; then BUNDLE_TMP=$(mktemp); fi
-        download "$(sigstore_url "$checksums_url")" "$BUNDLE_TMP"
+        download "$(sigstore_url "$checksums_url")" "$BUNDLE_TMP" 0 30 262144
         cosign verify-blob --bundle "$BUNDLE_TMP" \
             --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "$CHECKSUM_TMP" || die "signature verification failed"
     fi
-    EXPECTED=$(awk -v f="vulnfrog-agent-linux-${ARCH}" '$2 == f || $2 == ("*" f) {print tolower($1); exit}' "$CHECKSUM_TMP")
-    if [ -z "$EXPECTED" ]; then
+    rc=0
+    EXPECTED=$(awk -v f="vulnfrog-agent-linux-${ARCH}" '
+    function last_index(s, t,    pos, idx, rest) { pos = 0; rest = s; while ((idx = index(rest, t)) > 0) { pos += idx; rest = substr(rest, idx + length(t)) } return pos }
+    {
+        line = $0
+        sub(/\r$/, "", line)
+        if (line == "") next
+        if (length(line) >= 64) {
+            digest = substr(line, 1, 64)
+            rest = substr(line, 65)
+            if (rest == "  " f || rest == " *" f) {
+                if (digest !~ /^[0-9A-Fa-f]+$/) { bad = 1; next }
+                count++; if (count == 1) want = tolower(digest)
+                next
+            }
+        }
+        pos = last_index(line, f)
+        if (pos > 0) {
+            after = substr(line, pos + length(f))
+            if (after == "" || after ~ /^[ \t*]/) bad = 1
+        }
+    }
+    END {
+        if (bad || count > 1) exit 1
+        if (count == 0) exit 2
+        print want
+    }' "$CHECKSUM_TMP") || rc=$?
+    if [ "$rc" -eq 2 ]; then
         if [ "${2:-}" = probe ]; then return 0; fi
         die "no checksum entry for vulnfrog-agent-linux-${ARCH} in $checksums_url"
+    fi
+    if [ "$rc" -ne 0 ] || [ -z "$EXPECTED" ]; then
+        die "malformed or duplicate checksum entry for vulnfrog-agent-linux-${ARCH} in $checksums_url"
     fi
     case "$EXPECTED" in
         *[!0-9a-f]*) die "malformed checksum entry for vulnfrog-agent-linux-${ARCH} in $checksums_url" ;;
@@ -555,7 +1186,11 @@ Options:
   --upgrade                   Refresh the binary even when checksums are disabled
   --version <ver>             Download a specific GitHub release directly
   --download-url <url>        Download directly from this base URL
-  --verify-signature          Require Cosign verification of SHA256SUMS
+  --verify-signature          Require digital signature verification of SHA256SUMS
+  --enable-auto-upgrade[=true|false]  Enable opt-in local systemd auto-upgrade timer
+  --upgrade-wave <canary|standard|late>  Auto-upgrade rollout wave (default: standard)
+  --upgrade-pubkey <path|pem> Pin an ECDSA P-256 release public key (path or inline PEM)
+  --upgrade-pubkey-b64 <b64>  Pin an ECDSA P-256 release public key as base64 PEM
   --uninstall                 Remove the service and binary, retaining config and state
   --purge                     Also remove config and state (requires --uninstall)
   --server <url>              Server base URL (default: @SERVER_URL@)
@@ -610,6 +1245,19 @@ CHECKSUMS_URL=""
 CHECKSUMS_URL_SET=0
 SKIP_CHECKSUM=0
 VERIFY_SIGNATURE=0
+ENABLE_AUTO_UPGRADE=""
+UPGRADE_WAVE=""
+UPGRADE_PUBKEY=""
+UPGRADE_PUBKEY_IS_PEM=0
+VERIFY_PUBKEY=""
+VERIFY_PUBKEY_IS_PEM=0
+MANDATORY_VERIFY=0
+DETECTED_AUTO_UPGRADE=0
+DETECTED_UPGRADE_PUBKEY=""
+DETECTED_UPGRADE_PUBKEY_IS_PEM=0
+EXISTING_AUTO_UPGRADE=0
+EXISTING_UPGRADE_PUBKEY=""
+EXISTING_UPGRADE_PUBKEY_IS_PEM=0
 EXPLICIT_DOWNLOAD=0
 UPGRADE=0; UNINSTALL=0; PURGE=0; CHANGED=0
 INTERVAL="5m"; INVENTORY_INTERVAL="60m"; HEARTBEAT="60s"
@@ -621,7 +1269,7 @@ TLS_PATHS_BLOCK=""; TLS_ENDPOINTS_BLOCK=""; AUTH_LOG_BLOCK=""; AUDIT_LOG_BLOCK="
 WORKSPACE_ID=${VULNFROG_WORKSPACE:-}; WORKSPACE_FLAG_SET=0
 while [ $# -gt 0 ]; do
     case "$1" in
-        --version=*|--download-url=*|--sha256=*|--checksums-url=*|--workspace=*|--server=*|--interval=*|--fast-interval=*|--inventory-interval=*|--heartbeat=*|--tag=*|--fim-path=*|--canary-path=*|--log-path=*|--logs-interval=*|--log-cursor=*|--journald-fallback=*|--log-max-bytes=*|--log-max-events=*|--runtime-interval=*|--tls-paths=*|--tls-endpoints=*|--use-default-tls-paths=*|--docker-socket=*|--podman-socket=*|--retain-process-args=*|--tls-min-version=*|--agent-tls-min-version=*)
+        --version=*|--download-url=*|--sha256=*|--checksums-url=*|--workspace=*|--server=*|--interval=*|--fast-interval=*|--inventory-interval=*|--heartbeat=*|--tag=*|--fim-path=*|--canary-path=*|--log-path=*|--logs-interval=*|--log-cursor=*|--journald-fallback=*|--log-max-bytes=*|--log-max-events=*|--runtime-interval=*|--tls-paths=*|--tls-endpoints=*|--use-default-tls-paths=*|--docker-socket=*|--podman-socket=*|--retain-process-args=*|--tls-min-version=*|--agent-tls-min-version=*|--enable-auto-upgrade=*|--upgrade-wave=*|--upgrade-pubkey=*|--upgrade-pubkey-b64=*)
             option=${1%%=*}
             value=${1#*=}
             shift
@@ -631,6 +1279,61 @@ while [ $# -gt 0 ]; do
         --uninstall) UNINSTALL=1; shift ;;
         --purge) PURGE=1; shift ;;
         --verify-signature) VERIFY_SIGNATURE=1; shift ;;
+        --enable-auto-upgrade)
+            auto_val=true
+            if [ $# -ge 2 ]; then case "$2" in true|false) auto_val=$2; shift ;; esac; fi
+            case "$auto_val" in
+                true) ENABLE_AUTO_UPGRADE=1 ;;
+                false) ENABLE_AUTO_UPGRADE=0 ;;
+                *) die "--enable-auto-upgrade must be true or false" ;;
+            esac
+            CONFIG_FLAGS_SET=1; shift
+            ;;
+        --upgrade-wave)
+            [ $# -ge 2 ] || die "--upgrade-wave requires canary, standard, or late"
+            wave_val=$(printf '%s' "$2" | tr 'A-Z' 'a-z')
+            case "$wave_val" in
+                canary|standard|late) UPGRADE_WAVE=$wave_val ;;
+                *) die "--upgrade-wave must be canary, standard, or late" ;;
+            esac
+            CONFIG_FLAGS_SET=1; shift 2
+            ;;
+        --upgrade-pubkey)
+            [ $# -ge 2 ] || die "--upgrade-pubkey requires a path or inline PEM"
+            pubkey_val=$2
+            [ -n "$pubkey_val" ] || die "--upgrade-pubkey must not be empty"
+            case "$pubkey_val" in
+                *"-----BEGIN PUBLIC KEY-----"*)
+                    case "$pubkey_val" in *"-----END PUBLIC KEY-----"*) ;; *) die "--upgrade-pubkey inline PEM must be a PUBLIC KEY block" ;; esac
+                    UPGRADE_PUBKEY=$(printf '%s' "$pubkey_val"); UPGRADE_PUBKEY_IS_PEM=1
+                    ;;
+                *"-----BEGIN "*|*"-----END "*)
+                    die "--upgrade-pubkey inline PEM must be a PUBLIC KEY block"
+                    ;;
+                *)
+                    validate_abs_path "--upgrade-pubkey" "$pubkey_val" 0
+                    UPGRADE_PUBKEY=$(normalize_posix_path "$pubkey_val")
+                    case "$UPGRADE_PUBKEY" in
+                        /var/lib/vulnfrog-agent|/var/lib/vulnfrog-agent/*|/var/lib/vulnfrog|/var/lib/vulnfrog/*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*|/home|/home/*|/root|/root/*)
+                            die "--upgrade-pubkey must not be inside an untrusted location" ;;
+                    esac
+                    UPGRADE_PUBKEY_IS_PEM=0
+                    ;;
+            esac
+            CONFIG_FLAGS_SET=1; shift 2
+            ;;
+        --upgrade-pubkey-b64)
+            [ $# -ge 2 ] || die "--upgrade-pubkey-b64 requires base64 PEM"
+            b64_val=$2
+            case "$b64_val" in ""|*[!A-Za-z0-9+/=]*) die "--upgrade-pubkey-b64 must be valid base64" ;; esac
+            PUBKEY_B64_TMP=$(mktemp)
+            decode_base64_string_to_file "$b64_val" "$PUBKEY_B64_TMP" || die "invalid --upgrade-pubkey-b64 value"
+            decoded_pubkey=$(cat "$PUBKEY_B64_TMP")
+            case "$decoded_pubkey" in *"-----BEGIN PUBLIC KEY-----"*) ;; *) die "--upgrade-pubkey-b64 must decode to a PUBLIC KEY PEM block" ;; esac
+            case "$decoded_pubkey" in *"-----END PUBLIC KEY-----"*) ;; *) die "--upgrade-pubkey-b64 must decode to a PUBLIC KEY PEM block" ;; esac
+            UPGRADE_PUBKEY=$decoded_pubkey; UPGRADE_PUBKEY_IS_PEM=1
+            CONFIG_FLAGS_SET=1; shift 2
+            ;;
         --version)
             [ $# -ge 2 ] || die "--version requires a version"
             VER=${2#v}
@@ -796,7 +1499,10 @@ fi
 if [ "$VERIFY_SIGNATURE" -eq 1 ]; then
     [ "$SKIP_CHECKSUM" -eq 0 ] || die "--verify-signature cannot be combined with --skip-checksum"
     [ -z "$SHA256" ] || die "--verify-signature cannot be combined with --sha256"
-    command -v cosign >/dev/null 2>&1 || die "--verify-signature requires cosign"
+fi
+if [ "$ENABLE_AUTO_UPGRADE" = "1" ] || [ -n "$UPGRADE_PUBKEY" ]; then
+    [ "$SKIP_CHECKSUM" -eq 0 ] || die "cryptographic verification cannot be combined with --skip-checksum"
+    [ -z "$SHA256" ] || die "cryptographic verification cannot be combined with --sha256"
 fi
 if [ -z "$CHECKSUMS_URL" ]; then
     CHECKSUMS_URL="${DOWNLOAD_BASE}/SHA256SUMS"
@@ -836,17 +1542,23 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     SYSTEMD=1
 fi
 if [ "$UNINSTALL" -eq 1 ]; then
+    acquire_upgrade_lock
     if [ "$SYSTEMD" -eq 1 ]; then
+        systemctl stop vulnfrog-agent-upgrade.timer 2>/dev/null || true
+        systemctl disable vulnfrog-agent-upgrade.timer 2>/dev/null || true
+        systemctl stop vulnfrog-agent-upgrade.service 2>/dev/null || true
+        systemctl disable vulnfrog-agent-upgrade.service 2>/dev/null || true
         systemctl stop vulnfrog-agent 2>/dev/null || true
         systemctl disable vulnfrog-agent 2>/dev/null || true
     fi
-    rm -f "$UNIT" "$SENSORS_UNIT"
+    rm -f "$UNIT" "$SENSORS_UNIT" "$UPGRADE_UNIT" "$UPGRADE_TIMER" "$BIN" "${BIN}.prev" "${BIN}.prev.tmp" "${BIN}".tmp.*
     rmdir "$DROPIN_DIR" 2>/dev/null || true
-    rm -f "$BIN" "${BIN}".tmp.*
     if [ "$SYSTEMD" -eq 1 ]; then systemctl daemon-reload 2>/dev/null || true; fi
     if [ "$PURGE" -eq 1 ]; then
         rm -f "$CONFIG_FILE"
         rm -rf "$STATE_DIR"
+        rm -f "$UPGRADE_STATE_DIR/state.json"
+        rm -rf "$UPGRADE_STATE_DIR/cosign-cache"
         rmdir "$CONFIG_DIR" 2>/dev/null || true
         printf 'Uninstalled vulnfrog-agent and purged configuration and state.\n'
     else
@@ -857,14 +1569,28 @@ fi
 if [ "$PAIR_MODE" -eq 0 ] && [ -z "$ENROLL_TOKEN" ] && [ ! -f "$TOKEN_FILE" ]; then
     die "an enrollment token or --pair is required unless $TOKEN_FILE already exists"
 fi
-ARCH=""
-case "$(uname -m)" in
-    x86_64|amd64) ARCH=amd64 ;;
-    aarch64|arm64) ARCH=arm64 ;;
-    *) die "unsupported architecture: $(uname -m)" ;;
-esac
-install -d -m 0750 "$CONFIG_DIR"
-install -d -m 0750 "$STATE_DIR"
+EXISTING_CONFIG=0; [ -f "$CONFIG_FILE" ] && EXISTING_CONFIG=1
+EXISTING_UNIT=0; [ -f "$UNIT" ] && EXISTING_UNIT=1
+PRESERVE_CONFIG=0; if [ "$EXISTING_CONFIG" -eq 1 ] && [ "$REPLACE_CONFIG" -eq 0 ]; then PRESERVE_CONFIG=1; fi
+EXISTING_AUTO_UPGRADE=0
+EXISTING_UPGRADE_PUBKEY=""
+EXISTING_UPGRADE_PUBKEY_IS_PEM=0
+if [ "$EXISTING_CONFIG" -eq 1 ]; then
+    POLICY=$(detect_existing_upgrade_policy "$CONFIG_FILE") || die "unable to safely inspect existing upgrade policy in $CONFIG_FILE"
+    parse_existing_upgrade_policy "$POLICY"
+    EXISTING_AUTO_UPGRADE=$DETECTED_AUTO_UPGRADE
+    EXISTING_UPGRADE_PUBKEY=$DETECTED_UPGRADE_PUBKEY
+    EXISTING_UPGRADE_PUBKEY_IS_PEM=$DETECTED_UPGRADE_PUBKEY_IS_PEM
+fi
+if [ "$PRESERVE_CONFIG" -eq 1 ] && [ -n "$UPGRADE_PUBKEY" ] && [ -n "$EXISTING_UPGRADE_PUBKEY" ] && [ "$UPGRADE_PUBKEY" != "$EXISTING_UPGRADE_PUBKEY" ]; then
+    die "existing upgrade_pubkey differs from --upgrade-pubkey; pass --replace-agent-config to rewrite"
+fi
+VERIFY_PUBKEY=$UPGRADE_PUBKEY
+VERIFY_PUBKEY_IS_PEM=$UPGRADE_PUBKEY_IS_PEM
+if [ -z "$VERIFY_PUBKEY" ] && [ -n "$EXISTING_UPGRADE_PUBKEY" ]; then
+    VERIFY_PUBKEY=$EXISTING_UPGRADE_PUBKEY
+    VERIFY_PUBKEY_IS_PEM=$EXISTING_UPGRADE_PUBKEY_IS_PEM
+fi
 NEED_INSTALL=1
 INSTALLED_SHA=""
 EXPECTED=$SHA256
@@ -876,6 +1602,31 @@ if [ -x "$BIN" ]; then
         NEED_INSTALL=0
     fi
 fi
+MANDATORY_VERIFY=0
+if [ "$NEED_INSTALL" -eq 1 ]; then
+    if [ "$VERIFY_SIGNATURE" -eq 1 ] || [ "$ENABLE_AUTO_UPGRADE" = "1" ] || [ -n "$VERIFY_PUBKEY" ] || [ "$EXISTING_AUTO_UPGRADE" -eq 1 ]; then
+        MANDATORY_VERIFY=1
+    fi
+fi
+if [ "$MANDATORY_VERIFY" -eq 1 ]; then
+    [ "$SKIP_CHECKSUM" -eq 0 ] || die "cryptographic verification cannot be combined with --skip-checksum"
+    [ -z "$SHA256" ] || die "cryptographic verification cannot be combined with --sha256"
+    if [ -n "$VERIFY_PUBKEY" ]; then
+        prepare_upgrade_pubkey "$VERIFY_PUBKEY" "$VERIFY_PUBKEY_IS_PEM"
+    elif [ "$VERIFY_SIGNATURE" -eq 1 ]; then
+        command -v cosign >/dev/null 2>&1 || die "--verify-signature requires cosign"
+    else
+        command -v cosign >/dev/null 2>&1 || die "mandatory cryptographic verification requires cosign"
+    fi
+fi
+ARCH=""
+case "$(uname -m)" in
+    x86_64|amd64) ARCH=amd64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+esac
+install -d -m 0750 "$CONFIG_DIR"
+install -d -m 0750 "$STATE_DIR"
 USE_SELF_HOSTED=1
 if [ "$EXPLICIT_DOWNLOAD" -eq 1 ] || [ "$CHECKSUMS_URL_SET" -eq 1 ] || [ "$VERIFY_SIGNATURE" -eq 1 ]; then
     USE_SELF_HOSTED=0
@@ -897,44 +1648,57 @@ SELF_CHECKSUMS_FOUND=0
 if [ "$SKIP_CHECKSUM" -eq 0 ] && [ -z "$SHA256" ]; then
     CHECKSUM_TMP=$(mktemp)
     if [ "$USE_SELF_HOSTED" -eq 1 ]; then
-        if try_download "$SELF_CHECKSUMS_URL" "$CHECKSUM_TMP" 0; then
+        if try_download "$SELF_CHECKSUMS_URL" "$CHECKSUM_TMP" 0 30 262144; then
             SELF_CHECKSUMS_FOUND=1
             read_checksums "$SELF_CHECKSUMS_URL" probe
         fi
     else
-        try_download "$CHECKSUMS_URL" "$CHECKSUM_TMP" 0 || die "unable to download checksums from $CHECKSUMS_URL"
+        try_download "$CHECKSUMS_URL" "$CHECKSUM_TMP" 0 30 262144 || die "unable to download checksums from $CHECKSUMS_URL"
         read_checksums "$CHECKSUMS_URL"
     fi
 fi
 if [ "$NEED_INSTALL" -eq 1 ]; then
     TMP_FILE=$(mktemp)
-    if [ "$USE_SELF_HOSTED" -eq 1 ] && try_download "${SERVER_URL}/agent/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE" "$BIN_ALLOW_HTTP"; then
+    if [ "$USE_SELF_HOSTED" -eq 1 ] && try_download "${SERVER_URL}/agent/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE" "$BIN_ALLOW_HTTP" 120 134217728; then
         if [ -n "$CHECKSUM_TMP" ]; then
             [ "$SELF_CHECKSUMS_FOUND" -eq 1 ] || die "unable to download checksums from $SELF_CHECKSUMS_URL"
             [ -n "$EXPECTED" ] || die "no checksum entry for vulnfrog-agent-linux-${ARCH} in $SELF_CHECKSUMS_URL"
         fi
     else
         if [ -n "$CHECKSUM_TMP" ] && [ "$USE_SELF_HOSTED" -eq 1 ]; then
-            try_download "$CHECKSUMS_URL" "$CHECKSUM_TMP" 0 || die "unable to download checksums from $CHECKSUMS_URL"
+            try_download "$CHECKSUMS_URL" "$CHECKSUM_TMP" 0 30 262144 || die "unable to download checksums from $CHECKSUMS_URL"
             read_checksums "$CHECKSUMS_URL"
         fi
         if [ "$NEED_INSTALL" -eq 1 ]; then
-            download "${DOWNLOAD_BASE}/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE" "$BIN_ALLOW_HTTP"
+            download "${DOWNLOAD_BASE}/vulnfrog-agent-linux-${ARCH}" "$TMP_FILE" "$BIN_ALLOW_HTTP" 120 134217728
         fi
     fi
 fi
 if [ "$NEED_INSTALL" -eq 1 ]; then
     [ -s "$TMP_FILE" ] || die "downloaded agent binary is empty"
     if [ -n "$EXPECTED" ]; then verify_digest "$TMP_FILE" "$EXPECTED"; fi
+fi
+acquire_upgrade_lock
+if [ "$EXISTING_CONFIG" -eq 1 ] && [ ! -f "$CONFIG_FILE" ]; then
+    die "existing $CONFIG_FILE disappeared concurrently during installation; rerun"
+fi
+if [ "$EXISTING_CONFIG" -eq 0 ] && [ -e "$CONFIG_FILE" ]; then
+    die "agent upgrade policy changed concurrently during installation; rerun"
+fi
+if [ -f "$CONFIG_FILE" ]; then
+    POLICY=$(detect_existing_upgrade_policy "$CONFIG_FILE") || die "unable to safely inspect existing upgrade policy in $CONFIG_FILE"
+    parse_existing_upgrade_policy "$POLICY"
+    if [ "$DETECTED_AUTO_UPGRADE" -ne "$EXISTING_AUTO_UPGRADE" ] || [ "$DETECTED_UPGRADE_PUBKEY" != "$EXISTING_UPGRADE_PUBKEY" ] || [ "$DETECTED_UPGRADE_PUBKEY_IS_PEM" -ne "$EXISTING_UPGRADE_PUBKEY_IS_PEM" ]; then
+        die "agent upgrade policy changed concurrently during installation; rerun"
+    fi
+fi
+if [ "$NEED_INSTALL" -eq 1 ]; then
     STAGE_BIN="${BIN}.tmp.$$"
     install -m 0755 "$TMP_FILE" "$STAGE_BIN"
     mv -f "$STAGE_BIN" "$BIN"
     STAGE_BIN=""
     CHANGED=1
 fi
-EXISTING_CONFIG=0; [ -f "$CONFIG_FILE" ] && EXISTING_CONFIG=1
-EXISTING_UNIT=0; [ -f "$UNIT" ] && EXISTING_UNIT=1
-PRESERVE_CONFIG=0; if [ "$EXISTING_CONFIG" -eq 1 ] && [ "$REPLACE_CONFIG" -eq 0 ]; then PRESERVE_CONFIG=1; fi
 umask 077
 if [ "$PRESERVE_CONFIG" -eq 1 ]; then
     if [ "$CONFIG_FLAGS_SET" -eq 1 ]; then
@@ -960,7 +1724,18 @@ else
         emit_yaml "docker_socket:" "$DOCKER_SOCKET"; emit_yaml "podman_socket:" "$PODMAN_SOCKET"
         emit_block "tls_paths:" "$TLS_PATHS_BLOCK"; emit_block "tls_endpoints:" "$TLS_ENDPOINTS_BLOCK"
         emit_block "auth_log_paths:" "$AUTH_LOG_BLOCK"; emit_block "audit_log_paths:" "$AUDIT_LOG_BLOCK"; emit_block "firewall_log_paths:" "$FIREWALL_LOG_BLOCK"
-        emit_block "fim_paths:" "$FIM_BLOCK"; emit_block "canary_paths:" "$CANARY_BLOCK"; emit_block "tags:" "$TAGS_BLOCK"
+        emit_block "fim_paths:" "$FIM_BLOCK"; emit_block "canary_paths:" "$CANARY_BLOCK"
+        if [ "$ENABLE_AUTO_UPGRADE" = "1" ]; then printf 'auto_upgrade: true\n'; elif [ "$ENABLE_AUTO_UPGRADE" = "0" ]; then printf 'auto_upgrade: false\n'; fi
+        emit_yaml "auto_upgrade_wave:" "$UPGRADE_WAVE"
+        if [ -n "$UPGRADE_PUBKEY" ]; then
+            if [ "$UPGRADE_PUBKEY_IS_PEM" -eq 1 ]; then
+                printf 'upgrade_pubkey: |-\n'
+                printf '%s\n' "$UPGRADE_PUBKEY" | while IFS= read -r line; do printf '  %s\n' "$line"; done
+            else
+                emit_yaml "upgrade_pubkey:" "$UPGRADE_PUBKEY"
+            fi
+        fi
+        emit_block "tags:" "$TAGS_BLOCK"
     } > "$TMP_CFG"
     reconcile "$TMP_CFG" "$CONFIG_FILE" 0600
 fi
@@ -1029,6 +1804,76 @@ UNIT
         elif [ -f "$SENSORS_UNIT" ]; then
             rm -f "$SENSORS_UNIT"
             rmdir "$DROPIN_DIR" 2>/dev/null || true
+            CHANGED=1
+        fi
+    fi
+    if [ "$PRESERVE_CONFIG" -eq 0 ] && [ "$ENABLE_AUTO_UPGRADE" = "1" ]; then
+        __saved_changed=$CHANGED
+        TMP_UPGRADE_UNIT=$(mktemp "${UPGRADE_UNIT}.XXXXXX")
+        cat > "$TMP_UPGRADE_UNIT" <<'UPGRADE_UNIT'
+[Unit]
+Description=Vulnfrog agent opt-in auto-upgrade
+Documentation=https://github.com/lilfrogdev/vulnfrog
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/bin/vulnfrog-agent upgrade --auto --config /etc/vulnfrog/agent.yaml
+TimeoutStartSec=5min
+StateDirectory=vulnfrog-agent-upgrade
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /var/lib/vulnfrog-agent-upgrade
+ReadOnlyPaths=/etc/vulnfrog
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UPGRADE_UNIT
+        reconcile "$TMP_UPGRADE_UNIT" "$UPGRADE_UNIT" 0644
+        TMP_UPGRADE_TIMER=$(mktemp "${UPGRADE_TIMER}.XXXXXX")
+        cat > "$TMP_UPGRADE_TIMER" <<'UPGRADE_TIMER'
+[Unit]
+Description=Vulnfrog agent opt-in auto-upgrade timer
+Documentation=https://github.com/lilfrogdev/vulnfrog
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UPGRADE_TIMER
+        reconcile "$TMP_UPGRADE_TIMER" "$UPGRADE_TIMER" 0644
+        CHANGED=$__saved_changed
+        if [ "$SYSTEMD" -eq 1 ]; then
+            systemctl daemon-reload
+            systemctl enable --now vulnfrog-agent-upgrade.timer
+        fi
+    elif [ "$PRESERVE_CONFIG" -eq 0 ] && { [ "$ENABLE_AUTO_UPGRADE" = "0" ] || { [ "$REPLACE_CONFIG" -eq 1 ] && [ "$ENABLE_AUTO_UPGRADE" != "1" ]; }; }; then
+        if [ -f "$UPGRADE_TIMER" ] || [ -f "$UPGRADE_UNIT" ]; then
+            if [ "$SYSTEMD" -eq 1 ]; then
+                systemctl stop vulnfrog-agent-upgrade.timer 2>/dev/null || true
+                systemctl disable vulnfrog-agent-upgrade.timer 2>/dev/null || true
+            fi
+            rm -f "$UPGRADE_TIMER" "$UPGRADE_UNIT"
+            if [ "$SYSTEMD" -eq 1 ]; then systemctl daemon-reload 2>/dev/null || true; fi
             CHANGED=1
         fi
     fi

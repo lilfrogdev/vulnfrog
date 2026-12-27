@@ -119,3 +119,55 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 WantedBy=multi-user.target
 `, binaryPath, configPath, tokenPath, filepath.Base(stateDir), stateDir)
 }
+
+func renderAgentUpgradeServiceUnit() string {
+	return `[Unit]
+Description=Vulnfrog agent opt-in auto-upgrade
+Documentation=https://github.com/lilfrogdev/vulnfrog
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/bin/vulnfrog-agent upgrade --auto --config /etc/vulnfrog/agent.yaml
+TimeoutStartSec=5min
+StateDirectory=vulnfrog-agent-upgrade
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /var/lib/vulnfrog-agent-upgrade
+ReadOnlyPaths=/etc/vulnfrog
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+`
+}
+
+func renderAgentUpgradeTimerUnit() string {
+	return `[Unit]
+Description=Vulnfrog agent opt-in auto-upgrade timer
+Documentation=https://github.com/lilfrogdev/vulnfrog
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+`
+}

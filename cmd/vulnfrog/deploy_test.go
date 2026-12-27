@@ -518,7 +518,7 @@ func TestDeployTLSMinVersionYAMLAndHealthClient(t *testing.T) {
 
 	t.Run("runDeploy uploads propagated server and agent YAML", func(t *testing.T) {
 		runner := &mockDeployRunner{
-			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_BINARY_TLS_MIN=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+			probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_BINARY_TLS_MIN=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n",
 		}
 		deps, _ := baseDeployDeps(t, runner)
 		opts := deployOptions{
@@ -559,7 +559,7 @@ func TestDeployTLSMinVersionYAMLAndHealthClient(t *testing.T) {
 		srv := startVersionLockedTLSServer(t, tls.VersionTLS12, tls.VersionTLS12)
 		newRunner := func() *mockDeployRunner {
 			return &mockDeployRunner{
-				probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+				probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n",
 			}
 		}
 		baseOpts := deployOptions{
@@ -1134,7 +1134,7 @@ type failingAgentMirrorRunner struct {
 
 func (f *failingAgentMirrorRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
 	text := name + " " + strings.Join(args, " ")
-	if name == "ssh" && strings.Contains(text, "/var/lib/vulnfrog/agent-bin/") && strings.Contains(text, "release.sums") {
+	if name == "ssh" && strings.Contains(text, "flock -x") && strings.Contains(text, "SHA256SUMS") {
 		f.mu.Lock()
 		f.calls = append(f.calls, deployCall{Name: name, Args: append([]string(nil), args...)})
 		f.mu.Unlock()
@@ -1201,11 +1201,24 @@ func TestDeployAgentBinMirrorLocalUploadAndYAML(t *testing.T) {
 	if deployFindSCP(calls, "SHA256SUMS") < 0 {
 		t.Fatalf("missing SHA256SUMS upload\ncalls: %+v", calls)
 	}
-	if deployFindText(calls, "sudo install -d -o vulnfrog -g vulnfrog -m 0750 /var/lib/vulnfrog/agent-bin") < 0 {
-		t.Fatalf("missing agent-bin directory creation with vulnfrog:vulnfrog 0750\ncalls: %+v", calls)
+	if deployFindText(calls, "sudo install -d -o root -g vulnfrog -m 0750 /var/lib/vulnfrog/agent-bin") < 0 {
+		t.Fatalf("missing agent-bin directory creation with root:vulnfrog 0750\ncalls: %+v", calls)
 	}
-	if deployFindText(calls, "sudo install -o vulnfrog -g vulnfrog -m 0644 vulnfrog-agent-linux-amd64 vulnfrog-agent-linux-arm64 SHA256SUMS /var/lib/vulnfrog/agent-bin/") < 0 {
+	installIdx := deployFindText(calls, "for asset in vulnfrog-agent-linux-amd64 vulnfrog-agent-linux-arm64; do install -o root -g vulnfrog -m 0644")
+	if installIdx < 0 {
 		t.Fatalf("missing agent-bin install step\ncalls: %+v", calls)
+	}
+	installScript := deployCallText(calls[installIdx])
+	for _, want := range []string{
+		"flock -x 9", "/var/lib/vulnfrog/agent-bin/mirror.lock", "command -v flock",
+		`test ! -L "$mirror_dir"`, `test ! -L "$lock_file"`,
+		`install -d -o root -g vulnfrog -m 0750 "$mirror_dir"`,
+		`install -o root -g vulnfrog -m 0644 "$stage_dir/SHA256SUMS" "$mirror_dir/SHA256SUMS"`,
+		`rm -f "$mirror_dir/current.json" "$mirror_dir/SHA256SUMS.sig" "$mirror_dir/SHA256SUMS.sigstore.json"`,
+	} {
+		if !strings.Contains(installScript, want) {
+			t.Fatalf("local agent mirror install script missing %q:\n%s", want, installScript)
+		}
 	}
 	wantSums := fmt.Sprintf("%x  vulnfrog-agent-linux-amd64\n%x  vulnfrog-agent-linux-arm64\n",
 		sha256.Sum256([]byte("amd64-elf")), sha256.Sum256([]byte("arm64-elf")))
@@ -1230,8 +1243,23 @@ func TestDeployAgentBinMirrorRemoteFallbackNonFatalAndSkip(t *testing.T) {
 		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
 			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
 		}
-		if deployFindText(runner.snapshot(), "release.sums") < 0 {
+		calls := runner.snapshot()
+		fallbackIdx := deployFindText(calls, "verify.sums")
+		if fallbackIdx < 0 {
 			t.Fatalf("expected fallback to GitHub Releases when no recognized local agent assets exist")
+		}
+		fallbackScript := deployCallText(calls[fallbackIdx])
+		for _, want := range []string{
+			"flock -x", "/var/lib/vulnfrog/agent-bin/mirror.lock", "command -v flock",
+			`-o SHA256SUMS`, ">> verify.sums", "SHA256SUMS.sigstore.json", "SHA256SUMS.sig",
+			`rm -f "$mirror_dir/current.json"`, `rm -f "$mirror_dir/SHA256SUMS.sig"`, `rm -f "$mirror_dir/SHA256SUMS.sigstore.json"`,
+		} {
+			if !strings.Contains(fallbackScript, want) {
+				t.Fatalf("GitHub mirror fallback script missing %q:\n%s", want, fallbackScript)
+			}
+		}
+		if strings.Contains(fallbackScript, ">> SHA256SUMS") {
+			t.Fatalf("GitHub mirror fallback rewrote raw SHA256SUMS:\n%s", fallbackScript)
 		}
 	})
 
@@ -1302,13 +1330,16 @@ func TestDeployAgentBinMirrorRemoteFallbackNonFatalAndSkip(t *testing.T) {
 			t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
 		}
 		calls := runner.snapshot()
-		idx := deployFindText(calls, "sudo install -o vulnfrog -g vulnfrog -m 0644 vulnfrog-agent-linux-amd64 SHA256SUMS /var/lib/vulnfrog/agent-bin/")
+		idx := deployFindText(calls, "for asset in vulnfrog-agent-linux-amd64; do install -o root -g vulnfrog -m 0644")
 		if idx < 0 {
 			t.Fatalf("missing partial agent-bin install step\ncalls: %+v", calls)
 		}
 		installCmd := strings.Join(calls[idx].Args, " ")
-		if !strings.Contains(installCmd, "for asset in vulnfrog-agent-linux-arm64;") || !strings.Contains(installCmd, "/var/lib/vulnfrog/agent-bin/SHA256SUMS >> SHA256SUMS") {
+		if !strings.Contains(installCmd, "for asset in vulnfrog-agent-linux-arm64;") || !strings.Contains(installCmd, `"$src_dir/SHA256SUMS"`) || !strings.Contains(installCmd, `>> "$stage_dir/final.SHA256SUMS"`) {
 			t.Fatalf("partial install missing checksum preservation for untouched arm64 binary:\n%s", installCmd)
+		}
+		if strings.Index(installCmd, "flock -x 9") > strings.Index(installCmd, "current.json") {
+			t.Fatalf("partial install reads current.json before acquiring mirror.lock:\n%s", installCmd)
 		}
 	})
 }
@@ -1504,7 +1535,7 @@ func TestDeployVpsWebFullFlow(t *testing.T) {
 	t.Run("pending first snapshot", func(t *testing.T) {
 		t.Parallel()
 		runner := &mockDeployRunner{
-			probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+			probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 			initOut:   "api key created\n  key:      vfk_vpskey\n",
 			enrollOut: "Enrolled host hst_enrolled in workspace ws_default\n",
 		}
@@ -1629,7 +1660,7 @@ func TestDeployVpsWebFullFlow(t *testing.T) {
 	t.Run("first snapshot observed", func(t *testing.T) {
 		t.Parallel()
 		runner := &mockDeployRunner{
-			probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+			probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 			initOut:   "api key created\n  key:      vfk_vpskey\n",
 			enrollOut: "Enrolled host hst_enrolled in workspace ws_default\n",
 		}
@@ -1675,7 +1706,7 @@ func containsString(values []string, want string) bool {
 func TestDeployVpsWebIdempotentRerun(t *testing.T) {
 	t.Parallel()
 	runner := &mockDeployRunner{
-		probe:   "VF_OS=Linux\nVF_ARCH=arm64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+		probe:   "VF_OS=Linux\nVF_ARCH=arm64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n",
 		initOut: "key: vfk_should_not_be_used\n",
 	}
 	deps, configPath := baseDeployDeps(t, runner)
@@ -1879,7 +1910,7 @@ url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
-    --proto|--proto-redir|--max-time) shift 2 ;;
+    --proto|--proto-redir|--max-time|--connect-timeout|--max-filesize) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
@@ -1967,9 +1998,10 @@ func TestDeployAgentBinaryInstallScriptVerification(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(fixtureDir, "vulnfrog-agent-linux-amd64"), payload, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			toolBin := deployMockToolBin(t, "sh", "awk", "mktemp", "rm", "mv", "install", "cp", "shasum", "sha256sum", "chmod", "cat")
+			toolBin := deployMockToolBin(t, "sh", "awk", "mktemp", "rm", "mv", "install", "cp", "shasum", "sha256sum", "chmod", "cat", "mkdir", "flock", "wc", "tr")
 			target := filepath.Join(root, "vulnfrog-agent")
-			cmd := exec.Command("sh", "-c", script)
+			runScript := strings.ReplaceAll(script, "/var/lib/vulnfrog-agent-upgrade", filepath.Join(root, "upgrade-state"))
+			cmd := exec.Command("sh", "-c", runScript)
 			cmd.Env = []string{
 				"PATH=" + mockBin + ":" + toolBin,
 				"FIXTURE_DIR=" + fixtureDir,
@@ -2172,7 +2204,7 @@ func TestDeployVpsWebNeverPrintsSecrets(t *testing.T) {
 	}
 	newRunner := func() *mockDeployRunner {
 		return &mockDeployRunner{
-			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n",
 			initOut: initOut,
 		}
 	}
@@ -2254,7 +2286,7 @@ func TestDeployVpsWebNeverPrintsSecrets(t *testing.T) {
 func TestDeployFreshCaddyDefersAgentEnrollment(t *testing.T) {
 	t.Parallel()
 	runner := &mockDeployRunner{
-		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 		initOut: "api key created\n  key:      vfk_caddykey\n",
 	}
 	deps, _ := baseDeployDeps(t, runner)
@@ -2868,8 +2900,8 @@ func TestDeployInstallAgentRefusesPlaintextRemoteHTTP(t *testing.T) {
 		name  string
 		probe string
 	}{
-		{"fresh install", "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n"},
-		{"existing agent token rerun", "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n"},
+		{"fresh install", "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n"},
+		{"existing agent token rerun", "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2903,7 +2935,7 @@ func TestDeployInstallAgentRefusesPlaintextRemoteHTTP(t *testing.T) {
 	}
 	t.Run("derived plaintext base URL with existing token", func(t *testing.T) {
 		t.Parallel()
-		runner := &mockDeployRunner{probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n"}
+		runner := &mockDeployRunner{probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n"}
 		deps, _ := baseDeployDeps(t, runner)
 		opts := deployOptions{Target: "ops@vps.example.com", SSHPort: 22, TLS: "none", InstallAgent: true, Email: "ops@example.com"}
 		var out, errOut bytes.Buffer
@@ -2946,7 +2978,7 @@ func TestDeploySanitizesCredentialErrors(t *testing.T) {
 		t.Parallel()
 		for _, jsonMode := range []bool{false, true} {
 			runner := &mockDeployRunner{
-				probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=0\n",
+				probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 				initOut: "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n",
 			}
 			deps, _ := baseDeployDeps(t, runner)
@@ -2973,7 +3005,7 @@ func TestDeploySanitizesCredentialErrors(t *testing.T) {
 		t.Parallel()
 		for _, jsonMode := range []bool{false, true} {
 			runner := &mockDeployRunner{
-				probe:        "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=0\n",
+				probe:        "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 				initOut:      "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n",
 				enrollErr:    errors.New("exit status 1"),
 				enrollStderr: "fatal: enrollment failed for token " + rawToken + " key " + apiKey + "\n",
@@ -3006,7 +3038,7 @@ func TestDeployPartialInitPersistsBootstrapCredentials(t *testing.T) {
 	t.Parallel()
 	const adminPassword = "partialAdminPass!42"
 	runner := &mockDeployRunner{
-		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+		probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n",
 		initOut: "created admin ops@example.com\n  password: " + adminPassword + "\n",
 		initErr: errors.New("exit status 1"),
 	}
@@ -3033,7 +3065,7 @@ func TestDeployBootstrapFilesNeverOverwrite(t *testing.T) {
 	t.Parallel()
 	runnerFor := func(password, apiKey string) *mockDeployRunner {
 		return &mockDeployRunner{
-			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n",
+			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n",
 			initOut: "created admin ops@example.com\n  password: " + password + "\n\napi key created\n  key:      " + apiKey + "\n",
 		}
 	}
@@ -3094,7 +3126,7 @@ func TestDeployProbeEmptyTokenDoesNotSkipEnrollment(t *testing.T) {
 	if values["VF_AGENT_TOKEN"] != "0" {
 		t.Fatalf("empty agent.token reported VF_AGENT_TOKEN=%q", values["VF_AGENT_TOKEN"])
 	}
-	probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=" + values["VF_AGENT_TOKEN"] + "\n"
+	probe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=" + values["VF_AGENT_TOKEN"] + "\nVF_AGENT_CONFIG=0\n"
 	t.Run("enrolls when token file is empty", func(t *testing.T) {
 		t.Parallel()
 		runner := &mockDeployRunner{
@@ -3325,7 +3357,7 @@ func TestDeployRemoteLoopbackNeverContactsOperatorLocalHTTP(t *testing.T) {
 			const adminPassword = "loopbackAdminPass!1"
 			const apiKey = "vfk_loopback_secret_key"
 			runner := &mockDeployRunner{
-				probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+				probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 				initOut: "created admin ops@example.com\n  password: " + adminPassword + "\n\napi key created\n  key:      " + apiKey + "\n",
 			}
 			deps, configPath := baseDeployDeps(t, runner)
@@ -3396,7 +3428,7 @@ func TestDeployInstallAgentBootstrapProtected(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			runner := &mockDeployRunner{
-				probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+				probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 				initOut:   initOut,
 				enrollOut: "Enrolled host hst_standalone in workspace ws_default\n",
 			}
@@ -3530,7 +3562,7 @@ func runDeployProbeFallback(t *testing.T, serverYAML, agentYAML string) (map[str
 
 func deployProbeFixtureWithTLS(values map[string]string) string {
 	var b strings.Builder
-	b.WriteString("VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_BINARY_TLS_MIN=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\n")
+	b.WriteString("VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_BINARY_TLS_MIN=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n")
 	for _, key := range []string{"VF_SERVER_TLS_MIN", "VF_SERVER_TLS_OUTBOUND_MIN", "VF_AGENT_TLS_MIN"} {
 		if v := values[key]; v != "" {
 			b.WriteString(key + "=" + v + "\n")
@@ -3541,7 +3573,7 @@ func deployProbeFixtureWithTLS(values map[string]string) string {
 
 func TestDeployRejectsOldServerBinaryForTLS13(t *testing.T) {
 	clearDeployTLSEnv(t)
-	oldProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n"
+	oldProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n"
 	baseOpts := deployOptions{
 		Target:          "root@vps.example.com",
 		SSHPort:         22,
@@ -3618,7 +3650,7 @@ func TestDeployRejectsOldServerBinaryForTLS13(t *testing.T) {
 
 func TestDeployRejectsOldAgentBinaryForAgentTLS13(t *testing.T) {
 	clearDeployTLSEnv(t)
-	oldProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_BINARY_TLS_MIN=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_BINARY_TLS_MIN=0\n"
+	oldProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_BINARY_TLS_MIN=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_BINARY_TLS_MIN=0\nVF_AGENT_CONFIG=1\n"
 	cases := []struct {
 		name  string
 		opts  deployOptions
@@ -3708,7 +3740,7 @@ func TestDeployRejectsOldAgentBinaryForAgentTLS13(t *testing.T) {
 	})
 }
 
-const deployProbeTLS13Fixture = "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_BINARY_TLS_MIN=1\nVF_DB=1\nVF_CONFIG=1\nVF_SERVER_TLS_MIN=1.3\nVF_SERVER_TLS_OUTBOUND_MIN=1.3\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_TLS_MIN=1.3\n"
+const deployProbeTLS13Fixture = "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_BINARY_TLS_MIN=1\nVF_DB=1\nVF_CONFIG=1\nVF_SERVER_TLS_MIN=1.3\nVF_SERVER_TLS_OUTBOUND_MIN=1.3\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_TLS_MIN=1.3\nVF_AGENT_CONFIG=1\n"
 
 func TestDeployRedeployPreservesRemoteTLSMinimums(t *testing.T) {
 	clearDeployTLSEnv(t)
@@ -4520,6 +4552,8 @@ func TestSystemdUnitParityWithCheckedInFiles(t *testing.T) {
 	}{
 		{"server", filepath.Join("..", "..", "deploy", "systemd", "vulnfrog-server.service"), remoteSystemdUnit()},
 		{"agent", filepath.Join("..", "..", "deploy", "systemd", "vulnfrog-agent.service"), renderDeployAgentServiceUnit()},
+		{"agent upgrade service", filepath.Join("..", "..", "deploy", "systemd", "vulnfrog-agent-upgrade.service"), renderAgentUpgradeServiceUnit()},
+		{"agent upgrade timer", filepath.Join("..", "..", "deploy", "systemd", "vulnfrog-agent-upgrade.timer"), renderAgentUpgradeTimerUnit()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4571,8 +4605,8 @@ func deployAssertStageCleaned(t *testing.T, calls []deployCall, stage string) {
 
 func TestDeployRemoteStagingCleanupOnFailure(t *testing.T) {
 	t.Parallel()
-	serverProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n"
-	agentProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n"
+	serverProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n"
+	agentProbe := "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n"
 	serverOpts := deployOptions{
 		Target:          "root@vps.example.com",
 		SSHPort:         22,
@@ -4975,7 +5009,7 @@ func TestWithRemoteStageCleanupOwnership(t *testing.T) {
 func TestDeployStagingDirectoryCleanedExactlyOnce(t *testing.T) {
 	t.Parallel()
 	runner := &mockDeployRunner{
-		probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+		probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 		initOut:   "created admin ops@example.com\n  password: s3cretAdmin!Pass\n\napi key created\n  key:      vfk_stage_key\n",
 		enrollOut: "Enrolled host hst_stage in workspace ws_default\n",
 	}
@@ -5242,7 +5276,7 @@ func TestDeployLocalHostRiskBriefFromObservedSnapshot(t *testing.T) {
 		return http.StatusOK, `{}`
 	}}
 	runner := &mockDeployRunner{
-		probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+		probe:     "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 		initOut:   "api key created\n  key:      " + apiKey + "\n",
 		enrollOut: "Enrolled host " + hostID + " in workspace ws_default\n",
 	}
@@ -5307,7 +5341,7 @@ func TestDeployOpportunisticMCPClients(t *testing.T) {
 	}
 	run := func(t *testing.T, configure func(*deployOptions, *deployDeps)) mcpRun {
 		t.Helper()
-		runner := &mockDeployRunner{probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n"}
+		runner := &mockDeployRunner{probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n"}
 		deps, _ := baseDeployDeps(t, runner)
 		var got mcpRun
 		got.writes = map[string]string{}
@@ -5562,7 +5596,7 @@ func TestDeployRemoteEnrollTargets(t *testing.T) {
 	run := func(t *testing.T, jsonOut bool, targets []string, failTarget string) (int, string, string, deployResult, *mockDeployRunner, *deployRouteTransport) {
 		t.Helper()
 		runner := &mockDeployRunner{
-			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 			initOut: "api key created\n  key:      " + apiKey + "\n",
 		}
 		runner.stdinHook = func(stdin, name, text string) (bool, string, string, error) {
@@ -5719,8 +5753,8 @@ func TestDeployRemoteEnrollTargets(t *testing.T) {
 
 func TestDeployRemoteEnrollPreservesExistingTLSMinVersion(t *testing.T) {
 	clearDeployTLSEnv(t)
-	const deployProbe = "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\n"
-	const edgeProbe = "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=edge-1\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://frog.example.com\nVF_AGENT_TLS_MIN=1.3\n"
+	const deployProbe = "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_TOKEN=1\nVF_AGENT_CONFIG=1\n"
+	const edgeProbe = "VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=edge-1\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=1\nVF_AGENT_BINARY_TLS_MIN=1\nVF_AGENT_TOKEN=1\nVF_AGENT_SERVER_URL=https://frog.example.com\nVF_AGENT_TLS_MIN=1.3\nVF_AGENT_CONFIG=1\n"
 	runner := &mockDeployRunner{}
 	runner.runHook = func(name, text string) (bool, string, string, error) {
 		if name == "ssh" && strings.Contains(text, "VF_OS=") {
@@ -5936,7 +5970,7 @@ func TestDeployDryRunEnrollCommandParses(t *testing.T) {
 func TestDeployEnrollRejectsPlaintextDerivedBaseURLBeforeMutation(t *testing.T) {
 	clearDeployTLSEnv(t)
 	runner := &mockDeployRunner{
-		probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n",
+		probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
 	}
 	deps, _ := baseDeployDeps(t, runner)
 	deps.Health = &http.Client{Transport: deployStubTransport{}}
@@ -6078,9 +6112,9 @@ done
 case "$script" in
   *"VF_OS="*)
     if [ "$target" = "ops@edge-1" ]; then
-      printf 'VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=edge-1\nVF_TAILSCALE=0\nVF_BINARY=0\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n'
+      printf 'VF_OS=Linux\nVF_ARCH=amd64\nVF_HOSTNAME=edge-1\nVF_TAILSCALE=0\nVF_BINARY=0\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n'
     else
-      printf 'VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\n'
+      printf 'VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\nVF_CONFIG=1\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n'
     fi
     exit 0
     ;;
@@ -6130,5 +6164,371 @@ func TestSetupDeployEnvCredentialsMarkedExplicit(t *testing.T) {
 	}
 	if !strings.Contains(out, "ops@edge-1: enrolled") {
 		t.Fatalf("deploy output missing remote enrollment:\n%s", out)
+	}
+}
+
+type deployMirrorScriptRunner struct {
+	t           *testing.T
+	mirrorDir   string
+	stagePath   string
+	actualStage string
+	binDir      string
+}
+
+func (r *deployMirrorScriptRunner) mapPaths(script string) string {
+	script = strings.ReplaceAll(script, deployRemoteAgentBinDir, r.mirrorDir)
+	script = strings.ReplaceAll(script, r.stagePath, r.actualStage)
+	return script
+}
+
+func (r *deployMirrorScriptRunner) mapRemotePath(remotePath string) string {
+	if strings.HasPrefix(remotePath, deployRemoteAgentBinDir) {
+		return r.mirrorDir + strings.TrimPrefix(remotePath, deployRemoteAgentBinDir)
+	}
+	if strings.HasPrefix(remotePath, r.stagePath) {
+		return r.actualStage + strings.TrimPrefix(remotePath, r.stagePath)
+	}
+	return filepath.Join(r.t.TempDir(), filepath.Base(remotePath))
+}
+
+func (r *deployMirrorScriptRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
+	switch name {
+	case "scp":
+		localPath := args[len(args)-2]
+		remote := args[len(args)-1]
+		idx := strings.Index(remote, ":")
+		if idx < 0 {
+			return "", "invalid scp target", errors.New("invalid scp target")
+		}
+		target := r.mapRemotePath(remote[idx+1:])
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			return "", err.Error(), err
+		}
+		data, err := os.ReadFile(localPath)
+		if err != nil {
+			return "", err.Error(), err
+		}
+		if err := os.WriteFile(target, data, 0o600); err != nil {
+			return "", err.Error(), err
+		}
+		return "", "", nil
+	case "ssh":
+		script := r.mapPaths(args[len(args)-1])
+		cmd := exec.CommandContext(ctx, "sh", "-c", script)
+		cmd.Env = append(os.Environ(), "PATH="+r.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		var out, errOut bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errOut
+		err := cmd.Run()
+		return out.String(), errOut.String(), err
+	default:
+		return "", "", nil
+	}
+}
+
+func newDeployMirrorMockBin(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	deployWriteExecutable(t, filepath.Join(dir, "sudo"), "#!/bin/sh\nif [ \"$1\" = \"-n\" ]; then shift; fi\nexec \"$@\"\n")
+	deployWriteExecutable(t, filepath.Join(dir, "chown"), "#!/bin/sh\nexit 0\n")
+	deployWriteExecutable(t, filepath.Join(dir, "install"), `#!/bin/sh
+mode=0644
+dir=0
+src=""
+dst=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-g) shift 2 ;;
+    -m) mode="$2"; shift 2 ;;
+    -d) dir=1; shift ;;
+    -*) shift ;;
+    *) if [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;
+  esac
+done
+if [ "$dir" = "1" ]; then mkdir -p "$src" && chmod "$mode" "$src"; exit 0; fi
+cp "$src" "$dst" && chmod "$mode" "$dst"
+`)
+	return dir
+}
+
+func TestUploadDeployAgentsPartialPreservesUntouchedInLockedMirror(t *testing.T) {
+	t.Parallel()
+	oldArm := []byte("old-arm64-elf")
+	newAmd := []byte("new-amd64-elf")
+	oldArmLine := fmt.Sprintf("%x  vulnfrog-agent-linux-arm64\n", sha256.Sum256(oldArm))
+
+	runUpload := func(t *testing.T, localFile []byte, setup func(mirrorDir string)) (string, error) {
+		t.Helper()
+		localDir := t.TempDir()
+		localAmd := filepath.Join(localDir, "vulnfrog-agent-linux-amd64")
+		if err := os.WriteFile(localAmd, localFile, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mirrorDir := filepath.Join(t.TempDir(), "agent-bin")
+		if err := os.MkdirAll(mirrorDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		setup(mirrorDir)
+		stagePath := "/tmp/" + filepath.Base(localDir) + "-agents"
+		runner := &deployMirrorScriptRunner{
+			t: t, mirrorDir: mirrorDir, stagePath: stagePath,
+			actualStage: filepath.Join(t.TempDir(), "agents-stage"),
+			binDir:      newDeployMirrorMockBin(t),
+		}
+		remote := &deployExec{
+			ctx: context.Background(), opts: deployOptions{Target: "root@host", SSHPort: 22},
+			deps: deployDeps{Runner: runner}, out: io.Discard, errOut: io.Discard,
+		}
+		err := uploadDeployAgents(remote, map[string]string{"vulnfrog-agent-linux-amd64": localAmd}, localDir)
+		return mirrorDir, err
+	}
+
+	assertMirror := func(t *testing.T, mirrorDir string, wantArm []byte) {
+		t.Helper()
+		gotAmd, err := os.ReadFile(filepath.Join(mirrorDir, "vulnfrog-agent-linux-amd64"))
+		if err != nil || !bytes.Equal(gotAmd, newAmd) {
+			t.Fatalf("flat amd64 = %q err=%v", gotAmd, err)
+		}
+		gotArm, err := os.ReadFile(filepath.Join(mirrorDir, "vulnfrog-agent-linux-arm64"))
+		if err != nil || !bytes.Equal(gotArm, wantArm) {
+			t.Fatalf("flat arm64 = %q err=%v, want %q", gotArm, err, wantArm)
+		}
+		rawSums, err := os.ReadFile(filepath.Join(mirrorDir, "SHA256SUMS"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sumsText := string(rawSums)
+		wantAmdLine := fmt.Sprintf("%x  vulnfrog-agent-linux-amd64\n", sha256.Sum256(newAmd))
+		wantArmLine := fmt.Sprintf("%x  vulnfrog-agent-linux-arm64\n", sha256.Sum256(wantArm))
+		if !strings.Contains(sumsText, wantAmdLine) || !strings.Contains(sumsText, wantArmLine) {
+			t.Fatalf("SHA256SUMS missing expected entries:\n%s", sumsText)
+		}
+		if lines := strings.Count(strings.TrimSpace(sumsText), "\n") + 1; lines != 2 {
+			t.Fatalf("SHA256SUMS has %d entries, want 2:\n%s", lines, sumsText)
+		}
+		for _, stale := range []string{"current.json", "SHA256SUMS.sig", "SHA256SUMS.sigstore.json"} {
+			if _, err := os.Stat(filepath.Join(mirrorDir, stale)); !os.IsNotExist(err) {
+				t.Fatalf("stale %s was not removed: %v", stale, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(mirrorDir, "mirror.lock")); err != nil {
+			t.Fatalf("mirror.lock missing: %v", err)
+		}
+	}
+
+	t.Run("generation current.json preserves untouched architecture", func(t *testing.T) {
+		t.Parallel()
+		mirrorDir, err := runUpload(t, newAmd, func(mirrorDir string) {
+			genDir := filepath.Join(mirrorDir, "releases", "gen-test")
+			if err := os.MkdirAll(genDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(genDir, "vulnfrog-agent-linux-arm64"), oldArm, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(genDir, "SHA256SUMS"), []byte(oldArmLine), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(mirrorDir, "current.json"), []byte("{\n  \"generation\": \"gen-test\"\n}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, stale := range []string{"SHA256SUMS.sig", "SHA256SUMS.sigstore.json"} {
+				if err := os.WriteFile(filepath.Join(mirrorDir, stale), []byte("stale"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		if err != nil {
+			t.Fatalf("uploadDeployAgents: %v", err)
+		}
+		assertMirror(t, mirrorDir, oldArm)
+	})
+
+	t.Run("flat mirror preserves untouched architecture", func(t *testing.T) {
+		t.Parallel()
+		mirrorDir, err := runUpload(t, newAmd, func(mirrorDir string) {
+			if err := os.WriteFile(filepath.Join(mirrorDir, "vulnfrog-agent-linux-arm64"), oldArm, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(mirrorDir, "SHA256SUMS"), []byte(oldArmLine), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err != nil {
+			t.Fatalf("uploadDeployAgents: %v", err)
+		}
+		assertMirror(t, mirrorDir, oldArm)
+	})
+
+	t.Run("untouched checksum mismatch fails closed", func(t *testing.T) {
+		t.Parallel()
+		badLine := fmt.Sprintf("%x  vulnfrog-agent-linux-arm64\n", sha256.Sum256([]byte("different-arm64")))
+		mirrorDir, err := runUpload(t, newAmd, func(mirrorDir string) {
+			if err := os.WriteFile(filepath.Join(mirrorDir, "vulnfrog-agent-linux-arm64"), oldArm, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(mirrorDir, "SHA256SUMS"), []byte(badLine), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(mirrorDir, "current.json"), []byte("{\n  \"generation\": \"gen-test\"\n}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err == nil {
+			t.Fatalf("uploadDeployAgents succeeded with mismatched untouched checksum")
+		}
+		if _, statErr := os.Stat(filepath.Join(mirrorDir, "vulnfrog-agent-linux-amd64")); !os.IsNotExist(statErr) {
+			t.Fatalf("failed upload installed amd64 binary")
+		}
+		if _, statErr := os.Stat(filepath.Join(mirrorDir, "current.json")); statErr != nil {
+			t.Fatalf("failed upload removed current.json: %v", statErr)
+		}
+	})
+}
+
+func TestDeployDeferredEnrollmentNextStepsIncludeTimer(t *testing.T) {
+	clearDeployTLSEnv(t)
+	auto := true
+	const timerStep = "enable auto-upgrade timer: sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-agent-upgrade.timer"
+
+	t.Run("caddy defers enrollment and reports timer", func(t *testing.T) {
+		runner := &mockDeployRunner{
+			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
+			initOut: "api key created\n  key:      vfk_caddytimer\n",
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		deps.Health = &http.Client{Transport: deployErrorTransport{}}
+		opts := deployOptions{
+			Target: "root@frog.example.com", SSHPort: 22, Profile: "vps-web", TLS: "caddy",
+			BaseURL: "https://frog.example.com", Email: "ops@example.com", SkipAgentMirror: true, JSON: true,
+			AgentProvision: config.AgentProvisionSpec{AutoUpgrade: &auto},
+		}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d stderr=%s", code, errOut.String())
+		}
+		var result deployResult
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+			t.Fatalf("decode deploy result: %v\n%s", err, out.String())
+		}
+		if !result.AgentInstalled || result.AgentEnrolled || len(runner.stdinSnapshot()) != 0 {
+			t.Fatalf("unexpected caddy deferred result: %+v stdin=%+v", result, runner.stdinSnapshot())
+		}
+		joined := strings.Join(result.NextSteps, "\n")
+		if !strings.Contains(joined, timerStep) || !strings.Contains(joined, "systemctl enable --now vulnfrog-agent") {
+			t.Fatalf("caddy next steps missing timer or agent service:\n%s", joined)
+		}
+		if deployFindText(runner.snapshot(), "vulnfrog-agent-upgrade.timer") < 0 {
+			t.Fatalf("caddy deploy did not install upgrade timer unit")
+		}
+	})
+
+	t.Run("loopback defers enrollment and reports timer", func(t *testing.T) {
+		runner := &mockDeployRunner{
+			probe:   "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=0\n",
+			initOut: "created admin ops@example.com\n  password: loopbackTimerPass!1\n\napi key created\n  key:      vfk_looptimer\n",
+		}
+		deps, _ := baseDeployDeps(t, runner)
+		deps.Health = &http.Client{Transport: deployForbiddenTransport{t: t}}
+		opts := deployOptions{
+			Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://127.0.0.1:8080",
+			Email: "ops@example.com", InstallAgent: true, SkipAgentMirror: true, JSON: true,
+			AgentProvision: config.AgentProvisionSpec{AutoUpgrade: &auto},
+		}
+		var out, errOut bytes.Buffer
+		if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+			t.Fatalf("runDeploy exit = %d stderr=%s", code, errOut.String())
+		}
+		var result deployResult
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+			t.Fatalf("decode deploy result: %v\n%s", err, out.String())
+		}
+		if !result.AgentInstalled || result.AgentEnrolled || len(runner.stdinSnapshot()) != 0 {
+			t.Fatalf("unexpected loopback deferred result: %+v stdin=%+v", result, runner.stdinSnapshot())
+		}
+		joined := strings.Join(result.NextSteps, "\n")
+		if !strings.Contains(joined, timerStep) || !strings.Contains(joined, "pair --config /etc/vulnfrog/agent.yaml --server http://127.0.0.1:8080") {
+			t.Fatalf("loopback next steps missing timer or pair instruction:\n%s", joined)
+		}
+		if deployFindText(runner.snapshot(), "vulnfrog-agent-upgrade.timer") < 0 {
+			t.Fatalf("loopback deploy did not install upgrade timer unit")
+		}
+	})
+}
+
+func TestDeployAgentConfigExistenceProbeFailureFailsClosed(t *testing.T) {
+	t.Parallel()
+	runner := &mockDeployRunner{
+		probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=0\nVF_CONFIG=0\nVF_AGENT_BINARY=0\nVF_AGENT_TOKEN=0\nVF_AGENT_CONFIG=err\n",
+	}
+	deps, _ := baseDeployDeps(t, runner)
+	opts := deployOptions{
+		Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com",
+		Email: "ops@example.com", SkipAgentMirror: true,
+	}
+	var out, errOut bytes.Buffer
+	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 1 {
+		t.Fatalf("runDeploy exit = %d, want 1 (stderr=%s)", code, errOut.String())
+	}
+	want := "cannot verify whether /etc/vulnfrog/agent.yaml exists on remote host (check sudo permissions)"
+	if !strings.Contains(errOut.String(), want) {
+		t.Fatalf("stderr = %q, want %q", errOut.String(), want)
+	}
+	calls := runner.snapshot()
+	if len(calls) != 1 || !strings.Contains(deployCallText(calls[0]), "VF_OS=") {
+		t.Fatalf("deploy mutated host after config probe failure: %+v", calls)
+	}
+}
+
+func TestDeployAgentMirrorScriptsGuardSymlinksAndLockFile(t *testing.T) {
+	t.Parallel()
+	binDir := t.TempDir()
+	amd64Path := filepath.Join(binDir, "vulnfrog-agent-linux-amd64")
+	if err := os.WriteFile(amd64Path, []byte("amd64-elf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runner := &mockDeployRunner{
+		probe: "VF_OS=Linux\nVF_ARCH=amd64\nVF_TAILSCALE=0\nVF_BINARY=1\nVF_DB=1\n",
+	}
+	deps, _ := baseDeployDeps(t, runner)
+	deps.LocalAgentBinaries = func() map[string]string {
+		return map[string]string{"vulnfrog-agent-linux-amd64": amd64Path}
+	}
+	opts := deployOptions{Target: "root@vps.example.com", SSHPort: 22, TLS: "none", BaseURL: "http://vps.example.com", Email: "ops@example.com"}
+	var out, errOut bytes.Buffer
+	if code := runDeploy(context.Background(), opts, deps, &out, &errOut); code != 0 {
+		t.Fatalf("runDeploy exit = %d, stderr=%s", code, errOut.String())
+	}
+	calls := runner.snapshot()
+	prepareIdx := deployFindText(calls, "refusing symlink mirror dir")
+	if prepareIdx < 0 {
+		t.Fatalf("missing symlink mirror dir precheck\ncalls: %+v", calls)
+	}
+	prepareText := deployCallText(calls[prepareIdx])
+	precheck := "if sudo test -L /var/lib/vulnfrog/agent-bin; then echo \"refusing symlink mirror dir\" >&2; exit 1; fi"
+	install := "sudo install -d -o root -g vulnfrog -m 0750 /var/lib/vulnfrog/agent-bin"
+	if !strings.Contains(prepareText, precheck) || strings.Index(prepareText, precheck) > strings.Index(prepareText, install) {
+		t.Fatalf("symlink mirror dir precheck must run before directory creation:\n%s", prepareText)
+	}
+	if !strings.Contains(prepareText, "if sudo test -L /var/lib/vulnfrog; then") {
+		t.Fatalf("missing parent data dir symlink precheck:\n%s", prepareText)
+	}
+	installIdx := deployFindText(calls, "for asset in vulnfrog-agent-linux-amd64; do install -o root -g vulnfrog -m 0644")
+	if installIdx < 0 {
+		t.Fatalf("missing agent-bin install step\ncalls: %+v", calls)
+	}
+	installScript := deployCallText(calls[installIdx])
+	for _, want := range []string{
+		`test ! -L "$parent_dir"`,
+		`test -f "$lock_file"`,
+		`stat -c %h "$lock_file"`,
+		`exec 9>>"$lock_file"`,
+		`sudo rm -rf`,
+	} {
+		if !strings.Contains(installScript, want) {
+			t.Fatalf("local agent mirror script missing %q:\n%s", want, installScript)
+		}
+	}
+	if strings.Contains(installScript, `exec 9>"$lock_file"`) {
+		t.Fatalf("local agent mirror script truncates lock file:\n%s", installScript)
 	}
 }

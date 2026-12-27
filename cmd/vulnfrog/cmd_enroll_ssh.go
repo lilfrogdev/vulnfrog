@@ -74,6 +74,9 @@ type enrollSSHDeps struct {
 type agentInstallSpec struct {
 	Arch, ServerURL, HubBinaryBase, TLSMinVersion                                                                                          string
 	LogsEnabled, EBPFEnabled, InstallBinary, ManageSensors, SkipConfig, SkipUnit, SkipSensors, BackupConfig, AtomicConfig, PreserveSensors bool
+	RequireVerified, AutoUpgradeEnabled                                                                                                    bool
+	UpgradePubKey, ExpectedConfigSHA256                                                                                                    string
+	TimerAction                                                                                                                            autoUpgradeTimerAction
 	Tags                                                                                                                                   map[string]string
 	ConfigYAML                                                                                                                             []byte
 }
@@ -145,42 +148,193 @@ func renderAgentYAML(serverURL, tlsMinVersion string, logsEnabled, ebpfEnabled b
 	return string(data), err
 }
 func renderAgentBinaryInstallScript(arch, hubBaseURL string) string {
+	return renderAgentBinaryInstallScriptWithPolicy(arch, hubBaseURL, false, "")
+}
+
+func renderAgentBinaryInstallScriptForSpec(spec agentInstallSpec) string {
+	requireVerified := spec.RequireVerified || spec.AutoUpgradeEnabled || strings.TrimSpace(spec.UpgradePubKey) != ""
+	return renderAgentBinaryInstallScriptWithPolicyAndConfigHash(spec.Arch, spec.HubBinaryBase, requireVerified, spec.UpgradePubKey, spec.ExpectedConfigSHA256)
+}
+
+const strictSumEntryAwk = `{f=$2; b=f; sub(/^\*+/,"",b); if(b==name){n++; if(NF!=2 || !(f==name || f=="*" name) || length($1)!=64 || $1 !~ /^[0-9a-fA-F]+$/) bad=1; d=tolower($1)}} END {if(bad || n!=1) exit 1; print d "  " name}`
+const strictSumCheckAwk = `{f=$2; b=f; sub(/^\*+/,"",b); if(b==name){n++; if(NF!=2 || !(f==name || f=="*" name) || length($1)!=64 || $1 !~ /^[0-9a-fA-F]+$/) bad=1}} END {exit (bad || n!=1)}`
+
+func renderAgentBinaryInstallScriptWithPolicy(arch, hubBaseURL string, requireVerified bool, upgradePubKey string) string {
+	return renderAgentBinaryInstallScriptWithPolicyAndConfigHash(arch, hubBaseURL, requireVerified, upgradePubKey, "")
+}
+
+func renderAgentBinaryInstallScriptWithPolicyAndConfigHash(arch, hubBaseURL string, requireVerified bool, upgradePubKey, expectedConfigSHA string) string {
+	upgradePubKey = strings.TrimSpace(upgradePubKey)
+	ecdsaPin := upgradePubKey != ""
+	requireCosign := requireVerified && !ecdsaPin
+	optionalCosign := !ecdsaPin && !requireVerified
+	ecdsaSetup := ""
+	if ecdsaPin {
+		if strings.Contains(upgradePubKey, "-----BEGIN ") {
+			ecdsaSetup = "printf '%s\\n' " + posixQuote(upgradePubKey) + " > \"$dir/release.pub\"; chmod 0600 \"$dir/release.pub\"; ecdsa_key=\"$dir/release.pub\"\n"
+		} else {
+			ecdsaSetup = "ecdsa_source=" + posixQuote(upgradePubKey) + "\n"
+		}
+	}
 	hubBlock, hubEnd := "", ""
 	if hubBase := strings.TrimRight(strings.TrimSpace(hubBaseURL), "/"); strings.HasPrefix(strings.ToLower(hubBase), "https://") {
-		hubBlock = fmt.Sprintf(`hub_base=%s; verified=0
-if dl --max-time 60 "$hub_base/agent/SHA256SUMS" -o hub.SHA256SUMS 2>/dev/null \
-   && dl --max-time 120 "$hub_base/agent/$asset" -o "$asset" 2>/dev/null \
-   && awk -v name="$asset" '($2 == name || $2 == "*" name) && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {n++} END {exit (n != 1)}' hub.SHA256SUMS; then
-  verify_sha "$asset" hub.SHA256SUMS >/dev/null
-  verified=1
-fi
-if [ "$verified" != "1" ]; then rm -f "$asset" "$asset.sha256" hub.SHA256SUMS
-`, posixQuote(hubBase))
-		hubEnd = "fi\n"
+		var b strings.Builder
+		fmt.Fprintf(&b, "hub_base=%s; verified=0\n", posixQuote(hubBase))
+		b.WriteString("if dl --connect-timeout 15 --max-time 30 --max-filesize 262144 \"$hub_base/agent/SHA256SUMS\" -o hub.SHA256SUMS 2>/dev/null \\\n")
+		b.WriteString("   && check_size hub.SHA256SUMS 262144 2>/dev/null \\\n")
+		b.WriteString("   && dl --connect-timeout 15 --max-time 120 --max-filesize 134217728 \"$hub_base/agent/$asset\" -o \"$asset\" 2>/dev/null \\\n")
+		b.WriteString("   && check_size \"$asset\" 134217728 2>/dev/null \\\n")
+		switch {
+		case ecdsaPin:
+			b.WriteString("   && dl --connect-timeout 15 --max-time 30 --max-filesize 4096 \"$hub_base/agent/SHA256SUMS.sig\" -o hub.SHA256SUMS.sig 2>/dev/null \\\n")
+			b.WriteString("   && check_size hub.SHA256SUMS.sig 4096 2>/dev/null \\\n")
+		case requireCosign:
+			b.WriteString("   && dl --connect-timeout 15 --max-time 30 --max-filesize 262144 \"$hub_base/agent/SHA256SUMS.sigstore.json\" -o hub.SHA256SUMS.sigstore.json 2>/dev/null \\\n")
+			b.WriteString("   && check_size hub.SHA256SUMS.sigstore.json 262144 2>/dev/null \\\n")
+		case optionalCosign:
+			b.WriteString("   && { if command -v cosign >/dev/null 2>&1; then dl --connect-timeout 15 --max-time 30 --max-filesize 262144 \"$hub_base/agent/SHA256SUMS.sigstore.json\" -o hub.SHA256SUMS.sigstore.json 2>/dev/null && check_size hub.SHA256SUMS.sigstore.json 262144 2>/dev/null; fi; } \\\n")
+		}
+		b.WriteString("   && awk -v name=\"$asset\" '" + strictSumCheckAwk + "' hub.SHA256SUMS; then\n")
+		if ecdsaPin {
+			b.WriteString("  verify_ecdsa hub.SHA256SUMS hub.SHA256SUMS.sig\n")
+		} else if requireCosign {
+			b.WriteString("  verify_cosign hub.SHA256SUMS hub.SHA256SUMS.sigstore.json\n")
+		} else {
+			b.WriteString("  if command -v cosign >/dev/null 2>&1; then verify_cosign hub.SHA256SUMS hub.SHA256SUMS.sigstore.json; fi\n")
+		}
+		b.WriteString("  verify_sha \"$asset\" hub.SHA256SUMS >/dev/null\n")
+		b.WriteString("  verified=1\n")
+		b.WriteString("fi\n")
+		b.WriteString("if [ \"$verified\" != \"1\" ]; then rm -f \"$asset\" \"$asset.sha256\" hub.SHA256SUMS hub.SHA256SUMS.sig hub.SHA256SUMS.sigstore.json\n")
+		hubBlock, hubEnd = b.String(), "fi\n"
 	}
-	return fmt.Sprintf(`set -eu
-asset=%s; base=%s; target="${VULNFROG_AGENT_INSTALL_PATH:-%s}"
-sudo -n sh -s -- "$asset" "$base" "$target" <<'VULNFROG_AGENT_INSTALL'
-set -eu
-asset=$1; base=$2; target=$3; tmp_target="${target}.tmp.$$"; dir=$(mktemp -d)
-dl() { curl --proto '=https' --proto-redir '=https' -fsSL "$@"; }
-cleanup() { rm -rf "$dir"; rm -f "$tmp_target" || true; }
-trap cleanup 0; chown root:root "$dir"; chmod 0700 "$dir"; cd "$dir"
-verify_sha() {
-  line=$(awk -v name="$1" '($2 == name || $2 == "*" name) && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {print tolower($1) "  " name; n++} END {exit (n != 1)}' "$2")
-  printf '%%s\n' "$line" > "$1.sha256"
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$1.sha256"; else shasum -a 256 -c "$1.sha256"; fi
-}
-%sdl --max-time 60 "$base/SHA256SUMS" -o SHA256SUMS; dl --max-time 120 "$base/$asset" -o "$asset"
-if command -v cosign >/dev/null 2>&1; then
-  dl --max-time 60 "$base/SHA256SUMS.sigstore.json" -o SHA256SUMS.sigstore.json
+	releaseVerify := ""
+	switch {
+	case ecdsaPin:
+		releaseVerify = "dl --connect-timeout 15 --max-time 30 --max-filesize 4096 \"$base/SHA256SUMS.sig\" -o SHA256SUMS.sig\ncheck_size SHA256SUMS.sig 4096\nverify_ecdsa SHA256SUMS SHA256SUMS.sig\n"
+	case requireCosign:
+		releaseVerify = "dl --connect-timeout 15 --max-time 30 --max-filesize 262144 \"$base/SHA256SUMS.sigstore.json\" -o SHA256SUMS.sigstore.json\ncheck_size SHA256SUMS.sigstore.json 262144\nverify_cosign SHA256SUMS SHA256SUMS.sigstore.json\n"
+	default:
+		releaseVerify = `if command -v cosign >/dev/null 2>&1; then
+  dl --connect-timeout 15 --max-time 30 --max-filesize 262144 "$base/SHA256SUMS.sigstore.json" -o SHA256SUMS.sigstore.json
+  check_size SHA256SUMS.sigstore.json 262144
   cosign verify-blob --bundle SHA256SUMS.sigstore.json \
     --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
     --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' SHA256SUMS >/dev/null
 fi
-verify_sha "$asset" SHA256SUMS
-%sinstall -o root -g root -m 0755 "$dir/$asset" "$tmp_target"; mv -f "$tmp_target" "$target"
-VULNFROG_AGENT_INSTALL`, posixQuote("vulnfrog-agent-linux-"+arch), posixQuote(deployReleaseDownloadBase), deployRemoteAgentBinary, hubBlock, hubEnd)
+`
+	}
+	ecdsaHelper := ""
+	if ecdsaPin {
+		ecdsaHelper = `verify_ecdsa() {
+  if ! command -v openssl >/dev/null 2>&1; then echo "agent install: openssl is required for ECDSA release verification" >&2; exit 1; fi
+  if [ ! -f "$1" ] || [ ! -f "$2" ]; then echo "agent install: missing SHA256SUMS or SHA256SUMS.sig" >&2; exit 1; fi
+  key="$ecdsa_key"
+  if [ -n "$ecdsa_source" ]; then
+    src="$ecdsa_source"
+    case "$src" in /*) ;; *) echo "agent install: release public key path must be absolute" >&2; exit 1 ;; esac
+    rest="${src#/}"
+    cur=""
+    while [ -n "$rest" ]; do
+      comp="${rest%%/*}"
+      case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+      [ -n "$comp" ] || continue
+      cur="$cur/$comp"
+      test ! -L "$cur" || { echo "agent install: release public key path contains symlink: $cur" >&2; exit 1; }
+      if [ -n "$rest" ]; then
+        anc_stat=$(stat -c '%u %a' "$cur" 2>/dev/null || stat -f '%u %Lp' "$cur" 2>/dev/null || true)
+        anc_uid=${anc_stat%% *}
+        anc_mode=${anc_stat##* }
+        if [ -z "$anc_stat" ] || [ "$anc_uid" != "0" ] || [ -z "$anc_mode" ] || [ "$anc_stat" = "$anc_mode" ] || [ $((0$anc_mode & 0022)) -ne 0 ]; then
+          echo "agent install: release public key path component $cur must be root-owned without group or world write permissions" >&2
+          exit 1
+        fi
+      fi
+    done
+    if [ ! -f "$src" ]; then echo "agent install: release public key not found: $src" >&2; exit 1; fi
+    pub_stat=$(stat -c '%u %a' "$src" 2>/dev/null || stat -f '%u %Lp' "$src" 2>/dev/null || true)
+    pub_uid=${pub_stat%% *}
+    pub_mode=${pub_stat##* }
+    if [ -z "$pub_stat" ] || [ "$pub_uid" != "0" ] || [ -z "$pub_mode" ] || [ "$pub_stat" = "$pub_mode" ] || [ $((0$pub_mode & 0022)) -ne 0 ]; then
+      echo "agent install: release public key $src must be root-owned without group or world write permissions" >&2
+      exit 1
+    fi
+    pub_size=$(wc -c < "$src" | tr -d ' ')
+    if [ -z "$pub_size" ] || [ "$pub_size" -lt 1 ] || [ "$pub_size" -gt 16384 ]; then
+      echo "agent install: release public key $src must be non-empty and at most 16384 bytes" >&2
+      exit 1
+    fi
+    cp "$src" "$dir/release.pub"
+    chmod 0600 "$dir/release.pub"
+    key="$dir/release.pub"
+  fi
+  if [ ! -f "$key" ] || [ ! -s "$key" ]; then echo "agent install: release public key not found or empty" >&2; exit 1; fi
+  key_info=$(openssl pkey -pubin -in "$key" -text -noout 2>/dev/null) || { echo "agent install: invalid ECDSA P-256 release public key" >&2; exit 1; }
+  if [ -z "$key_info" ]; then echo "agent install: invalid ECDSA P-256 release public key" >&2; exit 1; fi
+  case "$key_info" in *"Public-Key: (256 bit)"*) ;; *) echo "agent install: release public key must be ECDSA P-256" >&2; exit 1 ;; esac
+  case "$key_info" in *"ASN1 OID: prime256v1"*|*"NIST CURVE: P-256"*) ;; *) echo "agent install: release public key must use curve prime256v1 (P-256)" >&2; exit 1 ;; esac
+  if [ "$(od -An -tx1 -N1 "$2" | tr -d ' \n')" = "30" ]; then cp "$2" ecdsa.sig
+  else tr -d '\r\n \t' < "$2" | base64 -d > ecdsa.sig 2>/dev/null || { echo "agent install: invalid base64 SHA256SUMS.sig" >&2; exit 1; }
+  fi
+  if [ ! -s ecdsa.sig ]; then echo "agent install: empty SHA256SUMS.sig" >&2; exit 1; fi
+  openssl dgst -sha256 -verify "$key" -signature ecdsa.sig "$1" >/dev/null 2>&1 || { echo "agent install: ECDSA signature verification failed" >&2; exit 1; }
+}
+`
+	}
+	cosignHelper := ""
+	if !ecdsaPin {
+		cosignHelper = `verify_cosign() {
+  if ! command -v cosign >/dev/null 2>&1; then echo "agent install: cosign is required for cryptographic release verification" >&2; exit 1; fi
+  if [ ! -f "$1" ] || [ ! -f "$2" ]; then echo "agent install: missing SHA256SUMS or SHA256SUMS.sigstore.json" >&2; exit 1; fi
+  cosign verify-blob --bundle "$2" \
+    --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
+    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "$1" >/dev/null
+}
+`
+	}
+	cfgCheck := renderAgentConfigLockGuard(expectedConfigSHA, "during binary install")
+	lockStep := `if ! command -v flock >/dev/null 2>&1; then echo "agent install: flock is required to serialize agent binary updates" >&2; exit 1; fi
+lock_dir=/var/lib/vulnfrog-agent-upgrade
+lock_file=/var/lib/vulnfrog-agent-upgrade/upgrade.lock
+mkdir -p "$lock_dir" && chmod 0700 "$lock_dir" && chown root:root "$lock_dir"
+exec 9>>"$lock_file"
+flock -x 9
+` + cfgCheck + `install -o root -g root -m 0755 "$dir/$asset" "$tmp_target" && mv -f "$tmp_target" "$target"
+`
+	const scriptTemplate = `set -eu
+asset=__ASSET__; base=__BASE__; target="${VULNFROG_AGENT_INSTALL_PATH:-__TARGET__}"
+sudo -n sh -s -- "$asset" "$base" "$target" <<'VULNFROG_AGENT_INSTALL'
+set -eu
+asset=$1; base=$2; target=$3; tmp_target="${target}.tmp.$$"; dir=$(mktemp -d)
+dl() { curl --proto '=https' --proto-redir '=https' -fsSL "$@"; }
+check_size() { size=$(wc -c < "$1" 2>/dev/null | tr -d ' '); if [ -z "$size" ] || [ "$size" -lt 1 ] || [ "$size" -gt "$2" ]; then echo "agent install: $1 has invalid size" >&2; return 1; fi; }
+cleanup() { rm -rf "$dir"; rm -f "$tmp_target" || true; }
+trap cleanup 0; chown root:root "$dir"; chmod 0700 "$dir"; cd "$dir"
+verify_sha() {
+  line=$(awk -v name="$1" '` + strictSumEntryAwk + `' "$2") || { echo "agent install: SHA256SUMS must contain exactly one valid entry for $1" >&2; exit 1; }
+  printf '%s\n' "$line" > "$1.sha256"
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$1.sha256"; else shasum -a 256 -c "$1.sha256"; fi
+}
+ecdsa_key=""; ecdsa_source=""
+__ECDSA_HELPER____COSIGN_HELPER____ECDSA_SETUP____HUB_BLOCK__dl --connect-timeout 15 --max-time 30 --max-filesize 262144 "$base/SHA256SUMS" -o SHA256SUMS
+check_size SHA256SUMS 262144
+dl --connect-timeout 15 --max-time 120 --max-filesize 134217728 "$base/$asset" -o "$asset"
+check_size "$asset" 134217728
+__RELEASE_VERIFY__verify_sha "$asset" SHA256SUMS
+__HUB_END____LOCK_STEP__VULNFROG_AGENT_INSTALL
+`
+	return strings.NewReplacer(
+		"__ASSET__", posixQuote("vulnfrog-agent-linux-"+arch),
+		"__BASE__", posixQuote(deployReleaseDownloadBase),
+		"__TARGET__", deployRemoteAgentBinary,
+		"__ECDSA_HELPER__", ecdsaHelper,
+		"__COSIGN_HELPER__", cosignHelper,
+		"__ECDSA_SETUP__", ecdsaSetup,
+		"__HUB_BLOCK__", hubBlock,
+		"__RELEASE_VERIFY__", releaseVerify,
+		"__HUB_END__", hubEnd,
+		"__LOCK_STEP__", lockStep,
+	).Replace(scriptTemplate)
 }
 func deployYAMLProbeSetupLines() []string {
 	return []string{fmt.Sprintf(`vf_read_config() { if [ -r "$1" ]; then cat "$1" 2>/dev/null; else sudo -n cat "$1" 2>/dev/null; fi; }
@@ -212,9 +366,9 @@ if [ "$agent_ok" = "1" ]; then
   if %s run --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?tls-min-version([[:space:]=]|$)'; then printf 'VF_AGENT_BINARY_TLS_MIN=1\n'; else printf 'VF_AGENT_BINARY_TLS_MIN=0\n'; fi
 else printf 'VF_AGENT_BINARY=0\nVF_AGENT_BINARY_TLS_MIN=0\n'; fi
 if %s; then printf 'VF_AGENT_TOKEN=1\n'; else printf 'VF_AGENT_TOKEN=0\n'; fi
-if sudo -n test -e %s 2>/dev/null || [ -e %s ]; then printf 'VF_AGENT_CONFIG=1\n'; else printf 'VF_AGENT_CONFIG=0\n'; fi
+if [ -e %s ]; then printf 'VF_AGENT_CONFIG=1\n'; elif [ -r /etc/vulnfrog ] && [ -x /etc/vulnfrog ] && [ ! -e %s ]; then printf 'VF_AGENT_CONFIG=0\n'; elif sudo -n test -e %s 2>/dev/null; then printf 'VF_AGENT_CONFIG=1\n'; elif sudo -n test ! -e %s 2>/dev/null; then printf 'VF_AGENT_CONFIG=0\n'; else printf 'VF_AGENT_CONFIG=err\n'; fi
 if sudo -n test -e %s 2>/dev/null || [ -e %s ]; then printf 'VF_AGENT_UNIT=1\n'; else printf 'VF_AGENT_UNIT=0\n'; fi`,
-		hostLine, b, b, b, b, b, b, deployAgentTokenCheckSnippet(), deployRemoteAgentConfig, deployRemoteAgentConfig, deployRemoteAgentUnit, deployRemoteAgentUnit)}
+		hostLine, b, b, b, b, b, b, deployAgentTokenCheckSnippet(), deployRemoteAgentConfig, deployRemoteAgentConfig, deployRemoteAgentConfig, deployRemoteAgentConfig, deployRemoteAgentUnit, deployRemoteAgentUnit)}
 }
 func enrollSSHProbeScript(needAgentTLS bool) string {
 	tlsProbe := ""
@@ -424,6 +578,19 @@ func renderAgentSensorsDropIn(logsEnabled bool) string {
 	}
 	return s
 }
+func renderAgentConfigLockGuard(expectedConfigSHA, contextLabel string) string {
+	trimmed := strings.TrimSpace(expectedConfigSHA)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed == expectedConfigAbsentMarker {
+		return fmt.Sprintf("if [ -e %s ]; then echo \"agent install: %s appeared concurrently %s\" >&2; exit 1; fi\n", deployRemoteAgentConfig, deployRemoteAgentConfig, contextLabel)
+	}
+	return fmt.Sprintf(`if [ ! -f %s ]; then echo "agent install: %s disappeared concurrently %s" >&2; exit 1; fi
+cur_cfg_sha=$(if command -v sha256sum >/dev/null 2>&1; then sha256sum %s | awk '{print tolower($1)}'; else shasum -a 256 %s | awk '{print tolower($1)}'; fi)
+if [ "$cur_cfg_sha" != %s ]; then echo "agent install: %s changed concurrently %s" >&2; exit 1; fi
+`, deployRemoteAgentConfig, deployRemoteAgentConfig, contextLabel, deployRemoteAgentConfig, deployRemoteAgentConfig, posixQuote(strings.ToLower(trimmed)), deployRemoteAgentConfig, contextLabel)
+}
 func agentInstallScript(stageDir string, spec agentInstallSpec) string {
 	parts := []string{
 		"if ! sudo test -d /etc/vulnfrog; then sudo install -d -o root -g root -m 0750 /etc/vulnfrog; fi",
@@ -442,6 +609,18 @@ func agentInstallScript(stageDir string, spec agentInstallSpec) string {
 	if !spec.SkipUnit {
 		parts = append(parts, "sudo install -o root -g root -m 0644 "+posixQuote(stageDir+"/vulnfrog-agent.service")+" "+deployRemoteAgentUnit)
 	}
+	if spec.TimerAction == timerEnable {
+		parts = append(parts,
+			"sudo install -d -o root -g root -m 0700 "+deployRemoteAgentUpgradeStateDir,
+			"sudo install -o root -g root -m 0644 "+posixQuote(stageDir+"/vulnfrog-agent-upgrade.service")+" "+deployRemoteAgentUpgradeUnit,
+			"sudo install -o root -g root -m 0644 "+posixQuote(stageDir+"/vulnfrog-agent-upgrade.timer")+" "+deployRemoteAgentUpgradeTimer,
+		)
+	} else if spec.TimerAction == timerDisable {
+		parts = append(parts,
+			"if sudo test -f "+deployRemoteAgentUpgradeTimer+" || sudo systemctl is-enabled --quiet vulnfrog-agent-upgrade.timer 2>/dev/null; then sudo systemctl disable --now vulnfrog-agent-upgrade.timer; fi",
+			"sudo rm -f "+deployRemoteAgentUpgradeUnit+" "+deployRemoteAgentUpgradeTimer,
+		)
+	}
 	if spec.ManageSensors && !spec.SkipSensors && spec.EBPFEnabled {
 		cmd := "sudo install -o root -g root -m 0644 " + posixQuote(stageDir+"/sensors.conf") + " " + agentSensorsDropInDir + "/sensors.conf"
 		if spec.PreserveSensors {
@@ -451,9 +630,24 @@ func agentInstallScript(stageDir string, spec agentInstallSpec) string {
 	} else if spec.ManageSensors && !spec.SkipSensors {
 		parts = append(parts, "(sudo rm -f "+agentSensorsDropInDir+"/sensors.conf && (sudo rmdir "+agentSensorsDropInDir+" 2>/dev/null || true))")
 	}
-	return remoteStageTrapCommand(stageDir, strings.Join(parts, " && "))
+	body := strings.Join(parts, " && ")
+	if !spec.SkipConfig || !spec.SkipUnit || spec.TimerAction != timerPreserve || (spec.ManageSensors && !spec.SkipSensors) {
+		guard := renderAgentConfigLockGuard(spec.ExpectedConfigSHA256, "during host install")
+		locked := "sudo install -d -o root -g root -m 0700 " + deployRemoteAgentUpgradeStateDir +
+			" && if ! command -v flock >/dev/null 2>&1; then echo \"agent install: flock is required to serialize host updates\" >&2; exit 1; fi" +
+			" && sudo flock -x " + deployRemoteAgentUpgradeStateDir + "/upgrade.lock sh -eu -s <<'VULNFROG_AGENT_STAGE_LOCK'\n" +
+			guard + body + "\nVULNFROG_AGENT_STAGE_LOCK"
+		return remoteStageTrapCommand(stageDir, locked)
+	}
+	return remoteStageTrapCommand(stageDir, body)
 }
 func stageAndInstallAgent(remote *deployExec, randReader io.Reader, stagePrefix string, spec agentInstallSpec) error {
+	if spec.TimerAction == timerEnable && !spec.InstallBinary {
+		probe := "sudo " + deployRemoteAgentBinary + " upgrade --help 2>&1 | grep -Eq -- '(^|[[:space:]])--?auto([[:space:]]|$)'"
+		if _, err := remote.mustSSH("probe remote agent auto-upgrade support", probe); err != nil {
+			return errors.New("existing remote vulnfrog-agent predates --auto support; upgrade it first (run 'sudo vulnfrog-agent upgrade --restart' on the host, or refresh it over SSH with 'vulnfrog enroll ssh --upgrade <user@host>' and rerun the deploy)")
+		}
+	}
 	return withRemoteStage(remote, randReader, stagePrefix, "create agent staging directory", func(stage *remoteStage) error {
 		localDir, err := os.MkdirTemp("", "vulnfrog-agent-stage-")
 		if err != nil {
@@ -482,6 +676,10 @@ func stageAndInstallAgent(remote *deployExec, randReader io.Reader, stagePrefix 
 		if !spec.SkipUnit {
 			try(upload("vulnfrog-agent.service", renderDeployAgentServiceUnit(), 0o644))
 		}
+		if spec.TimerAction == timerEnable {
+			try(upload("vulnfrog-agent-upgrade.service", renderAgentUpgradeServiceUnit(), 0o644))
+			try(upload("vulnfrog-agent-upgrade.timer", renderAgentUpgradeTimerUnit(), 0o644))
+		}
 		if spec.ManageSensors && !spec.SkipSensors && spec.EBPFEnabled {
 			try(upload("sensors.conf", renderAgentSensorsDropIn(spec.LogsEnabled), 0o644))
 		}
@@ -489,7 +687,7 @@ func stageAndInstallAgent(remote *deployExec, randReader io.Reader, stagePrefix 
 			return firstErr
 		}
 		if spec.InstallBinary {
-			if _, err := remote.mustSSH("install agent binary", renderAgentBinaryInstallScript(spec.Arch, spec.HubBinaryBase)); err != nil {
+			if _, err := remote.mustSSH("install agent binary", renderAgentBinaryInstallScriptForSpec(spec)); err != nil {
 				return err
 			}
 		}
@@ -550,6 +748,9 @@ func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, de
 		return fail(err)
 	}
 	v := parseDeployProbe(probeOut)
+	if cfgState := strings.TrimSpace(v["VF_AGENT_CONFIG"]); cfgState != "0" && cfgState != "1" {
+		return fail(errors.New("cannot verify whether /etc/vulnfrog/agent.yaml exists on remote host (check sudo permissions)"))
+	}
 	arch := normalizeDeployArch(v["VF_ARCH"])
 	if !strings.EqualFold(strings.TrimSpace(v["VF_OS"]), "linux") || arch == "" {
 		return fail(fmt.Errorf("unsupported remote host OS=%q arch=%q (need Linux amd64 or arm64)", v["VF_OS"], v["VF_ARCH"]))
@@ -589,6 +790,9 @@ func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, de
 			}
 			return fail(fmt.Errorf("host has an existing empty %s whose server_url could not be verified; rerun with --replace-agent-config to overwrite it", deployRemoteAgentConfig))
 		}
+		if _, _, _, inspectErr := config.InspectRemoteAgentUpgradePolicy(existingCfg); inspectErr != nil {
+			return fail(fmt.Errorf("parse existing %s: %w", deployRemoteAgentConfig, inspectErr))
+		}
 		cfg, parseErr := config.ParseAgentConfigBytes(existingCfg)
 		if parseErr != nil {
 			return fail(fmt.Errorf("parse existing %s: %w", deployRemoteAgentConfig, parseErr))
@@ -608,7 +812,7 @@ func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, de
 	if strings.HasPrefix(strings.ToLower(serverURL), "https://") {
 		hubBase = serverURL
 	}
-	err = applyAgentProvisionPlan(agentProvisionPlan{Mode: mode, Remote: remote, Rand: deps.Random, StagePrefix: "/tmp/vulnfrog-agent-enroll-",
+	timerAction, err := applyAgentProvisionPlan(agentProvisionPlan{Mode: mode, Remote: remote, Rand: deps.Random, StagePrefix: "/tmp/vulnfrog-agent-enroll-",
 		Arch: arch, ServerURL: serverURL, HubBinaryBase: hubBase, Spec: provision, Existing: existingCfg, ProbedTLS: probedTLS, TLSMin: agentTLSMin,
 		UnitExists: unitExists, UnitMissing: unitMissing, InstallBinary: !binExists || opts.Upgrade})
 	if err != nil {
@@ -625,8 +829,11 @@ func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, de
 	} else if res.Upgraded {
 		res.State = "upgraded"
 	}
-	svcCmd := "sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-agent" +
-		" && sudo systemctl restart vulnfrog-agent && sudo systemctl is-active --quiet vulnfrog-agent"
+	svcCmd := "sudo systemctl daemon-reload && sudo systemctl enable --now vulnfrog-agent"
+	if timerAction == timerEnable {
+		svcCmd += " && sudo systemctl enable --now vulnfrog-agent-upgrade.timer"
+	}
+	svcCmd += " && sudo systemctl restart vulnfrog-agent && sudo systemctl is-active --quiet vulnfrog-agent"
 	if _, err := remote.mustSSH("enable and start vulnfrog-agent service", svcCmd); err != nil {
 		return fail(err)
 	}
@@ -725,6 +932,7 @@ func printEnrollSSHPlan(opts enrollSSHOptions, serverURL string, stdout io.Write
 	logs := planSpec.EnableLogs != nil && *planSpec.EnableLogs
 	ebpf := planSpec.EnableEBPF != nil && *planSpec.EnableEBPF
 	agentTLS := *cmp.Or(planSpec.TLSMinVersion, &opts.AgentTLSMinVersion)
+	autoUpgrade := planSpec.AutoUpgrade != nil && *planSpec.AutoUpgrade
 	configMode, configStep := "preserve existing config when present (fresh hosts render agent.yaml)", "stage agent.yaml (0600) and vulnfrog-agent.service (0644) only when needed, preserving existing config on reruns"
 	switch {
 	case planSpec.ReplaceConfig:
@@ -737,16 +945,20 @@ func printEnrollSSHPlan(opts enrollSSHOptions, serverURL string, stdout io.Write
 		configMode = "binary-only config-preserving upgrade (preserve existing agent.yaml, unit, sensors, and token)"
 		configStep = "refresh vulnfrog-agent binary only; leave existing agent.yaml, vulnfrog-agent.service, and sensors drop-in untouched (fresh hosts stage agent.yaml and vulnfrog-agent.service)"
 	}
-	fmt.Fprintf(stdout, "Vulnfrog enroll ssh plan (dry run; nothing will run or be written)\n  server: %s\n  ssh port: %d\n  identity: %s\n  tags: %s\n  logs: %t\n  ebpf: %t\n  agent tls min: %s\n  upgrade: %t\n  config mode: %s\n  provisioning: %s\n",
-		serverURL, opts.SSHPort, stringOr(opts.SSHIdentity, "-"), stringOr(strings.Join(hostTagPairs(planSpec.Tags), ", "), "-"), logs, ebpf, agentTLS, opts.Upgrade, configMode, agentProvisionSummary(planSpec))
+	fmt.Fprintf(stdout, "Vulnfrog enroll ssh plan (dry run; nothing will run or be written)\n  server: %s\n  ssh port: %d\n  identity: %s\n  tags: %s\n  logs: %t\n  ebpf: %t\n  agent tls min: %s\n  upgrade: %t\n  auto-upgrade: %t\n  config mode: %s\n  provisioning: %s\n",
+		serverURL, opts.SSHPort, stringOr(opts.SSHIdentity, "-"), stringOr(strings.Join(hostTagPairs(planSpec.Tags), ", "), "-"), logs, ebpf, agentTLS, opts.Upgrade, autoUpgrade, configMode, agentProvisionSummary(planSpec))
+	serviceStep := "enable and restart vulnfrog-agent and verify it is active"
+	if autoUpgrade {
+		serviceStep += ", install vulnfrog-agent-upgrade.service and vulnfrog-agent-upgrade.timer, and enable vulnfrog-agent-upgrade.timer"
+	}
 	for _, target := range opts.Targets {
 		fmt.Fprintf(stdout, "  target %s:\n"+
 			"    1. probe remote host over SSH (Linux amd64 or arm64)\n"+
 			"    2. %s\n"+
 			"    3. %s vulnfrog-agent from %s/agent/SHA256SUMS over HTTPS%s (fallback: verified GitHub Releases)\n"+
 			"    4. enroll via --enroll-stdin with a 15m single-use token only when %s is absent; preserve existing token otherwise\n"+
-			"    5. enable and restart vulnfrog-agent and verify it is active\n%s",
-			target, configStep, binVerb, serverURL, missing, deployRemoteAgentToken, waitLine)
+			"    5. %s\n%s",
+			target, configStep, binVerb, serverURL, missing, deployRemoteAgentToken, serviceStep, waitLine)
 	}
 	return 0
 }

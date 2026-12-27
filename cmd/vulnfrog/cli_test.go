@@ -5881,3 +5881,238 @@ func TestEvidenceConfidenceInStatusDoctorAndReport(t *testing.T) {
 	requireNotContains(t, html, "http://")
 	requireNotContains(t, html, "https://")
 }
+
+func setTestHubAgentVersions(hub *testHub, versions map[string]string) {
+	hosts := append([]models.Host(nil), hub.hosts...)
+	for i := range hosts {
+		if v, ok := versions[hosts[i].ID]; ok {
+			hosts[i].AgentVersion = v
+		}
+	}
+	hub.hosts = hosts
+	hub.overview.Hosts = append([]models.Host(nil), hosts...)
+}
+
+func TestVersionDriftIsAgentOlderThanServer(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		agent, server string
+		want          bool
+	}{
+		{"0.5.2", "0.6.0", true},
+		{"v0.5.2", "0.6.0", true},
+		{"0.6.0-rc.1", "0.6.0", true},
+		{"0.6.0", "0.6.0", false},
+		{"0.7.0", "0.6.0", false},
+		{"0.6.1", "0.6.0", false},
+		{"dev", "0.6.0", false},
+		{"0.5.2", "dev", false},
+		{"", "0.6.0", false},
+	}
+	for _, tc := range cases {
+		if got := isAgentOlderThanServer(tc.agent, tc.server); got != tc.want {
+			t.Errorf("isAgentOlderThanServer(%q, %q) = %t, want %t", tc.agent, tc.server, got, tc.want)
+		}
+	}
+}
+
+func TestStatusVersionDriftSuppressesHintWhenAgentsAheadOrUnparseable(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	setTestHubAgentVersions(hub, map[string]string{
+		"hst_api1": "0.7.0",
+		"hst_db1":  "main",
+		"hst_api2": "0.6.0",
+	})
+
+	code, out, _ := h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Version Drift      2/3 hosts differ from server 0.6.0 (prod-api-1:0.7.0, db-internal:main)")
+	requireNotContains(t, out, "run 'vulnfrog-agent upgrade'")
+
+	code, out, _ = h.run(append([]string{"status", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"drifted_count": 2`)
+	requireContains(t, out, `"outdated_count": 0`)
+	requireNotContains(t, out, `"outdated": true`)
+
+	setTestHubAgentVersions(hub, map[string]string{"hst_api2": "0.5.2"})
+	code, out, _ = h.run(append([]string{"status"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "Version Drift      3/3 hosts differ from server 0.6.0 (prod-api-1:0.7.0, db-internal:main, prod-api-2:0.5.2) - run 'vulnfrog-agent upgrade'")
+
+	code, out, _ = h.run(append([]string{"status", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"drifted_count": 3`)
+	requireContains(t, out, `"outdated_count": 1`)
+	requireContains(t, out, `"outdated": true`)
+}
+
+func TestHostsVersionDriftOutdatedHint(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	setTestHubAgentVersions(hub, map[string]string{
+		"hst_api1": "0.7.0",
+		"hst_db1":  "main",
+		"hst_api2": "0.5.2",
+	})
+
+	code, out, _ := h.run(append([]string{"hosts"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "0.5.2 [DRIFT]")
+	requireContains(t, out, "Version drift: 1 host(s) older than server 0.6.0 - run 'vulnfrog-agent upgrade --from-server --restart' or enable opt-in auto-upgrade")
+
+	code, out, _ = h.run(append([]string{"hosts", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	var report struct {
+		DriftedCount  int `json:"drifted_count"`
+		OutdatedCount int `json:"outdated_count"`
+		Hosts         []struct {
+			Host struct {
+				Hostname string `json:"hostname"`
+			} `json:"host"`
+			VersionOutdated bool `json:"version_outdated"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode hosts json: %v\n%s", err, out)
+	}
+	if report.DriftedCount != 3 || report.OutdatedCount != 1 {
+		t.Fatalf("counts = drifted %d outdated %d, want 3/1", report.DriftedCount, report.OutdatedCount)
+	}
+	outdatedByHost := map[string]bool{}
+	for _, row := range report.Hosts {
+		outdatedByHost[row.Host.Hostname] = row.VersionOutdated
+	}
+	if !outdatedByHost["prod-api-2"] || outdatedByHost["prod-api-1"] || outdatedByHost["db-internal"] {
+		t.Fatalf("outdated host flags = %+v", outdatedByHost)
+	}
+
+	setTestHubAgentVersions(hub, map[string]string{
+		"hst_api1": "0.7.0",
+		"hst_db1":  "main",
+		"hst_api2": "0.7.0",
+	})
+	code, out, _ = h.run(append([]string{"hosts"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "[DRIFT]")
+	requireNotContains(t, out, "Version drift:")
+
+	code, out, _ = h.run(append([]string{"hosts", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	requireContains(t, out, `"drifted_count": 3`)
+	requireNotContains(t, out, `"outdated_count"`)
+	requireNotContains(t, out, `"version_outdated"`)
+}
+
+func TestDoctorVersionDriftOutdatedHint(t *testing.T) {
+	hub := newTestHub(t)
+	h := newCLI(t)
+	base := []string{"--url", hub.url(), "--key", "test-key"}
+
+	code, out, _ := h.run(append([]string{"doctor"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "1 host(s) differ from server 0.6.0 (1 outdated)")
+	requireContains(t, out, "hint: run 'vulnfrog-agent upgrade --from-server --restart' on outdated hosts (or enable vulnfrog-agent-upgrade.timer)")
+
+	code, out, _ = h.run(append([]string{"doctor", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	requireValidJSON(t, out)
+	var doc doctorBundle
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("decode doctor json: %v\n%s", err, out)
+	}
+	if doc.Fleet == nil || doc.Fleet.Drifted != 1 || doc.Fleet.Outdated != 1 {
+		t.Fatalf("doctor fleet drift = %+v", doc.Fleet)
+	}
+	if len(doc.Fleet.OutdatedHosts) != 1 || doc.Fleet.OutdatedHosts[0] != "prod-api-2=0.5.2" {
+		t.Fatalf("doctor fleet outdated_hosts = %+v", doc.Fleet.OutdatedHosts)
+	}
+	var fleetHint string
+	for _, check := range doc.Checks {
+		if strings.HasPrefix(check.Name, "Fleet Status") {
+			fleetHint = check.Hint
+			if !strings.Contains(check.Detail, "differ from server") || !strings.Contains(check.Detail, "outdated") {
+				t.Fatalf("doctor fleet detail = %q", check.Detail)
+			}
+		}
+	}
+	if fleetHint != "run 'vulnfrog-agent upgrade --from-server --restart' on outdated hosts (or enable vulnfrog-agent-upgrade.timer)" {
+		t.Fatalf("doctor fleet hint = %q", fleetHint)
+	}
+
+	setTestHubAgentVersions(hub, map[string]string{
+		"hst_api1": "0.6.0",
+		"hst_db1":  "main",
+		"hst_api2": "0.7.0",
+	})
+	code, out, _ = h.run(append([]string{"doctor"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "2 host(s) differ from server 0.6.0")
+	requireNotContains(t, out, "vulnfrog-agent upgrade")
+	requireNotContains(t, out, "vulnfrog-agent-upgrade.timer")
+
+	code, out, _ = h.run(append([]string{"doctor", "--json"}, base...)...)
+	requireCode(t, code, 0)
+	doc = doctorBundle{}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("decode doctor json: %v\n%s", err, out)
+	}
+	if doc.Fleet == nil || doc.Fleet.Drifted != 2 || doc.Fleet.Outdated != 0 || len(doc.Fleet.OutdatedHosts) != 0 {
+		t.Fatalf("doctor fleet ahead drift = %+v", doc.Fleet)
+	}
+	for _, check := range doc.Checks {
+		if strings.HasPrefix(check.Name, "Fleet Status") && check.Hint != "" {
+			t.Fatalf("unexpected doctor fleet hint when no outdated hosts: %q", check.Hint)
+		}
+	}
+}
+
+func TestHostsSuppressesOutdatedWhenServerVersionUnavailable(t *testing.T) {
+	t.Run("health endpoint fails", func(t *testing.T) {
+		hub := newTestHub(t)
+		hub.failPaths = map[string]bool{"/api/v1/health": true}
+		h := newCLI(t)
+		base := []string{"--url", hub.url(), "--key", "test-key"}
+
+		code, out, _ := h.run(append([]string{"hosts"}, base...)...)
+		requireCode(t, code, 0)
+		requireContains(t, out, "0.5.2 [DRIFT]")
+		requireNotContains(t, out, "Version drift:")
+		requireNotContains(t, out, "vulnfrog-agent upgrade")
+
+		code, out, _ = h.run(append([]string{"hosts", "--json"}, base...)...)
+		requireCode(t, code, 0)
+		requireValidJSON(t, out)
+		requireContains(t, out, `"version_drift": true`)
+		requireNotContains(t, out, `"outdated_count"`)
+		requireNotContains(t, out, `"version_outdated"`)
+	})
+
+	t.Run("health version unparseable", func(t *testing.T) {
+		hub := newTestHub(t)
+		hub.health.Version = "main"
+		h := newCLI(t)
+		base := []string{"--url", hub.url(), "--key", "test-key"}
+
+		code, out, _ := h.run(append([]string{"hosts"}, base...)...)
+		requireCode(t, code, 0)
+		requireContains(t, out, "0.5.2 [DRIFT]")
+		requireNotContains(t, out, "Version drift:")
+		requireNotContains(t, out, "vulnfrog-agent upgrade")
+
+		code, out, _ = h.run(append([]string{"hosts", "--json"}, base...)...)
+		requireCode(t, code, 0)
+		requireValidJSON(t, out)
+		requireNotContains(t, out, `"outdated_count"`)
+		requireNotContains(t, out, `"version_outdated"`)
+	})
+}

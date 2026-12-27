@@ -402,11 +402,13 @@ type versionDriftHost struct {
 	HostID       string `json:"host_id"`
 	Hostname     string `json:"hostname"`
 	AgentVersion string `json:"agent_version"`
+	Outdated     bool   `json:"outdated,omitempty"`
 }
 
 type versionDriftSummary struct {
 	ServerVersion string             `json:"server_version"`
 	DriftedCount  int                `json:"drifted_count"`
+	OutdatedCount int                `json:"outdated_count"`
 	Hosts         []versionDriftHost `json:"hosts"`
 }
 
@@ -417,6 +419,11 @@ func normalizeVersion(v string) string {
 func hasVersionDrift(agentVersion, serverVersion string) bool {
 	agent, srv := normalizeVersion(agentVersion), normalizeVersion(serverVersion)
 	return agent != "" && srv != "" && agent != srv
+}
+
+func isAgentOlderThanServer(agentVersion, serverVersion string) bool {
+	cmp, err := version.CompareVersionStrings(agentVersion, serverVersion)
+	return err == nil && cmp < 0
 }
 
 func collectVersionDrift(hosts []models.Host, serverVersion string) []versionDriftHost {
@@ -433,6 +440,7 @@ func collectVersionDrift(hosts []models.Host, serverVersion string) []versionDri
 			HostID:       h.ID,
 			Hostname:     name,
 			AgentVersion: normalizeVersion(h.AgentVersion),
+			Outdated:     isAgentOlderThanServer(h.AgentVersion, serverVersion),
 		})
 	}
 	return drifted
@@ -490,11 +498,18 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 	}
 
 	drifted := collectVersionDrift(overview.Hosts, health.Version)
+	outdatedCount := 0
+	for _, h := range drifted {
+		if h.Outdated {
+			outdatedCount++
+		}
+	}
 	var driftPtr *versionDriftSummary
 	if len(drifted) > 0 {
 		driftPtr = &versionDriftSummary{
 			ServerVersion: normalizeVersion(health.Version),
 			DriftedCount:  len(drifted),
+			OutdatedCount: outdatedCount,
 			Hosts:         drifted,
 		}
 	}
@@ -531,8 +546,12 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 		fmt.Fprintln(a.stdout, line)
 	}
 	if len(drifted) > 0 {
-		fmt.Fprintf(a.stdout, "Version Drift      %d/%d hosts differ from server %s (%s) - run 'vulnfrog-agent upgrade'\n",
+		driftLine := fmt.Sprintf("Version Drift      %d/%d hosts differ from server %s (%s)",
 			len(drifted), len(overview.Hosts), sanitizePlainTerminal(normalizeVersion(health.Version)), sanitizePlainTerminal(formatVersionDriftHosts(drifted, 3)))
+		if outdatedCount > 0 {
+			driftLine += " - run 'vulnfrog-agent upgrade'"
+		}
+		fmt.Fprintln(a.stdout, driftLine)
 	}
 	fmt.Fprintln(a.stdout)
 
@@ -627,13 +646,14 @@ func (a *cliApp) cmdStatus(args []string, g globalFlags) int {
 }
 
 type fleetHostRow struct {
-	Host          models.Host `json:"host"`
-	Addresses     string      `json:"addresses"`
-	ExposedPorts  []int       `json:"exposed_ports"`
-	HasAttackPath bool        `json:"has_attack_path"`
-	EBPFMode      string      `json:"ebpf_mode"`
-	AgentVersion  string      `json:"agent_version"`
-	VersionDrift  bool        `json:"version_drift"`
+	Host            models.Host `json:"host"`
+	Addresses       string      `json:"addresses"`
+	ExposedPorts    []int       `json:"exposed_ports"`
+	HasAttackPath   bool        `json:"has_attack_path"`
+	EBPFMode        string      `json:"ebpf_mode"`
+	AgentVersion    string      `json:"agent_version"`
+	VersionDrift    bool        `json:"version_drift"`
+	VersionOutdated bool        `json:"version_outdated,omitempty"`
 
 	exposure  string
 	hasPublic bool
@@ -644,6 +664,8 @@ type fleetHostsReport struct {
 	Filter        string         `json:"filter"`
 	Count         int            `json:"count"`
 	ServerVersion string         `json:"server_version,omitempty"`
+	DriftedCount  int            `json:"drifted_count,omitempty"`
+	OutdatedCount int            `json:"outdated_count,omitempty"`
 	Hosts         []fleetHostRow `json:"hosts"`
 }
 
@@ -733,21 +755,32 @@ func (a *cliApp) cmdHosts(args []string, g globalFlags) int {
 	}
 
 	serverVersion := version.Version
-	if health, err := c.Health(ctx); err == nil && normalizeVersion(health.Version) != "" {
-		serverVersion = health.Version
+	hasServerVersion := false
+	if health, err := c.Health(ctx); err == nil {
+		if hv := normalizeVersion(health.Version); hv != "" {
+			serverVersion = health.Version
+			hasServerVersion = true
+		}
 	}
 	serverVersion = normalizeVersion(serverVersion)
+	compareOutdated := hasServerVersion
+	if compareOutdated {
+		if _, err := version.ParseSemver(serverVersion); err != nil {
+			compareOutdated = false
+		}
+	}
 
-	out := buildFleetHostRows(hosts, surface, ebpfModes, serverVersion, *filter)
+	out := buildFleetHostRows(hosts, surface, ebpfModes, serverVersion, *filter, compareOutdated)
 	if g.JSON {
-		report := fleetHostsReport{Filter: *filter, Count: len(out), ServerVersion: serverVersion, Hosts: out}
+		driftedCount, outdatedCount := fleetVersionCounts(out)
+		report := fleetHostsReport{Filter: *filter, Count: len(out), ServerVersion: serverVersion, DriftedCount: driftedCount, OutdatedCount: outdatedCount, Hosts: out}
 		return a.emitJSON(report, "")
 	}
-	a.printFleetHosts(out, *filter)
+	a.printFleetHosts(out, *filter, serverVersion)
 	return 0
 }
 
-func buildFleetHostRows(hosts []models.Host, surface []models.AttackSurfaceEntry, ebpfModes map[string]string, serverVersion, filter string) []fleetHostRow {
+func buildFleetHostRows(hosts []models.Host, surface []models.AttackSurfaceEntry, ebpfModes map[string]string, serverVersion, filter string, compareOutdated bool) []fleetHostRow {
 	byHost := map[string][]models.AttackSurfaceEntry{}
 	for _, e := range surface {
 		byHost[e.HostID] = append(byHost[e.HostID], e)
@@ -802,15 +835,16 @@ func buildFleetHostRows(hosts []models.Host, surface []models.AttackSurfaceEntry
 
 		unscanned := h.Status == models.HostStatusAwaitingFirstSnapshot || (h.AwaitingFirstSnapshot() && h.PostureScore == 0)
 		row := fleetHostRow{
-			Host:          h,
-			Addresses:     formatHostIPs(h.IPs),
-			ExposedPorts:  ports,
-			HasAttackPath: toxic,
-			EBPFMode:      ebpfModes[h.ID],
-			AgentVersion:  normalizeVersion(h.AgentVersion),
-			VersionDrift:  hasVersionDrift(h.AgentVersion, serverVersion),
-			exposure:      exposure,
-			hasPublic:     publicIP || publicEntry,
+			Host:            h,
+			Addresses:       formatHostIPs(h.IPs),
+			ExposedPorts:    ports,
+			HasAttackPath:   toxic,
+			EBPFMode:        ebpfModes[h.ID],
+			AgentVersion:    normalizeVersion(h.AgentVersion),
+			VersionDrift:    hasVersionDrift(h.AgentVersion, serverVersion),
+			VersionOutdated: compareOutdated && isAgentOlderThanServer(h.AgentVersion, serverVersion),
+			exposure:        exposure,
+			hasPublic:       publicIP || publicEntry,
 			isAtRisk: h.FindingCounts.Critical > 0 || h.FindingCounts.High > 0 || toxic ||
 				(!unscanned && h.PostureScore < 70),
 		}
@@ -852,7 +886,19 @@ func buildFleetHostRows(hosts []models.Host, surface []models.AttackSurfaceEntry
 	return out
 }
 
-func (a *cliApp) printFleetHosts(out []fleetHostRow, filter string) {
+func fleetVersionCounts(out []fleetHostRow) (drifted, outdated int) {
+	for _, r := range out {
+		if r.VersionDrift {
+			drifted++
+		}
+		if r.VersionOutdated {
+			outdated++
+		}
+	}
+	return drifted, outdated
+}
+
+func (a *cliApp) printFleetHosts(out []fleetHostRow, filter, serverVersion string) {
 	color := a.useColor()
 	rows := make([][]string, 0, len(out))
 	for _, r := range out {
@@ -881,6 +927,10 @@ func (a *cliApp) printFleetHosts(out []fleetHostRow, filter string) {
 	}
 	writeTable(a.stdout, []string{"HOSTNAME", "POSTURE", "STATUS", "AGENT", "ADDRESSES", "EXPOSURE", "EBPF", "TAGS", "CRIT/HIGH"}, rows)
 	fmt.Fprintf(a.stdout, "\n%d hosts (%s)\n", len(rows), filter)
+	_, outdatedCount := fleetVersionCounts(out)
+	if outdatedCount > 0 {
+		fmt.Fprintf(a.stdout, "Version drift: %d host(s) older than server %s - run 'vulnfrog-agent upgrade --from-server --restart' or enable opt-in auto-upgrade\n", outdatedCount, serverVersion)
+	}
 }
 
 func findSubcommandIndex(args []string, extraValueFlags []string, isSubcommand func(string) bool) (int, string) {

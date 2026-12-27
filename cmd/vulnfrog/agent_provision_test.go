@@ -3,6 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"flag"
 	"io"
 	"net/http"
@@ -1804,5 +1813,360 @@ func TestDeployExplicitTLS12OverridesExistingServerTLS13(t *testing.T) {
 	}
 	if cfg.TLS.Mode != "off" || cfg.TLS.MinVersion != "1.2" || cfg.TLS.OutboundMinVersion != "1.2" {
 		t.Fatalf("LoadHubConfig TLS = %+v, want off 1.2/1.2", cfg.TLS)
+	}
+}
+
+func testECDSAKeyPEM(t *testing.T, curve elliptic.Curve) (string, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(curve, rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ECDSA key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal ECDSA public key: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})), key
+}
+
+func testRSAPubKeyPEM(t *testing.T) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal RSA public key: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+func testEd25519PubKeyPEM(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate Ed25519 key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatalf("marshal Ed25519 public key: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+func testSignReleaseSums(t *testing.T, key *ecdsa.PrivateKey, sums []byte) []byte {
+	t.Helper()
+	digest := sha256.Sum256(sums)
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatalf("sign release sums: %v", err)
+	}
+	return sig
+}
+
+func agentYAMLBlockScalar(key, value string) string {
+	var b strings.Builder
+	b.WriteString(key + ": |\n")
+	for _, line := range strings.Split(strings.TrimRight(value, "\n"), "\n") {
+		b.WriteString("  " + line + "\n")
+	}
+	return b.String()
+}
+
+func agentBinaryInstallScript(t *testing.T, runner *mockDeployRunner) string {
+	t.Helper()
+	for _, call := range runner.snapshot() {
+		if call.Name != "ssh" || len(call.Args) == 0 {
+			continue
+		}
+		script := call.Args[len(call.Args)-1]
+		if strings.Contains(script, "VULNFROG_AGENT_INSTALL") {
+			return script
+		}
+	}
+	t.Fatalf("no agent binary install script found in calls: %+v", runner.snapshot())
+	return ""
+}
+
+func newTestProvisionRemote(runner deployRunner) *deployExec {
+	return &deployExec{
+		ctx:    context.Background(),
+		opts:   deployOptions{Target: "root@web-1", SSHPort: 22},
+		deps:   deployDeps{Runner: runner},
+		out:    io.Discard,
+		errOut: io.Discard,
+	}
+}
+
+func boolRef(v bool) *bool { return &v }
+
+func TestEnrollSSHPreservesStoredUpgradePinAcrossModes(t *testing.T) {
+	t.Parallel()
+	pinPEM, _ := testECDSAKeyPEM(t, elliptic.P256())
+	existing := provisionExistingAgentYAML + agentYAMLBlockScalar("upgrade_pubkey", pinPEM)
+	cases := []struct {
+		name string
+		opts enrollSSHOptions
+	}{
+		{"flagless upgrade", enrollSSHOptions{Upgrade: true}},
+		{"merge", enrollSSHOptions{Upgrade: true, Provision: config.AgentProvisionSpec{Tags: map[string]string{"role": "web"}}}},
+		{"replace", enrollSSHOptions{Upgrade: true, Provision: config.AgentProvisionSpec{ReplaceConfig: true}}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner := newProvisionAgentRunner(existing)
+			opts := tc.opts
+			opts.Targets = []string{"root@web-1"}
+			opts.ServerURL = "https://hub.example.com"
+			opts.NoWait = true
+			opts.provisionBound = true
+			res := runProvisionEnrollHost(t, opts, runner)
+			if res.Error != "" {
+				t.Fatalf("enroll failed: %s", res.Error)
+			}
+			script := agentBinaryInstallScript(t, runner)
+			for _, want := range []string{
+				"verify_ecdsa SHA256SUMS SHA256SUMS.sig",
+				"verify_ecdsa hub.SHA256SUMS hub.SHA256SUMS.sig",
+				"openssl pkey -pubin",
+				"Public-Key: (256 bit)",
+				`"$hub_base/agent/SHA256SUMS.sig"`,
+			} {
+				if !strings.Contains(script, want) {
+					t.Fatalf("binary install script missing %q:\n%s", want, script)
+				}
+			}
+			for _, reject := range []string{"cosign", "verify_cosign"} {
+				if strings.Contains(script, reject) {
+					t.Fatalf("binary install script substituted Cosign (%q):\n%s", reject, script)
+				}
+			}
+		})
+	}
+}
+
+func TestEnrollSSHRequiresCosignWhenDisablingOrReplacingAutoUpgrade(t *testing.T) {
+	t.Parallel()
+	existing := provisionExistingAgentYAML + "auto_upgrade: true\n"
+	cases := []struct {
+		name string
+		opts enrollSSHOptions
+	}{
+		{"preserve upgrade", enrollSSHOptions{Upgrade: true}},
+		{"merge disable", enrollSSHOptions{Upgrade: true, Provision: config.AgentProvisionSpec{AutoUpgrade: boolRef(false)}}},
+		{"replace", enrollSSHOptions{Upgrade: true, Provision: config.AgentProvisionSpec{ReplaceConfig: true}}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner := newProvisionAgentRunner(existing)
+			opts := tc.opts
+			opts.Targets = []string{"root@web-1"}
+			opts.ServerURL = "https://hub.example.com"
+			opts.NoWait = true
+			opts.provisionBound = true
+			res := runProvisionEnrollHost(t, opts, runner)
+			if res.Error != "" {
+				t.Fatalf("enroll failed: %s", res.Error)
+			}
+			script := agentBinaryInstallScript(t, runner)
+			if !strings.Contains(script, "verify_cosign hub.SHA256SUMS hub.SHA256SUMS.sigstore.json") {
+				t.Fatalf("binary install script did not mandate Cosign verification:\n%s", script)
+			}
+			if strings.Contains(script, "if command -v cosign >/dev/null 2>&1; then verify_cosign") {
+				t.Fatalf("binary install script treated Cosign as optional:\n%s", script)
+			}
+			if strings.Contains(script, "verify_ecdsa") {
+				t.Fatalf("binary install script unexpectedly used ECDSA:\n%s", script)
+			}
+		})
+	}
+}
+
+func TestEnrollSSHRemoteEnvUpgradePubKeyFailsClosed(t *testing.T) {
+	pinPEM, _ := testECDSAKeyPEM(t, elliptic.P256())
+	t.Setenv("VULNFROG_TEST_RELEASE_PUBKEY", pinPEM)
+	existing := provisionExistingAgentYAML + "upgrade_pubkey: \"${VULNFROG_TEST_RELEASE_PUBKEY}\"\n"
+	cases := []struct {
+		name string
+		opts enrollSSHOptions
+	}{
+		{"flagless upgrade", enrollSSHOptions{Upgrade: true}},
+		{"merge", enrollSSHOptions{Provision: config.AgentProvisionSpec{Tags: map[string]string{"role": "web"}}}},
+		{"replace", enrollSSHOptions{Provision: config.AgentProvisionSpec{ReplaceConfig: true}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := newProvisionAgentRunner(existing)
+			opts := tc.opts
+			opts.Targets = []string{"root@web-1"}
+			opts.ServerURL = "https://hub.example.com"
+			opts.NoWait = true
+			opts.provisionBound = true
+			res := runProvisionEnrollHost(t, opts, runner)
+			if res.State != "failed" || !strings.Contains(res.Error, "environment variable expansion") {
+				t.Fatalf("remote env upgrade_pubkey result = %+v", res)
+			}
+			if len(runner.scpFiles) != 0 || len(runner.stdinSnapshot()) != 0 {
+				t.Fatalf("remote env upgrade_pubkey mutated host: scp=%v stdin=%d", runner.scpFiles, len(runner.stdinSnapshot()))
+			}
+			if deployFindText(runner.snapshot(), "VULNFROG_AGENT_INSTALL") >= 0 {
+				t.Fatalf("remote env upgrade_pubkey installed binary")
+			}
+		})
+	}
+}
+
+func TestReadRemoteAgentConfigIfExistsDistinguishesAbsentAndFailures(t *testing.T) {
+	t.Parallel()
+	sudoOK := `#!/bin/sh
+if [ "$1" = "-n" ]; then shift; fi
+if [ "$1" = "true" ]; then exit 0; fi
+if [ "$1" = "test" ]; then
+  shift
+  if [ "$1" = "!" ] && [ "$2" = "-e" ]; then shift 2; [ ! -e "$1" ]; exit $?; fi
+  if [ "$1" = "-e" ]; then shift; [ -e "$1" ]; exit $?; fi
+  exit 1
+fi
+if [ "$1" = "cat" ]; then shift; cat "$1"; exit $?; fi
+exit 0
+`
+	makeRemote := func(sudoScript string) *deployExec {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte(sudoScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return &deployExec{
+			ctx:    context.Background(),
+			opts:   deployOptions{Target: "root@host"},
+			deps:   deployDeps{Runner: localScriptRunner{pathEnv: dir + string(os.PathListSeparator) + os.Getenv("PATH")}},
+			out:    io.Discard,
+			errOut: io.Discard,
+		}
+	}
+	t.Run("confirmed absent returns nil", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "agent.yaml")
+		raw, err := readRemoteAgentConfigIfExists(makeRemote(sudoOK), path, "read existing agent config")
+		if err != nil || len(raw) != 0 {
+			t.Fatalf("absent read raw=%q err=%v", raw, err)
+		}
+	})
+	t.Run("unreadable existing path fails closed", func(t *testing.T) {
+		t.Parallel()
+		path := t.TempDir()
+		if _, err := readRemoteAgentConfigIfExists(makeRemote(sudoOK), path, "read existing agent config"); err == nil {
+			t.Fatalf("unreadable config path did not fail closed")
+		}
+	})
+	t.Run("sudo unavailable fails closed", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "agent.yaml")
+		_, err := readRemoteAgentConfigIfExists(makeRemote("#!/bin/sh\nexit 1\n"), path, "read existing agent config")
+		if err == nil || !strings.Contains(err.Error(), "passwordless sudo is unavailable") {
+			t.Fatalf("sudo failure err = %v", err)
+		}
+	})
+}
+
+func TestAgentProvisionPreserveAcceptsConfirmedAbsentConfig(t *testing.T) {
+	t.Parallel()
+	runner := &mockDeployRunner{}
+	runner.runHook = func(name, text string) (bool, string, string, error) {
+		if name == "ssh" && !strings.Contains(text, "VF_OS=") && strings.Contains(text, "cat /etc/vulnfrog/agent.yaml") {
+			return true, remoteAgentConfigAbsentMarker + "\n", "", nil
+		}
+		return false, "", "", nil
+	}
+	action, err := applyAgentProvisionPlan(agentProvisionPlan{
+		Mode: agentProvisionPreserve, Remote: newTestProvisionRemote(runner), Rand: bytes.NewReader(make([]byte, 256)),
+		StagePrefix: "/tmp/vulnfrog-test-", Arch: "amd64", ServerURL: "https://hub.example.com", InstallBinary: true,
+	})
+	if err != nil || action != timerPreserve {
+		t.Fatalf("preserve with absent config action=%v err=%v", action, err)
+	}
+	if deployFindText(runner.snapshot(), "VULNFROG_AGENT_INSTALL") < 0 {
+		t.Fatalf("preserve with absent config did not install binary")
+	}
+}
+
+func TestAgentProvisionTimerTransitions(t *testing.T) {
+	t.Parallel()
+	baseExisting := []byte("server_url: https://hub.example.com\n")
+	enabledExisting := []byte("server_url: https://hub.example.com\nauto_upgrade: true\n")
+	cases := []struct {
+		name            string
+		mode            agentProvisionMode
+		spec            config.AgentProvisionSpec
+		existing        []byte
+		want            autoUpgradeTimerAction
+		wantEnableTimer bool
+	}{
+		{"fresh default", agentProvisionFresh, config.AgentProvisionSpec{}, nil, timerPreserve, false},
+		{"fresh auto on", agentProvisionFresh, config.AgentProvisionSpec{AutoUpgrade: boolRef(true)}, nil, timerEnable, true},
+		{"preserve auto on", agentProvisionPreserve, config.AgentProvisionSpec{}, enabledExisting, timerPreserve, false},
+		{"merge auto on", agentProvisionMerge, config.AgentProvisionSpec{AutoUpgrade: boolRef(true)}, baseExisting, timerEnable, true},
+		{"merge auto off", agentProvisionMerge, config.AgentProvisionSpec{AutoUpgrade: boolRef(false)}, enabledExisting, timerDisable, false},
+		{"merge no auto preserves", agentProvisionMerge, config.AgentProvisionSpec{Tags: map[string]string{"role": "web"}}, enabledExisting, timerPreserve, false},
+		{"replace auto off", agentProvisionReplace, config.AgentProvisionSpec{}, enabledExisting, timerDisable, false},
+		{"replace auto on", agentProvisionReplace, config.AgentProvisionSpec{AutoUpgrade: boolRef(true)}, baseExisting, timerEnable, true},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner := &mockDeployRunner{}
+			action, err := applyAgentProvisionPlan(agentProvisionPlan{
+				Mode: tc.mode, Remote: newTestProvisionRemote(runner), Rand: bytes.NewReader(make([]byte, 256)),
+				StagePrefix: "/tmp/vulnfrog-test-", Arch: "amd64", ServerURL: "https://hub.example.com",
+				Spec: tc.spec, Existing: tc.existing, UnitExists: true, InstallBinary: true,
+			})
+			if err != nil {
+				t.Fatalf("apply plan: %v", err)
+			}
+			if action != tc.want {
+				t.Fatalf("timer action = %v, want %v", action, tc.want)
+			}
+			calls := runner.snapshot()
+			_, haveTimerUnit := runner.scpFiles["vulnfrog-agent-upgrade.timer"]
+			if haveTimerUnit != tc.wantEnableTimer {
+				t.Fatalf("uploaded timer unit = %v, want %v", haveTimerUnit, tc.wantEnableTimer)
+			}
+			hasDisable := deployFindText(calls, "systemctl disable --now vulnfrog-agent-upgrade.timer") >= 0
+			if hasDisable != (tc.want == timerDisable) {
+				t.Fatalf("disable timer call = %v for action %v", hasDisable, tc.want)
+			}
+		})
+	}
+}
+
+func TestAgentProvisionAutoUpgradeProbeFailureRemediation(t *testing.T) {
+	t.Parallel()
+	runner := &mockDeployRunner{failSubstr: "upgrade --help", failErr: errors.New("exit status 1")}
+	_, err := applyAgentProvisionPlan(agentProvisionPlan{
+		Mode: agentProvisionMerge, Remote: newTestProvisionRemote(runner), Rand: bytes.NewReader(make([]byte, 256)),
+		StagePrefix: "/tmp/vulnfrog-test-", Arch: "amd64", ServerURL: "https://hub.example.com",
+		Spec:     config.AgentProvisionSpec{AutoUpgrade: boolRef(true)},
+		Existing: []byte("server_url: https://hub.example.com\n"), UnitExists: true, InstallBinary: false,
+	})
+	if err == nil {
+		t.Fatalf("expected auto-upgrade probe failure")
+	}
+	for _, want := range []string{
+		"predates --auto support",
+		"sudo vulnfrog-agent upgrade --restart",
+		"vulnfrog enroll ssh --upgrade <user@host>",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("probe failure error missing %q: %v", want, err)
+		}
+	}
+	calls := runner.snapshot()
+	if deployFindText(calls, "upgrade --help") < 0 || deployFindText(calls, "--?auto") < 0 {
+		t.Fatalf("probe did not test --auto/-auto compatibility: %+v", calls)
 	}
 }

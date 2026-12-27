@@ -569,14 +569,14 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `--client-tls-min-versi
 | Command | What it does |
 | --- | --- |
 | `vulnfrog serve [--config server.yaml] [--tls-min-version 1.2\|1.3] [--tls-outbound-min-version 1.2\|1.3]` | Run the Vulnfrog Server (REST, MCP, OAuth 2.1, `/install.sh`, declarative reconciliation) |
-| `vulnfrog upgrade [--version latest\|vX.Y.Z] [--verify-signature] [--restart] [--dry-run] [--json]` | Preview or apply a CLI/server upgrade |
+| `vulnfrog upgrade [--version latest\|vX.Y.Z] [--verify-signature] [--restart] [--mirror-agents] [--agent-mirror-dir DIR] [--release-pubkey FILE\|PEM] [--dry-run] [--json]` | Preview or apply a CLI/server upgrade; `--mirror-agents` refreshes the Hub `/agent/` mirror (using `/var/lib/vulnfrog/agent-bin` or a root-owned `server.agent_binary_dir`) under the shared `mirror.lock` |
 | `vulnfrog server init\|key create\|workspace create\|workspace list\|auth approve` | Headless bootstrap and administration against the local database |
 | `vulnfrog server version` | Print the server build version |
 | `vulnfrog version` | Print version, commit, build date, and FIPS runtime fields: `fips` / `fips_build`, `fips_enabled`, `fips_enforced`, and `fips_module_version` (`--json` emits the same fields) |
 | `vulnfrog setup [--mode local\|remote\|docker] [--non-interactive] [--alert-severity <s>]` | Guided first-run setup for the server, CLI, or a Docker deployment; `--alert-severity` sets the workspace default for alert channels and wakeups |
 | `vulnfrog scan [user@host] [--offline] [--bundle FILE] [--policy-file FILE] [--top N] [--ssh-port N] [--ssh-identity FILE] [--sudo] [--timeout DUR] [--json]` | Zero-setup read-only local Linux or remote SSH security brief (nothing installed or modified on target; local scan targets Linux servers and exits 2 on macOS/Windows with SSH guidance); `--offline` disables OSV advisory lookups (a remote scan still connects over SSH); `--policy-file` loads a bounded local policy YAML/JSON (up to 64 KiB) without a server |
 | `vulnfrog scan-gate --input FILE\|- [--format auto\|trivy-sarif\|cyclonedx-json] [--fail-on critical\|high\|medium\|low] [--fail-on-kev] [--fail-on-unknown] [--correlate-live] [--subject-digest sha256:...] [--output text\|json\|sarif]` | Evaluate an external Trivy SARIF or CycloneDX artifact for CI; explicitly passed flags override workspace `policy.scan_gate` defaults and the remaining settings still inherit them; requires `scans:evaluate` (plus `hosts:read` and `findings:read` with `--correlate-live`); exit `0` pass, `1` policy violation, `2` invalid input, `3` auth/transport/server error, `4` incomplete or unsupported evaluation |
-| `vulnfrog setup --deploy user@host [--profile vps-web] [--tls acme\|caddy\|tailscale\|none] [--tls-min-version 1.2\|1.3] [--tls-outbound-min-version 1.2\|1.3] [--agent-tls-min-version 1.2\|1.3] [--enroll user@host]... [--mcp-auto \| --no-mcp]` | Provision a VPS over SSH from a dry-runnable plan; `vps-web` applies the hardened production profile; `--enroll` adds remote Linux hosts over SSH and `--mcp-auto` / `--no-mcp` control local MCP client detection |
+| `vulnfrog setup --deploy user@host [--profile vps-web] [--tls acme\|caddy\|tailscale\|none] [--tls-min-version 1.2\|1.3] [--tls-outbound-min-version 1.2\|1.3] [--agent-tls-min-version 1.2\|1.3] [--agent-enable-auto-upgrade[=true\|false]] [--agent-upgrade-wave canary\|standard\|late] [--agent-upgrade-pubkey FILE\|PEM] [--enroll user@host]... [--mcp-auto \| --no-mcp]` | Provision a VPS over SSH from a dry-runnable plan; `vps-web` applies the hardened production profile; `--enroll` adds remote Linux hosts over SSH, `--mcp-auto` / `--no-mcp` control local MCP client detection, and `--agent-enable-auto-upgrade` installs and enables the separate `vulnfrog-agent-upgrade.service` + `.timer` units |
 | `vulnfrog config export [--out FILE]` | Export workspaces, policies, custom roles, alert channels, and wakeups in deterministic order (`--json` for JSON); omits recognized secret fields and strips URL userinfo/query/fragment (URL paths and prompt text are preserved, so review before sharing or committing), drops expired scan exceptions, and writes `--out` as `0600` |
 | `vulnfrog config validate --file FILE` | Strictly validate a YAML or JSON declarative config (up to 1 MiB) with the shared REST/MCP validation; rejects unknown fields and invalid prompt placeholders without writing |
 | `vulnfrog config apply --file FILE [--dry-run]` | Validate and idempotently reconcile workspaces, policies, custom roles, alert channels, and wakeups against the server; omitted or masked secrets preserve existing values, unresolved masked secrets on new resources fail before any write, absent resources are never deleted, and `--dry-run` prints summary counts by default (or ordered per-item actions with `--json`) without writing |
@@ -623,7 +623,7 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `--client-tls-min-versi
 | `vulnfrog enroll create [--label <name>] [--ttl 15m]` | Issue a one-time enrollment token (default 15m) and print both env-token and `--pair` install commands |
 | `vulnfrog enroll list` | List outstanding enrollment tokens |
 | `vulnfrog enroll pending [--status pending\|all] [--json]` | List zero-secret pairing requests waiting for operator approval |
-| `vulnfrog enroll ssh <user@host> [user@host2 ...] [--ssh-port N] [--ssh-identity FILE] [--tag k=v]... [--enable-logs] [--enable-ebpf] [--agent-tls-min-version 1.2\|1.3] [--upgrade] [--replace-agent-config] [--no-wait] [--dry-run]` | Install, configure, and enroll Linux hosts over SSH, then wait for the first authoritative snapshot and print a host risk brief (refuses loopback or plaintext non-loopback server URLs). Re-runs and `--upgrade` preserve existing `/etc/vulnfrog/agent.yaml`, the systemd unit, host token, and sensor drop-ins by default (a plain re-run keeps an already-installed binary and restarts the service, while `--upgrade` with no provisioning flags refreshes only the binary); passing explicit provisioning flags performs a validated surgical YAML merge with an `agent.yaml.bak` backup and TLS 1.3 downgrade protection, and `--replace-agent-config` opts into full config replacement |
+| `vulnfrog enroll ssh <user@host> [user@host2 ...] [--ssh-port N] [--ssh-identity FILE] [--tag k=v]... [--enable-logs] [--enable-ebpf] [--agent-tls-min-version 1.2\|1.3] [--enable-auto-upgrade[=true\|false]] [--upgrade-wave canary\|standard\|late] [--upgrade-pubkey FILE\|PEM] [--upgrade] [--replace-agent-config] [--no-wait] [--dry-run]` | Install, configure, and enroll Linux hosts over SSH, then wait for the first authoritative snapshot and print a host risk brief (refuses loopback or plaintext non-loopback server URLs). Re-runs and `--upgrade` preserve existing `/etc/vulnfrog/agent.yaml`, the systemd unit, host token, and sensor drop-ins by default (a plain re-run keeps an already-installed binary and restarts the service, while `--upgrade` with no provisioning flags refreshes only the binary); passing explicit provisioning flags performs a validated surgical YAML merge with an `agent.yaml.bak` backup and TLS 1.3 downgrade protection, `--enable-auto-upgrade` installs/enables the separate upgrade unit and timer (existing pins are always preserved before binary replacement), and `--replace-agent-config` opts into full config replacement and disables a previously enabled timer when auto-upgrade is not enabled in the new config |
 | `vulnfrog enroll approve <PAIR-CODE> [--workspace <ws>] [--wait]` | Approve a pairing request and register the host (`--wait` waits up to 20s for the first snapshot and prints a risk brief) |
 | `vulnfrog enroll reject <PAIR-CODE>` | Reject a pending pairing request |
 | `vulnfrog alert list\|create\|delete\|test\|history` | Manage Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels, including routing selectors (`--host-tag`, `--category`, `--clear-host-tags`, `--clear-categories`), per-channel cooldown (`--cooldown` or `--inherit-cooldown`), `--timeout`, `--payload-mode standard\|compact`, and email `--require-starttls` |
@@ -1068,18 +1068,40 @@ vulnfrog upgrade --version v0.20.0 --verify-signature
 sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart --verify-signature
 ```
 
+Hub-side agent mirroring publishes verified agent binaries and raw upstream release metadata into the Hub `/agent/` directory. Official GitHub Releases are verified with keyless Cosign (`SHA256SUMS.sigstore.json`, matching `.github/workflows/release.yml`). Use the same command to upgrade the Hub and refresh its agent mirror:
+
+```bash
+sudo vulnfrog upgrade --mirror-agents --restart
+sudo vulnfrog upgrade --mirror-agents --restart --agent-mirror-dir /opt/vulnfrog/agent-bin
+
+# operator-managed ECDSA P-256 channel (requires separately signed release infrastructure)
+sudo vulnfrog upgrade --mirror-agents --restart --agent-mirror-dir /opt/vulnfrog/agent-bin --release-pubkey /etc/vulnfrog/release.pub
+```
+
+The mirror uses atomic generation directories under `server.agent_binary_dir` (default `/var/lib/vulnfrog/agent-bin`), preserves raw `SHA256SUMS` verbatim, keeps the current and previous generation, and serializes all Hub upgrades and `setup --deploy` uploads with `flock` on `<mirror-dir>/mirror.lock`. `setup --deploy` hardens `/var/lib/vulnfrog/agent-bin` to `root:vulnfrog` mode `0750` with `root:vulnfrog` mode `0644` files, so the `vulnfrog` server process can serve the mirror read-only and cannot overwrite it. Operators who want strict root-only confinement of the mirror parent can set a root-owned `server.agent_binary_dir` such as `/opt/vulnfrog/agent-bin` or `/etc/vulnfrog/agent-bin`.
+
 `vulnfrog enroll ssh --upgrade` refreshes the agent binary and
 preserves existing `/etc/vulnfrog/agent.yaml`, the systemd unit, host token, and
 sensor drop-ins by default. Passing explicit provisioning flags such as
 `--fim-path`, `--canary-path`, `--enable-logs`, or `--tag env=prod` performs a
 validated surgical YAML merge (with an `agent.yaml.bak` backup and TLS 1.3
 downgrade protection), and `--replace-agent-config` opts into full config
-replacement:
+replacement. Existing `auto_upgrade` and `upgrade_pubkey` pins are read from
+`/etc/vulnfrog/agent.yaml` before the binary is replaced, including on flagless
+`--upgrade` reruns and merge or replace transitions. An existing ECDSA pin
+continues to verify the binary transaction and is never replaced by Cosign, and
+an existing `auto_upgrade: true` requires Cosign verification even when the
+transition disables auto-upgrade. Official GitHub Releases examples verify with
+Cosign:
 
 ```bash
 vulnfrog enroll ssh --upgrade ops@web-1
 vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
+vulnfrog enroll ssh --upgrade --enable-auto-upgrade --upgrade-wave standard ops@web-1
 vulnfrog enroll ssh --upgrade --replace-agent-config ops@web-1
+
+# operator-managed ECDSA P-256 channel (requires separately signed release infrastructure)
+vulnfrog enroll ssh --upgrade --enable-auto-upgrade --upgrade-wave standard --upgrade-pubkey /etc/vulnfrog/release.pub ops@web-1
 ```
 
 `sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart`
@@ -1097,12 +1119,28 @@ sudo sh agent-install.sh --upgrade
 To remove the agent instead, run `sudo sh agent-install.sh --uninstall`. Add
 `--purge` only if you also want to delete local configuration and state.
 
+### Opt-in cryptographically pinned auto-upgrade
+
+Automatic agent upgrades are off by default and require two local root-owned opt-ins: set `auto_upgrade: true` in `/etc/vulnfrog/agent.yaml` and install/enable the separate `vulnfrog-agent-upgrade.timer` systemd unit. `VULNFROG_AUTO_UPGRADE` can only disable auto-upgrade and cannot enable it. The timer runs `vulnfrog-agent upgrade --auto --config /etc/vulnfrog/agent.yaml` from the hardened, oneshot `vulnfrog-agent-upgrade.service`, which is separate from `vulnfrog-agent.service`; the running daemon unit keeps `ProtectSystem=strict`, stays immutable, and never upgrades itself. A timer run with `auto_upgrade: false` is a no-op.
+
+SSH provisioning exposes the matching flags: `--enable-auto-upgrade` (with the `agent-` prefix under `vulnfrog setup --deploy`), `--upgrade-wave`, and `--upgrade-pubkey` (supplied as an inline PEM string or path). `setup --deploy` and `enroll ssh` stage `vulnfrog-agent-upgrade.service` and `vulnfrog-agent-upgrade.timer` (mode `0644`) and enable the timer when auto-upgrade is turned on; replacing a config without enabling auto-upgrade disables and removes both units, and ordinary reruns preserve any existing timer and pins. Reusing an existing agent binary that predates `--auto` fails with explicit remediation instead of silently ignoring the requested timer.
+
+Choose one cryptographic pinning mode:
+
+- **Cosign keyless OIDC (official GitHub Releases):** this is the default verification path for official GitHub Releases. Without an ECDSA pin, verification requires `SHA256SUMS.sigstore.json` (matching `.github/workflows/release.yml`) signed by Vulnfrog's GitHub Actions release workflow OIDC identity and pinned to the exact release tag. Cosign is an external binary outside Go's FIPS 140-3 module boundary.
+- **ECDSA P-256 (operator-managed / enterprise / air-gapped channel, pure-Go FIPS 140-3):** this channel requires separately signed release infrastructure. Configure `upgrade_pubkey` with a PEM public key or trusted absolute path. Upgrade verification requires `SHA256SUMS.sig` (raw DER or base64) and the signed `# vulnfrog-release: vX.Y.Z` header over the raw `SHA256SUMS` bytes, and rejects unsigned releases. Strict modes (`--auto` and `--from-server`) bind the release version before executing a staged binary. Cosign is never substituted when an ECDSA pin is configured. SSH and `setup --deploy` binary installation verifies the pinned key is ECDSA P-256 before signature verification.
+
+Auto-upgrade enforces rollout waves (`canary` 0h, `standard` 24h, `late` 72h) using the mirror's `published_at` hint, strict monotonic SemVer anti-downgrade, ELF and compiled-version smoke checks before swap, an atomic host-local `flock` on `/var/lib/vulnfrog-agent-upgrade/upgrade.lock`, and self-health restart verification with automatic rollback to the previous binary. Releases that fail smoke tests or post-restart health checks are recorded in `/var/lib/vulnfrog-agent-upgrade/state.json` and suppressed on later `--auto` runs. The Hub remains an untrusted mirror and version hint: it has no API, heartbeat, or config channel that can enable auto-upgrade, change pins or waves, or push unverified binaries. Every Hub-sourced upgrade authenticates `SHA256SUMS` against the local pin before downloading.
+
+### Direct upgrades and version drift
+
 `vulnfrog status` compares every host's reported `agent_version` with the server
 version and prints a `Version Drift` line when they differ. Use
 `vulnfrog hosts --filter drift` (or `--json`) to list only drifted hosts, then
 upgrade them with the agent's opt-in, verified upgrade command:
 
 ```bash
+sudo vulnfrog-agent upgrade --from-server --restart
 sudo vulnfrog-agent upgrade --version latest
 sudo vulnfrog-agent upgrade --version v0.20.0 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
@@ -1114,20 +1152,17 @@ sudo vulnfrog-agent upgrade --insecure --sha256 <64-hex-digest>   # requires exp
 
 The command downloads `vulnfrog-agent-<os>-<arch>`, verifies the SHA-256 digest from
 `SHA256SUMS` (or `--sha256`), confirms the payload is an ELF (Linux) or Mach-O
-(macOS) executable, then atomically renames it over the target. A checksum or magic
+(macOS) executable, then atomically renames it over the target under the unified host lock. A checksum or magic
 mismatch leaves the existing binary untouched. `--dry-run` stops after verification.
 `--insecure` fails closed unless `--sha256` is supplied, and a non-loopback
 plaintext `http://` download also requires an explicit digest; `SHA256SUMS` is not
-auto-trusted over unverified transport. For the default `latest` version without
-`--verify-signature`, it prefers `<server>/agent/` and falls back to GitHub Releases
-on 404; `--verify-signature` bypasses `<server>/agent/` and downloads directly from
-GitHub Releases so it can verify `SHA256SUMS` against `SHA256SUMS.sigstore.json`
-(requires `cosign` on `PATH` and cannot be combined with `--sha256`). The agent
-never upgrades itself on a timer; upgrades are always an explicit operator action.
+auto-trusted over unverified transport. `--from-server` fetches strictly from the Hub `/agent/` mirror and requires fail-closed cryptographic verification (ECDSA P-256 or Cosign) with no GitHub fallback. Implicit Hub discovery for the default `latest` version also requires cryptographic verification. `--verify-signature` verifies `SHA256SUMS` against `SHA256SUMS.sigstore.json` (requires `cosign` on `PATH` and cannot be combined with `--sha256`). `--rollback-on-fail` implies `--restart`, smoke-tests the staged binary, and rolls back automatically when health checks fail.
 
-**fapolicyd-enforcing hosts.** fapolicyd identifies programs by path and hash, so a
-replaced binary is untrusted until the allowlist is refreshed. After initial
-install or any `vulnfrog-agent upgrade`, trust the new binary before restarting:
+### Trust boundary and deployment scope
+
+Executing a freshly downloaded `<hub>/install.sh` (including piping it to `sudo sh` or re-running it for upgrades) trusts the Hub on every invocation, not only at initial bootstrap time, because every invocation executes a newly fetched script. Hosts requiring Zero Hub-to-Host RCE should use `vulnfrog-agent upgrade --auto` or `--from-server` after a trusted bootstrap, signed `.deb`/`.rpm` packages, verified GitHub Release installers/binaries, or `vulnfrog enroll ssh` from a trusted operator workstation with cryptographic verification enabled. Auto-upgrade targets script and SSH installed Linux hosts at `/usr/local/bin/vulnfrog-agent`; package-managed installations at `/usr/bin/vulnfrog-agent` should use the system package manager instead. `published_at` in `/agent/version` is an operational rollout-pacing hint for honest Hub upgrades, not a security boundary against a compromised Hub (which can also withhold updates). Package signature installs and Git/release verification remain the trust root for the binaries themselves.
+
+**SELinux and fapolicyd-enforcing hosts.** SELinux enforcing domains must permit execution of staged binaries and replacement under `/usr/local/bin`, and `fapolicyd` identifies programs by path and hash, so a replaced binary is untrusted until the allowlist is refreshed. After initial install or any `vulnfrog-agent upgrade` (including auto-upgrade), trust the new binary before restarting when fapolicyd is enforcing:
 
 ```bash
 sudo fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && sudo fapolicyd-cli --update
@@ -1135,7 +1170,7 @@ sudo fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && sudo fapolicyd-cl
 
 Without this step the agent may fail to start while fapolicyd remains enforcing;
 `vulnfrog status` then shows the host as offline or version-drifted until the binary
-is trusted.
+is trusted. Auto-upgrade records failed releases and rolls back when the restarted agent cannot stay healthy.
 
 ## MCP client configuration
 
