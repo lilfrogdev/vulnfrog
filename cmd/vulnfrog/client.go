@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/detection"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
@@ -1050,6 +1051,66 @@ func (c *hubClient) QueryLogs(ctx context.Context, hostID, source, category, sev
 		setQueryParam(params, "cursor", cursor[0])
 	}
 	return getInto[models.LogQueryResult](c, ctx, "/api/v1/logs", params)
+}
+
+type ValidateRulesRequest struct {
+	Format  string `json:"format"`
+	Content string `json:"content"`
+}
+
+type ValidateRulesResponse struct {
+	Valid       bool                   `json:"valid"`
+	Format      string                 `json:"format"`
+	RuleCount   int                    `json:"rule_count"`
+	Rules       []detection.Rule       `json:"rules"`
+	Diagnostics []detection.Diagnostic `json:"diagnostics"`
+	Errors      []string               `json:"errors"`
+}
+
+type BacktestRulesRequest struct {
+	Format     string `json:"format"`
+	Content    string `json:"content"`
+	Since      string `json:"since"`
+	HostID     string `json:"host_id"`
+	Source     string `json:"source"`
+	MaxEvents  int    `json:"max_events"`
+	MaxSamples int    `json:"max_samples"`
+}
+
+type BacktestRulesResponse struct {
+	Report      detection.BacktestReport `json:"report"`
+	Diagnostics []detection.Diagnostic   `json:"diagnostics"`
+}
+
+type IngestLogsRequest struct {
+	Format   string                    `json:"format"`
+	Payload  string                    `json:"payload"`
+	Events   []models.SecurityLogEvent `json:"events"`
+	HostID   string                    `json:"host_id"`
+	Hostname string                    `json:"hostname"`
+	Source   string                    `json:"source"`
+	DryRun   bool                      `json:"dry_run"`
+}
+
+type IngestLogsResponse struct {
+	Format      string   `json:"format"`
+	Accepted    int      `json:"accepted"`
+	Parsed      int      `json:"parsed"`
+	ParseErrors int      `json:"parse_errors"`
+	DryRun      bool     `json:"dry_run"`
+	Warnings    []string `json:"warnings,omitempty"`
+}
+
+func (c *hubClient) ValidateRules(ctx context.Context, req ValidateRulesRequest) (ValidateRulesResponse, error) {
+	return postInto[ValidateRulesResponse](c, ctx, "/api/v1/rules/validate", req)
+}
+
+func (c *hubClient) BacktestRules(ctx context.Context, req BacktestRulesRequest) (BacktestRulesResponse, error) {
+	return postInto[BacktestRulesResponse](c, ctx, "/api/v1/rules/backtest", req)
+}
+
+func (c *hubClient) IngestLogs(ctx context.Context, req IngestLogsRequest) (IngestLogsResponse, error) {
+	return postInto[IngestLogsResponse](c, ctx, "/api/v1/ingest/logs", req)
 }
 func (c *hubClient) CryptoPosture(ctx context.Context, host string, tags ...string) (models.CryptoPostureResponse, error) {
 	params := url.Values{}

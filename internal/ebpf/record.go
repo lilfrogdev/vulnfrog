@@ -22,6 +22,7 @@ const (
 	RingEventNetConnect uint32 = 2
 	RingEventFileOpen   uint32 = 3
 	RingEventPrivEsc    uint32 = 4
+	RingEventNetBind    uint32 = 5
 
 	RingCommLen    = 16
 	RingAuxLen     = 64
@@ -185,6 +186,8 @@ func kindForRingEvent(eventType uint32) (string, bool) {
 		return models.RuntimeKindFileOpen, true
 	case RingEventPrivEsc:
 		return models.RuntimeKindPrivEsc, true
+	case RingEventNetBind:
+		return models.RuntimeKindNetBind, true
 	default:
 		return "", false
 	}

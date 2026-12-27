@@ -49,6 +49,20 @@ var probeDefs = []probeDef{
 	{group: "syscalls", name: "sys_enter_setuid", eventType: RingEventPrivEsc},
 }
 
+var extendedProbeDefs = []probeDef{
+	{group: "syscalls", name: "sys_enter_bind", eventType: RingEventNetBind},
+}
+
+func probeDefsFor(extended bool) []probeDef {
+	if !extended {
+		return probeDefs
+	}
+	defs := make([]probeDef, 0, len(probeDefs)+len(extendedProbeDefs))
+	defs = append(defs, probeDefs...)
+	defs = append(defs, extendedProbeDefs...)
+	return defs
+}
+
 func probeKernelPlatform() KernelInfo {
 	info := KernelInfo{OS: runtime.GOOS}
 	if raw, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
@@ -102,8 +116,8 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 		attached []string
 		lastErr  error
 	)
-	for _, def := range probeDefs {
-		spec := buildTracepointProgramSpec(def.name, rbMap.FD(), def.eventType, uint32(os.Getpid()), s.opts.CanaryPaths)
+	for _, def := range probeDefsFor(s.opts.EnableExtendedProbes) {
+		spec := buildTracepointProgramSpecWithOptions(def.name, rbMap.FD(), def.eventType, uint32(os.Getpid()), s.opts.CanaryPaths, s.opts.EnableExtendedProbes)
 		prog, err := ebpf.NewProgram(spec)
 		if err != nil {
 			lastErr = fmt.Errorf("%s/%s: %w", def.group, def.name, err)
@@ -203,6 +217,10 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 			if !IsPublicIP(evt.DestIP) && !IsBehavioralCandidate(&evt) {
 				continue
 			}
+		case models.RuntimeKindNetBind:
+			if evt.DestPort == 0 {
+				continue
+			}
 		case models.RuntimeKindExec, models.RuntimeKindPrivEsc:
 		default:
 			continue
@@ -230,7 +248,7 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 
 func securityRelevantPath(path string) bool {
 	p := strings.ToLower(path)
-	for _, marker := range []string{"shadow", "opasswd", "/.ssh/id_", "docker.sock", "containerd.sock"} {
+	for _, marker := range []string{"shadow", "opasswd", "/.ssh/id_", "docker.sock", "containerd.sock", "release_agent", "notify_on_release", "/proc/1/ns/", "/proc/1/root", "core_pattern", "uevent_helper"} {
 		if strings.Contains(p, marker) {
 			return true
 		}

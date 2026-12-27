@@ -22,6 +22,8 @@ const (
 	RuleCredentialAccess   = "runtime-credential-access"
 	RuleUnexpectedPrivEsc  = "runtime-unexpected-privesc"
 	RuleSuspiciousOutbound = "runtime-suspicious-outbound"
+	RuleSuspiciousDNS      = "runtime-suspicious-dns"
+	RuleUnexpectedBind     = "runtime-unexpected-bind"
 	RuleAgenticReconBurst  = "runtime-agentic-recon-burst"
 	RuleAgenticExploitLoop = "runtime-agentic-exploit-loop"
 	RuleOffensiveTooling   = "runtime-offensive-tooling"
@@ -95,6 +97,22 @@ var ruleCatalog = map[string]DetectionMatch{
 		Description:    "A service daemon initiated a connection to a public IP address, which may indicate compromise.",
 		Remediation:    "Validate the destination, review the daemon configuration, and restrict egress to required endpoints.",
 	},
+	RuleSuspiciousDNS: {
+		RuleID:         RuleSuspiciousDNS,
+		Title:          "Suspicious DNS tunneling or non-resolver DNS activity detected",
+		Severity:       models.SeverityHigh,
+		MITRETechnique: "T1048.003",
+		Description:    "A DNS tunneling tool executed or an untrusted process contacted a public DNS server, consistent with exfiltration or command-and-control.",
+		Remediation:    "Identify the process and destination, block unauthorized DNS egress, and review resolver configuration.",
+	},
+	RuleUnexpectedBind: {
+		RuleID:         RuleUnexpectedBind,
+		Title:          "Unexpected network bind by shell or utility",
+		Severity:       models.SeverityHigh,
+		MITRETechnique: "T1571",
+		Description:    "A shell, interpreter, or network utility bound a listening port, which may indicate a reverse shell or backdoor.",
+		Remediation:    "Terminate the process, identify its parent process, and inspect the bound address and port.",
+	},
 	RuleAgenticReconBurst: {
 		RuleID:         RuleAgenticReconBurst,
 		Title:          "Agentic reconnaissance burst detected",
@@ -160,6 +178,33 @@ var suspiciousOutboundDaemons = map[string]struct{}{
 	"nginx": {}, "apache2": {}, "httpd": {}, "caddy": {}, "postgres": {},
 	"postgresql": {}, "mysqld": {}, "mariadbd": {}, "redis-server": {},
 	"mongod": {}, "memcached": {}, "elasticsearch": {},
+}
+
+var dnsTunnelBinaries = map[string]struct{}{
+	"iodine": {}, "iodined": {}, "dnscat": {}, "dnscat2": {},
+	"dns2tcp": {}, "dns2tcpc": {}, "godoh": {},
+}
+
+var trustedDNSResolvers = map[string]struct{}{
+	"systemd-resolved": {}, "systemd-resolve": {}, "dnsmasq": {}, "unbound": {},
+	"named": {}, "bind9": {}, "coredns": {}, "chronyd": {}, "ntpd": {},
+	"networkmanager": {}, "systemd-networkd": {}, "systemd-network": {}, "vulnfrog-agent": {},
+}
+
+var bindUtilityBinaries = map[string]struct{}{
+	"sh": {}, "bash": {}, "dash": {}, "ash": {}, "zsh": {},
+	"nc": {}, "ncat": {}, "netcat": {}, "socat": {},
+	"python": {}, "python3": {}, "perl": {}, "php": {}, "ruby": {},
+	"curl": {}, "wget": {},
+}
+
+var containerEscapeMarkers = []string{
+	"/proc/1/ns/", "/proc/1/root", "release_agent", "notify_on_release", "core_pattern", "uevent_helper",
+}
+
+var unshareEscapeFlags = map[string]struct{}{
+	"-r": {}, "--map-root-user": {}, "-U": {}, "-m": {}, "-p": {}, "-n": {},
+	"--user": {}, "--mount": {}, "--pid": {}, "--net": {},
 }
 
 var cryptoMinerMarkers = []string{
@@ -847,6 +892,8 @@ func evaluateWithSkip(evt *models.RuntimeEvent, skip func(ruleID string) bool) (
 		{RuleCredentialAccess, v.isCredentialAccess},
 		{RuleUnexpectedPrivEsc, v.isUnexpectedPrivEsc},
 		{RuleSuspiciousOutbound, v.isSuspiciousOutbound},
+		{RuleSuspiciousDNS, v.isSuspiciousDNS},
+		{RuleUnexpectedBind, v.isUnexpectedBind},
 	}
 	for _, rule := range rules {
 		if !rule.fn() {
@@ -906,12 +953,49 @@ func (v *evalView) isContainerEscape() bool {
 		(strings.Contains(hay, "/proc/1/root") || strings.Contains(hay, "release_agent")) {
 		return true
 	}
-	if v.evt.ContainerID != "" {
+	if hasRealContainerID(v.evt.ContainerID) {
 		combined := v.fileHay()
 		if strings.Contains(combined, "/var/run/docker.sock") ||
 			strings.Contains(combined, "/run/docker.sock") ||
 			strings.Contains(combined, "/run/containerd/containerd.sock") {
 			return true
+		}
+		if hasCommandToken(v.tokens(), "nsenter") {
+			return true
+		}
+		if hasCommandToken(v.tokens(), "unshare") && hasUnshareEscapeFlags(v.arguments()) {
+			return true
+		}
+		if v.evt.Kind == models.RuntimeKindFileOpen || v.evt.Kind == models.RuntimeKindExec || v.evt.Kind == "" {
+			access := strings.ToLower(v.filePath + " " + v.exe + " " + v.args)
+			for _, marker := range containerEscapeMarkers {
+				if strings.Contains(access, marker) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasRealContainerID(id string) bool {
+	trimmed := strings.TrimSpace(id)
+	return trimmed != "" && !strings.EqualFold(trimmed, "host")
+}
+
+func hasUnshareEscapeFlags(fields []string) bool {
+	for _, raw := range fields {
+		tok := strings.Trim(raw, "\"'`()[]{}<>,;|&")
+		if _, ok := unshareEscapeFlags[tok]; ok {
+			return true
+		}
+		if len(tok) > 2 && tok[0] == '-' && tok[1] != '-' {
+			for i := 1; i < len(tok); i++ {
+				switch tok[i] {
+				case 'r', 'U', 'm', 'p', 'n':
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -1293,6 +1377,40 @@ func (v *evalView) isSuspiciousOutbound() bool {
 	}
 	for _, name := range [...]string{v.baseComm, v.baseExe} {
 		if _, ok := suspiciousOutboundDaemons[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *evalView) isSuspiciousDNS() bool {
+	if v.evt.Kind == "" || v.evt.Kind == models.RuntimeKindExec {
+		for _, name := range binaryNames(v.evt) {
+			if _, ok := dnsTunnelBinaries[name]; ok {
+				return true
+			}
+		}
+	}
+	if v.evt.Kind != models.RuntimeKindNetConnect || v.evt.DestPort != 53 || !IsPublicIP(v.evt.DestIP) {
+		return false
+	}
+	for _, name := range [...]string{v.baseComm, v.baseExe} {
+		if _, ok := trustedDNSResolvers[name]; ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (v *evalView) isUnexpectedBind() bool {
+	if v.evt.Kind != models.RuntimeKindNetBind || v.evt.DestPort == 0 {
+		return false
+	}
+	for _, name := range [...]string{v.baseComm, v.baseExe} {
+		if _, ok := bindUtilityBinaries[name]; ok {
+			return true
+		}
+		if isPythonInterpreterName(name) || isPerlInterpreterName(name) {
 			return true
 		}
 	}
@@ -1740,7 +1858,11 @@ func runtimeEventMessage(evt models.RuntimeEvent) string {
 		b.WriteString(evt.FilePath)
 	}
 	if evt.DestIP != "" {
-		b.WriteString(" -> ")
+		if evt.Kind == models.RuntimeKindNetBind {
+			b.WriteString(" bind ")
+		} else {
+			b.WriteString(" -> ")
+		}
 		b.WriteString(evt.DestIP)
 		if evt.DestPort != 0 {
 			b.WriteString(":")
@@ -1784,6 +1906,7 @@ func runtimeEventFields(evt models.RuntimeEvent) map[string]string {
 }
 
 func parseFieldUint(raw string, bits int) uint64 {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0
 	}

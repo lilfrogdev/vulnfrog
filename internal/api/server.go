@@ -141,6 +141,7 @@ type Server struct {
 	outboxNextWakeAt     time.Time
 	routeConfigLocks     keylock.Locker
 	rateLimiter          *rateLimiter
+	backtestSem          chan struct{}
 	oidc                 *auth.OIDCClient
 	allowHTTPBootstrap   bool
 
@@ -294,6 +295,7 @@ func NewServer(opts Options) *Server {
 		mcpHandler:           opts.MCPHandler,
 		wakeups:              opts.Wakeups,
 		behavioral:           ebpf.NewBehavioralEngine(),
+		backtestSem:          make(chan struct{}, 4),
 		oidc:                 opts.OIDC,
 		allowHTTPBootstrap:   opts.AllowHTTPBootstrap,
 
@@ -1293,6 +1295,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/advisories/refresh", s.withPerm(models.PermCompliancePolicy, s.handleAdvisoriesRefresh))
 	mux.HandleFunc("GET /api/v1/findings", s.withPerm(models.PermFindingsRead, s.handleListFindings))
 	mux.HandleFunc("GET /api/v1/logs", s.withPerm(models.PermLogsRead, s.handleQueryLogs))
+	mux.HandleFunc("POST /api/v1/rules/validate", s.withAnyPerm([]string{models.PermCompliancePolicy, models.PermLogsRead, models.PermRuntimeRead}, s.handleValidateRules))
+	mux.HandleFunc("POST /api/v1/rules/backtest", s.withPerm(models.PermLogsRead, s.handleBacktestRules))
+	mux.HandleFunc("POST /api/v1/ingest/logs", s.withPerm(models.PermCompliancePolicy, s.handleIngestLogs))
 	mux.HandleFunc("GET /api/v1/audit", s.withPerm(models.PermLogsRead, s.handleQueryAudit))
 	mux.HandleFunc("GET /api/v1/audit/verify", s.withPerm(models.PermLogsRead, s.handleVerifyAudit))
 	mux.HandleFunc("GET /api/v1/crypto", s.withAnyPerm([]string{models.PermComplianceRead, models.PermHostsRead}, s.handleCryptoPosture))

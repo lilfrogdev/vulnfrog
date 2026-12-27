@@ -21,10 +21,11 @@ type KernelInfo struct {
 }
 
 type SensorOptions struct {
-	Enabled     bool
-	MaxBuffer   int
-	ProcRoot    string
-	CanaryPaths []string
+	Enabled              bool
+	MaxBuffer            int
+	ProcRoot             string
+	CanaryPaths          []string
+	EnableExtendedProbes bool
 }
 
 // Sensor captures runtime events from the kernel and exposes a bounded queue.
