@@ -225,7 +225,10 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 		default:
 			continue
 		}
-		enrichFromProcWithBuf(s.opts.ProcRoot, &evt, procBuf)
+		podUID := enrichFromProcWithPodUID(s.opts.ProcRoot, &evt, procBuf)
+		if s.opts.PodEnricher != nil {
+			EnrichPodMetadata(&evt, podUID, s.opts.PodEnricher)
+		}
 		switch classifySensorEvent(&evt, selfPID, s.opts.CanaryPaths) {
 		case sensorActionAlert:
 			RedactRuntimeEvent(&evt)

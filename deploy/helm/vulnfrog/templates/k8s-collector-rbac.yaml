@@ -1,0 +1,46 @@
+{{- if and .Values.k8sCollector .Values.k8sCollector.enabled .Values.k8sCollector.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "vulnfrog.k8sCollectorServiceAccountName" . | quote }}
+  labels:
+    {{- include "vulnfrog.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ "k8s-collector" | quote }}
+automountServiceAccountToken: false
+{{- end }}
+{{- if and .Values.k8sCollector .Values.k8sCollector.enabled .Values.k8sCollector.rbac.create }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-k8s-collector" (include "vulnfrog.fullname" .) | trunc 63 | trimSuffix "-" | quote }}
+  labels:
+    {{- include "vulnfrog.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ "k8s-collector" | quote }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "nodes", "services", "serviceaccounts"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "%s-k8s-collector" (include "vulnfrog.fullname" .) | trunc 63 | trimSuffix "-" | quote }}
+  labels:
+    {{- include "vulnfrog.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ "k8s-collector" | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "%s-k8s-collector" (include "vulnfrog.fullname" .) | trunc 63 | trimSuffix "-" | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "vulnfrog.k8sCollectorServiceAccountName" . | quote }}
+    namespace: {{ .Release.Namespace | quote }}
+{{- end -}}

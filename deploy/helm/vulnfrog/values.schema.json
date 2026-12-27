@@ -381,6 +381,14 @@
             }
           }
         },
+        "podEnrichment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
         "hostMounts": {
           "type": "object",
           "additionalProperties": false,
@@ -440,6 +448,42 @@
         "extraServerIngress": {
           "type": "array",
           "items": { "type": "object" }
+        }
+      }
+    },
+    "k8sCollector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "serviceAccount", "rbac"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "serviceAccount": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["create", "name"],
+          "properties": {
+            "create": { "type": "boolean" },
+            "name": {
+              "anyOf": [
+                { "const": "" },
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 253,
+                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+                }
+              ],
+              "not": { "enum": ["default"] }
+            }
+          }
+        },
+        "rbac": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["create"],
+          "properties": {
+            "create": { "type": "boolean" }
+          }
         }
       }
     }
@@ -729,6 +773,45 @@
                         "not": { "pattern": "[@?#]" }
                       }
                     }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["k8sCollector"],
+        "properties": {
+          "k8sCollector": {
+            "required": ["enabled", "serviceAccount"],
+            "properties": {
+              "enabled": { "const": true },
+              "serviceAccount": {
+                "required": ["create"],
+                "properties": {
+                  "create": { "const": false }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "k8sCollector": {
+            "properties": {
+              "serviceAccount": {
+                "required": ["name"],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                    "not": { "enum": ["default"] }
                   }
                 }
               }

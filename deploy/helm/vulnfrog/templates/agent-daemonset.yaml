@@ -1,5 +1,6 @@
 {{- if .Values.agent.enabled }}
 {{- $agentTLS := .Values.agent.tls | default dict }}
+{{- $agentPodEnrichment := .Values.agent.podEnrichment | default dict }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -74,6 +75,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+{{- if $agentPodEnrichment.enabled }}
+            - name: VULNFROG_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: VULNFROG_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+{{- end }}
 {{- if $agentTLS.caConfigMap }}
             - name: SSL_CERT_FILE
               value: /etc/ssl/certs/vulnfrog-ca.crt

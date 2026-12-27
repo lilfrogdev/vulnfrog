@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,8 @@ type Options struct {
 	DisableOSVNetwork       bool
 	MCPHandler              http.Handler
 	Wakeups                 *wakeups.Dispatcher
+	OutboundTLSMinVersion   uint16
+	OCIOnlineOSVQuerier     analyzer.OSVQuerier
 	RateLimit               *RateLimitConfig
 	DisableRateLimit        bool
 	OIDC                    *auth.OIDCClient
@@ -191,6 +194,10 @@ type Server struct {
 	analysisRetryBackoff    time.Duration
 	maxDynamicOAuthClients  int
 	crossOrigin             *http.CrossOriginProtection
+	outboundTLSMin          uint16
+	ociOSVQuerier           analyzer.OSVQuerier
+	k8sEvalSem              chan struct{}
+	ociScanSem              chan struct{}
 
 	oidcMu        sync.Mutex
 	oidcUsedTx    map[string]time.Time
@@ -225,6 +232,18 @@ func NewServer(opts Options) *Server {
 	tlsMode := strings.ToLower(strings.TrimSpace(opts.TLSMode))
 	if tlsMode == "" {
 		tlsMode = "off"
+	}
+	outboundTLSMin := opts.OutboundTLSMinVersion
+	if outboundTLSMin < tls.VersionTLS12 {
+		outboundTLSMin = tls.VersionTLS12
+	}
+	var ociOSVQuerier analyzer.OSVQuerier
+	if !opts.AirgapMode && !opts.DisableOSVNetwork {
+		if opts.OCIOnlineOSVQuerier != nil {
+			ociOSVQuerier = opts.OCIOnlineOSVQuerier
+		} else {
+			ociOSVQuerier = analyzer.NewOSVClientWithTLS("", nil, outboundTLSMin)
+		}
 	}
 	triage := opts.Triage
 	if triage == nil {
@@ -326,6 +345,10 @@ func NewServer(opts Options) *Server {
 		analysisRetryBackoff:     retryBackoff,
 		maxDynamicOAuthClients:   opts.MaxDynamicOAuthClients,
 		crossOrigin:              http.NewCrossOriginProtection(),
+		outboundTLSMin:           outboundTLSMin,
+		ociOSVQuerier:            ociOSVQuerier,
+		k8sEvalSem:               make(chan struct{}, 4),
+		ociScanSem:               make(chan struct{}, 4),
 		postureLastAt:            make(map[string]time.Time),
 		outboxMetricsMinInterval: 5 * time.Second,
 		metrics:                  opts.Metrics,
@@ -1308,6 +1331,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/crypto/graph", s.withPerm(models.PermComplianceRead, s.handleCryptoGraph))
 	mux.HandleFunc("GET /api/v1/crypto/plan", s.withPerm(models.PermComplianceRead, s.handleCryptoPlan))
 	mux.HandleFunc("POST /api/v1/scans/evaluate", s.withPerm(models.PermScansEvaluate, s.handleEvaluateScan))
+	mux.HandleFunc("POST /api/v1/k8s/evaluate", s.withAnyPerm([]string{models.PermScansEvaluate, models.PermComplianceRead}, s.handleK8sEvaluate))
+	mux.HandleFunc("POST /api/v1/oci/scan", s.withPerm(models.PermScansEvaluate, s.handleOCIScan))
 	mux.HandleFunc("GET /api/v1/fim", s.withPerm(models.PermFIMRead, s.handleFIMStatus))
 	mux.HandleFunc("GET /api/v1/runtime/summary", s.withPerm(models.PermRuntimeRead, s.handleRuntimeSummary))
 	mux.HandleFunc("GET /api/v1/runtime/events", s.withPerm(models.PermRuntimeRead, s.handleRuntimeEvents))

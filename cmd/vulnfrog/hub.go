@@ -478,6 +478,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		AgentDownloadURL:        cfg.AgentDownloadURL,
 		AirgapMode:              cfg.AirgapMode,
 		DisableOSVNetwork:       cfg.AirgapMode || !cfg.EnableOSV,
+		OutboundTLSMinVersion:   outboundTLSMin,
 		OfflineBundlePath:       cfg.OfflineBundlePath,
 		OfflineBundlePubKeyPath: cfg.OfflineBundlePubKeyPath,
 		OfflineBundleSHA256:     bundleSHA,

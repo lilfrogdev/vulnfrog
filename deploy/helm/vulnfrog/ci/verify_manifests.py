@@ -29,6 +29,7 @@ REQUIRED_CHART_FILES = [
     "templates/server-configmap.yaml",
     "templates/agent-daemonset.yaml",
     "templates/agent-configmap.yaml",
+    "templates/k8s-collector-rbac.yaml",
     "templates/networkpolicy-server.yaml",
     "templates/networkpolicy-agent.yaml",
     "templates/tests/readiness.yaml",
@@ -865,6 +866,52 @@ def check_chart_dir(chart_dir):
                 ),
             ),
         ),
+        (
+            "k8sCollector default serviceAccount name",
+            lambda v: v["k8sCollector"]["serviceAccount"].__setitem__(
+                "name", "default"
+            ),
+        ),
+        (
+            "k8sCollector invalid serviceAccount name",
+            lambda v: v["k8sCollector"]["serviceAccount"].__setitem__(
+                "name", "Bad_Name"
+            ),
+        ),
+        (
+            "k8sCollector whitespace serviceAccount name",
+            lambda v: v["k8sCollector"]["serviceAccount"].__setitem__("name", "   "),
+        ),
+        (
+            "k8sCollector extra property",
+            lambda v: v["k8sCollector"].__setitem__("namespace", "kube-system"),
+        ),
+        (
+            "k8sCollector enabled existing SA with empty name",
+            lambda v: (
+                v["k8sCollector"].__setitem__("enabled", True),
+                v["k8sCollector"]["serviceAccount"].__setitem__("create", False),
+                v["k8sCollector"]["serviceAccount"].__setitem__("name", ""),
+            ),
+        ),
+        (
+            "k8sCollector enabled existing SA named default",
+            lambda v: (
+                v["k8sCollector"].__setitem__("enabled", True),
+                v["k8sCollector"]["serviceAccount"].__setitem__("create", False),
+                v["k8sCollector"]["serviceAccount"].__setitem__("name", "default"),
+            ),
+        ),
+        (
+            "agent podEnrichment non-boolean enabled",
+            lambda v: v["agent"]["podEnrichment"].__setitem__("enabled", "true"),
+        ),
+        (
+            "agent podEnrichment extra property",
+            lambda v: v["agent"]["podEnrichment"].__setitem__(
+                "fields", ["metadata.name"]
+            ),
+        ),
     ]
     for tls_section in ("server", "agent"):
         tls_keys = (
@@ -1032,6 +1079,40 @@ def check_chart_dir(chart_dir):
             errors.append(
                 f"values.schema.json rejected approved nodeTokenPath {token_dir}"
             )
+
+    k8s_collector_default_candidate = mutate_valid(
+        lambda v: v["k8sCollector"].__setitem__("enabled", True)
+    )
+    if validate_schema(k8s_collector_default_candidate, schema, schema):
+        errors.append("values.schema.json rejected valid k8sCollector default values")
+    k8s_collector_existing_candidate = mutate_valid(
+        lambda v: (
+            v["k8sCollector"].__setitem__("enabled", True),
+            v["k8sCollector"]["serviceAccount"].__setitem__("create", False),
+            v["k8sCollector"]["serviceAccount"].__setitem__(
+                "name", "existing-collector"
+            ),
+        )
+    )
+    if validate_schema(k8s_collector_existing_candidate, schema, schema):
+        errors.append(
+            "values.schema.json rejected valid k8sCollector existing ServiceAccount"
+        )
+    pod_enrichment_candidate = mutate_valid(
+        lambda v: v["agent"]["podEnrichment"].__setitem__("enabled", True)
+    )
+    if validate_schema(pod_enrichment_candidate, schema, schema):
+        errors.append("values.schema.json rejected valid agent.podEnrichment values")
+    without_new_fields = mutate_valid(
+        lambda v: (
+            v.pop("k8sCollector", None),
+            v["agent"].pop("podEnrichment", None),
+        )
+    )
+    if validate_schema(without_new_fields, schema, schema):
+        errors.append(
+            "values.schema.json rejected values without k8sCollector or podEnrichment"
+        )
 
     if not open(os.path.join(chart_dir, "values.schema.json")).read().strip():
         errors.append("values.schema.json is empty")
@@ -1358,6 +1439,151 @@ def _check_checksum(doc, where, errors):
         errors.append(f"{where}: pod template must have checksum/config sha256 annotation")
 
 
+def _validate_collector_rbac(docs, errors):
+    allowed_resources = {
+        "": {"pods", "namespaces", "nodes", "services", "serviceaccounts"},
+        "apps": {"daemonsets"},
+        "rbac.authorization.k8s.io": {
+            "roles",
+            "rolebindings",
+            "clusterroles",
+            "clusterrolebindings",
+        },
+    }
+    for doc in docs:
+        if doc.get("kind") != "ServiceAccount":
+            continue
+        sa_name = str((doc.get("metadata") or {}).get("name") or "")
+        where = f"ServiceAccount/{sa_name or '<unnamed>'}"
+        if not sa_name:
+            errors.append(f"{where}: metadata.name must be non-empty")
+        if sa_name.lower() == "default":
+            errors.append(f"{where}: must not render the default ServiceAccount")
+        if doc.get("automountServiceAccountToken") is not False:
+            errors.append(f"{where}: automountServiceAccountToken must be false")
+
+    rendered_role_names = set()
+    for doc in docs:
+        if doc.get("kind") != "ClusterRole":
+            continue
+        cr_name = str((doc.get("metadata") or {}).get("name") or "")
+        if cr_name:
+            rendered_role_names.add(cr_name)
+        where = f"ClusterRole/{cr_name or '<unnamed>'}"
+        if "aggregationRule" in doc:
+            errors.append(f"{where}: aggregationRule is forbidden")
+        rules = doc.get("rules")
+        if not isinstance(rules, list) or not rules:
+            errors.append(f"{where}: rules must be a non-empty list")
+            continue
+        for idx, rule in enumerate(rules):
+            rwhere = f"{where} rule {idx}"
+            if not isinstance(rule, dict):
+                errors.append(f"{rwhere}: rule must be a mapping")
+                continue
+            if "nonResourceURLs" in rule:
+                errors.append(f"{rwhere}: nonResourceURLs are forbidden")
+            verbs = rule.get("verbs")
+            if not isinstance(verbs, list) or not verbs:
+                errors.append(f"{rwhere}: verbs must be a non-empty list")
+            else:
+                for verb in verbs:
+                    if not isinstance(verb, str) or verb not in ("get", "list"):
+                        errors.append(
+                            f"{rwhere}: verb {verb!r} is forbidden (only get, list allowed)"
+                        )
+            for field in ("apiGroups", "resources", "resourceNames"):
+                items = rule.get(field)
+                if items is None:
+                    continue
+                if not isinstance(items, list):
+                    errors.append(f"{rwhere}: {field} must be a list")
+                    continue
+                for item in items:
+                    if field != "resourceNames" and (not isinstance(item, str) or "*" in item):
+                        errors.append(f"{rwhere}: invalid {field} entry {item!r}")
+                    elif field == "resourceNames" and "*" in str(item):
+                        errors.append(
+                            f"{rwhere}: wildcard in {field} {item!r} is forbidden"
+                        )
+            api_groups = rule.get("apiGroups")
+            resources = rule.get("resources")
+            if not isinstance(api_groups, list) or not api_groups:
+                errors.append(f"{rwhere}: apiGroups must be a non-empty list")
+            if not isinstance(resources, list) or not resources:
+                errors.append(f"{rwhere}: resources must be a non-empty list")
+            if isinstance(api_groups, list) and isinstance(resources, list):
+                for group in api_groups:
+                    if not isinstance(group, str) or group not in allowed_resources:
+                        errors.append(f"{rwhere}: unexpected apiGroup {group!r}")
+                for resource in resources:
+                    if not isinstance(resource, str):
+                        errors.append(f"{rwhere}: invalid resource {resource!r}")
+                        continue
+                    if resource == "secrets" or resource.startswith("secrets/"):
+                        errors.append(f"{rwhere}: secrets resource is forbidden")
+                    for group in api_groups:
+                        if not isinstance(group, str):
+                            continue
+                        if resource not in allowed_resources.get(group, set()):
+                            errors.append(
+                                f"{rwhere}: resource {resource!r} is not allowed for apiGroup {group!r}"
+                            )
+
+    for doc in docs:
+        if doc.get("kind") != "ClusterRoleBinding":
+            continue
+        crb_name = str((doc.get("metadata") or {}).get("name") or "")
+        where = f"ClusterRoleBinding/{crb_name or '<unnamed>'}"
+        role_ref = doc.get("roleRef")
+        if not isinstance(role_ref, dict):
+            errors.append(f"{where}: roleRef must be a mapping")
+        else:
+            if role_ref.get("apiGroup") != "rbac.authorization.k8s.io":
+                errors.append(
+                    f"{where}: roleRef.apiGroup must be rbac.authorization.k8s.io"
+                )
+            if role_ref.get("kind") != "ClusterRole":
+                errors.append(f"{where}: roleRef.kind must be ClusterRole")
+            role_name = role_ref.get("name")
+            if not isinstance(role_name, str) or not role_name:
+                errors.append(f"{where}: roleRef.name must be set")
+            elif role_name not in rendered_role_names:
+                errors.append(
+                    f"{where}: roleRef.name must reference a rendered ClusterRole"
+                )
+        subjects = doc.get("subjects")
+        if not isinstance(subjects, list) or not subjects:
+            errors.append(f"{where}: subjects must be a non-empty list")
+            continue
+        for subject in subjects:
+            if not isinstance(subject, dict):
+                errors.append(f"{where}: subject must be a mapping")
+                continue
+            kind = subject.get("kind")
+            name = subject.get("name")
+            if kind != "ServiceAccount":
+                errors.append(
+                    f"{where}: subject kind must be ServiceAccount, got {kind!r}"
+                )
+            if not isinstance(name, str) or not name:
+                errors.append(f"{where}: subject name must be non-empty")
+            else:
+                if "*" in name:
+                    errors.append(
+                        f"{where}: wildcard subject name {name!r} is forbidden"
+                    )
+                if name.lower() == "default":
+                    errors.append(
+                        f"{where}: subject must not reference the default ServiceAccount"
+                    )
+            namespace = subject.get("namespace")
+            if not isinstance(namespace, str) or not namespace:
+                errors.append(
+                    f"{where}: ServiceAccount subject namespace must be non-empty"
+                )
+
+
 def verify_manifests(docs, mode):
     errors = []
     if not docs:
@@ -1463,6 +1689,8 @@ def verify_manifests(docs, mode):
 
     if workload_count == 0:
         errors.append("no workload pod templates found in rendered manifests")
+
+    _validate_collector_rbac(docs, errors)
 
     # Server StatefulSet and Services.
     statefulsets = [d for d in docs if d.get("kind") == "StatefulSet"]
@@ -1979,6 +2207,8 @@ def verify_manifests(docs, mode):
         if agent_pod_labels.get("app.kubernetes.io/component") != "agent":
             errors.append("agent pod template labels must set app.kubernetes.io/component=agent")
         pod_spec = ds["spec"]["template"]["spec"]
+        if pod_spec.get("serviceAccountName") or pod_spec.get("serviceAccount"):
+            errors.append("agent DaemonSet must not set serviceAccountName or serviceAccount")
         agent_node_selector = pod_spec.get("nodeSelector")
         if (
             not isinstance(agent_node_selector, dict)
@@ -2046,13 +2276,34 @@ def verify_manifests(docs, mode):
             if not node_env:
                 errors.append("agent container missing VULNFROG_NODE_NAME downward API env")
             else:
+                if "value" in node_env:
+                    errors.append("VULNFROG_NODE_NAME must not set inline value; use fieldRef spec.nodeName")
                 field_ref = ((node_env.get("valueFrom") or {}).get("fieldRef") or {})
                 if field_ref.get("fieldPath") != "spec.nodeName":
                     errors.append("VULNFROG_NODE_NAME must use fieldRef spec.nodeName")
+            for env_name, expected_field_path in (
+                ("VULNFROG_POD_NAME", "metadata.name"),
+                ("VULNFROG_POD_NAMESPACE", "metadata.namespace"),
+            ):
+                pod_env = env.get(env_name)
+                if pod_env is None:
+                    continue
+                if "value" in pod_env:
+                    errors.append(
+                        f"{env_name} must not set inline value; use fieldRef {expected_field_path}"
+                    )
+                field_ref = ((pod_env.get("valueFrom") or {}).get("fieldRef") or {})
+                if field_ref.get("fieldPath") != expected_field_path:
+                    errors.append(f"{env_name} must use fieldRef {expected_field_path}")
             for env_name, env_obj in env.items():
                 if env_name in FORBIDDEN_AGENT_ENV or "ENROLL" in str(env_name).upper() or "AGENT_TOKEN" in str(env_name).upper():
                     errors.append(f"agent container must not receive enrollment/agent token env {env_name}")
-                if env_name not in ("VULNFROG_NODE_NAME", "SSL_CERT_FILE"):
+                if env_name not in (
+                    "VULNFROG_NODE_NAME",
+                    "VULNFROG_POD_NAME",
+                    "VULNFROG_POD_NAMESPACE",
+                    "SSL_CERT_FILE",
+                ):
                     errors.append(f"agent container has unexpected env {env_name!r}")
                 value_from = env_obj.get("valueFrom") or {}
                 if "secretKeyRef" in value_from or "secretRef" in env_obj:
@@ -3033,6 +3284,94 @@ def run_self_test():
     if ebpf_errors:
         failures.append("synthetic ebpf baseline rejected: " + "; ".join(ebpf_errors))
 
+    enriched_agent = copy.deepcopy(baseline)
+    enriched_env = _find_doc(enriched_agent, "DaemonSet", "vulnfrog-agent")["spec"][
+        "template"
+    ]["spec"]["containers"][0]["env"]
+    enriched_env.extend(
+        [
+            {
+                "name": "VULNFROG_POD_NAME",
+                "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
+            },
+            {
+                "name": "VULNFROG_POD_NAMESPACE",
+                "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}},
+            },
+        ]
+    )
+    enriched_errors = verify_manifests(enriched_agent, "default")
+    if enriched_errors:
+        failures.append(
+            "synthetic pod enrichment baseline rejected: "
+            + "; ".join(enriched_errors)
+        )
+
+    collector_rbac = copy.deepcopy(baseline)
+    collector_sa = {
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {"name": "vulnfrog-k8s-collector"},
+        "automountServiceAccountToken": False,
+    }
+    collector_role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRole",
+        "metadata": {"name": "vulnfrog-k8s-collector"},
+        "rules": [
+            {
+                "apiGroups": [""],
+                "resources": [
+                    "pods",
+                    "namespaces",
+                    "nodes",
+                    "services",
+                    "serviceaccounts",
+                ],
+                "verbs": ["get", "list"],
+            },
+            {
+                "apiGroups": ["apps"],
+                "resources": ["daemonsets"],
+                "verbs": ["get", "list"],
+            },
+            {
+                "apiGroups": ["rbac.authorization.k8s.io"],
+                "resources": [
+                    "roles",
+                    "rolebindings",
+                    "clusterroles",
+                    "clusterrolebindings",
+                ],
+                "verbs": ["get", "list"],
+            },
+        ],
+    }
+    collector_binding = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRoleBinding",
+        "metadata": {"name": "vulnfrog-k8s-collector"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": "vulnfrog-k8s-collector",
+        },
+        "subjects": [
+            {
+                "kind": "ServiceAccount",
+                "name": "vulnfrog-k8s-collector",
+                "namespace": "vulnfrog",
+            }
+        ],
+    }
+    collector_rbac.extend([collector_sa, collector_role, collector_binding])
+    collector_errors = verify_manifests(collector_rbac, "default")
+    if collector_errors:
+        failures.append(
+            "synthetic collector RBAC baseline rejected: "
+            + "; ".join(collector_errors)
+        )
+
     baseline_log_store_block = """  log_store:
     driver: parquet
     dir: /data/logs
@@ -3603,6 +3942,100 @@ def run_self_test():
             '  tls_min_version: "1.2"\n', ""
         )
 
+    def _agent_env_entry(docs, name):
+        entries = _find_doc(docs, "DaemonSet", "vulnfrog-agent")["spec"][
+            "template"
+        ]["spec"]["containers"][0]["env"]
+        for entry in entries:
+            if entry.get("name") == name:
+                return entry
+        raise CheckError(f"self-test fixture missing agent env {name}")
+
+    def mutate_pod_name_inline(docs):
+        entry = _agent_env_entry(docs, "VULNFROG_POD_NAME")
+        entry.pop("valueFrom", None)
+        entry["value"] = "vulnfrog-agent-pod"
+
+    def mutate_pod_name_wrong_path(docs):
+        _agent_env_entry(docs, "VULNFROG_POD_NAME")["valueFrom"]["fieldRef"][
+            "fieldPath"
+        ] = "spec.nodeName"
+
+    def mutate_pod_namespace_inline(docs):
+        entry = _agent_env_entry(docs, "VULNFROG_POD_NAMESPACE")
+        entry.pop("valueFrom", None)
+        entry["value"] = "vulnfrog"
+
+    def mutate_pod_namespace_wrong_path(docs):
+        _agent_env_entry(docs, "VULNFROG_POD_NAMESPACE")["valueFrom"]["fieldRef"][
+            "fieldPath"
+        ] = "metadata.name"
+
+    def mutate_agent_service_account(docs):
+        _find_doc(docs, "DaemonSet", "vulnfrog-agent")["spec"]["template"]["spec"][
+            "serviceAccountName"
+        ] = "vulnfrog-k8s-collector"
+
+    def mutate_rbac_watch_verb(docs):
+        _find_doc(docs, "ClusterRole", "vulnfrog-k8s-collector")["rules"][0][
+            "verbs"
+        ] = ["get", "list", "watch"]
+
+    def mutate_rbac_write_verb(docs):
+        _find_doc(docs, "ClusterRole", "vulnfrog-k8s-collector")["rules"][0][
+            "verbs"
+        ] = ["get", "create"]
+
+    def mutate_rbac_wildcard_verb(docs):
+        _find_doc(docs, "ClusterRole", "vulnfrog-k8s-collector")["rules"][0][
+            "verbs"
+        ].append("*")
+
+    def mutate_rbac_wildcard_resource(docs):
+        _find_doc(docs, "ClusterRole", "vulnfrog-k8s-collector")["rules"][0][
+            "resources"
+        ].append("*")
+
+    def mutate_rbac_wildcard_group(docs):
+        _find_doc(docs, "ClusterRole", "vulnfrog-k8s-collector")["rules"][1][
+            "apiGroups"
+        ] = ["*"]
+
+    def mutate_rbac_secrets_resource(docs):
+        _find_doc(docs, "ClusterRole", "vulnfrog-k8s-collector")["rules"][0][
+            "resources"
+        ].append("secrets")
+
+    def mutate_rbac_pods_log(docs):
+        _find_doc(docs, "ClusterRole", "vulnfrog-k8s-collector")["rules"][0][
+            "resources"
+        ].append("pods/log")
+
+    def mutate_rbac_nodes_proxy(docs):
+        _find_doc(docs, "ClusterRole", "vulnfrog-k8s-collector")["rules"][0][
+            "resources"
+        ].append("nodes/proxy")
+
+    def mutate_rbac_aggregation_rule(docs):
+        _find_doc(docs, "ClusterRole", "vulnfrog-k8s-collector")[
+            "aggregationRule"
+        ] = {"clusterRoleSelectors": [{"matchLabels": {"aggregate": "true"}}]}
+
+    def mutate_rbac_default_subject(docs):
+        _find_doc(docs, "ClusterRoleBinding", "vulnfrog-k8s-collector")["subjects"][
+            0
+        ]["name"] = "default"
+
+    def mutate_rbac_automount_sa(docs):
+        _find_doc(docs, "ServiceAccount", "vulnfrog-k8s-collector")[
+            "automountServiceAccountToken"
+        ] = True
+
+    def mutate_rbac_default_sa(docs):
+        _find_doc(docs, "ServiceAccount", "vulnfrog-k8s-collector")["metadata"][
+            "name"
+        ] = "default"
+
     mutations = [
         ("unrestricted server ingress rule", mutate_server_ingress_unrestricted),
         ("additional capability beyond exact set", mutate_extra_capability),
@@ -3864,6 +4297,109 @@ def run_self_test():
             lambda docs: _remove_server_env(
                 docs, "VULNFROG_CLICKHOUSE_PASSWORD"
             ),
+        ),
+        (
+            "agent pod name env inline value",
+            enriched_agent,
+            mutate_pod_name_inline,
+        ),
+        (
+            "agent pod name env wrong fieldRef",
+            enriched_agent,
+            mutate_pod_name_wrong_path,
+        ),
+        (
+            "agent pod namespace env inline value",
+            enriched_agent,
+            mutate_pod_namespace_inline,
+        ),
+        (
+            "agent pod namespace env wrong fieldRef",
+            enriched_agent,
+            mutate_pod_namespace_wrong_path,
+        ),
+        (
+            "agent DaemonSet ServiceAccount attachment",
+            collector_rbac,
+            mutate_agent_service_account,
+        ),
+        (
+            "collector ClusterRole watch verb",
+            collector_rbac,
+            mutate_rbac_watch_verb,
+        ),
+        (
+            "collector ClusterRole write verb",
+            collector_rbac,
+            mutate_rbac_write_verb,
+        ),
+        (
+            "collector ClusterRole wildcard verb",
+            collector_rbac,
+            mutate_rbac_wildcard_verb,
+        ),
+        (
+            "collector ClusterRole wildcard resource",
+            collector_rbac,
+            mutate_rbac_wildcard_resource,
+        ),
+        (
+            "collector ClusterRole wildcard API group",
+            collector_rbac,
+            mutate_rbac_wildcard_group,
+        ),
+        (
+            "collector ClusterRole secrets resource",
+            collector_rbac,
+            mutate_rbac_secrets_resource,
+        ),
+        (
+            "collector ClusterRole pods/log subresource",
+            collector_rbac,
+            mutate_rbac_pods_log,
+        ),
+        (
+            "collector ClusterRole nodes/proxy subresource",
+            collector_rbac,
+            mutate_rbac_nodes_proxy,
+        ),
+        (
+            "collector ClusterRole aggregationRule",
+            collector_rbac,
+            mutate_rbac_aggregation_rule,
+        ),
+        (
+            "collector ClusterRole empty aggregationRule",
+            collector_rbac,
+            lambda docs: [
+                d.__setitem__("aggregationRule", {})
+                for d in docs
+                if d.get("kind") == "ClusterRole"
+            ],
+        ),
+        (
+            "collector ClusterRole empty nonResourceURLs",
+            collector_rbac,
+            lambda docs: [
+                d["rules"][0].__setitem__("nonResourceURLs", [])
+                for d in docs
+                if d.get("kind") == "ClusterRole"
+            ],
+        ),
+        (
+            "collector ClusterRoleBinding default ServiceAccount subject",
+            collector_rbac,
+            mutate_rbac_default_subject,
+        ),
+        (
+            "collector ServiceAccount automount enabled",
+            collector_rbac,
+            mutate_rbac_automount_sa,
+        ),
+        (
+            "collector ServiceAccount named default",
+            collector_rbac,
+            mutate_rbac_default_sa,
         ),
     ]
     for label, fixture, mutate in driver_negative_cases:

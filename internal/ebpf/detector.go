@@ -1822,6 +1822,10 @@ func LogEventToRuntimeEvent(ev models.SecurityLogEvent) models.RuntimeEvent {
 	evt.Exe = ev.Fields["exe"]
 	evt.Args = ev.Fields["args"]
 	evt.ContainerID = ev.Fields["container_id"]
+	evt.PodName = ev.Fields["pod_name"]
+	evt.PodNamespace = ev.Fields["pod_namespace"]
+	evt.ContainerName = ev.Fields["container_name"]
+	evt.ImageDigest = ev.Fields["image_digest"]
 	evt.FilePath = ev.Fields["file_path"]
 	evt.SensorMode = ev.Fields["sensor_mode"]
 	evt.PID = uint32(parseFieldUint(ev.Fields["pid"], 32))
@@ -1893,6 +1897,10 @@ func runtimeEventFields(evt models.RuntimeEvent) map[string]string {
 	set("exe", evt.Exe)
 	set("args", evt.Args)
 	set("container_id", evt.ContainerID)
+	set("pod_name", evt.PodName)
+	set("pod_namespace", evt.PodNamespace)
+	set("container_name", evt.ContainerName)
+	set("image_digest", evt.ImageDigest)
 	set("dest_ip", evt.DestIP)
 	if evt.DestPort != 0 {
 		set("dest_port", strconv.FormatUint(uint64(evt.DestPort), 10))
