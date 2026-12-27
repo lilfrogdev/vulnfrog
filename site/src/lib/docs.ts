@@ -67,7 +67,7 @@ export const setupHeadings = [
 ];
 
 export const guideGroups = [
-  guide("SETUP.md", "Setup", "Deploy the server and connect your first hosts.", Server, [
+  guide("SETUP.md", "Setup", "Scan, deploy, and enroll your first Linux hosts.", Server, [
     {
       path: "", title: "Overview & Architecture",
       sections: [setupIntroId, "architecture-and-topology", "requirements"],
@@ -122,7 +122,7 @@ export const guideGroups = [
       ],
     },
   ]),
-  guide("OPERATIONS.md", "Operations", "Configure storage, alerts, and maintenance.", SlidersHorizontal, [
+  guide("OPERATIONS.md", "Operations", "Configure Parquet, S3, or ClickHouse storage, scoped alerts, declarative config, and maintenance.", SlidersHorizontal, [
     {
       path: "", title: "Storage & Pipeline",
       sections: [
@@ -162,7 +162,7 @@ export const guideGroups = [
   filesGuide(
     "remediation",
     "Remediation",
-    "Track remediation cases, fresh verification, and signed proofs.",
+    "Track remediation cases, fresh verification, and ECDSA P-256 signed proofs.",
     CheckCircle2,
     [
       {
@@ -214,7 +214,7 @@ export const OMITTED_DOC_SECTIONS: Record<string, readonly string[]> = {
 export const DOCS_META: DocMeta[] = [
   {
     slug: "quickstart", title: "Quickstart", file: "QUICKSTART.md",
-    description: "Install the CLI and pair your first host.", sections: [],
+    description: "Install the CLI, run an instant scan, deploy the server, and enroll your first host.", sections: [],
   },
   ...guideGroups.flatMap((group) => group.docs),
 ];

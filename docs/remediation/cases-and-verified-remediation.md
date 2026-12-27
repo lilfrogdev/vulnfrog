@@ -1,6 +1,6 @@
-# Cases & Verified Remediation (v0.20.0)
+# Cases & Verified Remediation
 
-Vulnfrog v0.20.0 turns findings into host-scoped remediation **cases** with a
+Vulnfrog turns findings into host-scoped remediation **cases** with a
 deterministic lifecycle, CI/CD change linking, fresh-evidence verification,
 signed offline proofs, case-scoped agent wakeups, and episode-aware alerting.
 This document describes the operator workflow and the boundaries that make a
@@ -45,6 +45,15 @@ given `(workspace_id, case_key)`. When a closed case's target reappears, the
 server opens a **new case with the next episode** and preserves the earlier
 episode and its history/proofs.
 
+Reconciliation also stores a `route_inputs_hash` over the case's open finding
+routing inputs (finding ID, category, status, severity, and KEV flag, plus host
+tags). When an already-notified open case's routing inputs change, or when host
+tags, alert channel/wakeup routing, or the policy severity floor change, the
+server stages a route recheck so alert channels and wakeups re-evaluate their
+selectors without opening a new episode. `route_inputs_hash` is routing
+bookkeeping, separate from the frozen member and evidence hashes used for
+verification and signed proofs.
+
 ### States
 
 | State | Meaning |
@@ -65,8 +74,9 @@ episode and its history/proofs.
   It creates **no proof** and does not qualify for verified-closure exports.
 - **Verified closure** is written only by the reconciler after a deployed change
   passes fresh verification. It commits an immutable `case_proof`, records
-  `resolution_kind=verified`, and optionally transitions directly to `closed`
-  when auto-close is enabled (otherwise the case remains `verified`).
+  `resolution_kind=verified`, and transitions directly to `closed` only when
+  `server.auto_close_verified_cases` (`VULNFROG_AUTO_CLOSE_VERIFIED_CASES`,
+  default `false`) is enabled (otherwise the case remains `verified`).
 - Closing or detaching a case revokes its case-scoped MCP tokens. Moving a host
   detaches its cases while retaining historical proofs.
 
@@ -166,6 +176,11 @@ four gates hold:
 4. **Passing deterministic predicates and a signing key**: every predicate is
    `passed`; any `failed` or `unknown` result leaves the case in
    `verification_blocked` with a reason code.
+
+The freshness budget is capped at 15 minutes. Workspace
+`policy.verification_freshness_minutes` may tighten the gate to `1` through `15`
+minutes (default `15`), and the effective budget is the smaller of the policy
+value and 15 minutes; policy can never relax verification beyond 15 minutes.
 
 ### Deterministic predicate families
 
@@ -373,14 +388,16 @@ window:
 ### Durable storm auto-pause
 
 Each alert channel and wakeup keeps durable storm counters in SQLite (bucket
-start, count, paused-until). When a burst reaches the default threshold of
-**20 case opens in 60 seconds** (the 20th opening and subsequent triggers are
+start, count, paused-until). When a burst reaches the threshold (default **20
+case opens in 60 seconds**; the 20th opening and subsequent triggers are
 suppressed, so a burst of >20 opens trips the pause), further triggers for that
-channel/wakeup are paused for **15 minutes**. The first trip enqueues a
+channel/wakeup are paused (default **15 minutes**). The first trip enqueues a
 storm-summary alert where applicable. Pause state survives restarts. Storm
 pausing never blocks `resolve` events or governance/proof delivery. Because
 state is per channel/wakeup, one noisy destination cannot silence other
-channels.
+channels. Workspace `policy.storm` overrides the defaults per workspace:
+`window_seconds` (`10..3600`, default `60`), `threshold` (`2..1000`, default
+`20`), and `pause_seconds` (`30..86400`, default `900`).
 
 ## MCP resources and `detail`
 

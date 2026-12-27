@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog Server over Streamable HTTP MCP with OAuth 2.1, OIDC SSO, or a scoped API key using built-in prompts, MCP resources, and host tags. Review Linux server exposure, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE/KEV/EPSS exploitability, NIST SP 800-53 Rev 5 and FedRAMP readiness/ConMon SLAs, drift, archived security logs, SHA-256 governance audit chains, FIM baselines, fapolicyd allowlisting, CycloneDX 1.6 CBOM and CNSA 2.0 PQC transition posture, and opt-in CO-RE eBPF runtime and agentic-attack detection. Export POA&M/OSCAL; manage suppressions, alert channels, agent wakeups, canary traps, zero-secret pairing, and host enrollment; inspect multi-workspace RBAC; and use v0.20.0 zero-setup `vulnfrog scan`, remediation cases with ECDSA P-256 signed closure proofs, maintenance windows, `vulnfrog scan-gate`, dual-token agent rotation, TLS 1.3 minima, and multi-key offline bundles.
+description: Query and triage a self-hosted Vulnfrog Server over Streamable HTTP MCP (OAuth 2.1, OIDC SSO, or API key) using built-in prompts, resources, and host tags. Review Linux exposure, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE/KEV/EPSS exploitability, NIST 800-53 Rev 5 and FedRAMP readiness with custom ConMon SLAs, drift, security logs, SHA-256 governance audit chains, FIM, fapolicyd, CycloneDX 1.6 CBOM and CNSA 2.0 PQC posture, and CO-RE eBPF runtime and agentic-attack detection. Export POA&M/OSCAL; manage suppressions, tag/category-scoped alerts and agent wakeups (`--prompt-file` runbooks), canary traps, pairing, enrollment, declarative `vulnfrog config`, and RBAC; and use zero-setup `vulnfrog scan`, remediation cases with ECDSA P-256 closure proofs, maintenance windows, `vulnfrog scan-gate`, dual-token agent rotation, TLS 1.3 minima, and multi-key offline bundles.
 ---
 
 # Vulnfrog
@@ -58,7 +58,7 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   set `cookie_secure: true`, and emit HSTS; ACME adds an HTTP-01 `:80` redirect.
   `vulnfrog doctor` reports `tls_mode` alongside health, auth, fleet, and `/mcp`
   checks.
-- **Independent TLS 1.3 minima (v0.20.0).** Inbound and outbound server TLS
+- **Independent TLS 1.3 minima.** Inbound and outbound server TLS
   minimums are configured separately, and every TLS floor defaults to `1.2` with
   optional `1.3`:
   - `server.tls.min_version` (`VULNFROG_TLS_MIN_VERSION`, `vulnfrog serve --tls-min-version`, `vulnfrog setup --deploy --tls-min-version`) gates inbound server listeners.
@@ -116,7 +116,7 @@ prints a clean `t3_mcp_server_update` guidance block plus JSON payload to hand t
 T3 Code. All 12 clients accept `--transport http` for direct Streamable HTTP and
 `--transport stdio` for the local `vulnfrog mcp` bridge (the six newer clients
 default to `stdio`). OAuth 2.1 configs need only the URL; add `--auth api-key`
-for a key/header config. The six clients added in v0.20.0 (`hermes`,
+for a key/header config. The six newer clients (`hermes`,
 `openclaw`, `cursor`, `windsurf`, `cline`, `zed`) reference `VULNFROG_API_KEY`
 from the environment in API-key mode rather than embedding raw keys. The
 original six clients keep their legacy behavior (`http` default, except
@@ -185,7 +185,7 @@ Pi:
 }
 ```
 
-Additional v0.20.0 clients (`--transport` defaults to `stdio`):
+Additional clients (`--transport` defaults to `stdio`):
 
 - `hermes`: YAML `mcp_servers.vulnfrog` in `~/.hermes/config.yaml`; HTTP OAuth emits `auth: oauth`; `--write` refuses comments, anchors, merge keys, duplicate keys, custom tags, and multi-document YAML.
 - `openclaw` (alias `open-claw`): print-only `openclaw mcp add` command; HTTP uses `--transport streamable-http`; run `openclaw mcp login vulnfrog` after HTTP OAuth.
@@ -224,9 +224,16 @@ vulnfrog setup --mode local                        # guided server bootstrap
 vulnfrog setup --deploy ops@vps --tls acme --base-url https://vulnfrog.example.com
 vulnfrog setup --deploy ops@vps --profile vps-web --tls acme --base-url https://vulnfrog.example.com
 vulnfrog setup --deploy ops@vps --tls acme --base-url https://vulnfrog.example.com --skip-agent-install --enroll user@web-1 --mcp-auto
-vulnfrog scan                                       # zero-setup local Linux brief (v0.20.0+; exits 2 on non-Linux)
+vulnfrog config export --out vulnfrog.yaml         # declarative policy, roles, alert channels, and wakeups
+vulnfrog config validate --file vulnfrog.yaml      # strict offline validation
+vulnfrog config apply --file vulnfrog.yaml --dry-run  # plan declarative reconciliation
+vulnfrog scan                                       # zero-setup local Linux brief (exits 2 on non-Linux)
 vulnfrog scan user@host --offline --json            # remote SSH scan, zero install footprint
+vulnfrog scan --policy-file ./scan-policy.yaml      # local brief with a declarative policy file
 vulnfrog enroll ssh user@web-1 --tag env=prod --enable-logs --enable-ebpf
+vulnfrog enroll ssh --upgrade ops@web-1             # refresh binary only; preserve config, unit, sensors, token
+vulnfrog enroll ssh ops@web-1 --canary-path /etc/vulnfrog/canary.txt --fim-path /etc/ssh/sshd_config --log-path auth=/var/log/auth.log
+vulnfrog enroll ssh ops@web-1 --replace-agent-config  # full config overwrite (backs up agent.yaml.bak)
 vulnfrog enroll approve PAIR-7K4M --wait            # wait up to 20s for first snapshot + brief
 vulnfrog serve --config /etc/vulnfrog/server.yaml  # run the Vulnfrog Server
 vulnfrog server init --email ops@example.com       # headless bootstrap
@@ -288,6 +295,7 @@ vulnfrog audit verify --checkpoint <seq>:<hash> --json
 vulnfrog policy get
 vulnfrog policy set --default-triage-prompt "Investigate {{case_id}} ({{severity}})" \
   --canary-path /etc/vulnfrog/canary-creds.txt
+vulnfrog policy set --prompt-file ./triage.txt       # runbook from regular file (64 KiB cap)
 vulnfrog policy set --fapolicyd-policy auto         # off | auto | required
 vulnfrog policy set --alert-severity high           # default for channels/wakeups
 vulnfrog setup --alert-severity high                # onboarding-time default
@@ -300,6 +308,9 @@ vulnfrog wakeup create --name soc --type openclaw --target-url https://openclaw.
 vulnfrog wakeup create --name hermes --type hermes \
   --target-url https://hermes.example.com/hook --secret "$HERMES_WEBHOOK_SECRET" \
   --include-mcp-token --min-severity critical --repeat-mode once
+vulnfrog wakeup create --name runbook --type agent_webhook \
+  --target-url https://agents.example.com/wake --host-tag env=prod --category runtime \
+  --prompt-file ./runbook.txt
 vulnfrog report --out report.html
 ```
 
@@ -335,7 +346,7 @@ or approve the device code headlessly on the server with
 view or scripted evidence collection; the MCP tools below expose the same posture
 model to agents.
 
-## v0.20.0: zero-setup scan, cases, and verified closure
+## Zero-setup scan, cases, and verified closure
 
 These capabilities are CLI/REST and MCP resource surfaces, not new MCP tools:
 the MCP tool surface remains exactly 38 tools.
@@ -349,19 +360,26 @@ the MCP tool surface remains exactly 38 tools.
   `vulnfrog scan user@your-server` over SSH instead. Local Docker inspection
   tries the local socket before the active Docker CLI context. Flags:
   `--offline` (disables OSV advisory lookups; remote scans still connect over
-  SSH), `--bundle FILE`, `--top N`, `--json`, `--timeout DUR`, plus remote
-  `--ssh-port N`, `--ssh-identity FILE`, and `--sudo` (`sudo -n` for richer
+  SSH), `--bundle FILE`, `--policy-file FILE` (declarative policy YAML/JSON up
+  to 64 KiB), `--top N`, `--json`, `--timeout DUR`, plus remote `--ssh-port N`,
+  `--ssh-identity FILE`, and `--sudo` (`sudo -n` for richer
   socket/firewall/sshd reads). `--offline --json` works for air-gapped and
   coding-agent workflows.
 - **`vulnfrog enroll ssh user@host ...`** installs, configures, and enrolls
   Linux hosts over SSH, waits for the first authoritative snapshot, and prints
   a host risk brief. Flags include `--tag k=v`, `--enable-logs`,
-  `--enable-ebpf`, `--agent-tls-min-version 1.2|1.3`, `--ssh-port`,
-  `--ssh-identity`, `--upgrade`, `--no-wait`, and `--dry-run`. It refuses
-  loopback or plaintext non-loopback server URLs and rewrites
-  `/etc/vulnfrog/agent.yaml` and systemd sensor overrides on every run (keeping
-  the host token and `tls_min_version`, replacing custom `agent.yaml` settings
-  such as `fim_paths` or `canary_paths`).
+  `--enable-ebpf`, `--canary-path`, `--fim-path`, `--log-path
+  auth|audit|firewall=PATH`, intervals, socket and TLS path/endpoint flags,
+  `--agent-tls-min-version 1.2|1.3`, `--ssh-port`, `--ssh-identity`,
+  `--upgrade`, `--replace-agent-config`, `--no-wait`, and `--dry-run`. It
+  refuses loopback or plaintext non-loopback server URLs. Re-runs and
+  `--upgrade` preserve existing `/etc/vulnfrog/agent.yaml`, the systemd unit,
+  the host token, and sensor drop-ins by default; a plain re-run keeps an
+  already-installed binary and restarts the service, while `--upgrade` with no
+  provisioning flags refreshes only the binary. Passing explicit provisioning
+  flags performs a validated surgical YAML merge with an `agent.yaml.bak` backup
+  and refuses TLS 1.3 downgrades. `--replace-agent-config` opts into a full
+  config overwrite (also backed up to `agent.yaml.bak`).
 - **`vulnfrog enroll approve PAIR-XXXX --wait`** approves pairing and waits up
   to 20 seconds for the first snapshot and host risk brief.
 - **`vulnfrog setup --deploy user@host`** supports `--profile vps-web` (requires
@@ -471,10 +489,20 @@ the MCP tool surface remains exactly 38 tools.
 
 - `vulnfrog scan-gate --input <file|->` performs stateless CI evaluation of
   Trivy SARIF 2.1.0 (`--format trivy-sarif`) or CycloneDX JSON SBOM/VEX
-  (`--format cyclonedx-json`) against policy flags (`--fail-on
-  critical|high|medium|low`, default `high`; `--fail-on-unknown`, default true;
-  `--fail-on-kev`; `--correlate-live`; `--output text|json|sarif`). REST
-  `POST /api/v1/scans/evaluate` exposes the same evaluation and requires
+  (`--format cyclonedx-json`). The workspace `scan_gate` policy supplies
+  defaults (`fail_on`, default `high`; `fail_on_kev`, default false;
+  `fail_on_unknown`, default true) plus expiring exact-match `ScanException`
+  entries; explicit `--fail-on critical|high|medium|low`, `--fail-on-kev`, and
+  `--fail-on-unknown` flags override those defaults for the run.
+  `--correlate-live` and `--output text|json|sarif` are also supported. Active
+  exceptions match rule ID, package name, and ecosystem exactly
+  (case-insensitive, no wildcards, required reason, future `expires_at` within
+  365 days, max 200) and suppress only matching violations; they cannot bypass
+  incomplete or unsupported evaluations or findings flagged as enforced KEV
+  (`fail_on_kev`), and expired exceptions are ignored. Configure workspace
+  defaults with `update_policy` (`scan_gate`) or `vulnfrog policy set
+  --scan-fail-on|--scan-fail-on-kev|--scan-fail-on-unknown|--scan-exceptions-file`.
+  REST `POST /api/v1/scans/evaluate` exposes the same evaluation and requires
   `scans:evaluate` (`hosts:read` and `findings:read` additionally when
   correlating live). Evaluation never persists raw artifacts, assessments, or
   findings; it records only a governance audit event with decision, effective
@@ -632,31 +660,31 @@ Server config lives under `server.oidc` in `server.yaml`, with
 | `assess_cve` | `findings:read` | 4-tier per-host exploitability verdict for a CVE/GHSA or Zero-Day package, image, service, or port | `cve_id?`, `package?`, `version_lt?`, `image?`, `service?`, `port?` |
 | `list_findings` | `findings:read` | Filter findings by host, severity, status, category, text, or host tags | `host_id?`, `severity?`, `status?`, `category?`, `query?`, `tags?`, `limit?` |
 | `get_host_drift` | `hosts:read` | Recent changes between snapshots | `host_id`, `limit?` |
-| `get_compliance_summary` | `compliance:read` | NIST SP 800-53 Rev 5 control family status, ConMon SLA breakdown, open SLA items, and per-host compliance matrix (FedRAMP readiness and agency ATO evidence); `detail: "summary"` or `compact: true` returns counts, non-passing controls only, and capped SLA items | `tags?`, `detail?` (`summary`, `full`), `compact?` |
+| `get_compliance_summary` | `compliance:read` | NIST SP 800-53 Rev 5 control family status, ConMon SLA breakdown (clocks honor workspace policy `sla_days` when configured; includes `sla_schedule` and `custom_slas`), open SLA items, and per-host compliance matrix (FedRAMP readiness and agency ATO evidence); `detail: "summary"` or `compact: true` returns counts, non-passing controls only, and capped SLA items | `tags?`, `detail?` (`summary`, `full`), `compact?` |
 | `get_crypto_posture` | `compliance:read` or `hosts:read` | Fleet CBOM and CNSA 2.0 transition visibility: host-based `kex_ready`, `signature_ready`, and `library_ready` metrics (`{ready, assessed, unknown, pct}`, `pct: null` when `assessed == 0`), per-host nullable booleans with basis fields, legacy `pqc_readiness_pct`, TLS endpoints, PQC-enabled/legacy TLS counts, weak certificates, SSH PQC coverage, TLS version counts, and per-endpoint detail | `host?`, `tags?` |
-| `export_poam` | `compliance:export` | Structured POA&M rows with FedRAMP ConMon SLA clocks, NIST controls, KEV flags, and suppression deviation rationales | `status?` (`open`, `suppressed`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`) |
-| `query_security_logs` | `logs:read` | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`, `ebpf`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
-| `query_audit_log` | `logs:read` | Query the governance audit trail of REST, MCP, and declarative write actions by action, actor, text, time window, or limit | `action?`, `actor?`, `query?`, `since?`, `limit?` |
+| `export_poam` | `compliance:export` | Structured POA&M rows with FedRAMP ConMon SLA clocks (honoring workspace `sla_days`), NIST controls, KEV flags, suppression deviation rationales, and opt-in verified closure rows with proof metadata | `status?` (`open`, `suppressed`, `verified`, `all`), `family?` (`AC`, `AU`, `CM`, `IA`, `RA`, `SC`, `SI`), `include_verified?` (requires `compliance:export` and `findings:read`), `tags?`, `columns?` |
+| `query_security_logs` | `logs:read` | Query the external security log archive (Parquet, S3 Parquet, or ClickHouse) by host, source, category, severity, time window, or free text | `cursor?`, `host_id?`, `source?` (`auth`, `auditd`, `firewall`, `journald`, `fim`, `ebpf`), `category?`, `severity?`, `query?`, `since?`, `limit?` |
+| `query_audit_log` | `logs:read` | Query the governance audit trail of REST, MCP, and declarative write actions by action, actor, text, time window, or limit | `cursor?`, `action?`, `actor?`, `query?`, `since?`, `limit?` |
 | `verify_audit_log` | `logs:read` | Verify governance audit log SHA-256 hash chain integrity, optionally anchoring to an external checkpoint | `checkpoint?`, `checkpoint_seq?`, `checkpoint_hash?` |
 | `get_fim_status` | `fim:read` | File integrity summary, per-host rollup, monitored paths with SHA-256 and metadata, and recent changes | `host_id?` |
 | `get_runtime_summary` | `runtime:read` | Per-host runtime detection rollup: event counts by signature/severity, active matches, and sensor status | `host_id?` |
-| `query_runtime_events` | `runtime:read` | Query archived eBPF runtime events (external log store) by host, kind, severity, rule, time window, or free text | `host_id?`, `kind?`, `severity?`, `rule_id?`, `query?`, `since?`, `limit?` |
-| `get_agent_install_command` | `hosts:enroll` | Return a copy-paste `/install.sh` pairing or enrollment-token command with collectors and baseline tags preconfigured | `enable_logs?`, `enable_ebpf?`, `canary_paths?`, `fim_paths?`, `tags?`, `use_enroll_token?`, `label?`, `ttl_minutes?` |
+| `query_runtime_events` | `runtime:read` | Query archived eBPF runtime events (external log store) by host, kind, severity, rule, time window, or free text | `cursor?`, `host_id?`, `kind?`, `severity?`, `rule_id?`, `query?`, `since?`, `limit?` |
+| `get_agent_install_command` | `hosts:enroll` | Return a copy-paste `/install.sh` pairing or enrollment-token command with collectors, agent provisioning flags, and baseline tags preconfigured | `enable_logs?`, `enable_ebpf?`, `canary_paths?`, `fim_paths?`, `tags?`, `log_paths?` (`auth\|audit\|firewall=PATH`), `auth_log_paths?`, `audit_log_paths?`, `firewall_log_paths?`, `tls_paths?`, `tls_endpoints?`, `use_default_tls_paths?`, `interval?`, `inventory_interval?`, `heartbeat?`, `logs_interval?`, `runtime_interval?`, `log_cursor_file?`, `journald_fallback?`, `log_max_bytes?`, `log_max_events?`, `docker_socket?`, `podman_socket?`, `retain_process_args?`, `tls_min_version?`, `replace_config?`, `use_enroll_token?`, `label?`, `ttl_minutes?` |
 | `create_enrollment_token` | `hosts:enroll` | Issue a one-time token and a one-command `/install.sh` enrollment command for a host | `label?`, `ttl_hours?`, `ttl_minutes?` |
 | `set_host_tags` | `hosts:enroll` | Replace (`tags`) or patch (`set`/`unset`) server-managed host tags; every change is audited (`host.tags.update`) | `host_id`, `tags?`, `set?`, `unset?` |
-| `suppress_finding` | `findings:suppress` | Record accepted risk with a reason and optional expiry | `fingerprint`, `reason`, `host_id?`, `expires_hours?` |
+| `suppress_finding` | `findings:suppress` | Record accepted risk with an optional or policy-required reason and optional expiry; workspace suppression governance (`require_suppression_reason`, `max_suppression_hours`) is enforced | `fingerprint`, `reason?` (required when `policy.require_suppression_reason` is enabled), `host_id?`, `expires_hours?` |
 | `unsuppress_finding` | `findings:suppress` | Reopen a suppressed finding | `fingerprint` |
-| `list_alert_channels` | `alerts:read` | List Discord, Slack, Telegram, email, PagerDuty, and webhook channels with secrets masked | none |
-| `upsert_alert_channel` | `alerts:write` | Create or update an alert channel | `id?`, `name`, `type`, `enabled`, `min_severity?`, `config` |
-| `get_policy` | `compliance:read` | Read alert thresholds, default alert severity, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, compliance baseline, fapolicyd policy, runtime allowlist, default triage prompt, and canary trap paths | none |
-| `update_policy` | `compliance:policy` | Update policy fields | `min_alert_severity?`, `default_alert_severity?` (`critical`, `high`, `medium`, `low`), `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`), `fapolicyd_policy?` (`off`, `auto`, `required`), `runtime_allowlist?` (replaces the list), `default_triage_prompt?`, `canary_paths?` (normalized, replaces the list) |
+| `list_alert_channels` | `alerts:read` | List Discord, Slack, Telegram, email, PagerDuty, and webhook channels with secrets masked; includes route options (`host_tags`, `categories`), cooldown/timeout overrides, and payload mode | none |
+| `upsert_alert_channel` | `alerts:write` | Create or update an alert channel | `id?`, `name`, `type`, `enabled?` (defaults `false` on MCP creation; preserved on update when omitted), `min_severity?`, `config` (email supports `require_starttls`), `host_tags?` (`null` or `{}` clears), `categories?` (`null` or `[]` clears), `cooldown_minutes?` (`null` inherits workspace default), `timeout_seconds?` (`1-30`; `null` clears), `payload_mode?` (`standard` default; `compact` supported for `webhook` channels only), `clear_host_tags?`, `clear_categories?` |
+| `get_policy` | `compliance:read` | Read alert thresholds, default alert severity, cert windows, heartbeat timeout, OSV setting, FedRAMP mode, compliance baseline, fapolicyd policy, runtime allowlist, default triage prompt, canary trap paths, severity floor enforcement, storm/retry settings, verification freshness, scan-gate defaults/exceptions, custom ConMon `sla_days`, `additional_sensitive_ports`, SSH burst settings, and suppression governance | none |
+| `update_policy` | `compliance:policy` | Update policy fields | `min_alert_severity?`, `default_alert_severity?` (`critical`, `high`, `medium`, `low`), `alert_cooldown_minutes?`, `cert_warn_days?`, `cert_high_days?`, `heartbeat_offline_mins?`, `enable_osv?`, `fedramp_mode?`, `compliance_baseline?` (`standard`, `fedramp_moderate`, `fedramp_high`, `stig`), `fapolicyd_policy?` (`off`, `auto`, `required`), `runtime_allowlist?` (replaces the list), `default_triage_prompt?`, `canary_paths?` (normalized, replaces the list), `enforce_min_alert_severity?`, `storm?` (`window_seconds`, `threshold`, `pause_seconds`; `null` clears), `notification_max_attempts?`, `notification_retry_seconds?`, `verification_freshness_minutes?` (`1-15`; `null` clears), `additional_sensitive_ports?` (`null` or `[]` clears), `scan_gate?` (`fail_on`, `fail_on_kev`, `fail_on_unknown`, `exceptions`; `null` clears), `sla_days?` (`kev`, `critical`, `high`, `medium`, `low`, `due_soon`; `null` clears), `ssh_failed_threshold?`, `ssh_quiet_hours?`, `require_suppression_reason?`, `max_suppression_hours?` |
 | `list_pending_pairings` | `hosts:enroll` | List host pairing requests awaiting approval (expired pending requests excluded) | `status?` (`pending`, `approved`, `rejected`, `consumed`, `all`), `limit?` |
 | `approve_pairing` | `hosts:enroll` | Approve a zero-secret pairing request and register the host in the calling workspace | `code` (`PAIR-XXXX` or pairing ID) |
 | `reject_pairing` | `hosts:enroll` | Reject a pending pairing request | `code` |
-| `list_wakeups` | `alerts:read` | List OpenClaw, Hermes, and agent-webhook wakeups with secrets masked | none |
-| `upsert_wakeup` | `alerts:write` | Create or update an external agent wakeup | `id?`, `name`, `target_type`, `enabled?`, `min_severity?`, `events?`, `cooldown_minutes?`, `max_per_hour?`, `include_mcp_token?`, `repeat_mode?` (`cooldown`, `once`), `config` |
+| `list_wakeups` | `alerts:read` | List OpenClaw, Hermes, and agent-webhook wakeups with secrets masked; includes route options (`host_tags`, `categories`), timeout, and payload mode | none |
+| `upsert_wakeup` | `alerts:write` (plus all workspace read permissions including `compliance:export` for token-bearing wakeups with `include_mcp_token: true`, including updating or disabling an existing one) | Create or update an external agent wakeup | `id?`, `name`, `target_type`, `enabled?`, `min_severity?`, `events?`, `cooldown_minutes?`, `max_per_hour?`, `include_mcp_token?`, `repeat_mode?` (`cooldown`, `once`), `config`, `host_tags?` (`null` or `{}` clears), `categories?` (`null` or `[]` clears), `timeout_seconds?` (`1-30`; `null` clears), `payload_mode?` (`standard` default; `compact` supported for `agent_webhook` only), `clear_host_tags?`, `clear_categories?` |
 | `delete_wakeup` | `alerts:write` | Delete a wakeup by ID | `id` |
-| `test_wakeup` | `alerts:write` | Send a test wakeup and return the delivery result (never mints an MCP token) | `id` |
+| `test_wakeup` | `alerts:write` (plus all workspace read permissions including `compliance:export` when testing a token-bearing wakeup) | Send a test wakeup and return the delivery result (never mints an MCP token) | `id` |
 | `list_workspaces` | authenticated | Workspaces visible to the caller with role, permissions, and host counts | none |
 | `list_roles` | `members:read` | System and custom roles with their granular permissions | none |
 | `list_members` | `members:read` | Workspace members with roles and permissions | none |
@@ -877,18 +905,27 @@ Use this when asked about FedRAMP, NIST SP 800-53 Rev 5, continuous monitoring
 (ConMon), POA&M, audit evidence, or host hardening baselines.
 
 Vulnfrog supports FedRAMP readiness and agency ATO evidence by mapping 19 NIST
-SP 800-53 Rev 5 controls, applying ConMon remediation SLAs, and exporting
-OSCAL 1.1.2 and POA&M artifacts; it does not confer FedRAMP authorization or
-certification.
+SP 800-53 Rev 5 controls, applying configurable ConMon remediation SLAs
+(workspace `sla_days` when set), and exporting OSCAL 1.1.2 and POA&M artifacts;
+it does not confer FedRAMP authorization or certification.
 
 1. Call `get_compliance_summary`. Read `control_families` for status across AC,
-   AU, CM, IA, RA, SC, and SI; `sla` and `sla_items` for the ConMon clock; and
-   `host_matrix` for per-host control coverage.
-2. Prioritize by SLA: KEV findings at 15 days, Critical/High at 30, Medium at
-   90, Low at 180. Work `overdue` items first, then `due_soon`.
+   AU, CM, IA, RA, SC, and SI; `sla` and `sla_items` for the ConMon clock;
+   `sla_schedule` and `custom_slas` to see the effective SLA schedule; and
+   `host_matrix` for per-host control coverage. SLA clocks honor workspace
+   `policy.sla_days` when configured.
+2. Prioritize by SLA. Defaults are KEV at 15 days, Critical/High at 30, Medium
+   at 90, Low at 180, with `due_soon` at 7 days; when `sla_days` is configured,
+   use `sla_schedule` (or `get_policy`) instead of the defaults. Work
+   `overdue` items first, then `due_soon`.
 3. Call `export_poam` for auditor-ready rows. Use `status: open` for active
-   remediation, `suppressed` to review deviation rationales, `all` for the full
-   register, and `family` to scope to one control family.
+   remediation, `suppressed` to review deviation rationales, `verified` for
+   verified closures (must be paired with `include_verified: true`), `all` for
+   the full register (default), `family` to scope to one control family, and
+   `tags` to filter hosts. Set `include_verified: true` to include verified
+   closure rows with proof metadata (requires `compliance:export` and
+   `findings:read`). Passing `columns` projects only the selected base POA&M
+   fields and drops proof metadata columns.
 4. Verify hardening evidence before reporting a control as met: FIPS 140-3
    kernel mode, auditd running with rules, AppArmor/SELinux enforcing, ASLR
    enabled, time sync active, and automatic security updates on.
@@ -1223,11 +1260,23 @@ interchangeable with a user's API key. Never use an agent token for MCP access.
 ## Alerts, PagerDuty, and agent wakeups
 
 - Use `list_alert_channels` before creating a channel, and avoid duplicates.
-- For `upsert_alert_channel`, supply the required `name`, `type`, `enabled`,
-  and channel-specific `config`; pass `id` to update. `min_severity` is optional:
-  creates inherit `policy.default_alert_severity`, updates keep the stored value
-  when omitted. Types are
-  `discord`, `slack`, `telegram`, `email`, `pagerduty`, and `webhook`.
+- Alert channels and wakeups support scoped routing: `host_tags` (AWS-style
+  selector map) and `categories` (finding categories). On creation, omitted or
+  empty routes match all hosts and categories; on update, omitting `host_tags`
+  or `categories` preserves the existing filters, and clearing requires
+  `clear_host_tags` / `clear_categories` (CLI `--clear-host-tags` and
+  `--clear-categories`) or explicit `null`/`{}`/`[]`.
+- For `upsert_alert_channel`, supply the required `name`, `type`, and
+  channel-specific `config`; pass `id` to update. `enabled` is optional
+  (defaults `false` on MCP creation; preserved on update when omitted).
+  `min_severity` is optional: creates inherit `policy.default_alert_severity`,
+  updates keep the stored value when omitted. Types are
+  `discord`, `slack`, `telegram`, `email`, `pagerduty`, and `webhook`. Route
+  options are `host_tags`, `categories`, `cooldown_minutes` (`null` inherits the
+  workspace alert cooldown), `timeout_seconds` (`1-30`, default 10), and
+  `payload_mode` (`standard` default; `compact` is supported for `webhook`
+  channels only). Email `config` accepts `require_starttls: "true"` (CLI
+  `--require-starttls`) to require STARTTLS.
 - PagerDuty uses Events API v2: config needs `routing_key` and optionally
   `endpoint` (default `https://events.pagerduty.com/v2/enqueue`). Finding
   `trigger` events use the finding fingerprint as `dedup_key` and include host,
@@ -1251,7 +1300,10 @@ interchangeable with a user's API key. Never use an agent token for MCP access.
   `X-Vulnfrog-MCP-Token` header and restricted to that case's resource and
   `/evidence` reads (no `tools/call`). `test_wakeup` sends a real test delivery
   but never mints an MCP token. The CLI equivalents are
-  `vulnfrog wakeup list|create|delete|test|history`.
+  `vulnfrog wakeup list|create|delete|test|history`. Wakeup route options are
+  `host_tags`, `categories`, `timeout_seconds` (`1-30`, default 10), and
+  `payload_mode` (`standard` or `compact`; `compact` is only supported for
+  `agent_webhook`).
 - Trigger events are `runtime_detection`, `attack_path`, `fim_change`,
   `kev_cve`, `kev_promoted`, `epss_spike`, and `finding_opened` (the default set).
   `kev_promoted` and `epss_spike` fire proactively from the server-side advisory
@@ -1263,7 +1315,14 @@ interchangeable with a user's API key. Never use an agent token for MCP access.
   uses the workspace `policy.default_triage_prompt`, then falls back to the
   built-in incident brief. Read it with `get_policy`; change it with
   `update_policy` (`default_triage_prompt`) or `vulnfrog policy set`. Say so
-  before changing it — it affects every inheriting wakeup.
+  before changing it: it affects every inheriting wakeup.
+- **Runbook prompt files:** `vulnfrog wakeup create --prompt-file FILE`
+  (mutually exclusive with `--prompt-template`) and `vulnfrog policy set
+  --prompt-file FILE` (mutually exclusive with `--default-triage-prompt`) read a
+  regular file up to 64 KiB with non-empty valid UTF-8 and no NUL bytes;
+  FIFO-safe (non-regular files such as FIFOs are rejected). Templates accept
+  only trusted placeholders (`case_id`, `resource_uri`, `severity`, `event`,
+  `workspace_id`, `mcp_resource`).
 - **Canary traps:** workspace `policy.canary_paths` (or agent `canary_paths`,
   `--canary-path`, `VULNFROG_CANARY_PATHS`) holds decoy credential files or
   honeypot directories. Any `file_open` against them raises
@@ -1276,8 +1335,22 @@ interchangeable with a user's API key. Never use an agent token for MCP access.
   and wakeups keep their stored severity when updated without `min_severity`.
   Read it with `get_policy` and set
   it with `update_policy`, `vulnfrog policy set --alert-severity`, or
-  `vulnfrog setup --alert-severity`. Say so before changing it — it shifts the
+  `vulnfrog setup --alert-severity`. Say so before changing it: it shifts the
   default for every newly created inheriting channel and wakeup.
+- **Workspace severity floor, storm, and retry controls:**
+  `policy.enforce_min_alert_severity` makes `policy.min_alert_severity` a floor
+  for alert and wakeup routing, so targets may be stricter than the floor but
+  not looser. `policy.storm` sets durable per-channel and per-wakeup storm
+  auto-pause (`window_seconds` 10-3600, default 60; `threshold` 2-1000, default
+  20; `pause_seconds` 30-86400, default 900).
+  `notification_max_attempts` (1-10, default 5) and
+  `notification_retry_seconds` (1-300, default 5) control delivery retries, and
+  `verification_freshness_minutes` (1-15, default 15) can only tighten the
+  freshness window used for case verification. Read them with `get_policy`;
+  change them with `update_policy` or `vulnfrog policy set
+  --enforce-min-alert-severity --storm-window 60s --storm-threshold 20
+  --storm-pause 15m --notification-max-attempts 5
+  --notification-retry-seconds 5 --verification-freshness-minutes 10`.
 - Keep `min_alert_severity` at `high` or stricter unless the user asks for more
   volume. A woken agent's MCP token is read-only and pinned to one workspace;
   never treat it as an operator credential.
@@ -1297,6 +1370,11 @@ A suppression is an accepted-risk record, not a fix.
 
 - Call `suppress_finding` with the finding's `fingerprint`, a concrete `reason`,
   and a finite `expires_hours` for anything above `low`.
+- Workspace suppression governance: `require_suppression_reason` rejects empty
+  reasons, and `max_suppression_hours` (0-8760, `0` disables) both requires a
+  finite `expires_hours` and caps its maximum. Read them with `get_policy` and
+  change them with `update_policy` or `vulnfrog policy set
+  --require-suppression-reason --max-suppression-hours 720`.
 - Never suppress a critical public exposure, a public Docker daemon, or a
   credential-related finding just to clear alerts or reports.
 - Prefer host-scoped suppressions over workspace-wide ones.

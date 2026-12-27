@@ -46,6 +46,47 @@ the server into a scanner or an outbound network client.
 - Ingest is purely local and works in `--airgap-mode`; no scanner binary, OSV
   lookup, or webhook is invoked as part of evaluation.
 
+## Workspace policy, exceptions, and standalone scan policy
+
+Workspace `policy.scan_gate` stores the default gate settings shared by the REST
+API and CLI:
+
+```yaml
+policy:
+  scan_gate:
+    fail_on: high            # critical | high | medium | low (default: high)
+    fail_on_kev: false       # fail on CISA KEV findings
+    fail_on_unknown: true    # fail when evaluation is incomplete
+    exceptions: []
+```
+
+- **Precedence and visited CLI flags.** Evaluation resolves explicit request
+  values first, then workspace `policy.scan_gate`, then built-in defaults
+  (`fail_on: high`, `fail_on_kev: false`, `fail_on_unknown: true`).
+  `vulnfrog scan-gate` inherits the workspace defaults unless a flag is
+  explicitly passed; a visited `--fail-on`, `--fail-on-kev`, or
+  `--fail-on-unknown` overrides only that field, so `--fail-on-kev=false` or
+  `--fail-on-unknown=false` can turn off a workspace `true` for one evaluation.
+- **Expiring exact-match exceptions.** `scan_gate.exceptions` holds governed
+  `ScanException` entries with `id`, `rule_id`, `package_name`, `ecosystem`,
+  `reason`, and `expires_at` (up to 200 entries, expiry at most 365 days ahead,
+  no wildcards or regular expressions). An active exception matching the rule,
+  package, and ecosystem suppresses that finding's violation and is reported in
+  `exceptions_applied`. Exceptions cannot bypass incomplete evaluations or an
+  enforced `fail_on_kev` violation. `expires_at` must be in the future at
+  validation; expired entries stop suppressing violations (the finding counts
+  again) and are omitted from `vulnfrog config export`.
+- **Standalone `--policy-file`.** `vulnfrog scan --policy-file <yaml|json>`
+  evaluates a local or SSH scan with a bounded policy file (strict YAML/JSON up
+  to 64 KiB, read once before collection) without a Hub. Pass bare policy keys
+  at the top level without a `policy:` wrapper (such as `cert_warn_days`,
+  `cert_high_days`, `compliance_baseline`, `fapolicyd_policy`, and
+  `additional_sensitive_ports`); invalid keys or values exit with code `2`.
+  Network advisory lookups in `vulnfrog scan` are controlled separately by
+  `--offline`: passing `--bundle` alone still queries OSV alongside the bundle
+  (`bundle+osv`), so combine `--offline --bundle` to disable network advisory
+  lookups completely.
+
 ## `scan-gate` exit codes
 
 `scan-gate` evaluates an artifact against caller-supplied policy flags for CI

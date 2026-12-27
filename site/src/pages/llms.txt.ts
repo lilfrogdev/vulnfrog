@@ -7,12 +7,12 @@ export const GET: APIRoute = () => {
   const lines = [
     "# Vulnfrog",
     "",
-    "> Open-source, agent-native Linux and cloud server security (Apache-2.0, FIPS 140-3 Go Cryptographic Module, eBPF runtime detection, attack paths, CBOM/PQC readiness, and MCP-native fleet queries).",
+    "> Open-source, agent-native Linux and cloud server security (Apache-2.0, FIPS 140-3 Go Cryptographic Module, eBPF runtime detection, attack paths, verified remediation with ECDSA P-256 signed closure proofs, CI scan-gate, CycloneDX 1.6 CBOM/PQC posture, declarative config, Parquet/S3/ClickHouse logs, and 38 MCP tools plus MCP Events).",
     "",
     "## Quickstart",
-    `- [Agent & Operator Quickstart (Markdown)](${SITE_URL}/setup.md): Canonical setup instructions for coding agents and operators.`,
-    `- [Quickstart Docs](${SITE_URL}/docs/quickstart): Install the CLI and pair your first host.`,
-    `- [Documentation Overview](${SITE_URL}/docs): Full guides and security references.`,
+    `- [Agent & Operator Quickstart (Markdown)](${SITE_URL}/setup.md): Canonical setup instructions for coding agents and operators, including zero-setup read-only \`vulnfrog scan\` over local Linux or remote SSH, push \`vulnfrog enroll ssh\`, and zero-secret pairing.`,
+    `- [Quickstart Docs](${SITE_URL}/docs/quickstart): Install the CLI, run an instant scan, deploy the server, and pair your first host.`,
+    `- [Documentation Overview](${SITE_URL}/docs): Full guides for verified remediation cases with ECDSA P-256 signed closure proofs, CI \`vulnfrog scan-gate\` (Trivy SARIF and CycloneDX JSON), fleet CycloneDX 1.6 CBOM and CNSA 2.0 PQC posture, declarative \`vulnfrog config export|validate|apply\`, scoped host-tag and category alert and wakeup routing, customizable ConMon SLAs, Parquet/S3/ClickHouse log storage including Helm backend parity, and MCP references.`,
     `- [GitHub Repository](${REPO_URL}): Source code, releases, and SBOMs.`,
     "",
   ];

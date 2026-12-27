@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.19.2 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.20.0 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -28,6 +28,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 "$CLI_BIN" help 2>&1 | grep -q 'serve' || fail "vulnfrog help does not advertise the serve command"
 "$CLI_BIN" help 2>&1 | grep -q 'server ' || fail "vulnfrog help does not advertise the server command group"
 "$CLI_BIN" help 2>&1 | grep -q 'cases' || fail "vulnfrog help does not advertise the cases command"
+"$CLI_BIN" help 2>&1 | grep -Eq '^[[:space:]]*config[[:space:]]' || fail "vulnfrog help does not advertise the config command"
 "$CLI_BIN" help 2>&1 | grep -q 'maintenance' || fail "vulnfrog help does not advertise the maintenance command"
 "$CLI_BIN" help 2>&1 | grep -q 'scan-gate' || fail "vulnfrog help does not advertise the scan-gate command"
 "$CLI_BIN" cases verify-proof --help >/dev/null || fail "vulnfrog cases verify-proof --help failed"
@@ -110,7 +111,7 @@ AIRGAP_PORT="$(alloc_port)" || fail "could not allocate an airgap port"
 USED_PORTS="${USED_PORTS} ${AIRGAP_PORT}"
 AIRGAP_URL="http://127.0.0.1:${AIRGAP_PORT}"
 AIRGAP_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-EXPECTED_VERSION="${VERSION:-0.19.2}"
+EXPECTED_VERSION="${VERSION:-0.20.0}"
 env VULNFROG_SESSION_SECRET="${AIRGAP_SECRET}" \
     "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${AIRGAP_PORT}" --base-url "${AIRGAP_URL}" \
     --db "${WORK_DIR}/airgap.db" --log-dir "${WORK_DIR}/airgap-logs" >"${WORK_DIR}/airgap.log" 2>&1 &
@@ -3774,7 +3775,7 @@ assert isinstance(d.get("violations"), list), d
 PY
 
 COMPLETION_BASH="$("$CLI_BIN" completion bash 2>&1)" || fail "vulnfrog completion bash failed"
-for cmd in scan-gate cases maintenance cbom; do
+for cmd in scan-gate cases maintenance cbom config; do
     printf '%s\n' "${COMPLETION_BASH}" | grep -q -- "${cmd}" \
         || fail "vulnfrog completion bash does not mention ${cmd}"
 done
@@ -4052,6 +4053,39 @@ verify_decl_state "initial"
 stop_decl_server
 start_decl_server
 verify_decl_state "restart"
+
+"$CLI_BIN" config export --out "${WORK_DIR}/smoke-config-export.yaml" \
+    --url "${DECL_URL}" --key "${DECL_KEY}" --workspace "ws_decl" \
+    || fail "vulnfrog config export failed"
+[ -s "${WORK_DIR}/smoke-config-export.yaml" ] || fail "config export wrote an empty file"
+if grep -Eq 'decl-pd-secret-7777|decl-oc-token-6666|smoke-decl-session-secret|vfk_' "${WORK_DIR}/smoke-config-export.yaml"; then
+    fail "config export leaked a raw secret"
+fi
+"$CLI_BIN" config validate --file "${WORK_DIR}/smoke-config-export.yaml" \
+    || fail "vulnfrog config validate failed on exported config"
+"$CLI_BIN" config apply --file "${WORK_DIR}/smoke-config-export.yaml" --dry-run --json \
+    --url "${DECL_URL}" --key "${DECL_KEY}" --workspace "ws_decl" \
+    >"${WORK_DIR}/smoke-config-apply.json" || fail "vulnfrog config apply --dry-run failed"
+python3 - "${WORK_DIR}/smoke-config-apply.json" <<'PY' || fail "config apply --dry-run did not report an idempotent plan"
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc.get("dry_run") is True, doc
+assert doc.get("created") == 0, doc
+assert doc.get("updated") == 0, doc
+assert doc.get("failed") == 0, doc
+items = doc.get("items") or []
+expected = {
+    ("workspace", "ws_decl"),
+    ("policy", "ws_decl"),
+    ("role", "decl-reader"),
+    ("alert_channel", "decl-pager"),
+    ("wakeup", "decl-openclaw"),
+}
+got = {(it.get("kind"), it.get("workspace") if it.get("kind") in ("workspace", "policy") else it.get("name")) for it in items}
+assert got == expected, (got, items)
+assert all(it.get("action") == "unchanged" for it in items), items
+assert doc.get("unchanged") == len(expected), doc
+PY
 
 stop_decl_server
 

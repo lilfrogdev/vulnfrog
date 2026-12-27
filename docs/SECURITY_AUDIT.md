@@ -1,7 +1,7 @@
 # Vulnfrog v0.20.0 Security Audit
 
 **Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta
-**Audited release:** target `v0.20.0` (`internal/version/version.go` still reports `0.19.2` until the release version-bump PR)
+**Audited release:** `v0.20.0`
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
@@ -42,7 +42,7 @@ introduced in the v0.10.0 two-binary refactor:
 | **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
 | **Unified FIPS 140-3 builds** | Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS 140-3 mode enabled by default. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of the Vulnfrog application itself. `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` returns true when `FIPSBuild == "true"` or `crypto/fips140.Enabled()`; in the current tree (added post-v0.16.0), `version.FIPSEnabled()`, `version.FIPSEnforced()`, and `version.FIPSModuleVersion()` expose `fips_enabled` (true in default `on` and strict `only`), `fips_enforced` (true only in `only`), and `fips_module_version` (e.g. `v1.0.0`). Default production runtime mode is `GODEBUG=fips140=on`; `GODEBUG=fips140=only` is Go's best-effort strict testing/assessment mode retained in CI and release test gates; `GODEBUG=fips140=off` disables runtime FIPS mode. |
 | **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
-| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v20 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content, and migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v24 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content; migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers; migrations 21-23 add case/query indexes and content-addressed snapshot inventory blocks; and migration 24 adds typed policy/routing option columns (`options_json`, `route_json`, `route_inputs_hash`), still with zero raw log/runtime/audit tables in SQLite. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
 Governance audit events are SHA-256 hash-chained per workspace. SQLite's
 `governance_chain` table stores only 32-byte `payload_hash`, `prev_hash`, and
@@ -149,9 +149,9 @@ Operator workflow details for cases, change linking, proofs, closure exports,
 and case-scoped wakeups are in
 [remediation/cases-and-verified-remediation.md](remediation/cases-and-verified-remediation.md).
 
-### Schema v20 surface
+### Schema v24 surface
 
-`migrations.go` contains migrations 1-20. The resulting tables are:
+`migrations.go` contains migrations 1-24. The resulting tables are:
 `schema_migrations`, `workspaces`, `policies`, `users`, `api_keys`,
 `enrollment_tokens`, `hosts`, `snapshots`, `findings`, `suppressions`,
 `drift_events`, `alert_channels`, `alert_events`, `inventory_packages`,
@@ -161,8 +161,9 @@ and case-scoped wakeups are in
 `wakeup_events`, `host_tags`, `analysis_jobs`, `delivery_outbox`,
 `governance_chain`, `governance_chain_meta`, `governance_chain_dead_letters`,
 `mcp_signal_heads`, `mcp_signals`, `auth_sessions`, `cases`, `case_findings`,
-`case_changes`, `case_proofs`, `maintenance_windows`, and
-`snapshot_evidence_meta`. Migration 7 adds
+`case_changes`, `case_proofs`, `maintenance_windows`,
+`snapshot_evidence_meta`, `host_snapshot_projections`, and
+`snapshot_inventory_blocks`. Migration 7 adds
 `oauth_tokens.family_id` and `oauth_tokens.auth_code_hash` plus their indexes;
 migration 8 adds `policies.fapolicyd_policy`; migration 9 adds the `host_tags`
 current-state table keyed by `(host_id, key)` with a `source` column (`agent` or
@@ -184,7 +185,18 @@ delegation columns, and dynamic OAuth client metadata; migration 19 adds cases,
 case findings, changes, proofs, maintenance windows, snapshot evidence metadata,
 case-scoped OAuth token bindings, alert/wakeup storm counters, and host evidence
 epochs; migration 20 adds the dual-token rotation slots, a partial unique index
-on `previous_agent_token_hash`, and cross-slot conflict triggers. `host_tags`
+on `previous_agent_token_hash`, and cross-slot conflict triggers; migration 21
+adds case, change, snapshot evidence, and outbox lookup indexes; migration 22
+adds covering outbox/finding/inventory indexes, `hosts.inventory_packages_updated_at`,
+and the `host_snapshot_projections` narrow projection table with workspace-sync
+trigger; migration 23 adds `snapshot_inventory_blocks` (content-addressed
+compressed package blocks), compressed snapshot/evidence columns
+(`facts_encoding`, `facts_blob`, `facts_raw_len`, `facts_sha256`,
+`pkg_block_digest`, `container_pkg_block_digest`, `collectors_encoding`,
+`collectors_blob`, `collectors_raw_len`, `collectors_sha256`), and downgrade
+guard triggers; and migration 24 adds typed customization and routing columns
+(`policies.options_json`, `alert_channels.route_json`,
+`agent_wakeups.route_json`, and `cases.route_inputs_hash`). `host_tags`
 stores current label state only, not tag history; `analysis_jobs` stores queue
 state only, not raw logs, runtime events, or audit records; `case_proofs` stores
 canonical proof payloads, signatures, proof governance linkage
@@ -632,7 +644,7 @@ The most relevant packages for this audit:
 - `internal/secret`: masking, merging, URL sanitization.
 - `internal/api`: OAuth state machines, pairing and atomic pairing quotas, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, host token rotation (`hosts:rotate-token`, dual-slot confirm/revoke), case lifecycle and compliance closure exports, case-scoped wakeup authorization, OIDC callback/cookie/redirect and password-lockdown paths.
 - `internal/auth`: API keys, sessions, OAuth token verification, Argon2 slots, HKDF-SHA256 Stage 1 purpose-separated dual readers (`local.go`, `hkdf_stage1_test.go`), case-scoped wakeup token minting/revalidation, OIDC discovery/JWKS/token verification and role resolution, and field-level host-detail projections (`projection.go`).
-- `internal/store/sqlite`: migrations 1-20, atomic initial-admin bootstrap, dual-token rotation slots with constraints/triggers, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, transactional authorized member/role/invite mutations (`BEGIN IMMEDIATE`), atomic pairing capacity quotas, case and proof tables, governance chain tables, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors.
+- `internal/store/sqlite`: migrations 1-24, atomic initial-admin bootstrap, dual-token rotation slots with constraints/triggers, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, transactional authorized member/role/invite mutations (`BEGIN IMMEDIATE`), atomic pairing capacity quotas, case and proof tables, snapshot projections and content-addressed inventory blocks, typed policy/routing option columns, governance chain tables, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors.
 - `internal/alerts`, `internal/wakeups`: SSRF, redirect, DNS-pinned SMTP with numeric ports and `require_starttls`, outbound TLS floors, delivery budgets, case-scoped wakeup delivery and prompt boundaries, HMAC secret minimums, and outbound secret scrubbing.
 - `internal/config`: declarative SSRF and secret-mask validation, OIDC YAML/env validation, HTTP-bootstrap opt-in, 16-byte HMAC secret validation, origin-only `base_url`/`public_url`, startup `trusted_proxies` validation, TLS minimum versions for server and agent, loopback-only metrics listen validation, offline bundle keyring/max-age validation, and proof signing key validation.
 - `internal/analyzer`, `internal/ebpf`: bounded caches, behavioral state, runtime-event argument redaction, multi-key P-256 offline bundle keyring parsing/rotation, bundle `max_age` freshness enforcement, and analyzer TLS floors.
