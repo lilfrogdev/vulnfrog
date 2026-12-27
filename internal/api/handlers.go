@@ -368,6 +368,8 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, auth.ErrInvalidCreds):
 			writeError(w, http.StatusUnauthorized, err.Error())
+		case errors.Is(err, auth.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden")
 		case errors.Is(err, auth.ErrAuthBusy):
 			w.Header().Set("Retry-After", "2")
 			writeError(w, http.StatusTooManyRequests, err.Error())
@@ -741,7 +743,7 @@ func (s *Server) handleSuppressFinding(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	now := time.Now().UTC()
+	now := s.currentTime().UTC()
 	var expiresAt *time.Time
 	if req.ExpiresHours > 0 {
 		expires := now.Add(time.Duration(req.ExpiresHours) * time.Hour)
@@ -761,7 +763,19 @@ func (s *Server) handleSuppressFinding(w http.ResponseWriter, r *http.Request, p
 		ExpiresAt:   expiresAt,
 		CreatedAt:   now,
 	}
-	if err := s.store.UpsertSuppression(ctx, sup); err != nil {
+	event := s.buildAuditEvent(p.WorkspaceID, p, "finding.suppress", "finding", fingerprint, "success", "suppressed finding", false)
+	event.Timestamp = now
+	var normEvent models.SecurityLogEvent
+	auditParams, err := s.prepareHostTokenGovernanceAudit(event, now, &normEvent)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to prepare audit event")
+		return
+	}
+	auditRes, err := s.store.UpsertSuppressionWithAuditAtomic(ctx, store.SuppressionWithAuditParams{
+		Suppression: sup,
+		Audit:       auditParams,
+	})
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to save suppression")
 		return
 	}
@@ -769,7 +783,7 @@ func (s *Server) handleSuppressFinding(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusInternalServerError, "unable to recalculate host posture")
 		return
 	}
-	s.recordAudit(ctx, p.WorkspaceID, p, "finding.suppress", "finding", fingerprint, "success", "suppressed finding")
+	s.deliverGovernanceAuditRecorded(ctx, normEvent, auditRes)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -787,15 +801,29 @@ func (s *Server) handleUnsuppressFinding(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	ctx := r.Context()
-	if err := s.store.DeleteSuppressionByFingerprint(ctx, p.WorkspaceID, fingerprint); err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to remove suppression")
+	now := s.currentTime().UTC()
+	event := s.buildAuditEvent(p.WorkspaceID, p, "finding.unsuppress", "finding", fingerprint, "success", "removed finding suppression", false)
+	event.Timestamp = now
+	normEvent, auditParams, err := s.auditService().PrepareGovernanceAudit(event)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to prepare audit event")
 		return
 	}
+	auditParams.Now = now
+	auditRes, err := s.store.DeleteSuppressionWithAuditAtomic(ctx, store.DeleteSuppressionWithAuditParams{
+		WorkspaceID: p.WorkspaceID,
+		Fingerprint: fingerprint,
+		Audit:       auditParams,
+	})
+	if err != nil {
+		mapEnterpriseStoreError(w, err, "unable to remove suppression")
+		return
+	}
+	s.deliverGovernanceAuditRecorded(ctx, normEvent, auditRes)
 	if err := s.recalculateFindingHosts(ctx, p.WorkspaceID, fingerprint, ""); err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to recalculate host posture")
 		return
 	}
-	s.recordAudit(ctx, p.WorkspaceID, p, "finding.unsuppress", "finding", fingerprint, "success", "removed finding suppression")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1519,7 +1547,16 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request, p *a
 		writeError(w, http.StatusForbidden, "forbidden: cannot grant permissions you do not hold")
 		return
 	}
-	key, raw, err := s.auth.CreateAPIKey(r.Context(), p.WorkspaceID, req.Name, req.Scopes, nil)
+	var (
+		key *models.APIKey
+		raw string
+		err error
+	)
+	if p.UserID != "" {
+		key, raw, err = s.auth.CreateAPIKeyForUser(r.Context(), p.WorkspaceID, p.UserID, req.Name, req.Scopes, nil)
+	} else {
+		key, raw, err = s.auth.CreateAPIKey(r.Context(), p.WorkspaceID, req.Name, req.Scopes, nil)
+	}
 	if err != nil {
 		if errors.Is(err, auth.ErrInvalidName) || errors.Is(err, auth.ErrInvalidScope) {
 			writeError(w, http.StatusBadRequest, err.Error())

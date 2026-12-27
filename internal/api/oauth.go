@@ -388,8 +388,9 @@ func (s *Server) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request)
 		s.redirectOAuthError(w, r, p.RedirectURI, p.State, "invalid_request", msg)
 		return
 	}
-	if user := s.oauthSessionUser(r); user != nil {
-		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "", "", nil)
+	if user, principal := s.oauthSessionPrincipal(r); user != nil {
+		boundWS := oauthBoundWorkspaceID(principal)
+		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "", "", nil, boundWS)
 		return
 	}
 	s.renderAuthorizeLogin(w, r, http.StatusOK, p, client, "", "")
@@ -410,7 +411,8 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 	action := strings.TrimSpace(form.Get("action"))
 	decision := strings.TrimSpace(form.Get("decision"))
 	email := strings.TrimSpace(form.Get("email"))
-	sessionUser := s.oauthSessionUser(r)
+	sessionUser, sessionPrincipal := s.oauthSessionPrincipal(r)
+	boundWS := oauthBoundWorkspaceID(sessionPrincipal)
 
 	if s.oidcDisablesPasswordLogin() && (action == "login" || sessionUser == nil) {
 		s.renderAuthorizeLogin(w, r, http.StatusForbidden, p, client, email, "Password login is disabled; use SSO.")
@@ -429,6 +431,10 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 	if action == "login" {
 		user, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
 		if err != nil {
+			if errors.Is(err, auth.ErrForbidden) {
+				s.renderAuthorizeLogin(w, r, http.StatusForbidden, p, client, email, "Your account is not permitted to sign in.")
+				return
+			}
 			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
 			return
 		}
@@ -437,10 +443,15 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
 				return
 			}
+			if errors.Is(err, auth.ErrForbidden) {
+				s.renderAuthorizeLogin(w, r, http.StatusForbidden, p, client, email, "Your account is not permitted to sign in.")
+				return
+			}
 			s.renderOAuthMessage(w, http.StatusInternalServerError, "Authorization error", "Unable to complete sign in", "The session could not be created.", "")
 			return
 		}
-		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "", "", nil)
+		boundWS = ""
+		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "", "", nil, boundWS)
 		return
 	}
 
@@ -451,6 +462,10 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 				return
 			}
 			if _, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password")); err != nil {
+				if errors.Is(err, auth.ErrForbidden) {
+					s.renderAuthorizeLogin(w, r, http.StatusForbidden, p, client, email, "Your account is not permitted to sign in.")
+					return
+				}
 				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
 				return
 			}
@@ -469,15 +484,19 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			}
 			u, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
 			if err != nil {
+				if errors.Is(err, auth.ErrForbidden) {
+					s.renderAuthorizeLogin(w, r, http.StatusForbidden, p, client, email, "Your account is not permitted to sign in.")
+					return
+				}
 				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
 				return
 			}
 			user = u
 			authenticatedViaPassword = true
 		}
-		wsID, err := s.oauthResolveWorkspace(r.Context(), user.ID, form.Get("workspace_id"))
+		wsID, err := s.oauthResolveWorkspace(r.Context(), user.ID, form.Get("workspace_id"), boundWS)
 		if err != nil {
-			s.renderAuthorizeConsent(w, r, http.StatusForbidden, p, client, user, "You do not have access to that workspace.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+			s.renderAuthorizeConsent(w, r, http.StatusForbidden, p, client, user, "You do not have access to that workspace.", form.Get("workspace_id"), oauthCheckedPermissions(form), boundWS)
 			return
 		}
 		requestedPerms, err := oauthPermissionsForScope(p.Scope)
@@ -488,7 +507,7 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 		allowedPerms := models.IntersectPermissions(s.oauthEffectivePermissions(r.Context(), user, wsID), requestedPerms)
 		perms, errMsg := oauthResolveSubmittedPermissions(decision, form, allowedPerms)
 		if errMsg != "" {
-			s.renderAuthorizeConsent(w, r, http.StatusBadRequest, p, client, user, errMsg, form.Get("workspace_id"), oauthCheckedPermissions(form))
+			s.renderAuthorizeConsent(w, r, http.StatusBadRequest, p, client, user, errMsg, form.Get("workspace_id"), oauthCheckedPermissions(form), boundWS)
 			return
 		}
 		raw, hash, _, err := s.auth.GenerateToken("vfc")
@@ -515,6 +534,10 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			createErr = s.store.CreateOAuthAuthCode(r.Context(), code)
 		}
 		if createErr != nil {
+			if errors.Is(createErr, store.ErrSCIMUserDisabled) || errors.Is(createErr, store.ErrForbidden) {
+				s.renderAuthorizeConsent(w, r, http.StatusForbidden, p, client, user, "Your account is no longer permitted to access this workspace.", form.Get("workspace_id"), oauthCheckedPermissions(form), boundWS)
+				return
+			}
 			if authenticatedViaPassword && errors.Is(createErr, store.ErrConflict) {
 				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
 				return
@@ -531,12 +554,16 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 	}
 
 	if sessionUser != nil {
-		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, sessionUser, "", "", nil)
+		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, sessionUser, "", "", nil, boundWS)
 		return
 	}
 	if email != "" && form.Get("password") != "" {
 		user, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
 		if err != nil {
+			if errors.Is(err, auth.ErrForbidden) {
+				s.renderAuthorizeLogin(w, r, http.StatusForbidden, p, client, email, "Your account is not permitted to sign in.")
+				return
+			}
 			s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
 			return
 		}
@@ -545,10 +572,14 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 				s.renderAuthorizeLogin(w, r, http.StatusUnauthorized, p, client, email, "Invalid email or password.")
 				return
 			}
+			if errors.Is(err, auth.ErrForbidden) {
+				s.renderAuthorizeLogin(w, r, http.StatusForbidden, p, client, email, "Your account is not permitted to sign in.")
+				return
+			}
 			s.renderOAuthMessage(w, http.StatusInternalServerError, "Authorization error", "Unable to complete sign in", "The session could not be created.", "")
 			return
 		}
-		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "", "", nil)
+		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, user, "", "", nil, "")
 		return
 	}
 	s.renderAuthorizeLogin(w, r, http.StatusOK, p, client, email, "")
@@ -579,40 +610,78 @@ func (s *Server) establishSession(w http.ResponseWriter, r *http.Request, user m
 	return s.commitSessionCookie(w, r, token)
 }
 
-func (s *Server) oauthSessionUser(r *http.Request) *models.User {
+// oauthSessionPrincipal verifies the session token once and loads the user for that principal.
+func (s *Server) oauthSessionPrincipal(r *http.Request) (*models.User, *auth.Principal) {
+	if r == nil || s.auth == nil || s.store == nil {
+		return nil, nil
+	}
 	cookie, err := r.Cookie(auth.SessionCookieName)
 	if err != nil || cookie.Value == "" {
-		return nil
+		return nil, nil
 	}
 	p, err := s.auth.VerifySessionToken(r.Context(), cookie.Value)
-	if err != nil || p.UserID == "" {
-		return nil
+	if err != nil || p == nil || p.UserID == "" {
+		return nil, nil
 	}
 	user, err := s.store.GetUserByIDGlobal(r.Context(), p.UserID)
-	if err != nil {
-		return nil
+	if err != nil || user == nil {
+		return nil, nil
 	}
-	return user
+	return user, p
 }
 
-func (s *Server) oauthResolveWorkspace(ctx context.Context, userID, ref string) (string, error) {
+func oauthBoundWorkspaceID(p *auth.Principal) string {
+	if p != nil && p.Kind == auth.PrincipalUser && !p.AllWorkspaces && strings.TrimSpace(p.WorkspaceID) != "" {
+		return p.WorkspaceID
+	}
+	return ""
+}
+
+func (s *Server) oauthResolveWorkspace(ctx context.Context, userID, ref, boundWS string) (string, error) {
 	ref = strings.TrimSpace(ref)
+	var wsID string
 	if ref == "" {
-		list, err := s.store.ListUserWorkspaces(ctx, userID)
-		if err != nil || len(list) == 0 {
+		if boundWS != "" {
+			wsID = boundWS
+		} else {
+			list, err := s.store.ListUserWorkspaces(ctx, userID)
+			if err != nil || len(list) == 0 {
+				return "", auth.ErrForbidden
+			}
+			accessible := false
+			for _, ws := range list {
+				denied, derr := s.store.IsSCIMDeniedInWorkspace(ctx, ws.ID, userID, "")
+				if derr != nil {
+					return "", auth.ErrForbidden
+				}
+				if !denied {
+					accessible = true
+					break
+				}
+			}
+			if !accessible {
+				return "", auth.ErrForbidden
+			}
+			return "", nil
+		}
+	} else {
+		wsID = ref
+		if _, err := s.store.GetWorkspace(ctx, wsID); err != nil {
+			ws, nameErr := s.store.GetWorkspaceByName(ctx, wsID)
+			if nameErr != nil {
+				return "", auth.ErrForbidden
+			}
+			wsID = ws.ID
+		}
+		if boundWS != "" && wsID != boundWS {
 			return "", auth.ErrForbidden
 		}
-		return "", nil
 	}
-	wsID := ref
-	if _, err := s.store.GetWorkspace(ctx, wsID); err != nil {
-		ws, nameErr := s.store.GetWorkspaceByName(ctx, wsID)
-		if nameErr != nil {
-			return "", auth.ErrForbidden
-		}
-		wsID = ws.ID
+	member, err := s.store.GetWorkspaceMember(ctx, wsID, userID)
+	if err != nil || member == nil {
+		return "", auth.ErrForbidden
 	}
-	if _, err := s.store.GetWorkspaceMember(ctx, wsID, userID); err != nil {
+	if denied, derr := s.store.IsSCIMDeniedInWorkspace(ctx, wsID, userID, member.Email); derr != nil || denied {
 		return "", auth.ErrForbidden
 	}
 	return wsID, nil
@@ -651,13 +720,19 @@ type oauthWorkspaceOption struct {
 	Role string
 }
 
-func (s *Server) oauthWorkspaceOptions(ctx context.Context, userID string) []oauthWorkspaceOption {
+func (s *Server) oauthWorkspaceOptions(ctx context.Context, userID, boundWS string) []oauthWorkspaceOption {
 	list, err := s.store.ListUserWorkspaces(ctx, userID)
 	if err != nil {
 		return nil
 	}
 	out := make([]oauthWorkspaceOption, 0, len(list))
 	for _, ws := range list {
+		if boundWS != "" && ws.ID != boundWS {
+			continue
+		}
+		if denied, err := s.store.IsSCIMDeniedInWorkspace(ctx, ws.ID, userID, ""); err != nil || denied {
+			continue
+		}
 		out = append(out, oauthWorkspaceOption{ID: ws.ID, Name: ws.Name, Role: ws.RoleName})
 	}
 	return out
@@ -679,20 +754,23 @@ func (s *Server) renderAuthorizeLogin(w http.ResponseWriter, r *http.Request, st
 	renderOAuthTemplateWithCSP(w, status, tplOAuthLogin, view, oauthFormActionCSP(p.RedirectURI))
 }
 
-func (s *Server) renderAuthorizeConsent(w http.ResponseWriter, r *http.Request, status int, p oauthAuthorizeParams, client *models.OAuthClient, user *models.User, errMsg, selectedWorkspace string, checkedSet map[string]bool) {
+func (s *Server) renderAuthorizeConsent(w http.ResponseWriter, r *http.Request, status int, p oauthAuthorizeParams, client *models.OAuthClient, user *models.User, errMsg, selectedWorkspace string, checkedSet map[string]bool, boundWS string) {
 	scopeLabel := p.Scope
 	if strings.TrimSpace(scopeLabel) == "" {
 		scopeLabel = "Full workspace access"
 	}
+	if boundWS != "" && strings.TrimSpace(selectedWorkspace) == "" {
+		selectedWorkspace = boundWS
+	}
 	requestedPerms, _ := oauthPermissionsForScope(p.Scope)
-	groups, showReadOnly, showOperator, selectedCount := s.oauthPermissionSelection(r.Context(), user, requestedPerms, checkedSet)
+	groups, showReadOnly, showOperator, selectedCount := s.oauthPermissionSelection(r.Context(), user, boundWS, requestedPerms, checkedSet)
 	view := oauthConsentView{
 		Title:             "Authorize · Vulnfrog",
 		ClientName:        client.ClientName,
 		Email:             user.Email,
 		Scopes:            scopeLabel,
 		Error:             errMsg,
-		Workspaces:        s.oauthWorkspaceOptions(r.Context(), user.ID),
+		Workspaces:        s.oauthWorkspaceOptions(r.Context(), user.ID, boundWS),
 		HiddenFields:      oauthHiddenFields(p),
 		CSRFToken:         s.issueCSRFToken(w, r),
 		PermissionGroups:  groups,
@@ -700,6 +778,7 @@ func (s *Server) renderAuthorizeConsent(w http.ResponseWriter, r *http.Request, 
 		ShowOperator:      showOperator,
 		SelectedPermCount: selectedCount,
 		SelectedWorkspace: selectedWorkspace,
+		WorkspaceLocked:   boundWS != "",
 	}
 	renderOAuthTemplateWithCSP(w, status, tplOAuthConsent, view, oauthFormActionCSP(p.RedirectURI))
 }
@@ -886,10 +965,14 @@ func (s *Server) handleOAuthDeviceGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderAuthorizeDevice(w http.ResponseWriter, r *http.Request, status int, userCode, email, errMsg, selectedWorkspace string, checkedSet map[string]bool) {
-	s.renderAuthorizeDeviceForUser(w, r, status, s.oauthSessionUser(r), userCode, email, errMsg, selectedWorkspace, checkedSet)
+	user, principal := s.oauthSessionPrincipal(r)
+	s.renderAuthorizeDeviceForUser(w, r, status, user, oauthBoundWorkspaceID(principal), userCode, email, errMsg, selectedWorkspace, checkedSet)
 }
 
-func (s *Server) renderAuthorizeDeviceForUser(w http.ResponseWriter, r *http.Request, status int, user *models.User, userCode, email, errMsg, selectedWorkspace string, checkedSet map[string]bool) {
+func (s *Server) renderAuthorizeDeviceForUser(w http.ResponseWriter, r *http.Request, status int, user *models.User, boundWS, userCode, email, errMsg, selectedWorkspace string, checkedSet map[string]bool) {
+	if boundWS != "" && strings.TrimSpace(selectedWorkspace) == "" {
+		selectedWorkspace = boundWS
+	}
 	returnTo := "/oauth/device"
 	if userCode != "" {
 		returnTo = "/oauth/device?user_code=" + url.QueryEscape(userCode)
@@ -906,6 +989,7 @@ func (s *Server) renderAuthorizeDeviceForUser(w http.ResponseWriter, r *http.Req
 		OIDCLoginURL:         s.oidcLoginURL(returnTo),
 		DisablePasswordLogin: s.oidcDisablesPasswordLogin(),
 		SelectedWorkspace:    selectedWorkspace,
+		WorkspaceLocked:      boundWS != "",
 	}
 	var requestedPerms []string
 	if userCode != "" {
@@ -923,8 +1007,8 @@ func (s *Server) renderAuthorizeDeviceForUser(w http.ResponseWriter, r *http.Req
 		if view.Email == "" {
 			view.Email = user.Email
 		}
-		view.Workspaces = s.oauthWorkspaceOptions(r.Context(), user.ID)
-		view.PermissionGroups, view.ShowReadOnly, view.ShowOperator, view.SelectedPermCount = s.oauthPermissionSelection(r.Context(), user, requestedPerms, checkedSet)
+		view.Workspaces = s.oauthWorkspaceOptions(r.Context(), user.ID, boundWS)
+		view.PermissionGroups, view.ShowReadOnly, view.ShowOperator, view.SelectedPermCount = s.oauthPermissionSelection(r.Context(), user, boundWS, requestedPerms, checkedSet)
 	}
 	renderOAuthTemplate(w, status, tplOAuthDevice, view)
 }
@@ -938,9 +1022,10 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 	userCode := normalizeOAuthUserCode(form.Get("user_code"))
 	email := strings.TrimSpace(form.Get("email"))
 	action := strings.TrimSpace(form.Get("action"))
-	sessionUser := s.oauthSessionUser(r)
+	sessionUser, sessionPrincipal := s.oauthSessionPrincipal(r)
+	boundWS := oauthBoundWorkspaceID(sessionPrincipal)
 	if s.oidcDisablesPasswordLogin() && (action == "login" || sessionUser == nil) {
-		s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, sessionUser, userCode, "", "Password login is disabled; use SSO.", "", nil)
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, sessionUser, boundWS, userCode, "", "Password login is disabled; use SSO.", "", nil)
 		return
 	}
 	if !s.verifyCSRFToken(r, form.Get("csrf_token")) {
@@ -950,7 +1035,7 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 	dc, err := s.store.GetOAuthDeviceCodeByUserCode(r.Context(), userCode)
 	now := time.Now().UTC()
 	if err != nil || dc == nil || !now.Before(dc.ExpiresAt) || dc.Status != models.DeviceCodeStatusPending {
-		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, userCode, email, "This code is invalid or has expired.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, boundWS, userCode, email, "This code is invalid or has expired.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
 	var user *models.User
@@ -961,7 +1046,11 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		} else {
 			u, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
 			if err != nil {
-				s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", "", nil)
+				if errors.Is(err, auth.ErrForbidden) {
+					s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, nil, boundWS, userCode, email, "Your account is not permitted to sign in.", "", nil)
+					return
+				}
+				s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, boundWS, userCode, email, "Invalid email or password.", "", nil)
 				return
 			}
 			user = u
@@ -970,30 +1059,39 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		if authenticatedViaPassword {
 			if err := s.establishSession(w, r, *user, user.PasswordHash); err != nil {
 				if errors.Is(err, auth.ErrInvalidCreds) {
-					s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", "", nil)
+					s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, boundWS, userCode, email, "Invalid email or password.", "", nil)
+					return
+				}
+				if errors.Is(err, auth.ErrForbidden) {
+					s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, nil, boundWS, userCode, email, "Your account is not permitted to sign in.", "", nil)
 					return
 				}
 				s.renderOAuthMessage(w, http.StatusInternalServerError, "Device login", "Unable to complete sign in", "The session could not be created.", "")
 				return
 			}
 		}
-		s.renderAuthorizeDeviceForUser(w, r, http.StatusOK, user, dc.UserCode, user.Email, "", "", nil)
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusOK, user, boundWS, dc.UserCode, user.Email, "", "", nil)
 		return
 	}
 	if sessionUser != nil {
 		user = sessionUser
 	} else {
 		if email == "" || form.Get("password") == "" {
-			s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+			s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, boundWS, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 			return
 		}
 		u, err := s.auth.AuthenticateCredentials(r.Context(), email, form.Get("password"))
 		if err != nil {
-			s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+			if errors.Is(err, auth.ErrForbidden) {
+				s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, nil, boundWS, userCode, email, "Your account is not permitted to sign in.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+				return
+			}
+			s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, boundWS, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 			return
 		}
 		user = u
 		authenticatedViaPassword = true
+		boundWS = ""
 	}
 	decision := strings.TrimSpace(form.Get("decision"))
 	switch decision {
@@ -1003,29 +1101,33 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		return
 	case "approve", "approve_readonly", "approve_operator":
 	default:
-		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, userCode, email, "A valid decision is required.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, boundWS, userCode, email, "A valid decision is required.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
-	wsID, err := s.oauthResolveWorkspace(r.Context(), user.ID, form.Get("workspace_id"))
+	wsID, err := s.oauthResolveWorkspace(r.Context(), user.ID, form.Get("workspace_id"), boundWS)
 	if err != nil {
-		s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, sessionUser, userCode, email, "You do not have access to that workspace.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, sessionUser, boundWS, userCode, email, "You do not have access to that workspace.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
 	requestedPerms, err := oauthPermissionsForScope(dc.Scope)
 	if err != nil {
-		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, userCode, email, "This device request has an invalid scope.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, boundWS, userCode, email, "This device request has an invalid scope.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
 	allowedPerms := models.IntersectPermissions(s.oauthEffectivePermissions(r.Context(), user, wsID), requestedPerms)
 	perms, errMsg := oauthResolveSubmittedPermissions(decision, form, allowedPerms)
 	if errMsg != "" {
-		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, userCode, email, errMsg, form.Get("workspace_id"), oauthCheckedPermissions(form))
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, boundWS, userCode, email, errMsg, form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
 	if authenticatedViaPassword {
 		if err := s.establishSession(w, r, *user, user.PasswordHash); err != nil {
 			if errors.Is(err, auth.ErrInvalidCreds) {
-				s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+				s.renderAuthorizeDeviceForUser(w, r, http.StatusUnauthorized, nil, boundWS, userCode, email, "Invalid email or password.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+				return
+			}
+			if errors.Is(err, auth.ErrForbidden) {
+				s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, nil, boundWS, userCode, email, "Your account is not permitted to sign in.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 				return
 			}
 			s.renderOAuthMessage(w, http.StatusInternalServerError, "Device login", "Unable to complete sign in", "The session could not be created.", "")
@@ -1033,7 +1135,11 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if err := s.store.ApproveOAuthDeviceCode(r.Context(), dc.UserCode, user.ID, wsID, perms); err != nil {
-		s.renderAuthorizeDeviceForUser(w, r, http.StatusConflict, user, userCode, email, "This code can no longer be approved.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+		if errors.Is(err, store.ErrSCIMUserDisabled) || errors.Is(err, store.ErrForbidden) {
+			s.renderAuthorizeDeviceForUser(w, r, http.StatusForbidden, user, boundWS, userCode, email, "Your account is not permitted to sign in.", form.Get("workspace_id"), oauthCheckedPermissions(form))
+			return
+		}
+		s.renderAuthorizeDeviceForUser(w, r, http.StatusConflict, user, boundWS, userCode, email, "This code can no longer be approved.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
 	s.renderOAuthMessage(w, http.StatusOK, "Device login", "Device approved", "You can close this tab and return to your terminal.", "")
@@ -1057,6 +1163,58 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "unsupported grant_type")
 	}
+}
+
+func (s *Server) oauthUserWorkspaceAccess(ctx context.Context, user *models.User, workspaceID string) (bool, error) {
+	if user == nil {
+		return false, nil
+	}
+	if strings.TrimSpace(workspaceID) == "" {
+		list, err := s.store.ListUserWorkspaces(ctx, user.ID)
+		if err != nil {
+			return false, err
+		}
+		for _, ws := range list {
+			denied, derr := s.store.IsSCIMDeniedInWorkspace(ctx, ws.ID, user.ID, user.Email)
+			if derr != nil {
+				return false, derr
+			}
+			if !denied {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	member, err := s.store.GetWorkspaceMember(ctx, workspaceID, user.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if member == nil {
+		return false, nil
+	}
+	email := strings.TrimSpace(user.Email)
+	if email == "" {
+		email = member.Email
+	}
+	denied, derr := s.store.IsSCIMDeniedInWorkspace(ctx, workspaceID, user.ID, email)
+	if derr != nil {
+		return false, derr
+	}
+	if denied {
+		return false, store.ErrSCIMUserDisabled
+	}
+	return true, nil
+}
+
+func (s *Server) oauthUserAccessError(w http.ResponseWriter, err error, code string) {
+	if errors.Is(err, store.ErrSCIMUserDisabled) {
+		writeOAuthError(w, http.StatusBadRequest, code, "user is disabled in this workspace")
+		return
+	}
+	writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to verify user access")
 }
 
 func (s *Server) oauthTokenAuthorizationCode(w http.ResponseWriter, r *http.Request, values url.Values) {
@@ -1093,6 +1251,20 @@ func (s *Server) oauthTokenAuthorizationCode(w http.ResponseWriter, r *http.Requ
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 		return
 	}
+	user, err := s.store.GetUserByIDGlobal(r.Context(), ac.UserID)
+	if err != nil || user == nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer exists")
+		return
+	}
+	allowed, accessErr := s.oauthUserWorkspaceAccess(r.Context(), user, ac.WorkspaceID)
+	if accessErr != nil {
+		s.oauthUserAccessError(w, accessErr, "invalid_grant")
+		return
+	}
+	if !allowed {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer has access to this workspace")
+		return
+	}
 	tok, pair, err := s.generateOAuthTokenPair(ac.ClientID, ac.UserID, ac.WorkspaceID, ac.Scope, ac.Permissions, id.New("fam"), codeHash)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
@@ -1101,6 +1273,10 @@ func (s *Server) oauthTokenAuthorizationCode(w http.ResponseWriter, r *http.Requ
 	if err := s.store.ExchangeOAuthAuthCode(r.Context(), codeHash, now, tok); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or already used")
+			return
+		}
+		if errors.Is(err, store.ErrSCIMUserDisabled) || errors.Is(err, store.ErrForbidden) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user is disabled in this workspace")
 			return
 		}
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
@@ -1151,13 +1327,13 @@ func (s *Server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request, value
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer exists")
 		return
 	}
-	if tok.WorkspaceID != "" {
-		if _, err := s.store.GetWorkspaceMember(r.Context(), tok.WorkspaceID, user.ID); err != nil {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer has access to this workspace")
-			return
-		}
-	} else if list, err := s.store.ListUserWorkspaces(r.Context(), user.ID); err != nil || len(list) == 0 {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer has access to any workspace")
+	allowed, accessErr := s.oauthUserWorkspaceAccess(r.Context(), user, tok.WorkspaceID)
+	if accessErr != nil {
+		s.oauthUserAccessError(w, accessErr, "invalid_grant")
+		return
+	}
+	if !allowed {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer has access to this workspace")
 		return
 	}
 	newTok, pair, err := s.generateOAuthTokenPair(tok.ClientID, tok.UserID, tok.WorkspaceID, tok.Scope, tok.Permissions, tok.FamilyID, tok.AuthCodeHash)
@@ -1165,6 +1341,10 @@ func (s *Server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request, value
 		err = s.store.RotateOAuthRefreshToken(r.Context(), tok.ID, newTok, now)
 		if errors.Is(err, store.ErrTokenAlreadyRevoked) || errors.Is(err, store.ErrTokenExpired) || errors.Is(err, store.ErrNotFound) {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is expired or revoked")
+			return
+		}
+		if errors.Is(err, store.ErrSCIMUserDisabled) || errors.Is(err, store.ErrForbidden) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user is disabled in this workspace")
 			return
 		}
 	}
@@ -1210,6 +1390,24 @@ func (s *Server) oauthTokenDeviceCode(w http.ResponseWriter, r *http.Request, va
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code is not usable")
 		return
 	}
+	user, err := s.store.GetUserByIDGlobal(r.Context(), dc.UserID)
+	if err != nil || user == nil {
+		if errors.Is(err, store.ErrSCIMUserDisabled) {
+			writeOAuthError(w, http.StatusBadRequest, "access_denied", "user is disabled in this workspace")
+			return
+		}
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "user no longer exists")
+		return
+	}
+	allowed, accessErr := s.oauthUserWorkspaceAccess(r.Context(), user, dc.WorkspaceID)
+	if accessErr != nil {
+		s.oauthUserAccessError(w, accessErr, "access_denied")
+		return
+	}
+	if !allowed {
+		writeOAuthError(w, http.StatusBadRequest, "access_denied", "user no longer has access to this workspace")
+		return
+	}
 	tok, pair, err := s.generateOAuthTokenPair(dc.ClientID, dc.UserID, dc.WorkspaceID, oauthGrantedScope(dc.Scope, dc.Permissions), dc.Permissions, id.New("fam"), "")
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
@@ -1221,6 +1419,8 @@ func (s *Server) oauthTokenDeviceCode(w http.ResponseWriter, r *http.Request, va
 			writeOAuthError(w, http.StatusBadRequest, "expired_token", "device code has expired")
 		case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrConflict):
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "device code could not be consumed")
+		case errors.Is(err, store.ErrSCIMUserDisabled), errors.Is(err, store.ErrForbidden):
+			writeOAuthError(w, http.StatusBadRequest, "access_denied", "user is disabled in this workspace")
 		default:
 			writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to issue token")
 		}
@@ -1275,19 +1475,40 @@ func (s *Server) oauthEffectivePermissions(ctx context.Context, user *models.Use
 	if user == nil {
 		return nil
 	}
-	if workspaceID != "" {
-		if member, err := s.store.GetWorkspaceMember(ctx, workspaceID, user.ID); err == nil && member != nil {
-			return member.Permissions
+	workspacePerms := func(wsID string) []string {
+		if strings.TrimSpace(wsID) == "" {
+			return nil
 		}
-		return nil
+		member, err := s.store.GetWorkspaceMember(ctx, wsID, user.ID)
+		if err != nil || member == nil {
+			return nil
+		}
+		email := strings.TrimSpace(user.Email)
+		if email == "" {
+			email = member.Email
+		}
+		if denied, derr := s.store.IsSCIMDeniedInWorkspace(ctx, wsID, user.ID, email); derr != nil || denied {
+			return nil
+		}
+		return member.Permissions
+	}
+	if workspaceID != "" {
+		return workspacePerms(workspaceID)
 	}
 	if user.WorkspaceID != "" {
-		if member, err := s.store.GetWorkspaceMember(ctx, user.WorkspaceID, user.ID); err == nil && member != nil {
-			return member.Permissions
+		if perms := workspacePerms(user.WorkspaceID); len(perms) > 0 {
+			return perms
 		}
 	}
-	if list, err := s.store.ListUserWorkspaces(ctx, user.ID); err == nil && len(list) > 0 {
-		return list[0].Permissions
+	if list, err := s.store.ListUserWorkspaces(ctx, user.ID); err == nil {
+		for _, ws := range list {
+			if denied, derr := s.store.IsSCIMDeniedInWorkspace(ctx, ws.ID, user.ID, user.Email); derr != nil || denied {
+				continue
+			}
+			if len(ws.Permissions) > 0 {
+				return ws.Permissions
+			}
+		}
 	}
 	return nil
 }
@@ -1300,6 +1521,9 @@ func (s *Server) oauthUserAvailablePermissions(ctx context.Context, user *models
 	var out []string
 	if list, err := s.store.ListUserWorkspaces(ctx, user.ID); err == nil {
 		for _, ws := range list {
+			if denied, derr := s.store.IsSCIMDeniedInWorkspace(ctx, ws.ID, user.ID, user.Email); derr != nil || denied {
+				continue
+			}
 			for _, p := range ws.Permissions {
 				if _, ok := seen[p]; ok {
 					continue
@@ -1341,8 +1565,12 @@ var oauthOperatorPreset = []string{
 	models.PermCompliancePolicy,
 }
 
-func (s *Server) oauthPermissionSelection(ctx context.Context, user *models.User, requestedPerms []string, checkedSet map[string]bool) ([]oauthPermissionGroup, bool, bool, int) {
-	effective := models.IntersectPermissions(s.oauthUserAvailablePermissions(ctx, user), requestedPerms)
+func (s *Server) oauthPermissionSelection(ctx context.Context, user *models.User, boundWS string, requestedPerms []string, checkedSet map[string]bool) ([]oauthPermissionGroup, bool, bool, int) {
+	available := s.oauthEffectivePermissions(ctx, user, boundWS)
+	if boundWS == "" {
+		available = s.oauthUserAvailablePermissions(ctx, user)
+	}
+	effective := models.IntersectPermissions(available, requestedPerms)
 	groups := oauthBuildPermissionGroups(effective)
 	hasRead, hasWrite := false, false
 	for _, p := range effective {

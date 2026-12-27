@@ -28,6 +28,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/cases"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
+	"github.com/lilfrogdev/vulnfrog/internal/export/ocsf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/keylock"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
@@ -37,6 +38,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/ticketing"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
@@ -438,7 +440,8 @@ func NewServer(opts Options) *Server {
 			AutoCloseVerified: opts.AutoCloseVerifiedCases,
 			OnOutboxWake:      s.wakeDeliveryOutboxWorkers,
 			BuildResolveOutbox: func(workspaceID string, host models.Host, c models.Case, now time.Time) []models.DeliveryOutboxItem {
-				return alerts.BuildCaseResolveOutboxItems(workspaceID, host, c, s.configuredBaseURL(), now)
+				items := alerts.BuildCaseResolveOutboxItems(workspaceID, host, c, s.configuredBaseURL(), now)
+				return append(items, ticketSyncOutboxItem(workspaceID, host, c, now))
 			},
 			Metrics: s.metrics,
 			BuildResolveChannelOutbox: func(workspaceID string, host models.Host, c models.Case, channelID string, now time.Time) *models.DeliveryOutboxItem {
@@ -857,6 +860,8 @@ func (s *Server) ProcessDeliveryOutboxOnce(ctx context.Context) int {
 			models.DeliveryKindCaseAlert,
 			models.DeliveryKindCaseWakeup,
 			models.DeliveryKindCaseOpened,
+			models.DeliveryKindSIEMExport,
+			models.DeliveryKindTicketSync,
 		}, now, s.outboxLeaseDuration, s.outboxMaxWorkers)
 	}
 	if err != nil {
@@ -895,6 +900,8 @@ func deliveryMetricKind(kind string) string {
 		return "alert"
 	case models.DeliveryKindWakeup, models.DeliveryKindCaseWakeup:
 		return "wakeup"
+	case models.DeliveryKindSIEMExport, models.DeliveryKindTicketSync:
+		return "other"
 	default:
 		return "other"
 	}
@@ -982,6 +989,10 @@ func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutbox
 		}
 	case models.DeliveryKindCaseOpened:
 		err = s.deliverCaseOpenedOutboxItem(attempt, item)
+	case models.DeliveryKindSIEMExport:
+		err = ocsf.DeliverOutboxItem(attempt, s.store, item)
+	case models.DeliveryKindTicketSync:
+		err = ticketing.DeliverTicketSyncOutboxItem(attempt, s.store, item)
 	}
 	metricKind := deliveryMetricKind(item.Kind)
 	if errors.Is(err, errDeliveryDeferred) || (cancelled && err == nil) {
@@ -1002,10 +1013,16 @@ func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutbox
 		if err == nil {
 			outcome = "delivered"
 		}
-	} else if errors.Is(err, auth.ErrWakeupDelegationDenied) || errors.Is(err, auth.ErrForbidden) || errors.Is(err, alerts.ErrInvalidAlertPayload) {
+	} else if errors.Is(err, auth.ErrWakeupDelegationDenied) || errors.Is(err, auth.ErrForbidden) || errors.Is(err, alerts.ErrInvalidAlertPayload) || errors.Is(err, ocsf.ErrSinkDestinationChanged) {
 		err = s.store.MarkDeliveryDeadLetterFenced(save, item.ID, item.Attempts, collectors.ScrubSecrets(err.Error()), now)
 		if err == nil {
 			outcome = "dead_letter"
+		}
+	} else if item.Kind == models.DeliveryKindTicketSync && errors.Is(err, store.ErrTicketReservationPending) {
+		backoff := min(s.outboxRetryBackoff, 30*time.Minute) << min(max(item.Attempts-1, 0), 6)
+		err = s.store.RequeueDeliveryFenced(save, item.ID, item.Attempts, now.Add(min(backoff, 30*time.Minute)), now)
+		if err == nil {
+			outcome = "retried"
 		}
 	} else {
 		base := s.outboxRetryBackoff
@@ -1392,6 +1409,8 @@ func (s *Server) Handler() http.Handler {
 
 	s.registerOAuthRoutes(mux)
 	s.registerCaseRoutes(mux)
+	s.registerEnterpriseWorkflowRoutes(mux)
+	s.registerSAMLSCIMRoutes(mux)
 
 	if s.mcpHandler != nil {
 		mux.Handle("/mcp", s.mcpHandler)

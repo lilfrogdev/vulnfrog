@@ -119,7 +119,7 @@ func (s *SQLiteStore) RecordHostHeartbeatWithTokenConfirm(ctx context.Context, w
 	return updated, confirmRes, nil
 }
 
-func loadSnapshotForPostureTx(ctx context.Context, tx *sql.Tx, workspaceID, snapshotID string) (*models.Snapshot, error) {
+func loadSnapshotForPostureTx(ctx context.Context, tx sqlExecutor, workspaceID, snapshotID string) (*models.Snapshot, error) {
 	if snapshotID == "" {
 		return nil, nil
 	}
@@ -598,7 +598,7 @@ func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, worksp
 	return persisted, &current, nil
 }
 
-func loadHostFindingsTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string) ([]models.Finding, error) {
+func loadHostFindingsTx(ctx context.Context, tx sqlExecutor, workspaceID, hostID string) ([]models.Finding, error) {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT category, severity, status, CASE WHEN category = 'cve' THEN evidence_json ELSE '' END FROM findings WHERE workspace_id = ? AND host_id = ? AND status = 'open'`,
 		workspaceID, hostID)

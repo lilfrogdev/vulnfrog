@@ -333,6 +333,81 @@ func (s *SQLiteStore) ConsumeOAuthDeviceCode(ctx context.Context, deviceCodeHash
 	return &dc, nil
 }
 
+func isSCIMDeniedInWorkspaceExec(ctx context.Context, q querier, workspaceID, userID, email string) (bool, error) {
+	return isSCIMDeniedQ(ctx, q, workspaceID, userID, email)
+}
+
+func oauthIssuanceUserAllowedTx(ctx context.Context, q querier, workspaceID, userID string) error {
+	workspaceID = strings.TrimSpace(workspaceID)
+	userID = strings.TrimSpace(userID)
+	if workspaceID == "" {
+		if userID == "" {
+			return store.ErrForbidden
+		}
+		rows, err := q.QueryContext(ctx,
+			`SELECT wm.workspace_id, u.email FROM workspace_members wm
+			 JOIN users u ON u.id = wm.user_id
+			 WHERE wm.user_id = ? ORDER BY wm.workspace_id ASC`, userID)
+		if err != nil {
+			return err
+		}
+		type membershipEmail struct {
+			workspaceID string
+			email       string
+		}
+		var memberships []membershipEmail
+		for rows.Next() {
+			var memberWS, email string
+			if err := rows.Scan(&memberWS, &email); err != nil {
+				rows.Close()
+				return err
+			}
+			memberships = append(memberships, membershipEmail{workspaceID: memberWS, email: email})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		eligible := false
+		for _, m := range memberships {
+			denied, err := isSCIMDeniedInWorkspaceExec(ctx, q, m.workspaceID, userID, m.email)
+			if err != nil {
+				return err
+			}
+			if !denied {
+				eligible = true
+				break
+			}
+		}
+		if !eligible {
+			return scimAccessDeniedError()
+		}
+		return nil
+	}
+	if userID == "" {
+		return store.ErrForbidden
+	}
+	var email string
+	err := q.QueryRowContext(ctx,
+		`SELECT u.email FROM workspace_members wm JOIN users u ON u.id = wm.user_id
+		 WHERE wm.workspace_id = ? AND wm.user_id = ?`, workspaceID, userID).Scan(&email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+	denied, err := isSCIMDeniedInWorkspaceExec(ctx, q, workspaceID, userID, email)
+	if err != nil {
+		return err
+	}
+	if denied {
+		return scimAccessDeniedError()
+	}
+	return nil
+}
+
 func (s *SQLiteStore) ExchangeOAuthDeviceCode(ctx context.Context, deviceCodeHash string, now time.Time, tok models.OAuthToken) (*models.OAuthDeviceCode, error) {
 	liveClock := now.IsZero()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -380,6 +455,9 @@ func (s *SQLiteStore) ExchangeOAuthDeviceCode(ctx context.Context, deviceCodeHas
 	if liveClock && !time.Now().UTC().Before(dc.ExpiresAt) {
 		return nil, store.ErrTokenExpired
 	}
+	if err := oauthIssuanceUserAllowedTx(ctx, tx, tok.WorkspaceID, tok.UserID); err != nil {
+		return nil, err
+	}
 	if err := insertOAuthToken(ctx, tx, tok); err != nil {
 		return nil, fmt.Errorf("insert oauth token: %v", err)
 	}
@@ -426,6 +504,20 @@ func (s *SQLiteStore) RotateOAuthRefreshToken(ctx context.Context, oldTokenID st
 		}
 		return store.ErrTokenExpired
 	}
+	var oldWS, oldUser sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT workspace_id, user_id FROM oauth_tokens WHERE id = ?`, oldTokenID).Scan(&oldWS, &oldUser); err != nil {
+		return err
+	}
+	checkWS, checkUser := oldWS.String, oldUser.String
+	if checkWS == "" {
+		checkWS = newTok.WorkspaceID
+		if checkUser == "" {
+			checkUser = newTok.UserID
+		}
+	}
+	if err := oauthIssuanceUserAllowedTx(ctx, tx, checkWS, checkUser); err != nil {
+		return err
+	}
 	if err := insertOAuthToken(ctx, tx, newTok); err != nil {
 		return fmt.Errorf("insert replacement OAuth token: %w", err)
 	}
@@ -440,6 +532,9 @@ func (s *SQLiteStore) ExchangeOAuthAuthCode(ctx context.Context, codeHash string
 	}
 	defer tx.Rollback()
 
+	if err := oauthIssuanceUserAllowedTx(ctx, tx, tok.WorkspaceID, tok.UserID); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE oauth_auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL`,
 		formatTime(usedAt), codeHash)
@@ -965,6 +1060,67 @@ func memberPermissionsQ(ctx context.Context, q rowQuerier, workspaceID, userID s
 		return nil, err
 	}
 	return decodeStrings(permsJSON), nil
+}
+
+func revokeUserCredentialsConn(ctx context.Context, conn *sql.Conn, workspaceID, userID string, now time.Time) (models.CredentialRevocationSummary, error) {
+	var summary models.CredentialRevocationSummary
+	nowStr := formatTime(now.UTC())
+	res, err := conn.ExecContext(ctx,
+		`UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND workspace_id = ? AND revoked_at IS NULL`,
+		nowStr, userID, workspaceID)
+	if err != nil {
+		return summary, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return summary, err
+	} else {
+		summary.SessionsRevoked = n
+	}
+	res, err = conn.ExecContext(ctx,
+		`UPDATE oauth_tokens SET revoked_at = ? WHERE user_id = ? AND (workspace_id = ? OR workspace_id = '') AND revoked_at IS NULL`,
+		nowStr, userID, workspaceID)
+	if err != nil {
+		return summary, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return summary, err
+	} else {
+		summary.OAuthTokensRevoked = n
+	}
+	res, err = conn.ExecContext(ctx,
+		`DELETE FROM oauth_auth_codes WHERE user_id = ? AND (workspace_id = ? OR workspace_id = '')`,
+		userID, workspaceID)
+	if err != nil {
+		return summary, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return summary, err
+	} else {
+		summary.OAuthCodesRevoked += n
+	}
+	res, err = conn.ExecContext(ctx,
+		`DELETE FROM oauth_device_codes WHERE user_id = ? AND (workspace_id = ? OR workspace_id = '')`,
+		userID, workspaceID)
+	if err != nil {
+		return summary, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return summary, err
+	} else {
+		summary.OAuthCodesRevoked += n
+	}
+	res, err = conn.ExecContext(ctx,
+		`DELETE FROM api_keys WHERE workspace_id = ? AND user_id = ?`,
+		workspaceID, userID)
+	if err != nil {
+		return summary, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return summary, err
+	} else {
+		summary.APIKeysRevoked = n
+	}
+	return summary, nil
 }
 
 func scanOAuthClient(row rowScanner) (models.OAuthClient, error) {

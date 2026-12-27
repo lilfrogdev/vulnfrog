@@ -928,6 +928,267 @@ var migrations = []migration{
 		 END`,
 	}, postMigrate: backfillMigration23Tx},
 	{version: 24, postMigrate: backfillMigration24Tx},
+	{version: 25, statements: []string{
+		`CREATE TABLE IF NOT EXISTS siem_export_sinks (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			min_severity TEXT NOT NULL DEFAULT 'low',
+			event_types_json TEXT NOT NULL DEFAULT '[]',
+			config_json TEXT NOT NULL DEFAULT '{}',
+			last_delivered_at TEXT,
+			last_error TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(workspace_id, name),
+			UNIQUE(workspace_id, id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_siem_export_sinks_workspace ON siem_export_sinks(workspace_id)`,
+		`CREATE TABLE IF NOT EXISTS ticket_integrations (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			config_json TEXT NOT NULL DEFAULT '{}',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(workspace_id, name),
+			UNIQUE(workspace_id, id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_ticket_integrations_workspace ON ticket_integrations(workspace_id)`,
+		`CREATE TABLE IF NOT EXISTS ticket_links (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			integration_id TEXT NOT NULL,
+			dedupe_key TEXT NOT NULL,
+			entity_type TEXT NOT NULL,
+			entity_id TEXT NOT NULL,
+			fingerprint TEXT NOT NULL DEFAULT '',
+			finding_first_seen_ms INTEGER NOT NULL DEFAULT 0,
+			external_id TEXT NOT NULL DEFAULT '',
+			external_url TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'open',
+			sync_state TEXT NOT NULL DEFAULT 'synced',
+			attempt_version INTEGER NOT NULL DEFAULT 1,
+			comment_posted INTEGER NOT NULL DEFAULT 0,
+			remote_closed INTEGER NOT NULL DEFAULT 0,
+			owner_tag TEXT NOT NULL DEFAULT '',
+			sla_due_at TEXT,
+			verified_proof_id TEXT NOT NULL DEFAULT '',
+			last_error TEXT NOT NULL DEFAULT '',
+			last_synced_at TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(workspace_id, integration_id, dedupe_key),
+			FOREIGN KEY (workspace_id, integration_id) REFERENCES ticket_integrations(workspace_id, id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_ticket_links_workspace_entity ON ticket_links(workspace_id, entity_type, entity_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_ticket_links_workspace_external ON ticket_links(workspace_id, integration_id, external_id) WHERE external_id != ''`,
+		`CREATE TABLE IF NOT EXISTS chatops_integrations (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			external_tenant_id TEXT NOT NULL,
+			signing_secret TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(workspace_id, name),
+			UNIQUE(workspace_id, id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_chatops_integrations_workspace ON chatops_integrations(workspace_id)`,
+		`CREATE TABLE IF NOT EXISTS chatops_user_links (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			integration_id TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			external_tenant_id TEXT NOT NULL,
+			external_user_id TEXT NOT NULL,
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			created_at TEXT NOT NULL,
+			PRIMARY KEY (workspace_id, integration_id, external_user_id),
+			FOREIGN KEY (workspace_id, integration_id) REFERENCES chatops_integrations(workspace_id, id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_chatops_user_links_user ON chatops_user_links(workspace_id, user_id)`,
+		`CREATE TABLE IF NOT EXISTS chatops_replay_cache (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			integration_id TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			replay_key TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			PRIMARY KEY (workspace_id, integration_id, provider, replay_key),
+			FOREIGN KEY (workspace_id, integration_id) REFERENCES chatops_integrations(workspace_id, id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_chatops_replay_expires ON chatops_replay_cache(expires_at)`,
+		`CREATE TABLE IF NOT EXISTS saml_providers (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			sp_entity_id TEXT NOT NULL,
+			idp_entity_id TEXT NOT NULL,
+			idp_sso_url TEXT NOT NULL,
+			idp_sso_binding TEXT NOT NULL DEFAULT 'redirect',
+			idp_certs_pem TEXT NOT NULL,
+			nameid_format TEXT NOT NULL DEFAULT 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
+			group_attribute TEXT NOT NULL DEFAULT 'groups',
+			email_attribute TEXT NOT NULL DEFAULT 'email',
+			role_mappings_json TEXT NOT NULL DEFAULT '{}',
+			default_role TEXT NOT NULL DEFAULT '',
+			auto_provision INTEGER NOT NULL DEFAULT 0,
+			allowed_domains_json TEXT NOT NULL DEFAULT '[]',
+			clock_skew_seconds INTEGER NOT NULL DEFAULT 120,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(workspace_id, name),
+			UNIQUE(workspace_id, id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_saml_providers_workspace ON saml_providers(workspace_id)`,
+		`CREATE TABLE IF NOT EXISTS saml_authn_requests (
+			request_id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			provider_id TEXT NOT NULL,
+			relay_state_hash TEXT NOT NULL,
+			csrf_nonce_hash TEXT NOT NULL,
+			return_to TEXT NOT NULL DEFAULT '/',
+			acs_url TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			consumed_at TEXT,
+			created_at TEXT NOT NULL,
+			FOREIGN KEY (workspace_id, provider_id) REFERENCES saml_providers(workspace_id, id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_saml_authn_requests_expires ON saml_authn_requests(expires_at)`,
+		`CREATE TABLE IF NOT EXISTS saml_identities (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			provider_id TEXT NOT NULL,
+			idp_entity_id TEXT NOT NULL,
+			subject TEXT NOT NULL,
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			email TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (workspace_id, provider_id, idp_entity_id, subject),
+			UNIQUE(workspace_id, provider_id, user_id),
+			FOREIGN KEY (workspace_id, provider_id) REFERENCES saml_providers(workspace_id, id) ON DELETE CASCADE
+		)`,
+		`CREATE TABLE IF NOT EXISTS saml_assertion_replays (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			provider_id TEXT NOT NULL,
+			assertion_id TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			recorded_at TEXT NOT NULL,
+			PRIMARY KEY (workspace_id, provider_id, assertion_id),
+			FOREIGN KEY (workspace_id, provider_id) REFERENCES saml_providers(workspace_id, id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_saml_assertion_replays_expires ON saml_assertion_replays(expires_at)`,
+		`CREATE TABLE IF NOT EXISTS scim_tokens (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			token_prefix TEXT NOT NULL,
+			created_by TEXT NOT NULL DEFAULT '',
+			last_used_at TEXT,
+			expires_at TEXT,
+			revoked_at TEXT,
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_scim_tokens_workspace ON scim_tokens(workspace_id)`,
+		`CREATE TABLE IF NOT EXISTS scim_users (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			external_id TEXT NOT NULL DEFAULT '',
+			user_name TEXT NOT NULL,
+			email TEXT NOT NULL DEFAULT '',
+			display_name TEXT NOT NULL DEFAULT '',
+			active INTEGER NOT NULL DEFAULT 1,
+			deleted_at TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(workspace_id, id)
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_scim_users_active_user ON scim_users(workspace_id, user_id) WHERE deleted_at IS NULL`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_scim_users_active_username ON scim_users(workspace_id, lower(user_name)) WHERE deleted_at IS NULL`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_scim_users_external ON scim_users(workspace_id, external_id) WHERE external_id != '' AND deleted_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_scim_users_email ON scim_users(workspace_id, lower(email)) WHERE deleted_at IS NULL`,
+		`CREATE TABLE IF NOT EXISTS scim_workspace_denials (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			user_id TEXT NOT NULL DEFAULT '',
+			email_lower TEXT NOT NULL DEFAULT '',
+			external_id TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT 'deprovisioned',
+			denied_at TEXT NOT NULL,
+			cleared_at TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_scim_denials_user ON scim_workspace_denials(workspace_id, user_id) WHERE cleared_at IS NULL AND user_id != ''`,
+		`CREATE INDEX IF NOT EXISTS idx_scim_denials_email ON scim_workspace_denials(workspace_id, email_lower) WHERE cleared_at IS NULL AND email_lower != ''`,
+		`CREATE INDEX IF NOT EXISTS idx_scim_denials_ext ON scim_workspace_denials(workspace_id, external_id) WHERE cleared_at IS NULL AND external_id != ''`,
+		`CREATE TABLE IF NOT EXISTS scim_groups (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			external_id TEXT NOT NULL DEFAULT '',
+			display_name TEXT NOT NULL,
+			mapped_role TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(workspace_id, id)
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_scim_groups_workspace_name ON scim_groups(workspace_id, lower(display_name))`,
+		`CREATE INDEX IF NOT EXISTS idx_scim_groups_workspace ON scim_groups(workspace_id)`,
+		`CREATE TABLE IF NOT EXISTS scim_group_members (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			group_id TEXT NOT NULL,
+			scim_user_id TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			PRIMARY KEY (workspace_id, group_id, scim_user_id),
+			FOREIGN KEY (workspace_id, group_id) REFERENCES scim_groups(workspace_id, id) ON DELETE CASCADE,
+			FOREIGN KEY (workspace_id, scim_user_id) REFERENCES scim_users(workspace_id, id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_scim_group_members_user ON scim_group_members(workspace_id, scim_user_id)`,
+		`CREATE TABLE IF NOT EXISTS risk_acceptances (
+			id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			target_type TEXT NOT NULL,
+			target_value TEXT NOT NULL,
+			host_id TEXT NOT NULL DEFAULT '',
+			owner TEXT NOT NULL,
+			approver_id TEXT NOT NULL,
+			approver_email TEXT NOT NULL DEFAULT '',
+			justification_code TEXT NOT NULL DEFAULT '',
+			justification TEXT NOT NULL,
+			vex_status TEXT NOT NULL DEFAULT 'not_affected',
+			impact_statement TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'active',
+			expires_at TEXT NOT NULL,
+			revoked_at TEXT,
+			revoked_by TEXT NOT NULL DEFAULT '',
+			revoke_reason TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(workspace_id, id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_risk_acceptances_workspace_status ON risk_acceptances(workspace_id, status, expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_risk_acceptances_target ON risk_acceptances(workspace_id, target_type, target_value)`,
+		`CREATE TABLE IF NOT EXISTS risk_acceptance_coverages (
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			acceptance_id TEXT NOT NULL,
+			fingerprint TEXT NOT NULL,
+			host_id TEXT NOT NULL DEFAULT '',
+			cve_id TEXT NOT NULL DEFAULT '',
+			package_name TEXT NOT NULL DEFAULT '',
+			package_version TEXT NOT NULL DEFAULT '',
+			ecosystem TEXT NOT NULL DEFAULT '',
+			product_id TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (workspace_id, acceptance_id, fingerprint, host_id, cve_id, package_name, package_version, ecosystem, product_id),
+			FOREIGN KEY (workspace_id, acceptance_id) REFERENCES risk_acceptances(workspace_id, id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_risk_acceptance_cov_fp ON risk_acceptance_coverages(workspace_id, fingerprint, host_id)`,
+	}, postMigrate: backfillMigration25Tx},
 }
 
 func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
@@ -1273,6 +1534,20 @@ func backfillMigration24Tx(ctx context.Context, tx *sql.Tx) error {
 	}
 	return ensureColumnsTx(ctx, tx, "cases", []columnDDL{
 		{"route_inputs_hash", `ALTER TABLE cases ADD COLUMN route_inputs_hash TEXT NOT NULL DEFAULT ''`},
+	})
+}
+
+func backfillMigration25Tx(ctx context.Context, tx *sql.Tx) error {
+	if err := ensureColumnsTx(ctx, tx, "api_keys", []columnDDL{
+		{"user_id", `ALTER TABLE api_keys ADD COLUMN user_id TEXT REFERENCES users(id) ON DELETE CASCADE`},
+	}); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_api_keys_workspace_user ON api_keys(workspace_id, user_id) WHERE user_id IS NOT NULL`); err != nil {
+		return err
+	}
+	return ensureColumnsTx(ctx, tx, "auth_sessions", []columnDDL{
+		{"workspace_bound", `ALTER TABLE auth_sessions ADD COLUMN workspace_bound INTEGER NOT NULL DEFAULT 0`},
 	})
 }
 

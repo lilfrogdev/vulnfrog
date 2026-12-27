@@ -133,6 +133,8 @@ func writeCaseLifecycleError(w http.ResponseWriter, err error) {
 		errors.Is(err, store.ErrCaseDetached), errors.Is(err, store.ErrIdempotencyConflict),
 		errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "case state conflict")
+	case errors.Is(err, store.ErrForbidden):
+		writeError(w, http.StatusForbidden, "forbidden")
 	default:
 		writeError(w, http.StatusInternalServerError, "unable to update case")
 	}

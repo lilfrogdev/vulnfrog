@@ -691,6 +691,9 @@ type Store interface {
 	// Durable Finding Signals
 	SignalReader
 
+	// Enterprise Workflow
+	EnterpriseWorkflowStore
+
 	// Cases & Verification
 	GetHostCaseState(ctx context.Context, workspaceID, hostID string) (*models.HostCaseState, error)
 	ListPendingCaseHosts(ctx context.Context, limit int) ([]models.HostCaseState, error)

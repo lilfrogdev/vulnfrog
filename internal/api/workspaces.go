@@ -244,7 +244,7 @@ func (s *Server) resolveDeleteWorkspaceAuditTarget(ctx context.Context, p *auth.
 			return "", false, err
 		}
 	}
-	if p != nil && p.UserID != "" {
+	if p != nil && p.UserID != "" && p.Kind != auth.PrincipalAPIKey {
 		memberships, err := s.store.ListUserWorkspaces(ctx, p.UserID)
 		if err != nil {
 			return "", false, err
@@ -767,6 +767,8 @@ func (s *Server) acceptInvite(ctx context.Context, rawToken, password string, ca
 		}
 		if cerr := s.store.AcceptWorkspaceInviteWithNewUser(ctx, inv.ID, inv.WorkspaceID, inv.RoleID, *prepared, time.Now().UTC()); cerr != nil {
 			switch {
+			case errors.Is(cerr, store.ErrSCIMUserDisabled):
+				return nil, http.StatusForbidden, "user is not permitted to join this workspace"
 			case errors.Is(cerr, store.ErrConflict):
 				return nil, http.StatusConflict, "invite already accepted"
 			case errors.Is(cerr, store.ErrNotFound):
@@ -780,6 +782,11 @@ func (s *Server) acceptInvite(ctx context.Context, rawToken, password string, ca
 	} else if user == nil {
 		return nil, http.StatusInternalServerError, "unable to load account"
 	} else {
+		if denied, derr := s.store.IsSCIMDeniedInWorkspace(ctx, inv.WorkspaceID, user.ID, user.Email); derr != nil {
+			return nil, http.StatusInternalServerError, "unable to check workspace access"
+		} else if denied {
+			return nil, http.StatusForbidden, "user is not permitted to join this workspace"
+		}
 		if !(caller != nil && strings.EqualFold(caller.Email, inv.Email)) {
 			if password == "" {
 				return nil, http.StatusUnauthorized, "existing account password required"
@@ -797,6 +804,8 @@ func (s *Server) acceptInvite(ctx context.Context, rawToken, password string, ca
 		}
 		if err := s.store.AcceptWorkspaceInvite(ctx, inv.ID, inv.WorkspaceID, user.ID, inv.RoleID, time.Now().UTC()); err != nil {
 			switch {
+			case errors.Is(err, store.ErrSCIMUserDisabled):
+				return nil, http.StatusForbidden, "user is not permitted to join this workspace"
 			case errors.Is(err, store.ErrConflict):
 				return nil, http.StatusConflict, "invite already accepted"
 			case errors.Is(err, store.ErrLastOwner):

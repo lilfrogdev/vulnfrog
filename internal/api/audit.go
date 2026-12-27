@@ -34,9 +34,13 @@ func (s *Server) buildAuditEvent(workspaceID string, p *auth.Principal, action, 
 		case strings.TrimSpace(p.ID) != "":
 			actor = p.ID
 		}
-		actorID = p.UserID
-		if actorID == "" {
+		if p.Kind == auth.PrincipalAPIKey {
 			actorID = p.ID
+		} else {
+			actorID = p.UserID
+			if actorID == "" {
+				actorID = p.ID
+			}
 		}
 		clientID = p.ClientID
 	}

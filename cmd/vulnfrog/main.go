@@ -396,6 +396,16 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdReport(cmdArgs, g)
 	case "bundle":
 		return a.cmdBundle(cmdArgs, g)
+	case "export":
+		return a.cmdExport(cmdArgs, g)
+	case "tickets":
+		return a.cmdTickets(cmdArgs, g)
+	case "saml":
+		return a.cmdSAML(cmdArgs, g)
+	case "scim":
+		return a.cmdSCIM(cmdArgs, g)
+	case "risk":
+		return a.cmdRisk(cmdArgs, g)
 	default:
 		fmt.Fprintf(a.stderr, "vulnfrog: unknown command %q\n", command)
 		fmt.Fprintln(a.stderr, "run 'vulnfrog help' for usage")
@@ -504,6 +514,13 @@ Commands:
     runtime       Show runtime sensor summary or events
     rules         Validate, import, or backtest custom detection rules
     ingest        Parse and ingest logs (syslog, cef, leef, json, otlp, datadog-s3)
+
+  Enterprise workflow
+    export        Export OCSF events and manage SIEM export sinks and dispatch
+    tickets       Manage ticket integrations, ticket links, and proof closure sync
+    saml          Manage SAML 2.0 SSO providers and SP metadata
+    scim          Manage SCIM 2.0 tokens and group role mappings
+    risk          Manage risk acceptances and OpenVEX export/import
 
   Administration
     serve         Run the VulnFrog server in this process
