@@ -15,6 +15,10 @@ export const GET: APIRoute = () => {
     `- [Documentation Overview](${SITE_URL}/docs): Full guides for verified remediation cases with ECDSA P-256 signed closure proofs, CI \`vulnfrog scan-gate\` (Trivy SARIF and CycloneDX JSON), fleet CycloneDX 1.6 CBOM and CNSA 2.0 PQC posture, declarative \`vulnfrog config export|validate|apply\`, scoped host-tag and category alert and wakeup routing, customizable ConMon SLAs, Parquet/S3/ClickHouse log storage including Helm backend parity, and MCP references.`,
     `- [GitHub Repository](${REPO_URL}): Source code, releases, and SBOMs.`,
     "",
+    "## Trust & Security",
+    `- [Trust, Open-Source Covenant & Supply-Chain Verification](${SITE_URL}/trust): Permanent Apache-2.0 covenant with zero feature paywalls, threat model highlights, Cosign/SLSA v1.0 Build L2/reproducible-build verification commands, FIPS 140-3 Go Cryptographic Module (CMVP #5247) details, zero-telemetry egress proof, and responsible disclosure policy.`,
+    `- [RFC 9116 security.txt](${SITE_URL}/.well-known/security.txt): Machine-readable security contact (team@vulnfrog.com) and disclosure policy pointer.`,
+    "",
   ];
 
   for (const group of guideGroups) {

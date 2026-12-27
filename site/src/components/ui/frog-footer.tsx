@@ -29,6 +29,8 @@ export type FrogFooterProps = {
   note?: string;
   licenseLabel?: string;
   licenseHref?: string;
+  trustLabel?: string;
+  trustHref?: string;
   /** Right end of the bottom row */
   rightNote?: string;
 };
@@ -43,11 +45,11 @@ const CSS =
   ".fcf-list li{line-height:1.3}" +
   ".fcf-list li+li{margin-top:6px}" +
   ".fcf-link{position:relative;z-index:3;display:inline-block;padding:2px 0;font-size:15px;transition:color .2s ease}" +
-  ".fcf-link:hover{color:var(--brand)}" +
+  ".fcf-link:hover{color:color-mix(in srgb,var(--brand) 72%,var(--foreground))}" +
   ".fcf-link:focus-visible{outline:2px solid var(--ring);outline-offset:3px;border-radius:2px}" +
   ".fcf-bottom{position:relative;z-index:3;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:12px 24px;margin-top:64px;padding-top:20px;border-top:1px solid var(--border);font-size:13px;line-height:1.3;color:var(--muted-foreground)}" +
   ".fcf-note-link{text-decoration:underline;text-underline-offset:3px;text-decoration-color:color-mix(in oklab,currentColor 35%,transparent);transition:color .2s ease}" +
-  ".fcf-note-link:hover{color:var(--brand)}" +
+  ".fcf-note-link:hover{color:color-mix(in srgb,var(--brand) 72%,var(--foreground))}" +
   ".fcf-note-link:focus-visible{outline:2px solid var(--ring);outline-offset:3px;border-radius:2px}" +
   ".fcf-word{position:relative;z-index:1;display:block;left:50%;width:max-content;margin:clamp(56px,7vw,110px) 0 0;padding:0 .065em .05em 0;transform:translateX(-50%);font-size:22vw;font-weight:500;letter-spacing:-.065em;line-height:.82;white-space:nowrap;color:var(--foreground);user-select:none;-webkit-user-select:none}" +
   ".fcf-ch{display:inline-block;transform-origin:50% 0}" +
@@ -95,6 +97,8 @@ export function FrogFooter({
   note,
   licenseLabel,
   licenseHref,
+  trustLabel = "Trust",
+  trustHref = "/trust",
   rightNote,
 }: FrogFooterProps) {
   const rootRef = React.useRef<HTMLElement>(null);
@@ -526,6 +530,18 @@ export function FrogFooter({
                 {" "}
                 <a className="fcf-note-link" href={licenseHref} target="_blank" rel="noopener noreferrer">
                   {licenseLabel}
+                </a>
+              </>
+            ) : null}
+            {trustLabel && trustHref ? (
+              <>
+                {" · "}
+                <a
+                  className="fcf-note-link"
+                  href={trustHref}
+                  {...(/^https?:\/\//.test(trustHref) ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+                >
+                  {trustLabel}
                 </a>
               </>
             ) : null}

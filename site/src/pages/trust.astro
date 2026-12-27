@@ -1,0 +1,355 @@
+---
+import DocsCodeBlock from "@/components/docs/docs-code-block.astro";
+import SiteHeader from "@/components/site-header.astro";
+import { FrogFooter, type FooterColumn } from "@/components/ui/frog-footer";
+import BaseLayout from "@/layouts/BaseLayout.astro";
+import { REPO_URL } from "@/lib/site";
+import "@/styles/docs.css";
+
+const SECTIONS = [
+  { id: "covenant", label: "Covenant" },
+  { id: "architecture", label: "Architecture" },
+  { id: "verify", label: "Verify" },
+  { id: "fips", label: "FIPS" },
+  { id: "telemetry", label: "Telemetry" },
+  { id: "disclosure", label: "Disclosure" },
+];
+
+const FOOTER_COLUMNS: FooterColumn[] = [
+  {
+    title: "On this page",
+    links: SECTIONS.map((section) => ({ label: section.label, href: `#${section.id}` })),
+  },
+  {
+    title: "Docs",
+    links: [
+      { label: "Quickstart", href: "/docs/quickstart" },
+      { label: "Security audit", href: "/docs/security-audit" },
+      { label: "Egress and benchmarks", href: "/docs/evidence/egress-and-benchmarks" },
+      { label: "All docs", href: "/docs" },
+    ],
+  },
+  {
+    title: "Project",
+    links: [
+      { label: "GitHub", href: REPO_URL },
+      { label: "CORE-COMMITMENT.md", href: `${REPO_URL}/blob/main/CORE-COMMITMENT.md` },
+      { label: "THREAT_MODEL.md", href: `${REPO_URL}/blob/main/THREAT_MODEL.md` },
+      { label: "SECURITY.md", href: `${REPO_URL}/blob/main/SECURITY.md` },
+      { label: "LICENSE", href: `${REPO_URL}/blob/main/LICENSE` },
+    ],
+  },
+];
+---
+
+<BaseLayout
+  title="Trust & Security | Vulnfrog"
+  description="Vulnfrog's permanent Apache-2.0 Open-Source Covenant, security architecture, release verification commands, FIPS 140-3 details, zero-telemetry proof, and responsible disclosure policy."
+  canonicalPath="/trust"
+>
+  <a class="docs-skip sr-only focus:not-sr-only" href="#trust-main">Skip to content</a>
+  <SiteHeader mode="trust" />
+
+  <main id="trust-main" class="flex-1">
+    <div class="mx-auto max-w-5xl px-4 py-12 sm:px-6 sm:py-16">
+      <header class="border-b pb-10">
+        <p class="font-mono text-xs font-medium tracking-[0.08em] text-[var(--docs-accent)] uppercase">
+          Trust &amp; Verification · Apache-2.0 · v0.20.0
+        </p>
+        <h1 class="mt-4 max-w-3xl text-4xl leading-[1.12] font-semibold tracking-tight text-balance sm:text-5xl">
+          Verify everything yourself.
+        </h1>
+        <p class="mt-4 max-w-2xl text-base text-pretty text-muted-foreground sm:text-lg">
+          Vulnfrog is open source under Apache-2.0, with a read-only monitoring agent, tamper-evident governance
+          records, and published release artifacts. This page collects the commitments, boundaries, and commands you
+          can check against the source or your own machine.
+        </p>
+
+        <nav aria-label="On this page" class="mt-7 flex flex-wrap gap-2">
+          {SECTIONS.map((section) => (
+            <a
+              href={`#${section.id}`}
+              class="rounded-full border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-brand/50 hover:text-foreground"
+            >
+              {section.label}
+            </a>
+          ))}
+        </nav>
+
+        <div class="mt-6 flex flex-wrap gap-x-5 gap-y-2 text-sm">
+          <a
+            href={`${REPO_URL}/blob/main/CORE-COMMITMENT.md`}
+            class="font-medium text-[var(--docs-accent)] underline decoration-brand/40 underline-offset-4 transition-colors hover:decoration-brand"
+          >
+            CORE-COMMITMENT.md
+          </a>
+          <a
+            href={`${REPO_URL}/blob/main/THREAT_MODEL.md`}
+            class="font-medium text-[var(--docs-accent)] underline decoration-brand/40 underline-offset-4 transition-colors hover:decoration-brand"
+          >
+            THREAT_MODEL.md
+          </a>
+          <a
+            href="/docs/security-audit"
+            class="font-medium text-[var(--docs-accent)] underline decoration-brand/40 underline-offset-4 transition-colors hover:decoration-brand"
+          >
+            v0.20.0 security audit
+          </a>
+        </div>
+      </header>
+
+      <article class="docs-prose mt-10">
+        <section aria-labelledby="covenant">
+          <h2 id="covenant">Open-source covenant</h2>
+          <p>
+            Every Vulnfrog software feature is licensed under Apache-2.0, forever. There is one self-hosted build with
+            complete feature parity and zero feature paywalls.
+          </p>
+          <p>Shipped in v0.20.0:</p>
+          <ul>
+            <li>OIDC SSO, RBAC, and multi-workspace isolation.</li>
+            <li>FIPS 140-3 Go module builds.</li>
+            <li>SHA-256 governance audit chain.</li>
+            <li>Pure-Go eBPF runtime detection and KEV/EPSS triage.</li>
+            <li>Signed offline bundles.</li>
+            <li>CycloneDX 1.6 CBOM.</li>
+            <li>NIST, FedRAMP, STIG, OSCAL, and POA&amp;M compliance.</li>
+            <li>Verified remediation proofs.</li>
+            <li>MCP tools and events.</li>
+          </ul>
+          <p>
+            Future software capabilities, if implemented, remain Apache-2.0 with zero feature paywalls. This includes
+            capabilities such as SAML, SCIM, or HA clustering, which are not shipped in v0.20.0.
+          </p>
+          <p>
+            The only potential future commercial offering is an optional hosted or managed solution for teams that
+            prefer not to run infrastructure themselves.
+          </p>
+          <p>
+            Stewardship is inbound equals outbound under Section 5 of the Apache License 2.0, with no proprietary
+            relicensing CLA. Going forward we encourage a DCO <code>Signed-off-by</code> sign-off in commits. The full
+            commitment is in{" "}
+            <a href={`${REPO_URL}/blob/main/CORE-COMMITMENT.md`}>CORE-COMMITMENT.md</a>.
+          </p>
+        </section>
+
+        <section aria-labelledby="architecture">
+          <h2 id="architecture">Security architecture and threat model</h2>
+
+          <h3>Read-only monitoring daemon, zero Hub-to-Host RCE</h3>
+          <p>
+            <code>vulnfrog-agent run</code> is strictly read-only toward monitored workloads and host configuration. It
+            is outbound-only: no listening ports, no remote command execution API, and no Hub-to-Host push channel.
+            Packaged systemd units enforce <code>ProtectSystem=strict</code> and <code>NoNewPrivileges=true</code> and
+            designate <code>/var/lib/vulnfrog-agent</code> for persistent state. <code>PrivateTmp=true</code> leaves
+            private temporary directories writable; the optional eBPF drop-in adds <code>CAP_BPF</code> and{" "}
+            <code>CAP_PERFMON</code>.
+          </p>
+          <p>
+            Privileged operator-initiated install and upgrade paths are a separate trust boundary:{" "}
+            <code>/install.sh</code>, <code>vulnfrog enroll ssh</code>, and <code>vulnfrog-agent upgrade</code> without{" "}
+            <code>--verify-signature</code> or an independent <code>--sha256</code> check.
+          </p>
+
+          <h3>Prompt-injection boundary</h3>
+          <p>
+            <code>ValidatePromptTemplate</code> permits only 6 trusted, server-controlled placeholders:{" "}
+            <code>{"{{case_id}}"}</code>, <code>{"{{resource_uri}}"}</code>, <code>{"{{severity}}"}</code>,{" "}
+            <code>{"{{event}}"}</code>, <code>{"{{workspace_id}}"}</code>, and <code>{"{{mcp_resource}}"}</code>.
+            Wakeup MCP tokens are case-scoped, read-only, non-refreshable, hard-capped at 15 minutes, denied{" "}
+            <code>tools/call</code>, and revalidated on every request.
+          </p>
+
+          <h3>Tamper-evident audit chain and signed artifacts</h3>
+          <p>
+            The per-workspace SHA-256 <code>governance_chain</code> stores IDs, timestamps, sequence numbers, and three
+            32-byte hashes. The scrubbed delivery outbox clears payloads on log-store <code>Append</code>. Offline
+            bundles are signed with an ECDSA P-256 private key and verified against a PEM keyring of 1 to 16 public keys
+            matched by <code>key_id</code>, with optional <code>offline_bundle_max_age</code> freshness enforcement;
+            supplied air-gap bundles require signature verification, while unsigned online bundles remain supported with
+            warnings. Verified remediation closure proofs use <code>ECDSA-P256-SHA256-DER</code> and the{" "}
+            <code>vulnfrog.proof.v1\x00</code> domain separator, verifiable offline with{" "}
+            <code>vulnfrog cases verify-proof --proof file.json --pubkey key.pem</code>.
+          </p>
+
+          <h3>SSRF-pinned egress and OAuth/OIDC</h3>
+          <p>
+            Shared <code>netutil.DefaultWebhookEgressPolicy</code> pins resolved IPs and blocks cloud metadata and
+            link-local addresses for webhooks, wakeups, OIDC, and SMTP. It permits private and loopback internal
+            targets; advisory and log-store transports are separate. OAuth uses 2.1-style PKCE, RFC 8628-based Device
+            Flow, pure-Go OIDC SSO with fail-closed built-in role reconciliation, and transactional RBAC privilege
+            ceilings.
+          </p>
+
+          <p>
+            Read the full <a href={`${REPO_URL}/blob/main/THREAT_MODEL.md`}>THREAT_MODEL.md</a> and the{" "}
+            <a href="/docs/security-audit">v0.20.0 security audit</a>.
+          </p>
+        </section>
+
+        <section aria-labelledby="verify">
+          <h2 id="verify">Verify the supply chain</h2>
+          <p>
+            Release asset commands below run from the directory holding your downloaded GitHub Release files. Source
+            checkout commands run from the root of a clean repository checkout.
+          </p>
+
+          <h3>Cosign signature and SHA256SUMS (downloaded release directory)</h3>
+          <p>
+            <code>SHA256SUMS</code> is signed during the release workflow with keyless Cosign signing. Verify the
+            signature first, then check your downloaded files against the checksum file:
+          </p>
+          <DocsCodeBlock label="Verify SHA256SUMS">
+            <pre tabindex="0"><code>cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  SHA256SUMS \
+  && sha256sum --check --ignore-missing SHA256SUMS</code></pre>
+          </DocsCodeBlock>
+
+          <h3>SLSA v1.0 Build L2 provenance (downloaded release directory)</h3>
+          <p>
+            Binaries and GHCR images receive SLSA v1.0 Build L2 provenance generated by{" "}
+            <code>actions/attest-build-provenance</code>. Verify against a versioned tag such as <code>0.20.0</code> or
+            an immutable <code>@sha256:...</code> digest, not <code>:latest</code>:
+          </p>
+          <DocsCodeBlock label="Verify build provenance">
+            <pre tabindex="0"><code>gh attestation verify --repo lilfrogdev/vulnfrog ./vulnfrog-linux-amd64 \
+  && gh attestation verify --repo lilfrogdev/vulnfrog \
+    --predicate-type https://slsa.dev/provenance/v1 \
+    oci://ghcr.io/lilfrogdev/vulnfrog:0.20.0</code></pre>
+          </DocsCodeBlock>
+          <p>
+            SLSA v1.0 Build L3 requires isolated builds and unforgeable provenance (for example via a trusted reusable
+            builder workflow) and is not claimed.
+          </p>
+
+          <h3>CycloneDX 1.6 SBOMs (downloaded release directory)</h3>
+          <p>
+            Every release binary ships with a deterministic CycloneDX 1.6 SBOM named{" "}
+            <code>{"<binary>.cdx.json"}</code>, covered by <code>SHA256SUMS</code>. List its components:
+          </p>
+          <DocsCodeBlock label="Inspect SBOM components">
+            <pre tabindex="0"><code>jq '.components[].name' vulnfrog-linux-amd64.cdx.json</code></pre>
+          </DocsCodeBlock>
+
+          <h3>Reproducible Go binaries (repository root)</h3>
+          <p>
+            From the repository root, run <code>make verify-reproducible</code> (or{" "}
+            <code>./scripts/verify-reproducible.sh</code> directly) to build the same target twice in clean directories
+            and compare SHA-256 digests:
+          </p>
+          <DocsCodeBlock label="Verify reproducible build">
+            <pre tabindex="0"><code>make verify-reproducible</code></pre>
+          </DocsCodeBlock>
+          <p>
+            The check compares two clean local builds for the selected <code>GOOS</code>/<code>GOARCH</code> target
+            under Go 1.26.12, <code>CGO_ENABLED=0</code>, <code>GOFIPS140=v1.0.0</code>, and{" "}
+            <code>-trimpath -buildvcs=false</code>. <code>.deb</code>/<code>.rpm</code> archive metadata and container
+            image layers are outside the byte-identical claim.
+          </p>
+
+          <h3>OpenVEX v0.2.0 policy (repository root)</h3>
+          <p>
+            Human-reviewed VEX statements live in <code>security/vex.json</code>. A{" "}
+            <code>{"vulnfrog_<version>.openvex.json"}</code> file is emitted only when reviewed statements apply to
+            release PURLs, and is never fabricated or emitted empty. v0.20.0 has 0 statements, so no{" "}
+            <code>.openvex.json</code> file is emitted for v0.20.0. Inspect the source count from the repository root:
+          </p>
+          <DocsCodeBlock label="Check OpenVEX source statements">
+            <pre tabindex="0"><code>jq '.statements | length' security/vex.json</code></pre>
+          </DocsCodeBlock>
+        </section>
+
+        <section aria-labelledby="fips">
+          <h2 id="fips">FIPS 140-3 cryptographic module</h2>
+          <p>
+            Official releases compile with <code>CGO_ENABLED=0 GOFIPS140=v1.0.0</code> using the CMVP-validated Go
+            Cryptographic Module v1.0.0 (NIST CMVP Certificate #5247).
+          </p>
+          <p>
+            Default production runtime mode is <code>GODEBUG=fips140=on</code>. <code>GODEBUG=fips140=only</code> is
+            Go's strict testing and assessment mode retained in CI and release test gates;{" "}
+            <code>GODEBUG=fips140=off</code> disables runtime FIPS mode.
+          </p>
+          <blockquote>
+            <p>
+              <strong>Scope of validation:</strong> CMVP validation applies to the Go Cryptographic Module under its
+              Security Policy, not an independent FIPS certification of Vulnfrog itself.
+            </p>
+          </blockquote>
+        </section>
+
+        <section aria-labelledby="telemetry">
+          <h2 id="telemetry">Zero-telemetry proof</h2>
+          <p>Vulnfrog has zero vendor telemetry and zero SaaS phone-home. Run the Linux proof:</p>
+          <DocsCodeBlock label="Run egress proof">
+            <pre tabindex="0"><code>bash bench/egress-proof.sh --require-enforcement</code></pre>
+          </DocsCodeBlock>
+          <p>
+            On Linux, <code>bench/egress-proof.sh</code> traces <code>socket</code>, <code>close</code>,{" "}
+            <code>connect</code>, <code>sendto</code>, <code>sendmsg</code>, and process syscalls with{" "}
+            <code>strace</code>, and isolates inside a route-less network namespace via <code>unshare -rn</code> when
+            user namespaces are available. It covers signed-bundle air-gap server and{" "}
+            <code>vulnfrog-agent scan --submit</code> scenarios with logs, runtime collection, and TLS probes disabled,
+            enforcing a loopback-only allowlist plus a <code>198.51.100.1:443</code> positive control.
+          </p>
+          <p>
+            Default network behavior outside <code>airgap_mode: true</code> is explicit too: the server queries{" "}
+            <code>api.osv.dev</code> with package names, versions, and ecosystems, fetches the CISA KEV catalog, and
+            queries FIRST EPSS by CVE ID. Setting <code>airgap_mode: true</code> disables all outbound advisory
+            lookups. See <a href="/docs/evidence/egress-and-benchmarks">Egress proof and benchmarks</a> for scope and
+            limits.
+          </p>
+        </section>
+
+        <section aria-labelledby="disclosure">
+          <h2 id="disclosure">Responsible disclosure</h2>
+          <p>
+            This section is the policy destination referenced by{" "}
+            <a href="/.well-known/security.txt"><code>/.well-known/security.txt</code></a>.
+          </p>
+          <p>
+            Report vulnerabilities privately to <a href="mailto:team@vulnfrog.com">team@vulnfrog.com</a> or through{" "}
+            <a href={`${REPO_URL}/security/advisories/new`}>GitHub Security Advisories</a>. Please do not open a public
+            GitHub issue for a security report.
+          </p>
+          <p>Please include:</p>
+          <ul>
+            <li>The affected component and version.</li>
+            <li>Reproduction steps or a proof of concept.</li>
+            <li>Impact and any suggested mitigation.</li>
+          </ul>
+          <p>
+            <strong>Supported versions:</strong> security fixes are released for the latest minor/patch release on{" "}
+            <code>main</code>.
+          </p>
+          <p>
+            <strong>Response timeline:</strong> we acknowledge reports within 48 hours of receipt, then work with the
+            reporter to verify impact, ship a coordinated fix, and coordinate disclosure.
+          </p>
+          <p>
+            <strong>Good-faith research:</strong> we will not pursue legal action against researchers who report
+            vulnerabilities in good faith without exploiting production systems or accessing data belonging to others.
+          </p>
+          <p>
+            Machine-readable contact details are in{" "}
+            <a href="/.well-known/security.txt"><code>/.well-known/security.txt</code></a>. The full policy is in{" "}
+            <a href={`${REPO_URL}/blob/main/SECURITY.md`}>SECURITY.md</a>.
+          </p>
+        </section>
+      </article>
+    </div>
+  </main>
+
+  <FrogFooter
+    client:visible
+    name="Vulnfrog"
+    tagline="Open-source server security, built for the agents you already use."
+    columns={FOOTER_COLUMNS}
+    note="© 2026 Vulnfrog · Open source under"
+    licenseLabel="Apache-2.0"
+    licenseHref={`${REPO_URL}/blob/main/LICENSE`}
+    rightNote="No cookies · Zero telemetry"
+  />
+</BaseLayout>
