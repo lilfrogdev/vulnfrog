@@ -2008,6 +2008,8 @@ func TestWaitForHostSnapshotPreservesBriefOnEnrichmentTimeout(t *testing.T) {
 	var attackPathsCalled atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/warmup":
+			w.WriteHeader(http.StatusNoContent)
 		case "/api/v1/hosts/hst_1":
 			_ = json.NewEncoder(w).Encode(HostDetailResponse{
 				Host: models.Host{
@@ -2039,8 +2041,14 @@ func TestWaitForHostSnapshotPreservesBriefOnEnrichmentTimeout(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	if resp, err := srv.Client().Get(srv.URL + "/warmup"); err != nil {
+		t.Fatalf("warmup TLS connection: %v", err)
+	} else {
+		_ = resp.Body.Close()
+	}
+
 	client := newHubClient(srv.URL, "vfk_test", srv.Client())
-	observed, status, hostID, brief := waitForHostSnapshotAndBrief(context.Background(), client, "hst_1", nil, 60*time.Millisecond, nil)
+	observed, status, hostID, brief := waitForHostSnapshotAndBrief(context.Background(), client, "hst_1", nil, 250*time.Millisecond, nil)
 	if !observed || status != "observed" || hostID != "hst_1" {
 		t.Fatalf("unexpected wait result: observed=%t status=%q hostID=%q", observed, status, hostID)
 	}
