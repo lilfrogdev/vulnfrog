@@ -1,6 +1,15 @@
 package api
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,6 +21,8 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
+	"github.com/lilfrogdev/vulnfrog/internal/releaseverify"
 )
 
 const (
@@ -656,10 +667,11 @@ func TestInstallScriptReplaceDetectsTLS13Forms(t *testing.T) {
 func TestInstallScriptReplaceTLSDetectionFailsClosed(t *testing.T) {
 	t.Parallel()
 	invalid := []struct {
-		name, yaml string
+		name, yaml, want string
+		explicitOK       bool
 	}{
-		{"unrecognized value", "server_url: \"https://custom.example.com\"\ntls_min_version: \"1.4\"\n"},
-		{"unterminated quote", "server_url: \"https://custom.example.com\"\ntls_min_version: \"1.3\n"},
+		{"unrecognized value", "server_url: \"https://custom.example.com\"\ntls_min_version: \"1.4\"\n", "unable to determine existing tls_min_version", true},
+		{"unterminated quote", "server_url: \"https://custom.example.com\"\ntls_min_version: \"1.3\n", "unable to safely inspect existing upgrade policy", false},
 	}
 	for _, cfgCase := range invalid {
 		for _, pathCase := range preservationPaths {
@@ -672,8 +684,8 @@ func TestInstallScriptReplaceTLSDetectionFailsClosed(t *testing.T) {
 				if err == nil {
 					t.Fatalf("expected replace to fail closed\n%s", out)
 				}
-				if !strings.Contains(out, "unable to determine existing tls_min_version") {
-					t.Fatalf("missing fail-closed error:\n%s", out)
+				if !strings.Contains(out, cfgCase.want) {
+					t.Fatalf("missing fail-closed error %q:\n%s", cfgCase.want, out)
 				}
 				assertPreservationFile(t, h.configFile, cfgCase.yaml)
 				if _, err := os.Stat(h.configFile + ".bak"); !os.IsNotExist(err) {
@@ -684,6 +696,16 @@ func TestInstallScriptReplaceTLSDetectionFailsClosed(t *testing.T) {
 				seedExistingPreservationHost(t, explicit)
 				writePreservationFile(t, explicit.configFile, cfgCase.yaml, 0o600)
 				out, err = runReplaceInstall(t, explicit, pathCase.path(explicit), "--tls-min-version", "1.3")
+				if !cfgCase.explicitOK {
+					if err == nil || !strings.Contains(out, cfgCase.want) {
+						t.Fatalf("expected explicit replace to fail closed with %q: err=%v\n%s", cfgCase.want, err, out)
+					}
+					assertPreservationFile(t, explicit.configFile, cfgCase.yaml)
+					if _, err := os.Stat(explicit.configFile + ".bak"); !os.IsNotExist(err) {
+						t.Fatalf("failed explicit replace created backup: %v", err)
+					}
+					return
+				}
 				if err != nil {
 					t.Fatalf("explicit --tls-min-version failed: %v\n%s", err, out)
 				}
@@ -710,7 +732,7 @@ func TestInstallScriptReplaceTLSDetectionFailsClosedOnMergeFallback(t *testing.T
 	seedExistingPreservationHost(t, h)
 	writePreservationFile(t, h.configFile, mergeYAML, 0o600)
 	out, err := runReplaceInstall(t, h, h.restrictedPath())
-	if err == nil || !strings.Contains(out, "unable to determine existing tls_min_version") {
+	if err == nil || !strings.Contains(out, "unable to safely inspect existing upgrade policy") {
 		t.Fatalf("expected merge fallback to fail closed: err=%v\n%s", err, out)
 	}
 	assertPreservationFile(t, h.configFile, mergeYAML)
@@ -722,19 +744,12 @@ func TestInstallScriptReplaceTLSDetectionFailsClosedOnMergeFallback(t *testing.T
 	seedExistingPreservationHost(t, explicit)
 	writePreservationFile(t, explicit.configFile, mergeYAML, 0o600)
 	out, err = runReplaceInstall(t, explicit, explicit.restrictedPath(), "--tls-min-version", "1.3")
-	if err != nil {
-		t.Fatalf("explicit --tls-min-version on merge config failed: %v\n%s", err, out)
+	if err == nil || !strings.Contains(out, "unable to safely inspect existing upgrade policy") {
+		t.Fatalf("expected explicit merge replace to fail closed: err=%v\n%s", err, out)
 	}
-	raw, err := os.ReadFile(explicit.configFile)
-	if err != nil {
-		t.Fatalf("read explicit config: %v", err)
-	}
-	cfg, err := config.ParseAgentConfigBytes(raw)
-	if err != nil {
-		t.Fatalf("parse explicit config: %v\n%s", err, raw)
-	}
-	if cfg.TLSMinVersion != "1.3" {
-		t.Fatalf("explicit tls_min_version = %q, want 1.3", cfg.TLSMinVersion)
+	assertPreservationFile(t, explicit.configFile, mergeYAML)
+	if _, err := os.Stat(explicit.configFile + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("failed explicit merge replace created backup: %v", err)
 	}
 }
 
@@ -755,7 +770,7 @@ func TestInstallScriptReplaceTLSDetectionFailsClosedOnUnsupportedAWKYAML(t *test
 			seedExistingPreservationHost(t, h)
 			writePreservationFile(t, h.configFile, cfgCase.yaml, 0o600)
 			out, err := runReplaceInstall(t, h, h.restrictedPath())
-			if err == nil || !strings.Contains(out, "unable to determine existing tls_min_version") {
+			if err == nil || !strings.Contains(out, "unable to safely inspect existing upgrade policy") {
 				t.Fatalf("expected AWK fallback to fail closed: err=%v\n%s", err, out)
 			}
 			assertPreservationFile(t, h.configFile, cfgCase.yaml)
@@ -966,4 +981,1297 @@ func TestInstallScriptFlagsRoundTripThroughInstaller(t *testing.T) {
 	if !reflect.DeepEqual(cfg.Tags, spec.Tags) || !reflect.DeepEqual(cfg.FIMPaths, *spec.FIMPaths) || !reflect.DeepEqual(cfg.CanaryPaths, *spec.CanaryPaths) || !reflect.DeepEqual(cfg.AuthLogPaths, *spec.AuthLogPaths) || !reflect.DeepEqual(cfg.AuditLogPaths, *spec.AuditLogPaths) || !reflect.DeepEqual(cfg.FirewallLogPaths, *spec.FirewallLogPaths) || !reflect.DeepEqual(cfg.TLSPaths, *spec.TLSPaths) || !reflect.DeepEqual(cfg.TLSEndpoints, *spec.TLSEndpoints) {
 		t.Fatalf("round-trip lists = tags:%v fim:%v canary:%v auth:%v audit:%v firewall:%v tlsPaths:%v tlsEndpoints:%v", cfg.Tags, cfg.FIMPaths, cfg.CanaryPaths, cfg.AuthLogPaths, cfg.AuditLogPaths, cfg.FirewallLogPaths, cfg.TLSPaths, cfg.TLSEndpoints)
 	}
+}
+
+func newAgentTLSFixtureServer(t *testing.T, routes map[string][]byte) (string, string) {
+	t.Helper()
+	tlsSrv := newTestTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, ok := routes[r.URL.Path]; ok {
+			_, _ = w.Write(body)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	return tlsSrv.URL, writeTLSCert(t, tlsSrv)
+}
+
+func newTestInstallECDSAKey(t *testing.T) (*ecdsa.PrivateKey, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ECDSA key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal ECDSA public key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	return priv, string(pemBytes)
+}
+
+func signInstallChecksums(t *testing.T, priv *ecdsa.PrivateKey, sums []byte) []byte {
+	t.Helper()
+	digest := sha256.Sum256(sums)
+	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("sign SHA256SUMS: %v", err)
+	}
+	return sig
+}
+
+func writeFakeCosign(t *testing.T, h *installHarness, logPath string) {
+	t.Helper()
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> " + shQuoteTest(logPath) + "\n" +
+		"bundle=\"\"; last=\"\"\n" +
+		"while [ $# -gt 0 ]; do\n" +
+		"  case \"$1\" in\n" +
+		"    --bundle) bundle=$2; shift 2 ;;\n" +
+		"    *) last=$1; shift ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"[ -n \"$bundle\" ] && [ -s \"$bundle\" ] && [ -s \"$last\" ] || exit 1\n" +
+		"exit 0\n"
+	writeTestExec(t, filepath.Join(h.shimDir, "cosign"), script)
+}
+
+func writeLoggingSystemctl(t *testing.T, h *installHarness, logPath string) {
+	t.Helper()
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> " + shQuoteTest(logPath) + "\n" +
+		"case \"${1:-}\" in is-active) exit 1 ;; *) exit 0 ;; esac\n"
+	writeTestExec(t, filepath.Join(h.shimDir, "systemctl"), script)
+}
+
+func installAllowedKeyPath(t *testing.T) string {
+	t.Helper()
+	bases := []string{fmt.Sprintf("/run/user/%d", os.Getuid()), "/run"}
+	for _, base := range bases {
+		dir, err := os.MkdirTemp(base, "vulnfrog-test-key-*")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return filepath.Join(dir, "release.pub")
+	}
+	t.Skip("no writable non-untrusted path for upgrade_pubkey path test")
+	return ""
+}
+
+func TestInstallScriptUpgradeUnitsMatchDeployFiles(t *testing.T) {
+	t.Parallel()
+	h := newPreservationHarness(t)
+	h.precreateToken()
+	logPath := filepath.Join(h.root, "systemctl.log")
+	writeLoggingSystemctl(t, h, logPath)
+	writeFakeCosign(t, h, filepath.Join(h.root, "cosign.log"))
+	binary := []byte("#!/bin/sh\necho auto-agent\n")
+	sums := []byte(installChecksums(binary))
+	url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+		"/SHA256SUMS":               sums,
+		"/SHA256SUMS.sigstore.json": []byte(`{"bundle":true}`),
+		"/" + testInstallAgentName:  binary,
+	})
+	out, err := h.run([]string{"--download-url", url, "--enable-auto-upgrade"}, "", caFile)
+	if err != nil {
+		t.Fatalf("auto-upgrade install failed: %v\n%s", err, out)
+	}
+	deployDir := filepath.Join("..", "..", "deploy", "systemd")
+	for _, tc := range []struct {
+		name, installed, deploy string
+	}{
+		{"service", h.upgradeUnit, "vulnfrog-agent-upgrade.service"},
+		{"timer", h.upgradeTimer, "vulnfrog-agent-upgrade.timer"},
+	} {
+		want, err := os.ReadFile(filepath.Join(deployDir, tc.deploy))
+		if err != nil {
+			t.Fatalf("read deploy %s: %v", tc.deploy, err)
+		}
+		got, err := os.ReadFile(tc.installed)
+		if err != nil {
+			t.Fatalf("read installed %s: %v", tc.name, err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("installed %s does not match deploy unit:\nwant:\n%s\ngot:\n%s", tc.name, want, got)
+		}
+		info, err := os.Stat(tc.installed)
+		if err != nil {
+			t.Fatalf("stat installed %s: %v", tc.name, err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("installed %s mode = %o, want 0644", tc.name, info.Mode().Perm())
+		}
+	}
+	if _, err := os.Stat("/run/systemd/system"); err == nil {
+		logRaw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read systemctl log: %v", err)
+		}
+		if !strings.Contains(string(logRaw), "enable --now vulnfrog-agent-upgrade.timer") {
+			t.Fatalf("systemctl log missing timer enable:\n%s", logRaw)
+		}
+	}
+	rawCfg, err := os.ReadFile(h.configFile)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	cfg, err := config.ParseAgentConfigBytes(rawCfg)
+	if err != nil {
+		t.Fatalf("parse config: %v\n%s", err, rawCfg)
+	}
+	if !cfg.AutoUpgrade {
+		t.Fatal("auto_upgrade = false, want true")
+	}
+}
+
+func TestInstallScriptInstallScriptFlagsAutoUpgradeRoundTrip(t *testing.T) {
+	t.Parallel()
+	priv, pemText := newTestInstallECDSAKey(t)
+	binary := []byte("#!/bin/sh\necho roundtrip-ecdsa\n")
+	sums := []byte(installChecksums(binary))
+	sig := signInstallChecksums(t, priv, sums)
+	spec := config.AgentProvisionSpec{
+		AutoUpgrade:     presvPtr(true),
+		AutoUpgradeWave: presvPtr("canary"),
+		UpgradePubKey:   presvPtr(pemText),
+	}
+	flags, err := InstallScriptFlags(spec)
+	if err != nil {
+		t.Fatalf("InstallScriptFlags: %v", err)
+	}
+	if !reflect.DeepEqual(flags, []string{"--enable-auto-upgrade", "--upgrade-wave 'canary'", "--upgrade-pubkey-b64 '" + base64.StdEncoding.EncodeToString([]byte(strings.TrimSpace(pemText))) + "'"}) {
+		t.Fatalf("flags = %v", flags)
+	}
+	args := installScriptFlagArgs(t, flags)
+	h := newPreservationTestHarness(t)
+	linkHarnessTool(t, h, "openssl")
+	h.precreateToken()
+	url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+		"/SHA256SUMS":              sums,
+		"/SHA256SUMS.sig":          sig,
+		"/" + testInstallAgentName: binary,
+	})
+	args = append(args, "--download-url", url)
+	out, err := h.run(args, "", caFile)
+	if err != nil {
+		t.Fatalf("inline ECDSA round-trip install failed: %v\n%s", err, out)
+	}
+	rawCfg, err := os.ReadFile(h.configFile)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	cfg, err := config.ParseAgentConfigBytes(rawCfg)
+	if err != nil {
+		t.Fatalf("parse config: %v\n%s", err, rawCfg)
+	}
+	if !cfg.AutoUpgrade || cfg.AutoUpgradeWave != "canary" || !cfg.UpgradePubKeyConfigured {
+		t.Fatalf("cfg = auto:%v wave:%q pubkeyConfigured:%v", cfg.AutoUpgrade, cfg.AutoUpgradeWave, cfg.UpgradePubKeyConfigured)
+	}
+	wantPEM := strings.TrimSpace(pemText)
+	if cfg.UpgradePubKey != wantPEM {
+		t.Fatalf("upgrade_pubkey mismatch:\nwant %q\ngot  %q", wantPEM, cfg.UpgradePubKey)
+	}
+	pub, err := keymaterial.ParsePublicKeyPEM([]byte(cfg.UpgradePubKey), "release", releaseverify.MaxReleasePubKeyBytes)
+	if err != nil {
+		t.Fatalf("ParsePublicKeyPEM: %v", err)
+	}
+	if !pub.Equal(&priv.PublicKey) {
+		t.Fatal("parsed upgrade_pubkey does not match generated key")
+	}
+
+	out, err = h.run([]string{"--download-url", url, "--upgrade"}, h.restrictedPath(), caFile)
+	if err != nil {
+		t.Fatalf("inline ECDSA preserved rerun failed: %v\n%s", err, out)
+	}
+	rawCfgAfter, err := os.ReadFile(h.configFile)
+	if err != nil {
+		t.Fatalf("read preserved config: %v", err)
+	}
+	if string(rawCfgAfter) != string(rawCfg) {
+		t.Fatalf("preserved config changed:\nbefore:\n%s\nafter:\n%s", rawCfg, rawCfgAfter)
+	}
+}
+
+func TestInstallScriptInstallScriptFlagsPathPubKeyRoundTrip(t *testing.T) {
+	t.Parallel()
+	priv, pemText := newTestInstallECDSAKey(t)
+	keyPath := installAllowedKeyPath(t)
+	if err := os.WriteFile(keyPath, []byte(pemText), 0o644); err != nil {
+		t.Fatalf("write key path: %v", err)
+	}
+	binary := []byte("#!/bin/sh\necho roundtrip-path\n")
+	sums := []byte(installChecksums(binary))
+	sig := signInstallChecksums(t, priv, sums)
+	spec := config.AgentProvisionSpec{
+		AutoUpgrade:     presvPtr(false),
+		AutoUpgradeWave: presvPtr("late"),
+		UpgradePubKey:   presvPtr(keyPath),
+	}
+	flags, err := InstallScriptFlags(spec)
+	if err != nil {
+		t.Fatalf("InstallScriptFlags: %v", err)
+	}
+	if !reflect.DeepEqual(flags, []string{"--enable-auto-upgrade=false", "--upgrade-wave 'late'", "--upgrade-pubkey '" + keyPath + "'"}) {
+		t.Fatalf("flags = %v", flags)
+	}
+	args := installScriptFlagArgs(t, flags)
+	h := newPreservationHarness(t)
+	h.precreateToken()
+	url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+		"/SHA256SUMS":              sums,
+		"/SHA256SUMS.sig":          sig,
+		"/" + testInstallAgentName: binary,
+	})
+	args = append(args, "--download-url", url)
+	out, err := h.run(args, "", caFile)
+	if err != nil {
+		t.Fatalf("path ECDSA round-trip install failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(h.upgradeTimer); !os.IsNotExist(err) {
+		t.Fatalf("upgrade timer unexpectedly installed for auto_upgrade=false: %v", err)
+	}
+	rawCfg, err := os.ReadFile(h.configFile)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	cfg, err := config.ParseAgentConfigBytes(rawCfg)
+	if err != nil {
+		t.Fatalf("parse config: %v\n%s", err, rawCfg)
+	}
+	if cfg.AutoUpgrade || cfg.AutoUpgradeWave != "late" || !cfg.UpgradePubKeyConfigured || cfg.UpgradePubKey != keyPath {
+		t.Fatalf("cfg = auto:%v wave:%q configured:%v pubkey:%q", cfg.AutoUpgrade, cfg.AutoUpgradeWave, cfg.UpgradePubKeyConfigured, cfg.UpgradePubKey)
+	}
+	rawKey, err := os.ReadFile(cfg.UpgradePubKey)
+	if err != nil {
+		t.Fatalf("read configured key path: %v", err)
+	}
+	pub, err := keymaterial.ParsePublicKeyPEM(rawKey, "release", releaseverify.MaxReleasePubKeyBytes)
+	if err != nil {
+		t.Fatalf("ParsePublicKeyPEM path: %v", err)
+	}
+	if !pub.Equal(&priv.PublicKey) {
+		t.Fatal("parsed path upgrade_pubkey does not match generated key")
+	}
+}
+
+func linkHarnessTool(t *testing.T, h *installHarness, name string) {
+	t.Helper()
+	target, err := exec.LookPath(name)
+	if err != nil {
+		t.Skipf("%s is required for this test: %v", name, err)
+	}
+	dest := filepath.Join(h.toolDir, name)
+	if _, err := os.Lstat(dest); err == nil {
+		return
+	}
+	if err := os.Symlink(target, dest); err != nil {
+		t.Fatalf("symlink %s into tool dir: %v", name, err)
+	}
+}
+
+func TestInstallScriptPreservedPinAndMandatoryVerification(t *testing.T) {
+	t.Parallel()
+	priv, pemText := newTestInstallECDSAKey(t)
+	binary := []byte("#!/bin/sh\necho preserved-agent\n")
+	sums := []byte(installChecksums(binary))
+	sig := signInstallChecksums(t, priv, sums)
+	base64Sig := []byte(base64.StdEncoding.EncodeToString(sig))
+
+	seedPinConfig := func(h *installHarness, pemValue string) {
+		h.precreateToken()
+		indented := "    " + strings.ReplaceAll(strings.TrimSpace(pemValue), "\n", "\n    ")
+		writePreservationFile(t, h.configFile, "server_url: \"https://custom.example.com\"\nagent:\n  auto_upgrade: false\n  upgrade_pubkey: |-\n"+indented+"\n", 0o600)
+		writePreservationFile(t, h.binPath, "#!/bin/sh\necho old\n", 0o755)
+	}
+
+	for _, tc := range []struct {
+		name string
+		sig  []byte
+	}{
+		{"raw-der-signature", sig},
+		{"base64-signature", base64Sig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newPreservationTestHarness(t)
+			linkHarnessTool(t, h, "openssl")
+			seedPinConfig(h, pemText)
+			url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+				"/SHA256SUMS":              sums,
+				"/SHA256SUMS.sig":          tc.sig,
+				"/" + testInstallAgentName: binary,
+			})
+			out, err := h.run([]string{"--download-url", url, "--upgrade"}, h.restrictedPath(), caFile)
+			if err != nil {
+				t.Fatalf("preserved pin upgrade failed: %v\n%s", err, out)
+			}
+			assertPreservationFile(t, h.binPath, string(binary))
+			rawCfg, err := os.ReadFile(h.configFile)
+			if err != nil {
+				t.Fatalf("read preserved config: %v", err)
+			}
+			if !strings.Contains(string(rawCfg), "upgrade_pubkey: |-") {
+				t.Fatalf("preserved config lost pin:\n%s", rawCfg)
+			}
+			cfg, err := config.ParseAgentConfigBytes(rawCfg)
+			if err != nil {
+				t.Fatalf("parse preserved config: %v\n%s", err, rawCfg)
+			}
+			if !cfg.UpgradePubKeyConfigured || cfg.UpgradePubKey != strings.TrimSpace(pemText) {
+				t.Fatalf("preserved pin changed: configured=%v pubkey=%q", cfg.UpgradePubKeyConfigured, cfg.UpgradePubKey)
+			}
+		})
+	}
+
+	t.Run("existing pin rejects skip-checksum and sha256", func(t *testing.T) {
+		t.Parallel()
+		for _, args := range [][]string{
+			{"--download-url", "https://dl.example.com", "--upgrade", "--skip-checksum"},
+			{"--download-url", "https://dl.example.com", "--upgrade", "--sha256", sha256Hex(binary)},
+		} {
+			h := newPreservationHarness(t)
+			seedPinConfig(h, pemText)
+			out, err := h.run(args, "", "")
+			if err == nil {
+				t.Fatalf("expected mandatory verification rejection for %v:\n%s", args, out)
+			}
+			if !strings.Contains(out, "cannot be combined") {
+				t.Fatalf("missing mandatory verification rejection for %v:\n%s", args, out)
+			}
+		}
+	})
+
+	t.Run("cosign substitution prohibited for ECDSA pin", func(t *testing.T) {
+		t.Parallel()
+		h := newPreservationTestHarness(t)
+		seedPinConfig(h, pemText)
+		cosignLog := filepath.Join(h.root, "cosign.log")
+		writeFakeCosign(t, h, cosignLog)
+		url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+			"/SHA256SUMS":               sums,
+			"/SHA256SUMS.sig":           []byte("not-a-valid-signature"),
+			"/SHA256SUMS.sigstore.json": []byte(`{"bundle":true}`),
+			"/" + testInstallAgentName:  binary,
+		})
+		out, err := h.run([]string{"--download-url", url, "--upgrade"}, "", caFile)
+		if err == nil || !strings.Contains(out, "ECDSA signature verification failed") {
+			t.Fatalf("expected ECDSA failure without cosign fallback: err=%v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.binPath, "#!/bin/sh\necho old\n")
+		if _, statErr := os.Stat(cosignLog); statErr == nil {
+			t.Fatalf("cosign was invoked despite ECDSA pin:\n%s", mustReadFile(t, cosignLog))
+		}
+	})
+
+	t.Run("preserved auto_upgrade requires cosign", func(t *testing.T) {
+		t.Parallel()
+		h := newPreservationTestHarness(t)
+		h.precreateToken()
+		writePreservationFile(t, h.configFile, "server_url: \"https://custom.example.com\"\nauto_upgrade: true\n", 0o600)
+		writePreservationFile(t, h.binPath, "#!/bin/sh\necho old\n", 0o755)
+		out, err := h.run([]string{"--download-url", "https://dl.example.com", "--upgrade"}, h.restrictedPath(), "")
+		if err == nil || !strings.Contains(out, "cosign") {
+			t.Fatalf("expected preserved auto_upgrade to require cosign: err=%v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.binPath, "#!/bin/sh\necho old\n")
+
+		writeFakeCosign(t, h, filepath.Join(h.root, "cosign.log"))
+		url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+			"/SHA256SUMS":               sums,
+			"/SHA256SUMS.sigstore.json": []byte(`{"bundle":true}`),
+			"/" + testInstallAgentName:  binary,
+		})
+		out, err = h.run([]string{"--download-url", url, "--upgrade"}, "", caFile)
+		if err != nil {
+			t.Fatalf("preserved auto_upgrade with cosign failed: %v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.binPath, string(binary))
+	})
+}
+
+func mustReadFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func TestInstallScriptRejectsMandatoryBypassOnFreshInstall(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"auto with skip-checksum", []string{"--enable-auto-upgrade", "--skip-checksum"}},
+		{"auto with sha256", []string{"--enable-auto-upgrade", "--sha256", strings.Repeat("a", 64)}},
+		{"pubkey with skip-checksum", []string{"--upgrade-pubkey", "/etc/vulnfrog/release.pub", "--skip-checksum"}},
+		{"pubkey with sha256", []string{"--upgrade-pubkey", "/etc/vulnfrog/release.pub", "--sha256", strings.Repeat("a", 64)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newInstallHarness(t)
+			h.precreateToken()
+			args := append([]string{"--download-url", "https://dl.example.com"}, tc.args...)
+			out, err := h.run(args, "", "")
+			if err == nil || !strings.Contains(out, "cannot be combined") {
+				t.Fatalf("expected rejection for %v: err=%v\n%s", tc.args, err, out)
+			}
+		})
+	}
+}
+
+func TestInstallScriptUpgradeTimerPreserveDisableUninstallAndPurgeLock(t *testing.T) {
+	t.Parallel()
+	binary := []byte("#!/bin/sh\necho timer-agent\n")
+	sums := []byte(installChecksums(binary))
+	url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+		"/SHA256SUMS":               sums,
+		"/SHA256SUMS.sigstore.json": []byte(`{"bundle":true}`),
+		"/" + testInstallAgentName:  binary,
+	})
+	h := newPreservationHarness(t)
+	h.precreateToken()
+	logPath := filepath.Join(h.root, "systemctl.log")
+	writeLoggingSystemctl(t, h, logPath)
+	writeFakeCosign(t, h, filepath.Join(h.root, "cosign.log"))
+
+	out, err := h.run([]string{"--download-url", url, "--enable-auto-upgrade"}, "", caFile)
+	if err != nil {
+		t.Fatalf("auto install failed: %v\n%s", err, out)
+	}
+	customTimer := "# custom timer remains\n"
+	customUnit := "# custom unit remains\n"
+	writePreservationFile(t, h.upgradeTimer, customTimer, 0o644)
+	writePreservationFile(t, h.upgradeUnit, customUnit, 0o644)
+	out, err = h.run([]string{"--download-url", url, "--upgrade"}, "", caFile)
+	if err != nil {
+		t.Fatalf("preserve rerun failed: %v\n%s", err, out)
+	}
+	assertPreservationFile(t, h.upgradeTimer, customTimer)
+	assertPreservationFile(t, h.upgradeUnit, customUnit)
+
+	replaceURL, replaceCA := newPreservationAgentServer(t, binary)
+	out, err = h.run([]string{"--download-url", replaceURL, "--replace-agent-config"}, "", replaceCA)
+	if err == nil || !strings.Contains(out, "unable to download") {
+		t.Fatalf("expected unsigned replace on auto-upgrade host to fail closed: err=%v\n%s", err, out)
+	}
+	assertPreservationFile(t, h.upgradeTimer, customTimer)
+	assertPreservationFile(t, h.upgradeUnit, customUnit)
+
+	signedURL, signedCA := newAgentTLSFixtureServer(t, map[string][]byte{
+		"/SHA256SUMS":               sums,
+		"/SHA256SUMS.sigstore.json": []byte(`{"bundle":true}`),
+		"/" + testInstallAgentName:  binary,
+	})
+	out, err = h.run([]string{"--download-url", signedURL, "--replace-agent-config"}, "", signedCA)
+	if err != nil {
+		t.Fatalf("signed replace install failed: %v\n%s", err, out)
+	}
+	for _, path := range []string{h.upgradeUnit, h.upgradeTimer} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists after replace without auto-upgrade: %v", path, err)
+		}
+	}
+	rawCfg, err := os.ReadFile(h.configFile)
+	if err != nil {
+		t.Fatalf("read replaced config: %v", err)
+	}
+	cfg, err := config.ParseAgentConfigBytes(rawCfg)
+	if err != nil {
+		t.Fatalf("parse replaced config: %v\n%s", err, rawCfg)
+	}
+	if cfg.AutoUpgrade {
+		t.Fatalf("auto_upgrade = true after disabling replace:\n%s", rawCfg)
+	}
+	if _, err := os.Stat("/run/systemd/system"); err == nil {
+		logRaw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read systemctl log: %v", err)
+		}
+		if !strings.Contains(string(logRaw), "stop vulnfrog-agent-upgrade.timer") || !strings.Contains(string(logRaw), "disable vulnfrog-agent-upgrade.timer") {
+			t.Fatalf("systemctl log missing timer stop/disable:\n%s", logRaw)
+		}
+	}
+
+	lockPath := filepath.Join(h.upgradeStateDir, "upgrade.lock")
+	beforeInfo, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatalf("stat upgrade lock before uninstall: %v", err)
+	}
+	writePreservationFile(t, filepath.Join(h.upgradeStateDir, "state.json"), "{}", 0o600)
+	writePreservationFile(t, filepath.Join(h.upgradeStateDir, "cosign-cache", "entry"), "cached", 0o600)
+	writePreservationFile(t, h.binPath+".prev", "prev", 0o755)
+	writePreservationFile(t, h.binPath+".tmp.12345", "tmp", 0o755)
+	writePreservationFile(t, h.upgradeUnit, customUnit, 0o644)
+	writePreservationFile(t, h.upgradeTimer, customTimer, 0o644)
+
+	out, err = h.run([]string{"--uninstall", "--purge"}, "", "")
+	if err != nil {
+		t.Fatalf("uninstall --purge failed: %v\n%s", err, out)
+	}
+	for _, path := range []string{h.binPath, h.binPath + ".prev", h.binPath + ".tmp.12345", h.upgradeUnit, h.upgradeTimer, h.configFile, filepath.Join(h.upgradeStateDir, "state.json")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists after uninstall --purge: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.upgradeStateDir, "cosign-cache")); !os.IsNotExist(err) {
+		t.Fatalf("cosign-cache still exists after uninstall --purge: %v", err)
+	}
+	afterInfo, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatalf("stat upgrade lock after uninstall: %v", err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatal("upgrade.lock inode changed or was unlinked by --purge")
+	}
+}
+
+func detectExistingUpgradePolicyForTest(t *testing.T, yamlText string, restricted bool) (string, error) {
+	t.Helper()
+	h := newInstallHarness(t)
+	raw, err := os.ReadFile(h.scriptPath)
+	if err != nil {
+		t.Fatalf("read harness script: %v", err)
+	}
+	script := string(raw)
+	marker := "SERVER_URL=$DEFAULT_SERVER_URL"
+	idx := strings.Index(script, marker)
+	if idx < 0 {
+		t.Fatal("harness script missing main entry marker")
+	}
+	script = script[:idx] + "detect_existing_upgrade_policy \"$1\"\n"
+	if err := os.WriteFile(h.scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("write detector script: %v", err)
+	}
+	configPath := filepath.Join(h.root, "policy.yaml")
+	writePreservationFile(t, configPath, yamlText, 0o600)
+	path := h.normalPath()
+	if restricted {
+		path = h.restrictedPath()
+	}
+	return h.run([]string{configPath}, path, "")
+}
+
+func TestInstallScriptExistingUpgradePolicyDetection(t *testing.T) {
+	t.Parallel()
+	pemBlock := "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----"
+	cases := []struct {
+		name, yaml, pyWant, awkWant string
+		pyOK, awkOK                 bool
+	}{
+		{
+			name:    "multi-line auto_upgrade true",
+			yaml:    "auto_upgrade:\n  true\n",
+			pyOK:    true,
+			pyWant:  "auto=1\npubkey=none",
+			awkOK:   true,
+			awkWant: "auto=1\npubkey=none",
+		},
+		{
+			name:    "inline literal block pem",
+			yaml:    "upgrade_pubkey: |-\n  -----BEGIN PUBLIC KEY-----\n  AAAA\n  -----END PUBLIC KEY-----\n",
+			pyOK:    true,
+			pyWant:  "auto=0\npubkey=pem\n" + pemBlock,
+			awkOK:   true,
+			awkWant: "auto=0\npubkey=pem\n" + pemBlock,
+		},
+		{
+			name:    "flow mapping quoted paths",
+			yaml:    "agent: {auto_upgrade: true, upgrade_pubkey: \"/etc/vulnfrog key/release.pub\"}\n",
+			pyOK:    true,
+			pyWant:  "auto=1\npubkey=path\n/etc/vulnfrog key/release.pub",
+			awkOK:   true,
+			awkWant: "auto=1\npubkey=path\n/etc/vulnfrog key/release.pub",
+		},
+		{
+			name:    "next line quoted path",
+			yaml:    "agent:\n  upgrade_pubkey:\n    \"/etc/vulnfrog key/release.pub\"\n",
+			pyOK:    true,
+			pyWant:  "auto=0\npubkey=path\n/etc/vulnfrog key/release.pub",
+			awkOK:   true,
+			awkWant: "auto=0\npubkey=path\n/etc/vulnfrog key/release.pub",
+		},
+		{
+			name:   "unquoted path with space",
+			yaml:   "upgrade_pubkey: /etc/vulnfrog key/release.pub\n",
+			pyOK:   true,
+			pyWant: "auto=0\npubkey=path\n/etc/vulnfrog key/release.pub",
+			awkOK:  false,
+		},
+		{
+			name:  "merge key anchor",
+			yaml:  "defaults: &d\n  auto_upgrade: true\nagent:\n  <<: *d\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "alias value",
+			yaml:  "agent:\n  auto_upgrade: *d\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "invalid yaml flow",
+			yaml:  "agent: [unclosed\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "quoted auto_upgrade string",
+			yaml:  "auto_upgrade: \"true\"\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "non-string upgrade_pubkey list",
+			yaml:  "upgrade_pubkey: [a, b]\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "numeric upgrade_pubkey",
+			yaml:  "upgrade_pubkey: 12345\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "duplicate auto_upgrade",
+			yaml:  "auto_upgrade: true\nauto_upgrade: false\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:    "bom prefixed auto_upgrade true",
+			yaml:    "\ufeffauto_upgrade: true\n",
+			pyOK:    true,
+			pyWant:  "auto=1\npubkey=none",
+			awkOK:   true,
+			awkWant: "auto=1\npubkey=none",
+		},
+		{
+			name:    "bom prefixed upgrade_pubkey",
+			yaml:    "\ufeffupgrade_pubkey: /etc/vulnfrog/release.pub\n",
+			pyOK:    true,
+			pyWant:  "auto=0\npubkey=path\n/etc/vulnfrog/release.pub",
+			awkOK:   true,
+			awkWant: "auto=0\npubkey=path\n/etc/vulnfrog/release.pub",
+		},
+		{
+			name:    "bom prefixed nested agent policy",
+			yaml:    "\ufeffagent:\n  auto_upgrade: True\n  upgrade_pubkey: \"/etc/vulnfrog/release.pub\"\n",
+			pyOK:    true,
+			pyWant:  "auto=1\npubkey=path\n/etc/vulnfrog/release.pub",
+			awkOK:   true,
+			awkWant: "auto=1\npubkey=path\n/etc/vulnfrog/release.pub",
+		},
+		{
+			name:  "duplicate upgrade_pubkey",
+			yaml:  "upgrade_pubkey: /etc/a.pub\nupgrade_pubkey: /etc/b.pub\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "duplicate nested auto_upgrade",
+			yaml:  "agent:\n  auto_upgrade: false\n  auto_upgrade: true\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "duplicate unrelated key",
+			yaml:  "server_url: https://a.example\ntags:\n  env: a\n  env: b\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "auto_upgrade yes rejected",
+			yaml:  "auto_upgrade: yes\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "auto_upgrade on rejected",
+			yaml:  "auto_upgrade: on\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:  "auto_upgrade mixed case rejected",
+			yaml:  "auto_upgrade: tRuE\n",
+			pyOK:  false,
+			awkOK: false,
+		},
+		{
+			name:    "auto_upgrade TRUE accepted",
+			yaml:    "auto_upgrade: TRUE\n",
+			pyOK:    true,
+			pyWant:  "auto=1\npubkey=none",
+			awkOK:   true,
+			awkWant: "auto=1\npubkey=none",
+		},
+		{
+			name:    "auto_upgrade False accepted",
+			yaml:    "auto_upgrade: False\n",
+			pyOK:    true,
+			pyWant:  "auto=0\npubkey=none",
+			awkOK:   true,
+			awkWant: "auto=0\npubkey=none",
+		},
+	}
+	for _, tc := range cases {
+		for _, pathCase := range []struct {
+			name       string
+			restricted bool
+			ok         bool
+			want       string
+		}{
+			{"python", false, tc.pyOK, tc.pyWant},
+			{"awk", true, tc.awkOK, tc.awkWant},
+		} {
+			t.Run(tc.name+"-"+pathCase.name, func(t *testing.T) {
+				t.Parallel()
+				out, err := detectExistingUpgradePolicyForTest(t, tc.yaml, pathCase.restricted)
+				if pathCase.ok {
+					if err != nil {
+						t.Fatalf("detect failed: %v\n%s", err, out)
+					}
+					if got := strings.TrimRight(out, "\r\n"); got != pathCase.want {
+						t.Fatalf("detect output mismatch:\nwant %q\ngot  %q", pathCase.want, got)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("expected detector to fail closed, got:\n%s", out)
+				}
+			})
+		}
+	}
+}
+
+func TestInstallScriptReplaceConfigPreservesExistingVerificationRequirements(t *testing.T) {
+	t.Parallel()
+	oldBinary := []byte("#!/bin/sh\necho old-agent\n")
+	newBinary := []byte("#!/bin/sh\necho new-agent\n")
+
+	t.Run("existing auto_upgrade blocks unsigned replace and signed replace disables timer", func(t *testing.T) {
+		t.Parallel()
+		sums := []byte(installChecksums(newBinary))
+		oldYAML := "server_url: \"https://custom.example.com\"\nauto_upgrade:\n  true\n"
+		customTimer := "# custom timer\n"
+		customUnit := "# custom unit\n"
+		h := newPreservationTestHarness(t)
+		h.precreateToken()
+		writePreservationFile(t, h.configFile, oldYAML, 0o600)
+		writePreservationFile(t, h.binPath, string(oldBinary), 0o755)
+		writePreservationFile(t, h.upgradeTimer, customTimer, 0o644)
+		writePreservationFile(t, h.upgradeUnit, customUnit, 0o644)
+		writeFakeCosign(t, h, filepath.Join(h.root, "cosign.log"))
+
+		unsignedURL, unsignedCA := newPreservationAgentServer(t, newBinary)
+		out, err := h.run([]string{"--download-url", unsignedURL, "--replace-agent-config", "--enable-auto-upgrade=false"}, h.restrictedPath(), unsignedCA)
+		if err == nil || !strings.Contains(out, "unable to download") {
+			t.Fatalf("expected unsigned replace to fail closed: err=%v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile, oldYAML)
+		assertPreservationFile(t, h.binPath, string(oldBinary))
+		assertPreservationFile(t, h.upgradeTimer, customTimer)
+		assertPreservationFile(t, h.upgradeUnit, customUnit)
+		if _, err := os.Stat(h.configFile + ".bak"); !os.IsNotExist(err) {
+			t.Fatalf("failed replace created backup: %v", err)
+		}
+
+		signedURL, signedCA := newAgentTLSFixtureServer(t, map[string][]byte{
+			"/SHA256SUMS":               sums,
+			"/SHA256SUMS.sigstore.json": []byte(`{"bundle":true}`),
+			"/" + testInstallAgentName:  newBinary,
+		})
+		out, err = h.run([]string{"--download-url", signedURL, "--replace-agent-config", "--enable-auto-upgrade=false"}, h.restrictedPath(), signedCA)
+		if err != nil {
+			t.Fatalf("signed replace failed: %v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile+".bak", oldYAML)
+		assertPreservationFile(t, h.binPath, string(newBinary))
+		for _, path := range []string{h.upgradeUnit, h.upgradeTimer} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("%s still exists after disabling replace: %v", path, err)
+			}
+		}
+		rawCfg, err := os.ReadFile(h.configFile)
+		if err != nil {
+			t.Fatalf("read replaced config: %v", err)
+		}
+		cfg, err := config.ParseAgentConfigBytes(rawCfg)
+		if err != nil {
+			t.Fatalf("parse replaced config: %v\n%s", err, rawCfg)
+		}
+		if cfg.AutoUpgrade || cfg.UpgradePubKeyConfigured {
+			t.Fatalf("replaced config kept old policy:\n%s", rawCfg)
+		}
+	})
+
+	t.Run("existing pin enforced on replace unless explicit rotation", func(t *testing.T) {
+		t.Parallel()
+		priv1, pem1 := newTestInstallECDSAKey(t)
+		priv2, pem2 := newTestInstallECDSAKey(t)
+		sums := []byte(installChecksums(newBinary))
+		sig1 := signInstallChecksums(t, priv1, sums)
+		sig2 := signInstallChecksums(t, priv2, sums)
+		indented := "  " + strings.ReplaceAll(strings.TrimSpace(pem1), "\n", "\n  ")
+		oldYAML := "server_url: \"https://custom.example.com\"\nauto_upgrade: false\nupgrade_pubkey: |-\n" + indented + "\n"
+		seed := func(t *testing.T) *installHarness {
+			t.Helper()
+			h := newPreservationTestHarness(t)
+			linkHarnessTool(t, h, "openssl")
+			h.precreateToken()
+			writePreservationFile(t, h.configFile, oldYAML, 0o600)
+			writePreservationFile(t, h.binPath, string(oldBinary), 0o755)
+			return h
+		}
+
+		h := seed(t)
+		unsignedURL, unsignedCA := newPreservationAgentServer(t, newBinary)
+		out, err := h.run([]string{"--download-url", unsignedURL, "--replace-agent-config"}, h.restrictedPath(), unsignedCA)
+		if err == nil || !strings.Contains(out, "unable to download") {
+			t.Fatalf("expected replace without signature to fail: err=%v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile, oldYAML)
+		assertPreservationFile(t, h.binPath, string(oldBinary))
+		if _, err := os.Stat(h.configFile + ".bak"); !os.IsNotExist(err) {
+			t.Fatalf("failed replace created backup: %v", err)
+		}
+
+		h = seed(t)
+		signedURL, signedCA := newAgentTLSFixtureServer(t, map[string][]byte{
+			"/SHA256SUMS":              sums,
+			"/SHA256SUMS.sig":          sig1,
+			"/" + testInstallAgentName: newBinary,
+		})
+		out, err = h.run([]string{"--download-url", signedURL, "--replace-agent-config"}, h.restrictedPath(), signedCA)
+		if err != nil {
+			t.Fatalf("signed replace with existing pin failed: %v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile+".bak", oldYAML)
+		assertPreservationFile(t, h.binPath, string(newBinary))
+		rawCfg, err := os.ReadFile(h.configFile)
+		if err != nil {
+			t.Fatalf("read replaced config: %v", err)
+		}
+		cfg, err := config.ParseAgentConfigBytes(rawCfg)
+		if err != nil {
+			t.Fatalf("parse replaced config: %v\n%s", err, rawCfg)
+		}
+		if cfg.AutoUpgrade || cfg.UpgradePubKeyConfigured {
+			t.Fatalf("replaced config kept existing pin:\n%s", rawCfg)
+		}
+
+		b64New := base64.StdEncoding.EncodeToString([]byte(pem2))
+		h = seed(t)
+		oldSigURL, oldSigCA := newAgentTLSFixtureServer(t, map[string][]byte{
+			"/SHA256SUMS":              sums,
+			"/SHA256SUMS.sig":          sig1,
+			"/" + testInstallAgentName: newBinary,
+		})
+		out, err = h.run([]string{"--download-url", oldSigURL, "--replace-agent-config", "--upgrade-pubkey-b64", b64New}, h.restrictedPath(), oldSigCA)
+		if err == nil || !strings.Contains(out, "ECDSA signature verification failed") {
+			t.Fatalf("expected rotation to verify with new key only: err=%v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile, oldYAML)
+		assertPreservationFile(t, h.binPath, string(oldBinary))
+
+		h = seed(t)
+		newSigURL, newSigCA := newAgentTLSFixtureServer(t, map[string][]byte{
+			"/SHA256SUMS":              sums,
+			"/SHA256SUMS.sig":          sig2,
+			"/" + testInstallAgentName: newBinary,
+		})
+		out, err = h.run([]string{"--download-url", newSigURL, "--replace-agent-config", "--upgrade-pubkey-b64", b64New}, h.restrictedPath(), newSigCA)
+		if err != nil {
+			t.Fatalf("rotated pin replace failed: %v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile+".bak", oldYAML)
+		assertPreservationFile(t, h.binPath, string(newBinary))
+		rawCfg, err = os.ReadFile(h.configFile)
+		if err != nil {
+			t.Fatalf("read rotated config: %v", err)
+		}
+		cfg, err = config.ParseAgentConfigBytes(rawCfg)
+		if err != nil {
+			t.Fatalf("parse rotated config: %v\n%s", err, rawCfg)
+		}
+		if !cfg.UpgradePubKeyConfigured || cfg.UpgradePubKey != strings.TrimSpace(pem2) {
+			t.Fatalf("rotated config pubkey = %q, want new key", cfg.UpgradePubKey)
+		}
+	})
+
+	t.Run("no-download replace disables timer and pin when binary unchanged", func(t *testing.T) {
+		t.Parallel()
+		oldYAML := "server_url: \"https://custom.example.com\"\nauto_upgrade: true\nupgrade_pubkey: |-\n  -----BEGIN PUBLIC KEY-----\n  AAAA\n  -----END PUBLIC KEY-----\n"
+		customTimer := "# timer\n"
+		customUnit := "# unit\n"
+		h := newPreservationHarness(t)
+		h.precreateToken()
+		writePreservationFile(t, h.configFile, oldYAML, 0o600)
+		writePreservationFile(t, h.binPath, string(newBinary), 0o755)
+		writePreservationFile(t, h.upgradeTimer, customTimer, 0o644)
+		writePreservationFile(t, h.upgradeUnit, customUnit, 0o644)
+		out, err := h.run([]string{"--download-url", "https://127.0.0.1:1", "--replace-agent-config", "--enable-auto-upgrade=false", "--skip-checksum"}, h.restrictedPath(), "")
+		if err != nil {
+			t.Fatalf("no-download replace failed: %v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile+".bak", oldYAML)
+		assertPreservationFile(t, h.binPath, string(newBinary))
+		for _, path := range []string{h.upgradeUnit, h.upgradeTimer} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("%s still exists after no-download replace: %v", path, err)
+			}
+		}
+		rawCfg, err := os.ReadFile(h.configFile)
+		if err != nil {
+			t.Fatalf("read replaced config: %v", err)
+		}
+		cfg, err := config.ParseAgentConfigBytes(rawCfg)
+		if err != nil {
+			t.Fatalf("parse replaced config: %v\n%s", err, rawCfg)
+		}
+		if cfg.AutoUpgrade || cfg.UpgradePubKeyConfigured {
+			t.Fatalf("replaced config kept old policy:\n%s", rawCfg)
+		}
+	})
+}
+
+func encodeTestPublicKeyPEM(t *testing.T, pub any) string {
+	t.Helper()
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatalf("marshal public key: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+func TestInstallScriptUpgradePubKeyValidationFailsClosed(t *testing.T) {
+	t.Parallel()
+	_, p256PEM := newTestInstallECDSAKey(t)
+
+	runInline := func(t *testing.T, pemText, want string) {
+		t.Helper()
+		h := newPreservationHarness(t)
+		h.precreateToken()
+		b64 := base64.StdEncoding.EncodeToString([]byte(pemText))
+		out, err := h.run([]string{"--download-url", "https://127.0.0.1:1", "--upgrade-pubkey-b64", b64}, h.normalPath(), "")
+		if err == nil || !strings.Contains(out, want) {
+			t.Fatalf("expected rejection containing %q: err=%v\n%s", want, err, out)
+		}
+	}
+
+	t.Run("corrupt inline pem", func(t *testing.T) {
+		t.Parallel()
+		runInline(t, "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n", "valid ECDSA P-256")
+	})
+	t.Run("rsa key", func(t *testing.T) {
+		t.Parallel()
+		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("generate rsa key: %v", err)
+		}
+		runInline(t, encodeTestPublicKeyPEM(t, &priv.PublicKey), "ECDSA P-256")
+	})
+	t.Run("ed25519 key", func(t *testing.T) {
+		t.Parallel()
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate ed25519 key: %v", err)
+		}
+		runInline(t, encodeTestPublicKeyPEM(t, pub), "ECDSA P-256")
+	})
+	t.Run("p384 key", func(t *testing.T) {
+		t.Parallel()
+		priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate p384 key: %v", err)
+		}
+		runInline(t, encodeTestPublicKeyPEM(t, &priv.PublicKey), "ECDSA P-256")
+	})
+
+	runPath := func(t *testing.T, keyPath, want string) {
+		t.Helper()
+		h := newPreservationHarness(t)
+		h.precreateToken()
+		out, err := h.run([]string{"--download-url", "https://127.0.0.1:1", "--upgrade-pubkey", keyPath}, h.normalPath(), "")
+		if err == nil || !strings.Contains(out, want) {
+			t.Fatalf("expected path rejection containing %q: err=%v\n%s", want, err, out)
+		}
+	}
+	writeAllowed := func(t *testing.T, content string, mode os.FileMode) string {
+		t.Helper()
+		keyPath := installAllowedKeyPath(t)
+		if err := os.WriteFile(keyPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write key path: %v", err)
+		}
+		if err := os.Chmod(keyPath, mode); err != nil {
+			t.Fatalf("chmod key path: %v", err)
+		}
+		return keyPath
+	}
+
+	t.Run("symlink file", func(t *testing.T) {
+		t.Parallel()
+		realPath := writeAllowed(t, p256PEM, 0o600)
+		symlinkPath := installAllowedKeyPath(t)
+		if err := os.Symlink(realPath, symlinkPath); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		runPath(t, symlinkPath, "symlinks")
+	})
+	t.Run("symlink ancestor directory", func(t *testing.T) {
+		t.Parallel()
+		basePath := installAllowedKeyPath(t)
+		baseDir := filepath.Dir(basePath)
+		realDir := filepath.Join(baseDir, "real")
+		if err := os.Mkdir(realDir, 0o700); err != nil {
+			t.Fatalf("mkdir real dir: %v", err)
+		}
+		keyPath := filepath.Join(realDir, "release.pub")
+		if err := os.WriteFile(keyPath, []byte(p256PEM), 0o600); err != nil {
+			t.Fatalf("write ancestor key: %v", err)
+		}
+		linkDir := filepath.Join(baseDir, "link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		runPath(t, filepath.Join(linkDir, "release.pub"), "symlinks")
+	})
+	t.Run("group writable", func(t *testing.T) {
+		t.Parallel()
+		runPath(t, writeAllowed(t, p256PEM, 0o664), "group-writable")
+	})
+	t.Run("world writable", func(t *testing.T) {
+		t.Parallel()
+		runPath(t, writeAllowed(t, p256PEM, 0o646), "world-writable")
+	})
+	t.Run("empty file", func(t *testing.T) {
+		t.Parallel()
+		runPath(t, writeAllowed(t, "", 0o600), "empty")
+	})
+	t.Run("oversized file", func(t *testing.T) {
+		t.Parallel()
+		runPath(t, writeAllowed(t, strings.Repeat("A", 16385), 0o600), "exceeds 16384")
+	})
+	t.Run("directory path", func(t *testing.T) {
+		t.Parallel()
+		dirPath := installAllowedKeyPath(t)
+		if err := os.Mkdir(dirPath, 0o700); err != nil {
+			t.Fatalf("mkdir key path: %v", err)
+		}
+		runPath(t, dirPath, "file not found")
+	})
+	t.Run("non root owned path rejected when running as root", func(t *testing.T) {
+		t.Parallel()
+		keyPath := writeAllowed(t, p256PEM, 0o600)
+		realStat, err := exec.LookPath("stat")
+		if err != nil {
+			t.Skip("stat is required for ownership check test")
+		}
+		h := newPreservationHarness(t)
+		h.precreateToken()
+		statShim := "#!/bin/sh\n" +
+			"if [ \"$2\" = \"%u\" ] && [ \"$3\" = " + shQuoteTest(keyPath) + " ]; then echo 1; exit 0; fi\n" +
+			"if [ \"$2\" = \"%u\" ]; then echo 0; exit 0; fi\n" +
+			"exec " + shQuoteTest(realStat) + " \"$@\"\n"
+		writeTestExec(t, filepath.Join(h.shimDir, "stat"), statShim)
+		out, err := h.run([]string{"--download-url", "https://127.0.0.1:1", "--upgrade-pubkey", keyPath}, h.normalPath(), "")
+		if err == nil || !strings.Contains(out, "owned by root") {
+			t.Fatalf("expected root ownership rejection: err=%v\n%s", err, out)
+		}
+	})
+}
+
+func TestInstallScriptRejectsMalformedAndDuplicateChecksums(t *testing.T) {
+	t.Parallel()
+	binary := []byte("#!/bin/sh\necho checksum-agent\n")
+	sum := sha256Hex(binary)
+	cases := []struct {
+		name       string
+		checksums  string
+		wantOK     bool
+		wantSubstr string
+	}{
+		{"duplicate exact", sum + "  " + testInstallAgentName + "\n" + sum + "  " + testInstallAgentName + "\n", false, "duplicate"},
+		{"duplicate mixed separator", sum + "  " + testInstallAgentName + "\n" + sum + " *" + testInstallAgentName + "\n", false, "duplicate"},
+		{"single space separator", sum + " " + testInstallAgentName + "\n", false, "checksum"},
+		{"extra leading star", sum + "  *" + testInstallAgentName + "\n", false, "checksum"},
+		{"path component", sum + "  dir/" + testInstallAgentName + "\n", false, "checksum"},
+		{"short digest", "abc  " + testInstallAgentName + "\n", false, "checksum"},
+		{"target trailing whitespace", sum + "  " + testInstallAgentName + "  \n", false, "checksum"},
+		{"other asset alongside target", sum + "  " + testInstallAgentName + "\n" + strings.Repeat("b", 64) + "  " + testInstallAgentName + ".tar.gz\n", true, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newPreservationTestHarness(t)
+			h.precreateToken()
+			url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+				"/SHA256SUMS":              []byte(tc.checksums),
+				"/" + testInstallAgentName: binary,
+			})
+			out, err := h.run([]string{"--download-url", url}, h.restrictedPath(), caFile)
+			if tc.wantOK {
+				if err != nil {
+					t.Fatalf("install failed: %v\n%s", err, out)
+				}
+				assertPreservationFile(t, h.binPath, string(binary))
+				return
+			}
+			assertInstallFailed(t, out, err, h.binPath, tc.wantSubstr)
+		})
+	}
+}
+
+func TestInstallScriptDefersUpgradeLockUntilAfterDownloadVerification(t *testing.T) {
+	t.Parallel()
+	binary := []byte("#!/bin/sh\necho lock-agent\n")
+	sums := []byte(installChecksums(binary))
+	h := newPreservationTestHarness(t)
+	h.precreateToken()
+	lockPath := filepath.Join(h.upgradeStateDir, "upgrade.lock")
+	tlsSrv := newTestTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := os.Stat(lockPath); err == nil {
+			t.Errorf("upgrade lock exists during download of %s", r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/SHA256SUMS":
+			_, _ = w.Write(sums)
+		case "/" + testInstallAgentName:
+			_, _ = w.Write(binary)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	caFile := writeTLSCert(t, tlsSrv)
+	out, err := h.run([]string{"--download-url", tlsSrv.URL}, h.restrictedPath(), caFile)
+	if err != nil {
+		t.Fatalf("install failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("upgrade lock missing after install: %v", err)
+	}
+}
+
+func installPolicyMutatingCurl(t *testing.T, h *installHarness, configYAML string) {
+	t.Helper()
+	realCurl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Fatalf("curl is required for concurrent policy test: %v", err)
+	}
+	shim := "#!/bin/sh\n" +
+		"last=\"\"\n" +
+		"for arg in \"$@\"; do last=\"$arg\"; done\n" +
+		shQuoteTest(realCurl) + " \"$@\"\n" +
+		"rc=$?\n" +
+		"case \"$last\" in\n" +
+		"  */" + testInstallAgentName + ")\n" +
+		"    printf '%s' " + shQuoteTest(configYAML) + " > " + shQuoteTest(h.configFile) + "\n" +
+		"    ;;\n" +
+		"esac\n" +
+		"exit $rc\n"
+	writeTestExec(t, filepath.Join(h.shimDir, "curl"), shim)
+}
+
+func TestInstallScriptRejectsConcurrentUpgradePolicyChangeDuringDownload(t *testing.T) {
+	t.Parallel()
+	newBinary := []byte("#!/bin/sh\necho new-agent\n")
+	const wantErr = "agent upgrade policy changed concurrently during installation; rerun"
+
+	t.Run("existing config gains auto_upgrade", func(t *testing.T) {
+		t.Parallel()
+		h := newPreservationHarness(t)
+		oldBinary := seedExistingPreservationHost(t, h)
+		url, caFile := newPreservationAgentServer(t, newBinary)
+		mutated := "server_url: \"https://custom.example.com\"\nauto_upgrade: true\n"
+		installPolicyMutatingCurl(t, h, mutated)
+		out, err := h.run([]string{"--download-url", url, "--upgrade"}, h.restrictedPath(), caFile)
+		if err == nil || !strings.Contains(out, wantErr) {
+			t.Fatalf("expected concurrent policy rejection: err=%v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile, mutated)
+		assertPreservationFile(t, h.binPath, string(oldBinary))
+		assertPreservationFile(t, h.unitPath, preservationUnit)
+		assertPreservationFile(t, h.sensorsUnit, preservationSensors)
+	})
+
+	t.Run("existing config gains upgrade_pubkey", func(t *testing.T) {
+		t.Parallel()
+		h := newPreservationHarness(t)
+		oldBinary := seedExistingPreservationHost(t, h)
+		url, caFile := newPreservationAgentServer(t, newBinary)
+		mutated := "server_url: \"https://custom.example.com\"\nupgrade_pubkey: /etc/vulnfrog/release.pub\n"
+		installPolicyMutatingCurl(t, h, mutated)
+		out, err := h.run([]string{"--download-url", url, "--upgrade"}, h.restrictedPath(), caFile)
+		if err == nil || !strings.Contains(out, wantErr) {
+			t.Fatalf("expected concurrent policy rejection: err=%v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile, mutated)
+		assertPreservationFile(t, h.binPath, string(oldBinary))
+		assertPreservationFile(t, h.unitPath, preservationUnit)
+		assertPreservationFile(t, h.sensorsUnit, preservationSensors)
+	})
+
+	t.Run("fresh install config appears with auto_upgrade", func(t *testing.T) {
+		t.Parallel()
+		h := newPreservationHarness(t)
+		h.precreateToken()
+		url, caFile := newPreservationAgentServer(t, newBinary)
+		mutated := "server_url: \"https://custom.example.com\"\nauto_upgrade: true\n"
+		installPolicyMutatingCurl(t, h, mutated)
+		out, err := h.run([]string{"--download-url", url}, h.restrictedPath(), caFile)
+		if err == nil || !strings.Contains(out, wantErr) {
+			t.Fatalf("expected concurrent policy rejection: err=%v\n%s", err, out)
+		}
+		assertPreservationFile(t, h.configFile, mutated)
+		if _, err := os.Stat(h.binPath); !os.IsNotExist(err) {
+			t.Fatalf("binary installed despite concurrent policy change: %v", err)
+		}
+	})
+}
+
+func TestInstallScriptBoundsDownloadSizes(t *testing.T) {
+	t.Parallel()
+	binary := []byte("#!/bin/sh\necho bounded-agent\n")
+	sums := []byte(installChecksums(binary))
+	t.Run("oversized checksums", func(t *testing.T) {
+		t.Parallel()
+		h := newPreservationTestHarness(t)
+		h.precreateToken()
+		url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+			"/SHA256SUMS":              []byte(strings.Repeat("a", 262145)),
+			"/" + testInstallAgentName: binary,
+		})
+		out, err := h.run([]string{"--download-url", url}, h.restrictedPath(), caFile)
+		if err == nil || (!strings.Contains(out, "unable to download checksums") && !strings.Contains(out, "exceeded size limit")) {
+			t.Fatalf("expected oversized checksums rejection: err=%v\n%s", err, out)
+		}
+		if _, err := os.Stat(h.binPath); err == nil {
+			t.Fatal("binary installed despite oversized checksums")
+		}
+	})
+	t.Run("oversized signature", func(t *testing.T) {
+		t.Parallel()
+		h := newPreservationTestHarness(t)
+		linkHarnessTool(t, h, "openssl")
+		h.precreateToken()
+		_, pemText := newTestInstallECDSAKey(t)
+		url, caFile := newAgentTLSFixtureServer(t, map[string][]byte{
+			"/SHA256SUMS":              sums,
+			"/SHA256SUMS.sig":          []byte(strings.Repeat("a", 5000)),
+			"/" + testInstallAgentName: binary,
+		})
+		b64 := base64.StdEncoding.EncodeToString([]byte(pemText))
+		out, err := h.run([]string{"--download-url", url, "--upgrade-pubkey-b64", b64}, h.restrictedPath(), caFile)
+		if err == nil || (!strings.Contains(out, "unable to download") && !strings.Contains(out, "exceeded size limit")) {
+			t.Fatalf("expected oversized signature rejection: err=%v\n%s", err, out)
+		}
+		if _, err := os.Stat(h.binPath); err == nil {
+			t.Fatal("binary installed despite oversized signature")
+		}
+	})
 }

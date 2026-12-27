@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/releaseverify"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 func newAgentDistServer(t *testing.T, dir string) *httptest.Server {
@@ -332,5 +337,333 @@ func TestInstallScriptLifecycleFlagsAndCosign(t *testing.T) {
 		if out, err := exec.Command("/bin/sh", scriptPath, "--verify-signature", "--skip-checksum").CombinedOutput(); err == nil {
 			t.Fatalf("--verify-signature with --skip-checksum should fail, got: %s", out)
 		}
+	}
+}
+
+func writeAgentNestedFixture(t *testing.T, root, rel string, body []byte) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatalf("write %s: %v", rel, err)
+	}
+}
+
+func TestAgentVersionManifestGenerationAndSignatureServing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeAgentNestedFixture(t, dir, "current.json", []byte(`{"generation":"gen_01"}`))
+	writeAgentNestedFixture(t, dir, "releases/gen_01/SHA256SUMS", []byte("abc  vulnfrog-agent-linux-amd64\n"))
+	writeAgentNestedFixture(t, dir, "releases/gen_01/SHA256SUMS.sig", []byte("sig-live"))
+	writeAgentNestedFixture(t, dir, "releases/gen_01/SHA256SUMS.sigstore.json", []byte(`{"bundle":true}`))
+	writeAgentNestedFixture(t, dir, "releases/gen_01/agent-mirror.json", []byte(`{"version":"v0.21.0","published_at":"2026-01-02T03:04:05Z","generation":"gen_01"}`))
+	writeAgentNestedFixture(t, dir, "releases/gen_01/vulnfrog-agent-linux-amd64", []byte("new-agent"))
+	writeAgentNestedFixture(t, dir, "releases/old_gen/SHA256SUMS", []byte("old  vulnfrog-agent-linux-amd64\n"))
+	writeAgentNestedFixture(t, dir, "releases/old_gen/vulnfrog-agent-linux-amd64", []byte("old-agent"))
+	writeAgentNestedFixture(t, dir, "vulnfrog-agent-linux-amd64", []byte("root-agent"))
+	writeAgentNestedFixture(t, dir, "mirror.lock", []byte("lock"))
+	ts := newAgentDistServer(t, dir)
+
+	resp, err := http.Get(ts.URL + "/agent/version")
+	if err != nil {
+		t.Fatalf("GET /agent/version: %v", err)
+	}
+	var got releaseverify.AgentVersionResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode version: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agent/version status = %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("version cache-control = %q, want no-store", resp.Header.Get("Cache-Control"))
+	}
+	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("version nosniff = %q", resp.Header.Get("X-Content-Type-Options"))
+	}
+	if got.Version != "v0.21.0" || got.VersionSource != "manifest" || got.Generation != "gen_01" || !got.SignedECDSA || !got.SignedCosign || got.PublishedAt != "2026-01-02T03:04:05Z" {
+		t.Fatalf("version response = %+v", got)
+	}
+
+	headReq, err := http.NewRequest(http.MethodHead, ts.URL+"/agent/version", nil)
+	if err != nil {
+		t.Fatalf("build HEAD /agent/version: %v", err)
+	}
+	headResp, err := http.DefaultClient.Do(headReq)
+	if err != nil {
+		t.Fatalf("HEAD /agent/version: %v", err)
+	}
+	headBody, err := io.ReadAll(headResp.Body)
+	headResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read HEAD /agent/version: %v", err)
+	}
+	if headResp.StatusCode != http.StatusOK || len(headBody) != 0 {
+		t.Fatalf("HEAD /agent/version status=%d body=%q", headResp.StatusCode, headBody)
+	}
+	if headResp.Header.Get("Cache-Control") != "no-store" || headResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("HEAD /agent/version headers = %v", headResp.Header)
+	}
+
+	for _, tc := range []struct {
+		path, wantBody, wantType, wantGen string
+	}{
+		{"/agent/vulnfrog-agent-linux-amd64", "new-agent", "application/octet-stream", "gen_01"},
+		{"/agent/SHA256SUMS.sig", "sig-live", "application/octet-stream", "gen_01"},
+		{"/agent/SHA256SUMS.sigstore.json", `{"bundle":true}`, "application/json", "gen_01"},
+		{"/agent/vulnfrog-agent-linux-amd64?gen=old_gen", "old-agent", "application/octet-stream", "old_gen"},
+	} {
+		resp, err := http.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != tc.wantBody {
+			t.Fatalf("GET %s status=%d body=%q", tc.path, resp.StatusCode, body)
+		}
+		if resp.Header.Get("Content-Type") != tc.wantType {
+			t.Fatalf("GET %s content-type = %q, want %q", tc.path, resp.Header.Get("Content-Type"), tc.wantType)
+		}
+		if resp.Header.Get("X-Vulnfrog-Mirror-Generation") != tc.wantGen {
+			t.Fatalf("GET %s generation = %q, want %q", tc.path, resp.Header.Get("X-Vulnfrog-Mirror-Generation"), tc.wantGen)
+		}
+		if resp.Header.Get("Cache-Control") != "public, max-age=300" {
+			t.Fatalf("GET %s cache-control = %q", tc.path, resp.Header.Get("Cache-Control"))
+		}
+	}
+
+	for _, path := range []string{
+		"/agent/current.json",
+		"/agent/agent-mirror.json",
+		"/agent/mirror.lock",
+		"/agent/current.json?gen=gen_01",
+		"/agent/vulnfrog-agent-linux-amd64?gen=../gen_01",
+		"/agent/vulnfrog-agent-linux-amd64?gen=bad.id",
+		"/agent/vulnfrog-agent-linux-amd64?gen=missing",
+		"/agent/vulnfrog-agent-linux-amd64?gen=",
+		"/agent/vulnfrog-agent-linux-amd64?gen=gen_01&gen=old_gen",
+		"/agent/vulnfrog-agent-linux-amd64?gen=old_gen&gen=gen_01",
+		"/agent/SHA256SUMS?gen=missing",
+		"/agent/SHA256SUMS?gen=",
+		"/agent/SHA256SUMS?gen=%zz",
+		"/agent/SHA256SUMS?foo=%zz",
+	} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404", path, resp.StatusCode)
+		}
+	}
+
+	// Old generation lacks a signature file; it must not fall through to the current generation.
+	resp, err = http.Get(ts.URL + "/agent/SHA256SUMS.sig?gen=old_gen")
+	if err != nil {
+		t.Fatalf("GET old signature: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET old signature status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestAgentVersionFlatFallbackAndNotFound(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	sumsBody := []byte("abc  vulnfrog-agent-linux-amd64\n")
+	writeAgentFixture(t, dir, "SHA256SUMS", sumsBody)
+	writeAgentFixture(t, dir, "SHA256SUMS.sig", []byte("sig"))
+	stamp := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(dir, "SHA256SUMS"), stamp, stamp); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	ts := newAgentDistServer(t, dir)
+	resp, err := http.Get(ts.URL + "/agent/version")
+	if err != nil {
+		t.Fatalf("GET /agent/version: %v", err)
+	}
+	var got releaseverify.AgentVersionResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode version: %v", err)
+	}
+	resp.Body.Close()
+	wantVersion, err := version.ParseSemver(version.Version)
+	if err != nil {
+		t.Fatalf("parse server version: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || got.Version != wantVersion.ExactTag() || got.VersionSource != "server" || got.Generation != "" || !got.SignedECDSA || got.SignedCosign || got.PublishedAt != stamp.Format(time.RFC3339) {
+		t.Fatalf("flat version status=%d response=%+v", resp.StatusCode, got)
+	}
+
+	forgedDir := t.TempDir()
+	writeAgentFixture(t, forgedDir, "SHA256SUMS", sumsBody)
+	writeAgentFixture(t, forgedDir, "agent-mirror.json", []byte(`{"version":"v0.21.0","published_at":"2026-01-02T03:04:05Z","generation":"forged_gen"}`))
+	forgedTS := newAgentDistServer(t, forgedDir)
+	forgedResp, err := http.Get(forgedTS.URL + "/agent/version")
+	if err != nil {
+		t.Fatalf("GET forged flat /agent/version: %v", err)
+	}
+	var forgedGot releaseverify.AgentVersionResponse
+	if err := json.NewDecoder(forgedResp.Body).Decode(&forgedGot); err != nil {
+		forgedResp.Body.Close()
+		t.Fatalf("decode forged flat version: %v", err)
+	}
+	forgedResp.Body.Close()
+	if forgedResp.StatusCode != http.StatusOK || forgedGot.Generation != "" || forgedGot.Version != "v0.21.0" {
+		t.Fatalf("forged flat version status=%d response=%+v", forgedResp.StatusCode, forgedGot)
+	}
+	forgedGenResp, err := http.Get(forgedTS.URL + "/agent/SHA256SUMS?gen=forged_gen")
+	if err != nil {
+		t.Fatalf("GET forged flat generation: %v", err)
+	}
+	io.Copy(io.Discard, forgedGenResp.Body)
+	forgedGenResp.Body.Close()
+	if forgedGenResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("flat mirror served manifest generation: status=%d", forgedGenResp.StatusCode)
+	}
+
+	empty := t.TempDir()
+	emptyTS := newAgentDistServer(t, empty)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req, err := http.NewRequest(method, emptyTS.URL+"/agent/version", nil)
+		if err != nil {
+			t.Fatalf("build %s /agent/version: %v", method, err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s /agent/version: %v", method, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s empty version status = %d, want 404", method, resp.StatusCode)
+		}
+		if method == http.MethodHead && len(body) != 0 {
+			t.Fatalf("HEAD empty version body = %q", body)
+		}
+		if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("%s empty version headers = %v", method, resp.Header)
+		}
+	}
+}
+
+func TestAgentMirrorSymlinkAndSingleDirectoryIsolation(t *testing.T) {
+	t.Parallel()
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	dir := t.TempDir()
+	writeAgentNestedFixture(t, dir, "current.json", []byte(`{"generation":"gen_01"}`))
+	writeAgentNestedFixture(t, dir, "releases/gen_01/SHA256SUMS", []byte("abc  vulnfrog-agent-linux-amd64\n"))
+	if err := os.Symlink(outside, filepath.Join(dir, "releases", "gen_01", "vulnfrog-agent-linux-amd64")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	ts := newAgentDistServer(t, dir)
+	resp, err := http.Get(ts.URL + "/agent/vulnfrog-agent-linux-amd64")
+	if err != nil {
+		t.Fatalf("GET symlinked agent: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("symlinked generation agent status = %d, want 404", resp.StatusCode)
+	}
+
+	symRoot := t.TempDir()
+	writeAgentNestedFixture(t, symRoot, "releases/gen_01/SHA256SUMS", []byte("abc  vulnfrog-agent-linux-amd64\n"))
+	writeAgentNestedFixture(t, symRoot, "releases/gen_01/vulnfrog-agent-linux-amd64", []byte("hidden"))
+	if err := os.Symlink(filepath.Join(dir, "current.json"), filepath.Join(symRoot, "current.json")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	symTS := newAgentDistServer(t, symRoot)
+	resp, err = http.Get(symTS.URL + "/agent/vulnfrog-agent-linux-amd64?gen=gen_01")
+	if err != nil {
+		t.Fatalf("GET symlink current agent: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("symlink current.json status = %d, want 404", resp.StatusCode)
+	}
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	writeAgentFixture(t, dirA, "SHA256SUMS", []byte("a  vulnfrog-agent-linux-amd64\n"))
+	writeAgentFixture(t, dirB, "SHA256SUMS", []byte("b  vulnfrog-agent-linux-amd64\n"))
+	writeAgentFixture(t, dirB, "SHA256SUMS.sig", []byte("sig"))
+	writeAgentFixture(t, dirB, "vulnfrog-agent-linux-amd64", []byte("from-b"))
+	sel := selectAgentMirrorFromDirs([]string{dirA, dirB})
+	if sel == nil {
+		t.Fatal("selectAgentMirrorFromDirs returned nil")
+	}
+	defer sel.Close()
+	if file, _, err := openMirrorRegularFile(sel.active, "SHA256SUMS.sig"); err == nil {
+		_ = file.Close()
+		t.Fatal("active mirror unexpectedly resolved signature from second directory")
+	}
+	if file, _, err := openMirrorRegularFile(sel.active, "vulnfrog-agent-linux-amd64"); err == nil {
+		_ = file.Close()
+		t.Fatal("active mirror unexpectedly resolved binary from second directory")
+	}
+}
+
+func TestAgentVersionRateLimitAndRouteClassification(t *testing.T) {
+	t.Parallel()
+	req := &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/agent/version"}}
+	if got := classifyRateLimitTier(req); got != "public" {
+		t.Fatalf("GET /agent/version tier = %q, want public", got)
+	}
+	headReq := &http.Request{Method: http.MethodHead, URL: &url.URL{Path: "/agent/version"}}
+	if got := classifyRateLimitTier(headReq); got != "public" {
+		t.Fatalf("HEAD /agent/version tier = %q, want public", got)
+	}
+	dir := t.TempDir()
+	writeAgentFixture(t, dir, "SHA256SUMS", []byte("abc  vulnfrog-agent-linux-amd64\n"))
+	server := NewServer(Options{
+		AgentBinaryDir: dir,
+		RateLimit: &RateLimitConfig{
+			Enabled: true,
+			Public:  RateLimitTier{PerMinute: 1, Burst: 1},
+		},
+	})
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(ts.Close)
+	resp, err := http.Get(ts.URL + "/agent/version")
+	if err != nil {
+		t.Fatalf("first GET /agent/version: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first GET /agent/version status = %d, want 200", resp.StatusCode)
+	}
+	resp, err = http.Get(ts.URL + "/agent/version")
+	if err != nil {
+		t.Fatalf("second GET /agent/version: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second GET /agent/version status = %d, want 429", resp.StatusCode)
+	}
+	headResp, err := http.Head(ts.URL + "/agent/version")
+	if err != nil {
+		t.Fatalf("HEAD limited /agent/version: %v", err)
+	}
+	io.Copy(io.Discard, headResp.Body)
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("HEAD limited /agent/version status = %d, want 429", headResp.StatusCode)
 	}
 }

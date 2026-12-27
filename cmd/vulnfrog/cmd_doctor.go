@@ -117,8 +117,10 @@ type doctorFleetInfo struct {
 	Online          int      `json:"online"`
 	Offline         int      `json:"offline"`
 	Drifted         int      `json:"drifted"`
+	Outdated        int      `json:"outdated,omitempty"`
 	ActiveSensors   int      `json:"active_sensors"`
 	DriftHosts      []string `json:"drift_hosts,omitempty"`
+	OutdatedHosts   []string `json:"outdated_hosts,omitempty"`
 }
 
 type doctorMCPInfo struct {
@@ -585,6 +587,10 @@ func (a *cliApp) doctorFleetCheck(client *hubClient, health HealthResponse, r *d
 	fleet.Drifted = len(drifted)
 	for _, host := range drifted {
 		fleet.DriftHosts = append(fleet.DriftHosts, fmt.Sprintf("%s=%s", host.Hostname, host.AgentVersion))
+		if host.Outdated {
+			fleet.Outdated++
+			fleet.OutdatedHosts = append(fleet.OutdatedHosts, fmt.Sprintf("%s=%s", host.Hostname, host.AgentVersion))
+		}
 	}
 	if rt, rtErr := client.RuntimeSummary(ctx, ""); rtErr == nil {
 		fleet.ActiveSensors = rt.ActiveSensors
@@ -603,8 +609,12 @@ func (a *cliApp) doctorFleetCheck(client *hubClient, health HealthResponse, r *d
 		if check.Detail != "" {
 			check.Detail += "; "
 		}
-		check.Detail += fmt.Sprintf("%d host(s) differ from server %s", fleet.Drifted, normalizeVersion(health.Version))
-		check.Hint = "run 'vulnfrog-agent upgrade' on drifted hosts"
+		if fleet.Outdated > 0 {
+			check.Detail += fmt.Sprintf("%d host(s) differ from server %s (%d outdated)", fleet.Drifted, normalizeVersion(health.Version), fleet.Outdated)
+			check.Hint = "run 'vulnfrog-agent upgrade --from-server --restart' on outdated hosts (or enable vulnfrog-agent-upgrade.timer)"
+		} else {
+			check.Detail += fmt.Sprintf("%d host(s) differ from server %s", fleet.Drifted, normalizeVersion(health.Version))
+		}
 	}
 	if e := overview.EvidenceConfidence; e != nil {
 		fleet.EvidenceLevel = e.Level
@@ -940,9 +950,15 @@ func writeDoctorBundle(w io.Writer, report *doctorReport) {
 		}
 		fmt.Fprintf(w, "- hosts: %d (online %d, offline %d)\n", report.Fleet.Hosts, report.Fleet.Online, report.Fleet.Offline)
 		fmt.Fprintf(w, "- version drifted: %d\n", report.Fleet.Drifted)
+		if report.Fleet.Outdated > 0 {
+			fmt.Fprintf(w, "- version outdated: %d\n", report.Fleet.Outdated)
+		}
 		fmt.Fprintf(w, "- active eBPF sensors: %d\n", report.Fleet.ActiveSensors)
 		if len(report.Fleet.DriftHosts) > 0 {
 			fmt.Fprintf(w, "- drifted hosts: %s\n", strings.Join(report.Fleet.DriftHosts, ", "))
+		}
+		if len(report.Fleet.OutdatedHosts) > 0 {
+			fmt.Fprintf(w, "- outdated hosts: %s\n", strings.Join(report.Fleet.OutdatedHosts, ", "))
 		}
 		fmt.Fprintln(w)
 	}

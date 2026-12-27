@@ -1261,6 +1261,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/ready", s.handleReady)
 	mux.HandleFunc("GET /install.sh", s.handleInstallScript)
+	mux.HandleFunc("GET /agent/version", s.handleAgentVersion)
 	mux.HandleFunc("GET /agent/{file}", s.handleAgentBinary)
 	mux.HandleFunc("GET /agent/", s.handleAPINotFound)
 	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)

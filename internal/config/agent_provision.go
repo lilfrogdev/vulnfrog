@@ -111,6 +111,8 @@ type AgentProvisionSpec struct {
 	ServerURL, TLSMinVersion, LogCursorFile, DockerSocket, PodmanSocket             *string
 	Tags                                                                            map[string]string
 	EnableLogs, EnableEBPF, JournaldFallback, UseDefaultTLSPaths, RetainProcessArgs *bool
+	AutoUpgrade                                                                     *bool
+	AutoUpgradeWave, UpgradePubKey                                                  *string
 	FIMPaths, CanaryPaths, AuthLogPaths, AuditLogPaths, FirewallLogPaths            *[]string
 	TLSPaths, TLSEndpoints                                                          *[]string
 	Interval, InventoryInterval, Heartbeat, LogsInterval, RuntimeInterval           *time.Duration
@@ -146,6 +148,20 @@ func (s AgentProvisionSpec) Validate(opts AgentProvisionValidationOptions) (Agen
 			return AgentProvisionSpec{}, fmt.Errorf("tls_min_version: %w", err)
 		}
 		out.TLSMinVersion = &v
+	}
+	if s.AutoUpgradeWave != nil {
+		v, err := ValidateAutoUpgradeWave(*s.AutoUpgradeWave)
+		if err != nil {
+			return AgentProvisionSpec{}, err
+		}
+		out.AutoUpgradeWave = &v
+	}
+	if s.UpgradePubKey != nil {
+		v, err := ValidateUpgradePubKey(*s.UpgradePubKey)
+		if err != nil {
+			return AgentProvisionSpec{}, err
+		}
+		out.UpgradePubKey = &v
 	}
 	pl := func(l string, g bool) func([]string) ([]string, error) {
 		return func(in []string) ([]string, error) { return posixList(l, in, g) }
@@ -283,7 +299,11 @@ func verifySpecApplied(s AgentProvisionSpec, got AgentConfig) error {
 			if !slices.Equal(exp, have.([]string)) {
 				bad = append(bad, name)
 			}
-		} else if str, ok := want.(string); (ok && ExpandEnvVars(str) != have) || (!ok && !reflect.DeepEqual(want, have)) {
+		} else if str, ok := want.(string); ok {
+			if strings.TrimSpace(ExpandEnvVars(str)) != strings.TrimSpace(have.(string)) {
+				bad = append(bad, name)
+			}
+		} else if !reflect.DeepEqual(want, have) {
 			bad = append(bad, name)
 		}
 	}
@@ -357,6 +377,7 @@ var provisionYAMLFields = []struct{ field, section, nestedKey, flatKey string }{
 	{"ServerURL", "", "", "server_url"}, {"Interval", "", "", "interval"}, {"InventoryInterval", "", "", "inventory_interval"}, {"Heartbeat", "", "", "heartbeat"},
 	{"TLSPaths", "", "", "tls_paths"}, {"TLSEndpoints", "", "", "tls_endpoints"}, {"TLSMinVersion", "", "", "tls_min_version"}, {"UseDefaultTLSPaths", "", "", "use_default_tls_paths"},
 	{"DockerSocket", "", "", "docker_socket"}, {"PodmanSocket", "", "", "podman_socket"}, {"FIMPaths", "", "", "fim_paths"}, {"RetainProcessArgs", "", "", "retain_process_args"},
+	{"AutoUpgrade", "", "", "auto_upgrade"}, {"AutoUpgradeWave", "", "", "auto_upgrade_wave"}, {"UpgradePubKey", "", "", "upgrade_pubkey"},
 	{"EnableLogs", "logs", "enabled", "logs_enabled"}, {"LogsInterval", "logs", "interval", "logs_interval"}, {"LogCursorFile", "logs", "cursor_file", "log_cursor_file"},
 	{"AuthLogPaths", "logs", "auth_paths", "auth_log_paths"}, {"AuditLogPaths", "logs", "audit_paths", "audit_log_paths"}, {"FirewallLogPaths", "logs", "firewall_paths", "firewall_log_paths"},
 	{"JournaldFallback", "logs", "journald_fallback", "journald_fallback"}, {"LogMaxBytes", "logs", "max_bytes", "log_max_bytes"}, {"LogMaxEvents", "logs", "max_events", "log_max_events"},
@@ -388,6 +409,9 @@ func applySpecToNode(r *yaml.Node, s AgentProvisionSpec) error {
 					setScalarNode(node, "!!str", FormatSpecDuration(v))
 				case string:
 					setScalarNode(node, "!!str", v)
+					if strings.Contains(v, "\n") {
+						node.Style = yaml.LiteralStyle
+					}
 				case bool:
 					setScalarNode(node, "!!bool", strconv.FormatBool(v))
 				case int, int64:

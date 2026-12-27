@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
+	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/releaseverify"
 	"gopkg.in/yaml.v3"
 	"maps"
 	"os"
@@ -30,39 +32,43 @@ const (
 var DefaultAgentTLSPaths = []string{"/etc/letsencrypt/live/*/fullchain.pem", "/etc/ssl/certs/vulnfrog-*.pem"}
 
 type AgentConfig struct {
-	ServerURL          string            `yaml:"server_url"`
-	AgentToken         string            `yaml:"agent_token"`
-	EnrollmentToken    string            `yaml:"enrollment_token"`
-	Interval           time.Duration     `yaml:"interval"`
-	InventoryInterval  time.Duration     `yaml:"inventory_interval"`
-	Heartbeat          time.Duration     `yaml:"heartbeat"`
-	TLSPaths           []string          `yaml:"tls_paths"`
-	TLSEndpoints       []string          `yaml:"tls_endpoints"`
-	TLSMinVersion      string            `yaml:"tls_min_version"`
-	DockerSocket       string            `yaml:"docker_socket"`
-	Tags               map[string]string `yaml:"tags"`
-	InsecureSkipTLS    bool              `yaml:"insecure_skip_tls"`
-	FIMPaths           []string          `yaml:"fim_paths"`
-	CanaryPaths        []string          `yaml:"canary_paths"`
-	LogsEnabled        bool              `yaml:"logs_enabled"`
-	LogsInterval       time.Duration     `yaml:"logs_interval"`
-	LogCursorFile      string            `yaml:"log_cursor_file"`
-	AuthLogPaths       []string          `yaml:"auth_log_paths"`
-	AuditLogPaths      []string          `yaml:"audit_log_paths"`
-	FirewallLogPaths   []string          `yaml:"firewall_log_paths"`
-	JournaldFallback   bool              `yaml:"journald_fallback"`
-	LogMaxBytes        int64             `yaml:"log_max_bytes"`
-	LogMaxEvents       int               `yaml:"log_max_events"`
-	UseDefaultTLSPaths bool              `yaml:"use_default_tls_paths"`
-	EBPFEnabled        bool              `yaml:"ebpf_enabled"`
-	EBPFExtendedProbes bool              `yaml:"ebpf_extended_probes"`
-	RuntimeInterval    time.Duration     `yaml:"runtime_interval"`
-	RetainProcessArgs  bool              `yaml:"retain_process_args"`
-	PodmanSocket       string            `yaml:"podman_socket"`
-	NodePosture        bool              `yaml:"node_posture"`
-	NodeName           string            `yaml:"node_name"`
-	HostRoot           string            `yaml:"host_root"`
-	tlsPathsExplicit   bool
+	ServerURL               string            `yaml:"server_url"`
+	AgentToken              string            `yaml:"agent_token"`
+	EnrollmentToken         string            `yaml:"enrollment_token"`
+	Interval                time.Duration     `yaml:"interval"`
+	InventoryInterval       time.Duration     `yaml:"inventory_interval"`
+	Heartbeat               time.Duration     `yaml:"heartbeat"`
+	TLSPaths                []string          `yaml:"tls_paths"`
+	TLSEndpoints            []string          `yaml:"tls_endpoints"`
+	TLSMinVersion           string            `yaml:"tls_min_version"`
+	DockerSocket            string            `yaml:"docker_socket"`
+	Tags                    map[string]string `yaml:"tags"`
+	InsecureSkipTLS         bool              `yaml:"insecure_skip_tls"`
+	FIMPaths                []string          `yaml:"fim_paths"`
+	CanaryPaths             []string          `yaml:"canary_paths"`
+	LogsEnabled             bool              `yaml:"logs_enabled"`
+	LogsInterval            time.Duration     `yaml:"logs_interval"`
+	LogCursorFile           string            `yaml:"log_cursor_file"`
+	AuthLogPaths            []string          `yaml:"auth_log_paths"`
+	AuditLogPaths           []string          `yaml:"audit_log_paths"`
+	FirewallLogPaths        []string          `yaml:"firewall_log_paths"`
+	JournaldFallback        bool              `yaml:"journald_fallback"`
+	LogMaxBytes             int64             `yaml:"log_max_bytes"`
+	LogMaxEvents            int               `yaml:"log_max_events"`
+	UseDefaultTLSPaths      bool              `yaml:"use_default_tls_paths"`
+	EBPFEnabled             bool              `yaml:"ebpf_enabled"`
+	EBPFExtendedProbes      bool              `yaml:"ebpf_extended_probes"`
+	RuntimeInterval         time.Duration     `yaml:"runtime_interval"`
+	RetainProcessArgs       bool              `yaml:"retain_process_args"`
+	PodmanSocket            string            `yaml:"podman_socket"`
+	NodePosture             bool              `yaml:"node_posture"`
+	NodeName                string            `yaml:"node_name"`
+	HostRoot                string            `yaml:"host_root"`
+	AutoUpgrade             bool              `yaml:"auto_upgrade"`
+	AutoUpgradeWave         string            `yaml:"auto_upgrade_wave"`
+	UpgradePubKey           string            `yaml:"upgrade_pubkey"`
+	tlsPathsExplicit        bool
+	UpgradePubKeyConfigured bool `yaml:"-"`
 }
 
 func (c *AgentConfig) HasExplicitTLSPaths() bool { return c.tlsPathsExplicit }
@@ -107,9 +113,84 @@ func DefaultAgentConfig() AgentConfig {
 		TLSPaths: slices.Clone(DefaultAgentTLSPaths), TLSMinVersion: netutil.DefaultTLSMinVersion, DockerSocket: "/var/run/docker.sock",
 		Tags: map[string]string{}, LogsEnabled: false, LogsInterval: 60 * time.Second, JournaldFallback: true,
 		LogMaxBytes: DefaultLogMaxBytes, LogMaxEvents: DefaultLogMaxEvents, UseDefaultTLSPaths: true, EBPFEnabled: false, RuntimeInterval: 30 * time.Second,
+		AutoUpgradeWave: "standard",
 	}
 }
 func ParseAgentConfigBytes(raw []byte) (AgentConfig, error) { return loadAgentConfigYAML(raw) }
+
+// InspectRemoteAgentUpgradePolicy extracts local upgrade trust policy without workstation env expansion.
+func InspectRemoteAgentUpgradePolicy(raw []byte) (autoUpgrade bool, upgradePubKey string, pubKeyConfigured bool, err error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false, "", false, nil
+	}
+	_, node, err := loadAgentYAMLDoc(raw)
+	if err != nil {
+		return false, "", false, err
+	}
+	var doc struct {
+		AutoUpgrade bool `yaml:"auto_upgrade"`
+	}
+	if err := node.Decode(&doc); err != nil {
+		return false, "", false, err
+	}
+	autoUpgrade = doc.AutoUpgrade
+	waveNode, err := findInheritedMapEntry(node, "auto_upgrade_wave")
+	if err != nil {
+		return false, "", false, err
+	}
+	if waveNode != nil {
+		rawWave, _, err := decodeYAMLNodeString(*waveNode)
+		if err != nil {
+			return false, "", false, fmt.Errorf("agent: auto_upgrade_wave: %w", err)
+		}
+		if hasEnvVarRef(rawWave) {
+			return false, "", false, errors.New("agent: remote auto_upgrade_wave uses environment variable expansion; resolve on target host or pass --upgrade-wave explicitly")
+		}
+		if strings.TrimSpace(rawWave) != "" {
+			if _, err := ValidateAutoUpgradeWave(rawWave); err != nil {
+				return false, "", false, fmt.Errorf("agent: %w", err)
+			}
+		}
+	}
+	pubNode, err := findInheritedMapEntry(node, "upgrade_pubkey")
+	if err != nil {
+		return false, "", false, err
+	}
+	if pubNode != nil {
+		rawPub, _, err := decodeYAMLNodeString(*pubNode)
+		if err != nil {
+			return false, "", true, fmt.Errorf("agent: upgrade_pubkey: %w", err)
+		}
+		pubKeyConfigured = true
+		if hasEnvVarRef(rawPub) {
+			return false, "", true, errors.New("agent: remote upgrade_pubkey uses environment variable expansion; resolve on target host or pass --upgrade-pubkey explicitly")
+		}
+		validated, err := ValidateUpgradePubKey(rawPub)
+		if err != nil {
+			return false, "", true, fmt.Errorf("agent: %w", err)
+		}
+		upgradePubKey = validated
+	}
+	return autoUpgrade, upgradePubKey, pubKeyConfigured, nil
+}
+
+func hasEnvVarRef(s string) bool {
+	for i := 0; i < len(s); {
+		if s[i] != '$' {
+			i++
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '$' {
+			i += 2
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '{' && expandEnvVarEnd(s, i+2) > 0 {
+			return true
+		}
+		i++
+	}
+	return false
+}
 func finalizeAgentConfig(cfg *AgentConfig) error {
 	cfg.applyTLSPaths()
 	normalized, err := netutil.NormalizeTLSMinVersion(cfg.TLSMinVersion)
@@ -119,26 +200,41 @@ func finalizeAgentConfig(cfg *AgentConfig) error {
 	cfg.TLSMinVersion = normalized
 	return validateAgentConfig(cfg)
 }
-func LoadAgentConfig(path string) (AgentConfig, error) {
-	cfg := DefaultAgentConfig()
-	if path != "" {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return cfg, err
-		}
-		if cfg, err = loadAgentConfigYAML(raw); err != nil {
-			return cfg, err
-		}
+func LoadAgentConfigFromBytesWithEnv(raw []byte) (AgentConfig, error) {
+	cfg, err := parseAgentConfigYAML(raw)
+	if err != nil {
+		return cfg, err
 	}
 	if err := applyAgentEnv(&cfg); err != nil {
 		return cfg, err
 	}
 	return cfg, finalizeAgentConfig(&cfg)
 }
+func LoadAgentConfig(path string) (AgentConfig, error) {
+	if path == "" {
+		cfg := DefaultAgentConfig()
+		if err := applyAgentEnv(&cfg); err != nil {
+			return cfg, err
+		}
+		return cfg, finalizeAgentConfig(&cfg)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return DefaultAgentConfig(), err
+	}
+	return LoadAgentConfigFromBytesWithEnv(raw)
+}
 func loadAgentConfigYAML(raw []byte) (AgentConfig, error) {
+	cfg, err := parseAgentConfigYAML(raw)
+	if err != nil {
+		return cfg, err
+	}
+	return cfg, finalizeAgentConfig(&cfg)
+}
+func parseAgentConfigYAML(raw []byte) (AgentConfig, error) {
 	cfg := DefaultAgentConfig()
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return cfg, finalizeAgentConfig(&cfg)
+		return cfg, nil
 	}
 	_, node, err := loadAgentYAMLDoc(raw)
 	if err != nil {
@@ -186,6 +282,18 @@ func loadAgentConfigYAML(raw []byte) (AgentConfig, error) {
 			*d.got = *d.def
 		}
 	}
+	pubNode, err := findInheritedMapEntry(node, "upgrade_pubkey")
+	if err != nil {
+		return cfg, err
+	}
+	if pubNode != nil {
+		rawPub, _, err := decodeYAMLNodeString(*pubNode)
+		if err != nil {
+			return cfg, fmt.Errorf("agent: upgrade_pubkey: %w", err)
+		}
+		cfg.UpgradePubKeyConfigured = true
+		cfg.UpgradePubKey = rawPub
+	}
 	mergeAgentYAML(&cfg, doc.Logs, doc.Runtime)
 	expandAgentConfig(&cfg)
 	rawValue, present, err := decodeYAMLNodeString(tlsDoc.TLSMinVersion)
@@ -199,7 +307,7 @@ func loadAgentConfigYAML(raw []byte) (AgentConfig, error) {
 		}
 		cfg.TLSMinVersion = normalized
 	}
-	return cfg, finalizeAgentConfig(&cfg)
+	return cfg, nil
 }
 
 // ExpandEnvVars expands ${VAR} and ${VAR:-default}; $$ stays a literal $.
@@ -258,7 +366,7 @@ func expandEnvVarEnd(s string, start int) int {
 	return -1
 }
 func expandAgentConfig(cfg *AgentConfig) {
-	for _, p := range []*string{&cfg.ServerURL, &cfg.AgentToken, &cfg.EnrollmentToken, &cfg.TLSMinVersion, &cfg.DockerSocket, &cfg.PodmanSocket, &cfg.NodeName, &cfg.HostRoot, &cfg.LogCursorFile} {
+	for _, p := range []*string{&cfg.ServerURL, &cfg.AgentToken, &cfg.EnrollmentToken, &cfg.TLSMinVersion, &cfg.DockerSocket, &cfg.PodmanSocket, &cfg.NodeName, &cfg.HostRoot, &cfg.LogCursorFile, &cfg.AutoUpgradeWave, &cfg.UpgradePubKey} {
 		*p = ExpandEnvVars(*p)
 	}
 	for _, list := range []*[]string{&cfg.TLSPaths, &cfg.TLSEndpoints, &cfg.FIMPaths, &cfg.CanaryPaths, &cfg.AuthLogPaths, &cfg.AuditLogPaths, &cfg.FirewallLogPaths} {
@@ -358,7 +466,53 @@ func validateAgentConfig(cfg *AgentConfig) error {
 	if cfg.LogMaxEvents < MinLogMaxEvents || cfg.LogMaxEvents > MaxLogMaxEvents {
 		return fmt.Errorf("agent: log_max_events %d out of range [%d, %d]", cfg.LogMaxEvents, MinLogMaxEvents, MaxLogMaxEvents)
 	}
+	if strings.TrimSpace(cfg.AutoUpgradeWave) == "" {
+		cfg.AutoUpgradeWave = "standard"
+	}
+	wave, err := ValidateAutoUpgradeWave(cfg.AutoUpgradeWave)
+	if err != nil {
+		return err
+	}
+	cfg.AutoUpgradeWave = wave
+	if cfg.UpgradePubKeyConfigured || strings.TrimSpace(cfg.UpgradePubKey) != "" {
+		cleaned, err := ValidateUpgradePubKey(cfg.UpgradePubKey)
+		if err != nil {
+			return err
+		}
+		cfg.UpgradePubKey = cleaned
+		cfg.UpgradePubKeyConfigured = true
+	}
 	return nil
+}
+
+func ValidateAutoUpgradeWave(raw string) (string, error) {
+	wave := strings.ToLower(strings.TrimSpace(raw))
+	switch wave {
+	case "canary", "standard", "late":
+		return wave, nil
+	}
+	return "", fmt.Errorf("invalid auto_upgrade_wave %q: must be one of canary, standard, late", strings.TrimSpace(raw))
+}
+
+func ValidateUpgradePubKey(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("agent: upgrade_pubkey is configured but empty")
+	}
+	if strings.Contains(trimmed, "-----BEGIN ") {
+		if _, err := keymaterial.ParsePublicKeyPEM([]byte(trimmed), "upgrade_pubkey", releaseverify.MaxReleasePubKeyBytes); err != nil {
+			return "", err
+		}
+		return trimmed, nil
+	}
+	cleaned, err := ValidateAbsolutePOSIXPath("upgrade_pubkey", trimmed, false)
+	if err != nil {
+		return "", err
+	}
+	if releaseverify.IsUnsafeTrustPath(cleaned) {
+		return "", fmt.Errorf("invalid upgrade_pubkey %q: path is in an untrusted location", cleaned)
+	}
+	return cleaned, nil
 }
 
 var agentEnvVars = []struct{ env, field, kind string }{
@@ -430,6 +584,23 @@ func applyAgentEnv(cfg *AgentConfig) error {
 		if v := os.Getenv(name); v != "" {
 			mergeAgentTags(cfg, parseAgentTags(v))
 		}
+	}
+	if raw, ok := os.LookupEnv("VULNFROG_AUTO_UPGRADE"); ok && raw != "" {
+		enabled, err := parseAgentEnvBool("VULNFROG_AUTO_UPGRADE", raw)
+		if err != nil {
+			return err
+		}
+		if enabled {
+			return errors.New("VULNFROG_AUTO_UPGRADE cannot enable auto_upgrade via environment; set auto_upgrade: true in agent.yaml")
+		}
+		cfg.AutoUpgrade = false
+	}
+	if raw, ok := os.LookupEnv("VULNFROG_AUTO_UPGRADE_WAVE"); ok && raw != "" {
+		cfg.AutoUpgradeWave = raw
+	}
+	if raw, ok := os.LookupEnv("VULNFROG_RELEASE_PUBKEY"); ok {
+		cfg.UpgradePubKeyConfigured = true
+		cfg.UpgradePubKey = raw
 	}
 	return nil
 }
