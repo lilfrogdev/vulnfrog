@@ -32,6 +32,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 func BenchmarkScrubSecrets(b *testing.B) {
@@ -1486,8 +1487,8 @@ func TestCollectAllNonNilSlices(t *testing.T) {
 	if facts.SnapshotMode != models.SnapshotModeFull {
 		t.Errorf("SnapshotMode = %q, want %q", facts.SnapshotMode, models.SnapshotModeFull)
 	}
-	if len(facts.Collectors) != 14 {
-		t.Errorf("got %d collector statuses, want 14", len(facts.Collectors))
+	if len(facts.Collectors) != 15 {
+		t.Errorf("got %d collector statuses, want 15", len(facts.Collectors))
 	}
 	if facts.LoadedLibraries == nil {
 		t.Error("LoadedLibraries is nil")
@@ -1531,7 +1532,7 @@ func TestCollectAllRecordsCollectorReports(t *testing.T) {
 
 	names := []string{
 		"host", "ports", "firewall", "ssh", "docker", "processes", "services",
-		"fim", "compliance", "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries",
+		"fim", "compliance", "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries", "crypto_assets",
 	}
 	if len(facts.CollectorReports) != len(names) {
 		t.Fatalf("got %d collector reports, want %d", len(facts.CollectorReports), len(names))
@@ -1586,11 +1587,11 @@ func TestCollectFastMarksSlowCollectorsSkipped(t *testing.T) {
 	if len(facts.Collectors) != 9 {
 		t.Fatalf("got %d legacy collector statuses, want 9", len(facts.Collectors))
 	}
-	if len(facts.CollectorReports) != 14 {
-		t.Fatalf("got %d collector reports, want 14", len(facts.CollectorReports))
+	if len(facts.CollectorReports) != 15 {
+		t.Fatalf("got %d collector reports, want 15", len(facts.CollectorReports))
 	}
 
-	for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries", "loaded_libraries"} {
+	for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries", "loaded_libraries", "crypto_assets"} {
 		report, ok := facts.CollectorReports[name]
 		if !ok {
 			t.Fatalf("missing skipped report for %q", name)
@@ -2361,6 +2362,24 @@ func TestCollectAllTwoStageDeterministicOrder(t *testing.T) {
 	}
 }
 
+func TestCryptoAssetsSkippedOrUnsupportedDoesNotCreateCollectorGap(t *testing.T) {
+	for _, status := range []string{models.CollectorStatusSkipped, models.CollectorStatusUnsupported} {
+		facts := models.SnapshotFacts{
+			CollectorReports: map[string]models.CollectorReport{
+				"host":          {Status: models.CollectorStatusComplete, Authoritative: true},
+				"crypto_assets": {Status: status, Authoritative: false},
+			},
+		}
+		if store.HasCollectorGap(facts) {
+			t.Fatalf("crypto_assets status %q created a collector gap", status)
+		}
+		facts.CollectorReports["crypto_assets"] = models.CollectorReport{Status: models.CollectorStatusPartial, Authoritative: false}
+		if !store.HasCollectorGap(facts) {
+			t.Fatal("partial crypto_assets must create a collector gap")
+		}
+	}
+}
+
 func TestCollectorTruncationStatusHelpers(t *testing.T) {
 	err := truncatedStatusError(models.CollectorStatusPartial, errors.New("cut short"))
 	if got := statusOf(t, err); got != models.CollectorStatusPartial {
@@ -2391,8 +2410,8 @@ func TestCollectAllReportFreshnessContract(t *testing.T) {
 	if facts.CollectionMode != models.CollectionModeStandard {
 		t.Fatalf("CollectionMode = %q, want standard", facts.CollectionMode)
 	}
-	if len(facts.CollectorReports) != 14 {
-		t.Fatalf("reports = %d, want 14", len(facts.CollectorReports))
+	if len(facts.CollectorReports) != 15 {
+		t.Fatalf("reports = %d, want 15", len(facts.CollectorReports))
 	}
 	for name, report := range facts.CollectorReports {
 		if report.CoverageVersion != models.CurrentCoverageVersion {
@@ -2416,7 +2435,7 @@ func TestCollectAllReportFreshnessContract(t *testing.T) {
 	}
 
 	fast := CollectFast(ctx, Options{CommandTimeout: time.Millisecond})
-	for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries", "loaded_libraries"} {
+	for _, name := range []string{"packages", "tls", "container_packages", "stale_libraries", "loaded_libraries", "crypto_assets"} {
 		report := fast.CollectorReports[name]
 		if report.Status != models.CollectorStatusSkipped || report.Authoritative {
 			t.Errorf("fast %s report = %+v, want skipped non-authoritative", name, report)

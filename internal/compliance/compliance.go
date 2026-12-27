@@ -1,6 +1,7 @@
 package compliance
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/json"
@@ -907,9 +908,20 @@ func RenderOSCALAssessmentResults(summary models.ComplianceSummary, hosts []mode
 
 	enriched := cloneFindings(findings)
 	analyzer.EnrichFindingsComplianceWithPolicy(enriched, nil, now, nil)
-	return renderOSCAL(summary, hosts, enriched, nil, nil, now)
+	var buf bytes.Buffer
+	if err := renderOSCALTo(&buf, summary, hosts, enriched, nil, nil, now); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 func BuildOSCALAssessmentResults(hosts []models.Host, latest map[string]*models.Snapshot, findings []models.Finding, policy models.Policy, now time.Time, isKEV func(string) bool) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := buildOSCALAssessmentResultsTo(&buf, hosts, latest, findings, policy, now, isKEV); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+func buildOSCALAssessmentResultsTo(w io.Writer, hosts []models.Host, latest map[string]*models.Snapshot, findings []models.Finding, policy models.Policy, now time.Time, isKEV func(string) bool) error {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -917,11 +929,18 @@ func BuildOSCALAssessmentResults(hosts []models.Host, latest map[string]*models.
 	enriched := cloneFindings(findings)
 	analyzer.EnrichFindingsComplianceWithPolicy(enriched, &policy, now, isKEV)
 	summary := buildSummary(hosts, latest, enriched, policy, now)
-	return renderOSCAL(summary, hosts, enriched, nil, &policy, now)
+	return renderOSCALTo(w, summary, hosts, enriched, nil, &policy, now)
 }
 
 // BuildOSCALAssessmentResultsWithClosures renders OSCAL including verified closures.
 func BuildOSCALAssessmentResultsWithClosures(hosts []models.Host, latest map[string]*models.Snapshot, findings []models.Finding, closures []VerifiedClosure, policy models.Policy, now time.Time, isKEV func(string) bool) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := buildOSCALAssessmentResultsWithClosuresTo(&buf, hosts, latest, findings, closures, policy, now, isKEV); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+func buildOSCALAssessmentResultsWithClosuresTo(w io.Writer, hosts []models.Host, latest map[string]*models.Snapshot, findings []models.Finding, closures []VerifiedClosure, policy models.Policy, now time.Time, isKEV func(string) bool) error {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -935,9 +954,9 @@ func BuildOSCALAssessmentResultsWithClosures(hosts []models.Host, latest map[str
 			enrichedClosures = append(enrichedClosures, enrichVerifiedClosureWithPolicy(closure, &policy, now, isKEV))
 		}
 	}
-	return renderOSCAL(summary, hosts, enriched, enrichedClosures, &policy, now)
+	return renderOSCALTo(w, summary, hosts, enriched, enrichedClosures, &policy, now)
 }
-func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched []models.Finding, closures []VerifiedClosure, policy *models.Policy, now time.Time) ([]byte, error) {
+func renderOSCALTo(w io.Writer, summary models.ComplianceSummary, hosts []models.Host, enriched []models.Finding, closures []VerifiedClosure, policy *models.Policy, now time.Time) error {
 
 	hostNames := make(map[string]string, len(hosts))
 	for _, host := range hosts {
@@ -1085,7 +1104,7 @@ func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched
 	}
 
 	sla := notification.EffectiveSLAPolicy(policy)
-	doc := oscalDocument{
+	baseDoc := oscalDocument{
 		AssessmentResults: oscalAssessmentResults{
 			UUID: deterministicUUID(fmt.Sprintf("assessment-results:%s:%s", summary.Baseline, timestamp)),
 			Metadata: oscalMetadata{
@@ -1118,17 +1137,57 @@ func renderOSCAL(summary models.ComplianceSummary, hosts []models.Host, enriched
 				ReviewedControls: oscalReviewedControls{
 					ControlSelections: []oscalControlSelection{{IncludeControls: includeControls}},
 				},
-				Observations: observations,
-				Findings:     findingResults,
 			}},
 		},
 	}
 
-	data, err := json.MarshalIndent(doc, "", "  ")
+	prefix, err := json.MarshalIndent(baseDoc, "", "  ")
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return append(data, '\n'), nil
+	const resultCloseSuffix = "\n      }\n    ]\n  }\n}"
+	if !bytes.HasSuffix(prefix, []byte(resultCloseSuffix)) {
+		return fmt.Errorf("unexpected oscal prefix layout")
+	}
+	if _, err := w.Write(prefix[:len(prefix)-len(resultCloseSuffix)]); err != nil {
+		return err
+	}
+	if err := writeOSCALIndentedArray(w, "observations", observations); err != nil {
+		return err
+	}
+	if err := writeOSCALIndentedArray(w, "findings", findingResults); err != nil {
+		return err
+	}
+	_, err = w.Write([]byte(resultCloseSuffix + "\n"))
+	return err
+}
+
+func writeOSCALIndentedArray[T any](w io.Writer, field string, items []T) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if _, err := w.Write([]byte(",\n        \"" + field + "\": [\n")); err != nil {
+		return err
+	}
+	for i := range items {
+		if i > 0 {
+			if _, err := w.Write([]byte(",\n")); err != nil {
+				return err
+			}
+		}
+		if _, err := w.Write([]byte("          ")); err != nil {
+			return err
+		}
+		raw, err := json.MarshalIndent(items[i], "          ", "  ")
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(raw); err != nil {
+			return err
+		}
+	}
+	_, err := w.Write([]byte("\n        ]"))
+	return err
 }
 func cloneFindings(findings []models.Finding) []models.Finding {
 	return append([]models.Finding(nil), findings...)

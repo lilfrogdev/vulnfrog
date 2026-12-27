@@ -260,6 +260,43 @@ func TestSubmitSnapshotBoundsOversizedEnvelopeHonestly(t *testing.T) {
 	}
 }
 
+func TestTrimSnapshotToEnvelopeTrimsCryptoAssetsFirst(t *testing.T) {
+	req := SnapshotRequest{
+		Facts: models.SnapshotFacts{
+			CryptoAssets: &models.CryptoAssetEvidence{
+				TrustAnchorTotal: 1,
+				TrustAnchors: []models.CATrustAnchor{{
+					SourcePath: "/etc/ssl/certs/ca-certificates.crt",
+					Subject:    "CN=Test CA",
+					Issuer:     "CN=Test CA",
+					SHA256:     strings.Repeat("a", 64),
+				}},
+			},
+			LoadedLibraries: []models.LoadedLibrary{{PID: 1, Device: "08:01", Inode: 2}},
+			CollectorReports: map[string]models.CollectorReport{
+				"crypto_assets":    {Status: models.CollectorStatusComplete, Authoritative: true},
+				"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true},
+			},
+		},
+	}
+	if !trimSnapshotToEnvelope(&req) {
+		t.Fatal("trimSnapshotToEnvelope returned false")
+	}
+	if req.Facts.CryptoAssets != nil {
+		t.Fatalf("CryptoAssets = %+v, want nil", req.Facts.CryptoAssets)
+	}
+	if len(req.Facts.LoadedLibraries) != 1 {
+		t.Fatalf("LoadedLibraries = %+v, want retained until next trim", req.Facts.LoadedLibraries)
+	}
+	report := req.Facts.CollectorReports["crypto_assets"]
+	if !report.Truncated || report.Authoritative || report.Status != models.CollectorStatusPartial {
+		t.Fatalf("crypto_assets report = %+v, want truncated non-authoritative partial", report)
+	}
+	if req.Facts.CollectorReports["loaded_libraries"].Truncated {
+		t.Fatal("loaded_libraries report marked truncated before its own trim step")
+	}
+}
+
 func TestHeartbeatRespectsDefaultTimeout(t *testing.T) {
 	orig := defaultRequestTimeout
 	defaultRequestTimeout = 20 * time.Millisecond

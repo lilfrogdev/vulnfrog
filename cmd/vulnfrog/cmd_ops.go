@@ -22,6 +22,18 @@ import (
 )
 
 func (a *cliApp) cmdCompliance(args []string, g globalFlags) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "frameworks":
+			return a.cmdComplianceFrameworks(args[1:], g)
+		case "evaluate":
+			return a.cmdComplianceEvaluate(args[1:], g)
+		case "evidence-pack":
+			return a.cmdComplianceEvidencePack(args[1:], g)
+		case "verify-pack":
+			return a.cmdComplianceVerifyPack(args[1:], g)
+		}
+	}
 	p := a.newParser("compliance", &g)
 	out := p.fs.String("out", "", "write output to a file")
 	includeVerified := p.fs.Bool("include-verified", false, "include verified closure rows")

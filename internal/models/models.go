@@ -308,6 +308,7 @@ type SnapshotFacts struct {
 	ContainerPackages []ContainerPackageInfo     `json:"container_packages,omitempty"`
 	StaleLibraries    []StaleLibraryProcess      `json:"stale_libraries,omitempty"`
 	LoadedLibraries   []LoadedLibrary            `json:"loaded_libraries,omitempty"`
+	CryptoAssets      *CryptoAssetEvidence       `json:"crypto_assets,omitempty"`
 	Compliance        *CompliancePosture         `json:"compliance,omitempty"`
 	FIM               []FIMEntry                 `json:"fim,omitempty"`
 	RuntimeSensor     *RuntimeSensorStatus       `json:"runtime_sensor,omitempty"`
@@ -340,7 +341,7 @@ type CollectorReport struct {
 
 func isSlowCollector(name string) bool {
 	switch name {
-	case "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries":
+	case "packages", "tls", "container_packages", "stale_libraries", "loaded_libraries", "crypto_assets":
 		return true
 	default:
 		return false
@@ -416,6 +417,12 @@ type CompliancePosture struct {
 	SSHPQCKex             bool            `json:"ssh_pqc_kex,omitempty"`
 	FapolicydMode         string          `json:"fapolicyd_mode,omitempty"`
 	FapolicydIntegrity    string          `json:"fapolicyd_integrity,omitempty"`
+	PasswdObserved        bool            `json:"passwd_observed,omitempty"`
+	ShadowObserved        bool            `json:"shadow_observed,omitempty"`
+	LoginDefsObserved     bool            `json:"login_defs_observed,omitempty"`
+	AuditdConfObserved    bool            `json:"auditd_conf_observed,omitempty"`
+	AuditRulesObserved    bool            `json:"audit_rules_observed,omitempty"`
+	SSHCryptoObserved     bool            `json:"ssh_crypto_observed,omitempty"`
 }
 
 type SysctlHardening struct {

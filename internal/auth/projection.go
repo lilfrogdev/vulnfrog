@@ -45,8 +45,7 @@ func ProjectSnapshot(snap *models.Snapshot, proj HostDetailProjection) *models.S
 	if snap == nil || !proj.CanReadSnapshot {
 		return nil
 	}
-	cp := *snap
-	cp.Facts = cloneSnapshotFacts(snap.Facts)
+	cp := cloneSnapshot(snap)
 	if !proj.CanReadCompliance {
 		cp.Facts.Compliance = nil
 	}
@@ -56,17 +55,19 @@ func ProjectSnapshot(snap *models.Snapshot, proj HostDetailProjection) *models.S
 	if !proj.CanReadRuntime {
 		stripRuntimeFacts(&cp.Facts)
 	}
-	return &cp
+	return cp
 }
 
 // ScrubRuntimeSnapshot returns a copy with runtime-only facts removed unless allowed.
 func ScrubRuntimeSnapshot(snap *models.Snapshot, canReadRuntime bool) *models.Snapshot {
-	if snap == nil || canReadRuntime {
-		return snap
+	if snap == nil {
+		return nil
 	}
-	cp := *snap
-	stripRuntimeFacts(&cp.Facts)
-	return &cp
+	cp := cloneSnapshot(snap)
+	if !canReadRuntime {
+		stripRuntimeFacts(&cp.Facts)
+	}
+	return cp
 }
 
 // ProjectSnapshotForAnalysis returns a copy with hidden compliance, FIM, and runtime facts removed for graph and triage scoring.
@@ -74,10 +75,7 @@ func ProjectSnapshotForAnalysis(snap *models.Snapshot, proj HostDetailProjection
 	if snap == nil {
 		return nil
 	}
-	if proj.CanReadRuntime && proj.CanReadCompliance && proj.CanReadFIM {
-		return snap
-	}
-	cp := *snap
+	cp := cloneSnapshot(snap)
 	if !proj.CanReadRuntime {
 		stripRuntimeFacts(&cp.Facts)
 	}
@@ -87,7 +85,7 @@ func ProjectSnapshotForAnalysis(snap *models.Snapshot, proj HostDetailProjection
 	if !proj.CanReadFIM {
 		cp.Facts.FIM = nil
 	}
-	return &cp
+	return cp
 }
 
 // ProjectSnapshotForCBOM returns a minimally projected snapshot for CBOM export.
@@ -104,14 +102,42 @@ func ProjectSnapshotForCBOM(snap *models.Snapshot, p *Principal) *models.Snapsho
 	return ProjectSnapshot(snap, proj)
 }
 
+// ProjectSnapshotForCrypto returns a projected snapshot for crypto graph and planning endpoints.
+func ProjectSnapshotForCrypto(snap *models.Snapshot, p *Principal) *models.Snapshot {
+	if snap == nil || p == nil || !p.HasPermission(models.PermComplianceRead) || !p.HasPermission(models.PermHostsRead) {
+		return nil
+	}
+	cp := cloneSnapshot(snap)
+	if !p.HasPermission(models.PermRuntimeRead) {
+		stripRuntimeFacts(&cp.Facts)
+	}
+	if !p.HasPermission(models.PermFIMRead) {
+		cp.Facts.FIM = nil
+	}
+	return cp
+}
+
 func stripRuntimeFacts(facts *models.SnapshotFacts) {
 	facts.RuntimeSensor = nil
 	facts.LoadedLibraries = nil
+	if facts.CryptoAssets != nil {
+		facts.CryptoAssets.LoadedLibs = nil
+		facts.CryptoAssets.LoadedLibsTruncated = false
+		if len(facts.CryptoAssets.TrustAnchors) == 0 && facts.CryptoAssets.TrustAnchorTotal == 0 && !facts.CryptoAssets.TrustAnchorsTruncated {
+			facts.CryptoAssets = nil
+		}
+	}
 	if facts.CollectorReports != nil {
 		reports := make(map[string]models.CollectorReport, len(facts.CollectorReports))
 		for key, value := range facts.CollectorReports {
 			if strings.EqualFold(key, "loaded_libraries") {
 				continue
+			}
+			if strings.EqualFold(key, "crypto_assets") {
+				if facts.CryptoAssets == nil {
+					continue
+				}
+				value.Error = ""
 			}
 			reports[key] = value
 		}
@@ -123,27 +149,137 @@ func stripRuntimeFacts(facts *models.SnapshotFacts) {
 			if strings.EqualFold(collector.Name, "loaded_libraries") {
 				continue
 			}
+			if strings.EqualFold(collector.Name, "crypto_assets") {
+				if facts.CryptoAssets == nil {
+					continue
+				}
+				collector.Error = ""
+			}
 			collectors = append(collectors, collector)
 		}
 		facts.Collectors = collectors
 	}
 }
 
+func cloneCryptoAssets(src *models.CryptoAssetEvidence) *models.CryptoAssetEvidence {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.LoadedLibs != nil {
+		cp.LoadedLibs = make([]models.LoadedCryptoLibrary, len(src.LoadedLibs))
+		for i, lib := range src.LoadedLibs {
+			cp.LoadedLibs[i] = lib
+			if lib.SamplePIDs != nil {
+				cp.LoadedLibs[i].SamplePIDs = make([]int, len(lib.SamplePIDs))
+				copy(cp.LoadedLibs[i].SamplePIDs, lib.SamplePIDs)
+			}
+			if lib.SampleComms != nil {
+				cp.LoadedLibs[i].SampleComms = make([]string, len(lib.SampleComms))
+				copy(cp.LoadedLibs[i].SampleComms, lib.SampleComms)
+			}
+		}
+	}
+	if src.TrustAnchors != nil {
+		cp.TrustAnchors = make([]models.CATrustAnchor, len(src.TrustAnchors))
+		copy(cp.TrustAnchors, src.TrustAnchors)
+	}
+	return &cp
+}
+
+func cloneSlice[T any](src []T) []T {
+	if src == nil {
+		return nil
+	}
+	dst := make([]T, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func clonePtr[T any](src *T) *T {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
+func cloneSnapshot(snap *models.Snapshot) *models.Snapshot {
+	cp := *snap
+	cp.Facts = cloneSnapshotFacts(snap.Facts)
+	if snap.Tags != nil {
+		cp.Tags = make(map[string]string, len(snap.Tags))
+		for key, value := range snap.Tags {
+			cp.Tags[key] = value
+		}
+	}
+	return &cp
+}
+
 func cloneSnapshotFacts(facts models.SnapshotFacts) models.SnapshotFacts {
 	cp := facts
-	cp.Ports = append([]models.ListeningSocket(nil), facts.Ports...)
-	cp.Packages = append([]models.PackageInfo(nil), facts.Packages...)
-	cp.TLSCerts = append([]models.TLSCertInfo(nil), facts.TLSCerts...)
-	cp.Processes = append([]models.ProcessInfo(nil), facts.Processes...)
-	cp.Services = append([]models.ServiceInfo(nil), facts.Services...)
-	cp.ContainerPackages = append([]models.ContainerPackageInfo(nil), facts.ContainerPackages...)
-	cp.StaleLibraries = append([]models.StaleLibraryProcess(nil), facts.StaleLibraries...)
-	cp.LoadedLibraries = append([]models.LoadedLibrary(nil), facts.LoadedLibraries...)
-	cp.FIM = append([]models.FIMEntry(nil), facts.FIM...)
-	cp.Collectors = append([]models.CollectorStatus(nil), facts.Collectors...)
+	cp.Host.IPs = cloneSlice(facts.Host.IPs)
+	cp.Ports = cloneSlice(facts.Ports)
+	cp.Firewall.Rules = cloneSlice(facts.Firewall.Rules)
+	cp.SSH.AllowUsers = cloneSlice(facts.SSH.AllowUsers)
+	cp.SSH.ConfigFiles = cloneSlice(facts.SSH.ConfigFiles)
+	cp.SSH.UnreadableIncludes = cloneSlice(facts.SSH.UnreadableIncludes)
+	cp.SSH.ExplicitDirectives = cloneSlice(facts.SSH.ExplicitDirectives)
+	if facts.Docker.Containers != nil {
+		cp.Docker.Containers = make([]models.DockerContainer, len(facts.Docker.Containers))
+		for i, container := range facts.Docker.Containers {
+			cp.Docker.Containers[i] = container
+			cp.Docker.Containers[i].Mounts = cloneSlice(container.Mounts)
+			cp.Docker.Containers[i].Ports = cloneSlice(container.Ports)
+		}
+	}
+	cp.Packages = cloneSlice(facts.Packages)
+	if facts.TLSCerts != nil {
+		cp.TLSCerts = make([]models.TLSCertInfo, len(facts.TLSCerts))
+		for i, cert := range facts.TLSCerts {
+			cp.TLSCerts[i] = cert
+			cp.TLSCerts[i].SANs = cloneSlice(cert.SANs)
+			cp.TLSCerts[i].TrustVerified = clonePtr(cert.TrustVerified)
+		}
+	}
+	cp.Processes = cloneSlice(facts.Processes)
+	cp.Services = cloneSlice(facts.Services)
+	cp.ContainerPackages = cloneSlice(facts.ContainerPackages)
+	if facts.StaleLibraries != nil {
+		cp.StaleLibraries = make([]models.StaleLibraryProcess, len(facts.StaleLibraries))
+		for i, stale := range facts.StaleLibraries {
+			cp.StaleLibraries[i] = stale
+			cp.StaleLibraries[i].ListeningPorts = cloneSlice(stale.ListeningPorts)
+			cp.StaleLibraries[i].DeletedLibs = cloneSlice(stale.DeletedLibs)
+		}
+	}
+	cp.LoadedLibraries = cloneSlice(facts.LoadedLibraries)
+	cp.CryptoAssets = cloneCryptoAssets(facts.CryptoAssets)
+	if facts.Compliance != nil {
+		compliance := *facts.Compliance
+		compliance.WeakSSHCrypto = cloneSlice(facts.Compliance.WeakSSHCrypto)
+		compliance.ExtraUID0Accounts = cloneSlice(facts.Compliance.ExtraUID0Accounts)
+		compliance.SSHKexAlgorithms = cloneSlice(facts.Compliance.SSHKexAlgorithms)
+		compliance.Sysctls.ASLR = clonePtr(facts.Compliance.Sysctls.ASLR)
+		compliance.Sysctls.IPForward = clonePtr(facts.Compliance.Sysctls.IPForward)
+		compliance.Sysctls.RPFilter = clonePtr(facts.Compliance.Sysctls.RPFilter)
+		compliance.Sysctls.AcceptRedirects = clonePtr(facts.Compliance.Sysctls.AcceptRedirects)
+		compliance.Sysctls.TCPSyncookies = clonePtr(facts.Compliance.Sysctls.TCPSyncookies)
+		compliance.Sysctls.SUIDDumpable = clonePtr(facts.Compliance.Sysctls.SUIDDumpable)
+		compliance.Sysctls.DmesgRestrict = clonePtr(facts.Compliance.Sysctls.DmesgRestrict)
+		cp.Compliance = &compliance
+	}
+	cp.FIM = cloneSlice(facts.FIM)
+	if facts.RuntimeSensor != nil {
+		status := *facts.RuntimeSensor
+		status.ProbesAttached = cloneSlice(facts.RuntimeSensor.ProbesAttached)
+		cp.RuntimeSensor = &status
+	}
+	cp.Collectors = cloneSlice(facts.Collectors)
 	if facts.CollectorReports != nil {
 		cp.CollectorReports = make(map[string]models.CollectorReport, len(facts.CollectorReports))
 		for key, value := range facts.CollectorReports {
+			value.PortsCompleteFamilies = clonePtr(value.PortsCompleteFamilies)
 			cp.CollectorReports[key] = value
 		}
 	}

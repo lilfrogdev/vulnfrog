@@ -185,6 +185,45 @@ func ValidateSnapshotEvidence(snap Snapshot, opts EvidenceValidationOptions) Evi
 		}
 	}
 
+	if cryptoAssets := snap.Facts.CryptoAssets; cryptoAssets != nil {
+		if len(cryptoAssets.LoadedLibs) > MaxCryptoLoadedLibs {
+			addIssue("crypto_assets", "crypto_assets_loaded_libs_limit_exceeded", fmt.Sprintf("crypto_assets loaded_libs count %d exceeds limit %d", len(cryptoAssets.LoadedLibs), MaxCryptoLoadedLibs))
+		}
+		if len(cryptoAssets.TrustAnchors) > MaxCryptoTrustAnchors {
+			addIssue("crypto_assets", "crypto_assets_trust_anchors_limit_exceeded", fmt.Sprintf("crypto_assets trust_anchors count %d exceeds limit %d", len(cryptoAssets.TrustAnchors), MaxCryptoTrustAnchors))
+		}
+		raw, err := json.Marshal(cryptoAssets)
+		if err != nil {
+			addIssue("crypto_assets", "invalid_crypto_asset", err.Error())
+		} else if len(raw) > MaxCryptoAssetsJSONBytes {
+			addIssue("crypto_assets", "crypto_assets_bytes_exceeded", fmt.Sprintf("crypto_assets serialized size %d exceeds limit %d", len(raw), MaxCryptoAssetsJSONBytes))
+		}
+		validCryptoAssets := true
+		for i, lib := range cryptoAssets.LoadedLibs {
+			if !validCryptoLibrary(lib) {
+				addIssue("crypto_assets", "invalid_crypto_asset", fmt.Sprintf("loaded_libs entry %d is invalid", i))
+				validCryptoAssets = false
+				break
+			}
+		}
+		if validCryptoAssets {
+			for i, anchor := range cryptoAssets.TrustAnchors {
+				if !validCryptoTrustAnchor(anchor) {
+					addIssue("crypto_assets", "invalid_crypto_asset", fmt.Sprintf("trust_anchors entry %d is invalid", i))
+					validCryptoAssets = false
+					break
+				}
+			}
+		}
+		if validCryptoAssets {
+			if cryptoAssets.TrustAnchorTotal < len(cryptoAssets.TrustAnchors) {
+				addIssue("crypto_assets", "invalid_crypto_asset", "trust_anchor_total is less than trust_anchors count")
+			} else if cryptoAssets.TrustAnchorTotal > len(cryptoAssets.TrustAnchors) && !cryptoAssets.TrustAnchorsTruncated {
+				addIssue("crypto_assets", "invalid_crypto_asset", "trust_anchor_total exceeds trust_anchors count without truncation flag")
+			}
+		}
+	}
+
 	for name, rawRep := range snap.Facts.CollectorReports {
 		status := strings.ToLower(strings.TrimSpace(rawRep.Status))
 		if !validCollectorStatus(status) {
@@ -280,6 +319,106 @@ func validBoundedText(s string, maxRunes int) bool {
 		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
 			return false
 		}
+	}
+	return true
+}
+
+const (
+	maxCryptoAssetPathRunes      = 4096
+	maxCryptoAssetDeviceRunes    = 64
+	maxCryptoAssetNamespaceRunes = 128
+	maxCryptoAssetVersionRunes   = 256
+	maxCryptoAssetSourceRunes    = 4096
+	maxCryptoAssetNameRunes      = 1024
+	maxCryptoAssetCommRunes      = 256
+)
+
+func validRequiredBoundedText(s string, maxRunes int) bool {
+	return strings.TrimSpace(s) != "" && validBoundedText(s, maxRunes)
+}
+
+func validCryptoLibraryFamily(family string) bool {
+	switch family {
+	case "libcrypto", "libssl", "libgnutls", "libnss3", "libmbedcrypto":
+		return true
+	default:
+		return false
+	}
+}
+
+func validCryptoProvenance(provenance string) bool {
+	switch provenance {
+	case "", "filename_version", "dpkg_owner", "unknown":
+		return true
+	default:
+		return false
+	}
+}
+
+func validLowerHexSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validCryptoLibrary(lib LoadedCryptoLibrary) bool {
+	if !validCryptoLibraryFamily(lib.Library) {
+		return false
+	}
+	if !validRequiredBoundedText(lib.Path, maxCryptoAssetPathRunes) {
+		return false
+	}
+	if !validBoundedText(lib.Device, maxCryptoAssetDeviceRunes) ||
+		!validBoundedText(lib.NamespaceID, maxCryptoAssetNamespaceRunes) ||
+		!validBoundedText(lib.Version, maxCryptoAssetVersionRunes) {
+		return false
+	}
+	if !validCryptoProvenance(lib.Provenance) {
+		return false
+	}
+	if lib.ProcessCount < 1 || len(lib.SamplePIDs) > MaxCryptoSamplePIDs || len(lib.SampleComms) > MaxCryptoSamplePIDs {
+		return false
+	}
+	if len(lib.SamplePIDs) > lib.ProcessCount {
+		return false
+	}
+	for _, pid := range lib.SamplePIDs {
+		if pid <= 0 {
+			return false
+		}
+	}
+	for _, comm := range lib.SampleComms {
+		if !validBoundedText(comm, maxCryptoAssetCommRunes) {
+			return false
+		}
+	}
+	if lib.Deleted && (lib.Version != "" || (lib.Provenance != "" && lib.Provenance != "unknown")) {
+		return false
+	}
+	return true
+}
+
+func validCryptoTrustAnchor(anchor CATrustAnchor) bool {
+	if !validRequiredBoundedText(anchor.SourcePath, maxCryptoAssetSourceRunes) ||
+		!validRequiredBoundedText(anchor.Subject, maxCryptoAssetNameRunes) ||
+		!validBoundedText(anchor.Issuer, maxCryptoAssetNameRunes) ||
+		!validBoundedText(anchor.PublicKeyAlgo, 128) ||
+		!validBoundedText(anchor.SignatureAlgo, 128) {
+		return false
+	}
+	if !validLowerHexSHA256(anchor.SHA256) {
+		return false
+	}
+	if anchor.PublicKeyBits < 0 {
+		return false
 	}
 	return true
 }

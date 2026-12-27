@@ -829,6 +829,10 @@ func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snap
 		curr.Compliance = cloneCompliancePosture(prev.Facts.Compliance)
 		carried["compliance"] = true
 	}
+	if !curr.CollectorAuthoritative("crypto_assets") && curr.CryptoAssets == nil && prev.Facts.CryptoAssets != nil {
+		curr.CryptoAssets = cloneCryptoAssetEvidence(prev.Facts.CryptoAssets)
+		carried["crypto_assets"] = true
+	}
 	if !curr.CollectorAuthoritative("fim") && len(curr.FIM) == 0 && len(prev.Facts.FIM) > 0 {
 		curr.FIM = append([]models.FIMEntry(nil), prev.Facts.FIM...)
 		carried["fim"] = true
@@ -868,7 +872,9 @@ func snapshotEvidenceStructureIssue(snap models.Snapshot) (string, bool) {
 	for _, issue := range res.Issues {
 		switch issue.Code {
 		case "invalid_evidence_epoch", "invalid_collection_mode", "too_many_collector_reports",
-			"loaded_libraries_limit_exceeded", "loaded_libraries_bytes_exceeded", "invalid_loaded_library":
+			"loaded_libraries_limit_exceeded", "loaded_libraries_bytes_exceeded", "invalid_loaded_library",
+			"crypto_assets_loaded_libs_limit_exceeded", "crypto_assets_trust_anchors_limit_exceeded",
+			"crypto_assets_bytes_exceeded", "invalid_crypto_asset":
 			return issue.Detail, true
 		}
 	}
@@ -1266,6 +1272,32 @@ func refreshCertExpiry(certs []models.TLSCertInfo, now time.Time) []models.TLSCe
 		out[i].Expired = now.After(out[i].NotAfter)
 	}
 	return out
+}
+
+func cloneCryptoAssetEvidence(src *models.CryptoAssetEvidence) *models.CryptoAssetEvidence {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.LoadedLibs != nil {
+		cp.LoadedLibs = make([]models.LoadedCryptoLibrary, len(src.LoadedLibs))
+		for i, lib := range src.LoadedLibs {
+			cp.LoadedLibs[i] = lib
+			if lib.SamplePIDs != nil {
+				cp.LoadedLibs[i].SamplePIDs = make([]int, len(lib.SamplePIDs))
+				copy(cp.LoadedLibs[i].SamplePIDs, lib.SamplePIDs)
+			}
+			if lib.SampleComms != nil {
+				cp.LoadedLibs[i].SampleComms = make([]string, len(lib.SampleComms))
+				copy(cp.LoadedLibs[i].SampleComms, lib.SampleComms)
+			}
+		}
+	}
+	if src.TrustAnchors != nil {
+		cp.TrustAnchors = make([]models.CATrustAnchor, len(src.TrustAnchors))
+		copy(cp.TrustAnchors, src.TrustAnchors)
+	}
+	return &cp
 }
 
 func cloneCompliancePosture(src *models.CompliancePosture) *models.CompliancePosture {

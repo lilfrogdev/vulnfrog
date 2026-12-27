@@ -485,8 +485,8 @@ Commands:
 
   Inventory and compliance
     inventory     Query packages, containers, or services
-    compliance    Show compliance summary or export POA&M/OSCAL
-    crypto        Show post-quantum and TLS/SSH crypto posture or export CBOM
+    compliance    Show compliance summary, evaluate frameworks, export POA&M/OSCAL, or evidence packs
+    crypto        Show post-quantum and TLS/SSH crypto posture, graph, plan, or export CBOM
     policy        Show or update workspace policy
     config        Export, validate, or apply declarative config
     advisories    Refresh advisory intel (KEV/EPSS)
