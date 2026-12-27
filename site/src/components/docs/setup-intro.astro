@@ -20,17 +20,17 @@ const [agent, manual, ...headings] = setupHeadings;
 const steps = [
   {
     guide: "install",
-    description: "Run the installer on your Mac or Linux workstation.",
+    description: "Run the installer on your Linux or macOS workstation (Windows CLI via PowerShell), or start immediately with a zero-setup read-only vulnfrog scan.",
     examples: [{ label: "macOS / Linux", code: command("curl -fsSL https://vulnfrog.com/") }],
   },
   {
     guide: "deploy",
-    description: "Point your domain at the VPS, then substitute your SSH target and server URL.",
+    description: "Deploy over SSH to a server, or use local, Docker Compose, or Kubernetes Helm modes.",
     examples: [{ label: "Workstation", code: command("vulnfrog setup --deploy") }],
   },
   {
     guide: "mcp-cli",
-    description: "Sign in at your server URL, choose your MCP client, and check the connection.",
+    description: "Sign in at your server URL and check the connection with the CLI; MCP client setup is optional for CLI-only operators.",
     examples: [{
       label: "Workstation",
       code: [command("vulnfrog login"), command("vulnfrog mcp-config"), command("vulnfrog doctor")].join("\n"),
@@ -38,7 +38,7 @@ const steps = [
   },
   {
     guide: "enrollment",
-    description: "Run the installer from your own server, then verify the host and approve its pairing code.",
+    description: "Enroll Linux hosts over SSH with vulnfrog enroll ssh, or run pull pairing from your own server and approve the pairing code.",
     examples: [
       { label: "Linux host", code: command("curl -fsSL https://vulnfrog.example.com/") },
       { label: "Workstation", code: command("vulnfrog enroll approve") },

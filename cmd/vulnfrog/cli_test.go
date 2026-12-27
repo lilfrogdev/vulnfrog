@@ -1638,7 +1638,7 @@ func TestStatusSanitizesUntrustedFields(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"status":"ready","version":"0.19.2","mode":"standard"}`))
+				_, _ = w.Write([]byte(`{"status":"ready","version":"0.20.0","mode":"standard"}`))
 			}))
 			t.Cleanup(srv.Close)
 

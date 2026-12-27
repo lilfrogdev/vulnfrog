@@ -27,28 +27,25 @@ Vulnfrog turns your Linux servers, configurations, and runtime activity into liv
 curl -fsSL https://vulnfrog.com/install.sh | sh
 ```
 
-**2. Instant read-only scan** (zero setup, zero daemon, nothing left behind; `vulnfrog scan` requires `v0.20.0+`):
+**2. Instant read-only scan** (zero setup, zero daemon, nothing left behind):
 
 ```sh
-vulnfrog scan                       # v0.20.0+: read-only local Linux posture + CVE brief
-vulnfrog scan ops@web-1             # v0.20.0+: read-only SSH scan from macOS/Windows/Linux, nothing installed
+vulnfrog scan                       # read-only local Linux posture + CVE brief
+vulnfrog scan ops@web-1             # read-only SSH scan from macOS/Windows/Linux, nothing installed
 ```
 
-Local scan targets Linux servers (on macOS or Windows, scan a remote Linux host with `vulnfrog scan user@your-server`). `--offline` disables OSV advisory lookups (remote SSH targets still connect over SSH, and local Docker inspection tries the local socket first before falling back to the active Docker CLI context). Add `--json` for scripts or agents. On `v0.19.2` and earlier, `vulnfrog scan` is unavailable; install a `v0.20.0+` release or continue to step 3.
+Local scan targets Linux servers (on macOS or Windows, scan a remote Linux host with `vulnfrog scan user@your-server`). `--offline` disables OSV advisory lookups (remote SSH targets still connect over SSH, and local Docker inspection tries the local socket first before falling back to the active Docker CLI context). Add `--json` for scripts or agents.
 
 **3. Continuous monitoring** (pick your topology):
 
-Single VPS (server; `v0.19.2`-compatible line):
+Single VPS (server + local agent with hardened `vps-web` profile):
 
 ```sh
-vulnfrog setup --deploy ops@vps --tls acme \
+vulnfrog setup --deploy ops@vps --profile vps-web --tls acme \
   --base-url https://vulnfrog.example.com --email ops@example.com
-# v0.20.0+: add --profile vps-web for hardened defaults and a local agent:
-# vulnfrog setup --deploy ops@vps --profile vps-web --tls acme \
-#   --base-url https://vulnfrog.example.com --email ops@example.com
 ```
 
-Dedicated Hub + remote SSH fleet (`v0.20.0+` for `--profile vps-web`, `--enroll`, and `vulnfrog enroll ssh`):
+Dedicated Hub + remote SSH fleet:
 
 ```sh
 vulnfrog setup --deploy ops@hub --profile vps-web --skip-agent-install \
@@ -82,7 +79,7 @@ docker compose up -d
 vulnfrog login https://vulnfrog.example.com
 vulnfrog enroll command
 # Run the printed command on the Linux host, then approve the displayed code:
-vulnfrog enroll approve PAIR-XXXX             # add --wait on v0.20.0+ for the first snapshot and risk brief
+vulnfrog enroll approve PAIR-XXXX --wait      # wait for first snapshot + risk brief
 
 # Optional for coding agents:
 vulnfrog mcp-config --write --client claude
@@ -96,18 +93,18 @@ Follow https://vulnfrog.com/setup.md to deploy Vulnfrog and enroll my servers.
 
 - **Windows CLI:** `irm https://vulnfrog.com/install.ps1 | iex`
 - **Kubernetes:** `helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog --version 0.5.0 -f values.yaml` (see the [Helm guide](docs/distribution/helm.md) for required secrets and node token setup)
-- **MCP clients (12 supported in v0.20.0+):** `claude`, `codex`, `opencode`, `antigravity`, `pi`, `t3-code`, plus `hermes`, `openclaw`, `cursor`, `windsurf`, `cline`, and `zed` (`v0.20.0+`)
+- **MCP clients (12 supported):** `claude`, `codex`, `opencode`, `antigravity`, `pi`, `t3-code`, `hermes`, `openclaw`, `cursor`, `windsurf`, `cline`, and `zed`
 
 ## What It Catches
 
 | Area | What Vulnfrog Ships |
 | --- | --- |
 | **Doors left open** | Connects open ports, `ufw`/`nftables`/`iptables`, SSH, Docker/Podman containers, loaded libraries, and drift into ranked attack paths |
-| **Known bugs** | Flags actively exploited CVEs via OSV, CISA KEV, and EPSS with reachability verdicts, exact fix versions, CI `scan-gate` checks, and signed offline bundles with multi-key ECDSA P-256 keyrings (1 to 16 keys) and optional `offline_bundle_max_age` freshness enforcement |
+| **Known bugs** | Flags actively exploited CVEs via OSV, CISA KEV, and EPSS with reachability verdicts, exact fix versions, CI `scan-gate` checks with workspace policy defaults and expiring exact-match exceptions, and signed offline bundles with multi-key ECDSA P-256 keyrings (1 to 16 keys) and optional `offline_bundle_max_age` freshness enforcement |
 | **Attacks in progress & tripwires** | Pure-Go Linux CO-RE eBPF sensor (no C or clang toolchain) catches reverse shells, container escapes, crypto miners, fileless execution, and privilege escalations live, alongside hash-only FIM and decoy canary files |
 | **Verified fixes & cases** | Groups related findings into host-scoped remediation cases, verifies fixes against fresh post-change evidence, and writes ECDSA P-256 signed closure proofs |
-| **Broken locks & audit paperwork** | Catches expiring certs, weak TLS ciphers, and post-quantum gaps (split KEX, signatures, and libraries) with independent inbound/outbound TLS minimum versions (`1.2` default, `1.3` optional) alongside hybrid ML-KEM key exchange, exports CycloneDX 1.6 CBOMs, and maps servers to 19 NIST 800-53 Rev 5 controls, FedRAMP, STIG, OSCAL 1.1.2, and POA&M CSV |
-| **Built for your agents** | Native Streamable HTTP `/mcp`, zero-`npx` stdio bridge (`vulnfrog mcp`), MCP tools, prompts, Resources, live **MCP Events (`SEP-3415`)**, and 15-minute case-scoped read-only agent wakeups |
+| **Broken locks & audit paperwork** | Catches expiring certs, weak TLS ciphers, and post-quantum gaps (split KEX, signatures, and libraries) with independent inbound/outbound TLS minimum versions (`1.2` default, `1.3` optional) alongside hybrid ML-KEM key exchange, exports CycloneDX 1.6 CBOMs, and maps servers to 19 NIST 800-53 Rev 5 controls, FedRAMP, STIG, configurable ConMon remediation SLAs, OSCAL 1.1.2, and POA&M CSV |
+| **Built for your agents** | Native Streamable HTTP `/mcp`, zero-`npx` stdio bridge (`vulnfrog mcp`), MCP tools, prompts, Resources, live **MCP Events (`SEP-3415`)**, scoped host-tag/category alert and wakeup routing, `--prompt-file` runbooks, declarative `vulnfrog config export\|validate\|apply`, and 15-minute case-scoped read-only agent wakeups |
 
 ## Security Invariants
 
@@ -120,9 +117,11 @@ Follow https://vulnfrog.com/setup.md to deploy Vulnfrog and enroll my servers.
 ## Common Commands
 
 ```sh
-vulnfrog scan                           # (v0.20.0+) zero-setup read-only local Linux security brief
-vulnfrog scan ops@web-1                 # (v0.20.0+) zero-setup read-only SSH security brief (macOS/Windows/Linux)
-vulnfrog enroll ssh ops@web-1 --tag env=prod  # (v0.20.0+) push-install and enroll Linux hosts over SSH
+vulnfrog scan                           # zero-setup read-only local Linux security brief
+vulnfrog scan ops@web-1                 # zero-setup read-only SSH security brief (macOS/Windows/Linux)
+vulnfrog enroll ssh ops@web-1 --tag env=prod  # push-install and enroll Linux hosts over SSH
+vulnfrog config export --out vulnfrog.yaml    # declarative config; apply --dry-run to plan
+vulnfrog wakeup create --name soc --type agent_webhook --target-url https://agents.example.com/wake --host-tag env=prod --category runtime --prompt-file ./runbook.txt  # scoped routing + runbook
 vulnfrog status                         # fleet posture and at-risk hosts
 vulnfrog paths explain web-01           # host attack graph and ranked fixes
 vulnfrog cases list --state open        # open remediation cases and verification status

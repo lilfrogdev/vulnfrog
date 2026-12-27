@@ -1,10 +1,10 @@
-# Vulnfrog Quickstart (`v0.19.2`)
+# Vulnfrog Quickstart (`v0.20.0`)
 
 Headless, agent-native Linux security in pure-Go binaries with zero telemetry.
 Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate
 #5247), with FIPS 140-3 mode enabled by default; validation applies to the module
 under its Security Policy, not an independent certification of Vulnfrog itself.
-Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.19.2`).
+Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.20.0`).
 
 ## 1. Install the CLI
 
@@ -13,43 +13,43 @@ macOS / Linux (SHA-256 + automatic Cosign verification when `cosign` is on `PATH
 ```bash
 curl -fsSL https://vulnfrog.com/install.sh | sh
 # GitHub raw fallback pinned to a release tag:
-# curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.19.2/scripts/install.sh | sh
+# curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.20.0/scripts/install.sh | sh
 vulnfrog version
 ```
 
-Pin the release with `--version`, for example `... | sh -s -- --version v0.19.2`, or
-download the script and run `sh install.sh --version v0.19.2`.
+Pin the release with `--version`, for example `... | sh -s -- --version v0.20.0`, or
+download the script and run `sh install.sh --version v0.20.0`.
 
 Windows (PowerShell 5.1+ / 7+, CLI only):
 
 ```powershell
 irm https://vulnfrog.com/install.ps1 | iex
 # GitHub raw fallback pinned to a release tag:
-# irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.19.2/scripts/install.ps1 | iex
+# irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.20.0/scripts/install.ps1 | iex
 vulnfrog version
 ```
 
 Download the script to pin the installed binary with `-Version`, for example
-`.\install.ps1 -Version v0.19.2`.
+`.\install.ps1 -Version v0.20.0`.
 
 Native Linux packages (`.deb` / `.rpm` from [GitHub Releases](https://github.com/lilfrogdev/vulnfrog/releases), FHS `/usr/bin/...`):
 
 ```bash
 # Debian / Ubuntu (replace amd64 with arm64 on ARM64)
-sudo dpkg -i vulnfrog_0.19.2_linux_amd64.deb
-sudo dpkg -i vulnfrog-agent_0.19.2_linux_amd64.deb
+sudo dpkg -i vulnfrog_0.20.0_linux_amd64.deb
+sudo dpkg -i vulnfrog-agent_0.20.0_linux_amd64.deb
 
 # RHEL / Rocky / Alma / Fedora
-sudo rpm -Uvh vulnfrog_0.19.2_linux_amd64.rpm
-sudo rpm -Uvh vulnfrog-agent_0.19.2_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog_0.20.0_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog-agent_0.20.0_linux_amd64.rpm
 ```
 
 An Ansible role and Homebrew formula generator are documented in
 [distribution/packaging.md](distribution/packaging.md).
 
-## 2. Run an Instant Read-Only Scan (Zero Setup, v0.20.0+)
+## 2. Run an Instant Read-Only Scan (Zero Setup)
 
-Requires v0.20.0+. Get an immediate security brief before deploying anything:
+Get an immediate security brief before deploying anything:
 
 ```bash
 vulnfrog scan                                  # local Linux posture + CVE brief
@@ -67,34 +67,31 @@ SSH targets still connect over SSH, and local Docker inspection tries the local
 socket first before falling back to the active Docker CLI context). Use
 `--top N` to change how many risks are shown (default `3`, `0` shows all), and
 `--ssh-port`, `--ssh-identity`, or `--timeout` for custom SSH access.
+Pass `--policy-file <yaml|json>` to load a bounded local policy (up to 64 KiB)
+without a server; `vulnfrog scan-gate` applies policy to Trivy or CycloneDX
+artifacts (see [evidence/external-scan.md](evidence/external-scan.md)).
 
 ## 3. Deploy the Server
 
-Option A, single VPS over SSH: the `--profile vps-web` profile (requires
-v0.20.0+) installs the server plus a local agent, configures Let's Encrypt ACME,
-and mirrors Linux agent binaries into `/var/lib/vulnfrog/agent-bin`. The profile
-applies hardened `server.yaml` defaults, refuses `--tls none`, and requires a
-canonical public `https://` base URL for `acme` and `caddy`, while
-`--tls tailscale` can omit `--base-url` and derive it from tailnet DNS (see
-[distribution/vps-web.md](distribution/vps-web.md)). On v0.19.2, omit
-`--profile vps-web`:
+Option A, single VPS over SSH: the `--profile vps-web` profile installs the
+server plus a local agent, configures Let's Encrypt ACME, and mirrors Linux agent
+binaries into `/var/lib/vulnfrog/agent-bin`. The profile applies hardened
+`server.yaml` defaults, refuses `--tls none`, and requires a canonical public
+`https://` base URL for `acme` and `caddy`, while `--tls tailscale` can omit
+`--base-url` and derive it from tailnet DNS (see
+[distribution/vps-web.md](distribution/vps-web.md)).
 
 ```bash
-# v0.19.2-compatible deploy (omit --profile vps-web):
-vulnfrog setup --deploy ops@vps --tls acme \
-  --base-url https://vulnfrog.example.com --email ops@example.com
-
-# v0.20.0+: hardened vps-web profile
+# Hardened vps-web profile
 vulnfrog setup --deploy ops@vps --profile vps-web \
   --base-url https://vulnfrog.example.com --dry-run
 vulnfrog setup --deploy ops@vps --profile vps-web --tls acme \
   --base-url https://vulnfrog.example.com --email ops@example.com
 ```
 
-Option B, dedicated Hub + remote SSH fleet (requires v0.20.0 for
-`--profile vps-web`, `--enroll`, and `vulnfrog enroll ssh`): deploy the server
-without a local agent, enroll remote Linux hosts during deploy, and print
-per-host risk briefs. Add more hosts anytime over SSH:
+Option B, dedicated Hub + remote SSH fleet: deploy the server without a local
+agent, enroll remote Linux hosts during deploy, and print per-host risk briefs.
+Add more hosts anytime over SSH:
 
 ```bash
 vulnfrog setup --deploy ops@hub --profile vps-web --skip-agent-install \
@@ -104,16 +101,15 @@ vulnfrog setup --deploy ops@hub --profile vps-web --skip-agent-install \
 vulnfrog enroll ssh ops@web-2 --tag env=prod
 ```
 
-On v0.20.0+, during `vulnfrog setup --deploy`, the CLI opportunistically detects
-local MCP clients. `--mcp-auto` wires detected local MCP clients without
-prompting, and `--no-mcp` skips local MCP detection entirely (both v0.20.0+). On
-hosts with no supported MCP clients, or for pure CLI usage, no MCP
-configuration is required.
+During `vulnfrog setup --deploy`, the CLI opportunistically detects local MCP
+clients. `--mcp-auto` wires detected local MCP clients without prompting, and
+`--no-mcp` skips local MCP detection entirely. On hosts with no supported MCP
+clients, or for pure CLI usage, no MCP configuration is required.
 
-Inbound and outbound TLS minima default to `1.2`; on v0.20.0+, pass
-`--tls-min-version`, `--tls-outbound-min-version`, or `--agent-tls-min-version`
-with `1.3` to require TLS 1.3 per direction. Hybrid ML-KEM key exchange stays
-enabled at either minimum.
+Inbound and outbound TLS minima default to `1.2`; pass `--tls-min-version`,
+`--tls-outbound-min-version`, or `--agent-tls-min-version` with `1.3` to require
+TLS 1.3 per direction. Hybrid ML-KEM key exchange stays enabled at either
+minimum.
 
 Option C, local, remote bundle, or Docker Compose:
 
@@ -153,10 +149,9 @@ vulnfrog doctor
 ```
 
 `vulnfrog mcp-config` supports `claude`, `codex`, `opencode`, `antigravity`,
-`pi`, and `t3-code`, plus six additional clients in v0.20.0+: `hermes`,
-`openclaw`, `cursor`, `windsurf`, `cline`, and `zed`. Per-client formats,
-transports, and auth modes are in
-[distribution/mcp-clients.md](distribution/mcp-clients.md).
+`pi`, and `t3-code`, plus six additional clients: `hermes`, `openclaw`, `cursor`,
+`windsurf`, `cline`, and `zed`. Per-client formats, transports, and auth modes
+are in [distribution/mcp-clients.md](distribution/mcp-clients.md).
 
 In T3 Code, run `vulnfrog mcp-config --client t3-code --write` and apply the printed `t3_mcp_server_update` payload (defaults to the native `vulnfrog mcp` stdio bridge with cross-process OAuth refresh).
 
@@ -184,7 +179,7 @@ workspace setup.
 
 ## 5. Enroll Linux Hosts
 
-### Push over SSH (v0.20.0+)
+### Push over SSH
 
 From any logged-in workstation, install, configure, and enroll one or more Linux
 hosts over SSH:
@@ -196,9 +191,11 @@ vulnfrog enroll ssh --upgrade --enable-logs --tag env=prod ops@web-1
 
 `vulnfrog enroll ssh` verifies binary checksums, preserves the existing host
 token on re-runs, and waits for the first authoritative snapshot before printing
-a host risk brief. Re-runs and `--upgrade` with no provisioning flags refresh
-only the agent binary and preserve existing `/etc/vulnfrog/agent.yaml`, the
-systemd unit, host token, and sensor drop-ins by default. Passing explicit
+a host risk brief. Re-runs and `--upgrade` preserve existing
+`/etc/vulnfrog/agent.yaml`, the systemd unit, host token, and sensor drop-ins by
+default: a plain re-run keeps an already-installed binary and restarts the
+service, while `--upgrade` with no provisioning flags refreshes only the agent
+binary. Passing explicit
 provisioning flags performs a validated surgical YAML merge with an
 `agent.yaml.bak` backup and TLS 1.3 downgrade protection. `--replace-agent-config`
 is a provisioning-only flag for `enroll ssh`, `setup --deploy`, and `/install.sh`
@@ -261,16 +258,16 @@ Approve the displayed `PAIR-XXXX` code on your workstation (or via MCP `approve_
 
 ```bash
 vulnfrog enroll pending
-vulnfrog enroll approve PAIR-XXXX              # add --wait on v0.20.0+ for the first snapshot and risk brief
+vulnfrog enroll approve PAIR-XXXX              # add --wait for the first snapshot and risk brief
 vulnfrog hosts
 ```
 
-On v0.20.0+, `--wait` waits up to 20s for the host's first snapshot and prints
-the host risk brief.
+`--wait` waits up to 20s for the host's first snapshot and prints the host risk
+brief.
 
 ### Agent credential rotation
 
-Agent credentials support bounded overlapping dual-token rotation (requires v0.20.0):
+Agent credentials support bounded overlapping dual-token rotation:
 
 ```bash
 # 1. Issue the new generation while the current token stays valid during the grace window.
@@ -316,7 +313,7 @@ vulnfrog upgrade --verify-signature --restart
 # SHA256SUMS.sigstore.json (requires cosign on PATH; cannot combine with --sha256)
 sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --verify-signature --restart
 
-# Refresh binary and preserve config/unit/token/drop-ins over SSH (v0.20.0+);
+# Refresh binary and preserve config/unit/token/drop-ins over SSH;
 # explicit provisioning flags apply a validated surgical YAML merge with
 # agent.yaml.bak backup and TLS 1.3 downgrade protection; add
 # --replace-agent-config to rewrite agent.yaml fully

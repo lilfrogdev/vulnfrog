@@ -479,12 +479,17 @@ named regulatory baselines (`standard`, `fedramp_moderate`, `fedramp_high`,
 `stig`).
 
 Other workspace policy controls: `additional_sensitive_ports` is additive on top
-of the 8 built-in sensitive ports; `ssh_failed_threshold` and
-`ssh_quiet_hours` tune SSH authentication failure alerting. SSH failed-login
+of the 8 built-in sensitive ports (up to 128 ports, deduplicated); `ssh_failed_threshold`
+(`1..10000`, default `10`) sets failed logins per source IP within the 15-minute
+burst window, and `ssh_quiet_hours` (`1..168`, default `24`) is the quiet window
+after which a stale SSH brute-force finding auto-resolves when the host's SSH is
+no longer publicly exposed and no recent failures remain. SSH failed-login
 detection aggregates `ssh_failed` events over a bounded 15-minute observation
 window across batches, so thresholds up to `10000` trigger reliably when an
 agent delivers events in multiple log batches. Suppression governance uses
-`require_suppression_reason` and `max_suppression_hours`.
+`require_suppression_reason` (suppressions require a reason) and
+`max_suppression_hours` (`0..8760`; when greater than `0`, suppressions require
+a bounded expiry no longer than the configured maximum).
 
 ### Declarative configuration
 
@@ -497,8 +502,11 @@ vulnfrog config apply --file config.yaml --dry-run
 vulnfrog config apply --file config.yaml
 ```
 
-Exports use deterministic ordering, include only authorized resources, and never
-export secrets, tokens, or keys. `validate` checks the file before any write;
+Exports use deterministic ordering, include only authorized resources, omit
+recognized secret fields (tokens, keys, passwords, and masked values), and
+strip URL userinfo, query strings, and fragments (URL paths and prompt text are
+preserved, so review exported files before sharing or committing). `validate`
+checks the file before any write;
 `apply` validates first, never deletes resources absent from the file, and is
 idempotent on repeat apply. Partial failures are reported explicitly rather than
 silently ignored. Validation is shared across REST, MCP, and declarative config
@@ -600,11 +608,13 @@ case without creating a proof; only the reconciler writes verified closure. See
   notifications or governance/proof delivery. PagerDuty channels receive
   episode-scoped `trigger`, `acknowledge`, and `resolve` events with a
   deterministic dedup key per workspace, channel, case, and episode. Durable
-  per-channel and per-wakeup storm counters pause further triggers for 15 minutes
-  when a burst reaches the default threshold of 20 case opens in 60 seconds (the
-  20th opening and subsequent triggers are suppressed); pause state survives
-  restarts, and storm pausing never blocks resolve events or governance/proof
-  delivery.
+  per-channel and per-wakeup storm counters pause further triggers for a
+  configurable pause (default 15 minutes) when a burst reaches a configurable
+  threshold (default 20 case opens in 60 seconds; the 20th opening and
+  subsequent triggers are suppressed). Workspace `policy.storm` overrides
+  `window_seconds`, `threshold`, and `pause_seconds` (`10..3600`, `2..1000`,
+  `30..86400`). Pause state survives restarts, and storm pausing never blocks
+  resolve events or governance/proof delivery.
 
 ## Application allowlisting with fapolicyd
 

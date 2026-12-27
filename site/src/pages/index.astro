@@ -28,7 +28,7 @@ const CATCHES: BentoFeature[] = [
   {
     art: "risk",
     title: "Known bugs",
-    body: "Flags actively exploited CVEs via OSV, KEV, and EPSS, with exact fix versions.",
+    body: "Flags actively exploited CVEs via OSV, KEV, and EPSS, with exact fix versions and CI scan-gate checks.",
   },
   {
     art: "tripwire",
@@ -48,22 +48,22 @@ const CATCHES: BentoFeature[] = [
   {
     art: "audit",
     title: "Audit paperwork",
-    body: "Maps your servers to NIST, FedRAMP, and STIG controls, ready to export for auditors.",
+    body: "Maps servers to NIST, FedRAMP, and STIG controls, with customizable ConMon SLAs and verified closure proofs for auditors.",
   },
 ];
 
 const FAQS: FaqItem[] = [
   {
     title: "Can the agent modify or touch my servers?",
-    body: "No. The Linux agent is strictly read-only: it only collects and reports posture and runtime telemetry. It takes no remote commands, opens no listening ports, and changes nothing on disk.",
+    body: "No. The Linux agent is strictly read-only on your host: it takes no remote commands, opens no listening ports, and never modifies host configs or workloads (systemd restricts writes to its own state directory, /var/lib/vulnfrog-agent).",
   },
   {
     title: "Where does my data live?",
-    body: "Entirely on your own infrastructure. Your server, your SQLite database, and your Parquet logs. There is no SaaS dependency and zero telemetry sent back to us.",
+    body: "Stored on your own infrastructure: your server, your SQLite database, and your Parquet, S3, or ClickHouse logs. There is zero vendor telemetry or SaaS phone-home; by default the server queries api.osv.dev with package names, versions, and ecosystems, fetches the CISA KEV catalog, and queries FIRST EPSS by CVE ID, and airgap_mode disables all outbound advisory lookups in favor of signed offline bundles.",
   },
   {
     title: "Is every change audited?",
-    body: "Yes. Every API, CLI, and MCP write is recorded in a tamper-evident audit log capturing who made the change, how it happened, and what changed.",
+    body: "API, CLI, MCP, and declarative config writes are recorded in a SHA-256 hash-chained audit log capturing who made the change, how it happened, and what changed. High-impact lifecycle operations commit atomically in SQLite; standard writes append after commit and log delivery errors rather than rolling back the mutation.",
   },
   {
     title: "How is access controlled and secured?",
@@ -71,7 +71,7 @@ const FAQS: FaqItem[] = [
   },
   {
     title: "Why is there no web dashboard?",
-    body: "We're building for an agentic future. We believe the future of security work isn't another dashboard, it's the agent interface you already live in. And if you ever want a dashboard, every piece of data is queryable over our API, CLI, and MCP so you can build one in minutes.",
+    body: "We're building for an agentic future. We believe the future of security work isn't another dashboard, it's the agent interface you already live in. And if you ever want a dashboard, the posture, compliance, and log data is queryable over our API, CLI, and MCP so you can build your own.",
   },
 ];
 
@@ -118,8 +118,8 @@ const useCaseTitle = "text-3xl font-semibold tracking-tight text-balance sm:text
           Built to catch threats. <span class="text-brand">Designed for your agents.</span>
         </h1>
         <p data-enter class="mx-auto mt-4 max-w-2xl text-base text-pretty text-muted-foreground [--i:2] sm:mt-5 sm:text-lg">
-          Vulnfrog turns your servers, configurations, and runtime activity into live context your AI agents can query
-          and act on. Everything you need to secure production, right where you already work.
+          Vulnfrog turns your servers, configurations, and runtime activity into live context your AI agents and CLI
+          operators can query and act on, right where you already work.
         </p>
         <div data-enter class="mt-7 flex flex-wrap items-center justify-center gap-3 [--i:3]">
           <a href={DOCS_URL} class={cn(buttonVariants(), "h-11 rounded-xl px-5 text-[15px] hover:bg-brand")}>
@@ -146,11 +146,13 @@ const useCaseTitle = "text-3xl font-semibold tracking-tight text-balance sm:text
       <div slot="alert">
         <h2 class={useCaseTitle}>Get woken up when it matters.</h2>
         <p class="mt-3 text-base text-pretty text-muted-foreground sm:text-lg">
-          When Vulnfrog spots a real exposure or live attack, it wakes your agent with a 15-minute read-only pass or
-          pings your team. Quiet the rest of the time.
+          When Vulnfrog spots a real exposure or live attack, it routes by host tag and category, waking your agent
+          with a 15-minute read-only pass or pinging your team. Quiet the rest of the time.
         </p>
         <p class="mt-3 text-sm text-pretty text-muted-foreground sm:text-base">
-          The responder prompt is fully customizable: triage only, apply fixes, or run any playbook you need.
+          Responder runbooks are customizable for triage and investigation. The optional 15-minute wakeup token permits
+          only bound case and evidence reads; applying fixes on a server uses your separate SSH, IaC, or responder
+          authorization.
         </p>
         <div class="mt-6 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
           <span>Works with</span>

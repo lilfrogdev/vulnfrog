@@ -845,6 +845,41 @@ Every reconciliation action is written to the governance audit log with
 for a complete example, including `default_alert_severity`, alert cooldowns,
 certificate thresholds, and `kev_promoted` / `epss_spike` wakeup events.
 
+The same declarative configuration can be exported, validated, and applied
+against a running server without editing `server.yaml`:
+
+```bash
+vulnfrog config export --out config.yaml        # deterministic YAML (--json for JSON)
+vulnfrog config validate --file config.yaml
+vulnfrog config apply --file config.yaml --dry-run
+vulnfrog config apply --file config.yaml
+```
+
+`config export` writes workspaces, policies, custom roles, alert channels, and
+wakeups in deterministic order, exports only authorized resources and custom
+roles (never built-in system roles), omits recognized secret fields (tokens,
+keys, passwords, and masked values), strips URL userinfo, query strings, and
+fragments while preserving URL paths and prompt text (review exported files
+before sharing or committing), drops expired scan exceptions, and writes
+`--out` as `0600`. `config validate`
+strictly parses YAML or JSON (unknown fields rejected, up to 1 MiB) before any
+write and shares validation with REST and MCP. `config apply` validates first,
+reconciles idempotently, never deletes resources absent from the file, reports
+created/updated/unchanged/failed counts (or ordered JSON items with `--json`),
+and reports partial failures without rolling back completed items; `--dry-run`
+prints counts by default (or ordered per-item actions with `--json`) without
+writing.
+
+Re-applying an exported file preserves existing secrets: omitted or masked
+values (`********` or `****suffix`) leave stored secrets unchanged, explicit new
+values replace them, and an unresolved masked secret on a new resource is
+rejected before any write. Policy `default_triage_prompt` and wakeup
+`config.prompt_template` (including the CLI `--prompt-file` path) all run the
+same six-placeholder validator for `{{case_id}}`, `{{resource_uri}}`,
+`{{severity}}`, `{{event}}`, `{{workspace_id}}`, and `{{mcp_resource}}`;
+unsupported placeholders are rejected by `config validate`, REST, and MCP, and
+legacy stored templates fall back to the built-in safe brief at delivery.
+
 ## Alerts and agent wakeups
 
 Vulnfrog alerts humans through Discord, Slack, Telegram, email, PagerDuty, and
@@ -863,7 +898,62 @@ vulnfrog setup --alert-severity high
 ```
 
 The onboarding interview and declarative `workspaces[].policy.default_alert_severity`
-set the same value. Explicit per-channel or per-wakeup `min_severity` always wins.
+set the same value. Explicit per-channel or per-wakeup `min_severity` always wins
+unless the workspace severity floor is enforced.
+
+### Routing selectors, severity floors, and delivery budgets
+
+Alert channels and wakeups accept scoped routing options, validated on create
+and update:
+
+- **Selectors:** repeatable `--host-tag k=v` (a bare `--host-tag env` matches any
+  host carrying the key) and repeatable `--category <category>` limit delivery
+  to matching hosts and findings. The 11 categories are `exposure`,
+  `toxic_combo`, `ssh`, `firewall`, `docker`, `cve`, `tls`, `compliance`, `fim`,
+  `logs`, and `runtime`. `--clear-host-tags` and `--clear-categories` remove
+  selectors.
+- **Severity floors:** omitting `min_severity` inherits workspace
+  `default_alert_severity` on creation and preserves the existing stored
+  threshold on update. Workspace `min_alert_severity` is a floor; setting
+  `enforce_min_alert_severity: true` (or
+  `vulnfrog policy set --enforce-min-alert-severity`) raises any channel or
+  wakeup threshold that is less severe than that floor. Otherwise an explicit
+  per-channel or per-wakeup `min_severity` wins.
+- **Cooldowns:** per-channel `--cooldown <minutes>` overrides workspace
+  `alert_cooldown_minutes` (default `60`; `0` disables cooldown; per-channel
+  override max `43200`), and `--inherit-cooldown` clears the override so the
+  channel follows the workspace value again. Wakeups use their own `--cooldown`
+  (default `30`) and `--max-per-hour` (default `10`).
+- **Timeouts and payloads:** `--timeout` accepts a whole number of seconds from
+  `1s` to `30s` (default `10s`) for alert channels and wakeups.
+  `--payload-mode standard|compact` defaults to `standard`; `compact` is
+  supported only by generic `webhook` alert channels and `agent_webhook`
+  wakeups and is rejected for other types. Compact `webhook` alert payloads
+  keep workspace/host identifiers, fingerprint, title, severity, category, rule,
+  case/dedup metadata, and `url` without evidence or remediation fields;
+  compact `agent_webhook` wakeup payloads keep event, severity, workspace, case,
+  resource URI, and MCP metadata while omitting `prompt` and `evidence`.
+- **Storm and retry policy:** workspace `policy.storm` overrides the storm
+  defaults (`window_seconds` `10..3600` default `60`, `threshold` `2..1000`
+  default `20`, `pause_seconds` `30..86400` default `900`). Workspace
+  `policy.notification_max_attempts` (`1..10`, default `5`) and
+  `policy.notification_retry_seconds` (`1..300`, default `5`) bound delivery
+  outbox retries. Set them with `vulnfrog policy set --storm-window`,
+  `--storm-threshold`, `--storm-pause`, `--notification-max-attempts`, and
+  `--notification-retry-seconds`.
+
+```bash
+vulnfrog alert create --name ops-webhook --type webhook \
+  --webhook-url https://hooks.example.com/ops --min-severity high \
+  --host-tag env=prod --category cve --category exposure \
+  --cooldown 15 --timeout 15s --payload-mode compact
+vulnfrog wakeup create --name hermes-prod --type hermes \
+  --target-url https://hermes.example.com/hook --secret "$HERMES_WEBHOOK_SECRET" \
+  --host-tag env=prod --category runtime --timeout 20s \
+  --prompt-file ./runbooks/hermes-triage.md
+vulnfrog policy set --min-alert-severity high --enforce-min-alert-severity \
+  --storm-threshold 25 --notification-max-attempts 6 --notification-retry-seconds 10
+```
 
 ### PagerDuty Events API v2
 
@@ -927,7 +1017,9 @@ STARTTLS uses the server outbound TLS floor (`server.tls.outbound_min_version`).
 Without `require_starttls`, STARTTLS is negotiated when offered, but Go's
 `net/smtp.PlainAuth` permits plaintext authentication on `localhost`; set
 `require_starttls: true` to prevent cleartext credential transmission over
-unencrypted connections.
+unencrypted connections. On the CLI, pass `--require-starttls` with
+`vulnfrog alert create` (or update with `--id`) for an `email` channel to write
+`require_starttls: "true"`.
 
 ### External agent wakeups
 
@@ -948,10 +1040,17 @@ incident brief. Types: `openclaw`, `hermes`, and `agent_webhook`.
   `default_triage_prompt` → built-in incident brief. Prompt templates accept
   only the six trusted server-controlled placeholders `{{case_id}}`,
   `{{resource_uri}}`, `{{severity}}`, `{{event}}`, `{{workspace_id}}`, and
-  `{{mcp_resource}}`; REST and MCP validation reject other placeholders on
-  wakeup and policy updates, while declarative reconciliation accepts them on
-  sync and delivery falls back to the built-in safe brief instead of rendering
-  any unsupported or legacy stored template.
+  `{{mcp_resource}}`; REST, MCP, and declarative validation (including
+  `config validate`, `config apply`, and startup reconciliation) reject
+  unsupported placeholders on wakeup and policy updates, while legacy stored
+  templates fall back to the built-in safe brief at delivery time.
+- **Local prompt runbooks (`--prompt-file`).** `vulnfrog wakeup create
+  --prompt-file FILE` (create or update with `--id`) and `vulnfrog policy set
+  --prompt-file FILE` load the template from a bounded local regular file of at
+  most 64 KiB. The path is checked as a regular file before opening, so a FIFO
+  or other non-regular file is rejected instead of blocking. Contents must be
+  non-empty valid UTF-8 with no NUL bytes and pass the same six-placeholder
+  validation as `--prompt-template`.
 - **15-minute case-scoped read-only wakeup token** (`--include-mcp-token`) mints
   a `vfo_` OAuth token bound to the active remediation case, wakeup, and
   workspace (validating the active case version and trigger finding at mint
@@ -959,9 +1058,10 @@ incident brief. Types: `openclaw`, `hermes`, and `agent_webhook`.
   Supported targets (Hermes and `agent_webhook`) receive the token only in the
   `X-Vulnfrog-MCP-Token` HTTP request header; it is never placed in the JSON
   body, prompt, stored wakeup event, or delivery outbox payload, and outbox
-  retries remint a fresh token. REST and MCP validation reject
-  `include_mcp_token: true` on OpenClaw wakeups, and delivery also rejects it if
-  configured via declarative sync because OpenClaw cannot accept out-of-band
+  retries remint a fresh token. REST, MCP, and declarative validation
+  (including startup reconciliation) all reject `include_mcp_token: true` on
+  OpenClaw wakeups, and delivery also rejects any legacy stored OpenClaw wakeup
+  with `include_mcp_token: true` because OpenClaw cannot accept out-of-band
   token headers; leave `include_mcp_token` disabled on OpenClaw wakeups and use
   a preconfigured connector. The woken agent can read only that case's MCP
   resources (`vulnfrog://cases/{case_id}` and
@@ -1005,9 +1105,9 @@ Trigger events: `runtime_detection`, `attack_path`, `fim_change`, `kev_cve`,
 `kev_promoted`, `epss_spike`, and `finding_opened` (the default set). A custom
 `--prompt-template` can use only the six trusted placeholders `{{case_id}}`,
 `{{resource_uri}}`, `{{severity}}`, `{{event}}`, `{{workspace_id}}`, and
-`{{mcp_resource}}`. Templates with any other placeholder are rejected by REST and MCP validation,
-and any legacy or declaratively stored template with unsupported placeholders
-falls back to the built-in safe brief at delivery time. Delivery history is available over REST at `/api/v1/wakeups/events` and via
+`{{mcp_resource}}`. Templates with any other placeholder are rejected by REST,
+MCP, and declarative validation, and any legacy stored template with unsupported
+placeholders falls back to the built-in safe brief at delivery time. Delivery history is available over REST at `/api/v1/wakeups/events` and via
 `vulnfrog wakeup history`; wakeup rules and test dispatches can be managed through
 the `list_wakeups`, `upsert_wakeup`, `delete_wakeup`, and `test_wakeup` MCP tools.
 
