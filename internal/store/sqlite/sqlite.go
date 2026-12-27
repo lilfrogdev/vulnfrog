@@ -516,15 +516,19 @@ func (s *SQLiteStore) CreateAPIKey(ctx context.Context, key models.APIKey) error
 	if key.CreatedAt.IsZero() {
 		key.CreatedAt = time.Now().UTC()
 	}
+	var userID any
+	if strings.TrimSpace(key.UserID) != "" {
+		userID = key.UserID
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO api_keys(id, workspace_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		key.ID, key.WorkspaceID, key.Name, key.KeyHash, key.KeyPrefix, encodeStrings(key.Scopes), timePtrParam(key.LastUsedAt), timePtrParam(key.ExpiresAt), formatTime(key.CreatedAt))
+		`INSERT INTO api_keys(id, workspace_id, user_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		key.ID, key.WorkspaceID, userID, key.Name, key.KeyHash, key.KeyPrefix, encodeStrings(key.Scopes), timePtrParam(key.LastUsedAt), timePtrParam(key.ExpiresAt), formatTime(key.CreatedAt))
 	return mapConflict(err)
 }
 
 func (s *SQLiteStore) ListAPIKeys(ctx context.Context, workspaceID string) ([]models.APIKey, error) {
 	rows, err := s.reader().QueryContext(ctx,
-		`SELECT id, workspace_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC`,
+		`SELECT id, workspace_id, user_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC`,
 		workspaceID)
 	if err != nil {
 		return nil, err
@@ -535,9 +539,12 @@ func (s *SQLiteStore) ListAPIKeys(ctx context.Context, workspaceID string) ([]mo
 	for rows.Next() {
 		var k models.APIKey
 		var scopes, createdAt string
-		var lastUsed, expires sql.NullString
-		if err := rows.Scan(&k.ID, &k.WorkspaceID, &k.Name, &k.KeyHash, &k.KeyPrefix, &scopes, &lastUsed, &expires, &createdAt); err != nil {
+		var userID, lastUsed, expires sql.NullString
+		if err := rows.Scan(&k.ID, &k.WorkspaceID, &userID, &k.Name, &k.KeyHash, &k.KeyPrefix, &scopes, &lastUsed, &expires, &createdAt); err != nil {
 			return nil, err
+		}
+		if userID.Valid {
+			k.UserID = userID.String
 		}
 		k.Scopes = decodeStrings(scopes)
 		k.LastUsedAt = parseNullTime(lastUsed)
@@ -551,16 +558,19 @@ func (s *SQLiteStore) ListAPIKeys(ctx context.Context, workspaceID string) ([]mo
 func (s *SQLiteStore) GetAPIKeyByHash(ctx context.Context, keyHash string) (*models.APIKey, error) {
 	var k models.APIKey
 	var scopes, createdAt string
-	var lastUsed, expires sql.NullString
+	var userID, lastUsed, expires sql.NullString
 	err := s.reader().QueryRowContext(ctx,
-		`SELECT id, workspace_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at FROM api_keys WHERE key_hash = ? AND key_hash <> ''`,
+		`SELECT id, workspace_id, user_id, name, key_hash, key_prefix, scopes_json, last_used_at, expires_at, created_at FROM api_keys WHERE key_hash = ? AND key_hash <> ''`,
 		keyHash).
-		Scan(&k.ID, &k.WorkspaceID, &k.Name, &k.KeyHash, &k.KeyPrefix, &scopes, &lastUsed, &expires, &createdAt)
+		Scan(&k.ID, &k.WorkspaceID, &userID, &k.Name, &k.KeyHash, &k.KeyPrefix, &scopes, &lastUsed, &expires, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if userID.Valid {
+		k.UserID = userID.String
 	}
 	k.Scopes = decodeStrings(scopes)
 	k.LastUsedAt = parseNullTime(lastUsed)
@@ -2231,6 +2241,11 @@ func syncHostFindingsWithSignalsCategoryTx(ctx context.Context, tx sqlTxConn, wo
 	if err != nil {
 		return nil, nil, err
 	}
+	riskAcceptances, err := loadActiveRiskAcceptances(ctx, tx, workspaceID, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	riskIndex := newRiskAcceptanceIndex(riskAcceptances)
 	suppressionFor := suppressionMatcher(sups)
 
 	out := make([]models.Finding, len(findings))
@@ -2278,6 +2293,10 @@ func syncHostFindingsWithSignalsCategoryTx(ctx context.Context, tx sqlTxConn, wo
 		}
 
 		if sup, ok := suppressionFor(hostID, f.Fingerprint); ok {
+			supCopy := sup
+			f.Status = models.FindingStatusSuppressed
+			f.Suppression = &supCopy
+		} else if sup, ok := riskAcceptanceSuppressionForFindingIndexed(riskIndex, f, now); ok {
 			supCopy := sup
 			f.Status = models.FindingStatusSuppressed
 			f.Suppression = &supCopy
@@ -2604,11 +2623,16 @@ func (s *SQLiteStore) queryFindings(ctx context.Context, workspaceID, where stri
 	if err != nil {
 		return nil, err
 	}
-	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), workspaceID, commonFindingHostID(findings), findingFingerprints(findings), time.Now().UTC())
+	now := time.Now().UTC()
+	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), workspaceID, commonFindingHostID(findings), findingFingerprints(findings), now)
 	if err != nil {
 		return nil, err
 	}
-	attachSuppressions(findings, sups)
+	acceptances, err := loadActiveRiskAcceptances(ctx, s.reader(), workspaceID, now)
+	if err != nil {
+		return nil, err
+	}
+	attachSuppressions(findings, sups, acceptances)
 	return findings, nil
 }
 
@@ -2673,11 +2697,16 @@ func (s *SQLiteStore) GetFindingsByIDs(ctx context.Context, workspaceID string, 
 		}
 		findings = append(findings, rows...)
 	}
-	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), workspaceID, commonFindingHostID(findings), findingFingerprints(findings), time.Now().UTC())
+	now := time.Now().UTC()
+	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), workspaceID, commonFindingHostID(findings), findingFingerprints(findings), now)
 	if err != nil {
 		return nil, err
 	}
-	attachSuppressions(findings, sups)
+	acceptances, err := loadActiveRiskAcceptances(ctx, s.reader(), workspaceID, now)
+	if err != nil {
+		return nil, err
+	}
+	attachSuppressions(findings, sups, acceptances)
 	for _, f := range findings {
 		out[f.ID] = f
 	}
@@ -2903,47 +2932,109 @@ func (s *SQLiteStore) expireStaleSuppressions(ctx context.Context, workspaceID s
 	if known && (next.IsZero() || now.Before(next)) {
 		return nil
 	}
-	const stale = `workspace_id = ? AND status = 'suppressed' AND NOT EXISTS (
-SELECT 1 FROM suppressions sup WHERE sup.workspace_id = findings.workspace_id
-AND sup.fingerprint = findings.fingerprint AND (sup.host_id = '' OR sup.host_id = findings.host_id)
-AND (sup.expires_at IS NULL OR sup.expires_at > ?))`
-	at := formatTime(now)
-	var expired bool
-	var nextStr sql.NullString
-	if err := s.reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM findings WHERE `+stale+`),
-(SELECT MIN(expires_at) FROM suppressions WHERE workspace_id = ? AND expires_at > ?)`, workspaceID, at, workspaceID, at).Scan(&expired, &nextStr); err != nil {
-		return err
-	}
-	if expired {
-		tx, err := s.db.BeginTx(ctx, nil)
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		scope := newSuppressionReconcileScope()
+		stamp := formatTime(now)
+		supRows, err := conn.QueryContext(ctx,
+			`SELECT fingerprint, host_id FROM suppressions WHERE workspace_id = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
+			workspaceID, stamp)
 		if err != nil {
 			return err
 		}
-		defer tx.Rollback()
-		hostIDs := map[string]struct{}{}
-		if err := queryFindingHostIDsTx(ctx, tx, hostIDs, `SELECT DISTINCT host_id FROM findings WHERE `+stale, workspaceID, at); err != nil {
+		for supRows.Next() {
+			var fingerprint, hostID string
+			if err := supRows.Scan(&fingerprint, &hostID); err != nil {
+				supRows.Close()
+				return err
+			}
+			scope.addFingerprint(fingerprint)
+			scope.addHost(hostID)
+		}
+		if err := supRows.Err(); err != nil {
+			supRows.Close()
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE findings SET status = 'open' WHERE `+stale, workspaceID, at); err != nil {
+		supRows.Close()
+		accRows, err := conn.QueryContext(ctx,
+			`SELECT `+riskAcceptanceColumns+` FROM risk_acceptances
+			 WHERE workspace_id = ? AND status = ? AND expires_at <= ? ORDER BY created_at ASC, id ASC`,
+			workspaceID, string(models.RiskAcceptanceStatusActive), stamp)
+		if err != nil {
 			return err
 		}
-		if err := invalidateHostCaseVerificationTx(ctx, tx, workspaceID, hostIDs); err != nil {
+		var expired []activeRiskAcceptance
+		for accRows.Next() {
+			a, err := scanRiskAcceptance(accRows)
+			if err != nil {
+				accRows.Close()
+				return err
+			}
+			expired = append(expired, activeRiskAcceptance{Acceptance: a})
+		}
+		if err := accRows.Err(); err != nil {
+			accRows.Close()
 			return err
 		}
-		if err := tx.Commit(); err != nil {
+		accRows.Close()
+		for i := range expired {
+			coverages, err := loadRiskAcceptanceCoveragesQ(ctx, conn, workspaceID, expired[i].Acceptance.ID)
+			if err != nil {
+				return err
+			}
+			expired[i].Coverages = coverages
+			scope.addAcceptance(expired[i])
+		}
+		if len(expired) > 0 {
+			res, err := conn.ExecContext(ctx,
+				`UPDATE risk_acceptances SET status = ?, updated_at = ? WHERE workspace_id = ? AND status = ? AND expires_at <= ?`,
+				string(models.RiskAcceptanceStatusExpired), stamp, workspaceID, string(models.RiskAcceptanceStatusActive), stamp)
+			if err != nil {
+				return err
+			}
+			if _, err := res.RowsAffected(); err != nil {
+				return err
+			}
+			for i := range expired {
+				expired[i].Acceptance.Status = models.RiskAcceptanceStatusExpired
+				expired[i].Acceptance.UpdatedAt = now
+				eventID := "aud_ra_exp_" + expired[i].Acceptance.ID
+				auditParams, err := riskAcceptanceLifecycleAuditParams(workspaceID, eventID, "risk_acceptance.expired",
+					"risk acceptance expired", expired[i].Acceptance,
+					map[string]string{"expires_at": formatTime(expired[i].Acceptance.ExpiresAt)}, now)
+				if err != nil {
+					return err
+				}
+				if _, err := appendGovernanceAuditConn(ctx, conn, auditParams); err != nil {
+					return err
+				}
+			}
+		}
+		if !scope.all && len(scope.hostIDs) == 0 && len(scope.fingerprints) == 0 {
+			return nil
+		}
+		changedHosts, err := reconcileSuppressionStatusScopedQ(ctx, conn, workspaceID, now, scope, false)
+		if err != nil {
 			return err
 		}
+		return applyHostSuppressionEffectsQ(ctx, conn, workspaceID, changedHosts, now)
+	})
+	if err != nil {
+		return err
+	}
+	nextExp, err := nextSuppressionExpiryQ(ctx, s.reader(), workspaceID, now)
+	if err != nil {
+		return err
 	}
 	s.suppressionMu.Lock()
 	if s.suppressionGen == gen {
-		s.suppressionNextExp[workspaceID] = parseTime(nextStr.String)
+		s.suppressionNextExp[workspaceID] = nextExp
 	}
 	s.suppressionMu.Unlock()
 	return nil
 }
 
-func queryFindingHostIDsTx(ctx context.Context, tx *sql.Tx, dest map[string]struct{}, query string, args ...any) error {
-	rows, err := tx.QueryContext(ctx, query, args...)
+func queryFindingHostIDsTx(ctx context.Context, q sqlExecutor, dest map[string]struct{}, query string, args ...any) error {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -2960,9 +3051,9 @@ func queryFindingHostIDsTx(ctx context.Context, tx *sql.Tx, dest map[string]stru
 	return rows.Err()
 }
 
-func invalidateHostCaseVerificationTx(ctx context.Context, tx *sql.Tx, workspaceID string, hostIDs map[string]struct{}) error {
+func invalidateHostCaseVerificationTx(ctx context.Context, q sqlExecutor, workspaceID string, hostIDs map[string]struct{}) error {
 	for hostID := range hostIDs {
-		if _, err := tx.ExecContext(ctx,
+		if _, err := q.ExecContext(ctx,
 			`UPDATE hosts SET case_generation = case_generation + 1, case_pending = 1, verification_snapshot_id = '', verification_case_gen = 0
 			 WHERE workspace_id = ? AND id = ?`, workspaceID, hostID); err != nil {
 			return err
@@ -2982,47 +3073,56 @@ func (s *SQLiteStore) findingWithSuppression(ctx context.Context, row *sql.Row, 
 	if f.Status == models.FindingStatusResolved {
 		return &f, nil
 	}
-	sup, err := scanSuppression(s.reader().QueryRowContext(ctx, `SELECT `+suppressionColumns+` FROM suppressions WHERE workspace_id = ? AND fingerprint = ? AND (host_id = '' OR host_id = ?) AND (expires_at IS NULL OR expires_at > ?) ORDER BY host_id DESC LIMIT 1`, workspaceID, f.Fingerprint, f.HostID, formatTime(time.Now().UTC())))
-	if errors.Is(err, sql.ErrNoRows) {
-		if f.Status == models.FindingStatusSuppressed {
-			f.Status = models.FindingStatusOpen
-		}
-	} else if err != nil {
-		return nil, err
-	} else {
+	now := time.Now().UTC()
+	sup, err := scanSuppression(s.reader().QueryRowContext(ctx, `SELECT `+suppressionColumns+` FROM suppressions WHERE workspace_id = ? AND fingerprint = ? AND (host_id = '' OR host_id = ?) AND (expires_at IS NULL OR expires_at > ?) ORDER BY host_id DESC LIMIT 1`, workspaceID, f.Fingerprint, f.HostID, formatTime(now)))
+	if err == nil {
 		f.Suppression = &sup
+		return &f, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	acceptances, err := loadActiveRiskAcceptances(ctx, s.reader(), workspaceID, now)
+	if err != nil {
+		return nil, err
+	}
+	idx := newRiskAcceptanceIndex(acceptances)
+	if riskSup, ok := riskAcceptanceSuppressionForFindingIndexed(idx, f, now); ok {
+		f.Suppression = &riskSup
+		return &f, nil
+	}
+	if f.Status == models.FindingStatusSuppressed {
+		f.Status = models.FindingStatusOpen
 	}
 	return &f, nil
 }
 
-func (s *SQLiteStore) UpsertSuppression(ctx context.Context, sup models.Suppression) error {
-	defer s.invalidateSuppressionExpiry(sup.WorkspaceID)
-	now := time.Now().UTC()
+func upsertSuppressionConn(ctx context.Context, conn *sql.Conn, sup models.Suppression, now time.Time) (map[string]struct{}, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
 	if sup.ID == "" {
 		sup.ID = id.New("sup")
 	}
 	if sup.CreatedAt.IsZero() {
 		sup.CreatedAt = now
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 
 	hostIDs := map[string]struct{}{}
 	var existingHostID string
-	err = tx.QueryRowContext(ctx, `SELECT host_id FROM suppressions WHERE workspace_id = ? AND fingerprint = ?`, sup.WorkspaceID, sup.Fingerprint).Scan(&existingHostID)
+	err := conn.QueryRowContext(ctx, `SELECT host_id FROM suppressions WHERE workspace_id = ? AND fingerprint = ?`, sup.WorkspaceID, sup.Fingerprint).Scan(&existingHostID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return nil, err
 	}
 	if existingHostID != "" {
 		hostIDs[existingHostID] = struct{}{}
 	}
-	if err := queryFindingHostIDsTx(ctx, tx, hostIDs,
+	if err := queryFindingHostIDsTx(ctx, conn, hostIDs,
 		`SELECT DISTINCT host_id FROM findings WHERE workspace_id = ? AND fingerprint = ? AND status = 'suppressed'`,
 		sup.WorkspaceID, sup.Fingerprint); err != nil {
-		return err
+		return nil, err
 	}
 	if sup.ExpiresAt == nil || sup.ExpiresAt.After(now) {
 		query := `SELECT DISTINCT host_id FROM findings WHERE workspace_id = ? AND fingerprint = ? AND status <> 'resolved'`
@@ -3031,12 +3131,12 @@ func (s *SQLiteStore) UpsertSuppression(ctx context.Context, sup models.Suppress
 			query += ` AND host_id = ?`
 			args = append(args, sup.HostID)
 		}
-		if err := queryFindingHostIDsTx(ctx, tx, hostIDs, query, args...); err != nil {
-			return err
+		if err := queryFindingHostIDsTx(ctx, conn, hostIDs, query, args...); err != nil {
+			return nil, err
 		}
 	}
 
-	_, err = tx.ExecContext(ctx,
+	_, err = conn.ExecContext(ctx,
 		`INSERT INTO suppressions(id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(workspace_id, fingerprint) DO UPDATE SET
 			host_id = excluded.host_id,
@@ -3045,30 +3145,30 @@ func (s *SQLiteStore) UpsertSuppression(ctx context.Context, sup models.Suppress
 			expires_at = excluded.expires_at`,
 		sup.ID, sup.WorkspaceID, sup.HostID, sup.Fingerprint, sup.Reason, sup.CreatedBy, timePtrParam(sup.ExpiresAt), formatTime(sup.CreatedAt))
 	if err != nil {
-		return mapConflict(err)
+		return nil, mapConflict(err)
 	}
 
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE findings SET status = ? WHERE workspace_id = ? AND fingerprint = ? AND status = ?`,
-		string(models.FindingStatusOpen), sup.WorkspaceID, sup.Fingerprint, string(models.FindingStatusSuppressed)); err != nil {
-		return err
+	scope := newSuppressionReconcileScope()
+	scope.addFingerprint(sup.Fingerprint)
+	changedHosts, err := reconcileSuppressionStatusScopedQ(ctx, conn, sup.WorkspaceID, now, scope, true)
+	if err != nil {
+		return nil, err
 	}
+	for hostID := range changedHosts {
+		hostIDs[hostID] = struct{}{}
+	}
+	if err := applyHostSuppressionEffectsQ(ctx, conn, sup.WorkspaceID, hostIDs, now); err != nil {
+		return nil, err
+	}
+	return hostIDs, nil
+}
 
-	if sup.ExpiresAt == nil || sup.ExpiresAt.After(now) {
-		query := `UPDATE findings SET status = ? WHERE workspace_id = ? AND fingerprint = ? AND status <> ?`
-		args := []any{string(models.FindingStatusSuppressed), sup.WorkspaceID, sup.Fingerprint, string(models.FindingStatusResolved)}
-		if sup.HostID != "" {
-			query += ` AND host_id = ?`
-			args = append(args, sup.HostID)
-		}
-		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-			return err
-		}
-	}
-	if err := invalidateHostCaseVerificationTx(ctx, tx, sup.WorkspaceID, hostIDs); err != nil {
+func (s *SQLiteStore) UpsertSuppression(ctx context.Context, sup models.Suppression) error {
+	defer s.invalidateSuppressionExpiry(sup.WorkspaceID)
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := upsertSuppressionConn(ctx, conn, sup, time.Now().UTC())
 		return err
-	}
-	return tx.Commit()
+	})
 }
 
 func (s *SQLiteStore) ListSuppressions(ctx context.Context, workspaceID string) ([]models.Suppression, error) {
@@ -3108,12 +3208,15 @@ func (s *SQLiteStore) DeleteSuppressionByFingerprint(ctx context.Context, worksp
 	if _, err := tx.ExecContext(ctx, `DELETE FROM suppressions WHERE workspace_id = ? AND fingerprint = ?`, workspaceID, fingerprint); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE findings SET status = ?, resolved_at = NULL WHERE workspace_id = ? AND fingerprint = ? AND status = ?`,
-		string(models.FindingStatusOpen), workspaceID, fingerprint, string(models.FindingStatusSuppressed)); err != nil {
+	now := time.Now().UTC()
+	changedHosts, err := reconcileSuppressionStatusQ(ctx, tx, workspaceID, now, "", fingerprint, false)
+	if err != nil {
 		return err
 	}
-	if err := invalidateHostCaseVerificationTx(ctx, tx, workspaceID, hostIDs); err != nil {
+	for hostID := range changedHosts {
+		hostIDs[hostID] = struct{}{}
+	}
+	if err := applyHostSuppressionEffectsQ(ctx, tx, workspaceID, hostIDs, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -3365,10 +3468,14 @@ type querier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-type sqlTxConn interface {
+type sqlExecutor interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type sqlTxConn interface {
+	sqlExecutor
 	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
 }
 
@@ -3625,8 +3732,14 @@ func suppressionMatcher(sups []models.Suppression) func(string, string) (models.
 	}
 }
 
-func attachSuppressions(findings []models.Finding, sups []models.Suppression) {
+func attachSuppressions(findings []models.Finding, sups []models.Suppression, riskAcceptances ...[]activeRiskAcceptance) {
+	var acceptances []activeRiskAcceptance
+	if len(riskAcceptances) > 0 {
+		acceptances = riskAcceptances[0]
+	}
+	now := time.Now().UTC()
 	match := suppressionMatcher(sups)
+	acceptanceIndex := newRiskAcceptanceIndex(acceptances)
 	for i := range findings {
 		if findings[i].Status == models.FindingStatusResolved {
 			findings[i].Suppression = nil
@@ -3635,7 +3748,14 @@ func attachSuppressions(findings []models.Finding, sups []models.Suppression) {
 		if sup, ok := match(findings[i].HostID, findings[i].Fingerprint); ok {
 			supCopy := sup
 			findings[i].Suppression = &supCopy
-		} else if findings[i].Status == models.FindingStatusSuppressed {
+			continue
+		}
+		if riskSup, ok := riskAcceptanceSuppressionForFindingIndexed(acceptanceIndex, findings[i], now); ok {
+			supCopy := riskSup
+			findings[i].Suppression = &supCopy
+			continue
+		}
+		if findings[i].Status == models.FindingStatusSuppressed {
 			findings[i].Status = models.FindingStatusOpen
 		}
 	}

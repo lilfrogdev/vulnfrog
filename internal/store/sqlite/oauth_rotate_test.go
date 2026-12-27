@@ -18,6 +18,9 @@ func seedOAuthRotationFixture(t *testing.T, s *SQLiteStore) (ws string, now time
 	ws = models.DefaultWorkspaceID
 	now = time.Now().UTC().Truncate(time.Second)
 	mustUser(t, s, ws, "usr_rot", "rot@example.com")
+	if err := s.UpsertWorkspaceMember(context.Background(), ws, "usr_rot", mustRoleID(t, s, ws, models.SystemRoleMember)); err != nil {
+		t.Fatalf("add rotation member: %v", err)
+	}
 	if err := s.CreateOAuthClient(ctx, models.OAuthClient{
 		ClientID:     "client_rot",
 		ClientName:   "Rotate Client",

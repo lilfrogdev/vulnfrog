@@ -494,7 +494,8 @@ func (s *SQLiteStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, cas
 		fingerprints = append(fingerprints, f.Fingerprint)
 	}
 	var sups []models.Suppression
-	now := formatTime(time.Now().UTC())
+	nowTime := time.Now().UTC()
+	now := formatTime(nowTime)
 	for _, chunk := range chunkStrings(fingerprints, batchLoadChunkSize) {
 		supRows, err := tx.QueryContext(ctx, activeSuppressionsByFingerprintsQuery, encodeJSON(chunk), workspaceID, now)
 		if err != nil {
@@ -513,7 +514,11 @@ func (s *SQLiteStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, cas
 			return store.OpenCaseFindings{}, err
 		}
 	}
-	attachSuppressions(candidates, sups)
+	acceptances, err := loadActiveRiskAcceptances(ctx, tx, workspaceID, nowTime)
+	if err != nil {
+		return store.OpenCaseFindings{}, err
+	}
+	attachSuppressions(candidates, sups, acceptances)
 
 	for _, f := range candidates {
 		if f.Status != models.FindingStatusOpen {

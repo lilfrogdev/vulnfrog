@@ -401,6 +401,9 @@ func (a *LocalAdminAuth) Login(ctx context.Context, workspaceID, email, password
 	if sessionWS == "" {
 		sessionWS = user.WorkspaceID
 	}
+	if a.scimDenied(ctx, workspaceID, user.ID, user.Email) || (sessionWS != workspaceID && a.scimDenied(ctx, sessionWS, user.ID, user.Email)) {
+		return nil, "", ErrForbidden
+	}
 	sessionUser := *user
 	sessionUser.WorkspaceID = sessionWS
 	token, err := a.createSessionTokenWithOptions(ctx, sessionUser, user.PasswordHash)
@@ -429,6 +432,9 @@ func (a *LocalAdminAuth) AuthenticateCredentials(ctx context.Context, email, pas
 	}
 	if !ok {
 		return nil, ErrInvalidCreds
+	}
+	if a.scimDenied(ctx, user.WorkspaceID, user.ID, user.Email) {
+		return nil, ErrForbidden
 	}
 	return user, nil
 }
@@ -512,18 +518,43 @@ func (a *LocalAdminAuth) LoginOrProvisionOIDCUser(ctx context.Context, workspace
 	return &sessionUser, token, result.Provisioned, nil
 }
 
+func (a *LocalAdminAuth) LoginOrProvisionSAMLUser(ctx context.Context, params store.SAMLReconcileParams) (*models.User, string, bool, error) {
+	result, err := a.st.ReconcileSAMLUser(ctx, params)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if result == nil {
+		return nil, "", false, store.ErrSAMLUserNotProvisioned
+	}
+	sessionUser := result.User
+	token, err := a.CreateWorkspaceBoundSessionTokenContext(ctx, sessionUser)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return &sessionUser, token, result.Provisioned, nil
+}
+
+func (a *LocalAdminAuth) scimDenied(ctx context.Context, workspaceID, userID, email string) bool {
+	if strings.TrimSpace(workspaceID) == "" {
+		return false
+	}
+	denied, err := a.st.IsSCIMDeniedInWorkspace(ctx, workspaceID, userID, email)
+	return err != nil || denied
+}
+
 // VerifyPasswordContext hashes off the hot path and respects the Argon2 concurrency cap.
 func (a *LocalAdminAuth) VerifyPasswordContext(ctx context.Context, hash, password string) (bool, error) {
 	return verifyPasswordWithSlot(ctx, hash, password)
 }
 
 type sessionPayload struct {
-	SID   string `json:"sid"`
-	UID   string `json:"uid"`
-	WID   string `json:"wid"`
-	Email string `json:"email"`
-	Role  string `json:"role"`
-	Exp   int64  `json:"exp"`
+	SID            string `json:"sid"`
+	UID            string `json:"uid"`
+	WID            string `json:"wid"`
+	Email          string `json:"email"`
+	Role           string `json:"role"`
+	Exp            int64  `json:"exp"`
+	WorkspaceBound bool   `json:"wb,omitempty"`
 }
 
 func (a *LocalAdminAuth) CreateSessionToken(user models.User) (string, error) {
@@ -534,11 +565,19 @@ func (a *LocalAdminAuth) CreateSessionTokenContext(ctx context.Context, user mod
 	return a.createSessionTokenWithOptions(ctx, user, "")
 }
 
+func (a *LocalAdminAuth) CreateWorkspaceBoundSessionTokenContext(ctx context.Context, user models.User) (string, error) {
+	return a.createSessionToken(ctx, user, "", true)
+}
+
 func (a *LocalAdminAuth) CreateSessionTokenWithPasswordHash(ctx context.Context, user models.User, expectedPasswordHash string) (string, error) {
 	return a.createSessionTokenWithOptions(ctx, user, expectedPasswordHash)
 }
 
 func (a *LocalAdminAuth) createSessionTokenWithOptions(ctx context.Context, user models.User, expectedPasswordHash string) (string, error) {
+	return a.createSessionToken(ctx, user, expectedPasswordHash, false)
+}
+
+func (a *LocalAdminAuth) createSessionToken(ctx context.Context, user models.User, expectedPasswordHash string, workspaceBound bool) (string, error) {
 	if !a.initialized() {
 		return "", ErrInvalidToken
 	}
@@ -553,11 +592,12 @@ func (a *LocalAdminAuth) createSessionTokenWithOptions(ctx context.Context, user
 	now := a.now().UTC()
 	expiresAt := now.Add(sessionTTL)
 	sess := models.AuthSession{
-		ID:          sid,
-		UserID:      user.ID,
-		WorkspaceID: user.WorkspaceID,
-		CreatedAt:   now,
-		ExpiresAt:   expiresAt,
+		ID:             sid,
+		UserID:         user.ID,
+		WorkspaceID:    user.WorkspaceID,
+		WorkspaceBound: workspaceBound,
+		CreatedAt:      now,
+		ExpiresAt:      expiresAt,
 	}
 	if expectedPasswordHash != "" {
 		if err := a.st.CreateAuthSessionIfPasswordHash(ctx, sess, expectedPasswordHash); err != nil {
@@ -570,12 +610,13 @@ func (a *LocalAdminAuth) createSessionTokenWithOptions(ctx context.Context, user
 		return "", err
 	}
 	payload, err := json.Marshal(sessionPayload{
-		SID:   sid,
-		UID:   user.ID,
-		WID:   user.WorkspaceID,
-		Email: user.Email,
-		Role:  user.Role,
-		Exp:   expiresAt.Unix(),
+		SID:            sid,
+		UID:            user.ID,
+		WID:            user.WorkspaceID,
+		Email:          user.Email,
+		Role:           user.Role,
+		Exp:            expiresAt.Unix(),
+		WorkspaceBound: workspaceBound,
 	})
 	if err != nil {
 		return "", err
@@ -670,6 +711,9 @@ func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (
 			return nil, ErrInvalidToken
 		}
 	}
+	if a.scimDenied(ctx, p.WID, user.ID, user.Email) {
+		return nil, ErrInvalidToken
+	}
 	role, scopes, perms, err := a.resolveWorkspaceRole(ctx, p.WID, user)
 	if err != nil {
 		return nil, err
@@ -679,7 +723,7 @@ func (a *LocalAdminAuth) VerifySessionToken(ctx context.Context, token string) (
 		ID:            user.ID,
 		UserID:        user.ID,
 		WorkspaceID:   p.WID,
-		AllWorkspaces: true,
+		AllWorkspaces: !(sess.WorkspaceBound || p.WorkspaceBound),
 		Email:         user.Email,
 		Role:          role,
 		Scopes:        scopes,
@@ -931,6 +975,10 @@ func (a *LocalAdminAuth) GenerateToken(prefix string) (string, string, string, e
 }
 
 func (a *LocalAdminAuth) CreateAPIKey(ctx context.Context, workspaceID, name string, scopes []string, expiresAt *time.Time) (*models.APIKey, string, error) {
+	return a.CreateAPIKeyForUser(ctx, workspaceID, "", name, scopes, expiresAt)
+}
+
+func (a *LocalAdminAuth) CreateAPIKeyForUser(ctx context.Context, workspaceID, userID, name string, scopes []string, expiresAt *time.Time) (*models.APIKey, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, "", ErrInvalidName
@@ -954,6 +1002,7 @@ func (a *LocalAdminAuth) CreateAPIKey(ctx context.Context, workspaceID, name str
 	key := models.APIKey{
 		ID:          id.New("key"),
 		WorkspaceID: workspaceID,
+		UserID:      strings.TrimSpace(userID),
 		Name:        name,
 		KeyHash:     hash,
 		KeyPrefix:   shortPrefix,
@@ -985,8 +1034,27 @@ func (a *LocalAdminAuth) VerifyAPIKey(ctx context.Context, rawKey string) (*Prin
 		WorkspaceID:   key.WorkspaceID,
 		AllWorkspaces: false,
 		Name:          key.Name,
-		Scopes:        key.Scopes,
-		Permissions:   models.PermissionsForScopes(key.Scopes),
+	}
+	if key.UserID != "" {
+		member, merr := a.st.GetWorkspaceMember(ctx, key.WorkspaceID, key.UserID)
+		if merr != nil || member == nil {
+			return nil, ErrInvalidToken
+		}
+		if a.scimDenied(ctx, key.WorkspaceID, key.UserID, member.Email) {
+			return nil, ErrInvalidToken
+		}
+		effPerms := strictIntersectPermissions(models.PermissionsForScopes(key.Scopes), member.Permissions)
+		if len(effPerms) == 0 {
+			return nil, ErrForbidden
+		}
+		p.UserID = key.UserID
+		p.Email = member.Email
+		p.Role = member.RoleName
+		p.Permissions = effPerms
+		p.Scopes = models.ScopesFromPermissions(effPerms)
+	} else {
+		p.Scopes = key.Scopes
+		p.Permissions = models.PermissionsForScopes(key.Scopes)
 	}
 	if key.ExpiresAt != nil {
 		exp := key.ExpiresAt.UTC()
@@ -1230,6 +1298,9 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 	}
 	tokenPerms := append([]string(nil), tok.Permissions...)
 	if tok.WorkspaceID != "" {
+		if a.scimDenied(ctx, tok.WorkspaceID, user.ID, user.Email) {
+			return nil, ErrInvalidToken
+		}
 		member, err := a.st.GetWorkspaceMember(ctx, tok.WorkspaceID, user.ID)
 		if err != nil {
 			return nil, ErrInvalidToken
@@ -1257,12 +1328,22 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 	if err != nil || len(workspaces) == 0 {
 		return nil, ErrInvalidToken
 	}
-	chosen := workspaces[0]
+	var chosen models.WorkspaceSummary
+	found := false
 	for _, ws := range workspaces {
-		if ws.ID == user.WorkspaceID {
+		if a.scimDenied(ctx, ws.ID, user.ID, user.Email) {
+			continue
+		}
+		if !found || ws.ID == user.WorkspaceID {
 			chosen = ws
+			found = true
+		}
+		if ws.ID == user.WorkspaceID {
 			break
 		}
+	}
+	if !found {
+		return nil, ErrInvalidToken
 	}
 	effPerms := models.IntersectPermissions(chosen.Permissions, tok.Permissions)
 	exp := tok.ExpiresAt.UTC()
@@ -1304,6 +1385,11 @@ func (a *LocalAdminAuth) ResolvePrincipalWorkspace(ctx context.Context, p *Princ
 			return nil, ErrForbidden
 		}
 		targetWSID = ws.ID
+	}
+	if p.UserID != "" || p.Email != "" {
+		if a.scimDenied(ctx, targetWSID, p.UserID, p.Email) {
+			return nil, ErrForbidden
+		}
 	}
 	if !p.AllWorkspaces {
 		if targetWSID != p.WorkspaceID {

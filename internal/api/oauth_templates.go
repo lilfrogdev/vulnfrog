@@ -59,6 +59,7 @@ type oauthConsentView struct {
 	ShowOperator      bool
 	SelectedPermCount int
 	SelectedWorkspace string
+	WorkspaceLocked   bool
 }
 
 type oauthDeviceView struct {
@@ -79,6 +80,7 @@ type oauthDeviceView struct {
 	ShowOperator         bool
 	SelectedPermCount    int
 	SelectedWorkspace    string
+	WorkspaceLocked      bool
 }
 
 type oauthInviteView struct {
@@ -481,7 +483,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     <fieldset>
       <legend>Workspace</legend>
       <div class="workspaces">
-        <label class="choice"><input type="radio" name="workspace_id" value=""{{if eq .SelectedWorkspace ""}} checked{{end}}> All my workspaces</label>
+        {{if not .WorkspaceLocked}}<label class="choice"><input type="radio" name="workspace_id" value=""{{if eq .SelectedWorkspace ""}} checked{{end}}> All my workspaces</label>{{end}}
         {{range .Workspaces}}<label class="choice"><input type="radio" name="workspace_id" value="{{.ID}}"{{if eq .ID $.SelectedWorkspace}} checked{{end}}> <bdi>{{.Name}}</bdi> <span class="role">{{.Role}}</span></label>
         {{end}}
       </div>
@@ -515,7 +517,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <label class="field">Code<input name="user_code" value="{{.UserCode}}" placeholder="XXXX-XXXX" required autocapitalize="characters" spellcheck="false" autofocus></label>
     {{if .LoggedIn}}
-    {{if .Workspaces}}<label class="field">Workspace<span class="select-wrap"><select name="workspace_id"><option value="">All my workspaces</option>{{range .Workspaces}}<option value="{{.ID}}"{{if eq .ID $.SelectedWorkspace}} selected{{end}}>{{.Name}} ({{.Role}})</option>{{end}}</select></span></label>
+    {{if .Workspaces}}<label class="field">Workspace<span class="select-wrap"><select name="workspace_id">{{if not .WorkspaceLocked}}<option value="">All my workspaces</option>{{end}}{{range .Workspaces}}<option value="{{.ID}}"{{if eq .ID $.SelectedWorkspace}} selected{{end}}>{{.Name}} ({{.Role}})</option>{{end}}</select></span></label>
     {{end}}
     {{if .PermissionGroups}}
     {{template "permissions" .}}

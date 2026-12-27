@@ -951,6 +951,9 @@ func TestExchangeOAuthAuthCodeIsAtomic(t *testing.T) {
 	const ws = models.DefaultWorkspaceID
 	now := time.Now().UTC()
 	mustUser(t, s, ws, "usr_exchange", "exchange@example.com")
+	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_exchange", mustRoleID(t, s, ws, models.SystemRoleMember)); err != nil {
+		t.Fatalf("add exchange member: %v", err)
+	}
 
 	if err := s.CreateOAuthAuthCode(ctx, models.OAuthAuthCode{
 		CodeHash: "exchange-hash", ClientID: "c", UserID: "usr_exchange", WorkspaceID: ws,
@@ -1405,6 +1408,9 @@ func TestCreateAuthSessionIfPasswordHashAndDeviceCodeExchange(t *testing.T) {
 	if err := s.CreateUser(ctx, models.User{ID: "usr_pw", WorkspaceID: ws, Email: "pw@example.com", PasswordHash: "hash-v1", Role: "member"}); err != nil {
 		t.Fatalf("create user: %v", err)
 	}
+	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_pw", mustRoleID(t, s, ws, models.SystemRoleMember)); err != nil {
+		t.Fatalf("add member: %v", err)
+	}
 	now := time.Now().UTC().Truncate(time.Second)
 	session := models.AuthSession{ID: "ses_pw", UserID: "usr_pw", WorkspaceID: ws, ExpiresAt: now.Add(time.Hour)}
 	if err := s.CreateAuthSessionIfPasswordHash(ctx, session, "wrong-hash"); !errors.Is(err, store.ErrConflict) {
@@ -1538,6 +1544,9 @@ func TestExchangeOAuthDeviceCodeRollbackAndAuthCodePasswordGuard(t *testing.T) {
 	s := newTestStore(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	mustUser(t, s, models.DefaultWorkspaceID, "usr_exch", "exch@example.com")
+	if err := s.UpsertWorkspaceMember(ctx, models.DefaultWorkspaceID, "usr_exch", mustRoleID(t, s, models.DefaultWorkspaceID, models.SystemRoleMember)); err != nil {
+		t.Fatalf("add member: %v", err)
+	}
 	if err := s.UpdateUserPasswordHash(ctx, "usr_exch", "hash-v1", now); err != nil {
 		t.Fatalf("set password hash: %v", err)
 	}

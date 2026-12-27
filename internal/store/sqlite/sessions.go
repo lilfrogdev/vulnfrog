@@ -20,8 +20,8 @@ func (s *SQLiteStore) CreateAuthSession(ctx context.Context, session models.Auth
 		session.CreatedAt = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO auth_sessions(id, user_id, workspace_id, created_at, expires_at, revoked_at) VALUES(?, ?, ?, ?, ?, ?)`,
-		session.ID, session.UserID, session.WorkspaceID, formatTime(session.CreatedAt.UTC()), formatTime(session.ExpiresAt.UTC()), timePtrParam(session.RevokedAt))
+		`INSERT INTO auth_sessions(id, user_id, workspace_id, workspace_bound, created_at, expires_at, revoked_at) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		session.ID, session.UserID, session.WorkspaceID, boolInt(session.WorkspaceBound), formatTime(session.CreatedAt.UTC()), formatTime(session.ExpiresAt.UTC()), timePtrParam(session.RevokedAt))
 	return mapConflict(err)
 }
 
@@ -33,11 +33,11 @@ func (s *SQLiteStore) CreateAuthSessionIfPasswordHash(ctx context.Context, sessi
 		session.CreatedAt = time.Now().UTC()
 	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO auth_sessions(id, user_id, workspace_id, created_at, expires_at, revoked_at)
-		 SELECT ?, ?, ?, ?, ?, ?
+		`INSERT INTO auth_sessions(id, user_id, workspace_id, workspace_bound, created_at, expires_at, revoked_at)
+		 SELECT ?, ?, ?, ?, ?, ?, ?
 		 FROM users
 		 WHERE id = ? AND password_hash = ?`,
-		session.ID, session.UserID, session.WorkspaceID, formatTime(session.CreatedAt.UTC()), formatTime(session.ExpiresAt.UTC()), timePtrParam(session.RevokedAt),
+		session.ID, session.UserID, session.WorkspaceID, boolInt(session.WorkspaceBound), formatTime(session.CreatedAt.UTC()), formatTime(session.ExpiresAt.UTC()), timePtrParam(session.RevokedAt),
 		session.UserID, expectedPasswordHash)
 	if err != nil {
 		return mapConflict(err)
@@ -56,15 +56,17 @@ func (s *SQLiteStore) GetAuthSession(ctx context.Context, sessionID string) (*mo
 	var session models.AuthSession
 	var createdAt, expiresAt string
 	var revokedAt sql.NullString
+	var workspaceBound int
 	err := s.reader().QueryRowContext(ctx,
-		`SELECT id, user_id, workspace_id, created_at, expires_at, revoked_at FROM auth_sessions WHERE id = ?`, sessionID).
-		Scan(&session.ID, &session.UserID, &session.WorkspaceID, &createdAt, &expiresAt, &revokedAt)
+		`SELECT id, user_id, workspace_id, workspace_bound, created_at, expires_at, revoked_at FROM auth_sessions WHERE id = ?`, sessionID).
+		Scan(&session.ID, &session.UserID, &session.WorkspaceID, &workspaceBound, &createdAt, &expiresAt, &revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	session.WorkspaceBound = workspaceBound != 0
 	session.CreatedAt = parseTime(createdAt)
 	session.ExpiresAt = parseTime(expiresAt)
 	session.RevokedAt = parseNullTime(revokedAt)

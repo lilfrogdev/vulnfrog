@@ -728,6 +728,7 @@ type AlertEvent struct {
 type APIKey struct {
 	ID          string     `json:"id"`
 	WorkspaceID string     `json:"workspace_id"`
+	UserID      string     `json:"user_id,omitempty"`
 	Name        string     `json:"name"`
 	KeyHash     string     `json:"-"`
 	KeyPrefix   string     `json:"key_prefix"`
@@ -1359,12 +1360,13 @@ const (
 )
 
 type AuthSession struct {
-	ID          string     `json:"id"`
-	UserID      string     `json:"user_id"`
-	WorkspaceID string     `json:"workspace_id,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	ExpiresAt   time.Time  `json:"expires_at"`
-	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
+	ID             string     `json:"id"`
+	UserID         string     `json:"user_id"`
+	WorkspaceID    string     `json:"workspace_id,omitempty"`
+	WorkspaceBound bool       `json:"workspace_bound,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ExpiresAt      time.Time  `json:"expires_at"`
+	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
 }
 
 type WakeupEvent struct {

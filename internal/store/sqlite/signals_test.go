@@ -94,8 +94,8 @@ func TestSignalMigrationV17SchemaIndexesAndCascade(t *testing.T) {
 	s := newTestStore(t)
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 24 {
-		t.Fatalf("schema version = %d (err=%v), want 24", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 25 {
+		t.Fatalf("schema version = %d (err=%v), want 25", version, err)
 	}
 	for _, table := range []string{"mcp_signal_heads", "mcp_signals"} {
 		var sqlText string
