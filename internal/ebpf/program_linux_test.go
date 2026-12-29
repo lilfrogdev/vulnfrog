@@ -5,13 +5,24 @@ package ebpf
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
+	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
+
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 func TestBuildTracepointProgramSpecLinuxFilters(t *testing.T) {
@@ -60,6 +71,43 @@ func hasInstructionSymbol(spec *ebpf.ProgramSpec, symbol string) bool {
 		}
 	}
 	return false
+}
+
+func hasOpenatFlagCapture(spec *ebpf.ProgramSpec) bool {
+	insns := spec.Instructions
+	for i := 0; i+1 < len(insns); i++ {
+		load, store := insns[i], insns[i+1]
+		if load.OpCode.Class() != asm.LdXClass || load.OpCode.Mode() != asm.MemMode ||
+			load.OpCode.Size() != asm.DWord || load.Dst != asm.R1 || load.Src != asm.R7 || load.Offset != 32 {
+			continue
+		}
+		if store.OpCode.Class() != asm.StXClass || store.OpCode.Mode() != asm.MemMode ||
+			store.OpCode.Size() != asm.Word || store.Dst != asm.R6 || store.Src != asm.R1 || store.Offset != 4 {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func TestOpenFlagConstantsMatchUnix(t *testing.T) {
+	cases := []struct {
+		name string
+		got  uint32
+		want int
+	}{
+		{"O_ACCMODE", OpenFlagAccMode, unix.O_ACCMODE},
+		{"O_WRONLY", OpenFlagWrOnly, unix.O_WRONLY},
+		{"O_RDWR", OpenFlagRdWr, unix.O_RDWR},
+		{"O_CREAT", OpenFlagCreat, unix.O_CREAT},
+		{"O_TRUNC", OpenFlagTrunc, unix.O_TRUNC},
+		{"O_PATH", OpenFlagPath, unix.O_PATH},
+	}
+	for _, tc := range cases {
+		if tc.got != uint32(tc.want) {
+			t.Errorf("%s = %#x, unix value = %#x", tc.name, tc.got, uint32(tc.want))
+		}
+	}
 }
 
 func instructionFingerprint(insns asm.Instructions) string {
@@ -219,6 +267,7 @@ func TestOpenatExtendedPrefixesWithCanaryCounts(t *testing.T) {
 		"/sys/kernel/uevent_helper",
 		"/sys/fs/cgroup/release_agent",
 	}
+	preloadRule := openPrefixRule{prefix: "/etc/ld.so.preload\x00", target: "check_write"}
 	for _, extended := range []bool{false, true} {
 		for _, count := range []int{0, 16, 17} {
 			spec := buildTracepointProgramSpecWithOptions("vf_open", 3, RingEventFileOpen, 4242, distinctCanaries(count), extended)
@@ -228,10 +277,42 @@ func TestOpenatExtendedPrefixesWithCanaryCounts(t *testing.T) {
 			}
 			targets := make(map[string]string, len(rules))
 			index := make(map[string]int, len(rules))
+			preloadPresent := false
+			hasCheckWriteRule := false
 			for i, rule := range rules {
 				if _, exists := targets[rule.prefix]; !exists {
 					targets[rule.prefix] = rule.target
 					index[rule.prefix] = i
+				}
+				if rule == preloadRule {
+					preloadPresent = true
+				}
+				if rule.target == "check_write" {
+					hasCheckWriteRule = true
+					if rule != preloadRule {
+						t.Fatalf("extended=%v count=%d unexpected check_write prefix %q", extended, count, rule.prefix)
+					}
+				}
+			}
+			if extended {
+				if !preloadPresent || !hasCheckWriteRule {
+					t.Fatalf("extended=true count=%d missing preload check_write rule", count)
+				}
+				if !hasInstructionSymbol(spec, "check_write") {
+					t.Fatalf("extended=true count=%d missing check_write block", count)
+				}
+				if !hasOpenatFlagCapture(spec) {
+					t.Fatalf("extended=true count=%d missing openat flags capture into RingRecord", count)
+				}
+			} else {
+				if preloadPresent || hasCheckWriteRule {
+					t.Fatalf("extended=false count=%d unexpectedly includes preload write filter", count)
+				}
+				if hasInstructionSymbol(spec, "check_write") {
+					t.Fatalf("extended=false count=%d unexpectedly includes check_write block", count)
+				}
+				if hasOpenatFlagCapture(spec) {
+					t.Fatalf("extended=false count=%d unexpectedly captures openat flags", count)
 				}
 			}
 			for _, p := range extendedOpenatPrefixes {
@@ -252,9 +333,28 @@ func TestOpenatExtendedPrefixesWithCanaryCounts(t *testing.T) {
 					t.Fatalf("extended=%v count=%d missing base /etc/ prefix", extended, count)
 				}
 				for _, rule := range rules {
-					if rule.target != "reserve" {
-						t.Fatalf("extended=%v count=%d unexpected non-reserve prefix %q target %q", extended, count, rule.prefix, rule.target)
+					if rule.target == "reserve" {
+						continue
 					}
+					if extended && rule == preloadRule {
+						continue
+					}
+					t.Fatalf("extended=%v count=%d unexpected non-reserve prefix %q target %q", extended, count, rule.prefix, rule.target)
+				}
+				if extended {
+					if index[preloadRule.prefix] >= index["/etc/"] {
+						t.Fatalf("extended=true count=%d preload rule must precede /etc/", count)
+					}
+				}
+				if got := firstMatchingPrefixTarget(rules, "/etc/ld.so.preload.backup\x00"); got != "reserve" {
+					t.Fatalf("extended=%v count=%d /etc/ld.so.preload.backup matched %q, want reserve", extended, count, got)
+				}
+				wantPreload := "reserve"
+				if extended {
+					wantPreload = "check_write"
+				}
+				if got := firstMatchingPrefixTarget(rules, "/etc/ld.so.preload\x00"); got != wantPreload {
+					t.Fatalf("extended=%v count=%d /etc/ld.so.preload matched %q, want %s", extended, count, got, wantPreload)
 				}
 				continue
 			}
@@ -263,6 +363,21 @@ func TestOpenatExtendedPrefixesWithCanaryCounts(t *testing.T) {
 					extended, count, targets["/"], targets["/proc/"], targets["/sys/"])
 			}
 			if extended {
+				if index[preloadRule.prefix] >= index["/"] {
+					t.Fatalf("extended=true count=%d preload rule must precede / fallback", count)
+				}
+				for _, rule := range rules {
+					switch rule.target {
+					case "reserve":
+					case "exit":
+					case "check_write":
+						if rule != preloadRule {
+							t.Fatalf("extended=true count=%d unexpected check_write rule %q", count, rule.prefix)
+						}
+					default:
+						t.Fatalf("extended=true count=%d unexpected target %q for %q", count, rule.target, rule.prefix)
+					}
+				}
 				procIdx, sysIdx := index["/proc/"], index["/sys/"]
 				for _, p := range extendedOpenatPrefixes {
 					if index[p] >= procIdx || index[p] >= sysIdx {
@@ -270,17 +385,161 @@ func TestOpenatExtendedPrefixesWithCanaryCounts(t *testing.T) {
 					}
 				}
 				for _, p := range extendedPaths {
-					if got := firstMatchingPrefixTarget(rules, p); got != "reserve" {
+					if got := firstMatchingPrefixTarget(rules, p+"\x00"); got != "reserve" {
 						t.Fatalf("extended path %q matched target %q, want reserve", p, got)
 					}
 				}
+				if got := firstMatchingPrefixTarget(rules, "/etc/ld.so.preload.backup\x00"); got != "reserve" {
+					t.Fatalf("extended=true count=%d /etc/ld.so.preload.backup matched %q, want reserve", count, got)
+				}
+				if got := firstMatchingPrefixTarget(rules, "/etc/ld.so.preload\x00"); got != "check_write" {
+					t.Fatalf("extended=true count=%d /etc/ld.so.preload matched %q, want check_write", count, got)
+				}
 			} else {
+				for _, rule := range rules {
+					if rule.target == "exit" || rule.target == "reserve" {
+						continue
+					}
+					t.Fatalf("extended=false count=%d unexpected target %q for %q", count, rule.target, rule.prefix)
+				}
 				for _, p := range extendedPaths {
-					if got := firstMatchingPrefixTarget(rules, p); got != "exit" {
+					if got := firstMatchingPrefixTarget(rules, p+"\x00"); got != "exit" {
 						t.Fatalf("default fallback path %q matched target %q, want exit", p, got)
 					}
 				}
 			}
+		}
+	}
+
+	for _, canary := range []string{"/etc/ld.so.preload", "/etc"} {
+		spec := buildTracepointProgramSpecWithOptions("vf_open", 3, RingEventFileOpen, 4242, []string{canary}, true)
+		rules := parseOpenPrefixRules(spec.Instructions)
+		for i, rule := range rules {
+			if rule.target == "check_write" || rule.prefix == preloadRule.prefix {
+				t.Fatalf("canary %q unexpectedly emitted preload rule %+v at index %d", canary, rule, i)
+			}
+		}
+		if hasInstructionSymbol(spec, "check_write") {
+			t.Fatalf("canary %q unexpectedly emitted check_write block", canary)
+		}
+		if got := firstMatchingPrefixTarget(rules, "/etc/ld.so.preload\x00"); got != "reserve" {
+			t.Fatalf("canary %q route /etc/ld.so.preload to %q, want reserve", canary, got)
+		}
+	}
+}
+
+func interpretCheckWriteTarget(t *testing.T, insns asm.Instructions, flags uint32) string {
+	t.Helper()
+	symbols, err := insns.SymbolOffsets()
+	if err != nil {
+		t.Fatalf("symbol offsets: %v", err)
+	}
+	pc, ok := symbols["check_write"]
+	if !ok {
+		t.Fatal("missing check_write symbol")
+	}
+	regs := make(map[asm.Register]uint64)
+	jumpTarget := func(ins asm.Instruction) string {
+		ref := ins.Reference()
+		if ref == "" {
+			t.Fatalf("jump without reference: %v", ins)
+		}
+		if _, ok := symbols[ref]; !ok {
+			t.Fatalf("jump references unknown symbol %q", ref)
+		}
+		return ref
+	}
+	for steps := 0; steps < 64; steps++ {
+		if pc < 0 || pc >= len(insns) {
+			t.Fatalf("pc %d out of range", pc)
+		}
+		ins := insns[pc]
+		switch cls := ins.OpCode.Class(); cls {
+		case asm.LdXClass:
+			if ins.OpCode.Mode() != asm.MemMode || ins.Dst != asm.R1 || ins.Src != asm.R7 || ins.Offset != 32 {
+				t.Fatalf("unexpected load at pc %d: %v", pc, ins)
+			}
+			regs[ins.Dst] = uint64(flags)
+			pc++
+		case asm.ALU64Class, asm.ALUClass:
+			var src uint64
+			if ins.OpCode.Source() == asm.RegSource {
+				src = regs[ins.Src]
+			} else {
+				src = uint64(ins.Constant)
+			}
+			switch op := ins.OpCode.ALUOp(); op {
+			case asm.Mov:
+				regs[ins.Dst] = src
+			case asm.And:
+				regs[ins.Dst] &= src
+			default:
+				t.Fatalf("unsupported ALU op %v at pc %d", op, pc)
+			}
+			if cls == asm.ALUClass {
+				regs[ins.Dst] &= 0xffffffff
+			}
+			pc++
+		case asm.JumpClass:
+			op := ins.OpCode.JumpOp()
+			if op == asm.Ja {
+				return jumpTarget(ins)
+			}
+			var rhs uint64
+			if ins.OpCode.Source() == asm.RegSource {
+				rhs = regs[ins.Src]
+			} else {
+				rhs = uint64(ins.Constant)
+			}
+			lhs := regs[ins.Dst]
+			taken := false
+			switch op {
+			case asm.JEq:
+				taken = lhs == rhs
+			case asm.JNE:
+				taken = lhs != rhs
+			case asm.JGT:
+				taken = lhs > rhs
+			case asm.JGE:
+				taken = lhs >= rhs
+			case asm.JLT:
+				taken = lhs < rhs
+			case asm.JLE:
+				taken = lhs <= rhs
+			default:
+				t.Fatalf("unsupported jump op %v at pc %d", op, pc)
+			}
+			if taken {
+				return jumpTarget(ins)
+			}
+			pc++
+		default:
+			t.Fatalf("unsupported class %v at pc %d: %v", cls, pc, ins)
+		}
+	}
+	t.Fatal("check_write interpreter exceeded step limit")
+	return ""
+}
+
+func TestExtendedOpenatCheckWriteBytecode(t *testing.T) {
+	spec := buildTracepointProgramSpecWithOptions("vf_check_write", 3, RingEventFileOpen, 4242, nil, true)
+	cases := []struct {
+		name  string
+		flags uint32
+		want  string
+	}{
+		{"O_RDONLY", 0, "exit"},
+		{"O_WRONLY", unix.O_WRONLY, "reserve"},
+		{"O_RDWR", unix.O_RDWR, "reserve"},
+		{"O_CREAT", unix.O_CREAT, "reserve"},
+		{"O_TRUNC", unix.O_TRUNC, "reserve"},
+		{"O_PATH", unix.O_PATH, "exit"},
+		{"O_PATH|O_WRONLY", unix.O_PATH | unix.O_WRONLY, "exit"},
+		{"O_ACCMODE", unix.O_ACCMODE, "exit"},
+	}
+	for _, tc := range cases {
+		if got := interpretCheckWriteTarget(t, spec.Instructions, tc.flags); got != tc.want {
+			t.Errorf("%s flags=%#x target=%q, want %q", tc.name, tc.flags, got, tc.want)
 		}
 	}
 }
@@ -331,4 +590,164 @@ func TestSecurityRelevantPathExtendedMarkers(t *testing.T) {
 	if securityRelevantPath("/tmp/benign.txt") {
 		t.Error("securityRelevantPath matched benign path")
 	}
+}
+
+func TestSecurityRelevantOpenEvent(t *testing.T) {
+	writeFlags := OpenFlagWrOnly | OpenFlagCreat
+	cases := []struct {
+		name     string
+		path     string
+		flags    uint32
+		extended bool
+		want     bool
+	}{
+		{"security relevant path", "/proc/1/ns/mnt", 0, false, true},
+		{"preload write extended", "/etc/ld.so.preload", writeFlags, true, true},
+		{"preload read extended", "/etc/ld.so.preload", 0, true, false},
+		{"preload write not extended", "/etc/ld.so.preload", writeFlags, false, false},
+		{"preload O_PATH", "/etc/ld.so.preload", OpenFlagWrOnly | OpenFlagPath, true, false},
+		{"cron write extended", "/etc/cron.d/job", writeFlags, true, true},
+		{"cron read extended", "/etc/cron.d/job", 0, true, false},
+		{"rc.local write extended", "/etc/rc.local", OpenFlagRdWr, true, true},
+		{"systemd write extended", "/etc/systemd/system/x.service", writeFlags, true, true},
+		{"benign write extended", "/tmp/file", writeFlags, true, false},
+		{"relative preload", "etc/ld.so.preload", writeFlags, true, false},
+	}
+	for _, tc := range cases {
+		if got := securityRelevantOpenEvent(tc.path, tc.flags, tc.extended); got != tc.want {
+			t.Errorf("%s: securityRelevantOpenEvent(%q, %#x, %v) = %v, want %v", tc.name, tc.path, tc.flags, tc.extended, got, tc.want)
+		}
+	}
+}
+
+func tracepointFieldOffset(format, field string) (int, bool) {
+	for _, line := range strings.Split(format, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "field:") || !strings.Contains(line, " "+field+";") {
+			continue
+		}
+		idx := strings.Index(line, "offset:")
+		if idx < 0 {
+			continue
+		}
+		rest := line[idx+len("offset:"):]
+		if end := strings.IndexByte(rest, ';'); end >= 0 {
+			rest = rest[:end]
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(rest))
+		if err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func TestExtendedOpenatRealKernelGate(t *testing.T) {
+	if os.Getenv("VULNFROG_EBPF_KERNEL_TEST") != "1" {
+		t.Skip("set VULNFROG_EBPF_KERNEL_TEST=1 to run real-kernel eBPF openat probe gate")
+	}
+	switch runtime.GOARCH {
+	case "amd64", "arm64":
+	default:
+		t.Skipf("unsupported architecture %s for sys_enter_openat flags offset check", runtime.GOARCH)
+	}
+	formatPath := "/sys/kernel/tracing/events/syscalls/sys_enter_openat/format"
+	format, err := os.ReadFile(formatPath)
+	if err != nil {
+		formatPath = "/sys/kernel/debug/tracing/events/syscalls/sys_enter_openat/format"
+		format, err = os.ReadFile(formatPath)
+	}
+	if err != nil {
+		t.Fatalf("read sys_enter_openat tracepoint format: %v", err)
+	}
+	offset, ok := tracepointFieldOffset(string(format), "flags")
+	if !ok {
+		t.Fatalf("flags field not found in %s", formatPath)
+	}
+	if offset != 32 {
+		t.Fatalf("sys_enter_openat flags offset = %d, want 32", offset)
+	}
+
+	_ = rlimit.RemoveMemlock()
+	rbMap, err := ebpf.NewMap(newRingBufMapSpec())
+	if err != nil {
+		t.Fatalf("create ring buffer map: %v", err)
+	}
+	defer rbMap.Close()
+
+	target := fmt.Sprintf("/tmp/vf-openat-gate-%d-%d", os.Getpid(), time.Now().UnixNano())
+	defer os.Remove(target)
+	var (
+		progs []*ebpf.Program
+		links []link.Link
+	)
+	defer func() {
+		for _, l := range links {
+			_ = l.Close()
+		}
+		for _, p := range progs {
+			_ = p.Close()
+		}
+	}()
+	for _, def := range probeDefsFor(true) {
+		spec := buildTracepointProgramSpecWithOptions(def.name, rbMap.FD(), def.eventType, 0, []string{target}, true)
+		prog, err := ebpf.NewProgram(spec)
+		if err != nil {
+			t.Fatalf("load %s/%s: %v", def.group, def.name, err)
+		}
+		progs = append(progs, prog)
+		l, err := link.Tracepoint(def.group, def.name, prog, nil)
+		if err != nil {
+			t.Fatalf("attach %s/%s: %v", def.group, def.name, err)
+		}
+		links = append(links, l)
+	}
+	reader, err := ringbuf.NewReader(rbMap)
+	if err != nil {
+		t.Fatalf("open ring buffer reader: %v", err)
+	}
+	defer reader.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExtendedOpenatRealKernelGateChild$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "VULNFROG_EBPF_KERNEL_GATE_PATH="+target)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child openat process failed: %v\n%s", err, out)
+	}
+	childPID := uint32(cmd.Process.Pid)
+
+	reader.SetDeadline(time.Now().Add(5 * time.Second))
+	var rec ringbuf.Record
+	for {
+		if err := reader.ReadInto(&rec); err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("timed out waiting for child pid %d openat event for %s", childPID, target)
+			}
+			t.Fatalf("read ring buffer: %v", err)
+		}
+		evt, err := DecodeRingRecord(rec.RawSample)
+		if err != nil {
+			continue
+		}
+		if evt.Kind != models.RuntimeKindFileOpen || evt.PID != childPID || evt.FilePath != target {
+			continue
+		}
+		want := uint32(unix.O_WRONLY | unix.O_CREAT)
+		if evt.OpenFlags&want != want {
+			t.Fatalf("captured OpenFlags = %#x, want bits %#x", evt.OpenFlags, want)
+		}
+		return
+	}
+}
+
+func TestExtendedOpenatRealKernelGateChild(t *testing.T) {
+	target := os.Getenv("VULNFROG_EBPF_KERNEL_GATE_PATH")
+	if target == "" {
+		t.Skip("helper process for TestExtendedOpenatRealKernelGate")
+	}
+	fd, err := unix.Open(target, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("open %s: %v", target, err)
+	}
+	_ = unix.Close(fd)
 }

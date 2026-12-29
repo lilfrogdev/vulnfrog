@@ -111,22 +111,22 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 	}
 
 	var (
-		progs    []*ebpf.Program
-		links    []link.Link
-		attached []string
-		lastErr  error
+		progs        []*ebpf.Program
+		links        []link.Link
+		attached     []string
+		failedProbes []string
 	)
 	for _, def := range probeDefsFor(s.opts.EnableExtendedProbes) {
 		spec := buildTracepointProgramSpecWithOptions(def.name, rbMap.FD(), def.eventType, uint32(os.Getpid()), s.opts.CanaryPaths, s.opts.EnableExtendedProbes)
 		prog, err := ebpf.NewProgram(spec)
 		if err != nil {
-			lastErr = fmt.Errorf("%s/%s: %w", def.group, def.name, err)
+			failedProbes = append(failedProbes, fmt.Sprintf("%s/%s: %v", def.group, def.name, err))
 			continue
 		}
 		l, err := link.Tracepoint(def.group, def.name, prog, nil)
 		if err != nil {
 			_ = prog.Close()
-			lastErr = fmt.Errorf("%s/%s: %w", def.group, def.name, err)
+			failedProbes = append(failedProbes, fmt.Sprintf("%s/%s: %v", def.group, def.name, err))
 			continue
 		}
 		progs = append(progs, prog)
@@ -137,8 +137,8 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 	if len(attached) == 0 {
 		closeProbeResources(links, progs, nil, rbMap)
 		reason := "no tracepoint probes could be attached"
-		if lastErr != nil {
-			reason = lastErr.Error()
+		if len(failedProbes) > 0 {
+			reason = strings.Join(failedProbes, "; ")
 		}
 		s.markUnavailableInfo(reason, info)
 		return nil
@@ -166,6 +166,14 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 		st.BTFAvailable = info.BTFAvailable
 		st.ProbesAttached = append([]string(nil), attached...)
 		st.Reason = info.Reason
+		if len(failedProbes) > 0 {
+			partial := "partial probe load failures: " + strings.Join(failedProbes, "; ")
+			if st.Reason != "" {
+				st.Reason = st.Reason + "; " + partial
+			} else {
+				st.Reason = partial
+			}
+		}
 	})
 
 	s.plat.wg.Add(1)
@@ -210,7 +218,7 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 		switch evt.Kind {
 		case models.RuntimeKindFileOpen:
 			_, isCanary := matchesNormalizedCanaryPath(evt.FilePath, s.opts.CanaryPaths)
-			if !securityRelevantPath(evt.FilePath) && !isCanary && !isPasswdPath(evt.FilePath) {
+			if !securityRelevantOpenEvent(evt.FilePath, evt.OpenFlags, s.opts.EnableExtendedProbes) && !isCanary && !isPasswdPath(evt.FilePath) {
 				continue
 			}
 		case models.RuntimeKindNetConnect:
@@ -257,6 +265,10 @@ func securityRelevantPath(path string) bool {
 		}
 	}
 	return false
+}
+
+func securityRelevantOpenEvent(path string, openFlags uint32, extended bool) bool {
+	return securityRelevantPath(path) || (extended && isPersistenceWritePath(path, openFlags))
 }
 
 func (s *Sensor) allowBaseline() bool {

@@ -45,8 +45,10 @@ func TestRuleMetadataExtendedSignals(t *testing.T) {
 		severity models.Severity
 		mitre    string
 	}{
-		RuleSuspiciousDNS:  {models.SeverityHigh, "T1048.003"},
-		RuleUnexpectedBind: {models.SeverityHigh, "T1571"},
+		RuleSuspiciousDNS:      {models.SeverityHigh, "T1048.003"},
+		RuleUnexpectedBind:     {models.SeverityHigh, "T1571"},
+		RuleProcessMasquerade:  {models.SeverityCritical, "T1036.004"},
+		RulePreloadPersistence: {models.SeverityCritical, "T1574.006"},
 	}
 	for id, want := range tests {
 		got, ok := RuleMetadata(id)
@@ -330,5 +332,132 @@ func TestStageForRuleAndExtendedKillChainCorrelation(t *testing.T) {
 	}
 	if !seen[StageOutboundC2] || !seen[StageReverseShell] {
 		t.Errorf("chain stages = %v, want %s and %s", stages, StageOutboundC2, StageReverseShell)
+	}
+}
+
+func TestCorroboratedStratumNetworkHeuristic(t *testing.T) {
+	for _, port := range []uint16{3333, 4444, 5555, 14433, 14444, 45700} {
+		evt := models.RuntimeEvent{
+			Kind:     models.RuntimeKindNetConnect,
+			Comm:     "worker",
+			Exe:      "/tmp/worker",
+			DestIP:   "185.220.101.47",
+			DestPort: port,
+		}
+		got, ok := EvaluateEvent(&evt)
+		if !ok || got.RuleID != RuleCryptoMiner || got.Severity != models.SeverityHigh || got.MITRETechnique != "T1496" {
+			t.Errorf("stratum port %d = (%+v, %v), want %s high T1496", port, got, ok, RuleCryptoMiner)
+		}
+	}
+	deleted := models.RuntimeEvent{
+		Kind:       models.RuntimeKindNetConnect,
+		Comm:       "worker",
+		Exe:        "/opt/bin/worker (deleted)",
+		ExeDeleted: true,
+		DestIP:     "185.220.101.47",
+		DestPort:   14444,
+	}
+	if got, ok := EvaluateEvent(&deleted); !ok || got.RuleID != RuleCryptoMiner {
+		t.Errorf("deleted suspicious exe stratum event = (%+v, %v), want %s", got, ok, RuleCryptoMiner)
+	}
+	memfd := models.RuntimeEvent{
+		Kind:     models.RuntimeKindNetConnect,
+		Comm:     "worker",
+		Exe:      "/memfd:worker",
+		DestIP:   "185.220.101.47",
+		DestPort: 3333,
+	}
+	if got, ok := EvaluateEvent(&memfd); !ok || got.RuleID != RuleCryptoMiner {
+		t.Errorf("memfd stratum event = (%+v, %v), want %s", got, ok, RuleCryptoMiner)
+	}
+	masq := models.RuntimeEvent{
+		Kind:     models.RuntimeKindNetConnect,
+		Comm:     "sshd",
+		Exe:      "/tmp/sshd",
+		DestIP:   "185.220.101.47",
+		DestPort: 4444,
+	}
+	matches := EvaluateAllMatchesWithAllowlist(&masq, nil)
+	if len(matches) != 2 || matches[0].RuleID != RuleProcessMasquerade || matches[1].RuleID != RuleCryptoMiner {
+		t.Errorf("masquerade-corroborated stratum matches = %+v, want [%s %s]", matches, RuleProcessMasquerade, RuleCryptoMiner)
+	}
+}
+
+func TestCorroboratedTorNetworkHeuristic(t *testing.T) {
+	for _, port := range []uint16{9001, 9030} {
+		evt := models.RuntimeEvent{
+			Kind:     models.RuntimeKindNetConnect,
+			Comm:     "proxy",
+			Exe:      "/tmp/proxy",
+			DestIP:   "185.220.101.47",
+			DestPort: port,
+		}
+		got, ok := EvaluateEvent(&evt)
+		if !ok || got.RuleID != RuleSuspiciousOutbound || got.Severity != models.SeverityHigh || got.MITRETechnique != "T1071" {
+			t.Errorf("tor port %d = (%+v, %v), want %s high T1071", port, got, ok, RuleSuspiciousOutbound)
+		}
+	}
+	deleted := models.RuntimeEvent{
+		Kind:       models.RuntimeKindNetConnect,
+		Comm:       "proxy",
+		Exe:        "/opt/bin/proxy (deleted)",
+		ExeDeleted: true,
+		DestIP:     "185.220.101.47",
+		DestPort:   9001,
+	}
+	if got, ok := EvaluateEvent(&deleted); !ok || got.RuleID != RuleSuspiciousOutbound {
+		t.Errorf("deleted suspicious exe tor event = (%+v, %v), want %s", got, ok, RuleSuspiciousOutbound)
+	}
+	daemon := models.RuntimeEvent{
+		Kind:     models.RuntimeKindNetConnect,
+		Comm:     "nginx",
+		Exe:      "/usr/sbin/nginx",
+		DestIP:   "185.220.101.47",
+		DestPort: 443,
+	}
+	if got, ok := EvaluateEvent(&daemon); !ok || got.RuleID != RuleSuspiciousOutbound {
+		t.Errorf("existing suspicious daemon rule regressed: (%+v, %v)", got, ok)
+	}
+}
+
+func TestCorroboratedNetworkNegativeFalsePositives(t *testing.T) {
+	negatives := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindNetConnect, Comm: "java", Exe: "/usr/bin/java", DestIP: "185.220.101.47", DestPort: 4444},
+		{Kind: models.RuntimeKindNetConnect, Comm: "java", Exe: "/opt/selenium/java", DestIP: "185.220.101.47", DestPort: 4444},
+		{Kind: models.RuntimeKindNetConnect, Comm: "node", Exe: "/usr/bin/node", DestIP: "185.220.101.47", DestPort: 3333},
+		{Kind: models.RuntimeKindNetConnect, Comm: "python3", Exe: "/usr/bin/python3", DestIP: "185.220.101.47", DestPort: 5555},
+		{Kind: models.RuntimeKindNetConnect, Comm: "squid", Exe: "/usr/sbin/squid", DestIP: "185.220.101.47", DestPort: 9001},
+		{Kind: models.RuntimeKindNetConnect, Comm: "haproxy", Exe: "/usr/sbin/haproxy", DestIP: "185.220.101.47", DestPort: 9030},
+		{Kind: models.RuntimeKindNetConnect, Comm: "tor", DestIP: "185.220.101.47", DestPort: 9001},
+		{Kind: models.RuntimeKindNetConnect, Comm: "tor", Exe: "/usr/bin/tor", DestIP: "185.220.101.47", DestPort: 9030},
+		{Kind: models.RuntimeKindNetConnect, Comm: "tor", Exe: "/usr/sbin/tor (deleted)", ExeDeleted: true, DestIP: "185.220.101.47", DestPort: 9001},
+		{Kind: models.RuntimeKindNetConnect, Comm: "relay", Exe: "/usr/bin/tor", DestIP: "185.220.101.47", DestPort: 9030},
+		{Kind: models.RuntimeKindNetConnect, Comm: "curl", Exe: "/usr/bin/curl (deleted)", ExeDeleted: true, DestIP: "185.220.101.47", DestPort: 4444},
+		{Kind: models.RuntimeKindNetConnect, Comm: "socat", Exe: "/usr/bin/socat (deleted)", ExeDeleted: true, DestIP: "185.220.101.47", DestPort: 9001},
+		{Kind: models.RuntimeKindNetConnect, Comm: "worker", Exe: "/tmp/worker", DestIP: "10.0.0.5", DestPort: 4444},
+		{Kind: models.RuntimeKindNetConnect, Comm: "proxy", Exe: "/tmp/proxy", DestIP: "192.168.1.10", DestPort: 9001},
+	}
+	for _, evt := range negatives {
+		if got, ok := EvaluateEvent(&evt); ok {
+			t.Errorf("unexpected network heuristic match %q for %+v", got.RuleID, evt)
+		}
+	}
+}
+
+func TestPreloadPersistenceScopedAllowlist(t *testing.T) {
+	base := models.RuntimeEvent{
+		Kind:      models.RuntimeKindFileOpen,
+		Comm:      "sshd",
+		Exe:       "/tmp/sshd",
+		FilePath:  "/etc/ld.so.preload",
+		OpenFlags: OpenFlagWrOnly,
+	}
+	evt := base
+	if got, ok := EvaluateEventWithAllowlist(&evt, []string{RulePreloadPersistence + ":/etc/ld.so.preload"}); !ok || got.RuleID != RuleProcessMasquerade {
+		t.Errorf("scoped preload allowlist fallthrough = (%+v, %v), want %s", got, ok, RuleProcessMasquerade)
+	}
+	evt = base
+	if got, ok := EvaluateEventWithAllowlist(&evt, []string{RuleProcessMasquerade + ":sshd"}); !ok || got.RuleID != RulePreloadPersistence || got.Severity != models.SeverityCritical {
+		t.Errorf("scoped masquerade allowlist with preload primary = (%+v, %v), want %s critical", got, ok, RulePreloadPersistence)
 	}
 }

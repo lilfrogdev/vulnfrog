@@ -111,7 +111,16 @@ func buildTracepointProgramSpecWithOptions(name string, ringBufFD int, eventType
 		asm.JEq.Imm(asm.R0, 0, "exit"),
 		asm.Mov.Reg(asm.R6, asm.R0),
 		asm.StoreImm(asm.R6, 0, int64(eventType), asm.Word),
-		asm.StoreImm(asm.R6, 4, 0, asm.Word),
+	)
+	if eventType == RingEventFileOpen && extended {
+		insns = append(insns,
+			asm.LoadMem(asm.R1, asm.R7, 32, asm.DWord),
+			asm.StoreMem(asm.R6, 4, asm.R1, asm.Word),
+		)
+	} else {
+		insns = append(insns, asm.StoreImm(asm.R6, 4, 0, asm.Word))
+	}
+	insns = append(insns,
 		asm.StoreMem(asm.R6, 8, asm.R9, asm.Word),
 		asm.StoreImm(asm.R6, 12, 0, asm.Word),
 	)
@@ -228,6 +237,20 @@ func appendOpenFilter(insns asm.Instructions, canaries []string) asm.Instruction
 	return appendOpenFilterWithOptions(insns, canaries, false)
 }
 
+func canaryBlocksPreloadWriteFilter(canaries []string) bool {
+	const preload = "/etc/ld.so.preload"
+	for _, raw := range canaries {
+		c := cleanCanaryPath(raw)
+		if c == "" {
+			continue
+		}
+		if c == preload || strings.HasPrefix(preload, c+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 type openPrefixRule struct {
 	prefix string
 	target string
@@ -277,7 +300,9 @@ func appendOpenFilterWithOptions(insns asm.Instructions, canaries []string, exte
 	}
 
 	prefixes := openatAllowedPrefixes(canaries)
-	rules := make([]openPrefixRule, 0, len(prefixes)+len(extendedOpenatPrefixes)+8)
+	preloadRule := openPrefixRule{prefix: "/etc/ld.so.preload\x00", target: "check_write"}
+	injectPreload := extended && !canaryBlocksPreloadWriteFilter(canaries)
+	rules := make([]openPrefixRule, 0, len(prefixes)+len(extendedOpenatPrefixes)+9)
 	if prefixes[0] == "/" {
 		if extended {
 			for _, p := range extendedOpenatPrefixes {
@@ -296,8 +321,14 @@ func appendOpenFilterWithOptions(insns asm.Instructions, canaries []string, exte
 				rules = append(rules, openPrefixRule{prefix: noise, target: "exit"})
 			}
 		}
+		if injectPreload {
+			rules = append(rules, preloadRule)
+		}
 		rules = append(rules, openPrefixRule{prefix: "/", target: "reserve"})
 	} else {
+		if injectPreload {
+			rules = append(rules, preloadRule)
+		}
 		for _, p := range prefixes {
 			rules = append(rules, openPrefixRule{prefix: p, target: "reserve"})
 		}
@@ -330,6 +361,22 @@ func appendOpenFilterWithOptions(insns asm.Instructions, canaries []string, exte
 			insns = append(insns, load, asm.JNE.Imm(asm.R1, value, next))
 		}
 		insns = append(insns, asm.Ja.Label(rule.target))
+	}
+	if injectPreload {
+		insns = append(insns,
+			asm.LoadMem(asm.R1, asm.R7, 32, asm.DWord).WithSymbol("check_write"),
+			asm.Mov.Reg(asm.R2, asm.R1),
+			asm.And.Imm(asm.R2, int32(OpenFlagPath)),
+			asm.JNE.Imm(asm.R2, 0, "exit"),
+			asm.Mov.Reg(asm.R2, asm.R1),
+			asm.And.Imm(asm.R2, int32(OpenFlagAccMode)),
+			asm.JEq.Imm(asm.R2, int32(OpenFlagWrOnly), "reserve"),
+			asm.JEq.Imm(asm.R2, int32(OpenFlagRdWr), "reserve"),
+			asm.Mov.Reg(asm.R2, asm.R1),
+			asm.And.Imm(asm.R2, int32(OpenFlagCreat|OpenFlagTrunc)),
+			asm.JNE.Imm(asm.R2, 0, "reserve"),
+			asm.Ja.Label("exit"),
+		)
 	}
 	return insns
 }

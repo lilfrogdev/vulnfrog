@@ -2739,6 +2739,21 @@ func TestShipRuntimeEvents(t *testing.T) {
 		if err := json.Unmarshal(raw, &sent); err != nil {
 			t.Fatalf("decode gzip body: %v", err)
 		}
+		if len(sent.Events) != len(events) {
+			t.Fatalf("sent events = %d, want %d", len(sent.Events), len(events))
+		}
+		seenIDs := make(map[string]bool, len(sent.Events))
+		for i := range sent.Events {
+			id := sent.Events[i].ID
+			if !strings.HasPrefix(id, "rte_") || len(id) <= len("rte_") {
+				t.Fatalf("event %d ID = %q, want rte_ prefixed", i, id)
+			}
+			if seenIDs[id] {
+				t.Fatalf("duplicate event ID %q", id)
+			}
+			seenIDs[id] = true
+			sent.Events[i].ID = ""
+		}
 		if !reflect.DeepEqual(sent.Events, events) {
 			t.Fatalf("sent events = %+v, want %+v", sent.Events, events)
 		}
@@ -3355,7 +3370,7 @@ func TestRunDaemonTriggerSubmitsImmediateFullSnapshot(t *testing.T) {
 
 func TestTelemetryBatchingAndAdaptive413AndDrops(t *testing.T) {
 	origBytes, origEvents := maxTelemetryBatchBytes, maxTelemetryBatchEvents
-	maxTelemetryBatchBytes = 512
+	maxTelemetryBatchBytes = 640
 	maxTelemetryBatchEvents = 3
 	t.Cleanup(func() {
 		maxTelemetryBatchBytes = origBytes
@@ -3477,11 +3492,11 @@ func TestTelemetryBatchingAndAdaptive413AndDrops(t *testing.T) {
 		if st := sensor.Status(); st.DeliveryDropped != 0 {
 			t.Fatalf("transient 500 must not increment DeliveryDropped: %+v", st)
 		}
-		if got := batchNum.Load(); got != 4 {
-			t.Fatalf("HTTP batch requests = %d, want 4", got)
+		if got := batchNum.Load(); got != 6 {
+			t.Fatalf("HTTP batch requests = %d, want 6", got)
 		}
-		if len(sleeps) != 2 {
-			t.Fatalf("retry sleeps = %v, want 2", sleeps)
+		if len(sleeps) != 4 {
+			t.Fatalf("retry sleeps = %v, want 4", sleeps)
 		}
 		if sleeps[0] < 500*time.Millisecond || sleeps[0] >= 1500*time.Millisecond {
 			t.Fatalf("first retry sleep = %s, want within [500ms, 1.5s)", sleeps[0])
@@ -4424,4 +4439,1031 @@ func TestAgentCLIRejectsInvalidTLSMinVersionFlag(t *testing.T) {
 			})
 		}
 	}
+}
+
+func decodeRuntimeBatchForTest(t *testing.T, r *http.Request) (RuntimeRequest, bool) {
+	t.Helper()
+	zr, err := gzip.NewReader(r.Body)
+	if err != nil {
+		t.Errorf("gzip.NewReader: %v", err)
+		return RuntimeRequest{}, false
+	}
+	defer zr.Close()
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		t.Errorf("read runtime body: %v", err)
+		return RuntimeRequest{}, false
+	}
+	var req RuntimeRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Errorf("decode runtime body: %v", err)
+		return RuntimeRequest{}, false
+	}
+	return req, true
+}
+
+func runtimeEventIDsForTest(events []models.RuntimeEvent) []string {
+	ids := make([]string, len(events))
+	for i := range events {
+		ids[i] = events[i].ID
+	}
+	return ids
+}
+
+func TestRuntimeEventIDsPreservedAcrossRequeueAndRetry(t *testing.T) {
+	origSleep, origMaxAttempts := retrySleepFn, runtimeDispatchMaxAttempts
+	retrySleepFn = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	runtimeDispatchMaxAttempts = 2
+	t.Cleanup(func() {
+		retrySleepFn = origSleep
+		runtimeDispatchMaxAttempts = origMaxAttempts
+	})
+
+	var fail atomic.Bool
+	fail.Store(true)
+	var requests atomic.Int32
+	var mu sync.Mutex
+	var sentIDs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		req, ok := decodeRuntimeBatchForTest(t, r)
+		if !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if fail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+			return
+		}
+		mu.Lock()
+		sentIDs = append(sentIDs, runtimeEventIDsForTest(req.Events)...)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "secret-token", false)
+	sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+	sensor.Enqueue(models.RuntimeEvent{PID: 1, Comm: "crit", Severity: models.SeverityCritical})
+	sensor.Enqueue(models.RuntimeEvent{PID: 2, Comm: "norm"})
+	select {
+	case <-sensor.UrgentNotify():
+	default:
+		t.Fatal("expected initial critical urgency signal")
+	}
+	drained := sensor.DrainEvents()
+	if len(drained) != 2 {
+		t.Fatalf("drained %d events, want 2", len(drained))
+	}
+	ids := runtimeEventIDsForTest(drained)
+	if !strings.HasPrefix(ids[0], "rte_") || !strings.HasPrefix(ids[1], "rte_") || ids[0] == ids[1] {
+		t.Fatalf("event IDs = %v, want unique rte_ IDs", ids)
+	}
+	sensor.RequeueFailed(drained)
+	if sensor.HasPendingUrgent() {
+		t.Fatal("RequeueFailed must not mark pending urgency")
+	}
+	select {
+	case <-sensor.UrgentNotify():
+		t.Fatal("RequeueFailed unexpectedly signaled UrgentNotify")
+	default:
+	}
+
+	if err := shipRuntimeEvents(context.Background(), sensor, client); err == nil {
+		t.Fatal("shipRuntimeEvents() error = nil, want failure")
+	}
+	if sensor.HasPendingUrgent() {
+		t.Fatal("failed ship requeue must not mark pending urgency")
+	}
+	select {
+	case <-sensor.UrgentNotify():
+		t.Fatal("failed ship requeue unexpectedly signaled UrgentNotify")
+	default:
+	}
+	requeued := sensor.DrainEvents()
+	if got := runtimeEventIDsForTest(requeued); !reflect.DeepEqual(got, ids) {
+		t.Fatalf("requeued IDs = %v, want %v", got, ids)
+	}
+	sensor.RequeueFailed(requeued)
+	fail.Store(false)
+	if err := shipRuntimeEvents(context.Background(), sensor, client); err != nil {
+		t.Fatalf("retry shipRuntimeEvents() error = %v", err)
+	}
+	mu.Lock()
+	got := append([]string(nil), sentIDs...)
+	mu.Unlock()
+	if !reflect.DeepEqual(got, ids) {
+		t.Fatalf("delivered IDs = %v, want preserved %v", got, ids)
+	}
+}
+
+func TestRuntimeShipperAdaptive413AndAttemptBudget(t *testing.T) {
+	origBytes, origEvents, origSleep, origAttempts := maxTelemetryBatchBytes, maxTelemetryBatchEvents, retrySleepFn, runtimeDispatchMaxAttempts
+	retrySleepFn = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	t.Cleanup(func() {
+		maxTelemetryBatchBytes = origBytes
+		maxTelemetryBatchEvents = origEvents
+		retrySleepFn = origSleep
+		runtimeDispatchMaxAttempts = origAttempts
+	})
+
+	t.Run("adaptive 413 learns ceiling and eventually delivers all in order", func(t *testing.T) {
+		var mu sync.Mutex
+		var delivered []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			req, ok := decodeRuntimeBatchForTest(t, r)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if len(req.Events) > 2 {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write([]byte(`{"error":"too large"}`))
+				return
+			}
+			mu.Lock()
+			delivered = append(delivered, runtimeEventIDsForTest(req.Events)...)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 20})
+		want := make([]string, 0, 9)
+		for i := 0; i < 9; i++ {
+			eventID := "rte_seq_" + strconv.Itoa(i)
+			want = append(want, eventID)
+			sensor.Enqueue(models.RuntimeEvent{ID: eventID, PID: uint32(i + 1), Comm: "proc"})
+		}
+		state := newRuntimeShipperState()
+		firstErr := shipRuntimeEventsWithState(context.Background(), sensor, client, state)
+		if firstErr != nil && !errors.Is(firstErr, errRuntimeDispatchBudgetExhausted) {
+			t.Fatalf("first ship error = %v", firstErr)
+		}
+		if state.maxBatchEvents != 2 {
+			t.Fatalf("learned maxBatchEvents = %d, want 2", state.maxBatchEvents)
+		}
+		if err := shipRuntimeEventsWithState(context.Background(), sensor, client, state); err != nil {
+			t.Fatalf("second ship error = %v", err)
+		}
+		if state.maxBatchEvents != 4 {
+			t.Fatalf("clean dispatch recovered maxBatchEvents = %d, want 4", state.maxBatchEvents)
+		}
+		if remaining := sensor.DrainEvents(); len(remaining) != 0 {
+			t.Fatalf("remaining buffered events = %d, want 0", len(remaining))
+		}
+		if st := sensor.Status(); st.DeliveryDropped != 0 {
+			t.Fatalf("DeliveryDropped = %d, want 0", st.DeliveryDropped)
+		}
+		mu.Lock()
+		got := append([]string(nil), delivered...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("delivered IDs = %v, want %v", got, want)
+		}
+		state.onCleanSuccess()
+		if state.maxBatchEvents != 8 {
+			t.Fatalf("recovered maxBatchEvents = %d, want 8", state.maxBatchEvents)
+		}
+		state.onSplit413(3)
+		if state.maxBatchEvents != 1 {
+			t.Fatalf("split ceiling = %d, want 1", state.maxBatchEvents)
+		}
+		state.onCleanSuccess()
+		state.onCleanSuccess()
+		if state.maxBatchEvents > max(1, maxTelemetryBatchEvents) {
+			t.Fatalf("maxBatchEvents = %d, want capped at %d", state.maxBatchEvents, maxTelemetryBatchEvents)
+		}
+	})
+
+	t.Run("dropped dispatch does not increase batch ceiling", func(t *testing.T) {
+		maxTelemetryBatchEvents = 500
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if _, ok := decodeRuntimeBatchForTest(t, r); !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad event"}`))
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		state := newRuntimeShipperState()
+		state.maxBatchEvents = 2
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_bad_400", PID: 1, Comm: "bad"})
+		if err := shipRuntimeEventsWithState(context.Background(), sensor, client, state); err != nil {
+			t.Fatalf("400 drop ship error = %v", err)
+		}
+		if state.maxBatchEvents != 2 {
+			t.Fatalf("maxBatchEvents after 400 drop = %d, want 2", state.maxBatchEvents)
+		}
+		if st := sensor.Status(); st.DeliveryDropped != 1 {
+			t.Fatalf("DeliveryDropped after 400 drop = %d, want 1", st.DeliveryDropped)
+		}
+		sensor.Enqueue(models.RuntimeEvent{ID: strings.Repeat("x", maxTelemetryBatchBytes), PID: 2, Comm: "huge"})
+		if err := shipRuntimeEventsWithState(context.Background(), sensor, client, state); err != nil {
+			t.Fatalf("oversized drop ship error = %v", err)
+		}
+		if state.maxBatchEvents != 2 {
+			t.Fatalf("maxBatchEvents after oversized drop = %d, want 2", state.maxBatchEvents)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("HTTP requests = %d, want 1", got)
+		}
+	})
+
+	t.Run("aggregate attempt budget requeues unsent FIFO once", func(t *testing.T) {
+		runtimeDispatchMaxAttempts = 2
+		maxTelemetryBatchEvents = 2
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if _, ok := decodeRuntimeBatchForTest(t, r); !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 20})
+		want := []string{"rte_b1", "rte_b2", "rte_b3", "rte_b4"}
+		for i, eventID := range want {
+			sensor.Enqueue(models.RuntimeEvent{ID: eventID, PID: uint32(i + 1), Comm: "proc"})
+		}
+		err := shipRuntimeEvents(context.Background(), sensor, client)
+		if err == nil {
+			t.Fatal("shipRuntimeEvents() error = nil, want failure")
+		}
+		if got := requests.Load(); got != 2 {
+			t.Fatalf("HTTP attempts = %d, want 2", got)
+		}
+		requeued := sensor.DrainEvents()
+		if got := runtimeEventIDsForTest(requeued); !reflect.DeepEqual(got, want) {
+			t.Fatalf("requeued IDs = %v, want %v", got, want)
+		}
+		if st := sensor.Status(); st.DeliveryDropped != 0 {
+			t.Fatalf("DeliveryDropped = %d, want 0", st.DeliveryDropped)
+		}
+	})
+}
+
+func TestRuntimeShipperCancellationRequeuesFIFO(t *testing.T) {
+	origSleep, origAttempts := retrySleepFn, runtimeDispatchMaxAttempts
+	retrySleepFn = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	runtimeDispatchMaxAttempts = 3
+	t.Cleanup(func() {
+		retrySleepFn = origSleep
+		runtimeDispatchMaxAttempts = origAttempts
+	})
+
+	t.Run("canceled context before ship", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_c1", PID: 1, Comm: "a"})
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_c2", PID: 2, Comm: "b", Severity: models.SeverityCritical})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := shipRuntimeEvents(ctx, sensor, client)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ship error = %v, want context.Canceled", err)
+		}
+		if got := requests.Load(); got != 0 {
+			t.Fatalf("requests = %d, want 0", got)
+		}
+		requeued := sensor.DrainEvents()
+		if got := runtimeEventIDsForTest(requeued); !reflect.DeepEqual(got, []string{"rte_c2", "rte_c1"}) {
+			t.Fatalf("requeued IDs = %v, want [rte_c2 rte_c1]", got)
+		}
+	})
+
+	t.Run("canceled during in-flight HTTP", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started <- struct{}{}
+			<-release
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		defer close(release)
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_mid", PID: 1, Comm: "a"})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- shipRuntimeEvents(ctx, sensor, client) }()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for in-flight request")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("ship error = nil, want cancellation error")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for canceled ship")
+		}
+		requeued := sensor.DrainEvents()
+		if len(requeued) != 1 || requeued[0].ID != "rte_mid" {
+			t.Fatalf("requeued = %+v, want rte_mid preserved", requeued)
+		}
+	})
+}
+
+func TestRuntimeShipperPreservesRetryAfterAcrossDispatchTimeout(t *testing.T) {
+	origTimeout, origSleep := runtimeDispatchTimeout, retrySleepFn
+	t.Cleanup(func() {
+		runtimeDispatchTimeout = origTimeout
+		retrySleepFn = origSleep
+	})
+
+	t.Run("deadline shorter than Retry-After returns status error promptly", func(t *testing.T) {
+		runtimeDispatchTimeout = 100 * time.Millisecond
+		retrySleepFn = origSleep
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if _, ok := decodeRuntimeBatchForTest(t, r); !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_retry_after", PID: 1, Comm: "a"})
+		before := agentNowFn()
+		start := time.Now()
+		err := shipRuntimeEventsWithState(context.Background(), sensor, client, newRuntimeShipperState())
+		elapsed := time.Since(start)
+		var statusErr *apiStatusError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("ship error = %v, want 429 status error", err)
+		}
+		if statusErr.RetryAfter != 60*time.Second {
+			t.Fatalf("RetryAfter = %s, want 60s", statusErr.RetryAfter)
+		}
+		if elapsed >= runtimeDispatchTimeout {
+			t.Fatalf("dispatch took %s, want prompt return before %s", elapsed, runtimeDispatchTimeout)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("requests = %d, want 1", got)
+		}
+		var backoff runtimeBackoff
+		recordNow := agentNowFn()
+		backoff.record(recordNow, err, 0)
+		if backoff.until.Before(recordNow.Add(60 * time.Second)) {
+			t.Fatalf("backoff until = %s, want >= %s", backoff.until, recordNow.Add(60*time.Second))
+		}
+		if backoff.until.Before(before.Add(60 * time.Second)) {
+			t.Fatalf("backoff until = %s, want >= %s", backoff.until, before.Add(60*time.Second))
+		}
+		if !backoff.active(recordNow.Add(59*time.Second)) || backoff.active(recordNow.Add(60*time.Second)) {
+			t.Fatalf("backoff active window wrong: until=%s", backoff.until)
+		}
+		requeued := sensor.DrainEvents()
+		if len(requeued) != 1 || requeued[0].ID != "rte_retry_after" {
+			t.Fatalf("requeued = %+v, want rte_retry_after", requeued)
+		}
+	})
+
+	t.Run("interrupted retry sleep preserves status error", func(t *testing.T) {
+		runtimeDispatchTimeout = 2 * time.Second
+		retrySleepFn = func(ctx context.Context, _ time.Duration) error {
+			return context.DeadlineExceeded
+		}
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if _, ok := decodeRuntimeBatchForTest(t, r); !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_retry_sleep", PID: 1, Comm: "a"})
+		err := shipRuntimeEventsWithState(context.Background(), sensor, client, newRuntimeShipperState())
+		var statusErr *apiStatusError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("ship error = %v, want 429 status error", err)
+		}
+		if statusErr.RetryAfter != time.Second {
+			t.Fatalf("RetryAfter = %s, want 1s", statusErr.RetryAfter)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("requests = %d, want 1", got)
+		}
+	})
+}
+
+func TestRuntimeBackoff(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var b runtimeBackoff
+	if b.active(now) {
+		t.Fatal("zero backoff must be inactive")
+	}
+	var err = &apiStatusError{StatusCode: http.StatusServiceUnavailable}
+	b.record(now, err, 0)
+	if !b.active(now.Add(499*time.Millisecond)) || b.active(now.Add(500*time.Millisecond)) {
+		t.Fatalf("backoff active window wrong: until=%s", b.until)
+	}
+	if b.failures != 1 {
+		t.Fatalf("failures = %d, want 1", b.failures)
+	}
+	b.record(now, err, 0)
+	if !b.active(now.Add(time.Second-time.Millisecond)) || b.active(now.Add(time.Second)) {
+		t.Fatalf("second backoff active window wrong: until=%s", b.until)
+	}
+	retryAfter := &apiStatusError{StatusCode: http.StatusTooManyRequests, RetryAfter: 4 * time.Second}
+	b.record(now, retryAfter, 0)
+	if !b.active(now.Add(4*time.Second-time.Millisecond)) || b.active(now.Add(4*time.Second)) {
+		t.Fatalf("Retry-After backoff wrong: until=%s", b.until)
+	}
+	b.record(now, nil, 0)
+	if b.failures != 0 || !b.until.IsZero() || b.active(now) {
+		t.Fatalf("success did not reset backoff: %+v", b)
+	}
+	for i := 0; i < 10; i++ {
+		b.record(now, err, 0)
+	}
+	if b.failures != 6 {
+		t.Fatalf("failures = %d, want capped at 6", b.failures)
+	}
+}
+
+func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
+	origSpacing, origTimeout, origFinal, origAttempts, origSleep := runtimeUrgentMinSpacing, runtimeDispatchTimeout, runtimeFinalDrainTimeout, runtimeDispatchMaxAttempts, retrySleepFn
+	retrySleepFn = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	t.Cleanup(func() {
+		runtimeUrgentMinSpacing = origSpacing
+		runtimeDispatchTimeout = origTimeout
+		runtimeFinalDrainTimeout = origFinal
+		runtimeDispatchMaxAttempts = origAttempts
+		retrySleepFn = origSleep
+	})
+
+	t.Run("stale urgent signal after regular drain is ignored", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if _, ok := decodeRuntimeBatchForTest(t, r); !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: 1})
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_stale", Severity: models.SeverityCritical, PID: 1, Comm: "crit"})
+		if err := shipRuntimeEvents(context.Background(), sensor, client); err != nil {
+			t.Fatalf("regular ship error = %v", err)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("requests after regular ship = %d, want 1", got)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
+		}()
+		time.Sleep(80 * time.Millisecond)
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("stale urgent signal triggered dispatch: requests = %d, want 1", got)
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("runRuntimeShipper did not stop")
+		}
+	})
+
+	t.Run("in-flight critical arrival preserved and shipped", func(t *testing.T) {
+		runtimeUrgentMinSpacing = 20 * time.Millisecond
+		runtimeDispatchTimeout = 500 * time.Millisecond
+		runtimeFinalDrainTimeout = 200 * time.Millisecond
+		firstStarted := make(chan struct{})
+		release := make(chan struct{})
+		var requestNum atomic.Int32
+		delivered := make(chan []string, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			req, ok := decodeRuntimeBatchForTest(t, r)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if requestNum.Add(1) == 1 {
+				close(firstStarted)
+				<-release
+			}
+			delivered <- runtimeEventIDsForTest(req.Events)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10, MaxCriticalBuffer: 4})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
+		}()
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_first", Severity: models.SeverityCritical, PID: 1, Comm: "a"})
+		select {
+		case <-firstStarted:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for first urgent dispatch")
+		}
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_inflight", Severity: models.SeverityCritical, PID: 2, Comm: "b"})
+		if !sensor.HasPendingUrgent() {
+			t.Fatal("in-flight critical arrival was not retained as pending urgent")
+		}
+		close(release)
+		var firstIDs, secondIDs []string
+		select {
+		case firstIDs = <-delivered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for first delivery")
+		}
+		select {
+		case secondIDs = <-delivered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for in-flight critical delivery")
+		}
+		if !reflect.DeepEqual(firstIDs, []string{"rte_first"}) {
+			t.Fatalf("first delivery = %v, want [rte_first]", firstIDs)
+		}
+		if !reflect.DeepEqual(secondIDs, []string{"rte_inflight"}) {
+			t.Fatalf("second delivery = %v, want [rte_inflight]", secondIDs)
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("runRuntimeShipper did not stop")
+		}
+	})
+
+	t.Run("min spacing delays second urgent dispatch", func(t *testing.T) {
+		runtimeUrgentMinSpacing = 120 * time.Millisecond
+		runtimeDispatchTimeout = 500 * time.Millisecond
+		runtimeFinalDrainTimeout = 200 * time.Millisecond
+		var mu sync.Mutex
+		var times []time.Time
+		delivered := make(chan []string, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			req, ok := decodeRuntimeBatchForTest(t, r)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			times = append(times, time.Now())
+			mu.Unlock()
+			delivered <- runtimeEventIDsForTest(req.Events)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10, MaxCriticalBuffer: 4})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
+		}()
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_sp1", Severity: models.SeverityCritical, PID: 1, Comm: "a"})
+		select {
+		case <-delivered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for first urgent delivery")
+		}
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_sp2", Severity: models.SeverityCritical, PID: 2, Comm: "b"})
+		select {
+		case ids := <-delivered:
+			if !reflect.DeepEqual(ids, []string{"rte_sp2"}) {
+				t.Fatalf("second urgent delivery = %v, want [rte_sp2]", ids)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for second urgent delivery")
+		}
+		mu.Lock()
+		gotTimes := append([]time.Time(nil), times...)
+		mu.Unlock()
+		if len(gotTimes) != 2 {
+			t.Fatalf("delivery times = %d, want 2", len(gotTimes))
+		}
+		if gap := gotTimes[1].Sub(gotTimes[0]); gap < 90*time.Millisecond {
+			t.Fatalf("urgent spacing gap = %s, want >= ~120ms", gap)
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("runRuntimeShipper did not stop")
+		}
+	})
+
+	t.Run("backoff cooldown blocks fresh urgent dispatch until expiry", func(t *testing.T) {
+		runtimeUrgentMinSpacing = 10 * time.Millisecond
+		runtimeDispatchTimeout = 500 * time.Millisecond
+		runtimeFinalDrainTimeout = 100 * time.Millisecond
+		runtimeDispatchMaxAttempts = 1
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := requests.Add(1)
+			if _, ok := decodeRuntimeBatchForTest(t, r); !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if n == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"boom"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: 1})
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10, MaxCriticalBuffer: 4})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
+		}()
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_fail", Severity: models.SeverityCritical, PID: 1, Comm: "a"})
+		deadline := time.Now().Add(time.Second)
+		for requests.Load() < 1 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if requests.Load() != 1 {
+			t.Fatalf("requests = %d, want 1", requests.Load())
+		}
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_retry", Severity: models.SeverityCritical, PID: 2, Comm: "b"})
+		time.Sleep(150 * time.Millisecond)
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("urgent dispatch bypassed backoff cooldown: requests = %d, want 1", got)
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("runRuntimeShipper did not stop")
+		}
+	})
+
+	t.Run("periodic phase preserved across overlapping urgent dispatch", func(t *testing.T) {
+		runtimeUrgentMinSpacing = 10 * time.Millisecond
+		runtimeDispatchTimeout = 2 * time.Second
+		runtimeFinalDrainTimeout = 200 * time.Millisecond
+		firstStarted := make(chan struct{})
+		release := make(chan struct{})
+		var requestNum atomic.Int32
+		periodicAt := make(chan time.Time, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			req, ok := decodeRuntimeBatchForTest(t, r)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if requestNum.Add(1) == 1 {
+				close(firstStarted)
+				<-release
+			} else {
+				periodicAt <- time.Now()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10, MaxCriticalBuffer: 4})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			runRuntimeShipper(ctx, sensor, client, time.Second, 100*time.Millisecond, false)
+		}()
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_overlap", Severity: models.SeverityCritical, PID: 1, Comm: "a"})
+		select {
+		case <-firstStarted:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for urgent dispatch")
+		}
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_periodic_1", PID: 2, Comm: "b"})
+		time.Sleep(time.Until(start.Add(600 * time.Millisecond)))
+		close(release)
+		var catchUpAt time.Time
+		select {
+		case catchUpAt = <-periodicAt:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for catch-up periodic dispatch")
+		}
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_periodic_2", PID: 3, Comm: "c"})
+		select {
+		case nextAt := <-periodicAt:
+			gap := nextAt.Sub(catchUpAt)
+			if gap < 300*time.Millisecond || gap > 800*time.Millisecond {
+				t.Fatalf("next periodic gap = %s, want near remaining phase (~500ms)", gap)
+			}
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("timed out waiting for phase-preserving periodic dispatch")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("runRuntimeShipper did not stop")
+		}
+	})
+}
+
+func TestRunRuntimeShipperFinalDrainAndStorm(t *testing.T) {
+	origSpacing, origTimeout, origFinal, origAttempts, origSleep, origStop := runtimeUrgentMinSpacing, runtimeDispatchTimeout, runtimeFinalDrainTimeout, runtimeDispatchMaxAttempts, retrySleepFn, stopRuntimeSensorFn
+	retrySleepFn = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	t.Cleanup(func() {
+		runtimeUrgentMinSpacing = origSpacing
+		runtimeDispatchTimeout = origTimeout
+		runtimeFinalDrainTimeout = origFinal
+		runtimeDispatchMaxAttempts = origAttempts
+		retrySleepFn = origSleep
+		stopRuntimeSensorFn = origStop
+	})
+
+	t.Run("final drain ships buffered events on shutdown", func(t *testing.T) {
+		runtimeFinalDrainTimeout = 500 * time.Millisecond
+		delivered := make(chan []string, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			req, ok := decodeRuntimeBatchForTest(t, r)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			delivered <- runtimeEventIDsForTest(req.Events)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_final", PID: 1, Comm: "a"})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
+		}()
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+		select {
+		case ids := <-delivered:
+			if !reflect.DeepEqual(ids, []string{"rte_final"}) {
+				t.Fatalf("final drain delivered %v, want [rte_final]", ids)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for final drain")
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("runRuntimeShipper did not stop")
+		}
+		if remaining := sensor.DrainEvents(); len(remaining) != 0 {
+			t.Fatalf("remaining after final drain = %d, want 0", len(remaining))
+		}
+	})
+
+	t.Run("producer shutdown joins before final drain", func(t *testing.T) {
+		runtimeFinalDrainTimeout = 500 * time.Millisecond
+		var mu sync.Mutex
+		var order []string
+		delivered := make(chan []string, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			req, ok := decodeRuntimeBatchForTest(t, r)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			order = append(order, "post")
+			mu.Unlock()
+			delivered <- runtimeEventIDsForTest(req.Events)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+		producerStop := make(chan struct{})
+		producerDone := make(chan struct{})
+		var stopOnce sync.Once
+		closeProducer := func() {
+			stopOnce.Do(func() { close(producerStop) })
+		}
+		defer closeProducer()
+		go func() {
+			defer close(producerDone)
+			<-producerStop
+			sensor.Enqueue(models.RuntimeEvent{ID: "rte_producer_last", PID: 2, Comm: "last"})
+			mu.Lock()
+			order = append(order, "emit")
+			mu.Unlock()
+		}()
+		stopRuntimeSensorFn = func(s *ebpf.Sensor) error {
+			closeProducer()
+			<-producerDone
+			err := s.Stop()
+			mu.Lock()
+			order = append(order, "stop")
+			mu.Unlock()
+			return err
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
+		}()
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+		select {
+		case ids := <-delivered:
+			if !reflect.DeepEqual(ids, []string{"rte_producer_last"}) {
+				t.Fatalf("final drain delivered %v, want [rte_producer_last]", ids)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for final drain")
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("runRuntimeShipper did not stop")
+		}
+		if remaining := sensor.DrainEvents(); len(remaining) != 0 {
+			t.Fatalf("remaining after final drain = %d, want 0", len(remaining))
+		}
+		mu.Lock()
+		gotOrder := append([]string(nil), order...)
+		mu.Unlock()
+		if !reflect.DeepEqual(gotOrder, []string{"emit", "stop", "post"}) {
+			t.Fatalf("shutdown ordering = %v, want [emit stop post]", gotOrder)
+		}
+	})
+
+	t.Run("final drain is bounded by runtimeFinalDrainTimeout and requeues", func(t *testing.T) {
+		runtimeFinalDrainTimeout = 60 * time.Millisecond
+		runtimeDispatchTimeout = 2 * time.Second
+		runtimeDispatchMaxAttempts = 1
+		var requests atomic.Int32
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			<-release
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		defer close(release)
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
+		sensor.Enqueue(models.RuntimeEvent{ID: "rte_bounded", PID: 1, Comm: "a"})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
+		}()
+		time.Sleep(30 * time.Millisecond)
+		start := time.Now()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("runRuntimeShipper did not stop within bound")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("shutdown took %s, want bounded near final drain timeout", elapsed)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("final drain requests = %d, want 1", got)
+		}
+		requeued := sensor.DrainEvents()
+		if len(requeued) != 1 || requeued[0].ID != "rte_bounded" {
+			t.Fatalf("requeued after bounded final drain = %+v, want rte_bounded", requeued)
+		}
+	})
+
+	t.Run("critical storm ships without deadlock or loss", func(t *testing.T) {
+		runtimeUrgentMinSpacing = 5 * time.Millisecond
+		runtimeDispatchTimeout = time.Second
+		runtimeFinalDrainTimeout = 500 * time.Millisecond
+		runtimeDispatchMaxAttempts = 6
+		var mu sync.Mutex
+		seen := make(map[string]bool)
+		var acceptedCount int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			req, ok := decodeRuntimeBatchForTest(t, r)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			for _, evt := range req.Events {
+				if seen[evt.ID] {
+					t.Errorf("duplicate delivered event ID %q", evt.ID)
+				}
+				seen[evt.ID] = true
+				acceptedCount++
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "secret-token", false)
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 4, MaxCriticalBuffer: 8})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
+		}()
+		const total = 120
+		for i := 0; i < total; i++ {
+			sensor.Enqueue(models.RuntimeEvent{
+				ID:       "rte_storm_" + strconv.Itoa(i),
+				Severity: models.SeverityCritical,
+				PID:      uint32(i + 1),
+				Comm:     "crit",
+			})
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			delivered := acceptedCount
+			mu.Unlock()
+			dropped := sensor.Status().EventsDropped
+			if int64(delivered)+dropped >= total {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("runRuntimeShipper did not stop after storm")
+		}
+		mu.Lock()
+		delivered := acceptedCount
+		deliveredIDs := make([]string, 0, len(seen))
+		for eventID := range seen {
+			deliveredIDs = append(deliveredIDs, eventID)
+		}
+		mu.Unlock()
+		dropped := sensor.Status().EventsDropped
+		if int64(delivered)+dropped != total {
+			t.Fatalf("delivered=%d dropped=%d, want total %d", delivered, dropped, total)
+		}
+		if len(deliveredIDs) != delivered {
+			t.Fatalf("unique delivered IDs = %d, want %d", len(deliveredIDs), delivered)
+		}
+		for _, eventID := range deliveredIDs {
+			if !strings.HasPrefix(eventID, "rte_storm_") {
+				t.Fatalf("unexpected delivered ID %q", eventID)
+			}
+		}
+	})
 }

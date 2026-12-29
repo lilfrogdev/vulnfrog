@@ -220,7 +220,7 @@ func TestDecodeRingRecordNetBindIPv6(t *testing.T) {
 }
 
 func TestDecodeRingRecordFileOpen(t *testing.T) {
-	rec := RingRecord{EventType: RingEventFileOpen, PID: 7}
+	rec := RingRecord{EventType: RingEventFileOpen, Flags: OpenFlagWrOnly | OpenFlagCreat, PID: 7}
 	copy(rec.Comm[:], "cat")
 	copy(rec.Aux[:], "/etc/shadow")
 	evt, err := DecodeRingRecord(EncodeRingRecord(rec))
@@ -233,8 +233,60 @@ func TestDecodeRingRecordFileOpen(t *testing.T) {
 	if evt.FilePath != "/etc/shadow" {
 		t.Errorf("FilePath = %q", evt.FilePath)
 	}
+	if evt.OpenFlags != OpenFlagWrOnly|OpenFlagCreat {
+		t.Errorf("OpenFlags = %#x", evt.OpenFlags)
+	}
 	if evt.Args != "" {
 		t.Errorf("Args = %q", evt.Args)
+	}
+}
+
+func TestDecodeRingRecordFileOpenFlags(t *testing.T) {
+	for _, flags := range []uint32{0, OpenFlagWrOnly, OpenFlagRdWr | OpenFlagCreat, OpenFlagPath} {
+		rec := RingRecord{EventType: RingEventFileOpen, Flags: flags}
+		copy(rec.Aux[:], "/etc/ld.so.preload")
+		evt, err := DecodeRingRecord(EncodeRingRecord(rec))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if evt.OpenFlags != flags {
+			t.Errorf("flags %#x: OpenFlags = %#x", flags, evt.OpenFlags)
+		}
+		if evt.FilePath != "/etc/ld.so.preload" {
+			t.Errorf("flags %#x: FilePath = %q", flags, evt.FilePath)
+		}
+	}
+}
+
+func TestDecodeRingRecordAuxBoundary(t *testing.T) {
+	path63 := "/" + strings.Repeat("a", RingAuxLen-2)
+	if len(path63) != RingAuxLen-1 {
+		t.Fatalf("63-byte fixture length = %d", len(path63))
+	}
+	rec := RingRecord{EventType: RingEventFileOpen}
+	copy(rec.Aux[:], path63)
+	evt, err := DecodeRingRecord(EncodeRingRecord(rec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evt.FilePath != path63 {
+		t.Errorf("63-byte path = %q, want intact %q", evt.FilePath, path63)
+	}
+
+	path64 := "/" + strings.Repeat("b", RingAuxLen-1)
+	if len(path64) != RingAuxLen {
+		t.Fatalf("64-byte fixture length = %d", len(path64))
+	}
+	rec64 := RingRecord{EventType: RingEventFileOpen}
+	copy(rec64.Aux[:], path64)
+	// Linux bpf_probe_read_user_str truncates to RingAuxLen-1 bytes plus NUL.
+	rec64.Aux[RingAuxLen-1] = 0
+	evt64, err := DecodeRingRecord(EncodeRingRecord(rec64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evt64.FilePath != path64[:RingAuxLen-1] {
+		t.Errorf("64-byte path decoded = %q, want truncated %q", evt64.FilePath, path64[:RingAuxLen-1])
 	}
 }
 
@@ -331,9 +383,13 @@ func TestEnrichFromProcPreservesExisting(t *testing.T) {
 }
 
 func TestEnrichFromProcStripsDeletedAndPreservesMemfd(t *testing.T) {
-	cases := []struct{ target, want string }{
-		{"/usr/sbin/sshd (deleted)", "/usr/sbin/sshd"},
-		{"/memfd:evil (deleted)", "/memfd:evil (deleted)"},
+	cases := []struct {
+		target, want string
+		wantDeleted  bool
+	}{
+		{"/usr/sbin/sshd (deleted)", "/usr/sbin/sshd", true},
+		{"/memfd:evil (deleted)", "/memfd:evil (deleted)", true},
+		{"/usr/bin/true", "/usr/bin/true", false},
 	}
 	for _, tc := range cases {
 		procRoot := t.TempDir()
@@ -348,6 +404,9 @@ func TestEnrichFromProcStripsDeletedAndPreservesMemfd(t *testing.T) {
 		EnrichFromProc(procRoot, &evt)
 		if evt.Exe != tc.want {
 			t.Errorf("Exe = %q, want %q", evt.Exe, tc.want)
+		}
+		if evt.ExeDeleted != tc.wantDeleted {
+			t.Errorf("target %q: ExeDeleted = %v, want %v", tc.target, evt.ExeDeleted, tc.wantDeleted)
 		}
 	}
 }
@@ -720,4 +779,231 @@ func TestBehavioralEngineRingWraparoundAndConcurrentShards(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestSensorCriticalBufferAndUrgentNotify(t *testing.T) {
+	s := NewSensor(SensorOptions{MaxBuffer: 2, MaxCriticalBuffer: 2})
+	if s.opts.MaxCriticalBuffer != 2 {
+		t.Fatalf("MaxCriticalBuffer = %d, want 2", s.opts.MaxCriticalBuffer)
+	}
+	if s.UrgentNotify() == nil {
+		t.Fatal("UrgentNotify returned nil channel")
+	}
+	if s.HasPendingUrgent() {
+		t.Fatal("fresh sensor reports pending urgent")
+	}
+
+	s.Enqueue(models.RuntimeEvent{PID: 1})
+	select {
+	case <-s.UrgentNotify():
+		t.Fatal("normal event signaled urgent")
+	default:
+	}
+	if s.HasPendingUrgent() {
+		t.Fatal("normal event made urgent pending")
+	}
+
+	s.Enqueue(models.RuntimeEvent{PID: 2, Severity: models.SeverityCritical})
+	select {
+	case <-s.UrgentNotify():
+	default:
+		t.Fatal("critical event did not signal urgent")
+	}
+	if !s.HasPendingUrgent() {
+		t.Fatal("critical event did not mark urgent pending")
+	}
+
+	s.Enqueue(models.RuntimeEvent{PID: 3, Severity: models.SeverityCritical})
+	select {
+	case <-s.UrgentNotify():
+	default:
+		t.Fatal("second critical event did not signal urgent")
+	}
+	s.Enqueue(models.RuntimeEvent{PID: 4, Severity: models.SeverityCritical})
+	select {
+	case <-s.UrgentNotify():
+		t.Fatal("dropped critical event signaled urgent")
+	default:
+	}
+	if got := s.Status().EventsDropped; got != 1 {
+		t.Errorf("EventsDropped = %d, want 1", got)
+	}
+
+	events := s.DrainEvents()
+	if len(events) != 3 {
+		t.Fatalf("drained %d events, want 3", len(events))
+	}
+	if events[0].PID != 2 || events[1].PID != 3 || events[2].PID != 1 {
+		t.Errorf("drain order = [%d %d %d], want [2 3 1]", events[0].PID, events[1].PID, events[2].PID)
+	}
+	for i, evt := range events {
+		if evt.ID == "" {
+			t.Errorf("events[%d] missing ID", i)
+		}
+	}
+	if s.HasPendingUrgent() {
+		t.Fatal("drained sensor still reports pending urgent")
+	}
+	if got := s.DrainEvents(); len(got) != 0 {
+		t.Errorf("second drain returned %d events", len(got))
+	}
+}
+
+func TestSensorDefaultCriticalBufferLimit(t *testing.T) {
+	s := NewSensor(SensorOptions{})
+	if s.opts.MaxCriticalBuffer != DefaultMaxCriticalEvents {
+		t.Fatalf("MaxCriticalBuffer = %d, want %d", s.opts.MaxCriticalBuffer, DefaultMaxCriticalEvents)
+	}
+	for i := 0; i < DefaultMaxCriticalEvents+3; i++ {
+		s.Enqueue(models.RuntimeEvent{PID: uint32(i + 1), Severity: models.SeverityCritical})
+	}
+	if got := s.Status().EventsDropped; got != 3 {
+		t.Errorf("EventsDropped = %d, want 3", got)
+	}
+	events := s.DrainEvents()
+	if len(events) != DefaultMaxCriticalEvents {
+		t.Fatalf("drained %d critical events, want %d", len(events), DefaultMaxCriticalEvents)
+	}
+	for i, evt := range events {
+		if evt.ID == "" {
+			t.Errorf("critical events[%d] missing ID", i)
+			break
+		}
+	}
+	if s.HasPendingUrgent() {
+		t.Fatal("sensor still pending urgent after draining critical buffer")
+	}
+}
+
+func TestSensorRequeueFailedPreservesIDsAndOrder(t *testing.T) {
+	s := NewSensor(SensorOptions{MaxBuffer: 4, MaxCriticalBuffer: 4})
+	s.Enqueue(models.RuntimeEvent{ID: "rte_fresh_crit", PID: 10, Severity: models.SeverityCritical})
+	s.Enqueue(models.RuntimeEvent{ID: "rte_norm_1", PID: 20})
+	<-s.UrgentNotify()
+
+	s.RequeueFailed([]models.RuntimeEvent{
+		{ID: "rte_failed_norm", PID: 40},
+		{ID: "rte_failed_crit", PID: 30, Severity: models.SeverityCritical},
+		{PID: 41},
+		{PID: 31, Severity: models.SeverityCritical},
+	})
+	select {
+	case <-s.UrgentNotify():
+		t.Fatal("RequeueFailed signaled urgent")
+	default:
+	}
+	if !s.HasPendingUrgent() {
+		t.Fatal("fresh critical event should remain pending")
+	}
+	events := s.DrainEvents()
+	wantPIDs := []uint32{30, 31, 10, 40, 41, 20}
+	if len(events) != len(wantPIDs) {
+		t.Fatalf("drained %d events, want %d", len(events), len(wantPIDs))
+	}
+	for i, want := range wantPIDs {
+		if events[i].PID != want {
+			t.Errorf("events[%d].PID = %d, want %d", i, events[i].PID, want)
+		}
+		if events[i].ID == "" {
+			t.Errorf("events[%d] missing ID", i)
+		}
+	}
+	if events[0].ID != "rte_failed_crit" || events[2].ID != "rte_fresh_crit" || events[3].ID != "rte_failed_norm" || events[5].ID != "rte_norm_1" {
+		t.Errorf("existing IDs not preserved: %+v", events)
+	}
+	if s.HasPendingUrgent() {
+		t.Fatal("pending urgent not cleared after drain")
+	}
+}
+
+func TestSensorRequeueFailedDisplacesFreshCritical(t *testing.T) {
+	s := NewSensor(SensorOptions{MaxCriticalBuffer: 2})
+	s.Enqueue(models.RuntimeEvent{ID: "fresh1", PID: 1, Severity: models.SeverityCritical})
+	s.Enqueue(models.RuntimeEvent{ID: "fresh2", PID: 2, Severity: models.SeverityCritical})
+	<-s.UrgentNotify()
+	if !s.HasPendingUrgent() {
+		t.Fatal("fresh critical events should be pending")
+	}
+	s.RequeueFailed([]models.RuntimeEvent{
+		{ID: "old1", PID: 10, Severity: models.SeverityCritical},
+		{ID: "old2", PID: 11, Severity: models.SeverityCritical},
+	})
+	select {
+	case <-s.UrgentNotify():
+		t.Fatal("RequeueFailed signaled urgent")
+	default:
+	}
+	if s.HasPendingUrgent() {
+		t.Fatal("displaced fresh critical events still pending")
+	}
+	if got := s.Status().DeliveryDropped; got != 2 {
+		t.Errorf("DeliveryDropped = %d, want 2", got)
+	}
+	events := s.DrainEvents()
+	if len(events) != 2 || events[0].ID != "old1" || events[1].ID != "old2" {
+		t.Fatalf("drained events = %+v, want old1 old2", events)
+	}
+	if s.HasPendingUrgent() {
+		t.Fatal("pending urgent not cleared after drain")
+	}
+}
+
+func TestSensorRequeueFailedPartialFreshDisplacement(t *testing.T) {
+	s := NewSensor(SensorOptions{MaxCriticalBuffer: 3})
+	s.Enqueue(models.RuntimeEvent{ID: "fresh1", PID: 1, Severity: models.SeverityCritical})
+	s.Enqueue(models.RuntimeEvent{ID: "fresh2", PID: 2, Severity: models.SeverityCritical})
+	<-s.UrgentNotify()
+	s.RequeueFailed([]models.RuntimeEvent{{ID: "old1", PID: 10, Severity: models.SeverityCritical}})
+	select {
+	case <-s.UrgentNotify():
+		t.Fatal("RequeueFailed signaled urgent")
+	default:
+	}
+	if !s.HasPendingUrgent() {
+		t.Fatal("remaining fresh critical events should stay pending")
+	}
+	if got := s.Status().DeliveryDropped; got != 0 {
+		t.Errorf("DeliveryDropped = %d, want 0", got)
+	}
+	events := s.DrainEvents()
+	if len(events) != 3 || events[0].ID != "old1" || events[1].ID != "fresh1" || events[2].ID != "fresh2" {
+		t.Fatalf("drained events = %+v, want old1 fresh1 fresh2", events)
+	}
+	if s.HasPendingUrgent() {
+		t.Fatal("pending urgent not cleared after drain")
+	}
+}
+
+func TestSensorRequeueFailedCapsBuffers(t *testing.T) {
+	s := NewSensor(SensorOptions{MaxBuffer: 2, MaxCriticalBuffer: 1})
+	s.Enqueue(models.RuntimeEvent{ID: "norm_buffered", PID: 1})
+	s.Enqueue(models.RuntimeEvent{ID: "norm_buffered2", PID: 2})
+	s.RequeueFailed([]models.RuntimeEvent{
+		{ID: "failed_n1", PID: 10},
+		{ID: "failed_n2", PID: 11},
+	})
+	if got := s.Status().DeliveryDropped; got != 2 {
+		t.Errorf("normal cap DeliveryDropped = %d, want 2", got)
+	}
+	events := s.DrainEvents()
+	if len(events) != 2 || events[0].ID != "failed_n1" || events[1].ID != "failed_n2" {
+		t.Fatalf("drained normal events = %+v", events)
+	}
+
+	s2 := NewSensor(SensorOptions{MaxCriticalBuffer: 1})
+	s2.RequeueFailed([]models.RuntimeEvent{
+		{ID: "fc1", PID: 20, Severity: models.SeverityCritical},
+		{ID: "fc2", PID: 21, Severity: models.SeverityCritical},
+		{ID: "fc3", PID: 22, Severity: models.SeverityCritical},
+	})
+	if got := s2.Status().DeliveryDropped; got != 2 {
+		t.Errorf("critical cap DeliveryDropped = %d, want 2", got)
+	}
+	if s2.HasPendingUrgent() {
+		t.Fatal("requeued failed critical events must not be fresh urgent")
+	}
+	events = s2.DrainEvents()
+	if len(events) != 1 || events[0].ID != "fc1" {
+		t.Fatalf("drained critical events = %+v, want fc1", events)
+	}
 }

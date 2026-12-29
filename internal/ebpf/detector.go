@@ -29,6 +29,8 @@ const (
 	RuleOffensiveTooling   = "runtime-offensive-tooling"
 	RuleAgenticAttackChain = "runtime-agentic-attack-chain"
 	RuleCanaryAccess       = "runtime-canary-access"
+	RuleProcessMasquerade  = "runtime-process-masquerade"
+	RulePreloadPersistence = "runtime-preload-persistence"
 )
 
 type DetectionMatch struct {
@@ -153,6 +155,22 @@ var ruleCatalog = map[string]DetectionMatch{
 		Description:    "A process accessed a canary trap file, which should never be read during normal operation.",
 		Remediation:    "Isolate the host, identify the accessing process and its parent, and preserve the canary file for forensics.",
 	},
+	RuleProcessMasquerade: {
+		RuleID:         RuleProcessMasquerade,
+		Title:          "Process masquerading as kernel thread or system daemon",
+		Severity:       models.SeverityCritical,
+		MITRETechnique: "T1036.004",
+		Description:    "A process with a confirmed executable path used a kernel thread or system daemon name to disguise its identity.",
+		Remediation:    "Terminate the process, inspect its executable and parent process, and verify host integrity.",
+	},
+	RulePreloadPersistence: {
+		RuleID:         RulePreloadPersistence,
+		Title:          "Persistence file write attempt detected",
+		Severity:       models.SeverityCritical,
+		MITRETechnique: "T1574.006",
+		Description:    "A process performed a syscall-entry write attempt on a persistence file, indicating persistence write intent.",
+		Remediation:    "Review the process and target file, revert unauthorized changes, and restrict write access to persistence locations.",
+	},
 }
 
 var nsenterTargetRe = regexp.MustCompile(`(^|[\s;|&])-t\s?1(\s|$|[;|&])|(^|[\s;|&])--target[= ]1(\s|$|[;|&])|/proc/1/ns/`)
@@ -216,6 +234,24 @@ var offensiveToolingBinaries = map[string]struct{}{
 	"artex": {}, "nmap": {}, "masscan": {}, "linpeas": {}, "pspy": {},
 	"chisel": {}, "ligolo": {}, "sliver": {}, "hydra": {}, "sqlmap": {},
 	"nikto": {}, "gobuster": {}, "ffuf": {}, "msfconsole": {},
+}
+
+var spoofedSystemDaemons = map[string]struct{}{
+	"redis-server": {}, "sshd": {}, "nginx": {}, "postgres": {},
+	"mysqld": {}, "mariadbd": {}, "systemd": {}, "dockerd": {}, "containerd": {},
+}
+
+var persistenceWriterBinaries = map[string]struct{}{
+	"dpkg": {}, "rpm": {}, "apk": {}, "apt": {}, "apt-get": {},
+	"dnf": {}, "yum": {}, "systemd": {}, "vulnfrog-agent": {},
+}
+
+var benignHiddenParents = map[string]struct{}{
+	".cargo": {}, ".rustup": {}, ".nvm": {}, ".pyenv": {}, ".rbenv": {},
+	".asdf": {}, ".local": {}, ".vscode-server": {}, ".cursor-server": {},
+	".cache": {}, ".npm": {}, ".pnpm": {}, ".nix-profile": {}, ".venv": {},
+	".conda": {}, ".sdkman": {}, ".gradle": {}, ".m2": {}, ".go": {},
+	".docker": {}, ".volta": {}, ".bun": {}, ".deno": {}, ".mise": {},
 }
 
 // RuleMetadata returns the static metadata for a runtime detection rule.
@@ -878,33 +914,90 @@ func evaluate(evt *models.RuntimeEvent) (DetectionMatch, bool) {
 	return evaluateWithSkip(evt, nil)
 }
 
-func evaluateWithSkip(evt *models.RuntimeEvent, skip func(ruleID string) bool) (DetectionMatch, bool) {
-	v := newEvalView(evt)
-	rules := []struct {
-		id string
-		fn func() bool
-	}{
-		{RuleReverseShell, v.isReverseShell},
-		{RuleContainerEscape, v.isContainerEscape},
-		{RuleMemfdExec, v.isMemfdExec},
-		{RuleOffensiveTooling, v.isOffensiveTooling},
-		{RuleCryptoMiner, v.isCryptoMiner},
-		{RuleCredentialAccess, v.isCredentialAccess},
-		{RuleUnexpectedPrivEsc, v.isUnexpectedPrivEsc},
-		{RuleSuspiciousOutbound, v.isSuspiciousOutbound},
-		{RuleSuspiciousDNS, v.isSuspiciousDNS},
-		{RuleUnexpectedBind, v.isUnexpectedBind},
+type evalRule struct {
+	id    string
+	match func() (DetectionMatch, bool)
+}
+
+func (v *evalView) orderedEvalRules() []evalRule {
+	boolRule := func(id string, fn func() bool) evalRule {
+		return evalRule{id: id, match: func() (DetectionMatch, bool) {
+			if !fn() {
+				return DetectionMatch{}, false
+			}
+			return ruleCatalog[id], true
+		}}
 	}
-	for _, rule := range rules {
-		if !rule.fn() {
+	return []evalRule{
+		boolRule(RuleReverseShell, v.isReverseShell),
+		boolRule(RuleContainerEscape, v.isContainerEscape),
+		boolRule(RuleMemfdExec, v.isMemfdExec),
+		{RulePreloadPersistence, func() (DetectionMatch, bool) { return v.persistenceMatch(true) }},
+		boolRule(RuleProcessMasquerade, v.isProcessMasquerade),
+		boolRule(RuleOffensiveTooling, v.isOffensiveTooling),
+		{RulePreloadPersistence, func() (DetectionMatch, bool) { return v.persistenceMatch(false) }},
+		boolRule(RuleCryptoMiner, v.isCryptoMiner),
+		boolRule(RuleCredentialAccess, v.isCredentialAccess),
+		boolRule(RuleUnexpectedPrivEsc, v.isUnexpectedPrivEsc),
+		boolRule(RuleSuspiciousOutbound, v.isSuspiciousOutbound),
+		boolRule(RuleSuspiciousDNS, v.isSuspiciousDNS),
+		boolRule(RuleUnexpectedBind, v.isUnexpectedBind),
+	}
+}
+
+func evaluateWithSkip(evt *models.RuntimeEvent, skip func(ruleID string) bool) (DetectionMatch, bool) {
+	if evt == nil {
+		return DetectionMatch{}, false
+	}
+	v := newEvalView(evt)
+	for _, rule := range v.orderedEvalRules() {
+		match, ok := rule.match()
+		if !ok {
 			continue
 		}
 		if skip != nil && skip(rule.id) {
 			continue
 		}
-		return ruleCatalog[rule.id], true
+		return match, true
 	}
 	return DetectionMatch{}, false
+}
+
+func evaluateAllWithSkip(evt *models.RuntimeEvent, skip func(ruleID string) bool) []DetectionMatch {
+	if evt == nil {
+		return nil
+	}
+	v := newEvalView(evt)
+	var matches []DetectionMatch
+	for _, rule := range v.orderedEvalRules() {
+		match, ok := rule.match()
+		if !ok {
+			continue
+		}
+		if skip != nil && skip(rule.id) {
+			continue
+		}
+		matches = append(matches, match)
+	}
+	return matches
+}
+
+// EvaluateAllMatchesWithAllowlist returns all non-suppressed matches in precedence order without mutating evt.
+func EvaluateAllMatchesWithAllowlist(evt *models.RuntimeEvent, allowlist []string) []DetectionMatch {
+	if evt == nil {
+		return nil
+	}
+	if len(allowlist) == 0 {
+		return evaluateAllWithSkip(evt, nil)
+	}
+	m := newAllowlistMatcher(evt)
+	if m.matchesUnscoped(allowlist) {
+		return nil
+	}
+	skip := func(ruleID string) bool {
+		return m.matchesScoped(ruleID, allowlist)
+	}
+	return evaluateAllWithSkip(evt, skip)
 }
 
 func (v *evalView) isReverseShell() bool {
@@ -1005,8 +1098,10 @@ func (v *evalView) isMemfdExec() bool {
 	if v.evt.Kind != "" && v.evt.Kind != models.RuntimeKindExec {
 		return false
 	}
-	exe := v.evt.Exe
-	if strings.HasPrefix(exe, "/memfd:") || strings.Contains(exe, "memfd:") || strings.HasPrefix(exe, "/dev/shm/") {
+	if isMemfdExe(v.evt.Exe) && !isLegitimateRuncMemfd(v.evt) {
+		return true
+	}
+	if strings.HasPrefix(v.evt.Exe, "/dev/shm/") {
 		return true
 	}
 	if fields := v.arguments(); len(fields) > 0 && strings.HasPrefix(fields[0], "/dev/shm/") {
@@ -1015,12 +1110,82 @@ func (v *evalView) isMemfdExec() bool {
 	return false
 }
 
+func (v *evalView) isProcessMasquerade() bool {
+	switch v.evt.Kind {
+	case "", models.RuntimeKindExec, models.RuntimeKindNetConnect, models.RuntimeKindFileOpen:
+	default:
+		return false
+	}
+	if v.exe == "" {
+		return false
+	}
+	if isLegitimateRuncMemfd(v.evt) {
+		return false
+	}
+	cleanExe := cleanExePath(v.exe)
+	if baseName(cleanExe) == "busybox" && trustedBinaryPath(cleanExe) {
+		return false
+	}
+	if isFakeKernelThreadComm(v.comm) && v.evt.PPID != 2 && v.evt.PID != 2 {
+		return true
+	}
+	name := normalizeDaemonComm(v.comm)
+	if _, ok := spoofedSystemDaemons[name]; ok && isUntrustedMaliciousExe(v.evt) {
+		return true
+	}
+	return false
+}
+
+func (v *evalView) persistenceMatch(wantCritical bool) (DetectionMatch, bool) {
+	if v.evt.Kind != models.RuntimeKindFileOpen && !(v.evt.Kind == "" && v.filePath != "") {
+		return DetectionMatch{}, false
+	}
+	if !IsWriteOpenFlags(v.evt.OpenFlags) {
+		return DetectionMatch{}, false
+	}
+	severity, mitre, ok := classifyPersistencePath(v.evt.FilePath)
+	if !ok {
+		return DetectionMatch{}, false
+	}
+	if (severity == models.SeverityCritical) != wantCritical {
+		return DetectionMatch{}, false
+	}
+	if isTrustedPersistenceWriter(v.evt) {
+		return DetectionMatch{}, false
+	}
+	match := ruleCatalog[RulePreloadPersistence]
+	match.Severity = severity
+	match.MITRETechnique = mitre
+	return match, true
+}
+
+func isNetworkCorroborated(v *evalView) bool {
+	if v == nil || v.evt == nil {
+		return false
+	}
+	return isUntrustedMaliciousExe(v.evt) || isSuspiciousDeletedExe(v.evt) || v.isProcessMasquerade()
+}
+
+func (v *evalView) isNetworkCorroborated() bool {
+	return isNetworkCorroborated(v)
+}
+
 func (v *evalView) isCryptoMiner() bool {
 	hay := v.hay()
 	for _, marker := range cryptoMinerMarkers {
 		if strings.Contains(hay, marker) {
 			return true
 		}
+	}
+	if v.evt.Kind != models.RuntimeKindNetConnect || !IsPublicIP(v.evt.DestIP) {
+		return false
+	}
+	if !isNetworkCorroborated(v) {
+		return false
+	}
+	switch v.evt.DestPort {
+	case 3333, 4444, 5555, 14433, 14444, 45700:
+		return true
 	}
 	return false
 }
@@ -1380,6 +1545,13 @@ func (v *evalView) isSuspiciousOutbound() bool {
 			return true
 		}
 	}
+	if !isNetworkCorroborated(v) || isLegitimateTorDaemon(v.evt) {
+		return false
+	}
+	switch v.evt.DestPort {
+	case 9001, 9030:
+		return true
+	}
 	return false
 }
 
@@ -1677,7 +1849,7 @@ func binaryNames(evt *models.RuntimeEvent) []string {
 		if p == "" {
 			continue
 		}
-		names = append(names, strings.ToLower(filepath.Base(p)))
+		names = append(names, strings.Clone(strings.ToLower(filepath.Base(p))))
 	}
 	return names
 }
@@ -1710,6 +1882,194 @@ func trustedBinaryPath(exe string) bool {
 		}
 	}
 	return false
+}
+
+func cleanExePath(raw string) string {
+	return strings.TrimSuffix(strings.TrimSpace(raw), " (deleted)")
+}
+
+func isMemfdExe(raw string) bool {
+	exe := strings.TrimSpace(raw)
+	if exe == "" {
+		return false
+	}
+	return strings.HasPrefix(exe, "/memfd:") ||
+		strings.HasPrefix(exe, "memfd:") ||
+		(strings.HasPrefix(exe, "/proc/self/fd/") && strings.Contains(exe, " memfd:"))
+}
+
+func isLegitimateRuncMemfd(evt *models.RuntimeEvent) bool {
+	if evt == nil {
+		return false
+	}
+	exe := strings.TrimSpace(evt.Exe)
+	if exe != "/memfd:runc_cloned:/proc/self/exe" && exe != "/memfd:runc_cloned:/proc/self/exe (deleted)" {
+		return false
+	}
+	switch strings.TrimSpace(evt.Comm) {
+	case "runc", "exe", "runc:[0:PARENT]", "runc:[1:CHILD]", "runc:[2:INIT]":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVolatileExePath(cleanExe string) bool {
+	return strings.HasPrefix(cleanExe, "/tmp/") ||
+		strings.HasPrefix(cleanExe, "/var/tmp/") ||
+		strings.HasPrefix(cleanExe, "/dev/shm/")
+}
+
+func isBenignHiddenParent(seg string) bool {
+	_, ok := benignHiddenParents[seg]
+	return ok
+}
+
+func isSuspiciousHiddenDirExe(cleanExe string) bool {
+	if cleanExe == "" || !strings.HasPrefix(cleanExe, "/") || cleanExe != path.Clean(cleanExe) {
+		return false
+	}
+	trimmed := strings.TrimPrefix(cleanExe, "/")
+	if trimmed == "" {
+		return false
+	}
+	segs := strings.Split(trimmed, "/")
+	for _, seg := range segs[:len(segs)-1] {
+		if seg == "." || seg == ".." {
+			continue
+		}
+		if strings.HasPrefix(seg, ".") && !isBenignHiddenParent(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUntrustedMaliciousExe(evt *models.RuntimeEvent) bool {
+	if evt == nil || strings.TrimSpace(evt.Exe) == "" {
+		return false
+	}
+	cleanExe := cleanExePath(evt.Exe)
+	return (isMemfdExe(evt.Exe) && !isLegitimateRuncMemfd(evt)) ||
+		isVolatileExePath(cleanExe) ||
+		isSuspiciousHiddenDirExe(cleanExe)
+}
+
+func isSuspiciousDeletedExe(evt *models.RuntimeEvent) bool {
+	if evt == nil || !evt.ExeDeleted {
+		return false
+	}
+	cleanExe := cleanExePath(evt.Exe)
+	if cleanExe == "" || trustedBinaryPath(cleanExe) || isLegitimateRuncMemfd(evt) {
+		return false
+	}
+	return true
+}
+
+func isTrustedPersistenceWriter(evt *models.RuntimeEvent) bool {
+	if evt == nil || strings.TrimSpace(evt.Exe) == "" {
+		return false
+	}
+	cleanExe := cleanExePath(evt.Exe)
+	if !trustedBinaryPath(cleanExe) {
+		return false
+	}
+	_, ok := persistenceWriterBinaries[baseName(cleanExe)]
+	return ok
+}
+
+func isLegitimateTorDaemon(evt *models.RuntimeEvent) bool {
+	if evt == nil {
+		return false
+	}
+	if baseName(evt.Comm) != "tor" && baseName(evt.Exe) != "tor" {
+		return false
+	}
+	return evt.Exe == "" || trustedBinaryPath(cleanExePath(evt.Exe))
+}
+
+func isFakeKernelThreadComm(comm string) bool {
+	s := strings.TrimSpace(comm)
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") && len(s) >= 2 {
+		s = s[1 : len(s)-1]
+	}
+	if s == "kthreadd" {
+		return true
+	}
+	if strings.HasPrefix(s, "ksoftirqd/") {
+		return isDigits(s[len("ksoftirqd/"):])
+	}
+	if strings.HasPrefix(s, "migration/") {
+		return isDigits(s[len("migration/"):])
+	}
+	if strings.HasPrefix(s, "kworker/") {
+		rest := s[len("kworker/"):]
+		parts := strings.Split(rest, ":")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return false
+		}
+		pool, workerID := parts[0], parts[1]
+		poolOK := isDigits(pool) || (len(pool) > 1 && pool[0] == 'u' && isDigits(pool[1:]))
+		if !poolOK {
+			return false
+		}
+		if isDigits(workerID) {
+			return true
+		}
+		if len(workerID) < 2 || !isDigits(workerID[:len(workerID)-1]) {
+			return false
+		}
+		switch workerID[len(workerID)-1] {
+		case 'H', 'L', 'K':
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func normalizeDaemonComm(comm string) string {
+	s := strings.TrimSpace(comm)
+	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") && len(s) >= 2 {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if idx := strings.Index(s, ":"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if idx := strings.Index(s, " *"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return strings.ToLower(s)
+}
+
+func classifyPersistencePath(filePath string) (models.Severity, string, bool) {
+	clean := cleanCanaryPath(filePath)
+	if clean == "" {
+		return "", "", false
+	}
+	switch clean {
+	case "/etc/ld.so.preload":
+		return models.SeverityCritical, "T1574.006", true
+	case "/etc/crontab":
+		return models.SeverityHigh, "T1053.003", true
+	case "/etc/rc.local":
+		return models.SeverityHigh, "T1037.004", true
+	}
+	if strings.HasPrefix(clean, "/etc/cron.d/") && len(clean) > len("/etc/cron.d/") {
+		return models.SeverityHigh, "T1053.003", true
+	}
+	if strings.HasPrefix(clean, "/etc/systemd/system/") && len(clean) > len("/etc/systemd/system/") {
+		return models.SeverityHigh, "T1543.002", true
+	}
+	return "", "", false
+}
+
+func isPersistenceWritePath(path string, openFlags uint32) bool {
+	if !IsWriteOpenFlags(openFlags) {
+		return false
+	}
+	_, _, ok := classifyPersistencePath(path)
+	return ok
 }
 
 var interactiveShells = map[string]struct{}{"sh": {}, "bash": {}, "dash": {}, "ash": {}, "zsh": {}}
@@ -1820,6 +2180,7 @@ func LogEventToRuntimeEvent(ev models.SecurityLogEvent) models.RuntimeEvent {
 	evt.RuleTitle = ev.Fields["rule_title"]
 	evt.MITRETechnique = ev.Fields["mitre_technique"]
 	evt.Exe = ev.Fields["exe"]
+	evt.ExeDeleted = strings.EqualFold(strings.TrimSpace(ev.Fields["exe_deleted"]), "true")
 	evt.Args = ev.Fields["args"]
 	evt.ContainerID = ev.Fields["container_id"]
 	evt.PodName = ev.Fields["pod_name"]
@@ -1832,6 +2193,7 @@ func LogEventToRuntimeEvent(ev models.SecurityLogEvent) models.RuntimeEvent {
 	evt.PPID = uint32(parseFieldUint(ev.Fields["ppid"], 32))
 	evt.UID = uint32(parseFieldUint(ev.Fields["uid"], 32))
 	evt.DestPort = uint16(parseFieldUint(ev.Fields["dest_port"], 16))
+	evt.OpenFlags = uint32(parseFieldUint(ev.Fields["open_flags"], 32))
 	return evt
 }
 
@@ -1895,6 +2257,9 @@ func runtimeEventFields(evt models.RuntimeEvent) map[string]string {
 	set("uid", strconv.FormatUint(uint64(evt.UID), 10))
 	set("comm", evt.Comm)
 	set("exe", evt.Exe)
+	if evt.ExeDeleted {
+		set("exe_deleted", "true")
+	}
 	set("args", evt.Args)
 	set("container_id", evt.ContainerID)
 	set("pod_name", evt.PodName)
@@ -1906,6 +2271,9 @@ func runtimeEventFields(evt models.RuntimeEvent) map[string]string {
 		set("dest_port", strconv.FormatUint(uint64(evt.DestPort), 10))
 	}
 	set("file_path", evt.FilePath)
+	if evt.OpenFlags != 0 {
+		set("open_flags", strconv.FormatUint(uint64(evt.OpenFlags), 10))
+	}
 	set("sensor_mode", evt.SensorMode)
 	if len(fields) == 0 {
 		return nil

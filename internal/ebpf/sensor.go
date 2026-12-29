@@ -6,10 +6,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
-const DefaultMaxBufferedEvents = 500
+const (
+	DefaultMaxBufferedEvents = 500
+	DefaultMaxCriticalEvents = 128
+)
 
 type KernelInfo struct {
 	OS            string
@@ -23,6 +27,7 @@ type KernelInfo struct {
 type SensorOptions struct {
 	Enabled              bool
 	MaxBuffer            int
+	MaxCriticalBuffer    int
 	ProcRoot             string
 	CanaryPaths          []string
 	EnableExtendedProbes bool
@@ -38,9 +43,14 @@ type Sensor struct {
 	started     bool
 	stopped     atomic.Bool
 
-	mu     sync.Mutex
-	status models.RuntimeSensorStatus
-	buf    []models.RuntimeEvent
+	mu               sync.Mutex
+	status           models.RuntimeSensorStatus
+	buf              []models.RuntimeEvent
+	critBuf          []models.RuntimeEvent
+	freshCriticalSeq uint64
+	ackedCriticalSeq uint64
+	freshCritCount   int
+	urgentCh         chan struct{}
 
 	eventsCaptured  atomic.Int64
 	eventsDropped   atomic.Int64
@@ -56,11 +66,14 @@ func NewSensor(opts SensorOptions) *Sensor {
 	if opts.MaxBuffer <= 0 {
 		opts.MaxBuffer = DefaultMaxBufferedEvents
 	}
+	if opts.MaxCriticalBuffer <= 0 {
+		opts.MaxCriticalBuffer = DefaultMaxCriticalEvents
+	}
 	if opts.ProcRoot == "" {
 		opts.ProcRoot = "/proc"
 	}
 	opts.CanaryPaths = NormalizeCanaryPaths(opts.CanaryPaths)
-	s := &Sensor{opts: opts}
+	s := &Sensor{opts: opts, urgentCh: make(chan struct{}, 1)}
 	s.status = models.RuntimeSensorStatus{
 		Enabled:   opts.Enabled,
 		Active:    false,
@@ -160,13 +173,41 @@ func (s *Sensor) RecordDeliveryDropped(n int64) {
 	s.deliveryDropped.Add(n)
 }
 
+func ensureEventID(evt *models.RuntimeEvent) {
+	if evt == nil {
+		return
+	}
+	if evt.ID == "" {
+		evt.ID = id.New("rte")
+	}
+}
+
+func (s *Sensor) signalUrgentLocked() {
+	select {
+	case s.urgentCh <- struct{}{}:
+	default:
+	}
+}
+
 // Enqueue appends evt to the bounded buffer, dropping it when the buffer is full.
 func (s *Sensor) Enqueue(evt models.RuntimeEvent) {
 	if s == nil {
 		return
 	}
+	ensureEventID(&evt)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if evt.Severity == models.SeverityCritical {
+		if s.opts.MaxCriticalBuffer > 0 && len(s.critBuf) >= s.opts.MaxCriticalBuffer {
+			s.eventsDropped.Add(1)
+			return
+		}
+		s.critBuf = append(s.critBuf, evt)
+		s.freshCriticalSeq++
+		s.freshCritCount++
+		s.signalUrgentLocked()
+		return
+	}
 	if s.opts.MaxBuffer > 0 && len(s.buf) >= s.opts.MaxBuffer {
 		s.eventsDropped.Add(1)
 		return
@@ -174,16 +215,118 @@ func (s *Sensor) Enqueue(evt models.RuntimeEvent) {
 	s.buf = append(s.buf, evt)
 }
 
-// DrainEvents returns all buffered events and clears the queue.
+// RequeueFailed prepends failed delivery events ahead of buffered events without signaling fresh urgency.
+func (s *Sensor) RequeueFailed(events []models.RuntimeEvent) {
+	if s == nil || len(events) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var failedCrit, failedNorm []models.RuntimeEvent
+	for i := range events {
+		evt := events[i]
+		ensureEventID(&evt)
+		if evt.Severity == models.SeverityCritical {
+			failedCrit = append(failedCrit, evt)
+		} else {
+			failedNorm = append(failedNorm, evt)
+		}
+	}
+
+	critLimit := s.opts.MaxCriticalBuffer
+	if critLimit <= 0 {
+		critLimit = DefaultMaxCriticalEvents
+	}
+	normLimit := s.opts.MaxBuffer
+	if normLimit <= 0 {
+		normLimit = DefaultMaxBufferedEvents
+	}
+
+	if len(failedCrit) > 0 {
+		keepFailed := failedCrit
+		if len(keepFailed) > critLimit {
+			s.deliveryDropped.Add(int64(len(keepFailed) - critLimit))
+			keepFailed = keepFailed[:critLimit]
+		}
+		remaining := critLimit - len(keepFailed)
+		keepExisting := s.critBuf
+		if len(keepExisting) > remaining {
+			s.deliveryDropped.Add(int64(len(keepExisting) - remaining))
+			keepExisting = keepExisting[:remaining]
+		}
+		crit := make([]models.RuntimeEvent, 0, len(keepFailed)+len(keepExisting))
+		crit = append(crit, keepFailed...)
+		crit = append(crit, keepExisting...)
+		s.critBuf = crit
+	}
+
+	if len(failedNorm) > 0 {
+		keepFailed := failedNorm
+		if len(keepFailed) > normLimit {
+			s.deliveryDropped.Add(int64(len(keepFailed) - normLimit))
+			keepFailed = keepFailed[:normLimit]
+		}
+		remaining := normLimit - len(keepFailed)
+		keepExisting := s.buf
+		if len(keepExisting) > remaining {
+			s.deliveryDropped.Add(int64(len(keepExisting) - remaining))
+			keepExisting = keepExisting[:remaining]
+		}
+		buf := make([]models.RuntimeEvent, 0, len(keepFailed)+len(keepExisting))
+		buf = append(buf, keepFailed...)
+		buf = append(buf, keepExisting...)
+		s.buf = buf
+	}
+
+	remainingFresh := critLimit - len(failedCrit)
+	if remainingFresh < 0 {
+		remainingFresh = 0
+	}
+	if s.freshCritCount > remainingFresh {
+		s.freshCritCount = remainingFresh
+	}
+	if s.freshCritCount == 0 {
+		s.ackedCriticalSeq = s.freshCriticalSeq
+	}
+}
+
+// DrainEvents returns all buffered events, critical first, and clears the queue.
 func (s *Sensor) DrainEvents() []models.RuntimeEvent {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := s.buf
+	var out []models.RuntimeEvent
+	if len(s.critBuf) > 0 || len(s.buf) > 0 {
+		out = make([]models.RuntimeEvent, 0, len(s.critBuf)+len(s.buf))
+		out = append(out, s.critBuf...)
+		out = append(out, s.buf...)
+	}
+	s.critBuf = nil
 	s.buf = nil
+	s.freshCritCount = 0
+	s.ackedCriticalSeq = s.freshCriticalSeq
 	return out
+}
+
+// HasPendingUrgent reports whether a fresh critical event is buffered and unacknowledged.
+func (s *Sensor) HasPendingUrgent() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.freshCriticalSeq > s.ackedCriticalSeq && s.freshCritCount > 0
+}
+
+// UrgentNotify returns the buffered urgency notification channel.
+func (s *Sensor) UrgentNotify() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.urgentCh
 }
 
 func (s *Sensor) isStopped() bool {

@@ -1,6 +1,8 @@
 package ebpf
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -10,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
@@ -25,6 +29,10 @@ const (
 	StageReverseShell     = "reverse_shell"
 	StageContainerEscape  = "container_escape"
 	StagePrivEsc          = "privesc"
+	StageFilelessExec     = "fileless_exec"
+	StageResourceHijack   = "resource_hijack"
+	StageMasquerade       = "masquerade"
+	StagePersistence      = "persistence"
 )
 
 const (
@@ -36,6 +44,33 @@ const (
 	exploitEventThreshold = 8
 	reconAlertCooldown    = 30 * time.Second
 	exploitAlertCooldown  = 30 * time.Second
+)
+
+const (
+	summaryWindow              = 5 * time.Minute
+	summaryReconProbeThreshold = 8
+	summaryReconRootNonRoutine = 3
+	summaryExploitCountMin     = 12
+	summaryExploitDistinctMin  = 3
+	summaryAlertCooldown       = 5 * time.Minute
+	maxSummarySessionsPerHost  = 128
+	maxSummaryLabelsPerSession = 64
+	maxSummaryTargetsTracked   = 4
+	maxStageContributors       = 4
+	maxSummaryWorkloadBytes    = 64
+	maxStageDetailBytes        = 256
+	maxWindowTargetBytes       = 256
+	maxSyntheticLongBytes      = 2048
+	maxSyntheticShortBytes     = 128
+)
+
+const (
+	dedupTTL                  = 15 * time.Minute
+	maxDedupIDsPerHost        = 16384
+	maxPendingEventsPerHost   = 1024
+	maxPendingFindingsPerHost = 4096
+	maxRuntimeEventIDBytes    = 128
+	maxScopedDedupHosts       = 4096
 )
 
 // maxTrackedHosts is a var so tests can lower it without a full 4096-host sweep.
@@ -61,35 +96,98 @@ type windowEntry struct {
 	target string
 }
 
+type stageContributor struct {
+	obsID uint64
+	at    time.Time
+}
+
 type stageVisit struct {
-	stage  string
-	at     time.Time
-	detail string
+	stage        string
+	at           time.Time
+	detail       string
+	contributors []stageContributor
+}
+
+type behaviorSessionKey struct {
+	workload string
+	uid      uint32
+}
+
+type sessionSummary struct {
+	lastSeen                  time.Time
+	reconLabels               map[string]time.Time
+	exploitLabels             map[string]time.Time
+	exploitTimes              []time.Time
+	exploitTargets            map[string]time.Time
+	exploitMixedAt            time.Time
+	lastSummaryRecon          time.Time
+	lastSummaryExploit        time.Time
+	suppressBurstReconUntil   time.Time
+	suppressBurstExploitUntil time.Time
 }
 
 type hostBehavior struct {
 	mu             sync.Mutex
 	evicted        atomic.Bool
 	lastSeenUnix   atomic.Int64
+	workspaceID    string
 	head, count    int
 	lastSeen       time.Time
+	lastPruneRef   time.Time
 	events         []windowEntry
 	stages         map[string]stageVisit
 	lastReconAlert map[uint32]time.Time
 	lastExploit    map[uint32]time.Time
 	lastChainAlert time.Time
+	summaries      map[behaviorSessionKey]*sessionSummary
+	evictionsDelta int64
+}
+
+type dedupOrderEntry struct {
+	id string
+	at time.Time
+}
+
+type scopedDedupHost struct {
+	entries   map[string]time.Time
+	order     []dedupOrderEntry
+	head      int
+	lastTouch time.Time
+}
+
+// PendingRuntimeFindings stores scrubbed findings awaiting durable persistence.
+type PendingRuntimeFindings struct {
+	StoredAt time.Time
+	Findings []models.Finding
+}
+
+type scopedPendingHost struct {
+	entries       map[string]PendingRuntimeFindings
+	order         []string
+	totalFindings int
+	lastTouch     time.Time
 }
 
 // BehavioralEngine correlates per-host sliding windows into kill-chain alerts.
 type BehavioralEngine struct {
-	mu        sync.RWMutex
-	hosts     map[string]*hostBehavior
-	lastSweep time.Time
+	mu               sync.RWMutex
+	hosts            map[string]*hostBehavior
+	lastSweep        time.Time
+	lastDedupSweep   time.Time
+	lastPendingSweep time.Time
+	nextObsID        atomic.Uint64
+	summaryEvictions atomic.Int64
+	dedup            map[string]*scopedDedupHost
+	pending          map[string]*scopedPendingHost
 }
 
 // NewBehavioralEngine returns an empty, ready-to-use behavioral engine.
 func NewBehavioralEngine() *BehavioralEngine {
-	return &BehavioralEngine{hosts: make(map[string]*hostBehavior)}
+	return &BehavioralEngine{
+		hosts:   make(map[string]*hostBehavior),
+		dedup:   make(map[string]*scopedDedupHost),
+		pending: make(map[string]*scopedPendingHost),
+	}
 }
 
 var reconProbeBinaries = map[string]struct{}{
@@ -181,16 +279,159 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 	if e == nil {
 		return nil
 	}
+	ingestNow := resolveIngestNow(now)
+	if isExpiredObservation(evt.Timestamp, ingestNow) {
+		return e.historicalCanaryAlerts(evt, canaryPaths)
+	}
+	obsID := e.nextObsID.Add(1)
+	h := e.lockHost(hostID, ingestNow)
+	pruneRef := h.advanceClock(ingestNow)
+	alerts := e.observeRuntimeLocked(h, evt, allowlist, canaryPaths, obsID, ingestNow, pruneRef)
+	delta := h.evictionsDelta
+	h.evictionsDelta = 0
+	h.mu.Unlock()
+	if delta != 0 {
+		e.summaryEvictions.Add(delta)
+	}
+	return alerts
+}
+
+// ObserveAuthBurstScoped records an authentication-failure burst scoped to a workspace.
+func (e *BehavioralEngine) ObserveAuthBurstScoped(workspaceID, hostID, hostname, srcIP string, failedCount int, now time.Time) []BehavioralAlert {
+	if e == nil || hostID == "" || failedCount <= 0 {
+		return nil
+	}
+	ingestNow := resolveIngestNow(now)
+	h := e.lockHost(hostID, ingestNow)
+	if workspaceID != "" && h.workspaceID != "" && h.workspaceID != workspaceID {
+		h.resetLocked(workspaceID)
+	} else if workspaceID != "" && h.workspaceID == "" {
+		h.workspaceID = workspaceID
+	}
+	obsID := e.nextObsID.Add(1)
+	pruneRef := h.advanceClock(ingestNow)
+	base := models.RuntimeEvent{HostID: hostID, Hostname: hostname, Timestamp: ingestNow, Kind: StageAuthBurst}
+	stage := stageVisit{stage: StageAuthBurst, detail: fmt.Sprintf("src_ip=%s failed=%d", srcIP, failedCount)}
+	alert := e.recordStagesLocked(h, []stageVisit{stage}, obsID, ingestNow, pruneRef, syntheticEvent(base, ruleCatalog[RuleAgenticAttackChain], ingestNow))
+	delta := h.evictionsDelta
+	h.evictionsDelta = 0
+	h.mu.Unlock()
+	if delta != 0 {
+		e.summaryEvictions.Add(delta)
+	}
+	if alert != nil {
+		return []BehavioralAlert{*alert}
+	}
+	return nil
+}
+
+// ObserveAuthBurst records an authentication-failure burst as a kill-chain stage.
+func (e *BehavioralEngine) ObserveAuthBurst(hostID, hostname, srcIP string, failedCount int, now time.Time) []BehavioralAlert {
+	return e.ObserveAuthBurstScoped("", hostID, hostname, srcIP, failedCount, now)
+}
+
+// ResetHost invalidates behavioral state for a host that moved workspaces.
+func (e *BehavioralEngine) ResetHost(hostID string) {
+	if e == nil || hostID == "" {
+		return
+	}
+	e.mu.Lock()
+	if h, ok := e.hosts[hostID]; ok {
+		h.evicted.Store(true)
+		delete(e.hosts, hostID)
+	}
+	e.mu.Unlock()
+}
+
+// SummaryEvictions reports the number of summary sessions evicted at capacity.
+func (e *BehavioralEngine) SummaryEvictions() int64 {
+	if e == nil {
+		return 0
+	}
+	return e.summaryEvictions.Load()
+}
+
+func resolveIngestNow(now time.Time) time.Time {
+	if now.IsZero() {
+		return time.Now().UTC()
+	}
+	return now
+}
+
+func isExpiredObservation(ts, ingestNow time.Time) bool {
+	return !ts.IsZero() && ts.Before(ingestNow.Add(-killChainWindow))
+}
+
+func resolveEventTimestamp(evt models.RuntimeEvent, ingestNow time.Time) time.Time {
+	ts := evt.Timestamp
+	if ts.IsZero() || ts.After(ingestNow.Add(time.Minute)) {
+		return ingestNow
+	}
+	return ts
+}
+
+func (e *BehavioralEngine) historicalCanaryAlerts(evt models.RuntimeEvent, canaryPaths []string) []BehavioralAlert {
+	if evt.RuleID == RuleCanaryAccess {
+		return nil
+	}
+	eventTS := evt.Timestamp
+	match, matched, ok := EvaluateCanaryAccess(&evt, canaryPaths)
+	if !ok {
+		return nil
+	}
+	evt.Timestamp = eventTS
+	return []BehavioralAlert{{
+		Match: match,
+		Event: evt,
+		Evidence: map[string]any{
+			"canary_path":     matched,
+			"file_path":       evt.FilePath,
+			"comm":            evt.Comm,
+			"exe":             evt.Exe,
+			"pid":             evt.PID,
+			"uid":             evt.UID,
+			"historical":      true,
+			"event_timestamp": eventTS.UTC().Format(time.RFC3339Nano),
+		},
+	}}
+}
+
+func (h *hostBehavior) advanceClock(ingestNow time.Time) time.Time {
+	if ingestNow.After(h.lastSeen) {
+		h.lastSeen = ingestNow
+		h.lastSeenUnix.Store(ingestNow.UnixNano())
+	}
+	pruneRef := ingestNow
+	if h.lastPruneRef.After(pruneRef) {
+		pruneRef = h.lastPruneRef
+	} else {
+		h.lastPruneRef = pruneRef
+	}
+	h.prune(pruneRef)
+	return pruneRef
+}
+
+func (e *BehavioralEngine) observeRuntimeLocked(h *hostBehavior, evt models.RuntimeEvent, allowlist []string, canaryPaths []string, obsID uint64, ingestNow, pruneRef time.Time) []BehavioralAlert {
+	eventTS := resolveEventTimestamp(evt, ingestNow)
+	evt.Timestamp = eventTS
+	summaryInWindow := !eventTS.Before(pruneRef.Add(-summaryWindow))
 	unscopedPatterns, scopedPatterns := partitionAllowlist(allowlist)
 	m := newAllowlistMatcher(&evt)
 	allowlisted := m.matchesPatterns(unscopedPatterns)
-	ts := resolveEventTime(evt, now)
-
-	h := e.lockHost(hostID, ts)
-	defer h.mu.Unlock()
 
 	var alerts []BehavioralAlert
 	var stages []stageVisit
+	seenStages := make(map[string]struct{})
+	addStage := func(stage, detail string) {
+		if stage == "" {
+			return
+		}
+		if _, ok := seenStages[stage]; ok {
+			return
+		}
+		seenStages[stage] = struct{}{}
+		stages = append(stages, stageVisit{stage: stage, detail: detail})
+	}
 
 	canaryPath := ""
 	canaryMatched := false
@@ -214,108 +455,378 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 		})
 	}
 	if canaryMatched {
-		stages = append(stages, stageVisit{stage: StageCanaryAccess, detail: canaryDetail(canaryPath, evt.FilePath)})
+		addStage(StageCanaryAccess, canaryDetail(canaryPath, evt.FilePath))
 	}
 
 	if !allowlisted {
 		if probe := reconProbeName(&evt); probe != "" && !m.matchesPatterns(scopedPatterns[RuleAgenticReconBurst]) {
-			h.addEvent(windowEntry{at: ts, uid: evt.UID, kind: eventKindRecon, label: probe})
-			distinct, count := h.reconStats(ts, evt.UID)
-			if distinct != nil {
-				match := ruleCatalog[RuleAgenticReconBurst]
-				alerts = append(alerts, BehavioralAlert{
-					Match: match,
-					Event: syntheticEvent(evt, match, ts),
-					Evidence: map[string]any{
-						"uid":             evt.UID,
-						"distinct_probes": distinct,
-						"probe_count":     count,
-						"window_seconds":  int(reconWindow.Seconds()),
-					},
-				})
-				h.lastReconAlert[evt.UID] = ts
-				capAlertTimes(h.lastReconAlert)
-				stages = append(stages, stageVisit{
-					stage:  StageReconBurst,
-					detail: fmt.Sprintf("uid=%d probes=%d", evt.UID, len(distinct)),
-				})
+			probe = strings.Clone(probe)
+			h.addEvent(windowEntry{at: eventTS, uid: evt.UID, kind: eventKindRecon, label: probe})
+			if summaryInWindow {
+				key := behaviorSessionKey{workload: summaryWorkload(&evt), uid: evt.UID}
+				sess := h.summaryFor(key, pruneRef)
+				updateSummaryLabel(sess.reconLabels, probe, eventTS, pruneRef)
+				burstFired := false
+				if !pruneRef.Before(sess.suppressBurstReconUntil) && h.reconAlertAllowed(evt.UID, pruneRef) {
+					distinct, count := h.reconStats(eventTS, evt.UID)
+					if distinct != nil {
+						match := ruleCatalog[RuleAgenticReconBurst]
+						alerts = append(alerts, BehavioralAlert{
+							Match: match,
+							Event: syntheticEvent(evt, match, eventTS),
+							Evidence: map[string]any{
+								"uid":             evt.UID,
+								"distinct_probes": distinct,
+								"probe_count":     count,
+								"window_seconds":  int(reconWindow.Seconds()),
+							},
+						})
+						h.lastReconAlert[evt.UID] = pruneRef
+						capAlertTimes(h.lastReconAlert)
+						sess.lastSummaryRecon = maxTime(sess.lastSummaryRecon, pruneRef)
+						addStage(StageReconBurst, fmt.Sprintf("uid=%d probes=%d", evt.UID, len(distinct)))
+						burstFired = true
+					}
+				}
+				if !burstFired && summaryReconQualifies(sess, evt.UID, pruneRef) && summaryAlertAllowed(sess.lastSummaryRecon, pruneRef) {
+					names := sortedLabelNames(sess.reconLabels)
+					match := ruleCatalog[RuleAgenticReconBurst]
+					alerts = append(alerts, BehavioralAlert{
+						Match: match,
+						Event: syntheticEvent(evt, match, eventTS),
+						Evidence: map[string]any{
+							"uid":             evt.UID,
+							"distinct_probes": names,
+							"probe_count":     len(names),
+							"window_seconds":  int(summaryWindow.Seconds()),
+							"tracking_mode":   "summary_5m",
+							"workload":        key.workload,
+						},
+					})
+					sess.lastSummaryRecon = pruneRef
+					sess.suppressBurstReconUntil = pruneRef.Add(reconAlertCooldown)
+					addStage(StageReconBurst, fmt.Sprintf("uid=%d probes=%d", evt.UID, len(names)))
+				}
 			}
 		}
 
 		if tool := exploitToolName(&evt); tool != "" && !m.matchesPatterns(scopedPatterns[RuleAgenticExploitLoop]) {
-			h.addEvent(windowEntry{at: ts, uid: evt.UID, kind: eventKindExploit, label: tool, target: benignLocalScriptTarget(&evt, tool)})
-			count, tools := h.exploitStats(ts, evt.UID)
-			if tools != nil {
-				match := ruleCatalog[RuleAgenticExploitLoop]
-				alerts = append(alerts, BehavioralAlert{
-					Match: match,
-					Event: syntheticEvent(evt, match, ts),
-					Evidence: map[string]any{
-						"uid":            evt.UID,
-						"event_count":    count,
-						"tools":          tools,
-						"window_seconds": int(exploitWindow.Seconds()),
-					},
-				})
-				h.lastExploit[evt.UID] = ts
-				capAlertTimes(h.lastExploit)
-				stages = append(stages, stageVisit{
-					stage:  StageExploitLoop,
-					detail: fmt.Sprintf("uid=%d events=%d", evt.UID, count),
-				})
+			target := boundedIdentityKey(benignLocalScriptTarget(&evt, tool), maxWindowTargetBytes)
+			h.addEvent(windowEntry{at: eventTS, uid: evt.UID, kind: eventKindExploit, label: strings.Clone(tool), target: target})
+			if summaryInWindow {
+				key := behaviorSessionKey{workload: summaryWorkload(&evt), uid: evt.UID}
+				sess := h.summaryFor(key, pruneRef)
+				updateSummaryLabel(sess.exploitLabels, tool, eventTS, pruneRef)
+				sess.exploitTimes = updateExploitTimes(sess.exploitTimes, eventTS, pruneRef)
+				recordExploitTarget(sess, target, eventTS, pruneRef)
+				burstFired := false
+				if !pruneRef.Before(sess.suppressBurstExploitUntil) && h.exploitAlertAllowed(evt.UID, pruneRef) {
+					count, tools := h.exploitStats(eventTS, evt.UID)
+					if tools != nil {
+						match := ruleCatalog[RuleAgenticExploitLoop]
+						alerts = append(alerts, BehavioralAlert{
+							Match: match,
+							Event: syntheticEvent(evt, match, eventTS),
+							Evidence: map[string]any{
+								"uid":            evt.UID,
+								"event_count":    count,
+								"tools":          tools,
+								"window_seconds": int(exploitWindow.Seconds()),
+							},
+						})
+						h.lastExploit[evt.UID] = pruneRef
+						capAlertTimes(h.lastExploit)
+						sess.lastSummaryExploit = maxTime(sess.lastSummaryExploit, pruneRef)
+						addStage(StageExploitLoop, fmt.Sprintf("uid=%d events=%d", evt.UID, count))
+						burstFired = true
+					}
+				}
+				if !burstFired && summaryExploitQualifies(sess) && summaryAlertAllowed(sess.lastSummaryExploit, pruneRef) {
+					names := sortedLabelNames(sess.exploitLabels)
+					match := ruleCatalog[RuleAgenticExploitLoop]
+					alerts = append(alerts, BehavioralAlert{
+						Match: match,
+						Event: syntheticEvent(evt, match, eventTS),
+						Evidence: map[string]any{
+							"uid":            evt.UID,
+							"event_count":    len(sess.exploitTimes),
+							"tools":          names,
+							"window_seconds": int(summaryWindow.Seconds()),
+							"tracking_mode":  "summary_5m",
+							"workload":       key.workload,
+						},
+					})
+					sess.lastSummaryExploit = pruneRef
+					sess.suppressBurstExploitUntil = pruneRef.Add(exploitAlertCooldown)
+					addStage(StageExploitLoop, fmt.Sprintf("uid=%d events=%d", evt.UID, len(sess.exploitTimes)))
+				}
 			}
 		}
 
-		if stage, ok := stageForRule(evt.RuleID); ok && stage != StageCanaryAccess {
-			stages = append(stages, stageVisit{stage: stage, detail: stageDetail(&evt)})
+		if evt.RuleID != "" && evt.RuleID != RuleCanaryAccess && !m.matchesPatterns(scopedPatterns[evt.RuleID]) {
+			if stage, ok := stageForRule(evt.RuleID); ok && stage != StageCanaryAccess {
+				addStage(stage, stageDetail(&evt))
+			}
 		}
-		if evt.RuleID == "" {
-			if v := newEvalView(&evt); v.isOffensiveTooling() && !m.matchesPatterns(scopedPatterns[RuleOffensiveTooling]) {
-				stages = append(stages, stageVisit{stage: StageOffensiveTool, detail: stageDetail(&evt)})
+		for _, match := range EvaluateAllMatchesWithAllowlist(&evt, allowlist) {
+			if stage, ok := stageForRule(match.RuleID); ok && stage != StageCanaryAccess {
+				addStage(stage, stageDetail(&evt))
 			}
 		}
 	}
 
-	if alert := e.recordStagesLocked(h, stages, ts, syntheticEvent(evt, ruleCatalog[RuleAgenticAttackChain], ts)); alert != nil {
+	if alert := e.recordStagesLocked(h, stages, obsID, eventTS, pruneRef, syntheticEvent(evt, ruleCatalog[RuleAgenticAttackChain], eventTS)); alert != nil {
 		alerts = append(alerts, *alert)
 	}
 	return alerts
 }
 
-// ObserveAuthBurst records an authentication-failure burst as a kill-chain stage.
-func (e *BehavioralEngine) ObserveAuthBurst(hostID, hostname, srcIP string, failedCount int, now time.Time) []BehavioralAlert {
-	if e == nil || hostID == "" || failedCount <= 0 {
-		return nil
+func truncateUTF8(s string, limit int) string {
+	if limit <= 0 {
+		return ""
 	}
-	ts := now
-	if ts.IsZero() {
-		ts = time.Now().UTC()
+	if len(s) <= limit {
+		return s
 	}
-
-	h := e.lockHost(hostID, ts)
-	defer h.mu.Unlock()
-
-	base := models.RuntimeEvent{HostID: hostID, Hostname: hostname, Timestamp: ts, Kind: StageAuthBurst}
-	stage := stageVisit{stage: StageAuthBurst, detail: fmt.Sprintf("src_ip=%s failed=%d", srcIP, failedCount)}
-	if alert := e.recordStagesLocked(h, []stageVisit{stage}, ts, syntheticEvent(base, ruleCatalog[RuleAgenticAttackChain], ts)); alert != nil {
-		return []BehavioralAlert{*alert}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
 	}
-	return nil
+	return s[:cut]
 }
 
-func (e *BehavioralEngine) lockHost(id string, ts time.Time) *hostBehavior {
+func boundedOwnedString(s string, limit int) string {
+	if s == "" {
+		return ""
+	}
+	return strings.Clone(truncateUTF8(s, limit))
+}
+
+func boundedIdentityKey(s string, limit int) string {
+	if s == "" {
+		return ""
+	}
+	if len(s) <= limit {
+		return strings.Clone(s)
+	}
+	sum := sha256.Sum256([]byte(s))
+	digest := hex.EncodeToString(sum[:8])
+	if limit <= len(digest)+1 {
+		return digest[:limit]
+	}
+	return strings.Clone(truncateUTF8(s, limit-len(digest)-1)) + "#" + digest
+}
+
+func summaryWorkload(evt *models.RuntimeEvent) string {
+	if evt != nil && hasRealContainerID(evt.ContainerID) {
+		return boundedIdentityKey(strings.TrimSpace(evt.ContainerID), maxSummaryWorkloadBytes)
+	}
+	return "host"
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+func (h *hostBehavior) summaryFor(key behaviorSessionKey, pruneRef time.Time) *sessionSummary {
+	if h.summaries == nil {
+		h.summaries = make(map[behaviorSessionKey]*sessionSummary)
+	}
+	if sess, ok := h.summaries[key]; ok {
+		if pruneRef.After(sess.lastSeen) {
+			sess.lastSeen = pruneRef
+		}
+		return sess
+	}
+	if len(h.summaries) >= maxSummarySessionsPerHost {
+		cutoff := pruneRef.Add(-summaryWindow)
+		for k, s := range h.summaries {
+			if s.lastSeen.Before(cutoff) {
+				delete(h.summaries, k)
+			}
+		}
+	}
+	if len(h.summaries) >= maxSummarySessionsPerHost {
+		var victimKey behaviorSessionKey
+		var victim *sessionSummary
+		for k, s := range h.summaries {
+			if victim == nil || s.lastSeen.Before(victim.lastSeen) ||
+				(s.lastSeen.Equal(victim.lastSeen) && (k.workload < victimKey.workload ||
+					(k.workload == victimKey.workload && k.uid < victimKey.uid))) {
+				victimKey, victim = k, s
+			}
+		}
+		if victim != nil {
+			delete(h.summaries, victimKey)
+			h.evictionsDelta++
+		}
+	}
+	sess := &sessionSummary{
+		lastSeen:       pruneRef,
+		reconLabels:    make(map[string]time.Time),
+		exploitLabels:  make(map[string]time.Time),
+		exploitTargets: make(map[string]time.Time),
+	}
+	h.summaries[key] = sess
+	return sess
+}
+
+func updateSummaryLabel(m map[string]time.Time, label string, at, pruneRef time.Time) {
+	if m == nil {
+		return
+	}
+	cutoff := pruneRef.Add(-summaryWindow)
+	if at.Before(cutoff) {
+		return
+	}
+	for k, ts := range m {
+		if ts.Before(cutoff) {
+			delete(m, k)
+		}
+	}
+	if existing, ok := m[label]; ok {
+		m[label] = maxTime(existing, at)
+		return
+	}
+	if len(m) >= maxSummaryLabelsPerSession {
+		var victimKey string
+		var victimAt time.Time
+		first := true
+		for k, ts := range m {
+			if first || ts.Before(victimAt) || (ts.Equal(victimAt) && k < victimKey) {
+				victimKey, victimAt, first = k, ts, false
+			}
+		}
+		delete(m, victimKey)
+	}
+	m[label] = at
+}
+
+func updateExploitTimes(times []time.Time, eventTS, pruneRef time.Time) []time.Time {
+	cutoff := pruneRef.Add(-summaryWindow)
+	if eventTS.Before(cutoff) {
+		return times
+	}
+	kept := times[:0]
+	for _, ts := range times {
+		if !ts.Before(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, eventTS)
+	sort.Slice(kept, func(i, j int) bool { return kept[i].Before(kept[j]) })
+	if len(kept) > summaryExploitCountMin {
+		kept = kept[len(kept)-summaryExploitCountMin:]
+	}
+	out := make([]time.Time, len(kept))
+	copy(out, kept)
+	return out
+}
+
+func recordExploitTarget(sess *sessionSummary, target string, eventTS, pruneRef time.Time) {
+	cutoff := pruneRef.Add(-summaryWindow)
+	if eventTS.Before(cutoff) {
+		return
+	}
+	target = boundedOwnedString(target, maxWindowTargetBytes)
+	if sess.exploitTargets == nil {
+		sess.exploitTargets = make(map[string]time.Time)
+	}
+	for k, ts := range sess.exploitTargets {
+		if ts.Before(cutoff) {
+			delete(sess.exploitTargets, k)
+		}
+	}
+	if !sess.exploitMixedAt.IsZero() && sess.exploitMixedAt.Before(cutoff) {
+		sess.exploitMixedAt = time.Time{}
+	}
+	if target == "" {
+		sess.exploitMixedAt = maxTime(sess.exploitMixedAt, eventTS)
+		return
+	}
+	if existing, ok := sess.exploitTargets[target]; ok {
+		sess.exploitTargets[target] = maxTime(existing, eventTS)
+		return
+	}
+	if len(sess.exploitTargets) < maxSummaryTargetsTracked {
+		sess.exploitTargets[target] = eventTS
+		return
+	}
+	var victimKey string
+	var victimAt time.Time
+	first := true
+	for k, ts := range sess.exploitTargets {
+		if first || ts.Before(victimAt) || (ts.Equal(victimAt) && k < victimKey) {
+			victimKey, victimAt, first = k, ts, false
+		}
+	}
+	delete(sess.exploitTargets, victimKey)
+	sess.exploitMixedAt = maxTime(sess.exploitMixedAt, victimAt)
+	sess.exploitTargets[target] = eventTS
+}
+
+func summaryReconQualifies(sess *sessionSummary, uid uint32, pruneRef time.Time) bool {
+	cutoff := pruneRef.Add(-summaryWindow)
+	distinct := 0
+	nonRoutine := 0
+	for label, ts := range sess.reconLabels {
+		if ts.Before(cutoff) {
+			delete(sess.reconLabels, label)
+			continue
+		}
+		distinct++
+		if _, ok := routineRootReconProbes[label]; !ok {
+			nonRoutine++
+		}
+	}
+	if distinct < summaryReconProbeThreshold {
+		return false
+	}
+	if uid == 0 && nonRoutine < summaryReconRootNonRoutine {
+		return false
+	}
+	return true
+}
+
+func summaryExploitQualifies(sess *sessionSummary) bool {
+	if len(sess.exploitTimes) < summaryExploitCountMin {
+		return false
+	}
+	if len(sess.exploitLabels) < summaryExploitDistinctMin {
+		return false
+	}
+	return !(sess.exploitMixedAt.IsZero() && len(sess.exploitTargets) == 1)
+}
+
+func summaryAlertAllowed(last, pruneRef time.Time) bool {
+	return last.IsZero() || pruneRef.Sub(last) >= summaryAlertCooldown
+}
+
+func sortedLabelNames(m map[string]time.Time) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (e *BehavioralEngine) lockHost(id string, ingestNow time.Time) *hostBehavior {
 	for {
 		e.mu.RLock()
 		h := e.hosts[id]
-		sweep := e.lastSweep.IsZero() || ts.Sub(e.lastSweep) >= time.Second
+		sweep := e.lastSweep.IsZero() || ingestNow.Sub(e.lastSweep) >= time.Second
 		e.mu.RUnlock()
 		if h == nil || sweep {
 			e.mu.Lock()
 			if e.hosts == nil {
 				e.hosts = make(map[string]*hostBehavior)
 			}
-			h = e.host(id, ts)
-			e.pruneHostsLocked(ts, id)
+			h = e.host(id, ingestNow)
+			e.pruneHostsLocked(ingestNow, id)
 			e.mu.Unlock()
 		}
 		h.mu.Lock()
@@ -323,11 +834,10 @@ func (e *BehavioralEngine) lockHost(id string, ts time.Time) *hostBehavior {
 			h.mu.Unlock()
 			continue
 		}
-		if ts.After(h.lastSeen) {
-			h.lastSeen = ts
-			h.lastSeenUnix.Store(ts.UnixNano())
+		if ingestNow.After(h.lastSeen) {
+			h.lastSeen = ingestNow
+			h.lastSeenUnix.Store(ingestNow.UnixNano())
 		}
-		h.prune(h.lastSeen)
 		return h
 	}
 }
@@ -335,29 +845,69 @@ func (e *BehavioralEngine) lockHost(id string, ts time.Time) *hostBehavior {
 func (e *BehavioralEngine) host(hostID string, ts time.Time) *hostBehavior {
 	h := e.hosts[hostID]
 	if h == nil {
-		h = &hostBehavior{
-			stages:         make(map[string]stageVisit),
-			lastReconAlert: make(map[uint32]time.Time),
-			lastExploit:    make(map[uint32]time.Time),
-		}
+		h = newHostBehavior("")
 		h.lastSeenUnix.Store(ts.UnixNano())
 		e.hosts[hostID] = h
 	}
 	return h
 }
 
-// recordStagesLocked adds stages and emits a chain alert when at least two remain active.
-func (e *BehavioralEngine) recordStagesLocked(h *hostBehavior, stages []stageVisit, ts time.Time, base models.RuntimeEvent) *BehavioralAlert {
-	newStage := false
+func newHostBehavior(workspaceID string) *hostBehavior {
+	return &hostBehavior{
+		workspaceID:    workspaceID,
+		stages:         make(map[string]stageVisit),
+		lastReconAlert: make(map[uint32]time.Time),
+		lastExploit:    make(map[uint32]time.Time),
+		summaries:      make(map[behaviorSessionKey]*sessionSummary),
+	}
+}
+
+func (h *hostBehavior) resetLocked(workspaceID string) {
+	h.workspaceID = workspaceID
+	h.head = 0
+	h.count = 0
+	h.events = nil
+	h.stages = make(map[string]stageVisit)
+	h.lastReconAlert = make(map[uint32]time.Time)
+	h.lastExploit = make(map[uint32]time.Time)
+	h.lastChainAlert = time.Time{}
+	h.lastPruneRef = time.Time{}
+	h.summaries = make(map[behaviorSessionKey]*sessionSummary)
+	h.evictionsDelta = 0
+}
+
+// recordStagesLocked adds contributing stages and emits a chain alert when two or more remain active.
+func (e *BehavioralEngine) recordStagesLocked(h *hostBehavior, stages []stageVisit, obsID uint64, eventTS, pruneRef time.Time, base models.RuntimeEvent) *BehavioralAlert {
+	if len(stages) == 0 {
+		return nil
+	}
+	cutoff := pruneRef.Add(-killChainWindow)
+	filtered := make([]stageVisit, 0, len(stages))
 	for _, s := range stages {
-		if h.recordStage(h.lastSeen, s.stage, s.detail) {
+		if eventTS.Before(cutoff) {
+			continue
+		}
+		filtered = append(filtered, s)
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	prevObs := activeStageObsIDs(h)
+	newStage := false
+	for _, s := range filtered {
+		if h.recordStage(obsID, eventTS, s.stage, s.detail) {
 			newStage = true
 		}
 	}
 	if len(h.stages) < 2 {
 		return nil
 	}
-	if !newStage && !h.lastChainAlert.IsZero() && ts.Sub(h.lastChainAlert) < killChainWindow {
+	union := activeStageObsIDs(h)
+	if len(union) < 2 {
+		return nil
+	}
+	becameMultiEvent := len(prevObs) < 2
+	if !newStage && !becameMultiEvent && !h.lastChainAlert.IsZero() && pruneRef.Sub(h.lastChainAlert) < killChainWindow {
 		return nil
 	}
 	match := ruleCatalog[RuleAgenticAttackChain]
@@ -365,12 +915,25 @@ func (e *BehavioralEngine) recordStagesLocked(h *hostBehavior, stages []stageVis
 	base.RuleTitle = match.Title
 	base.MITRETechnique = match.MITRETechnique
 	base.Severity = match.Severity
-	h.lastChainAlert = ts
+	h.lastChainAlert = pruneRef
 	return &BehavioralAlert{Match: match, Event: base, Evidence: chainEvidence(h)}
+}
+
+func activeStageObsIDs(h *hostBehavior) map[uint64]struct{} {
+	out := make(map[uint64]struct{})
+	for _, visit := range h.stages {
+		for _, c := range visit.contributors {
+			if c.obsID != 0 {
+				out[c.obsID] = struct{}{}
+			}
+		}
+	}
+	return out
 }
 
 // pruneHostsLocked drops idle hosts and enforces the tracked-host cap without locking per-host mutexes under e.mu.
 func (e *BehavioralEngine) pruneHostsLocked(ref time.Time, keepID string) {
+	e.sweepScopedLocked(ref)
 	if e.lastSweep.IsZero() || (!ref.Before(e.lastSweep) && ref.Sub(e.lastSweep) >= time.Second) {
 		cutoff := ref.Add(-killChainWindow)
 		for id, h := range e.hosts {
@@ -404,6 +967,7 @@ func (e *BehavioralEngine) pruneHostsLocked(ref time.Time, keepID string) {
 }
 
 func (h *hostBehavior) addEvent(entry windowEntry) {
+	entry.target = boundedOwnedString(entry.target, maxWindowTargetBytes)
 	if h.count == len(h.events) && h.count < maxEventsPerHost {
 		grown := make([]windowEntry, min(maxEventsPerHost, max(4, 2*h.count)))
 		n := copy(grown, h.events[h.head:])
@@ -427,9 +991,24 @@ func (h *hostBehavior) prune(ref time.Time) {
 		h.count--
 	}
 	for stage, visit := range h.stages {
-		if visit.at.Before(cutoff) {
-			delete(h.stages, stage)
+		kept := make([]stageContributor, 0, len(visit.contributors))
+		var maxAt time.Time
+		for _, c := range visit.contributors {
+			if c.at.Before(cutoff) {
+				continue
+			}
+			kept = append(kept, c)
+			if maxAt.IsZero() || c.at.After(maxAt) {
+				maxAt = c.at
+			}
 		}
+		if len(kept) == 0 {
+			delete(h.stages, stage)
+			continue
+		}
+		visit.contributors = kept
+		visit.at = maxAt
+		h.stages[stage] = visit
 	}
 	for uid, at := range h.lastReconAlert {
 		if at.Before(cutoff) {
@@ -439,6 +1018,40 @@ func (h *hostBehavior) prune(ref time.Time) {
 	for uid, at := range h.lastExploit {
 		if at.Before(cutoff) {
 			delete(h.lastExploit, uid)
+		}
+	}
+	summaryCutoff := ref.Add(-summaryWindow)
+	for key, sess := range h.summaries {
+		if sess.lastSeen.Before(summaryCutoff) {
+			delete(h.summaries, key)
+			continue
+		}
+		for label, ts := range sess.reconLabels {
+			if ts.Before(summaryCutoff) {
+				delete(sess.reconLabels, label)
+			}
+		}
+		for label, ts := range sess.exploitLabels {
+			if ts.Before(summaryCutoff) {
+				delete(sess.exploitLabels, label)
+			}
+		}
+		for target, ts := range sess.exploitTargets {
+			if ts.Before(summaryCutoff) {
+				delete(sess.exploitTargets, target)
+			}
+		}
+		if len(sess.exploitTimes) > 0 {
+			keptTimes := sess.exploitTimes[:0]
+			for _, ts := range sess.exploitTimes {
+				if !ts.Before(summaryCutoff) {
+					keptTimes = append(keptTimes, ts)
+				}
+			}
+			sess.exploitTimes = keptTimes
+		}
+		if !sess.exploitMixedAt.IsZero() && sess.exploitMixedAt.Before(summaryCutoff) {
+			sess.exploitMixedAt = time.Time{}
 		}
 	}
 }
@@ -462,19 +1075,86 @@ func capAlertTimes(m map[uint32]time.Time) {
 	}
 }
 
-func (h *hostBehavior) recordStage(ref time.Time, stage, detail string) bool {
+func (h *hostBehavior) recordStage(obsID uint64, at time.Time, stage, detail string) bool {
 	if h.stages == nil {
 		h.stages = make(map[string]stageVisit)
 	}
-	_, existed := h.stages[stage]
-	h.stages[stage] = stageVisit{stage: stage, at: ref, detail: detail}
+	visit, existed := h.stages[stage]
+	if !existed {
+		visit = stageVisit{stage: stage}
+	}
+	visit.detail = boundedOwnedString(detail, maxStageDetailBytes)
+	found := false
+	for i := range visit.contributors {
+		if visit.contributors[i].obsID == obsID {
+			if at.After(visit.contributors[i].at) {
+				visit.contributors[i].at = at
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		visit.contributors = append(visit.contributors, stageContributor{obsID: obsID, at: at})
+	}
+	visit = boundStageVisit(visit)
+	h.stages[stage] = visit
 	return !existed
 }
 
-func (h *hostBehavior) reconStats(anchor time.Time, uid uint32) ([]string, int) {
-	if !h.reconAlertAllowed(uid, anchor) {
-		return nil, 0
+func boundStageVisit(visit stageVisit) stageVisit {
+	if len(visit.contributors) > maxStageContributors {
+		sort.Slice(visit.contributors, func(i, j int) bool {
+			if visit.contributors[i].at.Equal(visit.contributors[j].at) {
+				return visit.contributors[i].obsID < visit.contributors[j].obsID
+			}
+			return visit.contributors[i].at.Before(visit.contributors[j].at)
+		})
+		trimmed := make([]stageContributor, maxStageContributors)
+		copy(trimmed, visit.contributors[len(visit.contributors)-maxStageContributors:])
+		visit.contributors = trimmed
 	}
+	if len(visit.contributors) > 0 {
+		maxAt := visit.contributors[0].at
+		for _, c := range visit.contributors[1:] {
+			if c.at.After(maxAt) {
+				maxAt = c.at
+			}
+		}
+		visit.at = maxAt
+	}
+	return visit
+}
+
+func (h *hostBehavior) mergeStageContributors(stage, detail string, contributors []stageContributor) {
+	if h.stages == nil {
+		h.stages = make(map[string]stageVisit)
+	}
+	visit, ok := h.stages[stage]
+	if !ok {
+		visit = stageVisit{stage: stage}
+	}
+	if detail != "" {
+		visit.detail = boundedOwnedString(detail, maxStageDetailBytes)
+	}
+	for _, incoming := range contributors {
+		found := false
+		for i := range visit.contributors {
+			if visit.contributors[i].obsID == incoming.obsID {
+				visit.contributors[i].at = maxTime(visit.contributors[i].at, incoming.at)
+				found = true
+				break
+			}
+		}
+		if !found {
+			visit.contributors = append(visit.contributors, incoming)
+		}
+	}
+	visit = boundStageVisit(visit)
+	h.stages[stage] = visit
+}
+
+func (h *hostBehavior) reconStats(anchor time.Time, uid uint32) ([]string, int) {
 	start := anchor.Add(-reconWindow)
 	distinct := make(map[string]struct{})
 	count := 0
@@ -512,9 +1192,6 @@ func (h *hostBehavior) reconStats(anchor time.Time, uid uint32) ([]string, int) 
 }
 
 func (h *hostBehavior) exploitStats(anchor time.Time, uid uint32) (int, []string) {
-	if !h.exploitAlertAllowed(uid, anchor) {
-		return 0, nil
-	}
 	start := anchor.Add(-exploitWindow)
 	tools := make(map[string]struct{})
 	count := 0
@@ -562,6 +1239,798 @@ func (h *hostBehavior) reconAlertAllowed(uid uint32, ts time.Time) bool {
 func (h *hostBehavior) exploitAlertAllowed(uid uint32, ts time.Time) bool {
 	last, ok := h.lastExploit[uid]
 	return !ok || ts.Sub(last) >= exploitAlertCooldown
+}
+
+// SanitizeRuntimeEventID strips control characters and bounds an event ID to 128 UTF-8 bytes.
+func SanitizeRuntimeEventID(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), maxRuntimeEventIDBytes))
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxRuntimeEventIDBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	if b.Cap() > b.Len() {
+		return strings.Clone(b.String())
+	}
+	return b.String()
+}
+
+func scopedHostKey(workspaceID, hostID string) string {
+	return workspaceID + "\x00" + hostID
+}
+
+// BehavioralBatchTx stages behavioral mutations until log append commits them.
+type BehavioralBatchTx struct {
+	engine      *BehavioralEngine
+	workspaceID string
+	hostID      string
+	scopeKey    string
+	ingestNow   time.Time
+	draft       *hostBehavior
+	baseObsID   uint64
+	batchSeen   map[string]struct{}
+	seenObsIDs  map[string]struct{}
+	committed   bool
+	rolledBack  bool
+}
+
+// BeginRuntimeBatch starts a staged behavioral transaction for one workspace host.
+func (e *BehavioralEngine) BeginRuntimeBatch(workspaceID, hostID string, ingestNow time.Time) *BehavioralBatchTx {
+	if ingestNow.IsZero() {
+		ingestNow = time.Now().UTC()
+	}
+	return &BehavioralBatchTx{
+		engine:      e,
+		workspaceID: workspaceID,
+		hostID:      hostID,
+		scopeKey:    scopedHostKey(workspaceID, hostID),
+		ingestNow:   ingestNow,
+		batchSeen:   make(map[string]struct{}),
+		seenObsIDs:  make(map[string]struct{}),
+	}
+}
+
+func (tx *BehavioralBatchTx) referenceNow() time.Time {
+	if tx == nil || tx.ingestNow.IsZero() {
+		return time.Now().UTC()
+	}
+	return tx.ingestNow
+}
+
+// IsCommittedDuplicate reports whether eventID was committed or already seen in this batch.
+func (tx *BehavioralBatchTx) IsCommittedDuplicate(eventID string) bool {
+	if tx == nil || eventID == "" {
+		return false
+	}
+	eventID = SanitizeRuntimeEventID(eventID)
+	if eventID == "" {
+		return false
+	}
+	if _, ok := tx.batchSeen[eventID]; ok {
+		return true
+	}
+	if tx.engine == nil {
+		return false
+	}
+	now := tx.referenceNow()
+	tx.engine.mu.Lock()
+	defer tx.engine.mu.Unlock()
+	return tx.engine.dedupHasLocked(tx.scopeKey, eventID, now)
+}
+
+// MarkBatchSeen records eventID within this batch transaction.
+func (tx *BehavioralBatchTx) MarkBatchSeen(eventID string) {
+	if tx == nil || eventID == "" {
+		return
+	}
+	eventID = SanitizeRuntimeEventID(eventID)
+	if eventID == "" {
+		return
+	}
+	if tx.batchSeen == nil {
+		tx.batchSeen = make(map[string]struct{})
+	}
+	tx.batchSeen[eventID] = struct{}{}
+}
+
+// GetPendingFindings returns scrubbed findings awaiting durable persistence for eventID.
+func (tx *BehavioralBatchTx) GetPendingFindings(eventID string) (PendingRuntimeFindings, bool) {
+	if tx == nil || tx.engine == nil || eventID == "" {
+		return PendingRuntimeFindings{}, false
+	}
+	eventID = SanitizeRuntimeEventID(eventID)
+	if eventID == "" {
+		return PendingRuntimeFindings{}, false
+	}
+	now := tx.referenceNow()
+	tx.engine.mu.Lock()
+	defer tx.engine.mu.Unlock()
+	tx.engine.sweepScopedLocked(now)
+	ph := tx.engine.pending[tx.scopeKey]
+	if ph == nil {
+		return PendingRuntimeFindings{}, false
+	}
+	pending, ok := ph.entries[eventID]
+	if !ok {
+		return PendingRuntimeFindings{}, false
+	}
+	if pending.StoredAt.Before(now.Add(-dedupTTL)) {
+		delete(ph.entries, eventID)
+		ph.totalFindings -= len(pending.Findings)
+		if ph.totalFindings < 0 {
+			ph.totalFindings = 0
+		}
+		if len(ph.entries) == 0 {
+			delete(tx.engine.pending, tx.scopeKey)
+		}
+		return PendingRuntimeFindings{}, false
+	}
+	ph.lastTouch = maxTime(ph.lastTouch, now)
+	return PendingRuntimeFindings{StoredAt: pending.StoredAt, Findings: cloneFindings(pending.Findings)}, true
+}
+
+// ObserveRuntime evaluates an event against the staged draft without mutating live state.
+func (tx *BehavioralBatchTx) ObserveRuntime(evt models.RuntimeEvent, allowlist, canaryPaths []string, ingestNow time.Time) []BehavioralAlert {
+	if tx == nil || tx.engine == nil || tx.rolledBack {
+		return nil
+	}
+	ingest := ingestNow
+	if ingest.IsZero() {
+		ingest = tx.referenceNow()
+	}
+	ingest = resolveIngestNow(ingest)
+	if isExpiredObservation(evt.Timestamp, ingest) {
+		return tx.engine.historicalCanaryAlerts(evt, canaryPaths)
+	}
+	if evt.ID != "" {
+		id := SanitizeRuntimeEventID(evt.ID)
+		if id != "" {
+			if _, seen := tx.seenObsIDs[id]; seen {
+				return nil
+			}
+			now := tx.referenceNow()
+			tx.engine.mu.Lock()
+			dup := tx.engine.dedupHasLocked(tx.scopeKey, id, now)
+			tx.engine.mu.Unlock()
+			if dup {
+				return nil
+			}
+			if tx.seenObsIDs == nil {
+				tx.seenObsIDs = make(map[string]struct{})
+			}
+			tx.seenObsIDs[id] = struct{}{}
+		}
+	}
+	tx.ensureDraft()
+	obsID := tx.engine.nextObsID.Add(1)
+	pruneRef := tx.draft.advanceClock(ingest)
+	return tx.engine.observeRuntimeLocked(tx.draft, evt, allowlist, canaryPaths, obsID, ingest, pruneRef)
+}
+
+func (tx *BehavioralBatchTx) ensureDraft() {
+	if tx.draft != nil {
+		return
+	}
+	e := tx.engine
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	tx.baseObsID = e.nextObsID.Load()
+	var src *hostBehavior
+	if e.hosts != nil {
+		src = e.hosts[tx.hostID]
+	}
+	if src != nil {
+		src.mu.Lock()
+		tx.draft = cloneHostForBatch(src, tx.workspaceID, tx.ingestNow)
+		src.mu.Unlock()
+		return
+	}
+	tx.draft = cloneHostForBatch(nil, tx.workspaceID, tx.ingestNow)
+}
+
+func cloneHostForBatch(src *hostBehavior, workspaceID string, ingestNow time.Time) *hostBehavior {
+	if src != nil && src.workspaceID != "" && src.workspaceID != workspaceID {
+		d := newHostBehavior(workspaceID)
+		d.lastSeen = ingestNow
+		d.lastSeenUnix.Store(ingestNow.UnixNano())
+		return d
+	}
+	ws := workspaceID
+	if src != nil && src.workspaceID != "" {
+		if ws == "" {
+			ws = src.workspaceID
+		}
+	}
+	d := newHostBehavior(ws)
+	d.lastSeen = ingestNow
+	if src != nil {
+		d.lastSeen = maxTime(src.lastSeen, ingestNow)
+		d.lastPruneRef = src.lastPruneRef
+		d.lastChainAlert = src.lastChainAlert
+		d.events = make([]windowEntry, 0, src.count)
+		for i := 0; i < src.count; i++ {
+			d.events = append(d.events, src.events[(src.head+i)%len(src.events)])
+		}
+		d.count = len(d.events)
+		for stage, visit := range src.stages {
+			cloned := visit
+			cloned.contributors = append([]stageContributor(nil), visit.contributors...)
+			d.stages[stage] = cloned
+		}
+		for uid, at := range src.lastReconAlert {
+			d.lastReconAlert[uid] = at
+		}
+		for uid, at := range src.lastExploit {
+			d.lastExploit[uid] = at
+		}
+		for key, sess := range src.summaries {
+			d.summaries[key] = cloneSessionSummary(sess)
+		}
+	}
+	if !d.lastSeen.IsZero() {
+		d.lastSeenUnix.Store(d.lastSeen.UnixNano())
+	}
+	return d
+}
+
+func cloneSessionSummary(src *sessionSummary) *sessionSummary {
+	if src == nil {
+		return nil
+	}
+	dst := &sessionSummary{
+		lastSeen:                  src.lastSeen,
+		reconLabels:               make(map[string]time.Time, len(src.reconLabels)),
+		exploitLabels:             make(map[string]time.Time, len(src.exploitLabels)),
+		exploitTimes:              append([]time.Time(nil), src.exploitTimes...),
+		exploitTargets:            make(map[string]time.Time, len(src.exploitTargets)),
+		exploitMixedAt:            src.exploitMixedAt,
+		lastSummaryRecon:          src.lastSummaryRecon,
+		lastSummaryExploit:        src.lastSummaryExploit,
+		suppressBurstReconUntil:   src.suppressBurstReconUntil,
+		suppressBurstExploitUntil: src.suppressBurstExploitUntil,
+	}
+	for k, v := range src.reconLabels {
+		dst.reconLabels[k] = v
+	}
+	for k, v := range src.exploitLabels {
+		dst.exploitLabels[k] = v
+	}
+	for k, v := range src.exploitTargets {
+		dst.exploitTargets[k] = v
+	}
+	return dst
+}
+
+// CommitAfterLogAppend publishes the staged draft and commits pending/dedup state.
+func (tx *BehavioralBatchTx) CommitAfterLogAppend(freshPending map[string][]models.Finding) {
+	if tx == nil || tx.engine == nil || tx.rolledBack || tx.committed {
+		return
+	}
+	e := tx.engine
+	now := tx.referenceNow()
+	e.mu.Lock()
+	e.sweepScopedLocked(now)
+	if tx.draft != nil {
+		draft := tx.draft
+		if live := e.hosts[tx.hostID]; live != nil && live != draft {
+			live.mu.Lock()
+			if live.workspaceID == "" || live.workspaceID == tx.workspaceID {
+				if auth, ok := live.stages[StageAuthBurst]; ok {
+					newer := make([]stageContributor, 0, len(auth.contributors))
+					for _, c := range auth.contributors {
+						if c.obsID > tx.baseObsID {
+							newer = append(newer, c)
+						}
+					}
+					if len(newer) > 0 {
+						draft.mergeStageContributors(StageAuthBurst, auth.detail, newer)
+					}
+				}
+				draft.lastChainAlert = maxTime(draft.lastChainAlert, live.lastChainAlert)
+				draft.lastPruneRef = maxTime(draft.lastPruneRef, live.lastPruneRef)
+				draft.lastSeen = maxTime(draft.lastSeen, live.lastSeen)
+				for uid, at := range live.lastReconAlert {
+					draft.lastReconAlert[uid] = maxTime(draft.lastReconAlert[uid], at)
+				}
+				for uid, at := range live.lastExploit {
+					draft.lastExploit[uid] = maxTime(draft.lastExploit[uid], at)
+				}
+				if !draft.lastSeen.IsZero() {
+					draft.lastSeenUnix.Store(draft.lastSeen.UnixNano())
+				} else if liveSeen := live.lastSeenUnix.Load(); liveSeen > 0 {
+					draft.lastSeenUnix.Store(liveSeen)
+				}
+			}
+			live.evicted.Store(true)
+			live.mu.Unlock()
+		}
+		if tx.workspaceID != "" && draft.workspaceID == "" {
+			draft.workspaceID = tx.workspaceID
+		}
+		draft.prune(draft.lastPruneRef)
+		if e.hosts == nil {
+			e.hosts = make(map[string]*hostBehavior)
+		}
+		e.hosts[tx.hostID] = draft
+		if draft.evictionsDelta != 0 {
+			e.summaryEvictions.Add(draft.evictionsDelta)
+			draft.evictionsDelta = 0
+		}
+		e.pruneHostsLocked(now, tx.hostID)
+	}
+	rawIDs := make([]string, 0, len(freshPending))
+	for rawID := range freshPending {
+		rawIDs = append(rawIDs, rawID)
+	}
+	sort.Strings(rawIDs)
+	for _, rawID := range rawIDs {
+		findings := freshPending[rawID]
+		id := SanitizeRuntimeEventID(rawID)
+		if id == "" {
+			continue
+		}
+		if len(findings) > 0 {
+			e.storePendingLocked(tx.scopeKey, id, cloneFindings(findings), now)
+		} else {
+			e.addDedupLocked(tx.scopeKey, id, now)
+		}
+	}
+	e.mu.Unlock()
+	tx.committed = true
+}
+
+// CommitFindingsPersisted moves persisted event IDs from pending into committed dedup.
+func (tx *BehavioralBatchTx) CommitFindingsPersisted(eventIDs []string) {
+	if tx == nil || tx.engine == nil || tx.rolledBack || len(eventIDs) == 0 {
+		return
+	}
+	e := tx.engine
+	now := tx.referenceNow()
+	e.mu.Lock()
+	e.sweepScopedLocked(now)
+	for _, rawID := range eventIDs {
+		id := SanitizeRuntimeEventID(rawID)
+		if id == "" {
+			continue
+		}
+		if ph := e.pending[tx.scopeKey]; ph != nil {
+			if pending, ok := ph.entries[id]; ok {
+				delete(ph.entries, id)
+				ph.totalFindings -= len(pending.Findings)
+				if ph.totalFindings < 0 {
+					ph.totalFindings = 0
+				}
+				ph.lastTouch = maxTime(ph.lastTouch, now)
+			}
+		}
+		e.addDedupLocked(tx.scopeKey, id, now)
+	}
+	e.mu.Unlock()
+}
+
+// Rollback discards the staged draft without mutating engine state.
+func (tx *BehavioralBatchTx) Rollback() {
+	if tx == nil || tx.committed {
+		return
+	}
+	tx.draft = nil
+	tx.batchSeen = nil
+	tx.seenObsIDs = nil
+	tx.rolledBack = true
+}
+
+func scopedSweepDue(last, now time.Time) bool {
+	if last.IsZero() {
+		return true
+	}
+	return !now.Before(last) && now.Sub(last) >= time.Second
+}
+
+func (e *BehavioralEngine) sweepScopedLocked(now time.Time) {
+	e.sweepDedupLocked(now)
+	e.sweepPendingLocked(now)
+}
+
+func (e *BehavioralEngine) sweepDedupLocked(now time.Time) {
+	if !scopedSweepDue(e.lastDedupSweep, now) {
+		return
+	}
+	cutoff := now.Add(-dedupTTL)
+	for key, dh := range e.dedup {
+		if dh == nil {
+			delete(e.dedup, key)
+			continue
+		}
+		dh.pruneExpiredLocked(cutoff)
+		if len(dh.entries) == 0 {
+			delete(e.dedup, key)
+		}
+	}
+	e.lastDedupSweep = maxTime(e.lastDedupSweep, now)
+}
+
+func (e *BehavioralEngine) sweepPendingLocked(now time.Time) {
+	if !scopedSweepDue(e.lastPendingSweep, now) {
+		return
+	}
+	cutoff := now.Add(-dedupTTL)
+	for key, ph := range e.pending {
+		if ph == nil {
+			delete(e.pending, key)
+			continue
+		}
+		ph.pruneExpired(cutoff)
+		if len(ph.entries) == 0 {
+			delete(e.pending, key)
+		}
+	}
+	e.lastPendingSweep = maxTime(e.lastPendingSweep, now)
+}
+
+func (dh *scopedDedupHost) pruneExpiredLocked(cutoff time.Time) {
+	for dh.head < len(dh.order) {
+		entry := dh.order[dh.head]
+		at, ok := dh.entries[entry.id]
+		if !ok || !at.Equal(entry.at) {
+			dh.head++
+			continue
+		}
+		if !at.Before(cutoff) {
+			break
+		}
+		delete(dh.entries, entry.id)
+		dh.head++
+	}
+	dh.compactOrderMaybe()
+}
+
+func (dh *scopedDedupHost) evictOldestLocked() bool {
+	for dh.head < len(dh.order) {
+		entry := dh.order[dh.head]
+		dh.head++
+		at, ok := dh.entries[entry.id]
+		if !ok || !at.Equal(entry.at) {
+			continue
+		}
+		delete(dh.entries, entry.id)
+		return true
+	}
+	return false
+}
+
+func (dh *scopedDedupHost) compactOrderMaybe() {
+	if len(dh.order) < 2*maxDedupIDsPerHost && dh.head <= 1024 {
+		return
+	}
+	if len(dh.order) < 2*maxDedupIDsPerHost && dh.head*2 < len(dh.order) {
+		return
+	}
+	kept := make([]dedupOrderEntry, 0, len(dh.entries))
+	for i := dh.head; i < len(dh.order); i++ {
+		entry := dh.order[i]
+		if at, ok := dh.entries[entry.id]; ok && at.Equal(entry.at) {
+			kept = append(kept, entry)
+		}
+	}
+	dh.order = kept
+	dh.head = 0
+}
+
+func (e *BehavioralEngine) dedupHasLocked(scopeKey, eventID string, now time.Time) bool {
+	e.sweepScopedLocked(now)
+	if e.dedup == nil {
+		return false
+	}
+	dh := e.dedup[scopeKey]
+	if dh == nil {
+		return false
+	}
+	at, ok := dh.entries[eventID]
+	if !ok {
+		return false
+	}
+	if at.Before(now.Add(-dedupTTL)) {
+		delete(dh.entries, eventID)
+		if len(dh.entries) == 0 {
+			delete(e.dedup, scopeKey)
+		}
+		return false
+	}
+	dh.lastTouch = maxTime(dh.lastTouch, now)
+	return true
+}
+
+func (e *BehavioralEngine) addDedupLocked(scopeKey, eventID string, now time.Time) {
+	if eventID == "" {
+		return
+	}
+	e.sweepScopedLocked(now)
+	if e.dedup == nil {
+		e.dedup = make(map[string]*scopedDedupHost)
+	}
+	dh := e.dedup[scopeKey]
+	if dh == nil {
+		if len(e.dedup) >= maxScopedDedupHosts {
+			e.evictOldestDedupScopeLocked()
+		}
+		dh = &scopedDedupHost{entries: make(map[string]time.Time)}
+		e.dedup[scopeKey] = dh
+	}
+	dh.lastTouch = maxTime(dh.lastTouch, now)
+	cutoff := now.Add(-dedupTTL)
+	dh.pruneExpiredLocked(cutoff)
+	if at, ok := dh.entries[eventID]; ok {
+		if at.Before(now) {
+			dh.entries[eventID] = now
+			dh.order = append(dh.order, dedupOrderEntry{id: eventID, at: now})
+		}
+		dh.compactOrderMaybe()
+		return
+	}
+	for len(dh.entries) >= maxDedupIDsPerHost {
+		if !dh.evictOldestLocked() {
+			break
+		}
+	}
+	dh.entries[eventID] = now
+	dh.order = append(dh.order, dedupOrderEntry{id: eventID, at: now})
+	dh.compactOrderMaybe()
+}
+
+func (e *BehavioralEngine) evictOldestDedupScopeLocked() {
+	var victimKey string
+	var victimTouch time.Time
+	first := true
+	for key, dh := range e.dedup {
+		if first || dh.lastTouch.Before(victimTouch) || (dh.lastTouch.Equal(victimTouch) && key < victimKey) {
+			victimKey, victimTouch, first = key, dh.lastTouch, false
+		}
+	}
+	if !first {
+		delete(e.dedup, victimKey)
+	}
+}
+
+func (e *BehavioralEngine) storePendingLocked(scopeKey, eventID string, findings []models.Finding, now time.Time) {
+	if eventID == "" {
+		return
+	}
+	e.sweepScopedLocked(now)
+	if e.pending == nil {
+		e.pending = make(map[string]*scopedPendingHost)
+	}
+	ph := e.pending[scopeKey]
+	if ph == nil {
+		if len(e.pending) >= maxScopedDedupHosts {
+			e.evictOldestPendingScopeLocked()
+		}
+		ph = &scopedPendingHost{entries: make(map[string]PendingRuntimeFindings)}
+		e.pending[scopeKey] = ph
+	}
+	ph.lastTouch = maxTime(ph.lastTouch, now)
+	cutoff := now.Add(-dedupTTL)
+	ph.pruneExpired(cutoff)
+	if old, ok := ph.entries[eventID]; ok {
+		delete(ph.entries, eventID)
+		ph.totalFindings -= len(old.Findings)
+	}
+	if len(findings) > maxPendingFindingsPerHost {
+		findings = findings[:maxPendingFindingsPerHost]
+	}
+	for (len(ph.entries) >= maxPendingEventsPerHost || ph.totalFindings+len(findings) > maxPendingFindingsPerHost) && len(ph.entries) > 0 {
+		victimID := ph.oldestPendingID()
+		if victimID == "" {
+			break
+		}
+		old := ph.entries[victimID]
+		delete(ph.entries, victimID)
+		ph.totalFindings -= len(old.Findings)
+	}
+	ph.entries[eventID] = PendingRuntimeFindings{StoredAt: now, Findings: findings}
+	ph.totalFindings += len(findings)
+	ph.order = append(ph.order, eventID)
+	ph.compactOrderIfNeeded()
+}
+
+func (ph *scopedPendingHost) pruneExpired(cutoff time.Time) {
+	for id, pending := range ph.entries {
+		if pending.StoredAt.Before(cutoff) {
+			delete(ph.entries, id)
+			ph.totalFindings -= len(pending.Findings)
+		}
+	}
+	if ph.totalFindings < 0 {
+		ph.totalFindings = 0
+	}
+	ph.compactOrderIfNeeded()
+}
+
+func (ph *scopedPendingHost) compactOrderIfNeeded() {
+	if len(ph.order) <= 2*maxPendingEventsPerHost {
+		return
+	}
+	seen := make(map[string]struct{}, len(ph.entries))
+	compacted := make([]string, 0, len(ph.entries))
+	for _, id := range ph.order {
+		if _, ok := ph.entries[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		compacted = append(compacted, id)
+	}
+	ph.order = compacted
+}
+
+func (ph *scopedPendingHost) oldestPendingID() string {
+	if len(ph.entries) == 0 {
+		return ""
+	}
+	pos := make(map[string]int, len(ph.order))
+	for i, id := range ph.order {
+		pos[id] = i
+	}
+	var victimID string
+	var victimAt time.Time
+	victimPos := 0
+	for id, pending := range ph.entries {
+		idx, ok := pos[id]
+		if !ok {
+			idx = len(ph.order)
+		}
+		if victimID == "" || pending.StoredAt.Before(victimAt) ||
+			(pending.StoredAt.Equal(victimAt) && idx < victimPos) {
+			victimID, victimAt, victimPos = id, pending.StoredAt, idx
+		}
+	}
+	return victimID
+}
+
+func (e *BehavioralEngine) evictOldestPendingScopeLocked() {
+	var victimKey string
+	var victimTouch time.Time
+	first := true
+	for key, ph := range e.pending {
+		if first || ph.lastTouch.Before(victimTouch) || (ph.lastTouch.Equal(victimTouch) && key < victimKey) {
+			victimKey, victimTouch, first = key, ph.lastTouch, false
+		}
+	}
+	if !first {
+		delete(e.pending, victimKey)
+	}
+}
+
+func cloneFindings(findings []models.Finding) []models.Finding {
+	if findings == nil {
+		return nil
+	}
+	out := make([]models.Finding, len(findings))
+	for i := range findings {
+		out[i] = cloneFinding(findings[i])
+	}
+	return out
+}
+
+func cloneStringSlice(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = strings.Clone(s)
+	}
+	return out
+}
+
+func cloneFinding(f models.Finding) models.Finding {
+	out := f
+	out.ID = strings.Clone(f.ID)
+	out.WorkspaceID = strings.Clone(f.WorkspaceID)
+	out.HostID = strings.Clone(f.HostID)
+	out.Hostname = strings.Clone(f.Hostname)
+	out.SnapshotID = strings.Clone(f.SnapshotID)
+	out.Fingerprint = strings.Clone(f.Fingerprint)
+	out.RuleID = strings.Clone(f.RuleID)
+	out.Category = models.FindingCategory(strings.Clone(string(f.Category)))
+	out.Severity = models.Severity(strings.Clone(string(f.Severity)))
+	out.Status = models.FindingStatus(strings.Clone(string(f.Status)))
+	out.Title = strings.Clone(f.Title)
+	out.Description = strings.Clone(f.Description)
+	out.Remediation = strings.Clone(f.Remediation)
+	out.RemediationCmd = strings.Clone(f.RemediationCmd)
+	out.SLAStatus = strings.Clone(f.SLAStatus)
+	out.Service = strings.Clone(f.Service)
+	if f.Evidence != nil {
+		out.Evidence = cloneAnyMap(f.Evidence)
+	}
+	out.ToxicFactors = cloneStringSlice(f.ToxicFactors)
+	out.CVEIDs = cloneStringSlice(f.CVEIDs)
+	out.Controls = cloneStringSlice(f.Controls)
+	if f.SLADueAt != nil {
+		due := *f.SLADueAt
+		out.SLADueAt = &due
+	}
+	if f.ResolvedAt != nil {
+		resolved := *f.ResolvedAt
+		out.ResolvedAt = &resolved
+	}
+	if f.Suppression != nil {
+		sup := *f.Suppression
+		sup.ID = strings.Clone(sup.ID)
+		sup.WorkspaceID = strings.Clone(sup.WorkspaceID)
+		sup.HostID = strings.Clone(sup.HostID)
+		sup.Fingerprint = strings.Clone(sup.Fingerprint)
+		sup.Reason = strings.Clone(sup.Reason)
+		sup.CreatedBy = strings.Clone(sup.CreatedBy)
+		if f.Suppression.ExpiresAt != nil {
+			expires := *f.Suppression.ExpiresAt
+			sup.ExpiresAt = &expires
+		}
+		out.Suppression = &sup
+	}
+	if f.Reachability != nil {
+		reach := *f.Reachability
+		reach.State = models.Reachability(strings.Clone(string(reach.State)))
+		reach.HighestStage = strings.Clone(reach.HighestStage)
+		reach.Coverage = strings.Clone(reach.Coverage)
+		reach.VerdictVersion = strings.Clone(reach.VerdictVersion)
+		reach.Reasons = cloneStringSlice(f.Reachability.Reasons)
+		reach.EvidenceHashes = cloneStringSlice(f.Reachability.EvidenceHashes)
+		out.Reachability = &reach
+	}
+	return out
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[strings.Clone(k)] = cloneAnyValue(v)
+	}
+	return out
+}
+
+func cloneAnyValue(v any) any {
+	switch typed := v.(type) {
+	case string:
+		return strings.Clone(typed)
+	case map[string]any:
+		return cloneAnyMap(typed)
+	case map[string]string:
+		out := make(map[string]string, len(typed))
+		for k, val := range typed {
+			out[strings.Clone(k)] = strings.Clone(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = cloneAnyValue(item)
+		}
+		return out
+	case []string:
+		return cloneStringSlice(typed)
+	case []int:
+		return append([]int(nil), typed...)
+	case []float64:
+		return append([]float64(nil), typed...)
+	case []bool:
+		return append([]bool(nil), typed...)
+	default:
+		return v
+	}
 }
 
 func reconProbeName(evt *models.RuntimeEvent) string {
@@ -1496,25 +2965,36 @@ func stageForRule(ruleID string) (string, bool) {
 		return StageContainerEscape, true
 	case RuleUnexpectedPrivEsc:
 		return StagePrivEsc, true
+	case RuleMemfdExec:
+		return StageFilelessExec, true
+	case RuleCryptoMiner:
+		return StageResourceHijack, true
+	case RuleProcessMasquerade:
+		return StageMasquerade, true
+	case RulePreloadPersistence:
+		return StagePersistence, true
 	}
 	return "", false
 }
 
 func stageDetail(evt *models.RuntimeEvent) string {
+	if evt == nil {
+		return ""
+	}
 	if evt.Comm != "" {
-		return evt.Comm
+		return boundedOwnedString(evt.Comm, maxStageDetailBytes)
 	}
 	if evt.Exe != "" {
-		return evt.Exe
+		return boundedOwnedString(evt.Exe, maxStageDetailBytes)
 	}
-	return evt.FilePath
+	return boundedOwnedString(evt.FilePath, maxStageDetailBytes)
 }
 
 func canaryDetail(canaryPath, filePath string) string {
 	if canaryPath != "" {
-		return canaryPath
+		return boundedOwnedString(canaryPath, maxStageDetailBytes)
 	}
-	return filePath
+	return boundedOwnedString(filePath, maxStageDetailBytes)
 }
 
 func chainEvidence(h *hostBehavior) map[string]any {
@@ -1542,17 +3022,12 @@ func syntheticEvent(evt models.RuntimeEvent, match DetectionMatch, ts time.Time)
 	out.RuleTitle = match.Title
 	out.MITRETechnique = match.MITRETechnique
 	out.Severity = match.Severity
+	out.Args = boundedOwnedString(out.Args, maxSyntheticLongBytes)
+	out.Exe = boundedOwnedString(out.Exe, maxSyntheticLongBytes)
+	out.FilePath = boundedOwnedString(out.FilePath, maxSyntheticLongBytes)
+	out.Comm = boundedOwnedString(out.Comm, maxSyntheticShortBytes)
+	out.ContainerID = boundedOwnedString(out.ContainerID, maxSyntheticShortBytes)
+	out.DestIP = boundedOwnedString(out.DestIP, maxSyntheticShortBytes)
+	out.SensorMode = boundedOwnedString(out.SensorMode, maxSyntheticShortBytes)
 	return out
-}
-
-func resolveEventTime(evt models.RuntimeEvent, now time.Time) time.Time {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	if !evt.Timestamp.IsZero() &&
-		!evt.Timestamp.Before(now.Add(-killChainWindow)) &&
-		!evt.Timestamp.After(now.Add(time.Minute)) {
-		return evt.Timestamp
-	}
-	return now
 }
