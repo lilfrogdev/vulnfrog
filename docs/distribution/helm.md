@@ -1,12 +1,14 @@
 # Helm Distribution
 
 Vulnfrog ships an official Helm chart at `deploy/helm/vulnfrog` (chart version
-`0.5.0`, application version `0.20.0`). It deploys:
+`0.6.0`, application version `0.21.0`). It deploys:
 
 - a headless, single-replica server StatefulSet with SQLite and Parquet log storage,
 - a restricted Linux node-posture agent DaemonSet,
 - an opt-in eBPF runtime profile that never uses privileged containers or host
   namespaces,
+- an opt-in read-only `k8sCollector` ServiceAccount/RBAC for Kubernetes API
+  posture collection (`get`/`list` only, no `secrets`, never the `default` SA),
 - fail-closed NetworkPolicies for the server and agents,
 - a Helm test hook for `/api/v1/ready`.
 
@@ -566,13 +568,52 @@ The eBPF profile preserves every restricted invariant:
 - Roll out to a canary node pool first with `agent.nodeSelector` or
   `agent.tolerations`, confirm sensor startup in pod logs, then widen the rollout.
 
+## Opt-in Kubernetes collector RBAC and pod enrichment
+
+**`k8sCollector` (default disabled).** When `k8sCollector.enabled: true`, the
+chart provisions an opt-in least-privilege read-only ServiceAccount and
+ClusterRole for Kubernetes posture collection:
+
+```yaml
+k8sCollector:
+  enabled: true
+  serviceAccount:
+    create: true
+    name: ""        # generated non-default name; "default" is rejected
+  rbac:
+    create: true
+```
+
+The ClusterRole grants only `get` and `list` on pods, namespaces, nodes,
+services, service accounts, daemonsets, and RBAC objects (`roles`,
+`rolebindings`, `clusterroles`, `clusterrolebindings`). It never grants `secrets`
+access, never uses wildcards or write verbs, and the ServiceAccount name must not
+be `default` (and must be a DNS-1123 subdomain when referencing an existing
+ServiceAccount with `create: false`). No workload automatically receives this
+token; the collector is intended for out-of-cluster or explicitly wired read-only
+collection.
+
+**`agent.podEnrichment.enabled` (default false).** When enabled, the agent
+DaemonSet injects only the Kubernetes Downward API environment variables
+`VULNFROG_POD_NAME` (from `metadata.name`) and `VULNFROG_POD_NAMESPACE` (from
+`metadata.namespace`). It does not mount extra host paths, does not widen
+capabilities or privileges, and does not enable ServiceAccount token
+automounting.
+
+The chart keeps `agent.mode: node-posture`, which passes `--node-posture`. In
+`node-posture` mode the agent disables runtime pod enrichment and extended eBPF
+probes (`sys_enter_bind` collection and extended `openat` container-escape
+prefixes are forced off), in addition to disabling logs, FIM, TLS probes, and
+host process/network inspection. The optional eBPF profile still adds only
+`BPF` and `PERFMON` capabilities plus read-only BTF/tracefs mounts.
+
 ## Values overview
 
 | Key | Default | Notes |
 | --- | --- | --- |
 | `server.enabled` | `true` | Deploy server resources. |
 | `server.replicas` | `1` | Schema locks this to `1`. |
-| `server.image.repository` / `tag` / `digest` / `pullPolicy` | GHCR `0.20.0` | Non-empty digest renders `repo@digest`; otherwise `repo:tag`. |
+| `server.image.repository` / `tag` / `digest` / `pullPolicy` | GHCR `0.21.0` | Non-empty digest renders `repo@digest`; otherwise `repo:tag`. |
 | `server.existingSecret` | `""` | Required. Holds session secret and optional admin bootstrap keys. |
 | `server.secretKeys.*` | session/admin keys | Maps Secret keys to env vars. |
 | `server.baseURL` | internal Service URL | Public base URL used by the server. When set, must be a canonical credential-free origin `http(s)://host[:port]` (no path/query/fragment/credentials); `https://` is required with `tls.mode: manual`. |
@@ -597,7 +638,7 @@ The eBPF profile preserves every restricted invariant:
 | `server.logStore.clickhouse.secretKeys.*` | `clickhouse-user` / `clickhouse-password` | Override Secret key names. |
 | `server.logStore.clickhouse.timeout` / `maxInsertRows` | `30s` / `0` | Request timeout (`5s..120s`) and per-insert row cap (`0..10000`; `0` uses the driver default). |
 | `agent.enabled` | `true` | Deploy agent DaemonSet. |
-| `agent.image.*` | GHCR agent `0.20.0` | Supports digest pinning. |
+| `agent.image.*` | GHCR agent `0.21.0` | Supports digest pinning. |
 | `agent.mode` | `node-posture` | Only allowed value. |
 | `agent.serverURL` | internal HTTPS Service URL | Optional override; derived URL requires `server.enabled: true` and `server.tls.mode: manual`. When non-empty must be canonical credential-free `https://` (no `@`, `?`, `#`, whitespace, `..`, or port outside `1..65535`). |
 | `agent.credentials.nodeTokenPath` | `/var/lib/vulnfrog/agent.token` | Single file directly under `/var/lib/vulnfrog/`, `/var/lib/vulnfrog-agent/`, `/etc/vulnfrog/`, or `/run/vulnfrog/`; mounted `type: File` read-only. |
@@ -608,6 +649,10 @@ The eBPF profile preserves every restricted invariant:
 | `agent.hostMounts.*` | os-release on; package DBs off | `osReleasePath`: `""`, `/etc/os-release`, `/usr/lib/os-release`; `dpkgStatusPath`: `""`, `/var/lib/dpkg/status`; `apkInstalledPath`: `""`, `/lib/apk/db/installed`. |
 | `agent.nodeSelector` | `kubernetes.io/os: linux` | Must keep `kubernetes.io/os: linux`; non-Linux selectors are rejected. |
 | `agent.tls.caConfigMap` / `caKey` | `""` / `ca.crt` | Optional CA bundle; sets `SSL_CERT_FILE`. |
+| `agent.podEnrichment.enabled` | `false` | Injects Downward API `VULNFROG_POD_NAME` and `VULNFROG_POD_NAMESPACE` env vars only; no extra mounts or privileges. `node-posture` still disables runtime pod enrichment and extended eBPF probes. |
+| `k8sCollector.enabled` | `false` | Opt-in read-only Kubernetes collector ServiceAccount/RBAC (`get`/`list` only, no `secrets`, never `default` SA). |
+| `k8sCollector.serviceAccount.create` / `name` | `true` / `""` | Generated name; `default` and whitespace names are rejected. |
+| `k8sCollector.rbac.create` | `true` | Read-only ClusterRole and ClusterRoleBinding when the collector is enabled. |
 | `networkPolicy.enabled` | `true` | Fail-closed agent/server policies. |
 | `networkPolicy.dnsNamespace` / `dnsPort` | `kube-system` / `53` | Agent DNS egress. |
 | `networkPolicy.extraServerIngress` / `extraServerEgress` | `[]` | Operator ingress and server egress allowances. |

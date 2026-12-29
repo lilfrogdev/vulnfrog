@@ -15,6 +15,7 @@ test("docFilenameToSlug normalizes uppercase markdown filenames to lowercase hyp
   assert.equal(docFilenameToSlug("./SECURITY_AUDIT.md"), "security-audit");
   assert.equal(docFilenameToSlug("distribution/helm.md"), "distribution/helm");
   assert.equal(docFilenameToSlug("./evidence/cbom.md"), "evidence/cbom");
+  assert.equal(docFilenameToSlug("migration/wazuh-falco-datadog.md"), "migration/wazuh-falco-datadog");
 });
 
 test("rewriteDocsHref rewrites sibling markdown links with and without anchors", () => {
@@ -63,6 +64,10 @@ test("rewriteDocsHref rewrites registered subdirectory docs to docs routes", () 
     rewriteDocsHref("../docs/evidence/egress-and-benchmarks.md?ref=main#benchmarks"),
     "/docs/evidence/egress-and-benchmarks?ref=main#benchmarks",
   );
+  assert.equal(
+    rewriteDocsHref("migration/wazuh-falco-datadog.md"),
+    "/docs/migration/wazuh-falco-datadog",
+  );
 });
 
 test("rewriteDocsHref maps covenant, threat model, and trust paths", () => {
@@ -84,6 +89,12 @@ test("rewriteDocsHref maps covenant, threat model, and trust paths", () => {
   assert.equal(
     rewriteDocsHref("../../THREAT_MODEL.md", fromHelm),
     "https://github.com/lilfrogdev/vulnfrog/blob/main/THREAT_MODEL.md",
+  );
+  const fromMigration = { fromFile: "migration/wazuh-falco-datadog.md" };
+  assert.equal(rewriteDocsHref("../SETUP.md", fromMigration), "/docs/setup");
+  assert.equal(
+    rewriteDocsHref("../../CORE-COMMITMENT.md", fromMigration),
+    "https://github.com/lilfrogdev/vulnfrog/blob/main/CORE-COMMITMENT.md",
   );
 });
 

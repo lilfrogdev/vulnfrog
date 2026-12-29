@@ -2,8 +2,8 @@
 
 Helm chart for the Vulnfrog server and the restricted node-posture agent.
 
-- Chart version: `0.5.0`
-- Application version: `0.20.0`
+- Chart version: `0.6.0`
+- Application version: `0.21.0`
 - Server: single-replica StatefulSet with persistent SQLite and Parquet log storage
 - Agent: Linux DaemonSet with per-node host credentials, no host namespaces, no
   privileged containers, no shared enrollment secret, and an opt-in eBPF profile
@@ -28,6 +28,7 @@ deploy/helm/vulnfrog/
 │   ├── server-configmap.yaml
 │   ├── agent-daemonset.yaml
 │   ├── agent-configmap.yaml
+│   ├── k8s-collector-rbac.yaml
 │   ├── networkpolicy-server.yaml
 │   ├── networkpolicy-agent.yaml
 │   ├── NOTES.txt
@@ -108,7 +109,7 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | --- | --- | --- |
 | `server.enabled` | `true` | Deploy the server StatefulSet and Services. |
 | `server.replicas` | `1` | Fixed at `1`; the schema rejects any other value. |
-| `server.image.*` | `ghcr.io/lilfrogdev/vulnfrog:0.20.0` | Set `digest` to pin by digest (`repo@digest` wins over tag). |
+| `server.image.*` | `ghcr.io/lilfrogdev/vulnfrog:0.21.0` | Set `digest` to pin by digest (`repo@digest` wins over tag). |
 | `server.existingSecret` | `""` | Required when enabled. Keys: `session-secret`, optional `admin-email`, optional `admin-password`. |
 | `server.secretKeys.*` | see `values.yaml` | Override secret key names if your Secret uses different keys. |
 | `server.baseURL` | internal URL | Defaults to `https://<fullname>.<namespace>.svc.cluster.local:<port>` for manual TLS. |
@@ -148,7 +149,7 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | `server.logStore.clickhouse.timeout` | `30s` | ClickHouse HTTP timeout (`5s..120s`). |
 | `server.logStore.clickhouse.maxInsertRows` | `0` | Maximum rows per ClickHouse insert (`0..10000`; `0` uses the driver default). |
 | `agent.enabled` | `true` | Deploy the agent DaemonSet. |
-| `agent.image.*` | `ghcr.io/lilfrogdev/vulnfrog-agent:0.20.0` | Set `digest` to pin by digest. |
+| `agent.image.*` | `ghcr.io/lilfrogdev/vulnfrog-agent:0.21.0` | Set `digest` to pin by digest. |
 | `agent.mode` | `node-posture` | Only `node-posture` is accepted. |
 | `agent.serverURL` | internal HTTPS URL | Optional override; when empty the chart derives an `https://` URL and requires `server.enabled: true` with `server.tls.mode: manual` (never derives `http://`). When set, it must be a canonical credential-free `https://` URL with no `@`, `?`, `#`, whitespace, `..`, or port outside `1..65535`. |
 | `agent.tls.caConfigMap` | `""` | Optional ConfigMap mounted read-only at `/etc/ssl/certs/vulnfrog-ca.crt`; sets `SSL_CERT_FILE`. |
@@ -161,6 +162,7 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | `agent.ebpf.enabled` | `false` | Enables the opt-in eBPF runtime profile. |
 | `agent.ebpf.seccompProfile.type` | `Localhost` | `Localhost` or `RuntimeDefault`; `Unconfined` is rejected. |
 | `agent.ebpf.seccompProfile.localhostProfile` | `profiles/vulnfrog-ebpf.json` | Required when type is `Localhost`. |
+| `agent.podEnrichment.enabled` | `false` | Opt-in Downward API pod metadata env injection (`VULNFROG_POD_NAME`, `VULNFROG_POD_NAMESPACE` only). |
 | `agent.hostMounts.*` | os-release on, dpkg/apk off | Restricted enums: `osReleasePath` in `""`, `/etc/os-release`, `/usr/lib/os-release`; `dpkgStatusPath` in `""`, `/var/lib/dpkg/status`; `apkInstalledPath` in `""`, `/lib/apk/db/installed`. |
 | `agent.nodeSelector` | `kubernetes.io/os: linux` | Must keep `kubernetes.io/os: linux`; non-Linux selectors are rejected. |
 | `networkPolicy.enabled` | `true` | Creates fail-closed agent and server NetworkPolicies. |
@@ -168,6 +170,10 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | `networkPolicy.dnsPort` | `53` | DNS port allowed for agent egress (UDP and TCP). |
 | `networkPolicy.extraServerIngress` | `[]` | Additional server ingress rules (operators, ingress controllers). |
 | `networkPolicy.extraServerEgress` | `[]` | Additional server egress rules. Empty means deny all egress. |
+| `k8sCollector.enabled` | `false` | Opt-in least-privilege read-only Kubernetes collector RBAC resources. |
+| `k8sCollector.serviceAccount.create` | `true` | Create the dedicated collector ServiceAccount when `k8sCollector.enabled` is true. |
+| `k8sCollector.serviceAccount.name` | `""` | Optional existing non-`default` ServiceAccount name; empty derives `<fullname>-k8s-collector`. |
+| `k8sCollector.rbac.create` | `true` | Create the read-only `get`/`list` ClusterRole and ClusterRoleBinding when `k8sCollector.enabled` is true. |
 
 ### Pinning images by digest
 
@@ -175,12 +181,12 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 server:
   image:
     repository: ghcr.io/lilfrogdev/vulnfrog
-    tag: "0.20.0"
+    tag: "0.21.0"
     digest: sha256:0123456789abcdef...
 agent:
   image:
     repository: ghcr.io/lilfrogdev/vulnfrog-agent
-    tag: "0.20.0"
+    tag: "0.21.0"
     digest: sha256:0123456789abcdef...
 ```
 
@@ -485,6 +491,36 @@ sockets, firewall or SSH configuration, container runtime state, arbitrary file
 integrity paths, or host logs. It reports host identity plus the explicitly mounted
 OS/package metadata. If you need runtime process/network telemetry, use the opt-in
 eBPF profile, which still avoids privileged mode and host namespaces.
+
+## Opt-in Kubernetes collector RBAC and pod enrichment
+
+Both options are disabled by default and additive to the restricted agent profile.
+
+### Kubernetes collector RBAC (`k8sCollector`)
+
+`k8sCollector.enabled=false` by default. When enabled, the chart provisions opt-in
+least-privilege read-only RBAC resources: a dedicated ServiceAccount (when
+`serviceAccount.create=true`), a ClusterRole, and a ClusterRoleBinding. The
+ClusterRole grants `get` and `list` only on `pods`, `namespaces`, `nodes`,
+`services`, `serviceaccounts`, `daemonsets`, `roles`, `rolebindings`,
+`clusterroles`, and `clusterrolebindings`. It grants no access to `secrets`, no
+`watch` or write verbs, and no wildcard groups, resources, or verbs (for example
+`nodes/proxy` and `pods/log` are not included). The ServiceAccount sets
+`automountServiceAccountToken: false`. The collector never uses or binds the
+`default` ServiceAccount; set `serviceAccount.create=false` only with an explicit
+existing non-`default` name (empty names are rejected). The agent DaemonSet does
+not use this ServiceAccount.
+
+### Pod metadata enrichment (`agent.podEnrichment`)
+
+`agent.podEnrichment.enabled=false` by default. When enabled, the chart injects
+Downward API pod metadata environment variables only: `VULNFROG_POD_NAME` from
+`metadata.name` and `VULNFROG_POD_NAMESPACE` from `metadata.namespace` (inline
+values are rejected). It adds no Kubernetes API permissions, no ServiceAccount
+token, and no extra volumes. In `node-posture` mode (the chart's only supported
+`agent.mode`), runtime pod enrichment and extended eBPF probes are disabled (see
+`cmd/agent/main.go`), so the injected env vars do not enable runtime pod
+enrichment or extended probes.
 
 ## Opt-in eBPF profile
 

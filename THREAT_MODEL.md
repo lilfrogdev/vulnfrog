@@ -1,6 +1,6 @@
-# Vulnfrog Threat Model (`v0.20.0`)
+# Vulnfrog Threat Model (`v0.21.0`)
 
-This document describes what Vulnfrog trusts, what it does not trust, where the boundaries sit in `v0.20.0`, and which threats are deliberately out of scope. It names the code paths and controls that implement each boundary so operators can verify the claims against the tree.
+This document describes what Vulnfrog trusts, what it does not trust, where the boundaries sit in `v0.21.0`, and which threats are deliberately out of scope. It names the code paths and controls that implement each boundary so operators can verify the claims against the tree.
 
 ## Trust Boundaries
 
@@ -78,9 +78,10 @@ Installation and upgrade are a separate trust boundary from the running agent. T
 
 1. **Hub-served `/install.sh` (`internal/api/install.go`).** Pull enrollment fetches the script from the Hub and executes it as `root`. The script verifies the downloaded agent binary checksum and can verify a Cosign signature, but binary verification cannot authenticate a compromised installer script.
 2. **`vulnfrog enroll ssh` (`cmd/vulnfrog/cmd_enroll_ssh.go`).** Push enrollment copies and runs install assets hosted by the Hub (with a verified GitHub Releases fallback) over SSH. It trusts the Hub-hosted install assets during that push flow.
-3. **`vulnfrog-agent upgrade` (`cmd/agent/upgrade.go`).** This is an opt-in CLI subcommand with no background timer. When downloading from a configured Hub, it can fetch both the binary and `SHA256SUMS` from that Hub without Cosign verification unless `--verify-signature` is supplied or an independently obtained `--sha256` digest is passed.
+3. **`vulnfrog-agent upgrade` (`cmd/agent/upgrade.go`).** This is an opt-in CLI subcommand. Strict Hub paths (`--auto`, `--from-server`, and implicit Hub discovery) fail closed on cryptographic verification of `SHA256SUMS` against the local pin (ECDSA P-256 `SHA256SUMS.sig` with the pinned `# vulnfrog-release: vX.Y.Z` header, or Cosign keyless OIDC by default) before downloading. Non-strict direct downloads (`--download-url` or explicit `--version`) accept `SHA256SUMS` checksum verification unless `--verify-signature` or an independently obtained `--sha256` digest is passed; operators should pass `--verify-signature` or `--sha256` on direct downloads.
+4. **Opt-in pinned auto-upgrade (`deploy/systemd/vulnfrog-agent-upgrade.service` and `.timer`).** Auto-upgrade is disabled by default and requires two local root-owned opt-ins (`auto_upgrade: true` in `/etc/vulnfrog/agent.yaml` and enabling `vulnfrog-agent-upgrade.timer`); `VULNFROG_AUTO_UPGRADE` can only disable it. The timer runs the hardened oneshot service `vulnfrog-agent upgrade --auto --config /etc/vulnfrog/agent.yaml`, which is separate from the untouched read-only `vulnfrog-agent.service` (that daemon keeps `ProtectSystem=strict` and never upgrades itself). Verification is fail-closed: Cosign keyless OIDC pinned to the release tag or an operator-managed ECDSA P-256 release key, strict monotonic SemVer anti-downgrade, ELF and compiled-version smoke checks before swap, an atomic host-local `flock` on `/var/lib/vulnfrog-agent-upgrade/upgrade.lock`, and self-health restart verification with automatic rollback. Failed releases are recorded in `/var/lib/vulnfrog-agent-upgrade/state.json` and suppressed on later `--auto` runs. The Hub remains an untrusted mirror and version hint: it has no API, heartbeat, or config channel that can enable auto-upgrade, change pins or waves, or push unverified binaries.
 
-Guidance: install from signed GitHub Releases, review or verify `/install.sh`, or use the `.deb`/`.rpm` packages covered by signed `SHA256SUMS` or the Cosign-signed container images. On upgrades, pin `--verify-signature` or an independently obtained `--sha256`.
+Guidance: install from signed GitHub Releases, review or verify `/install.sh`, or use the `.deb`/`.rpm` packages covered by signed `SHA256SUMS` or the Cosign-signed container images. On direct upgrades, pin `--verify-signature`, an independently obtained `--sha256`, or a local ECDSA P-256 `upgrade_pubkey`; only enable the auto-upgrade timer on hosts where the local root-owned configuration and pin are trusted.
 
 ### Residual Hub Compromise Impact
 
@@ -94,7 +95,7 @@ Treat Hub host access and Hub backups as sensitive. External log shipping and of
 
 ### Agent Credential Rotation
 
-Agent credentials support overlapping dual-token rotation introduced in schema migration 20 (current schema is v24). Rotation requires `hosts:rotate-token`, which is excluded from the Fleet Operator preset. Overlap grace is 60 to 3600 seconds, mutations are optimistic on `expected_generation`, and the old token slot auto-retires on the first committed heartbeat or snapshot authenticated with the new primary token.
+Agent credentials support overlapping dual-token rotation introduced in schema migration 20 (current schema is v25). Rotation requires `hosts:rotate-token`, which is excluded from the Fleet Operator preset. Overlap grace is 60 to 3600 seconds, mutations are optimistic on `expected_generation`, and the old token slot auto-retires on the first committed heartbeat or snapshot authenticated with the new primary token.
 
 ## Cryptographic Verification Boundaries
 
@@ -132,12 +133,28 @@ High-impact lifecycle operations commit their governance chain entries atomicall
 
 Release automation lives in `.github/workflows/release.yml`, with reproducibility and VEX checks in `scripts/verify-reproducible.sh` and `scripts/generate-vex.sh`.
 
-- **Signing:** keyless Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`) over `SHA256SUMS`, covering 10 pure-Go binaries, 10 deterministic compressed archives, 8 Linux `.deb`/`.rpm` packages, 10 CycloneDX 1.6 SBOMs (`*.cdx.json`), and optional OpenVEX v0.2.0 (`vulnfrog_<version>.openvex.json`). GHCR server and agent images and the OCI Helm chart are also keyless-Cosign-signed. Linux packages are covered by signed `SHA256SUMS` rather than individually signed.
+- **Signing:** keyless Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`) over `SHA256SUMS`, covering 10 pure-Go binaries, 10 deterministic compressed archives, 8 Linux `.deb`/`.rpm` packages, 10 CycloneDX 1.6 SBOMs (`*.cdx.json`), and optional OpenVEX v0.2.0 (`vulnfrog_<version>.openvex.json`). GHCR server and agent images and the OCI Helm chart are also keyless-Cosign-signed. Linux packages are covered by signed `SHA256SUMS` rather than individually signed. Separate from release VEX, workspace risk acceptance supports exporting and importing workspace OpenVEX v0.2.0 documents with `vulnfrog risk vex export|import`.
 - **Reproducible binaries:** `make verify-reproducible` (`./scripts/verify-reproducible.sh`) compares two clean local builds for the selected `GOOS`/`GOARCH` target under identical `SOURCE_DATE_EPOCH`, UTC `BUILD_DATE`, 12-char `COMMIT`, `VERSION`, Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, and `-trimpath -buildvcs=false`. `.deb`/`.rpm` archive metadata and container image layers are outside the byte-identical claim.
 - **SBOMs:** deterministic CycloneDX 1.6 SBOMs (`*.cdx.json`) generated with checksum-pinned `cyclonedx-gomod -std -noserial -notimestamp`.
-- **VEX:** OpenVEX v0.2.0 from `security/vex.json`, which has 0 statements in `v0.20.0`; the artifact is emitted only when human-reviewed statements apply to release PURLs and is never fabricated or emitted empty.
+- **VEX:** release OpenVEX v0.2.0 from `security/vex.json`, which has 0 statements in `v0.21.0`; therefore no release `.openvex.json` asset is emitted, because the artifact is produced only when human-reviewed statements apply to release PURLs and is never fabricated or emitted empty. This is distinct from workspace risk acceptance, which stores owned, time-bounded acceptances in SQLite and can export or import a workspace OpenVEX v0.2.0 document (`vulnfrog risk vex export|import`).
 - **Provenance:** SLSA v1.0 Build L2 provenance via `actions/attest-build-provenance` on release artifacts and GHCR server and agent images. Vulnfrog does not claim SLSA v1.0 Build L3 (which requires isolated builds and unforgeable provenance, for example via a trusted reusable builder workflow).
 - **FIPS 140-3:** official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (NIST CMVP Certificate #5247) with default `GODEBUG=fips140=on`. `GODEBUG=fips140=only` is Go's strict testing/assessment mode used in CI, and `GODEBUG=fips140=off` disables runtime FIPS mode. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not to an independent FIPS certification of Vulnfrog itself.
+
+## v0.21.0 Surface Trust Boundaries
+
+These surfaces are pure-Go Apache-2.0 Core features added in `v0.21.0`. They extend the Hub and operator boundary without creating a Hub-to-agent command channel, and they are bounded as follows:
+
+### Kubernetes and OCI scanning (`internal/k8s`, `internal/oci`)
+
+The Kubernetes collector and native OCI scanner are read-only clients. `internal/k8s` runs client-side in the CLI (even when `--hub` evaluates the collected snapshot on the Hub), parses kubeconfig and in-cluster credentials strictly, validates HTTPS URLs, pins DNS and blocks metadata/SSRF targets, and rejects cross-origin credential redirects. Cluster collection relies on opt-in least-privilege RBAC in the Helm chart (`k8sCollector`: `get`/`list` only on pods, namespaces, nodes, services, service accounts, daemonsets, and RBAC objects; no `secrets` access and never the `default` ServiceAccount). `internal/oci` scans Registry v2 endpoints and local OCI layouts or tar archives with pinned HTTPS and SSRF egress, trusted bearer-token auth-realm validation before attaching credentials, credential stripping on cross-origin redirects, tar path normalization against traversal, decompression-bomb ratio/size guards, and bounded whiteout/replacement tracking. OCI archive extraction and package parsing (dpkg, apk, RPM, Go, npm, PyPI) never execute image content.
+
+### SAML 2.0 and SCIM 2.0 (`internal/auth/saml`, `internal/auth/scim`)
+
+SAML 2.0 service-provider support is pure stdlib: a strict XML 1.0 DOM parser, Exclusive C14N canonicalization, RSA/ECDSA XML-DSig verification, and explicit anti-XSW checks (exactly one direct-child Assertion, unique IDs, no encrypted assertions, signed assertion/response verification, destination/recipient/audience/InResponseTo validation) plus XXE and comment-splitting rejection, assertion lifetime caps, clock-skew bounds, and assertion-ID replay protection. SCIM 2.0 (`/scim/v2/...`, RFC 7643/7644) authenticates workspace-scoped bearer tokens (`vf_scim_` prefix) stored only as hashes, enforces role ceilings against workspace RBAC, writes persistent workspace denial tombstones for deprovisioned users to block stale credential reuse, and revokes sessions, OAuth tokens, and API keys atomically in a single SQLite transaction (after deletion, authorized SCIM `POST /scim/v2/Users` reprovisioning creates a new SCIM resource ID while reusing the internal user ID; deactivated resources require reactivation).
+
+### OCSF export, ticketing, ChatOps, detection, and ingest (`internal/export/ocsf`, `internal/ticketing`, `internal/detection`, `internal/ingest`, `internal/migrate/wazuh`)
+
+OCSF v1.3.0 export mappers and SIEM/ticketing adapters share the SSRF-pinned egress policy, reject redirects, and cap response sizes. Slack/Teams ChatOps action handlers are API-driven inbound webhook endpoints that verify incoming HMAC signatures, timestamp skew, tenant checks, and replay state rather than outbound signing or CLI subcommands. The custom detection engine is non-Turing-complete and zero-`regexp`: it performs bounded YAML preflight, linear bounded glob matching with work limits, and fixed evaluation budgets for Sigma/Falco imports and backtests. Universal log ingest validates formats and reserved source names, rejects symlinks and non-regular archive components with descriptor-relative `O_NOFOLLOW` opens, and enforces decompression ratio, per-file, and total size guards for Datadog local archive imports. `vulnfrog migrate wazuh` is a read-only planner and rollout artifact generator; it never modifies a Wazuh Manager or target host and requires explicit operator execution of generated rollout scripts.
 
 ## Prompt-Injection Defenses and Secret Scrubbing
 
@@ -172,6 +189,11 @@ Pattern-based secret scrubbing covers process snapshots, eBPF runtime events, al
 | S3 or ClickHouse log stores | Optional | Log store configuration |
 | Agent TLS certificate probes (`internal/collectors/tls.go`) | Optional | Configured `tls_endpoints` (agent-only; `tls_paths` reads local certificate files) |
 | Remote Docker CLI contexts | Optional | Local Docker CLI context and agent run flags |
+| Kubernetes API server (`internal/k8s`, client-side CLI collection) | Optional | Configured kubeconfig / in-cluster credentials and `vulnfrog k8s scan` invocation (`--hub` evaluates collected snapshots on the Hub) |
+| OCI registries (`internal/oci`, Registry v2; local layouts/archives skip registry calls but still query OSV unless `--offline`) | Optional | Scan target, `--offline`, `--allow-private-registry`, and configured registry/Docker credentials |
+| OCSF SIEM sinks: Splunk HEC, Microsoft Sentinel, Google SecOps, Datadog, Elastic, Syslog-CEF (`internal/export/ocsf`) | Optional | Sink configuration; delivery only when a sink is enabled and dispatched |
+| Ticketing provider APIs: Jira, GitHub, GitLab, Linear, ServiceNow (`internal/ticketing`; Slack/Teams ChatOps are inbound signed webhooks) | Optional | Integration configuration and enabled sync/dispatch actions |
+| Wazuh Manager API (`vulnfrog migrate wazuh`, read-only agent discovery) | Optional | `migrate wazuh --url/--user`; offline `--export-file` makes no network call |
 
 `bench/egress-proof.sh` is a zero-telemetry verification harness for specific scenarios, not a blanket proof for every configuration. It traces network and process syscalls for an air-gap signed-bundle server flow and a `scan --submit` agent flow with logs, eBPF runtime collection, and TLS probes disabled, and optionally runs the scenario inside a `unshare -rn` network namespace. It fails on non-allowed INET destinations and runs a positive control to confirm detection.
 
@@ -197,7 +219,7 @@ Implemented in `internal/api/oauth.go`, `internal/auth/oidc.go`, and `internal/a
 - **Device Flow:** RFC 8628-based flow with explicit approve/deny and session-bound CSRF. The device exchange does not enforce `client_id`.
 - **OIDC SSO:** pure-Go implementation with fail-closed built-in role reconciliation (`ReconcileOIDCUser`).
 - **RBAC:** transactional privilege ceilings (`withImmediateTx`).
-- **Key separation:** Stage 1 HKDF-SHA256 purpose-separated dual readers, defaulting to v1 writes in `v0.20.0`.
+- **Key separation:** Stage 1 HKDF-SHA256 purpose-separated dual readers; writers remain on v1 (`defaultTokenFormatVersion = tokenFormatV1` in `internal/auth/local.go:192`) throughout `v0.21.0`, and v2 writers remain test-gated for a future release.
 - **Password hashing:** Argon2id concurrency cap (`argonMaxConcurrent = 8`).
 - **Abuse limits:** configurable tiered rate limiting and atomic pairing quotas.
 

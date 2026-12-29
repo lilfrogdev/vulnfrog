@@ -1,4 +1,5 @@
 import {
+  ArrowLeftRight,
   CheckCircle2,
   FileSearch,
   Fingerprint,
@@ -86,7 +87,7 @@ export const guideGroups = [
       sections: ["mcp-client-configuration", "cli-reference-and-completions"],
     },
   ]),
-  guide("AUTHENTICATION.md", "Authentication", "Manage identities, access, and audit logs.", Fingerprint, [
+  guide("AUTHENTICATION.md", "Authentication", "Manage identities, OAuth/OIDC/SAML SSO, SCIM provisioning, RBAC, and audit logs.", Fingerprint, [
     {
       path: "", title: "OAuth 2.1 & API Keys",
       sections: [
@@ -95,12 +96,13 @@ export const guideGroups = [
       ],
     },
     { path: "oidc-sso", title: "OIDC Single Sign-On", sections: ["oidc-single-sign-on"] },
+    { path: "saml-scim", title: "SAML 2.0 & SCIM 2.0", sections: ["saml-20-single-sign-on", "scim-20-provisioning-and-deprovisioning"] },
     {
       path: "rbac", title: "Workspaces, RBAC & Audit",
       sections: ["workspaces-and-rbac", "field-level-read-projections", "governance-audit-log", "security-notes"],
     },
   ]),
-  guide("DETECTION_AND_COMPLIANCE.md", "Detection & Compliance", "Trace threats and check compliance evidence.", Radar, [
+  guide("DETECTION_AND_COMPLIANCE.md", "Detection & Compliance", "Trace threats, runtime detections, CVE triage, and compliance evidence.", Radar, [
     {
       path: "", title: "Collectors & Attack Paths",
       sections: [
@@ -110,9 +112,15 @@ export const guideGroups = [
     },
     {
       path: "runtime", title: "Runtime eBPF & FIM",
-      sections: ["runtime-detection-with-ebpf", "canary-traps", "file-integrity-monitoring", "security-logs"],
+      sections: [
+        "runtime-detection-with-ebpf", "custom-detection-rules-sigma-and-falco",
+        "canary-traps", "file-integrity-monitoring", "security-logs",
+      ],
     },
-    { path: "cve-triage", title: "CVE, KEV & EPSS Triage", sections: ["proactive-cve-kev-and-epss-triage"] },
+    {
+      path: "cve-triage", title: "CVE, KEV & EPSS Triage",
+      sections: ["proactive-cve-kev-and-epss-triage", "risk-acceptance-and-openvex"],
+    },
     {
       path: "compliance", title: "Compliance & CBOM",
       sections: [
@@ -122,17 +130,21 @@ export const guideGroups = [
       ],
     },
   ]),
-  guide("OPERATIONS.md", "Operations", "Configure Parquet, S3, or ClickHouse storage, scoped alerts, declarative config, and maintenance.", SlidersHorizontal, [
+  guide("OPERATIONS.md", "Operations", "Configure log storage, universal ingest, alerts, SIEM and ticketing, Kubernetes and OCI, config, and maintenance.", SlidersHorizontal, [
     {
       path: "", title: "Storage & Pipeline",
       sections: [
         "log-storage-and-retention", "durable-analysis-pipeline-and-host-revisions",
         "liveness-readiness-and-evidence-confidence", "fleet-scale-sqlite-and-parquet-behavior-v0150",
-        "performance-on-small-vpses-v0160",
+        "performance-on-small-vpses-v0160", "universal-log-ingest-and-datadog-archives",
       ],
     },
     { path: "configuration", title: "Configuration Reference", sections: ["configuration-reference"] },
-    { path: "alerts", title: "Alerts & Wakeups", sections: ["alerts-and-agent-wakeups"] },
+    {
+      path: "alerts", title: "Alerts & Wakeups",
+      sections: ["alerts-and-agent-wakeups", "ocsf-siem-export-ticketing-and-chatops"],
+    },
+    { path: "k8s-oci", title: "Kubernetes & OCI", sections: ["kubernetes-posture-and-oci-image-scanning"] },
     {
       path: "hardening", title: "Hardening, FIPS & Air-Gap",
       sections: [
@@ -196,6 +208,19 @@ export const guideGroups = [
       { file: "evidence/egress-and-benchmarks.md", title: "Egress & Benchmarks", sections: [] },
     ],
   ),
+  filesGuide(
+    "migration",
+    "Migration",
+    "Migrate from Wazuh, shadow-test Falco rules, and exit Datadog Cloud Security.",
+    ArrowLeftRight,
+    [
+      {
+        file: "migration/wazuh-falco-datadog.md",
+        title: "Wazuh, Falco & Datadog",
+        sections: [],
+      },
+    ],
+  ),
 ];
 
 // Historical release addenda stay on GitHub rather than cluttering current web docs.
@@ -250,7 +275,7 @@ export function formatDocHeading(text: string) {
   return text
     .replace(/\s*\(v\d+\.\d+(?:\.\d+)?\)\s*$/i, "")
     .replaceAll(" \u2014 ", ": ")
-    .replaceAll("\u2014", "–");
+    .replaceAll("\u2014", "-");
 }
 
 export function getDocHeadings(headings: SearchHeading[]) {

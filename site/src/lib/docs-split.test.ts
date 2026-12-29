@@ -92,6 +92,27 @@ test("internal links resolve to registered docs routes and fall back for unregis
   assert.doesNotMatch(html, /href="\/docs\/evidence\/README/);
 });
 
+test("registered migration guide links resolve from root docs and back to root files", async () => {
+  const pages = [];
+  for (const file of files) {
+    const extra =
+      file === "OPERATIONS.md"
+        ? "\n\n[Migration](migration/wazuh-falco-datadog.md)\n"
+        : file === "migration/wazuh-falco-datadog.md"
+          ? "\n\n[Setup](../SETUP.md)\n[Covenant](../../CORE-COMMITMENT.md)\n"
+          : "";
+    pages.push(...splitDoc(file, await render(file, extra)));
+  }
+  const linked = new Map(linkDocPages(pages).map((page) => [page.id, page.html]));
+  assert.match(linked.get("operations/maintenance")!, /href="\/docs\/migration\/wazuh-falco-datadog"/);
+  const migration = linked.get("migration/wazuh-falco-datadog")!;
+  assert.match(migration, /href="\/docs\/setup"/);
+  assert.match(
+    migration,
+    /href="https:\/\/github\.com\/lilfrogdev\/vulnfrog\/blob\/main\/CORE-COMMITMENT\.md"/,
+  );
+});
+
 test("sibling links and duplicate anchors resolve within their own subdirectory docs", async () => {
   const pages = [];
   for (const file of files) {
@@ -145,7 +166,7 @@ test("generated setup headings resolve and omitted-section links keep query stri
       file === "SETUP.md"
         ? "\n\n[Step by step](SETUP.md#step-by-step-commands)\n"
         : file === "OPERATIONS.md"
-          ? "\n\n[Addendum](SECURITY_AUDIT.md?ref=v0.20.0#7-v0110-addendum)\n"
+          ? "\n\n[Addendum](SECURITY_AUDIT.md?ref=v0.21.0#7-v0110-addendum)\n"
           : "";
     pages.push(...splitDoc(file, await render(file, extra)));
   }
@@ -153,6 +174,6 @@ test("generated setup headings resolve and omitted-section links keep query stri
   assert.match(html, /href="\/docs\/setup#step-by-step-commands"/);
   assert.match(
     html,
-    /href="https:\/\/github\.com\/lilfrogdev\/vulnfrog\/blob\/main\/docs\/SECURITY_AUDIT\.md\?ref=v0\.20\.0#7-v0110-addendum"/,
+    /href="https:\/\/github\.com\/lilfrogdev\/vulnfrog\/blob\/main\/docs\/SECURITY_AUDIT\.md\?ref=v0\.21\.0#7-v0110-addendum"/,
   );
 });

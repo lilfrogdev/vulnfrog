@@ -22,6 +22,7 @@ export const REGISTERED_SUBDIR_DOCS: ReadonlySet<string> = new Set([
   "evidence/external-scan",
   "evidence/cbom",
   "evidence/egress-and-benchmarks",
+  "migration/wazuh-falco-datadog",
 ]);
 
 export interface RewriteDocsHrefOptions {

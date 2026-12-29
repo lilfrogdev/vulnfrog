@@ -2,7 +2,9 @@
 
 What Vulnfrog collects, how it turns snapshots into attack paths and detections, and
 how it maps the result to NIST SP 800-53 Rev 5, FedRAMP readiness and ConMon,
-STIG, `fapolicyd`, and CNSA 2.0 transition visibility.
+STIG, `fapolicyd`, seven multi-framework compliance packs, signed Continuous
+Evidence Packs, owned risk acceptance and OpenVEX, and CNSA 2.0 transition
+visibility.
 
 ## Contents
 
@@ -14,9 +16,11 @@ STIG, `fapolicyd`, and CNSA 2.0 transition visibility.
 - [Canary traps](#canary-traps)
 - [File integrity monitoring](#file-integrity-monitoring)
 - [Security logs](#security-logs)
+- [Custom detection rules, Sigma, and Falco](#custom-detection-rules-sigma-and-falco)
 - [Proactive CVE, KEV and EPSS triage](#proactive-cve-kev-and-epss-triage)
 - [Compliance baselines](#compliance-baselines)
 - [Compliance readiness and evidence coverage](#compliance-readiness-and-evidence-coverage)
+- [Risk acceptance and OpenVEX](#risk-acceptance-and-openvex)
 - [Application allowlisting with fapolicyd](#application-allowlisting-with-fapolicyd)
 - [Fleet CBOM and post-quantum readiness](#fleet-cbom-and-post-quantum-readiness)
 - [OSCAL, POA&M and reports](#oscal-poam-and-reports)
@@ -187,6 +191,30 @@ kernel state, does not compile or download anything on the host, and never accep
 commands from the server. Enabling it requires the explicit `ebpf.conf` drop-in for
 `CAP_BPF` and `CAP_PERFMON`; the default unit keeps its minimal capability set.
 
+**Extended signals (opt-in).** Setting `runtime.extended_probes: true` (or
+`ebpf_extended_probes: true`) in `agent.yaml` enables additional probes while
+the default remains unchanged:
+
+- `sys_enter_bind` tracepoint collection plus the `runtime-unexpected-bind` rule
+  (`high`, `T1571`), flagging shells, interpreters, and network utilities that
+  bind listening ports (a reverse-shell or backdoor indicator).
+- Extended `openat` container-escape path prefixes for `/proc/1/ns/`,
+  `/proc/1/root`, `/proc/sys/kernel/`, `/sys/kernel/uevent`, and
+  `/sys/fs/cgroup/`, feeding the richer `runtime-container-escape` evaluation.
+
+Independently of `runtime.extended_probes`, when eBPF runs on a normal host-mode
+agent (`cmd/agent/main.go`), the runtime pod enricher automatically refreshes a
+read-only filesystem cache to attach pod UID, pod name, and namespace metadata
+to container runtime events.
+
+`node-posture` mode forces `EnableExtendedProbes = false`, disables the runtime
+pod enricher (`startPodEnricher` returns nothing), and uses a non-collecting
+proc root, because the restricted DaemonSet intentionally has no host `/proc`,
+`/var/log/pods`, or tracefs mounts beyond opt-in eBPF files. In Helm, the
+`agent.podEnrichment.enabled` value injects only the Downward API
+`VULNFROG_POD_NAME` and `VULNFROG_POD_NAMESPACE` environment variables; it does
+not widen mounts, privileges, or the ServiceAccount token.
+
 ### Behavioral agentic-attack detection (ARTEX)
 
 Beyond single-signature matching, a stateful per-host engine correlates short
@@ -310,6 +338,52 @@ Raw events never live in SQLite. The server appends shipped events to the plugga
 `log_store`. Query them with `vulnfrog logs`, over REST at `/api/v1/logs`, or
 through the `query_security_logs` MCP tool. Storage drivers, retention, and backup
 are covered in [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention).
+
+## Custom detection rules, Sigma, and Falco
+
+Vulnfrog supports custom detection rules for runtime and log events through a
+non-Turing-complete, zero-`regexp` engine in `internal/detection`. Rules are
+bounded YAML documents (max 1 MiB, max 256 YAML documents, depth/key/item caps)
+and compile to fixed operators (`eq`, `ne`, `contains`, `startswith`, `endswith`,
+`in`, `glob`, `path_glob`, `exists`, `gt`, `gte`, `lt`, `lte`) with linear
+bounded glob matching and explicit work budgets. There is no regex engine, no
+scripting, no network fetch, and no dynamic code execution, so a rule file cannot
+cause catastrophic backtracking or arbitrary computation. Preflight and
+compilation reject oversized or abusive rule sets, invalid operators, cycles,
+and missing fields before evaluation.
+
+```bash
+vulnfrog rules validate --file ./rules.yaml
+vulnfrog rules import sigma --file ./sigma-rules.yaml --out ./vulnfrog-rules.yaml
+vulnfrog rules import falco --file /etc/falco/falco_rules.yaml --out ./falco-converted.yaml
+vulnfrog rules import falco --file /etc/falco/falco_rules.yaml \
+  --shadow --events ./runtime-events.jsonl --out ./vulnfrog-rules.yaml
+vulnfrog rules backtest --file ./rules.yaml --events ./runtime-events.jsonl
+vulnfrog rules backtest --file ./rules.yaml --since 24h --host <host-id>
+```
+
+- **Native YAML validation.** `vulnfrog rules validate --file <path>
+  [--format yaml|sigma|falco]` checks a bounded file (1 MiB), compiles native
+  rules, and reports diagnostics. Exit `0` means valid; `1` means invalid.
+- **Sigma import.** `vulnfrog rules import sigma --file <path> [--out <path>]`
+  converts supported Sigma selections, modifiers, and conditions into native
+  Vulnfrog rules, returning imported/skipped counts and structured diagnostics
+  for anything unsupported. Fail-closed behavior applies to unsupported
+  modifiers and impossible conditions instead of silently dropping them.
+- **Falco import and shadow replay.** `vulnfrog rules import falco --file <path>
+  [--shadow --events <jsonl>] [--out <path>]` expands supported Falco macros and
+  lists with bounded expansion depth/token/byte limits and accepts only supported
+  Falco operators/fields. Unsupported macros, operators, or cyclic references
+  produce diagnostics instead of guesses. With `--shadow`, the converted rules
+  and Vulnfrog built-ins replay against local runtime events JSONL without
+  touching production detection, reporting `events_scanned`,
+  `falco_total_hits`, `vulnfrog_builtin_hits`, `noise_delta`, and the
+  attack-graph context (`distinct_hosts`, `distinct_containers`, and a
+  kill-chain `stage_breakdown`).
+- **Backtest.** `vulnfrog rules backtest --file <path> [--format ...]` evaluates a
+  rule file offline against `--events <jsonl>` or against the server log store
+  with `--since`, `--host`, `--source`, and `--max-events` bounds. It is
+  read-only and never writes findings or alerts.
 
 ## Proactive CVE, KEV and EPSS triage
 
@@ -517,6 +591,37 @@ SP 800-53 Rev 5 controls, applying these ConMon remediation SLAs, and exporting
 OSCAL 1.1.2 and POA&M artifacts. It does not confer FedRAMP authorization or
 certification; an agency's authorizing official makes that determination.
 
+**Multi-framework compliance packs.** Seven additional catalogs ship in
+`internal/compliance`: `cis_ubuntu` (CIS Ubuntu Linux 24.04), `cis_rhel` (CIS
+Red Hat Enterprise Linux 9), `cis_debian` (CIS Debian Linux 12), `soc2` (SOC 2
+Trust Services Criteria), `iso27001` (ISO/IEC 27001:2022), `pci_dss_v4` (PCI DSS
+v4.0.1), and `hipaa` (HIPAA Security Rule Technical Safeguards). Every control
+is classified honestly as `automated`, `partial`, or `manual`; partial and manual
+controls carry explicit guidance and are never silently reported as passed.
+Manual controls are counted separately, and automated pass rates exclude controls
+that require human evidence. Manage them with:
+
+```bash
+vulnfrog compliance frameworks
+vulnfrog compliance evaluate --framework soc2 --tag env=prod
+vulnfrog compliance evidence-pack --out evidence.tar.gz --frameworks soc2,iso27001
+vulnfrog compliance verify-pack evidence.tar.gz --pubkey signing.pub.pem
+```
+
+`vulnfrog compliance evidence-pack` builds a bounded tar.gz archive containing
+the framework evaluations, host/finding/compliance context, and a deterministic
+canonical `manifest.json`. Signing uses ECDSA P-256 (`ECDSA-P256-SHA256-DER`
+over a domain-separated manifest digest; ECDSA signatures are randomized): the
+Hub signs when a Hub signing key is configured, or you can sign locally with
+`--sign-key <pem>`. Re-signing a Hub-signed pack locally with `--sign-key`
+requires `--source-pubkey <pem>` to verify the Hub's source signature first
+(`--source-pubkey` requires `--sign-key`). `vulnfrog compliance verify-pack`
+checks archive integrity, entry hashes, and the signature against `--pubkey <pem>`;
+unsigned packs require `--allow-unsigned` without `--pubkey` for integrity-only
+verification (`--allow-unsigned` never permits downgrading a signed pack). These
+packs are audit evidence tooling, not a certification or attestation of
+compliance.
+
 ## Compliance readiness and evidence coverage
 
 The summary reports four control outcomes instead of a binary pass/fail:
@@ -616,6 +721,53 @@ case without creating a proof; only the reconciler writes verified closure. See
   `30..86400`). Pause state survives restarts, and storm pausing never blocks
   resolve events or governance/proof delivery.
 
+## Risk acceptance and OpenVEX
+
+Workspace risk acceptance records owned, time-bounded decisions to accept a
+finding, CVE, or finding fingerprint without deleting the underlying evidence.
+Each acceptance records target type (`finding`, `cve`, or `fingerprint`),
+target value, owner, approver, justification (8 to 2048 characters), a VEX
+status (`not_affected`, `affected`, or `under_investigation`; manual risk
+acceptance rejects `fixed`, which is emitted on OpenVEX export from verified
+remediation proofs), optional justification code and impact statement,
+and a mandatory expiry. Expiry is always required and bounded (maximum 365 days,
+or the workspace `max_suppression_hours` cap when lower); expired, revoked, and
+orphaned acceptances stop suppressing immediately.
+
+```bash
+vulnfrog risk list
+vulnfrog risk accept --target-type cve --target CVE-2024-6387 --owner security@example.com \
+  --vex-status not_affected --justification-code vulnerable_code_not_present \
+  --justification "OpenSSH build does not include the affected code path" \
+  --expires-at 2027-01-31T00:00:00Z
+vulnfrog risk revoke <acceptance-id> --reason "mitigated by upgrade"
+vulnfrog risk vex export --out workspace.openvex.json
+vulnfrog risk vex import --file workspace.openvex.json --owner security@example.com \
+  --expires-at 2027-01-31T00:00:00Z
+```
+
+- **Non-destructive suppression union.** Active risk acceptances and existing
+  fingerprint suppressions both inform the effective suppression view as a union:
+  accepting risk never deletes findings, suppressions, or audit history, and
+  revoking or expiring an acceptance reopens the finding on evaluation when no
+  other applicable risk acceptance or suppression remains. Every
+  create/revoke is atomically audited (`risk_acceptance.created`,
+  `risk_acceptance.revoked`).
+- **Workspace OpenVEX.** `vulnfrog risk vex export` emits a workspace OpenVEX
+  v0.2.0 document from active acceptances and verified proofs (filtered to the
+  caller's permissions; verified proofs supply `fixed` status).
+  `vulnfrog risk vex import` validates the OpenVEX v0.2.0 document strictly
+  (bounded bytes, JSON depth, statement count, product and vulnerability shape,
+  status/justification consistency) and imports `not_affected` statements
+  matching versioned product PURLs into owned, time-bounded acceptances with the
+  supplied owner and expiry in one atomic operation; a failed import is
+  fail-closed and mutates nothing.
+- **Distinct from release VEX.** Workspace OpenVEX is separate from the release
+  supply-chain `security/vex.json` used by `scripts/generate-vex.sh`. Release
+  `security/vex.json` has 0 statements in `v0.21.0`, so no release
+  `.openvex.json` asset is emitted. Workspace export/import is an operator
+  workflow and never changes release artifacts.
+
 ## Application allowlisting with fapolicyd
 
 fapolicyd application allowlisting supports NIST SP 800-53 `CM-7(5)`. The agent
@@ -699,7 +851,27 @@ NIST P-curves retained in FIPS 140-3 mode, and report OpenSSH
 vulnfrog crypto
 vulnfrog crypto --host web-01
 vulnfrog crypto --tag env=prod
+vulnfrog crypto graph --tag env=prod
+vulnfrog crypto plan --policy cnsa_2_0
+vulnfrog crypto plan --policy nist_ir_8547 --tag env=prod
+vulnfrog crypto plan --policy eu_dora
 ```
+
+**Fleet Crypto Asset Graph.** `vulnfrog crypto graph` (REST
+`GET /api/v1/crypto/graph`) returns a node/edge graph of hosts, negotiated TLS
+endpoints, loaded crypto libraries, crypto packages, and trust anchors with
+KEX/signature/library/protocol readiness. Readiness still uses the same strict
+collector-authority and freshness rules: missing, stale, truncated, or
+non-authoritative evidence stays `unknown` and is excluded from denominators
+rather than upgraded to safe.
+
+**HNDL migration planner.** `vulnfrog crypto plan --policy
+cnsa_2_0|nist_ir_8547|eu_dora` turns the graph into a ranked host migration plan
+with per-host urgency, exposure state, policy compliance, HNDL factors, ranked
+gaps, and ordered remediation steps. Policies are CNSA 2.0 (`cnsa_2_0`), NIST IR 8547
+(`nist_ir_8547`), and EU DORA (`eu_dora`). The planner prioritizes
+harvest-now-decrypt-later exposure for long-lived public-facing secrets and is a
+prioritization aid, not a regulatory compliance determination.
 
 ### CycloneDX 1.6 CBOM export
 

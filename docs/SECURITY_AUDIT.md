@@ -1,13 +1,16 @@
-# Vulnfrog v0.20.0 Security Audit
+# Vulnfrog v0.21.0 Security Audit
 
-**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta
-**Audited release:** `v0.20.0`
+**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta; 2026-12-28 v0.21.0 delta
+**Audited release:** `v0.21.0`
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
 **Scope:** Vulnfrog Server (`cmd/vulnfrog`), Vulnfrog Agent (`cmd/agent`),
-REST/MCP/OAuth, OIDC SSO, SQLite schema, alert and wakeup egress, collector and
-log-store boundaries, host-tag governance, CI gates, and release provenance.
+REST/MCP/OAuth, OIDC and SAML 2.0 SSO, SCIM 2.0 provisioning, SQLite schema,
+alert and wakeup egress, collector and log-store boundaries, custom detection and
+universal log ingest, Kubernetes and OCI scanning, OCSF SIEM export and
+ticketing/ChatOps, risk acceptance and OpenVEX, Wazuh migration planning, opt-in
+pinned agent auto-upgrade, host-tag governance, CI gates, and release provenance.
 
 This document records what was verified in the code and test suite, the
 counterexamples fixed for v0.10.0, the de-duplication work, the v0.10.2 host-tag,
@@ -28,13 +31,24 @@ readers, independent inbound and outbound TLS 1.2/1.3 floors with an
 DNS-pinned SMTP with `require_starttls`, origin-only `base_url`/`public_url`
 validation, startup validation of `trusted_proxies`, and atomic pairing quotas.
 These are summarized in §1, verified in I2/I3/I9 of §2, bounded in §5, and
+indexed in §6. The v0.21.0 delta (schema v25, still exactly 7 direct Go
+dependencies and exactly 38 MCP tools) adds custom rule validation and
+Sigma/Falco import with shadow replay, universal log ingest and local Datadog
+archive import, Wazuh 4.x read-only migration planning, multi-framework
+compliance packs and signed Continuous Evidence Packs, the Fleet Crypto Asset
+Graph and HNDL migration planner, read-only Kubernetes posture/audit scanning and
+eBPF pod enrichment, the native OCI scanner, OCSF v1.3.0 SIEM export and
+bidirectional ticketing/ChatOps, pure-stdlib SAML 2.0 SSO and SCIM 2.0, owned
+risk acceptance with workspace OpenVEX export/import, and opt-in
+cryptographically pinned agent auto-upgrade with Hub mirroring and version
+drift. These are summarized in §1, verified in I10 of §2, bounded in §5, and
 indexed in §6.
 
 ---
 
 ## 1. Executive summary and architecture baseline
 
-The v0.20.0 tree preserves four non-negotiable architectural properties
+The v0.21.0 tree preserves four non-negotiable architectural properties
 introduced in the v0.10.0 two-binary refactor:
 
 | Property | Verified evidence |
@@ -42,13 +56,20 @@ introduced in the v0.10.0 two-binary refactor:
 | **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
 | **Unified FIPS 140-3 builds** | Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS 140-3 mode enabled by default. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of the Vulnfrog application itself. `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` returns true when `FIPSBuild == "true"` or `crypto/fips140.Enabled()`; in the current tree (added post-v0.16.0), `version.FIPSEnabled()`, `version.FIPSEnforced()`, and `version.FIPSModuleVersion()` expose `fips_enabled` (true in default `on` and strict `only`), `fips_enforced` (true only in `only`), and `fips_module_version` (e.g. `v1.0.0`). Default production runtime mode is `GODEBUG=fips140=on`; `GODEBUG=fips140=only` is Go's best-effort strict testing/assessment mode retained in CI and release test gates; `GODEBUG=fips140=off` disables runtime FIPS mode. |
 | **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
-| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v24 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content; migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers; migrations 21-23 add case/query indexes and content-addressed snapshot inventory blocks; and migration 24 adds typed policy/routing option columns (`options_json`, `route_json`, `route_inputs_hash`), still with zero raw log/runtime/audit tables in SQLite. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v25 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content; migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers; migrations 21-23 add case/query indexes and content-addressed snapshot inventory blocks; migration 24 adds typed policy/routing option columns (`options_json`, `route_json`, `route_inputs_hash`); and migration 25 adds SIEM sink, ticketing/ChatOps, SAML, SCIM, and risk-acceptance control-plane metadata tables, still with zero raw log/runtime/audit tables in SQLite. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
 Governance audit events are SHA-256 hash-chained per workspace. SQLite's
 `governance_chain` table stores only 32-byte `payload_hash`, `prev_hash`, and
 `entry_hash` values plus chain metadata: zero raw audit payloads. Tamper-evident
 verification is exposed via `GET /api/v1/audit/verify`, `vulnfrog audit verify`,
 and MCP `verify_audit_log` (optional checkpoint anchors).
+
+The v0.21.0 tree also records exactly 7 direct Go dependencies
+(`github.com/cilium/ebpf`, `github.com/parquet-go/parquet-go`,
+`golang.org/x/crypto`, `golang.org/x/sys`, `golang.org/x/term`,
+`gopkg.in/yaml.v3`, `modernc.org/sqlite`) and exactly 38 MCP tools. The new
+detection, ingest, migrating, Kubernetes, OCI, SAML, SCIM, OCSF, ticketing,
+OpenVEX, and release-verification packages add no new module dependencies.
 
 v0.10.3 added a fifth security boundary without changing those four: pure-Go OIDC
 SSO. `internal/auth/oidc.go` performs discovery, JWKS handling, and ID-token
@@ -85,8 +106,9 @@ agent reads `server_url` / `VULNFROG_SERVER_URL` from
   (`vulnfrog/v2/oidc-tx-aes256-gcm`), and MCP event cursor AEAD
   (`vulnfrog/v2/mcp-event-cursor-aes256-gcm`). Stage 1 uses dual readers: v1
   tokens and cookies remain accepted while v1 writers stay unchanged and remain
-  the default in v0.20.0 for zero-downtime upgrade (v2 writers are targeted for
-  v0.21.0), and cross-purpose or cross-version inputs are rejected.
+  the default in v0.21.0 (`defaultTokenFormatVersion = tokenFormatV1` in
+  `internal/auth/local.go:192`; v2 writers remain test-gated for a future
+  release), and cross-purpose or cross-version inputs are rejected.
 - **Independent inbound and outbound TLS 1.2/1.3 floors.** Server inbound
   (`server.tls.min_version`, `--tls-min-version`, `VULNFROG_TLS_MIN_VERSION`)
   and outbound (`server.tls.outbound_min_version`,
@@ -149,9 +171,83 @@ Operator workflow details for cases, change linking, proofs, closure exports,
 and case-scoped wakeups are in
 [remediation/cases-and-verified-remediation.md](remediation/cases-and-verified-remediation.md).
 
-### Schema v24 surface
+### v0.21.0 architecture delta
 
-`migrations.go` contains migrations 1-24. The resulting tables are:
+- **Custom detection engine (`internal/detection`).** Non-Turing-complete,
+  zero-`regexp` rule evaluation over runtime and log events with bounded YAML
+  preflight, fixed operators, linear bounded glob matching with work-step limits,
+  and Sigma/Falco importers with fail-closed diagnostics. `vulnfrog rules
+  validate|import sigma|import falco|backtest`; Falco supports `--shadow --events`
+  replay with noise delta and attack-graph context.
+- **Universal log ingest and Datadog archives (`internal/ingest`,
+  `internal/api/detection_ingest.go`).** Bounded parsers for Syslog (RFC 5424,
+  RFC 3164, RFC 6587), CEF, LEEF, JSON/JSONL, and OTLP JSON; local JSONL/gzip
+  Datadog archive import with descriptor-relative `O_NOFOLLOW` opens, symlink
+  rejection, decompression ratio/size limits, file/event/parse-error budgets, and
+  reserved-source protection. `POST /api/v1/ingest/logs` caps requests and batch
+  size and rejects reserved sources.
+- **Wazuh migration planner (`internal/migrate/wazuh`).** Read-only online or
+  offline agent discovery with fail-closed security, Linux/Windows/macOS
+  classification, 10-capability honest parity report, validated host-tag and
+  target safety checks, and bounded-permission rollout artifacts (Ansible
+  inventory and bounded-concurrency SSH script) with symlink-safe writes.
+- **Multi-framework compliance and signed evidence packs
+  (`internal/compliance/frameworks.go`, `frameworks_catalog.go`,
+  `frameworks_eval.go`, `evidence_pack.go`).** Seven catalogs (`cis_ubuntu`,
+  `cis_rhel`, `cis_debian`, `soc2`, `iso27001`, `pci_dss_v4`, `hipaa`) with
+  explicit `automated`/`partial`/`manual` evidence modes and no silent passes.
+  Continuous Evidence Packs are bounded tar.gz archives with a canonical
+  `manifest.json` optionally signed `ECDSA-P256-SHA256-DER` over a domain-
+  separated manifest digest (Hub signing key or local `--sign-key`), with
+  downgrade and tamper checks in `verify-pack`.
+- **Fleet Crypto Asset Graph and HNDL planner (`internal/compliance/crypto_graph.go`).**
+  Deterministic node/edge graph with strict collector authority/freshness, honest
+  `unknown` semantics, and CNSA 2.0 / NIST IR 8547 / EU DORA ranked migration
+  plans.
+- **Kubernetes posture/audit and eBPF pod enrichment (`internal/k8s`,
+  `internal/ebpf`).** Read-only API collection with strict kubeconfig parsing,
+  HTTPS validation, redirect/SSRF/metadata defenses, and bounded pagination;
+  K8S-001..010 posture rules and K8S-AUDIT-001..006 audit rules. Helm
+  `k8sCollector` is opt-in read-only RBAC (`get`/`list` only, no `secrets`, never
+  `default` SA). `agent.podEnrichment.enabled` injects Downward API pod metadata
+  env vars only. Extended eBPF probes (`sys_enter_bind`, extra `openat` escape
+  prefixes) and host-mode pod enrichment are opt-in/auto in host mode, and
+  `node-posture` forces extended probes off and disables runtime pod enrichment.
+- **Native OCI scanner (`internal/oci`).** Registry v2 and local layout/archive
+  scanning with trusted auth-realm mappings, redirect credential stripping,
+  digest checks, bounded extraction with traversal/decompression-bomb/whiteout
+  defenses, and dpkg/apk/RPM/Go/npm/PyPI parsers with OSV/KEV/EPSS/OpenVEX
+  evaluation (`POST /api/v1/oci/scan` returns image scan reports; Kubernetes
+  workload graph correlation uses `POST /api/v1/k8s/evaluate` with `cluster`
+  and `images`).
+- **OCSF v1.3.0 export, ticketing, and ChatOps (`internal/export/ocsf`,
+  `internal/ticketing`).** Classes 2001-2005, six sink kinds with SSRF-pinned
+  egress, disabled redirects, response caps, and scrubbed failure payloads;
+  Jira/GitHub/GitLab/Linear/ServiceNow adapters with dedupe keys, CAS
+  reservations, stale-claim takeover, and proof-triggered closure; signed
+  Slack/Teams ChatOps handlers with HMAC, skew, tenant, and replay checks.
+- **SAML 2.0 and SCIM 2.0 (`internal/auth/saml`, `internal/auth/scim`).** Pure
+  stdlib strict XML 1.0 DOM, Exclusive C14N, RSA/ECDSA XML-DSig, anti-XSW/XXE/
+  comment-splitting, lifetime/skew caps, and assertion replay protection; SCIM
+  RFC 7643/7644 with hashed workspace bearer tokens, role ceilings, persistent
+  denial tombstones, and single-transaction revocation of sessions, OAuth tokens,
+  and API keys.
+- **Risk acceptance and workspace OpenVEX (`internal/vex`).** Mandatory bounded
+  expiry (max 365 days or policy cap), owner/approver and justification
+  validation, verified-proof-only `fixed`, non-destructive suppression union,
+  and strict OpenVEX v0.2.0 import/export. Release `security/vex.json` still has 0
+  statements in v0.21.0, so no release `.openvex.json` asset is emitted.
+- **Opt-in pinned auto-upgrade (`internal/releaseverify`, `cmd/agent/upgrade.go`).**
+  Separate `vulnfrog-agent-upgrade.service`/`.timer` disabled by default; Cosign
+  keyless OIDC or operator-managed ECDSA P-256 verification over strict
+  `SHA256SUMS`, `no-follow` bounded reads, rollout-wave gating, monotonic SemVer
+  anti-downgrade, smoke checks, atomic host lock, and rollback with failed-release
+  suppression. Hub remains an untrusted mirror. HKDF Stage 1 writers remain v1
+  in v0.21.0.
+
+### Schema v25 surface
+
+`migrations.go` contains migrations 1-25. The resulting tables are:
 `schema_migrations`, `workspaces`, `policies`, `users`, `api_keys`,
 `enrollment_tokens`, `hosts`, `snapshots`, `findings`, `suppressions`,
 `drift_events`, `alert_channels`, `alert_events`, `inventory_packages`,
@@ -162,8 +258,13 @@ and case-scoped wakeups are in
 `governance_chain`, `governance_chain_meta`, `governance_chain_dead_letters`,
 `mcp_signal_heads`, `mcp_signals`, `auth_sessions`, `cases`, `case_findings`,
 `case_changes`, `case_proofs`, `maintenance_windows`,
-`snapshot_evidence_meta`, `host_snapshot_projections`, and
-`snapshot_inventory_blocks`. Migration 7 adds
+`snapshot_evidence_meta`, `host_snapshot_projections`,
+`snapshot_inventory_blocks`, `siem_export_sinks`, `ticket_integrations`,
+`ticket_links`, `chatops_integrations`, `chatops_user_links`,
+`chatops_replay_cache`, `saml_providers`, `saml_authn_requests`,
+`saml_identities`, `saml_assertion_replays`, `scim_tokens`, `scim_users`,
+`scim_workspace_denials`, `scim_groups`, `scim_group_members`,
+`risk_acceptances`, and `risk_acceptance_coverages`. Migration 7 adds
 `oauth_tokens.family_id` and `oauth_tokens.auth_code_hash` plus their indexes;
 migration 8 adds `policies.fapolicyd_policy`; migration 9 adds the `host_tags`
 current-state table keyed by `(host_id, key)` with a `source` column (`agent` or
@@ -196,7 +297,10 @@ compressed package blocks), compressed snapshot/evidence columns
 `collectors_blob`, `collectors_raw_len`, `collectors_sha256`), and downgrade
 guard triggers; and migration 24 adds typed customization and routing columns
 (`policies.options_json`, `alert_channels.route_json`,
-`agent_wakeups.route_json`, and `cases.route_inputs_hash`). `host_tags`
+`agent_wakeups.route_json`, and `cases.route_inputs_hash`); and migration 25
+adds the SIEM export sink, ticketing/ChatOps, SAML/SCIM control-plane, and risk
+acceptance/coverage metadata tables (all scoped by `workspace_id`; no raw log,
+runtime, or audit streams). `host_tags`
 stores current label state only, not tag history; `analysis_jobs` stores queue
 state only, not raw logs, runtime events, or audit records; `case_proofs` stores
 canonical proof payloads, signatures, proof governance linkage
@@ -373,9 +477,29 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Email SMTP egress is DNS-pinned and requires STARTTLS when configured | `netutil.ValidateSMTPTarget` and `ValidateSMTPConfig` reject control characters, raw control bytes, non-numeric or out-of-range ports, malformed hosts, bracketed IPv6 zones, and metadata/blocked hosts. `ParseRequireStartTLS` accepts only boolean spellings. `SendSMTP` resolves once through `DefaultWebhookEgressPolicy().DialContext` (which permits loopback and private/LAN relays but blocks metadata and other blocked addresses), dials the pinned IP, requires STARTTLS before AUTH when `require_starttls` is true, and uses the configured outbound TLS floor. When `require_starttls` is false, STARTTLS is opportunistic and `net/smtp.PlainAuth` permits plaintext authentication only to `localhost`, `127.0.0.1`, or `::1`. | `internal/netutil.TestValidateSMTPTarget`, `TestParseRequireStartTLS`, `TestValidateSMTPConfigRejectsRawControlCharacters`, `TestSendSMTPRequiresStartTLSBeforeAuth`, `TestSendSMTPStartTLSSuccessPreservesHostname`, `TestSendSMTPFailsOverAcrossCandidateIPsWithinBudget`, `TestSendSMTPBlocksMetadataTargets`, `TestSMTPValidationErrorsDoNotDiscloseCredentials`; `internal/alerts.TestNewEmailNotifierRejectsRawControlSMTPConfig`, `TestEmailNotifierRequireStartTLS` |
 | `base_url` and `public_url` are origin-only; `trusted_proxies` fails startup validation | `netutil.ValidateBaseURL` accepts only `http`/`https` origins, rejects path, query, fragment, userinfo, control characters, whitespace, invalid ports, and malformed hosts, and strips a trailing slash. Config loading and serve startup validate both URLs; invalid `rate_limit.trusted_proxies` entries abort startup before opening the database. | `internal/netutil.TestValidateBaseURL`; `internal/config.TestLoadHubConfigPublicURL`, `TestValidateBaseURL`, `TestLoadHubConfigTrustedProxiesValidation`; `cmd/vulnfrog.TestValidateServeStartup`, `TestInitRejectsInvalidBaseURLBeforeOpeningDB`, `TestBaseURLFlagOverridesInvalidConfiguredBaseURL` |
 | Prometheus metrics listener is disabled by default and loopback-only | `metrics.ValidateLoopbackAddr` accepts only literal `127.0.0.1` or `::1` with a numeric port in `1..65535`; `server.metrics_listen` is validated before database open and the dedicated listener serves `/metrics` in Prometheus text format with bounded label cardinality coercion. Non-loopback addresses are rejected. | `internal/metrics.TestValidateLoopbackAddr`, `TestPrometheusExpositionFormat`, `TestLabelCardinalityCoercion`, `TestHandlerRoutesAndMethods`; `cmd/vulnfrog.TestServeRejectsNonLoopbackMetricsListenBeforeDatabase`, `TestMetricsListenerServesBuildInfoAndShutsDown` |
-| HKDF-SHA256 Stage 1 separates key purposes with dual readers | `internal/auth/local.go` derives 32-byte session HMAC, OAuth CSRF HMAC, OIDC transaction AEAD, and MCP cursor AEAD keys with distinct `vulnfrog/v2/...` info strings through `crypto/hkdf`. Stage 1 accepts v1 and v2 inputs but keeps v1 writers (`defaultTokenFormatVersion = tokenFormatV1`) unchanged and default in v0.20.0 (v2 writers are targeted for v0.21.0); cross-purpose and cross-version tokens are rejected, including prefixed or version-tagged masquerades. | `internal/auth.TestHKDFStage1FrozenVectors`, `TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections`, `TestHKDFStage1CSRFValidation`, `TestHKDFStage1SessionRevocationParity`, `TestHKDFStage1IndependentV2Verification`, `TestHKDFStage1ConcurrentSharedInstances` |
+| HKDF-SHA256 Stage 1 separates key purposes with dual readers | `internal/auth/local.go` derives 32-byte session HMAC, OAuth CSRF HMAC, OIDC transaction AEAD, and MCP cursor AEAD keys with distinct `vulnfrog/v2/...` info strings through `crypto/hkdf`. Stage 1 accepts v1 and v2 inputs but keeps v1 writers (`defaultTokenFormatVersion = tokenFormatV1` at `internal/auth/local.go:192`) unchanged and the default in v0.21.0 (v2 writers remain test-gated for a future release); cross-purpose and cross-version tokens are rejected, including prefixed or version-tagged masquerades. | `internal/auth.TestHKDFStage1FrozenVectors`, `TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections`, `TestHKDFStage1CSRFValidation`, `TestHKDFStage1SessionRevocationParity`, `TestHKDFStage1IndependentV2Verification`, `TestHKDFStage1ConcurrentSharedInstances` |
 | Verified closure requires fresh authoritative evidence and an ECDSA P-256 proof | `internal/cases` freezes case membership and predicates at deployment, blocks verification on membership drift, stale or pre-deployment evidence, non-authoritative or legacy collectors, failed/unknown predicates, or missing signing key. `internal/proof` verifies canonical `vulnfrog.proof.v1` payloads signed with `ECDSA-P256-SHA256-DER`. The proof row, `case.verified` audit event, and governance chain entry commit in one transaction; proof rows are update/replace protected by triggers. `vulnfrog cases verify-proof` verifies envelopes offline and requires complete checkpoint flags together. | `internal/cases.TestComputeCaseKeyDeterministicAndCanonical`, `TestGroupHostFindingsDeterministicGroupingAndExclusions`, `TestCompareEcosystemVersionComparators`, `TestReconcilerVerifiedRemediationLoop`, `TestReconcilerMissingSigningKeyBlocks`, `TestReconcilerBlocksPredeploymentAndEpochMismatch`, `TestReconcilerMembershipChangedBlocks`, `TestReconcilerEpisodeReopensAfterManualClose`; `internal/proof.TestSignVerifyRoundTrip`, `TestVerifyRejectsTamperAndNonCanonical`, `TestVerifyEnvelopeOffline`, `TestVerifyEnvelopeCheckpoint`, `TestVerifyEnvelopeGovernanceReceipt`, `TestSigningDigestDomainSeparation`; `internal/api.TestVerifiedCaseEndToEndAndComplianceClosures`, `TestCaseRESTProjectionScrubsHiddenPredicatesAndProofAuth`, `TestVerifiedClosureExportDerivesFromSignedPredicatesAndEnrichesCVE`, `TestVerificationBlocksMissingCollectedAtWithZeroProofs`, `TestMixedCategoryProofAndRestrictedExportsHideRestrictedMembers`; `cmd/vulnfrog.TestCasesVerifyProofOffline` |
 | Case-scoped wakeups cannot call tools or escape their case | `MintWakeupMCPToken` fails closed; `MintCaseWakeupMCPToken` validates the active case version and trigger finding at mint time (neither is retained in the token binding or revalidated on access) and binds the token, active case, wakeup config hash, delegator, and canonical resource in one transaction. Access-time revalidation denies tools, proofs, other resources, workspace switching, revoked delegators, closed or detached cases, and modified wakeups. Tokens are delivered only in `X-Vulnfrog-MCP-Token`, never in webhook bodies, prompts, stored events, or outbox payloads; REST/MCP validation and delivery reject OpenClaw token-bearing wakeups. Prompt placeholders are restricted to six trusted server values (enforced on REST/MCP save and via safe-brief fallback on delivery). | `internal/auth.TestMintCaseWakeupMCPToken`, `TestMintWakeupMCPTokenAtomicFailures`, `TestWakeupTokenLiveRevalidation`; `internal/mcp.TestCaseBoundTokenResourceSecurity`, `TestCaseBoundTokenHostProjectionRestricted`, `TestCaseBoundTokenRevokedOnDelegatorRevocation`, `TestCaseWakeupDeliveredTokenScopesBothProtocols`, `TestResourceProofsEnvelopeVerifiesDirectly`, `TestCryptoCBOMResourceProjectionAndCaseTokenDenied`; `internal/api.TestWakeupMCPTokenDelegationFailsClosed`, `TestLegacyUnsafeTriagePromptDoesNotBlockUnrelatedPolicyUpdate` |
+
+
+### I10. v0.21.0 enterprise, K8s/OCI, detection, compliance, and auto-upgrade invariants
+
+| Sub-property | Enforcement | Regression tests / gates |
+| --- | --- | --- |
+| Detection rules are non-Turing-complete and zero-`regexp` | `internal/detection` contains no `regexp` import, enforces bounded YAML preflight (1 MiB, 256 documents, depth/key/item caps, 256 rules), fixed operators, linear bounded glob matching with work-step caps, and fail-closed Sigma/Falco import diagnostics; Falco macro/list expansion is depth/token/byte bounded and rejects cycles and unsupported operators. | `internal/detection.TestNoRegexpImports`, `TestPreflightRejectsAbuse`, `TestFalcoRejectionsAndCycles`, `TestGlobMatchingAndWorkBounds`, `TestSigmaFailClosedModifiersAndConditions`; `cmd/vulnfrog.TestCLIRulesImportFalcoShadow` |
+| Universal ingest and Datadog archives are bounded and symlink-safe | `internal/ingest` caps payload/line/field/event sizes, rejects reserved sources (`audit`, `ebpf`, `runtime`), parses Syslog/CEF/LEEF/JSON/OTLP with bounded allocations, and imports local Datadog archives descriptor-relatively with `O_NOFOLLOW`, symlink rejection, decompression ratio/size limits, file/event/parse-error caps, and partial emission on late corruption. `POST /api/v1/ingest/logs` requires `compliance:policy`, caps 500 events / 2 MiB request, and rejects reserved sources. | `internal/ingest.TestDatadogImportGzipBombsAndLimits`, `TestDatadogSymlinkComponentsRejected`, `TestParseFormatAndReservedSources`, `TestDatadogArchiveDirSymlinkRejected`, `TestOTLPUnpackingIsolationDepthAndTimestamps`; `internal/api.TestIngestLogsAuthorizationAndFormats` |
+| Wazuh migration planning is read-only and artifact-safe | `internal/migrate/wazuh` enforces verified TLS/no-redirect/no-metadata egress for the read-only Manager API client, rejects unsafe targets and invalid host-tag/SSH values, reports Windows/macOS honestly as unsupported, caps agent/export sizes, sanitizes rendered artifacts, and writes rollout artifacts with strict permissions and symlink protection. | `internal/migrate/wazuh.TestNewClientSecurityEnforcement`, `TestWriteArtifactsPermissionsAndSymlinkSafety`, `TestRenderArtifactsSanitizationAndRolloutSafety`, `TestRolloutScriptBoundedConcurrencyAndFailureTracking`; `cmd/vulnfrog.TestCLIMigrateWazuhOffline` |
+| Release verification and auto-upgrade are pinned and fail-closed | `internal/releaseverify` validates strict `SHA256SUMS` entries, signed `# vulnfrog-release: vX.Y.Z` headers, canonical DER ECDSA P-256 signatures, and bounded descriptor-relative `O_NOFOLLOW` reads. Auto-upgrade is disabled by default, requires explicit local opt-in, rejects disallowed flags, enforces rollout waves, monotonic SemVer anti-downgrade, atomic locking, smoke checks, rollback, and failed-release suppression; the Hub cannot enable upgrades or alter pins. | `internal/releaseverify.TestDecodeAndVerifyECDSASignature`, `TestParseSHA256SumsStrict`, `TestReadRegularFileNoFollow`, `TestDescriptorRelativeNoFollowOps`; `cmd/agent.TestUpgradeAutoDisabledAndInactiveService`, `TestUpgradeAutoWaveGating`, `TestUpgradeAutoRollbackOnFail`, `TestUpgradeAutoFailedReleaseSuppression`, `TestUpgradeECDSAP256StrictVerification`, `TestUpgradeRollbackRequiresCryptographicVerification` |
+| Kubernetes collection is read-only with SSRF/redirect/TLS defenses | `internal/k8s` strictly parses kubeconfig files (rejecting insecure or malformed TLS material), validates HTTPS URLs, blocks metadata targets, rejects cross-origin credential redirects, bounds pagination/objects/bytes, and never reads Secrets. Helm `k8sCollector` is opt-in read-only RBAC (`get`/`list` only, no `secrets`, never the `default` ServiceAccount). | `internal/k8s.TestParseKubeconfigRejectsSecurityIssues`, `TestValidateHTTPSURL`, `TestClientCollectRedirectAndMetadataAndLoop`, `TestClientCollectPageAndObjectLimits`; `cmd/vulnfrog.TestK8sScanInvalidKubeconfigExitCodeAndSanitizedDiagnostics`; `deploy/helm/vulnfrog/ci/verify_manifests.py` |
+| OCI scanning pins credentials and bounds extraction | `internal/oci` scans Registry v2 and local layout/archive inputs with HTTPS validation, trusted auth-realm mappings, cross-origin redirect credential stripping, digest verification, tar path normalization/traversal rejection, whiteout/replacement provenance tracking, decompression-bomb/size/index caps, bounded package parsers, and OpenVEX suppression matching. | `internal/oci.TestTrustedAuthRealmMappings`, `TestNormalizeTarPath`, `TestRegistryUntrustedBearerRealmGetsNoCredentials`, `TestRegistryCrossOriginRedirectStripsCredentials`, `TestExtractionTarTraversalRejected`, `TestExtractionDecompressionBombAndZstd`, `TestExtractionWhiteoutAndReplacementProvenance`; `cmd/vulnfrog.TestOCIScanLocalLayoutBundleVEXAndExitCodes` |
+| SAML 2.0 is pure-stdlib and hardened against XML attacks | `internal/auth/saml` uses strict XML 1.0 DOM parsing, Exclusive C14N with budget caps, RSA/ECDSA XML-DSig verification, rejects DTD/XXE/comments/duplicate IDs/multiple or nested assertions/encrypted assertions (anti-XSW), enforces lifetime and clock-skew caps, destination/recipient/audience/InResponseTo matching, replay protection, and provider/domain role controls. | `internal/auth/saml.TestXMLParserHardening`, `TestAntiWrappingRejections`, `TestExclusiveC14NGoldenVectors`, `TestC14NBudgetCaps`, `TestSignatureHardening`, `TestClaimValidation`; `internal/api.TestSAMLSPInitiatedFlowWorkspaceBoundAndOAuthPinned`, `TestSAMLAssertionReplayRejectedAcrossTransactions`, `TestSAMLACSMidTransactionConfigChangeRejected` |
+| SCIM 2.0 enforces hashed tokens, role ceilings, and atomic revocation | `internal/auth/scim` implements RFC 7643/7644 with `vf_scim_` tokens stored as SHA-256 hashes, workspace isolation, bounded bodies (1 MiB) and PatchOps (100), role-ceiling checks, persistent denial tombstones, CAS group updates, and atomic revocation of sessions, OAuth tokens, and API keys on deprovisioning. | `internal/auth/scim.TestBearerTokenAuthentication`, `TestUsersCRUDAndPatch`, `TestPutGroupCASConflict`, `TestWorkspaceIsolation`, `TestSCIMPatchPartialFieldsExplicitRemovalAndReprovision`, `TestRequestLimitsAndContentTypes`; `internal/api.TestSCIMProvisioningRevocationAndGroupCeiling`, `TestSCIMHTTPReprovisioningAfterDelete`, `TestOAuthTokenEndpointsRejectSCIMDeniedUsers` |
+| OCSF v1.3.0 export and SIEM sinks validate schemas and egress | `internal/export/ocsf` maps findings/runtime/cases/compliance to classes 2001-2005, validates required structured objects and enums, deep-scrubs secrets, and delivers through SSRF-pinned TLS sinks with disabled redirects, response-size caps, secret masking, and credential discard on destination changes. | `internal/export/ocsf.TestOCSF130StructuredObjectsAndEnums`, `TestValidateEventRejectsInvalidSchemas`, `TestSinkConfigValidationAndSSRF`, `TestSinkRedirectsDisabled`, `TestDeepSecretScrubbing`, `TestGoldenFixturesAllClasses`; `internal/api.TestSIEMExportSinksOCSFAndDispatch`, `TestOCSFExportRejectsOversizedEventForJSONAndNDJSON` |
+| Ticketing and ChatOps reject redirects, oversize responses, and replays | `internal/ticketing` implements Jira/GitHub/GitLab/Linear/ServiceNow adapters with SSRF-pinned egress, redirect rejection, response caps, deterministic dedupe keys, CAS sync reservations, stale-claim takeover, marker-deduplicated comments, proof-triggered closure, and signed Slack/Teams ChatOps verification (HMAC, timestamp skew, tenant, replay cache). | `internal/ticketing.TestAdapterRejectsRedirectsAndOversizedResponses`, `TestSyncTicketIdempotencyStaleTakeoverAndCAS`, `TestCloseTicketsForProofOccurrenceMatchingAndIdempotency`, `TestVerifySlackActionValidBadSkewTenantAndReplay`, `TestVerifyTeamsActionValidBadSkewTenantKeyAndReplay`; `internal/api.TestTicketSyncProofOutboxAndOpenVEXFixed`, `TestChatOpsSignedActionsAndIntegrationUpdate`, `TestTicketIntegrationDestinationChangeAtomicRejectsRacingReservation` |
+| Risk acceptance is bounded, non-destructive, and fail-closed on OpenVEX import | `internal/vex` requires target type/owner/approver/justification, mandatory bounded expiry (max 365 days or policy `max_suppression_hours`), verified-proof-only `fixed`, non-destructive suppression union, atomic create/revoke/import, and strict OpenVEX v0.2.0 structure/depth/statement/status validation. Release `security/vex.json` still has 0 statements in v0.21.0. | `internal/vex.TestValidateRiskAcceptanceRejections`, `TestParseAndValidateOpenVEXRejections`, `TestParseAndValidateOpenVEXStatementLimit`, `TestImportOpenVEXMatchesExactlyAndCommitsAtomically`, `TestImportOpenVEXRejections`, `TestGenerateOpenVEXZeroCoverageAcceptanceEmitsNothing`; `internal/api.TestRiskAcceptanceOpenVEXAndFailClosedImport`, `TestRiskAcceptanceAutoExpiry`, `TestRiskAcceptanceDirectFindingAndFingerprintSuppress` |
+| Multi-framework compliance is honest and evidence packs are tamper-evident | Seven catalogs classify `automated`/`partial`/`manual` controls explicitly; manual/unknown evidence never passes silently; evidence packs bound compressed/decompressed/entry counts, canonicalize and hash every entry, sign `ECDSA-P256-SHA256-DER` over a domain-separated manifest digest, reject unsigned downgrades when a key is supplied, and detect tampering. Crypto graphs preserve `unknown` for non-authoritative/stale evidence across CNSA 2.0, NIST IR 8547, and EU DORA. | `internal/compliance.TestFrameworksCatalogMetadata`, `TestFrameworkEvidenceHonesty`, `TestEvidencePackSignedRoundTripAndDeterministicManifest`, `TestEvidencePackUnsignedAndDowngradeProtection`, `TestEvidencePackTamperDetection`; `internal/compliance.TestCryptoGraphReadinessHonesty`, `TestCryptoGraphPolicyCNSA20`, `TestCryptoGraphPolicyNISTIR8547`, `TestCryptoGraphPolicyEUDORA`, `TestCryptoGraphRound3NonAuthoritativeNodesHaveNilPQCReady` |
+| Node-posture disables host-only probes and pod enrichment | `cmd/agent` forces `EnableExtendedProbes = false`, disables the runtime pod enricher, and uses a non-collecting proc root in `node-posture`; Helm `agent.podEnrichment.enabled` injects only Downward API `VULNFROG_POD_NAME`/`VULNFROG_POD_NAMESPACE` env vars with no extra mounts or privileges, and `agent.mode` remains locked to `node-posture`. | `cmd/agent.TestNodePostureForcesExtendedProbesOff`, `TestEBPFExtendedProbesSensorOptions`; `internal/ebpf.TestProbeDefsForExtendedProbes`, `TestOpenatExtendedPrefixesWithCanaryCounts`, `TestPodMetadataCacheSanitizationAndCaps`; Helm manifest verifier |
+| HKDF Stage 1 writers remain v1 in v0.21.0 | `internal/auth/local.go:192` keeps `defaultTokenFormatVersion = tokenFormatV1`; dual readers accept v1 and v2 while v2 writer activation remains test-gated for a future release, preserving rolling upgrade and rollback compatibility and rejecting cross-purpose/cross-version inputs. | `internal/auth.TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1FrozenVectors`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections` |
 
 ---
 
@@ -626,6 +750,59 @@ global pending pairing caps are enforced atomically inside one `BEGIN IMMEDIATE`
 database transaction. Multiple server processes sharing the same SQLite database
 share these atomic quotas; deployments with separate databases do not.
 
+**G14: custom detection rules are bounded and read-only (no live sensor deployment).** Rule
+validation rejects abuse, unsupported operators, and cycles, but a valid custom
+rule with a broad condition can still generate high match volume during
+evaluation. Custom YAML, Sigma, and Falco rules currently support validation,
+read-only backtesting (`vulnfrog rules backtest`), and Falco-only shadow replay
+(`vulnfrog rules import falco --shadow --events`), with no live rule
+installation path onto the host eBPF sensor.
+
+**G15: universal ingest trusts authenticated operators.** `POST
+/api/v1/ingest/logs` and `vulnfrog ingest` parse untrusted external log text in a
+memory-bounded parser, but events attributed to an operator-supplied hostname are
+only as trustworthy as the caller holding `compliance:policy`. Do not treat
+ingested custom-host events as independent host-agent attestation.
+
+**G16: local OCI archive scanning is bounded extraction, not a sandboxed parser
+process.** `internal/oci` never executes image content and enforces
+traversal/whiteout/decompression/size limits, but it runs in-process. Treat
+hostile archives with the same care as any untrusted input and keep the server/
+CLI patched.
+
+**G17: SAML/SCIM metadata is operator-controlled.** SAML IdP metadata parsing
+validates XML structure and embedded signing certificate keys without
+authenticating XML metadata signatures; trust in the IdP metadata itself and in
+SCIM bearer tokens is an operator deployment responsibility. Rotate SCIM tokens,
+restrict `workspace:manage`, and review SAML provider/domain/role mappings.
+
+**G18: ChatOps and ticketing egress depends on configured secrets and network
+policy.** Signed Slack/Teams handlers and provider adapters verify signatures,
+timestamps/tenants, redirects, and response caps, but the server must be reachable
+by the provider webhook path and must hold valid credentials/secrets. Rotation
+and secret management remain operator responsibilities.
+
+**G19: risk acceptance is a governance record, not a vulnerability fix.** Active
+risk acceptances suppress matching findings only until their mandatory bounded
+expiry and never delete evidence; expired or revoked acceptances reopen findings
+when no other applicable acceptance or suppression remains.
+OpenVEX import requires an operator-supplied owner and expiry. Workspace OpenVEX
+is distinct from release `security/vex.json` (0 statements in v0.21.0, no release
+`.openvex.json` emitted).
+
+**G20: multi-framework compliance and evidence packs are not a certification.**
+Catalog mappings and `automated`/`partial`/`manual` classifications reflect
+observed host evidence and explicit manual guidance only; they do not constitute
+SOC 2, ISO 27001, PCI DSS, HIPAA, or CIS certification, and signed evidence packs
+prove archive integrity/signature provenance rather than compliance itself.
+
+**G21: auto-upgrade trust is local-root-rooted and Cosign is outside FIPS.**
+Opt-in auto-upgrade requires local root-controlled config/pin and systemd timer
+enablement. Cosign keyless verification invokes an external binary outside the Go
+FIPS 140-3 module boundary; use the pure-Go ECDSA P-256 channel where FIPS
+boundary purity is required. `node-posture` disables host-only extended probes and
+runtime pod enrichment by design.
+
 ---
 
 ## 6. Test and gate index
@@ -641,10 +818,18 @@ CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./...
 The most relevant packages for this audit:
 
 - `internal/netutil`: IP parsing, metadata blocking, trusted proxies, egress client, origin-only URL validation, DNS-pinned SMTP target/STARTTLS validation, independent TLS 1.2/1.3 floors, and the `InsecureSkipVerify` AST allowlist guard.
+- `internal/detection`: zero-`regexp` engine, bounded YAML preflight, fixed operators/linear glob, Sigma/Falco import diagnostics, shadow replay and backtests (`detection_test.go`).
+- `internal/ingest`: Syslog/CEF/LEEF/JSON/OTLP parsers and local Datadog archive import with `O_NOFOLLOW`, symlink, ratio/size, and reserved-source guards (`ingest_test.go`).
+- `internal/migrate/wazuh`: read-only Wazuh API/export parsing, classification, parity report, artifact rendering with permission/symlink safety (`wazuh_test.go`).
+- `internal/k8s`, `internal/oci`: strict kubeconfig/TLS/SSRF/redirect bounds and K8S-001..010/K8S-AUDIT-001..006 posture/audit rules; Registry v2/local OCI scanning with auth-realm, traversal, decompression, whiteout, parser, and VEX bounds (`k8s_test.go`, `oci_test.go`).
+- `internal/auth/saml`, `internal/auth/scim`: XML 1.0 DOM/Exclusive C14N/XML-DSig/anti-XSW/replay hardening; SCIM RFC 7643/7644 bearer tokens, role ceilings, denial tombstones, CAS updates, and atomic revocation (`saml_test.go`, `scim_test.go`).
+- `internal/export/ocsf`, `internal/ticketing`: OCSF v1.3.0 schema/enum validation and SSRF-pinned sinks; provider adapters, redirect/oversize rejection, CAS sync, proof-triggered closure, and signed Slack/Teams ChatOps (`ocsf_test.go`, `ticketing_test.go`).
+- `internal/vex`, `internal/compliance`: bounded risk acceptance and strict OpenVEX v0.2.0 import/export; seven honest multi-framework catalogs, signed/tamper-evident Continuous Evidence Packs, and Crypto Asset Graph/HNDL planner honesty (`vex_test.go`, `frameworks_test.go`, `evidence_pack_test.go`, `crypto_graph_test.go`).
+- `internal/releaseverify`: strict `SHA256SUMS`, signed release headers, canonical DER ECDSA P-256 verification, bounded `O_NOFOLLOW` reads (`verify_test.go`); `cmd/agent` auto-upgrade wave/rollback/pin tests (`upgrade_test.go`, `extended_probes_test.go`).
 - `internal/secret`: masking, merging, URL sanitization.
 - `internal/api`: OAuth state machines, pairing and atomic pairing quotas, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, host token rotation (`hosts:rotate-token`, dual-slot confirm/revoke), case lifecycle and compliance closure exports, case-scoped wakeup authorization, OIDC callback/cookie/redirect and password-lockdown paths.
 - `internal/auth`: API keys, sessions, OAuth token verification, Argon2 slots, HKDF-SHA256 Stage 1 purpose-separated dual readers (`local.go`, `hkdf_stage1_test.go`), case-scoped wakeup token minting/revalidation, OIDC discovery/JWKS/token verification and role resolution, and field-level host-detail projections (`projection.go`).
-- `internal/store/sqlite`: migrations 1-24, atomic initial-admin bootstrap, dual-token rotation slots with constraints/triggers, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, transactional authorized member/role/invite mutations (`BEGIN IMMEDIATE`), atomic pairing capacity quotas, case and proof tables, snapshot projections and content-addressed inventory blocks, typed policy/routing option columns, governance chain tables, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors.
+- `internal/store/sqlite`: migrations 1-25, atomic initial-admin bootstrap, dual-token rotation slots with constraints/triggers, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, transactional authorized member/role/invite mutations (`BEGIN IMMEDIATE`), atomic pairing capacity quotas, case and proof tables, snapshot projections and content-addressed inventory blocks, typed policy/routing option columns, SIEM sink/ticketing/ChatOps/SAML/SCIM/risk-acceptance control-plane tables (migration 25, no raw event rows), governance chain tables, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors.
 - `internal/alerts`, `internal/wakeups`: SSRF, redirect, DNS-pinned SMTP with numeric ports and `require_starttls`, outbound TLS floors, delivery budgets, case-scoped wakeup delivery and prompt boundaries, HMAC secret minimums, and outbound secret scrubbing.
 - `internal/config`: declarative SSRF and secret-mask validation, OIDC YAML/env validation, HTTP-bootstrap opt-in, 16-byte HMAC secret validation, origin-only `base_url`/`public_url`, startup `trusted_proxies` validation, TLS minimum versions for server and agent, loopback-only metrics listen validation, offline bundle keyring/max-age validation, and proof signing key validation.
 - `internal/analyzer`, `internal/ebpf`: bounded caches, behavioral state, runtime-event argument redaction, multi-key P-256 offline bundle keyring parsing/rotation, bundle `max_age` freshness enforcement, and analyzer TLS floors.
@@ -1128,9 +1313,11 @@ All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12
 
 ## 13. Supply-Chain Hardening: Reproducible Go Binaries, CycloneDX 1.6 SBOMs, OpenVEX v0.2.0 & SLSA v1.0 Build L2
 
-The v0.20.0 release keeps the same supply-chain gates and extends the artifact
-inventory with the `vulnfrog-agent` container image and OCI Helm chart described
-in this section.
+The v0.21.0 release keeps the same supply-chain gates and the artifact inventory
+with the `vulnfrog-agent` container image and OCI Helm chart (`0.6.0`) described
+in this section. Release `security/vex.json` has 0 statements in v0.21.0, so no
+release `.openvex.json` asset is emitted; workspace risk acceptance separately
+supports workspace OpenVEX v0.2.0 export/import and is not a release artifact.
 
 **Release inventory.** Each release publishes 10 pure-Go FIPS 140-3 binaries
 (`vulnfrog` and `vulnfrog-agent` for Linux and macOS `amd64`/`arm64`, plus Windows
@@ -1138,7 +1325,8 @@ CLI `vulnfrog-windows-amd64.exe` and `vulnfrog-windows-arm64.exe`), 8 Linux `.de
 and `.rpm` packages for `vulnfrog` and `vulnfrog-agent` on `amd64` and `arm64`, 10
 per-binary CycloneDX 1.6 SBOMs (`<binary>.cdx.json`), `SHA256SUMS` with its keyless
 Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`), the optional OpenVEX v0.2.0
-document, the multi-arch GHCR server image (`ghcr.io/lilfrogdev/vulnfrog`,
+document only when reviewed statements apply (omitted in v0.21.0 because
+`security/vex.json` has 0 statements), the multi-arch GHCR server image (`ghcr.io/lilfrogdev/vulnfrog`,
 `linux/amd64` and `linux/arm64`), the multi-arch `vulnfrog-agent` GHCR image
 (`ghcr.io/lilfrogdev/vulnfrog-agent`, `linux/amd64` and `linux/arm64`), and the
 OCI Helm chart (`oci://ghcr.io/lilfrogdev/charts/vulnfrog`) published by the
