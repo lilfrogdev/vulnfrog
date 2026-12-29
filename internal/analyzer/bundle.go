@@ -479,6 +479,120 @@ func (b *OfflineBundle) matchPackage(pkg models.PackageInfo, candidateBuf []int)
 	return out, candidateBuf
 }
 
+func (b *OfflineBundle) matchPackageLossless(pkg models.PackageInfo, candidateBuf []int) ([]Vulnerability, []int) {
+	var out []Vulnerability
+	var indexByID map[string]int
+	var aliasesByIdx []map[string]struct{}
+	candidates := b.appendCandidates(candidateBuf[:0], pkg.Name)
+	candidateBuf = candidates
+	for _, i := range candidates {
+		advisory := b.advisories[i]
+		vuln, ok := matchBundleAdvisory(advisory, pkg)
+		if !ok {
+			continue
+		}
+		if vuln.ID != "" {
+			if indexByID == nil {
+				indexByID = make(map[string]int, 4)
+			}
+			if idx, dup := indexByID[vuln.ID]; dup {
+				if len(vuln.Aliases) > 0 {
+					seen := aliasesByIdx[idx]
+					if seen == nil {
+						seen = make(map[string]struct{}, len(out[idx].Aliases)+len(vuln.Aliases))
+						for _, alias := range out[idx].Aliases {
+							seen[alias] = struct{}{}
+						}
+						aliasesByIdx[idx] = seen
+					}
+					for _, alias := range vuln.Aliases {
+						if _, exists := seen[alias]; !exists {
+							seen[alias] = struct{}{}
+							out[idx].Aliases = append(out[idx].Aliases, alias)
+						}
+					}
+				}
+				out[idx].FixUnknown = out[idx].FixUnknown || vuln.FixUnknown
+				continue
+			}
+			indexByID[vuln.ID] = len(out)
+		}
+		if len(vuln.Aliases) > 0 {
+			vuln.Aliases = append([]string(nil), vuln.Aliases...)
+		}
+		out = append(out, vuln)
+		aliasesByIdx = append(aliasesByIdx, nil)
+	}
+	return out, candidateBuf
+}
+
+func (b *OfflineBundle) QueryBatchReport(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, []OSVPackageAdvisoryOutcome, bool, error) {
+	return b.queryBatchReportWithCache(ctx, pkgs, nil, 0)
+}
+
+func (b *OfflineBundle) queryBatchReportWithCache(ctx context.Context, pkgs []models.PackageInfo, cache *OfflineBundleMatchCache, bundleGen uint64) (map[string][]Vulnerability, []OSVPackageAdvisoryOutcome, bool, error) {
+	if b == nil || len(pkgs) == 0 {
+		return make(map[string][]Vulnerability), nil, false, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return make(map[string][]Vulnerability), nil, false, err
+		}
+	}
+	collision := detectPackageKeyCollision(pkgs)
+	out, err := b.queryBatchWithCache(ctx, pkgs, cache, bundleGen)
+	if err != nil {
+		return out, nil, collision, err
+	}
+	if b.byPackage == nil && len(b.Advisories) > 0 {
+		copyBundle := *b
+		copyBundle.index()
+		b = &copyBundle
+	}
+	type pkgMatch struct {
+		pkg     models.PackageInfo
+		outcome OSVPackageAdvisoryOutcome
+	}
+	seen := make(map[string]struct{}, len(pkgs))
+	matches := make([]pkgMatch, 0, len(pkgs))
+	for _, pkg := range pkgs {
+		if strings.TrimSpace(pkg.Name) == "" {
+			continue
+		}
+		ecosystem := osvEcosystem(pkg)
+		arch := strings.ToLower(strings.TrimSpace(pkg.Arch))
+		tupleKey := osvTupleKey(ecosystem, pkg.Name, pkg.Version, arch)
+		if _, ok := seen[tupleKey]; ok {
+			continue
+		}
+		seen[tupleKey] = struct{}{}
+		matches = append(matches, pkgMatch{
+			pkg: pkg,
+			outcome: OSVPackageAdvisoryOutcome{
+				Name:      pkg.Name,
+				Version:   pkg.Version,
+				Arch:      arch,
+				Ecosystem: ecosystem,
+			},
+		})
+	}
+	outcomes := make([]OSVPackageAdvisoryOutcome, len(matches))
+	var candidateBuf []int
+	for idx, match := range matches {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return out, nil, collision, err
+			}
+		}
+		var vulns []Vulnerability
+		vulns, candidateBuf = b.matchPackageLossless(match.pkg, candidateBuf)
+		outcome := match.outcome
+		outcome.Vulns = cloneVulnerabilities(vulns)
+		outcomes[idx] = outcome
+	}
+	return out, outcomes, collision, nil
+}
+
 func matchBundleAdvisory(advisory models.TriageAdvisory, pkg models.PackageInfo) (Vulnerability, bool) {
 	if strings.TrimSpace(advisory.ID) == "" {
 		return Vulnerability{}, false

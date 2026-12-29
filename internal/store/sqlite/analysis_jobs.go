@@ -59,6 +59,9 @@ func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, host
 	if err != nil {
 		return nil, err
 	}
+	if err := attachSingleHostTagSources(ctx, s.db, &host); err != nil {
+		return nil, err
+	}
 	return &host, nil
 }
 
@@ -104,6 +107,9 @@ func (s *SQLiteStore) RecordHostHeartbeatWithTokenConfirm(ctx context.Context, w
 		}
 		if err != nil {
 			return mapConflict(err)
+		}
+		if err := attachSingleHostTagSources(ctx, conn, &host); err != nil {
+			return err
 		}
 
 		confirmRes, err = persistCredentialConfirmationAuditConn(ctx, conn, workspaceID, hostID, plan, confirm)
@@ -460,6 +466,9 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 		if err != nil {
 			return err
 		}
+		if err := attachSingleHostTagSources(ctx, conn, &updated); err != nil {
+			return err
+		}
 		updatedHost = &updated
 		return nil
 	})
@@ -499,6 +508,9 @@ func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, worksp
 	}
 	if current.Revision != expectedRevision {
 		return nil, nil, store.ErrStaleRevision
+	}
+	if err := attachSingleHostTagSources(ctx, tx, &current); err != nil {
+		return nil, nil, err
 	}
 	if origin == models.OriginSnapshot {
 		if snapshotID == "" || current.LatestSnapshotID != snapshotID {

@@ -801,21 +801,24 @@ func (b *graphBuilder) finalizePath(kind, dedupeKey, title, summary, blastRadius
 	}
 	sort.Strings(remediation)
 
+	priorityScore, priorityVersion, _ := ComputeAttackPathPriority(score, b.host)
 	return models.AttackPath{
-		ID:          "ap_" + Fingerprint(b.hostID, kind, dedupeKey)[:16],
-		HostID:      b.hostID,
-		Hostname:    b.hostname,
-		HostTags:    cloneGraphTags(b.host.Tags),
-		Severity:    severity,
-		Score:       score,
-		Kind:        kind,
-		Title:       title,
-		Summary:     summary,
-		BlastRadius: blastRadius,
-		Nodes:       nodes,
-		Edges:       edges,
-		FindingIDs:  findingIDs,
-		Remediation: remediation,
+		ID:              "ap_" + Fingerprint(b.hostID, kind, dedupeKey)[:16],
+		HostID:          b.hostID,
+		Hostname:        b.hostname,
+		HostTags:        cloneGraphTags(b.host.Tags),
+		Severity:        severity,
+		Score:           score,
+		PriorityScore:   priorityScore,
+		PriorityVersion: priorityVersion,
+		Kind:            kind,
+		Title:           title,
+		Summary:         summary,
+		BlastRadius:     blastRadius,
+		Nodes:           nodes,
+		Edges:           edges,
+		FindingIDs:      findingIDs,
+		Remediation:     remediation,
 	}
 }
 
@@ -2276,6 +2279,9 @@ func sortGraphAttackPaths(paths []models.AttackPath) {
 		if left != right {
 			return left > right
 		}
+		if paths[i].PriorityScore != paths[j].PriorityScore {
+			return paths[i].PriorityScore > paths[j].PriorityScore
+		}
 		if paths[i].Score != paths[j].Score {
 			return paths[i].Score > paths[j].Score
 		}
@@ -2397,7 +2403,11 @@ func BuildAttackPaths(workspaceID string, inputs []GraphHostInput, filter Attack
 		GeneratedAt: now.UTC(),
 		Paths:       []models.AttackPath{},
 	}
-	paths := make([]models.AttackPath, 0)
+	type sortablePath struct {
+		path      models.AttackPath
+		critDelta int
+	}
+	wrapped := make([]sortablePath, 0)
 	for _, input := range inputs {
 		if !graphHostMatches(input, filter.HostID) {
 			continue
@@ -2406,14 +2416,41 @@ func BuildAttackPaths(workspaceID string, inputs []GraphHostInput, filter Attack
 			continue
 		}
 		response.TotalHosts++
+		critDelta := ResolveAssetCriticality(input.Host).Delta
 		for _, path := range newGraphBuilder(input, opts).buildPaths() {
 			if filter.Severity != "" && path.Severity != filter.Severity {
 				continue
 			}
-			paths = append(paths, path)
+			wrapped = append(wrapped, sortablePath{path: path, critDelta: critDelta})
 		}
 	}
-	sortGraphAttackPaths(paths)
+	sort.SliceStable(wrapped, func(i, j int) bool {
+		left := models.SeverityRank(wrapped[i].path.Severity)
+		right := models.SeverityRank(wrapped[j].path.Severity)
+		if left != right {
+			return left > right
+		}
+		if wrapped[i].path.PriorityScore != wrapped[j].path.PriorityScore {
+			return wrapped[i].path.PriorityScore > wrapped[j].path.PriorityScore
+		}
+		if wrapped[i].path.Score != wrapped[j].path.Score {
+			return wrapped[i].path.Score > wrapped[j].path.Score
+		}
+		if wrapped[i].critDelta != wrapped[j].critDelta {
+			return wrapped[i].critDelta > wrapped[j].critDelta
+		}
+		if wrapped[i].path.Hostname != wrapped[j].path.Hostname {
+			return wrapped[i].path.Hostname < wrapped[j].path.Hostname
+		}
+		if wrapped[i].path.Kind != wrapped[j].path.Kind {
+			return wrapped[i].path.Kind < wrapped[j].path.Kind
+		}
+		return wrapped[i].path.ID < wrapped[j].path.ID
+	})
+	paths := make([]models.AttackPath, len(wrapped))
+	for i, item := range wrapped {
+		paths[i] = item.path
+	}
 
 	affected := make(map[string]struct{})
 	for _, path := range paths {

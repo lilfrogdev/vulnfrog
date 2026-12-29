@@ -28,7 +28,12 @@ type scanSSHOptions struct {
 	Target, Identity string
 	Port             int
 	UseSudo          bool
+	IncludeMachineID bool
 	Timeout          time.Duration
+}
+type remoteHostIdentity struct {
+	ObservedHostname string
+	MachineIDRaw     string
 }
 type scanSSHRunner func(ctx context.Context, args []string, maxStdout int) (stdout []byte, stderr string, truncated bool, err error)
 
@@ -76,29 +81,46 @@ func defaultScanSSHRunner(ctx context.Context, args []string, maxStdout int) ([]
 }
 
 const scanSSHScriptTemplate = `@R@
-AGENT_BIN=$(command -v vulnfrog-agent 2>/dev/null || true); [ -x /usr/local/bin/vulnfrog-agent ] && AGENT_BIN=/usr/local/bin/vulnfrog-agent; if [ -n "$AGENT_BIN" ]; then printf '%s\n' '===VF_AGENT_JSON==='; VULNFROG_RETAIN_PROCESS_ARGS=false VULNFROG_ENABLE_EBPF=false r "$AGENT_BIN" scan --json --retain-process-args=false --enable-ebpf=false && exit 0; fi; printf '%s\n' '===VF_FALLBACK===' '===VF_SECTION:HOST==='; printf 'os=%s\nkernel=%s\narch=%s\nhostname=%s\n' "$(uname -s 2>/dev/null)" "$(uname -r 2>/dev/null)" "$(uname -m 2>/dev/null)" "$(hostname 2>/dev/null)"; printf '%s\n' '===VF_SECTION:OS_RELEASE==='; cat /etc/os-release 2>/dev/null || true; printf '\n'; printf '%s\n' '===VF_SECTION:UPTIME==='; cat /proc/uptime 2>/dev/null || true; printf '%s\n' '===VF_SECTION:IPS==='; hostname -I 2>/dev/null || true; if command -v dpkg-query >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_DPKG_QUERY==='; dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\t${Status}\t${source:Package}\t${Origin}\t${Maintainer}\n' 2>/dev/null | head -n 10001; elif [ -r /var/lib/dpkg/status ]; then printf '%s\n' '===VF_SECTION:PKG_DPKG_STATUS==='; head -c 8388609 /var/lib/dpkg/status 2>/dev/null; printf '\n'; elif command -v rpm >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_RPM==='; rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' 2>/dev/null | head -n 10001; elif [ -r /lib/apk/db/installed ]; then printf '%s\n' '===VF_SECTION:PKG_APK_DB==='; head -c 4194305 /lib/apk/db/installed 2>/dev/null; printf '\n'; elif command -v apk >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_APK_LIST==='; apk info -v 2>/dev/null | head -n 10001; fi; printf '%s\n' '===VF_SECTION:PORTS==='; (r ss -H -lntup || r ss -H -lntu || true); printf '%s\n' '===VF_SECTION:SSHD_T==='; (r sshd -T || true); printf '%s\n' '===VF_SECTION:SSHD_CONFIG==='; rd() { if r test -r "$1"; then printf '%s\n' "---FILE:$1---"; r cat "$1" || true; printf '\n'; elif r test -e "$1"; then printf '%s\n' "---UNREADABLE:$1---"; fi; }; rd /etc/ssh/sshd_config; if r test -d /etc/ssh/sshd_config.d; then if [ -r /etc/ssh/sshd_config.d ] && [ -x /etc/ssh/sshd_config.d ]; then i=0; for f in /etc/ssh/sshd_config.d/*.conf; do [ "$f" = '/etc/ssh/sshd_config.d/*.conf' ] && break; if [ "$i" -ge 32 ]; then printf '%s\n' '---TRUNCATED:/etc/ssh/sshd_config.d/*.conf---'; break; fi; rd "$f"; i=$((i+1)); done; else printf '%s\n' '---UNREADABLE:/etc/ssh/sshd_config.d---'; fi; fi; printf '%s\n' '===VF_SECTION:FW_UFW==='; (r ufw status verbose || true); printf '%s\n' '===VF_SECTION:FW_NFT==='; (r nft list ruleset || true) | head -c 524289; printf '\n'; printf '%s\n' '===VF_SECTION:FW_IPTABLES==='; (r iptables -S INPUT || true); (r iptables -S OUTPUT || true); printf '%s\n' '===VF_SECTION:FW_IP6TABLES==='; (r ip6tables -S INPUT || true); (r ip6tables -S OUTPUT || true); printf '%s\n' '===VF_SECTION:FW_FIREWALLD==='; (r firewall-cmd --state || true); printf '%s\n' '===VF_SECTION:PROCS==='; ps -eo pid=,uid=,comm= 2>/dev/null | head -n 501; printf '%s\n' '===VF_SECTION:CONTAINERS==='; (r docker ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Ports}}' || r podman ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Ports}}' || true) | head -n 201; exit 0`
+AGENT_BIN=$(command -v vulnfrog-agent 2>/dev/null || true); [ -x /usr/local/bin/vulnfrog-agent ] && AGENT_BIN=/usr/local/bin/vulnfrog-agent; if [ -n "$AGENT_BIN" ]; then @AGENT_MID@printf '%s\n' '===VF_AGENT_JSON==='; VULNFROG_RETAIN_PROCESS_ARGS=false VULNFROG_ENABLE_EBPF=false r "$AGENT_BIN" scan --json --retain-process-args=false --enable-ebpf=false && exit 0; fi; printf '%s\n' '===VF_FALLBACK===' '===VF_SECTION:HOST==='; printf 'os=%s\nkernel=%s\narch=%s\nhostname=%s\n' "$(uname -s 2>/dev/null)" "$(uname -r 2>/dev/null)" "$(uname -m 2>/dev/null)" "$(hostname 2>/dev/null)"; @FALLBACK_MID@printf '%s\n' '===VF_SECTION:OS_RELEASE==='; cat /etc/os-release 2>/dev/null || true; printf '\n'; printf '%s\n' '===VF_SECTION:UPTIME==='; cat /proc/uptime 2>/dev/null || true; printf '%s\n' '===VF_SECTION:IPS==='; hostname -I 2>/dev/null || true; if command -v dpkg-query >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_DPKG_QUERY==='; dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\t${Status}\t${source:Package}\t${Origin}\t${Maintainer}\n' 2>/dev/null | head -n 10001; elif [ -r /var/lib/dpkg/status ]; then printf '%s\n' '===VF_SECTION:PKG_DPKG_STATUS==='; head -c 8388609 /var/lib/dpkg/status 2>/dev/null; printf '\n'; elif command -v rpm >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_RPM==='; rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' 2>/dev/null | head -n 10001; elif [ -r /lib/apk/db/installed ]; then printf '%s\n' '===VF_SECTION:PKG_APK_DB==='; head -c 4194305 /lib/apk/db/installed 2>/dev/null; printf '\n'; elif command -v apk >/dev/null 2>&1; then printf '%s\n' '===VF_SECTION:PKG_APK_LIST==='; apk info -v 2>/dev/null | head -n 10001; fi; printf '%s\n' '===VF_SECTION:PORTS==='; (r ss -H -lntup || r ss -H -lntu || true); printf '%s\n' '===VF_SECTION:SSHD_T==='; (r sshd -T || true); printf '%s\n' '===VF_SECTION:SSHD_CONFIG==='; rd() { if r test -r "$1"; then printf '%s\n' "---FILE:$1---"; r cat "$1" || true; printf '\n'; elif r test -e "$1"; then printf '%s\n' "---UNREADABLE:$1---"; fi; }; rd /etc/ssh/sshd_config; if r test -d /etc/ssh/sshd_config.d; then if [ -r /etc/ssh/sshd_config.d ] && [ -x /etc/ssh/sshd_config.d ]; then i=0; for f in /etc/ssh/sshd_config.d/*.conf; do [ "$f" = '/etc/ssh/sshd_config.d/*.conf' ] && break; if [ "$i" -ge 32 ]; then printf '%s\n' '---TRUNCATED:/etc/ssh/sshd_config.d/*.conf---'; break; fi; rd "$f"; i=$((i+1)); done; else printf '%s\n' '---UNREADABLE:/etc/ssh/sshd_config.d---'; fi; fi; printf '%s\n' '===VF_SECTION:FW_UFW==='; (r ufw status verbose || true); printf '%s\n' '===VF_SECTION:FW_NFT==='; (r nft list ruleset || true) | head -c 524289; printf '\n'; printf '%s\n' '===VF_SECTION:FW_IPTABLES==='; (r iptables -S INPUT || true); (r iptables -S OUTPUT || true); printf '%s\n' '===VF_SECTION:FW_IP6TABLES==='; (r ip6tables -S INPUT || true); (r ip6tables -S OUTPUT || true); printf '%s\n' '===VF_SECTION:FW_FIREWALLD==='; (r firewall-cmd --state || true); printf '%s\n' '===VF_SECTION:PROCS==='; ps -eo pid=,uid=,comm= 2>/dev/null | head -n 501; printf '%s\n' '===VF_SECTION:CONTAINERS==='; (r docker ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Ports}}' || r podman ps --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Ports}}' || true) | head -n 201; exit 0`
 
 func buildRemoteScanScript(useSudo bool) string {
+	return buildRemoteScanScriptWithOptions(useSudo, false)
+}
+
+func buildRemoteScanScriptWithOptions(useSudo, includeMachineID bool) string {
+	rHelper := `r() { "$@" 2>/dev/null; }`
 	if useSudo {
-		return strings.Replace(scanSSHScriptTemplate, "@R@", `r() { sudo -n "$@" 2>/dev/null || "$@" 2>/dev/null; }`, 1)
+		rHelper = `r() { sudo -n "$@" 2>/dev/null || "$@" 2>/dev/null; }`
 	}
-	return strings.Replace(scanSSHScriptTemplate, "@R@", `r() { "$@" 2>/dev/null; }`, 1)
+	agentMid, fallbackMid := "", ""
+	if includeMachineID {
+		agentMid = `printf '%s\n' '===VF_MACHINE_ID==='; cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || true; printf '\n'; `
+		fallbackMid = `printf '%s\n' '===VF_SECTION:MACHINE_ID==='; cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || true; printf '\n'; `
+	}
+	s := strings.Replace(scanSSHScriptTemplate, "@R@", rHelper, 1)
+	s = strings.Replace(s, "@AGENT_MID@", agentMid, 1)
+	return strings.Replace(s, "@FALLBACK_MID@", fallbackMid, 1)
 }
 func collectRemoteSSH(ctx context.Context, opts scanSSHOptions, runner scanSSHRunner) (models.SnapshotFacts, []string, error) {
+	facts, warnings, _, err := collectRemoteSSHWithIdentity(ctx, opts, runner)
+	return facts, warnings, err
+}
+
+func collectRemoteSSHWithIdentity(ctx context.Context, opts scanSSHOptions, runner scanSSHRunner) (models.SnapshotFacts, []string, remoteHostIdentity, error) {
 	if err := validateScanSSHOptions(opts); err != nil {
-		return models.SnapshotFacts{}, nil, err
+		return models.SnapshotFacts{}, nil, remoteHostIdentity{}, err
 	}
 	if runner == nil {
 		runner = defaultScanSSHRunner
 	}
-	stdout, stderr, truncated, err := runner(ctx, buildScanSSHArgs(opts, buildRemoteScanScript(opts.UseSudo)), maxScanSSHOutputBytes)
+	stdout, stderr, truncated, err := runner(ctx, buildScanSSHArgs(opts, buildRemoteScanScriptWithOptions(opts.UseSudo, opts.IncludeMachineID)), maxScanSSHOutputBytes)
 	if err != nil {
 		if msg := truncateText(strings.TrimSpace(stripANSI(sanitizeTerminal(stderr))), 512); msg != "" {
-			return models.SnapshotFacts{}, nil, fmt.Errorf("remote ssh scan failed: %w: %s", err, msg)
+			return models.SnapshotFacts{}, nil, remoteHostIdentity{}, fmt.Errorf("remote ssh scan failed: %w: %s", err, msg)
 		}
-		return models.SnapshotFacts{}, nil, fmt.Errorf("remote ssh scan failed: %w", err)
+		return models.SnapshotFacts{}, nil, remoteHostIdentity{}, fmt.Errorf("remote ssh scan failed: %w", err)
 	}
-	facts, warnings, err := parseRemoteScanOutput(stdout, opts.Target)
+	facts, warnings, identity, err := parseRemoteScanOutputWithIdentity(stdout, opts.Target)
 	if err == nil && truncated {
 		warnings = append(warnings, "remote ssh scan output truncated")
 		for name, rep := range facts.CollectorReports {
@@ -109,25 +131,84 @@ func collectRemoteSSH(ctx context.Context, opts scanSSHOptions, runner scanSSHRu
 			facts.CollectorReports[name] = rep
 		}
 	}
-	return facts, warnings, err
+	return facts, warnings, identity, err
 }
 func parseRemoteScanOutput(raw []byte, target string) (models.SnapshotFacts, []string, error) {
+	facts, warnings, _, err := parseRemoteScanOutputWithIdentity(raw, target)
+	return facts, warnings, err
+}
+func parseRemoteScanOutputWithIdentity(raw []byte, target string) (models.SnapshotFacts, []string, remoteHostIdentity, error) {
+	identity := remoteHostIdentity{}
 	if _, body, ok := strings.Cut(string(raw), scanSSHFallbackMarker); ok {
-		return parseScanSSHFallback(body, target)
-	} else if _, body, ok := strings.Cut(string(raw), scanSSHAgentMarker); ok {
-		raw = []byte(body)
+		identity.ObservedHostname = parseScanSSHObservedHostname(sectionBody(body, "HOST"))
+		identity.MachineIDRaw = strings.TrimSpace(firstNonEmptySectionLine(sectionBody(body, "MACHINE_ID")))
+		facts, warnings, err := parseScanSSHFallback(body, target)
+		return facts, warnings, identity, err
+	} else if idx := strings.Index(string(raw), scanSSHAgentMarker); idx >= 0 {
+		identity.MachineIDRaw = parseScanSSHAgentMachineID(string(raw[:idx]))
+		raw = []byte(string(raw)[idx+len(scanSSHAgentMarker):])
 	} else if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
-		return models.SnapshotFacts{}, nil, errors.New("unrecognized remote scan output")
+		return models.SnapshotFacts{}, nil, identity, errors.New("unrecognized remote scan output")
 	}
 	var facts models.SnapshotFacts
 	if err := json.Unmarshal(bytes.TrimSpace(raw), &facts); err != nil {
-		return models.SnapshotFacts{}, nil, fmt.Errorf("parse remote agent json: %w", err)
+		return models.SnapshotFacts{}, nil, identity, fmt.Errorf("parse remote agent json: %w", err)
 	}
+	identity.ObservedHostname = strings.TrimSpace(facts.Host.Hostname)
 	if facts.Host.Hostname == "" {
 		_, h, _ := strings.Cut(target, "@")
 		facts.Host.Hostname = briefFirstNonEmpty(h, target)
 	}
-	return facts, normalizeScanFacts(&facts), nil
+	return facts, normalizeScanFacts(&facts), identity, nil
+}
+func sectionBody(body, name string) string {
+	marker := "===VF_SECTION:" + name + "==="
+	start := strings.Index(body, marker)
+	if start < 0 {
+		return ""
+	}
+	rest := body[start+len(marker):]
+	if next := strings.Index(rest, "===VF_SECTION:"); next >= 0 {
+		rest = rest[:next]
+	}
+	return rest
+}
+func firstNonEmptySectionLine(body string) string {
+	for raw := range strings.SplitSeq(body, "\n") {
+		if line := strings.TrimSpace(strings.TrimRight(raw, "\r")); line != "" {
+			return line
+		}
+	}
+	return ""
+}
+func parseScanSSHObservedHostname(body string) string {
+	for raw := range strings.SplitSeq(body, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(strings.TrimRight(raw, "\r")), "="); ok && strings.EqualFold(strings.TrimSpace(k), "hostname") {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+func parseScanSSHAgentMachineID(prefix string) string {
+	lines := strings.Split(strings.ReplaceAll(prefix, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if line == "===VF_MACHINE_ID===" {
+			for j := i + 1; j < len(lines); j++ {
+				if value := strings.TrimSpace(lines[j]); value != "" && value != "===VF_MACHINE_ID===" {
+					return value
+				}
+			}
+			return ""
+		}
+		if rest, ok := strings.CutPrefix(line, "===VF_MACHINE_ID==="); ok {
+			return strings.TrimSpace(rest)
+		}
+	}
+	return ""
 }
 func normalizeScanFacts(facts *models.SnapshotFacts) []string {
 	if facts == nil {
