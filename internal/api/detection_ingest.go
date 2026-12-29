@@ -51,6 +51,11 @@ type backtestRulesResponse struct {
 	Diagnostics []detection.Diagnostic   `json:"diagnostics"`
 }
 
+type rulesHealthResponse struct {
+	Report      detection.HealthReport `json:"report"`
+	Diagnostics []detection.Diagnostic `json:"diagnostics"`
+}
+
 type ingestLogsResponse struct {
 	Format      string   `json:"format"`
 	Accepted    int      `json:"accepted"`
@@ -269,6 +274,177 @@ func (s *Server) handleBacktestRules(w http.ResponseWriter, r *http.Request, p *
 		return
 	}
 	writeJSON(w, http.StatusOK, backtestRulesResponse{
+		Report:      report,
+		Diagnostics: nonNil(diagnostics),
+	})
+}
+
+func (s *Server) handleRulesHealth(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	sem := s.backtestSem
+	if sem == nil {
+		sem = fallbackBacktestSemaphore
+	}
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	default:
+		writeError(w, http.StatusTooManyRequests, "too many concurrent rule health requests")
+		return
+	}
+	var req struct {
+		Format     string `json:"format"`
+		Content    string `json:"content"`
+		Since      string `json:"since"`
+		HostID     string `json:"host_id"`
+		Source     string `json:"source"`
+		MaxEvents  int    `json:"max_events"`
+		MaxSamples int    `json:"max_samples"`
+	}
+	if err := readMaybeGzipJSON(w, r, &req, 1<<20, 1<<20); err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	format, ok := normalizeRuleFormat(req.Format)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "unsupported rule format")
+		return
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		writeError(w, http.StatusBadRequest, "content is required")
+		return
+	}
+	source := detection.CanonicalizeSource(req.Source)
+	if source == "audit" {
+		writeError(w, http.StatusBadRequest, "audit source cannot be backtested")
+		return
+	}
+	rules, diagnostics, engine, err := parseBacktestRules(format, []byte(req.Content))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	hasRuntimePerm := p.HasPermission(models.PermRuntimeRead)
+	needsRuntime := source == "runtime" || source == "ebpf"
+	if !needsRuntime {
+		for _, rule := range rules {
+			if rule.Source == detection.SourceRuntime {
+				needsRuntime = true
+				break
+			}
+		}
+	}
+	if needsRuntime && !hasRuntimePerm {
+		writeError(w, http.StatusForbidden, "forbidden: runtime:read permission required")
+		return
+	}
+	now := s.currentTime().UTC()
+	since, err := parseBacktestSince(req.Since, now)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.MaxEvents < 0 {
+		writeError(w, http.StatusBadRequest, "invalid max_events")
+		return
+	}
+	maxEvents := req.MaxEvents
+	if maxEvents == 0 {
+		maxEvents = defaultBacktestEvents
+	}
+	if maxEvents > maxBacktestMaxEvents {
+		maxEvents = maxBacktestMaxEvents
+	}
+	if req.MaxSamples < 0 {
+		writeError(w, http.StatusBadRequest, "invalid max_samples")
+		return
+	}
+	maxSamples := req.MaxSamples
+	if maxSamples == 0 {
+		maxSamples = defaultBacktestSamples
+	}
+	if maxSamples > maxBacktestSamples {
+		maxSamples = maxBacktestSamples
+	}
+	if s.logStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "log store unavailable")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	hostID := strings.TrimSpace(req.HostID)
+	healthOpts := detection.HealthOptions{
+		Backtest: detection.BacktestOptions{
+			Since:              since,
+			HostID:             hostID,
+			Source:             source,
+			AllowRuntimeEvents: hasRuntimePerm,
+			MaxEvents:          maxEvents,
+			MaxSamplesPerRule:  maxSamples,
+		},
+		Now: now,
+	}
+	if s.store != nil {
+		policy, err := s.loadWorkspacePolicy(ctx, p.WorkspaceID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load policy")
+			return
+		}
+		healthOpts.RuntimeAllowlist = policy.RuntimeAllowlist
+		acceptances, err := s.store.ListRiskAcceptances(ctx, p.WorkspaceID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load risk acceptances")
+			return
+		}
+		healthOpts.RiskAcceptances = acceptances
+		coverages, err := s.store.ListWorkspaceRiskAcceptanceCoverages(ctx, p.WorkspaceID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load risk acceptance coverages")
+			return
+		}
+		healthOpts.RiskAcceptanceCoverages = coverages
+		suppressions, err := s.store.ListSuppressions(ctx, p.WorkspaceID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load suppressions")
+			return
+		}
+		healthOpts.ManualSuppressions = suppressions
+		hasActiveAcceptance := false
+		for _, acceptance := range acceptances {
+			if acceptance.Status == models.RiskAcceptanceStatusActive && acceptance.RevokedAt == nil && acceptance.ExpiresAt.After(now) {
+				hasActiveAcceptance = true
+				break
+			}
+		}
+		hasActiveManualSuppression := false
+		for _, suppression := range suppressions {
+			if suppression.ExpiresAt == nil || suppression.ExpiresAt.After(now) {
+				hasActiveManualSuppression = true
+				break
+			}
+		}
+		if hasActiveAcceptance || hasActiveManualSuppression {
+			findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: hostID})
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "unable to load findings")
+				return
+			}
+			healthOpts.WorkspaceFindings = findings
+		}
+	}
+	report, err := detection.EvaluateHealthLogStore(ctx, engine, s.logStore, p.WorkspaceID, healthOpts)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeError(w, http.StatusGatewayTimeout, "rule health analysis timed out")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "unable to evaluate rule health")
+		return
+	}
+	writeJSON(w, http.StatusOK, rulesHealthResponse{
 		Report:      report,
 		Diagnostics: nonNil(diagnostics),
 	})

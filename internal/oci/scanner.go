@@ -14,11 +14,15 @@ const maxQueryBatchSize = 256
 
 func EvaluatePackages(ctx context.Context, meta ImageMetadata, pkgs []ImagePackage, removed []ImagePackage, opts ScanOptions) (ScanReport, error) {
 	limits := normalizeLimits(opts.Limits)
-	return evaluatePackages(ctx, meta, pkgs, removed, opts, limits, false, nil)
+	return evaluatePackages(ctx, meta, pkgs, removed, opts, limits, false, nil, false)
 }
 
 func evaluateExtracted(ctx context.Context, extracted extractResult, opts ScanOptions, limits ExtractLimits) (ScanReport, error) {
-	return evaluatePackages(ctx, extracted.meta, extracted.pkgs, extracted.removed, opts, limits, extracted.partial, extracted.warnings)
+	return evaluatePackages(ctx, extracted.meta, extracted.pkgs, extracted.removed, opts, limits, extracted.partial, extracted.warnings, extracted.digestVerified)
+}
+
+func evaluateInventory(ctx context.Context, inv ExtractedInventory, opts ScanOptions, limits ExtractLimits) (ScanReport, error) {
+	return evaluatePackages(ctx, inv.Meta, inv.Packages, inv.RemovedPackages, opts, limits, inv.Partial, inv.Warnings, inv.DigestVerified)
 }
 
 type queryEntry struct {
@@ -28,7 +32,7 @@ type queryEntry struct {
 	key      string
 }
 
-func evaluatePackages(ctx context.Context, meta ImageMetadata, pkgs []ImagePackage, removed []ImagePackage, opts ScanOptions, limits ExtractLimits, initialPartial bool, initialWarnings []string) (ScanReport, error) {
+func evaluatePackages(ctx context.Context, meta ImageMetadata, pkgs []ImagePackage, removed []ImagePackage, opts ScanOptions, limits ExtractLimits, initialPartial bool, initialWarnings []string, digestVerified bool) (ScanReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -46,6 +50,12 @@ func evaluatePackages(ctx context.Context, meta ImageMetadata, pkgs []ImagePacka
 		Complete:        true,
 		Packages:        []ImagePackage{},
 		Vulnerabilities: []ImageVulnerability{},
+		FindingOrigin:   FindingOriginOCIImage,
+		DigestVerified:  digestVerified,
+		Limitations: []string{
+			"OCI image findings represent immutable image layers (finding_origin=oci_image), not live host or container filesystem observations.",
+			"Lockfile entries do not prove runtime module loading, and package.json ranges do not establish installed versions.",
+		},
 	}
 	seenWarnings := map[string]struct{}{}
 	warn := func(msg string) {
@@ -281,6 +291,7 @@ func evaluatePackages(ctx context.Context, meta ImageMetadata, pkgs []ImagePacka
 				LayerIndex:        audit.pkg.LayerIndex,
 				LayerDigest:       audit.pkg.LayerDigest,
 				DeletedByWhiteout: audit.pkg.DeletedByWhiteout,
+				FindingOrigin:     FindingOriginOCIImage,
 			}
 			finding.Aliases = uniqueStrings(sanitizeTextList(vuln.Aliases, 128, 128))
 			var cveIDs []string

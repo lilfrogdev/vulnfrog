@@ -148,7 +148,7 @@ func applyUploaderStatus(out *ingestCLIOutput, up *ingestUploader) {
 
 func (a *cliApp) cmdIngest(args []string, g globalFlags) int {
 	p := a.newParser("ingest", &g)
-	formatFlag := p.fs.String("format", "", "log format: syslog, cef, leef, json, otlp, or datadog-s3")
+	formatFlag := p.fs.String("format", "", "log format: syslog, cef, leef, json, otlp, datadog-s3, dns, or suricata (Alderson and OpenHack presets remain gated on confirmed source-version schemas)")
 	input := p.fs.String("input", "", "input file, directory, or - for stdin")
 	hostID := p.fs.String("host", "", "host ID to attribute ingested events to")
 	hostname := p.fs.String("hostname", "", "hostname to attribute ingested events to")
@@ -159,11 +159,11 @@ func (a *cliApp) cmdIngest(args []string, g globalFlags) int {
 		return code
 	}
 	if len(pos) > 0 || strings.TrimSpace(*formatFlag) == "" || strings.TrimSpace(*input) == "" {
-		return a.usagef("usage: vulnfrog ingest --format syslog|cef|leef|json|otlp|datadog-s3 --input path-or-stdin [--host id] [--hostname name] [--source src] [--dry-run] [--json]")
+		return a.usagef("usage: vulnfrog ingest --format syslog|cef|leef|json|otlp|datadog-s3|dns|suricata --input path-or-stdin [--host id] [--hostname name] [--source src] [--dry-run] [--json] (Alderson and OpenHack presets remain gated on confirmed source-version schemas)")
 	}
 	format, err := ingest.ParseFormat(*formatFlag)
 	if err != nil || format == ingest.FormatCanonical {
-		return a.usagef("unsupported --format %q (use syslog, cef, leef, json, otlp, or datadog-s3)", *formatFlag)
+		return a.usagef("unsupported --format %q (use syslog, cef, leef, json, otlp, datadog-s3, dns, or suricata)", *formatFlag)
 	}
 	if strings.TrimSpace(*source) != "" && ingest.IsReservedSource(*source) {
 		return a.errf("ingest: reserved log source %q", *source)

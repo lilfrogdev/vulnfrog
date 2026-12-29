@@ -20,6 +20,8 @@ const (
 	FormatOTLP      Format = "otlp"
 	FormatDatadogS3 Format = "datadog-s3"
 	FormatCanonical Format = "canonical"
+	FormatDNS       Format = "dns"
+	FormatSuricata  Format = "suricata"
 )
 
 const (
@@ -79,6 +81,10 @@ func ParseFormat(raw string) (Format, error) {
 		return FormatDatadogS3, nil
 	case string(FormatCanonical):
 		return FormatCanonical, nil
+	case string(FormatDNS), "dns-jsonl", "adguard", "coredns", "systemd-resolved":
+		return FormatDNS, nil
+	case string(FormatSuricata), "suricata-eve", "eve":
+		return FormatSuricata, nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedFormat, raw)
 	}
@@ -146,6 +152,10 @@ func Parse(format Format, r io.Reader, opts ParseOptions) (ParseResult, error) {
 		err = parseOTLPData(ctx, data)
 	case FormatCanonical:
 		err = parseCanonicalData(ctx, data)
+	case FormatDNS:
+		err = parseDNSData(ctx, data)
+	case FormatSuricata:
+		err = parseSuricataData(ctx, data)
 	default:
 		err = fmt.Errorf("%w: %q", ErrUnsupportedFormat, string(f))
 	}
@@ -183,6 +193,10 @@ func (c *parseContext) defaultSource() string {
 		return "otlp"
 	case FormatDatadogS3:
 		return "datadog"
+	case FormatDNS:
+		return "dns"
+	case FormatSuricata:
+		return "suricata"
 	default:
 		return "external"
 	}
