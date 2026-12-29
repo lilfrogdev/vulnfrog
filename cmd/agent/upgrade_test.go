@@ -818,6 +818,7 @@ func TestUpgradeSelfHostedPrimaryAnd404Fallback(t *testing.T) {
 func TestUpgradeUnsignedHubMirrorFailsClosed(t *testing.T) {
 	stubAgentUpgradeHooks(t)
 	isolateUpgradeEnv(t)
+	agentUpgradeCurrentVersion = "v0.20.0"
 	asset := upgradeAssetName()
 	binary := testAgentBinary(t)
 	var binaryHits int32

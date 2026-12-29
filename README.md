@@ -92,27 +92,28 @@ Follow https://vulnfrog.com/setup.md to deploy Vulnfrog and enroll my servers.
 ```
 
 - **Windows CLI:** `irm https://vulnfrog.com/install.ps1 | iex`
-- **Kubernetes:** `helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog --version 0.5.0 -f values.yaml` (see the [Helm guide](docs/distribution/helm.md) for required secrets and node token setup)
+- **Kubernetes:** `helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog --version 0.6.0 -f values.yaml` (see the [Helm guide](docs/distribution/helm.md) for required secrets and node token setup)
 - **MCP clients (12 supported):** `claude`, `codex`, `opencode`, `antigravity`, `pi`, `t3-code`, `hermes`, `openclaw`, `cursor`, `windsurf`, `cline`, and `zed`
 
 ## What It Catches
 
 | Area | What Vulnfrog Ships |
 | --- | --- |
-| **Doors left open** | Connects open ports, `ufw`/`nftables`/`iptables`, SSH, Docker/Podman containers, loaded libraries, and drift into ranked attack paths |
+| **Doors left open** | Connects open ports, `ufw`/`nftables`/`iptables`, SSH, Docker/Podman containers, loaded libraries, and drift into ranked attack paths; read-only Kubernetes scanning covers K8S-001..010 and audit rules K8S-AUDIT-001..006, and native OCI scanning covers Registry v2 and local archives |
 | **Known bugs** | Flags actively exploited CVEs via OSV, CISA KEV, and EPSS with reachability verdicts, exact fix versions, CI `scan-gate` checks with workspace policy defaults and expiring exact-match exceptions, and signed offline bundles with multi-key ECDSA P-256 keyrings (1 to 16 keys) and optional `offline_bundle_max_age` freshness enforcement |
-| **Attacks in progress & tripwires** | Pure-Go Linux CO-RE eBPF sensor (no C or clang toolchain) catches reverse shells, container escapes, crypto miners, fileless execution, and privilege escalations live, alongside hash-only FIM and decoy canary files |
+| **Attacks in progress & tripwires** | Pure-Go Linux CO-RE eBPF sensor (no C or clang toolchain) catches reverse shells, container escapes, crypto miners, fileless execution, and privilege escalations live, alongside hash-only FIM and decoy canary files; custom detection rules import Sigma and Falco with shadow replay, universal ingest accepts Syslog/CEF/LEEF/JSONL/OTLP and local Datadog archives, and `vulnfrog migrate wazuh` produces a read-only Wazuh migration plan |
 | **Verified fixes & cases** | Groups related findings into host-scoped remediation cases, verifies fixes against fresh post-change evidence, and writes ECDSA P-256 signed closure proofs |
-| **Broken locks & audit paperwork** | Catches expiring certs, weak TLS ciphers, and post-quantum gaps (split KEX, signatures, and libraries) with independent inbound/outbound TLS minimum versions (`1.2` default, `1.3` optional) alongside hybrid ML-KEM key exchange, exports CycloneDX 1.6 CBOMs, and maps servers to 19 NIST 800-53 Rev 5 controls, FedRAMP, STIG, configurable ConMon remediation SLAs, OSCAL 1.1.2, and POA&M CSV |
-| **Built for your agents** | Native Streamable HTTP `/mcp`, zero-`npx` stdio bridge (`vulnfrog mcp`), MCP tools, prompts, Resources, live **MCP Events (`SEP-3415`)**, scoped host-tag/category alert and wakeup routing, `--prompt-file` runbooks, declarative `vulnfrog config export\|validate\|apply`, and 15-minute case-scoped read-only agent wakeups |
+| **Broken locks & audit paperwork** | Catches expiring certs, weak TLS ciphers, and post-quantum gaps (split KEX, signatures, and libraries) with independent inbound/outbound TLS minimum versions (`1.2` default, `1.3` optional) alongside hybrid ML-KEM key exchange, exports CycloneDX 1.6 CBOMs, maps servers to 19 NIST 800-53 Rev 5 controls, FedRAMP, STIG, configurable ConMon remediation SLAs, OSCAL 1.1.2, and POA&M CSV, and adds seven multi-framework packs (`cis_ubuntu`, `cis_rhel`, `cis_debian`, `soc2`, `iso27001`, `pci_dss_v4`, `hipaa`), signed Continuous Evidence Packs, a Fleet Crypto Asset Graph, and HNDL migration planning (`cnsa_2_0`, `nist_ir_8547`, `eu_dora`) |
+| **Built for your agents** | Native Streamable HTTP `/mcp`, zero-`npx` stdio bridge (`vulnfrog mcp`), exactly 38 MCP tools, prompts, Resources, live **MCP Events (`SEP-3415`)**, scoped host-tag/category alert and wakeup routing, `--prompt-file` runbooks, declarative `vulnfrog config export\|validate\|apply`, OCSF v1.3.0 SIEM export (Splunk HEC, Sentinel, Google SecOps, Datadog, Elastic, Syslog-CEF), bidirectional Jira/GitHub/GitLab/Linear/ServiceNow ticketing with signed Slack/Teams ChatOps, and 15-minute case-scoped read-only agent wakeups |
 
 ## Security Invariants
 
 > [!NOTE]
 > - **The agent cannot modify your servers.** `vulnfrog-agent` is strictly read-only and outbound-only (HTTPS in production). It takes no remote commands, opens no listening ports, and never modifies host configs or workloads (its systemd unit enforces `ProtectSystem=strict` with writes limited to its own state directory, `/var/lib/vulnfrog-agent`).
 > - **Your data stays on your infrastructure.** Posture metadata, cases, FIM baselines, RBAC, and SHA-256 audit chain headers live in SQLite (with a transient delivery outbox scrubbed as soon as audit records flush). Raw security logs and runtime events never enter SQLite; they go straight to local Parquet, S3, or ClickHouse. There is zero vendor telemetry or SaaS phone-home; by default, the server sends installed package names, versions, and ecosystems to `api.osv.dev` for CVE matching and fetches CISA KEV and FIRST EPSS catalogs, and `airgap_mode: true` disables all outbound advisory lookups in favor of signed offline bundles.
-> - **Governance changes are audited and attributable.** OAuth 2.1 (PKCE and Device Flow), OIDC SSO (Okta, Entra ID, Google, Keycloak, Authentik), multi-workspace RBAC, and a SHA-256 hash-chained governance audit trail across REST, MCP, SSO, and declarative writes (`vulnfrog audit verify`). High-impact lifecycle operations such as workspace deletion and host token rotation commit their governance chain entries atomically in the same database transaction, while standard writes append audit records after commit and log delivery errors rather than rolling back the mutation. Host agent credentials rotate through bounded overlapping dual-token generations (`vulnfrog hosts token-status`, `rotate-token`, `revoke-token`), and `hosts:rotate-token` is excluded from Fleet Operator.
-> - **Verifiable supply chain and FIPS 140-3 crypto.** Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247) with FIPS 140-3 mode enabled by default; CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of Vulnfrog itself. Releases ship reproducible `CGO_ENABLED=0` binaries, multi-arch GHCR images, OCI Helm charts, CycloneDX 1.6 SBOMs, optional OpenVEX when reviewed statements apply, Cosign signatures, and SLSA v1.0 Build L2 provenance.
+> - **Governance changes are audited and attributable.** OAuth 2.1 (PKCE and Device Flow), OIDC SSO (Okta, Entra ID, Google, Keycloak, Authentik), native SAML 2.0 single sign-on, SCIM 2.0 provisioning and deprovisioning, multi-workspace RBAC, and a SHA-256 hash-chained governance audit trail across REST, MCP, SSO, SCIM, and declarative writes (`vulnfrog audit verify`). High-impact lifecycle operations such as workspace deletion and host token rotation commit their governance chain entries atomically in the same database transaction, while standard writes append audit records after commit and log delivery errors rather than rolling back the mutation. Host agent credentials rotate through bounded overlapping dual-token generations (`vulnfrog hosts token-status`, `rotate-token`, `revoke-token`), and `hosts:rotate-token` is excluded from Fleet Operator.
+> - **Verifiable supply chain and FIPS 140-3 crypto.** Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247) with FIPS 140-3 mode enabled by default; CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of Vulnfrog itself. Releases ship reproducible `CGO_ENABLED=0` binaries with exactly 7 direct Go dependencies (`github.com/cilium/ebpf`, `github.com/parquet-go/parquet-go`, `golang.org/x/crypto`, `golang.org/x/sys`, `golang.org/x/term`, `gopkg.in/yaml.v3`, `modernc.org/sqlite`), multi-arch GHCR images, OCI Helm charts (chart `0.6.0`), CycloneDX 1.6 SBOMs, Cosign signatures, and SLSA v1.0 Build L2 provenance. Release `security/vex.json` has 0 statements in `v0.21.0`, so no release `.openvex.json` asset is emitted; workspace risk acceptance separately exports and imports workspace OpenVEX v0.2.0 documents.
+> - **Pinned upgrades and data model.** The SQLite schema is `v25`. Opt-in agent auto-upgrade runs from a separate `vulnfrog-agent-upgrade.service`/`.timer` disabled by default, verifies Cosign or ECDSA P-256 release signatures fail-closed, enforces anti-downgrade and automatic rollback, and treats the Hub as an untrusted mirror; `vulnfrog status` and `vulnfrog hosts --filter drift` expose version drift.
 > - **Public trust documents.** The permanent Apache-2.0 covenant, threat model, and trust resources are published in [CORE-COMMITMENT.md](CORE-COMMITMENT.md), [THREAT_MODEL.md](THREAT_MODEL.md), and [vulnfrog.com/trust](https://vulnfrog.com/trust).
 
 ## Common Commands
@@ -129,8 +130,24 @@ vulnfrog cases list --state open        # open remediation cases and verificatio
 vulnfrog cases proofs <case-id>         # list signed ECDSA P-256 remediation proofs
 vulnfrog triage CVE-2024-6387 --json    # reachability, KEV, and EPSS verdict
 vulnfrog scan-gate --input trivy.sarif  # CI policy gate with optional live correlation
+vulnfrog rules validate --file rules.yaml              # validate custom detection rules
+vulnfrog rules import sigma --file sigma.yaml           # import Sigma rules
+vulnfrog ingest --format syslog --input ./auth.log --dry-run  # parse or upload logs/archive
+vulnfrog migrate wazuh --url https://wazuh:55000 --user api  # read-only Wazuh migration plan
+vulnfrog crypto graph --tag env=prod    # Fleet Crypto Asset Graph
+vulnfrog crypto plan --policy cnsa_2_0  # HNDL migration plan (cnsa_2_0|nist_ir_8547|eu_dora)
 vulnfrog crypto cbom --tag env=prod     # CycloneDX 1.6 CBOM and PQC posture
+vulnfrog compliance frameworks          # list multi-framework catalogs
+vulnfrog compliance evidence-pack --out evidence.tar.gz  # Continuous Evidence Pack (signed when key configured)
 vulnfrog compliance poam --out poam.csv # formula-safe POA&M export
+vulnfrog k8s scan --kubeconfig ~/.kube/config         # read-only Kubernetes posture
+vulnfrog oci scan registry.example.com/app:1.0        # native OCI image scan
+vulnfrog export ocsf --out findings.json               # OCSF v1.3.0 export
+vulnfrog tickets integrations list                     # Jira/GitHub/GitLab/Linear/ServiceNow
+vulnfrog risk accept --target-type cve --target CVE-2024-6387 --owner security@example.com \
+  --justification-code vulnerable_code_not_present --justification "not in execute path" --expires-at 2027-01-31T00:00:00Z
+vulnfrog saml list                                     # SAML 2.0 SSO providers
+vulnfrog scim tokens list                              # SCIM 2.0 provisioning tokens
 vulnfrog audit verify                   # verify SHA-256 governance audit chain
 vulnfrog hosts rotate-token <host-id> --token-out ./new.token  # overlapping dual-token rotation
 vulnfrog doctor                         # end-to-end health, auth, and /mcp checks
@@ -142,10 +159,11 @@ vulnfrog doctor                         # end-to-end health, auth, and /mcp chec
 | --- | --- |
 | [Quickstart](docs/QUICKSTART.md) | 5-minute setup (`https://vulnfrog.com/setup.md`) |
 | [Setup & Deployment](docs/SETUP.md) | Local, VPS SSH, ACME/Tailscale/Caddy, Docker, Helm, Ansible, enrollment, and upgrades |
-| [Authentication](docs/AUTHENTICATION.md) | OAuth 2.1, Device Flow, OIDC SSO, RBAC, and workspaces |
-| [Detection & Compliance](docs/DETECTION_AND_COMPLIANCE.md) | Attack paths, eBPF, FIM, CVE/KEV/EPSS, NIST 800-53, and CBOM/PQC |
+| [Authentication](docs/AUTHENTICATION.md) | OAuth 2.1, Device Flow, OIDC SSO, SAML 2.0 SSO, SCIM 2.0, RBAC, and workspaces |
+| [Detection & Compliance](docs/DETECTION_AND_COMPLIANCE.md) | Attack paths, eBPF, FIM, CVE/KEV/EPSS, custom detection/Sigma/Falco, multi-framework compliance, risk acceptance/OpenVEX, and CBOM/PQC |
+| [Migration Guide](docs/migration/wazuh-falco-datadog.md) | Moving from Wazuh 4.x, Falco shadow import, and exiting Datadog Cloud Security |
 | [Remediation & Cases](docs/remediation/cases-and-verified-remediation.md) | Case lifecycle, verified remediation predicates, signed proofs, maintenance windows, and case-scoped wakeups |
-| [Operations](docs/OPERATIONS.md) | Parquet/S3/ClickHouse, declarative YAML, alerts, Prometheus `/metrics`, and signed offline bundles |
+| [Operations](docs/OPERATIONS.md) | Parquet/S3/ClickHouse, universal log ingest, OCSF SIEM export, ticketing/ChatOps, K8s/OCI scanning, declarative YAML, alerts, Prometheus `/metrics`, and signed offline bundles |
 | [Security & Supply Chain](docs/SECURITY_AUDIT.md) | Security invariants, FIPS 140-3, reproducible builds, and supply-chain verification |
 | [Distribution Guides](docs/distribution/README.md) | Helm chart, `vulnfrog-agent` image, `vps-web` profile, 12 MCP clients, Ansible role, and Homebrew formula |
 | [Evidence & Benchmarks](docs/evidence/README.md) | Reachability bounds, external scan ingestion, CBOM evidence, egress proof, and benchmark harness |

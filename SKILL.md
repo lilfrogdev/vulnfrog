@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog Server over Streamable HTTP MCP (OAuth 2.1, OIDC SSO, or API key) using built-in prompts, resources, and host tags. Review Linux exposure, attack paths, SSH/firewall/Docker/TLS posture, fleet inventory, CVE/KEV/EPSS exploitability, NIST 800-53 Rev 5 and FedRAMP readiness with custom ConMon SLAs, drift, security logs, SHA-256 governance audit chains, FIM, fapolicyd, CycloneDX 1.6 CBOM and CNSA 2.0 PQC posture, and CO-RE eBPF runtime and agentic-attack detection. Export POA&M/OSCAL; manage suppressions, tag/category-scoped alerts and agent wakeups (`--prompt-file` runbooks), canary traps, pairing, enrollment, declarative `vulnfrog config`, and RBAC; and use zero-setup `vulnfrog scan`, remediation cases with ECDSA P-256 closure proofs, maintenance windows, `vulnfrog scan-gate`, dual-token agent rotation, TLS 1.3 minima, and multi-key offline bundles.
+description: Query and triage a self-hosted Vulnfrog Server (v0.21.0) over Streamable HTTP MCP (OAuth 2.1, OIDC/SAML SSO, or API key) using built-in prompts, resources, and exact 38 MCP tools. Review Linux and Kubernetes exposure, attack paths, SSH/firewall/Docker/TLS posture, CVE/KEV/EPSS triage, multi-framework compliance (NIST 800-53/FedRAMP/STIG/CIS/SOC 2/ISO 27001/PCI-DSS v4/HIPAA) with evidence packs, Fleet Crypto Asset Graph and CycloneDX 1.6 CBOM/PQC posture, SHA-256 governance audit chains, FIM, fapolicyd, and CO-RE eBPF runtime detection. Use the CLI for zero-setup scans, remediation cases with ECDSA P-256 proofs, CI scan-gate, k8s/oci scans, custom YAML/Sigma/Falco validation and backtesting, universal log ingest, Wazuh migration planning, OCSF SIEM export, ticketing, SCIM 2.0, risk acceptance/OpenVEX, declarative config, dual-token rotation, and opt-in pinned auto-upgrade.
 ---
 
 # Vulnfrog
@@ -12,7 +12,7 @@ configuration, Docker posture, host packages, container-interior packages,
 active services, running processes, TLS certificates, compliance posture
 (FIPS 140-3, auditd, AppArmor/SELinux, sysctls, SSH crypto, accounts, time sync,
 automatic updates), SHA-256 file integrity baselines, opt-in Linux CO-RE eBPF
-runtime detection telemetry, and — when log shipping is opted in — security log
+runtime detection telemetry, and - when log shipping is opted in - security log
 events. Runtime telemetry covers reverse shells, container escapes, fileless
 `memfd` execution, credential access, crypto miners, unexpected privilege
 escalation, suspicious daemon outbound connections, behavioral agentic attack
@@ -26,9 +26,23 @@ Rev 5 controls, ConMon remediation SLAs, and OSCAL/POA&M exports, plus a
 queryable security log / runtime event / governance audit archive and a fleet
 posture score.
 
+Vulnfrog v0.21.0 also ships read-only Kubernetes posture/audit scanning and
+native OCI image scanning, custom detection rules with Sigma/Falco import and
+shadow replay, universal log ingest (Syslog/CEF/LEEF/JSONL/OTLP) and local
+Datadog archive import, a read-only Wazuh migration planner, seven
+multi-framework compliance catalogs, signed Continuous Evidence Packs, a Fleet
+Crypto Asset Graph with HNDL migration planning, OCSF v1.3.0 SIEM export,
+bidirectional ticketing and signed Slack/Teams ChatOps, native SAML 2.0 SSO and
+SCIM 2.0 provisioning, owned risk acceptance with workspace OpenVEX
+export/import, and opt-in cryptographically pinned agent auto-upgrade with Hub
+mirroring. All of it is 100% Apache-2.0 Core; the MCP tool surface remains
+exactly 38 tools.
+
 Use this skill when the user asks about server exposure, security findings, host
 drift, hardening, SSH brute-force or firewall activity, runtime compromise or
-suspicious process activity, tampering with critical files, or Vulnfrog itself.
+suspicious process activity, tampering with critical files, Kubernetes/OCI
+posture, detection-rule migration, Datadog/Wazuh/Falco migration, compliance
+evidence, or Vulnfrog itself.
 
 ## Connect
 
@@ -71,14 +85,18 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   `<server-url>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. OAuth 2.1 refresh
   runs under a cross-process lock, so concurrent agents never reuse a rotated
   refresh token and trigger revocation. No `npx`, no browser tab spam; sign in
-  once with `vulnfrog login <server-url>` — add `--read-only` to request a
+  once with `vulnfrog login <server-url>` - add `--read-only` to request a
   `*:read` token, or `--scope` to pin granular permissions.
-- **OIDC SSO (v0.10.3).** If the server has `server.oidc` enabled, the same
-  consent and device pages also show a **Continue with \<DisplayName\>** button.
-  SSO minted tokens use the same OAuth 2.1 flows, workspace pinning, and RBAC
+- **OIDC/SAML SSO.** If the server has `server.oidc` enabled, the same consent
+  and device pages also show a **Continue with \<DisplayName\>** button. SSO
+  minted tokens use the same OAuth 2.1 flows, workspace pinning, and RBAC
   intersection as password login; no client-side change is needed. The CLI's
   `vulnfrog login` picks the button up automatically, and `vulnfrog doctor`
-  reports whether SSO is enabled and the configured display name.
+  reports whether SSO is enabled and the configured display name. Native
+  workspace-bound SAML 2.0 SSO is separate (`vulnfrog saml list|add|delete|metadata`,
+  `/auth/saml/{id}/login|acs|metadata`) and SCIM 2.0 provisioning uses
+  `vulnfrog scim tokens|mappings` with hashed workspace bearer tokens. Both
+  add no MCP tools.
 - **API-key fallback.** Mint a scoped key with `vulnfrog server init` or
   `vulnfrog server key create --name <name> --scopes read,write` and send
   `Authorization: Bearer <API_KEY>`. `--scopes` accepts legacy scopes (`read`,
@@ -103,7 +121,7 @@ suspicious process activity, tampering with critical files, or Vulnfrog itself.
   schemas are authoritative; parameter names below are the common contract.
   `onboard_workspace`, `add_server`, `setup_alerts_and_wakeups`, and
   `triage_fleet` are **MCP prompts** (`prompts/list` / `prompts/get`), **not**
-  tools in `tools/list` — never call `onboard_workspace` via `tools/call`. If the
+  tools in `tools/list` - never call `onboard_workspace` via `tools/call`. If the
   host client does not expose MCP prompts, follow the workflow directly using the
   MCP tools (`get_fleet_overview`, `list_hosts`, `get_policy`, etc.).
 
@@ -145,7 +163,7 @@ Antigravity (`~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json`):
 }
 ```
 
-T3 Code (shared across Antigravity, Pi, OpenCode, Claude, and Codex sessions — register via **Settings -> MCP Servers** or call `t3_mcp_server_update` instead of editing provider-local config files or `settings.json`; sign in once with `vulnfrog login <server-url>`):
+T3 Code (shared across Antigravity, Pi, OpenCode, Claude, and Codex sessions - register via **Settings -> MCP Servers** or call `t3_mcp_server_update` instead of editing provider-local config files or `settings.json`; sign in once with `vulnfrog login <server-url>`):
 
 ```json
 {
@@ -280,6 +298,43 @@ vulnfrog crypto
 vulnfrog crypto --tag env=prod --json
 vulnfrog crypto --host prod-api-1 --json
 vulnfrog crypto cbom --output cbom.json             # CycloneDX 1.6 CBOM
+vulnfrog crypto graph --tag env=prod                # Fleet Crypto Asset Graph
+vulnfrog crypto plan --policy cnsa_2_0              # HNDL migration plan (also nist_ir_8547, eu_dora)
+vulnfrog compliance frameworks                      # 7 multi-framework catalogs
+vulnfrog compliance evaluate --framework soc2 --tag env=prod
+vulnfrog compliance evidence-pack --out evidence.tar.gz --frameworks soc2,iso27001
+vulnfrog compliance verify-pack evidence.tar.gz --pubkey signing.pub.pem
+vulnfrog rules validate --file ./rules.yaml
+vulnfrog rules import sigma --file ./sigma.yaml --out ./vulnfrog-rules.yaml
+vulnfrog rules import falco --file ./falco_rules.yaml --shadow --events ./events.jsonl --out ./vulnfrog-rules.yaml
+vulnfrog rules backtest --file ./rules.yaml --events ./events.jsonl
+vulnfrog ingest --format syslog --input ./auth.log --dry-run
+vulnfrog ingest --format datadog-s3 --input ./datadog-archive/ --dry-run
+vulnfrog migrate wazuh --url https://wazuh.example:55000 --user api --out-dir ./wazuh-migration
+vulnfrog k8s scan --kubeconfig ~/.kube/config --audit-log ./audit.jsonl
+vulnfrog k8s audit --file ./audit.jsonl
+vulnfrog oci scan registry.example.com/team/app:1.0 --platform linux/amd64
+vulnfrog export ocsf --types finding,runtime,case,compliance --format ndjson --out ocsf.ndjson
+vulnfrog export sinks list
+vulnfrog export dispatch --types finding --sink-id <sink-id>
+vulnfrog tickets integrations list
+vulnfrog tickets sync --integration-id <id> --entity-type case --entity-id <case-id>
+vulnfrog tickets pull <link-id>
+vulnfrog tickets sync-proof <case-id>
+vulnfrog saml list
+vulnfrog saml add --name "Corp IdP" --sp-entity-id https://vulnfrog.example.com/saml --idp-metadata ./idp.xml
+vulnfrog saml metadata <provider-id> --out sp-metadata.xml
+vulnfrog saml delete <provider-id>
+vulnfrog scim tokens list
+vulnfrog scim tokens create --name okta --expires-days 30
+vulnfrog scim tokens revoke <token-id>
+vulnfrog scim mappings list
+vulnfrog scim mappings set <group-id> --role member
+vulnfrog risk list
+vulnfrog risk accept --target-type cve --target CVE-2024-6387 --owner security@example.com --vex-status not_affected --justification-code vulnerable_code_not_present --justification "not in execute path" --expires-at 2027-01-31T00:00:00Z
+vulnfrog risk revoke <acceptance-id> --reason "mitigated"
+vulnfrog risk vex export --out workspace.openvex.json
+vulnfrog risk vex import --file workspace.openvex.json --owner security@example.com --expires-at 2027-01-31T00:00:00Z
 vulnfrog cases list
 vulnfrog cases show CASE-ID
 vulnfrog cases link-change CASE-ID --phase deployed --kind deployment \
@@ -320,10 +375,19 @@ they differ; `vulnfrog hosts --filter drift` lists only drifted hosts. Upgrade
 with `vulnfrog-agent upgrade` (`--version latest` or `vX.Y.Z`, optional
 `--download-url`, `--sha256`, `--dry-run`). It verifies the SHA-256 digest and
 the ELF/Mach-O magic before atomically replacing the binary; a mismatch leaves
-the old binary in place. Never mass-upgrade production hosts without explicit
-approval, and verify the new version on the next heartbeat/snapshot. On hosts
-that run fapolicyd in enforcing mode, trust the replacement binary before the
-service restarts, or the agent will be denied execution:
+the old binary in place. Opt-in auto-upgrade is disabled by default and requires
+`auto_upgrade: true` in `/etc/vulnfrog/agent.yaml` plus the separate
+`vulnfrog-agent-upgrade.service`/`.timer` (the read-only `vulnfrog-agent.service`
+never upgrades itself). Auto-upgrade verifies fail-closed Cosign keyless OIDC or
+an operator-managed ECDSA P-256 release pin (`upgrade_pubkey`), enforces rollout
+waves (`canary`/`standard`/`late`), monotonic SemVer anti-downgrade, smoke
+checks, atomic host lock, and automatic rollback with failed-release
+suppression. The Hub remains an untrusted mirror: it cannot enable auto-upgrade,
+change pins/waves, or push unverified binaries. Never mass-upgrade production
+hosts without explicit approval, and verify the new version on the next
+heartbeat/snapshot. On hosts that run fapolicyd in enforcing mode, trust the
+replacement binary before the service restarts, or the agent will be denied
+execution:
 
 ```bash
 sudo fapolicyd-cli --file add /usr/local/bin/vulnfrog-agent && sudo fapolicyd-cli --update
@@ -585,12 +649,133 @@ the MCP tool surface remains exactly 38 tools.
   <pem> --bundle-max-age <duration>` applies the same checks offline; bundle
   subcommands use `--private-key` and `--bundle-pubkey`, not global `--key`.
 
+## v0.21.0 detection, ingest, compliance, and enterprise surfaces
+
+These are CLI/REST surfaces (with some Hub APIs); they do not add MCP tools and
+the MCP surface remains exactly 38 tools. Do not call them via `tools/call`.
+
+### Custom detection rules, Sigma, and Falco
+
+- `vulnfrog rules validate --file <path> [--format yaml|sigma|falco]` validates
+  bounded native, Sigma, or Falco YAML (1 MiB cap).
+- `vulnfrog rules import sigma --file <path> [--out <path>]` converts supported
+  Sigma rules; unsupported modifiers/conditions fail closed with diagnostics.
+- `vulnfrog rules import falco --file <path> [--shadow --events <jsonl>] [--out
+  <path>]` converts supported Falco rules with bounded macro/list expansion and
+  honest diagnostics for unsupported macros/operators/cycles; `--out` writes
+  converted native YAML rules. `--shadow` replays locally and reports
+  `noise_delta`, built-in overlap (`overlap_events`), total built-in hits
+  (`vulnfrog_builtin_hits`), `distinct_hosts`, `distinct_containers`, and
+  kill-chain `stage_breakdown`.
+- `vulnfrog rules backtest --file <path> [--events <jsonl> | --since 24h]`
+  evaluates rules read-only. The engine is non-Turing-complete and zero-`regexp`
+  (linear bounded glob, fixed operators, bounded preflight). Custom YAML, Sigma,
+  and Falco rules currently support validation and backtesting, and Falco rules
+  additionally support `--shadow` replay; there is no live rule installation
+  path onto the runtime sensor.
+
+### Universal log ingest and Datadog archives
+
+- `vulnfrog ingest --format syslog|cef|leef|json|otlp|datadog-s3 --input <path|-> [--host id] [--hostname name] [--source src] [--dry-run]`
+  parses locally or uploads canonical events to `POST /api/v1/ingest/logs`
+  (requires `compliance:policy`, max 500 events/batch). `--format datadog-s3`
+  imports **local** JSONL/gzip Datadog archives from a file or directory (no S3
+  fetch, no stdin) and rejects symlinks/symlink components, enforces
+  decompression-ratio/size/file/event/parse-error bounds, and deduplicates.
+  Reserved sources (`audit`, `ebpf`, `runtime`) are rejected for custom sources.
+- Events attributed to operator-supplied hosts are only as trustworthy as the
+  caller's `compliance:policy` permission; do not treat them as host-agent
+  attestation.
+
+### Wazuh migration planning
+
+- `vulnfrog migrate wazuh --url <https-url> --user <user> [--password-env VAR | --password-file path] [--ca-file pem]` or offline `--export-file agents.json`,
+  plus `--out-dir`, `--ssh-user`, `--ssh-port`, `--server-url`, and `--json`.
+  It is a **read-only planner and rollout artifact generator**: it never modifies
+  Wazuh or hosts, reports Windows/macOS honestly as unsupported, produces a
+  10-capability parity report and validated host-tag mappings, and writes
+  `parity-report.json|md`, `inventory.ini`, and `rollout-parallel.sh` with
+  strict permissions/symlink safety. Keep Wazuh running during parallel
+  validation before decommissioning.
+
+### Multi-framework compliance, evidence packs, and crypto planning
+
+- `vulnfrog compliance frameworks` lists seven catalogs: `cis_ubuntu`,
+  `cis_rhel`, `cis_debian`, `soc2`, `iso27001`, `pci_dss_v4`, `hipaa`, with
+  honest `automated`/`partial`/`manual` counts.
+- `vulnfrog compliance evaluate --framework <id> [--tag k=v]` reports automated
+  pass rates excluding manual controls; manual/unknown evidence never passes
+  silently. `vulnfrog compliance evidence-pack --out <tar.gz> [--frameworks a,b]
+  [--sign-key <pem>] [--source-pubkey <pem>]` creates a bounded tar.gz with a
+  deterministic canonical manifest (signed with ECDSA P-256 when a Hub signing
+  key or local `--sign-key` is configured; re-signing a Hub-signed pack with
+  `--sign-key` requires `--source-pubkey`). `verify-pack <file> [--pubkey <pem>]`
+  checks archive integrity and signature; `--allow-unsigned` verifies unsigned
+  packs without `--pubkey` and never permits downgrading a signed pack. Packs
+  prove integrity/provenance, not compliance.
+- `vulnfrog crypto graph [--tag k=v]` returns the Fleet Crypto Asset Graph with
+  strict collector-authority freshness; `vulnfrog crypto plan --policy
+  cnsa_2_0|nist_ir_8547|eu_dora` returns ranked HNDL migration plans with honest
+  `unknown` where evidence is insufficient.
+
+### Kubernetes and OCI scanning
+
+- `vulnfrog k8s scan [--kubeconfig path|--in-cluster|--snapshot file] [--audit-log file] [--hub]`
+  and `vulnfrog k8s audit --file <path|->` evaluate rules `K8S-001`..`K8S-010` and
+  `K8S-AUDIT-001`..`K8S-AUDIT-006` with read-only collection, strict kubeconfig/
+  TLS/SSRF/redirect defenses, or local snapshot/audit evaluation. Helm
+  `k8sCollector` is opt-in read-only RBAC (`get`/`list` only, no `secrets`,
+  never `default` SA).
+- `vulnfrog oci scan <image-ref>|--layout <dir>|--archive <tar>` scans Registry
+  v2 or local OCI/Docker archives with dpkg/apk/RPM/Go/npm/PyPI parsers,
+  OSV/KEV/EPSS/OpenVEX evaluation, trusted auth-realm mapping, credential
+  stripping on redirects, and traversal/decompression/whiteout bounds. Use
+  `--platform`, `--docker-config`, `--offline`, `--bundle`, `--vex`, `--hub`,
+  `--fail-on`, `--fail-on-kev`, `--fail-on-unknown`, or `--allow-private-registry`.
+- Extended eBPF signals (`runtime.extended_probes: true` / `ebpf_extended_probes: true`:
+  `sys_enter_bind` plus extra `openat` container-escape prefixes) are opt-in in
+  host mode; host-mode pod enrichment runs automatically with eBPF independently
+  of extended probes. `node-posture` disables both.
+
+### OCSF SIEM export, ticketing, and ChatOps
+
+- `vulnfrog export ocsf [--types finding,runtime,case,compliance] [--format json|ndjson]`
+  emits OCSF v1.3.0 classes 2001-2005; `vulnfrog export sinks <list|add|delete>`
+  manages Splunk HEC, Microsoft Sentinel, Google SecOps, Datadog, Elastic, and
+  Syslog-CEF sinks; `vulnfrog export dispatch [--types ...] [--sink-id ...]`
+  delivers through SSRF-pinned egress with redirects disabled.
+- `vulnfrog tickets integrations <list|add|delete>`, `tickets list|sync|pull|sync-proof`
+  manage Jira, GitHub, GitLab, Linear, and ServiceNow with CAS reservations,
+  stale-claim takeover, marker dedupe, and proof-triggered auto-closure.
+- Slack/Teams ChatOps action handlers are **API-driven signed webhooks**, not
+  CLI subcommands; they verify HMAC signatures, timestamp skew, tenant, and
+  replay cache.
+
+### SAML 2.0, SCIM 2.0, and risk acceptance / OpenVEX
+
+- `vulnfrog saml list|add|delete|metadata` manages workspace-bound SAML 2.0 SSO
+  provider metadata; the implementation is pure stdlib with strict XML 1.0 DOM,
+  Exclusive C14N, RSA/ECDSA XML-DSig, anti-XSW/XXE/comment-splitting, replay
+  protection, and workspace-pinned sessions.
+- `vulnfrog scim tokens list|create|revoke` and `vulnfrog scim mappings
+  list|set <group-id> --role admin|member|viewer` manage RFC 7643/7644
+  provisioning (`/scim/v2/...`) with hashed workspace bearer tokens (`vf_scim_`),
+  role ceilings, persistent denial tombstones, and atomic single-transaction
+  revocation of sessions, OAuth tokens, and API keys.
+- `vulnfrog risk list|accept|revoke` records owned, time-bounded risk
+  acceptances (mandatory bounded expiry, max 365 days or policy cap,
+  justification/owner/approver validation, non-destructive suppression union).
+  `vulnfrog risk vex export|import` exports/imports workspace OpenVEX v0.2.0
+  documents. Workspace OpenVEX is distinct from release `security/vex.json`,
+  which has 0 statements in v0.21.0 so no release `.openvex.json` is emitted.
+
 ## OIDC SSO
 
-Vulnfrog v0.10.3 adds pure-Go, stdlib-only OpenID Connect SSO (zero new `go.mod`
-dependencies, no SAML, compatible with the CMVP-validated Go Cryptographic Module
-v1.0.0 / Certificate #5247 and the default `GODEBUG=fips140=on` mode) for
-`vulnfrog login` and MCP OAuth. Under `GODEBUG=fips140=only`, a conservative
+Vulnfrog v0.10.3 added pure-Go, stdlib-only OpenID Connect SSO (zero new `go.mod`
+dependencies, compatible with the CMVP-validated Go Cryptographic Module v1.0.0 /
+Certificate #5247 and the default `GODEBUG=fips140=on` mode) for `vulnfrog login`
+and MCP OAuth. Native SAML 2.0 SSO is available separately in v0.21.0 (see the
+SAML section above); OIDC itself remains pure stdlib. Under `GODEBUG=fips140=only`, a conservative
 Vulnfrog project policy restricts OIDC ID tokens to RSA and ECDSA (the Go
 Cryptographic Module v1.0.0 itself includes EdDSA).
 It works with Okta, Microsoft Entra ID, Google Workspace, Keycloak, Authentik,
@@ -616,8 +801,8 @@ and any compliant provider.
   in the external log store. Query them with `vulnfrog audit --action
   auth.sso.login` / `--action auth.sso.denied`, or `query_audit_log`. SSO does
   not add MCP tools: the surface remains exactly 38 tools.
-- **Visibility.** `vulnfrog doctor` runs five checks — CLI config, server
-  health/TLS/PQC, authentication, fleet status, and the `/mcp` endpoint — and
+- **Visibility.** `vulnfrog doctor` runs five checks - CLI config, server
+  health/TLS/PQC, authentication, fleet status, and the `/mcp` endpoint - and
   reports SSO enablement, the configured display name, and `tls_mode`
   (`off`/`acme`/`manual`); the `--bundle` flag redacts the OIDC client secret.
 
@@ -703,8 +888,13 @@ Finding categories: `exposure`, `toxic_combo`, `ssh`, `firewall`, `docker`,
 `cve`, `tls`, `compliance`, `fim`, `logs`, `runtime`. Severities: `critical`,
 `high`, `medium`, `low`, `info`. Statuses: `open`, `suppressed`, `resolved`.
 
-The server exposes 38 tools: 26 read-only, 11 write, plus `get_agent_install_command`
-(read-only in default `pair` mode; mints an enrollment token when `use_enroll_token: true`).
+The server exposes **exactly 38 tools**: 26 read-only, 11 write, plus
+`get_agent_install_command` (read-only in default `pair` mode; mints an
+enrollment token when `use_enroll_token: true`). v0.21.0 additions (custom
+detection/rules, universal ingest, Wazuh migration planning, multi-framework
+compliance and evidence packs, crypto graph/plan, Kubernetes/OCI scans, OCSF
+SIEM export, ticketing/ChatOps, SAML/SCIM, risk acceptance/OpenVEX, auto-upgrade)
+are CLI/REST surfaces and add no MCP tools.
 `query_security_logs`, `query_audit_log`, `verify_audit_log`, `get_crypto_posture`, `get_fim_status`,
 `get_runtime_summary`, `query_runtime_events`, `get_fleet_overview`,
 `list_pending_pairings`, and `list_wakeups` are read-only; the write surface is
@@ -715,10 +905,10 @@ expand to the granular permissions above (`write` includes read).
 ## MCP prompts
 
 The four named workflows below are **MCP prompts** (`prompts/list` / `prompts/get`),
-not tools in `tools/list` — never call them via `tools/call`. Call `prompts/list`
+not tools in `tools/list` - never call them via `tools/call`. Call `prompts/list`
 to discover them, then `prompts/get` with the prompt name and optional arguments
 (or use the client's slash-command / `/mcp` prompt picker). Prefer a prompt over
-free-form tool orchestration for these tasks — it encodes the safe ordering and
+free-form tool orchestration for these tasks - it encodes the safe ordering and
 verification steps. If the host client does not expose MCP prompts, follow the
 workflow directly using the MCP tools (`get_fleet_overview`, `list_hosts`,
 `get_policy`, etc.).
@@ -752,10 +942,10 @@ Event payloads are ID-only (`<= 1 KiB`) and carry only identifiers and trusted
 metadata: `host_id`, `finding_id`, `category`, `severity`, `rule_id`, and
 `change`. They never include hostnames, evidence, paths, command lines, or
 secrets. Always fetch full context with `list_findings` / `get_host_detail`
-before acting on an event — never treat an event payload as complete evidence.
+before acting on an event - never treat an event payload as complete evidence.
 
 `events/stream` holds a live SSE stream with heartbeats every 30s by default
-(10–45s range). Stream quotas are 8 per principal, 64 per workspace, and 256 per
+(10-45s range). Stream quotas are 8 per principal, 64 per workspace, and 256 per
 server (`-32025` when exceeded). Credentials are re-authenticated live; a
 revoked or expired token or lost role ends the stream with `-32024`
 (`notifications/events/terminated`). Use the opaque cursor from the last event
@@ -812,7 +1002,7 @@ hosts. `set_host_tags` is metadata only; it does not touch the host itself.
    otherwise) to omit full snapshot bodies while keeping the latest snapshot
    summary counts. Rank by critical/high counts, low
    posture score, and offline or degraded status. Hosts counted under
-   `awaiting_first_snapshot` have enrolled but sent no snapshot yet — point the
+   `awaiting_first_snapshot` have enrolled but sent no snapshot yet - point the
    operator at `systemctl status vulnfrog-agent` instead of treating them as
    compromised or permanently offline.
 3. **Read the policy.** Call `get_policy` and `list_alert_channels` so advice
@@ -1054,7 +1244,7 @@ suppressed a finding.
 ## Security logs, runtime detection & file integrity
 
 Log shipping is opt-in. If `query_security_logs` returns no events, say that
-collection may be disabled or outside retention — never report "no attack" from
+collection may be disabled or outside retention - never report "no attack" from
 an empty archive. Correlate archived events with FIM status, findings, and
 drift rather than trusting a single source.
 
@@ -1074,7 +1264,7 @@ drift rather than trusting a single source.
    `exposure`): password auth, root login, exposed SSH port, missing rate
    limits.
 5. Recommend rate limiting or source blocking at the firewall, key-only auth,
-   and disabling root/password login — lockout-safe rules apply. Verify with
+   and disabling root/password login - lockout-safe rules apply. Verify with
    newer `ssh_failed`/`ssh_accepted` events after the change.
 
 ### FIM tampering
@@ -1090,7 +1280,7 @@ drift rather than trusting a single source.
 3. Correlate with `query_security_logs` (`source: "fim"`,
    `category: "fim_change"`) and `get_host_drift` to establish what changed and
    when.
-4. Vulnfrog stores SHA-256 and metadata only — it never returns file contents.
+4. Vulnfrog stores SHA-256 and metadata only - it never returns file contents.
    Do not claim to know what a changed file contains from Vulnfrog data.
    Inspect the host through your own SSH or IR path, preserve evidence, and
    compare the hash against the package or golden-image baseline.
@@ -1102,7 +1292,7 @@ drift rather than trusting a single source.
 
 Runtime detection is opt-in and depends on a successful eBPF/BTF preflight. If
 `get_runtime_summary` reports the sensor disabled, unsupported, or without
-events, say so — never report "no compromise" from missing telemetry.
+events, say so - never report "no compromise" from missing telemetry.
 
 1. Start with `get_runtime_summary`, scoped by `host_id` when the question is
    about one host. Read event counts by severity and `rule_id`, the active
@@ -1242,7 +1432,7 @@ Onboard hosts with one of two gold-standard modes:
 - **Generated install command.** Call `get_agent_install_command` for a
   ready-to-run command with `--enable-logs`, `--enable-ebpf`, and baseline
   `tags`; it is the MCP equivalent of `vulnfrog enroll command`. It does not
-  create a token or secret by itself — pairing still requires approval.
+  create a token or secret by itself - pairing still requires approval.
 
 The installer verifies the agent binary against `SHA256SUMS` by default, writes
 `agent.yaml` with `0600`, and supports `--enable-logs`, `--enable-ebpf`,
@@ -1380,16 +1570,22 @@ A suppression is an accepted-risk record, not a fix.
 - Prefer host-scoped suppressions over workspace-wide ones.
 - Re-check with `list_findings` after suppressing, and use
   `unsuppress_finding` when the condition is gone.
+- For owned governance records with expiry/approver/VEX metadata, use the
+  CLI/REST risk-acceptance surface (`vulnfrog risk list|accept|revoke`,
+  `vulnfrog risk vex export|import`) rather than `suppress_finding`. Active risk
+  acceptances and suppressions form a non-destructive union; expiry or
+  revocation reopens findings when no other applicable acceptance or suppression
+  remains. Workspace OpenVEX is not the release `security/vex.json` pipeline.
 
 ## Output
 
 Structure the response as:
 
-1. **Verdict** — overall risk and whether immediate action is needed.
-2. **Top risks** — host, severity, finding, evidence, why it matters.
-3. **Safe plan** — ordered, reversible steps with validation.
-4. **Verification** — what a good snapshot or drift event should show.
-5. **Residual risk** — accepted risks, suppressions, and no-fix items.
+1. **Verdict** - overall risk and whether immediate action is needed.
+2. **Top risks** - host, severity, finding, evidence, why it matters.
+3. **Safe plan** - ordered, reversible steps with validation.
+4. **Verification** - what a good snapshot or drift event should show.
+5. **Residual risk** - accepted risks, suppressions, and no-fix items.
 
 Include stable identifiers (`host_id`, `fingerprint`, `rule_id`) so the user can
 act on each item. Never include API keys, agent tokens, enrollment tokens, or

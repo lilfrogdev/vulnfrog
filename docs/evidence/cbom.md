@@ -63,3 +63,61 @@ Readiness is reported as transition visibility with explicit basis:
 
 Classical leaf keys signed by an ML-DSA issuer are not leaf ML-DSA readiness;
 issuer signature algorithm and leaf public-key algorithm are tracked separately.
+
+## Fleet Crypto Asset Graph (`vulnfrog crypto graph`)
+
+`v0.21.0` adds a Fleet Crypto Asset Graph on top of the same CBOM evidence.
+`vulnfrog crypto graph [--tag k=v] [--json]` (REST `GET /api/v1/crypto/graph`)
+returns deterministic nodes and edges for hosts, negotiated TLS endpoints, loaded
+crypto libraries, crypto-capable packages, and trust anchors, plus per-host
+readiness for KEX, signatures, libraries, and protocols. Node IDs use
+length-prefixed deterministic hashing, and edges encode ownership/use relations
+between hosts and crypto assets.
+
+Readiness honesty carries over from the CBOM and split PQC dimensions: only
+`complete`, authoritative, fresh, non-truncated collector evidence can establish
+ready or not-ready states. Skipped, partial, stale, non-authoritative, or
+unavailable evidence remains `unknown` (nullable booleans/policy results), never
+silently upgraded. File-sourced certificates are not treated as negotiated TLS
+metadata, and unknown ciphers/algorithms stay unknown.
+
+## HNDL migration planner (`vulnfrog crypto plan`)
+
+`vulnfrog crypto plan --policy cnsa_2_0|nist_ir_8547|eu_dora` (REST
+`GET /api/v1/crypto/plan`) turns the graph into a ranked harvest-now-decrypt-later
+(HNDL) migration plan. Supported policies are:
+
+- `cnsa_2_0`: CNSA 2.0 transition timeline.
+- `nist_ir_8547`: NIST IR 8547 deprecation/transition milestones.
+- `eu_dora`: EU DORA operational-resilience crypto expectations (advisory
+  heuristics remain unknown where evidence is insufficient).
+
+Each host receives an urgency tier/score, exposure state
+(`confirmed_public`, `inferred_public`, `internal`, or `unknown`), policy
+compliance (`true`, `false`, or `null` when unproven), HNDL factors, ranked gaps,
+and ordered remediation steps. Long-lived or public-facing policy gaps receive
+higher urgency, but the plan is prioritization guidance, not a regulatory
+certification.
+
+## Signed Continuous Evidence Packs
+
+`vulnfrog compliance evidence-pack --out evidence.tar.gz [--frameworks
+soc2,iso27001,...] [--sign-key <pem>] [--source-pubkey <pem>]
+[--include-verified] [--tag k=v]` builds a bounded compressed archive containing
+framework evaluations and supporting host/finding/CBOM/closure evidence plus a
+deterministic canonical `manifest.json` (schema `vulnfrog.evidence_pack.v1`)
+listing every entry's path, SHA-256, and size. Signing requires a configured Hub
+signing key or a local `--sign-key <pem>` (`--source-pubkey <pem>` requires
+`--sign-key` and verifies the Hub's source signature before local re-signing).
+When signed, the manifest digest (`vulnfrog.evidence_pack.v1\x00` + SHA-256 of
+the manifest) is signed with `ECDSA-P256-SHA256-DER` (randomized ECDSA signature)
+and written to `manifest.sig` (schema `vulnfrog.evidence_pack_sig.v1`).
+
+`vulnfrog compliance verify-pack <file.tar.gz> --pubkey <pem>` verifies archive
+bounds, every entry hash, manifest consistency, and the ECDSA signature against
+the supplied public key, failing closed on missing, invalid, or mismatched
+signatures. Verifying an unsigned pack requires `--allow-unsigned` without
+`--pubkey`, and reports `integrity_only` rather than `signed_and_verified`.
+Archive extraction enforces compressed/decompressed/entry/count limits and
+rejects traversal/symlink entries. A signed pack proves archive integrity and
+signature provenance, not regulatory compliance itself.

@@ -20,7 +20,7 @@ const [agent, manual, ...headings] = setupHeadings;
 const steps = [
   {
     guide: "install",
-    description: "Run the installer on your Linux or macOS workstation (Windows CLI via PowerShell), or start immediately with a zero-setup read-only vulnfrog scan.",
+    description: "Run the installer on your Linux or macOS workstation (Windows CLI via PowerShell), or start immediately with a zero-setup read-only vulnfrog scan of Linux hosts (or vulnfrog oci scan for OCI images).",
     examples: [{ label: "macOS / Linux", code: command("curl -fsSL https://vulnfrog.com/") }],
   },
   {
@@ -38,7 +38,7 @@ const steps = [
   },
   {
     guide: "enrollment",
-    description: "Enroll Linux hosts over SSH with vulnfrog enroll ssh, or run pull pairing from your own server and approve the pairing code.",
+    description: "Enroll Linux hosts over SSH with vulnfrog enroll ssh, or run pull pairing from your own server and approve the pairing code; opt-in pinned auto-upgrade is available via separate disabled-by-default units.",
     examples: [
       { label: "Linux host", code: command("curl -fsSL https://vulnfrog.example.com/") },
       { label: "Workstation", code: command("vulnfrog enroll approve") },

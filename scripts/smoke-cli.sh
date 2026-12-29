@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke test for Vulnfrog v0.20.0 (CLI, server, agent, host tagging, security context graph
+# End-to-end smoke test for Vulnfrog v0.21.0 (CLI, server, agent, host tagging, security context graph
 # & topological attack paths, proactive advisory refresh, stale loaded-library detection, security log
 # retention, default alert severity, pairing, alerts, wakeups, declarative IaC, OAuth 2.1, MCP
 # onboarding prompts, RBAC, fleet CBOM/PQC, workspace policy, governance audit, behavioral agentic
@@ -111,7 +111,7 @@ AIRGAP_PORT="$(alloc_port)" || fail "could not allocate an airgap port"
 USED_PORTS="${USED_PORTS} ${AIRGAP_PORT}"
 AIRGAP_URL="http://127.0.0.1:${AIRGAP_PORT}"
 AIRGAP_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-EXPECTED_VERSION="${VERSION:-0.20.0}"
+EXPECTED_VERSION="${VERSION:-0.21.0}"
 env VULNFROG_SESSION_SECRET="${AIRGAP_SECRET}" \
     "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${AIRGAP_PORT}" --base-url "${AIRGAP_URL}" \
     --db "${WORK_DIR}/airgap.db" --log-dir "${WORK_DIR}/airgap-logs" >"${WORK_DIR}/airgap.log" 2>&1 &
@@ -3758,6 +3758,57 @@ import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 assert d.get("bomFormat") == "CycloneDX", d
 assert d.get("specVersion") == "1.6", d
+PY
+
+# --- v0.21.0 offline detection, universal ingest, and compliance framework catalogs ----------
+cat >"${WORK_DIR}/v021-rule.yaml" <<'YAML'
+rules:
+  - id: root-actor-smoke
+    title: Root actor event
+    severity: high
+    source: logs
+    condition:
+      field: actor
+      op: eq
+      value: root
+YAML
+"$CLI_BIN" rules validate --file "${WORK_DIR}/v021-rule.yaml" --json >"${WORK_DIR}/v021-rule.json" \
+    || fail "vulnfrog rules validate --json failed for a valid native YAML rule"
+python3 - "${WORK_DIR}/v021-rule.json" <<'PY' || fail "v0.21.0 rules validate JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("valid") is True, d
+assert d.get("format") == "yaml", d
+assert d.get("rule_count") == 1, d
+rules = d.get("rules") or []
+assert len(rules) == 1 and rules[0].get("id") == "root-actor-smoke", rules
+PY
+
+cat >"${WORK_DIR}/v021-events.jsonl" <<'JSONL'
+{"source":"smoke","category":"auth","severity":"high","actor":"root","message":"root login smoke"}
+JSONL
+"$CLI_BIN" ingest --format json --input "${WORK_DIR}/v021-events.jsonl" --dry-run --json \
+    >"${WORK_DIR}/v021-ingest.json" \
+    || fail "vulnfrog ingest --format json --dry-run --json failed"
+python3 - "${WORK_DIR}/v021-ingest.json" <<'PY' || fail "v0.21.0 ingest dry-run JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("format") == "json", d
+assert d.get("dry_run") is True, d
+assert d.get("parsed") == 1, d
+assert d.get("parse_errors") == 0, d
+PY
+
+"$CLI_BIN" compliance frameworks --json >"${WORK_DIR}/v021-frameworks.json" \
+    || fail "vulnfrog compliance frameworks --json failed"
+python3 - "${WORK_DIR}/v021-frameworks.json" <<'PY' || fail "v0.21.0 compliance frameworks JSON invalid"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+frameworks = d.get("frameworks") or []
+assert len(frameworks) == 7, [f.get("id") for f in frameworks]
+ids = {f.get("id") for f in frameworks if isinstance(f, dict)}
+for want in ("cis_ubuntu", "cis_rhel", "cis_debian", "soc2", "iso27001", "pci_dss_v4", "hipaa"):
+    assert want in ids, (want, sorted(ids))
 PY
 
 cat >"${WORK_DIR}/smoke-scan-gate-input.json" <<'JSON'

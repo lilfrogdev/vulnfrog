@@ -2,8 +2,8 @@
 
 Vulnfrog is headless, so every interactive and machine identity is explicit: OAuth
 2.1 for MCP clients and the CLI, RFC 8628 device flow for terminals, API keys for
-automation, and optional OIDC SSO for humans. All of it is workspace-scoped and
-audited.
+automation, optional OIDC SSO or SAML 2.0 single sign-on for humans, and SCIM 2.0
+provisioning and deprovisioning. All of it is workspace-scoped and audited.
 
 ## Contents
 
@@ -13,6 +13,8 @@ audited.
 - [Device flow (RFC 8628)](#device-flow-rfc-8628)
 - [API keys](#api-keys)
 - [OIDC single sign-on](#oidc-single-sign-on)
+- [SAML 2.0 single sign-on](#saml-20-single-sign-on)
+- [SCIM 2.0 provisioning and deprovisioning](#scim-20-provisioning-and-deprovisioning)
 - [Workspaces and RBAC](#workspaces-and-rbac)
 - [Field-level read projections](#field-level-read-projections)
 - [Governance audit log](#governance-audit-log)
@@ -28,6 +30,8 @@ audited.
 | Agent host token (`vfa_` prefix) | `vulnfrog-agent` | Until rotated or revoked; `vulnfrog hosts rotate-token` and `vulnfrog hosts revoke-token` replace or revoke tokens without re-enrolling (overlap grace 60s to 3600s) |
 | Session cookie | Zero-JS consent, device-approval, and invite pages | 7 days |
 | OIDC SSO | Okta, Entra ID, Google, Keycloak, Authentik | Provider session + Vulnfrog token |
+| SAML 2.0 SSO | Workspace-configured SAML IdPs | Assertion session + Vulnfrog session |
+| SCIM 2.0 bearer token (`vf_scim_` prefix) | Identity-provider provisioning clients | Until expired or revoked |
 
 Discovery and health:
 
@@ -134,7 +138,7 @@ credentials.
 
 ### HKDF-SHA256 Stage 1 purpose-separated dual readers
 
-v0.20.0 ships Stage 1 purpose-separated key derivation. Keys are derived from
+v0.21.0 ships Stage 1 purpose-separated key derivation. Keys are derived from
 the configured session secret with HKDF-SHA256 for distinct purposes:
 
 | Purpose | HKDF info |
@@ -147,9 +151,11 @@ the configured session secret with HKDF-SHA256 for distinct purposes:
 The dual readers accept both the legacy v1 format and the purpose-separated v2
 format, so existing session cookies, OAuth CSRF tokens, OIDC transaction state,
 and MCP event cursors stay readable after upgrade. Writers remain on v1
-throughout v0.20.0 and are unchanged until v0.21.0 (the v2 writer path is
-test-gated), so rolling upgrades and rollbacks across v0.20.0 do not invalidate
-live sessions or tokens. The auth layer fails closed when key initialization is
+throughout v0.21.0: `defaultTokenFormatVersion = tokenFormatV1` in
+`internal/auth/local.go:192` still selects legacy v1 writers for new sessions and
+tokens, while the v2 writer path remains test-gated for a future release. This
+keeps rolling upgrades and rollbacks across v0.21.0 from invalidating live
+sessions or tokens. The auth layer fails closed when key initialization is
 incomplete.
 
 ## Device flow (RFC 8628)
@@ -243,8 +249,10 @@ and it is compatible with the CMVP-validated Go Cryptographic Module v1.0.0
 (`GOFIPS140=v1.0.0`, default `GODEBUG=fips140=on`). Under the strict
 `GODEBUG=fips140=only` mode, a conservative Vulnfrog project policy restricts OIDC
 ID tokens to RSA and ECDSA; the Go Cryptographic Module v1.0.0 / CMVP #5247 itself
-includes EdDSA. There is no SAML, no bundled identity provider, and no external
-auth service. Any standards-compliant OpenID Provider works.
+includes EdDSA. OIDC needs no bundled identity provider and no external auth
+service; any standards-compliant OpenID Provider works. Native SAML 2.0
+service-provider support is available separately (see
+[SAML 2.0 single sign-on](#saml-20-single-sign-on)).
 
 **Endpoints.** Register `<base_url>/auth/oidc/callback` as the redirect URI. Sign-in
 starts at `<base_url>/auth/oidc/login` with authorization code + PKCE `S256` and a
@@ -357,6 +365,115 @@ accepts `group=role` pairs.
   strict algorithm allowlist, issuer and audience matching, a per-attempt `nonce`,
   and short clock skew. Transaction state lives in an encrypted single-use
   `HttpOnly` cookie.
+
+## SAML 2.0 single sign-on
+
+Vulnfrog Server includes native SAML 2.0 service-provider support in 100%
+Apache-2.0 Core with pure-stdlib Go XML and cryptography. It adds no new `go.mod`
+dependencies and works alongside OIDC and password login. Every SAML provider is
+bound to one workspace, so assertions cannot cross workspace boundaries.
+
+- **Crypto and XML hardening.** `internal/auth/saml` uses a strict XML 1.0 DOM
+  parser, Exclusive C14N canonicalization, and RSA/ECDSA XML-DSig verification of
+  the signed Response and/or Assertion with pinned IdP certificates. It rejects
+  DTD/entity expansion (XXE), disallowed comments and comment-splitting tricks,
+  duplicate IDs, multiple or nested assertions, and encrypted assertions (anti-XSW
+  wrapping checks). Assertions require exactly one direct-child `Assertion`,
+  bounded lifetime (maximum 24 hours), bounded clock skew (default 120 seconds,
+  maximum 300 seconds), matching destination/recipient/audience/InResponseTo, and
+  a valid AuthnStatement.
+- **Replay protection.** Each signed-in assertion ID is recorded before a session
+  is issued, so replaying a captured assertion is rejected. Login transactions are
+  sealed in a 10-minute `vf_saml_tx` cookie and tied to a single-use AuthnRequest ID.
+- **Roles and access.** Workspace role mappings resolve to built-in roles
+  (`viewer` or `member` via `default_role`; mapped roles follow the same
+  fail-closed deterministic reconciliation as OIDC) and optional `auto_provision`
+  creates the user on first successful login. Allowed email domains restrict
+  accepted identities. Workspace sessions minted through SAML use the same OAuth
+  2.1 / OAuth authorization server session model as other interactive logins.
+- **Endpoints.** Admins configure providers through `GET/POST /api/v1/saml/providers`
+  and `PUT/DELETE /api/v1/saml/providers/{id}` (all require `workspace:manage`).
+  The SP metadata is served at `GET /auth/saml/{id}/metadata`, sign-in starts at
+  `GET /auth/saml/{id}/login` with HTTP-Redirect or HTTP-POST binding, and the
+  assertion consumer service is `POST /auth/saml/{id}/acs`. Register the ACS URL
+  and SP entity ID from the metadata with your IdP.
+- **CLI.**
+
+  ```bash
+  vulnfrog saml list
+  vulnfrog saml add --name "Corp IdP" --sp-entity-id https://vulnfrog.example.com/saml \
+    --idp-metadata ./idp-metadata.xml --default-role viewer --auto-provision
+  vulnfrog saml metadata <provider-id> --out sp-metadata.xml
+  vulnfrog saml delete <provider-id>
+  ```
+
+  `vulnfrog saml add` accepts either `--idp-metadata` or explicit
+  `--idp-entity-id`, `--idp-sso-url`, and `--idp-cert` PEM files, plus optional
+  `--binding redirect|post`, `--default-role viewer|member`, and
+  `--auto-provision`.
+- **Audit.** Completed sign-ins and policy denials append `auth.saml.login` or
+  `auth.saml.denied` events (with `transport: "saml"`) to the external log
+  store, and SAML provider create/update/delete writes `saml.provider.create`,
+  `saml.provider.update`, and `saml.provider.delete` (some early malformed
+  request or routing errors return without emitting an audit event). Login audit
+  payloads can record the authenticated email and subject for attribution; raw
+  SAML assertions and private/signing credentials are never written to audit
+  payloads.
+- **Visibility.** `vulnfrog doctor` currently reports OIDC SSO status only; use
+  `vulnfrog saml list` to inspect configured SAML providers. SAML adds no MCP
+  tools: the surface remains exactly 38 tools.
+
+## SCIM 2.0 provisioning and deprovisioning
+
+SCIM 2.0 (`internal/auth/scim`, `/scim/v2/`) implements RFC 7643 and RFC 7644 for
+workspace-scoped user and group lifecycle from an identity provider, in 100%
+Apache-2.0 Core with no new dependencies.
+
+- **Discovery and resources.** `/scim/v2/ServiceProviderConfig`,
+  `/scim/v2/Schemas`, and `/scim/v2/ResourceTypes` describe the implementation.
+  `/scim/v2/Users` supports `GET`, `POST`, `PUT`, `PATCH`, and `DELETE` with
+  filtering, pagination, and SCIM `PatchOp` requests (bounded to 100 operations
+  and 1 MiB bodies). `/scim/v2/Groups` supports group creation, membership, and
+  deletion; group membership maps to Vulnfrog roles through group mappings.
+- **Bearer tokens.** Mint a token with `vulnfrog scim tokens create --name <name>`
+  (optional `--expires-days <n>`). Tokens use the `vf_scim_` prefix and are stored
+  only as SHA-256 hashes with a short display prefix; the raw token is shown once
+  at creation. Requests authenticate with `Authorization: Bearer <token>` and
+  `Content-Type: application/scim+json`; the token is bound to exactly one
+  workspace, so it cannot read or mutate another workspace.
+- **Role ceilings.** SCIM-created users and group mappings cannot grant more
+  privilege than the workspace allows. Group mappings accept only built-in
+  `admin`, `member`, or `viewer` roles (`vulnfrog scim mappings set <group-id>
+  --role admin|member|viewer`, or `--role ""` to clear). Mapping updates enforce
+  the caller's privilege ceiling and last-owner protections inside a SQLite
+  transaction; `members:manage` is required to change mappings.
+- **Persistent denial tombstones and atomic revocation.** Deleting or
+  deactivating a SCIM user writes a persistent workspace denial tombstone so
+  existing access and stale credentials are blocked immediately. Revocation
+  invalidates the user's sessions, OAuth tokens, and API keys atomically in one
+  SQLite transaction, so a terminated employee loses interactive and machine
+  access in the same commit as the SCIM change. Authorized SCIM reprovisioning
+  (`POST /scim/v2/Users`) after deletion creates a new SCIM resource ID while
+  reusing the underlying internal user ID; deactivated (`active: false`)
+  resources require reactivation (`PATCH`/`PUT` `active: true`).
+- **CLI.**
+
+  ```bash
+  vulnfrog scim tokens list
+  vulnfrog scim tokens create --name okta --expires-days 30
+  vulnfrog scim tokens revoke <token-id>
+  vulnfrog scim mappings list
+  vulnfrog scim mappings set <group-id> --role member
+  ```
+
+  REST management endpoints are `GET/POST /api/v1/scim/tokens`,
+  `DELETE /api/v1/scim/tokens/{id}` (`workspace:manage` for create/revoke,
+  `members:read` for list), `GET /api/v1/scim/group-mappings`, and
+  `PUT /api/v1/scim/group-mappings/{group_id}` (`members:manage`).
+- **Audit.** Token creation/revocation and group role changes append
+  `scim.token.create`, `scim.token.revoke`, and `scim.group.role` governance audit
+  events to the external log store. SCIM adds no MCP tools: the surface remains
+  exactly 38 tools.
 
 ## Workspaces and RBAC
 

@@ -14,6 +14,9 @@ the API, operate air-gapped, and diagnose problems without leaking data.
 - [Configuration reference](#configuration-reference)
 - [Security hardening defaults (v0.12.1)](#security-hardening-defaults-v0121)
 - [Strict FIPS runtime mode](#strict-fips-runtime-mode)
+- [Universal log ingest and Datadog archives](#universal-log-ingest-and-datadog-archives)
+- [OCSF SIEM export, ticketing, and ChatOps](#ocsf-siem-export-ticketing-and-chatops)
+- [Kubernetes posture and OCI image scanning](#kubernetes-posture-and-oci-image-scanning)
 - [Declarative IaC](#declarative-iac)
 - [Alerts and agent wakeups](#alerts-and-agent-wakeups)
 - [Rate limiting and CSRF protection](#rate-limiting-and-csrf-protection)
@@ -287,6 +290,19 @@ raw log, runtime-event, or audit data; those stay in the external log store.
 
 `host.revision` also lets clients detect ordering: compare the revision before and
 after an asynchronous ingest instead of relying on wall-clock timestamps.
+
+The current SQLite schema is **v25** (migrations 1-25 in
+`internal/store/sqlite/migrations.go`). Historical migrations remain unchanged:
+migration 12 added `hosts.revision` and `analysis_jobs`, 14 added
+`hosts.inventory_hash` and composite indexes, 15 added compact host snapshot
+summaries, 20 added overlapping dual-token agent credential slots, 21-23 added
+case/snapshot indexes and content-addressed inventory blocks, and 24 added typed
+policy/routing option columns. Migration 25 adds only control-plane metadata
+tables for SIEM export sinks, ticketing integrations and links, ChatOps
+integrations/user links/replay cache, SAML providers/authn requests/identities/
+assertion replays, SCIM tokens/users/denials/groups/members, and risk
+acceptances/coverages. Like earlier schemas it stores zero raw security log,
+runtime-event, or audit rows in SQLite; those remain in the external log store.
 
 ## Liveness, readiness and evidence confidence
 
@@ -794,6 +810,174 @@ enforces a 16-byte (128-bit) minimum (32+ bytes recommended) for
 enforcement, and module version (e.g. `FIPS 140-3: enabled (module v1.0.0)` or
 `disabled (module v1.0.0)`). Record `fips_enabled`, `fips_enforced`, and
 `fips_module_version` together as runtime/module evidence.
+
+## Universal log ingest and Datadog archives
+
+Vulnfrog can ingest logs that did not come from the agent's file tailer, so
+existing Syslog/CEF/LEEF/JSON/OTLP streams and local Datadog archive exports can
+feed the same log store, detection rules, search, and compliance evidence.
+
+```bash
+vulnfrog ingest --format syslog --input ./auth.log --hostname web-1 --source auth
+vulnfrog ingest --format cef --input ./cef.ndjson --dry-run
+vulnfrog ingest --format leef --input ./leef.log
+vulnfrog ingest --format json --input ./events.jsonl --source app
+vulnfrog ingest --format otlp --input ./otlp-logs.json
+vulnfrog ingest --format datadog-s3 --input ./datadog-archive/ --dry-run
+vulnfrog ingest --format datadog-s3 --input ./datadog-archive/ --hostname web-1
+```
+
+- **Formats.** `syslog` parses RFC 5424, RFC 3164, and RFC 6587 octet-counted
+  framing; `cef` parses ArcSight CEF escaping and extensions; `leef` parses LEEF
+  delimiters; `json`/`jsonl` accepts JSON objects or arrays with 64-bit timestamp
+  handling and line bounds; `otlp` parses one OTLP JSON log export envelope per
+  input (not newline-delimited JSONL) with resource, scope, attribute,
+  isolation-depth, and timestamp bounds. `--input -` reads
+  stdin for the raw formats. `--dry-run` parses and validates locally without
+  contacting the server. `--host`/`--hostname` attribute events, and
+  `--source` sets a custom source label.
+- **HTTP API.** `POST /api/v1/ingest/logs` (requires `compliance:policy`) accepts
+  a bounded JSON body (`format`: `syslog|cef|leef|json|otlp|canonical`,
+  `payload` for raw text formats, `events` for `canonical`, optional `host_id`,
+  `hostname`, `source`, and `dry_run`; max 2 MiB request, 4 MiB gzip-expanded,
+  max 500 events per batch). The CLI uploads parsed canonical events in bounded
+  batches. Ingested events are appended to the configured log store, never to
+  SQLite.
+- **Datadog local archive import.** `--format datadog-s3` reads a local directory
+  or file containing Datadog JSONL/gzip archive exports (`*.json`, `*.jsonl`,
+  `.gz`, concatenated gzip members) and emits deduplicated canonical events.
+  Despite the historical format name, it performs **local file import**, not an
+  S3 fetch, and `--input -` is rejected.
+- **Safety bounds.** Reserved sources (`audit`, `ebpf`, and `runtime`) are
+  rejected for custom sources so external ingest cannot impersonate system-owned
+  streams. Raw inputs are capped at 4 MiB. Datadog archive walks reject symlinked directories and
+  symlinked file components, open files descriptor-relatively with `O_NOFOLLOW`
+  and regular-file checks, cap file count (default 1000, max 5000), per-file and
+  total compressed/decompressed sizes, compression ratio (decompression-bomb
+  guard), total events, parse errors, and dedupe entries, and report partial
+  progress on late corruption instead of silently succeeding.
+
+## OCSF SIEM export, ticketing, and ChatOps
+
+**OCSF v1.3.0 SIEM export.** Vulnfrog maps findings, runtime events, cases, and
+compliance results to OCSF v1.3.0 Findings category classes `2001` (Security
+Finding), `2002` (Vulnerability Finding), `2003` (Compliance Finding), `2004`
+(Detection Finding), and `2005` (Incident Finding). Export to JSON or NDJSON or
+deliver through configured sinks:
+
+```bash
+vulnfrog export ocsf --types finding,runtime,case,compliance --format ndjson --out ocsf.ndjson
+vulnfrog export sinks list
+vulnfrog export sinks add --name splunk --kind splunk_hec --config url=https://splunk.example/services/collector --config token=...
+vulnfrog export dispatch --types finding --sink-id <sink-id>
+```
+
+Supported sink kinds are `splunk_hec`, `sentinel`, `google_secops`, `datadog`,
+`elastic`, and `syslog_cef` (TLS syslog with CEF, optional framing). Sink
+delivery is optional and disabled until configured; egress uses the shared
+SSRF-pinned policy with disabled redirects, response-size caps, pinned TLS floors,
+secret masking, and credential discard when a destination changes. Delivery
+state is outbox-backed so retries are bounded and failure payloads are scrubbed.
+
+**Bidirectional ticketing.** Connect Jira, GitHub, GitLab, Linear, or ServiceNow:
+
+```bash
+vulnfrog tickets integrations list
+vulnfrog tickets integrations add --name jira --provider jira --config url=https://acme.atlassian.net --config project=SEC --config email=secops@example.com --config api_token=...
+vulnfrog tickets sync --integration-id <id> --entity-type case --entity-id <case-id>
+vulnfrog tickets list
+vulnfrog tickets pull <link-id>
+vulnfrog tickets sync-proof <case-id>
+```
+
+Ticket links use deterministic dedupe keys and occurrence awareness, optimistic
+CAS reservations and stale-claim takeover for concurrent sync, and marker-based
+comment deduplication. When a verified remediation proof closes a case, linked
+tickets can be closed automatically with proof markers; `pull` reconciles remote
+status back while refusing to override verified closed links. Provider adapters
+reject redirects and oversized responses and never carry credentials to a
+changed host.
+
+**Signed Slack/Teams ChatOps.** ChatOps action handlers are **API-driven signed
+webhooks**, not CLI subcommands. Register a Slack or Teams integration with its
+signing secret/tenant configuration; incoming action requests are verified with
+HMAC signatures, timestamp skew bounds, tenant checks, and a replay cache before
+performing allowlisted actions. Secrets are masked in API responses, and
+workspace/user links bind actions to authorized operators.
+
+## Kubernetes posture and OCI image scanning
+
+**Kubernetes posture (`vulnfrog k8s scan`).** Evaluates a cluster snapshot plus
+optional Kubernetes audit logs for rules `K8S-001` through `K8S-010`:
+
+| Rule | Finding |
+| --- | --- |
+| `K8S-001` | Privileged container (including privileged DaemonSet containers) |
+| `K8S-002` | Pod shares host namespaces or DaemonSet shares host namespaces |
+| `K8S-003` | HostPath volume mounted |
+| `K8S-004` | Dangerous container security context |
+| `K8S-005` | ServiceAccount token automounted |
+| `K8S-006` | Workload uses the default ServiceAccount |
+| `K8S-007` | `cluster-admin` bound to risky subjects |
+| `K8S-008` | Risky RBAC permission grant |
+| `K8S-009` | Exposed workload |
+| `K8S-010` | Container runs as root on an exposed workload |
+
+```bash
+vulnfrog k8s scan --kubeconfig ~/.kube/config --context prod --audit-log ./audit.jsonl
+vulnfrog k8s scan --in-cluster
+vulnfrog k8s scan --snapshot ./cluster.json --json
+vulnfrog k8s audit --file ./audit.jsonl --fail-on high
+```
+
+`vulnfrog k8s scan` collects read-only via the Kubernetes API (kubeconfig or
+in-cluster ServiceAccount), validates HTTPS URLs and TLS material, rejects
+cross-origin credential redirects and metadata targets, enforces page/object/
+byte limits, and can evaluate locally or through the Hub (`--hub`, REST
+`POST /api/v1/k8s/evaluate`). `--snapshot` evaluates a supplied JSON snapshot
+without contacting a cluster. The Helm chart's opt-in `k8sCollector` provisions a
+least-privilege read-only ClusterRole (`get`/`list` only, no `secrets`, never the
+`default` ServiceAccount). `vulnfrog k8s audit` evaluates Kubernetes audit log
+JSONL (file or stdin) for `K8S-AUDIT-001` interactive pod access,
+`K8S-AUDIT-002` secret read access, `K8S-AUDIT-003` RBAC mutation/escalation or
+impersonation, `K8S-AUDIT-004` anonymous API access, `K8S-AUDIT-005` privileged
+or host-namespace pod creation, and `K8S-AUDIT-006` ServiceAccount token
+creation.
+
+**Native OCI image scanning (`vulnfrog oci scan`).** Scans a Registry v2 image
+reference, a local OCI image layout, or an OCI/Docker save tar archive:
+
+```bash
+vulnfrog oci scan registry.example.com/team/app:1.0 --platform linux/amd64
+vulnfrog oci scan --layout ./oci-layout --vex ./openvex.json --offline --bundle ./bundle.json
+vulnfrog oci scan --archive ./image.tar --offline --bundle ./bundle.json --fail-on high --fail-on-kev --fail-on-unknown
+vulnfrog oci scan registry.example.com/team/app:1.0 --docker-config ~/.docker/config.json
+```
+
+It parses dpkg, apk, RPM (NDB/SQLite/BDB), Go module, npm (`package-lock.json`),
+and PyPI metadata from image layers, then matches OSV advisories (or a local
+offline advisory bundle with `--offline --bundle`; local `--bundle` parses the
+bundle JSON directly, so verify detached signatures separately with
+`vulnfrog bundle verify`), CISA KEV, EPSS, and optional OpenVEX suppression
+documents. Local OCI layouts and archives still query OSV unless `--offline` is
+passed; local `--fail-on-kev` has no KEV or EPSS source without `--bundle`, so
+supply a verified bundle containing current KEV data (`kev_cves`; an empty
+`kev_cves` list is accepted without triggering `--fail-on-unknown`) together
+with `--fail-on-unknown` for strict local KEV gating.
+`vulnfrog oci scan --hub` (REST `POST /api/v1/oci/scan`, requiring
+`scans:evaluate`) returns OCI image scan reports; correlating image findings
+with Kubernetes workload graph context uses `POST /api/v1/k8s/evaluate` with
+both `cluster` and `images`. Registry access enforces HTTPS (private
+registries require `--allow-private-registry` while metadata blocks remain),
+trusted auth-realm mappings so bearer credentials are only sent to trusted
+realms, cross-origin redirect credential stripping, digest verification, and
+bounded descriptor/layer extraction. Local archive extraction rejects path
+traversal, tracks whiteouts and replacements, and enforces
+decompression-ratio/size/index bounds. Image contents are never executed. Exit
+codes follow the scan-gate convention (`0` pass, including incomplete
+evaluations by default with a warning; `1` policy violation; `2` invalid input;
+`3` runtime/auth error; `4` incomplete evaluation when `--fail-on-unknown` is
+set and no policy violation occurred).
 
 ## Declarative IaC
 
