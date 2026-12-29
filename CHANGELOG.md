@@ -2,6 +2,25 @@
 
 All notable changes to Vulnfrog are documented in this file.
 
+## [v0.21.1] - 2026-12-29
+
+### First-Run Brief Credibility, Evidence-Based Exposure & Passive Attribution
+- **First-run brief credibility, evidence-based exposure & passive attribution (#82):**
+  - **W0.1 capped brief CVE summary:** Capped rendered `vulnfrog scan` security brief CVE evidence to top 3 CVEs (ordered by KEV, severity, EPSS, and CVE ID for attack-path evidence, and the first 3 lexicographically sorted IDs for standalone findings) with `+N more` overflow and clear fix guidance while preserving full CVE ID lists in JSON output (`cmd/vulnfrog/brief.go`).
+  - **W0.2 evidence-based exposure attribution & KEV protection:** Tightened package-to-service and running-process evidence attribution and reachability verdicts while preserving KEV visibility and scoring across exposure annotations.
+  - **W0.3 passive service attribution & 5-state non-downgrading exposure scope:** Added strictly passive listener/service attribution (`internal/collectors/ports.go`) and deterministic 5-state `exposure_scope` annotations (`unverified_firewall`, `missing_ip_inventory`, `private_bind`, `wildcard_private_host_ip`, `public_host_ip`) with non-downgrading graph merging, conservative `External/Network` labeling outside verified `public_host_ip`, `upstream_firewall_unverified: true` caveats (host addressing/firewall rules cannot prove upstream cloud security groups or routers permit inbound traffic), and cloud-NAT score and severity parity.
+  - **W0.4 POSIX-safe installer PATH hints & hook-first onboarding:** Hardened `scripts/install.sh` with POSIX-safe PATH hints (`sh -n` and expanded `scripts/test-install.sh`) and refreshed `README.md` and `docs/QUICKSTART.md` with hook-first "Try It in 10 Seconds" flows.
+
+### CI Isolation, eBPF Regression Coverage & Release Gates
+- **CI isolation, eBPF regression coverage & release gates (#82):**
+  - **W1 fail-closed dual-arch agent dependency isolation:** Hardened `.github/workflows/ci.yml` and `.github/workflows/release.yml` to enforce fail-closed `cmd/agent` dependency closure checks on both `linux/amd64` and `linux/arm64` with expanded forbidden packages (`auth/saml`, `auth/scim`, `k8s`, `oci`, `export`, `ticketing`, `vex`) and explicit `go list` / `grep` error handling.
+  - **Helian `v0.21.x` eBPF regression fixtures, operational docs & release requirements:** Added `internal/ebpf/helian_v021_regression_test.go` (zero production eBPF bytecode changes), documented exposure scope honesty, `ProtectHome=true` confinement boundaries, collector coverage/retention/Tailscale operations (`docs/DETECTION_AND_COMPLIANCE.md`, `docs/OPERATIONS.md`), and published the six hard release gates in `docs/RELEASE_REQUIREMENTS.md` (registered in `vulnfrog.com/docs`).
+
+### Upgrade Notes
+- **Drop-in patch release:** On SQLite schema `v25` (zero migrations), zero production eBPF changes, exact 7 direct Go dependencies, and exact 38 MCP tools preserved.
+- **Helm chart:** Bumped to `0.6.1` (`appVersion: "0.21.1"`).
+- **Release VEX:** `security/vex.json` contains 0 statements; no release `.openvex.json` asset is emitted for `v0.21.1`. Workspace risk acceptance exports/imports workspace OpenVEX separately.
+
 ## [v0.21.0] - 2026-12-28
 
 ### Enterprise Workflow, SIEM, Identity & Risk Governance

@@ -30,6 +30,6 @@ We appreciate responsible disclosure and will not pursue legal action against re
 
 - [CORE-COMMITMENT.md](CORE-COMMITMENT.md): permanent Apache-2.0 commitment, self-hosted parity, and zero telemetry
 - [THREAT_MODEL.md](THREAT_MODEL.md): trust boundaries, cryptographic verification limits, egress inventory, and out-of-scope threats
-- [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md): verified `v0.21.0` security invariants and test evidence
+- [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md): verified `v0.21.1` security invariants and test evidence
 - [vulnfrog.com/trust](https://vulnfrog.com/trust): public trust, supply-chain, and disclosure resources
 - [vulnfrog.com/.well-known/security.txt](https://vulnfrog.com/.well-known/security.txt): machine-readable security contact and disclosure policy

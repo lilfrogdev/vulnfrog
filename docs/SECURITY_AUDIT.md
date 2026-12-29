@@ -1,7 +1,7 @@
-# Vulnfrog v0.21.0 Security Audit
+# Vulnfrog v0.21.1 Security Audit
 
-**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta; 2026-12-28 v0.21.0 delta
-**Audited release:** `v0.21.0`
+**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta; 2026-12-28 v0.21.0 delta; 2026-12-29 v0.21.1 patch delta
+**Audited release:** `v0.21.1`
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
@@ -42,20 +42,30 @@ bidirectional ticketing/ChatOps, pure-stdlib SAML 2.0 SSO and SCIM 2.0, owned
 risk acceptance with workspace OpenVEX export/import, and opt-in
 cryptographically pinned agent auto-upgrade with Hub mirroring and version
 drift. These are summarized in §1, verified in I10 of §2, bounded in §5, and
-indexed in §6.
+indexed in §6. The v0.21.1 patch delta keeps schema `v25` unchanged, makes zero
+production eBPF changes (only the Helian `v0.21.x` regression test is added),
+preserves exactly 7 direct Go dependencies and 38 MCP tools, enforces fail-closed
+`linux/amd64` + `linux/arm64` agent dependency isolation, adds 5-state
+non-downgrading exposure scope honesty, and publishes `docs/RELEASE_REQUIREMENTS.md`.
+It also records the acknowledged pre-tag Gate 3 evidence-integrity exception:
+`internal/analyzer/analyzer.go` currently enforces strict raw `collector_reports`
+presence and freshness only for library-linked `RuleToxicPublicService` findings,
+while ordinary CVE and toxic findings still fall back to legacy-compatible
+`CollectorAuthoritative` on missing reports; full raw-report remediation is tracked
+separately before tagging `v0.21.1`.
 
 ---
 
 ## 1. Executive summary and architecture baseline
 
-The v0.21.0 tree preserves four non-negotiable architectural properties
+The v0.21.1 tree preserves four non-negotiable architectural properties
 introduced in the v0.10.0 two-binary refactor:
 
 | Property | Verified evidence |
 | --- | --- |
 | **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
 | **Unified FIPS 140-3 builds** | Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS 140-3 mode enabled by default. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of the Vulnfrog application itself. `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` returns true when `FIPSBuild == "true"` or `crypto/fips140.Enabled()`; in the current tree (added post-v0.16.0), `version.FIPSEnabled()`, `version.FIPSEnforced()`, and `version.FIPSModuleVersion()` expose `fips_enabled` (true in default `on` and strict `only`), `fips_enforced` (true only in `only`), and `fips_module_version` (e.g. `v1.0.0`). Default production runtime mode is `GODEBUG=fips140=on`; `GODEBUG=fips140=only` is Go's best-effort strict testing/assessment mode retained in CI and release test gates; `GODEBUG=fips140=off` disables runtime FIPS mode. |
-| **Strict `cmd/agent` dependency isolation** | `CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent` contains no `internal/store`, `internal/logstore`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/api`, `internal/compliance`, `cmd/vulnfrog`, or SQLite package. `.github/workflows/ci.yml` fails the build if any appear. |
+| **Strict `cmd/agent` dependency isolation** | `.github/workflows/ci.yml` and `.github/workflows/release.yml` verify `cmd/agent` dependency closure fail-closed on both `linux/amd64` and `linux/arm64`, failing on `go list -deps` errors, empty dependency output, `grep` exit errors, or any match against the expanded forbidden package set (including SQLite, `internal/store`, `internal/logstore`, `internal/auth`, `internal/auth/saml`, `internal/auth/scim`, `internal/api`, `internal/alerts`, `internal/wakeups`, `internal/mcp`, `internal/compliance`, `internal/cases`, `internal/proof`, `internal/externalscan`, `internal/k8s`, `internal/oci`, `internal/export`, `internal/ticketing`, `internal/vex`, `cmd/vulnfrog`, and `golang.org/x/term`). |
 | **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v25 (`internal/store/sqlite/migrations.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content; migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers; migrations 21-23 add case/query indexes and content-addressed snapshot inventory blocks; migration 24 adds typed policy/routing option columns (`options_json`, `route_json`, `route_inputs_hash`); and migration 25 adds SIEM sink, ticketing/ChatOps, SAML, SCIM, and risk-acceptance control-plane metadata tables, still with zero raw log/runtime/audit tables in SQLite. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to Parquet/S3/ClickHouse. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
 Governance audit events are SHA-256 hash-chained per workspace. SQLite's
@@ -64,7 +74,7 @@ Governance audit events are SHA-256 hash-chained per workspace. SQLite's
 verification is exposed via `GET /api/v1/audit/verify`, `vulnfrog audit verify`,
 and MCP `verify_audit_log` (optional checkpoint anchors).
 
-The v0.21.0 tree also records exactly 7 direct Go dependencies
+The v0.21.1 tree also records exactly 7 direct Go dependencies
 (`github.com/cilium/ebpf`, `github.com/parquet-go/parquet-go`,
 `golang.org/x/crypto`, `golang.org/x/sys`, `golang.org/x/term`,
 `gopkg.in/yaml.v3`, `modernc.org/sqlite`) and exactly 38 MCP tools. The new
@@ -106,7 +116,7 @@ agent reads `server_url` / `VULNFROG_SERVER_URL` from
   (`vulnfrog/v2/oidc-tx-aes256-gcm`), and MCP event cursor AEAD
   (`vulnfrog/v2/mcp-event-cursor-aes256-gcm`). Stage 1 uses dual readers: v1
   tokens and cookies remain accepted while v1 writers stay unchanged and remain
-  the default in v0.21.0 (`defaultTokenFormatVersion = tokenFormatV1` in
+  the default in v0.21.1 (`defaultTokenFormatVersion = tokenFormatV1` in
   `internal/auth/local.go:192`; v2 writers remain test-gated for a future
   release), and cross-purpose or cross-version inputs are rejected.
 - **Independent inbound and outbound TLS 1.2/1.3 floors.** Server inbound
@@ -236,14 +246,14 @@ and case-scoped wakeups are in
   expiry (max 365 days or policy cap), owner/approver and justification
   validation, verified-proof-only `fixed`, non-destructive suppression union,
   and strict OpenVEX v0.2.0 import/export. Release `security/vex.json` still has 0
-  statements in v0.21.0, so no release `.openvex.json` asset is emitted.
+  statements in v0.21.1, so no release `.openvex.json` asset is emitted.
 - **Opt-in pinned auto-upgrade (`internal/releaseverify`, `cmd/agent/upgrade.go`).**
   Separate `vulnfrog-agent-upgrade.service`/`.timer` disabled by default; Cosign
   keyless OIDC or operator-managed ECDSA P-256 verification over strict
   `SHA256SUMS`, `no-follow` bounded reads, rollout-wave gating, monotonic SemVer
   anti-downgrade, smoke checks, atomic host lock, and rollback with failed-release
   suppression. Hub remains an untrusted mirror. HKDF Stage 1 writers remain v1
-  in v0.21.0.
+  in v0.21.1.
 
 ### Schema v25 surface
 
@@ -321,11 +331,37 @@ the same governance chain, so the SQLite schema remains free of raw audit data.
 CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -count=1 ./...
 CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
 CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./...
+```
 
-CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent \
-  | grep -E 'sqlite|internal/(store|logstore|alerts|wakeups|mcp|api|compliance)|cmd/vulnfrog'
-# no output = isolation holds
+```bash
+bash <<'BASH'
+set -euo pipefail
+forbidden='modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/saml|auth/scim|api|alerts|wakeups|mcp|compliance|cases|proof|externalscan|k8s|oci|export|ticketing|vex)|cmd/vulnfrog|golang\.org/x/term'
+for arch in amd64 arm64; do
+  deps="$(GOOS=linux GOARCH="$arch" CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent)"
+  if [ -z "$deps" ]; then
+    echo "go list -deps returned no dependencies for linux/$arch" >&2
+    exit 1
+  fi
+  set +e
+  matches="$(printf '%s\n' "$deps" | grep -E "$forbidden")"
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    echo "Agent isolation violated on linux/$arch:" >&2
+    printf '%s\n' "$matches" >&2
+    exit 1
+  fi
+  if [ "$rc" -ne 1 ]; then
+    echo "Agent isolation check failed on linux/$arch (grep exit $rc)" >&2
+    exit 1
+  fi
+done
+BASH
+# no output and exit 0 = isolation holds on linux/amd64 and linux/arm64
+```
 
+```bash
 grep -Ei 'CREATE TABLE (IF NOT EXISTS )?(security_logs|runtime_events|audit_logs|raw_logs)' \
   internal/store/sqlite/migrations.go
 # no output = no raw event tables
@@ -477,7 +513,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Email SMTP egress is DNS-pinned and requires STARTTLS when configured | `netutil.ValidateSMTPTarget` and `ValidateSMTPConfig` reject control characters, raw control bytes, non-numeric or out-of-range ports, malformed hosts, bracketed IPv6 zones, and metadata/blocked hosts. `ParseRequireStartTLS` accepts only boolean spellings. `SendSMTP` resolves once through `DefaultWebhookEgressPolicy().DialContext` (which permits loopback and private/LAN relays but blocks metadata and other blocked addresses), dials the pinned IP, requires STARTTLS before AUTH when `require_starttls` is true, and uses the configured outbound TLS floor. When `require_starttls` is false, STARTTLS is opportunistic and `net/smtp.PlainAuth` permits plaintext authentication only to `localhost`, `127.0.0.1`, or `::1`. | `internal/netutil.TestValidateSMTPTarget`, `TestParseRequireStartTLS`, `TestValidateSMTPConfigRejectsRawControlCharacters`, `TestSendSMTPRequiresStartTLSBeforeAuth`, `TestSendSMTPStartTLSSuccessPreservesHostname`, `TestSendSMTPFailsOverAcrossCandidateIPsWithinBudget`, `TestSendSMTPBlocksMetadataTargets`, `TestSMTPValidationErrorsDoNotDiscloseCredentials`; `internal/alerts.TestNewEmailNotifierRejectsRawControlSMTPConfig`, `TestEmailNotifierRequireStartTLS` |
 | `base_url` and `public_url` are origin-only; `trusted_proxies` fails startup validation | `netutil.ValidateBaseURL` accepts only `http`/`https` origins, rejects path, query, fragment, userinfo, control characters, whitespace, invalid ports, and malformed hosts, and strips a trailing slash. Config loading and serve startup validate both URLs; invalid `rate_limit.trusted_proxies` entries abort startup before opening the database. | `internal/netutil.TestValidateBaseURL`; `internal/config.TestLoadHubConfigPublicURL`, `TestValidateBaseURL`, `TestLoadHubConfigTrustedProxiesValidation`; `cmd/vulnfrog.TestValidateServeStartup`, `TestInitRejectsInvalidBaseURLBeforeOpeningDB`, `TestBaseURLFlagOverridesInvalidConfiguredBaseURL` |
 | Prometheus metrics listener is disabled by default and loopback-only | `metrics.ValidateLoopbackAddr` accepts only literal `127.0.0.1` or `::1` with a numeric port in `1..65535`; `server.metrics_listen` is validated before database open and the dedicated listener serves `/metrics` in Prometheus text format with bounded label cardinality coercion. Non-loopback addresses are rejected. | `internal/metrics.TestValidateLoopbackAddr`, `TestPrometheusExpositionFormat`, `TestLabelCardinalityCoercion`, `TestHandlerRoutesAndMethods`; `cmd/vulnfrog.TestServeRejectsNonLoopbackMetricsListenBeforeDatabase`, `TestMetricsListenerServesBuildInfoAndShutsDown` |
-| HKDF-SHA256 Stage 1 separates key purposes with dual readers | `internal/auth/local.go` derives 32-byte session HMAC, OAuth CSRF HMAC, OIDC transaction AEAD, and MCP cursor AEAD keys with distinct `vulnfrog/v2/...` info strings through `crypto/hkdf`. Stage 1 accepts v1 and v2 inputs but keeps v1 writers (`defaultTokenFormatVersion = tokenFormatV1` at `internal/auth/local.go:192`) unchanged and the default in v0.21.0 (v2 writers remain test-gated for a future release); cross-purpose and cross-version tokens are rejected, including prefixed or version-tagged masquerades. | `internal/auth.TestHKDFStage1FrozenVectors`, `TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections`, `TestHKDFStage1CSRFValidation`, `TestHKDFStage1SessionRevocationParity`, `TestHKDFStage1IndependentV2Verification`, `TestHKDFStage1ConcurrentSharedInstances` |
+| HKDF-SHA256 Stage 1 separates key purposes with dual readers | `internal/auth/local.go` derives 32-byte session HMAC, OAuth CSRF HMAC, OIDC transaction AEAD, and MCP cursor AEAD keys with distinct `vulnfrog/v2/...` info strings through `crypto/hkdf`. Stage 1 accepts v1 and v2 inputs but keeps v1 writers (`defaultTokenFormatVersion = tokenFormatV1` at `internal/auth/local.go:192`) unchanged and the default in v0.21.1 (v2 writers remain test-gated for a future release); cross-purpose and cross-version tokens are rejected, including prefixed or version-tagged masquerades. | `internal/auth.TestHKDFStage1FrozenVectors`, `TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections`, `TestHKDFStage1CSRFValidation`, `TestHKDFStage1SessionRevocationParity`, `TestHKDFStage1IndependentV2Verification`, `TestHKDFStage1ConcurrentSharedInstances` |
 | Verified closure requires fresh authoritative evidence and an ECDSA P-256 proof | `internal/cases` freezes case membership and predicates at deployment, blocks verification on membership drift, stale or pre-deployment evidence, non-authoritative or legacy collectors, failed/unknown predicates, or missing signing key. `internal/proof` verifies canonical `vulnfrog.proof.v1` payloads signed with `ECDSA-P256-SHA256-DER`. The proof row, `case.verified` audit event, and governance chain entry commit in one transaction; proof rows are update/replace protected by triggers. `vulnfrog cases verify-proof` verifies envelopes offline and requires complete checkpoint flags together. | `internal/cases.TestComputeCaseKeyDeterministicAndCanonical`, `TestGroupHostFindingsDeterministicGroupingAndExclusions`, `TestCompareEcosystemVersionComparators`, `TestReconcilerVerifiedRemediationLoop`, `TestReconcilerMissingSigningKeyBlocks`, `TestReconcilerBlocksPredeploymentAndEpochMismatch`, `TestReconcilerMembershipChangedBlocks`, `TestReconcilerEpisodeReopensAfterManualClose`; `internal/proof.TestSignVerifyRoundTrip`, `TestVerifyRejectsTamperAndNonCanonical`, `TestVerifyEnvelopeOffline`, `TestVerifyEnvelopeCheckpoint`, `TestVerifyEnvelopeGovernanceReceipt`, `TestSigningDigestDomainSeparation`; `internal/api.TestVerifiedCaseEndToEndAndComplianceClosures`, `TestCaseRESTProjectionScrubsHiddenPredicatesAndProofAuth`, `TestVerifiedClosureExportDerivesFromSignedPredicatesAndEnrichesCVE`, `TestVerificationBlocksMissingCollectedAtWithZeroProofs`, `TestMixedCategoryProofAndRestrictedExportsHideRestrictedMembers`; `cmd/vulnfrog.TestCasesVerifyProofOffline` |
 | Case-scoped wakeups cannot call tools or escape their case | `MintWakeupMCPToken` fails closed; `MintCaseWakeupMCPToken` validates the active case version and trigger finding at mint time (neither is retained in the token binding or revalidated on access) and binds the token, active case, wakeup config hash, delegator, and canonical resource in one transaction. Access-time revalidation denies tools, proofs, other resources, workspace switching, revoked delegators, closed or detached cases, and modified wakeups. Tokens are delivered only in `X-Vulnfrog-MCP-Token`, never in webhook bodies, prompts, stored events, or outbox payloads; REST/MCP validation and delivery reject OpenClaw token-bearing wakeups. Prompt placeholders are restricted to six trusted server values (enforced on REST/MCP save and via safe-brief fallback on delivery). | `internal/auth.TestMintCaseWakeupMCPToken`, `TestMintWakeupMCPTokenAtomicFailures`, `TestWakeupTokenLiveRevalidation`; `internal/mcp.TestCaseBoundTokenResourceSecurity`, `TestCaseBoundTokenHostProjectionRestricted`, `TestCaseBoundTokenRevokedOnDelegatorRevocation`, `TestCaseWakeupDeliveredTokenScopesBothProtocols`, `TestResourceProofsEnvelopeVerifiesDirectly`, `TestCryptoCBOMResourceProjectionAndCaseTokenDenied`; `internal/api.TestWakeupMCPTokenDelegationFailsClosed`, `TestLegacyUnsafeTriagePromptDoesNotBlockUnrelatedPolicyUpdate` |
 
@@ -496,10 +532,10 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | SCIM 2.0 enforces hashed tokens, role ceilings, and atomic revocation | `internal/auth/scim` implements RFC 7643/7644 with `vf_scim_` tokens stored as SHA-256 hashes, workspace isolation, bounded bodies (1 MiB) and PatchOps (100), role-ceiling checks, persistent denial tombstones, CAS group updates, and atomic revocation of sessions, OAuth tokens, and API keys on deprovisioning. | `internal/auth/scim.TestBearerTokenAuthentication`, `TestUsersCRUDAndPatch`, `TestPutGroupCASConflict`, `TestWorkspaceIsolation`, `TestSCIMPatchPartialFieldsExplicitRemovalAndReprovision`, `TestRequestLimitsAndContentTypes`; `internal/api.TestSCIMProvisioningRevocationAndGroupCeiling`, `TestSCIMHTTPReprovisioningAfterDelete`, `TestOAuthTokenEndpointsRejectSCIMDeniedUsers` |
 | OCSF v1.3.0 export and SIEM sinks validate schemas and egress | `internal/export/ocsf` maps findings/runtime/cases/compliance to classes 2001-2005, validates required structured objects and enums, deep-scrubs secrets, and delivers through SSRF-pinned TLS sinks with disabled redirects, response-size caps, secret masking, and credential discard on destination changes. | `internal/export/ocsf.TestOCSF130StructuredObjectsAndEnums`, `TestValidateEventRejectsInvalidSchemas`, `TestSinkConfigValidationAndSSRF`, `TestSinkRedirectsDisabled`, `TestDeepSecretScrubbing`, `TestGoldenFixturesAllClasses`; `internal/api.TestSIEMExportSinksOCSFAndDispatch`, `TestOCSFExportRejectsOversizedEventForJSONAndNDJSON` |
 | Ticketing and ChatOps reject redirects, oversize responses, and replays | `internal/ticketing` implements Jira/GitHub/GitLab/Linear/ServiceNow adapters with SSRF-pinned egress, redirect rejection, response caps, deterministic dedupe keys, CAS sync reservations, stale-claim takeover, marker-deduplicated comments, proof-triggered closure, and signed Slack/Teams ChatOps verification (HMAC, timestamp skew, tenant, replay cache). | `internal/ticketing.TestAdapterRejectsRedirectsAndOversizedResponses`, `TestSyncTicketIdempotencyStaleTakeoverAndCAS`, `TestCloseTicketsForProofOccurrenceMatchingAndIdempotency`, `TestVerifySlackActionValidBadSkewTenantAndReplay`, `TestVerifyTeamsActionValidBadSkewTenantKeyAndReplay`; `internal/api.TestTicketSyncProofOutboxAndOpenVEXFixed`, `TestChatOpsSignedActionsAndIntegrationUpdate`, `TestTicketIntegrationDestinationChangeAtomicRejectsRacingReservation` |
-| Risk acceptance is bounded, non-destructive, and fail-closed on OpenVEX import | `internal/vex` requires target type/owner/approver/justification, mandatory bounded expiry (max 365 days or policy `max_suppression_hours`), verified-proof-only `fixed`, non-destructive suppression union, atomic create/revoke/import, and strict OpenVEX v0.2.0 structure/depth/statement/status validation. Release `security/vex.json` still has 0 statements in v0.21.0. | `internal/vex.TestValidateRiskAcceptanceRejections`, `TestParseAndValidateOpenVEXRejections`, `TestParseAndValidateOpenVEXStatementLimit`, `TestImportOpenVEXMatchesExactlyAndCommitsAtomically`, `TestImportOpenVEXRejections`, `TestGenerateOpenVEXZeroCoverageAcceptanceEmitsNothing`; `internal/api.TestRiskAcceptanceOpenVEXAndFailClosedImport`, `TestRiskAcceptanceAutoExpiry`, `TestRiskAcceptanceDirectFindingAndFingerprintSuppress` |
+| Risk acceptance is bounded, non-destructive, and fail-closed on OpenVEX import | `internal/vex` requires target type/owner/approver/justification, mandatory bounded expiry (max 365 days or policy `max_suppression_hours`), verified-proof-only `fixed`, non-destructive suppression union, atomic create/revoke/import, and strict OpenVEX v0.2.0 structure/depth/statement/status validation. Release `security/vex.json` still has 0 statements in v0.21.1. | `internal/vex.TestValidateRiskAcceptanceRejections`, `TestParseAndValidateOpenVEXRejections`, `TestParseAndValidateOpenVEXStatementLimit`, `TestImportOpenVEXMatchesExactlyAndCommitsAtomically`, `TestImportOpenVEXRejections`, `TestGenerateOpenVEXZeroCoverageAcceptanceEmitsNothing`; `internal/api.TestRiskAcceptanceOpenVEXAndFailClosedImport`, `TestRiskAcceptanceAutoExpiry`, `TestRiskAcceptanceDirectFindingAndFingerprintSuppress` |
 | Multi-framework compliance is honest and evidence packs are tamper-evident | Seven catalogs classify `automated`/`partial`/`manual` controls explicitly; manual/unknown evidence never passes silently; evidence packs bound compressed/decompressed/entry counts, canonicalize and hash every entry, sign `ECDSA-P256-SHA256-DER` over a domain-separated manifest digest, reject unsigned downgrades when a key is supplied, and detect tampering. Crypto graphs preserve `unknown` for non-authoritative/stale evidence across CNSA 2.0, NIST IR 8547, and EU DORA. | `internal/compliance.TestFrameworksCatalogMetadata`, `TestFrameworkEvidenceHonesty`, `TestEvidencePackSignedRoundTripAndDeterministicManifest`, `TestEvidencePackUnsignedAndDowngradeProtection`, `TestEvidencePackTamperDetection`; `internal/compliance.TestCryptoGraphReadinessHonesty`, `TestCryptoGraphPolicyCNSA20`, `TestCryptoGraphPolicyNISTIR8547`, `TestCryptoGraphPolicyEUDORA`, `TestCryptoGraphRound3NonAuthoritativeNodesHaveNilPQCReady` |
 | Node-posture disables host-only probes and pod enrichment | `cmd/agent` forces `EnableExtendedProbes = false`, disables the runtime pod enricher, and uses a non-collecting proc root in `node-posture`; Helm `agent.podEnrichment.enabled` injects only Downward API `VULNFROG_POD_NAME`/`VULNFROG_POD_NAMESPACE` env vars with no extra mounts or privileges, and `agent.mode` remains locked to `node-posture`. | `cmd/agent.TestNodePostureForcesExtendedProbesOff`, `TestEBPFExtendedProbesSensorOptions`; `internal/ebpf.TestProbeDefsForExtendedProbes`, `TestOpenatExtendedPrefixesWithCanaryCounts`, `TestPodMetadataCacheSanitizationAndCaps`; Helm manifest verifier |
-| HKDF Stage 1 writers remain v1 in v0.21.0 | `internal/auth/local.go:192` keeps `defaultTokenFormatVersion = tokenFormatV1`; dual readers accept v1 and v2 while v2 writer activation remains test-gated for a future release, preserving rolling upgrade and rollback compatibility and rejecting cross-purpose/cross-version inputs. | `internal/auth.TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1FrozenVectors`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections` |
+| HKDF Stage 1 writers remain v1 in v0.21.1 | `internal/auth/local.go:192` keeps `defaultTokenFormatVersion = tokenFormatV1`; dual readers accept v1 and v2 while v2 writer activation remains test-gated for a future release, preserving rolling upgrade and rollback compatibility and rejecting cross-purpose/cross-version inputs. | `internal/auth.TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1FrozenVectors`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections` |
 
 ---
 
@@ -787,7 +823,7 @@ risk acceptances suppress matching findings only until their mandatory bounded
 expiry and never delete evidence; expired or revoked acceptances reopen findings
 when no other applicable acceptance or suppression remains.
 OpenVEX import requires an operator-supplied owner and expiry. Workspace OpenVEX
-is distinct from release `security/vex.json` (0 statements in v0.21.0, no release
+is distinct from release `security/vex.json` (0 statements in v0.21.1, no release
 `.openvex.json` emitted).
 
 **G20: multi-framework compliance and evidence packs are not a certification.**
@@ -1094,9 +1130,11 @@ or audit content, so the SQLite boundary and the CI table-name gate are unchange
 `models.SnapshotFacts.CollectorReportFor` normalizes the five collector statuses
 (`complete`, `partial`, `unavailable`, `unsupported`, `skipped`) and treats a
 report as authoritative only when it is `complete`. Legacy snapshots without
-`collector_reports` fall back to the `collectors` list, and only an explicitly
-failed collector is non-authoritative, so older agents do not mass-resolve
-findings after a server upgrade. `analyzer.FindingCollectors` maps each finding to
+`collector_reports` (and snapshots omitting an individual collector entry) fall
+back per collector through the legacy `collectors` list: when both structured
+and legacy entries are absent, fast scans classify slow collectors as `skipped`,
+while other collectors default to `complete` unless explicitly marked failed in
+`collectors`. `analyzer.FindingCollectors` maps each finding to
 the collector domains that must be authoritative, and
 `analyzer.CarryForwardUnverifiedFindings` keeps prior findings open when any of
 those domains is not authoritative. `ComputeDrift` applies the same gate before
@@ -1104,6 +1142,16 @@ emitting removal events, and `internal/api/ingest.go` preserves prior package,
 port, firewall, SSH, TLS, and slow-collector facts for non-authoritative passes.
 An `unavailable` firewall with no rules also no longer produces a false
 "firewall inactive" finding.
+
+**v0.21.1 Gate 3 exception:** when both structured `collector_reports` and
+legacy `collectors` entries are absent for a collector (other than slow
+collectors on fast scans, which classify as `skipped`), the fallback defaults to
+`complete`, so missing collector reports can still resolve absent ordinary CVE
+or toxic findings unless explicitly marked failed in the legacy `collectors`
+list. Strict raw `collector_reports` presence and freshness currently applies
+only to library-linked `RuleToxicPublicService` findings
+(`internal/analyzer/analyzer.go`), and full raw-report remediation is tracked
+separately before tagging `v0.21.1`.
 
 Regression coverage: `internal/analyzer.TestCarryForwardUnverifiedFindingsCollectorCompleteness`,
 `TestComputeDriftSkipsNonAuthoritativeCollectors`, `internal/api.TestFullSnapshotCarriesForwardOnFailedCollectors`.
@@ -1313,9 +1361,9 @@ All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12
 
 ## 13. Supply-Chain Hardening: Reproducible Go Binaries, CycloneDX 1.6 SBOMs, OpenVEX v0.2.0 & SLSA v1.0 Build L2
 
-The v0.21.0 release keeps the same supply-chain gates and the artifact inventory
-with the `vulnfrog-agent` container image and OCI Helm chart (`0.6.0`) described
-in this section. Release `security/vex.json` has 0 statements in v0.21.0, so no
+The v0.21.1 release keeps the same supply-chain gates and the artifact inventory
+with the `vulnfrog-agent` container image and OCI Helm chart (`0.6.1`) described
+in this section. Release `security/vex.json` has 0 statements in v0.21.1, so no
 release `.openvex.json` asset is emitted; workspace risk acceptance separately
 supports workspace OpenVEX v0.2.0 export/import and is not a release artifact.
 
@@ -1325,7 +1373,7 @@ CLI `vulnfrog-windows-amd64.exe` and `vulnfrog-windows-arm64.exe`), 8 Linux `.de
 and `.rpm` packages for `vulnfrog` and `vulnfrog-agent` on `amd64` and `arm64`, 10
 per-binary CycloneDX 1.6 SBOMs (`<binary>.cdx.json`), `SHA256SUMS` with its keyless
 Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`), the optional OpenVEX v0.2.0
-document only when reviewed statements apply (omitted in v0.21.0 because
+document only when reviewed statements apply (omitted in v0.21.1 because
 `security/vex.json` has 0 statements), the multi-arch GHCR server image (`ghcr.io/lilfrogdev/vulnfrog`,
 `linux/amd64` and `linux/arm64`), the multi-arch `vulnfrog-agent` GHCR image
 (`ghcr.io/lilfrogdev/vulnfrog-agent`, `linux/amd64` and `linux/arm64`), and the

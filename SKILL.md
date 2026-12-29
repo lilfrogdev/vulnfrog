@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog Server (v0.21.0) over Streamable HTTP MCP (OAuth 2.1, OIDC/SAML SSO, or API key) using built-in prompts, resources, and exact 38 MCP tools. Review Linux and Kubernetes exposure, attack paths, SSH/firewall/Docker/TLS posture, CVE/KEV/EPSS triage, multi-framework compliance (NIST 800-53/FedRAMP/STIG/CIS/SOC 2/ISO 27001/PCI-DSS v4/HIPAA) with evidence packs, Fleet Crypto Asset Graph and CycloneDX 1.6 CBOM/PQC posture, SHA-256 governance audit chains, FIM, fapolicyd, and CO-RE eBPF runtime detection. Use the CLI for zero-setup scans, remediation cases with ECDSA P-256 proofs, CI scan-gate, k8s/oci scans, custom YAML/Sigma/Falco validation and backtesting, universal log ingest, Wazuh migration planning, OCSF SIEM export, ticketing, SCIM 2.0, risk acceptance/OpenVEX, declarative config, dual-token rotation, and opt-in pinned auto-upgrade.
+description: Query and triage a self-hosted Vulnfrog Server (v0.21.1) over Streamable HTTP MCP (OAuth 2.1, OIDC/SAML SSO, or API key) using built-in prompts, resources, and exact 38 MCP tools. Review Linux and Kubernetes exposure, attack paths, SSH/firewall/Docker/TLS posture, CVE/KEV/EPSS triage, multi-framework compliance (NIST 800-53/FedRAMP/STIG/CIS/SOC 2/ISO 27001/PCI-DSS v4/HIPAA) with evidence packs, Fleet Crypto Asset Graph and CycloneDX 1.6 CBOM/PQC posture, SHA-256 governance audit chains, FIM, fapolicyd, and CO-RE eBPF runtime detection. Use the CLI for zero-setup scans, remediation cases with ECDSA P-256 proofs, CI scan-gate, k8s/oci scans, custom YAML/Sigma/Falco validation and backtesting, universal log ingest, Wazuh migration planning, OCSF SIEM export, ticketing, SCIM 2.0, risk acceptance/OpenVEX, declarative config, dual-token rotation, and opt-in pinned auto-upgrade.
 ---
 
 # Vulnfrog
@@ -26,7 +26,7 @@ Rev 5 controls, ConMon remediation SLAs, and OSCAL/POA&M exports, plus a
 queryable security log / runtime event / governance audit archive and a fleet
 posture score.
 
-Vulnfrog v0.21.0 also ships read-only Kubernetes posture/audit scanning and
+Vulnfrog v0.21.1 also ships read-only Kubernetes posture/audit scanning and
 native OCI image scanning, custom detection rules with Sigma/Falco import and
 shadow replay, universal log ingest (Syslog/CEF/LEEF/JSONL/OTLP) and local
 Datadog archive import, a read-only Wazuh migration planner, seven
@@ -767,14 +767,14 @@ the MCP surface remains exactly 38 tools. Do not call them via `tools/call`.
   justification/owner/approver validation, non-destructive suppression union).
   `vulnfrog risk vex export|import` exports/imports workspace OpenVEX v0.2.0
   documents. Workspace OpenVEX is distinct from release `security/vex.json`,
-  which has 0 statements in v0.21.0 so no release `.openvex.json` is emitted.
+  which has 0 statements in v0.21.1 so no release `.openvex.json` is emitted.
 
 ## OIDC SSO
 
 Vulnfrog v0.10.3 added pure-Go, stdlib-only OpenID Connect SSO (zero new `go.mod`
 dependencies, compatible with the CMVP-validated Go Cryptographic Module v1.0.0 /
 Certificate #5247 and the default `GODEBUG=fips140=on` mode) for `vulnfrog login`
-and MCP OAuth. Native SAML 2.0 SSO is available separately in v0.21.0 (see the
+and MCP OAuth. Native SAML 2.0 SSO is available separately in v0.21.1 (see the
 SAML section above); OIDC itself remains pure stdlib. Under `GODEBUG=fips140=only`, a conservative
 Vulnfrog project policy restricts OIDC ID tokens to RSA and ECDSA (the Go
 Cryptographic Module v1.0.0 itself includes EdDSA).
@@ -1069,16 +1069,24 @@ service on port N affect us?"
 
 Verdict tiers:
 
+A matched asset is not the same as a confirmed vulnerability: a match can come from a CVE advisory or a custom `--package`/`--image`/`--service`/`--port` query, and port-only or custom queries without a CVE advisory can still return `exploitable_now`.
+
 | Verdict | Meaning | Urgency |
 | --- | --- | --- |
-| `exploitable_now` | Vulnerable asset is present, running, and reachable from an untrusted network with the firewall permitting it. | Patch or isolate now. |
-| `internal_only` | Asset is present and running but not publicly reachable (loopback/private bind, firewall-restricted, or exploited only via a local attack vector). | Patch on the normal cycle; keep it internal. |
+| `exploitable_now` | A matched asset is present (and running, or when process/service collectors are non-authoritative), not mitigated, not local-only, and exposed on a host network listener without host firewall blocking (including public-IP hosts, cloud-NAT/private-IP wildcard listeners, and hosts with `unverified_firewall`). This reflects host listener/firewall evidence and never proves upstream cloud security group or network router reachability, even for `public_host_ip`. | Patch or isolate now. |
+| `internal_only` | A matched asset is present and running (or process/service collectors are non-authoritative), not mitigated, and either not exposed on an unblocked host network listener (loopback bind or host-firewall restricted/blocked; non-loopback private binds can still be marked exposed and yield `exploitable_now`) or limited to a local-only attack vector. | Patch on the normal cycle; keep it internal. |
 | `present_mitigated` | Asset exists but is not running, or a compensating control (for example hardened SSH) neutralizes it. Already-patched versions are reported as `not_affected`. | Verify the mitigation still holds. |
 | `not_affected` | No matching vulnerable asset was found, or no snapshot is available. | Confirm data freshness before concluding. |
 
-Amplifiers escalate severity: `kev` (CISA known exploited), `high_epss`
-(exploitation likely), `public_unblocked` (reachable with the firewall open),
-`root` (asset runs as root), and `privileged` (privileged container). If a
+Amplifiers provide prioritization context appended after the verdict is
+determined: `kev` (CISA known exploited), `high_epss` (EPSS >= 0.10, a
+prioritization signal rather than proof that exploitation is likely),
+`public_unblocked` (assigned independently of the final verdict whenever the
+matched asset is present and has an externally exposed listener not blocked by
+the host firewall, including cloud-NAT/private-IP hosts, private binds, and
+`unverified_firewall` state, and even when the final verdict is
+`present_mitigated` or local-only `internal_only`), `root` (asset runs as root),
+and `privileged` (privileged container). If a
 `cve_id` advisory cannot be loaded, the tool degrades to a custom `package`
 match and returns `warnings`; a bare `cve_id` without `package` returns an
 error. If the response includes `warnings`, say so.

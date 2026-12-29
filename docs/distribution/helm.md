@@ -1,7 +1,7 @@
 # Helm Distribution
 
 Vulnfrog ships an official Helm chart at `deploy/helm/vulnfrog` (chart version
-`0.6.0`, application version `0.21.0`). It deploys:
+`0.6.1`, application version `0.21.1`). It deploys:
 
 - a headless, single-replica server StatefulSet with SQLite and Parquet log storage,
 - a restricted Linux node-posture agent DaemonSet,
@@ -613,7 +613,7 @@ host process/network inspection. The optional eBPF profile still adds only
 | --- | --- | --- |
 | `server.enabled` | `true` | Deploy server resources. |
 | `server.replicas` | `1` | Schema locks this to `1`. |
-| `server.image.repository` / `tag` / `digest` / `pullPolicy` | GHCR `0.21.0` | Non-empty digest renders `repo@digest`; otherwise `repo:tag`. |
+| `server.image.repository` / `tag` / `digest` / `pullPolicy` | GHCR `0.21.1` | Non-empty digest renders `repo@digest`; otherwise `repo:tag`. |
 | `server.existingSecret` | `""` | Required. Holds session secret and optional admin bootstrap keys. |
 | `server.secretKeys.*` | session/admin keys | Maps Secret keys to env vars. |
 | `server.baseURL` | internal Service URL | Public base URL used by the server. When set, must be a canonical credential-free origin `http(s)://host[:port]` (no path/query/fragment/credentials); `https://` is required with `tls.mode: manual`. |
@@ -638,7 +638,7 @@ host process/network inspection. The optional eBPF profile still adds only
 | `server.logStore.clickhouse.secretKeys.*` | `clickhouse-user` / `clickhouse-password` | Override Secret key names. |
 | `server.logStore.clickhouse.timeout` / `maxInsertRows` | `30s` / `0` | Request timeout (`5s..120s`) and per-insert row cap (`0..10000`; `0` uses the driver default). |
 | `agent.enabled` | `true` | Deploy agent DaemonSet. |
-| `agent.image.*` | GHCR agent `0.21.0` | Supports digest pinning. |
+| `agent.image.*` | GHCR agent `0.21.1` | Supports digest pinning. |
 | `agent.mode` | `node-posture` | Only allowed value. |
 | `agent.serverURL` | internal HTTPS Service URL | Optional override; derived URL requires `server.enabled: true` and `server.tls.mode: manual`. When non-empty must be canonical credential-free `https://` (no `@`, `?`, `#`, whitespace, `..`, or port outside `1..65535`). |
 | `agent.credentials.nodeTokenPath` | `/var/lib/vulnfrog/agent.token` | Single file directly under `/var/lib/vulnfrog/`, `/var/lib/vulnfrog-agent/`, `/etc/vulnfrog/`, or `/run/vulnfrog/`; mounted `type: File` read-only. |

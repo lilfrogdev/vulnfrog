@@ -51,9 +51,9 @@ against the previous one to produce drift events.
 ## Evidence completeness and collector reports
 
 v0.13.0+ snapshots carry `collector_reports`, a per-collector completeness contract
-for the 14 collector domains: `host`, `ports`, `firewall`, `ssh`, `docker`,
+for the 15 collector domains: `host`, `ports`, `firewall`, `ssh`, `docker`,
 `processes`, `services`, `fim`, `compliance`, `packages`, `tls`,
-`container_packages`, `stale_libraries`, and `loaded_libraries`.
+`container_packages`, `stale_libraries`, `loaded_libraries`, and `crypto_assets`.
 
 | `status` | Meaning | `authoritative` |
 | --- | --- | --- |
@@ -63,19 +63,28 @@ for the 14 collector domains: `host`, `ports`, `firewall`, `ssh`, `docker`,
 | `unsupported` | The platform has no such subsystem. | `false` |
 | `skipped` | The collector was intentionally skipped, such as slow collectors in a fast scan. | `false` |
 
-Only `complete` reports are authoritative. Finding resolution is authoritative-only:
+Only `complete` reports are authoritative. For each collector that carries a
+structured entry in `collector_reports`, finding resolution is authoritative-only:
 a finding backed by SSH, packages, TLS, Docker, FIM, ports, firewall, or compliance
-evidence stays open while the corresponding collector is not authoritative. Empty or
-missing data from an `unavailable` collector never resolves a finding and never emits
-a bogus removal drift event, so one failed collector cannot silently clear prior risk.
+evidence stays open while that collector's structured report is non-authoritative
+(`partial`, `unavailable`, `unsupported`, or `skipped`). Empty or missing data from
+an `unavailable` collector never resolves a finding and never emits a bogus removal
+drift event, so one failed collector cannot silently clear prior risk.
 
-Snapshots from agents that predate v0.13.0 do not send `collector_reports`. They are
-treated as complete unless a collector is explicitly marked failed in the legacy
-`collectors` list, which keeps server upgrades from mass-resolving findings from older
-agents. Fast scans mark slow collectors (`packages`, `tls`, `container_packages`,
-`stale_libraries`) as `skipped` and carry forward the previous inventory instead
-of resolving it; `loaded_libraries` is also skipped during fast scans without
-carrying prior loaded-library observations forward.
+Snapshots from agents that predate v0.13.0 do not send `collector_reports`, and a
+snapshot that omits an individual collector entry from `collector_reports` also falls
+back per collector to `CollectorAuthoritative`: when both structured and legacy
+`collectors` entries are absent, fast scans classify slow collectors as `skipped`
+while other collectors default to `complete` (authoritative unless explicitly marked
+failed in the legacy `collectors` list). Under this fallback, absent ordinary CVE or
+toxic findings can still resolve when collector reports are missing; currently only
+library-linked `RuleToxicPublicService` findings enforce strict raw
+`collector_reports` presence and freshness (this pre-tag Gate 3 evidence-integrity
+exception is recorded in [SECURITY_AUDIT.md](SECURITY_AUDIT.md)). Fast scans mark
+slow collectors (`packages`, `tls`, `container_packages`, `stale_libraries`,
+`crypto_assets`) as `skipped` and carry forward the previous inventory instead of
+resolving it; `loaded_libraries` is also skipped during fast scans without carrying
+prior loaded-library observations forward.
 
 ### Precision evidence and reachability
 
@@ -96,7 +105,7 @@ Reachability is a three-valued decision (verdict version `v1`): `reachable`,
 
 | State | Meaning |
 | --- | --- |
-| `reachable` | A verified `loaded_libraries` match shows the vulnerable library is loaded in a running process (`loaded` stage); listening ports, internet exposure, or runtime signals elevate that stage further rather than marking a package `reachable` without a verified loaded-library match. A verified positive match can produce `reachable` even when `loaded_libraries` coverage is `partial` or truncated. |
+| `reachable` | A verified `loaded_libraries` match shows the vulnerable library is loaded in a running process (`loaded` stage); listening ports, external/network exposure, or runtime signals elevate that stage further rather than marking a package `reachable` without a verified loaded-library match. A verified positive match can produce `reachable` even when `loaded_libraries` coverage is `partial` or truncated. |
 | `not_observed` | `loaded_libraries` coverage is `complete`, authoritative, fresh, unambiguous, and not truncated, the packages collector is authoritative, and no matching loaded-library evidence was observed. Complete coverage is required: partial, unavailable, truncated, stale, ambiguous, or missing coverage never yields `not_observed`. This describes the observation, not proof that exploitation is impossible. |
 | `unknown` | Coverage is partial, unavailable, truncated, missing, stale, or ambiguous and no verified positive match was observed, so neither `reachable` nor `not_observed` can be asserted. |
 
@@ -116,10 +125,11 @@ collection scope, memory-only mappings, or collector gaps.
 
 ## Security Context Graph and attack paths
 
-Vulnfrog correlates internet exposure, CVEs, misconfigurations, runtime signals,
-stale-library drift, and host privilege into scored multi-layer chains. A public
-Docker API plus a privileged container is evaluated as one toxic combination, not
-two unrelated facts.
+Vulnfrog correlates external/network exposure on host listeners, CVEs,
+misconfigurations, runtime signals, stale-library drift, and host privilege into
+scored multi-layer chains. Exposure here reflects host listener and host firewall
+evidence, not proven Internet reachability. A public Docker API plus a privileged
+container is evaluated as one toxic combination, not two unrelated facts.
 
 ```bash
 vulnfrog paths                                  # fleet-wide scored paths
@@ -130,26 +140,34 @@ vulnfrog paths explain web-01                   # one host's graph + ranked reme
 
 | Path kind | Meaning |
 | --- | --- |
-| `internet_cve_chain` | Internet-reachable service with a known CVE (KEV/EPSS weighted) |
-| `internet_runtime_chain` | Internet exposure plus a matching runtime detection |
-| `exposed_misconfig_chain` | Public listener weakened by a misconfiguration |
+| `internet_cve_chain` | Externally exposed service on a host listener with a known CVE (KEV/EPSS weighted) |
+| `internet_runtime_chain` | External/network exposure plus a matching runtime detection |
+| `exposed_misconfig_chain` | Externally exposed listener weakened by a misconfiguration |
 | `stale_library_chain` | Service still running patched-out shared libraries |
 | `active_intrusion_chain` | Multiple kill-chain signals or critical runtime evidence |
 
 **Scoring.** Each path starts at 10 (low), 20 (medium), 35 (high), or 50 (critical)
-based on finding severity, then adds: `+15` internet-exposed, `+15` CISA KEV, `+10`
+based on finding severity, then adds: `+15` external/network exposed (identical risk
+scoring across public-IP and cloud-NAT/private-IP hosts; "Internet" or
+"Internet-exposed" labels apply only to verified `public_host_ip`, and even
+`public_host_ip` cannot prove upstream cloud security group or network router
+reachability), `+15` CISA KEV, `+10`
 EPSS ≥ 0.20 (or `+5` at ≥ 0.10), `+15` matching runtime signal, `+10`
 root/privileged context, and `+5` missing defense. Scores cap at 100. Path severity
 is `critical` at ≥ 80 (or active intrusion, exposed KEV, or a critical toxic combo),
 `high` at ≥ 60, `medium` at ≥ 35, and `low` otherwise.
 
-**Mesh and VPN noise.** Overlay networking should not look like internet exposure.
+**Mesh and VPN noise.** Overlay networking should not look like Internet exposure.
 Mesh addresses (`100.64.0.0/10`, IPv6 ULA) are classified as non-public, and
-well-known mesh/VPN listeners are excluded from exposure scoring: UDP `41641`
-(Tailscale) and UDP `51820` (WireGuard), plus `tailscaled`, `tailscale`,
-`wireguard`, `wireguard-go`, `boringtun`, `wg`, and `wg-quick` processes. A
-Tailscale or WireGuard listener therefore does not create a phantom public attack
-path, while a real public listener on the same host still does.
+host-owned UDP mesh/VPN tunnel listeners are excluded from unrelated exposure
+attribution only when verified mesh/VPN process ownership is present: host-owned
+UDP `41641` (Tailscale) and UDP `51820` (WireGuard) listeners owned by `tailscaled`,
+`tailscale`, `wireguard`, `wireguard-go`, `boringtun`, `wg`, or `wg-quick`
+processes. Ownerless listeners on those ports are not blindly excluded,
+container-owned sockets remain eligible, and CVEs directly linked to a mesh package
+still generate attack paths. A host-owned Tailscale or WireGuard tunnel therefore
+does not create a phantom unrelated exposure path, while a real exposed listener on
+the same host still does.
 
 Equivalent REST and MCP surfaces: `GET /api/v1/attack-paths`,
 `GET /api/v1/hosts/{id}/risk-graph`, the `get_attack_paths` tool, and
@@ -465,9 +483,11 @@ vulnfrog triage --package openssl --version-lt 3.0.14
 vulnfrog triage --image nginx:1.25 --service sshd --port 22
 ```
 
-Triage answers: which hosts are affected, whether the service is actually
-reachable, KEV/EPSS context, whether exploit code or runtime evidence exists, and
-the smallest reversible remediation. `vulnfrog inventory packages|containers|services`
+Triage answers which hosts match the CVE or asset query, whether a matched library
+or service is loaded or exposed on a host network listener (without proving upstream
+cloud firewall reachability), CISA KEV/EPSS context, and suggested remediation
+guidance. Check runtime telemetry separately with `query_runtime_events` or
+`vulnfrog runtime`. `vulnfrog inventory packages|containers|services`
 searches the indexed asset inventory. The `assess_cve` and `search_inventory` MCP
 tools expose the same data to agents.
 
@@ -809,7 +829,7 @@ vulnfrog risk vex import --file workspace.openvex.json --owner security@example.
   fail-closed and mutates nothing.
 - **Distinct from release VEX.** Workspace OpenVEX is separate from the release
   supply-chain `security/vex.json` used by `scripts/generate-vex.sh`. Release
-  `security/vex.json` has 0 statements in `v0.21.0`, so no release
+  `security/vex.json` has 0 statements in `v0.21.1`, so no release
   `.openvex.json` asset is emitted. Workspace export/import is an operator
   workflow and never changes release artifacts.
 
