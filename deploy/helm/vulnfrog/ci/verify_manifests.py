@@ -433,10 +433,10 @@ def check_chart_dir(chart_dir):
             errors.append("Chart.yaml: name must be vulnfrog")
         if chart.get("type") != "application":
             errors.append("Chart.yaml: type must be application")
-        if chart.get("version") != "0.6.0":
-            errors.append("Chart.yaml: version must be 0.6.0")
-        if str(chart.get("appVersion")) != "0.21.0":
-            errors.append("Chart.yaml: appVersion must be 0.21.0")
+        if chart.get("version") != "0.6.1":
+            errors.append("Chart.yaml: version must be 0.6.1")
+        if str(chart.get("appVersion")) != "0.21.1":
+            errors.append("Chart.yaml: appVersion must be 0.21.1")
 
         values = load_yaml_one(open(os.path.join(chart_dir, "values.yaml")).read(), "values.yaml")
         values_ebpf = load_yaml_one(
@@ -2767,10 +2767,10 @@ def verify_manifests(docs, mode):
 
 def _synthetic_labels(component):
     return {
-        "helm.sh/chart": "vulnfrog-0.6.0",
+        "helm.sh/chart": "vulnfrog-0.6.1",
         "app.kubernetes.io/name": "vulnfrog",
         "app.kubernetes.io/instance": "vulnfrog",
-        "app.kubernetes.io/version": "0.21.0",
+        "app.kubernetes.io/version": "0.21.1",
         "app.kubernetes.io/managed-by": "Helm",
         "app.kubernetes.io/component": component,
     }
@@ -2893,7 +2893,7 @@ def _synthetic_valid_manifests(mode):
                     "containers": [
                         {
                             "name": "server",
-                            "image": "ghcr.io/lilfrogdev/vulnfrog:0.21.0",
+                            "image": "ghcr.io/lilfrogdev/vulnfrog:0.21.1",
                             "args": list(SERVER_ARGS),
                             "securityContext": _synthetic_security_context([]),
                             "ports": [
@@ -3108,7 +3108,7 @@ def _synthetic_valid_manifests(mode):
                     "containers": [
                         {
                             "name": "agent",
-                            "image": "ghcr.io/lilfrogdev/vulnfrog-agent:0.21.0",
+                            "image": "ghcr.io/lilfrogdev/vulnfrog-agent:0.21.1",
                             "args": agent_args,
                             "securityContext": agent_container_sc,
                             "env": agent_env,

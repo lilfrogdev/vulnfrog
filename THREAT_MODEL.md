@@ -1,6 +1,6 @@
-# Vulnfrog Threat Model (`v0.21.0`)
+# Vulnfrog Threat Model (`v0.21.1`)
 
-This document describes what Vulnfrog trusts, what it does not trust, where the boundaries sit in `v0.21.0`, and which threats are deliberately out of scope. It names the code paths and controls that implement each boundary so operators can verify the claims against the tree.
+This document describes what Vulnfrog trusts, what it does not trust, where the boundaries sit in `v0.21.1`, and which threats are deliberately out of scope. It names the code paths and controls that implement each boundary so operators can verify the claims against the tree.
 
 ## Trust Boundaries
 
@@ -70,7 +70,7 @@ Collector subprocesses use `internal/collectors.safeCommandEnv` (via `commandCon
 
 ### Agent Dependency Isolation
 
-The agent binary is built from `cmd/agent` and must not link Hub-side packages. `.github/workflows/ci.yml` and `.github/workflows/release.yml` enforce this for `linux/amd64` by failing if `go list -deps ./cmd/agent` includes SQLite, any of `internal/(store|logstore|auth|alerts|wakeups|mcp|api|compliance|cases|proof|externalscan)`, `cmd/vulnfrog`, or `golang.org/x/term`. This keeps database drivers, HTTP server auth/session code, wakeup dispatch, MCP server code, and CLI-only packages out of the host-resident binary.
+The agent binary is built from `cmd/agent` and must not link Hub-side packages. `.github/workflows/ci.yml` and `.github/workflows/release.yml` enforce fail-closed dependency isolation across both `linux/amd64` and `linux/arm64`, failing on `go list -deps` failures, empty dependency output, `grep` exit errors, or any match against `modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/saml|auth/scim|api|alerts|wakeups|mcp|compliance|cases|proof|externalscan|k8s|oci|export|ticketing|vex)|cmd/vulnfrog|golang\.org/x/term`. This keeps database drivers, HTTP server auth/session code, wakeup dispatch, MCP server code, and CLI-only packages out of the host-resident binary.
 
 ### Privileged Install and Upgrade Paths
 
@@ -136,7 +136,7 @@ Release automation lives in `.github/workflows/release.yml`, with reproducibilit
 - **Signing:** keyless Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`) over `SHA256SUMS`, covering 10 pure-Go binaries, 10 deterministic compressed archives, 8 Linux `.deb`/`.rpm` packages, 10 CycloneDX 1.6 SBOMs (`*.cdx.json`), and optional OpenVEX v0.2.0 (`vulnfrog_<version>.openvex.json`). GHCR server and agent images and the OCI Helm chart are also keyless-Cosign-signed. Linux packages are covered by signed `SHA256SUMS` rather than individually signed. Separate from release VEX, workspace risk acceptance supports exporting and importing workspace OpenVEX v0.2.0 documents with `vulnfrog risk vex export|import`.
 - **Reproducible binaries:** `make verify-reproducible` (`./scripts/verify-reproducible.sh`) compares two clean local builds for the selected `GOOS`/`GOARCH` target under identical `SOURCE_DATE_EPOCH`, UTC `BUILD_DATE`, 12-char `COMMIT`, `VERSION`, Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, and `-trimpath -buildvcs=false`. `.deb`/`.rpm` archive metadata and container image layers are outside the byte-identical claim.
 - **SBOMs:** deterministic CycloneDX 1.6 SBOMs (`*.cdx.json`) generated with checksum-pinned `cyclonedx-gomod -std -noserial -notimestamp`.
-- **VEX:** release OpenVEX v0.2.0 from `security/vex.json`, which has 0 statements in `v0.21.0`; therefore no release `.openvex.json` asset is emitted, because the artifact is produced only when human-reviewed statements apply to release PURLs and is never fabricated or emitted empty. This is distinct from workspace risk acceptance, which stores owned, time-bounded acceptances in SQLite and can export or import a workspace OpenVEX v0.2.0 document (`vulnfrog risk vex export|import`).
+- **VEX:** release OpenVEX v0.2.0 from `security/vex.json`, which has 0 statements in `v0.21.1`; therefore no release `.openvex.json` asset is emitted, because the artifact is produced only when human-reviewed statements apply to release PURLs and is never fabricated or emitted empty. This is distinct from workspace risk acceptance, which stores owned, time-bounded acceptances in SQLite and can export or import a workspace OpenVEX v0.2.0 document (`vulnfrog risk vex export|import`).
 - **Provenance:** SLSA v1.0 Build L2 provenance via `actions/attest-build-provenance` on release artifacts and GHCR server and agent images. Vulnfrog does not claim SLSA v1.0 Build L3 (which requires isolated builds and unforgeable provenance, for example via a trusted reusable builder workflow).
 - **FIPS 140-3:** official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (NIST CMVP Certificate #5247) with default `GODEBUG=fips140=on`. `GODEBUG=fips140=only` is Go's strict testing/assessment mode used in CI, and `GODEBUG=fips140=off` disables runtime FIPS mode. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not to an independent FIPS certification of Vulnfrog itself.
 
@@ -219,7 +219,7 @@ Implemented in `internal/api/oauth.go`, `internal/auth/oidc.go`, and `internal/a
 - **Device Flow:** RFC 8628-based flow with explicit approve/deny and session-bound CSRF. The device exchange does not enforce `client_id`.
 - **OIDC SSO:** pure-Go implementation with fail-closed built-in role reconciliation (`ReconcileOIDCUser`).
 - **RBAC:** transactional privilege ceilings (`withImmediateTx`).
-- **Key separation:** Stage 1 HKDF-SHA256 purpose-separated dual readers; writers remain on v1 (`defaultTokenFormatVersion = tokenFormatV1` in `internal/auth/local.go:192`) throughout `v0.21.0`, and v2 writers remain test-gated for a future release.
+- **Key separation:** Stage 1 HKDF-SHA256 purpose-separated dual readers; writers remain on v1 (`defaultTokenFormatVersion = tokenFormatV1` in `internal/auth/local.go:192`) throughout `v0.21.1`, and v2 writers remain test-gated for a future release.
 - **Password hashing:** Argon2id concurrency cap (`argonMaxConcurrent = 8`).
 - **Abuse limits:** configurable tiered rate limiting and atomic pairing quotas.
 

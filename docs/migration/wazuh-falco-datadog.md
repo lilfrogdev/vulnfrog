@@ -1,6 +1,6 @@
 # Migration Guide: Wazuh, Falco, and Datadog
 
-This guide covers three common paths to self-hosted Vulnfrog `v0.21.0`:
+This guide covers three common paths to self-hosted Vulnfrog `v0.21.1`:
 
 1. Wazuh 4.x agent fleet discovery and rollout planning
 2. Falco custom rule shadow import and cutover

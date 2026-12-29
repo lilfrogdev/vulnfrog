@@ -5,7 +5,7 @@
   roles:
     - role: vulnfrog_agent
   vars:
-    vulnfrog_agent_version: "0.21.0"
+    vulnfrog_agent_version: "0.21.1"
     vulnfrog_agent_server_url: "https://vulnfrog.example.com"
     vulnfrog_agent_enrollment_token: "{{ vault_vulnfrog_enrollment_token }}"
     vulnfrog_agent_tags:
