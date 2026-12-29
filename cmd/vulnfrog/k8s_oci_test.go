@@ -900,6 +900,337 @@ users:
 	}
 }
 
+func writeK8sOCIDockerSaveArchive(t *testing.T, files []k8sOCITestFile) string {
+	t.Helper()
+	layer := k8sOCITestTar(t, files)
+	config := []byte(`{"architecture":"amd64","os":"linux","config":{}}`)
+	configDigest := k8sOCITestDigest(config)
+	configName := strings.TrimPrefix(configDigest, "sha256:") + ".json"
+	manifest, err := json.Marshal([]map[string]any{{
+		"Config":   configName,
+		"RepoTags": []string{"myrepo/app:1.0"},
+		"Layers":   []string{"layer0/layer.tar"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tarBytes := k8sOCITestTar(t, []k8sOCITestFile{
+		{name: "manifest.json", body: manifest},
+		{name: configName, body: config},
+		{name: "layer0/layer.tar", body: layer},
+	})
+	path := filepath.Join(t.TempDir(), "docker-save.tar")
+	if err := os.WriteFile(path, tarBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestOCIScanLocalDockerSaveHonestMetadata(t *testing.T) {
+	tarPath := writeK8sOCIDockerSaveArchive(t, []k8sOCITestFile{
+		{name: "etc/os-release", body: []byte("ID=ubuntu\nVERSION_ID=\"22.04\"\n")},
+		{name: "var/lib/dpkg/status", body: []byte("Package: openssl\nStatus: install ok installed\nVersion: 1.0.1\nArchitecture: amd64\nOrigin: Ubuntu\n\n")},
+	})
+	bundlePath := writeK8sOCIFile(t, "bundle.json", k8sOCIBundleJSON)
+
+	code, out, errOut := runK8sOCICLI(t, "", "oci", "scan", "--archive", tarPath, "--offline", "--bundle", bundlePath, "--fail-on", "critical", "--json")
+	if code != 0 {
+		t.Fatalf("docker save scan exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	if !strings.Contains(out, `"digest_verified": false`) {
+		t.Fatalf("docker save JSON missing digest_verified false:\n%s", out)
+	}
+	var report oci.ScanReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode docker save report: %v\n%s", err, out)
+	}
+	if report.DigestVerified || report.Image.Digest != "" {
+		t.Fatalf("docker save should not be digest verified: %+v", report)
+	}
+	if report.CorrelationStatus != "uncorrelated" || report.CorrelationReason != "docker_save_missing_verified_manifest_digest" {
+		t.Fatalf("docker save correlation = %q / %q", report.CorrelationStatus, report.CorrelationReason)
+	}
+	if report.FindingOrigin != "oci_image" {
+		t.Fatalf("docker save finding origin = %q", report.FindingOrigin)
+	}
+	wantLimitation := "Lockfile entries do not prove runtime module loading, and package.json ranges do not establish installed versions."
+	foundLimitation := false
+	for _, limitation := range report.Limitations {
+		if limitation == wantLimitation {
+			foundLimitation = true
+		}
+	}
+	if !foundLimitation {
+		t.Fatalf("docker save limitations = %v", report.Limitations)
+	}
+
+	code, out, errOut = runK8sOCICLI(t, "", "oci", "scan", "--archive", tarPath, "--offline", "--bundle", bundlePath, "--fail-on", "critical")
+	if code != 0 {
+		t.Fatalf("docker save table exit=%d stderr=%s", code, errOut)
+	}
+	for _, want := range []string{
+		"Origin: oci_image",
+		"Digest Verified: false",
+		"Correlation: uncorrelated (docker_save_missing_verified_manifest_digest)",
+		"LIMITATION: " + wantLimitation,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("docker save table missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestOCIScanLocalCorrelateContainers(t *testing.T) {
+	layoutDir := t.TempDir()
+	manifestDigest := writeK8sOCILayout(t, layoutDir, "example.local/app:1.0")
+	bundlePath := writeK8sOCIFile(t, "bundle.json", k8sOCIBundleJSON)
+	baseArgs := []string{"oci", "scan", "--layout", layoutDir, "--offline", "--bundle", bundlePath, "--fail-on", "critical"}
+
+	runningTargets := writeK8sOCIFile(t, "targets-running.json", fmt.Sprintf(`[
+  {"host_id":"h1","hostname":"edge-1","container_id":"c-run","container_name":"web","state":"running","image":"example.local/app:1.0","image_digest":%q,"platform":"linux/amd64"}
+]`, manifestDigest))
+	code, out, errOut := runK8sOCICLI(t, "", append(append([]string(nil), baseArgs...), "--correlate-containers", runningTargets, "--json")...)
+	if code != 0 {
+		t.Fatalf("correlated scan exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	var report oci.ScanReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode correlated report: %v\n%s", err, out)
+	}
+	if !report.DigestVerified || report.CorrelationStatus != "correlated" || report.CorrelationReason != "verified_manifest_digest_and_platform_match" {
+		t.Fatalf("unexpected correlation metadata: verified=%t status=%q reason=%q", report.DigestVerified, report.CorrelationStatus, report.CorrelationReason)
+	}
+	if len(report.CorrelatedContainers) != 1 || report.CorrelatedContainers[0].ContainerID != "c-run" || report.CorrelatedContainers[0].PlatformSource != "container_explicit" || report.CorrelatedContainers[0].MatchedDigest != manifestDigest {
+		t.Fatalf("unexpected correlated containers: %+v", report.CorrelatedContainers)
+	}
+
+	code, out, errOut = runK8sOCICLI(t, "", append(append([]string(nil), baseArgs...), "--correlate-containers", runningTargets)...)
+	if code != 0 {
+		t.Fatalf("correlated table exit=%d stderr=%s", code, errOut)
+	}
+	for _, want := range []string{"Digest Verified: true", "Correlation: correlated (verified_manifest_digest_and_platform_match)", "c-run", "linux/amd64", "LIMITATION: "} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("correlated table missing %q:\n%s", want, out)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "stopped",
+			body: fmt.Sprintf(`[{"host_id":"h1","container_id":"c-stop","state":"exited","image_digest":%q,"platform":"linux/amd64"}]`, manifestDigest),
+		},
+		{
+			name: "wrong-platform",
+			body: fmt.Sprintf(`[{"host_id":"h1","container_id":"c-arm","state":"running","image_digest":%q,"platform":"linux/arm64"}]`, manifestDigest),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targets := writeK8sOCIFile(t, tc.name+".json", tc.body)
+			code, out, errOut := runK8sOCICLI(t, "", append(append([]string(nil), baseArgs...), "--correlate-containers", targets, "--json")...)
+			if code != 0 {
+				t.Fatalf("uncorrelated scan exit=%d stderr=%s\n%s", code, errOut, out)
+			}
+			var report oci.ScanReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatalf("decode uncorrelated report: %v\n%s", err, out)
+			}
+			if !report.DigestVerified || report.CorrelationStatus != "uncorrelated" || report.CorrelationReason != "no_matching_running_container_digest_and_platform" || len(report.CorrelatedContainers) != 0 {
+				t.Fatalf("unexpected uncorrelated report: status=%q reason=%q containers=%+v", report.CorrelationStatus, report.CorrelationReason, report.CorrelatedContainers)
+			}
+		})
+	}
+
+	snapshotPath := writeK8sOCIFile(t, "snapshot.json", fmt.Sprintf(`{
+  "host_id": "h1",
+  "facts": {
+    "host": {"hostname": "edge-1", "os": "linux", "arch": "x86_64"},
+    "docker": {
+      "available": true,
+      "containers": [
+        {"id": "c-snap-run", "name": "web", "image": "example.local/app:1.0", "image_digest": %q, "state": "running"},
+        {"id": "c-snap-stop", "name": "old", "image": "example.local/app:1.0", "image_digest": %q, "state": "exited"}
+      ]
+    }
+  }
+}`, manifestDigest, manifestDigest))
+	code, out, errOut = runK8sOCICLI(t, "", append(append([]string(nil), baseArgs...), "--correlate-containers", snapshotPath, "--json")...)
+	if code != 0 {
+		t.Fatalf("snapshot correlate exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	report = oci.ScanReport{}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode snapshot correlated report: %v\n%s", err, out)
+	}
+	if !report.DigestVerified || report.CorrelationStatus != "correlated" || len(report.CorrelatedContainers) != 1 {
+		t.Fatalf("snapshot correlation failed: verified=%t status=%q containers=%+v", report.DigestVerified, report.CorrelationStatus, report.CorrelatedContainers)
+	}
+	correlated := report.CorrelatedContainers[0]
+	if correlated.ContainerID != "c-snap-run" || correlated.Hostname != "edge-1" || correlated.Platform != "linux/amd64" || correlated.PlatformSource != "host_inferred" {
+		t.Fatalf("unexpected snapshot correlation: %+v", correlated)
+	}
+}
+
+func TestOCIScanHubCacheFlagsAndMetadataPreservation(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	hubResp := oci.ScanReport{
+		Image:               oci.ImageMetadata{Reference: "example.local/app@" + digest, Digest: digest, OS: "linux", Arch: "amd64"},
+		Complete:            true,
+		Packages:            []oci.ImagePackage{},
+		Vulnerabilities:     []oci.ImageVulnerability{},
+		DigestVerified:      true,
+		FindingOrigin:       oci.FindingOriginOCIImage,
+		CacheHit:            true,
+		AdvisoryReevaluated: true,
+	}
+	hub := newOCIFakeHub(t, hubResp)
+	targetsPath := writeK8sOCIFile(t, "targets.json", fmt.Sprintf(`[{"host_id":"h1","container_id":"c1","state":"running","image_digest":%q,"platform":"linux/amd64"}]`, digest))
+
+	code, out, errOut := runK8sOCICLI(t, "", "oci", "scan", "example.local/app@"+digest,
+		"--platform", "linux/amd64", "--hub", "--use-cache",
+		"--correlate-containers", targetsPath, "--correlate-workspace",
+		"--url", hub.server.URL, "--key", "test-key", "--json")
+	if code != 0 {
+		t.Fatalf("hub use-cache exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	var report oci.ScanReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode use-cache report: %v\n%s", err, out)
+	}
+	if !report.CacheHit || !report.AdvisoryReevaluated {
+		t.Fatalf("cache flags missing: %+v", report)
+	}
+	reqs, _ := hub.snapshot()
+	if len(reqs) != 1 {
+		t.Fatalf("hub calls = %d, want 1", len(reqs))
+	}
+	req := reqs[0]
+	if !req.UseDigestCache || req.ReevaluateCached || req.Platform != "linux/amd64" ||
+		req.Registry != "example.local" || req.Repository != "app" || req.ImageDigest != digest ||
+		!req.CorrelateWorkspaceContainers || len(req.CorrelateContainers) != 1 || req.CorrelateContainers[0].ContainerID != "c1" {
+		t.Fatalf("unexpected use-cache hub request: %+v", req)
+	}
+
+	code, _, errOut = runK8sOCICLI(t, "", "oci", "scan", "--platform", "linux/amd64", "--hub", "--reevaluate-cached",
+		"--registry", "example.local", "--repository", "org/app", "--digest", digest,
+		"--url", hub.server.URL, "--key", "test-key", "--json")
+	if code != 0 {
+		t.Fatalf("hub reevaluate exit=%d stderr=%s", code, errOut)
+	}
+	reqs, _ = hub.snapshot()
+	if len(reqs) != 2 {
+		t.Fatalf("hub calls = %d, want 2", len(reqs))
+	}
+	req = reqs[1]
+	if !req.ReevaluateCached || req.UseDigestCache || req.Platform != "linux/amd64" ||
+		req.Registry != "example.local" || req.Repository != "org/app" || req.ImageDigest != digest || req.ImageRef != "" {
+		t.Fatalf("unexpected reevaluate hub request: %+v", req)
+	}
+
+	code, out, errOut = runK8sOCICLI(t, "", "oci", "scan", "--platform", "linux/amd64", "--hub", "--reevaluate-cached",
+		"--registry", "example.local", "--repository", "org/app", "--digest", digest,
+		"--url", hub.server.URL, "--key", "test-key")
+	if code != 0 {
+		t.Fatalf("hub reevaluate table exit=%d stderr=%s", code, errOut)
+	}
+	for _, want := range []string{"Cache Hit: true", "Advisory Reevaluated: true"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("reevaluate table missing %q:\n%s", want, out)
+		}
+	}
+
+	code, _, errOut = runK8sOCICLI(t, "", "oci", "scan", "--platform", "linux/amd64", "--hub", "--use-cache",
+		"--registry", "docker.io", "--repository", "library/alpine", "--digest", digest,
+		"--url", hub.server.URL, "--key", "test-key", "--json")
+	if code != 0 {
+		t.Fatalf("docker.io explicit registry exit=%d stderr=%s", code, errOut)
+	}
+
+	layoutDir := t.TempDir()
+	writeK8sOCILayout(t, layoutDir, "example.local/app:1.0")
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "use-cache without hub", args: []string{"oci", "scan", "example.local/app@" + digest, "--platform", "linux/amd64", "--use-cache"}},
+		{name: "reevaluate without hub", args: []string{"oci", "scan", "example.local/app@" + digest, "--platform", "linux/amd64", "--reevaluate-cached"}},
+		{name: "correlate-workspace without hub", args: []string{"oci", "scan", "--layout", layoutDir, "--correlate-workspace"}},
+		{name: "correlate-workspace with archive", args: []string{"oci", "scan", "--archive", "a.tar", "--hub", "--correlate-workspace"}},
+		{name: "correlate-workspace with layout", args: []string{"oci", "scan", "--layout", layoutDir, "--hub", "--correlate-workspace"}},
+		{name: "ambiguous single-label registry", args: []string{"oci", "scan", "--platform", "linux/amd64", "--hub", "--use-cache", "--registry", "myreg", "--repository", "org/app", "--digest", digest}},
+		{name: "use-cache with layout", args: []string{"oci", "scan", "--layout", layoutDir, "--hub", "--use-cache", "--platform", "linux/amd64"}},
+		{name: "reevaluate with archive", args: []string{"oci", "scan", "--archive", "a.tar", "--hub", "--reevaluate-cached", "--platform", "linux/amd64", "--registry", "example.local", "--repository", "app", "--digest", digest}},
+		{name: "use-cache missing platform", args: []string{"oci", "scan", "example.local/app@" + digest, "--hub", "--use-cache"}},
+		{name: "reevaluate missing platform", args: []string{"oci", "scan", "example.local/app@" + digest, "--hub", "--reevaluate-cached"}},
+		{name: "use-cache tag ref", args: []string{"oci", "scan", "example.local/app:1.0", "--platform", "linux/amd64", "--hub", "--use-cache"}},
+		{name: "reevaluate missing digest", args: []string{"oci", "scan", "--platform", "linux/amd64", "--hub", "--reevaluate-cached", "--registry", "example.local", "--repository", "app"}},
+		{name: "cache flags without cache mode", args: []string{"oci", "scan", "example.local/app:1.0", "--platform", "linux/amd64", "--hub", "--registry", "example.local"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append(append([]string(nil), tc.args...), "--url", hub.server.URL, "--key", "test-key", "--json")
+			code, _, errOut := runK8sOCICLI(t, "", args...)
+			if code != 2 {
+				t.Fatalf("exit=%d want 2 stderr=%s", code, errOut)
+			}
+		})
+	}
+}
+
+func TestOCIScanHubArchivePreservesLocalMetadata(t *testing.T) {
+	nonEmptyTar := writeK8sOCIDockerSaveArchive(t, []k8sOCITestFile{
+		{name: "etc/os-release", body: []byte("ID=ubuntu\nVERSION_ID=\"22.04\"\n")},
+		{name: "var/lib/dpkg/status", body: []byte("Package: openssl\nStatus: install ok installed\nVersion: 1.0.1\nArchitecture: amd64\nOrigin: Ubuntu\n\n")},
+	})
+	emptyTar := writeK8sOCIDockerSaveArchive(t, []k8sOCITestFile{
+		{name: "etc/os-release", body: []byte("ID=ubuntu\nVERSION_ID=\"22.04\"\n")},
+	})
+	hub := newOCIFakeHub(t, oci.ScanReport{
+		Complete: true,
+		Summary:  oci.ScanSummary{TotalPackages: 1},
+		Packages: []oci.ImagePackage{{Name: "openssl", Version: "1.0.1", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+	})
+	check := func(t *testing.T, raw string) {
+		t.Helper()
+		if !strings.Contains(raw, `"digest_verified": false`) || !strings.Contains(raw, `"correlation_status": "uncorrelated"`) {
+			t.Fatalf("JSON missing honest docker-save metadata:\n%s", raw)
+		}
+		var report oci.ScanReport
+		if err := json.Unmarshal([]byte(raw), &report); err != nil {
+			t.Fatalf("decode hub archive report: %v\n%s", err, raw)
+		}
+		if report.DigestVerified || report.CorrelationStatus != "uncorrelated" || report.CorrelationReason != "docker_save_missing_verified_manifest_digest" {
+			t.Fatalf("local docker-save metadata not preserved: %+v", report)
+		}
+		if report.FindingOrigin != "oci_image" || len(report.Limitations) != 2 {
+			t.Fatalf("local finding identity not preserved: origin=%q limitations=%v", report.FindingOrigin, report.Limitations)
+		}
+	}
+
+	code, out, errOut := runK8sOCICLI(t, "", "oci", "scan", "--archive", nonEmptyTar, "--hub",
+		"--url", hub.server.URL, "--key", "test-key", "--json")
+	if code != 0 {
+		t.Fatalf("hub non-empty archive exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	check(t, out)
+	reqs, _ := hub.snapshot()
+	if len(reqs) != 1 || len(reqs[0].Packages) != 1 {
+		t.Fatalf("unexpected non-empty hub request: %+v", reqs)
+	}
+
+	code, out, errOut = runK8sOCICLI(t, "", "oci", "scan", "--archive", emptyTar, "--hub",
+		"--url", hub.server.URL, "--key", "test-key", "--json")
+	if code != 0 {
+		t.Fatalf("hub empty archive exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	check(t, out)
+	reqs, _ = hub.snapshot()
+	if len(reqs) != 1 {
+		t.Fatalf("empty archive should not call hub, got %d calls", len(reqs))
+	}
+}
+
 func TestK8sScanCLIGraphTruncationMarksIncomplete(t *testing.T) {
 	const podCount = 501
 	pods := make([]k8s.Pod, 0, podCount)

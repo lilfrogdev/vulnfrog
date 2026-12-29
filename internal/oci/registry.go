@@ -90,23 +90,64 @@ func NewRegistryClient(opts ClientOptions) (*RegistryClient, error) {
 }
 
 func (c *RegistryClient) ScanImage(ctx context.Context, rawRef string, opts ScanOptions) (ScanReport, error) {
+	inv, err := c.ExtractImage(ctx, rawRef, opts.Platform, opts.Limits)
+	if err != nil {
+		return ScanReport{}, err
+	}
+	limits := normalizeLimits(opts.Limits)
+	return evaluateInventory(ctx, inv, opts, limits)
+}
+
+func (c *RegistryClient) ExtractImage(ctx context.Context, rawRef string, platform string, limits ExtractLimits) (ExtractedInventory, error) {
 	if c == nil {
-		return ScanReport{}, errors.New("oci: registry client is nil")
+		return ExtractedInventory{}, errors.New("oci: registry client is nil")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return ScanReport{}, err
+		return ExtractedInventory{}, err
 	}
 	ref, err := ParseReference(rawRef)
 	if err != nil {
-		return ScanReport{}, err
+		return ExtractedInventory{}, err
 	}
-	limits := normalizeLimits(opts.Limits)
+	return c.extractValidatedReference(ctx, ref, platform, limits)
+}
+
+func (c *RegistryClient) ExtractImageRef(ctx context.Context, ref Reference, platform string, limits ExtractLimits) (ExtractedInventory, error) {
+	if c == nil {
+		return ExtractedInventory{}, errors.New("oci: registry client is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ExtractedInventory{}, err
+	}
+	validated, err := validateReferenceIdentity(ref)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	return c.extractValidatedReference(ctx, validated, platform, limits)
+}
+
+func validateReferenceIdentity(ref Reference) (Reference, error) {
+	parsed, err := ParseReference(ref.String())
+	if err != nil {
+		return Reference{}, err
+	}
+	if parsed.Registry != ref.Registry || parsed.Repository != ref.Repository || parsed.Tag != ref.Tag || parsed.Digest != ref.Digest {
+		return Reference{}, errors.New("oci: reference identity does not match canonical parse")
+	}
+	return parsed, nil
+}
+
+func (c *RegistryClient) extractValidatedReference(ctx context.Context, ref Reference, platform string, limits ExtractLimits) (ExtractedInventory, error) {
+	lim := normalizeLimits(limits)
 	registryURL, err := validateHTTPSURL(c.policy, "https://"+registryEndpointHost(ref.Registry))
 	if err != nil {
-		return ScanReport{}, err
+		return ExtractedInventory{}, err
 	}
 	var cred authCredential
 	haveCred := false
@@ -124,15 +165,17 @@ func (c *RegistryClient) ScanImage(ctx context.Context, rawRef string, opts Scan
 		haveCred:    haveCred,
 	}
 	provider := &registryProvider{session: session}
-	data, mediaType, digest, err := provider.fetchManifest(ctx, ref.manifestReference(), limits.MaxManifestBytes)
+	data, mediaType, digest, err := provider.fetchManifest(ctx, ref.manifestReference(), lim.MaxManifestBytes)
 	if err != nil {
-		return ScanReport{}, err
+		return ExtractedInventory{}, err
 	}
-	extracted, err := extractImage(ctx, provider, data, mediaType, digest, ref.displayReference(), limits, opts.Platform)
+	extracted, err := extractImage(ctx, provider, data, mediaType, digest, ref.displayReference(), lim, platform)
 	if err != nil {
-		return ScanReport{}, err
+		return ExtractedInventory{}, err
 	}
-	return evaluateExtracted(ctx, extracted, opts, limits)
+	extracted.meta.Registry = ref.Registry
+	extracted.meta.Repository = ref.Repository
+	return inventoryFromExtractResult(extracted), nil
 }
 
 type registrySession struct {

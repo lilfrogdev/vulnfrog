@@ -57,11 +57,36 @@ type manifestDocument struct {
 }
 
 type extractResult struct {
-	meta     ImageMetadata
-	pkgs     []ImagePackage
-	removed  []ImagePackage
-	partial  bool
-	warnings []string
+	meta           ImageMetadata
+	pkgs           []ImagePackage
+	removed        []ImagePackage
+	partial        bool
+	warnings       []string
+	digestVerified bool
+}
+
+type ExtractedInventory struct {
+	Meta            ImageMetadata  `json:"meta"`
+	Packages        []ImagePackage `json:"packages"`
+	RemovedPackages []ImagePackage `json:"removed_packages,omitempty"`
+	Partial         bool           `json:"partial,omitempty"`
+	Warnings        []string       `json:"warnings,omitempty"`
+	DigestVerified  bool           `json:"digest_verified"`
+}
+
+type ImageExtractor interface {
+	ExtractImage(ctx context.Context, rawRef string, platform string, limits ExtractLimits) (ExtractedInventory, error)
+}
+
+func inventoryFromExtractResult(res extractResult) ExtractedInventory {
+	return ExtractedInventory{
+		Meta:            res.meta,
+		Packages:        res.pkgs,
+		RemovedPackages: res.removed,
+		Partial:         res.partial,
+		Warnings:        res.warnings,
+		DigestVerified:  res.digestVerified,
+	}
 }
 
 func parseManifestDocument(data []byte) (manifestDocument, bool, error) {
@@ -364,6 +389,9 @@ func extractImage(ctx context.Context, provider imageProvider, initialData []byt
 		Labels:       cfg.Labels,
 		Created:      cfg.Created,
 	}
+	if initialDigest != "" && initialDigest != manifestDigest {
+		meta.IndexDigest = initialDigest
+	}
 	if len(doc.Layers) > limits.MaxLayers {
 		return extractResult{}, fmt.Errorf("oci: layer count exceeds %d", limits.MaxLayers)
 	}
@@ -389,7 +417,9 @@ func extractImage(ctx context.Context, provider imageProvider, initialData []byt
 		}
 		meta.LayerDigests = append(meta.LayerDigests, computed)
 	}
-	return state.finalize(meta), nil
+	result := state.finalize(meta)
+	result.digestVerified = true
+	return result, nil
 }
 
 func readBlobVerified(ctx context.Context, provider imageProvider, digest string, descSize, maxBytes int64) ([]byte, error) {
@@ -1719,6 +1749,92 @@ func layoutReference(desc ociDescriptor) string {
 	return "oci-layout"
 }
 
+func ExtractLocalOCI(ctx context.Context, sourcePath, platform string, limits ExtractLimits) (ExtractedInventory, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ExtractedInventory{}, err
+	}
+	sourcePath = strings.TrimSpace(sourcePath)
+	if sourcePath == "" {
+		return ExtractedInventory{}, errors.New("oci: local OCI source path is required")
+	}
+	info, err := os.Stat(sourcePath)
+	if err != nil {
+		return ExtractedInventory{}, errors.New("oci: local OCI source is unavailable")
+	}
+	lim := normalizeLimits(limits)
+	if info.IsDir() {
+		return extractLocalLayout(ctx, sourcePath, platform, lim)
+	}
+	if !info.Mode().IsRegular() {
+		return ExtractedInventory{}, errors.New("oci: local OCI source must be a directory or regular file")
+	}
+	index, err := openArchiveIndex(sourcePath, lim)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	defer index.file.Close()
+	if _, ok := index.entries["index.json"]; !ok {
+		if _, docker := index.entries["manifest.json"]; docker {
+			return ExtractedInventory{}, errors.New("oci: Docker save manifest.json archives lack a verified OCI manifest digest")
+		}
+		return ExtractedInventory{}, errors.New("oci: archive is not an OCI image layout archive")
+	}
+	return extractOCIArchive(ctx, index, platform, lim)
+}
+
+func extractLocalLayout(ctx context.Context, dir, platform string, limits ExtractLimits) (ExtractedInventory, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ExtractedInventory{}, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return ExtractedInventory{}, errors.New("oci: cannot open layout directory")
+	}
+	defer root.Close()
+	if data, err := readRootFile(root, "oci-layout", 1<<20); err == nil {
+		if err := validateOCILayoutMarker(data); err != nil {
+			return ExtractedInventory{}, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ExtractedInventory{}, errors.New("oci: cannot read oci-layout")
+	}
+	indexData, err := readRootFile(root, "index.json", limits.MaxManifestBytes)
+	if err != nil {
+		return ExtractedInventory{}, errors.New("oci: cannot read index.json")
+	}
+	idx, err := loadLocalIndex(indexData)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	want, explicit, err := parseRequestedPlatform(platform)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	desc, err := selectDescriptor(idx.Manifests, want, explicit)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	provider := &localLayoutProvider{root: root}
+	manifestData, manifestType, digest, err := provider.fetchManifest(ctx, desc.Digest, limits.MaxManifestBytes)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	if desc.Size > 0 && int64(len(manifestData)) != desc.Size {
+		return ExtractedInventory{}, errors.New("oci: manifest descriptor size mismatch")
+	}
+	extracted, err := extractImage(ctx, provider, manifestData, manifestType, digest, layoutReference(desc), limits, platform)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	return inventoryFromExtractResult(extracted), nil
+}
+
 func ScanLocalLayout(ctx context.Context, dir string, opts ScanOptions) (ScanReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1727,47 +1843,11 @@ func ScanLocalLayout(ctx context.Context, dir string, opts ScanOptions) (ScanRep
 		return ScanReport{}, err
 	}
 	limits := normalizeLimits(opts.Limits)
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return ScanReport{}, errors.New("oci: cannot open layout directory")
-	}
-	defer root.Close()
-	if data, err := readRootFile(root, "oci-layout", 1<<20); err == nil {
-		if err := validateOCILayoutMarker(data); err != nil {
-			return ScanReport{}, err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return ScanReport{}, errors.New("oci: cannot read oci-layout")
-	}
-	indexData, err := readRootFile(root, "index.json", limits.MaxManifestBytes)
-	if err != nil {
-		return ScanReport{}, errors.New("oci: cannot read index.json")
-	}
-	idx, err := loadLocalIndex(indexData)
+	inv, err := extractLocalLayout(ctx, dir, opts.Platform, limits)
 	if err != nil {
 		return ScanReport{}, err
 	}
-	want, explicit, err := parseRequestedPlatform(opts.Platform)
-	if err != nil {
-		return ScanReport{}, err
-	}
-	desc, err := selectDescriptor(idx.Manifests, want, explicit)
-	if err != nil {
-		return ScanReport{}, err
-	}
-	provider := &localLayoutProvider{root: root}
-	manifestData, manifestType, digest, err := provider.fetchManifest(ctx, desc.Digest, limits.MaxManifestBytes)
-	if err != nil {
-		return ScanReport{}, err
-	}
-	if desc.Size > 0 && int64(len(manifestData)) != desc.Size {
-		return ScanReport{}, errors.New("oci: manifest descriptor size mismatch")
-	}
-	extracted, err := extractImage(ctx, provider, manifestData, manifestType, digest, layoutReference(desc), limits, opts.Platform)
-	if err != nil {
-		return ScanReport{}, err
-	}
-	return evaluateExtracted(ctx, extracted, opts, limits)
+	return evaluateInventory(ctx, inv, opts, limits)
 }
 
 type countingReader struct {
@@ -1959,6 +2039,47 @@ func (p *archiveProvider) openBlob(ctx context.Context, digest string, maxCompre
 	return p.index.open(name, maxCompressed)
 }
 
+func extractOCIArchive(ctx context.Context, index *archiveIndex, platform string, limits ExtractLimits) (ExtractedInventory, error) {
+	if markerData, err := index.read("oci-layout", 1<<20); err == nil {
+		if err := validateOCILayoutMarker(markerData); err != nil {
+			return ExtractedInventory{}, err
+		}
+	}
+	indexData, err := index.read("index.json", limits.MaxManifestBytes)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	idx, err := loadLocalIndex(indexData)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	want, explicit, err := parseRequestedPlatform(platform)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	desc, err := selectDescriptor(idx.Manifests, want, explicit)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	provider := &archiveProvider{index: index}
+	manifestData, manifestType, digest, err := provider.fetchManifest(ctx, desc.Digest, limits.MaxManifestBytes)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	if desc.Size > 0 && int64(len(manifestData)) != desc.Size {
+		return ExtractedInventory{}, errors.New("oci: manifest descriptor size mismatch")
+	}
+	reference := layoutReference(desc)
+	if reference == "oci-layout" {
+		reference = "oci-archive"
+	}
+	extracted, err := extractImage(ctx, provider, manifestData, manifestType, digest, reference, limits, platform)
+	if err != nil {
+		return ExtractedInventory{}, err
+	}
+	return inventoryFromExtractResult(extracted), nil
+}
+
 func ScanLocalArchive(ctx context.Context, tarPath string, opts ScanOptions) (ScanReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1975,44 +2096,11 @@ func ScanLocalArchive(ctx context.Context, tarPath string, opts ScanOptions) (Sc
 	_, hasOCIIndex := index.entries["index.json"]
 	_, hasDockerManifest := index.entries["manifest.json"]
 	if hasOCIIndex {
-		if markerData, err := index.read("oci-layout", 1<<20); err == nil {
-			if err := validateOCILayoutMarker(markerData); err != nil {
-				return ScanReport{}, err
-			}
-		}
-		indexData, err := index.read("index.json", limits.MaxManifestBytes)
+		inv, err := extractOCIArchive(ctx, index, opts.Platform, limits)
 		if err != nil {
 			return ScanReport{}, err
 		}
-		idx, err := loadLocalIndex(indexData)
-		if err != nil {
-			return ScanReport{}, err
-		}
-		want, explicit, err := parseRequestedPlatform(opts.Platform)
-		if err != nil {
-			return ScanReport{}, err
-		}
-		desc, err := selectDescriptor(idx.Manifests, want, explicit)
-		if err != nil {
-			return ScanReport{}, err
-		}
-		provider := &archiveProvider{index: index}
-		manifestData, manifestType, digest, err := provider.fetchManifest(ctx, desc.Digest, limits.MaxManifestBytes)
-		if err != nil {
-			return ScanReport{}, err
-		}
-		if desc.Size > 0 && int64(len(manifestData)) != desc.Size {
-			return ScanReport{}, errors.New("oci: manifest descriptor size mismatch")
-		}
-		reference := layoutReference(desc)
-		if reference == "oci-layout" {
-			reference = "oci-archive"
-		}
-		extracted, err := extractImage(ctx, provider, manifestData, manifestType, digest, reference, limits, opts.Platform)
-		if err != nil {
-			return ScanReport{}, err
-		}
-		return evaluateExtracted(ctx, extracted, opts, limits)
+		return evaluateInventory(ctx, inv, opts, limits)
 	}
 	if !hasDockerManifest {
 		return ScanReport{}, errors.New("oci: archive is neither an OCI layout nor a Docker save archive")
@@ -2118,5 +2206,13 @@ func scanDockerArchive(ctx context.Context, index *archiveIndex, opts ScanOption
 		meta.LayerDigests = append(meta.LayerDigests, computed)
 	}
 	extracted := state.finalize(meta)
-	return evaluateExtracted(ctx, extracted, opts, limits)
+	extracted.digestVerified = false
+	report, err := evaluateExtracted(ctx, extracted, opts, limits)
+	if err != nil {
+		return ScanReport{}, err
+	}
+	report.DigestVerified = false
+	report.CorrelationStatus = CorrelationStatusUncorrelated
+	report.CorrelationReason = "docker_save_missing_verified_manifest_digest"
+	return report, nil
 }

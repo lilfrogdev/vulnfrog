@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/api"
+	"github.com/lilfrogdev/vulnfrog/internal/detection"
 )
 
 const k8sOCIClientMinTimeout = 60 * time.Second
@@ -67,4 +68,23 @@ func (c *hubClient) ScanOCI(ctx context.Context, req api.OCIScanRequest) (*api.O
 		return nil, err
 	}
 	return &out, nil
+}
+
+type RulesHealthRequest struct {
+	Format     string `json:"format"`
+	Content    string `json:"content"`
+	Since      string `json:"since"`
+	HostID     string `json:"host_id"`
+	Source     string `json:"source"`
+	MaxEvents  int    `json:"max_events"`
+	MaxSamples int    `json:"max_samples"`
+}
+
+type RulesHealthResponse struct {
+	Report      detection.HealthReport `json:"report"`
+	Diagnostics []detection.Diagnostic `json:"diagnostics"`
+}
+
+func (c *hubClient) RulesHealth(ctx context.Context, req RulesHealthRequest) (RulesHealthResponse, error) {
+	return postInto[RulesHealthResponse](c, ctx, "/api/v1/rules/health", req)
 }

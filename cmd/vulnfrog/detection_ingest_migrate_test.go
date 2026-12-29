@@ -425,6 +425,278 @@ func TestCLIRulesBacktest(t *testing.T) {
 	}
 }
 
+func TestCLIRulesHealthOfflineAndHub(t *testing.T) {
+	h := newDIMHarness(t)
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "health-rules.yaml")
+	dimWriteFile(t, rulesPath, []byte(`rules:
+  - id: rt-bash
+    title: Bash execution
+    severity: high
+    source: runtime
+    condition:
+      field: comm
+      op: eq
+      value: bash
+  - id: stale-rule
+    title: Never hits
+    severity: low
+    source: logs
+    condition:
+      field: actor
+      op: eq
+      value: nobody
+`), 0o600)
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	dimWriteFile(t, eventsPath, []byte(
+		`{"id":"r1","kind":"exec","comm":"bash","host_id":"h1","timestamp":"2026-12-28T12:00:00Z","uid":0}`+"\n"+
+			`{"id":"r2","kind":"exec","comm":"curl","host_id":"h1","timestamp":"2026-12-28T12:00:01Z","uid":0}`+"\n",
+	), 0o600)
+
+	code, out, errOut := h.run("rules", "health", "--file", rulesPath, "--events", eventsPath, "--allowlist", "bash", "--json")
+	if code != 0 {
+		t.Fatalf("offline health json code=%d err=%q out=%q", code, errOut, out)
+	}
+	requireValidJSON(t, out)
+	var offline RulesHealthResponse
+	if err := json.Unmarshal([]byte(out), &offline); err != nil {
+		t.Fatalf("decode offline health: %v", err)
+	}
+	rep := offline.Report
+	if rep.EventsScanned != 2 || rep.RulesEvaluated != 2 || rep.MatchedEvents != 1 ||
+		rep.AllowlistSuppressedCount != 1 || rep.TotalSuppressedCount != 1 || rep.EffectiveAlertCount != 0 ||
+		rep.SuppressionUnknownCount != 0 {
+		t.Fatalf("unexpected offline health report: %+v", rep)
+	}
+	if len(rep.ZeroHitStaleRules) != 1 || rep.ZeroHitStaleRules[0] != "stale-rule" {
+		t.Fatalf("unexpected stale rules: %v", rep.ZeroHitStaleRules)
+	}
+	foundExecSignal := false
+	for _, kind := range rep.ObservedSignalKinds {
+		if kind == "host:exec" {
+			foundExecSignal = true
+		}
+	}
+	if !foundExecSignal {
+		t.Fatalf("observed signal kinds = %v", rep.ObservedSignalKinds)
+	}
+
+	code, out, errOut = h.run("rules", "health", "--file", rulesPath, "--events", eventsPath, "--allowlist", "bash")
+	if code != 0 {
+		t.Fatalf("offline health table code=%d err=%q out=%q", code, errOut, out)
+	}
+	for _, want := range []string{
+		"events_scanned: 2",
+		"rules_evaluated: 2",
+		"total_matched_events: 1",
+		"allowlist_suppressed: 1",
+		"allowlist_suppression_ratio: 1.0000",
+		"risk_acceptance_suppressed: 0",
+		"risk_acceptance_suppression_ratio: 0.0000",
+		"manual_suppressed: 0",
+		"suppression_unknown: 0",
+		"suppression_ratio: 1.0000",
+		"effective_alert_count: 0",
+		"zero_hit_stale_rules: stale-rule",
+		"rt-bash",
+		"ALLOWLIST_RATIO",
+		"RISK_ACCEPTANCE_RATIO",
+		"MANUAL_RATIO",
+		"SUPPRESSION_RATIO",
+		"observed_signal_kinds: host:exec",
+		"uncovered_observed_signals:",
+		"unobserved_signal_kinds:",
+		"uncovered_signal_kinds:",
+		"unauthorized_signal_kinds: none",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("offline health table missing %q:\n%s", want, out)
+		}
+	}
+	foundRuleRow := false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "rt-bash") && strings.HasPrefix(strings.TrimSpace(line), "rt-bash") {
+			foundRuleRow = true
+			fields := strings.Fields(line)
+			n := len(fields)
+			if n < 12 || fields[n-5] != "1.0000" || fields[n-4] != "0.0000" || fields[n-3] != "0.0000" || fields[n-2] != "1.0000" {
+				t.Fatalf("offline rule row ratios = %v:\n%s", fields, line)
+			}
+		}
+	}
+	if !foundRuleRow {
+		t.Fatalf("offline health table missing rt-bash row:\n%s", out)
+	}
+
+	code, _, errOut = h.run("rules", "health", "--file", rulesPath, "--events", eventsPath, "--allowlist", "/etc/*")
+	if code != 2 || !strings.Contains(errOut, "--allowlist") {
+		t.Fatalf("invalid allowlist code=%d err=%q", code, errOut)
+	}
+
+	var mu sync.Mutex
+	var captured RulesHealthRequest
+	var capturedPath, capturedMethod, capturedAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req RulesHealthRequest
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		captured = req
+		capturedPath = r.URL.Path
+		capturedMethod = r.Method
+		capturedAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"report":{"events_scanned":5,"parse_errors":0,"truncated":false,"duration_ms":7,"rules_evaluated":1,"matched_events":2,"allowlist_suppressed_count":1,"risk_acceptance_suppressed_count":0,"manual_suppressed_count":1,"total_suppressed_count":1,"suppression_unknown_count":1,"effective_alert_count":1,"allowlist_suppression_ratio":0.5,"risk_acceptance_suppression_ratio":0,"manual_suppression_ratio":0.5,"suppression_ratio":0.5,"zero_hit_stale_rules":["stale-rule"],"per_rule":[{"rule_id":"root-actor","title":"Root actor event","severity":"high","matched_events":2,"allowlist_suppressed_count":1,"risk_acceptance_suppressed_count":0,"manual_suppressed_count":1,"total_suppressed_count":1,"suppression_unknown_count":1,"effective_alert_count":1,"allowlist_suppression_ratio":0.5,"risk_acceptance_suppression_ratio":0,"manual_suppression_ratio":0.5,"suppression_ratio":0.5,"stale":false}],"observed_signal_kinds":["host:exec"],"uncovered_observed_signals":[],"unobserved_signal_kinds":["log:dns"],"unauthorized_signal_kinds":[],"uncovered_signal_kinds":["log:dns"]},"diagnostics":[{"severity":"warning","code":"demo","detail":"demo"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("VULNFROG_URL", srv.URL)
+	t.Setenv("VULNFROG_API_KEY", "test-key")
+
+	code, out, errOut = h.run("rules", "health", "--file", rulesPath, "--since", "6h", "--host", "h1", "--source", "auth", "--max-events", "123", "--json")
+	if code != 0 {
+		t.Fatalf("hub health json code=%d err=%q out=%q", code, errOut, out)
+	}
+	requireValidJSON(t, out)
+	var remote RulesHealthResponse
+	if err := json.Unmarshal([]byte(out), &remote); err != nil {
+		t.Fatalf("decode hub health: %v", err)
+	}
+	if remote.Report.EventsScanned != 5 || remote.Report.MatchedEvents != 2 || remote.Report.EffectiveAlertCount != 1 || len(remote.Diagnostics) != 1 {
+		t.Fatalf("unexpected hub health response: %+v", remote)
+	}
+	mu.Lock()
+	reqCopy := captured
+	pathCopy, methodCopy, authCopy := capturedPath, capturedMethod, capturedAuth
+	mu.Unlock()
+	if pathCopy != "/api/v1/rules/health" || methodCopy != http.MethodPost || authCopy != "Bearer test-key" {
+		t.Fatalf("captured path=%q method=%q auth=%q", pathCopy, methodCopy, authCopy)
+	}
+	if reqCopy.Format != "yaml" || !strings.Contains(reqCopy.Content, "rt-bash") || reqCopy.Since != "6h" ||
+		reqCopy.HostID != "h1" || reqCopy.Source != "auth" || reqCopy.MaxEvents != 123 || reqCopy.MaxSamples != 0 {
+		t.Fatalf("unexpected health request: %+v", reqCopy)
+	}
+
+	code, out, errOut = h.run("rules", "health", "--file", rulesPath, "--since", "6h", "--host", "h1", "--source", "auth", "--max-events", "123")
+	if code != 0 {
+		t.Fatalf("hub health table code=%d err=%q out=%q", code, errOut, out)
+	}
+	for _, want := range []string{
+		"events_scanned: 5",
+		"rules_evaluated: 1",
+		"total_matched_events: 2",
+		"allowlist_suppressed: 1",
+		"allowlist_suppression_ratio: 0.5000",
+		"risk_acceptance_suppressed: 0",
+		"manual_suppressed: 1",
+		"suppression_unknown: 1",
+		"suppression_ratio: 0.5000",
+		"effective_alert_count: 1",
+		"zero_hit_stale_rules: stale-rule",
+		"root-actor",
+		"ALLOWLIST_RATIO",
+		"RISK_ACCEPTANCE_RATIO",
+		"MANUAL_RATIO",
+		"SUPPRESSION_RATIO",
+		"observed_signal_kinds: host:exec",
+		"uncovered_observed_signals:",
+		"unobserved_signal_kinds: log:dns",
+		"uncovered_signal_kinds: log:dns",
+		"unauthorized_signal_kinds: none",
+		"diagnostic: severity=warning code=demo",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("hub health table missing %q:\n%s", want, out)
+		}
+	}
+	foundRootRow := false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "root-actor") {
+			foundRootRow = true
+			fields := strings.Fields(line)
+			n := len(fields)
+			if n < 12 || fields[n-5] != "0.5000" || fields[n-4] != "0.0000" || fields[n-3] != "0.5000" || fields[n-2] != "0.5000" {
+				t.Fatalf("hub rule row ratios = %v:\n%s", fields, line)
+			}
+		}
+	}
+	if !foundRootRow {
+		t.Fatalf("hub health table missing root-actor row:\n%s", out)
+	}
+}
+
+func TestCLIIngestDNSSuricataDryRun(t *testing.T) {
+	h := newDIMHarness(t)
+	dir := t.TempDir()
+	dnsInput := strings.Join([]string{
+		`{"T":"2025-12-02T14:22:31.123456Z","QH":"cfg.turbo-gateway.com","QT":"A","QC":"IN","CP":"","IP":"10.0.1.15","Upstream":"https://dns.quad9.net:443/dns-query","Elapsed":14250000,"Result":{}}`,
+		`[INFO] {"remote":"10.0.1.15","proto":"udp","name":"cfg.turbo-gateway.com.","type":"A","class":"IN","rcode":"NOERROR","size":62,"duration":"0.001234s"}`,
+		`{"__REALTIME_TIMESTAMP":"1764685351123456","_HOSTNAME":"dns01","_PID":"412","SYSLOG_IDENTIFIER":"systemd-resolved","MESSAGE":"Regular transaction 16320 for <cfg.turbo-gateway.com IN A> on scope dns on enp3s0/* now complete with <success> from network (unsigned; non-confidential)."}`,
+	}, "\n") + "\n"
+	dnsPath := filepath.Join(dir, "dns.jsonl")
+	dimWriteFile(t, dnsPath, []byte(dnsInput), 0o600)
+
+	code, out, errOut := h.run("ingest", "--format", "dns", "--input", dnsPath, "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("dns dry run code=%d err=%q out=%q", code, errOut, out)
+	}
+	requireValidJSON(t, out)
+	var dnsRes struct {
+		Format      string   `json:"format"`
+		DryRun      bool     `json:"dry_run"`
+		Parsed      int      `json:"parsed"`
+		ParseErrors int      `json:"parse_errors"`
+		Warnings    []string `json:"warnings"`
+	}
+	if err := json.Unmarshal([]byte(out), &dnsRes); err != nil {
+		t.Fatalf("decode dns dry run: %v", err)
+	}
+	if dnsRes.Format != "dns" || !dnsRes.DryRun || dnsRes.Parsed != 3 || dnsRes.ParseErrors != 0 {
+		t.Fatalf("unexpected dns dry run: %+v", dnsRes)
+	}
+	code, out, errOut = h.run("ingest", "--format", "dns", "--input", dnsPath, "--dry-run")
+	if code != 0 || !strings.Contains(out, "format: dns") || !strings.Contains(out, "dry_run: true") || !strings.Contains(out, "parsed: 3") || !strings.Contains(out, "parse_errors: 0") {
+		t.Fatalf("dns dry run table code=%d err=%q out=%q", code, errOut, out)
+	}
+
+	suricataInput := strings.Join([]string{
+		`{"timestamp":"2025-12-02T14:22:31.123456+0000","flow_id":1923374056181492,"in_iface":"enp3s0","vlan":[100],"event_type":"alert","src_ip":"10.0.1.15","src_port":52144,"dest_ip":"203.0.113.10","dest_port":443,"proto":"TCP","app_proto":"tls","host":"sensor-01","alert":{"action":"allowed","gid":1,"signature_id":2031234,"rev":3,"signature":"ET MALWARE Helian C2 Activity","category":"A Network Trojan was detected","severity":1}}`,
+		`{"timestamp":"2025-12-02T14:22:32.123456-0700","flow_id":1923374056181493,"event_type":"dns","src_ip":"10.0.1.15","src_port":52145,"dest_ip":"10.0.1.1","dest_port":53,"proto":"UDP","app_proto":"dns","host":"sensor-01","dns":{"type":"query","id":42123,"rrname":"cfg.turbo-gateway.com","rrtype":"A","tx_id":0}}`,
+		`{"timestamp":"2025-12-02T14:22:33.500000+0000","flow_id":1923374056181494,"event_type":"tls","src_ip":"10.0.1.15","src_port":52146,"dest_ip":"203.0.113.10","dest_port":443,"proto":"TCP","app_proto":"tls","host":"sensor-01","tls":{"subject":"CN=cfg.turbo-gateway.com","issuerdn":"CN=Example CA","serial":"01A2","fingerprint":"aa:bb","sni":"cfg.turbo-gateway.com","version":"TLS 1.3","ja3":{"hash":"abc123","string":"771,4865-4866"},"ja3s":{"hash":"def456","string":"771,4865"},"notbefore":"2025-11-01T00:00:00Z","notafter":"2026-02-01T00:00:00Z","session_resumed":false}}`,
+		`{"timestamp":"2025-12-02T14:22:34.000000+0000","flow_id":1923374056181495,"event_type":"http","src_ip":"10.0.1.15","src_port":52147,"dest_ip":"203.0.113.20","dest_port":80,"proto":"TCP","app_proto":"http","host":"sensor-01","http":{"hostname":"example.com","url":"/api/v1/beacon?id=7","http_user_agent":"Mozilla/5.0","http_content_type":"application/json","http_method":"GET","protocol":"HTTP/1.1","status":200,"length":128}}`,
+		`{"timestamp":"2025-12-02T14:22:35.000000+0000","flow_id":1923374056181496,"event_type":"flow","src_ip":"10.0.1.15","src_port":52148,"dest_ip":"203.0.113.10","dest_port":443,"proto":"TCP","app_proto":"tls","host":"sensor-01","flow":{"pkts_toserver":12,"pkts_toclient":9,"bytes_toserver":1840,"bytes_toclient":1296,"start":"2025-12-02T14:22:30.000000+0000","end":"2025-12-02T14:22:35.000000+0000","age":5,"state":"closed","reason":"timeout","alerted":false}}`,
+		`{"timestamp":"2025-12-02T14:23:00.000000+0000","event_type":"stats","stats":{"captured":100}}`,
+	}, "\n") + "\n"
+	suricataPath := filepath.Join(dir, "eve.json")
+	dimWriteFile(t, suricataPath, []byte(suricataInput), 0o600)
+
+	code, out, errOut = h.run("ingest", "--format", "suricata", "--input", suricataPath, "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("suricata dry run code=%d err=%q out=%q", code, errOut, out)
+	}
+	requireValidJSON(t, out)
+	var suricataRes struct {
+		Format      string   `json:"format"`
+		DryRun      bool     `json:"dry_run"`
+		Parsed      int      `json:"parsed"`
+		ParseErrors int      `json:"parse_errors"`
+		Warnings    []string `json:"warnings"`
+	}
+	if err := json.Unmarshal([]byte(out), &suricataRes); err != nil {
+		t.Fatalf("decode suricata dry run: %v", err)
+	}
+	if suricataRes.Format != "suricata" || !suricataRes.DryRun || suricataRes.Parsed != 5 || suricataRes.ParseErrors != 0 {
+		t.Fatalf("unexpected suricata dry run: %+v", suricataRes)
+	}
+	if !strings.Contains(strings.Join(suricataRes.Warnings, " "), "suricata: skipped unsupported event_type stats") {
+		t.Fatalf("suricata warnings = %v", suricataRes.Warnings)
+	}
+	code, out, errOut = h.run("ingest", "--format", "suricata", "--input", suricataPath, "--dry-run")
+	if code != 0 || !strings.Contains(out, "format: suricata") || !strings.Contains(out, "dry_run: true") || !strings.Contains(out, "parsed: 5") || !strings.Contains(out, "warning: suricata: skipped unsupported event_type stats") {
+		t.Fatalf("suricata dry run table code=%d err=%q out=%q", code, errOut, out)
+	}
+}
+
 func TestRulesClientValidate(t *testing.T) {
 	var mu sync.Mutex
 	var body []byte

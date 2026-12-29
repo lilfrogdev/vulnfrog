@@ -36,6 +36,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/notification"
+	"github.com/lilfrogdev/vulnfrog/internal/oci"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/ticketing"
@@ -75,6 +76,8 @@ type Options struct {
 	Wakeups                 *wakeups.Dispatcher
 	OutboundTLSMinVersion   uint16
 	OCIOnlineOSVQuerier     analyzer.OSVQuerier
+	OCIHubScanner           *oci.HubScanner
+	OCIDigestScanConfig     *oci.HubScannerConfig
 	RateLimit               *RateLimitConfig
 	DisableRateLimit        bool
 	OIDC                    *auth.OIDCClient
@@ -198,6 +201,7 @@ type Server struct {
 	crossOrigin             *http.CrossOriginProtection
 	outboundTLSMin          uint16
 	ociOSVQuerier           analyzer.OSVQuerier
+	ociHubScanner           *oci.HubScanner
 	k8sEvalSem              chan struct{}
 	ociScanSem              chan struct{}
 
@@ -358,6 +362,30 @@ func NewServer(opts Options) *Server {
 	}
 	if s.now == nil {
 		s.now = time.Now
+	}
+	if opts.OCIHubScanner != nil {
+		s.ociHubScanner = opts.OCIHubScanner
+		if opts.AirgapMode {
+			s.ociHubScanner.SetAirgapMode(true)
+		}
+	} else if opts.OCIDigestScanConfig != nil {
+		if opts.OCIDigestScanConfig.Enabled {
+			cfg := *opts.OCIDigestScanConfig
+			cfg.AirgapMode = cfg.AirgapMode || opts.AirgapMode
+			if cfg.TLSMinVersion < outboundTLSMin {
+				cfg.TLSMinVersion = outboundTLSMin
+			}
+			if cfg.Now == nil {
+				cfg.Now = s.currentTime
+			}
+			if scanner, err := oci.NewHubScanner(cfg); err == nil {
+				s.ociHubScanner = scanner
+			} else {
+				log.Printf("api: init oci digest scan: %v", err)
+			}
+		}
+	} else {
+		s.ociHubScanner = initOCIHubScannerFromEnv(opts.AirgapMode, outboundTLSMin, s.currentTime)
 	}
 	if s.osvClient != nil {
 		s.osvClient.SetOfflineBundleValidator(s.offlineBundleUsable)
@@ -1340,6 +1368,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/logs", s.withPerm(models.PermLogsRead, s.handleQueryLogs))
 	mux.HandleFunc("POST /api/v1/rules/validate", s.withAnyPerm([]string{models.PermCompliancePolicy, models.PermLogsRead, models.PermRuntimeRead}, s.handleValidateRules))
 	mux.HandleFunc("POST /api/v1/rules/backtest", s.withPerm(models.PermLogsRead, s.handleBacktestRules))
+	mux.HandleFunc("POST /api/v1/rules/health", s.withPerm(models.PermLogsRead, s.handleRulesHealth))
 	mux.HandleFunc("POST /api/v1/ingest/logs", s.withPerm(models.PermCompliancePolicy, s.handleIngestLogs))
 	mux.HandleFunc("GET /api/v1/audit", s.withPerm(models.PermLogsRead, s.handleQueryAudit))
 	mux.HandleFunc("GET /api/v1/audit/verify", s.withPerm(models.PermLogsRead, s.handleVerifyAudit))

@@ -7,6 +7,13 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
+const (
+	FindingOriginOCIImage = "oci_image"
+
+	CorrelationStatusCorrelated   = "correlated"
+	CorrelationStatusUncorrelated = "uncorrelated"
+)
+
 type Reference struct {
 	Original   string
 	Registry   string
@@ -49,7 +56,10 @@ type ExtractLimits struct {
 
 type ImageMetadata struct {
 	Reference    string            `json:"reference"`
+	Registry     string            `json:"registry,omitempty"`
+	Repository   string            `json:"repository,omitempty"`
 	Digest       string            `json:"digest,omitempty"`
+	IndexDigest  string            `json:"index_digest,omitempty"`
 	MediaType    string            `json:"media_type,omitempty"`
 	OS           string            `json:"os,omitempty"`
 	Arch         string            `json:"arch,omitempty"`
@@ -99,6 +109,7 @@ type ImageVulnerability struct {
 	LayerIndex        int             `json:"layer_index"`
 	LayerDigest       string          `json:"layer_digest,omitempty"`
 	DeletedByWhiteout bool            `json:"deleted_by_whiteout,omitempty"`
+	FindingOrigin     string          `json:"finding_origin,omitempty"`
 }
 
 type VEXSuppression struct {
@@ -121,17 +132,49 @@ type ScanSummary struct {
 	VEXSuppressed   int `json:"vex_suppressed"`
 }
 
+type ContainerCorrelation struct {
+	HostID         string `json:"host_id,omitempty"`
+	Hostname       string `json:"hostname,omitempty"`
+	ContainerID    string `json:"container_id"`
+	ContainerName  string `json:"container_name,omitempty"`
+	Image          string `json:"image,omitempty"`
+	ImageDigest    string `json:"image_digest"`
+	Platform       string `json:"platform"`
+	PlatformSource string `json:"platform_source,omitempty"`
+	MatchedDigest  string `json:"matched_digest"`
+}
+
+type RunningContainerTarget struct {
+	HostID         string `json:"host_id,omitempty"`
+	Hostname       string `json:"hostname,omitempty"`
+	ContainerID    string `json:"container_id"`
+	ContainerName  string `json:"container_name,omitempty"`
+	State          string `json:"state,omitempty"`
+	Image          string `json:"image,omitempty"`
+	ImageDigest    string `json:"image_digest,omitempty"`
+	Platform       string `json:"platform,omitempty"`
+	PlatformSource string `json:"platform_source,omitempty"`
+}
+
 type ScanReport struct {
-	Image           ImageMetadata        `json:"image"`
-	ScannedAt       time.Time            `json:"scanned_at"`
-	Complete        bool                 `json:"complete"`
-	Partial         bool                 `json:"partial,omitempty"`
-	Summary         ScanSummary          `json:"summary"`
-	Packages        []ImagePackage       `json:"packages"`
-	RemovedPackages []ImagePackage       `json:"removed_packages,omitempty"`
-	Vulnerabilities []ImageVulnerability `json:"vulnerabilities"`
-	VEXSuppressed   []VEXSuppression     `json:"vex_suppressed,omitempty"`
-	Warnings        []string             `json:"warnings,omitempty"`
+	Image                ImageMetadata          `json:"image"`
+	ScannedAt            time.Time              `json:"scanned_at"`
+	Complete             bool                   `json:"complete"`
+	Partial              bool                   `json:"partial,omitempty"`
+	Summary              ScanSummary            `json:"summary"`
+	Packages             []ImagePackage         `json:"packages"`
+	RemovedPackages      []ImagePackage         `json:"removed_packages,omitempty"`
+	Vulnerabilities      []ImageVulnerability   `json:"vulnerabilities"`
+	VEXSuppressed        []VEXSuppression       `json:"vex_suppressed,omitempty"`
+	Warnings             []string               `json:"warnings,omitempty"`
+	FindingOrigin        string                 `json:"finding_origin,omitempty"`
+	DigestVerified       bool                   `json:"digest_verified"`
+	CorrelationStatus    string                 `json:"correlation_status,omitempty"`
+	CorrelationReason    string                 `json:"correlation_reason,omitempty"`
+	CorrelatedContainers []ContainerCorrelation `json:"correlated_containers,omitempty"`
+	CacheHit             bool                   `json:"cache_hit,omitempty"`
+	AdvisoryReevaluated  bool                   `json:"advisory_reevaluated,omitempty"`
+	Limitations          []string               `json:"limitations,omitempty"`
 }
 
 type ScanOptions struct {

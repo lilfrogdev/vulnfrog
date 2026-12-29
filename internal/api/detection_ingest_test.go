@@ -25,6 +25,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
 )
@@ -1376,5 +1377,323 @@ func TestIngestCanonicalLargeFieldsLinearTrimAndSharedHostnameBounded(t *testing
 	requireStatus(t, resp, http.StatusOK)
 	if hostOut.Accepted != 500 {
 		t.Fatalf("accepted = %d, want 500", hostOut.Accepted)
+	}
+}
+
+func TestRulesHealthEndpointAuthorization(t *testing.T) {
+	t.Parallel()
+	env := newDetectionTestEnv(t)
+	env.setupAdmin()
+	logsKey := env.createScopedKey(t, "logs-only", []string{models.PermLogsRead})
+	bothKey := env.createScopedKey(t, "logs-runtime", []string{models.PermLogsRead, models.PermRuntimeRead})
+
+	resp := env.request(http.MethodPost, "/api/v1/rules/health", map[string]any{
+		"format": "yaml", "content": logsRootRuleYAML,
+	}, logsKey, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	for _, body := range []map[string]any{
+		{"format": "yaml", "content": runtimeKindRuleYAML},
+		{"format": "yaml", "content": logsRootRuleYAML, "source": "runtime"},
+		{"format": "yaml", "content": logsRootRuleYAML, "source": " EBPF "},
+	} {
+		var errOut struct {
+			Error string `json:"error"`
+		}
+		resp = env.request(http.MethodPost, "/api/v1/rules/health", body, logsKey, &errOut)
+		requireStatus(t, resp, http.StatusForbidden)
+		if !strings.Contains(errOut.Error, "runtime:read") {
+			t.Fatalf("unexpected forbidden error: %q", errOut.Error)
+		}
+		resp = env.request(http.MethodPost, "/api/v1/rules/health", body, bothKey, nil)
+		requireStatus(t, resp, http.StatusOK)
+	}
+}
+
+const healthRulesYAML = `id: runtime-exec
+title: Runtime Exec
+severity: high
+source: runtime
+condition:
+  field: kind
+  op: eq
+  value: exec
+---
+id: stale-rule
+title: Stale Rule
+severity: low
+source: logs
+condition:
+  field: actor
+  op: eq
+  value: nobody
+`
+
+func detectionHealthNear(t *testing.T, name string, got, want float64) {
+	t.Helper()
+	if got < want-1e-9 || got > want+1e-9 {
+		t.Fatalf("%s = %v, want %v", name, got, want)
+	}
+}
+
+func TestRulesHealthEndpointSuppressionRatiosStaleAndSignals(t *testing.T) {
+	t.Parallel()
+	env := newDetectionTestEnv(t)
+	env.setupAdmin()
+	bothKey := env.createScopedKey(t, "logs-runtime", []string{models.PermLogsRead, models.PermRuntimeRead})
+	ctx := context.Background()
+	now := time.Now().UTC()
+	hostID := "hst_health"
+	host := models.Host{
+		ID: hostID, WorkspaceID: models.DefaultWorkspaceID, Hostname: "health-host",
+		OS: "linux", Status: models.HostStatusOnline, LastHeartbeatAt: now, CreatedAt: now,
+	}
+	if err := env.store.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("upsert host: %v", err)
+	}
+	policy := models.DefaultPolicy(models.DefaultWorkspaceID)
+	policy.RuntimeAllowlist = []string{"bash"}
+	if err := env.store.UpsertPolicy(ctx, policy); err != nil {
+		t.Fatalf("upsert policy: %v", err)
+	}
+	evidence := map[string]any{
+		"package_name": "openssl", "package_version": "3.0.1",
+		"ecosystem": "deb", "product_id": "pkg:deb/openssl@3.0.1",
+	}
+	prepared := []models.Finding{
+		{
+			ID: "fnd_h1", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, Hostname: host.Hostname,
+			Fingerprint: "fp1", RuleID: "rule-cve", Category: models.CategoryCVE, Severity: models.SeverityHigh,
+			Status: models.FindingStatusOpen, Title: "h1", CVEIDs: []string{"CVE-2026-0001"},
+			Evidence: evidence, FirstSeenAt: now.Add(-time.Hour), LastSeenAt: now,
+		},
+		{
+			ID: "fnd_h2", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, Hostname: host.Hostname,
+			Fingerprint: "fp2", RuleID: "rule-cve", Category: models.CategoryCVE, Severity: models.SeverityHigh,
+			Status: models.FindingStatusOpen, Title: "h2", CVEIDs: []string{"CVE-2026-0001"},
+			Evidence: evidence, FirstSeenAt: now.Add(-time.Hour), LastSeenAt: now,
+		},
+		{
+			ID: "fnd_h3", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, Hostname: host.Hostname,
+			Fingerprint: "fp3", RuleID: "rule-logs", Category: models.CategoryLogs, Severity: models.SeverityMedium,
+			Status: models.FindingStatusOpen, Title: "h3", FirstSeenAt: now.Add(-time.Hour), LastSeenAt: now,
+		},
+	}
+	if _, err := env.store.UpsertFindings(ctx, models.DefaultWorkspaceID, hostID, prepared, now); err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
+	acceptance := models.RiskAcceptance{
+		ID: "ra_health_cve", WorkspaceID: models.DefaultWorkspaceID,
+		TargetType: models.RiskAcceptanceTargetCVE, TargetValue: "CVE-2026-0001",
+		HostID: hostID, Owner: "sec@example.com", ApproverID: "approver",
+		Justification: "accepted package risk", VEXStatus: "not_affected",
+		ExpiresAt: now.Add(time.Hour),
+	}
+	coverages := []models.RiskAcceptanceCoverage{
+		{
+			WorkspaceID: models.DefaultWorkspaceID, AcceptanceID: "ra_health_cve",
+			Fingerprint: "fp1", HostID: hostID, CVEID: "CVE-2026-0001",
+			PackageName: "openssl", PackageVersion: "3.0.1", Ecosystem: "deb", ProductID: "pkg:deb/openssl@3.0.1",
+		},
+		{
+			WorkspaceID: models.DefaultWorkspaceID, AcceptanceID: "ra_health_cve",
+			Fingerprint: "fp2", HostID: hostID, CVEID: "CVE-2026-0001",
+			PackageName: "openssl", PackageVersion: "3.0.1", Ecosystem: "deb", ProductID: "pkg:deb/openssl@3.0.1",
+		},
+	}
+	if _, err := env.store.CreateRiskAcceptanceAtomic(ctx, store.RiskAcceptanceCreateParams{
+		Acceptance: acceptance, Coverages: coverages, Now: now,
+	}); err != nil {
+		t.Fatalf("create risk acceptance: %v", err)
+	}
+	if err := env.store.UpsertSuppression(ctx, models.Suppression{
+		ID: "sup_h3", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID,
+		Fingerprint: "fp3", Reason: "manual", CreatedBy: "tester", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed manual suppression: %v", err)
+	}
+	appendDetectionLogs(t, env.logStore, models.DefaultWorkspaceID,
+		models.SecurityLogEvent{
+			Source: "ebpf", Category: "exec", Process: "bash", HostID: hostID, Hostname: host.Hostname,
+			Fields: map[string]string{"kind": "exec", "comm": "bash", "uid": "0", "finding_id": "fnd_h1", "fingerprint": "fp1"},
+		},
+		models.SecurityLogEvent{
+			Source: "ebpf", Category: "exec", Process: "curl", HostID: hostID, Hostname: host.Hostname,
+			Fields: map[string]string{"kind": "exec", "comm": "curl", "uid": "0", "finding_id": "fnd_h2", "fingerprint": "fp2"},
+		},
+		models.SecurityLogEvent{
+			Source: "ebpf", Category: "exec", Process: "wget", HostID: hostID, Hostname: host.Hostname,
+			Fields: map[string]string{"kind": "exec", "comm": "wget", "uid": "0", "finding_id": "fnd_h3", "fingerprint": "fp3"},
+		},
+		models.SecurityLogEvent{
+			Source: "ebpf", Category: "exec", Process: "python", HostID: hostID, Hostname: host.Hostname,
+			Fields: map[string]string{"kind": "exec", "comm": "python", "uid": "0"},
+		},
+		models.SecurityLogEvent{Source: "auth", Actor: "alice", HostID: hostID, Hostname: host.Hostname},
+		models.SecurityLogEvent{Source: "dns", HostID: hostID, Hostname: host.Hostname, Fields: map[string]string{"dns_qname": "api.github.com"}},
+		models.SecurityLogEvent{Source: "suricata", HostID: hostID, Hostname: host.Hostname},
+	)
+
+	var out struct {
+		Report      detection.HealthReport `json:"report"`
+		Diagnostics []detection.Diagnostic `json:"diagnostics"`
+	}
+	resp := env.request(http.MethodPost, "/api/v1/rules/health", map[string]any{
+		"format": "yaml", "content": healthRulesYAML,
+	}, bothKey, &out)
+	requireStatus(t, resp, http.StatusOK)
+	rep := out.Report
+	if out.Diagnostics == nil {
+		t.Fatal("diagnostics must be a non-nil slice")
+	}
+	if rep.RulesEvaluated != 2 || rep.MatchedEvents != 4 {
+		t.Fatalf("rules/matched = %d/%d, want 2/4", rep.RulesEvaluated, rep.MatchedEvents)
+	}
+	if rep.AllowlistSuppressedCount != 1 || rep.RiskAcceptanceSuppressedCount != 2 || rep.ManualSuppressedCount != 1 ||
+		rep.TotalSuppressedCount != 3 || rep.SuppressionUnknownCount != 1 || rep.EffectiveAlertCount != 1 {
+		t.Fatalf("suppression counts = %+v", rep)
+	}
+	detectionHealthNear(t, "allowlist ratio", rep.AllowlistSuppressionRatio, 0.25)
+	detectionHealthNear(t, "risk ratio", rep.RiskAcceptanceSuppressionRatio, 0.5)
+	detectionHealthNear(t, "manual ratio", rep.ManualSuppressionRatio, 0.25)
+	detectionHealthNear(t, "total ratio", rep.SuppressionRatio, 0.75)
+	if len(rep.ZeroHitStaleRules) != 1 || rep.ZeroHitStaleRules[0] != "stale-rule" {
+		t.Fatalf("stale rules = %#v", rep.ZeroHitStaleRules)
+	}
+	var staleEntry, runtimeEntry detection.RuleHealthEntry
+	for _, entry := range rep.PerRule {
+		switch entry.RuleID {
+		case "stale-rule":
+			staleEntry = entry
+		case "runtime-exec":
+			runtimeEntry = entry
+		}
+	}
+	if !staleEntry.Stale || staleEntry.MatchedEvents != 0 || staleEntry.SuppressionRatio != 0 {
+		t.Fatalf("stale entry = %+v", staleEntry)
+	}
+	if runtimeEntry.Stale || runtimeEntry.MatchedEvents != 4 || runtimeEntry.AllowlistSuppressedCount != 1 ||
+		runtimeEntry.RiskAcceptanceSuppressedCount != 2 || runtimeEntry.ManualSuppressedCount != 1 ||
+		runtimeEntry.TotalSuppressedCount != 3 || runtimeEntry.SuppressionUnknownCount != 1 || runtimeEntry.EffectiveAlertCount != 1 {
+		t.Fatalf("runtime entry = %+v", runtimeEntry)
+	}
+	wantObserved := []string{"host:exec", "log:auth", "log:dns", "log:suricata"}
+	if strings.Join(rep.ObservedSignalKinds, ",") != strings.Join(wantObserved, ",") {
+		t.Fatalf("observed signal kinds = %#v, want %#v", rep.ObservedSignalKinds, wantObserved)
+	}
+	for _, kind := range []string{"log:dns", "log:suricata", "log:auth", "host:exec"} {
+		for _, unobserved := range rep.UnobservedSignalKinds {
+			if unobserved == kind {
+				t.Fatalf("observed kind %q listed as unobserved: %#v", kind, rep.UnobservedSignalKinds)
+			}
+		}
+	}
+}
+
+func TestRulesHealthManualSuppressionResolvesFindingWithoutRiskAcceptance(t *testing.T) {
+	t.Parallel()
+	env := newDetectionTestEnv(t)
+	env.setupAdmin()
+	bothKey := env.createScopedKey(t, "logs-runtime", []string{models.PermLogsRead, models.PermRuntimeRead})
+	ctx := context.Background()
+	now := time.Now().UTC()
+	hostID := "hst_manual_only"
+	host := models.Host{
+		ID: hostID, WorkspaceID: models.DefaultWorkspaceID, Hostname: "manual-host",
+		OS: "linux", Status: models.HostStatusOnline, LastHeartbeatAt: now, CreatedAt: now,
+	}
+	if err := env.store.UpsertHost(ctx, host); err != nil {
+		t.Fatalf("upsert host: %v", err)
+	}
+	prepared := []models.Finding{{
+		ID: "fnd_manual", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID, Hostname: host.Hostname,
+		Fingerprint: "fp_manual", RuleID: "rule-manual", Category: models.CategoryLogs, Severity: models.SeverityMedium,
+		Status: models.FindingStatusOpen, Title: "manual finding", FirstSeenAt: now.Add(-time.Hour), LastSeenAt: now,
+	}}
+	if _, err := env.store.UpsertFindings(ctx, models.DefaultWorkspaceID, hostID, prepared, now); err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
+	if err := env.store.UpsertSuppression(ctx, models.Suppression{
+		ID: "sup_manual", WorkspaceID: models.DefaultWorkspaceID, HostID: hostID,
+		Fingerprint: "fp_manual", Reason: "manual", CreatedBy: "tester", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed manual suppression: %v", err)
+	}
+	appendDetectionLogs(t, env.logStore, models.DefaultWorkspaceID,
+		models.SecurityLogEvent{
+			Source: "ebpf", Category: "exec", Process: "bash", HostID: hostID, Hostname: host.Hostname,
+			Fields: map[string]string{"kind": "exec", "comm": "bash", "uid": "0", "finding_id": "fnd_manual"},
+		},
+	)
+	var out struct {
+		Report detection.HealthReport `json:"report"`
+	}
+	resp := env.request(http.MethodPost, "/api/v1/rules/health", map[string]any{
+		"format": "yaml", "content": runtimeKindRuleYAML,
+	}, bothKey, &out)
+	requireStatus(t, resp, http.StatusOK)
+	rep := out.Report
+	if rep.MatchedEvents != 1 || rep.ManualSuppressedCount != 1 || rep.SuppressionUnknownCount != 0 ||
+		rep.RiskAcceptanceSuppressedCount != 0 || rep.EffectiveAlertCount != 0 {
+		t.Fatalf("manual-only suppression report = %+v", rep)
+	}
+}
+
+func TestIngestLogsDNSAndSuricataFormats(t *testing.T) {
+	t.Parallel()
+	env := newDetectionTestEnv(t)
+	env.setupAdmin()
+	policyKey := env.createScopedKey(t, "policy", []string{models.PermCompliancePolicy})
+	now := time.Now().UTC()
+	dnsPayload := fmt.Sprintf(
+		`{"T":%q,"QH":"cfg.turbo-gateway.com","QT":"A","QC":"IN","CP":"","IP":"10.0.1.15","Upstream":"https://dns.quad9.net:443/dns-query","Elapsed":14250000,"Result":{}}`,
+		now.Format(time.RFC3339Nano),
+	)
+	var out ingestLogsTestResponse
+	resp := env.request(http.MethodPost, "/api/v1/ingest/logs", map[string]any{
+		"format":  "dns",
+		"payload": dnsPayload,
+	}, policyKey, &out)
+	requireStatus(t, resp, http.StatusOK)
+	if out.Format != "dns" || out.Accepted != 1 || out.Parsed != 1 || out.ParseErrors != 0 {
+		t.Fatalf("dns ingest response = %+v", out)
+	}
+
+	suricataPayload := fmt.Sprintf(
+		`{"timestamp":%q,"flow_id":1923374056181492,"event_type":"alert","src_ip":"10.0.1.15","src_port":52144,"dest_ip":"203.0.113.10","dest_port":443,"proto":"TCP","app_proto":"tls","host":"sensor-01","alert":{"action":"allowed","gid":1,"signature_id":2031234,"rev":3,"signature":"ET MALWARE Helian C2 Activity","category":"A Network Trojan was detected","severity":1}}`,
+		now.Format("2006-01-02T15:04:05.999999-0700"),
+	)
+	out = ingestLogsTestResponse{}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/logs", map[string]any{
+		"format":  "suricata",
+		"payload": suricataPayload,
+	}, policyKey, &out)
+	requireStatus(t, resp, http.StatusOK)
+	if out.Format != "suricata" || out.Accepted != 1 || out.Parsed != 1 || out.ParseErrors != 0 {
+		t.Fatalf("suricata ingest response = %+v", out)
+	}
+
+	res, err := env.logStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Limit: 100})
+	if err != nil {
+		t.Fatalf("query logs: %v", err)
+	}
+	sawDNS := false
+	sawSuricata := false
+	for _, event := range res.Events {
+		switch event.Source {
+		case "dns":
+			sawDNS = true
+			if event.Fields["dns_qname"] != "cfg.turbo-gateway.com" || event.Fields["dns_tld"] != "com" || event.Fields["dns_qtype"] != "A" {
+				t.Fatalf("dns stored fields = %+v", event.Fields)
+			}
+		case "suricata":
+			sawSuricata = true
+			if event.Category != "suricata_alert" || event.Fields["alert.signature_id"] != "2031234" || event.Message != "ET MALWARE Helian C2 Activity" {
+				t.Fatalf("suricata stored event = %+v", event)
+			}
+		}
+	}
+	if !sawDNS || !sawSuricata {
+		t.Fatalf("stored dns=%v suricata=%v", sawDNS, sawSuricata)
 	}
 }

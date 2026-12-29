@@ -15,6 +15,10 @@ verified closure trustworthy.
 - [Case-scoped wakeup credentials and prompt boundary](#case-scoped-wakeup-credentials-and-prompt-boundary)
 - [PagerDuty lifecycle, maintenance and storm auto-pause](#pagerduty-lifecycle-maintenance-and-storm-auto-pause)
 - [MCP resources and `detail`](#mcp-resources-and-detail)
+- [Cross-model council verification](#cross-model-council-verification)
+- [Factory and GitOps remediation loops](#factory-and-gitops-remediation-loops)
+- [Security Onion, Elastic export, and DNS log coexistence](#security-onion-elastic-export-and-dns-log-coexistence)
+- [OpenHack purple-team verification and companion schema gates](#openhack-purple-team-verification-and-companion-schema-gates)
 - [Limitations and operational notes](#limitations-and-operational-notes)
 
 ## Deterministic case lifecycle
@@ -434,6 +438,99 @@ combinations such as `detail=full` with `compact=true` are rejected).
 
 Case-scoped tokens cannot widen reads outside their bound case summary or
 evidence resource regardless of `detail` or `compact`, and cannot call tools.
+
+## Cross-model council verification
+
+Multi-agent remediation must not become one model grading its own fix. Run a
+bounded council where the implementing agent proposes a change and an
+independent skeptic reviews it from a fresh cold session on a distinct model
+family. Keep the loop bounded to a maximum of three rounds; if the skeptic has
+not withdrawn its objection within that budget, escalate to a human or leave
+the case blocked rather than iterating indefinitely.
+
+Dismissal is asymmetric and evidence-gated: the skeptic, not the implementer,
+owns the right to drop a finding, and only by attaching fresh, verifiable
+evidence (a new snapshot, a fresh post-deployment check, or a signed proof).
+The implementing agent may never dismiss a finding, waive a round, or grade its
+own fix. Record every round, dissent, and dismissal rationale so the council
+trail is auditable alongside the case history.
+
+## Factory and GitOps remediation loops
+
+Automation that links remediation changes from CI or GitOps should use a
+dedicated CI identity scoped strictly to `cases:link_change`. Never grant that
+identity `findings:suppress`: linking a change and suppressing a finding are
+separate trust boundaries, and a compromised CI pipeline must not be able to
+silence detections.
+
+Every link call carries `expected_case_version` for optimistic concurrency and
+an `Idempotency-Key` so retried pipeline jobs cannot duplicate or reorder
+changes. After deployment, independent verification runs again from fresh
+post-deployment evidence and, on success, commits an immutable ECDSA P-256
+`Proof` (`vulnfrog.proof.v1`). The pipeline never marks a case verified itself;
+it only proposes and deploys the change, and the server-side reconciler closes
+the loop.
+
+## Security Onion, Elastic export, and DNS log coexistence
+
+Vulnfrog coexists with an existing Security Onion, Elastic, and DNS logging
+stack without a JVM. Ingest Suricata EVE, AdGuard, CoreDNS, and
+`systemd-resolved` logs directly with runnable commands:
+
+```bash
+vulnfrog ingest --format suricata --input /var/log/suricata/eve.json --source suricata
+vulnfrog ingest --format dns --input /var/log/adguard/querylog.json --source dns
+vulnfrog ingest --format dns --input /var/log/coredns/queries.jsonl --source dns
+# systemd-resolved emits transaction/lookup lines only at debug log level (for example, `resolvectl log-level debug`)
+journalctl -u systemd-resolved --since "15 min ago" -o json | vulnfrog ingest --format dns --input - --source dns
+```
+
+Each `vulnfrog ingest` invocation reads a bounded payload (up to 4 MiB and 5,000
+events per call); for `systemd-resolved`, enable debug logging (for example,
+`resolvectl log-level debug`) and bound
+`journalctl` with `--since` or `-n` so ordinary non-debug journal output does
+not silently yield zero DNS events.
+
+For CoreDNS v1.11.3, configure the `log` plugin with a JSON template that omits
+`{>time}` (that replacer does not exist in v1.11.3) and account for the
+`[INFO] ` prefix that CoreDNS writes on stdout (`{size}` is request bytes and
+`{rsize}` is response bytes):
+
+```text
+log . "{\"remote\":\"{remote}\",\"proto\":\"{proto}\",\"name\":\"{name}\",\"type\":\"{type}\",\"class\":\"{class}\",\"rcode\":\"{rcode}\",\"size\":{size},\"rsize\":{rsize},\"duration\":\"{duration}\"}"
+```
+
+Wire the resulting log lines into the `--input` path above (or a JSONL
+shipper); the parser strips the `[INFO] ` (and `[WARNING] ` / `[ERROR] `)
+prefix before decoding JSON.
+
+OCSF and Elastic export can run side by side with the existing stack. The
+Elastic sink posts individual OCSF JSON documents to `<url>/<index>/_doc`
+configured through `--config url=... --config index=...`; it does not use a
+global `--url` flag and does not use `/_bulk`:
+
+```bash
+vulnfrog export ocsf --types finding,runtime,case --format ndjson --out findings.ocsf.ndjson
+vulnfrog export sinks add --name sec-onion-elastic --kind elastic --config url=https://elastic.internal:9200 --config index=ocsf-events --min-severity medium
+vulnfrog export dispatch
+```
+
+## OpenHack purple-team verification and companion schema gates
+
+To validate detections end to end, run OpenHack against a staging host that is
+monitored by `vulnfrog-agent`, then measure detection quality from the
+resulting telemetry. Use the rule health report to review hit rates,
+suppression ratios, stale rules, and uncovered signal kinds:
+
+```bash
+vulnfrog rules health --file rules.yaml --since 1h
+```
+
+Two companion ingest presets remain intentionally omitted until verified
+fixtures exist: the **Alderson** JSONL ingest preset and the **OpenHack**
+external scan ingest preset. Both are gated on confirmed source-version output
+schemas, and OpenHack additionally requires scan-gate compatibility
+verification against `cmd_scan_gate.go` before it can be enabled.
 
 ## Limitations and operational notes
 
