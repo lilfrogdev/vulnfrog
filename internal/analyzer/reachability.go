@@ -57,6 +57,7 @@ type reachabilityIndex struct {
 	processCommOnce    sync.Once
 	processCommByPID   map[int]string
 	ambiguousOwnership bool
+	containerInv       *containerInventory
 }
 
 func newReachabilityIndex(facts models.SnapshotFacts) *reachabilityIndex {
@@ -71,6 +72,10 @@ func newReachabilityIndexWithFirewall(facts models.SnapshotFacts, fwIdx firewall
 		libsByPackage:      make(map[string][]models.LoadedLibrary),
 		processes:          facts.Processes,
 		ambiguousOwnership: ambiguousLoadedLibraryOwnership(facts.LoadedLibraries),
+	}
+	if len(facts.Docker.Containers) > 0 {
+		inv := newContainerInventory(facts.Docker.Containers)
+		x.containerInv = &inv
 	}
 	addPkg := func(name, version, arch string) {
 		key := strings.ToLower(strings.TrimSpace(name))
@@ -98,6 +103,16 @@ func newReachabilityIndexWithFirewall(facts models.SnapshotFacts, fwIdx firewall
 		x.libsByPackage[key] = append(x.libsByPackage[key], lib)
 	}
 	return x
+}
+
+func (x *reachabilityIndex) socketIsContainerOwned(socket models.ListeningSocket) bool {
+	if hasExplicitContainerIdentity(socket) {
+		return true
+	}
+	if x.containerInv == nil {
+		return false
+	}
+	return x.containerInv.owned(socket)
 }
 
 func (x *reachabilityIndex) runtimeProcessComms() map[int]string {
@@ -152,7 +167,7 @@ func (x *reachabilityIndex) packageHasMultipleVersions(name string) bool {
 			first = version
 			continue
 		}
-		if !strings.EqualFold(first, version) {
+		if first != version {
 			return true
 		}
 	}
@@ -275,7 +290,7 @@ func EvaluateReachability(req ReachabilityRequest) models.ReachabilityDecision {
 				ambiguousMatch = true
 				return
 			}
-			if !strings.EqualFold(strings.TrimSpace(lib.Version), strings.TrimSpace(req.PackageVersion)) {
+			if strings.TrimSpace(lib.Version) != strings.TrimSpace(req.PackageVersion) {
 				versionMismatch = true
 				return
 			}
@@ -348,6 +363,9 @@ func EvaluateReachability(req ReachabilityRequest) models.ReachabilityDecision {
 		if portsAuthoritative {
 			for pid := range pids {
 				for _, socket := range idx.portsByPID[pid] {
+					if idx.socketIsContainerOwned(socket) {
+						continue
+					}
 					listening = true
 					if firewallAuthoritative && idx.fwIdx.status(socket) == FirewallStatusExposed {
 						exposed = true

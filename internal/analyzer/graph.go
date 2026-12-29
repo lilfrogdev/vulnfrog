@@ -159,12 +159,13 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 		if normalizeProtocol(socket.Protocol) == "" || socket.Port <= 0 {
 			continue
 		}
-		if container, ok := b.containerForSocket(socket); ok {
+		res := b.containerResolutionForSocket(socket)
+		if res.state == containerMatchFound {
 			if socket.ContainerID == "" {
-				socket.ContainerID = container.ID
+				socket.ContainerID = res.container.ID
 			}
 			if socket.ContainerName == "" {
-				socket.ContainerName = container.Name
+				socket.ContainerName = res.container.Name
 			}
 		}
 		if b.fwIdx.status(socket) == FirewallStatusExposed {
@@ -179,16 +180,18 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 	})
 	b.exposedByContainer = make(map[string]models.ListeningSocket)
 	for _, socket := range b.exposed {
-		if key := strings.ToLower(strings.TrimSpace(socket.ContainerName)); key != "" {
+		res := b.containerResolutionForSocket(socket)
+		if res.state != containerMatchFound {
+			continue
+		}
+		if key := strings.ToLower(strings.TrimSpace(res.container.Name)); key != "" {
 			if _, ok := b.exposedByContainer[key]; !ok {
 				b.exposedByContainer[key] = socket
 			}
 		}
-		if container, ok := b.containerForSocket(socket); ok {
-			if key := strings.ToLower(strings.TrimSpace(container.Name)); key != "" {
-				if _, ok := b.exposedByContainer[key]; !ok {
-					b.exposedByContainer[key] = socket
-				}
+		if key := strings.ToLower(strings.TrimSpace(socket.ContainerName)); key != "" {
+			if _, ok := b.exposedByContainer[key]; !ok {
+				b.exposedByContainer[key] = socket
 			}
 		}
 	}
@@ -455,23 +458,35 @@ func (b *graphBuilder) hostNode() models.GraphNode {
 	return models.GraphNode{ID: "host:" + b.hostID, Kind: models.GraphNodeHost, Label: b.hostname, Metadata: metadata}
 }
 
-func graphInternetNode() models.GraphNode {
-	return models.GraphNode{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"}
+func graphEntryNode(scope string) models.GraphNode {
+	label := "External/Network"
+	if scope == ExposureScopePublicHostIP {
+		label = "Internet"
+	}
+	return models.GraphNode{
+		ID:       "internet",
+		Kind:     models.GraphNodeInternet,
+		Label:    label,
+		Metadata: map[string]any{"exposure_scope": scope},
+	}
 }
 
 func graphPortNode(socket models.ListeningSocket) models.GraphNode {
 	protocol := normalizeProtocol(socket.Protocol)
-	metadata := map[string]any{"port": socket.Port, "protocol": protocol}
+	metadata := make(map[string]any, 4)
+	metadata["port"] = socket.Port
+	metadata["protocol"] = protocol
 	if socket.BindAddress != "" {
 		metadata["bind_address"] = socket.BindAddress
 	}
 	if socket.Process != "" {
 		metadata["process"] = socket.Process
 	}
+	port := strconv.Itoa(socket.Port)
 	return models.GraphNode{
-		ID:       fmt.Sprintf("port:%s/%d", protocol, socket.Port),
+		ID:       "port:" + protocol + "/" + port,
 		Kind:     models.GraphNodePort,
-		Label:    fmt.Sprintf("%d/%s", socket.Port, protocol),
+		Label:    port + "/" + protocol,
 		Metadata: metadata,
 	}
 }
@@ -514,11 +529,13 @@ func graphPackageNode(name string) models.GraphNode {
 	if name == "" {
 		name = "unknown"
 	}
+	metadata := make(map[string]any, 2)
+	metadata["package"] = name
 	return models.GraphNode{
 		ID:       "package:" + strings.ToLower(name),
 		Kind:     models.GraphNodePackage,
 		Label:    name,
-		Metadata: map[string]any{"package": name},
+		Metadata: metadata,
 	}
 }
 
@@ -576,20 +593,9 @@ func isMeshVPNSocket(socket models.ListeningSocket) bool {
 	return false
 }
 
-// graphSocketBindsService reports whether a socket plausibly belongs to the named service.
+// graphSocketBindsService reports whether a socket belongs to the named host service.
 func graphSocketBindsService(socket models.ListeningSocket, service string) bool {
-	service = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(service), ".service"))
-	if service == "" {
-		return false
-	}
-	process := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(socket.Process), ".service"))
-	if process != "" && process == service {
-		return true
-	}
-	if meshServiceBindsSocket(socket, service) {
-		return true
-	}
-	return strings.EqualFold(strings.TrimSpace(socket.ContainerName), service)
+	return packageBindsSocket(service, socket, false, nil)
 }
 
 // meshServiceBindsSocket lets mesh/VPN packages own their tunnel socket despite a differing process name.
@@ -675,21 +681,56 @@ func newGraphPathParts() *graphPathParts {
 	}
 }
 
+func cloneGraphMetadata(metadata map[string]any) map[string]any {
+	if metadata == nil {
+		return nil
+	}
+	out := make(map[string]any, len(metadata))
+	for key, value := range metadata {
+		out[key] = value
+	}
+	return out
+}
+
 func (p *graphPathParts) addNode(node models.GraphNode) string {
 	if node.ID == "" {
 		return ""
 	}
 	if existing, ok := p.nodes[node.ID]; ok {
+		if node.ID == "internet" && existing.Kind == models.GraphNodeInternet && node.Kind == models.GraphNodeInternet {
+			existingScope, _ := existing.Metadata["exposure_scope"].(string)
+			nodeScope, _ := node.Metadata["exposure_scope"].(string)
+			mergedScope := nodeScope
+			if exposureScopePrecedence(existingScope) > exposureScopePrecedence(nodeScope) {
+				mergedScope = existingScope
+			}
+			if mergedScope != existingScope || existing.Label == "" {
+				p.nodes[node.ID] = graphEntryNode(mergedScope)
+			}
+			return node.ID
+		}
 		if models.SeverityRank(node.Severity) > models.SeverityRank(existing.Severity) {
 			existing.Severity = node.Severity
 		}
-		if existing.Metadata == nil && len(node.Metadata) > 0 {
-			existing.Metadata = node.Metadata
-		} else {
-			for key, value := range node.Metadata {
+		if len(node.Metadata) > 0 {
+			missing := false
+			for key := range node.Metadata {
 				if _, ok := existing.Metadata[key]; !ok {
-					existing.Metadata[key] = value
+					missing = true
+					break
 				}
+			}
+			if missing {
+				merged := cloneGraphMetadata(existing.Metadata)
+				if merged == nil {
+					merged = make(map[string]any, len(node.Metadata))
+				}
+				for key, value := range node.Metadata {
+					if _, ok := merged[key]; !ok {
+						merged[key] = value
+					}
+				}
+				existing.Metadata = merged
 			}
 		}
 		if existing.Label == "" {
@@ -864,25 +905,24 @@ func (b *graphBuilder) lowestExposedSocket() (models.ListeningSocket, bool) {
 	return models.ListeningSocket{}, false
 }
 
-// hasGenericInternetExposure reports whether any exposed socket is a real public listener (not just a mesh/VPN tunnel).
-func (b *graphBuilder) hasGenericInternetExposure() bool {
-	for _, socket := range b.exposed {
-		if !isMeshVPNSocket(socket) {
-			return true
-		}
-	}
-	return false
-}
-
-func (b *graphBuilder) containerForSocket(socket models.ListeningSocket) (models.DockerContainer, bool) {
+func (b *graphBuilder) containerInventory() *containerInventory {
 	idx := b.containerIdx
 	if idx == nil {
 		idx = b.idx
 	}
 	if idx == nil {
-		return models.DockerContainer{}, false
+		return &emptyContainerInventory
 	}
-	return idx.containerForSocket(socket)
+	return &idx.containerInv
+}
+
+func (b *graphBuilder) containerResolutionForSocket(socket models.ListeningSocket) containerResolution {
+	return b.containerInventory().resolveSocket(socket)
+}
+
+func (b *graphBuilder) containerForSocket(socket models.ListeningSocket) (models.DockerContainer, bool) {
+	res := b.containerResolutionForSocket(socket)
+	return res.container, res.state == containerMatchFound
 }
 
 func (b *graphBuilder) entrySocketForPort(port int) (models.ListeningSocket, bool) {
@@ -912,30 +952,159 @@ func (b *graphBuilder) snapshotIdx() *snapshotIndex {
 	return b.idx
 }
 
-func (b *graphBuilder) publicSocketForFinding(finding models.Finding, service string) (models.ListeningSocket, bool) {
-	if socket, ok := b.entrySocketForPort(finding.Port); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
-		return socket, true
-	}
-	if socket, ok := b.snapshotIdx().serviceExposureSocket(service); ok {
-		return socket, true
-	}
-	if socket, ok := b.exposedSocketForContainer(service); ok {
-		return socket, true
-	}
-	if socket, ok := b.meshSocketForService(service); ok {
-		return socket, true
-	}
-	return models.ListeningSocket{}, false
+type graphResolvedSocket struct {
+	socket          models.ListeningSocket
+	linkage         string
+	version         string
+	arch            string
+	containerScoped bool
 }
 
-// meshSocketForService binds a mesh/VPN package CVE to its own exposed tunnel socket.
-func (b *graphBuilder) meshSocketForService(service string) (models.ListeningSocket, bool) {
-	for _, socket := range b.exposed {
-		if isMeshVPNSocket(socket) && graphSocketBindsService(socket, service) {
-			return socket, true
+func (b *graphBuilder) hasHostPackage(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" || b.reachIdx == nil {
+		return false
+	}
+	_, ok := b.reachIdx.packages[name]
+	return ok
+}
+
+func sameSocketEndpoint(a, b models.ListeningSocket) bool {
+	return a.Port == b.Port &&
+		normalizeProtocol(a.Protocol) == normalizeProtocol(b.Protocol) &&
+		strings.EqualFold(strings.TrimSpace(a.BindAddress), strings.TrimSpace(b.BindAddress)) &&
+		a.PID == b.PID
+}
+
+func (b *graphBuilder) hasContainerIdentity(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	return b.containerInventory().hasIdentity(value)
+}
+
+func graphContainerScopeKey(res containerResolution) string {
+	if res.state != containerMatchFound {
+		return "host"
+	}
+	if id := strings.TrimSpace(res.container.ID); id != "" {
+		return "container:" + strings.ToLower(id)
+	}
+	if name := strings.TrimSpace(res.container.Name); name != "" {
+		return "container:" + strings.ToLower(name)
+	}
+	return "host"
+}
+
+func containerIDPrefixMatch(left, right string) bool {
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if left == "" || right == "" {
+		return false
+	}
+	if strings.EqualFold(left, right) {
+		return true
+	}
+	if len(left) < 6 || len(right) < 6 {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(left), strings.ToLower(right)) ||
+		strings.HasPrefix(strings.ToLower(right), strings.ToLower(left))
+}
+
+func (b *graphBuilder) containerIdentityMatches(socket models.ListeningSocket, res containerResolution, wantName, wantID string) bool {
+	wantName = strings.TrimSpace(wantName)
+	wantID = strings.TrimSpace(wantID)
+	if wantName == "" && wantID == "" {
+		return true
+	}
+	if res.state != containerMatchFound {
+		return false
+	}
+	inv := b.containerInventory()
+	if wantRes := inv.resolveExplicit(wantID, wantName); wantRes.state == containerMatchFound {
+		return sameContainerIdentity(wantRes.container, res.container)
+	}
+	if wantID == "" && wantName != "" {
+		if _, count := inv.matchName(wantName); count == 0 && strings.EqualFold(strings.TrimSpace(socket.ContainerName), wantName) {
+			return true
 		}
 	}
-	return models.ListeningSocket{}, false
+	return false
+}
+
+func (b *graphBuilder) resolvedSocketsForFinding(finding models.Finding, service, pkgName string) []graphResolvedSocket {
+	ev := finding.Evidence
+	if pkgName == "" {
+		pkgName = service
+	}
+	version := graphEvidenceString(ev, "version")
+	arch := graphEvidenceString(ev, "arch")
+	if arch == "" {
+		arch = graphEvidenceString(ev, "architecture")
+	}
+	hostPkg := graphEvidenceString(ev, "package")
+	wantContainer := graphEvidenceString(ev, "container")
+	wantContainerID := graphEvidenceString(ev, "container_id")
+	containerScoped := wantContainer != "" || wantContainerID != ""
+	if !containerScoped && hostPkg == "" && b.hasContainerIdentity(service) && !b.hasHostPackage(service) {
+		containerScoped = true
+		wantContainer = strings.TrimSpace(service)
+	}
+	allowContainer := wantContainer != "" || wantContainerID != ""
+	port := findingEffectivePort(finding)
+	var libExposed []models.ListeningSocket
+	linkedVersion := ""
+	linkedArch := ""
+	if !containerScoped {
+		libExposed, _, linkedVersion, linkedArch, _ = verifiedLoadedLibrarySockets(b.snapshot, b.facts, b.fwIdx, b.reachIdx, b.now, pkgName, version, arch)
+	}
+	out := make([]graphResolvedSocket, 0)
+	for _, socket := range b.exposed {
+		if port > 0 && socket.Port != port {
+			continue
+		}
+		res := b.containerResolutionForSocket(socket)
+		if !socketMatchesFindingEvidenceWithResolution(finding, socket, b.containerInventory(), res) {
+			continue
+		}
+		socketIsContainer := socketContainerOwned(socket, res)
+		var container *models.DockerContainer
+		if res.state == containerMatchFound {
+			c := res.container
+			container = &c
+		}
+		if containerScoped {
+			if res.state != containerMatchFound || !b.containerIdentityMatches(socket, res, wantContainer, wantContainerID) {
+				continue
+			}
+		} else if socketIsContainer {
+			continue
+		}
+		if packageBindsSocket(service, socket, allowContainer, container) {
+			out = append(out, graphResolvedSocket{socket: socket, linkage: ExposureLinkageDirect, version: version, arch: arch, containerScoped: containerScoped || socketIsContainer})
+			continue
+		}
+		if containerScoped || socket.PID <= 0 {
+			continue
+		}
+		for _, exposed := range libExposed {
+			if exposed.PID == socket.PID && sameSocketEndpoint(exposed, socket) {
+				resolvedVersion := version
+				if resolvedVersion == "" {
+					resolvedVersion = linkedVersion
+				}
+				resolvedArch := arch
+				if resolvedArch == "" {
+					resolvedArch = linkedArch
+				}
+				out = append(out, graphResolvedSocket{socket: socket, linkage: ExposureLinkageLoadedLibrary, version: resolvedVersion, arch: resolvedArch, containerScoped: socketIsContainer})
+				break
+			}
+		}
+	}
+	return out
 }
 
 func graphHighestSeverity(findings []models.Finding, signals []graphSignal) models.Severity {
@@ -975,7 +1144,7 @@ func (b *graphBuilder) signalsForService(service string) []graphSignal {
 	return out
 }
 
-func (b *graphBuilder) attachWeaknesses(parts *graphPathParts, service, hostID string) {
+func (b *graphBuilder) attachWeaknesses(parts *graphPathParts, service, hostID string, containerScoped bool, entry models.ListeningSocket, entryRes containerResolution) {
 	serviceLower := strings.ToLower(strings.TrimSpace(service))
 	for _, finding := range b.open {
 		include := false
@@ -985,7 +1154,13 @@ func (b *graphBuilder) attachWeaknesses(parts *graphPathParts, service, hostID s
 		case RuleSSHRootLogin, RuleSSHPasswordAuth, RuleSSHEmptyPasswords, RuleToxicPublicSSH:
 			include = serviceLower == "ssh" || strings.Contains(serviceLower, "ssh")
 		case RuleDockerPrivileged, RuleDockerSockMount, RuleDockerRootUser, RuleDockerHostNamespace, RuleToxicPublicDocker:
-			include = finding.Service != "" && strings.EqualFold(finding.Service, service)
+			if containerScoped && entryRes.state == containerMatchFound {
+				if dockerSocket, dockerRes, ok := b.exposedSocketForDockerFinding(finding); ok &&
+					sameContainerIdentity(dockerRes.container, entryRes.container) &&
+					(findingEffectivePort(finding) == 0 || sameSocketEndpoint(dockerSocket, entry)) {
+					include = true
+				}
+			}
 		case RuleTLSLegacyProtocol, RuleTLSWeakKey:
 			include = finding.Service != "" && strings.EqualFold(finding.Service, service)
 		}
@@ -1012,14 +1187,19 @@ func (b *graphBuilder) appendRuntimeSignals(parts *graphPathParts, fromID string
 }
 
 type graphCVECandidate struct {
-	finding   models.Finding
-	service   string
-	cves      []string
-	socket    models.ListeningSocket
-	hasSocket bool
-	exposed   bool
-	kev       bool
-	epss      float64
+	finding         models.Finding
+	service         string
+	pkgName         string
+	cves            []string
+	socket          models.ListeningSocket
+	hasSocket       bool
+	exposed         bool
+	version         string
+	arch            string
+	linkage         string
+	containerScoped bool
+	kev             bool
+	epss            float64
 }
 
 type graphCVEMeta struct {
@@ -1046,12 +1226,21 @@ func (b *graphBuilder) reachabilityTargets(candidates []graphCVECandidate, servi
 		out = append(out, graphReachTarget{pkg: pkg, version: version, arch: arch})
 	}
 	for _, candidate := range candidates {
-		pkg := graphEvidenceString(candidate.finding.Evidence, "package")
+		pkg := candidate.pkgName
+		if pkg == "" {
+			pkg = graphEvidenceString(candidate.finding.Evidence, "package")
+		}
 		if pkg == "" {
 			pkg = service
 		}
-		version := graphEvidenceString(candidate.finding.Evidence, "version")
-		arch := graphEvidenceString(candidate.finding.Evidence, "arch")
+		version := strings.TrimSpace(candidate.version)
+		if version == "" {
+			version = graphEvidenceString(candidate.finding.Evidence, "version")
+		}
+		arch := strings.TrimSpace(candidate.arch)
+		if arch == "" {
+			arch = graphEvidenceString(candidate.finding.Evidence, "arch")
+		}
 		if arch == "" {
 			arch = graphEvidenceString(candidate.finding.Evidence, "architecture")
 		}
@@ -1064,7 +1253,7 @@ func (b *graphBuilder) reachabilityTargets(candidates []graphCVECandidate, servi
 		}
 		matched := false
 		for _, p := range installed {
-			if !strings.EqualFold(strings.TrimSpace(p.version), strings.TrimSpace(version)) {
+			if strings.TrimSpace(p.version) != strings.TrimSpace(version) {
 				continue
 			}
 			matched = true
@@ -1083,6 +1272,7 @@ func (b *graphBuilder) reachabilityTargets(candidates []graphCVECandidate, servi
 
 func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 	groups := make(map[string][]graphCVECandidate)
+	serviceGroups := make(map[string]int)
 	for _, finding := range b.open {
 		if finding.RuleID != RuleCVEPackage && finding.Category != models.CategoryCVE && finding.RuleID != RuleToxicPublicService {
 			continue
@@ -1094,22 +1284,59 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		if service == "" {
 			service = "unknown"
 		}
+		pkgName := graphEvidenceString(finding.Evidence, "package")
+		if pkgName == "" {
+			pkgName = service
+		}
 		cves := graphFindingCVEs(finding)
 		if len(cves) == 0 {
 			continue
 		}
-		socket, hasSocket := b.publicSocketForFinding(finding, service)
-		exposed := evidenceBool(finding.Evidence, "exposed") || hasSocket
-		groups[strings.ToLower(service)] = append(groups[strings.ToLower(service)], graphCVECandidate{
-			finding:   finding,
-			service:   service,
-			cves:      cves,
-			socket:    socket,
-			hasSocket: hasSocket,
-			exposed:   exposed,
-			kev:       b.kevFor(finding, cves),
-			epss:      b.epssFor(finding, cves),
-		})
+		for _, resolved := range b.resolvedSocketsForFinding(finding, service, pkgName) {
+			scopeKey := "h"
+			if resolved.containerScoped {
+				scopeKey = graphContainerScopeKey(b.containerResolutionForSocket(resolved.socket))
+				if strings.HasPrefix(scopeKey, "container:") {
+					scopeKey = "c" + scopeKey[len("container:"):]
+				}
+			}
+			linkageKey := "d"
+			switch resolved.linkage {
+			case ExposureLinkageDirect:
+			case ExposureLinkageLoadedLibrary:
+				linkageKey = "l"
+			default:
+				linkageKey = resolved.linkage
+			}
+			pkgKey := strings.ToLower(pkgName)
+			serviceKey := strings.ToLower(service)
+			if pkgKey == serviceKey {
+				pkgKey = ""
+			}
+			key := serviceKey + "\x00" + pkgKey + "\x00" + resolved.version + "\x00" +
+				strings.ToLower(resolved.arch) + "\x00" + normalizeProtocol(resolved.socket.Protocol) + "/" +
+				strconv.Itoa(resolved.socket.Port) + "\x00" + resolved.socket.BindAddress + "\x00" +
+				strconv.Itoa(resolved.socket.PID) + "\x00" + linkageKey + "\x00" + scopeKey + "\x00" +
+				strings.ToLower(strings.TrimSpace(resolved.socket.Process))
+			if _, ok := groups[key]; !ok {
+				serviceGroups[serviceKey]++
+			}
+			groups[key] = append(groups[key], graphCVECandidate{
+				finding:         finding,
+				service:         service,
+				pkgName:         pkgName,
+				cves:            cves,
+				socket:          resolved.socket,
+				hasSocket:       true,
+				exposed:         true,
+				version:         resolved.version,
+				arch:            resolved.arch,
+				linkage:         resolved.linkage,
+				containerScoped: resolved.containerScoped,
+				kev:             b.kevFor(finding, cves),
+				epss:            b.epssFor(finding, cves),
+			})
+		}
 	}
 
 	keys := make([]string, 0, len(groups))
@@ -1124,12 +1351,13 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		findings := make([]models.Finding, 0, len(candidates))
 		cveSet := make(map[string]struct{})
 		cveMeta := make(map[string]graphCVEMeta)
-		exposed := false
 		kev := false
 		epss := 0.0
 		hasToxic := false
-		var entry models.ListeningSocket
+		containerScoped := false
+		entry := candidates[0].socket
 		for _, candidate := range candidates {
+			containerScoped = containerScoped || candidate.containerScoped
 			findings = append(findings, candidate.finding)
 			for _, cve := range candidate.cves {
 				cveSet[cve] = struct{}{}
@@ -1137,7 +1365,6 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 				if meta.severity == "" || models.SeverityRank(candidate.finding.Severity) > models.SeverityRank(meta.severity) {
 					meta.severity = candidate.finding.Severity
 				}
-				// Only inherit finding-level KEV/EPSS when the finding maps to this single CVE.
 				if len(candidate.cves) == 1 {
 					if candidate.finding.KEV || evidenceBool(candidate.finding.Evidence, "kev") {
 						meta.kev = true
@@ -1148,7 +1375,6 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 				}
 				cveMeta[cve] = meta
 			}
-			exposed = exposed || candidate.exposed
 			kev = kev || candidate.kev
 			if candidate.epss > epss {
 				epss = candidate.epss
@@ -1156,22 +1382,8 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 			if candidate.finding.RuleID == RuleToxicPublicService || candidate.finding.Category == models.CategoryToxicCombo {
 				hasToxic = true
 			}
-			if candidate.hasSocket && entry.Port == 0 && graphSocketBindsService(candidate.socket, candidate.service) {
-				entry = candidate.socket
-			}
 		}
 		severity := graphHighestSeverity(findings, nil)
-		if !exposed && !(b.hasGenericInternetExposure() && (kev || epss >= 0.20 || models.SeverityRank(severity) >= models.SeverityRank(models.SeverityHigh))) {
-			continue
-		}
-		directSocket := entry.Port > 0
-		if entry.Port == 0 {
-			socket, ok := b.lowestExposedSocket()
-			if !ok {
-				continue
-			}
-			entry = socket
-		}
 		cves := make([]string, 0, len(cveSet))
 		for cve := range cveSet {
 			cves = append(cves, cve)
@@ -1179,71 +1391,87 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		sort.Strings(cves)
 
 		service := candidates[0].service
-		internetExposure := directSocket || b.hasGenericInternetExposure()
-		var reachabilityPorts []int
-		if directSocket {
-			reachabilityPorts = []int{entry.Port}
+		pkgName := candidates[0].pkgName
+		if pkgName == "" {
+			pkgName = graphEvidenceString(candidates[0].finding.Evidence, "package")
 		}
-		targets := b.reachabilityTargets(candidates, service)
-		decisions := make([]models.ReachabilityDecision, 0, len(targets))
-		for _, target := range targets {
-			decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
-				Snapshot:       b.snapshot,
-				PackageName:    target.pkg,
-				PackageVersion: target.version,
-				Architecture:   target.arch,
-				Service:        service,
-				Ports:          reachabilityPorts,
-				RuntimeSignals: b.runtimeEvents,
-				Now:            b.now,
-				Index:          b.reachIdx,
-			}))
+		if pkgName == "" {
+			pkgName = service
 		}
+		dedupeKey := strings.ToLower(service)
+		if serviceGroups[strings.ToLower(service)] > 1 {
+			dedupeKey = key
+		}
+		scope := classifyExposureScope(entry, b.host, b.facts, b.fwIdx, b.now, true)
 		var reachability models.ReachabilityDecision
-		if len(decisions) > 0 {
-			reachability = aggregateReachabilityDecisions(decisions)
+		if containerScoped {
+			reachability = unsupportedContainerReachability(b.snapshot)
 		} else {
-			reachability = EvaluateReachability(ReachabilityRequest{
-				Snapshot: b.snapshot,
-				Service:  service,
-				Now:      b.now,
-				Index:    b.reachIdx,
-			})
+			var reachabilityPorts []int
+			if entry.Port > 0 {
+				reachabilityPorts = []int{entry.Port}
+			}
+			targets := b.reachabilityTargets(candidates, service)
+			decisions := make([]models.ReachabilityDecision, 0, len(targets))
+			for _, target := range targets {
+				decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
+					Snapshot:       b.snapshot,
+					PackageName:    target.pkg,
+					PackageVersion: target.version,
+					Architecture:   target.arch,
+					Service:        service,
+					Ports:          reachabilityPorts,
+					RuntimeSignals: b.runtimeEvents,
+					Now:            b.now,
+					Index:          b.reachIdx,
+				}))
+			}
+			if len(decisions) > 0 {
+				reachability = aggregateReachabilityDecisions(decisions)
+			} else {
+				reachability = EvaluateReachability(ReachabilityRequest{
+					Snapshot: b.snapshot,
+					Service:  service,
+					Now:      b.now,
+					Index:    b.reachIdx,
+				})
+			}
 		}
 		parts := newGraphPathParts()
-		internetID := parts.addNode(graphInternetNode())
+		internetID := parts.addNode(graphEntryNode(scope))
 		portID := parts.addNode(graphPortNode(entry))
 		parts.addEdge(internetID, portID, models.GraphEdgeExposes)
 		hostID := parts.addNode(b.hostNode())
 
-		if directSocket {
-			containerName := ""
-			containerImage := ""
-			if container, ok := b.containerForSocket(entry); ok && (strings.EqualFold(container.Name, service) || strings.EqualFold(entry.ContainerName, service)) {
-				containerName = container.Name
-				containerImage = container.Image
-				metadata := map[string]any{}
-				if container.Privileged {
-					metadata["privileged"] = true
-				}
-				if container.DockerSock {
-					metadata["docker_sock"] = true
-				}
-				if container.RunningAsRoot {
-					metadata["running_as_root"] = true
-				}
-				containerID := parts.addNode(graphContainerNode(containerName, containerImage, metadata))
-				parts.addEdge(portID, containerID, models.GraphEdgeBinds)
-				parts.addEdge(containerID, hostID, models.GraphEdgeRuns)
-			} else {
-				serviceID := parts.addNode(graphServiceNode(service))
-				parts.addEdge(portID, serviceID, models.GraphEdgeBinds)
-				parts.addEdge(serviceID, hostID, models.GraphEdgeRuns)
-			}
-		} else {
-			parts.addEdge(portID, hostID, models.GraphEdgeExposes)
+		linkage := candidates[0].linkage
+		serviceName := service
+		if linkage == ExposureLinkageLoadedLibrary {
+			serviceName = observedListenerName(entry)
 		}
-		packageNode := graphPackageNode(service)
+		containerName := ""
+		containerImage := ""
+		if container, ok := b.containerForSocket(entry); ok && (strings.EqualFold(container.Name, service) || strings.EqualFold(entry.ContainerName, service)) {
+			containerName = container.Name
+			containerImage = container.Image
+			metadata := map[string]any{}
+			if container.Privileged {
+				metadata["privileged"] = true
+			}
+			if container.DockerSock {
+				metadata["docker_sock"] = true
+			}
+			if container.RunningAsRoot {
+				metadata["running_as_root"] = true
+			}
+			containerID := parts.addNode(graphContainerNode(containerName, containerImage, metadata))
+			parts.addEdge(portID, containerID, models.GraphEdgeBinds)
+			parts.addEdge(containerID, hostID, models.GraphEdgeRuns)
+		} else {
+			serviceID := parts.addNode(graphServiceNode(serviceName))
+			parts.addEdge(portID, serviceID, models.GraphEdgeBinds)
+			parts.addEdge(serviceID, hostID, models.GraphEdgeRuns)
+		}
+		packageNode := graphPackageNode(pkgName)
 		if reachability.State != "" {
 			packageNode.Metadata["reachability"] = string(reachability.State)
 		}
@@ -1269,30 +1497,36 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		for _, finding := range findings {
 			parts.addFinding(finding)
 		}
-		b.attachWeaknesses(parts, service, hostID)
-		signals := b.signalsForService(service)
+		b.attachWeaknesses(parts, serviceName, hostID, containerScoped, entry, b.containerResolutionForSocket(entry))
+		signals := b.signalsForService(serviceName)
 		if len(signals) > 0 {
-			parts.addRemediation(fmt.Sprintf("Investigate runtime activity on %s before patching.", service))
+			parts.addRemediation(fmt.Sprintf("Investigate runtime activity on %s before patching.", serviceName))
 			b.appendRuntimeSignals(parts, packageID, signals)
 		}
 
 		score := graphScore(graphScoreInput{
 			Severity:        severity,
-			InternetExposed: internetExposure,
+			InternetExposed: true,
 			KEV:             kev,
 			EPSS:            epss,
 			Runtime:         len(signals) > 0,
 			RootPrivileged:  b.rootPrivileged,
 			MissingDefense:  b.defenseMissing,
 		})
-		pathSeverity := graphSeverity(score, false, kev && internetExposure, hasToxic && severity == models.SeverityCritical)
-		title := fmt.Sprintf("Internet-exposed %s is vulnerable to %s", service, cappedJoin(cves, 3))
+		pathSeverity := graphSeverity(score, false, kev, hasToxic && severity == models.SeverityCritical)
+		prefix := graphExposurePrefix(scope)
+		title := prefix + " " + serviceName + " is vulnerable to " + cappedJoin(cves, 3)
 		if len(cves) > 1 {
-			title = fmt.Sprintf("Internet-exposed %s has %d known vulnerabilities", service, len(cves))
+			title = prefix + " " + serviceName + " has " + strconv.Itoa(len(cves)) + " known vulnerabilities"
 		}
-		summary := fmt.Sprintf("%s reaches %s on %s/%d and depends on package %s", b.hostname, service, normalizeProtocol(entry.Protocol), entry.Port, service)
-		if !directSocket {
-			summary = fmt.Sprintf("%s is internet-exposed via %s/%d and depends on vulnerable package %s", b.hostname, normalizeProtocol(entry.Protocol), entry.Port, service)
+		if linkage == ExposureLinkageLoadedLibrary {
+			title = prefix + " " + serviceName + " loads vulnerable " + pkgName + " (" + strconv.Itoa(len(cves)) + " known vulnerabilities)"
+		}
+		protocol := normalizeProtocol(entry.Protocol)
+		port := strconv.Itoa(entry.Port)
+		summary := b.hostname + " exposes " + serviceName + " on " + protocol + "/" + port + " (exposure scope: " + scope + ") and depends on package " + pkgName
+		if scope == ExposureScopePublicHostIP {
+			summary = b.hostname + " reaches " + serviceName + " on " + protocol + "/" + port + " and depends on package " + pkgName
 		}
 		if kev {
 			summary += " (CISA KEV)"
@@ -1302,10 +1536,10 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		}
 		path := b.finalizePath(
 			models.AttackPathInternetCVE,
-			key,
+			dedupeKey,
 			title,
 			summary,
-			fmt.Sprintf("Remote code execution or data compromise on %s", b.hostname),
+			"Remote code execution or data compromise on "+b.hostname,
 			pathSeverity,
 			score,
 			parts,
@@ -1377,8 +1611,10 @@ func (b *graphBuilder) buildStaleLibraryPaths() []models.AttackPath {
 			hasSocket = port > 0
 		}
 		publicSocket := public && hasSocket && b.fwIdx.status(socket) == FirewallStatusExposed
+		scope := ""
 		if publicSocket {
-			internetID := parts.addNode(graphInternetNode())
+			scope = classifyExposureScope(socket, b.host, b.facts, b.fwIdx, b.now, true)
+			internetID := parts.addNode(graphEntryNode(scope))
 			portID := parts.addNode(graphPortNode(socket))
 			parts.addEdge(internetID, portID, models.GraphEdgeExposes)
 			serviceID := parts.addNode(graphServiceNode(service))
@@ -1420,7 +1656,7 @@ func (b *graphBuilder) buildStaleLibraryPaths() []models.AttackPath {
 			summary += ", including security-critical libraries"
 		}
 		if publicSocket {
-			summary += fmt.Sprintf(" reachable on port %d", socket.Port)
+			summary += fmt.Sprintf(" reachable on port %d (exposure scope: %s)", socket.Port, scope)
 		}
 		paths = append(paths, b.finalizePath(
 			models.AttackPathStaleLibrary,
@@ -1438,12 +1674,117 @@ func (b *graphBuilder) buildStaleLibraryPaths() []models.AttackPath {
 
 type graphVector struct {
 	key       string
+	dedupeKey string
 	port      int
+	protocol  string
 	socket    models.ListeningSocket
 	hasSocket bool
 	service   string
 	container string
 	findings  []models.Finding
+}
+
+func graphSocketIdentityKey(socket models.ListeningSocket) string {
+	owner := strings.ToLower(strings.TrimSpace(socket.ContainerName)) + "/" + strings.ToLower(strings.TrimSpace(socket.ContainerID))
+	return fmt.Sprintf("%s/%d/%s/%d/%s/%s", normalizeProtocol(socket.Protocol), socket.Port,
+		strings.ToLower(strings.TrimSpace(socket.BindAddress)), socket.PID, owner,
+		strings.ToLower(strings.TrimSpace(socket.Process)))
+}
+
+func (b *graphBuilder) socketIdentityKey(socket models.ListeningSocket) string {
+	owner := strings.ToLower(strings.TrimSpace(socket.ContainerName)) + "/" + strings.ToLower(strings.TrimSpace(socket.ContainerID))
+	if res := b.containerResolutionForSocket(socket); res.state == containerMatchFound {
+		owner = graphContainerScopeKey(res)
+	}
+	return fmt.Sprintf("%s/%d/%s/%d/%s/%s", normalizeProtocol(socket.Protocol), socket.Port,
+		strings.ToLower(strings.TrimSpace(socket.BindAddress)), socket.PID, owner,
+		strings.ToLower(strings.TrimSpace(socket.Process)))
+}
+
+func (b *graphBuilder) exposedSocketMatchingEvidence(finding models.Finding, port int, proto string) (models.ListeningSocket, bool) {
+	for _, socket := range b.exposed {
+		if port > 0 && socket.Port != port {
+			continue
+		}
+		if proto != "" && normalizeProtocol(socket.Protocol) != proto {
+			continue
+		}
+		if b.fwIdx.status(socket) != FirewallStatusExposed {
+			continue
+		}
+		if !socketMatchesFindingEvidenceWithResolution(finding, socket, b.containerInventory(), b.containerResolutionForSocket(socket)) {
+			continue
+		}
+		return socket, true
+	}
+	return models.ListeningSocket{}, false
+}
+
+func (b *graphBuilder) socketForVector(vector *graphVector) (models.ListeningSocket, bool) {
+	for _, socket := range b.exposed {
+		if vector.port > 0 && socket.Port != vector.port {
+			continue
+		}
+		if vector.protocol != "" && normalizeProtocol(socket.Protocol) != vector.protocol {
+			continue
+		}
+		if b.fwIdx.status(socket) != FirewallStatusExposed {
+			continue
+		}
+		res := b.containerResolutionForSocket(socket)
+		matched := true
+		for _, finding := range vector.findings {
+			if !socketMatchesFindingEvidenceWithResolution(finding, socket, b.containerInventory(), res) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return socket, true
+		}
+	}
+	return models.ListeningSocket{}, false
+}
+
+func (b *graphBuilder) exposedSocketForDockerFinding(finding models.Finding) (models.ListeningSocket, containerResolution, bool) {
+	ev := finding.Evidence
+	containerName := graphEvidenceString(ev, "container")
+	if containerName == "" {
+		containerName = strings.TrimSpace(finding.Service)
+	}
+	containerID := graphEvidenceString(ev, "container_id")
+	res := b.containerInventory().resolveExplicit(containerID, containerName)
+	if res.state != containerMatchFound {
+		return models.ListeningSocket{}, res, false
+	}
+	if service := strings.TrimSpace(finding.Service); service != "" && !containerMatchesIdentityString(res.container, service) {
+		return models.ListeningSocket{}, res, false
+	}
+	port := findingEffectivePort(finding)
+	proto := ""
+	if raw := graphEvidenceString(ev, "protocol"); raw != "" {
+		proto = normalizeProtocol(raw)
+	}
+	for _, socket := range b.exposed {
+		if port > 0 && socket.Port != port {
+			continue
+		}
+		if proto != "" && normalizeProtocol(socket.Protocol) != proto {
+			continue
+		}
+		if b.fwIdx.status(socket) != FirewallStatusExposed {
+			continue
+		}
+		sres := b.containerResolutionForSocket(socket)
+		if sres.state != containerMatchFound || !sameContainerIdentity(sres.container, res.container) {
+			continue
+		}
+		if !socketMatchesFindingEvidenceWithResolution(finding, socket, b.containerInventory(), sres) {
+			continue
+		}
+		return socket, res, true
+	}
+	return models.ListeningSocket{}, res, false
 }
 
 func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
@@ -1456,6 +1797,15 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 		}
 		return vector
 	}
+	type resolvedSensitive struct {
+		finding models.Finding
+		socket  models.ListeningSocket
+		port    int
+		proto   string
+		baseKey string
+	}
+	var sensitive []resolvedSensitive
+	sensitiveSockets := make(map[string]map[string]struct{})
 	for _, finding := range b.open {
 		switch finding.RuleID {
 		case RuleSSHRootLogin, RuleSSHPasswordAuth, RuleSSHEmptyPasswords, RuleToxicPublicSSH:
@@ -1466,35 +1816,83 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 			vector := get("firewall")
 			vector.findings = append(vector.findings, finding)
 		case RuleExposureSensitive:
-			if finding.Port <= 0 {
+			port := findingEffectivePort(finding)
+			if port <= 0 {
 				continue
 			}
-			vector := get("sensitive:" + strconv.Itoa(finding.Port))
-			vector.port = finding.Port
-			vector.service = strings.TrimSpace(finding.Service)
-			vector.findings = append(vector.findings, finding)
-		case RuleDockerPrivileged, RuleDockerSockMount, RuleDockerRootUser, RuleDockerHostNamespace, RuleToxicPublicDocker:
-			container := strings.TrimSpace(finding.Service)
-			if container == "" {
-				container = graphEvidenceString(finding.Evidence, "container")
+			proto := ""
+			if raw := graphEvidenceString(finding.Evidence, "protocol"); raw != "" {
+				proto = normalizeProtocol(raw)
 			}
-			vector := get("docker:" + strings.ToLower(container))
+			socket, ok := b.exposedSocketMatchingEvidence(finding, port, proto)
+			if !ok {
+				continue
+			}
+			resolvedProto := normalizeProtocol(socket.Protocol)
+			baseKey := "sensitive:" + resolvedProto + "/" + strconv.Itoa(socket.Port)
+			if sensitiveSockets[baseKey] == nil {
+				sensitiveSockets[baseKey] = map[string]struct{}{}
+			}
+			sensitiveSockets[baseKey][b.socketIdentityKey(socket)] = struct{}{}
+			sensitive = append(sensitive, resolvedSensitive{finding: finding, socket: socket, port: socket.Port, proto: resolvedProto, baseKey: baseKey})
+		case RuleDockerPrivileged, RuleDockerSockMount, RuleDockerRootUser, RuleDockerHostNamespace, RuleToxicPublicDocker:
+			socket, res, ok := b.exposedSocketForDockerFinding(finding)
+			if !ok {
+				continue
+			}
+			container := strings.TrimSpace(res.container.Name)
+			if container == "" {
+				container = strings.TrimSpace(res.container.ID)
+			}
+			key := "docker:" + strings.ToLower(container) + "|" + strings.ToLower(strings.TrimSpace(res.container.ID)) +
+				"|" + normalizeProtocol(socket.Protocol) + "/" + strconv.Itoa(socket.Port)
+			vector := get(key)
 			vector.container = container
 			vector.service = container
+			vector.socket = socket
+			vector.hasSocket = true
+			vector.port = socket.Port
+			vector.protocol = normalizeProtocol(socket.Protocol)
 			vector.findings = append(vector.findings, finding)
 		case RuleTLSLegacyProtocol, RuleTLSWeakKey:
 			target := graphEvidenceString(finding.Evidence, "target")
 			if target == "" {
 				target = strings.TrimSpace(finding.Service)
 			}
-			vector := get("tls:" + target)
-			vector.port = certTargetPort(target)
+			port := certTargetPort(target)
+			if port <= 0 {
+				continue
+			}
+			proto := normalizeProtocol(graphEvidenceString(finding.Evidence, "protocol"))
+			socket, ok := b.exposedSocketMatchingEvidence(finding, port, proto)
+			if !ok {
+				continue
+			}
+			key := "tls:" + target + "|" + proto + "/" + strconv.Itoa(port)
+			vector := get(key)
+			vector.port = port
+			vector.protocol = proto
 			vector.service = target
+			vector.socket = socket
+			vector.hasSocket = true
 			vector.findings = append(vector.findings, finding)
 		case RuleComplianceFapolicydInactive:
 			vector := get("fapolicyd")
 			vector.findings = append(vector.findings, finding)
 		}
+	}
+	for _, item := range sensitive {
+		key := item.baseKey
+		if len(sensitiveSockets[item.baseKey]) > 1 {
+			key = item.baseKey + "/" + b.socketIdentityKey(item.socket)
+		}
+		vector := get(key)
+		vector.port = item.port
+		vector.protocol = item.proto
+		vector.service = strings.TrimSpace(item.finding.Service)
+		vector.socket = item.socket
+		vector.hasSocket = true
+		vector.findings = append(vector.findings, item.finding)
 	}
 
 	keys := make([]string, 0, len(vectors))
@@ -1502,6 +1900,19 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	tlsTargetVectors := make(map[string]int)
+	sensitivePortVectors := make(map[int]int)
+	dockerContainerVectors := make(map[string]int)
+	for _, key := range keys {
+		switch {
+		case strings.HasPrefix(key, "tls:"):
+			tlsTargetVectors[vectors[key].service]++
+		case strings.HasPrefix(key, "sensitive:"):
+			sensitivePortVectors[vectors[key].port]++
+		case strings.HasPrefix(key, "docker:"):
+			dockerContainerVectors[strings.ToLower(vectors[key].container)]++
+		}
+	}
 
 	out := make([]*graphVector, 0, len(keys))
 	for _, key := range keys {
@@ -1527,29 +1938,28 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 				vector.socket = socket
 				vector.hasSocket = true
 			}
-		case strings.HasPrefix(key, "docker:"):
-			if socket, ok := b.exposedSocketForContainer(vector.container); ok {
-				vector.port = socket.Port
-				vector.socket = socket
-				vector.hasSocket = true
-			}
 		case strings.HasPrefix(key, "sensitive:"), strings.HasPrefix(key, "tls:"):
-			if socket, ok := b.entrySocketForPort(vector.port); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
-				vector.socket = socket
-				vector.hasSocket = true
+			if !vector.hasSocket {
+				if socket, ok := b.socketForVector(vector); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
+					vector.socket = socket
+					vector.hasSocket = true
+				}
 			}
 		}
 		if !vector.hasSocket {
 			continue
 		}
 		if vector.service == "" {
-			vector.service = strings.TrimSpace(vector.socket.Process)
-			if vector.service == "" {
-				vector.service = portServiceName(vector.socket.Port)
-			}
-			if vector.service == "" {
-				vector.service = "unknown"
-			}
+			vector.service = listenerIdentity(vector.socket, "unknown")
+		}
+		vector.dedupeKey = vector.key
+		switch {
+		case strings.HasPrefix(vector.key, "tls:") && tlsTargetVectors[vector.service] == 1:
+			vector.dedupeKey = "tls:" + vector.service
+		case strings.HasPrefix(vector.key, "sensitive:") && sensitivePortVectors[vector.port] == 1:
+			vector.dedupeKey = "sensitive:" + strconv.Itoa(vector.port)
+		case strings.HasPrefix(vector.key, "docker:") && dockerContainerVectors[strings.ToLower(vector.container)] == 1:
+			vector.dedupeKey = "docker:" + strings.ToLower(vector.container)
 		}
 		out = append(out, vector)
 	}
@@ -1611,7 +2021,8 @@ func (b *graphBuilder) buildMisconfigPaths() []models.AttackPath {
 	paths := make([]models.AttackPath, 0, len(vectors))
 	for _, vector := range vectors {
 		parts := newGraphPathParts()
-		internetID := parts.addNode(graphInternetNode())
+		scope := classifyExposureScope(vector.socket, b.host, b.facts, b.fwIdx, b.now, true)
+		internetID := parts.addNode(graphEntryNode(scope))
 		portID := parts.addNode(graphPortNode(vector.socket))
 		parts.addEdge(internetID, portID, models.GraphEdgeExposes)
 		hostID := parts.addNode(b.hostNode())
@@ -1694,21 +2105,22 @@ func (b *graphBuilder) buildMisconfigPaths() []models.AttackPath {
 		pathSeverity := graphSeverity(score, false, false, criticalToxic)
 
 		title := ""
+		prefix := graphExposurePrefix(scope)
 		switch {
 		case vector.key == "ssh":
-			title = "Internet-exposed SSH misconfiguration"
+			title = prefix + " SSH misconfiguration"
 		case strings.HasPrefix(vector.key, "docker:"):
-			title = fmt.Sprintf("Internet-exposed risky container %s", vector.container)
+			title = fmt.Sprintf("%s risky container %s", prefix, vector.container)
 		case strings.HasPrefix(vector.key, "sensitive:"):
-			title = fmt.Sprintf("Internet-exposed sensitive service %s", vector.service)
+			title = fmt.Sprintf("%s sensitive service %s", prefix, vector.service)
 		case strings.HasPrefix(vector.key, "tls:"):
-			title = fmt.Sprintf("Internet-exposed TLS weakness on %s", vector.service)
+			title = fmt.Sprintf("%s TLS weakness on %s", prefix, vector.service)
 		case vector.key == "firewall":
-			title = "Internet-exposed host with inactive firewall"
+			title = prefix + " host with inactive firewall"
 		case vector.key == "fapolicyd":
-			title = "Internet-exposed host without application allow-listing"
+			title = prefix + " host without application allow-listing"
 		default:
-			title = "Internet-exposed misconfiguration"
+			title = prefix + " misconfiguration"
 		}
 		if len(signals) > 0 {
 			title += " with active runtime activity"
@@ -1719,7 +2131,7 @@ func (b *graphBuilder) buildMisconfigPaths() []models.AttackPath {
 		}
 		paths = append(paths, b.finalizePath(
 			kind,
-			vector.key,
+			vector.dedupeKey,
 			title,
 			summary,
 			fmt.Sprintf("Remote entry through %s can reach the host %s", vector.service, b.hostname),
@@ -1774,17 +2186,18 @@ func (b *graphBuilder) buildActiveIntrusionPaths() []models.AttackPath {
 	parts := newGraphPathParts()
 	hostID := parts.addNode(b.hostNode())
 	if len(b.exposed) > 0 {
-		internetID := parts.addNode(graphInternetNode())
+		mergedScope := ""
+		for i, socket := range b.exposed {
+			scope := classifyExposureScope(socket, b.host, b.facts, b.fwIdx, b.now, true)
+			if i == 0 || exposureScopePrecedence(scope) > exposureScopePrecedence(mergedScope) {
+				mergedScope = scope
+			}
+		}
+		internetID := parts.addNode(graphEntryNode(mergedScope))
 		for _, socket := range b.exposed {
 			portID := parts.addNode(graphPortNode(socket))
 			parts.addEdge(internetID, portID, models.GraphEdgeExposes)
-			service := strings.TrimSpace(socket.Process)
-			if service == "" {
-				service = portServiceName(socket.Port)
-			}
-			if service == "" {
-				service = "unknown"
-			}
+			service := listenerIdentity(socket, "unknown")
 			serviceID := parts.addNode(graphServiceNode(service))
 			parts.addEdge(portID, serviceID, models.GraphEdgeBinds)
 			parts.addEdge(serviceID, hostID, models.GraphEdgeRuns)
@@ -1796,6 +2209,9 @@ func (b *graphBuilder) buildActiveIntrusionPaths() []models.AttackPath {
 			continue
 		}
 		if finding.Category == models.CategoryRuntime || finding.Category == models.CategoryLogs || finding.Category == models.CategoryFIM {
+			continue
+		}
+		if finding.Category == models.CategoryCVE || finding.RuleID == RuleCVEPackage || finding.RuleID == RuleToxicPublicService {
 			continue
 		}
 		if _, ok := graphIntrusionRules[finding.RuleID]; ok {

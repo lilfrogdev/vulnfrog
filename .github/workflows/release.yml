@@ -60,11 +60,27 @@ jobs:
       - name: Agent dependency isolation
         run: |
           set -euo pipefail
-          deps="$(GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent)"
-          if printf '%s\n' "$deps" | grep -E 'modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|alerts|wakeups|mcp|api|compliance|cases|proof|externalscan)|cmd/vulnfrog|golang\.org/x/term'; then
-            echo "Agent isolation violated!" >&2
-            exit 1
-          fi
+          forbidden='modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/saml|auth/scim|api|alerts|wakeups|mcp|compliance|cases|proof|externalscan|k8s|oci|export|ticketing|vex)|cmd/vulnfrog|golang\.org/x/term'
+          for arch in amd64 arm64; do
+            deps="$(GOOS=linux GOARCH="$arch" CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent)"
+            if [ -z "$deps" ]; then
+              echo "go list -deps returned no dependencies for linux/$arch" >&2
+              exit 1
+            fi
+            set +e
+            matches="$(printf '%s\n' "$deps" | grep -E "$forbidden")"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "Agent isolation violated on linux/$arch:" >&2
+              printf '%s\n' "$matches" >&2
+              exit 1
+            fi
+            if [ "$rc" -ne 1 ]; then
+              echo "Agent isolation check failed on linux/$arch (grep exit $rc)" >&2
+              exit 1
+            fi
+          done
 
   binaries:
     runs-on: ubuntu-latest

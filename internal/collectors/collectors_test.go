@@ -757,6 +757,54 @@ func TestCorrelateSocketsWithDockerHostNetworkName(t *testing.T) {
 	}
 }
 
+func TestCorrelateSocketsWithDockerFamilyAndExplicitNamePrecedence(t *testing.T) {
+	v4 := models.DockerContainer{
+		ID: "v4container111", Name: "web-v4", State: "running",
+		Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}},
+	}
+	v6 := models.DockerContainer{
+		ID: "v6container222", Name: "web-v6", State: "running",
+		Ports: []models.DockerPortBinding{{HostIP: "::", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}},
+	}
+	for _, tc := range []struct {
+		name       string
+		containers []models.DockerContainer
+	}{
+		{"v4_first", []models.DockerContainer{v4, v6}},
+		{"v6_first", []models.DockerContainer{v6, v4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sockets := []models.ListeningSocket{
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Public: true},
+				{Protocol: "tcp", BindAddress: "::", Port: 8080, Public: true},
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, ContainerName: "explicit-owner", Public: true},
+			}
+			result := CorrelateSocketsWithDocker(sockets, models.DockerPosture{Available: true, Containers: tc.containers})
+			if result[0].ContainerID != "v4container111" || result[0].ContainerName != "web-v4" {
+				t.Fatalf("v4 socket = %q/%q, want v4container111/web-v4", result[0].ContainerID, result[0].ContainerName)
+			}
+			if result[1].ContainerID != "v6container222" || result[1].ContainerName != "web-v6" {
+				t.Fatalf("v6 socket = %q/%q, want v6container222/web-v6", result[1].ContainerID, result[1].ContainerName)
+			}
+			if result[2].ContainerName != "explicit-owner" || result[2].ContainerID != "" {
+				t.Fatalf("explicit name socket overwritten: %+v", result[2])
+			}
+		})
+	}
+
+	t.Run("ambiguous host network containers stay unassigned regardless of order", func(t *testing.T) {
+		c1 := models.DockerContainer{ID: "hostnet111111", Name: "my-nginx-a", State: "running", HostNetwork: true}
+		c2 := models.DockerContainer{ID: "hostnet222222", Name: "my-nginx-b", State: "running", HostNetwork: true}
+		for _, order := range [][]models.DockerContainer{{c1, c2}, {c2, c1}} {
+			sockets := []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9100, Process: "nginx", Public: true}}
+			result := CorrelateSocketsWithDocker(sockets, models.DockerPosture{Available: true, Containers: order})
+			if result[0].ContainerID != "" || result[0].ContainerName != "" {
+				t.Fatalf("ambiguous host-network containers assigned arbitrarily: %+v", result[0])
+			}
+		}
+	})
+}
+
 func TestParseUFWStatus(t *testing.T) {
 	active := `Status: active
 Logging: on (low)

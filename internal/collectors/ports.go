@@ -305,20 +305,33 @@ func CorrelateSocketsWithDocker(sockets []models.ListeningSocket, docker models.
 	published := indexPublishedPorts(docker.Containers)
 	for i := range sockets {
 		socket := &sockets[i]
-		if socket.ContainerID != "" {
+		if socket.ContainerID != "" || socket.ContainerName != "" {
 			continue
 		}
-		key := publishedPort{strings.ToLower(socket.Protocol), socket.Port}
-		matched := false
-		for _, binding := range published[key] {
-			if hostIPMatches(binding.ip, socket.BindAddress) {
-				socket.ContainerID = binding.id
-				socket.ContainerName = binding.name
-				matched = true
+		proto := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(socket.Protocol)), "6")
+		if proto == "" {
+			proto = "tcp"
+		}
+		key := publishedPort{proto, socket.Port}
+		var match *publishedBinding
+		ambiguous := false
+		for j := range published[key] {
+			binding := &published[key][j]
+			if !hostIPMatches(binding.ip, socket.BindAddress) {
+				continue
+			}
+			if match == nil {
+				match = binding
+			} else if match.id != binding.id || !strings.EqualFold(match.name, binding.name) {
+				ambiguous = true
 				break
 			}
 		}
-		if matched {
+		if match != nil {
+			if !ambiguous {
+				socket.ContainerID = match.id
+				socket.ContainerName = match.name
+			}
 			continue
 		}
 		if id, name, ok := matchHostNetwork(*socket, docker.Containers); ok {
@@ -660,10 +673,13 @@ func indexPublishedPorts(containers []models.DockerContainer) map[publishedPort]
 }
 
 func hostIPMatches(hostIP, bindAddress string) bool {
-	hostWildcard := isWildcardHostIP(hostIP)
-	bindWildcard := isWildcardHostIP(bindAddress)
-	if hostWildcard || bindWildcard {
-		return hostWildcard && bindWildcard
+	hf := wildcardHostFamily(hostIP)
+	bf := wildcardHostFamily(bindAddress)
+	if hf != "" || bf != "" {
+		if hf == "" || bf == "" {
+			return false
+		}
+		return hf == "any" || bf == "any" || hf == bf
 	}
 	left := net.ParseIP(normalizeHostIP(hostIP))
 	right := net.ParseIP(normalizeHostIP(bindAddress))
@@ -673,12 +689,16 @@ func hostIPMatches(hostIP, bindAddress string) bool {
 	return left.Equal(right)
 }
 
-func isWildcardHostIP(value string) bool {
+func wildcardHostFamily(value string) string {
 	switch strings.ToLower(normalizeHostIP(value)) {
-	case "", "*", "0.0.0.0", "::", "0:0:0:0:0:0:0:0":
-		return true
+	case "", "*":
+		return "any"
+	case "0.0.0.0":
+		return "v4"
+	case "::", "0:0:0:0:0:0:0:0":
+		return "v6"
 	}
-	return false
+	return ""
 }
 
 func normalizeHostIP(value string) string {
@@ -693,20 +713,33 @@ func matchHostNetwork(socket models.ListeningSocket, containers []models.DockerC
 	if socket.Process == "" && socket.Port == 0 {
 		return "", "", false
 	}
+	var matchID, matchName string
+	matched := false
 	for _, container := range containers {
 		if !container.HostNetwork || !containerRunning(container) {
 			continue
 		}
-		if socket.Process != "" && containerNameMatches(container.Name, socket.Process) {
-			return container.ID, container.Name, true
-		}
-		for _, binding := range container.Ports {
-			if binding.ContainerPort == socket.Port {
-				return container.ID, container.Name, true
+		hit := socket.Process != "" && containerNameMatches(container.Name, socket.Process)
+		if !hit {
+			for _, binding := range container.Ports {
+				if binding.ContainerPort == socket.Port {
+					hit = true
+					break
+				}
 			}
 		}
+		if !hit {
+			continue
+		}
+		if matched && (matchID != container.ID || !strings.EqualFold(matchName, container.Name)) {
+			return "", "", false
+		}
+		matchID, matchName, matched = container.ID, container.Name, true
 	}
-	return "", "", false
+	if !matched {
+		return "", "", false
+	}
+	return matchID, matchName, true
 }
 
 func containerNameMatches(containerName, process string) bool {

@@ -757,7 +757,7 @@ func TestComputeAttackSurface(t *testing.T) {
 	snap := models.Snapshot{
 		ID: "snap_1",
 		Facts: models.SnapshotFacts{
-			Host: models.HostMetadata{Hostname: "web1"},
+			Host: models.HostMetadata{Hostname: "web1", IPs: []string{"203.0.113.10"}},
 			Ports: []models.ListeningSocket{
 				{Protocol: "tcp", Port: 443, Process: "nginx", Public: true, ContainerName: "web"},
 				{Protocol: "tcp", Port: 5432, Process: "postgres", Public: true},
@@ -772,6 +772,9 @@ func TestComputeAttackSurface(t *testing.T) {
 					{Action: "allow", Direction: "in", Protocol: "tcp", Port: "443", From: "anywhere"},
 					{Action: "allow", Direction: "in", Protocol: "tcp", Port: "5432", From: "10.0.0.0/8"},
 				},
+			},
+			CollectorReports: map[string]models.CollectorReport{
+				"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: time.Now().UTC()},
 			},
 			Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{
 				{ID: "c1", Name: "web", Image: "nginx:1.25", Ports: []models.DockerPortBinding{{HostPort: 443, ContainerPort: 443, Protocol: "tcp"}}},
@@ -1856,8 +1859,8 @@ func TestCVEDescriptionCapsIDs(t *testing.T) {
 
 	result := New(fake).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_1", Facts: facts}, nil, policy, nil)
 	cve := mustRule(t, result.Findings, RuleCVEPackage)
-	if !strings.Contains(cve.Description, "(+1 more)") {
-		t.Fatalf("description = %q, want (+1 more)", cve.Description)
+	if !strings.Contains(cve.Description, "(+6 more)") {
+		t.Fatalf("description = %q, want (+6 more)", cve.Description)
 	}
 	if strings.Contains(cve.Description, "CVE-2024-0009") {
 		t.Fatalf("description contains capped CVE: %q", cve.Description)
@@ -2609,7 +2612,7 @@ func TestComputeAttackSurfaceMixedTailscaleOwners(t *testing.T) {
 	}
 }
 
-func TestComputeAttackSurfaceDualStackUnattributedFindingLinks(t *testing.T) {
+func TestComputeAttackSurfaceDualStackWildcardFamilyIsolation(t *testing.T) {
 	snap := models.Snapshot{
 		ID:          "snap_dual_stack_unattributed",
 		WorkspaceID: "ws_1",
@@ -2627,8 +2630,17 @@ func TestComputeAttackSurfaceDualStackUnattributedFindingLinks(t *testing.T) {
 		t.Fatalf("entries = %d, want 2: %+v", len(entries), entries)
 	}
 	for _, entry := range entries {
-		if entry.FindingCount == 0 || len(entry.FindingIDs) == 0 || entry.ExposureRisk == models.SeverityInfo {
-			t.Fatalf("dual-stack listener %s:%d dropped exposure finding: %+v", entry.BindAddress, entry.Port, entry)
+		switch entry.BindAddress {
+		case "0.0.0.0":
+			if entry.FindingCount == 0 || len(entry.FindingIDs) == 0 || entry.ExposureRisk == models.SeverityInfo {
+				t.Fatalf("ipv4 listener %s:%d dropped exposure finding: %+v", entry.BindAddress, entry.Port, entry)
+			}
+		case "::":
+			if entry.FindingCount != 0 || len(entry.FindingIDs) != 0 {
+				t.Fatalf("ipv6 listener inherited ipv4 wildcard finding: %+v", entry)
+			}
+		default:
+			t.Fatalf("unexpected bind address: %+v", entry)
 		}
 	}
 }

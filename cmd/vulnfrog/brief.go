@@ -98,16 +98,11 @@ func BuildSecurityBrief(in SecurityBriefInput) SecurityBrief {
 		if p.Reachability == nil || p.Reachability.State == models.Reachable {
 			reachable++
 		}
-		ev, pathCVEs, missing := briefFirstNonEmpty(strings.Trim(attackPathChain(p), "- "), p.BlastRadius), []string(nil), []string(nil)
+		ev, pathCVEs := briefFirstNonEmpty(strings.Trim(briefAttackPathEvidence(p), "- "), p.BlastRadius), []string(nil)
 		for _, n := range p.Nodes {
-			if cve := strings.TrimSpace(n.Label); n.Kind == "cve" && cve != "" {
-				if pathCVEs = append(pathCVEs, cve); !strings.Contains(ev, cve) {
-					missing = append(missing, cve)
-				}
+			if cve := strings.TrimSpace(n.Label); n.Kind == models.GraphNodeCVE && cve != "" {
+				pathCVEs = append(pathCVEs, cve)
 			}
-		}
-		if len(missing) > 0 {
-			ev = strings.TrimPrefix(ev+", cves "+strings.Join(missing, ", "), ", ")
 		}
 		all = append(all, BriefRisk{Kind: "attack_path", Severity: p.Severity, Title: p.Title, Summary: p.Summary, Evidence: ev, Remediation: briefFirstNonEmpty(p.Remediation...), Score: p.Score, CVEIDs: pathCVEs})
 	}
@@ -120,7 +115,7 @@ func BuildSecurityBrief(in SecurityBriefInput) SecurityBrief {
 		if open++; models.SeverityRank(f.Severity) > models.SeverityRank(fallbackRisk) {
 			fallbackRisk = f.Severity
 		}
-		if _, hit := covered[f.ID]; !hit && models.SeverityRank(f.Severity) < models.SeverityRank(models.SeverityMedium) {
+		if _, hit := covered[f.ID]; !hit && models.SeverityRank(f.Severity) < models.SeverityRank(models.SeverityMedium) && !(f.KEV || briefBool(f.Evidence, "kev")) {
 			filtered++
 		} else if !hit {
 			cands = append(cands, f)
@@ -135,6 +130,9 @@ func BuildSecurityBrief(in SecurityBriefInput) SecurityBrief {
 			reachable++
 		}
 		sum, rem, cmd := strings.TrimSpace(f.Description), strings.TrimSpace(f.Remediation), strings.TrimSpace(f.RemediationCmd)
+		if len(f.CVEIDs) > 0 {
+			sum = briefStripFindingCVEs(sum, f.CVEIDs)
+		}
 		if strings.EqualFold(sum, strings.TrimSpace(f.Title)) {
 			sum = ""
 		}
@@ -264,13 +262,209 @@ func briefPriority(f models.Finding) int {
 	}
 	if f.Category == models.CategoryToxicCombo {
 		return rank + 2
-	} else if f.KEV || f.Category == models.CategoryExposure || briefBool(f.Evidence, "exposed") {
+	} else if f.KEV || briefBool(f.Evidence, "kev") || f.Category == models.CategoryExposure || briefBool(f.Evidence, "exposed") {
 		return rank + 1
 	}
 	return rank
 }
+
+type briefCVE struct {
+	label    string
+	kev      bool
+	severity models.Severity
+	epss     float64
+}
+
+func briefAttackPathEvidence(p models.AttackPath) string {
+	ordered := orderedAttackPathNodes(p)
+	ranked := briefRankedPathCVEs(p.Nodes)
+	cveSegment := briefCVESegment(ranked)
+	if len(ranked) == 1 && strings.Contains(p.Title, ranked[0].label) {
+		cveSegment = ""
+	}
+	signalLabels := attackPathUniqueLabels(ordered, models.GraphNodeRuntimeSignal, true)
+	misconfigLabels := attackPathUniqueLabels(ordered, models.GraphNodeMisconfig, false)
+	labels := make([]string, 0, len(ordered)+1)
+	grouped := make(map[string]bool, 3)
+	cveEmitted := false
+	for _, node := range ordered {
+		switch node.Kind {
+		case models.GraphNodeCVE:
+			if cveSegment == "" || cveEmitted {
+				continue
+			}
+			cveEmitted = true
+			labels = appendAttackPathLabel(labels, cveSegment)
+		case models.GraphNodeRuntimeSignal:
+			if len(signalLabels) == 0 {
+				labels = appendAttackPathLabel(labels, attackPathNodeLabel(node))
+				continue
+			}
+			if grouped[node.Kind] {
+				continue
+			}
+			grouped[node.Kind] = true
+			labels = appendAttackPathLabel(labels, attackPathSignalSummary(signalLabels))
+		case models.GraphNodeMisconfig:
+			if len(misconfigLabels) == 0 {
+				labels = appendAttackPathLabel(labels, attackPathNodeLabel(node))
+				continue
+			}
+			if grouped[node.Kind] {
+				continue
+			}
+			grouped[node.Kind] = true
+			labels = appendAttackPathLabel(labels, attackPathMisconfigSummary(misconfigLabels))
+		default:
+			labels = appendAttackPathLabel(labels, attackPathNodeLabel(node))
+		}
+	}
+	if cveSegment != "" && !cveEmitted {
+		labels = appendAttackPathLabel(labels, cveSegment)
+	}
+	if len(labels) == 0 {
+		return "-"
+	}
+	return strings.Join(labels, " -> ")
+}
+func briefRankedPathCVEs(nodes []models.GraphNode) []briefCVE {
+	byLabel := make(map[string]*briefCVE)
+	order := make([]string, 0)
+	for _, n := range nodes {
+		if n.Kind != models.GraphNodeCVE {
+			continue
+		}
+		label := strings.TrimSpace(n.Label)
+		if label == "" {
+			continue
+		}
+		kev, epss := briefBool(n.Metadata, "kev"), briefFloat(n.Metadata, "epss_score")
+		if cur, ok := byLabel[label]; ok {
+			cur.kev = cur.kev || kev
+			if models.SeverityRank(n.Severity) > models.SeverityRank(cur.severity) {
+				cur.severity = n.Severity
+			}
+			if epss > cur.epss {
+				cur.epss = epss
+			}
+			continue
+		}
+		byLabel[label] = &briefCVE{label: label, kev: kev, severity: n.Severity, epss: epss}
+		order = append(order, label)
+	}
+	ranked := make([]briefCVE, 0, len(order))
+	for _, label := range order {
+		ranked = append(ranked, *byLabel[label])
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.kev != b.kev {
+			return a.kev
+		}
+		if ra, rb := models.SeverityRank(a.severity), models.SeverityRank(b.severity); ra != rb {
+			return ra > rb
+		}
+		if a.epss != b.epss {
+			return a.epss > b.epss
+		}
+		return a.label < b.label
+	})
+	return ranked
+}
+func briefCVESegment(ranked []briefCVE) string {
+	if len(ranked) == 0 {
+		return ""
+	}
+	limit := min(len(ranked), 3)
+	ids := make([]string, 0, limit)
+	for _, cve := range ranked[:limit] {
+		ids = append(ids, cve.label)
+	}
+	if len(ranked) > limit {
+		return fmt.Sprintf("cves %s (+%d more)", strings.Join(ids, ", "), len(ranked)-limit)
+	}
+	return "cves " + strings.Join(ids, ", ")
+}
+func briefStripFindingCVEs(summary string, cveIDs []string) string {
+	s := strings.TrimSpace(summary)
+	if s == "" {
+		return s
+	}
+	period, body := "", s
+	if strings.HasSuffix(body, ".") {
+		period, body = ".", strings.TrimSuffix(body, ".")
+	}
+	if idx := strings.Index(body, ", including "); idx >= 0 {
+		if briefCVETextMatch(strings.TrimSpace(body[idx+len(", including "):]), cveIDs) {
+			body = strings.TrimSpace(body[:idx])
+		}
+	}
+	if open := briefTrailingParenOpen(body); open >= 0 {
+		if briefCVETextMatch(strings.TrimSpace(body[open+2:len(body)-1]), cveIDs) {
+			body = strings.TrimSpace(body[:open])
+		}
+	}
+	return strings.TrimSpace(body) + period
+}
+func briefTrailingParenOpen(body string) int {
+	if !strings.HasSuffix(body, ")") {
+		return -1
+	}
+	depth := 0
+	for i := len(body) - 1; i >= 0; i-- {
+		switch body[i] {
+		case ')':
+			depth++
+		case '(':
+			depth--
+			if depth == 0 {
+				if i > 0 && body[i-1] == ' ' {
+					return i - 1
+				}
+				return -1
+			}
+		}
+	}
+	return -1
+}
+func briefCVETextMatch(text string, cveIDs []string) bool {
+	if i := strings.LastIndex(text, " (+"); i >= 0 && strings.HasSuffix(text, " more)") {
+		text = strings.TrimSpace(text[:i])
+	}
+	if text == "" {
+		return false
+	}
+	items := strings.Split(text, ",")
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" || strings.ContainsAny(item, " \t") {
+			return false
+		}
+	}
+	upper := strings.ToUpper(text)
+	for _, id := range cveIDs {
+		if id = strings.TrimSpace(id); id != "" && strings.Contains(upper, strings.ToUpper(id)) {
+			return true
+		}
+	}
+	for _, item := range items {
+		up := strings.ToUpper(strings.TrimSpace(item))
+		if strings.Contains(up, "CVE-") || strings.HasPrefix(up, "GHSA-") || strings.HasPrefix(up, "USN-") || strings.HasPrefix(up, "DSA-") {
+			return true
+		}
+	}
+	return false
+}
 func formatFindingEvidence(f models.Finding) string {
 	parts, pkg, ver, svc, port := []string{}, briefStr(f.Evidence, "package"), briefStr(f.Evidence, "version"), briefFirstNonEmpty(f.Service, briefStr(f.Evidence, "service")), f.Port
+	if strings.EqualFold(briefStr(f.Evidence, "exposure_linkage"), "loaded_library") {
+		listener := briefFirstNonEmpty(briefStr(f.Evidence, "listener"), briefStr(f.Evidence, "process"))
+		if listener != "" {
+			svc = listener
+		} else if strings.EqualFold(svc, pkg) {
+			svc = ""
+		}
+	}
 	if port <= 0 {
 		port, _ = strconv.Atoi(briefStr(f.Evidence, "port"))
 	}
@@ -287,10 +481,16 @@ func formatFindingEvidence(f models.Finding) string {
 	if b := briefStr(f.Evidence, "backend"); b != "" {
 		parts = append(parts, "backend "+b)
 	}
-	if len(f.CVEIDs) > 4 {
-		parts = append(parts, fmt.Sprintf("cves %s +%d more", strings.Join(f.CVEIDs[:3], ", "), len(f.CVEIDs)-3))
+	if len(f.CVEIDs) > 3 {
+		parts = append(parts, fmt.Sprintf("cves %s (+%d more)", strings.Join(f.CVEIDs[:3], ", "), len(f.CVEIDs)-3))
 	} else if len(f.CVEIDs) > 0 {
 		parts = append(parts, "cves "+strings.Join(f.CVEIDs, ", "))
+	}
+	if f.KEV || briefBool(f.Evidence, "kev") {
+		parts = append(parts, "kev")
+	}
+	if epss := briefFloat(f.Evidence, "epss_score"); epss > 0 {
+		parts = append(parts, fmt.Sprintf("epss %.2f", epss))
 	}
 	if briefBool(f.Evidence, "exposed") {
 		parts = append(parts, "exposed")
@@ -309,7 +509,34 @@ func briefStr(m map[string]any, key string) string {
 	}
 	return ""
 }
+func briefFloat(m map[string]any, key string) float64 {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case string:
+		f, _ := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		return f
+	case nil:
+		return 0
+	default:
+		f, _ := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(v)), 64)
+		return f
+	}
+}
 func briefBool(m map[string]any, key string) bool {
-	b, _ := strconv.ParseBool(briefStr(m, key))
+	s := strings.ToLower(briefStr(m, key))
+	if s == "yes" || s == "on" {
+		return true
+	}
+	b, _ := strconv.ParseBool(s)
 	return b
 }

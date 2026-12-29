@@ -1,24 +1,50 @@
 # Vulnfrog Quickstart (`v0.21.0`)
 
 Headless, agent-native Linux security in pure-Go binaries with zero telemetry.
-Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate
-#5247), with FIPS 140-3 mode enabled by default; validation applies to the module
-under its Security Policy, not an independent certification of Vulnfrog itself.
 Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.21.0`).
 
-## 1. Install the CLI
+## Try It in 10 Seconds
 
 macOS / Linux (SHA-256 + automatic Cosign verification when `cosign` is on `PATH`):
 
 ```bash
 curl -fsSL https://vulnfrog.com/install.sh | sh
+vulnfrog scan                                  # local Linux posture + CVE brief
+vulnfrog scan ops@web-1                        # remote SSH scan (from macOS, Windows, or Linux), zero-install read-only
+```
+
+A sample scan brief with a capped CVE list and honest exposure scope labels:
+
+```text
+Vulnfrog Security Brief: web-1   Posture: 58/100   [ssh:ops@web-1]
+Checked 147 packages, 6 ports, 2 containers, SSH, firewall -> 2 reachable, 4 total risks
+Top Risks:
+  1. [HIGH] nginx is Internet-exposed on port 443 with known CVEs (public host IP; verify upstream cloud security groups or network routers)
+     port 443 (nginx), package nginx 1.24.0-2ubuntu7, cves CVE-2024-1111, CVE-2024-2222, CVE-2025-3333 (+12 more)
+     Fix: upgrade nginx to 1.24.0-2ubuntu7.1
+  2. [MEDIUM] Redis listens on port 6379 for external/network access (private host IP; verify NAT/cloud firewall)
+     port 6379 (redis-server), package redis-server 7.0.15-1ubuntu0.1
+     Fix: bind to 127.0.0.1 or restrict with firewall rules
+Next: continuous monitoring on ops@web-1 -> vulnfrog enroll ssh ops@web-1
+```
+
+Local scan targets Linux servers (on macOS or Windows, `vulnfrog scan` exits with code `2` and directs you to `vulnfrog scan user@your-server`). There is no daemon, no account, and nothing installed or left behind on the
+scanned host. The remote scan runs read-only commands over SSH and writes
+nothing to the target. This works for both terminal operators and coding agents
+before deploying a server.
+
+## 1. Install the CLI
+
+The one-line installer above works on macOS and Linux and verifies SHA-256 plus
+Cosign when `cosign` is on `PATH`. Pin the release with `--version`, for example
+`... | sh -s -- --version v0.21.0`, or download the script and run
+`sh install.sh --version v0.21.0`:
+
+```bash
 # GitHub raw fallback pinned to a release tag:
 # curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.21.0/scripts/install.sh | sh
 vulnfrog version
 ```
-
-Pin the release with `--version`, for example `... | sh -s -- --version v0.21.0`, or
-download the script and run `sh install.sh --version v0.21.0`.
 
 Windows (PowerShell 5.1+ / 7+, CLI only):
 
@@ -49,20 +75,15 @@ An Ansible role and Homebrew formula generator are documented in
 
 ## 2. Run an Instant Read-Only Scan (Zero Setup)
 
-Get an immediate security brief before deploying anything:
+Tune the scan for richer access, offline mode, or machine-readable output:
 
 ```bash
-vulnfrog scan                                  # local Linux posture + CVE brief
-vulnfrog scan ops@web-1                        # remote SSH scan (from macOS, Windows, or Linux), zero-install read-only
 vulnfrog scan ops@web-1 --sudo                 # richer socket/firewall/sshd reads
 vulnfrog scan --offline --json                 # disable OSV lookups, machine-readable JSON
 vulnfrog scan --offline --bundle ./bundle.json # offline advisory bundle
 ```
 
-Local scan targets Linux servers (on macOS or Windows, `vulnfrog scan` exits with code `2` and directs you to `vulnfrog scan user@your-server`). There is no daemon, no account, and nothing installed or left behind on the
-scanned host. The remote scan runs read-only commands over SSH and writes
-nothing to the target. This works for both terminal operators and coding agents
-before deploying a server. `--offline` disables OSV advisory lookups (remote
+`--offline` disables OSV advisory lookups (remote
 SSH targets still connect over SSH, and local Docker inspection tries the local
 socket first before falling back to the active Docker CLI context). Use
 `--top N` to change how many risks are shown (default `3`, `0` shows all), and
@@ -357,4 +378,10 @@ Inspect a binary's SBOM with `jq '.components[].name' vulnfrog-linux-amd64.cdx.j
 verify the pure-Go binaries reproduce byte-for-byte locally with
 `make verify-reproducible` (or `./scripts/verify-reproducible.sh`).
 
-Full reference: [docs/SETUP.md](https://github.com/lilfrogdev/vulnfrog/blob/main/docs/SETUP.md) · [docs/OPERATIONS.md](https://github.com/lilfrogdev/vulnfrog/blob/main/docs/OPERATIONS.md) · [SKILL.md](https://github.com/lilfrogdev/vulnfrog/blob/main/SKILL.md)
+## 8. FIPS 140-3 and CMVP Disclosure
+
+Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate
+#5247), with FIPS 140-3 mode enabled by default; validation applies to the module
+under its Security Policy, not an independent certification of Vulnfrog itself.
+
+Full reference: [docs/SETUP.md](https://github.com/lilfrogdev/vulnfrog/blob/main/docs/SETUP.md) · [docs/OPERATIONS.md](https://github.com/lilfrogdev/vulnfrog/blob/main/docs/OPERATIONS.md) · [SKILL.md](https://github.com/lilfrogdev/vulnfrog/blob/main/SKILL.md) · [docs/RELEASE_REQUIREMENTS.md](https://github.com/lilfrogdev/vulnfrog/blob/main/docs/RELEASE_REQUIREMENTS.md)

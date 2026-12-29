@@ -10,6 +10,7 @@ export const REGISTERED_ROOT_DOCS: ReadonlySet<string> = new Set([
   "detection-and-compliance",
   "operations",
   "security-audit",
+  "release-requirements",
 ]);
 
 export const REGISTERED_SUBDIR_DOCS: ReadonlySet<string> = new Set([

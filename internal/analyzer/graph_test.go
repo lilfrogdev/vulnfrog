@@ -471,23 +471,11 @@ func TestGraphInternetCVEHostFallbackHasNoBindsEdge(t *testing.T) {
 	finding.KEV = true
 
 	explanation := BuildHostRiskExplanation(GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}, GraphOptions{Now: graphTestNow()})
-	path, ok := graphPathByKind(explanation.AttackPaths, models.AttackPathInternetCVE)
-	if !ok {
-		t.Fatalf("missing internet cve path in %+v", explanation.AttackPaths)
+	if _, ok := graphPathByKind(explanation.AttackPaths, models.AttackPathInternetCVE); ok {
+		t.Fatalf("unlinked package CVE fabricated internet path: %+v", explanation.AttackPaths)
 	}
-	if graphCountEdges(path, models.GraphEdgeBinds) != 0 {
-		t.Fatalf("fallback path fabricated a binds edge: %+v", path.Edges)
-	}
-	if got := graphCountEdges(path, models.GraphEdgeExposes); got != 2 {
-		t.Fatalf("exposes edges = %d, want internet->port and port->host", got)
-	}
-	if !strings.Contains(path.Summary, "internet-exposed") {
-		t.Fatalf("summary = %q, want host-level exposure wording", path.Summary)
-	}
-	for _, node := range path.Nodes {
-		if node.Kind == models.GraphNodeService && strings.EqualFold(node.Label, "openssl") {
-			t.Fatalf("fabricated service node for non-listening package: %+v", node)
-		}
+	if len(explanation.AttackPaths) != 0 {
+		t.Fatalf("paths = %+v, want zero fabricated paths without linkage", explanation.AttackPaths)
 	}
 }
 
@@ -551,13 +539,11 @@ func TestGraphGenericPublicPortBeatsMeshSocket(t *testing.T) {
 	finding.CVEIDs = []string{"CVE-2024-6666"}
 
 	explanation := BuildHostRiskExplanation(GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}, GraphOptions{Now: graphTestNow()})
-	path, ok := graphPathByKind(explanation.AttackPaths, models.AttackPathInternetCVE)
-	if !ok {
-		t.Fatalf("missing internet cve path in %+v", explanation.AttackPaths)
+	if _, ok := graphPathByKind(explanation.AttackPaths, models.AttackPathInternetCVE); ok {
+		t.Fatalf("unlinked package CVE fabricated internet path: %+v", explanation.AttackPaths)
 	}
-	port, ok := graphNodeByKind(path, models.GraphNodePort)
-	if !ok || port.ID != "port:tcp/22" {
-		t.Fatalf("port node = %+v, want port:tcp/22 (not the mesh tunnel)", port)
+	if len(explanation.AttackPaths) != 0 {
+		t.Fatalf("paths = %+v, want zero fabricated paths for unrelated package", explanation.AttackPaths)
 	}
 }
 
@@ -811,24 +797,42 @@ func TestGraphMultiarchCandidatesAggregateReachability(t *testing.T) {
 	paths := BuildAttackPaths("ws", []GraphHostInput{{
 		Host: host, Snapshot: snap, Findings: []models.Finding{amd64, arm64},
 	}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
-	path, ok := graphPathByKind(paths, models.AttackPathInternetCVE)
+	if len(paths) != 2 || paths[0].ID == paths[1].ID {
+		t.Fatalf("multiarch paths = %+v, want two distinct version/arch paths", paths)
+	}
+	byFinding := map[string]models.AttackPath{}
+	for _, path := range paths {
+		if len(path.FindingIDs) != 1 {
+			t.Fatalf("multiarch path findings = %v, want one", path.FindingIDs)
+		}
+		byFinding[path.FindingIDs[0]] = path
+	}
+	arm64Path, ok := byFinding["f_arm64"]
 	if !ok {
-		t.Fatalf("missing internet CVE path: %+v", paths)
+		t.Fatalf("missing arm64 path: %+v", paths)
 	}
-	if path.Reachability == nil || path.Reachability.State != models.Reachable {
-		t.Fatalf("multiarch reachability = %+v, want reachable from arm64 candidate", path.Reachability)
+	if arm64Path.Reachability == nil || arm64Path.Reachability.State != models.Reachable {
+		t.Fatalf("arm64 reachability = %+v, want reachable", arm64Path.Reachability)
 	}
-	if len(path.Reachability.EvidenceHashes) != 1 {
-		t.Fatalf("multiarch hashes = %v, want 1", path.Reachability.EvidenceHashes)
+	if len(arm64Path.Reachability.EvidenceHashes) != 1 {
+		t.Fatalf("arm64 hashes = %v, want 1", arm64Path.Reachability.EvidenceHashes)
+	}
+	amd64Path, ok := byFinding["f_amd64"]
+	if !ok || amd64Path.Reachability == nil || amd64Path.Reachability.State == models.Reachable {
+		t.Fatalf("amd64 reachability = %+v, want non-reachable for unloaded arch", amd64Path.Reachability)
 	}
 
 	snap.Facts.LoadedLibraries = nil
 	absentPaths := BuildAttackPaths("ws", []GraphHostInput{{
 		Host: host, Snapshot: snap, Findings: []models.Finding{amd64, arm64},
 	}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
-	absentPath, ok := graphPathByKind(absentPaths, models.AttackPathInternetCVE)
-	if !ok || absentPath.Reachability == nil || absentPath.Reachability.State != models.NotObserved {
-		t.Fatalf("absent multiarch reachability = %+v, want not_observed", absentPath.Reachability)
+	if len(absentPaths) != 2 {
+		t.Fatalf("absent multiarch paths = %+v, want two", absentPaths)
+	}
+	for _, absentPath := range absentPaths {
+		if absentPath.Reachability == nil || absentPath.Reachability.State != models.NotObserved {
+			t.Fatalf("absent multiarch reachability = %+v, want not_observed", absentPath.Reachability)
+		}
 	}
 }
 
@@ -912,7 +916,11 @@ func TestGraphCVEServiceMetadataSingleVsMultiCVE(t *testing.T) {
 	host := graphTestHost("host_multi_cve_meta", "web1", nil)
 	snap := graphTestSnapshot("snap_multi_cve_meta", []models.ListeningSocket{
 		{Protocol: "tcp", Port: 443, Process: "openssl", Public: true},
-	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	}, models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "allow"})
+	snap.Facts.Host.IPs = []string{"203.0.113.10"}
+	snap.Facts.CollectorReports = map[string]models.CollectorReport{
+		"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: now},
+	}
 
 	singleKEV := graphTestFinding("f_single_kev", RuleCVEPackage, models.CategoryCVE, models.SeverityMedium, "openssl", 443)
 	singleKEV.CVEIDs = []string{"CVE-2024-1111"}
@@ -1037,7 +1045,11 @@ func TestGraphContainerAndPortIndexParity(t *testing.T) {
 		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8443, Process: "edge", ContainerID: "edgecont", ContainerName: "edge-alias", Public: true},
 		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9443, Process: "api-proc", ContainerName: "api", Public: true},
 		{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 1234, Process: "dev", Public: false},
-	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	}, models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "allow"})
+	snap.Facts.Host.IPs = []string{"203.0.113.10"}
+	snap.Facts.CollectorReports = map[string]models.CollectorReport{
+		"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: now},
+	}
 	snap.Facts.Docker = models.DockerPosture{
 		Available: true,
 		Containers: []models.DockerContainer{
@@ -1188,4 +1200,443 @@ func TestGraphContainerAndPortIndexParity(t *testing.T) {
 	if firstErr != nil || repeatErr != nil || string(firstJSON) != string(repeatJSON) {
 		t.Fatalf("attack paths are not deterministic: %v / %v", firstErr, repeatErr)
 	}
+}
+
+func TestGraphContainerCVEsUseExactContainerIdentity(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_cc", "web1", nil)
+	makeSnap := func(ports []models.ListeningSocket) *models.Snapshot {
+		snap := graphTestSnapshot("snap_cc", ports, models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "allow"})
+		snap.Facts.Host.IPs = []string{"203.0.113.10"}
+		snap.Facts.Docker = models.DockerPosture{
+			Available: true,
+			Containers: []models.DockerContainer{
+				{ID: "web1234567890", Name: "web", Image: "nginx:1", State: "running", Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 80, ContainerPort: 80, Protocol: "tcp"}}},
+				{ID: "other1234567890", Name: "other", Image: "nginx:1", State: "running", Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 81, ContainerPort: 81, Protocol: "tcp"}}},
+			},
+		}
+		snap.Facts.CollectorReports = map[string]models.CollectorReport{
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: now},
+		}
+		return snap
+	}
+	web := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 80, Process: "nginx", ContainerName: "web", ContainerID: "web1234567890", Public: true}
+	other := models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 81, Process: "nginx", ContainerName: "other", ContainerID: "other1234567890", Public: true}
+	for _, tc := range []struct {
+		name  string
+		ports []models.ListeningSocket
+	}{
+		{"web first", []models.ListeningSocket{web, other}},
+		{"other first", []models.ListeningSocket{other, web}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			finding := graphTestFinding("f_web_cve", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "nginx", 0)
+			finding.CVEIDs = []string{"CVE-2026-8200"}
+			finding.Evidence = map[string]any{
+				"package": "nginx", "container": "web", "container_id": "web1234567890", "exposed": true,
+			}
+			paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: makeSnap(tc.ports), Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+			if len(paths) != 1 {
+				t.Fatalf("paths = %+v, want one container-attributed path", paths)
+			}
+			port, ok := graphNodeByKind(paths[0], models.GraphNodePort)
+			if !ok || port.ID != "port:tcp/80" {
+				t.Fatalf("container CVE port = %+v, want tcp/80 only", port)
+			}
+			for _, node := range paths[0].Nodes {
+				if node.ID == "port:tcp/81" {
+					t.Fatalf("container CVE leaked to other container listener: %+v", paths[0].Nodes)
+				}
+			}
+		})
+	}
+
+	t.Run("host finding does not bind container listener", func(t *testing.T) {
+		finding := graphTestFinding("f_host_cve", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "nginx", 0)
+		finding.CVEIDs = []string{"CVE-2026-8201"}
+		finding.Evidence = map[string]any{"package": "nginx", "exposed": true}
+		paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: makeSnap([]models.ListeningSocket{web, other}), Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+		if len(paths) != 0 {
+			t.Fatalf("host finding bound container listeners: %+v", paths)
+		}
+	})
+
+	t.Run("container finding does not use host loaded libraries", func(t *testing.T) {
+		facts := loadedSocketFacts(now)
+		facts.Host.IPs = []string{"203.0.113.10"}
+		facts.Ports[0].ContainerName = "web"
+		facts.Ports[0].ContainerID = "web1234567890"
+		facts.Docker = models.DockerPosture{
+			Available: true,
+			Containers: []models.DockerContainer{{
+				ID: "web1234567890", Name: "web", Image: "nginx:1", State: "running",
+				Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 443, ContainerPort: 443, Protocol: "tcp"}},
+			}},
+		}
+		snap := &models.Snapshot{ID: "snap_cc_lib", Facts: facts}
+		finding := graphTestFinding("f_container_lib", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "openssl", 0)
+		finding.CVEIDs = []string{"CVE-2026-8202"}
+		finding.Evidence = map[string]any{
+			"package": "openssl", "container": "web", "container_id": "web1234567890", "exposed": true,
+		}
+		paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+		if len(paths) != 0 {
+			t.Fatalf("container finding inherited host loaded library: %+v", paths)
+		}
+	})
+}
+
+func TestGraphEntryNodeMergeDoesNotMutateIndividualPaths(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_merge_order", "web1", nil)
+	makeInput := func(publicSeverity, privateSeverity models.Severity) GraphHostInput {
+		snap := graphTestSnapshot("snap_merge_order", []models.ListeningSocket{
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Process: "nginx", Public: true},
+			{Protocol: "tcp", BindAddress: "10.0.0.5", Port: 8443, Process: "app", Public: true},
+		}, models.FirewallPosture{
+			Backend: "ufw", Active: true, DefaultInbound: "deny",
+			Rules: []models.FirewallRule{
+				{Action: "allow", Direction: "in", Protocol: "tcp", Port: "443", From: "anywhere"},
+				{Action: "allow", Direction: "in", Protocol: "tcp", Port: "8443", From: "anywhere"},
+			},
+		})
+		snap.Facts.Host.IPs = []string{"203.0.113.10"}
+		snap.Facts.CollectorReports = map[string]models.CollectorReport{
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: now},
+		}
+		publicFinding := graphTestFinding("f_pub", RuleCVEPackage, models.CategoryCVE, publicSeverity, "nginx", 443)
+		publicFinding.CVEIDs = []string{"CVE-2026-8301"}
+		publicFinding.Evidence = map[string]any{"package": "nginx", "version": "1.0", "arch": "amd64", "exposed": true}
+		privateFinding := graphTestFinding("f_priv", RuleCVEPackage, models.CategoryCVE, privateSeverity, "app", 8443)
+		privateFinding.CVEIDs = []string{"CVE-2026-8302"}
+		privateFinding.Evidence = map[string]any{"package": "app", "version": "1.0", "arch": "amd64", "exposed": true}
+		return GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{publicFinding, privateFinding}}
+	}
+	for _, tc := range []struct {
+		name            string
+		public, private models.Severity
+	}{
+		{"public path first", models.SeverityCritical, models.SeverityLow},
+		{"private path first", models.SeverityLow, models.SeverityCritical},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			explanation := BuildHostRiskExplanation(makeInput(tc.public, tc.private), GraphOptions{Now: now})
+			sawPublic, sawPrivate := false, false
+			for _, path := range explanation.AttackPaths {
+				if path.Kind != models.AttackPathInternetCVE {
+					continue
+				}
+				entry, ok := graphNodeByKind(path, models.GraphNodeInternet)
+				if !ok {
+					t.Fatalf("path missing entry node: %+v", path)
+				}
+				switch entry.Metadata["exposure_scope"] {
+				case ExposureScopePublicHostIP:
+					sawPublic = true
+					if entry.Label != "Internet" || entry.Metadata["exposure_scope"] != ExposureScopePublicHostIP {
+						t.Fatalf("individual public path mutated by merge: %+v", entry)
+					}
+				case ExposureScopePrivateBind:
+					sawPrivate = true
+					if entry.Label != "External/Network" || entry.Metadata["exposure_scope"] != ExposureScopePrivateBind {
+						t.Fatalf("individual private path mutated by merge: %+v", entry)
+					}
+				}
+			}
+			if !sawPublic || !sawPrivate {
+				t.Fatalf("paths public=%t private=%t, want both: %+v", sawPublic, sawPrivate, explanation.AttackPaths)
+			}
+			var merged *models.GraphNode
+			for i := range explanation.Nodes {
+				if explanation.Nodes[i].ID == "internet" {
+					merged = &explanation.Nodes[i]
+				}
+			}
+			if merged == nil || merged.Label != "External/Network" || merged.Metadata["exposure_scope"] != ExposureScopePrivateBind {
+				t.Fatalf("merged entry node = %+v, want conservative private_bind scope", merged)
+			}
+		})
+	}
+}
+
+func TestGraphMisconfigVectorsSeparateProtocolAndListenerIdentity(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_mv", "web1", nil)
+	t.Run("protocol separation", func(t *testing.T) {
+		snap := graphTestSnapshot("snap_mv_proto", []models.ListeningSocket{
+			{Protocol: "udp", BindAddress: "10.0.0.5", Port: 2375, PID: 200, Process: "other", Public: true},
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 2375, PID: 100, Process: "dockerd", Public: true},
+		}, models.FirewallPosture{Backend: "ufw", Active: false})
+		tcpFinding := graphTestFinding("f_tcp", RuleExposureSensitive, models.CategoryExposure, models.SeverityCritical, "dockerd", 2375)
+		tcpFinding.Evidence = map[string]any{"protocol": "tcp", "bind_address": "0.0.0.0", "pid": 100, "process": "dockerd"}
+		udpFinding := graphTestFinding("f_udp", RuleExposureSensitive, models.CategoryExposure, models.SeverityCritical, "other", 2375)
+		udpFinding.Evidence = map[string]any{"protocol": "udp", "bind_address": "10.0.0.5", "pid": 200, "process": "other"}
+		paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{tcpFinding, udpFinding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+		if len(paths) != 2 {
+			t.Fatalf("paths = %+v, want separate tcp and udp sensitive vectors", paths)
+		}
+		byFinding := map[string]string{}
+		for _, path := range paths {
+			if len(path.FindingIDs) != 1 {
+				t.Fatalf("path findings = %v, want one per protocol", path.FindingIDs)
+			}
+			port, ok := graphNodeByKind(path, models.GraphNodePort)
+			if !ok {
+				t.Fatalf("path missing port node: %+v", path)
+			}
+			byFinding[path.FindingIDs[0]] = port.ID
+		}
+		if byFinding["f_tcp"] != "port:tcp/2375" || byFinding["f_udp"] != "port:udp/2375" {
+			t.Fatalf("protocol path ports = %v, want tcp/2375 and udp/2375", byFinding)
+		}
+	})
+
+	t.Run("bind pid and process identity", func(t *testing.T) {
+		snap := graphTestSnapshot("snap_mv_identity", []models.ListeningSocket{
+			{Protocol: "tcp", BindAddress: "10.0.0.5", Port: 2375, PID: 300, Process: "other", Public: true},
+			{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 2375, PID: 100, Process: "dockerd", Public: true},
+		}, models.FirewallPosture{Backend: "ufw", Active: false})
+		finding := graphTestFinding("f_identity", RuleExposureSensitive, models.CategoryExposure, models.SeverityCritical, "dockerd", 2375)
+		finding.Evidence = map[string]any{"protocol": "tcp", "bind_address": "0.0.0.0", "pid": 100, "process": "dockerd"}
+		paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+		if len(paths) != 1 {
+			t.Fatalf("paths = %+v, want one sensitive path", paths)
+		}
+		port, ok := graphNodeByKind(paths[0], models.GraphNodePort)
+		if !ok || port.ID != "port:tcp/2375" || port.Metadata["bind_address"] != "0.0.0.0" || port.Metadata["process"] != "dockerd" {
+			t.Fatalf("port node = %+v, want matching bind/process listener", port)
+		}
+	})
+}
+
+func TestGraphLoadedLibraryAttributesObservedListener(t *testing.T) {
+	now := graphTestNow()
+	facts := loadedSocketFacts(now)
+	facts.Host.IPs = []string{"203.0.113.10"}
+	facts.Firewall = models.FirewallPosture{
+		Backend: "ufw", Active: true, DefaultInbound: "deny",
+		Rules: []models.FirewallRule{{Action: "allow", Direction: "in", Protocol: "tcp", Port: "443", From: "anywhere"}},
+	}
+	snap := &models.Snapshot{ID: "snap_lib_listener", Facts: facts}
+	host := graphTestHost("host_lib_listener", "web1", nil)
+	finding := graphTestFinding("f_openssl", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "openssl", 0)
+	finding.CVEIDs = []string{"CVE-2026-9100"}
+	finding.Evidence = map[string]any{"package": "openssl", "version": "3.0.13", "arch": "amd64", "exposed": true}
+	paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+	if len(paths) != 1 {
+		t.Fatalf("paths = %+v, want one loaded-library path", paths)
+	}
+	path := paths[0]
+	if path.Title != "Internet-exposed nginx loads vulnerable openssl (1 known vulnerabilities)" {
+		t.Fatalf("title = %q", path.Title)
+	}
+	if path.Summary != "web1 reaches nginx on tcp/443 and depends on package openssl" {
+		t.Fatalf("summary = %q", path.Summary)
+	}
+	wantID := "ap_" + Fingerprint(host.ID, models.AttackPathInternetCVE, "openssl")[:16]
+	if path.ID != wantID {
+		t.Fatalf("path id = %s, want stable %s", path.ID, wantID)
+	}
+	packageNode, ok := graphNodeByKind(path, models.GraphNodePackage)
+	if !ok || packageNode.ID != "package:openssl" {
+		t.Fatalf("package node = %+v, want package:openssl", packageNode)
+	}
+	serviceNode, ok := graphNodeByKind(path, models.GraphNodeService)
+	if !ok || serviceNode.ID != "service:nginx" {
+		t.Fatalf("service node = %+v, want observed listener service:nginx", serviceNode)
+	}
+	for _, node := range path.Nodes {
+		if node.ID == "service:openssl" {
+			t.Fatalf("library package claimed as listener: %+v", path.Nodes)
+		}
+	}
+}
+
+func TestGraphLoadedLibraryPropagatesResolvedVersionArch(t *testing.T) {
+	now := graphTestNow()
+	facts := loadedSocketFacts(now)
+	facts.Host.IPs = []string{"203.0.113.10"}
+	facts.Firewall = models.FirewallPosture{
+		Backend: "ufw", Active: true, DefaultInbound: "deny",
+		Rules: []models.FirewallRule{{Action: "allow", Direction: "in", Protocol: "tcp", Port: "443", From: "anywhere"}},
+	}
+	snap := &models.Snapshot{ID: "snap_lib_prop", Facts: facts}
+	host := graphTestHost("host_lib_prop", "web1", nil)
+	empty := graphTestFinding("f_empty", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "openssl", 0)
+	empty.CVEIDs = []string{"CVE-2026-9200"}
+	empty.Evidence = map[string]any{"package": "openssl", "exposed": true}
+	b := newGraphBuilder(GraphHostInput{Host: host, Snapshot: snap, Findings: []models.Finding{empty}}, GraphOptions{Now: now})
+	resolved := b.resolvedSocketsForFinding(empty, "openssl", "openssl")
+	if len(resolved) != 1 || resolved[0].linkage != ExposureLinkageLoadedLibrary || resolved[0].version != "3.0.13" || resolved[0].arch != "amd64" || resolved[0].socket.Port != 443 {
+		t.Fatalf("resolved sockets = %+v, want loaded library with propagated version/arch", resolved)
+	}
+	explicit := graphTestFinding("f_explicit", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "openssl", 0)
+	explicit.CVEIDs = []string{"CVE-2026-9201"}
+	explicit.Evidence = map[string]any{"package": "openssl", "version": "3.0.13", "arch": "amd64", "exposed": true}
+	paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{empty, explicit}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+	if len(paths) != 1 || len(paths[0].FindingIDs) != 2 {
+		t.Fatalf("paths = %+v, want resolved version/arch to group with explicit finding", paths)
+	}
+}
+
+func TestGraphHostPackageFindingNeverInheritsContainerOwner(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_alpha", "web1", nil)
+	facts := loadedSocketFacts(now)
+	facts.Host.IPs = []string{"203.0.113.10"}
+	facts.Docker = models.DockerPosture{
+		Available: true,
+		Containers: []models.DockerContainer{{
+			ID: "alpha1234567890abcdef", Name: "alpha", Image: "nginx:1", State: "running",
+		}},
+	}
+	facts.Ports = append(facts.Ports, models.ListeningSocket{
+		Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, PID: 200,
+		Process: "docker-proxy", ContainerName: "alpha", ContainerID: "alpha1234567890abcdef", Public: true,
+	})
+	snap := &models.Snapshot{ID: "snap_alpha", Facts: facts}
+	finding := graphTestFinding("f_alpha_host_pkg", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "alpha", 0)
+	finding.CVEIDs = []string{"CVE-2026-9100"}
+	finding.Evidence = map[string]any{
+		"package": "openssl", "version": "3.0.13", "arch": "amd64", "exposed": true, "port": 443, "pid": 100,
+	}
+	paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+	if len(paths) != 1 {
+		t.Fatalf("paths = %+v, want one verified host library path", paths)
+	}
+	port, ok := graphNodeByKind(paths[0], models.GraphNodePort)
+	if !ok || port.ID != "port:tcp/443" {
+		t.Fatalf("port node = %+v, want host port:tcp/443", port)
+	}
+	for _, node := range paths[0].Nodes {
+		if node.ID == "port:tcp/8080" || node.ID == "container:alpha" {
+			t.Fatalf("host package finding inherited container listener: %+v", paths[0].Nodes)
+		}
+	}
+}
+
+func TestGraphDockerFindingsRejectUnverifiedContainerIdentity(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_docker_identity", "web1", nil)
+	build := func(containers []models.DockerContainer, socket models.ListeningSocket, finding models.Finding) []models.AttackPath {
+		t.Helper()
+		facts := models.SnapshotFacts{
+			Host:     models.HostMetadata{Hostname: "web1", IPs: []string{"203.0.113.10"}},
+			Docker:   models.DockerPosture{Available: true, Containers: containers},
+			Ports:    []models.ListeningSocket{socket},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		snap := &models.Snapshot{ID: "snap_docker_identity", Facts: facts}
+		return BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{finding}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+	}
+	t.Run("conflicting id and name", func(t *testing.T) {
+		containers := []models.DockerContainer{
+			{ID: "web1234567890abcdef", Name: "web", Image: "nginx:1", State: "running"},
+			{ID: "other1234567890abcdef", Name: "other", Image: "nginx:1", State: "running"},
+		}
+		socket := models.ListeningSocket{
+			Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "docker-proxy", Public: true,
+			ContainerID: "web1234567890abcdef", ContainerName: "other",
+		}
+		finding := graphTestFinding("f_conflict", RuleDockerPrivileged, models.CategoryDocker, models.SeverityHigh, "other", 0)
+		finding.Evidence = map[string]any{"container": "other", "container_id": "other1234567890abcdef"}
+		if paths := build(containers, socket, finding); len(paths) != 0 {
+			t.Fatalf("conflicting container identity produced paths: %+v", paths)
+		}
+	})
+	t.Run("ambiguous id prefix", func(t *testing.T) {
+		containers := []models.DockerContainer{
+			{ID: "abcdef111111", Name: "one", Image: "nginx:1", State: "running"},
+			{ID: "abcdef222222", Name: "two", Image: "nginx:1", State: "running"},
+		}
+		socket := models.ListeningSocket{
+			Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "docker-proxy", Public: true,
+			ContainerID: "abcdef", ContainerName: "one",
+		}
+		finding := graphTestFinding("f_ambiguous", RuleDockerPrivileged, models.CategoryDocker, models.SeverityHigh, "one", 0)
+		finding.Evidence = map[string]any{"container": "one"}
+		if paths := build(containers, socket, finding); len(paths) != 0 {
+			t.Fatalf("ambiguous container identity produced paths: %+v", paths)
+		}
+	})
+	t.Run("stale docker finding", func(t *testing.T) {
+		containers := []models.DockerContainer{{
+			ID: "web1234567890abcdef", Name: "web", Image: "nginx:1", State: "running", Privileged: true,
+		}}
+		socket := models.ListeningSocket{
+			Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "docker-proxy", Public: true,
+			ContainerID: "web1234567890abcdef", ContainerName: "web",
+		}
+		staleID := graphTestFinding("f_stale_id", RuleToxicPublicDocker, models.CategoryToxicCombo, models.SeverityCritical, "web", 9443)
+		staleID.Evidence = map[string]any{"container": "web", "container_id": "old1234567890abcdef", "port": 9443}
+		if paths := build(containers, socket, staleID); len(paths) != 0 {
+			t.Fatalf("stale container id produced paths: %+v", paths)
+		}
+		stalePort := graphTestFinding("f_stale_port", RuleToxicPublicDocker, models.CategoryToxicCombo, models.SeverityCritical, "web", 9443)
+		stalePort.Evidence = map[string]any{"container": "web", "container_id": "web1234567890abcdef", "port": 9443}
+		if paths := build(containers, socket, stalePort); len(paths) != 0 {
+			t.Fatalf("stale docker port produced paths: %+v", paths)
+		}
+		valid := graphTestFinding("f_valid_docker", RuleToxicPublicDocker, models.CategoryToxicCombo, models.SeverityCritical, "web", 8080)
+		valid.Evidence = map[string]any{"container": "web", "container_id": "web1234567890abcdef", "port": 8080}
+		if paths := build(containers, socket, valid); len(paths) != 1 {
+			t.Fatalf("valid docker finding paths = %+v, want one", paths)
+		}
+	})
+}
+
+func TestGraphMisconfigVectorsSeparateProcessAndContainerIdentities(t *testing.T) {
+	now := graphTestNow()
+	host := graphTestHost("host_vector_identity", "web1", nil)
+	t.Run("pidless listeners with distinct processes", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web1", IPs: []string{"203.0.113.10"}},
+			Ports: []models.ListeningSocket{
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 2375, Process: "dockerd", Public: true},
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 2375, Process: "node", Public: true},
+			},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		snap := &models.Snapshot{ID: "snap_sensitive_processes", Facts: facts}
+		f1 := graphTestFinding("f_dockerd", RuleExposureSensitive, models.CategoryExposure, models.SeverityCritical, "dockerd", 2375)
+		f1.Evidence = map[string]any{"protocol": "tcp", "bind_address": "0.0.0.0", "process": "dockerd"}
+		f2 := graphTestFinding("f_node", RuleExposureSensitive, models.CategoryExposure, models.SeverityCritical, "node", 2375)
+		f2.Evidence = map[string]any{"protocol": "tcp", "bind_address": "0.0.0.0", "process": "node"}
+		paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{f1, f2}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+		if len(paths) != 2 || paths[0].ID == paths[1].ID {
+			t.Fatalf("paths = %+v, want two distinct sensitive paths", paths)
+		}
+	})
+	t.Run("distinct container owners sharing endpoint", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web1", IPs: []string{"203.0.113.10"}},
+			Docker: models.DockerPosture{
+				Available: true,
+				Containers: []models.DockerContainer{
+					{ID: "web1234567890", Name: "web", Image: "nginx:1", State: "running"},
+					{ID: "other1234567890", Name: "other", Image: "nginx:1", State: "running"},
+				},
+			},
+			Ports: []models.ListeningSocket{
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, PID: 100, Process: "nginx", Public: true, ContainerName: "web", ContainerID: "web1234567890"},
+				{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, PID: 100, Process: "nginx", Public: true, ContainerName: "other", ContainerID: "other1234567890"},
+			},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		snap := &models.Snapshot{ID: "snap_cve_owners", Facts: facts}
+		fWeb := graphTestFinding("f_web_owner", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "nginx", 0)
+		fWeb.CVEIDs = []string{"CVE-2026-9301"}
+		fWeb.Evidence = map[string]any{
+			"package": "nginx", "version": "1.0", "arch": "amd64", "container": "web", "container_id": "web1234567890", "exposed": true,
+		}
+		fOther := graphTestFinding("f_other_owner", RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "nginx", 0)
+		fOther.CVEIDs = []string{"CVE-2026-9302"}
+		fOther.Evidence = map[string]any{
+			"package": "nginx", "version": "1.0", "arch": "amd64", "container": "other", "container_id": "other1234567890", "exposed": true,
+		}
+		paths := BuildAttackPaths("ws", []GraphHostInput{{Host: host, Snapshot: snap, Findings: []models.Finding{fWeb, fOther}}}, AttackPathFilter{}, GraphOptions{Now: now}).Paths
+		if len(paths) != 2 || paths[0].ID == paths[1].ID {
+			t.Fatalf("paths = %+v, want two distinct container CVE paths", paths)
+		}
+	})
 }

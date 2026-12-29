@@ -390,6 +390,9 @@ func FindingCollectors(f models.Finding) []string {
 		case RuleToxicPublicDocker:
 			return []string{"ports", "firewall", "docker"}
 		case RuleToxicPublicService:
+			if graphEvidenceString(f.Evidence, "exposure_linkage") == ExposureLinkageLoadedLibrary {
+				return []string{"ports", "firewall", "packages", "loaded_libraries"}
+			}
 			return []string{"ports", "firewall", "packages"}
 		case RuleToxicPublicSSH:
 			return []string{"ports", "firewall", "ssh"}
@@ -427,15 +430,30 @@ func CarryForwardUnverifiedFindings(res *AnalysisResult, facts models.SnapshotFa
 		if !ok {
 			continue
 		}
-		unverified := includeFIMTransition && prev.Category == models.CategoryFIM && prev.RuleID != RuleFIMLdSoPreloadPresent
-		if !unverified && osvFailed && (prev.Category == models.CategoryCVE || prev.RuleID == RuleToxicPublicService) {
-			unverified = true
-		}
-		if !unverified {
-			for _, collector := range FindingCollectors(prev) {
-				if !facts.CollectorAuthoritative(collector) {
-					unverified = true
+		strictLibraryToxic := prev.RuleID == RuleToxicPublicService &&
+			graphEvidenceString(prev.Evidence, "exposure_linkage") == ExposureLinkageLoadedLibrary
+		unverified := false
+		if strictLibraryToxic {
+			now := time.Now().UTC()
+			current := true
+			for _, collector := range []string{"ports", "firewall", "packages", "loaded_libraries"} {
+				if !rawCollectorAuthoritativeCurrent(facts, collector, now) {
+					current = false
 					break
+				}
+			}
+			unverified = !current || osvFailed
+		} else {
+			unverified = includeFIMTransition && prev.Category == models.CategoryFIM && prev.RuleID != RuleFIMLdSoPreloadPresent
+			if !unverified && osvFailed && (prev.Category == models.CategoryCVE || prev.RuleID == RuleToxicPublicService) {
+				unverified = true
+			}
+			if !unverified {
+				for _, collector := range FindingCollectors(prev) {
+					if !facts.CollectorAuthoritative(collector) {
+						unverified = true
+						break
+					}
 				}
 			}
 		}
@@ -566,8 +584,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 
 	exposurePorts := make([]models.ListeningSocket, 0, len(facts.Ports))
 	for _, socket := range facts.Ports {
-		_, hasContainer := idx.containerForSocket(socket)
-		if isTailscaleSocket(socket) && !hasContainer {
+		if isTailscaleSocket(socket) && !idx.socketIsContainerOwned(socket) {
 			continue
 		}
 		exposurePorts = append(exposurePorts, socket)
@@ -575,22 +592,32 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	for _, socket := range groupedSockets(exposurePorts, idx.fwIdx) {
 		status := idx.fwIdx.status(socket)
 		if isSensitivePortWithAdditional(socket.Port, extraSensitive) {
-			service := sensitiveServiceName(socket.Port)
-			if socket.Process != "" {
-				service = socket.Process
-			}
+			attribution, standardService := classifySensitivePort(socket, extraSensitive)
+			service := strings.TrimSpace(socket.Process)
 			if service == "" {
 				service = fmt.Sprintf("port-%d", socket.Port)
 			}
-			evidence := exposureEvidence(socket, status, firewall)
 			switch status {
 			case FirewallStatusExposed:
+				scope := classifyExposureScope(socket, host, facts, idx.fwIdx, now, true)
+				evidence := exposureEvidence(socket, status, firewall)
+				evidence["service_attribution"] = attribution
+				if standardService != "" {
+					evidence["standard_port_service"] = standardService
+				}
+				applyExposureScopeEvidence(evidence, scope, status, true)
+				title := fmt.Sprintf("Sensitive service port %d exposed on %s", socket.Port, exposureScopePhrase(scope))
+				description := fmt.Sprintf("%s is bound on port %d with exposure scope %s.", service, socket.Port, scope)
+				if scope == ExposureScopePublicHostIP {
+					title = fmt.Sprintf("Sensitive service port %d exposed to the internet", socket.Port)
+					description = fmt.Sprintf("%s is bound publicly on port %d and the host firewall permits inbound access; the host interface has a public IP. Upstream cloud security groups or network routers are not observable from the host.", service, socket.Port)
+				}
 				add(findingSpec{
 					RuleID:           RuleExposureSensitive,
 					Category:         models.CategoryExposure,
 					Severity:         models.SeverityCritical,
-					Title:            fmt.Sprintf("Sensitive service port %d exposed to the internet", socket.Port),
-					Description:      fmt.Sprintf("%s is bound publicly on port %d and the firewall permits inbound access, exposing a sensitive service directly to the network.", service, socket.Port),
+					Title:            title,
+					Description:      description,
 					Evidence:         evidence,
 					Remediation:      "Bind the service to localhost or restrict the port to trusted source addresses.",
 					RemediationCmd:   fmt.Sprintf("sudo ufw deny %d/%s", socket.Port, normalizeProtocol(socket.Protocol)),
@@ -599,16 +626,25 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					FingerprintParts: []string{"port", fmt.Sprintf("%d", socket.Port), normalizeProtocol(socket.Protocol)},
 				})
 			case FirewallStatusBlocked, FirewallStatusRestricted:
+				scope := classifyExposureScope(socket, host, facts, idx.fwIdx, now, false)
+				evidence := exposureEvidence(socket, status, firewall)
+				evidence["service_attribution"] = attribution
+				if standardService != "" {
+					evidence["standard_port_service"] = standardService
+				}
+				applyExposureScopeEvidence(evidence, scope, status, false)
 				severity := models.SeverityLow
+				title := fmt.Sprintf("Sensitive service port %d is blocked by the host firewall", socket.Port)
 				if status == FirewallStatusRestricted {
 					severity = models.SeverityMedium
+					title = fmt.Sprintf("Sensitive service port %d is restricted by the host firewall", socket.Port)
 				}
 				add(findingSpec{
 					RuleID:           RuleExposureFirewalled,
 					Category:         models.CategoryExposure,
 					Severity:         severity,
-					Title:            fmt.Sprintf("Sensitive service port %d is bound publicly but firewalled", socket.Port),
-					Description:      fmt.Sprintf("%s listens on a public address on port %d, but the firewall currently limits reachability. A future firewall change would expose it immediately.", service, socket.Port),
+					Title:            title,
+					Description:      fmt.Sprintf("%s listens on port %d, but the host firewall blocks or restricts inbound access to this listener (exposure scope %s). A future firewall change could expose it.", service, socket.Port, scope),
 					Evidence:         evidence,
 					Remediation:      "Bind the service to localhost where possible and keep restrictive firewall rules in place.",
 					Port:             socket.Port,
@@ -625,15 +661,24 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		if socket.Port == sshPort || socket.Port == 22 {
 			continue
 		}
+		scope := classifyExposureScope(socket, host, facts, idx.fwIdx, now, true)
 		if socket.Port == 80 || socket.Port == 443 {
 			service := portServiceName(socket.Port)
+			evidence := exposureEvidence(socket, status, firewall)
+			applyExposureScopeEvidence(evidence, scope, status, true)
+			title := fmt.Sprintf("Web port %d exposed on %s", socket.Port, exposureScopePhrase(scope))
+			description := fmt.Sprintf("Port %d is reachable on %s. Confirm that access is intentional and hardened.", socket.Port, exposureScopePhrase(scope))
+			if scope == ExposureScopePublicHostIP {
+				title = fmt.Sprintf("Web port %d exposed to the internet", socket.Port)
+				description = fmt.Sprintf("Port %d is reachable from the internet. Confirm that public web access is intentional and hardened.", socket.Port)
+			}
 			add(findingSpec{
 				RuleID:           RuleExposurePublicPort,
 				Category:         models.CategoryExposure,
 				Severity:         models.SeverityLow,
-				Title:            fmt.Sprintf("Web port %d exposed to the internet", socket.Port),
-				Description:      fmt.Sprintf("Port %d is reachable from the internet. Confirm that public web access is intentional and hardened.", socket.Port),
-				Evidence:         exposureEvidence(socket, status, firewall),
+				Title:            title,
+				Description:      description,
+				Evidence:         evidence,
 				Remediation:      "Restrict the port to trusted networks if public access is not required.",
 				Port:             socket.Port,
 				Service:          service,
@@ -648,13 +693,21 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		if service == "" {
 			service = "unknown"
 		}
+		evidence := exposureEvidence(socket, status, firewall)
+		applyExposureScopeEvidence(evidence, scope, status, true)
+		title := fmt.Sprintf("Non-standard port %d exposed on %s", socket.Port, exposureScopePhrase(scope))
+		description := fmt.Sprintf("Port %d (%s) is reachable on %s and does not correspond to a standard public service.", socket.Port, service, exposureScopePhrase(scope))
+		if scope == ExposureScopePublicHostIP {
+			title = fmt.Sprintf("Non-standard port %d exposed to the internet", socket.Port)
+			description = fmt.Sprintf("Port %d (%s) is reachable from the internet and does not correspond to a standard public service.", socket.Port, service)
+		}
 		add(findingSpec{
 			RuleID:           RuleExposurePublicPort,
 			Category:         models.CategoryExposure,
 			Severity:         models.SeverityMedium,
-			Title:            fmt.Sprintf("Non-standard port %d exposed to the internet", socket.Port),
-			Description:      fmt.Sprintf("Port %d (%s) is reachable from the internet and does not correspond to a standard public service.", socket.Port, service),
-			Evidence:         exposureEvidence(socket, status, firewall),
+			Title:            title,
+			Description:      description,
+			Evidence:         evidence,
 			Remediation:      "Close the port or restrict it to known source addresses.",
 			RemediationCmd:   fmt.Sprintf("sudo ufw deny %d/%s", socket.Port, normalizeProtocol(socket.Protocol)),
 			Port:             socket.Port,
@@ -975,6 +1028,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			osvFailed = true
 		}
 		if len(vulnsByPackage) > 0 {
+			reachIdx = newReachabilityIndexWithFirewall(facts, idx.fwIdx)
 			packages := make(map[string][]models.PackageInfo, len(facts.Packages))
 			for _, pkg := range facts.Packages {
 				key := pkgKey(pkg)
@@ -1012,13 +1066,35 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				if arch := uniquePackageArch(installed); arch != "" {
 					evidence["arch"] = arch
 				}
-				socket, exposed := idx.serviceExposureSocket(pkg.Name)
+				resolution := resolveHostPackageExposure(&snap, facts, idx.fwIdx, reachIdx, now, pkg.Name, installed)
+				socket, exposed := resolution.socket, resolution.exposed
+				if resolution.linkedVersion != "" {
+					evidence["version"] = resolution.linkedVersion
+				}
+				if resolution.linkedArch != "" {
+					evidence["arch"] = resolution.linkedArch
+				}
 				running := idx.packageRunning(pkg.Name)
-				if socket.Port != 0 {
+				if socket.Port != 0 || resolution.loaded {
 					running = true
 				}
 				evidence["exposed"] = exposed
 				evidence["running"] = running
+				if exposed {
+					scope := classifyExposureScope(socket, host, facts, idx.fwIdx, now, true)
+					evidence["exposure_linkage"] = resolution.linkage
+					evidence["port"] = socket.Port
+					evidence["protocol"] = normalizeProtocol(socket.Protocol)
+					evidence["bind_address"] = socket.BindAddress
+					evidence["process"] = socket.Process
+					if resolution.linkage == ExposureLinkageLoadedLibrary {
+						evidence["listener"] = observedListenerName(socket)
+					}
+					if socket.PID > 0 {
+						evidence["pid"] = socket.PID
+					}
+					applyExposureScopeEvidence(evidence, scope, FirewallStatusExposed, true)
+				}
 				remediation := fmt.Sprintf("No distribution patch is available yet for %s %s; monitor upstream advisories or restrict exposure.", pkg.Name, pkg.Version)
 				remediationCmd := ""
 				switch {
@@ -1038,7 +1114,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					Category:         models.CategoryCVE,
 					Severity:         severity,
 					Title:            fmt.Sprintf("Vulnerable package: %s %s", pkg.Name, pkg.Version),
-					Description:      fmt.Sprintf("%s %s has %d known vulnerability(ies), including %s.", pkg.Name, pkg.Version, len(vulns), cappedJoin(cveIDs, 8)),
+					Description:      fmt.Sprintf("%s %s has %d known vulnerability(ies), including %s.", pkg.Name, pkg.Version, len(vulns), cappedJoin(cveIDs, 3)),
 					Evidence:         evidence,
 					Remediation:      remediation,
 					RemediationCmd:   remediationCmd,
@@ -1052,9 +1128,6 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				}
 				decisions := make([]models.ReachabilityDecision, 0, len(installed))
 				for _, candidate := range installed {
-					if reachIdx == nil {
-						reachIdx = newReachabilityIndexWithFirewall(facts, idx.fwIdx)
-					}
 					decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
 						Snapshot:       &snap,
 						PackageName:    pkg.Name,
@@ -1080,8 +1153,12 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		if idx.fwIdx.status(socket) != FirewallStatusExposed {
 			continue
 		}
-		container, ok := idx.containerForSocket(socket)
-		if !ok || (!container.Privileged && !container.DockerSock && !container.RunningAsRoot) {
+		res := idx.containerResolutionForSocket(socket)
+		if res.state != containerMatchFound {
+			continue
+		}
+		container := res.container
+		if !container.Privileged && !container.DockerSock && !container.RunningAsRoot {
 			continue
 		}
 		key := containerKey(container)
@@ -1099,21 +1176,30 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		if container.RunningAsRoot {
 			factors = append(factors, "root_user")
 		}
+		scope := classifyExposureScope(socket, host, facts, idx.fwIdx, now, true)
+		title := fmt.Sprintf("Network-exposed risky Docker container %q", container.Name)
+		description := fmt.Sprintf("Container %q is exposed on port %d with exposure scope %s while running with privileges that turn a service compromise into host compromise.", container.Name, socket.Port, scope)
+		if scope == ExposureScopePublicHostIP {
+			title = fmt.Sprintf("Internet-exposed risky Docker container %q", container.Name)
+			description = fmt.Sprintf("Container %q is reachable on port %d from the internet while running with privileges that turn a service compromise into host compromise.", container.Name, socket.Port)
+		}
+		evidence := map[string]any{
+			"port":            socket.Port,
+			"container":       container.Name,
+			"container_id":    container.ID,
+			"image":           container.Image,
+			"privileged":      container.Privileged,
+			"docker_sock":     container.DockerSock,
+			"running_as_root": container.RunningAsRoot,
+		}
+		applyExposureScopeEvidence(evidence, scope, FirewallStatusExposed, true)
 		add(findingSpec{
-			RuleID:      RuleToxicPublicDocker,
-			Category:    models.CategoryToxicCombo,
-			Severity:    models.SeverityCritical,
-			Title:       fmt.Sprintf("Publicly exposed risky Docker container %q", container.Name),
-			Description: fmt.Sprintf("Container %q is reachable on public port %d while running with privileges that turn a service compromise into host compromise.", container.Name, socket.Port),
-			Evidence: map[string]any{
-				"port":            socket.Port,
-				"container":       container.Name,
-				"container_id":    container.ID,
-				"image":           container.Image,
-				"privileged":      container.Privileged,
-				"docker_sock":     container.DockerSock,
-				"running_as_root": container.RunningAsRoot,
-			},
+			RuleID:           RuleToxicPublicDocker,
+			Category:         models.CategoryToxicCombo,
+			Severity:         models.SeverityCritical,
+			Title:            title,
+			Description:      description,
+			Evidence:         evidence,
 			Remediation:      "Remove privileged access and socket mounts, run as a non-root user, and restrict the public port.",
 			ToxicFactors:     factors,
 			Port:             socket.Port,
@@ -1132,25 +1218,52 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			continue
 		}
 		factors := []string{"public_exposure", "high_or_critical_cve", "vulnerable_service"}
+		scope := graphEvidenceString(cve.Evidence, "exposure_scope")
+		evidence := cve.Evidence
+		linkage := graphEvidenceString(evidence, "exposure_linkage")
 		toxicEvidence := map[string]any{
-			"package":  cve.Service,
-			"port":     socket.Port,
-			"cve_ids":  cve.CVEIDs,
-			"process":  socket.Process,
-			"category": string(models.CategoryCVE),
+			"package":          cve.Service,
+			"port":             socket.Port,
+			"protocol":         normalizeProtocol(socket.Protocol),
+			"bind_address":     socket.BindAddress,
+			"cve_ids":          cve.CVEIDs,
+			"process":          socket.Process,
+			"category":         string(models.CategoryCVE),
+			"exposure_linkage": linkage,
+			"exposure_scope":   scope,
 		}
-		if ver := graphEvidenceString(cve.Evidence, "version"); ver != "" {
+		if socket.PID > 0 {
+			toxicEvidence["pid"] = socket.PID
+		}
+		if ver := graphEvidenceString(evidence, "version"); ver != "" {
 			toxicEvidence["version"] = ver
 		}
-		if arch := graphEvidenceString(cve.Evidence, "arch"); arch != "" {
+		if arch := graphEvidenceString(evidence, "arch"); arch != "" {
 			toxicEvidence["arch"] = arch
+		}
+		applyExposureScopeEvidence(toxicEvidence, scope, FirewallStatusExposed, true)
+		title := fmt.Sprintf("Network-exposed service %s has a high or critical vulnerability", cve.Service)
+		description := fmt.Sprintf("%s is exposed on %s/%d (exposure scope %s) and has a known high or critical vulnerability (%s).", cve.Service, normalizeProtocol(socket.Protocol), socket.Port, scope, cappedJoin(cve.CVEIDs, 3))
+		if scope == ExposureScopePublicHostIP {
+			title = fmt.Sprintf("Internet-exposed service %s has a high or critical vulnerability", cve.Service)
+			description = fmt.Sprintf("%s is reachable from the internet through port %d and has a known high or critical vulnerability (%s).", cve.Service, socket.Port, cappedJoin(cve.CVEIDs, 3))
+		}
+		if linkage == ExposureLinkageLoadedLibrary {
+			listener := observedListenerName(socket)
+			toxicEvidence["listener"] = listener
+			title = fmt.Sprintf("Network-exposed service %s loads vulnerable package %s", listener, cve.Service)
+			description = fmt.Sprintf("Service %s on %s/%d (exposure scope %s) loads vulnerable package %s, which has a known high or critical vulnerability (%s).", listener, normalizeProtocol(socket.Protocol), socket.Port, scope, cve.Service, cappedJoin(cve.CVEIDs, 3))
+			if scope == ExposureScopePublicHostIP {
+				title = fmt.Sprintf("Internet-exposed service %s loads vulnerable package %s", listener, cve.Service)
+				description = fmt.Sprintf("Internet-facing service %s on port %d loads vulnerable package %s, which has a known high or critical vulnerability (%s).", listener, socket.Port, cve.Service, cappedJoin(cve.CVEIDs, 3))
+			}
 		}
 		add(findingSpec{
 			RuleID:           RuleToxicPublicService,
 			Category:         models.CategoryToxicCombo,
 			Severity:         models.SeverityCritical,
-			Title:            fmt.Sprintf("Public service %s has a high or critical vulnerability", cve.Service),
-			Description:      fmt.Sprintf("%s is reachable through public port %d and has a known high or critical vulnerability (%s).", cve.Service, socket.Port, strings.Join(cve.CVEIDs, ", ")),
+			Title:            title,
+			Description:      description,
 			Evidence:         toxicEvidence,
 			Remediation:      "Patch the vulnerable service or restrict public access immediately.",
 			ToxicFactors:     factors,
@@ -1162,18 +1275,27 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	}
 
 	if sshExposed && isYes(facts.SSH.PermitRootLogin) && passwordAuth {
+		scope := classifyExposureScope(sshSocket, host, facts, idx.fwIdx, now, true)
+		sshEvidence := map[string]any{
+			"port":                    sshPort,
+			"permit_root_login":       facts.SSH.PermitRootLogin,
+			"password_authentication": facts.SSH.PasswordAuthentication,
+			"process":                 sshSocket.Process,
+		}
+		applyExposureScopeEvidence(sshEvidence, scope, FirewallStatusExposed, true)
+		title := "SSH allows root password login on an exposed listener"
+		description := fmt.Sprintf("SSH is reachable on %s, permits root login, and accepts passwords, making brute-force compromise of the host likely.", exposureScopePhrase(scope))
+		if scope == ExposureScopePublicHostIP {
+			title = "Internet-exposed SSH allows root password login"
+			description = "SSH is reachable from the internet, permits root login, and accepts passwords, making brute-force compromise of the host likely."
+		}
 		add(findingSpec{
-			RuleID:      RuleToxicPublicSSH,
-			Category:    models.CategoryToxicCombo,
-			Severity:    models.SeverityCritical,
-			Title:       "Public SSH allows root password login",
-			Description: "SSH is reachable from the internet, permits root login, and accepts passwords, making brute-force compromise of the host likely.",
-			Evidence: map[string]any{
-				"port":                    sshPort,
-				"permit_root_login":       facts.SSH.PermitRootLogin,
-				"password_authentication": facts.SSH.PasswordAuthentication,
-				"process":                 sshSocket.Process,
-			},
+			RuleID:           RuleToxicPublicSSH,
+			Category:         models.CategoryToxicCombo,
+			Severity:         models.SeverityCritical,
+			Title:            title,
+			Description:      description,
+			Evidence:         sshEvidence,
 			Remediation:      "Disable root login and password authentication, and restrict SSH to trusted addresses.",
 			RemediationCmd:   `sudo sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/; s/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config && sudo systemctl reload sshd`,
 			ToxicFactors:     []string{"public_ssh", "permit_root_login", "password_auth"},
@@ -1212,7 +1334,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	ApplySuppressions(findings, host.ID, suppressions, now)
 	var surface []models.AttackSurfaceEntry
 	if !opts.SkipAttackSurface {
-		surface = computeAttackSurface(host, snap, findings, idx)
+		surface = computeAttackSurface(host, snap, findings, idx, now)
 	}
 	var drift []models.DriftEvent
 	if prev != nil && !opts.SkipDrift {
@@ -1258,8 +1380,14 @@ func exposureEvidence(socket models.ListeningSocket, status string, firewall mod
 		"firewall_status":  status,
 		"firewall_backend": firewall.Backend,
 	}
+	if socket.PID > 0 {
+		evidence["pid"] = socket.PID
+	}
 	if socket.ContainerName != "" {
 		evidence["container"] = socket.ContainerName
+	}
+	if socket.ContainerID != "" {
+		evidence["container_id"] = socket.ContainerID
 	}
 	return evidence
 }
@@ -1570,30 +1698,20 @@ type socketKey struct {
 	proto string
 	port  int
 }
-type indexedBinding struct {
-	index int
-	ip    string
-}
-type exposedSocket struct {
-	socket   models.ListeningSocket
-	haystack string
-	tls      bool
-}
 type snapshotIndex struct {
-	fwIdx                                        firewallIndex
-	publicPorts, certPorts                       map[int]bool
-	containers                                   []models.DockerContainer
-	containersByName, containersByID, idPrefixes map[string]int
-	containersByPort                             map[socketKey][]indexedBinding
-	exposedSockets                               []exposedSocket
-	hasOpenSSLListener                           bool
-	running                                      []string
-	runningContainerPkgs                         map[string]struct{}
-	runningIndexed                               bool
-	runningByGram                                map[uint16][]int
-	runningContainerPkgList                      []string
-	containerPkgExact, containerPkgByAlias       map[string]struct{}
-	containerPkgByGram, containerPkgAnchor       map[uint32][]int
+	fwIdx                                  firewallIndex
+	publicPorts                            map[int]bool
+	containers                             []models.DockerContainer
+	containerInv                           containerInventory
+	running                                []string
+	runningContainerPkgs                   map[string]struct{}
+	runningIndexed                         bool
+	runningByGram                          map[uint16][]int
+	containerPkgIndexed                    bool
+	runningContainerPkgList                []string
+	containerPkgExact                      map[string]struct{}
+	containerPkgByAliasPostings            map[string][]int
+	containerPkgByGram, containerPkgAnchor map[uint32][]int
 }
 
 func newSnapshotIndex(f models.SnapshotFacts, full bool) *snapshotIndex {
@@ -1601,50 +1719,12 @@ func newSnapshotIndex(f models.SnapshotFacts, full bool) *snapshotIndex {
 }
 
 func newSnapshotIndexWithFirewall(f models.SnapshotFacts, full bool, fwIdx firewallIndex) *snapshotIndex {
-	x := &snapshotIndex{fwIdx: fwIdx, containers: f.Docker.Containers, containersByName: map[string]int{}, containersByID: map[string]int{}, idPrefixes: map[string]int{}, containersByPort: map[socketKey][]indexedBinding{}}
-	lengths := map[int]bool{}
-	for _, s := range f.Ports {
-		if n := len(s.ContainerID); n > 0 && n <= 64 {
-			lengths[n] = true
-		}
-	}
-	if full {
-		for _, p := range f.ContainerPackages {
-			if n := len(strings.TrimSpace(p.ContainerName)); n > 0 && n <= 64 {
-				lengths[n] = true
-			}
-		}
-	}
-	for i := len(x.containers) - 1; i >= 0; i-- {
-		c := x.containers[i]
-		x.containersByName[strings.ToLower(c.Name)] = i
-		if c.ID != "" {
-			x.containersByID[c.ID] = i
-			for j := range lengths {
-				if j > len(c.ID) {
-					continue
-				}
-				x.idPrefixes[c.ID[:j]] = i
-			}
-		}
-	}
-	for i, c := range x.containers {
-		for _, b := range c.Ports {
-			if b.HostPort != 0 {
-				k := socketKey{normalizeProtocol(b.Protocol), b.HostPort}
-				x.containersByPort[k] = append(x.containersByPort[k], indexedBinding{i, b.HostIP})
-			}
-		}
-	}
+	x := &snapshotIndex{fwIdx: fwIdx, containers: f.Docker.Containers, containerInv: newContainerInventory(f.Docker.Containers)}
 	if !full {
 		return x
 	}
 	x.publicPorts = map[int]bool{}
-	x.certPorts = map[int]bool{}
 	x.runningContainerPkgs = map[string]struct{}{}
-	for _, c := range f.TLSCerts {
-		x.certPorts[certTargetPort(c.Target)] = true
-	}
 	add := func(s string) { x.running = append(x.running, strings.ToLower(strings.TrimSpace(s))) }
 	for _, p := range f.Processes {
 		add(p.Comm + " " + p.Args)
@@ -1660,97 +1740,48 @@ func newSnapshotIndexWithFirewall(f models.SnapshotFacts, full bool, fwIdx firew
 		}
 	}
 	for _, p := range f.ContainerPackages {
-		v := strings.TrimSpace(p.ContainerName)
-		if i := x.containerIndex(v, v); i < len(x.containers) && containerRunningState(x.containers[i].State) {
+		if res := x.containerInv.resolveExplicit(p.ContainerID, p.ContainerName); res.state == containerMatchFound && containerRunningState(res.container.State) {
 			x.runningContainerPkgs[strings.ToLower(p.Name)] = struct{}{}
 		}
 	}
 	for _, s := range f.Ports {
-		tls := x.certPorts[s.Port]
-		switch s.Port {
-		case 22, 443, 8443, 993, 995:
-			tls = true
-		}
 		if s.Process != "" || s.PID != 0 {
 			add(s.Process + " " + s.ContainerName)
-			x.hasOpenSSLListener = x.hasOpenSSLListener || tls
 		}
-		if !s.Public {
-			continue
+		if s.Public {
+			x.publicPorts[s.Port] = true
 		}
-		x.publicPorts[s.Port] = true
-		if x.fwIdx.status(s) != FirewallStatusExposed {
-			continue
-		}
-		h := s.Process + " " + s.ContainerName + " " + portServiceName(s.Port)
-		if c, ok := x.containerForSocket(s); ok {
-			h += " " + c.Image + " " + c.Name
-		}
-		x.exposedSockets = append(x.exposedSockets, exposedSocket{s, strings.ToLower(h), tls})
 	}
 	return x
 }
 func (x *snapshotIndex) containerIndex(name, id string) int {
 	best := len(x.containers)
-	if i, ok := x.containersByName[strings.ToLower(name)]; name != "" && ok {
-		best = i
-	}
-	if id != "" {
-		if i, ok := x.idPrefixes[id]; ok {
+	if name != "" {
+		if i, count := x.containerInv.matchName(name); count > 0 && i >= 0 {
 			best = min(best, i)
 		}
-		for j := 1; j <= min(len(id), 64); j++ {
-			if i, ok := x.containersByID[id[:j]]; ok {
-				best = min(best, i)
-			}
-		}
-		if len(id) > 64 {
-			for i, c := range x.containers[:best] {
-				if len(c.ID) > 64 && (strings.HasPrefix(id, c.ID) || strings.HasPrefix(c.ID, id)) {
-					return i
-				}
-			}
+	}
+	if id != "" {
+		if i, ok := x.containerInv.matchIDUnique(id); ok && i >= 0 {
+			best = min(best, i)
 		}
 	}
 	return best
 }
+func (x *snapshotIndex) containerResolutionForSocket(s models.ListeningSocket) containerResolution {
+	return x.containerInv.resolveSocket(s)
+}
 func (x *snapshotIndex) containerForSocket(s models.ListeningSocket) (models.DockerContainer, bool) {
-	best := x.containerIndex(s.ContainerName, s.ContainerID)
-	for _, b := range x.containersByPort[socketKey{normalizeProtocol(s.Protocol), s.Port}] {
-		if b.index >= best {
-			break
-		}
-		if hostIPMatchesSocket(b.ip, s) {
-			best = b.index
-			break
-		}
-	}
-	if best < len(x.containers) {
-		return x.containers[best], true
-	}
-	return models.DockerContainer{}, false
+	res := x.containerResolutionForSocket(s)
+	return res.container, res.state == containerMatchFound
 }
-func (x *snapshotIndex) serviceExposureSocket(packageName string) (models.ListeningSocket, bool) {
-	name := strings.ToLower(packageName)
-	openssl := strings.HasPrefix(name, "openssl")
-	keywords := packageServiceKeywords(name)
-	for _, s := range x.exposedSockets {
-		if openssl {
-			if s.tls {
-				return s.socket, true
-			}
-			continue
-		}
-		for _, k := range keywords {
-			if strings.Contains(s.haystack, k) {
-				return s.socket, true
-			}
-		}
-	}
-	return models.ListeningSocket{}, false
+func (x *snapshotIndex) socketIsContainerOwned(s models.ListeningSocket) bool {
+	return x.containerInv.owned(s)
 }
-
 func packageServiceKeywords(name string) []string {
+	if isClientOrToolPackage(name) {
+		return nil
+	}
 	switch {
 	case strings.Contains(name, "openssh"):
 		return []string{"ssh"}
@@ -1788,32 +1819,47 @@ func (x *snapshotIndex) packageRunning(name string) bool {
 	if name == "" {
 		return false
 	}
-	if x.hasOpenSSLListener && (strings.HasPrefix(name, "openssl") || strings.Contains(name, "libssl")) {
-		return true
-	}
 	if _, ok := x.runningContainerPkgs[name]; ok {
 		return true
 	}
-	x.ensureRunningIndex()
-	for _, keyword := range processKeywords(name) {
-		if k := strings.ToLower(strings.TrimSpace(keyword)); len(k) >= 2 && x.runningContains(k) {
+	norm := normalizePackageName(name)
+	if norm == "" {
+		return false
+	}
+	if !isClientOrToolPackage(norm) {
+		x.ensureRunningIndex()
+		for _, keyword := range processKeywords(norm) {
+			if k := strings.ToLower(strings.TrimSpace(keyword)); len(k) >= 2 && x.runningContains(k) {
+				return true
+			}
+		}
+		if len(norm) >= 2 && x.runningContains(norm) {
 			return true
 		}
 	}
-	if len(name) >= 3 && x.runningContains(name) {
-		return true
-	}
-	nt := normalizePackageName(name)
+	x.ensureContainerPkgIndex()
+	nt := norm
 	if _, ok := x.containerPkgExact[nt]; ok {
 		return true
 	}
-	for _, alias := range packageAliases(nt) {
-		if _, ok := x.containerPkgByAlias[alias]; ok {
-			return true
+	if group := packageAliasGroup(nt); len(group) > 0 {
+		for _, alias := range group {
+			for _, i := range x.containerPkgByAliasPostings[alias] {
+				if packageMatches(x.runningContainerPkgList[i], name) {
+					return true
+				}
+			}
+		}
+	} else {
+		for _, i := range x.containerPkgByAliasPostings[nt] {
+			if packageMatches(x.runningContainerPkgList[i], name) {
+				return true
+			}
 		}
 	}
 	if len(nt) >= 4 {
 		var best []int
+		missingGram := false
 		for j := 0; j+4 <= len(nt); j++ {
 			g := uint32(nt[j])<<24 | uint32(nt[j+1])<<16 | uint32(nt[j+2])<<8 | uint32(nt[j+3])
 			if slices.ContainsFunc(x.containerPkgAnchor[g], func(i int) bool { return packageMatches(x.runningContainerPkgList[i], name) }) {
@@ -1821,12 +1867,14 @@ func (x *snapshotIndex) packageRunning(name string) bool {
 			}
 			ids := x.containerPkgByGram[g]
 			if len(ids) == 0 {
-				best = []int{}
-			} else if best == nil || len(ids) < len(best) {
+				missingGram = true
+				continue
+			}
+			if best == nil || len(ids) < len(best) {
 				best = ids
 			}
 		}
-		if slices.ContainsFunc(best, func(i int) bool { return packageMatches(x.runningContainerPkgList[i], name) }) {
+		if !missingGram && slices.ContainsFunc(best, func(i int) bool { return packageMatches(x.runningContainerPkgList[i], name) }) {
 			return true
 		}
 	}
@@ -1865,21 +1913,40 @@ func (x *snapshotIndex) ensureRunningIndex() {
 			addPosting(x.runningByGram, uint16(v[j])<<8|uint16(v[j+1]), i)
 		}
 	}
+	x.ensureContainerPkgIndex()
+}
+
+func (x *snapshotIndex) ensureContainerPkgIndex() {
+	if x.containerPkgIndexed {
+		return
+	}
+	x.containerPkgIndexed = true
 	if len(x.runningContainerPkgs) == 0 {
 		return
 	}
-	x.containerPkgExact, x.containerPkgByAlias = make(map[string]struct{}, len(x.runningContainerPkgs)), map[string]struct{}{}
-	x.containerPkgByGram, x.containerPkgAnchor = map[uint32][]int{}, map[uint32][]int{}
+	x.containerPkgExact = make(map[string]struct{}, len(x.runningContainerPkgs))
+	x.containerPkgByAliasPostings = map[string][]int{}
+	x.containerPkgByGram = map[uint32][]int{}
+	x.containerPkgAnchor = map[uint32][]int{}
 	for raw := range x.runningContainerPkgs {
 		np := normalizePackageName(raw)
-		if _, seen := x.containerPkgExact[np]; np == "" || seen {
+		if np == "" {
+			continue
+		}
+		if _, seen := x.containerPkgExact[np]; seen {
 			continue
 		}
 		x.containerPkgExact[np] = struct{}{}
 		i := len(x.runningContainerPkgList)
 		x.runningContainerPkgList = append(x.runningContainerPkgList, raw)
-		for _, alias := range packageAliases(np) {
-			x.containerPkgByAlias[alias] = struct{}{}
+		if group := packageAliasGroup(np); len(group) > 0 {
+			for _, alias := range group {
+				if packageMatches(np, alias) {
+					x.containerPkgByAliasPostings[alias] = append(x.containerPkgByAliasPostings[alias], i)
+				}
+			}
+		} else {
+			x.containerPkgByAliasPostings[np] = append(x.containerPkgByAliasPostings[np], i)
 		}
 		for j := 0; j+4 <= len(np); j++ {
 			addPosting(x.containerPkgByGram, uint32(np[j])<<24|uint32(np[j+1])<<16|uint32(np[j+2])<<8|uint32(np[j+3]), i)

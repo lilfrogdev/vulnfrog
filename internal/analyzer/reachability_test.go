@@ -835,3 +835,98 @@ func TestReachabilityUnknownAndNotObservedNeverDowngradeFindingMetadata(t *testi
 		}
 	}
 }
+
+func TestEvaluateReachabilityVersionComparisonIsCaseSensitive(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	loaded := completeLoadedReport()
+	loaded.CollectedAt = now
+	makeSnap := func(libVersion string) *models.Snapshot {
+		return reachabilitySnapshot(models.SnapshotFacts{
+			Packages: []models.PackageInfo{{Name: "openssl", Version: "1.0+A", Arch: "amd64"}},
+			LoadedLibraries: []models.LoadedLibrary{{
+				PID: 10, ProcessStart: 1, PackageName: "openssl", Version: libVersion, Architecture: "amd64", Provenance: "dpkg_owner",
+			}},
+			CollectorReports: map[string]models.CollectorReport{
+				"loaded_libraries": loaded,
+				"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now},
+			},
+		})
+	}
+	match := EvaluateReachability(ReachabilityRequest{
+		Snapshot: makeSnap("1.0+A"), PackageName: "openssl", PackageVersion: "1.0+A", Architecture: "amd64", Now: now,
+	})
+	if match.State != models.Reachable {
+		t.Fatalf("exact case version state = %s, want reachable (%+v)", match.State, match)
+	}
+	mismatch := EvaluateReachability(ReachabilityRequest{
+		Snapshot: makeSnap("1.0+a"), PackageName: "openssl", PackageVersion: "1.0+A", Architecture: "amd64", Now: now,
+	})
+	if mismatch.State != models.Unknown || !hasReason(mismatch, reachabilityReasonVersionMismatch) {
+		t.Fatalf("case-mismatched version decision = %+v, want unknown version mismatch", mismatch)
+	}
+}
+
+func TestReachabilityIndexPackageHasMultipleVersionsCaseSensitive(t *testing.T) {
+	idx := newReachabilityIndex(models.SnapshotFacts{
+		Packages: []models.PackageInfo{
+			{Name: "openssl", Version: "1.0+A", Arch: "amd64"},
+			{Name: "openssl", Version: "1.0+a", Arch: "amd64"},
+		},
+	})
+	if !idx.packageHasMultipleVersions("openssl") {
+		t.Fatal("case-distinct Debian versions must be treated as multiple installed versions")
+	}
+}
+
+func TestEvaluateReachabilitySkipsContainerOwnedSocketsForHostLibrary(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	loaded := completeLoadedReport()
+	loaded.CollectedAt = now
+	packageReport := models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now}
+	firewallReport := models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: now}
+	for _, tc := range []struct {
+		name   string
+		socket models.ListeningSocket
+	}{
+		{
+			name:   "explicit container identity",
+			socket: models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, PID: 100, Process: "nginx", Public: true, ContainerName: "web", ContainerID: "web1234567890"},
+		},
+		{
+			name:   "published container port",
+			socket: models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, PID: 100, Process: "nginx", Public: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := reachabilitySnapshot(models.SnapshotFacts{
+				Packages:        []models.PackageInfo{{Name: "openssl", Version: "3.0.13", Arch: "amd64"}},
+				LoadedLibraries: []models.LoadedLibrary{{PID: 100, ProcessStart: 1, PackageName: "openssl", Version: "3.0.13", Architecture: "amd64", Provenance: "dpkg_owner"}},
+				Ports:           []models.ListeningSocket{tc.socket},
+				Docker: models.DockerPosture{
+					Available: true,
+					Containers: []models.DockerContainer{{
+						ID: "web1234567890", Name: "web", Image: "nginx:1", State: "running",
+						Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 443, ContainerPort: 443, Protocol: "tcp"}},
+					}},
+				},
+				Firewall: models.FirewallPosture{Active: false},
+				CollectorReports: map[string]models.CollectorReport{
+					"loaded_libraries": loaded,
+					"packages":         packageReport,
+					"ports":            packageReport,
+					"firewall":         firewallReport,
+				},
+			})
+			decision := EvaluateReachability(ReachabilityRequest{
+				Snapshot: snap, PackageName: "openssl", PackageVersion: "3.0.13", Architecture: "amd64",
+				Service: "openssl", Now: now,
+			})
+			if decision.State != models.Reachable || decision.HighestStage != models.ReachabilityStageLoaded {
+				t.Fatalf("container socket elevated host library reachability: %+v", decision)
+			}
+			if hasReason(decision, "listening_socket_observed") || hasReason(decision, "public_exposure_observed") {
+				t.Fatalf("container socket produced host socket reasons: %v", decision.Reasons)
+			}
+		})
+	}
+}

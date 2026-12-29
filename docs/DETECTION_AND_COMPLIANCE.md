@@ -156,6 +156,38 @@ Equivalent REST and MCP surfaces: `GET /api/v1/attack-paths`,
 `explain_host_risk`. `vulnfrog topology` shows the fleet attack surface behind the
 graph.
 
+### Exposure scope honesty and upstream caveats
+
+Every exposed finding and attack path carries a human-facing `exposure_scope`
+annotation chosen in strict precedence order:
+
+| Scope | Meaning |
+| --- | --- |
+| `unverified_firewall` | The firewall report is missing, partial, stale, truncated, inactive, or uses an unrecognized backend, or the listener status is not proven. |
+| `missing_ip_inventory` | The host has no valid parsed host IP inventory, even when a socket binds an explicit public address. |
+| `private_bind` | The socket binds an explicit non-wildcard private or unparseable address rather than a wildcard or public IP. |
+| `wildcard_private_host_ip` | The host IP inventory contains no globally routable public IP (typical cloud NAT), including when a non-private or contradictory bind address appears on a private-only host inventory. |
+| `public_host_ip` | A fresh authoritative complete active recognized host firewall verifies the listener status (permitting inbound access for exposed findings, or blocking/restricting inbound access for firewalled findings), the host has a valid public IP, and the socket binds a wildcard or valid public IP. |
+
+Only `public_host_ip` uses "Internet" or "Internet-exposed" wording; other scopes
+use "External/Network" and explicit qualifiers such as "private host IP; verify
+NAT/cloud firewall". In the graph, the entry node keeps its stable `ID: "internet"`
+and kind, while its label is "Internet" only for `public_host_ip` and
+"External/Network" otherwise; merged nodes keep the most conservative scope.
+`exposure_scope` is annotation only and never changes finding eligibility,
+severity, score, or visibility, so cloud-NAT and public-IP hosts receive identical
+risk scoring.
+
+**Upstream security groups and routers are out of host view.** Even for
+`public_host_ip`, the agent observes only the host interface and host firewall.
+Public host addressing and host firewall rules alone cannot prove that upstream
+cloud security groups, NAT gateways, or network routers permit inbound traffic.
+Exposed `public_host_ip` findings therefore set
+`upstream_firewall_unverified: true` and state that upstream cloud security groups
+or network routers are not observable from the host. Firewalled or restricted
+listeners never claim that inbound access is permitted or that the service is
+Internet-reachable.
+
 ## Stale loaded shared libraries
 
 Patching a library on disk does not patch a running daemon. The agent reads
@@ -324,6 +356,19 @@ agent:
     - "/var/www/**/*"
     - "/etc/nginx/**/*.conf"
 ```
+
+### ProtectHome confinement boundaries
+
+The shipped agent systemd unit runs with `ProtectHome=true` in addition to
+`ProtectSystem=strict` and `ReadWritePaths=/var/lib/vulnfrog-agent`. That boundary
+makes `/root`, `/home`, and `/run/user` invisible to the agent, so `/root/.profile`
+and user home shell startup files such as `~/.bashrc`, `~/.profile`, and `~/.zshrc`
+are intentionally outside FIM scope to preserve read-only least privilege and keep
+home-directory secrets out of reach. Audit home-directory persistence separately
+with host-side controls (for example host-level file integrity tooling, auditd
+watch rules, or dedicated root-owned checks). For shell startup or profile paths
+outside home directories, add them explicitly with `fim_paths`, such as
+`/etc/profile`, `/etc/profile.d`, or `/etc/bash.bashrc`.
 
 ## Security logs
 
