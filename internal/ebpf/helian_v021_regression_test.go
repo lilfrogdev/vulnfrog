@@ -1,13 +1,14 @@
 package ebpf
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
-// TestHelianV021Regression pins exact v0.21.x behavior for Helian runtime signals.
+// TestHelianV021Regression pins v0.22.0 Helian memfd + masquerade + outbound chain behavior.
 func TestHelianV021Regression(t *testing.T) {
 	if models.RuntimeKindNetConnect != "net_connect" {
 		t.Fatalf("RuntimeKindNetConnect = %q, want net_connect", models.RuntimeKindNetConnect)
@@ -56,19 +57,53 @@ func TestHelianV021Regression(t *testing.T) {
 		t.Fatalf("connectEvt mutation: rule=%q severity=%q", connectEvt.RuleID, connectEvt.Severity)
 	}
 
-	if stage, ok := StageForRule(RuleMemfdExec); stage != "" || ok {
-		t.Fatalf("StageForRule(%s) = (%q, %v), want (\"\", false)", RuleMemfdExec, stage, ok)
+	if stage, ok := StageForRule(RuleMemfdExec); stage != StageFilelessExec || !ok {
+		t.Fatalf("StageForRule(%s) = (%q, %v), want (%q, true)", RuleMemfdExec, stage, ok, StageFilelessExec)
 	}
 	if stage, ok := StageForRule(RuleSuspiciousOutbound); stage != StageOutboundC2 || !ok {
 		t.Fatalf("StageForRule(%s) = (%q, %v), want (%q, true)", RuleSuspiciousOutbound, stage, ok, StageOutboundC2)
 	}
 
-	engine := NewBehavioralEngine()
-	alerts1 := engine.ObserveRuntime(hostID, execEvt, nil, nil, t0)
-	alerts2 := engine.ObserveRuntime(hostID, connectEvt, nil, nil, t1)
-	for _, alerts := range [][]BehavioralAlert{alerts1, alerts2} {
-		if _, ok := alertByRule(alerts, RuleAgenticAttackChain); ok {
-			t.Fatalf("unexpected %s alert in v0.21.x: %+v", RuleAgenticAttackChain, alerts)
-		}
+	// Helian kworker memfd exec records fileless_exec + masquerade, chaining to 3 stages on outbound C2.
+	helianEngine := NewBehavioralEngine()
+	helianAlerts1 := helianEngine.ObserveRuntime(hostID, execEvt, nil, nil, t0)
+	if _, ok := alertByRule(helianAlerts1, RuleAgenticAttackChain); ok {
+		t.Fatalf("unexpected %s alert on single observation: %+v", RuleAgenticAttackChain, helianAlerts1)
+	}
+	helianAlerts2 := helianEngine.ObserveRuntime(hostID, connectEvt, nil, nil, t1)
+	helianChain, ok := alertByRule(helianAlerts2, RuleAgenticAttackChain)
+	if !ok {
+		t.Fatalf("expected 3-stage %s alert on Helian sequence, got %+v", RuleAgenticAttackChain, helianAlerts2)
+	}
+	wantHelianStages := []string{StageFilelessExec, StageMasquerade, StageOutboundC2}
+	if !reflect.DeepEqual(helianChain.Evidence["stages"], wantHelianStages) {
+		t.Fatalf("helian chain stages = %#v, want %#v", helianChain.Evidence["stages"], wantHelianStages)
+	}
+
+	// Neutral-comm memfd exec contributes only fileless_exec, forming a strict 2-stage chain on outbound.
+	neutralExec := models.RuntimeEvent{
+		Kind:      models.RuntimeKindExec,
+		HostID:    "host-neutral",
+		Hostname:  "host-neutral.test",
+		Timestamp: t0,
+		Exe:       "/memfd:payload (deleted)",
+		Comm:      "app-worker",
+	}
+	neutralConnect := connectEvt
+	neutralConnect.HostID = "host-neutral"
+	neutralConnect.Hostname = "host-neutral.test"
+	neutralEngine := NewBehavioralEngine()
+	neutralAlerts1 := neutralEngine.ObserveRuntime("host-neutral", neutralExec, nil, nil, t0)
+	if _, ok := alertByRule(neutralAlerts1, RuleAgenticAttackChain); ok {
+		t.Fatalf("unexpected %s alert on single fileless stage: %+v", RuleAgenticAttackChain, neutralAlerts1)
+	}
+	neutralAlerts2 := neutralEngine.ObserveRuntime("host-neutral", neutralConnect, nil, nil, t1)
+	neutralChain, ok := alertByRule(neutralAlerts2, RuleAgenticAttackChain)
+	if !ok {
+		t.Fatalf("expected 2-stage %s alert on neutral memfd + outbound, got %+v", RuleAgenticAttackChain, neutralAlerts2)
+	}
+	wantNeutralStages := []string{StageFilelessExec, StageOutboundC2}
+	if !reflect.DeepEqual(neutralChain.Evidence["stages"], wantNeutralStages) {
+		t.Fatalf("neutral chain stages = %#v, want %#v", neutralChain.Evidence["stages"], wantNeutralStages)
 	}
 }

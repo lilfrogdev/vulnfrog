@@ -1218,6 +1218,7 @@ type RuntimeEvent struct {
 	UID            uint32    `json:"uid"`
 	Comm           string    `json:"comm"`
 	Exe            string    `json:"exe,omitempty"`
+	ExeDeleted     bool      `json:"exe_deleted,omitempty"`
 	Args           string    `json:"args,omitempty"`
 	ContainerID    string    `json:"container_id,omitempty"`
 	PodName        string    `json:"pod_name,omitempty"`
@@ -1227,6 +1228,7 @@ type RuntimeEvent struct {
 	DestIP         string    `json:"dest_ip,omitempty"`
 	DestPort       uint16    `json:"dest_port,omitempty"`
 	FilePath       string    `json:"file_path,omitempty"`
+	OpenFlags      uint32    `json:"open_flags,omitempty"`
 	SensorMode     string    `json:"sensor_mode,omitempty"`
 }
 

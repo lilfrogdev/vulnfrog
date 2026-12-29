@@ -505,6 +505,9 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 	err = s.store.DeleteHost(ctx, p.WorkspaceID, hostID)
+	if err == nil && s.behavioral != nil {
+		s.behavioral.ResetHost(hostID)
+	}
 	unlockHost()
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

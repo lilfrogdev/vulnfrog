@@ -35,6 +35,24 @@ const (
 	truncatedCmdlineMarker = " [truncated]"
 )
 
+const (
+	OpenFlagAccMode uint32 = 0x3
+	OpenFlagWrOnly  uint32 = 0x1
+	OpenFlagRdWr    uint32 = 0x2
+	OpenFlagCreat   uint32 = 0x40
+	OpenFlagTrunc   uint32 = 0x200
+	OpenFlagPath    uint32 = 0x200000
+)
+
+// IsWriteOpenFlags reports whether Linux openat flags express write intent, excluding O_PATH.
+func IsWriteOpenFlags(flags uint32) bool {
+	if flags&OpenFlagPath != 0 {
+		return false
+	}
+	acc := flags & OpenFlagAccMode
+	return acc == OpenFlagWrOnly || acc == OpenFlagRdWr || (flags&(OpenFlagCreat|OpenFlagTrunc)) != 0
+}
+
 type RingRecord struct {
 	EventType  uint32
 	Flags      uint32
@@ -109,6 +127,7 @@ func DecodeRingRecord(raw []byte) (models.RuntimeEvent, error) {
 		evt.Args = aux
 	case RingEventFileOpen:
 		evt.FilePath = aux
+		evt.OpenFlags = rec.Flags
 	}
 	switch rec.AddrFamily {
 	case AFInet:
@@ -163,6 +182,9 @@ func enrichFromProcWithPodUID(procRoot string, evt *models.RuntimeEvent, buf []b
 	}
 	if evt.Exe == "" {
 		if exe, err := os.Readlink(filepath.Join(base, "exe")); err == nil {
+			if strings.HasSuffix(exe, " (deleted)") {
+				evt.ExeDeleted = true
+			}
 			if !strings.HasPrefix(exe, "/memfd:") {
 				exe = strings.TrimSuffix(exe, " (deleted)")
 			}

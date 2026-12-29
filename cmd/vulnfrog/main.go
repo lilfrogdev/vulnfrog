@@ -376,6 +376,8 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdFIM(cmdArgs, g)
 	case "runtime":
 		return a.cmdRuntime(cmdArgs, g)
+	case "canary":
+		return a.cmdCanary(cmdArgs, g)
 	case "rules":
 		return a.cmdRules(cmdArgs, g)
 	case "ingest":
@@ -512,6 +514,7 @@ Commands:
     audit         Query the audit log
     fim           Show file integrity status
     runtime       Show runtime sensor summary or events
+    canary        List or create inert CLI agent-bait canary files
     rules         Validate, import, or backtest custom detection rules
     ingest        Parse and ingest logs (syslog, cef, leef, json, otlp, datadog-s3)
 

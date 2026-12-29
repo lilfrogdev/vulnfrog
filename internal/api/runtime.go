@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -103,16 +105,26 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 
+	// In-memory dedup/retry state does not survive Hub restarts; ClickHouse/Parquet appends may partially commit on error.
+	var tx *ebpf.BehavioralBatchTx
+	if s.behavioral != nil {
+		tx = s.behavioral.BeginRuntimeBatch(p.WorkspaceID, host.ID, now)
+		defer tx.Rollback()
+	}
+
 	logEvents := make([]models.SecurityLogEvent, 0, len(req.Events))
-	findings := make([]models.Finding, 0)
+	findingsToUpsert := make([]models.Finding, 0)
+	freshPending := make(map[string][]models.Finding)
+	allFindingEventIDs := make([]string, 0)
+	acceptedCount := 0
+	duplicateCount := 0
 	for i := range req.Events {
 		evt := &req.Events[i]
+		evt.ID = ebpf.SanitizeRuntimeEventID(evt.ID)
 		if evt.ID == "" {
 			evt.ID = id.New("rte")
 		}
-		evt.WorkspaceID = p.WorkspaceID
-		evt.HostID = host.ID
-		evt.Hostname = host.Hostname
+		origTS := evt.Timestamp
 		if evt.Timestamp.IsZero() {
 			evt.Timestamp = now
 		} else if evt.Timestamp.Before(now.Add(-7 * 24 * time.Hour)) {
@@ -120,6 +132,32 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		} else if evt.Timestamp.After(now.Add(5 * time.Minute)) {
 			evt.Timestamp = now.Add(5 * time.Minute)
 		}
+		clamped := !origTS.IsZero() && !origTS.Equal(evt.Timestamp)
+		historical := !origTS.IsZero() && origTS.Before(now.Add(-5*time.Minute))
+		if tx != nil && tx.IsCommittedDuplicate(evt.ID) {
+			duplicateCount++
+			continue
+		}
+		if tx != nil {
+			if pending, ok := tx.GetPendingFindings(evt.ID); ok {
+				tx.MarkBatchSeen(evt.ID)
+				acceptedCount++
+				refreshed := make([]models.Finding, len(pending.Findings))
+				copy(refreshed, pending.Findings)
+				for j := range refreshed {
+					refreshed[j].LastSeenAt = now
+				}
+				findingsToUpsert = append(findingsToUpsert, refreshed...)
+				allFindingEventIDs = append(allFindingEventIDs, evt.ID)
+				continue
+			}
+			tx.MarkBatchSeen(evt.ID)
+		}
+		acceptedCount++
+
+		evt.WorkspaceID = p.WorkspaceID
+		evt.HostID = host.ID
+		evt.Hostname = host.Hostname
 		if evt.Kind == "" {
 			evt.Kind = models.RuntimeKindExec
 		}
@@ -148,66 +186,101 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			evt.Severity = models.SeverityInfo
 		}
 		var behavioralAlerts []ebpf.BehavioralAlert
-		if s.behavioral != nil {
-			behavioralAlerts = s.behavioral.ObserveRuntime(host.ID, *evt, policy.RuntimeAllowlist, policy.CanaryPaths, now)
+		if tx != nil {
+			behavioralEvt := *evt
+			if !origTS.IsZero() {
+				behavioralEvt.Timestamp = origTS
+			}
+			behavioralAlerts = tx.ObserveRuntime(behavioralEvt, policy.RuntimeAllowlist, policy.CanaryPaths, now)
 		}
-		// Evaluate on the raw event, then scrub secrets before any persistence or alerting.
+		// Evaluate on the raw event, then scrub and bound everything before persistence or alerting.
 		ebpf.RedactRuntimeEvent(evt)
 		for j := range behavioralAlerts {
 			sanitizeRuntimePodEvent(&behavioralAlerts[j].Event)
 			ebpf.RedactRuntimeEvent(&behavioralAlerts[j].Event)
 			scrubEvidenceSecrets(behavioralAlerts[j].Evidence)
+			boundRuntimeEvidence(behavioralAlerts[j].Evidence)
+			truncateRuntimeEventFields(&behavioralAlerts[j].Event)
 		}
-		evt.Args = truncateRuntimeField(evt.Args)
-		evt.Exe = truncateRuntimeField(evt.Exe)
-		evt.FilePath = truncateRuntimeField(evt.FilePath)
-		evt.Comm = truncateRuntimeBytes(evt.Comm, maxRuntimeShortBytes)
-		evt.ContainerID = truncateRuntimeBytes(evt.ContainerID, maxRuntimeShortBytes)
-		evt.DestIP = truncateRuntimeBytes(evt.DestIP, maxRuntimeShortBytes)
-		evt.SensorMode = truncateRuntimeBytes(evt.SensorMode, maxRuntimeShortBytes)
+		truncateRuntimeEventFields(evt)
 
+		meta := runtimeEventMeta{origTS: origTS, clamped: clamped, historical: historical}
 		logEvents = append(logEvents, ebpf.EventToLogEvent(*evt))
+		evtFindings := make([]models.Finding, 0)
 		if matched && models.SeverityRank(match.Severity) >= models.SeverityRank(models.SeverityHigh) {
-			finding := runtimeFinding(p.WorkspaceID, *host, *evt, match, now)
+			finding := runtimeFindingWithMeta(p.WorkspaceID, *host, *evt, match, now, meta)
 			if isCanary && matchedCanary != "" {
-				finding.Evidence["canary_path"] = matchedCanary
+				finding.Evidence["canary_path"] = truncateRuntimeField(matchedCanary)
 			}
-			findings = append(findings, finding)
+			evtFindings = append(evtFindings, finding)
 		}
 
 		for _, alert := range behavioralAlerts {
 			alert.Event = behavioralAlertEvent(alert.Event, p.WorkspaceID, *host, now)
 			logEvents = append(logEvents, ebpf.EventToLogEvent(alert.Event))
-			findings = append(findings, runtimeBehavioralFinding(p.WorkspaceID, *host, alert, now))
+			evtFindings = append(evtFindings, runtimeBehavioralFindingWithMeta(p.WorkspaceID, *host, alert, now, meta))
+		}
+		findingsToUpsert = append(findingsToUpsert, evtFindings...)
+		freshPending[evt.ID] = evtFindings
+		if len(evtFindings) > 0 {
+			allFindingEventIDs = append(allFindingEventIDs, evt.ID)
 		}
 	}
 
-	if err := s.logStore.Append(ctx, p.WorkspaceID, logEvents); err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to store runtime events")
-		return
+	if len(logEvents) > 0 {
+		if err := s.logStore.Append(ctx, p.WorkspaceID, logEvents); err != nil {
+			if tx != nil {
+				tx.Rollback()
+			}
+			writeError(w, http.StatusInternalServerError, "unable to store runtime events")
+			return
+		}
+	}
+	if tx != nil && len(freshPending) > 0 {
+		tx.CommitAfterLogAppend(freshPending)
 	}
 
 	var persisted []models.Finding
-	if len(findings) > 0 {
-		persisted, err = s.store.UpsertFindings(ctx, p.WorkspaceID, host.ID, findings, now)
+	if len(findingsToUpsert) > 0 {
+		persisted, err = s.store.UpsertFindings(ctx, p.WorkspaceID, host.ID, findingsToUpsert, now)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "unable to save findings")
 			return
 		}
 	}
+	if tx != nil && len(allFindingEventIDs) > 0 {
+		tx.CommitFindingsPersisted(allFindingEventIDs)
+	}
 	unlockHost()
 	unlockHost = nil
-	if len(findings) > 0 {
+	if len(findingsToUpsert) > 0 {
 		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, policy, r, true)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"accepted":         len(req.Events),
-		"findings_created": len(findings),
-	})
+	resp := map[string]any{
+		"accepted":         acceptedCount,
+		"findings_created": len(findingsToUpsert),
+	}
+	if duplicateCount > 0 {
+		resp["duplicates"] = duplicateCount
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+type runtimeEventMeta struct {
+	origTS     time.Time
+	clamped    bool
+	historical bool
 }
 
 func runtimeFinding(workspaceID string, host models.Host, evt models.RuntimeEvent, match ebpf.DetectionMatch, now time.Time) models.Finding {
+	return runtimeFindingWithMeta(workspaceID, host, evt, match, now, runtimeEventMeta{
+		origTS:     evt.Timestamp,
+		historical: !evt.Timestamp.IsZero() && evt.Timestamp.Before(now.Add(-5*time.Minute)),
+	})
+}
+
+func runtimeFindingWithMeta(workspaceID string, host models.Host, evt models.RuntimeEvent, match ebpf.DetectionMatch, now time.Time, meta runtimeEventMeta) models.Finding {
 	comm := evt.Comm
 	if comm == "" {
 		comm = evt.Exe
@@ -220,7 +293,11 @@ func runtimeFinding(workspaceID string, host models.Host, evt models.RuntimeEven
 		description += fmt.Sprintf(" ran with arguments %q", evt.Args)
 	}
 	if evt.FilePath != "" {
-		description += fmt.Sprintf(" and accessed %s", evt.FilePath)
+		if match.RuleID == ebpf.RulePreloadPersistence {
+			description += fmt.Sprintf(" and attempted to open %s for writing", evt.FilePath)
+		} else {
+			description += fmt.Sprintf(" and accessed %s", evt.FilePath)
+		}
 	}
 	if evt.DestIP != "" {
 		if evt.Kind == models.RuntimeKindNetBind {
@@ -231,7 +308,7 @@ func runtimeFinding(workspaceID string, host models.Host, evt models.RuntimeEven
 	}
 	description += "."
 
-	return models.Finding{
+	finding := models.Finding{
 		ID:          id.New("fnd"),
 		WorkspaceID: workspaceID,
 		HostID:      host.ID,
@@ -244,7 +321,7 @@ func runtimeFinding(workspaceID string, host models.Host, evt models.RuntimeEven
 		Status:      models.FindingStatusOpen,
 		Title:       match.Title,
 		Description: description,
-		Evidence:    runtimeEvidence(evt, match),
+		Evidence:    runtimeEvidenceWithMeta(evt, match, meta),
 		Remediation: match.Remediation,
 		Controls:    analyzer.ControlsForRule(match.RuleID, string(models.CategoryRuntime)),
 		Service:     evt.Comm,
@@ -252,10 +329,21 @@ func runtimeFinding(workspaceID string, host models.Host, evt models.RuntimeEven
 		FirstSeenAt: now,
 		LastSeenAt:  now,
 	}
+	boundRuntimeEvidence(finding.Evidence)
+	return finding
+}
+
+func deterministicSyntheticID(workspaceID, hostID, sourceEventID, ruleID string) string {
+	sum := sha256.Sum256([]byte(workspaceID + "\x00" + hostID + "\x00" + sourceEventID + "\x00" + ruleID))
+	return "rte_" + hex.EncodeToString(sum[:12])
 }
 
 func behavioralAlertEvent(evt models.RuntimeEvent, workspaceID string, host models.Host, now time.Time) models.RuntimeEvent {
-	evt.ID = id.New("rte")
+	if evt.ID != "" {
+		evt.ID = deterministicSyntheticID(workspaceID, host.ID, evt.ID, evt.RuleID)
+	} else {
+		evt.ID = id.New("rte")
+	}
 	evt.WorkspaceID = workspaceID
 	evt.HostID = host.ID
 	evt.Hostname = host.Hostname
@@ -269,6 +357,45 @@ func behavioralAlertEvent(evt models.RuntimeEvent, workspaceID string, host mode
 func scrubEvidenceSecrets(evidence map[string]any) {
 	for key, value := range evidence {
 		evidence[key] = scrubEvidenceValue(value)
+	}
+}
+
+func boundRuntimeEvidence(evidence map[string]any) {
+	for key, value := range evidence {
+		evidence[key] = boundRuntimeEvidenceValue(value)
+	}
+}
+
+func boundRuntimeEvidenceValue(value any) any {
+	switch typed := value.(type) {
+	case string:
+		return truncateRuntimeField(typed)
+	case []string:
+		out := make([]string, len(typed))
+		for i, item := range typed {
+			out[i] = truncateRuntimeField(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = boundRuntimeEvidenceValue(item)
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(typed))
+		for k, v := range typed {
+			out[k] = truncateRuntimeField(v)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			out[k] = boundRuntimeEvidenceValue(v)
+		}
+		return out
+	default:
+		return value
 	}
 }
 
@@ -307,8 +434,15 @@ func scrubEvidenceValue(value any) any {
 
 // runtimeBehavioralFinding keeps one stable fingerprint per host, rule, and target.
 func runtimeBehavioralFinding(workspaceID string, host models.Host, alert ebpf.BehavioralAlert, now time.Time) models.Finding {
+	return runtimeBehavioralFindingWithMeta(workspaceID, host, alert, now, runtimeEventMeta{
+		origTS:     alert.Event.Timestamp,
+		historical: !alert.Event.Timestamp.IsZero() && alert.Event.Timestamp.Before(now.Add(-5*time.Minute)),
+	})
+}
+
+func runtimeBehavioralFindingWithMeta(workspaceID string, host models.Host, alert ebpf.BehavioralAlert, now time.Time, meta runtimeEventMeta) models.Finding {
 	evt := alert.Event
-	finding := runtimeFinding(workspaceID, host, evt, alert.Match, now)
+	finding := runtimeFindingWithMeta(workspaceID, host, evt, alert.Match, now, meta)
 	target := runtimeFingerprintTarget(evt)
 	switch alert.Match.RuleID {
 	case ebpf.RuleAgenticReconBurst, ebpf.RuleAgenticExploitLoop:
@@ -327,10 +461,15 @@ func runtimeBehavioralFinding(workspaceID string, host models.Host, alert ebpf.B
 	for key, value := range alert.Evidence {
 		finding.Evidence[key] = value
 	}
+	boundRuntimeEvidence(finding.Evidence)
 	return finding
 }
 
 func runtimeEvidence(evt models.RuntimeEvent, match ebpf.DetectionMatch) map[string]any {
+	return runtimeEvidenceWithMeta(evt, match, runtimeEventMeta{origTS: evt.Timestamp})
+}
+
+func runtimeEvidenceWithMeta(evt models.RuntimeEvent, match ebpf.DetectionMatch, meta runtimeEventMeta) map[string]any {
 	evidence := map[string]any{
 		"rule_id":         match.RuleID,
 		"mitre_technique": match.MITRETechnique,
@@ -377,6 +516,21 @@ func runtimeEvidence(evt models.RuntimeEvent, match ebpf.DetectionMatch) map[str
 	if evt.ImageDigest != "" {
 		evidence["image_digest"] = evt.ImageDigest
 	}
+	if evt.ExeDeleted {
+		evidence["exe_deleted"] = true
+	}
+	if evt.OpenFlags != 0 {
+		evidence["open_flags"] = evt.OpenFlags
+	}
+	if !meta.origTS.IsZero() {
+		evidence["event_timestamp"] = meta.origTS.UTC().Format(time.RFC3339Nano)
+	}
+	if meta.clamped {
+		evidence["timestamp_clamped"] = true
+	}
+	if meta.historical {
+		evidence["historical"] = true
+	}
 	return evidence
 }
 
@@ -418,6 +572,19 @@ func truncateRuntimeField(value string) string {
 	return truncateRuntimeBytes(value, maxRuntimeFieldBytes)
 }
 
+func truncateRuntimeEventFields(evt *models.RuntimeEvent) {
+	if evt == nil {
+		return
+	}
+	evt.Args = truncateRuntimeField(evt.Args)
+	evt.Exe = truncateRuntimeField(evt.Exe)
+	evt.FilePath = truncateRuntimeField(evt.FilePath)
+	evt.Comm = truncateRuntimeBytes(evt.Comm, maxRuntimeShortBytes)
+	evt.ContainerID = truncateRuntimeBytes(evt.ContainerID, maxRuntimeShortBytes)
+	evt.DestIP = truncateRuntimeBytes(evt.DestIP, maxRuntimeShortBytes)
+	evt.SensorMode = truncateRuntimeBytes(evt.SensorMode, maxRuntimeShortBytes)
+}
+
 func truncateRuntimeBytes(value string, limit int) string {
 	if len(value) <= limit {
 		return value
@@ -426,7 +593,7 @@ func truncateRuntimeBytes(value string, limit int) string {
 	for len(cut) > 0 && !utf8.ValidString(cut) {
 		cut = cut[:len(cut)-1]
 	}
-	return cut
+	return strings.Clone(cut)
 }
 
 func sortRuntimeEventsNewest(events []models.RuntimeEvent) {

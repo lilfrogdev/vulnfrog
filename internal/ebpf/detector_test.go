@@ -3,6 +3,7 @@ package ebpf
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,8 @@ func TestRuleMetadata(t *testing.T) {
 		RuleOffensiveTooling:   {models.SeverityCritical, "T1588.002", "Offensive security tooling execution detected"},
 		RuleAgenticAttackChain: {models.SeverityCritical, "T1059", "Correlated agentic attack chain detected"},
 		RuleCanaryAccess:       {models.SeverityCritical, "T1083", "Canary trap file access detected"},
+		RuleProcessMasquerade:  {models.SeverityCritical, "T1036.004", "Process masquerading as kernel thread or system daemon"},
+		RulePreloadPersistence: {models.SeverityCritical, "T1574.006", "Persistence file write attempt detected"},
 	}
 	for id, exp := range want {
 		got, ok := RuleMetadata(id)
@@ -171,14 +174,26 @@ func TestMemfdExecIgnoresNonExecEvents(t *testing.T) {
 
 func TestCredentialAccessRequiresTrustedExePath(t *testing.T) {
 	untrusted := models.RuntimeEvent{Comm: "sshd", Exe: "/tmp/sshd", FilePath: "/etc/shadow"}
-	if got, ok := EvaluateEvent(&untrusted); !ok || got.RuleID != RuleCredentialAccess {
-		t.Errorf("expected credential access for untrusted sshd, got %q ok=%v", got.RuleID, ok)
+	if got, ok := EvaluateEvent(&untrusted); !ok || got.RuleID != RuleProcessMasquerade || got.Severity != models.SeverityCritical {
+		t.Errorf("expected process masquerade for untrusted sshd, got %q sev=%q ok=%v", got.RuleID, got.Severity, ok)
+	}
+	fallthroughEvt := models.RuntimeEvent{Comm: "sshd", Exe: "/tmp/sshd", FilePath: "/etc/shadow"}
+	if got, ok := EvaluateEventWithAllowlist(&fallthroughEvt, []string{RuleProcessMasquerade + ":sshd"}); !ok || got.RuleID != RuleCredentialAccess {
+		t.Errorf("scoped masquerade suppression did not fall through to credential access, got %q ok=%v", got.RuleID, ok)
 	}
 	for _, exe := range []string{"/usr/sbin/sshd", "/usr/sbin/sshd (deleted)"} {
 		evt := models.RuntimeEvent{Comm: "sshd", Exe: exe, FilePath: "/etc/shadow"}
 		if got, ok := EvaluateEvent(&evt); ok {
 			t.Errorf("unexpected credential match for exe=%q: %s", exe, got.RuleID)
 		}
+	}
+}
+
+func TestCredentialAccessUntrustedNonDaemonBinary(t *testing.T) {
+	evt := models.RuntimeEvent{Comm: "passwd", Exe: "/tmp/passwd", FilePath: "/etc/shadow"}
+	got, ok := EvaluateEvent(&evt)
+	if !ok || got.RuleID != RuleCredentialAccess || got.Severity != models.SeverityHigh {
+		t.Fatalf("untrusted passwd binary = (%+v, %v), want %s high", got, ok, RuleCredentialAccess)
 	}
 }
 
@@ -196,8 +211,12 @@ func TestCredentialAccessTrustsSystemdPAMHelpers(t *testing.T) {
 		}
 	}
 	spoofed := models.RuntimeEvent{Comm: "(systemd)", Exe: "/tmp/systemd", FilePath: "/etc/shadow"}
-	if got, ok := EvaluateEvent(&spoofed); !ok || got.RuleID != RuleCredentialAccess {
-		t.Errorf("spoofed (systemd) exe not flagged, got %q ok=%v", got.RuleID, ok)
+	if got, ok := EvaluateEvent(&spoofed); !ok || got.RuleID != RuleProcessMasquerade || got.Severity != models.SeverityCritical {
+		t.Errorf("spoofed (systemd) exe not flagged as masquerade, got %q sev=%q ok=%v", got.RuleID, got.Severity, ok)
+	}
+	spoofedFallthrough := models.RuntimeEvent{Comm: "(systemd)", Exe: "/tmp/systemd", FilePath: "/etc/shadow"}
+	if got, ok := EvaluateEventWithAllowlist(&spoofedFallthrough, []string{RuleProcessMasquerade + ":/tmp/systemd"}); !ok || got.RuleID != RuleCredentialAccess {
+		t.Errorf("spoofed (systemd) suppression did not fall through to credential access, got %q ok=%v", got.RuleID, ok)
 	}
 	unauthorized := models.RuntimeEvent{Comm: "cat", Args: "/etc/shadow"}
 	if got, ok := EvaluateEvent(&unauthorized); !ok || got.RuleID != RuleCredentialAccess {
@@ -248,8 +267,12 @@ func TestCredentialAccessTrustsTruncatedSystemdComm(t *testing.T) {
 
 func TestCredentialAccessRejectsSpoofedSystemdPath(t *testing.T) {
 	evt := models.RuntimeEvent{Comm: "(systemd)", Exe: "/tmp/(systemd)", FilePath: "/etc/shadow"}
-	if got, ok := EvaluateEvent(&evt); !ok || got.RuleID != RuleCredentialAccess {
-		t.Errorf("spoofed systemd path not flagged, got %q ok=%v", got.RuleID, ok)
+	if got, ok := EvaluateEvent(&evt); !ok || got.RuleID != RuleProcessMasquerade || got.Severity != models.SeverityCritical {
+		t.Errorf("spoofed systemd path not flagged as masquerade, got %q sev=%q ok=%v", got.RuleID, got.Severity, ok)
+	}
+	fallthroughEvt := models.RuntimeEvent{Comm: "(systemd)", Exe: "/tmp/(systemd)", FilePath: "/etc/shadow"}
+	if got, ok := EvaluateEventWithAllowlist(&fallthroughEvt, []string{RuleProcessMasquerade + ":/tmp/(systemd)"}); !ok || got.RuleID != RuleCredentialAccess {
+		t.Errorf("spoofed systemd path suppression did not fall through to credential access, got %q ok=%v", got.RuleID, ok)
 	}
 }
 
@@ -1465,5 +1488,565 @@ func TestAllowlistFilePathGlobMatchesWithKnownExecutable(t *testing.T) {
 	}
 	if _, ok := EvaluateEventWithAllowlist(&evt, allowlist); ok {
 		t.Fatal("credential access event matching scoped file-path glob was not suppressed")
+	}
+}
+
+func TestIsWriteOpenFlagsPortable(t *testing.T) {
+	cases := []struct {
+		name  string
+		flags uint32
+		want  bool
+	}{
+		{"zero", 0, false},
+		{"access mode only", OpenFlagAccMode, false},
+		{"write only", OpenFlagWrOnly, true},
+		{"read write", OpenFlagRdWr, true},
+		{"create", OpenFlagCreat, true},
+		{"trunc", OpenFlagTrunc, true},
+		{"write create trunc", OpenFlagWrOnly | OpenFlagCreat | OpenFlagTrunc, true},
+		{"path only", OpenFlagPath, false},
+		{"path with write", OpenFlagPath | OpenFlagWrOnly, false},
+		{"path with create", OpenFlagPath | OpenFlagCreat, false},
+	}
+	for _, tc := range cases {
+		if got := IsWriteOpenFlags(tc.flags); got != tc.want {
+			t.Errorf("%s: IsWriteOpenFlags(%#x) = %v, want %v", tc.name, tc.flags, got, tc.want)
+		}
+	}
+}
+
+func TestExeDeletedAndOpenFlagsLogRoundTrip(t *testing.T) {
+	flags := OpenFlagWrOnly | OpenFlagCreat
+	original := models.RuntimeEvent{
+		ID:             "rte_roundtrip",
+		Kind:           models.RuntimeKindFileOpen,
+		Severity:       models.SeverityCritical,
+		Comm:           "sh",
+		Exe:            "/usr/sbin/sshd",
+		ExeDeleted:     true,
+		FilePath:       "/etc/ld.so.preload",
+		OpenFlags:      flags,
+		RuleID:         RulePreloadPersistence,
+		RuleTitle:      "Persistence file write attempt detected",
+		MITRETechnique: "T1574.006",
+	}
+	logEvt := EventToLogEvent(original)
+	if logEvt.Fields["exe_deleted"] != "true" {
+		t.Errorf("exe_deleted field = %q, want true", logEvt.Fields["exe_deleted"])
+	}
+	if want := strconv.FormatUint(uint64(flags), 10); logEvt.Fields["open_flags"] != want {
+		t.Errorf("open_flags field = %q, want %q", logEvt.Fields["open_flags"], want)
+	}
+	roundTripped := LogEventToRuntimeEvent(logEvt)
+	if !roundTripped.ExeDeleted {
+		t.Error("ExeDeleted not preserved on log round-trip")
+	}
+	if roundTripped.OpenFlags != flags {
+		t.Errorf("OpenFlags = %#x, want %#x", roundTripped.OpenFlags, flags)
+	}
+	if roundTripped.Exe != original.Exe || roundTripped.FilePath != original.FilePath {
+		t.Errorf("fields not preserved: %+v", roundTripped)
+	}
+
+	plain := EventToLogEvent(models.RuntimeEvent{Kind: models.RuntimeKindExec, Comm: "ls", Exe: "/usr/bin/ls"})
+	if _, ok := plain.Fields["exe_deleted"]; ok {
+		t.Error("exe_deleted field emitted when false")
+	}
+	if _, ok := plain.Fields["open_flags"]; ok {
+		t.Error("open_flags field emitted when zero")
+	}
+	parsed := LogEventToRuntimeEvent(models.SecurityLogEvent{
+		Fields: map[string]string{"exe_deleted": " TRUE ", "open_flags": " 65 "},
+	})
+	if !parsed.ExeDeleted {
+		t.Error("exe_deleted TRUE not parsed")
+	}
+	if parsed.OpenFlags != 65 {
+		t.Errorf("open_flags parsed = %d, want 65", parsed.OpenFlags)
+	}
+}
+
+func TestFakeKernelThreadCommGrammar(t *testing.T) {
+	valid := []string{
+		"kthreadd", "[kthreadd]",
+		"ksoftirqd/0", "ksoftirqd/12",
+		"migration/0", "migration/3",
+		"kworker/0:1", "kworker/1:2H", "kworker/u16:3L", "kworker/0:12K", "[kworker/0:1]",
+	}
+	for _, comm := range valid {
+		if !isFakeKernelThreadComm(comm) {
+			t.Errorf("isFakeKernelThreadComm(%q) = false, want true", comm)
+		}
+	}
+	invalid := []string{
+		"", "kthreadd2", "kworker", "kworker/", "kworker/:", "kworker/:1", "kworker/0:",
+		"kworker/foo:bar", "kworker/u:1", "kworker/0:1X", "kworker/0:1h", "kworker/0:1HH",
+		"kworker/0:1:2", "ksoftirqd/", "ksoftirqd/x", "migration/", "migration/x",
+		"[kworker/0:1", "kforce",
+	}
+	for _, comm := range invalid {
+		if isFakeKernelThreadComm(comm) {
+			t.Errorf("isFakeKernelThreadComm(%q) = true, want false", comm)
+		}
+	}
+}
+
+func TestProcessMasqueradeRule(t *testing.T) {
+	positives := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, Comm: "kthreadd", Exe: "/tmp/kthreadd", PID: 100, PPID: 1},
+		{Kind: models.RuntimeKindExec, Comm: "ksoftirqd/0", Exe: "/usr/bin/fake", PID: 100, PPID: 1},
+		{Kind: models.RuntimeKindExec, Comm: "migration/1", Exe: "/usr/bin/fake", PID: 100, PPID: 1},
+		{Kind: models.RuntimeKindExec, Comm: "[kworker/0:1]", Exe: "/usr/bin/fake", PID: 100, PPID: 1},
+		{Kind: models.RuntimeKindExec, Comm: "kworker/u16:2H", Exe: "/usr/bin/fake", PID: 100, PPID: 1},
+		{Kind: models.RuntimeKindExec, Comm: "sshd", Exe: "/tmp/sshd"},
+		{Kind: models.RuntimeKindExec, Comm: "nginx: worker process", Exe: "/tmp/nginx"},
+		{Kind: models.RuntimeKindExec, Comm: "redis-server *:6379", Exe: "/var/tmp/redis-server"},
+		{Kind: models.RuntimeKindExec, Comm: "postgres", Exe: "/var/tmp/postgres"},
+		{Kind: models.RuntimeKindExec, Comm: "mysqld", Exe: "/opt/app/.evil/mysqld"},
+		{Kind: models.RuntimeKindExec, Comm: "mariadbd", Exe: "/home/u/.hidden/mariadbd"},
+		{Kind: models.RuntimeKindExec, Comm: "systemd", Exe: "/tmp/systemd"},
+		{Kind: models.RuntimeKindExec, Comm: "dockerd", Exe: "/tmp/dockerd"},
+		{Kind: models.RuntimeKindExec, Comm: "containerd", Exe: "/tmp/containerd"},
+		{Kind: models.RuntimeKindNetConnect, Comm: "sshd", Exe: "/tmp/sshd", DestIP: "185.220.101.47", DestPort: 443},
+		{Kind: models.RuntimeKindFileOpen, Comm: "nginx", Exe: "/tmp/nginx", FilePath: "/etc/hosts"},
+		{Kind: "", Comm: "kworker/0:1", Exe: "/tmp/x"},
+	}
+	for _, evt := range positives {
+		v := newEvalView(&evt)
+		if !v.isProcessMasquerade() {
+			t.Errorf("isProcessMasquerade false for %+v", evt)
+			continue
+		}
+		got, ok := EvaluateEvent(&evt)
+		if !ok || got.RuleID != RuleProcessMasquerade || got.Severity != models.SeverityCritical || got.MITRETechnique != "T1036.004" {
+			t.Errorf("EvaluateEvent(%+v) = (%+v, %v), want %s critical T1036.004", evt, got, ok, RuleProcessMasquerade)
+		}
+	}
+
+	pseudoKernel := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, Comm: "kworker/0:1", Exe: "/tmp/fake", PID: 2},
+		{Kind: models.RuntimeKindExec, Comm: "kworker/0:1", Exe: "/tmp/fake", PPID: 2},
+	}
+	for _, evt := range pseudoKernel {
+		v := newEvalView(&evt)
+		if v.isProcessMasquerade() {
+			t.Errorf("PID/PPID 2 kernel thread fixture matched masquerade: %+v", evt)
+		}
+	}
+	for _, evt := range []models.RuntimeEvent{
+		{Kind: models.RuntimeKindPrivEsc, Comm: "kworker/0:1", Exe: "/tmp/x", UID: 1000},
+		{Kind: models.RuntimeKindNetBind, Comm: "kworker/0:1", Exe: "/tmp/x"},
+	} {
+		v := newEvalView(&evt)
+		if v.isProcessMasquerade() {
+			t.Errorf("kind %q should not match masquerade: %+v", evt.Kind, evt)
+		}
+	}
+}
+
+func TestProcessMasqueradeExclusions(t *testing.T) {
+	negatives := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindExec, Comm: "kworker/0:1", Exe: "/bin/busybox"},
+		{Kind: models.RuntimeKindExec, Comm: "sshd: root", Exe: "/bin/busybox"},
+		{Kind: models.RuntimeKindExec, Comm: "(sd-pam)", Exe: "/usr/lib/systemd/systemd"},
+		{Kind: models.RuntimeKindExec, Comm: "sshd: root@pts/0", Exe: "/usr/sbin/sshd"},
+		{Kind: models.RuntimeKindExec, Comm: "nginx: worker process", Exe: "/usr/sbin/nginx"},
+		{Kind: models.RuntimeKindExec, Comm: "kworker", Exe: "/usr/bin/java"},
+		{Kind: models.RuntimeKindExec, Comm: "kworker/:", Exe: "/usr/bin/java"},
+		{Kind: models.RuntimeKindExec, Comm: "kworker/foo:bar", Exe: "/usr/bin/java"},
+		{Kind: models.RuntimeKindExec, Comm: "sshd", Exe: "/usr/sbin/sshd (deleted)", ExeDeleted: true},
+		{Kind: models.RuntimeKindExec, Comm: "redis-server", Exe: "/usr/bin/redis-server", PID: 1},
+		{Kind: models.RuntimeKindExec, Comm: "runc", Exe: "/memfd:runc_cloned:/proc/self/exe"},
+		{Kind: models.RuntimeKindExec, Comm: "exe", Exe: "/memfd:runc_cloned:/proc/self/exe (deleted)"},
+		{Kind: models.RuntimeKindExec, Comm: "runc:[0:PARENT]", Exe: "/memfd:runc_cloned:/proc/self/exe"},
+		{Kind: models.RuntimeKindExec, Comm: "runc:[1:CHILD]", Exe: "/memfd:runc_cloned:/proc/self/exe"},
+		{Kind: models.RuntimeKindExec, Comm: "runc:[2:INIT]", Exe: "/memfd:runc_cloned:/proc/self/exe (deleted)"},
+		{Kind: models.RuntimeKindExec, Comm: "runc", Exe: "/usr/bin/runc", Args: "/proc/self/fd/3 memfd:payload"},
+		{Kind: models.RuntimeKindExec, Comm: "kthreadd", Exe: ""},
+		{Kind: models.RuntimeKindExec, Comm: "sshd", Exe: ""},
+		{Kind: models.RuntimeKindExec, Comm: "nginx", Exe: "/home/user/.local/bin/nginx"},
+	}
+	for _, evt := range negatives {
+		v := newEvalView(&evt)
+		if v.isProcessMasquerade() {
+			t.Errorf("negative fixture matched process masquerade: %+v", evt)
+		}
+		if got, ok := EvaluateEvent(&evt); ok && got.RuleID == RuleProcessMasquerade {
+			t.Errorf("EvaluateEvent matched masquerade for negative fixture %+v", evt)
+		}
+	}
+	for _, comm := range []string{"runc", "exe", "runc:[0:PARENT]", "runc:[1:CHILD]", "runc:[2:INIT]"} {
+		for _, exe := range []string{"/memfd:runc_cloned:/proc/self/exe", "/memfd:runc_cloned:/proc/self/exe (deleted)"} {
+			evt := models.RuntimeEvent{Kind: models.RuntimeKindExec, Comm: comm, Exe: exe}
+			if got, ok := EvaluateEvent(&evt); ok {
+				t.Errorf("legitimate runc self-clone comm=%q exe=%q matched %q", comm, exe, got.RuleID)
+			}
+		}
+	}
+}
+
+func TestExecutableIdentityHelpers(t *testing.T) {
+	memfdTrue := []string{"/memfd:evil", "memfd:evil", "/proc/self/fd/3 memfd:payload", " /memfd:evil (deleted) "}
+	for _, exe := range memfdTrue {
+		if !isMemfdExe(exe) {
+			t.Errorf("isMemfdExe(%q) = false, want true", exe)
+		}
+	}
+	memfdFalse := []string{"", "/usr/bin/my-memfd:tool", "/proc/self/fd/3", "/usr/bin/ls"}
+	for _, exe := range memfdFalse {
+		if isMemfdExe(exe) {
+			t.Errorf("isMemfdExe(%q) = true, want false", exe)
+		}
+	}
+	if isLegitimateRuncMemfd(nil) {
+		t.Fatal("nil event legitimate runc memfd")
+	}
+	if isLegitimateRuncMemfd(&models.RuntimeEvent{Comm: "bash", Exe: "/memfd:runc_cloned:/proc/self/exe"}) {
+		t.Fatal("wrong comm treated as legitimate runc memfd")
+	}
+	if isLegitimateRuncMemfd(&models.RuntimeEvent{Comm: "runc", Exe: "/memfd:runc_cloned:/proc/self/exe2"}) {
+		t.Fatal("prefix-extended runc memfd treated as legitimate")
+	}
+
+	for _, exe := range []string{"/tmp/x", "/var/tmp/x", "/dev/shm/x"} {
+		if !isVolatileExePath(exe) {
+			t.Errorf("isVolatileExePath(%q) = false", exe)
+		}
+	}
+	for _, exe := range []string{"/usr/bin/x", "/tmp", "/tmpfoo/x", ""} {
+		if isVolatileExePath(exe) {
+			t.Errorf("isVolatileExePath(%q) = true", exe)
+		}
+	}
+	hiddenTrue := []string{"/home/u/.evil/a", "/home/u/.unknown/bin/tool", "/opt/.hidden/x"}
+	for _, exe := range hiddenTrue {
+		if !isSuspiciousHiddenDirExe(exe) {
+			t.Errorf("isSuspiciousHiddenDirExe(%q) = false, want true", exe)
+		}
+	}
+	hiddenFalse := []string{"/home/u/.local/bin/a", "/home/u/.cargo/bin/rustc", "/opt/tool", "/", "relative/.evil/tool", "/tmp/../.evil/tool"}
+	for _, exe := range hiddenFalse {
+		if isSuspiciousHiddenDirExe(exe) {
+			t.Errorf("isSuspiciousHiddenDirExe(%q) = true, want false", exe)
+		}
+	}
+	malicious := []models.RuntimeEvent{
+		{Exe: "/memfd:evil"},
+		{Exe: "/tmp/x"},
+		{Exe: "/var/tmp/x"},
+		{Exe: "/dev/shm/x"},
+		{Exe: "/home/u/.evil/x"},
+	}
+	for _, evt := range malicious {
+		if !isUntrustedMaliciousExe(&evt) {
+			t.Errorf("isUntrustedMaliciousExe(%+v) = false, want true", evt)
+		}
+	}
+	trusted := []models.RuntimeEvent{
+		{}, {Exe: "   "}, {Exe: "/usr/bin/x"}, {Exe: "/home/u/.local/bin/x"},
+		{Comm: "runc", Exe: "/memfd:runc_cloned:/proc/self/exe"},
+		{Exe: "/usr/bin/my-memfd:tool"},
+	}
+	for _, evt := range trusted {
+		if isUntrustedMaliciousExe(&evt) {
+			t.Errorf("isUntrustedMaliciousExe(%+v) = true, want false", evt)
+		}
+	}
+
+	deleted := []models.RuntimeEvent{
+		{ExeDeleted: true, Exe: "/tmp/x (deleted)"},
+		{ExeDeleted: true, Exe: "/opt/tool (deleted)"},
+		{ExeDeleted: true, Exe: "/memfd:evil (deleted)"},
+	}
+	for _, evt := range deleted {
+		if !isSuspiciousDeletedExe(&evt) {
+			t.Errorf("isSuspiciousDeletedExe(%+v) = false, want true", evt)
+		}
+	}
+	notDeleted := []models.RuntimeEvent{
+		{ExeDeleted: false, Exe: "/tmp/x"},
+		{ExeDeleted: true, Exe: "/usr/bin/sshd (deleted)"},
+		{ExeDeleted: true, Exe: "/usr/sbin/apt (deleted)"},
+		{ExeDeleted: true, Comm: "runc", Exe: "/memfd:runc_cloned:/proc/self/exe (deleted)"},
+		{ExeDeleted: true, Exe: ""},
+		{ExeDeleted: true, Exe: "   "},
+	}
+	for _, evt := range notDeleted {
+		if isSuspiciousDeletedExe(&evt) {
+			t.Errorf("isSuspiciousDeletedExe(%+v) = true, want false", evt)
+		}
+	}
+
+	trustedWriters := []models.RuntimeEvent{
+		{Exe: "/usr/bin/dpkg"}, {Exe: "/usr/bin/apt-get"}, {Exe: "/usr/lib/systemd/systemd"},
+		{Exe: "/usr/local/bin/vulnfrog-agent"}, {Exe: "/sbin/apk"}, {Exe: "/usr/bin/rpm"},
+		{Exe: "/usr/bin/dnf"}, {Exe: "/usr/bin/yum"},
+	}
+	for _, evt := range trustedWriters {
+		if !isTrustedPersistenceWriter(&evt) {
+			t.Errorf("isTrustedPersistenceWriter(%+v) = false, want true", evt)
+		}
+	}
+	untrustedWriters := []models.RuntimeEvent{
+		{}, {Comm: "dpkg"}, {Comm: "dpkg", Exe: ""}, {Exe: "/tmp/dpkg"},
+		{Exe: "/usr/bin/bash"}, {Exe: "/usr/bin/curl"},
+	}
+	for _, evt := range untrustedWriters {
+		if isTrustedPersistenceWriter(&evt) {
+			t.Errorf("isTrustedPersistenceWriter(%+v) = true, want false", evt)
+		}
+	}
+
+	legitimateTor := []models.RuntimeEvent{
+		{Comm: "tor"}, {Comm: "tor", Exe: "/usr/bin/tor"}, {Comm: "relay", Exe: "/usr/bin/tor"},
+		{Comm: "TOR"}, {Comm: "tor", Exe: "/usr/sbin/tor (deleted)"},
+	}
+	for _, evt := range legitimateTor {
+		if !isLegitimateTorDaemon(&evt) {
+			t.Errorf("isLegitimateTorDaemon(%+v) = false, want true", evt)
+		}
+	}
+	for _, evt := range []models.RuntimeEvent{
+		{Comm: "tor", Exe: "/tmp/tor"}, {Comm: "relay", Exe: "/tmp/tor"}, {Comm: "relay"},
+	} {
+		if isLegitimateTorDaemon(&evt) {
+			t.Errorf("isLegitimateTorDaemon(%+v) = true, want false", evt)
+		}
+	}
+}
+
+func TestClassifyPersistencePathAndWritePredicate(t *testing.T) {
+	cases := []struct {
+		path  string
+		sev   models.Severity
+		mitre string
+		ok    bool
+	}{
+		{"/etc/ld.so.preload", models.SeverityCritical, "T1574.006", true},
+		{"/etc/ld.so.preload/../ld.so.preload", models.SeverityCritical, "T1574.006", true},
+		{"/etc/crontab", models.SeverityHigh, "T1053.003", true},
+		{"/etc/cron.d/job", models.SeverityHigh, "T1053.003", true},
+		{"/etc/cron.d/.job.tmp", models.SeverityHigh, "T1053.003", true},
+		{"/etc/cron.d/", "", "", false},
+		{"/etc/cron.d", "", "", false},
+		{"/etc/rc.local", models.SeverityHigh, "T1037.004", true},
+		{"/etc/systemd/system/x.service", models.SeverityHigh, "T1543.002", true},
+		{"/etc/systemd/system/.unit.tmp", models.SeverityHigh, "T1543.002", true},
+		{"/etc/systemd/system/", "", "", false},
+		{"/etc/systemd/system", "", "", false},
+		{"/etc/.ld.so.preload.tmp", "", "", false},
+		{"etc/ld.so.preload", "", "", false},
+		{"./ld.so.preload", "", "", false},
+		{"/tmp/ld.so.preload", "", "", false},
+		{"/", "", "", false},
+		{"", "", "", false},
+	}
+	for _, tc := range cases {
+		sev, mitre, ok := classifyPersistencePath(tc.path)
+		if ok != tc.ok || sev != tc.sev || mitre != tc.mitre {
+			t.Errorf("classifyPersistencePath(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.path, sev, mitre, ok, tc.sev, tc.mitre, tc.ok)
+		}
+	}
+	if !isPersistenceWritePath("/etc/ld.so.preload", OpenFlagWrOnly) {
+		t.Error("preload write path not detected")
+	}
+	if !isPersistenceWritePath("/etc/cron.d/x", OpenFlagRdWr) {
+		t.Error("cron rdwr path not detected")
+	}
+	if !isPersistenceWritePath("/etc/ld.so.preload", OpenFlagCreat) {
+		t.Error("preload creat path not detected")
+	}
+	if isPersistenceWritePath("/etc/ld.so.preload", 0) {
+		t.Error("read-only preload detected as write path")
+	}
+	if isPersistenceWritePath("/etc/ld.so.preload", OpenFlagPath|OpenFlagWrOnly) {
+		t.Error("O_PATH preload detected as write path")
+	}
+	if isPersistenceWritePath("/etc/passwd", OpenFlagWrOnly) {
+		t.Error("non-persistence path detected")
+	}
+}
+
+func TestRulePreloadPersistence(t *testing.T) {
+	writeFlags := OpenFlagWrOnly | OpenFlagCreat
+	cases := []struct {
+		name  string
+		path  string
+		flags uint32
+		kind  string
+		sev   models.Severity
+		mitre string
+	}{
+		{"preload wr", "/etc/ld.so.preload", OpenFlagWrOnly, models.RuntimeKindFileOpen, models.SeverityCritical, "T1574.006"},
+		{"preload rdwr creat", "/etc/ld.so.preload", OpenFlagRdWr | OpenFlagCreat, models.RuntimeKindFileOpen, models.SeverityCritical, "T1574.006"},
+		{"preload empty kind", "/etc/ld.so.preload", OpenFlagWrOnly, "", models.SeverityCritical, "T1574.006"},
+		{"cron", "/etc/cron.d/evil", writeFlags, models.RuntimeKindFileOpen, models.SeverityHigh, "T1053.003"},
+		{"crontab", "/etc/crontab", OpenFlagWrOnly, models.RuntimeKindFileOpen, models.SeverityHigh, "T1053.003"},
+		{"rc local", "/etc/rc.local", OpenFlagTrunc, models.RuntimeKindFileOpen, models.SeverityHigh, "T1037.004"},
+		{"systemd", "/etc/systemd/system/evil.service", OpenFlagRdWr, models.RuntimeKindFileOpen, models.SeverityHigh, "T1543.002"},
+	}
+	for _, tc := range cases {
+		evt := models.RuntimeEvent{Kind: tc.kind, Comm: "sh", Exe: "/usr/bin/sh", FilePath: tc.path, OpenFlags: tc.flags}
+		got, ok := EvaluateEvent(&evt)
+		if !ok || got.RuleID != RulePreloadPersistence {
+			t.Errorf("%s: match = (%+v, %v), want %s", tc.name, got, ok, RulePreloadPersistence)
+			continue
+		}
+		if got.Severity != tc.sev || got.MITRETechnique != tc.mitre {
+			t.Errorf("%s: metadata = (%q, %q), want (%q, %q)", tc.name, got.Severity, got.MITRETechnique, tc.sev, tc.mitre)
+		}
+		if got.Title != "Persistence file write attempt detected" {
+			t.Errorf("%s: Title = %q", tc.name, got.Title)
+		}
+		if !strings.Contains(got.Description, "syscall-entry") || !strings.Contains(got.Description, "write attempt") || !strings.Contains(got.Description, "intent") {
+			t.Errorf("%s: Description missing syscall-entry write attempt intent: %q", tc.name, got.Description)
+		}
+	}
+
+	trusted := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindFileOpen, Comm: "dpkg", Exe: "/usr/bin/dpkg", FilePath: "/etc/cron.d/job", OpenFlags: writeFlags},
+		{Kind: models.RuntimeKindFileOpen, Comm: "apt", Exe: "/usr/bin/apt", FilePath: "/etc/ld.so.preload", OpenFlags: writeFlags},
+		{Kind: models.RuntimeKindFileOpen, Comm: "apt-get", Exe: "/usr/bin/apt-get", FilePath: "/etc/systemd/system/x.service", OpenFlags: writeFlags},
+		{Kind: models.RuntimeKindFileOpen, Comm: "systemd", Exe: "/usr/lib/systemd/systemd", FilePath: "/etc/rc.local", OpenFlags: writeFlags},
+		{Kind: models.RuntimeKindFileOpen, Comm: "vulnfrog-agent", Exe: "/usr/local/bin/vulnfrog-agent", FilePath: "/etc/ld.so.preload", OpenFlags: writeFlags},
+		{Kind: models.RuntimeKindFileOpen, Comm: "rpm", Exe: "/usr/bin/rpm", FilePath: "/etc/crontab", OpenFlags: writeFlags},
+	}
+	for _, evt := range trusted {
+		if got, ok := EvaluateEvent(&evt); ok {
+			t.Errorf("trusted writer matched %q: %+v", got.RuleID, evt)
+		}
+	}
+
+	missingExe := models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, Comm: "dpkg", FilePath: "/etc/cron.d/job", OpenFlags: writeFlags}
+	if got, ok := EvaluateEvent(&missingExe); !ok || got.RuleID != RulePreloadPersistence || got.Severity != models.SeverityHigh {
+		t.Errorf("missing-Exe dpkg writer = (%+v, %v), want preload persistence high", got, ok)
+	}
+	untrustedWriter := models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, Comm: "dpkg", Exe: "/tmp/dpkg", FilePath: "/etc/cron.d/job", OpenFlags: writeFlags}
+	if got, ok := EvaluateEvent(&untrustedWriter); !ok || got.RuleID != RulePreloadPersistence {
+		t.Errorf("untrusted path dpkg writer = (%+v, %v), want preload persistence", got, ok)
+	}
+
+	negatives := []models.RuntimeEvent{
+		{Kind: models.RuntimeKindFileOpen, Comm: "bash", Exe: "/usr/bin/bash", FilePath: "/etc/ld.so.preload", OpenFlags: 0},
+		{Kind: models.RuntimeKindFileOpen, Comm: "bash", Exe: "/usr/bin/bash", FilePath: "/etc/ld.so.preload", OpenFlags: OpenFlagPath},
+		{Kind: models.RuntimeKindFileOpen, Comm: "bash", Exe: "/usr/bin/bash", FilePath: "/etc/ld.so.preload", OpenFlags: OpenFlagPath | OpenFlagWrOnly},
+		{Kind: models.RuntimeKindFileOpen, Comm: "bash", Exe: "/usr/bin/bash", FilePath: "/etc/cron.d/job", OpenFlags: OpenFlagPath | OpenFlagCreat},
+		{Kind: models.RuntimeKindExec, Comm: "bash", Exe: "/usr/bin/bash", FilePath: "/etc/ld.so.preload", OpenFlags: OpenFlagWrOnly},
+		{Kind: models.RuntimeKindFileOpen, Comm: "ld.so", Exe: "/usr/lib/ld-linux-x86-64.so.2", FilePath: "/etc/ld.so.preload", OpenFlags: 0},
+	}
+	for _, evt := range negatives {
+		if got, ok := EvaluateEvent(&evt); ok {
+			t.Errorf("negative preload fixture matched %q: %+v", got.RuleID, evt)
+		}
+	}
+}
+
+func TestRulePreloadPersistencePrecedence(t *testing.T) {
+	preload := models.RuntimeEvent{
+		Kind: models.RuntimeKindFileOpen, Comm: "sshd", Exe: "/tmp/sshd",
+		FilePath: "/etc/ld.so.preload", OpenFlags: OpenFlagWrOnly,
+	}
+	got, ok := EvaluateEvent(&preload)
+	if !ok || got.RuleID != RulePreloadPersistence || got.Severity != models.SeverityCritical {
+		t.Fatalf("preload critical primary = (%+v, %v), want %s critical", got, ok, RulePreloadPersistence)
+	}
+	matches := EvaluateAllMatchesWithAllowlist(&preload, nil)
+	if len(matches) != 2 || matches[0].RuleID != RulePreloadPersistence || matches[1].RuleID != RuleProcessMasquerade {
+		t.Fatalf("preload critical matches order = %+v, want [%s %s]", matches, RulePreloadPersistence, RuleProcessMasquerade)
+	}
+
+	high := models.RuntimeEvent{
+		Kind: models.RuntimeKindFileOpen, Comm: "sshd", Exe: "/tmp/sshd",
+		FilePath: "/etc/cron.d/evil", OpenFlags: OpenFlagWrOnly,
+	}
+	got, ok = EvaluateEvent(&high)
+	if !ok || got.RuleID != RuleProcessMasquerade || got.Severity != models.SeverityCritical {
+		t.Fatalf("high preload vs critical masquerade primary = (%+v, %v), want %s critical", got, ok, RuleProcessMasquerade)
+	}
+	matches = EvaluateAllMatchesWithAllowlist(&high, nil)
+	if len(matches) != 2 || matches[0].RuleID != RuleProcessMasquerade || matches[1].RuleID != RulePreloadPersistence || matches[1].Severity != models.SeverityHigh || matches[1].MITRETechnique != "T1053.003" {
+		t.Fatalf("high preload matches order = %+v, want [%s critical %s high T1053.003]", matches, RuleProcessMasquerade, RulePreloadPersistence)
+	}
+}
+
+func TestRulePreloadPersistenceBoundaryAndTmpRename(t *testing.T) {
+	writeFlags := OpenFlagWrOnly
+	path63 := "/etc/systemd/system/" + strings.Repeat("a", 43)
+	if len(path63) != 63 {
+		t.Fatalf("fixture path length = %d, want 63", len(path63))
+	}
+	evt63 := models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, Comm: "sh", Exe: "/usr/bin/sh", FilePath: path63, OpenFlags: writeFlags}
+	if got, ok := EvaluateEvent(&evt63); !ok || got.RuleID != RulePreloadPersistence || got.Severity != models.SeverityHigh || got.MITRETechnique != "T1543.002" {
+		t.Errorf("63-byte systemd path = (%+v, %v), want preload persistence high T1543.002", got, ok)
+	}
+	for _, p := range []string{"/etc/cron.d/.job.tmp", "/etc/systemd/system/.unit.tmp"} {
+		evt := models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, Comm: "sh", Exe: "/usr/bin/sh", FilePath: p, OpenFlags: writeFlags}
+		if got, ok := EvaluateEvent(&evt); !ok || got.RuleID != RulePreloadPersistence || got.Severity != models.SeverityHigh {
+			t.Errorf("atomic temp path %q = (%+v, %v), want preload persistence high", p, got, ok)
+		}
+	}
+	for _, p := range []string{"/etc/.ld.so.preload.tmp", "/etc/ld.so.preload.tmp"} {
+		evt := models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, Comm: "sh", Exe: "/usr/bin/sh", FilePath: p, OpenFlags: writeFlags}
+		if got, ok := EvaluateEvent(&evt); ok {
+			t.Errorf("temp path %q matched %q, want FIM-only coverage", p, got.RuleID)
+		}
+	}
+	for _, p := range []string{"etc/ld.so.preload", "./ld.so.preload", "etc/cron.d/job"} {
+		evt := models.RuntimeEvent{Kind: models.RuntimeKindFileOpen, Comm: "sh", Exe: "/usr/bin/sh", FilePath: p, OpenFlags: writeFlags}
+		if got, ok := EvaluateEvent(&evt); ok {
+			t.Errorf("relative path %q matched %q, want no absolute classification", p, got.RuleID)
+		}
+	}
+}
+
+func TestEvaluateAllMatchesWithAllowlistOrderAndNonMutation(t *testing.T) {
+	if got := EvaluateAllMatchesWithAllowlist(nil, nil); got != nil {
+		t.Fatalf("nil event matches = %+v", got)
+	}
+	orig := models.RuntimeEvent{
+		Kind:           models.RuntimeKindFileOpen,
+		Comm:           "sshd",
+		Exe:            "/tmp/sshd",
+		FilePath:       "/etc/shadow",
+		Severity:       models.SeverityInfo,
+		RuleID:         "preexisting",
+		RuleTitle:      "pre",
+		MITRETechnique: "T0000",
+	}
+	evt := orig
+	matches := EvaluateAllMatchesWithAllowlist(&evt, nil)
+	if len(matches) != 2 || matches[0].RuleID != RuleProcessMasquerade || matches[1].RuleID != RuleCredentialAccess {
+		t.Fatalf("matches = %+v, want [%s %s]", matches, RuleProcessMasquerade, RuleCredentialAccess)
+	}
+	if matches[0].Severity != models.SeverityCritical || matches[1].Severity != models.SeverityHigh {
+		t.Errorf("match severities = (%q, %q), want critical, high", matches[0].Severity, matches[1].Severity)
+	}
+	if evt != orig {
+		t.Errorf("EvaluateAllMatchesWithAllowlist mutated event: %+v", evt)
+	}
+
+	unscoped := orig
+	if got := EvaluateAllMatchesWithAllowlist(&unscoped, []string{"sshd"}); len(got) != 0 {
+		t.Errorf("unscoped allowlist matches = %+v, want none", got)
+	}
+	if unscoped != orig {
+		t.Errorf("unscoped allowlist mutated event: %+v", unscoped)
+	}
+	scoped := orig
+	if got := EvaluateAllMatchesWithAllowlist(&scoped, []string{RuleProcessMasquerade + ":/tmp/sshd"}); len(got) != 1 || got[0].RuleID != RuleCredentialAccess {
+		t.Errorf("scoped masquerade allowlist matches = %+v, want only %s", got, RuleCredentialAccess)
+	}
+	if scoped != orig {
+		t.Errorf("scoped allowlist mutated event: %+v", scoped)
+	}
+	scopedCred := orig
+	if got := EvaluateAllMatchesWithAllowlist(&scopedCred, []string{RuleCredentialAccess + ":/etc/shadow"}); len(got) != 1 || got[0].RuleID != RuleProcessMasquerade {
+		t.Errorf("scoped credential allowlist matches = %+v, want only %s", got, RuleProcessMasquerade)
+	}
+
+	off := models.RuntimeEvent{Kind: models.RuntimeKindExec, Comm: "kworker/0:1", Exe: "/tmp/nmap"}
+	matches = EvaluateAllMatchesWithAllowlist(&off, nil)
+	if len(matches) != 2 || matches[0].RuleID != RuleProcessMasquerade || matches[1].RuleID != RuleOffensiveTooling {
+		t.Fatalf("critical tier order = %+v, want [%s %s]", matches, RuleProcessMasquerade, RuleOffensiveTooling)
 	}
 }

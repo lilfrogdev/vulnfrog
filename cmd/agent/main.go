@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -59,6 +60,12 @@ var (
 	retryJitterUnitFn  = cryptoJitterUnit
 	scheduleIdentityFn = defaultScheduleIdentity
 	agentNowFn         = time.Now
+
+	runtimeUrgentMinSpacing    = 2 * time.Second
+	runtimeDispatchTimeout     = 15 * time.Second
+	runtimeDispatchMaxAttempts = 6
+	runtimeFinalDrainTimeout   = 3 * time.Second
+	stopRuntimeSensorFn        = func(s *ebpf.Sensor) error { return s.Stop() }
 )
 
 func main() {
@@ -1292,22 +1299,7 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	}
 	if cfg.EBPFEnabled && sensorStatus.Active {
 		wg.Go(func() {
-			var cooldown retryCooldown
-			runTicksWithPhase(ctx, cfg.RuntimeInterval, deterministicPhaseOffset(scheduleID, "runtime", cfg.RuntimeInterval), func() {
-				if cooldown.active(agentNowFn()) {
-					return
-				}
-				err := shipRuntimeEvents(ctx, sensor, client, cfg.NodePosture)
-				cooldown.record(agentNowFn(), err, retryJitterUnitFn())
-				if err != nil {
-					log.Printf("runtime events: %v", err)
-				}
-			})
-			flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			if err := shipRuntimeEvents(flushCtx, sensor, client, cfg.NodePosture); err != nil {
-				log.Printf("runtime flush: %v", err)
-			}
+			runRuntimeShipper(ctx, sensor, client, cfg.RuntimeInterval, deterministicPhaseOffset(scheduleID, "runtime", cfg.RuntimeInterval), cfg.NodePosture)
 		})
 	}
 	wg.Wait()
@@ -1710,6 +1702,27 @@ func (c *retryCooldown) record(now time.Time, err error, jitterUnit float64) {
 	}
 }
 
+type runtimeBackoff struct {
+	failures int
+	until    time.Time
+}
+
+func (b *runtimeBackoff) active(now time.Time) bool {
+	return !b.until.IsZero() && now.Before(b.until)
+}
+
+func (b *runtimeBackoff) record(now time.Time, err error, jitterUnit float64) {
+	if err == nil {
+		b.failures = 0
+		b.until = time.Time{}
+		return
+	}
+	b.until = now.Add(retryBackoffDelay(b.failures, err, jitterUnit))
+	if b.failures < 6 {
+		b.failures++
+	}
+}
+
 func pairPollRetryDelay(attempt int, interval time.Duration, err error, jitterUnit float64) time.Duration {
 	return max(interval, retryBackoffDelay(attempt, err, jitterUnit))
 }
@@ -1826,30 +1839,317 @@ func shipLogEvents(ctx context.Context, client *Client, events []models.Security
 	return err
 }
 
+type runtimeShipperState struct {
+	maxBatchEvents int
+}
+
+var errRuntimeDispatchBudgetExhausted = errors.New("runtime dispatch attempt budget exhausted")
+
+func newRuntimeShipperState() *runtimeShipperState {
+	return &runtimeShipperState{maxBatchEvents: max(1, maxTelemetryBatchEvents)}
+}
+
+func (s *runtimeShipperState) batchLimit() int {
+	if s == nil || s.maxBatchEvents < 1 {
+		return max(1, maxTelemetryBatchEvents)
+	}
+	return s.maxBatchEvents
+}
+
+func (s *runtimeShipperState) onSplit413(batchSize int) {
+	if s == nil {
+		return
+	}
+	next := max(1, batchSize/2)
+	if current := s.batchLimit(); next > current {
+		next = current
+	}
+	s.maxBatchEvents = next
+}
+
+func (s *runtimeShipperState) onCleanSuccess() {
+	if s == nil {
+		return
+	}
+	next := s.batchLimit() * 2
+	if limit := max(1, maxTelemetryBatchEvents); next > limit {
+		next = limit
+	}
+	if next < 1 {
+		next = 1
+	}
+	s.maxBatchEvents = next
+}
+
+func runRuntimeShipper(ctx context.Context, sensor *ebpf.Sensor, client *Client, interval, phase time.Duration, nodePosture bool) {
+	start := agentNowFn()
+	state := newRuntimeShipperState()
+	var backoff runtimeBackoff
+	var lastUrgentShip time.Time
+
+	var periodicTimer *time.Timer
+	var periodicTimerC <-chan time.Time
+	var nextPeriodic time.Time
+	if interval > 0 {
+		nextPeriodic = start.Add(initialTickDelay(interval, phase))
+		now := agentNowFn()
+		periodicTimer = time.NewTimer(max(time.Duration(0), nextPeriodic.Sub(now)))
+		periodicTimerC = periodicTimer.C
+	}
+	stopPeriodicTimer := func() {
+		if periodicTimer != nil {
+			periodicTimer.Stop()
+			periodicTimer = nil
+			periodicTimerC = nil
+		}
+	}
+	var urgentTimer *time.Timer
+	var urgentTimerC <-chan time.Time
+	stopUrgentTimer := func() {
+		if urgentTimer != nil {
+			urgentTimer.Stop()
+			urgentTimer = nil
+		}
+		urgentTimerC = nil
+	}
+	eligibleAt := func() time.Time {
+		eligible := backoff.until
+		if !lastUrgentShip.IsZero() {
+			if spacing := lastUrgentShip.Add(runtimeUrgentMinSpacing); spacing.After(eligible) {
+				eligible = spacing
+			}
+		}
+		return eligible
+	}
+	armUrgentTimer := func(now time.Time) {
+		if !sensor.HasPendingUrgent() {
+			stopUrgentTimer()
+			return
+		}
+		delay := eligibleAt().Sub(now)
+		if delay < 0 {
+			delay = 0
+		}
+		if urgentTimer == nil {
+			urgentTimer = time.NewTimer(delay)
+			urgentTimerC = urgentTimer.C
+			return
+		}
+		if !urgentTimer.Stop() {
+			select {
+			case <-urgentTimer.C:
+			default:
+			}
+		}
+		urgentTimer.Reset(delay)
+		urgentTimerC = urgentTimer.C
+	}
+	ship := func(now time.Time) {
+		err := shipRuntimeEventsWithState(ctx, sensor, client, state, nodePosture)
+		backoff.record(agentNowFn(), err, retryJitterUnitFn())
+		if err != nil {
+			log.Printf("runtime events: %v", err)
+		}
+	}
+	defer func() {
+		stopPeriodicTimer()
+		stopUrgentTimer()
+	}()
+	armUrgentTimer(agentNowFn())
+	for {
+		select {
+		case <-ctx.Done():
+			stopPeriodicTimer()
+			stopUrgentTimer()
+			_ = stopRuntimeSensorFn(sensor)
+			flushCtx, cancel := context.WithTimeout(context.Background(), runtimeFinalDrainTimeout)
+			err := shipRuntimeEventsWithState(flushCtx, sensor, client, state, nodePosture)
+			cancel()
+			if err != nil {
+				log.Printf("runtime flush: %v", err)
+			}
+			return
+		case <-periodicTimerC:
+			now := agentNowFn()
+			for !nextPeriodic.After(now) {
+				nextPeriodic = nextPeriodic.Add(interval)
+			}
+			if periodicTimer != nil {
+				periodicTimer.Reset(max(time.Duration(0), nextPeriodic.Sub(now)))
+				periodicTimerC = periodicTimer.C
+			}
+			if !backoff.active(now) {
+				ship(now)
+			}
+			armUrgentTimer(agentNowFn())
+		case <-sensor.UrgentNotify():
+			now := agentNowFn()
+			if sensor.HasPendingUrgent() && !now.Before(eligibleAt()) {
+				lastUrgentShip = now
+				ship(now)
+			}
+			armUrgentTimer(agentNowFn())
+		case <-urgentTimerC:
+			urgentTimer = nil
+			urgentTimerC = nil
+			now := agentNowFn()
+			if sensor.HasPendingUrgent() && !now.Before(eligibleAt()) {
+				lastUrgentShip = now
+				ship(now)
+			}
+			armUrgentTimer(agentNowFn())
+		}
+	}
+}
+
+func sendRuntimeBatchOnce(ctx context.Context, client *Client, payload rawRequest) error {
+	body, _, err := gzipJSON(runtimePath, payload)
+	if err != nil {
+		return err
+	}
+	var resp RuntimeResponse
+	return client.sendWithTimeout(ctx, http.MethodPost, runtimePath, true, bytes.NewReader(body.Bytes()), "gzip", eventSubmitTimeout, &resp)
+}
+
 func shipRuntimeEvents(ctx context.Context, sensor *ebpf.Sensor, client *Client, nodePosture ...bool) error {
+	return shipRuntimeEventsWithState(ctx, sensor, client, newRuntimeShipperState(), nodePosture...)
+}
+
+func shipRuntimeEventsWithState(ctx context.Context, sensor *ebpf.Sensor, client *Client, state *runtimeShipperState, nodePosture ...bool) error {
+	if state == nil {
+		state = newRuntimeShipperState()
+	}
+	if state.maxBatchEvents < 1 {
+		state.maxBatchEvents = max(1, maxTelemetryBatchEvents)
+	}
 	stripArgs := len(nodePosture) > 0 && nodePosture[0]
 	events := sensor.DrainEvents()
+	if len(events) == 0 {
+		return nil
+	}
 	if stripArgs {
 		for i := range events {
 			events[i].Args = ""
 		}
 	}
-	batches := partitionTelemetryBatches(ctx, events, func(e *models.RuntimeEvent) bool {
+	dispatchCtx, cancel := context.WithTimeout(ctx, runtimeDispatchTimeout)
+	defer cancel()
+	hadDrop := false
+	recordDrop := func(n int64) {
+		hadDrop = true
+		sensor.RecordDeliveryDropped(n)
+	}
+	batches := partitionTelemetryBatchesWithLimit(dispatchCtx, events, state.maxBatchEvents, func(e *models.RuntimeEvent) bool {
 		if stripArgs {
 			e.Args = ""
 		}
 		return shortenTelemetry(&e.Args, &e.Exe, &e.FilePath)
-	}, sensor.RecordDeliveryDropped)
-	remaining, err := shipTelemetry(ctx, batches, func(batch []encodedEvent[models.RuntimeEvent]) error {
-		_, err := submitWithRetry[RuntimeResponse](ctx, client, runtimePath, rawTelemetry(batch), eventSubmitTimeout)
-		return err
-	}, sensor.RecordDeliveryDropped)
-	for _, batch := range remaining {
-		for _, event := range batch {
-			sensor.Enqueue(event.value)
+	}, recordDrop)
+
+	attemptsRemaining := runtimeDispatchMaxAttempts
+	queue := batches
+	had413 := false
+	retryIndex := 0
+	var dispatchErr error
+
+	for len(queue) > 0 {
+		batch := queue[0]
+		queue = queue[1:]
+		if len(batch) == 0 {
+			continue
 		}
+		if dispatchCtx.Err() != nil {
+			if ctx.Err() != nil {
+				dispatchErr = ctx.Err()
+			} else {
+				dispatchErr = dispatchCtx.Err()
+			}
+			queue = append([][]encodedEvent[models.RuntimeEvent]{batch}, queue...)
+			break
+		}
+		if attemptsRemaining <= 0 {
+			if dispatchErr == nil {
+				dispatchErr = errRuntimeDispatchBudgetExhausted
+			}
+			queue = append([][]encodedEvent[models.RuntimeEvent]{batch}, queue...)
+			break
+		}
+		attemptsRemaining--
+		err := sendRuntimeBatchOnce(dispatchCtx, client, rawTelemetry(batch))
+		if err == nil {
+			retryIndex = 0
+			continue
+		}
+		var statusErr *apiStatusError
+		if errors.As(err, &statusErr) {
+			switch statusErr.StatusCode {
+			case http.StatusRequestEntityTooLarge:
+				had413 = true
+				if len(batch) > 1 {
+					state.onSplit413(len(batch))
+					mid := len(batch) / 2
+					queue = append([][]encodedEvent[models.RuntimeEvent]{batch[:mid], batch[mid:]}, queue...)
+					retryIndex = 0
+					continue
+				}
+				log.Printf("dropping %d oversized %T event: HTTP %d", len(batch), batch[0].value, statusErr.StatusCode)
+				recordDrop(int64(len(batch)))
+				continue
+			case http.StatusBadRequest, http.StatusUnprocessableEntity:
+				log.Printf("dropping %d %T events: HTTP %d", len(batch), batch[0].value, statusErr.StatusCode)
+				recordDrop(int64(len(batch)))
+				continue
+			}
+		}
+		if isRetryable(err) && attemptsRemaining > 0 && dispatchCtx.Err() == nil {
+			delay := retryBackoffDelay(retryIndex, err, retryJitterUnitFn())
+			retryIndex++
+			queue = append([][]encodedEvent[models.RuntimeEvent]{batch}, queue...)
+			if deadline, ok := dispatchCtx.Deadline(); ok && agentNowFn().Add(delay).After(deadline) {
+				if ctx.Err() != nil {
+					dispatchErr = ctx.Err()
+				} else {
+					dispatchErr = err
+				}
+				break
+			}
+			if sleepErr := waitRetryDelay(dispatchCtx, nil, delay); sleepErr != nil {
+				if ctx.Err() != nil {
+					dispatchErr = ctx.Err()
+				} else {
+					dispatchErr = err
+				}
+				break
+			}
+			continue
+		}
+		dispatchErr = err
+		queue = append([][]encodedEvent[models.RuntimeEvent]{batch}, queue...)
+		break
 	}
-	return err
+
+	if len(queue) > 0 {
+		unsent := make([]models.RuntimeEvent, 0)
+		for _, batch := range queue {
+			for _, item := range batch {
+				unsent = append(unsent, item.value)
+			}
+		}
+		sensor.RequeueFailed(unsent)
+	}
+	if dispatchErr != nil {
+		return dispatchErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := dispatchCtx.Err(); err != nil {
+		return err
+	}
+	if !had413 && !hadDrop && len(batches) > 0 {
+		state.onCleanSuccess()
+	}
+	return nil
 }
 
 func shortenTelemetry(fields ...*string) bool {
@@ -1888,7 +2188,14 @@ func rawTelemetry[T any](batch []encodedEvent[T]) rawRequest {
 }
 
 func partitionTelemetryBatches[T any](ctx context.Context, events []T, shrink func(*T) bool, drop func(int64)) [][]encodedEvent[T] {
+	return partitionTelemetryBatchesWithLimit(ctx, events, maxTelemetryBatchEvents, shrink, drop)
+}
+
+func partitionTelemetryBatchesWithLimit[T any](ctx context.Context, events []T, maxEvents int, shrink func(*T) bool, drop func(int64)) [][]encodedEvent[T] {
 	const wrapper = len(`{"events":[]}`) + 1
+	if maxEvents < 1 {
+		maxEvents = 1
+	}
 	var batches [][]encodedEvent[T]
 	var batch []encodedEvent[T]
 	size := wrapper
@@ -1912,7 +2219,7 @@ func partitionTelemetryBatches[T any](ctx context.Context, events []T, shrink fu
 			drop(1)
 			continue
 		}
-		if len(batch) > 0 && (len(batch) >= maxTelemetryBatchEvents || size+1+len(raw) > maxTelemetryBatchBytes) {
+		if len(batch) > 0 && (len(batch) >= maxEvents || size+1+len(raw) > maxTelemetryBatchBytes) {
 			batches = append(batches, batch)
 			batch = nil
 			size = wrapper

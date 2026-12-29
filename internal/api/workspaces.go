@@ -173,7 +173,16 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, p
 			writeError(w, http.StatusInternalServerError, "unable to delete workspace")
 			return
 		}
+		unlockAll, err := s.acquireAllHostWriteLocks(ctx)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "request canceled")
+			return
+		}
 		res, err := s.store.DeleteWorkspaceWithAudit(ctx, target.ID, auditParams)
+		if err == nil && s.behavioral != nil {
+			s.behavioral.ResetWorkspace(target.ID)
+		}
+		unlockAll()
 		if errors.Is(err, store.ErrAuditWorkspaceNotFound) {
 			excluded[auditWS] = struct{}{}
 			continue
@@ -308,6 +317,9 @@ func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.
 		return
 	}
 	err = s.store.MoveHost(ctx, p.WorkspaceID, target.ID, hostID)
+	if err == nil && p.WorkspaceID != target.ID && s.behavioral != nil {
+		s.behavioral.ResetHost(hostID)
+	}
 	unlockHost()
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
