@@ -172,6 +172,19 @@ export const guideGroups = [
     },
   ]),
   filesGuide(
+    "release-requirements",
+    "Release Requirements",
+    "Codified release gates for scope, review, invariants, verification, supply chain, and honesty.",
+    ShieldCheck,
+    [
+      {
+        file: "RELEASE_REQUIREMENTS.md",
+        title: "Release Requirements",
+        sections: [],
+      },
+    ],
+  ),
+  filesGuide(
     "remediation",
     "Remediation",
     "Track remediation cases, fresh verification, and ECDSA P-256 signed proofs.",

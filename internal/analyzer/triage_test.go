@@ -597,11 +597,11 @@ func TestTriageZeroDay(t *testing.T) {
 
 	t.Run("package version_lt", func(t *testing.T) {
 		facts := models.SnapshotFacts{
-			Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+			Packages: []models.PackageInfo{{Name: "nginx", Version: "1.24.0", Ecosystem: "Ubuntu", Manager: "dpkg"}},
 			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Process: "nginx", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 		}
-		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Package: "openssl", VersionLT: "3.0.13"}, []TriageHostInput{hostInput("zero-package", facts)})
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Package: "nginx", VersionLT: "1.25.0"}, []TriageHostInput{hostInput("zero-package", facts)})
 		if err != nil {
 			t.Fatalf("Evaluate error: %v", err)
 		}
@@ -727,12 +727,12 @@ func TestTriageValidationAndFallback(t *testing.T) {
 	}
 
 	facts := models.SnapshotFacts{
-		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+		Packages: []models.PackageInfo{{Name: "nginx", Version: "1.24.0", Ecosystem: "Ubuntu", Manager: "dpkg"}},
 		Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Process: "nginx", Public: true}},
 		Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 	}
 	response, err := fetcherEngine.Evaluate(context.Background(), models.TriageRequest{
-		CVEID: "CVE-2025-0001", Package: "openssl", VersionLT: "3.0.13",
+		CVEID: "CVE-2025-0001", Package: "nginx", VersionLT: "1.25.0",
 	}, []TriageHostInput{hostInput("fallback", facts)})
 	if err != nil {
 		t.Fatalf("fallback Evaluate error: %v", err)
@@ -2019,4 +2019,139 @@ func TestTriageAliasMatchingRespectsEcosystemAndVersionLTPreservesUnqualified(t 
 	if got := mixedResp.Hosts[0]; got.Verdict == models.VerdictNotAffected || len(got.MatchedAssets) == 0 {
 		t.Fatalf("VersionLT override dropped unqualified range: %+v", got)
 	}
+}
+
+func TestEvaluateVersionRangesCaseSensitiveExactVersions(t *testing.T) {
+	ranges := []versionRange{{versions: []string{"1.0+A"}}}
+	status, _, _ := evaluateVersionRanges(ranges, "1.0+A")
+	if status != versionAffected {
+		t.Fatalf("exact version status = %v, want affected", status)
+	}
+	status, _, _ = evaluateVersionRanges(ranges, "1.0+a")
+	if status != versionNotAffected {
+		t.Fatalf("case-mismatched version status = %v, want not affected", status)
+	}
+}
+
+func TestTriageStandaloneDockerServiceAndPackageGuard(t *testing.T) {
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true})
+
+	t.Run("docker package CLI does not match daemon", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Packages: []models.PackageInfo{{Name: "docker.io", Version: "24.0", Ecosystem: "Ubuntu", Manager: "dpkg", Arch: "amd64"}},
+			Services: []models.ServiceInfo{{Unit: "docker.service", ActiveState: "active", Process: "dockerd"}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 2375, Process: "dockerd", Public: true}},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Package: "docker", VersionLT: "99.0"}, []TriageHostInput{hostInput("docker-pkg", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		if response.Hosts[0].Verdict != models.VerdictNotAffected || len(response.Hosts[0].MatchedAssets) != 0 {
+			t.Fatalf("docker CLI package matched daemon: verdict=%s assets=%+v", response.Hosts[0].Verdict, response.Hosts[0].MatchedAssets)
+		}
+	})
+
+	t.Run("standalone docker service active internal", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Services:  []models.ServiceInfo{{Unit: "docker.service", ActiveState: "active", Process: "dockerd"}},
+			Processes: []models.ProcessInfo{{PID: 100, Comm: "dockerd"}},
+			Firewall:  models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+		}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Service: "docker"}, []TriageHostInput{hostInput("docker-service-internal", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		result := response.Hosts[0]
+		if result.Verdict != models.VerdictInternalOnly || !hasAssetKind(result.MatchedAssets, "service") {
+			t.Fatalf("docker service verdict=%s assets=%+v, want internal_only service", result.Verdict, result.MatchedAssets)
+		}
+	})
+
+	t.Run("standalone docker service exposed", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Services:  []models.ServiceInfo{{Unit: "docker.service", ActiveState: "active", Process: "dockerd"}},
+			Processes: []models.ProcessInfo{{PID: 100, Comm: "dockerd"}},
+			Ports:     []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 2375, Process: "dockerd", Public: true}},
+			Firewall:  models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Service: "docker"}, []TriageHostInput{hostInput("docker-service-exposed", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		result := response.Hosts[0]
+		if result.Verdict != models.VerdictExploitableNow {
+			t.Fatalf("docker service verdict=%s, want exploitable_now (%v)", result.Verdict, result.Reasons)
+		}
+	})
+
+	t.Run("docker-proxy is not docker daemon", func(t *testing.T) {
+		facts := models.SnapshotFacts{
+			Services:  []models.ServiceInfo{{Unit: "docker.service", ActiveState: "active", Process: "dockerd"}},
+			Processes: []models.ProcessInfo{{PID: 100, Comm: "dockerd"}},
+			Ports:     []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "docker-proxy", ContainerName: "web", Public: true}},
+			Firewall:  models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+		}
+		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Service: "docker"}, []TriageHostInput{hostInput("docker-proxy-internal", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		result := response.Hosts[0]
+		if result.Verdict != models.VerdictInternalOnly {
+			t.Fatalf("docker-proxy verdict=%s, want internal_only (%v)", result.Verdict, result.Reasons)
+		}
+	})
+}
+
+func TestTriageRejectsConflictingAndAmbiguousContainerSockets(t *testing.T) {
+	engine := NewTriageEngine(TriageOptions{OfflineOnly: true})
+	request := models.TriageRequest{Package: "openssl", VersionLT: "3.0.13"}
+	baseFacts := func(containers []models.DockerContainer, containerID, containerName string, socket models.ListeningSocket) models.SnapshotFacts {
+		return models.SnapshotFacts{
+			ContainerPackages: []models.ContainerPackageInfo{{
+				ContainerID: containerID, ContainerName: containerName, Image: "ubuntu:24.04",
+				Name: "openssl", Version: "3.0.12", Ecosystem: "Ubuntu", Manager: "dpkg",
+			}},
+			Docker:   models.DockerPosture{Available: true, Containers: containers},
+			Ports:    []models.ListeningSocket{socket},
+			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+		}
+	}
+	t.Run("conflicting id and name", func(t *testing.T) {
+		containers := []models.DockerContainer{
+			{ID: "web1234567890abcdef", Name: "web", Image: "ubuntu:24.04", State: "running"},
+			{ID: "other1234567890abcdef", Name: "other", Image: "ubuntu:24.04", State: "running"},
+		}
+		socket := models.ListeningSocket{
+			Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "nginx", Public: true,
+			ContainerID: "web1234567890abcdef", ContainerName: "other",
+		}
+		facts := baseFacts(containers, "web1234567890abcdef", "web", socket)
+		response, err := engine.Evaluate(context.Background(), request, []TriageHostInput{hostInput("conflict-socket", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		if response.Hosts[0].Verdict == models.VerdictExploitableNow {
+			t.Fatalf("conflicting socket promoted to exploitable_now (%v)", response.Hosts[0].Reasons)
+		}
+	})
+
+	t.Run("ambiguous id prefix", func(t *testing.T) {
+		containers := []models.DockerContainer{
+			{ID: "abcdef111111", Name: "one", Image: "ubuntu:24.04", State: "running"},
+			{ID: "abcdef222222", Name: "two", Image: "ubuntu:24.04", State: "running"},
+		}
+		socket := models.ListeningSocket{
+			Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Process: "nginx", Public: true,
+			ContainerID: "abcdef",
+		}
+		facts := baseFacts(containers, "abcdef111111", "one", socket)
+		response, err := engine.Evaluate(context.Background(), request, []TriageHostInput{hostInput("ambiguous-socket", facts)})
+		if err != nil {
+			t.Fatalf("Evaluate error: %v", err)
+		}
+		if response.Hosts[0].Verdict == models.VerdictExploitableNow {
+			t.Fatalf("ambiguous socket promoted to exploitable_now (%v)", response.Hosts[0].Reasons)
+		}
+	})
 }

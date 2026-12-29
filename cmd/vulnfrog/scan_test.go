@@ -3105,3 +3105,590 @@ func TestCmdScanReadsPolicyFileOnce(t *testing.T) {
 		t.Fatalf("policy file was not removed during collect: %v", err)
 	}
 }
+
+func TestSecurityBriefAttackPathSixtyCVEsCappedAtThree(t *testing.T) {
+	nodes := []models.GraphNode{
+		{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+		{ID: "host", Kind: models.GraphNodeHost, Label: "web-01"},
+		{ID: "pkg", Kind: models.GraphNodePackage, Label: "openssl"},
+	}
+	edges := []models.GraphEdge{
+		{From: "internet", To: "host", Relation: models.GraphEdgeExposes},
+		{From: "host", To: "pkg", Relation: models.GraphEdgeDependsOn},
+	}
+	cveIDs := make([]string, 0, 60)
+	for i := 1; i <= 60; i++ {
+		label := fmt.Sprintf("CVE-2026-%04d", i)
+		cveIDs = append(cveIDs, label)
+		node := models.GraphNode{
+			ID:       "cve:" + label,
+			Kind:     models.GraphNodeCVE,
+			Label:    label,
+			Severity: models.SeverityMedium,
+			Metadata: map[string]any{"epss_score": 0.01},
+		}
+		switch label {
+		case "CVE-2026-0042":
+			node.Severity = models.SeverityHigh
+			node.Metadata = map[string]any{"kev": true, "epss_score": 0.90}
+		case "CVE-2026-0050":
+			node.Severity = models.SeverityHigh
+			node.Metadata = map[string]any{"kev": true, "epss_score": 0.10}
+		case "CVE-2026-0007":
+			node.Severity = models.SeverityCritical
+			node.Metadata = map[string]any{"epss_score": 0.99}
+		}
+		nodes = append(nodes, node)
+		edges = append(edges, models.GraphEdge{From: "pkg", To: node.ID, Relation: models.GraphEdgeVulnerableTo})
+	}
+	brief := BuildSecurityBrief(SecurityBriefInput{
+		Hostname: "sixty-host",
+		Mode:     "local",
+		Explanation: models.HostRiskExplanation{
+			Hostname: "sixty-host",
+			AttackPaths: []models.AttackPath{{
+				Severity: models.SeverityCritical, Score: 90,
+				Title: "Internet-exposed package vulnerabilities", Summary: "web-01 is exposed",
+				BlastRadius: "hypothetical blast", Nodes: nodes, Edges: edges,
+			}},
+		},
+	})
+	if len(brief.TopRisks) != 1 {
+		t.Fatalf("top risks = %d, want 1", len(brief.TopRisks))
+	}
+	risk := brief.TopRisks[0]
+	topThree := map[string]bool{"CVE-2026-0042": true, "CVE-2026-0050": true, "CVE-2026-0007": true}
+	wantSegment := "cves CVE-2026-0042, CVE-2026-0050, CVE-2026-0007 (+57 more)"
+	if !strings.Contains(risk.Evidence, wantSegment) {
+		t.Fatalf("evidence = %q, want %q", risk.Evidence, wantSegment)
+	}
+	if strings.Contains(risk.Evidence, "hypothetical blast") {
+		t.Fatalf("evidence used blast radius fallback: %q", risk.Evidence)
+	}
+	if !reflect.DeepEqual(risk.CVEIDs, cveIDs) {
+		t.Fatalf("risk CVEIDs = %v, want all 60 in original order", risk.CVEIDs)
+	}
+	encoded, err := json.Marshal(brief)
+	if err != nil {
+		t.Fatalf("marshal brief: %v", err)
+	}
+	var decoded SecurityBrief
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("unmarshal brief: %v", err)
+	}
+	if len(decoded.TopRisks) != 1 || !reflect.DeepEqual(decoded.TopRisks[0].CVEIDs, cveIDs) {
+		t.Fatalf("json CVEIDs = %v, want all 60 in original order", decoded.TopRisks)
+	}
+	var rendered bytes.Buffer
+	RenderSecurityBrief(&rendered, brief, false)
+	output := rendered.String()
+	if !strings.Contains(output, wantSegment) {
+		t.Fatalf("rendered brief missing capped segment:\n%s", output)
+	}
+	for id := range topThree {
+		if got := strings.Count(output, id); got != 1 {
+			t.Fatalf("top CVE %s appears %d times in rendered brief, want 1:\n%s", id, got, output)
+		}
+	}
+	for _, id := range cveIDs {
+		if topThree[id] {
+			continue
+		}
+		if strings.Contains(output, id) {
+			t.Fatalf("unranked CVE %s leaked into rendered brief:\n%s", id, output)
+		}
+	}
+}
+
+func TestSecurityBriefAttackPathDuplicateCVENodes(t *testing.T) {
+	nodes := []models.GraphNode{
+		{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+		{ID: "host", Kind: models.GraphNodeHost, Label: "web-01"},
+		{ID: "pkg", Kind: models.GraphNodePackage, Label: "openssl"},
+		{ID: "cve:0001", Kind: models.GraphNodeCVE, Label: "CVE-2026-0001", Severity: models.SeverityMedium, Metadata: map[string]any{"epss_score": 0.10}},
+		{ID: "cve:0002", Kind: models.GraphNodeCVE, Label: "CVE-2026-0002", Severity: models.SeverityHigh, Metadata: map[string]any{"epss_score": 0.50}},
+		{ID: "cve:0001", Kind: models.GraphNodeCVE, Label: "CVE-2026-0001", Severity: models.SeverityCritical, Metadata: map[string]any{"epss_score": 0.20}},
+		{ID: "cve:0003a", Kind: models.GraphNodeCVE, Label: "CVE-2026-0003", Severity: models.SeverityLow, Metadata: map[string]any{}},
+		{ID: "cve:0004a", Kind: models.GraphNodeCVE, Label: "CVE-2026-0004", Severity: models.SeverityCritical, Metadata: map[string]any{"epss_score": 0.90}},
+		{ID: "cve:0003b", Kind: models.GraphNodeCVE, Label: "CVE-2026-0003", Severity: models.SeverityLow, Metadata: map[string]any{"kev": "YES"}},
+		{ID: "cve:0004b", Kind: models.GraphNodeCVE, Label: "CVE-2026-0004", Severity: models.SeverityCritical, Metadata: map[string]any{"epss_score": "0.95"}},
+	}
+	originalOrder := []string{
+		"CVE-2026-0001", "CVE-2026-0002", "CVE-2026-0001", "CVE-2026-0003",
+		"CVE-2026-0004", "CVE-2026-0003", "CVE-2026-0004",
+	}
+	brief := BuildSecurityBrief(SecurityBriefInput{
+		Hostname: "duplicate-host",
+		Mode:     "local",
+		Explanation: models.HostRiskExplanation{
+			Hostname: "duplicate-host",
+			AttackPaths: []models.AttackPath{{
+				Severity: models.SeverityCritical, Score: 90,
+				Title: "Internet-exposed package vulnerabilities", Summary: "web-01 is exposed",
+				BlastRadius: "blast", Nodes: nodes,
+			}},
+		},
+	})
+	if len(brief.TopRisks) != 1 {
+		t.Fatalf("top risks = %d, want 1", len(brief.TopRisks))
+	}
+	risk := brief.TopRisks[0]
+	wantSegment := "cves CVE-2026-0003, CVE-2026-0004, CVE-2026-0001 (+1 more)"
+	if !strings.Contains(risk.Evidence, wantSegment) {
+		t.Fatalf("evidence = %q, want deduplicated merged ranking %q", risk.Evidence, wantSegment)
+	}
+	if !reflect.DeepEqual(risk.CVEIDs, originalOrder) {
+		t.Fatalf("risk CVEIDs = %v, want original JSON order %v", risk.CVEIDs, originalOrder)
+	}
+	var rendered bytes.Buffer
+	RenderSecurityBrief(&rendered, brief, false)
+	output := rendered.String()
+	for _, id := range []string{"CVE-2026-0003", "CVE-2026-0004", "CVE-2026-0001"} {
+		if got := strings.Count(output, id); got != 1 {
+			t.Fatalf("deduplicated CVE %s appears %d times in rendered brief, want 1:\n%s", id, got, output)
+		}
+	}
+	if strings.Contains(output, "CVE-2026-0002") {
+		t.Fatalf("ranked out CVE-2026-0002 leaked into rendered brief:\n%s", output)
+	}
+}
+
+func TestSecurityBriefRenderedCVENonDuplication(t *testing.T) {
+	t.Run("single CVE attack path", func(t *testing.T) {
+		const cve = "CVE-2026-AAAA"
+		path := models.AttackPath{
+			Severity: models.SeverityHigh, Score: 80,
+			Title:   "Internet-exposed edge is vulnerable to " + cve,
+			Summary: "edge is exposed", BlastRadius: "hypothetical blast",
+			Nodes: []models.GraphNode{
+				{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+				{ID: "host", Kind: models.GraphNodeHost, Label: "edge-01"},
+				{ID: "pkg", Kind: models.GraphNodePackage, Label: "openssl"},
+				{ID: "cve", Kind: models.GraphNodeCVE, Label: cve},
+			},
+			Edges: []models.GraphEdge{
+				{From: "internet", To: "host", Relation: models.GraphEdgeExposes},
+				{From: "host", To: "pkg", Relation: models.GraphEdgeDependsOn},
+				{From: "pkg", To: "cve", Relation: models.GraphEdgeVulnerableTo},
+			},
+		}
+		brief := BuildSecurityBrief(SecurityBriefInput{
+			Hostname: "single-cve-host", Mode: "local",
+			Explanation: models.HostRiskExplanation{Hostname: "single-cve-host", AttackPaths: []models.AttackPath{path}},
+		})
+		risk := brief.TopRisks[0]
+		if risk.Evidence != "Internet -> edge-01 -> openssl" {
+			t.Fatalf("evidence = %q, want chain without repeated CVE", risk.Evidence)
+		}
+		if !reflect.DeepEqual(risk.CVEIDs, []string{cve}) {
+			t.Fatalf("risk CVEIDs = %v, want %s preserved", risk.CVEIDs, cve)
+		}
+		var out bytes.Buffer
+		RenderSecurityBrief(&out, brief, false)
+		rendered := out.String()
+		if got := strings.Count(rendered, cve); got != 1 {
+			t.Fatalf("single CVE %s appears %d times in rendered brief, want 1:\n%s", cve, got, rendered)
+		}
+	})
+
+	t.Run("standalone RuleCVEPackage finding", func(t *testing.T) {
+		finding := models.Finding{
+			ID: "f-pkg", Fingerprint: "f-pkg", RuleID: analyzer.RuleCVEPackage,
+			Category: models.CategoryCVE, Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+			Title:       "Vulnerable package: openssl 3.0.2",
+			Description: "openssl 3.0.2 has 5 known vulnerability(ies), including CVE-2026-1001, CVE-2026-1002, CVE-2026-1003 (+2 more).",
+			CVEIDs:      []string{"CVE-2026-1001", "CVE-2026-1002", "CVE-2026-1003", "CVE-2026-1004", "CVE-2026-1005"},
+			Evidence:    map[string]any{"package": "openssl", "version": "3.0.2", "exposed": false},
+			Remediation: "Update openssl",
+		}
+		brief := BuildSecurityBrief(SecurityBriefInput{
+			Hostname: "pkg-cve-host", Mode: "local",
+			Analysis: analyzer.AnalysisResult{
+				Findings:      []models.Finding{finding},
+				FindingCounts: analyzer.CountOpenFindings([]models.Finding{finding}),
+			},
+		})
+		if len(brief.TopRisks) != 1 {
+			t.Fatalf("top risks = %d, want 1", len(brief.TopRisks))
+		}
+		risk := brief.TopRisks[0]
+		if risk.Summary != "openssl 3.0.2 has 5 known vulnerability(ies)." {
+			t.Fatalf("summary = %q, want CVE listing stripped", risk.Summary)
+		}
+		wantSegment := "cves CVE-2026-1001, CVE-2026-1002, CVE-2026-1003 (+2 more)"
+		if !strings.Contains(risk.Evidence, wantSegment) {
+			t.Fatalf("evidence = %q, want %q", risk.Evidence, wantSegment)
+		}
+		var out bytes.Buffer
+		RenderSecurityBrief(&out, brief, false)
+		rendered := out.String()
+		for _, id := range []string{"CVE-2026-1001", "CVE-2026-1002", "CVE-2026-1003"} {
+			if got := strings.Count(rendered, id); got != 1 {
+				t.Fatalf("%s appears %d times in rendered brief, want 1:\n%s", id, got, rendered)
+			}
+		}
+		for _, id := range []string{"CVE-2026-1004", "CVE-2026-1005"} {
+			if strings.Contains(rendered, id) {
+				t.Fatalf("capped CVE %s leaked into rendered brief:\n%s", id, rendered)
+			}
+		}
+		if strings.Count(rendered, "cves ") != 1 {
+			t.Fatalf("cves segment listed more than once:\n%s", rendered)
+		}
+	})
+
+	t.Run("standalone RuleToxicPublicService finding", func(t *testing.T) {
+		finding := models.Finding{
+			ID: "f-toxic", Fingerprint: "f-toxic", RuleID: analyzer.RuleToxicPublicService,
+			Category: models.CategoryToxicCombo, Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+			Title:       "Public service nginx has a high or critical vulnerability",
+			Description: "nginx is reachable through public port 443 and has a known high or critical vulnerability (CVE-2026-2001, CVE-2026-2002).",
+			CVEIDs:      []string{"CVE-2026-2001", "CVE-2026-2002"},
+			Evidence:    map[string]any{"package": "nginx", "port": 443, "cve_ids": []string{"CVE-2026-2001", "CVE-2026-2002"}},
+			Remediation: "Patch nginx", Port: 443, Service: "nginx",
+		}
+		brief := BuildSecurityBrief(SecurityBriefInput{
+			Hostname: "toxic-cve-host", Mode: "local",
+			Analysis: analyzer.AnalysisResult{
+				Findings:      []models.Finding{finding},
+				FindingCounts: analyzer.CountOpenFindings([]models.Finding{finding}),
+			},
+		})
+		if len(brief.TopRisks) != 1 {
+			t.Fatalf("top risks = %d, want 1", len(brief.TopRisks))
+		}
+		risk := brief.TopRisks[0]
+		if risk.Summary != "nginx is reachable through public port 443 and has a known high or critical vulnerability." {
+			t.Fatalf("summary = %q, want parenthesized CVE list stripped", risk.Summary)
+		}
+		if !strings.Contains(risk.Evidence, "cves CVE-2026-2001, CVE-2026-2002") {
+			t.Fatalf("evidence = %q, want capped CVE listing once", risk.Evidence)
+		}
+		if strings.Contains(risk.Summary, "CVE-2026-") {
+			t.Fatalf("summary still contains CVE IDs: %q", risk.Summary)
+		}
+		var out bytes.Buffer
+		RenderSecurityBrief(&out, brief, false)
+		rendered := out.String()
+		for _, id := range []string{"CVE-2026-2001", "CVE-2026-2002"} {
+			if got := strings.Count(rendered, id); got != 1 {
+				t.Fatalf("%s appears %d times in rendered brief, want 1:\n%s", id, got, rendered)
+			}
+		}
+		if strings.Contains(rendered, "(CVE-") {
+			t.Fatalf("rendered brief retained parenthesized CVE list:\n%s", rendered)
+		}
+	})
+
+	t.Run("standalone toxic finding with 4+ capped CVEs does not double list", func(t *testing.T) {
+		finding := scanTestFinding("f-toxic-4", analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, "Public service nginx has a high or critical vulnerability")
+		finding.Description = "nginx is reachable through public port 443 and has a known high or critical vulnerability (CVE-2026-2001, CVE-2026-2002, CVE-2026-2003 (+1 more))."
+		finding.Service = "nginx"
+		finding.Port = 443
+		finding.CVEIDs = []string{"CVE-2026-2001", "CVE-2026-2002", "CVE-2026-2003", "CVE-2026-2004"}
+		finding.Evidence = map[string]any{"package": "nginx", "port": 443, "exposed": true}
+		brief := BuildSecurityBrief(SecurityBriefInput{
+			Hostname: "toxic-cve4-host", Mode: "local",
+			Analysis: analyzer.AnalysisResult{
+				Findings:      []models.Finding{finding},
+				FindingCounts: analyzer.CountOpenFindings([]models.Finding{finding}),
+			},
+		})
+		if len(brief.TopRisks) != 1 {
+			t.Fatalf("top risks = %d, want 1", len(brief.TopRisks))
+		}
+		risk := brief.TopRisks[0]
+		if risk.Summary != "nginx is reachable through public port 443 and has a known high or critical vulnerability." {
+			t.Fatalf("summary = %q, want complete outer parenthesized CVE list stripped", risk.Summary)
+		}
+		if !strings.Contains(risk.Evidence, "cves CVE-2026-2001, CVE-2026-2002, CVE-2026-2003 (+1 more)") {
+			t.Fatalf("evidence = %q, want capped CVE listing once", risk.Evidence)
+		}
+		var out bytes.Buffer
+		RenderSecurityBrief(&out, brief, false)
+		rendered := out.String()
+		for _, id := range []string{"CVE-2026-2001", "CVE-2026-2002", "CVE-2026-2003"} {
+			if got := strings.Count(rendered, id); got != 1 {
+				t.Fatalf("%s appears %d times in rendered brief, want 1:\n%s", id, got, rendered)
+			}
+		}
+		if strings.Contains(rendered, "CVE-2026-2004") || strings.Contains(rendered, "(CVE-") {
+			t.Fatalf("rendered brief leaked capped or outer CVE text:\n%s", rendered)
+		}
+	})
+}
+
+func TestRunScanOfflineBundleLowSeverityKEVNotFiltered(t *testing.T) {
+	dir := t.TempDir()
+	bundlePath := filepath.Join(dir, "kev-low.json")
+	bundleJSON := `{
+  "generated_at": "2026-01-01T00:00:00Z",
+  "advisories": [{
+    "id": "CVE-2026-9001",
+    "aliases": ["CVE-2026-9001"],
+    "summary": "Low severity KEV test vulnerability",
+    "severity": "low",
+    "fixed_versions": ["3.0.2-0ubuntu1.1"],
+    "affected_packages": [{
+      "name": "openssl",
+      "ecosystem": "Ubuntu:24.04",
+      "introduced": "0",
+      "fixed": "3.0.2-0ubuntu1.1"
+    }],
+    "source": "osv"
+  }],
+  "kev_cves": {"CVE-2026-9001": "2026-04-01"},
+  "epss_scores": {"CVE-2026-9001": {"score": 0.91, "percentile": 0.99}}
+}`
+	if err := os.WriteFile(bundlePath, []byte(bundleJSON), 0o600); err != nil {
+		t.Fatalf("write bundle: %v", err)
+	}
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	facts := models.SnapshotFacts{
+		Host: models.HostMetadata{
+			Hostname: "kev-low-host", OS: "linux", Distro: "ubuntu", DistroVersion: "24.04", Arch: "amd64",
+		},
+		Packages: []models.PackageInfo{{
+			Name: "openssl", Version: "3.0.2-0ubuntu1", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
+		}},
+	}
+	brief, err := runScan(context.Background(), scanOptions{
+		Offline: true, BundlePath: bundlePath, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12,
+	}, scanDeps{
+		localOS: "linux",
+		collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts {
+			return facts
+		},
+		collectSSH: func(context.Context, scanSSHOptions) (models.SnapshotFacts, []string, error) {
+			t.Error("local scan must not invoke SSH collector")
+			return models.SnapshotFacts{}, nil, nil
+		},
+		osvFactory: func(_ uint16, bundle *analyzer.OfflineBundle, _ bool, _ time.Duration) analyzer.OSVQuerier {
+			if bundle == nil {
+				t.Fatal("offline bundle scan passed nil bundle")
+			}
+			return bundle
+		},
+		now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("runScan offline bundle: %v", err)
+	}
+	var risk *BriefRisk
+	for i := range brief.TopRisks {
+		if brief.TopRisks[i].RuleID == analyzer.RuleCVEPackage && reflect.DeepEqual(brief.TopRisks[i].CVEIDs, []string{"CVE-2026-9001"}) {
+			risk = &brief.TopRisks[i]
+			break
+		}
+	}
+	if risk == nil {
+		t.Fatalf("low severity KEV finding filtered out: checks=%+v risks=%+v", brief.Checks, brief.TopRisks)
+	}
+	if risk.Severity != models.SeverityLow {
+		t.Fatalf("risk severity = %q, want low", risk.Severity)
+	}
+	for _, want := range []string{"cves CVE-2026-9001", "kev", "epss 0.91"} {
+		if !strings.Contains(risk.Evidence, want) {
+			t.Fatalf("risk evidence = %q, missing %q", risk.Evidence, want)
+		}
+	}
+	if brief.Checks.FilteredFindings != 0 {
+		t.Fatalf("filtered findings = %d, want 0", brief.Checks.FilteredFindings)
+	}
+	var out bytes.Buffer
+	RenderSecurityBrief(&out, brief, false)
+	if got := strings.Count(out.String(), "CVE-2026-9001"); got != 1 {
+		t.Fatalf("CVE-2026-9001 appears %d times in rendered brief, want 1:\n%s", got, out.String())
+	}
+}
+
+func TestRunScanOfflineBundleEnrichmentLowersPostureScore(t *testing.T) {
+	dir := t.TempDir()
+	writeBundle := func(name, kev, epss string) string {
+		path := filepath.Join(dir, name)
+		body := `{
+  "generated_at": "2026-01-01T00:00:00Z",
+  "advisories": [{
+    "id": "CVE-2026-9100",
+    "aliases": ["CVE-2026-9100"],
+    "summary": "High severity unfixed advisory",
+    "severity": "high",
+    "affected_packages": [{
+      "name": "openssl",
+      "ecosystem": "Ubuntu:24.04",
+      "introduced": "0"
+    }],
+    "source": "osv"
+  }],
+  "kev_cves": ` + kev + `,
+  "epss_scores": ` + epss + `
+}`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write bundle: %v", err)
+		}
+		return path
+	}
+	baselinePath := writeBundle("baseline.json", `{}`, `{}`)
+	enrichedPath := writeBundle("enriched.json", `{"CVE-2026-9100": "2026-04-01"}`, `{"CVE-2026-9100": {"score": 0.94, "percentile": 0.99}}`)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	facts := models.SnapshotFacts{
+		Host: models.HostMetadata{
+			Hostname: "posture-host", OS: "linux", Distro: "ubuntu", DistroVersion: "24.04", Arch: "amd64",
+		},
+		Packages: []models.PackageInfo{{
+			Name: "openssl", Version: "3.0.2-0ubuntu1", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
+		}},
+	}
+	run := func(path string) SecurityBrief {
+		t.Helper()
+		brief, err := runScan(context.Background(), scanOptions{
+			Offline: true, BundlePath: path, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12,
+		}, scanDeps{
+			localOS: "linux",
+			collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts {
+				return facts
+			},
+			collectSSH: func(context.Context, scanSSHOptions) (models.SnapshotFacts, []string, error) {
+				t.Error("local scan must not invoke SSH collector")
+				return models.SnapshotFacts{}, nil, nil
+			},
+			osvFactory: func(_ uint16, bundle *analyzer.OfflineBundle, _ bool, _ time.Duration) analyzer.OSVQuerier {
+				return bundle
+			},
+			now: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("runScan offline bundle: %v", err)
+		}
+		return brief
+	}
+	baseline, enriched := run(baselinePath), run(enrichedPath)
+	if enriched.PostureScore >= baseline.PostureScore {
+		t.Fatalf("posture score did not decrease: baseline=%d enriched=%d", baseline.PostureScore, enriched.PostureScore)
+	}
+	if baseline.Checks.ReachableRisk != 0 || enriched.Checks.ReachableRisk != 0 {
+		t.Fatalf("reachable risk = %d/%d, want 0/0", baseline.Checks.ReachableRisk, enriched.Checks.ReachableRisk)
+	}
+	if len(baseline.TopRisks) != 1 || len(enriched.TopRisks) != 1 {
+		t.Fatalf("risks = %d/%d, want 1/1", len(baseline.TopRisks), len(enriched.TopRisks))
+	}
+	if strings.Contains(baseline.TopRisks[0].Evidence, "kev") || strings.Contains(baseline.TopRisks[0].Evidence, "epss") {
+		t.Fatalf("baseline evidence unexpectedly enriched: %q", baseline.TopRisks[0].Evidence)
+	}
+	for _, want := range []string{"kev", "epss 0.94"} {
+		if !strings.Contains(enriched.TopRisks[0].Evidence, want) {
+			t.Fatalf("enriched evidence = %q, missing %q", enriched.TopRisks[0].Evidence, want)
+		}
+	}
+}
+
+func TestSecurityBriefReachableRiskDoesNotDoubleCountCoveredFindings(t *testing.T) {
+	covered := scanTestFinding("f-covered", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "Vulnerable package covered by path")
+	covered.CVEIDs = []string{"CVE-2026-3001"}
+	covered.Evidence = map[string]any{"package": "openssl", "exposed": true, "cve_ids": []string{"CVE-2026-3001"}}
+	covered.Reachability = &models.ReachabilityDecision{
+		State: models.Reachable, HighestStage: models.ReachabilityStageExposed,
+		Coverage: models.ReachabilityCoverageComplete, VerdictVersion: models.ReachabilityVerdictVersion,
+	}
+	standalone := scanTestFinding("f-standalone", analyzer.RuleDockerPrivileged, models.CategoryDocker, models.SeverityHigh, "Standalone reachable finding")
+	standalone.Reachability = &models.ReachabilityDecision{
+		State: models.Reachable, HighestStage: models.ReachabilityStageExposed,
+		Coverage: models.ReachabilityCoverageComplete, VerdictVersion: models.ReachabilityVerdictVersion,
+	}
+	findings := []models.Finding{covered, standalone}
+	brief := BuildSecurityBrief(SecurityBriefInput{
+		Hostname: "double-count-host", Mode: "local",
+		Analysis: analyzer.AnalysisResult{Findings: findings, FindingCounts: analyzer.CountOpenFindings(findings)},
+		Explanation: models.HostRiskExplanation{
+			Hostname: "double-count-host",
+			AttackPaths: []models.AttackPath{{
+				Severity: models.SeverityCritical, Score: 90, Title: "Internet-exposed package",
+				Summary: "package is exposed", BlastRadius: "blast", FindingIDs: []string{"f-covered"},
+				Reachability: &models.ReachabilityDecision{
+					State: models.Reachable, HighestStage: models.ReachabilityStageExposed,
+					Coverage: models.ReachabilityCoverageComplete, VerdictVersion: models.ReachabilityVerdictVersion,
+				},
+			}},
+		},
+	})
+	if brief.TotalRisks != 2 || brief.Checks.TotalFindings != 2 {
+		t.Fatalf("total risks/findings = %d/%d, want 2/2", brief.TotalRisks, brief.Checks.TotalFindings)
+	}
+	if brief.Checks.ReachableRisk != 2 {
+		t.Fatalf("reachable risk = %d, want 2 without double-counting covered finding", brief.Checks.ReachableRisk)
+	}
+}
+
+func TestSecurityBriefStandaloneLibraryLinkedUsesObservedListener(t *testing.T) {
+	cases := []struct {
+		name     string
+		ruleID   string
+		category models.FindingCategory
+		title    string
+		evidence map[string]any
+		wantPort string
+	}{
+		{
+			name:     "standalone package cve prefers listener",
+			ruleID:   analyzer.RuleCVEPackage,
+			category: models.CategoryCVE,
+			title:    "Vulnerable package: openssl 3.0.13",
+			evidence: map[string]any{
+				"package":          "openssl",
+				"version":          "3.0.13",
+				"port":             443,
+				"exposure_linkage": "loaded_library",
+				"listener":         "nginx",
+				"process":          "nginx-worker",
+				"exposed":          true,
+			},
+			wantPort: "port 443 (nginx)",
+		},
+		{
+			name:     "standalone toxic service falls back to process",
+			ruleID:   analyzer.RuleToxicPublicService,
+			category: models.CategoryToxicCombo,
+			title:    "Network-exposed service nginx loads vulnerable package openssl",
+			evidence: map[string]any{
+				"package":          "openssl",
+				"version":          "3.0.13",
+				"port":             443,
+				"exposure_linkage": "loaded_library",
+				"process":          "nginx",
+				"exposed":          true,
+			},
+			wantPort: "port 443 (nginx)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := scanTestFinding("f-lib", tc.ruleID, tc.category, models.SeverityHigh, tc.title)
+			f.Service = "openssl"
+			f.Port = 443
+			f.CVEIDs = []string{"CVE-2026-4100"}
+			f.Evidence = tc.evidence
+			brief := BuildSecurityBrief(SecurityBriefInput{
+				Hostname: "lib-host", Mode: "local",
+				Analysis: analyzer.AnalysisResult{Findings: []models.Finding{f}, FindingCounts: analyzer.CountOpenFindings([]models.Finding{f})},
+			})
+			if len(brief.TopRisks) != 1 {
+				t.Fatalf("top risks = %d, want 1", len(brief.TopRisks))
+			}
+			risk := brief.TopRisks[0]
+			if risk.Service != "openssl" {
+				t.Fatalf("risk service = %q, want openssl preserved", risk.Service)
+			}
+			var out bytes.Buffer
+			RenderSecurityBrief(&out, brief, false)
+			rendered := out.String()
+			for _, want := range []string{tc.wantPort, "package openssl 3.0.13"} {
+				if !strings.Contains(rendered, want) {
+					t.Fatalf("rendered brief missing %q:\n%s", want, rendered)
+				}
+			}
+			if strings.Contains(rendered, "port 443 (openssl)") {
+				t.Fatalf("rendered brief misidentified library as listener:\n%s", rendered)
+			}
+		})
+	}
+}

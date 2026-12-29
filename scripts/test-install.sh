@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_SCRIPT="$ROOT/scripts/install.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/vulnfrog-install-test.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+CDPATH_DECOY=""
+trap 'rm -rf "$WORK"; if [ -n "${CDPATH_DECOY:-}" ]; then rm -rf "$CDPATH_DECOY"; fi' EXIT
 
 REAL_TAR="$(command -v tar)"
 SHIM_DIR="$WORK/shim"
@@ -21,9 +22,9 @@ done
 cat > "$SHIM_DIR/uname" <<'EOF'
 #!/bin/sh
 case "${1:-}" in
-  -s) printf '%s\n' Linux ;;
-  -m) printf '%s\n' x86_64 ;;
-  *) printf '%s\n' Linux ;;
+  -s) printf '%s\n' "${MOCK_UNAME_S:-Linux}" ;;
+  -m) printf '%s\n' "${MOCK_UNAME_M:-x86_64}" ;;
+  *) printf '%s\n' "${MOCK_UNAME_S:-Linux}" ;;
 esac
 EOF
 
@@ -171,6 +172,16 @@ TAR_MODE=""
 RUN_OUT=""
 RUN_STATUS=0
 CASE_COUNT=0
+RUN_PATH=""
+RUN_SHELL_SET=0
+RUN_SHELL=""
+RUN_CDPATH_SET=0
+RUN_CDPATH=""
+RUN_UNAME_S=""
+RUN_UNAME_M=""
+CASE_RAW=""
+RAW_SHA=""
+HOME_SNAPSHOT=""
 
 new_case() {
   CASE_COUNT=$((CASE_COUNT + 1))
@@ -180,6 +191,16 @@ new_case() {
   URL_LOG="$CASE_DIR/urls.log"
   TAR_LOG="$CASE_DIR/tar.log"
   TAR_MODE=""
+  RUN_PATH=""
+  RUN_SHELL_SET=0
+  RUN_SHELL=""
+  RUN_CDPATH_SET=0
+  RUN_CDPATH=""
+  RUN_UNAME_S=""
+  RUN_UNAME_M=""
+  CASE_RAW=""
+  RAW_SHA=""
+  HOME_SNAPSHOT=""
   mkdir -p "$MOCK_DIR" "$CASE_DIR/tmp" "$CASE_DIR/home"
   : > "$URL_LOG"
   : > "$TAR_LOG"
@@ -187,9 +208,29 @@ new_case() {
 
 run_install() {
   local status=0
-  RUN_OUT="$(PATH="$SHIM_DIR:$TOOL_DIR" \
-    MOCK_DIR="$MOCK_DIR" MOCK_URL_LOG="$URL_LOG" MOCK_TAR_LOG="$TAR_LOG" \
-    MOCK_TAR_MODE="$TAR_MODE" REAL_TAR="$REAL_TAR" TMPDIR="$CASE_DIR/tmp" HOME="$CASE_DIR/home" \
+  local -a env_args=(
+    "PATH=${RUN_PATH:-$SHIM_DIR:$TOOL_DIR}"
+    "MOCK_DIR=$MOCK_DIR"
+    "MOCK_URL_LOG=$URL_LOG"
+    "MOCK_TAR_LOG=$TAR_LOG"
+    "MOCK_TAR_MODE=$TAR_MODE"
+    "REAL_TAR=$REAL_TAR"
+    "TMPDIR=$CASE_DIR/tmp"
+    "HOME=$CASE_DIR/home"
+  )
+  if [ -n "$RUN_UNAME_S" ]; then
+    env_args+=("MOCK_UNAME_S=$RUN_UNAME_S")
+  fi
+  if [ -n "$RUN_UNAME_M" ]; then
+    env_args+=("MOCK_UNAME_M=$RUN_UNAME_M")
+  fi
+  if [ "$RUN_SHELL_SET" -eq 1 ]; then
+    env_args+=("SHELL=$RUN_SHELL")
+  fi
+  if [ "$RUN_CDPATH_SET" -eq 1 ]; then
+    env_args+=("CDPATH=$RUN_CDPATH")
+  fi
+  RUN_OUT="$(cd "$CASE_DIR" && env -u SHELL -u CDPATH "${env_args[@]}" \
     /bin/sh "$INSTALL_SCRIPT" --dir "$INSTALL_DIR" "$@" 2>&1)" || status=$?
   RUN_STATUS=$status
 }
@@ -231,6 +272,81 @@ assert_urls() {
   local actual
   actual="$(cat "$URL_LOG")"
   [ "$actual" = "$expected" ] || fail "$label: unexpected downloads: $actual"
+}
+
+assert_output_contains() {
+  local label="$1"
+  local needle="$2"
+  printf '%s\n' "$RUN_OUT" | grep -Fq -- "$needle" || fail "$label: missing [$needle] in output: $RUN_OUT"
+}
+
+assert_output_lacks() {
+  local label="$1"
+  local needle="$2"
+  if printf '%s\n' "$RUN_OUT" | grep -Fq -- "$needle"; then
+    fail "$label: unexpected [$needle] in output: $RUN_OUT"
+  fi
+}
+
+snapshot_home() {
+  (
+    cd "$CASE_DIR/home"
+    find . -mindepth 1 -print | LC_ALL=C sort | while IFS= read -r path; do
+      printf '%s ' "$path"
+      sha256_of "$path"
+    done
+  )
+}
+
+install_dotfiles_with_sentinels() {
+  printf 'zsh sentinel\n' > "$CASE_DIR/home/.zshrc"
+  printf 'bash sentinel\n' > "$CASE_DIR/home/.bashrc"
+  printf 'profile sentinel\n' > "$CASE_DIR/home/.profile"
+  HOME_SNAPSHOT="$(snapshot_home)"
+}
+
+assert_home_untouched() {
+  local label="$1"
+  [ "$HOME_SNAPSHOT" = "$(snapshot_home)" ] || fail "$label: dotfiles were modified"
+}
+
+setup_raw_asset() {
+  local goos="$1"
+  local goarch="$2"
+  local marker="$3"
+  local asset="vulnfrog-${goos}-${goarch}"
+  CASE_RAW="$CASE_DIR/raw.bin"
+  printf '#!/bin/sh\necho %s\n' "$marker" > "$CASE_RAW"
+  cp "$CASE_RAW" "$MOCK_DIR/$asset"
+  RAW_SHA="$(sha256_of "$CASE_RAW")"
+  printf '%s  %s\n' "$RAW_SHA" "$asset" > "$MOCK_DIR/SHA256SUMS"
+}
+
+extract_export_line() {
+  local line
+  line="$(printf '%s\n' "$RUN_OUT" | grep -F '  export PATH=' | head -n 1 || true)"
+  [ -n "$line" ] || fail "missing emitted export PATH line: $RUN_OUT"
+  printf '%s' "${line#  }"
+}
+
+extract_fallback_command() {
+  local line
+  line="$(printf '%s\n' "$RUN_OUT" | grep -F -A1 'Run it directly instead:' | sed -n '2p' || true)"
+  [ -n "$line" ] || fail "missing fallback command: $RUN_OUT"
+  printf '%s' "${line#  }"
+}
+
+run_isolated_sh() {
+  local label="$1"
+  local iso_home="$2"
+  local command="$3"
+  mkdir -p "$iso_home"
+  local out
+  out="$(env -i HOME="$iso_home" PATH="/usr/bin:/bin" /bin/sh -c "$command")" || fail "$label: command failed: $command"
+  if [ -n "$(find "$iso_home" -mindepth 1)" ]; then
+    fail "$label: isolated HOME was modified"
+  fi
+  printf '%s' "$out"
 }
 
 new_case archive-and-raw
@@ -360,4 +476,138 @@ assert_failure "raw checksum mismatch"
 case "$RUN_OUT" in *"SHA-256 mismatch"*) ;; *) fail "raw checksum mismatch: unexpected output: $RUN_OUT" ;; esac
 assert_not_installed "raw checksum mismatch"
 
-printf 'PASS: install archive tests (%d cases)\n' "$CASE_COUNT"
+for spec in \
+  "unset::.profile" \
+  "zsh:/bin/zsh:.zshrc" \
+  "bash:/bin/bash:.bashrc" \
+  "unrecognized:/usr/bin/fish:.profile"; do
+  name="${spec%%:*}"
+  rest="${spec#*:}"
+  shell_path="${rest%%:*}"
+  rc_name="${rest#*:}"
+  label="shell-rc-$name"
+  new_case "$label"
+  setup_raw_asset linux amd64 "$label"
+  install_dotfiles_with_sentinels
+  if [ -n "$shell_path" ]; then
+    RUN_SHELL_SET=1
+    RUN_SHELL="$shell_path"
+  fi
+  run_install --sha256 "$RAW_SHA"
+  assert_success "$label"
+  assert_installed "$label" "$CASE_RAW"
+  assert_output_contains "$label" "Add it to $CASE_DIR/home/${rc_name}:"
+  assert_output_contains "$label" "export PATH='${INSTALL_DIR}':\"\$PATH\""
+  assert_output_contains "$label" "Verify:  '${INSTALL_DIR}/vulnfrog' version"
+  assert_output_contains "$label" "Next:    '${INSTALL_DIR}/vulnfrog' scan"
+  assert_output_contains "$label" "'${INSTALL_DIR}/vulnfrog' scan user@your-server"
+  assert_output_lacks "$label" "Verify:  vulnfrog version"
+  assert_home_untouched "$label"
+done
+
+new_case special-chars-off-path
+setup_raw_asset linux amd64 "raw-special"
+INSTALL_DIR="$CASE_DIR/dir with 'quote' and \\slash"
+special_quoted="'${CASE_DIR}/dir with '\\''quote'\\'' and \\slash'"
+special_target_quoted="'${CASE_DIR}/dir with '\\''quote'\\'' and \\slash/vulnfrog'"
+install_dotfiles_with_sentinels
+run_install --sha256 "$RAW_SHA"
+assert_success "special chars off PATH"
+assert_installed "special chars off PATH" "$CASE_RAW"
+assert_output_contains "special chars off PATH" "export PATH=${special_quoted}:\"\$PATH\""
+assert_output_contains "special chars off PATH" "Verify:  ${special_target_quoted} version"
+assert_output_contains "special chars off PATH" "${special_target_quoted} scan"
+assert_home_untouched "special chars off PATH"
+
+export_cmd="$(extract_export_line)"
+iso_home="$CASE_DIR/iso-home-export"
+export_check="$(run_isolated_sh "special chars export" "$iso_home" "${export_cmd}
+command -v vulnfrog
+vulnfrog")"
+expected_export_out="${INSTALL_DIR}/vulnfrog
+raw-special"
+[ "$export_check" = "$expected_export_out" ] || fail "special chars export: unexpected result: $export_check"
+
+fallback_cmd="$(extract_fallback_command)"
+iso_home="$CASE_DIR/iso-home-fallback"
+fallback_out="$(run_isolated_sh "special chars fallback" "$iso_home" "$fallback_cmd")"
+[ "$fallback_out" = "raw-special" ] || fail "special chars fallback: unexpected output: $fallback_out"
+
+new_case colon-dir-on-path-string
+setup_raw_asset linux amd64 "raw-colon"
+colon_dir="$CASE_DIR/a:b"
+INSTALL_DIR="$colon_dir"
+RUN_PATH="$colon_dir:$SHIM_DIR:$TOOL_DIR"
+run_install --sha256 "$RAW_SHA"
+assert_success "colon directory"
+assert_installed "colon directory" "$CASE_RAW"
+assert_output_contains "colon directory" "contains a colon, so POSIX PATH cannot contain it"
+assert_output_contains "colon directory" "Verify:  '${colon_dir}/vulnfrog' version"
+assert_output_contains "colon directory" "'${colon_dir}/vulnfrog' scan"
+assert_output_lacks "colon directory" "export PATH="
+assert_output_lacks "colon directory" "Verify:  vulnfrog version"
+fallback_cmd="$(extract_fallback_command)"
+fallback_out="$(run_isolated_sh "colon fallback" "$CASE_DIR/iso-home-colon" "$fallback_cmd")"
+[ "$fallback_out" = "raw-colon" ] || fail "colon fallback: unexpected output: $fallback_out"
+
+new_case relative-dir-relative-path
+setup_raw_asset linux amd64 "raw-relative"
+INSTALL_DIR="relbin"
+RUN_PATH="relbin:$SHIM_DIR:$TOOL_DIR"
+run_install --sha256 "$RAW_SHA"
+assert_success "relative dir with relative PATH"
+[ -f "$CASE_DIR/relbin/vulnfrog" ] || fail "relative dir with relative PATH: binary missing"
+assert_output_contains "relative dir with relative PATH" "export PATH='${CASE_DIR}/relbin':\"\$PATH\""
+assert_output_contains "relative dir with relative PATH" "Verify:  '${CASE_DIR}/relbin/vulnfrog' version"
+assert_output_lacks "relative dir with relative PATH" "Verify:  vulnfrog version"
+
+new_case cdpath-env
+setup_raw_asset linux amd64 "raw-cdpath"
+CDPATH_DECOY="$(mktemp -d "/tmp/vulnfrog-cdpath-decoy.XXXXXX")"
+cdpath_rel="$(basename "$CDPATH_DECOY")"
+INSTALL_DIR="$cdpath_rel"
+RUN_CDPATH_SET=1
+RUN_CDPATH="/tmp"
+run_install --sha256 "$RAW_SHA"
+assert_success "CDPATH=/tmp"
+[ -f "$CASE_DIR/$cdpath_rel/vulnfrog" ] || fail "CDPATH=/tmp: binary missing"
+assert_output_contains "CDPATH=/tmp" "export PATH='${CASE_DIR}/${cdpath_rel}':\"\$PATH\""
+assert_output_contains "CDPATH=/tmp" "Verify:  '${CASE_DIR}/${cdpath_rel}/vulnfrog' version"
+assert_output_lacks "CDPATH=/tmp" "$CDPATH_DECOY"
+rm -rf "$CDPATH_DECOY"
+CDPATH_DECOY=""
+
+new_case install-dir-on-path
+setup_raw_asset linux amd64 "raw-on-path"
+RUN_PATH="$SHIM_DIR:$TOOL_DIR:$INSTALL_DIR"
+run_install --sha256 "$RAW_SHA"
+assert_success "install dir on PATH"
+assert_installed "install dir on PATH" "$CASE_RAW"
+assert_output_lacks "install dir on PATH" "not on your PATH"
+assert_output_lacks "install dir on PATH" "export PATH="
+assert_output_contains "install dir on PATH" "Verify:  vulnfrog version"
+assert_output_contains "install dir on PATH" "Next:    vulnfrog scan"
+assert_output_contains "install dir on PATH" "vulnfrog scan user@your-server"
+
+new_case darwin-remote-first
+setup_raw_asset darwin amd64 "raw-darwin"
+RUN_UNAME_S="Darwin"
+run_install --sha256 "$RAW_SHA"
+assert_success "darwin remote first"
+assert_installed "darwin remote first" "$CASE_RAW"
+assert_output_contains "darwin remote first" "Verify:  '${INSTALL_DIR}/vulnfrog' version"
+assert_output_contains "darwin remote first" "Next:    '${INSTALL_DIR}/vulnfrog' scan user@your-server"
+assert_output_contains "darwin remote first" "local scan targets Linux servers"
+
+new_case darwin-on-path
+setup_raw_asset darwin amd64 "raw-darwin-on-path"
+RUN_UNAME_S="Darwin"
+RUN_PATH="$SHIM_DIR:$TOOL_DIR:$INSTALL_DIR"
+run_install --sha256 "$RAW_SHA"
+assert_success "darwin on PATH"
+assert_installed "darwin on PATH" "$CASE_RAW"
+assert_output_contains "darwin on PATH" "Verify:  vulnfrog version"
+assert_output_contains "darwin on PATH" "Next:    vulnfrog scan user@your-server"
+assert_output_contains "darwin on PATH" "local scan targets Linux servers"
+
+printf 'PASS: install tests (%d cases)\n' "$CASE_COUNT"

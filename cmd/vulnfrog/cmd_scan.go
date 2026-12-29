@@ -336,12 +336,83 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 			advisories, notes = "offline/unavailable", append(notes, "advisories: offline/unavailable (OSV lookup failed; showing posture and local checks)")
 		}
 	}
+	if bundle != nil {
+		enrichFindingsFromBundle(analysis.Findings, bundle)
+		analysis.FindingCounts = analyzer.CountOpenFindings(analysis.Findings)
+		analysis.PostureScore = analyzer.ComputePostureScoreForSnapshot(analysis.Findings, &snap)
+	}
 	host.PostureScore, host.FindingCounts = analysis.PostureScore, analysis.FindingCounts
 	graphOpts := analyzer.GraphOptions{Now: now}
 	if bundle != nil {
 		graphOpts.IsKEV, graphOpts.EPSSScore = func(id string) bool { _, ok := bundle.LookupKEV(id); return ok }, func(id string) float64 { s, _, _ := bundle.LookupEPSS(id); return s }
 	}
 	return BuildSecurityBrief(SecurityBriefInput{Hostname: hostname, Target: opts.Target, Mode: mode, SSHPort: opts.SSHPort, SSHIdentity: opts.SSHIdentity, Offline: opts.Offline, Advisories: advisories, CollectedAt: now, Facts: facts, Analysis: analysis, Explanation: analyzer.BuildHostRiskExplanation(analyzer.GraphHostInput{Host: host, Snapshot: &snap, Findings: analysis.Findings}, graphOpts), TopN: opts.Top, Notes: notes}), nil
+}
+func enrichFindingsFromBundle(findings []models.Finding, bundle *analyzer.OfflineBundle) {
+	if bundle == nil {
+		return
+	}
+	for i := range findings {
+		f := &findings[i]
+		var cves []string
+		seen := make(map[string]struct{})
+		addIDs := func(ids []string) {
+			for _, id := range ids {
+				id = strings.TrimSpace(id)
+				if id == "" {
+					continue
+				}
+				key := strings.ToUpper(id)
+				if _, ok := seen[key]; ok {
+					continue
+				}
+				seen[key] = struct{}{}
+				cves = append(cves, id)
+			}
+		}
+		addIDs(f.CVEIDs)
+		addIDs(briefStringList(f.Evidence["cve_ids"]))
+		if len(cves) == 0 {
+			continue
+		}
+		kev, epss, epssHit := false, 0.0, false
+		for _, id := range cves {
+			if _, ok := bundle.LookupKEV(id); ok {
+				kev = true
+			}
+			if score, _, ok := bundle.LookupEPSS(id); ok && (!epssHit || score > epss) {
+				epss, epssHit = score, true
+			}
+		}
+		if !kev && !epssHit {
+			continue
+		}
+		if f.Evidence == nil {
+			f.Evidence = map[string]any{}
+		}
+		if kev {
+			f.KEV = true
+			f.Evidence["kev"] = true
+		}
+		if epssHit {
+			f.Evidence["epss_score"] = epss
+		}
+	}
+}
+func briefStringList(v any) []string {
+	switch list := v.(type) {
+	case []string:
+		return list
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
 }
 func defaultScanOSVFactory(base *http.Client) func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier {
 	return func(tlsMinVer uint16, bundle *analyzer.OfflineBundle, airgap bool, timeout time.Duration) analyzer.OSVQuerier {

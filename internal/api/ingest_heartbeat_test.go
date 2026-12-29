@@ -219,10 +219,20 @@ func TestSnapshotIngestPreservesPriorAdvisoryEvidenceAcrossColdCache(t *testing.
 
 func TestSnapshotIngestToxicPublicServiceDropsStaleAdvisoryOnCVEChange(t *testing.T) {
 	t.Parallel()
+	collected := time.Now().UTC()
 	facts := cleanAsyncSnapshotFacts()
-	facts.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 443, Process: "nginx", Public: true}}
+	facts.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 443, Process: "nginx", PID: 100, Public: true}}
 	facts.Firewall = models.FirewallPosture{Backend: "ufw", Active: false}
-	facts.Packages = []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu", Manager: "apt"}}
+	facts.Packages = []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu", Manager: "apt", Arch: "amd64"}}
+	facts.LoadedLibraries = []models.LoadedLibrary{{
+		PID: 100, ProcessStart: 1, PackageName: "openssl", Version: "3.0.0", Architecture: "amd64", Provenance: "dpkg_owner",
+	}}
+	facts.CollectorReports = map[string]models.CollectorReport{
+		"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: collected},
+		"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: collected},
+		"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: collected},
+		"firewall":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: collected},
+	}
 
 	cases := []struct {
 		name         string

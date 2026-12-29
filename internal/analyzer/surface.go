@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
@@ -467,42 +468,331 @@ func certTargetPort(target string) int {
 	return port
 }
 
-func containerForSocket(socket models.ListeningSocket, containers []models.DockerContainer) (models.DockerContainer, bool) {
+type containerResolutionState uint8
+
+const (
+	containerMatchNone containerResolutionState = iota
+	containerMatchFound
+	containerMatchRejected
+)
+
+type containerResolution struct {
+	state     containerResolutionState
+	container models.DockerContainer
+}
+
+type containerIDEntry struct {
+	id    string
+	index int
+}
+
+type containerPortBinding struct {
+	key    socketKey
+	index  int
+	hostIP string
+}
+
+type containerInventory struct {
+	containers   []models.DockerContainer
+	byName       map[string]int
+	portBindings []containerPortBinding
+	idEntries    []containerIDEntry
+}
+
+var emptyContainerInventory containerInventory
+
+func compareSocketKey(a, b socketKey) int {
+	if a.proto != b.proto {
+		if a.proto < b.proto {
+			return -1
+		}
+		return 1
+	}
+	if a.port < b.port {
+		return -1
+	}
+	if a.port > b.port {
+		return 1
+	}
+	return 0
+}
+
+func newContainerInventory(containers []models.DockerContainer) containerInventory {
+	inv := containerInventory{containers: containers}
+	if len(containers) == 0 {
+		return inv
+	}
+	inv.byName = make(map[string]int, len(containers))
+	portCount, idCount := 0, 0
 	for _, container := range containers {
-		if socket.ContainerID != "" && container.ID != "" {
-			if strings.HasPrefix(container.ID, socket.ContainerID) || strings.HasPrefix(socket.ContainerID, container.ID) {
-				return container, true
-			}
-		}
-		if socket.ContainerName != "" && strings.EqualFold(container.Name, socket.ContainerName) {
-			return container, true
-		}
-		for _, binding := range container.Ports {
-			if binding.HostPort == 0 || binding.HostPort != socket.Port {
-				continue
-			}
-			if normalizeProtocol(binding.Protocol) != normalizeProtocol(socket.Protocol) {
-				continue
-			}
-			if !hostIPMatchesSocket(binding.HostIP, socket) {
-				continue
-			}
-			return container, true
+		portCount += len(container.Ports)
+		if strings.TrimSpace(container.ID) != "" {
+			idCount++
 		}
 	}
-	return models.DockerContainer{}, false
+	if portCount > 0 {
+		inv.portBindings = make([]containerPortBinding, 0, portCount)
+	}
+	if idCount > 0 {
+		inv.idEntries = make([]containerIDEntry, 0, idCount)
+	}
+	for i, container := range containers {
+		if name := strings.ToLower(strings.TrimSpace(container.Name)); name != "" {
+			if _, exists := inv.byName[name]; exists {
+				inv.byName[name] = -1
+			} else {
+				inv.byName[name] = i
+			}
+		}
+		if id := strings.ToLower(strings.TrimSpace(container.ID)); id != "" {
+			inv.idEntries = append(inv.idEntries, containerIDEntry{id: id, index: i})
+		}
+		for _, binding := range container.Ports {
+			if binding.HostPort == 0 {
+				continue
+			}
+			key := socketKey{normalizeProtocol(binding.Protocol), binding.HostPort}
+			inv.portBindings = append(inv.portBindings, containerPortBinding{key: key, index: i, hostIP: binding.HostIP})
+		}
+	}
+	sort.Slice(inv.idEntries, func(i, j int) bool {
+		if inv.idEntries[i].id != inv.idEntries[j].id {
+			return inv.idEntries[i].id < inv.idEntries[j].id
+		}
+		return inv.idEntries[i].index < inv.idEntries[j].index
+	})
+	sort.Slice(inv.portBindings, func(i, j int) bool {
+		if cmp := compareSocketKey(inv.portBindings[i].key, inv.portBindings[j].key); cmp != 0 {
+			return cmp < 0
+		}
+		return inv.portBindings[i].index < inv.portBindings[j].index
+	})
+	return inv
+}
+
+func hasExplicitContainerIdentity(socket models.ListeningSocket) bool {
+	return strings.TrimSpace(socket.ContainerID) != "" || strings.TrimSpace(socket.ContainerName) != ""
+}
+
+func socketContainerOwned(socket models.ListeningSocket, res containerResolution) bool {
+	return hasExplicitContainerIdentity(socket) || res.state != containerMatchNone
+}
+
+func sameContainerIdentity(a, b models.DockerContainer) bool {
+	aID, bID := strings.TrimSpace(a.ID), strings.TrimSpace(b.ID)
+	if aID != "" && bID != "" {
+		return strings.EqualFold(aID, bID)
+	}
+	aName, bName := strings.TrimSpace(a.Name), strings.TrimSpace(b.Name)
+	return aName != "" && strings.EqualFold(aName, bName)
+}
+
+func (inv *containerInventory) matchName(name string) (int, int) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" || inv.byName == nil {
+		return -1, 0
+	}
+	value, ok := inv.byName[key]
+	if !ok {
+		return -1, 0
+	}
+	if value < 0 {
+		return -1, 2
+	}
+	return value, 1
+}
+
+func (inv *containerInventory) matchIDUnique(id string) (int, bool) {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	if lower == "" || len(inv.idEntries) == 0 {
+		return -1, false
+	}
+	first := -1
+	unique := true
+	record := func(index int) {
+		if index < 0 {
+			return
+		}
+		if first < 0 {
+			first = index
+			return
+		}
+		if first != index {
+			unique = false
+		}
+	}
+	start := sort.Search(len(inv.idEntries), func(i int) bool { return inv.idEntries[i].id >= lower })
+	if len(lower) >= 6 {
+		for i := start; i < len(inv.idEntries); i++ {
+			if !strings.HasPrefix(inv.idEntries[i].id, lower) {
+				break
+			}
+			record(inv.idEntries[i].index)
+		}
+	} else {
+		for i := start; i < len(inv.idEntries) && inv.idEntries[i].id == lower; i++ {
+			record(inv.idEntries[i].index)
+		}
+	}
+	maxLength := len(lower) - 1
+	if maxLength > 64 {
+		maxLength = 64
+	}
+	for length := 6; length <= maxLength; length++ {
+		prefix := lower[:length]
+		i := sort.Search(len(inv.idEntries), func(i int) bool { return inv.idEntries[i].id >= prefix })
+		for ; i < len(inv.idEntries) && inv.idEntries[i].id == prefix; i++ {
+			record(inv.idEntries[i].index)
+		}
+	}
+	if first < 0 || !unique {
+		return -1, false
+	}
+	return first, true
+}
+
+func (inv *containerInventory) resolveExplicit(id, name string) containerResolution {
+	id = strings.TrimSpace(id)
+	name = strings.TrimSpace(name)
+	if id == "" && name == "" {
+		return containerResolution{state: containerMatchNone}
+	}
+	if id != "" {
+		idIndex, ok := inv.matchIDUnique(id)
+		if !ok {
+			return containerResolution{state: containerMatchRejected}
+		}
+		if name != "" {
+			nameIndex, nameCount := inv.matchName(name)
+			if nameCount > 1 || (nameCount == 1 && nameIndex != idIndex) {
+				return containerResolution{state: containerMatchRejected}
+			}
+		}
+		if idIndex < 0 || idIndex >= len(inv.containers) {
+			return containerResolution{state: containerMatchRejected}
+		}
+		return containerResolution{state: containerMatchFound, container: inv.containers[idIndex]}
+	}
+	nameIndex, nameCount := inv.matchName(name)
+	if nameCount != 1 || nameIndex < 0 || nameIndex >= len(inv.containers) {
+		return containerResolution{state: containerMatchRejected}
+	}
+	return containerResolution{state: containerMatchFound, container: inv.containers[nameIndex]}
+}
+
+func (inv *containerInventory) resolveSocket(socket models.ListeningSocket) containerResolution {
+	if hasExplicitContainerIdentity(socket) {
+		return inv.resolveExplicit(socket.ContainerID, socket.ContainerName)
+	}
+	if len(inv.containers) == 0 || len(inv.portBindings) == 0 {
+		return containerResolution{state: containerMatchNone}
+	}
+	key := socketKey{normalizeProtocol(socket.Protocol), socket.Port}
+	start := sort.Search(len(inv.portBindings), func(i int) bool {
+		return compareSocketKey(inv.portBindings[i].key, key) >= 0
+	})
+	first := -1
+	unique := true
+	for i := start; i < len(inv.portBindings) && compareSocketKey(inv.portBindings[i].key, key) == 0; i++ {
+		binding := inv.portBindings[i]
+		if !hostIPMatchesSocket(binding.hostIP, socket) {
+			continue
+		}
+		if first < 0 {
+			first = binding.index
+		} else if first != binding.index {
+			unique = false
+		}
+	}
+	if first < 0 {
+		return containerResolution{state: containerMatchNone}
+	}
+	if !unique || first >= len(inv.containers) {
+		return containerResolution{state: containerMatchRejected}
+	}
+	return containerResolution{state: containerMatchFound, container: inv.containers[first]}
+}
+
+func (inv *containerInventory) hasIdentity(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	if _, count := inv.matchName(value); count > 0 {
+		return true
+	}
+	_, ok := inv.matchIDUnique(value)
+	return ok
+}
+
+func (inv *containerInventory) owned(socket models.ListeningSocket) bool {
+	return socketContainerOwned(socket, inv.resolveSocket(socket))
+}
+
+func containerForSocket(socket models.ListeningSocket, containers []models.DockerContainer) (models.DockerContainer, bool) {
+	inv := newContainerInventory(containers)
+	res := inv.resolveSocket(socket)
+	return res.container, res.state == containerMatchFound
+}
+
+func resolveExplicitSocketContainer(containers []models.DockerContainer, id, name string) (models.DockerContainer, bool) {
+	inv := newContainerInventory(containers)
+	res := inv.resolveExplicit(id, name)
+	return res.container, res.state == containerMatchFound
+}
+
+func containerMatchesIdentityString(container models.DockerContainer, value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(container.Name), value) {
+		return true
+	}
+	return strings.TrimSpace(container.ID) != "" && containerIDPrefixMatch(container.ID, value)
+}
+
+func socketBindFamily(addr string) int {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || addr == "*" {
+		return 0
+	}
+	addr = strings.Trim(addr, "[]")
+	if index := strings.IndexByte(addr, '%'); index >= 0 {
+		addr = addr[:index]
+	}
+	switch {
+	case strings.Contains(addr, ":"):
+		return 6
+	case strings.Contains(addr, "."):
+		return 4
+	}
+	return 0
 }
 
 func hostIPMatchesSocket(hostIP string, socket models.ListeningSocket) bool {
 	ip := strings.TrimSpace(hostIP)
+	family := socketBindFamily(socket.BindAddress)
 	switch ip {
-	case "", "0.0.0.0", "::", "*":
+	case "", "*":
 		return true
+	case "0.0.0.0":
+		return family == 0 || family == 4
+	case "::", "0:0:0:0:0:0:0:0":
+		return family == 0 || family == 6
 	}
-	if isLoopbackHost(ip) {
-		return !socket.Public || isLoopbackHost(socket.BindAddress)
+	hostAddr, ok := netutil.ParseAddr(ip)
+	if !ok {
+		if isLoopbackHost(ip) {
+			return !socket.Public || isLoopbackHost(socket.BindAddress)
+		}
+		return strings.EqualFold(ip, strings.TrimSpace(socket.BindAddress))
 	}
-	return strings.EqualFold(ip, strings.TrimSpace(socket.BindAddress))
+	bindAddr, ok := netutil.ParseAddr(socket.BindAddress)
+	if !ok {
+		return false
+	}
+	return hostAddr == bindAddr
 }
 
 func isLoopbackHost(host string) bool {
@@ -510,14 +800,16 @@ func isLoopbackHost(host string) bool {
 }
 
 func ComputeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding) []models.AttackSurfaceEntry {
-	return computeAttackSurface(host, snap, findings, newSnapshotIndex(snap.Facts, false))
+	return computeAttackSurface(host, snap, findings, newSnapshotIndex(snap.Facts, false), time.Now().UTC())
 }
-func computeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding, idx *snapshotIndex) []models.AttackSurfaceEntry {
+func computeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding, idx *snapshotIndex, now time.Time) []models.AttackSurfaceEntry {
 	facts := snap.Facts
 	fIdx := newSurfaceFindingIndex(findings)
 	entries := make([]models.AttackSurfaceEntry, 0, len(facts.Ports))
 	for _, socket := range facts.Ports {
-		container, hasContainer := idx.containerForSocket(socket)
+		resolution := idx.containerResolutionForSocket(socket)
+		hasContainer := resolution.state == containerMatchFound
+		container := resolution.container
 		effectiveSocket := socket
 		if hasContainer {
 			if effectiveSocket.ContainerID == "" {
@@ -526,6 +818,9 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 			if effectiveSocket.ContainerName == "" {
 				effectiveSocket.ContainerName = container.Name
 			}
+		} else if resolution.state == containerMatchRejected {
+			effectiveSocket.ContainerID = ""
+			effectiveSocket.ContainerName = ""
 		}
 		status := idx.fwIdx.status(effectiveSocket)
 		var portIdx, svcIdx []int
@@ -552,10 +847,16 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 				si++
 			}
 			finding := fIdx.active[candidate]
+			if effectivePort := findingEffectivePort(finding); effectivePort > 0 && effectiveSocket.Port != effectivePort {
+				continue
+			}
 			if !effectiveSocket.Public && (finding.Category == models.CategoryExposure || finding.Category == models.CategoryToxicCombo) {
 				continue
 			}
-			if !findingMatchesSocketIdentity(finding, effectiveSocket, status) {
+			if !findingScopeMatchesSocket(finding, &idx.containerInv, socket, resolution) {
+				continue
+			}
+			if !findingMatchesSocketIdentityWithResolution(finding, effectiveSocket, status, &idx.containerInv, resolution) {
 				continue
 			}
 			findingIDs = append(findingIDs, finding.ID)
@@ -601,7 +902,7 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 			Toxic:          toxic,
 			FindingIDs:     findingIDs,
 			FindingCount:   openFindings,
-			Summary:        surfaceSummary(effectiveSocket, status, containerName),
+			Summary:        surfaceSummary(effectiveSocket, status, containerName, host, facts, idx.fwIdx, now),
 		})
 	}
 
@@ -628,6 +929,16 @@ type surfaceFindingIndex struct {
 	byZeroPortService map[string][]int
 }
 
+func findingEffectivePort(finding models.Finding) int {
+	if finding.Port > 0 {
+		return finding.Port
+	}
+	if port := graphEvidenceNumber(finding.Evidence, "port"); port > 0 {
+		return int(port)
+	}
+	return 0
+}
+
 func newSurfaceFindingIndex(findings []models.Finding) surfaceFindingIndex {
 	idx := surfaceFindingIndex{
 		active:            make([]models.Finding, 0, len(findings)),
@@ -640,8 +951,8 @@ func newSurfaceFindingIndex(findings []models.Finding) surfaceFindingIndex {
 		}
 		i := len(idx.active)
 		idx.active = append(idx.active, finding)
-		if finding.Port != 0 {
-			idx.byPort[finding.Port] = append(idx.byPort[finding.Port], i)
+		if port := findingEffectivePort(finding); port > 0 {
+			idx.byPort[port] = append(idx.byPort[port], i)
 		} else if finding.Service != "" {
 			key := strings.ToLower(finding.Service)
 			idx.byZeroPortService[key] = append(idx.byZeroPortService[key], i)
@@ -650,7 +961,151 @@ func newSurfaceFindingIndex(findings []models.Finding) surfaceFindingIndex {
 	return idx
 }
 
+func bindAddressesCompatible(recorded, actual string) bool {
+	recorded = strings.TrimSpace(recorded)
+	actual = strings.TrimSpace(actual)
+	if recorded == "" || actual == "" || strings.EqualFold(recorded, actual) {
+		return true
+	}
+	if !isWildcardBind(recorded) || !isWildcardBind(actual) {
+		return false
+	}
+	recordedFamily := socketBindFamily(recorded)
+	actualFamily := socketBindFamily(actual)
+	if recordedFamily != 0 && actualFamily != 0 {
+		return recordedFamily == actualFamily
+	}
+	return true
+}
+
+func findingIsContainerScoped(finding models.Finding, inv *containerInventory) bool {
+	if graphEvidenceString(finding.Evidence, "container") != "" || graphEvidenceString(finding.Evidence, "container_id") != "" {
+		return true
+	}
+	if graphEvidenceString(finding.Evidence, "package") != "" {
+		return false
+	}
+	service := strings.TrimSpace(finding.Service)
+	if service == "" || inv == nil {
+		return false
+	}
+	return inv.hasIdentity(service)
+}
+
+func findingScopeMatchesSocket(finding models.Finding, inv *containerInventory, socket models.ListeningSocket, res containerResolution) bool {
+	if finding.Category != models.CategoryCVE && finding.Category != models.CategoryToxicCombo {
+		return true
+	}
+	if finding.RuleID == "" && finding.Category == models.CategoryToxicCombo &&
+		finding.Status != models.FindingStatusOpen &&
+		graphEvidenceString(finding.Evidence, "package") == "" &&
+		graphEvidenceString(finding.Evidence, "container") == "" &&
+		graphEvidenceString(finding.Evidence, "container_id") == "" {
+		return true
+	}
+	containerScoped := findingIsContainerScoped(finding, inv)
+	if !containerScoped {
+		return !socketContainerOwned(socket, res)
+	}
+	if res.state != containerMatchFound {
+		return false
+	}
+	wantName := graphEvidenceString(finding.Evidence, "container")
+	wantID := graphEvidenceString(finding.Evidence, "container_id")
+	if wantName == "" && wantID == "" {
+		return containerMatchesIdentityString(res.container, finding.Service)
+	}
+	if inv != nil {
+		if wantRes := inv.resolveExplicit(wantID, wantName); wantRes.state == containerMatchFound {
+			return sameContainerIdentity(wantRes.container, res.container)
+		}
+		if wantID == "" && wantName != "" {
+			if _, count := inv.matchName(wantName); count == 0 && strings.EqualFold(strings.TrimSpace(socket.ContainerName), wantName) {
+				return true
+			}
+		}
+		return false
+	}
+	if wantName != "" && !strings.EqualFold(strings.TrimSpace(res.container.Name), wantName) && !strings.EqualFold(strings.TrimSpace(socket.ContainerName), wantName) {
+		return false
+	}
+	if wantID != "" && !containerIDPrefixMatch(res.container.ID, wantID) {
+		return false
+	}
+	return true
+}
+
+func socketMatchesFindingEvidence(finding models.Finding, socket models.ListeningSocket) bool {
+	return socketMatchesFindingEvidenceWithResolution(finding, socket, nil, containerResolution{state: containerMatchNone})
+}
+
+func socketMatchesFindingEvidenceWithResolution(finding models.Finding, socket models.ListeningSocket, inv *containerInventory, res containerResolution) bool {
+	ev := finding.Evidence
+	if proto := graphEvidenceString(ev, "protocol"); proto != "" {
+		if strings.TrimSpace(socket.Protocol) == "" || normalizeProtocol(proto) != normalizeProtocol(socket.Protocol) {
+			return false
+		}
+	}
+	if bind := graphEvidenceString(ev, "bind_address"); bind != "" {
+		if strings.TrimSpace(socket.BindAddress) == "" || !bindAddressesCompatible(bind, socket.BindAddress) {
+			return false
+		}
+	}
+	if pid := int(graphEvidenceNumber(ev, "pid")); pid > 0 && socket.PID != pid {
+		return false
+	}
+	if proc := graphEvidenceString(ev, "process"); proc != "" {
+		if strings.TrimSpace(socket.Process) == "" || !strings.EqualFold(proc, strings.TrimSpace(socket.Process)) {
+			return false
+		}
+	}
+	wantContainer := graphEvidenceString(ev, "container")
+	wantContainerID := graphEvidenceString(ev, "container_id")
+	if wantContainer != "" || wantContainerID != "" {
+		if res.state == containerMatchRejected {
+			return false
+		}
+		if inv != nil && len(inv.containers) > 0 {
+			if res.state != containerMatchFound {
+				return false
+			}
+			if wantRes := inv.resolveExplicit(wantContainerID, wantContainer); wantRes.state == containerMatchFound {
+				return sameContainerIdentity(wantRes.container, res.container)
+			}
+			if wantContainerID == "" && wantContainer != "" {
+				if _, count := inv.matchName(wantContainer); count == 0 && strings.EqualFold(strings.TrimSpace(socket.ContainerName), wantContainer) {
+					return true
+				}
+			}
+			return false
+		}
+		if wantContainer != "" {
+			matched := res.state == containerMatchFound && strings.EqualFold(strings.TrimSpace(res.container.Name), wantContainer)
+			if !matched && strings.TrimSpace(socket.ContainerName) != "" && strings.EqualFold(strings.TrimSpace(socket.ContainerName), wantContainer) {
+				matched = true
+			}
+			if !matched {
+				return false
+			}
+		}
+		if wantContainerID != "" {
+			matched := res.state == containerMatchFound && containerIDPrefixMatch(res.container.ID, wantContainerID)
+			if !matched && strings.TrimSpace(socket.ContainerID) != "" && containerIDPrefixMatch(socket.ContainerID, wantContainerID) {
+				matched = true
+			}
+			if !matched {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func findingMatchesSocketIdentity(finding models.Finding, socket models.ListeningSocket, status string) bool {
+	return findingMatchesSocketIdentityWithResolution(finding, socket, status, nil, containerResolution{state: containerMatchNone})
+}
+
+func findingMatchesSocketIdentityWithResolution(finding models.Finding, socket models.ListeningSocket, status string, inv *containerInventory, res containerResolution) bool {
 	if finding.Category == models.CategorySSH {
 		if normalizeProtocol(socket.Protocol) != "tcp" {
 			return false
@@ -659,17 +1114,11 @@ func findingMatchesSocketIdentity(finding models.Finding, socket models.Listenin
 			return false
 		}
 	}
+	if !socketMatchesFindingEvidenceWithResolution(finding, socket, inv, res) {
+		return false
+	}
 	if finding.Category != models.CategoryExposure && finding.Category != models.CategoryToxicCombo {
 		return true
-	}
-	if proto, ok := finding.Evidence["protocol"].(string); ok && proto != "" && normalizeProtocol(proto) != normalizeProtocol(socket.Protocol) {
-		return false
-	}
-	if proc, ok := finding.Evidence["process"].(string); ok && proc != "" && socket.Process != "" && !strings.EqualFold(proc, socket.Process) {
-		return false
-	}
-	if ctr, ok := finding.Evidence["container"].(string); ok && ctr != "" && socket.ContainerName != "" && !strings.EqualFold(ctr, socket.ContainerName) {
-		return false
 	}
 	if finding.Category == models.CategoryExposure {
 		if evStatus, ok := finding.Evidence["firewall_status"].(string); ok && evStatus != "" && !strings.EqualFold(evStatus, status) {
@@ -695,22 +1144,26 @@ func findingMatchesSocketIdentity(finding models.Finding, socket models.Listenin
 	return true
 }
 
-func surfaceSummary(socket models.ListeningSocket, status, containerName string) string {
-	service := socket.Process
+func surfaceSummary(socket models.ListeningSocket, status, containerName string, host models.Host, facts models.SnapshotFacts, fwIdx firewallIndex, now time.Time) string {
+	service := strings.TrimSpace(socket.Process)
 	if service == "" {
-		service = portServiceName(socket.Port)
-	}
-	if service == "" {
-		service = "unknown-service"
+		if isSensitivePort(socket.Port) {
+			service = fmt.Sprintf("port-%d", socket.Port)
+		} else if name := portServiceName(socket.Port); name != "" {
+			service = name
+		} else {
+			service = "unknown-service"
+		}
 	}
 	state := "listening"
 	switch status {
 	case FirewallStatusExposed:
-		state = "exposed to the internet"
+		scope := classifyExposureScope(socket, host, facts, fwIdx, now, true)
+		state = exposureScopeSummaryPhrase(scope)
 	case FirewallStatusRestricted:
-		state = "restricted to trusted networks"
+		state = "restricted by host firewall"
 	case FirewallStatusBlocked:
-		state = "bound publicly but blocked by firewall"
+		state = "blocked by host firewall"
 	case FirewallStatusLoopback:
 		state = "listening on loopback"
 	}

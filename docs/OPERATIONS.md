@@ -202,6 +202,43 @@ expired day partitions, so retention is applied at day granularity.
 observes. Watch the log directory or bucket size against your window, and back up
 the archive if you need events beyond it.
 
+### Host and container log retention
+
+Vulnfrog never prunes source logs on the host. The agent tails the paths configured
+in `logs.auth_paths`, `logs.audit_paths`, and `logs.firewall_paths` (or their
+defaults) and keeps its inode and offset cursors in `log_cursor_file`; once events
+are shipped, their lifetime is controlled by the server's `retention_days`. Keep
+host-side log rotation at least as long as your incident response window, and
+retain a copy of the cursor file with backups so restarts and rotations do not
+replay or skip events.
+
+Containers need separate attention. Logs written only to a container's writable
+layer disappear when the container is recreated by a redeploy, `docker compose up`,
+or Kubernetes pod replacement, which can erase the pre-compromise timeline for the
+exact event you are investigating. Configure the container runtime to write logs
+to durable storage outside the container filesystem (for example a host bind mount,
+the Docker `journald` or rotated `json-file` host log directory, or a dedicated log
+volume), keep that storage long enough for retrospective analysis, and include it
+in your own log shipping or backup pipeline. Do not rely on `docker logs` alone
+after a container has been replaced.
+
+### Retrospective DNS chronology correlation
+
+Vulnfrog's shipped host logs cover auth, audit, and firewall activity, not recursive
+DNS resolver logs. To reconstruct a compromise timeline in order, retain DNS
+resolver or forwarding logs (client address or host identity, query name, type,
+response, and UTC timestamp) in a durable store whose retention window is at least
+as long as `log_store.retention_days`. Keep all hosts and resolvers synchronized
+with NTP; clock skew breaks chronological joins between Vulnfrog runtime or
+detection events and DNS lookups.
+
+When an investigation needs DNS context, export the resolver logs and ingest them
+into Vulnfrog alongside the host timeline with `vulnfrog ingest` (for example
+`--format syslog` or `--format json` with `--hostname` and `--source dns`), then
+query both streams with `vulnfrog logs` and `vulnfrog runtime`. Keep resolver logs
+outside the compromised host where possible so an attacker cannot delete them
+during an incident.
+
 ### Log search completeness and cursor pagination
 
 Query the active store with:
@@ -747,6 +784,24 @@ sudo vulnfrog-agent upgrade --version latest --insecure --sha256 <64-hex-digest>
 ```
 
 See [evidence/egress-and-benchmarks.md](evidence/egress-and-benchmarks.md) for the traced zero-telemetry proof and benchmark fixtures that run against the hardened defaults.
+
+### Least-privilege Tailscale and mesh ACL hygiene
+
+When Vulnfrog servers, agents, or operators communicate over Tailscale or another
+mesh VPN, do not rely on flat broad access such as `autogroup:member` reaching every
+host on every port. Scope mesh ACLs by provider tag and destination port: for
+example, allow only an administrator tag to reach the Vulnfrog server on TCP `443`,
+and allow agent tags to reach only the server's HTTPS endpoint they require. Keep
+SSH, the server API, and any other service listening on the mesh interface behind
+separate explicit grants.
+
+Mesh provider tags are independent of Vulnfrog's host tags (`env=prod`,
+`role=web`); assign both deliberately and review ACL changes together with host
+enrollment. A private mesh address is not public internet exposure, but a
+fabricated or overly broad mesh grant still lets a compromised device reach the
+control plane or lateral services. Prefer short-lived or scoped credentials for
+operator clients, and avoid exposing the Vulnfrog HTTP listener to the mesh without
+TLS.
 
 ## Strict FIPS runtime mode
 

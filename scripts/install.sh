@@ -85,6 +85,25 @@ lower() {
 	printf '%s' "$1" | tr 'A-F' 'a-f'
 }
 
+sh_quote() {
+	_sq_in="$1"
+	_sq_out="'"
+	while [ -n "$_sq_in" ]; do
+		case "$_sq_in" in
+		*"'"*)
+			_sq_prefix=${_sq_in%%\'*}
+			_sq_out="${_sq_out}${_sq_prefix}'\\''"
+			_sq_in=${_sq_in#*\'}
+			;;
+		*)
+			_sq_out="${_sq_out}${_sq_in}"
+			_sq_in=""
+			;;
+		esac
+	done
+	printf '%s' "${_sq_out}'"
+}
+
 detect_platform() {
 	_uname_s="$(uname -s)"
 	case "$_uname_s" in
@@ -649,12 +668,48 @@ TMP_TARGET=""
 
 printf '\nInstalled vulnfrog %s -> %s\n' "$VERSION_LABEL" "$TARGET"
 
-case ":${PATH:-}:" in
-*":${INSTALL_DIR}:"*) ;;
-*)
-	printf "\nNote: %s is not on your PATH. Add it, e.g.:\n  export PATH=\"%s:\$PATH\"\n" "$INSTALL_DIR" "$INSTALL_DIR"
-	;;
+ABS_INSTALL_DIR="$(CDPATH= cd -P -- "$INSTALL_DIR" && pwd -P)"
+ABS_TARGET="${ABS_INSTALL_DIR}/${PROG}"
+
+RC_FILE="${HOME:-~}/.profile"
+case "${SHELL:-}" in
+*/zsh) RC_FILE="${HOME:-~}/.zshrc" ;;
+*/bash) RC_FILE="${HOME:-~}/.bashrc" ;;
 esac
 
-printf '\nVerify:  %s version\n' "$PROG"
-printf 'Next:    %s setup   # or: %s login\n' "$PROG" "$PROG"
+HAS_COLON=0
+case "$ABS_INSTALL_DIR" in
+*:*) HAS_COLON=1 ;;
+esac
+ON_PATH=0
+if [ "$HAS_COLON" -eq 0 ]; then
+	case ":${PATH:-}:" in
+	*":${ABS_INSTALL_DIR}:"*) ON_PATH=1 ;;
+	esac
+fi
+
+if [ "$ON_PATH" -eq 1 ]; then
+	CMD="$PROG"
+else
+	CMD="$(sh_quote "$ABS_TARGET")"
+	if [ "$HAS_COLON" -eq 1 ]; then
+		printf '\nNote: %s contains a colon, so POSIX PATH cannot contain it.\n' "$ABS_INSTALL_DIR"
+	else
+		printf '\nNote: %s is not on your PATH. Add it to %s:\n' "$ABS_INSTALL_DIR" "$RC_FILE"
+		printf '  export PATH=%s:"$PATH"\n' "$(sh_quote "$ABS_INSTALL_DIR")"
+	fi
+	printf 'Run it directly instead:\n'
+	printf '  %s version\n' "$CMD"
+fi
+
+printf '\nVerify:  %s version\n' "$CMD"
+case "$OS" in
+darwin)
+	printf 'Next:    %s scan user@your-server\n' "$CMD"
+	printf '         %s scan   # local scan targets Linux servers\n' "$CMD"
+	;;
+*)
+	printf 'Next:    %s scan\n' "$CMD"
+	printf '         %s scan user@your-server\n' "$CMD"
+	;;
+esac

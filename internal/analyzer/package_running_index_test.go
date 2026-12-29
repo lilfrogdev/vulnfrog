@@ -13,9 +13,6 @@ func referencePackageRunning(x *snapshotIndex, name string) bool {
 	if name == "" {
 		return false
 	}
-	if x.hasOpenSSLListener && (strings.HasPrefix(name, "openssl") || strings.Contains(name, "libssl")) {
-		return true
-	}
 	if _, ok := x.runningContainerPkgs[name]; ok {
 		return true
 	}
@@ -73,9 +70,6 @@ func TestPackageRunningMatchesReference(t *testing.T) {
 		},
 	}
 	idx := newSnapshotIndex(facts, true)
-	if idx.hasOpenSSLListener {
-		t.Fatal("unexpected OpenSSL listener on port 8080")
-	}
 	if _, ok := idx.runningContainerPkgs["libstopped"]; ok {
 		t.Fatal("stopped container package leaked into runningContainerPkgs")
 	}
@@ -104,14 +98,16 @@ func TestPackageRunningMatchesReference(t *testing.T) {
 		{"liblzma5", true},
 		{"sshd", true},
 		{"ssh", true},
-		{"openssh-client", true},
+		{"openssh-client", false},
 		{"OpenSSH-Server", true},
 		{"postgres", true},
 		{"postgresql-16", true},
-		{"postgresql-client", true},
+		{"postgresql-client", false},
 		{"redis", true},
 		{"redis-server", true},
 		{"redis-tools", true},
+		{"docker", false},
+		{"docker.io", true},
 		{"docker-ce", true},
 		{"containerd", true},
 		{"runc", true},
@@ -156,6 +152,33 @@ func TestPackageRunningMatchesReference(t *testing.T) {
 	}
 }
 
+func TestPackageRunningClientToolsDoNotInheritDaemonProcesses(t *testing.T) {
+	facts := models.SnapshotFacts{
+		Processes: []models.ProcessInfo{
+			{Comm: "sshd", Args: "-D"},
+			{Comm: "postgres", Args: "-D"},
+			{Comm: "redis-server", Args: "*:6379"},
+			{Comm: "dockerd", Args: "--host=tcp://0.0.0.0:2375"},
+		},
+	}
+	idx := newSnapshotIndex(facts, true)
+	for _, name := range []string{"openssh-client", "postgresql-client", "postgresql-client-16", "redis-tools", "docker"} {
+		got := idx.packageRunning(name)
+		want := referencePackageRunning(idx, name)
+		if got != want || got {
+			t.Fatalf("packageRunning(%q) = %v, reference = %v, want false", name, got, want)
+		}
+	}
+	for _, name := range []string{"openssh-server", "postgresql", "redis-server", "docker.io"} {
+		if !idx.packageRunning(name) {
+			t.Fatalf("packageRunning(%q) = false, want true", name)
+		}
+	}
+	if packageServiceKeywords("openssh-client") != nil {
+		t.Fatal("client package inherited daemon service keywords")
+	}
+}
+
 func TestPackageRunningShortSubstringRequiresFourBytes(t *testing.T) {
 	facts := models.SnapshotFacts{
 		Docker: models.DockerPosture{Containers: []models.DockerContainer{
@@ -181,27 +204,16 @@ func TestPackageRunningShortSubstringRequiresFourBytes(t *testing.T) {
 	}
 }
 
-func TestPackageRunningOpenSSLListenerFastPath(t *testing.T) {
+func TestPackageRunningDoesNotInferOpenSSLFromTLSPort(t *testing.T) {
 	idx := newSnapshotIndex(models.SnapshotFacts{
 		Ports: []models.ListeningSocket{{Protocol: "tcp", Port: 443, Process: "tlsd"}},
 	}, true)
-	if !idx.hasOpenSSLListener {
-		t.Fatal("expected hasOpenSSLListener to be set")
-	}
 	for _, name := range []string{"openssl", "libssl3", "libssl3t64:arm64"} {
 		got := idx.packageRunning(name)
 		want := referencePackageRunning(idx, name)
-		if got != want || !got {
-			t.Fatalf("packageRunning(%q) = %v, reference = %v, want true", name, got, want)
+		if got != want || got {
+			t.Fatalf("packageRunning(%q) = %v, reference = %v, want false", name, got, want)
 		}
-	}
-
-	without := newSnapshotIndex(models.SnapshotFacts{}, true)
-	if without.hasOpenSSLListener {
-		t.Fatal("unexpected OpenSSL listener without ports")
-	}
-	if without.packageRunning("openssl") || referencePackageRunning(without, "openssl") {
-		t.Fatal("openssl should not match without listener or packages")
 	}
 }
 
@@ -271,5 +283,100 @@ func BenchmarkPackageRunningMisses(b *testing.B) {
 				b.Fatalf("unexpected match for %q", query)
 			}
 		}
+	}
+}
+
+func TestPackageRunningColdAndWarmReferenceParity(t *testing.T) {
+	cases := []struct {
+		name         string
+		containerPkg string
+		query        string
+		want         bool
+	}{
+		{"redis-tools with arch suffix", "redis-tools", "redis-tools:amd64", true},
+		{"nginx query against nginx-common", "nginx-common", "nginx", false},
+		{"nginx-common query against nginx", "nginx", "nginx-common", false},
+		{"nginx-common exact", "nginx-common", "nginx-common", true},
+		{"nginx exact", "nginx", "nginx", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := models.SnapshotFacts{
+				Docker: models.DockerPosture{Containers: []models.DockerContainer{
+					{ID: "c1", Name: "web", Image: "app:1", State: "running"},
+				}},
+				ContainerPackages: []models.ContainerPackageInfo{
+					{ContainerID: "c1", ContainerName: "web", Name: tc.containerPkg, Ecosystem: "Debian"},
+				},
+			}
+			cold := newSnapshotIndex(facts, true)
+			gotCold := cold.packageRunning(tc.query)
+			want := referencePackageRunning(cold, tc.query)
+			if gotCold != want || gotCold != tc.want {
+				t.Fatalf("cold packageRunning(%q) = %v, reference = %v, want %v", tc.query, gotCold, want, tc.want)
+			}
+			warm := newSnapshotIndex(facts, true)
+			warm.ensureRunningIndex()
+			gotWarm := warm.packageRunning(tc.query)
+			wantWarm := referencePackageRunning(warm, tc.query)
+			if gotWarm != wantWarm || gotWarm != tc.want {
+				t.Fatalf("warm packageRunning(%q) = %v, reference = %v, want %v", tc.query, gotWarm, wantWarm, tc.want)
+			}
+			retry := cold.packageRunning(tc.query)
+			if retry != gotCold {
+				t.Fatalf("repeat packageRunning(%q) = %v, first = %v", tc.query, retry, gotCold)
+			}
+		})
+	}
+}
+
+func TestPackageRunningClientColdLookupInitializesContainerIndex(t *testing.T) {
+	facts := models.SnapshotFacts{
+		Docker: models.DockerPosture{Containers: []models.DockerContainer{
+			{ID: "c1", Name: "cache", Image: "redis:7", State: "running"},
+		}},
+		ContainerPackages: []models.ContainerPackageInfo{
+			{ContainerID: "c1", ContainerName: "cache", Name: "redis-tools", Ecosystem: "Debian"},
+		},
+	}
+	idx := newSnapshotIndex(facts, true)
+	if !idx.packageRunning("redis-tools:amd64") {
+		t.Fatal("cold client package lookup missed running container package")
+	}
+	if idx.runningIndexed {
+		t.Fatal("client lookup built process bigram index")
+	}
+	if !idx.containerPkgIndexed {
+		t.Fatal("client lookup did not initialize container package index")
+	}
+}
+
+func TestPackageRunningNormalizedProcessParityColdAndWarm(t *testing.T) {
+	cases := []struct {
+		name      string
+		processes []models.ProcessInfo
+		query     string
+		want      bool
+	}{
+		{"curl arch suffix", []models.ProcessInfo{{Comm: "curl", Args: "-s"}}, "curl:amd64", true},
+		{"jq two bytes", []models.ProcessInfo{{Comm: "jq", Args: "."}}, "jq", true},
+		{"openssh-client client guard", []models.ProcessInfo{{Comm: "sshd"}}, "openssh-client", false},
+		{"redis-tools client guard", []models.ProcessInfo{{Comm: "redis-server"}}, "redis-tools:amd64", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := models.SnapshotFacts{Processes: tc.processes}
+			cold := newSnapshotIndex(facts, true)
+			gotCold := cold.packageRunning(tc.query)
+			if want := referencePackageRunning(cold, tc.query); gotCold != want || gotCold != tc.want {
+				t.Fatalf("cold packageRunning(%q) = %v, reference = %v, want %v", tc.query, gotCold, want, tc.want)
+			}
+			warm := newSnapshotIndex(facts, true)
+			warm.ensureRunningIndex()
+			gotWarm := warm.packageRunning(tc.query)
+			if want := referencePackageRunning(warm, tc.query); gotWarm != want || gotWarm != tc.want {
+				t.Fatalf("warm packageRunning(%q) = %v, reference = %v, want %v", tc.query, gotWarm, want, tc.want)
+			}
+		})
 	}
 }

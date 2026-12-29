@@ -19,24 +19,36 @@
 
 Vulnfrog turns your Linux servers, configurations, and runtime activity into live context your AI agents can query and act on. It ships as two static pure-Go binaries (`vulnfrog` and `vulnfrog-agent`) with no web dashboard, no SaaS control plane, and zero telemetry.
 
-## Quickstart
+## Try It in 10 Seconds
 
-**1. Install** the CLI and server (Linux and macOS):
+Install the CLI and server (Linux and macOS), then run an instant read-only scan (zero setup, zero daemon, nothing left behind):
 
 ```sh
 curl -fsSL https://vulnfrog.com/install.sh | sh
-```
-
-**2. Instant read-only scan** (zero setup, zero daemon, nothing left behind):
-
-```sh
 vulnfrog scan                       # read-only local Linux posture + CVE brief
 vulnfrog scan ops@web-1             # read-only SSH scan from macOS/Windows/Linux, nothing installed
 ```
 
+A sample scan brief with a capped CVE list and honest exposure scope labels:
+
+```text
+Vulnfrog Security Brief: web-1   Posture: 58/100   [ssh:ops@web-1]
+Checked 147 packages, 6 ports, 2 containers, SSH, firewall -> 2 reachable, 4 total risks
+Top Risks:
+  1. [HIGH] nginx is Internet-exposed on port 443 with known CVEs (public host IP; verify upstream cloud security groups or network routers)
+     port 443 (nginx), package nginx 1.24.0-2ubuntu7, cves CVE-2024-1111, CVE-2024-2222, CVE-2025-3333 (+12 more)
+     Fix: upgrade nginx to 1.24.0-2ubuntu7.1
+  2. [MEDIUM] Redis listens on port 6379 for external/network access (private host IP; verify NAT/cloud firewall)
+     port 6379 (redis-server), package redis-server 7.0.15-1ubuntu0.1
+     Fix: bind to 127.0.0.1 or restrict with firewall rules
+Next: continuous monitoring on ops@web-1 -> vulnfrog enroll ssh ops@web-1
+```
+
 Local scan targets Linux servers (on macOS or Windows, scan a remote Linux host with `vulnfrog scan user@your-server`). `--offline` disables OSV advisory lookups (remote SSH targets still connect over SSH, and local Docker inspection tries the local socket first before falling back to the active Docker CLI context). Add `--json` for scripts or agents.
 
-**3. Continuous monitoring** (pick your topology):
+## Deploy Continuous Monitoring
+
+Pick your topology:
 
 Single VPS (server + local agent with hardened `vps-web` profile):
 
@@ -165,6 +177,7 @@ vulnfrog doctor                         # end-to-end health, auth, and /mcp chec
 | [Remediation & Cases](docs/remediation/cases-and-verified-remediation.md) | Case lifecycle, verified remediation predicates, signed proofs, maintenance windows, and case-scoped wakeups |
 | [Operations](docs/OPERATIONS.md) | Parquet/S3/ClickHouse, universal log ingest, OCSF SIEM export, ticketing/ChatOps, K8s/OCI scanning, declarative YAML, alerts, Prometheus `/metrics`, and signed offline bundles |
 | [Security & Supply Chain](docs/SECURITY_AUDIT.md) | Security invariants, FIPS 140-3, reproducible builds, and supply-chain verification |
+| [Release Requirements](docs/RELEASE_REQUIREMENTS.md) | Hard release gates for scope, review, invariants, verification, supply-chain parity, and honesty |
 | [Distribution Guides](docs/distribution/README.md) | Helm chart, `vulnfrog-agent` image, `vps-web` profile, 12 MCP clients, Ansible role, and Homebrew formula |
 | [Evidence & Benchmarks](docs/evidence/README.md) | Reachability bounds, external scan ingestion, CBOM evidence, egress proof, and benchmark harness |
 | [Agent Skill](SKILL.md) | Agent integration and MCP tool reference |

@@ -121,6 +121,13 @@ type hostEvaluation struct {
 	assetKeys      map[string]struct{}
 	affectedAssets []evalAsset
 	query          triageQuery
+	host           models.Host
+	snapshot       *models.Snapshot
+	now            time.Time
+	fwIdx          firewallIndex
+	fwReady        bool
+	reachIdx       *reachabilityIndex
+	containerInv   *containerInventory
 	facts          models.SnapshotFacts
 	result         models.TriageHostResult
 	present        bool
@@ -552,6 +559,9 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 
 	ev := &hostEvaluation{
 		query:          query,
+		host:           host,
+		snapshot:       input.Snapshot,
+		now:            time.Now().UTC(),
 		facts:          facts,
 		result:         result,
 		socketKeys:     make(map[string]struct{}),
@@ -570,7 +580,7 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 			continue
 		}
 		if idx == nil {
-			idx = newSnapshotIndex(facts, true)
+			idx = newSnapshotIndexWithFirewall(facts, true, ev.firewall())
 		}
 		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Arch, pkg.Manager, pkg.Ecosystem, "", "", "", idx.packageRunning(pkg.Name))
 	}
@@ -607,85 +617,98 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		if !ok {
 			continue
 		}
-		running := true
-		if container, found := containerByNameOrID(pkg.ContainerName, facts.Docker.Containers); found {
-			running = containerRunningState(container.State)
+		running := false
+		res := ev.containers().resolveExplicit(pkg.ContainerID, pkg.ContainerName)
+		switch res.state {
+		case containerMatchFound:
+			running = containerRunningState(res.container.State)
+		case containerMatchNone:
+			running = len(facts.Docker.Containers) == 0
 		}
 		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Arch, pkg.Manager, pkg.Ecosystem, pkg.ContainerID, pkg.ContainerName, pkg.Image, running)
 	}
 
-	for _, container := range facts.Docker.Containers {
-		matched := false
-		if query.image != "" && imageMatches(container.Image, query.image) {
-			matched = true
-		}
-		if query.service != "" && processMatchesPackage(container.Name+" "+container.Image, query.service) {
-			matched = true
-		}
-		if !matched {
-			continue
-		}
-		ev.present = true
-		ev.addAsset(models.TriageMatchedAsset{
-			Kind:          "container",
-			Name:          container.Name,
-			ContainerName: container.Name,
-			Image:         container.Image,
-		})
-		if containerRunningState(container.State) {
-			ev.running = true
-			ev.addReason("Container %q (%s) is running.", container.Name, container.Image)
-		} else {
-			ev.addReason("Container %q (%s) exists but is not running.", container.Name, container.Image)
-		}
-		ev.associateContainer(container)
-	}
-
-	if query.service != "" {
-		for _, service := range facts.Services {
-			if !processMatchesPackage(service.Unit+" "+service.Process+" "+service.Description, query.service) {
+	if len(query.targets) == 0 {
+		for _, container := range facts.Docker.Containers {
+			matched := false
+			if query.image != "" && imageMatches(container.Image, query.image) {
+				matched = true
+			}
+			if query.service != "" && !isDockerDaemonQuery(query.service) && serviceMatchesProcessOrUnit(container.Name+" "+container.Image, query.service) {
+				matched = true
+			}
+			if !matched {
 				continue
 			}
 			ev.present = true
-			ev.addAsset(models.TriageMatchedAsset{Kind: "service", Name: service.Unit})
-			if serviceActiveState(service.ActiveState) {
+			ev.addAsset(models.TriageMatchedAsset{
+				Kind:          "container",
+				Name:          container.Name,
+				ContainerName: container.Name,
+				Image:         container.Image,
+			})
+			if containerRunningState(container.State) {
 				ev.running = true
-				ev.addReason("Service %s is active.", service.Unit)
+				ev.addReason("Container %q (%s) is running.", container.Name, container.Image)
 			} else {
-				ev.addReason("Service %s is not active (%s).", service.Unit, service.ActiveState)
+				ev.addReason("Container %q (%s) exists but is not running.", container.Name, container.Image)
 			}
+			ev.associateContainer(container)
 		}
-		for _, socket := range facts.Ports {
-			if !processMatchesPackage(socket.Process+" "+socket.ContainerName, query.service) {
-				continue
-			}
-			ev.present = true
-			ev.running = true
-			ev.addSocket(socket)
-			ev.addAsset(models.TriageMatchedAsset{
-				Kind:        "service",
-				Name:        socket.Process,
-				Port:        socket.Port,
-				BindAddress: socket.BindAddress,
-			})
-		}
-	}
 
-	if query.port > 0 {
-		for _, socket := range facts.Ports {
-			if socket.Port != query.port {
-				continue
+		if query.service != "" {
+			for _, service := range facts.Services {
+				if !serviceMatchesProcessOrUnit(service.Unit+" "+service.Process+" "+service.Description, query.service) {
+					continue
+				}
+				ev.present = true
+				ev.addAsset(models.TriageMatchedAsset{Kind: "service", Name: service.Unit})
+				if serviceActiveState(service.ActiveState) {
+					ev.running = true
+					ev.addReason("Service %s is active.", service.Unit)
+				} else {
+					ev.addReason("Service %s is not active (%s).", service.Unit, service.ActiveState)
+				}
 			}
-			ev.present = true
-			ev.running = true
-			ev.addSocket(socket)
-			ev.addAsset(models.TriageMatchedAsset{
-				Kind:        "port",
-				Name:        socket.Process,
-				Port:        socket.Port,
-				BindAddress: socket.BindAddress,
-			})
-			ev.addReason("Port %d/%s is listening on %s.", socket.Port, normalizeProtocol(socket.Protocol), socket.BindAddress)
+			for _, socket := range facts.Ports {
+				matched := serviceMatchesProcessOrUnit(socket.Process, query.service)
+				_, proxy := proxyProcessNames[normalizeProcessName(socket.Process)]
+				if !matched && !proxy {
+					if res := ev.containers().resolveSocket(socket); res.state == containerMatchFound && serviceMatchesProcessOrUnit(res.container.Name, query.service) {
+						matched = true
+					}
+				}
+				if !matched {
+					continue
+				}
+				ev.present = true
+				ev.running = true
+				ev.addSocket(socket)
+				ev.addAsset(models.TriageMatchedAsset{
+					Kind:        "service",
+					Name:        socket.Process,
+					Port:        socket.Port,
+					BindAddress: socket.BindAddress,
+				})
+			}
+		}
+
+		if query.port > 0 {
+			for _, socket := range facts.Ports {
+				if socket.Port != query.port {
+					continue
+				}
+				ev.present = true
+				ev.running = true
+				ev.addSocket(socket)
+				ev.addAsset(models.TriageMatchedAsset{
+					Kind:        "port",
+					Name:        socket.Process,
+					Port:        socket.Port,
+					BindAddress: socket.BindAddress,
+				})
+				ev.addReason("Port %d/%s is listening on %s.", socket.Port, normalizeProtocol(socket.Protocol), socket.BindAddress)
+			}
 		}
 	}
 
@@ -707,9 +730,6 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		reachability = &dec
 		if dec.State == models.Reachable {
 			ev.running = true
-			if dec.HighestStage == models.ReachabilityStageExposed || dec.HighestStage == models.ReachabilityStageRuntimeSignal {
-				ev.exposed = true
-			}
 		}
 	}
 
@@ -789,8 +809,14 @@ type triageReachTarget struct {
 
 func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvaluation) models.ReachabilityDecision {
 	var idx *reachabilityIndex
-	if snap != nil {
-		idx = newReachabilityIndex(snap.Facts)
+	getIdx := func() *reachabilityIndex {
+		if snap == nil {
+			return nil
+		}
+		if idx == nil {
+			idx = ev.reachability()
+		}
+		return idx
 	}
 	targets := make([]triageReachTarget, 0, len(ev.affectedAssets))
 	for _, ea := range ev.affectedAssets {
@@ -804,8 +830,8 @@ func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvalua
 			arch:      ea.arch,
 			container: asset.Kind == "container_package" || asset.ContainerName != "",
 		}
-		if idx != nil && (target.version == "" || target.arch == "") {
-			if snapVersion, snapArch := idx.packageLookup(asset.Name); snapVersion != "" || snapArch != "" {
+		if snap != nil && (target.version == "" || target.arch == "") {
+			if snapVersion, snapArch := getIdx().packageLookup(asset.Name); snapVersion != "" || snapArch != "" {
 				if target.version == "" {
 					target.version = snapVersion
 				}
@@ -822,8 +848,8 @@ func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvalua
 				continue
 			}
 			rt := triageReachTarget{name: target.name}
-			if idx != nil {
-				rt.version, rt.arch = idx.packageLookup(target.name)
+			if snap != nil {
+				rt.version, rt.arch = getIdx().packageLookup(target.name)
 			}
 			targets = append(targets, rt)
 		}
@@ -839,19 +865,7 @@ func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvalua
 	decisions := make([]models.ReachabilityDecision, 0, len(targets))
 	for _, target := range targets {
 		if target.container {
-			decision := models.ReachabilityDecision{
-				VerdictVersion: models.ReachabilityVerdictVersion,
-				Coverage:       models.ReachabilityCoverageUnavailable,
-				State:          models.Unknown,
-				HighestStage:   models.ReachabilityStagePresent,
-				Reasons:        []string{"container_workload_scope_unsupported"},
-			}
-			if snap != nil {
-				raw, hasRaw := snap.Facts.RawCollectorReport("loaded_libraries")
-				decision.ObservedAt = reachabilityObservedAt(snap, raw, hasRaw)
-				decision.Coverage = loadedLibrariesCoverage(snap.Facts)
-			}
-			decisions = append(decisions, decision)
+			decisions = append(decisions, unsupportedContainerReachability(snap))
 			continue
 		}
 		targetService := service
@@ -865,10 +879,26 @@ func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvalua
 			Architecture:   target.arch,
 			Service:        targetService,
 			Now:            time.Now().UTC(),
-			Index:          idx,
+			Index:          getIdx(),
 		}))
 	}
 	return aggregateReachabilityDecisions(decisions)
+}
+
+func unsupportedContainerReachability(snap *models.Snapshot) models.ReachabilityDecision {
+	decision := models.ReachabilityDecision{
+		VerdictVersion: models.ReachabilityVerdictVersion,
+		Coverage:       models.ReachabilityCoverageUnavailable,
+		State:          models.Unknown,
+		HighestStage:   models.ReachabilityStagePresent,
+		Reasons:        []string{"container_workload_scope_unsupported"},
+	}
+	if snap != nil {
+		raw, hasRaw := snap.Facts.RawCollectorReport("loaded_libraries")
+		decision.ObservedAt = reachabilityObservedAt(snap, raw, hasRaw)
+		decision.Coverage = loadedLibrariesCoverage(snap.Facts)
+	}
+	return decision
 }
 
 func aggregateReachabilityDecisions(decisions []models.ReachabilityDecision) models.ReachabilityDecision {
@@ -1037,12 +1067,15 @@ func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, a
 	}
 
 	if containerName == "" && containerID == "" {
+		sockets, loaded := ev.packageListeningSockets(name, version, arch)
 		if running {
 			ev.running = true
 			ev.addReason("%s is actively running on the host.", name)
+		} else if loaded {
+			ev.running = true
+			ev.addReason("%s is loaded by a running process on the host.", name)
 		}
-		sockets := socketsForTarget(name, ev.facts)
-		if len(sockets) > 0 && !running {
+		if len(sockets) > 0 && !ev.running {
 			ev.running = true
 			ev.addReason("%s is listening on a host port.", name)
 		}
@@ -1055,28 +1088,8 @@ func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, a
 		ev.running = true
 		ev.addReason("%s is running inside container %q.", name, containerName)
 	}
-	associated := false
-	if container, ok := containerByNameOrID(containerName, ev.facts.Docker.Containers); ok {
-		ev.associateContainer(container)
-		associated = true
-	}
-	if !associated && containerID != "" {
-		if container, ok := containerByNameOrID(containerID, ev.facts.Docker.Containers); ok {
-			ev.associateContainer(container)
-			associated = true
-		}
-	}
-	if !associated {
-		for _, socket := range ev.facts.Ports {
-			if containerName != "" && strings.EqualFold(socket.ContainerName, containerName) {
-				ev.addSocket(socket)
-				continue
-			}
-			if containerID != "" && socket.ContainerID != "" &&
-				(strings.HasPrefix(socket.ContainerID, containerID) || strings.HasPrefix(containerID, socket.ContainerID)) {
-				ev.addSocket(socket)
-			}
-		}
+	if res := ev.containers().resolveExplicit(containerID, containerName); res.state == containerMatchFound {
+		ev.associateContainer(res.container)
 	}
 }
 
@@ -1098,7 +1111,7 @@ func evaluateVersionRanges(ranges []versionRange, installed string) (packageVers
 	for _, r := range ranges {
 		if len(r.versions) > 0 {
 			for _, candidate := range r.versions {
-				if strings.EqualFold(strings.TrimSpace(candidate), strings.TrimSpace(installed)) {
+				if strings.TrimSpace(candidate) == strings.TrimSpace(installed) {
 					return versionAffected, r.fixed, r.introduced
 				}
 			}
@@ -1144,6 +1157,14 @@ func evaluateVersionRanges(ranges []versionRange, installed string) (packageVers
 	return versionAffected, "", ""
 }
 
+func (ev *hostEvaluation) containers() *containerInventory {
+	if ev.containerInv == nil {
+		inv := newContainerInventory(ev.facts.Docker.Containers)
+		ev.containerInv = &inv
+	}
+	return ev.containerInv
+}
+
 func (ev *hostEvaluation) associateContainer(container models.DockerContainer) {
 	if container.RunningAsRoot {
 		ev.rootSeen = true
@@ -1151,16 +1172,61 @@ func (ev *hostEvaluation) associateContainer(container models.DockerContainer) {
 	if container.Privileged {
 		ev.privilegedSeen = true
 	}
+	inv := ev.containers()
 	for _, socket := range ev.facts.Ports {
-		if _, ok := containerForSocket(socket, []models.DockerContainer{container}); ok {
+		res := inv.resolveSocket(socket)
+		if res.state == containerMatchFound && sameContainerIdentity(res.container, container) {
 			ev.addSocket(socket)
 		}
 	}
 }
 
+func (ev *hostEvaluation) firewall() firewallIndex {
+	if !ev.fwReady {
+		ev.fwIdx = newFirewallIndex(ev.facts.Firewall)
+		ev.fwReady = true
+	}
+	return ev.fwIdx
+}
+
+func (ev *hostEvaluation) reachability() *reachabilityIndex {
+	if ev.reachIdx == nil {
+		ev.reachIdx = newReachabilityIndexWithFirewall(ev.facts, ev.firewall())
+	}
+	return ev.reachIdx
+}
+
+func (ev *hostEvaluation) packageListeningSockets(name, version, arch string) ([]models.ListeningSocket, bool) {
+	seen := make(map[string]struct{})
+	out := make([]models.ListeningSocket, 0)
+	add := func(socket models.ListeningSocket) {
+		key := fmt.Sprintf("%s|%s|%d|%d", normalizeProtocol(socket.Protocol), socket.BindAddress, socket.Port, socket.PID)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, socket)
+	}
+	inv := ev.containers()
+	for _, socket := range ev.facts.Ports {
+		if inv.owned(socket) {
+			continue
+		}
+		if packageBindsSocket(name, socket, false, nil) {
+			add(socket)
+		}
+	}
+	_, allListening, _, _, loaded := verifiedLoadedLibrarySockets(ev.snapshot, ev.facts, ev.firewall(), ev.reachability(), ev.now, name, version, arch)
+	for _, socket := range allListening {
+		add(socket)
+	}
+	return out, loaded
+}
+
 func (ev *hostEvaluation) evaluateExposure() {
+	fwIdx := ev.firewall()
 	for _, socket := range ev.sockets {
-		status := firewallStatusFor(socket, ev.facts.Firewall)
+		status := fwIdx.status(socket)
 		asset := models.TriageMatchedAsset{
 			Kind:          "port",
 			Name:          socket.Process,
@@ -1170,16 +1236,31 @@ func (ev *hostEvaluation) evaluateExposure() {
 			ContainerName: socket.ContainerName,
 		}
 		ev.addAsset(asset)
-		service := socket.Process
-		if service == "" {
-			service = portServiceName(socket.Port)
-		}
+		service := listenerIdentity(socket, "unknown")
 		switch status {
 		case FirewallStatusExposed:
+			if isMeshVPNSocket(socket) && !meshServiceBindsSocket(socket, ev.primaryPackage) {
+				ev.addReason("Port %d/%s (%s) is a mesh VPN listener not owned by the queried package.", socket.Port, normalizeProtocol(socket.Protocol), service)
+				continue
+			}
 			ev.exposed = true
-			ev.addReason("Port %d/%s (%s) is publicly reachable and the firewall permits inbound access (exposed).", socket.Port, normalizeProtocol(socket.Protocol), service)
+			scope := classifyExposureScope(socket, ev.host, ev.facts, fwIdx, ev.now, true)
+			switch scope {
+			case ExposureScopePublicHostIP:
+				ev.addReason("Port %d/%s (%s) is exposed to the internet: the host interface has a public IP and the host firewall permits inbound access; upstream cloud security groups or network routers are not observable from the host.", socket.Port, normalizeProtocol(socket.Protocol), service)
+			case ExposureScopeUnverifiedFirewall:
+				ev.addReason("Port %d/%s (%s) is exposed to the network with unverified host firewall state (exposure scope: unverified_firewall).", socket.Port, normalizeProtocol(socket.Protocol), service)
+			case ExposureScopeMissingIPInventory:
+				ev.addReason("Port %d/%s (%s) is exposed to the network with missing host IP inventory (exposure scope: missing_ip_inventory).", socket.Port, normalizeProtocol(socket.Protocol), service)
+			case ExposureScopePrivateBind:
+				ev.addReason("Port %d/%s (%s) is bound on a private bind address (exposure scope: private_bind).", socket.Port, normalizeProtocol(socket.Protocol), service)
+			case ExposureScopeWildcardPrivateHostIP:
+				ev.addReason("Port %d/%s (%s) is exposed on a wildcard address of a non-public host (exposure scope: wildcard_private_host_ip).", socket.Port, normalizeProtocol(socket.Protocol), service)
+			default:
+				ev.addReason("Port %d/%s (%s) is exposed to the network (exposure scope: %s).", socket.Port, normalizeProtocol(socket.Protocol), service, scope)
+			}
 		case FirewallStatusRestricted, FirewallStatusBlocked:
-			ev.addReason("Port %d/%s (%s) is bound publicly but the firewall status is %s.", socket.Port, normalizeProtocol(socket.Protocol), service, status)
+			ev.addReason("Port %d/%s (%s) is bound to a network address but the host firewall status is %s; the host firewall blocks or restricts inbound access.", socket.Port, normalizeProtocol(socket.Protocol), service, status)
 		case FirewallStatusLoopback:
 			ev.addReason("Port %d/%s (%s) is bound to loopback/private addresses only.", socket.Port, normalizeProtocol(socket.Protocol), service)
 		}
@@ -1399,22 +1480,6 @@ func containerRunningState(state string) bool {
 	return false
 }
 
-func containerByNameOrID(value string, containers []models.DockerContainer) (models.DockerContainer, bool) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return models.DockerContainer{}, false
-	}
-	for _, container := range containers {
-		if strings.EqualFold(container.Name, value) {
-			return container, true
-		}
-		if container.ID != "" && (strings.HasPrefix(container.ID, value) || strings.HasPrefix(value, container.ID)) {
-			return container, true
-		}
-	}
-	return models.DockerContainer{}, false
-}
-
 func managerFromEcosystem(ecosystem string) string {
 	ecosystem = strings.ToLower(strings.TrimSpace(ecosystem))
 	switch {
@@ -1446,17 +1511,82 @@ func normalizePackageName(name string) string {
 }
 
 var packageAliasGroups = [][]string{
-	{"openssh", "openssh-server", "openssh-client", "sshd", "ssh"},
+	{"openssh", "openssh-server", "sshd", "ssh"},
 	{"openssl", "libssl3", "libssl3t64", "libssl1.1", "libssl", "openssl1.1"},
-	{"postgresql", "postgresql-15", "postgresql-16", "postgresql-14", "postgresql-server", "postgres", "postgresql-client"},
+	{"postgresql", "postgresql-15", "postgresql-16", "postgresql-14", "postgresql-server", "postgres"},
 	{"xz-utils", "liblzma5", "liblzma", "xz"},
-	{"runc", "docker.io", "containerd", "docker-ce", "docker", "dockerd", "moby-engine"},
+	{"runc", "docker.io", "containerd", "docker-ce", "dockerd", "moby-engine"},
 	{"nginx", "nginx-core", "nginx-full", "nginx-common"},
-	{"redis", "redis-server", "redis-tools"},
+	{"redis", "redis-server"},
 }
 
-func packageAliases(name string) []string {
+func isClientOrToolPackage(name string) bool {
 	name = normalizePackageName(name)
+	if name == "" {
+		return false
+	}
+	if name == "docker" {
+		return true
+	}
+	base := stripTrailingVersionSegments(name)
+	for _, suffix := range []string{"-client", "-tools", "-cli", "-sftp-server", "-common", "-doc", "-docs"} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripTrailingVersionSegments(name string) string {
+	end := len(name)
+	for {
+		index := strings.LastIndexByte(name[:end], '-')
+		if index < 0 {
+			return name[:end]
+		}
+		if !versionToken(name[index+1 : end]) {
+			return name[:end]
+		}
+		end = index
+	}
+}
+
+func versionToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	digits := false
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if c >= '0' && c <= '9' {
+			digits = true
+			continue
+		}
+		if c != '.' {
+			return false
+		}
+	}
+	return digits && token[len(token)-1] != '.'
+}
+
+func numericVersionSuffix(suffix string) bool {
+	if suffix == "" {
+		return false
+	}
+	if suffix[0] == '-' || suffix[0] == '.' {
+		suffix = suffix[1:]
+	}
+	if suffix == "" || !versionToken(suffix) {
+		return false
+	}
+	return true
+}
+
+func packageAliasGroup(name string) []string {
+	return packageAliasGroupNormalized(normalizePackageName(name))
+}
+
+func packageAliasGroupNormalized(name string) []string {
 	if name == "" {
 		return nil
 	}
@@ -1466,12 +1596,22 @@ func packageAliases(name string) []string {
 				return group
 			}
 			if len(name) > len(alias) && strings.HasPrefix(name, alias) {
-				next := name[len(alias)]
-				if next == '-' || (next >= '0' && next <= '9') {
+				if numericVersionSuffix(name[len(alias):]) && !isClientOrToolPackage(name) {
 					return group
 				}
 			}
 		}
+	}
+	return nil
+}
+
+func packageAliases(name string) []string {
+	if group := packageAliasGroup(name); group != nil {
+		return group
+	}
+	name = normalizePackageName(name)
+	if name == "" {
+		return nil
 	}
 	return []string{name}
 }
@@ -1485,13 +1625,37 @@ func packageMatches(candidate, target string) bool {
 	if candidate == target {
 		return true
 	}
+	if isClientOrToolPackage(candidate) != isClientOrToolPackage(target) {
+		return false
+	}
 	if len(candidate) >= 4 && len(target) >= 4 {
 		if strings.Contains(candidate, target) || strings.Contains(target, candidate) {
 			return true
 		}
 	}
-	for _, left := range packageAliases(candidate) {
-		for _, right := range packageAliases(target) {
+	candidateGroup := packageAliasGroupNormalized(candidate)
+	targetGroup := packageAliasGroupNormalized(target)
+	if len(candidateGroup) == 0 && len(targetGroup) == 0 {
+		return false
+	}
+	if len(candidateGroup) == 0 {
+		for _, right := range targetGroup {
+			if right == candidate {
+				return true
+			}
+		}
+		return false
+	}
+	if len(targetGroup) == 0 {
+		for _, left := range candidateGroup {
+			if left == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, left := range candidateGroup {
+		for _, right := range targetGroup {
 			if left == right {
 				return true
 			}
@@ -1509,8 +1673,55 @@ func processMatchesPackage(value, name string) bool {
 	return matchesProcessKeywords(value, name, processKeywords(name))
 }
 
+func matchesDockerDaemonTokens(value string) bool {
+	for _, field := range strings.Fields(value) {
+		switch strings.Trim(field, ",;()[]") {
+		case "docker", "docker.service", "dockerd", "dockerd.service":
+			return true
+		}
+	}
+	return false
+}
+
+func isDockerDaemonQuery(service string) bool {
+	switch normalizeProcessName(service) {
+	case "docker", "dockerd":
+		return true
+	}
+	return false
+}
+
+func serviceMatchesProcessOrUnit(value, service string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	service = strings.ToLower(strings.TrimSpace(service))
+	if value == "" || service == "" {
+		return false
+	}
+	if service == "docker" || service == "docker.service" {
+		return matchesDockerDaemonTokens(value)
+	}
+	if strings.Contains(value, service) {
+		return true
+	}
+	return processMatchesPackage(value, service)
+}
+
 func processKeywords(name string) []string {
-	return append(packageServiceKeywords(name), packageAliases(name)...)
+	if isClientOrToolPackage(name) {
+		return nil
+	}
+	service := packageServiceKeywords(name)
+	group := packageAliasGroup(name)
+	switch {
+	case len(group) == 0:
+		return service
+	case len(service) == 0:
+		return group
+	}
+	out := make([]string, 0, len(service)+len(group))
+	out = append(out, service...)
+	out = append(out, group...)
+	return out
 }
 
 func matchesProcessKeywords(value, name string, keywords []string) bool {
@@ -1523,13 +1734,18 @@ func matchesProcessKeywords(value, name string, keywords []string) bool {
 			return true
 		}
 	}
-	return len(name) >= 3 && strings.Contains(value, name)
+	if isClientOrToolPackage(name) {
+		return false
+	}
+	normalized := normalizePackageName(name)
+	return len(normalized) >= 2 && strings.Contains(value, normalized)
 }
 
 func socketsForTarget(name string, facts models.SnapshotFacts) []models.ListeningSocket {
 	out := make([]models.ListeningSocket, 0)
+	inv := newContainerInventory(facts.Docker.Containers)
 	for _, socket := range facts.Ports {
-		if socketMatchesPackage(name, socket, facts) {
+		if socketMatchesPackageWithInventory(name, socket, &inv) {
 			out = append(out, socket)
 		}
 	}
@@ -1537,38 +1753,15 @@ func socketsForTarget(name string, facts models.SnapshotFacts) []models.Listenin
 }
 
 func socketMatchesPackage(name string, socket models.ListeningSocket, facts models.SnapshotFacts) bool {
-	name = normalizePackageName(name)
-	if name == "" {
+	inv := newContainerInventory(facts.Docker.Containers)
+	return socketMatchesPackageWithInventory(name, socket, &inv)
+}
+
+func socketMatchesPackageWithInventory(name string, socket models.ListeningSocket, inv *containerInventory) bool {
+	if inv.owned(socket) {
 		return false
 	}
-	if strings.HasPrefix(name, "openssl") || strings.Contains(name, "libssl") {
-		switch socket.Port {
-		case 22, 443, 8443, 993, 995:
-			return true
-		}
-		if certServesPort(socket.Port, facts.TLSCerts) {
-			return true
-		}
-	}
-	haystack := strings.ToLower(strings.Join([]string{socket.Process, socket.ContainerName, portServiceName(socket.Port)}, " "))
-	if container, ok := containerForSocket(socket, facts.Docker.Containers); ok {
-		haystack += " " + strings.ToLower(container.Image+" "+container.Name)
-	}
-	for _, keyword := range packageServiceKeywords(name) {
-		if keyword != "" && strings.Contains(haystack, keyword) {
-			return true
-		}
-	}
-	for _, alias := range packageAliases(name) {
-		alias = strings.ToLower(alias)
-		if len(alias) < 2 {
-			continue
-		}
-		if strings.Contains(haystack, alias) {
-			return true
-		}
-	}
-	return false
+	return packageBindsSocket(name, socket, false, nil)
 }
 
 func normalizeImageName(image string) string {
