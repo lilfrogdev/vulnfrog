@@ -18,6 +18,19 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
+func (t *trackedOSVQuerier) CanEvaluateQueries() bool {
+	if t == nil || t.inner == nil {
+		return false
+	}
+	if client, ok := t.inner.(*analyzer.OSVClient); ok && client.OfflineBundleConfigured() {
+		return true
+	}
+	if checker, ok := t.inner.(analyzer.OSVCapabilityChecker); ok {
+		return checker.CanEvaluateQueries()
+	}
+	return true
+}
+
 func (s *Server) handleIngestEnroll(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		EnrollmentToken string            `json:"enrollment_token"`
@@ -474,13 +487,17 @@ func (s *Server) handleIngestSnapshotWithRefsMode(w http.ResponseWriter, r *http
 	applyHostMetadata(host, req.Facts.Host)
 
 	var (
-		drift       []models.DriftEvent
-		fimFindings []models.Finding
-		fimLogs     []models.SecurityLogEvent
+		drift               []models.DriftEvent
+		fimFindings         []models.Finding
+		analysisFIMFindings []models.Finding
+		fimLogs             []models.SecurityLogEvent
 	)
 	if prev != nil {
 		drift = analyzer.ComputeDrift(p.WorkspaceID, *host, *prev, snap)
-		fimFindings, _, fimLogs = analyzer.EvaluateFIM(p.WorkspaceID, *host, snap, prev, nil)
+		allFIMFindings, _, logs := analyzer.EvaluateFIMWithOptions(p.WorkspaceID, *host, snap, prev, nil, snap.CreatedAt, carriedForward)
+		fimLogs = logs
+		analysisFIMFindings = allFIMFindings
+		fimFindings = analyzer.FilterAuthoritativePreAcceptFIMFindings(allFIMFindings, snap.Facts, snap.CreatedAt, carriedForward)
 	}
 	updatedHost, ok := s.acceptIngestSnapshot(
 		w, ctx, p, host, snap, drift, fimFindings, fimLogs, evidenceMeta,
@@ -512,7 +529,7 @@ func (s *Server) handleIngestSnapshotWithRefsMode(w http.ResponseWriter, r *http
 			s.metrics.ObserveSnapshotAnalysis(time.Since(analysisStart))
 		}
 	}()
-	analysis, err := s.analyzeSnapshot(ctx, p.WorkspaceID, *updatedHost, snap, prev, fimFindings, now, false, nil)
+	analysis, err := s.analyzeSnapshot(ctx, p.WorkspaceID, *updatedHost, snap, prev, analysisFIMFindings, now, false, carriedForward, nil)
 	if err != nil {
 		switch snapshotAnalysisLoadStage(err) {
 		case snapshotLoadPolicy:
@@ -683,7 +700,7 @@ func (s *Server) acceptIngestSnapshot(
 	return updatedHost, true
 }
 
-// analyzeSnapshot loads policy, suppressions, and open findings, then analyzes snap.
+// analyzeSnapshot loads policy, suppressions, and unresolved findings, then analyzes snap.
 func (s *Server) analyzeSnapshot(
 	ctx context.Context,
 	workspaceID string,
@@ -693,6 +710,7 @@ func (s *Server) analyzeSnapshot(
 	fimFindings []models.Finding,
 	now time.Time,
 	carryForwardAll bool,
+	carried map[string]bool,
 	aborted func() bool,
 ) (*snapshotAnalysis, error) {
 	policy, err := s.loadWorkspacePolicy(ctx, workspaceID)
@@ -703,17 +721,34 @@ func (s *Server) analyzeSnapshot(
 	if err != nil {
 		return nil, &snapshotAnalysisError{stage: snapshotLoadSuppressions, err: err}
 	}
-	existing, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID, Status: models.FindingStatusOpen})
+	existing, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID, ExcludeStatus: models.FindingStatusResolved})
 	if err != nil {
 		return nil, &snapshotAnalysisError{stage: snapshotLoadFindings, err: err}
 	}
 	openByFP := make(map[string]models.Finding, len(existing))
+	unresolvedByFP := make(map[string]models.Finding, len(existing))
 	for _, f := range existing {
-		openByFP[f.Fingerprint] = f
+		switch f.Status {
+		case models.FindingStatusOpen:
+			openByFP[f.Fingerprint] = f
+			unresolvedByFP[f.Fingerprint] = f
+		case models.FindingStatusSuppressed:
+			unresolvedByFP[f.Fingerprint] = f
+		}
 	}
 
+	refNow := snap.CreatedAt
+	if refNow.IsZero() {
+		refNow = now
+	}
 	ctxWithOSV, osvAttempt := withOSVAttemptTracker(ctx)
-	res := s.analyzer.AnalyzeWithOptions(ctxWithOSV, workspaceID, host, snap, prev, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, SkipFIM: prev != nil})
+	res := s.analyzer.AnalyzeWithOptions(ctxWithOSV, workspaceID, host, snap, prev, *policy, suppressions, analyzer.AnalyzeOptions{
+		SkipAttackSurface: true,
+		SkipDrift:         true,
+		SkipFIM:           prev != nil,
+		ReferenceNow:      refNow,
+		CarriedCollectors: carried,
+	})
 	hasPackages := len(snap.Facts.Packages) > 0 || len(snap.Facts.ContainerPackages) > 0
 	osvFailed := res.OSVFailed || osvAttempt.failed.Load()
 	osvRecorded := s.osvOutcomeRecorded(policy, osvAttempt, hasPackages)
@@ -727,7 +762,19 @@ func (s *Server) analyzeSnapshot(
 	if aborted != nil && aborted() {
 		return nil, errSnapshotAnalysisAborted
 	}
-	analyzer.CarryForwardUnverifiedFindings(&res, snap.Facts, openByFP, carryForwardAll, osvFailed)
+	analyzer.CarryForwardUnverifiedFindingsWithOptions(&res, snap.Facts, unresolvedByFP, analyzer.CarryForwardOptions{
+		Host:                 host,
+		IncludeFIMTransition: carryForwardAll,
+		OSVFailed:            osvFailed,
+		OSVEvaluated:         res.OSVEvaluated,
+		KernelQuerySucceeded: res.KernelQuerySucceeded,
+		ReferenceNow:         refNow,
+		CheckFreshness:       snapshotRequiresEvidenceAuthority(snap.Facts),
+		CarriedCollectors:    carried,
+		Suppressions:         suppressions,
+		ApplySuppressions:    true,
+		SuppressionNow:       now,
+	})
 	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
 		if err := s.logStore.Append(ctx, workspaceID, res.FIMLogEvents); err != nil {
 			log.Printf("api: append FIM log events: %v", err)
@@ -759,32 +806,45 @@ func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snap
 		return carried
 	}
 	if !curr.CollectorAuthoritative("host") {
-		if curr.Host.Hostname == "" {
-			curr.Host.Hostname = prev.Facts.Host.Hostname
+		hostCopied := false
+		copyString := func(dst *string, src string) {
+			if *dst == "" && src != "" {
+				*dst = src
+				hostCopied = true
+			}
 		}
-		if curr.Host.OS == "" {
-			curr.Host.OS = prev.Facts.Host.OS
-		}
-		if curr.Host.Distro == "" {
-			curr.Host.Distro = prev.Facts.Host.Distro
-		}
-		if curr.Host.DistroVersion == "" {
-			curr.Host.DistroVersion = prev.Facts.Host.DistroVersion
-		}
-		if curr.Host.Kernel == "" {
-			curr.Host.Kernel = prev.Facts.Host.Kernel
-		}
-		if curr.Host.Arch == "" {
-			curr.Host.Arch = prev.Facts.Host.Arch
-		}
-		if curr.Host.UptimeSeconds == 0 {
+		copyString(&curr.Host.Hostname, prev.Facts.Host.Hostname)
+		copyString(&curr.Host.OS, prev.Facts.Host.OS)
+		copyString(&curr.Host.Distro, prev.Facts.Host.Distro)
+		copyString(&curr.Host.DistroVersion, prev.Facts.Host.DistroVersion)
+		copyString(&curr.Host.Kernel, prev.Facts.Host.Kernel)
+		copyString(&curr.Host.Arch, prev.Facts.Host.Arch)
+		if curr.Host.UptimeSeconds == 0 && prev.Facts.Host.UptimeSeconds != 0 {
 			curr.Host.UptimeSeconds = prev.Facts.Host.UptimeSeconds
+			hostCopied = true
 		}
 		if len(curr.Host.IPs) == 0 && len(prev.Facts.Host.IPs) > 0 {
 			curr.Host.IPs = append([]string(nil), prev.Facts.Host.IPs...)
+			hostCopied = true
 		}
-		if curr.Host.AgentVersion == "" {
-			curr.Host.AgentVersion = prev.Facts.Host.AgentVersion
+		copyString(&curr.Host.AgentVersion, prev.Facts.Host.AgentVersion)
+		copyString(&curr.Host.KernelVersion, prev.Facts.Host.KernelVersion)
+		copyString(&curr.Host.KernelBuild, prev.Facts.Host.KernelBuild)
+		if curr.Host.KernelLivepatch == nil && prev.Facts.Host.KernelLivepatch != nil {
+			curr.Host.KernelLivepatch = cloneKernelLivepatchInfo(prev.Facts.Host.KernelLivepatch)
+			hostCopied = true
+		}
+		if curr.Host.KernelObservation == nil && prev.Facts.Host.KernelObservation != nil {
+			obs := *prev.Facts.Host.KernelObservation
+			if prev.Facts.Host.KernelObservation.ObservedAt != nil {
+				at := *prev.Facts.Host.KernelObservation.ObservedAt
+				obs.ObservedAt = &at
+			}
+			curr.Host.KernelObservation = &obs
+			hostCopied = true
+		}
+		if hostCopied {
+			carried["host"] = true
 		}
 	}
 	if !curr.CollectorAuthoritative("packages") && len(curr.Packages) == 0 && len(prev.Facts.Packages) > 0 {
@@ -845,7 +905,51 @@ func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snap
 		curr.RuntimeSensor = cloneRuntimeSensorStatus(prev.Facts.RuntimeSensor)
 		carried["runtime"] = true
 	}
+	if prev.Facts.EvidenceSchemaVersion != 0 && !snapshotRequiresEvidenceAuthority(*curr) {
+		for _, name := range []string{
+			"host", "packages", "ports", "firewall", "ssh", "docker", "processes", "services",
+			"tls", "container_packages", "compliance", "crypto_assets", "fim", "stale_libraries",
+			"runtime", "loaded_libraries",
+		} {
+			carried[name] = true
+		}
+	}
+	obsNow := now.UTC()
+	for name, isCarried := range carried {
+		if !isCarried {
+			continue
+		}
+		if curr.CollectorReports == nil {
+			curr.CollectorReports = make(map[string]models.CollectorReport)
+		}
+		rep := curr.CollectorReports[name]
+		rep.Authoritative = false
+		status := strings.ToLower(strings.TrimSpace(rep.Status))
+		if status == "" || status == models.CollectorStatusComplete {
+			rep.Status = models.CollectorStatusPartial
+		}
+		if rep.Observation == nil {
+			at := obsNow
+			rep.Observation = &models.Observation{
+				State:         models.ObservationStateUnknown,
+				Reason:        models.ObservationReasonStale,
+				SchemaVersion: models.CurrentObservationSchemaVersion,
+				ObservedAt:    &at,
+				Detail:        "carried_forward_inventory",
+			}
+		}
+		curr.CollectorReports[name] = rep
+	}
 	return carried
+}
+
+func cloneKernelLivepatchInfo(src *models.KernelLivepatchInfo) *models.KernelLivepatchInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Patches = append([]string(nil), src.Patches...)
+	return &cp
 }
 
 type snapshotFreshSupplement struct {
@@ -853,16 +957,18 @@ type snapshotFreshSupplement struct {
 	Facts         struct {
 		EvidenceEpoch    string `json:"evidence_epoch"`
 		CollectorReports map[string]struct {
-			StartedAt             time.Time       `json:"started_at"`
-			CoverageVersion       int             `json:"coverage_version"`
-			Truncated             bool            `json:"truncated"`
-			SSHIncludesReadable   *bool           `json:"ssh_includes_readable"`
-			SSHUnresolvedMatch    bool            `json:"ssh_unresolved_match"`
-			SSHEffectiveObserved  bool            `json:"ssh_effective_observed"`
-			PortsCompleteFamilies *bool           `json:"ports_complete_families"`
-			PortNamespaceCoverage *bool           `json:"port_namespace_coverage,omitempty"`
-			TLSTrustComplete      *bool           `json:"tls_trust_complete,omitempty"`
-			TLSTrustValidated     map[string]bool `json:"tls_trust_validated"`
+			StartedAt             time.Time           `json:"started_at"`
+			CoverageVersion       int                 `json:"coverage_version"`
+			SchemaVersion         int                 `json:"schema_version"`
+			Observation           *models.Observation `json:"observation"`
+			Truncated             bool                `json:"truncated"`
+			SSHIncludesReadable   *bool               `json:"ssh_includes_readable"`
+			SSHUnresolvedMatch    bool                `json:"ssh_unresolved_match"`
+			SSHEffectiveObserved  bool                `json:"ssh_effective_observed"`
+			PortsCompleteFamilies *bool               `json:"ports_complete_families"`
+			PortNamespaceCoverage *bool               `json:"port_namespace_coverage,omitempty"`
+			TLSTrustComplete      *bool               `json:"tls_trust_complete,omitempty"`
+			TLSTrustValidated     map[string]bool     `json:"tls_trust_validated"`
 		} `json:"collector_reports"`
 	} `json:"facts"`
 }
@@ -874,7 +980,13 @@ func snapshotEvidenceStructureIssue(snap models.Snapshot) (string, bool) {
 		case "invalid_evidence_epoch", "invalid_collection_mode", "too_many_collector_reports",
 			"loaded_libraries_limit_exceeded", "loaded_libraries_bytes_exceeded", "invalid_loaded_library",
 			"crypto_assets_loaded_libs_limit_exceeded", "crypto_assets_trust_anchors_limit_exceeded",
-			"crypto_assets_bytes_exceeded", "invalid_crypto_asset":
+			"crypto_assets_bytes_exceeded", "invalid_crypto_asset",
+			"invalid_evidence_schema_version", "invalid_agent_capabilities", "invalid_collector_capabilities",
+			"inconsistent_authoritative_flag", "inconsistent_collector_observation",
+			"invalid_process_exe", "inconsistent_process_exe_observation",
+			"invalid_preload_sha256", "inconsistent_preload_observation",
+			"inconsistent_fim_observation", "invalid_kernel_metadata", "invalid_kernel_observation",
+			"inconsistent_livepatch_observation":
 			return issue.Detail, true
 		}
 	}
@@ -896,6 +1008,16 @@ func buildSnapshotFreshCollectors(facts models.SnapshotFacts, supplement snapsho
 			StartedAt:       rawReport.StartedAt,
 			CoverageVersion: rawReport.CoverageVersion,
 			Truncated:       rawReport.Truncated,
+			SchemaVersion:   rawReport.SchemaVersion,
+		}
+		if rawReport.Observation != nil {
+			obs.ObservationState = rawReport.Observation.State
+			obs.ObservationReason = rawReport.Observation.Reason
+			obs.ObservationSchemaVersion = rawReport.Observation.SchemaVersion
+			if rawReport.Observation.ObservedAt != nil {
+				at := *rawReport.Observation.ObservedAt
+				obs.ObservationObservedAt = &at
+			}
 		}
 		extra, hasExtra := supplement.Facts.CollectorReports[name]
 		if hasExtra {
@@ -907,6 +1029,24 @@ func buildSnapshotFreshCollectors(facts models.SnapshotFacts, supplement snapsho
 			}
 			if !obs.Truncated {
 				obs.Truncated = extra.Truncated
+			}
+			if obs.SchemaVersion == 0 && extra.SchemaVersion > 0 {
+				obs.SchemaVersion = extra.SchemaVersion
+			}
+			if extra.Observation != nil {
+				if obs.ObservationState == "" {
+					obs.ObservationState = extra.Observation.State
+				}
+				if obs.ObservationReason == "" {
+					obs.ObservationReason = extra.Observation.Reason
+				}
+				if obs.ObservationObservedAt == nil && extra.Observation.ObservedAt != nil {
+					at := *extra.Observation.ObservedAt
+					obs.ObservationObservedAt = &at
+				}
+				if obs.ObservationSchemaVersion == 0 && extra.Observation.SchemaVersion > 0 {
+					obs.ObservationSchemaVersion = extra.Observation.SchemaVersion
+				}
 			}
 		}
 		switch name {
@@ -1120,7 +1260,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 			s.metrics.ObserveSnapshotAnalysis(time.Since(analysisStart))
 		}
 	}()
-	analysis, err := s.analyzeSnapshot(ctx, job.WorkspaceID, *host, *snap, nil, nil, time.Now().UTC(), true, func() bool {
+	analysis, err := s.analyzeSnapshot(ctx, job.WorkspaceID, *host, *snap, nil, nil, time.Now().UTC(), true, nil, func() bool {
 		return s.bgCtx.Err() != nil
 	})
 	if err != nil {
@@ -1153,6 +1293,18 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	s.afterFindingsPersistedWithBaseURL(ctx, job.WorkspaceID, committedHost, persisted, analysis.policy, job.BaseURL, false)
 }
 
+func snapshotRequiresEvidenceAuthority(facts models.SnapshotFacts) bool {
+	if facts.EvidenceSchemaVersion != 0 {
+		return true
+	}
+	for _, rep := range facts.CollectorReports {
+		if rep.SchemaVersion != 0 || rep.Observation != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) autoResolveStaleSSHBruteforce(ctx context.Context, workspaceID string, host *models.Host, snap models.Snapshot, now time.Time) *models.Host {
 	if host == nil || s.logStore == nil {
 		return host
@@ -1160,6 +1312,16 @@ func (s *Server) autoResolveStaleSSHBruteforce(ctx context.Context, workspaceID 
 	exposed, authoritative := analyzer.IsSSHPubliclyExposed(snap.Facts)
 	if !authoritative || exposed {
 		return host
+	}
+	if snap.Facts.EvidenceSchemaVersion != 0 || len(snap.Facts.CollectorReports) > 0 {
+		for _, col := range []string{"ports", "firewall", "ssh"} {
+			if ok, _ := models.EvaluateCollectorAuthority(snap.Facts, col, models.CollectorAuthorityOptions{
+				ReferenceNow:     snap.CreatedAt,
+				RequireRawReport: true,
+			}); !ok {
+				return host
+			}
+		}
 	}
 	policy, err := s.loadWorkspacePolicy(ctx, workspaceID)
 	if err != nil {

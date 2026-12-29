@@ -231,10 +231,15 @@ func collectorObservationContradicts(fresh, durable CollectorObservation) bool {
 	if fresh.Present != durable.Present || fresh.Status != durable.Status || fresh.Authoritative != durable.Authoritative ||
 		fresh.CoverageVersion != durable.CoverageVersion || fresh.Truncated != durable.Truncated ||
 		fresh.CarriedForward != durable.CarriedForward || fresh.Error != durable.Error ||
-		fresh.SSHUnresolvedMatch != durable.SSHUnresolvedMatch || fresh.SSHEffectiveObserved != durable.SSHEffectiveObserved {
+		fresh.SSHUnresolvedMatch != durable.SSHUnresolvedMatch || fresh.SSHEffectiveObserved != durable.SSHEffectiveObserved ||
+		canonicalText(fresh.ObservationState) != canonicalText(durable.ObservationState) ||
+		canonicalText(fresh.ObservationReason) != canonicalText(durable.ObservationReason) ||
+		fresh.SchemaVersion != durable.SchemaVersion ||
+		fresh.ObservationSchemaVersion != durable.ObservationSchemaVersion {
 		return true
 	}
-	if !fresh.StartedAt.Equal(durable.StartedAt) || !fresh.CollectedAt.Equal(durable.CollectedAt) {
+	if !fresh.StartedAt.Equal(durable.StartedAt) || !fresh.CollectedAt.Equal(durable.CollectedAt) ||
+		!timePtrEqual(fresh.ObservationObservedAt, durable.ObservationObservedAt) {
 		return true
 	}
 	if !boolPtrEqual(fresh.SSHIncludesReadable, durable.SSHIncludesReadable) ||
@@ -244,6 +249,13 @@ func collectorObservationContradicts(fresh, durable CollectorObservation) bool {
 		return true
 	}
 	return !boolMapEqual(fresh.TLSTrustValidated, durable.TLSTrustValidated)
+}
+
+func timePtrEqual(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Equal(*b)
 }
 
 func boolPtrEqual(a, b *bool) bool {
@@ -286,6 +298,23 @@ func collectorReportContradictsDurable(raw models.CollectorReport, durable Colle
 		return true
 	}
 	if raw.Truncated && !durable.Truncated {
+		return true
+	}
+	var rawState, rawReason string
+	var rawObservedAt *time.Time
+	rawSchemaVersion := raw.SchemaVersion
+	rawObservationSchemaVersion := 0
+	if raw.Observation != nil {
+		rawState = raw.Observation.State
+		rawReason = raw.Observation.Reason
+		rawObservedAt = raw.Observation.ObservedAt
+		rawObservationSchemaVersion = raw.Observation.SchemaVersion
+	}
+	if canonicalText(rawState) != canonicalText(durable.ObservationState) ||
+		canonicalText(rawReason) != canonicalText(durable.ObservationReason) ||
+		!timePtrEqual(rawObservedAt, durable.ObservationObservedAt) ||
+		rawSchemaVersion != durable.SchemaVersion ||
+		rawObservationSchemaVersion != durable.ObservationSchemaVersion {
 		return true
 	}
 	return false

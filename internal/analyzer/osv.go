@@ -20,6 +20,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
 )
 
 const (
@@ -71,6 +72,10 @@ type OSVBatchReport struct {
 
 type OSVBatchReporter interface {
 	QueryBatchReport(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, OSVBatchReport, error)
+}
+
+type OSVCapabilityChecker interface {
+	CanEvaluateQueries() bool
 }
 
 type OSVClient struct {
@@ -257,11 +262,17 @@ type osvQuery struct {
 	ecosystem string
 }
 
+func osvQueryEligible(pkg models.PackageInfo) bool {
+	return strings.TrimSpace(pkg.Name) != "" &&
+		!models.IsThirdPartyDebPackage(pkg) &&
+		!isLinuxMetaSource(pkg.Source)
+}
+
 func osvQueries(pkgs []models.PackageInfo) []osvQuery {
 	seen := make(map[osvPackageKey]struct{}, len(pkgs))
 	queries := make([]osvQuery, 0, len(pkgs))
 	for _, pkg := range pkgs {
-		if strings.TrimSpace(pkg.Name) == "" || models.IsThirdPartyDebPackage(pkg) {
+		if !osvQueryEligible(pkg) {
 			continue
 		}
 		ecosystem := osvEcosystem(pkg)
@@ -410,6 +421,26 @@ func (c *OSVClient) offlineConfig() (*OfflineBundle, uint64, bool, bool) {
 	return bundle, bundleGen, airgap, false
 }
 
+func (c *OSVClient) CanEvaluateQueries() bool {
+	if c == nil {
+		return false
+	}
+	bundle, _, airgap, expired := c.offlineConfig()
+	if airgap && (bundle == nil || expired) {
+		return false
+	}
+	return true
+}
+
+func (c *OSVClient) OfflineBundleConfigured() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.bundle != nil
+}
+
 func (c *OSVClient) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]Vulnerability, error) {
 	return c.queryBatch(ctx, pkgs, false)
 }
@@ -476,7 +507,7 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 			}
 			if len(res.vulns) > 0 {
 				key := pkgKey(q.pkg)
-				out[key] = mergeVulnerabilities(out[key], cloneVulnerabilities(res.vulns))
+				out[key] = mergeVulnerabilitiesForEcosystem(q.ecosystem, out[key], cloneVulnerabilities(res.vulns))
 			}
 		}
 		return out, batchErr
@@ -494,7 +525,7 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 				if cached, _, ok := c.getCachedLocked(q.key, now); ok {
 					if len(cached) > 0 {
 						outKey := pkgKey(q.pkg)
-						out[outKey] = mergeVulnerabilities(out[outKey], cloneVulnerabilities(cached))
+						out[outKey] = mergeVulnerabilitiesForEcosystem(q.ecosystem, out[outKey], cloneVulnerabilities(cached))
 					}
 					continue
 				}
@@ -515,7 +546,7 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 				}
 				if len(res.vulns) > 0 {
 					outKey := pkgKey(q.pkg)
-					out[outKey] = mergeVulnerabilities(out[outKey], cloneVulnerabilities(res.vulns))
+					out[outKey] = mergeVulnerabilitiesForEcosystem(q.ecosystem, out[outKey], cloneVulnerabilities(res.vulns))
 				}
 			}
 			break
@@ -539,7 +570,7 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 			outKey := pkgKey(q.pkg)
 			if cached, _, ok := c.getCachedLocked(q.key, now); ok {
 				if len(cached) > 0 {
-					out[outKey] = mergeVulnerabilities(out[outKey], cloneVulnerabilities(cached))
+					out[outKey] = mergeVulnerabilitiesForEcosystem(q.ecosystem, out[outKey], cloneVulnerabilities(cached))
 				}
 				continue
 			}
@@ -607,7 +638,7 @@ func (c *OSVClient) queryBatch(ctx context.Context, pkgs []models.PackageInfo, r
 				batchErr = res.err
 			}
 			if len(res.vulns) > 0 {
-				out[entry.outKey] = mergeVulnerabilities(out[entry.outKey], cloneVulnerabilities(res.vulns))
+				out[entry.outKey] = mergeVulnerabilitiesForEcosystem(entry.query.ecosystem, out[entry.outKey], cloneVulnerabilities(res.vulns))
 			}
 		}
 		if myFlight != nil && myFlight.batchErr != nil && batchErr == nil {
@@ -1377,25 +1408,31 @@ func pkgKey(pkg models.PackageInfo) string {
 }
 
 func mergeVulnerabilities(existing, incoming []Vulnerability) []Vulnerability {
+	return mergeVulnerabilitiesForEcosystem("", existing, incoming)
+}
+
+func mergeVulnerabilitiesForEcosystem(ecosystem string, existing, incoming []Vulnerability) []Vulnerability {
 	if len(incoming) == 0 {
 		return existing
 	}
-	seen := make(map[string]struct{}, len(existing))
 	out := make([]Vulnerability, 0, len(existing)+len(incoming))
-	for _, vuln := range existing {
+	indexByID := make(map[string]int, len(existing)+len(incoming))
+	appendVuln := func(vuln Vulnerability) {
+		vuln = cloneVulnerability(vuln)
 		if vuln.ID != "" {
-			seen[vuln.ID] = struct{}{}
+			if idx, ok := indexByID[vuln.ID]; ok {
+				out[idx] = mergeVulnerability(ecosystem, out[idx], vuln)
+				return
+			}
+			indexByID[vuln.ID] = len(out)
 		}
 		out = append(out, vuln)
 	}
+	for _, vuln := range existing {
+		appendVuln(vuln)
+	}
 	for _, vuln := range incoming {
-		if vuln.ID != "" {
-			if _, ok := seen[vuln.ID]; ok {
-				continue
-			}
-			seen[vuln.ID] = struct{}{}
-		}
-		out = append(out, vuln)
+		appendVuln(vuln)
 	}
 	return out
 }
@@ -1562,6 +1599,87 @@ func buildOSVReportOutcomes(pkgs []models.PackageInfo, bundleOutcomes []OSVPacka
 		outcomes = append(outcomes, entry.outcome)
 	}
 	return outcomes
+}
+
+func mergeVulnerability(ecosystem string, existing, incoming Vulnerability) Vulnerability {
+	out := existing
+	if out.ID == "" {
+		out.ID = incoming.ID
+	}
+	if out.Summary == "" || (incoming.Summary != "" && incoming.Summary < out.Summary) {
+		out.Summary = incoming.Summary
+	}
+	incomingRank := models.SeverityRank(incoming.Severity)
+	outRank := models.SeverityRank(out.Severity)
+	if incomingRank > outRank || (incomingRank == outRank && incoming.Severity != "" &&
+		(out.Severity == "" || incoming.Severity < out.Severity)) {
+		out.Severity = incoming.Severity
+	}
+	aliasSet := make(map[string]struct{}, len(out.Aliases)+len(incoming.Aliases))
+	aliases := make([]string, 0, len(out.Aliases)+len(incoming.Aliases))
+	for _, list := range [][]string{out.Aliases, incoming.Aliases} {
+		for _, alias := range list {
+			alias = strings.TrimSpace(alias)
+			if alias == "" {
+				continue
+			}
+			if _, ok := aliasSet[alias]; ok {
+				continue
+			}
+			aliasSet[alias] = struct{}{}
+			aliases = append(aliases, alias)
+		}
+	}
+	sort.Strings(aliases)
+	out.Aliases = aliases
+	out.Fixed, out.FixUnknown = reconcileVulnerabilityFixed(ecosystem, out.Fixed, out.FixUnknown, incoming.Fixed, incoming.FixUnknown)
+	return out
+}
+
+func reconcileVulnerabilityFixed(ecosystem, left string, leftUnknown bool, right string, rightUnknown bool) (string, bool) {
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if leftUnknown || rightUnknown {
+		return "", true
+	}
+	switch {
+	case left == "" && right == "":
+		return "", false
+	case left == "":
+		return right, false
+	case right == "":
+		return left, false
+	case left == right:
+		return left, false
+	}
+	cmp, ok := compareFixedVersions(ecosystem, left, right)
+	if !ok {
+		return "", true
+	}
+	if cmp > 0 {
+		return left, false
+	}
+	if cmp < 0 {
+		return right, false
+	}
+	if right < left {
+		return right, false
+	}
+	return left, false
+}
+
+func compareFixedVersions(ecosystem, left, right string) (int, bool) {
+	if strings.TrimSpace(ecosystem) != "" {
+		cmp, err := pkgversion.CompareEcosystem(ecosystem, left, right)
+		return cmp, err == nil
+	}
+	for _, candidate := range []string{"debian", "ubuntu", "alpine", "rhel", "fedora", "amazon", "suse", "semver", "pypi", "maven", "go", "npm", "cargo"} {
+		cmp, err := pkgversion.CompareEcosystem(candidate, left, right)
+		if err == nil {
+			return cmp, true
+		}
+	}
+	return 0, false
 }
 
 func osvEcosystem(pkg models.PackageInfo) string {

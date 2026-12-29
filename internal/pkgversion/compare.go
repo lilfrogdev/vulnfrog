@@ -9,16 +9,28 @@ import (
 
 const maxVersionStringLength = 512
 
-func normalizeEcosystem(ecosystem string) string {
+func NormalizeEcosystem(ecosystem string) string {
 	value := strings.ToLower(strings.TrimSpace(ecosystem))
 	if idx := strings.IndexByte(value, ':'); idx >= 0 {
 		value = value[:idx]
 	}
+	switch value {
+	case "red hat", "redhat", "rhel", "oracle", "ol":
+		return "rhel"
+	case "amzn":
+		return "amazon"
+	case "sles":
+		return "suse"
+	}
 	return value
 }
 
+func normalizeEcosystem(ecosystem string) string {
+	return NormalizeEcosystem(ecosystem)
+}
+
 func SupportedEcosystem(ecosystem string) bool {
-	switch normalizeEcosystem(ecosystem) {
+	switch NormalizeEcosystem(ecosystem) {
 	case "debian", "ubuntu", "alpine", "rhel", "centos", "rocky", "almalinux",
 		"fedora", "amazon", "suse", "opensuse",
 		"go", "npm", "pypi", "cargo", "maven", "semver":
@@ -52,7 +64,7 @@ func CompareEcosystem(ecosystem, installed, target string) (int, error) {
 	if err := validateVersionString(target); err != nil {
 		return 0, fmt.Errorf("invalid target version: %w", err)
 	}
-	base := normalizeEcosystem(ecosystem)
+	base := NormalizeEcosystem(ecosystem)
 	switch base {
 	case "debian", "ubuntu":
 		return compareDebianVersions(installed, target)

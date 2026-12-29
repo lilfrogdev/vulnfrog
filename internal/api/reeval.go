@@ -109,9 +109,10 @@ func (s *Server) ReevaluateAllWorkspaces(ctx context.Context) ([]models.Advisory
 }
 
 type advisorySnapshot struct {
-	host     models.Host
-	snapshot *models.Snapshot
-	open     map[string]models.Finding
+	host       models.Host
+	snapshot   *models.Snapshot
+	open       map[string]models.Finding
+	unresolved map[string]models.Finding
 }
 
 // acquireReevalLock serializes advisory refresh per workspace without blocking other workspaces.
@@ -350,7 +351,7 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 		}
 		var byHost map[string][]models.Finding
 		if res.SkippedReason == "" {
-			byHost, err = s.pageFindings(ctx, workspaceID, hosts, store.FindingFilter{Status: models.FindingStatusOpen})
+			byHost, err = s.pageFindings(ctx, workspaceID, hosts, store.FindingFilter{ExcludeStatus: models.FindingStatusResolved})
 			if err != nil {
 				return res, failureSummary, err
 			}
@@ -366,10 +367,17 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 				continue
 			}
 			open := make(map[string]models.Finding)
+			unresolved := make(map[string]models.Finding)
 			for _, f := range byHost[host.ID] {
-				open[f.Fingerprint] = f
+				switch f.Status {
+				case models.FindingStatusOpen:
+					open[f.Fingerprint] = f
+					unresolved[f.Fingerprint] = f
+				case models.FindingStatusSuppressed:
+					unresolved[f.Fingerprint] = f
+				}
 			}
-			loaded = append(loaded, advisorySnapshot{host: host, snapshot: snap, open: open})
+			loaded = append(loaded, advisorySnapshot{host: host, snapshot: snap, open: open, unresolved: unresolved})
 		}
 		if len(loaded) == 0 {
 			continue
@@ -400,7 +408,7 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 				defer wg.Done()
 				for i := w; i < len(loaded) && ctx.Err() == nil; i += workers {
 					item := loaded[i]
-					analyzedHosts[i] = analyzedHost{item: item, analyzed: s.analyzer.AnalyzeWithOptions(passCtx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true})}
+					analyzedHosts[i] = analyzedHost{item: item, analyzed: s.analyzer.AnalyzeWithOptions(passCtx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, ReferenceNow: item.snapshot.CreatedAt})}
 				}
 			}()
 		}
@@ -414,7 +422,18 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 			if analyzed.OSVFailed && ctx.Err() == nil {
 				recordFailure("OSV lookup failed")
 			}
-			analyzer.CarryForwardUnverifiedFindings(&analyzed, item.snapshot.Facts, item.open, true, osvFailed || analyzed.OSVFailed)
+			analyzer.CarryForwardUnverifiedFindingsWithOptions(&analyzed, item.snapshot.Facts, item.unresolved, analyzer.CarryForwardOptions{
+				Host:                 item.host,
+				IncludeFIMTransition: true,
+				OSVFailed:            osvFailed || analyzed.OSVFailed,
+				OSVEvaluated:         analyzed.OSVEvaluated,
+				KernelQuerySucceeded: analyzed.KernelQuerySucceeded,
+				ReferenceNow:         item.snapshot.CreatedAt,
+				CheckFreshness:       snapshotRequiresEvidenceAuthority(item.snapshot.Facts),
+				Suppressions:         suppressions,
+				ApplySuppressions:    true,
+				SuppressionNow:       now,
+			})
 			for _, finding := range analyzed.Findings {
 				for _, cve := range findingCVEIDsForRefresh(finding) {
 					if _, ok := epssCache[cve]; !ok {
@@ -621,7 +640,8 @@ func (s *Server) classifyAdvisoryFindings(previous map[string]models.Finding, pe
 func refreshPackages(loaded []advisorySnapshot, seen map[string]struct{}) []models.PackageInfo {
 	out := make([]models.PackageInfo, 0)
 	for _, item := range loaded {
-		for _, pkg := range analyzer.OSVPackagesForHost(item.snapshot.Facts.Packages, item.host, item.snapshot.Facts) {
+		queryPackages, _, _ := analyzer.OSVPackagesForHostWithOptions(item.snapshot.Facts.Packages, item.host, item.snapshot.Facts, item.snapshot.CreatedAt, nil)
+		for _, pkg := range queryPackages {
 			key := strings.ToLower(pkg.Ecosystem) + "\x00" + strings.ToLower(pkg.Name) + "\x00" + pkg.Version
 			if _, ok := seen[key]; ok {
 				continue

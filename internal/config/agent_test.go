@@ -1439,3 +1439,74 @@ func TestLoadAgentConfigFromBytesWithEnvAppliesEnv(t *testing.T) {
 		t.Errorf("bytes loader differs from file loader: %+v vs %+v", cfg, fileCfg)
 	}
 }
+
+func TestAgentPostureOptInsDefaultFalse(t *testing.T) {
+	cfg := DefaultAgentConfig()
+	if cfg.ProcessExeInspection || cfg.ContainerPreloadCheck {
+		t.Fatalf("posture opt-ins enabled by default: exe=%v preload=%v", cfg.ProcessExeInspection, cfg.ContainerPreloadCheck)
+	}
+}
+
+func TestLoadAgentConfigPostureOptInsYAMLAndEnv(t *testing.T) {
+	cfg, err := LoadAgentConfig(writeAgentYAML(t, "process_exe_inspection: true\ncontainer_preload_check: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ProcessExeInspection || !cfg.ContainerPreloadCheck {
+		t.Fatalf("YAML opt-ins not loaded: exe=%v preload=%v", cfg.ProcessExeInspection, cfg.ContainerPreloadCheck)
+	}
+
+	t.Setenv("VULNFROG_PROCESS_EXE_INSPECTION", "false")
+	t.Setenv("VULNFROG_CONTAINER_PRELOAD_CHECK", "0")
+	cfg, err = LoadAgentConfig(writeAgentYAML(t, "process_exe_inspection: true\ncontainer_preload_check: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ProcessExeInspection || cfg.ContainerPreloadCheck {
+		t.Fatalf("env overrides did not disable opt-ins: exe=%v preload=%v", cfg.ProcessExeInspection, cfg.ContainerPreloadCheck)
+	}
+
+	t.Setenv("VULNFROG_PROCESS_EXE_INSPECTION", "not-a-bool")
+	if _, err := LoadAgentConfig(""); err == nil {
+		t.Fatal("invalid VULNFROG_PROCESS_EXE_INSPECTION accepted")
+	}
+	t.Setenv("VULNFROG_PROCESS_EXE_INSPECTION", "")
+	t.Setenv("VULNFROG_CONTAINER_PRELOAD_CHECK", "maybe")
+	if _, err := LoadAgentConfig(""); err == nil {
+		t.Fatal("invalid VULNFROG_CONTAINER_PRELOAD_CHECK accepted")
+	}
+}
+
+func TestAgentProvisionPostureOptInsAndDefaultRenderStable(t *testing.T) {
+	out, err := RenderAgentYAMLFromSpec(AgentProvisionSpec{}, AgentProvisionValidationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "process_exe_inspection") || strings.Contains(string(out), "container_preload_check") {
+		t.Fatalf("default rendered YAML changed when posture fields nil:\n%s", out)
+	}
+
+	trueVal := true
+	spec := AgentProvisionSpec{ProcessExeInspection: &trueVal, ContainerPreloadCheck: &trueVal}
+	if !spec.HasConfigOverrides() {
+		t.Fatal("posture opt-ins not counted as config overrides")
+	}
+	out, err = RenderAgentYAMLFromSpec(spec, AgentProvisionValidationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ParseAgentConfigBytes(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ProcessExeInspection || !cfg.ContainerPreloadCheck {
+		t.Fatalf("rendered opt-ins not applied: %+v", cfg)
+	}
+	merged, got, err := MergeAgentYAML([]byte("server_url: https://hub.example.com\n"), spec, AgentMergeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.ProcessExeInspection || !got.ContainerPreloadCheck || !strings.Contains(string(merged), "process_exe_inspection: true") {
+		t.Fatalf("merged opt-ins not applied: cfg=%+v yaml=%s", got, merged)
+	}
+}

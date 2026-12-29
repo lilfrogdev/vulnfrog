@@ -57,7 +57,7 @@ func ComputeDrift(workspaceID string, host models.Host, prev, curr models.Snapsh
 	if canDiffCollector(prev.Facts, curr.Facts, "tls") {
 		diffTLS(prev.Facts.TLSCerts, curr.Facts.TLSCerts, add)
 	}
-	if canDiffCollector(prev.Facts, curr.Facts, "fim") {
+	if fimSnapshotCollectorAuthoritative(prev.Facts, prev.CreatedAt) && fimSnapshotCollectorAuthoritative(curr.Facts, curr.CreatedAt) {
 		events = append(events, fimDriftEvents(workspaceID, host, hostname, prev.ID, curr.ID, fimChanges(&prev, curr), now)...)
 	}
 	return events

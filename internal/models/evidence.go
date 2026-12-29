@@ -24,6 +24,270 @@ const (
 	DefaultMaxFreshnessAge = 15 * time.Minute
 )
 
+const (
+	CurrentEvidenceSchemaVersion    = 2
+	CurrentObservationSchemaVersion = 1
+
+	ObservationStatePresent = "present"
+	ObservationStateAbsent  = "absent"
+	ObservationStateUnknown = "unknown"
+
+	ObservationReasonDenied      = "denied"
+	ObservationReasonUnsupported = "unsupported"
+	ObservationReasonTruncated   = "truncated"
+	ObservationReasonPartial     = "partial"
+	ObservationReasonSkipped     = "skipped"
+	ObservationReasonStale       = "stale"
+	ObservationReasonLegacyAgent = "legacy_agent"
+	ObservationReasonLivepatched = "livepatched"
+	ObservationReasonAmbiguous   = "ambiguous"
+
+	CapabilityEvidenceCoverageV1    = "evidence_coverage_v1"
+	CapabilityProcessExeInspection  = "process_exe_inspection"
+	CapabilityContainerPreloadCheck = "container_preload_check"
+	CapabilityKernelPosture         = "kernel_posture"
+
+	MaxAgentCapabilities      = 32
+	MaxObservationDetail      = 256
+	MaxKernelLivepatchEntries = 32
+)
+
+type Observation struct {
+	State         string     `json:"state"`
+	Reason        string     `json:"reason,omitempty"`
+	SchemaVersion int        `json:"schema_version,omitempty"`
+	ObservedAt    *time.Time `json:"observed_at,omitempty"`
+	Detail        string     `json:"detail,omitempty"`
+}
+
+type KernelLivepatchInfo struct {
+	Active   bool     `json:"active"`
+	Provider string   `json:"provider,omitempty"`
+	Patches  []string `json:"patches,omitempty"`
+	State    string   `json:"state,omitempty"`
+	Reason   string   `json:"reason,omitempty"`
+	Detail   string   `json:"detail,omitempty"`
+}
+
+type CollectorAuthorityOptions struct {
+	ReferenceNow       time.Time
+	MaxFreshnessAge    time.Duration
+	MaxClockSkew       time.Duration
+	RequireSchemaVer   int
+	RequiredCapability string
+	RequireRawReport   bool
+	CarriedCollectors  map[string]bool
+}
+
+func ValidObservationState(state string) bool {
+	switch state {
+	case ObservationStatePresent, ObservationStateAbsent, ObservationStateUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidObservationReason(reason string) bool {
+	switch reason {
+	case "",
+		ObservationReasonDenied,
+		ObservationReasonUnsupported,
+		ObservationReasonTruncated,
+		ObservationReasonPartial,
+		ObservationReasonSkipped,
+		ObservationReasonStale,
+		ObservationReasonLegacyAgent,
+		ObservationReasonLivepatched,
+		ObservationReasonAmbiguous:
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidateObservation(o Observation) error {
+	if !ValidObservationState(o.State) {
+		return fmt.Errorf("invalid observation state %q", o.State)
+	}
+	if !ValidObservationReason(o.Reason) {
+		return fmt.Errorf("invalid observation reason %q", o.Reason)
+	}
+	if o.State == ObservationStateUnknown {
+		if o.Reason == "" {
+			return fmt.Errorf("unknown observation requires a reason")
+		}
+	} else if o.Reason != "" {
+		return fmt.Errorf("observation state %q must not include a reason", o.State)
+	}
+	if o.SchemaVersion < 0 || o.SchemaVersion > CurrentObservationSchemaVersion {
+		return fmt.Errorf("unsupported observation schema_version %d", o.SchemaVersion)
+	}
+	if o.ObservedAt != nil && o.ObservedAt.IsZero() {
+		return fmt.Errorf("observation observed_at must be non-zero")
+	}
+	if !validBoundedText(o.Detail, MaxObservationDetail) {
+		return fmt.Errorf("observation detail is invalid or exceeds %d characters", MaxObservationDetail)
+	}
+	return nil
+}
+
+func ValidCapabilityToken(token string) bool {
+	if len(token) == 0 || len(token) > 64 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if c < 0x21 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func validCapabilityList(caps []string) bool {
+	if len(caps) > MaxAgentCapabilities {
+		return false
+	}
+	for _, token := range caps {
+		if !ValidCapabilityToken(token) {
+			return false
+		}
+	}
+	return true
+}
+
+func (f SnapshotFacts) HasCollectorCapability(collectorName, capability string) bool {
+	if capability == "" {
+		return false
+	}
+	for _, token := range f.AgentCapabilities {
+		if token == capability {
+			return true
+		}
+	}
+	if collectorName == "" {
+		return false
+	}
+	rep, ok := f.CollectorReports[collectorName]
+	if !ok {
+		return false
+	}
+	for _, token := range rep.Capabilities {
+		if token == capability {
+			return true
+		}
+	}
+	return false
+}
+
+func EvaluateResourceObservation(obs *Observation, refNow time.Time, maxAge, skew time.Duration, requireObservedAt bool) (string, string) {
+	if obs == nil {
+		return ObservationStateUnknown, ObservationReasonPartial
+	}
+	if err := ValidateObservation(*obs); err != nil {
+		return ObservationStateUnknown, ObservationReasonPartial
+	}
+	if obs.State == ObservationStateUnknown {
+		reason := obs.Reason
+		if reason == "" {
+			reason = ObservationReasonPartial
+		}
+		return ObservationStateUnknown, reason
+	}
+	if maxAge < 0 {
+		maxAge = 0
+	}
+	if skew < 0 {
+		skew = 0
+	}
+	if requireObservedAt && (obs.ObservedAt == nil || obs.ObservedAt.IsZero()) {
+		return ObservationStateUnknown, ObservationReasonStale
+	}
+	if !refNow.IsZero() && obs.ObservedAt != nil {
+		at := *obs.ObservedAt
+		if at.IsZero() || at.After(refNow.Add(skew)) || refNow.Sub(at) > maxAge {
+			return ObservationStateUnknown, ObservationReasonStale
+		}
+	}
+	return obs.State, ""
+}
+
+func EvaluateCollectorAuthority(facts SnapshotFacts, name string, opts CollectorAuthorityOptions) (bool, string) {
+	if opts.CarriedCollectors != nil && opts.CarriedCollectors[name] {
+		return false, ObservationReasonStale
+	}
+	rep, found := facts.RawCollectorReport(name)
+	if !found {
+		return false, ObservationReasonPartial
+	}
+	maxAge := opts.MaxFreshnessAge
+	if maxAge <= 0 {
+		maxAge = DefaultMaxFreshnessAge
+	}
+	skew := opts.MaxClockSkew
+	if skew <= 0 {
+		skew = DefaultMaxClockSkew
+	}
+	if rep.Observation != nil {
+		if err := ValidateObservation(*rep.Observation); err != nil {
+			return false, ObservationReasonPartial
+		}
+		requireObservedAt := opts.RequireSchemaVer >= CurrentEvidenceSchemaVersion && !opts.ReferenceNow.IsZero()
+		state, reason := EvaluateResourceObservation(rep.Observation, opts.ReferenceNow, maxAge, skew, requireObservedAt)
+		if state == ObservationStateUnknown {
+			if reason == "" {
+				reason = ObservationReasonPartial
+			}
+			return false, reason
+		}
+	}
+	if opts.RequireSchemaVer > 0 && facts.EvidenceSchemaVersion < opts.RequireSchemaVer {
+		return false, ObservationReasonLegacyAgent
+	}
+	missingCapability := opts.RequiredCapability != "" && !facts.HasCollectorCapability(name, opts.RequiredCapability)
+	if missingCapability {
+		if facts.EvidenceSchemaVersion < CurrentEvidenceSchemaVersion {
+			return false, ObservationReasonLegacyAgent
+		}
+		if rep.Status == CollectorStatusUnsupported {
+			return false, ObservationReasonUnsupported
+		}
+	}
+	if rep.Status != CollectorStatusComplete || !rep.Authoritative || rep.Truncated ||
+		strings.TrimSpace(rep.Error) != "" || rep.CoverageVersion != CurrentCoverageVersion {
+		return false, ObservationReasonPartial
+	}
+	if missingCapability {
+		return false, ObservationReasonSkipped
+	}
+	if !opts.ReferenceNow.IsZero() {
+		if rep.CollectedAt.IsZero() {
+			return false, ObservationReasonStale
+		}
+		if !rep.StartedAt.IsZero() && rep.StartedAt.After(rep.CollectedAt) {
+			return false, ObservationReasonStale
+		}
+		if rep.CollectedAt.After(opts.ReferenceNow.Add(skew)) {
+			return false, ObservationReasonStale
+		}
+		if opts.ReferenceNow.Sub(rep.CollectedAt) > maxAge {
+			return false, ObservationReasonStale
+		}
+	}
+	return true, ""
+}
+
+func CanCloseFinding(obs Observation, collectorAuthoritative, fresh bool) bool {
+	if !collectorAuthoritative || !fresh {
+		return false
+	}
+	if err := ValidateObservation(obs); err != nil {
+		return false
+	}
+	return obs.State == ObservationStateAbsent && obs.Reason == ""
+}
+
 type EvidenceValidationOptions struct {
 	Now                time.Time
 	RequiredCollectors []string
@@ -163,6 +427,115 @@ func ValidateSnapshotEvidence(snap Snapshot, opts EvidenceValidationOptions) Evi
 	if len(snap.Facts.CollectorReports) > MaxCollectorReports {
 		addIssue("", "too_many_collector_reports", fmt.Sprintf("collector_reports count %d exceeds limit %d", len(snap.Facts.CollectorReports), MaxCollectorReports))
 	}
+	if snap.Facts.EvidenceSchemaVersion < 0 {
+		addIssue("", "invalid_evidence_schema_version", "evidence_schema_version must be non-negative")
+	}
+	if !validCapabilityList(snap.Facts.AgentCapabilities) {
+		addIssue("", "invalid_agent_capabilities", fmt.Sprintf("agent_capabilities must contain at most %d valid tokens", MaxAgentCapabilities))
+	}
+	for i, proc := range snap.Facts.Processes {
+		if !validBoundedText(proc.Exe, 512) {
+			addIssue("processes", "invalid_process_exe", fmt.Sprintf("process %d has invalid exe path", i))
+		}
+		if proc.ExeObservation == nil {
+			continue
+		}
+		if err := ValidateObservation(*proc.ExeObservation); err != nil {
+			addIssue("processes", "inconsistent_process_exe_observation", fmt.Sprintf("process %d observation: %v", i, err))
+			continue
+		}
+		switch proc.ExeObservation.State {
+		case ObservationStatePresent:
+			if proc.Exe == "" {
+				addIssue("processes", "inconsistent_process_exe_observation", fmt.Sprintf("process %d has present observation without exe path", i))
+			}
+		default:
+			if proc.Exe != "" || proc.ExeDeleted || proc.ExeMemfd {
+				addIssue("processes", "inconsistent_process_exe_observation", fmt.Sprintf("process %d has exe data with %s observation", i, proc.ExeObservation.State))
+			}
+		}
+	}
+	for i, container := range snap.Facts.Docker.Containers {
+		if container.PreloadSHA256 != "" && !validLowerHexSHA256(container.PreloadSHA256) {
+			addIssue("docker", "invalid_preload_sha256", fmt.Sprintf("container %d has invalid preload sha256", i))
+		}
+		if container.PreloadTruncated && container.PreloadSHA256 != "" {
+			addIssue("docker", "inconsistent_preload_observation", fmt.Sprintf("container %d truncated preload cannot carry sha256", i))
+		}
+		if container.PreloadObservation == nil {
+			continue
+		}
+		if err := ValidateObservation(*container.PreloadObservation); err != nil {
+			addIssue("docker", "inconsistent_preload_observation", fmt.Sprintf("container %d observation: %v", i, err))
+			continue
+		}
+		if container.PreloadObservation.State != ObservationStatePresent && (container.PreloadSHA256 != "" || container.PreloadTruncated) {
+			addIssue("docker", "inconsistent_preload_observation", fmt.Sprintf("container %d has preload data with %s observation", i, container.PreloadObservation.State))
+		}
+	}
+	for i, entry := range snap.Facts.FIM {
+		if entry.Observation == nil {
+			continue
+		}
+		if err := ValidateObservation(*entry.Observation); err != nil {
+			addIssue("fim", "inconsistent_fim_observation", fmt.Sprintf("fim entry %d observation: %v", i, err))
+			continue
+		}
+		switch entry.Observation.State {
+		case ObservationStateAbsent:
+			if entry.Exists || entry.SHA256 != "" {
+				addIssue("fim", "inconsistent_fim_observation", fmt.Sprintf("fim entry %d has file data with absent observation", i))
+			}
+		case ObservationStatePresent:
+			if !entry.Exists {
+				addIssue("fim", "inconsistent_fim_observation", fmt.Sprintf("fim entry %d has present observation without existing file", i))
+			}
+		}
+	}
+	if !validBoundedText(snap.Facts.Host.KernelVersion, 512) || !validBoundedText(snap.Facts.Host.KernelBuild, 128) {
+		addIssue("host", "invalid_kernel_metadata", "host kernel version or build is invalid")
+	}
+	if snap.Facts.Host.KernelObservation != nil {
+		if err := ValidateObservation(*snap.Facts.Host.KernelObservation); err != nil {
+			addIssue("host", "invalid_kernel_observation", err.Error())
+		}
+	}
+	if livepatch := snap.Facts.Host.KernelLivepatch; livepatch != nil {
+		validLivepatch := true
+		if len(livepatch.Patches) > MaxKernelLivepatchEntries {
+			validLivepatch = false
+		}
+		for _, patch := range livepatch.Patches {
+			if !validBoundedText(patch, MaxObservationDetail) {
+				validLivepatch = false
+				break
+			}
+		}
+		if !validBoundedText(livepatch.Provider, MaxObservationDetail) ||
+			!validBoundedText(livepatch.State, MaxObservationDetail) ||
+			!validBoundedText(livepatch.Reason, MaxObservationDetail) ||
+			!validBoundedText(livepatch.Detail, MaxObservationDetail) {
+			validLivepatch = false
+		}
+		if livepatch.State != "" && !ValidObservationState(livepatch.State) {
+			validLivepatch = false
+		}
+		if livepatch.Reason != "" && !ValidObservationReason(livepatch.Reason) {
+			validLivepatch = false
+		}
+		if !validLivepatch {
+			addIssue("host", "inconsistent_livepatch_observation", "kernel livepatch metadata is invalid")
+		}
+		if livepatch.Active && livepatch.State == ObservationStateAbsent {
+			addIssue("host", "inconsistent_livepatch_observation", "active kernel livepatch cannot be absent")
+		}
+		if livepatch.State == ObservationStateUnknown && livepatch.Reason == "" {
+			addIssue("host", "inconsistent_livepatch_observation", "unknown kernel livepatch state requires a reason")
+		}
+		if livepatch.State != ObservationStateUnknown && livepatch.Reason != "" {
+			addIssue("host", "inconsistent_livepatch_observation", "kernel livepatch reason requires unknown state")
+		}
+	}
 
 	if len(snap.Facts.LoadedLibraries) > MaxLoadedLibraries {
 		addIssue("loaded_libraries", "loaded_libraries_limit_exceeded", fmt.Sprintf("loaded_libraries count %d exceeds limit %d", len(snap.Facts.LoadedLibraries), MaxLoadedLibraries))
@@ -231,6 +604,22 @@ func ValidateSnapshotEvidence(snap Snapshot, opts EvidenceValidationOptions) Evi
 		}
 		if rawRep.Authoritative && status != CollectorStatusComplete {
 			addIssue(name, "inconsistent_authoritative_flag", "authoritative collector report must have complete status")
+		}
+		if !validCapabilityList(rawRep.Capabilities) {
+			addIssue(name, "invalid_collector_capabilities", fmt.Sprintf("collector capabilities must contain at most %d valid tokens", MaxAgentCapabilities))
+		}
+		if rawRep.Observation != nil {
+			if err := ValidateObservation(*rawRep.Observation); err != nil {
+				addIssue(name, "inconsistent_collector_observation", err.Error())
+			}
+			if rawRep.Observation.State == ObservationStateUnknown {
+				if rawRep.Authoritative {
+					addIssue(name, "inconsistent_authoritative_flag", "unknown collector observation cannot be authoritative")
+				}
+				if status == CollectorStatusComplete {
+					addIssue(name, "inconsistent_collector_observation", "unknown collector observation cannot have complete status")
+				}
+			}
 		}
 		if !rawRep.StartedAt.IsZero() && !rawRep.CollectedAt.IsZero() && rawRep.CollectedAt.Before(rawRep.StartedAt) {
 			addIssue(name, "inverted_collector_timestamps", "collected_at precedes started_at")

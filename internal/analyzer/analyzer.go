@@ -15,7 +15,9 @@ import (
 	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/kernelposture"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
 )
 
 const (
@@ -42,6 +44,10 @@ const (
 	RuleToxicPublicService   = "toxic-public-service-cve"
 	RuleToxicPublicSSH       = "toxic-public-ssh-root-password"
 	RuleServiceNeedsRestart  = "service-needs-restart"
+	RuleProcessMasquerade    = "posture-process-masquerade"
+	RuleProcessFileless      = "posture-process-fileless"
+	RuleContainerLdSoPreload = "container-ld-so-preload-present"
+	RuleKernelRebootRequired = "kernel-reboot-required"
 )
 
 type Analyzer struct {
@@ -53,13 +59,15 @@ func New(osv OSVQuerier) *Analyzer {
 }
 
 type AnalysisResult struct {
-	Findings      []models.Finding
-	AttackSurface []models.AttackSurfaceEntry
-	Drift         []models.DriftEvent
-	FIMLogEvents  []models.SecurityLogEvent
-	PostureScore  int
-	FindingCounts models.SeverityCounts
-	OSVFailed     bool
+	Findings             []models.Finding
+	AttackSurface        []models.AttackSurfaceEntry
+	Drift                []models.DriftEvent
+	FIMLogEvents         []models.SecurityLogEvent
+	PostureScore         int
+	FindingCounts        models.SeverityCounts
+	OSVFailed            bool
+	OSVEvaluated         bool
+	KernelQuerySucceeded bool
 }
 
 type findingSpec struct {
@@ -365,6 +373,17 @@ func FindingCollectors(f models.Finding) []string {
 	if f.RuleID == RuleServiceNeedsRestart {
 		return []string{"stale_libraries"}
 	}
+	switch f.RuleID {
+	case RuleProcessMasquerade, RuleProcessFileless:
+		return []string{"processes"}
+	case RuleContainerLdSoPreload:
+		return []string{"docker"}
+	case RuleKernelRebootRequired:
+		return []string{"host", "packages"}
+	}
+	if f.Category == models.CategoryCVE && evidenceBool(f.Evidence, "kernel_package") {
+		return []string{"host", "packages"}
+	}
 	switch f.Category {
 	case models.CategoryFirewall:
 		return []string{"firewall"}
@@ -406,70 +425,511 @@ func FindingCollectors(f models.Finding) []string {
 	return nil
 }
 
+type CarryForwardOptions struct {
+	Host                 models.Host
+	IncludeFIMTransition bool
+	OSVFailed            bool
+	OSVEvaluated         bool
+	KernelQuerySucceeded bool
+	ReferenceNow         time.Time
+	CheckFreshness       bool
+	CarriedCollectors    map[string]bool
+	Suppressions         []models.Suppression
+	ApplySuppressions    bool
+	SuppressionNow       time.Time
+}
+
 // CarryForwardUnverifiedFindings keeps prior findings a pass could not re-derive or re-query.
 func CarryForwardUnverifiedFindings(res *AnalysisResult, facts models.SnapshotFacts, previous map[string]models.Finding, includeFIMTransition, osvFailed bool) {
-	if res == nil || len(previous) == 0 {
+	CarryForwardUnverifiedFindingsWithOptions(res, facts, previous, CarryForwardOptions{
+		IncludeFIMTransition: includeFIMTransition,
+		OSVFailed:            osvFailed,
+	})
+}
+
+func CarryForwardUnverifiedFindingsWithOptions(res *AnalysisResult, facts models.SnapshotFacts, previous map[string]models.Finding, opts CarryForwardOptions) {
+	if res == nil {
 		return
 	}
+	refNow := opts.ReferenceNow
+	changed := false
+
+	kernelAssessment := kernelposture.Evaluate(opts.Host, facts, refNow, opts.CarriedCollectors)
+	kernelCollectorsOK := kernelPostureCollectorsVerified(facts, opts)
+	kernelPostureAuthoritative := kernelCollectorsOK &&
+		kernelAssessment.RebootObservation.Reason == "" &&
+		(kernelAssessment.RebootObservation.State == models.ObservationStatePresent ||
+			kernelAssessment.RebootObservation.State == models.ObservationStateAbsent)
+	kernelCVEClosure := opts.OSVEvaluated && !opts.OSVFailed && opts.KernelQuerySucceeded && kernelPostureAuthoritative
+
+	var fimByPath map[string]models.FIMEntry
+	fimEntries := func() map[string]models.FIMEntry {
+		if fimByPath == nil {
+			fimByPath = fimEntryMap(facts.FIM)
+		}
+		return fimByPath
+	}
+
+	if len(previous) > 0 {
+		for i := range res.Findings {
+			emitted := res.Findings[i]
+			prev, ok := previous[emitted.Fingerprint]
+			if !ok {
+				continue
+			}
+			protect := false
+			if emitted.RuleID == RuleCVEPackage && evidenceBool(prev.Evidence, "kernel_package") {
+				protect = !kernelCVEClosure
+			}
+			if !protect && emitted.RuleID == RuleFIMLdSoPreloadPresent && fimPreloadObservationUntrusted(facts, fimEntries(), refNow) {
+				protect = true
+			}
+			if !protect && emitted.RuleID == RuleFIMCriticalFileChanged {
+				protect = opts.IncludeFIMTransition || fimTransitionUntrusted(facts, fimEntries(), prev, opts)
+			}
+			if !protect {
+				switch emitted.RuleID {
+				case RuleProcessMasquerade, RuleProcessFileless:
+					protect = !processInspectionCollectorVerified(facts, opts)
+				case RuleContainerLdSoPreload:
+					protect = !containerPreloadCollectorVerified(facts, opts) || !containerPreloadEmissionTrusted(emitted, facts, refNow)
+				case RuleKernelRebootRequired:
+					protect = !kernelCollectorsOK
+				case RuleFIMLdSoPreloadPresent:
+					protect = !fimCollectorVerifiedForCarry(facts, opts)
+				default:
+					for _, collector := range FindingCollectors(emitted) {
+						if collectorUnverifiedForCarry(facts, collector, opts) {
+							protect = true
+							break
+						}
+					}
+				}
+			}
+			if protect {
+				res.Findings[i] = cloneCarriedFinding(prev)
+				changed = true
+			}
+		}
+	}
+
 	present := make(map[string]struct{}, len(res.Findings))
 	for _, finding := range res.Findings {
 		present[finding.Fingerprint] = struct{}{}
 	}
-	fingerprints := make([]string, 0, len(previous))
-	for fingerprint := range previous {
-		if _, ok := present[fingerprint]; ok {
-			continue
+	if len(previous) > 0 {
+		fingerprints := make([]string, 0, len(previous))
+		for fingerprint := range previous {
+			if _, ok := present[fingerprint]; ok {
+				continue
+			}
+			fingerprints = append(fingerprints, fingerprint)
 		}
-		fingerprints = append(fingerprints, fingerprint)
-	}
-	sort.Strings(fingerprints)
+		sort.Strings(fingerprints)
 
-	appended := 0
-	for _, fingerprint := range fingerprints {
-		prev, ok := previous[fingerprint]
-		if !ok {
-			continue
-		}
-		strictLibraryToxic := prev.RuleID == RuleToxicPublicService &&
-			graphEvidenceString(prev.Evidence, "exposure_linkage") == ExposureLinkageLoadedLibrary
-		unverified := false
-		if strictLibraryToxic {
-			now := time.Now().UTC()
-			current := true
-			for _, collector := range []string{"ports", "firewall", "packages", "loaded_libraries"} {
-				if !rawCollectorAuthoritativeCurrent(facts, collector, now) {
-					current = false
-					break
-				}
+		for _, fingerprint := range fingerprints {
+			prev, ok := previous[fingerprint]
+			if !ok {
+				continue
 			}
-			unverified = !current || osvFailed
-		} else {
-			unverified = includeFIMTransition && prev.Category == models.CategoryFIM && prev.RuleID != RuleFIMLdSoPreloadPresent
-			if !unverified && osvFailed && (prev.Category == models.CategoryCVE || prev.RuleID == RuleToxicPublicService) {
-				unverified = true
+			carry := shouldCarryForwardFinding(prev, facts, opts, kernelAssessment, kernelCollectorsOK, kernelPostureAuthoritative, kernelCVEClosure, fimEntries)
+			if !carry {
+				continue
 			}
-			if !unverified {
-				for _, collector := range FindingCollectors(prev) {
-					if !facts.CollectorAuthoritative(collector) {
-						unverified = true
-						break
-					}
-				}
-			}
+			res.Findings = append(res.Findings, cloneCarriedFinding(prev))
+			changed = true
 		}
-		if !unverified {
-			continue
-		}
-		res.Findings = append(res.Findings, prev)
-		appended++
 	}
-	if appended > 0 {
+
+	upgradeKernelRebootSeverity(res.Findings, facts, kernelAssessment)
+	if opts.ApplySuppressions {
+		ApplySuppressions(res.Findings, opts.Host.ID, opts.Suppressions, opts.SuppressionNow)
+		res.FindingCounts = CountOpenFindings(res.Findings)
+		res.PostureScore = nodePostureScore(facts, res.Findings, ComputePostureScore(res.Findings))
+		return
+	}
+	if changed {
 		res.FindingCounts = CountOpenFindings(res.Findings)
 		res.PostureScore = nodePostureScore(facts, res.Findings, ComputePostureScore(res.Findings))
 	}
 }
 
-type AnalyzeOptions struct{ SkipAttackSurface, SkipDrift, SkipFIM bool }
+func upgradeKernelRebootSeverity(findings []models.Finding, facts models.SnapshotFacts, assessment kernelposture.Assessment) {
+	highKernelCVE := false
+	for _, finding := range findings {
+		if finding.Category != models.CategoryCVE || !evidenceBool(finding.Evidence, "kernel_package") ||
+			!evidenceBool(finding.Evidence, "running") ||
+			models.SeverityRank(finding.Severity) < models.SeverityRank(models.SeverityHigh) {
+			continue
+		}
+		if !kernelCVEMatchesCurrentKernel(finding.Evidence, facts, assessment) {
+			continue
+		}
+		highKernelCVE = true
+		break
+	}
+	if !highKernelCVE {
+		return
+	}
+	for i := range findings {
+		if findings[i].RuleID == RuleKernelRebootRequired &&
+			models.SeverityRank(findings[i].Severity) < models.SeverityRank(models.SeverityHigh) {
+			findings[i].Severity = models.SeverityHigh
+		}
+	}
+}
+
+func kernelCVEMatchesCurrentKernel(evidence map[string]any, facts models.SnapshotFacts, assessment kernelposture.Assessment) bool {
+	if evidence == nil || assessment.RunningPackage == nil || assessment.RebootObservation.State == models.ObservationStateUnknown {
+		return false
+	}
+	cveKernel, ok := evidence["running_kernel"].(string)
+	cveKernel = strings.TrimSpace(cveKernel)
+	currentKernel := strings.TrimSpace(facts.Host.Kernel)
+	if !ok || cveKernel == "" || currentKernel == "" || cveKernel != currentKernel {
+		return false
+	}
+	cveVersion, ok := evidence["running_kernel_version"].(string)
+	cveVersion = strings.TrimSpace(cveVersion)
+	currentVersion := strings.TrimSpace(assessment.RunningPackage.Version)
+	if !ok || cveVersion == "" || currentVersion == "" || cveVersion != currentVersion {
+		return false
+	}
+	cveBuild, _ := evidence["running_kernel_build"].(string)
+	cveBuild = strings.TrimSpace(cveBuild)
+	currentBuild := strings.TrimSpace(assessment.RunningBuild)
+	if currentBuild == "" {
+		currentBuild = strings.TrimSpace(facts.Host.KernelBuild)
+	}
+	if (cveBuild != "" || currentBuild != "") && cveBuild != currentBuild {
+		return false
+	}
+	return true
+}
+
+func shouldCarryForwardFinding(
+	prev models.Finding,
+	facts models.SnapshotFacts,
+	opts CarryForwardOptions,
+	kernelAssessment kernelposture.Assessment,
+	kernelCollectorsOK bool,
+	kernelPostureAuthoritative bool,
+	kernelCVEClosure bool,
+	fimEntries func() map[string]models.FIMEntry,
+) bool {
+	refNow := opts.ReferenceNow
+	if opts.IncludeFIMTransition && prev.RuleID == RuleFIMCriticalFileChanged {
+		return true
+	}
+	if prev.RuleID == RuleToxicPublicService && graphEvidenceString(prev.Evidence, "exposure_linkage") == ExposureLinkageLoadedLibrary {
+		now := refNow
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		for _, collector := range []string{"ports", "firewall", "packages", "loaded_libraries"} {
+			ok, _ := models.EvaluateCollectorAuthority(facts, collector, models.CollectorAuthorityOptions{
+				ReferenceNow:      now,
+				RequireRawReport:  true,
+				CarriedCollectors: opts.CarriedCollectors,
+			})
+			if !ok {
+				return true
+			}
+		}
+		return opts.OSVFailed
+	}
+	switch prev.RuleID {
+	case RuleProcessMasquerade, RuleProcessFileless:
+		if !processInspectionCollectorVerified(facts, opts) {
+			return true
+		}
+		return liveProcessCarryRequired(prev, facts, refNow)
+	case RuleContainerLdSoPreload:
+		if !containerPreloadCollectorVerified(facts, opts) {
+			return true
+		}
+		return containerPreloadCarryRequired(prev, facts, refNow)
+	case RuleFIMLdSoPreloadPresent:
+		if !fimCollectorVerifiedForCarry(facts, opts) {
+			return true
+		}
+		return !fimPreloadVerifiedAbsent(facts, fimEntries(), refNow)
+	case RuleFIMCriticalFileChanged:
+		return fimTransitionUntrusted(facts, fimEntries(), prev, opts)
+	case RuleKernelRebootRequired:
+		if !kernelCollectorsOK || !kernelPostureAuthoritative {
+			return true
+		}
+		return !(kernelAssessment.RebootObservation.State == models.ObservationStateAbsent && kernelAssessment.RebootObservation.Reason == "")
+	case RuleCVEPackage:
+		if evidenceBool(prev.Evidence, "kernel_package") {
+			return !kernelCVEClosure
+		}
+	}
+	if opts.OSVFailed && (prev.Category == models.CategoryCVE || prev.RuleID == RuleToxicPublicService) {
+		return true
+	}
+	for _, collector := range FindingCollectors(prev) {
+		if collectorUnverifiedForCarry(facts, collector, opts) {
+			return true
+		}
+	}
+	return false
+}
+
+func strictCollectorAuthority(facts models.SnapshotFacts, collector string, refNow time.Time, carried map[string]bool, requireSchema int, capability string) bool {
+	ok, _ := models.EvaluateCollectorAuthority(facts, collector, models.CollectorAuthorityOptions{
+		ReferenceNow:       refNow,
+		RequireRawReport:   true,
+		RequireSchemaVer:   requireSchema,
+		RequiredCapability: capability,
+		CarriedCollectors:  carried,
+	})
+	return ok
+}
+
+func processInspectionCollectorVerified(facts models.SnapshotFacts, opts CarryForwardOptions) bool {
+	return strictCollectorAuthority(facts, "processes", opts.ReferenceNow, opts.CarriedCollectors,
+		models.CurrentEvidenceSchemaVersion, models.CapabilityProcessExeInspection)
+}
+
+func containerPreloadCollectorVerified(facts models.SnapshotFacts, opts CarryForwardOptions) bool {
+	return strictCollectorAuthority(facts, "docker", opts.ReferenceNow, opts.CarriedCollectors,
+		models.CurrentEvidenceSchemaVersion, models.CapabilityContainerPreloadCheck)
+}
+
+func kernelPostureCollectorsVerified(facts models.SnapshotFacts, opts CarryForwardOptions) bool {
+	if !strictCollectorAuthority(facts, "host", opts.ReferenceNow, opts.CarriedCollectors,
+		models.CurrentEvidenceSchemaVersion, models.CapabilityKernelPosture) {
+		return false
+	}
+	return strictCollectorAuthority(facts, "packages", opts.ReferenceNow, opts.CarriedCollectors, 0, "")
+}
+
+func collectorUnverifiedForCarry(facts models.SnapshotFacts, collector string, opts CarryForwardOptions) bool {
+	if opts.CarriedCollectors != nil && opts.CarriedCollectors[collector] {
+		return true
+	}
+	rep, hasRep := facts.RawCollectorReport(collector)
+	strict := opts.CheckFreshness ||
+		facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion ||
+		(hasRep && rep.Observation != nil)
+	if strict {
+		return !strictCollectorAuthority(facts, collector, opts.ReferenceNow, opts.CarriedCollectors, 0, "")
+	}
+	if hasRep && rep.Truncated {
+		return true
+	}
+	return !facts.CollectorAuthoritative(collector)
+}
+
+func fimCollectorVerifiedForCarry(facts models.SnapshotFacts, opts CarryForwardOptions) bool {
+	if opts.CarriedCollectors != nil && opts.CarriedCollectors["fim"] {
+		return false
+	}
+	rep, hasRep := facts.RawCollectorReport("fim")
+	strict := opts.CheckFreshness ||
+		facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion ||
+		(hasRep && rep.Observation != nil)
+	if strict {
+		return strictCollectorAuthority(facts, "fim", opts.ReferenceNow, opts.CarriedCollectors, 0, "")
+	}
+	if hasRep && rep.Truncated {
+		return false
+	}
+	return facts.CollectorAuthoritative("fim")
+}
+
+func liveProcessCarryRequired(prev models.Finding, facts models.SnapshotFacts, refNow time.Time) bool {
+	pid := evidenceInt(prev.Evidence, "pid")
+	if pid <= 0 {
+		return true
+	}
+	prevTicks := evidenceUint64(prev.Evidence, "start_time_ticks")
+	var matched *models.ProcessInfo
+	for i := range facts.Processes {
+		if facts.Processes[i].PID == pid {
+			matched = &facts.Processes[i]
+			break
+		}
+	}
+	if matched == nil {
+		return false
+	}
+	if matched.StartTimeTicks == 0 || matched.ExeObservation == nil {
+		return true
+	}
+	state, _ := models.EvaluateResourceObservation(matched.ExeObservation, refNow, models.DefaultMaxFreshnessAge, models.DefaultMaxClockSkew, true)
+	if state == models.ObservationStateUnknown {
+		return true
+	}
+	if prevTicks > 0 && matched.StartTimeTicks != prevTicks {
+		return false
+	}
+	return state != models.ObservationStatePresent && state != models.ObservationStateAbsent
+}
+
+func containerPreloadObservationState(ctr models.DockerContainer, refNow time.Time) (string, string) {
+	return models.EvaluateResourceObservation(ctr.PreloadObservation, refNow, models.DefaultMaxFreshnessAge, models.DefaultMaxClockSkew, true)
+}
+
+func containerPreloadEmissionTrusted(emitted models.Finding, facts models.SnapshotFacts, refNow time.Time) bool {
+	fullID, _ := emitted.Evidence["container_full_id"].(string)
+	runtimeName, _ := emitted.Evidence["container_runtime"].(string)
+	ctr, ok := resolveUniqueAuthoritativeContainer(facts.Docker.Containers, fullID, runtimeName)
+	if !ok {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(ctr.State), "running") {
+		return false
+	}
+	state, reason := containerPreloadObservationState(ctr, refNow)
+	return state == models.ObservationStatePresent && reason == ""
+}
+
+func containerPreloadCarryRequired(prev models.Finding, facts models.SnapshotFacts, refNow time.Time) bool {
+	fullID, _ := prev.Evidence["container_full_id"].(string)
+	runtimeName, _ := prev.Evidence["container_runtime"].(string)
+	ctr, ok := resolveUniqueAuthoritativeContainer(facts.Docker.Containers, fullID, runtimeName)
+	if !ok {
+		return true
+	}
+	if !strings.EqualFold(strings.TrimSpace(ctr.State), "running") {
+		return true
+	}
+	state, reason := containerPreloadObservationState(ctr, refNow)
+	return !(state == models.ObservationStateAbsent && reason == "")
+}
+
+func fimEntryUntrusted(facts models.SnapshotFacts, entries map[string]models.FIMEntry, path string, refNow time.Time) bool {
+	entry, ok := entries[path]
+	if !ok {
+		return true
+	}
+	state := fimEntryEffectiveState(entry, ok, refNow, facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion)
+	return state == "unknown" || state == "unmonitored"
+}
+
+func fimTransitionUntrusted(facts models.SnapshotFacts, entries map[string]models.FIMEntry, prev models.Finding, opts CarryForwardOptions) bool {
+	if !fimCollectorVerifiedForCarry(facts, opts) {
+		return true
+	}
+	path, _ := prev.Evidence["path"].(string)
+	if strings.TrimSpace(path) == "" {
+		return true
+	}
+	return fimEntryUntrusted(facts, entries, path, opts.ReferenceNow)
+}
+
+func fimPreloadVerifiedAbsent(facts models.SnapshotFacts, entries map[string]models.FIMEntry, refNow time.Time) bool {
+	entry, ok := entries[ldSoPreloadPath]
+	if !ok {
+		return false
+	}
+	return fimEntryEffectiveState(entry, ok, refNow, facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion) == "absent"
+}
+
+func fimPreloadObservationUntrusted(facts models.SnapshotFacts, entries map[string]models.FIMEntry, refNow time.Time) bool {
+	return fimEntryUntrusted(facts, entries, ldSoPreloadPath, refNow)
+}
+
+func cloneCarriedFinding(prev models.Finding) models.Finding {
+	out := prev
+	evidence := make(map[string]any, len(prev.Evidence)+1)
+	for key, value := range prev.Evidence {
+		evidence[key] = value
+	}
+	evidence["evidence_carried_forward"] = true
+	out.Evidence = evidence
+	out.CVEIDs = append([]string(nil), prev.CVEIDs...)
+	out.Controls = append([]string(nil), prev.Controls...)
+	out.ToxicFactors = append([]string(nil), prev.ToxicFactors...)
+	if prev.Suppression != nil {
+		suppression := *prev.Suppression
+		out.Suppression = &suppression
+	}
+	return out
+}
+
+func evidenceInt(evidence map[string]any, key string) int {
+	if evidence == nil {
+		return 0
+	}
+	switch value := evidence[key].(type) {
+	case int:
+		return value
+	case int32:
+		return int(value)
+	case int64:
+		return int(value)
+	case uint:
+		return int(value)
+	case uint64:
+		return int(value)
+	case float64:
+		return int(value)
+	case float32:
+		return int(value)
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(value))
+		if err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
+func evidenceUint64(evidence map[string]any, key string) uint64 {
+	if evidence == nil {
+		return 0
+	}
+	switch value := evidence[key].(type) {
+	case uint64:
+		return value
+	case uint:
+		return uint64(value)
+	case int:
+		if value > 0 {
+			return uint64(value)
+		}
+	case int64:
+		if value > 0 {
+			return uint64(value)
+		}
+	case float64:
+		if value > 0 {
+			return uint64(value)
+		}
+	case float32:
+		if value > 0 {
+			return uint64(value)
+		}
+	case string:
+		parsed, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+		if err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
+func stampEvidenceProvenance(evidence map[string]any, snapshotID string, observedAt time.Time) {
+	if evidence == nil {
+		return
+	}
+	if !observedAt.IsZero() {
+		evidence["evidence_observed_at"] = observedAt.UTC().Format(time.RFC3339Nano)
+	}
+	evidence["evidence_snapshot_id"] = snapshotID
+}
+
+type AnalyzeOptions struct {
+	SkipAttackSurface bool
+	SkipDrift         bool
+	SkipFIM           bool
+	ReferenceNow      time.Time
+	CarriedCollectors map[string]bool
+}
 
 func (a *Analyzer) Analyze(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, prev *models.Snapshot, policy models.Policy, suppressions []models.Suppression) AnalysisResult {
 	return a.AnalyzeWithOptions(ctx, workspaceID, host, snap, prev, policy, suppressions, AnalyzeOptions{})
@@ -482,6 +942,17 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		ctx = context.Background()
 	}
 	now := time.Now().UTC()
+	refNow := opts.ReferenceNow
+	if refNow.IsZero() && !snap.CreatedAt.IsZero() {
+		refNow = snap.CreatedAt
+	}
+	observedAt := snap.CollectedAt
+	if observedAt.IsZero() {
+		observedAt = refNow
+	}
+	if observedAt.IsZero() {
+		observedAt = now
+	}
 	facts := snap.Facts
 	hostname := host.Hostname
 	idx := newSnapshotIndex(facts, true)
@@ -495,6 +966,11 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		parts := make([]string, 0, len(spec.FingerprintParts)+2)
 		parts = append(parts, host.ID, spec.RuleID)
 		parts = append(parts, spec.FingerprintParts...)
+		evidence := spec.Evidence
+		if evidence == nil {
+			evidence = map[string]any{}
+		}
+		stampEvidenceProvenance(evidence, snap.ID, observedAt)
 		return models.Finding{
 			ID:             id.New("fnd"),
 			WorkspaceID:    workspaceID,
@@ -508,7 +984,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			Status:         models.FindingStatusOpen,
 			Title:          spec.Title,
 			Description:    spec.Description,
-			Evidence:       spec.Evidence,
+			Evidence:       evidence,
 			Remediation:    spec.Remediation,
 			RemediationCmd: spec.RemediationCmd,
 			ToxicFactors:   spec.ToxicFactors,
@@ -860,6 +1336,9 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		}
 	}
 
+	evaluateContainerPreloadFindings(host, snap, facts.Docker.Containers, refNow, opts.CarriedCollectors, add)
+	evaluateProcessMasqueradeFindings(facts, host, snap, refNow, opts.CarriedCollectors, add)
+
 	addStaleLibraryFindings(facts, idx.fwIdx, add)
 
 	certHighDays, certWarnDays := certWindows(policy)
@@ -1020,133 +1499,370 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		exposed bool
 	}
 	var cveFindings []cveExposure
+	runningKernelHigh := false
+	queryPackages, kernelAssessment, kernelSourceAlias := OSVPackagesForHostWithOptions(facts.Packages, host, facts, refNow, opts.CarriedCollectors)
+	runningResolved := kernelRunningResolved(kernelAssessment)
+	var runningPkg models.PackageInfo
+	canonicalRunningKey := ""
+	if runningResolved {
+		runningPkg = normalizedKernelPackage(*kernelAssessment.RunningPackage, host, facts)
+		canonicalRunningKey = pkgKey(runningPkg)
+	}
+	osvCanEval := a.osv != nil
+	if checker, ok := a.osv.(OSVCapabilityChecker); ok {
+		osvCanEval = checker.CanEvaluateQueries()
+	}
+	hasEligibleQueries := slices.ContainsFunc(queryPackages, osvQueryEligible)
+	runningKernelEligible := kernelAssessment.RunningPackage != nil &&
+		slices.ContainsFunc(queryPackages, func(p models.PackageInfo) bool {
+			return p.Name == kernelAssessment.RunningPackage.Name && p.Version == kernelAssessment.RunningPackage.Version && osvQueryEligible(p)
+		})
 	osvFailed := false
-	if policy.EnableOSV && a.osv != nil && len(facts.Packages) > 0 {
-		queryPackages := OSVPackagesForHost(facts.Packages, host, facts)
-		vulnsByPackage, err := a.osv.QueryBatch(ctx, queryPackages)
+	var vulnsByPackage map[string][]Vulnerability
+	if policy.EnableOSV && osvCanEval && len(queryPackages) > 0 {
+		var err error
+		vulnsByPackage, err = a.osv.QueryBatch(ctx, queryPackages)
 		if err != nil {
 			osvFailed = true
 		}
-		if len(vulnsByPackage) > 0 {
-			reachIdx = newReachabilityIndexWithFirewall(facts, idx.fwIdx)
-			packages := make(map[string][]models.PackageInfo, len(facts.Packages))
-			for _, pkg := range facts.Packages {
-				key := pkgKey(pkg)
-				packages[key] = append(packages[key], pkg)
+		for sourceKey, aliasPkg := range kernelSourceAlias {
+			sourceVulns, ok := vulnsByPackage[sourceKey]
+			if !ok {
+				continue
 			}
-			keys := make([]string, 0, len(vulnsByPackage))
-			for key := range vulnsByPackage {
-				keys = append(keys, key)
+			delete(vulnsByPackage, sourceKey)
+			if len(sourceVulns) == 0 {
+				continue
 			}
-			sort.Strings(keys)
-			for _, key := range keys {
-				vulns := vulnsByPackage[key]
-				if len(vulns) == 0 {
-					continue
-				}
-				installed := packages[key]
-				var pkg models.PackageInfo
-				if len(installed) > 0 {
-					pkg = installed[0]
-				} else {
-					name, version, _ := strings.Cut(key, "@")
-					pkg = models.PackageInfo{Name: name, Version: version}
-					installed = []models.PackageInfo{pkg}
-				}
-				severity := highestVulnerabilitySeverity(vulns)
-				cveIDs := vulnerabilityCVEIDs(vulns)
-				fixed := firstFixedVersion(vulns)
-				fixUnknown := fixed == "" && hasUnknownFixStatus(vulns)
-				evidence := map[string]any{
-					"package":         pkg.Name,
-					"version":         pkg.Version,
-					"ecosystem":       pkg.Ecosystem,
-					"vulnerabilities": vulnIDs(vulns),
-				}
-				if arch := uniquePackageArch(installed); arch != "" {
-					evidence["arch"] = arch
-				}
-				resolution := resolveHostPackageExposure(&snap, facts, idx.fwIdx, reachIdx, now, pkg.Name, installed)
-				socket, exposed := resolution.socket, resolution.exposed
-				if resolution.linkedVersion != "" {
-					evidence["version"] = resolution.linkedVersion
-				}
-				if resolution.linkedArch != "" {
-					evidence["arch"] = resolution.linkedArch
-				}
-				running := idx.packageRunning(pkg.Name)
-				if socket.Port != 0 || resolution.loaded {
-					running = true
-				}
-				evidence["exposed"] = exposed
-				evidence["running"] = running
-				if exposed {
-					scope := classifyExposureScope(socket, host, facts, idx.fwIdx, now, true)
-					evidence["exposure_linkage"] = resolution.linkage
-					evidence["port"] = socket.Port
-					evidence["protocol"] = normalizeProtocol(socket.Protocol)
-					evidence["bind_address"] = socket.BindAddress
-					evidence["process"] = socket.Process
-					if resolution.linkage == ExposureLinkageLoadedLibrary {
-						evidence["listener"] = observedListenerName(socket)
-					}
-					if socket.PID > 0 {
-						evidence["pid"] = socket.PID
-					}
-					applyExposureScopeEvidence(evidence, scope, FirewallStatusExposed, true)
-				}
-				remediation := fmt.Sprintf("No distribution patch is available yet for %s %s; monitor upstream advisories or restrict exposure.", pkg.Name, pkg.Version)
-				remediationCmd := ""
-				switch {
-				case fixed != "":
-					evidence["fixed_version"] = fixed
-					evidence["fix_available"] = true
-					remediation = fmt.Sprintf("Update %s to a patched version.", pkg.Name)
-					remediationCmd = packageUpgradeCommand(pkg)
-				case !fixUnknown:
-					evidence["fix_available"] = false
-				default:
-					evidence["fix_status"] = "unknown"
-					remediation = fmt.Sprintf("Advisory fix information for %s %s could not be fully retrieved; verify distribution advisories or restrict exposure.", pkg.Name, pkg.Version)
-				}
-				finding := add(findingSpec{
-					RuleID:           RuleCVEPackage,
-					Category:         models.CategoryCVE,
-					Severity:         severity,
-					Title:            fmt.Sprintf("Vulnerable package: %s %s", pkg.Name, pkg.Version),
-					Description:      fmt.Sprintf("%s %s has %d known vulnerability(ies), including %s.", pkg.Name, pkg.Version, len(vulns), cappedJoin(cveIDs, 3)),
-					Evidence:         evidence,
-					Remediation:      remediation,
-					RemediationCmd:   remediationCmd,
-					CVEIDs:           cveIDs,
-					Service:          pkg.Name,
-					FingerprintParts: []string{"package", strings.ToLower(pkg.Name), strings.ToLower(pkg.Ecosystem)},
-				})
-				var reachPorts []int
-				if socket.Port > 0 {
-					reachPorts = []int{socket.Port}
-				}
-				decisions := make([]models.ReachabilityDecision, 0, len(installed))
-				for _, candidate := range installed {
-					decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
-						Snapshot:       &snap,
-						PackageName:    pkg.Name,
-						PackageVersion: pkg.Version,
-						Architecture:   candidate.Arch,
-						Service:        pkg.Name,
-						Ports:          reachPorts,
-						Exposed:        exposed,
-						Now:            now,
-						Index:          reachIdx,
-					}))
-				}
-				reachability := aggregateReachabilityDecisions(decisions)
-				finding.Reachability = &reachability
-				findings[len(findings)-1].Reachability = &reachability
-				cveFindings = append(cveFindings, cveExposure{finding, socket, exposed})
-			}
+			canonicalKey := pkgKey(aliasPkg)
+			vulnsByPackage[canonicalKey] = mergeVulnerabilitiesForEcosystem(aliasPkg.Ecosystem, vulnsByPackage[canonicalKey], sourceVulns)
 		}
 	}
+	if len(vulnsByPackage) > 0 {
+		reachIdx = newReachabilityIndexWithFirewall(facts, idx.fwIdx)
+		packages := make(map[string][]models.PackageInfo, len(facts.Packages)+len(queryPackages))
+		rawPackagesByKey := make(map[string][]models.PackageInfo, len(facts.Packages))
+		queryEcosystemsByKey := make(map[string]string, len(queryPackages))
+		for _, pkg := range facts.Packages {
+			key := pkgKey(pkg)
+			packages[key] = append(packages[key], pkg)
+			rawPackagesByKey[key] = append(rawPackagesByKey[key], pkg)
+		}
+		for _, pkg := range queryPackages {
+			key := pkgKey(pkg)
+			if _, ok := queryEcosystemsByKey[key]; !ok {
+				queryEcosystemsByKey[key] = pkg.Ecosystem
+			}
+			if runningResolved && key == canonicalRunningKey {
+				packages[key] = []models.PackageInfo{runningPkg}
+				continue
+			}
+			if kernelposture.IsKernelImagePackage(pkg) {
+				if len(packages[key]) == 0 {
+					packages[key] = []models.PackageInfo{pkg}
+				}
+				continue
+			}
+			if !slices.Contains(packages[key], pkg) {
+				packages[key] = append(packages[key], pkg)
+			}
+		}
+		keys := make([]string, 0, len(vulnsByPackage))
+		for key := range vulnsByPackage {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			vulns := vulnsByPackage[key]
+			if len(vulns) == 0 {
+				continue
+			}
+			installed := packages[key]
+			var pkg models.PackageInfo
+			if runningResolved && key == canonicalRunningKey {
+				pkg = runningPkg
+				installed = []models.PackageInfo{runningPkg}
+			} else if len(installed) > 0 {
+				pkg = installed[0]
+			} else {
+				name, version, _ := strings.Cut(key, "@")
+				pkg = models.PackageInfo{Name: name, Version: version}
+				installed = []models.PackageInfo{pkg}
+			}
+			if runningResolved && key != canonicalRunningKey &&
+				kernelposture.IsKernelImagePackage(pkg) &&
+				kernelposture.SameKernelTrack(pkg, *kernelAssessment.RunningPackage) {
+				continue
+			}
+			isConfirmedRunningKernel := kernelAssessment.RunningPackage != nil &&
+				(kernelAssessment.RebootObservation.State == models.ObservationStatePresent ||
+					kernelAssessment.RebootObservation.State == models.ObservationStateAbsent) &&
+				strings.EqualFold(pkg.Name, kernelAssessment.RunningPackage.Name) &&
+				pkg.Version == kernelAssessment.RunningPackage.Version &&
+				(kernelAssessment.RunningPackage.Arch == "" || pkg.Arch == "" || strings.EqualFold(pkg.Arch, kernelAssessment.RunningPackage.Arch))
+			kernelPkg := isConfirmedRunningKernel || kernelposture.IsKernelImagePackage(pkg)
+			severity := highestVulnerabilitySeverity(vulns)
+			if isConfirmedRunningKernel && models.SeverityRank(severity) >= models.SeverityRank(models.SeverityHigh) {
+				runningKernelHigh = true
+			}
+			cveIDs := vulnerabilityCVEIDs(vulns)
+			fixed := firstFixedVersion(vulns)
+			fixUnknown := fixed == "" && hasUnknownFixStatus(vulns)
+			evidence := map[string]any{
+				"package":         pkg.Name,
+				"version":         pkg.Version,
+				"ecosystem":       pkg.Ecosystem,
+				"vulnerabilities": vulnIDs(vulns),
+			}
+			if arch := uniquePackageArch(installed); arch != "" {
+				evidence["arch"] = arch
+			}
+			resolution := resolveHostPackageExposure(&snap, facts, idx.fwIdx, reachIdx, now, pkg.Name, installed)
+			socket, exposed := resolution.socket, resolution.exposed
+			if resolution.linkedVersion != "" {
+				evidence["version"] = resolution.linkedVersion
+			}
+			if resolution.linkedArch != "" {
+				evidence["arch"] = resolution.linkedArch
+			}
+			running := idx.packageRunning(pkg.Name)
+			if socket.Port != 0 || resolution.loaded {
+				running = true
+			}
+			if isConfirmedRunningKernel {
+				running = true
+			} else if kernelposture.IsKernelImagePackage(pkg) {
+				running = false
+			}
+			evidence["exposed"] = exposed
+			evidence["running"] = running
+			if exposed {
+				scope := classifyExposureScope(socket, host, facts, idx.fwIdx, now, true)
+				evidence["exposure_linkage"] = resolution.linkage
+				evidence["port"] = socket.Port
+				evidence["protocol"] = normalizeProtocol(socket.Protocol)
+				evidence["bind_address"] = socket.BindAddress
+				evidence["process"] = socket.Process
+				if resolution.linkage == ExposureLinkageLoadedLibrary {
+					evidence["listener"] = observedListenerName(socket)
+				}
+				if socket.PID > 0 {
+					evidence["pid"] = socket.PID
+				}
+				applyExposureScopeEvidence(evidence, scope, FirewallStatusExposed, true)
+			}
+			if kernelPkg {
+				evidence["kernel_package"] = true
+			}
+			if isConfirmedRunningKernel && kernelAssessment.RunningPackage != nil {
+				if source := strings.TrimSpace(kernelAssessment.RunningPackage.Source); source != "" {
+					evidence["source_package"] = source
+				}
+				evidence["manager"] = pkg.Manager
+				runningKernel := strings.TrimSpace(facts.Host.Kernel)
+				if runningKernel == "" {
+					runningKernel = strings.TrimSpace(host.Kernel)
+				}
+				evidence["running_kernel"] = runningKernel
+				evidence["running_kernel_version"] = kernelAssessment.RunningPackage.Version
+				evidence["running_kernel_build"] = kernelAssessment.RunningBuild
+				if kernelAssessment.RebootRequired {
+					evidence["kernel_reboot_required"] = true
+					if kernelAssessment.InstalledLatest != nil {
+						evidence["installed_kernel_version"] = kernelAssessment.InstalledLatest.Version
+					}
+				}
+			}
+			remediation := fmt.Sprintf("No distribution patch is available yet for %s %s; monitor upstream advisories or restrict exposure.", pkg.Name, pkg.Version)
+			remediationCmd := ""
+			switch {
+			case fixed != "":
+				evidence["fixed_version"] = fixed
+				evidence["fix_available"] = true
+				remediation = fmt.Sprintf("Update %s to a patched version.", pkg.Name)
+				remediationCmd = packageUpgradeCommand(pkg)
+			case !fixUnknown:
+				evidence["fix_available"] = false
+			default:
+				evidence["fix_status"] = "unknown"
+				remediation = fmt.Sprintf("Advisory fix information for %s %s could not be fully retrieved; verify distribution advisories or restrict exposure.", pkg.Name, pkg.Version)
+			}
+			fixEcosystem := pkg.Ecosystem
+			if normalized, ok := queryEcosystemsByKey[key]; ok {
+				fixEcosystem = normalized
+			}
+			if isConfirmedRunningKernel && kernelAssessment.RebootRequired && kernelAssessment.InstalledLatest != nil && len(vulns) > 0 {
+				allSatisfied := true
+				for _, vuln := range vulns {
+					if vuln.FixUnknown || strings.TrimSpace(vuln.Fixed) == "" {
+						allSatisfied = false
+						break
+					}
+					cmp, err := pkgversion.CompareEcosystem(fixEcosystem, kernelAssessment.InstalledLatest.Version, vuln.Fixed)
+					if err != nil || cmp < 0 {
+						allSatisfied = false
+						break
+					}
+				}
+				if allSatisfied {
+					remediation = fmt.Sprintf("Kernel %s is already installed with the fix; reboot the host to boot the installed kernel.", kernelAssessment.InstalledLatest.Version)
+					remediationCmd = "sudo reboot"
+				}
+			}
+			if kernelPkg && len(vulns) > 0 {
+				allFixed := true
+				for _, vuln := range vulns {
+					if vuln.FixUnknown || strings.TrimSpace(vuln.Fixed) == "" {
+						allFixed = false
+						break
+					}
+				}
+				if allFixed {
+					fixes := make([]models.PackageFixRequirement, 0, len(vulns)*2)
+					seen := make(map[string]int, len(vulns)*2)
+					irreconcilable := false
+					addFix := func(advisoryID, fixedVersion string) {
+						advisoryID = strings.TrimSpace(advisoryID)
+						if advisoryID == "" {
+							return
+						}
+						if strings.HasPrefix(strings.ToUpper(advisoryID), "CVE-") {
+							advisoryID = strings.ToUpper(advisoryID)
+						}
+						key := strings.ToUpper(advisoryID)
+						if idx, ok := seen[key]; ok {
+							existing := fixes[idx].RequiredFixedVersion
+							cmp, err := pkgversion.CompareEcosystem(fixEcosystem, existing, fixedVersion)
+							if err != nil {
+								irreconcilable = true
+								return
+							}
+							if cmp < 0 || (cmp == 0 && fixedVersion < existing) {
+								fixes[idx].RequiredFixedVersion = fixedVersion
+							}
+							return
+						}
+						seen[key] = len(fixes)
+						fixes = append(fixes, models.PackageFixRequirement{
+							AdvisoryID:             advisoryID,
+							Ecosystem:              fixEcosystem,
+							PackageName:            pkg.Name,
+							Manager:                pkg.Manager,
+							Arch:                   pkg.Arch,
+							RequiredFixedVersion:   fixedVersion,
+							AdvisorySourceIdentity: pkg.Source,
+						})
+					}
+					for _, vuln := range vulns {
+						addFix(vuln.ID, vuln.Fixed)
+						if irreconcilable {
+							break
+						}
+						for _, alias := range vuln.Aliases {
+							if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(alias)), "CVE-") {
+								addFix(alias, vuln.Fixed)
+								if irreconcilable {
+									break
+								}
+							}
+						}
+						if irreconcilable {
+							break
+						}
+					}
+					if irreconcilable {
+						evidence["fix_status"] = "unknown"
+						delete(evidence, "advisory_fixes")
+					} else if len(fixes) > 0 {
+						sort.Slice(fixes, func(i, j int) bool {
+							return fixes[i].AdvisoryID < fixes[j].AdvisoryID
+						})
+						evidence["advisory_fixes"] = fixes
+					}
+				}
+			}
+			fpEcosystem := pkg.Ecosystem
+			if rawPkg, ok := findRawPackageForFingerprint(rawPackagesByKey, key, pkg, facts.Packages); ok {
+				fpEcosystem = rawPkg.Ecosystem
+			}
+			finding := add(findingSpec{
+				RuleID:           RuleCVEPackage,
+				Category:         models.CategoryCVE,
+				Severity:         severity,
+				Title:            fmt.Sprintf("Vulnerable package: %s %s", pkg.Name, pkg.Version),
+				Description:      fmt.Sprintf("%s %s has %d known vulnerability(ies), including %s.", pkg.Name, pkg.Version, len(vulns), cappedJoin(cveIDs, 3)),
+				Evidence:         evidence,
+				Remediation:      remediation,
+				RemediationCmd:   remediationCmd,
+				CVEIDs:           cveIDs,
+				Service:          pkg.Name,
+				FingerprintParts: []string{"package", strings.ToLower(pkg.Name), strings.ToLower(fpEcosystem)},
+			})
+			var reachPorts []int
+			if socket.Port > 0 {
+				reachPorts = []int{socket.Port}
+			}
+			decisions := make([]models.ReachabilityDecision, 0, len(installed))
+			for _, candidate := range installed {
+				decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
+					Snapshot:       &snap,
+					PackageName:    pkg.Name,
+					PackageVersion: pkg.Version,
+					Architecture:   candidate.Arch,
+					Service:        pkg.Name,
+					Ports:          reachPorts,
+					Exposed:        exposed,
+					Now:            now,
+					Index:          reachIdx,
+				}))
+			}
+			reachability := aggregateReachabilityDecisions(decisions)
+			finding.Reachability = &reachability
+			findings[len(findings)-1].Reachability = &reachability
+			cveFindings = append(cveFindings, cveExposure{finding, socket, exposed})
+		}
+	}
+
+	if kernelAssessment.RebootRequired && kernelAssessment.RebootObservation.State == models.ObservationStatePresent {
+		severity := models.SeverityMedium
+		if runningKernelHigh {
+			severity = models.SeverityHigh
+		}
+		evidence := map[string]any{
+			"running_kernel_build":   kernelAssessment.RunningBuild,
+			"kernel_reboot_required": true,
+		}
+		runningKernel := strings.TrimSpace(facts.Host.Kernel)
+		if runningKernel == "" {
+			runningKernel = strings.TrimSpace(host.Kernel)
+		}
+		evidence["running_kernel"] = runningKernel
+		if kernelAssessment.RunningPackage != nil {
+			evidence["running_kernel_version"] = kernelAssessment.RunningPackage.Version
+		}
+		if kernelAssessment.InstalledLatest != nil {
+			evidence["installed_kernel_version"] = kernelAssessment.InstalledLatest.Version
+		}
+		description := "The running kernel is older than the installed kernel package; reboot to activate the patched kernel."
+		if kernelAssessment.RunningPackage != nil && kernelAssessment.InstalledLatest != nil {
+			description = fmt.Sprintf("Running kernel %s (%s) is older than installed kernel package %s %s; reboot to activate the patched kernel.", runningKernel, kernelAssessment.RunningPackage.Version, kernelAssessment.InstalledLatest.Name, kernelAssessment.InstalledLatest.Version)
+		}
+		add(findingSpec{
+			RuleID:         RuleKernelRebootRequired,
+			Category:       models.CategoryExposure,
+			Severity:       severity,
+			Title:          "Kernel reboot required to activate patched kernel",
+			Description:    description,
+			Evidence:       evidence,
+			Remediation:    "Reboot the host to boot the installed patched kernel.",
+			RemediationCmd: "sudo reboot",
+		})
+	}
+	osvEvaluated := policy.EnableOSV && osvCanEval && len(queryPackages) > 0 && hasEligibleQueries && !osvFailed
+	kernelQuerySucceeded := osvEvaluated && kernelAssessment.RunningPackage != nil &&
+		(kernelAssessment.RebootObservation.State == models.ObservationStatePresent ||
+			kernelAssessment.RebootObservation.State == models.ObservationStateAbsent) &&
+		runningKernelEligible
 
 	toxicDockerSeen := make(map[string]struct{})
 	for _, socket := range facts.Ports {
@@ -1312,7 +2028,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	var fimLogs []models.SecurityLogEvent
 	if !opts.SkipFIM {
 		var fimFindings []models.Finding
-		fimFindings, _, fimLogs = EvaluateFIM(workspaceID, host, snap, prev, suppressions)
+		fimFindings, _, fimLogs = EvaluateFIMWithOptions(workspaceID, host, snap, prev, suppressions, refNow, opts.CarriedCollectors)
 		findings = append(findings, fimFindings...)
 	}
 
@@ -1339,16 +2055,31 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	var drift []models.DriftEvent
 	if prev != nil && !opts.SkipDrift {
 		drift = ComputeDrift(workspaceID, host, *prev, snap)
+		fimTrusted := (opts.CarriedCollectors == nil || !opts.CarriedCollectors["fim"]) &&
+			fimSnapshotCollectorAuthoritative(snap.Facts, refNow) &&
+			fimSnapshotCollectorAuthoritative(prev.Facts, prev.CreatedAt)
+		if !fimTrusted {
+			filtered := make([]models.DriftEvent, 0, len(drift))
+			for _, event := range drift {
+				if strings.HasPrefix(event.Kind, "fim_") {
+					continue
+				}
+				filtered = append(filtered, event)
+			}
+			drift = filtered
+		}
 	}
 	counts := CountOpenFindings(findings)
 	return AnalysisResult{
-		Findings:      findings,
-		AttackSurface: surface,
-		Drift:         drift,
-		FIMLogEvents:  fimLogs,
-		PostureScore:  ComputePostureScoreForSnapshot(findings, &snap),
-		FindingCounts: counts,
-		OSVFailed:     osvFailed,
+		Findings:             findings,
+		AttackSurface:        surface,
+		Drift:                drift,
+		FIMLogEvents:         fimLogs,
+		PostureScore:         ComputePostureScoreForSnapshot(findings, &snap),
+		FindingCounts:        counts,
+		OSVFailed:            osvFailed,
+		OSVEvaluated:         osvEvaluated,
+		KernelQuerySucceeded: kernelQuerySucceeded,
 	}
 }
 
@@ -1489,10 +2220,43 @@ func containerKey(container models.DockerContainer) string {
 
 // OSVPackagesForHost normalizes package ecosystems with the host OS release.
 func OSVPackagesForHost(pkgs []models.PackageInfo, host models.Host, facts models.SnapshotFacts) []models.PackageInfo {
-	version := strings.TrimSpace(host.DistroVersion)
-	if version == "" {
-		version = strings.TrimSpace(facts.Host.DistroVersion)
+	out, _, _ := OSVPackagesForHostWithOptions(pkgs, host, facts, time.Time{}, nil)
+	return out
+}
+
+func OSVPackagesForHostWithOptions(pkgs []models.PackageInfo, host models.Host, facts models.SnapshotFacts, refNow time.Time, carried map[string]bool) ([]models.PackageInfo, kernelposture.Assessment, map[string]models.PackageInfo) {
+	normalized := normalizePackagesForOSV(pkgs, host, facts)
+	assessment := kernelposture.Evaluate(host, facts, refNow, carried)
+	aliases := make(map[string]models.PackageInfo)
+	if !kernelRunningResolved(assessment) {
+		return normalized, assessment, aliases
 	}
+	running := normalizedKernelPackage(*assessment.RunningPackage, host, facts)
+	out := make([]models.PackageInfo, 0, len(normalized)+2)
+	for _, pkg := range normalized {
+		if kernelposture.IsKernelImagePackage(pkg) && kernelposture.SameKernelTrack(pkg, running) {
+			continue
+		}
+		out = append(out, pkg)
+	}
+	if !osvQueryEligible(running) {
+		return out, assessment, aliases
+	}
+	out = append(out, running)
+	source := strings.TrimSpace(running.Source)
+	if source != "" && !strings.EqualFold(source, running.Name) && !isLinuxMetaSource(source) {
+		sourcePkg := running
+		sourcePkg.Name = source
+		if osvQueryEligible(sourcePkg) {
+			out = append(out, sourcePkg)
+			aliases[pkgKey(sourcePkg)] = running
+		}
+	}
+	return out, assessment, aliases
+}
+
+func normalizePackagesForOSV(pkgs []models.PackageInfo, host models.Host, facts models.SnapshotFacts) []models.PackageInfo {
+	version := osvHostDistroVersion(host, facts)
 	var out []models.PackageInfo
 	for i, pkg := range pkgs {
 		ecosystem := pkg.Ecosystem
@@ -1515,6 +2279,35 @@ func OSVPackagesForHost(pkgs []models.PackageInfo, host models.Host, facts model
 		return pkgs
 	}
 	return out
+}
+
+func osvHostDistroVersion(host models.Host, facts models.SnapshotFacts) string {
+	version := strings.TrimSpace(host.DistroVersion)
+	if version == "" {
+		version = strings.TrimSpace(facts.Host.DistroVersion)
+	}
+	return version
+}
+
+func normalizedKernelPackage(pkg models.PackageInfo, host models.Host, facts models.SnapshotFacts) models.PackageInfo {
+	if models.IsThirdPartyDebPackage(pkg) {
+		pkg.Ecosystem = models.EcosystemThirdParty
+		return pkg
+	}
+	if version := osvHostDistroVersion(host, facts); version != "" {
+		if normalized := normalizedPackageEcosystem(pkg, version); normalized != "" {
+			pkg.Ecosystem = normalized
+		}
+	}
+	return pkg
+}
+
+func kernelRunningResolved(assessment kernelposture.Assessment) bool {
+	if assessment.RunningPackage == nil || assessment.Livepatched || assessment.CustomKernel {
+		return false
+	}
+	return assessment.RebootObservation.State == models.ObservationStatePresent ||
+		assessment.RebootObservation.State == models.ObservationStateAbsent
 }
 
 func packageEcosystemWithRelease(pkg models.PackageInfo, hostVersion string) string {
@@ -1633,6 +2426,27 @@ func vulnerabilityCVEIDs(vulns []Vulnerability) []string {
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+func findRawPackageForFingerprint(rawByKey map[string][]models.PackageInfo, key string, pkg models.PackageInfo, all []models.PackageInfo) (models.PackageInfo, bool) {
+	if candidates := rawByKey[key]; len(candidates) > 0 {
+		for _, cand := range candidates {
+			if pkg.Arch == "" || cand.Arch == "" || strings.EqualFold(cand.Arch, pkg.Arch) {
+				return cand, true
+			}
+		}
+		return candidates[0], true
+	}
+	for _, cand := range all {
+		if !strings.EqualFold(strings.TrimSpace(cand.Name), strings.TrimSpace(pkg.Name)) {
+			continue
+		}
+		if pkg.Arch != "" && cand.Arch != "" && !strings.EqualFold(cand.Arch, pkg.Arch) {
+			continue
+		}
+		return cand, true
+	}
+	return models.PackageInfo{}, false
 }
 
 func firstFixedVersion(vulns []Vulnerability) string {

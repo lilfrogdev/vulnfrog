@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +15,16 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+)
+
+const (
+	containerPreloadPath              = "/etc/ld.so.preload"
+	maxContainerPreloadBytes          = 8 << 10
+	maxContainerPreloadTarBytes       = maxContainerPreloadBytes + (16 << 10)
+	maxContainerPreloadErrorBodyBytes = 4096
 )
 
 type PackageDBKind string
@@ -95,7 +105,7 @@ func validateDockerCompatRequest(method, path string, query url.Values) error {
 		return errors.New("docker-compatible archive query must contain exactly one path")
 	}
 	switch values[0] {
-	case "/var/lib/dpkg/status", "/lib/apk/db/installed":
+	case "/var/lib/dpkg/status", "/lib/apk/db/installed", containerPreloadPath:
 		return nil
 	default:
 		return fmt.Errorf("docker-compatible archive path %q rejected", values[0])
@@ -197,7 +207,7 @@ func (s *dockerCompatSource) Inspect(ctx context.Context, id string) (ContainerM
 	if err != nil {
 		return ContainerMetadata{}, err
 	}
-	container, err := parseDockerSingleContainerJSON(body)
+	container, err := parseDockerSingleContainerJSONWithRuntime(body, s.runtime)
 	if err != nil {
 		return ContainerMetadata{}, err
 	}
@@ -343,6 +353,336 @@ func isArchiveMissingFileBody(body []byte) bool {
 	return strings.Contains(msg, "could not find the file") ||
 		strings.Contains(msg, "no such file") ||
 		strings.Contains(msg, "not found in container")
+}
+
+func isArchiveMissingSpecificPathBody(body []byte, targetPath string) bool {
+	target := strings.TrimSpace(targetPath)
+	if target == "" {
+		return false
+	}
+	base := path.Base(target)
+	if base == "" || base == "." || base == "/" {
+		return false
+	}
+	raw := strings.TrimSpace(string(body))
+	if raw == "" {
+		return false
+	}
+	msg := raw
+	var payload map[string]any
+	if json.Unmarshal(body, &payload) == nil {
+		if m, ok := payload["message"].(string); ok {
+			msg = strings.TrimSpace(m)
+		}
+	}
+	if msg == "" || strings.Contains(strings.ToLower(msg), "no such container") {
+		return false
+	}
+	if archiveMessageHasOtherAbsolutePath(msg, target) {
+		return false
+	}
+	for _, clause := range strings.FieldsFunc(msg, func(r rune) bool {
+		return r == ';' || r == '\n' || r == '\r'
+	}) {
+		if archiveClauseMatchesMissingTarget(strings.TrimSpace(clause), target, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func archiveMessageHasOtherAbsolutePath(msg, target string) bool {
+	for i := 0; i < len(msg); i++ {
+		if msg[i] != '/' {
+			continue
+		}
+		if i > 0 && isArchivePathTokenByte(msg[i-1]) {
+			continue
+		}
+		if i+1 >= len(msg) || !isArchivePathTokenByte(msg[i+1]) || msg[i+1] == '/' {
+			continue
+		}
+		end := i + 1
+		for end < len(msg) && isArchivePathTokenByte(msg[end]) {
+			end++
+		}
+		if msg[i:end] != target {
+			return true
+		}
+		i = end - 1
+	}
+	return false
+}
+
+func archiveClauseMatchesMissingTarget(clause, target, base string) bool {
+	if clause == "" {
+		return false
+	}
+	lower := strings.ToLower(clause)
+	if idx := strings.Index(lower, "could not find the file "); idx >= 0 {
+		pos := idx + len("could not find the file ")
+		for pos < len(clause) && clause[pos] == ' ' {
+			pos++
+		}
+		if end, ok := matchArchiveTargetAt(clause, pos, target, base); ok && archiveTrailAllowed(clause[end:]) {
+			return true
+		}
+	}
+	if idx := strings.Index(lower, " not found in container"); idx > 0 {
+		if archiveTrailAllowed(clause[idx+len(" not found "):]) && matchArchiveTargetBefore(clause, idx, target, base) {
+			return true
+		}
+	}
+	if idx := strings.Index(lower, ": no such file"); idx > 0 {
+		after := idx + len(": no such file")
+		if strings.HasPrefix(lower[after:], " or directory") {
+			after += len(" or directory")
+		}
+		if strings.TrimRight(strings.TrimSpace(clause[after:]), ".)'\"") == "" &&
+			matchArchiveTargetBefore(clause, idx, target, base) {
+			return true
+		}
+	}
+	for start := 0; start < len(lower); {
+		rel := strings.Index(lower[start:], "no such file")
+		if rel < 0 {
+			break
+		}
+		pos := start + rel + len("no such file")
+		if strings.HasPrefix(lower[pos:], " or directory") {
+			pos += len(" or directory")
+		}
+		if pos < len(clause) && clause[pos] == ':' {
+			pos++
+		}
+		spaces := 0
+		for pos < len(clause) && clause[pos] == ' ' {
+			pos++
+			spaces++
+		}
+		if spaces > 0 {
+			if end, ok := matchArchiveTargetAt(clause, pos, target, base); ok && archiveTrailAllowed(clause[end:]) {
+				return true
+			}
+		}
+		start = start + rel + len("no such file")
+	}
+	return false
+}
+
+func archiveTrailAllowed(trail string) bool {
+	trimmed := strings.TrimSpace(trail)
+	if strings.TrimRight(trimmed, ".)'\"") == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "in container") {
+		return false
+	}
+	rest := trimmed[len("in container"):]
+	if rest == "" || strings.TrimRight(rest, ".)'\"") == "" {
+		return true
+	}
+	if rest[0] != ' ' && rest[0] != ':' {
+		return false
+	}
+	id := strings.TrimRight(strings.TrimSpace(strings.TrimLeft(rest, ":")), ".)'\"")
+	return len(strings.Fields(id)) <= 1
+}
+
+func matchArchiveTargetAt(s string, pos int, target, base string) (int, bool) {
+	if pos < 0 || pos >= len(s) {
+		return 0, false
+	}
+	var quote byte
+	if s[pos] == '"' || s[pos] == '\'' {
+		quote = s[pos]
+		pos++
+	}
+	for _, want := range []string{target, base} {
+		if !strings.HasPrefix(s[pos:], want) {
+			continue
+		}
+		end := pos + len(want)
+		if quote != 0 {
+			if end >= len(s) || s[end] != quote {
+				continue
+			}
+			end++
+		}
+		if end >= len(s) || archivePathAfterBoundary(s[end]) {
+			return end, true
+		}
+	}
+	return 0, false
+}
+
+func matchArchiveTargetBefore(s string, end int, target, base string) bool {
+	if end <= 0 || end > len(s) {
+		return false
+	}
+	var quote byte
+	if s[end-1] == '"' || s[end-1] == '\'' {
+		quote = s[end-1]
+		end--
+	}
+	for _, want := range []string{target, base} {
+		start := end - len(want)
+		if start < 0 || s[start:end] != want {
+			continue
+		}
+		if quote != 0 {
+			if start == 0 || s[start-1] != quote {
+				continue
+			}
+			start--
+		}
+		if start == 0 || archivePathBeforeBoundary(s[start-1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isArchivePathTokenByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' || b == '/'
+}
+
+func archivePathBeforeBoundary(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '"', '\'', ':':
+		return true
+	}
+	return false
+}
+
+func archivePathAfterBoundary(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '"', '\'', ':', ',', ')':
+		return true
+	}
+	return false
+}
+
+func readArchiveRegularFileCapped(r io.Reader, expectedBase string, maxFileBytes, maxTarBytes int64) ([]byte, bool, error) {
+	if maxFileBytes < 0 || maxTarBytes < 0 {
+		return nil, false, errors.New("invalid archive caps")
+	}
+	tr := tar.NewReader(io.LimitReader(r, maxTarBytes))
+	entries := 0
+	found := false
+	var fileData []byte
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			if !found {
+				return nil, false, errors.New("archive contains no regular file")
+			}
+			return fileData, false, nil
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("read preload archive: %w", err)
+		}
+		entries++
+		if entries > 16 {
+			return nil, false, errors.New("archive contains too many entries")
+		}
+		if err := validateArchiveEntry(hdr); err != nil {
+			return nil, false, err
+		}
+		if hdr.Size < 0 {
+			return nil, false, errors.New("archive entry has negative size")
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		if found {
+			return nil, false, errors.New("archive contains multiple regular files")
+		}
+		name := strings.ReplaceAll(hdr.Name, "\\", "/")
+		if expectedBase != "" && path.Base(name) != expectedBase {
+			return nil, false, fmt.Errorf("unexpected archive entry %q: expected %q", hdr.Name, expectedBase)
+		}
+		found = true
+		if hdr.Size > maxFileBytes {
+			prefix := make([]byte, maxFileBytes)
+			if _, err := io.ReadFull(tr, prefix); err != nil {
+				return nil, false, fmt.Errorf("read preload archive prefix: %w", err)
+			}
+			return prefix, true, nil
+		}
+		fileData = make([]byte, hdr.Size)
+		if _, err := io.ReadFull(tr, fileData); err != nil {
+			return nil, false, fmt.Errorf("read preload archive: %w", err)
+		}
+	}
+}
+
+type ContainerPreloadResult struct {
+	Observation *models.Observation
+	SHA256      string
+	Truncated   bool
+}
+
+func preloadObservation(state, reason, detail string, now time.Time) *models.Observation {
+	observedAt := now
+	return &models.Observation{
+		State:         state,
+		Reason:        reason,
+		SchemaVersion: models.CurrentObservationSchemaVersion,
+		ObservedAt:    &observedAt,
+		Detail:        detail,
+	}
+}
+
+func (s *dockerCompatSource) ReadContainerPreload(ctx context.Context, id string) ContainerPreloadResult {
+	now := time.Now().UTC()
+	unknown := func() ContainerPreloadResult {
+		return ContainerPreloadResult{Observation: preloadObservation(models.ObservationStateUnknown, models.ObservationReasonPartial, "", now)}
+	}
+	if !containerIDPattern.MatchString(id) {
+		return unknown()
+	}
+	cctx, cancel := context.WithTimeout(ctx, containerPackageTimeout)
+	defer cancel()
+	query := url.Values{"path": []string{containerPreloadPath}}
+	resp, err := s.request(cctx, "/containers/"+id+"/archive", query)
+	if err != nil {
+		return unknown()
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxContainerPreloadErrorBodyBytes+1))
+		if readErr != nil || len(body) > maxContainerPreloadErrorBodyBytes {
+			return unknown()
+		}
+		if isArchiveMissingSpecificPathBody(body, containerPreloadPath) {
+			return ContainerPreloadResult{Observation: preloadObservation(models.ObservationStateAbsent, "", "", now)}
+		}
+		return unknown()
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return unknown()
+	}
+	if contentType := strings.ToLower(resp.Header.Get("Content-Type")); !allowedArchiveContentType(contentType) {
+		return unknown()
+	}
+	data, truncated, err := readArchiveRegularFileCapped(resp.Body, path.Base(containerPreloadPath), maxContainerPreloadBytes, maxContainerPreloadTarBytes)
+	if err != nil {
+		return unknown()
+	}
+	if truncated {
+		return ContainerPreloadResult{
+			Observation: preloadObservation(models.ObservationStatePresent, "", "exceeds_8kib_cap_prefix_verified", now),
+			Truncated:   true,
+		}
+	}
+	sum := sha256.Sum256(data)
+	return ContainerPreloadResult{
+		Observation: preloadObservation(models.ObservationStatePresent, "", "", now),
+		SHA256:      hex.EncodeToString(sum[:]),
+	}
 }
 
 // trimToStanzaBoundary drops a trailing partial package stanza from truncated output.

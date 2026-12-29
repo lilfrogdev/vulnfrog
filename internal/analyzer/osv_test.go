@@ -18,6 +18,204 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
+func lane4aKernelTestReport(now time.Time, caps ...string) models.CollectorReport {
+	obs := now.Add(-30 * time.Second)
+	return models.CollectorReport{
+		Status:          models.CollectorStatusComplete,
+		StartedAt:       now.Add(-2 * time.Minute),
+		CollectedAt:     now.Add(-time.Minute),
+		Authoritative:   true,
+		CoverageVersion: models.CurrentCoverageVersion,
+		SchemaVersion:   models.CurrentObservationSchemaVersion,
+		Capabilities:    caps,
+		Observation: &models.Observation{
+			State:         models.ObservationStatePresent,
+			SchemaVersion: models.CurrentObservationSchemaVersion,
+			ObservedAt:    &obs,
+		},
+	}
+}
+
+func lane4aKernelTestFacts(now time.Time, runningRelease, runningBuild string, packages []models.PackageInfo) models.SnapshotFacts {
+	obs := now.Add(-30 * time.Second)
+	return models.SnapshotFacts{
+		EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+		AgentCapabilities:     []string{models.CapabilityEvidenceCoverageV1, models.CapabilityKernelPosture},
+		Host: models.HostMetadata{
+			Hostname:          "web1",
+			OS:                "linux",
+			Distro:            "debian",
+			DistroVersion:     "12.5",
+			Kernel:            runningRelease,
+			KernelVersion:     "Linux version " + runningRelease,
+			KernelBuild:       runningBuild,
+			Arch:              "amd64",
+			KernelObservation: &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &obs},
+			KernelLivepatch:   &models.KernelLivepatchInfo{Active: false, State: models.ObservationStateAbsent},
+		},
+		Packages: packages,
+		Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
+		CollectorReports: map[string]models.CollectorReport{
+			"host":     lane4aKernelTestReport(now, models.CapabilityKernelPosture),
+			"packages": lane4aKernelTestReport(now),
+		},
+	}
+}
+
+func lane4aDebianKernelPackage(name, version string) models.PackageInfo {
+	return models.PackageInfo{Name: name, Version: version, Arch: "amd64", Ecosystem: "Debian", Manager: "dpkg", Source: "linux"}
+}
+
+func TestAnalyzeRunningKernelSourceMappingAndReboot(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	packages := []models.PackageInfo{
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+		lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+	}
+	facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+	snap := models.Snapshot{ID: "snap_kernel", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+	rec := &recordingOSV{vulns: map[string][]Vulnerability{
+		"linux@6.1.119-1": {{
+			ID:       "DSA-5678-1",
+			Severity: models.SeverityHigh,
+			Aliases:  []string{"CVE-2024-9999"},
+			Fixed:    "6.1.120-1",
+		}},
+	}}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+	res := New(rec).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+
+	if len(rec.packages) != 2 {
+		t.Fatalf("queried packages = %+v, want running image and source package", rec.packages)
+	}
+	queriedKeys := map[string]models.PackageInfo{}
+	for _, pkg := range rec.packages {
+		queriedKeys[pkgKey(pkg)] = pkg
+	}
+	running, ok := queriedKeys["linux-image-6.1.0-27-amd64@6.1.119-1"]
+	if !ok || running.Ecosystem != "Debian:12" {
+		t.Fatalf("running package query = %+v", running)
+	}
+	source, ok := queriedKeys["linux@6.1.119-1"]
+	if !ok || source.Ecosystem != "Debian:12" {
+		t.Fatalf("source package query = %+v", source)
+	}
+	if _, ok := queriedKeys["linux-image-6.1.0-28-amd64@6.1.120-1"]; ok {
+		t.Fatalf("installed non-running kernel package was queried: %+v", rec.packages)
+	}
+
+	cves := ruleFindings(res.Findings, RuleCVEPackage)
+	if len(cves) != 1 {
+		t.Fatalf("cve findings = %d, want 1 canonical running kernel finding: %+v", len(cves), cves)
+	}
+	cve := cves[0]
+	assertSeverity(t, cve, models.SeverityHigh)
+	if cve.Evidence["package"] != "linux-image-6.1.0-27-amd64" || cve.Evidence["version"] != "6.1.119-1" || cve.Evidence["ecosystem"] != "Debian:12" {
+		t.Fatalf("canonical package evidence = %+v", cve.Evidence)
+	}
+	if cve.Evidence["kernel_package"] != true || cve.Evidence["source_package"] != "linux" || cve.Evidence["manager"] != "dpkg" {
+		t.Fatalf("kernel metadata = %+v", cve.Evidence)
+	}
+	if cve.Evidence["running_kernel"] != "6.1.0-27-amd64" || cve.Evidence["running_kernel_version"] != "6.1.119-1" || cve.Evidence["running_kernel_build"] != "6.1.119-1" {
+		t.Fatalf("running kernel metadata = %+v", cve.Evidence)
+	}
+	if cve.Evidence["kernel_reboot_required"] != true || cve.Evidence["installed_kernel_version"] != "6.1.120-1" {
+		t.Fatalf("reboot metadata = %+v", cve.Evidence)
+	}
+	if !strings.Contains(strings.ToLower(cve.Remediation), "reboot") || cve.RemediationCmd != "sudo reboot" {
+		t.Fatalf("remediation = %q / %q, want reboot guidance", cve.Remediation, cve.RemediationCmd)
+	}
+	fixes, ok := cve.Evidence["advisory_fixes"].([]models.PackageFixRequirement)
+	if !ok || len(fixes) != 2 {
+		t.Fatalf("advisory_fixes = %#v, want DSA and CVE requirements", cve.Evidence["advisory_fixes"])
+	}
+	fixByID := map[string]models.PackageFixRequirement{}
+	for _, fix := range fixes {
+		fixByID[fix.AdvisoryID] = fix
+	}
+	for _, id := range []string{"DSA-5678-1", "CVE-2024-9999"} {
+		fix, ok := fixByID[id]
+		if !ok {
+			t.Fatalf("advisory_fixes missing %s: %+v", id, fixes)
+		}
+		if fix.Ecosystem != "Debian:12" || fix.PackageName != "linux-image-6.1.0-27-amd64" || fix.Manager != "dpkg" ||
+			fix.Arch != "amd64" || fix.RequiredFixedVersion != "6.1.120-1" || fix.AdvisorySourceIdentity != "linux" {
+			t.Fatalf("advisory fix %s = %+v", id, fix)
+		}
+	}
+	if !res.OSVEvaluated || !res.KernelQuerySucceeded || res.OSVFailed {
+		t.Fatalf("result flags = osvEvaluated:%t kernelQuerySucceeded:%t osvFailed:%t", res.OSVEvaluated, res.KernelQuerySucceeded, res.OSVFailed)
+	}
+
+	reboot := mustRule(t, res.Findings, RuleKernelRebootRequired)
+	assertSeverity(t, reboot, models.SeverityHigh)
+	if reboot.Category != models.CategoryExposure || reboot.Port != 0 {
+		t.Fatalf("reboot finding = %+v", reboot)
+	}
+	if !reflect.DeepEqual(reboot.Controls, []string{"SI-2", "RA-5"}) {
+		t.Fatalf("reboot controls = %v", reboot.Controls)
+	}
+	if reboot.Fingerprint != Fingerprint("host_1", RuleKernelRebootRequired) {
+		t.Fatalf("reboot fingerprint = %q", reboot.Fingerprint)
+	}
+	if reboot.Evidence["installed_kernel_version"] != "6.1.120-1" || reboot.Evidence["running_kernel_version"] != "6.1.119-1" {
+		t.Fatalf("reboot evidence = %+v", reboot.Evidence)
+	}
+	if reboot.Evidence["evidence_snapshot_id"] != "snap_kernel" || reboot.Evidence["evidence_observed_at"] != now.Format(time.RFC3339Nano) {
+		t.Fatalf("reboot provenance = %+v", reboot.Evidence)
+	}
+}
+
+func TestAnalyzeKernelRebootIndependentOfOSV(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	packages := []models.PackageInfo{
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+		lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+	}
+	facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+	snap := models.Snapshot{ID: "snap_kernel", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = false
+	res := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+	reboot := mustRule(t, res.Findings, RuleKernelRebootRequired)
+	assertSeverity(t, reboot, models.SeverityMedium)
+	assertNoRule(t, res.Findings, RuleCVEPackage)
+	if res.OSVEvaluated || res.KernelQuerySucceeded || res.OSVFailed {
+		t.Fatalf("disabled OSV flags = evaluated:%t kernel:%t failed:%t", res.OSVEvaluated, res.KernelQuerySucceeded, res.OSVFailed)
+	}
+
+	policy.EnableOSV = true
+	failing := New(&fakeOSV{err: errors.New("osv unavailable")}).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+	reboot = mustRule(t, failing.Findings, RuleKernelRebootRequired)
+	assertSeverity(t, reboot, models.SeverityMedium)
+	if failing.OSVEvaluated || failing.KernelQuerySucceeded || !failing.OSVFailed {
+		t.Fatalf("failed OSV flags = evaluated:%t kernel:%t failed:%t", failing.OSVEvaluated, failing.KernelQuerySucceeded, failing.OSVFailed)
+	}
+}
+
+func TestOSVPackagesForHostWithOptionsUnknownKeepsPackages(t *testing.T) {
+	packages := []models.PackageInfo{
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+		lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+	}
+	host := models.Host{ID: "host_1", DistroVersion: "12.5"}
+	facts := models.SnapshotFacts{Packages: packages}
+	out, assessment, aliases := OSVPackagesForHostWithOptions(packages, host, facts, time.Time{}, nil)
+	if assessment.RunningPackage != nil || assessment.RebootObservation.State != models.ObservationStateUnknown {
+		t.Fatalf("assessment = %+v, want unknown", assessment)
+	}
+	if len(out) != 2 || out[0].Name != "linux-image-6.1.0-27-amd64" || out[1].Name != "linux-image-6.1.0-28-amd64" {
+		t.Fatalf("out = %+v, want untouched packages", out)
+	}
+	if len(aliases) != 0 {
+		t.Fatalf("aliases = %+v, want empty", aliases)
+	}
+	if out[0].Ecosystem != "Debian:12" || out[1].Ecosystem != "Debian:12" {
+		t.Fatalf("ecosystems = %+v, want distro release normalized", out)
+	}
+}
+
 func TestOSVQueryBatchParallelConcurrency(t *testing.T) {
 	var batchCalls atomic.Int32
 	var inFlight atomic.Int32
@@ -2430,5 +2628,490 @@ func TestOfflineBundleMatchCacheBoundsAndReloadEviction(t *testing.T) {
 	cache.mu.Unlock()
 	if gotEntries != 1 || gotVulns != 0 || activeGen != 3 || cache.Len() != 1 {
 		t.Fatalf("after stale generation write: len=%d storedVulns=%d activeGen=%d, want 1/0/3", gotEntries, gotVulns, activeGen)
+	}
+}
+
+func TestOSVClientCanEvaluateQueriesAndEligibility(t *testing.T) {
+	var nilClient *OSVClient
+	if nilClient.CanEvaluateQueries() {
+		t.Fatal("nil client reported query capability")
+	}
+	online := NewOSVClient("http://example.invalid", nil)
+	if !online.CanEvaluateQueries() {
+		t.Fatal("online client cannot evaluate queries")
+	}
+	airgapNoBundle := NewOSVClient("http://example.invalid", nil)
+	airgapNoBundle.SetOfflineBundle(nil, true)
+	if airgapNoBundle.CanEvaluateQueries() {
+		t.Fatal("airgap client without bundle reported query capability")
+	}
+	bundle := &OfflineBundle{}
+	airgapBundle := NewOSVClient("http://example.invalid", nil)
+	airgapBundle.SetOfflineBundle(bundle, true)
+	if !airgapBundle.CanEvaluateQueries() {
+		t.Fatal("valid airgap bundle cannot evaluate queries")
+	}
+	airgapBundle.SetOfflineBundleValidator(func() bool { return false })
+	if airgapBundle.CanEvaluateQueries() {
+		t.Fatal("expired airgap bundle reported query capability")
+	}
+	online.SetOfflineBundle(nil, false)
+	if !online.CanEvaluateQueries() {
+		t.Fatal("online client with nil bundle cannot evaluate queries")
+	}
+
+	for _, tc := range []struct {
+		name string
+		pkg  models.PackageInfo
+		want bool
+	}{
+		{"normal", models.PackageInfo{Name: "openssl", Version: "3.0.0", Ecosystem: "Debian:12"}, true},
+		{"empty name", models.PackageInfo{Name: "  ", Version: "1.0"}, false},
+		{"third party deb", models.PackageInfo{Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Origin: "NodeSource"}, false},
+		{"linux meta source", models.PackageInfo{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Ecosystem: "Debian:12", Manager: "dpkg", Source: "linux-meta"}, false},
+		{"linux meta variant", models.PackageInfo{Name: "linux-oracle", Version: "6.8.0-1015.16", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Source: "linux-meta-oracle"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := osvQueryEligible(tc.pkg); got != tc.want {
+				t.Fatalf("osvQueryEligible(%+v) = %t, want %t", tc.pkg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMergeVulnerabilitiesDuplicateMergesAliasesAndFixes(t *testing.T) {
+	merged := mergeVulnerabilitiesForEcosystem("debian",
+		[]Vulnerability{{ID: "CVE-2024-1", Severity: models.SeverityMedium, Aliases: []string{"ALIAS-B", "CVE-2024-1"}, Fixed: "1.2.3"}},
+		[]Vulnerability{{ID: "CVE-2024-1", Summary: "summary", Severity: models.SeverityHigh, Aliases: []string{"ALIAS-A", "CVE-2024-1"}, Fixed: "1.2.10"}},
+	)
+	if len(merged) != 1 {
+		t.Fatalf("merged = %+v, want one vulnerability", merged)
+	}
+	vuln := merged[0]
+	if vuln.Summary != "summary" || vuln.Severity != models.SeverityHigh || vuln.Fixed != "1.2.10" || vuln.FixUnknown {
+		t.Fatalf("merged vuln = %+v", vuln)
+	}
+	if !reflect.DeepEqual(vuln.Aliases, []string{"ALIAS-A", "ALIAS-B", "CVE-2024-1"}) {
+		t.Fatalf("merged aliases = %v", vuln.Aliases)
+	}
+
+	preserveSummary := mergeVulnerabilitiesForEcosystem("debian",
+		[]Vulnerability{{ID: "CVE-2024-2", Summary: "first", Fixed: "2.0"}},
+		[]Vulnerability{{ID: "CVE-2024-2", Summary: "second", Fixed: "1.0"}},
+	)
+	if len(preserveSummary) != 1 || preserveSummary[0].Summary != "first" || preserveSummary[0].Fixed != "2.0" {
+		t.Fatalf("preserve summary/higher fixed = %+v", preserveSummary)
+	}
+
+	irreconcilable := mergeVulnerabilitiesForEcosystem("debian",
+		[]Vulnerability{{ID: "CVE-2024-3", Fixed: "1.0"}},
+		[]Vulnerability{{ID: "CVE-2024-3", Fixed: "bad version"}},
+	)
+	if len(irreconcilable) != 1 || irreconcilable[0].Fixed != "" || !irreconcilable[0].FixUnknown {
+		t.Fatalf("irreconcilable fixed = %+v, want unknown", irreconcilable)
+	}
+
+	stickyUnknown := mergeVulnerabilitiesForEcosystem("debian",
+		[]Vulnerability{{ID: "CVE-2024-4", FixUnknown: true}},
+		[]Vulnerability{{ID: "CVE-2024-4", Fixed: "3.0"}},
+	)
+	if len(stickyUnknown) != 1 || stickyUnknown[0].Fixed != "" || !stickyUnknown[0].FixUnknown {
+		t.Fatalf("sticky unknown merge = %+v", stickyUnknown)
+	}
+	stickyUnknownReverse := mergeVulnerabilitiesForEcosystem("debian",
+		[]Vulnerability{{ID: "CVE-2024-4", Fixed: "3.0"}},
+		[]Vulnerability{{ID: "CVE-2024-4", FixUnknown: true}},
+	)
+	if len(stickyUnknownReverse) != 1 || stickyUnknownReverse[0].Fixed != "" || !stickyUnknownReverse[0].FixUnknown {
+		t.Fatalf("reverse sticky unknown merge = %+v", stickyUnknownReverse)
+	}
+
+	defaultMerged := mergeVulnerabilities(
+		[]Vulnerability{{ID: "CVE-2024-5", Fixed: "1.0"}},
+		[]Vulnerability{{ID: "CVE-2024-5", Fixed: "2.0"}},
+	)
+	if len(defaultMerged) != 1 || defaultMerged[0].Fixed != "2.0" {
+		t.Fatalf("default merged fixed = %+v", defaultMerged)
+	}
+}
+
+func TestMergeVulnerabilitiesThreeWayOrderIndependentStickyUnknown(t *testing.T) {
+	entries := []Vulnerability{
+		{ID: "CVE-2024-10", Summary: "beta", Severity: models.SeverityMedium, Aliases: []string{"Z"}, Fixed: "1.2.3"},
+		{ID: "CVE-2024-10", Summary: "alpha", Severity: models.SeverityHigh, Aliases: []string{"A"}, Fixed: "bad version"},
+		{ID: "CVE-2024-10", Summary: "gamma", Severity: models.SeverityCritical, Aliases: []string{"M"}, Fixed: "1.2.10"},
+	}
+	permutations := [][]int{
+		{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+	}
+	for _, perm := range permutations {
+		merged := mergeVulnerabilitiesForEcosystem("debian", nil, []Vulnerability{
+			entries[perm[0]], entries[perm[1]], entries[perm[2]],
+		})
+		if len(merged) != 1 || !merged[0].FixUnknown || merged[0].Fixed != "" {
+			t.Fatalf("permutation %v merged = %+v, want sticky unknown fix", perm, merged)
+		}
+		got := merged[0]
+		if got.Summary != "alpha" || got.Severity != models.SeverityCritical ||
+			!reflect.DeepEqual(got.Aliases, []string{"A", "M", "Z"}) {
+			t.Fatalf("permutation %v non-deterministic merge = %+v", perm, got)
+		}
+	}
+}
+
+func TestOfflineBundleDuplicateAdvisoryIDsMergeOrderIndependent(t *testing.T) {
+	advisories := []models.TriageAdvisory{
+		{
+			ID: "CVE-2026-9001", Summary: "second", Severity: models.SeverityHigh, Aliases: []string{"ALIAS-A"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{
+				Name: "openssl", Ecosystem: "Debian:12", Introduced: "0", Fixed: "1.5",
+			}},
+		},
+		{
+			ID: "CVE-2026-9001", Summary: "first", Severity: models.SeverityMedium, Aliases: []string{"ALIAS-B"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{
+				Name: "openssl", Ecosystem: "Debian:12", Introduced: "0", Fixed: "2.0",
+			}},
+		},
+	}
+	pkg := models.PackageInfo{Name: "openssl", Version: "1.0", Ecosystem: "Debian:12", Manager: "dpkg"}
+	for _, order := range [][]int{{0, 1}, {1, 0}} {
+		bundle := &OfflineBundle{Advisories: []models.TriageAdvisory{advisories[order[0]], advisories[order[1]]}}
+		bundle.index()
+		vulns, err := bundle.QueryBatch(context.Background(), []models.PackageInfo{pkg})
+		if err != nil {
+			t.Fatalf("order %v QueryBatch: %v", order, err)
+		}
+		got := vulns[pkgKey(pkg)]
+		if len(got) != 1 {
+			t.Fatalf("order %v vulns = %+v, want one merged vulnerability", order, got)
+		}
+		if got[0].ID != "CVE-2026-9001" || got[0].Summary != "first" || got[0].Severity != models.SeverityHigh ||
+			got[0].Fixed != "2.0" || got[0].FixUnknown {
+			t.Fatalf("order %v merged vuln = %+v", order, got[0])
+		}
+		if !reflect.DeepEqual(got[0].Aliases, []string{"ALIAS-A", "ALIAS-B"}) {
+			t.Fatalf("order %v aliases = %v, want merged aliases", order, got[0].Aliases)
+		}
+	}
+}
+
+func TestAnalyzeAdvisoryFixesAndRebootRemediation(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	packages := []models.PackageInfo{
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+		lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+	}
+	facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+	snap := models.Snapshot{ID: "snap_kernel", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+	key := "linux-image-6.1.0-27-amd64@6.1.119-1"
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	t.Run("duplicate advisory keeps higher fix and blocks reboot-only", func(t *testing.T) {
+		rec := &recordingOSV{vulns: map[string][]Vulnerability{
+			key: {
+				{ID: "DSA-1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-1"}, Fixed: "6.1.120-1"},
+				{ID: "CVE-2024-1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-1"}, Fixed: "6.1.121-1"},
+			},
+		}}
+		res := New(rec).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+		cve := mustRule(t, res.Findings, RuleCVEPackage)
+		fixes, ok := cve.Evidence["advisory_fixes"].([]models.PackageFixRequirement)
+		if !ok || len(fixes) != 2 {
+			t.Fatalf("advisory_fixes = %#v, want DSA and CVE", cve.Evidence["advisory_fixes"])
+		}
+		fixByID := map[string]string{}
+		for _, fix := range fixes {
+			fixByID[fix.AdvisoryID] = fix.RequiredFixedVersion
+		}
+		if fixByID["DSA-1"] != "6.1.120-1" || fixByID["CVE-2024-1"] != "6.1.121-1" {
+			t.Fatalf("reconciled fixes = %v, want higher CVE fix", fixByID)
+		}
+		if strings.Contains(strings.ToLower(cve.Remediation), "already installed") || cve.RemediationCmd == "sudo reboot" {
+			t.Fatalf("newer kernel fix recommended reboot-only: %q / %q", cve.Remediation, cve.RemediationCmd)
+		}
+	})
+
+	t.Run("all vulnerabilities satisfied recommends reboot-only", func(t *testing.T) {
+		rec := &recordingOSV{vulns: map[string][]Vulnerability{
+			key: {
+				{ID: "DSA-1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-1"}, Fixed: "6.1.120-1"},
+				{ID: "DSA-2", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-2"}, Fixed: "6.1.120-1"},
+			},
+		}}
+		res := New(rec).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+		cve := mustRule(t, res.Findings, RuleCVEPackage)
+		if !strings.Contains(strings.ToLower(cve.Remediation), "already installed") || cve.RemediationCmd != "sudo reboot" {
+			t.Fatalf("satisfied fixes remediation = %q / %q, want reboot-only", cve.Remediation, cve.RemediationCmd)
+		}
+	})
+
+	t.Run("unknown or missing fix prevents reboot-only and advisory fixes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			extra Vulnerability
+		}{
+			{"fix unknown", Vulnerability{ID: "DSA-3", Severity: models.SeverityHigh, FixUnknown: true}},
+			{"fix empty", Vulnerability{ID: "DSA-4", Severity: models.SeverityHigh}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := &recordingOSV{vulns: map[string][]Vulnerability{
+					key: {
+						{ID: "DSA-1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-1"}, Fixed: "6.1.120-1"},
+						tc.extra,
+					},
+				}}
+				res := New(rec).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+				cve := mustRule(t, res.Findings, RuleCVEPackage)
+				if _, ok := cve.Evidence["advisory_fixes"]; ok {
+					t.Fatalf("incomplete advisory_fixes emitted = %#v", cve.Evidence["advisory_fixes"])
+				}
+				if strings.Contains(strings.ToLower(cve.Remediation), "already installed") || cve.RemediationCmd == "sudo reboot" {
+					t.Fatalf("unknown fix recommended reboot-only: %q / %q", cve.Remediation, cve.RemediationCmd)
+				}
+			})
+		}
+	})
+
+	t.Run("irreconcilable advisory fixes mark fix status unknown", func(t *testing.T) {
+		rec := &recordingOSV{vulns: map[string][]Vulnerability{
+			key: {
+				{ID: "DSA-5", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-5"}, Fixed: "6.1.120-1"},
+				{ID: "CVE-2024-5", Severity: models.SeverityHigh, Fixed: "bad version!"},
+			},
+		}}
+		res := New(rec).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+		cve := mustRule(t, res.Findings, RuleCVEPackage)
+		if _, ok := cve.Evidence["advisory_fixes"]; ok {
+			t.Fatalf("irreconcilable advisory_fixes emitted = %#v", cve.Evidence["advisory_fixes"])
+		}
+		if cve.Evidence["fix_status"] != "unknown" {
+			t.Fatalf("fix_status = %v, want unknown", cve.Evidence["fix_status"])
+		}
+		if strings.Contains(strings.ToLower(cve.Remediation), "already installed") || cve.RemediationCmd == "sudo reboot" {
+			t.Fatalf("irreconcilable fixes recommended reboot-only: %q / %q", cve.Remediation, cve.RemediationCmd)
+		}
+	})
+}
+
+func TestAnalyzeProductionOSVClientKernelQueryCoverage(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	key := "linux-image-6.1.0-27-amd64@6.1.119-1"
+	prevFP := Fingerprint("host_1", RuleCVEPackage, "package", "linux-image-6.1.0-27-amd64", "debian")
+	prev := models.Finding{
+		Fingerprint: prevFP, RuleID: RuleCVEPackage, Category: models.CategoryCVE,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, CVEIDs: []string{"CVE-2024-0001"},
+		Evidence: map[string]any{
+			"package": "linux-image-6.1.0-27-amd64", "version": "6.1.119-1",
+			"kernel_package": true, "running": true,
+			"evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+
+	t.Run("linux-meta filtered", func(t *testing.T) {
+		var queried []string
+		var mu sync.Mutex
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload osvBatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode batch request: %v", err)
+				return
+			}
+			mu.Lock()
+			for _, q := range payload.Queries {
+				queried = append(queried, q.Package.Name+"@"+q.Version+"|"+q.Package.Ecosystem)
+			}
+			mu.Unlock()
+			results := make([]osvBatchResult, len(payload.Queries))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: results})
+		}))
+		defer server.Close()
+
+		packages := []models.PackageInfo{
+			{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Debian", Manager: "dpkg", Source: "linux-meta"},
+			lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+			{Name: "openssl", Version: "3.0.0", Arch: "amd64", Ecosystem: "Debian", Manager: "dpkg"},
+		}
+		facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+		snap := models.Snapshot{ID: "snap_meta", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+		client := NewOSVClient(server.URL, server.Client())
+		res := New(client).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+		if res.OSVFailed || !res.OSVEvaluated || res.KernelQuerySucceeded {
+			t.Fatalf("flags = failed:%t evaluated:%t kernel:%t, want failed:false evaluated:true kernel:false", res.OSVFailed, res.OSVEvaluated, res.KernelQuerySucceeded)
+		}
+		mu.Lock()
+		for _, query := range queried {
+			if strings.HasPrefix(query, key+"|") {
+				t.Errorf("linux-meta source kernel package was queried: %v", queried)
+			}
+		}
+		mu.Unlock()
+
+		CarryForwardUnverifiedFindingsWithOptions(&res, facts, map[string]models.Finding{prevFP: prev}, CarryForwardOptions{
+			Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+			OSVEvaluated: res.OSVEvaluated, OSVFailed: res.OSVFailed, KernelQuerySucceeded: res.KernelQuerySucceeded,
+		})
+		carried := mustRule(t, res.Findings, RuleCVEPackage)
+		if carried.Fingerprint != prevFP || carried.Evidence["evidence_snapshot_id"] != "snap_prev" || carried.Evidence["evidence_carried_forward"] != true {
+			t.Fatalf("kernel CVE not carried forward = %+v", carried)
+		}
+	})
+
+	t.Run("unconfigured airgap", func(t *testing.T) {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			http.Error(w, "unexpected network query", http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		packages := []models.PackageInfo{
+			lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+			lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+		}
+		facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+		snap := models.Snapshot{ID: "snap_airgap", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+		client := NewOSVClient(server.URL, server.Client())
+		client.SetOfflineBundle(nil, true)
+		if client.CanEvaluateQueries() {
+			t.Fatal("unconfigured airgap client reported query capability")
+		}
+		res := New(client).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+		if res.OSVFailed || res.OSVEvaluated || res.KernelQuerySucceeded {
+			t.Fatalf("flags = failed:%t evaluated:%t kernel:%t, want all false", res.OSVFailed, res.OSVEvaluated, res.KernelQuerySucceeded)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("unconfigured airgap made %d network calls", calls.Load())
+		}
+		CarryForwardUnverifiedFindingsWithOptions(&res, facts, map[string]models.Finding{prevFP: prev}, CarryForwardOptions{
+			Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+			OSVEvaluated: res.OSVEvaluated, OSVFailed: res.OSVFailed, KernelQuerySucceeded: res.KernelQuerySucceeded,
+		})
+		carried := mustRule(t, res.Findings, RuleCVEPackage)
+		if carried.Fingerprint != prevFP || carried.Evidence["evidence_snapshot_id"] != "snap_prev" || carried.Evidence["evidence_carried_forward"] != true {
+			t.Fatalf("airgap kernel CVE not carried forward = %+v", carried)
+		}
+	})
+}
+
+func TestAnalyzeNonRunningKernelCVEOnlyTagsKernelPackage(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	packages := []models.PackageInfo{
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+		lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-cloud-amd64", "6.1.119-1"),
+	}
+	facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+	snap := models.Snapshot{ID: "snap_cloud", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+	rec := &recordingOSV{vulns: map[string][]Vulnerability{
+		"linux-image-6.1.0-27-cloud-amd64@6.1.119-1": {{
+			ID: "CVE-2024-7777", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-7777"}, Fixed: "6.1.120-1",
+		}},
+	}}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+	res := New(rec).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+	cve := mustRule(t, res.Findings, RuleCVEPackage)
+	if cve.Evidence["package"] != "linux-image-6.1.0-27-cloud-amd64" {
+		t.Fatalf("cve package = %v", cve.Evidence["package"])
+	}
+	if cve.Evidence["kernel_package"] != true || cve.Evidence["running"] != false {
+		t.Fatalf("non-running kernel evidence = %+v", cve.Evidence)
+	}
+	reboot := mustRule(t, res.Findings, RuleKernelRebootRequired)
+	assertSeverity(t, reboot, models.SeverityMedium)
+	CarryForwardUnverifiedFindingsWithOptions(&res, facts, nil, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+	})
+	reboot = mustRule(t, res.Findings, RuleKernelRebootRequired)
+	assertSeverity(t, reboot, models.SeverityMedium)
+}
+
+func TestReconcileEquivalentFixedVersionsOrderIndependent(t *testing.T) {
+	leftFirst := mergeVulnerabilitiesForEcosystem("Debian:12",
+		[]Vulnerability{{ID: "DSA-1", Severity: models.SeverityHigh, Fixed: "1.5"}},
+		[]Vulnerability{{ID: "DSA-1", Severity: models.SeverityHigh, Fixed: "1.5-0"}},
+	)
+	rightFirst := mergeVulnerabilitiesForEcosystem("Debian:12",
+		[]Vulnerability{{ID: "DSA-1", Severity: models.SeverityHigh, Fixed: "1.5-0"}},
+		[]Vulnerability{{ID: "DSA-1", Severity: models.SeverityHigh, Fixed: "1.5"}},
+	)
+	if len(leftFirst) != 1 || len(rightFirst) != 1 {
+		t.Fatalf("merged counts = %d/%d, want 1", len(leftFirst), len(rightFirst))
+	}
+	if leftFirst[0].Fixed != rightFirst[0].Fixed || leftFirst[0].Fixed != "1.5" {
+		t.Fatalf("equivalent fixed versions order-dependent: left=%q right=%q", leftFirst[0].Fixed, rightFirst[0].Fixed)
+	}
+
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	packages := []models.PackageInfo{
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+	}
+	facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+	snap := models.Snapshot{ID: "snap_tie", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+	a := Vulnerability{ID: "DSA-1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9001"}, Fixed: "6.1.120"}
+	b := Vulnerability{ID: "DSA-2", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9001"}, Fixed: "6.1.120-0"}
+	run := func(list []Vulnerability) []models.PackageFixRequirement {
+		rec := &recordingOSV{vulns: map[string][]Vulnerability{"linux-image-6.1.0-27-amd64@6.1.119-1": list}}
+		res := New(rec).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+		cve := mustRule(t, res.Findings, RuleCVEPackage)
+		fixes, _ := cve.Evidence["advisory_fixes"].([]models.PackageFixRequirement)
+		return fixes
+	}
+	ab := run([]Vulnerability{a, b})
+	ba := run([]Vulnerability{b, a})
+	if !reflect.DeepEqual(ab, ba) {
+		t.Fatalf("advisory_fixes order-dependent:\nab=%+v\nba=%+v", ab, ba)
+	}
+	for _, fix := range ab {
+		if fix.AdvisoryID == "CVE-2026-9001" && fix.RequiredFixedVersion != "6.1.120" {
+			t.Fatalf("shared CVE alias tie-break = %q, want 6.1.120", fix.RequiredFixedVersion)
+		}
+	}
+}
+
+func TestOfflineBundleMatchPackageLinearAllocations(t *testing.T) {
+	makeBundle := func(count int) *OfflineBundle {
+		advisories := make([]models.TriageAdvisory, count)
+		idx := make([]int, count)
+		for i := 0; i < count; i++ {
+			advisories[i] = models.TriageAdvisory{
+				ID:       fmt.Sprintf("DSA-%04d", i),
+				Severity: models.SeverityMedium,
+				Aliases:  []string{fmt.Sprintf("CVE-2026-%04d", i)},
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name:       "openssl",
+					Ecosystem:  "Debian:12",
+					Introduced: "0",
+					Fixed:      "3.0.99",
+				}},
+			}
+			idx[i] = i
+		}
+		return &OfflineBundle{advisories: advisories, byPackage: map[string][]int{"openssl": idx}}
+	}
+	pkg := models.PackageInfo{Name: "openssl", Version: "3.0.1", Ecosystem: "Debian:12"}
+	b128 := makeBundle(128)
+	b256 := makeBundle(256)
+	alloc128 := testing.AllocsPerRun(5, func() {
+		matched, _ := b128.matchPackage(pkg, nil)
+		if len(matched) != 128 {
+			t.Fatalf("matched = %d, want 128", len(matched))
+		}
+	})
+	alloc256 := testing.AllocsPerRun(5, func() {
+		matched, _ := b256.matchPackage(pkg, nil)
+		if len(matched) != 256 {
+			t.Fatalf("matched = %d, want 256", len(matched))
+		}
+	})
+	if alloc128 <= 0 || alloc256/alloc128 > 2.4 {
+		t.Fatalf("matchPackage alloc scaling non-linear: 128=%.0f 256=%.0f ratio=%.2f", alloc128, alloc256, alloc256/alloc128)
 	}
 }

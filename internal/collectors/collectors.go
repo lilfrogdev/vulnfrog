@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,9 +75,10 @@ func safeCommandEnv() []string {
 
 // collectorStatusError carries an explicit completeness status alongside the failure.
 type collectorStatusError struct {
-	status    string
-	err       error
-	truncated bool
+	status      string
+	err         error
+	truncated   bool
+	observation *models.Observation
 }
 
 func (e collectorStatusError) Error() string { return e.err.Error() }
@@ -85,6 +87,8 @@ func (e collectorStatusError) Unwrap() error { return e.err }
 
 func (e collectorStatusError) IsTruncated() bool { return e.truncated }
 
+func (e collectorStatusError) Observation() *models.Observation { return e.observation }
+
 func statusError(status string, err error) error {
 	if err == nil {
 		err = errors.New(status)
@@ -92,11 +96,54 @@ func statusError(status string, err error) error {
 	return collectorStatusError{status: status, err: err}
 }
 
+func statusErrorWithObservation(status string, err error, obs *models.Observation) error {
+	if err == nil {
+		err = errors.New(status)
+	}
+	return collectorStatusError{status: status, err: err, observation: obs}
+}
+
 func truncatedStatusError(status string, err error) error {
 	if err == nil {
 		err = errors.New(status)
 	}
 	return collectorStatusError{status: status, err: err, truncated: true}
+}
+
+func truncatedStatusErrorWithObservation(status string, err error, obs *models.Observation) error {
+	if err == nil {
+		err = errors.New(status)
+	}
+	return collectorStatusError{status: status, err: err, truncated: true, observation: obs}
+}
+
+func collectorErrorObservation(err error) *models.Observation {
+	if err == nil {
+		return nil
+	}
+	var observed interface{ Observation() *models.Observation }
+	if errors.As(err, &observed) {
+		return observed.Observation()
+	}
+	return nil
+}
+
+func normalizeCapabilities(caps []string) []string {
+	if len(caps) == 0 {
+		return nil
+	}
+	out := slices.Clone(caps)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func addCollectorCapability(reports map[string]models.CollectorReport, name, capability string) {
+	rep, ok := reports[name]
+	if !ok {
+		return
+	}
+	rep.Capabilities = normalizeCapabilities(append(rep.Capabilities, capability))
+	reports[name] = rep
 }
 
 type truncatedError interface {
@@ -129,20 +176,22 @@ func runCommandCapped(ctx context.Context, maxBytes int, name string, args ...st
 }
 
 type Options struct {
-	DockerSocket       string
-	PodmanSocket       string
-	TLSPaths           []string
-	UseDefaultTLSPaths *bool
-	TLSEndpoints       []string
-	FIMPaths           []string
-	CommandTimeout     time.Duration
-	RuntimeSensor      *models.RuntimeSensorStatus
-	RetainProcessArgs  bool
-	Mode               string
-	NodePosture        bool
-	NodeName           string
-	HostRoot           string
-	EvidenceEpoch      string
+	DockerSocket          string
+	PodmanSocket          string
+	TLSPaths              []string
+	UseDefaultTLSPaths    *bool
+	TLSEndpoints          []string
+	FIMPaths              []string
+	CommandTimeout        time.Duration
+	RuntimeSensor         *models.RuntimeSensorStatus
+	RetainProcessArgs     bool
+	ProcessExeInspection  bool
+	ContainerPreloadCheck bool
+	Mode                  string
+	NodePosture           bool
+	NodeName              string
+	HostRoot              string
+	EvidenceEpoch         string
 }
 
 func effectiveTLSPaths(opts Options) []string {
@@ -182,7 +231,7 @@ func parallelFor(count, limit int, fn func(int)) {
 	}
 }
 
-// CollectAll executes the host security collectors in two bounded-parallel stages and returns normalized snapshot facts.
+// CollectAll executes the host security collectors in three bounded-parallel barrier stages and returns normalized snapshot facts.
 func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	if opts.NodePosture {
 		return CollectNodePosture(ctx, opts)
@@ -222,7 +271,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		run    func()
 	}
 	tasks := make([]*task, 0, 15)
-	var independent, dependent []*task
+	var independent, processStage, dependent []*task
 	resolveTask := func(name string, startedAt, start time.Time, err error) (models.CollectorStatus, models.CollectorReport) {
 		st := models.CollectorStatus{Name: name}
 		truncated := isTruncatedError(err)
@@ -231,8 +280,12 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 			StartedAt:       startedAt,
 			CollectedAt:     time.Now().UTC(),
 			CoverageVersion: models.CurrentCoverageVersion,
+			SchemaVersion:   models.CurrentEvidenceSchemaVersion,
 			Authoritative:   true,
 			Truncated:       truncated,
+		}
+		if obs := collectorErrorObservation(err); obs != nil {
+			report.Observation = obs
 		}
 		var statusErr collectorStatusError
 		switch {
@@ -280,9 +333,12 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 	record := func(name string, stage int, fn func(context.Context) error) *task {
 		t := &task{}
 		tasks = append(tasks, t)
-		if stage == 2 {
+		switch stage {
+		case 2:
+			processStage = append(processStage, t)
+		case 3:
 			dependent = append(dependent, t)
-		} else {
+		default:
 			independent = append(independent, t)
 		}
 		t.run = func() {
@@ -335,14 +391,20 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		return err
 	})
 
+	dockerSocketActive := false
 	dockerTask := record("docker", 1, func(ctx context.Context) error {
-		docker, err := collectDockerWithRuntime(ctx, runtimeName, opts.DockerSocket)
+		docker, socketActive, err := collectDockerWithOptions(ctx, runtimeName, opts.DockerSocket, opts.ContainerPreloadCheck)
 		facts.Docker = docker
+		dockerSocketActive = socketActive
 		return err
 	})
 
-	record("processes", 1, func(ctx context.Context) error {
-		processes, err := collectProcesses(ctx, opts.RetainProcessArgs)
+	record("processes", 2, func(ctx context.Context) error {
+		processes, err := collectProcessesWithOptions(ctx, processCollectOptions{
+			RetainArgs:           opts.RetainProcessArgs,
+			Ports:                facts.Ports,
+			ProcessExeInspection: opts.ProcessExeInspection,
+		})
 		facts.Processes = processes
 		return err
 	})
@@ -355,14 +417,11 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 
 	record("fim", 1, func(ctx context.Context) error {
 		entries, err := CollectFIM(ctx, opts.FIMPaths)
-		if err != nil {
-			return err
-		}
 		facts.FIM = entries
-		return nil
+		return err
 	})
 
-	record("compliance", 2, func(ctx context.Context) error {
+	record("compliance", 3, func(ctx context.Context) error {
 		posture, err := collectCompliance(ctx, facts.Services, servicesTask.report.Authoritative)
 		if err != nil {
 			return err
@@ -384,7 +443,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 			return err
 		})
 
-		record("container_packages", 2, func(ctx context.Context) error {
+		record("container_packages", 3, func(ctx context.Context) error {
 			if dockerTask.report.Status == models.CollectorStatusUnsupported {
 				return statusError(models.CollectorStatusSkipped, errors.New("docker not installed"))
 			}
@@ -426,7 +485,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 			tLoaded.status, tLoaded.report = resolveTask("loaded_libraries", startedAt, start, res.LoadedErr)
 		}})
 
-		record("crypto_assets", 2, func(ctx context.Context) error {
+		record("crypto_assets", 3, func(ctx context.Context) error {
 			evidence, err := CollectCryptoAssets(ctx, facts.Processes, facts.Packages, facts.Host.Arch)
 			var statusErr collectorStatusError
 			unsupported := errors.As(err, &statusErr) && statusErr.status == models.CollectorStatusUnsupported
@@ -444,6 +503,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 				StartedAt:       recordedAt,
 				CollectedAt:     recordedAt,
 				CoverageVersion: models.CurrentCoverageVersion,
+				SchemaVersion:   models.CurrentEvidenceSchemaVersion,
 				Authoritative:   false,
 			}
 		}
@@ -451,7 +511,7 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 
 	workers := min(4, max(2, runtime.GOMAXPROCS(0)))
 	sem := make(chan struct{}, workers)
-	for _, stage := range [][]*task{independent, dependent} {
+	for _, stage := range [][]*task{independent, processStage, dependent} {
 		var wg sync.WaitGroup
 		for _, t := range stage {
 			sem <- struct{}{}
@@ -464,6 +524,21 @@ func CollectAll(ctx context.Context, opts Options) models.SnapshotFacts {
 		facts.Collectors[i] = t.status
 		facts.CollectorReports[t.status.Name] = t.report
 	}
+	facts.EvidenceSchemaVersion = models.CurrentEvidenceSchemaVersion
+	capabilities := []string{models.CapabilityEvidenceCoverageV1}
+	if facts.Host.KernelObservation != nil && facts.Host.KernelObservation.State == models.ObservationStatePresent {
+		capabilities = append(capabilities, models.CapabilityKernelPosture)
+		addCollectorCapability(facts.CollectorReports, "host", models.CapabilityKernelPosture)
+	}
+	if opts.ProcessExeInspection && runtime.GOOS == "linux" {
+		capabilities = append(capabilities, models.CapabilityProcessExeInspection)
+		addCollectorCapability(facts.CollectorReports, "processes", models.CapabilityProcessExeInspection)
+	}
+	if opts.ContainerPreloadCheck && dockerSocketActive {
+		capabilities = append(capabilities, models.CapabilityContainerPreloadCheck)
+		addCollectorCapability(facts.CollectorReports, "docker", models.CapabilityContainerPreloadCheck)
+	}
+	facts.AgentCapabilities = normalizeCapabilities(capabilities)
 	facts.Packages = refinePackageEcosystems(facts.Packages, facts.Host.Distro, facts.Host.DistroVersion)
 	facts.Ports = CorrelateSocketsWithDocker(facts.Ports, facts.Docker)
 	facts.Services = CorrelateServicesWithProcesses(facts.Services, facts.Processes)

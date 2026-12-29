@@ -3,17 +3,28 @@ package cases
 import (
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 var observationCollectors = []string{
-	"packages", "container_packages", "ports", "ssh", "tls", "firewall", "docker", "compliance",
+	"packages", "container_packages", "ports", "ssh", "tls", "firewall", "docker", "compliance", "host",
+}
+
+func copyTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	value := *t
+	return &value
 }
 
 func isZeroCollectorObservation(o CollectorObservation) bool {
 	return !o.Present && o.Status == "" && !o.Authoritative && o.StartedAt.IsZero() && o.CollectedAt.IsZero() &&
 		o.CoverageVersion == 0 && !o.Truncated && !o.CarriedForward && o.Error == "" &&
+		o.ObservationState == "" && o.ObservationReason == "" && o.ObservationObservedAt == nil &&
+		o.SchemaVersion == 0 && o.ObservationSchemaVersion == 0 &&
 		o.SSHIncludesReadable == nil && !o.SSHUnresolvedMatch && !o.SSHEffectiveObserved &&
 		o.PortsCompleteFamilies == nil && o.PortNamespaceCoverage == nil && o.TLSTrustComplete == nil && len(o.TLSTrustValidated) == 0
 }
@@ -91,6 +102,13 @@ func observationFromSnapshotWithDecodedMeta(origin models.AnalysisOrigin, host m
 			CoverageVersion: rawReport.CoverageVersion,
 			Truncated:       rawReport.Truncated,
 			Error:           rawReport.Error,
+			SchemaVersion:   rawReport.SchemaVersion,
+		}
+		if rawReport.Observation != nil {
+			raw.ObservationState = rawReport.Observation.State
+			raw.ObservationReason = rawReport.Observation.Reason
+			raw.ObservationObservedAt = copyTimePtr(rawReport.Observation.ObservedAt)
+			raw.ObservationSchemaVersion = rawReport.Observation.SchemaVersion
 		}
 		if name == "ports" && rawReport.PortsCompleteFamilies != nil {
 			complete := *rawReport.PortsCompleteFamilies
@@ -185,6 +203,53 @@ func observationFromSnapshotWithDecodedMeta(origin models.AnalysisOrigin, host m
 					merged.Truncated = rawObs.Truncated || durableObs.Truncated
 				}
 				merged.CarriedForward = rawObs.CarriedForward || durableObs.CarriedForward
+				rawState := canonicalText(rawObs.ObservationState)
+				durState := canonicalText(durableObs.ObservationState)
+				switch {
+				case rawState == "" && durState != "":
+					merged.ObservationState = durableObs.ObservationState
+				case rawState != "" && durState == "":
+					merged.ObservationState = rawObs.ObservationState
+				case rawState != durState:
+					merged.Authoritative = false
+					if rawState == models.ObservationStateUnknown || durState == models.ObservationStateUnknown {
+						merged.ObservationState = models.ObservationStateUnknown
+					}
+				}
+				rawReason := canonicalText(rawObs.ObservationReason)
+				durReason := canonicalText(durableObs.ObservationReason)
+				switch {
+				case rawReason == "" && durReason != "":
+					merged.ObservationReason = durableObs.ObservationReason
+				case rawReason != "" && durReason == "":
+					merged.ObservationReason = rawObs.ObservationReason
+				case rawReason != durReason:
+					merged.Authoritative = false
+					if rawObs.ObservationReason == "" {
+						merged.ObservationReason = durableObs.ObservationReason
+					}
+				}
+				if rawObs.ObservationObservedAt == nil && durableObs.ObservationObservedAt != nil {
+					merged.ObservationObservedAt = copyTimePtr(durableObs.ObservationObservedAt)
+				} else if rawObs.ObservationObservedAt != nil && durableObs.ObservationObservedAt != nil && !rawObs.ObservationObservedAt.Equal(*durableObs.ObservationObservedAt) {
+					merged.Authoritative = false
+				}
+				if rawObs.SchemaVersion > 0 && durableObs.SchemaVersion > 0 && rawObs.SchemaVersion != durableObs.SchemaVersion {
+					merged.Authoritative = false
+					merged.SchemaVersion = 0
+				} else if rawObs.SchemaVersion == 0 && durableObs.SchemaVersion > 0 {
+					merged.SchemaVersion = durableObs.SchemaVersion
+				}
+				if rawObs.ObservationSchemaVersion > 0 && durableObs.ObservationSchemaVersion > 0 &&
+					rawObs.ObservationSchemaVersion != durableObs.ObservationSchemaVersion {
+					merged.Authoritative = false
+					merged.ObservationSchemaVersion = 0
+				} else if rawObs.ObservationSchemaVersion == 0 && durableObs.ObservationSchemaVersion > 0 {
+					merged.ObservationSchemaVersion = durableObs.ObservationSchemaVersion
+				}
+				if canonicalText(merged.ObservationState) == models.ObservationStateUnknown {
+					merged.Authoritative = false
+				}
 				if rawObs.SSHIncludesReadable != nil && durableObs.SSHIncludesReadable != nil && *rawObs.SSHIncludesReadable != *durableObs.SSHIncludesReadable {
 					f := false
 					merged.SSHIncludesReadable = &f
@@ -256,6 +321,50 @@ func observationFromSnapshotWithDecodedMeta(origin models.AnalysisOrigin, host m
 		}
 		if override.CarriedForward {
 			merged.CarriedForward = true
+		}
+		if override.ObservationState != "" {
+			baseState := canonicalText(merged.ObservationState)
+			overrideState := canonicalText(override.ObservationState)
+			switch {
+			case baseState == "":
+				merged.ObservationState = override.ObservationState
+			case baseState != overrideState:
+				merged.Authoritative = false
+				if baseState == models.ObservationStateUnknown || overrideState == models.ObservationStateUnknown {
+					merged.ObservationState = models.ObservationStateUnknown
+				}
+			}
+		}
+		if override.ObservationReason != "" {
+			if strings.TrimSpace(merged.ObservationReason) == "" {
+				merged.ObservationReason = override.ObservationReason
+			} else if canonicalText(merged.ObservationReason) != canonicalText(override.ObservationReason) {
+				merged.Authoritative = false
+			}
+		}
+		if override.ObservationObservedAt != nil {
+			if merged.ObservationObservedAt == nil {
+				merged.ObservationObservedAt = copyTimePtr(override.ObservationObservedAt)
+			} else if !merged.ObservationObservedAt.Equal(*override.ObservationObservedAt) {
+				merged.Authoritative = false
+			}
+		}
+		if override.SchemaVersion > 0 {
+			if merged.SchemaVersion == 0 {
+				merged.SchemaVersion = override.SchemaVersion
+			} else if merged.SchemaVersion != override.SchemaVersion {
+				merged.Authoritative = false
+			}
+		}
+		if override.ObservationSchemaVersion > 0 {
+			if merged.ObservationSchemaVersion == 0 {
+				merged.ObservationSchemaVersion = override.ObservationSchemaVersion
+			} else if merged.ObservationSchemaVersion != override.ObservationSchemaVersion {
+				merged.Authoritative = false
+			}
+		}
+		if canonicalText(merged.ObservationState) == models.ObservationStateUnknown {
+			merged.Authoritative = false
 		}
 		if override.SSHIncludesReadable != nil {
 			merged.SSHIncludesReadable = override.SSHIncludesReadable

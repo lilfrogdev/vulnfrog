@@ -569,3 +569,408 @@ func TestValidateSnapshotEvidenceLoadedLibraryLimits(t *testing.T) {
 		t.Fatalf("pid validation result = %+v", result)
 	}
 }
+
+func TestObservationValidationAndCapabilities(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	validObs := []Observation{
+		{State: ObservationStatePresent},
+		{State: ObservationStateAbsent, SchemaVersion: CurrentObservationSchemaVersion, ObservedAt: &now},
+		{State: ObservationStateUnknown, Reason: ObservationReasonDenied, Detail: "permission denied"},
+	}
+	for _, o := range validObs {
+		if err := ValidateObservation(o); err != nil {
+			t.Fatalf("ValidateObservation(%+v) = %v", o, err)
+		}
+	}
+	invalidObs := []Observation{
+		{State: "", Reason: ObservationReasonDenied},
+		{State: ObservationStateUnknown},
+		{State: ObservationStatePresent, Reason: ObservationReasonDenied},
+		{State: ObservationStatePresent, SchemaVersion: CurrentObservationSchemaVersion + 1},
+		{State: ObservationStatePresent, SchemaVersion: -1},
+		{State: ObservationStatePresent, ObservedAt: &time.Time{}},
+		{State: ObservationStatePresent, Detail: strings.Repeat("x", MaxObservationDetail+1)},
+		{State: ObservationStatePresent, Detail: "bad\nvalue"},
+	}
+	for _, o := range invalidObs {
+		if err := ValidateObservation(o); err == nil {
+			t.Fatalf("ValidateObservation(%+v) = nil, want error", o)
+		}
+	}
+
+	for _, state := range []string{ObservationStatePresent, ObservationStateAbsent, ObservationStateUnknown} {
+		if !ValidObservationState(state) {
+			t.Fatalf("ValidObservationState(%q) = false", state)
+		}
+	}
+	if ValidObservationState("missing") {
+		t.Fatal("ValidObservationState accepted unknown token")
+	}
+	for _, reason := range []string{"", ObservationReasonDenied, ObservationReasonUnsupported, ObservationReasonTruncated, ObservationReasonPartial, ObservationReasonSkipped, ObservationReasonStale, ObservationReasonLegacyAgent, ObservationReasonLivepatched, ObservationReasonAmbiguous} {
+		if !ValidObservationReason(reason) {
+			t.Fatalf("ValidObservationReason(%q) = false", reason)
+		}
+	}
+	if ValidObservationReason("mystery") {
+		t.Fatal("ValidObservationReason accepted unknown token")
+	}
+	if !ValidCapabilityToken("evidence_coverage_v1") || ValidCapabilityToken("has space") || ValidCapabilityToken(strings.Repeat("a", 65)) || ValidCapabilityToken("") {
+		t.Fatal("ValidCapabilityToken bounds broken")
+	}
+}
+
+func TestSnapshotFactsHasCollectorCapabilityScoped(t *testing.T) {
+	facts := SnapshotFacts{
+		AgentCapabilities: []string{CapabilityKernelPosture},
+		CollectorReports: map[string]CollectorReport{
+			"processes": {Capabilities: []string{CapabilityProcessExeInspection}},
+			"docker":    {},
+		},
+	}
+	if !facts.HasCollectorCapability("host", CapabilityKernelPosture) {
+		t.Fatal("agent capability not visible")
+	}
+	if !facts.HasCollectorCapability("processes", CapabilityProcessExeInspection) {
+		t.Fatal("collector-scoped capability not visible to own collector")
+	}
+	if facts.HasCollectorCapability("docker", CapabilityProcessExeInspection) {
+		t.Fatal("capability leaked across collectors")
+	}
+	if facts.HasCollectorCapability("missing", CapabilityKernelPosture) != true {
+		t.Fatal("agent capability should apply regardless of collector name")
+	}
+	if facts.HasCollectorCapability("processes", "") {
+		t.Fatal("empty capability must not match")
+	}
+}
+
+func TestEvaluateCollectorAuthorityStrict(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-2 * time.Minute)
+	collected := now.Add(-time.Minute)
+	observed := now.Add(-30 * time.Second)
+	baseReport := CollectorReport{
+		Status:          CollectorStatusComplete,
+		StartedAt:       started,
+		CollectedAt:     collected,
+		Authoritative:   true,
+		CoverageVersion: CurrentCoverageVersion,
+		SchemaVersion:   CurrentObservationSchemaVersion,
+		Observation: &Observation{
+			State:         ObservationStatePresent,
+			SchemaVersion: CurrentObservationSchemaVersion,
+			ObservedAt:    &observed,
+		},
+		Capabilities: []string{CapabilityProcessExeInspection},
+	}
+	baseFacts := func() SnapshotFacts {
+		return SnapshotFacts{
+			EvidenceSchemaVersion: CurrentEvidenceSchemaVersion,
+			AgentCapabilities:     []string{CapabilityEvidenceCoverageV1},
+			CollectorReports:      map[string]CollectorReport{"processes": baseReport},
+		}
+	}
+	opts := CollectorAuthorityOptions{
+		ReferenceNow:       now,
+		RequireRawReport:   true,
+		RequireSchemaVer:   CurrentEvidenceSchemaVersion,
+		RequiredCapability: CapabilityProcessExeInspection,
+	}
+	if ok, reason := EvaluateCollectorAuthority(baseFacts(), "processes", opts); !ok || reason != "" {
+		t.Fatalf("valid authority = (%v, %q)", ok, reason)
+	}
+
+	facts := baseFacts()
+	delete(facts.CollectorReports, "processes")
+	if ok, reason := EvaluateCollectorAuthority(facts, "processes", opts); ok || reason == "" {
+		t.Fatalf("missing raw report = (%v, %q)", ok, reason)
+	}
+
+	facts = baseFacts()
+	facts.CollectorReports["processes"] = func() CollectorReport {
+		r := baseReport
+		r.Observation = &Observation{State: ObservationStateUnknown, Reason: ObservationReasonDenied}
+		return r
+	}()
+	if ok, reason := EvaluateCollectorAuthority(facts, "processes", opts); ok || reason != ObservationReasonDenied {
+		t.Fatalf("unknown observation = (%v, %q), want denied", ok, reason)
+	}
+
+	facts = baseFacts()
+	facts.CollectorReports["processes"] = func() CollectorReport {
+		r := baseReport
+		r.Observation = &Observation{State: ObservationStatePresent, SchemaVersion: CurrentObservationSchemaVersion}
+		return r
+	}()
+	if ok, reason := EvaluateCollectorAuthority(facts, "processes", CollectorAuthorityOptions{
+		ReferenceNow:       now,
+		RequireSchemaVer:   CurrentEvidenceSchemaVersion,
+		RequiredCapability: CapabilityProcessExeInspection,
+	}); ok || reason != ObservationReasonStale {
+		t.Fatalf("missing fresh observed_at = (%v, %q), want stale", ok, reason)
+	}
+
+	facts = baseFacts()
+	facts.EvidenceSchemaVersion = 1
+	if ok, reason := EvaluateCollectorAuthority(facts, "processes", opts); ok || reason != ObservationReasonLegacyAgent {
+		t.Fatalf("legacy schema = (%v, %q), want legacy_agent", ok, reason)
+	}
+
+	facts = baseFacts()
+	facts.CollectorReports["processes"] = func() CollectorReport {
+		r := baseReport
+		r.Capabilities = nil
+		return r
+	}()
+	if ok, reason := EvaluateCollectorAuthority(facts, "processes", opts); ok || reason != ObservationReasonSkipped {
+		t.Fatalf("missing capability = (%v, %q), want skipped", ok, reason)
+	}
+	facts.CollectorReports["processes"] = func() CollectorReport {
+		r := baseReport
+		r.Status = CollectorStatusUnsupported
+		r.Authoritative = false
+		r.Capabilities = nil
+		return r
+	}()
+	if ok, reason := EvaluateCollectorAuthority(facts, "processes", opts); ok || reason != ObservationReasonUnsupported {
+		t.Fatalf("unsupported collector = (%v, %q), want unsupported", ok, reason)
+	}
+
+	facts = baseFacts()
+	facts.CollectorReports["processes"] = func() CollectorReport {
+		r := baseReport
+		r.CollectedAt = now.Add(-DefaultMaxFreshnessAge - time.Second)
+		return r
+	}()
+	if ok, reason := EvaluateCollectorAuthority(facts, "processes", opts); ok || reason != ObservationReasonStale {
+		t.Fatalf("stale collector = (%v, %q), want stale", ok, reason)
+	}
+
+	facts = baseFacts()
+	facts.CollectorReports["processes"] = func() CollectorReport {
+		r := baseReport
+		r.Truncated = true
+		return r
+	}()
+	if ok, _ := EvaluateCollectorAuthority(facts, "processes", opts); ok {
+		t.Fatal("truncated collector must fail authority")
+	}
+
+	facts = baseFacts()
+	facts.CollectorReports["processes"] = func() CollectorReport {
+		r := baseReport
+		r.Error = "partial"
+		return r
+	}()
+	if ok, _ := EvaluateCollectorAuthority(facts, "processes", opts); ok {
+		t.Fatal("collector error must fail authority")
+	}
+
+	facts = baseFacts()
+	carriedOpts := opts
+	carriedOpts.CarriedCollectors = map[string]bool{"processes": true}
+	if ok, reason := EvaluateCollectorAuthority(facts, "processes", carriedOpts); ok || reason != ObservationReasonStale {
+		t.Fatalf("carried collector = (%v, %q), want stale", ok, reason)
+	}
+}
+
+func TestEvaluateResourceObservationAndCanCloseFinding(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	fresh := now.Add(-time.Minute)
+	obs := &Observation{State: ObservationStatePresent, SchemaVersion: 1, ObservedAt: &fresh}
+	if state, reason := EvaluateResourceObservation(obs, now, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true); state != ObservationStatePresent || reason != "" {
+		t.Fatalf("fresh present = (%q, %q)", state, reason)
+	}
+	if state, reason := EvaluateResourceObservation(&Observation{State: ObservationStateAbsent, SchemaVersion: 1, ObservedAt: &fresh}, now, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true); state != ObservationStateAbsent || reason != "" {
+		t.Fatalf("fresh absent = (%q, %q)", state, reason)
+	}
+	if state, reason := EvaluateResourceObservation(&Observation{State: ObservationStateUnknown, Reason: ObservationReasonDenied}, now, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true); state != ObservationStateUnknown || reason != ObservationReasonDenied {
+		t.Fatalf("unknown observation = (%q, %q)", state, reason)
+	}
+	if state, _ := EvaluateResourceObservation(nil, now, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true); state != ObservationStateUnknown {
+		t.Fatalf("nil observation state = %q, want unknown", state)
+	}
+	if state, _ := EvaluateResourceObservation(&Observation{State: ObservationStatePresent, SchemaVersion: 2}, now, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true); state != ObservationStateUnknown {
+		t.Fatalf("invalid schema observation state = %q, want unknown", state)
+	}
+	if state, _ := EvaluateResourceObservation(&Observation{State: ObservationStatePresent, SchemaVersion: 1}, now, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true); state != ObservationStateUnknown {
+		t.Fatal("missing observed_at must be rejected when required")
+	}
+	stale := now.Add(-DefaultMaxFreshnessAge - time.Second)
+	if state, _ := EvaluateResourceObservation(&Observation{State: ObservationStateAbsent, SchemaVersion: 1, ObservedAt: &stale}, now, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true); state != ObservationStateUnknown {
+		t.Fatal("stale observation must be rejected")
+	}
+	future := now.Add(DefaultMaxClockSkew + time.Second)
+	if state, _ := EvaluateResourceObservation(&Observation{State: ObservationStateAbsent, SchemaVersion: 1, ObservedAt: &future}, now, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true); state != ObservationStateUnknown {
+		t.Fatal("future skewed observation must be rejected")
+	}
+
+	closeable := Observation{State: ObservationStateAbsent, SchemaVersion: 1, ObservedAt: &fresh}
+	if !CanCloseFinding(closeable, true, true) {
+		t.Fatal("authoritative fresh absent observation should close finding")
+	}
+	if CanCloseFinding(closeable, false, true) || CanCloseFinding(closeable, true, false) {
+		t.Fatal("non-authoritative or stale observation must not close finding")
+	}
+	if CanCloseFinding(Observation{State: ObservationStatePresent, SchemaVersion: 1, ObservedAt: &fresh}, true, true) {
+		t.Fatal("present observation must not close finding")
+	}
+	if CanCloseFinding(Observation{State: ObservationStateUnknown, Reason: ObservationReasonDenied}, true, true) {
+		t.Fatal("unknown observation must not close finding")
+	}
+}
+
+func TestValidateSnapshotEvidenceNewEvidenceContradictions(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	opts := EvidenceValidationOptions{Now: now}
+	addGood := func(snap *Snapshot) {
+		snap.Facts.EvidenceSchemaVersion = CurrentEvidenceSchemaVersion
+		snap.Facts.AgentCapabilities = []string{CapabilityKernelPosture}
+		rep := snap.Facts.CollectorReports["packages"]
+		rep.SchemaVersion = CurrentObservationSchemaVersion
+		rep.Capabilities = []string{CapabilityKernelPosture}
+		rep.Observation = &Observation{
+			State: ObservationStatePresent, SchemaVersion: CurrentObservationSchemaVersion, ObservedAt: &now,
+		}
+		snap.Facts.CollectorReports["packages"] = rep
+		snap.Facts.Processes = []ProcessInfo{{
+			PID: 10, Exe: "/usr/bin/sshd", StartTimeTicks: 99,
+			ExeObservation: &Observation{State: ObservationStatePresent},
+		}}
+		snap.Facts.Docker.Containers = []DockerContainer{{
+			ID: "abc", PreloadSHA256: strings.Repeat("a", 64),
+			PreloadObservation: &Observation{State: ObservationStatePresent},
+		}}
+		snap.Facts.FIM = []FIMEntry{{Path: "/etc/passwd", Exists: true, SHA256: strings.Repeat("b", 64),
+			Observation: &Observation{State: ObservationStatePresent}}}
+		snap.Facts.Host.KernelVersion = "6.1.0-27-amd64"
+		snap.Facts.Host.KernelBuild = "6.1.119-1"
+		snap.Facts.Host.KernelObservation = &Observation{State: ObservationStatePresent, ObservedAt: &now}
+		snap.Facts.Host.KernelLivepatch = &KernelLivepatchInfo{Active: false, State: ObservationStateAbsent}
+	}
+	snap := validEvidenceSnapshot(now)
+	addGood(&snap)
+	if result := ValidateSnapshotEvidence(snap, opts); !result.Valid || len(result.Issues) != 0 {
+		t.Fatalf("valid extended evidence rejected: %+v", result)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*Snapshot)
+		code   string
+	}{
+		{"negative evidence schema", func(s *Snapshot) { s.Facts.EvidenceSchemaVersion = -1 }, "invalid_evidence_schema_version"},
+		{"too many agent capabilities", func(s *Snapshot) {
+			s.Facts.AgentCapabilities = make([]string, MaxAgentCapabilities+1)
+			for i := range s.Facts.AgentCapabilities {
+				s.Facts.AgentCapabilities[i] = "cap"
+			}
+		}, "invalid_agent_capabilities"},
+		{"invalid agent capability token", func(s *Snapshot) { s.Facts.AgentCapabilities = []string{"bad cap"} }, "invalid_agent_capabilities"},
+		{"too many collector capabilities", func(s *Snapshot) {
+			rep := s.Facts.CollectorReports["packages"]
+			rep.Capabilities = make([]string, MaxAgentCapabilities+1)
+			for i := range rep.Capabilities {
+				rep.Capabilities[i] = "cap"
+			}
+			s.Facts.CollectorReports["packages"] = rep
+		}, "invalid_collector_capabilities"},
+		{"unknown authoritative collector observation", func(s *Snapshot) {
+			rep := s.Facts.CollectorReports["packages"]
+			rep.Observation = &Observation{State: ObservationStateUnknown, Reason: ObservationReasonDenied}
+			s.Facts.CollectorReports["packages"] = rep
+		}, "inconsistent_authoritative_flag"},
+		{"unknown complete collector observation", func(s *Snapshot) {
+			rep := s.Facts.CollectorReports["packages"]
+			rep.Authoritative = false
+			rep.Observation = &Observation{State: ObservationStateUnknown, Reason: ObservationReasonDenied}
+			s.Facts.CollectorReports["packages"] = rep
+		}, "inconsistent_collector_observation"},
+		{"invalid collector observation", func(s *Snapshot) {
+			rep := s.Facts.CollectorReports["packages"]
+			rep.Observation = &Observation{State: ObservationStateUnknown}
+			s.Facts.CollectorReports["packages"] = rep
+		}, "inconsistent_collector_observation"},
+		{"invalid process exe", func(s *Snapshot) { s.Facts.Processes[0].Exe = "bad\npath" }, "invalid_process_exe"},
+		{"present observation missing exe", func(s *Snapshot) { s.Facts.Processes[0].Exe = "" }, "inconsistent_process_exe_observation"},
+		{"absent observation with exe", func(s *Snapshot) {
+			s.Facts.Processes[0].ExeObservation = &Observation{State: ObservationStateAbsent}
+		}, "inconsistent_process_exe_observation"},
+		{"invalid preload sha", func(s *Snapshot) { s.Facts.Docker.Containers[0].PreloadSHA256 = strings.Repeat("A", 64) }, "invalid_preload_sha256"},
+		{"unknown preload observation with hash", func(s *Snapshot) {
+			s.Facts.Docker.Containers[0].PreloadObservation = &Observation{State: ObservationStateUnknown, Reason: ObservationReasonDenied}
+		}, "inconsistent_preload_observation"},
+		{"truncated preload with hash", func(s *Snapshot) { s.Facts.Docker.Containers[0].PreloadTruncated = true }, "inconsistent_preload_observation"},
+		{"invalid preload observation", func(s *Snapshot) {
+			s.Facts.Docker.Containers[0].PreloadObservation = &Observation{State: ObservationStateUnknown}
+		}, "inconsistent_preload_observation"},
+		{"absent fim with exists", func(s *Snapshot) {
+			s.Facts.FIM[0].Observation = &Observation{State: ObservationStateAbsent}
+		}, "inconsistent_fim_observation"},
+		{"present fim missing file", func(s *Snapshot) {
+			s.Facts.FIM[0].Exists = false
+			s.Facts.FIM[0].SHA256 = ""
+		}, "inconsistent_fim_observation"},
+		{"invalid fim observation", func(s *Snapshot) {
+			s.Facts.FIM[0].Observation = &Observation{State: ObservationStateUnknown}
+		}, "inconsistent_fim_observation"},
+		{"invalid kernel metadata", func(s *Snapshot) { s.Facts.Host.KernelBuild = "bad\nbuild" }, "invalid_kernel_metadata"},
+		{"invalid kernel observation", func(s *Snapshot) {
+			s.Facts.Host.KernelObservation = &Observation{State: ObservationStateUnknown}
+		}, "invalid_kernel_observation"},
+		{"kernel observation zero timestamp", func(s *Snapshot) {
+			zero := time.Time{}
+			s.Facts.Host.KernelObservation = &Observation{State: ObservationStatePresent, ObservedAt: &zero}
+		}, "invalid_kernel_observation"},
+		{"livepatch too many patches", func(s *Snapshot) {
+			lp := &KernelLivepatchInfo{State: ObservationStateAbsent, Patches: make([]string, MaxKernelLivepatchEntries+1)}
+			for i := range lp.Patches {
+				lp.Patches[i] = "patch"
+			}
+			s.Facts.Host.KernelLivepatch = lp
+		}, "inconsistent_livepatch_observation"},
+		{"livepatch active absent", func(s *Snapshot) {
+			s.Facts.Host.KernelLivepatch = &KernelLivepatchInfo{Active: true, State: ObservationStateAbsent}
+		}, "inconsistent_livepatch_observation"},
+		{"livepatch unknown missing reason", func(s *Snapshot) {
+			s.Facts.Host.KernelLivepatch = &KernelLivepatchInfo{State: ObservationStateUnknown}
+		}, "inconsistent_livepatch_observation"},
+		{"livepatch non unknown with reason", func(s *Snapshot) {
+			s.Facts.Host.KernelLivepatch = &KernelLivepatchInfo{State: ObservationStateAbsent, Reason: ObservationReasonDenied}
+		}, "inconsistent_livepatch_observation"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := validEvidenceSnapshot(now)
+			addGood(&candidate)
+			tc.mutate(&candidate)
+			result := ValidateSnapshotEvidence(candidate, opts)
+			if result.Valid || !hasEvidenceIssue(result, tc.code) {
+				t.Fatalf("result = %+v, want issue %s", result, tc.code)
+			}
+		})
+	}
+}
+
+func TestEvaluateResourceObservationRequiresTimestampWithZeroReference(t *testing.T) {
+	obs := &Observation{
+		State:         ObservationStateAbsent,
+		SchemaVersion: CurrentObservationSchemaVersion,
+	}
+	state, reason := EvaluateResourceObservation(obs, time.Time{}, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true)
+	if state != ObservationStateUnknown || reason != ObservationReasonStale {
+		t.Fatalf("nil ObservedAt with zero ref = (%q, %q), want unknown/stale", state, reason)
+	}
+	zero := time.Time{}
+	obs.ObservedAt = &zero
+	state, reason = EvaluateResourceObservation(obs, time.Time{}, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true)
+	if state != ObservationStateUnknown || reason != ObservationReasonPartial {
+		t.Fatalf("zero ObservedAt with zero ref = (%q, %q), want unknown/partial", state, reason)
+	}
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	obs.ObservedAt = &now
+	state, reason = EvaluateResourceObservation(obs, time.Time{}, DefaultMaxFreshnessAge, DefaultMaxClockSkew, true)
+	if state != ObservationStateAbsent || reason != "" {
+		t.Fatalf("valid ObservedAt with zero ref = (%q, %q), want absent", state, reason)
+	}
+}

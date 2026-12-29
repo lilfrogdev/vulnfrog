@@ -416,6 +416,10 @@ func classifyFindingTargetWithIndex(f models.Finding, idx *snapshotIndex) models
 	if evidence == nil {
 		evidence = map[string]any{}
 	}
+	switch canonicalText(f.RuleID) {
+	case "kernel-reboot-required", "posture-process-masquerade", "posture-process-fileless", "container-ld-so-preload-present":
+		return models.CaseTarget{Kind: models.CaseKindFallback, Fingerprint: strings.TrimSpace(f.Fingerprint)}
+	}
 	if f.Category == models.CategoryToxicCombo {
 		return models.CaseTarget{Kind: models.CaseKindFallback, Fingerprint: strings.TrimSpace(f.Fingerprint)}
 	}

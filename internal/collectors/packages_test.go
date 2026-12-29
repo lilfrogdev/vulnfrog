@@ -166,3 +166,42 @@ func TestRefinePackageEcosystemsPreservesThirdParty(t *testing.T) {
 		t.Fatalf("Debian package ecosystem = %q, want Debian:12", debian[1].Ecosystem)
 	}
 }
+
+func TestParseApkInstalledPackagesPreservesArchAndValidates(t *testing.T) {
+	raw := "P:busybox\nV:1.36.1-r5\nA:x86_64\n\n" +
+		"P:linux-lts\nV:6.6.50-r0\nA:aarch64\n\n" +
+		"P:noarchpkg\nV:1.0-r0\n\n"
+	packages, malformed, capped := parseApkInstalledPackages(raw)
+	if malformed || capped {
+		t.Fatalf("malformed=%v capped=%v, want false/false", malformed, capped)
+	}
+	if len(packages) != 3 {
+		t.Fatalf("packages = %+v, want 3", packages)
+	}
+	if packages[0].Name != "busybox" || packages[0].Version != "1.36.1-r5" || packages[0].Arch != "x86_64" ||
+		packages[0].Ecosystem != "Alpine" || packages[0].Manager != "apk" {
+		t.Fatalf("busybox = %+v", packages[0])
+	}
+	if packages[1].Arch != "aarch64" || packages[2].Arch != "" {
+		t.Fatalf("apk arches not preserved: %+v", packages)
+	}
+
+	malformedPackages, malformed, _ := parseApkInstalledPackages("P:ok\nV:1.0-r0\nA:x86_64\n\nnot-a-field\n\n")
+	if !malformed {
+		t.Fatal("malformed apk database not detected")
+	}
+	if len(malformedPackages) != 1 || malformedPackages[0].Name != "ok" || malformedPackages[0].Arch != "x86_64" {
+		t.Fatalf("valid apk stanzas not preserved: %+v", malformedPackages)
+	}
+}
+
+func TestParseRpmQueryKeepsRedHatEcosystem(t *testing.T) {
+	packages := ParseRpmQuery("kernel-core\t5.14.0-427.el9\tx86_64\n")
+	if len(packages) != 1 || packages[0].Ecosystem != "Red Hat" || packages[0].Arch != "x86_64" {
+		t.Fatalf("rpm packages = %+v, want Red Hat with arch", packages)
+	}
+	apk := ParseApkList("busybox-1.36.1-r5\n")
+	if len(apk) != 1 || apk[0].Name != "busybox" || apk[0].Version != "1.36.1-r5" || apk[0].Arch != "" {
+		t.Fatalf("ParseApkList changed behavior: %+v", apk)
+	}
+}

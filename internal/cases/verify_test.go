@@ -2709,3 +2709,505 @@ func TestEvaluateVerificationFreshnessBudgetStricterOnly(t *testing.T) {
 		})
 	}
 }
+
+func kernelVerificationFacts(now time.Time, hostKernel, hostBuild string, hostObservedAt time.Time, installedName, installedVersion, pkgArch, ecosystem string) models.SnapshotFacts {
+	started := now.Add(-20 * time.Minute)
+	collected := now.Add(-15 * time.Minute)
+	observed := hostObservedAt
+	return models.SnapshotFacts{
+		EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+		AgentCapabilities:     []string{models.CapabilityEvidenceCoverageV1, models.CapabilityKernelPosture},
+		Host: models.HostMetadata{
+			Distro:        "debian",
+			Kernel:        hostKernel,
+			KernelVersion: hostKernel,
+			KernelBuild:   hostBuild,
+			Arch:          "amd64",
+			KernelObservation: &models.Observation{
+				State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &observed,
+			},
+			KernelLivepatch: &models.KernelLivepatchInfo{Active: false, State: models.ObservationStateAbsent},
+		},
+		Packages: []models.PackageInfo{{
+			Name: installedName, Version: installedVersion, Arch: pkgArch, Ecosystem: ecosystem, Manager: "dpkg",
+		}},
+		CollectorReports: map[string]models.CollectorReport{
+			"host": {
+				Status: models.CollectorStatusComplete, StartedAt: started, CollectedAt: collected,
+				Authoritative: true, CoverageVersion: models.CurrentCoverageVersion,
+			},
+			"packages": {
+				Status: models.CollectorStatusComplete, StartedAt: started, CollectedAt: collected,
+				Authoritative: true, CoverageVersion: models.CurrentCoverageVersion,
+			},
+		},
+	}
+}
+
+func TestObservationPropagationAndContradictions(t *testing.T) {
+	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-20 * time.Minute)
+	collected := now.Add(-15 * time.Minute)
+	observed := now.Add(-16 * time.Minute)
+	host := models.Host{ID: "host_1", WorkspaceID: "ws_1", Revision: 6}
+	state := models.HostCaseState{WorkspaceID: "ws_1", HostID: "host_1", LatestSnapshotID: "snap_1", EvidenceEpoch: "epoch_1"}
+	snap := models.Snapshot{
+		ID: "snap_1", WorkspaceID: "ws_1", HostID: "host_1", CollectedAt: collected, CreatedAt: now.Add(-10 * time.Minute),
+		Facts: models.SnapshotFacts{CollectorReports: map[string]models.CollectorReport{
+			"host": {
+				Status: models.CollectorStatusComplete, Authoritative: true, StartedAt: started, CollectedAt: collected,
+				CoverageVersion: 1, SchemaVersion: 1,
+				Observation: &models.Observation{State: models.ObservationStatePresent, SchemaVersion: 1, ObservedAt: &observed},
+			},
+		}},
+	}
+	obs := ObservationFromSnapshot(models.OriginSnapshot, host, state, snap, nil, "epoch_1", false, true)
+	col := obs.Collectors["host"]
+	if !col.Present || col.ObservationState != models.ObservationStatePresent || col.ObservationReason != "" ||
+		col.ObservationObservedAt == nil || !col.ObservationObservedAt.Equal(observed) || col.SchemaVersion != 1 {
+		t.Fatalf("raw host observation propagation = %+v", col)
+	}
+
+	durableBase := CollectorObservation{
+		Present: true, Status: models.CollectorStatusComplete, Authoritative: true,
+		StartedAt: started, CollectedAt: collected, CoverageVersion: 1,
+		ObservationState: models.ObservationStatePresent, SchemaVersion: 1, ObservationSchemaVersion: 1,
+		ObservationObservedAt: &observed,
+	}
+	makeMeta := func(durable CollectorObservation) *models.SnapshotEvidenceMeta {
+		raw, err := json.Marshal(map[string]CollectorObservation{"host": durable})
+		if err != nil {
+			t.Fatalf("marshal durable: %v", err)
+		}
+		return &models.SnapshotEvidenceMeta{
+			WorkspaceID: "ws_1", SnapshotID: "snap_1", HostID: "host_1", EvidenceEpoch: "epoch_1",
+			CollectorsJSON: string(raw), OSVOutcomeRecorded: true, CollectedAtPresent: true,
+		}
+	}
+	mergedObs := ObservationFromSnapshotWithMeta(models.OriginSnapshot, host, state, snap, nil, "", makeMeta(durableBase), true)
+	if mc := mergedObs.Collectors["host"]; mc.ObservationState != models.ObservationStatePresent || mc.SchemaVersion != 1 ||
+		mc.ObservationSchemaVersion != 1 || mc.ObservationObservedAt == nil || !mc.ObservationObservedAt.Equal(observed) || !mc.Authoritative {
+		t.Fatalf("consistent durable merge = %+v", mc)
+	}
+
+	conflicting := durableBase
+	conflicting.ObservationState = models.ObservationStateUnknown
+	conflicting.ObservationReason = models.ObservationReasonDenied
+	mergedObs = ObservationFromSnapshotWithMeta(models.OriginSnapshot, host, state, snap, nil, "", makeMeta(conflicting), true)
+	if mc := mergedObs.Collectors["host"]; mc.ObservationState != models.ObservationStateUnknown || mc.Authoritative {
+		t.Fatalf("contradictory durable observation must fail closed unknown: %+v", mc)
+	}
+
+	override := CollectorObservation{
+		Present: true, Status: models.CollectorStatusComplete, Authoritative: true,
+		StartedAt: started, CollectedAt: collected, CoverageVersion: 1,
+		ObservationState: models.ObservationStatePresent, SchemaVersion: 1, ObservationSchemaVersion: 1,
+		ObservationObservedAt: &observed,
+	}
+	mergedObs = ObservationFromSnapshotWithMeta(models.OriginSnapshot, host, state, snap, map[string]CollectorObservation{"host": override}, "", makeMeta(conflicting), true)
+	mc := mergedObs.Collectors["host"]
+	if mc.ObservationState != models.ObservationStateUnknown || mc.ObservationReason != models.ObservationReasonDenied || mc.Authoritative {
+		t.Fatalf("override must not clear unknown observation: %+v", mc)
+	}
+
+	meta := makeMeta(durableBase)
+	obs = ObservationFromSnapshotWithMeta(models.OriginSnapshot, host, state, snap, map[string]CollectorObservation{"host": override}, "", meta, true)
+	if mc := obs.Collectors["host"]; !mc.Authoritative {
+		t.Fatalf("matching override unnecessarily failed closed: %+v", mc)
+	}
+
+	otherObserved := observed.Add(time.Minute)
+	overrideConflict := override
+	overrideConflict.ObservationObservedAt = &otherObserved
+	obs = ObservationFromSnapshotWithMeta(models.OriginSnapshot, host, state, snap, map[string]CollectorObservation{"host": overrideConflict}, "", meta, true)
+	if obs.Collectors["host"].Authoritative {
+		t.Fatalf("conflicting observed_at override must fail closed: %+v", obs.Collectors["host"])
+	}
+	if !timePtrEqual(CollectorObservation{}.ObservationObservedAt, nil) || timePtrEqual(&observed, nil) || timePtrEqual(&observed, &otherObserved) {
+		t.Fatal("timePtrEqual helper misbehaved")
+	}
+}
+
+func TestCollectorFailureReasonObservationStates(t *testing.T) {
+	base := func() VerificationInput {
+		return newValidInput(emptyPortSet(), models.SnapshotFacts{})
+	}
+	cases := []struct {
+		name   string
+		mutate func(*VerificationInput)
+		reason string
+	}{
+		{"unknown state with reason", func(in *VerificationInput) {
+			c := in.Observation.Collectors["ports"]
+			c.ObservationState = models.ObservationStateUnknown
+			c.ObservationReason = models.ObservationReasonDenied
+			in.Observation.Collectors["ports"] = c
+		}, "observation_denied"},
+		{"unknown state missing reason", func(in *VerificationInput) {
+			c := in.Observation.Collectors["ports"]
+			c.ObservationState = models.ObservationStateUnknown
+			in.Observation.Collectors["ports"] = c
+		}, "observation_unknown"},
+		{"zero observation timestamp", func(in *VerificationInput) {
+			c := in.Observation.Collectors["ports"]
+			zero := time.Time{}
+			c.ObservationObservedAt = &zero
+			in.Observation.Collectors["ports"] = c
+		}, "invalid_collector_timestamps"},
+		{"predeployment observation", func(in *VerificationInput) {
+			c := in.Observation.Collectors["ports"]
+			pre := in.Now.Add(-2 * time.Hour)
+			c.ObservationObservedAt = &pre
+			in.Observation.Collectors["ports"] = c
+		}, "predeployment_collection"},
+		{"future skewed observation", func(in *VerificationInput) {
+			c := in.Observation.Collectors["ports"]
+			future := in.Observation.SnapshotIngestedAt.Add(10 * time.Minute)
+			c.ObservationObservedAt = &future
+			in.Observation.Collectors["ports"] = c
+		}, "stale_or_skewed_evidence"},
+		{"stale observation", func(in *VerificationInput) {
+			c := in.Observation.Collectors["ports"]
+			stale := in.Observation.SnapshotIngestedAt.Add(-30 * time.Minute)
+			c.ObservationObservedAt = &stale
+			in.Observation.Collectors["ports"] = c
+		}, "stale_or_skewed_evidence"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := base()
+			tc.mutate(&in)
+			got := EvaluateVerification(in)
+			if got.Status != models.VerificationStatusUnknown || got.ReasonCode != tc.reason {
+				t.Fatalf("outcome = %+v, want unknown/%s", got, tc.reason)
+			}
+		})
+	}
+
+	valid := base()
+	c := valid.Observation.Collectors["ports"]
+	observed := valid.Observation.SnapshotIngestedAt.Add(-time.Minute)
+	c.ObservationState = models.ObservationStatePresent
+	c.ObservationObservedAt = &observed
+	c.ObservationSchemaVersion = models.CurrentObservationSchemaVersion
+	valid.Observation.Collectors["ports"] = c
+	if got := EvaluateVerification(valid); got.Status != models.VerificationStatusPassed {
+		t.Fatalf("valid observation timestamp outcome = %+v", got)
+	}
+
+	invalidSchema := base()
+	c = invalidSchema.Observation.Collectors["ports"]
+	c.ObservationState = models.ObservationStatePresent
+	c.ObservationSchemaVersion = models.CurrentObservationSchemaVersion + 1
+	invalidSchema.Observation.Collectors["ports"] = c
+	if got := EvaluateVerification(invalidSchema); got.Status != models.VerificationStatusUnknown || got.ReasonCode != "inconsistent_collector_observation" {
+		t.Fatalf("invalid observation schema outcome = %+v", got)
+	}
+}
+
+func kernelRequirementSet(t *testing.T) models.FrozenPredicateSet {
+	t.Helper()
+	c := models.Case{
+		WorkspaceID: "ws_1", ID: "case_kernel", HostID: "host_1", Kind: models.CaseKindPackage,
+		ActiveChangeID: "chg_1",
+		Target:         models.CaseTarget{Kind: models.CaseKindPackage, Ecosystem: "Debian:12", PackageName: "linux-image-6.1.0-27-amd64", Arch: "amd64"},
+	}
+	f := finding("f_kernel", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
+		"package": "linux-image-6.1.0-27-amd64", "version": "6.1.119-1", "ecosystem": "Debian:12",
+		"fixed_version": "6.1.120-1", "arch": "amd64", "manager": "dpkg",
+	})
+	f.CVEIDs = []string{"CVE-2026-1000"}
+	set, err := FreezePredicates(c, []models.Finding{f}, nil, map[string][]PackageAdvisoryFix{
+		"f_kernel": {{AdvisoryID: "CVE-2026-1000", Ecosystem: "Debian:12", PackageName: "linux-image-6.1.0-27-amd64", Arch: "amd64", RequiredFixedVersion: "6.1.120-1"}},
+	})
+	if err != nil {
+		t.Fatalf("FreezePredicates kernel: %v", err)
+	}
+	return set
+}
+
+func TestEvaluateVerificationKernelPackagePredicates(t *testing.T) {
+	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	deployed := now.Add(-time.Hour)
+	deployedMs := deployed.UnixMilli()
+	observed := now.Add(-15 * time.Minute)
+	set := kernelRequirementSet(t)
+	newInput := func(facts models.SnapshotFacts) VerificationInput {
+		in := newValidInput(set, facts)
+		in.Case = models.Case{
+			WorkspaceID: "ws_1", ID: "case_kernel", HostID: "host_1", Kind: models.CaseKindPackage,
+			ActiveChangeID: "chg_1",
+			Target:         models.CaseTarget{Kind: models.CaseKindPackage, Ecosystem: "Debian:12", PackageName: "linux-image-6.1.0-27-amd64", Arch: "amd64"},
+		}
+		in.Change.DeployedMs = &deployedMs
+		return in
+	}
+
+	required := requiredCollectorsForCase(newInput(kernelVerificationFacts(now, "6.1.0-27-amd64", "6.1.119-1", observed, "linux-image-6.1.0-27-amd64", "6.1.120-1", "amd64", "Debian:12")).Case, set, models.Snapshot{Facts: models.SnapshotFacts{}}, FreshEvidenceObservation{})
+	hasHost := false
+	for _, name := range required {
+		if name == "host" {
+			hasHost = true
+		}
+	}
+	if !hasHost {
+		t.Fatalf("kernel package requirements must require host collector, got %v", required)
+	}
+
+	facts := kernelVerificationFacts(now, "6.1.0-27-amd64", "6.1.119-1", observed, "linux-image-6.1.0-27-amd64", "6.1.120-1", "amd64", "Debian:12")
+	got := EvaluateVerification(newInput(facts))
+	if got.Status != models.VerificationStatusFailed || got.ReasonCode != "running_kernel_below_fix" {
+		t.Fatalf("running kernel below fix outcome = %+v", got)
+	}
+
+	facts = kernelVerificationFacts(now, "6.1.0-28-amd64", "6.1.120-1", observed, "linux-image-6.1.0-28-amd64", "6.1.120-1", "amd64", "Debian:12")
+	got = EvaluateVerification(newInput(facts))
+	if got.Status != models.VerificationStatusPassed || len(got.Predicates) != 1 || len(got.Predicates[0].Result.EvidenceRefs) == 0 {
+		t.Fatalf("post-reboot kernel outcome = %+v", got)
+	}
+	ref := got.Predicates[0].Result.EvidenceRefs[0]
+	if ref.Collector != "host" || ref.Kind != "kernel" {
+		t.Fatalf("kernel evidence ref = %+v", ref)
+	}
+
+	predeployObserved := deployed.Add(-time.Second)
+	facts = kernelVerificationFacts(now, "6.1.0-27-amd64", "6.1.119-1", predeployObserved, "linux-image-6.1.0-27-amd64", "6.1.120-1", "amd64", "Debian:12")
+	got = EvaluateVerification(newInput(facts))
+	if got.Status != models.VerificationStatusUnknown || got.ReasonCode != "predeployment_kernel_observation" {
+		t.Fatalf("predeployment kernel observation outcome = %+v", got)
+	}
+
+	facts = kernelVerificationFacts(now, "6.1.0-27-amd64", "6.1.119-1", observed, "linux-image-6.1.0-27-amd64", "6.1.120-1", "amd64", "Debian:12")
+	facts.Host.KernelLivepatch = &models.KernelLivepatchInfo{Active: true, State: models.ObservationStatePresent, Patches: []string{"patch"}}
+	got = EvaluateVerification(newInput(facts))
+	if got.Status != models.VerificationStatusUnknown || got.ReasonCode != "kernel_livepatched" {
+		t.Fatalf("livepatched kernel outcome = %+v", got)
+	}
+
+	facts = kernelVerificationFacts(now, "6.1.0-27-amd64", "6.1.119-1", observed, "linux-image-6.1.0-27-amd64", "6.1.120-1", "amd64", "Debian:12")
+	facts.Host.Arch = "unknown-arch"
+	got = EvaluateVerification(newInput(facts))
+	if got.Status != models.VerificationStatusUnknown || got.ReasonCode != "running_kernel_ambiguous" {
+		t.Fatalf("ambiguous kernel outcome = %+v", got)
+	}
+
+	facts = kernelVerificationFacts(now, "6.1.0-27-amd64", "6.1.119-1", observed, "linux-image-6.1.0-27-amd64", "6.1.120-1", "amd64", "Debian:12")
+	facts.Packages = append(facts.Packages, models.PackageInfo{Name: "linux-image-6.1.0-28-amd64", Version: "6.1.120-1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"})
+	got = EvaluateVerification(newInput(facts))
+	if got.Status != models.VerificationStatusFailed || got.ReasonCode != "running_kernel_below_fix" {
+		t.Fatalf("running kernel with newer package on disk outcome = %+v", got)
+	}
+
+	facts = kernelVerificationFacts(now, "6.1.0-27-amd64", "6.1.120-1", observed, "linux-image-6.1.0-27-amd64", "6.1.120-1", "amd64", "Debian:12")
+	got = EvaluateVerification(newInput(facts))
+	if got.Status != models.VerificationStatusPassed {
+		t.Fatalf("exact matching kernel requirement outcome = %+v", got)
+	}
+}
+
+func TestEvaluateVerificationKernelPredicateIdentityChecks(t *testing.T) {
+	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	deployed := now.Add(-time.Hour)
+	deployedMs := deployed.UnixMilli()
+	observed := now.Add(-15 * time.Minute)
+	newSet := func(manager, imageID string) models.FrozenPredicateSet {
+		return models.FrozenPredicateSet{
+			Version:  1,
+			CaseKind: models.CaseKindPackage,
+			Predicates: []models.FrozenPredicate{{
+				ID:     "package:f_kernel",
+				Family: string(models.CaseKindPackage),
+				Package: []models.PackageFixRequirement{{
+					AdvisoryID:           "CVE-2026-1000",
+					Ecosystem:            "Debian:12",
+					PackageName:          "linux-image-6.1.0-27-amd64",
+					Manager:              manager,
+					Arch:                 "amd64",
+					ImageID:              imageID,
+					RequiredFixedVersion: "6.1.120-1",
+				}},
+			}},
+		}
+	}
+	newInput := func(set models.FrozenPredicateSet, facts models.SnapshotFacts, targetManager, targetImageID string) VerificationInput {
+		in := newValidInput(set, facts)
+		in.Case = models.Case{
+			WorkspaceID: "ws_1", ID: "case_kernel", HostID: "host_1", Kind: models.CaseKindPackage,
+			ActiveChangeID: "chg_1",
+			Target: models.CaseTarget{
+				Kind: models.CaseKindPackage, Ecosystem: "Debian:12",
+				PackageName: "linux-image-6.1.0-27-amd64", Manager: targetManager, ImageID: targetImageID, Arch: "amd64",
+			},
+		}
+		in.Change.DeployedMs = &deployedMs
+		return in
+	}
+	passingFacts := func() models.SnapshotFacts {
+		return kernelVerificationFacts(now, "6.1.0-28-amd64", "6.1.120-1", observed, "linux-image-6.1.0-28-amd64", "6.1.120-1", "amd64", "Debian:12")
+	}
+
+	baseline := newInput(newSet("dpkg", ""), passingFacts(), "dpkg", "")
+	if got := EvaluateVerification(baseline); got.Status != models.VerificationStatusPassed {
+		t.Fatalf("baseline kernel predicate outcome = %+v", got)
+	}
+
+	tests := []struct {
+		name          string
+		reqManager    string
+		reqImageID    string
+		targetManager string
+		targetImageID string
+		reason        string
+	}{
+		{name: "request and target manager conflict", reqManager: "rpm", targetManager: "dpkg", reason: "package_manager_mismatch"},
+		{name: "running package manager conflicts with request", reqManager: "rpm", reason: "package_manager_mismatch"},
+		{name: "running package manager conflicts with target", targetManager: "rpm", reason: "package_manager_mismatch"},
+		{name: "request image id on host kernel", reqManager: "dpkg", reqImageID: containerImageID(), targetManager: "dpkg", reason: "container_target_mismatch"},
+		{name: "target image id on host kernel", reqManager: "dpkg", targetManager: "dpkg", targetImageID: containerImageID(), reason: "container_target_mismatch"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := newInput(newSet(tc.reqManager, tc.reqImageID), passingFacts(), tc.targetManager, tc.targetImageID)
+			got := EvaluateVerification(in)
+			if got.Status != models.VerificationStatusUnknown || got.ReasonCode != tc.reason {
+				t.Fatalf("kernel predicate outcome = %+v, want unknown/%s", got, tc.reason)
+			}
+		})
+	}
+
+	t.Run("missing running package manager fails closed", func(t *testing.T) {
+		facts := passingFacts()
+		for i := range facts.Packages {
+			facts.Packages[i].Manager = ""
+		}
+		in := newInput(newSet("dpkg", ""), facts, "dpkg", "")
+		got := EvaluateVerification(in)
+		if got.Status != models.VerificationStatusUnknown || got.ReasonCode != "package_manager_mismatch" {
+			t.Fatalf("empty running package manager outcome = %+v, want unknown/package_manager_mismatch", got)
+		}
+	})
+}
+
+func TestPackageVerificationSeparatesReportAndObservationSchemaVersions(t *testing.T) {
+	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-5 * time.Minute)
+	collected := now.Add(-2 * time.Minute)
+	observed := now.Add(-90 * time.Second)
+	ingested := now.Add(-time.Minute)
+	c, findings := packageCaseFixture(t, nil)
+	set, err := FreezePredicates(c, findings, nil, map[string][]PackageAdvisoryFix{
+		"f_cve": {
+			{AdvisoryID: "CVE-2026-0001", Ecosystem: "debian", PackageName: "openssl", Arch: "amd64", RequiredFixedVersion: "3.0.0"},
+			{AdvisoryID: "CVE-2026-0002", Ecosystem: "debian", PackageName: "openssl", Arch: "amd64", RequiredFixedVersion: "3.0.0"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("FreezePredicates: %v", err)
+	}
+	makeSnapshot := func(pkgStatus string, pkgAuth bool, pkgObs *models.Observation) FreshEvidenceObservation {
+		facts := models.SnapshotFacts{
+			CollectionMode:        models.CollectionModeStandard,
+			EvidenceEpoch:         "epoch_1",
+			EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+			AgentCapabilities:     []string{models.CapabilityEvidenceCoverageV1},
+			Host: models.HostMetadata{
+				Distro: "debian", Kernel: "6.1.0-27-amd64", KernelBuild: "6.1.119-1", Arch: "amd64",
+				KernelObservation: &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &observed},
+				KernelLivepatch:   &models.KernelLivepatchInfo{Active: false, State: models.ObservationStateAbsent},
+			},
+			Packages: []models.PackageInfo{{
+				Name: "openssl", Version: "3.0.0", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg",
+			}},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages": {
+					Status: models.CollectorStatusComplete, StartedAt: started, CollectedAt: collected,
+					Authoritative: pkgAuth, CoverageVersion: models.CurrentCoverageVersion,
+					SchemaVersion: models.CurrentEvidenceSchemaVersion,
+					Observation:   pkgObs,
+				},
+				"ssh": {
+					Status: models.CollectorStatusPartial, StartedAt: started, CollectedAt: collected,
+					Authoritative: false, CoverageVersion: models.CurrentCoverageVersion,
+					SchemaVersion: models.CurrentEvidenceSchemaVersion,
+					Observation: &models.Observation{
+						State: models.ObservationStateUnknown, Reason: models.ObservationReasonStale,
+						SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &observed,
+					},
+				},
+				"fim": {
+					Status: models.CollectorStatusPartial, StartedAt: started, CollectedAt: collected,
+					Authoritative: false, CoverageVersion: models.CurrentCoverageVersion,
+					SchemaVersion: models.CurrentEvidenceSchemaVersion,
+					Observation: &models.Observation{
+						State: models.ObservationStateUnknown, Reason: models.ObservationReasonStale,
+						SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &observed,
+					},
+				},
+			},
+		}
+		host := models.Host{ID: "host_1", WorkspaceID: "ws_1", Revision: 6}
+		state := models.HostCaseState{WorkspaceID: "ws_1", HostID: "host_1", LatestSnapshotID: "snap_1", EvidenceEpoch: "epoch_1"}
+		snap := models.Snapshot{
+			ID: "snap_1", WorkspaceID: "ws_1", HostID: "host_1",
+			CollectedAt: collected, CreatedAt: ingested, Facts: facts,
+		}
+		obs := ObservationFromSnapshot(models.OriginSnapshot, host, state, snap, map[string]CollectorObservation{
+			"ssh": {CarriedForward: true},
+			"fim": {CarriedForward: true},
+		}, "epoch_1", false, true)
+		obs.CollectedAtPresent = true
+		obs.OSVOutcomeRecorded = true
+		return obs
+	}
+	pkgPresentObs := &models.Observation{
+		State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &observed,
+	}
+	obs := makeSnapshot(models.CollectorStatusComplete, true, pkgPresentObs)
+	if col := obs.Collectors["ssh"]; col.SchemaVersion != 2 || col.ObservationSchemaVersion != 1 || !col.CarriedForward {
+		t.Fatalf("unrelated collector schema separation = %+v", col)
+	}
+	if col := obs.Collectors["packages"]; col.SchemaVersion != 2 || col.ObservationSchemaVersion != 1 {
+		t.Fatalf("package collector schema separation = %+v", col)
+	}
+	in := newValidInput(set, obs.Facts)
+	in.Case = c
+	in.Observation = obs
+	if got := EvaluateVerification(in); got.Status != models.VerificationStatusPassed {
+		t.Fatalf("production-shaped snapshot package verification = %+v", got)
+	}
+
+	pkgUnknownObs := &models.Observation{
+		State: models.ObservationStateUnknown, Reason: models.ObservationReasonStale,
+		SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &observed,
+	}
+	obs = makeSnapshot(models.CollectorStatusPartial, false, pkgUnknownObs)
+	in = newValidInput(set, obs.Facts)
+	in.Case = c
+	in.Observation = obs
+	if got := EvaluateVerification(in); got.Status != models.VerificationStatusUnknown || got.ReasonCode != "observation_stale" {
+		t.Fatalf("required collector unknown observation = %+v", got)
+	}
+}
+
+func TestGroupingPostureRulesRouteToFallback(t *testing.T) {
+	rules := []struct {
+		ruleID   string
+		category models.FindingCategory
+	}{
+		{"kernel-reboot-required", models.CategoryExposure},
+		{"posture-process-masquerade", models.CategoryFIM},
+		{"posture-process-fileless", models.CategoryFIM},
+		{"container-ld-so-preload-present", models.CategoryDocker},
+	}
+	for _, tc := range rules {
+		f := models.Finding{
+			ID: "f_" + tc.ruleID, RuleID: tc.ruleID, Category: tc.category, Severity: models.SeverityHigh,
+			Fingerprint: "fp_" + tc.ruleID, Port: 22,
+			Evidence: map[string]any{"package": "linux-image-6.1.0-27-amd64", "port": 22, "protocol": "tcp"},
+		}
+		target := ClassifyFindingTarget(f, nil)
+		if target.Kind != models.CaseKindFallback || target.Fingerprint != "fp_"+tc.ruleID {
+			t.Fatalf("%s target = %+v, want fallback", tc.ruleID, target)
+		}
+	}
+}

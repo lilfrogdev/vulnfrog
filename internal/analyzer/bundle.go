@@ -449,9 +449,9 @@ func (b *OfflineBundle) queryBatchWithCache(ctx context.Context, pkgs []models.P
 }
 
 func (b *OfflineBundle) matchPackage(pkg models.PackageInfo, candidateBuf []int) ([]Vulnerability, []int) {
-	firstID := ""
-	var pkgSeen map[string]struct{}
+	ecosystem := osvEcosystem(pkg)
 	var out []Vulnerability
+	var indexByID map[string]int
 	candidates := b.appendCandidates(candidateBuf[:0], pkg.Name)
 	candidateBuf = candidates
 	for _, i := range candidates {
@@ -461,18 +461,14 @@ func (b *OfflineBundle) matchPackage(pkg models.PackageInfo, candidateBuf []int)
 			continue
 		}
 		if vuln.ID != "" {
-			if firstID == "" {
-				firstID = vuln.ID
-			} else if vuln.ID == firstID {
-				continue
-			} else if pkgSeen == nil {
-				pkgSeen = map[string]struct{}{firstID: {}, vuln.ID: {}}
-			} else {
-				if _, dup := pkgSeen[vuln.ID]; dup {
-					continue
-				}
-				pkgSeen[vuln.ID] = struct{}{}
+			if indexByID == nil {
+				indexByID = make(map[string]int)
 			}
+			if idx, exists := indexByID[vuln.ID]; exists {
+				out[idx] = mergeVulnerability(ecosystem, out[idx], vuln)
+				continue
+			}
+			indexByID[vuln.ID] = len(out)
 		}
 		out = append(out, vuln)
 	}

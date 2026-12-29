@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/kernelposture"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -19,22 +20,27 @@ const (
 )
 
 type CollectorObservation struct {
-	Present               bool
-	Status                string
-	Authoritative         bool
-	StartedAt             time.Time
-	CollectedAt           time.Time
-	CoverageVersion       int
-	Truncated             bool
-	CarriedForward        bool
-	Error                 string
-	SSHIncludesReadable   *bool
-	SSHUnresolvedMatch    bool
-	SSHEffectiveObserved  bool
-	PortsCompleteFamilies *bool
-	PortNamespaceCoverage *bool `json:"port_namespace_coverage,omitempty"`
-	TLSTrustComplete      *bool `json:"tls_trust_complete,omitempty"`
-	TLSTrustValidated     map[string]bool
+	Present                  bool
+	Status                   string
+	Authoritative            bool
+	StartedAt                time.Time
+	CollectedAt              time.Time
+	CoverageVersion          int
+	Truncated                bool
+	CarriedForward           bool
+	Error                    string
+	ObservationState         string     `json:"observation_state,omitempty"`
+	ObservationReason        string     `json:"observation_reason,omitempty"`
+	ObservationObservedAt    *time.Time `json:"observation_observed_at,omitempty"`
+	SchemaVersion            int        `json:"schema_version,omitempty"`
+	ObservationSchemaVersion int        `json:"observation_schema_version,omitempty"`
+	SSHIncludesReadable      *bool
+	SSHUnresolvedMatch       bool
+	SSHEffectiveObserved     bool
+	PortsCompleteFamilies    *bool
+	PortNamespaceCoverage    *bool `json:"port_namespace_coverage,omitempty"`
+	TLSTrustComplete         *bool `json:"tls_trust_complete,omitempty"`
+	TLSTrustValidated        map[string]bool
 }
 
 type FreshEvidenceObservation struct {
@@ -193,6 +199,13 @@ func requiredCollectorsForCase(c models.Case, set models.FrozenPredicateSet, sna
 	switch kind {
 	case models.CaseKindPackage:
 		add["packages"] = struct{}{}
+		for _, pred := range set.Predicates {
+			for _, req := range pred.Package {
+				if kernelposture.IsKernelImagePackageName(req.PackageName) {
+					add["host"] = struct{}{}
+				}
+			}
+		}
 	case models.CaseKindContainerPackage:
 		add["container_packages"] = struct{}{}
 		add["docker"] = struct{}{}
@@ -268,6 +281,13 @@ func collectorFailureReason(obs CollectorObservation, deployedMs int64, skew, bu
 	if !obs.Present {
 		return "missing_collector_report"
 	}
+	if canonicalText(obs.ObservationState) == models.ObservationStateUnknown {
+		reason := canonicalText(obs.ObservationReason)
+		if reason == "" {
+			return "observation_unknown"
+		}
+		return "observation_" + reason
+	}
 	if strings.TrimSpace(obs.Error) != "" {
 		return "collector_error"
 	}
@@ -285,6 +305,21 @@ func collectorFailureReason(obs CollectorObservation, deployedMs int64, skew, bu
 	}
 	if obs.CarriedForward {
 		return "evidence_carried_forward"
+	}
+	if obs.ObservationObservedAt != nil {
+		observedAt := *obs.ObservationObservedAt
+		if observedAt.IsZero() {
+			return "invalid_collector_timestamps"
+		}
+		if observedAt.UnixMilli() < deployedMs {
+			return "predeployment_collection"
+		}
+		if observedAt.After(ingestedAt.Add(skew)) || observedAt.After(snapshotCollectedAt.Add(skew)) || observedAt.After(now.Add(skew)) {
+			return "stale_or_skewed_evidence"
+		}
+		if ingestedAt.Sub(observedAt) > budget || now.Sub(observedAt) > budget+skew {
+			return "stale_or_skewed_evidence"
+		}
 	}
 	if obs.StartedAt.IsZero() || obs.StartedAt.UnixMilli() < deployedMs {
 		return "predeployment_collection"
@@ -421,16 +456,18 @@ func evaluateVerificationWithContext(in VerificationInput, vc *verificationConte
 	strictOpts.MaxClockSkew = skew
 	strictOpts.MaxFreshnessAge = budget
 	valFacts := models.SnapshotFacts{
-		CollectionMode:   obs.Facts.CollectionMode,
-		EvidenceEpoch:    obs.EvidenceEpoch,
-		LoadedLibraries:  obs.Facts.LoadedLibraries,
-		CollectorReports: make(map[string]models.CollectorReport, len(obs.Collectors)),
+		CollectionMode:        obs.Facts.CollectionMode,
+		EvidenceEpoch:         obs.EvidenceEpoch,
+		EvidenceSchemaVersion: obs.Facts.EvidenceSchemaVersion,
+		AgentCapabilities:     obs.Facts.AgentCapabilities,
+		LoadedLibraries:       obs.Facts.LoadedLibraries,
+		CollectorReports:      make(map[string]models.CollectorReport, len(obs.Collectors)),
 	}
 	for name, collector := range obs.Collectors {
 		if !collector.Present {
 			continue
 		}
-		valFacts.CollectorReports[name] = models.CollectorReport{
+		rep := models.CollectorReport{
 			Status:          collector.Status,
 			Error:           collector.Error,
 			StartedAt:       collector.StartedAt,
@@ -438,7 +475,18 @@ func evaluateVerificationWithContext(in VerificationInput, vc *verificationConte
 			Authoritative:   collector.Authoritative,
 			CoverageVersion: collector.CoverageVersion,
 			Truncated:       collector.Truncated,
+			SchemaVersion:   collector.SchemaVersion,
 		}
+		if collector.ObservationState != "" || collector.ObservationReason != "" ||
+			collector.ObservationObservedAt != nil || collector.ObservationSchemaVersion != 0 {
+			rep.Observation = &models.Observation{
+				State:         collector.ObservationState,
+				Reason:        collector.ObservationReason,
+				SchemaVersion: collector.ObservationSchemaVersion,
+				ObservedAt:    copyTimePtr(collector.ObservationObservedAt),
+			}
+		}
+		valFacts.CollectorReports[name] = rep
 	}
 	valRes := models.ValidateSnapshotEvidence(models.Snapshot{
 		ID: obs.SnapshotID, WorkspaceID: obs.WorkspaceID, HostID: obs.HostID,
@@ -529,11 +577,11 @@ func evaluatePredicate(pred models.FrozenPredicate, in VerificationInput, obs Fr
 		caseKind = in.Case.Target.Kind
 	}
 	if caseKind == models.CaseKindPackage || caseKind == models.CaseKindContainerPackage {
-		return evaluatePackagePredicate(pred, string(caseKind), in.Case, obs, resolveObservationIndex(vc, obs, observationIdx))
+		return evaluatePackagePredicate(pred, string(caseKind), in, obs, resolveObservationIndex(vc, obs, observationIdx))
 	}
 	switch family {
 	case string(models.CaseKindPackage), string(models.CaseKindContainerPackage):
-		return evaluatePackagePredicate(pred, family, in.Case, obs, resolveObservationIndex(vc, obs, observationIdx))
+		return evaluatePackagePredicate(pred, family, in, obs, resolveObservationIndex(vc, obs, observationIdx))
 	case string(models.CaseKindPort):
 		return evaluatePortPredicate(pred, obs, vc)
 	case string(models.CaseKindSSH):

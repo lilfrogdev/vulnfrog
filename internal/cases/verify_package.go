@@ -4,7 +4,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lilfrogdev/vulnfrog/internal/kernelposture"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
 )
 
 func ecosystemMatches(required, installed string) bool {
@@ -13,8 +15,8 @@ func ecosystemMatches(required, installed string) bool {
 	if req == pkg {
 		return true
 	}
-	reqBase := normalizeEcosystem(req)
-	pkgBase := normalizeEcosystem(pkg)
+	reqBase := pkgversion.NormalizeEcosystem(req)
+	pkgBase := pkgversion.NormalizeEcosystem(pkg)
 	if reqBase == "" || pkgBase == "" || reqBase != pkgBase {
 		return false
 	}
@@ -146,7 +148,8 @@ func containerPackageImageConflict(pkg models.ContainerPackageInfo, container mo
 	return false, ""
 }
 
-func evaluatePackagePredicate(pred models.FrozenPredicate, family string, c models.Case, obs FreshEvidenceObservation, idx *snapshotIndex) models.VerificationResult {
+func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in VerificationInput, obs FreshEvidenceObservation, idx *snapshotIndex) models.VerificationResult {
+	c := in.Case
 	if len(pred.Package) == 0 {
 		return models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "unresolved_fix"}
 	}
@@ -174,6 +177,8 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, c mode
 	})
 	ambiguous := false
 	refs := make([]models.EvidenceRef, 0)
+	var kernelAssessment kernelposture.Assessment
+	kernelAssessed := false
 	for _, req := range reqs {
 		if !SupportedVersionEcosystem(req.Ecosystem) {
 			return models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "unsupported_version_comparator"}
@@ -185,6 +190,72 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, c mode
 		reqManager := canonicalText(req.Manager)
 		targetManager := canonicalText(c.Target.Manager)
 		managerMismatch := reqManager != "" && targetManager != "" && reqManager != targetManager
+		if family != string(models.CaseKindContainerPackage) {
+			if c.Kind != models.CaseKindPackage || canonicalImageID(req.ImageID) != "" || canonicalImageID(c.Target.ImageID) != "" {
+				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "container_target_mismatch"}, refs)
+			}
+			if managerMismatch {
+				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "package_manager_mismatch"}, refs)
+			}
+		}
+		if family != string(models.CaseKindContainerPackage) && kernelposture.IsKernelImagePackageName(req.PackageName) {
+			if in.Change.DeployedMs == nil || obs.Facts.Host.KernelObservation == nil ||
+				obs.Facts.Host.KernelObservation.ObservedAt == nil || obs.Facts.Host.KernelObservation.ObservedAt.IsZero() ||
+				obs.Facts.Host.KernelObservation.ObservedAt.UnixMilli() < *in.Change.DeployedMs {
+				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "predeployment_kernel_observation"}, refs)
+			}
+			if !kernelAssessed {
+				kernelAssessment = kernelposture.Evaluate(models.Host{ID: obs.HostID}, obs.Facts, obs.SnapshotIngestedAt, nil)
+				kernelAssessed = true
+			}
+			assessment := kernelAssessment
+			if assessment.RebootObservation.State == models.ObservationStateUnknown || assessment.RunningPackage == nil {
+				reason := "running_kernel_unverified"
+				if assessment.Livepatched {
+					reason = "kernel_livepatched"
+				} else if assessment.RebootObservation.Reason == models.ObservationReasonAmbiguous {
+					reason = "running_kernel_ambiguous"
+				}
+				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: reason}, refs)
+			}
+			running := *assessment.RunningPackage
+			expectedManager := reqManager
+			if expectedManager == "" {
+				expectedManager = targetManager
+			}
+			if expectedManager != "" && canonicalText(running.Manager) != expectedManager {
+				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "package_manager_mismatch"}, refs)
+			}
+			reqArch := req.Arch
+			if reqArch == "" {
+				reqArch = c.Target.Arch
+			}
+			exact := packageMatches(req, running.Name, running.Ecosystem, running.Arch)
+			if !exact {
+				trackArch := reqArch
+				if trackArch == "" {
+					trackArch = running.Arch
+				}
+				reqPkg := models.PackageInfo{Name: req.PackageName, Ecosystem: req.Ecosystem, Arch: trackArch}
+				exact = kernelposture.SameKernelTrack(reqPkg, running) && ecosystemMatches(req.Ecosystem, running.Ecosystem)
+			}
+			if !exact {
+				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "running_kernel_mismatch"}, refs)
+			}
+			ref := makeEvidenceRef("kernel", "host", canonicalText(running.Name),
+				strings.TrimSpace(obs.Facts.Host.Kernel),
+				strings.TrimSpace(obs.Facts.Host.KernelBuild),
+				canonicalText(running.Name), strings.TrimSpace(running.Version))
+			refs = append(refs, ref)
+			cmp, err := CompareEcosystemVersion(req.Ecosystem, running.Version, req.RequiredFixedVersion)
+			if err != nil {
+				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "unsupported_version_comparator"}, refs)
+			}
+			if cmp < 0 {
+				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusFailed, ReasonCode: "running_kernel_below_fix"}, refs)
+			}
+			continue
+		}
 		if family == string(models.CaseKindContainerPackage) {
 			reqImageID := canonicalImageID(req.ImageID)
 			targetImageID := canonicalImageID(c.Target.ImageID)
@@ -267,12 +338,6 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, c mode
 					canonicalText(pkg.Ecosystem), canonicalText(pkg.Arch), canonicalText(pkg.Manager)))
 			}
 		} else {
-			if c.Kind != models.CaseKindPackage || canonicalImageID(req.ImageID) != "" || canonicalImageID(c.Target.ImageID) != "" {
-				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "container_target_mismatch"}, refs)
-			}
-			if managerMismatch {
-				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "package_manager_mismatch"}, refs)
-			}
 			expectedManager := reqManager
 			if expectedManager == "" {
 				expectedManager = targetManager
