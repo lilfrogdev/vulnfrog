@@ -1535,8 +1535,8 @@ assert policy.get("default_alert_severity") == "high", policy
 PY
 
 PATHS_TEXT="$("$CLI_BIN" paths 2>&1)" || fail "vulnfrog paths failed"
-printf '%s\n' "${PATHS_TEXT}" | grep -Eq 'Chain:[[:space:]]+Internet -> ' \
-    || fail "vulnfrog paths human output does not print a forward chain starting at Internet"
+printf '%s\n' "${PATHS_TEXT}" | grep -Eq 'Chain:[[:space:]]+External/Network -> ' \
+    || fail "vulnfrog paths human output does not print a forward chain starting at External/Network"
 "$CLI_BIN" paths --json >"${WORK_DIR}/attack-paths.json" || fail "vulnfrog paths --json failed"
 python3 - "${WORK_DIR}/attack-paths.json" <<'PY' || fail "vulnfrog paths --json payload invalid"
 import json, sys
