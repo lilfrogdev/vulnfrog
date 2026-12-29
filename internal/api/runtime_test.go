@@ -689,17 +689,28 @@ type runtimeFaultLogStore struct {
 	mu          sync.Mutex
 	failAppend  bool
 	appendCalls int
+	onAppend    func(context.Context)
 }
 
 func (s *runtimeFaultLogStore) Append(ctx context.Context, workspaceID string, events []models.SecurityLogEvent) error {
 	s.mu.Lock()
 	s.appendCalls++
 	fail := s.failAppend
+	hook := s.onAppend
 	s.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
 	if fail {
 		return errors.New("injected log append failure")
 	}
 	return s.LogStore.Append(ctx, workspaceID, events)
+}
+
+func (s *runtimeFaultLogStore) setOnAppend(fn func(context.Context)) {
+	s.mu.Lock()
+	s.onAppend = fn
+	s.mu.Unlock()
 }
 
 func (s *runtimeFaultLogStore) setFailAppend(v bool) {
@@ -1500,5 +1511,283 @@ func TestRuntimeIngestHistoricalAndPreloadEvidence(t *testing.T) {
 	gotEvent := eventsResp.Events[0]
 	if !gotEvent.ExeDeleted || gotEvent.OpenFlags != 0x41 || gotEvent.FilePath != "/etc/ld.so.preload" {
 		t.Fatalf("preload runtime event round trip = %+v", gotEvent)
+	}
+}
+
+func TestBehavioralAuthBurstMoveAndDeleteReset(t *testing.T) {
+	t.Parallel()
+	env := newRuntimeIngestEnv(t)
+	env.setupAdmin()
+	wsB := env.createWorkspace(t, "Team B", "teamb")
+
+	sshFailuresAt := func(hostname, srcIP string, count int, at time.Time) []models.SecurityLogEvent {
+		events := sshFailureEvents(hostname, srcIP, count)
+		for i := range events {
+			events[i].Timestamp = at
+		}
+		return events
+	}
+
+	hasChain := func(wsID, hostID string) bool {
+		t.Helper()
+		findings, err := env.store.ListFindings(context.Background(), wsID, store.FindingFilter{
+			HostID: hostID,
+			Status: models.FindingStatusOpen,
+		})
+		if err != nil {
+			t.Fatalf("ListFindings(%s): %v", wsID, err)
+		}
+		for _, f := range findings {
+			if f.RuleID == ebpf.RuleAgenticAttackChain {
+				return true
+			}
+		}
+		return false
+	}
+
+	now := time.Now().UTC()
+	env.nowMu.Lock()
+	env.now = now
+	env.nowMu.Unlock()
+
+	// Same-workspace no-op move must preserve behavioral state.
+	noopHost, noopToken := env.enrollHost()
+	resp := env.request(http.MethodPost, "/api/v1/agent/logs", map[string]any{
+		"events": sshFailuresAt("host-noop", "203.0.113.9", 10, now),
+	}, noopToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if !env.apiServer.HasBehavioralHostForTest(noopHost) {
+		t.Fatal("expected behavioral state after auth burst")
+	}
+	resp = env.request(http.MethodPost, "/api/v1/hosts/"+noopHost+"/move", map[string]any{
+		"target_workspace_id": models.DefaultWorkspaceID,
+	}, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	resp = env.request(http.MethodPost, "/api/v1/agent/runtime", map[string]any{
+		"events": []models.RuntimeEvent{{
+			ID:        "rte_noop_outbound_1",
+			Kind:      models.RuntimeKindNetConnect,
+			Timestamp: now,
+			Comm:      "redis-server",
+			DestIP:    "198.51.100.42",
+			DestPort:  443,
+		}},
+	}, noopToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if !hasChain(models.DefaultWorkspaceID, noopHost) {
+		t.Fatal("same-workspace no-op move unexpectedly cleared behavioral state")
+	}
+
+	// Round-trip cross-workspace move (default -> wsB -> default) proves ResetHost clears state.
+	moveHost, moveToken := env.enrollHost()
+	resp = env.request(http.MethodPost, "/api/v1/agent/logs", map[string]any{
+		"events": sshFailuresAt("host-move", "203.0.113.10", 10, now),
+	}, moveToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if !env.apiServer.HasBehavioralHostForTest(moveHost) {
+		t.Fatal("expected behavioral state immediately before cross-workspace move")
+	}
+	resp = env.request(http.MethodPost, "/api/v1/hosts/"+moveHost+"/move", map[string]any{
+		"target_workspace_id": wsB,
+	}, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	if env.apiServer.HasBehavioralHostForTest(moveHost) {
+		t.Fatal("cross-workspace move did not reset behavioral host state")
+	}
+	resp = env.wsRequest(env.client, http.MethodPost, "/api/v1/hosts/"+moveHost+"/move", map[string]any{
+		"target_workspace_id": models.DefaultWorkspaceID,
+	}, "", wsB, nil)
+	requireStatus(t, resp, http.StatusOK)
+	resp = env.request(http.MethodPost, "/api/v1/agent/runtime", map[string]any{
+		"events": []models.RuntimeEvent{{
+			ID:        "rte_move_outbound_1",
+			Kind:      models.RuntimeKindNetConnect,
+			Timestamp: now,
+			Comm:      "redis-server",
+			DestIP:    "198.51.100.42",
+			DestPort:  443,
+		}},
+	}, moveToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if hasChain(models.DefaultWorkspaceID, moveHost) {
+		t.Fatal("stale auth-burst state survived cross-workspace round-trip move")
+	}
+	if !env.apiServer.HasBehavioralHostForTest(moveHost) {
+		t.Fatal("expected behavioral state immediately before DeleteHost")
+	}
+
+	// DeleteHost must clear behavioral state for the deleted host.
+	resp = env.request(http.MethodDelete, "/api/v1/hosts/"+moveHost, nil, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	if env.apiServer.HasBehavioralHostForTest(moveHost) {
+		t.Fatal("DeleteHost did not clear behavioral host state")
+	}
+
+	// DeleteWorkspace must clear behavioral state for hosts in the deleted workspace only.
+	wsHost, wsToken := env.enrollHost()
+	resp = env.request(http.MethodPost, "/api/v1/hosts/"+wsHost+"/move", map[string]any{
+		"target_workspace_id": wsB,
+	}, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	resp = env.request(http.MethodPost, "/api/v1/agent/logs", map[string]any{
+		"events": sshFailuresAt("host-wsb", "203.0.113.11", 10, now),
+	}, wsToken, nil)
+	requireStatus(t, resp, http.StatusOK)
+	if !env.apiServer.HasBehavioralHostForTest(wsHost) {
+		t.Fatal("expected behavioral state for host in wsB")
+	}
+	resp = env.request(http.MethodDelete, "/api/v1/workspaces/"+wsB, nil, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+	if env.apiServer.HasBehavioralHostForTest(wsHost) {
+		t.Fatal("DeleteWorkspace did not clear behavioral state for cascaded host")
+	}
+	if !env.apiServer.HasBehavioralHostForTest(noopHost) {
+		t.Fatal("DeleteWorkspace unexpectedly cleared unrelated workspace host state")
+	}
+}
+
+func TestDeleteWorkspaceSerializesAgainstConcurrentIngest(t *testing.T) {
+	t.Parallel()
+	env := newRuntimeIngestEnv(t)
+	env.setupAdmin()
+	now := time.Now().UTC()
+	env.nowMu.Lock()
+	env.now = now
+	env.nowMu.Unlock()
+
+	wsC := env.createWorkspace(t, "Team C", "teamc")
+	hostID, token := env.enrollHost()
+	resp := env.request(http.MethodPost, "/api/v1/hosts/"+hostID+"/move", map[string]any{
+		"target_workspace_id": wsC,
+	}, "", nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	inAppend := make(chan struct{})
+	releaseAppend := make(chan struct{})
+	deleteWaitingOnLock := make(chan struct{})
+	var inAppendOnce, releaseOnce, lockWaitOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseAppend) }) }
+
+	env.apiServer.SetHostLocksContendedHookForTest(func() {
+		lockWaitOnce.Do(func() { close(deleteWaitingOnLock) })
+	})
+	env.faultLog.setOnAppend(func(ctx context.Context) {
+		inAppendOnce.Do(func() { close(inAppend) })
+		select {
+		case <-releaseAppend:
+		case <-ctx.Done():
+		}
+	})
+
+	ingestDone := make(chan int, 1)
+	deleteDone := make(chan int, 1)
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		env.faultLog.setOnAppend(nil)
+		release()
+		wg.Wait()
+		env.apiServer.SetHostLocksContendedHookForTest(nil)
+	})
+
+	raw, err := json.Marshal(map[string]any{
+		"events": []models.RuntimeEvent{{
+			ID:        "rte_ws_del_inflight",
+			Kind:      models.RuntimeKindNetConnect,
+			Timestamp: now,
+			Comm:      "redis-server",
+			DestIP:    "198.51.100.42",
+			DestPort:  443,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal runtime payload: %v", err)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		client := &http.Client{Timeout: 10 * time.Second}
+		req, reqErr := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/agent/runtime", bytes.NewReader(raw))
+		if reqErr != nil {
+			ingestDone <- 0
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		r, doErr := client.Do(req)
+		if doErr != nil {
+			ingestDone <- 0
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		ingestDone <- r.StatusCode
+	}()
+
+	select {
+	case <-inAppend:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for runtime ingest to enter Append")
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req, reqErr := http.NewRequest(http.MethodDelete, env.server.URL+"/api/v1/workspaces/"+wsC, nil)
+		if reqErr != nil {
+			deleteDone <- 0
+			return
+		}
+		r, doErr := env.client.Do(req)
+		if doErr != nil {
+			deleteDone <- 0
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		deleteDone <- r.StatusCode
+	}()
+
+	select {
+	case status := <-deleteDone:
+		t.Fatalf("DeleteWorkspace completed (%d) before blocking on in-flight ingest lock", status)
+	case <-deleteWaitingOnLock:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for DeleteWorkspace to block on host write lock")
+	}
+	select {
+	case status := <-deleteDone:
+		t.Fatalf("DeleteWorkspace completed (%d) while runtime ingest was still in-flight", status)
+	default:
+	}
+
+	env.faultLog.setOnAppend(nil)
+	release()
+
+	if status := <-ingestDone; status != http.StatusOK {
+		t.Fatalf("in-flight runtime ingest status = %d, want 200", status)
+	}
+	if status := <-deleteDone; status != http.StatusOK {
+		t.Fatalf("DeleteWorkspace status = %d, want 200", status)
+	}
+	wg.Wait()
+
+	if env.apiServer.HasBehavioralHostForTest(hostID) {
+		t.Fatal("in-flight ingest repopulated behavioral state after DeleteWorkspace")
+	}
+
+	resp = env.request(http.MethodPost, "/api/v1/agent/runtime", map[string]any{
+		"events": []models.RuntimeEvent{{
+			ID:        "rte_ws_del_after",
+			Kind:      models.RuntimeKindNetConnect,
+			Timestamp: now,
+			Comm:      "redis-server",
+			DestIP:    "198.51.100.42",
+			DestPort:  443,
+		}},
+	}, token, nil)
+	requireStatus(t, resp, http.StatusUnauthorized)
+	if env.apiServer.HasBehavioralHostForTest(hostID) {
+		t.Fatal("post-delete ingest populated behavioral state for deleted workspace")
 	}
 }

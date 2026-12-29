@@ -228,7 +228,7 @@ func (s *Server) correlateAuthBurst(ctx context.Context, workspaceID string, hos
 		}
 		srcIP, _ := finding.Evidence["src_ip"].(string)
 		failedCount := evidenceInt(finding.Evidence["failed_count"])
-		alerts = append(alerts, s.behavioral.ObserveAuthBurst(host.ID, host.Hostname, srcIP, failedCount, now)...)
+		alerts = append(alerts, s.behavioral.ObserveAuthBurstScoped(workspaceID, host.ID, host.Hostname, srcIP, failedCount, now)...)
 	}
 	if len(alerts) == 0 {
 		return anomalies

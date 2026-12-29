@@ -330,7 +330,7 @@ func (e *BehavioralEngine) ObserveAuthBurst(hostID, hostname, srcIP string, fail
 	return e.ObserveAuthBurstScoped("", hostID, hostname, srcIP, failedCount, now)
 }
 
-// ResetHost invalidates behavioral state for a host that moved workspaces.
+// ResetHost invalidates behavioral state for a moved or deleted host.
 func (e *BehavioralEngine) ResetHost(hostID string) {
 	if e == nil || hostID == "" {
 		return
@@ -340,7 +340,56 @@ func (e *BehavioralEngine) ResetHost(hostID string) {
 		h.evicted.Store(true)
 		delete(e.hosts, hostID)
 	}
+	for k := range e.dedup {
+		if _, id, ok := strings.Cut(k, "\x00"); ok && id == hostID {
+			delete(e.dedup, k)
+		}
+	}
+	for k := range e.pending {
+		if _, id, ok := strings.Cut(k, "\x00"); ok && id == hostID {
+			delete(e.pending, k)
+		}
+	}
 	e.mu.Unlock()
+}
+
+// ResetWorkspace invalidates behavioral state for all hosts in a deleted workspace.
+func (e *BehavioralEngine) ResetWorkspace(workspaceID string) {
+	if e == nil || workspaceID == "" {
+		return
+	}
+	e.mu.Lock()
+	for id, h := range e.hosts {
+		h.mu.Lock()
+		match := h.workspaceID == workspaceID
+		h.mu.Unlock()
+		if match {
+			h.evicted.Store(true)
+			delete(e.hosts, id)
+		}
+	}
+	for k := range e.dedup {
+		if ws, _, ok := strings.Cut(k, "\x00"); ok && ws == workspaceID {
+			delete(e.dedup, k)
+		}
+	}
+	for k := range e.pending {
+		if ws, _, ok := strings.Cut(k, "\x00"); ok && ws == workspaceID {
+			delete(e.pending, k)
+		}
+	}
+	e.mu.Unlock()
+}
+
+// HasHost reports whether behavioral state is currently tracked for hostID.
+func (e *BehavioralEngine) HasHost(hostID string) bool {
+	if e == nil || hostID == "" {
+		return false
+	}
+	e.mu.RLock()
+	_, ok := e.hosts[hostID]
+	e.mu.RUnlock()
+	return ok
 }
 
 // SummaryEvictions reports the number of summary sessions evicted at capacity.

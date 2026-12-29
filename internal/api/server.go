@@ -187,6 +187,7 @@ type Server struct {
 	reevalLocksMu           sync.Mutex
 	reevalLocks             map[string]chan struct{}
 	hostWriteLocks          [64]chan struct{}
+	onHostLocksContended    func()
 	tlsMode                 string
 	agentBinaryDir          string
 	asyncQueueMu            sync.Mutex
@@ -1859,11 +1860,9 @@ func parseLimitParam(r *http.Request, fallback, max int) (int, bool) {
 	return n, true
 }
 
-// acquireHostWriteLock serializes snapshot ingest and advisory write-back per host.
-func (s *Server) acquireHostWriteLock(ctx context.Context, workspaceID, hostID string) (func(), error) {
+// acquireHostWriteLock serializes host writes globally by unique host ID.
+func (s *Server) acquireHostWriteLock(ctx context.Context, _ string, hostID string) (func(), error) {
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(workspaceID))
-	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(hostID))
 	slot := s.hostWriteLocks[h.Sum32()%uint32(len(s.hostWriteLocks))]
 	if slot == nil {
@@ -1875,4 +1874,36 @@ func (s *Server) acquireHostWriteLock(ctx context.Context, workspaceID, hostID s
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// acquireAllHostWriteLocks serializes workspace deletion and behavioral reset against all host ingests.
+func (s *Server) acquireAllHostWriteLocks(ctx context.Context) (func(), error) {
+	acquired := make([]chan struct{}, 0, len(s.hostWriteLocks))
+	for _, slot := range s.hostWriteLocks {
+		if slot == nil {
+			continue
+		}
+		select {
+		case slot <- struct{}{}:
+			acquired = append(acquired, slot)
+		default:
+			if hook := s.onHostLocksContended; hook != nil {
+				hook()
+			}
+			select {
+			case slot <- struct{}{}:
+				acquired = append(acquired, slot)
+			case <-ctx.Done():
+				for i := len(acquired) - 1; i >= 0; i-- {
+					<-acquired[i]
+				}
+				return nil, ctx.Err()
+			}
+		}
+	}
+	return func() {
+		for i := len(acquired) - 1; i >= 0; i-- {
+			<-acquired[i]
+		}
+	}, nil
 }

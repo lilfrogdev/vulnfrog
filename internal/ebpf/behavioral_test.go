@@ -2439,6 +2439,44 @@ func TestBehavioralAuthBurstScopedWorkspaceResetAndResetHost(t *testing.T) {
 	if fresh == nil || fresh == host {
 		t.Fatal("host not recreated cleanly after ResetHost")
 	}
+
+	txA := engine.BeginRuntimeBatch("wsA", "host-ws-a", base.Add(4*time.Second))
+	txA.MarkBatchSeen("evt-a-done")
+	txA.MarkBatchSeen("evt-a-pend")
+	txA.ObserveRuntime(models.RuntimeEvent{ID: "evt-a-done", Kind: models.RuntimeKindExec, HostID: "host-ws-a", Timestamp: base.Add(4 * time.Second), Comm: "evil", Exe: "/memfd:evil"}, nil, nil, base.Add(4*time.Second))
+	txA.CommitAfterLogAppend(map[string][]models.Finding{"evt-a-pend": {{ID: "f1"}}})
+	txA.CommitFindingsPersisted([]string{"evt-a-done"})
+
+	txB := engine.BeginRuntimeBatch("wsB", "host-ws-b", base.Add(4*time.Second))
+	txB.MarkBatchSeen("evt-b-done")
+	txB.MarkBatchSeen("evt-b-pend")
+	txB.ObserveRuntime(models.RuntimeEvent{ID: "evt-b-done", Kind: models.RuntimeKindExec, HostID: "host-ws-b", Timestamp: base.Add(4 * time.Second), Comm: "evil", Exe: "/memfd:evil"}, nil, nil, base.Add(4*time.Second))
+	txB.CommitAfterLogAppend(map[string][]models.Finding{"evt-b-pend": {{ID: "f2"}}})
+	txB.CommitFindingsPersisted([]string{"evt-b-done"})
+
+	engine.ResetWorkspace("wsA")
+	if engine.HasHost("host-ws-a") || !engine.HasHost("host-ws-b") {
+		t.Fatalf("ResetWorkspace host state: a=%v b=%v", engine.HasHost("host-ws-a"), engine.HasHost("host-ws-b"))
+	}
+	if txCheck := engine.BeginRuntimeBatch("wsA", "host-ws-a", base.Add(5*time.Second)); txCheck.IsCommittedDuplicate("evt-a-done") {
+		t.Fatal("ResetWorkspace left dedup entry for deleted workspace")
+	} else if _, pending := txCheck.GetPendingFindings("evt-a-pend"); pending {
+		t.Fatal("ResetWorkspace left pending entry for deleted workspace")
+	}
+	if txCheck := engine.BeginRuntimeBatch("wsB", "host-ws-b", base.Add(5*time.Second)); !txCheck.IsCommittedDuplicate("evt-b-done") {
+		t.Fatal("ResetWorkspace cleared dedup entry for unrelated workspace")
+	} else if _, pending := txCheck.GetPendingFindings("evt-b-pend"); !pending {
+		t.Fatal("ResetWorkspace cleared pending entry for unrelated workspace")
+	}
+	engine.ResetHost("host-ws-b")
+	if engine.HasHost("host-ws-b") {
+		t.Fatal("ResetHost left host-ws-b tracked")
+	}
+	if txCheck := engine.BeginRuntimeBatch("wsB", "host-ws-b", base.Add(5*time.Second)); txCheck.IsCommittedDuplicate("evt-b-done") {
+		t.Fatal("ResetHost left dedup entry for host-ws-b")
+	} else if _, pending := txCheck.GetPendingFindings("evt-b-pend"); pending {
+		t.Fatal("ResetHost left pending entry for host-ws-b")
+	}
 }
 
 func TestSanitizeRuntimeEventID(t *testing.T) {
