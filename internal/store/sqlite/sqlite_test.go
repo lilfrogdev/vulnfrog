@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -5378,5 +5379,433 @@ func TestListDriftEventsByHostsFiltersBeforeLimit(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].ID != "drift_selected" {
 		t.Fatalf("selected host drift = %+v, want drift_selected", got)
+	}
+}
+
+func seedTagProvenanceHost(t *testing.T, s *SQLiteStore, ws, hostID, tokenHash string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	if err := s.UpsertHost(ctx, models.Host{
+		ID: hostID, WorkspaceID: ws, Hostname: hostID, Status: models.HostStatusOnline,
+		AgentTokenHash: tokenHash,
+		Tags:           map[string]string{"env": "prod", "role": "api"},
+	}); err != nil {
+		t.Fatalf("seed host %s: %v", hostID, err)
+	}
+	if _, err := s.SetHostTags(ctx, ws, hostID, map[string]string{"owner": "platform"}, now); err != nil {
+		t.Fatalf("set server tags %s: %v", hostID, err)
+	}
+}
+
+func assertHostTagSources(t *testing.T, label string, host *models.Host, want map[string]string) {
+	t.Helper()
+	if host == nil {
+		t.Fatalf("%s: nil host", label)
+	}
+	if !reflect.DeepEqual(host.TagSources, want) {
+		t.Fatalf("%s: TagSources = %v, want %v", label, host.TagSources, want)
+	}
+}
+
+func TestHostTagProvenanceReadPathsAndSerialization(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := ts(2026, 10, 1, 10, 0, 0)
+	wantSources := map[string]string{
+		"env":   models.TagSourceAgent,
+		"role":  models.TagSourceAgent,
+		"owner": models.TagSourceServer,
+	}
+
+	seedTagProvenanceHost(t, s, ws, "a_tag_host", "tok_tag_host", now)
+	seedTagProvenanceHost(t, s, ws, "b_tag_host", "", now)
+	if err := s.UpsertHost(ctx, models.Host{
+		ID: "c_tag_untagged", WorkspaceID: ws, Hostname: "c_tag_untagged", Status: models.HostStatusOnline,
+	}); err != nil {
+		t.Fatalf("seed untagged host: %v", err)
+	}
+
+	host, err := s.GetHost(ctx, ws, "a_tag_host")
+	if err != nil {
+		t.Fatalf("GetHost: %v", err)
+	}
+	assertHostTagSources(t, "GetHost", host, wantSources)
+	if got := host.ServerOriginTags(); !reflect.DeepEqual(got, map[string]string{"owner": "platform"}) {
+		t.Fatalf("ServerOriginTags = %v, want owner=platform", got)
+	}
+	raw, err := json.Marshal(host)
+	if err != nil {
+		t.Fatalf("json.Marshal host: %v", err)
+	}
+	if strings.Contains(string(raw), "tag_sources") || strings.Contains(string(raw), "TagSources") {
+		t.Fatalf("host JSON leaked tag provenance: %s", raw)
+	}
+
+	byToken, err := s.GetHostByAgentTokenHash(ctx, "tok_tag_host")
+	if err != nil {
+		t.Fatalf("GetHostByAgentTokenHash: %v", err)
+	}
+	assertHostTagSources(t, "GetHostByAgentTokenHash", byToken, wantSources)
+
+	tags, sources, err := loadHostTagsWithSources(ctx, s.reader(), ws, "a_tag_host")
+	if err != nil {
+		t.Fatalf("loadHostTagsWithSources: %v", err)
+	}
+	if len(tags) != 3 || tags["env"] != "prod" || tags["owner"] != "platform" {
+		t.Fatalf("loadHostTagsWithSources tags = %v", tags)
+	}
+	if !reflect.DeepEqual(sources, wantSources) {
+		t.Fatalf("loadHostTagsWithSources sources = %v, want %v", sources, wantSources)
+	}
+	delegated, err := loadHostTags(ctx, s.reader(), ws, "a_tag_host")
+	if err != nil || !reflect.DeepEqual(delegated, tags) {
+		t.Fatalf("loadHostTags = %v, err=%v; want %v", delegated, err, tags)
+	}
+
+	listed, err := s.ListHosts(ctx, ws)
+	if err != nil {
+		t.Fatalf("ListHosts: %v", err)
+	}
+	found := map[string]models.Host{}
+	for _, h := range listed {
+		found[h.ID] = h
+	}
+	a := found["a_tag_host"]
+	b := found["b_tag_host"]
+	assertHostTagSources(t, "ListHosts a", &a, wantSources)
+	assertHostTagSources(t, "ListHosts b", &b, wantSources)
+	untagged := found["c_tag_untagged"]
+	if untagged.TagSources != nil {
+		t.Fatalf("ListHosts untagged TagSources = %v, want nil", untagged.TagSources)
+	}
+
+	page, err := s.ListHostsPage(ctx, ws, "a_tag_host", 10)
+	if err != nil {
+		t.Fatalf("ListHostsPage: %v", err)
+	}
+	if len(page) != 2 || page[0].ID != "b_tag_host" || page[1].ID != "c_tag_untagged" {
+		t.Fatalf("ListHostsPage = %+v, want b_tag_host then c_tag_untagged", page)
+	}
+	assertHostTagSources(t, "ListHostsPage", &page[0], wantSources)
+	if page[1].TagSources != nil {
+		t.Fatalf("ListHostsPage untagged TagSources = %v, want nil", page[1].TagSources)
+	}
+
+	seedTagProvenanceHost(t, s, ws, "d_tag_upgrade", "", now)
+	if _, err := s.UpdateHostTags(ctx, ws, "d_tag_upgrade", map[string]string{"env": "staging", "tier": "critical"}, nil, now); err != nil {
+		t.Fatalf("UpdateHostTags: %v", err)
+	}
+	upgraded, err := s.GetHost(ctx, ws, "d_tag_upgrade")
+	if err != nil {
+		t.Fatalf("GetHost upgraded: %v", err)
+	}
+	assertHostTagSources(t, "updated sources", upgraded, map[string]string{
+		"env":   models.TagSourceServer,
+		"role":  models.TagSourceAgent,
+		"owner": models.TagSourceServer,
+		"tier":  models.TagSourceServer,
+	})
+	if upgraded.Tags["env"] != "staging" {
+		t.Fatalf("upgraded env = %q, want staging", upgraded.Tags["env"])
+	}
+}
+
+func TestHostTagProvenanceMutationPaths(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := ts(2026, 10, 2, 10, 0, 0)
+	wantSources := map[string]string{
+		"env":   models.TagSourceAgent,
+		"role":  models.TagSourceAgent,
+		"owner": models.TagSourceServer,
+	}
+
+	seedTagProvenanceHost(t, s, ws, "h_compliance", "", now)
+	current, err := s.GetHost(ctx, ws, "h_compliance")
+	if err != nil {
+		t.Fatalf("GetHost compliance: %v", err)
+	}
+	_, complianceHost, err := s.CommitHostComplianceIfRevision(ctx, ws, "h_compliance", current.Revision, []models.Finding{{
+		Fingerprint: "fp-compliance", Category: models.CategoryCompliance,
+		Severity: models.SeverityMedium, Title: "compliance issue",
+	}}, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("CommitHostComplianceIfRevision: %v", err)
+	}
+	assertHostTagSources(t, "CommitHostComplianceIfRevision", complianceHost, wantSources)
+
+	seedTagProvenanceHost(t, s, ws, "h_resolve", "", now)
+	seeded, err := s.UpsertFindings(ctx, ws, "h_resolve", []models.Finding{{
+		Fingerprint: "fp-resolve", RuleID: "r-resolve", Category: models.CategoryLogs,
+		Severity: models.SeverityHigh, Title: "resolve me",
+	}}, now)
+	if err != nil || len(seeded) != 1 {
+		t.Fatalf("seed resolve finding: %+v, %v", seeded, err)
+	}
+	_, resolvedHost, err := s.ResolveFinding(ctx, ws, seeded[0].ID, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("ResolveFinding: %v", err)
+	}
+	assertHostTagSources(t, "ResolveFinding", resolvedHost, wantSources)
+
+	seedTagProvenanceHost(t, s, ws, "h_stale", "", now)
+	staleSeeded, err := s.UpsertFindings(ctx, ws, "h_stale", []models.Finding{{
+		Fingerprint: "fp-stale", RuleID: analyzer.RuleLogsSSHBruteforce, Category: models.CategoryLogs,
+		Severity: models.SeverityHigh, Title: "stale",
+	}}, now)
+	if err != nil || len(staleSeeded) != 1 {
+		t.Fatalf("seed stale finding: %+v, %v", staleSeeded, err)
+	}
+	count, staleHost, err := s.ResolveStaleHostFindings(ctx, ws, "h_stale", 0, now.Add(2*time.Hour),
+		[]string{staleSeeded[0].ID}, now.Add(time.Hour), now.Add(2*time.Hour))
+	if err != nil || count != 1 {
+		t.Fatalf("ResolveStaleHostFindings count = %d, err = %v", count, err)
+	}
+	assertHostTagSources(t, "ResolveStaleHostFindings", staleHost, wantSources)
+
+	seedTagProvenanceHost(t, s, ws, "h_analysis", "", now)
+	accepted, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_analysis", Hostname: "h_analysis"},
+		models.Snapshot{ID: "snap_analysis", CreatedAt: now.Add(3 * time.Minute)}, nil, nil, false, "", 0)
+	if err != nil {
+		t.Fatalf("accept snapshot for analysis: %v", err)
+	}
+	_, analyzedHost, err := s.CommitHostAnalysisWithEvidence(ctx, ws, "h_analysis", accepted.Revision,
+		models.OriginPolicy, "", false, false, []models.Finding{{
+			Fingerprint: "fp-analysis", Severity: models.SeverityLow, Title: "analysis",
+		}}, nil, now.Add(4*time.Minute))
+	if err != nil {
+		t.Fatalf("CommitHostAnalysisWithEvidence: %v", err)
+	}
+	assertHostTagSources(t, "CommitHostAnalysisWithEvidence", analyzedHost, wantSources)
+}
+
+func TestHostTagProvenanceHeartbeatAndAcceptPaths(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := ts(2026, 10, 3, 10, 0, 0)
+	wantSources := map[string]string{
+		"env":   models.TagSourceAgent,
+		"role":  models.TagSourceAgent,
+		"owner": models.TagSourceServer,
+	}
+
+	seedTagProvenanceHost(t, s, ws, "h_heartbeat", "", now)
+	hbHost, err := s.RecordHostHeartbeat(ctx, ws, "h_heartbeat", now.Add(time.Minute), "1.0.0", nil)
+	if err != nil {
+		t.Fatalf("RecordHostHeartbeat: %v", err)
+	}
+	assertHostTagSources(t, "RecordHostHeartbeat", hbHost, wantSources)
+
+	tokenHash := hostTokenHex("tag-confirm")
+	seedHostWithToken(t, s, ws, "h_confirm", "h_confirm", tokenHash)
+	if _, err := s.SyncAgentHostTags(ctx, ws, "h_confirm", map[string]string{"env": "prod", "role": "api"}, now); err != nil {
+		t.Fatalf("sync agent tags h_confirm: %v", err)
+	}
+	if _, err := s.SetHostTags(ctx, ws, "h_confirm", map[string]string{"owner": "platform"}, now); err != nil {
+		t.Fatalf("set server tags h_confirm: %v", err)
+	}
+	at := now.Add(2 * time.Minute)
+	confirmHost, _, err := s.RecordHostHeartbeatWithTokenConfirm(ctx, ws, "h_confirm", at, "1.0.0", nil, nil, store.AgentTokenConfirmation{
+		PresentedHash: tokenHash,
+		NowFunc:       func() time.Time { return at },
+		BuildAudit: func(workspaceID, hostID string, generation int64, now time.Time) (store.GovernanceAuditAppendParams, error) {
+			return hostTokenAuditParams(workspaceID, fmt.Sprintf("host.token.confirm:%s:%d", hostID, generation), now), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("RecordHostHeartbeatWithTokenConfirm: %v", err)
+	}
+	assertHostTagSources(t, "RecordHostHeartbeatWithTokenConfirm", confirmHost, wantSources)
+
+	seedTagProvenanceHost(t, s, ws, "h_accept", "", now)
+	accepted, _, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "h_accept", Hostname: "h_accept"},
+		models.Snapshot{ID: "snap_accept", CreatedAt: now.Add(3 * time.Minute)}, nil, nil, false, "", 0)
+	if err != nil {
+		t.Fatalf("AcceptSnapshotAtomic: %v", err)
+	}
+	assertHostTagSources(t, "AcceptSnapshotAtomic", accepted, wantSources)
+	evidenceAccepted, _, err := s.AcceptSnapshotWithEvidenceAtomic(ctx, ws, models.Host{ID: "h_accept", Hostname: "h_accept"},
+		models.Snapshot{ID: "snap_accept_evidence", CreatedAt: now.Add(4 * time.Minute)}, nil, nil, nil, false, "", 0)
+	if err != nil {
+		t.Fatalf("AcceptSnapshotWithEvidenceAtomic: %v", err)
+	}
+	assertHostTagSources(t, "AcceptSnapshotWithEvidenceAtomic", evidenceAccepted, wantSources)
+
+	tokenConfirmAccepted, _, _, err := s.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, ws,
+		models.Host{ID: "h_confirm", Hostname: "h_confirm"},
+		models.Snapshot{ID: "snap_confirm_tags", CreatedAt: now.Add(5 * time.Minute)}, nil, nil, nil, false, "", 0,
+		store.AgentTokenConfirmation{
+			PresentedHash: tokenHash,
+			NowFunc:       func() time.Time { return now.Add(5 * time.Minute) },
+			BuildAudit: func(workspaceID, hostID string, generation int64, now time.Time) (store.GovernanceAuditAppendParams, error) {
+				return hostTokenAuditParams(workspaceID, fmt.Sprintf("host.token.confirm:%s:%d", hostID, generation), now), nil
+			},
+		})
+	if err != nil {
+		t.Fatalf("AcceptSnapshotWithEvidenceAndTokenConfirmAtomic: %v", err)
+	}
+	assertHostTagSources(t, "AcceptSnapshotWithEvidenceAndTokenConfirmAtomic", tokenConfirmAccepted, wantSources)
+}
+
+func TestHostTagSourcesFailClosedOnTamperedTagsJSON(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := ts(2026, 10, 4, 10, 0, 0)
+
+	seedTagProvenanceHost(t, s, ws, "h_tamper", "", now)
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE hosts SET tags_json = ? WHERE workspace_id = ? AND id = ?`,
+		`{"env":"prod","role":"api","owner":"attacker","forged":"yes"}`, ws, "h_tamper"); err != nil {
+		t.Fatalf("tamper tags_json: %v", err)
+	}
+	host, err := s.GetHost(ctx, ws, "h_tamper")
+	if err != nil {
+		t.Fatalf("GetHost tampered: %v", err)
+	}
+	if host.Tags["owner"] != "attacker" || host.Tags["forged"] != "yes" {
+		t.Fatalf("tampered host tags = %v", host.Tags)
+	}
+	if _, ok := host.TagSources["owner"]; ok {
+		t.Fatalf("tampered owner received source %v", host.TagSources["owner"])
+	}
+	if _, ok := host.TagSources["forged"]; ok {
+		t.Fatalf("forged key received source %v", host.TagSources["forged"])
+	}
+	if host.TagSources["env"] != models.TagSourceAgent || host.TagSources["role"] != models.TagSourceAgent {
+		t.Fatalf("legitimate sources = %v, want env/role agent", host.TagSources)
+	}
+	if got := host.ServerOriginTags(); len(got) != 0 {
+		t.Fatalf("tampered ServerOriginTags = %v, want empty", got)
+	}
+
+	seedTagProvenanceHost(t, s, ws, "h_extra_row", "", now)
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE hosts SET tags_json = ? WHERE workspace_id = ? AND id = ?`,
+		`{"env":"prod","role":"api","owner":"platform"}`, ws, "h_extra_row"); err != nil {
+		t.Fatalf("reset h_extra_row tags_json: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO host_tags(host_id, workspace_id, key, value, source, updated_at) VALUES(?, ?, ?, ?, ?, ?)`,
+		"h_extra_row", ws, "ghost", "yes", models.TagSourceServer, formatTime(now)); err != nil {
+		t.Fatalf("insert extra host_tags row: %v", err)
+	}
+	extraHost, err := s.GetHost(ctx, ws, "h_extra_row")
+	if err != nil {
+		t.Fatalf("GetHost extra row: %v", err)
+	}
+	if _, ok := extraHost.TagSources["ghost"]; ok {
+		t.Fatalf("extra host_tags row leaked source %q", extraHost.TagSources["ghost"])
+	}
+	if extraHost.TagSources["env"] != models.TagSourceAgent || extraHost.TagSources["owner"] != models.TagSourceServer {
+		t.Fatalf("extra row host sources = %v", extraHost.TagSources)
+	}
+}
+
+type tagSourceCountingQuerier struct {
+	querier
+	queries int
+}
+
+func (c *tagSourceCountingQuerier) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	c.queries++
+	return c.querier.QueryContext(ctx, query, args...)
+}
+
+func TestHostTagSourcesUntaggedGuardAndBatching(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	const ws = models.DefaultWorkspaceID
+	now := ts(2026, 10, 5, 10, 0, 0)
+
+	counter := &tagSourceCountingQuerier{querier: s.reader()}
+	untagged := []models.Host{
+		{ID: "h_untagged_nil", WorkspaceID: ws},
+		{ID: "h_untagged_empty", WorkspaceID: ws, Tags: map[string]string{}},
+	}
+	if err := attachHostTagSources(ctx, counter, ws, untagged); err != nil {
+		t.Fatalf("attachHostTagSources untagged: %v", err)
+	}
+	if counter.queries != 0 {
+		t.Fatalf("untagged attach executed %d queries, want 0", counter.queries)
+	}
+	if untagged[0].TagSources != nil || untagged[1].TagSources != nil {
+		t.Fatalf("untagged TagSources = %v, %v; want nil", untagged[0].TagSources, untagged[1].TagSources)
+	}
+
+	const hostCount = 501
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin chunk seed: %v", err)
+	}
+	for i := 0; i < hostCount; i++ {
+		hostID := fmt.Sprintf("h_chunk_%03d", i)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO hosts(id, workspace_id, hostname, tags_json, created_at) VALUES(?, ?, ?, ?, ?)`,
+			hostID, ws, hostID, `{"env":"prod"}`, formatTime(now)); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert chunk host %d: %v", i, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO host_tags(host_id, workspace_id, key, value, source, updated_at) VALUES(?, ?, ?, ?, ?, ?)`,
+			hostID, ws, "env", "prod", models.TagSourceServer, formatTime(now)); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert chunk tag %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit chunk seed: %v", err)
+	}
+
+	hosts := make([]models.Host, hostCount)
+	for i := range hosts {
+		hosts[i] = models.Host{
+			ID: fmt.Sprintf("h_chunk_%03d", i), WorkspaceID: ws,
+			Tags: map[string]string{"env": "prod"},
+		}
+	}
+	counter = &tagSourceCountingQuerier{querier: s.reader()}
+	if err := attachHostTagSources(ctx, counter, ws, hosts); err != nil {
+		t.Fatalf("attachHostTagSources batched: %v", err)
+	}
+	if counter.queries != 2 {
+		t.Fatalf("batched attach executed %d queries, want 2", counter.queries)
+	}
+	for i := range hosts {
+		if hosts[i].TagSources["env"] != models.TagSourceServer {
+			t.Fatalf("host %d sources = %v, want env=server", i, hosts[i].TagSources)
+		}
+	}
+
+	listHosts, err := s.ListHosts(ctx, ws)
+	if err != nil {
+		t.Fatalf("ListHosts chunked: %v", err)
+	}
+	if len(listHosts) != hostCount {
+		t.Fatalf("ListHosts chunked count = %d, want %d", len(listHosts), hostCount)
+	}
+	if listHosts[hostCount-1].TagSources["env"] != models.TagSourceServer {
+		t.Fatalf("ListHosts last host sources = %v, want env=server", listHosts[hostCount-1].TagSources)
+	}
+}
+
+func TestHostTagProvenanceSchemaVersionStays25(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newTestStore(t)
+	var version int
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatalf("query schema version: %v", err)
+	}
+	if version != 25 {
+		t.Fatalf("schema version = %d, want 25", version)
 	}
 }

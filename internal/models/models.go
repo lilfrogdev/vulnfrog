@@ -153,6 +153,7 @@ type Host struct {
 	AgentVersion       string            `json:"agent_version"`
 	AgentTokenHash     string            `json:"-"`
 	Tags               map[string]string `json:"tags,omitempty"`
+	TagSources         map[string]string `json:"-"`
 	Status             HostStatus        `json:"status"`
 	PostureScore       int               `json:"posture_score"`
 	FindingCounts      SeverityCounts    `json:"finding_counts"`
@@ -165,6 +166,23 @@ type Host struct {
 
 func (h Host) AwaitingFirstSnapshot() bool {
 	return strings.TrimSpace(h.LatestSnapshotID) == ""
+}
+
+func (h Host) ServerOriginTags() map[string]string {
+	if len(h.Tags) == 0 || len(h.TagSources) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for k, v := range h.Tags {
+		if h.TagSources[k] != TagSourceServer {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[k] = v
+	}
+	return out
 }
 
 type SeverityCounts struct {
@@ -922,16 +940,18 @@ type TriageMatchedAsset struct {
 }
 
 type TriageHostResult struct {
-	HostID        string                `json:"host_id"`
-	Hostname      string                `json:"hostname"`
-	HostStatus    HostStatus            `json:"host_status"`
-	Distro        string                `json:"distro,omitempty"`
-	Verdict       TriageVerdict         `json:"verdict"`
-	Reasons       []string              `json:"reasons"`
-	MatchedAssets []TriageMatchedAsset  `json:"matched_assets"`
-	Amplifiers    []string              `json:"amplifiers,omitempty"`
-	Remediation   string                `json:"remediation,omitempty"`
-	Reachability  *ReachabilityDecision `json:"reachability,omitempty"`
+	HostID          string                `json:"host_id"`
+	Hostname        string                `json:"hostname"`
+	HostStatus      HostStatus            `json:"host_status"`
+	Distro          string                `json:"distro,omitempty"`
+	Verdict         TriageVerdict         `json:"verdict"`
+	Reasons         []string              `json:"reasons"`
+	MatchedAssets   []TriageMatchedAsset  `json:"matched_assets"`
+	Amplifiers      []string              `json:"amplifiers,omitempty"`
+	Remediation     string                `json:"remediation,omitempty"`
+	Reachability    *ReachabilityDecision `json:"reachability,omitempty"`
+	PriorityScore   int                   `json:"priority_score,omitempty"`
+	PriorityVersion string                `json:"priority_version,omitempty"`
 }
 
 type TriageSummary struct {
@@ -1508,21 +1528,23 @@ type GraphEdge struct {
 }
 
 type AttackPath struct {
-	ID           string                `json:"id"`
-	HostID       string                `json:"host_id"`
-	Hostname     string                `json:"hostname"`
-	HostTags     map[string]string     `json:"host_tags,omitempty"`
-	Severity     Severity              `json:"severity"`
-	Score        int                   `json:"score"`
-	Kind         string                `json:"kind"`
-	Title        string                `json:"title"`
-	Summary      string                `json:"summary"`
-	BlastRadius  string                `json:"blast_radius"`
-	Nodes        []GraphNode           `json:"nodes"`
-	Edges        []GraphEdge           `json:"edges"`
-	FindingIDs   []string              `json:"finding_ids"`
-	Remediation  []string              `json:"remediation"`
-	Reachability *ReachabilityDecision `json:"reachability,omitempty"`
+	ID              string                `json:"id"`
+	HostID          string                `json:"host_id"`
+	Hostname        string                `json:"hostname"`
+	HostTags        map[string]string     `json:"host_tags,omitempty"`
+	Severity        Severity              `json:"severity"`
+	Score           int                   `json:"score"`
+	PriorityScore   int                   `json:"priority_score,omitempty"`
+	PriorityVersion string                `json:"priority_version,omitempty"`
+	Kind            string                `json:"kind"`
+	Title           string                `json:"title"`
+	Summary         string                `json:"summary"`
+	BlastRadius     string                `json:"blast_radius"`
+	Nodes           []GraphNode           `json:"nodes"`
+	Edges           []GraphEdge           `json:"edges"`
+	FindingIDs      []string              `json:"finding_ids"`
+	Remediation     []string              `json:"remediation"`
+	Reachability    *ReachabilityDecision `json:"reachability,omitempty"`
 }
 
 type HostRiskExplanation struct {

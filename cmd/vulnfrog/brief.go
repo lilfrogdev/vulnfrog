@@ -28,34 +28,38 @@ type BriefChecks struct {
 	ReachableRisk    int  `json:"reachable_risks"`
 }
 type BriefRisk struct {
-	Kind        string          `json:"kind"`
-	Severity    models.Severity `json:"severity"`
-	Title       string          `json:"title"`
-	Summary     string          `json:"summary,omitempty"`
-	Evidence    string          `json:"evidence,omitempty"`
-	Remediation string          `json:"remediation,omitempty"`
-	RuleID      string          `json:"rule_id,omitempty"`
-	FindingID   string          `json:"finding_id,omitempty"`
-	Score       int             `json:"score,omitempty"`
-	CVEIDs      []string        `json:"cve_ids,omitempty"`
-	Port        int             `json:"port,omitempty"`
-	Service     string          `json:"service,omitempty"`
+	Kind            string          `json:"kind"`
+	Severity        models.Severity `json:"severity"`
+	Title           string          `json:"title"`
+	Summary         string          `json:"summary,omitempty"`
+	Evidence        string          `json:"evidence,omitempty"`
+	Remediation     string          `json:"remediation,omitempty"`
+	RuleID          string          `json:"rule_id,omitempty"`
+	FindingID       string          `json:"finding_id,omitempty"`
+	Score           int             `json:"score,omitempty"`
+	PriorityScore   int             `json:"priority_score,omitempty"`
+	PriorityVersion string          `json:"priority_version,omitempty"`
+	CVEIDs          []string        `json:"cve_ids,omitempty"`
+	Port            int             `json:"port,omitempty"`
+	Service         string          `json:"service,omitempty"`
 }
 type SecurityBrief struct {
-	Hostname     string                `json:"hostname"`
-	Target       string                `json:"target,omitempty"`
-	Mode         string                `json:"mode"`
-	Offline      bool                  `json:"offline,omitempty"`
-	Advisories   string                `json:"advisories,omitempty"`
-	CollectedAt  time.Time             `json:"collected_at"`
-	PostureScore int                   `json:"posture_score"`
-	RiskLevel    models.Severity       `json:"risk_level"`
-	Counts       models.SeverityCounts `json:"counts"`
-	Checks       BriefChecks           `json:"checks"`
-	TopRisks     []BriefRisk           `json:"top_risks"`
-	TotalRisks   int                   `json:"total_risks"`
-	NextStep     string                `json:"next_step,omitempty"`
-	Notes        []string              `json:"notes,omitempty"`
+	Hostname      string                         `json:"hostname"`
+	Target        string                         `json:"target,omitempty"`
+	Mode          string                         `json:"mode"`
+	Offline       bool                           `json:"offline,omitempty"`
+	Advisories    string                         `json:"advisories,omitempty"`
+	CollectedAt   time.Time                      `json:"collected_at"`
+	PostureScore  int                            `json:"posture_score"`
+	RiskLevel     models.Severity                `json:"risk_level"`
+	Counts        models.SeverityCounts          `json:"counts"`
+	Checks        BriefChecks                    `json:"checks"`
+	TopRisks      []BriefRisk                    `json:"top_risks"`
+	TotalRisks    int                            `json:"total_risks"`
+	Baseline      *models.ScanBaselineComparison `json:"baseline,omitempty"`
+	TopImpactPlan *models.TopImpactPlan          `json:"top_impact_plan,omitempty"`
+	NextStep      string                         `json:"next_step,omitempty"`
+	Notes         []string                       `json:"notes,omitempty"`
 }
 type SecurityBriefInput struct {
 	Hostname, Target, Mode, Advisories string
@@ -67,6 +71,7 @@ type SecurityBriefInput struct {
 	Facts                              models.SnapshotFacts
 	Analysis                           analyzer.AnalysisResult
 	Explanation                        models.HostRiskExplanation
+	Baseline                           *models.ScanBaselineComparison
 	Notes                              []string
 }
 
@@ -104,7 +109,7 @@ func BuildSecurityBrief(in SecurityBriefInput) SecurityBrief {
 				pathCVEs = append(pathCVEs, cve)
 			}
 		}
-		all = append(all, BriefRisk{Kind: "attack_path", Severity: p.Severity, Title: p.Title, Summary: p.Summary, Evidence: ev, Remediation: briefFirstNonEmpty(p.Remediation...), Score: p.Score, CVEIDs: pathCVEs})
+		all = append(all, BriefRisk{Kind: "attack_path", Severity: p.Severity, Title: p.Title, Summary: p.Summary, Evidence: ev, Remediation: briefFirstNonEmpty(p.Remediation...), Score: p.Score, PriorityScore: p.PriorityScore, PriorityVersion: p.PriorityVersion, CVEIDs: pathCVEs})
 	}
 	delete(covered, "")
 	open, filtered, cands, risk, fallbackRisk := 0, 0, make([]models.Finding, 0), models.SeverityInfo, in.Explanation.RiskLevel
@@ -167,7 +172,7 @@ func BuildSecurityBrief(in SecurityBriefInput) SecurityBrief {
 		nextStep = fmt.Sprintf("continuous monitoring on %s -> vulnfrog enroll ssh %s%s (for unenrolled hosts, or deploy a hub: vulnfrog setup --deploy %s --install-agent --base-url https://<domain>%s)",
 			target, target, sshFlags, target, sshFlags)
 	}
-	return SecurityBrief{Hostname: hostname, Target: target, Mode: mode, Offline: in.Offline, Advisories: in.Advisories, CollectedAt: in.CollectedAt, PostureScore: min(max(posture, 0), 100), RiskLevel: risk, Counts: counts, Checks: checks, TopRisks: append([]BriefRisk{}, all[:limit]...), TotalRisks: len(all), NextStep: nextStep, Notes: in.Notes}
+	return SecurityBrief{Hostname: hostname, Target: target, Mode: mode, Offline: in.Offline, Advisories: in.Advisories, CollectedAt: in.CollectedAt, PostureScore: min(max(posture, 0), 100), RiskLevel: risk, Counts: counts, Checks: checks, TopRisks: append([]BriefRisk{}, all[:limit]...), TotalRisks: len(all), Baseline: in.Baseline, TopImpactPlan: BuildTopImpactPlan(in.Explanation.AttackPaths, in.Analysis.Findings), NextStep: nextStep, Notes: in.Notes}
 }
 func RenderSecurityBrief(w io.Writer, brief SecurityBrief, color bool) {
 	host, badge := sanitizeTerminal(briefFirstNonEmpty(brief.Hostname, "localhost")), "local"
@@ -211,6 +216,17 @@ func RenderSecurityBrief(w io.Writer, brief SecurityBrief, color bool) {
 			fmt.Fprintf(w, "Note: %s\n", text)
 		}
 	}
+	if brief.Baseline != nil {
+		if brief.Baseline.History == models.BaselineHistoryKnown {
+			c := brief.Baseline.Counts
+			fmt.Fprintf(w, "Baseline: history=known, %d regressions, %d new advisories, %d new inventory, %d coverage improvements, %d unchanged, %d resolved\n",
+				c.GenuineRegressions, c.NewlyPublishedAdvisories, c.NewlyObservedInventory, c.CollectorCoverageImprovements, c.Unchanged, c.Resolved)
+		} else if reason := strings.TrimSpace(sanitizeTerminal(brief.Baseline.HistoryReason)); reason != "" {
+			fmt.Fprintf(w, "Baseline: history=unknown (%s)\n", reason)
+		} else {
+			fmt.Fprintln(w, "Baseline: history=unknown")
+		}
+	}
 	if len(brief.TopRisks) > 0 {
 		hdr := "Top Risks:"
 		if len(brief.TopRisks) < brief.TotalRisks {
@@ -226,9 +242,24 @@ func RenderSecurityBrief(w io.Writer, brief SecurityBrief, color bool) {
 			}
 			for _, f := range [][2]string{{"", truncateText(sanitizeTerminal(sum), 200)}, {"Evidence: ", r.Evidence}, {"Fix: ", r.Remediation}} {
 				if v := strings.TrimSpace(f[1]); v != "" {
-					fmt.Fprintf(w, "     %s%s\n", f[0], sanitizeTerminal(v))
+					rendered := sanitizeTerminal(v)
+					if f[0] == "Fix: " && r.Kind == "attack_path" {
+						rendered = scrubTerminalAdvisoryIDs(rendered)
+					}
+					if rendered == "" {
+						continue
+					}
+					fmt.Fprintf(w, "     %s%s\n", f[0], rendered)
 				}
 			}
+		}
+	}
+	if plan := brief.TopImpactPlan; plan != nil && len(plan.Actions) > 0 && (plan.TotalAttackPaths >= 2 || brief.Baseline != nil) {
+		fmt.Fprintf(w, "Top Impact Plan (%d of %d attack paths, %d%%):\n", plan.CoveredAttackPaths, plan.TotalAttackPaths, plan.CoveragePercent)
+		for i, action := range plan.Actions {
+			remediation := scrubTerminalAdvisoryIDs(sanitizeTerminal(strings.TrimSpace(action.Remediation)))
+			fmt.Fprintf(w, "  %d. %s (paths %d, findings %d, max priority %d, max severity %s)\n",
+				i+1, remediation, action.PathsCovered, action.FindingsCovered, action.MaxPriority, sanitizeTerminal(string(action.MaxSeverity)))
 		}
 	}
 	if next := strings.TrimSpace(brief.NextStep); next != "" {

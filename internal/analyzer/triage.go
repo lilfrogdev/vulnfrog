@@ -306,17 +306,36 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 	}
 
 	query := newTriageQuery(req, &advisory)
-	results := make([]models.TriageHostResult, 0, len(hosts))
-	for _, host := range hosts {
-		results = append(results, evaluateHost(query, host))
+	type sortableHostResult struct {
+		result    models.TriageHostResult
+		critDelta int
 	}
-	sort.SliceStable(results, func(i, j int) bool {
-		left, right := verdictRank(results[i].Verdict), verdictRank(results[j].Verdict)
+	items := make([]sortableHostResult, 0, len(hosts))
+	for _, host := range hosts {
+		result := evaluateHost(query, host)
+		critDelta := 0
+		if result.Verdict != models.VerdictNotAffected {
+			critDelta = ResolveAssetCriticality(host.Host).Delta
+		}
+		items = append(items, sortableHostResult{result: result, critDelta: critDelta})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		left, right := verdictRank(items[i].result.Verdict), verdictRank(items[j].result.Verdict)
 		if left != right {
 			return left < right
 		}
-		return strings.ToLower(results[i].Hostname) < strings.ToLower(results[j].Hostname)
+		if items[i].result.PriorityScore != items[j].result.PriorityScore {
+			return items[i].result.PriorityScore > items[j].result.PriorityScore
+		}
+		if items[i].critDelta != items[j].critDelta {
+			return items[i].critDelta > items[j].critDelta
+		}
+		return strings.ToLower(items[i].result.Hostname) < strings.ToLower(items[j].result.Hostname)
 	})
+	results := make([]models.TriageHostResult, len(items))
+	for i, item := range items {
+		results[i] = item.result
+	}
 	response.Hosts = results
 	response.Summary = summarizeTriage(results)
 	return response, nil
@@ -546,6 +565,8 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 			result.Reachability = &reachability
 		}
 		result.Verdict = models.VerdictNotAffected
+		result.PriorityScore = 0
+		result.PriorityVersion = PriorityScoreVersion
 		result.Reasons = append(result.Reasons, "No snapshot is available for this host, so exposure cannot be verified.")
 		return result
 	}
@@ -755,6 +776,7 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		ev.addReason("The vulnerable asset is running but is not reachable from an untrusted network.")
 	}
 	ev.result.Verdict = verdict
+	ev.result.PriorityScore, ev.result.PriorityVersion, _ = ComputeTriageHostPriority(verdict, query.advisory, host)
 
 	if ev.present {
 		if query.advisory != nil {

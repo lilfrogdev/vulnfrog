@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -3690,5 +3691,2316 @@ func TestSecurityBriefStandaloneLibraryLinkedUsesObservedListener(t *testing.T) 
 				t.Fatalf("rendered brief misidentified library as listener:\n%s", rendered)
 			}
 		})
+	}
+}
+
+const scanTestMachineID = "0123456789abcdef0123456789abcdef"
+
+func scanTestBaselineTime() time.Time {
+	return time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+}
+
+func scanTestReports(now time.Time, extra ...string) map[string]models.CollectorReport {
+	names := append([]string{"packages", "ports", "firewall", "ssh"}, extra...)
+	reports := make(map[string]models.CollectorReport, len(names))
+	collected := now.Add(-time.Minute)
+	for _, name := range names {
+		rep := models.CollectorReport{
+			Status:          models.CollectorStatusComplete,
+			Authoritative:   true,
+			CoverageVersion: models.CurrentCoverageVersion,
+			StartedAt:       collected.Add(-time.Second),
+			CollectedAt:     collected,
+		}
+		if name == "ports" {
+			complete := true
+			rep.PortsCompleteFamilies = &complete
+		}
+		reports[name] = rep
+	}
+	return reports
+}
+
+func scanTestBaselineFacts(now time.Time, hostname string, extra ...string) models.SnapshotFacts {
+	return models.SnapshotFacts{
+		Host:             models.HostMetadata{Hostname: hostname, OS: "linux", Distro: "ubuntu", DistroVersion: "24.04", Arch: "amd64"},
+		Ports:            []models.ListeningSocket{},
+		Firewall:         models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny", Rules: []models.FirewallRule{}},
+		SSH:              models.SSHConfig{Present: true, EffectiveObserved: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no"},
+		Docker:           models.DockerPosture{Available: true, Containers: []models.DockerContainer{}},
+		CollectorReports: scanTestReports(now, extra...),
+	}
+}
+
+func scanTestBaselinePolicy(live bool, bundle *analyzer.OfflineBundle) models.Policy {
+	return models.Policy{EnableOSV: live || bundle != nil, CertWarnDays: 30, CertHighDays: 7, ComplianceBaseline: models.BaselineStandard}
+}
+
+func scanTestAdvisoryEval(live bool, sources []string, outcomes ...analyzer.OSVPackageAdvisoryOutcome) baselineAdvisoryEvaluation {
+	ev := baselineAdvisoryEvaluation{Called: true, Out: map[string][]analyzer.Vulnerability{}, Report: analyzer.OSVBatchReport{}}
+	ev.Report.OSVEvaluated = live
+	ev.Report.BundleEvaluated = baselineSourceNamesContains(sources, "offline_bundle")
+	for _, outcome := range outcomes {
+		ev.Report.PerPackage = append(ev.Report.PerPackage, outcome)
+		key := outcome.Name + "@" + outcome.Version
+		for _, vuln := range outcome.Vulns {
+			ev.Out[key] = baselineMergeVulns(ev.Out[key], []analyzer.Vulnerability{vuln})
+		}
+	}
+	return ev
+}
+
+func scanTestBuildBaseline(t *testing.T, now time.Time, facts models.SnapshotFacts, findings []models.Finding, sources []string, live bool, bundle *analyzer.OfflineBundle, ev baselineAdvisoryEvaluation) models.ScanBaseline {
+	t.Helper()
+	res := buildScanBaseline(scanBaselineBuildInput{
+		Now: now, Mode: "local", HostID: "scan-host", ObservedHostname: facts.Host.Hostname, MachineIDRaw: scanTestMachineID,
+		Facts: facts, Findings: findings, Policy: scanTestBaselinePolicy(live, bundle), Advisory: ev,
+		Bundle: bundle, SourceNames: sources, LiveOSV: live,
+	})
+	if res.IssueReason != "" {
+		t.Fatalf("build baseline issue = %q", res.IssueReason)
+	}
+	return res.Baseline
+}
+
+func scanTestBaselineFinding(fp, rule string, category models.FindingCategory, severity models.Severity, port int, evidence map[string]any, cves ...string) models.Finding {
+	if evidence == nil {
+		evidence = map[string]any{}
+	}
+	return models.Finding{
+		Fingerprint: fp, RuleID: rule, Category: category, Severity: severity,
+		Status: models.FindingStatusOpen, Title: rule + " finding", Evidence: evidence,
+		Port: port, CVEIDs: append([]string(nil), cves...),
+	}
+}
+
+func scanTestOSVOutcome(pkg models.PackageInfo, vulns ...analyzer.Vulnerability) analyzer.OSVPackageAdvisoryOutcome {
+	return analyzer.OSVPackageAdvisoryOutcome{
+		Name: pkg.Name, Version: pkg.Version, Arch: pkg.Arch, Ecosystem: baselineOSVEcosystem(pkg), Vulns: vulns,
+	}
+}
+
+func scanTestRunLocalScan(t *testing.T, now time.Time, facts models.SnapshotFacts, opts scanOptions, osv analyzer.OSVQuerier, machineID string) (SecurityBrief, error) {
+	t.Helper()
+	if osv == nil {
+		osv = &scanTestEmptyOSV{}
+	}
+	deps := scanDeps{
+		localOS:       "linux",
+		collectLocal:  func(context.Context, collectors.Options) models.SnapshotFacts { return facts },
+		osvFactory:    func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier { return osv },
+		readMachineID: func() string { return machineID },
+		now:           func() time.Time { return now },
+		collectSSH: func(context.Context, scanSSHOptions) (models.SnapshotFacts, []string, error) {
+			t.Error("local scan must not invoke SSH collector")
+			return models.SnapshotFacts{}, nil, nil
+		},
+	}
+	if opts.Offline == false && opts.BundlePath == "" && opts.Timeout == 0 {
+		// Caller controls offline; no implicit changes.
+	}
+	return runScan(context.Background(), opts, deps)
+}
+
+type scanTestEmptyOSV struct{}
+
+func (scanTestEmptyOSV) QueryBatch(context.Context, []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	return map[string][]analyzer.Vulnerability{}, nil
+}
+
+type scanTestReporterOSV struct {
+	out    map[string][]analyzer.Vulnerability
+	report analyzer.OSVBatchReport
+	err    error
+}
+
+func (f *scanTestReporterOSV) QueryBatch(context.Context, []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	return f.out, f.err
+}
+
+func (f *scanTestReporterOSV) QueryBatchReport(context.Context, []models.PackageInfo) (map[string][]analyzer.Vulnerability, analyzer.OSVBatchReport, error) {
+	report := f.report
+	if f.report.DetailsTruncated == false && f.report.DetailFetchFailed == false && f.report.UnconsumedPagination == false {
+		report.PackageKeyCollision = f.report.PackageKeyCollision
+	}
+	return f.out, report, f.err
+}
+
+type scanTestPlainOSV struct {
+	out map[string][]analyzer.Vulnerability
+	err error
+}
+
+func (f *scanTestPlainOSV) QueryBatch(context.Context, []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	return f.out, f.err
+}
+
+func TestScanBaselineAnchoredFileReadWriteSecurity(t *testing.T) {
+	t.Run("path validation", func(t *testing.T) {
+		invalid := []string{"", "   ", "a\x00b", "a\nb", ".", "..", "dir/", "dir/..", "dir/."}
+		for _, p := range invalid {
+			if err := validateScanBaselinePath(p); err == nil {
+				t.Errorf("validateScanBaselinePath(%q) = nil, want error", p)
+			}
+		}
+		if err := validateScanBaselinePath("dir/baseline.json"); err != nil {
+			t.Fatalf("valid path rejected: %v", err)
+		}
+	})
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "baseline.json")
+	absentRaw, present, err := readScanBaselineFile(path)
+	if err != nil || present || absentRaw != nil {
+		t.Fatalf("absent read = %v/%v/%v, want nil/false/nil", absentRaw, present, err)
+	}
+	payload := []byte(`{"ok":true}`)
+	if err := writeScanBaselineFile(path, payload, nil); err != nil {
+		t.Fatalf("write baseline: %v", err)
+	}
+	got, present, err := readScanBaselineFile(path)
+	if err != nil || !present || !bytes.Equal(got, payload) {
+		t.Fatalf("read baseline = %q/%v/%v", got, present, err)
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("symlinks rejected", func(t *testing.T) {
+			sd := t.TempDir()
+			target := filepath.Join(sd, "target.json")
+			if err := os.WriteFile(target, payload, 0o600); err != nil {
+				t.Fatalf("write target: %v", err)
+			}
+			for name, link := range map[string]string{
+				"in-dir":   filepath.Join(sd, "in-dir.json"),
+				"dangling": filepath.Join(sd, "dangling.json"),
+				"external": filepath.Join(t.TempDir(), "external.json"),
+			} {
+				linkTarget := "target.json"
+				if name == "dangling" {
+					linkTarget = "missing.json"
+				} else if name == "external" {
+					linkTarget = target
+				}
+				if err := os.Symlink(linkTarget, link); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				if _, _, err := readScanBaselineFile(link); err == nil {
+					t.Fatalf("%s symlink read succeeded", name)
+				}
+				if err := writeScanBaselineFile(link, payload, nil); err == nil {
+					t.Fatalf("%s symlink write succeeded", name)
+				}
+			}
+			content, err := os.ReadFile(target)
+			if err != nil || !bytes.Equal(content, payload) {
+				t.Fatalf("symlink write modified target: %q %v", content, err)
+			}
+		})
+		t.Run("fifo nonblocking rejection", func(t *testing.T) {
+			fd := t.TempDir()
+			fifo := filepath.Join(fd, "fifo.json")
+			if err := exec.Command("mkfifo", fifo).Run(); err != nil {
+				t.Skipf("mkfifo unavailable: %v", err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := readScanBaselineFile(fifo)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("fifo read succeeded")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("fifo read blocked")
+			}
+			if err := writeScanBaselineFile(fifo, payload, nil); err == nil {
+				t.Fatal("fifo write succeeded")
+			}
+		})
+	}
+
+	t.Run("size bounds and temp cleanup", func(t *testing.T) {
+		bd := t.TempDir()
+		bp := filepath.Join(bd, "baseline.json")
+		tooBig := bytes.Repeat([]byte("x"), maxScanBaselineBytes+1)
+		if err := writeScanBaselineFile(bp, tooBig, nil); err == nil {
+			t.Fatal("oversized write succeeded")
+		}
+		entries, err := os.ReadDir(bd)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("oversized write mutated directory: entries=%v err=%v", entries, err)
+		}
+		if f, err := os.Create(bp); err != nil {
+			t.Fatalf("create sparse file: %v", err)
+		} else {
+			if err := f.Truncate(maxScanBaselineBytes + 1); err != nil {
+				t.Fatalf("truncate: %v", err)
+			}
+			_ = f.Close()
+		}
+		if _, _, err := readScanBaselineFile(bp); err == nil {
+			t.Fatal("oversized read succeeded")
+		}
+		if err := os.Remove(bp); err != nil {
+			t.Fatalf("remove sparse: %v", err)
+		}
+		refuse := errors.New("refused overwrite")
+		if err := writeScanBaselineFile(bp, payload, nil); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		if err := writeScanBaselineFile(bp, []byte(`{"new":true}`), func([]byte) error { return refuse }); !errors.Is(err, refuse) {
+			t.Fatalf("validateExisting error = %v, want refusal", err)
+		}
+		got, _, err := readScanBaselineFile(bp)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("refused overwrite changed file: %q %v", got, err)
+		}
+	})
+}
+
+func TestScanBaselineHostIdentityAndSSHProvenance(t *testing.T) {
+	if got := normalizeAndHashMachineID("0123456789abcdef0123456789abcdef"); !isLowerHexSHA256(got) || strings.Contains(got, "0123456789") {
+		t.Fatalf("machine id hash = %q", got)
+	}
+	if a, b := normalizeAndHashMachineID("01234567-89ab-cdef-0123-456789abcdef"), normalizeAndHashMachineID("0123456789abcdef0123456789abcdef"); a == "" || a != b {
+		t.Fatalf("uuid and 32-hex machine ids must hash identically: %q %q", a, b)
+	}
+	for _, bad := range []string{"", "not-a-machine-id", "00000000000000000000000000000000", "ffffffffffffffffffffffffffffffff", "00000000-0000-0000-0000-000000000000", "deadbeef"} {
+		if got := normalizeAndHashMachineID(bad); got != "" {
+			t.Errorf("normalizeAndHashMachineID(%q) = %q, want empty", bad, got)
+		}
+	}
+	for _, bad := range []string{"", "localhost", "LOCALHOST", "localhost.localdomain", "unknown", "user@host"} {
+		if validObservedHostname(bad) {
+			t.Errorf("validObservedHostname(%q) = true, want false", bad)
+		}
+	}
+	if !validObservedHostname("web-01.prod.example") {
+		t.Fatal("valid hostname rejected")
+	}
+	if got := canonicalSSHEndpoint("ubuntu@Web-01.Example", 2222); got != "web-01.example:2222" {
+		t.Fatalf("canonical endpoint = %q", got)
+	}
+	if strings.Contains(canonicalSSHEndpoint("root@host", 22), "@") {
+		t.Fatal("canonical endpoint retained user")
+	}
+	baseBinding := models.ScanBaselineHostBinding{Mode: "local", HostID: "scan-host", Hostname: "web-01", OS: "linux", Arch: "amd64"}
+	baseBinding.IdentitySource = deriveBaselineIdentitySource(baseBinding)
+	if baseBinding.IdentitySource != "none" {
+		t.Fatalf("identity source without machine id = %q, want none", baseBinding.IdentitySource)
+	}
+	baseBinding.MachineIDHash = normalizeAndHashMachineID(scanTestMachineID)
+	baseBinding.IdentitySource = deriveBaselineIdentitySource(baseBinding)
+	if baseBinding.IdentitySource != "machine_id" {
+		t.Fatalf("identity source with machine id = %q", baseBinding.IdentitySource)
+	}
+	sshBinding := models.ScanBaselineHostBinding{Mode: "ssh", Endpoint: "web.example:22", Hostname: "web-01", OS: "linux", Arch: "amd64"}
+	if got := deriveBaselineIdentitySource(sshBinding); got != "ssh_endpoint" {
+		t.Fatalf("ssh identity source = %q", got)
+	}
+
+	t.Run("agent and fallback machine id extraction", func(t *testing.T) {
+		agentRaw := "===VF_MACHINE_ID===\n" + scanTestMachineID + "\n===VF_AGENT_JSON===\n" + `{"host":{"hostname":"agent-host","os":"linux","arch":"amd64"},"collector_reports":{"packages":{"status":"complete","authoritative":true}}}`
+		facts, _, identity, err := parseRemoteScanOutputWithIdentity([]byte(agentRaw), "ubuntu@fallback.example")
+		if err != nil {
+			t.Fatalf("parse agent identity: %v", err)
+		}
+		if facts.Host.Hostname != "agent-host" || identity.ObservedHostname != "agent-host" || identity.MachineIDRaw != scanTestMachineID {
+			t.Fatalf("agent identity = %+v facts.host=%+v", identity, facts.Host)
+		}
+		fallbackRaw := strings.Join([]string{
+			"===VF_FALLBACK===",
+			"===VF_SECTION:HOST===",
+			"os=Linux",
+			"arch=x86_64",
+			"hostname=fallback-host",
+			"===VF_SECTION:MACHINE_ID===",
+			scanTestMachineID,
+			"===VF_SECTION:PORTS===",
+			`tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))`,
+		}, "\n")
+		facts, _, identity, err = parseRemoteScanOutputWithIdentity([]byte(fallbackRaw), "ubuntu@fallback.example")
+		if err != nil {
+			t.Fatalf("parse fallback identity: %v", err)
+		}
+		if facts.Host.Hostname != "fallback-host" || identity.ObservedHostname != "fallback-host" || identity.MachineIDRaw != scanTestMachineID {
+			t.Fatalf("fallback identity = %+v facts.host=%+v", identity, facts.Host)
+		}
+		missingHost := "===VF_FALLBACK===\n===VF_SECTION:HOST===\nos=Linux\narch=x86_64\n"
+		facts, _, identity, err = parseRemoteScanOutputWithIdentity([]byte(missingHost), "ubuntu@fallback.example")
+		if err != nil {
+			t.Fatalf("parse missing host: %v", err)
+		}
+		if facts.Host.Hostname != "fallback.example" || identity.ObservedHostname != "" {
+			t.Fatalf("fallback target substitution leaked into observed identity: facts=%+v identity=%+v", facts.Host, identity)
+		}
+		script := buildRemoteScanScriptWithOptions(false, true)
+		if !strings.Contains(script, "===VF_MACHINE_ID===") || !strings.Contains(script, "===VF_SECTION:MACHINE_ID===") {
+			t.Fatal("remote scan script with machine-id missing markers")
+		}
+		defaultScript := buildRemoteScanScript(false)
+		if strings.Contains(defaultScript, "===VF_MACHINE_ID===") || strings.Contains(defaultScript, "/etc/machine-id") {
+			t.Fatal("default remote scan script must not read machine-id")
+		}
+	})
+
+	t.Run("legacy ssh collector fails closed on identity", func(t *testing.T) {
+		now := scanTestBaselineTime()
+		facts := scanTestBaselineFacts(now, "legacy-host")
+		var out, errOut bytes.Buffer
+		app := &cliApp{stdout: &out, stderr: &errOut, noColor: true}
+		baselineDir := t.TempDir()
+		baselinePath := filepath.Join(baselineDir, "baseline.json")
+		deps := scanDeps{
+			collectSSHWithIdentity: func(context.Context, scanSSHOptions) (models.SnapshotFacts, []string, remoteHostIdentity, error) {
+				return facts, nil, remoteHostIdentity{ObservedHostname: "legacy-host", MachineIDRaw: scanTestMachineID}, nil
+			},
+			osvFactory: func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier {
+				return &scanTestEmptyOSV{}
+			},
+			now: func() time.Time { return now },
+		}
+		code := app.cmdScanWithDeps([]string{"--offline", "--write-baseline", baselinePath, "ubuntu@legacy-host"}, globalFlags{}, deps)
+		if code != 0 {
+			t.Fatalf("write baseline exit=%d stderr=%s", code, errOut.String())
+		}
+		deps.collectSSH = func(context.Context, scanSSHOptions) (models.SnapshotFacts, []string, error) {
+			return facts, nil, nil
+		}
+		deps.collectSSHWithIdentity = nil
+		out.Reset()
+		errOut.Reset()
+		code = app.cmdScanWithDeps([]string{"--offline", "--baseline", baselinePath, "ubuntu@legacy-host"}, globalFlags{JSON: true}, deps)
+		if code != 0 {
+			t.Fatalf("legacy baseline scan exit=%d stderr=%s", code, errOut.String())
+		}
+		var brief SecurityBrief
+		if err := json.Unmarshal(out.Bytes(), &brief); err != nil {
+			t.Fatalf("decode legacy brief: %v", err)
+		}
+		if brief.Baseline == nil || brief.Baseline.History != models.BaselineHistoryUnknown || brief.Baseline.HistoryReason != "host_identity_unverified" {
+			t.Fatalf("legacy ssh baseline = %+v, want host_identity_unverified", brief.Baseline)
+		}
+	})
+}
+
+func TestScanBaselineAdvisoryFailureMapping(t *testing.T) {
+	now := scanTestBaselineTime()
+	facts := scanTestBaselineFacts(now, "adv-map-host")
+	pkg := models.PackageInfo{Name: "openssl", Version: "3.0.2", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	facts.Packages = []models.PackageInfo{pkg}
+	baseCfg := baselineAdvisoryConfig{Bundle: &analyzer.OfflineBundle{}, SourceNames: []string{"offline_bundle", "osv"}, LiveOSV: true}
+	baseEval := baselineAdvisoryEvaluation{Called: true, Report: analyzer.OSVBatchReport{BundleEvaluated: true, OSVEvaluated: true}}
+	cases := []struct {
+		name   string
+		mutate func(*baselineAdvisoryEvaluation)
+		want   string
+	}{
+		{"bundle not evaluated", func(e *baselineAdvisoryEvaluation) { e.Report.BundleEvaluated = false }, "bundle_not_evaluated"},
+		{"osv not evaluated", func(e *baselineAdvisoryEvaluation) { e.Report.OSVEvaluated = false }, "osv_not_evaluated"},
+		{"not executed", func(e *baselineAdvisoryEvaluation) { e.Called = false }, "advisory_evaluation_not_executed"},
+		{"bundle error", func(e *baselineAdvisoryEvaluation) { e.Report.BundleErr = errors.New("raw bundle secret") }, "bundle_evaluation_failed"},
+		{"bundle expired", func(e *baselineAdvisoryEvaluation) { e.Report.BundleExpired = true }, "bundle_expired"},
+		{"osv error", func(e *baselineAdvisoryEvaluation) { e.Report.OSVErr = errors.New("raw osv secret") }, "osv_lookup_failed"},
+		{"filtered", func(e *baselineAdvisoryEvaluation) { e.Report.FilteredPackageCount = 1 }, "filtered_or_unqueried_packages"},
+		{"skipped", func(e *baselineAdvisoryEvaluation) { e.Report.SkippedQueryCount = 1 }, "skipped_advisory_queries"},
+		{"pagination", func(e *baselineAdvisoryEvaluation) { e.Report.UnconsumedPagination = true }, "advisory_pagination_incomplete"},
+		{"details truncated", func(e *baselineAdvisoryEvaluation) { e.Report.DetailsTruncated = true }, "advisory_details_incomplete"},
+		{"detail fetch failed", func(e *baselineAdvisoryEvaluation) { e.Report.DetailFetchFailed = true }, "advisory_detail_fetch_failed"},
+		{"collision", func(e *baselineAdvisoryEvaluation) { e.Report.PackageKeyCollision = true }, "package_key_collision"},
+		{"partial record", func(e *baselineAdvisoryEvaluation) {
+			e.Report.PerPackage = []analyzer.OSVPackageAdvisoryOutcome{{Name: "openssl", Version: "3.0.2", Vulns: []analyzer.Vulnerability{{ID: "CVE-2026-0001", FixUnknown: true, Severity: models.SeverityHigh}}}}
+		}, "advisory_partial_record"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := baseEval
+			ev.Report.PerPackage = nil
+			ev.Out = nil
+			tc.mutate(&ev)
+			if got := advisoryIncompleteReason(ev, facts, baseCfg); got != tc.want {
+				t.Fatalf("reason = %q, want %q", got, tc.want)
+			}
+			history := buildScanBaselineAdvisoryHistory(facts, models.Policy{}, ev, baseCfg)
+			if history.Status != models.BaselineAdvisoryIncomplete || history.Reason != tc.want {
+				t.Fatalf("history = %+v, want incomplete/%s", history, tc.want)
+			}
+			for _, src := range history.Sources {
+				if strings.Contains(src.Reason, "raw ") {
+					t.Fatalf("source leaked raw error: %+v", src)
+				}
+			}
+		})
+	}
+	if got := advisoryIncompleteReason(baseEval, facts, baseCfg); got != "" {
+		t.Fatalf("complete evaluation reason = %q", got)
+	}
+}
+
+func scanTestBoolPtr(v bool) *bool { return &v }
+
+func TestScanBaselineStrictParsingAndStructure(t *testing.T) {
+	now := scanTestBaselineTime()
+	hostPkg := models.PackageInfo{Name: "openssl", Version: "3.0.2", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	containerPkg := models.ContainerPackageInfo{ContainerID: "c1", ContainerName: "web", Image: "alpine:3.20", Name: "busybox", Version: "1.36", Arch: "x86_64", Ecosystem: "Alpine:v3.20", Manager: "apk"}
+	facts := scanTestBaselineFacts(now, "struct-host", "docker", "tls", "container_packages", "loaded_libraries", "compliance")
+	facts.Packages = []models.PackageInfo{hostPkg}
+	facts.Ports = []models.ListeningSocket{
+		{Protocol: "tcp", Port: 22, BindAddress: "0.0.0.0", Process: "sshd", Public: true},
+		{Protocol: "tcp", Port: 443, BindAddress: "0.0.0.0", Process: "nginx", Public: true},
+	}
+	facts.Docker.Containers = []models.DockerContainer{{ID: "c1", Name: "web", Image: "nginx:latest", State: "running", Privileged: true}}
+	facts.ContainerPackages = []models.ContainerPackageInfo{containerPkg}
+	facts.TLSCerts = []models.TLSCertInfo{{Source: "nginx", Target: "example.com:443", DaysRemaining: 30}}
+	vuln := analyzer.Vulnerability{ID: "CVE-2026-0001", Summary: "test vulnerability", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-0001"}}
+	ev := scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(hostPkg, vuln))
+	base := scanTestBuildBaseline(t, now, facts, nil, []string{"osv"}, true, nil, ev)
+	if err := validateScanBaselineStructure(base); err != nil {
+		t.Fatalf("base structure invalid: %v", err)
+	}
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal base: %v", err)
+	}
+	if _, err := parseScanBaselineJSON(raw); err != nil {
+		t.Fatalf("parse valid baseline: %v", err)
+	}
+
+	containerRecord := models.ScanBaselineAdvisoryRecord{
+		ID: "CVE-2026-0002", Aliases: []string{"CVE-2026-0002"}, Package: "busybox", Version: "1.36",
+		Arch: "x86_64", Ecosystem: "Alpine:v3.20", ContainerID: "c1", ContainerName: "web", Severity: "high",
+	}
+	withContainerRecord := func(b models.ScanBaseline) models.ScanBaseline {
+		b.AdvisoryHistory.KnownAdvisories = append(append([]models.ScanBaselineAdvisoryRecord{}, b.AdvisoryHistory.KnownAdvisories...), containerRecord)
+		return b
+	}
+	bf := func(fp, rule string, cat models.FindingCategory, sev models.Severity, port int, evidence map[string]any, cves ...string) models.ScanBaselineFinding {
+		finding := scanTestBaselineFinding(fp, rule, cat, sev, port, evidence, cves...)
+		converted, issue := convertScanBaselineFindings(facts, []models.Finding{finding})
+		if issue != "" || len(converted) != 1 {
+			t.Fatalf("convert %s issue=%q len=%d", fp, issue, len(converted))
+		}
+		return converted[0]
+	}
+	hostCVE := bf("fp-host-cve", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "3.0.2", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "exposed": false}, "CVE-2026-0001")
+	containerCVE := bf("fp-container-cve", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "busybox", "version": "1.36", "arch": "x86_64", "ecosystem": "Alpine:v3.20", "container_id": "c1", "container": "web"}, "CVE-2026-0002")
+	exposure := bf("fp-exposure", analyzer.RuleExposureSensitive, models.CategoryExposure, models.SeverityCritical, 443,
+		map[string]any{"protocol": "tcp", "port": 443}, nil...)
+	toxicSSH := bf("fp-toxic-ssh", analyzer.RuleToxicPublicSSH, models.CategoryToxicCombo, models.SeverityCritical, 22,
+		map[string]any{"protocol": "tcp", "port": 22})
+	tlsTarget := bf("fp-tls", analyzer.RuleTLSSelfSigned, models.CategoryTLS, models.SeverityLow, 0,
+		map[string]any{"target": "example.com:443"})
+	dockerFinding := bf("fp-docker", analyzer.RuleDockerPrivileged, models.CategoryDocker, models.SeverityHigh, 0,
+		map[string]any{"container_id": "c1", "container": "web", "image": "nginx:latest"})
+
+	validCases := []struct {
+		name     string
+		baseline models.ScanBaseline
+	}{
+		{"host cve", func() models.ScanBaseline { b := base; b.Findings = []models.ScanBaselineFinding{hostCVE}; return b }()},
+		{"container cve", func() models.ScanBaseline {
+			b := withContainerRecord(base)
+			b.Findings = []models.ScanBaselineFinding{containerCVE}
+			return b
+		}()},
+		{"exposure", func() models.ScanBaseline { b := base; b.Findings = []models.ScanBaselineFinding{exposure}; return b }()},
+		{"toxic ssh", func() models.ScanBaseline { b := base; b.Findings = []models.ScanBaselineFinding{toxicSSH}; return b }()},
+		{"tls target", func() models.ScanBaseline { b := base; b.Findings = []models.ScanBaselineFinding{tlsTarget}; return b }()},
+		{"docker", func() models.ScanBaseline {
+			b := base
+			b.Findings = []models.ScanBaselineFinding{dockerFinding}
+			return b
+		}()},
+	}
+	for _, tc := range validCases {
+		if err := validateScanBaselineStructure(tc.baseline); err != nil {
+			t.Errorf("valid %s rejected: %v", tc.name, err)
+		}
+	}
+
+	mutate := func(fn func(*models.ScanBaseline)) models.ScanBaseline {
+		b := base
+		b.Inventory.Packages = append([]models.ScanBaselinePackage{}, base.Inventory.Packages...)
+		b.Inventory.ContainerPackages = append([]models.ScanBaselineContainerPackage{}, base.Inventory.ContainerPackages...)
+		b.Inventory.Ports = append([]models.ScanBaselinePort{}, base.Inventory.Ports...)
+		b.Inventory.Containers = append([]models.ScanBaselineContainer{}, base.Inventory.Containers...)
+		b.Inventory.Services = append([]models.ScanBaselineService{}, base.Inventory.Services...)
+		b.Inventory.TLSTargets = append([]string{}, base.Inventory.TLSTargets...)
+		b.AdvisoryHistory.KnownAdvisories = append([]models.ScanBaselineAdvisoryRecord{}, base.AdvisoryHistory.KnownAdvisories...)
+		b.Findings = append([]models.ScanBaselineFinding{}, base.Findings...)
+		fn(&b)
+		return b
+	}
+	invalidCases := []struct {
+		name string
+		b    models.ScanBaseline
+	}{
+		{"host cve missing ecosystem", mutate(func(b *models.ScanBaseline) {
+			f := hostCVE
+			f.Ecosystem = ""
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"host cve unknown advisory", mutate(func(b *models.ScanBaseline) {
+			f := hostCVE
+			f.CVEIDs = []string{"CVE-2026-9999"}
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"host cve missing package", mutate(func(b *models.ScanBaseline) {
+			f := hostCVE
+			f.Version = "9.9.9"
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"container cve missing known record", mutate(func(b *models.ScanBaseline) { b.Findings = []models.ScanBaselineFinding{containerCVE} })},
+		{"exposure bad port", mutate(func(b *models.ScanBaseline) { f := exposure; f.Port = 0; b.Findings = []models.ScanBaselineFinding{f} })},
+		{"exposure wrong protocol", mutate(func(b *models.ScanBaseline) {
+			f := exposure
+			f.Protocol = "udp"
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"toxic ssh udp protocol", mutate(func(b *models.ScanBaseline) {
+			f := toxicSSH
+			f.Protocol = "udp"
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"toxic ssh no tcp socket", mutate(func(b *models.ScanBaseline) {
+			for i := range b.Inventory.Ports {
+				if b.Inventory.Ports[i].Port == 22 {
+					b.Inventory.Ports[i].Protocol = "udp"
+				}
+			}
+			b.Findings = []models.ScanBaselineFinding{toxicSSH}
+		})},
+		{"tls negative port", mutate(func(b *models.ScanBaseline) {
+			f := tlsTarget
+			f.Port = -1
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"tls missing target", mutate(func(b *models.ScanBaseline) {
+			f := tlsTarget
+			f.Target = ""
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"tls unknown target", mutate(func(b *models.ScanBaseline) {
+			f := tlsTarget
+			f.Target = "missing.example:443"
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"tls port unknown", mutate(func(b *models.ScanBaseline) {
+			f := tlsTarget
+			f.Port, f.Protocol = 8443, "tcp"
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"docker missing container", mutate(func(b *models.ScanBaseline) {
+			f := dockerFinding
+			f.ContainerID, f.ContainerName = "", ""
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"docker unknown container", mutate(func(b *models.ScanBaseline) {
+			f := dockerFinding
+			f.ContainerID, f.ContainerName = "c9", "missing"
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+		{"known advisory mismatch", mutate(func(b *models.ScanBaseline) {
+			b.AdvisoryHistory.KnownAdvisories = append(b.AdvisoryHistory.KnownAdvisories, models.ScanBaselineAdvisoryRecord{ID: "X", Package: "missing"})
+		})},
+		{"package missing version", mutate(func(b *models.ScanBaseline) { b.Inventory.Packages[0].Version = "" })},
+		{"container package missing container", mutate(func(b *models.ScanBaseline) {
+			b.Inventory.ContainerPackages[0].ContainerID, b.Inventory.ContainerPackages[0].ContainerName = "", ""
+		})},
+		{"port zero", mutate(func(b *models.ScanBaseline) { b.Inventory.Ports[0].Port = 0 })},
+		{"container missing image", mutate(func(b *models.ScanBaseline) { b.Inventory.Containers[0].Image = "" })},
+		{"service empty", mutate(func(b *models.ScanBaseline) {
+			b.Inventory.Services = append(b.Inventory.Services, models.ScanBaselineService{Unit: " "})
+		})},
+		{"tls target blank", mutate(func(b *models.ScanBaseline) { b.Inventory.TLSTargets = append(b.Inventory.TLSTargets, " ") })},
+		{"finding missing collectors", mutate(func(b *models.ScanBaseline) {
+			f := hostCVE
+			f.RequiredCollectors = nil
+			b.Findings = []models.ScanBaselineFinding{f}
+		})},
+	}
+	for _, tc := range invalidCases {
+		if err := validateScanBaselineStructure(tc.b); err == nil {
+			t.Errorf("invalid %s accepted", tc.name)
+		}
+	}
+
+	t.Run("raw json strictness", func(t *testing.T) {
+		top := map[string]any{}
+		if err := json.Unmarshal(raw, &top); err != nil {
+			t.Fatalf("unmarshal raw map: %v", err)
+		}
+		marshal := func(v any) []byte {
+			b, err := json.Marshal(v)
+			if err != nil {
+				t.Fatalf("marshal mutation: %v", err)
+			}
+			return b
+		}
+		cloneTop := func() map[string]any {
+			var out map[string]any
+			_ = json.Unmarshal(raw, &out)
+			return out
+		}
+		if _, err := parseScanBaselineJSON(marshal(map[string]any{"hostname": "legacy", "mode": "local"})); baselineFailureReason(err) != "legacy_or_unsupported_schema" {
+			t.Fatalf("legacy brief reason = %v", err)
+		}
+		badSchema := cloneTop()
+		badSchema["schema_version"] = 2
+		if _, err := parseScanBaselineJSON(marshal(badSchema)); baselineFailureReason(err) != "legacy_or_unsupported_schema" {
+			t.Fatalf("schema 2 reason = %v", err)
+		}
+		for _, key := range []string{"schema_version", "created_at", "host", "inventory", "collector_coverage", "advisory_history", "findings"} {
+			m := cloneTop()
+			delete(m, key)
+			_, err := parseScanBaselineJSON(marshal(m))
+			if err == nil {
+				t.Errorf("missing top key %s accepted", key)
+			}
+		}
+		for _, key := range []string{"packages", "container_packages", "ports", "containers", "services", "tls_targets"} {
+			m := cloneTop()
+			inv := m["inventory"].(map[string]any)
+			inv[key] = nil
+			if _, err := parseScanBaselineJSON(marshal(m)); err == nil {
+				t.Errorf("null inventory array %s accepted", key)
+			}
+			inv[key] = []any{nil}
+			if _, err := parseScanBaselineJSON(marshal(m)); err == nil {
+				t.Errorf("null inventory element %s accepted", key)
+			}
+		}
+		m := cloneTop()
+		m["findings"] = []any{nil}
+		if _, err := parseScanBaselineJSON(marshal(m)); err == nil {
+			t.Fatal("null finding element accepted")
+		}
+		m = cloneTop()
+		ah := m["advisory_history"].(map[string]any)
+		ah["sources"] = []any{nil}
+		if _, err := parseScanBaselineJSON(marshal(m)); err == nil {
+			t.Fatal("null source element accepted")
+		}
+		m = cloneTop()
+		ah = m["advisory_history"].(map[string]any)
+		ah["known_advisories"] = []any{nil}
+		if _, err := parseScanBaselineJSON(marshal(m)); err == nil {
+			t.Fatal("null known advisory element accepted")
+		}
+		for _, key := range []string{"status", "host_packages_evaluated", "container_packages_evaluated", "sources", "known_advisories", "policy_fingerprint"} {
+			m = cloneTop()
+			delete(m["advisory_history"].(map[string]any), key)
+			if _, err := parseScanBaselineJSON(marshal(m)); err == nil {
+				t.Errorf("missing advisory field %s accepted", key)
+			}
+		}
+		if _, err := parseScanBaselineJSON([]byte("{not json")); baselineFailureReason(err) != "malformed_baseline" {
+			t.Fatalf("invalid json reason = %v", err)
+		}
+	})
+}
+
+func TestScanBaselineComparisonFailClosed(t *testing.T) {
+	now := scanTestBaselineTime()
+	facts := scanTestBaselineFacts(now, "compare-host")
+	base := scanTestBuildBaseline(t, now, facts, nil, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}))
+	curr := scanTestBuildBaseline(t, now.Add(time.Minute), facts, nil, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}))
+	if comp := compareScanBaseline(base, curr, nil); comp.History != models.BaselineHistoryKnown {
+		t.Fatalf("baseline compare = %+v, want known", comp)
+	}
+
+	runeCases := []struct {
+		name   string
+		mutate func(*models.ScanBaseline, *models.ScanBaseline)
+		reason string
+	}{
+		{"identity unverified", func(_ *models.ScanBaseline, c *models.ScanBaseline) {
+			c.Host.IdentitySource = "none"
+			c.Host.MachineIDHash = ""
+		}, "host_identity_unverified"},
+		{"identity source tampered", func(_ *models.ScanBaseline, c *models.ScanBaseline) { c.Host.IdentitySource = "ssh_endpoint" }, "host_identity_unverified"},
+		{"host mismatch", func(_ *models.ScanBaseline, c *models.ScanBaseline) {
+			c.Host.Hostname = "other-host"
+			c.Host.HostFingerprint = computeHostFingerprint(c.Host)
+		}, "host_mismatch"},
+		{"fingerprint tampered", func(_ *models.ScanBaseline, c *models.ScanBaseline) { c.Host.HostFingerprint = "deadbeef" }, "host_mismatch"},
+		{"policy mismatch", func(_ *models.ScanBaseline, c *models.ScanBaseline) { c.AdvisoryHistory.PolicyFingerprint = "other" }, "policy_mismatch"},
+		{"policy empty", func(_ *models.ScanBaseline, c *models.ScanBaseline) { c.AdvisoryHistory.PolicyFingerprint = "" }, "policy_mismatch"},
+		{"baseline newer", func(_ *models.ScanBaseline, c *models.ScanBaseline) { c.CreatedAt = now.Add(-time.Second) }, "baseline_newer_than_current"},
+		{"zero created", func(_ *models.ScanBaseline, c *models.ScanBaseline) { c.CreatedAt = time.Time{} }, "malformed_baseline"},
+		{"missing core collector", func(_ *models.ScanBaseline, c *models.ScanBaseline) { delete(c.CollectorCoverage, "ssh") }, "collector_coverage_regressed"},
+		{"collector regression", func(b *models.ScanBaseline, c *models.ScanBaseline) {
+			collected := b.CreatedAt.Add(-time.Minute)
+			complete := true
+			b.CollectorCoverage["docker"] = models.ScanBaselineCollector{
+				Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion,
+				StartedAt: &collected, CollectedAt: &collected, PortsCompleteFamilies: &complete,
+			}
+			r := c.CollectorCoverage["docker"]
+			r.Status = models.CollectorStatusPartial
+			c.CollectorCoverage["docker"] = r
+		}, "collector_coverage_regressed"},
+		{"truncated collector", func(_ *models.ScanBaseline, c *models.ScanBaseline) {
+			r := c.CollectorCoverage["ssh"]
+			r.Truncated = true
+			c.CollectorCoverage["ssh"] = r
+		}, "truncated_collector_coverage"},
+		{"partial optional current", func(_ *models.ScanBaseline, c *models.ScanBaseline) {
+			c.CollectorCoverage["docker"] = models.ScanBaselineCollector{Status: models.CollectorStatusPartial}
+		}, "incomplete_collector_coverage"},
+		{"ports families false", func(b *models.ScanBaseline, _ *models.ScanBaseline) {
+			r := b.CollectorCoverage["ports"]
+			r.PortsCompleteFamilies = scanTestBoolPtr(false)
+			b.CollectorCoverage["ports"] = r
+		}, "incomplete_collector_coverage"},
+		{"stale collector", func(b *models.ScanBaseline, _ *models.ScanBaseline) {
+			r := b.CollectorCoverage["packages"]
+			old := b.CreatedAt.Add(-models.DefaultMaxFreshnessAge - time.Second)
+			r.CollectedAt = &old
+			r.StartedAt = nil
+			b.CollectorCoverage["packages"] = r
+		}, "incomplete_collector_coverage"},
+		{"future collector", func(b *models.ScanBaseline, _ *models.ScanBaseline) {
+			r := b.CollectorCoverage["packages"]
+			future := b.CreatedAt.Add(models.DefaultMaxClockSkew + time.Second)
+			r.CollectedAt = &future
+			b.CollectorCoverage["packages"] = r
+		}, "incomplete_collector_coverage"},
+		{"coverage version", func(b *models.ScanBaseline, _ *models.ScanBaseline) {
+			r := b.CollectorCoverage["packages"]
+			r.CoverageVersion = models.CurrentCoverageVersion + 1
+			b.CollectorCoverage["packages"] = r
+		}, "incomplete_collector_coverage"},
+		{"non authoritative complete", func(b *models.ScanBaseline, _ *models.ScanBaseline) {
+			r := b.CollectorCoverage["packages"]
+			r.Authoritative = false
+			b.CollectorCoverage["packages"] = r
+		}, "incomplete_collector_coverage"},
+		{"finding collector mismatch", func(b *models.ScanBaseline, _ *models.ScanBaseline) {
+			b.Findings = []models.ScanBaselineFinding{{Fingerprint: "f", RuleID: analyzer.RuleExposureSensitive, Category: models.CategoryExposure,
+				Severity: models.SeverityHigh, Title: "x", Port: 80, Protocol: "tcp", RequiredCollectors: []string{"ports", "firewall"}}}
+		}, "malformed_baseline"},
+		{"advisory baseline incomplete", func(b *models.ScanBaseline, _ *models.ScanBaseline) {
+			b.AdvisoryHistory.Status = models.BaselineAdvisoryIncomplete
+			b.AdvisoryHistory.Reason = "advisory_pagination_incomplete"
+		}, "advisory_pagination_incomplete"},
+		{"advisory host not evaluated", func(_ *models.ScanBaseline, c *models.ScanBaseline) { c.AdvisoryHistory.HostPackagesEvaluated = false }, "incomplete_advisory_history"},
+		{"advisory source failed", func(_ *models.ScanBaseline, c *models.ScanBaseline) {
+			c.AdvisoryHistory.Sources[0].Status = models.BaselineAdvisoryFailed
+			c.AdvisoryHistory.Sources[0].Reason = "bundle_expired"
+		}, "bundle_expired"},
+		{"advisory source names mismatch", func(_ *models.ScanBaseline, c *models.ScanBaseline) {
+			c.AdvisoryHistory.Sources = []models.ScanBaselineAdvisorySource{}
+		}, "incomparable_advisory_sources"},
+		{"advisory unknown source", func(_ *models.ScanBaseline, c *models.ScanBaseline) {
+			c.AdvisoryHistory.Sources = []models.ScanBaselineAdvisorySource{{Source: "other", Status: models.BaselineAdvisoryComplete}}
+		}, "malformed_baseline"},
+	}
+	for _, tc := range runeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, c := base, curr
+			b.CollectorCoverage = cloneCollectorCoverage(base.CollectorCoverage)
+			c.CollectorCoverage = cloneCollectorCoverage(curr.CollectorCoverage)
+			b.Findings = append([]models.ScanBaselineFinding{}, base.Findings...)
+			c.Findings = append([]models.ScanBaselineFinding{}, curr.Findings...)
+			b.AdvisoryHistory.Sources = append([]models.ScanBaselineAdvisorySource{}, base.AdvisoryHistory.Sources...)
+			c.AdvisoryHistory.Sources = append([]models.ScanBaselineAdvisorySource{}, curr.AdvisoryHistory.Sources...)
+			tc.mutate(&b, &c)
+			comp := compareScanBaseline(b, c, nil)
+			if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != tc.reason {
+				t.Fatalf("compare = history=%s reason=%s, want unknown/%s", comp.History, comp.HistoryReason, tc.reason)
+			}
+		})
+	}
+
+	t.Run("improved collector and finding coverage", func(t *testing.T) {
+		baseFacts := scanTestBaselineFacts(now, "improve-host")
+		baseFacts.CollectorReports["docker"] = models.CollectorReport{Status: models.CollectorStatusSkipped}
+		baseFacts.Docker.Containers = []models.DockerContainer{{ID: "c1", Name: "web", Image: "nginx", State: "running", Privileged: false}}
+		currFacts := scanTestBaselineFacts(now.Add(time.Minute), "improve-host", "docker")
+		currFacts.Docker.Containers = []models.DockerContainer{{ID: "c1", Name: "web", Image: "nginx", State: "running", Privileged: true}}
+		dockerFinding := scanTestBaselineFinding("fp-docker-improve", analyzer.RuleDockerPrivileged, models.CategoryDocker, models.SeverityHigh, 0,
+			map[string]any{"container_id": "c1", "container": "web", "image": "nginx"})
+		b := scanTestBuildBaseline(t, now, baseFacts, nil, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}))
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), currFacts, []models.Finding{dockerFinding}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}))
+		comp := compareScanBaseline(b, c, nil)
+		if comp.History != models.BaselineHistoryKnown || !reflect.DeepEqual(comp.ImprovedCollectors, []string{"docker"}) || comp.Counts.CollectorCoverageImprovements != 1 {
+			t.Fatalf("improvement compare = %+v", comp)
+		}
+		if len(comp.NewFindings) != 1 || comp.NewFindings[0].Category != models.BaselineCategoryCoverageImprovement {
+			t.Fatalf("improved finding delta = %+v", comp.NewFindings)
+		}
+	})
+
+	t.Run("baseline absent and legacy parse through runScan", func(t *testing.T) {
+		now := scanTestBaselineTime()
+		scanFacts := scanTestBaselineFacts(now, "absent-host")
+		missing := filepath.Join(t.TempDir(), "missing.json")
+		brief, err := scanTestRunLocalScan(t, now, scanFacts, scanOptions{Offline: true, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, BaselinePath: missing}, nil, scanTestMachineID)
+		if err != nil {
+			t.Fatalf("baseline absent scan: %v", err)
+		}
+		if brief.Baseline == nil || brief.Baseline.HistoryReason != "baseline_absent" {
+			t.Fatalf("baseline absent = %+v", brief.Baseline)
+		}
+		legacy := filepath.Join(t.TempDir(), "legacy.json")
+		if err := os.WriteFile(legacy, []byte(`{"hostname":"absent-host","mode":"local","collected_at":"2026-06-01T11:00:00Z"}`), 0o600); err != nil {
+			t.Fatalf("write legacy: %v", err)
+		}
+		scanFacts = scanTestBaselineFacts(now, "absent-host")
+		brief, err = scanTestRunLocalScan(t, now, scanFacts, scanOptions{Offline: true, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, BaselinePath: legacy}, nil, scanTestMachineID)
+		if err != nil {
+			t.Fatalf("legacy baseline scan: %v", err)
+		}
+		if brief.Baseline == nil || brief.Baseline.HistoryReason != "legacy_or_unsupported_schema" {
+			t.Fatalf("legacy baseline = %+v", brief.Baseline)
+		}
+	})
+}
+
+func cloneCollectorCoverage(in map[string]models.ScanBaselineCollector) map[string]models.ScanBaselineCollector {
+	out := make(map[string]models.ScanBaselineCollector, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func TestScanBaselineRunScanWriteOverwriteAndSecretFree(t *testing.T) {
+	now := scanTestBaselineTime()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "baseline.json")
+	writeOpts := func() scanOptions {
+		return scanOptions{Offline: true, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, WriteBaselinePath: path}
+	}
+	seedFacts := scanTestBaselineFacts(now, "write-host")
+	if _, err := scanTestRunLocalScan(t, now, seedFacts, writeOpts(), nil, scanTestMachineID); err != nil {
+		t.Fatalf("seed baseline scan: %v", err)
+	}
+	seedRaw, present, err := readScanBaselineFile(path)
+	if err != nil || !present {
+		t.Fatalf("read seeded baseline: %v present=%v", err, present)
+	}
+	seeded, err := parseScanBaselineJSON(seedRaw)
+	if err != nil {
+		t.Fatalf("parse seeded baseline: %v", err)
+	}
+	if seeded.Host.IdentitySource != "machine_id" || !seeded.CreatedAt.Equal(now) {
+		t.Fatalf("seeded binding = %+v created=%v", seeded.Host, seeded.CreatedAt)
+	}
+	if err := validateScanBaselineStructure(seeded); err != nil {
+		t.Fatalf("seeded baseline structure: %v", err)
+	}
+
+	t.Run("anti-rollback protects newer baseline", func(t *testing.T) {
+		older := now.Add(-time.Minute)
+		facts := scanTestBaselineFacts(older, "write-host")
+		if _, err := scanTestRunLocalScan(t, older, facts, writeOpts(), nil, scanTestMachineID); err == nil || !strings.Contains(err.Error(), "newer") {
+			t.Fatalf("older overwrite error = %v, want newer baseline refusal", err)
+		}
+		raw, _, err := readScanBaselineFile(path)
+		if err != nil || !bytes.Equal(raw, seedRaw) {
+			t.Fatalf("older scan modified authoritative baseline: err=%v", err)
+		}
+	})
+
+	t.Run("incomplete coverage cannot overwrite authoritative baseline", func(t *testing.T) {
+		later := now.Add(time.Minute)
+		facts := scanTestBaselineFacts(later, "write-host")
+		rep := facts.CollectorReports["packages"]
+		rep.Status = models.CollectorStatusPartial
+		rep.Authoritative = false
+		facts.CollectorReports["packages"] = rep
+		if _, err := scanTestRunLocalScan(t, later, facts, writeOpts(), nil, scanTestMachineID); err == nil || !strings.Contains(err.Error(), "incomplete collector coverage") {
+			t.Fatalf("incomplete overwrite error = %v, want collector refusal", err)
+		}
+		raw, _, err := readScanBaselineFile(path)
+		if err != nil || !bytes.Equal(raw, seedRaw) {
+			t.Fatalf("incomplete scan modified authoritative baseline: err=%v", err)
+		}
+	})
+
+	t.Run("identity mismatch cannot overwrite", func(t *testing.T) {
+		later := now.Add(2 * time.Minute)
+		facts := scanTestBaselineFacts(later, "write-host")
+		otherMachine := "fedcba9876543210fedcba9876543210"
+		if _, err := scanTestRunLocalScan(t, later, facts, writeOpts(), nil, otherMachine); err == nil || !strings.Contains(err.Error(), "host identity mismatch") {
+			t.Fatalf("identity mismatch overwrite error = %v", err)
+		}
+		raw, _, err := readScanBaselineFile(path)
+		if err != nil || !bytes.Equal(raw, seedRaw) {
+			t.Fatalf("mismatched identity modified authoritative baseline: err=%v", err)
+		}
+	})
+
+	t.Run("malformed existing file can be replaced", func(t *testing.T) {
+		badPath := filepath.Join(dir, "bad.json")
+		if err := os.WriteFile(badPath, []byte("{not valid json"), 0o600); err != nil {
+			t.Fatalf("write bad baseline: %v", err)
+		}
+		later := now.Add(3 * time.Minute)
+		facts := scanTestBaselineFacts(later, "write-host")
+		opts := writeOpts()
+		opts.WriteBaselinePath = badPath
+		if _, err := scanTestRunLocalScan(t, later, facts, opts, nil, scanTestMachineID); err != nil {
+			t.Fatalf("replace malformed baseline: %v", err)
+		}
+		raw, present, err := readScanBaselineFile(badPath)
+		if err != nil || !present {
+			t.Fatalf("read replaced baseline: %v present=%v", err, present)
+		}
+		parsed, err := parseScanBaselineJSON(raw)
+		if err != nil || !parsed.CreatedAt.Equal(later) {
+			t.Fatalf("replaced baseline = %v err=%v", parsed.CreatedAt, err)
+		}
+	})
+
+	t.Run("baseline and write baseline same file compares before write", func(t *testing.T) {
+		samePath := filepath.Join(dir, "same.json")
+		dockerFacts := func(at time.Time) models.SnapshotFacts {
+			f := scanTestBaselineFacts(at, "same-host", "docker")
+			f.Docker.Containers = []models.DockerContainer{{ID: "c1", Name: "web", Image: "nginx:latest", State: "running", Privileged: true}}
+			return f
+		}
+		first := scanTestBaselineTime()
+		if _, err := scanTestRunLocalScan(t, first, dockerFacts(first), scanOptions{Offline: true, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, WriteBaselinePath: samePath}, nil, scanTestMachineID); err != nil {
+			t.Fatalf("seed same-file baseline: %v", err)
+		}
+		second := first.Add(time.Minute)
+		opts := scanOptions{Offline: true, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, BaselinePath: samePath, WriteBaselinePath: samePath}
+		brief, err := scanTestRunLocalScan(t, second, dockerFacts(second), opts, nil, scanTestMachineID)
+		if err != nil {
+			t.Fatalf("same-file compare and write: %v", err)
+		}
+		if brief.Baseline == nil || brief.Baseline.History != models.BaselineHistoryKnown || brief.Baseline.Counts.Unchanged != 1 || brief.Baseline.BaselineCreatedAt == nil || !brief.Baseline.BaselineCreatedAt.Equal(first) {
+			t.Fatalf("same-file comparison = %+v", brief.Baseline)
+		}
+		raw, present, err := readScanBaselineFile(samePath)
+		if err != nil || !present {
+			t.Fatalf("read updated baseline: %v present=%v", err, present)
+		}
+		updated, err := parseScanBaselineJSON(raw)
+		if err != nil || !updated.CreatedAt.Equal(second) {
+			t.Fatalf("updated baseline created=%v err=%v", updated.CreatedAt, err)
+		}
+	})
+
+	t.Run("full inventory compared and written before top limit", func(t *testing.T) {
+		topPath := filepath.Join(dir, "top.json")
+		at := now.Add(4 * time.Minute)
+		facts := scanTestBaselineFacts(at, "top-host", "docker")
+		facts.Docker.Containers = []models.DockerContainer{{ID: "c9", Name: "risky", Image: "nginx", State: "running", Privileged: true, DockerSock: true, RunningAsRoot: true}}
+		brief, err := scanTestRunLocalScan(t, at, facts, scanOptions{Offline: true, Top: 1, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, WriteBaselinePath: topPath}, nil, scanTestMachineID)
+		if err != nil {
+			t.Fatalf("top-limit scan: %v", err)
+		}
+		if len(brief.TopRisks) != 1 {
+			t.Fatalf("top risks = %d, want 1", len(brief.TopRisks))
+		}
+		raw, _, err := readScanBaselineFile(topPath)
+		if err != nil {
+			t.Fatalf("read top baseline: %v", err)
+		}
+		parsed, err := parseScanBaselineJSON(raw)
+		if err != nil {
+			t.Fatalf("parse top baseline: %v", err)
+		}
+		if len(parsed.Findings) != 3 {
+			t.Fatalf("baseline findings = %d, want full inventory of 3 before top limit", len(parsed.Findings))
+		}
+	})
+
+	t.Run("secret free baseline artifact", func(t *testing.T) {
+		secretPath := filepath.Join(dir, "secret.json")
+		at := now.Add(5 * time.Minute)
+		facts := scanTestBaselineFacts(at, "secret-host.example", "docker")
+		rep := facts.CollectorReports["docker"]
+		rep.Error = "COLLECTOR_ERROR_SECRET"
+		facts.CollectorReports["docker"] = rep
+		facts.Processes = []models.ProcessInfo{{PID: 10, User: "0", Comm: "app", Args: "app --token=SUPERSECRET_PROC_ARG"}}
+		facts.Services = []models.ServiceInfo{{Unit: "app.service", ActiveState: "active", Process: "app"}}
+		opts := scanOptions{Offline: true, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, SSHIdentity: "/secret/key/path", WriteBaselinePath: secretPath}
+		if _, err := scanTestRunLocalScan(t, at, facts, opts, nil, scanTestMachineID); err != nil {
+			t.Fatalf("secret-free scan: %v", err)
+		}
+		raw, _, err := readScanBaselineFile(secretPath)
+		if err != nil {
+			t.Fatalf("read secret baseline: %v", err)
+		}
+		text := string(raw)
+		for _, forbidden := range []string{"SUPERSECRET_PROC_ARG", "COLLECTOR_ERROR_SECRET", "/secret/key/path", "user@"} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("baseline artifact leaked %q", forbidden)
+			}
+		}
+		if strings.Contains(text, "@") {
+			t.Fatalf("baseline artifact contains @: %s", text)
+		}
+		parsed, err := parseScanBaselineJSON(raw)
+		if err != nil || parsed.Host.Endpoint != "" || strings.Contains(parsed.Host.Hostname, "@") {
+			t.Fatalf("secret baseline binding = %+v err=%v", parsed.Host, err)
+		}
+	})
+}
+
+func TestScanBaselineCategorizationAndEdgeCases(t *testing.T) {
+	now := scanTestBaselineTime()
+	hostPkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	vulnBase := analyzer.Vulnerability{ID: "GHSA-base-0001", Summary: "base advisory", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-0001"}}
+	vulnNew := analyzer.Vulnerability{ID: "CVE-2026-0002", Summary: "new advisory", Severity: models.SeverityCritical, Aliases: []string{"CVE-2026-0002"}}
+
+	t.Run("package upgrade same fingerprint is new inventory", func(t *testing.T) {
+		baseFacts := scanTestBaselineFacts(now, "upgrade-host")
+		baseFacts.Packages = []models.PackageInfo{hostPkg}
+		currPkg := hostPkg
+		currPkg.Version = "2.0"
+		currFacts := scanTestBaselineFacts(now.Add(time.Minute), "upgrade-host")
+		currFacts.Packages = []models.PackageInfo{currPkg}
+		baseFinding := scanTestBaselineFinding("fp-cve-upgrade", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "exposed": false}, "CVE-2026-0001")
+		currFinding := baseFinding
+		currFinding.Evidence = map[string]any{"package": "openssl", "version": "2.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "exposed": false}
+		b := scanTestBuildBaseline(t, now, baseFacts, []models.Finding{baseFinding}, []string{"osv"}, true, nil,
+			scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(hostPkg, vulnBase)))
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), currFacts, []models.Finding{currFinding}, []string{"osv"}, true, nil,
+			scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(currPkg, vulnBase)))
+		comp := compareScanBaseline(b, c, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.NewlyObservedInventory != 1 || comp.Counts.Unchanged != 0 {
+			t.Fatalf("package upgrade compare = %+v", comp)
+		}
+	})
+
+	t.Run("alias aware newly published advisories", func(t *testing.T) {
+		baseFacts := scanTestBaselineFacts(now, "advisory-host")
+		baseFacts.Packages = []models.PackageInfo{hostPkg}
+		currFacts := scanTestBaselineFacts(now.Add(time.Minute), "advisory-host")
+		currFacts.Packages = []models.PackageInfo{hostPkg}
+		baseFinding := scanTestBaselineFinding("fp-cve-adv", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-0001")
+		currFinding := baseFinding
+		currFinding.CVEIDs = []string{"CVE-2026-0001", "CVE-2026-0002"}
+		b := scanTestBuildBaseline(t, now, baseFacts, []models.Finding{baseFinding}, []string{"osv"}, true, nil,
+			scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(hostPkg, vulnBase)))
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), currFacts, []models.Finding{currFinding}, []string{"osv"}, true, nil,
+			scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(hostPkg, vulnBase, vulnNew)))
+		comp := compareScanBaseline(b, c, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.NewlyPublishedAdvisories != 1 {
+			t.Fatalf("new advisory compare = %+v", comp)
+		}
+		if len(comp.NewFindings) != 1 || comp.NewFindings[0].Category != models.BaselineCategoryNewAdvisory ||
+			!reflect.DeepEqual(comp.NewFindings[0].CVEIDs, []string{"CVE-2026-0002"}) {
+			t.Fatalf("new advisory delta = %+v", comp.NewFindings)
+		}
+		comp = compareScanBaseline(b, b, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.Unchanged != 1 {
+			t.Fatalf("alias baseline comparison = %+v", comp)
+		}
+	})
+
+	t.Run("exposure regression and firewalled improvement", func(t *testing.T) {
+		makeFacts := func(at time.Time) models.SnapshotFacts {
+			f := scanTestBaselineFacts(at, "exposure-host")
+			f.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 6379, BindAddress: "0.0.0.0", Process: "redis", Public: true}}
+			return f
+		}
+		firewalled := scanTestBaselineFinding("fp-fw-6379", analyzer.RuleExposureFirewalled, models.CategoryExposure, models.SeverityLow, 6379,
+			map[string]any{"protocol": "tcp", "port": 6379})
+		sensitive := scanTestBaselineFinding("fp-sens-6379", analyzer.RuleExposureSensitive, models.CategoryExposure, models.SeverityCritical, 6379,
+			map[string]any{"protocol": "tcp", "port": 6379})
+		b := scanTestBuildBaseline(t, now, makeFacts(now), []models.Finding{firewalled}, nil, false, nil, baselineAdvisoryEvaluation{})
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute)), []models.Finding{sensitive}, nil, false, nil, baselineAdvisoryEvaluation{})
+		comp := compareScanBaseline(b, c, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.GenuineRegressions != 1 {
+			t.Fatalf("exposure regression compare = %+v", comp)
+		}
+		b2 := scanTestBuildBaseline(t, now, makeFacts(now), []models.Finding{sensitive}, nil, false, nil, baselineAdvisoryEvaluation{})
+		c2 := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute)), []models.Finding{firewalled}, nil, false, nil, baselineAdvisoryEvaluation{})
+		comp = compareScanBaseline(b2, c2, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.Unchanged != 1 || comp.Counts.GenuineRegressions != 0 {
+			t.Fatalf("firewalled improvement compare = %+v", comp)
+		}
+		b3 := scanTestBuildBaseline(t, now, makeFacts(now), nil, nil, false, nil, baselineAdvisoryEvaluation{})
+		c3 := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute)), []models.Finding{sensitive}, nil, false, nil, baselineAdvisoryEvaluation{})
+		comp = compareScanBaseline(b3, c3, nil)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "unprovable_regression_cause" {
+			t.Fatalf("unprovable exposure regression = %+v", comp)
+		}
+	})
+
+	t.Run("tls portless target classification", func(t *testing.T) {
+		makeFacts := func(at time.Time, target string) models.SnapshotFacts {
+			f := scanTestBaselineFacts(at, "tls-host", "tls")
+			f.TLSCerts = []models.TLSCertInfo{{Source: "probe", Target: target, DaysRemaining: 30}}
+			return f
+		}
+		tlsFinding := func(fp, target string) models.Finding {
+			return scanTestBaselineFinding(fp, analyzer.RuleTLSSelfSigned, models.CategoryTLS, models.SeverityLow, 0, map[string]any{"target": target})
+		}
+		b := scanTestBuildBaseline(t, now, makeFacts(now, "example.com:443"), nil, nil, false, nil, baselineAdvisoryEvaluation{})
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute), "example.com:443"), []models.Finding{tlsFinding("fp-tls-existing", "example.com:443")}, nil, false, nil, baselineAdvisoryEvaluation{})
+		comp := compareScanBaseline(b, c, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.GenuineRegressions != 1 {
+			t.Fatalf("existing tls target compare = %+v", comp)
+		}
+		cNew := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute), "new.example:443"), []models.Finding{tlsFinding("fp-tls-new", "new.example:443")}, nil, false, nil, baselineAdvisoryEvaluation{})
+		comp = compareScanBaseline(b, cNew, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.NewlyObservedInventory != 1 {
+			t.Fatalf("new tls target compare = %+v", comp)
+		}
+	})
+
+	t.Run("container replacement protocol swap and port shift", func(t *testing.T) {
+		makeFacts := func(at time.Time, id, image string, ports []models.ListeningSocket, containers []models.DockerContainer) models.SnapshotFacts {
+			f := scanTestBaselineFacts(at, "docker-host", "docker")
+			f.Ports = ports
+			f.Docker.Containers = containers
+			return f
+		}
+		baseContainer := models.DockerContainer{ID: "oldid", Name: "web", Image: "nginx", State: "running", Privileged: true}
+		currContainer := models.DockerContainer{ID: "newid", Name: "web", Image: "nginx", State: "running", Privileged: true}
+		basePort := models.ListeningSocket{Protocol: "tcp", Port: 8080, BindAddress: "0.0.0.0", Public: true, ContainerID: "oldid", ContainerName: "web"}
+		currPort := models.ListeningSocket{Protocol: "tcp", Port: 8080, BindAddress: "0.0.0.0", Public: true, ContainerID: "newid", ContainerName: "web"}
+		dockerFinding := func(fp, id, name string) models.Finding {
+			return scanTestBaselineFinding(fp, analyzer.RuleDockerPrivileged, models.CategoryDocker, models.SeverityHigh, 0,
+				map[string]any{"container_id": id, "container": name, "image": "nginx"})
+		}
+		b := scanTestBuildBaseline(t, now, makeFacts(now, "oldid", "nginx", []models.ListeningSocket{basePort}, []models.DockerContainer{baseContainer}),
+			[]models.Finding{dockerFinding("fp-docker-same", "oldid", "web")}, nil, false, nil, baselineAdvisoryEvaluation{})
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute), "newid", "nginx", []models.ListeningSocket{currPort}, []models.DockerContainer{currContainer}),
+			[]models.Finding{dockerFinding("fp-docker-same", "newid", "web")}, nil, false, nil, baselineAdvisoryEvaluation{})
+		comp := compareScanBaseline(b, c, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.NewlyObservedInventory != 1 {
+			t.Fatalf("container replacement compare = %+v", comp)
+		}
+
+		sameContainer := models.DockerContainer{ID: "c1", Name: "web", Image: "nginx", State: "running", Privileged: true}
+		tcpPort := models.ListeningSocket{Protocol: "tcp", Port: 8080, BindAddress: "0.0.0.0", Public: true, ContainerID: "c1", ContainerName: "web"}
+		udpPort := models.ListeningSocket{Protocol: "udp", Port: 8080, BindAddress: "0.0.0.0", Public: true, ContainerID: "c1", ContainerName: "web"}
+		toxicFinding := func(fp string) models.Finding {
+			return scanTestBaselineFinding(fp, analyzer.RuleToxicPublicDocker, models.CategoryToxicCombo, models.SeverityCritical, 8080,
+				map[string]any{"port": 8080, "container": "web", "container_id": "c1", "image": "nginx", "privileged": true})
+		}
+		bt := scanTestBuildBaseline(t, now, makeFacts(now, "c1", "nginx", []models.ListeningSocket{tcpPort}, []models.DockerContainer{sameContainer}),
+			[]models.Finding{toxicFinding("fp-toxic-docker")}, nil, false, nil, baselineAdvisoryEvaluation{})
+		ct := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute), "c1", "nginx", []models.ListeningSocket{udpPort}, []models.DockerContainer{sameContainer}),
+			[]models.Finding{toxicFinding("fp-toxic-docker")}, nil, false, nil, baselineAdvisoryEvaluation{})
+		comp = compareScanBaseline(bt, ct, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.NewlyObservedInventory != 1 {
+			t.Fatalf("docker protocol swap compare = %+v", comp)
+		}
+
+		portOld := models.ListeningSocket{Protocol: "tcp", Port: 8080, BindAddress: "0.0.0.0", Public: true, ContainerID: "c1", ContainerName: "web"}
+		portNew := models.ListeningSocket{Protocol: "tcp", Port: 9090, BindAddress: "0.0.0.0", Public: true, ContainerID: "c1", ContainerName: "web"}
+		oldFinding := scanTestBaselineFinding("fp-toxic-old", analyzer.RuleToxicPublicDocker, models.CategoryToxicCombo, models.SeverityCritical, 8080,
+			map[string]any{"port": 8080, "container": "web", "container_id": "c1", "image": "nginx", "privileged": true})
+		newFinding := scanTestBaselineFinding("fp-toxic-new", analyzer.RuleToxicPublicDocker, models.CategoryToxicCombo, models.SeverityCritical, 9090,
+			map[string]any{"port": 9090, "container": "web", "container_id": "c1", "image": "nginx", "privileged": true})
+		bf := scanTestBaselineFacts(now, "docker-host", "docker")
+		bf.Ports = []models.ListeningSocket{portOld, portNew}
+		bf.Docker.Containers = []models.DockerContainer{sameContainer}
+		cf := scanTestBaselineFacts(now.Add(time.Minute), "docker-host", "docker")
+		cf.Ports = []models.ListeningSocket{portNew}
+		cf.Docker.Containers = []models.DockerContainer{sameContainer}
+		bShift := scanTestBuildBaseline(t, now, bf, []models.Finding{oldFinding}, nil, false, nil, baselineAdvisoryEvaluation{})
+		cShift := scanTestBuildBaseline(t, now.Add(time.Minute), cf, []models.Finding{newFinding}, nil, false, nil, baselineAdvisoryEvaluation{})
+		comp = compareScanBaseline(bShift, cShift, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.Unchanged != 1 || comp.Counts.GenuineRegressions != 0 {
+			t.Fatalf("docker port shift compare = %+v", comp)
+		}
+
+		baseNS := models.DockerContainer{ID: "c1", Name: "web", Image: "nginx", State: "running"}
+		currNS := baseNS
+		currNS.HostNetwork = true
+		bNS := scanTestBuildBaseline(t, now, makeFacts(now, "c1", "nginx", []models.ListeningSocket{portOld}, []models.DockerContainer{baseNS}), nil, nil, false, nil, baselineAdvisoryEvaluation{})
+		cNS := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute), "c1", "nginx", []models.ListeningSocket{portOld}, []models.DockerContainer{currNS}), []models.Finding{oldFinding}, nil, false, nil, baselineAdvisoryEvaluation{})
+		comp = compareScanBaseline(bNS, cNS, nil)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "unprovable_regression_cause" {
+			t.Fatalf("namespace-only toxic docker = %+v, want unprovable", comp)
+		}
+	})
+
+	t.Run("toxic service severity only upgrade and deterioration", func(t *testing.T) {
+		makeFacts := func(at time.Time) models.SnapshotFacts {
+			f := scanTestBaselineFacts(at, "toxic-service-host")
+			f.Packages = []models.PackageInfo{hostPkg}
+			f.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 443, BindAddress: "0.0.0.0", Process: "openssl", Public: true}}
+			return f
+		}
+		cveFinding := func(exposed *bool) models.Finding {
+			ev := map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}
+			if exposed != nil {
+				ev["exposed"] = *exposed
+			}
+			return scanTestBaselineFinding("fp-cve-toxic", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0, ev, "CVE-2026-0001")
+		}
+		toxicFinding := scanTestBaselineFinding("fp-toxic-service", analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+			map[string]any{"package": "openssl", "version": "1.0", "port": 443, "protocol": "tcp"}, "CVE-2026-0001")
+		baseEval := scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(hostPkg, vulnBase))
+		currEval := scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(hostPkg, vulnBase))
+		bTrue := scanTestBuildBaseline(t, now, makeFacts(now), []models.Finding{cveFinding(scanTestBoolPtr(true))}, []string{"osv"}, true, nil, baseEval)
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute)), []models.Finding{toxicFinding}, []string{"osv"}, true, nil, currEval)
+		comp := compareScanBaseline(bTrue, c, nil)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "unprovable_regression_cause" {
+			t.Fatalf("severity-only toxic service = %+v, want unprovable", comp)
+		}
+		bFalse := scanTestBuildBaseline(t, now, makeFacts(now), []models.Finding{cveFinding(scanTestBoolPtr(false))}, []string{"osv"}, true, nil, baseEval)
+		comp = compareScanBaseline(bFalse, c, nil)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.GenuineRegressions != 1 {
+			t.Fatalf("toxic service exposure deterioration = %+v", comp)
+		}
+	})
+
+	t.Run("container toxic service ecosystem never falls back to host packages", func(t *testing.T) {
+		facts := scanTestBaselineFacts(now, "container-eco-host", "container_packages")
+		facts.Packages = []models.PackageInfo{hostPkg}
+		facts.ContainerPackages = []models.ContainerPackageInfo{
+			{ContainerID: "c1", ContainerName: "web", Image: "alpine", Name: "openssl", Version: "1.0", Arch: "x86_64", Ecosystem: "Alpine:v3.20", Manager: "apk"},
+		}
+		finding := scanTestBaselineFinding("fp-toxic-container", analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+			map[string]any{"package": "openssl", "version": "1.0", "container_id": "c1", "container": "web"}, "CVE-2026-0001")
+		converted, issue := convertScanBaselineFindings(facts, []models.Finding{finding})
+		if issue != "" || len(converted) != 1 || converted[0].Ecosystem != "Alpine:v3.20" {
+			t.Fatalf("container ecosystem reconstruction = %+v issue=%q", converted, issue)
+		}
+		facts.ContainerPackages = append(facts.ContainerPackages, models.ContainerPackageInfo{
+			ContainerID: "c1", ContainerName: "web", Image: "alpine", Name: "openssl", Version: "1.0", Arch: "x86_64", Ecosystem: "Alpine:v3.21", Manager: "apk",
+		})
+		_, issue = convertScanBaselineFindings(facts, []models.Finding{finding})
+		if issue != "ambiguous_inventory_match" {
+			t.Fatalf("ambiguous container ecosystem issue = %q", issue)
+		}
+		facts.ContainerPackages = nil
+		_, issue = convertScanBaselineFindings(facts, []models.Finding{finding})
+		if issue != "ambiguous_inventory_match" {
+			t.Fatalf("missing container ecosystem fell back to host: issue=%q", issue)
+		}
+		hostAmbiguous := scanTestBaselineFacts(now, "host-eco-host")
+		hostAmbiguous.Packages = []models.PackageInfo{hostPkg, {Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"}}
+		hostAmbiguous.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 443, BindAddress: "0.0.0.0", Process: "openssl", Public: true}}
+		hostFinding := scanTestBaselineFinding("fp-toxic-host", analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+			map[string]any{"package": "openssl", "version": "1.0", "port": 443, "protocol": "tcp"}, "CVE-2026-0001")
+		_, issue = convertScanBaselineFindings(hostAmbiguous, []models.Finding{hostFinding})
+		if issue != "ambiguous_inventory_match" {
+			t.Fatalf("ambiguous host ecosystem issue = %q", issue)
+		}
+		ambiguousResult := buildScanBaseline(scanBaselineBuildInput{
+			Now: now, Mode: "local", HostID: "scan-host", ObservedHostname: hostAmbiguous.Host.Hostname, MachineIDRaw: scanTestMachineID,
+			Facts: hostAmbiguous, Findings: []models.Finding{hostFinding}, Policy: scanTestBaselinePolicy(true, nil),
+			Advisory: scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(hostPkg, vulnBase)), SourceNames: []string{"osv"}, LiveOSV: true,
+		})
+		if ambiguousResult.IssueReason != "ambiguous_inventory_match" {
+			t.Fatalf("ambiguous build reason = %q", ambiguousResult.IssueReason)
+		}
+		cleanFacts := scanTestBaselineFacts(now, "host-eco-host")
+		cleanFacts.Packages = []models.PackageInfo{hostPkg}
+		cleanFacts.Ports = hostAmbiguous.Ports
+		baseClean := scanTestBuildBaseline(t, now, cleanFacts, nil, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}))
+		comp := compareScanBaselineWithBuildIssue(baseClean, ambiguousResult.Baseline, nil, ambiguousResult.IssueReason)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "ambiguous_inventory_match" {
+			t.Fatalf("ambiguous comparison = %+v", comp)
+		}
+	})
+}
+
+func scanTestParseBundle(t *testing.T, generated time.Time, advisories ...models.TriageAdvisory) *analyzer.OfflineBundle {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"generated_at": generated,
+		"advisories":   advisories,
+		"kev_cves":     map[string]string{},
+		"epss_scores":  map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("marshal test bundle: %v", err)
+	}
+	bundle, err := analyzer.ParseOfflineBundle(raw)
+	if err != nil {
+		t.Fatalf("parse test bundle: %v", err)
+	}
+	return bundle
+}
+
+func scanTestBundleAdvisory(id, affectedName, version string, eco string) models.TriageAdvisory {
+	return models.TriageAdvisory{
+		ID: id, Aliases: []string{id}, Summary: "advisory " + id, Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: affectedName, Ecosystem: eco, Introduced: "0", Fixed: version}},
+	}
+}
+
+func TestScanBaselineBundleComparabilityAndAmendedRanges(t *testing.T) {
+	now := scanTestBaselineTime()
+	pkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	unrelated := func(id string) models.TriageAdvisory {
+		return scanTestBundleAdvisory(id, "unrelated", "9.9.9", "Ubuntu:24.04")
+	}
+	cveFinding := func(fp, id string) models.Finding {
+		return scanTestBaselineFinding(fp, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, id)
+	}
+	vuln := func(id string) analyzer.Vulnerability {
+		return analyzer.Vulnerability{ID: id, Summary: "vuln " + id, Severity: models.SeverityHigh, Aliases: []string{id}}
+	}
+	bundleFacts := func(at time.Time) models.SnapshotFacts {
+		f := scanTestBaselineFacts(at, "bundle-host")
+		f.Packages = []models.PackageInfo{pkg}
+		return f
+	}
+
+	t.Run("monotonic superset bundle allows new advisory", func(t *testing.T) {
+		baseBundle := scanTestParseBundle(t, now.Add(-time.Hour), unrelated("CVE-2026-1001"))
+		currBundle := scanTestParseBundle(t, now, unrelated("CVE-2026-1001"), unrelated("CVE-2026-1002"))
+		b := scanTestBuildBaseline(t, now, bundleFacts(now), nil, []string{"offline_bundle"}, false, baseBundle,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), bundleFacts(now.Add(time.Minute)), []models.Finding{cveFinding("fp-new-adv", "CVE-2026-1002")},
+			[]string{"offline_bundle"}, false, currBundle, scanTestAdvisoryEval(false, []string{"offline_bundle"}, scanTestOSVOutcome(pkg, vuln("CVE-2026-1002"))))
+		comp := compareScanBaseline(b, c, currBundle)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.NewlyPublishedAdvisories != 1 {
+			t.Fatalf("superset bundle compare = %+v", comp)
+		}
+	})
+
+	t.Run("amended range in offline bundle fails closed", func(t *testing.T) {
+		baseBundle := scanTestParseBundle(t, now.Add(-time.Hour), unrelated("CVE-2026-2001"))
+		amended := scanTestBundleAdvisory("CVE-2026-2001", "openssl", "0.5", "Ubuntu:24.04")
+		currBundle := scanTestParseBundle(t, now, amended, unrelated("CVE-2026-2002"))
+		b := scanTestBuildBaseline(t, now, bundleFacts(now), nil, []string{"offline_bundle"}, false, baseBundle,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), bundleFacts(now.Add(time.Minute)), []models.Finding{cveFinding("fp-amended", "CVE-2026-2001")},
+			[]string{"offline_bundle"}, false, currBundle, scanTestAdvisoryEval(false, []string{"offline_bundle"}, scanTestOSVOutcome(pkg, vuln("CVE-2026-2001"))))
+		comp := compareScanBaseline(b, c, currBundle)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "advisory_range_amended_in_bundle" {
+			t.Fatalf("offline amended bundle = %+v", comp)
+		}
+	})
+
+	t.Run("amended range in bundle plus osv fails closed", func(t *testing.T) {
+		bundle := scanTestParseBundle(t, now, unrelated("CVE-2026-2101"))
+		sources := []string{"offline_bundle", "osv"}
+		b := scanTestBuildBaseline(t, now, bundleFacts(now), nil, sources, true, bundle,
+			scanTestAdvisoryEval(true, sources))
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), bundleFacts(now.Add(time.Minute)), []models.Finding{cveFinding("fp-amended-osv", "CVE-2026-2101")},
+			sources, true, bundle, scanTestAdvisoryEval(true, sources, scanTestOSVOutcome(pkg, vuln("CVE-2026-2101"))))
+		comp := compareScanBaseline(b, c, bundle)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "advisory_range_amended_in_bundle" {
+			t.Fatalf("bundle+osv amended bundle = %+v", comp)
+		}
+	})
+
+	t.Run("offline bundle identical digest new advisory incomparable", func(t *testing.T) {
+		bundle := scanTestParseBundle(t, now, unrelated("CVE-2026-2201"))
+		b := scanTestBuildBaseline(t, now, bundleFacts(now), nil, []string{"offline_bundle"}, false, bundle,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), bundleFacts(now.Add(time.Minute)), []models.Finding{cveFinding("fp-same-bundle", "CVE-2026-2202")},
+			[]string{"offline_bundle"}, false, bundle, scanTestAdvisoryEval(false, []string{"offline_bundle"}, scanTestOSVOutcome(pkg, vuln("CVE-2026-2202"))))
+		comp := compareScanBaseline(b, c, bundle)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "incomparable_advisory_sources" {
+			t.Fatalf("identical offline bundle new advisory = %+v", comp)
+		}
+	})
+
+	t.Run("differently scoped bundles fail closed", func(t *testing.T) {
+		baseBundle := scanTestParseBundle(t, now.Add(-time.Hour), scanTestBundleAdvisory("CVE-2026-2301", "other", "9.9.9", "Ubuntu:24.04"))
+		currBundle := scanTestParseBundle(t, now, scanTestBundleAdvisory("CVE-2026-2302", "other", "9.9.9", "Ubuntu:24.04"))
+		facts := scanTestBaselineFacts(now, "bundle-scope-host")
+		currFacts := scanTestBaselineFacts(now.Add(time.Minute), "bundle-scope-host")
+		b := scanTestBuildBaseline(t, now, facts, nil, []string{"offline_bundle"}, false, baseBundle,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), currFacts, nil, []string{"offline_bundle"}, false, currBundle,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		comp := compareScanBaseline(b, c, currBundle)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "incomparable_advisory_sources" {
+			t.Fatalf("differing scoped bundles = %+v", comp)
+		}
+	})
+
+	t.Run("bundle ecosystem coverage and generated at ordering", func(t *testing.T) {
+		wrongEco := scanTestParseBundle(t, now, scanTestBundleAdvisory("CVE-2026-2401", "other", "9.9.9", "Debian:12"))
+		facts := bundleFacts(now)
+		currFacts := bundleFacts(now.Add(time.Minute))
+		b := scanTestBuildBaseline(t, now, facts, nil, []string{"offline_bundle"}, false, wrongEco,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		c := scanTestBuildBaseline(t, now.Add(time.Minute), currFacts, nil, []string{"offline_bundle"}, false, wrongEco,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		comp := compareScanBaseline(b, c, wrongEco)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "incomparable_advisory_sources" {
+			t.Fatalf("bundle ecosystem mismatch = %+v", comp)
+		}
+		baseBundle := scanTestParseBundle(t, now, unrelated("CVE-2026-2501"))
+		rolledBack := scanTestParseBundle(t, now.Add(-time.Hour), unrelated("CVE-2026-2501"))
+		b = scanTestBuildBaseline(t, now, facts, nil, []string{"offline_bundle"}, false, baseBundle,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		c = scanTestBuildBaseline(t, now.Add(time.Minute), currFacts, nil, []string{"offline_bundle"}, false, rolledBack,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		comp = compareScanBaseline(b, c, rolledBack)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "incomparable_advisory_sources" {
+			t.Fatalf("bundle generated_at rollback = %+v", comp)
+		}
+	})
+
+	t.Run("unconstrained affected packages are usable", func(t *testing.T) {
+		adv := models.TriageAdvisory{ID: "CVE-2026-4444", Aliases: []string{"GHSA-4444"}, Severity: models.SeverityMedium,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "unconstrained-pkg"}}}
+		bundle := scanTestParseBundle(t, now, adv)
+		meta := analyzeOfflineBundleMetadata(bundle)
+		if meta.Usable != 1 || meta.Advisories != 1 || meta.CoverageDigest == "" || !reflect.DeepEqual(meta.Ecosystems, []string{"*"}) {
+			t.Fatalf("unconstrained metadata = %+v", meta)
+		}
+		if !reflect.DeepEqual(meta.AdvisoryIDs, []string{"CVE-2026-4444", "GHSA-4444"}) {
+			t.Fatalf("unconstrained advisory ids = %v", meta.AdvisoryIDs)
+		}
+	})
+
+	t.Run("oversized identical bundle bundle plus osv guard", func(t *testing.T) {
+		advisories := make([]models.TriageAdvisory, 0, models.MaxBaselineBundleSupersetIDs+1)
+		for i := 1; i <= models.MaxBaselineBundleSupersetIDs+1; i++ {
+			id := fmt.Sprintf("CVE-2026-%05d", i)
+			advisories = append(advisories, models.TriageAdvisory{
+				ID: id, Aliases: []string{id}, Summary: "advisory", Severity: models.SeverityLow,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "unrelated", Ecosystem: "Ubuntu:24.04"}},
+			})
+		}
+		bundle := scanTestParseBundle(t, now, advisories...)
+		meta := analyzeOfflineBundleMetadata(bundle)
+		if meta.Usable != models.MaxBaselineBundleSupersetIDs+1 || len(meta.AdvisoryIDs) != 0 || len(meta.ExpandedIDs) != models.MaxBaselineBundleSupersetIDs+1 {
+			t.Fatalf("oversized metadata = usable=%d capped=%d expanded=%d", meta.Usable, len(meta.AdvisoryIDs), len(meta.ExpandedIDs))
+		}
+		sources := []string{"offline_bundle", "osv"}
+		b := scanTestBuildBaseline(t, now, bundleFacts(now), nil, sources, true, bundle,
+			scanTestAdvisoryEval(true, sources))
+		outside := scanTestBaselineFinding("fp-oversized-outside", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2027-99999")
+		cOutside := scanTestBuildBaseline(t, now.Add(time.Minute), bundleFacts(now.Add(time.Minute)), []models.Finding{outside}, sources, true, bundle,
+			scanTestAdvisoryEval(true, sources, scanTestOSVOutcome(pkg, vuln("CVE-2027-99999"))))
+		comp := compareScanBaseline(b, cOutside, nil)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "incomparable_advisory_sources" {
+			t.Fatalf("oversized identical without in-memory bundle = %+v", comp)
+		}
+		comp = compareScanBaseline(b, cOutside, bundle)
+		if comp.History != models.BaselineHistoryKnown || comp.Counts.NewlyPublishedAdvisories != 1 {
+			t.Fatalf("oversized identical with in-memory bundle = %+v", comp)
+		}
+		inside := scanTestBaselineFinding("fp-oversized-inside", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-00001")
+		cInside := scanTestBuildBaseline(t, now.Add(time.Minute), bundleFacts(now.Add(time.Minute)), []models.Finding{inside}, sources, true, bundle,
+			scanTestAdvisoryEval(true, sources, scanTestOSVOutcome(pkg, vuln("CVE-2026-00001"))))
+		comp = compareScanBaseline(b, cInside, bundle)
+		if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "advisory_range_amended_in_bundle" {
+			t.Fatalf("oversized identical corporal membership = %+v", comp)
+		}
+	})
+}
+
+func TestBuildTopImpactPlanAndBriefRendering(t *testing.T) {
+	if plan := BuildTopImpactPlan(nil, nil); plan != nil {
+		t.Fatalf("empty paths plan = %+v, want nil", plan)
+	}
+	t.Run("budget action specific findings and priority", func(t *testing.T) {
+		findings := []models.Finding{
+			{ID: "fa", Remediation: "Upgrade openssl"},
+			{ID: "fb", Remediation: "Upgrade nginx"},
+		}
+		paths := make([]models.AttackPath, 0, 10)
+		for i := 1; i <= 6; i++ {
+			path := models.AttackPath{
+				ID: fmt.Sprintf("p%02d", i), Severity: models.SeverityHigh, PriorityScore: i * 10,
+				Remediation: []string{"Upgrade openssl"}, FindingIDs: []string{"fa"},
+			}
+			if i == 3 {
+				path.FindingIDs = []string{"fb"}
+			}
+			paths = append(paths, path)
+		}
+		for i := 7; i <= 10; i++ {
+			paths = append(paths, models.AttackPath{
+				ID: fmt.Sprintf("p%02d", i), Severity: models.SeverityCritical, PriorityScore: i * 10,
+				Remediation: []string{"Upgrade nginx"}, FindingIDs: []string{"fb"},
+			})
+		}
+		plan := BuildTopImpactPlan(paths, findings)
+		if plan == nil || plan.TotalAttackPaths != 10 || plan.SelectedActionCount != 2 || plan.CoveredAttackPaths != 10 || plan.CoveragePercent != 100 || plan.CoveredFindings != 2 {
+			t.Fatalf("plan summary = %+v", plan)
+		}
+		if len(plan.Actions) != 2 || plan.Actions[0].Remediation != "Upgrade openssl" || plan.Actions[0].PathsCovered != 6 ||
+			plan.Actions[0].FindingsCovered != 1 || plan.Actions[0].MaxPriority != 60 {
+			t.Fatalf("first action = %+v", plan.Actions)
+		}
+		if plan.Actions[1].Remediation != "Upgrade nginx" || plan.Actions[1].PathsCovered != 4 || plan.Actions[1].FindingsCovered != 1 ||
+			plan.Actions[1].MaxPriority != 100 || plan.Actions[1].MaxSeverity != models.SeverityCritical {
+			t.Fatalf("second action = %+v", plan.Actions[1])
+		}
+		if !reflect.DeepEqual(plan.Actions[0].PathIDs, []string{"p01", "p02", "p03", "p04", "p05", "p06"}) {
+			t.Fatalf("first action path ids = %v", plan.Actions[0].PathIDs)
+		}
+	})
+	t.Run("greedy tie breakers", func(t *testing.T) {
+		paths := []models.AttackPath{
+			{ID: "p1", Severity: models.SeverityHigh, PriorityScore: 50, Remediation: []string{"B action"}},
+			{ID: "p2", Severity: models.SeverityHigh, PriorityScore: 50, Remediation: []string{"A action"}},
+			{ID: "p3", Severity: models.SeverityHigh, PriorityScore: 10, Remediation: []string{"C action"}},
+			{ID: "p4", Severity: models.SeverityHigh, PriorityScore: 10, Remediation: []string{"D action"}},
+			{ID: "p5", Severity: models.SeverityHigh, PriorityScore: 10, Remediation: []string{"E action"}},
+		}
+		plan := BuildTopImpactPlan(paths, nil)
+		if len(plan.Actions) != 1 || plan.Actions[0].Remediation != "A action" {
+			t.Fatalf("tie-break plan = %+v", plan)
+		}
+	})
+	t.Run("nil safe render guard and priority fields", func(t *testing.T) {
+		path := models.AttackPath{
+			ID: "p1", Severity: models.SeverityHigh, Score: 70, PriorityScore: 77, PriorityVersion: "v1",
+			Title: "Exposed service", Summary: "summary", Remediation: []string{"Patch service"},
+		}
+		brief := BuildSecurityBrief(SecurityBriefInput{
+			Hostname: "plan-host", Mode: "local",
+			Explanation: models.HostRiskExplanation{Hostname: "plan-host", AttackPaths: []models.AttackPath{path}},
+		})
+		if brief.TopImpactPlan == nil || brief.TopImpactPlan.TotalAttackPaths != 1 {
+			t.Fatalf("single path plan = %+v", brief.TopImpactPlan)
+		}
+		if len(brief.TopRisks) != 1 || brief.TopRisks[0].PriorityScore != 77 || brief.TopRisks[0].PriorityVersion != "v1" {
+			t.Fatalf("brief priority fields = %+v", brief.TopRisks)
+		}
+		var singleOut bytes.Buffer
+		RenderSecurityBrief(&singleOut, brief, false)
+		if strings.Contains(singleOut.String(), "Top Impact Plan") {
+			t.Fatalf("single path no-baseline brief rendered top impact plan:\n%s", singleOut.String())
+		}
+		brief.Baseline = &models.ScanBaselineComparison{History: models.BaselineHistoryUnknown, HistoryReason: "baseline_absent"}
+		var withBaseline bytes.Buffer
+		RenderSecurityBrief(&withBaseline, brief, false)
+		if !strings.Contains(withBaseline.String(), "Top Impact Plan") || !strings.Contains(withBaseline.String(), "Patch service") {
+			t.Fatalf("baseline brief did not render top impact plan:\n%s", withBaseline.String())
+		}
+		twoPaths := BuildSecurityBrief(SecurityBriefInput{
+			Hostname: "plan-host", Mode: "local",
+			Explanation: models.HostRiskExplanation{Hostname: "plan-host", AttackPaths: []models.AttackPath{path, path}},
+		})
+		var twoOut bytes.Buffer
+		RenderSecurityBrief(&twoOut, twoPaths, false)
+		if !strings.Contains(twoOut.String(), "Top Impact Plan") {
+			t.Fatalf("two-path brief did not render top impact plan:\n%s", twoOut.String())
+		}
+		manual := SecurityBrief{TopImpactPlan: &models.TopImpactPlan{TotalAttackPaths: 1, Actions: []models.TopImpactAction{{Remediation: "Do CVE-2026-0001"}}}}
+		var manualOut bytes.Buffer
+		RenderSecurityBrief(&manualOut, manual, false)
+		if strings.Contains(manualOut.String(), "Top Impact Plan") {
+			t.Fatalf("manual single-path plan rendered without baseline:\n%s", manualOut.String())
+		}
+	})
+
+	t.Run("terminal advisory scrubbing extended sixty and multi path", func(t *testing.T) {
+		scrubbed := scrubTerminalAdvisoryIDs("Patch CVE-2026-12345 GHSA-abcd-1234-wxyz USN-1234-1 DSA-5678-1 now")
+		for _, token := range []string{"CVE-2026-12345", "GHSA-abcd-1234-wxyz", "USN-1234-1", "DSA-5678-1"} {
+			if strings.Contains(scrubbed, token) {
+				t.Fatalf("scrub left %s in %q", token, scrubbed)
+			}
+		}
+		if !strings.Contains(scrubbed, "Patch") || !strings.Contains(scrubbed, "now") {
+			t.Fatalf("scrub damaged text: %q", scrubbed)
+		}
+		cveIDs := make([]string, 0, 60)
+		nodes := []models.GraphNode{
+			{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
+			{ID: "host", Kind: models.GraphNodeHost, Label: "multi-host"},
+			{ID: "pkg", Kind: models.GraphNodePackage, Label: "openssl"},
+		}
+		for i := 1; i <= 60; i++ {
+			label := fmt.Sprintf("CVE-2026-%04d", i)
+			cveIDs = append(cveIDs, label)
+			node := models.GraphNode{ID: "cve:" + label, Kind: models.GraphNodeCVE, Label: label, Severity: models.SeverityMedium, Metadata: map[string]any{"epss_score": 0.01}}
+			switch label {
+			case "CVE-2026-0007":
+				node.Severity = models.SeverityCritical
+				node.Metadata = map[string]any{"epss_score": 0.99}
+			case "CVE-2026-0042":
+				node.Severity = models.SeverityHigh
+				node.Metadata = map[string]any{"kev": true, "epss_score": 0.90}
+			case "CVE-2026-0050":
+				node.Severity = models.SeverityHigh
+				node.Metadata = map[string]any{"kev": true, "epss_score": 0.10}
+			}
+			nodes = append(nodes, node)
+		}
+		remediation := "Patch packages for " + strings.Join(cveIDs, " ") + " GHSA-abcd-1234-wxyz USN-1234-1 DSA-5678-1"
+		paths := make([]models.AttackPath, 0, 3)
+		for i := 1; i <= 3; i++ {
+			paths = append(paths, models.AttackPath{
+				ID: fmt.Sprintf("ap%d", i), Severity: models.SeverityCritical, Score: 90, PriorityScore: 80,
+				Title: "Internet-exposed package vulnerabilities", Summary: "multi-host is exposed",
+				Nodes: nodes, Remediation: []string{remediation},
+			})
+		}
+		brief := BuildSecurityBrief(SecurityBriefInput{
+			Hostname: "multi-host", Mode: "local", TopN: 0,
+			Explanation: models.HostRiskExplanation{Hostname: "multi-host", AttackPaths: paths},
+		})
+		if brief.TopImpactPlan == nil || len(brief.TopImpactPlan.Actions) == 0 {
+			t.Fatal("missing top impact plan for multi path brief")
+		}
+		encoded, err := json.Marshal(brief)
+		if err != nil {
+			t.Fatalf("marshal multi path brief: %v", err)
+		}
+		for _, id := range []string{"CVE-2026-0007", "CVE-2026-0001", "GHSA-abcd-1234-wxyz", "USN-1234-1", "DSA-5678-1"} {
+			if !bytes.Contains(encoded, []byte(id)) {
+				t.Fatalf("json brief lost advisory id %s", id)
+			}
+		}
+		var out bytes.Buffer
+		RenderSecurityBrief(&out, brief, false)
+		rendered := out.String()
+		if !strings.Contains(rendered, "Top Impact Plan") {
+			t.Fatalf("multi path brief missing top impact plan:\n%s", rendered)
+		}
+		for _, token := range []string{"GHSA-abcd-1234-wxyz", "USN-1234-1", "DSA-5678-1"} {
+			if strings.Contains(rendered, token) {
+				t.Fatalf("rendered brief leaked scrubbed advisory %s:\n%s", token, rendered)
+			}
+		}
+		topThree := []string{"CVE-2026-0007", "CVE-2026-0042", "CVE-2026-0050"}
+		for _, id := range cveIDs {
+			isTop := slices.Contains(topThree, id)
+			count := strings.Count(rendered, id)
+			if isTop && count != len(paths) {
+				t.Fatalf("top CVE %s appears %d times, want %d:\n%s", id, count, len(paths), rendered)
+			}
+			if !isTop && count != 0 {
+				t.Fatalf("unranked CVE %s leaked into rendered output %d times:\n%s", id, count, rendered)
+			}
+		}
+	})
+}
+
+func TestScanBaselineRecorderLosslessFallback(t *testing.T) {
+	now := scanTestBaselineTime()
+	pkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	bundle := scanTestParseBundle(t, now, scanTestBundleAdvisory("CVE-2026-5001", "openssl", "9.9.9", "Ubuntu:24.04"))
+	stub := &scanTestPlainOSV{out: map[string][]analyzer.Vulnerability{
+		"openssl@1.0": {{ID: "CVE-2026-5002", Summary: "osv vuln", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-5002"}}},
+	}}
+	rec := newBaselineOSVRecorder(stub, bundle, true)
+	out, err := rec.QueryBatch(context.Background(), []models.PackageInfo{pkg})
+	if err != nil {
+		t.Fatalf("recorder fallback query: %v", err)
+	}
+	ids := map[string]bool{}
+	for _, v := range out["openssl@1.0"] {
+		ids[v.ID] = true
+	}
+	if !ids["CVE-2026-5001"] || !ids["CVE-2026-5002"] {
+		t.Fatalf("fallback combined out = %+v, want bundle and osv ids", out)
+	}
+	ev := rec.evaluation()
+	if !ev.Called || !ev.Report.BundleEvaluated || !ev.Report.OSVEvaluated || ev.Report.BundleErr != nil {
+		t.Fatalf("fallback evaluation report = %+v", ev.Report)
+	}
+	if len(ev.Report.PerPackage) != 1 || len(ev.Report.PerPackage[0].Vulns) != 2 {
+		t.Fatalf("fallback per package = %+v", ev.Report.PerPackage)
+	}
+
+	t.Run("custom reporter flags propagate through runScan", func(t *testing.T) {
+		facts := scanTestBaselineFacts(now, "recorder-host")
+		facts.Packages = []models.PackageInfo{pkg}
+		reporter := &scanTestReporterOSV{report: analyzer.OSVBatchReport{OSVEvaluated: true, UnconsumedPagination: true}}
+		path := filepath.Join(t.TempDir(), "recorder-baseline.json")
+		opts := scanOptions{Offline: false, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, WriteBaselinePath: path}
+		if _, err := scanTestRunLocalScan(t, now, facts, opts, reporter, scanTestMachineID); err != nil {
+			t.Fatalf("runScan reporter flag: %v", err)
+		}
+		raw, _, err := readScanBaselineFile(path)
+		if err != nil {
+			t.Fatalf("read recorder baseline: %v", err)
+		}
+		parsed, err := parseScanBaselineJSON(raw)
+		if err != nil {
+			t.Fatalf("parse recorder baseline: %v", err)
+		}
+		if parsed.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete || parsed.AdvisoryHistory.Reason != "advisory_pagination_incomplete" {
+			t.Fatalf("recorder advisory history = %+v", parsed.AdvisoryHistory)
+		}
+	})
+
+	t.Run("fallback filtered collision and partial flags", func(t *testing.T) {
+		metaPkg := pkg
+		metaPkg.Source = "linux-meta-6.8"
+		recFiltered := newBaselineOSVRecorder(&scanTestEmptyOSV{}, nil, true)
+		_, err := recFiltered.QueryBatch(context.Background(), []models.PackageInfo{metaPkg})
+		if err != nil {
+			t.Fatalf("filtered query: %v", err)
+		}
+		facts := scanTestBaselineFacts(now, "fallback-host")
+		facts.Packages = []models.PackageInfo{pkg}
+		cfg := baselineAdvisoryConfig{SourceNames: []string{"osv"}, LiveOSV: true}
+		if got := advisoryIncompleteReason(recFiltered.evaluation(), facts, cfg); got != "filtered_or_unqueried_packages" {
+			t.Fatalf("filtered fallback reason = %q", got)
+		}
+		otherArch := pkg
+		otherArch.Arch = "arm64"
+		recCollision := newBaselineOSVRecorder(&scanTestEmptyOSV{}, nil, true)
+		if _, err := recCollision.QueryBatch(context.Background(), []models.PackageInfo{pkg, otherArch}); err != nil {
+			t.Fatalf("collision query: %v", err)
+		}
+		if got := advisoryIncompleteReason(recCollision.evaluation(), facts, cfg); got != "package_key_collision" {
+			t.Fatalf("collision fallback reason = %q", got)
+		}
+		partial := &scanTestPlainOSV{out: map[string][]analyzer.Vulnerability{
+			"openssl@1.0": {{ID: "CVE-2026-6001", FixUnknown: true, Summary: "partial", Severity: models.SeverityHigh}},
+		}}
+		recPartial := newBaselineOSVRecorder(partial, nil, true)
+		if _, err := recPartial.QueryBatch(context.Background(), []models.PackageInfo{pkg}); err != nil {
+			t.Fatalf("partial query: %v", err)
+		}
+		if got := advisoryIncompleteReason(recPartial.evaluation(), facts, cfg); got != "advisory_partial_record" {
+			t.Fatalf("partial fallback reason = %q", got)
+		}
+	})
+}
+
+func TestScanBaselineCLIFlagValidationAndHardReadErrors(t *testing.T) {
+	now := scanTestBaselineTime()
+	facts := scanTestBaselineFacts(now, "cli-baseline-host")
+	makeDeps := func() scanDeps {
+		return scanDeps{
+			localOS:      "linux",
+			collectLocal: func(context.Context, collectors.Options) models.SnapshotFacts { return facts },
+			osvFactory: func(uint16, *analyzer.OfflineBundle, bool, time.Duration) analyzer.OSVQuerier {
+				return &scanTestEmptyOSV{}
+			},
+			readMachineID: func() string { return scanTestMachineID },
+			now:           func() time.Time { return now },
+		}
+	}
+	invalidArgs := [][]string{
+		{"--offline", "--baseline", ""},
+		{"--offline", "--baseline", "   "},
+		{"--offline", "--baseline", "dir/"},
+		{"--offline", "--baseline", "."},
+		{"--offline", "--write-baseline", ""},
+		{"--offline", "--write-baseline", "dir/.."},
+	}
+	for _, args := range invalidArgs {
+		var out, errOut bytes.Buffer
+		app := &cliApp{stdout: &out, stderr: &errOut, noColor: true}
+		if code := app.cmdScanWithDeps(args, globalFlags{}, makeDeps()); code != 2 {
+			t.Fatalf("args %v exit=%d stderr=%q, want 2", args, code, errOut.String())
+		}
+	}
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "cli-baseline.json")
+	missingPath := filepath.Join(dir, "missing.json")
+	var out, errOut bytes.Buffer
+	app := &cliApp{stdout: &out, stderr: &errOut, noColor: true}
+	code := app.cmdScanWithDeps([]string{"--offline", "--baseline", missingPath, "--write-baseline", outPath}, globalFlags{JSON: true}, makeDeps())
+	if code != 0 {
+		t.Fatalf("valid baseline flags exit=%d stderr=%s", code, errOut.String())
+	}
+	var brief SecurityBrief
+	if err := json.Unmarshal(out.Bytes(), &brief); err != nil {
+		t.Fatalf("decode cli baseline brief: %v", err)
+	}
+	if brief.Baseline == nil || brief.Baseline.HistoryReason != "baseline_absent" {
+		t.Fatalf("cli baseline result = %+v", brief.Baseline)
+	}
+	if _, present, err := readScanBaselineFile(outPath); err != nil || !present {
+		t.Fatalf("cli did not write baseline: err=%v present=%v", err, present)
+	}
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(dir, "baseline-link.json")
+		if err := os.Symlink(outPath, link); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		if _, err := scanTestRunLocalScan(t, now, scanTestBaselineFacts(now, "cli-baseline-host"),
+			scanOptions{Offline: true, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, BaselinePath: link}, nil, scanTestMachineID); err == nil {
+			t.Fatal("runScan accepted symlink baseline path")
+		}
+	}
+}
+
+func TestScanBaselineRequiredCollectorRecomputation(t *testing.T) {
+	now := scanTestBaselineTime()
+	makeFacts := func(at time.Time) models.SnapshotFacts {
+		f := scanTestBaselineFacts(at, "collector-recompute-host")
+		f.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 443, BindAddress: "0.0.0.0", Process: "nginx", Public: true}}
+		return f
+	}
+	finding := scanTestBaselineFinding("fp-exposure-recompute", analyzer.RuleExposureSensitive, models.CategoryExposure, models.SeverityCritical, 443,
+		map[string]any{"protocol": "tcp", "port": 443})
+	base := scanTestBuildBaseline(t, now, makeFacts(now), []models.Finding{finding}, nil, false, nil, baselineAdvisoryEvaluation{})
+	curr := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute)), []models.Finding{finding}, nil, false, nil, baselineAdvisoryEvaluation{})
+	for i := range base.Findings {
+		base.Findings[i].RequiredCollectors = []string{"firewall", "ports"}
+	}
+	for i := range curr.Findings {
+		curr.Findings[i].RequiredCollectors = []string{"ports", "firewall"}
+	}
+	if comp := compareScanBaseline(base, curr, nil); comp.History != models.BaselineHistoryKnown || comp.Counts.Unchanged != 1 {
+		t.Fatalf("reordered collector list compare = %+v", comp)
+	}
+	curr.Findings[0].RequiredCollectors = []string{"ports"}
+	comp := compareScanBaseline(base, curr, nil)
+	if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "incomplete_collector_coverage" {
+		t.Fatalf("required collector mismatch = %+v", comp)
+	}
+}
+
+func TestScanBaselineOverwriteRejectsCollectorCoverageRegression(t *testing.T) {
+	now := scanTestBaselineTime()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "baseline.json")
+	opts := scanOptions{Offline: true, Top: 0, Timeout: 10 * time.Second, TLSMinVer: tls.VersionTLS12, WriteBaselinePath: path}
+	seedFacts := scanTestBaselineFacts(now, "regress-host", "docker")
+	if _, err := scanTestRunLocalScan(t, now, seedFacts, opts, nil, scanTestMachineID); err != nil {
+		t.Fatalf("seed regression baseline: %v", err)
+	}
+	seedRaw, present, err := readScanBaselineFile(path)
+	if err != nil || !present {
+		t.Fatalf("read seeded baseline: %v present=%v", err, present)
+	}
+	cases := []struct {
+		name   string
+		status string
+		absent bool
+	}{
+		{"skipped", models.CollectorStatusSkipped, false},
+		{"unsupported", models.CollectorStatusUnsupported, false},
+		{"absent", "", true},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			at := now.Add(time.Duration(i+1) * time.Minute)
+			facts := scanTestBaselineFacts(at, "regress-host")
+			if !tc.absent {
+				facts.CollectorReports["docker"] = models.CollectorReport{Status: tc.status}
+			}
+			if _, err := scanTestRunLocalScan(t, at, facts, opts, nil, scanTestMachineID); err == nil || !strings.Contains(err.Error(), "collector coverage regressed") {
+				t.Fatalf("overwrite error = %v, want collector coverage regression refusal", err)
+			}
+			raw, _, err := readScanBaselineFile(path)
+			if err != nil || !bytes.Equal(raw, seedRaw) {
+				t.Fatalf("regressed scan modified authoritative baseline: err=%v", err)
+			}
+		})
+	}
+}
+
+func TestScanBaselineOverwriteRejectsInvalidBundleHistory(t *testing.T) {
+	now := scanTestBaselineTime()
+	pkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	bundle := scanTestParseBundle(t, now.Add(-time.Hour),
+		scanTestBundleAdvisory("CVE-2026-8101", "unrelated", "9.9.9", "Ubuntu:24.04"),
+		scanTestBundleAdvisory("CVE-2026-8102", "unrelated", "9.9.9", "Ubuntu:24.04"))
+	factsAt := func(at time.Time) models.SnapshotFacts {
+		f := scanTestBaselineFacts(at, "bundle-overwrite-host")
+		f.Packages = []models.PackageInfo{pkg}
+		return f
+	}
+	buildAt := func(at time.Time) models.ScanBaseline {
+		return scanTestBuildBaseline(t, at, factsAt(at), nil, []string{"offline_bundle"}, false, bundle,
+			scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+	}
+	base := buildAt(now)
+	if !baselineIsAuthoritative(base) {
+		t.Fatal("valid bundle baseline is not authoritative")
+	}
+	existingRaw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal authoritative baseline: %v", err)
+	}
+	if err := validateBaselineOverwrite(existingRaw, buildAt(now.Add(time.Minute))); err != nil {
+		t.Fatalf("valid overwrite refused: %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*models.ScanBaselineAdvisorySource)
+	}{
+		{"unusable", func(s *models.ScanBaselineAdvisorySource) { s.BundleUsable = 0 }},
+		{"untimestamped", func(s *models.ScanBaselineAdvisorySource) { s.BundleGeneratedAt = nil }},
+		{"missing digest", func(s *models.ScanBaselineAdvisorySource) { s.BundleCoverageDigest = "" }},
+		{"uncovered host ecosystem", func(s *models.ScanBaselineAdvisorySource) { s.BundleEcosystems = []string{"Debian:12"} }},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			curr := buildAt(now.Add(time.Duration(i+1) * time.Minute))
+			mutated := false
+			for j := range curr.AdvisoryHistory.Sources {
+				if curr.AdvisoryHistory.Sources[j].Source == "offline_bundle" {
+					tc.mutate(&curr.AdvisoryHistory.Sources[j])
+					mutated = true
+				}
+			}
+			if !mutated {
+				t.Fatal("offline_bundle source not found")
+			}
+			if baselineIsAuthoritative(curr) {
+				t.Fatal("mutated bundle baseline considered authoritative")
+			}
+			if err := validateBaselineOverwrite(existingRaw, curr); err == nil {
+				t.Fatal("invalid bundle history overwrote authoritative baseline")
+			}
+		})
+	}
+}
+
+func TestScanBaselineMalformedNestedArraysAndCorpusMetadata(t *testing.T) {
+	now := scanTestBaselineTime()
+	pkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	vuln := analyzer.Vulnerability{ID: "CVE-2026-9001", Summary: "nested advisory", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9001", "GHSA-9001"}}
+	bundle := scanTestParseBundle(t, now, scanTestBundleAdvisory("CVE-2026-9001", "openssl", "2.0", "Ubuntu:24.04"))
+	facts := scanTestBaselineFacts(now, "nested-host")
+	facts.Packages = []models.PackageInfo{pkg}
+	finding := scanTestBaselineFinding("fp-nested", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9001")
+	sources := []string{"offline_bundle", "osv"}
+	base := scanTestBuildBaseline(t, now, facts, []models.Finding{finding}, sources, true, bundle,
+		scanTestAdvisoryEval(true, sources, scanTestOSVOutcome(pkg, vuln)))
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal nested baseline: %v", err)
+	}
+	if _, err := parseScanBaselineJSON(raw); err != nil {
+		t.Fatalf("parse valid nested baseline: %v", err)
+	}
+	offlineSource := func(m map[string]any) map[string]any {
+		ah := m["advisory_history"].(map[string]any)
+		for _, item := range ah["sources"].([]any) {
+			src := item.(map[string]any)
+			if src["source"] == "offline_bundle" {
+				return src
+			}
+		}
+		t.Fatal("offline_bundle source not found")
+		return nil
+	}
+	firstFinding := func(m map[string]any) map[string]any {
+		return m["findings"].([]any)[0].(map[string]any)
+	}
+	firstKnown := func(m map[string]any) map[string]any {
+		ah := m["advisory_history"].(map[string]any)
+		return ah["known_advisories"].([]any)[0].(map[string]any)
+	}
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"bundle ids null element", func(m map[string]any) { offlineSource(m)["bundle_advisory_ids"] = []any{nil} }},
+		{"bundle ids blank", func(m map[string]any) { offlineSource(m)["bundle_advisory_ids"] = []any{"  "} }},
+		{"bundle ids null array", func(m map[string]any) { offlineSource(m)["bundle_advisory_ids"] = nil }},
+		{"bundle ecosystems null element", func(m map[string]any) { offlineSource(m)["bundle_ecosystems"] = []any{nil} }},
+		{"bundle ecosystems blank", func(m map[string]any) { offlineSource(m)["bundle_ecosystems"] = []any{""} }},
+		{"aliases null element", func(m map[string]any) { firstKnown(m)["aliases"] = []any{nil} }},
+		{"aliases blank", func(m map[string]any) { firstKnown(m)["aliases"] = []any{"\t"} }},
+		{"cve ids null element", func(m map[string]any) { firstFinding(m)["cve_ids"] = []any{nil} }},
+		{"cve ids blank", func(m map[string]any) { firstFinding(m)["cve_ids"] = []any{" "} }},
+		{"required collectors null element", func(m map[string]any) { firstFinding(m)["required_collectors"] = []any{nil} }},
+		{"required collectors blank", func(m map[string]any) { firstFinding(m)["required_collectors"] = []any{" "} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatalf("unmarshal baseline: %v", err)
+			}
+			tc.mutate(m)
+			mutated, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("marshal mutated baseline: %v", err)
+			}
+			if _, err := parseScanBaselineJSON(mutated); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+				t.Fatalf("parse mutated baseline error = %v, want malformed_baseline", err)
+			}
+		})
+	}
+
+	t.Run("identical digest requires consistent corpus metadata", func(t *testing.T) {
+		corpusBundle := scanTestParseBundle(t, now.Add(-time.Hour),
+			scanTestBundleAdvisory("CVE-2026-9101", "unrelated", "9.9.9", "Ubuntu:24.04"),
+			scanTestBundleAdvisory("CVE-2026-9102", "unrelated", "9.9.9", "Ubuntu:24.04"))
+		bundleFacts := func(at time.Time) models.SnapshotFacts {
+			f := scanTestBaselineFacts(at, "corpus-host")
+			f.Packages = []models.PackageInfo{pkg}
+			return f
+		}
+		buildAt := func(at time.Time) models.ScanBaseline {
+			return scanTestBuildBaseline(t, at, bundleFacts(at), nil, []string{"offline_bundle"}, false, corpusBundle,
+				scanTestAdvisoryEval(false, []string{"offline_bundle"}))
+		}
+		corpusBase := buildAt(now)
+		if comp := compareScanBaseline(corpusBase, buildAt(now.Add(time.Minute)), corpusBundle); comp.History != models.BaselineHistoryKnown {
+			t.Fatalf("consistent bundle compare = %+v", comp)
+		}
+		mutCases := []struct {
+			name   string
+			mutate func(*models.ScanBaselineAdvisorySource)
+		}{
+			{"usable mismatch", func(s *models.ScanBaselineAdvisorySource) { s.BundleUsable = 1 }},
+			{"ecosystem mismatch", func(s *models.ScanBaselineAdvisorySource) { s.BundleEcosystems = []string{"Ubuntu:24.04", "Debian:12"} }},
+			{"advisory ids mismatch", func(s *models.ScanBaselineAdvisorySource) { s.BundleAdvisoryIDs = []string{"CVE-2026-9999"} }},
+			{"advisory ids missing", func(s *models.ScanBaselineAdvisorySource) { s.BundleAdvisoryIDs = nil }},
+		}
+		for i, tc := range mutCases {
+			t.Run(tc.name, func(t *testing.T) {
+				curr := buildAt(now.Add(time.Duration(i+2) * time.Minute))
+				mutated := false
+				for j := range curr.AdvisoryHistory.Sources {
+					if curr.AdvisoryHistory.Sources[j].Source == "offline_bundle" {
+						tc.mutate(&curr.AdvisoryHistory.Sources[j])
+						mutated = true
+					}
+				}
+				if !mutated {
+					t.Fatal("offline_bundle source not found")
+				}
+				comp := compareScanBaseline(corpusBase, curr, corpusBundle)
+				if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "incomparable_advisory_sources" {
+					t.Fatalf("mutated corpus metadata compare = %+v", comp)
+				}
+			})
+		}
+	})
+}
+
+func TestScanBaselineFirewallDefaultAllowNotDeterioration(t *testing.T) {
+	now := scanTestBaselineTime()
+	makeFacts := func(at time.Time, defaultInbound string) models.SnapshotFacts {
+		f := scanTestBaselineFacts(at, "firewall-host")
+		f.Firewall = models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: defaultInbound, Rules: []models.FirewallRule{}}
+		f.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 6379, BindAddress: "0.0.0.0", Process: "redis", Public: true}}
+		return f
+	}
+	sensitive := scanTestBaselineFinding("fp-firewall-6379", analyzer.RuleExposureSensitive, models.CategoryExposure, models.SeverityCritical, 6379,
+		map[string]any{"protocol": "tcp", "port": 6379})
+	base := scanTestBuildBaseline(t, now, makeFacts(now, "allow"), nil, nil, false, nil, baselineAdvisoryEvaluation{})
+	curr := scanTestBuildBaseline(t, now.Add(time.Minute), makeFacts(now.Add(time.Minute), "allow"), []models.Finding{sensitive}, nil, false, nil, baselineAdvisoryEvaluation{})
+	comp := compareScanBaseline(base, curr, nil)
+	if comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "unprovable_regression_cause" {
+		t.Fatalf("unchanged default-allow firewall = %+v, want unprovable_regression_cause", comp)
+	}
+	baseDeny := scanTestBuildBaseline(t, now, makeFacts(now, "deny"), nil, nil, false, nil, baselineAdvisoryEvaluation{})
+	comp = compareScanBaseline(baseDeny, curr, nil)
+	if comp.History != models.BaselineHistoryKnown || comp.Counts.GenuineRegressions != 1 {
+		t.Fatalf("deny to allow firewall transition = %+v, want genuine_regressions", comp)
+	}
+}
+
+func TestScanBaselineToxicDockerRequiresContainerPortOwnership(t *testing.T) {
+	now := scanTestBaselineTime()
+	c1 := models.DockerContainer{ID: "c1", Name: "web", Image: "nginx", State: "running", Privileged: true}
+	c2 := models.DockerContainer{ID: "c2", Name: "other", Image: "redis", State: "running"}
+	finding := scanTestBaselineFinding("fp-toxic-owned", analyzer.RuleToxicPublicDocker, models.CategoryToxicCombo, models.SeverityCritical, 8080,
+		map[string]any{"port": 8080, "protocol": "tcp", "container": "web", "container_id": "c1", "image": "nginx", "privileged": true})
+	cases := []struct {
+		name string
+		port models.ListeningSocket
+	}{
+		{"other container owns port", models.ListeningSocket{Protocol: "tcp", Port: 8080, BindAddress: "0.0.0.0", Public: true, ContainerID: "c2", ContainerName: "other"}},
+		{"host process owns port", models.ListeningSocket{Protocol: "tcp", Port: 8080, BindAddress: "0.0.0.0", Process: "nginx", Public: true}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			at := now.Add(time.Duration(i+1) * time.Minute)
+			facts := scanTestBaselineFacts(at, "ownership-host", "docker")
+			facts.Docker.Containers = []models.DockerContainer{c1, c2}
+			facts.Ports = []models.ListeningSocket{tc.port}
+			bad := scanTestBuildBaseline(t, at, facts, []models.Finding{finding}, nil, false, nil, baselineAdvisoryEvaluation{})
+			if err := validateScanBaselineStructure(bad); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+				t.Fatalf("ownership validation error = %v, want malformed_baseline", err)
+			}
+			validFacts := scanTestBaselineFacts(now, "ownership-host", "docker")
+			validFacts.Docker.Containers = []models.DockerContainer{c1, c2}
+			validFacts.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 8080, BindAddress: "0.0.0.0", Public: true, ContainerID: "c1", ContainerName: "web"}}
+			validBase := scanTestBuildBaseline(t, now, validFacts, nil, nil, false, nil, baselineAdvisoryEvaluation{})
+			if comp := compareScanBaseline(validBase, bad, nil); comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "malformed_baseline" {
+				t.Fatalf("ownership compare = %+v, want malformed_baseline", comp)
+			}
+		})
+	}
+}
+
+func TestScanBaselineEffectiveEcosystemAndCaseKeyRegressions(t *testing.T) {
+	now := scanTestBaselineTime()
+	bundle2204 := scanTestParseBundle(t, now.Add(-time.Hour),
+		scanTestBundleAdvisory("CVE-2026-2204", "openssl", "3.0.2-0ubuntu1", "Ubuntu:22.04"))
+	facts2404 := scanTestBaselineFacts(now, "eco-host")
+	facts2404.Host.Distro = "ubuntu"
+	facts2404.Host.DistroVersion = "24.04"
+	facts2404.Packages = []models.PackageInfo{{Name: "openssl", Version: "3.0.13-0ubuntu3", Arch: "amd64", Ecosystem: "Ubuntu", Manager: "dpkg"}}
+
+	res := buildScanBaseline(scanBaselineBuildInput{
+		Now:              now,
+		Mode:             "local",
+		ObservedHostname: "eco-host",
+		MachineIDRaw:     scanTestMachineID,
+		Facts:            facts2404,
+		Policy:           models.Policy{EnableOSV: true, CertWarnDays: 30, CertHighDays: 7, ComplianceBaseline: models.BaselineStandard},
+		Advisory:         scanTestAdvisoryEval(false, []string{"offline_bundle"}),
+		Bundle:           bundle2204,
+		SourceNames:      []string{"offline_bundle"},
+	})
+	if len(res.Baseline.Inventory.Packages) != 1 || res.Baseline.Inventory.Packages[0].Ecosystem != "Ubuntu:24.04" {
+		t.Fatalf("effective package ecosystem = %+v, want Ubuntu:24.04", res.Baseline.Inventory.Packages)
+	}
+	if baselineIsAuthoritative(res.Baseline) {
+		t.Fatal("Ubuntu 24.04 scan against 22.04-only bundle must not be authoritative")
+	}
+	if comp := compareScanBaseline(res.Baseline, res.Baseline, bundle2204); comp.History != models.BaselineHistoryUnknown || comp.HistoryReason != "incomparable_advisory_sources" {
+		t.Fatalf("Ubuntu 24.04 vs 22.04 bundle compare = %+v, want incomparable_advisory_sources", comp)
+	}
+
+	validFacts := scanTestBaselineFacts(now, "case-host")
+	validFacts.Packages = []models.PackageInfo{{Name: "openssl", Version: "3.0.13-0ubuntu3", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}}
+	validBase := scanTestBuildBaseline(t, now, validFacts, nil, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}))
+	validBase.AdvisoryHistory.KnownAdvisories = []models.ScanBaselineAdvisoryRecord{{
+		ID: "CVE-2026-1001", Package: "openssl", Version: "3.0.13-0ubuntu3", Arch: "amd64", Ecosystem: "Ubuntu:24.04",
+	}}
+	raw, err := json.Marshal(validBase)
+	if err != nil {
+		t.Fatalf("marshal baseline: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("unmarshal baseline: %v", err)
+	}
+	adv := obj["advisory_history"].(map[string]any)
+	known := adv["known_advisories"].([]any)
+	known[0].(map[string]any)["Aliases"] = []any{nil}
+	mutated, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatalf("marshal mutated: %v", err)
+	}
+	if _, err := parseScanBaselineJSON(mutated); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+		t.Fatalf("case-variant Aliases:[null] error = %v, want malformed_baseline", err)
+	}
+
+	machineIDCalls := 0
+	_, err = runScan(context.Background(), scanOptions{Offline: true, Top: 3, Timeout: 5 * time.Second}, scanDeps{
+		localOS: "linux",
+		now:     func() time.Time { return now },
+		collectLocal: func(_ context.Context, _ collectors.Options) models.SnapshotFacts {
+			return scanTestBaselineFacts(now, "no-baseline-host")
+		},
+		readMachineID: func() string {
+			machineIDCalls++
+			return scanTestMachineID
+		},
+	})
+	if err != nil {
+		t.Fatalf("runScan without baseline flags: %v", err)
+	}
+	if machineIDCalls != 0 {
+		t.Fatalf("readMachineID called %d times without baseline flags, want 0", machineIDCalls)
+	}
+
+	script := buildRemoteScanScriptWithOptions(false, true)
+	if !strings.Contains(script, "cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || true; printf '\\n'; printf '%s\\n' '===VF_SECTION:OS_RELEASE==='") {
+		t.Fatalf("remote scan script missing newline after fallback machine-id: %s", script)
+	}
+	if !strings.Contains(script, "cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || true; printf '\\n'; printf '%s\\n' '===VF_AGENT_JSON==='") {
+		t.Fatalf("remote scan script missing newline after agent machine-id: %s", script)
+	}
+
+	// Duplicate keys and non-canonical case keys must be rejected across the entire JSON document.
+	dupJSON := strings.Replace(string(raw), `"status":"complete"`, `"status":"failed","Status":"complete"`, 1)
+	if _, err := parseScanBaselineJSON([]byte(dupJSON)); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+		t.Fatalf("case-shadow Status override error = %v, want malformed_baseline", err)
+	}
+	repeatKeyJSON := strings.Replace(string(raw), `"known_advisories":[`, `"known_advisories":[{"id":"CVE-1","package":"x","aliases":[null]}],"known_advisories":[`, 1)
+	if _, err := parseScanBaselineJSON([]byte(repeatKeyJSON)); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+		t.Fatalf("duplicate known_advisories key error = %v, want malformed_baseline", err)
+	}
+
+	// Literal "*" bundle ecosystem must not behave like empty wildcard ecosystem.
+	starBundle := scanTestParseBundle(t, now.Add(-time.Hour),
+		scanTestBundleAdvisory("CVE-2026-STAR", "openssl", "3.0.13-0ubuntu3", "*"))
+	emptyEcoBundle := scanTestParseBundle(t, now.Add(-time.Hour),
+		scanTestBundleAdvisory("CVE-2026-STAR", "openssl", "3.0.13-0ubuntu3", ""))
+	starMeta := analyzeOfflineBundleMetadata(starBundle)
+	emptyMeta := analyzeOfflineBundleMetadata(emptyEcoBundle)
+	if starMeta.CoverageDigest == emptyMeta.CoverageDigest {
+		t.Fatal("literal '*' and empty ecosystem produced identical bundle digest")
+	}
+	if bundleEcosystemCovers(starMeta.Ecosystems, "Ubuntu:24.04") {
+		t.Fatalf("literal '*' ecosystem must not cover Ubuntu:24.04: %+v", starMeta.Ecosystems)
+	}
+	if !bundleEcosystemCovers(emptyMeta.Ecosystems, "Ubuntu:24.04") {
+		t.Fatalf("empty wildcard ecosystem must cover Ubuntu:24.04: %+v", emptyMeta.Ecosystems)
+	}
+
+	// Missing arch on advisory/finding must not match amd64 inventory during structural validation.
+	archMismatch := validBase
+	archMismatch.AdvisoryHistory.KnownAdvisories = []models.ScanBaselineAdvisoryRecord{{
+		ID: "CVE-2026-1001", Package: "openssl", Version: "3.0.13-0ubuntu3", Arch: "", Ecosystem: "Ubuntu:24.04",
+	}}
+	if err := validateScanBaselineStructure(archMismatch); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+		t.Fatalf("missing arch mismatch error = %v, want malformed_baseline", err)
+	}
+
+	// Empty raw ecosystem on dpkg host package CVE finding must normalize to effective Ubuntu:24.04 ecosystem.
+	dpkgFacts := scanTestBaselineFacts(now, "dpkg-eco-host")
+	dpkgFacts.Host.Distro = "ubuntu"
+	dpkgFacts.Host.DistroVersion = "24.04"
+	dpkgFacts.Packages = []models.PackageInfo{{Name: "openssl", Version: "3.0.13-0ubuntu3", Arch: "amd64", Ecosystem: "", Manager: "dpkg"}}
+	dpkgFinding := scanTestBaselineFinding("fp-dpkg-cve", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "3.0.13-0ubuntu3", "arch": "amd64", "ecosystem": ""})
+	dpkgFinding.CVEIDs = []string{"CVE-2026-5555"}
+	dpkgEval := baselineAdvisoryEvaluation{
+		Called: true,
+		Report: analyzer.OSVBatchReport{
+			OSVEvaluated: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{{
+				Name: "openssl", Version: "3.0.13-0ubuntu3", Arch: "amd64", Ecosystem: "Ubuntu:24.04",
+				Vulns: []analyzer.Vulnerability{{ID: "CVE-2026-5555", Severity: models.SeverityHigh}},
+			}},
+		},
+	}
+	dpkgRes := buildScanBaseline(scanBaselineBuildInput{
+		Now: now, Mode: "local", ObservedHostname: "dpkg-eco-host", MachineIDRaw: scanTestMachineID,
+		Facts: dpkgFacts, Findings: []models.Finding{dpkgFinding},
+		Policy:      models.Policy{EnableOSV: true, CertWarnDays: 30, CertHighDays: 7, ComplianceBaseline: models.BaselineStandard},
+		Advisory:    dpkgEval,
+		SourceNames: []string{"osv"},
+		LiveOSV:     true,
+	})
+	if err := validateScanBaselineStructure(dpkgRes.Baseline); err != nil {
+		t.Fatalf("dpkg empty raw ecosystem baseline failed validation: %v", err)
+	}
+	if len(dpkgRes.Baseline.Findings) != 1 || dpkgRes.Baseline.Findings[0].Ecosystem != "Ubuntu:24.04" {
+		t.Fatalf("dpkg finding ecosystem = %+v, want Ubuntu:24.04", dpkgRes.Baseline.Findings)
+	}
+
+	// Unicode case-folding key (U+017F long s) must be rejected.
+	longSJSON := strings.Replace(string(raw), `"status":"complete"`, `"status":"failed","\u017ftatus":"complete"`, 1)
+	if _, err := parseScanBaselineJSON([]byte(longSJSON)); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+		t.Fatalf("unicode fold key error = %v, want malformed_baseline", err)
+	}
+
+	// Stored wildcard "*" vs "literal:*" must not collapse during bundle comparability checks.
+	if baselineBundleEcosystemsEqual([]string{"*"}, []string{"literal:*"}) {
+		t.Fatal("stored '*' and 'literal:*' must not be considered equal")
+	}
+
+	// Missing or null container posture boolean must be rejected by strict JSON parsing.
+	containerFacts := scanTestBaselineFacts(now, "container-bool-host", "docker")
+	containerFacts.Docker.Containers = []models.DockerContainer{{ID: "c1", Name: "web", Image: "nginx", State: "running"}}
+	containerBase := scanTestBuildBaseline(t, now, containerFacts, nil, nil, false, nil, baselineAdvisoryEvaluation{})
+	containerRaw, err := json.Marshal(containerBase)
+	if err != nil {
+		t.Fatalf("marshal container baseline: %v", err)
+	}
+	var cObj map[string]any
+	if err := json.Unmarshal(containerRaw, &cObj); err != nil {
+		t.Fatalf("unmarshal container baseline: %v", err)
+	}
+	cList := cObj["inventory"].(map[string]any)["containers"].([]any)
+	delete(cList[0].(map[string]any), "privileged")
+	missingBoolRaw, err := json.Marshal(cObj)
+	if err != nil {
+		t.Fatalf("marshal missing bool: %v", err)
+	}
+	if _, err := parseScanBaselineJSON(missingBoolRaw); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+		t.Fatalf("missing container privileged boolean error = %v, want malformed_baseline", err)
 	}
 }

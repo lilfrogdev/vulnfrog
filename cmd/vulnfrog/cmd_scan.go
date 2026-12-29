@@ -29,17 +29,20 @@ const maxBundleBytes = 64 << 20
 type scanOptions struct {
 	Target, BundlePath, SSHIdentity, PolicyFile string
 	Policy                                      *models.Policy
+	BaselinePath, WriteBaselinePath             string
 	Offline, UseSudo                            bool
 	Top, SSHPort                                int
 	Timeout                                     time.Duration
 	TLSMinVer                                   uint16
 }
 type scanDeps struct {
-	localOS      string
-	collectLocal func(ctx context.Context, opts collectors.Options) models.SnapshotFacts
-	collectSSH   func(ctx context.Context, opts scanSSHOptions) (models.SnapshotFacts, []string, error)
-	osvFactory   func(tlsMinVer uint16, bundle *analyzer.OfflineBundle, airgap bool, timeout time.Duration) analyzer.OSVQuerier
-	now          func() time.Time
+	localOS                string
+	collectLocal           func(ctx context.Context, opts collectors.Options) models.SnapshotFacts
+	collectSSH             func(ctx context.Context, opts scanSSHOptions) (models.SnapshotFacts, []string, error)
+	collectSSHWithIdentity func(ctx context.Context, opts scanSSHOptions) (models.SnapshotFacts, []string, remoteHostIdentity, error)
+	osvFactory             func(tlsMinVer uint16, bundle *analyzer.OfflineBundle, airgap bool, timeout time.Duration) analyzer.OSVQuerier
+	readMachineID          func() string
+	now                    func() time.Time
 }
 
 func (a *cliApp) cmdScan(args []string, g globalFlags) int {
@@ -50,13 +53,17 @@ func (a *cliApp) cmdScanWithDeps(args []string, g globalFlags, deps scanDeps) in
 	offline, bundlePath, top := p.fs.Bool("offline", false, "disable OSV network lookups"), p.fs.String("bundle", "", "path to offline advisory bundle (.json or .tar.gz)"), p.fs.Int("top", 3, "maximum risks to display in brief (0 shows all)")
 	sshPort, sshIdentity, useSudo, timeout := p.fs.Int("ssh-port", 22, "SSH port for remote target"), p.fs.String("ssh-identity", "", "SSH private key path for remote target"), p.fs.Bool("sudo", false, "use sudo -n on remote target for richer socket/firewall/sshd reads"), p.fs.Duration("timeout", 45*time.Second, "overall scan timeout")
 	policyFile := p.fs.String("policy-file", "", "scan policy YAML/JSON file")
+	baselinePath := p.fs.String("baseline", "", "previous scan baseline JSON file for comparison")
+	writeBaselinePath := p.fs.String("write-baseline", "", "write a host-bound scan baseline JSON artifact")
 	pos, code, ok := p.parse(args)
 	if !ok {
 		return code
 	}
-	sshFlagSet := false
+	sshFlagSet, baselineSet, writeBaselineSet := false, false, false
 	p.fs.Visit(func(f *flag.Flag) {
 		sshFlagSet = sshFlagSet || f.Name == "ssh-port" || f.Name == "ssh-identity" || f.Name == "sudo"
+		baselineSet = baselineSet || f.Name == "baseline"
+		writeBaselineSet = writeBaselineSet || f.Name == "write-baseline"
 	})
 	if len(pos) > 1 {
 		return a.usagef("usage: vulnfrog scan [user@host] [flags]")
@@ -64,6 +71,16 @@ func (a *cliApp) cmdScanWithDeps(args []string, g globalFlags, deps scanDeps) in
 		return a.usagef("--top must be >= 0 and --timeout must be positive")
 	} else if len(pos) == 0 && sshFlagSet {
 		return a.usagef("--ssh-port, --ssh-identity, and --sudo require a remote user@host target")
+	}
+	if baselineSet {
+		if err := validateScanBaselinePath(*baselinePath); err != nil {
+			return a.usagef("--baseline: %v", err)
+		}
+	}
+	if writeBaselineSet {
+		if err := validateScanBaselinePath(*writeBaselinePath); err != nil {
+			return a.usagef("--write-baseline: %v", err)
+		}
 	}
 	var policy *models.Policy
 	if *policyFile != "" {
@@ -99,7 +116,7 @@ func (a *cliApp) cmdScanWithDeps(args []string, g globalFlags, deps scanDeps) in
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	brief, err := runScan(ctx, scanOptions{Target: target, Offline: *offline, BundlePath: *bundlePath, Top: *top, SSHPort: *sshPort, SSHIdentity: *sshIdentity, UseSudo: *useSudo, Timeout: *timeout, TLSMinVer: tlsMinVer, Policy: policy}, deps)
+	brief, err := runScan(ctx, scanOptions{Target: target, Offline: *offline, BundlePath: *bundlePath, Top: *top, SSHPort: *sshPort, SSHIdentity: *sshIdentity, UseSudo: *useSudo, Timeout: *timeout, TLSMinVer: tlsMinVer, Policy: policy, BaselinePath: *baselinePath, WriteBaselinePath: *writeBaselinePath}, deps)
 	if err != nil {
 		return a.errf("scan: %v", err)
 	} else if g.JSON {
@@ -256,6 +273,25 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	baselinePath := opts.BaselinePath
+	var baselineRaw []byte
+	baselinePresent := false
+	if strings.TrimSpace(baselinePath) != "" {
+		if err := validateScanBaselinePath(baselinePath); err != nil {
+			return SecurityBrief{}, fmt.Errorf("baseline: %w", err)
+		}
+		raw, exists, err := readScanBaselineFile(baselinePath)
+		if err != nil {
+			return SecurityBrief{}, fmt.Errorf("read baseline: %w", err)
+		}
+		baselineRaw, baselinePresent = raw, exists
+	}
+	writeBaselinePath := opts.WriteBaselinePath
+	if strings.TrimSpace(writeBaselinePath) != "" {
+		if err := validateScanBaselinePath(writeBaselinePath); err != nil {
+			return SecurityBrief{}, fmt.Errorf("write baseline: %w", err)
+		}
+	}
 	if path := strings.TrimSpace(opts.BundlePath); path != "" {
 		var err error
 		if bundle, err = loadScanBundle(ctx, path); err != nil {
@@ -266,7 +302,9 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 	if enableOSV {
 		osvBudget = min(timeout/3, 15*time.Second)
 	}
+	needBaseline := strings.TrimSpace(opts.BaselinePath) != "" || strings.TrimSpace(opts.WriteBaselinePath) != ""
 	mode, facts, notes := "local", models.SnapshotFacts{}, []string(nil)
+	observedHostname, machineIDRaw := "", ""
 	collectCtx, cancelCollect := context.WithTimeout(ctx, max(timeout-osvBudget, time.Second))
 	defer cancelCollect()
 	if opts.Target == "" {
@@ -274,14 +312,32 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 			deps.collectLocal = collectors.CollectAll
 		}
 		facts = deps.collectLocal(collectCtx, collectors.Options{CommandTimeout: max(min(8*time.Second, timeout/2), time.Second)})
+		observedHostname = strings.TrimSpace(facts.Host.Hostname)
+		if needBaseline {
+			if deps.readMachineID != nil {
+				machineIDRaw = deps.readMachineID()
+			} else {
+				machineIDRaw = readLocalMachineID()
+			}
+		}
 		notes = append(notes, normalizeScanFacts(&facts)...)
 	} else {
-		sshOpts := scanSSHOptions{Target: opts.Target, Port: opts.SSHPort, Identity: opts.SSHIdentity, UseSudo: opts.UseSudo, Timeout: timeout}
+		sshOpts := scanSSHOptions{Target: opts.Target, Port: opts.SSHPort, Identity: opts.SSHIdentity, UseSudo: opts.UseSudo, IncludeMachineID: needBaseline, Timeout: timeout}
 		var err error
-		if mode = "ssh"; deps.collectSSH == nil {
-			facts, notes, err = collectRemoteSSH(collectCtx, sshOpts, nil)
-		} else {
+		if mode = "ssh"; needBaseline && deps.collectSSHWithIdentity != nil {
+			var identity remoteHostIdentity
+			facts, notes, identity, err = deps.collectSSHWithIdentity(collectCtx, sshOpts)
+			observedHostname, machineIDRaw = identity.ObservedHostname, identity.MachineIDRaw
+		} else if deps.collectSSH != nil {
 			facts, notes, err = deps.collectSSH(collectCtx, sshOpts)
+		} else if !needBaseline && deps.collectSSHWithIdentity != nil {
+			facts, notes, _, err = deps.collectSSHWithIdentity(collectCtx, sshOpts)
+		} else if needBaseline {
+			var identity remoteHostIdentity
+			facts, notes, identity, err = collectRemoteSSHWithIdentity(collectCtx, sshOpts, nil)
+			observedHostname, machineIDRaw = identity.ObservedHostname, identity.MachineIDRaw
+		} else {
+			facts, notes, err = collectRemoteSSH(collectCtx, sshOpts, nil)
 		}
 		if err != nil {
 			return SecurityBrief{}, fmt.Errorf("collect remote host: %w", err)
@@ -295,15 +351,35 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 		return SecurityBrief{}, errors.New("no host security evidence collected")
 	}
 	advisories, osvQuerier := "offline", analyzer.OSVQuerier(nil)
+	var recorder *baselineOSVRecorder
+	sourceNames := []string(nil)
+	liveOSV := false
+	trackBaseline := strings.TrimSpace(baselinePath) != "" || strings.TrimSpace(writeBaselinePath) != ""
 	if enableOSV {
 		if deps.osvFactory == nil {
 			deps.osvFactory = defaultScanOSVFactory(nil)
 		}
-		osvQuerier, advisories = deps.osvFactory(opts.TLSMinVer, bundle, opts.Offline, osvBudget), "osv"
+		liveOSV = !opts.Offline
+		querier := deps.osvFactory(opts.TLSMinVer, bundle, opts.Offline, osvBudget)
+		if querier != nil {
+			if trackBaseline {
+				recorder = newBaselineOSVRecorder(querier, bundle, liveOSV)
+				osvQuerier = recorder
+			} else {
+				osvQuerier = querier
+			}
+		}
+		advisories = "osv"
 		if opts.Offline {
 			advisories = "bundle"
+			if bundle != nil {
+				sourceNames = []string{"offline_bundle"}
+			}
 		} else if bundle != nil {
 			advisories = "bundle+osv"
+			sourceNames = []string{"offline_bundle", "osv"}
+		} else {
+			sourceNames = []string{"osv"}
 		}
 	}
 	sysHost, _ := os.Hostname()
@@ -342,11 +418,86 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 		analysis.PostureScore = analyzer.ComputePostureScoreForSnapshot(analysis.Findings, &snap)
 	}
 	host.PostureScore, host.FindingCounts = analysis.PostureScore, analysis.FindingCounts
+	advEval := baselineAdvisoryEvaluation{}
+	if recorder != nil {
+		advEval = recorder.evaluation()
+	}
+	var currentBaseline models.ScanBaseline
+	var buildResult scanBaselineBuildResult
+	if trackBaseline {
+		buildResult = buildScanBaseline(scanBaselineBuildInput{
+			Now: now, Mode: mode, HostID: host.ID, ObservedHostname: observedHostname, MachineIDRaw: machineIDRaw,
+			SSHTarget: opts.Target, SSHPort: opts.SSHPort, Facts: facts, Findings: analysis.Findings,
+			Policy: policy, Advisory: advEval, Bundle: bundle, SourceNames: sourceNames, LiveOSV: liveOSV,
+		})
+		currentBaseline = buildResult.Baseline
+	}
+	var baselineComparison *models.ScanBaselineComparison
+	if strings.TrimSpace(baselinePath) != "" {
+		comp := models.ScanBaselineComparison{History: models.BaselineHistoryUnknown, BaselinePath: baselinePath}
+		if !baselinePresent {
+			comp.HistoryReason = "baseline_absent"
+		} else if parsedBase, parseErr := parseScanBaselineJSON(baselineRaw); parseErr != nil {
+			comp.HistoryReason = baselineFailureReason(parseErr)
+		} else {
+			if !parsedBase.CreatedAt.IsZero() {
+				t := parsedBase.CreatedAt
+				comp.BaselineCreatedAt = &t
+			}
+			if buildResult.IssueReason != "" {
+				comp = compareScanBaselineWithBuildIssue(parsedBase, currentBaseline, bundle, buildResult.IssueReason)
+			} else {
+				comp = compareScanBaseline(parsedBase, currentBaseline, bundle)
+			}
+			comp.BaselinePath = baselinePath
+			if comp.BaselineCreatedAt == nil && !parsedBase.CreatedAt.IsZero() {
+				t := parsedBase.CreatedAt
+				comp.BaselineCreatedAt = &t
+			}
+		}
+		baselineComparison = &comp
+	}
+	if strings.TrimSpace(writeBaselinePath) != "" {
+		raw, err := json.MarshalIndent(currentBaseline, "", "  ")
+		if err != nil {
+			return SecurityBrief{}, fmt.Errorf("encode baseline: %w", err)
+		}
+		raw = append(raw, '\n')
+		if err := writeScanBaselineFile(writeBaselinePath, raw, func(existing []byte) error {
+			return validateBaselineOverwrite(existing, currentBaseline)
+		}); err != nil {
+			return SecurityBrief{}, fmt.Errorf("write baseline: %w", err)
+		}
+	}
 	graphOpts := analyzer.GraphOptions{Now: now}
 	if bundle != nil {
 		graphOpts.IsKEV, graphOpts.EPSSScore = func(id string) bool { _, ok := bundle.LookupKEV(id); return ok }, func(id string) float64 { s, _, _ := bundle.LookupEPSS(id); return s }
 	}
-	return BuildSecurityBrief(SecurityBriefInput{Hostname: hostname, Target: opts.Target, Mode: mode, SSHPort: opts.SSHPort, SSHIdentity: opts.SSHIdentity, Offline: opts.Offline, Advisories: advisories, CollectedAt: now, Facts: facts, Analysis: analysis, Explanation: analyzer.BuildHostRiskExplanation(analyzer.GraphHostInput{Host: host, Snapshot: &snap, Findings: analysis.Findings}, graphOpts), TopN: opts.Top, Notes: notes}), nil
+	return BuildSecurityBrief(SecurityBriefInput{Hostname: hostname, Target: opts.Target, Mode: mode, SSHPort: opts.SSHPort, SSHIdentity: opts.SSHIdentity, Offline: opts.Offline, Advisories: advisories, CollectedAt: now, Facts: facts, Analysis: analysis, Explanation: analyzer.BuildHostRiskExplanation(analyzer.GraphHostInput{Host: host, Snapshot: &snap, Findings: analysis.Findings}, graphOpts), TopN: opts.Top, Notes: notes, Baseline: baselineComparison}), nil
+}
+
+func readLocalMachineID() string {
+	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(file, 4096))
+		_ = file.Close()
+		if readErr != nil {
+			continue
+		}
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }
 func enrichFindingsFromBundle(findings []models.Finding, bundle *analyzer.OfflineBundle) {
 	if bundle == nil {

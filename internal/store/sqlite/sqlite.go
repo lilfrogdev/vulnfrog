@@ -767,6 +767,9 @@ func (s *SQLiteStore) GetHost(ctx context.Context, workspaceID, hostID string) (
 	if err != nil {
 		return nil, err
 	}
+	if err := attachSingleHostTagSources(ctx, s.reader(), &h); err != nil {
+		return nil, err
+	}
 	return &h, nil
 }
 
@@ -778,6 +781,9 @@ func (s *SQLiteStore) GetHostByAgentTokenHash(ctx context.Context, tokenHash str
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := attachSingleHostTagSources(ctx, s.reader(), &h); err != nil {
 		return nil, err
 	}
 	return &h, nil
@@ -843,6 +849,12 @@ func (s *SQLiteStore) listHosts(ctx context.Context, workspaceID string, suffix 
 		hosts = append(hosts, h)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := attachHostTagSources(ctx, s.reader(), workspaceID, hosts); err != nil {
 		return nil, err
 	}
 	return hosts, nil
@@ -1181,22 +1193,110 @@ func sortedTagKeys(tags map[string]string) []string {
 }
 
 func loadHostTags(ctx context.Context, q querier, workspaceID, hostID string) (map[string]string, error) {
+	tags, _, err := loadHostTagsWithSources(ctx, q, workspaceID, hostID)
+	return tags, err
+}
+
+func loadHostTagsWithSources(ctx context.Context, q querier, workspaceID, hostID string) (map[string]string, map[string]string, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT key, value FROM host_tags WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID)
+		`SELECT key, value, source FROM host_tags WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 
 	tags := map[string]string{}
+	var sources map[string]string
 	for rows.Next() {
-		var key, value string
-		if err := rows.Scan(&key, &value); err != nil {
-			return nil, err
+		var key, value, source string
+		if err := rows.Scan(&key, &value, &source); err != nil {
+			return nil, nil, err
 		}
 		tags[key] = value
+		if source == models.TagSourceServer || source == models.TagSourceAgent {
+			if sources == nil {
+				sources = map[string]string{}
+			}
+			sources[key] = source
+		}
 	}
-	return tags, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return tags, sources, nil
+}
+
+func attachHostTagSources(ctx context.Context, q querier, workspaceID string, hosts []models.Host) error {
+	taggedIDs := make([]string, 0)
+	seen := make(map[string]struct{})
+	for i := range hosts {
+		if len(hosts[i].Tags) == 0 {
+			continue
+		}
+		if _, ok := seen[hosts[i].ID]; ok {
+			continue
+		}
+		seen[hosts[i].ID] = struct{}{}
+		taggedIDs = append(taggedIDs, hosts[i].ID)
+	}
+	// Empty guard: forHostBatches with nil IDs runs an unfiltered query.
+	if len(taggedIDs) == 0 {
+		return nil
+	}
+	byID := make(map[string][]int, len(taggedIDs))
+	for i := range hosts {
+		if len(hosts[i].Tags) == 0 {
+			continue
+		}
+		byID[hosts[i].ID] = append(byID[hosts[i].ID], i)
+	}
+	return forHostBatches(taggedIDs, "host_id", func(filter string, args []any) error {
+		queryArgs := make([]any, 0, len(args)+1)
+		queryArgs = append(queryArgs, workspaceID)
+		queryArgs = append(queryArgs, args...)
+		rows, err := q.QueryContext(ctx,
+			`SELECT host_id, key, value, source FROM host_tags WHERE workspace_id = ?`+filter, queryArgs...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var hostID, key, value, source string
+			if err := rows.Scan(&hostID, &key, &value, &source); err != nil {
+				rows.Close()
+				return err
+			}
+			if source != models.TagSourceServer && source != models.TagSourceAgent {
+				continue
+			}
+			for _, idx := range byID[hostID] {
+				tagVal, ok := hosts[idx].Tags[key]
+				if !ok || tagVal != value {
+					continue
+				}
+				if hosts[idx].TagSources == nil {
+					hosts[idx].TagSources = make(map[string]string)
+				}
+				hosts[idx].TagSources[key] = source
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		return rows.Close()
+	})
+}
+
+func attachSingleHostTagSources(ctx context.Context, q querier, h *models.Host) error {
+	if h == nil || len(h.Tags) == 0 {
+		return nil
+	}
+	batch := []models.Host{*h}
+	if err := attachHostTagSources(ctx, q, h.WorkspaceID, batch); err != nil {
+		return err
+	}
+	h.TagSources = batch[0].TagSources
+	return nil
 }
 
 func (s *SQLiteStore) UpdateHostHeartbeat(ctx context.Context, workspaceID, hostID string, at time.Time, status models.HostStatus) error {
@@ -2402,6 +2502,9 @@ func (s *SQLiteStore) CommitHostComplianceIfRevision(ctx context.Context, worksp
 	if current.Revision != expectedRevision {
 		return nil, nil, store.ErrStaleRevision
 	}
+	if err := attachSingleHostTagSources(ctx, tx, &current); err != nil {
+		return nil, nil, err
+	}
 	persisted, notifications, err := syncHostFindingsWithSignalsCategoryTx(ctx, tx, workspaceID, hostID, findings, now, true, false, models.CategoryCompliance)
 	if err != nil {
 		return nil, nil, err
@@ -2822,6 +2925,9 @@ func (s *SQLiteStore) ResolveFinding(ctx context.Context, workspaceID, findingID
 	hrow := tx.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, f.HostID)
 	h, err := scanHost(hrow)
 	if err == nil {
+		if err := attachSingleHostTagSources(ctx, tx, &h); err != nil {
+			return nil, nil, err
+		}
 		host = &h
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, err
@@ -2858,6 +2964,9 @@ func (s *SQLiteStore) ResolveStaleHostFindings(ctx context.Context, workspaceID,
 	}
 	if current.Revision != expectedRevision {
 		return 0, nil, store.ErrStaleRevision
+	}
+	if err := attachSingleHostTagSources(ctx, tx, &current); err != nil {
+		return 0, nil, err
 	}
 	var newestCollected string
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(collected_at), '') FROM snapshots WHERE workspace_id = ? AND host_id = ?`, workspaceID, hostID).Scan(&newestCollected); err != nil {
