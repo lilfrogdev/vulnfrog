@@ -1,6 +1,9 @@
 package cases
 
 import (
+	"strings"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -76,6 +79,25 @@ func (u *uniqueCanonicalField) add(raw string) {
 	}
 	value := canonicalText(raw)
 	if value == "" {
+		return
+	}
+	if !u.set {
+		u.value = value
+		u.set = true
+		return
+	}
+	if u.value != value {
+		u.ambiguous = true
+	}
+}
+
+func (u *uniqueCanonicalField) addStrict(raw string) {
+	if u.ambiguous {
+		return
+	}
+	value := canonicalText(raw)
+	if value == "" {
+		u.ambiguous = true
 		return
 	}
 	if !u.set {
@@ -320,6 +342,10 @@ func (idx *snapshotIndex) hasUnattributedContainerPackages() bool {
 }
 
 func (idx *snapshotIndex) resolveHostPackageMetadata(pkgName string) (ecosystem, manager, arch string) {
+	return idx.resolveHostPackageMetadataWithCase(pkgName, false)
+}
+
+func (idx *snapshotIndex) resolveHostPackageMetadataWithCase(pkgName string, caseSensitive bool) (ecosystem, manager, arch string) {
 	if idx == nil {
 		return "", "", ""
 	}
@@ -327,15 +353,23 @@ func (idx *snapshotIndex) resolveHostPackageMetadata(pkgName string) (ecosystem,
 	if name == "" {
 		return "", "", ""
 	}
+	exactName := strings.TrimSpace(pkgName)
+	cacheKey := name
+	if caseSensitive {
+		cacheKey = "exact:" + exactName
+	}
 	if idx.hostPackageMeta != nil {
-		if meta, ok := idx.hostPackageMeta[name]; ok {
+		if meta, ok := idx.hostPackageMeta[cacheKey]; ok {
 			return meta.ecosystem, meta.manager, meta.arch
 		}
 	}
 	var ecosystems, managers, archs []string
 	for _, i := range idx.hostPackageIndices(name) {
 		pkg := idx.facts.Packages[i]
-		ecosystems = append(ecosystems, pkg.Ecosystem)
+		if caseSensitive && strings.TrimSpace(pkg.Name) != exactName {
+			continue
+		}
+		ecosystems = append(ecosystems, analyzer.NormalizeHostPackageEcosystem(pkg, idx.facts.Host))
 		managers = append(managers, pkg.Manager)
 		archs = append(archs, pkg.Arch)
 	}
@@ -343,16 +377,24 @@ func (idx *snapshotIndex) resolveHostPackageMetadata(pkgName string) (ecosystem,
 	if value, ok := uniqueNonEmpty(ecosystems); ok {
 		meta.ecosystem = value
 	}
-	if value, ok := uniqueNonEmpty(managers); ok {
+	var mgrField uniqueCanonicalField
+	for _, m := range managers {
+		mgrField.addStrict(m)
+	}
+	if value := mgrField.result(); value != "" {
 		meta.manager = value
 	}
-	if value, ok := uniqueNonEmpty(archs); ok {
+	var archField uniqueCanonicalField
+	for _, a := range archs {
+		archField.addStrict(a)
+	}
+	if value := archField.result(); value != "" {
 		meta.arch = value
 	}
 	if idx.hostPackageMeta == nil {
 		idx.hostPackageMeta = make(map[string]hostPackageMeta)
 	}
-	idx.hostPackageMeta[name] = meta
+	idx.hostPackageMeta[cacheKey] = meta
 	return meta.ecosystem, meta.manager, meta.arch
 }
 
@@ -508,22 +550,29 @@ func (idx *snapshotIndex) containerImageMetadata(key containerLookupKey) contain
 }
 
 func (idx *snapshotIndex) resolveContainerPackageMetadata(pkgName, imageID, containerID, containerName string) (ecosystem, manager, arch string) {
+	return idx.resolveContainerPackageMetadataWithCase(pkgName, imageID, containerID, containerName, false)
+}
+
+func (idx *snapshotIndex) resolveContainerPackageMetadataWithCase(pkgName, imageID, containerID, containerName string, caseSensitive bool) (ecosystem, manager, arch string) {
 	if idx == nil {
 		return "", "", ""
 	}
+	exactName := strings.TrimSpace(pkgName)
 	name := canonicalText(pkgName)
 	lookup := idx.normalizeContainerLookupKey(newContainerLookupKey(imageID, containerID, containerName))
 	if name == "" || (lookup.containerID == "" && lookup.containerName == "" && lookup.image == "") {
 		return "", "", ""
 	}
-	metaKey := containerPackageMetaKey{
-		pkgName:       name,
-		image:         lookup.image,
-		containerID:   lookup.containerID,
-		containerName: lookup.containerName,
-	}
-	if cached, ok := idx.containerPackageMetaCache[metaKey]; ok {
-		return cached.ecosystem, cached.manager, cached.arch
+	if !caseSensitive {
+		metaKey := containerPackageMetaKey{
+			pkgName:       name,
+			image:         lookup.image,
+			containerID:   lookup.containerID,
+			containerName: lookup.containerName,
+		}
+		if cached, ok := idx.containerPackageMetaCache[metaKey]; ok {
+			return cached.ecosystem, cached.manager, cached.arch
+		}
 	}
 	matched := idx.containerMatcherForNormalized(lookup)
 	idx.ensureContainerIdentityPackages()
@@ -531,9 +580,12 @@ func (idx *snapshotIndex) resolveContainerPackageMetadata(pkgName, imageID, cont
 	visit := func(indices []int) bool {
 		for _, i := range indices {
 			pkg := idx.facts.ContainerPackages[i]
+			if caseSensitive && strings.TrimSpace(pkg.Name) != exactName {
+				continue
+			}
 			eco.add(pkg.Ecosystem)
-			mgr.add(pkg.Manager)
-			archField.add(pkg.Arch)
+			mgr.addStrict(pkg.Manager)
+			archField.addStrict(pkg.Arch)
 			if eco.ambiguous && mgr.ambiguous && archField.ambiguous {
 				return true
 			}
@@ -565,10 +617,17 @@ func (idx *snapshotIndex) resolveContainerPackageMetadata(pkgName, imageID, cont
 		visit(idx.containerPackagesByImagePkg[containerIdentityPkgKey{identity: lookup.image, pkgName: name}])
 	}
 	meta := containerPackageMeta{ecosystem: eco.result(), manager: mgr.result(), arch: archField.result()}
-	if idx.containerPackageMetaCache == nil {
-		idx.containerPackageMetaCache = make(map[containerPackageMetaKey]containerPackageMeta)
+	if !caseSensitive {
+		if idx.containerPackageMetaCache == nil {
+			idx.containerPackageMetaCache = make(map[containerPackageMetaKey]containerPackageMeta)
+		}
+		idx.containerPackageMetaCache[containerPackageMetaKey{
+			pkgName:       name,
+			image:         lookup.image,
+			containerID:   lookup.containerID,
+			containerName: lookup.containerName,
+		}] = meta
 	}
-	idx.containerPackageMetaCache[metaKey] = meta
 	return meta.ecosystem, meta.manager, meta.arch
 }
 

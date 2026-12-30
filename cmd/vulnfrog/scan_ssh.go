@@ -30,6 +30,7 @@ type scanSSHOptions struct {
 	UseSudo          bool
 	IncludeMachineID bool
 	Timeout          time.Duration
+	Now              time.Time
 }
 type remoteHostIdentity struct {
 	ObservedHostname string
@@ -120,7 +121,7 @@ func collectRemoteSSHWithIdentity(ctx context.Context, opts scanSSHOptions, runn
 		}
 		return models.SnapshotFacts{}, nil, remoteHostIdentity{}, fmt.Errorf("remote ssh scan failed: %w", err)
 	}
-	facts, warnings, identity, err := parseRemoteScanOutputWithIdentity(stdout, opts.Target)
+	facts, warnings, identity, err := parseRemoteScanOutputWithIdentityAt(stdout, opts.Target, opts.Now)
 	if err == nil && truncated {
 		warnings = append(warnings, "remote ssh scan output truncated")
 		for name, rep := range facts.CollectorReports {
@@ -138,11 +139,17 @@ func parseRemoteScanOutput(raw []byte, target string) (models.SnapshotFacts, []s
 	return facts, warnings, err
 }
 func parseRemoteScanOutputWithIdentity(raw []byte, target string) (models.SnapshotFacts, []string, remoteHostIdentity, error) {
+	return parseRemoteScanOutputWithIdentityAt(raw, target, time.Now().UTC())
+}
+func parseRemoteScanOutputWithIdentityAt(raw []byte, target string, collectedAt time.Time) (models.SnapshotFacts, []string, remoteHostIdentity, error) {
+	if collectedAt.IsZero() {
+		collectedAt = time.Now().UTC()
+	}
 	identity := remoteHostIdentity{}
 	if _, body, ok := strings.Cut(string(raw), scanSSHFallbackMarker); ok {
 		identity.ObservedHostname = parseScanSSHObservedHostname(sectionBody(body, "HOST"))
 		identity.MachineIDRaw = strings.TrimSpace(firstNonEmptySectionLine(sectionBody(body, "MACHINE_ID")))
-		facts, warnings, err := parseScanSSHFallback(body, target)
+		facts, warnings, err := parseScanSSHFallbackAt(body, target, collectedAt)
 		return facts, warnings, identity, err
 	} else if idx := strings.Index(string(raw), scanSSHAgentMarker); idx >= 0 {
 		identity.MachineIDRaw = parseScanSSHAgentMachineID(string(raw[:idx]))
@@ -290,6 +297,12 @@ func trimScanSlice[T any](s *[]T, limit int, facts *models.SnapshotFacts, name s
 	}
 }
 func parseScanSSHFallback(content, target string) (models.SnapshotFacts, []string, error) {
+	return parseScanSSHFallbackAt(content, target, time.Now().UTC())
+}
+func parseScanSSHFallbackAt(content, target string, collectedAt time.Time) (models.SnapshotFacts, []string, error) {
+	if collectedAt.IsZero() {
+		collectedAt = time.Now().UTC()
+	}
 	sec, name, lines := map[string]string{}, "", map[string][]string{}
 	for raw := range strings.SplitSeq(content, "\n") {
 		line := strings.TrimRight(raw, "\r")
@@ -306,10 +319,13 @@ func parseScanSSHFallback(content, target string) (models.SnapshotFacts, []strin
 	finish := func(k string, trunc, ok bool, msg string) {
 		if trunc {
 			scanSSHPartialReport(&facts, k, k+" truncated", true)
+			rep := facts.CollectorReports[k]
+			rep.CollectedAt = collectedAt
+			facts.CollectorReports[k] = rep
 		} else if ok {
-			facts.CollectorReports[k] = models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true}
+			facts.CollectorReports[k] = models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: collectedAt}
 		} else {
-			facts.CollectorReports[k] = models.CollectorReport{Status: models.CollectorStatusUnavailable, Error: msg}
+			facts.CollectorReports[k] = models.CollectorReport{Status: models.CollectorStatusUnavailable, Error: msg, CollectedAt: collectedAt}
 		}
 	}
 	facts.Host.Distro, facts.Host.DistroVersion = collectors.ParseOSRelease(sec["OS_RELEASE"])
@@ -320,7 +336,7 @@ func parseScanSSHFallback(content, target string) (models.SnapshotFacts, []strin
 	finish("packages", pkgTrunc, pkgOK, "package inventory unavailable")
 	if body := sec["PORTS"]; strings.TrimSpace(body) != "" {
 		complete := true
-		facts.Ports, facts.CollectorReports["ports"] = collectors.ParseSSOutput(body), models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, PortsCompleteFamilies: &complete}
+		facts.Ports, facts.CollectorReports["ports"] = collectors.ParseSSOutput(body), models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: collectedAt, PortsCompleteFamilies: &complete}
 	} else {
 		finish("ports", false, false, "listening sockets unavailable")
 	}
@@ -328,6 +344,9 @@ func parseScanSSHFallback(content, target string) (models.SnapshotFacts, []strin
 	facts.SSH = sshCfg
 	if sshPartial != "" {
 		scanSSHPartialReport(&facts, "ssh", sshPartial, sshTrunc)
+		rep := facts.CollectorReports["ssh"]
+		rep.CollectedAt = collectedAt
+		facts.CollectorReports["ssh"] = rep
 	} else {
 		finish("ssh", false, facts.SSH.Present, "ssh configuration unavailable")
 	}
@@ -335,6 +354,9 @@ func parseScanSSHFallback(content, target string) (models.SnapshotFacts, []strin
 	facts.Firewall = fw
 	if fwPartial != "" {
 		scanSSHPartialReport(&facts, "firewall", fwPartial, false)
+		rep := facts.CollectorReports["firewall"]
+		rep.CollectedAt = collectedAt
+		facts.CollectorReports["firewall"] = rep
 	} else {
 		finish("firewall", facts.Firewall.Backend == "nftables" && len(sec["FW_NFT"]) > maxScanSSHNftBytes, fwOK, "firewall status unavailable")
 	}

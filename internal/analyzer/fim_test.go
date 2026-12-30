@@ -19,11 +19,19 @@ func missingFIMEntry(path string) models.FIMEntry {
 }
 
 func snapshotWithFIM(id string, entries ...models.FIMEntry) models.Snapshot {
+	now := time.Now().UTC()
 	return models.Snapshot{
 		ID:          id,
 		WorkspaceID: "ws_1",
 		HostID:      "host_1",
-		Facts:       models.SnapshotFacts{FIM: entries},
+		CreatedAt:   now,
+		CollectedAt: now,
+		Facts: models.SnapshotFacts{
+			FIM: entries,
+			CollectorReports: map[string]models.CollectorReport{
+				"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			},
+		},
 	}
 }
 
@@ -382,6 +390,10 @@ func TestEvaluateFIMStampsEvidenceProvenance(t *testing.T) {
 	created := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
 	preloadSnap := snapshotWithFIM("snap_preload", fimEntry(ldSoPreloadPath, "deadbeef", "0644", 0, 0))
 	preloadSnap.CreatedAt = created
+	preloadSnap.CollectedAt = created
+	preloadSnap.Facts.CollectorReports = map[string]models.CollectorReport{
+		"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: created},
+	}
 	findings, _, _ := EvaluateFIM("ws_1", baseHost(), preloadSnap, nil, nil)
 	preload := mustRule(t, findings, RuleFIMLdSoPreloadPresent)
 	if preload.Evidence["evidence_snapshot_id"] != "snap_preload" || preload.Evidence["evidence_observed_at"] != created.Format(time.RFC3339Nano) {
@@ -389,8 +401,16 @@ func TestEvaluateFIMStampsEvidenceProvenance(t *testing.T) {
 	}
 
 	prev := snapshotWithFIM("snap_prev", fimEntry("/etc/ssh/sshd_config", "aaaa", "0600", 0, 0))
+	prev.CreatedAt = created.Add(-time.Minute)
+	prev.Facts.CollectorReports = map[string]models.CollectorReport{
+		"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: created.Add(-time.Minute)},
+	}
 	curr := snapshotWithFIM("snap_curr", fimEntry("/etc/ssh/sshd_config", "bbbb", "0600", 0, 0))
 	curr.CreatedAt = created
+	curr.CollectedAt = created
+	curr.Facts.CollectorReports = map[string]models.CollectorReport{
+		"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: created},
+	}
 	findings, _, _ = EvaluateFIM("ws_1", baseHost(), curr, &prev, nil)
 	changed := mustRule(t, findings, RuleFIMCriticalFileChanged)
 	if changed.Evidence["evidence_snapshot_id"] != "snap_curr" || changed.Evidence["evidence_observed_at"] != created.Format(time.RFC3339Nano) {
@@ -425,9 +445,13 @@ func TestFIMChangesSafeMigrationAndAuthority(t *testing.T) {
 	prevReadable := snapshotWithFIM("snap_prev",
 		models.FIMEntry{Path: "/etc/rc.local", Exists: true, SHA256: "eeee", Mode: "0755", Observation: obs(models.ObservationStatePresent, "", now)},
 	)
+	prevReadable.CreatedAt = now
+	prevReadable.CollectedAt = now
 	currDenied := snapshotWithFIM("snap_curr",
 		models.FIMEntry{Path: "/etc/rc.local", Exists: false, Observation: obs(models.ObservationStateUnknown, models.ObservationReasonDenied, now)},
 	)
+	currDenied.CreatedAt = now
+	currDenied.CollectedAt = now
 	if changes := fimChanges(&prevReadable, currDenied); len(changes) != 0 {
 		t.Fatalf("readable to denied changes = %+v, want none", changes)
 	}
@@ -435,6 +459,8 @@ func TestFIMChangesSafeMigrationAndAuthority(t *testing.T) {
 	currTampered := snapshotWithFIM("snap_curr",
 		models.FIMEntry{Path: "/etc/rc.local", Exists: true, SHA256: "ffff", Mode: "0755", Observation: obs(models.ObservationStatePresent, "", now)},
 	)
+	currTampered.CreatedAt = now
+	currTampered.CollectedAt = now
 	changes := fimChanges(&prevReadable, currTampered)
 	if len(changes) != 1 || changes[0].Kind != "fim_modified" || changes[0].Path != "/etc/rc.local" {
 		t.Fatalf("tampered rc.local changes = %+v, want one fim_modified", changes)
@@ -487,7 +513,16 @@ func TestFilterAuthoritativePreAcceptFIMFindings(t *testing.T) {
 	if got := FilterAuthoritativePreAcceptFIMFindings(findings, partial, now, nil); len(got) != 0 {
 		t.Fatalf("non-authoritative fim filtered = %+v, want none", got)
 	}
-	legacy := models.SnapshotFacts{FIM: []models.FIMEntry{{Path: "/etc/passwd", Exists: true, SHA256: "aa"}}}
+	legacyMissingRep := models.SnapshotFacts{FIM: []models.FIMEntry{{Path: "/etc/passwd", Exists: true, SHA256: "aa"}}}
+	if got := FilterAuthoritativePreAcceptFIMFindings(findings[:1], legacyMissingRep, now, nil); len(got) != 0 {
+		t.Fatalf("legacy fim without raw report filtered = %+v, want none", got)
+	}
+	legacy := models.SnapshotFacts{
+		FIM: []models.FIMEntry{{Path: "/etc/passwd", Exists: true, SHA256: "aa"}},
+		CollectorReports: map[string]models.CollectorReport{
+			"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now.Add(-time.Minute)},
+		},
+	}
 	if got := FilterAuthoritativePreAcceptFIMFindings(findings[:1], legacy, now, nil); len(got) != 1 {
 		t.Fatalf("legacy fim filtered = %+v, want one", got)
 	}
@@ -522,7 +557,7 @@ func TestEvaluateContainerPreloadFindings(t *testing.T) {
 		}},
 	}
 	snap.Facts = facts
-	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil)
+	result := New(nil).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), snap, nil, models.DefaultPolicy("ws_1"), nil, AnalyzeOptions{ReferenceNow: now})
 	matches := ruleFindings(result.Findings, RuleContainerLdSoPreload)
 	if len(matches) != 1 {
 		t.Fatalf("container preload findings = %d, want 1: %+v", len(matches), matches)

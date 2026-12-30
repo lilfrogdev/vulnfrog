@@ -1739,9 +1739,12 @@ func TestCarryForwardUnverifiedFindingsCollectorCompleteness(t *testing.T) {
 	}
 
 	t.Run("complete", func(t *testing.T) {
+		now := time.Now().UTC()
 		res := &AnalysisResult{}
 		facts := models.SnapshotFacts{CollectorReports: map[string]models.CollectorReport{
-			"packages": {Status: models.CollectorStatusComplete},
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ports":    {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
 		}}
 		CarryForwardUnverifiedFindings(res, facts, previous, false, false)
 		if len(res.Findings) != 0 {
@@ -1749,18 +1752,25 @@ func TestCarryForwardUnverifiedFindingsCollectorCompleteness(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy-complete", func(t *testing.T) {
+	t.Run("missing raw reports fail closed", func(t *testing.T) {
 		res := &AnalysisResult{}
 		CarryForwardUnverifiedFindings(res, models.SnapshotFacts{}, previous, false, false)
-		if len(res.Findings) != 0 {
-			t.Fatalf("carried findings = %d, want 0", len(res.Findings))
+		if len(res.Findings) != 2 {
+			t.Fatalf("carried findings = %d, want 2 (missing raw reports must not resolve open findings)", len(res.Findings))
 		}
 	})
 
 	t.Run("osv failed narrows toxic carry-forward", func(t *testing.T) {
+		now := time.Now().UTC()
 		sshToxic := models.Finding{Fingerprint: "fp-ssh-toxic", RuleID: RuleToxicPublicSSH, Category: models.CategoryToxicCombo, Severity: models.SeverityCritical, Status: models.FindingStatusOpen}
 		res := &AnalysisResult{}
-		CarryForwardUnverifiedFindings(res, models.SnapshotFacts{}, map[string]models.Finding{
+		facts := models.SnapshotFacts{CollectorReports: map[string]models.CollectorReport{
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ports":    {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ssh":      {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		}}
+		CarryForwardUnverifiedFindings(res, facts, map[string]models.Finding{
 			cve.Fingerprint:      cve,
 			toxic.Fingerprint:    toxic,
 			sshToxic.Fingerprint: sshToxic,
@@ -1776,9 +1786,15 @@ func TestCarryForwardUnverifiedFindingsCollectorCompleteness(t *testing.T) {
 	})
 
 	t.Run("fim transition", func(t *testing.T) {
+		now := time.Now().UTC()
 		transition := models.Finding{Fingerprint: "fp-fim-changed", RuleID: RuleFIMCriticalFileChanged, Category: models.CategoryFIM, Severity: models.SeverityHigh, Status: models.FindingStatusOpen}
 		preload := models.Finding{Fingerprint: "fp-preload", RuleID: RuleFIMLdSoPreloadPresent, Category: models.CategoryFIM, Severity: models.SeverityCritical, Status: models.FindingStatusOpen}
-		facts := models.SnapshotFacts{FIM: []models.FIMEntry{{Path: ldSoPreloadPath, Exists: false, MissingReason: "not_found"}}}
+		facts := models.SnapshotFacts{
+			FIM: []models.FIMEntry{{Path: ldSoPreloadPath, Exists: false, MissingReason: "not_found"}},
+			CollectorReports: map[string]models.CollectorReport{
+				"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			},
+		}
 		res := &AnalysisResult{}
 		CarryForwardUnverifiedFindings(res, facts, map[string]models.Finding{
 			transition.Fingerprint: transition,
@@ -1821,19 +1837,24 @@ func TestCarryForwardUnverifiedFindingsCollectorCompleteness(t *testing.T) {
 }
 
 func TestComputeDriftSkipsNonAuthoritativeCollectors(t *testing.T) {
-	prev := models.Snapshot{ID: "snap_prev", Facts: models.SnapshotFacts{
+	now := time.Now().UTC()
+	prev := models.Snapshot{ID: "snap_prev", CreatedAt: now.Add(-time.Minute), Facts: models.SnapshotFacts{
 		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Arch: "amd64", Ecosystem: "Ubuntu"}},
 		FIM:      []models.FIMEntry{{Path: "/etc/passwd", Exists: true, SHA256: "aaa"}},
+		CollectorReports: map[string]models.CollectorReport{
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now.Add(-time.Minute)},
+			"fim":      {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now.Add(-time.Minute)},
+		},
 	}}
 	makeCurr := func(packagesStatus, fimStatus string) models.Snapshot {
-		return models.Snapshot{ID: "snap_curr", Facts: models.SnapshotFacts{
+		return models.Snapshot{ID: "snap_curr", CreatedAt: now, Facts: models.SnapshotFacts{
 			FIM: []models.FIMEntry{
 				{Path: "/etc/group", Exists: true, SHA256: "bbb"},
 				{Path: "/etc/passwd", Exists: false, MissingReason: "not_found"},
 			},
 			CollectorReports: map[string]models.CollectorReport{
-				"packages": {Status: packagesStatus},
-				"fim":      {Status: fimStatus},
+				"packages": {Status: packagesStatus, Authoritative: packagesStatus == models.CollectorStatusComplete, CollectedAt: now},
+				"fim":      {Status: fimStatus, Authoritative: fimStatus == models.CollectorStatusComplete, CollectedAt: now},
 			},
 		}}
 	}
@@ -1879,6 +1900,9 @@ func TestPackageUpgradeCommand(t *testing.T) {
 	}{
 		{models.PackageInfo{Name: "openssl", Manager: "apk"}, "sudo apk update && sudo apk upgrade openssl"},
 		{models.PackageInfo{Name: "openssl", Manager: "rpm"}, "sudo dnf upgrade -y openssl"},
+		{models.PackageInfo{Name: "OpenSSL", Ecosystem: "Oracle Linux:9"}, "sudo dnf upgrade -y OpenSSL"},
+		{models.PackageInfo{Name: "OpenSSL", Ecosystem: "sles-sap:15.5", Manager: "rpm"}, "sudo zypper update OpenSSL"},
+		{models.PackageInfo{Name: "OpenSSL", Ecosystem: "opensuse-leap"}, "sudo zypper update OpenSSL"},
 		{models.PackageInfo{Name: "openssl", Manager: "dpkg"}, "sudo apt-get update && sudo apt-get install --only-upgrade openssl"},
 		{models.PackageInfo{Name: "openssl"}, "sudo apt-get update && sudo apt-get install --only-upgrade openssl"},
 	}
@@ -2191,7 +2215,11 @@ func TestOSVCacheSweepsExpiredBeforeEvictingLive(t *testing.T) {
 }
 
 func staleLibrarySnapshot(facts models.SnapshotFacts) models.Snapshot {
-	return models.Snapshot{ID: "snap_stale", WorkspaceID: "ws_1", HostID: "host_1", Facts: facts}
+	now := time.Now().UTC()
+	facts.CollectorReports = map[string]models.CollectorReport{
+		"ports": lane4aKernelTestReport(now), "firewall": lane4aKernelTestReport(now), "stale_libraries": lane4aKernelTestReport(now),
+	}
+	return models.Snapshot{ID: "snap_stale", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
 }
 
 func TestStaleLibraryFindings(t *testing.T) {
@@ -2199,7 +2227,7 @@ func TestStaleLibraryFindings(t *testing.T) {
 
 	t.Run("public critical library is high", func(t *testing.T) {
 		facts := models.SnapshotFacts{
-			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 443, Process: "nginx", Public: true}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 443, PID: 100, Process: "nginx", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 			StaleLibraries: []models.StaleLibraryProcess{{
 				PID: 100, Comm: "nginx", User: "www-data", Service: "nginx.service",
@@ -2231,7 +2259,7 @@ func TestStaleLibraryFindings(t *testing.T) {
 
 	t.Run("local listener is medium", func(t *testing.T) {
 		facts := models.SnapshotFacts{
-			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8080, Process: "api", Public: false}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8080, PID: 200, Process: "api", Public: false}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
 			StaleLibraries: []models.StaleLibraryProcess{{
 				PID: 200, Comm: "api", Service: "api.service", ListeningPorts: []int{8080},
@@ -2264,7 +2292,7 @@ func TestStaleLibraryFindings(t *testing.T) {
 
 	t.Run("public non-critical library is medium", func(t *testing.T) {
 		facts := models.SnapshotFacts{
-			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8000, Process: "app", Public: true}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8000, PID: 400, Process: "app", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 			StaleLibraries: []models.StaleLibraryProcess{{
 				PID: 400, Comm: "app", Service: "app.service", ListeningPorts: []int{8000},
@@ -2277,7 +2305,7 @@ func TestStaleLibraryFindings(t *testing.T) {
 
 	t.Run("worker pids deduplicate into one finding", func(t *testing.T) {
 		facts := models.SnapshotFacts{
-			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 80, Process: "nginx", Public: true}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 80, PID: 101, Process: "nginx", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 			StaleLibraries: []models.StaleLibraryProcess{
 				{PID: 101, Comm: "nginx", Service: "nginx.service", ListeningPorts: []int{80}, DeletedLibs: []string{"/usr/lib/libssl.so.3"}},
@@ -2393,10 +2421,19 @@ func TestOfflineBundleQueryBatchDuplicateEmptyIDOrdering(t *testing.T) {
 	}
 	for _, pkg := range []models.PackageInfo{pkgs[0], pkgs[1]} {
 		var want []Vulnerability
+		aliasesByID := make(map[string][]string)
 		for _, adv := range advisories {
+			if er, ar := bundleAdvisoryVersionRanges(adv, pkg); len(er) > 0 || len(ar) > 0 {
+				cid := strings.ToUpper(strings.TrimSpace(adv.ID))
+				aliasesByID[cid] = append(aliasesByID[cid], adv.Aliases...)
+			}
 			if v, ok := matchBundleAdvisory(adv, pkg); ok {
 				want = mergeVulnerabilitiesForEcosystem(osvEcosystem(pkg), want, []Vulnerability{v})
 			}
+		}
+		for i := range want {
+			cid := strings.ToUpper(strings.TrimSpace(want[i].ID))
+			want[i].Aliases = unionSortedAliases(want[i].Aliases, aliasesByID[cid])
 		}
 		gotVulns := got[pkgKey(pkg)]
 		if len(gotVulns) != len(want) {
@@ -2959,7 +2996,7 @@ func TestAnalyzeStaleFIMObservationsEmitNoTransitions(t *testing.T) {
 	}
 	policy := models.DefaultPolicy("ws_1")
 	policy.EnableOSV = false
-	result := New(nil).Analyze(context.Background(), "ws_1", baseHost(), curr, &prev, policy, nil)
+	result := New(nil).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), curr, &prev, policy, nil, AnalyzeOptions{ReferenceNow: now})
 	assertNoRule(t, result.Findings, RuleFIMCriticalFileChanged)
 	if len(result.FIMLogEvents) != 0 {
 		t.Fatalf("stale FIM log events = %+v, want none", result.FIMLogEvents)
@@ -3399,7 +3436,7 @@ func TestAnalyzeSynthesizedRunningKernelFingerprintMatchesLegacyInventory(t *tes
 	}}
 	policy := models.DefaultPolicy("ws_1")
 	policy.EnableOSV = true
-	result := New(rec).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+	result := New(rec).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil, AnalyzeOptions{ReferenceNow: now})
 	cve := mustRule(t, result.Findings, RuleCVEPackage)
 	wantFP := Fingerprint("host_1", RuleCVEPackage, "package", "linux-image-6.1.0-27-amd64", "debian")
 	if cve.Fingerprint != wantFP {
@@ -3428,7 +3465,7 @@ func TestAnalyzeOSVMixedPartialErrorPreservesValidatedKernelEvidence(t *testing.
 	}
 	policy := models.DefaultPolicy("ws_1")
 	policy.EnableOSV = true
-	result := New(stub).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+	result := New(stub).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil, AnalyzeOptions{ReferenceNow: now})
 	if !result.OSVFailed || result.OSVEvaluated || result.KernelQuerySucceeded {
 		t.Fatalf("mixed-result flags = failed:%t evaluated:%t kernel:%t", result.OSVFailed, result.OSVEvaluated, result.KernelQuerySucceeded)
 	}
@@ -3471,7 +3508,7 @@ func TestAnalyzeProductionAirgapOSVClientPreservesKernelCVE(t *testing.T) {
 	client.SetOfflineBundle(nil, true)
 	policy := models.DefaultPolicy("ws_1")
 	policy.EnableOSV = true
-	result := New(client).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil)
+	result := New(client).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil, AnalyzeOptions{ReferenceNow: now})
 	if result.OSVFailed || result.OSVEvaluated || result.KernelQuerySucceeded {
 		t.Fatalf("airgap flags = failed:%t evaluated:%t kernel:%t, want all false", result.OSVFailed, result.OSVEvaluated, result.KernelQuerySucceeded)
 	}

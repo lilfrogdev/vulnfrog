@@ -7,6 +7,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
 type Assessment struct {
@@ -113,32 +114,25 @@ func IsKernelImagePackage(pkg models.PackageInfo) bool {
 }
 
 func CanonicalArch(arch string) string {
-	switch strings.ToLower(strings.TrimSpace(arch)) {
-	case "amd64", "x86_64", "x86-64":
-		return "amd64"
-	case "arm64", "aarch64":
-		return "arm64"
-	case "armhf", "armv7l", "armv7hl", "armv7", "arm":
+	switch a := purl.CanonicalArch(arch); a {
+	case "amd64", "arm64", "ppc64le", "s390x", "riscv64":
+		return a
+	case "arm":
 		return "armhf"
-	case "i386", "i686", "i586", "x86":
+	case "386":
 		return "i386"
-	case "ppc64le", "ppc64el":
-		return "ppc64le"
-	case "s390x":
-		return "s390x"
-	case "riscv64":
-		return "riscv64"
 	default:
 		return ""
 	}
 }
 
 func familyFromEcosystem(ecosystem string) string {
+	if pkgversion.RPMDistribution(ecosystem) != "" {
+		return familyRPM
+	}
 	switch pkgversion.NormalizeEcosystem(ecosystem) {
 	case "debian", "ubuntu":
 		return familyDebian
-	case "rhel", "centos", "rocky", "almalinux", "fedora", "amazon", "suse", "opensuse":
-		return familyRPM
 	case "alpine":
 		return familyAlpine
 	default:
@@ -389,6 +383,9 @@ func detectFamily(host models.Host, facts models.SnapshotFacts) string {
 }
 
 func isRPMDistro(distro string) bool {
+	if pkgversion.RPMDistribution(distro) != "" {
+		return true
+	}
 	switch {
 	case distro == "rhel" || distro == "redhat" || distro == "red hat" ||
 		strings.HasPrefix(distro, "rhel") || strings.Contains(distro, "red hat"):
@@ -441,33 +438,42 @@ func finalizeAssessment(base Assessment, cmp int, observedAt time.Time) Assessme
 }
 
 func Evaluate(host models.Host, facts models.SnapshotFacts, refNow time.Time, carried map[string]bool) Assessment {
+	return EvaluateAt(host, facts, time.Time{}, refNow, carried)
+}
+
+func EvaluateAt(host models.Host, facts models.SnapshotFacts, ingestedAt, now time.Time, carried map[string]bool) Assessment {
 	base := Assessment{
 		RunningRelease: strings.TrimSpace(facts.Host.Kernel),
 		RunningBuild:   strings.TrimSpace(facts.Host.KernelBuild),
 	}
-	hostOK, hostReason := models.EvaluateCollectorAuthority(facts, "host", models.CollectorAuthorityOptions{
-		ReferenceNow:       refNow,
-		RequireRawReport:   true,
-		RequireSchemaVer:   models.CurrentEvidenceSchemaVersion,
-		RequiredCapability: models.CapabilityKernelPosture,
-		CarriedCollectors:  carried,
-	})
-	if !hostOK {
-		return unknownAssessment(hostReason, base)
+	for i, refNow := range [...]time.Time{now, ingestedAt} {
+		if i == 1 && (ingestedAt.IsZero() || ingestedAt.Equal(now)) {
+			break
+		}
+		hostOK, hostReason := models.EvaluateCollectorAuthority(facts, "host", models.CollectorAuthorityOptions{
+			ReferenceNow:       refNow,
+			RequireRawReport:   true,
+			RequireSchemaVer:   models.CurrentEvidenceSchemaVersion,
+			RequiredCapability: models.CapabilityKernelPosture,
+			CarriedCollectors:  carried,
+		})
+		if !hostOK {
+			return unknownAssessment(hostReason, base)
+		}
+		packagesOK, packagesReason := models.EvaluateCollectorAuthority(facts, "packages", models.CollectorAuthorityOptions{
+			ReferenceNow:      refNow,
+			RequireRawReport:  true,
+			CarriedCollectors: carried,
+		})
+		if !packagesOK {
+			return unknownAssessment(packagesReason, base)
+		}
+		state, reason := models.EvaluateResourceObservation(facts.Host.KernelObservation, refNow, models.DefaultMaxFreshnessAge, models.DefaultMaxClockSkew, true)
+		if state != models.ObservationStatePresent {
+			return unknownAssessment(reason, base)
+		}
 	}
-	packagesOK, packagesReason := models.EvaluateCollectorAuthority(facts, "packages", models.CollectorAuthorityOptions{
-		ReferenceNow:      refNow,
-		RequireRawReport:  true,
-		CarriedCollectors: carried,
-	})
-	if !packagesOK {
-		return unknownAssessment(packagesReason, base)
-	}
-	state, reason := models.EvaluateResourceObservation(facts.Host.KernelObservation, refNow, models.DefaultMaxFreshnessAge, models.DefaultMaxClockSkew, true)
-	if state != models.ObservationStatePresent {
-		return unknownAssessment(reason, base)
-	}
-	obsTime := refNow
+	obsTime := now
 	if facts.Host.KernelObservation != nil && facts.Host.KernelObservation.ObservedAt != nil && !facts.Host.KernelObservation.ObservedAt.IsZero() {
 		obsTime = *facts.Host.KernelObservation.ObservedAt
 	}

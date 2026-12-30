@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
@@ -2238,5 +2239,61 @@ func TestGoldenFixturesAllClasses(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMapFindingPerAdvisoryFixAvailability(t *testing.T) {
+	f := testFinding(models.CategoryCVE, []string{"CVE-2026-98761", "CVE-2026-98762"}, models.SeverityHigh)
+	f.Evidence["fix_available"] = false
+	f.Evidence["advisory_fixes"] = []models.PackageFixRequirement{{
+		AdvisoryID: "CVE-2026-98761", Ecosystem: "Red Hat:9", PackageName: "Widget", RequiredFixedVersion: "2.0-1",
+	}}
+	ev := MapFinding(f, "ws_test", testNow)
+	if len(ev.Vulnerabilities) != 2 {
+		t.Fatalf("vulnerabilities = %d, want 2", len(ev.Vulnerabilities))
+	}
+	byID := map[string]bool{}
+	for _, v := range ev.Vulnerabilities {
+		byID[v.CVE.UID] = v.IsFixAvailable
+	}
+	if !byID["CVE-2026-98761"] || byID["CVE-2026-98762"] {
+		t.Fatalf("per-advisory IsFixAvailable = %+v, want CVE-2026-98761=true CVE-2026-98762=false", byID)
+	}
+	// R94 #6: Reconciling carried unfixed A with fresh fixed B must export A=false and B=true identically to joint evaluation.
+	debHost := models.Host{ID: "h-r94-ocsf", Hostname: "r94-ocsf", OS: "linux", Distro: "debian", DistroVersion: "12", Arch: "amd64"}
+	debFacts := models.SnapshotFacts{
+		Host:             models.HostMetadata{OS: "linux", Distro: "debian", DistroVersion: "12", Arch: "amd64"},
+		Packages:         []models.PackageInfo{{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"}},
+		CollectorReports: map[string]models.CollectorReport{"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: testNow, CoverageVersion: models.CurrentCoverageVersion}},
+	}
+	bA := &analyzer.OfflineBundle{GeneratedAt: testNow, Advisories: []models.TriageAdvisory{{
+		ID: "DSA-R94-OCSF-A", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9461"},
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Debian:12", Introduced: "0"}},
+	}}}
+	bB := &analyzer.OfflineBundle{GeneratedAt: testNow, Advisories: []models.TriageAdvisory{
+		{ID: "DSA-R94-OCSF-A", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9461"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Ubuntu:24.04", Introduced: "0"}}},
+		{ID: "DSA-R94-OCSF-B", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9462"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Debian:12", Introduced: "0", Fixed: "2.0"}}},
+	}}
+	resA := analyzer.New(bA).AnalyzeWithOptions(context.Background(), "ws_test", debHost, models.Snapshot{ID: "s-a", HostID: debHost.ID, Facts: debFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: testNow})
+	prev := map[string]models.Finding{}
+	for _, f0 := range resA.Findings {
+		if f0.RuleID == analyzer.RuleCVEPackage {
+			prev[f0.Fingerprint] = f0
+		}
+	}
+	resB := analyzer.New(bB).AnalyzeWithOptions(context.Background(), "ws_test", debHost, models.Snapshot{ID: "s-b", HostID: debHost.ID, Facts: debFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: testNow.Add(time.Minute)})
+	analyzer.CarryForwardUnverifiedFindingsWithOptions(&resB, debFacts, prev, analyzer.CarryForwardOptions{Host: debHost, OSVEvaluated: resB.OSVEvaluated, ReferenceNow: testNow.Add(time.Minute)})
+	for _, mf := range resB.Findings {
+		if mf.RuleID != analyzer.RuleCVEPackage {
+			continue
+		}
+		mev := MapFinding(mf, "ws_test", testNow.Add(time.Minute))
+		gotFix := map[string]bool{}
+		for _, v := range mev.Vulnerabilities {
+			gotFix[v.CVE.UID] = v.IsFixAvailable
+		}
+		if gotFix["CVE-2026-9461"] || !gotFix["CVE-2026-9462"] {
+			t.Fatalf("R94 #6 reconciled OCSF IsFixAvailable = %+v, want CVE-2026-9461=false CVE-2026-9462=true", gotFix)
+		}
 	}
 }

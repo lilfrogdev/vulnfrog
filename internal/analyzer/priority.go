@@ -136,7 +136,7 @@ func ComputeAttackPathPriority(baseScore int, host models.Host) (int, string, As
 
 func ComputeTriageHostPriority(verdict models.TriageVerdict, advisory *models.TriageAdvisory, host models.Host) (int, string, AssetCriticality) {
 	crit := ResolveAssetCriticality(host)
-	if verdict == models.VerdictNotAffected {
+	if verdict == models.VerdictNotAffected || verdict == models.VerdictUnknown {
 		return 0, PriorityScoreVersion, crit
 	}
 	base := 0

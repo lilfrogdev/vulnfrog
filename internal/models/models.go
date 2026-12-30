@@ -382,6 +382,9 @@ func (f SnapshotFacts) CollectorReportFor(name string) CollectorReport {
 				status = CollectorStatusUnavailable
 			}
 		}
+		if status == CollectorStatusComplete && rep.Observation.IsCarriedInventory() {
+			status = CollectorStatusPartial
+		}
 		rep.Status = status
 		rep.Authoritative = status == CollectorStatusComplete
 		return rep
@@ -613,13 +616,14 @@ type DockerPortBinding struct {
 }
 
 type PackageInfo struct {
-	Name      string `json:"name"`
-	Version   string `json:"version"`
-	Arch      string `json:"arch,omitempty"`
-	Ecosystem string `json:"ecosystem"`
-	Manager   string `json:"manager"`
-	Source    string `json:"source,omitempty"`
-	Origin    string `json:"origin,omitempty"`
+	Name             string `json:"name"`
+	Version          string `json:"version"`
+	Arch             string `json:"arch,omitempty"`
+	Ecosystem        string `json:"ecosystem"`
+	Manager          string `json:"manager"`
+	Source           string `json:"source,omitempty"`
+	Origin           string `json:"origin,omitempty"`
+	RPMDistroRefined bool   `json:"rpm_distro_refined,omitempty"`
 }
 
 type TLSCertInfo struct {
@@ -909,6 +913,7 @@ const (
 	VerdictExploitableNow   TriageVerdict = "exploitable_now"
 	VerdictInternalOnly     TriageVerdict = "internal_only"
 	VerdictPresentMitigated TriageVerdict = "present_mitigated"
+	VerdictUnknown          TriageVerdict = "unknown"
 	VerdictNotAffected      TriageVerdict = "not_affected"
 )
 
@@ -924,9 +929,11 @@ type TriageRequest struct {
 type AdvisoryAffectedPackage struct {
 	Name         string   `json:"name"`
 	Ecosystem    string   `json:"ecosystem,omitempty"`
+	RangeType    string   `json:"range_type,omitempty"`
 	Introduced   string   `json:"introduced,omitempty"`
 	Fixed        string   `json:"fixed,omitempty"`
 	LastAffected string   `json:"last_affected,omitempty"`
+	Limit        string   `json:"limit,omitempty"`
 	Versions     []string `json:"versions,omitempty"`
 }
 
@@ -980,6 +987,7 @@ type TriageSummary struct {
 	ExploitableNow   int `json:"exploitable_now"`
 	InternalOnly     int `json:"internal_only"`
 	PresentMitigated int `json:"present_mitigated"`
+	Unknown          int `json:"unknown,omitempty"`
 	NotAffected      int `json:"not_affected"`
 }
 

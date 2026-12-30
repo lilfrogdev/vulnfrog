@@ -121,6 +121,7 @@ func asyncSnapshotFacts() models.SnapshotFacts {
 }
 
 func cleanAsyncSnapshotFacts() models.SnapshotFacts {
+	now := time.Now().UTC()
 	facts := testSnapshotFacts()
 	facts.Ports = nil
 	facts.Firewall = models.FirewallPosture{Backend: "nftables", Active: true, DefaultInbound: "deny", Rules: []models.FirewallRule{}}
@@ -129,6 +130,16 @@ func cleanAsyncSnapshotFacts() models.SnapshotFacts {
 	facts.Packages = nil
 	facts.ContainerPackages = nil
 	facts.TLSCerts = nil
+	facts.CollectorReports = map[string]models.CollectorReport{
+		"host":               {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		"packages":           {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		"ports":              {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		"firewall":           {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		"ssh":                {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		"docker":             {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		"container_packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		"tls":                {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+	}
 	return facts
 }
 
@@ -511,7 +522,7 @@ func TestCollectorUnavailablePreservesPackageCVEFindings(t *testing.T) {
 	complete := testSnapshotFacts()
 	complete.Packages = nil
 	complete.CollectorReports = map[string]models.CollectorReport{
-		"packages": {Status: models.CollectorStatusComplete, Authoritative: true},
+		"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
 	}
 	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": complete}, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
@@ -674,12 +685,19 @@ func TestCoalescedAsyncAnalysisPreservesDriftAndFIMTransitions(t *testing.T) {
 			ModTime: time.Now().UTC(),
 		}}
 	}
+	fimNow := time.Now().UTC()
 	base := asyncSnapshotFacts()
 	base.FIM = fimEntry("aaaa")
+	base.CollectorReports = map[string]models.CollectorReport{
+		"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: fimNow.Add(-time.Minute)},
+	}
 
 	changed := asyncSnapshotFacts()
 	changed.Ports = append(changed.Ports, models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9090, Process: "demo", Public: true})
 	changed.FIM = fimEntry("bbbb")
+	changed.CollectorReports = map[string]models.CollectorReport{
+		"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: fimNow},
+	}
 
 	for _, facts := range []models.SnapshotFacts{base, changed, changed} {
 		resp := env1.request(http.MethodPost, "/api/v1/ingest/snapshot?async=1", map[string]any{"facts": facts}, agentToken, nil)

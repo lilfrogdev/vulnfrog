@@ -9,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/kernelposture"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
 const (
@@ -187,7 +189,7 @@ func buildOutcome(snapshotID, epoch, status, reason string, observedAtMs int64, 
 	}
 }
 
-func requiredCollectorsForCase(c models.Case, set models.FrozenPredicateSet, snap models.Snapshot, obs FreshEvidenceObservation) []string {
+func requiredCollectorsForCase(c models.Case, set models.FrozenPredicateSet, obs FreshEvidenceObservation, idx *snapshotIndex) []string {
 	kind := c.Kind
 	if kind == "" {
 		kind = c.Target.Kind
@@ -199,10 +201,31 @@ func requiredCollectorsForCase(c models.Case, set models.FrozenPredicateSet, sna
 	switch kind {
 	case models.CaseKindPackage:
 		add["packages"] = struct{}{}
+	checkHost:
 		for _, pred := range set.Predicates {
 			for _, req := range pred.Package {
 				if kernelposture.IsKernelImagePackageName(req.PackageName) {
 					add["host"] = struct{}{}
+					break checkHost
+				}
+				eff := effectivePackageRequirement(req, c.Target)
+				manager := canonicalText(eff.Manager)
+				if manager == "" {
+					manager = canonicalText(c.Target.Manager)
+				}
+				for _, i := range idx.hostPackageIndices(eff.PackageName) {
+					pkg := idx.facts.Packages[i]
+					if manager != "" && pkg.Manager != "" && canonicalText(pkg.Manager) != manager {
+						continue
+					}
+					if (eff.CaseSensitive && strings.TrimSpace(pkg.Name) != strings.TrimSpace(eff.PackageName)) ||
+						(eff.Arch != "" && pkg.Arch != "" && purl.CanonicalArch(eff.Arch) != purl.CanonicalArch(pkg.Arch)) {
+						continue
+					}
+					if analyzer.PackageRequiresHostIdentity(pkg, eff.Ecosystem, obs.Facts.Host.Distro) {
+						add["host"] = struct{}{}
+						break checkHost
+					}
 				}
 			}
 		}
@@ -223,17 +246,17 @@ func requiredCollectorsForCase(c models.Case, set models.FrozenPredicateSet, sna
 				dockerDep = true
 			}
 		}
-		if snap.Facts.Docker.Available || len(snap.Facts.Docker.Containers) > 0 || strings.TrimSpace(snap.Facts.Docker.UnsupportedRuntime) != "" {
+		if obs.Facts.Docker.Available || len(obs.Facts.Docker.Containers) > 0 || strings.TrimSpace(obs.Facts.Docker.UnsupportedRuntime) != "" {
 			dockerDep = true
 		}
-		for _, socket := range snap.Facts.Ports {
+		for _, socket := range obs.Facts.Ports {
 			if strings.TrimSpace(socket.ContainerID) != "" || strings.TrimSpace(socket.ContainerName) != "" {
 				dockerDep = true
 			}
 		}
 		if col, ok := obs.Collectors["docker"]; ok && col.Present {
 			dockerAbsent := canonicalText(col.Status) == models.CollectorStatusUnsupported &&
-				strings.TrimSpace(snap.Facts.Docker.UnsupportedRuntime) == "" &&
+				strings.TrimSpace(obs.Facts.Docker.UnsupportedRuntime) == "" &&
 				(strings.TrimSpace(col.Error) == "" || strings.EqualFold(strings.TrimSpace(col.Error), "docker not installed"))
 			if !dockerAbsent {
 				dockerDep = true
@@ -277,7 +300,7 @@ func predicateFamilyValidForKind(kind models.CaseKind, family string) bool {
 	return false
 }
 
-func collectorFailureReason(obs CollectorObservation, deployedMs int64, skew, budget time.Duration, snapshotCollectedAt, ingestedAt, now time.Time) string {
+func collectorFailureReason(obs CollectorObservation, factsSchemaVersion int, deployedMs int64, skew, budget time.Duration, snapshotCollectedAt, ingestedAt, now time.Time) string {
 	if !obs.Present {
 		return "missing_collector_report"
 	}
@@ -321,6 +344,26 @@ func collectorFailureReason(obs CollectorObservation, deployedMs int64, skew, bu
 			return "stale_or_skewed_evidence"
 		}
 	}
+	if obs.ObservationState != "" || obs.ObservationReason != "" || obs.ObservationObservedAt != nil || obs.ObservationSchemaVersion != 0 {
+		rawObs := models.Observation{
+			State:         obs.ObservationState,
+			Reason:        obs.ObservationReason,
+			ObservedAt:    obs.ObservationObservedAt,
+			SchemaVersion: obs.ObservationSchemaVersion,
+		}
+		if err := models.ValidateObservation(rawObs); err != nil {
+			return "inconsistent_collector_observation"
+		}
+		requireObservedAt := factsSchemaVersion >= models.CurrentEvidenceSchemaVersion ||
+			obs.SchemaVersion >= models.CurrentEvidenceSchemaVersion ||
+			obs.ObservationSchemaVersion >= models.CurrentObservationSchemaVersion
+		if state, reason := models.EvaluateResourceObservation(&rawObs, ingestedAt, budget, skew, requireObservedAt); state == models.ObservationStateUnknown {
+			if reason == "" {
+				return "observation_unknown"
+			}
+			return "observation_" + reason
+		}
+	}
 	if obs.StartedAt.IsZero() || obs.StartedAt.UnixMilli() < deployedMs {
 		return "predeployment_collection"
 	}
@@ -356,6 +399,7 @@ func evaluateVerificationWithContext(in VerificationInput, vc *verificationConte
 	if budget <= 0 {
 		budget = DefaultFreshnessBudget
 	}
+	in.Now, in.FreshnessBudget, in.ClockSkewTolerance = now, budget, skew
 	obs := in.Observation
 	fallbackObservedAt := int64(0)
 	if !obs.SnapshotCollectedAt.IsZero() {
@@ -423,7 +467,11 @@ func evaluateVerificationWithContext(in VerificationInput, vc *verificationConte
 		}
 	}
 
-	required := requiredCollectorsForCase(in.Case, set, models.Snapshot{Facts: obs.Facts}, obs)
+	var observationIdx *snapshotIndex
+	if caseKind == models.CaseKindPackage {
+		observationIdx = resolveObservationIndex(vc, obs, nil)
+	}
+	required := requiredCollectorsForCase(in.Case, set, obs, observationIdx)
 	deployedMs := *in.Change.DeployedMs
 	latestRequiredCollected := time.Time{}
 	for _, name := range required {
@@ -431,8 +479,29 @@ func evaluateVerificationWithContext(in VerificationInput, vc *verificationConte
 		if !ok {
 			return block("missing_collector_report")
 		}
-		if reason := collectorFailureReason(collector, deployedMs, skew, budget, obs.SnapshotCollectedAt, obs.SnapshotIngestedAt, now); reason != "" {
+		if reason := collectorFailureReason(collector, obs.Facts.EvidenceSchemaVersion, deployedMs, skew, budget, obs.SnapshotCollectedAt, obs.SnapshotIngestedAt, now); reason != "" {
 			return block(reason)
+		}
+		if rawRep, hasRaw := obs.Facts.RawCollectorReport(name); hasRaw && rawRep.Observation != nil {
+			if err := models.ValidateObservation(*rawRep.Observation); err != nil {
+				return block("inconsistent_collector_observation")
+			}
+			if rawRep.Observation.ObservedAt != nil && rawRep.Observation.ObservedAt.UnixMilli() < deployedMs {
+				return block("predeployment_collection")
+			}
+			requireObservedAt := models.ObservationRequiresTimestamp(obs.Facts, rawRep, rawRep.Observation)
+			if state, reason := models.EvaluateResourceObservation(rawRep.Observation, obs.SnapshotIngestedAt, budget, skew, requireObservedAt); state == models.ObservationStateUnknown {
+				if reason == "" {
+					return block("observation_unknown")
+				}
+				return block("observation_" + reason)
+			}
+			if state, reason := models.EvaluateResourceObservation(rawRep.Observation, now, budget+skew, skew, requireObservedAt); state == models.ObservationStateUnknown {
+				if reason == "" {
+					return block("observation_unknown")
+				}
+				return block("observation_" + reason)
+			}
 		}
 		if collector.CollectedAt.After(latestRequiredCollected) {
 			latestRequiredCollected = collector.CollectedAt
@@ -510,7 +579,6 @@ func evaluateVerificationWithContext(in VerificationInput, vc *verificationConte
 		return predicates[i].Family < predicates[j].Family
 	})
 
-	var observationIdx *snapshotIndex
 	evaluations := make([]PredicateEvaluation, 0, len(predicates))
 	for _, pred := range predicates {
 		result := evaluatePredicate(pred, in, obs, obsTime, vc, &observationIdx)

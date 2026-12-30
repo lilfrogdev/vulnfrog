@@ -247,11 +247,11 @@ func (s *SQLiteStore) AcceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 	return updated, job, err
 }
 
-func (s *SQLiteStore) AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm store.AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
-	return s.acceptSnapshotWithEvidenceAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, &confirm)
+func (s *SQLiteStore) AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm store.AgentTokenConfirmation, opts ...store.CommitAnalysisOptions) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
+	return s.acceptSnapshotWithEvidenceAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, &confirm, opts...)
 }
 
-func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm *store.AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
+func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm *store.AgentTokenConfirmation, opts ...store.CommitAnalysisOptions) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
 	if snap.ID == "" {
 		snap.ID = id.New("snp")
 	}
@@ -260,6 +260,7 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 		now = time.Now().UTC()
 	}
 	snap.CreatedAt = now
+	clock := newAnalysisClock(now, opts...)
 	origCollectedAtPresent := !snap.CollectedAt.IsZero()
 	if snap.CollectedAt.IsZero() {
 		snap.CollectedAt = now
@@ -292,6 +293,9 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 	var signalNotifications []store.SignalNotification
 
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := clock.checkExpiry(); err != nil {
+			return err
+		}
 		var currentRev int64
 		var currentHostname string
 		var cred hostCredentialState
@@ -470,7 +474,7 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 			return err
 		}
 		updatedHost = &updated
-		return nil
+		return clock.checkExpiry()
 	})
 	if err != nil {
 		return nil, nil, nil, wrapBusyError(err)
@@ -483,20 +487,196 @@ func (s *SQLiteStore) CommitHostAnalysisIfRevision(ctx context.Context, workspac
 	return s.CommitHostAnalysisWithOrigin(ctx, workspaceID, hostID, expectedRevision, models.OriginPolicy, "", findings, drift, now)
 }
 
-func (s *SQLiteStore) CommitHostAnalysisWithOrigin(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error) {
-	return s.commitHostAnalysisWithEvidence(ctx, workspaceID, hostID, expectedRevision, origin, snapshotID, false, false, findings, drift, now, true)
+func (s *SQLiteStore) CommitHostAnalysisWithOrigin(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, findings []models.Finding, drift []models.DriftEvent, now time.Time, opts ...store.CommitAnalysisOptions) ([]models.Finding, *models.Host, error) {
+	var opt store.CommitAnalysisOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	return s.commitHostAnalysisWithEvidence(ctx, workspaceID, hostID, expectedRevision, origin, snapshotID, false, false, findings, drift, now, true, opt)
 }
 
-func (s *SQLiteStore) CommitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error) {
-	return s.commitHostAnalysisWithEvidence(ctx, workspaceID, hostID, expectedRevision, origin, snapshotID, osvFailed, osvRecorded, findings, drift, now, false)
+func (s *SQLiteStore) CommitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time, opts ...store.CommitAnalysisOptions) ([]models.Finding, *models.Host, error) {
+	var opt store.CommitAnalysisOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	return s.commitHostAnalysisWithEvidence(ctx, workspaceID, hostID, expectedRevision, origin, snapshotID, osvFailed, osvRecorded, findings, drift, now, false, opt)
 }
 
-func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time, preserveExistingOSV bool) ([]models.Finding, *models.Host, error) {
+func verifyHostSuppressionParityTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, findings []models.Finding, now time.Time, knownActiveFPs, knownActiveRA map[string]struct{}) error {
+	nowStr := formatTime(now)
+	seenFPs := make(map[string]struct{}, len(knownActiveFPs))
+	seenRA := make(map[string]struct{}, len(knownActiveRA))
+	rows, err := tx.QueryContext(ctx,
+		`SELECT fingerprint FROM suppressions
+		 WHERE workspace_id = ? AND (host_id = '' OR host_id = ?)
+		   AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)`,
+		workspaceID, hostID, nowStr,
+	)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var fp string
+		if err := rows.Scan(&fp); err != nil {
+			rows.Close()
+			return err
+		}
+		if fp = strings.TrimSpace(fp); fp != "" {
+			if _, ok := knownActiveFPs[fp]; !ok {
+				rows.Close()
+				return store.ErrSuppressionStateChanged
+			}
+			seenFPs[fp] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	raRows, err := tx.QueryContext(ctx,
+		`SELECT a.id, a.target_type, a.target_value, a.host_id, c.host_id, c.fingerprint, COALESCE(f.fingerprint, ''), COALESCE(f.host_id, '')
+		 FROM risk_acceptances a
+		 CROSS JOIN risk_acceptance_coverages c
+		   ON c.workspace_id = a.workspace_id AND c.acceptance_id = a.id
+		 LEFT JOIN findings f
+		   ON f.workspace_id = a.workspace_id AND a.target_type = ? AND f.id = a.target_value
+		 WHERE a.workspace_id = ? AND a.status = ? AND a.expires_at > ?
+		   AND (a.host_id = '' OR a.host_id = ?) AND (c.host_id = '' OR c.host_id = ?)`,
+		string(models.RiskAcceptanceTargetFinding), workspaceID, string(models.RiskAcceptanceStatusActive), nowStr, hostID, hostID,
+	)
+	if err != nil {
+		return err
+	}
+	for raRows.Next() {
+		var accID, targetType, targetVal, accHost, covHost, covFP, findingFP, findingHost string
+		if err := raRows.Scan(&accID, &targetType, &targetVal, &accHost, &covHost, &covFP, &findingFP, &findingHost); err != nil {
+			raRows.Close()
+			return err
+		}
+		accHost, covHost = strings.TrimSpace(accHost), strings.TrimSpace(covHost)
+		if accHost != "" && covHost != "" && accHost != covHost {
+			continue
+		}
+		if accID = strings.TrimSpace(accID); accID != "" {
+			if _, ok := knownActiveRA[accID]; !ok {
+				raRows.Close()
+				return store.ErrSuppressionStateChanged
+			}
+			seenRA[accID] = struct{}{}
+		}
+		fp := strings.TrimSpace(covFP)
+		if fp == "" {
+			tv := strings.TrimSpace(targetVal)
+			if strings.EqualFold(strings.TrimSpace(targetType), string(models.RiskAcceptanceTargetFingerprint)) {
+				fp = tv
+			} else if strings.EqualFold(strings.TrimSpace(targetType), string(models.RiskAcceptanceTargetFinding)) && tv != "" {
+				if _, ok := knownActiveFPs[tv]; !ok {
+					raRows.Close()
+					return store.ErrSuppressionStateChanged
+				}
+				seenFPs[tv] = struct{}{}
+				if findingFP != "" && (findingHost == "" || findingHost == hostID) {
+					fp = strings.TrimSpace(findingFP)
+				}
+			}
+		}
+		if fp != "" {
+			if _, ok := knownActiveFPs[fp]; !ok {
+				raRows.Close()
+				return store.ErrSuppressionStateChanged
+			}
+			seenFPs[fp] = struct{}{}
+		}
+	}
+	if err := raRows.Err(); err != nil {
+		raRows.Close()
+		return err
+	}
+	raRows.Close()
+
+	if len(seenFPs) != len(knownActiveFPs) || len(seenRA) != len(knownActiveRA) {
+		return store.ErrSuppressionStateChanged
+	}
+
+	if len(findings) > 0 {
+		acceptances, err := loadActiveRiskAcceptances(ctx, tx, workspaceID, now)
+		if err != nil {
+			return err
+		}
+		if len(acceptances) > 0 {
+			riskIdx := newRiskAcceptanceIndex(acceptances)
+			for _, f := range findings {
+				if f.RuleID != analyzer.RuleCVEPackage {
+					continue
+				}
+				f.HostID = hostID
+				if riskSup, matched := riskAcceptanceSuppressionForFindingIndexed(riskIdx, f, now); matched {
+					_, okFP := knownActiveFPs[f.Fingerprint]
+					_, okRA := knownActiveRA[strings.TrimSpace(riskSup.ID)]
+					if !okFP && !okRA {
+						return store.ErrSuppressionStateChanged
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+type analysisClock struct {
+	base, start, expiry time.Time
+	now                 func() time.Time
+}
+
+func newAnalysisClock(base time.Time, opts ...store.CommitAnalysisOptions) analysisClock {
+	c := analysisClock{base: base}
+	if len(opts) > 0 {
+		opt := opts[0]
+		c.expiry, c.now = opt.EvidenceExpiry, opt.Now
+		if opt.EnforceSuppressionParity || !c.expiry.IsZero() {
+			c.start = time.Now()
+		}
+	}
+	return c
+}
+
+func (c analysisClock) current() time.Time {
+	if c.now != nil {
+		if t := c.now(); !t.IsZero() {
+			if t.After(c.base) {
+				return t
+			}
+			return c.base
+		}
+	}
+	if !c.start.IsZero() {
+		return c.base.Add(time.Since(c.start))
+	}
+	return c.base
+}
+
+func (c analysisClock) checkExpiry() error {
+	if !c.expiry.IsZero() && c.current().After(c.expiry) {
+		return store.ErrEvidenceExpired
+	}
+	return nil
+}
+
+func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time, preserveExistingOSV bool, opt store.CommitAnalysisOptions) ([]models.Finding, *models.Host, error) {
+	clock := newAnalysisClock(now, opt)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+
+	now = clock.current()
+	if !opt.EvidenceExpiry.IsZero() && now.After(opt.EvidenceExpiry) {
+		return nil, nil, store.ErrEvidenceExpired
+	}
 
 	row := tx.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
 	current, err := scanHost(row)
@@ -518,9 +698,30 @@ func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, worksp
 		}
 	}
 
+	if opt.ExpectedCaseGeneration != nil {
+		var currentCaseGen int64
+		if err := tx.QueryRowContext(ctx, `SELECT case_generation FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&currentCaseGen); err != nil {
+			return nil, nil, err
+		}
+		if currentCaseGen != *opt.ExpectedCaseGeneration {
+			return nil, nil, store.ErrAnalysisGenerationChanged
+		}
+	}
+
+	if opt.EnforceSuppressionParity {
+		if err := verifyHostSuppressionParityTx(ctx, tx, workspaceID, hostID, findings, now, opt.KnownActiveSuppressionFPs, opt.KnownActiveRiskAcceptanceIDs); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	persisted, signalNotifications, err := syncHostFindingsWithSignalsCoreTx(ctx, tx, workspaceID, hostID, findings, now, true, false)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(opt.ResolvedEvidencePatches) > 0 {
+		if err := patchResolvedFindingsEvidenceTx(ctx, tx, workspaceID, hostID, opt.ResolvedEvidencePatches); err != nil {
+			return nil, nil, err
+		}
 	}
 	if len(drift) > 0 {
 		if err := createDriftEventsTx(ctx, tx, drift); err != nil {
@@ -603,8 +804,17 @@ func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, worksp
 		current.Status = models.HostStatusOnline
 	}
 
+	if err := clock.checkExpiry(); err != nil {
+		return nil, nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
+	}
+	for _, f := range persisted {
+		if f.Status == models.FindingStatusSuppressed && f.Suppression != nil && f.Suppression.ExpiresAt != nil {
+			s.invalidateSuppressionExpiry(workspaceID)
+			break
+		}
 	}
 	s.notifySignals(signalNotifications)
 	return persisted, &current, nil

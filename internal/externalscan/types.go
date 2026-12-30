@@ -137,15 +137,16 @@ type EvaluateOptions struct {
 	Now                  func() time.Time
 }
 type finding struct {
-	ID           string
-	RuleID       string
-	Severity     models.Severity
-	KEV          bool
-	PackageName  string
-	Version      string
-	FixedVersion string
-	Ecosystem    string
-	Arch         string
-	ReliablePkg  bool
-	Reason       string
+	ID             string
+	RuleID         string
+	Severity       models.Severity
+	KEV            bool
+	PackageName    string
+	Version        string
+	FixedVersion   string
+	Ecosystem      string
+	CorrelationEco string
+	Arch           string
+	ReliablePkg    bool
+	Reason         string
 }

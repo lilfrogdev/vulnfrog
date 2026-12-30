@@ -228,6 +228,7 @@ func TestSnapshotIngestToxicPublicServiceDropsStaleAdvisoryOnCVEChange(t *testin
 		PID: 100, ProcessStart: 1, PackageName: "openssl", Version: "3.0.0", Architecture: "amd64", Provenance: "dpkg_owner",
 	}}
 	facts.CollectorReports = map[string]models.CollectorReport{
+		"host":             {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: collected},
 		"loaded_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: collected},
 		"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: collected},
 		"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: collected},

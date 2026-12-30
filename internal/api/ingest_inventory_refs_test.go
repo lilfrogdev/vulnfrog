@@ -540,6 +540,11 @@ func TestIngestInventoryRefsLegacyInlineCompatibility(t *testing.T) {
 	}
 
 	empty := testSnapshotFacts()
+	emptyNow := time.Now().UTC()
+	empty.CollectorReports = map[string]models.CollectorReport{
+		"packages":           {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: emptyNow},
+		"container_packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: emptyNow},
+	}
 	var emptyOut map[string]any
 	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": empty}, agentToken, &emptyOut)
 	requireStatus(t, resp, http.StatusOK)

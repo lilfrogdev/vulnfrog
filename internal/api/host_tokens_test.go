@@ -1021,9 +1021,9 @@ type gatedHostTokenStore struct {
 	validated chan time.Time
 }
 
-func (s *gatedHostTokenStore) AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm store.AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
+func (s *gatedHostTokenStore) AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm store.AgentTokenConfirmation, opts ...store.CommitAnalysisOptions) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
 	s.syncGate.block()
-	return s.Store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, confirm)
+	return s.Store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, confirm, opts...)
 }
 
 func (s *gatedHostTokenStore) MatchHostByAgentTokenHash(ctx context.Context, tokenHash string, now time.Time) (*store.AgentCredentialMatch, error) {

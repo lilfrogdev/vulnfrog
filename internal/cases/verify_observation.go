@@ -96,7 +96,8 @@ func observationFromSnapshotWithDecodedMeta(origin models.AnalysisOrigin, host m
 		raw := CollectorObservation{
 			Present:         true,
 			Status:          strings.TrimSpace(rawReport.Status),
-			Authoritative:   rawReport.Authoritative && canonicalText(rawReport.Status) == models.CollectorStatusComplete,
+			Authoritative:   rawReport.Authoritative && canonicalText(rawReport.Status) == models.CollectorStatusComplete && !rawReport.Observation.IsCarriedInventory(),
+			CarriedForward:  rawReport.Observation.IsCarriedInventory(),
 			StartedAt:       rawReport.StartedAt,
 			CollectedAt:     rawReport.CollectedAt,
 			CoverageVersion: rawReport.CoverageVersion,

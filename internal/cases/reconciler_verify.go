@@ -284,7 +284,7 @@ func collectorReportContradictsDurable(raw models.CollectorReport, durable Colle
 	if canonicalText(raw.Status) != canonicalText(durable.Status) {
 		return true
 	}
-	rawAuthoritative := raw.Authoritative && canonicalText(raw.Status) == models.CollectorStatusComplete
+	rawAuthoritative := raw.Authoritative && canonicalText(raw.Status) == models.CollectorStatusComplete && !raw.Observation.IsCarriedInventory()
 	if rawAuthoritative != durable.Authoritative {
 		return true
 	}

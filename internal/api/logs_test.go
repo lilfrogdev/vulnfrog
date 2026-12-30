@@ -386,27 +386,35 @@ func TestFIMStatusAndLogEvents(t *testing.T) {
 	env.setupAdmin()
 	hostID, agentToken := env.enrollHost()
 
+	firstAt := time.Now().UTC().Add(-2 * time.Minute)
 	first := testSnapshotFacts()
 	first.Collectors = []models.CollectorStatus{{Name: "fim", OK: true}}
+	first.CollectorReports = map[string]models.CollectorReport{
+		"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: firstAt},
+	}
 	first.FIM = []models.FIMEntry{
 		{Path: "/etc/ssh/sshd_config", SHA256: "aaaa", Mode: "0600", UID: 0, GID: 0, Size: 100, Exists: true},
 		{Path: "/etc/passwd", SHA256: "pppp", Mode: "0644", UID: 0, GID: 0, Size: 200, Exists: true},
 	}
 	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
-		"collected_at": time.Now().UTC().Add(-2 * time.Minute),
+		"collected_at": firstAt,
 		"facts":        first,
 	}, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 
+	secondAt := time.Now().UTC().Add(-time.Minute)
 	second := testSnapshotFacts()
 	second.Collectors = []models.CollectorStatus{{Name: "fim", OK: true}}
+	second.CollectorReports = map[string]models.CollectorReport{
+		"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: secondAt},
+	}
 	second.FIM = []models.FIMEntry{
 		{Path: "/etc/ssh/sshd_config", SHA256: "bbbb", Mode: "0600", UID: 0, GID: 0, Size: 120, Exists: true},
 		{Path: "/etc/passwd", SHA256: "pppp", Mode: "0644", UID: 0, GID: 0, Size: 200, Exists: true},
 		{Path: "/etc/ld.so.preload", SHA256: "cccc", Mode: "0644", UID: 0, GID: 0, Size: 12, Exists: true},
 	}
 	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{
-		"collected_at": time.Now().UTC().Add(-time.Minute),
+		"collected_at": secondAt,
 		"facts":        second,
 	}, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)

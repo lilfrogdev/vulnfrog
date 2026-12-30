@@ -60,12 +60,22 @@ func canonicalizeTarget(target models.CaseTarget) (models.CaseTarget, error) {
 	case models.CaseKindPackage:
 		canonical.Ecosystem = canonicalText(target.Ecosystem)
 		canonical.Manager = canonicalText(target.Manager)
-		canonical.PackageName = canonicalText(target.PackageName)
+		canonical.CaseSensitive = target.CaseSensitive
+		if target.CaseSensitive {
+			canonical.PackageName = strings.TrimSpace(target.PackageName)
+		} else {
+			canonical.PackageName = canonicalText(target.PackageName)
+		}
 		canonical.Arch = canonicalText(target.Arch)
 	case models.CaseKindContainerPackage:
 		canonical.ImageID = canonicalImageID(target.ImageID)
 		canonical.Ecosystem = canonicalText(target.Ecosystem)
-		canonical.PackageName = canonicalText(target.PackageName)
+		canonical.CaseSensitive = target.CaseSensitive
+		if target.CaseSensitive {
+			canonical.PackageName = strings.TrimSpace(target.PackageName)
+		} else {
+			canonical.PackageName = canonicalText(target.PackageName)
+		}
 		canonical.Arch = canonicalText(target.Arch)
 	case models.CaseKindPort:
 		canonical.Protocol = canonicalText(target.Protocol)
@@ -425,13 +435,20 @@ func classifyFindingTargetWithIndex(f models.Finding, idx *snapshotIndex) models
 	}
 
 	if signalsContainerFinding(f) {
-		pkgName := canonicalText(evidenceString(evidence, "package", "package_name", "name"))
-		if pkgName != "" {
+		rawPkgName := strings.TrimSpace(evidenceString(evidence, "package", "package_name", "name"))
+		if rawPkgName != "" {
+			manager := canonicalText(evidenceString(evidence, "manager"))
+			rawEco := evidenceString(evidence, "osv_ecosystem", "ecosystem")
+			caseSensitive := evidenceBool(evidence, "case_disambiguated") || analyzer.IsRPMEcosystem(rawEco) || analyzer.IsRPMEcosystem(manager)
+			pkgName := canonicalText(rawPkgName)
+			if caseSensitive {
+				pkgName = rawPkgName
+			}
 			imageID, ecoLookup, archLookup := idx.resolveContainerImage(evidence)
 			if imageID != "" {
 				containerID := canonicalText(evidenceString(evidence, "container_id"))
 				containerName := canonicalText(evidenceString(evidence, "container_name", "container"))
-				lookupEco, lookupManager, lookupArch := idx.resolveContainerPackageMetadata(pkgName, imageID, containerID, containerName)
+				lookupEco, lookupManager, lookupArch := idx.resolveContainerPackageMetadataWithCase(pkgName, imageID, containerID, containerName, caseSensitive)
 				ecosystem := canonicalText(evidenceString(evidence, "ecosystem"))
 				if ecosystem == "" {
 					ecosystem = ecoLookup
@@ -439,9 +456,12 @@ func classifyFindingTargetWithIndex(f models.Finding, idx *snapshotIndex) models
 				if ecosystem == "" {
 					ecosystem = lookupEco
 				}
-				manager := canonicalText(evidenceString(evidence, "manager"))
 				if manager == "" {
 					manager = lookupManager
+				}
+				if !caseSensitive && (analyzer.IsRPMEcosystem(ecosystem) || analyzer.IsRPMEcosystem(manager)) {
+					caseSensitive = true
+					pkgName = rawPkgName
 				}
 				arch := canonicalText(evidenceString(evidence, "arch"))
 				if arch == "" {
@@ -451,12 +471,13 @@ func classifyFindingTargetWithIndex(f models.Finding, idx *snapshotIndex) models
 					arch = lookupArch
 				}
 				return models.CaseTarget{
-					Kind:        models.CaseKindContainerPackage,
-					ImageID:     canonicalImageID(imageID),
-					Manager:     manager,
-					Ecosystem:   ecosystem,
-					PackageName: pkgName,
-					Arch:        arch,
+					Kind:          models.CaseKindContainerPackage,
+					ImageID:       canonicalImageID(imageID),
+					Manager:       manager,
+					Ecosystem:     ecosystem,
+					PackageName:   pkgName,
+					CaseSensitive: caseSensitive,
+					Arch:          arch,
 				}
 			}
 		}
@@ -465,27 +486,37 @@ func classifyFindingTargetWithIndex(f models.Finding, idx *snapshotIndex) models
 
 	if f.Category == models.CategoryCVE || f.RuleID == analyzer.RuleCVEPackage ||
 		evidenceString(evidence, "package") != "" {
-		pkgName := canonicalText(evidenceString(evidence, "package", "package_name", "name"))
-		if pkgName != "" {
-			lookupEco, lookupManager, lookupArch := idx.resolveHostPackageMetadata(pkgName)
-			ecosystem := canonicalText(evidenceString(evidence, "ecosystem"))
-			if ecosystem == "" {
-				ecosystem = lookupEco
-			}
+		rawPkgName := strings.TrimSpace(evidenceString(evidence, "package", "package_name", "name"))
+		if rawPkgName != "" {
 			manager := canonicalText(evidenceString(evidence, "manager"))
+			rawEco := evidenceString(evidence, "osv_ecosystem", "ecosystem")
+			caseSensitive := evidenceBool(evidence, "case_disambiguated") || analyzer.IsRPMEcosystem(rawEco) || analyzer.IsRPMEcosystem(manager)
+			pkgName := canonicalText(rawPkgName)
+			if caseSensitive {
+				pkgName = rawPkgName
+			}
+			lookupEco, lookupManager, lookupArch := idx.resolveHostPackageMetadataWithCase(pkgName, caseSensitive)
 			if manager == "" {
 				manager = lookupManager
 			}
+			ecosystem := resolveHostFindingEcosystem(evidence, lookupEco, manager, idx)
+			if !caseSensitive && (analyzer.IsRPMEcosystem(ecosystem) || analyzer.IsRPMEcosystem(manager)) {
+				caseSensitive = true
+				pkgName = rawPkgName
+			}
 			arch := canonicalText(evidenceString(evidence, "arch"))
-			if arch == "" {
+			if len(evidenceArches(evidence)) > 1 {
+				arch = ""
+			} else if arch == "" {
 				arch = lookupArch
 			}
 			return models.CaseTarget{
-				Kind:        models.CaseKindPackage,
-				Ecosystem:   ecosystem,
-				Manager:     manager,
-				PackageName: pkgName,
-				Arch:        arch,
+				Kind:          models.CaseKindPackage,
+				Ecosystem:     ecosystem,
+				Manager:       manager,
+				PackageName:   pkgName,
+				CaseSensitive: caseSensitive,
+				Arch:          arch,
 			}
 		}
 	}
@@ -572,7 +603,21 @@ func memberHash(members []models.Finding) []byte {
 func memberHashForTarget(members []models.Finding, target models.CaseTarget) []byte {
 	buf := make([]byte, 0, len(MemberHashDomain)+len(members)*256)
 	buf = append(buf, MemberHashDomain...)
-	for _, member := range members {
+	hasSemanticsExt := false
+	type memberSemantics struct {
+		idx           int
+		fixComp       string
+		nonMono       bool
+		reqComps      []string
+		reqCaseSens   []bool
+		arches        []string
+		osvEco        string
+		caseSensitive bool
+		exactPkg      string
+		fixesInvalid  bool
+	}
+	var semantics []memberSemantics
+	for mIdx, member := range members {
 		buf = appendLenPrefixed(buf, member.ID)
 		buf = appendLenPrefixed(buf, member.Fingerprint)
 		buf = appendLenPrefixed(buf, member.RuleID)
@@ -603,7 +648,10 @@ func memberHashForTarget(members []models.Finding, target models.CaseTarget) []b
 		buf = appendLenPrefixed(buf, canonicalText(target.PackageName))
 		buf = appendLenPrefixed(buf, canonicalText(target.Ecosystem))
 		buf = appendLenPrefixed(buf, canonicalImageID(target.ImageID))
-		for _, req := range normalizedAdvisoryRequirementsForFinding(member, target) {
+		reqs := normalizedAdvisoryRequirementsForFinding(member, target)
+		hasReqComp := false
+		hasReqCaseSens := false
+		for _, req := range reqs {
 			buf = appendLenPrefixed(buf, req.AdvisoryID)
 			buf = appendLenPrefixed(buf, req.Ecosystem)
 			buf = appendLenPrefixed(buf, req.PackageName)
@@ -613,6 +661,164 @@ func memberHashForTarget(members []models.Finding, target models.CaseTarget) []b
 			buf = appendLenPrefixed(buf, req.ApplicableRange)
 			buf = appendLenPrefixed(buf, req.RequiredFixedVersion)
 			buf = appendLenPrefixed(buf, req.AdvisorySourceIdentity)
+			if req.Comparator != "" {
+				hasReqComp = true
+			}
+			if req.CaseSensitive {
+				hasReqCaseSens = true
+			}
+		}
+		fixComp, nonMono, fixAvailFalse, metaInvalidReason := validatePackageProofMetadata(member.Evidence)
+		osvEco := canonicalText(evidenceString(member.Evidence, "osv_ecosystem"))
+		memberMgr := canonicalText(evidenceString(member.Evidence, "manager"))
+		if memberMgr == "" {
+			memberMgr = canonicalText(target.Manager)
+		}
+		memberEco := resolveHostFindingEcosystem(member.Evidence, target.Ecosystem, memberMgr, nil)
+		caseSens := evidenceBool(member.Evidence, "case_disambiguated") || target.CaseSensitive || analyzer.IsRPMEcosystem(memberEco) || analyzer.IsRPMEcosystem(memberMgr)
+		exactPkg := ""
+		if caseSens {
+			exactPkg = strings.TrimSpace(evidenceString(member.Evidence, "package", "package_name", "name"))
+		}
+		fixesInvalid := metaInvalidReason != "" || fixAvailFalse
+		if !fixesInvalid {
+			if rawFixes, hasFixes := member.Evidence["advisory_fixes"]; hasFixes {
+				if _, _, valid := parseAdvisoryFixValueStrict(rawFixes); !valid {
+					fixesInvalid = true
+				}
+			}
+		}
+		if !fixesInvalid {
+			if _, valid := parseLegacyAdvisoriesStrict(member.Evidence["advisories"]); !valid {
+				fixesInvalid = true
+			}
+		}
+		if !fixesInvalid && fixComp == "mixed" {
+			for _, req := range reqs {
+				if strings.TrimSpace(req.Comparator) == "" {
+					fixesInvalid = true
+					break
+				}
+			}
+		}
+		if !fixesInvalid {
+			tPkg := strings.TrimSpace(evidenceString(member.Evidence, "package", "package_name", "name"))
+			if tPkg == "" {
+				tPkg = strings.TrimSpace(target.PackageName)
+			}
+			memberArches := evidenceArches(member.Evidence)
+			tArch := canonicalText(evidenceString(member.Evidence, "arch"))
+			if len(memberArches) > 1 {
+				tArch = ""
+			} else if tArch == "" {
+				tArch = canonicalText(target.Arch)
+			}
+			tImg := canonicalImageID(evidenceString(member.Evidence, "image_id", "container_image"))
+			if tImg == "" {
+				tImg = canonicalImageID(target.ImageID)
+			}
+			isCont := target.Kind == models.CaseKindContainerPackage || tImg != ""
+			for _, req := range reqs {
+				if requirementConflictsWithTarget(req, tPkg, caseSens, memberEco, memberMgr, tArch, tImg, isCont) {
+					fixesInvalid = true
+					break
+				}
+				reqCmpEco := req.Ecosystem
+				if req.Comparator != "" {
+					reqCmpEco = req.Comparator
+				}
+				if !validRequiredFixedVersion(reqCmpEco, req.RequiredFixedVersion) {
+					fixesInvalid = true
+					break
+				}
+			}
+			if !fixesInvalid && len(reqs) == 0 {
+				if sf := strings.TrimSpace(evidenceString(member.Evidence, "fixed_version")); sf != "" {
+					sCmpEco := memberEco
+					if fixComp != "" && fixComp != "mixed" {
+						sCmpEco = fixComp
+					}
+					if !validRequiredFixedVersion(sCmpEco, sf) {
+						fixesInvalid = true
+					}
+				}
+			}
+		}
+		memberArches := evidenceArches(member.Evidence)
+		if fixComp != "" || nonMono || hasReqComp || hasReqCaseSens || len(memberArches) > 0 || osvEco != "" || caseSens || fixesInvalid {
+			hasSemanticsExt = true
+			var reqComps []string
+			if hasReqComp {
+				reqComps = make([]string, len(reqs))
+				for i, req := range reqs {
+					reqComps[i] = req.Comparator
+				}
+			}
+			var reqCaseSens []bool
+			if hasReqCaseSens {
+				reqCaseSens = make([]bool, len(reqs))
+				for i, req := range reqs {
+					reqCaseSens[i] = req.CaseSensitive
+				}
+			}
+			semantics = append(semantics, memberSemantics{
+				idx:           mIdx,
+				fixComp:       fixComp,
+				nonMono:       nonMono,
+				reqComps:      reqComps,
+				reqCaseSens:   reqCaseSens,
+				arches:        memberArches,
+				osvEco:        osvEco,
+				caseSensitive: caseSens,
+				exactPkg:      exactPkg,
+				fixesInvalid:  fixesInvalid,
+			})
+		}
+	}
+	if hasSemanticsExt {
+		buf = append(buf, "\x00fix_semantics_v1\x00"...)
+		for _, s := range semantics {
+			buf = appendLenPrefixed(buf, fmt.Sprintf("%d", s.idx))
+			buf = appendLenPrefixed(buf, s.fixComp)
+			if s.nonMono {
+				buf = appendLenPrefixed(buf, "1")
+			} else {
+				buf = appendLenPrefixed(buf, "")
+			}
+			buf = appendLenPrefixed(buf, fmt.Sprintf("%d", len(s.reqComps)))
+			for _, comp := range s.reqComps {
+				buf = appendLenPrefixed(buf, comp)
+			}
+			if s.osvEco != "" || s.caseSensitive || s.fixesInvalid || len(s.reqCaseSens) > 0 || len(s.arches) > 0 {
+				buf = appendLenPrefixed(buf, s.osvEco)
+				if s.caseSensitive {
+					buf = appendLenPrefixed(buf, "1")
+					buf = appendLenPrefixed(buf, s.exactPkg)
+				} else {
+					buf = appendLenPrefixed(buf, "")
+				}
+				if s.fixesInvalid {
+					buf = appendLenPrefixed(buf, "invalid")
+				}
+				if len(s.reqCaseSens) > 0 {
+					buf = appendLenPrefixed(buf, "req_case")
+					buf = appendLenPrefixed(buf, fmt.Sprintf("%d", len(s.reqCaseSens)))
+					for _, cs := range s.reqCaseSens {
+						if cs {
+							buf = appendLenPrefixed(buf, "1")
+						} else {
+							buf = appendLenPrefixed(buf, "0")
+						}
+					}
+				}
+				if len(s.arches) > 0 {
+					buf = appendLenPrefixed(buf, "arches")
+					buf = appendLenPrefixed(buf, fmt.Sprintf("%d", len(s.arches)))
+					for _, a := range s.arches {
+						buf = appendLenPrefixed(buf, a)
+					}
+				}
+			}
 		}
 	}
 	sum := sha256.Sum256(buf)

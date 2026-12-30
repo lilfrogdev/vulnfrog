@@ -121,6 +121,17 @@ func newFindingLifecycleEnv(t *testing.T, ls logstore.LogStore) (*testEnv, *api.
 }
 
 func sshClosedSnapshotFacts() models.SnapshotFacts {
+	now := time.Now().UTC().Truncate(time.Second)
+	completeFam := true
+	rep := models.CollectorReport{
+		Status:          models.CollectorStatusComplete,
+		StartedAt:       now.Add(-5 * time.Second),
+		CollectedAt:     now,
+		Authoritative:   true,
+		CoverageVersion: models.CurrentCoverageVersion,
+	}
+	portsRep := rep
+	portsRep.PortsCompleteFamilies = &completeFam
 	return models.SnapshotFacts{
 		Host: models.HostMetadata{
 			Hostname: "prod-1", OS: "linux", Distro: "ubuntu", DistroVersion: "24.04",
@@ -128,6 +139,11 @@ func sshClosedSnapshotFacts() models.SnapshotFacts {
 		},
 		Firewall: models.FirewallPosture{Backend: "nftables", Active: true, DefaultInbound: "deny"},
 		SSH:      models.SSHConfig{Present: false},
+		CollectorReports: map[string]models.CollectorReport{
+			"ports":    portsRep,
+			"firewall": rep,
+			"ssh":      rep,
+		},
 	}
 }
 

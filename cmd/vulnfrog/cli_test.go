@@ -6116,3 +6116,17 @@ func TestHostsSuppressesOutdatedWhenServerVersionUnavailable(t *testing.T) {
 		requireNotContains(t, out, `"version_outdated"`)
 	})
 }
+
+func TestTriageCLISummaryIncludesUnknownCount(t *testing.T) {
+	hub := newTestHub(t)
+	hub.triage.Summary = models.TriageSummary{TotalHosts: 1, Unknown: 1}
+	hub.triage.Hosts = []models.TriageHostResult{{
+		HostID: "hst_nosnap", Hostname: "nosnap-host", HostStatus: models.HostStatusOnline,
+		Verdict: models.VerdictUnknown, Reasons: []string{"No snapshot is available for this host, so exposure cannot be verified."},
+	}}
+	h := newCLI(t)
+	code, out, _ := h.run("triage", "--cve", "CVE-2024-6387", "--url", hub.url(), "--key", "test-key")
+	requireCode(t, code, 0)
+	requireContains(t, out, "1 UNKNOWN")
+	requireContains(t, out, "(1 hosts)")
+}

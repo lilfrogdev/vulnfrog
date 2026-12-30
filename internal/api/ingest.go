@@ -531,6 +531,10 @@ func (s *Server) handleIngestSnapshotWithRefsMode(w http.ResponseWriter, r *http
 	}()
 	analysis, err := s.analyzeSnapshot(ctx, p.WorkspaceID, *updatedHost, snap, prev, analysisFIMFindings, now, false, carriedForward, nil)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "host not found")
+			return
+		}
 		switch snapshotAnalysisLoadStage(err) {
 		case snapshotLoadPolicy:
 			writeError(w, http.StatusInternalServerError, "unable to load policy")
@@ -544,7 +548,159 @@ func (s *Server) handleIngestSnapshotWithRefsMode(w http.ResponseWriter, r *http
 		return
 	}
 
-	persisted, committedHost, err := s.store.CommitHostAnalysisWithEvidence(ctx, p.WorkspaceID, host.ID, updatedHost.Revision, models.OriginSnapshot, snap.ID, analysis.osvFailed, analysis.osvRecorded, analysis.res.Findings, nil, now)
+	var (
+		persisted     []models.Finding
+		committedHost *models.Host
+		commitNow     time.Time
+		commitHost    = *updatedHost
+	)
+	for attempt := 0; attempt < 4; attempt++ {
+		commitNow = s.currentTime()
+		if !analysis.nextEvidenceExp.IsZero() && commitNow.After(analysis.nextEvidenceExp) {
+			latestHost, lerr := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
+			if lerr != nil {
+				err = lerr
+				break
+			}
+			if latestHost.Revision != updatedHost.Revision {
+				err = store.ErrStaleRevision
+				break
+			}
+			commitHost = *latestHost
+			var aerr error
+			analysis, aerr = s.analyzeSnapshot(ctx, p.WorkspaceID, commitHost, snap, prev, analysisFIMFindings, s.currentTime(), false, carriedForward, nil)
+			if aerr != nil {
+				err = aerr
+				break
+			}
+			if attempt < 3 {
+				continue
+			}
+			commitNow = s.currentTime()
+		}
+		if !analysis.minSupExp.IsZero() && !commitNow.Before(analysis.minSupExp) {
+			if _, rerr := s.reconcileSnapshotAnalysis(ctx, p.WorkspaceID, commitHost, snap, prev, analysisFIMFindings, false, carriedForward, analysis); rerr != nil {
+				if errors.Is(rerr, store.ErrAnalysisGenerationChanged) && attempt < 3 {
+					latestHost, lerr := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
+					if lerr != nil {
+						err = lerr
+						break
+					}
+					if latestHost.Revision != updatedHost.Revision {
+						err = store.ErrStaleRevision
+						break
+					}
+					commitHost = *latestHost
+					var aerr error
+					analysis, aerr = s.analyzeSnapshot(ctx, p.WorkspaceID, commitHost, snap, prev, analysisFIMFindings, s.currentTime(), false, carriedForward, nil)
+					if aerr != nil {
+						err = aerr
+						break
+					}
+					continue
+				}
+				err = rerr
+				break
+			}
+			commitNow = s.currentTime()
+			if !analysis.nextEvidenceExp.IsZero() && commitNow.After(analysis.nextEvidenceExp) {
+				latestHost, lerr := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
+				if lerr != nil {
+					err = lerr
+					break
+				}
+				if latestHost.Revision != updatedHost.Revision {
+					err = store.ErrStaleRevision
+					break
+				}
+				commitHost = *latestHost
+				var aerr error
+				analysis, aerr = s.analyzeSnapshot(ctx, p.WorkspaceID, commitHost, snap, prev, analysisFIMFindings, s.currentTime(), false, carriedForward, nil)
+				if aerr != nil {
+					err = aerr
+					break
+				}
+				if attempt < 3 {
+					continue
+				}
+				commitNow = s.currentTime()
+			}
+		}
+		persisted, committedHost, err = s.store.CommitHostAnalysisWithEvidence(ctx, p.WorkspaceID, host.ID, updatedHost.Revision, models.OriginSnapshot, snap.ID, analysis.osvFailed, analysis.osvRecorded, analysis.res.Findings, nil, commitNow, store.CommitAnalysisOptions{
+			ResolvedEvidencePatches:      analysis.res.ResolvedEvidencePatches,
+			KnownActiveSuppressionFPs:    analysis.knownSupFPs,
+			KnownActiveRiskAcceptanceIDs: analysis.knownRA,
+			EnforceSuppressionParity:     true,
+			ExpectedCaseGeneration:       analysis.caseGen,
+			EvidenceExpiry:               analysis.nextEvidenceExp,
+			Now:                          s.currentTime,
+		})
+		if (errors.Is(err, store.ErrAnalysisGenerationChanged) || errors.Is(err, store.ErrEvidenceExpired)) && attempt < 3 {
+			latestHost, lerr := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
+			if lerr != nil {
+				err = lerr
+				break
+			}
+			if latestHost.Revision != updatedHost.Revision {
+				err = store.ErrStaleRevision
+				break
+			}
+			commitHost = *latestHost
+			var aerr error
+			analysis, aerr = s.analyzeSnapshot(ctx, p.WorkspaceID, commitHost, snap, prev, analysisFIMFindings, s.currentTime(), false, carriedForward, nil)
+			if aerr != nil {
+				err = aerr
+				break
+			}
+			continue
+		}
+		if !errors.Is(err, store.ErrSuppressionStateChanged) || attempt == 3 {
+			break
+		}
+		retryNow := s.currentTime()
+		if !analysis.nextEvidenceExp.IsZero() && retryNow.After(analysis.nextEvidenceExp) {
+			latestHost, lerr := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
+			if lerr != nil {
+				err = lerr
+				break
+			}
+			if latestHost.Revision != updatedHost.Revision {
+				err = store.ErrStaleRevision
+				break
+			}
+			commitHost = *latestHost
+			var aerr error
+			analysis, aerr = s.analyzeSnapshot(ctx, p.WorkspaceID, commitHost, snap, prev, analysisFIMFindings, retryNow, false, carriedForward, nil)
+			if aerr != nil {
+				err = aerr
+				break
+			}
+			continue
+		}
+		if _, rerr := s.reconcileSnapshotAnalysis(ctx, p.WorkspaceID, commitHost, snap, prev, analysisFIMFindings, false, carriedForward, analysis); rerr != nil {
+			if errors.Is(rerr, store.ErrAnalysisGenerationChanged) && attempt < 3 {
+				latestHost, lerr := s.store.GetHost(ctx, p.WorkspaceID, host.ID)
+				if lerr != nil {
+					err = lerr
+					break
+				}
+				if latestHost.Revision != updatedHost.Revision {
+					err = store.ErrStaleRevision
+					break
+				}
+				commitHost = *latestHost
+				var aerr error
+				analysis, aerr = s.analyzeSnapshot(ctx, p.WorkspaceID, commitHost, snap, prev, analysisFIMFindings, s.currentTime(), false, carriedForward, nil)
+				if aerr != nil {
+					err = aerr
+					break
+				}
+				continue
+			}
+			err = rerr
+			break
+		}
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "host not found")
@@ -573,7 +729,12 @@ func (s *Server) handleIngestSnapshotWithRefsMode(w http.ResponseWriter, r *http
 		writeError(w, http.StatusInternalServerError, "unable to save findings")
 		return
 	}
-	committedHost = s.autoResolveStaleSSHBruteforce(ctx, p.WorkspaceID, committedHost, snap, now)
+	if s.logStore != nil && len(analysis.res.FIMLogEvents) > 0 {
+		if err := s.logStore.Append(ctx, p.WorkspaceID, analysis.res.FIMLogEvents); err != nil {
+			log.Printf("api: append FIM log events: %v", err)
+		}
+	}
+	committedHost = s.autoResolveStaleSSHBruteforce(ctx, p.WorkspaceID, committedHost, snap, commitNow)
 	s.afterFindingsPersisted(ctx, p.WorkspaceID, committedHost, persisted, analysis.policy, r, false)
 
 	resp := map[string]any{
@@ -609,10 +770,45 @@ func snapshotInventoryRefsResponse(facts models.SnapshotFacts) (*models.Snapshot
 }
 
 type snapshotAnalysis struct {
-	res         analyzer.AnalysisResult
-	policy      *models.Policy
-	osvFailed   bool
-	osvRecorded bool
+	res             analyzer.AnalysisResult
+	rawRes          analyzer.AnalysisResult
+	policy          *models.Policy
+	osvFailed       bool
+	osvRecorded     bool
+	knownSupFPs     map[string]struct{}
+	knownRA         map[string]struct{}
+	minSupExp       time.Time
+	nextEvidenceExp time.Time
+	caseGen         *int64
+}
+
+func cloneAnalysisResultForReconcile(src analyzer.AnalysisResult) analyzer.AnalysisResult {
+	out := src
+	if len(src.Findings) > 0 {
+		out.Findings = make([]models.Finding, len(src.Findings))
+		for i, f := range src.Findings {
+			fc := f
+			if f.Evidence != nil {
+				ev := make(map[string]any, len(f.Evidence))
+				for k, v := range f.Evidence {
+					ev[k] = v
+				}
+				fc.Evidence = ev
+			}
+			if len(f.CVEIDs) > 0 {
+				fc.CVEIDs = append([]string(nil), f.CVEIDs...)
+			}
+			if len(f.ToxicFactors) > 0 {
+				fc.ToxicFactors = append([]string(nil), f.ToxicFactors...)
+			}
+			if len(f.Controls) > 0 {
+				fc.Controls = append([]string(nil), f.Controls...)
+			}
+			out.Findings[i] = fc
+		}
+	}
+	out.ResolvedEvidencePatches = nil
+	return out
 }
 
 type snapshotLoadStage int
@@ -668,13 +864,22 @@ func (s *Server) acceptIngestSnapshot(
 		confirmRes  *store.AgentTokenConfirmResult
 		err         error
 	)
-	if isAsync {
-		updatedHost, _, confirmRes, err = s.store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, true, s.configuredBaseURL(), s.asyncMaxPending, confirm)
-	} else {
-		updatedHost, _, confirmRes, err = s.store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, false, "", 0, confirm)
+	var opt store.CommitAnalysisOptions
+	if len(drift) > 0 || len(fimFindings) > 0 {
+		opt.EvidenceExpiry = earliestSnapshotEvidenceExpiry(&snap, snap.CreatedAt)
+		opt.Now = s.currentTime
 	}
+	var baseURL string
+	var maxPending int
+	if isAsync {
+		baseURL, maxPending = s.configuredBaseURL(), s.asyncMaxPending
+	}
+	updatedHost, _, confirmRes, err = s.store.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, p.WorkspaceID, *host, snap, drift, fimFindings, evidenceMeta, isAsync, baseURL, maxPending, confirm, opt)
 	if err != nil {
 		switch {
+		case errors.Is(err, store.ErrEvidenceExpired):
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "snapshot evidence expired, collect a fresh snapshot")
 		case errors.Is(err, store.ErrHostTokenUnauthorized):
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 		case errors.Is(err, store.ErrBusy):
@@ -717,6 +922,11 @@ func (s *Server) analyzeSnapshot(
 	if err != nil {
 		return nil, &snapshotAnalysisError{stage: snapshotLoadPolicy, err: err}
 	}
+	caseState, err := s.store.GetHostCaseState(ctx, workspaceID, host.ID)
+	if err != nil {
+		return nil, err
+	}
+	caseGen := caseState.CaseGeneration
 	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
 	if err != nil {
 		return nil, &snapshotAnalysisError{stage: snapshotLoadSuppressions, err: err}
@@ -736,53 +946,619 @@ func (s *Server) analyzeSnapshot(
 			unresolvedByFP[f.Fingerprint] = f
 		}
 	}
+	var suppressedHistory map[string]models.Finding
+	supIdx, err := s.loadActiveSuppressionIndex(ctx, workspaceID, host.ID, suppressions, now)
+	if err != nil {
+		return nil, &snapshotAnalysisError{stage: snapshotLoadSuppressions, err: err}
+	}
+	if missingFPs := supIdx.missingForHost(host.ID, unresolvedByFP); len(missingFPs) > 0 {
+		resolved, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{
+			HostID:       host.ID,
+			Status:       models.FindingStatusResolved,
+			Fingerprints: missingFPs,
+		})
+		if err != nil {
+			return nil, &snapshotAnalysisError{stage: snapshotLoadFindings, err: err}
+		}
+		for _, f := range resolved {
+			if f.RuleID != analyzer.RuleCVEPackage && f.RuleID != analyzer.RuleToxicPublicService {
+				continue
+			}
+			if suppressedHistory == nil {
+				suppressedHistory = make(map[string]models.Finding, len(resolved))
+			}
+			suppressedHistory[f.Fingerprint] = f
+		}
+	}
 
-	refNow := snap.CreatedAt
-	if refNow.IsZero() {
-		refNow = now
+	ingestNow := snap.CreatedAt
+	if ingestNow.IsZero() {
+		ingestNow = now
 	}
 	ctxWithOSV, osvAttempt := withOSVAttemptTracker(ctx)
-	res := s.analyzer.AnalyzeWithOptions(ctxWithOSV, workspaceID, host, snap, prev, *policy, suppressions, analyzer.AnalyzeOptions{
-		SkipAttackSurface: true,
-		SkipDrift:         true,
-		SkipFIM:           prev != nil,
-		ReferenceNow:      refNow,
-		CarriedCollectors: carried,
+	rawRes := s.analyzer.AnalyzeWithOptions(ctxWithOSV, workspaceID, host, snap, prev, *policy, suppressions, analyzer.AnalyzeOptions{
+		SkipAttackSurface:  true,
+		SkipDrift:          true,
+		SkipFIM:            prev != nil,
+		ReferenceNow:       now,
+		IngestReferenceNow: ingestNow,
+		CarriedCollectors:  carried,
 	})
 	hasPackages := len(snap.Facts.Packages) > 0 || len(snap.Facts.ContainerPackages) > 0
-	osvFailed := res.OSVFailed || osvAttempt.failed.Load()
+	osvFailed := rawRes.OSVFailed || osvAttempt.failed.Load()
 	osvRecorded := s.osvOutcomeRecorded(policy, osvAttempt, hasPackages)
-	if prev != nil && len(fimFindings) > 0 {
-		analyzer.ApplySuppressions(fimFindings, host.ID, suppressions, now)
-		res.Findings = append(res.Findings, fimFindings...)
-	}
 	if ctx.Err() == nil && (aborted == nil || !aborted()) && !s.airgapMode && policy.EnableOSV && osvFailed {
 		s.recordAdvisoryOutcome(now, "OSV lookup failed")
 	}
 	if aborted != nil && aborted() {
 		return nil, errSnapshotAnalysisAborted
 	}
-	analyzer.CarryForwardUnverifiedFindingsWithOptions(&res, snap.Facts, unresolvedByFP, analyzer.CarryForwardOptions{
-		Host:                 host,
-		IncludeFIMTransition: carryForwardAll,
-		OSVFailed:            osvFailed,
-		OSVEvaluated:         res.OSVEvaluated,
-		KernelQuerySucceeded: res.KernelQuerySucceeded,
-		ReferenceNow:         refNow,
-		CheckFreshness:       snapshotRequiresEvidenceAuthority(snap.Facts),
-		CarriedCollectors:    carried,
-		Suppressions:         suppressions,
-		ApplySuppressions:    true,
-		SuppressionNow:       now,
-	})
-	if s.logStore != nil && len(res.FIMLogEvents) > 0 {
-		if err := s.logStore.Append(ctx, workspaceID, res.FIMLogEvents); err != nil {
-			log.Printf("api: append FIM log events: %v", err)
+	analysis := &snapshotAnalysis{
+		rawRes:          rawRes,
+		policy:          policy,
+		osvFailed:       osvFailed,
+		osvRecorded:     osvRecorded,
+		nextEvidenceExp: earliestSnapshotEvidenceExpiry(&snap, now),
+		caseGen:         &caseGen,
+	}
+	if err := s.reconcileSnapshotAnalysisWithLoaded(ctx, workspaceID, host, snap, prev, fimFindings, now, carryForwardAll, carried, analysis, suppressions, openByFP, unresolvedByFP, supIdx, suppressedHistory); err != nil {
+		return nil, err
+	}
+	return analysis, nil
+}
+
+func (s *Server) reconcileSnapshotAnalysis(
+	ctx context.Context,
+	workspaceID string,
+	host models.Host,
+	snap models.Snapshot,
+	prev *models.Snapshot,
+	fimFindings []models.Finding,
+	carryForwardAll bool,
+	carried map[string]bool,
+	analysis *snapshotAnalysis,
+) (time.Time, error) {
+	caseState, err := s.store.GetHostCaseState(ctx, workspaceID, host.ID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if analysis.caseGen != nil && caseState.CaseGeneration != *analysis.caseGen {
+		return time.Time{}, store.ErrAnalysisGenerationChanged
+	}
+	suppressions, err := s.store.ListSuppressions(ctx, workspaceID)
+	if err != nil {
+		return time.Time{}, &snapshotAnalysisError{stage: snapshotLoadSuppressions, err: err}
+	}
+	existing, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: host.ID, ExcludeStatus: models.FindingStatusResolved})
+	if err != nil {
+		return time.Time{}, &snapshotAnalysisError{stage: snapshotLoadFindings, err: err}
+	}
+	openByFP := make(map[string]models.Finding, len(existing))
+	unresolvedByFP := make(map[string]models.Finding, len(existing))
+	for _, f := range existing {
+		switch f.Status {
+		case models.FindingStatusOpen:
+			openByFP[f.Fingerprint] = f
+			unresolvedByFP[f.Fingerprint] = f
+		case models.FindingStatusSuppressed:
+			unresolvedByFP[f.Fingerprint] = f
 		}
 	}
+	loadNow := s.currentTime()
+	var suppressedHistory map[string]models.Finding
+	supIdx, err := s.loadActiveSuppressionIndex(ctx, workspaceID, host.ID, suppressions, loadNow)
+	if err != nil {
+		return time.Time{}, &snapshotAnalysisError{stage: snapshotLoadSuppressions, err: err}
+	}
+	if missingFPs := supIdx.missingForHost(host.ID, unresolvedByFP); len(missingFPs) > 0 {
+		resolved, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{
+			HostID:       host.ID,
+			Status:       models.FindingStatusResolved,
+			Fingerprints: missingFPs,
+		})
+		if err != nil {
+			return time.Time{}, &snapshotAnalysisError{stage: snapshotLoadFindings, err: err}
+		}
+		for _, f := range resolved {
+			if f.RuleID != analyzer.RuleCVEPackage && f.RuleID != analyzer.RuleToxicPublicService {
+				continue
+			}
+			if suppressedHistory == nil {
+				suppressedHistory = make(map[string]models.Finding, len(resolved))
+			}
+			suppressedHistory[f.Fingerprint] = f
+		}
+	}
+	knownSnaps := map[string]legacySnapshotInventory{
+		snap.ID: {packages: snap.Facts.Packages, distro: snap.Facts.Host.Distro, distroVersion: snap.Facts.Host.DistroVersion},
+	}
+	if prev != nil {
+		knownSnaps[prev.ID] = legacySnapshotInventory{packages: prev.Facts.Packages, distro: prev.Facts.Host.Distro, distroVersion: prev.Facts.Host.DistroVersion}
+	}
+	snapPackages, snapDistroVers, err := s.loadLegacyFindingSnapshotPackages(ctx, workspaceID, knownSnaps, unresolvedByFP, suppressedHistory)
+	if err != nil {
+		return time.Time{}, &snapshotAnalysisError{stage: snapshotLoadFindings, err: err}
+	}
+	attemptNow := s.currentTime()
+	if minExp := supIdx.earliestExpiryForHost(host.ID); !minExp.IsZero() && !attemptNow.Before(minExp) {
+		suppressions, err = s.store.ListSuppressions(ctx, workspaceID)
+		if err != nil {
+			return time.Time{}, &snapshotAnalysisError{stage: snapshotLoadSuppressions, err: err}
+		}
+		supIdx, err = s.loadActiveSuppressionIndex(ctx, workspaceID, host.ID, suppressions, attemptNow)
+		if err != nil {
+			return time.Time{}, &snapshotAnalysisError{stage: snapshotLoadSuppressions, err: err}
+		}
+		if len(suppressedHistory) > 0 {
+			activeFPs := supIdx.allForHost(host.ID)
+			for fp := range suppressedHistory {
+				if _, ok := activeFPs[fp]; !ok {
+					delete(suppressedHistory, fp)
+				}
+			}
+		}
+		if missingFPs := supIdx.missingForHost(host.ID, unresolvedByFP); len(missingFPs) > 0 {
+			var newMissing []string
+			for _, fp := range missingFPs {
+				if _, already := suppressedHistory[fp]; !already {
+					newMissing = append(newMissing, fp)
+				}
+			}
+			if len(newMissing) > 0 {
+				resolved, err := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{
+					HostID:       host.ID,
+					Status:       models.FindingStatusResolved,
+					Fingerprints: newMissing,
+				})
+				if err != nil {
+					return time.Time{}, &snapshotAnalysisError{stage: snapshotLoadFindings, err: err}
+				}
+				var newlyLoaded map[string]models.Finding
+				for _, f := range resolved {
+					if f.RuleID != analyzer.RuleCVEPackage && f.RuleID != analyzer.RuleToxicPublicService {
+						continue
+					}
+					if suppressedHistory == nil {
+						suppressedHistory = make(map[string]models.Finding, len(resolved))
+					}
+					if newlyLoaded == nil {
+						newlyLoaded = make(map[string]models.Finding, len(resolved))
+					}
+					suppressedHistory[f.Fingerprint] = f
+					newlyLoaded[f.Fingerprint] = f
+				}
+				if len(newlyLoaded) > 0 {
+					extraPkgs, extraDistros, err := s.loadLegacyFindingSnapshotPackages(ctx, workspaceID, knownSnaps, newlyLoaded)
+					if err != nil {
+						return time.Time{}, &snapshotAnalysisError{stage: snapshotLoadFindings, err: err}
+					}
+					for sid, pkgs := range extraPkgs {
+						if snapPackages == nil {
+							snapPackages = make(map[string][]models.PackageInfo, len(extraPkgs))
+						}
+						snapPackages[sid] = pkgs
+					}
+					for sid, dv := range extraDistros {
+						if snapDistroVers == nil {
+							snapDistroVers = make(map[string]string, len(extraDistros))
+						}
+						snapDistroVers[sid] = dv
+					}
+				}
+			}
+		}
+	}
+	if err := s.reconcileSnapshotAnalysisWithSnapshots(ctx, workspaceID, host, snap, prev, fimFindings, attemptNow, carryForwardAll, carried, analysis, suppressions, openByFP, unresolvedByFP, supIdx, suppressedHistory, snapPackages, snapDistroVers, legacySnapshotDistros(knownSnaps)); err != nil {
+		return time.Time{}, err
+	}
+	return attemptNow, nil
+}
+
+func (s *Server) reconcileSnapshotAnalysisWithLoaded(
+	ctx context.Context,
+	workspaceID string,
+	host models.Host,
+	snap models.Snapshot,
+	prev *models.Snapshot,
+	fimFindings []models.Finding,
+	now time.Time,
+	carryForwardAll bool,
+	carried map[string]bool,
+	analysis *snapshotAnalysis,
+	suppressions []models.Suppression,
+	openByFP map[string]models.Finding,
+	unresolvedByFP map[string]models.Finding,
+	supIdx activeSuppressionIndex,
+	suppressedHistory map[string]models.Finding,
+) error {
+	knownSnaps := map[string]legacySnapshotInventory{
+		snap.ID: {packages: snap.Facts.Packages, distro: snap.Facts.Host.Distro, distroVersion: snap.Facts.Host.DistroVersion},
+	}
+	if prev != nil {
+		knownSnaps[prev.ID] = legacySnapshotInventory{packages: prev.Facts.Packages, distro: prev.Facts.Host.Distro, distroVersion: prev.Facts.Host.DistroVersion}
+	}
+	snapPackages, snapDistroVers, err := s.loadLegacyFindingSnapshotPackages(ctx, workspaceID, knownSnaps, unresolvedByFP, suppressedHistory)
+	if err != nil {
+		return &snapshotAnalysisError{stage: snapshotLoadFindings, err: err}
+	}
+	return s.reconcileSnapshotAnalysisWithSnapshots(ctx, workspaceID, host, snap, prev, fimFindings, now, carryForwardAll, carried, analysis, suppressions, openByFP, unresolvedByFP, supIdx, suppressedHistory, snapPackages, snapDistroVers, legacySnapshotDistros(knownSnaps))
+}
+
+func (s *Server) reconcileSnapshotAnalysisWithSnapshots(
+	ctx context.Context,
+	workspaceID string,
+	host models.Host,
+	snap models.Snapshot,
+	prev *models.Snapshot,
+	fimFindings []models.Finding,
+	now time.Time,
+	carryForwardAll bool,
+	carried map[string]bool,
+	analysis *snapshotAnalysis,
+	suppressions []models.Suppression,
+	openByFP map[string]models.Finding,
+	unresolvedByFP map[string]models.Finding,
+	supIdx activeSuppressionIndex,
+	suppressedHistory map[string]models.Finding,
+	snapPackages map[string][]models.PackageInfo,
+	snapDistroVers, snapDistros map[string]string,
+) error {
+	ingestNow := snap.CreatedAt
+	if ingestNow.IsZero() {
+		ingestNow = now
+	}
+	res := cloneAnalysisResultForReconcile(analysis.rawRes)
+	s.stampLocalAdvisoryEvidence(res.Findings)
+	if prev != nil && len(fimFindings) > 0 {
+		if now.Equal(ingestNow) {
+			fimFindings = append([]models.Finding(nil), fimFindings...)
+		} else {
+			fimFindings, _, _ = analyzer.EvaluateFIMWithOptions(workspaceID, host, snap, prev, nil, now, carried)
+		}
+		analyzer.ApplySuppressions(fimFindings, host.ID, suppressions, now)
+		res.Findings = append(res.Findings, fimFindings...)
+	}
+	var prevPackages []models.PackageInfo
+	prevSnapID := ""
+	prevDistroVer := ""
+	if prev != nil {
+		prevPackages = prev.Facts.Packages
+		prevSnapID = prev.ID
+		prevDistroVer = prev.Facts.Host.DistroVersion
+	}
+	analyzer.CarryForwardUnverifiedFindingsWithOptions(&res, snap.Facts, unresolvedByFP, analyzer.CarryForwardOptions{
+		Host:                   host,
+		IncludeFIMTransition:   carryForwardAll,
+		OSVFailed:              analysis.osvFailed,
+		OSVEvaluated:           res.OSVEvaluated,
+		OSVUnavailable:         res.OSVUnavailable,
+		KernelQuerySucceeded:   res.KernelQuerySucceeded,
+		ReferenceNow:           now,
+		IngestReferenceNow:     ingestNow,
+		CheckFreshness:         snapshotRequiresEvidenceAuthority(snap.Facts),
+		CarriedCollectors:      carried,
+		Suppressions:           suppressions,
+		ApplySuppressions:      true,
+		SuppressionNow:         now,
+		SuppressedHistory:      suppressedHistory,
+		PreviousPackages:       prevPackages,
+		PreviousSnapshotID:     prevSnapID,
+		PreviousDistroVersion:  prevDistroVer,
+		SnapshotPackages:       snapPackages,
+		SnapshotDistroVersions: snapDistroVers,
+		SnapshotDistros:        snapDistros,
+	})
 	s.stampLocalAdvisoryEvidence(res.Findings)
 	preservePriorAdvisoryEvidence(res.Findings, openByFP)
-	return &snapshotAnalysis{res: res, policy: policy, osvFailed: osvFailed, osvRecorded: osvRecorded}, nil
+	analysis.res = res
+	analysis.knownSupFPs = supIdx.allForHost(host.ID)
+	analysis.knownRA = supIdx.allRiskAcceptanceIDsForHost(host.ID)
+	analysis.minSupExp = supIdx.earliestExpiryForHost(host.ID)
+	return nil
+}
+
+func legacySnapshotDistros(known map[string]legacySnapshotInventory) map[string]string {
+	distros := make(map[string]string, len(known))
+	for id, inv := range known {
+		distros[id] = inv.distro
+	}
+	return distros
+}
+
+type legacySnapshotInventory struct {
+	packages      []models.PackageInfo
+	distro        string
+	distroVersion string
+}
+
+func legacyFindingEvidenceSnapshotID(f models.Finding) string {
+	if !analyzer.FindingNeedsReleaseSnapshot(f) {
+		return ""
+	}
+	if s, _ := f.Evidence["evidence_snapshot_id"].(string); strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(f.SnapshotID)
+}
+
+func (s *Server) loadLegacyFindingSnapshotPackages(ctx context.Context, workspaceID string, known map[string]legacySnapshotInventory, maps ...map[string]models.Finding) (map[string][]models.PackageInfo, map[string]string, error) {
+	var out map[string][]models.PackageInfo
+	var outDistro map[string]string
+	var seen map[string]struct{}
+	for _, fm := range maps {
+		for _, f := range fm {
+			snapID := legacyFindingEvidenceSnapshotID(f)
+			if snapID == "" {
+				continue
+			}
+			if _, ok := seen[snapID]; ok {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]struct{})
+			}
+			seen[snapID] = struct{}{}
+			if known != nil {
+				if inv, ok := known[snapID]; ok {
+					if out == nil {
+						out = make(map[string][]models.PackageInfo)
+						outDistro = make(map[string]string)
+					}
+					out[snapID] = inv.packages
+					outDistro[snapID] = inv.distroVersion
+					continue
+				}
+			}
+			snap, err := s.store.GetSnapshot(ctx, workspaceID, snapID)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			if out == nil {
+				out = make(map[string][]models.PackageInfo)
+				outDistro = make(map[string]string)
+			}
+			out[snapID] = snap.Facts.Packages
+			outDistro[snapID] = snap.Facts.Host.DistroVersion
+			if known != nil {
+				known[snapID] = legacySnapshotInventory{packages: snap.Facts.Packages, distro: snap.Facts.Host.Distro, distroVersion: snap.Facts.Host.DistroVersion}
+			}
+		}
+	}
+	return out, outDistro, nil
+}
+
+type activeSuppressionIndex struct {
+	wildcard     []string
+	byHost       map[string][]string
+	wildcardRA   []string
+	raByHost     map[string][]string
+	minExp       time.Time
+	minExpByHost map[string]time.Time
+}
+
+func (s *Server) loadActiveSuppressionIndex(ctx context.Context, workspaceID, scopeHostID string, suppressions []models.Suppression, now time.Time) (activeSuppressionIndex, error) {
+	var idx activeSuppressionIndex
+	var wildSeen map[string]struct{}
+	var hostSeen map[string]map[string]struct{}
+	var wildRASeen map[string]struct{}
+	var hostRASeen map[string]map[string]struct{}
+	noteExp := func(hostID string, exp time.Time) {
+		if exp.IsZero() {
+			return
+		}
+		hostID = strings.TrimSpace(hostID)
+		if hostID == "" {
+			if idx.minExp.IsZero() || exp.Before(idx.minExp) {
+				idx.minExp = exp
+			}
+			return
+		}
+		if idx.minExpByHost == nil {
+			idx.minExpByHost = make(map[string]time.Time)
+		}
+		if cur, ok := idx.minExpByHost[hostID]; !ok || exp.Before(cur) {
+			idx.minExpByHost[hostID] = exp
+		}
+	}
+	add := func(hostID, fp string) {
+		fp = strings.TrimSpace(fp)
+		if fp == "" {
+			return
+		}
+		hostID = strings.TrimSpace(hostID)
+		if hostID == "" {
+			if wildSeen == nil {
+				wildSeen = make(map[string]struct{})
+			}
+			if _, dup := wildSeen[fp]; dup {
+				return
+			}
+			wildSeen[fp] = struct{}{}
+			idx.wildcard = append(idx.wildcard, fp)
+			return
+		}
+		if hostSeen == nil {
+			hostSeen = make(map[string]map[string]struct{})
+			idx.byHost = make(map[string][]string)
+		}
+		seen := hostSeen[hostID]
+		if seen == nil {
+			seen = make(map[string]struct{}, 1)
+			hostSeen[hostID] = seen
+		}
+		if _, dup := seen[fp]; dup {
+			return
+		}
+		seen[fp] = struct{}{}
+		idx.byHost[hostID] = append(idx.byHost[hostID], fp)
+	}
+	addRA := func(hostID, raID string) {
+		raID = strings.TrimSpace(raID)
+		if raID == "" {
+			return
+		}
+		hostID = strings.TrimSpace(hostID)
+		if hostID == "" {
+			if wildRASeen == nil {
+				wildRASeen = make(map[string]struct{})
+			}
+			if _, dup := wildRASeen[raID]; dup {
+				return
+			}
+			wildRASeen[raID] = struct{}{}
+			idx.wildcardRA = append(idx.wildcardRA, raID)
+			return
+		}
+		if hostRASeen == nil {
+			hostRASeen = make(map[string]map[string]struct{})
+			idx.raByHost = make(map[string][]string)
+		}
+		seen := hostRASeen[hostID]
+		if seen == nil {
+			seen = make(map[string]struct{}, 1)
+			hostRASeen[hostID] = seen
+		}
+		if _, dup := seen[raID]; dup {
+			return
+		}
+		seen[raID] = struct{}{}
+		idx.raByHost[hostID] = append(idx.raByHost[hostID], raID)
+	}
+	for _, sup := range suppressions {
+		if sup.ExpiresAt != nil && !sup.ExpiresAt.After(now) {
+			continue
+		}
+		if scopeHostID != "" && sup.HostID != "" && sup.HostID != scopeHostID {
+			continue
+		}
+		if sup.ExpiresAt != nil {
+			noteExp(sup.HostID, *sup.ExpiresAt)
+		}
+		add(sup.HostID, sup.Fingerprint)
+	}
+	activeRA, err := s.store.ListActiveRiskAcceptanceFingerprints(ctx, workspaceID, scopeHostID, now)
+	if err != nil {
+		return activeSuppressionIndex{}, err
+	}
+	var lookupFindingIDs []string
+	type findingTargetHost struct {
+		findingID string
+		hostID    string
+	}
+	var findingTargets []findingTargetHost
+	for _, cov := range activeRA {
+		accHost := strings.TrimSpace(cov.AccHostID)
+		covHost := strings.TrimSpace(cov.CovHostID)
+		if accHost != "" && covHost != "" && accHost != covHost {
+			continue
+		}
+		effHost := accHost
+		if effHost == "" {
+			effHost = covHost
+		}
+		noteExp(effHost, cov.ExpiresAt)
+		addRA(effHost, cov.AcceptanceID)
+		fp := strings.TrimSpace(cov.Fingerprint)
+		if fp == "" {
+			tv := strings.TrimSpace(cov.TargetValue)
+			if strings.EqualFold(strings.TrimSpace(string(cov.TargetType)), string(models.RiskAcceptanceTargetFingerprint)) {
+				fp = tv
+			} else if strings.EqualFold(strings.TrimSpace(string(cov.TargetType)), string(models.RiskAcceptanceTargetFinding)) && tv != "" {
+				fp = tv
+				lookupFindingIDs = append(lookupFindingIDs, tv)
+				findingTargets = append(findingTargets, findingTargetHost{findingID: tv, hostID: effHost})
+			}
+		}
+		if fp != "" {
+			add(effHost, fp)
+		}
+	}
+	if len(lookupFindingIDs) > 0 {
+		found, err := s.store.GetFindingsByIDs(ctx, workspaceID, lookupFindingIDs)
+		if err != nil {
+			return activeSuppressionIndex{}, err
+		}
+		for _, ft := range findingTargets {
+			if f, ok := found[ft.findingID]; ok && (ft.hostID == "" || ft.hostID == f.HostID) {
+				hostID := ft.hostID
+				if hostID == "" {
+					hostID = f.HostID
+				}
+				add(hostID, f.Fingerprint)
+			}
+		}
+	}
+	return idx, nil
+}
+
+func (idx activeSuppressionIndex) earliestExpiryForHost(hostID string) time.Time {
+	best := idx.minExp
+	if hostExp, ok := idx.minExpByHost[hostID]; ok && !hostExp.IsZero() && (best.IsZero() || hostExp.Before(best)) {
+		best = hostExp
+	}
+	return best
+}
+
+func (idx activeSuppressionIndex) allRiskAcceptanceIDsForHost(hostID string) map[string]struct{} {
+	hostIDs := idx.raByHost[hostID]
+	if len(idx.wildcardRA) == 0 && len(hostIDs) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(idx.wildcardRA)+len(hostIDs))
+	for _, id := range idx.wildcardRA {
+		out[id] = struct{}{}
+	}
+	for _, id := range hostIDs {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+func (idx activeSuppressionIndex) allForHost(hostID string) map[string]struct{} {
+	hostFPs := idx.byHost[hostID]
+	if len(idx.wildcard) == 0 && len(hostFPs) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(idx.wildcard)+len(hostFPs))
+	for _, fp := range idx.wildcard {
+		out[fp] = struct{}{}
+	}
+	for _, fp := range hostFPs {
+		out[fp] = struct{}{}
+	}
+	return out
+}
+
+func (idx activeSuppressionIndex) missingForHost(hostID string, unresolved map[string]models.Finding) []string {
+	hostFPs := idx.byHost[hostID]
+	if len(idx.wildcard) == 0 && len(hostFPs) == 0 {
+		return nil
+	}
+	var out []string
+	var seen map[string]struct{}
+	appendMissing := func(list []string) {
+		for _, fp := range list {
+			if _, exists := unresolved[fp]; exists {
+				continue
+			}
+			if len(idx.wildcard) > 0 && len(hostFPs) > 0 {
+				if seen == nil {
+					seen = make(map[string]struct{}, len(idx.wildcard)+len(hostFPs))
+				}
+				if _, dup := seen[fp]; dup {
+					continue
+				}
+				seen[fp] = struct{}{}
+			}
+			out = append(out, fp)
+		}
+	}
+	appendMissing(idx.wildcard)
+	appendMissing(hostFPs)
+	return out
 }
 
 func applyHostMetadata(host *models.Host, factsHost models.HostMetadata) {
@@ -799,13 +1575,27 @@ func applyHostMetadata(host *models.Host, factsHost models.HostMetadata) {
 	host.AgentVersion = factsHost.AgentVersion
 }
 
+func ingestCollectorAuthoritative(facts models.SnapshotFacts, name string, now time.Time) bool {
+	if !facts.CollectorAuthoritativeAt(name, now) {
+		return false
+	}
+	if name != "ports" {
+		return true
+	}
+	rep := facts.CollectorReports[name]
+	if rep.PortsCompleteFamilies != nil {
+		return *rep.PortsCompleteFamilies
+	}
+	return facts.EvidenceSchemaVersion < models.CurrentEvidenceSchemaVersion && rep.SchemaVersion < models.CurrentEvidenceSchemaVersion && rep.Observation == nil
+}
+
 // preserveNonAuthoritativeFacts carries previous inventory forward for collectors that could not verify it.
 func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snapshot, now time.Time) map[string]bool {
 	carried := map[string]bool{}
 	if curr == nil || prev == nil {
 		return carried
 	}
-	if !curr.CollectorAuthoritative("host") {
+	if !ingestCollectorAuthoritative(*curr, "host", now) {
 		hostCopied := false
 		copyString := func(dst *string, src string) {
 			if *dst == "" && src != "" {
@@ -847,65 +1637,72 @@ func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snap
 			carried["host"] = true
 		}
 	}
-	if !curr.CollectorAuthoritative("packages") && len(curr.Packages) == 0 && len(prev.Facts.Packages) > 0 {
+	if !ingestCollectorAuthoritative(*curr, "packages", now) && len(curr.Packages) == 0 && len(prev.Facts.Packages) > 0 {
 		curr.Packages = prev.Facts.Packages
 		carried["packages"] = true
 	}
-	if !curr.CollectorAuthoritative("ports") && len(curr.Ports) == 0 && len(prev.Facts.Ports) > 0 {
+	if !ingestCollectorAuthoritative(*curr, "ports", now) && len(curr.Ports) == 0 && len(prev.Facts.Ports) > 0 {
 		curr.Ports = prev.Facts.Ports
 		carried["ports"] = true
 	}
-	if !curr.CollectorAuthoritative("firewall") && !curr.Firewall.Active && len(curr.Firewall.Rules) == 0 &&
+	if !ingestCollectorAuthoritative(*curr, "firewall", now) && !curr.Firewall.Active && len(curr.Firewall.Rules) == 0 &&
 		(prev.Facts.Firewall.Active || len(prev.Facts.Firewall.Rules) > 0) {
 		curr.Firewall = prev.Facts.Firewall
 		carried["firewall"] = true
 	}
-	if !curr.CollectorAuthoritative("ssh") && !curr.SSH.Present && prev.Facts.SSH.Present {
+	if !ingestCollectorAuthoritative(*curr, "ssh", now) && !curr.SSH.Present && prev.Facts.SSH.Present {
 		curr.SSH = prev.Facts.SSH
 		carried["ssh"] = true
 	}
-	if !curr.CollectorAuthoritative("docker") && !curr.Docker.Available && len(curr.Docker.Containers) == 0 &&
+	if !ingestCollectorAuthoritative(*curr, "docker", now) && !curr.Docker.Available && len(curr.Docker.Containers) == 0 &&
 		(prev.Facts.Docker.Available || len(prev.Facts.Docker.Containers) > 0) {
 		curr.Docker = prev.Facts.Docker
 		carried["docker"] = true
 	}
-	if !curr.CollectorAuthoritative("processes") && len(curr.Processes) == 0 && len(prev.Facts.Processes) > 0 {
+	if !ingestCollectorAuthoritative(*curr, "processes", now) && len(curr.Processes) == 0 && len(prev.Facts.Processes) > 0 {
 		curr.Processes = prev.Facts.Processes
 		carried["processes"] = true
 	}
-	if !curr.CollectorAuthoritative("services") && len(curr.Services) == 0 && len(prev.Facts.Services) > 0 {
+	if !ingestCollectorAuthoritative(*curr, "services", now) && len(curr.Services) == 0 && len(prev.Facts.Services) > 0 {
 		curr.Services = prev.Facts.Services
 		carried["services"] = true
 	}
-	if !curr.CollectorAuthoritative("tls") && len(curr.TLSCerts) == 0 && len(prev.Facts.TLSCerts) > 0 {
+	if !ingestCollectorAuthoritative(*curr, "tls", now) && len(curr.TLSCerts) == 0 && len(prev.Facts.TLSCerts) > 0 {
 		curr.TLSCerts = refreshCertExpiry(prev.Facts.TLSCerts, now)
 		carried["tls"] = true
 	}
-	if !curr.CollectorAuthoritative("container_packages") && len(curr.ContainerPackages) == 0 && len(prev.Facts.ContainerPackages) > 0 {
+	if !ingestCollectorAuthoritative(*curr, "container_packages", now) && len(curr.ContainerPackages) == 0 && len(prev.Facts.ContainerPackages) > 0 {
 		curr.ContainerPackages = prev.Facts.ContainerPackages
 		carried["container_packages"] = true
 	}
-	if prev.Facts.Compliance != nil && (!curr.CollectorAuthoritative("compliance") || (curr.SnapshotMode == models.SnapshotModeFast && curr.Compliance == nil)) {
+	if prev.Facts.Compliance != nil && (!ingestCollectorAuthoritative(*curr, "compliance", now) || (curr.SnapshotMode == models.SnapshotModeFast && curr.Compliance == nil)) {
 		curr.Compliance = cloneCompliancePosture(prev.Facts.Compliance)
 		carried["compliance"] = true
 	}
-	if !curr.CollectorAuthoritative("crypto_assets") && curr.CryptoAssets == nil && prev.Facts.CryptoAssets != nil {
+	if !ingestCollectorAuthoritative(*curr, "crypto_assets", now) && curr.CryptoAssets == nil && prev.Facts.CryptoAssets != nil {
 		curr.CryptoAssets = cloneCryptoAssetEvidence(prev.Facts.CryptoAssets)
 		carried["crypto_assets"] = true
 	}
-	if !curr.CollectorAuthoritative("fim") && len(curr.FIM) == 0 && len(prev.Facts.FIM) > 0 {
+	if !ingestCollectorAuthoritative(*curr, "fim", now) && len(curr.FIM) == 0 && len(prev.Facts.FIM) > 0 {
 		curr.FIM = append([]models.FIMEntry(nil), prev.Facts.FIM...)
 		carried["fim"] = true
 	}
-	if !curr.CollectorAuthoritative("stale_libraries") && len(curr.StaleLibraries) == 0 && len(prev.Facts.StaleLibraries) > 0 {
+	if !ingestCollectorAuthoritative(*curr, "stale_libraries", now) && len(curr.StaleLibraries) == 0 && len(prev.Facts.StaleLibraries) > 0 {
 		curr.StaleLibraries = append([]models.StaleLibraryProcess(nil), prev.Facts.StaleLibraries...)
 		carried["stale_libraries"] = true
 	}
-	if (!curr.CollectorAuthoritative("runtime") || curr.SnapshotMode == models.SnapshotModeFast) && curr.RuntimeSensor == nil && prev.Facts.RuntimeSensor != nil {
+	if (!ingestCollectorAuthoritative(*curr, "runtime", now) || curr.SnapshotMode == models.SnapshotModeFast) && curr.RuntimeSensor == nil && prev.Facts.RuntimeSensor != nil {
 		curr.RuntimeSensor = cloneRuntimeSensorStatus(prev.Facts.RuntimeSensor)
 		carried["runtime"] = true
 	}
-	if prev.Facts.EvidenceSchemaVersion != 0 && !snapshotRequiresEvidenceAuthority(*curr) {
+	copied := make(map[string]bool, len(carried))
+	for name, ok := range carried {
+		if ok {
+			copied[name] = true
+		}
+	}
+	legacyDowngrade := prevRequiresDowngradeProtection(prev.Facts) && !snapshotRequiresEvidenceAuthority(*curr)
+	if legacyDowngrade {
 		for _, name := range []string{
 			"host", "packages", "ports", "firewall", "ssh", "docker", "processes", "services",
 			"tls", "container_packages", "compliance", "crypto_assets", "fim", "stale_libraries",
@@ -915,6 +1712,10 @@ func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snap
 		}
 	}
 	obsNow := now.UTC()
+	prevObsAt := prev.CollectedAt
+	if prevObsAt.IsZero() {
+		prevObsAt = prev.CreatedAt
+	}
 	for name, isCarried := range carried {
 		if !isCarried {
 			continue
@@ -928,19 +1729,75 @@ func preserveNonAuthoritativeFacts(curr *models.SnapshotFacts, prev *models.Snap
 		if status == "" || status == models.CollectorStatusComplete {
 			rep.Status = models.CollectorStatusPartial
 		}
+		obsDetail := "downgraded_legacy_snapshot"
+		obsReason := models.ObservationReasonLegacyAgent
+		if copied[name] {
+			obsDetail = models.FormatCarriedInventoryDetail(prev.ID, prevObsAt)
+			if prevRep, ok := prev.Facts.RawCollectorReport(name); ok {
+				if prevRep.Observation != nil {
+					if srcID, srcAt, ok := models.ParseCarriedInventoryDetail(prevRep.Observation.Detail); ok && srcID != "" {
+						obsDetail = models.FormatCarriedInventoryDetail(srcID, srcAt)
+					} else if !prevRep.CollectedAt.IsZero() {
+						obsDetail = models.FormatCarriedInventoryDetail(prev.ID, prevRep.CollectedAt)
+					}
+				} else if !prevRep.CollectedAt.IsZero() {
+					obsDetail = models.FormatCarriedInventoryDetail(prev.ID, prevRep.CollectedAt)
+				}
+			}
+			if !legacyDowngrade {
+				obsReason = models.ObservationReasonStale
+			}
+		}
 		if rep.Observation == nil {
 			at := obsNow
 			rep.Observation = &models.Observation{
 				State:         models.ObservationStateUnknown,
-				Reason:        models.ObservationReasonStale,
+				Reason:        obsReason,
 				SchemaVersion: models.CurrentObservationSchemaVersion,
 				ObservedAt:    &at,
-				Detail:        "carried_forward_inventory",
+				Detail:        obsDetail,
 			}
+		} else {
+			obsCopy := *rep.Observation
+			if obsCopy.State != models.ObservationStateUnknown {
+				obsCopy.State = models.ObservationStateUnknown
+				obsCopy.Reason = obsReason
+			} else if obsCopy.Reason == "" {
+				obsCopy.Reason = obsReason
+			}
+			if obsCopy.SchemaVersion == 0 {
+				obsCopy.SchemaVersion = models.CurrentObservationSchemaVersion
+			}
+			if obsCopy.ObservedAt == nil {
+				at := obsNow
+				obsCopy.ObservedAt = &at
+			}
+			obsCopy.Detail = obsDetail
+			rep.Observation = &obsCopy
 		}
 		curr.CollectorReports[name] = rep
 	}
 	return carried
+}
+
+func prevRequiresDowngradeProtection(facts models.SnapshotFacts) bool {
+	if facts.EvidenceSchemaVersion != 0 {
+		return true
+	}
+	for _, rep := range facts.CollectorReports {
+		if rep.SchemaVersion != 0 {
+			return true
+		}
+		if rep.Observation != nil {
+			if rep.Observation.Reason == models.ObservationReasonLegacyAgent {
+				return true
+			}
+			if _, _, isCarried := models.ParseCarriedInventoryDetail(rep.Observation.Detail); !isCarried {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func cloneKernelLivepatchInfo(src *models.KernelLivepatchInfo) *models.KernelLivepatchInfo {
@@ -1106,8 +1963,9 @@ func buildSnapshotFreshCollectors(facts models.SnapshotFacts, supplement snapsho
 				}
 			}
 		}
-		if carried[name] {
+		if carried[name] || rawReport.Observation.IsCarriedInventory() || (hasExtra && extra.Observation.IsCarriedInventory()) {
 			obs.CarriedForward = true
+			obs.Authoritative = false
 		}
 		out[name] = obs
 	}
@@ -1260,7 +2118,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 			s.metrics.ObserveSnapshotAnalysis(time.Since(analysisStart))
 		}
 	}()
-	analysis, err := s.analyzeSnapshot(ctx, job.WorkspaceID, *host, *snap, nil, nil, time.Now().UTC(), true, nil, func() bool {
+	analysis, err := s.analyzeSnapshot(ctx, job.WorkspaceID, *host, *snap, nil, nil, s.currentTime(), true, nil, func() bool {
 		return s.bgCtx.Err() != nil
 	})
 	if err != nil {
@@ -1275,18 +2133,201 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 			s.updateAnalysisQueueMetric(context.Background())
 			return
 		}
+		if errors.Is(err, store.ErrNotFound) {
+			complete("stale")
+			return
+		}
 		handleErr(err)
 		return
 	}
-	commitNow := time.Now().UTC()
-	persisted, committedHost, err := s.store.CommitHostAnalysisWithEvidence(ctx, job.WorkspaceID, host.ID, job.HostRevision, models.OriginSnapshot, job.SnapshotID, analysis.osvFailed, analysis.osvRecorded, analysis.res.Findings, nil, commitNow)
+	var (
+		persisted     []models.Finding
+		committedHost *models.Host
+		commitNow     time.Time
+		commitHost    = *host
+	)
+	for attempt := 0; attempt < 4; attempt++ {
+		commitNow = s.currentTime()
+		if !analysis.nextEvidenceExp.IsZero() && commitNow.After(analysis.nextEvidenceExp) {
+			latestHost, lerr := s.store.GetHost(ctx, job.WorkspaceID, host.ID)
+			if lerr != nil {
+				err = lerr
+				break
+			}
+			if latestHost.Revision != job.HostRevision {
+				err = store.ErrStaleRevision
+				break
+			}
+			commitHost = *latestHost
+			var aerr error
+			analysis, aerr = s.analyzeSnapshot(ctx, job.WorkspaceID, commitHost, *snap, nil, nil, s.currentTime(), true, nil, func() bool {
+				return s.bgCtx.Err() != nil
+			})
+			if aerr != nil {
+				err = aerr
+				break
+			}
+			if attempt < 3 {
+				continue
+			}
+			commitNow = s.currentTime()
+		}
+		if !analysis.minSupExp.IsZero() && !commitNow.Before(analysis.minSupExp) {
+			if _, rerr := s.reconcileSnapshotAnalysis(ctx, job.WorkspaceID, commitHost, *snap, nil, nil, true, nil, analysis); rerr != nil {
+				if errors.Is(rerr, store.ErrAnalysisGenerationChanged) && attempt < 3 {
+					latestHost, lerr := s.store.GetHost(ctx, job.WorkspaceID, host.ID)
+					if lerr != nil {
+						err = lerr
+						break
+					}
+					if latestHost.Revision != job.HostRevision {
+						err = store.ErrStaleRevision
+						break
+					}
+					commitHost = *latestHost
+					var aerr error
+					analysis, aerr = s.analyzeSnapshot(ctx, job.WorkspaceID, commitHost, *snap, nil, nil, s.currentTime(), true, nil, func() bool {
+						return s.bgCtx.Err() != nil
+					})
+					if aerr != nil {
+						err = aerr
+						break
+					}
+					continue
+				}
+				err = rerr
+				break
+			}
+			commitNow = s.currentTime()
+			if !analysis.nextEvidenceExp.IsZero() && commitNow.After(analysis.nextEvidenceExp) {
+				latestHost, lerr := s.store.GetHost(ctx, job.WorkspaceID, host.ID)
+				if lerr != nil {
+					err = lerr
+					break
+				}
+				if latestHost.Revision != job.HostRevision {
+					err = store.ErrStaleRevision
+					break
+				}
+				commitHost = *latestHost
+				var aerr error
+				analysis, aerr = s.analyzeSnapshot(ctx, job.WorkspaceID, commitHost, *snap, nil, nil, s.currentTime(), true, nil, func() bool {
+					return s.bgCtx.Err() != nil
+				})
+				if aerr != nil {
+					err = aerr
+					break
+				}
+				if attempt < 3 {
+					continue
+				}
+				commitNow = s.currentTime()
+			}
+		}
+		persisted, committedHost, err = s.store.CommitHostAnalysisWithEvidence(ctx, job.WorkspaceID, host.ID, job.HostRevision, models.OriginSnapshot, job.SnapshotID, analysis.osvFailed, analysis.osvRecorded, analysis.res.Findings, nil, commitNow, store.CommitAnalysisOptions{
+			ResolvedEvidencePatches:      analysis.res.ResolvedEvidencePatches,
+			KnownActiveSuppressionFPs:    analysis.knownSupFPs,
+			KnownActiveRiskAcceptanceIDs: analysis.knownRA,
+			EnforceSuppressionParity:     true,
+			ExpectedCaseGeneration:       analysis.caseGen,
+			EvidenceExpiry:               analysis.nextEvidenceExp,
+			Now:                          s.currentTime,
+		})
+		if (errors.Is(err, store.ErrAnalysisGenerationChanged) || errors.Is(err, store.ErrEvidenceExpired)) && attempt < 3 {
+			latestHost, lerr := s.store.GetHost(ctx, job.WorkspaceID, host.ID)
+			if lerr != nil {
+				err = lerr
+				break
+			}
+			if latestHost.Revision != job.HostRevision {
+				err = store.ErrStaleRevision
+				break
+			}
+			commitHost = *latestHost
+			var aerr error
+			analysis, aerr = s.analyzeSnapshot(ctx, job.WorkspaceID, commitHost, *snap, nil, nil, s.currentTime(), true, nil, func() bool {
+				return s.bgCtx.Err() != nil
+			})
+			if aerr != nil {
+				err = aerr
+				break
+			}
+			continue
+		}
+		if !errors.Is(err, store.ErrSuppressionStateChanged) || attempt == 3 {
+			break
+		}
+		retryNow := s.currentTime()
+		if !analysis.nextEvidenceExp.IsZero() && retryNow.After(analysis.nextEvidenceExp) {
+			latestHost, lerr := s.store.GetHost(ctx, job.WorkspaceID, host.ID)
+			if lerr != nil {
+				err = lerr
+				break
+			}
+			if latestHost.Revision != job.HostRevision {
+				err = store.ErrStaleRevision
+				break
+			}
+			commitHost = *latestHost
+			var aerr error
+			analysis, aerr = s.analyzeSnapshot(ctx, job.WorkspaceID, commitHost, *snap, nil, nil, retryNow, true, nil, func() bool {
+				return s.bgCtx.Err() != nil
+			})
+			if aerr != nil {
+				err = aerr
+				break
+			}
+			continue
+		}
+		if _, rerr := s.reconcileSnapshotAnalysis(ctx, job.WorkspaceID, commitHost, *snap, nil, nil, true, nil, analysis); rerr != nil {
+			if errors.Is(rerr, store.ErrAnalysisGenerationChanged) && attempt < 3 {
+				latestHost, lerr := s.store.GetHost(ctx, job.WorkspaceID, host.ID)
+				if lerr != nil {
+					err = lerr
+					break
+				}
+				if latestHost.Revision != job.HostRevision {
+					err = store.ErrStaleRevision
+					break
+				}
+				commitHost = *latestHost
+				var aerr error
+				analysis, aerr = s.analyzeSnapshot(ctx, job.WorkspaceID, commitHost, *snap, nil, nil, s.currentTime(), true, nil, func() bool {
+					return s.bgCtx.Err() != nil
+				})
+				if aerr != nil {
+					err = aerr
+					break
+				}
+				continue
+			}
+			err = rerr
+			break
+		}
+	}
 	if err != nil {
+		if errors.Is(err, errSnapshotAnalysisAborted) {
+			rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC())
+			if rerr != nil {
+				log.Printf("api: release analysis job: %v", rerr)
+				recordOutcome("failed")
+			} else {
+				recordOutcome("retried")
+			}
+			s.updateAnalysisQueueMetric(context.Background())
+			return
+		}
 		if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
 			complete("stale")
 			return
 		}
 		handleErr(err)
 		return
+	}
+	if s.logStore != nil && len(analysis.res.FIMLogEvents) > 0 {
+		if err := s.logStore.Append(ctx, job.WorkspaceID, analysis.res.FIMLogEvents); err != nil {
+			log.Printf("api: append FIM log events: %v", err)
+		}
 	}
 	committedHost = s.autoResolveStaleSSHBruteforce(ctx, job.WorkspaceID, committedHost, *snap, commitNow)
 	complete("completed")
@@ -1313,15 +2354,29 @@ func (s *Server) autoResolveStaleSSHBruteforce(ctx context.Context, workspaceID 
 	if !authoritative || exposed {
 		return host
 	}
-	if snap.Facts.EvidenceSchemaVersion != 0 || len(snap.Facts.CollectorReports) > 0 {
+	reqSchema := 0
+	if snap.Facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion {
+		reqSchema = snap.Facts.EvidenceSchemaVersion
+	}
+	sshEvidenceFresh := func(at time.Time) bool {
 		for _, col := range []string{"ports", "firewall", "ssh"} {
 			if ok, _ := models.EvaluateCollectorAuthority(snap.Facts, col, models.CollectorAuthorityOptions{
-				ReferenceNow:     snap.CreatedAt,
+				ReferenceNow:     at,
 				RequireRawReport: true,
+				RequireSchemaVer: reqSchema,
 			}); !ok {
-				return host
+				return false
 			}
 		}
+		return true
+	}
+	if !sshEvidenceFresh(now) || (!snap.CreatedAt.IsZero() && !snap.CreatedAt.Equal(now) && !sshEvidenceFresh(snap.CreatedAt)) {
+		return host
+	}
+	if portsRep, ok := snap.Facts.RawCollectorReport("ports"); !ok ||
+		(portsRep.PortsCompleteFamilies != nil && !*portsRep.PortsCompleteFamilies) ||
+		(portsRep.PortsCompleteFamilies == nil && (snap.Facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion || portsRep.SchemaVersion >= models.CurrentEvidenceSchemaVersion || portsRep.Observation != nil)) {
+		return host
 	}
 	policy, err := s.loadWorkspacePolicy(ctx, workspaceID)
 	if err != nil {
@@ -1368,13 +2423,23 @@ func (s *Server) autoResolveStaleSSHBruteforce(ctx context.Context, workspaceID 
 		}
 		return host
 	}
+	resolveNow := s.currentTime()
+	if resolveNow.IsZero() {
+		resolveNow = now
+	}
+	if !sshEvidenceFresh(resolveNow) {
+		return host
+	}
 	ids := make([]string, 0, len(candidates))
 	for _, f := range candidates {
 		ids = append(ids, f.ID)
 	}
-	resolved, updatedHost, err := s.store.ResolveStaleHostFindings(ctx, workspaceID, host.ID, host.Revision, snap.CollectedAt, ids, cutoff, now)
+	resolved, updatedHost, err := s.store.ResolveStaleHostFindings(ctx, workspaceID, host.ID, host.Revision, snap.CollectedAt, ids, cutoff, resolveNow, store.CommitAnalysisOptions{
+		EvidenceExpiry: earliestSnapshotEvidenceExpiry(&snap, resolveNow),
+		Now:            s.currentTime,
+	})
 	if err != nil {
-		if !errors.Is(err, store.ErrStaleRevision) {
+		if !errors.Is(err, store.ErrStaleRevision) && !errors.Is(err, store.ErrEvidenceExpired) {
 			log.Printf("api: resolve stale SSH brute-force findings: %v", err)
 		}
 		return host

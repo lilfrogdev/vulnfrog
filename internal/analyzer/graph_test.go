@@ -170,11 +170,23 @@ func TestGraphInternetCVEChainDeduplicatesPackage(t *testing.T) {
 	}
 }
 
+func setGraphStaleOwner(snap *models.Snapshot) {
+	snap.CreatedAt = graphTestNow()
+	if len(snap.Facts.Ports) > 0 {
+		snap.Facts.Ports[0].PID = 10
+	}
+	snap.Facts.CollectorReports = map[string]models.CollectorReport{
+		"ports": lane4aKernelTestReport(snap.CreatedAt), "firewall": lane4aKernelTestReport(snap.CreatedAt), "stale_libraries": lane4aKernelTestReport(snap.CreatedAt),
+	}
+	snap.Facts.StaleLibraries = []models.StaleLibraryProcess{{PID: 10, Comm: "nginx", DeletedLibs: []string{"/usr/lib/libssl.so.3"}}}
+}
+
 func TestGraphStaleLibraryChain(t *testing.T) {
 	host := graphTestHost("host_stale", "web1", nil)
 	snap := graphTestSnapshot("snap_1", []models.ListeningSocket{
 		{Protocol: "tcp", Port: 443, Process: "nginx", Public: true},
 	}, models.FirewallPosture{Backend: "ufw", Active: false})
+	setGraphStaleOwner(snap)
 	finding := graphTestFinding("f_stale", RuleServiceNeedsRestart, models.CategoryExposure, models.SeverityHigh, "nginx", 443)
 	finding.Evidence["public_exposed"] = true
 	finding.Evidence["deleted_libs"] = []string{"/usr/lib/libssl.so.3", "/usr/lib/libcrypto.so.3"}
@@ -364,6 +376,8 @@ func TestGraphFiltersLimitAndCleanHost(t *testing.T) {
 		{Protocol: "tcp", Port: 80, Process: "nginx", Public: true},
 	}, models.FirewallPosture{Backend: "ufw", Active: false})
 	stale := graphTestFinding("f_stale", RuleServiceNeedsRestart, models.CategoryExposure, models.SeverityHigh, "nginx", 80)
+	setGraphStaleOwner(web2Snap)
+	stale.Evidence["pids"] = []int{10}
 	stale.Evidence["public_exposed"] = true
 	stale.Evidence["deleted_libs"] = []string{"/usr/lib/libssl.so.3"}
 	uid0 := graphTestFinding("f_uid0", RuleComplianceUID0Extra, models.CategoryCompliance, models.SeverityHigh, "", 0)

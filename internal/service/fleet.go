@@ -238,19 +238,40 @@ func (s *FleetService) loadSummaries(ctx context.Context, workspaceID string, ho
 		return nil, nil, err
 	}
 	var missing []string
+	snaps := make(map[string]*models.Snapshot)
 	for _, h := range hosts {
 		if h.AwaitingFirstSnapshot() {
 			continue
 		}
-		if summary, ok := summaries[h.ID]; !ok || needSurface && summary.SurfaceJSON == "" {
-			missing = append(missing, h.ID)
+		summary, ok := summaries[h.ID]
+		if ok && !needSurface {
+			continue
+		}
+		if summary.SurfaceJSON != "" {
+			var projection struct {
+				models.SnapshotFacts
+				CreatedAt time.Time `json:"created_at"`
+			}
+			if err := json.Unmarshal([]byte(summary.SurfaceJSON), &projection); err != nil {
+				return nil, nil, err
+			}
+			if !projection.CreatedAt.IsZero() {
+				snaps[h.ID] = &models.Snapshot{HostID: h.ID, WorkspaceID: workspaceID, CollectedAt: summary.LatestCollectedAt, CreatedAt: projection.CreatedAt, Facts: projection.SnapshotFacts}
+				continue
+			}
+		}
+		missing = append(missing, h.ID)
+	}
+	if len(missing) > 0 {
+		full, err := s.opts.Store.GetLatestSnapshots(ctx, workspaceID, missing)
+		if err != nil {
+			return nil, nil, err
+		}
+		for id, snap := range full {
+			snaps[id] = snap
 		}
 	}
-	if len(missing) == 0 {
-		return summaries, nil, nil
-	}
-	snaps, err := s.opts.Store.GetLatestSnapshots(ctx, workspaceID, missing)
-	return summaries, snaps, err
+	return summaries, snaps, nil
 }
 
 func (s *FleetService) GetAttackSurface(ctx context.Context, workspaceID string, principal *auth.Principal, filter AttackSurfaceFilter) ([]models.AttackSurfaceEntry, error) {
@@ -283,7 +304,7 @@ func (s *FleetService) GetAttackSurface(ctx context.Context, workspaceID string,
 	if filter.HostID != "" {
 		ids = hostIDs(hosts)
 	}
-	summaries, snaps, err := s.loadSummaries(ctx, workspaceID, hosts, ids, true)
+	_, snaps, err := s.loadSummaries(ctx, workspaceID, hosts, ids, true)
 	if err != nil {
 		return nil, err
 	}
@@ -302,12 +323,6 @@ func (s *FleetService) GetAttackSurface(ctx context.Context, workspaceID string,
 	severity := strings.TrimSpace(string(filter.Severity))
 	for _, h := range hosts {
 		snap := snaps[h.ID]
-		if summary := summaries[h.ID]; summary.SurfaceJSON != "" {
-			snap = &models.Snapshot{HostID: h.ID, WorkspaceID: workspaceID, CollectedAt: summary.LatestCollectedAt}
-			if err := json.Unmarshal([]byte(summary.SurfaceJSON), &snap.Facts); err != nil {
-				return nil, err
-			}
-		}
 		if snap == nil {
 			continue
 		}

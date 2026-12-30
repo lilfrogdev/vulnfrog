@@ -146,6 +146,7 @@ func newCasesTestEnvWithStoreWrapper(t *testing.T, wrap func(*sqlite.SQLiteStore
 }
 
 func caseTestFacts(opensslVersion string) models.SnapshotFacts {
+	now := time.Now().UTC()
 	return models.SnapshotFacts{
 		Host: models.HostMetadata{
 			Hostname:      "case-host",
@@ -160,6 +161,16 @@ func caseTestFacts(opensslVersion string) models.SnapshotFacts {
 		SSH:      models.SSHConfig{Present: false},
 		Docker:   models.DockerPosture{Available: false, Containers: []models.DockerContainer{}},
 		Packages: []models.PackageInfo{{Name: "openssl", Version: opensslVersion, Ecosystem: "Ubuntu", Manager: "apt"}},
+		CollectorReports: map[string]models.CollectorReport{
+			"host":       {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"packages":   {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ports":      {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"firewall":   {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ssh":        {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"docker":     {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"tls":        {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"compliance": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		},
 	}
 }
 
@@ -213,6 +224,10 @@ func freshSnapshotBody(version, epoch string, startedAt, collectedAt time.Time) 
 			"packages":  facts.Packages,
 			"tls_certs": facts.TLSCerts,
 			"collector_reports": map[string]any{
+				"host": map[string]any{
+					"status": "complete", "authoritative": true, "coverage_version": 1,
+					"started_at": startedAt, "collected_at": collectedAt,
+				},
 				"packages": map[string]any{
 					"status":                  "complete",
 					"authoritative":           true,
@@ -1114,7 +1129,15 @@ func TestVerifiedClosureExportDerivesFromSignedPredicatesAndEnrichesCVE(t *testi
 	startedAt := time.Now().UTC()
 	time.Sleep(5 * time.Millisecond)
 	collectedAt := time.Now().UTC()
-	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt), agentToken, nil)
+	body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
+	body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
+		"status":           "complete",
+		"authoritative":    true,
+		"collected_at":     collectedAt,
+		"started_at":       startedAt,
+		"coverage_version": 1,
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", body, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	env.srv.WaitBackground()
 	var verified struct {
@@ -1253,11 +1276,11 @@ func (s *failingEvidenceSnapshotStore) AcceptSnapshotWithEvidenceAtomic(ctx cont
 	return s.SQLiteStore.AcceptSnapshotWithEvidenceAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending)
 }
 
-func (s *failingEvidenceSnapshotStore) AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm store.AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
+func (s *failingEvidenceSnapshotStore) AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm store.AgentTokenConfirmation, opts ...store.CommitAnalysisOptions) (*models.Host, *models.AnalysisJob, *store.AgentTokenConfirmResult, error) {
 	if s.failEvidence.Load() {
 		return nil, nil, nil, fmt.Errorf("injected snapshot evidence failure")
 	}
-	return s.SQLiteStore.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, confirm)
+	return s.SQLiteStore.AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx, workspaceID, host, snap, drift, fimFindings, evidenceMeta, enqueueJob, baseURL, maxPending, confirm, opts...)
 }
 
 type missingEvidenceMetaStore struct {
@@ -1294,7 +1317,15 @@ func TestSnapshotEvidenceFailureAndMissingMetadataCommitZeroProofs(t *testing.T)
 		startedAt := time.Now().UTC()
 		time.Sleep(5 * time.Millisecond)
 		collectedAt := time.Now().UTC()
-		resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt), agentToken, nil)
+		body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
+		body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
+			"status":           "complete",
+			"authoritative":    true,
+			"collected_at":     collectedAt,
+			"started_at":       startedAt,
+			"coverage_version": 1,
+		}
+		resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", body, agentToken, nil)
 		requireStatus(t, resp, http.StatusInternalServerError)
 		proofs, err := env.store.ListCaseProofs(ctx, models.DefaultWorkspaceID, c.ID)
 		if err != nil {
@@ -1324,7 +1355,15 @@ func TestSnapshotEvidenceFailureAndMissingMetadataCommitZeroProofs(t *testing.T)
 		startedAt := time.Now().UTC()
 		time.Sleep(5 * time.Millisecond)
 		collectedAt := time.Now().UTC()
-		resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt), agentToken, nil)
+		body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
+		body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
+			"status":           "complete",
+			"authoritative":    true,
+			"collected_at":     collectedAt,
+			"started_at":       startedAt,
+			"coverage_version": 1,
+		}
+		resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", body, agentToken, nil)
 		requireStatus(t, resp, http.StatusOK)
 		env.srv.WaitBackground()
 		proofs, err := env.store.ListCaseProofs(ctx, models.DefaultWorkspaceID, c.ID)
@@ -1379,7 +1418,15 @@ func TestMixedCategoryProofAndRestrictedExportsHideRestrictedMembers(t *testing.
 	startedAt := time.Now().UTC()
 	time.Sleep(5 * time.Millisecond)
 	collectedAt := time.Now().UTC()
-	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt), agentToken, nil)
+	body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
+	body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
+		"status":           "complete",
+		"authoritative":    true,
+		"collected_at":     collectedAt,
+		"started_at":       startedAt,
+		"coverage_version": 1,
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", body, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	env.srv.WaitBackground()
 
@@ -1644,7 +1691,15 @@ func TestVerifiedClosureExportKeepsImmutableEpisodeFactsAfterRecurrence(t *testi
 	startedAt := time.Now().UTC()
 	time.Sleep(5 * time.Millisecond)
 	collectedAt := time.Now().UTC()
-	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt), agentToken, nil)
+	body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
+	body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
+		"status":           "complete",
+		"authoritative":    true,
+		"collected_at":     collectedAt,
+		"started_at":       startedAt,
+		"coverage_version": 1,
+	}
+	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", body, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	env.srv.WaitBackground()
 	proofs, err := env.store.ListCaseProofs(ctx, models.DefaultWorkspaceID, c.ID)
@@ -3126,5 +3181,35 @@ func TestCaseDeployLoadsActiveFindingsInBatch(t *testing.T) {
 	}
 	if got := counting.listCaseFindings.Load(); got != 1 {
 		t.Fatalf("deploy change ListCaseFindings calls = %d, want 1", got)
+	}
+}
+
+func TestR103PersistedPackageVerification(t *testing.T) {
+	for _, tc := range []struct{ name, reason string }{
+		{"missing host", "missing_collector_report"}, {"architecture alias", "package_version_below_fix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCasesTestEnv(t)
+			_, token := env.enrollNamedHost("package-identity")
+			initial := caseTestFacts("3.0.0")
+			initial.Packages[0].Arch = "amd64"
+			resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": initial}, token, nil)
+			requireStatus(t, resp, http.StatusOK)
+			c := env.findPackageCase("", "openssl")
+			epoch := deployCaseAndGetEvidenceEpoch(t, env, token, c.ID, c.Version, "package-identity-deploy")
+			submitVerificationSnapshot(t, env, token, epoch, func(body map[string]any) {
+				facts := body["facts"].(map[string]any)
+				pkgs := facts["packages"].([]models.PackageInfo)
+				pkgs[0].Arch = "amd64"
+				if tc.name == "missing host" {
+					delete(facts["collector_reports"].(map[string]any), "host")
+				} else {
+					vulnerable := initial.Packages[0]
+					vulnerable.Arch = "x86_64"
+					facts["packages"] = append(pkgs, vulnerable)
+				}
+			})
+			requireVerificationBlockedWithoutProofs(t, env, c.ID, tc.reason)
+		})
 	}
 }

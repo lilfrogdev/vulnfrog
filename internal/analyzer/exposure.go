@@ -9,6 +9,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
 const (
@@ -210,82 +211,106 @@ func allDigits(value string) bool {
 }
 
 func exactInstalledPackageTuple(reachIdx *reachabilityIndex, pkgName, pkgVersion, pkgArch string) (string, string, bool) {
-	name := strings.ToLower(strings.TrimSpace(pkgName))
+	v, a, _, ok := exactInstalledPackageTupleWithCase(reachIdx, pkgName, pkgVersion, pkgArch, false)
+	return v, a, ok
+}
+
+func exactInstalledPackageTupleWithCase(reachIdx *reachabilityIndex, pkgName, pkgVersion, pkgArch string, caseSensitive bool) (string, string, bool, bool) {
+	trimmedName := strings.TrimSpace(pkgName)
+	name := strings.ToLower(trimmedName)
 	wantVersion := strings.TrimSpace(pkgVersion)
-	wantArch := strings.TrimSpace(pkgArch)
+	wantArch := purl.CanonicalArch(pkgArch)
 	if name == "" || reachIdx == nil {
-		return "", "", false
+		return "", "", false, false
 	}
 	type pair struct {
 		version string
 		arch    string
+		rpm     bool
 	}
 	seen := make(map[string]pair)
 	for _, p := range reachIdx.packages[name] {
+		isRPM := IsRPMEcosystem(p.ecosystem) || IsRPMEcosystem(p.manager)
+		if (caseSensitive || isRPM) && p.name != "" && p.name != trimmedName {
+			continue
+		}
 		version := strings.TrimSpace(p.version)
 		arch := strings.TrimSpace(p.arch)
 		if wantVersion != "" && version != wantVersion {
 			continue
 		}
-		if wantArch != "" && !strings.EqualFold(arch, wantArch) {
+		if wantArch != "" && purl.CanonicalArch(arch) != wantArch {
 			continue
 		}
-		key := version + "\x00" + strings.ToLower(arch)
-		seen[key] = pair{version: version, arch: arch}
+		key := version + "\x00" + purl.CanonicalArch(arch)
+		prev := seen[key]
+		seen[key] = pair{version: version, arch: arch, rpm: prev.rpm || isRPM}
 	}
 	if len(seen) != 1 {
-		return "", "", false
+		return "", "", false, false
 	}
 	for _, pair := range seen {
 		if pair.version == "" || pair.arch == "" {
-			return "", "", false
+			return "", "", false, false
 		}
-		return pair.version, pair.arch, true
+		return pair.version, pair.arch, caseSensitive || pair.rpm, true
 	}
-	return "", "", false
+	return "", "", false, false
 }
 
 func loadedLibraryPositiveEvidenceValid(snap *models.Snapshot, facts models.SnapshotFacts, now time.Time) bool {
 	if snap == nil || now.IsZero() {
 		return false
 	}
+	if !triagePositiveCollectorFresh(facts, snap, "loaded_libraries", now) {
+		return false
+	}
 	rawLib, ok := facts.RawCollectorReport("loaded_libraries")
-	if !ok || !rawLoadedReportUsable(rawLib) || rawLib.CollectedAt.IsZero() {
+	if !ok || !rawLoadedReportUsable(rawLib) || rawLib.CollectedAt.IsZero() || !rawReportObservationValid(facts, rawLib, now) {
 		return false
 	}
 	if loadedLibrariesStale(snap, rawLib, true, now) || reportTimestampFuture(rawLib, true, now) {
 		return false
 	}
-	if _, ok := facts.RawCollectorReport("packages"); !ok {
+	if !snap.CreatedAt.IsZero() && !snap.CreatedAt.Equal(now) {
+		if !rawReportObservationValid(facts, rawLib, snap.CreatedAt) || loadedLibrariesStale(snap, rawLib, true, snap.CreatedAt) || reportTimestampFuture(rawLib, true, snap.CreatedAt) {
+			return false
+		}
+	}
+	if !rawCollectorAuthoritativeCurrentWithSnap(snap, facts, "packages", now) {
 		return false
 	}
-	if !rawCollectorAuthoritativeCurrent(facts, "packages", now) {
-		return false
-	}
-	if _, ok := facts.RawCollectorReport("ports"); !ok {
-		return false
-	}
-	if !rawCollectorAuthoritativeCurrent(facts, "ports", now) {
+	if !rawCollectorAuthoritativeCurrentWithSnap(snap, facts, "ports", now) {
 		return false
 	}
 	return true
 }
 
 func verifiedLoadedLibrarySockets(snap *models.Snapshot, facts models.SnapshotFacts, fwIdx firewallIndex, reachIdx *reachabilityIndex, now time.Time, pkgName, pkgVersion, pkgArch string) (exposedSockets []models.ListeningSocket, allListeningSockets []models.ListeningSocket, linkedVersion, linkedArch string, loadedByAnyPID bool) {
+	return verifiedLoadedLibrarySocketsWithCase(snap, facts, fwIdx, reachIdx, now, pkgName, pkgVersion, pkgArch, false)
+}
+
+func verifiedLoadedLibrarySocketsWithCase(snap *models.Snapshot, facts models.SnapshotFacts, fwIdx firewallIndex, reachIdx *reachabilityIndex, now time.Time, pkgName, pkgVersion, pkgArch string, caseSensitive bool) (exposedSockets []models.ListeningSocket, allListeningSockets []models.ListeningSocket, linkedVersion, linkedArch string, loadedByAnyPID bool) {
 	if reachIdx == nil {
 		reachIdx = newReachabilityIndexWithFirewall(facts, fwIdx)
 	}
 	fwIdx = reachIdx.fwIdx
-	resolvedVersion, resolvedArch, ok := exactInstalledPackageTuple(reachIdx, pkgName, pkgVersion, pkgArch)
+	resolvedVersion, resolvedArch, resolvedCaseSens, ok := exactInstalledPackageTupleWithCase(reachIdx, pkgName, pkgVersion, pkgArch, caseSensitive)
 	if !ok {
 		return nil, nil, "", "", false
 	}
 	if !loadedLibraryPositiveEvidenceValid(snap, facts, now) {
 		return nil, nil, "", "", false
 	}
+	trimmedPkgName := strings.TrimSpace(pkgName)
 	matched := make([]models.LoadedLibrary, 0)
-	for _, lib := range reachIdx.libsByPackage[strings.ToLower(strings.TrimSpace(pkgName))] {
-		if !strings.EqualFold(strings.TrimSpace(lib.PackageName), strings.TrimSpace(pkgName)) {
+	for _, lib := range reachIdx.libsByPackage[strings.ToLower(trimmedPkgName)] {
+		libPkg := strings.TrimSpace(lib.PackageName)
+		if resolvedCaseSens {
+			if libPkg != trimmedPkgName {
+				continue
+			}
+		} else if !strings.EqualFold(libPkg, trimmedPkgName) {
 			continue
 		}
 		if lib.Deleted || !verifiedOwnershipProvenance(lib.Provenance) {
@@ -294,10 +319,13 @@ func verifiedLoadedLibrarySockets(snap *models.Snapshot, facts models.SnapshotFa
 		if strings.TrimSpace(lib.Version) != resolvedVersion {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(lib.Architecture), resolvedArch) {
+		if purl.CanonicalArch(lib.Architecture) != purl.CanonicalArch(resolvedArch) {
 			continue
 		}
 		if lib.PID <= 0 || lib.ProcessStart == 0 {
+			continue
+		}
+		if _, inCtrNS := reachIdx.containerNSPIDs[lib.PID]; inCtrNS {
 			continue
 		}
 		matched = append(matched, lib)
@@ -358,6 +386,7 @@ type packageExposureResolution struct {
 	linkage       string
 	linkedVersion string
 	linkedArch    string
+	linkedPkg     *models.PackageInfo
 	loaded        bool
 }
 
@@ -404,24 +433,27 @@ func resolveHostPackageExposure(snap *models.Snapshot, facts models.SnapshotFact
 		if strings.TrimSpace(name) == "" {
 			name = pkgName
 		}
-		exposed, _, linkedVersion, linkedArch, loaded := verifiedLoadedLibrarySockets(snap, facts, fwIdx, reachIdx, now, name, candidate.Version, candidate.Arch)
+		caseSens := IsRPMEcosystem(candidate.Ecosystem) || IsRPMEcosystem(candidate.Manager)
+		exposed, _, linkedVersion, linkedArch, loaded := verifiedLoadedLibrarySocketsWithCase(snap, facts, fwIdx, reachIdx, now, name, candidate.Version, candidate.Arch, caseSens)
 		if loaded {
-			result.loaded = true
-			result.linkage = ExposureLinkageLoadedLibrary
-			if linkedVersion != "" {
+			candCopy := candidate
+			if !result.loaded {
+				result.loaded = true
+				result.linkage = ExposureLinkageLoadedLibrary
 				result.linkedVersion = linkedVersion
-			}
-			if linkedArch != "" {
 				result.linkedArch = linkedArch
+				result.linkedPkg = &candCopy
 			}
 		}
 		if len(exposed) > 0 {
+			candCopy := candidate
 			return packageExposureResolution{
 				socket:        exposed[0],
 				exposed:       true,
 				linkage:       ExposureLinkageLoadedLibrary,
 				linkedVersion: linkedVersion,
 				linkedArch:    linkedArch,
+				linkedPkg:     &candCopy,
 				loaded:        true,
 			}
 		}
@@ -453,12 +485,22 @@ func classifySensitivePort(socket models.ListeningSocket, extra map[int]struct{}
 }
 
 func classifyExposureScope(socket models.ListeningSocket, host models.Host, facts models.SnapshotFacts, fwIdx firewallIndex, now time.Time, requireExposedStatus bool) string {
-	if !firewallEvidenceVerified(facts, fwIdx, socket, now, requireExposedStatus) {
+	return classifyExposureScopeWithOptions(socket, host, facts, fwIdx, now, time.Time{}, nil, requireExposedStatus)
+}
+
+func classifyExposureScopeWithOptions(socket models.ListeningSocket, host models.Host, facts models.SnapshotFacts, fwIdx firewallIndex, now, ingestNow time.Time, carried map[string]bool, requireExposedStatus bool) string {
+	if !firewallEvidenceVerifiedWithOptions(facts, fwIdx, socket, now, ingestNow, carried, requireExposedStatus) {
 		return ExposureScopeUnverifiedFirewall
+	}
+	if !hostIPInventoryVerifiedWithOptions(facts, now, ingestNow, carried) {
+		return ExposureScopeMissingIPInventory
 	}
 	ips := facts.Host.IPs
 	if len(ips) == 0 {
-		ips = host.IPs
+		_, hasHostRep := facts.RawCollectorReport("host")
+		if facts.EvidenceSchemaVersion < models.CurrentEvidenceSchemaVersion && !hasHostRep {
+			ips = host.IPs
+		}
 	}
 	valid := make([]netip.Addr, 0, len(ips))
 	for _, raw := range ips {
@@ -489,25 +531,98 @@ func classifyExposureScope(socket models.ListeningSocket, host models.Host, fact
 	return ExposureScopePublicHostIP
 }
 
+func hostIPInventoryVerified(facts models.SnapshotFacts, now time.Time) bool {
+	return hostIPInventoryVerifiedWithOptions(facts, now, time.Time{}, nil)
+}
+
+func hostIPInventoryVerifiedWithOptions(facts models.SnapshotFacts, now, ingestNow time.Time, carried map[string]bool) bool {
+	if carried != nil && carried["host"] {
+		return false
+	}
+	raw, ok := facts.RawCollectorReport("host")
+	if !ok {
+		return facts.EvidenceSchemaVersion < models.CurrentEvidenceSchemaVersion
+	}
+	if raw.Observation != nil && raw.Observation.Detail == "downgraded_legacy_snapshot" {
+		return false
+	}
+	if strings.ToLower(strings.TrimSpace(raw.Status)) != models.CollectorStatusComplete ||
+		!raw.Authoritative || raw.Truncated || strings.TrimSpace(raw.Error) != "" {
+		return false
+	}
+	if raw.CoverageVersion != 0 && !validCoverageVersion(raw.CoverageVersion) {
+		return false
+	}
+	checkAt := func(ref time.Time) bool {
+		if !rawReportObservationValid(facts, raw, ref) {
+			return false
+		}
+		if !ref.IsZero() {
+			if raw.CollectedAt.IsZero() {
+				return false
+			}
+			if !raw.StartedAt.IsZero() && (raw.StartedAt.After(raw.CollectedAt) || raw.StartedAt.After(ref.Add(models.DefaultMaxClockSkew)) || ref.Sub(raw.StartedAt) > models.DefaultMaxFreshnessAge) {
+				return false
+			}
+			if raw.CollectedAt.After(ref.Add(models.DefaultMaxClockSkew)) || ref.Sub(raw.CollectedAt) > models.DefaultMaxFreshnessAge {
+				return false
+			}
+		}
+		return true
+	}
+	if !checkAt(now) {
+		return false
+	}
+	if !ingestNow.IsZero() && !ingestNow.Equal(now) && !checkAt(ingestNow) {
+		return false
+	}
+	return true
+}
+
 func firewallEvidenceVerified(facts models.SnapshotFacts, fwIdx firewallIndex, socket models.ListeningSocket, now time.Time, requireExposedStatus bool) bool {
+	return firewallEvidenceVerifiedWithOptions(facts, fwIdx, socket, now, time.Time{}, nil, requireExposedStatus)
+}
+
+func firewallEvidenceVerifiedWithOptions(facts models.SnapshotFacts, fwIdx firewallIndex, socket models.ListeningSocket, now, ingestNow time.Time, carried map[string]bool, requireExposedStatus bool) bool {
+	if carried != nil && carried["firewall"] {
+		return false
+	}
 	raw, ok := facts.RawCollectorReport("firewall")
 	if !ok {
 		return false
 	}
+	if raw.Observation != nil && raw.Observation.Detail == "downgraded_legacy_snapshot" {
+		return false
+	}
 	if strings.ToLower(strings.TrimSpace(raw.Status)) != models.CollectorStatusComplete ||
-		!raw.Authoritative || raw.Truncated || !validCoverageVersion(raw.CoverageVersion) {
+		!raw.Authoritative || raw.Truncated || strings.TrimSpace(raw.Error) != "" || !validCoverageVersion(raw.CoverageVersion) {
 		return false
 	}
 	if raw.CollectedAt.IsZero() {
 		return false
 	}
-	if !now.IsZero() {
-		if raw.CollectedAt.After(now.Add(models.DefaultMaxClockSkew)) {
+	checkAt := func(ref time.Time) bool {
+		if !rawReportObservationValid(facts, raw, ref) {
 			return false
 		}
-		if now.Sub(raw.CollectedAt) > models.DefaultMaxFreshnessAge {
-			return false
+		if !ref.IsZero() {
+			if !raw.StartedAt.IsZero() && (raw.StartedAt.After(raw.CollectedAt) || raw.StartedAt.After(ref.Add(models.DefaultMaxClockSkew)) || ref.Sub(raw.StartedAt) > models.DefaultMaxFreshnessAge) {
+				return false
+			}
+			if raw.CollectedAt.After(ref.Add(models.DefaultMaxClockSkew)) {
+				return false
+			}
+			if ref.Sub(raw.CollectedAt) > models.DefaultMaxFreshnessAge {
+				return false
+			}
 		}
+		return true
+	}
+	if !checkAt(now) {
+		return false
+	}
+	if !ingestNow.IsZero() && !ingestNow.Equal(now) && !checkAt(ingestNow) {
+		return false
 	}
 	if !facts.Firewall.Active || !isRecognizedFirewallBackend(facts.Firewall.Backend) {
 		return false
@@ -575,15 +690,15 @@ func exposureScopeSummaryPhrase(scope string) string {
 	case ExposureScopePublicHostIP:
 		return "exposed to the internet"
 	case ExposureScopeUnverifiedFirewall:
-		return "exposed to the network with unverified host firewall"
+		return "exposure unverified (host firewall)"
 	case ExposureScopeMissingIPInventory:
-		return "exposed to the network with missing host IP inventory"
+		return "exposure unverified (host IP inventory)"
 	case ExposureScopePrivateBind:
 		return "bound on a private address"
 	case ExposureScopeWildcardPrivateHostIP:
 		return "bound on a wildcard address of a non-public host"
 	default:
-		return "exposed to the network"
+		return "exposure unverified"
 	}
 }
 
@@ -607,7 +722,11 @@ func applyExposureScopeEvidence(evidence map[string]any, scope, status string, r
 		return
 	}
 	if status == FirewallStatusBlocked || status == FirewallStatusRestricted {
-		evidence["exposure_note"] = "host firewall blocks or restricts inbound access to this listener"
+		if scope != ExposureScopeUnverifiedFirewall {
+			evidence["exposure_note"] = "host firewall blocks or restricts inbound access to this listener"
+		} else {
+			evidence["exposure_note"] = "host firewall appears to block or restrict inbound access, but firewall evidence is stale or unverified"
+		}
 	}
 }
 

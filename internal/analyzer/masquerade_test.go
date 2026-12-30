@@ -64,7 +64,7 @@ func lane4aAnalyzeMasquerade(t *testing.T, now time.Time, facts models.SnapshotF
 	snap := models.Snapshot{ID: "snap_masq", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
 	policy := models.DefaultPolicy("ws_1")
 	policy.EnableOSV = false
-	return New(nil).Analyze(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil).Findings
+	return New(nil).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil, AnalyzeOptions{ReferenceNow: now}).Findings
 }
 
 func TestMasqueradeBenignExclusions(t *testing.T) {
@@ -282,7 +282,7 @@ func lane4aTimePtr(t time.Time) *time.Time {
 }
 
 func TestMasqueradeHostPreloadUntrustedDoesNotCorroborate(t *testing.T) {
-	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	baseFacts := lane4aMasqueradeFacts(now)
 	proc := lane4aMasqueradeProc(now, 501, 9001, "sshd", "/usr/bin/curl")
 	proc.NamespaceObserved = true

@@ -273,7 +273,10 @@ func TestOfflineBundleExpiryEnforcementAcrossSurfaces(t *testing.T) {
 		}
 		graphFindings := []models.Finding{expiryEnforcementFinding(host, snap, currentNow())}
 		s.enrichFindings(graphFindings)
-		explanation := analyzer.BuildHostRiskExplanation(analyzer.GraphHostInput{Host: host, Snapshot: &snap, Findings: graphFindings}, s.graphOptions())
+		freshSnap := snap
+		freshSnap.CreatedAt = currentNow()
+		freshSnap.CollectedAt = currentNow()
+		explanation := analyzer.BuildHostRiskExplanation(analyzer.GraphHostInput{Host: host, Snapshot: &freshSnap, Findings: graphFindings}, s.graphOptions())
 		node, ok := expiryGraphNode(explanation, cveID)
 		if !ok {
 			t.Fatalf("%s: graph missing %s node", phase, cveID)
@@ -369,7 +372,10 @@ func TestOfflineBundleExpiryEnforcementAcrossSurfaces(t *testing.T) {
 	}
 	graphFindings := []models.Finding{expiryEnforcementFinding(host, snap, currentNow())}
 	s.enrichFindings(graphFindings)
-	explanation := analyzer.BuildHostRiskExplanation(analyzer.GraphHostInput{Host: host, Snapshot: &snap, Findings: graphFindings}, s.graphOptions())
+	freshSnap := snap
+	freshSnap.CreatedAt = currentNow()
+	freshSnap.CollectedAt = currentNow()
+	explanation := analyzer.BuildHostRiskExplanation(analyzer.GraphHostInput{Host: host, Snapshot: &freshSnap, Findings: graphFindings}, s.graphOptions())
 	node, ok := expiryGraphNode(explanation, cveID)
 	if !ok {
 		t.Fatalf("expired bundle: graph missing %s node", cveID)

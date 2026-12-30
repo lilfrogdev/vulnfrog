@@ -71,9 +71,12 @@ func reevalAdvisoryJSON(id, summary, pkgName, ecosystem, introduced, fixed, seve
 	}
 }
 
-func seedReevalFleetHost(t *testing.T, st *sqlite.SQLiteStore, hostID, hostname string, packages []models.PackageInfo) {
+func seedReevalFleetHost(t *testing.T, st *sqlite.SQLiteStore, hostID, hostname string, at time.Time, packages []models.PackageInfo) {
 	t.Helper()
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := at
+	if now.IsZero() {
+		now = time.Now().UTC().Truncate(time.Second)
+	}
 	snapID := "snap_" + hostID
 	host := models.Host{
 		ID: hostID, WorkspaceID: models.DefaultWorkspaceID, Hostname: hostname,
@@ -93,6 +96,11 @@ func seedReevalFleetHost(t *testing.T, st *sqlite.SQLiteStore, hostID, hostname 
 			Packages: packages,
 			Ports:    []models.ListeningSocket{},
 			TLSCerts: []models.TLSCertInfo{},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+				"ports":    {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+				"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			},
 		},
 	}
 	if err := st.CreateSnapshot(context.Background(), snap); err != nil {
@@ -151,11 +159,11 @@ func TestReevalOfflineBundleMatchCacheParityAndReuse(t *testing.T) {
 	writeScanSignedBundle(t, key, bundlePath, bundleData, signedAt)
 
 	s, _, st := newReevalOfflineBundleServer(t, bundlePath, key, time.Hour, func() time.Time { return now })
-	seedReevalFleetHost(t, st, "hst_perf_a", "perf-a", []models.PackageInfo{
+	seedReevalFleetHost(t, st, "hst_perf_a", "perf-a", now, []models.PackageInfo{
 		{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu", Manager: "apt"},
 		{Name: "bash", Version: "5.2", Ecosystem: "Ubuntu", Manager: "apt"},
 	})
-	seedReevalFleetHost(t, st, "hst_perf_b", "perf-b", []models.PackageInfo{
+	seedReevalFleetHost(t, st, "hst_perf_b", "perf-b", now, []models.PackageInfo{
 		{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu", Manager: "apt"},
 		{Name: "curl", Version: "8.5.0", Ecosystem: "Ubuntu", Manager: "apt"},
 	})
@@ -202,7 +210,7 @@ func TestReevalOfflineBundleMatchCacheParityAndReuse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("get snapshot %s: %v", hostID, err)
 		}
-		expected := expectedAnalyzer.AnalyzeWithOptions(ctx, models.DefaultWorkspaceID, *host, *snap, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true})
+		expected := expectedAnalyzer.AnalyzeWithOptions(ctx, models.DefaultWorkspaceID, *host, *snap, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, ReferenceNow: now})
 		if len(expected.Findings) == 0 {
 			t.Fatalf("host %s expected no findings, want bundle-derived findings", hostID)
 		}
@@ -258,8 +266,8 @@ func TestReevalOfflineBundleExpiryMidPassAndReloadGeneration(t *testing.T) {
 	}
 	s, osvClient, st := newReevalOfflineBundleServer(t, bundlePath, key, maxAge, getNow)
 	packages := []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Ecosystem: "Ubuntu", Manager: "apt"}}
-	seedReevalFleetHost(t, st, "hst_exp_a", "exp-a", packages)
-	seedReevalFleetHost(t, st, "hst_exp_b", "exp-b", packages)
+	seedReevalFleetHost(t, st, "hst_exp_a", "exp-a", signedAt, packages)
+	seedReevalFleetHost(t, st, "hst_exp_b", "exp-b", signedAt, packages)
 	ctx := context.Background()
 
 	if _, failure, err := s.reevaluateWorkspace(ctx, models.DefaultWorkspaceID, true, &advisoryPass{}); err != nil || failure != "" {
@@ -271,10 +279,10 @@ func TestReevalOfflineBundleExpiryMidPassAndReloadGeneration(t *testing.T) {
 		}
 	}
 
-	// Current time calls 1 and 2 are reload and RefreshBatch; analysis runs after expiry.
+	// Reload, kernel freshness and RefreshBatch precede expiry during analysis.
 	var calls atomic.Int32
 	setNow(func() time.Time {
-		if calls.Add(1) <= 2 {
+		if calls.Add(1) <= 3 {
 			return signedAt.Add(10 * time.Minute)
 		}
 		return signedAt.Add(maxAge + time.Minute)
@@ -285,7 +293,7 @@ func TestReevalOfflineBundleExpiryMidPassAndReloadGeneration(t *testing.T) {
 	} else if failure != "OSV lookup failed" {
 		t.Fatalf("mid-pass failure = %q, want OSV lookup failed", failure)
 	}
-	if calls.Load() < 3 {
+	if calls.Load() < 4 {
 		t.Fatalf("expiry was not observed during analysis (currentTime calls=%d)", calls.Load())
 	}
 	if entries := offlineMatchCacheSize(t, pass.offlineCache); entries == 0 {

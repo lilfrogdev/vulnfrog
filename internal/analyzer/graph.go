@@ -78,6 +78,11 @@ type graphBuilder struct {
 	portSockets                    map[int]models.ListeningSocket
 	exposedByContainer             map[string]models.ListeningSocket
 	reachIdx                       *reachabilityIndex
+	portsFresh                     bool
+	pkgsFresh                      bool
+	contPkgsFresh                  bool
+	dockerFresh                    bool
+	containerNSPIDs                map[int]struct{}
 	findingIDs                     map[string]models.Finding
 	k8sCluster                     *K8sGraphInput
 	ociImages                      []OCIGraphInput
@@ -143,33 +148,40 @@ func newGraphBuilder(input GraphHostInput, opts GraphOptions) *graphBuilder {
 	})
 
 	b.portSockets = make(map[int]models.ListeningSocket)
+	b.portsFresh = triageListenerEvidenceFresh(b.facts, b.snapshot, b.now)
+	b.pkgsFresh = triagePositiveCollectorFresh(b.facts, b.snapshot, "packages", b.now)
+	b.contPkgsFresh = triagePositiveCollectorFresh(b.facts, b.snapshot, "container_packages", b.now)
+	b.dockerFresh = triagePositiveCollectorFresh(b.facts, b.snapshot, "docker", b.now)
+	b.containerNSPIDs = containerNamespacePIDSet(b.facts.Processes)
 	portExposed := make(map[int]bool)
-	for _, socket := range b.facts.Ports {
-		if socket.Port <= 0 {
-			continue
-		}
-		exposed := b.fwIdx.status(socket) == FirewallStatusExposed
-		if _, ok := b.portSockets[socket.Port]; ok && (portExposed[socket.Port] || !exposed) {
-			continue
-		}
-		b.portSockets[socket.Port] = socket
-		portExposed[socket.Port] = exposed
-	}
-	for _, socket := range b.facts.Ports {
-		if normalizeProtocol(socket.Protocol) == "" || socket.Port <= 0 {
-			continue
-		}
-		res := b.containerResolutionForSocket(socket)
-		if res.state == containerMatchFound {
-			if socket.ContainerID == "" {
-				socket.ContainerID = res.container.ID
+	if b.portsFresh {
+		for _, socket := range b.facts.Ports {
+			if socket.Port <= 0 {
+				continue
 			}
-			if socket.ContainerName == "" {
-				socket.ContainerName = res.container.Name
+			exposed := b.fwIdx.status(socket) == FirewallStatusExposed
+			if _, ok := b.portSockets[socket.Port]; ok && (portExposed[socket.Port] || !exposed) {
+				continue
 			}
+			b.portSockets[socket.Port] = socket
+			portExposed[socket.Port] = exposed
 		}
-		if b.fwIdx.status(socket) == FirewallStatusExposed {
-			b.exposed = append(b.exposed, socket)
+		for _, socket := range b.facts.Ports {
+			if normalizeProtocol(socket.Protocol) == "" || socket.Port <= 0 {
+				continue
+			}
+			res := b.containerResolutionForSocket(socket)
+			if res.state == containerMatchFound {
+				if socket.ContainerID == "" {
+					socket.ContainerID = res.container.ID
+				}
+				if socket.ContainerName == "" {
+					socket.ContainerName = res.container.Name
+				}
+			}
+			if b.fwIdx.status(socket) == FirewallStatusExposed {
+				b.exposed = append(b.exposed, socket)
+			}
 		}
 	}
 	sort.SliceStable(b.exposed, func(i, j int) bool {
@@ -215,6 +227,9 @@ func (b *graphBuilder) collectSignals(events []models.RuntimeEvent) []graphSigna
 		byKey[signal.Key] = signal
 	}
 	for _, finding := range b.open {
+		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
 		if finding.Category != models.CategoryRuntime && finding.Category != models.CategoryLogs && finding.Category != models.CategoryFIM {
 			if _, ok := graphIntrusionRules[finding.RuleID]; !ok {
 				continue
@@ -416,22 +431,31 @@ func (b *graphBuilder) internetExposed() bool {
 
 func (b *graphBuilder) hostRootPrivileged() bool {
 	for _, finding := range b.open {
+		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
 		switch finding.RuleID {
-		case RuleDockerPrivileged, RuleDockerSockMount, RuleDockerRootUser, RuleComplianceUID0Extra:
+		case RuleDockerPrivileged, RuleDockerSockMount, RuleDockerRootUser:
+			if b.dockerFresh {
+				return true
+			}
+		case RuleComplianceUID0Extra:
 			return true
 		}
-		if evidenceBool(finding.Evidence, "privileged") ||
+		if b.dockerFresh && (evidenceBool(finding.Evidence, "privileged") ||
 			evidenceBool(finding.Evidence, "docker_sock") ||
-			evidenceBool(finding.Evidence, "running_as_root") {
+			evidenceBool(finding.Evidence, "running_as_root")) {
 			return true
 		}
 	}
 	if b.facts.Compliance != nil && len(b.facts.Compliance.ExtraUID0Accounts) > 0 {
 		return true
 	}
-	for _, container := range b.facts.Docker.Containers {
-		if container.Privileged || container.DockerSock || container.RunningAsRoot {
-			return true
+	if b.dockerFresh {
+		for _, container := range b.facts.Docker.Containers {
+			if container.Privileged || container.DockerSock || container.RunningAsRoot {
+				return true
+			}
 		}
 	}
 	return false
@@ -439,6 +463,9 @@ func (b *graphBuilder) hostRootPrivileged() bool {
 
 func (b *graphBuilder) missingDefenses() bool {
 	for _, finding := range b.open {
+		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
 		switch finding.RuleID {
 		case RuleFirewallInactive, RuleFirewallDefaultAllow, RuleComplianceAuditdInactive, RuleComplianceFapolicydInactive, RuleComplianceMACDisabled:
 			return true
@@ -1043,7 +1070,10 @@ func (b *graphBuilder) resolvedSocketsForFinding(finding models.Finding, service
 		pkgName = service
 	}
 	version := graphEvidenceString(ev, "version")
-	arch := graphEvidenceString(ev, "arch")
+	arch := graphEvidenceString(ev, "linked_arch")
+	if arch == "" {
+		arch = graphEvidenceString(ev, "arch")
+	}
 	if arch == "" {
 		arch = graphEvidenceString(ev, "architecture")
 	}
@@ -1056,12 +1086,26 @@ func (b *graphBuilder) resolvedSocketsForFinding(finding models.Finding, service
 		wantContainer = strings.TrimSpace(service)
 	}
 	allowContainer := wantContainer != "" || wantContainerID != ""
+	if !b.portsFresh || evidenceBool(ev, "evidence_unverified") || evidenceBool(ev, "evidence_carried_forward") {
+		return nil
+	}
+	if containerScoped {
+		if !b.dockerFresh || !b.contPkgsFresh {
+			return nil
+		}
+	} else if !b.pkgsFresh {
+		return nil
+	}
 	port := findingEffectivePort(finding)
 	var libExposed []models.ListeningSocket
 	linkedVersion := ""
 	linkedArch := ""
 	if !containerScoped {
-		libExposed, _, linkedVersion, linkedArch, _ = verifiedLoadedLibrarySockets(b.snapshot, b.facts, b.fwIdx, b.reachIdx, b.now, pkgName, version, arch)
+		caseSens := evidenceBool(ev, "case_disambiguated") ||
+			IsRPMEcosystem(graphEvidenceString(ev, "osv_ecosystem")) ||
+			IsRPMEcosystem(graphEvidenceString(ev, "ecosystem")) ||
+			IsRPMEcosystem(graphEvidenceString(ev, "manager"))
+		libExposed, _, linkedVersion, linkedArch, _ = verifiedLoadedLibrarySocketsWithCase(b.snapshot, b.facts, b.fwIdx, b.reachIdx, b.now, pkgName, version, arch, caseSens)
 	}
 	out := make([]graphResolvedSocket, 0)
 	for _, socket := range b.exposed {
@@ -1073,6 +1117,9 @@ func (b *graphBuilder) resolvedSocketsForFinding(finding models.Finding, service
 			continue
 		}
 		socketIsContainer := socketContainerOwned(socket, res)
+		if !socketIsContainer && socket.PID > 0 {
+			_, socketIsContainer = b.containerNSPIDs[socket.PID]
+		}
 		var container *models.DockerContainer
 		if res.state == containerMatchFound {
 			c := res.container
@@ -1150,6 +1197,9 @@ func (b *graphBuilder) signalsForService(service string) []graphSignal {
 func (b *graphBuilder) attachWeaknesses(parts *graphPathParts, service, hostID string, containerScoped bool, entry models.ListeningSocket, entryRes containerResolution) {
 	serviceLower := strings.ToLower(strings.TrimSpace(service))
 	for _, finding := range b.open {
+		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
 		include := false
 		switch finding.RuleID {
 		case RuleFirewallInactive, RuleFirewallDefaultAllow:
@@ -1280,6 +1330,9 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		if finding.RuleID != RuleCVEPackage && finding.Category != models.CategoryCVE && finding.RuleID != RuleToxicPublicService {
 			continue
 		}
+		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
 		service := strings.TrimSpace(finding.Service)
 		if service == "" {
 			service = graphEvidenceString(finding.Evidence, "package")
@@ -1405,10 +1458,14 @@ func (b *graphBuilder) buildInternetCVEPaths() []models.AttackPath {
 		if serviceGroups[strings.ToLower(service)] > 1 {
 			dedupeKey = key
 		}
-		scope := classifyExposureScope(entry, b.host, b.facts, b.fwIdx, b.now, true)
+		ingestNow := time.Time{}
+		if b.snapshot != nil {
+			ingestNow = b.snapshot.CreatedAt
+		}
+		scope := classifyExposureScopeWithOptions(entry, b.host, b.facts, b.fwIdx, b.now, ingestNow, nil, true)
 		var reachability models.ReachabilityDecision
 		if containerScoped {
-			reachability = unsupportedContainerReachability(b.snapshot)
+			reachability = unsupportedContainerReachability(b.snapshot, b.now)
 		} else {
 			var reachabilityPorts []int
 			if entry.Port > 0 {
@@ -1559,6 +1616,9 @@ func (b *graphBuilder) buildStaleLibraryPaths() []models.AttackPath {
 		if finding.RuleID != RuleServiceNeedsRestart {
 			continue
 		}
+		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
 		service := strings.TrimSpace(finding.Service)
 		if service == "" {
 			service = graphEvidenceString(finding.Evidence, "service")
@@ -1576,47 +1636,61 @@ func (b *graphBuilder) buildStaleLibraryPaths() []models.AttackPath {
 	sort.Strings(keys)
 
 	paths := make([]models.AttackPath, 0, len(keys))
+	canLink, canExpose := staleLibrarySocketEvidence(b.snapshot, b.now, nil, b.portsFresh)
 	for _, key := range keys {
 		findings := groups[key]
 		service := strings.TrimSpace(findings[0].Service)
 		if service == "" {
 			service = graphEvidenceString(findings[0].Evidence, "service")
 		}
-		public := false
-		port := 0
+		var socket models.ListeningSocket
+		listening, publicSocket := false, false
 		libs := make([]string, 0)
 		criticalLibs := make([]string, 0)
 		pids := make([]int, 0)
 		for _, finding := range findings {
-			public = public || evidenceBool(finding.Evidence, "public_exposed")
-			if finding.Port > 0 && (port == 0 || finding.Port < port) {
-				port = finding.Port
-			}
 			libs = append(libs, graphEvidenceStrings(finding.Evidence, "deleted_libs")...)
 			criticalLibs = append(criticalLibs, graphEvidenceStrings(finding.Evidence, "security_critical_libs")...)
 			pids = append(pids, graphEvidenceInts(finding.Evidence, "pids")...)
+			if !canLink || finding.Port <= 0 {
+				continue
+			}
+			for _, candidate := range b.facts.Ports {
+				if candidate.Port != finding.Port || !staleFindingOwnsSocket(finding, candidate, b.facts.StaleLibraries) ||
+					b.containerInventory().owned(candidate) {
+					continue
+				}
+				if _, inContainer := b.containerNSPIDs[candidate.PID]; inContainer {
+					continue
+				}
+				listening = true
+				if canExpose && evidenceBool(finding.Evidence, "public_exposed") && b.fwIdx.status(candidate) == FirewallStatusExposed &&
+					(!publicSocket || listeningSocketLess(candidate, socket)) {
+					socket, publicSocket = candidate, true
+				}
+			}
 		}
 		sort.Strings(libs)
 		sort.Strings(criticalLibs)
 		sort.Ints(pids)
 
 		severity := graphHighestSeverity(findings, nil)
+		if !listening {
+			severity = models.SeverityLow
+		} else if !publicSocket && models.SeverityRank(severity) > models.SeverityRank(models.SeverityMedium) {
+			severity = models.SeverityMedium
+		}
 		parts := newGraphPathParts()
 		hostID := parts.addNode(b.hostNode())
 		anchorID := ""
 
-		socket, hasSocket := models.ListeningSocket{}, false
-		if port > 0 {
-			socket, hasSocket = b.entrySocketForPort(port)
-		}
-		if public && !hasSocket {
-			socket = models.ListeningSocket{Protocol: "tcp", Port: port, Public: true, Process: service}
-			hasSocket = port > 0
-		}
-		publicSocket := public && hasSocket && b.fwIdx.status(socket) == FirewallStatusExposed
 		scope := ""
 		if publicSocket {
-			scope = classifyExposureScope(socket, b.host, b.facts, b.fwIdx, b.now, true)
+			ingestNow := time.Time{}
+			if b.snapshot != nil {
+				ingestNow = b.snapshot.CreatedAt
+			}
+			scope = classifyExposureScopeWithOptions(socket, b.host, b.facts, b.fwIdx, b.now, ingestNow, nil, true)
 			internetID := parts.addNode(graphEntryNode(scope))
 			portID := parts.addNode(graphPortNode(socket))
 			parts.addEdge(internetID, portID, models.GraphEdgeExposes)
@@ -1810,6 +1884,9 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 	var sensitive []resolvedSensitive
 	sensitiveSockets := make(map[string]map[string]struct{})
 	for _, finding := range b.open {
+		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
 		switch finding.RuleID {
 		case RuleSSHRootLogin, RuleSSHPasswordAuth, RuleSSHEmptyPasswords, RuleToxicPublicSSH:
 			vector := get("ssh")
@@ -1839,6 +1916,9 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 			sensitiveSockets[baseKey][b.socketIdentityKey(socket)] = struct{}{}
 			sensitive = append(sensitive, resolvedSensitive{finding: finding, socket: socket, port: socket.Port, proto: resolvedProto, baseKey: baseKey})
 		case RuleDockerPrivileged, RuleDockerSockMount, RuleDockerRootUser, RuleDockerHostNamespace, RuleToxicPublicDocker:
+			if !b.dockerFresh || evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+				continue
+			}
 			socket, res, ok := b.exposedSocketForDockerFinding(finding)
 			if !ok {
 				continue
@@ -1922,11 +2002,14 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 		vector := vectors[key]
 		switch {
 		case key == "ssh":
+			if !b.portsFresh {
+				break
+			}
 			sshPort := b.facts.SSH.Port
 			if sshPort == 0 {
 				sshPort = 22
 			}
-			if socket, ok := findSSHSocket(b.facts.Ports, sshPort, b.fwIdx); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
+			if socket, ok := findSSHSocket(b.exposed, sshPort, b.fwIdx); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
 				vector.port = socket.Port
 				vector.socket = socket
 				vector.hasSocket = true
@@ -1936,12 +2019,18 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 				vector.hasSocket = true
 			}
 		case key == "firewall" || key == "fapolicyd":
+			if !b.portsFresh {
+				break
+			}
 			if socket, ok := b.lowestExposedSocket(); ok {
 				vector.port = socket.Port
 				vector.socket = socket
 				vector.hasSocket = true
 			}
 		case strings.HasPrefix(key, "sensitive:"), strings.HasPrefix(key, "tls:"):
+			if !b.portsFresh {
+				break
+			}
 			if !vector.hasSocket {
 				if socket, ok := b.socketForVector(vector); ok && b.fwIdx.status(socket) == FirewallStatusExposed {
 					vector.socket = socket
@@ -2024,7 +2113,11 @@ func (b *graphBuilder) buildMisconfigPaths() []models.AttackPath {
 	paths := make([]models.AttackPath, 0, len(vectors))
 	for _, vector := range vectors {
 		parts := newGraphPathParts()
-		scope := classifyExposureScope(vector.socket, b.host, b.facts, b.fwIdx, b.now, true)
+		ingestNow := time.Time{}
+		if b.snapshot != nil {
+			ingestNow = b.snapshot.CreatedAt
+		}
+		scope := classifyExposureScopeWithOptions(vector.socket, b.host, b.facts, b.fwIdx, b.now, ingestNow, nil, true)
 		internetID := parts.addNode(graphEntryNode(scope))
 		portID := parts.addNode(graphPortNode(vector.socket))
 		parts.addEdge(internetID, portID, models.GraphEdgeExposes)
@@ -2191,7 +2284,11 @@ func (b *graphBuilder) buildActiveIntrusionPaths() []models.AttackPath {
 	if len(b.exposed) > 0 {
 		mergedScope := ""
 		for i, socket := range b.exposed {
-			scope := classifyExposureScope(socket, b.host, b.facts, b.fwIdx, b.now, true)
+			ingestNow := time.Time{}
+			if b.snapshot != nil {
+				ingestNow = b.snapshot.CreatedAt
+			}
+			scope := classifyExposureScopeWithOptions(socket, b.host, b.facts, b.fwIdx, b.now, ingestNow, nil, true)
 			if i == 0 || exposureScopePrecedence(scope) > exposureScopePrecedence(mergedScope) {
 				mergedScope = scope
 			}
@@ -2207,7 +2304,12 @@ func (b *graphBuilder) buildActiveIntrusionPaths() []models.AttackPath {
 		}
 	}
 
+	verifiedOpen := make([]models.Finding, 0, len(b.open))
 	for _, finding := range b.open {
+		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
+		verifiedOpen = append(verifiedOpen, finding)
 		if finding.Severity != models.SeverityCritical {
 			continue
 		}
@@ -2235,7 +2337,7 @@ func (b *graphBuilder) buildActiveIntrusionPaths() []models.AttackPath {
 		}
 	}
 
-	severity := graphHighestSeverity(b.open, signals)
+	severity := graphHighestSeverity(verifiedOpen, signals)
 	if models.SeverityRank(severity) < models.SeverityRank(models.SeverityCritical) {
 		severity = models.SeverityCritical
 	}

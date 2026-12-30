@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
 )
 
 var apkPackagePattern = regexp.MustCompile(`^(.+)-([0-9][0-9A-Za-z._+~-]*)$`)
@@ -233,13 +234,16 @@ func refinePackageEcosystems(packages []models.PackageInfo, distro, version stri
 		if models.IsThirdPartyDebPackage(packages[i]) {
 			continue
 		}
+		if packages[i].Manager == "rpm" && packages[i].Ecosystem == "Red Hat" && ecosystem != "Red Hat" && pkgversion.RPMDistribution(distro) == ecosystem {
+			packages[i].RPMDistroRefined = true
+		}
 		packages[i].Ecosystem = ecosystem
 	}
 	return packages
 }
 
 func packageEcosystem(distro, version string) string {
-	switch strings.ToLower(strings.TrimSpace(distro)) {
+	switch pkgversion.NormalizeEcosystem(distro) {
 	case "ubuntu":
 		return ecosystemWithVersion("Ubuntu", version)
 	case "debian":
@@ -250,10 +254,10 @@ func packageEcosystem(distro, version string) string {
 			return "Alpine"
 		}
 		return "Alpine:v" + alpineSeries(v)
-	case "rhel", "centos", "rocky", "almalinux", "redhat":
+	case "rhel", "centos", "rocky", "almalinux":
 		return "Red Hat"
 	}
-	return ""
+	return pkgversion.RPMDistribution(distro)
 }
 
 func ecosystemWithVersion(name, version string) string {

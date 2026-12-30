@@ -3732,6 +3732,21 @@ func scanTestBaselineFacts(now time.Time, hostname string, extra ...string) mode
 	}
 }
 
+func TestBaselineRejectsCompleteCarriedCollector(t *testing.T) {
+	now := time.Now().UTC()
+	facts := scanTestBaselineFacts(now, "baseline", "packages")
+	facts.EvidenceSchemaVersion = models.CurrentEvidenceSchemaVersion
+	for _, detail := range []string{"", models.FormatCarriedInventoryDetail("old", now)} {
+		rep := facts.CollectorReports["packages"]
+		rep.Observation = &models.Observation{State: models.ObservationStatePresent, ObservedAt: &now, Detail: detail}
+		facts.CollectorReports["packages"] = rep
+		line := scanTestBuildBaseline(t, now, facts, nil, nil, false, nil, baselineAdvisoryEvaluation{})
+		if got := line.CollectorCoverage["packages"].Authoritative; got != (detail == "") {
+			t.Fatalf("packages detail %q: authoritative=%t", detail, got)
+		}
+	}
+}
+
 func scanTestBaselinePolicy(live bool, bundle *analyzer.OfflineBundle) models.Policy {
 	return models.Policy{EnableOSV: live || bundle != nil, CertWarnDays: 30, CertHighDays: 7, ComplianceBaseline: models.BaselineStandard}
 }
@@ -6002,5 +6017,2208 @@ func TestScanBaselineEffectiveEcosystemAndCaseKeyRegressions(t *testing.T) {
 	}
 	if _, err := parseScanBaselineJSON(missingBoolRaw); err == nil || baselineFailureReason(err) != "malformed_baseline" {
 		t.Fatalf("missing container privileged boolean error = %v, want malformed_baseline", err)
+	}
+}
+
+func TestScanBaselineKernelRebootRequiredAndInventoryParity(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	makeKernelFacts := func(kernel, build string, pkgs []models.PackageInfo) models.SnapshotFacts {
+		facts := scanTestBaselineFacts(now, "kernel-host", "host", "packages")
+		obs := &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &now}
+		facts.EvidenceSchemaVersion = models.CurrentEvidenceSchemaVersion
+		facts.AgentCapabilities = []string{models.CapabilityEvidenceCoverageV1, models.CapabilityKernelPosture}
+		facts.Host.OS = "linux"
+		facts.Host.Distro = "Debian"
+		facts.Host.DistroVersion = "12"
+		facts.Host.Arch = "amd64"
+		facts.Host.Kernel = kernel
+		facts.Host.KernelVersion = kernel
+		facts.Host.KernelBuild = build
+		facts.Host.KernelObservation = obs
+		facts.Host.KernelLivepatch = &models.KernelLivepatchInfo{Active: false, State: models.ObservationStateAbsent}
+		for _, col := range []string{"host", "packages"} {
+			rep := facts.CollectorReports[col]
+			rep.SchemaVersion = models.CurrentObservationSchemaVersion
+			rep.StartedAt = now
+			rep.CollectedAt = now
+			rep.Observation = obs
+			facts.CollectorReports[col] = rep
+		}
+		facts.Packages = pkgs
+		return facts
+	}
+
+	bundle := &analyzer.OfflineBundle{
+		GeneratedAt: now.Add(-time.Hour),
+		Advisories: []models.TriageAdvisory{
+			{
+				ID:       "DSA-2026-K1",
+				Summary:  "kernel binary advisory",
+				Severity: models.SeverityHigh,
+				Aliases:  []string{"CVE-2026-7777"},
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name: "linux-image-6.1.0-27-amd64", Ecosystem: "Debian:12", Introduced: "0", Fixed: "6.1.123-1",
+				}},
+			},
+			{
+				ID:       "DSA-2026-K1",
+				Summary:  "kernel source advisory",
+				Severity: models.SeverityCritical,
+				Aliases:  []string{"CVE-2026-7777"},
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name: "debian-kernel-src", Ecosystem: "Debian:12", Introduced: "0", Fixed: "6.1.123-1",
+				}},
+			},
+			{
+				ID:       "DSA-2026-K2",
+				Summary:  "newer kernel advisory",
+				Severity: models.SeverityHigh,
+				Aliases:  []string{"CVE-2026-7778"},
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name: "debian-kernel-src", Ecosystem: "Debian:12", Introduced: "0", Fixed: "6.1.129-1",
+				}},
+			},
+			{
+				ID:       "DSA-2026-BPO",
+				Summary:  "backport kernel advisory",
+				Severity: models.SeverityHigh,
+				Aliases:  []string{"CVE-2026-7779"},
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name: "debian-kernel-src", Ecosystem: "Debian:12", Introduced: "0", Fixed: "6.12.5-1~bpo12+2",
+				}},
+			},
+		},
+	}
+
+	runWithFacts := func(facts models.SnapshotFacts) models.ScanBaseline {
+		client := analyzer.NewOSVClient("http://127.0.0.1:1", nil)
+		client.SetOfflineBundle(bundle, true)
+		recorder := newBaselineOSVRecorder(client, bundle, false)
+		an := analyzer.New(recorder)
+		host := models.Host{
+			ID: "kernel-host", Hostname: "kernel-host", OS: "linux",
+			Distro: "Debian", DistroVersion: "12", Kernel: facts.Host.Kernel, Arch: "amd64",
+		}
+		snap := models.Snapshot{ID: "snap-k", HostID: host.ID, CreatedAt: now, CollectedAt: now, Facts: facts}
+		res := an.Analyze(context.Background(), models.DefaultWorkspaceID, host, snap, nil, models.DefaultPolicy(models.DefaultWorkspaceID), nil)
+		return scanTestBuildBaseline(t, now, facts, res.Findings, []string{"offline_bundle"}, false, bundle, recorder.evaluation())
+	}
+
+	singleBase := runWithFacts(makeKernelFacts("6.1.0-27-amd64", "6.1.119-1", []models.PackageInfo{
+		{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "debian", Manager: "dpkg", Source: "debian-kernel-src"},
+	}))
+	if err := validateScanBaselineStructure(singleBase); err != nil {
+		t.Fatalf("validateScanBaselineStructure(singleBase) = %v, want nil", err)
+	}
+	if singleBase.AdvisoryHistory.Status != models.BaselineAdvisoryComplete {
+		t.Fatalf("singleBase advisory status = %q (%q), want complete", singleBase.AdvisoryHistory.Status, singleBase.AdvisoryHistory.Reason)
+	}
+	foundCritK1 := false
+	for _, rec := range singleBase.AdvisoryHistory.KnownAdvisories {
+		if rec.ID == "DSA-2026-K1" && rec.Package == "linux-image-6.1.0-27-amd64" {
+			foundCritK1 = true
+			if rec.Severity != string(models.SeverityCritical) {
+				t.Fatalf("DSA-2026-K1 merged severity = %q, want critical", rec.Severity)
+			}
+		}
+	}
+	if !foundCritK1 {
+		t.Fatalf("DSA-2026-K1 record missing: %+v", singleBase.AdvisoryHistory.KnownAdvisories)
+	}
+	if cmp := compareScanBaseline(singleBase, singleBase, bundle); cmp.History != models.BaselineHistoryKnown || len(cmp.NewFindings) != 0 {
+		t.Fatalf("singleBase self-compare = %+v, want known with 0 new findings", cmp)
+	}
+
+	twoKernelBase := runWithFacts(makeKernelFacts("6.1.0-27-amd64", "6.1.119-1", []models.PackageInfo{
+		{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "debian", Manager: "dpkg", Source: "debian-kernel-src"},
+		{Name: "linux-image-6.1.0-28-amd64", Version: "6.1.123-1", Arch: "amd64", Ecosystem: "debian", Manager: "dpkg", Source: "debian-kernel-src"},
+	}))
+	hasRebootFinding := false
+	for _, f := range twoKernelBase.Findings {
+		if f.RuleID == analyzer.RuleKernelRebootRequired {
+			hasRebootFinding = true
+		}
+	}
+	if !hasRebootFinding {
+		t.Fatalf("twoKernelBase missing kernel-reboot-required: %+v", twoKernelBase.Findings)
+	}
+	var names []string
+	for _, pkg := range twoKernelBase.Inventory.Packages {
+		names = append(names, pkg.Name)
+	}
+	wantNames := []string{"linux-image-6.1.0-27-amd64", "linux-image-6.1.0-28-amd64"}
+	if !reflect.DeepEqual(names, wantNames) {
+		t.Fatalf("twoKernelBase inventory packages = %v, want %v", names, wantNames)
+	}
+	if err := validateScanBaselineStructure(twoKernelBase); err != nil {
+		t.Fatalf("validateScanBaselineStructure(twoKernelBase) = %v, want nil", err)
+	}
+	if twoKernelBase.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete || twoKernelBase.AdvisoryHistory.Reason != "filtered_or_unqueried_packages" {
+		t.Fatalf("twoKernelBase advisory history = %q (%q), want incomplete/filtered_or_unqueried_packages", twoKernelBase.AdvisoryHistory.Status, twoKernelBase.AdvisoryHistory.Reason)
+	}
+	afterReboot := runWithFacts(makeKernelFacts("6.1.0-28-amd64", "6.1.123-1", []models.PackageInfo{
+		{Name: "linux-image-6.1.0-28-amd64", Version: "6.1.123-1", Arch: "amd64", Ecosystem: "debian", Manager: "dpkg", Source: "debian-kernel-src"},
+	}))
+	if cmp := compareScanBaseline(twoKernelBase, afterReboot, bundle); cmp.History != models.BaselineHistoryUnknown || cmp.HistoryReason != "filtered_or_unqueried_packages" {
+		t.Fatalf("booting previously inactive kernel comparison = (%q, %q), want (unknown, filtered_or_unqueried_packages)", cmp.History, cmp.HistoryReason)
+	}
+
+	inPlaceBase := runWithFacts(makeKernelFacts("6.12.5-1-amd64", "6.12.5-1~bpo12+1", []models.PackageInfo{
+		{Name: "linux-image-6.12.5-1-amd64", Version: "6.12.5-1~bpo12+2", Arch: "amd64", Ecosystem: "debian", Manager: "dpkg", Source: "debian-kernel-src"},
+	}))
+	if err := validateScanBaselineStructure(inPlaceBase); err != nil {
+		t.Fatalf("validateScanBaselineStructure(inPlaceBase) = %v, want nil", err)
+	}
+	var bpoVersions []string
+	for _, pkg := range inPlaceBase.Inventory.Packages {
+		if pkg.Name == "linux-image-6.12.5-1-amd64" {
+			bpoVersions = append(bpoVersions, pkg.Version)
+		}
+	}
+	wantBPO := []string{"6.12.5-1~bpo12+1", "6.12.5-1~bpo12+2"}
+	if !reflect.DeepEqual(bpoVersions, wantBPO) {
+		t.Fatalf("in-place upgrade inventory versions = %v, want %v", bpoVersions, wantBPO)
+	}
+	if inPlaceBase.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete || inPlaceBase.AdvisoryHistory.Reason != "filtered_or_unqueried_packages" {
+		t.Fatalf("inPlaceBase advisory history = %q (%q), want incomplete/filtered_or_unqueried_packages", inPlaceBase.AdvisoryHistory.Status, inPlaceBase.AdvisoryHistory.Reason)
+	}
+
+	for _, tc := range []struct {
+		running  string
+		inactive string
+	}{
+		{running: "6.1.119-1+acme1", inactive: "6.1.119-1+ACME1"},
+		{running: "6.1.119-1+ACME1", inactive: "6.1.119-1+acme1"},
+	} {
+		caseBase := runWithFacts(makeKernelFacts("6.1.0-27-amd64", tc.running, []models.PackageInfo{
+			{Name: "linux-image-6.1.0-27-amd64", Version: tc.running, Arch: "amd64", Ecosystem: "debian", Manager: "dpkg", Source: "debian-kernel-src"},
+			{Name: "linux-image-6.1.0-27-amd64", Version: tc.inactive, Arch: "amd64", Ecosystem: "debian", Manager: "dpkg", Source: "debian-kernel-src"},
+		}))
+		if caseBase.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete || caseBase.AdvisoryHistory.Reason != "filtered_or_unqueried_packages" {
+			t.Fatalf("case-variant (%s vs %s) status = %q (%q), want incomplete/filtered_or_unqueried_packages", tc.running, tc.inactive, caseBase.AdvisoryHistory.Status, caseBase.AdvisoryHistory.Reason)
+		}
+		foundRunning := false
+		for _, rec := range caseBase.AdvisoryHistory.KnownAdvisories {
+			if rec.Package == "linux-image-6.1.0-27-amd64" && rec.Version == tc.running {
+				foundRunning = true
+			}
+			if rec.Package == "linux-image-6.1.0-27-amd64" && rec.Version == tc.inactive {
+				t.Fatalf("running-kernel advisory attributed to unqueried revision %s: %+v", tc.inactive, rec)
+			}
+		}
+		if !foundRunning {
+			t.Fatalf("running-kernel advisory missing for %s: %+v", tc.running, caseBase.AdvisoryHistory.KnownAdvisories)
+		}
+		// Single-arch validation must not let inactive case-variant claim running revision's advisory coverage.
+		forged := caseBase
+		forged.Findings = append([]models.ScanBaselineFinding(nil), caseBase.Findings...)
+		mutated := false
+		for i := range forged.Findings {
+			if forged.Findings[i].Package == "linux-image-6.1.0-27-amd64" && forged.Findings[i].Version == tc.running {
+				forged.Findings[i].Version = tc.inactive
+				mutated = true
+			}
+		}
+		if !mutated {
+			t.Fatalf("expected CVE finding for %s in caseBase", tc.running)
+		}
+		if err := validateScanBaselineStructure(forged); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+			t.Fatalf("forged single-arch case-variant (%s -> %s) err = %v, want malformed_baseline", tc.running, tc.inactive, err)
+		}
+	}
+
+	collBundle := &analyzer.OfflineBundle{
+		GeneratedAt: now.Add(-time.Hour),
+		Advisories: []models.TriageAdvisory{{
+			ID: "USN-2026-CURL", Summary: "ubuntu only", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-4444"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "curl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0"}},
+		}},
+	}
+	collClient := analyzer.NewOSVClient("http://127.0.0.1:1", nil)
+	collClient.SetOfflineBundle(collBundle, true)
+	collRecorder := newBaselineOSVRecorder(collClient, collBundle, false)
+	collFacts := models.SnapshotFacts{
+		Host: models.HostMetadata{Distro: "Ubuntu", DistroVersion: "24.04", Arch: "amd64"},
+		Packages: []models.PackageInfo{
+			{Name: "curl", Version: "1.0", Ecosystem: "Alpine:3.20"},
+			{Name: "curl", Version: "1.0", Ecosystem: "Ubuntu:24.04"},
+		},
+	}
+	collHost := models.Host{ID: "coll-host", Hostname: "coll-host", OS: "linux", Distro: "Ubuntu", DistroVersion: "24.04", Arch: "amd64"}
+	collRes := analyzer.New(collRecorder).Analyze(context.Background(), models.DefaultWorkspaceID, collHost, models.Snapshot{ID: "snap-c", HostID: collHost.ID, CreatedAt: now, CollectedAt: now, Facts: collFacts}, nil, models.DefaultPolicy(models.DefaultWorkspaceID), nil)
+	collBase := scanTestBuildBaseline(t, now, collFacts, collRes.Findings, []string{"offline_bundle"}, false, collBundle, collRecorder.evaluation())
+	foundUbuntu := false
+	for _, rec := range collBase.AdvisoryHistory.KnownAdvisories {
+		if strings.EqualFold(rec.Ecosystem, "Alpine:3.20") {
+			t.Fatalf("Ubuntu-only advisory misattributed to Alpine in baseline: %+v", rec)
+		}
+		if rec.Package == "curl" && strings.EqualFold(rec.Ecosystem, "Ubuntu:24.04") {
+			foundUbuntu = true
+		}
+	}
+	if !foundUbuntu {
+		t.Fatalf("Ubuntu curl advisory missing from baseline: %+v", collBase.AdvisoryHistory.KnownAdvisories)
+	}
+
+	rpmOSVSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/querybatch":
+			var req struct {
+				Queries []struct {
+					Package struct {
+						Name string `json:"name"`
+					} `json:"package"`
+				} `json:"queries"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			results := make([]map[string]any, len(req.Queries))
+			for i, q := range req.Queries {
+				if q.Package.Name == "kernel" {
+					results[i] = map[string]any{"vulns": []map[string]any{{"id": "RHSA-2026-K1"}}}
+				} else {
+					results[i] = map[string]any{"vulns": []any{}}
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+		case "/v1/vulns/RHSA-2026-K1":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                "RHSA-2026-K1",
+				"summary":           "rpm kernel source advisory",
+				"aliases":           []string{"CVE-2026-9500"},
+				"database_specific": map[string]any{"severity": "HIGH"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer rpmOSVSrv.Close()
+	rpmClient := analyzer.NewOSVClient(rpmOSVSrv.URL, rpmOSVSrv.Client())
+	rpmRecorder := newBaselineOSVRecorder(rpmClient, nil, true)
+	rpmObs := &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &now}
+	rpmFacts := scanTestBaselineFacts(now, "rpm-host", "host", "packages")
+	rpmFacts.EvidenceSchemaVersion = models.CurrentEvidenceSchemaVersion
+	rpmFacts.AgentCapabilities = []string{models.CapabilityEvidenceCoverageV1, models.CapabilityKernelPosture}
+	rpmFacts.Host.OS = "linux"
+	rpmFacts.Host.Distro = "rhel"
+	rpmFacts.Host.DistroVersion = "9.4"
+	rpmFacts.Host.Arch = "x86_64"
+	rpmFacts.Host.Kernel = "5.14.0-503.el9.x86_64"
+	rpmFacts.Host.KernelVersion = "5.14.0-503.el9.x86_64"
+	rpmFacts.Host.KernelObservation = rpmObs
+	rpmFacts.Host.KernelLivepatch = &models.KernelLivepatchInfo{Active: false, State: models.ObservationStateAbsent}
+	for _, col := range []string{"host", "packages"} {
+		rep := rpmFacts.CollectorReports[col]
+		rep.SchemaVersion = models.CurrentObservationSchemaVersion
+		rep.StartedAt = now
+		rep.CollectedAt = now
+		rep.Observation = rpmObs
+		rpmFacts.CollectorReports[col] = rep
+	}
+	rpmFacts.Packages = []models.PackageInfo{
+		{Name: "kernel", Version: "0:5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat", Manager: "rpm"},
+		{Name: "kernel-core", Version: "0:5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat", Manager: "rpm", Source: "kernel"},
+	}
+	rpmHost := models.Host{ID: "rpm-host", Hostname: "rpm-host", OS: "linux", Distro: "rhel", DistroVersion: "9.4", Kernel: rpmFacts.Host.Kernel, Arch: "x86_64"}
+	rpmRes := analyzer.New(rpmRecorder).Analyze(context.Background(), models.DefaultWorkspaceID, rpmHost, models.Snapshot{ID: "snap-rpm", HostID: rpmHost.ID, CreatedAt: now, CollectedAt: now, Facts: rpmFacts}, nil, models.DefaultPolicy(models.DefaultWorkspaceID), nil)
+	rpmBase := scanTestBuildBaseline(t, now, rpmFacts, rpmRes.Findings, []string{"osv"}, true, nil, rpmRecorder.evaluation())
+	if err := validateScanBaselineStructure(rpmBase); err != nil {
+		t.Fatalf("paired RPM kernel/kernel-core baseline validation failed: %v", err)
+	}
+	foundKernelCore := false
+	for _, rec := range rpmBase.AdvisoryHistory.KnownAdvisories {
+		if rec.Package == "kernel" {
+			t.Fatalf("source-only advisory leaked onto meta-package kernel: %+v", rec)
+		}
+		if rec.ID == "RHSA-2026-K1" && rec.Package == "kernel-core" {
+			foundKernelCore = true
+		}
+	}
+	if !foundKernelCore {
+		t.Fatalf("RHSA-2026-K1 not mapped to kernel-core: %+v", rpmBase.AdvisoryHistory.KnownAdvisories)
+	}
+	foundKernelReqHost := false
+	for _, f := range rpmBase.Findings {
+		if f.RuleID == analyzer.RuleCVEPackage && f.Package == "kernel-core" {
+			foundKernelReqHost = slices.Contains(f.RequiredCollectors, "host") && slices.Contains(f.RequiredCollectors, "packages")
+		}
+	}
+	if !foundKernelReqHost {
+		t.Fatalf("kernel-core baseline finding missing host+packages RequiredCollectors: %+v", rpmBase.Findings)
+	}
+
+	// Removing newer vulnerable sibling shifts older version to primary FP; one-to-one matching yields Resolved=1.
+	sibNow := scanTestBaselineTime()
+	sibV1 := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	sibV2 := models.PackageInfo{Name: "openssl", Version: "2.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
+	sibAdv1 := analyzer.Vulnerability{ID: "USN-2026-SIB1", Summary: "v1 vuln", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9601"}}
+	sibAdv2 := analyzer.Vulnerability{ID: "USN-2026-SIB2", Summary: "v2 vuln", Severity: models.SeverityCritical, Aliases: []string{"CVE-2026-9602"}}
+	sibPrimaryFP := analyzer.Fingerprint("sib-host", analyzer.RuleCVEPackage, "package", "openssl", "ubuntu:24.04")
+	sibV1RekeyedFP := analyzer.Fingerprint("sib-host", analyzer.RuleCVEPackage, "package", "openssl", "ubuntu:24.04", "ver:1.0")
+	sibBaseFacts := scanTestBaselineFacts(sibNow, "sib-host")
+	sibBaseFacts.Packages = []models.PackageInfo{sibV1, sibV2}
+	sibCurrFacts := scanTestBaselineFacts(sibNow.Add(time.Minute), "sib-host")
+	sibCurrFacts.Packages = []models.PackageInfo{sibV1}
+	sibBase := scanTestBuildBaseline(t, sibNow, sibBaseFacts, []models.Finding{
+		scanTestBaselineFinding(sibPrimaryFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, 0,
+			map[string]any{"package": "openssl", "version": "2.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9602"),
+		scanTestBaselineFinding(sibV1RekeyedFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9601"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(sibV1, sibAdv1), scanTestOSVOutcome(sibV2, sibAdv2)))
+	sibCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), sibCurrFacts, []models.Finding{
+		scanTestBaselineFinding(sibPrimaryFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9601"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(sibV1, sibAdv1)))
+	sibComp := compareScanBaseline(sibBase, sibCurr, nil)
+	if sibComp.History != models.BaselineHistoryKnown || sibComp.Counts.Resolved != 1 || sibComp.Counts.Unchanged != 1 || len(sibComp.NewFindings) != 0 {
+		t.Fatalf("sibling removal baseline compare = %+v, want known with Resolved=1 Unchanged=1 NewFindings=0", sibComp)
+	}
+	// Installing clean v2 alongside vulnerable v1 shifts v1 to ver:1.0 without counting v1 as Resolved.
+	sibCleanV2Facts := scanTestBaselineFacts(sibNow.Add(2*time.Minute), "sib-host")
+	sibCleanV2Facts.Packages = []models.PackageInfo{sibV1, sibV2}
+	sibCleanV2 := scanTestBuildBaseline(t, sibNow.Add(2*time.Minute), sibCleanV2Facts, []models.Finding{
+		scanTestBaselineFinding(sibV1RekeyedFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9601"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(sibV1, sibAdv1), scanTestOSVOutcome(sibV2)))
+	sibShiftComp := compareScanBaseline(sibCurr, sibCleanV2, nil)
+	if sibShiftComp.History != models.BaselineHistoryKnown || sibShiftComp.Counts.Resolved != 0 || sibShiftComp.Counts.Unchanged != 1 || len(sibShiftComp.NewFindings) != 0 {
+		t.Fatalf("sibling install shift baseline compare = %+v, want known with Resolved=0 Unchanged=1 NewFindings=0", sibShiftComp)
+	}
+	// Removing vulnerable v2 while previously clean v1 acquires a new advisory must count Resolved=1.
+	sibBaseV2Only := scanTestBuildBaseline(t, sibNow, sibBaseFacts, []models.Finding{
+		scanTestBaselineFinding(sibPrimaryFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityCritical, 0,
+			map[string]any{"package": "openssl", "version": "2.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9602"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(sibV1), scanTestOSVOutcome(sibV2, sibAdv2)))
+	sibNewAdvComp := compareScanBaseline(sibBaseV2Only, sibCurr, nil)
+	if sibNewAdvComp.History != models.BaselineHistoryKnown || sibNewAdvComp.Counts.Resolved != 1 || sibNewAdvComp.Counts.NewlyPublishedAdvisories != 1 || sibNewAdvComp.Counts.Unchanged != 0 {
+		t.Fatalf("remove v2 + clean v1 new advisory compare = %+v, want Resolved=1 NewlyPublishedAdvisories=1 Unchanged=0", sibNewAdvComp)
+	}
+
+	// Exact-case host package conversion must not conflate OpenSSL (Alpine:3.20) with openssl (Alpine:v3.20),
+	// and blank-arch multi-arch host findings must remain unchanged across equivalent scans.
+	caseEcoFacts := scanTestBaselineFacts(sibNow, "case-eco-host")
+	caseEcoFacts.Packages = []models.PackageInfo{
+		{Name: "OpenSSL", Version: "1.0", Arch: "x86_64", Ecosystem: "Alpine:3.20", Manager: "apk"},
+		{Name: "openssl", Version: "1.0", Arch: "aarch64", Ecosystem: "Alpine:v3.20", Manager: "apk"},
+		{Name: "zlib", Version: "1.3", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "zlib", Version: "1.3", Arch: "i386", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	caseEcoAdvUpper := analyzer.Vulnerability{ID: "ALP-UPPER", Summary: "upper", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9701"}}
+	caseEcoAdvLower := analyzer.Vulnerability{ID: "ALP-LOWER", Summary: "lower", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9702"}}
+	caseEcoAdvZlib := analyzer.Vulnerability{ID: "USN-ZLIB", Summary: "zlib", Severity: models.SeverityMedium, Aliases: []string{"CVE-2026-9703"}}
+	caseEcoBase := scanTestBuildBaseline(t, sibNow, caseEcoFacts, []models.Finding{
+		scanTestBaselineFinding(analyzer.Fingerprint("case-eco-host", analyzer.RuleCVEPackage, "package", "openssl", "alpine:3.20", "case:OpenSSL"),
+			analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "OpenSSL", "version": "1.0"}, "CVE-2026-9701"),
+		scanTestBaselineFinding(analyzer.Fingerprint("case-eco-host", analyzer.RuleCVEPackage, "package", "openssl", "alpine:v3.20", "case:openssl"),
+			analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0"}, "CVE-2026-9702"),
+		scanTestBaselineFinding(analyzer.Fingerprint("case-eco-host", analyzer.RuleCVEPackage, "package", "zlib", "ubuntu:24.04"),
+			analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityMedium, 0,
+			map[string]any{"package": "zlib", "version": "1.3", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9703"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"},
+		scanTestOSVOutcome(caseEcoFacts.Packages[0], caseEcoAdvUpper),
+		scanTestOSVOutcome(caseEcoFacts.Packages[1], caseEcoAdvLower),
+		scanTestOSVOutcome(caseEcoFacts.Packages[2], caseEcoAdvZlib),
+		scanTestOSVOutcome(caseEcoFacts.Packages[3], caseEcoAdvZlib),
+	))
+	if err := validateScanBaselineStructure(caseEcoBase); err != nil {
+		t.Fatalf("validateScanBaselineStructure(caseEcoBase) = %v, want nil", err)
+	}
+	for _, f := range caseEcoBase.Findings {
+		switch f.Package {
+		case "OpenSSL":
+			if f.Ecosystem != "Alpine:3.20" || f.Arch != "x86_64" {
+				t.Fatalf("OpenSSL converted finding = %+v, want Alpine:3.20/x86_64", f)
+			}
+		case "openssl":
+			if f.Ecosystem != "Alpine:v3.20" || f.Arch != "aarch64" {
+				t.Fatalf("openssl converted finding = %+v, want Alpine:v3.20/aarch64", f)
+			}
+		case "zlib":
+			if f.Arch != "" {
+				t.Fatalf("multi-arch zlib finding arch = %q, want blank", f.Arch)
+			}
+		}
+	}
+	caseEcoAdvZlibNew := analyzer.Vulnerability{ID: "USN-ZLIB-2", Summary: "zlib new", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9704"}}
+	caseEcoCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), caseEcoFacts, []models.Finding{
+		scanTestBaselineFinding(analyzer.Fingerprint("case-eco-host", analyzer.RuleCVEPackage, "package", "openssl", "alpine:3.20", "case:OpenSSL"),
+			analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "OpenSSL", "version": "1.0"}, "CVE-2026-9701"),
+		scanTestBaselineFinding(analyzer.Fingerprint("case-eco-host", analyzer.RuleCVEPackage, "package", "openssl", "alpine:v3.20", "case:openssl"),
+			analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0"}, "CVE-2026-9702"),
+		scanTestBaselineFinding(analyzer.Fingerprint("case-eco-host", analyzer.RuleCVEPackage, "package", "zlib", "ubuntu:24.04"),
+			analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "zlib", "version": "1.3", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9703", "CVE-2026-9704"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"},
+		scanTestOSVOutcome(caseEcoFacts.Packages[0], caseEcoAdvUpper),
+		scanTestOSVOutcome(caseEcoFacts.Packages[1], caseEcoAdvLower),
+		scanTestOSVOutcome(caseEcoFacts.Packages[2], caseEcoAdvZlib, caseEcoAdvZlibNew),
+		scanTestOSVOutcome(caseEcoFacts.Packages[3], caseEcoAdvZlib, caseEcoAdvZlibNew),
+	))
+	if caseEcoCmp := compareScanBaseline(caseEcoBase, caseEcoCurr, nil); caseEcoCmp.History != models.BaselineHistoryKnown || caseEcoCmp.Counts.NewlyPublishedAdvisories != 1 || caseEcoCmp.Counts.NewlyObservedInventory != 0 || caseEcoCmp.Counts.Unchanged != 2 {
+		t.Fatalf("multi-arch blank-arch + case-exact compare = %+v, want known with NewlyPublishedAdvisories=1 NewlyObservedInventory=0 Unchanged=2", caseEcoCmp)
+	}
+
+	// Real OSVClient + recorder multi-arch host must produce complete advisory history and reach BaselineHistoryKnown.
+	var serveSecondZlib atomic.Bool
+	maOSVSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/querybatch" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Queries []struct {
+				Package struct {
+					Name string `json:"name"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		vulns := []map[string]any{{
+			"id":                "USN-ZLIB-MA1",
+			"summary":           "zlib ma 1",
+			"aliases":           []string{"CVE-2026-9801"},
+			"database_specific": map[string]any{"severity": "MEDIUM"},
+			"affected": []map[string]any{{
+				"package": map[string]any{"name": "zlib", "ecosystem": "Ubuntu:24.04"},
+				"ranges":  []map[string]any{{"type": "ECOSYSTEM", "events": []map[string]any{{"introduced": "0"}, {"fixed": "1.4"}}}},
+			}},
+		}}
+		if serveSecondZlib.Load() {
+			vulns = append(vulns, map[string]any{
+				"id":                "USN-ZLIB-MA2",
+				"summary":           "zlib ma 2",
+				"aliases":           []string{"CVE-2026-9802"},
+				"database_specific": map[string]any{"severity": "HIGH"},
+				"affected": []map[string]any{{
+					"package": map[string]any{"name": "zlib", "ecosystem": "Ubuntu:24.04"},
+					"ranges":  []map[string]any{{"type": "ECOSYSTEM", "events": []map[string]any{{"introduced": "0"}, {"fixed": "1.4"}}}},
+				}},
+			})
+		}
+		results := make([]map[string]any, len(req.Queries))
+		for i := range req.Queries {
+			results[i] = map[string]any{"vulns": vulns}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer maOSVSrv.Close()
+	maFacts := scanTestBaselineFacts(sibNow, "ma-real-host")
+	maFacts.Host.Distro = "ubuntu"
+	maFacts.Host.DistroVersion = "24.04"
+	maFacts.Packages = []models.PackageInfo{
+		{Name: "zlib", Version: "1.3", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "zlib", Version: "1.3", Arch: "i386", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	maHost := models.Host{ID: "ma-real-host", Hostname: "ma-real-host", OS: "linux", Distro: "ubuntu", DistroVersion: "24.04", Arch: "amd64"}
+	runRealMAWithPkgs := func(at time.Time, pkgs []models.PackageInfo) models.ScanBaseline {
+		facts := maFacts
+		facts.Packages = pkgs
+		client := analyzer.NewOSVClient(maOSVSrv.URL, maOSVSrv.Client())
+		rec := newBaselineOSVRecorder(client, nil, true)
+		res := analyzer.New(rec).Analyze(context.Background(), models.DefaultWorkspaceID, maHost, models.Snapshot{ID: "s-ma", HostID: maHost.ID, CreatedAt: at, CollectedAt: at, Facts: facts}, nil, models.DefaultPolicy(models.DefaultWorkspaceID), nil)
+		return scanTestBuildBaseline(t, at, facts, res.Findings, []string{"osv"}, true, nil, rec.evaluation())
+	}
+	maBase := runRealMAWithPkgs(sibNow, maFacts.Packages)
+	if maBase.AdvisoryHistory.Status != models.BaselineAdvisoryComplete {
+		t.Fatalf("real OSV multi-arch baseline status = %q (%q), want complete", maBase.AdvisoryHistory.Status, maBase.AdvisoryHistory.Reason)
+	}
+	// Removing i386 while retaining amd64 with same advisory must report Resolved=0, Unchanged=1.
+	maShrink := runRealMAWithPkgs(sibNow.Add(30*time.Second), []models.PackageInfo{
+		{Name: "zlib", Version: "1.3", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	})
+	if shrinkCmp := compareScanBaseline(maBase, maShrink, nil); shrinkCmp.History != models.BaselineHistoryKnown || shrinkCmp.Counts.Resolved != 0 || shrinkCmp.Counts.Unchanged != 1 || len(shrinkCmp.NewFindings) != 0 {
+		t.Fatalf("multi-arch shrink compare = %+v, want known with Resolved=0 Unchanged=1 NewFindings=0", shrinkCmp)
+	}
+	// Replacing both architectures with two disjoint architectures must report Resolved=1, NewlyObservedInventory=1, Unchanged=0.
+	maDisjoint := runRealMAWithPkgs(sibNow.Add(45*time.Second), []models.PackageInfo{
+		{Name: "zlib", Version: "1.3", Arch: "arm64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "zlib", Version: "1.3", Arch: "s390x", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	})
+	if disjointCmp := compareScanBaseline(maBase, maDisjoint, nil); disjointCmp.History != models.BaselineHistoryKnown || disjointCmp.Counts.Resolved != 1 || disjointCmp.Counts.NewlyObservedInventory != 1 || disjointCmp.Counts.Unchanged != 0 {
+		t.Fatalf("multi-arch disjoint compare = %+v, want known with Resolved=1 NewlyObservedInventory=1 Unchanged=0", disjointCmp)
+	}
+	serveSecondZlib.Store(true)
+	maCurr := runRealMAWithPkgs(sibNow.Add(time.Minute), maFacts.Packages)
+	if maCmp := compareScanBaseline(maBase, maCurr, nil); maCmp.History != models.BaselineHistoryKnown || maCmp.Counts.NewlyPublishedAdvisories != 1 || maCmp.Counts.NewlyObservedInventory != 0 {
+		t.Fatalf("real OSV multi-arch compare = %+v, want known with NewlyPublishedAdvisories=1 NewlyObservedInventory=0", maCmp)
+	}
+
+	// Dual-scope container finding must match partial ID-only and Name-only inventory entries in both conversion and validation.
+	for _, tc := range []struct {
+		name string
+		pkg  models.ContainerPackageInfo
+	}{
+		{"id_only_inventory", models.ContainerPackageInfo{ContainerID: "c1", Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04"}},
+		{"name_only_inventory", models.ContainerPackageInfo{ContainerName: "web", Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cf := scanTestBaselineFacts(sibNow, "cont-partial-host")
+			cf.Docker.Containers = []models.DockerContainer{{ID: "c1", Name: "web", Image: "nginx:1.25"}}
+			cf.ContainerPackages = []models.ContainerPackageInfo{tc.pkg}
+			cf.Packages = nil
+			fnd := scanTestBaselineFinding(analyzer.Fingerprint("cont-partial-host", analyzer.RuleCVEPackage, "container", "c1", "openssl"),
+				analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+				map[string]any{"container_id": "c1", "container": "web", "package": "openssl", "version": "1.0", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9810")
+			converted, convIssue := convertScanBaselineFindings(cf, []models.Finding{fnd})
+			if convIssue != "" || len(converted) != 1 || converted[0].Arch != "amd64" {
+				t.Fatalf("%s convert = (%+v, %q), want arch=amd64 with empty issue", tc.name, converted, convIssue)
+			}
+			b := scanTestBuildBaseline(t, sibNow, cf, []models.Finding{fnd}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}))
+			b.AdvisoryHistory.KnownAdvisories = []models.ScanBaselineAdvisoryRecord{{
+				ID: "USN-C1", Package: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04",
+				ContainerID: tc.pkg.ContainerID, ContainerName: tc.pkg.ContainerName, Aliases: []string{"CVE-2026-9810"},
+			}}
+			if err := validateScanBaselineStructure(b); err != nil {
+				t.Fatalf("%s validateScanBaselineStructure = %v, want nil", tc.name, err)
+			}
+		})
+	}
+
+	// Canonical ecosystem alias multi-arch conversion and validation must be independent of inventory order.
+	var aliasBaseFwd, aliasBaseRev models.ScanBaseline
+	for idx, pkgs := range [][]models.PackageInfo{
+		{
+			{Name: "zlib", Version: "1.3", Arch: "x86_64", Ecosystem: "Alpine:3.20", Manager: "apk"},
+			{Name: "zlib", Version: "1.3", Arch: "aarch64", Ecosystem: "Alpine:v3.20", Manager: "apk"},
+		},
+		{
+			{Name: "zlib", Version: "1.3", Arch: "aarch64", Ecosystem: "Alpine:v3.20", Manager: "apk"},
+			{Name: "zlib", Version: "1.3", Arch: "x86_64", Ecosystem: "Alpine:3.20", Manager: "apk"},
+		},
+	} {
+		af := scanTestBaselineFacts(sibNow, "alpine-alias-host")
+		af.Packages = pkgs
+		adv := analyzer.Vulnerability{ID: "ALP-ZLIB", Summary: "zlib", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9820"}}
+		fnd := scanTestBaselineFinding(analyzer.Fingerprint("alpine-alias-host", analyzer.RuleCVEPackage, "package", "zlib", "alpine:3.20"),
+			analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "zlib", "version": "1.3", "ecosystem": "Alpine:3.20"}, "CVE-2026-9820")
+		b := scanTestBuildBaseline(t, sibNow, af, []models.Finding{fnd}, []string{"osv"}, true, nil,
+			scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(pkgs[0], adv), scanTestOSVOutcome(pkgs[1], adv)))
+		if err := validateScanBaselineStructure(b); err != nil {
+			t.Fatalf("alpine alias order %d validation failed: %v", idx, err)
+		}
+		if idx == 0 {
+			aliasBaseFwd = b
+		} else {
+			aliasBaseRev = b
+		}
+	}
+	if aliasBaseFwd.Findings[0].Ecosystem != aliasBaseRev.Findings[0].Ecosystem || aliasBaseFwd.Findings[0].Arch != "" || aliasBaseRev.Findings[0].Arch != "" {
+		t.Fatalf("alpine alias order-dependent conversion: fwd=%+v rev=%+v", aliasBaseFwd.Findings[0], aliasBaseRev.Findings[0])
+	}
+	// Missing ecosystem in finding evidence must still resolve deterministically across canonical aliases (Alpine:3.20 / Alpine:v3.20).
+	for idx, pkgs := range [][]models.PackageInfo{
+		{
+			{Name: "zlib", Version: "1.3", Arch: "x86_64", Ecosystem: "Alpine:3.20", Manager: "apk"},
+			{Name: "zlib", Version: "1.3", Arch: "aarch64", Ecosystem: "Alpine:v3.20", Manager: "apk"},
+		},
+		{
+			{Name: "zlib", Version: "1.3", Arch: "aarch64", Ecosystem: "Alpine:v3.20", Manager: "apk"},
+			{Name: "zlib", Version: "1.3", Arch: "x86_64", Ecosystem: "Alpine:3.20", Manager: "apk"},
+		},
+	} {
+		af := scanTestBaselineFacts(sibNow, "alpine-noeco-host")
+		af.Packages = pkgs
+		adv := analyzer.Vulnerability{ID: "ALP-ZLIB", Summary: "zlib", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9820"}}
+		fnd := scanTestBaselineFinding(analyzer.Fingerprint("alpine-noeco-host", analyzer.RuleCVEPackage, "package", "zlib", "alpine:3.20"),
+			analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "zlib", "version": "1.3"}, "CVE-2026-9820")
+		b := scanTestBuildBaseline(t, sibNow, af, []models.Finding{fnd}, []string{"osv"}, true, nil,
+			scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(pkgs[0], adv), scanTestOSVOutcome(pkgs[1], adv)))
+		if err := validateScanBaselineStructure(b); err != nil {
+			t.Fatalf("alpine missing-eco order %d validation failed: %v", idx, err)
+		}
+		if b.Findings[0].Ecosystem != "Alpine:3.20" || b.Findings[0].Arch != "" {
+			t.Fatalf("alpine missing-eco order %d finding = %+v, want Ecosystem=Alpine:3.20 Arch=\"\"", idx, b.Findings[0])
+		}
+	}
+
+	// Exact-case toxic-service identity reconstruction must resolve OpenSSL uniquely alongside openssl.
+	toxFacts := scanTestBaselineFacts(sibNow, "tox-case-host")
+	toxFacts.Packages = []models.PackageInfo{
+		{Name: "OpenSSL", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "openssl", Version: "1.0", Arch: "arm64", Ecosystem: "Alpine:3.20", Manager: "apk"},
+	}
+	toxFinding := scanTestBaselineFinding(analyzer.Fingerprint("tox-case-host", analyzer.RuleToxicPublicService, "nginx", "OpenSSL"),
+		analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+		map[string]any{"package": "OpenSSL", "version": "1.0", "exposed": true}, "CVE-2026-9830")
+	toxConverted, toxIssue := convertScanBaselineFindings(toxFacts, []models.Finding{toxFinding})
+	if toxIssue != "" || len(toxConverted) != 1 || toxConverted[0].Ecosystem != "Ubuntu:24.04" || toxConverted[0].Arch != "amd64" {
+		t.Fatalf("exact-case toxic conversion = (%+v, %q), want Ubuntu:24.04/amd64 with empty issue", toxConverted, toxIssue)
+	}
+
+	// Standalone host toxic-service finding without eco/arch on canonical multi-arch aliases must resolve deterministically with blank arch.
+	toxAliasFacts := scanTestBaselineFacts(sibNow, "tox-alias-host")
+	toxAliasFacts.Packages = []models.PackageInfo{
+		{Name: "zlib", Version: "1.3", Arch: "x86_64", Ecosystem: "Alpine:3.20", Manager: "apk"},
+		{Name: "zlib", Version: "1.3", Arch: "aarch64", Ecosystem: "Alpine:v3.20", Manager: "apk"},
+	}
+	toxAliasFinding := scanTestBaselineFinding(analyzer.Fingerprint("tox-alias-host", analyzer.RuleToxicPublicService, "nginx", "zlib"),
+		analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+		map[string]any{"package": "zlib", "version": "1.3", "protocol": "tcp", "exposed": true}, "CVE-2026-9831")
+	toxAliasConv, toxAliasIssue := convertScanBaselineFindings(toxAliasFacts, []models.Finding{toxAliasFinding})
+	if toxAliasIssue != "" || len(toxAliasConv) != 1 || toxAliasConv[0].Ecosystem != "Alpine:3.20" || toxAliasConv[0].Arch != "" {
+		t.Fatalf("multi-arch alias toxic conversion = (%+v, %q), want Ecosystem=Alpine:3.20 Arch=\"\" with empty issue", toxAliasConv, toxAliasIssue)
+	}
+
+	// Disjoint multi-arch replacement on RuleToxicPublicService must report Resolved=1, NewlyObservedInventory=1, Unchanged=0.
+	toxDisjBaseFacts := scanTestBaselineFacts(sibNow, "tox-disj-host")
+	toxDisjBaseFacts.Ports = []models.ListeningSocket{{Port: 443, Protocol: "tcp", BindAddress: "0.0.0.0", Public: true}}
+	toxDisjBaseFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "openssl", Version: "1.0", Arch: "i386", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	toxDisjCurrFacts := scanTestBaselineFacts(sibNow.Add(time.Minute), "tox-disj-host")
+	toxDisjCurrFacts.Ports = toxDisjBaseFacts.Ports
+	toxDisjCurrFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Arch: "arm64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "openssl", Version: "1.0", Arch: "s390x", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	toxDisjAdv := analyzer.Vulnerability{ID: "USN-TOX-DISJ", Summary: "tox", Severity: models.SeverityCritical, Aliases: []string{"CVE-2026-9832"}}
+	toxDisjFnd := scanTestBaselineFinding(analyzer.Fingerprint("tox-disj-host", analyzer.RuleToxicPublicService, "nginx", "openssl"),
+		analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+		map[string]any{"package": "openssl", "version": "1.0", "ecosystem": "Ubuntu:24.04", "protocol": "tcp", "exposed": true}, "CVE-2026-9832")
+	toxDisjBase := scanTestBuildBaseline(t, sibNow, toxDisjBaseFacts, []models.Finding{toxDisjFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(toxDisjBaseFacts.Packages[0], toxDisjAdv), scanTestOSVOutcome(toxDisjBaseFacts.Packages[1], toxDisjAdv)))
+	toxDisjCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), toxDisjCurrFacts, []models.Finding{toxDisjFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(toxDisjCurrFacts.Packages[0], toxDisjAdv), scanTestOSVOutcome(toxDisjCurrFacts.Packages[1], toxDisjAdv)))
+	if toxDisjCmp := compareScanBaseline(toxDisjBase, toxDisjCurr, nil); toxDisjCmp.History != models.BaselineHistoryKnown || toxDisjCmp.Counts.Resolved != 1 || toxDisjCmp.Counts.NewlyObservedInventory != 1 || toxDisjCmp.Counts.Unchanged != 0 {
+		t.Fatalf("toxic disjoint multi-arch compare = %+v, want known with Resolved=1 NewlyObservedInventory=1 Unchanged=0", toxDisjCmp)
+	}
+
+	// Explicit arch=aarch64 toxic finding without ecosystem against Alpine:3.20/x86_64 + Alpine:v3.20/aarch64 (with archless CVE present) must pick Alpine:v3.20 and validate cleanly.
+	toxArchFacts := scanTestBaselineFacts(sibNow, "tox-arch-alias-host")
+	toxArchFacts.Ports = []models.ListeningSocket{{Port: 443, Protocol: "tcp", BindAddress: "0.0.0.0", Public: true}}
+	toxArchFacts.Packages = []models.PackageInfo{
+		{Name: "zlib", Version: "1.3", Arch: "x86_64", Ecosystem: "Alpine:3.20", Manager: "apk"},
+		{Name: "zlib", Version: "1.3", Arch: "aarch64", Ecosystem: "Alpine:v3.20", Manager: "apk"},
+	}
+	toxArchAdv := analyzer.Vulnerability{ID: "ALP-ZLIB-A", Summary: "zlib", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9833"}}
+	toxArchCVE := scanTestBaselineFinding(analyzer.Fingerprint("tox-arch-alias-host", analyzer.RuleCVEPackage, "package", "zlib", "alpine:3.20"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "zlib", "version": "1.3", "ecosystem": "Alpine:3.20"}, "CVE-2026-9833")
+	toxArchTox := scanTestBaselineFinding(analyzer.Fingerprint("tox-arch-alias-host", analyzer.RuleToxicPublicService, "nginx", "zlib"),
+		analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+		map[string]any{"package": "zlib", "version": "1.3", "arch": "aarch64", "protocol": "tcp", "exposed": true}, "CVE-2026-9833")
+	toxArchBase := scanTestBuildBaseline(t, sibNow, toxArchFacts, []models.Finding{toxArchCVE, toxArchTox}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(toxArchFacts.Packages[0], toxArchAdv), scanTestOSVOutcome(toxArchFacts.Packages[1], toxArchAdv)))
+	if err := validateScanBaselineStructure(toxArchBase); err != nil {
+		t.Fatalf("explicit-arch alias toxic baseline validation failed: %v", err)
+	}
+	var gotArchTox *models.ScanBaselineFinding
+	for i := range toxArchBase.Findings {
+		if toxArchBase.Findings[i].RuleID == analyzer.RuleToxicPublicService {
+			gotArchTox = &toxArchBase.Findings[i]
+		}
+	}
+	if gotArchTox == nil || gotArchTox.Ecosystem != "Alpine:v3.20" || gotArchTox.Arch != "aarch64" {
+		t.Fatalf("explicit-arch alias toxic finding = %+v, want Alpine:v3.20/aarch64", gotArchTox)
+	}
+
+	// Reused toxic-service fingerprint switching from v1 to previously unexposed v2 must report Resolved=1, GenuineRegressions=1, Unchanged=0.
+	toxRegFacts := scanTestBaselineFacts(sibNow, "tox-reg-host")
+	toxRegFacts.Ports = []models.ListeningSocket{{Port: 443, Protocol: "tcp", BindAddress: "0.0.0.0", Public: true}}
+	toxRegFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "openssl", Version: "2.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	toxRegAdv1 := analyzer.Vulnerability{ID: "USN-REG-1", Summary: "v1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9841"}}
+	toxRegAdv2 := analyzer.Vulnerability{ID: "USN-REG-2", Summary: "v2", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9842"}}
+	toxSharedFP := analyzer.Fingerprint("tox-reg-host", analyzer.RuleToxicPublicService, "nginx", "openssl")
+	toxRegV2CVEFP := analyzer.Fingerprint("tox-reg-host", analyzer.RuleCVEPackage, "package", "openssl", "ubuntu:24.04")
+	toxRegBase := scanTestBuildBaseline(t, sibNow, toxRegFacts, []models.Finding{
+		scanTestBaselineFinding(toxSharedFP, analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "protocol": "tcp", "exposed": true}, "CVE-2026-9841"),
+		scanTestBaselineFinding(toxRegV2CVEFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "2.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "exposed": false}, "CVE-2026-9842"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"},
+		scanTestOSVOutcome(toxRegFacts.Packages[0], toxRegAdv1), scanTestOSVOutcome(toxRegFacts.Packages[1], toxRegAdv2)))
+	toxRegCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), toxRegFacts, []models.Finding{
+		scanTestBaselineFinding(toxSharedFP, analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+			map[string]any{"package": "openssl", "version": "2.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "protocol": "tcp", "exposed": true}, "CVE-2026-9842"),
+		scanTestBaselineFinding(toxRegV2CVEFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "2.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "exposed": true}, "CVE-2026-9842"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"},
+		scanTestOSVOutcome(toxRegFacts.Packages[0], toxRegAdv1), scanTestOSVOutcome(toxRegFacts.Packages[1], toxRegAdv2)))
+	if toxRegCmp := compareScanBaseline(toxRegBase, toxRegCurr, nil); toxRegCmp.History != models.BaselineHistoryKnown || toxRegCmp.Counts.Resolved != 1 || toxRegCmp.Counts.GenuineRegressions != 1 || toxRegCmp.Counts.Unchanged != 1 {
+		t.Fatalf("reused toxic FP v1->v2 compare = %+v, want known with Resolved=1 GenuineRegressions=1 Unchanged=1", toxRegCmp)
+	}
+
+	// Toxic-service port change from 443 (direct) to 8443 via newly complete loaded_libraries coverage must classify as CoverageImprovement.
+	toxCovBaseFacts := scanTestBaselineFacts(sibNow, "tox-cov-host")
+	toxCovBaseFacts.Ports = []models.ListeningSocket{
+		{Port: 443, Protocol: "tcp", BindAddress: "0.0.0.0", Public: true},
+		{Port: 8443, Protocol: "tcp", BindAddress: "0.0.0.0", Public: true},
+	}
+	toxCovBaseFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	toxCovCurrFacts := scanTestBaselineFacts(sibNow.Add(time.Minute), "tox-cov-host", "loaded_libraries")
+	toxCovCurrFacts.Ports = toxCovBaseFacts.Ports
+	toxCovCurrFacts.Packages = toxCovBaseFacts.Packages
+	toxCovAdv := analyzer.Vulnerability{ID: "USN-COV-1", Summary: "cov", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9850"}}
+	toxCovCVEFP := analyzer.Fingerprint("tox-cov-host", analyzer.RuleCVEPackage, "package", "openssl", "ubuntu:24.04")
+	toxCovBaseFP := analyzer.Fingerprint("tox-cov-host", analyzer.RuleToxicPublicService, "package", "openssl", "443")
+	toxCovCurrFP := analyzer.Fingerprint("tox-cov-host", analyzer.RuleToxicPublicService, "package", "openssl", "8443")
+	toxCovBase := scanTestBuildBaseline(t, sibNow, toxCovBaseFacts, []models.Finding{
+		scanTestBaselineFinding(toxCovCVEFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "exposed": true}, "CVE-2026-9850"),
+		scanTestBaselineFinding(toxCovBaseFP, analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 443,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "protocol": "tcp", "exposed": true, "exposure_linkage": analyzer.ExposureLinkageDirect}, "CVE-2026-9850"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(toxCovBaseFacts.Packages[0], toxCovAdv)))
+	toxCovCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), toxCovCurrFacts, []models.Finding{
+		scanTestBaselineFinding(toxCovCVEFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "exposed": true}, "CVE-2026-9850"),
+		scanTestBaselineFinding(toxCovCurrFP, analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 8443,
+			map[string]any{"package": "openssl", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "protocol": "tcp", "exposed": true, "exposure_linkage": analyzer.ExposureLinkageLoadedLibrary}, "CVE-2026-9850"),
+	}, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(toxCovCurrFacts.Packages[0], toxCovAdv)))
+	if toxCovCmp := compareScanBaseline(toxCovBase, toxCovCurr, nil); toxCovCmp.History != models.BaselineHistoryKnown || toxCovCmp.Counts.Resolved != 1 || toxCovCmp.Counts.CollectorCoverageImprovements != 1 || toxCovCmp.Counts.Unchanged != 1 {
+		t.Fatalf("toxic port change with loaded_libraries coverage improvement = %+v, want known with Resolved=1 CollectorCoverageImprovements=1 Unchanged=1", toxCovCmp)
+	}
+
+	// Exact RPM inventory tuple (0:1.0 / Red Hat alongside 1.0 / RHEL) must not construct nonexistent (0:1.0 / RHEL) tuple.
+	rpmExactFacts := scanTestBaselineFacts(sibNow, "rpm-exact-host")
+	rpmExactFacts.Packages = []models.PackageInfo{
+		{Name: "curl", Version: "0:1.0", Arch: "x86_64", Ecosystem: "Red Hat", Manager: "rpm"},
+		{Name: "curl", Version: "1.0", Arch: "x86_64", Ecosystem: "RHEL", Manager: "rpm"},
+	}
+	rpmExactAdv := analyzer.Vulnerability{ID: "RHSA-EXACT-1", Summary: "rpm exact", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9860"}}
+	rpmExactFnd := scanTestBaselineFinding(analyzer.Fingerprint("rpm-exact-host", analyzer.RuleCVEPackage, "package", "curl", "red hat"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "curl", "version": "0:1.0", "arch": "x86_64", "ecosystem": "Red Hat"}, "CVE-2026-9860")
+	rpmExactBase := scanTestBuildBaseline(t, sibNow, rpmExactFacts, []models.Finding{rpmExactFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(rpmExactFacts.Packages[0], rpmExactAdv), scanTestOSVOutcome(rpmExactFacts.Packages[1])))
+	if err := validateScanBaselineStructure(rpmExactBase); err != nil {
+		t.Fatalf("exact RPM tuple alongside RHEL alias failed validation: %v", err)
+	}
+	if len(rpmExactBase.Findings) != 1 || rpmExactBase.Findings[0].Version != "0:1.0" || rpmExactBase.Findings[0].Ecosystem != "Red Hat" {
+		t.Fatalf("exact RPM tuple converted = %+v, want (0:1.0, Red Hat)", rpmExactBase.Findings)
+	}
+
+	// Same-arch Red Hat 0:1.0 and 1.0 with distinct CVEs merged into one finding must pass baseline structural validation.
+	rpmMergeFacts := scanTestBaselineFacts(sibNow, "rpm-merge-host")
+	rpmMergeFacts.Packages = []models.PackageInfo{
+		{Name: "curl", Version: "0:1.0", Arch: "x86_64", Ecosystem: "Red Hat", Manager: "rpm"},
+		{Name: "curl", Version: "1.0", Arch: "x86_64", Ecosystem: "RHEL", Manager: "rpm"},
+	}
+	rpmMergeAdv1 := analyzer.Vulnerability{ID: "RHSA-MERGE-1", Summary: "m1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9871"}}
+	rpmMergeAdv2 := analyzer.Vulnerability{ID: "RHSA-MERGE-2", Summary: "m2", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9872"}}
+	rpmMergeFnd := scanTestBaselineFinding(analyzer.Fingerprint("rpm-merge-host", analyzer.RuleCVEPackage, "package", "curl", "red hat"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "curl", "version": "0:1.0", "arch": "x86_64", "ecosystem": "Red Hat"}, "CVE-2026-9871", "CVE-2026-9872")
+	rpmMergeBase := scanTestBuildBaseline(t, sibNow, rpmMergeFacts, []models.Finding{rpmMergeFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(rpmMergeFacts.Packages[0], rpmMergeAdv1), scanTestOSVOutcome(rpmMergeFacts.Packages[1], rpmMergeAdv2)))
+	if err := validateScanBaselineStructure(rpmMergeBase); err != nil {
+		t.Fatalf("same-arch merged RPM 0:1.0 + 1.0 baseline failed validation: %v", err)
+	}
+
+	// Package with blank ecosystem and blank manager queried as Linux must populate Linux inventory and pass validation.
+	metaLessFacts := scanTestBaselineFacts(sibNow, "metaless-host")
+	metaLessFacts.Packages = []models.PackageInfo{{Name: "curl", Version: "1.0"}}
+	metaLessAdv := analyzer.Vulnerability{ID: "OSV-ML-1", Summary: "ml", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9880"}}
+	metaLessFnd := scanTestBaselineFinding(analyzer.Fingerprint("metaless-host", analyzer.RuleCVEPackage, "package", "curl", "linux"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "curl", "version": "1.0", "ecosystem": "", "osv_ecosystem": "Linux"}, "CVE-2026-9880")
+	metaLessOutcome := analyzer.OSVPackageAdvisoryOutcome{Name: "curl", Version: "1.0", Ecosystem: "Linux", Vulns: []analyzer.Vulnerability{metaLessAdv}}
+	metaLessBase := scanTestBuildBaseline(t, sibNow, metaLessFacts, []models.Finding{metaLessFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, metaLessOutcome))
+	if err := validateScanBaselineStructure(metaLessBase); err != nil {
+		t.Fatalf("metadata-less Linux package baseline failed validation: %v", err)
+	}
+	if len(metaLessBase.Inventory.Packages) != 1 || metaLessBase.Inventory.Packages[0].Ecosystem != "Linux" {
+		t.Fatalf("metadata-less baseline inventory = %+v, want Linux ecosystem", metaLessBase.Inventory.Packages)
+	}
+	if len(metaLessBase.Findings) != 1 || metaLessBase.Findings[0].Ecosystem != "Linux" {
+		t.Fatalf("metadata-less baseline finding = %+v, want Linux ecosystem", metaLessBase.Findings)
+	}
+
+	// Merged i686/x86_64 finding linked to x86_64 adding an alias to existing i686 RHSA-1 must not emit NewlyPublishedAdvisories.
+	mArchBaseFacts := scanTestBaselineFacts(sibNow, "march-alias-host")
+	mArchBaseFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "0:1.0", Arch: "i686", Ecosystem: "Red Hat", Manager: "rpm"},
+		{Name: "openssl", Version: "1.0", Arch: "x86_64", Ecosystem: "RHEL", Manager: "rpm"},
+	}
+	mArchFP := analyzer.Fingerprint("march-alias-host", analyzer.RuleCVEPackage, "package", "openssl", "red hat")
+	mArchBaseAdv1 := analyzer.Vulnerability{ID: "RHSA-MA-1", Summary: "s1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9901"}}
+	mArchBaseAdv2 := analyzer.Vulnerability{ID: "RHSA-MA-2", Summary: "s2", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9902"}}
+	mArchCurrAdv1 := analyzer.Vulnerability{ID: "RHSA-MA-1", Summary: "s1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9901", "CVE-2026-9903"}}
+	mArchBaseFnd := scanTestBaselineFinding(mArchFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "1.0", "arch": "x86_64", "ecosystem": "RHEL"}, "CVE-2026-9901", "CVE-2026-9902")
+	mArchCurrFnd := scanTestBaselineFinding(mArchFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "1.0", "arch": "x86_64", "ecosystem": "RHEL"}, "CVE-2026-9901", "CVE-2026-9902", "CVE-2026-9903")
+	mArchBase := scanTestBuildBaseline(t, sibNow, mArchBaseFacts, []models.Finding{mArchBaseFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(mArchBaseFacts.Packages[0], mArchBaseAdv1), scanTestOSVOutcome(mArchBaseFacts.Packages[1], mArchBaseAdv2)))
+	mArchCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), mArchBaseFacts, []models.Finding{mArchCurrFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(mArchBaseFacts.Packages[0], mArchCurrAdv1), scanTestOSVOutcome(mArchBaseFacts.Packages[1], mArchBaseAdv2)))
+	if cmpRes := compareScanBaseline(mArchBase, mArchCurr, nil); cmpRes.History != models.BaselineHistoryKnown || cmpRes.Counts.NewlyPublishedAdvisories != 0 {
+		t.Fatalf("merged i686/x86_64 alias update compare = %+v, want NewlyPublishedAdvisories=0", cmpRes)
+	}
+
+	// Exact-name canonical match must precede case-folded fallback when Widget 1.0/Red Hat coexists with widget 1.0/RHEL.
+	caseOrderFacts := scanTestBaselineFacts(sibNow, "case-order-host")
+	caseOrderFacts.Packages = []models.PackageInfo{
+		{Name: "widget", Version: "0:1.0", Arch: "i686", Ecosystem: "Red Hat", Manager: "rpm"},
+		{Name: "widget", Version: "1.0", Arch: "x86_64", Ecosystem: "RHEL", Manager: "rpm"},
+		{Name: "Widget", Version: "1.0", Arch: "x86_64", Ecosystem: "Red Hat", Manager: "rpm"},
+	}
+	caseOrderAdv := analyzer.Vulnerability{ID: "RHSA-CO-1", Summary: "co", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9910"}}
+	caseOrderFnd := scanTestBaselineFinding(analyzer.Fingerprint("case-order-host", analyzer.RuleCVEPackage, "package", "widget", "red hat", "case:widget"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "widget", "version": "1.0", "arch": "x86_64", "ecosystem": "Red Hat"}, "CVE-2026-9910")
+	caseOrderBase := scanTestBuildBaseline(t, sibNow, caseOrderFacts, []models.Finding{caseOrderFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(caseOrderFacts.Packages[0]), scanTestOSVOutcome(caseOrderFacts.Packages[1], caseOrderAdv), scanTestOSVOutcome(caseOrderFacts.Packages[2])))
+	if err := validateScanBaselineStructure(caseOrderBase); err != nil {
+		t.Fatalf("exact-name canonical conversion failed validation: %v", err)
+	}
+	if len(caseOrderBase.Findings) != 1 || caseOrderBase.Findings[0].Ecosystem != "RHEL" {
+		t.Fatalf("exact-name canonical conversion = %+v, want RHEL", caseOrderBase.Findings)
+	}
+
+	// Blank-arch finding with nonexistent (0:1.0, RHEL) pair must fail validation even on multi-arch inventory.
+	forgedBlankArch := mArchBase
+	forgedBlankArch.Findings = []models.ScanBaselineFinding{mArchBase.Findings[0]}
+	forgedBlankArch.Findings[0].Version = "0:1.0"
+	forgedBlankArch.Findings[0].Arch = ""
+	forgedBlankArch.Findings[0].Ecosystem = "RHEL"
+	if err := validateScanBaselineStructure(forgedBlankArch); err == nil || baselineFailureReason(err) != "malformed_baseline" {
+		t.Fatalf("blank-arch nonexistent (0:1.0, RHEL) err = %v, want malformed_baseline", err)
+	}
+
+	// Switching linked arch (i686 -> x86_64) on identical merged i686/x86_64 inventory must report Unchanged=1, Resolved=0.
+	mArchSwBaseFnd := scanTestBaselineFinding(mArchFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "0:1.0", "arch": "i686", "ecosystem": "Red Hat"}, "CVE-2026-9901", "CVE-2026-9902")
+	mArchSwBase := scanTestBuildBaseline(t, sibNow, mArchBaseFacts, []models.Finding{mArchSwBaseFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(mArchBaseFacts.Packages[0], mArchBaseAdv1), scanTestOSVOutcome(mArchBaseFacts.Packages[1], mArchBaseAdv2)))
+	mArchSwCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), mArchBaseFacts, []models.Finding{mArchBaseFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(mArchBaseFacts.Packages[0], mArchBaseAdv1), scanTestOSVOutcome(mArchBaseFacts.Packages[1], mArchBaseAdv2)))
+	if swCmp := compareScanBaseline(mArchSwBase, mArchSwCurr, nil); swCmp.History != models.BaselineHistoryKnown || swCmp.Counts.Unchanged != 1 || swCmp.Counts.Resolved != 0 || swCmp.Counts.GenuineRegressions != 0 {
+		t.Fatalf("merged i686->x86_64 linked-arch switch compare = %+v, want Unchanged=1 Resolved=0", swCmp)
+	}
+
+	// rpm:9 0:1.0 + RHEL:9 1.0 with distinct advisories merged into one finding must pass baseline validation.
+	rpm9Facts := scanTestBaselineFacts(sibNow, "rpm9-host")
+	rpm9Facts.Packages = []models.PackageInfo{
+		{Name: "curl", Version: "0:1.0", Arch: "x86_64", Ecosystem: "rpm:9", Manager: "rpm"},
+		{Name: "curl", Version: "1.0", Arch: "x86_64", Ecosystem: "RHEL:9", Manager: "rpm"},
+	}
+	rpm9Adv1 := analyzer.Vulnerability{ID: "RHSA-RPM9-1", Summary: "r1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9921"}}
+	rpm9Adv2 := analyzer.Vulnerability{ID: "RHSA-RPM9-2", Summary: "r2", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9922"}}
+	rpm9Fnd := scanTestBaselineFinding(analyzer.Fingerprint("rpm9-host", analyzer.RuleCVEPackage, "package", "curl", "rhel:9"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "curl", "version": "1.0", "arch": "x86_64", "ecosystem": "RHEL:9"}, "CVE-2026-9921", "CVE-2026-9922")
+	rpm9Base := scanTestBuildBaseline(t, sibNow, rpm9Facts, []models.Finding{rpm9Fnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(rpm9Facts.Packages[0], rpm9Adv1), scanTestOSVOutcome(rpm9Facts.Packages[1], rpm9Adv2)))
+	if err := validateScanBaselineStructure(rpm9Base); err != nil {
+		t.Fatalf("rpm:9 0:1.0 + RHEL:9 1.0 merged baseline failed validation: %v", err)
+	}
+	if baselineEcosystemsMatch("Fedora:9", "CentOS:9") || baselineEcosystemsMatch("Fedora:9", "Red Hat:9") || baselineEcosystemsMatch("CentOS:9", "Red Hat:9") {
+		t.Fatal("baselineEcosystemsMatch must not cross-match qualified Fedora/CentOS/Red Hat")
+	}
+	if !baselineEcosystemsMatch("Fedora", "Fedora:40") || baselineEcosystemsMatch("Fedora", "Red Hat:9") ||
+		!baselineEcosystemsMatch("CentOS", "CentOS:9") || baselineEcosystemsMatch("CentOS", "Red Hat:9") {
+		t.Fatal("baselineEcosystemsMatch must preserve unqualified Fedora/CentOS distro heads")
+	}
+
+	// Clean i686 0:1.0 retained while adding affected x86_64 1.0 must classify as NewlyObservedInventory, not NewlyPublishedAdvisories.
+	newArchBaseFacts := scanTestBaselineFacts(sibNow, "new-arch-host")
+	newArchBaseFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "0:1.0", Arch: "i686", Ecosystem: "Red Hat", Manager: "rpm"},
+	}
+	newArchCurrFacts := scanTestBaselineFacts(sibNow.Add(time.Minute), "new-arch-host")
+	newArchCurrFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "0:1.0", Arch: "i686", Ecosystem: "Red Hat", Manager: "rpm"},
+		{Name: "openssl", Version: "1.0", Arch: "x86_64", Ecosystem: "RHEL", Manager: "rpm"},
+	}
+	newArchAdv := analyzer.Vulnerability{ID: "RHSA-NA-1", Summary: "x64 only", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9930"}}
+	newArchFnd := scanTestBaselineFinding(analyzer.Fingerprint("new-arch-host", analyzer.RuleCVEPackage, "package", "openssl", "rhel"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "1.0", "arch": "x86_64", "ecosystem": "RHEL"}, "CVE-2026-9930")
+	newArchBase := scanTestBuildBaseline(t, sibNow, newArchBaseFacts, nil, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(newArchBaseFacts.Packages[0])))
+	newArchCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), newArchCurrFacts, []models.Finding{newArchFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(newArchCurrFacts.Packages[0]), scanTestOSVOutcome(newArchCurrFacts.Packages[1], newArchAdv)))
+	if naCmp := compareScanBaseline(newArchBase, newArchCurr, nil); naCmp.History != models.BaselineHistoryKnown || naCmp.Counts.NewlyObservedInventory != 1 || naCmp.Counts.NewlyPublishedAdvisories != 0 {
+		t.Fatalf("retained clean i686 + added affected x86_64 compare = %+v, want NewlyObservedInventory=1 NewlyPublishedAdvisories=0", naCmp)
+	}
+
+	// Non-reporting recorder with wildcard bundle must retain lp-ppa-test packages for bundle matching.
+	wildBundle := scanTestParseBundle(t, sibNow.Add(-time.Hour),
+		scanTestBundleAdvisory("CVE-2026-9940", "widget", "2.0", ""))
+	rec := &baselineOSVRecorder{inner: scanTestEmptyOSV{}, bundle: wildBundle, liveOSV: false}
+	tpPkgs := []models.PackageInfo{{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "ThirdParty", Manager: "dpkg", Origin: "lp-ppa-test"}}
+	recOut, recErr := rec.QueryBatch(context.Background(), tpPkgs)
+	recEval := rec.evaluation()
+	if recErr != nil || len(recOut["widget@1.0"]) != 1 || len(recEval.Report.PerPackage) != 1 {
+		t.Fatalf("non-reporting recorder wildcard bundle third-party = out:%+v rep:%+v err:%v, want 1 match", recOut, recEval.Report, recErr)
+	}
+
+	// Bare Fedora and CentOS must preserve their distro names in baseline normalization.
+	if baselineOSVNormalizeEcosystem("Fedora") != "Fedora" || baselineOSVNormalizeEcosystem("fedora:40") != "Fedora:40" ||
+		baselineOSVNormalizeEcosystem("CentOS") != "CentOS" || baselineOSVNormalizeEcosystem("centos:9") != "CentOS:9" {
+		t.Fatalf("baselineOSVNormalizeEcosystem bare Fedora/CentOS = (%q,%q,%q,%q)",
+			baselineOSVNormalizeEcosystem("Fedora"), baselineOSVNormalizeEcosystem("fedora:40"),
+			baselineOSVNormalizeEcosystem("CentOS"), baselineOSVNormalizeEcosystem("centos:9"))
+	}
+
+	// Retaining affected i686 (advisory A) while adding x86_64 (distinct advisory B) must classify B as NewlyObservedInventory.
+	compBaseFacts := scanTestBaselineFacts(sibNow, "comp-arch-host")
+	compBaseFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Arch: "i686", Ecosystem: "Red Hat", Manager: "rpm"},
+	}
+	compCurrFacts := scanTestBaselineFacts(sibNow.Add(time.Minute), "comp-arch-host")
+	compCurrFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Arch: "i686", Ecosystem: "Red Hat", Manager: "rpm"},
+		{Name: "openssl", Version: "1.0", Arch: "x86_64", Ecosystem: "Red Hat", Manager: "rpm"},
+	}
+	compAdvA := analyzer.Vulnerability{ID: "RHSA-COMP-A", Summary: "i686 only", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9951"}}
+	compAdvB := analyzer.Vulnerability{ID: "RHSA-COMP-B", Summary: "x64 only", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9952"}}
+	compFP := analyzer.Fingerprint("comp-arch-host", analyzer.RuleCVEPackage, "package", "openssl", "red hat")
+	compBaseFnd := scanTestBaselineFinding(compFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "1.0", "arch": "i686", "ecosystem": "Red Hat"}, "CVE-2026-9951")
+	compCurrFnd := scanTestBaselineFinding(compFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "1.0", "arch": "i686", "ecosystem": "Red Hat"}, "CVE-2026-9951", "CVE-2026-9952")
+	compBase := scanTestBuildBaseline(t, sibNow, compBaseFacts, []models.Finding{compBaseFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(compBaseFacts.Packages[0], compAdvA)))
+	compCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), compCurrFacts, []models.Finding{compCurrFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(compCurrFacts.Packages[0], compAdvA), scanTestOSVOutcome(compCurrFacts.Packages[1], compAdvB)))
+	if err := validateScanBaselineStructure(compCurr); err != nil {
+		t.Fatalf("merged i686(A)+x86_64(B) baseline failed validation: %v", err)
+	}
+	if compCmp := compareScanBaseline(compBase, compCurr, nil); compCmp.History != models.BaselineHistoryKnown || compCmp.Counts.NewlyObservedInventory != 1 || compCmp.Counts.NewlyPublishedAdvisories != 0 {
+		t.Fatalf("retained i686(A) + added x86_64(B) compare = %+v, want NewlyObservedInventory=1 NewlyPublishedAdvisories=0", compCmp)
+	}
+
+	// Explicit clean i686 finding backed solely by x86_64 advisories must fail baseline validation.
+	cleanI686Fnd := scanTestBaselineFinding(compFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "1.0", "arch": "i686", "ecosystem": "Red Hat"}, "CVE-2026-9952")
+	cleanI686Base := scanTestBuildBaseline(t, sibNow.Add(time.Minute), compCurrFacts, []models.Finding{cleanI686Fnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(compCurrFacts.Packages[0]), scanTestOSVOutcome(compCurrFacts.Packages[1], compAdvB)))
+	if err := validateScanBaselineStructure(cleanI686Base); err == nil {
+		t.Fatal("explicit clean i686 finding covered only by x86_64 advisories must fail validation")
+	}
+
+	// Base i686(A)+arm64(B) vs current i686(A)+x86_64(B) must require per-component arch overlap and classify as NewlyObservedInventory.
+	swapBaseFacts := scanTestBaselineFacts(sibNow, "swap-arch-host")
+	swapBaseFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Arch: "i686", Ecosystem: "Red Hat", Manager: "rpm"},
+		{Name: "openssl", Version: "1.0", Arch: "arm64", Ecosystem: "Red Hat", Manager: "rpm"},
+	}
+	swapCurrFacts := scanTestBaselineFacts(sibNow.Add(time.Minute), "swap-arch-host")
+	swapCurrFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Arch: "i686", Ecosystem: "Red Hat", Manager: "rpm"},
+		{Name: "openssl", Version: "1.0", Arch: "x86_64", Ecosystem: "Red Hat", Manager: "rpm"},
+	}
+	swapFP := analyzer.Fingerprint("swap-arch-host", analyzer.RuleCVEPackage, "package", "openssl", "red hat")
+	swapFnd := scanTestBaselineFinding(swapFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "1.0", "arch": "i686", "ecosystem": "Red Hat"}, "CVE-2026-9951", "CVE-2026-9952")
+	swapBase := scanTestBuildBaseline(t, sibNow, swapBaseFacts, []models.Finding{swapFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(swapBaseFacts.Packages[0], compAdvA), scanTestOSVOutcome(swapBaseFacts.Packages[1], compAdvB)))
+	swapCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), swapCurrFacts, []models.Finding{swapFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(swapCurrFacts.Packages[0], compAdvA), scanTestOSVOutcome(swapCurrFacts.Packages[1], compAdvB)))
+	if swapCmp := compareScanBaseline(swapBase, swapCurr, nil); swapCmp.History != models.BaselineHistoryKnown || swapCmp.Counts.NewlyObservedInventory != 1 || swapCmp.Counts.Unchanged != 0 {
+		t.Fatalf("base i686(A)+arm64(B) vs curr i686(A)+x86_64(B) compare = %+v, want NewlyObservedInventory=1 Unchanged=0", swapCmp)
+	}
+
+	// Legacy base findings sharing one fingerprint across p@1/amd64 and p@2/arm64 must not collide in arch cache.
+	dupFPFacts := scanTestBaselineFacts(sibNow, "dup-fp-host")
+	dupFPFacts.Packages = []models.PackageInfo{
+		{Name: "p", Version: "1", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "p", Version: "2", Arch: "arm64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	dupAdv1 := analyzer.Vulnerability{ID: "USN-DUP-1", Summary: "v1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9971"}}
+	dupAdv2 := analyzer.Vulnerability{ID: "USN-DUP-2", Summary: "v2", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9972"}}
+	sharedFP := analyzer.Fingerprint("dup-fp-host", analyzer.RuleCVEPackage, "package", "p", "ubuntu:24.04")
+	dupBaseF1 := scanTestBaselineFinding(sharedFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "p", "version": "1", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9971")
+	dupBaseF2 := scanTestBaselineFinding(sharedFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "p", "version": "2", "arch": "arm64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9972")
+	dupCurrF1 := scanTestBaselineFinding(analyzer.Fingerprint("dup-fp-host", analyzer.RuleCVEPackage, "package", "p", "ubuntu:24.04", "ver:1"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "p", "version": "1", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9971")
+	dupCurrF2 := scanTestBaselineFinding(analyzer.Fingerprint("dup-fp-host", analyzer.RuleCVEPackage, "package", "p", "ubuntu:24.04", "ver:2"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "p", "version": "2", "arch": "arm64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9972")
+	dupEval := scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(dupFPFacts.Packages[0], dupAdv1), scanTestOSVOutcome(dupFPFacts.Packages[1], dupAdv2))
+	dupBase := scanTestBuildBaseline(t, sibNow, dupFPFacts, []models.Finding{dupBaseF1, dupBaseF2}, []string{"osv"}, true, nil, dupEval)
+	dupCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), dupFPFacts, []models.Finding{dupCurrF1, dupCurrF2}, []string{"osv"}, true, nil, dupEval)
+	if dupCmp := compareScanBaseline(dupBase, dupCurr, nil); dupCmp.History != models.BaselineHistoryKnown || dupCmp.Counts.Unchanged != 2 || dupCmp.Counts.Resolved != 0 {
+		t.Fatalf("shared-FP legacy p@1/amd64 + p@2/arm64 compare = %+v, want Unchanged=2 Resolved=0", dupCmp)
+	}
+
+	// Schema-valid host CategoryCVE finding with a non-default rule ID must match host inventory, not fall through to containers.
+	customRuleFP := analyzer.Fingerprint("dup-fp-host", "custom-host-cve-rule", "package", "p", "ubuntu:24.04")
+	customRuleFnd := scanTestBaselineFinding(customRuleFP, "custom-host-cve-rule", models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "p", "version": "1", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9971")
+	customBase := scanTestBuildBaseline(t, sibNow, dupFPFacts, []models.Finding{customRuleFnd}, []string{"osv"}, true, nil, dupEval)
+	customCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), dupFPFacts, []models.Finding{customRuleFnd}, []string{"osv"}, true, nil, dupEval)
+	if customCmp := compareScanBaseline(customBase, customCurr, nil); customCmp.History != models.BaselineHistoryKnown || customCmp.Counts.Unchanged != 1 || customCmp.Counts.NewlyObservedInventory != 0 {
+		t.Fatalf("custom host CategoryCVE rule compare = %+v, want Unchanged=1 NewlyObservedInventory=0", customCmp)
+	}
+
+	// Custom CategoryCVE rule retaining its fingerprint across a package upgrade must report Resolved=1 and NewlyObservedInventory=1.
+	customUpBaseFacts := scanTestBaselineFacts(sibNow, "custom-up-host")
+	customUpBaseFacts.Packages = []models.PackageInfo{{Name: "p", Version: "1", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}}
+	customUpCurrFacts := scanTestBaselineFacts(sibNow.Add(time.Minute), "custom-up-host")
+	customUpCurrFacts.Packages = []models.PackageInfo{{Name: "p", Version: "2", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}}
+	customUpFP := analyzer.Fingerprint("custom-up-host", "custom-host-cve-rule", "package", "p", "ubuntu:24.04")
+	customUpBaseFnd := scanTestBaselineFinding(customUpFP, "custom-host-cve-rule", models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "p", "version": "1", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9971")
+	customUpCurrFnd := scanTestBaselineFinding(customUpFP, "custom-host-cve-rule", models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "p", "version": "2", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9972")
+	customUpBase := scanTestBuildBaseline(t, sibNow, customUpBaseFacts, []models.Finding{customUpBaseFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(customUpBaseFacts.Packages[0], dupAdv1)))
+	customUpCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), customUpCurrFacts, []models.Finding{customUpCurrFnd}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(customUpCurrFacts.Packages[0], dupAdv2)))
+	if cuCmp := compareScanBaseline(customUpBase, customUpCurr, nil); cuCmp.History != models.BaselineHistoryKnown || cuCmp.Counts.Resolved != 1 || cuCmp.Counts.NewlyObservedInventory != 1 {
+		t.Fatalf("custom CategoryCVE upgrade compare = %+v, want Resolved=1 NewlyObservedInventory=1", cuCmp)
+	}
+
+	// Legacy toxic-service findings sharing one fingerprint across v1 and v2 (v1 first) must classify remaining v2 as Unchanged.
+	toxBaseFacts := scanTestBaselineFacts(sibNow, "tox-shared-fp-host")
+	toxBaseFacts.Packages = []models.PackageInfo{
+		{Name: "nginx", Version: "1", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "nginx", Version: "2", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	toxBaseFacts.Ports = []models.ListeningSocket{{Protocol: "tcp", Port: 80, BindAddress: "0.0.0.0", Process: "nginx", Public: true}}
+	toxCurrFacts := scanTestBaselineFacts(sibNow.Add(time.Minute), "tox-shared-fp-host")
+	toxCurrFacts.Packages = []models.PackageInfo{toxBaseFacts.Packages[1]}
+	toxCurrFacts.Ports = toxBaseFacts.Ports
+	toxFP := analyzer.Fingerprint("tox-shared-fp-host", analyzer.RuleToxicPublicService, "service", "nginx", "80")
+	toxV1 := scanTestBaselineFinding(toxFP, analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 80,
+		map[string]any{"package": "nginx", "version": "1", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "protocol": "tcp"}, "CVE-2026-9971")
+	toxV2 := scanTestBaselineFinding(toxFP, analyzer.RuleToxicPublicService, models.CategoryToxicCombo, models.SeverityCritical, 80,
+		map[string]any{"package": "nginx", "version": "2", "arch": "amd64", "ecosystem": "Ubuntu:24.04", "protocol": "tcp"}, "CVE-2026-9972")
+	toxBase := scanTestBuildBaseline(t, sibNow, toxBaseFacts, []models.Finding{toxV1, toxV2}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(toxBaseFacts.Packages[0], dupAdv1), scanTestOSVOutcome(toxBaseFacts.Packages[1], dupAdv2)))
+	toxCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), toxCurrFacts, []models.Finding{toxV2}, []string{"osv"}, true, nil,
+		scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(toxCurrFacts.Packages[0], dupAdv2)))
+	if txCmp := compareScanBaseline(toxBase, toxCurr, nil); txCmp.History != models.BaselineHistoryKnown || txCmp.Counts.Unchanged != 1 || txCmp.Counts.Resolved != 1 {
+		t.Fatalf("shared-FP legacy toxic v1+v2 -> v2 compare = %+v, want Unchanged=1 Resolved=1", txCmp)
+	}
+
+	// Reordered shared-fingerprint rows with overlapping arch sets [both, amd64, arm64] vs [arm64, both, amd64] must use max matching.
+	bipFacts := scanTestBaselineFacts(sibNow, "bipartite-arch-host")
+	bipFacts.Packages = []models.PackageInfo{
+		{Name: "libx", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "libx", Version: "1.0", Arch: "arm64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	bipAdvBoth := analyzer.Vulnerability{ID: "USN-BIP-BOTH", Summary: "both", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9980"}}
+	bipAdvAmd := analyzer.Vulnerability{ID: "USN-BIP-AMD", Summary: "amd", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9981"}}
+	bipAdvArm := analyzer.Vulnerability{ID: "USN-BIP-ARM", Summary: "arm", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9982"}}
+	bipFP := analyzer.Fingerprint("bipartite-arch-host", analyzer.RuleCVEPackage, "package", "libx", "ubuntu:24.04")
+	fBoth := scanTestBaselineFinding(bipFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "libx", "version": "1.0", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9980")
+	fAmd := scanTestBaselineFinding(bipFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "libx", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9981")
+	fArm := scanTestBaselineFinding(bipFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "libx", "version": "1.0", "arch": "arm64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9982")
+	bipEval := scanTestAdvisoryEval(true, []string{"osv"},
+		scanTestOSVOutcome(bipFacts.Packages[0], bipAdvBoth, bipAdvAmd),
+		scanTestOSVOutcome(bipFacts.Packages[1], bipAdvBoth, bipAdvArm),
+	)
+	bipBase := scanTestBuildBaseline(t, sibNow, bipFacts, []models.Finding{fBoth, fAmd, fArm}, []string{"osv"}, true, nil, bipEval)
+	bipCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), bipFacts, []models.Finding{fArm, fBoth, fAmd}, []string{"osv"}, true, nil, bipEval)
+	if bipCmp := compareScanBaseline(bipBase, bipCurr, nil); bipCmp.History != models.BaselineHistoryKnown || bipCmp.Counts.Unchanged != 3 || bipCmp.Counts.Resolved != 0 {
+		t.Fatalf("reordered [both,amd64,arm64] vs [arm64,both,amd64] compare = %+v, want Unchanged=3 Resolved=0", bipCmp)
+	}
+
+	// R69 #6: Cross-fingerprint bucket [both(fp1), arm64(fp2)] vs [arm64(fp1), amd64(fp2)] must maximize matching (Resolved=0).
+	bipFP2 := analyzer.Fingerprint("bipartite-arch-host", analyzer.RuleCVEPackage, "package", "libx", "ubuntu:24.04", "ver:1.0")
+	fArmFP2 := scanTestBaselineFinding(bipFP2, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "libx", "version": "1.0", "arch": "arm64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9982")
+	fAmdFP2 := scanTestBaselineFinding(bipFP2, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "libx", "version": "1.0", "arch": "amd64", "ecosystem": "Ubuntu:24.04"}, "CVE-2026-9981")
+	crossBase := scanTestBuildBaseline(t, sibNow, bipFacts, []models.Finding{fBoth, fArmFP2}, []string{"osv"}, true, nil, bipEval)
+	crossCurr := scanTestBuildBaseline(t, sibNow.Add(time.Minute), bipFacts, []models.Finding{fArm, fAmdFP2}, []string{"osv"}, true, nil, bipEval)
+	if crossCmp := compareScanBaseline(crossBase, crossCurr, nil); crossCmp.History != models.BaselineHistoryKnown || crossCmp.Counts.Resolved != 0 {
+		t.Fatalf("cross-FP [both(fp1),arm64(fp2)] vs [arm64(fp1),amd64(fp2)] compare = %+v, want Resolved=0", crossCmp)
+	}
+
+	// R70 #8: Custom reporter returning RHEL:9 for multi-arch Red Hat:9 inventory must retain advisory records with Red Hat:9 spelling.
+	rhFacts := scanTestBaselineFacts(sibNow, "rhel-alias-host")
+	rhFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "1.0", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"},
+		{Name: "openssl", Version: "1.0", Arch: "i686", Ecosystem: "Red Hat:9", Manager: "rpm"},
+	}
+	rhAdv := analyzer.Vulnerability{ID: "RHSA-ALIAS-1", Summary: "alias", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9985"}}
+	rhFP := analyzer.Fingerprint("rhel-alias-host", analyzer.RuleCVEPackage, "package", "openssl", "red hat:9")
+	rhFnd := scanTestBaselineFinding(rhFP, analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "1.0", "arch": "x86_64", "ecosystem": "Red Hat:9"}, "CVE-2026-9985")
+	rhEval := scanTestAdvisoryEval(true, []string{"osv"},
+		analyzer.OSVPackageAdvisoryOutcome{Name: "openssl", Version: "1.0", Arch: "x86_64", Ecosystem: "RHEL:9", Vulns: []analyzer.Vulnerability{rhAdv}},
+		analyzer.OSVPackageAdvisoryOutcome{Name: "openssl", Version: "1.0", Arch: "i686", Ecosystem: "RHEL:9"},
+	)
+	rhBase := scanTestBuildBaseline(t, sibNow, rhFacts, []models.Finding{rhFnd}, []string{"osv"}, true, nil, rhEval)
+	if err := validateScanBaselineStructure(rhBase); err != nil {
+		t.Fatalf("RHEL:9 reporter against Red Hat:9 multi-arch inventory failed validation: %v", err)
+	}
+	if len(rhBase.AdvisoryHistory.KnownAdvisories) != 1 || rhBase.AdvisoryHistory.KnownAdvisories[0].Ecosystem != "Red Hat:9" || rhBase.AdvisoryHistory.KnownAdvisories[0].Arch != "x86_64" {
+		t.Fatalf("RHEL:9 reporter advisory records = %+v, want 1 record with Red Hat:9 x86_64", rhBase.AdvisoryHistory.KnownAdvisories)
+	}
+
+	// R71 #5: Inventory version 0:1.0 + custom reporter returning RHEL:9 1.0 must retain advisory record with 0:1.0 spelling.
+	rhEpochFacts := scanTestBaselineFacts(sibNow, "rhel-epoch-alias-host")
+	rhEpochFacts.Packages = []models.PackageInfo{
+		{Name: "openssl", Version: "0:1.0", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"},
+	}
+	rhEpochFnd := scanTestBaselineFinding(analyzer.Fingerprint("rhel-epoch-alias-host", analyzer.RuleCVEPackage, "package", "openssl", "red hat:9"),
+		analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, 0,
+		map[string]any{"package": "openssl", "version": "0:1.0", "arch": "x86_64", "ecosystem": "Red Hat:9"}, "CVE-2026-9985")
+	rhEpochEval := scanTestAdvisoryEval(true, []string{"osv"},
+		analyzer.OSVPackageAdvisoryOutcome{Name: "openssl", Version: "1.0", Arch: "x86_64", Ecosystem: "RHEL:9", Vulns: []analyzer.Vulnerability{rhAdv}},
+	)
+	rhEpochBase := scanTestBuildBaseline(t, sibNow, rhEpochFacts, []models.Finding{rhEpochFnd}, []string{"osv"}, true, nil, rhEpochEval)
+	if err := validateScanBaselineStructure(rhEpochBase); err != nil {
+		t.Fatalf("RHEL:9 epochless reporter against 0:1.0 Red Hat:9 failed validation: %v", err)
+	}
+	if len(rhEpochBase.AdvisoryHistory.KnownAdvisories) != 1 || rhEpochBase.AdvisoryHistory.KnownAdvisories[0].Version != "0:1.0" || rhEpochBase.AdvisoryHistory.KnownAdvisories[0].Ecosystem != "Red Hat:9" {
+		t.Fatalf("RHEL:9 epochless reporter advisory records = %+v, want 0:1.0 Red Hat:9", rhEpochBase.AdvisoryHistory.KnownAdvisories)
+	}
+
+	// R71 #7: Custom reporter setting only DetailCapTruncated=true must mark baseline advisory history incomplete.
+	capEval := scanTestAdvisoryEval(true, []string{"osv"}, scanTestOSVOutcome(rhEpochFacts.Packages[0]))
+	capEval.Report.DetailCapTruncated = true
+	if reason := advisoryIncompleteReason(capEval, rhEpochFacts, baselineAdvisoryConfig{LiveOSV: true}); reason == "" {
+		t.Fatal("advisoryIncompleteReason must report incomplete when DetailCapTruncated=true")
+	}
+
+	// R71 #4: Limit-free canonicalBundlePackage JSON must omit empty limit field to preserve legacy CoverageDigest.
+	rawLimitFree, err := json.Marshal(canonicalBundlePackage{Name: "curl", Ecosystem: "ubuntu:24.04", Introduced: "0", Fixed: "2.0"})
+	if err != nil || strings.Contains(string(rawLimitFree), `"limit"`) {
+		t.Fatalf("limit-free canonicalBundlePackage serialized limit field: %s (err=%v)", string(rawLimitFree), err)
+	}
+
+	// R72 #5, #6, #7: blank-eco 0:1.0 must not attach to PyPI 1.0; partial PerPackage + coarse B keeps B; advisory_lookup_incomplete is allowlisted.
+	pypiFacts := scanTestBaselineFacts(sibNow, "pypi-no-epoch-host")
+	pypiFacts.Packages = []models.PackageInfo{
+		{Name: "foo", Version: "1.0", Ecosystem: "PyPI", Manager: "pip"},
+		{Name: "bar", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	pypiRecs := baselineKnownAdvisoryRecords(pypiFacts, analyzer.OSVBatchReport{
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "foo", Version: "0:1.0", Ecosystem: "", Vulns: []analyzer.Vulnerability{rhAdv}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"bar@1.0": {dupAdv2},
+	}, sibNow, nil)
+	if len(pypiRecs) != 1 || pypiRecs[0].Package != "bar" {
+		t.Fatalf("blank-eco 0:1.0 vs PyPI + coarse bar fallback = %+v, want only bar", pypiRecs)
+	}
+	if !validBaselineAdvisoryReason("advisory_lookup_incomplete") {
+		t.Fatal("validBaselineAdvisoryReason must allow advisory_lookup_incomplete")
+	}
+
+	// R73 #4: Kernel source PerPackage outcome must not mask a distinct binary-only coarse advisory; recorder preserves original out map.
+	kSrcFacts := scanTestBaselineFacts(sibNow, "ksrc-coarse-host")
+	kSrcFacts.Host.KernelVersion = "5.15.0-100-generic"
+	kSrcFacts.Packages = []models.PackageInfo{
+		{Name: "linux-image-5.15.0-100-generic", Version: "5.15.0-100.110", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Source: "linux"},
+	}
+	kSrcAdv := analyzer.Vulnerability{ID: "USN-KSRC-1", Summary: "src", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9991"}}
+	kBinAdv := analyzer.Vulnerability{ID: "USN-KBIN-2", Summary: "bin", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9992"}}
+	kAlias := map[string]models.PackageInfo{"linux@5.15.0-100.110": kSrcFacts.Packages[0]}
+	kRecs := baselineKnownAdvisoryRecords(kSrcFacts, analyzer.OSVBatchReport{
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "linux", Version: "5.15.0-100.110", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Vulns: []analyzer.Vulnerability{kSrcAdv}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"linux-image-5.15.0-100-generic@5.15.0-100.110": {kBinAdv},
+	}, sibNow, kAlias)
+	if len(kRecs) != 2 {
+		t.Fatalf("kernel source PerPackage + distinct binary coarse advisory = %+v, want 2 records", kRecs)
+	}
+	mutRec := newBaselineOSVRecorder(&scanTestReporterOSV{out: map[string][]analyzer.Vulnerability{
+		"linux@5.15.0-100.110": {kSrcAdv},
+	}}, nil, true)
+	mutOut, _, mutErr := mutRec.QueryBatchReport(context.Background(), []models.PackageInfo{{Name: "linux", Version: "5.15.0-100.110", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}})
+	if mutErr != nil {
+		t.Fatalf("mutRec QueryBatchReport: %v", mutErr)
+	}
+	delete(mutOut, "linux@5.15.0-100.110")
+	if ev := mutRec.evaluation(); len(ev.Out["linux@5.15.0-100.110"]) != 1 {
+		t.Fatalf("baselineOSVRecorder.evaluation() mutated after caller deleted key: %+v", ev.Out)
+	}
+
+	// R78 #9: Unmatched blank-arch reporter outcome must not suppress unambiguous coarse fallback for sole amd64 inventory.
+	unmatchedArchFacts := scanTestBaselineFacts(sibNow, "unmatched-arch-host")
+	unmatchedArchFacts.Packages = []models.PackageInfo{
+		{Name: "foo", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	unmatchedRecs := baselineKnownAdvisoryRecords(unmatchedArchFacts, analyzer.OSVBatchReport{
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "foo", Version: "1.0", Arch: "", Ecosystem: "Ubuntu:24.04", Vulns: []analyzer.Vulnerability{dupAdv2}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"foo@1.0": {dupAdv2},
+	}, sibNow, nil)
+	if len(unmatchedRecs) != 1 || unmatchedRecs[0].Package != "foo" || unmatchedRecs[0].Arch != "amd64" {
+		t.Fatalf("unmatched blank-arch PerPackage outcome suppressed coarse fallback: %+v", unmatchedRecs)
+	}
+
+	// R80 #5: Confirmed Debian running kernel + unrelated multiarch collision + archless positive linux@6.1.119-1 outcome must pass baseline validation.
+	r80Obs := &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &now}
+	r80ArchlessFacts := scanTestBaselineFacts(now, "r80-archless-kern", "host", "packages")
+	r80ArchlessFacts.EvidenceSchemaVersion = models.CurrentEvidenceSchemaVersion
+	r80ArchlessFacts.AgentCapabilities = []string{models.CapabilityEvidenceCoverageV1, models.CapabilityKernelPosture}
+	r80ArchlessFacts.Host.OS = "linux"
+	r80ArchlessFacts.Host.Distro = "debian"
+	r80ArchlessFacts.Host.DistroVersion = "12"
+	r80ArchlessFacts.Host.Arch = "amd64"
+	r80ArchlessFacts.Host.Kernel = "6.1.0-27-amd64"
+	r80ArchlessFacts.Host.KernelVersion = "6.1.0-27-amd64"
+	r80ArchlessFacts.Host.KernelBuild = "6.1.119-1"
+	r80ArchlessFacts.Host.KernelObservation = r80Obs
+	r80ArchlessFacts.Host.KernelLivepatch = &models.KernelLivepatchInfo{Active: false, State: models.ObservationStateAbsent}
+	for _, col := range []string{"host", "packages"} {
+		rep := r80ArchlessFacts.CollectorReports[col]
+		rep.SchemaVersion = models.CurrentObservationSchemaVersion
+		rep.StartedAt = now
+		rep.CollectedAt = now
+		rep.Observation = r80Obs
+		r80ArchlessFacts.CollectorReports[col] = rep
+	}
+	r80ArchlessFacts.Packages = []models.PackageInfo{
+		{Name: "zlib", Version: "1.3", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"},
+		{Name: "zlib", Version: "1.3", Arch: "arm64", Ecosystem: "Debian:12", Manager: "dpkg"},
+		{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg", Source: "linux"},
+	}
+	r80ArchlessReporter := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true, PackageKeyCollision: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "zlib", Version: "1.3", Arch: "amd64", Ecosystem: "Debian:12"},
+				{Name: "zlib", Version: "1.3", Arch: "arm64", Ecosystem: "Debian:12"},
+				{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Debian:12"},
+				{Name: "linux", Version: "6.1.119-1", Arch: "", Ecosystem: "Debian:12", Vulns: []analyzer.Vulnerability{{ID: "DSA-R80-ARCHLESS", Summary: "src", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8005"}}}},
+			},
+		},
+	}
+	r80ArchlessRec := newBaselineOSVRecorder(r80ArchlessReporter, nil, true)
+	r80ArchlessHost := models.Host{ID: "r80-archless-kern", Hostname: "r80-archless-kern", OS: "linux", Distro: "debian", DistroVersion: "12", Kernel: "6.1.0-27-amd64", Arch: "amd64"}
+	r80ArchlessRes := analyzer.New(r80ArchlessRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r80ArchlessHost, models.Snapshot{ID: "snap-r80-5", HostID: r80ArchlessHost.ID, CreatedAt: now, CollectedAt: now, Facts: r80ArchlessFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+	r80ArchlessBase := scanTestBuildBaseline(t, now, r80ArchlessFacts, r80ArchlessRes.Findings, []string{"osv"}, true, nil, r80ArchlessRec.evaluation())
+	if err := validateScanBaselineStructure(r80ArchlessBase); err != nil {
+		t.Fatalf("R80 #5 archless linux@6.1.119-1 baseline validation failed: %v (records=%+v)", err, r80ArchlessBase.AdvisoryHistory.KnownAdvisories)
+	}
+
+	// R80 #6: Matched kernel binary DSA-8004 without aliases + unmatched source record carrying CVE-2026-8004 must pass baseline validation on cold, cached, and hybrid runs.
+	r80PeerFacts := r80ArchlessFacts
+	r80PeerFacts.Host.Hostname = "r80-peer-alias"
+	r80PeerFacts.Packages = []models.PackageInfo{
+		{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg", Source: "linux"},
+	}
+	r80PeerHost := models.Host{ID: "r80-peer-alias", Hostname: "r80-peer-alias", OS: "linux", Distro: "debian", DistroVersion: "12", Kernel: "6.1.0-27-amd64", Arch: "amd64"}
+	r80PeerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Queries []struct {
+				Package struct {
+					Name string `json:"name"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		results := make([]map[string]any, len(req.Queries))
+		for i, q := range req.Queries {
+			switch q.Package.Name {
+			case "linux-image-6.1.0-27-amd64":
+				results[i] = map[string]any{"vulns": []map[string]any{{
+					"id": "DSA-8004", "summary": "bin match without alias",
+					"database_specific": map[string]any{"severity": "HIGH"},
+					"affected": []map[string]any{{
+						"package": map[string]any{"name": "linux-image-6.1.0-27-amd64", "ecosystem": "Debian:12"},
+						"ranges":  []map[string]any{{"type": "ECOSYSTEM", "events": []map[string]any{{"introduced": "0"}, {"fixed": "6.1.121-1"}}}},
+					}},
+				}}}
+			case "linux":
+				results[i] = map[string]any{"vulns": []map[string]any{{
+					"id": "DSA-8004", "summary": "unmatched source with alias", "aliases": []string{"CVE-2026-8004"},
+					"database_specific": map[string]any{"severity": "HIGH"},
+					"affected": []map[string]any{{
+						"package": map[string]any{"name": "linux", "ecosystem": "Debian:12"},
+						"ranges":  []map[string]any{{"type": "ECOSYSTEM", "events": []map[string]any{{"introduced": "6.1.122-1"}}}},
+					}},
+				}}}
+			default:
+				results[i] = map[string]any{"vulns": []any{}}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer r80PeerSrv.Close()
+	r80PeerClient := analyzer.NewOSVClient(r80PeerSrv.URL, r80PeerSrv.Client())
+	for _, run := range []string{"cold", "cached"} {
+		rec := newBaselineOSVRecorder(r80PeerClient, nil, true)
+		res := analyzer.New(rec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r80PeerHost, models.Snapshot{ID: "snap-r80-6-" + run, HostID: r80PeerHost.ID, CreatedAt: now, CollectedAt: now, Facts: r80PeerFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+		base := scanTestBuildBaseline(t, now, r80PeerFacts, res.Findings, []string{"osv"}, true, nil, rec.evaluation())
+		if err := validateScanBaselineStructure(base); err != nil {
+			t.Fatalf("R80 #6 %s peer alias baseline validation failed: %v (records=%+v)", run, err, base.AdvisoryHistory.KnownAdvisories)
+		}
+	}
+	// Hybrid bundle: binary DSA-8004 in live OSV (no alias), unmatched source DSA-8004 with CVE-2026-8004 in bundle.
+	r80HybBundleRaw, err := json.Marshal(analyzer.OfflineBundle{
+		GeneratedAt: now.Add(-time.Hour),
+		Advisories: []models.TriageAdvisory{{
+			ID: "DSA-8004", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8004"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "linux", Ecosystem: "Debian:12", Introduced: "6.1.122-1"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal r80 hybrid bundle: %v", err)
+	}
+	r80HybBundle, err := analyzer.ParseOfflineBundle(r80HybBundleRaw)
+	if err != nil {
+		t.Fatalf("ParseOfflineBundle r80 hybrid: %v", err)
+	}
+	r80HybSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Queries []struct {
+				Package struct {
+					Name string `json:"name"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		results := make([]map[string]any, len(req.Queries))
+		for i, q := range req.Queries {
+			if q.Package.Name == "linux-image-6.1.0-27-amd64" {
+				results[i] = map[string]any{"vulns": []map[string]any{{
+					"id": "DSA-8004", "summary": "bin match",
+					"database_specific": map[string]any{"severity": "HIGH"},
+					"affected": []map[string]any{{
+						"package": map[string]any{"name": "linux-image-6.1.0-27-amd64", "ecosystem": "Debian:12"},
+						"ranges":  []map[string]any{{"type": "ECOSYSTEM", "events": []map[string]any{{"introduced": "0"}, {"fixed": "6.1.121-1"}}}},
+					}},
+				}}}
+			} else {
+				results[i] = map[string]any{"vulns": []any{}}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer r80HybSrv.Close()
+	r80HybClient := analyzer.NewOSVClient(r80HybSrv.URL, r80HybSrv.Client())
+	r80HybClient.SetOfflineBundle(r80HybBundle, false)
+	r80HybRec := newBaselineOSVRecorder(r80HybClient, r80HybBundle, true)
+	r80HybRes := analyzer.New(r80HybRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r80PeerHost, models.Snapshot{ID: "snap-r80-6-hyb", HostID: r80PeerHost.ID, CreatedAt: now, CollectedAt: now, Facts: r80PeerFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+	r80HybBase := scanTestBuildBaseline(t, now, r80PeerFacts, r80HybRes.Findings, []string{"osv", "offline_bundle"}, true, r80HybBundle, r80HybRec.evaluation())
+	if err := validateScanBaselineStructure(r80HybBase); err != nil {
+		t.Fatalf("R80 #6 hybrid peer alias baseline validation failed: %v (records=%+v)", err, r80HybBase.AdvisoryHistory.KnownAdvisories)
+	}
+
+	// R81 #3: Empty RHEL canonical outcome for foo@1-1 matching RPM foo@0:1-1 must not suppress Debian foo@1-1 coarse advisory record.
+	r81FbFacts := scanTestBaselineFacts(sibNow, "r81-fb-base-host")
+	r81FbFacts.Packages = []models.PackageInfo{
+		{Name: "foo", Version: "0:1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"},
+		{Name: "foo", Version: "1-1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"},
+	}
+	r81FbRecs := baselineKnownAdvisoryRecords(r81FbFacts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "foo", Version: "1-1", Arch: "x86_64", Ecosystem: "RHEL:9"},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"foo@1-1": {{ID: "DSA-R81-BASE", Summary: "deb", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8130"}}},
+	}, sibNow, nil)
+	if len(r81FbRecs) != 1 || r81FbRecs[0].Ecosystem != "Debian:12" || r81FbRecs[0].ID != "DSA-R81-BASE" {
+		t.Fatalf("R81 #3 baseline records = %+v, want Debian DSA-R81-BASE preserved", r81FbRecs)
+	}
+
+	// R81 #6: Epoch-prefixed running RPM kernel-core@0:5.14.0-503.el9 with archless epochless kernel@5.14.0-503.el9 outcome must pass baseline validation.
+	r81RPMFacts := rpmFacts
+	r81RPMFacts.Host.Hostname = "r81-rpm-archless"
+	r81RPMFacts.Packages = []models.PackageInfo{
+		{Name: "kernel-core", Version: "0:5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm", Source: "kernel"},
+	}
+	r81RPMReporter := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "kernel-core", Version: "0:5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat:9"},
+				{Name: "kernel", Version: "5.14.0-503.el9", Arch: "", Ecosystem: "Red Hat:9", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R81-6", Summary: "rpm src", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8160"}}}},
+			},
+		},
+	}
+	r81RPMRec := newBaselineOSVRecorder(r81RPMReporter, nil, true)
+	r81RPMHost := models.Host{ID: "r81-rpm-archless", Hostname: "r81-rpm-archless", OS: "linux", Distro: "rhel", DistroVersion: "9.4", Kernel: r81RPMFacts.Host.Kernel, Arch: "x86_64"}
+	r81RPMRes := analyzer.New(r81RPMRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r81RPMHost, models.Snapshot{ID: "snap-r81-6", HostID: r81RPMHost.ID, CreatedAt: now, CollectedAt: now, Facts: r81RPMFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+	r81RPMBase := scanTestBuildBaseline(t, now, r81RPMFacts, r81RPMRes.Findings, []string{"osv"}, true, nil, r81RPMRec.evaluation())
+	if err := validateScanBaselineStructure(r81RPMBase); err != nil {
+		t.Fatalf("R81 #6 epoch-prefixed kernel-core + archless epochless kernel outcome failed baseline validation: %v (records=%+v)", err, r81RPMBase.AdvisoryHistory.KnownAdvisories)
+	}
+	if len(r81RPMBase.AdvisoryHistory.KnownAdvisories) == 0 {
+		t.Fatal("R81 #6 expected non-empty advisory history for kernel-core")
+	}
+
+	// R82 #5: Archless ecosystem-empty kernel@0:5.14.0-503.el9 must match epochless RHEL kernel-core@5.14.0-503.el9 in both analyzer and baseline, while Debian source must not strip 0:.
+	r82RPMFacts := rpmFacts
+	r82RPMFacts.Host.Hostname = "r82-rpm-empty-eco"
+	r82RPMFacts.Packages = []models.PackageInfo{
+		{Name: "kernel-core", Version: "5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm", Source: "kernel"},
+	}
+	r82RPMReporter := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "kernel-core", Version: "5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat:9"},
+				{Name: "kernel", Version: "0:5.14.0-503.el9", Arch: "", Ecosystem: "", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R82-5", Summary: "empty eco rpm src", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8250"}}}},
+			},
+		},
+	}
+	r82RPMRec := newBaselineOSVRecorder(r82RPMReporter, nil, true)
+	r82RPMHost := models.Host{ID: "r82-rpm-empty-eco", Hostname: "r82-rpm-empty-eco", OS: "linux", Distro: "rhel", DistroVersion: "9.4", Kernel: r82RPMFacts.Host.Kernel, Arch: "x86_64"}
+	r82RPMRes := analyzer.New(r82RPMRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r82RPMHost, models.Snapshot{ID: "snap-r82-5", HostID: r82RPMHost.ID, CreatedAt: now, CollectedAt: now, Facts: r82RPMFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+	var r82RPMHasCVE bool
+	for _, f := range r82RPMRes.Findings {
+		if f.RuleID == analyzer.RuleCVEPackage && slices.Contains(f.CVEIDs, "CVE-2026-8250") {
+			r82RPMHasCVE = true
+		}
+	}
+	if !r82RPMHasCVE {
+		t.Fatalf("R82 #5 analyzer missed archless ecosystem-empty kernel@0:5.14.0-503.el9: %+v", r82RPMRes.Findings)
+	}
+	r82RPMBase := scanTestBuildBaseline(t, now, r82RPMFacts, r82RPMRes.Findings, []string{"osv"}, true, nil, r82RPMRec.evaluation())
+	if err := validateScanBaselineStructure(r82RPMBase); err != nil {
+		t.Fatalf("R82 #5 baseline validation failed: %v (records=%+v)", err, r82RPMBase.AdvisoryHistory.KnownAdvisories)
+	}
+	// Debian source outcome with bogus 0: prefix must not match linux@6.1.119-1 in baseline.
+	r82DebSrcRecs := baselineKnownAdvisoryRecords(r80PeerFacts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "linux", Version: "0:6.1.119-1", Arch: "", Ecosystem: "", Vulns: []analyzer.Vulnerability{{ID: "DSA-R82-BOGUS", Severity: models.SeverityHigh}}},
+		},
+	}, map[string][]analyzer.Vulnerability{}, now, map[string]models.PackageInfo{
+		"linux@6.1.119-1": r80PeerFacts.Packages[0],
+	})
+	if len(r82DebSrcRecs) != 0 {
+		t.Fatalf("R82 #5 baseline stripped 0: epoch from Debian source outcome: %+v", r82DebSrcRecs)
+	}
+
+	// R83 #4: Moving an Ubuntu or PPA advisory to Debian while adding an unrelated Ubuntu advisory must return History=unknown instead of Resolved=1.
+	r83NarrowNow := scanTestBaselineTime()
+	r83UbuFacts := scanTestBaselineFacts(r83NarrowNow, "r83-narrow-host")
+	r83UbuFacts.Host.Distro = "ubuntu"
+	r83UbuFacts.Host.DistroVersion = "24.04"
+	r83UbuFacts.Packages = []models.PackageInfo{{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}}
+	r83UbuHost := models.Host{ID: "r83-narrow-host", Hostname: "r83-narrow-host", OS: "linux", Distro: "ubuntu", DistroVersion: "24.04", Arch: "amd64"}
+	r83BaseBundle := &analyzer.OfflineBundle{
+		GeneratedAt: r83NarrowNow.Add(-time.Hour),
+		Advisories: []models.TriageAdvisory{{
+			ID: "USN-R83-WID", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8340"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0"}},
+		}},
+	}
+	r83CurrBundle := &analyzer.OfflineBundle{
+		GeneratedAt: r83NarrowNow,
+		Advisories: []models.TriageAdvisory{
+			{
+				ID: "USN-R83-WID", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8340"},
+				AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Debian:12", Introduced: "0", Fixed: "2.0"}},
+			},
+			{
+				ID: "USN-R83-OTHER", Severity: models.SeverityLow,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "otherpkg", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0"}},
+			},
+		},
+	}
+	r83BaseRec := newBaselineOSVRecorder(r83BaseBundle, r83BaseBundle, false)
+	r83BaseRes := analyzer.New(r83BaseRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r83-4b", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow, CollectedAt: r83NarrowNow, Facts: r83UbuFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow})
+	r83BaseLine := scanTestBuildBaseline(t, r83NarrowNow, r83UbuFacts, r83BaseRes.Findings, []string{"offline_bundle"}, false, r83BaseBundle, r83BaseRec.evaluation())
+	r83CurrRec := newBaselineOSVRecorder(r83CurrBundle, r83CurrBundle, false)
+	r83CurrRes := analyzer.New(r83CurrRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r83-4c", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow.Add(time.Minute), CollectedAt: r83NarrowNow.Add(time.Minute), Facts: r83UbuFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow.Add(time.Minute)})
+	r83CurrLine := scanTestBuildBaseline(t, r83NarrowNow.Add(time.Minute), r83UbuFacts, r83CurrRes.Findings, []string{"offline_bundle"}, false, r83CurrBundle, r83CurrRec.evaluation())
+	if cmp := compareScanBaseline(r83BaseLine, r83CurrLine, r83CurrBundle); cmp.History != models.BaselineHistoryUnknown {
+		t.Fatalf("R83 #4 narrowed Ubuntu bundle comparison = %+v, want History=unknown", cmp)
+	}
+	// Directly supplied PPA bundle narrowed to Debian must also return History=unknown.
+	r83PPAFacts := r83UbuFacts
+	r83PPAFacts.Packages = []models.PackageInfo{{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Origin: "LP-PPA-acme"}}
+	r83PPABaseBundle := &analyzer.OfflineBundle{
+		GeneratedAt: r83NarrowNow.Add(-time.Hour),
+		Advisories: []models.TriageAdvisory{{
+			ID: "ADV-R83-PPA", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8341"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "", Introduced: "0", Fixed: "2.0"}},
+		}},
+	}
+	r83PPACurrBundle := &analyzer.OfflineBundle{
+		GeneratedAt: r83NarrowNow,
+		Advisories: []models.TriageAdvisory{
+			{
+				ID: "ADV-R83-PPA", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8341"},
+				AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Debian:12", Introduced: "0", Fixed: "2.0"}},
+			},
+			{
+				ID: "ADV-R83-PPA-OTHER", Severity: models.SeverityLow,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "otherpkg", Ecosystem: "", Introduced: "0", Fixed: "2.0"}},
+			},
+		},
+	}
+	r83PPABaseRec := newBaselineOSVRecorder(r83PPABaseBundle, r83PPABaseBundle, false)
+	r83PPABaseRes := analyzer.New(r83PPABaseRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r83-4pb", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow, CollectedAt: r83NarrowNow, Facts: r83PPAFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow})
+	r83PPABaseLine := scanTestBuildBaseline(t, r83NarrowNow, r83PPAFacts, r83PPABaseRes.Findings, []string{"offline_bundle"}, false, r83PPABaseBundle, r83PPABaseRec.evaluation())
+	r83PPACurrRec := newBaselineOSVRecorder(r83PPACurrBundle, r83PPACurrBundle, false)
+	r83PPACurrRes := analyzer.New(r83PPACurrRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r83-4pc", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow.Add(time.Minute), CollectedAt: r83NarrowNow.Add(time.Minute), Facts: r83PPAFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow.Add(time.Minute)})
+	r83PPACurrLine := scanTestBuildBaseline(t, r83NarrowNow.Add(time.Minute), r83PPAFacts, r83PPACurrRes.Findings, []string{"offline_bundle"}, false, r83PPACurrBundle, r83PPACurrRec.evaluation())
+	if cmp := compareScanBaseline(r83PPABaseLine, r83PPACurrLine, r83PPACurrBundle); cmp.History != models.BaselineHistoryUnknown {
+		t.Fatalf("R83 #4 narrowed PPA bundle comparison = %+v, want History=unknown", cmp)
+	}
+
+	// R83 #6: Baseline must not leak canonical RHEL advisory ID into PPA foo@1-1 coarse fallback.
+	r83LeakBaseFacts := scanTestBaselineFacts(sibNow, "r83-6-base")
+	r83LeakBaseFacts.Packages = []models.PackageInfo{
+		{Name: "foo", Version: "0:1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"},
+		{Name: "foo", Version: "1-1", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Origin: "LP-PPA-acme"},
+	}
+	r83LeakBaseRecs := baselineKnownAdvisoryRecords(r83LeakBaseFacts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "foo", Version: "1-1", Arch: "x86_64", Ecosystem: "RHEL:9", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R83-6", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8306"}}}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"foo@1-1": {{ID: "RHSA-R83-6", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8306"}}},
+	}, sibNow, nil)
+	if len(r83LeakBaseRecs) != 1 || r83LeakBaseRecs[0].Version != "0:1-1" {
+		t.Fatalf("R83 #6 baseline leaked canonical RHEL advisory into PPA sibling: %+v", r83LeakBaseRecs)
+	}
+
+	// R84 #4: Multiarch withdrawal (amd64+i386 -> amd64 retained while advisory moved to Debian + unrelated Ubuntu advisory added) must return History=unknown.
+	r84MultiBaseFacts := r83UbuFacts
+	r84MultiBaseFacts.Packages = []models.PackageInfo{
+		{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+		{Name: "widget", Version: "1.0", Arch: "i386", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	r84MultiBaseRec := newBaselineOSVRecorder(r83BaseBundle, r83BaseBundle, false)
+	r84MultiBaseRes := analyzer.New(r84MultiBaseRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r84-4b", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow, CollectedAt: r83NarrowNow, Facts: r84MultiBaseFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow})
+	r84MultiBaseLine := scanTestBuildBaseline(t, r83NarrowNow, r84MultiBaseFacts, r84MultiBaseRes.Findings, []string{"offline_bundle"}, false, r83BaseBundle, r84MultiBaseRec.evaluation())
+	if cmp := compareScanBaseline(r84MultiBaseLine, r83CurrLine, r83CurrBundle); cmp.History != models.BaselineHistoryUnknown {
+		t.Fatalf("R84 #4 multiarch withdrawal comparison = %+v, want History=unknown", cmp)
+	}
+
+	// R84 #5: Partial advisory withdrawal (merged Ubuntu A+B -> A moved to Debian, B retained) must return History=unknown instead of Unchanged=1.
+	r84PartBaseBundle := &analyzer.OfflineBundle{
+		GeneratedAt: r83NarrowNow.Add(-time.Hour),
+		Advisories: []models.TriageAdvisory{
+			{ID: "USN-R84-5A", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8451"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0"}}},
+			{ID: "USN-R84-5B", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8452"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0"}}},
+		},
+	}
+	r84PartCurrBundle := &analyzer.OfflineBundle{
+		GeneratedAt: r83NarrowNow,
+		Advisories: []models.TriageAdvisory{
+			{ID: "USN-R84-5A", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8451"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Debian:12", Introduced: "0", Fixed: "2.0"}}},
+			{ID: "USN-R84-5B", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8452"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0"}}},
+		},
+	}
+	r84PartBaseRec := newBaselineOSVRecorder(r84PartBaseBundle, r84PartBaseBundle, false)
+	r84PartBaseRes := analyzer.New(r84PartBaseRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r84-5b", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow, CollectedAt: r83NarrowNow, Facts: r83UbuFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow})
+	r84PartBaseLine := scanTestBuildBaseline(t, r83NarrowNow, r83UbuFacts, r84PartBaseRes.Findings, []string{"offline_bundle"}, false, r84PartBaseBundle, r84PartBaseRec.evaluation())
+	r84PartCurrRec := newBaselineOSVRecorder(r84PartCurrBundle, r84PartCurrBundle, false)
+	r84PartCurrRes := analyzer.New(r84PartCurrRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r84-5c", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow.Add(time.Minute), CollectedAt: r83NarrowNow.Add(time.Minute), Facts: r83UbuFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow.Add(time.Minute)})
+	r84PartCurrLine := scanTestBuildBaseline(t, r83NarrowNow.Add(time.Minute), r83UbuFacts, r84PartCurrRes.Findings, []string{"offline_bundle"}, false, r84PartCurrBundle, r84PartCurrRec.evaluation())
+	if cmp := compareScanBaseline(r84PartBaseLine, r84PartCurrLine, r84PartCurrBundle); cmp.History != models.BaselineHistoryUnknown {
+		t.Fatalf("R84 #5 partial advisory withdrawal comparison = %+v, want History=unknown", cmp)
+	}
+
+	// R84 #7: Analyzer rejection of unmatched positive other@1.0 must invalidate baseline history instead of resolving prior widget@1.0 CVE.
+	r84UnmatchedRep := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "other", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Vulns: []analyzer.Vulnerability{{ID: "USN-R84-7", Summary: "other", Severity: models.SeverityHigh}}},
+			},
+		},
+	}
+	r84UnmRec := newBaselineOSVRecorder(r84UnmatchedRep, nil, true)
+	r84UnmRes := analyzer.New(r84UnmRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r84-7", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow.Add(time.Minute), CollectedAt: r83NarrowNow.Add(time.Minute), Facts: r83UbuFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow.Add(time.Minute)})
+	r84UnmBuild := buildScanBaseline(scanBaselineBuildInput{
+		Now: r83NarrowNow.Add(time.Minute), Mode: "local", HostID: r83UbuHost.ID, ObservedHostname: r83UbuHost.Hostname,
+		Facts: r83UbuFacts, Findings: r84UnmRes.Findings, Policy: models.Policy{EnableOSV: true},
+		Advisory: r84UnmRec.evaluation(), SourceNames: []string{"osv"}, LiveOSV: true, AnalysisOSVFailed: r84UnmRes.OSVFailed,
+	})
+	if r84UnmBuild.Baseline.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete {
+		t.Fatalf("R84 #7 unmatched positive produced advisory status %q, want incomplete", r84UnmBuild.Baseline.AdvisoryHistory.Status)
+	}
+	if cmp := compareScanBaseline(r83BaseLine, r84UnmBuild.Baseline, nil); cmp.History != models.BaselineHistoryUnknown {
+		t.Fatalf("R84 #7 comparison = %+v, want History=unknown", cmp)
+	}
+
+	// R84 #10: Canonical RHEL source outcome kernel@0:5.14.0-503.el9 must not leak RHSA into PPA kernel@0:5.14.0-503.el9 in baseline records.
+	r84SrcBaseFacts := rpmFacts
+	r84SrcBaseFacts.Host.Hostname = "r84-10-base"
+	r84SrcBaseFacts.Packages = []models.PackageInfo{
+		{Name: "kernel-core", Version: "5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm", Source: "kernel"},
+		{Name: "kernel", Version: "0:5.14.0-503.el9", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Origin: "LP-PPA-acme"},
+	}
+	r84SrcBaseRecs := baselineKnownAdvisoryRecords(r84SrcBaseFacts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "kernel-core", Version: "5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat:9"},
+			{Name: "kernel", Version: "0:5.14.0-503.el9", Arch: "", Ecosystem: "Red Hat:9", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R84-10", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8410"}}}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"kernel@0:5.14.0-503.el9": {{ID: "RHSA-R84-10", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8410"}}},
+	}, now, nil)
+	if len(r84SrcBaseRecs) != 1 || r84SrcBaseRecs[0].Package != "kernel-core" {
+		t.Fatalf("R84 #10 baseline leaked canonical source alias into PPA kernel: %+v", r84SrcBaseRecs)
+	}
+
+	// R84 #12: RHEL foo@0:1-1 x86_64 + PPA foo@1-1 amd64 with blank eco/arch positive must fail closed consistently across analyzer and baseline without malformed_baseline.
+	r84AmbRep := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "foo", Version: "1-1", Arch: "", Ecosystem: "", Vulns: []analyzer.Vulnerability{{ID: "ADV-R84-12", Summary: "amb", Severity: models.SeverityHigh}}},
+			},
+		},
+	}
+	r84AmbRec := newBaselineOSVRecorder(r84AmbRep, nil, true)
+	r84AmbHost := models.Host{ID: "r84-12-base", Hostname: "r84-12-base", OS: "linux", Distro: "rhel", DistroVersion: "9.4", Arch: "x86_64"}
+	r84AmbRes := analyzer.New(r84AmbRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r84AmbHost, models.Snapshot{ID: "s-r84-12", HostID: r84AmbHost.ID, CreatedAt: sibNow, CollectedAt: sibNow, Facts: r83LeakBaseFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: sibNow})
+	r84AmbBuild := buildScanBaseline(scanBaselineBuildInput{
+		Now: sibNow, Mode: "local", HostID: r84AmbHost.ID, ObservedHostname: r84AmbHost.Hostname,
+		Facts: r83LeakBaseFacts, Findings: r84AmbRes.Findings, Policy: models.Policy{EnableOSV: true},
+		Advisory: r84AmbRec.evaluation(), SourceNames: []string{"osv"}, LiveOSV: true, AnalysisOSVFailed: r84AmbRes.OSVFailed,
+	})
+	if err := validateScanBaselineStructure(r84AmbBuild.Baseline); err != nil {
+		t.Fatalf("R84 #12 ambiguous blank-eco baseline failed structural validation: %v", err)
+	}
+	if r84AmbBuild.Baseline.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete || len(r84AmbBuild.Baseline.AdvisoryHistory.KnownAdvisories) != 0 {
+		t.Fatalf("R84 #12 expected incomplete history with zero records, got status=%q records=%+v", r84AmbBuild.Baseline.AdvisoryHistory.Status, r84AmbBuild.Baseline.AdvisoryHistory.KnownAdvisories)
+	}
+
+	// R84 #14: Verify bundle metadata cache populates once per comparison context.
+	r84CacheCtx := &baselineClassificationContext{currentBundle: r83CurrBundle}
+	m1 := r84CacheCtx.currentBundleMeta()
+	if !r84CacheCtx.bundleMetaLoaded || m1.CoverageDigest == "" {
+		t.Fatalf("R84 #14 bundle metadata cache not populated: loaded=%v digest=%q", r84CacheCtx.bundleMetaLoaded, m1.CoverageDigest)
+	}
+	m2 := r84CacheCtx.currentBundleMeta()
+	if m2.CoverageDigest != m1.CoverageDigest {
+		t.Fatalf("R84 #14 cached bundle metadata diverged: %q vs %q", m1.CoverageDigest, m2.CoverageDigest)
+	}
+
+	// R85 #6: Exact-key detailed [A] plus coarse [A, B] must mark baseline advisory history incomplete instead of silently dropping B.
+	r85ExactDropRep := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{
+			"widget@1.0": {
+				{ID: "USN-R85-6A", Summary: "a", Severity: models.SeverityHigh},
+				{ID: "USN-R85-6B", Summary: "b", Severity: models.SeverityHigh},
+			},
+		},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Vulns: []analyzer.Vulnerability{{ID: "USN-R85-6A", Summary: "a", Severity: models.SeverityHigh}}},
+			},
+		},
+	}
+	r85ExactRec := newBaselineOSVRecorder(r85ExactDropRep, nil, true)
+	r85ExactRes := analyzer.New(r85ExactRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r85-6", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow, CollectedAt: r83NarrowNow, Facts: r83UbuFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow})
+	r85ExactBuild := buildScanBaseline(scanBaselineBuildInput{
+		Now: r83NarrowNow, Mode: "local", HostID: r83UbuHost.ID, ObservedHostname: r83UbuHost.Hostname,
+		Facts: r83UbuFacts, Findings: r85ExactRes.Findings, Policy: models.Policy{EnableOSV: true},
+		Advisory: r85ExactRec.evaluation(), SourceNames: []string{"osv"}, LiveOSV: true, AnalysisOSVFailed: r85ExactRes.OSVFailed,
+	})
+	if r85ExactBuild.Baseline.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete {
+		t.Fatalf("R85 #6 exact-key residual coarse B produced status %q, want incomplete", r85ExactBuild.Baseline.AdvisoryHistory.Status)
+	}
+
+	// R85 #7: Blank-ecosystem RHEL source outcome kernel@0:5.14.0-503.el9 with PPA kernel@0:5.14.0-503.el9 must fail closed in baseline too.
+	r85BlankSrcRep := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "kernel-core", Version: "5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat:9"},
+				{Name: "kernel", Version: "0:5.14.0-503.el9", Arch: "", Ecosystem: "", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R85-7", Summary: "amb src", Severity: models.SeverityHigh}}},
+			},
+		},
+	}
+	r85BlankSrcRec := newBaselineOSVRecorder(r85BlankSrcRep, nil, true)
+	r85BlankSrcHost := models.Host{ID: "r84-10-base", Hostname: "r84-10-base", OS: "linux", Distro: "rhel", DistroVersion: "9.4", Kernel: r84SrcBaseFacts.Host.Kernel, Arch: "x86_64"}
+	r85BlankSrcRes := analyzer.New(r85BlankSrcRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r85BlankSrcHost, models.Snapshot{ID: "s-r85-7", HostID: r85BlankSrcHost.ID, CreatedAt: now, CollectedAt: now, Facts: r84SrcBaseFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+	r85BlankSrcBuild := buildScanBaseline(scanBaselineBuildInput{
+		Now: now, Mode: "local", HostID: r85BlankSrcHost.ID, ObservedHostname: r85BlankSrcHost.Hostname,
+		Facts: r84SrcBaseFacts, Findings: r85BlankSrcRes.Findings, Policy: models.Policy{EnableOSV: true},
+		Advisory: r85BlankSrcRec.evaluation(), SourceNames: []string{"osv"}, LiveOSV: true, AnalysisOSVFailed: r85BlankSrcRes.OSVFailed,
+	})
+	if err := validateScanBaselineStructure(r85BlankSrcBuild.Baseline); err != nil {
+		t.Fatalf("R85 #7 ambiguous blank-eco source baseline failed structural validation: %v", err)
+	}
+	if r85BlankSrcBuild.Baseline.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete || len(r85BlankSrcBuild.Baseline.AdvisoryHistory.KnownAdvisories) != 0 {
+		t.Fatalf("R85 #7 expected incomplete with zero records, got status=%q records=%+v", r85BlankSrcBuild.Baseline.AdvisoryHistory.Status, r85BlankSrcBuild.Baseline.AdvisoryHistory.KnownAdvisories)
+	}
+
+	// R86 #7 & #8: Colliding clean detailed + critical coarse marks baseline incomplete; matching x86_64 blank-eco RHEL source + PPA + duplicate coarse marks baseline incomplete with zero records.
+	r86CollFacts := r83UbuFacts
+	r86CollFacts.Packages = []models.PackageInfo{
+		{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"},
+		{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"},
+	}
+	r86CollRep := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{
+			"widget@1.0": {{ID: "CVE-2026-8607", Summary: "crit", Severity: models.SeverityCritical}},
+		},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true, PackageKeyCollision: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Debian:12"},
+				{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04"},
+			},
+		},
+	}
+	r86CollRec := newBaselineOSVRecorder(r86CollRep, nil, true)
+	r86CollRes := analyzer.New(r86CollRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r86-7", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow, CollectedAt: r83NarrowNow, Facts: r86CollFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow})
+	r86CollBuild := buildScanBaseline(scanBaselineBuildInput{
+		Now: r83NarrowNow, Mode: "local", HostID: r83UbuHost.ID, ObservedHostname: r83UbuHost.Hostname,
+		Facts: r86CollFacts, Findings: r86CollRes.Findings, Policy: models.Policy{EnableOSV: true},
+		Advisory: r86CollRec.evaluation(), SourceNames: []string{"osv"}, LiveOSV: true, AnalysisOSVFailed: r86CollRes.OSVFailed,
+	})
+	if r86CollBuild.Baseline.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete {
+		t.Fatalf("R86 #7 colliding clean PerPackage + critical coarse produced status %q, want incomplete", r86CollBuild.Baseline.AdvisoryHistory.Status)
+	}
+	r86SameArchBaseFacts := rpmFacts
+	r86SameArchBaseFacts.Host.Hostname = "r86-8-base"
+	r86SameArchBaseFacts.Packages = []models.PackageInfo{
+		{Name: "kernel-core", Version: "5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm", Source: "kernel"},
+		{Name: "kernel", Version: "0:5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Origin: "LP-PPA-acme"},
+	}
+	r86SameArchBaseRep := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{
+			"kernel@0:5.14.0-503.el9": {{ID: "RHSA-R86-8", Summary: "dup", Severity: models.SeverityHigh}},
+		},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "kernel-core", Version: "5.14.0-503.el9", Arch: "x86_64", Ecosystem: "Red Hat:9"},
+				{Name: "kernel", Version: "0:5.14.0-503.el9", Arch: "x86_64", Ecosystem: "", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R86-8", Summary: "dup", Severity: models.SeverityHigh}}},
+			},
+		},
+	}
+	r86SameArchBaseRec := newBaselineOSVRecorder(r86SameArchBaseRep, nil, true)
+	r86SameArchBaseHost := models.Host{ID: "r86-8-base", Hostname: "r86-8-base", OS: "linux", Distro: "rhel", DistroVersion: "9.4", Kernel: r86SameArchBaseFacts.Host.Kernel, Arch: "x86_64"}
+	r86SameArchBaseRes := analyzer.New(r86SameArchBaseRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r86SameArchBaseHost, models.Snapshot{ID: "s-r86-8", HostID: r86SameArchBaseHost.ID, CreatedAt: now, CollectedAt: now, Facts: r86SameArchBaseFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+	r86SameArchBaseBuild := buildScanBaseline(scanBaselineBuildInput{
+		Now: now, Mode: "local", HostID: r86SameArchBaseHost.ID, ObservedHostname: r86SameArchBaseHost.Hostname,
+		Facts: r86SameArchBaseFacts, Findings: r86SameArchBaseRes.Findings, Policy: models.Policy{EnableOSV: true},
+		Advisory: r86SameArchBaseRec.evaluation(), SourceNames: []string{"osv"}, LiveOSV: true, AnalysisOSVFailed: r86SameArchBaseRes.OSVFailed,
+	})
+	if err := validateScanBaselineStructure(r86SameArchBaseBuild.Baseline); err != nil {
+		t.Fatalf("R86 #8 matching-arch baseline validation failed: %v", err)
+	}
+	if r86SameArchBaseBuild.Baseline.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete || len(r86SameArchBaseBuild.Baseline.AdvisoryHistory.KnownAdvisories) != 0 {
+		t.Fatalf("R86 #8 expected incomplete with zero records, got status=%q records=%+v", r86SameArchBaseBuild.Baseline.AdvisoryHistory.Status, r86SameArchBaseBuild.Baseline.AdvisoryHistory.KnownAdvisories)
+	}
+
+	// R87 #5: Qualified Debian:12 inventory matches unqualified "Debian" binary and source outcomes in baseline.
+	r87DebBaseRecs := baselineKnownAdvisoryRecords(r80PeerFacts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Debian", Vulns: []analyzer.Vulnerability{{ID: "DSA-R87-5BIN", Severity: models.SeverityHigh}}},
+			{Name: "linux", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Debian", Vulns: []analyzer.Vulnerability{{ID: "DSA-R87-5SRC", Severity: models.SeverityHigh}}},
+		},
+	}, map[string][]analyzer.Vulnerability{}, now, map[string]models.PackageInfo{
+		"linux@6.1.119-1": r80PeerFacts.Packages[0],
+	})
+	if len(r87DebBaseRecs) != 2 {
+		t.Fatalf("R87 #5 qualified Debian:12 missed unqualified Debian baseline outcomes: %+v", r87DebBaseRecs)
+	}
+
+	// R87 #6: Rejected Ubuntu-only detailed source positive must not leak onto Debian via coarse fallback in baseline.
+	r87RejSrcRecs, r87RejSrcUnm := baselineKnownAdvisoryRecordsWithStatus(r80PeerFacts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Debian:12"},
+			{Name: "linux", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Vulns: []analyzer.Vulnerability{{ID: "USN-R87-6", Severity: models.SeverityHigh}}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"linux@6.1.119-1": {{ID: "USN-R87-6", Severity: models.SeverityHigh}},
+	}, now, map[string]models.PackageInfo{
+		"linux@6.1.119-1": r80PeerFacts.Packages[0],
+	})
+	if !r87RejSrcUnm || len(r87RejSrcRecs) != 0 {
+		t.Fatalf("R87 #6 rejected Ubuntu source leaked into Debian baseline records: unmatched=%v recs=%+v", r87RejSrcUnm, r87RejSrcRecs)
+	}
+
+	// R87 #7: Coarse-only reporter omitting PackageKeyCollision on colliding widget@1 or source alias must mark baseline incomplete (package_key_collision) with zero attributed records.
+	r87CoarseNoFlagRep := &scanTestReporterOSV{
+		out:    map[string][]analyzer.Vulnerability{"widget@1.0": {{ID: "CVE-2026-8771", Summary: "coll", Severity: models.SeverityHigh}}},
+		report: analyzer.OSVBatchReport{OSVEvaluated: true, PackageKeyCollision: false},
+	}
+	r87CoarseRec := newBaselineOSVRecorder(r87CoarseNoFlagRep, nil, true)
+	r87CoarseRes := analyzer.New(r87CoarseRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r87-7", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow, CollectedAt: r83NarrowNow, Facts: r86CollFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow})
+	r87CoarseBuild := buildScanBaseline(scanBaselineBuildInput{
+		Now: r83NarrowNow, Mode: "local", HostID: r83UbuHost.ID, ObservedHostname: r83UbuHost.Hostname,
+		Facts: r86CollFacts, Findings: r87CoarseRes.Findings, Policy: models.Policy{EnableOSV: true},
+		Advisory: r87CoarseRec.evaluation(), SourceNames: []string{"osv"}, LiveOSV: true, AnalysisOSVFailed: r87CoarseRes.OSVFailed,
+	})
+	if r87CoarseBuild.Baseline.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete || r87CoarseBuild.Baseline.AdvisoryHistory.Reason != "package_key_collision" {
+		t.Fatalf("R87 #7 coarse-only missing flag baseline history = (%q, %q), want incomplete/package_key_collision", r87CoarseBuild.Baseline.AdvisoryHistory.Status, r87CoarseBuild.Baseline.AdvisoryHistory.Reason)
+	}
+	r87SrcCollFacts := r80PeerFacts
+	r87SrcCollFacts.Packages = append(append([]models.PackageInfo(nil), r80PeerFacts.Packages...), models.PackageInfo{
+		Name: "linux", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
+	})
+	r87SrcCollBaseRecs := baselineKnownAdvisoryRecords(r87SrcCollFacts, analyzer.OSVBatchReport{OSVEvaluated: true}, map[string][]analyzer.Vulnerability{
+		"linux@6.1.119-1": {{ID: "CVE-2026-8772", Severity: models.SeverityHigh}},
+	}, now, map[string]models.PackageInfo{
+		"linux@6.1.119-1": r80PeerFacts.Packages[0],
+	})
+	if len(r87SrcCollBaseRecs) != 0 {
+		t.Fatalf("R87 #7 colliding source alias attributed coarse advisory in baseline: %+v", r87SrcCollBaseRecs)
+	}
+
+	// R88 #4: Colliding Debian/Ubuntu widget@1 with only Ubuntu detailed outcome and PackageKeyCollision=false must mark baseline incomplete.
+	r88R4Rep := &scanTestReporterOSV{
+		out: map[string][]analyzer.Vulnerability{},
+		report: analyzer.OSVBatchReport{
+			OSVEvaluated: true, PackageKeyCollision: false,
+			PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+				{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04"},
+			},
+		},
+	}
+	r88R4Rec := newBaselineOSVRecorder(r88R4Rep, nil, true)
+	r88R4Res := analyzer.New(r88R4Rec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r88-4", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow, CollectedAt: r83NarrowNow, Facts: r86CollFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow})
+	r88R4Build := buildScanBaseline(scanBaselineBuildInput{
+		Now: r83NarrowNow, Mode: "local", HostID: r83UbuHost.ID, ObservedHostname: r83UbuHost.Hostname,
+		Facts: r86CollFacts, Findings: r88R4Res.Findings, Policy: models.Policy{EnableOSV: true},
+		Advisory: r88R4Rec.evaluation(), SourceNames: []string{"osv"}, LiveOSV: true, AnalysisOSVFailed: r88R4Res.OSVFailed,
+	})
+	if r88R4Build.Baseline.AdvisoryHistory.Status != models.BaselineAdvisoryIncomplete || r88R4Build.Baseline.AdvisoryHistory.Reason != "package_key_collision" {
+		t.Fatalf("R88 #4 missing collision flag partial PerPackage baseline = (%q, %q), want incomplete/package_key_collision", r88R4Build.Baseline.AdvisoryHistory.Status, r88R4Build.Baseline.AdvisoryHistory.Reason)
+	}
+
+	// R88 #6: Rejected Fedora 0:1-1 RPM outcome must not leak into Red Hat 9 baseline via epochless coarse widget@1-1.
+	r88RpmFacts := models.SnapshotFacts{
+		Host:     models.HostMetadata{OS: "linux", Distro: "rhel", DistroVersion: "9", Arch: "x86_64"},
+		Packages: []models.PackageInfo{{Name: "widget", Version: "1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"}},
+	}
+	r88R6Recs, r88R6Unm := baselineKnownAdvisoryRecordsWithStatus(r88RpmFacts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "widget", Version: "0:1-1", Arch: "x86_64", Ecosystem: "Fedora:40", Vulns: []analyzer.Vulnerability{{ID: "FEDORA-R88-6", Severity: models.SeverityHigh}}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"widget@1-1": {{ID: "FEDORA-R88-6", Severity: models.SeverityHigh}},
+	}, now, nil)
+	if !r88R6Unm || len(r88R6Recs) != 0 {
+		t.Fatalf("R88 #6 rejected Fedora 0:-epoch leaked into Red Hat baseline: unmatched=%v recs=%+v", r88R6Unm, r88R6Recs)
+	}
+
+	// R88 #7: Rejected Ubuntu USN-8897 (alias CVE-2026-8897) must block coarse duplicate CVE-2026-8897 (alias USN-8897) in baseline.
+	r88DebFacts := models.SnapshotFacts{
+		Host:     models.HostMetadata{OS: "linux", Distro: "debian", DistroVersion: "12", Arch: "amd64"},
+		Packages: []models.PackageInfo{{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"}},
+	}
+	r88R7Recs, r88R7Unm := baselineKnownAdvisoryRecordsWithStatus(r88DebFacts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "widget", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Vulns: []analyzer.Vulnerability{{ID: "USN-8897", Aliases: []string{"CVE-2026-8897"}, Severity: models.SeverityHigh}}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"widget@1.0": {{ID: "CVE-2026-8897", Aliases: []string{"USN-8897"}, Severity: models.SeverityHigh}},
+	}, now, nil)
+	if !r88R7Unm || len(r88R7Recs) != 0 {
+		t.Fatalf("R88 #7 rejected Ubuntu alias leaked into Debian baseline: unmatched=%v recs=%+v", r88R7Unm, r88R7Recs)
+	}
+
+	// R89 #7: Red Hat 9 detailed widget@1-1 with equivalent 0:1-1 coarse duplicate must stay matched (unmatched=false).
+	r89R7Recs, r89R7Unm := baselineKnownAdvisoryRecordsWithStatus(r88RpmFacts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "widget", Version: "1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R89-7", Severity: models.SeverityHigh}}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"widget@0:1-1": {{ID: "RHSA-R89-7", Severity: models.SeverityHigh}},
+	}, now, nil)
+	if r89R7Unm || len(r89R7Recs) != 1 {
+		t.Fatalf("R89 #7 equivalent RPM 0:1-1 coarse duplicate marked unmatched: unmatched=%v recs=%+v", r89R7Unm, r89R7Recs)
+	}
+
+	// R90 #16: Detailed RPM RHSA-R90 for widget@0:1-1 must not leak onto Debian widget@1-1 in baseline records.
+	r90R16Facts := models.SnapshotFacts{
+		Host: models.HostMetadata{OS: "linux", Distro: "debian", DistroVersion: "12", Arch: "amd64"},
+		Packages: []models.PackageInfo{
+			{Name: "widget", Version: "0:1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"},
+			{Name: "widget", Version: "1-1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"},
+		},
+	}
+	r90R16Recs, r90R16Unm := baselineKnownAdvisoryRecordsWithStatus(r90R16Facts, analyzer.OSVBatchReport{
+		OSVEvaluated: true,
+		PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+			{Name: "widget", Version: "0:1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R90", Severity: models.SeverityHigh}}},
+		},
+	}, map[string][]analyzer.Vulnerability{
+		"widget@1-1": {{ID: "RHSA-R90", Severity: models.SeverityHigh}},
+	}, now, nil)
+	if r90R16Unm || len(r90R16Recs) != 1 || r90R16Recs[0].Ecosystem != "Red Hat:9" {
+		t.Fatalf("R90 #16 canonical RPM duplicate leaked onto Debian in baseline: unmatched=%v recs=%+v", r90R16Unm, r90R16Recs)
+	}
+
+	// R90 #20: Narrowed bundle must still yield History=unknown after version (1.1/amd64) or arch (1.0/x86_64) inventory changes, while valid coverage resolves patched 2.0.
+	for _, tc := range []struct {
+		name string
+		pkg  models.PackageInfo
+	}{
+		{"upgraded_unpatched", models.PackageInfo{Name: "widget", Version: "1.1", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}},
+		{"arch_changed", models.PackageInfo{Name: "widget", Version: "1.0", Arch: "x86_64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}},
+	} {
+		f2 := r83UbuFacts
+		f2.Packages = []models.PackageInfo{tc.pkg}
+		rec := newBaselineOSVRecorder(r83CurrBundle, r83CurrBundle, false)
+		res := analyzer.New(rec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r90-20-" + tc.name, HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow.Add(time.Minute), CollectedAt: r83NarrowNow.Add(time.Minute), Facts: f2}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow.Add(time.Minute)})
+		currLine := scanTestBuildBaseline(t, r83NarrowNow.Add(time.Minute), f2, res.Findings, []string{"offline_bundle"}, false, r83CurrBundle, rec.evaluation())
+		if cmp := compareScanBaseline(r83BaseLine, currLine, r83CurrBundle); cmp.History != models.BaselineHistoryUnknown {
+			t.Fatalf("R90 #20 %s narrowed bundle comparison = %+v, want History=unknown", tc.name, cmp)
+		}
+	}
+	r90ValidCurrBundle := &analyzer.OfflineBundle{
+		GeneratedAt: r83NarrowNow,
+		Advisories: []models.TriageAdvisory{
+			{ID: "USN-R83-WID", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8340"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0"}}},
+			{ID: "USN-R83-OTHER", Severity: models.SeverityLow, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "otherpkg", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0"}}},
+		},
+	}
+	r90PatchedFacts := r83UbuFacts
+	r90PatchedFacts.Packages = []models.PackageInfo{{Name: "widget", Version: "2.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}}
+	r90PatchedRec := newBaselineOSVRecorder(r90ValidCurrBundle, r90ValidCurrBundle, false)
+	r90PatchedRes := analyzer.New(r90PatchedRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r83UbuHost, models.Snapshot{ID: "s-r90-20-ok", HostID: r83UbuHost.ID, CreatedAt: r83NarrowNow.Add(time.Minute), CollectedAt: r83NarrowNow.Add(time.Minute), Facts: r90PatchedFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: r83NarrowNow.Add(time.Minute)})
+	r90PatchedLine := scanTestBuildBaseline(t, r83NarrowNow.Add(time.Minute), r90PatchedFacts, r90PatchedRes.Findings, []string{"offline_bundle"}, false, r90ValidCurrBundle, r90PatchedRec.evaluation())
+	if cmp := compareScanBaseline(r83BaseLine, r90PatchedLine, r90ValidCurrBundle); cmp.History != models.BaselineHistoryKnown || cmp.Counts.Resolved != 1 {
+		t.Fatalf("R90 #20 valid coverage upgrade comparison = %+v, want History=known Resolved=1", cmp)
+	}
+
+	// R90 #21: Plain-querier baseline recorder must propagate IncompleteKeys from offline bundle.
+	r90SemBundle21 := &analyzer.OfflineBundle{GeneratedAt: now, Advisories: []models.TriageAdvisory{{
+		ID: "DSA-R90-21", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Debian:12", RangeType: "SEMVER", Introduced: "0", Fixed: "1.0.0"}},
+	}}}
+	r90Rec21 := newBaselineOSVRecorder(scanTestEmptyOSV{}, r90SemBundle21, true)
+	_, r90Rep21, err := r90Rec21.QueryBatchReport(context.Background(), []models.PackageInfo{{Name: "widget", Version: "1:0.9.0-1", Ecosystem: "Debian:12"}})
+	if err != nil || !r90Rep21.Incomplete() || len(r90Rep21.IncompleteKeys) == 0 {
+		t.Fatalf("R90 #21 plain-querier baseline recorder dropped IncompleteKeys: rep=%+v err=%v", r90Rep21, err)
+	}
+
+	// R91 #2: Baseline comparison must refuse resolution when a same-track kernel replacement does not satisfy a revised bundle fix.
+	r91KernHost := models.Host{ID: "r91-kern-host", Hostname: "r91-kern-host", OS: "linux", Distro: "debian", DistroVersion: "12", Arch: "amd64"}
+	makeR91KernFacts := func(ts time.Time, running, build string, pkgs []models.PackageInfo) models.SnapshotFacts {
+		obs := &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &ts}
+		f := scanTestBaselineFacts(ts, "r91-kern-host", "host", "packages")
+		f.EvidenceSchemaVersion = models.CurrentEvidenceSchemaVersion
+		f.AgentCapabilities = []string{models.CapabilityEvidenceCoverageV1, models.CapabilityKernelPosture}
+		f.Host.OS = "linux"
+		f.Host.Distro = "debian"
+		f.Host.DistroVersion = "12"
+		f.Host.Arch = "amd64"
+		f.Host.Kernel = running
+		f.Host.KernelVersion = running
+		f.Host.KernelBuild = build
+		f.Host.KernelObservation = obs
+		f.Host.KernelLivepatch = &models.KernelLivepatchInfo{Active: false, State: models.ObservationStateAbsent}
+		for _, col := range []string{"host", "packages"} {
+			rep := f.CollectorReports[col]
+			rep.SchemaVersion = models.CurrentObservationSchemaVersion
+			rep.StartedAt = ts
+			rep.CollectedAt = ts
+			rep.Observation = obs
+			f.CollectorReports[col] = rep
+		}
+		f.Packages = pkgs
+		return f
+	}
+	r91Pkg27 := models.PackageInfo{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg", Source: "linux"}
+	r91Pkg28Old := models.PackageInfo{Name: "linux-image-6.1.0-28-amd64", Version: "6.1.120-1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg", Source: "linux"}
+	r91Pkg28Fixed := models.PackageInfo{Name: "linux-image-6.1.0-28-amd64", Version: "6.1.130-1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg", Source: "linux"}
+	r91BaseBundle := &analyzer.OfflineBundle{GeneratedAt: now, Advisories: []models.TriageAdvisory{{
+		ID: "CVE-2026-9100", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "linux-image-6.1.0-27-amd64", Ecosystem: "Debian:12", Introduced: "0", Fixed: "6.1.120-1"}},
+	}}}
+	r91RevBundle := &analyzer.OfflineBundle{GeneratedAt: now.Add(time.Minute), Advisories: []models.TriageAdvisory{{
+		ID: "CVE-2026-9100", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "linux-image-6.1.0-27-amd64", Ecosystem: "Debian:12", Introduced: "0", Fixed: "6.1.130-1"}},
+	}}}
+	r91BaseFacts := makeR91KernFacts(now, "6.1.0-27-amd64", "6.1.119-1", []models.PackageInfo{r91Pkg27})
+	r91BaseRec := newBaselineOSVRecorder(r91BaseBundle, r91BaseBundle, false)
+	r91BaseRes := analyzer.New(r91BaseRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r91KernHost, models.Snapshot{ID: "s-r91-2-base", HostID: r91KernHost.ID, CreatedAt: now, CollectedAt: now, Facts: r91BaseFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+	r91BaseLine := scanTestBuildBaseline(t, now, r91BaseFacts, r91BaseRes.Findings, []string{"offline_bundle"}, false, r91BaseBundle, r91BaseRec.evaluation())
+	for _, tc := range []struct {
+		name         string
+		pkgs         []models.PackageInfo
+		build        string
+		wantHistory  string
+		wantReason   string
+		wantResolved int
+	}{
+		{"replaced_unpatched_28", []models.PackageInfo{r91Pkg28Old}, "6.1.120-1", models.BaselineHistoryUnknown, "incomparable_advisory_sources", 0},
+		{"coinstalled_unpatched_28", []models.PackageInfo{r91Pkg27, r91Pkg28Old}, "6.1.120-1", models.BaselineHistoryUnknown, "", 0},
+		{"replaced_patched_28", []models.PackageInfo{r91Pkg28Fixed}, "6.1.130-1", models.BaselineHistoryKnown, "", 1},
+	} {
+		currFacts := makeR91KernFacts(now.Add(time.Minute), "6.1.0-28-amd64", tc.build, tc.pkgs)
+		currRec := newBaselineOSVRecorder(r91RevBundle, r91RevBundle, false)
+		currRes := analyzer.New(currRec).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r91KernHost, models.Snapshot{ID: "s-r91-2-" + tc.name, HostID: r91KernHost.ID, CreatedAt: now.Add(time.Minute), CollectedAt: now.Add(time.Minute), Facts: currFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now.Add(time.Minute)})
+		currLine := scanTestBuildBaseline(t, now.Add(time.Minute), currFacts, currRes.Findings, []string{"offline_bundle"}, false, r91RevBundle, currRec.evaluation())
+		cmp := compareScanBaseline(r91BaseLine, currLine, r91RevBundle)
+		if cmp.History != tc.wantHistory || (tc.wantReason != "" && cmp.HistoryReason != tc.wantReason) || cmp.Counts.Resolved != tc.wantResolved {
+			t.Fatalf("R91 #2 %s comparison = %+v, want History=%q Reason=%q Resolved=%d", tc.name, cmp, tc.wantHistory, tc.wantReason, tc.wantResolved)
+		}
+	}
+
+	// R92 #9: Baseline comparison on Red Hat:9 must not resolve uppercase Widget@1.0-1 when the bundle renames the advisory to lowercase widget.
+	r92RpmHost := models.Host{ID: "r92-rpm-case-host", Hostname: "r92-rpm-case-host", OS: "linux", Distro: "rhel", DistroVersion: "9.4", Arch: "x86_64"}
+	r92RpmFacts := scanTestBaselineFacts(now, "r92-rpm-case-host", "host", "packages")
+	r92RpmFacts.Host.Distro = "rhel"
+	r92RpmFacts.Host.DistroVersion = "9.4"
+	r92RpmFacts.Host.Arch = "x86_64"
+	r92RpmFacts.Packages = []models.PackageInfo{{Name: "Widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"}}
+	r92CaseB1 := &analyzer.OfflineBundle{GeneratedAt: now, Advisories: []models.TriageAdvisory{{
+		ID: "RHSA-R92-9B", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "Widget", Ecosystem: "Red Hat:9", Introduced: "0", Fixed: "2.0-1"}},
+	}}}
+	r92CaseB2 := &analyzer.OfflineBundle{GeneratedAt: now.Add(time.Minute), Advisories: []models.TriageAdvisory{{
+		ID: "RHSA-R92-9B", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Red Hat:9", Introduced: "0", Fixed: "1.0-1"}},
+	}}}
+	r92CaseRec1 := newBaselineOSVRecorder(r92CaseB1, r92CaseB1, false)
+	r92CaseRes1 := analyzer.New(r92CaseRec1).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r92RpmHost, models.Snapshot{ID: "s-r92-9-1", HostID: r92RpmHost.ID, CreatedAt: now, CollectedAt: now, Facts: r92RpmFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+	r92CaseLine1 := scanTestBuildBaseline(t, now, r92RpmFacts, r92CaseRes1.Findings, []string{"offline_bundle"}, false, r92CaseB1, r92CaseRec1.evaluation())
+	r92CaseRec2 := newBaselineOSVRecorder(r92CaseB2, r92CaseB2, false)
+	r92CaseRes2 := analyzer.New(r92CaseRec2).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r92RpmHost, models.Snapshot{ID: "s-r92-9-2", HostID: r92RpmHost.ID, CreatedAt: now.Add(time.Minute), CollectedAt: now.Add(time.Minute), Facts: r92RpmFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now.Add(time.Minute)})
+	r92CaseLine2 := scanTestBuildBaseline(t, now.Add(time.Minute), r92RpmFacts, r92CaseRes2.Findings, []string{"offline_bundle"}, false, r92CaseB2, r92CaseRec2.evaluation())
+	if cmp := compareScanBaseline(r92CaseLine1, r92CaseLine2, r92CaseB2); cmp.History != models.BaselineHistoryUnknown || cmp.Counts.Resolved != 0 {
+		t.Fatalf("R92 #9 case-changed RPM advisory resolved baseline Widget finding: %+v", cmp)
+	}
+
+	// R93 #6: Case-only RPM advisory rename keeping the same fixed bound 2.0-1 must alter coverage digest and not resolve unchanged Widget@1.0-1.
+	r93CaseB2 := &analyzer.OfflineBundle{GeneratedAt: now.Add(time.Minute), Advisories: []models.TriageAdvisory{{
+		ID: "RHSA-R92-9B", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Red Hat:9", Introduced: "0", Fixed: "2.0-1"}},
+	}}}
+	r93CaseRec2 := newBaselineOSVRecorder(r93CaseB2, r93CaseB2, false)
+	r93CaseRes2 := analyzer.New(r93CaseRec2).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r92RpmHost, models.Snapshot{ID: "s-r93-6-2", HostID: r92RpmHost.ID, CreatedAt: now.Add(time.Minute), CollectedAt: now.Add(time.Minute), Facts: r92RpmFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now.Add(time.Minute)})
+	r93CaseLine2 := scanTestBuildBaseline(t, now.Add(time.Minute), r92RpmFacts, r93CaseRes2.Findings, []string{"offline_bundle"}, false, r93CaseB2, r93CaseRec2.evaluation())
+	if cmp := compareScanBaseline(r92CaseLine1, r93CaseLine2, r93CaseB2); cmp.History != models.BaselineHistoryUnknown || cmp.Counts.Resolved != 0 {
+		t.Fatalf("R93 #6 case-only RPM rename keeping fixed=2.0-1 resolved Widget finding: %+v", cmp)
+	}
+
+	// R94 #11: Renaming wildcard advisory A's package Widget->widget while B stays on Widget must change digest and mark comparison unknown.
+	r94WildB1 := &analyzer.OfflineBundle{GeneratedAt: now, Advisories: []models.TriageAdvisory{
+		{ID: "ADV-R94-11A", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-94111"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "Widget", Ecosystem: "", Introduced: "0", Fixed: "2.0-1"}}},
+		{ID: "ADV-R94-11B", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-94112"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "Widget", Ecosystem: "", Introduced: "0", Fixed: "2.0-1"}}},
+	}}
+	r94WildB2 := &analyzer.OfflineBundle{GeneratedAt: now.Add(time.Minute), Advisories: []models.TriageAdvisory{
+		{ID: "ADV-R94-11A", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-94111"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "", Introduced: "0", Fixed: "2.0-1"}}},
+		{ID: "ADV-R94-11B", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-94112"}, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "Widget", Ecosystem: "", Introduced: "0", Fixed: "2.0-1"}}},
+	}}
+	r94WildRec1 := newBaselineOSVRecorder(r94WildB1, r94WildB1, false)
+	r94WildRes1 := analyzer.New(r94WildRec1).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r92RpmHost, models.Snapshot{ID: "s-r94-11-1", HostID: r92RpmHost.ID, CreatedAt: now, CollectedAt: now, Facts: r92RpmFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now})
+	r94WildLine1 := scanTestBuildBaseline(t, now, r92RpmFacts, r94WildRes1.Findings, []string{"offline_bundle"}, false, r94WildB1, r94WildRec1.evaluation())
+	r94WildRec2 := newBaselineOSVRecorder(r94WildB2, r94WildB2, false)
+	r94WildRes2 := analyzer.New(r94WildRec2).AnalyzeWithOptions(context.Background(), models.DefaultWorkspaceID, r92RpmHost, models.Snapshot{ID: "s-r94-11-2", HostID: r92RpmHost.ID, CreatedAt: now.Add(time.Minute), CollectedAt: now.Add(time.Minute), Facts: r92RpmFacts}, nil, models.Policy{EnableOSV: true}, nil, analyzer.AnalyzeOptions{ReferenceNow: now.Add(time.Minute)})
+	r94WildLine2 := scanTestBuildBaseline(t, now.Add(time.Minute), r92RpmFacts, r94WildRes2.Findings, []string{"offline_bundle"}, false, r94WildB2, r94WildRec2.evaluation())
+	if len(r94WildLine1.AdvisoryHistory.Sources) == 0 || len(r94WildLine2.AdvisoryHistory.Sources) == 0 ||
+		r94WildLine1.AdvisoryHistory.Sources[0].BundleCoverageDigest == r94WildLine2.AdvisoryHistory.Sources[0].BundleCoverageDigest {
+		t.Fatalf("R94 #11 wildcard case rename produced identical coverage digest: %+v vs %+v", r94WildLine1.AdvisoryHistory.Sources, r94WildLine2.AdvisoryHistory.Sources)
+	}
+	if cmp := compareScanBaseline(r94WildLine1, r94WildLine2, r94WildB2); cmp.History != models.BaselineHistoryUnknown {
+		t.Fatalf("R94 #11 disappearing wildcard advisory on matched finding reported %+v, want unknown", cmp)
+	}
+
+	// R94 #14: Baselines must canonicalize equivalent Rocky, CentOS Stream, and Amazon Linux distro aliases.
+	for _, tc := range []struct {
+		a, b string
+	}{
+		{"Rocky:9", "Rocky Linux:9"},
+		{"CentOS Stream:9", "CentOS:9"},
+		{"Amazon:2023", "Amazon Linux:2023"},
+	} {
+		if baselineOSVNormalizeEcosystem(tc.a) != baselineOSVNormalizeEcosystem(tc.b) {
+			t.Fatalf("R94 #14 baseline normalize %q=%q != %q=%q", tc.a, baselineOSVNormalizeEcosystem(tc.a), tc.b, baselineOSVNormalizeEcosystem(tc.b))
+		}
+		fa, ra := baselineOSVEcosystemParts(tc.a)
+		fb, rb := baselineOSVEcosystemParts(tc.b)
+		if fa != fb || ra != rb {
+			t.Fatalf("R94 #14 baseline parts %q=(%q,%q) != %q=(%q,%q)", tc.a, fa, ra, tc.b, fb, rb)
+		}
+	}
+
+	// R96 #4: Schema-2 present collector observation lacking ObservedAt must NOT mark baseline CollectorCoverage authoritative.
+	r96ObsFacts := scanTestBaselineFacts(now, "r96-obs-host", "host", "packages")
+	r96ObsFacts.EvidenceSchemaVersion = models.CurrentEvidenceSchemaVersion
+	pkgRep96 := r96ObsFacts.CollectorReports["packages"]
+	pkgRep96.Observation = &models.Observation{State: models.ObservationStatePresent}
+	r96ObsFacts.CollectorReports["packages"] = pkgRep96
+	r96ObsLine := scanTestBuildBaseline(t, now, r96ObsFacts, nil, []string{"offline_bundle"}, false, r94WildB1, baselineAdvisoryEvaluation{})
+	if r96ObsLine.CollectorCoverage["packages"].Authoritative {
+		t.Fatalf("R96 #4 schema-2 present observation missing ObservedAt marked baseline packages authoritative: %+v", r96ObsLine.CollectorCoverage["packages"])
+	}
+
+	// R97 #5: Facts schema 0 with report schema 2 missing ObservedAt AND legacy errored reports must NOT mark baseline authoritative.
+	r97RepSchemaFacts := scanTestBaselineFacts(now, "r97-obs-host", "host", "packages")
+	r97RepSchemaFacts.EvidenceSchemaVersion = 0
+	r97Rep := r97RepSchemaFacts.CollectorReports["packages"]
+	r97Rep.SchemaVersion = models.CurrentEvidenceSchemaVersion
+	r97Rep.Observation = &models.Observation{State: models.ObservationStatePresent}
+	r97RepSchemaFacts.CollectorReports["packages"] = r97Rep
+	if line := scanTestBuildBaseline(t, now, r97RepSchemaFacts, nil, []string{"offline_bundle"}, false, r94WildB1, baselineAdvisoryEvaluation{}); line.CollectorCoverage["packages"].Authoritative {
+		t.Fatalf("R97 #5 report schema-2 missing ObservedAt marked baseline authoritative: %+v", line.CollectorCoverage["packages"])
+	}
+	r97ErrFacts := scanTestBaselineFacts(now, "r97-err-host", "host", "packages")
+	r97ErrFacts.EvidenceSchemaVersion = 0
+	r97ErrRep := r97ErrFacts.CollectorReports["packages"]
+	r97ErrRep.Error = "dpkg database unreadable"
+	r97ErrFacts.CollectorReports["packages"] = r97ErrRep
+	if line := scanTestBuildBaseline(t, now, r97ErrFacts, nil, []string{"offline_bundle"}, false, r94WildB1, baselineAdvisoryEvaluation{}); line.CollectorCoverage["packages"].Authoritative {
+		t.Fatalf("R97 #5 legacy errored report marked baseline authoritative: %+v", line.CollectorCoverage["packages"])
+	}
+
+	// R100 #3: Schema-current empty packages with 48h-old StartedAt and fresh CollectedAt must NOT produce an authoritative baseline.
+	r100StaleStartFacts := scanTestBaselineFacts(now, "r100-stale-start", "host", "packages")
+	r100StaleStartFacts.EvidenceSchemaVersion = models.CurrentEvidenceSchemaVersion
+	r100StaleStartFacts.Packages = nil
+	r100Rep := r100StaleStartFacts.CollectorReports["packages"]
+	r100Rep.StartedAt = now.Add(-48 * time.Hour)
+	r100Rep.CollectedAt = now
+	r100StaleStartFacts.CollectorReports["packages"] = r100Rep
+	if line := scanTestBuildBaseline(t, now, r100StaleStartFacts, nil, []string{"offline_bundle"}, false, r94WildB1, baselineAdvisoryEvaluation{}); line.CollectorCoverage["packages"].Authoritative {
+		t.Fatalf("R100 #3 48h-old StartedAt marked baseline packages authoritative: %+v", line.CollectorCoverage["packages"])
+	}
+
+	// R101 #14: Legacy reports missing CollectedAt or with 48h-old StartedAt must NOT be marked authoritative during baseline construction.
+	r101LegacyZero := scanTestBaselineFacts(now, "r101-legacy-zero", "host", "packages")
+	r101LegacyZero.EvidenceSchemaVersion = 0
+	r101ZeroRep := r101LegacyZero.CollectorReports["packages"]
+	r101ZeroRep.SchemaVersion = 0
+	r101ZeroRep.Observation = nil
+	r101ZeroRep.StartedAt = time.Time{}
+	r101ZeroRep.CollectedAt = time.Time{}
+	r101LegacyZero.CollectorReports["packages"] = r101ZeroRep
+	if line := scanTestBuildBaseline(t, now, r101LegacyZero, nil, []string{"offline_bundle"}, false, r94WildB1, baselineAdvisoryEvaluation{}); line.CollectorCoverage["packages"].Authoritative {
+		t.Fatalf("R101 #14 legacy report missing CollectedAt marked baseline authoritative: %+v", line.CollectorCoverage["packages"])
+	}
+	r101LegacyStaleStart := scanTestBaselineFacts(now, "r101-legacy-stale-start", "host", "packages")
+	r101LegacyStaleStart.EvidenceSchemaVersion = 0
+	r101StaleRep := r101LegacyStaleStart.CollectorReports["packages"]
+	r101StaleRep.SchemaVersion = 0
+	r101StaleRep.Observation = nil
+	r101StaleRep.StartedAt = now.Add(-48 * time.Hour)
+	r101StaleRep.CollectedAt = now
+	r101LegacyStaleStart.CollectorReports["packages"] = r101StaleRep
+	if line := scanTestBuildBaseline(t, now, r101LegacyStaleStart, nil, []string{"offline_bundle"}, false, r94WildB1, baselineAdvisoryEvaluation{}); line.CollectorCoverage["packages"].Authoritative {
+		t.Fatalf("R101 #14 legacy report with 48h-old StartedAt marked baseline authoritative: %+v", line.CollectorCoverage["packages"])
 	}
 }

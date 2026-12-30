@@ -5809,3 +5809,27 @@ func TestHostTagProvenanceSchemaVersionStays25(t *testing.T) {
 		t.Fatalf("schema version = %d, want 25", version)
 	}
 }
+
+func TestR103SurfaceSummaryPreservesAuthority(t *testing.T) {
+	now := time.Now().UTC()
+	snap := models.Snapshot{CreatedAt: now, CollectedAt: now, Facts: models.SnapshotFacts{
+		EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+		Ports:                 []models.ListeningSocket{{PID: 100, Port: 443, Process: "nginx", Public: true}},
+		StaleLibraries:        []models.StaleLibraryProcess{{PID: 100, Comm: "nginx", Service: "nginx.service", DeletedLibs: []string{"libssl.so.3"}}},
+		Processes:             []models.ProcessInfo{{PID: 100, InContainerNS: true, NamespaceObserved: true, Args: "private-args"}},
+		CollectorReports: map[string]models.CollectorReport{"stale_libraries": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: now,
+			Observation: &models.Observation{State: models.ObservationStatePresent, ObservedAt: &now, Detail: models.FormatCarriedInventoryDetail("old", now)}}},
+	}}
+	raw := snapshotSummary(snap).SurfaceJSON
+	var got struct {
+		models.SnapshotFacts
+		CreatedAt time.Time `json:"created_at"`
+	}
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.CreatedAt.Equal(now) || got.EvidenceSchemaVersion != snap.Facts.EvidenceSchemaVersion || len(got.Processes) != 1 || !got.Processes[0].InContainerNS || got.Processes[0].PID != 100 ||
+		len(got.StaleLibraries) != 1 || got.StaleLibraries[0].Service != "nginx.service" || !got.CollectorReports["stale_libraries"].Observation.IsCarriedInventory() || strings.Contains(raw, "private-args") {
+		t.Fatalf("bad surface projection: %s", raw)
+	}
+}

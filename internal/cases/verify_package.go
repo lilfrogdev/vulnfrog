@@ -4,9 +4,11 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/kernelposture"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
 func ecosystemMatches(required, installed string) bool {
@@ -15,23 +17,115 @@ func ecosystemMatches(required, installed string) bool {
 	if req == pkg {
 		return true
 	}
+	if req != "" && !isGenericPackageEcosystem(req) && isGenericPackageEcosystem(pkg) {
+		return false
+	}
+	tp := canonicalText(models.EcosystemThirdParty)
+	if req == tp || pkg == tp {
+		return false
+	}
 	reqBase := pkgversion.NormalizeEcosystem(req)
 	pkgBase := pkgversion.NormalizeEcosystem(pkg)
 	if reqBase == "" || pkgBase == "" || reqBase != pkgBase {
 		return false
 	}
-	// Base ecosystem match is sufficient when either side carries the host release suffix.
-	return !strings.Contains(req, ":") || !strings.Contains(pkg, ":") || req == pkg
+	_, reqRel, reqHasRel := strings.Cut(req, ":")
+	_, pkgRel, pkgHasRel := strings.Cut(pkg, ":")
+	if !reqHasRel {
+		return true
+	}
+	if !pkgHasRel {
+		return false
+	}
+	if reqBase == "alpine" {
+		reqRel = strings.TrimPrefix(reqRel, "v")
+		pkgRel = strings.TrimPrefix(pkgRel, "v")
+	}
+	return reqRel == pkgRel
+}
+
+func isGenericPackageEcosystem(eco string) bool {
+	base, _, _ := strings.Cut(canonicalText(eco), ":")
+	switch base {
+	case "", "linux", "dpkg", "apt", "deb", "rpm", "dnf", "yum", "zypper", "apk":
+		return true
+	}
+	return false
+}
+
+func ecosystemIncompatible(required, installed string) bool {
+	req := canonicalText(required)
+	pkg := canonicalText(installed)
+	if req == "" || pkg == "" || isGenericPackageEcosystem(pkg) {
+		return false
+	}
+	if req == pkg {
+		return false
+	}
+	tp := canonicalText(models.EcosystemThirdParty)
+	if req == tp || pkg == tp {
+		return true
+	}
+	reqBase := pkgversion.NormalizeEcosystem(req)
+	pkgBase := pkgversion.NormalizeEcosystem(pkg)
+	if reqBase == "" || pkgBase == "" || reqBase != pkgBase {
+		return true
+	}
+	_, reqRel, reqHasRel := strings.Cut(req, ":")
+	_, pkgRel, pkgHasRel := strings.Cut(pkg, ":")
+	if reqHasRel && pkgHasRel {
+		if reqBase == "alpine" {
+			reqRel = strings.TrimPrefix(reqRel, "v")
+			pkgRel = strings.TrimPrefix(pkgRel, "v")
+		}
+		return reqRel != pkgRel
+	}
+	return false
+}
+
+func packageAmbiguityReason(req models.PackageFixRequirement, name, ecosystem, manager, arch, expectedManager string) string {
+	if req.CaseSensitive {
+		if strings.TrimSpace(name) != strings.TrimSpace(req.PackageName) {
+			return ""
+		}
+	} else if canonicalText(name) != canonicalText(req.PackageName) {
+		return ""
+	}
+	pkgMgr := canonicalText(manager)
+	if expectedManager != "" && pkgMgr != "" && pkgMgr != expectedManager {
+		return ""
+	}
+	pkgArch := purl.CanonicalArch(arch)
+	if req.Arch != "" && pkgArch != "" && pkgArch != purl.CanonicalArch(req.Arch) {
+		return ""
+	}
+	if ecosystemIncompatible(req.Ecosystem, ecosystem) {
+		return ""
+	}
+	if expectedManager != "" && pkgMgr == "" {
+		return "ambiguous_package_manager"
+	}
+	if canonicalText(req.Ecosystem) != "" && !ecosystemMatches(req.Ecosystem, ecosystem) {
+		return "ambiguous_package_identity"
+	}
+	if req.Arch != "" && pkgArch == "" {
+		return "ambiguous_package_identity"
+	}
+	return ""
 }
 
 func packageMatches(req models.PackageFixRequirement, name, ecosystem, arch string) bool {
-	if canonicalText(name) != canonicalText(req.PackageName) {
+	if req.CaseSensitive {
+		if strings.TrimSpace(name) != strings.TrimSpace(req.PackageName) {
+			return false
+		}
+	} else if canonicalText(name) != canonicalText(req.PackageName) {
 		return false
 	}
 	if !ecosystemMatches(req.Ecosystem, ecosystem) {
 		return false
 	}
-	if req.Arch != "" && canonicalText(arch) != canonicalText(req.Arch) {
+	if req.Arch != "" && purl.CanonicalArch(arch) != purl.CanonicalArch(req.Arch) {
 		return false
 	}
 	return true
@@ -148,6 +242,23 @@ func containerPackageImageConflict(pkg models.ContainerPackageInfo, container mo
 	return false, ""
 }
 
+func effectivePackageRequirement(req models.PackageFixRequirement, target models.CaseTarget) models.PackageFixRequirement {
+	effReq := req
+	if target.CaseSensitive || analyzer.IsRPMEcosystem(target.Ecosystem) || analyzer.IsRPMEcosystem(target.Manager) || analyzer.IsRPMEcosystem(effReq.Ecosystem) || analyzer.IsRPMEcosystem(effReq.Manager) {
+		effReq.CaseSensitive = true
+	}
+	if strings.TrimSpace(effReq.Arch) == "" && strings.TrimSpace(target.Arch) != "" {
+		effReq.Arch = canonicalText(target.Arch)
+	}
+	if tEco := canonicalText(target.Ecosystem); tEco != "" {
+		rEco := canonicalText(effReq.Ecosystem)
+		if rEco == "" || (strings.Contains(tEco, ":") && !strings.Contains(rEco, ":") && pkgversion.NormalizeEcosystem(rEco) == pkgversion.NormalizeEcosystem(tEco)) {
+			effReq.Ecosystem = tEco
+		}
+	}
+	return effReq
+}
+
 func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in VerificationInput, obs FreshEvidenceObservation, idx *snapshotIndex) models.VerificationResult {
 	c := in.Case
 	if len(pred.Package) == 0 {
@@ -167,6 +278,9 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 		if reqs[i].Ecosystem != reqs[j].Ecosystem {
 			return reqs[i].Ecosystem < reqs[j].Ecosystem
 		}
+		if reqs[i].Comparator != reqs[j].Comparator {
+			return reqs[i].Comparator < reqs[j].Comparator
+		}
 		if reqs[i].PackageName != reqs[j].PackageName {
 			return reqs[i].PackageName < reqs[j].PackageName
 		}
@@ -180,10 +294,14 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 	var kernelAssessment kernelposture.Assessment
 	kernelAssessed := false
 	for _, req := range reqs {
-		if !SupportedVersionEcosystem(req.Ecosystem) {
+		cmpEco := req.Ecosystem
+		if strings.TrimSpace(req.Comparator) != "" {
+			cmpEco = req.Comparator
+		}
+		if !SupportedVersionEcosystem(req.Ecosystem) || !SupportedVersionEcosystem(cmpEco) {
 			return models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "unsupported_version_comparator"}
 		}
-		if strings.TrimSpace(req.PackageName) == "" || strings.TrimSpace(req.RequiredFixedVersion) == "" {
+		if strings.TrimSpace(req.PackageName) == "" || !validRequiredFixedVersion(cmpEco, req.RequiredFixedVersion) {
 			return models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "unresolved_fix"}
 		}
 		versions := make(map[string]struct{})
@@ -198,6 +316,18 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "package_manager_mismatch"}, refs)
 			}
 		}
+		if requirementConflictsWithTarget(req, c.Target.PackageName, c.Target.CaseSensitive || analyzer.IsRPMEcosystem(c.Target.Ecosystem) || analyzer.IsRPMEcosystem(c.Target.Manager), c.Target.Ecosystem, c.Target.Manager, c.Target.Arch, c.Target.ImageID, family == string(models.CaseKindContainerPackage)) {
+			reason := "target_identity_mismatch"
+			if family == string(models.CaseKindContainerPackage) &&
+				canonicalImageID(req.ImageID) != "" && canonicalImageID(c.Target.ImageID) != "" &&
+				canonicalImageID(req.ImageID) != canonicalImageID(c.Target.ImageID) {
+				reason = "container_identity_mismatch"
+			} else if managerMismatch {
+				reason = "package_manager_mismatch"
+			}
+			return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: reason}, refs)
+		}
+		effReq := effectivePackageRequirement(req, c.Target)
 		if family != string(models.CaseKindContainerPackage) && kernelposture.IsKernelImagePackageName(req.PackageName) {
 			if in.Change.DeployedMs == nil || obs.Facts.Host.KernelObservation == nil ||
 				obs.Facts.Host.KernelObservation.ObservedAt == nil || obs.Facts.Host.KernelObservation.ObservedAt.IsZero() ||
@@ -205,6 +335,12 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "predeployment_kernel_observation"}, refs)
 			}
 			if !kernelAssessed {
+				nested := obs.Facts.Host.KernelObservation
+				atIngest, _ := models.EvaluateResourceObservation(nested, obs.SnapshotIngestedAt, in.FreshnessBudget, in.ClockSkewTolerance, true)
+				atEval, _ := models.EvaluateResourceObservation(nested, in.Now, in.FreshnessBudget+in.ClockSkewTolerance, in.ClockSkewTolerance, true)
+				if atIngest != models.ObservationStatePresent || atEval != models.ObservationStatePresent {
+					return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "running_kernel_unverified"}, refs)
+				}
 				kernelAssessment = kernelposture.Evaluate(models.Host{ID: obs.HostID}, obs.Facts, obs.SnapshotIngestedAt, nil)
 				kernelAssessed = true
 			}
@@ -219,6 +355,7 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: reason}, refs)
 			}
 			running := *assessment.RunningPackage
+			runningEco := analyzer.NormalizeHostPackageEcosystem(running, obs.Facts.Host)
 			expectedManager := reqManager
 			if expectedManager == "" {
 				expectedManager = targetManager
@@ -226,18 +363,18 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 			if expectedManager != "" && canonicalText(running.Manager) != expectedManager {
 				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "package_manager_mismatch"}, refs)
 			}
-			reqArch := req.Arch
+			reqArch := effReq.Arch
 			if reqArch == "" {
 				reqArch = c.Target.Arch
 			}
-			exact := packageMatches(req, running.Name, running.Ecosystem, running.Arch)
+			exact := packageMatches(effReq, running.Name, runningEco, running.Arch)
 			if !exact {
 				trackArch := reqArch
 				if trackArch == "" {
 					trackArch = running.Arch
 				}
-				reqPkg := models.PackageInfo{Name: req.PackageName, Ecosystem: req.Ecosystem, Arch: trackArch}
-				exact = kernelposture.SameKernelTrack(reqPkg, running) && ecosystemMatches(req.Ecosystem, running.Ecosystem)
+				reqPkg := models.PackageInfo{Name: effReq.PackageName, Ecosystem: effReq.Ecosystem, Arch: trackArch}
+				exact = kernelposture.SameKernelTrack(reqPkg, running) && ecosystemMatches(effReq.Ecosystem, runningEco)
 			}
 			if !exact {
 				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "running_kernel_mismatch"}, refs)
@@ -247,7 +384,7 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 				strings.TrimSpace(obs.Facts.Host.KernelBuild),
 				canonicalText(running.Name), strings.TrimSpace(running.Version))
 			refs = append(refs, ref)
-			cmp, err := CompareEcosystemVersion(req.Ecosystem, running.Version, req.RequiredFixedVersion)
+			cmp, err := CompareEcosystemVersion(cmpEco, running.Version, req.RequiredFixedVersion)
 			if err != nil {
 				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "unsupported_version_comparator"}, refs)
 			}
@@ -289,10 +426,20 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 				if hasUnattributed && canonicalText(pkg.ContainerID) == "" && canonicalText(pkg.ContainerName) == "" {
 					return "unattributed_container_package"
 				}
-				if !packageMatches(req, pkg.Name, pkg.Ecosystem, pkg.Arch) {
+				if ambReason := packageAmbiguityReason(effReq, pkg.Name, pkg.Ecosystem, pkg.Manager, pkg.Arch, expectedManager); ambReason != "" {
+					matched, reason := matchContainerPackage(expectedImageID, pkg, idx)
+					if reason != "" {
+						return reason
+					}
+					if matched {
+						return ambReason
+					}
 					return ""
 				}
 				if expectedManager != "" && canonicalText(pkg.Manager) != expectedManager {
+					return ""
+				}
+				if !packageMatches(effReq, pkg.Name, pkg.Ecosystem, pkg.Arch) {
 					return ""
 				}
 				matched, reason := matchContainerPackage(expectedImageID, pkg, idx)
@@ -343,15 +490,31 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 				expectedManager = targetManager
 			}
 			matched := make([]int, 0)
-			for _, pkgIdx := range idx.hostPackageIndices(canonicalText(req.PackageName)) {
+			ambiguousReason := ""
+			for _, pkgIdx := range idx.hostPackageIndices(canonicalText(effReq.PackageName)) {
 				pkg := idx.facts.Packages[pkgIdx]
-				if !packageMatches(req, pkg.Name, pkg.Ecosystem, pkg.Arch) {
+				rawEco := strings.TrimSpace(pkg.Ecosystem)
+				pkgEco := analyzer.NormalizeHostPackageEcosystem(pkg, obs.Facts.Host)
+				ambEco := analyzer.ResolveConcreteHostPackageEcosystem(pkg, obs.Facts.Host)
+				if rawEco != "" && isGenericPackageEcosystem(rawEco) {
+					ambEco = rawEco
+				}
+				if ambReason := packageAmbiguityReason(effReq, pkg.Name, ambEco, pkg.Manager, pkg.Arch, expectedManager); ambReason != "" {
+					if ambiguousReason == "" || ambReason == "ambiguous_package_manager" {
+						ambiguousReason = ambReason
+					}
 					continue
 				}
 				if expectedManager != "" && canonicalText(pkg.Manager) != expectedManager {
 					continue
 				}
+				if !packageMatches(effReq, pkg.Name, pkgEco, pkg.Arch) {
+					continue
+				}
 				matched = append(matched, pkgIdx)
+			}
+			if ambiguousReason != "" {
+				return withEvidenceRefs(models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: ambiguousReason}, refs)
 			}
 			if expectedManager == "" && len(matched) > 1 {
 				managers := make(map[string]struct{})
@@ -386,7 +549,7 @@ func evaluatePackagePredicate(pred models.FrozenPredicate, family string, in Ver
 			if version == "" {
 				return models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "package_version_missing"}
 			}
-			cmp, err := CompareEcosystemVersion(req.Ecosystem, version, req.RequiredFixedVersion)
+			cmp, err := CompareEcosystemVersion(cmpEco, version, req.RequiredFixedVersion)
 			if err != nil {
 				return models.VerificationResult{Status: models.VerificationStatusUnknown, ReasonCode: "unsupported_version_comparator"}
 			}

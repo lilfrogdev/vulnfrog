@@ -25,14 +25,17 @@ var (
 	ErrForbidden              = errors.New("forbidden")
 	ErrWakeupDelegationDenied = errors.New("wakeup token delegation denied")
 
-	ErrAlreadyInitialized      = errors.New("already initialized")
-	ErrOIDCUserNotProvisioned  = errors.New("oidc user not provisioned")
-	ErrOIDCIdentityConflict    = errors.New("oidc identity conflict")
-	ErrStaleRevision           = errors.New("stale host revision")
-	ErrQueueFull               = errors.New("analysis queue full")
-	ErrTokenExpired            = errors.New("token expired")
-	ErrTokenAlreadyRevoked     = errors.New("token already revoked")
-	ErrOAuthClientLimitReached = errors.New("dynamic oauth client limit reached")
+	ErrAlreadyInitialized        = errors.New("already initialized")
+	ErrOIDCUserNotProvisioned    = errors.New("oidc user not provisioned")
+	ErrOIDCIdentityConflict      = errors.New("oidc identity conflict")
+	ErrStaleRevision             = errors.New("stale host revision")
+	ErrAnalysisGenerationChanged = errors.New("host analysis generation changed")
+	ErrSuppressionStateChanged   = errors.New("suppression state changed")
+	ErrEvidenceExpired           = errors.New("snapshot evidence expired")
+	ErrQueueFull                 = errors.New("analysis queue full")
+	ErrTokenExpired              = errors.New("token expired")
+	ErrTokenAlreadyRevoked       = errors.New("token already revoked")
+	ErrOAuthClientLimitReached   = errors.New("dynamic oauth client limit reached")
 
 	ErrPairingCapacity       = errors.New("pending pairing capacity reached")
 	ErrRoleHasPendingInvites = errors.New("cannot expand role permissions while pending invitations exist")
@@ -345,6 +348,8 @@ type OIDCReconcileResult struct {
 type FindingFilter struct {
 	HostID        string
 	HostIDs       []string
+	RuleID        string
+	Fingerprints  []string
 	Severity      models.Severity
 	Status        models.FindingStatus
 	ExcludeStatus models.FindingStatus
@@ -456,6 +461,16 @@ type InlineSnapshotRecovery struct {
 	AllowMissingContainerPackages bool
 }
 
+type CommitAnalysisOptions struct {
+	ResolvedEvidencePatches      map[string]map[string]any
+	KnownActiveSuppressionFPs    map[string]struct{}
+	KnownActiveRiskAcceptanceIDs map[string]struct{}
+	EnforceSuppressionParity     bool
+	ExpectedCaseGeneration       *int64
+	EvidenceExpiry               time.Time
+	Now                          func() time.Time
+}
+
 type Store interface {
 	GetHostSnapshotSummaries(ctx context.Context, workspaceID string, hostIDs []string, includeSurface bool) (map[string]HostSnapshotSummary, error)
 	GetLatestSnapshotProjections(ctx context.Context, workspaceID string, hostIDs []string, kind SnapshotProjectionKind) (map[string]*models.Snapshot, error)
@@ -521,11 +536,11 @@ type Store interface {
 	RecordHostHeartbeatWithTokenConfirm(ctx context.Context, workspaceID, hostID string, at time.Time, agentVersion string, uptimeSeconds *int64, agentUptimeSeconds *int64, confirm AgentTokenConfirmation) (*models.Host, *AgentTokenConfirmResult, error)
 	AcceptSnapshotAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
 	AcceptSnapshotWithEvidenceAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int) (*models.Host, *models.AnalysisJob, error)
-	AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm AgentTokenConfirmation) (*models.Host, *models.AnalysisJob, *AgentTokenConfirmResult, error)
+	AcceptSnapshotWithEvidenceAndTokenConfirmAtomic(ctx context.Context, workspaceID string, host models.Host, snap models.Snapshot, drift []models.DriftEvent, fimFindings []models.Finding, evidenceMeta *models.SnapshotEvidenceMeta, enqueueJob bool, baseURL string, maxPending int, confirm AgentTokenConfirmation, opts ...CommitAnalysisOptions) (*models.Host, *models.AnalysisJob, *AgentTokenConfirmResult, error)
 	CommitHostAnalysisIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
 	CommitHostComplianceIfRevision(ctx context.Context, workspaceID, hostID string, expectedRevision int64, findings []models.Finding, now time.Time) ([]models.Finding, *models.Host, error)
-	CommitHostAnalysisWithOrigin(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
-	CommitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time) ([]models.Finding, *models.Host, error)
+	CommitHostAnalysisWithOrigin(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, findings []models.Finding, drift []models.DriftEvent, now time.Time, opts ...CommitAnalysisOptions) ([]models.Finding, *models.Host, error)
+	CommitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time, opts ...CommitAnalysisOptions) ([]models.Finding, *models.Host, error)
 	RecalculateHostPosture(ctx context.Context, workspaceID, hostID string, score int, counts models.SeverityCounts) error
 	RefreshHostPosture(ctx context.Context, workspaceID, hostID string) error
 	DeleteHost(ctx context.Context, workspaceID, hostID string) error
@@ -565,7 +580,7 @@ type Store interface {
 	GetFinding(ctx context.Context, workspaceID, findingID string) (*models.Finding, error)
 	GetFindingByFingerprint(ctx context.Context, workspaceID, fingerprint string) (*models.Finding, error)
 	ResolveFinding(ctx context.Context, workspaceID, findingID string, now time.Time) (*models.Finding, *models.Host, error)
-	ResolveStaleHostFindings(ctx context.Context, workspaceID, hostID string, expectedRevision int64, snapCollectedAt time.Time, findingIDs []string, maxLastSeen time.Time, now time.Time) (int64, *models.Host, error)
+	ResolveStaleHostFindings(ctx context.Context, workspaceID, hostID string, expectedRevision int64, snapCollectedAt time.Time, findingIDs []string, maxLastSeen time.Time, now time.Time, opts ...CommitAnalysisOptions) (int64, *models.Host, error)
 
 	// Suppressions
 	UpsertSuppression(ctx context.Context, sup models.Suppression) error

@@ -68,6 +68,27 @@ func hasEvidenceIssue(result EvidenceValidationResult, code string) bool {
 	return false
 }
 
+func TestCarriedInventoryCannotEstablishAuthority(t *testing.T) {
+	now := time.Now().UTC()
+	snap := validEvidenceSnapshot(now)
+	opts := validEvidenceOptions(now, now.Add(-3*time.Minute))
+	for _, detail := range []string{"", CarriedInventoryDetailPrefix, FormatCarriedInventoryDetail("older", now.Add(-time.Hour))} {
+		rep := snap.Facts.CollectorReports["packages"]
+		rep.Observation = &Observation{State: ObservationStateAbsent, SchemaVersion: CurrentObservationSchemaVersion, ObservedAt: &now, Detail: detail}
+		snap.Facts.CollectorReports["packages"] = rep
+		want := detail == ""
+		auth, reason := EvaluateCollectorAuthority(snap.Facts, "packages", CollectorAuthorityOptions{ReferenceNow: now})
+		if auth != want || (!want && reason != ObservationReasonStale) || snap.Facts.CollectorAuthoritative("packages") != want ||
+			snap.Facts.CollectorAuthoritativeAt("packages", now) != want || CanCloseFinding(*rep.Observation, true, true) != want {
+			t.Fatalf("detail %q: authority=%t reason=%s", detail, auth, reason)
+		}
+		result := ValidateSnapshotEvidence(snap, opts)
+		if hasEvidenceIssue(result, "inconsistent_collector_observation") == want || hasEvidenceIssue(result, "collector_not_authoritative") == want {
+			t.Fatalf("detail %q: validation=%+v", detail, result)
+		}
+	}
+}
+
 func validCryptoEvidenceFixture() *CryptoAssetEvidence {
 	return &CryptoAssetEvidence{
 		LoadedLibs: []LoadedCryptoLibrary{{

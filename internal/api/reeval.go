@@ -109,10 +109,12 @@ func (s *Server) ReevaluateAllWorkspaces(ctx context.Context) ([]models.Advisory
 }
 
 type advisorySnapshot struct {
-	host       models.Host
-	snapshot   *models.Snapshot
-	open       map[string]models.Finding
-	unresolved map[string]models.Finding
+	host              models.Host
+	snapshot          *models.Snapshot
+	open              map[string]models.Finding
+	unresolved        map[string]models.Finding
+	suppressedHistory map[string]models.Finding
+	caseGen           *int64
 }
 
 // acquireReevalLock serializes advisory refresh per workspace without blocking other workspaces.
@@ -208,12 +210,6 @@ func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
 		log.Printf("api: warning: loaded unsigned offline bundle %q without signature verification; configure --bundle-pubkey to enforce signed bundles", s.offlineBundlePath)
 	}
 	s.bundleMu.Lock()
-	if s.osvClient != nil {
-		s.osvClient.SetOfflineBundle(verified.Bundle, s.airgapMode || s.disableOSVNetwork)
-	}
-	if s.triage != nil {
-		s.triage.SetOfflineBundle(verified.Bundle)
-	}
 	s.bundleLoaded = true
 	s.bundleVerified = verified.Verified
 	s.bundleSHA256 = verified.BundleSHA256
@@ -221,6 +217,12 @@ func (s *Server) reloadOfflineBundleIfChanged() (bool, error) {
 	s.bundleSignedAt = verified.SignedAt
 	s.bundleExpiresAt = verified.ExpiresAt
 	s.bundleReloadGen++
+	if s.osvClient != nil {
+		s.osvClient.SetOfflineBundle(verified.Bundle, s.airgapMode || s.disableOSVNetwork)
+	}
+	if s.triage != nil {
+		s.triage.SetOfflineBundle(verified.Bundle)
+	}
 	s.bundleMu.Unlock()
 	s.recordBundleOutcome("")
 	return true, nil
@@ -298,6 +300,10 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 	if err != nil {
 		return res, "", err
 	}
+	supIdx, err := s.loadActiveSuppressionIndex(ctx, workspaceID, "", suppressions, now)
+	if err != nil {
+		return res, "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return res, "", err
 	}
@@ -331,8 +337,8 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 	}
 	afterHostID := ""
 	seenPackages := make(map[string]struct{})
+	incompleteRefreshKeys := make(map[string]bool)
 	epssCache := pass.epss
-	osvFailed := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return res, failureSummary, err
@@ -350,13 +356,32 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 			return res, failureSummary, err
 		}
 		var byHost map[string][]models.Finding
+		var caseGenByHost map[string]int64
 		if res.SkippedReason == "" {
+			caseGenByHost = make(map[string]int64, len(hosts))
+			for _, host := range hosts {
+				if snapshots[host.ID] == nil {
+					continue
+				}
+				cs, cerr := s.store.GetHostCaseState(ctx, workspaceID, host.ID)
+				if errors.Is(cerr, store.ErrNotFound) {
+					continue
+				}
+				if cerr != nil {
+					return res, failureSummary, cerr
+				}
+				caseGenByHost[host.ID] = cs.CaseGeneration
+			}
 			byHost, err = s.pageFindings(ctx, workspaceID, hosts, store.FindingFilter{ExcludeStatus: models.FindingStatusResolved})
 			if err != nil {
 				return res, failureSummary, err
 			}
 		}
 		loaded := make([]advisorySnapshot, 0, len(hosts))
+		var hostsNeedHistory []models.Host
+		var pageMissingFPs []string
+		var pageMissingSet map[string]struct{}
+		var hostMissingSet map[string]map[string]struct{}
 		for _, host := range hosts {
 			snap := snapshots[host.ID]
 			if snap == nil {
@@ -377,27 +402,106 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 					unresolved[f.Fingerprint] = f
 				}
 			}
-			loaded = append(loaded, advisorySnapshot{host: host, snapshot: snap, open: open, unresolved: unresolved})
+			if missing := supIdx.missingForHost(host.ID, unresolved); len(missing) > 0 {
+				hostsNeedHistory = append(hostsNeedHistory, host)
+				if pageMissingSet == nil {
+					pageMissingSet = make(map[string]struct{}, len(missing))
+					hostMissingSet = make(map[string]map[string]struct{})
+				}
+				hm := make(map[string]struct{}, len(missing))
+				for _, fp := range missing {
+					hm[fp] = struct{}{}
+					if _, dup := pageMissingSet[fp]; !dup {
+						pageMissingSet[fp] = struct{}{}
+						pageMissingFPs = append(pageMissingFPs, fp)
+					}
+				}
+				hostMissingSet[host.ID] = hm
+			}
+			var hostCaseGen *int64
+			if g, ok := caseGenByHost[host.ID]; ok {
+				cg := g
+				hostCaseGen = &cg
+			}
+			loaded = append(loaded, advisorySnapshot{host: host, snapshot: snap, open: open, unresolved: unresolved, caseGen: hostCaseGen})
+		}
+		if len(hostsNeedHistory) > 0 && len(pageMissingFPs) > 0 {
+			resolvedByHost, err := s.pageFindings(ctx, workspaceID, hostsNeedHistory, store.FindingFilter{
+				Status:       models.FindingStatusResolved,
+				Fingerprints: pageMissingFPs,
+			})
+			if err != nil {
+				return res, failureSummary, err
+			}
+			for i := range loaded {
+				want := hostMissingSet[loaded[i].host.ID]
+				if len(want) == 0 {
+					continue
+				}
+				for _, f := range resolvedByHost[loaded[i].host.ID] {
+					if f.RuleID != analyzer.RuleCVEPackage && f.RuleID != analyzer.RuleToxicPublicService {
+						continue
+					}
+					if _, ok := want[f.Fingerprint]; !ok {
+						continue
+					}
+					if loaded[i].suppressedHistory == nil {
+						loaded[i].suppressedHistory = make(map[string]models.Finding)
+					}
+					loaded[i].suppressedHistory[f.Fingerprint] = f
+				}
+			}
 		}
 		if len(loaded) == 0 {
 			continue
 		}
-		packages := refreshPackages(loaded, seenPackages)
+		packages := refreshPackages(loaded, seenPackages, s.now().UTC())
 		if s.osvClient != nil && policy.EnableOSV && (!s.disableOSVNetwork || s.offlineBundlePath != "") && len(packages) > 0 {
-			if _, err := s.osvClient.RefreshBatch(passCtx, packages); err != nil {
+			if _, refreshReport, err := s.osvClient.RefreshBatchReport(passCtx, packages); err != nil || refreshReport.Incomplete() {
+				if len(refreshReport.IncompleteKeys) > 0 && !refreshReport.BundleExpired {
+					for k := range refreshReport.IncompleteKeys {
+						incompleteRefreshKeys[k] = true
+					}
+					if succeeded := len(packages) - len(refreshReport.IncompleteKeys); succeeded > 0 {
+						res.PackagesQueried += succeeded
+					}
+				} else {
+					for _, pkg := range packages {
+						incompleteRefreshKeys[analyzer.OSVPackageCacheKey(pkg)] = true
+					}
+				}
 				if ctx.Err() == nil {
 					recordFailure("OSV refresh failed")
 				}
-				log.Printf("api: advisory reeval OSV refresh: %v", err)
-				osvFailed = true
+				if err != nil {
+					log.Printf("api: advisory reeval OSV refresh: %v", err)
+				}
 			} else {
 				res.PackagesQueried += len(packages)
 			}
 		}
 
 		type analyzedHost struct {
-			item     advisorySnapshot
-			analyzed analyzer.AnalysisResult
+			item              advisorySnapshot
+			rawAnalyzed       analyzer.AnalysisResult
+			analyzed          analyzer.AnalysisResult
+			hostOSVFailed     bool
+			hostRefreshFailed bool
+			hostIncomplete    map[string]struct{}
+			hostKernelRefresh bool
+			knownSupFPs       map[string]struct{}
+			knownRA           map[string]struct{}
+			minSupExp         time.Time
+			analyzedAt        time.Time
+			nextEvidenceExp   time.Time
+		}
+		evalNow := s.now().UTC()
+		if !evalNow.Equal(now) {
+			now = evalNow
+			supIdx, err = s.loadActiveSuppressionIndex(ctx, workspaceID, "", suppressions, now)
+			if err != nil {
+				return res, failureSummary, err
+			}
 		}
 		analyzedHosts := make([]analyzedHost, len(loaded))
 		workers := min(len(loaded), 4, max(2, runtime.NumCPU()))
@@ -408,7 +512,8 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 				defer wg.Done()
 				for i := w; i < len(loaded) && ctx.Err() == nil; i += workers {
 					item := loaded[i]
-					analyzedHosts[i] = analyzedHost{item: item, analyzed: s.analyzer.AnalyzeWithOptions(passCtx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, ReferenceNow: item.snapshot.CreatedAt})}
+					raw := s.analyzer.AnalyzeWithOptions(passCtx, workspaceID, item.host, *item.snapshot, nil, *policy, suppressions, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, ReferenceNow: now, IngestReferenceNow: item.snapshot.CreatedAt})
+					analyzedHosts[i] = analyzedHost{item: item, rawAnalyzed: raw}
 				}
 			}()
 		}
@@ -418,21 +523,86 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 		}
 		cveSet := make(map[string]struct{})
 		for i, entry := range analyzedHosts {
-			item, analyzed := entry.item, entry.analyzed
-			if analyzed.OSVFailed && ctx.Err() == nil {
+			item, raw := entry.item, entry.rawAnalyzed
+			if raw.OSVFailed && ctx.Err() == nil {
 				recordFailure("OSV lookup failed")
 			}
+			hostRefreshFailed := false
+			hostKernelRefreshFailed := false
+			var hostIncomplete map[string]struct{}
+			if len(incompleteRefreshKeys) > 0 {
+				hostQueryPkgs, hostKernelAssessment, hostKernelAlias := analyzer.OSVPackagesForSnapshot(item.host, *item.snapshot, now, nil)
+				runningKernelEco := ""
+				if hostKernelAssessment.RunningPackage != nil {
+					normRun := analyzer.NormalizePackagesForOSV([]models.PackageInfo{*hostKernelAssessment.RunningPackage}, item.host, item.snapshot.Facts)
+					if len(normRun) > 0 {
+						runningKernelEco = analyzer.EffectiveOSVEcosystem(normRun[0])
+					}
+				}
+				for _, pkg := range hostQueryPkgs {
+					if !analyzer.OSVQueryEligible(pkg) {
+						continue
+					}
+					cacheKey := analyzer.OSVPackageCacheKey(pkg)
+					if incompleteRefreshKeys[cacheKey] {
+						hostRefreshFailed = true
+						if hostIncomplete == nil {
+							hostIncomplete = make(map[string]struct{})
+						}
+						hostIncomplete[cacheKey] = struct{}{}
+						pkgEco := analyzer.EffectiveOSVEcosystem(pkg)
+						if hostKernelAssessment.RunningPackage != nil &&
+							strings.EqualFold(pkg.Name, hostKernelAssessment.RunningPackage.Name) &&
+							pkg.Version == hostKernelAssessment.RunningPackage.Version &&
+							strings.EqualFold(pkgEco, runningKernelEco) {
+							hostKernelRefreshFailed = true
+						}
+						if aliasPkg, ok := hostKernelAlias[pkg.Name+"@"+pkg.Version]; ok &&
+							strings.EqualFold(pkgEco, analyzer.EffectiveOSVEcosystem(aliasPkg)) {
+							hostIncomplete[analyzer.OSVPackageCacheKey(aliasPkg)] = struct{}{}
+							hostKernelRefreshFailed = true
+						}
+					}
+				}
+				if len(hostIncomplete) > 0 && (!raw.OSVFailed || len(raw.IncompleteOSVPackages) > 0) {
+					if raw.IncompleteOSVPackages == nil {
+						raw.IncompleteOSVPackages = make(map[string]struct{}, len(hostIncomplete))
+					}
+					for k := range hostIncomplete {
+						raw.IncompleteOSVPackages[k] = struct{}{}
+					}
+				}
+			}
+			hostOSVFailed := raw.OSVFailed || hostRefreshFailed
+			analyzed := cloneAnalysisResultForReconcile(raw)
+			s.stampLocalAdvisoryEvidence(analyzed.Findings)
+			knownSnaps := map[string]legacySnapshotInventory{
+				item.snapshot.ID: {packages: item.snapshot.Facts.Packages, distro: item.snapshot.Facts.Host.Distro, distroVersion: item.snapshot.Facts.Host.DistroVersion},
+			}
+			itemSnapPkgs, itemSnapDistros, err := s.loadLegacyFindingSnapshotPackages(ctx, workspaceID, knownSnaps, item.unresolved, item.suppressedHistory)
+			if err != nil {
+				return res, failureSummary, err
+			}
 			analyzer.CarryForwardUnverifiedFindingsWithOptions(&analyzed, item.snapshot.Facts, item.unresolved, analyzer.CarryForwardOptions{
-				Host:                 item.host,
-				IncludeFIMTransition: true,
-				OSVFailed:            osvFailed || analyzed.OSVFailed,
-				OSVEvaluated:         analyzed.OSVEvaluated,
-				KernelQuerySucceeded: analyzed.KernelQuerySucceeded,
-				ReferenceNow:         item.snapshot.CreatedAt,
-				CheckFreshness:       snapshotRequiresEvidenceAuthority(item.snapshot.Facts),
-				Suppressions:         suppressions,
-				ApplySuppressions:    true,
-				SuppressionNow:       now,
+				Host:                   item.host,
+				IncludeFIMTransition:   true,
+				OSVFailed:              hostOSVFailed,
+				OSVEvaluated:           analyzed.OSVEvaluated,
+				OSVUnavailable:         analyzed.OSVUnavailable,
+				KernelQuerySucceeded:   analyzed.KernelQuerySucceeded && !hostKernelRefreshFailed,
+				ReferenceNow:           now,
+				IngestReferenceNow:     item.snapshot.CreatedAt,
+				CheckFreshness:         snapshotRequiresEvidenceAuthority(item.snapshot.Facts),
+				Suppressions:           suppressions,
+				ApplySuppressions:      true,
+				SuppressionNow:         now,
+				SuppressedHistory:      item.suppressedHistory,
+				PreviousPackages:       item.snapshot.Facts.Packages,
+				PreviousSnapshotID:     item.snapshot.ID,
+				PreviousDistroVersion:  item.snapshot.Facts.Host.DistroVersion,
+				SnapshotPackages:       itemSnapPkgs,
+				SnapshotDistroVersions: itemSnapDistros,
+				SnapshotDistros:        legacySnapshotDistros(knownSnaps),
 			})
 			for _, finding := range analyzed.Findings {
 				for _, cve := range findingCVEIDsForRefresh(finding) {
@@ -441,7 +611,17 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 					}
 				}
 			}
+			analyzedHosts[i].rawAnalyzed = raw
 			analyzedHosts[i].analyzed = analyzed
+			analyzedHosts[i].hostOSVFailed = hostOSVFailed
+			analyzedHosts[i].hostRefreshFailed = hostRefreshFailed
+			analyzedHosts[i].hostIncomplete = hostIncomplete
+			analyzedHosts[i].hostKernelRefresh = hostKernelRefreshFailed
+			analyzedHosts[i].knownSupFPs = supIdx.allForHost(item.host.ID)
+			analyzedHosts[i].knownRA = supIdx.allRiskAcceptanceIDsForHost(item.host.ID)
+			analyzedHosts[i].minSupExp = supIdx.earliestExpiryForHost(item.host.ID)
+			analyzedHosts[i].analyzedAt = now
+			analyzedHosts[i].nextEvidenceExp = earliestSnapshotEvidenceExpiry(item.snapshot, now)
 		}
 
 		cveIDs := make([]string, 0, len(cveSet))
@@ -479,14 +659,271 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 				continue
 			}
 			host := *currentHost
-			s.stampAdvisoryEvidence(entry.analyzed.Findings, epssCache)
-			preservePriorAdvisoryEvidence(entry.analyzed.Findings, entry.item.open)
-
-			if err := ctx.Err(); err != nil {
-				unlockHost()
-				return res, failureSummary, err
+			var (
+				persisted   []models.Finding
+				updatedHost *models.Host
+			)
+			reconcileEntry := func(reanalyze bool) error {
+				freshHost, rerr := s.store.GetHost(ctx, workspaceID, entry.item.host.ID)
+				if rerr != nil {
+					return rerr
+				}
+				if freshHost.Revision != entry.item.host.Revision {
+					return store.ErrStaleRevision
+				}
+				caseState, rerr := s.store.GetHostCaseState(ctx, workspaceID, entry.item.host.ID)
+				if rerr != nil {
+					return rerr
+				}
+				freshCaseGen := caseState.CaseGeneration
+				if !reanalyze && entry.item.caseGen != nil && freshCaseGen != *entry.item.caseGen {
+					reanalyze = true
+				}
+				freshSups, rerr := s.store.ListSuppressions(ctx, workspaceID)
+				if rerr != nil {
+					return rerr
+				}
+				freshExisting, rerr := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{HostID: entry.item.host.ID, ExcludeStatus: models.FindingStatusResolved})
+				if rerr != nil {
+					return rerr
+				}
+				if reanalyze {
+					freshPolicy, perr := s.loadWorkspacePolicy(ctx, workspaceID)
+					if perr != nil {
+						return perr
+					}
+					reanalyzeNow := s.now().UTC()
+					raw := s.analyzer.AnalyzeWithOptions(passCtx, workspaceID, *freshHost, *entry.item.snapshot, nil, *freshPolicy, freshSups, analyzer.AnalyzeOptions{SkipAttackSurface: true, SkipDrift: true, ReferenceNow: reanalyzeNow, IngestReferenceNow: entry.item.snapshot.CreatedAt})
+					if raw.OSVFailed && ctx.Err() == nil {
+						recordFailure("OSV lookup failed")
+					}
+					if len(entry.hostIncomplete) > 0 && (!raw.OSVFailed || len(raw.IncompleteOSVPackages) > 0) {
+						if raw.IncompleteOSVPackages == nil {
+							raw.IncompleteOSVPackages = make(map[string]struct{}, len(entry.hostIncomplete))
+						}
+						for k := range entry.hostIncomplete {
+							raw.IncompleteOSVPackages[k] = struct{}{}
+						}
+					}
+					entry.item.host = *freshHost
+					entry.rawAnalyzed = raw
+					entry.hostOSVFailed = raw.OSVFailed || entry.hostRefreshFailed
+					entry.item.caseGen = &freshCaseGen
+					entry.analyzedAt = reanalyzeNow
+					entry.nextEvidenceExp = earliestSnapshotEvidenceExpiry(entry.item.snapshot, reanalyzeNow)
+				}
+				freshOpen := make(map[string]models.Finding, len(freshExisting))
+				freshUnresolved := make(map[string]models.Finding, len(freshExisting))
+				for _, f := range freshExisting {
+					switch f.Status {
+					case models.FindingStatusOpen:
+						freshOpen[f.Fingerprint] = f
+						freshUnresolved[f.Fingerprint] = f
+					case models.FindingStatusSuppressed:
+						freshUnresolved[f.Fingerprint] = f
+					}
+				}
+				loadNow := s.now().UTC()
+				freshSupIdx, rerr := s.loadActiveSuppressionIndex(ctx, workspaceID, entry.item.host.ID, freshSups, loadNow)
+				if rerr != nil {
+					return rerr
+				}
+				var freshSupHist map[string]models.Finding
+				if missing := freshSupIdx.missingForHost(entry.item.host.ID, freshUnresolved); len(missing) > 0 {
+					resolved, rerr := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{
+						HostID:       entry.item.host.ID,
+						Status:       models.FindingStatusResolved,
+						Fingerprints: missing,
+					})
+					if rerr != nil {
+						return rerr
+					}
+					for _, f := range resolved {
+						if f.RuleID != analyzer.RuleCVEPackage && f.RuleID != analyzer.RuleToxicPublicService {
+							continue
+						}
+						if freshSupHist == nil {
+							freshSupHist = make(map[string]models.Finding, len(resolved))
+						}
+						freshSupHist[f.Fingerprint] = f
+					}
+				}
+				knownSnaps := map[string]legacySnapshotInventory{
+					entry.item.snapshot.ID: {packages: entry.item.snapshot.Facts.Packages, distro: entry.item.snapshot.Facts.Host.Distro, distroVersion: entry.item.snapshot.Facts.Host.DistroVersion},
+				}
+				freshSnapPkgs, freshSnapDistros, rerr := s.loadLegacyFindingSnapshotPackages(ctx, workspaceID, knownSnaps, freshUnresolved, freshSupHist)
+				if rerr != nil {
+					return rerr
+				}
+				reconcileNow := s.now().UTC()
+				if minExp := freshSupIdx.earliestExpiryForHost(entry.item.host.ID); !minExp.IsZero() && !reconcileNow.Before(minExp) {
+					freshSups, rerr = s.store.ListSuppressions(ctx, workspaceID)
+					if rerr != nil {
+						return rerr
+					}
+					freshSupIdx, rerr = s.loadActiveSuppressionIndex(ctx, workspaceID, entry.item.host.ID, freshSups, reconcileNow)
+					if rerr != nil {
+						return rerr
+					}
+					if len(freshSupHist) > 0 {
+						activeFPs := freshSupIdx.allForHost(entry.item.host.ID)
+						for fp := range freshSupHist {
+							if _, ok := activeFPs[fp]; !ok {
+								delete(freshSupHist, fp)
+							}
+						}
+					}
+					if missing := freshSupIdx.missingForHost(entry.item.host.ID, freshUnresolved); len(missing) > 0 {
+						var newMissing []string
+						for _, fp := range missing {
+							if _, already := freshSupHist[fp]; !already {
+								newMissing = append(newMissing, fp)
+							}
+						}
+						if len(newMissing) > 0 {
+							resolved, rerr := s.store.ListFindings(ctx, workspaceID, store.FindingFilter{
+								HostID:       entry.item.host.ID,
+								Status:       models.FindingStatusResolved,
+								Fingerprints: newMissing,
+							})
+							if rerr != nil {
+								return rerr
+							}
+							var newlyLoaded map[string]models.Finding
+							for _, f := range resolved {
+								if f.RuleID != analyzer.RuleCVEPackage && f.RuleID != analyzer.RuleToxicPublicService {
+									continue
+								}
+								if freshSupHist == nil {
+									freshSupHist = make(map[string]models.Finding, len(resolved))
+								}
+								if newlyLoaded == nil {
+									newlyLoaded = make(map[string]models.Finding, len(resolved))
+								}
+								freshSupHist[f.Fingerprint] = f
+								newlyLoaded[f.Fingerprint] = f
+							}
+							if len(newlyLoaded) > 0 {
+								extraPkgs, extraDistros, rerr := s.loadLegacyFindingSnapshotPackages(ctx, workspaceID, knownSnaps, newlyLoaded)
+								if rerr != nil {
+									return rerr
+								}
+								for sid, pkgs := range extraPkgs {
+									if freshSnapPkgs == nil {
+										freshSnapPkgs = make(map[string][]models.PackageInfo, len(extraPkgs))
+									}
+									freshSnapPkgs[sid] = pkgs
+								}
+								for sid, dv := range extraDistros {
+									if freshSnapDistros == nil {
+										freshSnapDistros = make(map[string]string, len(extraDistros))
+									}
+									freshSnapDistros[sid] = dv
+								}
+							}
+						}
+					}
+				}
+				reconciled := cloneAnalysisResultForReconcile(entry.rawAnalyzed)
+				s.stampLocalAdvisoryEvidence(reconciled.Findings)
+				analyzer.CarryForwardUnverifiedFindingsWithOptions(&reconciled, entry.item.snapshot.Facts, freshUnresolved, analyzer.CarryForwardOptions{
+					Host:                   entry.item.host,
+					IncludeFIMTransition:   true,
+					OSVFailed:              entry.hostOSVFailed,
+					OSVEvaluated:           reconciled.OSVEvaluated,
+					OSVUnavailable:         reconciled.OSVUnavailable,
+					KernelQuerySucceeded:   reconciled.KernelQuerySucceeded && !entry.hostKernelRefresh,
+					ReferenceNow:           reconcileNow,
+					IngestReferenceNow:     entry.item.snapshot.CreatedAt,
+					CheckFreshness:         snapshotRequiresEvidenceAuthority(entry.item.snapshot.Facts),
+					Suppressions:           freshSups,
+					ApplySuppressions:      true,
+					SuppressionNow:         reconcileNow,
+					SuppressedHistory:      freshSupHist,
+					PreviousPackages:       entry.item.snapshot.Facts.Packages,
+					PreviousSnapshotID:     entry.item.snapshot.ID,
+					PreviousDistroVersion:  entry.item.snapshot.Facts.Host.DistroVersion,
+					SnapshotPackages:       freshSnapPkgs,
+					SnapshotDistroVersions: freshSnapDistros,
+					SnapshotDistros:        legacySnapshotDistros(knownSnaps),
+				})
+				entry.item.open = freshOpen
+				entry.analyzed = reconciled
+				entry.knownSupFPs = freshSupIdx.allForHost(entry.item.host.ID)
+				entry.knownRA = freshSupIdx.allRiskAcceptanceIDsForHost(entry.item.host.ID)
+				entry.minSupExp = freshSupIdx.earliestExpiryForHost(entry.item.host.ID)
+				if reanalyze && s.triage != nil {
+					var missingCVEs []string
+					for _, finding := range reconciled.Findings {
+						for _, cve := range findingCVEIDsForRefresh(finding) {
+							if _, ok := epssCache[cve]; !ok {
+								missingCVEs = append(missingCVEs, cve)
+							}
+						}
+					}
+					if len(missingCVEs) > 0 {
+						sort.Strings(missingCVEs)
+						scores := s.triage.LookupEPSSBatch(ctx, missingCVEs, !s.airgapMode)
+						for _, id := range missingCVEs {
+							epssCache[id] = scores[id]
+						}
+					}
+				}
+				return nil
 			}
-			persisted, updatedHost, err := s.store.CommitHostAnalysisWithOrigin(ctx, workspaceID, entry.item.host.ID, entry.item.host.Revision, models.OriginAdvisory, "", entry.analyzed.Findings, nil, now)
+			for attempt := 0; attempt < 4; attempt++ {
+				commitNow := s.now().UTC()
+				evidenceExpired := !entry.nextEvidenceExp.IsZero() && commitNow.After(entry.nextEvidenceExp)
+				supExpired := !entry.minSupExp.IsZero() && !commitNow.Before(entry.minSupExp)
+				if evidenceExpired || supExpired {
+					if rerr := reconcileEntry(evidenceExpired); rerr != nil {
+						err = rerr
+						break
+					}
+					commitNow = s.now().UTC()
+					if !entry.nextEvidenceExp.IsZero() && commitNow.After(entry.nextEvidenceExp) {
+						if attempt < 3 {
+							continue
+						}
+						if rerr := reconcileEntry(true); rerr != nil {
+							err = rerr
+							break
+						}
+						commitNow = s.now().UTC()
+					}
+				}
+				s.stampAdvisoryEvidence(entry.analyzed.Findings, epssCache)
+				preservePriorAdvisoryEvidence(entry.analyzed.Findings, entry.item.open)
+				if err := ctx.Err(); err != nil {
+					unlockHost()
+					return res, failureSummary, err
+				}
+				persisted, updatedHost, err = s.store.CommitHostAnalysisWithOrigin(ctx, workspaceID, entry.item.host.ID, entry.item.host.Revision, models.OriginAdvisory, "", entry.analyzed.Findings, nil, commitNow, store.CommitAnalysisOptions{
+					ResolvedEvidencePatches:      entry.analyzed.ResolvedEvidencePatches,
+					KnownActiveSuppressionFPs:    entry.knownSupFPs,
+					KnownActiveRiskAcceptanceIDs: entry.knownRA,
+					EnforceSuppressionParity:     true,
+					ExpectedCaseGeneration:       entry.item.caseGen,
+					EvidenceExpiry:               entry.nextEvidenceExp,
+					Now:                          func() time.Time { return s.now().UTC() },
+				})
+				if (errors.Is(err, store.ErrAnalysisGenerationChanged) || errors.Is(err, store.ErrEvidenceExpired)) && attempt < 3 {
+					if rerr := reconcileEntry(true); rerr != nil {
+						err = rerr
+						break
+					}
+					continue
+				}
+				if !errors.Is(err, store.ErrSuppressionStateChanged) || attempt == 3 {
+					break
+				}
+				retryNow := s.now().UTC()
+				retryEvidenceExpired := !entry.nextEvidenceExp.IsZero() && retryNow.After(entry.nextEvidenceExp)
+				if rerr := reconcileEntry(retryEvidenceExpired); rerr != nil {
+					err = rerr
+					break
+				}
+			}
 			if errors.Is(err, store.ErrStaleRevision) || errors.Is(err, store.ErrNotFound) {
 				unlockHost()
 				continue
@@ -637,12 +1074,15 @@ func (s *Server) classifyAdvisoryFindings(previous map[string]models.Finding, pe
 	return dispatch
 }
 
-func refreshPackages(loaded []advisorySnapshot, seen map[string]struct{}) []models.PackageInfo {
+func refreshPackages(loaded []advisorySnapshot, seen map[string]struct{}, now time.Time) []models.PackageInfo {
 	out := make([]models.PackageInfo, 0)
 	for _, item := range loaded {
-		queryPackages, _, _ := analyzer.OSVPackagesForHostWithOptions(item.snapshot.Facts.Packages, item.host, item.snapshot.Facts, item.snapshot.CreatedAt, nil)
+		queryPackages, _, _ := analyzer.OSVPackagesForSnapshot(item.host, *item.snapshot, now, nil)
 		for _, pkg := range queryPackages {
-			key := strings.ToLower(pkg.Ecosystem) + "\x00" + strings.ToLower(pkg.Name) + "\x00" + pkg.Version
+			if !analyzer.OSVQueryEligible(pkg) {
+				continue
+			}
+			key := analyzer.OSVPackageCacheKey(pkg)
 			if _, ok := seen[key]; ok {
 				continue
 			}
@@ -654,7 +1094,10 @@ func refreshPackages(loaded []advisorySnapshot, seen map[string]struct{}) []mode
 		if out[i].Name != out[j].Name {
 			return out[i].Name < out[j].Name
 		}
-		return out[i].Version < out[j].Version
+		if out[i].Version != out[j].Version {
+			return out[i].Version < out[j].Version
+		}
+		return analyzer.EffectiveOSVEcosystem(out[i]) < analyzer.EffectiveOSVEcosystem(out[j])
 	})
 	return out
 }
@@ -871,4 +1314,51 @@ func (s *Server) handleAdvisoriesRefresh(w http.ResponseWriter, r *http.Request,
 		result.HostsEvaluated, result.PackagesQueried, result.NewFindings, result.KEVPromotions, result.EPSSSpikes)
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "advisories.refresh", "advisories", p.WorkspaceID, "success", detail)
 	writeJSON(w, http.StatusOK, result)
+}
+
+func earliestSnapshotEvidenceExpiry(snap *models.Snapshot, after time.Time) time.Time {
+	if snap == nil {
+		return time.Time{}
+	}
+	var earliest time.Time
+	consider := func(ts time.Time) {
+		if ts.IsZero() {
+			return
+		}
+		exp := ts.UTC().Add(models.DefaultMaxFreshnessAge)
+		if !after.IsZero() && exp.Before(after) {
+			return
+		}
+		if earliest.IsZero() || exp.Before(earliest) {
+			earliest = exp
+		}
+	}
+	consider(snap.CollectedAt)
+	consider(snap.CreatedAt)
+	for _, rep := range snap.Facts.CollectorReports {
+		consider(rep.CollectedAt)
+		consider(rep.StartedAt)
+		if rep.Observation != nil && rep.Observation.ObservedAt != nil {
+			consider(*rep.Observation.ObservedAt)
+		}
+	}
+	if snap.Facts.Host.KernelObservation != nil && snap.Facts.Host.KernelObservation.ObservedAt != nil {
+		consider(*snap.Facts.Host.KernelObservation.ObservedAt)
+	}
+	for _, entry := range snap.Facts.FIM {
+		if entry.Observation != nil && entry.Observation.ObservedAt != nil {
+			consider(*entry.Observation.ObservedAt)
+		}
+	}
+	for _, proc := range snap.Facts.Processes {
+		if proc.ExeObservation != nil && proc.ExeObservation.ObservedAt != nil {
+			consider(*proc.ExeObservation.ObservedAt)
+		}
+	}
+	for _, container := range snap.Facts.Docker.Containers {
+		if container.PreloadObservation != nil && container.PreloadObservation.ObservedAt != nil {
+			consider(*container.PreloadObservation.ObservedAt)
+		}
+	}
+	return earliest
 }

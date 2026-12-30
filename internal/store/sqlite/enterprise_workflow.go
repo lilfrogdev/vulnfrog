@@ -3272,9 +3272,13 @@ func loadActiveRiskAcceptances(ctx context.Context, q querier, workspaceID strin
 		return nil, nil
 	}
 	covRows, err := q.QueryContext(ctx,
-		`SELECT workspace_id, acceptance_id, fingerprint, host_id, cve_id, package_name, package_version, ecosystem, product_id
-		 FROM risk_acceptance_coverages WHERE workspace_id = ? ORDER BY acceptance_id ASC, fingerprint ASC, host_id ASC, cve_id ASC`,
-		workspaceID)
+		`SELECT c.workspace_id, c.acceptance_id, c.fingerprint, c.host_id, c.cve_id, c.package_name, c.package_version, c.ecosystem, c.product_id
+		 FROM risk_acceptances a
+		 CROSS JOIN risk_acceptance_coverages c
+		   ON c.workspace_id = a.workspace_id AND c.acceptance_id = a.id
+		 WHERE a.workspace_id = ? AND a.status = ? AND a.expires_at > ?
+		 ORDER BY c.acceptance_id ASC, c.fingerprint ASC, c.host_id ASC, c.cve_id ASC`,
+		workspaceID, string(models.RiskAcceptanceStatusActive), formatTime(now))
 	if err != nil {
 		return nil, err
 	}
@@ -4330,6 +4334,36 @@ func (s *SQLiteStore) ListWorkspaceRiskAcceptanceCoverages(ctx context.Context, 
 			return nil, err
 		}
 		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListActiveRiskAcceptanceFingerprints(ctx context.Context, workspaceID, hostID string, now time.Time) ([]store.ActiveRiskAcceptanceFingerprint, error) {
+	query := `SELECT a.id, a.target_type, a.target_value, a.host_id, c.host_id, c.fingerprint, a.expires_at
+		 FROM risk_acceptances a
+		 CROSS JOIN risk_acceptance_coverages c
+		   ON c.workspace_id = a.workspace_id AND c.acceptance_id = a.id
+		 WHERE a.workspace_id = ? AND a.status = ? AND a.expires_at > ?`
+	args := []any{workspaceID, string(models.RiskAcceptanceStatusActive), formatTime(now)}
+	if hostID != "" {
+		query += ` AND (a.host_id = '' OR a.host_id = ?) AND (c.host_id = '' OR c.host_id = ?)`
+		args = append(args, hostID, hostID)
+	}
+	rows, err := s.reader().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []store.ActiveRiskAcceptanceFingerprint{}
+	for rows.Next() {
+		var row store.ActiveRiskAcceptanceFingerprint
+		var targetType, expiresAt string
+		if err := rows.Scan(&row.AcceptanceID, &targetType, &row.TargetValue, &row.AccHostID, &row.CovHostID, &row.Fingerprint, &expiresAt); err != nil {
+			return nil, err
+		}
+		row.TargetType = models.RiskAcceptanceTargetType(targetType)
+		row.ExpiresAt = parseTime(expiresAt)
+		out = append(out, row)
 	}
 	return out, rows.Err()
 }

@@ -105,8 +105,8 @@ func evaluateProcessMasqueradeFindings(facts models.SnapshotFacts, host models.H
 	if observedAt.IsZero() {
 		observedAt = time.Now().UTC()
 	}
-	portsVerified := corroborationCollectorVerified(facts, "ports", refNow, carried)
-	hostPreloadVerified := authoritativeHostPreloadPresent(facts, refNow, carried)
+	portsVerified := corroborationCollectorVerified(facts, "ports", refNow, snap.CreatedAt, carried)
+	hostPreloadVerified := authoritativeHostPreloadPresent(facts, refNow, snap.CreatedAt, carried)
 
 	for _, proc := range facts.Processes {
 		if proc.StartTimeTicks == 0 || proc.ExeObservation == nil ||
@@ -114,7 +114,7 @@ func evaluateProcessMasqueradeFindings(facts models.SnapshotFacts, host models.H
 			strings.TrimSpace(proc.Exe) == "" {
 			continue
 		}
-		state, _ := models.EvaluateResourceObservation(proc.ExeObservation, refNow, models.DefaultMaxFreshnessAge, models.DefaultMaxClockSkew, true)
+		state, _ := observationAtBoth(proc.ExeObservation, refNow, snap.CreatedAt, true)
 		if state != models.ObservationStatePresent {
 			continue
 		}
@@ -455,25 +455,15 @@ func isUntrustedOrHiddenExePath(exe string) bool {
 	return !isTrustedSystemBinaryPath(cleaned)
 }
 
-func corroborationCollectorVerified(facts models.SnapshotFacts, collector string, refNow time.Time, carried map[string]bool) bool {
+func corroborationCollectorVerified(facts models.SnapshotFacts, collector string, refNow, ingestNow time.Time, carried map[string]bool) bool {
 	if carried != nil && carried[collector] {
 		return false
 	}
-	rep, hasRep := facts.RawCollectorReport(collector)
-	strict := facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion ||
-		(hasRep && rep.Observation != nil)
-	if strict {
-		ok, _ := models.EvaluateCollectorAuthority(facts, collector, models.CollectorAuthorityOptions{
-			ReferenceNow:      refNow,
-			RequireRawReport:  true,
-			CarriedCollectors: carried,
-		})
-		return ok
+	if facts.EvidenceSchemaVersion == 0 && len(facts.CollectorReports) == 0 {
+		return facts.CollectorAuthoritative(collector)
 	}
-	if hasRep && rep.Truncated {
-		return false
-	}
-	return facts.CollectorAuthoritative(collector)
+	return facts.CollectorAuthoritativeAt(collector, refNow) &&
+		(ingestNow.IsZero() || ingestNow.Equal(refNow) || facts.CollectorAuthoritativeAt(collector, ingestNow))
 }
 
 func masqueradeCorroborators(proc models.ProcessInfo, facts models.SnapshotFacts, exe, exeBase string, exeDeleted, exeMemfd, portsVerified, hostPreloadVerified bool) []string {
@@ -556,25 +546,11 @@ func hostPreloadCorroborates(proc models.ProcessInfo, hostPreloadVerified bool) 
 	return true
 }
 
-func authoritativeHostPreloadPresent(facts models.SnapshotFacts, refNow time.Time, carried map[string]bool) bool {
-	if carried != nil && carried["fim"] {
+func authoritativeHostPreloadPresent(facts models.SnapshotFacts, refNow, ingestNow time.Time, carried map[string]bool) bool {
+	if !corroborationCollectorVerified(facts, "fim", refNow, ingestNow, carried) {
 		return false
 	}
 	legacy := facts.EvidenceSchemaVersion == 0 && len(facts.CollectorReports) == 0
-	if legacy {
-		if !facts.CollectorAuthoritative("fim") {
-			return false
-		}
-	} else {
-		ok, _ := models.EvaluateCollectorAuthority(facts, "fim", models.CollectorAuthorityOptions{
-			ReferenceNow:      refNow,
-			RequireRawReport:  true,
-			CarriedCollectors: carried,
-		})
-		if !ok {
-			return false
-		}
-	}
 	entry, ok := fimEntryMap(facts.FIM)[ldSoPreloadPath]
 	if !ok || !entry.Exists {
 		return false
@@ -582,6 +558,6 @@ func authoritativeHostPreloadPresent(facts models.SnapshotFacts, refNow time.Tim
 	if entry.Observation == nil {
 		return legacy
 	}
-	state, reason := models.EvaluateResourceObservation(entry.Observation, refNow, models.DefaultMaxFreshnessAge, models.DefaultMaxClockSkew, !legacy)
+	state, reason := observationAtBoth(entry.Observation, refNow, ingestNow, !legacy)
 	return state == models.ObservationStatePresent && reason == ""
 }

@@ -2556,7 +2556,7 @@ func TestRPMDistroEcosystemAndVEXMatching(t *testing.T) {
 		"rocky":     "Rocky Linux",
 		"almalinux": "AlmaLinux",
 		"sles":      "SUSE",
-		"opensuse":  "SUSE",
+		"opensuse":  "openSUSE",
 		"suse":      "SUSE",
 		"amzn":      "Amazon Linux",
 		"ol":        "Oracle Linux",
@@ -3052,6 +3052,84 @@ func TestCredentialAuthorityIsolationAndNormalization(t *testing.T) {
 	}
 	if got, _ := realmAuth.Load().(string); got != "" {
 		t.Fatalf("host-only credentials leaked to port-qualified registry: %q", got)
+	}
+}
+
+func TestR102VEXValidatesCompleteProductBeforeSuppression(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("d", 64)
+	pkg := ImagePackage{Name: "widget", Ecosystem: "Oracle Linux:9", Version: "1.0", Arch: "amd64"}
+	matches := func(product string) bool {
+		t.Helper()
+		quoted, err := json.Marshal(product)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc, err := ParseVEX([]byte(`{"statements":[{"vulnerability":"CVE-2026-10207","status":"fixed","products":[` + string(quoted) + `]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, ok := doc.match([]string{"CVE-2026-10207"}, digest, pkg)
+		return ok
+	}
+	for _, base := range []string{"pkg:oci/example/app@" + digest, "pkg:docker/app@" + digest, "pkg:rpm/ol/widget@1.0"} {
+		if !matches(base + "?%61rch=x86_64&architecture=amd64#src/lib") {
+			t.Errorf("valid product rejected: %s", base)
+		}
+		for _, suffix := range []string{
+			"?arch", "?=value", "?%20arch=amd64", "?arch%20=amd64",
+			"?%31bad=x", "?%zz=x", "?x=%zz", "?x=%00", "?x=raw space", "?x=a?b=c", "?x=1&%58=2",
+			"?arch=x86_64&architecture=arm64", "?epoch=-1", "#", "#a//b", "#%2e%2e", "#%ff", "#a?x=y",
+		} {
+			if matches(base + suffix) {
+				t.Errorf("invalid product suppressed finding: %s%s", base, suffix)
+			}
+		}
+	}
+	for _, prefix := range []string{"pkg:oci/@", "pkg:oci/a//b@", "pkg:oci/../app@", "pkg:oci/%zz@", "pkg:oci/app@tag@", "pkg:npm/app@", "pkg:oci/bad name@", "pkg:oci/a\npp@", "registry.example//app@", "@@"} {
+		if matches(prefix + digest) {
+			t.Errorf("invalid image product matched via digest: %s", prefix)
+		}
+	}
+	base := "pkg:oci/app@" + digest + "?x="
+	if matches(base + strings.Repeat("a", 2048-len(base)) + "&x=b") {
+		t.Fatal("oversized product was truncated into a valid match")
+	}
+	for _, product := range []string{"registry.example/app@" + digest, digest, "@" + digest, "pkg:oci/app@sha256%3A" + strings.TrimPrefix(digest, "sha256:")} {
+		if !matches(product) {
+			t.Errorf("valid image reference or digest rejected: %s", product)
+		}
+	}
+}
+
+func TestR102VEXArchitectureAndDistroAliases(t *testing.T) {
+	for _, tc := range []struct{ token, eco, release, arch, alias string }{
+		{"sles-sap", "SUSE", "15.5", "armhf", "armv7l"},
+		{"opensuse-leap", "openSUSE", "15.6", "i486", "x86"},
+		{"opensuse-tumbleweed", "openSUSE", "20260101", "i586", "386"},
+		{"centos-stream", "CentOS", "9", "i686", "i386"},
+		{"amazon-linux", "Amazon Linux", "2023", "arm", "armv7"},
+		{"oracle-linux", "Oracle Linux", "9", "x64", "x86_64"},
+		{"rocky-linux", "Rocky Linux", "9", "aarch64", "arm64"},
+		{"alma-linux", "AlmaLinux", "9", "amd64", "x64"},
+	} {
+		t.Run(tc.token, func(t *testing.T) {
+			pkg := ImagePackage{Name: "widget", Ecosystem: tc.eco + ":" + tc.release, Arch: tc.arch, Version: "1:2.0"}
+			base := "pkg:rpm/" + tc.token + "/widget@2.0?epoch=01&arch=" + tc.alias + "&architecture=" + tc.arch + "&distro="
+			for _, suffix := range []string{"", "-" + tc.release, ":" + tc.release} {
+				if !productMatchesPURL(base+tc.token+suffix, pkg) {
+					t.Errorf("valid identity rejected: %s", base+tc.token+suffix)
+				}
+			}
+			for _, distro := range []string{tc.token + "-8", tc.token + "-9junk", tc.token + "--9", "fedora-42"} {
+				if productMatchesPURL(base+distro, pkg) {
+					t.Errorf("mismatched distro matched: %s", distro)
+				}
+			}
+			pkg.Arch = "s390x"
+			if productMatchesPURL(base+tc.token, pkg) {
+				t.Fatal("mismatched architecture matched")
+			}
+		})
 	}
 }
 
@@ -3788,5 +3866,1045 @@ func TestFinalPolishGenericRPMVEXAndEmptySQLiteSchema(t *testing.T) {
 	}
 	if rep.Complete {
 		t.Fatal("generic unknown-distro RPM package must mark report incomplete")
+	}
+
+	// R73 #1: Malformed inline OSV advisory with affected:[{}] must mark OCI scan partial/incomplete via QueryBatchReport.
+	malOSVSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{
+			"vulns": []map[string]any{{
+				"id":       "OSV-OCI-MAL",
+				"summary":  "malformed affected",
+				"affected": []map[string]any{{}},
+			}},
+		}}})
+	}))
+	defer malOSVSrv.Close()
+	malClient := analyzer.NewOSVClient(malOSVSrv.URL, malOSVSrv.Client())
+	malRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/app:1"}, []ImagePackage{{
+		Name:      "openssl",
+		Version:   "3.0.2",
+		Ecosystem: "Ubuntu:24.04",
+		Manager:   "dpkg",
+	}}, nil, ScanOptions{
+		OSV:   malClient,
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("EvaluatePackages malformed inline OSV: %v", err)
+	}
+	if malRep.Complete || !malRep.Partial {
+		t.Fatalf("malformed inline OSV OCI report = complete:%v partial:%v warnings:%v, want complete=false partial=true", malRep.Complete, malRep.Partial, malRep.Warnings)
+	}
+
+	// R76 #4: OCI hybrid bundle+live merge must reconcile ranges across canonical IDs and non-matching ranges in both directions.
+	for _, tc := range []struct {
+		name       string
+		bundleAdvs []models.TriageAdvisory
+		liveRanges []map[string]any
+	}{
+		{
+			name: "bundle [1,3)u[4,inf) + live [1,5)",
+			bundleAdvs: []models.TriageAdvisory{{
+				ID: "ghsa-oci-hyb", Severity: models.SeverityHigh,
+				AffectedPackages: []models.AdvisoryAffectedPackage{
+					{Name: "dupfix", Ecosystem: "Ubuntu:24.04", Introduced: "1", Fixed: "3"},
+					{Name: "dupfix", Ecosystem: "Ubuntu:24.04", Introduced: "4"},
+				},
+			}},
+			liveRanges: []map[string]any{{"type": "ECOSYSTEM", "events": []map[string]any{{"introduced": "1"}, {"fixed": "5"}}}},
+		},
+		{
+			name: "bundle [4,inf) + live [1,5)",
+			bundleAdvs: []models.TriageAdvisory{{
+				ID: "ghsa-oci-hyb", Severity: models.SeverityHigh,
+				AffectedPackages: []models.AdvisoryAffectedPackage{
+					{Name: "dupfix", Ecosystem: "Ubuntu:24.04", Introduced: "4"},
+				},
+			}},
+			liveRanges: []map[string]any{{"type": "ECOSYSTEM", "events": []map[string]any{{"introduced": "1"}, {"fixed": "5"}}}},
+		},
+		{
+			name: "bundle [1,5) + live [4,inf)",
+			bundleAdvs: []models.TriageAdvisory{{
+				ID: "ghsa-oci-hyb", Severity: models.SeverityHigh,
+				AffectedPackages: []models.AdvisoryAffectedPackage{
+					{Name: "dupfix", Ecosystem: "Ubuntu:24.04", Introduced: "1", Fixed: "5"},
+				},
+			}},
+			liveRanges: []map[string]any{{"type": "ECOSYSTEM", "events": []map[string]any{{"introduced": "4"}}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hybSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{
+					"vulns": []map[string]any{{
+						"id": "GHSA-OCI-HYB", "summary": "hybrid oci test",
+						"database_specific": map[string]any{"severity": "HIGH"},
+						"affected": []map[string]any{{
+							"package": map[string]any{"name": "dupfix", "ecosystem": "Ubuntu:24.04"},
+							"ranges":  tc.liveRanges,
+						}},
+					}},
+				}}})
+			}))
+			defer hybSrv.Close()
+			rawBundle, err := json.Marshal(analyzer.OfflineBundle{Advisories: tc.bundleAdvs})
+			if err != nil {
+				t.Fatalf("marshal bundle: %v", err)
+			}
+			bundle, err := analyzer.ParseOfflineBundle(rawBundle)
+			if err != nil {
+				t.Fatalf("ParseOfflineBundle: %v", err)
+			}
+			hybRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/hyb:1"}, []ImagePackage{{
+				Name:      "dupfix",
+				Version:   "2",
+				Ecosystem: "Ubuntu:24.04",
+				Manager:   "dpkg",
+			}}, nil, ScanOptions{
+				OfflineBundle: bundle,
+				OSV:           analyzer.NewOSVClient(hybSrv.URL, hybSrv.Client()),
+				IsKEV:         func(string) bool { return false },
+			})
+			if err != nil {
+				t.Fatalf("EvaluatePackages: %v", err)
+			}
+			if len(hybRep.Vulnerabilities) != 1 || hybRep.Vulnerabilities[0].FixedVersion != "" {
+				t.Fatalf("OCI hybrid %s vulns = %+v, want 1 vuln with FixedVersion=''", tc.name, hybRep.Vulnerabilities)
+			}
+		})
+	}
+
+	// R80 #4: OCI must consume positive PerPackage outcomes even when coarse map is empty and PackageKeyCollision=false.
+	r80PerPkgRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r80-perpkg:1"}, []ImagePackage{{
+		Name: "curl", Version: "8.5.0-2ubuntu10", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg",
+	}}, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true, PackageKeyCollision: false,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{{
+					Name: "curl", Version: "8.5.0-2ubuntu10", Arch: "amd64", Ecosystem: "Ubuntu:24.04",
+					Vulns: []analyzer.Vulnerability{{ID: "USN-R80-OCI4", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-8040"}}},
+				}},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R80 #4 OCI EvaluatePackages: %v", err)
+	}
+	if len(r80PerPkgRep.Vulnerabilities) != 1 || r80PerPkgRep.Vulnerabilities[0].VulnID != "USN-R80-OCI4" {
+		t.Fatalf("R80 #4 OCI PerPackage-only vulns = %+v, want USN-R80-OCI4", r80PerPkgRep.Vulnerabilities)
+	}
+
+	// R80 #7: OCI must preserve Source and Origin so linux-oracle with Source=linux-meta-oracle is filtered in both live and offline scans.
+	r80MetaPkg := []ImagePackage{{
+		Name: "linux-oracle", Version: "6.8.0-1010", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Source: "linux-meta-oracle",
+	}}
+	r80MetaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Queries []map[string]any `json:"queries"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Queries) > 0 {
+			t.Errorf("live OCI sent linux-meta-oracle package to OSV: %+v", req.Queries)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+	}))
+	defer r80MetaSrv.Close()
+	r80MetaLiveRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r80-meta:1"}, r80MetaPkg, nil, ScanOptions{
+		OSV:   analyzer.NewOSVClient(r80MetaSrv.URL, r80MetaSrv.Client()),
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil || len(r80MetaLiveRep.Vulnerabilities) != 0 {
+		t.Fatalf("R80 #7 live OCI linux-meta-oracle = (vulns=%+v, err=%v), want 0 vulns", r80MetaLiveRep.Vulnerabilities, err)
+	}
+	r80MetaBundleRaw, err := json.Marshal(analyzer.OfflineBundle{
+		Advisories: []models.TriageAdvisory{{
+			ID: "USN-R80-META", Severity: models.SeverityHigh,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "linux-oracle", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "9.0"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal r80 meta bundle: %v", err)
+	}
+	r80MetaBundle, err := analyzer.ParseOfflineBundle(r80MetaBundleRaw)
+	if err != nil {
+		t.Fatalf("ParseOfflineBundle r80 meta: %v", err)
+	}
+	r80MetaOffRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r80-meta:1"}, r80MetaPkg, nil, ScanOptions{
+		Offline: true, OfflineBundle: r80MetaBundle, IsKEV: func(string) bool { return false },
+	})
+	if err != nil || len(r80MetaOffRep.Vulnerabilities) != 0 {
+		t.Fatalf("R80 #7 offline OCI linux-meta-oracle = (vulns=%+v, err=%v), want 0 vulns", r80MetaOffRep.Vulnerabilities, err)
+	}
+
+	// R80 #8: Third-party deb (nodejs@20.11.1-1nodesource1) without bundle must mark OCI partial/incomplete in solo and mixed batches.
+	r80EmptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Queries []map[string]any `json:"queries"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		results := make([]map[string]any, len(req.Queries))
+		for i := range results {
+			results[i] = map[string]any{"vulns": []any{}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer r80EmptySrv.Close()
+	for _, tc := range []struct {
+		name string
+		pkgs []ImagePackage
+	}{
+		{
+			name: "solo-nodesource",
+			pkgs: []ImagePackage{{Name: "nodejs", Version: "20.11.1-1nodesource1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"}},
+		},
+		{
+			name: "mixed-nodesource",
+			pkgs: []ImagePackage{
+				{Name: "curl", Version: "7.88.1-10+deb12u5", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"},
+				{Name: "nodejs", Version: "20.11.1-1nodesource1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"},
+			},
+		},
+	} {
+		rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r80-" + tc.name + ":1"}, tc.pkgs, nil, ScanOptions{
+			OSV:   analyzer.NewOSVClient(r80EmptySrv.URL, r80EmptySrv.Client()),
+			IsKEV: func(string) bool { return false },
+		})
+		if err != nil {
+			t.Fatalf("R80 #8 %s EvaluatePackages: %v", tc.name, err)
+		}
+		if rep.Complete || !rep.Partial || len(rep.Warnings) == 0 {
+			t.Fatalf("R80 #8 %s = (complete=%v partial=%v warnings=%v), want partial with warning", tc.name, rep.Complete, rep.Partial, rep.Warnings)
+		}
+	}
+
+	// R81 #5: NodeSource nodejs with a Debian-only bundle must return partial/incomplete across offline, explicit hybrid, and embedded hybrid modes; unscoped bundle satisfies coverage.
+	r81DebOnlyRaw, err := json.Marshal(analyzer.OfflineBundle{
+		Advisories: []models.TriageAdvisory{{
+			ID: "DSA-R81-NODE-DEB", Severity: models.SeverityHigh,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "nodejs", Ecosystem: "Debian:12", Introduced: "0", Fixed: "20.12.0"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal r81 deb-only bundle: %v", err)
+	}
+	r81DebOnlyBundle, err := analyzer.ParseOfflineBundle(r81DebOnlyRaw)
+	if err != nil {
+		t.Fatalf("ParseOfflineBundle r81 deb-only: %v", err)
+	}
+	r81NodePkg := []ImagePackage{{Name: "nodejs", Version: "20.11.1-1nodesource1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"}}
+	r81EmbeddedClient := analyzer.NewOSVClient(r80EmptySrv.URL, r80EmptySrv.Client())
+	r81EmbeddedClient.SetOfflineBundle(r81DebOnlyBundle, false)
+	for _, tc := range []struct {
+		name string
+		opts ScanOptions
+	}{
+		{name: "offline-deb-only", opts: ScanOptions{Offline: true, OfflineBundle: r81DebOnlyBundle, IsKEV: func(string) bool { return false }}},
+		{name: "hybrid-explicit-deb-only", opts: ScanOptions{OfflineBundle: r81DebOnlyBundle, OSV: analyzer.NewOSVClient(r80EmptySrv.URL, r80EmptySrv.Client()), IsKEV: func(string) bool { return false }}},
+		{name: "hybrid-embedded-deb-only", opts: ScanOptions{OSV: r81EmbeddedClient, IsKEV: func(string) bool { return false }}},
+	} {
+		rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r81-" + tc.name + ":1"}, r81NodePkg, nil, tc.opts)
+		if err != nil {
+			t.Fatalf("R81 #5 %s EvaluatePackages: %v", tc.name, err)
+		}
+		if rep.Complete || !rep.Partial || len(rep.Warnings) == 0 {
+			t.Fatalf("R81 #5 %s = (complete=%v partial=%v warnings=%v), want partial with warning", tc.name, rep.Complete, rep.Partial, rep.Warnings)
+		}
+	}
+	r81UnscopedRaw, err := json.Marshal(analyzer.OfflineBundle{
+		Advisories: []models.TriageAdvisory{{
+			ID: "ADV-R81-NODE-UNSCOPED", Severity: models.SeverityHigh,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "nodejs", Ecosystem: "", Introduced: "0", Fixed: "20.12.0"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal r81 unscoped bundle: %v", err)
+	}
+	r81UnscopedBundle, err := analyzer.ParseOfflineBundle(r81UnscopedRaw)
+	if err != nil {
+		t.Fatalf("ParseOfflineBundle r81 unscoped: %v", err)
+	}
+	r81UnscopedRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r81-unscoped:1"}, r81NodePkg, nil, ScanOptions{
+		Offline: true, OfflineBundle: r81UnscopedBundle, IsKEV: func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R81 #5 unscoped EvaluatePackages: %v", err)
+	}
+	if !r81UnscopedRep.Complete || r81UnscopedRep.Partial || len(r81UnscopedRep.Vulnerabilities) != 1 {
+		t.Fatalf("R81 #5 unscoped bundle = (complete=%v partial=%v vulns=%d warnings=%v), want complete with 1 vuln", r81UnscopedRep.Complete, r81UnscopedRep.Partial, len(r81UnscopedRep.Vulnerabilities), r81UnscopedRep.Warnings)
+	}
+
+	// R85 #5: Embedded airgap empty or mismatched-distro bundle via ScanOptions.OSV must mark OCI scan partial/incomplete.
+	r85DebPkgs := []ImagePackage{{Name: "openssl", Version: "3.0.11-1~deb12u2", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"}}
+	for _, tc := range []struct {
+		name   string
+		bundle *analyzer.OfflineBundle
+	}{
+		{name: "empty-embedded-airgap", bundle: &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC()}},
+		{name: "ubuntu-embedded-airgap", bundle: &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC(), Advisories: []models.TriageAdvisory{{ID: "USN-R85-5", Severity: models.SeverityLow, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "curl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0"}}}}}},
+	} {
+		airgapClient := analyzer.NewOSVClient("http://127.0.0.1:1", nil)
+		airgapClient.SetOfflineBundle(tc.bundle, true)
+		rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r85-" + tc.name + ":1"}, r85DebPkgs, nil, ScanOptions{
+			OSV:   airgapClient,
+			IsKEV: func(string) bool { return false },
+		})
+		if err != nil {
+			t.Fatalf("R85 #5 %s EvaluatePackages: %v", tc.name, err)
+		}
+		if rep.Complete || !rep.Partial || len(rep.Warnings) == 0 {
+			t.Fatalf("R85 #5 %s = (complete=%v partial=%v warnings=%v), want partial with warning", tc.name, rep.Complete, rep.Partial, rep.Warnings)
+		}
+	}
+
+	// R85 #8a: Exact amd64 clean outcome must not mask an archless positive outcome.
+	r85ArchMaskRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r85-archmask:1"}, r85DebPkgs, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "openssl", Version: "3.0.11-1~deb12u2", Arch: "amd64", Ecosystem: "Debian:12"},
+					{Name: "openssl", Version: "3.0.11-1~deb12u2", Arch: "", Ecosystem: "Debian:12", Vulns: []analyzer.Vulnerability{{ID: "DSA-R85-8A", Severity: models.SeverityHigh}}},
+				},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R85 #8a EvaluatePackages: %v", err)
+	}
+	if len(r85ArchMaskRep.Vulnerabilities) != 1 || r85ArchMaskRep.Vulnerabilities[0].VulnID != "DSA-R85-8A" {
+		t.Fatalf("R85 #8a archless positive masked by clean amd64 outcome: %+v", r85ArchMaskRep.Vulnerabilities)
+	}
+
+	// R85 #8b: Unmatched positive in PerPackage and unconsumed residual coarse positive must mark OCI scan partial/incomplete.
+	for _, tc := range []struct {
+		name string
+		stub *ociStubBatchReporter
+	}{
+		{
+			name: "unmatched-perpkg-positive",
+			stub: &ociStubBatchReporter{
+				out: map[string][]analyzer.Vulnerability{},
+				report: analyzer.OSVBatchReport{
+					OSVEvaluated: true,
+					PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+						{Name: "openssl", Version: "3.0.11-1~deb12u2", Arch: "amd64", Ecosystem: "Debian:12"},
+						{Name: "otherpkg", Version: "1.0", Arch: "amd64", Ecosystem: "Debian:12", Vulns: []analyzer.Vulnerability{{ID: "DSA-R85-8B", Severity: models.SeverityHigh}}},
+					},
+				},
+			},
+		},
+		{
+			name: "residual-coarse-positive",
+			stub: &ociStubBatchReporter{
+				out: map[string][]analyzer.Vulnerability{
+					"openssl@3.0.11-1~deb12u2": {
+						{ID: "DSA-R85-8C1", Severity: models.SeverityHigh},
+						{ID: "DSA-R85-8C2", Severity: models.SeverityHigh},
+					},
+				},
+				report: analyzer.OSVBatchReport{
+					OSVEvaluated: true,
+					PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+						{Name: "openssl", Version: "3.0.11-1~deb12u2", Arch: "amd64", Ecosystem: "Debian:12", Vulns: []analyzer.Vulnerability{{ID: "DSA-R85-8C1", Severity: models.SeverityHigh}}},
+					},
+				},
+			},
+		},
+	} {
+		rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r85-" + tc.name + ":1"}, r85DebPkgs, nil, ScanOptions{
+			OSV:   tc.stub,
+			IsKEV: func(string) bool { return false },
+		})
+		if err != nil {
+			t.Fatalf("R85 #8b %s EvaluatePackages: %v", tc.name, err)
+		}
+		if rep.Complete || !rep.Partial || len(rep.Warnings) == 0 {
+			t.Fatalf("R85 #8b %s = (complete=%v partial=%v warnings=%v), want partial with warning", tc.name, rep.Complete, rep.Partial, rep.Warnings)
+		}
+	}
+
+	// R86 #10a: Explicit empty OfflineBundle + airgap OSVClient without embedded bundle must mark OCI scan partial/incomplete.
+	r86AirgapNoBundle := analyzer.NewOSVClient("http://127.0.0.1:1", nil)
+	r86AirgapNoBundle.SetOfflineBundle(nil, true)
+	r86EmptyExplicitRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r86-empty-explicit:1"}, r85DebPkgs, nil, ScanOptions{
+		OfflineBundle: &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC()},
+		OSV:           r86AirgapNoBundle,
+		IsKEV:         func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R86 #10a EvaluatePackages: %v", err)
+	}
+	if r86EmptyExplicitRep.Complete || !r86EmptyExplicitRep.Partial || len(r86EmptyExplicitRep.Warnings) == 0 {
+		t.Fatalf("R86 #10a explicit empty bundle + airgap OSV = (complete=%v partial=%v warnings=%v), want partial with warning", r86EmptyExplicitRep.Complete, r86EmptyExplicitRep.Partial, r86EmptyExplicitRep.Warnings)
+	}
+
+	// R86 #10b: Explicit broad "Debian" offline bundle must satisfy "Debian:12" image coverage without false partial warning.
+	r86BroadDebBundle := &analyzer.OfflineBundle{
+		GeneratedAt: time.Now().UTC(),
+		Advisories: []models.TriageAdvisory{{
+			ID: "DSA-R86-BROAD", Severity: models.SeverityLow,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "curl", Ecosystem: "Debian", Introduced: "0", Fixed: "1.0"}},
+		}},
+	}
+	r86BroadRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r86-broad-deb:1"}, r85DebPkgs, nil, ScanOptions{
+		Offline:       true,
+		OfflineBundle: r86BroadDebBundle,
+		IsKEV:         func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R86 #10b EvaluatePackages: %v", err)
+	}
+	if !r86BroadRep.Complete || r86BroadRep.Partial || len(r86BroadRep.Warnings) != 0 {
+		t.Fatalf("R86 #10b broad Debian bundle = (complete=%v partial=%v warnings=%v), want complete with zero warnings", r86BroadRep.Complete, r86BroadRep.Partial, r86BroadRep.Warnings)
+	}
+
+	// R87 #6: Rejected Ubuntu-only detailed positive must not reappear against Debian via duplicate coarse entry in OCI.
+	r87RejRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r87-rej:1"}, r85DebPkgs, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{
+				"openssl@3.0.11-1~deb12u2": {{ID: "USN-R87-6", Severity: models.SeverityHigh}},
+			},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "openssl", Version: "3.0.11-1~deb12u2", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Vulns: []analyzer.Vulnerability{{ID: "USN-R87-6", Severity: models.SeverityHigh}}},
+				},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R87 #6 EvaluatePackages: %v", err)
+	}
+	if len(r87RejRep.Vulnerabilities) != 0 || r87RejRep.Complete || !r87RejRep.Partial {
+		t.Fatalf("R87 #6 rejected Ubuntu positive leaked onto Debian or reported complete: vulns=%+v complete=%v partial=%v warnings=%v", r87RejRep.Vulnerabilities, r87RejRep.Complete, r87RejRep.Partial, r87RejRep.Warnings)
+	}
+
+	// R87 #9: Indexed CoversPackageEcosystem handles large bundles with matching ecosystem last without O(P*A) scan blowup.
+	r87LargeAdvs := make([]models.TriageAdvisory, 0, 2001)
+	for i := 0; i < 2000; i++ {
+		r87LargeAdvs = append(r87LargeAdvs, models.TriageAdvisory{
+			ID:               fmt.Sprintf("ADV-R87-UBU-%04d", i),
+			Severity:         models.SeverityLow,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: fmt.Sprintf("pkg-%04d", i), Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "1.0"}},
+		})
+	}
+	r87LargeAdvs = append(r87LargeAdvs, models.TriageAdvisory{
+		ID:               "DSA-R87-LAST",
+		Severity:         models.SeverityLow,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "curl", Ecosystem: "Debian:12", Introduced: "0", Fixed: "1.0"}},
+	})
+	r87LargePkgs := make([]ImagePackage, 0, 128)
+	for i := 0; i < 128; i++ {
+		r87LargePkgs = append(r87LargePkgs, ImagePackage{Name: fmt.Sprintf("debpkg-%03d", i), Version: "1.0", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"})
+	}
+	r87LargeRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r87-large:1"}, r87LargePkgs, nil, ScanOptions{
+		Offline:       true,
+		OfflineBundle: &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC(), Advisories: r87LargeAdvs},
+		IsKEV:         func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R87 #9 EvaluatePackages: %v", err)
+	}
+	if !r87LargeRep.Complete || r87LargeRep.Partial || len(r87LargeRep.Warnings) != 0 {
+		t.Fatalf("R87 #9 indexed large bundle = (complete=%v partial=%v warnings=%v), want complete", r87LargeRep.Complete, r87LargeRep.Partial, r87LargeRep.Warnings)
+	}
+
+	// R88 #6: Rejected Fedora 0:1-1 RPM positive must not reappear on Red Hat 9 via epochless coarse fallback in OCI.
+	r88RpmPkgs := []ImagePackage{{Name: "widget", Version: "1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"}}
+	r88R6Rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r88-rpm:1"}, r88RpmPkgs, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{"widget@1-1": {{ID: "FEDORA-R88-6", Severity: models.SeverityHigh}}},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "widget", Version: "0:1-1", Arch: "x86_64", Ecosystem: "Fedora:40", Vulns: []analyzer.Vulnerability{{ID: "FEDORA-R88-6", Severity: models.SeverityHigh}}},
+				},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R88 #6 EvaluatePackages: %v", err)
+	}
+	if len(r88R6Rep.Vulnerabilities) != 0 || r88R6Rep.Complete || !r88R6Rep.Partial {
+		t.Fatalf("R88 #6 rejected Fedora 0:-epoch leaked in OCI: vulns=%+v complete=%v partial=%v", r88R6Rep.Vulnerabilities, r88R6Rep.Complete, r88R6Rep.Partial)
+	}
+
+	// R88 #7: Rejected Ubuntu USN-8897 (alias CVE-2026-8897) must block coarse duplicate CVE-2026-8897 (alias USN-8897) in OCI.
+	r88R7Rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r88-alias:1"}, r85DebPkgs, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{
+				"openssl@3.0.11-1~deb12u2": {{ID: "CVE-2026-8897", Aliases: []string{"USN-8897"}, Severity: models.SeverityHigh}},
+			},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "openssl", Version: "3.0.11-1~deb12u2", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Vulns: []analyzer.Vulnerability{{ID: "USN-8897", Aliases: []string{"CVE-2026-8897"}, Severity: models.SeverityHigh}}},
+				},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R88 #7 EvaluatePackages: %v", err)
+	}
+	if len(r88R7Rep.Vulnerabilities) != 0 || r88R7Rep.Complete || !r88R7Rep.Partial {
+		t.Fatalf("R88 #7 rejected alias leaked in OCI: vulns=%+v complete=%v partial=%v", r88R7Rep.Vulnerabilities, r88R7Rep.Complete, r88R7Rep.Partial)
+	}
+
+	// R88 #11 & #12: Typed-nil direct OfflineBundle does not panic, and direct bundle matches multi-batch inventory cleanly using single index.
+	var r88TypedNil *analyzer.OfflineBundle
+	r88NilRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r88-nil:1"}, r85DebPkgs, nil, ScanOptions{
+		OSV:   r88TypedNil,
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R88 #11 EvaluatePackages: %v", err)
+	}
+	if r88NilRep.Complete || !r88NilRep.Partial {
+		t.Fatalf("R88 #11 typed-nil OSV bundle = (complete=%v partial=%v), want partial", r88NilRep.Complete, r88NilRep.Partial)
+	}
+	r88DirectAdvs := make([]models.TriageAdvisory, 0, 512)
+	r88DirectPkgs := make([]ImagePackage, 0, 256)
+	for i := 0; i < 256; i++ {
+		name := fmt.Sprintf("r88pkg-%03d", i)
+		r88DirectPkgs = append(r88DirectPkgs, ImagePackage{Name: name, Version: "1.0", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"})
+		r88DirectAdvs = append(r88DirectAdvs, models.TriageAdvisory{
+			ID:               fmt.Sprintf("DSA-R88-%03d", i),
+			Severity:         models.SeverityHigh,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: name, Ecosystem: "Debian:12", Introduced: "0", Fixed: "2.0"}},
+		})
+	}
+	r88DirectRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r88-direct:1"}, r88DirectPkgs, nil, ScanOptions{
+		Offline:       true,
+		OfflineBundle: &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC(), Advisories: r88DirectAdvs},
+		IsKEV:         func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("R88 #12 EvaluatePackages: %v", err)
+	}
+	if !r88DirectRep.Complete || r88DirectRep.Partial || len(r88DirectRep.Vulnerabilities) != 256 {
+		t.Fatalf("R88 #12 direct bundle = (complete=%v partial=%v vulns=%d), want (true, false, 256)", r88DirectRep.Complete, r88DirectRep.Partial, len(r88DirectRep.Vulnerabilities))
+	}
+
+	// R89 #7, #8, #9, #10: RPM 0:1-1 coarse duplicate stays complete; consumed Red Hat advisory does not duplicate onto Debian; blank-ecosystem ambiguity rejected; exact version case preserved.
+	r89R7Rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r89-rpm7:1"}, r88RpmPkgs, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{"widget@0:1-1": {{ID: "RHSA-R89-7", Severity: models.SeverityHigh}}},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "widget", Version: "1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R89-7", Severity: models.SeverityHigh}}},
+				},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil || !r89R7Rep.Complete || r89R7Rep.Partial || len(r89R7Rep.Vulnerabilities) != 1 {
+		t.Fatalf("R89 #7 RPM 0:1-1 coarse duplicate = (complete=%v partial=%v vulns=%d err=%v), want complete with 1", r89R7Rep.Complete, r89R7Rep.Partial, len(r89R7Rep.Vulnerabilities), err)
+	}
+	r89SibPkgs := []ImagePackage{
+		{Name: "widget", Version: "0:1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"},
+		{Name: "widget", Version: "1-1", Arch: "amd64", Ecosystem: "Debian:12", Manager: "dpkg"},
+	}
+	r89R8Rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r89-sib8:1"}, r89SibPkgs, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{"widget@1-1": {{ID: "RHSA-R89-8", Severity: models.SeverityHigh}}},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "widget", Version: "1-1", Ecosystem: "Red Hat:9", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R89-8", Severity: models.SeverityHigh}}},
+				},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil || !r89R8Rep.Complete || len(r89R8Rep.Vulnerabilities) != 1 || r89R8Rep.Vulnerabilities[0].Ecosystem != "Red Hat:9" {
+		t.Fatalf("R89 #8 consumed Red Hat advisory duplicated onto Debian: complete=%v vulns=%+v err=%v", r89R8Rep.Complete, r89R8Rep.Vulnerabilities, err)
+	}
+	r89R9Rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r89-blank9:1"}, r89SibPkgs, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true, PackageKeyCollision: false,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "widget", Version: "1-1", Ecosystem: "", Vulns: []analyzer.Vulnerability{{ID: "ADV-R89-9", Severity: models.SeverityHigh}}},
+				},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil || r89R9Rep.Complete || !r89R9Rep.Partial || len(r89R9Rep.Vulnerabilities) != 0 {
+		t.Fatalf("R89 #9 ambiguous blank-ecosystem outcome attributed in OCI: complete=%v partial=%v vulns=%+v err=%v", r89R9Rep.Complete, r89R9Rep.Partial, r89R9Rep.Vulnerabilities, err)
+	}
+	r89R10Rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r89-case10:1"}, []ImagePackage{{Name: "foo", Version: "1.0-RC1", Ecosystem: "npm", Manager: "npm"}}, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{"foo@1.0-rc1": {{ID: "GHSA-R89-10", Severity: models.SeverityHigh}}},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "foo", Version: "1.0-RC1", Ecosystem: "npm", Vulns: []analyzer.Vulnerability{{ID: "GHSA-R89-10", Severity: models.SeverityHigh}}},
+				},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil || r89R10Rep.Complete || !r89R10Rep.Partial {
+		t.Fatalf("R89 #10 lowercase residual version hidden by case-folding: complete=%v partial=%v err=%v", r89R10Rep.Complete, r89R10Rep.Partial, err)
+	}
+	// R90 #16: Detailed RPM RHSA-R90 for widget@0:1-1 must not leak onto Debian widget@1-1 via coarse fallback.
+	r90R16Rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r90-16:1"}, r89SibPkgs, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{"widget@1-1": {{ID: "RHSA-R90", Severity: models.SeverityHigh}}},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "widget", Version: "0:1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Vulns: []analyzer.Vulnerability{{ID: "RHSA-R90", Severity: models.SeverityHigh}}},
+				},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil || !r90R16Rep.Complete || len(r90R16Rep.Vulnerabilities) != 1 || r90R16Rep.Vulnerabilities[0].Ecosystem != "Red Hat:9" {
+		t.Fatalf("R90 #16 canonical RPM duplicate leaked onto Debian in OCI: complete=%v vulns=%+v err=%v", r90R16Rep.Complete, r90R16Rep.Vulnerabilities, err)
+	}
+
+	// R93 #25: OCI RPM reporter matching must preserve exact case across detailed, blank-ecosystem, and coarse outcomes.
+	r93RpmLower := []ImagePackage{{Name: "widget", Version: "1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"}}
+	r93UpperVuln := []analyzer.Vulnerability{{ID: "RHSA-R93-25", Severity: models.SeverityHigh}}
+	for _, tc := range []struct {
+		name     string
+		reporter *ociStubBatchReporter
+	}{
+		{"detailed", &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "Widget", Version: "1-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Vulns: r93UpperVuln},
+				},
+			},
+		}},
+		{"blank_eco", &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{
+					{Name: "Widget", Version: "1-1", Arch: "x86_64", Ecosystem: "", Vulns: r93UpperVuln},
+				},
+			},
+		}},
+		{"coarse", &ociStubBatchReporter{
+			out:    map[string][]analyzer.Vulnerability{"Widget@1-1": r93UpperVuln},
+			report: analyzer.OSVBatchReport{OSVEvaluated: true},
+		}},
+	} {
+		rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r93-25-" + tc.name + ":1"}, r93RpmLower, nil, ScanOptions{
+			OSV:   tc.reporter,
+			IsKEV: func(string) bool { return false },
+		})
+		if err != nil || rep.Complete || !rep.Partial || len(rep.Vulnerabilities) != 0 {
+			t.Fatalf("R93 #25 %s conflated Widget and widget in OCI: complete=%v partial=%v vulns=%+v err=%v", tc.name, rep.Complete, rep.Partial, rep.Vulnerabilities, err)
+		}
+	}
+
+	// R94 #12: Rejected Debian or blank-ecosystem wrong-arch detailed results must not reappear on Red Hat via coarse fallback while preserving RPM case.
+	r94RhelPkg := []ImagePackage{{Name: "widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"}}
+	for _, rejEco := range []string{"Debian:12", ""} {
+		rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r94-12:1"}, r94RhelPkg, nil, ScanOptions{
+			OSV: &ociStubBatchReporter{
+				out: map[string][]analyzer.Vulnerability{"widget@1.0-1": {{ID: "CVE-2026-9412", Severity: models.SeverityHigh}}},
+				report: analyzer.OSVBatchReport{
+					OSVEvaluated: true,
+					PerPackage: []analyzer.OSVPackageAdvisoryOutcome{{
+						Name: "widget", Version: "1.0-1", Arch: "arm64", Ecosystem: rejEco,
+						Vulns: []analyzer.Vulnerability{{ID: "CVE-2026-9412", Severity: models.SeverityHigh}},
+					}},
+				},
+			},
+			IsKEV: func(string) bool { return false },
+		})
+		if err != nil || len(rep.Vulnerabilities) != 0 || rep.Complete || !rep.Partial {
+			t.Fatalf("R94 #12 rejected eco=%q reappeared on Red Hat: complete=%v partial=%v vulns=%+v err=%v", rejEco, rep.Complete, rep.Partial, rep.Vulnerabilities, err)
+		}
+	}
+
+	// R94 #14: Equivalent distro alias Rocky:9 detailed outcome must match Rocky Linux:9 image package.
+	r94RockyPkg := []ImagePackage{{Name: "widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Rocky Linux:9", Manager: "rpm"}}
+	r94RockyRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r94-14:1"}, r94RockyPkg, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{"widget@1.0-1": {{ID: "RLSA-R94-14", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9414"}}}},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{{
+					Name: "widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Rocky:9",
+					Vulns: []analyzer.Vulnerability{{ID: "RLSA-R94-14", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9414"}}},
+				}},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil || !r94RockyRep.Complete || len(r94RockyRep.Vulnerabilities) != 1 {
+		t.Fatalf("R94 #14 Rocky:9 detailed outcome failed to match Rocky Linux:9 image: complete=%v vulns=%+v err=%v", r94RockyRep.Complete, r94RockyRep.Vulnerabilities, err)
+	}
+
+	// R95 #5 & #8: Wildcard lowercase widget bundle must not mark uppercase RPM Widget complete; OCI must separate openSUSE from SUSE and accept CentOS Stream.
+	r95WildB := &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC(), Advisories: []models.TriageAdvisory{{
+		ID: "ADV-R95-5", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "", Introduced: "0", Fixed: "2.0-1"}},
+	}}}
+	r95UpperRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r95-5:1"}, []ImagePackage{{Name: "Widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"}}, nil, ScanOptions{
+		OfflineBundle: r95WildB,
+		IsKEV:         func(string) bool { return false },
+	})
+	if err != nil || r95UpperRep.Complete || !r95UpperRep.Partial || len(r95UpperRep.Vulnerabilities) != 0 {
+		t.Fatalf("R95 #5 wildcard lowercase widget marked uppercase RPM Widget complete in OCI: complete=%v partial=%v vulns=%+v err=%v", r95UpperRep.Complete, r95UpperRep.Partial, r95UpperRep.Vulnerabilities, err)
+	}
+	if got := osvEcosystemName("openSUSE Leap:15.5"); got != "openSUSE:15.5" {
+		t.Fatalf("R95 #8 osvEcosystemName(openSUSE Leap:15.5) = %q, want openSUSE:15.5", got)
+	}
+	if got := osvEcosystemName("CentOS Stream:9"); got != "CentOS:9" {
+		t.Fatalf("R95 #8 osvEcosystemName(CentOS Stream:9) = %q, want CentOS:9", got)
+	}
+	r95CSRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r95-8:1"}, []ImagePackage{{Name: "widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "CentOS Stream:9", Manager: "rpm"}}, nil, ScanOptions{
+		OSV: &ociStubBatchReporter{
+			out: map[string][]analyzer.Vulnerability{"widget@1.0-1": {{ID: "CEBA-R95-8", Severity: models.SeverityHigh}}},
+			report: analyzer.OSVBatchReport{
+				OSVEvaluated: true,
+				PerPackage: []analyzer.OSVPackageAdvisoryOutcome{{
+					Name: "widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "CentOS:9",
+					Vulns: []analyzer.Vulnerability{{ID: "CEBA-R95-8", Severity: models.SeverityHigh}},
+				}},
+			},
+		},
+		IsKEV: func(string) bool { return false },
+	})
+	if err != nil || !r95CSRep.Complete || len(r95CSRep.Vulnerabilities) != 1 {
+		t.Fatalf("R95 #8 CentOS Stream:9 OCI evaluation failed: complete=%v vulns=%+v err=%v", r95CSRep.Complete, r95CSRep.Vulnerabilities, err)
+	}
+
+	// R96 #8: Unrecognized distro names sles-other and opensuse-other must NOT normalize to suse/opensuse or suppress matching findings.
+	if got := canonicalRPMDistro("sles-other"); got != "" {
+		t.Fatalf("R96 #8 canonicalRPMDistro(sles-other) = %q, want empty", got)
+	}
+	if got := canonicalRPMDistro("opensuse-other"); got != "" {
+		t.Fatalf("R96 #8 canonicalRPMDistro(opensuse-other) = %q, want empty", got)
+	}
+
+	// R98 #8: Oracle Linux:9 must NOT match a Red Hat:9-only offline bundle or report complete coverage in OCI.
+	r98RhelB := &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC(), Advisories: []models.TriageAdvisory{{
+		ID: "RHSA-R98-8", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "openssl", Ecosystem: "Red Hat:9", Introduced: "0", Fixed: "2.0-1"}},
+	}}}
+	r98OLRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/r98-ol:9"}, []ImagePackage{{Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Oracle Linux:9", Manager: "rpm"}}, nil, ScanOptions{
+		OfflineBundle: r98RhelB,
+		IsKEV:         func(string) bool { return false },
+	})
+	if err != nil || r98OLRep.Complete || !r98OLRep.Partial || len(r98OLRep.Vulnerabilities) != 0 {
+		t.Fatalf("R98 #8 Oracle Linux:9 matched Red Hat:9 bundle or reported complete in OCI: complete=%v partial=%v vulns=%+v err=%v", r98OLRep.Complete, r98OLRep.Partial, r98OLRep.Vulnerabilities, err)
+	}
+
+	// R99 #11: OCI query and coverage must qualify bare distro ecosystems using image release metadata (Fedora 40 vs 39, Oracle Linux 9 vs 8).
+	r99Fed39B := &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC(), Advisories: []models.TriageAdvisory{{
+		ID: "FEDORA-2026-3900", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "zlib", Ecosystem: "Fedora:39", Introduced: "0", Fixed: "2.0-1"}},
+	}}}
+	r99Fed40Rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/fed:40", Distro: "fedora", DistroVer: "40"}, []ImagePackage{{
+		Name: "widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Fedora", Manager: "rpm",
+	}}, nil, ScanOptions{
+		OfflineBundle: r99Fed39B,
+		IsKEV:         func(string) bool { return false },
+	})
+	if err != nil || r99Fed40Rep.Complete || !r99Fed40Rep.Partial {
+		t.Fatalf("R99 #11 Fedora 40 image with Fedora:39-only bundle reported complete: complete=%v partial=%v warnings=%v err=%v", r99Fed40Rep.Complete, r99Fed40Rep.Partial, r99Fed40Rep.Warnings, err)
+	}
+	r99OL8B := &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC(), Advisories: []models.TriageAdvisory{{
+		ID: "ELSA-2026-8000", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "zlib", Ecosystem: "Oracle Linux:8", Introduced: "0", Fixed: "2.0-1"}},
+	}}}
+	r99OL9Rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/ol:9", Distro: "ol", DistroVer: "9.4"}, []ImagePackage{{
+		Name: "widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Oracle Linux", Manager: "rpm",
+	}}, nil, ScanOptions{
+		OfflineBundle: r99OL8B,
+		IsKEV:         func(string) bool { return false },
+	})
+	if err != nil || r99OL9Rep.Complete || !r99OL9Rep.Partial {
+		t.Fatalf("R99 #11 Oracle Linux 9 image with Oracle Linux:8-only bundle reported complete: complete=%v partial=%v warnings=%v err=%v", r99OL9Rep.Complete, r99OL9Rep.Partial, r99OL9Rep.Warnings, err)
+	}
+
+	// R99 #12: OCI VEX must validate arch, distro release, and reject duplicate qualifiers before suppressing findings.
+	r99Fed40B := &analyzer.OfflineBundle{GeneratedAt: time.Now().UTC(), Advisories: []models.TriageAdvisory{{
+		ID: "CVE-2026-9912", Severity: models.SeverityHigh,
+		AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Fedora:40", Introduced: "0", Fixed: "2.0-1"}},
+	}}}
+	r99FedPkg := ImagePackage{Name: "widget", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Fedora", Manager: "rpm"}
+	for _, tc := range []struct {
+		name           string
+		product        string
+		wantSuppressed bool
+	}{
+		{"wrong_arch", "pkg:rpm/fedora/widget@1.0-1?arch=aarch64&distro=fedora-40", false},
+		{"wrong_distro_release", "pkg:rpm/fedora/widget@1.0-1?arch=x86_64&distro=fedora-39", false},
+		{"duplicate_distro", "pkg:rpm/fedora/widget@1.0-1?distro=fedora-39&distro=fedora-40", false},
+		{"matching_qualifiers", "pkg:rpm/fedora/widget@1.0-1?arch=x86_64&distro=fedora-40", true},
+	} {
+		t.Run("R99_12_"+tc.name, func(t *testing.T) {
+			vexDoc := &VEXDocument{Statements: []VEXStatement{{
+				VulnIDs:  []string{"CVE-2026-9912"},
+				Products: []string{tc.product},
+				Status:   "not_affected",
+			}}}
+			rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/fed:40", Distro: "fedora", DistroVer: "40"}, []ImagePackage{r99FedPkg}, nil, ScanOptions{
+				OfflineBundle: r99Fed40B,
+				VEX:           vexDoc,
+				IsKEV:         func(string) bool { return false },
+			})
+			if err != nil {
+				t.Fatalf("EvaluatePackages R99 #12 %s: %v", tc.name, err)
+			}
+			gotSup := len(rep.VEXSuppressed) == 1 && len(rep.Vulnerabilities) == 0
+			if gotSup != tc.wantSuppressed {
+				t.Fatalf("R99 #12 %s suppressed=%v (vulns=%d vex=%d), want %v", tc.name, gotSup, len(rep.Vulnerabilities), len(rep.VEXSuppressed), tc.wantSuppressed)
+			}
+		})
+	}
+}
+
+type ociStubBatchReporter struct {
+	out    map[string][]analyzer.Vulnerability
+	report analyzer.OSVBatchReport
+	err    error
+}
+
+func (s *ociStubBatchReporter) QueryBatch(_ context.Context, _ []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	return s.out, s.err
+}
+
+func (s *ociStubBatchReporter) QueryBatchReport(_ context.Context, _ []models.PackageInfo) (map[string][]analyzer.Vulnerability, analyzer.OSVBatchReport, error) {
+	return s.out, s.report, s.err
+}
+
+func TestR100OCIRegressions(t *testing.T) {
+	// R100 #11: sles_sap 15.5 against SUSE:15.4-only bundle must report partial (Complete=false) with warnings.
+	suse154Bundle := &analyzer.OfflineBundle{
+		GeneratedAt: time.Now().UTC(),
+		Advisories: []models.TriageAdvisory{{
+			ID: "SUSE-R100-11", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-10011"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "openssl", Ecosystem: "SUSE:15.4", Introduced: "0", Fixed: "3.1"}},
+		}},
+	}
+	sapRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/sap:15.5", Distro: "sles_sap", DistroVer: "15.5"}, []ImagePackage{
+		{Name: "openssl", Version: "3.0-1", Arch: "x86_64", Ecosystem: "SUSE:15.5", Manager: "rpm"},
+	}, nil, ScanOptions{OfflineBundle: suse154Bundle, IsKEV: func(string) bool { return false }})
+	if err != nil {
+		t.Fatalf("EvaluatePackages R100 #11 sles_sap: %v", err)
+	}
+	if sapRep.Complete || len(sapRep.Warnings) == 0 {
+		t.Fatalf("R100 #11 sles_sap 15.5 against SUSE:15.4 bundle reported Complete=%v warnings=%v, want partial", sapRep.Complete, sapRep.Warnings)
+	}
+
+	// R100 #8 & #12: Oracle Linux 9.4 VEX RPM epoch matching and malformed/mismatched qualifier rejection.
+	ol94Bundle := &analyzer.OfflineBundle{
+		GeneratedAt: time.Now().UTC(),
+		Advisories: []models.TriageAdvisory{{
+			ID: "ELSA-R100-12", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-10012"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Oracle Linux:9", Versions: []string{"1:1.0-1"}}},
+		}},
+	}
+	olPkg := ImagePackage{Name: "widget", Version: "1:1.0-1", Arch: "x86_64", Ecosystem: "Oracle Linux:9", Manager: "rpm"}
+	olMeta := ImageMetadata{Reference: "example/ol:9.4", Distro: "ol", DistroVer: "9.4"}
+	for _, tc := range []struct {
+		name           string
+		product        string
+		wantSuppressed bool
+	}{
+		{name: "valid_epoch_qualifier", product: "pkg:rpm/ol/widget@1.0-1?distro=ol-9.4&epoch=1", wantSuppressed: true},
+		{name: "mismatched_minor_release", product: "pkg:rpm/ol/widget@1.0-1?distro=ol-9.3&epoch=1", wantSuppressed: false},
+		{name: "malformed_release_suffix", product: "pkg:rpm/ol/widget@1.0-1?distro=ol-9.bad&epoch=1", wantSuppressed: false},
+		{name: "empty_release_suffix", product: "pkg:rpm/ol/widget@1.0-1?distro=ol-&epoch=1", wantSuppressed: false},
+		{name: "empty_arch_qualifier", product: "pkg:rpm/ol/widget@1.0-1?distro=ol-9.4&epoch=1&arch=", wantSuppressed: true},
+		{name: "trailing_ampersand", product: "pkg:rpm/ol/widget@1.0-1?distro=ol-9.4&epoch=1&", wantSuppressed: true},
+		{name: "empty_pair", product: "pkg:rpm/ol/widget@1.0-1?distro=ol-9.4&&epoch=1", wantSuppressed: true},
+	} {
+		t.Run("R100_8_12_"+tc.name, func(t *testing.T) {
+			vexDoc := &VEXDocument{Statements: []VEXStatement{{
+				VulnIDs:  []string{"CVE-2026-10012"},
+				Products: []string{tc.product},
+				Status:   "not_affected",
+			}}}
+			rep, err := EvaluatePackages(context.Background(), olMeta, []ImagePackage{olPkg}, nil, ScanOptions{
+				OfflineBundle: ol94Bundle,
+				VEX:           vexDoc,
+				IsKEV:         func(string) bool { return false },
+			})
+			if err != nil {
+				t.Fatalf("EvaluatePackages %s: %v", tc.name, err)
+			}
+			gotSup := len(rep.VEXSuppressed) == 1 && len(rep.Vulnerabilities) == 0
+			if gotSup != tc.wantSuppressed {
+				t.Fatalf("R100 #8/#12 %s suppressed=%v (vulns=%d vex=%d), want %v", tc.name, gotSup, len(rep.Vulnerabilities), len(rep.VEXSuppressed), tc.wantSuppressed)
+			}
+		})
+	}
+
+	// R101 #4: Conflicting arch/architecture and malformed PURL qualifiers must not suppress OCI findings.
+	for _, tc := range []struct {
+		name    string
+		product string
+	}{
+		{name: "conflicting_arch_architecture", product: "pkg:rpm/ol/widget@1.0-1?distro=ol-9.4&epoch=1&arch=x86_64&architecture=aarch64"},
+		{name: "malformed_key", product: "pkg:rpm/ol/widget@1.0-1?distro=ol-9.4&epoch=1&1bad=x"},
+	} {
+		t.Run("R101_4_"+tc.name, func(t *testing.T) {
+			vexDoc := &VEXDocument{Statements: []VEXStatement{{
+				VulnIDs: []string{"CVE-2026-10012"}, Products: []string{tc.product}, Status: "not_affected",
+			}}}
+			rep, err := EvaluatePackages(context.Background(), olMeta, []ImagePackage{olPkg}, nil, ScanOptions{
+				OfflineBundle: ol94Bundle, VEX: vexDoc, IsKEV: func(string) bool { return false },
+			})
+			if err != nil {
+				t.Fatalf("EvaluatePackages R101 #4 %s: %v", tc.name, err)
+			}
+			if len(rep.VEXSuppressed) != 0 || len(rep.Vulnerabilities) != 1 {
+				t.Fatalf("R101 #4 %s suppressed finding: vulns=%d vex=%d", tc.name, len(rep.Vulnerabilities), len(rep.VEXSuppressed))
+			}
+		})
+	}
+
+	// R101 #13: sles-sap maps to SUSE (not RPM) during extraction and matches SUSE:15.4 bundle identically to sles_sap.
+	if got := rpmEcosystemForDistro("sles-sap"); got != "SUSE" {
+		t.Fatalf("R101 #13 rpmEcosystemForDistro(sles-sap) = %q, want SUSE", got)
+	}
+	sapDashRep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/sap:15.4", Distro: "sles-sap", DistroVer: "15.4"}, []ImagePackage{
+		{Name: "openssl", Version: "3.0-1", Arch: "x86_64", Ecosystem: rpmEcosystemForDistro("sles-sap"), Manager: "rpm"},
+	}, nil, ScanOptions{OfflineBundle: suse154Bundle, IsKEV: func(string) bool { return false }})
+	if err != nil {
+		t.Fatalf("EvaluatePackages R101 #13 sles-sap: %v", err)
+	}
+	if !sapDashRep.Complete || len(sapDashRep.Vulnerabilities) != 1 {
+		t.Fatalf("R101 #13 sles-sap missed SUSE:15.4 advisory: complete=%v vulns=%d warnings=%v", sapDashRep.Complete, len(sapDashRep.Vulnerabilities), sapDashRep.Warnings)
+	}
+}
+
+func TestR103VEXNumericReleasesAndNamespaces(t *testing.T) {
+	zlib := ImagePackage{Name: "zlib", Version: "1.2.11-r3", Ecosystem: "Alpine:v3.15.0"}
+	if !productMatchesPURL("pkg:apk/alpine/zlib@1.2.11-r3?distro=3.15.0", zlib) {
+		t.Fatal("Trivy Alpine zlib product did not match")
+	}
+	pkg := ImagePackage{Name: "musl", Version: "1.2.4-r2", Ecosystem: "Alpine:v3.18", Arch: "amd64"}
+	for _, tc := range []struct {
+		product string
+		want    bool
+	}{
+		{"pkg:apk/alpine/musl@1.2.4-r2?arch=x86_64&distro=3.18.4", true},
+		{"pkg:apk/alpine/musl@1.2.4-r2?distro=v3.18.4&", true},
+		{"pkg:apk/alpine/musl@1.2.4-r2?distro=3.18.5", false},
+		{"pkg:apk/wolfi/musl@1.2.4-r2", false},
+		{"pkg:apk/alpine/musl@1.2.4-r2?distro=debian-12", false},
+	} {
+		if productMatchesPURL(tc.product, pkg, pkg.Ecosystem, "3.18.4") != tc.want {
+			t.Errorf("unexpected VEX result for %s", tc.product)
+		}
+	}
+}
+
+func TestR104VEXReleaseCompatibility(t *testing.T) {
+	const id = "CVE-2026-10404"
+	for _, tc := range []struct {
+		path, distro, eco, image string
+		want                     bool
+	}{
+		{"deb/debian", "jessie", "Debian:8", "8", true},
+		{"deb/debian", "stretch", "Debian:9", "9", true},
+		{"deb/debian", "buster", "Debian:10", "10", true},
+		{"deb/debian", "bullseye", "Debian:11", "11", true},
+		{"deb/debian", "bookworm", "Debian:12", "12.5", true},
+		{"deb/debian", "debian-trixie", "Debian:13", "13", true},
+		{"deb/ubuntu", "focal", "Ubuntu:20.04", "20.04", true},
+		{"deb/ubuntu", "jammy", "Ubuntu:22.04", "22.04.3", true},
+		{"deb/ubuntu", "noble", "Ubuntu:24.04", "24.04", true},
+		{"deb/debian", "debian-12.5", "Debian:12", "12", true},
+		{"deb/debian", "debian-12", "Debian:12", "12.5", true},
+		{"apk/alpine", "3.15.0", "Alpine:v3.15", "3.15", true},
+		{"apk/alpine", "3.15", "Alpine:v3.15", "3.15.0", true},
+		{"deb/debian", "debian-12.5", "Debian:12", "12.6", false},
+		{"deb/debian", "debian-12", "Debian:11", "11", false},
+		{"deb/debian", "debian-12", "Debian:120", "120", false},
+		{"deb/debian", "debian-120", "Debian:12", "12", false},
+		{"deb/debian", "jessie", "Debian:12", "12", false},
+		{"deb/debian", "jammy", "Debian:12", "12", false},
+		{"deb/ubuntu", "ubuntu-bookworm", "Ubuntu:24.04", "24.04", false},
+		{"deb/kali", "jessie", "Debian:8", "8", false},
+		{"apk/wolfi", "3.15", "Alpine:v3.15", "3.15", false},
+		{"deb/debian", "bookworm", "Debian:11", "12.5", false},
+		{"deb/debian", "bullseye", "Debian:11", "12.5", true},
+	} {
+		product := "pkg:" + tc.path + "/curl@7.50.3-1?arch=i386&distro=" + tc.distro
+		vex := VEXDocument{Statements: []VEXStatement{{VulnIDs: []string{id}, Products: []string{product}, Status: "fixed"}}}
+		pkg := ImagePackage{Name: "curl", Version: "7.50.3-1", Arch: "i386", Ecosystem: tc.eco}
+		if _, ok := vex.match([]string{id}, "", pkg, tc.eco, tc.image); ok != tc.want {
+			t.Errorf("%s matched %s (%s) = %t, want %t", product, tc.eco, tc.image, ok, tc.want)
+		}
+	}
+}
+
+func TestR105EvaluatePackagesVEXRespectsPackageRelease(t *testing.T) {
+	const id = "CVE-2026-10502"
+	bundle := &analyzer.OfflineBundle{
+		GeneratedAt: time.Now().UTC(),
+		Advisories: []models.TriageAdvisory{{
+			ID:       id,
+			Severity: models.SeverityHigh,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{
+				Name:       "curl",
+				Ecosystem:  "Debian:11",
+				Introduced: "0",
+				Fixed:      "7.88.1-10+deb11u9",
+			}},
+		}},
+	}
+	vex := &VEXDocument{
+		Statements: []VEXStatement{{
+			VulnIDs:  []string{id},
+			Products: []string{"pkg:deb/debian/curl@7.88.1-10?arch=amd64&distro=bookworm"},
+			Status:   "fixed",
+		}},
+	}
+	meta := ImageMetadata{
+		Reference: "example.test/app:latest",
+		Distro:    "debian",
+		DistroVer: "12.5",
+	}
+	pkgs := []ImagePackage{{
+		Name:      "curl",
+		Version:   "7.88.1-10",
+		Arch:      "amd64",
+		Ecosystem: "Debian:11",
+		Manager:   "dpkg",
+	}}
+	report, err := EvaluatePackages(context.Background(), meta, pkgs, nil, ScanOptions{
+		Offline:       true,
+		OfflineBundle: bundle,
+		VEX:           vex,
+		IsKEV:         func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("EvaluatePackages failed: %v", err)
+	}
+	if !report.Complete {
+		t.Fatalf("expected complete report, warnings=%v", report.Warnings)
+	}
+	if len(report.VEXSuppressed) != 0 {
+		t.Fatalf("bookworm VEX suppressed Debian:11 finding: %+v", report.VEXSuppressed)
+	}
+	if len(report.Vulnerabilities) != 1 || report.Vulnerabilities[0].VulnID != id {
+		t.Fatalf("expected Debian:11 vulnerability to remain unsuppressed, got %+v", report.Vulnerabilities)
 	}
 }

@@ -173,6 +173,11 @@ func TestSameKernelTrack(t *testing.T) {
 	if !SameKernelTrack(rpmA, rpmB) {
 		t.Fatal("paired RPM kernel track should match")
 	}
+	oracle := rpmA
+	oracle.Ecosystem, oracle.Manager = "Oracle Linux:9", ""
+	if !SameKernelTrack(oracle, rpmPkg("kernel", "5.14.0-427.13.1.el9", "x86_64", "ol")) {
+		t.Fatal("Oracle Linux kernel without a manager lost its RPM track")
+	}
 	if SameKernelTrack(rpmA, rpmPkg("kernel-rt-core", "5.14.0-427.el9", "x86_64", "Red Hat")) {
 		t.Fatal("RPM default and rt flavors must not match")
 	}

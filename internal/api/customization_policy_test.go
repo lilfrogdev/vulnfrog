@@ -865,6 +865,11 @@ func TestPolicyCustomizationReconcilesPostureFindings(t *testing.T) {
 		hostID, token := env.enrollHost()
 		facts := testSnapshotFacts()
 		facts.Ports = append(facts.Ports, models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8443, Process: "nginx", Public: true})
+		now := time.Now().UTC()
+		facts.CollectorReports = map[string]models.CollectorReport{
+			"ports":    {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		}
 		resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": facts}, token, nil)
 		requireStatus(t, resp, http.StatusOK)
 

@@ -389,7 +389,7 @@ func evaluateSnapshotStatus(detail HostDetailResponse) (bool, string) {
 		return false, "pending"
 	}
 	for _, rep := range detail.LatestSnapshot.Facts.CollectorReports {
-		if rep.Authoritative && strings.EqualFold(strings.TrimSpace(rep.Status), models.CollectorStatusComplete) {
+		if rep.Authoritative && !rep.Observation.IsCarriedInventory() && strings.EqualFold(strings.TrimSpace(rep.Status), models.CollectorStatusComplete) {
 			return true, "observed"
 		}
 	}

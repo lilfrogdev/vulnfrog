@@ -97,27 +97,10 @@ func rpmPackageFromHeader(path string, header rpmHeaderFields) ImagePackage {
 }
 
 func rpmEcosystemForDistro(distro string) string {
-	distro = strings.ToLower(strings.TrimSpace(distro))
-	switch {
-	case distro == "rhel" || distro == "redhat" || distro == "red hat" || distro == "ubi":
-		return "Red Hat"
-	case distro == "fedora":
-		return "Fedora"
-	case distro == "centos":
-		return "CentOS"
-	case distro == "rocky" || distro == "rockylinux" || distro == "rocky linux":
-		return "Rocky Linux"
-	case distro == "almalinux" || distro == "alma" || distro == "alma linux":
-		return "AlmaLinux"
-	case distro == "suse" || distro == "sles" || strings.HasPrefix(distro, "sles") || strings.HasPrefix(distro, "opensuse"):
-		return "SUSE"
-	case distro == "amzn" || distro == "amazon" || distro == "amazonlinux" || distro == "amazon linux":
-		return "Amazon Linux"
-	case distro == "ol" || distro == "oracle" || distro == "oraclelinux" || distro == "oracle linux":
-		return "Oracle Linux"
-	default:
-		return "RPM"
+	if name := rpmOSVEcosystemName(distro); name != "" {
+		return name
 	}
+	return "RPM"
 }
 
 type rpmHeaderFields struct {

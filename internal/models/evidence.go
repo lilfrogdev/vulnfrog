@@ -185,6 +185,9 @@ func EvaluateResourceObservation(obs *Observation, refNow time.Time, maxAge, ske
 	if obs == nil {
 		return ObservationStateUnknown, ObservationReasonPartial
 	}
+	if obs.IsCarriedInventory() {
+		return ObservationStateUnknown, ObservationReasonStale
+	}
 	if err := ValidateObservation(*obs); err != nil {
 		return ObservationStateUnknown, ObservationReasonPartial
 	}
@@ -213,6 +216,79 @@ func EvaluateResourceObservation(obs *Observation, refNow time.Time, maxAge, ske
 	return obs.State, ""
 }
 
+const CarriedInventoryDetailPrefix = "carried_forward_inventory"
+
+func FormatCarriedInventoryDetail(snapID string, observedAt time.Time) string {
+	snapID = strings.TrimSpace(snapID)
+	if snapID == "" {
+		return CarriedInventoryDetailPrefix
+	}
+	if observedAt.IsZero() {
+		return CarriedInventoryDetailPrefix + ":" + snapID
+	}
+	return CarriedInventoryDetailPrefix + ":" + snapID + "|" + observedAt.UTC().Format(time.RFC3339Nano)
+}
+
+func ParseCarriedInventoryDetail(detail string) (snapID string, observedAt time.Time, ok bool) {
+	detail = strings.TrimSpace(detail)
+	if detail == CarriedInventoryDetailPrefix {
+		return "", time.Time{}, true
+	}
+	if !strings.HasPrefix(detail, CarriedInventoryDetailPrefix+":") {
+		return "", time.Time{}, false
+	}
+	rest := strings.TrimPrefix(detail, CarriedInventoryDetailPrefix+":")
+	idPart, tsPart, hasTS := strings.Cut(rest, "|")
+	snapID = strings.TrimSpace(idPart)
+	if hasTS && strings.TrimSpace(tsPart) != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(tsPart)); err == nil {
+			observedAt = parsed.UTC()
+		}
+	}
+	return snapID, observedAt, true
+}
+
+func (obs *Observation) IsCarriedInventory() bool {
+	if obs == nil {
+		return false
+	}
+	_, _, carried := ParseCarriedInventoryDetail(obs.Detail)
+	return carried
+}
+
+func (rep CollectorReport) LegacyAuthoritativeAt(now time.Time) bool {
+	if !strings.EqualFold(strings.TrimSpace(rep.Status), CollectorStatusComplete) || !rep.Authoritative ||
+		rep.Truncated || strings.TrimSpace(rep.Error) != "" || rep.Observation != nil ||
+		(rep.CoverageVersion != 0 && rep.CoverageVersion != CurrentCoverageVersion) ||
+		rep.CollectedAt.IsZero() || rep.StartedAt.After(rep.CollectedAt) {
+		return false
+	}
+	return now.IsZero() || (!rep.CollectedAt.After(now.Add(DefaultMaxClockSkew)) &&
+		now.Sub(rep.CollectedAt) <= DefaultMaxFreshnessAge &&
+		(rep.StartedAt.IsZero() || now.Sub(rep.StartedAt) <= DefaultMaxFreshnessAge))
+}
+
+func (f SnapshotFacts) CollectorAuthoritativeAt(name string, now time.Time) bool {
+	rep, ok := f.RawCollectorReport(name)
+	if !ok {
+		return false
+	}
+	if f.EvidenceSchemaVersion < CurrentEvidenceSchemaVersion && rep.SchemaVersion < CurrentEvidenceSchemaVersion && rep.Observation == nil {
+		return rep.LegacyAuthoritativeAt(now)
+	}
+	ok, _ = EvaluateCollectorAuthority(f, name, CollectorAuthorityOptions{
+		ReferenceNow: now, RequireRawReport: true, RequireSchemaVer: f.EvidenceSchemaVersion,
+	})
+	return ok
+}
+
+func ObservationRequiresTimestamp(facts SnapshotFacts, rep CollectorReport, obs *Observation) bool {
+	if facts.EvidenceSchemaVersion >= CurrentEvidenceSchemaVersion || rep.SchemaVersion >= CurrentEvidenceSchemaVersion {
+		return true
+	}
+	return obs != nil && obs.SchemaVersion >= CurrentObservationSchemaVersion
+}
+
 func EvaluateCollectorAuthority(facts SnapshotFacts, name string, opts CollectorAuthorityOptions) (bool, string) {
 	if opts.CarriedCollectors != nil && opts.CarriedCollectors[name] {
 		return false, ObservationReasonStale
@@ -233,7 +309,7 @@ func EvaluateCollectorAuthority(facts SnapshotFacts, name string, opts Collector
 		if err := ValidateObservation(*rep.Observation); err != nil {
 			return false, ObservationReasonPartial
 		}
-		requireObservedAt := opts.RequireSchemaVer >= CurrentEvidenceSchemaVersion && !opts.ReferenceNow.IsZero()
+		requireObservedAt := opts.RequireSchemaVer >= CurrentEvidenceSchemaVersion || ObservationRequiresTimestamp(facts, rep, rep.Observation)
 		state, reason := EvaluateResourceObservation(rep.Observation, opts.ReferenceNow, maxAge, skew, requireObservedAt)
 		if state == ObservationStateUnknown {
 			if reason == "" {
@@ -265,7 +341,7 @@ func EvaluateCollectorAuthority(facts SnapshotFacts, name string, opts Collector
 		if rep.CollectedAt.IsZero() {
 			return false, ObservationReasonStale
 		}
-		if !rep.StartedAt.IsZero() && rep.StartedAt.After(rep.CollectedAt) {
+		if !rep.StartedAt.IsZero() && (rep.StartedAt.After(rep.CollectedAt) || rep.StartedAt.After(opts.ReferenceNow.Add(skew)) || opts.ReferenceNow.Sub(rep.StartedAt) > maxAge) {
 			return false, ObservationReasonStale
 		}
 		if rep.CollectedAt.After(opts.ReferenceNow.Add(skew)) {
@@ -279,7 +355,7 @@ func EvaluateCollectorAuthority(facts SnapshotFacts, name string, opts Collector
 }
 
 func CanCloseFinding(obs Observation, collectorAuthoritative, fresh bool) bool {
-	if !collectorAuthoritative || !fresh {
+	if !collectorAuthoritative || !fresh || obs.IsCarriedInventory() {
 		return false
 	}
 	if err := ValidateObservation(obs); err != nil {
@@ -609,6 +685,9 @@ func ValidateSnapshotEvidence(snap Snapshot, opts EvidenceValidationOptions) Evi
 			addIssue(name, "invalid_collector_capabilities", fmt.Sprintf("collector capabilities must contain at most %d valid tokens", MaxAgentCapabilities))
 		}
 		if rawRep.Observation != nil {
+			if rawRep.Observation.IsCarriedInventory() && (status == CollectorStatusComplete || rawRep.Authoritative) {
+				addIssue(name, "inconsistent_collector_observation", "carried inventory cannot be complete or authoritative")
+			}
 			if err := ValidateObservation(*rawRep.Observation); err != nil {
 				addIssue(name, "inconsistent_collector_observation", err.Error())
 			}
@@ -656,7 +735,7 @@ func ValidateSnapshotEvidence(snap Snapshot, opts EvidenceValidationOptions) Evi
 			rep = snap.Facts.CollectorReportFor(name)
 		}
 
-		if rep.Status != CollectorStatusComplete || !rep.Authoritative {
+		if rep.Status != CollectorStatusComplete || !rep.Authoritative || rep.Observation.IsCarriedInventory() {
 			addIssue(name, "collector_not_authoritative", fmt.Sprintf("collector status is %q (authoritative=%t)", rep.Status, rep.Authoritative))
 		}
 		if opts.DisallowTruncated && rep.Truncated {
@@ -690,6 +769,13 @@ func ValidateSnapshotEvidence(snap Snapshot, opts EvidenceValidationOptions) Evi
 				}
 			} else if opts.Now.Sub(rep.CollectedAt) > opts.MaxFreshnessAge {
 				addIssue(name, "stale_collector_evidence", "collector evidence exceeds freshness budget")
+			}
+			startMaxAge := opts.MaxFreshnessAge
+			if opts.StrictVerification {
+				startMaxAge += skew
+			}
+			if !rep.StartedAt.IsZero() && opts.Now.Sub(rep.StartedAt) > startMaxAge {
+				addIssue(name, "stale_collector_evidence", "collector started_at exceeds freshness budget")
 			}
 		}
 	}

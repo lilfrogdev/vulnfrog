@@ -64,7 +64,11 @@ func EvaluateFIMWithOptions(workspaceID string, host models.Host, snap models.Sn
 	if currRef.IsZero() {
 		currRef = snap.CreatedAt
 	}
-	modernSchema := snap.Facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion
+	if currRef.IsZero() {
+		currRef = now
+	}
+	fimAuthoritative := !carried["fim"] && triageCollectorAuthoritativeFresh(snap.Facts, &snap, "fim", currRef)
+	modernSchema := fimModernSchema(snap.Facts)
 	findings := make([]models.Finding, 0)
 	logs := make([]models.SecurityLogEvent, 0)
 
@@ -72,7 +76,7 @@ func EvaluateFIMWithOptions(workspaceID string, host models.Host, snap models.Sn
 		if entry.Path != ldSoPreloadPath || !entry.Exists {
 			continue
 		}
-		if fimEntryEffectiveState(entry, true, currRef, modernSchema) != "present" {
+		if fimEntryEffectiveState(entry, true, currRef, snap.CreatedAt, modernSchema) != "present" {
 			continue
 		}
 		evidence := map[string]any{
@@ -84,6 +88,9 @@ func EvaluateFIMWithOptions(workspaceID string, host models.Host, snap models.Sn
 			"size":   entry.Size,
 		}
 		stampEvidenceProvenance(evidence, snap.ID, observedAt)
+		if !fimAuthoritative {
+			evidence["evidence_unverified"] = true
+		}
 		findings = append(findings, models.Finding{
 			ID:             id.New("fnd"),
 			WorkspaceID:    workspaceID,
@@ -108,8 +115,7 @@ func EvaluateFIMWithOptions(workspaceID string, host models.Host, snap models.Sn
 	}
 
 	var drift []models.DriftEvent
-	fimAuthoritative := (carried == nil || !carried["fim"]) && fimSnapshotCollectorAuthoritative(snap.Facts, currRef)
-	if prev != nil && fimAuthoritative && fimSnapshotCollectorAuthoritative(prev.Facts, prev.CreatedAt) {
+	if prev != nil && fimAuthoritative && prev.Facts.CollectorAuthoritativeAt("fim", prev.CreatedAt) {
 		changes := fimChangesWithRef(prev, snap, prev.CreatedAt, currRef)
 		drift = fimDriftEvents(workspaceID, host, hostname, prev.ID, snap.ID, changes, now)
 		for _, change := range changes {
@@ -124,32 +130,6 @@ func EvaluateFIMWithOptions(workspaceID string, host models.Host, snap models.Sn
 	return findings, drift, logs
 }
 
-func fimSnapshotCollectorAuthoritative(facts models.SnapshotFacts, refNow time.Time) bool {
-	if facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion {
-		return strictFIMCollectorAuthority(facts, refNow)
-	}
-	if len(facts.CollectorReports) == 0 {
-		return facts.CollectorAuthoritative("fim")
-	}
-	rep, hasRep := facts.RawCollectorReport("fim")
-	if !hasRep {
-		return strictFIMCollectorAuthority(facts, refNow)
-	}
-	if rep.Observation == nil && rep.CoverageVersion == 0 && !rep.Authoritative &&
-		rep.Status == models.CollectorStatusComplete {
-		return facts.CollectorAuthoritative("fim")
-	}
-	return strictFIMCollectorAuthority(facts, refNow)
-}
-
-func strictFIMCollectorAuthority(facts models.SnapshotFacts, refNow time.Time) bool {
-	ok, _ := models.EvaluateCollectorAuthority(facts, "fim", models.CollectorAuthorityOptions{
-		ReferenceNow:     refNow,
-		RequireRawReport: true,
-	})
-	return ok
-}
-
 func FilterAuthoritativePreAcceptFIMFindings(findings []models.Finding, facts models.SnapshotFacts, refNow time.Time, carried map[string]bool) []models.Finding {
 	if len(findings) == 0 {
 		return findings
@@ -157,17 +137,17 @@ func FilterAuthoritativePreAcceptFIMFindings(findings []models.Finding, facts mo
 	if carried != nil && carried["fim"] {
 		return nil
 	}
-	if !fimSnapshotCollectorAuthoritative(facts, refNow) {
+	if !facts.CollectorAuthoritativeAt("fim", refNow) {
 		return nil
 	}
 	byPath := fimEntryMap(facts.FIM)
-	modernSchema := facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion
+	modernSchema := fimModernSchema(facts)
 	filtered := make([]models.Finding, 0, len(findings))
 	for _, finding := range findings {
 		path, _ := finding.Evidence["path"].(string)
 		entry, ok := byPath[path]
 		if ok {
-			state := fimEntryEffectiveState(entry, ok, refNow, modernSchema)
+			state := fimEntryEffectiveState(entry, ok, refNow, refNow, modernSchema)
 			if state == "unknown" {
 				continue
 			}
@@ -177,25 +157,23 @@ func FilterAuthoritativePreAcceptFIMFindings(findings []models.Finding, facts mo
 	return filtered
 }
 
-func fimEntryEffectiveState(entry models.FIMEntry, ok bool, refNow time.Time, modernSchema bool) string {
+func fimModernSchema(facts models.SnapshotFacts) bool {
+	if facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion {
+		return true
+	}
+	if rep, ok := facts.RawCollectorReport("fim"); ok && rep.SchemaVersion >= models.CurrentEvidenceSchemaVersion {
+		return true
+	}
+	return false
+}
+
+func fimEntryEffectiveState(entry models.FIMEntry, ok bool, refNow, ingestNow time.Time, modernSchema bool) string {
 	if !ok {
 		return "unmonitored"
 	}
-	if modernSchema {
-		if entry.Observation == nil {
-			return "unknown"
-		}
-		state, _ := models.EvaluateResourceObservation(entry.Observation, refNow, models.DefaultMaxFreshnessAge, models.DefaultMaxClockSkew, true)
-		if state == models.ObservationStateUnknown {
-			return "unknown"
-		}
-		return state
-	}
-	if entry.Observation != nil {
-		state, _ := models.EvaluateResourceObservation(entry.Observation, refNow, models.DefaultMaxFreshnessAge, models.DefaultMaxClockSkew, false)
-		if state == models.ObservationStateUnknown {
-			return "unknown"
-		}
+	if modernSchema || entry.Observation != nil {
+		requireObservedAt := modernSchema || entry.Observation.SchemaVersion >= models.CurrentObservationSchemaVersion
+		state, _ := observationAtBoth(entry.Observation, refNow, ingestNow, requireObservedAt)
 		return state
 	}
 	if entry.Exists {
@@ -250,8 +228,8 @@ func fimChangesWithRef(prev *models.Snapshot, curr models.Snapshot, prevRef, cur
 	for _, path := range paths {
 		prevEntry, prevOK := prevEntries[path]
 		currEntry, currOK := currEntries[path]
-		prevState := fimEntryEffectiveState(prevEntry, prevOK, prevRef, prev.Facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion)
-		currState := fimEntryEffectiveState(currEntry, currOK, currRef, curr.Facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion)
+		prevState := fimEntryEffectiveState(prevEntry, prevOK, prevRef, prev.CreatedAt, fimModernSchema(prev.Facts))
+		currState := fimEntryEffectiveState(currEntry, currOK, currRef, curr.CreatedAt, fimModernSchema(curr.Facts))
 
 		switch {
 		case prevState == "present" && currState == "present":
@@ -548,7 +526,7 @@ func evaluateContainerPreloadFindings(host models.Host, snap models.Snapshot, co
 		if !strings.EqualFold(strings.TrimSpace(ctr.State), "running") {
 			continue
 		}
-		state, reason := containerPreloadObservationState(ctr, refNow)
+		state, reason := observationAtBoth(ctr.PreloadObservation, refNow, snap.CreatedAt, true)
 		if state != models.ObservationStatePresent || reason != "" {
 			continue
 		}

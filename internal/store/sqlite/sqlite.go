@@ -1646,7 +1646,24 @@ func snapshotSummary(snap models.Snapshot) store.HostSnapshotSummary {
 	for i, c := range facts.Docker.Containers {
 		containers[i] = container{c.ID, c.Name, c.Image, c.Ports}
 	}
-	summary.SurfaceJSON = encodeJSON(map[string]any{"ports": facts.Ports, "firewall": facts.Firewall, "docker": map[string]any{"containers": containers}})
+	reports := make(map[string]models.CollectorReport, 4)
+	for _, name := range []string{"host", "ports", "firewall", "stale_libraries"} {
+		if report, ok := facts.RawCollectorReport(name); ok {
+			reports[name] = report
+		}
+	}
+	var processes []models.ProcessInfo
+	for _, p := range facts.Processes {
+		if p.InContainerNS && p.PID > 0 {
+			processes = append(processes, models.ProcessInfo{PID: p.PID, InContainerNS: true, NamespaceObserved: p.NamespaceObserved})
+		}
+	}
+	summary.SurfaceJSON = encodeJSON(map[string]any{
+		"created_at": snap.CreatedAt, "evidence_schema_version": facts.EvidenceSchemaVersion, "collector_reports": reports,
+		"host":  map[string]any{"hostname": facts.Host.Hostname, "ips": facts.Host.IPs},
+		"ports": facts.Ports, "firewall": facts.Firewall, "docker": map[string]any{"containers": containers},
+		"stale_libraries": facts.StaleLibraries, "processes": processes,
+	})
 	return summary
 }
 
@@ -2187,6 +2204,53 @@ func (s *SQLiteStore) UpsertFindings(ctx context.Context, workspaceID, hostID st
 	return s.syncHostFindings(ctx, workspaceID, hostID, findings, now, false)
 }
 
+func patchResolvedFindingsEvidenceTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, patches map[string]map[string]any) error {
+	if len(patches) == 0 {
+		return nil
+	}
+	for fp, patch := range patches {
+		if fp == "" || len(patch) == 0 {
+			continue
+		}
+		var raw string
+		err := tx.QueryRowContext(ctx,
+			`SELECT evidence_json FROM findings WHERE workspace_id = ? AND host_id = ? AND fingerprint = ? AND status = ?`,
+			workspaceID, hostID, fp, string(models.FindingStatusResolved),
+		).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		ev := map[string]any{}
+		if strings.TrimSpace(raw) != "" {
+			_ = json.Unmarshal([]byte(raw), &ev)
+		}
+		updated := false
+		for k, v := range patch {
+			if existing, exists := ev[k]; !exists || existing == nil || existing == "" {
+				ev[k] = v
+				updated = true
+			}
+		}
+		if !updated {
+			continue
+		}
+		encoded, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE findings SET evidence_json = ? WHERE workspace_id = ? AND host_id = ? AND fingerprint = ? AND status = ?`,
+			string(encoded), workspaceID, hostID, fp, string(models.FindingStatusResolved),
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *SQLiteStore) syncHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -2543,8 +2607,10 @@ func listFindingsWhereOrder(workspaceID string, filter store.FindingFilter) (str
 }
 
 func (s *SQLiteStore) ListFindings(ctx context.Context, workspaceID string, filter store.FindingFilter) ([]models.Finding, error) {
-	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
-		return nil, err
+	if filter.Status != models.FindingStatusResolved {
+		if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
+			return nil, err
+		}
 	}
 	whereOrder, args := listFindingsWhereOrder(workspaceID, filter)
 	return s.queryFindings(ctx, workspaceID, whereOrder, args, filter.Limit)
@@ -2572,6 +2638,26 @@ func findingWhere(workspaceID string, filter store.FindingFilter) (string, []any
 				args = append(args, hid)
 			}
 			query += ` AND f.host_id IN (` + strings.Join(placeholders, ",") + `)`
+		}
+	}
+	if filter.RuleID != "" {
+		query += ` AND f.rule_id = ?`
+		args = append(args, filter.RuleID)
+	}
+	if len(filter.Fingerprints) > 0 {
+		if len(filter.Fingerprints) == 1 {
+			query += ` AND f.fingerprint = ?`
+			args = append(args, filter.Fingerprints[0])
+		} else if len(filter.Fingerprints) > 500 {
+			query += ` AND f.fingerprint IN (SELECT value FROM json_each(?))`
+			args = append(args, encodeJSON(filter.Fingerprints))
+		} else {
+			placeholders := make([]string, len(filter.Fingerprints))
+			for i, fp := range filter.Fingerprints {
+				placeholders[i] = "?"
+				args = append(args, fp)
+			}
+			query += ` AND f.fingerprint IN (` + strings.Join(placeholders, ",") + `)`
 		}
 	}
 	if filter.Severity != "" {
@@ -2721,10 +2807,22 @@ func findingFingerprints(findings []models.Finding) []string {
 	return out
 }
 
+func hasUnresolvedFindings(findings []models.Finding) bool {
+	for i := range findings {
+		if findings[i].Status != models.FindingStatusResolved {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *SQLiteStore) queryFindings(ctx context.Context, workspaceID, where string, args []any, limit int) ([]models.Finding, error) {
 	findings, err := s.queryFindingRows(ctx, where, args, limit)
 	if err != nil {
 		return nil, err
+	}
+	if !hasUnresolvedFindings(findings) {
+		return findings, nil
 	}
 	now := time.Now().UTC()
 	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), workspaceID, commonFindingHostID(findings), findingFingerprints(findings), now)
@@ -2800,16 +2898,18 @@ func (s *SQLiteStore) GetFindingsByIDs(ctx context.Context, workspaceID string, 
 		}
 		findings = append(findings, rows...)
 	}
-	now := time.Now().UTC()
-	sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), workspaceID, commonFindingHostID(findings), findingFingerprints(findings), now)
-	if err != nil {
-		return nil, err
+	if hasUnresolvedFindings(findings) {
+		now := time.Now().UTC()
+		sups, err := loadActiveSuppressionsAdaptive(ctx, s.reader(), workspaceID, commonFindingHostID(findings), findingFingerprints(findings), now)
+		if err != nil {
+			return nil, err
+		}
+		acceptances, err := loadActiveRiskAcceptances(ctx, s.reader(), workspaceID, now)
+		if err != nil {
+			return nil, err
+		}
+		attachSuppressions(findings, sups, acceptances)
 	}
-	acceptances, err := loadActiveRiskAcceptances(ctx, s.reader(), workspaceID, now)
-	if err != nil {
-		return nil, err
-	}
-	attachSuppressions(findings, sups, acceptances)
 	for _, f := range findings {
 		out[f.ID] = f
 	}
@@ -2938,7 +3038,7 @@ func (s *SQLiteStore) ResolveFinding(ctx context.Context, workspaceID, findingID
 	return &f, host, nil
 }
 
-func (s *SQLiteStore) ResolveStaleHostFindings(ctx context.Context, workspaceID, hostID string, expectedRevision int64, snapCollectedAt time.Time, findingIDs []string, maxLastSeen time.Time, now time.Time) (int64, *models.Host, error) {
+func (s *SQLiteStore) ResolveStaleHostFindings(ctx context.Context, workspaceID, hostID string, expectedRevision int64, snapCollectedAt time.Time, findingIDs []string, maxLastSeen time.Time, now time.Time, opts ...store.CommitAnalysisOptions) (int64, *models.Host, error) {
 	if len(findingIDs) == 0 {
 		return 0, nil, nil
 	}
@@ -2948,11 +3048,15 @@ func (s *SQLiteStore) ResolveStaleHostFindings(ctx context.Context, workspaceID,
 	}
 	maxLastSeen = maxLastSeen.UTC()
 	snapCollectedAt = snapCollectedAt.UTC()
+	clock := newAnalysisClock(now, opts...)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer tx.Rollback()
+	if err := clock.checkExpiry(); err != nil {
+		return 0, nil, err
+	}
 
 	hrow := tx.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
 	current, err := scanHost(hrow)
@@ -3018,6 +3122,9 @@ func (s *SQLiteStore) ResolveStaleHostFindings(ctx context.Context, workspaceID,
 		current.PostureScore = score
 		current.FindingCounts = counts
 		host = &current
+	}
+	if err := clock.checkExpiry(); err != nil {
+		return 0, nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, nil, err

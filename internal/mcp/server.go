@@ -566,7 +566,7 @@ func (s *Server) registerTools() {
 		"public_only": boolSchema("Only include publicly exposed containers and services."),
 		"limit":       integerSchema("Maximum number of results to return, default 200.", 1),
 	}), s.searchInventory)
-	s.register("assess_cve", "Assess whether a CVE/GHSA or Zero-Day package/image/service/port is present and exploitable across the fleet, returning a 4-tier per-host verdict (exploitable_now, internal_only, present_mitigated, not_affected), concrete evidence, amplifiers, and patch commands.", models.PermFindingsRead, objectSchema(map[string]any{
+	s.register("assess_cve", "Assess whether a CVE/GHSA or Zero-Day package/image/service/port is present and exploitable across the fleet, returning per-host verdicts (exploitable_now, internal_only, present_mitigated, unknown, not_affected), concrete evidence, amplifiers, and patch commands.", models.PermFindingsRead, objectSchema(map[string]any{
 		"cve_id":     stringSchema("CVE or GHSA identifier, for example CVE-2024-6387."),
 		"package":    stringSchema("Zero-Day or raw package name to match."),
 		"version_lt": stringSchema("Version ceiling for Zero-Day package mode; installed versions below it are vulnerable."),

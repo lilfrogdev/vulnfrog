@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"strings"
+	"unicode"
+
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
 const (
@@ -81,16 +84,18 @@ func ParseVEX(raw []byte) (*VEXDocument, error) {
 			}
 		}
 		var products []string
+		addProduct := func(product string) {
+			if len(products) < 4096 && product != "" && len(product) <= 2048 && strings.IndexFunc(product, unicode.IsControl) < 0 {
+				products = append(products, product)
+			}
+		}
 		for _, rawProduct := range stmt.Products {
 			if len(products) >= 4096 {
 				break
 			}
 			var productStr string
 			if err := json.Unmarshal(rawProduct, &productStr); err == nil {
-				productStr = sanitizeText(productStr, 2048)
-				if productStr != "" {
-					products = append(products, productStr)
-				}
+				addProduct(productStr)
 				continue
 			}
 			var productObj struct {
@@ -103,28 +108,19 @@ func ParseVEX(raw []byte) (*VEXDocument, error) {
 				continue
 			}
 			for _, candidate := range []string{productObj.ID, productObj.AltID, productObj.PURL} {
-				candidate = sanitizeText(candidate, 2048)
-				if candidate != "" {
-					products = append(products, candidate)
-				}
+				addProduct(candidate)
 			}
 			if len(productObj.Identifiers) > 0 {
 				var idMap map[string]string
 				if err := json.Unmarshal(productObj.Identifiers, &idMap); err == nil {
 					for _, candidate := range idMap {
-						candidate = sanitizeText(candidate, 2048)
-						if candidate != "" {
-							products = append(products, candidate)
-						}
+						addProduct(candidate)
 					}
 				} else {
 					var idList []string
 					if err := json.Unmarshal(productObj.Identifiers, &idList); err == nil {
 						for _, candidate := range idList {
-							candidate = sanitizeText(candidate, 2048)
-							if candidate != "" {
-								products = append(products, candidate)
-							}
+							addProduct(candidate)
 						}
 					}
 				}
@@ -187,9 +183,17 @@ func validateVEXJSONBounds(raw []byte) error {
 	}
 }
 
-func (d *VEXDocument) match(vulnIDs []string, imageDigest string, pkg ImagePackage) (VEXSuppression, bool) {
+func (d *VEXDocument) match(vulnIDs []string, imageDigest string, pkg ImagePackage, qualifiedEco ...string) (VEXSuppression, bool) {
 	if d == nil || len(d.Statements) == 0 {
 		return VEXSuppression{}, false
+	}
+	pkgEco := pkg.Ecosystem
+	fullDistroVer := ""
+	if len(qualifiedEco) > 0 && strings.TrimSpace(qualifiedEco[0]) != "" {
+		pkgEco = strings.TrimSpace(qualifiedEco[0])
+	}
+	if len(qualifiedEco) > 1 {
+		fullDistroVer = strings.TrimSpace(qualifiedEco[1])
 	}
 	findingIDs := map[string]struct{}{}
 	for _, id := range vulnIDs {
@@ -223,7 +227,7 @@ func (d *VEXDocument) match(vulnIDs []string, imageDigest string, pkg ImagePacka
 			if product == "" {
 				continue
 			}
-			if productMatchesDigest(product, imageDigest) || productMatchesPURL(product, pkg) {
+			if productMatchesDigest(product, imageDigest) || productMatchesPURL(product, pkg, pkgEco, fullDistroVer) {
 				productMatch = true
 				break
 			}
@@ -248,67 +252,77 @@ func productMatchesDigest(product, digest string) bool {
 		return false
 	}
 	product = strings.TrimSpace(product)
-	if strings.EqualFold(product, digest) {
+	if strings.EqualFold(strings.TrimPrefix(product, "@"), digest) {
 		return true
 	}
-	if idx := strings.IndexAny(product, "?#"); idx >= 0 {
-		product = product[:idx]
+	if len(product) >= 4 && strings.EqualFold(product[:4], "pkg:") {
+		p, err := purl.Parse(product)
+		return err == nil && (p.Type == "oci" || p.Type == "docker") && strings.EqualFold(p.Version, digest)
 	}
-	idx := strings.LastIndex(product, "@")
-	if idx < 0 || idx+1 >= len(product) {
+	name, tail, ok := strings.Cut(product, "@")
+	if !ok || !strings.EqualFold(tail, digest) {
 		return false
 	}
-	tail := strings.ToLower(strings.TrimSpace(product[idx+1:]))
-	if !ociDigestPattern.MatchString(tail) {
-		return false
-	}
-	return tail == digest
+	_, err := ParseReference(name + "@" + digest)
+	return err == nil
 }
 
-func productMatchesPURL(product string, pkg ImagePackage) bool {
-	product = strings.TrimSpace(product)
-	if len(product) < 5 || !strings.EqualFold(product[:4], "pkg:") {
+func productMatchesPURL(product string, pkg ImagePackage, qualifiedEco ...string) bool {
+	p, err := purl.Parse(product)
+	if err != nil || p.Version == "" {
 		return false
 	}
-	rest := product[4:]
-	if idx := strings.IndexAny(rest, "?#"); idx >= 0 {
-		rest = rest[:idx]
+	purlType, qualifiers := p.Type, p.Qualifiers
+	name, namespace, fullName := p.Name, p.Namespace, p.Name
+	if namespace != "" {
+		fullName = namespace + "/" + name
 	}
-	typeEnd := strings.Index(rest, "/")
-	if typeEnd <= 0 {
-		return false
-	}
-	purlType := strings.ToLower(rest[:typeEnd])
-	rest = rest[typeEnd+1:]
-	at := strings.LastIndex(rest, "@")
-	if at <= 0 || at+1 >= len(rest) {
-		return false
-	}
-	versionRaw := rest[at+1:]
-	pathRaw := rest[:at]
-	segments := strings.Split(pathRaw, "/")
-	if len(segments) == 0 {
-		return false
-	}
-	decoded := make([]string, 0, len(segments))
-	for _, seg := range segments {
-		if seg == "" {
+	if purlType == "rpm" {
+		productVersion, validProduct := purl.RPMVersion(p.Version, qualifiers["epoch"])
+		packageVersion, validPackage := purl.RPMVersion(pkg.Version, "")
+		if !validProduct || !validPackage || productVersion != packageVersion {
 			return false
 		}
-		dec, err := url.PathUnescape(seg)
-		if err != nil {
-			return false
-		}
-		decoded = append(decoded, dec)
-	}
-	name := decoded[len(decoded)-1]
-	namespace := strings.Join(decoded[:len(decoded)-1], "/")
-	fullName := strings.Join(decoded, "/")
-	version, err := url.PathUnescape(versionRaw)
-	if err != nil || version != pkg.Version {
+	} else if p.Version != pkg.Version {
 		return false
 	}
-	pkgEco := canonicalPackageEcosystem(pkg.Ecosystem)
+	archQual := qualifiers["arch"]
+	if archQual == "" {
+		archQual = qualifiers["architecture"]
+	}
+	if archQual != "" {
+		if !vexArchMatches(archQual, pkg.Arch) {
+			return false
+		}
+	}
+	effectiveEco := ""
+	fullDistroVer := ""
+	if len(qualifiedEco) > 0 {
+		effectiveEco = strings.TrimSpace(qualifiedEco[0])
+	}
+	if len(qualifiedEco) > 1 {
+		fullDistroVer = strings.TrimSpace(qualifiedEco[1])
+	}
+	if effectiveEco == "" {
+		effectiveEco = strings.TrimSpace(pkg.Ecosystem)
+	}
+	pkgEco := canonicalPackageEcosystem(effectiveEco)
+	if purlType == "rpm" {
+		family, release, ok := purl.RPMDistro(namespace, qualifiers["distro"])
+		if !ok || family != pkgversion.RPMDistribution(effectiveEco) || !vexReleaseMatches(release, effectiveEco, fullDistroVer) {
+			return false
+		}
+		return name == pkg.Name
+	}
+	if distroQual := qualifiers["distro"]; distroQual != "" {
+		family, release, ok := purl.ParseDistro(distroQual)
+		if family == "" && (purlType == "deb" || purlType == "apk") {
+			family = strings.ToLower(namespace)
+		}
+		if !ok || family != pkgEco || !vexReleaseMatches(release, effectiveEco, fullDistroVer) {
+			return false
+		}
+	}
 	purlEco := ""
 	switch purlType {
 	case "deb":
@@ -326,8 +340,6 @@ func productMatchesPURL(product string, pkg ImagePackage) bool {
 		if namespace == "" || strings.EqualFold(namespace, "alpine") {
 			purlEco = "alpine"
 		}
-	case "rpm":
-		purlEco = "rpm"
 	case "golang":
 		purlEco = "golang"
 	case "npm":
@@ -336,13 +348,6 @@ func productMatchesPURL(product string, pkg ImagePackage) bool {
 		purlEco = "pypi"
 	default:
 		purlEco = purlType
-	}
-	if purlType == "rpm" {
-		distro := rpmPURLDistro(namespace)
-		if distro == "" || distro != canonicalRPMDistro(pkg.Ecosystem) {
-			return false
-		}
-		return name == pkg.Name
 	}
 	if purlEco != pkgEco {
 		return false
@@ -359,12 +364,41 @@ func productMatchesPURL(product string, pkg ImagePackage) bool {
 	}
 }
 
+func vexArchMatches(purlArch, pkgArch string) bool {
+	p, k := purl.CanonicalArch(purlArch), purl.CanonicalArch(pkgArch)
+	return p != "" && k != "" && p == k
+}
+
+func releaseVersionMatches(a, b string) bool {
+	return a != "" && b != "" && (a == b || strings.HasPrefix(a, b+".") || strings.HasPrefix(b, a+"."))
+}
+
+func vexReleaseMatches(release, effectiveEco, fullDistroVer string) bool {
+	if release == "" {
+		return true
+	}
+	_, ecoVer, _ := strings.Cut(effectiveEco, ":")
+	ecoVer = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ecoVer)), "v")
+	imgVer := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(fullDistroVer)), "v")
+	if ecoVer != "" {
+		if !releaseVersionMatches(ecoVer, release) {
+			return false
+		}
+		if imgVer != "" && releaseVersionMatches(ecoVer, imgVer) {
+			return releaseVersionMatches(imgVer, release)
+		}
+		return true
+	}
+	return releaseVersionMatches(imgVer, release)
+}
+
 func rpmPURLDistro(namespace string) string {
 	namespace = strings.Trim(strings.TrimSpace(namespace), "/")
 	if namespace == "" || strings.Contains(namespace, "/") {
 		return ""
 	}
-	return canonicalRPMDistro(namespace)
+	family, _, _ := purl.RPMDistro(namespace, "")
+	return canonicalRPMDistro(family)
 }
 
 func canonicalRPMDistro(raw string) string {
@@ -372,27 +406,13 @@ func canonicalRPMDistro(raw string) string {
 	if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
 		raw = raw[:idx]
 	}
-	head, _, _ := strings.Cut(raw, ":")
-	head = strings.TrimSpace(head)
-	switch head {
-	case "red hat", "redhat", "rhel", "ubi":
-		return "redhat"
-	case "fedora":
-		return "fedora"
-	case "centos":
-		return "centos"
-	case "rocky", "rocky linux", "rockylinux":
-		return "rocky"
-	case "almalinux", "alma linux", "alma":
-		return "almalinux"
-	case "suse", "opensuse", "opensuse leap", "opensuse tumbleweed", "opensuse-leap", "opensuse-tumbleweed", "sles", "sles_sap":
-		return "suse"
-	case "amzn", "amazon", "amazon linux", "amazonlinux":
-		return "amazon"
-	case "ol", "oracle", "oracle linux", "oraclelinux":
-		return "oracle"
+	if pkgversion.RPMDistribution(raw) == "" {
+		return ""
 	}
-	return ""
+	if family := pkgversion.NormalizeEcosystem(raw); family == "rhel" {
+		return "redhat"
+	}
+	return pkgversion.NormalizeEcosystem(raw)
 }
 
 func canonicalPackageEcosystem(raw string) string {
@@ -402,6 +422,9 @@ func canonicalPackageEcosystem(raw string) string {
 	}
 	head, _, _ := strings.Cut(raw, ":")
 	head = strings.TrimSpace(head)
+	if canonicalRPMDistro(head) != "" {
+		return "rpm"
+	}
 	switch head {
 	case "ubuntu", "deb", "dpkg", "apt":
 		if head == "ubuntu" || strings.Contains(raw, "ubuntu") {
@@ -412,11 +435,7 @@ func canonicalPackageEcosystem(raw string) string {
 		return "debian"
 	case "alpine", "apk":
 		return "alpine"
-	case "red hat", "redhat", "rhel", "ubi", "centos", "rocky", "rocky linux", "rockylinux",
-		"almalinux", "alma linux", "alma", "fedora", "suse", "opensuse", "opensuse leap",
-		"opensuse tumbleweed", "opensuse-leap", "opensuse-tumbleweed", "sles", "sles_sap",
-		"amzn", "amazon", "amazon linux", "amazonlinux", "ol", "oracle", "oracle linux",
-		"oraclelinux", "rpm", "dnf", "yum":
+	case "rpm", "dnf", "yum", "zypper":
 		return "rpm"
 	case "go", "golang":
 		return "golang"

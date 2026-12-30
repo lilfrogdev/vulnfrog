@@ -149,7 +149,7 @@ func cgStrictCollectorAuthoritative(snap *models.Snapshot, name string, now time
 		maxSkew = cgMaxClockSkew
 	}
 	rep, ok := snap.Facts.RawCollectorReport(name)
-	if !ok || rep.Status != models.CollectorStatusComplete || !rep.Authoritative || rep.Truncated {
+	if !ok || rep.Status != models.CollectorStatusComplete || !rep.Authoritative || rep.Truncated || rep.Observation.IsCarriedInventory() {
 		return false
 	}
 	if rep.CollectedAt.IsZero() {

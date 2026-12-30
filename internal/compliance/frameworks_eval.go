@@ -44,7 +44,7 @@ func fwStrictCollectorAuthoritative(snap *models.Snapshot, name string, now time
 	if !ok {
 		return false
 	}
-	if rep.Status != models.CollectorStatusComplete || !rep.Authoritative || rep.Truncated {
+	if rep.Status != models.CollectorStatusComplete || !rep.Authoritative || rep.Truncated || rep.Observation.IsCarriedInventory() {
 		return false
 	}
 	if rep.CollectedAt.IsZero() {

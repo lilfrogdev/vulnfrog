@@ -460,8 +460,11 @@ func TestPriorityTriageNotAffectedZeroJSONAndNilSnapshot(t *testing.T) {
 		t.Fatalf("Evaluate error: %v", err)
 	}
 	result := response.Hosts[0]
-	if result.Verdict != models.VerdictNotAffected || result.PriorityScore != 0 || result.PriorityVersion != PriorityScoreVersion {
-		t.Fatalf("nil snapshot result = %+v, want not_affected/0/v1", result)
+	if result.Verdict != models.VerdictUnknown || result.PriorityScore != 0 || result.PriorityVersion != PriorityScoreVersion {
+		t.Fatalf("nil snapshot result = %+v, want unknown/0/v1", result)
+	}
+	if response.Summary.Unknown != 1 || response.Summary.NotAffected != 0 || len(response.Warnings) == 0 {
+		t.Fatalf("nil snapshot summary/warnings = (%+v, %v), want unknown=1 not_affected=0 with warning", response.Summary, response.Warnings)
 	}
 	raw, err := json.Marshal(result)
 	if err != nil {
@@ -1030,7 +1033,7 @@ func TestOfflineBundleQueryBatchReport(t *testing.T) {
 				Severity: models.SeverityHigh,
 				Aliases:  []string{"ALIAS-1"},
 				AffectedPackages: []models.AdvisoryAffectedPackage{{
-					Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0",
+					Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "1.5",
 				}},
 			},
 			{
@@ -1076,8 +1079,9 @@ func TestOfflineBundleQueryBatchReport(t *testing.T) {
 			t.Fatalf("openssl outcome = %+v", outcome)
 		}
 		vuln := outcome.Vulns[0]
-		if vuln.ID != "ADV-DUP" || len(vuln.Aliases) != 2 || vuln.Aliases[0] != "ALIAS-1" || vuln.Aliases[1] != "ALIAS-2" {
-			t.Fatalf("lossless duplicate advisory merge = %+v, want aliases ALIAS-1 and ALIAS-2", vuln)
+		if vuln.ID != "ADV-DUP" || vuln.Severity != models.SeverityCritical || vuln.Fixed != "2.0" ||
+			len(vuln.Aliases) != 2 || vuln.Aliases[0] != "ALIAS-1" || vuln.Aliases[1] != "ALIAS-2" {
+			t.Fatalf("lossless duplicate advisory merge = %+v, want critical, fixed 2.0, aliases ALIAS-1 and ALIAS-2", vuln)
 		}
 	}
 	curlOutcome := outcomes[2]
@@ -1089,8 +1093,10 @@ func TestOfflineBundleQueryBatchReport(t *testing.T) {
 		t.Fatalf("legacy QueryBatch error: %v", err)
 	}
 	legacyVulns := legacy[pkgKey(models.PackageInfo{Name: "openssl", Version: "1.0"})]
-	if len(legacyVulns) != 1 || len(legacyVulns[0].Aliases) != 1 || legacyVulns[0].Aliases[0] != "ALIAS-1" {
-		t.Fatalf("legacy QueryBatch changed: %+v", legacyVulns)
+	if len(legacyVulns) != 1 || legacyVulns[0].ID != "ADV-DUP" || legacyVulns[0].Severity != models.SeverityCritical ||
+		!hasAllStrings(legacyVulns[0].Aliases, "ALIAS-1", "ALIAS-2") || len(legacyVulns[0].Aliases) != 2 ||
+		legacyVulns[0].Fixed != "2.0" {
+		t.Fatalf("QueryBatch duplicate advisory merge = %+v, want critical, merged aliases, and fixed 2.0", legacyVulns)
 	}
 
 	plainPkgs := []models.PackageInfo{
@@ -1105,13 +1111,35 @@ func TestOfflineBundleQueryBatchReport(t *testing.T) {
 		t.Fatalf("normalized duplicate tuple collision=%v outcomes=%d, want false/1", plainCollision, len(plainOutcomes))
 	}
 
+	mixedEcoPkgs := []models.PackageInfo{
+		{Name: "curl", Version: "1.0", Ecosystem: "Alpine:3.20"},
+		{Name: "curl", Version: "1.0", Ecosystem: "Ubuntu:24.04"},
+	}
+	mixedOut, mixedOutcomes, mixedCollision, err := bundle.QueryBatchReport(context.Background(), mixedEcoPkgs)
+	if err != nil {
+		t.Fatalf("mixed ecosystem QueryBatchReport error: %v", err)
+	}
+	if !mixedCollision || len(mixedOutcomes) != 2 {
+		t.Fatalf("mixed ecosystem collision=%v outcomes=%d, want true/2", mixedCollision, len(mixedOutcomes))
+	}
+	if got := mixedOut["curl@1.0"]; len(got) != 1 || got[0].ID != "ADV-OTHER" {
+		t.Fatalf("mixed ecosystem out[curl@1.0] = %+v, want ADV-OTHER preserved", got)
+	}
+
 	cache := NewOfflineBundleMatchCache()
 	cachedCtx := WithOfflineBundleMatchCache(context.Background(), cache)
 	_, cachedFirst, _, err := bundle.queryBatchReportWithCache(cachedCtx, pkgs, cache, 1)
 	if err != nil {
 		t.Fatalf("cached first error: %v", err)
 	}
+	if cache.Len() != 2 {
+		t.Fatalf("cache.Len() = %d, want 2 unique match keys", cache.Len())
+	}
+	// Empty non-nil index ensures the second call must serve from cache rather than re-matching advisories.
+	savedByPackage := bundle.byPackage
+	bundle.byPackage = map[string][]int{}
 	_, cachedSecond, _, err := bundle.queryBatchReportWithCache(cachedCtx, pkgs, cache, 1)
+	bundle.byPackage = savedByPackage
 	if err != nil {
 		t.Fatalf("cached second error: %v", err)
 	}
@@ -1219,7 +1247,7 @@ func TestOSVQueryBatchReportAliasPreservingMerges(t *testing.T) {
 	})
 
 	t.Run("lossless helper unions aliases and fixunknown", func(t *testing.T) {
-		merged := mergeVulnerabilitiesLossless(
+		merged := mergeVulnerabilities(
 			[]Vulnerability{{ID: "CVE-2025-X", Summary: "first", Aliases: []string{"A"}}},
 			[]Vulnerability{{ID: "CVE-2025-X", Summary: "second", Aliases: []string{"B", "A"}, FixUnknown: true}},
 		)
@@ -1241,7 +1269,7 @@ func TestOSVQueryBatchLegacyCompatibilityAndReportLossless(t *testing.T) {
 				Severity: models.SeverityHigh,
 				Aliases:  []string{"ALIAS-1"},
 				AffectedPackages: []models.AdvisoryAffectedPackage{{
-					Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "2.0",
+					Name: "openssl", Ecosystem: "Ubuntu:24.04", Introduced: "0", Fixed: "1.5",
 				}},
 			},
 			{
@@ -1267,8 +1295,10 @@ func TestOSVQueryBatchLegacyCompatibilityAndReportLossless(t *testing.T) {
 		}
 		got := out[key]
 		if len(got) != 1 || got[0].ID != "ADV-DUP" || got[0].Summary != "dup first" ||
-			len(got[0].Aliases) != 1 || got[0].Aliases[0] != "ALIAS-1" {
-			t.Fatalf("legacy vulns = %+v, want first duplicate advisory with single alias", got)
+			got[0].Severity != models.SeverityCritical ||
+			!hasAllStrings(got[0].Aliases, "ALIAS-1", "ALIAS-2") || len(got[0].Aliases) != 2 ||
+			got[0].Fixed != "2.0" {
+			t.Fatalf("QueryBatch vulns = %+v, want critical merged duplicate advisory with both aliases and fixed 2.0", got)
 		}
 	}
 	checkReport := func(t *testing.T, report OSVBatchReport) {
@@ -1285,8 +1315,9 @@ func TestOSVQueryBatchLegacyCompatibilityAndReportLossless(t *testing.T) {
 				t.Fatalf("outcome = %+v, want one lossless openssl advisory", outcome)
 			}
 			vuln := outcome.Vulns[0]
-			if vuln.ID != "ADV-DUP" || !hasAllStrings(vuln.Aliases, "ALIAS-1", "ALIAS-2") || len(vuln.Aliases) != 2 {
-				t.Fatalf("lossless outcome vuln = %+v, want both duplicate aliases", vuln)
+			if vuln.ID != "ADV-DUP" || vuln.Severity != models.SeverityCritical || vuln.Fixed != "2.0" ||
+				!hasAllStrings(vuln.Aliases, "ALIAS-1", "ALIAS-2") || len(vuln.Aliases) != 2 {
+				t.Fatalf("lossless outcome vuln = %+v, want critical, fixed 2.0, and both duplicate aliases", vuln)
 			}
 			archSeen[outcome.Arch] = true
 		}
@@ -1478,9 +1509,9 @@ func TestOSVQueryBatchReportPreservesCompletedBundleMatchesOnLosslessCancel(t *t
 	client := NewOSVClient("", nil)
 	client.SetOfflineBundle(bundle, true)
 
-	// Allow legacy pass (initial check + 12 packages = 13 checks) to finish, then cancel in lossless pass.
+	// Allow initial check plus 5 package matches before canceling mid-pass.
 	ctx := &priorityTestCountdownCtx{Context: context.Background()}
-	ctx.checksLeft.Store(14)
+	ctx.checksLeft.Store(6)
 
 	out, report, err := client.QueryBatchReport(ctx, pkgs)
 	if !errors.Is(err, context.Canceled) {
@@ -1489,8 +1520,26 @@ func TestOSVQueryBatchReportPreservesCompletedBundleMatchesOnLosslessCancel(t *t
 	if report.BundleErr == nil {
 		t.Fatalf("report.BundleErr = nil, want cancellation error")
 	}
-	if len(out) != len(pkgs) {
-		t.Fatalf("completed legacy bundle matches = %d, want all %d preserved", len(out), len(pkgs))
+	if len(out) != 5 || len(report.PerPackage) != 5 {
+		t.Fatalf("completed bundle matches = %d, PerPackage = %d, want 5/5 preserved before cancel", len(out), len(report.PerPackage))
+	}
+
+	cache := NewOfflineBundleMatchCache()
+	cachedCancelCtx := &priorityTestCountdownCtx{Context: WithOfflineBundleMatchCache(context.Background(), cache)}
+	cachedCancelCtx.checksLeft.Store(6)
+	cachedOut, cachedReport, cachedErr := client.QueryBatchReport(cachedCancelCtx, pkgs)
+	if !errors.Is(cachedErr, context.Canceled) || cachedReport.BundleErr == nil {
+		t.Fatalf("cached cancel err=%v bundleErr=%v, want context.Canceled", cachedErr, cachedReport.BundleErr)
+	}
+	if len(cachedOut) != 5 || cache.Len() != 5 {
+		t.Fatalf("cached cancel matches=%d cache.Len=%d, want 5/5", len(cachedOut), cache.Len())
+	}
+	savedIndex := bundle.byPackage
+	bundle.byPackage = map[string][]int{}
+	hitOut, _, hitErr := client.QueryBatchReport(WithOfflineBundleMatchCache(context.Background(), cache), pkgs[:5])
+	bundle.byPackage = savedIndex
+	if hitErr != nil || len(hitOut) != 5 {
+		t.Fatalf("post-cancel cache reuse err=%v matches=%d, want nil/5", hitErr, len(hitOut))
 	}
 }
 

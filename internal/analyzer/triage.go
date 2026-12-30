@@ -3,6 +3,7 @@ package analyzer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -62,6 +63,7 @@ type TriageEngine struct {
 	static      map[string]models.TriageAdvisory
 	offline     bool
 	bundle      *OfflineBundle
+	bundleGen   uint64
 	bundleValid func() bool
 
 	mu                  sync.RWMutex
@@ -93,8 +95,10 @@ type versionRange struct {
 	introduced   string
 	fixed        string
 	lastAffected string
+	limit        string
 	versions     []string
 	ecosystem    string
+	rangeType    string
 }
 
 type packageTarget struct {
@@ -113,34 +117,51 @@ type triageQuery struct {
 }
 
 type evalAsset struct {
-	asset models.TriageMatchedAsset
-	arch  string
+	asset     models.TriageMatchedAsset
+	arch      string
+	ecosystem string
+	manager   string
+	confirmed bool
+}
+
+type evalSocket struct {
+	socket    models.ListeningSocket
+	confirmed bool
 }
 
 type hostEvaluation struct {
-	assetKeys      map[string]struct{}
-	affectedAssets []evalAsset
-	query          triageQuery
-	host           models.Host
-	snapshot       *models.Snapshot
-	now            time.Time
-	fwIdx          firewallIndex
-	fwReady        bool
-	reachIdx       *reachabilityIndex
-	containerInv   *containerInventory
-	facts          models.SnapshotFacts
-	result         models.TriageHostResult
-	present        bool
-	running        bool
-	patched        bool
-	exposed        bool
-	mitigated      bool
-	sockets        []models.ListeningSocket
-	socketKeys     map[string]struct{}
-	packageManager string
-	primaryPackage string
-	rootSeen       bool
-	privilegedSeen bool
+	assetKeys                map[string]struct{}
+	affectedAssets           []evalAsset
+	query                    triageQuery
+	host                     models.Host
+	snapshot                 *models.Snapshot
+	now                      time.Time
+	fwIdx                    firewallIndex
+	fwReady                  bool
+	reachIdx                 *reachabilityIndex
+	containerInv             *containerInventory
+	facts                    models.SnapshotFacts
+	result                   models.TriageHostResult
+	present                  bool
+	confirmedAffected        bool
+	inconclusive             bool
+	running                  bool
+	confirmedRunning         bool
+	containerStateUnverified bool
+	serviceStateUnverified   bool
+	stalePackageEvidence     bool
+	patched                  bool
+	exposed                  bool
+	confirmedExposed         bool
+	mitigated                bool
+	sockets                  []evalSocket
+	socketKeys               map[string]int
+	packageManager           string
+	primaryPackage           string
+	rootSeen                 bool
+	confirmedRootSeen        bool
+	privilegedSeen           bool
+	confirmedPrivilegedSeen  bool
 }
 
 func NewTriageEngine(opts TriageOptions) *TriageEngine {
@@ -192,6 +213,7 @@ func (e *TriageEngine) SetOfflineBundle(bundle *OfflineBundle) {
 	}
 	e.mu.Lock()
 	e.bundle = bundle
+	e.bundleGen++
 	e.mu.Unlock()
 }
 
@@ -201,22 +223,42 @@ func (e *TriageEngine) SetOfflineBundleValidator(fn func() bool) {
 	}
 	e.mu.Lock()
 	e.bundleValid = fn
+	e.bundleGen++
 	e.mu.Unlock()
 }
 
-func (e *TriageEngine) OfflineBundle() *OfflineBundle { return e.bundleSnapshot() }
+func (e *TriageEngine) OfflineBundle() *OfflineBundle {
+	bundle, _ := e.bundleSnapshotWithStatus()
+	return bundle
+}
 
 func (e *TriageEngine) bundleSnapshot() *OfflineBundle {
-	if e == nil {
-		return nil
-	}
-	e.mu.RLock()
-	bundle, valid := e.bundle, e.bundleValid
-	e.mu.RUnlock()
-	if bundle != nil && valid != nil && !valid() {
-		return nil
-	}
+	bundle, _ := e.bundleSnapshotWithStatus()
 	return bundle
+}
+
+func (e *TriageEngine) bundleSnapshotWithStatus() (*OfflineBundle, bool) {
+	if e == nil {
+		return nil, false
+	}
+	for {
+		e.mu.RLock()
+		bundle, gen, valid := e.bundle, e.bundleGen, e.bundleValid
+		e.mu.RUnlock()
+		if valid == nil {
+			return bundle, false
+		}
+		ok := valid()
+		e.mu.RLock()
+		unchanged := e.bundleGen == gen && e.bundle == bundle
+		e.mu.RUnlock()
+		if unchanged {
+			if !ok {
+				return nil, true
+			}
+			return bundle, false
+		}
+	}
 }
 
 func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, hosts []TriageHostInput) (*models.TriageResponse, error) {
@@ -246,10 +288,28 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 		} else {
 			loaded := false
 			var loadErr error
-			if bundle := e.bundleSnapshot(); bundle != nil {
+			bundle, bundleRejected := e.bundleSnapshotWithStatus()
+			if bundle == nil && !bundleRejected && e.offline && e.osv != nil {
+				switch fetcher := e.osv.(type) {
+				case *OSVClient:
+					if fetcher != nil {
+						if b, _, _, expired := fetcher.offlineConfig(); b != nil && !expired {
+							bundle = b
+						}
+					}
+				case *OfflineBundle:
+					if fetcher != nil {
+						bundle = fetcher
+					}
+				}
+			}
+			if bundle != nil {
 				fetched, err := bundle.GetAdvisory(ctx, id)
 				switch {
 				case err != nil:
+					if errors.Is(err, ErrUnsupportedBundleRangeType) {
+						return nil, fmt.Errorf("unable to load advisory %s: %w", id, err)
+					}
 					loadErr = err
 				case fetched != nil:
 					advisory = cloneTriageAdvisory(*fetched)
@@ -258,9 +318,37 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 					loadErr = fmt.Errorf("advisory %s was not found", id)
 				}
 			}
-			if !loaded && !e.offline && e.osv != nil {
-				fetched, err := e.osv.GetAdvisory(ctx, id)
+			canCallLiveOSV := !loaded && !e.offline && e.osv != nil
+			if canCallLiveOSV {
+				switch fetcher := e.osv.(type) {
+				case *OSVClient:
+					if fetcher == nil {
+						canCallLiveOSV = false
+					}
+				case *OfflineBundle:
+					if fetcher == nil || bundleRejected {
+						canCallLiveOSV = false
+					}
+				}
+			}
+			if canCallLiveOSV {
+				var (
+					fetched *models.TriageAdvisory
+					err     error
+				)
+				if bundleRejected {
+					if cl, ok := e.osv.(*OSVClient); ok && cl != nil {
+						fetched, err = cl.GetAdvisoryNetworkOnly(ctx, id)
+					} else {
+						fetched, err = e.osv.GetAdvisory(ctx, id)
+					}
+				} else {
+					fetched, err = e.osv.GetAdvisory(ctx, id)
+				}
 				if err != nil {
+					if errors.Is(err, ErrUnsupportedBundleRangeType) {
+						return nil, fmt.Errorf("unable to load advisory %s: %w", id, err)
+					}
 					loadErr = err
 				} else if fetched != nil {
 					advisory = cloneTriageAdvisory(*fetched)
@@ -305,19 +393,43 @@ func (e *TriageEngine) Evaluate(ctx context.Context, req models.TriageRequest, h
 		response.Advisory = &advisory
 	}
 
+	if err := validateBundleAdvisories([]models.TriageAdvisory{advisory}); err != nil {
+		return nil, err
+	}
 	query := newTriageQuery(req, &advisory)
 	type sortableHostResult struct {
 		result    models.TriageHostResult
 		critDelta int
 	}
 	items := make([]sortableHostResult, 0, len(hosts))
+	anyInconclusive := false
+	anyMissingInventory := false
+	anyUnevaluable := false
 	for _, host := range hosts {
-		result := evaluateHost(query, host)
+		result, hostInconclusive, hostMissingInv, hostUnevaluable := evaluateHostWithStatus(query, host)
+		if hostInconclusive {
+			anyInconclusive = true
+		}
+		if hostMissingInv {
+			anyMissingInventory = true
+		}
+		if hostUnevaluable {
+			anyUnevaluable = true
+		}
 		critDelta := 0
-		if result.Verdict != models.VerdictNotAffected {
+		if result.Verdict != models.VerdictNotAffected && result.Verdict != models.VerdictUnknown {
 			critDelta = ResolveAssetCriticality(host.Host).Delta
 		}
 		items = append(items, sortableHostResult{result: result, critDelta: critDelta})
+	}
+	if anyInconclusive {
+		response.Warnings = append(response.Warnings, "advisory version comparator was inconclusive for one or more packages; affectedness could not be conclusively verified")
+	}
+	if anyUnevaluable {
+		response.Warnings = append(response.Warnings, "advisory has no evaluable package, image, service, or port selectors; affectedness could not be verified")
+	}
+	if anyMissingInventory {
+		response.Warnings = append(response.Warnings, "required host inventory or collector evidence was unavailable, stale, or non-authoritative for one or more hosts; absence could not be verified")
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		left, right := verdictRank(items[i].result.Verdict), verdictRank(items[j].result.Verdict)
@@ -404,44 +516,65 @@ func newTriageQuery(req models.TriageRequest, advisory *models.TriageAdvisory) t
 				introduced:   affected.Introduced,
 				fixed:        affected.Fixed,
 				lastAffected: affected.LastAffected,
+				limit:        affected.Limit,
 				versions:     append([]string(nil), affected.Versions...),
 				ecosystem:    affected.Ecosystem,
+				rangeType:    affected.RangeType,
 			})
 		}
 	}
 	if req.Package != "" {
+		reqPkgTrim := strings.TrimSpace(req.Package)
 		matched := false
 		for i := range query.targets {
-			if packageMatches(req.Package, query.targets[i].name) {
-				matched = true
-				if req.VersionLT != "" {
-					var ecosystems []string
-					hasEmpty := false
-					for _, r := range query.targets[i].ranges {
-						if strings.TrimSpace(r.ecosystem) == "" {
-							hasEmpty = true
-							continue
-						}
-						found := false
-						for _, existing := range ecosystems {
-							if existing == r.ecosystem {
-								found = true
-								break
-							}
-						}
-						if !found {
-							ecosystems = append(ecosystems, r.ecosystem)
-						}
+			if !packageMatches(req.Package, query.targets[i].name) {
+				continue
+			}
+			exactName := reqPkgTrim == strings.TrimSpace(query.targets[i].name)
+			var rpmKeep, matchable []versionRange
+			if exactName {
+				matchable = query.targets[i].ranges
+			} else {
+				for _, r := range query.targets[i].ranges {
+					if IsRPMEcosystem(r.ecosystem) || strings.TrimSpace(r.ecosystem) == "" {
+						rpmKeep = append(rpmKeep, r)
+					} else {
+						matchable = append(matchable, r)
 					}
-					ranges := make([]versionRange, 0, len(ecosystems)+1)
-					if hasEmpty || len(ecosystems) == 0 {
-						ranges = append(ranges, versionRange{introduced: "0", fixed: req.VersionLT})
-					}
-					for _, ecosystem := range ecosystems {
-						ranges = append(ranges, versionRange{introduced: "0", fixed: req.VersionLT, ecosystem: ecosystem})
-					}
-					query.targets[i].ranges = ranges
 				}
+			}
+			if len(matchable) == 0 {
+				continue
+			}
+			matched = true
+			if req.VersionLT != "" {
+				var ecosystems []string
+				hasEmpty := false
+				for _, r := range matchable {
+					if strings.TrimSpace(r.ecosystem) == "" {
+						hasEmpty = true
+						continue
+					}
+					found := false
+					for _, existing := range ecosystems {
+						if existing == r.ecosystem {
+							found = true
+							break
+						}
+					}
+					if !found {
+						ecosystems = append(ecosystems, r.ecosystem)
+					}
+				}
+				ranges := make([]versionRange, 0, len(rpmKeep)+len(ecosystems)+1)
+				ranges = append(ranges, rpmKeep...)
+				if hasEmpty || len(ecosystems) == 0 {
+					ranges = append(ranges, versionRange{introduced: "0", fixed: req.VersionLT})
+				}
+				for _, ecosystem := range ecosystems {
+					ranges = append(ranges, versionRange{introduced: "0", fixed: req.VersionLT, ecosystem: ecosystem})
+				}
+				query.targets[i].ranges = ranges
 			}
 		}
 		if !matched {
@@ -457,7 +590,7 @@ func (q *triageQuery) addTarget(name string, r versionRange) {
 		return
 	}
 	for i := range q.targets {
-		if strings.EqualFold(q.targets[i].name, name) {
+		if q.targets[i].name == name {
 			q.targets[i].ranges = append(q.targets[i].ranges, r)
 			return
 		}
@@ -465,23 +598,50 @@ func (q *triageQuery) addTarget(name string, r versionRange) {
 	q.targets = append(q.targets, packageTarget{name: name, ranges: []versionRange{r}})
 }
 
-func (q triageQuery) matchTargetForPackage(pkg models.PackageInfo, hostDistroVersion string) (packageTarget, bool) {
+func isCaseSensitivePackageEcosystem(ecosystem, manager string) bool {
+	return IsRPMEcosystem(ecosystem) || IsRPMEcosystem(manager)
+}
+
+func (q triageQuery) matchTargetForPackage(pkg models.PackageInfo, host *models.HostMetadata) (packageTarget, bool, bool) {
+	uncertain := false
+	filter := func(ranges []versionRange) []versionRange {
+		filtered, missing := filterRangesForPackageForHost(ranges, pkg, host)
+		uncertain = uncertain || missing
+		return filtered
+	}
+	caseSens := isCaseSensitivePackageEcosystem(pkg.Ecosystem, pkg.Manager)
+	trimmedPkg := strings.TrimSpace(pkg.Name)
 	norm := normalizePackageName(pkg.Name)
+	var exactName string
+	var exactRanges []versionRange
 	for _, target := range q.targets {
-		if normalizePackageName(target.name) != norm {
+		if caseSens {
+			if strings.TrimSpace(target.name) != trimmedPkg {
+				continue
+			}
+		} else if normalizePackageName(target.name) != norm {
 			continue
 		}
-		if ranges, keep := filterRangesForPackage(target.ranges, pkg, hostDistroVersion); keep {
-			return packageTarget{name: target.name, ranges: ranges}, true
+		if ranges := filter(target.ranges); len(ranges) != 0 {
+			if exactName == "" {
+				exactName = target.name
+			}
+			exactRanges = append(exactRanges, ranges...)
 		}
+	}
+	if len(exactRanges) > 0 {
+		return packageTarget{name: exactName, ranges: exactRanges}, true, uncertain
 	}
 	var aliasName string
 	var aliasRanges []versionRange
 	for _, target := range q.targets {
+		if caseSens && strings.EqualFold(strings.TrimSpace(target.name), trimmedPkg) && strings.TrimSpace(target.name) != trimmedPkg {
+			continue
+		}
 		if !packageMatches(pkg.Name, target.name) {
 			continue
 		}
-		if ranges, keep := filterRangesForPackage(target.ranges, pkg, hostDistroVersion); keep {
+		if ranges := filter(target.ranges); len(ranges) != 0 {
 			if aliasName == "" {
 				aliasName = target.name
 			}
@@ -489,9 +649,9 @@ func (q triageQuery) matchTargetForPackage(pkg models.PackageInfo, hostDistroVer
 		}
 	}
 	if len(aliasRanges) > 0 {
-		return packageTarget{name: aliasName, ranges: aliasRanges}, true
+		return packageTarget{name: aliasName, ranges: aliasRanges}, true, uncertain
 	}
-	return packageTarget{}, false
+	return packageTarget{}, false, uncertain
 }
 
 func (q triageQuery) isSSH() bool {
@@ -507,21 +667,40 @@ func (q triageQuery) isSSH() bool {
 	return false
 }
 
-func filterRangesForPackage(ranges []versionRange, pkg models.PackageInfo, hostDistroVersion string) ([]versionRange, bool) {
-	thirdParty := models.IsThirdPartyDebPackage(pkg)
-	pkgEco := ""
-	if !thirdParty {
-		pkgEco = strings.TrimSpace(pkg.Ecosystem)
-		if pkgEco == "" && strings.TrimSpace(pkg.Manager) != "" {
-			pkgEco = strings.TrimSpace(pkg.Manager)
-		}
-		if pkgEco != "" && !strings.Contains(pkgEco, ":") && hostDistroVersion != "" {
-			pkgEco = packageEcosystemWithRelease(pkg, hostDistroVersion)
-		}
-		if pkgEco != "" {
-			pkgEco = normalizeEcosystem(pkgEco)
+func needsHostIdentity(pkg models.PackageInfo, resolved, distro, affected string) bool {
+	base, release := osvEcosystemParts(affected)
+	switch strings.ToLower(strings.TrimSpace(resolved)) {
+	case "", "linux":
+		return true
+	case "rpm", "dnf", "yum", "zypper":
+		return IsRPMEcosystem(base)
+	case "apt", "dpkg", "deb":
+		return base == "ubuntu" || base == "debian"
+	case "red hat":
+		if distro == "" && strings.EqualFold(pkg.Manager, "rpm") && IsRPMEcosystem(base) {
+			return true
 		}
 	}
+	_, pkgRelease := osvEcosystemParts(resolved)
+	return release != "" && pkgRelease == "" && osvEcosystemMatches(affected, resolved)
+}
+
+func filterRangesForPackage(ranges []versionRange, pkg models.PackageInfo, hostDistroVersion string) ([]versionRange, bool) {
+	filtered, _ := filterRangesForPackageForHost(ranges, pkg, &models.HostMetadata{DistroVersion: hostDistroVersion})
+	return filtered, len(filtered) > 0
+}
+
+func filterRangesForPackageForHost(ranges []versionRange, pkg models.PackageInfo, host *models.HostMetadata) ([]versionRange, bool) {
+	thirdParty := models.IsThirdPartyDebPackage(pkg)
+	resolved := strings.TrimSpace(pkg.Ecosystem)
+	if host != nil && !thirdParty && !strings.Contains(resolved, ":") && (host.Distro != "" || host.DistroVersion != "") {
+		resolved = normalizedPackageEcosystemForHost(pkg, host.Distro, host.DistroVersion)
+	}
+	if resolved == "" {
+		resolved = strings.TrimSpace(pkg.Manager)
+	}
+	pkgEco := normalizeEcosystem(resolved)
+	uncertain := false
 	filtered := make([]versionRange, 0, len(ranges))
 	for _, r := range ranges {
 		if strings.TrimSpace(r.ecosystem) == "" {
@@ -531,14 +710,180 @@ func filterRangesForPackage(ranges []versionRange, pkg models.PackageInfo, hostD
 		if thirdParty {
 			continue
 		}
-		if pkgEco == "" || osvEcosystemMatches(r.ecosystem, pkgEco) {
+		if host != nil && needsHostIdentity(pkg, resolved, host.Distro, r.ecosystem) {
+			uncertain = true
+			continue
+		}
+		if resolved == "" || osvEcosystemMatches(r.ecosystem, pkgEco) {
 			filtered = append(filtered, r)
 		}
 	}
-	return filtered, len(filtered) > 0
+	return filtered, uncertain
 }
 
 func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostResult {
+	res, _, _, _ := evaluateHostWithStatus(query, input)
+	return res
+}
+
+func triageHasActiveOrUnknownContainer(facts models.SnapshotFacts) bool {
+	for _, ctr := range facts.Docker.Containers {
+		if !containerExplicitlyInactive(ctr.State) {
+			return true
+		}
+	}
+	return false
+}
+
+func triageCollectorAuthoritativeFresh(facts models.SnapshotFacts, snap *models.Snapshot, name string, now time.Time) bool {
+	if (name == "ports" && !portsCompleteFamiliesForCarry(facts)) || !facts.CollectorAuthoritativeAt(name, now) {
+		return false
+	}
+	return snap == nil || snap.CreatedAt.IsZero() || snap.CreatedAt.Equal(now) || facts.CollectorAuthoritativeAt(name, snap.CreatedAt)
+}
+
+func triageRuntimeCollectorAuthoritative(facts models.SnapshotFacts, snap *models.Snapshot, name string, now time.Time) bool {
+	return triageCollectorAuthoritativeFresh(facts, snap, name, now)
+}
+
+func triagePositiveCollectorFresh(facts models.SnapshotFacts, snap *models.Snapshot, name string, now time.Time) bool {
+	ingestNow := time.Time{}
+	if snap != nil && !snap.CreatedAt.IsZero() && !snap.CreatedAt.Equal(now) {
+		ingestNow = snap.CreatedAt
+	}
+	rep, hasRep := facts.RawCollectorReport(name)
+	if hasRep {
+		if rep.Observation.IsCarriedInventory() {
+			return false
+		}
+		status := strings.ToLower(strings.TrimSpace(rep.Status))
+		switch status {
+		case models.CollectorStatusComplete:
+			if !rep.Authoritative || rep.Truncated || strings.TrimSpace(rep.Error) != "" {
+				return false
+			}
+		case models.CollectorStatusPartial:
+			if strings.TrimSpace(rep.Error) != "" {
+				return false
+			}
+		default:
+			return false
+		}
+		if rep.CoverageVersion != 0 && rep.CoverageVersion != models.CurrentCoverageVersion {
+			return false
+		}
+		if rep.CollectedAt.IsZero() {
+			return false
+		}
+		if !rep.StartedAt.IsZero() && rep.StartedAt.After(rep.CollectedAt) {
+			return false
+		}
+		checkAt := func(ref time.Time) bool {
+			if rep.Observation != nil {
+				if err := models.ValidateObservation(*rep.Observation); err != nil {
+					return false
+				}
+				requireObservedAt := models.ObservationRequiresTimestamp(facts, rep, rep.Observation)
+				if state, _ := models.EvaluateResourceObservation(rep.Observation, ref, models.DefaultMaxFreshnessAge, models.DefaultMaxClockSkew, requireObservedAt); state == models.ObservationStateUnknown {
+					return false
+				}
+			}
+			if !ref.IsZero() {
+				if !rep.StartedAt.IsZero() && (rep.StartedAt.After(ref.Add(models.DefaultMaxClockSkew)) || ref.Sub(rep.StartedAt) > models.DefaultMaxFreshnessAge) {
+					return false
+				}
+				if rep.CollectedAt.After(ref.Add(models.DefaultMaxClockSkew)) || ref.Sub(rep.CollectedAt) > models.DefaultMaxFreshnessAge {
+					return false
+				}
+			}
+			return true
+		}
+		if !checkAt(now) {
+			return false
+		}
+		if !ingestNow.IsZero() && !checkAt(ingestNow) {
+			return false
+		}
+		return true
+	}
+	if facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion {
+		return false
+	}
+	if snap != nil {
+		ts := snap.CollectedAt
+		if ts.IsZero() {
+			ts = snap.CreatedAt
+		}
+		if !ts.IsZero() {
+			if !now.IsZero() && (ts.After(now.Add(models.DefaultMaxClockSkew)) || now.Sub(ts) > models.DefaultMaxFreshnessAge) {
+				return false
+			}
+			if !ingestNow.IsZero() && (ts.After(ingestNow.Add(models.DefaultMaxClockSkew)) || ingestNow.Sub(ts) > models.DefaultMaxFreshnessAge) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// PositiveCollectorFresh reports whether collector evidence is fresh and usable for positive matching.
+func PositiveCollectorFresh(facts models.SnapshotFacts, snap *models.Snapshot, name string, now time.Time) bool {
+	return triagePositiveCollectorFresh(facts, snap, name, now)
+}
+
+func triageListenerEvidenceFresh(facts models.SnapshotFacts, snap *models.Snapshot, now time.Time) bool {
+	return triagePositiveCollectorFresh(facts, snap, "ports", now)
+}
+
+func triageAbsenceAuthoritative(query triageQuery, facts models.SnapshotFacts, snap *models.Snapshot, now time.Time) (ok bool, unevaluable bool, reason string) {
+	hasPkg := len(query.targets) > 0
+	hasImage := strings.TrimSpace(query.image) != ""
+	hasService := strings.TrimSpace(query.service) != ""
+	hasPort := query.port > 0
+	if !hasPkg && !hasImage && !hasService && !hasPort {
+		return false, true, "Advisory has no evaluable package, image, service, or port selectors, so affectedness cannot be verified."
+	}
+	if hasPkg {
+		if !triageCollectorAuthoritativeFresh(facts, snap, "packages", now) {
+			return false, false, "Package inventory is unavailable, stale, or non-authoritative, so absence of the affected package cannot be verified."
+		}
+		_, hasDockerRep := facts.RawCollectorReport("docker")
+		_, hasContPkgRep := facts.RawCollectorReport("container_packages")
+		if hasDockerRep || facts.Docker.Available || len(facts.Docker.Containers) > 0 {
+			if !triageCollectorAuthoritativeFresh(facts, snap, "docker", now) {
+				return false, false, "Container runtime inventory is unavailable, stale, or non-authoritative, so absence of the affected package in containers cannot be verified."
+			}
+		}
+		if triageHasActiveOrUnknownContainer(facts) || len(facts.ContainerPackages) > 0 {
+			if !triageCollectorAuthoritativeFresh(facts, snap, "container_packages", now) {
+				return false, false, "Container package inventory is unavailable, stale, or non-authoritative for running containers, so absence of the affected package cannot be verified."
+			}
+		} else if !hasDockerRep && hasContPkgRep && !triageCollectorAuthoritativeFresh(facts, snap, "container_packages", now) {
+			return false, false, "Container package inventory is unavailable, stale, or non-authoritative, so absence of the affected package cannot be verified."
+		}
+		return true, false, ""
+	}
+	if hasImage && !triageCollectorAuthoritativeFresh(facts, snap, "docker", now) {
+		return false, false, "Container runtime inventory is unavailable, stale, or non-authoritative, so absence of the affected image cannot be verified."
+	}
+	if hasService {
+		if !triageCollectorAuthoritativeFresh(facts, snap, "services", now) || !triageCollectorAuthoritativeFresh(facts, snap, "ports", now) {
+			return false, false, "Service or port inventory is unavailable, stale, or non-authoritative, so absence of the affected service cannot be verified."
+		}
+		if !isDockerDaemonQuery(query.service) {
+			_, hasDockerRep := facts.RawCollectorReport("docker")
+			if (hasDockerRep || facts.Docker.Available || len(facts.Docker.Containers) > 0) && !triageCollectorAuthoritativeFresh(facts, snap, "docker", now) {
+				return false, false, "Container runtime inventory is unavailable, stale, or non-authoritative, so absence of the affected service in containers cannot be verified."
+			}
+		}
+	}
+	if hasPort && !triageCollectorAuthoritativeFresh(facts, snap, "ports", now) {
+		return false, false, "Port inventory is unavailable, stale, or non-authoritative, so absence of the affected port cannot be verified."
+	}
+	return true, false, ""
+}
+
+func evaluateHostWithStatus(query triageQuery, input TriageHostInput) (models.TriageHostResult, bool, bool, bool) {
 	host := input.Host
 	hostname := host.Hostname
 	if hostname == "" && input.Snapshot != nil {
@@ -564,53 +909,124 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 			})
 			result.Reachability = &reachability
 		}
-		result.Verdict = models.VerdictNotAffected
+		result.Verdict = models.VerdictUnknown
 		result.PriorityScore = 0
 		result.PriorityVersion = PriorityScoreVersion
 		result.Reasons = append(result.Reasons, "No snapshot is available for this host, so exposure cannot be verified.")
-		return result
+		return result, false, true, false
 	}
 
 	facts := input.Snapshot.Facts
-	distro := host.Distro
-	if distro == "" {
-		distro = facts.Host.Distro
+	now := time.Now().UTC()
+	hostFresh := triageCollectorAuthoritativeFresh(facts, input.Snapshot, "host", now)
+	var identity models.HostMetadata
+	if hostFresh {
+		identity = facts.Host
 	}
+	distro, hostDistroVersion := identity.Distro, identity.DistroVersion
 	result.Distro = distro
 
 	ev := &hostEvaluation{
 		query:          query,
 		host:           host,
 		snapshot:       input.Snapshot,
-		now:            time.Now().UTC(),
+		now:            now,
 		facts:          facts,
 		result:         result,
-		socketKeys:     make(map[string]struct{}),
-		packageManager: managerFromEcosystem(distro + " " + facts.Host.Distro + " " + facts.Host.OS),
+		socketKeys:     make(map[string]int),
+		packageManager: managerFromEcosystem(distro),
 	}
 
-	hostDistroVersion := host.DistroVersion
-	if hostDistroVersion == "" {
-		hostDistroVersion = facts.Host.DistroVersion
-	}
-
+	pkgsFresh := triagePositiveCollectorFresh(facts, input.Snapshot, "packages", ev.now)
 	var idx *snapshotIndex
 	for _, pkg := range facts.Packages {
-		target, ok := query.matchTargetForPackage(pkg, hostDistroVersion)
+		target, ok, missingIdentity := query.matchTargetForPackage(pkg, &identity)
+		if missingIdentity {
+			ev.inconclusive = true
+			ev.addReason("Fresh host distribution and release evidence is required to verify applicability to %s.", pkg.Name)
+		}
 		if !ok {
 			continue
 		}
 		if idx == nil {
-			idx = newSnapshotIndexWithFirewall(facts, true, ev.firewall())
+			idx = newHostRuntimeSnapshotIndex(facts, input.Snapshot, ev.now, ev.firewall(), nil)
 		}
-		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Arch, pkg.Manager, pkg.Ecosystem, "", "", "", idx.packageRunning(pkg.Name))
+		if idx.packageHasUnverifiedService(pkg.Name) {
+			ev.serviceStateUnverified = true
+		}
+		evalEco := pkg.Ecosystem
+		if !models.IsThirdPartyDebPackage(pkg) && (distro != "" || hostDistroVersion != "") {
+			if norm := normalizedPackageEcosystemForHost(pkg, distro, hostDistroVersion); norm != "" {
+				evalEco = norm
+			}
+		}
+		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Arch, pkg.Manager, evalEco, false, "", "", "", idx.packageRunning(pkg.Name), pkgsFresh)
 	}
 
+	resolvedContainerDistroKey := func(pkg models.ContainerPackageInfo) string {
+		if strings.TrimSpace(pkg.ContainerID) == "" && strings.TrimSpace(pkg.ContainerName) == "" {
+			return ""
+		}
+		res := ev.containers().resolveExplicit(pkg.ContainerID, pkg.ContainerName)
+		if res.state == containerMatchFound {
+			if res.container.ID != "" {
+				return "id:" + res.container.ID
+			}
+			if res.container.Name != "" {
+				if _, cnt := ev.containers().matchName(res.container.Name); cnt == 1 {
+					return "name:" + res.container.Name
+				}
+			}
+			return ""
+		}
+		if len(facts.Docker.Containers) == 0 {
+			if id := strings.TrimSpace(pkg.ContainerID); id != "" {
+				return "id:" + id
+			}
+		}
+		return ""
+	}
+	containerImagesByKey := make(map[string]map[string]struct{})
+	containerDigestsByKey := make(map[string]map[string]struct{})
+	containerNamesByKey := make(map[string]map[string]struct{})
+	recordContainerIdentity := func(key, img, dig, cname string) {
+		if img = strings.ToLower(strings.TrimSpace(img)); img != "" {
+			if containerImagesByKey[key] == nil {
+				containerImagesByKey[key] = make(map[string]struct{}, 1)
+			}
+			containerImagesByKey[key][img] = struct{}{}
+		}
+		if dig = strings.ToLower(strings.TrimSpace(dig)); dig != "" {
+			if containerDigestsByKey[key] == nil {
+				containerDigestsByKey[key] = make(map[string]struct{}, 1)
+			}
+			containerDigestsByKey[key][dig] = struct{}{}
+		}
+		if cname = strings.ToLower(strings.TrimSpace(cname)); cname != "" {
+			if containerNamesByKey[key] == nil {
+				containerNamesByKey[key] = make(map[string]struct{}, 1)
+			}
+			containerNamesByKey[key][cname] = struct{}{}
+		}
+	}
+	for _, pkg := range facts.ContainerPackages {
+		key := resolvedContainerDistroKey(pkg)
+		if key == "" {
+			continue
+		}
+		recordContainerIdentity(key, pkg.Image, pkg.ImageDigest, pkg.ContainerName)
+		if res := ev.containers().resolveExplicit(pkg.ContainerID, pkg.ContainerName); res.state == containerMatchFound {
+			recordContainerIdentity(key, res.container.Image, res.container.ImageDigest, res.container.Name)
+		}
+	}
+	containerIdentityConflicted := func(key string) bool {
+		return len(containerImagesByKey[key]) > 1 || len(containerDigestsByKey[key]) > 1 || len(containerNamesByKey[key]) > 1
+	}
 	ubuntuContainers := make(map[string]bool)
 	for _, pkg := range facts.ContainerPackages {
-		key := pkg.ContainerID
-		if key == "" {
-			key = pkg.ContainerName
+		key := resolvedContainerDistroKey(pkg)
+		if key == "" || containerIdentityConflicted(key) {
+			continue
 		}
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(pkg.Ecosystem)), "ubuntu") ||
 			strings.Contains(strings.ToLower(pkg.Image), "ubuntu") ||
@@ -619,34 +1035,53 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		}
 	}
 
+	dockerFresh := triagePositiveCollectorFresh(facts, input.Snapshot, "docker", ev.now)
+	contPkgsFresh := triagePositiveCollectorFresh(facts, input.Snapshot, "container_packages", ev.now)
 	for _, pkg := range facts.ContainerPackages {
 		pkgEco := pkg.Ecosystem
-		key := pkg.ContainerID
-		if key == "" {
-			key = pkg.ContainerName
-		}
-		if strings.EqualFold(strings.TrimSpace(pkgEco), "Debian") &&
+		key := resolvedContainerDistroKey(pkg)
+		if key != "" &&
+			!containerIdentityConflicted(key) &&
+			strings.EqualFold(strings.TrimSpace(pkgEco), "Debian") &&
 			strings.EqualFold(strings.TrimSpace(pkg.Manager), "dpkg") &&
 			strings.TrimSpace(pkg.Origin) == "" &&
+			!strings.Contains(strings.ToLower(pkg.Image), "debian") &&
 			!strings.Contains(strings.ToLower(pkg.Version), "deb") &&
 			ubuntuContainers[key] {
 			pkgEco = "Ubuntu"
 		}
-		target, ok := query.matchTargetForPackage(models.PackageInfo{
+		target, ok, _ := query.matchTargetForPackage(models.PackageInfo{
 			Name: pkg.Name, Version: pkg.Version, Ecosystem: pkgEco, Manager: pkg.Manager, Origin: pkg.Origin,
-		}, "")
+		}, nil)
 		if !ok {
 			continue
 		}
 		running := false
-		res := ev.containers().resolveExplicit(pkg.ContainerID, pkg.ContainerName)
-		switch res.state {
-		case containerMatchFound:
-			running = containerRunningState(res.container.State)
-		case containerMatchNone:
-			running = len(facts.Docker.Containers) == 0
+		if strings.TrimSpace(pkg.ContainerID) == "" && strings.TrimSpace(pkg.ContainerName) == "" {
+			ev.containerStateUnverified = true
+		} else {
+			res := ev.containers().resolveExplicit(pkg.ContainerID, pkg.ContainerName)
+			switch res.state {
+			case containerMatchFound:
+				running = containerRunningState(res.container.State)
+				if !running && !containerExplicitlyInactive(res.container.State) {
+					ev.containerStateUnverified = true
+				}
+				if res.container.Name != "" {
+					if _, cnt := ev.containers().matchName(res.container.Name); cnt > 1 {
+						ev.containerStateUnverified = true
+					}
+				}
+			case containerMatchNone:
+				ev.containerStateUnverified = true
+				if len(facts.Docker.Containers) == 0 && dockerFresh {
+					running = true
+				}
+			case containerMatchRejected:
+				ev.containerStateUnverified = true
+			}
 		}
-		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Arch, pkg.Manager, pkg.Ecosystem, pkg.ContainerID, pkg.ContainerName, pkg.Image, running)
+		ev.evaluatePackage(target, pkg.Name, pkg.Version, pkg.Arch, pkg.Manager, pkg.Ecosystem, true, pkg.ContainerID, pkg.ContainerName, pkg.Image, running && dockerFresh, contPkgsFresh)
 	}
 
 	if len(query.targets) == 0 {
@@ -662,41 +1097,91 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 				continue
 			}
 			ev.present = true
+			if dockerFresh {
+				ev.confirmedAffected = true
+			} else {
+				ev.stalePackageEvidence = true
+				ev.containerStateUnverified = true
+			}
 			ev.addAsset(models.TriageMatchedAsset{
 				Kind:          "container",
 				Name:          container.Name,
 				ContainerName: container.Name,
 				Image:         container.Image,
 			})
+			if container.Name != "" {
+				if _, cnt := ev.containers().matchName(container.Name); cnt > 1 {
+					ev.containerStateUnverified = true
+				}
+			}
+			if container.ID != "" {
+				if _, ok := ev.containers().matchIDUnique(container.ID); !ok {
+					ev.containerStateUnverified = true
+				}
+			}
 			if containerRunningState(container.State) {
 				ev.running = true
-				ev.addReason("Container %q (%s) is running.", container.Name, container.Image)
+				if dockerFresh {
+					ev.confirmedRunning = true
+					ev.addReason("Container %q (%s) is running.", container.Name, container.Image)
+				} else {
+					ev.addReason("Container %q (%s) was observed running in stale or unverified container inventory.", container.Name, container.Image)
+				}
+			} else if containerExplicitlyInactive(container.State) {
+				if dockerFresh {
+					ev.addReason("Container %q (%s) exists but is not running.", container.Name, container.Image)
+				} else {
+					ev.addReason("Container %q (%s) was previously observed inactive in stale or unverified container inventory.", container.Name, container.Image)
+				}
 			} else {
-				ev.addReason("Container %q (%s) exists but is not running.", container.Name, container.Image)
+				ev.containerStateUnverified = true
+				ev.addReason("Container %q (%s) runtime state is unknown or unverified.", container.Name, container.Image)
 			}
-			ev.associateContainer(container)
+			ev.associateContainer(container, dockerFresh)
 		}
 
 		if query.service != "" {
+			servicesFresh := triagePositiveCollectorFresh(facts, input.Snapshot, "services", ev.now)
 			for _, service := range facts.Services {
 				if !serviceMatchesProcessOrUnit(service.Unit+" "+service.Process+" "+service.Description, query.service) {
 					continue
 				}
 				ev.present = true
+				if servicesFresh {
+					ev.confirmedAffected = true
+				} else {
+					ev.stalePackageEvidence = true
+					ev.serviceStateUnverified = true
+				}
 				ev.addAsset(models.TriageMatchedAsset{Kind: "service", Name: service.Unit})
 				if serviceActiveState(service.ActiveState) {
 					ev.running = true
-					ev.addReason("Service %s is active.", service.Unit)
+					if servicesFresh {
+						ev.confirmedRunning = true
+						ev.addReason("Service %s is active.", service.Unit)
+					} else {
+						ev.addReason("Service %s was observed active in stale or unverified service evidence.", service.Unit)
+					}
+				} else if serviceExplicitlyInactive(service.ActiveState) {
+					if servicesFresh {
+						ev.addReason("Service %s is not active (%s).", service.Unit, service.ActiveState)
+					} else {
+						ev.addReason("Service %s was previously observed inactive (%s) in stale or unverified service evidence.", service.Unit, service.ActiveState)
+					}
 				} else {
-					ev.addReason("Service %s is not active (%s).", service.Unit, service.ActiveState)
+					ev.serviceStateUnverified = true
+					ev.addReason("Service %s runtime state is unknown or unverified (%q).", service.Unit, service.ActiveState)
 				}
 			}
+			portsFresh := triageListenerEvidenceFresh(facts, input.Snapshot, ev.now)
 			for _, socket := range facts.Ports {
 				matched := serviceMatchesProcessOrUnit(socket.Process, query.service)
+				matchedViaDocker := false
 				_, proxy := proxyProcessNames[normalizeProcessName(socket.Process)]
 				if !matched && !proxy {
 					if res := ev.containers().resolveSocket(socket); res.state == containerMatchFound && serviceMatchesProcessOrUnit(res.container.Name, query.service) {
 						matched = true
+						matchedViaDocker = true
 					}
 				}
 				if !matched {
@@ -704,7 +1189,20 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 				}
 				ev.present = true
 				ev.running = true
-				ev.addSocket(socket)
+				confirmedMatch := portsFresh && (!matchedViaDocker || dockerFresh)
+				if confirmedMatch {
+					ev.confirmedAffected = true
+					ev.confirmedRunning = true
+				} else {
+					ev.stalePackageEvidence = true
+					if matchedViaDocker && !dockerFresh {
+						ev.containerStateUnverified = true
+						ev.addReason("Port %d/%s matched container %q via stale or unverified Docker inventory; current service attribution and exposure could not be confirmed.", socket.Port, normalizeProtocol(socket.Protocol), query.service)
+					} else {
+						ev.addReason("Port %d/%s (%s) was observed in stale or unverified port evidence; current service state could not be confirmed.", socket.Port, normalizeProtocol(socket.Protocol), listenerIdentity(socket, query.service))
+					}
+				}
+				ev.addSocket(socket, confirmedMatch)
 				ev.addAsset(models.TriageMatchedAsset{
 					Kind:        "service",
 					Name:        socket.Process,
@@ -715,29 +1213,39 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 		}
 
 		if query.port > 0 {
+			portsFresh := triageListenerEvidenceFresh(facts, input.Snapshot, ev.now)
 			for _, socket := range facts.Ports {
 				if socket.Port != query.port {
 					continue
 				}
 				ev.present = true
 				ev.running = true
-				ev.addSocket(socket)
+				if portsFresh {
+					ev.confirmedAffected = true
+					ev.confirmedRunning = true
+				} else {
+					ev.stalePackageEvidence = true
+				}
+				ev.addSocket(socket, portsFresh)
 				ev.addAsset(models.TriageMatchedAsset{
 					Kind:        "port",
 					Name:        socket.Process,
 					Port:        socket.Port,
 					BindAddress: socket.BindAddress,
 				})
-				ev.addReason("Port %d/%s is listening on %s.", socket.Port, normalizeProtocol(socket.Protocol), socket.BindAddress)
+				if portsFresh {
+					ev.addReason("Port %d/%s is listening on %s.", socket.Port, normalizeProtocol(socket.Protocol), socket.BindAddress)
+				} else {
+					ev.addReason("Port %d/%s was observed on %s in stale or unverified port evidence.", socket.Port, normalizeProtocol(socket.Protocol), socket.BindAddress)
+				}
 			}
 		}
 	}
 
 	ev.evaluateExposure()
 
-	sshRep, sshOK := facts.RawCollectorReport("ssh")
-	if query.authGated && query.isSSH() && sshOK &&
-		sshRep.Status == models.CollectorStatusComplete && sshRep.Authoritative && !sshRep.Truncated &&
+	if query.authGated && query.isSSH() &&
+		triageCollectorAuthoritativeFresh(facts, input.Snapshot, "ssh", ev.now) &&
 		sshHardeningExplicitlyObserved(facts.SSH) &&
 		!facts.SSH.HasMatchBlocks && len(facts.SSH.UnreadableIncludes) == 0 &&
 		sshConfigVerifiablyHardened(facts.SSH) {
@@ -747,38 +1255,113 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 
 	var reachability *models.ReachabilityDecision
 	if len(query.targets) > 0 {
-		dec := triageReachability(query, input.Snapshot, ev)
+		dec, confirmedReach := triageReachability(query, input.Snapshot, ev)
 		reachability = &dec
 		if dec.State == models.Reachable {
 			ev.running = true
 		}
+		if confirmedReach {
+			ev.confirmedRunning = true
+		}
+	}
+
+	hasContainerAsset := false
+	hasHostAsset := false
+	for _, ea := range ev.affectedAssets {
+		if ea.asset.Kind == "container" || ea.asset.Kind == "container_package" || ea.asset.ContainerName != "" {
+			hasContainerAsset = true
+		} else {
+			hasHostAsset = true
+		}
+	}
+	for _, a := range ev.result.MatchedAssets {
+		if a.Kind == "container" || a.Kind == "container_package" || a.ContainerName != "" {
+			hasContainerAsset = true
+		} else if a.Kind == "package" || a.Kind == "service" || a.Kind == "port" {
+			hasHostAsset = true
+		}
+	}
+	runtimeRunningAuth := true
+	if hasHostAsset || !hasContainerAsset {
+		runtimeRunningAuth = !ev.serviceStateUnverified &&
+			triageRuntimeCollectorAuthoritative(facts, input.Snapshot, "processes", ev.now) &&
+			triageRuntimeCollectorAuthoritative(facts, input.Snapshot, "services", ev.now)
+	}
+	if hasContainerAsset {
+		runtimeRunningAuth = runtimeRunningAuth && !ev.containerStateUnverified && triageRuntimeCollectorAuthoritative(facts, input.Snapshot, "docker", ev.now)
+	}
+	if (query.port > 0 || len(ev.sockets) > 0) && !triageListenerEvidenceFresh(facts, input.Snapshot, ev.now) {
+		runtimeRunningAuth = false
 	}
 
 	verdict := models.VerdictNotAffected
+	missingInventory := false
+	unevaluable := false
 	switch {
+	case !ev.present && ev.inconclusive:
+		verdict = models.VerdictUnknown
 	case !ev.present:
-		verdict = models.VerdictNotAffected
-		if !ev.patched {
-			ev.addReason("No vulnerable asset matching the advisory was found on this host.")
+		authOK, isUneval, reason := triageAbsenceAuthoritative(query, facts, input.Snapshot, ev.now)
+		if !authOK {
+			verdict = models.VerdictUnknown
+			if isUneval {
+				unevaluable = true
+			} else {
+				missingInventory = true
+			}
+			ev.addReason("%s", reason)
+		} else {
+			verdict = models.VerdictNotAffected
+			if !ev.patched {
+				ev.addReason("No vulnerable asset matching the advisory was found on this host.")
+			}
+		}
+	case (ev.inconclusive || ev.stalePackageEvidence) && !ev.confirmedAffected:
+		verdict = models.VerdictUnknown
+		if ev.stalePackageEvidence && !ev.inconclusive {
+			ev.addReason("Matched package evidence is stale or unverified, so current affectedness and exploitability could not be confirmed.")
+		} else if ev.exposed {
+			ev.addReason("Observed public listening socket(s), but package applicability could not be conclusively verified with the advisory comparator.")
+		} else if !ev.running && runtimeRunningAuth {
+			ev.addReason("The potentially affected asset could not be conclusively compared with the advisory comparator and no owning process, service, or container is running.")
+		} else {
+			ev.addReason("The potentially affected asset could not be conclusively compared with the advisory comparator and is not confirmed reachable from an untrusted network.")
 		}
 	case ev.mitigated:
 		verdict = models.VerdictPresentMitigated
-	case !ev.running && triageCollectorAuthoritative(facts, "processes") && triageCollectorAuthoritative(facts, "services"):
+	case !ev.confirmedRunning && !ev.running && !ev.stalePackageEvidence && !ev.inconclusive && runtimeRunningAuth:
 		verdict = models.VerdictPresentMitigated
 		ev.addReason("The vulnerable asset is present but no owning process, service, or container is running.")
 	case query.attackVector == "local":
 		verdict = models.VerdictInternalOnly
 		ev.addReason("The attack vector is local-only, so remote exploitation is not possible.")
-	case ev.exposed:
+	case ev.confirmedExposed:
 		verdict = models.VerdictExploitableNow
+	case !ev.confirmedRunning && (ev.stalePackageEvidence || ev.inconclusive):
+		verdict = models.VerdictUnknown
+		if ev.stalePackageEvidence {
+			ev.addReason("Additional potentially affected asset evidence is stale or unverified, so mitigation and exploitability could not be confirmed.")
+		} else {
+			ev.addReason("Additional potentially affected asset applicability could not be conclusively verified, so mitigation could not be confirmed.")
+		}
 	default:
 		verdict = models.VerdictInternalOnly
-		ev.addReason("The vulnerable asset is running but is not reachable from an untrusted network.")
+		exposureAuth := triageRuntimeCollectorAuthoritative(facts, input.Snapshot, "ports", ev.now) && portsCompleteFamiliesForCarry(facts) && triageRuntimeCollectorAuthoritative(facts, input.Snapshot, "firewall", ev.now)
+		switch {
+		case ev.confirmedRunning && exposureAuth:
+			ev.addReason("The vulnerable asset is running but is not reachable from an untrusted network.")
+		case ev.confirmedRunning:
+			ev.addReason("The vulnerable asset is running, but network exposure could not be authoritatively verified because port or firewall evidence is incomplete.")
+		case exposureAuth:
+			ev.addReason("The vulnerable asset is present, but runtime status could not be authoritatively verified; no exposed network listener was observed.")
+		default:
+			ev.addReason("The vulnerable asset is present, but runtime status and network exposure could not be authoritatively verified because process, service, port, or firewall evidence is incomplete.")
+		}
 	}
 	ev.result.Verdict = verdict
 	ev.result.PriorityScore, ev.result.PriorityVersion, _ = ComputeTriageHostPriority(verdict, query.advisory, host)
 
-	if ev.present {
+	if ev.present && verdict != models.VerdictUnknown {
 		if query.advisory != nil {
 			if query.advisory.KEV {
 				ev.addAmplifier("kev")
@@ -787,23 +1370,23 @@ func evaluateHost(query triageQuery, input TriageHostInput) models.TriageHostRes
 				ev.addAmplifier("high_epss")
 			}
 		}
-		if ev.exposed {
+		if ev.confirmedExposed {
 			ev.addAmplifier("public_unblocked")
 		}
-		if ev.rootSeen {
+		if ev.confirmedRootSeen {
 			ev.addAmplifier("root")
 		}
-		if ev.privilegedSeen {
+		if ev.confirmedPrivilegedSeen {
 			ev.addAmplifier("privileged")
 		}
 	}
-	if verdict != models.VerdictNotAffected {
+	if verdict != models.VerdictNotAffected && !(verdict == models.VerdictUnknown && !ev.present) {
 		ev.result.Remediation = ev.remediation()
 	}
 	if reachability != nil {
 		ev.result.Reachability = reachability
 	}
-	return ev.result
+	return ev.result, ev.inconclusive, missingInventory, unevaluable
 }
 
 func sshHardeningExplicitlyObserved(cfg models.SSHConfig) bool {
@@ -823,13 +1406,15 @@ func sshHardeningExplicitlyObserved(cfg models.SSHConfig) bool {
 }
 
 type triageReachTarget struct {
-	name      string
-	version   string
-	arch      string
-	container bool
+	name          string
+	version       string
+	arch          string
+	caseSensitive bool
+	container     bool
+	confirmed     bool
 }
 
-func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvaluation) models.ReachabilityDecision {
+func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvaluation) (models.ReachabilityDecision, bool) {
 	var idx *reachabilityIndex
 	getIdx := func() *reachabilityIndex {
 		if snap == nil {
@@ -840,20 +1425,24 @@ func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvalua
 		}
 		return idx
 	}
+	hostRPM := isCaseSensitivePackageEcosystem(ev.result.Distro, ev.packageManager)
 	targets := make([]triageReachTarget, 0, len(ev.affectedAssets))
 	for _, ea := range ev.affectedAssets {
 		asset := ea.asset
 		if asset.Name == "" || (asset.Kind != "package" && asset.Kind != "container_package") {
 			continue
 		}
+		caseSens := hostRPM || isCaseSensitivePackageEcosystem(ea.ecosystem, ea.manager)
 		target := triageReachTarget{
-			name:      asset.Name,
-			version:   asset.Version,
-			arch:      ea.arch,
-			container: asset.Kind == "container_package" || asset.ContainerName != "",
+			name:          asset.Name,
+			version:       asset.Version,
+			arch:          ea.arch,
+			caseSensitive: caseSens,
+			container:     asset.Kind == "container_package" || asset.ContainerName != "",
+			confirmed:     ea.confirmed,
 		}
 		if snap != nil && (target.version == "" || target.arch == "") {
-			if snapVersion, snapArch := getIdx().packageLookup(asset.Name); snapVersion != "" || snapArch != "" {
+			if snapVersion, snapArch := getIdx().packageLookupWithCase(asset.Name, caseSens); snapVersion != "" || snapArch != "" {
 				if target.version == "" {
 					target.version = snapVersion
 				}
@@ -869,15 +1458,24 @@ func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvalua
 			if strings.TrimSpace(target.name) == "" {
 				continue
 			}
-			rt := triageReachTarget{name: target.name}
+			caseSens := hostRPM
+			if !caseSens {
+				for _, r := range target.ranges {
+					if IsRPMEcosystem(r.ecosystem) {
+						caseSens = true
+						break
+					}
+				}
+			}
+			rt := triageReachTarget{name: target.name, caseSensitive: caseSens}
 			if snap != nil {
-				rt.version, rt.arch = getIdx().packageLookup(target.name)
+				rt.version, rt.arch = getIdx().packageLookupWithCase(target.name, caseSens)
 			}
 			targets = append(targets, rt)
 		}
 	}
 	if len(targets) == 0 {
-		return EvaluateReachability(ReachabilityRequest{Snapshot: snap, Now: time.Now().UTC()})
+		return EvaluateReachability(ReachabilityRequest{Snapshot: snap, Now: time.Now().UTC()}), false
 	}
 
 	service := query.service
@@ -885,29 +1483,35 @@ func triageReachability(query triageQuery, snap *models.Snapshot, ev *hostEvalua
 		service = ev.primaryPackage
 	}
 	decisions := make([]models.ReachabilityDecision, 0, len(targets))
+	confirmedReachable := false
 	for _, target := range targets {
 		if target.container {
-			decisions = append(decisions, unsupportedContainerReachability(snap))
+			decisions = append(decisions, unsupportedContainerReachability(snap, ev.now))
 			continue
 		}
 		targetService := service
 		if targetService == "" {
 			targetService = target.name
 		}
-		decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
+		dec := EvaluateReachability(ReachabilityRequest{
 			Snapshot:       snap,
 			PackageName:    target.name,
 			PackageVersion: target.version,
 			Architecture:   target.arch,
+			CaseSensitive:  target.caseSensitive,
 			Service:        targetService,
 			Now:            time.Now().UTC(),
 			Index:          getIdx(),
-		}))
+		})
+		if target.confirmed && dec.State == models.Reachable {
+			confirmedReachable = true
+		}
+		decisions = append(decisions, dec)
 	}
-	return aggregateReachabilityDecisions(decisions)
+	return aggregateReachabilityDecisions(decisions), confirmedReachable
 }
 
-func unsupportedContainerReachability(snap *models.Snapshot) models.ReachabilityDecision {
+func unsupportedContainerReachability(snap *models.Snapshot, now time.Time) models.ReachabilityDecision {
 	decision := models.ReachabilityDecision{
 		VerdictVersion: models.ReachabilityVerdictVersion,
 		Coverage:       models.ReachabilityCoverageUnavailable,
@@ -918,7 +1522,7 @@ func unsupportedContainerReachability(snap *models.Snapshot) models.Reachability
 	if snap != nil {
 		raw, hasRaw := snap.Facts.RawCollectorReport("loaded_libraries")
 		decision.ObservedAt = reachabilityObservedAt(snap, raw, hasRaw)
-		decision.Coverage = loadedLibrariesCoverage(snap.Facts)
+		decision.Coverage = loadedLibrariesCoverageAt(snap, snap.Facts, now)
 	}
 	return decision
 }
@@ -1029,14 +1633,24 @@ func reachabilityCoverageRank(coverage string) int {
 	}
 }
 
-func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, arch, manager, ecosystem, containerID, containerName, image string, running bool) {
+func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, arch, manager, ecosystem string, inContainer bool, containerID, containerName, image string, running, pkgFresh bool) {
 	kind := "package"
-	if containerName != "" || containerID != "" {
+	if inContainer || containerName != "" || containerID != "" {
 		kind = "container_package"
+		inContainer = true
 	}
-	status, fixed, introduced := evaluateVersionRanges(target.ranges, version)
+	evalEco := ecosystem
+	if evalEco == "" {
+		evalEco = manager
+	}
+	status, fixed, introduced, inc := evaluateVersionRangesChecked(evalEco, target.ranges, version)
+	if inc || status == versionUnknown {
+		ev.inconclusive = true
+	}
 	if status == versionPatched {
-		ev.patched = true
+		if pkgFresh {
+			ev.patched = true
+		}
 		ev.addAsset(models.TriageMatchedAsset{
 			Kind:          kind,
 			Name:          name,
@@ -1045,7 +1659,13 @@ func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, a
 			ContainerName: containerName,
 			Image:         image,
 		})
-		if fixed != "" {
+		if !pkgFresh {
+			if fixed != "" {
+				ev.addReason("Previously observed %s %s appeared patched (>= %s), but package evidence is stale or unverified.", name, version, fixed)
+			} else {
+				ev.addReason("Previously observed %s %s appeared newer than the last affected version, but package evidence is stale or unverified.", name, version)
+			}
+		} else if fixed != "" {
 			ev.addReason("Installed %s %s is already patched (>= %s).", name, version, fixed)
 		} else {
 			ev.addReason("Installed %s %s is newer than the last affected version.", name, version)
@@ -1053,8 +1673,16 @@ func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, a
 		return
 	}
 	if status == versionNotAffected {
-		ev.patched = true
-		if introduced != "" {
+		if pkgFresh {
+			ev.patched = true
+		}
+		if !pkgFresh {
+			if introduced != "" {
+				ev.addReason("Previously observed %s %s appeared to predate the vulnerable range (introduced in %s), but package evidence is stale or unverified.", name, version, introduced)
+			} else {
+				ev.addReason("Previously observed %s %s appeared outside the vulnerable range, but package evidence is stale or unverified.", name, version)
+			}
+		} else if introduced != "" {
 			ev.addReason("Installed %s %s predates the vulnerable range (introduced in %s).", name, version, introduced)
 		} else {
 			ev.addReason("Installed %s %s is not within the vulnerable range.", name, version)
@@ -1063,6 +1691,13 @@ func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, a
 	}
 
 	ev.present = true
+	confirmed := status == versionAffected && !inc && pkgFresh
+	if !pkgFresh {
+		ev.stalePackageEvidence = true
+	}
+	if confirmed {
+		ev.confirmedAffected = true
+	}
 	asset := models.TriageMatchedAsset{
 		Kind:          kind,
 		Name:          name,
@@ -1072,14 +1707,23 @@ func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, a
 		Image:         image,
 	}
 	ev.addAsset(asset)
-	ev.affectedAssets = append(ev.affectedAssets, evalAsset{asset: asset, arch: arch})
-	if fixed != "" {
+	ev.affectedAssets = append(ev.affectedAssets, evalAsset{asset: asset, arch: arch, ecosystem: ecosystem, manager: manager, confirmed: confirmed})
+	switch {
+	case !pkgFresh:
+		ev.addReason("Installed %s %s matched the advisory in stale or unverified package inventory; current affectedness could not be confirmed.", name, version)
+	case status == versionUnknown:
+		ev.addReason("Installed %s %s could not be compared with the advisory version comparator; treating as potentially affected.", name, version)
+	case inc:
+		ev.addReason("Installed %s %s matched a vulnerable range, but another advisory range could not be conclusively compared.", name, version)
+	case fixed != "":
 		ev.addReason("Installed %s %s is vulnerable (< %s).", name, version, fixed)
-	} else {
+	default:
 		ev.addReason("Installed %s %s is vulnerable.", name, version)
 	}
-	if ev.primaryPackage == "" {
-		ev.primaryPackage = name
+	if ev.primaryPackage == "" || confirmed {
+		if ev.primaryPackage == "" {
+			ev.primaryPackage = name
+		}
 	}
 	if manager == "" {
 		manager = managerFromEcosystem(ecosystem)
@@ -1088,30 +1732,64 @@ func (ev *hostEvaluation) evaluatePackage(target packageTarget, name, version, a
 		ev.packageManager = manager
 	}
 
-	if containerName == "" && containerID == "" {
-		sockets, loaded := ev.packageListeningSockets(name, version, arch)
+	if !inContainer {
+		sockets, loaded := ev.packageListeningSockets(name, version, arch, isCaseSensitivePackageEcosystem(ecosystem, manager))
+		portsFresh := triageListenerEvidenceFresh(ev.facts, ev.snapshot, ev.now)
+		assetRunning := false
+		assetRunningConfirmed := false
 		if running {
-			ev.running = true
-			ev.addReason("%s is actively running on the host.", name)
+			assetRunning = true
+			assetRunningConfirmed = true
+			if confirmed {
+				ev.addReason("%s is actively running on the host.", name)
+			} else {
+				ev.addReason("A process or listener matching %s is running on the host, but package evidence is stale or unverified.", name)
+			}
 		} else if loaded {
-			ev.running = true
-			ev.addReason("%s is loaded by a running process on the host.", name)
+			assetRunning = true
+			assetRunningConfirmed = true
+			if confirmed {
+				ev.addReason("%s is loaded by a running process on the host.", name)
+			} else {
+				ev.addReason("%s appears loaded by a running process on the host, but package evidence is stale or unverified.", name)
+			}
 		}
-		if len(sockets) > 0 && !ev.running {
+		if len(sockets) > 0 && !assetRunning {
+			assetRunning = true
+			if portsFresh {
+				assetRunningConfirmed = true
+				ev.addReason("%s is listening on a host port.", name)
+			} else {
+				ev.addReason("%s was observed on a host port in stale or unverified port evidence.", name)
+			}
+		}
+		if assetRunning {
 			ev.running = true
-			ev.addReason("%s is listening on a host port.", name)
+			if confirmed && assetRunningConfirmed {
+				ev.confirmedRunning = true
+			}
 		}
 		for _, socket := range sockets {
-			ev.addSocket(socket)
+			ev.addSocket(socket, confirmed && portsFresh)
 		}
 		return
 	}
+	dockerFresh := triagePositiveCollectorFresh(ev.facts, ev.snapshot, "docker", ev.now)
 	if running {
 		ev.running = true
-		ev.addReason("%s is running inside container %q.", name, containerName)
+		if confirmed && dockerFresh {
+			ev.confirmedRunning = true
+		}
+		if containerName != "" {
+			ev.addReason("%s is running inside container %q.", name, containerName)
+		} else {
+			ev.addReason("%s is running inside a container.", name)
+		}
 	}
-	if res := ev.containers().resolveExplicit(containerID, containerName); res.state == containerMatchFound {
-		ev.associateContainer(res.container)
+	if strings.TrimSpace(containerID) != "" || strings.TrimSpace(containerName) != "" {
+		if res := ev.containers().resolveExplicit(containerID, containerName); res.state == containerMatchFound {
+			ev.associateContainer(res.container, confirmed && dockerFresh)
+		}
 	}
 }
 
@@ -1121,50 +1799,753 @@ const (
 	versionAffected packageVersionStatus = iota
 	versionPatched
 	versionNotAffected
+	versionUnknown
 )
 
-func evaluateVersionRanges(ranges []versionRange, installed string) (packageVersionStatus, string, string) {
-	if len(ranges) == 0 {
-		return versionAffected, "", ""
+func comparePackageVersionStrict(ecosystem, installed, target string) (int, bool) {
+	if eco := strings.TrimSpace(ecosystem); eco != "" {
+		if !pkgversion.SupportedEcosystem(eco) {
+			eco = normalizeEcosystem(eco)
+		}
+		if !pkgversion.SupportedEcosystem(eco) {
+			switch strings.ToLower(strings.TrimSpace(eco)) {
+			case "zypper", "suse", "opensuse":
+				eco = "suse"
+			case "pip", "pip3", "poetry", "python":
+				eco = "pypi"
+			case "crates.io", "rust":
+				eco = "cargo"
+			case "yarn", "pnpm":
+				eco = "npm"
+			case "gomod", "golang":
+				eco = "go"
+			case "gradle":
+				eco = "maven"
+			}
+		}
+		if pkgversion.SupportedEcosystem(eco) {
+			cmp, err := pkgversion.CompareEcosystem(eco, installed, target)
+			if err == nil {
+				return cmp, true
+			}
+			return 0, false
+		}
+		switch strings.ToLower(strings.TrimSpace(eco)) {
+		case "linux", "generic", "thirdparty", "third_party":
+			return comparePackageVersion(installed, target), true
+		default:
+			return 0, false
+		}
 	}
-	patchedFixed := ""
-	allBelow := true
-	anyVersionRange := false
+	return comparePackageVersion(installed, target), true
+}
+
+func validOSVVersionBound(cmpEco, bnd, sentinel string) bool {
+	bnd = strings.TrimSpace(bnd)
+	if bnd == "" {
+		return true
+	}
+	if sentinel != "" && bnd == sentinel {
+		return true
+	}
+	if bnd == "*" || bnd == "0" {
+		return false
+	}
+	_, ok := comparePackageVersionStrict(cmpEco, bnd, bnd)
+	return ok
+}
+
+func comparePackageVersionForEcosystem(ecosystem, installed, target string) int {
+	if cmp, ok := comparePackageVersionStrict(ecosystem, installed, target); ok {
+		return cmp
+	}
+	return comparePackageVersion(installed, target)
+}
+
+func rangeComparisonEcosystem(pkgEco string, r versionRange) string {
+	if strings.EqualFold(strings.TrimSpace(r.rangeType), "SEMVER") {
+		return "semver"
+	}
+	if strings.TrimSpace(pkgEco) != "" {
+		return pkgEco
+	}
+	return r.ecosystem
+}
+
+func normalizedComparatorKey(eco string) string {
+	eco = strings.TrimSpace(eco)
+	if eco == "" {
+		return ""
+	}
+	if !pkgversion.SupportedEcosystem(eco) {
+		eco = normalizeEcosystem(eco)
+	}
+	return pkgversion.NormalizeEcosystem(eco)
+}
+
+func resolveFixSelectionEcosystem(pkgEco string, comparators []string) (orderEco string, mixed bool, ok bool) {
+	distinct := make(map[string]string, 2)
+	for _, raw := range comparators {
+		norm := normalizedComparatorKey(raw)
+		if norm == "" {
+			continue
+		}
+		if _, exists := distinct[norm]; !exists {
+			distinct[norm] = raw
+		}
+	}
+	if len(distinct) == 0 {
+		return pkgEco, false, true
+	}
+	if len(distinct) == 1 {
+		for _, raw := range distinct {
+			return raw, false, true
+		}
+	}
+	if strings.TrimSpace(pkgEco) != "" {
+		return pkgEco, true, true
+	}
+	var nonSemver string
+	nonSemverCount := 0
+	for norm, raw := range distinct {
+		if norm != "semver" {
+			nonSemver = raw
+			nonSemverCount++
+		}
+	}
+	if nonSemverCount == 1 {
+		return nonSemver, true, true
+	}
+	return "", true, false
+}
+
+func explicitVersionMatchesForEcosystem(ecosystem, candidate, ver string) bool {
+	candidate = strings.TrimSpace(candidate)
+	ver = strings.TrimSpace(ver)
+	if candidate == "" || ver == "" {
+		return false
+	}
+	if candidate == ver {
+		return true
+	}
+	// Normalize equivalent RPM zero epochs while preserving exact case and non-RPM semantics.
+	return canonicalVersionForCarry(candidate, ecosystem) == canonicalVersionForCarry(ver, ecosystem)
+}
+
+func versionRangeMatchesForEcosystem(ecosystem string, r versionRange, ver string) bool {
+	if !validOfflineRangeType(r.rangeType) {
+		return true
+	}
+	ver = strings.TrimSpace(ver)
+	if len(r.versions) > 0 {
+		verEco := r.ecosystem
+		if strings.TrimSpace(verEco) == "" {
+			verEco = ecosystem
+		}
+		for _, candidate := range r.versions {
+			if explicitVersionMatchesForEcosystem(verEco, candidate, ver) {
+				return true
+			}
+		}
+		if r.introduced == "" && r.fixed == "" && r.lastAffected == "" && r.limit == "" {
+			return false
+		}
+	}
+	cmpEco := rangeComparisonEcosystem(ecosystem, r)
+	if r.introduced != "" && r.introduced != "0" {
+		if cmp, ok := comparePackageVersionStrict(cmpEco, ver, r.introduced); !ok {
+			return true
+		} else if cmp < 0 {
+			return false
+		}
+	}
+	if r.fixed != "" {
+		if cmp, ok := comparePackageVersionStrict(cmpEco, ver, r.fixed); !ok {
+			return true
+		} else if cmp >= 0 {
+			return false
+		}
+	}
+	if r.lastAffected != "" {
+		if cmp, ok := comparePackageVersionStrict(cmpEco, ver, r.lastAffected); !ok {
+			return true
+		} else if cmp > 0 {
+			return false
+		}
+	}
+	if r.limit != "" && r.limit != "*" {
+		if cmp, ok := comparePackageVersionStrict(cmpEco, ver, r.limit); !ok {
+			return true
+		} else if cmp >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+type unionBoundInterval struct {
+	lo    string
+	hi    string
+	hiInc bool
+}
+
+type unionCompGroup struct {
+	eco       string
+	merged    []unionBoundInterval
+	raw       []versionRange
+	unindexed bool
+}
+
+type versionRangeUnionIndex struct {
+	openAll       bool
+	explicitExact map[string]struct{}
+	explicitRPM   map[string]struct{}
+	groups        []unionCompGroup
+	fallbackEco   string
+}
+
+func buildVersionRangeUnionIndex(defaultEco string, ranges []versionRange) *versionRangeUnionIndex {
+	idx := &versionRangeUnionIndex{fallbackEco: defaultEco}
+	groupIdx := make(map[string]int, 2)
 	for _, r := range ranges {
+		if !validOfflineRangeType(r.rangeType) {
+			idx.openAll = true
+			return idx
+		}
 		if len(r.versions) > 0 {
+			verEco := r.ecosystem
+			if strings.TrimSpace(verEco) == "" {
+				verEco = defaultEco
+			}
+			isRPM := IsRPMEcosystem(verEco)
 			for _, candidate := range r.versions {
-				if strings.TrimSpace(candidate) == strings.TrimSpace(installed) {
-					return versionAffected, r.fixed, r.introduced
+				c := strings.TrimSpace(candidate)
+				if c == "" {
+					continue
+				}
+				if idx.explicitExact == nil {
+					idx.explicitExact = make(map[string]struct{}, len(r.versions))
+				}
+				idx.explicitExact[c] = struct{}{}
+				if isRPM {
+					if idx.explicitRPM == nil {
+						idx.explicitRPM = make(map[string]struct{}, len(r.versions))
+					}
+					idx.explicitRPM[strings.TrimPrefix(c, "0:")] = struct{}{}
 				}
 			}
-			if r.introduced == "" && r.fixed == "" && r.lastAffected == "" {
+			if r.introduced == "" && r.fixed == "" && r.lastAffected == "" && r.limit == "" {
+				continue
+			}
+		}
+		cmpEco := rangeComparisonEcosystem(defaultEco, r)
+		compKey := normalizedComparatorKey(cmpEco)
+		gi, ok := groupIdx[compKey]
+		if !ok {
+			gi = len(idx.groups)
+			groupIdx[compKey] = gi
+			idx.groups = append(idx.groups, unionCompGroup{eco: cmpEco})
+		}
+		g := &idx.groups[gi]
+		g.raw = append(g.raw, r)
+		if g.unindexed {
+			continue
+		}
+		lo := strings.TrimSpace(r.introduced)
+		if lo == "0" {
+			lo = ""
+		}
+		var hi string
+		var hiInc bool
+		setUpper := func(cand string, inc bool) bool {
+			cand = strings.TrimSpace(cand)
+			if cand == "" {
+				return true
+			}
+			if hi == "" {
+				hi, hiInc = cand, inc
+				return true
+			}
+			c, ok := comparePackageVersionStrict(g.eco, cand, hi)
+			if !ok {
+				return false
+			}
+			if c < 0 || (c == 0 && !inc && hiInc) {
+				hi, hiInc = cand, inc
+			}
+			return true
+		}
+		if !setUpper(r.fixed, false) || !setUpper(r.lastAffected, true) || (r.limit != "*" && !setUpper(r.limit, false)) {
+			g.unindexed = true
+			continue
+		}
+		if lo == "" && hi == "" {
+			idx.openAll = true
+			return idx
+		}
+		if lo != "" && hi != "" {
+			c, ok := comparePackageVersionStrict(g.eco, lo, hi)
+			if !ok {
+				g.unindexed = true
+				continue
+			}
+			if c > 0 || (c == 0 && !hiInc) {
+				continue
+			}
+		}
+		g.merged = append(g.merged, unionBoundInterval{lo: lo, hi: hi, hiInc: hiInc})
+	}
+	for i := range idx.groups {
+		g := &idx.groups[i]
+		if g.unindexed || len(g.merged) <= 1 {
+			continue
+		}
+		sortFailed := false
+		sort.Slice(g.merged, func(a, b int) bool {
+			if sortFailed {
+				return false
+			}
+			ia, ib := g.merged[a], g.merged[b]
+			if ia.lo == ib.lo {
+				if ia.hi == "" {
+					return ib.hi != ""
+				}
+				if ib.hi == "" {
+					return false
+				}
+				c, ok := comparePackageVersionStrict(g.eco, ia.hi, ib.hi)
+				if !ok {
+					sortFailed = true
+					return false
+				}
+				if c != 0 {
+					return c > 0
+				}
+				return ia.hiInc && !ib.hiInc
+			}
+			if ia.lo == "" {
+				return true
+			}
+			if ib.lo == "" {
+				return false
+			}
+			c, ok := comparePackageVersionStrict(g.eco, ia.lo, ib.lo)
+			if !ok {
+				sortFailed = true
+				return false
+			}
+			return c < 0
+		})
+		if sortFailed {
+			g.unindexed = true
+			continue
+		}
+		merged := g.merged[:0]
+		for _, iv := range g.merged {
+			if len(merged) == 0 {
+				merged = append(merged, iv)
+				continue
+			}
+			last := &merged[len(merged)-1]
+			if last.hi == "" {
+				continue
+			}
+			if iv.lo != "" {
+				c, ok := comparePackageVersionStrict(g.eco, iv.lo, last.hi)
+				if !ok {
+					g.unindexed = true
+					break
+				}
+				if c > 0 {
+					merged = append(merged, iv)
+					continue
+				}
+			}
+			if iv.hi == "" {
+				last.hi = ""
+				last.hiInc = false
+			} else {
+				c, ok := comparePackageVersionStrict(g.eco, iv.hi, last.hi)
+				if !ok {
+					g.unindexed = true
+					break
+				}
+				if c > 0 {
+					last.hi = iv.hi
+					last.hiInc = iv.hiInc
+				} else if c == 0 && iv.hiInc {
+					last.hiInc = true
+				}
+			}
+		}
+		if !g.unindexed {
+			g.merged = merged
+		}
+	}
+	return idx
+}
+
+func (idx *versionRangeUnionIndex) matches(ver, checkEco string) bool {
+	if idx == nil {
+		return false
+	}
+	if idx.openAll {
+		return true
+	}
+	ver = strings.TrimSpace(ver)
+	if _, ok := idx.explicitExact[ver]; ok {
+		return true
+	}
+	if len(idx.explicitRPM) > 0 && IsRPMEcosystem(checkEco) {
+		if _, ok := idx.explicitRPM[strings.TrimPrefix(ver, "0:")]; ok {
+			return true
+		}
+	}
+	for i := range idx.groups {
+		g := &idx.groups[i]
+		if g.unindexed {
+			for _, r := range g.raw {
+				if versionRangeMatchesForEcosystem(idx.fallbackEco, r, ver) {
+					return true
+				}
+			}
+			continue
+		}
+		if len(g.merged) == 0 {
+			continue
+		}
+		// Binary search for first interval with lo > ver.
+		lo, hi := 0, len(g.merged)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			ivLo := g.merged[mid].lo
+			if ivLo == "" {
+				lo = mid + 1
+				continue
+			}
+			c, ok := comparePackageVersionStrict(g.eco, ivLo, ver)
+			if !ok {
+				return true
+			}
+			if c <= 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo == 0 {
+			continue
+		}
+		iv := g.merged[lo-1]
+		if iv.hi == "" {
+			return true
+		}
+		c, ok := comparePackageVersionStrict(g.eco, ver, iv.hi)
+		if !ok {
+			return true
+		}
+		if c < 0 || (c == 0 && iv.hiInc) {
+			return true
+		}
+	}
+	return false
+}
+
+func versionRangesMatchAnyForEcosystem(ecosystem string, ranges []versionRange, ver string) bool {
+	for _, r := range ranges {
+		if versionRangeMatchesForEcosystem(ecosystem, r, ver) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAffectedVersionAtOrAbove(ecosystem, proofEco string, ranges []versionRange, ver string) bool {
+	ver = strings.TrimSpace(ver)
+	if ver == "" {
+		return false
+	}
+	effProofEco := strings.TrimSpace(proofEco)
+	if effProofEco == "" {
+		effProofEco = strings.TrimSpace(ecosystem)
+	}
+	if effProofEco != "" && !pkgversion.SupportedEcosystem(effProofEco) {
+		effProofEco = normalizeEcosystem(effProofEco)
+	}
+	for _, r := range ranges {
+		if !validOfflineRangeType(r.rangeType) {
+			return true
+		}
+		cmpEco := rangeComparisonEcosystem(ecosystem, r)
+		for _, candidate := range r.versions {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" {
+				continue
+			}
+			if effProofEco != "" && pkgversion.SupportedEcosystem(effProofEco) {
+				cmp, err := pkgversion.CompareEcosystem(effProofEco, trimmed, ver)
+				if err != nil || cmp >= 0 {
+					return true
+				}
+				continue
+			}
+			if cmp, ok := comparePackageVersionStrict(cmpEco, trimmed, ver); !ok || cmp >= 0 {
+				return true
+			}
+		}
+		if len(r.versions) > 0 && r.introduced == "" && r.fixed == "" && r.lastAffected == "" && r.limit == "" {
+			continue
+		}
+		if r.fixed != "" {
+			if cmp, ok := comparePackageVersionStrict(cmpEco, ver, r.fixed); !ok {
+				return true
+			} else if cmp >= 0 {
+				continue
+			}
+		}
+		if r.lastAffected != "" {
+			if cmp, ok := comparePackageVersionStrict(cmpEco, ver, r.lastAffected); !ok {
+				return true
+			} else if cmp > 0 {
+				continue
+			}
+		}
+		if r.limit != "" && r.limit != "*" {
+			if cmp, ok := comparePackageVersionStrict(cmpEco, ver, r.limit); !ok {
+				return true
+			} else if cmp >= 0 {
+				continue
+			}
+		}
+		if r.introduced != "" && r.introduced != "0" {
+			if r.fixed != "" {
+				if cmp, ok := comparePackageVersionStrict(cmpEco, r.introduced, r.fixed); ok && cmp >= 0 {
+					continue
+				}
+			}
+			if r.lastAffected != "" {
+				if cmp, ok := comparePackageVersionStrict(cmpEco, r.introduced, r.lastAffected); ok && cmp > 0 {
+					continue
+				}
+			}
+			if r.limit != "" && r.limit != "*" {
+				if cmp, ok := comparePackageVersionStrict(cmpEco, r.introduced, r.limit); ok && cmp >= 0 {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func evaluateVersionRanges(ranges []versionRange, installed string) (packageVersionStatus, string, string) {
+	return evaluateVersionRangesForEcosystem("", ranges, installed)
+}
+
+func evaluateVersionRangesForEcosystem(ecosystem string, ranges []versionRange, installed string) (packageVersionStatus, string, string) {
+	status, fixed, intro, _ := evaluateVersionRangesChecked(ecosystem, ranges, installed)
+	return status, fixed, intro
+}
+
+func evaluateVersionRangesChecked(ecosystem string, ranges []versionRange, installed string) (packageVersionStatus, string, string, bool) {
+	if len(ranges) == 0 {
+		return versionAffected, "", "", false
+	}
+	installedTrim := strings.TrimSpace(installed)
+	patchedFixed := ""
+	patchedByLastAffected := false
+	allBelow := true
+	anyVersionRange := false
+	matchedByVersions := false
+	matchedRange := false
+	inconclusive := false
+	matchedIntro := ""
+	for _, r := range ranges {
+		if !validOfflineRangeType(r.rangeType) {
+			return versionAffected, "", "", false
+		}
+		if installedTrim == "" {
+			hasConstraint := len(r.versions) > 0 || (r.introduced != "" && r.introduced != "0") ||
+				r.fixed != "" || r.lastAffected != "" || (r.limit != "" && r.limit != "*")
+			if hasConstraint {
+				inconclusive = true
+				continue
+			}
+			anyVersionRange = true
+			if !matchedRange {
+				matchedRange = true
+				matchedIntro = r.introduced
+			}
+			continue
+		}
+		if len(r.versions) > 0 {
+			verEco := r.ecosystem
+			if strings.TrimSpace(verEco) == "" {
+				verEco = ecosystem
+			}
+			for _, candidate := range r.versions {
+				if strings.TrimSpace(candidate) == "" {
+					inconclusive = true
+					continue
+				}
+				if !matchedByVersions && explicitVersionMatchesForEcosystem(verEco, candidate, installedTrim) {
+					matchedByVersions = true
+				}
+			}
+			if r.introduced == "" && r.fixed == "" && r.lastAffected == "" && r.limit == "" {
 				continue
 			}
 		}
 		anyVersionRange = true
-		if r.introduced != "" && r.introduced != "0" && comparePackageVersion(installed, r.introduced) < 0 {
+		cmpEco := rangeComparisonEcosystem(ecosystem, r)
+		if r.fixed != "" && r.lastAffected != "" {
+			inconclusive = true
 			continue
+		}
+		if !validOSVVersionBound(cmpEco, r.introduced, "0") ||
+			!validOSVVersionBound(cmpEco, r.fixed, "") ||
+			!validOSVVersionBound(cmpEco, r.lastAffected, "") ||
+			!validOSVVersionBound(cmpEco, r.limit, "*") {
+			inconclusive = true
+			continue
+		}
+		if r.introduced != "" && r.introduced != "0" {
+			if r.fixed != "" {
+				if cmp, ok := comparePackageVersionStrict(cmpEco, r.introduced, r.fixed); !ok || cmp >= 0 {
+					inconclusive = true
+					continue
+				}
+			}
+			if r.lastAffected != "" {
+				if cmp, ok := comparePackageVersionStrict(cmpEco, r.introduced, r.lastAffected); !ok || cmp > 0 {
+					inconclusive = true
+					continue
+				}
+			}
+			if r.limit != "" && r.limit != "*" {
+				if cmp, ok := comparePackageVersionStrict(cmpEco, r.introduced, r.limit); !ok || cmp >= 0 {
+					inconclusive = true
+					continue
+				}
+			}
+			cmp, ok := comparePackageVersionStrict(cmpEco, installedTrim, r.introduced)
+			if !ok {
+				inconclusive = true
+				continue
+			}
+			if cmp < 0 {
+				continue
+			}
 		}
 		allBelow = false
-		if r.fixed != "" && comparePackageVersion(installed, r.fixed) >= 0 {
-			if patchedFixed == "" {
-				patchedFixed = r.fixed
+		if r.fixed != "" {
+			cmp, ok := comparePackageVersionStrict(cmpEco, installedTrim, r.fixed)
+			if !ok {
+				inconclusive = true
+				continue
 			}
-			continue
-		}
-		if r.lastAffected != "" && comparePackageVersion(installed, r.lastAffected) > 0 {
-			if patchedFixed == "" {
-				patchedFixed = r.lastAffected
+			if cmp >= 0 {
+				if patchedFixed == "" {
+					patchedFixed = r.fixed
+				}
+				continue
 			}
-			continue
 		}
-		return versionAffected, r.fixed, r.introduced
+		if r.lastAffected != "" {
+			cmp, ok := comparePackageVersionStrict(cmpEco, installedTrim, r.lastAffected)
+			if !ok {
+				inconclusive = true
+				continue
+			}
+			if cmp > 0 {
+				patchedByLastAffected = true
+				continue
+			}
+		}
+		if r.limit != "" && r.limit != "*" {
+			cmp, ok := comparePackageVersionStrict(cmpEco, installedTrim, r.limit)
+			if !ok {
+				inconclusive = true
+				continue
+			}
+			if cmp >= 0 {
+				continue
+			}
+		}
+		if !matchedRange {
+			matchedRange = true
+			matchedIntro = r.introduced
+		}
+	}
+	if matchedRange {
+		if inconclusive {
+			return versionAffected, "", matchedIntro, true
+		}
+		compList := make([]string, 0, len(ranges))
+		for _, r := range ranges {
+			if len(r.versions) > 0 && r.introduced == "" && r.fixed == "" && r.lastAffected == "" && r.limit == "" {
+				continue
+			}
+			compList = append(compList, rangeComparisonEcosystem(ecosystem, r))
+		}
+		orderEco, mixedOrder, orderOK := resolveFixSelectionEcosystem(ecosystem, compList)
+		if !orderOK {
+			return versionAffected, "", matchedIntro, false
+		}
+		var unionIdx *versionRangeUnionIndex
+		if len(ranges) > 4 {
+			unionIdx = buildVersionRangeUnionIndex(ecosystem, ranges)
+		}
+		bestFixed := ""
+		bestIntro := matchedIntro
+		for _, r := range ranges {
+			if r.fixed == "" {
+				continue
+			}
+			cmpEco := rangeComparisonEcosystem(ecosystem, r)
+			if cmp, ok := comparePackageVersionStrict(cmpEco, installedTrim, r.fixed); !ok || cmp >= 0 {
+				continue
+			}
+			if mixedOrder {
+				if cmp, ok := comparePackageVersionStrict(orderEco, installedTrim, r.fixed); !ok || cmp >= 0 {
+					continue
+				}
+			}
+			if bestFixed != "" {
+				c, ok := comparePackageVersionStrict(orderEco, r.fixed, bestFixed)
+				if !ok || c > 0 || (c == 0 && r.fixed >= bestFixed) {
+					continue
+				}
+			}
+			if unionIdx != nil {
+				if unionIdx.matches(r.fixed, ecosystem) {
+					continue
+				}
+			} else if versionRangesMatchAnyForEcosystem(ecosystem, ranges, r.fixed) {
+				continue
+			}
+			bestFixed = r.fixed
+			if r.introduced != "" {
+				bestIntro = r.introduced
+			}
+		}
+		return versionAffected, bestFixed, bestIntro, false
+	}
+	if matchedByVersions {
+		return versionAffected, "", "", inconclusive
+	}
+	if inconclusive {
+		return versionUnknown, "", "", true
 	}
 	if patchedFixed != "" {
-		return versionPatched, patchedFixed, ""
+		return versionPatched, patchedFixed, "", false
+	}
+	if patchedByLastAffected {
+		return versionPatched, "", "", false
 	}
 	if !anyVersionRange {
-		return versionNotAffected, "", ""
+		return versionNotAffected, "", "", false
 	}
 	if allBelow {
 		introduced := ""
@@ -1174,9 +2555,9 @@ func evaluateVersionRanges(ranges []versionRange, installed string) (packageVers
 				break
 			}
 		}
-		return versionNotAffected, "", introduced
+		return versionNotAffected, "", introduced, false
 	}
-	return versionAffected, "", ""
+	return versionNotAffected, "", "", false
 }
 
 func (ev *hostEvaluation) containers() *containerInventory {
@@ -1187,18 +2568,24 @@ func (ev *hostEvaluation) containers() *containerInventory {
 	return ev.containerInv
 }
 
-func (ev *hostEvaluation) associateContainer(container models.DockerContainer) {
+func (ev *hostEvaluation) associateContainer(container models.DockerContainer, confirmed bool) {
 	if container.RunningAsRoot {
 		ev.rootSeen = true
+		if confirmed {
+			ev.confirmedRootSeen = true
+		}
 	}
 	if container.Privileged {
 		ev.privilegedSeen = true
+		if confirmed {
+			ev.confirmedPrivilegedSeen = true
+		}
 	}
 	inv := ev.containers()
 	for _, socket := range ev.facts.Ports {
 		res := inv.resolveSocket(socket)
 		if res.state == containerMatchFound && sameContainerIdentity(res.container, container) {
-			ev.addSocket(socket)
+			ev.addSocket(socket, confirmed)
 		}
 	}
 }
@@ -1218,7 +2605,7 @@ func (ev *hostEvaluation) reachability() *reachabilityIndex {
 	return ev.reachIdx
 }
 
-func (ev *hostEvaluation) packageListeningSockets(name, version, arch string) ([]models.ListeningSocket, bool) {
+func (ev *hostEvaluation) packageListeningSockets(name, version, arch string, caseSensitive bool) ([]models.ListeningSocket, bool) {
 	seen := make(map[string]struct{})
 	out := make([]models.ListeningSocket, 0)
 	add := func(socket models.ListeningSocket) {
@@ -1230,15 +2617,21 @@ func (ev *hostEvaluation) packageListeningSockets(name, version, arch string) ([
 		out = append(out, socket)
 	}
 	inv := ev.containers()
+	ctrNSPIDs := containerNamespacePIDSet(ev.facts.Processes)
 	for _, socket := range ev.facts.Ports {
 		if inv.owned(socket) {
 			continue
+		}
+		if socket.PID > 0 {
+			if _, inCtrNS := ctrNSPIDs[socket.PID]; inCtrNS {
+				continue
+			}
 		}
 		if packageBindsSocket(name, socket, false, nil) {
 			add(socket)
 		}
 	}
-	_, allListening, _, _, loaded := verifiedLoadedLibrarySockets(ev.snapshot, ev.facts, ev.firewall(), ev.reachability(), ev.now, name, version, arch)
+	_, allListening, _, _, loaded := verifiedLoadedLibrarySocketsWithCase(ev.snapshot, ev.facts, ev.firewall(), ev.reachability(), ev.now, name, version, arch, caseSensitive)
 	for _, socket := range allListening {
 		add(socket)
 	}
@@ -1247,7 +2640,9 @@ func (ev *hostEvaluation) packageListeningSockets(name, version, arch string) ([
 
 func (ev *hostEvaluation) evaluateExposure() {
 	fwIdx := ev.firewall()
-	for _, socket := range ev.sockets {
+	portsFresh := triageListenerEvidenceFresh(ev.facts, ev.snapshot, ev.now)
+	for _, entry := range ev.sockets {
+		socket := entry.socket
 		status := fwIdx.status(socket)
 		asset := models.TriageMatchedAsset{
 			Kind:          "port",
@@ -1265,8 +2660,19 @@ func (ev *hostEvaluation) evaluateExposure() {
 				ev.addReason("Port %d/%s (%s) is a mesh VPN listener not owned by the queried package.", socket.Port, normalizeProtocol(socket.Protocol), service)
 				continue
 			}
+			if !portsFresh {
+				ev.addReason("Port %d/%s (%s) was observed in stale or unverified port evidence; current network exposure could not be confirmed.", socket.Port, normalizeProtocol(socket.Protocol), service)
+				continue
+			}
 			ev.exposed = true
-			scope := classifyExposureScope(socket, ev.host, ev.facts, fwIdx, ev.now, true)
+			if entry.confirmed {
+				ev.confirmedExposed = true
+			}
+			ingestNow := time.Time{}
+			if ev.snapshot != nil {
+				ingestNow = ev.snapshot.CreatedAt
+			}
+			scope := classifyExposureScopeWithOptions(socket, ev.host, ev.facts, fwIdx, ev.now, ingestNow, nil, true)
 			switch scope {
 			case ExposureScopePublicHostIP:
 				ev.addReason("Port %d/%s (%s) is exposed to the internet: the host interface has a public IP and the host firewall permits inbound access; upstream cloud security groups or network routers are not observable from the host.", socket.Port, normalizeProtocol(socket.Protocol), service)
@@ -1282,9 +2688,23 @@ func (ev *hostEvaluation) evaluateExposure() {
 				ev.addReason("Port %d/%s (%s) is exposed to the network (exposure scope: %s).", socket.Port, normalizeProtocol(socket.Protocol), service, scope)
 			}
 		case FirewallStatusRestricted, FirewallStatusBlocked:
-			ev.addReason("Port %d/%s (%s) is bound to a network address but the host firewall status is %s; the host firewall blocks or restricts inbound access.", socket.Port, normalizeProtocol(socket.Protocol), service, status)
+			ingestNow := time.Time{}
+			if ev.snapshot != nil {
+				ingestNow = ev.snapshot.CreatedAt
+			}
+			if !portsFresh {
+				ev.addReason("Port %d/%s (%s) was observed in stale or unverified port evidence with firewall status %s; current listener binding could not be confirmed.", socket.Port, normalizeProtocol(socket.Protocol), service, status)
+			} else if firewallEvidenceVerifiedWithOptions(ev.facts, fwIdx, socket, ev.now, ingestNow, nil, false) {
+				ev.addReason("Port %d/%s (%s) is bound to a network address but the host firewall status is %s; the host firewall blocks or restricts inbound access.", socket.Port, normalizeProtocol(socket.Protocol), service, status)
+			} else {
+				ev.addReason("Port %d/%s (%s) is bound to a network address and cached firewall rules appear %s, but host firewall evidence is stale or unverified.", socket.Port, normalizeProtocol(socket.Protocol), service, status)
+			}
 		case FirewallStatusLoopback:
-			ev.addReason("Port %d/%s (%s) is bound to loopback/private addresses only.", socket.Port, normalizeProtocol(socket.Protocol), service)
+			if !portsFresh {
+				ev.addReason("Port %d/%s (%s) was observed bound to loopback/private addresses in stale or unverified port evidence; current listener binding could not be confirmed.", socket.Port, normalizeProtocol(socket.Protocol), service)
+			} else {
+				ev.addReason("Port %d/%s (%s) is bound to loopback/private addresses only.", socket.Port, normalizeProtocol(socket.Protocol), service)
+			}
 		}
 	}
 }
@@ -1309,13 +2729,16 @@ func assetKey(asset models.TriageMatchedAsset) string {
 	return fmt.Sprintf("%s|%s|%s|%d|%s|%s", asset.Kind, asset.Name, asset.Version, asset.Port, asset.ContainerName, asset.BindAddress)
 }
 
-func (ev *hostEvaluation) addSocket(socket models.ListeningSocket) {
+func (ev *hostEvaluation) addSocket(socket models.ListeningSocket, confirmed bool) {
 	key := fmt.Sprintf("%s|%s|%d", normalizeProtocol(socket.Protocol), socket.BindAddress, socket.Port)
-	if _, ok := ev.socketKeys[key]; ok {
+	if idx, ok := ev.socketKeys[key]; ok {
+		if confirmed {
+			ev.sockets[idx].confirmed = true
+		}
 		return
 	}
-	ev.socketKeys[key] = struct{}{}
-	ev.sockets = append(ev.sockets, socket)
+	ev.socketKeys[key] = len(ev.sockets)
+	ev.sockets = append(ev.sockets, evalSocket{socket: socket, confirmed: confirmed})
 }
 
 func (ev *hostEvaluation) addAmplifier(value string) {
@@ -1332,10 +2755,20 @@ func (ev *hostEvaluation) remediation() string {
 	if ev.query.advisory != nil {
 		source = ev.query.advisory.Source
 	}
+	requireConfirmed := ev.confirmedAffected
 	var firstPackage *models.TriageMatchedAsset
 	for i := range ev.affectedAssets {
+		if requireConfirmed && !ev.affectedAssets[i].confirmed {
+			continue
+		}
 		asset := ev.affectedAssets[i].asset
 		if asset.Kind != "package" || asset.ContainerName != "" || asset.Name == "" {
+			continue
+		}
+		if !requireConfirmed && ev.inconclusive {
+			if firstPackage == nil {
+				firstPackage = &ev.affectedAssets[i].asset
+			}
 			continue
 		}
 		if asset.FixedVersion != "" {
@@ -1346,6 +2779,13 @@ func (ev *hostEvaluation) remediation() string {
 		}
 	}
 	if firstPackage != nil {
+		if ev.inconclusive && !ev.confirmedAffected {
+			subject := firstPackage.Name
+			if version := strings.TrimSpace(firstPackage.Version); version != "" {
+				subject += " " + version
+			}
+			return fmt.Sprintf("Advisory version range could not be conclusively compared for %s; verify distribution advisories manually or restrict exposure.", subject)
+		}
 		if source != "zero_day" {
 			subject := firstPackage.Name
 			if version := strings.TrimSpace(firstPackage.Version); version != "" {
@@ -1357,8 +2797,17 @@ func (ev *hostEvaluation) remediation() string {
 	}
 	var firstContainerPkg *models.TriageMatchedAsset
 	for i := range ev.affectedAssets {
+		if requireConfirmed && !ev.affectedAssets[i].confirmed {
+			continue
+		}
 		asset := ev.affectedAssets[i].asset
 		if asset.Kind != "container_package" {
+			continue
+		}
+		if !requireConfirmed && ev.inconclusive {
+			if firstContainerPkg == nil {
+				firstContainerPkg = &ev.affectedAssets[i].asset
+			}
 			continue
 		}
 		if asset.FixedVersion == "" && source != "zero_day" {
@@ -1387,6 +2836,13 @@ func (ev *hostEvaluation) remediation() string {
 		}
 		if image == "" {
 			image = "the affected image"
+		}
+		if ev.inconclusive && !ev.confirmedAffected {
+			subject := firstContainerPkg.Name
+			if version := strings.TrimSpace(firstContainerPkg.Version); version != "" {
+				subject += " " + version
+			}
+			return fmt.Sprintf("Advisory version range could not be conclusively compared for %s in container image %s; verify distribution advisories manually or restrict exposure.", subject, image)
 		}
 		return fmt.Sprintf("No distribution patch is available yet for %s %s in container image %s; monitor upstream advisories or restrict exposure.", firstContainerPkg.Name, firstContainerPkg.Version, image)
 	}
@@ -1430,8 +2886,10 @@ func verdictRank(verdict models.TriageVerdict) int {
 		return 1
 	case models.VerdictPresentMitigated:
 		return 2
-	default:
+	case models.VerdictUnknown:
 		return 3
+	default:
+		return 4
 	}
 }
 
@@ -1445,6 +2903,8 @@ func summarizeTriage(results []models.TriageHostResult) models.TriageSummary {
 			summary.InternalOnly++
 		case models.VerdictPresentMitigated:
 			summary.PresentMitigated++
+		case models.VerdictUnknown:
+			summary.Unknown++
 		case models.VerdictNotAffected:
 			summary.NotAffected++
 		}
@@ -1457,7 +2917,7 @@ func rawCollectorAuthoritative(facts models.SnapshotFacts, name string) bool {
 	if !ok {
 		return false
 	}
-	return raw.Status == models.CollectorStatusComplete && raw.Authoritative && !raw.Truncated
+	return strings.ToLower(strings.TrimSpace(raw.Status)) == models.CollectorStatusComplete && raw.Authoritative && !raw.Truncated && strings.TrimSpace(raw.Error) == "" && !raw.Observation.IsCarriedInventory()
 }
 
 func triageCollectorAuthoritative(facts models.SnapshotFacts, name string) bool {
@@ -1494,6 +2954,14 @@ func serviceActiveState(state string) bool {
 	return false
 }
 
+func serviceExplicitlyInactive(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "inactive", "dead", "failed", "stopped":
+		return true
+	}
+	return false
+}
+
 func containerRunningState(state string) bool {
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "running", "up":
@@ -1502,12 +2970,24 @@ func containerRunningState(state string) bool {
 	return false
 }
 
+func containerExplicitlyInactive(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "exited", "stopped", "created", "dead", "paused", "removing":
+		return true
+	}
+	return false
+}
+
 func managerFromEcosystem(ecosystem string) string {
 	ecosystem = strings.ToLower(strings.TrimSpace(ecosystem))
+	switch pkgversion.NormalizeEcosystem(ecosystem) {
+	case "suse", "opensuse", "zypper":
+		return "zypper"
+	}
 	switch {
 	case strings.Contains(ecosystem, "alpine") || ecosystem == "apk":
 		return "apk"
-	case strings.Contains(ecosystem, "red hat") || strings.Contains(ecosystem, "rhel") ||
+	case IsRPMEcosystem(ecosystem) || strings.Contains(ecosystem, "red hat") || strings.Contains(ecosystem, "rhel") ||
 		strings.Contains(ecosystem, "centos") || strings.Contains(ecosystem, "fedora") ||
 		ecosystem == "rpm" || ecosystem == "dnf":
 		return "rpm"

@@ -9,6 +9,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
 type cdxMetadata struct {
@@ -83,14 +84,18 @@ type cdxAnalysis struct {
 }
 
 type cdxComponentPkg struct {
-	Namespace    string
-	Name         string
-	Version      string
-	Ecosystem    string
-	OSVEcosystem string
-	Arch         string
-	Type         string
-	Reliable     bool
+	Namespace           string
+	Name                string
+	Version             string
+	Ecosystem           string
+	OSVEcosystem        string
+	ExactEcosystem      string
+	Arch                string
+	Type                string
+	Reliable            bool
+	PURLInvalid         bool
+	AmbiguousRPM        bool
+	ConflictingIdentity bool
 }
 
 type cdxParseResult struct {
@@ -137,7 +142,7 @@ func parseCycloneDX(ctx context.Context, raw []byte, opts EvaluateOptions) (*cdx
 	}
 
 	if len(bom.Vulnerabilities) > 0 {
-		return evaluateCDXSupplied(ctx, bom.Vulnerabilities, compByRef, opts, out)
+		return evaluateCDXSupplied(ctx, bom.Vulnerabilities, compByRef, allPkgs, opts, out)
 	}
 
 	if err := evaluateCDXOffline(ctx, allPkgs, opts, out); err != nil {
@@ -219,9 +224,38 @@ func indexCDXComponents(refOnlyComponents, evalComponents []*cdxComponent) (map[
 	return compByRef, allPkgs, nil
 }
 
-func evaluateCDXSupplied(ctx context.Context, vulnerabilities []cdxVulnerability, compByRef map[string]*cdxComponentPkg, opts EvaluateOptions, out *cdxParseResult) (*cdxParseResult, error) {
+func evaluateCDXSupplied(ctx context.Context, vulnerabilities []cdxVulnerability, compByRef map[string]*cdxComponentPkg, allPkgs []cdxComponentPkg, opts EvaluateOptions, out *cdxParseResult) (*cdxParseResult, error) {
 	out.Complete = true
 	unknownSeverityWarned := false
+	invalidPURLWarned := false
+	ambiguousRPMWarned := false
+	conflictWarned := false
+	checkPkgIdentity := func(pkg cdxComponentPkg) {
+		if pkg.PURLInvalid {
+			out.Complete = false
+			if !invalidPURLWarned {
+				invalidPURLWarned = true
+				out.Warnings = append(out.Warnings, "CycloneDX component has invalid PURL")
+			}
+		}
+		if pkg.AmbiguousRPM {
+			out.Complete = false
+			if !ambiguousRPMWarned {
+				ambiguousRPMWarned = true
+				out.Warnings = append(out.Warnings, "CycloneDX RPM component lacks concrete distribution identity")
+			}
+		}
+		if pkg.ConflictingIdentity {
+			out.Complete = false
+			if !conflictWarned {
+				conflictWarned = true
+				out.Warnings = append(out.Warnings, "CycloneDX component has conflicting identity properties")
+			}
+		}
+	}
+	for _, pkg := range allPkgs {
+		checkPkgIdentity(pkg)
+	}
 	for _, v := range vulnerabilities {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -273,6 +307,7 @@ func evaluateCDXSupplied(ctx context.Context, vulnerabilities []cdxVulnerability
 			if !ok {
 				continue
 			}
+			checkPkgIdentity(*pkg)
 			resolved++
 			if err := appendFinding(findingFromCDX(id, sev, kev, *pkg)); err != nil {
 				return nil, err
@@ -307,14 +342,55 @@ func evaluateCDXOffline(ctx context.Context, allPkgs []cdxComponentPkg, opts Eva
 		return nil
 	}
 
-	scannedEcos := map[string]struct{}{}
+	indexedBundle := opts.OfflineBundle.Indexed()
+	uncoveredSet := map[string]struct{}{}
+	invalidPURLWarned := false
+	ambiguousRPMWarned := false
+	conflictWarned := false
 	for _, pkg := range allPkgs {
-		if eco := componentFullEcosystem(pkg); eco != "" {
-			scannedEcos[eco] = struct{}{}
+		if pkg.PURLInvalid {
+			if !invalidPURLWarned {
+				invalidPURLWarned = true
+				out.Warnings = append(out.Warnings, "CycloneDX component has invalid PURL")
+			}
+			continue
+		}
+		if pkg.AmbiguousRPM {
+			if !ambiguousRPMWarned {
+				ambiguousRPMWarned = true
+				out.Warnings = append(out.Warnings, "CycloneDX RPM component lacks concrete distribution identity")
+			}
+			continue
+		}
+		if pkg.ConflictingIdentity {
+			if !conflictWarned {
+				conflictWarned = true
+				out.Warnings = append(out.Warnings, "CycloneDX component has conflicting identity properties")
+			}
+			continue
+		}
+		if pkg.Name == "" || pkg.Version == "" || !supportedCDXEcosystem(pkg) {
+			continue
+		}
+		eco := componentFullEcosystem(pkg)
+		if eco == "" {
+			continue
+		}
+		pkgInfo := models.PackageInfo{Name: pkg.Name, Version: pkg.Version, Arch: pkg.Arch, Ecosystem: eco, Manager: pkg.Type}
+		if !indexedBundle.CoversPackageEcosystem(pkgInfo) {
+			pkgInfo.Ecosystem = pkg.ExactEcosystem
+			if pkg.ExactEcosystem == "" || !indexedBundle.CoversPackageEcosystem(pkgInfo) {
+				uncoveredSet[eco] = struct{}{}
+			}
 		}
 	}
 	uncoveredWarned := false
-	if uncovered := uncoveredEcosystems(opts.OfflineBundle, scannedEcos); len(uncovered) > 0 {
+	if len(uncoveredSet) > 0 {
+		uncovered := make([]string, 0, len(uncoveredSet))
+		for eco := range uncoveredSet {
+			uncovered = append(uncovered, eco)
+		}
+		sort.Strings(uncovered)
 		out.Complete = false
 		uncoveredWarned = true
 		out.Warnings = append(out.Warnings, "advisory bundle lacks coverage for scanned ecosystem(s): "+strings.Join(uncovered, ", "))
@@ -324,7 +400,7 @@ func evaluateCDXOffline(ctx context.Context, allPkgs []cdxComponentPkg, opts Eva
 	entries := make([]cdxQueryEntry, 0, len(allPkgs))
 	skipped := 0
 	for _, pkg := range allPkgs {
-		if pkg.Name == "" || pkg.Version == "" || !supportedCDXEcosystem(pkg) {
+		if pkg.PURLInvalid || pkg.AmbiguousRPM || pkg.ConflictingIdentity || pkg.Name == "" || pkg.Version == "" || !supportedCDXEcosystem(pkg) || componentFullEcosystem(pkg) == "" {
 			skipped++
 			continue
 		}
@@ -348,6 +424,7 @@ func evaluateCDXOffline(ctx context.Context, allPkgs []cdxComponentPkg, opts Eva
 	batches := batchCDXQueryEntries(entries)
 	findingsByKey := make(map[string][]finding, len(entries))
 	totalFindings := 0
+	incompleteBundle := false
 	for _, batch := range batches {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -357,12 +434,15 @@ func evaluateCDXOffline(ctx context.Context, allPkgs []cdxComponentPkg, opts Eva
 		for _, idx := range batch {
 			entry := entries[idx]
 			eco := componentFullEcosystem(entry.pkg)
-			queryPkgs = append(queryPkgs, models.PackageInfo{
-				Name: entry.pkg.Name, Version: entry.pkg.Version, Arch: entry.pkg.Arch, Ecosystem: eco, Manager: entry.pkg.Type,
-			})
+			pkg := models.PackageInfo{Name: entry.pkg.Name, Version: entry.pkg.Version, Arch: entry.pkg.Arch, Ecosystem: eco, Manager: entry.pkg.Type}
+			queryPkgs = append(queryPkgs, pkg)
+			if entry.pkg.ExactEcosystem != "" {
+				pkg.Ecosystem = entry.pkg.ExactEcosystem
+				queryPkgs = append(queryPkgs, pkg)
+			}
 			byNV[entry.nvKey] = idx
 		}
-		vulnsByKey, err := opts.OfflineBundle.QueryBatch(ctx, queryPkgs)
+		vulnsByKey, report, err := indexedBundle.QueryBatchOSVReport(ctx, queryPkgs)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -372,6 +452,10 @@ func evaluateCDXOffline(ctx context.Context, allPkgs []cdxComponentPkg, opts Eva
 			return nil
 		}
 		out.UsedOfflineBundle = true
+		if report.Incomplete() && !incompleteBundle {
+			incompleteBundle = true
+			out.Warnings = append(out.Warnings, "offline advisory bundle evaluation was incomplete for one or more components")
+		}
 		for nv, vulns := range vulnsByKey {
 			idx, ok := byNV[nv]
 			if !ok {
@@ -398,17 +482,18 @@ func evaluateCDXOffline(ctx context.Context, allPkgs []cdxComponentPkg, opts Eva
 					}
 				}
 				findingsByKey[entry.key] = append(findingsByKey[entry.key], finding{
-					ID:           sanitizeField(vuln.ID, 128),
-					RuleID:       sanitizeField(vuln.ID, 128),
-					Severity:     sev,
-					KEV:          kev,
-					PackageName:  pkg.Name,
-					Version:      pkg.Version,
-					FixedVersion: sanitizeField(vuln.Fixed, 256),
-					Ecosystem:    pkg.Ecosystem,
-					Arch:         pkg.Arch,
-					ReliablePkg:  pkg.Reliable,
-					Reason:       policyReason(sev, kev),
+					ID:             sanitizeField(vuln.ID, 128),
+					RuleID:         sanitizeField(vuln.ID, 128),
+					Severity:       sev,
+					KEV:            kev,
+					PackageName:    pkg.Name,
+					Version:        pkg.Version,
+					FixedVersion:   sanitizeField(vuln.Fixed, 256),
+					Ecosystem:      pkg.Ecosystem,
+					CorrelationEco: componentFullEcosystem(pkg),
+					Arch:           pkg.Arch,
+					ReliablePkg:    pkg.Reliable,
+					Reason:         policyReason(sev, kev),
 				})
 			}
 		}
@@ -427,7 +512,7 @@ func evaluateCDXOffline(ctx context.Context, allPkgs []cdxComponentPkg, opts Eva
 			out.Findings = append(out.Findings, f)
 		}
 	}
-	out.Complete = skipped == 0 && !uncoveredWarned
+	out.Complete = skipped == 0 && !uncoveredWarned && !incompleteBundle
 	return nil
 }
 
@@ -456,20 +541,10 @@ func uncoveredEcosystems(bundle *analyzer.OfflineBundle, ecos map[string]struct{
 	if len(ecos) == 0 {
 		return nil
 	}
-	covered := map[string]struct{}{}
-	if bundle != nil {
-		for _, advisory := range bundle.Advisories {
-			for _, affected := range advisory.AffectedPackages {
-				if strings.TrimSpace(affected.Ecosystem) == "" {
-					continue
-				}
-				covered[osvEcosystemName(affected.Ecosystem)] = struct{}{}
-			}
-		}
-	}
+	indexed := bundle.Indexed()
 	var uncovered []string
 	for eco := range ecos {
-		if _, ok := covered[eco]; !ok {
+		if indexed == nil || !indexed.CoversPackageEcosystem(models.PackageInfo{Ecosystem: eco}) {
 			uncovered = append(uncovered, eco)
 		}
 	}
@@ -515,66 +590,144 @@ func componentFullEcosystem(pkg cdxComponentPkg) string {
 	if eco := osvEcosystemName(pkg.OSVEcosystem); eco != "" {
 		return eco
 	}
+	if canonicalEcosystem(pkg.Ecosystem) == "rpm" {
+		return ""
+	}
 	return osvEcosystemName(pkg.Ecosystem)
 }
 
 func cdxComponentKey(pkg cdxComponentPkg) string {
 	eco := componentFullEcosystem(pkg)
-	return strings.Join([]string{eco, pkg.Namespace, pkg.Name, pkg.Version, strings.ToLower(strings.TrimSpace(pkg.Arch))}, "\x00")
+	return strings.Join([]string{eco, pkg.ExactEcosystem, pkg.Namespace, pkg.Name, pkg.Version, purl.CanonicalArch(pkg.Arch)}, "\x00")
 }
 
 func findingFromCDX(id string, sev models.Severity, kev bool, pkg cdxComponentPkg) finding {
 	return finding{
-		ID:          id,
-		RuleID:      id,
-		Severity:    sev,
-		KEV:         kev,
-		PackageName: pkg.Name,
-		Version:     pkg.Version,
-		Ecosystem:   pkg.Ecosystem,
-		Arch:        pkg.Arch,
-		ReliablePkg: pkg.Reliable,
-		Reason:      policyReason(sev, kev),
+		ID:             id,
+		RuleID:         id,
+		Severity:       sev,
+		KEV:            kev,
+		PackageName:    pkg.Name,
+		Version:        pkg.Version,
+		Ecosystem:      pkg.Ecosystem,
+		CorrelationEco: componentFullEcosystem(pkg),
+		Arch:           pkg.Arch,
+		ReliablePkg:    pkg.Reliable,
+		Reason:         policyReason(sev, kev),
 	}
 }
 
 func componentPkg(c *cdxComponent) cdxComponentPkg {
-	pkg := cdxComponentPkg{Type: sanitizeField(c.Type, 64)}
+	var parsed *PURL
 	if strings.TrimSpace(c.PURL) != "" {
-		if purl, err := ParsePURL(c.PURL); err == nil {
-			pkg.Namespace = sanitizeField(purl.Namespace, 256)
-			pkg.Name = purlPackageName(purl)
-			pkg.Version = purl.Version
-			pkg.Ecosystem = purl.Ecosystem()
-			pkg.OSVEcosystem = osvEcosystemForPURL(purl)
-			pkg.Arch = purl.Arch()
+		p, err := ParsePURL(c.PURL)
+		if err != nil {
+			return cdxComponentPkg{Type: sanitizeField(c.Type, 64), PURLInvalid: true, Name: sanitizeField(c.Name, 256), Version: sanitizeField(c.Version, 256)}
 		}
+		parsed = &p
 	}
-	if pkg.Name == "" {
-		pkg.Name = sanitizeField(c.Name, 256)
-	}
-	if pkg.Version == "" {
-		pkg.Version = sanitizeField(c.Version, 256)
-	}
-	if pkg.Arch == "" {
-		for _, prop := range c.Properties {
-			if strings.EqualFold(prop.Name, "arch") || strings.EqualFold(prop.Name, "architecture") {
-				pkg.Arch = sanitizeField(prop.Value, 64)
-				break
+	pkg := resolvePackageIdentity(parsed, c.Name, c.Version, c.Properties)
+	pkg.Type = sanitizeField(c.Type, 64)
+	return pkg
+}
+
+func resolvePackageIdentity(p *PURL, name, version string, properties []cdxProperty) cdxComponentPkg {
+	pkg := cdxComponentPkg{Name: sanitizeField(name, 256), Version: sanitizeField(version, 256)}
+	epoch := ""
+	if p != nil {
+		pkg.Namespace = sanitizeField(p.Namespace, 256)
+		pkg.Name = purlPackageName(*p)
+		if p.Version != "" {
+			pkg.Version = p.Version
+		}
+		pkg.Ecosystem = p.Ecosystem()
+		pkg.OSVEcosystem = osvEcosystemForPURL(*p)
+		if family, _, scoped := strings.Cut(pkg.OSVEcosystem, ":"); scoped {
+			_, release, _ := purl.ParseDistro(p.Distro())
+			if release != "" {
+				if exact := osvEcosystemName(family + ":" + release); exact != pkg.OSVEcosystem {
+					pkg.ExactEcosystem = exact
+				}
 			}
 		}
+		pkg.Arch = p.Arch()
+		epoch = p.Qualifiers["epoch"]
+		if pkg.Ecosystem == "rpm" && pkg.OSVEcosystem == "" {
+			pkg.AmbiguousRPM = true
+		}
+		if name = strings.TrimSpace(name); name != "" && name != p.Name && name != pkg.Name {
+			pkg.ConflictingIdentity = true
+		}
 	}
-	if pkg.Ecosystem == "" {
-		for _, prop := range c.Properties {
-			if strings.EqualFold(prop.Name, "ecosystem") || strings.EqualFold(prop.Name, "vulnfrog:ecosystem") {
-				pkg.Ecosystem = canonicalEcosystem(prop.Value)
-				pkg.OSVEcosystem = osvEcosystemName(prop.Value)
-				break
+	for _, prop := range properties {
+		if strings.EqualFold(prop.Name, "epoch") {
+			val := strings.TrimSpace(prop.Value)
+			if val == "" || (epoch != "" && strings.TrimLeft(epoch, "0") != strings.TrimLeft(val, "0")) {
+				pkg.ConflictingIdentity = true
+			}
+			epoch = val
+		}
+		if strings.EqualFold(prop.Name, "arch") || strings.EqualFold(prop.Name, "architecture") {
+			val := sanitizeField(prop.Value, 64)
+			if val == "" {
+				continue
+			}
+			if pkg.Arch == "" {
+				pkg.Arch = val
+			} else if purl.CanonicalArch(pkg.Arch) != purl.CanonicalArch(val) {
+				pkg.ConflictingIdentity = true
+			}
+		}
+		if strings.EqualFold(prop.Name, "ecosystem") || strings.EqualFold(prop.Name, "vulnfrog:ecosystem") {
+			rawVal := strings.TrimSpace(prop.Value)
+			if rawVal == "" {
+				continue
+			}
+			canon := canonicalEcosystem(rawVal)
+			osv := osvEcosystemName(rawVal)
+			if canon == "rpm" && osv == "" {
+				pkg.AmbiguousRPM = true
+				if pkg.Ecosystem != "" {
+					pkg.ConflictingIdentity = true
+				}
+				continue
+			}
+			if pkg.Ecosystem == "" {
+				pkg.Ecosystem = canon
+				pkg.OSVEcosystem = osv
+			} else {
+				curFull := componentFullEcosystem(pkg)
+				newFull := osv
+				if newFull == "" {
+					newFull = osvEcosystemName(canon)
+				}
+				if !strings.EqualFold(pkg.Ecosystem, canon) || (curFull != "" && newFull != "" && !strings.EqualFold(curFull, newFull) && !strings.EqualFold(pkg.ExactEcosystem, newFull)) {
+					pkg.ConflictingIdentity = true
+				}
 			}
 		}
 	}
 	pkg.Ecosystem = canonicalEcosystem(pkg.Ecosystem)
-	pkg.Reliable = pkg.Name != "" && pkg.Version != "" && pkg.Ecosystem != ""
+	version = strings.TrimSpace(version)
+	if pkg.Ecosystem == "rpm" {
+		if pkg.Version != "" {
+			normalized, ok := purl.RPMVersion(pkg.Version, epoch)
+			if !ok {
+				pkg.PURLInvalid = true
+			} else {
+				pkg.Version = normalized
+			}
+		}
+		if version != "" {
+			normalized, ok := purl.RPMVersion(version, epoch)
+			if !ok || normalized != pkg.Version {
+				pkg.ConflictingIdentity = true
+			}
+		}
+	} else if epoch != "" || (version != "" && version != pkg.Version && pkg.Ecosystem != "oci") {
+		pkg.ConflictingIdentity = true
+	}
+	pkg.Reliable = !pkg.PURLInvalid && !pkg.AmbiguousRPM && !pkg.ConflictingIdentity && pkg.Name != "" && pkg.Version != "" && pkg.Ecosystem != ""
 	return pkg
 }
 
