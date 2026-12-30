@@ -3765,16 +3765,47 @@ func packageKeyEcosystemCollisions(pkgs []models.PackageInfo) map[string]bool {
 	if len(pkgs) <= 1 {
 		return nil
 	}
-	type nameVer struct {
-		name    string
-		version string
+	hasAt := false
+	for _, pkg := range pkgs {
+		if strings.IndexByte(pkg.Name, '@') >= 0 || strings.IndexByte(pkg.Version, '@') >= 0 {
+			hasAt = true
+			break
+		}
 	}
 	type ecoTag struct {
 		eco        string
 		thirdParty bool
 	}
-	seen := make(map[nameVer]ecoTag, len(pkgs))
 	var colliding map[string]bool
+	if hasAt {
+		seen := make(map[string]ecoTag, len(pkgs))
+		for _, pkg := range pkgs {
+			if strings.TrimSpace(pkg.Name) == "" {
+				continue
+			}
+			key := pkgKey(pkg)
+			tag := ecoTag{
+				eco:        lowerEcoFast(strings.TrimSpace(osvEcosystem(pkg))),
+				thirdParty: models.IsThirdPartyDebPackage(pkg),
+			}
+			if prev, ok := seen[key]; ok {
+				if prev != tag {
+					if colliding == nil {
+						colliding = make(map[string]bool)
+					}
+					colliding[key] = true
+				}
+				continue
+			}
+			seen[key] = tag
+		}
+		return colliding
+	}
+	type nameVer struct {
+		name    string
+		version string
+	}
+	seen := make(map[nameVer]ecoTag, len(pkgs))
 	for _, pkg := range pkgs {
 		if strings.TrimSpace(pkg.Name) == "" {
 			continue
@@ -4190,17 +4221,49 @@ func packageKeyTupleCollisions(pkgs []models.PackageInfo) map[string]bool {
 	if len(pkgs) <= 1 {
 		return nil
 	}
-	type nameVer struct {
-		name    string
-		version string
+	hasAt := false
+	for _, pkg := range pkgs {
+		if strings.IndexByte(pkg.Name, '@') >= 0 || strings.IndexByte(pkg.Version, '@') >= 0 {
+			hasAt = true
+			break
+		}
 	}
 	type tupleTag struct {
 		eco        string
 		arch       string
 		thirdParty bool
 	}
-	seen := make(map[nameVer]tupleTag, len(pkgs))
 	var colliding map[string]bool
+	if hasAt {
+		seen := make(map[string]tupleTag, len(pkgs))
+		for _, pkg := range pkgs {
+			if strings.TrimSpace(pkg.Name) == "" {
+				continue
+			}
+			key := pkgKey(pkg)
+			tag := tupleTag{
+				eco:        lowerEcoFast(strings.TrimSpace(osvEcosystem(pkg))),
+				arch:       purl.CanonicalArch(pkg.Arch),
+				thirdParty: models.IsThirdPartyDebPackage(pkg),
+			}
+			if prev, ok := seen[key]; ok {
+				if prev != tag {
+					if colliding == nil {
+						colliding = make(map[string]bool)
+					}
+					colliding[key] = true
+				}
+				continue
+			}
+			seen[key] = tag
+		}
+		return colliding
+	}
+	type nameVer struct {
+		name    string
+		version string
+	}
+	seen := make(map[nameVer]tupleTag, len(pkgs))
 	for _, pkg := range pkgs {
 		if strings.TrimSpace(pkg.Name) == "" {
 			continue
@@ -4504,8 +4567,10 @@ func lowerEcoFast(raw string) string {
 func normalizeEcosystem(raw string) string {
 	raw = strings.TrimSpace(raw)
 	switch raw {
-	case "", "Linux", "linux":
+	case "", "Linux":
 		return "Linux"
+	case "linux":
+		return "linux"
 	case "Ubuntu", "ubuntu", "apt", "dpkg", "deb":
 		return "Ubuntu"
 	case "Debian", "debian":

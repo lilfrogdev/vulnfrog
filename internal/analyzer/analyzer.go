@@ -6368,14 +6368,23 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		type pkgNameVerKey struct{ name, version string }
 		packages := make(map[string][]models.PackageInfo, len(facts.Packages))
 		rawPackagesByKey := make(map[string][]models.PackageInfo, len(facts.Packages))
-		rawByNameVer := make(map[pkgNameVerKey][]models.PackageInfo, len(facts.Packages))
+		rawHasAt := false
+		for _, pkg := range facts.Packages {
+			if strings.IndexByte(pkg.Name, '@') >= 0 || strings.IndexByte(pkg.Version, '@') >= 0 {
+				rawHasAt = true
+				break
+			}
+		}
+		var rawByNameVer map[pkgNameVerKey][]models.PackageInfo
+		if !rawHasAt {
+			rawByNameVer = make(map[pkgNameVerKey][]models.PackageInfo, len(facts.Packages))
+		}
 		factsKeys := make([]string, len(facts.Packages))
 		queryEcosystemsByKey := make(map[string]string, len(queryPackages))
 		var fallbackThirdPartyEco map[string]string
 		for i, pkg := range facts.Packages {
 			key := pkgKey(pkg)
 			factsKeys[i] = key
-			nv := pkgNameVerKey{pkg.Name, pkg.Version}
 			if existing := packages[key]; existing == nil {
 				packages[key] = facts.Packages[i : i+1 : i+1]
 			} else {
@@ -6383,11 +6392,16 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			}
 			if existing := rawPackagesByKey[key]; existing == nil {
 				rawPackagesByKey[key] = facts.Packages[i : i+1 : i+1]
-				rawByNameVer[nv] = facts.Packages[i : i+1 : i+1]
 			} else {
-				updated := append(existing, pkg)
-				rawPackagesByKey[key] = updated
-				rawByNameVer[nv] = updated
+				rawPackagesByKey[key] = append(existing, pkg)
+			}
+			if !rawHasAt {
+				nv := pkgNameVerKey{pkg.Name, pkg.Version}
+				if existing := rawByNameVer[nv]; existing == nil {
+					rawByNameVer[nv] = facts.Packages[i : i+1 : i+1]
+				} else {
+					rawByNameVer[nv] = append(existing, pkg)
+				}
 			}
 		}
 		for i, pkg := range queryPackages {
@@ -6559,8 +6573,14 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				pkgByCanonEcoArch   map[ecoArchKey][]models.PackageInfo
 				canonIdxReady       bool
 			)
+			rawLookup := func(name, version string) []models.PackageInfo {
+				if !rawHasAt && strings.IndexByte(name, '@') < 0 && strings.IndexByte(version, '@') < 0 {
+					return rawByNameVer[pkgNameVerKey{name, version}]
+				}
+				return rawPackagesByKey[name+"@"+version]
+			}
 			matchRawExact := func(name, version, ecoLower, arch string, requireArch bool) []models.PackageInfo {
-				rawList := rawByNameVer[pkgNameVerKey{name, version}]
+				rawList := rawLookup(name, version)
 				if len(rawList) == 0 {
 					return nil
 				}
@@ -6835,7 +6855,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 						aliasOK := purl.CanonicalArch(aliasPkg.Arch) == arch
 						if !aliasOK && arch == "" {
 							if eco == "" {
-								aliasOK = len(rawByNameVer[pkgNameVerKey{outcome.Name, outcome.Version}]) == 0
+								aliasOK = len(rawLookup(outcome.Name, outcome.Version)) == 0
 							} else if len(matchRawExact(outcome.Name, outcome.Version, lowerEcoFast(eco), "", false)) == 0 {
 								if outCanonEco == "" {
 									aliasOK = true
@@ -10334,7 +10354,6 @@ type blankEcoIndexedCand struct {
 	canonVer   string
 	archLower  string
 	thirdParty bool
-	bufIdx     int
 }
 
 type blankEcoAliasEntry struct {
@@ -10353,7 +10372,6 @@ type blankEcoNameVerKey struct {
 
 // BlankEcosystemMatcher pre-indexes package inventory by (name, canonical version) so blank-ecosystem outcome resolution runs in O(1) time.
 type BlankEcosystemMatcher struct {
-	pkgBuf              []models.PackageInfo
 	byNameVerExact      map[blankEcoNameVerKey][]blankEcoIndexedCand
 	byNameVerRPM        map[blankEcoNameVerKey][]blankEcoIndexedCand
 	aliasByNameVerExact map[blankEcoNameVerKey][]blankEcoAliasEntry
@@ -10383,10 +10401,9 @@ func NewBlankEcosystemMatcher(candidates []models.PackageInfo, kernelSourceAlias
 	}
 	exactBuf := make([]blankEcoIndexedCand, 0, len(candidates))
 	m := &BlankEcosystemMatcher{
-		pkgBuf:         candidates,
 		byNameVerExact: make(map[blankEcoNameVerKey][]blankEcoIndexedCand, len(candidates)),
 	}
-	for i, cand := range candidates {
+	for _, cand := range candidates {
 		name := strings.TrimSpace(cand.Name)
 		ver := strings.TrimSpace(cand.Version)
 		if name == "" || ver == "" || isLinuxMetaSource(cand.Source) {
@@ -10400,7 +10417,6 @@ func NewBlankEcosystemMatcher(candidates []models.PackageInfo, kernelSourceAlias
 			canonVer:   canonicalVersionForCarry(ver, candEco),
 			archLower:  purl.CanonicalArch(cand.Arch),
 			thirdParty: tp,
-			bufIdx:     i,
 		}
 		if IsRPMEcosystem(candEco) {
 			if m.byNameVerRPM == nil {
@@ -10476,7 +10492,7 @@ func (m *BlankEcosystemMatcher) Match(name, version, arch string) []models.Packa
 	if len(exactCands) == 1 && len(rpmCands) == 0 && len(m.aliasByNameVerExact) == 0 && len(m.aliasByNameVerRPM) == 0 {
 		c := exactCands[0]
 		if archLower == "" || c.archLower == archLower {
-			return m.pkgBuf[c.bufIdx : c.bufIdx+1 : c.bufIdx+1]
+			return []models.PackageInfo{c.pkg}
 		}
 		return nil
 	}

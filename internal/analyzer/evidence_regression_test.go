@@ -601,3 +601,79 @@ func TestR104StaleSiblingSocketOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestPR88AtSignCollisionAndBlankEcoMatcherIsolation(t *testing.T) {
+	now := graphTestNow()
+	policy := models.DefaultPolicy("ws")
+	policy.EnableOSV = true
+
+	// 1. Package names/versions containing '@' that collide on name@version must still fail closed.
+	p1 := models.PackageInfo{Name: "lib@edge", Version: "1", Arch: "amd64", Ecosystem: "Linux"}
+	p2 := models.PackageInfo{Name: "lib", Version: "edge@1", Arch: "arm64", Ecosystem: "Linux"}
+	if !HasPackageKeyTupleCollision([]models.PackageInfo{p1, p2}) {
+		t.Fatal("expected tuple collision for lib@edge/1 vs lib/edge@1")
+	}
+	facts1 := lane4aMasqueradeFacts(now)
+	facts1.Packages = []models.PackageInfo{p1, p2}
+	snap1 := models.Snapshot{ID: "s-at-1", HostID: "h1", CreatedAt: now, CollectedAt: now, Facts: facts1}
+	rep1 := &r73StubBatchReporter{
+		report: OSVBatchReport{
+			PackageKeyCollision: HasPackageKeyTupleCollision(facts1.Packages),
+			PerPackage: []OSVPackageAdvisoryOutcome{{
+				Name: "lib@edge", Version: "1", Arch: "amd64", Ecosystem: "Linux",
+			}},
+		},
+	}
+	res1 := New(rep1).AnalyzeWithOptions(context.Background(), "ws", baseHost(), snap1, nil, policy, nil, AnalyzeOptions{ReferenceNow: now})
+	if !res1.OSVFailed || len(res1.IncompleteOSVPackages) == 0 {
+		t.Fatalf("expected OSVFailed with incomplete entries for uncovered @-colliding tuple, got failed=%t incomplete=%v", res1.OSVFailed, res1.IncompleteOSVPackages)
+	}
+
+	// 2. Reversing inventory order for colliding '@' packages must stay order-independent and fail closed.
+	a1 := models.PackageInfo{Name: "lib@edge", Version: "1", Arch: "arm64", Ecosystem: "Linux"}
+	a2 := models.PackageInfo{Name: "lib", Version: "edge@1", Arch: "arm64", Ecosystem: "Linux"}
+	for name, pkgs := range map[string][]models.PackageInfo{
+		"forward": {a1, a2},
+		"reverse": {a2, a1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			snap := snap1
+			snap.Facts.Packages = pkgs
+			rep := &r73StubBatchReporter{
+				out: map[string][]Vulnerability{
+					"lib@edge@1": {{ID: "CVE-2026-8801", Severity: models.SeverityHigh}},
+				},
+				report: OSVBatchReport{
+					PerPackage: []OSVPackageAdvisoryOutcome{{
+						Name: "lib", Version: "edge@1", Arch: "arm64", Ecosystem: "Linux",
+					}},
+				},
+			}
+			res := New(rep).AnalyzeWithOptions(context.Background(), "ws", baseHost(), snap, nil, policy, nil, AnalyzeOptions{ReferenceNow: now})
+			if !res.OSVFailed {
+				t.Fatalf("%s: expected OSVFailed=true on residual @-colliding coarse advisory, got findings=%+v", name, res.Findings)
+			}
+			for _, f := range res.Findings {
+				if f.RuleID == RuleCVEPackage {
+					t.Fatalf("%s: unexpected CVE finding emitted on colliding residual advisory: %+v", name, f)
+				}
+			}
+		})
+	}
+
+	// 3. BlankEcosystemMatcher.Match must not alias or mutate caller inventory.
+	cands := []models.PackageInfo{{Name: "demo", Version: "1", Arch: "amd64", Ecosystem: "Linux"}}
+	matcher := NewBlankEcosystemMatcher(cands, nil, baseHost(), snap1.Facts)
+	got := matcher.Match("demo", "1", "amd64")
+	if len(got) != 1 || got[0].Name != "demo" {
+		t.Fatalf("initial match = %+v, want demo", got)
+	}
+	got[0].Name = "changed"
+	cands[0].Name = "other"
+	if again := matcher.Match("demo", "1", "amd64"); len(again) != 1 || again[0].Name != "demo" {
+		t.Fatalf("subsequent match corrupted by caller mutation: %+v", again)
+	}
+	if NormalizeOSVEcosystem("linux") != "linux" {
+		t.Fatalf("NormalizeOSVEcosystem(linux) = %q, want linux", NormalizeOSVEcosystem("linux"))
+	}
+}
