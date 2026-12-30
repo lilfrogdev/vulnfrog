@@ -1,0 +1,80 @@
+{
+  "benchmarks": [
+    {
+      "allocs_per_op": 1018.0,
+      "bytes_per_op": 352039.0,
+      "name": "BenchmarkParseDpkgStatus",
+      "ns_per_op": 2295324.0,
+      "p50_ns": 2295324.0,
+      "p95_ms": 2.6401812000000002,
+      "p95_ns": 2640181.2,
+      "p99_ns": 2659756.24
+    },
+    {
+      "allocs_per_op": 42.0,
+      "bytes_per_op": 7985.0,
+      "name": "BenchmarkParseDeletedSharedLibs",
+      "ns_per_op": 101114.0,
+      "p50_ns": 101114.0,
+      "p95_ms": 0.1094874,
+      "p95_ns": 109487.4,
+      "p99_ns": 109561.48
+    },
+    {
+      "allocs_per_op": 65512.0,
+      "bytes_per_op": 8390824.0,
+      "name": "BenchmarkCollectLoadedLibraries",
+      "ns_per_op": 179967030.0,
+      "p50_ns": 179967030.0,
+      "p95_ms": 188.73737419999998,
+      "p95_ns": 188737374.2,
+      "p99_ns": 188988515.64
+    },
+    {
+      "allocs_per_op": 0.0,
+      "bytes_per_op": 0.0,
+      "name": "AgentScanJSON",
+      "ns_per_op": 366334253.0,
+      "p50_ns": 366334253.0,
+      "p95_ms": 400.9033066,
+      "p95_ns": 400903306.6,
+      "p99_ns": 405644173.32
+    }
+  ],
+  "budgets": {
+    "notes": "Local measurement; compare only on compatible runners.",
+    "status": "measured"
+  },
+  "environment": {
+    "cpu_count": 8,
+    "cpu_model": "Intel(R) Core(TM) i7-10510U CPU @ 1.80GHz",
+    "git_commit": "b1bf5a270a9874086facef8f4eaed96eece57798",
+    "git_dirty": false,
+    "go_version": "go1.26.12",
+    "goarch": "amd64",
+    "godebug": "",
+    "gofips140": "v1.0.0",
+    "goos": "linux",
+    "kernel": "Linux 7.3.0-23-generic",
+    "memory_bytes": 16404307968
+  },
+  "kind": "benchmark-result",
+  "process": {
+    "available": true,
+    "cpu_pct_one_core": 153.71,
+    "peak_rss_kb": 19564
+  },
+  "recorded_at": "2026-12-30T18:33:36Z",
+  "schema_version": 1,
+  "status": "measured",
+  "workload": {
+    "dimensions": {
+      "benchmark_count": 5,
+      "hosts": 1,
+      "samples": 5
+    },
+    "fixture_profile": "local-host",
+    "name": "agent-bench",
+    "seed": 1002
+  }
+}

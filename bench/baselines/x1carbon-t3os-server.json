@@ -1,0 +1,86 @@
+{
+  "benchmarks": [
+    {
+      "allocs_per_op": 7030.0,
+      "bytes_per_op": 822876.0,
+      "name": "BenchmarkAnalyze",
+      "ns_per_op": 15258776.0,
+      "p50_ns": 15258776.0,
+      "p95_ms": 20.000504399999997,
+      "p95_ns": 20000504.4,
+      "p99_ns": 20335607.28
+    },
+    {
+      "allocs_per_op": 822.0,
+      "bytes_per_op": 118196.0,
+      "name": "BenchmarkBuildAttackPaths10",
+      "ns_per_op": 1044288.0,
+      "p50_ns": 1044288.0,
+      "p95_ms": 1.9990333999999998,
+      "p95_ns": 1999033.4,
+      "p99_ns": 2123354.6799999997
+    },
+    {
+      "allocs_per_op": 8121.0,
+      "bytes_per_op": 1164504.0,
+      "name": "BenchmarkBuildAttackPaths100",
+      "ns_per_op": 17181919.0,
+      "p50_ns": 17181919.0,
+      "p95_ms": 46.67102039999999,
+      "p95_ns": 46671020.39999999,
+      "p99_ns": 50446206.480000004
+    },
+    {
+      "allocs_per_op": 0.0,
+      "bytes_per_op": 0.0,
+      "name": "HTTPReady",
+      "ns_per_op": 4603133.5,
+      "p50_ns": 4603133.5,
+      "p95_ms": 7.046282450000006,
+      "p95_ns": 7046282.450000006,
+      "p99_ns": 12795020.48999999
+    }
+  ],
+  "budgets": {
+    "notes": "Local measurement; compare only on compatible runners.",
+    "status": "measured"
+  },
+  "environment": {
+    "cpu_count": 8,
+    "cpu_model": "Intel(R) Core(TM) i7-10510U CPU @ 1.80GHz",
+    "git_commit": "b1bf5a270a9874086facef8f4eaed96eece57798",
+    "git_dirty": false,
+    "go_version": "go1.26.12",
+    "goarch": "amd64",
+    "godebug": "",
+    "gofips140": "v1.0.0",
+    "goos": "linux",
+    "kernel": "Linux 7.3.0-23-generic",
+    "memory_bytes": 16404307968
+  },
+  "kind": "benchmark-result",
+  "process": {
+    "available": true,
+    "cpu_pct_one_core": 21.39,
+    "idle_rss_kb": 167660.0,
+    "peak_rss_kb": 167748.0
+  },
+  "recorded_at": "2026-12-30T18:33:58Z",
+  "schema_version": 1,
+  "status": "measured",
+  "workload": {
+    "dimensions": {
+      "benchmark_analyze_hosts": 1,
+      "benchmark_analyze_packages": 500,
+      "benchmark_attack_paths_100_hosts": 100,
+      "benchmark_attack_paths_10_hosts": 10,
+      "benchmark_count": 5,
+      "hosts": 0,
+      "http_ready_hosts": 0,
+      "http_samples": 20
+    },
+    "fixture_profile": "server-local",
+    "name": "server-bench",
+    "seed": 1003
+  }
+}
