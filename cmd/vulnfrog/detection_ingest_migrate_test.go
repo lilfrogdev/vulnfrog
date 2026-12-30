@@ -698,6 +698,7 @@ func TestCLIIngestDNSSuricataDryRun(t *testing.T) {
 }
 
 func TestRulesClientValidate(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var body []byte
 	var method, path, auth string

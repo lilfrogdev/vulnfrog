@@ -203,6 +203,7 @@ func fixtureDeviceString(t *testing.T, root string) string {
 }
 
 func TestCollectLoadedLibrariesProvenanceDeletedAndCache(t *testing.T) {
+	t.Parallel()
 	procRoot := t.TempDir()
 	root := t.TempDir()
 	libsslBytes := buildTestELF(t, []byte{0xde, 0xad, 0xbe, 0xef}, "libssl.so.3")
@@ -300,6 +301,7 @@ func TestCollectLoadedLibrariesProvenanceDeletedAndCache(t *testing.T) {
 }
 
 func TestCollectLoadedLibrariesVerifyInodeAndPIDReuse(t *testing.T) {
+	t.Parallel()
 	procRoot := t.TempDir()
 	root := t.TempDir()
 	data := buildTestELF(t, []byte{0xaa, 0xbb}, "libverify.so.1")
@@ -360,6 +362,7 @@ func TestCollectLoadedLibrariesVerifyInodeAndPIDReuse(t *testing.T) {
 }
 
 func TestCollectLoadedLibrariesCaps(t *testing.T) {
+	t.Parallel()
 	procRoot := t.TempDir()
 	root := t.TempDir()
 	var maps strings.Builder
@@ -413,6 +416,7 @@ func TestCollectLoadedLibrariesCaps(t *testing.T) {
 }
 
 func TestFinalizeLoadedLibrariesDeterministicOrder(t *testing.T) {
+	t.Parallel()
 	entries := []models.LoadedLibrary{
 		{PID: 2, Device: "08:01", Inode: 10, SONAME: "b.so", BuildID: "ff", Provenance: "elf_build_id"},
 		{PID: 1, Device: "08:01", Inode: 20, SONAME: "a.so", BuildID: "aa", Provenance: "elf_build_id"},
@@ -441,6 +445,7 @@ func TestFinalizeLoadedLibrariesDeterministicOrder(t *testing.T) {
 }
 
 func TestCollectProcessLibrariesSinglePassCombinesStaleAndLoaded(t *testing.T) {
+	t.Parallel()
 	procRoot := t.TempDir()
 	root := t.TempDir()
 	data := buildTestELF(t, []byte{0xca, 0xfe}, "libcombo.so.1")
@@ -468,6 +473,7 @@ func TestCollectProcessLibrariesSinglePassCombinesStaleAndLoaded(t *testing.T) {
 }
 
 func TestLoadedLibrariesNamespaceScopedDpkgAndArchExact(t *testing.T) {
+	t.Parallel()
 	procRoot := t.TempDir()
 	root := t.TempDir()
 	data := buildTestELF(t, []byte{0xab, 0xcd}, "libns.so.1")
@@ -581,6 +587,7 @@ func buildTestELFWithSectionNames(t *testing.T, sectionCount, nameLen int) []byt
 }
 
 func TestPrevalidateELFRejectsAggregateSectionNameAllocation(t *testing.T) {
+	t.Parallel()
 	valid := buildTestELFWithSectionNames(t, 10, 1024)
 	if err := prevalidateELF(bytes.NewReader(valid), int64(len(valid))); err != nil {
 		t.Fatalf("valid ELF prevalidate error = %v", err)
@@ -592,6 +599,7 @@ func TestPrevalidateELFRejectsAggregateSectionNameAllocation(t *testing.T) {
 }
 
 func TestExtractELFIdentityRejectsMalformedAndCompressed(t *testing.T) {
+	t.Parallel()
 	valid := buildTestELF(t, []byte{0xde, 0xad, 0xbe, 0xef}, "libsafe.so.1")
 	buildID, soname, err := extractELFIdentity(bytes.NewReader(valid), int64(len(valid)))
 	if err != nil {
@@ -685,6 +693,7 @@ func TestExtractELFIdentityRejectsMalformedAndCompressed(t *testing.T) {
 }
 
 func TestCollectLoadedLibrariesEmptyMapsUnavailable(t *testing.T) {
+	t.Parallel()
 	procRoot := t.TempDir()
 	writeProcFixture(t, procRoot, 100, "kworker/0:0", 11111, "")
 	opts := defaultLoadedLibsCollectOptions()
@@ -697,6 +706,7 @@ func TestCollectLoadedLibrariesEmptyMapsUnavailable(t *testing.T) {
 }
 
 func TestCollectLoadedLibrariesScanErrorsPartial(t *testing.T) {
+	t.Parallel()
 	procRoot := t.TempDir()
 	validMaps := "7f0000000000-7f0000100000 rw-p 00000000 00:00 0 [heap]\n"
 	writeProcFixture(t, procRoot, 100, "ok", 11111, validMaps)
@@ -725,6 +735,7 @@ func TestCollectLoadedLibrariesScanErrorsPartial(t *testing.T) {
 }
 
 func TestCollectLoadedLibrariesFIFODoesNotBlock(t *testing.T) {
+	t.Parallel()
 	procRoot := t.TempDir()
 	root := t.TempDir()
 	fifoPath := filepath.Join(root, "usr", "lib", "libfifo.so.1")
@@ -806,6 +817,7 @@ func buildTestELFWithProgramHeaders(t *testing.T, count int) []byte {
 }
 
 func TestPrevalidateELFBatchedHeaderReads(t *testing.T) {
+	t.Parallel()
 	validSections := buildTestELFWithSectionNames(t, 70, 1)
 	sectionReader := &testCountingReaderAt{r: bytes.NewReader(validSections)}
 	if err := prevalidateELF(sectionReader, int64(len(validSections))); err != nil {
@@ -843,6 +855,7 @@ func TestPrevalidateELFBatchedHeaderReads(t *testing.T) {
 }
 
 func TestPrevalidateELFReadErrorPrecedesFinalHeaderValidation(t *testing.T) {
+	t.Parallel()
 	badSections := buildTestELFWithSectionNames(t, 70, 1)
 	shoff := int(binary.LittleEndian.Uint64(badSections[40:48]))
 	sh := shoff + 69*64
@@ -878,6 +891,7 @@ func TestPrevalidateELFReadErrorPrecedesFinalHeaderValidation(t *testing.T) {
 }
 
 func TestAppendStaleProcessBoundsDeletedLibsBackingArray(t *testing.T) {
+	t.Parallel()
 	collector := loadedLibsCollector{wantStale: true, rawStaleLimit: 2}
 	deleted := make([]string, 0, 4096)
 	for i := range 64 {
@@ -897,6 +911,7 @@ func TestAppendStaleProcessBoundsDeletedLibsBackingArray(t *testing.T) {
 }
 
 func TestLoadDpkgOwnersBoundedFiltersAndPreservesBudgets(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	aList := "  /usr/lib/libfoo.so.1  \n" +
 		"/usr/share/doc/readme\n" +
@@ -968,6 +983,7 @@ func TestLoadDpkgOwnersBoundedFiltersAndPreservesBudgets(t *testing.T) {
 }
 
 func TestCollectLoadedLibrariesUniquePartialReasonOrder(t *testing.T) {
+	t.Parallel()
 	procRoot := t.TempDir()
 	root := t.TempDir()
 	dev := fixtureDeviceString(t, root)

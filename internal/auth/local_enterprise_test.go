@@ -269,6 +269,7 @@ func seedEnterpriseOAuthToken(st *enterpriseStubStore, a *LocalAdminAuth, tok mo
 }
 
 func TestEnterpriseAPIKeyUserBound(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	st := newEnterpriseStubStore()
@@ -357,6 +358,7 @@ func TestEnterpriseAPIKeyUserBound(t *testing.T) {
 }
 
 func TestEnterpriseWorkspaceBoundSessions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	st := newEnterpriseStubStore()
@@ -457,9 +459,10 @@ func TestEnterpriseWorkspaceBoundSessions(t *testing.T) {
 }
 
 func TestEnterpriseSCIMDenialAuthFlows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	pwHash, err := HashPassword("supersecret")
+	pwHash, err := prehashedTestPassword()
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
 	}
@@ -548,6 +551,7 @@ func TestEnterpriseSCIMDenialAuthFlows(t *testing.T) {
 }
 
 func TestEnterpriseLoginOrProvisionSAMLUser(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	st := newEnterpriseStubStore()

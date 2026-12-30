@@ -23,6 +23,7 @@ func fullSnapshot() *models.Snapshot {
 }
 
 func TestHostDetailProjectionHostsReadOnly(t *testing.T) {
+	t.Parallel()
 	proj := HostDetailProjectionFor(principalWithPermissions(models.PermHostsRead))
 	if !proj.CanReadHost {
 		t.Error("hosts:read must grant host read")
@@ -46,6 +47,7 @@ func TestHostDetailProjectionHostsReadOnly(t *testing.T) {
 }
 
 func TestHostDetailProjectionHostsAndFindings(t *testing.T) {
+	t.Parallel()
 	proj := HostDetailProjectionFor(principalWithPermissions(models.PermHostsRead, models.PermFindingsRead))
 	if !proj.CanReadSnapshot || !proj.CanReadAttackSurface || !proj.CanReadDrift {
 		t.Fatalf("derived capabilities missing: %+v", proj)
@@ -86,6 +88,7 @@ func TestHostDetailProjectionHostsAndFindings(t *testing.T) {
 }
 
 func TestProjectionScrubsRuntimeRelationshipWithoutMutatingSource(t *testing.T) {
+	t.Parallel()
 	proj := HostDetailProjectionFor(principalWithPermissions(models.PermHostsRead, models.PermFindingsRead))
 	source := &models.Snapshot{
 		ID: "snap_runtime",
@@ -138,6 +141,7 @@ func TestProjectionScrubsRuntimeRelationshipWithoutMutatingSource(t *testing.T) 
 }
 
 func TestFilterFindingsRedactsReachabilityWithoutRuntime(t *testing.T) {
+	t.Parallel()
 	proj := HostDetailProjectionFor(principalWithPermissions(models.PermHostsRead, models.PermFindingsRead))
 	original := &models.ReachabilityDecision{
 		State:          models.Reachable,
@@ -197,6 +201,7 @@ func TestFilterFindingsRedactsReachabilityWithoutRuntime(t *testing.T) {
 }
 
 func TestProjectSnapshotScrubsLoadedLibrariesReportsAndCollectors(t *testing.T) {
+	t.Parallel()
 	source := &models.Snapshot{
 		ID: "snap_reports",
 		Facts: models.SnapshotFacts{
@@ -239,6 +244,7 @@ func TestProjectSnapshotScrubsLoadedLibrariesReportsAndCollectors(t *testing.T) 
 }
 
 func TestProjectionRedactsRuntimeReachabilityAcrossResponses(t *testing.T) {
+	t.Parallel()
 	proj := HostDetailProjectionFor(principalWithPermissions(models.PermHostsRead, models.PermFindingsRead))
 	if proj.CanReadRuntime {
 		t.Fatal("findings-only principal unexpectedly has runtime read")
@@ -349,6 +355,7 @@ func TestProjectionRedactsRuntimeReachabilityAcrossResponses(t *testing.T) {
 }
 
 func TestProjectionRedactsRuntimeGraphNodesEdgesAndMetadata(t *testing.T) {
+	t.Parallel()
 	proj := HostDetailProjectionFor(principalWithPermissions(models.PermHostsRead, models.PermFindingsRead))
 	if proj.CanReadRuntime {
 		t.Fatal("findings-only principal unexpectedly has runtime read")
@@ -510,6 +517,7 @@ func TestProjectionRedactsRuntimeGraphNodesEdgesAndMetadata(t *testing.T) {
 }
 
 func TestProjectionDropsMixedRuntimePathsAndRecomputesHostRisk(t *testing.T) {
+	t.Parallel()
 	proj := HostDetailProjectionFor(principalWithPermissions(models.PermHostsRead, models.PermFindingsRead))
 	mixed := models.AttackPath{
 		ID:           "p_mixed",
@@ -636,6 +644,7 @@ func TestProjectionDropsMixedRuntimePathsAndRecomputesHostRisk(t *testing.T) {
 }
 
 func TestScrubRuntimeSnapshotStripsLoadedLibrariesCoverageWithoutMutatingSource(t *testing.T) {
+	t.Parallel()
 	source := &models.Snapshot{
 		ID: "snap_scrub",
 		Facts: models.SnapshotFacts{
@@ -694,6 +703,7 @@ func TestScrubRuntimeSnapshotStripsLoadedLibrariesCoverageWithoutMutatingSource(
 }
 
 func TestProjectSnapshotForAnalysisDropsHiddenComplianceFIMAndRuntime(t *testing.T) {
+	t.Parallel()
 	source := &models.Snapshot{
 		ID: "snap_analysis",
 		Facts: models.SnapshotFacts{
@@ -773,6 +783,7 @@ func TestProjectSnapshotForAnalysisDropsHiddenComplianceFIMAndRuntime(t *testing
 }
 
 func TestAuthorizedProjectionClonesWithoutAliasing(t *testing.T) {
+	t.Parallel()
 	source := &models.Snapshot{
 		ID:   "snap_auth_clone",
 		Tags: map[string]string{"env": "prod"},
@@ -848,6 +859,7 @@ func TestAuthorizedProjectionClonesWithoutAliasing(t *testing.T) {
 }
 
 func TestProjectSnapshotForCBOMRequiresMinimumPermissions(t *testing.T) {
+	t.Parallel()
 	source := &models.Snapshot{
 		ID: "snap_cbom",
 		Facts: models.SnapshotFacts{
@@ -909,6 +921,7 @@ func TestProjectSnapshotForCBOMRequiresMinimumPermissions(t *testing.T) {
 }
 
 func TestHostDetailProjectionViewerKeepsEverything(t *testing.T) {
+	t.Parallel()
 	perms, ok := models.SystemRolePermissions(models.SystemRoleViewer)
 	if !ok {
 		t.Fatal("viewer system role missing")
@@ -969,6 +982,7 @@ func cryptoProjectionFixture() *models.CryptoAssetEvidence {
 }
 
 func TestProjectionDeepCopiesCryptoAssetsWithoutMutatingSource(t *testing.T) {
+	t.Parallel()
 	source := &models.Snapshot{
 		ID: "snap_crypto",
 		Facts: models.SnapshotFacts{
@@ -1008,6 +1022,7 @@ func TestProjectionDeepCopiesCryptoAssetsWithoutMutatingSource(t *testing.T) {
 }
 
 func TestStripRuntimeFactsScrubsCryptoAssetsAndReports(t *testing.T) {
+	t.Parallel()
 	withAnchors := &models.Snapshot{
 		ID: "snap_crypto_strip",
 		Facts: models.SnapshotFacts{
@@ -1077,6 +1092,7 @@ func TestStripRuntimeFactsScrubsCryptoAssetsAndReports(t *testing.T) {
 }
 
 func TestProjectSnapshotForCryptoPermissions(t *testing.T) {
+	t.Parallel()
 	source := &models.Snapshot{
 		ID: "snap_crypto_view",
 		Facts: models.SnapshotFacts{

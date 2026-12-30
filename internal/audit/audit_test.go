@@ -31,6 +31,7 @@ import (
 )
 
 func TestGoldenVectorsAndCheckpoints(t *testing.T) {
+	t.Parallel()
 	if audit.DomainSeparator != "vulnfrog/audit/v1\x00" {
 		t.Fatalf("DomainSeparator = %q", audit.DomainSeparator)
 	}
@@ -184,6 +185,7 @@ func TestGoldenVectorsAndCheckpoints(t *testing.T) {
 }
 
 func TestNormalizeAndScrubEvent(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 5, 6, 7, 8, 9, 123987654, time.UTC)
 	originalFields := map[string]string{
 		"env":  "DB_PASSWORD=hunter2",
@@ -442,6 +444,7 @@ func openRawDB(t *testing.T, path string) *sql.DB {
 }
 
 func TestRecordAndVerifyValidChain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	clock := &testClock{t: testBaseTime()}
 	e := setupEnv(t, clock)
@@ -489,6 +492,7 @@ func TestRecordAndVerifyValidChain(t *testing.T) {
 }
 
 func TestVerifyDetectsTampering(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := testBaseTime()
 	newRecorded := func(t *testing.T) (*testEnv, []models.SecurityLogEvent) {
@@ -599,6 +603,7 @@ func (f *failAppendLogStore) Append(ctx context.Context, workspaceID string, eve
 }
 
 func TestOutboxOutageRecoveryAndDeadLetter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID
 
@@ -749,6 +754,7 @@ func (t truncatingLogStore) Query(ctx context.Context, workspaceID string, q mod
 }
 
 func TestPartialScanInconclusive(t *testing.T) {
+	t.Parallel()
 	base := testBaseTime()
 	clock := &testClock{t: base}
 	e := setupEnv(t, clock)
@@ -786,6 +792,7 @@ func TestPartialScanInconclusive(t *testing.T) {
 }
 
 func TestPruningBoundaries(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := testBaseTime()
 	clock := &testClock{t: base}
@@ -837,6 +844,7 @@ func TestPruningBoundaries(t *testing.T) {
 }
 
 func TestLegacyEventsOnUpgrade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "vulnfrog.db")
@@ -963,6 +971,7 @@ func TestLegacyEventsOnUpgrade(t *testing.T) {
 }
 
 func TestExternalCheckpointAnchoring(t *testing.T) {
+	t.Parallel()
 	base := testBaseTime()
 
 	t.Run("valid checkpoint matches", func(t *testing.T) {
@@ -1106,6 +1115,7 @@ func TestConcurrentWritersAndVerifier(t *testing.T) {
 }
 
 func TestOutboxPayloadDigestMismatchRejected(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := testBaseTime()
 	clock := &testClock{t: base}
@@ -1175,6 +1185,7 @@ func (o omittingLogStore) Query(ctx context.Context, workspaceID string, q model
 }
 
 func TestVerifyPartialScanOmittedEventIsInconclusive(t *testing.T) {
+	t.Parallel()
 	base := testBaseTime()
 	clock := &testClock{t: base}
 	e := setupEnv(t, clock)
@@ -1196,6 +1207,7 @@ func TestVerifyPartialScanOmittedEventIsInconclusive(t *testing.T) {
 }
 
 func TestVerifyDetectsWorkspaceIDTamper(t *testing.T) {
+	t.Parallel()
 	base := testBaseTime()
 	clock := &testClock{t: base}
 	e := setupEnv(t, clock)
@@ -1221,6 +1233,7 @@ func TestVerifyDetectsWorkspaceIDTamper(t *testing.T) {
 }
 
 func TestVerifyConflictingDuplicateSurvivesCompaction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := testBaseTime()
 	clock := &testClock{t: base}
@@ -1248,6 +1261,7 @@ func TestVerifyConflictingDuplicateSurvivesCompaction(t *testing.T) {
 }
 
 func TestFencedOutboxAttemptsProtectNewerLease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := testBaseTime()
 	clock := &testClock{t: base}
@@ -1292,6 +1306,7 @@ func TestFencedOutboxAttemptsProtectNewerLease(t *testing.T) {
 }
 
 func TestCanceledRequestContextStillCommitsChainAndOutbox(t *testing.T) {
+	t.Parallel()
 	base := testBaseTime()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -1338,6 +1353,7 @@ func TestCanceledRequestContextStillCommitsChainAndOutbox(t *testing.T) {
 }
 
 func TestOutboxReplayValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := testBaseTime()
 	clock := &testClock{t: base}
@@ -1439,6 +1455,7 @@ func TestOutboxReplayValidation(t *testing.T) {
 }
 
 func TestActorAndProcessScrubbedBeforeHashAndPersistence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := testBaseTime()
 	clock := &testClock{t: base}
@@ -1470,6 +1487,7 @@ func TestActorAndProcessScrubbedBeforeHashAndPersistence(t *testing.T) {
 }
 
 func TestPruneLogsExplicitCutoffRecordsBoundary(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	clock := &testClock{t: now}
@@ -1501,6 +1519,7 @@ func TestPruneLogsExplicitCutoffRecordsBoundary(t *testing.T) {
 }
 
 func TestPruneLogsS3ProtectedPartition(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1542,6 +1561,7 @@ func TestPruneLogsS3ProtectedPartition(t *testing.T) {
 }
 
 func TestLegacySubMsDuplicateNotConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "vulnfrog.db")
@@ -1643,6 +1663,7 @@ func TestLegacySubMsDuplicateNotConflict(t *testing.T) {
 }
 
 func TestVerifyPruneActiveInconclusive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := testBaseTime()
 	clock := &testClock{t: base}
@@ -1687,6 +1708,7 @@ func TestVerifyPruneActiveInconclusive(t *testing.T) {
 }
 
 func TestPruneLogsCoversDeletedWorkspacesAndLargeRetention(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	clock := &testClock{t: now}

@@ -64,6 +64,7 @@ func buildTestTar(t *testing.T, entries ...tar.Header) []byte {
 }
 
 func TestNoContainerExecFallback(t *testing.T) {
+	t.Parallel()
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
@@ -97,6 +98,7 @@ func TestNoContainerExecFallback(t *testing.T) {
 }
 
 func TestDockerCompatSourceDefaultsAndRuntime(t *testing.T) {
+	t.Parallel()
 	podman := NewDockerCompatSource("podman", "").(*dockerCompatSource)
 	if podman.runtime != "podman" || podman.socketPath != "/run/podman/podman.sock" {
 		t.Fatalf("podman defaults = %+v", podman)
@@ -112,6 +114,7 @@ func TestDockerCompatSourceDefaultsAndRuntime(t *testing.T) {
 }
 
 func TestDockerCompatRequestAllowlist(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		method  string
@@ -146,6 +149,7 @@ func TestDockerCompatRequestAllowlist(t *testing.T) {
 }
 
 func TestDockerCompatSourceListInspectAndArchive(t *testing.T) {
+	t.Parallel()
 	dpkgRaw := "Package: openssl\nStatus: install ok installed\nVersion: 3.0.11-1~deb12u2\n\n"
 	apkRaw := "P:busybox\nV:1.36.1-r5\nA:x86_64\n\n"
 	dpkgTar := makeSingleFileTar(t, "status", dpkgRaw)
@@ -225,6 +229,7 @@ func TestDockerCompatSourceListInspectAndArchive(t *testing.T) {
 }
 
 func TestDockerCompatSourceListCapsContainers(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	b.WriteByte('[')
 	for i := range 205 {
@@ -248,6 +253,7 @@ func TestDockerCompatSourceListCapsContainers(t *testing.T) {
 }
 
 func TestDockerCompatSourceRejectsNonJSONContentTypes(t *testing.T) {
+	t.Parallel()
 	for _, contentType := range []string{"text/plain", "application/octet-stream", "text/html"} {
 		sockPath := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", contentType)
@@ -264,6 +270,7 @@ func TestDockerCompatSourceRejectsNonJSONContentTypes(t *testing.T) {
 }
 
 func TestDockerCompatSourceRejectsRedirects(t *testing.T) {
+	t.Parallel()
 	var followed atomic.Int32
 	sockPath := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/containers/json" {
@@ -283,6 +290,7 @@ func TestDockerCompatSourceRejectsRedirects(t *testing.T) {
 }
 
 func TestDockerCompatSourceRPMUnsupportedWithoutRequests(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int32
 	sockPath := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -306,6 +314,7 @@ func TestDockerCompatSourceRPMUnsupportedWithoutRequests(t *testing.T) {
 }
 
 func TestReadArchiveRegularFileSafeRejectsUnsafeEntries(t *testing.T) {
+	t.Parallel()
 	reg := func(name string, size int64) tar.Header {
 		return tar.Header{Name: name, Mode: 0o644, Size: size, Typeflag: tar.TypeReg}
 	}
@@ -387,6 +396,7 @@ func TestReadArchiveRegularFileSafeRejectsUnsafeEntries(t *testing.T) {
 }
 
 func TestReadArchiveRegularFileSafeRejectsUnexpectedEntries(t *testing.T) {
+	t.Parallel()
 	reg := func(name string) tar.Header {
 		return tar.Header{Name: name, Mode: 0o644, Size: 1, Typeflag: tar.TypeReg}
 	}
@@ -412,6 +422,7 @@ func TestReadArchiveRegularFileSafeRejectsUnexpectedEntries(t *testing.T) {
 }
 
 func TestDockerCompatSourceArchiveHTTPFailures(t *testing.T) {
+	t.Parallel()
 	t.Run("missing file", func(t *testing.T) {
 		sockPath := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
@@ -500,6 +511,7 @@ func (f *fakeContainerSource) ReadPackageDB(ctx context.Context, id string, kind
 }
 
 func TestCollectContainerPackagesUsesSourceAndPropagatesDigest(t *testing.T) {
+	t.Parallel()
 	posture := models.DockerPosture{
 		Available: true,
 		Containers: []models.DockerContainer{{
@@ -551,6 +563,7 @@ func TestCollectContainerPackagesUsesSourceAndPropagatesDigest(t *testing.T) {
 }
 
 func TestCollectContainerPackagesUnsupportedAndMixedInventories(t *testing.T) {
+	t.Parallel()
 	running := func(id string) models.DockerContainer {
 		return models.DockerContainer{ID: id, Name: id, State: "running", Image: "img"}
 	}
@@ -1243,6 +1256,7 @@ exit 1
 }
 
 func TestCollectContainerPackagesBoundsRetainedRows(t *testing.T) {
+	t.Parallel()
 	var raw strings.Builder
 	for i := 0; i < maxContainerPackagesRetained+5; i++ {
 		fmt.Fprintf(&raw, "Package: pkg%d\nStatus: install ok installed\nVersion: 1.0\n\n", i)

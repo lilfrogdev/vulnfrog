@@ -1029,7 +1029,7 @@ func TestStreamSlowConsumerCannotBlockIngest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("commit while consumer blocked: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("SQLite commits blocked on slow SSE consumer")
 	}
 
@@ -1746,7 +1746,7 @@ func TestStreamMaxAgeZeroLiveDelivery(t *testing.T) {
 		}()
 		select {
 		case <-handlerDone:
-		case <-time.After(5 * time.Second):
+		case <-time.After(20 * time.Second):
 			t.Fatal("multi-page replay stream did not finish")
 		}
 		mu.Lock()

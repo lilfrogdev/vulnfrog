@@ -675,6 +675,7 @@ func assertVerificationBlocked(t *testing.T, env *reconcilerTestEnv, res *Reconc
 }
 
 func TestReconcilerVerifiedRemediationLoop(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	var openedCalls int
 	var verifiedCalls int
@@ -847,6 +848,7 @@ func TestReconcilerVerifiedRemediationLoop(t *testing.T) {
 }
 
 func TestReconcilerMissingSigningKeyBlocks(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	var blockedReasons []string
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -874,6 +876,7 @@ func TestReconcilerMissingSigningKeyBlocks(t *testing.T) {
 }
 
 func TestReconcilerBlocksPredeploymentAndEpochMismatch(t *testing.T) {
+	t.Parallel()
 	t.Run("mismatched evidence epoch", func(t *testing.T) {
 		env := newReconcilerTestEnv(t)
 		rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -947,6 +950,7 @@ func TestReconcilerBlocksPredeploymentAndEpochMismatch(t *testing.T) {
 }
 
 func TestReconcilerMembershipChangedBlocks(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
 		o.FreshObservation = env.freshPackagesObservation
@@ -977,6 +981,7 @@ func TestReconcilerMembershipChangedBlocks(t *testing.T) {
 }
 
 func TestReconcilerEpisodeReopensAfterManualClose(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler()
 	env.now = env.baseTime
@@ -1029,6 +1034,7 @@ func TestReconcilerEpisodeReopensAfterManualClose(t *testing.T) {
 }
 
 func TestReconcilerReopensExpiredAcceptedRisk(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler()
 	env.now = env.baseTime
@@ -1086,6 +1092,7 @@ func TestReconcilerReopensExpiredAcceptedRisk(t *testing.T) {
 }
 
 func TestReconcilerDurableSnapshotEvidenceMetaVerification(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler()
 	fixture := env.openAndDeploy(t, rec)
@@ -1102,6 +1109,7 @@ func TestReconcilerDurableSnapshotEvidenceMetaVerification(t *testing.T) {
 }
 
 func TestReconcilerVerifiedRecurrenceRetiresOldEpisode(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	var openedCalls int
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -1161,6 +1169,7 @@ func TestReconcilerVerifiedRecurrenceRetiresOldEpisode(t *testing.T) {
 }
 
 func TestReconcilerAdvisoryCommitInvalidatesSnapshotVerification(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
 		o.FreshObservation = env.freshPackagesObservation
@@ -1184,6 +1193,7 @@ func TestReconcilerAdvisoryCommitInvalidatesSnapshotVerification(t *testing.T) {
 }
 
 func TestReconcilerMissingRawCollectorReportBlocksVerification(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
 		o.FreshObservation = env.freshPackagesObservation
@@ -1294,6 +1304,7 @@ func (e *reconcilerTestEnv) deployConcurrentChange(t *testing.T, caseID, suffix 
 }
 
 func TestReconcilerConcurrentDeploymentRetriesCleanly(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	hooked := &reconcileHookStore{Store: env.store}
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -1382,6 +1393,7 @@ func TestReconcilerConcurrentDeploymentRetriesCleanly(t *testing.T) {
 }
 
 func TestReconcilerCaseOpenedOutboxOpenOnly(t *testing.T) {
+	t.Parallel()
 	t.Run("open findings emit durable outbox and callback", func(t *testing.T) {
 		env := newReconcilerTestEnv(t)
 		var openedCalls int
@@ -1520,6 +1532,7 @@ func TestReconcilerCaseOpenedOutboxOpenOnly(t *testing.T) {
 }
 
 func TestReconcilerInitiallySuppressedCaseEmitsCaseOpenedOnce(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	if err := env.store.UpsertSuppression(env.ctx, models.Suppression{
 		ID: "sup_initial", WorkspaceID: env.ws, HostID: env.hostID, Fingerprint: "fp-openssl-suppressed",
@@ -1590,6 +1603,7 @@ func TestReconcilerInitiallySuppressedCaseEmitsCaseOpenedOnce(t *testing.T) {
 }
 
 func TestReconcilerDurableMetaContradictionFailsClosedNonPackage(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"truncated collector", "contradictory epoch"} {
 		t.Run(mode, func(t *testing.T) {
 			env := newReconcilerTestEnv(t)
@@ -1635,6 +1649,7 @@ func TestReconcilerDurableMetaContradictionFailsClosedNonPackage(t *testing.T) {
 }
 
 func TestReconcilerOpenNotifiedPreventsDuplicateOutboxAfterPrune(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	var openedCalls int
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -1710,6 +1725,7 @@ func TestReconcilerOpenNotifiedPreventsDuplicateOutboxAfterPrune(t *testing.T) {
 }
 
 func TestReconcilerSeverityEscalationReenqueuesCaseOpened(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	var openedCalls int
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -1796,6 +1812,7 @@ func TestReconcilerSeverityEscalationReenqueuesCaseOpened(t *testing.T) {
 }
 
 func TestReconcilerPendingBatchReopensExpiredAcceptedRisk(t *testing.T) {
+	t.Parallel()
 	t.Run("with active findings", func(t *testing.T) {
 		env := newReconcilerTestEnv(t)
 		rec := env.newReconciler()
@@ -1920,6 +1937,7 @@ func (s *evidenceMetaOverrideStore) GetSnapshotEvidenceMeta(ctx context.Context,
 }
 
 func TestReconcilerEvidenceMetaIdentityRejectsBlankFields(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"workspace", "host"} {
 		t.Run("blank "+field, func(t *testing.T) {
 			env := newReconcilerTestEnv(t)
@@ -1955,6 +1973,7 @@ func TestReconcilerEvidenceMetaIdentityRejectsBlankFields(t *testing.T) {
 }
 
 func TestReconcilerFreshObservationCannotOverrideDurableMeta(t *testing.T) {
+	t.Parallel()
 	t.Run("callback cannot override durable osv failure", func(t *testing.T) {
 		env := newReconcilerTestEnv(t)
 		rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -2005,6 +2024,7 @@ func TestReconcilerFreshObservationCannotOverrideDurableMeta(t *testing.T) {
 }
 
 func TestReconcilerEvidenceMetaIdentityAndOSVRequired(t *testing.T) {
+	t.Parallel()
 	t.Run("missing osv outcome blocks verification", func(t *testing.T) {
 		env := newReconcilerTestEnv(t)
 		rec := env.newReconciler()
@@ -2051,6 +2071,7 @@ func TestReconcilerEvidenceMetaIdentityAndOSVRequired(t *testing.T) {
 }
 
 func TestReconcilerMissingOrFailedDurableMetaFailsClosed(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"nil meta", "meta error"} {
 		t.Run(mode, func(t *testing.T) {
 			env := newReconcilerTestEnv(t)
@@ -2081,6 +2102,7 @@ func TestReconcilerMissingOrFailedDurableMetaFailsClosed(t *testing.T) {
 }
 
 func TestReconcilerDurableMetaContradictorySSHObservationFailsClosed(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"unresolved match", "collector error"} {
 		t.Run(mode, func(t *testing.T) {
 			env := newReconcilerTestEnv(t)
@@ -2125,6 +2147,7 @@ func TestReconcilerDurableMetaContradictorySSHObservationFailsClosed(t *testing.
 }
 
 func TestReconcilerSSHFactsContradictingDurableMetaFailsClosed(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler()
 	caseID := env.openAndDeploySSH(t, rec)
@@ -2153,6 +2176,7 @@ func TestReconcilerSSHFactsContradictingDurableMetaFailsClosed(t *testing.T) {
 }
 
 func TestReconcilerRawSnapshotContradictingDurableMetaFailsClosed(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"status", "authoritative", "coverage version", "started_at", "collected_at", "missing durable report"} {
 		t.Run(mode, func(t *testing.T) {
 			env := newReconcilerTestEnv(t)
@@ -2208,6 +2232,7 @@ func TestReconcilerRawSnapshotContradictingDurableMetaFailsClosed(t *testing.T) 
 }
 
 func TestReconcilerSnapshotEpochContradictingDurableMetaFailsClosed(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler()
 	fixture := env.openAndDeploy(t, rec)
@@ -2261,6 +2286,7 @@ func TestReconcilerSnapshotEpochContradictingDurableMetaFailsClosed(t *testing.T
 }
 
 func TestReconcilerContainerPackageEndToEndVerification(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	var openedCalls int
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -2428,6 +2454,7 @@ func markHostPending(t *testing.T, env *reconcilerTestEnv, hostID string) {
 }
 
 func TestReconcileResultAccumulatorOrdering(t *testing.T) {
+	t.Parallel()
 	acc := newReconcileResultAccumulator()
 	acc.add(&ReconcileHostResult{
 		OpenedCases:   []models.Case{{ID: "open-1", Severity: models.SeverityLow}, {ID: "open-2", Severity: models.SeverityLow}},
@@ -2517,6 +2544,7 @@ func (s *listHostCasesSpyStore) ListHostCaseMaxEpisodes(ctx context.Context, wor
 }
 
 func TestReconcilerUsesActiveCasesAndMaxEpisodes(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	spy := &listHostCasesSpyStore{Store: env.store}
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -2584,6 +2612,7 @@ func (s *metaStubStore) GetSnapshotEvidenceMeta(ctx context.Context, workspaceID
 }
 
 func TestVerificationContextCachesObservationAndPortRef(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := started.Add(5 * time.Minute)
@@ -2771,6 +2800,7 @@ func (s *retryMetaStore) CommitCaseVerification(ctx context.Context, params stor
 }
 
 func TestReconcilerRetryDiscardsVerificationContext(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	wrapped := &retryMetaStore{Store: env.store}
 	var mutateErr error
@@ -2813,6 +2843,7 @@ func TestReconcilerRetryDiscardsVerificationContext(t *testing.T) {
 }
 
 func TestReconcilerPrepareGovernanceAuditFallback(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	event := models.SecurityLogEvent{
 		ID: "aud_1", WorkspaceID: "ws_1", HostID: "host_1", Hostname: "host",
@@ -2840,6 +2871,7 @@ func TestReconcilerPrepareGovernanceAuditFallback(t *testing.T) {
 }
 
 func TestReconcilerPendingBatchCursorRotatesPastFailures(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	hostIDs := make([]string, 5)
 	for i := range hostIDs {
@@ -2891,6 +2923,7 @@ func TestReconcilerPendingBatchCursorRotatesPastFailures(t *testing.T) {
 }
 
 func TestComputeRouteInputsHashDeterministicOpenOnly(t *testing.T) {
+	t.Parallel()
 	base := []models.Finding{
 		{ID: "f2", Category: models.CategoryCVE, Status: models.FindingStatusOpen, Severity: models.SeverityHigh},
 		{ID: "f1", Category: models.CategoryExposure, Status: models.FindingStatusOpen, Severity: models.SeverityCritical},
@@ -2939,6 +2972,7 @@ func TestComputeRouteInputsHashDeterministicOpenOnly(t *testing.T) {
 }
 
 func TestReconcilerRouteRecheckOnNewOpenMember(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	var openedCalls int
 	rec := env.newReconciler(func(o *ReconcilerOptions) {
@@ -3064,6 +3098,7 @@ func TestReconcilerRouteRecheckOnNewOpenMember(t *testing.T) {
 }
 
 func TestReconcilerRouteRecheckRecurringTransitionsDoNotCollide(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler()
 	critical := opensslFinding("fp-openssl-critical", "CVE-2026-0001")
@@ -3176,6 +3211,7 @@ func TestReconcilerRouteRecheckRecurringTransitionsDoNotCollide(t *testing.T) {
 }
 
 func TestReconcilerRouteRecheckAfterEmptyTransition(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler()
 	critical := opensslFinding("fp-openssl-critical", "CVE-2026-0001")
@@ -3263,6 +3299,7 @@ func TestReconcilerRouteRecheckAfterEmptyTransition(t *testing.T) {
 }
 
 func TestReconcilerRouteRecheckOnExpiredAcceptedRisk(t *testing.T) {
+	t.Parallel()
 	env := newReconcilerTestEnv(t)
 	rec := env.newReconciler()
 	critical := opensslFinding("fp-openssl-critical", "CVE-2026-0001")
@@ -3325,6 +3362,7 @@ func TestReconcilerRouteRecheckOnExpiredAcceptedRisk(t *testing.T) {
 }
 
 func TestReconcilerVerificationFreshnessPolicyStricterOnly(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name     string
 		minutes  int

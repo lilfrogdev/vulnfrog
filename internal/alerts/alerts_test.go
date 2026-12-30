@@ -707,6 +707,7 @@ func requireContains(t *testing.T, got, want string) {
 }
 
 func TestDiscordNotifier(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := models.AlertChannel{
 		ID: "ch_discord", Name: "Discord", Type: models.AlertChannelDiscord, Enabled: true,
@@ -755,6 +756,7 @@ func TestDiscordNotifier(t *testing.T) {
 }
 
 func TestSlackNotifier(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := models.AlertChannel{
 		ID: "ch_slack", Name: "Slack", Type: models.AlertChannelSlack, Enabled: true,
@@ -793,6 +795,7 @@ func TestSlackNotifier(t *testing.T) {
 }
 
 func TestSlackNotifierEscapesMrkdwn(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := models.AlertChannel{
 		ID: "ch_slack", Name: "Slack", Type: models.AlertChannelSlack, Enabled: true,
@@ -834,6 +837,7 @@ func TestSlackNotifierEscapesMrkdwn(t *testing.T) {
 }
 
 func TestSlackNotifierTruncatesLongDescription(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := models.AlertChannel{
 		ID: "ch_slack", Name: "Slack", Type: models.AlertChannelSlack, Enabled: true,
@@ -867,6 +871,7 @@ func TestSlackNotifierTruncatesLongDescription(t *testing.T) {
 }
 
 func TestDiscordNotifierTruncatesLongDescription(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := models.AlertChannel{
 		ID: "ch_discord", Name: "Discord", Type: models.AlertChannelDiscord, Enabled: true,
@@ -898,6 +903,7 @@ func TestDiscordNotifierTruncatesLongDescription(t *testing.T) {
 }
 
 func TestTelegramNotifier(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := models.AlertChannel{
 		ID: "ch_telegram", Name: "Telegram", Type: models.AlertChannelTelegram, Enabled: true,
@@ -930,6 +936,7 @@ func TestTelegramNotifier(t *testing.T) {
 }
 
 func TestWebhookNotifier(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	secret := "s3cr3t-webhook-signing-key"
 	ch := models.AlertChannel{
@@ -963,6 +970,7 @@ func TestWebhookNotifier(t *testing.T) {
 }
 
 func TestSeverityFiltering(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	policy := testPolicy()
 	policy.MinAlertSeverity = models.SeverityHigh
@@ -991,6 +999,7 @@ func TestSeverityFiltering(t *testing.T) {
 }
 
 func TestChannelInheritsDefaultAlertSeverity(t *testing.T) {
+	t.Parallel()
 	t.Run("critical suppresses high", func(t *testing.T) {
 		srv, requests := newRecorder(t)
 		policy := testPolicy()
@@ -1018,6 +1027,7 @@ func TestChannelInheritsDefaultAlertSeverity(t *testing.T) {
 }
 
 func TestChannelExplicitMinSeverityOverridesDefault(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	policy := testPolicy()
 	policy.DefaultAlertSeverity = models.SeverityCritical
@@ -1031,6 +1041,7 @@ func TestChannelExplicitMinSeverityOverridesDefault(t *testing.T) {
 }
 
 func TestSuppressedFindingsExcluded(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	open := testFinding(models.SeverityHigh)
 	suppressed := testFinding(models.SeverityCritical)
@@ -1049,6 +1060,7 @@ func TestSuppressedFindingsExcluded(t *testing.T) {
 }
 
 func TestCooldownDeduplication(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	fixed := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	policy := testPolicy()
@@ -1075,6 +1087,7 @@ func TestCooldownDeduplication(t *testing.T) {
 }
 
 func TestDispatchHostOffline(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	r := NewRouter(newFakeStore(webhookChannel("ch_webhook", srv, "")), nil)
 	events := r.DispatchHostOffline(context.Background(), models.DefaultWorkspaceID, testHost(), testPolicy(), "https://vulnfrog.example")
@@ -1095,6 +1108,7 @@ func TestDispatchHostOffline(t *testing.T) {
 }
 
 func TestTestChannel(t *testing.T) {
+	t.Parallel()
 	t.Run("sends and records", func(t *testing.T) {
 		srv, requests := newRecorder(t)
 		st := newFakeStore()
@@ -1131,6 +1145,7 @@ func TestTestChannel(t *testing.T) {
 }
 
 func TestEmailNotifier(t *testing.T) {
+	t.Parallel()
 	var gotHost, gotPort, gotUser, gotPass, gotFrom string
 	var gotTo []string
 	var gotMsg []byte
@@ -1203,6 +1218,7 @@ func pagerDutyChannel(id string, srv *httptest.Server) models.AlertChannel {
 }
 
 func TestPagerDutyNotifier(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	finding := testFinding(models.SeverityCritical)
 	finding.RuleID = "rule-ssh-exposed"
@@ -1263,6 +1279,7 @@ func TestPagerDutyNotifier(t *testing.T) {
 }
 
 func TestPagerDutySeverityMapping(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		severity models.Severity
 		want     string
@@ -1293,6 +1310,7 @@ func TestPagerDutySeverityMapping(t *testing.T) {
 }
 
 func TestPagerDutyNotifierRequiresRoutingKey(t *testing.T) {
+	t.Parallel()
 	r := NewRouter(newFakeStore(), nil)
 	_, err := r.notifierFor(models.AlertChannel{ID: "ch_pd", Type: models.AlertChannelPagerDuty})
 	if err == nil {
@@ -1302,6 +1320,7 @@ func TestPagerDutyNotifierRequiresRoutingKey(t *testing.T) {
 }
 
 func TestPagerDutyNotifierRejectsBadEndpoint(t *testing.T) {
+	t.Parallel()
 	r := NewRouter(newFakeStore(), nil)
 	for _, endpoint := range []string{"ftp://example.com", "not a url", "https://"} {
 		ch := models.AlertChannel{
@@ -1315,6 +1334,7 @@ func TestPagerDutyNotifierRejectsBadEndpoint(t *testing.T) {
 }
 
 func TestPagerDutyNotifierRecordsFailure(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
@@ -1331,6 +1351,7 @@ func TestPagerDutyNotifierRecordsFailure(t *testing.T) {
 }
 
 func TestMaskChannelSecrets(t *testing.T) {
+	t.Parallel()
 	src := map[string]string{
 		"routing_key": "abcdefghijkl",
 		"secret":      "shh",
@@ -1362,6 +1383,7 @@ func TestMaskChannelSecrets(t *testing.T) {
 }
 
 func TestMergeMaskedConfig(t *testing.T) {
+	t.Parallel()
 	existing := map[string]string{
 		"routing_key": "abcdefghijkl",
 		"secret":      "shh",
@@ -1401,6 +1423,7 @@ func TestMergeMaskedConfig(t *testing.T) {
 }
 
 func TestMergeMaskedConfigPreservesOmittedKeys(t *testing.T) {
+	t.Parallel()
 	existing := map[string]string{
 		"bot_token":   "real-bot-token",
 		"webhook_url": "https://hooks.example/secret",
@@ -1442,6 +1465,7 @@ func closedServerURL(t *testing.T, suffix string) string {
 }
 
 func TestNotifierErrorsRedactSecrets(t *testing.T) {
+	t.Parallel()
 	t.Run("telegram bot token", func(t *testing.T) {
 		const token = "123456:SECRET-TELEGRAM-TOKEN"
 		ch := models.AlertChannel{
@@ -1490,6 +1514,7 @@ var metadataEgressURLs = []string{
 }
 
 func TestValidateChannelConfigRejectsMetadataEgress(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ chType, field string }{
 		{"webhook", "url"},
 		{"discord", "webhook_url"},
@@ -1515,6 +1540,7 @@ func TestValidateChannelConfigRejectsMetadataEgress(t *testing.T) {
 }
 
 func TestNotifiersRejectMetadataEgress(t *testing.T) {
+	t.Parallel()
 	r := NewRouter(newFakeStore(), nil)
 	build := func(raw string) []models.AlertChannel {
 		return []models.AlertChannel{
@@ -1535,6 +1561,7 @@ func TestNotifiersRejectMetadataEgress(t *testing.T) {
 }
 
 func TestAlertRedirectToMetadataNotFollowed(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
 	}))
@@ -1549,6 +1576,7 @@ func TestAlertRedirectToMetadataNotFollowed(t *testing.T) {
 }
 
 func TestEmailNotifierHonorsCanceledContext(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1571,6 +1599,7 @@ func TestEmailNotifierHonorsCanceledContext(t *testing.T) {
 }
 
 func TestEmailNotifierRejectsMetadataHost(t *testing.T) {
+	t.Parallel()
 	_, err := newEmailNotifier(map[string]string{
 		"smtp_host": "169.254.169.254",
 		"from":      "a@b.c",
@@ -1582,6 +1611,7 @@ func TestEmailNotifierRejectsMetadataHost(t *testing.T) {
 }
 
 func TestNewEmailNotifierRejectsRawControlSMTPConfig(t *testing.T) {
+	t.Parallel()
 	for _, cfg := range []map[string]string{
 		{"smtp_host": "smtp.example.com\r\n", "from": "a@example.com", "to": "b@example.com"},
 		{"smtp_host": "smtp.example.com", "smtp_port": "587\n", "from": "a@example.com", "to": "b@example.com"},
@@ -1594,6 +1624,7 @@ func TestNewEmailNotifierRejectsRawControlSMTPConfig(t *testing.T) {
 }
 
 func TestValidateChannelConfigEmail(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		cfg     map[string]string
@@ -1732,6 +1763,7 @@ func (s *loopbackSMTP) delivered() string {
 }
 
 func TestEmailNotifierRequireStartTLS(t *testing.T) {
+	t.Parallel()
 	t.Run("require_starttls fails closed without auth or mail", func(t *testing.T) {
 		srv := newLoopbackSMTP(t)
 		n, err := newEmailNotifier(map[string]string{
@@ -1811,6 +1843,7 @@ func TestEmailNotifierRequireStartTLS(t *testing.T) {
 }
 
 func TestMaskChannelSecretsSanitizesURLSecrets(t *testing.T) {
+	t.Parallel()
 	masked := MaskChannelSecrets(models.AlertChannel{Config: map[string]string{
 		"url": "https://user:pass@example.com/hook?token=sekret&page=2",
 	}})
@@ -1831,6 +1864,7 @@ func TestMaskChannelSecretsSanitizesURLSecrets(t *testing.T) {
 }
 
 func TestMergeMaskedConfigURLRoundTrip(t *testing.T) {
+	t.Parallel()
 	existing := map[string]string{"url": "https://user:pass@example.com/hook?token=sekret&page=2"}
 	masked := MaskChannelSecrets(models.AlertChannel{Config: existing}).Config
 	if merged := MergeMaskedConfig(masked, existing); merged["url"] != existing["url"] {
@@ -1839,6 +1873,7 @@ func TestMergeMaskedConfigURLRoundTrip(t *testing.T) {
 }
 
 func TestValidateChannelConfigWebhookSecret(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		secret  string
@@ -1876,6 +1911,7 @@ func TestValidateChannelConfigWebhookSecret(t *testing.T) {
 }
 
 func TestWebhookDeliveryRejectsLegacyShortSecret(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := models.AlertChannel{
 		ID: "ch_webhook", Name: "Webhook", Type: models.AlertChannelWebhook, Enabled: true,
@@ -1891,6 +1927,7 @@ func TestWebhookDeliveryRejectsLegacyShortSecret(t *testing.T) {
 }
 
 func TestScrubAlertPayload(t *testing.T) {
+	t.Parallel()
 	src := AlertPayload{
 		Title:          "token vf_secret999 leaked",
 		Description:    "--password supersecret",
@@ -1915,6 +1952,7 @@ func TestScrubAlertPayload(t *testing.T) {
 }
 
 func TestDispatchFindingsScrubsOutboundSecrets(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := models.AlertChannel{
 		ID: "ch_webhook", Name: "Webhook", Type: models.AlertChannelWebhook, Enabled: true,
@@ -1952,6 +1990,7 @@ func TestDispatchFindingsScrubsOutboundSecrets(t *testing.T) {
 }
 
 func TestRouterWithTLSMinVersionWebhook(t *testing.T) {
+	t.Parallel()
 	srv12, hits12 := newAlertsTLSServer(t, tls.VersionTLS12, tls.VersionTLS12)
 	r12 := NewRouterWithTLS(newFakeStore(webhookChannel("ch_tls12", srv12, "")), nil, tls.VersionTLS13)
 	if r12.tlsMinVersion != tls.VersionTLS13 {
@@ -2096,6 +2135,7 @@ func serveMockSMTP(conn net.Conn, serverTLS *tls.Config) (uint16, error) {
 }
 
 func TestEmailNotifierTLSMinVersion(t *testing.T) {
+	t.Parallel()
 	payload := AlertPayload{
 		Title:    "TLS 1.3 SMTP check",
 		Severity: models.SeverityHigh,
@@ -2168,6 +2208,7 @@ func testCase(id string) models.Case {
 }
 
 func TestCasePagerDutyDedupKey(t *testing.T) {
+	t.Parallel()
 	base := CasePagerDutyDedupKey("ws_1", "ch_1", "case_1", 1)
 	if len(base) != 64 {
 		t.Fatalf("dedup key length = %d, want 64", len(base))
@@ -2194,6 +2235,7 @@ type pagerDutyLifecycleRequest struct {
 }
 
 func TestCasePagerDutyLifecycle(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := pagerDutyChannel("ch_pd", srv)
 	st := newFakeStore(ch)
@@ -2335,6 +2377,7 @@ func TestCasePagerDutyLifecycle(t *testing.T) {
 }
 
 func TestQueuedCaseTriggerDroppedWhenCaseObsolete(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		state  models.CaseState
@@ -2373,6 +2416,7 @@ func TestQueuedCaseTriggerDroppedWhenCaseObsolete(t *testing.T) {
 }
 
 func TestMaintenanceSuppressesTriggerButNotResolve(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	start := fixed.Add(-time.Hour).UnixMilli()
 	end := fixed.Add(time.Hour).UnixMilli()
@@ -2441,6 +2485,7 @@ func TestMaintenanceSuppressesTriggerButNotResolve(t *testing.T) {
 }
 
 func TestStormAutoPauseSuppressesTriggersButNotResolve(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := pagerDutyChannel("ch_pd", srv)
 	st := newFakeStore(ch)
@@ -2519,6 +2564,7 @@ func TestStormAutoPauseSuppressesTriggersButNotResolve(t *testing.T) {
 }
 
 func TestCaseTriggerInFlightResolveStillIssued(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	triggerStarted := make(chan struct{})
 	releaseTrigger := make(chan struct{})
@@ -2615,6 +2661,7 @@ func TestCaseTriggerInFlightResolveStillIssued(t *testing.T) {
 }
 
 func TestQueuedAlertsRecheckMaintenanceBeforeDelivery(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	activeMaintenance := []models.MaintenanceWindow{{
 		WorkspaceID: models.DefaultWorkspaceID,
@@ -2867,6 +2914,7 @@ func (b *alertBlockingPagerDuty) snapshot() ([]string, []string) {
 }
 
 func TestCaseResolveOutboxReconciliationSQLite(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	const hostID = "host_b5"
 	const caseID = "case_b5"
@@ -3141,6 +3189,7 @@ func TestCaseResolveOutboxReconciliationSQLite(t *testing.T) {
 }
 
 func TestDispatchCaseEscalationUsesCaseDedupKey(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	srv, requests := newRecorder(t)
 	ch := pagerDutyChannel("ch_pd", srv)
@@ -3213,6 +3262,7 @@ func TestDispatchCaseEscalationUsesCaseDedupKey(t *testing.T) {
 }
 
 func TestDispatchCaseEscalationMaintenanceAndFilters(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	t.Run("suppressed or closed cases are skipped", func(t *testing.T) {
 		srv, requests := newRecorder(t)
@@ -3263,6 +3313,7 @@ func TestDispatchCaseEscalationMaintenanceAndFilters(t *testing.T) {
 }
 
 func TestPagerDutyCaseAlertRequiresDedupKey(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	n, err := newPagerDutyNotifier(map[string]string{"routing_key": "rk-test", "endpoint": srv.URL}, nil)
 	if err != nil {
@@ -3287,6 +3338,7 @@ func TestPagerDutyCaseAlertRequiresDedupKey(t *testing.T) {
 }
 
 func TestDispatchFindingsRoutesActiveCaseUnderCaseDedupKey(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	ch := pagerDutyChannel("ch_pd", srv)
 	st := newFakeStore(ch)
@@ -3318,6 +3370,7 @@ func TestDispatchFindingsRoutesActiveCaseUnderCaseDedupKey(t *testing.T) {
 }
 
 func TestDispatchCaseEventUsesOpenFindingSeverityOnly(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	const hostID = "host_b7"
 	const baseURL = "https://vulnfrog.example"
@@ -3428,6 +3481,7 @@ func (f failingMaintenanceStore) ListActiveMaintenanceWindows(context.Context, s
 }
 
 func TestMaintenanceLookupErrorsFailClosed(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	t.Run("DispatchFindings sends nothing", func(t *testing.T) {
 		srv, requests := newRecorder(t)
@@ -3485,6 +3539,7 @@ func TestMaintenanceLookupErrorsFailClosed(t *testing.T) {
 }
 
 func TestDispatchCaseEscalationDistinctTransitionEvents(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	srv, requests := newRecorder(t)
 	ch := pagerDutyChannel("ch_pd", srv)
@@ -3531,6 +3586,7 @@ func TestDispatchCaseEscalationDistinctTransitionEvents(t *testing.T) {
 }
 
 func TestQueuedCaseTriggerRechecksLiveOpenFindings(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	t.Run("suppressed after queue drops delivery", func(t *testing.T) {
 		srv, requests := newRecorder(t)
@@ -3590,6 +3646,7 @@ func TestQueuedCaseTriggerRechecksLiveOpenFindings(t *testing.T) {
 }
 
 func TestSanitizeCaseBaseURL(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"https://user:secret@hub.example.com/app?token=abc": "https://hub.example.com/app",
 		"https://hub.example.com/app/":                      "https://hub.example.com/app",
@@ -3641,6 +3698,7 @@ func TestSanitizeCaseBaseURL(t *testing.T) {
 }
 
 func TestBuildCaseAcknowledgeOutboxItems(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	c := testCase("case_ack_build")
 	c.DeliveryState = map[string]models.CaseChannelDeliveryState{
@@ -3669,6 +3727,7 @@ func TestBuildCaseAcknowledgeOutboxItems(t *testing.T) {
 }
 
 func TestPrebuiltAckOutboxWhenTriggerCompletesBeforeAckCommit(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	const hostID = "host_ack_race"
 	const caseID = "case_ack_race"
@@ -3762,6 +3821,7 @@ func TestPrebuiltAckOutboxWhenTriggerCompletesBeforeAckCommit(t *testing.T) {
 }
 
 func TestAckOutboxBeforeTriggerPersistsDesiredAction(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	srv, requests := newRecorder(t)
 	ch := pagerDutyChannel("ch_pd", srv)
@@ -3788,6 +3848,7 @@ func TestAckOutboxBeforeTriggerPersistsDesiredAction(t *testing.T) {
 }
 
 func TestActiveMaintenanceEndsAt(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	host := testHost()
 	host.Tags = map[string]string{"env": "prod"}
@@ -3854,6 +3915,7 @@ func (s *failFirstCompleteStore) CompleteCaseAlertDelivery(ctx context.Context, 
 }
 
 func TestTriggerAttemptedRecoversResolveAfterCrash(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	srv, requests := newRecorder(t)
 	ch := pagerDutyChannel("ch_pd", srv)
@@ -3930,6 +3992,7 @@ func TestTriggerAttemptedRecoversResolveAfterCrash(t *testing.T) {
 }
 
 func TestIncidentLocksSerializeAndEvict(t *testing.T) {
+	t.Parallel()
 	r := NewRouter(newFakeStore(), nil)
 	var inFlight, maxInFlight int32
 	var wg sync.WaitGroup
@@ -3972,6 +4035,7 @@ func TestIncidentLocksSerializeAndEvict(t *testing.T) {
 }
 
 func TestIncidentLockSerializesDeliverOutboxItem(t *testing.T) {
+	t.Parallel()
 	var inFlight, maxInFlight int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cur := atomic.AddInt32(&inFlight, 1)

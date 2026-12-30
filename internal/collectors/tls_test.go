@@ -110,6 +110,7 @@ func pqcOID(n int) asn1.ObjectIdentifier {
 }
 
 func TestParseCertPEMPQCAlgorithms(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	tests := []struct {
@@ -212,6 +213,7 @@ func appendSequenceTrailing(t *testing.T, der []byte, extra []byte) []byte {
 }
 
 func TestParseCertPEMRejectsExtraSequenceElements(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	valid := testCertOptions{
 		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
@@ -271,6 +273,7 @@ func mutateCertTBS(t *testing.T, der []byte, mutate func(tbs []byte) []byte) []b
 }
 
 func TestParseCertPEMRejectsTrailingTBSAndAcceptsExtensions(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	valid := testCertOptions{
 		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
@@ -323,6 +326,7 @@ func TestParseCertPEMRejectsTrailingTBSAndAcceptsExtensions(t *testing.T) {
 }
 
 func TestParseCertPEMEd448Classical(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	ed448 := asn1.ObjectIdentifier{1, 3, 101, 113}
 	pemBytes := buildTestCertPEM(t, testCertOptions{
@@ -343,6 +347,7 @@ func TestParseCertPEMEd448Classical(t *testing.T) {
 }
 
 func TestParseCertPEMMalformedEnvelope(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	valid := testCertOptions{
 		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
@@ -400,6 +405,7 @@ func TestParseCertPEMMalformedEnvelope(t *testing.T) {
 }
 
 func TestCollectTLSReportsMalformedCertFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	valid := testCertOptions{
 		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
@@ -436,6 +442,7 @@ func TestCollectTLSReportsMalformedCertFile(t *testing.T) {
 }
 
 func TestCollectTLSRejectsExplicitInvalidFiles(t *testing.T) {
+	t.Parallel()
 	t.Run("explicit empty file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "empty.pem")
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
@@ -486,6 +493,7 @@ func TestCollectTLSRejectsExplicitInvalidFiles(t *testing.T) {
 }
 
 func TestCollectTLSSkipsPrivateKeyOnlyPEM(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	valid := testCertOptions{
 		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
@@ -509,6 +517,7 @@ func TestCollectTLSSkipsPrivateKeyOnlyPEM(t *testing.T) {
 }
 
 func TestParseCertPEMRejectsInvalidPQC(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	validMLDSA65 := testCertOptions{
 		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
@@ -637,6 +646,7 @@ func TestParseCertPEMRejectsInvalidPQC(t *testing.T) {
 }
 
 func TestParseCertPEMRejectsEmptyTBSUniqueIDAndSurplusEndMarker(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	oid := asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}
 	pubKey := filledBytes(1952, 0x01)
@@ -718,6 +728,7 @@ func TestParseCertPEMRejectsEmptyTBSUniqueIDAndSurplusEndMarker(t *testing.T) {
 }
 
 func TestProbeTLSEndpointTrustEvidenceAlongsideBroadObservation(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer server.Close()
 	endpoint := strings.TrimPrefix(server.URL, "https://")
@@ -743,6 +754,7 @@ func TestProbeTLSEndpointTrustEvidenceAlongsideBroadObservation(t *testing.T) {
 }
 
 func TestVerifyObservedCertificatesRequiresHostname(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer server.Close()
 	verified, trustErr := verifyObservedCertificates([]*x509.Certificate{server.Certificate()}, "", time.Now().UTC())
@@ -756,6 +768,7 @@ func TestVerifyObservedCertificatesRequiresHostname(t *testing.T) {
 }
 
 func TestCollectTLSPartialPreservesCertsAndReportsFailures(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	certPath := filepath.Join(dir, "valid.pem")
 	now := time.Now().UTC()
@@ -794,6 +807,7 @@ func TestCollectTLSPartialPreservesCertsAndReportsFailures(t *testing.T) {
 }
 
 func TestCollectTLSTruncationReturnsPartial(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for i := 0; i <= maxTLSCertFiles; i++ {
 		path := filepath.Join(dir, fmt.Sprintf("cert-%03d.pem", i))
@@ -811,6 +825,7 @@ func TestCollectTLSTruncationReturnsPartial(t *testing.T) {
 }
 
 func TestCollectTLSPartialOnMissingMalformedAndMixedBundles(t *testing.T) {
+	t.Parallel()
 	valid := testCertOptions{
 		spkiOID: pqcOID(18), tbsSigOID: pqcOID(18), outerSigOID: pqcOID(18),
 		pubKeyBytes: filledBytes(1952, 0x01), sigBytes: filledBytes(3309, 0x02),

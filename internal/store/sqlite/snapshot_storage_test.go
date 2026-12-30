@@ -180,12 +180,7 @@ func TestSnapshotStorageSizeReduction(t *testing.T) {
 	legacyAfter := measureSQLiteAllocatedBytes(t, legacy)
 	legacyBytes := legacyAfter - legacyBefore
 
-	v23Path := filepath.Join(t.TempDir(), "v23.db")
-	s, err := Open(v23Path)
-	if err != nil {
-		t.Fatalf("open v23: %v", err)
-	}
-	defer s.Close()
+	s, _ := testdb.OpenFile(t, sqliteTestTemplate, "v23.db", Open)
 	const ws = models.DefaultWorkspaceID
 	const hostID = "h_storage_v23"
 	mustHost(t, s, ws, hostID, "storage-host-01")
@@ -335,12 +330,7 @@ func TestEvidenceMetaStorageSizeReduction(t *testing.T) {
 	legacyAfter := measureSQLiteAllocatedBytes(t, legacy)
 	legacyBytes := legacyAfter - legacyBefore
 
-	v23Path := filepath.Join(t.TempDir(), "v23-evidence.db")
-	s, err := Open(v23Path)
-	if err != nil {
-		t.Fatalf("open v23: %v", err)
-	}
-	defer s.Close()
+	s, _ := testdb.OpenFile(t, sqliteTestTemplate, "v23-evidence.db", Open)
 	const ws = models.DefaultWorkspaceID
 	const hostID = "h_evidence_v23_store"
 	mustHost(t, s, ws, hostID, "evidence-host")
@@ -3088,7 +3078,7 @@ func TestDowngradePreflightRejectsInconsistentLegacyRows(t *testing.T) {
 func TestForwardSchemaVersionGuard(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "forward-schema.db")
+	path := sqliteTestTemplate.CloneFile(t, "forward-schema.db")
 	s, err := Open(path)
 	if err != nil {
 		t.Fatalf("open: %v", err)

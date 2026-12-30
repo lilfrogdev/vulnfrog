@@ -39,14 +39,7 @@ type testSigner struct {
 	certPEM []byte
 }
 
-var (
-	signerCacheMu sync.Mutex
-	rsaSigner     *testSigner
-	ecdsaSigner   *testSigner
-)
-
-func makeTestSigner(t *testing.T, key crypto.Signer) *testSigner {
-	t.Helper()
+func newTestSigner(key crypto.Signer) (*testSigner, error) {
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "test-idp"},
@@ -57,38 +50,53 @@ func makeTestSigner(t *testing.T, key crypto.Signer) *testSigner {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {
-		t.Fatalf("create certificate: %v", err)
+		return nil, err
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	return &testSigner{key: key, certPEM: certPEM}
+	return &testSigner{key: key, certPEM: certPEM}, nil
 }
+
+func makeTestSigner(t *testing.T, key crypto.Signer) *testSigner {
+	t.Helper()
+	signer, err := newTestSigner(key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	return signer
+}
+
+var rsaSigner = sync.OnceValues(func() (*testSigner, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+	return newTestSigner(key)
+})
+
+var ecdsaSigner = sync.OnceValues(func() (*testSigner, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return newTestSigner(key)
+})
 
 func getRSASigner(t *testing.T) *testSigner {
 	t.Helper()
-	signerCacheMu.Lock()
-	defer signerCacheMu.Unlock()
-	if rsaSigner == nil {
-		key, err := rsa.GenerateKey(rand.Reader, 2048)
-		if err != nil {
-			t.Fatalf("generate rsa key: %v", err)
-		}
-		rsaSigner = makeTestSigner(t, key)
+	signer, err := rsaSigner()
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
 	}
-	return rsaSigner
+	return signer
 }
 
 func getECDSASigner(t *testing.T) *testSigner {
 	t.Helper()
-	signerCacheMu.Lock()
-	defer signerCacheMu.Unlock()
-	if ecdsaSigner == nil {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatalf("generate ecdsa key: %v", err)
-		}
-		ecdsaSigner = makeTestSigner(t, key)
+	signer, err := ecdsaSigner()
+	if err != nil {
+		t.Fatalf("generate ecdsa key: %v", err)
 	}
-	return ecdsaSigner
+	return signer
 }
 
 func newProvider(signer *testSigner) models.SAMLProvider {
@@ -175,6 +183,7 @@ func canonicalString(t *testing.T, raw, inclusive string) string {
 }
 
 func TestExclusiveC14NGoldenVectors(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		xml       string
@@ -220,6 +229,7 @@ func TestExclusiveC14NGoldenVectors(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if got := canonicalString(t, tc.xml, tc.inclusive); got != tc.want {
 				t.Fatalf("canonical mismatch\n got: %s\nwant: %s", got, tc.want)
 			}
@@ -228,6 +238,7 @@ func TestExclusiveC14NGoldenVectors(t *testing.T) {
 }
 
 func TestExclusiveC14NInheritedInclusiveDefault(t *testing.T) {
+	t.Parallel()
 	root, err := parseXML([]byte(`<root xmlns="urn:default" xmlns:p="urn:p"><p:child><inner/></p:child></root>`), false)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -247,6 +258,7 @@ func TestExclusiveC14NInheritedInclusiveDefault(t *testing.T) {
 }
 
 func TestExclusiveC14NExcludeExactNode(t *testing.T) {
+	t.Parallel()
 	root, err := parseXML([]byte(`<root><sig id="1"></sig><sig id="2"></sig></root>`), false)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -266,6 +278,7 @@ func TestExclusiveC14NExcludeExactNode(t *testing.T) {
 }
 
 func TestXMLParserHardening(t *testing.T) {
+	t.Parallel()
 	valid := []struct {
 		name          string
 		xml           string
@@ -279,6 +292,7 @@ func TestXMLParserHardening(t *testing.T) {
 	}
 	for _, tc := range valid {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if _, err := parseXML([]byte(tc.xml), tc.allowComments); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -324,6 +338,7 @@ func TestXMLParserHardening(t *testing.T) {
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if _, err := parseXML(tc.xml, tc.allowComments); err == nil {
 				t.Fatalf("expected error for %q", tc.name)
 			}
@@ -360,6 +375,7 @@ func TestXMLParserHardening(t *testing.T) {
 }
 
 func TestXMLParserAttributeNormalization(t *testing.T) {
+	t.Parallel()
 	root, err := parseXML([]byte("<e a=\"line&#xD;&#xA;&#x9;tab&#x9;end\" b=\"lit&#x20;eral&#10;ref&#9;\" c=\"x\ttab\nline\r\nend\"/>"), false)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -391,6 +407,7 @@ func TestXMLParserAttributeNormalization(t *testing.T) {
 }
 
 func TestDecodeAndInflateCaps(t *testing.T) {
+	t.Parallel()
 	if _, err := DecodeSAMLResponseBase64(strings.Repeat("A", MaxBase64Bytes+4)); err == nil {
 		t.Fatalf("expected base64 cap rejection")
 	}
@@ -426,6 +443,7 @@ func TestDecodeAndInflateCaps(t *testing.T) {
 }
 
 func TestSigningInteropFlows(t *testing.T) {
+	t.Parallel()
 	rsaSigner := getRSASigner(t)
 	ecdsaSigner := getECDSASigner(t)
 	base := baseResponseXML(testNow)
@@ -433,6 +451,7 @@ func TestSigningInteropFlows(t *testing.T) {
 	subjTime, _ := parseSAMLTime(subjNOA)
 
 	t.Run("rsa response signed", func(t *testing.T) {
+		t.Parallel()
 		raw := signRaw(t, base, "_resp1", rsaSigner, "rsa-sha256")
 		got := mustVerify(t, raw, newProvider(rsaSigner))
 		if !got.ResponseSigned || got.AssertionSigned {
@@ -453,6 +472,7 @@ func TestSigningInteropFlows(t *testing.T) {
 	})
 
 	t.Run("rsa assertion signed", func(t *testing.T) {
+		t.Parallel()
 		raw := signRaw(t, base, "_assert1", rsaSigner, "rsa-sha256")
 		got := mustVerify(t, raw, newProvider(rsaSigner))
 		if got.ResponseSigned || !got.AssertionSigned {
@@ -461,6 +481,7 @@ func TestSigningInteropFlows(t *testing.T) {
 	})
 
 	t.Run("rsa both signed", func(t *testing.T) {
+		t.Parallel()
 		raw := signRaw(t, base, "_assert1", rsaSigner, "rsa-sha256")
 		raw = signRaw(t, raw, "_resp1", rsaSigner, "rsa-sha256")
 		got := mustVerify(t, raw, newProvider(rsaSigner))
@@ -470,6 +491,7 @@ func TestSigningInteropFlows(t *testing.T) {
 	})
 
 	t.Run("ecdsa response signed", func(t *testing.T) {
+		t.Parallel()
 		raw := signRaw(t, base, "_resp1", ecdsaSigner, "ecdsa-sha256")
 		got := mustVerify(t, raw, newProvider(ecdsaSigner))
 		if !got.ResponseSigned || got.AssertionSigned {
@@ -478,6 +500,7 @@ func TestSigningInteropFlows(t *testing.T) {
 	})
 
 	t.Run("ecdsa assertion signed", func(t *testing.T) {
+		t.Parallel()
 		raw := signRaw(t, base, "_assert1", ecdsaSigner, "ecdsa-sha256")
 		got := mustVerify(t, raw, newProvider(ecdsaSigner))
 		if got.ResponseSigned || !got.AssertionSigned {
@@ -486,6 +509,7 @@ func TestSigningInteropFlows(t *testing.T) {
 	})
 
 	t.Run("ecdsa both signed", func(t *testing.T) {
+		t.Parallel()
 		raw := signRaw(t, base, "_assert1", ecdsaSigner, "ecdsa-sha256")
 		raw = signRaw(t, raw, "_resp1", ecdsaSigner, "ecdsa-sha256")
 		got := mustVerify(t, raw, newProvider(ecdsaSigner))
@@ -495,6 +519,7 @@ func TestSigningInteropFlows(t *testing.T) {
 	})
 
 	t.Run("all signature algorithms", func(t *testing.T) {
+		t.Parallel()
 		for _, alg := range []string{"rsa-sha256", "rsa-sha384", "rsa-sha512"} {
 			raw := signRaw(t, base, "_assert1", rsaSigner, alg)
 			mustVerify(t, raw, newProvider(rsaSigner))
@@ -506,6 +531,7 @@ func TestSigningInteropFlows(t *testing.T) {
 	})
 
 	t.Run("additional fips ecdsa curves", func(t *testing.T) {
+		t.Parallel()
 		for _, curve := range []elliptic.Curve{elliptic.P384(), elliptic.P521()} {
 			key, err := ecdsa.GenerateKey(curve, rand.Reader)
 			if err != nil {
@@ -518,6 +544,7 @@ func TestSigningInteropFlows(t *testing.T) {
 	})
 
 	t.Run("pinned multiple certificate rotation", func(t *testing.T) {
+		t.Parallel()
 		otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			t.Fatalf("generate key: %v", err)
@@ -531,16 +558,19 @@ func TestSigningInteropFlows(t *testing.T) {
 }
 
 func TestAntiWrappingRejections(t *testing.T) {
+	t.Parallel()
 	rsaSigner := getRSASigner(t)
 	prov := newProvider(rsaSigner)
 	base := baseResponseXML(testNow)
 	issue, condNB, condNOA, subjNOA, authn := baseTimes(testNow)
 
 	t.Run("unsigned", func(t *testing.T) {
+		t.Parallel()
 		mustVerifyErr(t, base, prov, ErrSAMLUnsigned)
 	})
 
 	t.Run("comment splitting in nameid and attribute", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `>alice@corp.example.com</saml:NameID>`, `>alice@<!--x-->corp.example.com</saml:NameID>`, 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLInvalidXML)
 		raw = strings.Replace(base, `<saml:AttributeValue>alice@corp.example.com</saml:AttributeValue>`, `<saml:AttributeValue>alice@<!--x-->corp.example.com</saml:AttributeValue>`, 1)
@@ -548,62 +578,74 @@ func TestAntiWrappingRejections(t *testing.T) {
 	})
 
 	t.Run("duplicate sibling assertion", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "</samlp:Response>", `<saml:Assertion ID="_assert2" Version="2.0" IssueInstant="`+issue+`"/></samlp:Response>`, 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("assertion wrapped in extensions", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "<saml:Assertion", "<samlp:Extensions><saml:Assertion", 1)
 		raw = strings.Replace(raw, "</saml:Assertion>", "</saml:Assertion></samlp:Extensions>", 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("nested assertion in advice", func(t *testing.T) {
+		t.Parallel()
 		outer := `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp1" Version="2.0" IssueInstant="` + issue + `" Destination="` + testACSURL + `" InResponseTo="` + testRequestID + `"><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_outer" Version="2.0" IssueInstant="` + issue + `"><saml:Advice><saml:Assertion ID="_assert1" Version="2.0" IssueInstant="` + issue + `"/></saml:Advice></saml:Assertion></samlp:Response>`
 		mustVerifyErr(t, outer, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("duplicate id uppercase", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "</samlp:Response>", `<samlp:Extensions ID="_assert1"/></samlp:Response>`, 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("duplicate id xml id", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "</samlp:Response>", `<samlp:Extensions xml:id="_assert1"/></samlp:Response>`, 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("duplicate id id case", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "</samlp:Response>", `<samlp:Extensions Id="_resp1"/></samlp:Response>`, 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("encrypted assertion anywhere", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "</samlp:Response>", `<saml:EncryptedAssertion/></samlp:Response>`, 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("signature in extensions", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "</samlp:Response>", `<samlp:Extensions><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/></samlp:Extensions></samlp:Response>`, 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("wrong root", func(t *testing.T) {
+		t.Parallel()
 		mustVerifyErr(t, `<saml:Foo xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"/>`, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("empty response id", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `ID="_resp1"`, `ID=""`, 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLWrappingDetected)
 	})
 
 	t.Run("reference uri mismatch", func(t *testing.T) {
+		t.Parallel()
 		raw := signRaw(t, base, "_assert1", rsaSigner, "rsa-sha256")
 		raw = strings.Replace(raw, `URI="#_assert1"`, `URI="#_other"`, 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLInvalidSignature)
 	})
 
 	t.Run("unpinned keyinfo cert swap", func(t *testing.T) {
+		t.Parallel()
 		attackerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			t.Fatalf("generate attacker key: %v", err)
@@ -614,6 +656,7 @@ func TestAntiWrappingRejections(t *testing.T) {
 	})
 
 	t.Run("both signed tampered response", func(t *testing.T) {
+		t.Parallel()
 		raw := signRaw(t, base, "_assert1", rsaSigner, "rsa-sha256")
 		raw = signRaw(t, raw, "_resp1", rsaSigner, "rsa-sha256")
 		raw = strings.Replace(raw, `NotBefore="`+condNB+`"`, `NotBefore="`+testNow.Add(-4*time.Minute).UTC().Format(time.RFC3339)+`"`, 1)
@@ -624,6 +667,7 @@ func TestAntiWrappingRejections(t *testing.T) {
 	})
 
 	t.Run("tampered signature value", func(t *testing.T) {
+		t.Parallel()
 		raw := signRaw(t, base, "_assert1", rsaSigner, "rsa-sha256")
 		idx := strings.Index(raw, "<ds:SignatureValue>")
 		if idx < 0 {
@@ -645,22 +689,26 @@ func TestAntiWrappingRejections(t *testing.T) {
 }
 
 func TestSignatureHardening(t *testing.T) {
+	t.Parallel()
 	rsaSigner := getRSASigner(t)
 	prov := newProvider(rsaSigner)
 	base := baseResponseXML(testNow)
 	signed := signRaw(t, base, "_assert1", rsaSigner, "rsa-sha256")
 
 	t.Run("sha1 signature algorithm", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(signed, "rsa-sha256", "rsa-sha1", 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLInvalidSignature)
 	})
 
 	t.Run("sha1 digest algorithm", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(signed, algDigestSHA256, "http://www.w3.org/2000/09/xmldsig#sha1", 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLInvalidSignature)
 	})
 
 	t.Run("rejected signature algorithms", func(t *testing.T) {
+		t.Parallel()
 		for _, bad := range []string{
 			"http://www.w3.org/2000/09/xmldsig#dsa-sha1",
 			"http://www.w3.org/2000/09/xmldsig#hmac-sha1",
@@ -673,6 +721,7 @@ func TestSignatureHardening(t *testing.T) {
 	})
 
 	t.Run("rejected digest algorithms", func(t *testing.T) {
+		t.Parallel()
 		for _, bad := range []string{
 			"http://www.w3.org/2000/09/xmldsig#md5",
 			algDigestSHA384,
@@ -684,11 +733,13 @@ func TestSignatureHardening(t *testing.T) {
 	})
 
 	t.Run("wrong canonicalization method", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(signed, nsExcC14N, "http://www.w3.org/TR/2001/REC-xml-c14n-20010315", 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLInvalidSignature)
 	})
 
 	t.Run("omitted c14n transform", func(t *testing.T) {
+		t.Parallel()
 		second := fmt.Sprintf(`<ds:Transform Algorithm="%s"></ds:Transform>`, nsExcC14N)
 		if !strings.Contains(signed, second) {
 			t.Fatalf("fixture missing c14n transform: %s", signed)
@@ -698,12 +749,14 @@ func TestSignatureHardening(t *testing.T) {
 	})
 
 	t.Run("xpath transform", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(signed, nsExcC14N, "http://www.w3.org/TR/1999/REC-xpath-19991116", 1)
 		mustVerifyErr(t, raw, prov, ErrSAMLInvalidSignature)
 	})
 }
 
 func TestClaimValidation(t *testing.T) {
+	t.Parallel()
 	rsaSigner := getRSASigner(t)
 	prov := newProvider(rsaSigner)
 	base := baseResponseXML(testNow)
@@ -725,82 +778,98 @@ func TestClaimValidation(t *testing.T) {
 	}
 
 	t.Run("response issuer optional", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "<saml:Issuer>"+testIDPEntityID+"</saml:Issuer>", "", 1)
 		verifySignedAssertion(t, raw, prov)
 	})
 
 	t.Run("response issuer wrong", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "<saml:Issuer>"+testIDPEntityID+"</saml:Issuer>", "<saml:Issuer>https://evil.example.com</saml:Issuer>", 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidIssuer)
 	})
 
 	t.Run("assertion issuer wrong", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, "<saml:Issuer>"+testIDPEntityID+"</saml:Issuer>", "", 1)
 		raw = strings.Replace(raw, "<saml:Issuer>"+testIDPEntityID+"</saml:Issuer>", "<saml:Issuer>https://evil.example.com</saml:Issuer>", 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidIssuer)
 	})
 
 	t.Run("response destination mismatch", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `Destination="`+testACSURL+`"`, `Destination="https://evil.example.com/acs"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLDestinationMismatch)
 	})
 
 	t.Run("response inresponseTo mismatch", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `InResponseTo="`+testRequestID+`"`, `InResponseTo="_other"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInResponseToMismatch)
 	})
 
 	t.Run("response unsolicited empty inresponseTo", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `InResponseTo="`+testRequestID+`"`, `InResponseTo=""`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInResponseToMismatch)
 	})
 
 	t.Run("subject recipient mismatch", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `Recipient="`+testACSURL+`"`, `Recipient="https://evil.example.com/acs"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLRecipientMismatch)
 	})
 
 	t.Run("subject inresponseTo mismatch", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `Recipient="`+testACSURL+`" InResponseTo="`+testRequestID+`"`, `Recipient="`+testACSURL+`" InResponseTo="_other"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInResponseToMismatch)
 	})
 
 	t.Run("status not success", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, statusSuccess, "urn:oasis:names:tc:SAML:2.0:status:Requester", 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidStatus)
 	})
 
 	t.Run("duplicate status code", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<samlp:StatusCode Value="`+statusSuccess+`"/>`, `<samlp:StatusCode Value="`+statusSuccess+`"/><samlp:StatusCode Value="`+statusSuccess+`"/>`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidStatus)
 	})
 
 	t.Run("expired conditions", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `NotOnOrAfter="`+condNOA+`"`, `NotOnOrAfter="`+testNow.Add(-5*time.Minute).UTC().Format(time.RFC3339)+`"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLExpired)
 	})
 
 	t.Run("expired subject confirmation", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `NotOnOrAfter="`+subjNOA+`"`, `NotOnOrAfter="`+testNow.Add(-5*time.Minute).UTC().Format(time.RFC3339)+`"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLExpired)
 	})
 
 	t.Run("future conditions notbefore", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `NotBefore="`+condNB+`"`, `NotBefore="`+testNow.Add(10*time.Minute).UTC().Format(time.RFC3339)+`"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLNotYetValid)
 	})
 
 	t.Run("future issue instant", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<saml:Assertion ID="_assert1" Version="2.0" IssueInstant="`+issue+`"`, `<saml:Assertion ID="_assert1" Version="2.0" IssueInstant="`+testNow.Add(10*time.Minute).UTC().Format(time.RFC3339)+`"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLNotYetValid)
 	})
 
 	t.Run("future authn instant", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<saml:AuthnStatement AuthnInstant="`+authn+`"`, `<saml:AuthnStatement AuthnInstant="`+testNow.Add(10*time.Minute).UTC().Format(time.RFC3339)+`"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLNotYetValid)
 	})
 
 	t.Run("total lifetime over 24h conditions", func(t *testing.T) {
+		t.Parallel()
 		oldIssue := issue
 		newIssue := testNow.Add(-2 * time.Hour).UTC().Format(time.RFC3339)
 		newNOA := testNow.Add(23 * time.Hour).UTC().Format(time.RFC3339)
@@ -810,6 +879,7 @@ func TestClaimValidation(t *testing.T) {
 	})
 
 	t.Run("remaining lifetime over 24h conditions", func(t *testing.T) {
+		t.Parallel()
 		oldIssue := issue
 		newIssue := testNow.Add(60 * time.Second).UTC().Format(time.RFC3339)
 		newNOA := testNow.Add(24*time.Hour + 60*time.Second).UTC().Format(time.RFC3339)
@@ -819,6 +889,7 @@ func TestClaimValidation(t *testing.T) {
 	})
 
 	t.Run("total lifetime over 24h subject", func(t *testing.T) {
+		t.Parallel()
 		oldIssue := issue
 		newIssue := testNow.Add(-2 * time.Hour).UTC().Format(time.RFC3339)
 		newSubj := testNow.Add(23 * time.Hour).UTC().Format(time.RFC3339)
@@ -828,6 +899,7 @@ func TestClaimValidation(t *testing.T) {
 	})
 
 	t.Run("remaining lifetime subject", func(t *testing.T) {
+		t.Parallel()
 		oldIssue := issue
 		newIssue := testNow.Add(60 * time.Second).UTC().Format(time.RFC3339)
 		newSubj := testNow.Add(24*time.Hour + 60*time.Second).UTC().Format(time.RFC3339)
@@ -837,37 +909,44 @@ func TestClaimValidation(t *testing.T) {
 	})
 
 	t.Run("missing authn statement", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<saml:AuthnStatement AuthnInstant="`+authn+`" SessionIndex="_sess1"/>`, "", 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLNoAuthnStatement)
 	})
 
 	t.Run("expired session", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `SessionIndex="_sess1"`, `SessionIndex="_sess1" SessionNotOnOrAfter="`+testNow.Add(-5*time.Minute).UTC().Format(time.RFC3339)+`"`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLExpired)
 	})
 
 	t.Run("missing nameid", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<saml:NameID Format="`+defaultNameIDFormat+`">alice@corp.example.com</saml:NameID>`, "", 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidNameID)
 	})
 
 	t.Run("duplicate nameid", func(t *testing.T) {
+		t.Parallel()
 		nameID := `<saml:NameID Format="` + defaultNameIDFormat + `">alice@corp.example.com</saml:NameID>`
 		raw := strings.Replace(base, nameID, nameID+nameID, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidNameID)
 	})
 
 	t.Run("whitespace nameid", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `>alice@corp.example.com</saml:NameID>`, `>   </saml:NameID>`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidNameID)
 	})
 
 	t.Run("non bearer confirmation", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, confirmBearer, "urn:oasis:names:tc:SAML:2.0:cm:holder-of-key", 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidAssertion)
 	})
 
 	t.Run("missing conditions", func(t *testing.T) {
+		t.Parallel()
 		start := strings.Index(base, "<saml:Conditions")
 		end := strings.Index(base, "</saml:Conditions>")
 		if start < 0 || end < 0 {
@@ -878,51 +957,60 @@ func TestClaimValidation(t *testing.T) {
 	})
 
 	t.Run("audience mismatch", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<saml:Audience>`+testSPEntityID+`</saml:Audience>`, `<saml:Audience>https://evil.example.com</saml:Audience>`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidAudience)
 	})
 
 	t.Run("missing audience restriction", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<saml:AudienceRestriction><saml:Audience>`+testSPEntityID+`</saml:Audience></saml:AudienceRestriction>`, "", 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidAudience)
 	})
 
 	t.Run("multi audience restriction and failure", func(t *testing.T) {
+		t.Parallel()
 		extra := `<saml:AudienceRestriction><saml:Audience>https://other.example.com</saml:Audience></saml:AudienceRestriction>`
 		raw := strings.Replace(base, `</saml:Conditions>`, extra+`</saml:Conditions>`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidAudience)
 	})
 
 	t.Run("multi audience restriction all match", func(t *testing.T) {
+		t.Parallel()
 		extra := `<saml:AudienceRestriction><saml:Audience>` + testSPEntityID + `</saml:Audience></saml:AudienceRestriction>`
 		raw := strings.Replace(base, `</saml:Conditions>`, extra+`</saml:Conditions>`, 1)
 		verifySignedAssertion(t, raw, prov)
 	})
 
 	t.Run("conflicting email attributes", func(t *testing.T) {
+		t.Parallel()
 		extra := `<saml:Attribute Name="email"><saml:AttributeValue>bob@corp.example.com</saml:AttributeValue></saml:Attribute>`
 		raw := strings.Replace(base, `</saml:AttributeStatement>`, extra+`</saml:AttributeStatement>`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLConflictEmail)
 	})
 
 	t.Run("duplicate identical email attributes", func(t *testing.T) {
+		t.Parallel()
 		extra := `<saml:Attribute Name="email"><saml:AttributeValue>alice@corp.example.com</saml:AttributeValue></saml:Attribute>`
 		raw := strings.Replace(base, `</saml:AttributeStatement>`, extra+`</saml:AttributeStatement>`, 1)
 		verifySignedAssertion(t, raw, prov)
 	})
 
 	t.Run("conflicting nameid email", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<saml:NameID Format="`+defaultNameIDFormat+`">alice@corp.example.com</saml:NameID>`, `<saml:NameID Format="`+defaultNameIDFormat+`">bob@corp.example.com</saml:NameID>`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLConflictEmail)
 	})
 
 	t.Run("missing email", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<saml:Attribute Name="email"><saml:AttributeValue>alice@corp.example.com</saml:AttributeValue></saml:Attribute>`, "", 1)
 		raw = strings.Replace(raw, `>alice@corp.example.com</saml:NameID>`, `>alice-opaque</saml:NameID>`, 1)
 		verifySignedAssertionErr(t, raw, prov, ErrSAMLInvalidEmail)
 	})
 
 	t.Run("role precedence admin over viewer", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Replace(base, `<saml:AttributeValue>members</saml:AttributeValue></saml:Attribute>`, `<saml:AttributeValue>viewers</saml:AttributeValue><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>`, 1)
 		got := verifySignedAssertion(t, raw, prov)
 		if got.Role != models.SystemRoleAdmin {
@@ -931,6 +1019,7 @@ func TestClaimValidation(t *testing.T) {
 	})
 
 	t.Run("role owner mapping rejected", func(t *testing.T) {
+		t.Parallel()
 		p := prov
 		p.RoleMappings = map[string]string{"members": "owner"}
 		p.DefaultRole = ""
@@ -938,6 +1027,7 @@ func TestClaimValidation(t *testing.T) {
 	})
 
 	t.Run("role owner mapping falls back to default", func(t *testing.T) {
+		t.Parallel()
 		p := prov
 		p.RoleMappings = map[string]string{"members": "owner"}
 		p.DefaultRole = "viewer"
@@ -948,6 +1038,7 @@ func TestClaimValidation(t *testing.T) {
 	})
 
 	t.Run("default role fallback", func(t *testing.T) {
+		t.Parallel()
 		p := prov
 		p.RoleMappings = map[string]string{"admins": "admin"}
 		p.DefaultRole = "viewer"
@@ -958,6 +1049,7 @@ func TestClaimValidation(t *testing.T) {
 	})
 
 	t.Run("domain matching", func(t *testing.T) {
+		t.Parallel()
 		p := prov
 		p.AllowedDomains = []string{"corp.example.com"}
 		rawSub := strings.ReplaceAll(base, "alice@corp.example.com", "alice@sub.corp.example.com")
@@ -975,6 +1067,7 @@ func TestClaimValidation(t *testing.T) {
 }
 
 func TestEmailDomainAllowed(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		email   string
 		allowed []string
@@ -997,6 +1090,7 @@ func TestEmailDomainAllowed(t *testing.T) {
 }
 
 func TestAuthnRequestAndMetadata(t *testing.T) {
+	t.Parallel()
 	rsaSigner := getRSASigner(t)
 	prov := newProvider(rsaSigner)
 
@@ -1261,6 +1355,7 @@ func TestAuthnRequestAndMetadata(t *testing.T) {
 }
 
 func TestClockSkewExplicitZeroAndDefaults(t *testing.T) {
+	t.Parallel()
 	if got := clockSkewDuration(models.SAMLProvider{ClockSkewSeconds: 0}); got != 0 {
 		t.Fatalf("explicit zero skew = %v, want 0", got)
 	}
@@ -1295,6 +1390,7 @@ func TestClockSkewExplicitZeroAndDefaults(t *testing.T) {
 }
 
 func TestC14NBudgetCaps(t *testing.T) {
+	t.Parallel()
 	root, err := parseXML([]byte(`<a/>`), false)
 	if err != nil {
 		t.Fatalf("parse root: %v", err)

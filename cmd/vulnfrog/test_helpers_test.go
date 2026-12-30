@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io"
+	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +21,10 @@ var cliTestDBTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) 
 
 var cliPrehashedAdminPassword = sync.OnceValues(func() (string, error) {
 	return auth.HashPassword("supersecret")
+})
+
+var testHasPyYAML = sync.OnceValue(func() bool {
+	return exec.Command("python3", "-c", "import yaml").Run() == nil
 })
 
 func seedCLIAdminUser(t *testing.T, st *sqlite.SQLiteStore, workspaceID string) models.User {

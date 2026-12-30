@@ -69,6 +69,7 @@ func cryptoTestOptions(root string) cryptoAssetsCollectOptions {
 }
 
 func TestCollectCryptoAssetsCATrustAnchors(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	root := t.TempDir()
 	derA, pemA := testCryptoCA(t, "Root A", 1, now.Add(-time.Hour), now.Add(10*24*time.Hour))
@@ -136,6 +137,7 @@ func sha256Sum(data []byte) []byte {
 }
 
 func TestCollectCryptoAssetsCASymlinks(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	_, targetPEM := testCryptoCA(t, "Root Target", 11, now.Add(-time.Hour), now.Add(5*24*time.Hour))
 
@@ -224,6 +226,7 @@ func TestCollectCryptoAssetsCASymlinks(t *testing.T) {
 }
 
 func TestCollectCryptoAssetsCARejectsMixedMalformedAndOversized(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	_, certPEM := testCryptoCA(t, "Root Mixed", 21, now.Add(-time.Hour), now.Add(5*24*time.Hour))
 	_, goodPEM := testCryptoCA(t, "Root Good", 22, now.Add(-time.Hour), now.Add(5*24*time.Hour))
@@ -285,6 +288,7 @@ func TestCollectCryptoAssetsCARejectsMixedMalformedAndOversized(t *testing.T) {
 }
 
 func TestParseCryptoLibraryBasenameAndVersion(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		base    string
 		family  string
@@ -313,6 +317,7 @@ func TestParseCryptoLibraryBasenameAndVersion(t *testing.T) {
 }
 
 func TestFinalizeCryptoAssetsSortsAndBudgets(t *testing.T) {
+	t.Parallel()
 	makeLibs := func(n int, pathLen int) []models.LoadedCryptoLibrary {
 		out := make([]models.LoadedCryptoLibrary, n)
 		for i := range out {
@@ -444,6 +449,7 @@ func TestFinalizeCryptoAssetsSortsAndBudgets(t *testing.T) {
 }
 
 func TestLoadDpkgOwnersSafe(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("linux dpkg fixture test")
 	}
@@ -517,6 +523,7 @@ func dpkgFillerBytes(size int) []byte {
 }
 
 func TestLoadDpkgOwnersSafeDiscardsTruncatedFinalLine(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("linux dpkg fixture test")
 	}
@@ -589,6 +596,7 @@ func TestLoadDpkgOwnersSafeDiscardsTruncatedFinalLine(t *testing.T) {
 }
 
 func TestCollectCryptoAssetsSanitizesUnicodeControls(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("linux proc fixture test")
 	}
@@ -659,6 +667,7 @@ func TestCollectCryptoAssetsSanitizesUnicodeControls(t *testing.T) {
 }
 
 func TestCollectCryptoAssetsLinuxUnverifiedNamespacesDoNotMerge(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("linux proc fixture test")
 	}
@@ -700,6 +709,7 @@ func TestCollectCryptoAssetsLinuxUnverifiedNamespacesDoNotMerge(t *testing.T) {
 }
 
 func TestCollectCryptoAssetsLinuxPackageArchMatching(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("linux proc fixture test")
 	}
@@ -816,6 +826,7 @@ func TestCollectCryptoAssetsLinuxPackageArchMatching(t *testing.T) {
 }
 
 func TestCollectCryptoAssetsLinuxProcProvenance(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("linux proc fixture test")
 	}
@@ -926,6 +937,7 @@ func TestCollectCryptoAssetsLinuxProcProvenance(t *testing.T) {
 }
 
 func TestCollectCryptoAssetsLinuxProcPIDReuseAndBounds(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("linux proc fixture test")
 	}
@@ -984,6 +996,7 @@ func TestCollectCryptoAssetsLinuxProcPIDReuseAndBounds(t *testing.T) {
 }
 
 func TestCollectCryptoAssetsLinuxPreservesSemicolonPaths(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("linux proc fixture test")
 	}
@@ -1027,6 +1040,7 @@ func TestCollectCryptoAssetsLinuxPreservesSemicolonPaths(t *testing.T) {
 }
 
 func TestCollectCryptoAssetsLinuxTruncatedMapsLineDoesNotInheritVersion(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("linux proc fixture test")
 	}

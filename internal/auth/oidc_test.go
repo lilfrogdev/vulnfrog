@@ -34,13 +34,38 @@ type oidcTestKey struct {
 	ed  ed25519.PrivateKey
 }
 
-func oidcNewRSAKey(t *testing.T, kid, alg string) oidcTestKey {
+var oidcRSAKeyPool = sync.OnceValues(func() ([]*rsa.PrivateKey, error) {
+	keys := make([]*rsa.PrivateKey, 3)
+	errs := make([]error, len(keys))
+	var wg sync.WaitGroup
+	for i := range keys {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			keys[i], errs[i] = rsa.GenerateKey(rand.Reader, 2048)
+		}(i)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return keys, nil
+})
+
+func oidcNewRSAKeySlot(t *testing.T, slot int, kid, alg string) oidcTestKey {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	keys, err := oidcRSAKeyPool()
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
 	}
-	return oidcTestKey{kid: kid, alg: alg, rsa: key}
+	return oidcTestKey{kid: kid, alg: alg, rsa: keys[slot]}
+}
+
+func oidcNewRSAKey(t *testing.T, kid, alg string) oidcTestKey {
+	t.Helper()
+	return oidcNewRSAKeySlot(t, 0, kid, alg)
 }
 
 func oidcNewP256Key(t *testing.T, kid string) oidcTestKey {
@@ -489,6 +514,7 @@ func oidcExchange(t *testing.T, client *OIDCClient, idp *oidcMockIdP, claims map
 }
 
 func TestOIDCRoleHelpers(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{"admin", " ADMIN ", "Admin"} {
 		role, ok := ValidOIDCRole(input)
 		if !ok || role != "admin" {
@@ -518,6 +544,7 @@ func TestOIDCRoleHelpers(t *testing.T) {
 }
 
 func TestOIDCResolveAccess(t *testing.T) {
+	t.Parallel()
 	verified := OIDCClaims{Subject: "user-1", Email: "Alice@Example.com", EmailVerified: true}
 	unverified := OIDCClaims{Subject: "user-1", Email: "alice@example.com", EmailVerified: false}
 
@@ -614,6 +641,7 @@ func TestOIDCResolveAccess(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			role, err := ResolveOIDCAccess(tc.cfg, tc.claims)
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
@@ -635,6 +663,7 @@ func TestOIDCResolveAccess(t *testing.T) {
 }
 
 func TestOIDCConstructor(t *testing.T) {
+	t.Parallel()
 	base := func() OIDCConfig {
 		return OIDCConfig{IssuerURL: "https://idp.example.com", ClientID: "client"}
 	}
@@ -697,6 +726,7 @@ func TestOIDCConstructor(t *testing.T) {
 }
 
 func TestOIDCStartAuth(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	client := oidcTestClient(t, idp, nil)
 
@@ -774,6 +804,7 @@ func TestOIDCStartAuth(t *testing.T) {
 }
 
 func TestOIDCDiscovery(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	idp.setKeys(oidcNewRSAKey(t, "k1", "RS256"))
 	client := oidcTestClient(t, idp, nil)
@@ -797,6 +828,7 @@ func TestOIDCDiscovery(t *testing.T) {
 }
 
 func TestOIDCDiscoveryIssuerMismatch(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	idp.setDiscoveryIssuer("https://other.example.com")
 	client := oidcTestClient(t, idp, nil)
@@ -806,6 +838,7 @@ func TestOIDCDiscoveryIssuerMismatch(t *testing.T) {
 }
 
 func TestOIDCDiscoveryInsecureEndpoint(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	idp.setDiscoveryJWKS("http://jwks.example.com/keys")
 	client := oidcTestClient(t, idp, nil)
@@ -815,6 +848,7 @@ func TestOIDCDiscoveryInsecureEndpoint(t *testing.T) {
 }
 
 func TestOIDCDiscoveryMissingEndpoints(t *testing.T) {
+	t.Parallel()
 	var srv *httptest.Server
 	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		oidcWriteJSON(w, map[string]any{
@@ -834,6 +868,7 @@ func TestOIDCDiscoveryMissingEndpoints(t *testing.T) {
 }
 
 func TestOIDCDiscoveryOversizedBody(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(bytes.Repeat([]byte("a"), oidcMaxBody+1024))
 	}))
@@ -848,6 +883,7 @@ func TestOIDCDiscoveryOversizedBody(t *testing.T) {
 }
 
 func TestOIDCVerifyAlgorithms(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		gen  func(*testing.T) oidcTestKey
@@ -860,6 +896,7 @@ func TestOIDCVerifyAlgorithms(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			idp := oidcNewMockIdP(t)
 			key := tc.gen(t)
 			idp.setKeys(key)
@@ -894,6 +931,7 @@ func TestOIDCVerifyAlgorithms(t *testing.T) {
 }
 
 func TestOIDCKeyRotation(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	first := oidcNewRSAKey(t, "kid-1", "RS256")
 	idp.setKeys(first)
@@ -910,7 +948,7 @@ func TestOIDCKeyRotation(t *testing.T) {
 		t.Fatalf("jwks hits = %d; want 1", jwks)
 	}
 
-	rotated := oidcNewRSAKey(t, "kid-2", "RS256")
+	rotated := oidcNewRSAKeySlot(t, 1, "kid-2", "RS256")
 	idp.setKeys(rotated)
 	idp.setSignKey(rotated)
 	rotatedToken := signOIDCJWT(t, rotated, claims)
@@ -921,7 +959,7 @@ func TestOIDCKeyRotation(t *testing.T) {
 		t.Fatalf("jwks hits after rotation = %d; want 2", jwks)
 	}
 
-	unknown := oidcNewRSAKey(t, "kid-unknown", "RS256")
+	unknown := oidcNewRSAKeySlot(t, 2, "kid-unknown", "RS256")
 	unknownToken := signOIDCJWT(t, unknown, claims)
 	for i := 0; i < 4; i++ {
 		if _, err := client.VerifyIDToken(ctx, unknownToken, "test-nonce"); !errors.Is(err, ErrOIDCInvalidToken) {
@@ -934,6 +972,7 @@ func TestOIDCKeyRotation(t *testing.T) {
 }
 
 func TestOIDCConcurrentKidMissCoalesces(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	first := oidcNewRSAKey(t, "kid-1", "RS256")
 	idp.setKeys(first)
@@ -946,7 +985,7 @@ func TestOIDCConcurrentKidMissCoalesces(t *testing.T) {
 		t.Fatalf("verify initial token: %v", err)
 	}
 
-	rotated := oidcNewRSAKey(t, "kid-2", "RS256")
+	rotated := oidcNewRSAKeySlot(t, 1, "kid-2", "RS256")
 	idp.setKeys(rotated)
 	idp.setSignKey(rotated)
 	idp.setJWKSDelay(100 * time.Millisecond)
@@ -975,6 +1014,7 @@ func TestOIDCConcurrentKidMissCoalesces(t *testing.T) {
 }
 
 func TestOIDCRejections(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	key := oidcNewRSAKey(t, "kid-1", "RS256")
 	idp.setKeys(key)
@@ -982,7 +1022,7 @@ func TestOIDCRejections(t *testing.T) {
 	client := oidcTestClient(t, idp, nil)
 	ctx := context.Background()
 
-	rogue := oidcNewRSAKey(t, "kid-1", "RS256")
+	rogue := oidcNewRSAKeySlot(t, 1, "kid-1", "RS256")
 	expired := func(m map[string]any) { m["exp"] = time.Now().Add(-10 * time.Minute).Unix() }
 
 	cases := []struct {
@@ -1122,6 +1162,7 @@ func TestOIDCRejections(t *testing.T) {
 }
 
 func TestOIDCPKCERejectedByTokenEndpoint(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	key := oidcNewRSAKey(t, "kid-1", "RS256")
 	idp.setKeys(key)
@@ -1144,7 +1185,9 @@ func TestOIDCPKCERejectedByTokenEndpoint(t *testing.T) {
 }
 
 func TestOIDCUserInfoFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("subject match populates claims", func(t *testing.T) {
+		t.Parallel()
 		idp := oidcNewMockIdP(t)
 		key := oidcNewRSAKey(t, "kid-1", "RS256")
 		idp.setKeys(key)
@@ -1187,6 +1230,7 @@ func TestOIDCUserInfoFallback(t *testing.T) {
 	})
 
 	t.Run("subject mismatch rejected", func(t *testing.T) {
+		t.Parallel()
 		idp := oidcNewMockIdP(t)
 		key := oidcNewRSAKey(t, "kid-1", "RS256")
 		idp.setKeys(key)
@@ -1203,6 +1247,7 @@ func TestOIDCUserInfoFallback(t *testing.T) {
 }
 
 func TestOIDCEdDSA(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	client := oidcTestClient(t, idp, nil)
 	ctx := context.Background()
@@ -1235,6 +1280,7 @@ func TestOIDCEdDSA(t *testing.T) {
 }
 
 func TestOIDCTokenEndpointErrors(t *testing.T) {
+	t.Parallel()
 	idp := oidcNewMockIdP(t)
 	key := oidcNewRSAKey(t, "kid-1", "RS256")
 	idp.setKeys(key)
@@ -1266,6 +1312,7 @@ func TestOIDCTokenEndpointErrors(t *testing.T) {
 }
 
 func TestOIDCTLSMinVersion(t *testing.T) {
+	t.Parallel()
 	defaultClient, err := NewOIDCClient(OIDCConfig{IssuerURL: "https://idp.example.com", ClientID: "client"})
 	if err != nil {
 		t.Fatalf("new default client: %v", err)

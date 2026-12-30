@@ -38,12 +38,12 @@ func newFreshTestStore(t *testing.T) *SQLiteStore {
 
 func requiresFreshSQLiteStore(testName string) bool {
 	lower := strings.ToLower(testName)
-	for _, token := range []string{"migration", "bootstrap", "wal", "fresh"} {
+	for _, token := range []string{"migration", "bootstrap", "wal"} {
 		if strings.Contains(lower, token) {
 			return true
 		}
 	}
-	return false
+	return strings.Contains(strings.ReplaceAll(lower, "refresh", ""), "fresh")
 }
 
 func newTestStore(t *testing.T) *SQLiteStore {
@@ -4380,20 +4380,19 @@ func TestSelectiveSuppressionLookupSingleJSONEachQuery(t *testing.T) {
 func TestGetDBStatsOptimizeAndByteBudgetedPrune(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	s := newFreshTestStore(t)
+	s, _ := testdb.OpenFile(t, sqliteTestTemplate, "stats.db", Open)
 	if s.dbPath == "" || !filepath.IsAbs(s.dbPath) {
 		t.Fatalf("dbPath = %q, want absolute path", s.dbPath)
 	}
 	if s.optimizeInterval != 6*time.Hour || s.snapshotPruneByteBudget.Load() != 16*1024*1024 {
 		t.Fatalf("defaults optimizeInterval=%v snapshotPruneByteBudget=%d", s.optimizeInterval, s.snapshotPruneByteBudget.Load())
 	}
-	uriDir := t.TempDir()
-	realURIDir, err := filepath.EvalSymlinks(uriDir)
+	uriPath := sqliteTestTemplate.CloneFile(t, "space name.db")
+	uriFile, err := filepath.EvalSymlinks(uriPath)
 	if err != nil {
-		realURIDir = uriDir
+		uriFile = uriPath
 	}
-	uriFile := filepath.Join(realURIDir, "space name.db")
-	uriStore, err := Open("file:" + filepath.ToSlash(filepath.Join(uriDir, "space%20name.db")) + "?mode=rwc")
+	uriStore, err := Open("file:" + strings.ReplaceAll(filepath.ToSlash(uriPath), " ", "%20") + "?mode=rwc")
 	if err != nil {
 		t.Fatalf("open escaped file uri: %v", err)
 	}

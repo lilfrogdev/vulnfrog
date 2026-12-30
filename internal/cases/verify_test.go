@@ -106,6 +106,7 @@ func emptyPortSet() models.FrozenPredicateSet {
 }
 
 func TestEvaluateVerificationEligibilityGates(t *testing.T) {
+	t.Parallel()
 	base := func() VerificationInput {
 		return newValidInput(emptyPortSet(), models.SnapshotFacts{})
 	}
@@ -261,6 +262,7 @@ func TestEvaluateVerificationEligibilityGates(t *testing.T) {
 }
 
 func TestObservationFromSnapshotLegacyAndOverrides(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -331,6 +333,7 @@ func TestObservationFromSnapshotLegacyAndOverrides(t *testing.T) {
 }
 
 func TestEvaluateVerificationSigningAndDeterminism(t *testing.T) {
+	t.Parallel()
 	in := newValidInput(emptyPortSet(), models.SnapshotFacts{})
 	out1 := EvaluateVerification(in)
 	in.Observation.SigningAvailable = false
@@ -371,6 +374,7 @@ func packageCaseFixture(t *testing.T, advisories map[string][]PackageAdvisoryFix
 }
 
 func TestEvaluateVerificationPackagePredicates(t *testing.T) {
+	t.Parallel()
 	c, findings := packageCaseFixture(t, nil)
 	advisories := map[string][]PackageAdvisoryFix{
 		"f_cve": {
@@ -446,6 +450,7 @@ func TestEvaluateVerificationPackagePredicates(t *testing.T) {
 }
 
 func TestEvaluateVerificationContainerPackagePredicates(t *testing.T) {
+	t.Parallel()
 	f := finding("f_cnt", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
 		"package": "libssl", "ecosystem": "debian", "fixed_version": "3.0.0", "image_id": containerImageID(),
 	})
@@ -496,6 +501,7 @@ func TestEvaluateVerificationContainerPackagePredicates(t *testing.T) {
 }
 
 func TestEvaluateVerificationPortPredicatesDetails(t *testing.T) {
+	t.Parallel()
 	portFinding := finding("f_port", models.CategoryExposure, analyzer.RuleExposureSensitive, models.SeverityCritical, map[string]any{
 		"port": 5432, "protocol": "tcp", "bind_address": "0.0.0.0",
 	})
@@ -541,6 +547,7 @@ func TestEvaluateVerificationPortPredicatesDetails(t *testing.T) {
 }
 
 func TestEvaluateVerificationSSHPredicates(t *testing.T) {
+	t.Parallel()
 	sshFindings := []models.Finding{
 		finding("f_root", models.CategorySSH, analyzer.RuleSSHRootLogin, models.SeverityHigh, map[string]any{}),
 		finding("f_pass", models.CategorySSH, analyzer.RuleSSHPasswordAuth, models.SeverityMedium, map[string]any{}),
@@ -693,6 +700,7 @@ func tlsSetForRule(t *testing.T, rule string) models.FrozenPredicateSet {
 }
 
 func TestEvaluateVerificationTLSPredicates(t *testing.T) {
+	t.Parallel()
 	certBase := func() models.TLSCertInfo {
 		return models.TLSCertInfo{
 			Source: "probe", Target: "api.example.com:443",
@@ -849,6 +857,7 @@ func TestEvaluateVerificationTLSPredicates(t *testing.T) {
 }
 
 func TestEvaluateVerificationFallbackBlocks(t *testing.T) {
+	t.Parallel()
 	f := finding("f_fb", models.CategoryDocker, analyzer.RuleDockerPrivileged, models.SeverityHigh, map[string]any{})
 	c := models.Case{Kind: models.CaseKindFallback, Target: models.CaseTarget{Kind: models.CaseKindFallback, Fingerprint: "fp_fb"}}
 	set, err := FreezePredicates(c, []models.Finding{f}, nil, nil)
@@ -865,6 +874,7 @@ func TestEvaluateVerificationFallbackBlocks(t *testing.T) {
 }
 
 func TestEvaluateVerificationMultiplePredicateAggregation(t *testing.T) {
+	t.Parallel()
 	set := models.FrozenPredicateSet{
 		Version:  1,
 		CaseKind: models.CaseKindPort,
@@ -903,6 +913,7 @@ func TestEvaluateVerificationMultiplePredicateAggregation(t *testing.T) {
 }
 
 func TestObservedAtComesFromRequiredCollector(t *testing.T) {
+	t.Parallel()
 	in := newValidInput(emptyPortSet(), models.SnapshotFacts{})
 	got := EvaluateVerification(in)
 	if got.Status != models.VerificationStatusPassed {
@@ -918,6 +929,7 @@ func TestObservedAtComesFromRequiredCollector(t *testing.T) {
 }
 
 func TestObservationFromSnapshotPreservesRawCollectorAuthority(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -987,6 +999,7 @@ func TestObservationFromSnapshotPreservesRawCollectorAuthority(t *testing.T) {
 }
 
 func TestPortPredicateBindScopeAndDockerCoverage(t *testing.T) {
+	t.Parallel()
 	freezePort := func(t *testing.T, bindAddr string) models.FrozenPredicateSet {
 		t.Helper()
 		f := finding("f_port", models.CategoryExposure, analyzer.RuleExposureSensitive, models.SeverityCritical, map[string]any{
@@ -1065,6 +1078,7 @@ func TestPortPredicateBindScopeAndDockerCoverage(t *testing.T) {
 }
 
 func TestEvidenceHashChangesWithObservedFacts(t *testing.T) {
+	t.Parallel()
 	t.Run("package version", func(t *testing.T) {
 		c, findings := packageCaseFixture(t, nil)
 		findings[0].CVEIDs = []string{"CVE-2026-0001"}
@@ -1119,6 +1133,7 @@ func TestEvidenceHashChangesWithObservedFacts(t *testing.T) {
 }
 
 func TestObservationFromSnapshotExplicitStatusAndMeta(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	collected := now.Add(-15 * time.Minute)
 	ingested := now.Add(-10 * time.Minute)
@@ -1163,6 +1178,7 @@ func TestObservationFromSnapshotExplicitStatusAndMeta(t *testing.T) {
 }
 
 func TestPortVerificationIncludesDockerCollectorFreshnessAndObservedAt(t *testing.T) {
+	t.Parallel()
 	set := emptyPortSet()
 	facts := models.SnapshotFacts{Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
 		ID: "cid", Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 5432, ContainerPort: 5432, Protocol: "tcp"}},
@@ -1204,6 +1220,7 @@ func TestPortVerificationIncludesDockerCollectorFreshnessAndObservedAt(t *testin
 }
 
 func TestHostPackageVerificationManagerEnforcement(t *testing.T) {
+	t.Parallel()
 	newSet := func(manager string) models.FrozenPredicateSet {
 		return models.FrozenPredicateSet{
 			Version: 1, CaseKind: models.CaseKindPackage,
@@ -1254,6 +1271,7 @@ func TestHostPackageVerificationManagerEnforcement(t *testing.T) {
 }
 
 func TestContainerPackageVerificationStrictIdentity(t *testing.T) {
+	t.Parallel()
 	set := models.FrozenPredicateSet{
 		Version: 1, CaseKind: models.CaseKindContainerPackage,
 		Predicates: []models.FrozenPredicate{{
@@ -1370,6 +1388,7 @@ func TestContainerPackageVerificationStrictIdentity(t *testing.T) {
 }
 
 func TestContainerPackageVerificationUnattributedAndInventoryPrecedence(t *testing.T) {
+	t.Parallel()
 	set := models.FrozenPredicateSet{
 		Version: 1, CaseKind: models.CaseKindContainerPackage,
 		Predicates: []models.FrozenPredicate{{
@@ -1465,6 +1484,7 @@ func TestContainerPackageVerificationUnattributedAndInventoryPrecedence(t *testi
 }
 
 func TestContainerPackageVerificationManagerAndUnresolvedIdentity(t *testing.T) {
+	t.Parallel()
 	containerSet := func(manager string) models.FrozenPredicateSet {
 		return models.FrozenPredicateSet{
 			Version: 1, CaseKind: models.CaseKindContainerPackage,
@@ -1608,6 +1628,7 @@ func TestContainerPackageVerificationManagerAndUnresolvedIdentity(t *testing.T) 
 }
 
 func TestContainerTargetsNeverSatisfiedByHostPackages(t *testing.T) {
+	t.Parallel()
 	hostFacts := models.SnapshotFacts{Packages: []models.PackageInfo{{
 		Name: "openssl", Version: "3.0.0", Ecosystem: "debian:12", Manager: "apt", Arch: "amd64",
 	}}}
@@ -1699,6 +1720,7 @@ func TestContainerTargetsNeverSatisfiedByHostPackages(t *testing.T) {
 }
 
 func TestObservationDurableCollectorsCannotBeOverridden(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -1775,6 +1797,7 @@ func TestObservationDurableCollectorsCannotBeOverridden(t *testing.T) {
 }
 
 func TestPackageVersionPredicatesPEP440AndMavenQualifiers(t *testing.T) {
+	t.Parallel()
 	check := func(t *testing.T, ecosystem, installed, fixed, wantStatus, wantReason string) {
 		t.Helper()
 		set := models.FrozenPredicateSet{
@@ -1830,6 +1853,7 @@ func TestPackageVersionPredicatesPEP440AndMavenQualifiers(t *testing.T) {
 }
 
 func TestTLSVerificationPolicyWindowNotBeforeAndContradictions(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	certBase := func() models.TLSCertInfo {
 		return models.TLSCertInfo{
@@ -1895,6 +1919,7 @@ func TestTLSVerificationPolicyWindowNotBeforeAndContradictions(t *testing.T) {
 }
 
 func TestObservationWithoutDurableCollectedAtMetaBlocks(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	collected := now.Add(-15 * time.Minute)
 	host := models.Host{ID: "host_1", WorkspaceID: "ws_1", Revision: 6}
@@ -1915,6 +1940,7 @@ func TestObservationWithoutDurableCollectedAtMetaBlocks(t *testing.T) {
 }
 
 func TestContainerMetadataIsolationFromHostPackages(t *testing.T) {
+	t.Parallel()
 	imageID := "sha256:" + strings.Repeat("a", 64)
 	snap := &models.Snapshot{Facts: models.SnapshotFacts{
 		Packages: []models.PackageInfo{{
@@ -1991,6 +2017,7 @@ func TestContainerMetadataIsolationFromHostPackages(t *testing.T) {
 }
 
 func TestContainerVerificationSkipsUnrelatedCleanlyResolvedContainers(t *testing.T) {
+	t.Parallel()
 	targetImage := "sha256:" + strings.Repeat("a", 64)
 	otherImage := "sha256:" + strings.Repeat("b", 64)
 	set := models.FrozenPredicateSet{
@@ -2026,6 +2053,7 @@ func TestContainerVerificationSkipsUnrelatedCleanlyResolvedContainers(t *testing
 }
 
 func TestObservationFromSnapshotEvidenceContract(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -2076,6 +2104,7 @@ func TestObservationFromSnapshotEvidenceContract(t *testing.T) {
 }
 
 func TestEvaluateVerificationSnapshotValidationContract(t *testing.T) {
+	t.Parallel()
 	in := newValidInput(emptyPortSet(), models.SnapshotFacts{CollectionMode: "bogus"})
 	if got := EvaluateVerification(in); got.Status != models.VerificationStatusUnknown || got.ReasonCode != "invalid_collection_mode" {
 		t.Fatalf("invalid collection mode outcome = %+v", got)
@@ -2097,6 +2126,7 @@ func TestEvaluateVerificationSnapshotValidationContract(t *testing.T) {
 }
 
 func TestObservationFromSnapshotTypedSSHAndTLSTrust(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -2200,6 +2230,7 @@ func TestObservationFromSnapshotTypedSSHAndTLSTrust(t *testing.T) {
 }
 
 func TestObservationDurableMetaContradictionsBlockVerification(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -2328,6 +2359,7 @@ func TestObservationDurableMetaContradictionsBlockVerification(t *testing.T) {
 }
 
 func TestSSHVerificationBlocksWhenEffectiveObservationContradicts(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -2403,6 +2435,7 @@ func TestSSHVerificationBlocksWhenEffectiveObservationContradicts(t *testing.T) 
 }
 
 func TestEvaluateVerificationStrictDeploymentBoundary(t *testing.T) {
+	t.Parallel()
 	in := newValidInput(emptyPortSet(), models.SnapshotFacts{})
 	deployed := time.UnixMilli(*in.Change.DeployedMs).UTC()
 	col := in.Observation.Collectors["ports"]
@@ -2416,6 +2449,7 @@ func TestEvaluateVerificationStrictDeploymentBoundary(t *testing.T) {
 }
 
 func TestTLSVerificationTrustErrorsAndDuplicateCerts(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -2490,6 +2524,7 @@ func TestTLSVerificationTrustErrorsAndDuplicateCerts(t *testing.T) {
 }
 
 func TestPortVerificationDockerAbsentVsIncomplete(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -2564,6 +2599,7 @@ func TestPortVerificationDockerAbsentVsIncomplete(t *testing.T) {
 }
 
 func TestTLSMixedObservedAndUnobservedDuplicatesBlock(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -2611,6 +2647,7 @@ func TestTLSMixedObservedAndUnobservedDuplicatesBlock(t *testing.T) {
 }
 
 func TestObservationTLSTrustCompleteOverridesFailClosed(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-20 * time.Minute)
 	collected := now.Add(-15 * time.Minute)
@@ -2668,6 +2705,7 @@ func TestObservationTLSTrustCompleteOverridesFailClosed(t *testing.T) {
 }
 
 func TestEvaluateVerificationFreshnessBudgetStricterOnly(t *testing.T) {
+	t.Parallel()
 	budgetFor := func(minutes int) time.Duration {
 		m := minutes
 		policy := &models.Policy{PolicyOptions: models.PolicyOptions{VerificationFreshnessMinutes: &m}}

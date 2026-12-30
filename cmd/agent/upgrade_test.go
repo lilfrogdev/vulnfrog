@@ -2931,7 +2931,7 @@ func TestUpgradeAutoWaveGating(t *testing.T) {
 	t.Run("canary allows immediately with missing published_at", func(t *testing.T) {
 		hub, cfgPath := newWaveCase(t, "canary")
 		hub.publishedAt = ""
-		code, _, stderr := runUpgradeCaptured("--auto", "--config", cfgPath)
+		code, _, stderr := runUpgradeCaptured("--auto", "--config", cfgPath, "--health-timeout", "10ms")
 		if code != 0 {
 			t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr)
 		}
@@ -2959,7 +2959,7 @@ func TestUpgradeAutoWaveGating(t *testing.T) {
 	t.Run("standard allows after 24h", func(t *testing.T) {
 		hub, cfgPath := newWaveCase(t, "standard")
 		hub.publishedAt = published(25)
-		code, _, stderr := runUpgradeCaptured("--auto", "--config", cfgPath)
+		code, _, stderr := runUpgradeCaptured("--auto", "--config", cfgPath, "--health-timeout", "10ms")
 		if code != 0 {
 			t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr)
 		}
@@ -2987,7 +2987,7 @@ func TestUpgradeAutoWaveGating(t *testing.T) {
 	t.Run("late allows after 72h", func(t *testing.T) {
 		hub, cfgPath := newWaveCase(t, "late")
 		hub.publishedAt = published(73)
-		code, _, stderr := runUpgradeCaptured("--auto", "--config", cfgPath)
+		code, _, stderr := runUpgradeCaptured("--auto", "--config", cfgPath, "--health-timeout", "10ms")
 		if code != 0 {
 			t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr)
 		}
@@ -3042,7 +3042,7 @@ func TestUpgradeAutoWaveGating(t *testing.T) {
 		hub, cfgPath := newWaveCase(t, "late")
 		hub.publishedAt = published(1)
 		t.Setenv("VULNFROG_AUTO_UPGRADE_WAVE", "late")
-		code, _, stderr := runUpgradeCaptured("--auto", "--config", cfgPath, "--wave", "canary")
+		code, _, stderr := runUpgradeCaptured("--auto", "--config", cfgPath, "--wave", "canary", "--health-timeout", "10ms")
 		if code != 0 {
 			t.Fatalf("runUpgrade = %d, stderr: %s", code, stderr)
 		}

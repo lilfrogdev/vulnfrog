@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -785,7 +786,7 @@ func TestReadRemoteConfigFileMasksAllSessionSecretForms(t *testing.T) {
 		{"flow mapping exact snippet", "server: {session_secret: \"topsecret\", listen_addr: \":8080\"}\n", "topsecret", false},
 	}
 	modes := []struct{ name, pathEnv string }{{"awk fallback", deployMockToolBin(t, "awk", "cat")}}
-	if exec.Command("python3", "-c", "import yaml").Run() == nil {
+	if testHasPyYAML() {
 		modes = append(modes, struct{ name, pathEnv string }{"pyyaml", os.Getenv("PATH")})
 	}
 	for _, mode := range modes {
@@ -924,7 +925,7 @@ custom_top_key: keep-top
 		runPreserve(t, deployPreserveToolBin(t), true)
 	})
 	t.Run("PyYAML pipeline when available", func(t *testing.T) {
-		if exec.Command("python3", "-c", "import yaml").Run() != nil {
+		if !testHasPyYAML() {
 			t.Skip("python3 with PyYAML not available")
 		}
 		runPreserve(t, os.Getenv("PATH"), false)
@@ -1025,11 +1026,12 @@ func TestMergeDeployServerYAMLOffModePreservedThroughLoadHubConfig(t *testing.T)
 		t.Fatalf("fresh server yaml did not double-quote mode off:\n%s", fresh)
 	}
 	modes := []struct{ name, pathEnv string }{{"awk fallback", deployPreserveToolBin(t)}}
-	if exec.Command("python3", "-c", "import yaml").Run() == nil {
+	if testHasPyYAML() {
 		modes = append(modes, struct{ name, pathEnv string }{"pyyaml", os.Getenv("PATH")})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			merged, err := mergeDeployServerYAML([]byte(tc.existing), []byte(fresh), profile.TLSMode)
 			if err != nil {
 				t.Fatalf("merge server yaml: %v", err)
@@ -1039,6 +1041,7 @@ func TestMergeDeployServerYAMLOffModePreservedThroughLoadHubConfig(t *testing.T)
 			}
 			for _, mode := range modes {
 				t.Run(mode.name, func(t *testing.T) {
+					t.Parallel()
 					dir := t.TempDir()
 					existingPath := filepath.Join(dir, "existing.yaml")
 					stagedPath := filepath.Join(dir, "staged.yaml")
@@ -1829,17 +1832,25 @@ func testECDSAKeyPEM(t *testing.T, curve elliptic.Curve) (string, *ecdsa.Private
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})), key
 }
 
-func testRSAPubKeyPEM(t *testing.T) string {
-	t.Helper()
+var testRSAPubKeyPEMCached = sync.OnceValues(func() (string, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatalf("generate RSA key: %v", err)
+		return "", err
 	}
 	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
 	if err != nil {
-		t.Fatalf("marshal RSA public key: %v", err)
+		return "", err
 	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})), nil
+})
+
+func testRSAPubKeyPEM(t *testing.T) string {
+	t.Helper()
+	pemText, err := testRSAPubKeyPEMCached()
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	return pemText
 }
 
 func testEd25519PubKeyPEM(t *testing.T) string {
@@ -2037,7 +2048,7 @@ exit 0
 `
 	makeRemote := func(sudoScript string) *deployExec {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte(sudoScript), 0o755); err != nil {
+		if err := writeExecutableFile(filepath.Join(dir, "sudo"), []byte(sudoScript)); err != nil {
 			t.Fatal(err)
 		}
 		return &deployExec{

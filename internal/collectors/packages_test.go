@@ -12,6 +12,7 @@ import (
 )
 
 func TestParseDpkgQuerySourcePackage(t *testing.T) {
+	t.Parallel()
 	output := "linux-oracle\t6.8.0-1015.16\tamd64\tinstall ok installed\tlinux-meta-oracle\n" +
 		"linux-image-6.8.0-1015-oracle\t6.8.0-1015.16\tamd64\tinstall ok installed\tlinux-oracle\n" +
 		"curl\t8.5.0-2ubuntu10.6\tamd64\tinstall ok installed\tcurl (7.88.1)\n" +
@@ -36,6 +37,7 @@ func TestParseDpkgQuerySourcePackage(t *testing.T) {
 }
 
 func TestParseDpkgQueryThirdPartyVendors(t *testing.T) {
+	t.Parallel()
 	output := "nodejs\t22.24.0-1nodesource1\tamd64\tinstall ok installed\tnodejs\tNodeSource\tNodeSource <support@nodesource.com>\n" +
 		"nodejs\t22.24.0-1nodesource1\tamd64\tinstall ok installed\tnodejs\n" +
 		"postgresql-16\t16.4-1.pgdg24.04+1\tamd64\tinstall ok installed\tpostgresql-16\tapt.postgresql.org\tPostgreSQL Maintainers <pgsql-pkg-debian@postgresql.org>\n" +
@@ -74,6 +76,7 @@ func TestParseDpkgQueryThirdPartyVendors(t *testing.T) {
 }
 
 func TestParseDpkgQueryConflictingMetadata(t *testing.T) {
+	t.Parallel()
 	output := "openssl\t1.1.1f-1ubuntu2.22+esm1\tamd64\tinstall ok installed\topenssl\tUbuntuESMApps\tUbuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n" +
 		"nodejs\t18.19.1+dfsg-6ubuntu5\tamd64\tinstall ok installed\tnodejs\tCorpMirror\tCorp Maintainer <ops@corp.example>\n" +
 		"nodejs\t18.19.1+dfsg-6ubuntu5\tamd64\tinstall ok installed\tnodejs\t\tNodeSource <ops@nodesource.com>\n" +
@@ -93,6 +96,7 @@ func TestParseDpkgQueryConflictingMetadata(t *testing.T) {
 }
 
 func TestParseDpkgOriginBoundedMarkersAndOfficialPreservation(t *testing.T) {
+	t.Parallel()
 	query := ParseDpkgQuery("redis-tools\t1.0-1\tamd64\tinstall ok installed\tredis-tools\tRedistributed Packages\tJane Doe <jane@example.com>\n" +
 		"foo\t1.2-1~noble\tamd64\tinstall ok installed\tfoo\tUbuntu\tUbuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n")
 	if len(query) != 2 {
@@ -124,6 +128,7 @@ func TestParseDpkgOriginBoundedMarkersAndOfficialPreservation(t *testing.T) {
 }
 
 func TestParseDpkgStatusThirdPartyDetection(t *testing.T) {
+	t.Parallel()
 	raw := "Package: curl\nStatus: install ok installed\nVersion: 7.88.1-10+deb12u8\nArchitecture: amd64\nOrigin: Debian\nMaintainer: Debian Curl Maintainers <team+curl@tracker.debian.org>\n\n" +
 		"Package: nodejs\nStatus: install ok installed\nVersion: 22.24.0-1nodesource1\nArchitecture: amd64\nOrigin: NodeSource\nMaintainer: NodeSource <support@nodesource.com>\n\n" +
 		"Package: nodejs\nStatus: install ok installed\nVersion: 22.24.0-1\nArchitecture: amd64\nOrigin: NodeSource\nMaintainer: NodeSource <support@nodesource.com>\n"
@@ -147,6 +152,7 @@ func TestParseDpkgStatusThirdPartyDetection(t *testing.T) {
 }
 
 func TestRefinePackageEcosystemsPreservesThirdParty(t *testing.T) {
+	t.Parallel()
 	packages := []models.PackageInfo{
 		{Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: models.EcosystemThirdParty, Manager: "dpkg", Origin: "NodeSource"},
 		{Name: "nginx", Version: "1.24.0-2ubuntu7", Ecosystem: "Ubuntu", Manager: "dpkg"},

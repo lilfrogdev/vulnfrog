@@ -24,6 +24,7 @@ func testTokenAuditParams(workspaceID, eventID string, now time.Time) store.Gove
 }
 
 func TestVerifyAgentTokenDualSlotLifecycleAndSideEffects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	ws := models.DefaultWorkspaceID
@@ -168,6 +169,7 @@ func (s *busyAgentMatchStore) MatchHostByAgentTokenHash(ctx context.Context, tok
 }
 
 func TestVerifyAgentTokenPreservesBusyError(t *testing.T) {
+	t.Parallel()
 	a, st := newTestAuth(t)
 	a.st = &busyAgentMatchStore{Store: st}
 	if _, err := a.VerifyAgentToken(context.Background(), "vfa_any"); !errors.Is(err, store.ErrBusy) {

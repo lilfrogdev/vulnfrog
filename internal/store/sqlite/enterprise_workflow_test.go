@@ -19,13 +19,7 @@ import (
 
 func openEnterpriseStore(t *testing.T) (*SQLiteStore, context.Context) {
 	t.Helper()
-	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "enterprise.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s, ctx
+	return newTestStore(t), context.Background()
 }
 
 func seedEnterpriseWorkspace(t *testing.T, s *SQLiteStore, workspaceID string) {

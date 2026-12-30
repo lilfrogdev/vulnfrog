@@ -159,6 +159,7 @@ func (h *k8sFakeHub) snapshot() ([]api.K8sEvaluateRequest, []string, []string) {
 }
 
 func TestK8sScanCLIJSONTableFailOnAndHub(t *testing.T) {
+	t.Parallel()
 	cleanSnap := writeK8sOCIFile(t, "snapshot.json", k8sCleanSnapshotJSON)
 	cleanAudit := writeK8sOCIFile(t, "audit.jsonl", k8sCleanAuditLog)
 	dangerSnap := writeK8sOCIFile(t, "danger-snapshot.json", k8sDangerousSnapshotJSON)
@@ -262,6 +263,7 @@ func TestK8sScanCLIJSONTableFailOnAndHub(t *testing.T) {
 }
 
 func TestK8sAuditCLIStdinAndFailOn(t *testing.T) {
+	t.Parallel()
 	code, out, errOut := runK8sOCICLI(t, k8sDangerousAuditLog+"\n", "k8s", "audit", "--file", "-", "--json")
 	if code != 1 {
 		t.Fatalf("audit exit=%d want 1 stderr=%s", code, errOut)
@@ -452,6 +454,7 @@ func (h *ociFakeHub) snapshot() ([]api.OCIScanRequest, []string) {
 }
 
 func TestOCIScanLocalLayoutBundleVEXAndExitCodes(t *testing.T) {
+	t.Parallel()
 	layoutDir := t.TempDir()
 	manifestDigest := writeK8sOCILayout(t, layoutDir, "example.local/app:1.0")
 	bundlePath := writeK8sOCIFile(t, "bundle.json", k8sOCIBundleJSON)
@@ -543,6 +546,7 @@ func TestOCIScanLocalLayoutBundleVEXAndExitCodes(t *testing.T) {
 }
 
 func TestOCIScanHubLayoutAndImageRef(t *testing.T) {
+	t.Parallel()
 	layoutDir := t.TempDir()
 	manifestDigest := writeK8sOCILayout(t, layoutDir, "example.local/app:1.0")
 	bundlePath := writeK8sOCIFile(t, "bundle.json", k8sOCIBundleJSON)
@@ -637,6 +641,7 @@ func TestOCIScanHubLayoutAndImageRef(t *testing.T) {
 }
 
 func TestK8sOCIClientClonesMinTimeout(t *testing.T) {
+	t.Parallel()
 	base := &http.Client{Timeout: 5 * time.Second}
 	c := newHubClient("https://hub.example.com", "test-key", base)
 	cloned := c.k8sOCIHTTPClient()
@@ -661,6 +666,7 @@ func TestK8sOCIClientClonesMinTimeout(t *testing.T) {
 }
 
 func TestOCIScanHubRejectsLocalOnlyFlags(t *testing.T) {
+	t.Parallel()
 	layoutDir := t.TempDir()
 	writeK8sOCILayout(t, layoutDir, "example.local/app:1.0")
 	bundlePath := writeK8sOCIFile(t, "bundle.json", k8sOCIBundleJSON)
@@ -688,6 +694,7 @@ func TestOCIScanHubRejectsLocalOnlyFlags(t *testing.T) {
 }
 
 func TestOCIScanHubLayoutPreservesExtractionPartialAndWarnings(t *testing.T) {
+	t.Parallel()
 	layoutDir := t.TempDir()
 	manifestDigest := writeK8sOCILayoutFiles(t, layoutDir, "example.local/app:1.0", []k8sOCITestFile{
 		{name: "etc/os-release", body: []byte("ID=ubuntu\nVERSION_ID=\"22.04\"\n")},
@@ -741,6 +748,7 @@ func TestOCIScanHubLayoutPreservesExtractionPartialAndWarnings(t *testing.T) {
 }
 
 func TestOCIScanHubLayoutEmptyInventorySkipsHub(t *testing.T) {
+	t.Parallel()
 	layoutDir := t.TempDir()
 	manifestDigest := writeK8sOCILayoutFiles(t, layoutDir, "example.local/empty:1.0", []k8sOCITestFile{
 		{name: "etc/os-release", body: []byte("ID=ubuntu\nVERSION_ID=\"22.04\"\n")},
@@ -774,6 +782,7 @@ func TestOCIScanHubLayoutEmptyInventorySkipsHub(t *testing.T) {
 }
 
 func TestK8sAuditCLIMalformedReportsIncomplete(t *testing.T) {
+	t.Parallel()
 	malformed := writeK8sOCIFile(t, "malformed-audit.jsonl", "not json\n{broken}\n")
 	code, out, errOut := runK8sOCICLI(t, "", "k8s", "audit", "--file", malformed, "--fail-on-unknown", "--json")
 	if code != 4 {
@@ -810,6 +819,7 @@ func TestK8sAuditCLIMalformedReportsIncomplete(t *testing.T) {
 }
 
 func TestK8sScanInvalidKubeconfigExitCodeAndSanitizedDiagnostics(t *testing.T) {
+	t.Parallel()
 	badKubeconfig := writeK8sOCIFile(t, "bad-kubeconfig.yaml", "not: [valid\n")
 	code, _, errOut := runK8sOCICLI(t, "", "k8s", "scan", "--kubeconfig", badKubeconfig, "--json")
 	if code != 2 {
@@ -837,6 +847,7 @@ func TestK8sScanInvalidKubeconfigExitCodeAndSanitizedDiagnostics(t *testing.T) {
 }
 
 func TestK8sScanInvalidKubeconfigTLSExitCode(t *testing.T) {
+	t.Parallel()
 	invalidCert := base64.StdEncoding.EncodeToString([]byte("not a pem certificate"))
 	invalidKey := base64.StdEncoding.EncodeToString([]byte("not a private key"))
 	cases := []struct {
@@ -927,6 +938,7 @@ func writeK8sOCIDockerSaveArchive(t *testing.T, files []k8sOCITestFile) string {
 }
 
 func TestOCIScanLocalDockerSaveHonestMetadata(t *testing.T) {
+	t.Parallel()
 	tarPath := writeK8sOCIDockerSaveArchive(t, []k8sOCITestFile{
 		{name: "etc/os-release", body: []byte("ID=ubuntu\nVERSION_ID=\"22.04\"\n")},
 		{name: "var/lib/dpkg/status", body: []byte("Package: openssl\nStatus: install ok installed\nVersion: 1.0.1\nArchitecture: amd64\nOrigin: Ubuntu\n\n")},
@@ -981,6 +993,7 @@ func TestOCIScanLocalDockerSaveHonestMetadata(t *testing.T) {
 }
 
 func TestOCIScanLocalCorrelateContainers(t *testing.T) {
+	t.Parallel()
 	layoutDir := t.TempDir()
 	manifestDigest := writeK8sOCILayout(t, layoutDir, "example.local/app:1.0")
 	bundlePath := writeK8sOCIFile(t, "bundle.json", k8sOCIBundleJSON)
@@ -1074,6 +1087,7 @@ func TestOCIScanLocalCorrelateContainers(t *testing.T) {
 }
 
 func TestOCIScanHubCacheFlagsAndMetadataPreservation(t *testing.T) {
+	t.Parallel()
 	digest := "sha256:" + strings.Repeat("a", 64)
 	hubResp := oci.ScanReport{
 		Image:               oci.ImageMetadata{Reference: "example.local/app@" + digest, Digest: digest, OS: "linux", Arch: "amd64"},
@@ -1179,6 +1193,7 @@ func TestOCIScanHubCacheFlagsAndMetadataPreservation(t *testing.T) {
 }
 
 func TestOCIScanHubArchivePreservesLocalMetadata(t *testing.T) {
+	t.Parallel()
 	nonEmptyTar := writeK8sOCIDockerSaveArchive(t, []k8sOCITestFile{
 		{name: "etc/os-release", body: []byte("ID=ubuntu\nVERSION_ID=\"22.04\"\n")},
 		{name: "var/lib/dpkg/status", body: []byte("Package: openssl\nStatus: install ok installed\nVersion: 1.0.1\nArchitecture: amd64\nOrigin: Ubuntu\n\n")},
@@ -1232,6 +1247,7 @@ func TestOCIScanHubArchivePreservesLocalMetadata(t *testing.T) {
 }
 
 func TestK8sScanCLIGraphTruncationMarksIncomplete(t *testing.T) {
+	t.Parallel()
 	const podCount = 501
 	pods := make([]k8s.Pod, 0, podCount)
 	for i := 0; i < podCount; i++ {
