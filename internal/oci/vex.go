@@ -85,7 +85,11 @@ func ParseVEX(raw []byte) (*VEXDocument, error) {
 		}
 		var products []string
 		addProduct := func(product string) {
-			if len(products) < 4096 && product != "" && len(product) <= 2048 && strings.IndexFunc(product, unicode.IsControl) < 0 {
+			if strings.IndexFunc(product, unicode.IsControl) >= 0 {
+				return
+			}
+			product = strings.TrimSpace(product)
+			if len(products) < 4096 && product != "" && len(product) <= 2048 {
 				products = append(products, product)
 			}
 		}
@@ -251,7 +255,13 @@ func productMatchesDigest(product, digest string) bool {
 	if !ociDigestPattern.MatchString(digest) {
 		return false
 	}
+	if strings.IndexFunc(product, unicode.IsControl) >= 0 {
+		return false
+	}
 	product = strings.TrimSpace(product)
+	if len(product) == 0 || len(product) > 2048 {
+		return false
+	}
 	if strings.EqualFold(strings.TrimPrefix(product, "@"), digest) {
 		return true
 	}

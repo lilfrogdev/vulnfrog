@@ -425,19 +425,63 @@ type parsedPURL struct {
 
 func parseProductPURL(raw string) (parsedPURL, bool) {
 	value := strings.TrimSpace(raw)
-	if len(value) < 4 || !strings.EqualFold(value[:4], "pkg:") {
+	if len(value) < 4 || len(value) > 2048 || !strings.EqualFold(value[:4], "pkg:") {
 		return parsedPURL{}, false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return parsedPURL{}, false
+		}
 	}
 	body := value[4:]
 	subpath := ""
 	if idx := strings.IndexByte(body, '#'); idx >= 0 {
 		subpath = body[idx+1:]
 		body = body[:idx]
+		if subpath == "" || strings.HasPrefix(subpath, "/") || strings.HasSuffix(subpath, "/") {
+			return parsedPURL{}, false
+		}
+		for _, seg := range strings.Split(subpath, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return parsedPURL{}, false
+			}
+			dec, err := url.PathUnescape(seg)
+			if err != nil || dec == "" || dec == "." || dec == ".." || strings.Contains(dec, "/") {
+				return parsedPURL{}, false
+			}
+		}
 	}
 	qualifiers := ""
 	if idx := strings.IndexByte(body, '?'); idx >= 0 {
 		qualifiers = body[idx+1:]
 		body = body[:idx]
+		if qualifiers == "" || strings.HasPrefix(qualifiers, "&") || strings.HasSuffix(qualifiers, "&") || strings.Contains(qualifiers, "&&") {
+			return parsedPURL{}, false
+		}
+		seen := make(map[string]struct{})
+		for _, pair := range strings.Split(qualifiers, "&") {
+			key, val, ok := strings.Cut(pair, "=")
+			if !ok || key == "" || val == "" {
+				return parsedPURL{}, false
+			}
+			lowerKey := strings.ToLower(key)
+			for i := 0; i < len(lowerKey); i++ {
+				c := lowerKey[i]
+				if i == 0 && (c < 'a' || c > 'z') {
+					return parsedPURL{}, false
+				}
+				if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '.' && c != '-' && c != '_' {
+					return parsedPURL{}, false
+				}
+			}
+			if _, dup := seen[lowerKey]; dup {
+				return parsedPURL{}, false
+			}
+			seen[lowerKey] = struct{}{}
+			if _, err := url.QueryUnescape(val); err != nil {
+				return parsedPURL{}, false
+			}
+		}
 	}
 	slash := strings.IndexByte(body, '/')
 	if slash <= 0 || slash >= len(body)-1 {
@@ -452,8 +496,12 @@ func parseProductPURL(raw string) (parsedPURL, bool) {
 	version := ""
 	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
 		path = rest[:at]
-		ver, err := url.PathUnescape(rest[at+1:])
-		if err != nil {
+		verRaw := rest[at+1:]
+		if verRaw == "" || strings.Contains(verRaw, "/") {
+			return parsedPURL{}, false
+		}
+		ver, err := url.PathUnescape(verRaw)
+		if err != nil || ver == "" {
 			return parsedPURL{}, false
 		}
 		version = ver

@@ -14,7 +14,7 @@ func EntryHash(workspaceID string, seq int64, prevHash [32]byte, eventID string,
 	total := len(DomainSeparator) + 4 + len(workspaceID) + 8 + 32 + 4 + len(eventID) + 8 + 32
 	var stack [256]byte
 	var buf []byte
-	if total <= len(stack) {
+	if total <= len(stack) { //vfmutate:ignore equivalent stack-vs-heap buffer allocation threshold
 		buf = stack[:0]
 	} else {
 		buf = make([]byte, 0, total)
