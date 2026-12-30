@@ -123,9 +123,9 @@ func TestDualClockFreshness(t *testing.T) {
 	requireFail(t, res, "vf-dual-clock-freshness", "internal/analyzer/new.go", "time.Now")
 
 	ratchetRoot := t.TempDir()
-	writeFile(t, ratchetRoot, "internal/analyzer/analyzer.go", "package analyzer\nimport \"time\"\nfunc bad() [3]time.Time { return [3]time.Time{time.Now(), time.Now(), time.Now()} }\n")
+	writeFile(t, ratchetRoot, "internal/analyzer/analyzer.go", "package analyzer\nimport \"time\"\nfunc bad() [4]time.Time { return [4]time.Time{time.Now(), time.Now(), time.Now(), time.Now()} }\n")
 	res = runVfvet(t, ratchetRoot, nil, "-checks", "vf-dual-clock-freshness", "-skip-deps")
-	requireFail(t, res, "per-file ratchet max 2", "internal/analyzer/analyzer.go")
+	requireFail(t, res, "per-file ratchet max 3", "internal/analyzer/analyzer.go")
 
 	rawRoot := t.TempDir()
 	writeFile(t, rawRoot, "internal/cases/raw.go", "package cases\ntype Report struct { Status string; Authoritative bool }\ntype Facts struct { CollectorReports map[string]Report }\nfunc direct(f Facts) string { return f.CollectorReports[\"x\"].Status }\nfunc viaVar(f Facts) string { rep := f.CollectorReports[\"y\"]; return rep.Status }\nfunc viaRange(f Facts) bool { for _, rep := range f.CollectorReports { if rep.Authoritative { return true } }; return false }\n")

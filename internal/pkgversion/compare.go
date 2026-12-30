@@ -10,10 +10,25 @@ import (
 const maxVersionStringLength = 512
 
 func NormalizeEcosystem(ecosystem string) string {
-	value := strings.ToLower(strings.TrimSpace(ecosystem))
-	if idx := strings.IndexByte(value, ':'); idx >= 0 {
-		value = strings.TrimSpace(value[:idx])
+	raw := strings.TrimSpace(ecosystem)
+	if idx := strings.IndexByte(raw, ':'); idx >= 0 {
+		raw = strings.TrimSpace(raw[:idx])
 	}
+	switch raw {
+	case "", "linux", "ubuntu", "debian", "alpine", "rhel", "oracle", "centos", "rocky", "almalinux", "fedora", "amazon", "suse", "opensuse", "pypi", "go", "npm":
+		return raw
+	case "Linux":
+		return "linux"
+	case "Ubuntu":
+		return "ubuntu"
+	case "Debian":
+		return "debian"
+	case "Alpine":
+		return "alpine"
+	case "Red Hat":
+		return "rhel"
+	}
+	value := strings.ToLower(raw)
 	switch value {
 	case "red hat", "redhat", "red-hat", "rhel", "ubi":
 		return "rhel"

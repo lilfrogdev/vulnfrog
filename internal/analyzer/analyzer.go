@@ -6365,23 +6365,38 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 	}
 	if len(vulnsByPackage) > 0 || (hasOSVReport && len(osvReport.PerPackage) > 0) {
 		reachIdx = newReachabilityIndexWithFirewall(facts, idx.fwIdx)
-		type pkgKeyEntry struct {
-			key string
-			pkg models.PackageInfo
-		}
-		packages := make(map[string][]models.PackageInfo, len(facts.Packages)+len(queryPackages))
-		packagesSeen := make(map[pkgKeyEntry]struct{}, len(facts.Packages)+len(queryPackages))
+		type pkgNameVerKey struct{ name, version string }
+		packages := make(map[string][]models.PackageInfo, len(facts.Packages))
 		rawPackagesByKey := make(map[string][]models.PackageInfo, len(facts.Packages))
+		rawByNameVer := make(map[pkgNameVerKey][]models.PackageInfo, len(facts.Packages))
+		factsKeys := make([]string, len(facts.Packages))
 		queryEcosystemsByKey := make(map[string]string, len(queryPackages))
 		var fallbackThirdPartyEco map[string]string
-		for _, pkg := range facts.Packages {
+		for i, pkg := range facts.Packages {
 			key := pkgKey(pkg)
-			packages[key] = append(packages[key], pkg)
-			packagesSeen[pkgKeyEntry{key, pkg}] = struct{}{}
-			rawPackagesByKey[key] = append(rawPackagesByKey[key], pkg)
+			factsKeys[i] = key
+			nv := pkgNameVerKey{pkg.Name, pkg.Version}
+			if existing := packages[key]; existing == nil {
+				packages[key] = facts.Packages[i : i+1 : i+1]
+			} else {
+				packages[key] = append(existing, pkg)
+			}
+			if existing := rawPackagesByKey[key]; existing == nil {
+				rawPackagesByKey[key] = facts.Packages[i : i+1 : i+1]
+				rawByNameVer[nv] = facts.Packages[i : i+1 : i+1]
+			} else {
+				updated := append(existing, pkg)
+				rawPackagesByKey[key] = updated
+				rawByNameVer[nv] = updated
+			}
 		}
-		for _, pkg := range queryPackages {
-			key := pkgKey(pkg)
+		for i, pkg := range queryPackages {
+			var key string
+			if i < len(facts.Packages) && facts.Packages[i].Name == pkg.Name && facts.Packages[i].Version == pkg.Version {
+				key = factsKeys[i]
+			} else {
+				key = pkgKey(pkg)
+			}
 			if osvQueryEligible(pkg) {
 				if _, ok := queryEcosystemsByKey[key]; !ok {
 					queryEcosystemsByKey[key] = osvEcosystem(pkg)
@@ -6395,19 +6410,19 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			if runningResolved && runningKernelEligible && key == canonicalRunningKey &&
 				osvQueryEligible(pkg) && strings.EqualFold(osvEcosystem(pkg), osvEcosystem(runningPkg)) {
 				packages[key] = []models.PackageInfo{runningPkg}
-				packagesSeen[pkgKeyEntry{key, runningPkg}] = struct{}{}
 				continue
 			}
 			if kernelposture.IsKernelImagePackage(pkg) {
 				if len(packages[key]) == 0 {
-					packages[key] = []models.PackageInfo{pkg}
-					packagesSeen[pkgKeyEntry{key, pkg}] = struct{}{}
+					packages[key] = queryPackages[i : i+1 : i+1]
 				}
 				continue
 			}
-			if _, dup := packagesSeen[pkgKeyEntry{key, pkg}]; !dup {
-				packagesSeen[pkgKeyEntry{key, pkg}] = struct{}{}
-				packages[key] = append(packages[key], pkg)
+			existing := packages[key]
+			if existing == nil {
+				packages[key] = queryPackages[i : i+1 : i+1]
+			} else if !slices.Contains(existing, pkg) {
+				packages[key] = append(existing, pkg)
 			}
 		}
 		type cveEvalTarget struct {
@@ -6524,7 +6539,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				if norm == "" {
 					norm = rawEco
 				}
-				return strings.ToLower(norm)
+				return lowerEcoFast(norm)
 			}
 			canonOutcomePkgKey := func(name, version, rawEco string) string {
 				normEco := ""
@@ -6533,13 +6548,23 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				}
 				return name + "@" + canonicalVersionForCarry(version, normEco)
 			}
-			// Pre-index eligible raw, query, and deduplicated packages by exact and canonical (key, eco[, arch]) so matching runs in O(N).
-			rawByEco := make(map[ecoKey][]models.PackageInfo)
-			rawByEcoArch := make(map[ecoArchKey][]models.PackageInfo)
-			rawByCanonEco := make(map[ecoKey][]models.PackageInfo)
-			rawByCanonEcoArch := make(map[ecoArchKey][]models.PackageInfo)
-			for key, rawList := range rawPackagesByKey {
-				for _, cand := range rawList {
+			// Match exact (key, eco, arch) directly against existing per-key slices without building full-host maps.
+			var (
+				queryByKey          map[string][]models.PackageInfo
+				rawByCanonEco       map[ecoKey][]models.PackageInfo
+				rawByCanonEcoArch   map[ecoArchKey][]models.PackageInfo
+				queryByCanonEco     map[ecoKey][]models.PackageInfo
+				queryByCanonEcoArch map[ecoArchKey][]models.PackageInfo
+				pkgByCanonEco       map[ecoKey][]models.PackageInfo
+				pkgByCanonEcoArch   map[ecoArchKey][]models.PackageInfo
+				canonIdxReady       bool
+			)
+			matchRawExact := func(name, version, ecoLower, arch string, requireArch bool) []models.PackageInfo {
+				rawList := rawByNameVer[pkgNameVerKey{name, version}]
+				if len(rawList) == 0 {
+					return nil
+				}
+				matchCand := func(cand models.PackageInfo) bool {
 					normCand := cand
 					if models.IsThirdPartyDebPackage(normCand) {
 						normCand.Ecosystem = models.EcosystemThirdParty
@@ -6549,77 +6574,175 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 						}
 					}
 					if !osvQueryEligible(normCand) {
-						continue
+						return false
 					}
-					archLower := purl.CanonicalArch(cand.Arch)
-					normEcoStr := osvEcosystem(normCand)
-					normEco := strings.ToLower(strings.TrimSpace(normEcoStr))
-					rawEco := strings.ToLower(strings.TrimSpace(cand.Ecosystem))
-					addRaw := func(ecoLower string) {
-						rawByEco[ecoKey{key, ecoLower}] = append(rawByEco[ecoKey{key, ecoLower}], cand)
-						rawByEcoArch[ecoArchKey{key, ecoLower, archLower}] = append(rawByEcoArch[ecoArchKey{key, ecoLower, archLower}], cand)
+					if requireArch && purl.CanonicalArch(cand.Arch) != arch {
+						return false
 					}
-					addRaw("")
-					if normEco != "" {
-						addRaw(normEco)
+					if ecoLower == "" {
+						return true
+					}
+					if lowerEcoFast(strings.TrimSpace(osvEcosystem(normCand))) == ecoLower {
+						return true
+					}
+					if rawEco := lowerEcoFast(strings.TrimSpace(cand.Ecosystem)); rawEco != "" && rawEco == ecoLower {
+						return true
+					}
+					return false
+				}
+				if len(rawList) == 1 {
+					if matchCand(rawList[0]) {
+						return rawList
+					}
+					return nil
+				}
+				var out []models.PackageInfo
+				for _, cand := range rawList {
+					if matchCand(cand) {
+						out = append(out, cand)
+					}
+				}
+				return out
+			}
+			matchQueryExact := func(key, ecoLower, arch string, requireArch bool) []models.PackageInfo {
+				if queryByKey == nil {
+					queryByKey = make(map[string][]models.PackageInfo, len(queryPackages))
+					for i, qp := range queryPackages {
+						if !osvQueryEligible(qp) && !strings.EqualFold(strings.TrimSpace(qp.Ecosystem), models.EcosystemThirdParty) {
+							continue
+						}
+						qk := pkgKey(qp)
+						if existing := queryByKey[qk]; existing == nil {
+							queryByKey[qk] = queryPackages[i : i+1 : i+1]
+						} else {
+							queryByKey[qk] = append(existing, qp)
+						}
+					}
+				}
+				list := queryByKey[key]
+				if len(list) == 0 {
+					return nil
+				}
+				matchCand := func(qp models.PackageInfo) bool {
+					if requireArch && purl.CanonicalArch(qp.Arch) != arch {
+						return false
+					}
+					return lowerEcoFast(strings.TrimSpace(osvEcosystem(qp))) == ecoLower
+				}
+				if len(list) == 1 {
+					if matchCand(list[0]) {
+						return list
+					}
+					return nil
+				}
+				var out []models.PackageInfo
+				for _, qp := range list {
+					if matchCand(qp) {
+						out = append(out, qp)
+					}
+				}
+				return out
+			}
+			matchPkgExact := func(key, ecoLower, arch string, requireArch bool) []models.PackageInfo {
+				list := packages[key]
+				if len(list) == 0 || ecoLower == "" {
+					return nil
+				}
+				matchCand := func(cand models.PackageInfo) bool {
+					if !osvQueryEligible(cand) {
+						return false
+					}
+					if requireArch && purl.CanonicalArch(cand.Arch) != arch {
+						return false
+					}
+					if lowerEcoFast(strings.TrimSpace(osvEcosystem(cand))) == ecoLower {
+						return true
+					}
+					if rawEco := lowerEcoFast(strings.TrimSpace(cand.Ecosystem)); rawEco != "" && rawEco == ecoLower {
+						return true
+					}
+					return false
+				}
+				if len(list) == 1 {
+					if matchCand(list[0]) {
+						return list
+					}
+					return nil
+				}
+				var out []models.PackageInfo
+				for _, cand := range list {
+					if matchCand(cand) {
+						out = append(out, cand)
+					}
+				}
+				return out
+			}
+			ensureCanonOutcomeIndexes := func() {
+				if canonIdxReady {
+					return
+				}
+				canonIdxReady = true
+				rawByCanonEco = make(map[ecoKey][]models.PackageInfo, len(rawPackagesByKey))
+				rawByCanonEcoArch = make(map[ecoArchKey][]models.PackageInfo, len(rawPackagesByKey))
+				for _, rawList := range rawPackagesByKey {
+					for _, cand := range rawList {
+						normCand := cand
+						if models.IsThirdPartyDebPackage(normCand) {
+							normCand.Ecosystem = models.EcosystemThirdParty
+						} else if collHostDistro != "" || collHostVer != "" {
+							if normalized := normalizedPackageEcosystemForHost(normCand, collHostDistro, collHostVer); normalized != "" {
+								normCand.Ecosystem = normalized
+							}
+						}
+						if !osvQueryEligible(normCand) {
+							continue
+						}
+						normEcoStr := osvEcosystem(normCand)
+						if strings.TrimSpace(normEcoStr) == "" {
+							continue
+						}
+						archLower := purl.CanonicalArch(cand.Arch)
 						ck := canonOutcomePkgKey(cand.Name, cand.Version, normEcoStr)
 						ce := canonOutcomeEco(normEcoStr)
 						rawByCanonEco[ecoKey{ck, ce}] = append(rawByCanonEco[ecoKey{ck, ce}], cand)
 						rawByCanonEcoArch[ecoArchKey{ck, ce, archLower}] = append(rawByCanonEcoArch[ecoArchKey{ck, ce, archLower}], cand)
 					}
-					if rawEco != "" && rawEco != normEco {
-						addRaw(rawEco)
-					}
 				}
-			}
-			queryByEco := make(map[ecoKey][]models.PackageInfo, len(queryPackages))
-			queryByEcoArch := make(map[ecoArchKey][]models.PackageInfo, len(queryPackages))
-			queryByCanonEco := make(map[ecoKey][]models.PackageInfo, len(queryPackages))
-			queryByCanonEcoArch := make(map[ecoArchKey][]models.PackageInfo, len(queryPackages))
-			for _, qp := range queryPackages {
-				if !osvQueryEligible(qp) && !strings.EqualFold(strings.TrimSpace(qp.Ecosystem), models.EcosystemThirdParty) {
-					continue
-				}
-				key := pkgKey(qp)
-				ecoStr := osvEcosystem(qp)
-				ecoLower := strings.ToLower(strings.TrimSpace(ecoStr))
-				archLower := purl.CanonicalArch(qp.Arch)
-				queryByEco[ecoKey{key, ecoLower}] = append(queryByEco[ecoKey{key, ecoLower}], qp)
-				queryByEcoArch[ecoArchKey{key, ecoLower, archLower}] = append(queryByEcoArch[ecoArchKey{key, ecoLower, archLower}], qp)
-				ck := canonOutcomePkgKey(qp.Name, qp.Version, ecoStr)
-				ce := canonOutcomeEco(ecoStr)
-				queryByCanonEco[ecoKey{ck, ce}] = append(queryByCanonEco[ecoKey{ck, ce}], qp)
-				queryByCanonEcoArch[ecoArchKey{ck, ce, archLower}] = append(queryByCanonEcoArch[ecoArchKey{ck, ce, archLower}], qp)
-			}
-			pkgByEco := make(map[ecoKey][]models.PackageInfo, len(packages))
-			pkgByEcoArch := make(map[ecoArchKey][]models.PackageInfo, len(packages))
-			pkgByCanonEco := make(map[ecoKey][]models.PackageInfo, len(packages))
-			pkgByCanonEcoArch := make(map[ecoArchKey][]models.PackageInfo, len(packages))
-			for key, pkgList := range packages {
-				for _, cand := range pkgList {
-					if !osvQueryEligible(cand) {
+				queryByCanonEco = make(map[ecoKey][]models.PackageInfo, len(queryPackages))
+				queryByCanonEcoArch = make(map[ecoArchKey][]models.PackageInfo, len(queryPackages))
+				for _, qp := range queryPackages {
+					if !osvQueryEligible(qp) && !strings.EqualFold(strings.TrimSpace(qp.Ecosystem), models.EcosystemThirdParty) {
 						continue
 					}
-					archLower := purl.CanonicalArch(cand.Arch)
-					normEcoStr := osvEcosystem(cand)
-					normEco := strings.ToLower(strings.TrimSpace(normEcoStr))
-					rawEco := strings.ToLower(strings.TrimSpace(cand.Ecosystem))
-					if normEco != "" {
-						pkgByEco[ecoKey{key, normEco}] = append(pkgByEco[ecoKey{key, normEco}], cand)
-						pkgByEcoArch[ecoArchKey{key, normEco, archLower}] = append(pkgByEcoArch[ecoArchKey{key, normEco, archLower}], cand)
+					ecoStr := osvEcosystem(qp)
+					archLower := purl.CanonicalArch(qp.Arch)
+					ck := canonOutcomePkgKey(qp.Name, qp.Version, ecoStr)
+					ce := canonOutcomeEco(ecoStr)
+					queryByCanonEco[ecoKey{ck, ce}] = append(queryByCanonEco[ecoKey{ck, ce}], qp)
+					queryByCanonEcoArch[ecoArchKey{ck, ce, archLower}] = append(queryByCanonEcoArch[ecoArchKey{ck, ce, archLower}], qp)
+				}
+				pkgByCanonEco = make(map[ecoKey][]models.PackageInfo, len(packages))
+				pkgByCanonEcoArch = make(map[ecoArchKey][]models.PackageInfo, len(packages))
+				for _, pkgList := range packages {
+					for _, cand := range pkgList {
+						if !osvQueryEligible(cand) {
+							continue
+						}
+						normEcoStr := osvEcosystem(cand)
+						if strings.TrimSpace(normEcoStr) == "" {
+							continue
+						}
+						archLower := purl.CanonicalArch(cand.Arch)
 						ck := canonOutcomePkgKey(cand.Name, cand.Version, normEcoStr)
 						ce := canonOutcomeEco(normEcoStr)
 						pkgByCanonEco[ecoKey{ck, ce}] = append(pkgByCanonEco[ecoKey{ck, ce}], cand)
 						pkgByCanonEcoArch[ecoArchKey{ck, ce, archLower}] = append(pkgByCanonEcoArch[ecoArchKey{ck, ce, archLower}], cand)
 					}
-					if rawEco != "" && rawEco != normEco {
-						pkgByEco[ecoKey{key, rawEco}] = append(pkgByEco[ecoKey{key, rawEco}], cand)
-						pkgByEcoArch[ecoArchKey{key, rawEco, archLower}] = append(pkgByEcoArch[ecoArchKey{key, rawEco, archLower}], cand)
-					}
 				}
 			}
 			type coveredInvTuple struct {
-				key        string
+				name       string
+				version    string
 				canonEco   string
 				arch       string
 				thirdParty bool
@@ -6635,15 +6758,16 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					}
 				}
 				return coveredInvTuple{
-					key:        pkgKey(cand),
+					name:       cand.Name,
+					version:    cand.Version,
 					canonEco:   canonOutcomeEco(osvEcosystem(normCand)),
 					arch:       purl.CanonicalArch(cand.Arch),
 					thirdParty: tp,
 				}
 			}
-			grouped := make(map[ecoKey]*cveEvalTarget, len(osvReport.PerPackage))
-			groupedVulns := make(map[ecoKey]*vulnSliceBuilder, len(osvReport.PerPackage))
-			installedSeenByEco := make(map[ecoKey]map[models.PackageInfo]struct{}, len(osvReport.PerPackage))
+			grouped := make(map[ecoKey]*cveEvalTarget, len(vulnsByPackage))
+			groupedVulns := make(map[ecoKey]*vulnSliceBuilder, len(vulnsByPackage))
+			installedSeenByEco := make(map[ecoKey]map[models.PackageInfo]struct{}, len(vulnsByPackage))
 			coveredSourceKeys := make(map[string]struct{})
 			coveredInv := make(map[coveredInvTuple]struct{}, len(osvReport.PerPackage))
 			canonMatchedVulnIDsByRawKey := make(map[string]map[string]struct{})
@@ -6678,37 +6802,70 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					}
 					continue
 				}
-				rawKey := outcome.Name + "@" + outcome.Version
-				key := rawKey
+				rawKey := ""
+				getRawKey := func() string {
+					if rawKey == "" {
+						rawKey = outcome.Name + "@" + outcome.Version
+					}
+					return rawKey
+				}
+				key := ""
+				keyName := outcome.Name
+				keyVer := outcome.Version
+				getKey := func() string {
+					if key == "" {
+						key = getRawKey()
+					}
+					return key
+				}
 				eco := NormalizeOutcomeEcosystemForHost(strings.TrimSpace(outcome.Ecosystem), host, facts)
 				arch := purl.CanonicalArch(outcome.Arch)
-				outCanonEco := canonOutcomeEco(eco)
-				outCanonKey := canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
-				usedSourceAlias := false
-				matchedSourceKey := rawKey
-				if sk, aliasPkg, ok := ResolveKernelSourceAlias(kernelSourceAlias, outcome.Name, outcome.Version, eco); ok &&
-					(eco != "" || !HasBlankEcoSourceConflict(facts.Packages, aliasPkg, host, facts, outcome.Name, outcome.Version, arch)) &&
-					(purl.CanonicalArch(aliasPkg.Arch) == arch ||
-						(arch == "" && ((eco == "" && len(rawPackagesByKey[rawKey]) == 0) ||
-							(eco != "" && len(rawByEco[ecoKey{rawKey, strings.ToLower(eco)}]) == 0 &&
-								(outCanonEco == "" || len(rawByCanonEco[ecoKey{outCanonKey, outCanonEco}]) == 0))))) {
-					matchedSourceKey = sk
-					key = pkgKey(aliasPkg)
-					eco = osvEcosystem(aliasPkg)
+				outCanonEco := ""
+				outCanonKey := ""
+				if eco != "" {
 					outCanonEco = canonOutcomeEco(eco)
-					outCanonKey = canonOutcomePkgKey(aliasPkg.Name, aliasPkg.Version, eco)
-					if arch == "" {
-						arch = purl.CanonicalArch(aliasPkg.Arch)
-					}
-					usedSourceAlias = true
 				}
-				ecoLower := strings.ToLower(eco)
-				ek := ecoKey{key, ecoLower}
-				canonEK := ecoKey{outCanonKey, outCanonEco}
+				usedSourceAlias := false
+				matchedSourceKey := ""
+				if len(kernelSourceAlias) > 0 {
+					rk := getRawKey()
+					matchedSourceKey = rk
+					if sk, aliasPkg, ok := ResolveKernelSourceAlias(kernelSourceAlias, outcome.Name, outcome.Version, eco); ok &&
+						(eco != "" || !HasBlankEcoSourceConflict(facts.Packages, aliasPkg, host, facts, outcome.Name, outcome.Version, arch)) {
+						aliasOK := purl.CanonicalArch(aliasPkg.Arch) == arch
+						if !aliasOK && arch == "" {
+							if eco == "" {
+								aliasOK = len(rawByNameVer[pkgNameVerKey{outcome.Name, outcome.Version}]) == 0
+							} else if len(matchRawExact(outcome.Name, outcome.Version, lowerEcoFast(eco), "", false)) == 0 {
+								if outCanonEco == "" {
+									aliasOK = true
+								} else {
+									ensureCanonOutcomeIndexes()
+									outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+									aliasOK = len(rawByCanonEco[ecoKey{outCanonKey, outCanonEco}]) == 0
+								}
+							}
+						}
+						if aliasOK {
+							matchedSourceKey = sk
+							key = pkgKey(aliasPkg)
+							keyName = aliasPkg.Name
+							keyVer = aliasPkg.Version
+							eco = osvEcosystem(aliasPkg)
+							outCanonEco = canonOutcomeEco(eco)
+							outCanonKey = canonOutcomePkgKey(aliasPkg.Name, aliasPkg.Version, eco)
+							if arch == "" {
+								arch = purl.CanonicalArch(aliasPkg.Arch)
+							}
+							usedSourceAlias = true
+						}
+					}
+				}
+				ecoLower := lowerEcoFast(eco)
 				var matched []models.PackageInfo
 				if eco == "" && !usedSourceAlias {
 					if blankEcoMatcher == nil {
-						cands := append([]models.PackageInfo(nil), facts.Packages...)
+						cands := facts.Packages
 						if runningResolved && runningKernelEligible {
 							hasRun := false
 							for _, fp := range cands {
@@ -6718,68 +6875,104 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 								}
 							}
 							if !hasRun {
-								cands = append(cands, runningPkg)
+								cands = append(append([]models.PackageInfo(nil), facts.Packages...), runningPkg)
 							}
 						}
 						blankEcoMatcher = NewBlankEcosystemMatcher(cands, kernelSourceAlias, host, facts)
 					}
 					matched = blankEcoMatcher.Match(outcome.Name, outcome.Version, arch)
 				} else if runningResolved && runningKernelEligible &&
-					(key == canonicalRunningKey || (outCanonEco != "" && outCanonKey == canonOutcomePkgKey(runningPkg.Name, runningPkg.Version, osvEcosystem(runningPkg)))) &&
+					(getKey() == canonicalRunningKey || (outCanonEco != "" && canonOutcomePkgKey(outcome.Name, outcome.Version, eco) == canonOutcomePkgKey(runningPkg.Name, runningPkg.Version, osvEcosystem(runningPkg)))) &&
 					(eco == "" || canonOutcomeEco(osvEcosystem(runningPkg)) == outCanonEco) &&
 					(arch == "" || purl.CanonicalArch(runningPkg.Arch) == arch) {
 					matched = []models.PackageInfo{runningPkg}
 				} else if arch != "" {
-					matched = rawByEcoArch[ecoArchKey{key, ecoLower, arch}]
+					matched = matchRawExact(keyName, keyVer, ecoLower, arch, true)
 					if len(matched) == 0 && outCanonEco != "" {
+						ensureCanonOutcomeIndexes()
+						if outCanonKey == "" {
+							outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+						}
 						matched = rawByCanonEcoArch[ecoArchKey{outCanonKey, outCanonEco, arch}]
 					}
 					if len(matched) == 0 {
-						matched = queryByEcoArch[ecoArchKey{key, ecoLower, arch}]
+						matched = matchQueryExact(getKey(), ecoLower, arch, true)
 					}
 					if len(matched) == 0 && outCanonEco != "" {
+						ensureCanonOutcomeIndexes()
+						if outCanonKey == "" {
+							outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+						}
 						matched = queryByCanonEcoArch[ecoArchKey{outCanonKey, outCanonEco, arch}]
 					}
 					if len(matched) == 0 {
-						matched = pkgByEcoArch[ecoArchKey{key, ecoLower, arch}]
+						matched = matchPkgExact(getKey(), ecoLower, arch, true)
 					}
 					if len(matched) == 0 && outCanonEco != "" {
+						ensureCanonOutcomeIndexes()
+						if outCanonKey == "" {
+							outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+						}
 						matched = pkgByCanonEcoArch[ecoArchKey{outCanonKey, outCanonEco, arch}]
 					}
 				} else {
-					matched = rawByEcoArch[ecoArchKey{key, ecoLower, ""}]
+					matched = matchRawExact(keyName, keyVer, ecoLower, "", true)
 					if len(matched) == 0 && outCanonEco != "" {
+						ensureCanonOutcomeIndexes()
+						if outCanonKey == "" {
+							outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+						}
 						matched = rawByCanonEcoArch[ecoArchKey{outCanonKey, outCanonEco, ""}]
 					}
 					if len(matched) == 0 {
-						matched = rawByEco[ek]
+						matched = matchRawExact(keyName, keyVer, ecoLower, "", false)
 					}
 					if len(matched) == 0 && outCanonEco != "" {
-						matched = rawByCanonEco[canonEK]
+						ensureCanonOutcomeIndexes()
+						if outCanonKey == "" {
+							outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+						}
+						matched = rawByCanonEco[ecoKey{outCanonKey, outCanonEco}]
 					}
 					if len(matched) == 0 {
-						matched = queryByEcoArch[ecoArchKey{key, ecoLower, ""}]
+						matched = matchQueryExact(getKey(), ecoLower, "", true)
 					}
 					if len(matched) == 0 && outCanonEco != "" {
+						ensureCanonOutcomeIndexes()
+						if outCanonKey == "" {
+							outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+						}
 						matched = queryByCanonEcoArch[ecoArchKey{outCanonKey, outCanonEco, ""}]
 					}
 					if len(matched) == 0 {
-						matched = queryByEco[ek]
+						matched = matchQueryExact(getKey(), ecoLower, "", false)
 					}
 					if len(matched) == 0 && outCanonEco != "" {
-						matched = queryByCanonEco[canonEK]
+						ensureCanonOutcomeIndexes()
+						if outCanonKey == "" {
+							outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+						}
+						matched = queryByCanonEco[ecoKey{outCanonKey, outCanonEco}]
 					}
 					if len(matched) == 0 {
-						matched = pkgByEcoArch[ecoArchKey{key, ecoLower, ""}]
+						matched = matchPkgExact(getKey(), ecoLower, "", true)
 					}
 					if len(matched) == 0 && outCanonEco != "" {
+						ensureCanonOutcomeIndexes()
+						if outCanonKey == "" {
+							outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+						}
 						matched = pkgByCanonEcoArch[ecoArchKey{outCanonKey, outCanonEco, ""}]
 					}
 					if len(matched) == 0 {
-						matched = pkgByEco[ek]
+						matched = matchPkgExact(getKey(), ecoLower, "", false)
 					}
 					if len(matched) == 0 && outCanonEco != "" {
-						matched = pkgByCanonEco[canonEK]
+						ensureCanonOutcomeIndexes()
+						if outCanonKey == "" {
+							outCanonKey = canonOutcomePkgKey(outcome.Name, outcome.Version, eco)
+						}
+						matched = pkgByCanonEco[ecoKey{outCanonKey, outCanonEco}]
 					}
 				}
 				if len(matched) == 0 {
@@ -6791,12 +6984,13 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					continue
 				}
 				if usedSourceAlias {
+					rk := getRawKey()
 					coveredSourceKeys[matchedSourceKey] = struct{}{}
-					if rawKey == matchedSourceKey {
-						coveredSourceKeys[rawKey] = struct{}{}
-					} else if ap, hasRaw := kernelSourceAlias[rawKey]; hasRaw &&
+					if rk == matchedSourceKey {
+						coveredSourceKeys[rk] = struct{}{}
+					} else if ap, hasRaw := kernelSourceAlias[rk]; hasRaw &&
 						(outCanonEco == "" || canonOutcomeEco(osvEcosystem(ap)) == outCanonEco) {
-						coveredSourceKeys[rawKey] = struct{}{}
+						coveredSourceKeys[rk] = struct{}{}
 					}
 				} else {
 					for _, cand := range matched {
@@ -6816,7 +7010,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					}
 				}
 				recordOutcomeIDs(outcome.Name, outcome.Version, eco, outcome.Vulns, matchedRPM)
-				if usedSourceAlias && matchedSourceKey != rawKey {
+				if usedSourceAlias && matchedSourceKey != getRawKey() {
 					if sn, sv, ok := splitPkgKey(matchedSourceKey); ok {
 						recordOutcomeIDs(sn, sv, eco, outcome.Vulns, matchedRPM)
 					}
@@ -6887,26 +7081,32 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				}
 				return filtered
 			}
-			rpmCanonAllRPM := make(map[string]bool, len(packages)+len(kernelSourceAlias))
-			rpmCanonSeen := make(map[string]bool, len(packages)+len(kernelSourceAlias))
-			recordRPMCanon := func(pk string, isRPM bool) {
-				if kn, kv, ok := splitPkgKey(pk); ok {
-					rk := kn + "@" + strings.TrimPrefix(strings.TrimSpace(kv), "0:")
-					if !rpmCanonSeen[rk] {
-						rpmCanonSeen[rk] = true
-						rpmCanonAllRPM[rk] = isRPM
-					} else if !isRPM {
-						rpmCanonAllRPM[rk] = false
+			var rpmCanonAllRPM map[string]bool
+			ensureRPMCanon := func() {
+				if rpmCanonAllRPM != nil {
+					return
+				}
+				rpmCanonAllRPM = make(map[string]bool, len(packages)+len(kernelSourceAlias))
+				rpmCanonSeen := make(map[string]bool, len(packages)+len(kernelSourceAlias))
+				recordRPMCanon := func(pk string, isRPM bool) {
+					if kn, kv, ok := splitPkgKey(pk); ok {
+						rk := kn + "@" + strings.TrimPrefix(strings.TrimSpace(kv), "0:")
+						if !rpmCanonSeen[rk] {
+							rpmCanonSeen[rk] = true
+							rpmCanonAllRPM[rk] = isRPM
+						} else if !isRPM {
+							rpmCanonAllRPM[rk] = false
+						}
 					}
 				}
-			}
-			for pk, cands := range packages {
-				for _, cand := range cands {
-					recordRPMCanon(pk, IsRPMEcosystem(osvEcosystem(cand)))
+				for pk, cands := range packages {
+					for _, cand := range cands {
+						recordRPMCanon(pk, IsRPMEcosystem(osvEcosystem(cand)))
+					}
 				}
-			}
-			for sk, ap := range kernelSourceAlias {
-				recordRPMCanon(sk, IsRPMEcosystem(osvEcosystem(ap)))
+				for sk, ap := range kernelSourceAlias {
+					recordRPMCanon(sk, IsRPMEcosystem(osvEcosystem(ap)))
+				}
 			}
 			keyAllRPM := func(key string) bool {
 				if ap, ok := kernelSourceAlias[key]; ok {
@@ -6920,6 +7120,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				cands := packages[key]
 				if len(cands) == 0 {
 					if kn, kv, ok := splitPkgKey(key); ok {
+						ensureRPMCanon()
 						return rpmCanonAllRPM[kn+"@"+strings.TrimPrefix(strings.TrimSpace(kv), "0:")]
 					}
 					return false
@@ -9414,17 +9615,30 @@ func vulnIDs(vulns []Vulnerability) []string {
 }
 
 func ApplySuppressions(findings []models.Finding, hostID string, suppressions []models.Suppression, now time.Time) {
-	hostSup := map[string]int{}
-	wildcardSup := map[string]int{}
+	if len(suppressions) == 0 {
+		for i := range findings {
+			findings[i].Status = models.FindingStatusOpen
+			findings[i].Suppression = nil
+		}
+		return
+	}
+	var hostSup map[string]int
+	var wildcardSup map[string]int
 	for i := len(suppressions) - 1; i >= 0; i-- {
 		s := suppressions[i]
 		if s.ExpiresAt != nil && !s.ExpiresAt.After(now) {
 			continue
 		}
 		if s.HostID == "" {
+			if wildcardSup == nil {
+				wildcardSup = make(map[string]int)
+			}
 			wildcardSup[s.Fingerprint] = i
 		} else if s.HostID == hostID {
-			hostSup[hostID+"\x00"+s.Fingerprint] = i
+			if hostSup == nil {
+				hostSup = make(map[string]int, len(suppressions))
+			}
+			hostSup[s.Fingerprint] = i
 		}
 	}
 	for i := range findings {
@@ -9432,7 +9646,7 @@ func ApplySuppressions(findings []models.Finding, hostID string, suppressions []
 		f.Status = models.FindingStatusOpen
 		f.Suppression = nil
 		j, ok := wildcardSup[f.Fingerprint]
-		if k, found := hostSup[hostID+"\x00"+f.Fingerprint]; found && (!ok || k < j) {
+		if k, found := hostSup[f.Fingerprint]; found && (!ok || k < j) {
 			j, ok = k, true
 		}
 		if ok {
@@ -10120,6 +10334,7 @@ type blankEcoIndexedCand struct {
 	canonVer   string
 	archLower  string
 	thirdParty bool
+	bufIdx     int
 }
 
 type blankEcoAliasEntry struct {
@@ -10138,6 +10353,7 @@ type blankEcoNameVerKey struct {
 
 // BlankEcosystemMatcher pre-indexes package inventory by (name, canonical version) so blank-ecosystem outcome resolution runs in O(1) time.
 type BlankEcosystemMatcher struct {
+	pkgBuf              []models.PackageInfo
 	byNameVerExact      map[blankEcoNameVerKey][]blankEcoIndexedCand
 	byNameVerRPM        map[blankEcoNameVerKey][]blankEcoIndexedCand
 	aliasByNameVerExact map[blankEcoNameVerKey][]blankEcoAliasEntry
@@ -10165,10 +10381,12 @@ func NewBlankEcosystemMatcher(candidates []models.PackageInfo, kernelSourceAlias
 		}
 		return candEco, canonEco, tp
 	}
+	exactBuf := make([]blankEcoIndexedCand, 0, len(candidates))
 	m := &BlankEcosystemMatcher{
+		pkgBuf:         candidates,
 		byNameVerExact: make(map[blankEcoNameVerKey][]blankEcoIndexedCand, len(candidates)),
 	}
-	for _, cand := range candidates {
+	for i, cand := range candidates {
 		name := strings.TrimSpace(cand.Name)
 		ver := strings.TrimSpace(cand.Version)
 		if name == "" || ver == "" || isLinuxMetaSource(cand.Source) {
@@ -10182,6 +10400,7 @@ func NewBlankEcosystemMatcher(candidates []models.PackageInfo, kernelSourceAlias
 			canonVer:   canonicalVersionForCarry(ver, candEco),
 			archLower:  purl.CanonicalArch(cand.Arch),
 			thirdParty: tp,
+			bufIdx:     i,
 		}
 		if IsRPMEcosystem(candEco) {
 			if m.byNameVerRPM == nil {
@@ -10191,7 +10410,13 @@ func NewBlankEcosystemMatcher(candidates []models.PackageInfo, kernelSourceAlias
 			m.byNameVerRPM[k] = append(m.byNameVerRPM[k], entry)
 		} else {
 			k := blankEcoNameVerKey{name, ver}
-			m.byNameVerExact[k] = append(m.byNameVerExact[k], entry)
+			if existing := m.byNameVerExact[k]; existing == nil {
+				idx := len(exactBuf)
+				exactBuf = append(exactBuf, entry)
+				m.byNameVerExact[k] = exactBuf[idx : idx+1 : idx+1]
+			} else {
+				m.byNameVerExact[k] = append(existing, entry)
+			}
 		}
 	}
 	if len(kernelSourceAlias) > 0 {
@@ -10246,6 +10471,13 @@ func (m *BlankEcosystemMatcher) Match(name, version, arch string) []models.Packa
 		rpmCands = m.byNameVerRPM[blankEcoNameVerKey{name, strings.TrimPrefix(version, "0:")}]
 	}
 	if len(exactCands) == 0 && len(rpmCands) == 0 {
+		return nil
+	}
+	if len(exactCands) == 1 && len(rpmCands) == 0 && len(m.aliasByNameVerExact) == 0 && len(m.aliasByNameVerRPM) == 0 {
+		c := exactCands[0]
+		if archLower == "" || c.archLower == archLower {
+			return m.pkgBuf[c.bufIdx : c.bufIdx+1 : c.bufIdx+1]
+		}
 		return nil
 	}
 	var exactArchMatches, anyArchMatches []blankEcoIndexedCand

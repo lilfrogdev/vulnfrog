@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
 const offlineBundleMaxBytes = 64 << 20
@@ -39,6 +40,10 @@ type OfflineBundle struct {
 	byAliasRows      map[string][]int
 	byPackage        map[string][]int
 	byPackageEco     map[bundlePkgEcoKey][]int
+	byContains       map[string][]int
+	byContainsEco    map[bundlePkgEcoKey][]int
+	byAnchor         map[string][]int
+	byAnchorEco      map[bundlePkgEcoKey][]int
 	coveredEcoBases  map[string]struct{}
 	coveredEcoAnyRel map[string]struct{}
 	coveredEcoExact  map[string]struct{}
@@ -299,6 +304,10 @@ func (b *OfflineBundle) index() {
 	aliasPrimSeen := make(map[[2]string]struct{})
 	b.byPackage = make(map[string][]int)
 	b.byPackageEco = make(map[bundlePkgEcoKey][]int)
+	b.byContains = make(map[string][]int)
+	b.byContainsEco = make(map[bundlePkgEcoKey][]int)
+	b.byAnchor = make(map[string][]int)
+	b.byAnchorEco = make(map[bundlePkgEcoKey][]int)
 	b.coveredEcoBases = make(map[string]struct{})
 	b.coveredEcoAnyRel = make(map[string]struct{})
 	b.coveredEcoExact = make(map[string]struct{})
@@ -334,7 +343,16 @@ func (b *OfflineBundle) index() {
 			}
 
 			for j := 0; j+4 <= len(name); j++ {
-				add("contains:" + name[j:j+4])
+				gram := name[j : j+4]
+				ids := b.byContains[gram]
+				if len(ids) == 0 || ids[len(ids)-1] != i {
+					b.byContains[gram] = append(ids, i)
+				}
+				ek := bundlePkgEcoKey{key: gram, ecoHead: ecoHead}
+				eids := b.byContainsEco[ek]
+				if len(eids) == 0 || eids[len(eids)-1] != i {
+					b.byContainsEco[ek] = append(eids, i)
+				}
 			}
 		}
 		if id := normalizeBundleID(advisory.ID); id != "" {
@@ -348,15 +366,15 @@ func (b *OfflineBundle) index() {
 				continue
 			}
 			ecoHead, _ := osvEcosystemParts(affected.Ecosystem)
-			key := "anchor:" + b.rarestPackageGram(name)
-			ids := b.byPackage[key]
+			gram := b.rarestPackageGram(name)
+			ids := b.byAnchor[gram]
 			if len(ids) == 0 || ids[len(ids)-1] != i {
-				b.byPackage[key] = append(ids, i)
+				b.byAnchor[gram] = append(ids, i)
 			}
-			ek := bundlePkgEcoKey{key: key, ecoHead: ecoHead}
-			eids := b.byPackageEco[ek]
+			ek := bundlePkgEcoKey{key: gram, ecoHead: ecoHead}
+			eids := b.byAnchorEco[ek]
 			if len(eids) == 0 || eids[len(eids)-1] != i {
-				b.byPackageEco[ek] = append(eids, i)
+				b.byAnchorEco[ek] = append(eids, i)
 			}
 		}
 		primID := normalizeBundleID(advisory.ID)
@@ -566,10 +584,12 @@ func (b *OfflineBundle) lookupAdvisory(id string) (models.TriageAdvisory, bool) 
 
 func (b *OfflineBundle) rarestPackageGram(name string) string {
 	rarest := name[:4]
+	rarestLen := len(b.byContains[rarest])
 	for j := 1; j+4 <= len(name); j++ {
 		gram := name[j : j+4]
-		if len(b.byPackage["contains:"+gram]) < len(b.byPackage["contains:"+rarest]) {
+		if n := len(b.byContains[gram]); n < rarestLen {
 			rarest = gram
+			rarestLen = n
 		}
 	}
 	return rarest
@@ -578,22 +598,22 @@ func (b *OfflineBundle) rarestPackageGram(name string) string {
 func (b *OfflineBundle) appendCandidatesForEcosystem(ids []int, name, ecosystem string) []int {
 	name = normalizePackageName(name)
 	ecoHead, _ := osvEcosystemParts(ecosystem)
-	appendKey := func(key string) {
-		if ecoHead == "" || b.byPackageEco == nil {
-			ids = append(ids, b.byPackage[key]...)
+	appendFrom := func(all map[string][]int, byEco map[bundlePkgEcoKey][]int, key string) {
+		if ecoHead == "" || byEco == nil {
+			ids = append(ids, all[key]...)
 			return
 		}
-		ids = append(ids, b.byPackageEco[bundlePkgEcoKey{key: key, ecoHead: ecoHead}]...)
-		ids = append(ids, b.byPackageEco[bundlePkgEcoKey{key: key, ecoHead: ""}]...)
+		ids = append(ids, byEco[bundlePkgEcoKey{key: key, ecoHead: ecoHead}]...)
+		ids = append(ids, byEco[bundlePkgEcoKey{key: key, ecoHead: ""}]...)
 	}
-	appendKey(name)
-	if aliases := packageAliases(name); len(aliases) > 0 && aliases[0] != name {
-		appendKey(aliases[0])
+	appendFrom(b.byPackage, b.byPackageEco, name)
+	if aliases := packageAliasGroupNormalized(name); len(aliases) > 0 && aliases[0] != name {
+		appendFrom(b.byPackage, b.byPackageEco, aliases[0])
 	}
 	if len(name) >= 4 {
-		appendKey("contains:" + b.rarestPackageGram(name))
+		appendFrom(b.byContains, b.byContainsEco, b.rarestPackageGram(name))
 		for j := 0; j+4 <= len(name); j++ {
-			appendKey("anchor:" + name[j:j+4])
+			appendFrom(b.byAnchor, b.byAnchorEco, name[j:j+4])
 		}
 	}
 	slices.Sort(ids)
@@ -1009,15 +1029,21 @@ func (b *OfflineBundle) queryBatchReportWithCacheStatus(ctx context.Context, pkg
 		b = &copyBundle
 	}
 
-	type tupleMatch struct {
-		mkIdxs  []int
-		outcome OSVPackageAdvisoryOutcome
+	type bundleTupleKey struct {
+		eco     string
+		name    string
+		version string
+		arch    string
 	}
-	seenTuple := make(map[string]int, len(pkgs))
+	type tupleMatch struct {
+		firstMK  int
+		extraMKs []int
+		outcome  OSVPackageAdvisoryOutcome
+	}
+	seenTuple := make(map[bundleTupleKey]int, len(pkgs))
 	seenMK := make(map[offlineBundleMatchKey]int, len(pkgs))
 	uniqueMKs := make([]offlineBundleMatchKey, 0, len(pkgs))
 	uniquePkgs := make([]models.PackageInfo, 0, len(pkgs))
-	uniqueKeys := make([]string, 0, len(pkgs))
 	uniqueEcos := make([]string, 0, len(pkgs))
 	matches := make([]tupleMatch, 0, len(pkgs))
 	for _, pkg := range pkgs {
@@ -1025,13 +1051,19 @@ func (b *OfflineBundle) queryBatchReportWithCacheStatus(ctx context.Context, pkg
 			continue
 		}
 		ecosystem := osvEcosystem(pkg)
-		arch := strings.ToLower(strings.TrimSpace(pkg.Arch))
-		tupleKey := osvTupleKey(ecosystem, pkg.Name, pkg.Version, arch)
+		ecoLower := lowerEcoFast(strings.TrimSpace(ecosystem))
+		arch := lowerEcoFast(strings.TrimSpace(pkg.Arch))
+		tupleKey := bundleTupleKey{
+			eco:     ecoLower,
+			name:    pkg.Name,
+			version: pkg.Version,
+			arch:    purl.CanonicalArch(arch),
+		}
 		thirdParty := models.IsThirdPartyDebPackage(pkg)
 		mk := offlineBundleMatchKey{
 			bundle:     origBundle,
 			bundleGen:  bundleGen,
-			ecosystem:  strings.ToLower(ecosystem),
+			ecosystem:  ecoLower,
 			name:       pkg.Name,
 			version:    pkg.Version,
 			thirdParty: thirdParty,
@@ -1042,18 +1074,17 @@ func (b *OfflineBundle) queryBatchReportWithCacheStatus(ctx context.Context, pkg
 			seenMK[mk] = mkIdx
 			uniqueMKs = append(uniqueMKs, mk)
 			uniquePkgs = append(uniquePkgs, pkg)
-			uniqueKeys = append(uniqueKeys, pkgKey(pkg))
 			uniqueEcos = append(uniqueEcos, ecosystem)
 		}
 		if prevIdx, ok := seenTuple[tupleKey]; ok {
-			if !slices.Contains(matches[prevIdx].mkIdxs, mkIdx) {
-				matches[prevIdx].mkIdxs = append(matches[prevIdx].mkIdxs, mkIdx)
+			if matches[prevIdx].firstMK != mkIdx && !slices.Contains(matches[prevIdx].extraMKs, mkIdx) {
+				matches[prevIdx].extraMKs = append(matches[prevIdx].extraMKs, mkIdx)
 			}
 			continue
 		}
 		seenTuple[tupleKey] = len(matches)
 		matches = append(matches, tupleMatch{
-			mkIdxs: []int{mkIdx},
+			firstMK: mkIdx,
 			outcome: OSVPackageAdvisoryOutcome{
 				Name:      pkg.Name,
 				Version:   pkg.Version,
@@ -1077,7 +1108,7 @@ func (b *OfflineBundle) queryBatchReportWithCacheStatus(ctx context.Context, pkg
 		acc := newVulnMapAccumulator(out)
 		for i := range uniqueMKs {
 			if matchedMK[i] && len(vulnsByMK[i]) > 0 {
-				acc.add(uniqueKeys[i], uniqueEcos[i], vulnsByMK[i])
+				acc.add(pkgKey(uniquePkgs[i]), uniqueEcos[i], vulnsByMK[i])
 			}
 		}
 		acc.flush()
@@ -1085,8 +1116,11 @@ func (b *OfflineBundle) queryBatchReportWithCacheStatus(ctx context.Context, pkg
 	buildOutcomes := func() []OSVPackageAdvisoryOutcome {
 		outcomes := make([]OSVPackageAdvisoryOutcome, 0, len(matches))
 		for _, match := range matches {
+			if !matchedMK[match.firstMK] {
+				continue
+			}
 			allMatched := true
-			for _, idx := range match.mkIdxs {
+			for _, idx := range match.extraMKs {
 				if !matchedMK[idx] {
 					allMatched = false
 					break
@@ -1096,11 +1130,12 @@ func (b *OfflineBundle) queryBatchReportWithCacheStatus(ctx context.Context, pkg
 				continue
 			}
 			outcome := match.outcome
-			if len(match.mkIdxs) == 1 {
-				outcome.Vulns = cloneVulnerabilities(vulnsByMK[match.mkIdxs[0]])
+			if len(match.extraMKs) == 0 {
+				outcome.Vulns = cloneVulnerabilities(vulnsByMK[match.firstMK])
 			} else {
-				b := newVulnSliceBuilder(len(vulnsByMK[match.mkIdxs[0]]))
-				for _, idx := range match.mkIdxs {
+				b := newVulnSliceBuilder(len(vulnsByMK[match.firstMK]))
+				b.addAll(match.outcome.Ecosystem, vulnsByMK[match.firstMK])
+				for _, idx := range match.extraMKs {
 					b.addAll(match.outcome.Ecosystem, vulnsByMK[idx])
 				}
 				outcome.Vulns = cloneVulnerabilities(b.finish())

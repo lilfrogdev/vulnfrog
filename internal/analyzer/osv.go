@@ -3781,7 +3781,7 @@ func packageKeyEcosystemCollisions(pkgs []models.PackageInfo) map[string]bool {
 		}
 		nv := nameVer{pkg.Name, pkg.Version}
 		tag := ecoTag{
-			eco:        strings.ToLower(strings.TrimSpace(osvEcosystem(pkg))),
+			eco:        lowerEcoFast(strings.TrimSpace(osvEcosystem(pkg))),
 			thirdParty: models.IsThirdPartyDebPackage(pkg),
 		}
 		if prev, ok := seen[nv]; ok {
@@ -4190,27 +4190,37 @@ func packageKeyTupleCollisions(pkgs []models.PackageInfo) map[string]bool {
 	if len(pkgs) <= 1 {
 		return nil
 	}
-	seen := make(map[string]string, len(pkgs))
+	type nameVer struct {
+		name    string
+		version string
+	}
+	type tupleTag struct {
+		eco        string
+		arch       string
+		thirdParty bool
+	}
+	seen := make(map[nameVer]tupleTag, len(pkgs))
 	var colliding map[string]bool
 	for _, pkg := range pkgs {
 		if strings.TrimSpace(pkg.Name) == "" {
 			continue
 		}
-		key := pkgKey(pkg)
-		tuple := osvTupleKey(osvEcosystem(pkg), pkg.Name, pkg.Version, pkg.Arch)
-		if models.IsThirdPartyDebPackage(pkg) {
-			tuple += "\x00tp"
+		nv := nameVer{pkg.Name, pkg.Version}
+		tag := tupleTag{
+			eco:        lowerEcoFast(strings.TrimSpace(osvEcosystem(pkg))),
+			arch:       purl.CanonicalArch(pkg.Arch),
+			thirdParty: models.IsThirdPartyDebPackage(pkg),
 		}
-		if prev, ok := seen[key]; ok {
-			if prev != tuple {
+		if prev, ok := seen[nv]; ok {
+			if prev != tag {
 				if colliding == nil {
 					colliding = make(map[string]bool)
 				}
-				colliding[key] = true
+				colliding[pkgKey(pkg)] = true
 			}
 			continue
 		}
-		seen[key] = tuple
+		seen[nv] = tag
 	}
 	return colliding
 }
@@ -4467,10 +4477,45 @@ func OSVEcosystemParts(raw string) (string, string) {
 	return osvEcosystemParts(raw)
 }
 
+func lowerEcoFast(raw string) string {
+	switch raw {
+	case "", "linux", "ubuntu", "debian", "alpine", "red hat", "pypi", "go", "npm", "thirdparty":
+		return raw
+	case "Linux":
+		return "linux"
+	case "Ubuntu":
+		return "ubuntu"
+	case "Debian":
+		return "debian"
+	case "Alpine":
+		return "alpine"
+	case "Red Hat":
+		return "red hat"
+	case "PyPI":
+		return "pypi"
+	case "Go":
+		return "go"
+	case "ThirdParty":
+		return "thirdparty"
+	}
+	return strings.ToLower(raw)
+}
+
 func normalizeEcosystem(raw string) string {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	switch raw {
+	case "", "Linux", "linux":
 		return "Linux"
+	case "Ubuntu", "ubuntu", "apt", "dpkg", "deb":
+		return "Ubuntu"
+	case "Debian", "debian":
+		return "Debian"
+	case "Alpine", "alpine", "apk":
+		return "Alpine"
+	case "Red Hat", "dnf", "yum", "rpm":
+		return "Red Hat"
+	case "PyPI", "Go", "npm":
+		return raw
 	}
 	base, release, hasRelease := strings.Cut(raw, ":")
 	release = strings.TrimSpace(release)
@@ -4514,50 +4559,66 @@ func isLinuxMetaSource(source string) bool {
 
 func osvEcosystemParts(raw string) (base, release string) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	switch raw {
+	case "":
 		return "", ""
+	case "Linux", "linux":
+		return "linux", ""
+	case "Ubuntu", "ubuntu", "apt", "dpkg", "deb":
+		return "ubuntu", ""
+	case "Debian", "debian":
+		return "debian", ""
+	case "Alpine", "alpine", "apk":
+		return "alpine", ""
+	case "Red Hat", "red hat", "rhel", "rpm", "dnf", "yum":
+		return "red hat", ""
 	}
-	parts := strings.Split(raw, ":")
-	head := strings.ToLower(strings.TrimSpace(parts[0]))
+	headRaw, tail, hasTail := strings.Cut(raw, ":")
+	head := lowerEcoFast(strings.TrimSpace(headRaw))
 	firstDigitSegment := func() string {
-		for _, seg := range parts[1:] {
+		if !hasTail {
+			return ""
+		}
+		rem := tail
+		for {
+			seg, next, more := strings.Cut(rem, ":")
 			seg = strings.TrimSpace(seg)
 			if seg != "" && seg[0] >= '0' && seg[0] <= '9' {
 				return seg
 			}
+			if !more {
+				return ""
+			}
+			rem = next
 		}
-		return ""
+	}
+	secondPart := func() string {
+		if !hasTail {
+			return ""
+		}
+		seg, _, _ := strings.Cut(tail, ":")
+		return strings.TrimSpace(seg)
 	}
 	family := pkgversion.NormalizeEcosystem(head)
 	switch family {
 	case "ubuntu", "apt", "dpkg", "deb":
 		return "ubuntu", firstDigitSegment()
 	case "debian":
-		if len(parts) > 1 {
-			release = strings.TrimSpace(parts[1])
-		}
-		return "debian", release
+		return "debian", secondPart()
 	case "alpine", "apk":
-		if len(parts) > 1 {
-			release = strings.TrimSpace(parts[1])
-			release = strings.TrimLeft(release, "vV")
-		}
-		return "alpine", release
+		return "alpine", strings.TrimLeft(secondPart(), "vV")
 	case "rhel", "dnf", "yum", "rpm":
 		return "red hat", firstDigitSegment()
 	case "oracle", "centos", "fedora":
 		release = firstDigitSegment()
-		if release == "" && len(parts) > 1 {
-			release = strings.TrimSpace(parts[1])
+		if release == "" {
+			release = secondPart()
 		}
 		return family, release
 	case "rocky", "almalinux", "amazon", "suse", "opensuse":
 		return family, firstDigitSegment()
 	default:
-		if len(parts) > 1 {
-			release = strings.TrimSpace(parts[1])
-		}
-		return head, release
+		return head, secondPart()
 	}
 }
 

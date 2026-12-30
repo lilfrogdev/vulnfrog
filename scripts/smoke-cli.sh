@@ -338,12 +338,23 @@ COLLECTORS = [
     "compliance", "packages", "tls", "container_packages", "stale_libraries",
 ]
 
-def complete_reports():
-    return {name: {"status": "complete", "authoritative": True} for name in COLLECTORS}
-
 now = datetime.datetime.now(datetime.timezone.utc)
 def stamp(days=0):
     return (now + datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def complete_reports():
+    ts = stamp(0)
+    return {
+        name: {
+            "status": "complete",
+            "authoritative": True,
+            "schema_version": 2,
+            "coverage_version": 1,
+            "started_at": ts,
+            "collected_at": ts,
+        }
+        for name in COLLECTORS
+    }
 
 def sysctls(aslr=2, ip_forward=0):
     return {
@@ -2894,11 +2905,22 @@ PY
 [ -n "${EVIDENCE_HOST_ID}" ] && [ -n "${EVIDENCE_AGENT_TOKEN}" ] || fail "evidence host enroll response is missing host_id/agent_token"
 
 python3 - "${EVIDENCE_HOSTNAME}" >"${WORK_DIR}/evidence-snap-1.json" <<'PY'
-import json, sys
+import datetime, json, sys
 hostname = sys.argv[1]
+ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 collectors = ["host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim",
               "compliance", "packages", "tls", "container_packages", "stale_libraries"]
-reports = {name: {"status": "complete", "authoritative": True} for name in collectors}
+reports = {
+    name: {
+        "status": "complete",
+        "authoritative": True,
+        "schema_version": 2,
+        "coverage_version": 1,
+        "started_at": ts,
+        "collected_at": ts,
+    }
+    for name in collectors
+}
 print(json.dumps({"facts": {
     "host": {"hostname": hostname, "os": "linux"},
     "ports": [
@@ -2961,11 +2983,22 @@ done
 [ "${evidence_settled}" -eq 1 ] || { cat "${WORK_DIR}/evidence-host-1.json" >&2 || true; cat "${WORK_DIR}/evidence-overview-1.json" >&2 || true; fail "durable async analysis did not settle the evidence host"; }
 
 python3 - "${EVIDENCE_HOSTNAME}" >"${WORK_DIR}/evidence-snap-2.json" <<'PY'
-import json, sys
+import datetime, json, sys
 hostname = sys.argv[1]
+ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 collectors = ["host", "ports", "firewall", "ssh", "docker", "processes", "services", "fim",
               "compliance", "packages", "tls", "container_packages", "stale_libraries"]
-reports = {name: {"status": "complete", "authoritative": True} for name in collectors}
+reports = {
+    name: {
+        "status": "complete",
+        "authoritative": True,
+        "schema_version": 2,
+        "coverage_version": 1,
+        "started_at": ts,
+        "collected_at": ts,
+    }
+    for name in collectors
+}
 reports["ssh"] = {"status": "unavailable", "authoritative": False}
 reports["packages"] = {"status": "unavailable", "authoritative": False}
 print(json.dumps({"facts": {
