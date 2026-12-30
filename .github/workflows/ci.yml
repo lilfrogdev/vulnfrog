@@ -97,6 +97,9 @@ jobs:
             exit 1
           fi
 
+      - name: Shift-left static invariants (vfvet)
+        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go run ./tools/vfvet/main.go
+
       - name: Agent dependency isolation
         run: |
           set -euo pipefail
@@ -142,9 +145,9 @@ jobs:
           python3 - "$out" <<'PY'
           import re, sys
           limits = {
-              "BenchmarkAnalyze": 12000,
-              "BenchmarkBuildAttackPaths10": 2000,
-              "BenchmarkBuildAttackPaths100": 18000,
+              "BenchmarkAnalyze": 7733,
+              "BenchmarkBuildAttackPaths10": 905,
+              "BenchmarkBuildAttackPaths100": 8934,
           }
           expected = set(limits)
           seen = {}
@@ -347,6 +350,7 @@ jobs:
           for path in sys.argv[1:]:
               compile(pathlib.Path(path).read_text(encoding="utf-8"), path, "exec")
           PY
+          python3 -m unittest bench/compare_test.py
 
       - name: Build native binaries
         run: make build

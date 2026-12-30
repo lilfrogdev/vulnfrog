@@ -263,7 +263,7 @@ endef
 
 export BUILD_ARCHIVES_PY
 
-.PHONY: all build build-go build-linux build-windows build-archives test test-cli verify-reproducible clean
+.PHONY: all build build-go build-linux build-windows build-archives test test-cli verify-reproducible check-shiftleft clean
 
 all: build
 
@@ -307,6 +307,9 @@ test-cli: build
 
 verify-reproducible:
 	./scripts/verify-reproducible.sh
+
+check-shiftleft:
+	CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) run ./tools/vfvet/main.go
 
 clean:
 	rm -rf $(BIN_DIR)
