@@ -44,7 +44,8 @@ func (s *Server) delegatedRequestName(r *http.Request) string {
 		return ""
 	}
 	if req.Method == "tools/call" {
-		if name := requestTargetName(req.Method, req.Params); s.tools[name] != nil {
+		name := requestTargetName(req.Method, req.Params)
+		if _, ok := s.lookupTool(name); ok {
 			return name
 		}
 	}
@@ -88,8 +89,9 @@ func delegatedMethodAllowed(method string) bool {
 	return false
 }
 
-func delegatedToolAllowed(p *auth.Principal, name string) bool {
-	return validDelegatedBinding(p) && slices.Contains(p.Delegation.AllowedTools, name)
+func (s *Server) delegatedToolAllowed(binding *models.DelegatedGrantBinding, name string) bool {
+	_, builtin := s.builtinTools[name]
+	return builtin && slices.Contains(binding.AllowedTools, name)
 }
 
 func (s *Server) delegatedTools(p *auth.Principal) []map[string]any {
@@ -98,7 +100,7 @@ func (s *Server) delegatedTools(p *auth.Principal) []map[string]any {
 		return tools
 	}
 	for _, descriptor := range s.toolList() {
-		if name, ok := descriptor["name"].(string); ok && slices.Contains(p.Delegation.AllowedTools, name) {
+		if name, ok := descriptor["name"].(string); ok && s.delegatedToolAllowed(p.Delegation, name) {
 			tools = append(tools, descriptor)
 		}
 	}
@@ -119,11 +121,15 @@ func (s *Server) denyDelegatedTool(ctx context.Context, p *auth.Principal, name,
 	return textResult(delegatedError(reason), true)
 }
 
-func (s *Server) missingToolPermission(ctx context.Context, p *auth.Principal, name, perm string) map[string]any {
+func (s *Server) missingToolPermission(ctx context.Context, p *auth.Principal, t *tool, perm string) map[string]any {
 	if p.IsDelegatedGrant() {
-		return s.denyDelegatedTool(ctx, p, name, "missing permission "+perm)
+		return s.denyDelegatedTool(ctx, p, t.name, "missing permission "+perm)
 	}
-	return textResult("forbidden: missing permission "+perm, true)
+	message := "forbidden: missing permission " + perm
+	if t.pluginName != "" {
+		s.recordPluginToolFailure(ctx, t.pluginName, t.name, p, message)
+	}
+	return textResult(message, true)
 }
 
 func (s *Server) delegatedCaseAllowed(ctx context.Context, p *auth.Principal, caseID string) bool {

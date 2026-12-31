@@ -1,0 +1,34 @@
+api_version: vulnfrog.plugin/v1
+name: migrate-wazuh
+version: v0.1.0
+min_vulnfrog_version: v0.22.0
+license: Apache-2.0
+description: Offline and API Wazuh agent migration planner plugin for VulnFrog
+capabilities:
+  cli_commands:
+    - name: migrate-wazuh
+      summary: Plan and assess Wazuh agent migration to VulnFrog
+      usage: vulnfrog plugin run migrate-wazuh -- --export-file agents.json [--json]
+  scanners:
+    - name: wazuh-migration-readiness
+      description: Assess Wazuh fleet export for Linux VulnFrog migration readiness
+      capabilities:
+        - wazuh-export
+        - linux-readiness
+  mcp_tools:
+    - name: migrate-wazuh_plan
+      description: Build a deterministic Wazuh-to-VulnFrog migration readiness plan from an offline Wazuh agents export JSON
+      read_only: true
+      perm: hosts:read
+  egress_domains: []
+  supports_airgap: true
+artifacts:
+  linux/amd64:
+    bin: vulnfrog-plugin-migrate-wazuh-linux-amd64
+    sha256: ""
+  linux/arm64:
+    bin: vulnfrog-plugin-migrate-wazuh-linux-arm64
+    sha256: ""
+  darwin/arm64:
+    bin: vulnfrog-plugin-migrate-wazuh-darwin-arm64
+    sha256: ""

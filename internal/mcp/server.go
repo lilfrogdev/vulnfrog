@@ -66,6 +66,7 @@ type Options struct {
 	StaleSnapshotThreshold time.Duration
 	Services               *service.Services
 	ShutdownCtx            context.Context
+	PluginProviders        []PluginMCPProvider
 }
 
 type Server struct {
@@ -79,11 +80,16 @@ type Server struct {
 	tools                  map[string]*tool
 	order                  []string
 	cachedTools            []map[string]any
+	toolsMu                sync.RWMutex
+	builtinTools           map[string]struct{}
+	pluginProviders        map[string]PluginMCPProvider
+	pluginResources        []pluginResourceEntry
+	cursorKey              []byte
 	broker                 *signalBroker
 	unsubSignals           func()
 	unsubOnce              sync.Once
-	shutdownCh             chan struct{}
-	shutdownOnce           sync.Once
+	shutdownCtx            context.Context
+	shutdownCancel         context.CancelFunc
 	streamHeartbeatDefault time.Duration
 	streamHeartbeatMin     time.Duration
 	streamHeartbeatMax     time.Duration
@@ -98,10 +104,15 @@ type tool struct {
 	perm        string
 	anyPerms    []string
 	allPerms    []string
+	pluginName  string
 	run         func(ctx context.Context, p *auth.Principal, args json.RawMessage) (any, error)
 }
 
 func NewServer(opts Options) *Server {
+	if opts.ShutdownCtx == nil {
+		opts.ShutdownCtx = context.Background()
+	}
+	shutdownCtx, shutdownCancel := context.WithCancel(opts.ShutdownCtx)
 	s := &Server{
 		store:                  opts.Store,
 		auth:                   opts.Auth,
@@ -111,8 +122,11 @@ func NewServer(opts Options) *Server {
 		webhooks:               opts.Webhooks,
 		services:               opts.Services,
 		tools:                  map[string]*tool{},
+		pluginProviders:        map[string]PluginMCPProvider{},
+		cursorKey:              newServerCursorKey(),
 		broker:                 newSignalBroker(defaultMaxStreamsPerPrincipal, defaultMaxStreamsPerWorkspace, defaultMaxStreamsPerServer),
-		shutdownCh:             make(chan struct{}),
+		shutdownCtx:            shutdownCtx,
+		shutdownCancel:         shutdownCancel,
 		streamHeartbeatDefault: 30 * time.Second,
 		streamHeartbeatMin:     10 * time.Second,
 		streamHeartbeatMax:     45 * time.Second,
@@ -135,28 +149,28 @@ func NewServer(opts Options) *Server {
 		})
 	}
 	s.registerTools()
+	s.toolsMu.Lock()
+	s.builtinTools = make(map[string]struct{}, len(s.tools))
+	for name := range s.tools {
+		s.builtinTools[name] = struct{}{}
+	}
 	s.cachedTools = s.buildToolList()
+	s.toolsMu.Unlock()
+	for _, provider := range opts.PluginProviders {
+		if err := s.RegisterPluginProvider(provider); err != nil {
+			log.Printf("mcp: register plugin MCP provider failed: %s", secret.ScrubSecrets(err.Error()))
+		}
+	}
 	if notifier, ok := s.store.(store.SignalNotifier); ok {
 		s.unsubSignals = notifier.OnSignalCommitted(s.broker.Notify)
-	}
-	if opts.ShutdownCtx != nil {
-		shutdownCtx := opts.ShutdownCtx
-		go func() {
-			select {
-			case <-shutdownCtx.Done():
-				s.BeginShutdown()
-			case <-s.shutdownCh:
-			}
-		}()
 	}
 	return s
 }
 
 func (s *Server) BeginShutdown() {
-	if s.shutdownCh == nil {
-		return
+	if s.shutdownCancel != nil {
+		s.shutdownCancel()
 	}
-	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 }
 
 func (s *Server) Close() {
@@ -169,15 +183,7 @@ func (s *Server) Close() {
 }
 
 func (s *Server) isShuttingDown() bool {
-	if s.shutdownCh == nil {
-		return false
-	}
-	select {
-	case <-s.shutdownCh:
-		return true
-	default:
-		return false
-	}
+	return s.shutdownCtx != nil && s.shutdownCtx.Err() != nil
 }
 
 func (s *Server) NotifySignal(n store.SignalNotification) {
@@ -412,10 +418,23 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 		}
 		return result, rpcErr
 	case "resources/list":
-		return s.listResources(ctx, principal, req.Params, protocolVer)
+		pluginListing := principal != nil && !principal.IsCaseToken() && s.hasPluginResources()
+		if pluginListing {
+			if _, ok := pluginResourceListCursor(req.Params); ok {
+				return s.listPluginResources(principal, req.Params, protocolVer)
+			}
+		}
+		result, rpcErr := s.listResources(ctx, principal, req.Params, protocolVer)
+		if rpcErr == nil && pluginListing {
+			return s.appendPluginResources(result, principal, req.Params, protocolVer)
+		}
+		return result, rpcErr
 	case "resources/templates/list":
 		return s.listResourceTemplates(principal, protocolVer)
 	case "resources/read":
+		if isPluginResourceRead(req.Params) {
+			return s.readPluginResource(ctx, principal, req.Params, protocolVer, req.ID)
+		}
 		if principal.IsDelegatedGrant() {
 			if err := s.authorizeAndConsumeDelegatedResourceRead(ctx, principal, req.Params); err != nil {
 				return nil, err
@@ -444,8 +463,8 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 		}
 		return nil, &rpcError{Code: -32602, Message: "Invalid params"}
 	}
-	t, ok := s.tools[params.Name]
-	if principal.IsDelegatedGrant() && (!ok || !delegatedToolAllowed(principal, params.Name)) {
+	t, ok := s.lookupTool(params.Name)
+	if principal.IsDelegatedGrant() && (!ok || !validDelegatedBinding(principal) || !s.delegatedToolAllowed(principal.Delegation, params.Name)) {
 		return s.denyDelegatedTool(ctx, principal, params.Name, "tool not allowed"), nil
 	}
 	if !ok {
@@ -466,10 +485,13 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 		if principal.IsDelegatedGrant() {
 			return s.denyDelegatedTool(ctx, principal, params.Name, "unauthorized workspace"), nil
 		}
+		if t.pluginName != "" {
+			s.recordPluginToolFailure(ctx, t.pluginName, t.name, principal, "forbidden: unauthorized workspace")
+		}
 		return textResult("forbidden: unauthorized workspace", true), nil
 	}
 	if t.perm != "" && !effPrincipal.HasPermission(t.perm) {
-		return s.missingToolPermission(ctx, effPrincipal, params.Name, t.perm), nil
+		return s.missingToolPermission(ctx, effPrincipal, t, t.perm), nil
 	}
 	if len(t.anyPerms) > 0 {
 		allowed := false
@@ -480,12 +502,12 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 			}
 		}
 		if !allowed {
-			return s.missingToolPermission(ctx, effPrincipal, params.Name, strings.Join(t.anyPerms, " or ")), nil
+			return s.missingToolPermission(ctx, effPrincipal, t, strings.Join(t.anyPerms, " or ")), nil
 		}
 	}
 	for _, perm := range t.allPerms {
 		if !effPrincipal.HasPermission(perm) {
-			return s.missingToolPermission(ctx, effPrincipal, params.Name, perm), nil
+			return s.missingToolPermission(ctx, effPrincipal, t, perm), nil
 		}
 	}
 	if effPrincipal.IsDelegatedGrant() {
@@ -543,7 +565,18 @@ func (s *Server) recordAudit(ctx context.Context, p *auth.Principal, action, res
 	}
 }
 
-func (s *Server) toolList() []map[string]any { return s.cachedTools }
+func (s *Server) lookupTool(name string) (*tool, bool) {
+	s.toolsMu.RLock()
+	defer s.toolsMu.RUnlock()
+	t, ok := s.tools[name]
+	return t, ok
+}
+
+func (s *Server) toolList() []map[string]any {
+	s.toolsMu.RLock()
+	defer s.toolsMu.RUnlock()
+	return slices.Clone(s.cachedTools)
+}
 
 func (s *Server) buildToolList() []map[string]any {
 	tools := make([]map[string]any, 0, len(s.order))
@@ -791,6 +824,8 @@ func (s *Server) add(t *tool) {
 			properties["workspace"] = stringSchema("Optional workspace ID or name (requires multi-workspace access).")
 		}
 	}
+	s.toolsMu.Lock()
+	defer s.toolsMu.Unlock()
 	s.tools[t.name] = t
 	s.order = append(s.order, t.name)
 }

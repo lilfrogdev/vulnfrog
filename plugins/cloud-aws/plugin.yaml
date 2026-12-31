@@ -1,0 +1,74 @@
+api_version: vulnfrog.plugin/v1
+name: aws
+version: v0.1.0
+min_vulnfrog_version: v0.22.0
+license: Apache-2.0
+description: Read-only AWS CSPM snapshot and live SigV4 evaluator plugin for VulnFrog
+capabilities:
+  cli_commands:
+    - name: aws
+      summary: Run read-only AWS CSPM posture evaluation
+      usage: "vulnfrog plugin run aws -- [--snapshot file.json | --live --region us-east-1] [--json]"
+  scanners:
+    - name: aws-cspm
+      description: Read-only AWS CSPM checks across IAM, S3, EC2 SG, KMS, and IMDS/EKS
+      capabilities:
+        - aws-iam
+        - aws-s3
+        - aws-ec2-sg
+        - aws-kms
+        - aws-imds-eks
+  mcp_tools:
+    - name: aws_scan_account
+      description: Evaluate AWS account security posture (IAM, S3, EC2 security groups, KMS, IMDS/EKS) from an offline snapshot or read-only AWS APIs
+      read_only: true
+      perm: "compliance:read"
+      input_schema:
+        type: object
+        properties:
+          snapshot_file:
+            type: string
+          snapshot:
+            type: object
+          live:
+            type: boolean
+          region:
+            type: string
+          endpoint_url:
+            type: string
+          checks:
+            type: array
+            items:
+              type: string
+        additionalProperties: false
+  mcp_resources:
+    - uri: "vulnfrog://plugins/aws/posture"
+      name: AWS CSPM Posture
+      description: Read-only AWS CSPM posture summary
+      mime_type: application/json
+      perm: "compliance:read"
+  egress_domains:
+    - sts.amazonaws.com
+    - iam.amazonaws.com
+    - s3.amazonaws.com
+    - ec2.amazonaws.com
+    - kms.amazonaws.com
+    - eks.amazonaws.com
+  allowed_env_vars:
+    - AWS_ACCESS_KEY_ID
+    - AWS_SECRET_ACCESS_KEY
+    - AWS_SESSION_TOKEN
+    - AWS_REGION
+    - AWS_DEFAULT_REGION
+    - AWS_ENDPOINT_URL
+  supports_airgap: true
+artifacts:
+  linux/amd64:
+    bin: vulnfrog-plugin-aws-linux-amd64
+    sha256: ""
+  linux/arm64:
+    bin: vulnfrog-plugin-aws-linux-arm64
+    sha256: ""
+  darwin/arm64:
+    bin: vulnfrog-plugin-aws-darwin-arm64
+    sha256: ""

@@ -603,7 +603,7 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request, princ
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.shutdownCh:
+		case <-s.shutdownCtx.Done():
 			sendComplete()
 			return
 		case <-expiryC:
