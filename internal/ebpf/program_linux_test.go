@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -680,12 +681,19 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read sys_enter_openat tracepoint format: %v", err)
 	}
+	filenameOffset, ok := tracepointFieldOffset(string(format), "filename")
+	if !ok {
+		t.Fatalf("filename field not found in %s:\n%s", formatPath, string(format))
+	}
+	if filenameOffset != 24 {
+		t.Fatalf("sys_enter_openat filename offset = %d, want 24\n%s", filenameOffset, string(format))
+	}
 	offset, ok := tracepointFieldOffset(string(format), "flags")
 	if !ok {
-		t.Fatalf("flags field not found in %s", formatPath)
+		t.Fatalf("flags field not found in %s:\n%s", formatPath, string(format))
 	}
 	if offset != 32 {
-		t.Fatalf("sys_enter_openat flags offset = %d, want 32", offset)
+		t.Fatalf("sys_enter_openat flags offset = %d, want 32\n%s", offset, string(format))
 	}
 
 	_ = rlimit.RemoveMemlock()
@@ -709,8 +717,9 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 			_ = p.Close()
 		}
 	}()
+	selfPID := uint32(os.Getpid())
 	for _, def := range probeDefsFor(true) {
-		spec := buildTracepointProgramSpecWithOptions(def.name, rbMap.FD(), def.eventType, 0, []string{target}, true)
+		spec := buildTracepointProgramSpecWithOptions(def.name, rbMap.FD(), def.eventType, selfPID, []string{target}, true)
 		prog, err := ebpf.NewProgram(spec)
 		if err != nil {
 			t.Fatalf("load %s/%s: %v", def.group, def.name, err)
@@ -726,37 +735,142 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open ring buffer reader: %v", err)
 	}
-	defer reader.Close()
+
+	var (
+		mu              sync.Mutex
+		totalEvents     int
+		decodeErrs      int
+		byKind          = map[string]int{}
+		targetEvents    []models.RuntimeEvent
+		childEvents     []models.RuntimeEvent
+		fileOpenSamples []string
+		readErr         error
+		childPID        uint32
+		readerWG        sync.WaitGroup
+	)
+	wakeCh := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
+
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		var rec ringbuf.Record
+		for {
+			if err := reader.ReadInto(&rec); err != nil {
+				if !errors.Is(err, ringbuf.ErrClosed) {
+					mu.Lock()
+					readErr = err
+					mu.Unlock()
+					notify()
+				}
+				return
+			}
+			evt, err := DecodeRingRecord(rec.RawSample)
+			if err != nil {
+				mu.Lock()
+				decodeErrs++
+				mu.Unlock()
+				continue
+			}
+			mu.Lock()
+			totalEvents++
+			byKind[evt.Kind]++
+			if evt.Kind == models.RuntimeKindFileOpen && evt.FilePath == target {
+				targetEvents = append(targetEvents, evt)
+				notify()
+			}
+			if childPID != 0 && evt.PID == childPID && len(childEvents) < 16 {
+				childEvents = append(childEvents, evt)
+			}
+			if evt.Kind == models.RuntimeKindFileOpen && len(fileOpenSamples) < 10 {
+				fileOpenSamples = append(fileOpenSamples, fmt.Sprintf("pid=%d path=%q flags=%#x comm=%q", evt.PID, evt.FilePath, evt.OpenFlags, evt.Comm))
+			}
+			mu.Unlock()
+		}
+	}()
+	defer func() {
+		_ = reader.Close()
+		readerWG.Wait()
+	}()
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestExtendedOpenatRealKernelGateChild$", "-test.count=1")
 	cmd.Env = append(os.Environ(), "VULNFROG_EBPF_KERNEL_GATE_PATH="+target)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("child openat process failed: %v\n%s", err, out)
+	var childOut bytes.Buffer
+	cmd.Stdout = &childOut
+	cmd.Stderr = &childOut
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child openat process: %v", err)
 	}
-	childPID := uint32(cmd.Process.Pid)
+	pid := uint32(cmd.Process.Pid)
+	mu.Lock()
+	childPID = pid
+	mu.Unlock()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("child openat process failed: %v\n%s", err, childOut.String())
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("child openat process did not create %s: %v\n%s", target, err, childOut.String())
+	}
 
-	reader.SetDeadline(time.Now().Add(5 * time.Second))
-	var rec ringbuf.Record
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	for {
-		if err := reader.ReadInto(&rec); err != nil {
-			if errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("timed out waiting for child pid %d openat event for %s", childPID, target)
+		mu.Lock()
+		for _, evt := range targetEvents {
+			if evt.PID == pid {
+				mu.Unlock()
+				want := uint32(unix.O_WRONLY | unix.O_CREAT)
+				if evt.OpenFlags&want != want {
+					t.Fatalf("captured OpenFlags = %#x, want bits %#x", evt.OpenFlags, want)
+				}
+				return
 			}
+		}
+		err := readErr
+		mu.Unlock()
+		if err != nil {
 			t.Fatalf("read ring buffer: %v", err)
 		}
-		evt, err := DecodeRingRecord(rec.RawSample)
-		if err != nil {
-			continue
+		select {
+		case <-wakeCh:
+		case <-timer.C:
+			kernelRaw, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+			mu.Lock()
+			tot := totalEvents
+			decErrs := decodeErrs
+			kinds := make(map[string]int, len(byKind))
+			for k, v := range byKind {
+				kinds[k] = v
+			}
+			tgtCount := len(targetEvents)
+			childSamples := make([]string, 0, len(childEvents))
+			for _, ce := range childEvents {
+				childSamples = append(childSamples, fmt.Sprintf("kind=%s path=%q flags=%#x comm=%q", ce.Kind, ce.FilePath, ce.OpenFlags, ce.Comm))
+			}
+			openSamples := append([]string(nil), fileOpenSamples...)
+			mu.Unlock()
+			t.Fatalf(
+				"timed out waiting for child pid %d openat event for %s (arch=%s kernel=%q pageSize=%d totalEvents=%d decodeErrs=%d byKind=%v targetEvents=%d childEvents=%v fileOpenSamples=%v childOut=%q)\nformat:\n%s",
+				pid,
+				target,
+				runtime.GOARCH,
+				strings.TrimSpace(string(kernelRaw)),
+				os.Getpagesize(),
+				tot,
+				decErrs,
+				kinds,
+				tgtCount,
+				childSamples,
+				openSamples,
+				strings.TrimSpace(childOut.String()),
+				strings.TrimSpace(string(format)),
+			)
 		}
-		if evt.Kind != models.RuntimeKindFileOpen || evt.PID != childPID || evt.FilePath != target {
-			continue
-		}
-		want := uint32(unix.O_WRONLY | unix.O_CREAT)
-		if evt.OpenFlags&want != want {
-			t.Fatalf("captured OpenFlags = %#x, want bits %#x", evt.OpenFlags, want)
-		}
-		return
 	}
 }
 
