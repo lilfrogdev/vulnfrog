@@ -504,7 +504,11 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			s.redirectOAuthError(w, r, p.RedirectURI, p.State, "invalid_scope", err.Error())
 			return
 		}
-		allowedPerms := models.IntersectPermissions(s.oauthEffectivePermissions(r.Context(), user, wsID), requestedPerms)
+		availablePerms := s.oauthEffectivePermissions(r.Context(), user, wsID)
+		if wsID == "" {
+			availablePerms = s.oauthUserAvailablePermissions(r.Context(), user)
+		}
+		allowedPerms := models.IntersectPermissions(availablePerms, requestedPerms)
 		perms, errMsg := oauthResolveSubmittedPermissions(decision, form, allowedPerms)
 		if errMsg != "" {
 			s.renderAuthorizeConsent(w, r, http.StatusBadRequest, p, client, user, errMsg, form.Get("workspace_id"), oauthCheckedPermissions(form), boundWS)
@@ -554,7 +558,7 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 	}
 
 	if sessionUser != nil {
-		s.renderAuthorizeConsent(w, r, http.StatusOK, p, client, sessionUser, "", "", nil, boundWS)
+		s.renderAuthorizeConsent(w, r, http.StatusBadRequest, p, client, sessionUser, "Choose an authorization option to continue, or click Deny.", form.Get("workspace_id"), oauthCheckedPermissions(form), boundWS)
 		return
 	}
 	if email != "" && form.Get("password") != "" {
@@ -751,7 +755,7 @@ func (s *Server) renderAuthorizeLogin(w http.ResponseWriter, r *http.Request, st
 		OIDCLoginURL:         s.oidcLoginURL(r.URL.RequestURI()),
 		DisablePasswordLogin: s.oidcDisablesPasswordLogin(),
 	}
-	renderOAuthTemplateWithCSP(w, status, tplOAuthLogin, view, oauthFormActionCSP(p.RedirectURI))
+	renderOAuthTemplateWithCSP(w, status, tplOAuthLogin, view, oauthStrictCSP)
 }
 
 func (s *Server) renderAuthorizeConsent(w http.ResponseWriter, r *http.Request, status int, p oauthAuthorizeParams, client *models.OAuthClient, user *models.User, errMsg, selectedWorkspace string, checkedSet map[string]bool, boundWS string) {
@@ -1114,7 +1118,11 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, boundWS, userCode, email, "This device request has an invalid scope.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
-	allowedPerms := models.IntersectPermissions(s.oauthEffectivePermissions(r.Context(), user, wsID), requestedPerms)
+	availablePerms := s.oauthEffectivePermissions(r.Context(), user, wsID)
+	if wsID == "" {
+		availablePerms = s.oauthUserAvailablePermissions(r.Context(), user)
+	}
+	allowedPerms := models.IntersectPermissions(availablePerms, requestedPerms)
 	perms, errMsg := oauthResolveSubmittedPermissions(decision, form, allowedPerms)
 	if errMsg != "" {
 		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, boundWS, userCode, email, errMsg, form.Get("workspace_id"), oauthCheckedPermissions(form))
