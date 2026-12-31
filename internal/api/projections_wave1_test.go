@@ -212,7 +212,7 @@ func seedWave1Outbox(t *testing.T, st *sqlite.SQLiteStore, count int) {
 		ok, err := st.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
 			ID:            fmt.Sprintf("dlv_wave1_%02d", i),
 			WorkspaceID:   models.DefaultWorkspaceID,
-			Kind:          models.DeliveryKindAlert,
+			Kind:          models.DeliveryKindWebhook,
 			DedupeKey:     fmt.Sprintf("wave1:%02d", i),
 			PayloadJSON:   `{}`,
 			MaxAttempts:   1,

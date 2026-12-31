@@ -386,10 +386,6 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdMigrate(cmdArgs, g)
 	case "enroll":
 		return a.cmdEnroll(cmdArgs, g)
-	case "alert":
-		return a.cmdAlert(cmdArgs, g)
-	case "wakeup":
-		return a.cmdWakeup(cmdArgs, g)
 	case "mcp":
 		return a.cmdMCP(cmdArgs, g)
 	case "mcp-config":
@@ -400,10 +396,10 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdBundle(cmdArgs, g)
 	case "export":
 		return a.cmdExport(cmdArgs, g)
-	case "tickets":
-		return a.cmdTickets(cmdArgs, g)
-	case "saml":
-		return a.cmdSAML(cmdArgs, g)
+	case "webhooks":
+		return a.cmdWebhooks(cmdArgs, g)
+	case "events":
+		return a.cmdEvents(cmdArgs, g)
 	case "scim":
 		return a.cmdSCIM(cmdArgs, g)
 	case "risk":
@@ -516,12 +512,12 @@ Commands:
     runtime       Show runtime sensor summary or events
     canary        List or create inert CLI agent-bait canary files
     rules         Validate, import, or backtest custom detection rules
-    ingest        Parse and ingest logs (syslog, cef, leef, json, otlp, datadog-s3)
+    ingest        Parse and ingest logs (syslog, json, datadog-s3, dns, suricata)
 
   Enterprise workflow
-    export        Export OCSF events and manage SIEM export sinks and dispatch
-    tickets       Manage ticket integrations, ticket links, and proof closure sync
-    saml          Manage SAML 2.0 SSO providers and SP metadata
+    export        Export OCSF events
+    webhooks      Manage unified signed webhooks and delivery history
+    events        Pull workspace events with cursor pagination
     scim          Manage SCIM 2.0 tokens and group role mappings
     risk          Manage risk acceptances and OpenVEX export/import
 
@@ -530,8 +526,6 @@ Commands:
     server        Server administration (init, key, workspace, auth, db, version)
     enroll        Create enrollment tokens, approve pairings, or print commands
                   (create, command, ssh, list, pending, approve, reject)
-    alert         Manage alert channels and view alert history
-    wakeup        Manage agent wakeups and view wakeup history
     mcp           Run stdio MCP bridge for local MCP clients
     mcp-config    Print or write MCP client configuration
     migrate       Generate a Wazuh migration plan and parity artifacts

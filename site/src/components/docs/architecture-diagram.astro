@@ -1,8 +1,8 @@
 ---
 const modules = [
   ["Security Context Graph", "attack paths · K8s/OCI · CVE/KEV · compliance"],
-  ["Storage & Integrations", "SQLite · Parquet / S3 / ClickHouse · OCSF SIEM · Ticketing"],
-  ["Auth & Governance", "OAuth 2.1 · OIDC · SAML · SCIM · RBAC"],
+  ["Storage & Integrations", "SQLite · Parquet / S3 Parquet · Signed Webhooks · Pull Events"],
+  ["Auth & Governance", "OAuth 2.1 · OIDC · SCIM · RBAC"],
 ];
 ---
 
@@ -54,12 +54,12 @@ const modules = [
 
     <div class="link webhook">
       <span class="sr-only">Server sends via </span>
-      <span class="protocol">HTTPS webhook</span>
+      <span class="protocol">HTTPS webhook / pull</span>
       <span class="wire" aria-hidden="true"></span>
     </div>
     <div class="endpoint alerts">
-      <div class="name">Alerts &amp; Agent Wakeups</div>
-      <div>Slack · Discord · Hermes · Webhook</div>
+      <div class="name">Signed Webhooks &amp; Events</div>
+      <div>HMAC-SHA256 · OCSF · Cursor Pull</div>
       <div class="note">15-min read-only token</div>
     </div>
   </div>

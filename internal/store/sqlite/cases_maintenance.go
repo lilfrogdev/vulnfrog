@@ -171,7 +171,22 @@ func (s *SQLiteStore) ListActiveMaintenanceWindows(ctx context.Context, workspac
 	return out, rows.Err()
 }
 
-func recordStorm(ctx context.Context, s *SQLiteStore, table string, workspaceID, entityID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (bool, bool, models.StormState, error) {
+func queryWebhookStorm(ctx context.Context, q rowQuerier, workspaceID, webhookID string) (models.StormState, error) {
+	var state models.StormState
+	err := q.QueryRowContext(ctx,
+		`SELECT storm_bucket_ms, storm_count, storm_paused_until_ms FROM webhooks WHERE workspace_id = ? AND id = ?`,
+		workspaceID, webhookID).Scan(&state.StormBucketMs, &state.StormCount, &state.StormPausedUntilMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return models.StormState{}, store.ErrNotFound
+	}
+	return state, err
+}
+
+func (s *SQLiteStore) GetWebhookStorm(ctx context.Context, workspaceID, webhookID string) (models.StormState, error) {
+	return queryWebhookStorm(ctx, s.reader(), workspaceID, webhookID)
+}
+
+func (s *SQLiteStore) RecordWebhookStorm(ctx context.Context, workspaceID, webhookID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (bool, bool, models.StormState, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -190,12 +205,8 @@ func recordStorm(ctx context.Context, s *SQLiteStore, table string, workspaceID,
 	var state models.StormState
 	var paused, justPaused bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		err := conn.QueryRowContext(ctx,
-			`SELECT storm_bucket_ms, storm_count, storm_paused_until_ms FROM `+table+` WHERE workspace_id = ? AND id = ?`,
-			workspaceID, entityID).Scan(&state.StormBucketMs, &state.StormCount, &state.StormPausedUntilMs)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrNotFound
-		}
+		var err error
+		state, err = queryWebhookStorm(ctx, conn, workspaceID, webhookID)
 		if err != nil {
 			return err
 		}
@@ -216,20 +227,12 @@ func recordStorm(ctx context.Context, s *SQLiteStore, table string, workspaceID,
 			state.StormPausedUntilMs = 0
 		}
 		_, err = conn.ExecContext(ctx,
-			`UPDATE `+table+` SET storm_bucket_ms = ?, storm_count = ?, storm_paused_until_ms = ? WHERE workspace_id = ? AND id = ?`,
-			state.StormBucketMs, state.StormCount, state.StormPausedUntilMs, workspaceID, entityID)
+			`UPDATE webhooks SET storm_bucket_ms = ?, storm_count = ?, storm_paused_until_ms = ? WHERE workspace_id = ? AND id = ?`,
+			state.StormBucketMs, state.StormCount, state.StormPausedUntilMs, workspaceID, webhookID)
 		return err
 	})
 	if err != nil {
 		return false, false, models.StormState{}, err
 	}
 	return paused, justPaused, state, nil
-}
-
-func (s *SQLiteStore) RecordAlertChannelStorm(ctx context.Context, workspaceID, channelID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (bool, bool, models.StormState, error) {
-	return recordStorm(ctx, s, "alert_channels", workspaceID, channelID, now, window, threshold, pauseDuration)
-}
-
-func (s *SQLiteStore) RecordWakeupStorm(ctx context.Context, workspaceID, wakeupID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (bool, bool, models.StormState, error) {
-	return recordStorm(ctx, s, "agent_wakeups", workspaceID, wakeupID, now, window, threshold, pauseDuration)
 }

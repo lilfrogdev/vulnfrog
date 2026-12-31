@@ -175,37 +175,55 @@ func TestNotificationRequestJSONOptionalFields(t *testing.T) {
 		return out
 	}
 
-	minimal := marshalMap(AlertChannelUpsertRequest{ID: "ach_1"})
-	for _, key := range []string{"name", "type", "enabled", "min_severity", "host_tags", "categories", "cooldown_minutes", "timeout_seconds", "payload_mode", "config"} {
+	minimal := marshalMap(WebhookRequest{})
+	for _, key := range []string{"id", "name", "url", "enabled", "payload_format", "signing_secret", "headers", "min_severity", "events", "cooldown_minutes", "max_per_hour", "repeat_mode", "include_mcp_token", "prompt_template", "host_tags", "categories", "timeout_seconds", "payload_mode"} {
 		if _, ok := minimal[key]; ok {
-			t.Errorf("minimal alert request sent unset field %q: %v", key, minimal)
+			t.Errorf("minimal webhook request sent unset field %q: %v", key, minimal)
 		}
 	}
 
 	emptyTags := map[string]string{}
 	emptyCats := []models.FindingCategory{}
+	emptyEvents := []string{}
 	timeout := 12
 	mode := "compact"
 	enabled := false
-	minSev := ""
 	cooldown := 15
-	full := marshalMap(AlertChannelUpsertRequest{
-		ID:              "ach_1",
+	maxPerHour := 50
+	secret := "signing-secret-0123456789"
+	prompt := "Investigate {{case_id}}"
+	include := true
+	full := marshalMap(WebhookRequest{
+		ID:              "whk_1",
 		Name:            "hook",
-		Type:            "webhook",
+		URL:             "https://hooks.example.com/x",
 		Enabled:         &enabled,
-		MinSeverity:     &minSev,
+		PayloadFormat:   "ocsf",
+		SigningSecret:   &secret,
+		Headers:         map[string]string{"X-Custom": "value"},
+		MinSeverity:     "high",
+		Events:          &emptyEvents,
+		CooldownMinutes: &cooldown,
+		MaxPerHour:      &maxPerHour,
+		RepeatMode:      "once",
+		IncludeMCPToken: &include,
+		PromptTemplate:  &prompt,
 		HostTags:        &emptyTags,
 		Categories:      &emptyCats,
-		CooldownMinutes: optionalInt{Set: true, Value: &cooldown},
 		TimeoutSeconds:  &timeout,
 		PayloadMode:     &mode,
 	})
 	if v, ok := full["enabled"]; !ok || v != false {
 		t.Fatalf("enabled = %v present=%t, want false present", v, ok)
 	}
-	if v, ok := full["min_severity"]; !ok || v != "" {
-		t.Fatalf("min_severity = %v present=%t, want empty present", v, ok)
+	if got, ok := full["cooldown_minutes"].(float64); !ok || got != 15 {
+		t.Fatalf("cooldown_minutes = %#v, want 15", full["cooldown_minutes"])
+	}
+	if got, ok := full["max_per_hour"].(float64); !ok || got != 50 {
+		t.Fatalf("max_per_hour = %#v, want 50", full["max_per_hour"])
+	}
+	if events, ok := full["events"].([]any); !ok || len(events) != 0 {
+		t.Fatalf("events = %#v, want empty array", full["events"])
 	}
 	if tags, ok := full["host_tags"].(map[string]any); !ok || len(tags) != 0 {
 		t.Fatalf("host_tags = %#v, want empty object", full["host_tags"])
@@ -213,46 +231,27 @@ func TestNotificationRequestJSONOptionalFields(t *testing.T) {
 	if cats, ok := full["categories"].([]any); !ok || len(cats) != 0 {
 		t.Fatalf("categories = %#v, want empty array", full["categories"])
 	}
-	if got, ok := full["cooldown_minutes"].(float64); !ok || got != 15 {
-		t.Fatalf("cooldown_minutes = %#v, want 15", full["cooldown_minutes"])
-	}
 	if got, ok := full["timeout_seconds"].(float64); !ok || got != 12 {
 		t.Fatalf("timeout_seconds = %#v, want 12", full["timeout_seconds"])
 	}
-	if full["payload_mode"] != "compact" {
-		t.Fatalf("payload_mode = %#v, want compact", full["payload_mode"])
+	if full["payload_mode"] != "compact" || full["payload_format"] != "ocsf" || full["repeat_mode"] != "once" {
+		t.Fatalf("webhook request = %v", full)
+	}
+	if full["signing_secret"] != secret || full["include_mcp_token"] != true || full["prompt_template"] != prompt {
+		t.Fatalf("webhook secrets/prompt = %v", full)
 	}
 
-	inherit := marshalMap(AlertChannelUpsertRequest{
-		ID:              "ach_1",
-		CooldownMinutes: optionalInt{Set: true, Value: nil},
-	})
-	if v, ok := inherit["cooldown_minutes"]; !ok || v != nil {
-		t.Fatalf("inherited cooldown_minutes = %#v present=%t, want null present", v, ok)
-	}
-
-	wakeupUpdate := marshalMap(WakeupUpdateRequest{
-		HostTags:       &emptyTags,
-		Categories:     &emptyCats,
-		TimeoutSeconds: &timeout,
-		PayloadMode:    &mode,
-	})
-	if tags, ok := wakeupUpdate["host_tags"].(map[string]any); !ok || len(tags) != 0 {
-		t.Fatalf("wakeup host_tags = %#v, want empty object", wakeupUpdate["host_tags"])
-	}
-	if cats, ok := wakeupUpdate["categories"].([]any); !ok || len(cats) != 0 {
-		t.Fatalf("wakeup categories = %#v, want empty array", wakeupUpdate["categories"])
-	}
-	if got, ok := wakeupUpdate["timeout_seconds"].(float64); !ok || got != 12 {
-		t.Fatalf("wakeup timeout_seconds = %#v, want 12", wakeupUpdate["timeout_seconds"])
-	}
-	if wakeupUpdate["payload_mode"] != "compact" {
-		t.Fatalf("wakeup payload_mode = %#v, want compact", wakeupUpdate["payload_mode"])
-	}
-	for _, key := range []string{"name", "target_type", "enabled", "min_severity", "events", "cooldown_minutes", "max_per_hour", "include_mcp_token", "repeat_mode", "config"} {
-		if _, ok := wakeupUpdate[key]; ok {
-			t.Errorf("wakeup update sent unset field %q: %v", key, wakeupUpdate)
+	update := marshalMap(WebhookRequest{Enabled: &enabled, IncludeMCPToken: &include})
+	for _, key := range []string{"name", "url", "min_severity", "events", "cooldown_minutes", "max_per_hour", "repeat_mode", "signing_secret", "headers", "prompt_template", "host_tags", "categories", "timeout_seconds", "payload_mode"} {
+		if _, ok := update[key]; ok {
+			t.Errorf("webhook update sent unset field %q: %v", key, update)
 		}
+	}
+	if v, ok := update["enabled"]; !ok || v != false {
+		t.Fatalf("update enabled = %v present=%t, want false present", v, ok)
+	}
+	if v, ok := update["include_mcp_token"]; !ok || v != true {
+		t.Fatalf("update include_mcp_token = %v present=%t, want true present", v, ok)
 	}
 
 	enforce := false

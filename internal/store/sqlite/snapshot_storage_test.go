@@ -73,9 +73,12 @@ func measureSQLiteAllocatedBytes(t *testing.T, db *sql.DB) int64 {
 	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		t.Fatalf("wal checkpoint: %v", err)
 	}
-	var pages, pageSize int64
+	var pages, freePages, pageSize int64
 	if err := db.QueryRow(`PRAGMA page_count`).Scan(&pages); err != nil {
 		t.Fatalf("page_count: %v", err)
+	}
+	if err := db.QueryRow(`PRAGMA freelist_count`).Scan(&freePages); err != nil {
+		t.Fatalf("freelist_count: %v", err)
 	}
 	if err := db.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
 		t.Fatalf("page_size: %v", err)
@@ -83,7 +86,7 @@ func measureSQLiteAllocatedBytes(t *testing.T, db *sql.DB) int64 {
 	if pages <= 0 || pageSize <= 0 {
 		t.Fatalf("invalid sqlite page stats pages=%d page_size=%d", pages, pageSize)
 	}
-	return pages * pageSize
+	return (pages - freePages) * pageSize
 }
 
 func storageTestPackages() []models.PackageInfo {
@@ -455,8 +458,8 @@ func TestMigration23UpgradeAndDualFormatCoexistence(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 26", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
+		t.Fatalf("upgraded schema version = %d (err=%v), want 27", version, err)
 	}
 	var tableSQL string
 	if err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='snapshot_inventory_blocks'`).Scan(&tableSQL); err != nil {

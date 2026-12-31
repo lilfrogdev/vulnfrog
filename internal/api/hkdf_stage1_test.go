@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -62,7 +61,6 @@ func stage1NewOIDCServer(t *testing.T, st *sqlite.SQLiteStore, idp *oidcMockIdP,
 		Store:              st,
 		Auth:               a,
 		Analyzer:           analyzer.New(nil),
-		Alerts:             alerts.NewRouter(st, nil),
 		LogStore:           logStore,
 		OIDC:               oidcClient,
 		DisableRateLimit:   true,
@@ -303,7 +301,6 @@ func stage1NewAPIEnv(t *testing.T, st *sqlite.SQLiteStore, a *auth.LocalAdminAut
 		Store:              st,
 		Auth:               a,
 		Analyzer:           analyzer.New(nil),
-		Alerts:             alerts.NewRouter(st, nil),
 		BaseURL:            "http://hub.test",
 		DisableRateLimit:   true,
 		AllowHTTPBootstrap: true,

@@ -432,10 +432,6 @@ server:
     driver: "s3"
     dir: "/var/log/vulnfrog"
     retention_days: 14
-    clickhouse_url: "http://clickhouse:8123"
-    clickhouse_db: "vulnfrog_logs"
-    clickhouse_user: "logs"
-    clickhouse_password: "secret"
     s3_endpoint: "http://minio:9000"
     s3_region: "us-west-2"
     s3_bucket: "vulnfrog"
@@ -448,10 +444,6 @@ log_store:
   driver: "s3"
   dir: "/var/log/vulnfrog"
   retention_days: 14
-  clickhouse_url: "http://clickhouse:8123"
-  clickhouse_db: "vulnfrog_logs"
-  clickhouse_user: "logs"
-  clickhouse_password: "secret"
   s3_endpoint: "http://minio:9000"
   s3_region: "us-west-2"
   s3_bucket: "vulnfrog"
@@ -468,19 +460,15 @@ log_store:
 			}
 			got := cfg.LogStore
 			want := LogStoreConfig{
-				Driver:             "s3",
-				Dir:                "/var/log/vulnfrog",
-				RetentionDays:      14,
-				ClickHouseURL:      "http://clickhouse:8123",
-				ClickHouseDB:       "vulnfrog_logs",
-				ClickHouseUser:     "logs",
-				ClickHousePassword: "secret",
-				S3Endpoint:         "http://minio:9000",
-				S3Region:           "us-west-2",
-				S3Bucket:           "vulnfrog",
-				S3Prefix:           "logs/",
-				S3AccessKey:        "access",
-				S3SecretKey:        "secret",
+				Driver:        "s3",
+				Dir:           "/var/log/vulnfrog",
+				RetentionDays: 14,
+				S3Endpoint:    "http://minio:9000",
+				S3Region:      "us-west-2",
+				S3Bucket:      "vulnfrog",
+				S3Prefix:      "logs/",
+				S3AccessKey:   "access",
+				S3SecretKey:   "secret",
 				Parquet: ParquetLogStoreConfig{
 					CompactMinFiles:     16,
 					AutoCompactMinFiles: 32,
@@ -492,9 +480,6 @@ log_store:
 					UploadConcurrency: 4,
 					UploadsPerPass:    32,
 					PassBudget:        5 * time.Second,
-				},
-				ClickHouse: ClickHouseLogStoreConfig{
-					Timeout: 30 * time.Second,
 				},
 			}
 			if got != want {
@@ -518,13 +503,9 @@ func TestLoadHubConfigLogStoreRetentionZeroOverridesDefault(t *testing.T) {
 }
 
 func TestLoadHubConfigLogStoreEnv(t *testing.T) {
-	t.Setenv("VULNFROG_LOG_DRIVER", "clickhouse")
+	t.Setenv("VULNFROG_LOG_DRIVER", "s3_parquet")
 	t.Setenv("VULNFROG_LOG_DIR", "/env/logs")
 	t.Setenv("VULNFROG_LOG_RETENTION_DAYS", "7")
-	t.Setenv("VULNFROG_CLICKHOUSE_URL", "http://env-clickhouse:8123")
-	t.Setenv("VULNFROG_CLICKHOUSE_DB", "env_db")
-	t.Setenv("VULNFROG_CLICKHOUSE_USER", "env_user")
-	t.Setenv("VULNFROG_CLICKHOUSE_PASSWORD", "env_pass")
 	t.Setenv("VULNFROG_S3_ENDPOINT", "http://env-s3:9000")
 	t.Setenv("VULNFROG_S3_REGION", "eu-west-1")
 	t.Setenv("VULNFROG_S3_BUCKET", "env-bucket")
@@ -537,19 +518,15 @@ func TestLoadHubConfigLogStoreEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := LogStoreConfig{
-		Driver:             "clickhouse",
-		Dir:                "/env/logs",
-		RetentionDays:      7,
-		ClickHouseURL:      "http://env-clickhouse:8123",
-		ClickHouseDB:       "env_db",
-		ClickHouseUser:     "env_user",
-		ClickHousePassword: "env_pass",
-		S3Endpoint:         "http://env-s3:9000",
-		S3Region:           "eu-west-1",
-		S3Bucket:           "env-bucket",
-		S3Prefix:           "env/prefix",
-		S3AccessKey:        "env-access",
-		S3SecretKey:        "env-secret",
+		Driver:        "s3_parquet",
+		Dir:           "/env/logs",
+		RetentionDays: 7,
+		S3Endpoint:    "http://env-s3:9000",
+		S3Region:      "eu-west-1",
+		S3Bucket:      "env-bucket",
+		S3Prefix:      "env/prefix",
+		S3AccessKey:   "env-access",
+		S3SecretKey:   "env-secret",
 		Parquet: ParquetLogStoreConfig{
 			CompactMinFiles:     16,
 			AutoCompactMinFiles: 32,
@@ -561,9 +538,6 @@ func TestLoadHubConfigLogStoreEnv(t *testing.T) {
 			UploadConcurrency: 4,
 			UploadsPerPass:    32,
 			PassBudget:        5 * time.Second,
-		},
-		ClickHouse: ClickHouseLogStoreConfig{
-			Timeout: 30 * time.Second,
 		},
 	}
 	if cfg.LogStore != want {
@@ -599,33 +573,33 @@ func TestLoadHubConfigDeclarativeEnvExpansion(t *testing.T) {
 server:
   session_secret: "${VULNFROG_TEST_HUB_SECRET}"
   declarative:
-    alert_channels:
-      - name: "Slack"
-        type: "slack"
-        config:
-          token: "${VULNFROG_TEST_CHANNEL_TOKEN}"
-          fallback: "${VULNFROG_TEST_MISSING:-default-token}"
+    webhooks:
+      - name: "OpsHook"
+        url: "https://hooks.example.com/vulnfrog"
+        headers:
+          X-Token: "${VULNFROG_TEST_CHANNEL_TOKEN}"
+          X-Fallback: "${VULNFROG_TEST_MISSING:-default-token}"
 `,
 		"top_level": `
 server:
   session_secret: "${VULNFROG_TEST_HUB_SECRET}"
 declarative:
-  alert_channels:
-    - name: "Slack"
-      type: "slack"
-      config:
-        token: "${VULNFROG_TEST_CHANNEL_TOKEN}"
-        fallback: "${VULNFROG_TEST_MISSING:-default-token}"
+  webhooks:
+    - name: "OpsHook"
+      url: "https://hooks.example.com/vulnfrog"
+      headers:
+        X-Token: "${VULNFROG_TEST_CHANNEL_TOKEN}"
+        X-Fallback: "${VULNFROG_TEST_MISSING:-default-token}"
 `,
 		"direct": `
 listen_addr: "${VULNFROG_TEST_LISTEN:-:9090}"
 declarative:
-  alert_channels:
-    - name: "Slack"
-      type: "slack"
-      config:
-        token: "${VULNFROG_TEST_CHANNEL_TOKEN}"
-        fallback: "${VULNFROG_TEST_MISSING:-default-token}"
+  webhooks:
+    - name: "OpsHook"
+      url: "https://hooks.example.com/vulnfrog"
+      headers:
+        X-Token: "${VULNFROG_TEST_CHANNEL_TOKEN}"
+        X-Fallback: "${VULNFROG_TEST_MISSING:-default-token}"
 `,
 	}
 	for name, body := range cases {
@@ -640,15 +614,15 @@ declarative:
 			if name == "direct" && cfg.ListenAddr != ":9090" {
 				t.Errorf("ListenAddr = %q, want expanded fallback", cfg.ListenAddr)
 			}
-			if len(cfg.Declarative.AlertChannels) != 1 {
-				t.Fatalf("alert channels = %d, want 1", len(cfg.Declarative.AlertChannels))
+			if len(cfg.Declarative.Webhooks) != 1 {
+				t.Fatalf("webhooks = %d, want 1", len(cfg.Declarative.Webhooks))
 			}
-			got := cfg.Declarative.AlertChannels[0].Config
-			if got["token"] != "chan-token" {
-				t.Errorf("token = %q, want chan-token", got["token"])
+			got := cfg.Declarative.Webhooks[0].Headers
+			if got["X-Token"] != "chan-token" {
+				t.Errorf("X-Token = %q, want chan-token", got["X-Token"])
 			}
-			if got["fallback"] != "default-token" {
-				t.Errorf("fallback = %q, want default-token", got["fallback"])
+			if got["X-Fallback"] != "default-token" {
+				t.Errorf("X-Fallback = %q, want default-token", got["X-Fallback"])
 			}
 		})
 	}
@@ -2014,10 +1988,6 @@ func TestOperationsConfigDefaults(t *testing.T) {
 	if cfg.LogStore.S3 != wantS3 {
 		t.Errorf("LogStore.S3 = %+v, want %+v", cfg.LogStore.S3, wantS3)
 	}
-	wantCH := ClickHouseLogStoreConfig{Timeout: 30 * time.Second}
-	if cfg.LogStore.ClickHouse != wantCH {
-		t.Errorf("LogStore.ClickHouse = %+v, want %+v", cfg.LogStore.ClickHouse, wantCH)
-	}
 	if err := cfg.ValidateOperations(); err != nil {
 		t.Errorf("default config ValidateOperations: %v", err)
 	}
@@ -2026,7 +1996,6 @@ func TestOperationsConfigDefaults(t *testing.T) {
 func TestLoadHubConfigOperationsYAML(t *testing.T) {
 	t.Setenv("OPS_STALE", "2h")
 	t.Setenv("OPS_POLL", "12s")
-	t.Setenv("OPS_CH_TIMEOUT", "45s")
 	serverBody := `
 server:
   auto_close_verified_cases: true
@@ -2054,9 +2023,6 @@ server:
       upload_concurrency: 8
       uploads_per_pass: 64
       pass_budget: "10s"
-    clickhouse:
-      timeout: "${OPS_CH_TIMEOUT}"
-      max_insert_rows: 500
 `
 	directBody := strings.Replace(serverBody, "\nserver:\n", "\n", 1)
 	directBody = strings.ReplaceAll(directBody, "\n  ", "\n")
@@ -2101,10 +2067,6 @@ server:
 			if cfg.LogStore.S3 != wantS3 {
 				t.Errorf("LogStore.S3 = %+v, want %+v", cfg.LogStore.S3, wantS3)
 			}
-			wantCH := ClickHouseLogStoreConfig{Timeout: 45 * time.Second, MaxInsertRows: 500}
-			if cfg.LogStore.ClickHouse != wantCH {
-				t.Errorf("LogStore.ClickHouse = %+v, want %+v", cfg.LogStore.ClickHouse, wantCH)
-			}
 		})
 	}
 }
@@ -2129,8 +2091,6 @@ func TestLoadHubConfigOperationsEnv(t *testing.T) {
 	t.Setenv("VULNFROG_S3_UPLOAD_CONCURRENCY", "2")
 	t.Setenv("VULNFROG_S3_UPLOADS_PER_PASS", "16")
 	t.Setenv("VULNFROG_S3_PASS_BUDGET", "2s")
-	t.Setenv("VULNFROG_CLICKHOUSE_TIMEOUT", "20s")
-	t.Setenv("VULNFROG_CLICKHOUSE_MAX_INSERT_ROWS", "100")
 
 	cfg, err := LoadHubConfig("")
 	if err != nil {
@@ -2163,9 +2123,6 @@ func TestLoadHubConfigOperationsEnv(t *testing.T) {
 	wantS3 := S3LogStoreConfig{Timeout: 15 * time.Second, ReconcileInterval: 10 * time.Second, UploadConcurrency: 2, UploadsPerPass: 16, PassBudget: 2 * time.Second}
 	if cfg.LogStore.S3 != wantS3 {
 		t.Errorf("LogStore.S3 = %+v, want %+v", cfg.LogStore.S3, wantS3)
-	}
-	if cfg.LogStore.ClickHouse != (ClickHouseLogStoreConfig{Timeout: 20 * time.Second, MaxInsertRows: 100}) {
-		t.Errorf("LogStore.ClickHouse = %+v", cfg.LogStore.ClickHouse)
 	}
 }
 
@@ -2247,10 +2204,6 @@ func TestValidateOperationsRejectsOutOfBounds(t *testing.T) {
 		{"s3_uploads_high", func(c *HubConfig) { c.LogStore.S3.UploadsPerPass = 257 }},
 		{"s3_pass_budget_low", func(c *HubConfig) { c.LogStore.S3.PassBudget = 999 * time.Millisecond }},
 		{"s3_pass_budget_high", func(c *HubConfig) { c.LogStore.S3.PassBudget = 61 * time.Second }},
-		{"clickhouse_timeout_low", func(c *HubConfig) { c.LogStore.ClickHouse.Timeout = 4 * time.Second }},
-		{"clickhouse_timeout_high", func(c *HubConfig) { c.LogStore.ClickHouse.Timeout = 121 * time.Second }},
-		{"clickhouse_rows_negative", func(c *HubConfig) { c.LogStore.ClickHouse.MaxInsertRows = -1 }},
-		{"clickhouse_rows_high", func(c *HubConfig) { c.LogStore.ClickHouse.MaxInsertRows = 10001 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2269,7 +2222,6 @@ func TestValidateOperationsRejectsOutOfBounds(t *testing.T) {
 	cfg.Retention.HistoryDays = ip(0)
 	cfg.Retention.SnapshotDays = ip(100000)
 	cfg.LogStore.RetentionDays = 100000
-	cfg.LogStore.ClickHouse.MaxInsertRows = 10000
 	if err := cfg.ValidateOperations(); err != nil {
 		t.Fatalf("boundary config rejected: %v", err)
 	}
@@ -2291,8 +2243,6 @@ func TestLoadHubConfigOperationsRejectsInvalid(t *testing.T) {
 		"s3_bad_duration":     "server:\n  log_store:\n    s3:\n      timeout: \"nope\"\n",
 		"s3_concurrency_high": "server:\n  log_store:\n    s3:\n      upload_concurrency: 17\n",
 		"s3_uploads_high":     "server:\n  log_store:\n    s3:\n      uploads_per_pass: 257\n",
-		"ch_rows_high":        "server:\n  log_store:\n    clickhouse:\n      max_insert_rows: 10001\n",
-		"ch_timeout_low":      "server:\n  log_store:\n    clickhouse:\n      timeout: \"1s\"\n",
 	}
 	for name, body := range yamlCases {
 		t.Run("yaml_"+name, func(t *testing.T) {
@@ -2322,8 +2272,6 @@ func TestLoadHubConfigOperationsRejectsInvalid(t *testing.T) {
 		"VULNFROG_S3_UPLOAD_CONCURRENCY":          "17",
 		"VULNFROG_S3_UPLOADS_PER_PASS":            "257",
 		"VULNFROG_S3_PASS_BUDGET":                 "0s",
-		"VULNFROG_CLICKHOUSE_TIMEOUT":             "1s",
-		"VULNFROG_CLICKHOUSE_MAX_INSERT_ROWS":     "10001",
 	}
 	for key, value := range envCases {
 		t.Run("env_"+key, func(t *testing.T) {

@@ -19,7 +19,6 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
-	"gopkg.in/yaml.v3"
 )
 
 func customizationIntPtr(v int) *int { return &v }
@@ -119,8 +118,8 @@ func TestCustomizationMigrationV23ToV24Upgrade(t *testing.T) {
 	}
 	defer s.Close()
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 26", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
+		t.Fatalf("upgraded schema version = %d (err=%v), want 27", version, err)
 	}
 
 	policy, err := s.GetPolicy(ctx, "ws_v23")
@@ -139,30 +138,10 @@ func TestCustomizationMigrationV23ToV24Upgrade(t *testing.T) {
 		t.Fatalf("upgraded policy optional defaults = %+v", policy)
 	}
 
-	channel, err := s.GetAlertChannel(ctx, "ws_v23", "ch_v23")
-	if err != nil {
-		t.Fatalf("get upgraded alert channel: %v", err)
+	var oldTables int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('alert_channels','agent_wakeups')`).Scan(&oldTables); err != nil || oldTables != 0 {
+		t.Fatalf("legacy routing tables = %d, %v", oldTables, err)
 	}
-	if channel.Name != "Legacy Webhook" || channel.Type != models.AlertChannelWebhook || !channel.Enabled ||
-		!reflect.DeepEqual(channel.Config, map[string]string{"url": "https://legacy.invalid"}) {
-		t.Fatalf("upgraded alert channel = %+v", channel)
-	}
-	if !reflect.DeepEqual(channel.RouteOptions, models.RouteOptions{}) || channel.CooldownMinutes != nil {
-		t.Fatalf("upgraded alert channel route defaults = %+v cooldown=%v", channel.RouteOptions, channel.CooldownMinutes)
-	}
-
-	wakeup, err := s.GetAgentWakeup(ctx, "ws_v23", "wkp_v23")
-	if err != nil {
-		t.Fatalf("get upgraded wakeup: %v", err)
-	}
-	if wakeup.Name != "Legacy Wakeup" || wakeup.TargetType != models.WakeupTargetOpenClaw ||
-		!reflect.DeepEqual(wakeup.Config, map[string]string{"channel": "legacy"}) {
-		t.Fatalf("upgraded wakeup = %+v", wakeup)
-	}
-	if !reflect.DeepEqual(wakeup.RouteOptions, models.RouteOptions{}) {
-		t.Fatalf("upgraded wakeup route defaults = %+v", wakeup.RouteOptions)
-	}
-
 	gotCase, err := s.GetCase(ctx, "ws_v23", "case_v23")
 	if err != nil {
 		t.Fatalf("get upgraded case: %v", err)
@@ -178,7 +157,6 @@ func TestCustomizationTypedPersistence(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	ws := models.DefaultWorkspaceID
-	t1 := ts(2026, 5, 2, 9, 0, 0)
 	t2 := ts(2026, 5, 2, 10, 0, 0)
 
 	policy := models.DefaultPolicy(ws)
@@ -231,104 +209,6 @@ func TestCustomizationTypedPersistence(t *testing.T) {
 		}
 	}
 
-	channel := models.AlertChannel{
-		ID: "chan_custom", WorkspaceID: ws, Name: "Custom Webhook", Type: models.AlertChannelWebhook,
-		Enabled: true, MinSeverity: models.SeverityHigh,
-		RouteOptions: models.RouteOptions{
-			HostTags:       map[string]string{"env": "prod"},
-			Categories:     []models.FindingCategory{models.CategoryExposure, models.CategoryCVE},
-			TimeoutSeconds: customizationIntPtr(20),
-			PayloadMode:    "compact",
-		},
-		CooldownMinutes: customizationIntPtr(10),
-		Config:          map[string]string{"url": "https://example.invalid/hook"},
-		CreatedAt:       t1, UpdatedAt: t2,
-	}
-	if err := s.UpsertAlertChannel(ctx, channel); err != nil {
-		t.Fatalf("upsert alert channel: %v", err)
-	}
-	gotChannel, err := s.GetAlertChannel(ctx, ws, channel.ID)
-	if err != nil {
-		t.Fatalf("get alert channel: %v", err)
-	}
-	if !reflect.DeepEqual(gotChannel, &channel) {
-		t.Fatalf("alert channel round-trip mismatch\n got=%+v\nwant=%+v", gotChannel, channel)
-	}
-	channels, err := s.ListAlertChannels(ctx, ws)
-	if err != nil || len(channels) != 1 || !reflect.DeepEqual(channels[0], channel) {
-		t.Fatalf("list alert channels = %+v, %v; want %+v", channels, err, channel)
-	}
-	var configJSON, routeJSON string
-	if err := s.db.QueryRowContext(ctx, `SELECT config_json, route_json FROM alert_channels WHERE id = ?`, channel.ID).Scan(&configJSON, &routeJSON); err != nil {
-		t.Fatalf("query alert channel json columns: %v", err)
-	}
-	var configMap, routeMap map[string]any
-	if err := json.Unmarshal([]byte(configJSON), &configMap); err != nil {
-		t.Fatalf("config_json invalid %q: %v", configJSON, err)
-	}
-	if !reflect.DeepEqual(configMap, map[string]any{"url": "https://example.invalid/hook"}) {
-		t.Fatalf("config_json leaked route fields: %s", configJSON)
-	}
-	if err := json.Unmarshal([]byte(routeJSON), &routeMap); err != nil {
-		t.Fatalf("route_json invalid %q: %v", routeJSON, err)
-	}
-	for _, key := range []string{"host_tags", "categories", "timeout_seconds", "payload_mode", "cooldown_minutes"} {
-		if _, ok := routeMap[key]; !ok {
-			t.Fatalf("route_json missing top-level %q: %s", key, routeJSON)
-		}
-	}
-	assertAlertChannelTopLevelSerialization(t, channel)
-
-	wakeup := models.AgentWakeup{
-		ID: "wkp_custom", WorkspaceID: ws, Name: "Custom Wakeup", TargetType: models.WakeupTargetOpenClaw,
-		Enabled: true, MinSeverity: models.SeverityHigh,
-		Events: []string{models.WakeupEventFindingOpened}, CooldownMinutes: 45, MaxPerHour: 7,
-		IncludeMCPToken: false, RepeatMode: models.WakeupRepeatCooldown,
-		RouteOptions: models.RouteOptions{
-			HostTags:       map[string]string{"tier": "edge"},
-			Categories:     []models.FindingCategory{models.CategorySSH},
-			TimeoutSeconds: customizationIntPtr(12),
-			PayloadMode:    "minimal",
-		},
-		Config:    map[string]string{"destination": "https://wakeup.invalid"},
-		CreatedAt: t1, UpdatedAt: t2,
-		DelegatedPerms: []string{},
-	}
-	if err := s.UpsertAgentWakeup(ctx, wakeup); err != nil {
-		t.Fatalf("upsert wakeup: %v", err)
-	}
-	gotWakeup, err := s.GetAgentWakeup(ctx, ws, wakeup.ID)
-	if err != nil {
-		t.Fatalf("get wakeup: %v", err)
-	}
-	if !reflect.DeepEqual(gotWakeup, &wakeup) {
-		t.Fatalf("wakeup round-trip mismatch\n got=%+v\nwant=%+v", gotWakeup, wakeup)
-	}
-	wakeups, err := s.ListAgentWakeups(ctx, ws)
-	if err != nil || len(wakeups) != 1 || !reflect.DeepEqual(wakeups[0], wakeup) {
-		t.Fatalf("list wakeups = %+v, %v; want %+v", wakeups, err, wakeup)
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT config_json, route_json FROM agent_wakeups WHERE id = ?`, wakeup.ID).Scan(&configJSON, &routeJSON); err != nil {
-		t.Fatalf("query wakeup json columns: %v", err)
-	}
-	configMap = nil
-	var wakeupRouteMap map[string]any
-	if err := json.Unmarshal([]byte(configJSON), &configMap); err != nil {
-		t.Fatalf("wakeup config_json invalid %q: %v", configJSON, err)
-	}
-	if !reflect.DeepEqual(configMap, map[string]any{"destination": "https://wakeup.invalid"}) {
-		t.Fatalf("wakeup config_json leaked route fields: %s", configJSON)
-	}
-	if err := json.Unmarshal([]byte(routeJSON), &wakeupRouteMap); err != nil {
-		t.Fatalf("wakeup route_json invalid %q: %v", routeJSON, err)
-	}
-	for _, key := range []string{"host_tags", "categories", "timeout_seconds", "payload_mode"} {
-		if _, ok := wakeupRouteMap[key]; !ok {
-			t.Fatalf("wakeup route_json missing top-level %q: %s", key, routeJSON)
-		}
-	}
-	assertWakeupTopLevelSerialization(t, wakeup)
-
 	const hostID = "host_route_hash"
 	mustHost(t, s, ws, hostID, hostID)
 	c := makeCaseForReconcile(ws, hostID, "case_route_hash", "key-route-hash")
@@ -367,90 +247,6 @@ func TestCustomizationTypedPersistence(t *testing.T) {
 	}
 }
 
-func assertAlertChannelTopLevelSerialization(t *testing.T, channel models.AlertChannel) {
-	t.Helper()
-	jsonRaw, err := json.Marshal(channel)
-	if err != nil {
-		t.Fatalf("marshal alert channel json: %v", err)
-	}
-	var jsonMap map[string]any
-	if err := json.Unmarshal(jsonRaw, &jsonMap); err != nil {
-		t.Fatalf("unmarshal alert channel json: %v", err)
-	}
-	for _, key := range []string{"host_tags", "categories", "timeout_seconds", "payload_mode", "cooldown_minutes", "config"} {
-		if _, ok := jsonMap[key]; !ok {
-			t.Fatalf("alert channel json missing top-level %q: %s", key, jsonRaw)
-		}
-	}
-	if _, ok := jsonMap["RouteOptions"]; ok {
-		t.Fatalf("alert channel json nested route options: %s", jsonRaw)
-	}
-	config := jsonMap["config"].(map[string]any)
-	if _, ok := config["host_tags"]; ok || len(config) != 1 {
-		t.Fatalf("alert channel json config leaked route fields: %s", jsonRaw)
-	}
-	yamlRaw, err := yaml.Marshal(channel)
-	if err != nil {
-		t.Fatalf("marshal alert channel yaml: %v", err)
-	}
-	var yamlMap map[string]any
-	if err := yaml.Unmarshal(yamlRaw, &yamlMap); err != nil {
-		t.Fatalf("unmarshal alert channel yaml: %v", err)
-	}
-	for _, key := range []string{"host_tags", "categories", "timeout_seconds", "payload_mode", "cooldown_minutes", "config"} {
-		if _, ok := yamlMap[key]; !ok {
-			t.Fatalf("alert channel yaml missing top-level %q: %s", key, yamlRaw)
-		}
-	}
-	if _, ok := yamlMap["routeoptions"]; ok {
-		t.Fatalf("alert channel yaml nested route options: %s", yamlRaw)
-	}
-	yamlConfig := yamlMap["config"].(map[string]any)
-	if _, ok := yamlConfig["host_tags"]; ok || len(yamlConfig) != 1 {
-		t.Fatalf("alert channel yaml config leaked route fields: %s", yamlRaw)
-	}
-}
-
-func assertWakeupTopLevelSerialization(t *testing.T, wakeup models.AgentWakeup) {
-	t.Helper()
-	jsonRaw, err := json.Marshal(wakeup)
-	if err != nil {
-		t.Fatalf("marshal wakeup json: %v", err)
-	}
-	var jsonMap map[string]any
-	if err := json.Unmarshal(jsonRaw, &jsonMap); err != nil {
-		t.Fatalf("unmarshal wakeup json: %v", err)
-	}
-	for _, key := range []string{"host_tags", "categories", "timeout_seconds", "payload_mode"} {
-		if _, ok := jsonMap[key]; !ok {
-			t.Fatalf("wakeup json missing top-level %q: %s", key, jsonRaw)
-		}
-	}
-	if _, ok := jsonMap["RouteOptions"]; ok {
-		t.Fatalf("wakeup json nested route options: %s", jsonRaw)
-	}
-	config := jsonMap["config"].(map[string]any)
-	if _, ok := config["host_tags"]; ok || len(config) != 1 {
-		t.Fatalf("wakeup json config leaked route fields: %s", jsonRaw)
-	}
-	yamlRaw, err := yaml.Marshal(wakeup)
-	if err != nil {
-		t.Fatalf("marshal wakeup yaml: %v", err)
-	}
-	var yamlMap map[string]any
-	if err := yaml.Unmarshal(yamlRaw, &yamlMap); err != nil {
-		t.Fatalf("unmarshal wakeup yaml: %v", err)
-	}
-	for _, key := range []string{"host_tags", "categories", "timeout_seconds", "payload_mode"} {
-		if _, ok := yamlMap[key]; !ok {
-			t.Fatalf("wakeup yaml missing top-level %q: %s", key, yamlRaw)
-		}
-	}
-	if _, ok := yamlMap["routeoptions"]; ok {
-		t.Fatalf("wakeup yaml nested route options: %s", yamlRaw)
-	}
-}
-
 func TestCustomizationCorruptJSONFailsSafely(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -483,69 +279,36 @@ func TestCustomizationCorruptJSONFailsSafely(t *testing.T) {
 		}
 	}
 
-	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
-		ID: "chan_corrupt", WorkspaceID: ws, Name: "Channel", Type: models.AlertChannelWebhook,
-		Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"url": "https://example.invalid"},
+	if err := s.UpsertWebhook(ctx, models.Webhook{
+		ID: "whk_corrupt", WorkspaceID: ws, Name: "Webhook",
+		Enabled: true, MinSeverity: models.SeverityHigh, URL: "https://webhook.invalid",
 	}); err != nil {
-		t.Fatalf("upsert alert channel: %v", err)
+		t.Fatalf("upsert webhook: %v", err)
 	}
 	for _, raw := range []string{"", "{}"} {
-		if _, err := s.db.ExecContext(ctx, `UPDATE alert_channels SET route_json = ? WHERE id = ?`, raw, "chan_corrupt"); err != nil {
-			t.Fatalf("set alert route_json %q: %v", raw, err)
+		if _, err := s.db.ExecContext(ctx, `UPDATE webhooks SET route_json = ? WHERE id = ?`, raw, "whk_corrupt"); err != nil {
+			t.Fatalf("set webhook route_json %q: %v", raw, err)
 		}
-		got, err := s.GetAlertChannel(ctx, ws, "chan_corrupt")
+		got, err := s.GetWebhook(ctx, ws, "whk_corrupt")
 		if err != nil {
-			t.Fatalf("get alert channel with %q route: %v", raw, err)
-		}
-		if !reflect.DeepEqual(got.RouteOptions, models.RouteOptions{}) || got.CooldownMinutes != nil {
-			t.Fatalf("alert route %q decoded non-zero: %+v", raw, got)
-		}
-		if list, err := s.ListAlertChannels(ctx, ws); err != nil || len(list) != 1 || !reflect.DeepEqual(list[0].RouteOptions, models.RouteOptions{}) {
-			t.Fatalf("list alert channels with %q route = %+v, %v", raw, list, err)
-		}
-	}
-	for _, raw := range []string{"{", `{"cooldown_minutes":"bad"}`, `{"unknown":1}`} {
-		if _, err := s.db.ExecContext(ctx, `UPDATE alert_channels SET route_json = ? WHERE id = ?`, raw, "chan_corrupt"); err != nil {
-			t.Fatalf("set corrupt alert route_json %q: %v", raw, err)
-		}
-		if _, err := s.GetAlertChannel(ctx, ws, "chan_corrupt"); err == nil {
-			t.Fatalf("get alert channel with corrupt route_json %q succeeded", raw)
-		}
-		if _, err := s.ListAlertChannels(ctx, ws); err == nil {
-			t.Fatalf("list alert channels with corrupt route_json %q succeeded", raw)
-		}
-	}
-
-	if err := s.UpsertAgentWakeup(ctx, models.AgentWakeup{
-		ID: "wkp_corrupt", WorkspaceID: ws, Name: "Wakeup", TargetType: models.WakeupTargetOpenClaw,
-		Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"destination": "https://wakeup.invalid"},
-	}); err != nil {
-		t.Fatalf("upsert wakeup: %v", err)
-	}
-	for _, raw := range []string{"", "{}"} {
-		if _, err := s.db.ExecContext(ctx, `UPDATE agent_wakeups SET route_json = ? WHERE id = ?`, raw, "wkp_corrupt"); err != nil {
-			t.Fatalf("set wakeup route_json %q: %v", raw, err)
-		}
-		got, err := s.GetAgentWakeup(ctx, ws, "wkp_corrupt")
-		if err != nil {
-			t.Fatalf("get wakeup with %q route: %v", raw, err)
+			t.Fatalf("get webhook with %q route: %v", raw, err)
 		}
 		if !reflect.DeepEqual(got.RouteOptions, models.RouteOptions{}) {
-			t.Fatalf("wakeup route %q decoded non-zero: %+v", raw, got)
+			t.Fatalf("webhook route %q decoded non-zero: %+v", raw, got)
 		}
-		if list, err := s.ListAgentWakeups(ctx, ws); err != nil || len(list) != 1 || !reflect.DeepEqual(list[0].RouteOptions, models.RouteOptions{}) {
-			t.Fatalf("list wakeups with %q route = %+v, %v", raw, list, err)
+		if list, err := s.ListWebhooks(ctx, ws); err != nil || len(list) != 1 || !reflect.DeepEqual(list[0].RouteOptions, models.RouteOptions{}) {
+			t.Fatalf("list webhooks with %q route = %+v, %v", raw, list, err)
 		}
 	}
 	for _, raw := range []string{"{", "not-json", `{"unknown":1}`} {
-		if _, err := s.db.ExecContext(ctx, `UPDATE agent_wakeups SET route_json = ? WHERE id = ?`, raw, "wkp_corrupt"); err != nil {
-			t.Fatalf("set corrupt wakeup route_json %q: %v", raw, err)
+		if _, err := s.db.ExecContext(ctx, `UPDATE webhooks SET route_json = ? WHERE id = ?`, raw, "whk_corrupt"); err != nil {
+			t.Fatalf("set corrupt webhook route_json %q: %v", raw, err)
 		}
-		if _, err := s.GetAgentWakeup(ctx, ws, "wkp_corrupt"); err == nil {
-			t.Fatalf("get wakeup with corrupt route_json %q succeeded", raw)
+		if _, err := s.GetWebhook(ctx, ws, "whk_corrupt"); err == nil {
+			t.Fatalf("get webhook with corrupt route_json %q succeeded", raw)
 		}
-		if _, err := s.ListAgentWakeups(ctx, ws); err == nil {
-			t.Fatalf("list wakeups with corrupt route_json %q succeeded", raw)
+		if _, err := s.ListWebhooks(ctx, ws); err == nil {
+			t.Fatalf("list webhooks with corrupt route_json %q succeeded", raw)
 		}
 	}
 }
@@ -557,58 +320,30 @@ func TestCustomizationClearPopulatedRoutesAndPolicyMarshalError(t *testing.T) {
 	ws := models.DefaultWorkspaceID
 
 	timeout := 15
-	cooldown := 30
-	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
-		ID: "chan_clear_pop", WorkspaceID: ws, Name: "Populated", Type: models.AlertChannelWebhook,
-		Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"url": "https://example.invalid"},
-		RouteOptions: models.RouteOptions{
-			HostTags: map[string]string{"env": "prod"}, Categories: []models.FindingCategory{models.CategoryCVE},
-			TimeoutSeconds: &timeout, PayloadMode: "compact",
-		},
-		CooldownMinutes: &cooldown,
-	}); err != nil {
-		t.Fatalf("upsert alert channel: %v", err)
-	}
-	fetchedCh, err := s.GetAlertChannel(ctx, ws, "chan_clear_pop")
-	if err != nil {
-		t.Fatalf("get alert channel: %v", err)
-	}
-	fetchedCh.ClearRouteOptions = true
-	if err := s.UpsertAlertChannel(ctx, *fetchedCh); err != nil {
-		t.Fatalf("clear populated alert channel: %v", err)
-	}
-	clearedCh, err := s.GetAlertChannel(ctx, ws, "chan_clear_pop")
-	if err != nil {
-		t.Fatalf("get cleared alert channel: %v", err)
-	}
-	if !reflect.DeepEqual(clearedCh.RouteOptions, models.RouteOptions{}) || clearedCh.CooldownMinutes != nil {
-		t.Fatalf("populated alert route not cleared: %+v", clearedCh)
-	}
-
-	if err := s.UpsertAgentWakeup(ctx, models.AgentWakeup{
-		ID: "wkp_clear_pop", WorkspaceID: ws, Name: "Populated", TargetType: models.WakeupTargetOpenClaw,
-		Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"destination": "https://wakeup.invalid"},
+	if err := s.UpsertWebhook(ctx, models.Webhook{
+		ID: "whk_clear_pop", WorkspaceID: ws, Name: "Populated",
+		Enabled: true, MinSeverity: models.SeverityHigh, URL: "https://webhook.invalid",
 		RouteOptions: models.RouteOptions{
 			HostTags: map[string]string{"tier": "web"}, Categories: []models.FindingCategory{models.CategorySSH},
 			TimeoutSeconds: &timeout, PayloadMode: "summary",
 		},
 	}); err != nil {
-		t.Fatalf("upsert wakeup: %v", err)
+		t.Fatalf("upsert webhook: %v", err)
 	}
-	fetchedWkp, err := s.GetAgentWakeup(ctx, ws, "wkp_clear_pop")
+	fetched, err := s.GetWebhook(ctx, ws, "whk_clear_pop")
 	if err != nil {
-		t.Fatalf("get wakeup: %v", err)
+		t.Fatalf("get webhook: %v", err)
 	}
-	fetchedWkp.ClearRouteOptions = true
-	if err := s.UpsertAgentWakeup(ctx, *fetchedWkp); err != nil {
-		t.Fatalf("clear populated wakeup: %v", err)
+	fetched.ClearRouteOptions = true
+	if err := s.UpsertWebhook(ctx, *fetched); err != nil {
+		t.Fatalf("clear populated webhook: %v", err)
 	}
-	clearedWkp, err := s.GetAgentWakeup(ctx, ws, "wkp_clear_pop")
+	cleared, err := s.GetWebhook(ctx, ws, "whk_clear_pop")
 	if err != nil {
-		t.Fatalf("get cleared wakeup: %v", err)
+		t.Fatalf("get cleared webhook: %v", err)
 	}
-	if !reflect.DeepEqual(clearedWkp.RouteOptions, models.RouteOptions{}) {
-		t.Fatalf("populated wakeup route not cleared: %+v", clearedWkp)
+	if !reflect.DeepEqual(cleared.RouteOptions, models.RouteOptions{}) {
+		t.Fatalf("populated webhook route not cleared: %+v", cleared)
 	}
 
 	badPolicy := models.DefaultPolicy(ws)
@@ -753,8 +488,8 @@ func TestPruneExpiredHistoryWithOptionsIndependentRetention(t *testing.T) {
 		}
 	}
 	for _, item := range []models.DeliveryOutboxItem{
-		{ID: "outbox_opt_old", WorkspaceID: ws, Kind: models.DeliveryKindAlert, DedupeKey: "old", PayloadJSON: `{}`, Status: models.DeliveryStatusDelivered, CreatedAt: old, UpdatedAt: old, NextAttemptAt: old, DeliveredAt: &old},
-		{ID: "outbox_opt_recent", WorkspaceID: ws, Kind: models.DeliveryKindAlert, DedupeKey: "recent", PayloadJSON: `{}`, Status: models.DeliveryStatusDelivered, CreatedAt: recent, UpdatedAt: recent, NextAttemptAt: recent, DeliveredAt: &recent},
+		{ID: "outbox_opt_old", WorkspaceID: ws, Kind: models.DeliveryKindWebhook, DedupeKey: "old", PayloadJSON: `{}`, Status: models.DeliveryStatusDelivered, CreatedAt: old, UpdatedAt: old, NextAttemptAt: old, DeliveredAt: &old},
+		{ID: "outbox_opt_recent", WorkspaceID: ws, Kind: models.DeliveryKindWebhook, DedupeKey: "recent", PayloadJSON: `{}`, Status: models.DeliveryStatusDelivered, CreatedAt: recent, UpdatedAt: recent, NextAttemptAt: recent, DeliveredAt: &recent},
 	} {
 		if _, err := s.EnqueueDelivery(ctx, item); err != nil {
 			t.Fatalf("enqueue delivery %s: %v", item.ID, err)
@@ -1177,105 +912,45 @@ func TestCustomizationRoutePersistencePreservesStoredOptions(t *testing.T) {
 		TimeoutSeconds: customizationIntPtr(20),
 		PayloadMode:    "compact",
 	}
-	channel := models.AlertChannel{
-		ID: "chan_route_preserve", WorkspaceID: ws, Name: "Route", Type: models.AlertChannelWebhook,
-		Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"url": "https://example.invalid"},
-		RouteOptions: route, CooldownMinutes: customizationIntPtr(10),
-	}
-	if err := s.UpsertAlertChannel(ctx, channel); err != nil {
-		t.Fatalf("upsert initial channel: %v", err)
-	}
-	preserved := channel
-	preserved.Name = "Route Renamed"
-	preserved.RouteOptions = models.RouteOptions{}
-	preserved.CooldownMinutes = nil
-	if err := s.UpsertAlertChannel(ctx, preserved); err != nil {
-		t.Fatalf("upsert channel preserving route: %v", err)
-	}
-	got, err := s.GetAlertChannel(ctx, ws, channel.ID)
-	if err != nil {
-		t.Fatalf("get channel: %v", err)
-	}
-	if got.Name != "Route Renamed" || !reflect.DeepEqual(got.RouteOptions, route) || got.CooldownMinutes == nil || *got.CooldownMinutes != 10 {
-		t.Fatalf("zero-route upsert did not preserve route: %+v", got)
-	}
-	updated := preserved
-	updated.RouteOptions = models.RouteOptions{PayloadMode: "full"}
-	if err := s.UpsertAlertChannel(ctx, updated); err != nil {
-		t.Fatalf("upsert channel updating route: %v", err)
-	}
-	got, err = s.GetAlertChannel(ctx, ws, channel.ID)
-	if err != nil {
-		t.Fatalf("get updated channel: %v", err)
-	}
-	if !reflect.DeepEqual(got.RouteOptions, models.RouteOptions{PayloadMode: "full"}) || got.CooldownMinutes != nil {
-		t.Fatalf("route update = %+v cooldown=%v", got.RouteOptions, got.CooldownMinutes)
-	}
-	cleared := preserved
-	cleared.RouteOptions = models.RouteOptions{ClearRouteOptions: true}
-	if err := s.UpsertAlertChannel(ctx, cleared); err != nil {
-		t.Fatalf("upsert channel clearing route: %v", err)
-	}
-	got, err = s.GetAlertChannel(ctx, ws, channel.ID)
-	if err != nil {
-		t.Fatalf("get cleared channel: %v", err)
-	}
-	if !reflect.DeepEqual(got.RouteOptions, models.RouteOptions{}) || got.CooldownMinutes != nil {
-		t.Fatalf("route clear = %+v cooldown=%v", got.RouteOptions, got.CooldownMinutes)
-	}
-	if err := s.UpsertAlertChannel(ctx, channel); err != nil {
-		t.Fatalf("restore channel route: %v", err)
-	}
-	emptyField := channel
-	emptyField.RouteOptions = models.RouteOptions{HostTags: map[string]string{}}
-	emptyField.CooldownMinutes = nil
-	if err := s.UpsertAlertChannel(ctx, emptyField); err != nil {
-		t.Fatalf("upsert channel with empty route map: %v", err)
-	}
-	got, err = s.GetAlertChannel(ctx, ws, channel.ID)
-	if err != nil || !reflect.DeepEqual(got.RouteOptions, models.RouteOptions{}) {
-		t.Fatalf("empty route map did not clear route: %+v, %v", got, err)
-	}
-
-	wakeup := models.AgentWakeup{
-		ID: "wkp_route_preserve", WorkspaceID: ws, Name: "Wakeup", TargetType: models.WakeupTargetOpenClaw,
-		Enabled: true, MinSeverity: models.SeverityHigh, Events: []string{models.WakeupEventFindingOpened},
-		CooldownMinutes: 5, MaxPerHour: 3, Config: map[string]string{"destination": "https://wakeup.invalid"},
+	webhook := models.Webhook{
+		ID: "whk_route_preserve", WorkspaceID: ws, Name: "Webhook",
+		Enabled: true, MinSeverity: models.SeverityHigh, Events: []string{models.WebhookEventCaseOpened},
+		CooldownMinutes: 5, MaxPerHour: 3, URL: "https://webhook.invalid",
 		RouteOptions: route,
 	}
-	if err := s.UpsertAgentWakeup(ctx, wakeup); err != nil {
-		t.Fatalf("upsert initial wakeup: %v", err)
+	if err := s.UpsertWebhook(ctx, webhook); err != nil {
+		t.Fatalf("upsert initial webhook: %v", err)
 	}
-	wakeupPreserved := wakeup
-	wakeupPreserved.Name = "Wakeup Renamed"
-	wakeupPreserved.RouteOptions = models.RouteOptions{}
-	if err := s.UpsertAgentWakeup(ctx, wakeupPreserved); err != nil {
-		t.Fatalf("upsert wakeup preserving route: %v", err)
+	webhookPreserved := webhook
+	webhookPreserved.Name = "Webhook Renamed"
+	webhookPreserved.RouteOptions = models.RouteOptions{}
+	if err := s.UpsertWebhook(ctx, webhookPreserved); err != nil {
+		t.Fatalf("upsert webhook preserving route: %v", err)
 	}
-	gotWakeup, err := s.GetAgentWakeup(ctx, ws, wakeup.ID)
+	gotWebhook, err := s.GetWebhook(ctx, ws, webhook.ID)
 	if err != nil {
-		t.Fatalf("get wakeup: %v", err)
+		t.Fatalf("get webhook: %v", err)
 	}
-	if gotWakeup.Name != "Wakeup Renamed" || !reflect.DeepEqual(gotWakeup.RouteOptions, route) {
-		t.Fatalf("zero-route wakeup upsert did not preserve route: %+v", gotWakeup)
+	if gotWebhook.Name != "Webhook Renamed" || !reflect.DeepEqual(gotWebhook.RouteOptions, route) {
+		t.Fatalf("zero-route webhook upsert did not preserve route: %+v", gotWebhook)
 	}
-	wakeupUpdated := wakeupPreserved
-	wakeupUpdated.RouteOptions = models.RouteOptions{Categories: []models.FindingCategory{models.CategorySSH}}
-	if err := s.UpsertAgentWakeup(ctx, wakeupUpdated); err != nil {
-		t.Fatalf("upsert wakeup updating route: %v", err)
+	webhookUpdated := webhookPreserved
+	webhookUpdated.RouteOptions = models.RouteOptions{Categories: []models.FindingCategory{models.CategorySSH}}
+	if err := s.UpsertWebhook(ctx, webhookUpdated); err != nil {
+		t.Fatalf("upsert webhook updating route: %v", err)
 	}
-	gotWakeup, err = s.GetAgentWakeup(ctx, ws, wakeup.ID)
-	if err != nil || !reflect.DeepEqual(gotWakeup.RouteOptions, wakeupUpdated.RouteOptions) {
-		t.Fatalf("wakeup route update = %+v, %v; want %+v", gotWakeup, err, wakeupUpdated.RouteOptions)
+	gotWebhook, err = s.GetWebhook(ctx, ws, webhook.ID)
+	if err != nil || !reflect.DeepEqual(gotWebhook.RouteOptions, webhookUpdated.RouteOptions) {
+		t.Fatalf("webhook route update = %+v, %v; want %+v", gotWebhook, err, webhookUpdated.RouteOptions)
 	}
-	wakeupCleared := wakeupPreserved
-	wakeupCleared.RouteOptions = models.RouteOptions{ClearRouteOptions: true}
-	if err := s.UpsertAgentWakeup(ctx, wakeupCleared); err != nil {
-		t.Fatalf("upsert wakeup clearing route: %v", err)
+	webhookCleared := webhookPreserved
+	webhookCleared.RouteOptions = models.RouteOptions{ClearRouteOptions: true}
+	if err := s.UpsertWebhook(ctx, webhookCleared); err != nil {
+		t.Fatalf("upsert webhook clearing route: %v", err)
 	}
-	gotWakeup, err = s.GetAgentWakeup(ctx, ws, wakeup.ID)
-	if err != nil || !reflect.DeepEqual(gotWakeup.RouteOptions, models.RouteOptions{}) {
-		t.Fatalf("wakeup route clear = %+v, %v", gotWakeup, err)
+	gotWebhook, err = s.GetWebhook(ctx, ws, webhook.ID)
+	if err != nil || !reflect.DeepEqual(gotWebhook.RouteOptions, models.RouteOptions{}) {
+		t.Fatalf("webhook route clear = %+v, %v", gotWebhook, err)
 	}
 }
 

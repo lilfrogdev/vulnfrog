@@ -17,7 +17,6 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -27,7 +26,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 type snapshotAcceptedResponse struct {
@@ -1100,18 +1098,11 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksRefCaseClosure(t *testing.T
 	open := func(st *sqlite.SQLiteStore, disableWorkers bool) (*api.Server, *casesTestEnv, func()) {
 		t.Helper()
 		a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
-		dispatcher := wakeups.NewDispatcher(st, a, nil)
-		if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-			_ = st.Close()
-			t.Fatalf("set canonical base URL: %v", err)
-		}
 		logs := &lifecycleLogStore{}
 		srv := api.NewServer(api.Options{
 			Store:                  st,
 			Auth:                   a,
 			OSVQuerier:             osv,
-			Alerts:                 alerts.NewRouter(st, nil),
-			Wakeups:                dispatcher,
 			LogStore:               logs,
 			BaseURL:                "http://hub.test",
 			DisableRateLimit:       true,
@@ -1120,11 +1111,6 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksRefCaseClosure(t *testing.T
 			DisableAnalysisWorkers: disableWorkers,
 		})
 		ts := httptest.NewServer(srv.Handler())
-		if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-			ts.Close()
-			_ = st.Close()
-			t.Fatalf("set canonical base URL: %v", err)
-		}
 		jar, err := cookiejar.New(nil)
 		if err != nil {
 			ts.Close()
@@ -1272,18 +1258,11 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksCaseClosure(t *testing.T) {
 	open := func(st *sqlite.SQLiteStore, disableWorkers bool) (*api.Server, *casesTestEnv, func()) {
 		t.Helper()
 		a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
-		dispatcher := wakeups.NewDispatcher(st, a, nil)
-		if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-			_ = st.Close()
-			t.Fatalf("set canonical base URL: %v", err)
-		}
 		logs := &lifecycleLogStore{}
 		srv := api.NewServer(api.Options{
 			Store:                  st,
 			Auth:                   a,
 			OSVQuerier:             osv,
-			Alerts:                 alerts.NewRouter(st, nil),
-			Wakeups:                dispatcher,
 			LogStore:               logs,
 			BaseURL:                "http://hub.test",
 			DisableRateLimit:       true,
@@ -1292,11 +1271,6 @@ func TestIngestInventoryRefsCorruptEvidenceMetaBlocksCaseClosure(t *testing.T) {
 			DisableAnalysisWorkers: disableWorkers,
 		})
 		ts := httptest.NewServer(srv.Handler())
-		if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-			ts.Close()
-			_ = st.Close()
-			t.Fatalf("set canonical base URL: %v", err)
-		}
 		jar, err := cookiejar.New(nil)
 		if err != nil {
 			ts.Close()
@@ -1422,7 +1396,6 @@ func newIngestRecoveryEnv(t *testing.T) (*testEnv, string) {
 		Store:                  st,
 		Auth:                   a,
 		Analyzer:               analyzer.New(nil),
-		Alerts:                 alerts.NewRouter(st, nil),
 		BaseURL:                "http://hub.test",
 		DisableRateLimit:       true,
 		AllowHTTPBootstrap:     true,

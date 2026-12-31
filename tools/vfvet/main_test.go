@@ -228,9 +228,9 @@ func TestSecretLeak(t *testing.T) {
 	writeFile(t, badRoot, "internal/models/bad.go", "package models\ntype DTO struct {\n\tSigningSecret string `json:\"signing_secret\"`\n}\n")
 	writeFile(t, badRoot, "internal/auth/bad.go", "package auth\ntype Creds struct {\n\tTokenHash string `json:\"token_hash\"`\n}\n")
 	writeFile(t, badRoot, "internal/api/bad.go", "package api\ntype DTO struct {\n\tCodeHash string\n}\n")
-	writeFile(t, badRoot, "internal/alerts/log.go", "package alerts\nimport (\n\t\"log\"\n\t\"log/slog\"\n)\nfunc f(cfg struct{ ClientSecret string }, token string) {\n\tlog.Printf(\"secret=%s\", cfg.ClientSecret)\n\tslog.Info(\"token\", token)\n}\n")
+	writeFile(t, badRoot, "internal/webhooks/log.go", "package webhooks\nimport (\n\t\"log\"\n\t\"log/slog\"\n)\nfunc f(cfg struct{ ClientSecret string }, token string) {\n\tlog.Printf(\"secret=%s\", cfg.ClientSecret)\n\tslog.Info(\"token\", token)\n}\n")
 	res = runVfvet(t, badRoot, nil, "-checks", "vf-secret-leak", "-skip-deps")
-	requireFail(t, res, "internal/models/bad.go", "SigningSecret", "internal/auth/bad.go", "TokenHash", "internal/api/bad.go", "CodeHash", "internal/alerts/log.go", "log call passes secret-like", "sanitizer")
+	requireFail(t, res, "internal/models/bad.go", "SigningSecret", "internal/auth/bad.go", "TokenHash", "internal/api/bad.go", "CodeHash", "internal/webhooks/log.go", "log call passes secret-like", "sanitizer")
 }
 
 func TestTypographyDash(t *testing.T) {

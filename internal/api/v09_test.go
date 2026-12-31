@@ -358,60 +358,55 @@ func TestPolicyTriagePromptCanaryRoundTripAndAudit(t *testing.T) {
 	}
 }
 
-func TestWakeupRepeatModeAndAudit(t *testing.T) {
+func TestWebhookRepeatModeAndAudit(t *testing.T) {
 	t.Parallel()
 	env := newLogTestEnv(t)
 	env.setupAdmin()
 
 	var created struct {
-		Wakeup models.AgentWakeup `json:"wakeup"`
+		Webhook models.Webhook `json:"webhook"`
 	}
-	resp := env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
+	resp := env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
 		"name":             "audit hook",
-		"target_type":      "agent_webhook",
 		"min_severity":     "high",
 		"repeat_mode":      "once",
-		"config":           map[string]string{"url": "http://127.0.0.1:9/hook"},
+		"url":              "http://127.0.0.1:9/hook",
 		"max_per_hour":     3,
 		"cooldown_minutes": 5,
 	}, "", &created)
 	requireStatus(t, resp, http.StatusCreated)
-	if created.Wakeup.RepeatMode != models.WakeupRepeatOnce {
-		t.Fatalf("created repeat_mode = %q", created.Wakeup.RepeatMode)
+	if created.Webhook.RepeatMode != models.WebhookRepeatOnce {
+		t.Fatalf("created repeat_mode = %q", created.Webhook.RepeatMode)
 	}
-	if created.Wakeup.ID == "" {
-		t.Fatal("created wakeup has no id")
+	if created.Webhook.ID == "" {
+		t.Fatal("created webhook has no id")
 	}
 
 	var updated struct {
-		Wakeup models.AgentWakeup `json:"wakeup"`
+		Webhook models.Webhook `json:"webhook"`
 	}
-	resp = env.request(http.MethodPut, "/api/v1/wakeups/"+created.Wakeup.ID, map[string]any{
+	resp = env.request(http.MethodPut, "/api/v1/webhooks/"+created.Webhook.ID, map[string]any{
 		"repeat_mode": "cooldown",
 	}, "", &updated)
 	requireStatus(t, resp, http.StatusOK)
-	if updated.Wakeup.RepeatMode != models.WakeupRepeatCooldown {
-		t.Fatalf("updated repeat_mode = %q", updated.Wakeup.RepeatMode)
+	if updated.Webhook.RepeatMode != models.WebhookRepeatCooldown {
+		t.Fatalf("updated repeat_mode = %q", updated.Webhook.RepeatMode)
 	}
 
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
 		"name":         "bad hook",
-		"target_type":  "agent_webhook",
 		"repeat_mode":  "forever",
-		"config":       map[string]string{"url": "http://127.0.0.1:9/hook"},
+		"url":          "http://127.0.0.1:9/hook",
 		"max_per_hour": 1,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusBadRequest)
 
-	var audit models.LogQueryResult
-	resp = env.request(http.MethodGet, "/api/v1/audit?action=wakeup.upsert", nil, "", &audit)
-	requireStatus(t, resp, http.StatusOK)
-	if audit.Total != 2 || len(audit.Events) != 2 {
-		t.Fatalf("wakeup audit events = %+v", audit)
-	}
-	for _, event := range audit.Events {
-		if event.Category != "wakeup.upsert" || event.Fields["resource_type"] != "wakeup" {
-			t.Fatalf("unexpected wakeup audit event: %+v", event)
+	for _, action := range []string{"webhook.create", "webhook.update"} {
+		var audit models.LogQueryResult
+		resp = env.request(http.MethodGet, "/api/v1/audit?action="+action, nil, "", &audit)
+		requireStatus(t, resp, http.StatusOK)
+		if audit.Total != 1 || len(audit.Events) != 1 || audit.Events[0].Category != action || audit.Events[0].Fields["resource_type"] != "webhook" {
+			t.Fatalf("unexpected %s audit result: %+v", action, audit)
 		}
 	}
 }

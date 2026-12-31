@@ -14,10 +14,7 @@ type Format string
 
 const (
 	FormatSyslog    Format = "syslog"
-	FormatCEF       Format = "cef"
-	FormatLEEF      Format = "leef"
 	FormatJSON      Format = "json"
-	FormatOTLP      Format = "otlp"
 	FormatDatadogS3 Format = "datadog-s3"
 	FormatCanonical Format = "canonical"
 	FormatDNS       Format = "dns"
@@ -33,7 +30,6 @@ const (
 	MaxFieldKeyBytes   = 64
 	MaxFieldValueBytes = 512
 	MaxSourceBytes     = 64
-	MaxOTLPNestDepth   = 16
 	MaxWarnings        = 100
 )
 
@@ -69,14 +65,8 @@ func ParseFormat(raw string) (Format, error) {
 	switch s {
 	case string(FormatSyslog), "rfc5424", "rfc3164":
 		return FormatSyslog, nil
-	case string(FormatCEF):
-		return FormatCEF, nil
-	case string(FormatLEEF):
-		return FormatLEEF, nil
 	case string(FormatJSON), "jsonl", "ndjson":
 		return FormatJSON, nil
-	case string(FormatOTLP), "otlp-json", "otlp_logs":
-		return FormatOTLP, nil
 	case string(FormatDatadogS3), "datadog":
 		return FormatDatadogS3, nil
 	case string(FormatCanonical):
@@ -92,7 +82,7 @@ func ParseFormat(raw string) (Format, error) {
 
 func IsReservedSource(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(raw, "\x00", "")))
-	return s == "audit" || s == "ebpf" || s == "runtime"
+	return s == "audit" || s == "ebpf" || s == "runtime" || s == "external_decoy"
 }
 
 func Parse(format Format, r io.Reader, opts ParseOptions) (ParseResult, error) {
@@ -142,14 +132,8 @@ func Parse(format Format, r io.Reader, opts ParseOptions) (ParseResult, error) {
 	switch f {
 	case FormatSyslog:
 		err = parseSyslogData(ctx, data)
-	case FormatCEF:
-		err = parseCEFData(ctx, data)
-	case FormatLEEF:
-		err = parseLEEFData(ctx, data)
 	case FormatJSON, FormatDatadogS3:
 		err = parseJSONData(ctx, data)
-	case FormatOTLP:
-		err = parseOTLPData(ctx, data)
 	case FormatCanonical:
 		err = parseCanonicalData(ctx, data)
 	case FormatDNS:
@@ -183,14 +167,8 @@ func (c *parseContext) defaultSource() string {
 	switch c.format {
 	case FormatSyslog:
 		return "syslog"
-	case FormatCEF:
-		return "cef"
-	case FormatLEEF:
-		return "leef"
 	case FormatJSON:
 		return "json"
-	case FormatOTLP:
-		return "otlp"
 	case FormatDatadogS3:
 		return "datadog"
 	case FormatDNS:

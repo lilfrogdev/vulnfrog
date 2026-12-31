@@ -1009,8 +1009,8 @@ func TestErgonomicsToolCountAndSchemas(t *testing.T) {
 	t.Parallel()
 	s, _, _ := newTestServer(t)
 	tools := s.toolList()
-	if len(tools) != 38 {
-		t.Fatalf("MCP tool count = %d, want 38", len(tools))
+	if len(tools) != 36 {
+		t.Fatalf("MCP tool count = %d, want 36", len(tools))
 	}
 	byName := map[string]map[string]any{}
 	for _, tool := range tools {
@@ -1021,6 +1021,13 @@ func TestErgonomicsToolCountAndSchemas(t *testing.T) {
 		"get_host_detail":        {"compact", "include_snapshots", "detail"},
 		"get_compliance_summary": {"compact", "detail"},
 		"get_attack_paths":       {"compact", "detail"},
+		"upsert_webhook": {
+			"id", "name", "url", "enabled", "payload_format", "signing_secret", "headers", "min_severity",
+			"events", "cooldown_minutes", "max_per_hour", "repeat_mode", "include_mcp_token", "prompt_template", "route_options",
+		},
+		"delete_webhook":          {"id"},
+		"test_webhook":            {"id"},
+		"list_webhook_deliveries": {"webhook_id", "limit"},
 	}
 	for name, props := range wantProps {
 		tool, ok := byName[name]

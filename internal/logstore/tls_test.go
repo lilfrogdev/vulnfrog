@@ -43,47 +43,6 @@ func requireLogStoreDefaultProxy(t *testing.T, transport *http.Transport) {
 	}
 }
 
-func TestClickHouseStoreTLSMinVersion(t *testing.T) {
-	defaultStore, err := NewClickHouseStore(ClickHouseConfig{URL: "https://clickhouse.example.com:8443"})
-	if err != nil {
-		t.Fatalf("NewClickHouseStore default: %v", err)
-	}
-	defaultTransport := logStoreHTTPTransport(t, defaultStore.client)
-	if defaultTransport.TLSClientConfig == nil || defaultTransport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
-		t.Fatalf("default TLSClientConfig = %+v, want MinVersion TLS 1.2", defaultTransport.TLSClientConfig)
-	}
-	requireLogStoreDefaultProxy(t, defaultTransport)
-	if defaultTransport.MaxIdleConns != 32 || defaultTransport.MaxIdleConnsPerHost != 16 || defaultTransport.IdleConnTimeout != 90*time.Second {
-		t.Fatalf("transport pooling = %d/%d/%v, want 32/16/90s", defaultTransport.MaxIdleConns, defaultTransport.MaxIdleConnsPerHost, defaultTransport.IdleConnTimeout)
-	}
-
-	store, err := NewClickHouseStore(ClickHouseConfig{URL: "https://clickhouse.example.com:8443", TLSMinVersion: tls.VersionTLS13})
-	if err != nil {
-		t.Fatalf("NewClickHouseStore TLS 1.3: %v", err)
-	}
-	transport := logStoreHTTPTransport(t, store.client)
-	if transport.TLSClientConfig == nil || transport.TLSClientConfig.MinVersion != tls.VersionTLS13 {
-		t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", transport.TLSClientConfig)
-	}
-	requireLogStoreDefaultProxy(t, transport)
-	if transport.MaxIdleConns != 32 || transport.MaxIdleConnsPerHost != 16 || transport.IdleConnTimeout != 90*time.Second {
-		t.Fatalf("transport pooling = %d/%d/%v, want 32/16/90s", transport.MaxIdleConns, transport.MaxIdleConnsPerHost, transport.IdleConnTimeout)
-	}
-
-	srv := newLogStoreTLS12OnlyServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	rejecting, err := NewClickHouseStore(ClickHouseConfig{URL: srv.URL, TLSMinVersion: tls.VersionTLS13})
-	if err != nil {
-		t.Fatalf("NewClickHouseStore rejecting: %v", err)
-	}
-	if err := rejecting.EnsureSchema(context.Background()); err == nil {
-		t.Fatal("expected TLS 1.2-only ClickHouse endpoint to be rejected")
-	} else if !strings.Contains(err.Error(), "protocol version") {
-		t.Fatalf("EnsureSchema error = %v, want TLS protocol version rejection", err)
-	}
-}
-
 func TestS3ParquetStoreTLSMinVersion(t *testing.T) {
 	cfg := S3Config{ReconcileInterval: -1, Bucket: "logs", AccessKey: "access", SecretKey: "secretkey1234567"}
 	defaultStore, err := NewS3ParquetStore(t.TempDir(), cfg)
@@ -133,25 +92,6 @@ func TestS3ParquetStoreTLSMinVersion(t *testing.T) {
 }
 
 func TestOpenPassesTLSMinVersion(t *testing.T) {
-	clickhouse, err := Open(Config{
-		Driver:        DriverClickHouse,
-		ClickHouseURL: "https://clickhouse.example.com:8443",
-		TLSMinVersion: tls.VersionTLS13,
-	})
-	if err != nil {
-		t.Fatalf("Open clickhouse: %v", err)
-	}
-	t.Cleanup(func() { _ = clickhouse.Close() })
-	chStore, ok := clickhouse.(*ClickHouseStore)
-	if !ok {
-		t.Fatalf("Open clickhouse type = %T, want *ClickHouseStore", clickhouse)
-	}
-	chTransport := logStoreHTTPTransport(t, chStore.client)
-	if chTransport.TLSClientConfig == nil || chTransport.TLSClientConfig.MinVersion != tls.VersionTLS13 {
-		t.Fatalf("ClickHouse TLSClientConfig = %+v, want MinVersion TLS 1.3", chTransport.TLSClientConfig)
-	}
-	requireLogStoreDefaultProxy(t, chTransport)
-
 	s3, err := Open(Config{
 		Driver:        DriverS3Parquet,
 		Dir:           t.TempDir(),
@@ -204,14 +144,20 @@ func TestLogHTTPClientFallbackAndCustomClientTLSFloor(t *testing.T) {
 
 	t.Run("custom client with nil transport gets TLS floor without mutating caller", func(t *testing.T) {
 		caller := &http.Client{Timeout: 3 * time.Second}
-		store, err := NewClickHouseStore(ClickHouseConfig{
-			URL:           "https://clickhouse.example.com:8443",
-			HTTPClient:    caller,
-			TLSMinVersion: tls.VersionTLS13,
+		store, err := NewS3ParquetStore(t.TempDir(), S3Config{
+			ReconcileInterval: -1,
+			Endpoint:          "https://s3.example.com",
+			Region:            "us-east-1",
+			Bucket:            "logs",
+			AccessKey:         "access",
+			SecretKey:         "secretkey1234567",
+			HTTPClient:        caller,
+			TLSMinVersion:     tls.VersionTLS13,
 		})
 		if err != nil {
-			t.Fatalf("NewClickHouseStore: %v", err)
+			t.Fatalf("NewS3ParquetStore: %v", err)
 		}
+		t.Cleanup(func() { _ = store.Close() })
 		if caller.Transport != nil || caller.CheckRedirect != nil {
 			t.Fatal("caller http.Client was mutated")
 		}

@@ -57,7 +57,7 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	p := a.newParser("policy", &g)
 	defaultTriagePrompt, canaryPaths := p.fs.String("default-triage-prompt", "", "default triage prompt"), p.fs.String("canary-paths", "", "comma-separated canary paths (empty clears)")
 	runtimeAllowlist, minAlertSeverity := p.fs.String("runtime-allowlist", "", "comma-separated runtime allowlist"), p.fs.String("min-alert-severity", "", "minimum alert severity")
-	alertSeverity := p.fs.String("alert-severity", "", "default alert severity for new alert channels and wakeups (critical|high|medium|low)")
+	alertSeverity := p.fs.String("alert-severity", "", "default alert severity for new webhooks (critical|high|medium|low)")
 	complianceBaseline, fapolicydPolicy := p.fs.String("compliance-baseline", "", "compliance baseline"), p.fs.String("fapolicyd-policy", "", "fapolicyd enforcement policy (off|auto|required)")
 	stormWindow, stormPause := p.fs.String("storm-window", "", "storm window duration"), p.fs.String("storm-pause", "", "storm pause duration")
 	promptFile, scanFailOn := p.fs.String("prompt-file", "", "read the default triage prompt from a file"), p.fs.String("scan-fail-on", "", "scan gate failure severity")

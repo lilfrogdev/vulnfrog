@@ -102,7 +102,7 @@ certification.
 ## Signed Continuous Evidence Packs
 
 `vulnfrog compliance evidence-pack --out evidence.tar.gz [--frameworks
-soc2,iso27001,...] [--sign-key <pem>] [--source-pubkey <pem>]
+cis_ubuntu,cis_rhel,...] [--sign-key <pem>] [--source-pubkey <pem>]
 [--include-verified] [--tag k=v]` builds a bounded compressed archive containing
 framework evaluations and supporting host/finding/CBOM/closure evidence plus a
 deterministic canonical `manifest.json` (schema `vulnfrog.evidence_pack.v1`)

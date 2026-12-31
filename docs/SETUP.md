@@ -47,9 +47,9 @@ toolchain, and no inbound port on monitored hosts.
 
 | Binary | What it does |
 | --- | --- |
-| `vulnfrog` | The single pure-Go operator binary. It is both the first-class terminal CLI and the headless Vulnfrog Server: `vulnfrog login/status/hosts/findings/...` talks to the server over the authenticated REST API, while `vulnfrog serve` runs the server and `vulnfrog server init\|key\|workspace\|auth` handles headless bootstrap. It stores workspaces, roles, members, hosts, snapshots, findings, suppressions, drift, alerts, wakeups, API keys, pairing requests, policy, and FIM baselines in pure-Go SQLite; serves Streamable HTTP `/mcp`, an OAuth 2.1 authorization server with OIDC SSO and zero-JS consent/device/invite pages, `/install.sh`, and JSON discovery on `GET /`. |
+| `vulnfrog` | The single pure-Go operator binary. It is both the first-class terminal CLI and the headless Vulnfrog Server: `vulnfrog login/status/hosts/findings/...` talks to the server over the authenticated REST API, while `vulnfrog serve` runs the server and `vulnfrog server init\|key\|workspace\|auth` handles headless bootstrap. It stores workspaces, roles, members, hosts, snapshots, findings, suppressions, drift, signed webhooks, API keys, pairing requests, policy, and FIM baselines in pure-Go SQLite; serves Streamable HTTP `/mcp`, an OAuth 2.1 authorization server with OIDC SSO and zero-JS consent/device/invite pages, `/install.sh`, and JSON discovery on `GET /`. |
 | `vulnfrog-agent` | Lean static Go binary on each host. Collects listening sockets, firewall posture, SSH config, Docker posture, packages, TLS certificates, and host metadata. Records SHA-256 file integrity baselines and, when opted in, tails auth, audit, firewall, and journald logs and runs a CO-RE eBPF runtime sensor. Supports zero-secret pairing (`pair`) and one-time-token enrollment (`enroll`). Sends snapshots, heartbeats, and events outbound over HTTPS. |
-| Log store | Pluggable external archive for raw security log and runtime events: local partitioned Parquet (default), S3-compatible object storage with a pure-Go SigV4 uploader, or ClickHouse over HTTP. Separate from the SQLite database by design. |
+| Log store | Pluggable external archive for raw security log and runtime events: local partitioned Parquet (default), or S3-compatible object storage with a pure-Go SigV4 uploader (S3 Parquet). Separate from the SQLite database by design. |
 
 The server evaluates findings and drift from each new snapshot, and appends shipped
 security log and runtime events to the configured log store. Agents are pull-free:
@@ -76,7 +76,7 @@ curl -fsSL https://vulnfrog.com/install.sh | sh
 vulnfrog version
 ```
 
-GitHub fallback: `curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.22.0/scripts/install.sh | sh`.
+GitHub fallback: `curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.0/scripts/install.sh | sh`.
 
 `scripts/install.sh` downloads the release binary for your OS and architecture and
 verifies it against the release `SHA256SUMS` before installing to `/usr/local/bin`
@@ -86,7 +86,7 @@ and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.22.0` | Install a specific release (default: latest stable) |
+| `--version v0.23.0` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
 | `--verify-signature` | Verify the signature on `SHA256SUMS` with Cosign |
@@ -99,8 +99,8 @@ binaries are `vulnfrog-windows-amd64.exe` and `vulnfrog-windows-arm64.exe`.
 To pass flags or use the GitHub fallback, download the script first:
 
 ```powershell
-irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.22.0/scripts/install.ps1 -OutFile install.ps1
-.\install.ps1 -Version v0.22.0 -Dir "$HOME\bin" -VerifySignature -DryRun
+irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.0/scripts/install.ps1 -OutFile install.ps1
+.\install.ps1 -Version v0.23.0 -Dir "$HOME\bin" -VerifySignature -DryRun
 ```
 
 Remove `-DryRun` to install. Use `-NoPath` to leave PATH unchanged or `-Uninstall` to remove the CLI.
@@ -124,7 +124,7 @@ with `vulnfrog_agent_install_method: binary`), renders `/etc/vulnfrog/agent.yaml
 (`0600`), optionally enrolls the host, and starts the service only when usable
 credentials exist. `packaging/homebrew/generate-formula.sh` renders a Homebrew
 formula (`vulnfrog.rb`) from a release `SHA256SUMS` file. Neither publishes a
-hosted package repository or Homebrew tap in v0.22.0. See
+hosted package repository or Homebrew tap in v0.23.0. See
 [distribution/packaging.md](distribution/packaging.md).
 
 ### Cosign signature verification
@@ -229,7 +229,7 @@ make test-cli      # end-to-end CLI, server, agent, and MCP smoke suite
 | `make build-linux` | `linux/amd64` and `linux/arm64` builds of both binaries plus `bin/SHA256SUMS` covering all four files, with the same `GOFIPS140=v1.0.0` FIPS 140-3 defaults |
 | `make build-windows` | Windows CLI binaries for amd64 and arm64 |
 | `make test` | `go vet` and Go tests |
-| `make test-cli` | Builds the binaries and runs `scripts/smoke-cli.sh`, an end-to-end two-binary CLI, `serve`/`server`, host tags, zero-secret pairing, PagerDuty/wakeup, declarative reconciliation, OAuth 2.1/MCP, multi-workspace RBAC, fleet CBOM/PQC, governance audit, behavioral agentic detection, and canary trap smoke test |
+| `make test-cli` | Builds the binaries and runs `scripts/smoke-cli.sh`, an end-to-end two-binary CLI, `serve`/`server`, host tags, zero-secret pairing, signed webhook, declarative reconciliation, OAuth 2.1/MCP, multi-workspace RBAC, fleet CBOM/PQC, governance audit, behavioral agentic detection, and canary trap smoke test |
 | `make clean` | Removes `bin/` |
 
 To run a local server from source on loopback:
@@ -339,7 +339,7 @@ server, and starts the service. `--tls acme` includes the
 | `--agent-tls-min-version 1.2\|1.3` | With `--deploy`, write `agent.tls_min_version` into the remote `agent.yaml` (default `1.2`); also `VULNFROG_AGENT_TLS_MIN_VERSION` |
 | `--dry-run` | Prints the ordered deploy plan and exits without installing, starting, or writing remote files |
 | `--non-interactive` | Takes every value from flags or environment variables, so it works in CI and configuration management |
-| `--alert-severity <s>` | Sets the workspace `default_alert_severity` inherited by channels and wakeups that omit `min_severity` |
+| `--alert-severity <s>` | Sets the workspace `default_alert_severity` inherited by signed webhooks that omit `min_severity` |
 | `--log-retention-days <n>` | Sets `log_store.retention_days` (default `30` days when omitted, both normally and under `--profile vps-web`); passing `--log-retention-days=0` explicitly keeps events forever, including under `--profile vps-web` (see [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention)) |
 
 `--alert-severity` can also be set later with `vulnfrog policy set --alert-severity`.
@@ -535,8 +535,8 @@ journalctl -u vulnfrog-agent -f
 Back up the SQLite database from `/var/lib/vulnfrog/` (including its WAL files) or
 with SQLite's online backup API. The server owns the database; do not copy it
 mid-write without a consistent snapshot. The security log archive lives in the log
-store instead: include the Parquet directory, S3 bucket, or ClickHouse database in
-your backup plan if you need historical events.
+store instead: include the Parquet directory or S3 bucket in your backup plan if
+you need historical events.
 
 ## CLI reference and completions
 
@@ -573,13 +573,13 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `--client-tls-min-versi
 | `vulnfrog server init\|key create\|workspace create\|workspace list\|auth approve` | Headless bootstrap and administration against the local database |
 | `vulnfrog server version` | Print the server build version |
 | `vulnfrog version` | Print version, commit, build date, and FIPS runtime fields: `fips` / `fips_build`, `fips_enabled`, `fips_enforced`, and `fips_module_version` (`--json` emits the same fields) |
-| `vulnfrog setup [--mode local\|remote\|docker] [--non-interactive] [--alert-severity <s>]` | Guided first-run setup for the server, CLI, or a Docker deployment; `--alert-severity` sets the workspace default for alert channels and wakeups |
+| `vulnfrog setup [--mode local\|remote\|docker] [--non-interactive] [--alert-severity <s>]` | Guided first-run setup for the server, CLI, or a Docker deployment; `--alert-severity` sets the workspace default for signed webhooks |
 | `vulnfrog scan [user@host] [--offline] [--bundle FILE] [--policy-file FILE] [--top N] [--ssh-port N] [--ssh-identity FILE] [--sudo] [--timeout DUR] [--json]` | Zero-setup read-only local Linux or remote SSH security brief (nothing installed or modified on target; local scan targets Linux servers and exits 2 on macOS/Windows with SSH guidance); `--offline` disables OSV advisory lookups (a remote scan still connects over SSH); `--policy-file` loads a bounded local policy YAML/JSON (up to 64 KiB) without a server |
 | `vulnfrog scan-gate --input FILE\|- [--format auto\|trivy-sarif\|cyclonedx-json] [--fail-on critical\|high\|medium\|low] [--fail-on-kev] [--fail-on-unknown] [--correlate-live] [--subject-digest sha256:...] [--output text\|json\|sarif]` | Evaluate an external Trivy SARIF or CycloneDX artifact for CI; explicitly passed flags override workspace `policy.scan_gate` defaults and the remaining settings still inherit them; requires `scans:evaluate` (plus `hosts:read` and `findings:read` with `--correlate-live`); exit `0` pass, `1` policy violation, `2` invalid input, `3` auth/transport/server error, `4` incomplete or unsupported evaluation |
 | `vulnfrog setup --deploy user@host [--profile vps-web] [--tls acme\|caddy\|tailscale\|none] [--tls-min-version 1.2\|1.3] [--tls-outbound-min-version 1.2\|1.3] [--agent-tls-min-version 1.2\|1.3] [--agent-enable-auto-upgrade[=true\|false]] [--agent-upgrade-wave canary\|standard\|late] [--agent-upgrade-pubkey FILE\|PEM] [--enroll user@host]... [--mcp-auto \| --no-mcp]` | Provision a VPS over SSH from a dry-runnable plan; `vps-web` applies the hardened production profile; `--enroll` adds remote Linux hosts over SSH, `--mcp-auto` / `--no-mcp` control local MCP client detection, and `--agent-enable-auto-upgrade` installs and enables the separate `vulnfrog-agent-upgrade.service` + `.timer` units |
-| `vulnfrog config export [--out FILE]` | Export workspaces, policies, custom roles, alert channels, and wakeups in deterministic order (`--json` for JSON); omits recognized secret fields and strips URL userinfo/query/fragment (URL paths and prompt text are preserved, so review before sharing or committing), drops expired scan exceptions, and writes `--out` as `0600` |
+| `vulnfrog config export [--out FILE]` | Export workspaces, policies, custom roles, and signed webhooks in deterministic order (`--json` for JSON); omits recognized secret fields and strips URL userinfo/query/fragment (URL paths and prompt text are preserved, so review before sharing or committing), drops expired scan exceptions, and writes `--out` as `0600` |
 | `vulnfrog config validate --file FILE` | Strictly validate a YAML or JSON declarative config (up to 1 MiB) with the shared REST/MCP validation; rejects unknown fields and invalid prompt placeholders without writing |
-| `vulnfrog config apply --file FILE [--dry-run]` | Validate and idempotently reconcile workspaces, policies, custom roles, alert channels, and wakeups against the server; omitted or masked secrets preserve existing values, unresolved masked secrets on new resources fail before any write, absent resources are never deleted, and `--dry-run` prints summary counts by default (or ordered per-item actions with `--json`) without writing |
+| `vulnfrog config apply --file FILE [--dry-run]` | Validate and idempotently reconcile workspaces, policies, custom roles, and signed webhooks against the server; omitted or masked secrets preserve existing values, unresolved masked secrets on new resources fail before any write, absent resources are never deleted, and `--dry-run` prints summary counts by default (or ordered per-item actions with `--json`) without writing |
 | `vulnfrog doctor [--bundle]` | Five checks: CLI config, server health/TLS/PQC, authentication, fleet status, and the `/mcp` endpoint; `--bundle` prints a zero-telemetry, secret-redacted diagnostic report to stdout |
 | `vulnfrog completion bash\|zsh\|fish` | Print shell completion for the detected shell |
 | `vulnfrog login [server-url]` | Sign in with OAuth 2.1 device flow; `--read-only` is shorthand for `--scope read` (the legacy `read` scope, which expands to all `*:read` permissions plus `compliance:export`), `--scope` pins the requested scopes, and `--key <key>` saves an API key instead (CI/headless) |
@@ -626,8 +626,9 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `--client-tls-min-versi
 | `vulnfrog enroll ssh <user@host> [user@host2 ...] [--ssh-port N] [--ssh-identity FILE] [--tag k=v]... [--enable-logs] [--enable-ebpf] [--agent-tls-min-version 1.2\|1.3] [--enable-auto-upgrade[=true\|false]] [--upgrade-wave canary\|standard\|late] [--upgrade-pubkey FILE\|PEM] [--upgrade] [--replace-agent-config] [--no-wait] [--dry-run]` | Install, configure, and enroll Linux hosts over SSH, then wait for the first authoritative snapshot and print a host risk brief (refuses loopback or plaintext non-loopback server URLs). Re-runs and `--upgrade` preserve existing `/etc/vulnfrog/agent.yaml`, the systemd unit, host token, and sensor drop-ins by default (a plain re-run keeps an already-installed binary and restarts the service, while `--upgrade` with no provisioning flags refreshes only the binary); passing explicit provisioning flags performs a validated surgical YAML merge with an `agent.yaml.bak` backup and TLS 1.3 downgrade protection, `--enable-auto-upgrade` installs/enables the separate upgrade unit and timer (existing pins are always preserved before binary replacement), and `--replace-agent-config` opts into full config replacement and disables a previously enabled timer when auto-upgrade is not enabled in the new config |
 | `vulnfrog enroll approve <PAIR-CODE> [--workspace <ws>] [--wait]` | Approve a pairing request and register the host (`--wait` waits up to 20s for the first snapshot and prints a risk brief) |
 | `vulnfrog enroll reject <PAIR-CODE>` | Reject a pending pairing request |
-| `vulnfrog alert list\|create\|delete\|test\|history` | Manage Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels, including routing selectors (`--host-tag`, `--category`, `--clear-host-tags`, `--clear-categories`), per-channel cooldown (`--cooldown` or `--inherit-cooldown`), `--timeout`, `--payload-mode standard\|compact`, and email `--require-starttls` |
-| `vulnfrog wakeup list\|create\|delete\|test\|history` | Manage OpenClaw, Hermes, and generic agent wakeups, including `--repeat-mode cooldown\|once`, routing selectors (`--host-tag`, `--category`, `--clear-host-tags`, `--clear-categories`), `--prompt-template` or `--prompt-file`, `--timeout`, and `--payload-mode standard\|compact` |
+| `vulnfrog webhooks list\|create\|update\|delete\|test\|deliveries` | Manage unified signed webhooks: URL, `--payload-format native\|compact\|ocsf`, event subscriptions (`--events`), routing selectors (`--host-tag`, `--category`, `--clear-host-tags`, `--clear-categories`), `--min-severity`, `--cooldown`, `--max-per-hour`, `--repeat-mode cooldown\|once`, HMAC `--secret`, `--headers`, `--include-mcp-token` (HTTPS only), `--timeout`, and `--prompt-template` or `--prompt-file` |
+| `vulnfrog events [--after-id ID] [--limit N] [--kind KIND]... [--host-id ID] [--min-severity S] [--format native\|ocsf]` | Pull workspace-scoped events from the cursor events API without waiting for push delivery |
+| `vulnfrog cases links list\|add\|delete <case-id>` | Manage generic case external links: `list <case-id>`, `add <case-id> --provider P --external-id ID --external-url URL [--title T] [--status S]`, and `delete <case-id> <link-id>` |
 | `vulnfrog mcp [--config FILE]` | Run the built-in stdio-to-HTTP MCP bridge for local MCP clients (auto-refreshing OAuth, zero `npx`) |
 | `vulnfrog mcp-config --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code\|hermes\|openclaw\|cursor\|windsurf\|cline\|zed> [--auth oauth\|api-key] [--transport auto\|http\|stdio] [--write] [--path file]` | Print a ready-to-paste MCP client config (`t3-code` defaults to `stdio` with OAuth auth and to `http` with `--auth api-key`; the six newer clients default to `stdio`; `--path` targets legacy or custom config paths); `--write` updates file-backed client configs in place; see [distribution/mcp-clients.md](distribution/mcp-clients.md) |
 | `vulnfrog report --out report.html` | Write a self-contained offline HTML executive report with fleet CBOM/PQC readiness, fapolicyd compliance status, and host tags |
@@ -1064,7 +1065,7 @@ For script installs, preview the CLI upgrade before applying it:
 
 ```bash
 vulnfrog upgrade --version latest --dry-run --json
-vulnfrog upgrade --version v0.22.0 --verify-signature
+vulnfrog upgrade --version v0.23.0 --verify-signature
 sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart --verify-signature
 ```
 
@@ -1142,7 +1143,7 @@ upgrade them with the agent's opt-in, verified upgrade command:
 ```bash
 sudo vulnfrog-agent upgrade --from-server --restart
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.22.0 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.23.0 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
 sudo vulnfrog-agent upgrade --download-url http://mirror.internal/vulnfrog-agent \
@@ -1301,34 +1302,34 @@ bearer_token_env_var = "VULNFROG_API_KEY"
 ```
 
 Once connected, invoke the **`onboard_workspace`** MCP prompt: `onboard_workspace`,
-`add_server`, `setup_alerts_and_wakeups`, and `triage_fleet` are **MCP prompts**
+`add_server`, `setup_webhooks`, and `triage_fleet` are **MCP prompts**
 served via `prompts/list` and `prompts/get`, not MCP tools in `tools/list`. Use your
 client's `/mcp` or slash-command prompt picker (or call `prompts/get` directly);
 asking an agent to call them as tools fails in clients that don't expose MCP prompts
 automatically. If your client is tool-only, ask your agent to start with
 `get_fleet_overview`, `list_hosts`, and `get_policy` to guide workspace setup. The
-companion prompts `add_server`, `setup_alerts_and_wakeups`, and `triage_fleet` cover
-host enrollment, alerting, and fleet triage. The full tool and prompt reference,
+companion prompts `add_server`, `setup_webhooks`, and `triage_fleet` cover
+host enrollment, signed webhook setup, and fleet triage. The full tool and prompt reference,
 plus the portable agent skill, is in [SKILL.md](../SKILL.md).
 
 | Prompt | What it does | Arguments |
 | --- | --- | --- |
-| `onboard_workspace` | Answer-first, batchable, read-only-safe workspace onboarding: reports fleet state first, batches setup preferences into 1-2 turns (baseline, `fapolicyd_policy`, eBPF/logs/canaries, tags, alerts/wakeups, enrollment), and notes server-side log retention as optional | `workspace?` |
+| `onboard_workspace` | Answer-first, batchable, read-only-safe workspace onboarding: reports fleet state first, batches setup preferences into 1-2 turns (baseline, `fapolicyd_policy`, eBPF/logs/canaries, tags, signed webhooks, enrollment), and notes server-side log retention as optional | `workspace?` |
 | `add_server` | Guided remote Linux host enrollment with tailored `/install.sh` flags, `--tag` pairs, and `PAIR-XXXX` approval | `hostname?`, `tags?`, `enable_ebpf?`, `enable_logs?` |
-| `setup_alerts_and_wakeups` | Configure human alert channels and external AI agent wakeups (`repeat_mode: "once"`, `include_mcp_token`) and test delivery | `workspace?` |
+| `setup_webhooks` | Configure unified signed webhooks (`payload_format`, routing, `repeat_mode`, `include_mcp_token`) and test delivery | `workspace?` |
 | `triage_fleet` | Prioritized fleet triage across posture, findings, attack surface, CVEs, compliance, crypto, and runtime telemetry | `tags?`, `cve_id?` |
 
-The server exposes 38 tools, including `list_hosts`, `get_host_detail`,
+The server exposes 36 tools, including `list_hosts`, `get_host_detail`,
 `get_fleet_overview`, `get_attack_surface`, `get_attack_paths`, `explain_host_risk`,
 `search_inventory`, `assess_cve`, `list_findings`, `get_host_drift`,
 `get_compliance_summary`, `get_crypto_posture`, `export_poam`,
 `query_security_logs`, `query_audit_log`, `verify_audit_log`, `get_fim_status`, `get_runtime_summary`,
-`query_runtime_events`, `get_agent_install_command`, `create_enrollment_token`,
-`set_host_tags`, `suppress_finding`, `unsuppress_finding`, `list_alert_channels`,
-`upsert_alert_channel`, `get_policy`, `update_policy`, `list_pending_pairings`,
-`approve_pairing`, `reject_pairing`, `list_wakeups`, `upsert_wakeup`,
-`delete_wakeup`, `test_wakeup`, `list_workspaces`, `list_roles`, and
-`list_members`. Each tool enforces the same granular permissions as REST; see
+`query_runtime_events`, `get_agent_install_command`,
+`set_host_tags`, `suppress_finding`, `unsuppress_finding`, `list_webhooks`,
+`upsert_webhook`, `delete_webhook`, `test_webhook`, `list_webhook_deliveries`,
+`get_policy`, `update_policy`, `list_pending_pairings`, `approve_pairing`,
+`reject_pairing`, `list_workspaces`, `list_roles`, and `list_members`. Each tool
+enforces the same granular permissions as REST; see
 [AUTHENTICATION.md](AUTHENTICATION.md#roles-and-permissions).
 
 ### MCP Events (SEP-3415)

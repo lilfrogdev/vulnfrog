@@ -42,6 +42,49 @@ var CanonicalFamilies = []ControlFamily{
 // TrackedControls is the flat catalog of the 19 tracked controls.
 var TrackedControls = flattenControls(CanonicalFamilies)
 
+// ControlCrosswalk maps a tracked NIST control to external framework tags.
+type ControlCrosswalk struct {
+	ControlID     string   `json:"control_id"`
+	Family        string   `json:"family"`
+	CrosswalkTags []string `json:"crosswalk_tags,omitempty"`
+}
+
+var controlCrosswalkTags = map[string][]string{
+	"AC-2":  {"SOC2-CC6.1", "ISO27001-A.5.15", "PCI-DSS-7.2", "HIPAA-164.312(a)(1)"},
+	"AC-3":  {"SOC2-CC6.1", "ISO27001-A.8.3", "PCI-DSS-7.1", "HIPAA-164.312(a)(1)"},
+	"AC-6":  {"SOC2-CC6.3", "ISO27001-A.8.2", "PCI-DSS-7.2", "HIPAA-164.312(a)(1)"},
+	"AU-2":  {"SOC2-CC7.2", "ISO27001-A.8.15", "PCI-DSS-10.2", "HIPAA-164.312(b)"},
+	"AU-8":  {"SOC2-CC7.2", "ISO27001-A.8.17", "PCI-DSS-10.4", "HIPAA-164.312(b)"},
+	"AU-12": {"SOC2-CC7.2", "ISO27001-A.8.15", "PCI-DSS-10.2", "HIPAA-164.312(b)"},
+	"CM-6":  {"SOC2-CC6.1", "ISO27001-A.8.9", "PCI-DSS-2.2", "HIPAA-164.312(a)(1)"},
+	"CM-7":  {"SOC2-CC6.8", "ISO27001-A.8.19", "PCI-DSS-2.2", "HIPAA-164.312(a)(1)"},
+	"IA-2":  {"SOC2-CC6.1", "ISO27001-A.8.5", "PCI-DSS-8.3", "HIPAA-164.312(d)"},
+	"IA-3":  {"SOC2-CC6.6", "ISO27001-A.8.20", "PCI-DSS-8.3", "HIPAA-164.312(d)"},
+	"IA-5":  {"SOC2-CC6.1", "ISO27001-A.8.5", "PCI-DSS-8.3", "HIPAA-164.312(d)"},
+	"RA-5":  {"SOC2-CC7.1", "ISO27001-A.8.8", "PCI-DSS-11.3", "HIPAA-164.312(c)(1)"},
+	"SC-7":  {"SOC2-CC6.6", "ISO27001-A.8.20", "PCI-DSS-1.2", "HIPAA-164.312(e)(1)"},
+	"SC-8":  {"SOC2-CC6.7", "ISO27001-A.8.24", "PCI-DSS-4.2", "HIPAA-164.312(e)(1)"},
+	"SC-12": {"SOC2-CC6.7", "ISO27001-A.8.24", "PCI-DSS-4.2", "HIPAA-164.312(e)(1)"},
+	"SC-13": {"SOC2-CC6.7", "ISO27001-A.8.24", "PCI-DSS-4.2", "HIPAA-164.312(e)(1)"},
+	"SC-39": {"SOC2-CC6.8", "ISO27001-A.8.9", "PCI-DSS-2.2", "HIPAA-164.312(a)(1)"},
+	"SI-2":  {"SOC2-CC7.1", "ISO27001-A.8.8", "PCI-DSS-6.3", "HIPAA-164.312(c)(1)"},
+	"SI-16": {"SOC2-CC6.8", "ISO27001-A.8.9", "PCI-DSS-2.2", "HIPAA-164.312(c)(1)"},
+}
+
+// ControlCrosswalks returns the tracked controls with their crosswalk tags.
+func ControlCrosswalks() []ControlCrosswalk {
+	out := make([]ControlCrosswalk, 0, len(TrackedControls))
+	for _, control := range TrackedControls {
+		tags := append([]string(nil), controlCrosswalkTags[control]...)
+		out = append(out, ControlCrosswalk{
+			ControlID:     control,
+			Family:        strings.SplitN(control, "-", 2)[0],
+			CrosswalkTags: tags,
+		})
+	}
+	return out
+}
+
 func flattenControls(families []ControlFamily) []string {
 	controls := make([]string, 0, 19)
 	for _, family := range families {

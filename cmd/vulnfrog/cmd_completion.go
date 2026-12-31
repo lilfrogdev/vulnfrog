@@ -47,13 +47,13 @@ var completionCommands = []completionItem{
 	{"fim", "Show file integrity status"},
 	{"runtime", "Show runtime sensor summary or events"},
 	{"enroll", "Create enrollment tokens, approve pairings, or enroll over SSH"},
-	{"alert", "Manage alert channels and view alert history"},
-	{"wakeup", "Manage agent wakeups and view wakeup history"},
 	{"mcp", "Run stdio MCP bridge for local MCP clients"},
 	{"mcp-config", "Print MCP client configuration"},
 	{"report", "Generate a fleet report"},
 	{"bundle", "Generate keys, sign, and verify offline advisory bundles"},
 	{"cases", "List, inspect, acknowledge, and resolve remediation cases"},
+	{"webhooks", "Manage unified signed webhooks and delivery history"},
+	{"events", "Pull workspace events with cursor pagination"},
 	{"maintenance", "Manage maintenance windows"},
 	{"scan", "Run a zero-setup read-only Linux or remote SSH security scan"},
 	{"scan-gate", "Evaluate Trivy SARIF or CycloneDX SBOM against policy"},
@@ -140,19 +140,14 @@ var completionSubcommands = map[string][]completionItem{
 		{"create", "Create an invite"},
 		{"revoke", "Revoke an invite"},
 	},
-	"alert": {
-		{"list", "List alert channels"},
-		{"create", "Create or update an alert channel"},
-		{"delete", "Delete an alert channel"},
-		{"test", "Send a test alert"},
-		{"history", "Show alert history"},
-	},
-	"wakeup": {
-		{"list", "List wakeups"},
-		{"create", "Create or update a wakeup"},
-		{"delete", "Delete a wakeup"},
-		{"test", "Send a test wakeup"},
-		{"history", "Show wakeup history"},
+	"webhooks": {
+		{"list", "List webhooks"},
+		{"get", "Show a webhook"},
+		{"add", "Create a webhook"},
+		{"update", "Update a webhook"},
+		{"delete", "Delete a webhook"},
+		{"test", "Send a test delivery"},
+		{"deliveries", "List delivery history"},
 	},
 	"bundle": {
 		{"keygen", "Generate a P-256 signing key pair"},
@@ -169,6 +164,7 @@ var completionSubcommands = map[string][]completionItem{
 		{"link-change", "Link a change to a case"},
 		{"proofs", "List case proofs"},
 		{"verify-proof", "Verify a proof envelope offline"},
+		{"links", "Manage external case links"},
 	},
 	"maintenance": {
 		{"list", "List maintenance windows"},
@@ -186,8 +182,8 @@ var completionSubcommands = map[string][]completionItem{
 var completionGlobalFlags = []string{"--url", "--key", "--workspace", "--client-tls-min-version", "--json", "--help"}
 
 var completionCommandFlags = map[string][]string{
-	"alert":      {"--name", "--type", "--min-severity", "--enabled", "--webhook-url", "--routing-key", "--endpoint", "--bot-token", "--chat-id", "--api-base", "--smtp-host", "--smtp-port", "--from", "--to", "--username", "--password", "--secret", "--auth-header", "--host-tag", "--category", "--clear-host-tags", "--clear-categories", "--cooldown", "--inherit-cooldown", "--require-starttls", "--timeout", "--payload-mode", "--id", "--limit"},
-	"wakeup":     {"--name", "--type", "--target-url", "--webhook-url", "--min-severity", "--events", "--cooldown", "--max-per-hour", "--include-mcp-token", "--enabled", "--token", "--secret", "--auth-header", "--agent-id", "--wake-mode", "--endpoint-mode", "--deliver", "--prompt-template", "--prompt-file", "--host-tag", "--category", "--clear-host-tags", "--clear-categories", "--repeat-mode", "--timeout", "--payload-mode", "--id", "--limit"},
+	"webhooks":   {"--name", "--url", "--format", "--payload-format", "--secret", "--header", "--min-severity", "--events", "--cooldown", "--max-per-hour", "--repeat-mode", "--include-mcp-token", "--enabled", "--disabled", "--prompt-template", "--prompt-file", "--host-tag", "--category", "--clear-host-tags", "--clear-categories", "--timeout", "--payload-mode", "--limit"},
+	"events":     {"--after-id", "--limit", "--kind", "--host", "--host-id", "--min-severity", "--format"},
 	"policy":     {"--default-triage-prompt", "--prompt-file", "--canary-paths", "--canary-path", "--runtime-allowlist", "--min-alert-severity", "--alert-severity", "--alert-cooldown", "--cert-warn-days", "--cert-high-days", "--heartbeat-offline", "--enable-osv", "--fedramp-mode", "--compliance-baseline", "--fapolicyd-policy", "--enforce-min-alert-severity", "--storm-window", "--storm-threshold", "--storm-pause", "--notification-max-attempts", "--notification-retry-seconds", "--verification-freshness-minutes", "--scan-fail-on", "--scan-fail-on-kev", "--scan-fail-on-unknown", "--scan-exceptions-file", "--sla-kev-days", "--sla-critical-days", "--sla-high-days", "--sla-medium-days", "--sla-low-days", "--sla-due-soon-days", "--additional-sensitive-port", "--ssh-failed-threshold", "--ssh-quiet-hours", "--require-suppression-reason", "--max-suppression-hours"},
 	"compliance": {"--out", "--include-verified", "--columns"},
 	"scan":       {"--policy-file", "--offline", "--bundle", "--top", "--ssh-port", "--ssh-identity", "--sudo", "--timeout"},

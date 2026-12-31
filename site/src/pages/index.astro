@@ -48,7 +48,7 @@ const CATCHES: BentoFeature[] = [
   {
     art: "audit",
     title: "Audit paperwork",
-    body: "Maps Linux findings to NIST, FedRAMP, STIG, CIS, SOC 2, ISO 27001, PCI-DSS v4, and HIPAA (plus CIS Kubernetes and NIST SP 800-190 posture checks), with signed evidence packs, customizable ConMon SLAs, and verified closure proofs.",
+    body: "Maps Linux findings to NIST 800-53, FedRAMP, STIG, and CIS Linux benchmarks (plus CIS Kubernetes and NIST SP 800-190 posture checks), with signed evidence packs, customizable ConMon SLAs, and verified closure proofs.",
   },
 ];
 
@@ -59,7 +59,7 @@ const FAQS: FaqItem[] = [
   },
   {
     title: "Where does my data live?",
-    body: "Stored on your own infrastructure: your server, your SQLite database, and your Parquet, S3, or ClickHouse logs. There is zero vendor telemetry or SaaS phone-home; by default the server queries api.osv.dev with package names, versions, and ecosystems, fetches the CISA KEV catalog, and queries FIRST EPSS by CVE ID, and airgap_mode disables all outbound advisory lookups in favor of signed offline bundles. Universal log ingest accepts existing sources and Datadog archives, while OCSF v1.3.0 SIEM export and bidirectional ticketing use SSRF-pinned egress.",
+    body: "Stored on your own infrastructure: your server, your SQLite database, and your Parquet or S3 Parquet logs. There is zero vendor telemetry or SaaS phone-home; by default the server queries api.osv.dev with package names, versions, and ecosystems, fetches the CISA KEV catalog, and queries FIRST EPSS by CVE ID, and airgap_mode disables all outbound advisory lookups in favor of signed offline bundles. Universal log ingest accepts Syslog, JSON/JSONL, Datadog archives, DNS, and Suricata, while unified signed webhooks, cursor pull events, and OCSF v1.3.0 export use SSRF-pinned egress and optional HMAC signing.",
   },
   {
     title: "Is every change audited?",
@@ -67,7 +67,7 @@ const FAQS: FaqItem[] = [
   },
   {
     title: "How is access controlled and secured?",
-    body: "Vulnfrog ships locked down by default with OAuth 2.1, OIDC and SAML 2.0 SSO, SCIM 2.0 provisioning and deprovisioning, role-based access control, least-privilege workspace scopes, and pure-Go FIPS 140-3 cryptography.",
+    body: "Vulnfrog ships locked down by default with OAuth 2.1, OIDC SSO, SCIM 2.0 provisioning and deprovisioning, role-based access control, least-privilege workspace scopes, and pure-Go FIPS 140-3 cryptography.",
   },
   {
     title: "Why is there no web dashboard?",
@@ -146,18 +146,18 @@ const useCaseTitle = "text-3xl font-semibold tracking-tight text-balance sm:text
       <div slot="alert">
         <h2 class={useCaseTitle}>Get woken up when it matters.</h2>
         <p class="mt-3 text-base text-pretty text-muted-foreground sm:text-lg">
-          When Vulnfrog spots a real exposure or live attack, it routes by host tag and category, waking your agent
-          with a 15-minute read-only pass or pinging your team. Quiet the rest of the time.
+          When Vulnfrog spots a real exposure or live attack, it routes by host tag and category through signed
+          webhooks, waking your agent with a 15-minute read-only pass or pinging your team. Quiet the rest of the time.
         </p>
         <p class="mt-3 text-sm text-pretty text-muted-foreground sm:text-base">
-          Responder runbooks are customizable for triage and investigation. The optional 15-minute wakeup token permits
-          only bound case and evidence reads; applying fixes on a server uses your separate SSH, IaC, or responder
-          authorization.
+          Responder runbooks are customizable for triage and investigation. The optional 15-minute case-scoped token
+          permits only bound case and evidence reads; applying fixes on a server uses your separate SSH, IaC, or
+          responder authorization.
         </p>
         <div class="mt-6 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-          <span>Works with</span>
+          <span>Built for</span>
           <AlertLogos ringClassName="ring-muted dark:ring-[#1c1c1c]" />
-          <span>or use our webhook.</span>
+          <span>or any signed webhook endpoint.</span>
         </div>
       </div>
     </HeroStage>

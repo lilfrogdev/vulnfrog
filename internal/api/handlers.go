@@ -5,17 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
-
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/cases"
@@ -968,207 +964,6 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (s *Server) handleListAlertChannels(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	channels, err := s.store.ListAlertChannels(r.Context(), p.WorkspaceID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to list alert channels")
-		return
-	}
-	masked := make([]models.AlertChannel, 0, len(channels))
-	for _, ch := range channels {
-		masked = append(masked, alerts.MaskChannelSecrets(ch))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"channels": nonNil(masked)})
-}
-
-type alertChannelRequest struct {
-	routeOptionsPatch
-	ID              string              `json:"id"`
-	Name            string              `json:"name"`
-	Type            string              `json:"type"`
-	Enabled         optionalField[bool] `json:"enabled"`
-	MinSeverity     string              `json:"min_severity"`
-	CooldownMinutes optionalField[int]  `json:"cooldown_minutes"`
-	Config          map[string]string   `json:"config"`
-}
-
-func (s *Server) handleUpsertAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	s.saveAlertChannel(w, r, p, "")
-}
-
-func (s *Server) handleUpdateAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	s.saveAlertChannel(w, r, p, r.PathValue("id"))
-}
-
-func (s *Server) saveAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal, pathID string) {
-	var req alertChannelRequest
-	if err := decodeBody(w, r, &req, defaultBodyLimit); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	ctx := r.Context()
-	requestedID := strings.TrimSpace(req.ID)
-	if pathID != "" {
-		if requestedID != "" && requestedID != pathID {
-			writeError(w, http.StatusBadRequest, "id mismatch")
-			return
-		}
-		requestedID = pathID
-	}
-	var existing *models.AlertChannel
-	if requestedID != "" {
-		key := "alert_channel:" + p.WorkspaceID + ":" + requestedID
-		defer LockRouteConfig(key)()
-		defer s.routeConfigLocks.Lock(key)()
-		loaded, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, requestedID)
-		switch {
-		case err == nil:
-			existing = loaded
-		case !errors.Is(err, store.ErrNotFound):
-			writeError(w, http.StatusInternalServerError, "unable to load alert channel")
-			return
-		case pathID != "":
-			writeError(w, http.StatusNotFound, "alert channel not found")
-			return
-		}
-	}
-	now := time.Now().UTC()
-	channel := models.AlertChannel{ID: requestedID, WorkspaceID: p.WorkspaceID, CreatedAt: now, UpdatedAt: now}
-	if existing != nil {
-		channel = *existing
-		channel.WorkspaceID, channel.UpdatedAt = p.WorkspaceID, now
-	}
-	setIfNonZero(&channel.Name, strings.TrimSpace(req.Name))
-	if channel.Name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
-		return
-	}
-	setIfNonZero(&channel.Type, models.AlertChannelType(strings.ToLower(strings.TrimSpace(req.Type))))
-	if !validChannelType(channel.Type) {
-		writeError(w, http.StatusBadRequest, "invalid channel type")
-		return
-	}
-	if req.Enabled.Set {
-		channel.Enabled = !req.Enabled.Null && req.Enabled.Value
-	}
-	if v := models.Severity(strings.ToLower(strings.TrimSpace(req.MinSeverity))); v != "" {
-		if !validSeverity(v) {
-			writeError(w, http.StatusBadRequest, "invalid minimum severity")
-			return
-		}
-		channel.MinSeverity = v
-	} else if channel.MinSeverity == "" {
-		severity, err := s.defaultAlertSeverity(ctx, p.WorkspaceID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to load policy")
-			return
-		}
-		channel.MinSeverity = severity
-	}
-	if req.Config != nil {
-		channel.Config = req.Config
-		if existing != nil {
-			channel.Config = alerts.MergeMaskedConfig(req.Config, existing.Config)
-		}
-	} else if existing == nil {
-		channel.Config = map[string]string{}
-	}
-	channel.RouteOptions = req.routeOptionsPatch.applyTo(channel.RouteOptions)
-	if err := applyOptionalInt(&channel.CooldownMinutes, req.CooldownMinutes, notification.ValidateAlertCooldown); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	for _, err := range []error{alerts.ValidateChannelConfig(string(channel.Type), channel.Config), notification.ValidateAlertRouteOptions(channel.Type, &channel.RouteOptions)} {
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	if existing != nil && channel.Name == existing.Name && channel.Type == existing.Type && channel.Enabled == existing.Enabled && channel.MinSeverity == existing.MinSeverity && maps.Equal(channel.HostTags, existing.HostTags) && slices.Equal(channel.Categories, existing.Categories) && equalIntPtr(channel.TimeoutSeconds, existing.TimeoutSeconds) && channel.PayloadMode == existing.PayloadMode && equalIntPtr(channel.CooldownMinutes, existing.CooldownMinutes) && maps.Equal(channel.Config, existing.Config) {
-		writeJSON(w, http.StatusOK, map[string]any{"channel": alerts.MaskChannelSecrets(*existing), "unchanged": true})
-		return
-	}
-	if existing != nil {
-		channel.ClearRouteOptions = !channel.RouteOptions.HasUpdate() && channel.CooldownMinutes == nil && (existing.RouteOptions.HasUpdate() || existing.CooldownMinutes != nil)
-	}
-	if channel.ID == "" {
-		channel.ID = id.New("ach")
-	}
-	needsRecheck := existing != nil && channel.Enabled && (!existing.Enabled || channel.MinSeverity != existing.MinSeverity || !maps.Equal(channel.HostTags, existing.HostTags) || !slices.Equal(channel.Categories, existing.Categories))
-	if needsRecheck {
-		if err := s.stageRouteRecheckSweep(ctx, p.WorkspaceID, "", "alert_channel", channel.ID, "channel_route", alertRouteSig(channel)); err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to schedule route recheck")
-			return
-		}
-	}
-	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			writeError(w, http.StatusConflict, "alert channel id belongs to another workspace")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to save alert channel")
-		return
-	}
-	if needsRecheck {
-		s.wakeDeliveryOutboxWorkers()
-	}
-	s.recordAudit(ctx, p.WorkspaceID, p, "alert.upsert", "alert_channel", channel.ID, "success", "saved alert channel")
-	writeJSON(w, http.StatusOK, map[string]any{"channel": alerts.MaskChannelSecrets(channel)})
-}
-
-func (s *Server) handleDeleteAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	channelID := r.PathValue("id")
-	key := "alert_channel:" + p.WorkspaceID + ":" + channelID
-	defer LockRouteConfig(key)()
-	defer s.routeConfigLocks.Lock(key)()
-	err := s.store.DeleteAlertChannel(r.Context(), p.WorkspaceID, channelID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "alert channel not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to delete alert channel")
-		return
-	}
-	s.recordAudit(r.Context(), p.WorkspaceID, p, "alert.delete", "alert_channel", channelID, "success", "deleted alert channel")
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	channel, err := s.store.GetAlertChannel(r.Context(), p.WorkspaceID, r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "alert channel not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "unable to load alert channel")
-		return
-	}
-	if s.alerts == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "alert routing is not configured"})
-		return
-	}
-	if err := s.alerts.TestChannel(r.Context(), p.WorkspaceID, *channel, s.configuredBaseURL()); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": netutil.RedactURLError(err).Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleListAlertEvents(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	limit, ok := parseLimitParam(r, 100, 500)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid limit")
-		return
-	}
-	events, err := s.store.ListAlertEvents(r.Context(), p.WorkspaceID, limit)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to list alert events")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": nonNil(events)})
-}
-
 func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	policy, err := s.store.GetPolicy(r.Context(), p.WorkspaceID)
 	if err != nil {
@@ -1231,13 +1026,6 @@ func applyOptionalInt(dst **int, f optionalField[int], validate func(*int) error
 	}
 	*dst = &v
 	return nil
-}
-
-func equalIntPtr(a, b *int) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -1506,10 +1294,8 @@ func (s *Server) reconcileCompliancePolicy(ctx context.Context, workspaceID stri
 
 var sharedRouteConfigLocks keylock.Locker
 
-func LockRouteConfig(key string) func()           { return sharedRouteConfigLocks.Lock(key) }
-func AlertRouteSig(ch models.AlertChannel) string { return alertRouteSig(ch) }
-func WakeupRouteSig(w models.AgentWakeup) string  { return wakeupRouteSig(w) }
-func PolicyRouteSig(p models.Policy) string       { return policyRouteSig(p) }
+func LockRouteConfig(key string) func()     { return sharedRouteConfigLocks.Lock(key) }
+func PolicyRouteSig(p models.Policy) string { return policyRouteSig(p) }
 
 func StageRouteRecheckSweep(ctx context.Context, st store.Store, workspaceID, hostID, targetKind, targetID, reason, expectedSig string) error {
 	payloadJSON, _ := json.Marshal(cases.CaseOpenedOutboxPayload{HostID: hostID, RouteRecheck: true, TargetKind: targetKind, TargetID: targetID, ExpectedRouteSig: expectedSig})
@@ -1587,15 +1373,6 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request, p *a
 	}
 	s.recordAudit(r.Context(), p.WorkspaceID, p, "key.delete", "api_key", keyID, "success", "deleted API key")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func validChannelType(value models.AlertChannelType) bool {
-	switch value {
-	case models.AlertChannelDiscord, models.AlertChannelSlack, models.AlertChannelTelegram,
-		models.AlertChannelEmail, models.AlertChannelPagerDuty, models.AlertChannelWebhook:
-		return true
-	}
-	return false
 }
 
 func validSeverity(value models.Severity) bool {

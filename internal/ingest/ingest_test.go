@@ -36,10 +36,10 @@ func defaultOpts() ParseOptions {
 
 func TestParseFormatAndReservedSources(t *testing.T) {
 	cases := map[string]Format{
-		"syslog": FormatSyslog, " CEF ": FormatCEF, "leef": FormatLEEF,
+		"syslog": FormatSyslog, "rfc5424": FormatSyslog,
 		"json": FormatJSON, "jsonl": FormatJSON, "ndjson": FormatJSON,
-		"otlp": FormatOTLP, "datadog-s3": FormatDatadogS3,
-		"canonical": FormatCanonical,
+		"datadog-s3": FormatDatadogS3, "canonical": FormatCanonical,
+		"dns": FormatDNS, "suricata": FormatSuricata,
 	}
 	for raw, want := range cases {
 		got, err := ParseFormat(raw)
@@ -47,24 +47,27 @@ func TestParseFormatAndReservedSources(t *testing.T) {
 			t.Fatalf("ParseFormat(%q) = %q, %v; want %q", raw, got, err, want)
 		}
 	}
-	if _, err := ParseFormat("xml"); !errors.Is(err, ErrUnsupportedFormat) {
-		t.Fatalf("ParseFormat(xml) err = %v, want ErrUnsupportedFormat", err)
+	for _, raw := range []string{"xml", "otlp", "otlp-json", "otlp_logs", "cef", "CEF", "leef", "LEEF"} {
+		if _, err := ParseFormat(raw); !errors.Is(err, ErrUnsupportedFormat) {
+			t.Fatalf("ParseFormat(%q) err = %v, want ErrUnsupportedFormat", raw, err)
+		}
 	}
 	for _, s := range []string{
 		"audit", "AUDIT", " audit\x00", "ebpf", "EBPF", "\x00ebpf ",
 		"runtime", "Runtime", " runtime\x00", "\x00RUNTIME",
+		"external_decoy", "EXTERNAL_DECOY", " external_decoy\x00", "\x00EXTERNAL_DECOY ",
 	} {
 		if !IsReservedSource(s) {
 			t.Fatalf("IsReservedSource(%q) = false, want true", s)
 		}
 	}
-	for _, s := range []string{"external_audit", "audit_log", "syslog", "runtime_log", "external_runtime", ""} {
+	for _, s := range []string{"external_audit", "audit_log", "syslog", "runtime_log", "external_runtime", "external_decoy_log", "decoy", ""} {
 		if IsReservedSource(s) {
 			t.Fatalf("IsReservedSource(%q) = true, want false", s)
 		}
 	}
 
-	for _, src := range []string{"audit", "EBPF", " runtime "} {
+	for _, src := range []string{"audit", "EBPF", " runtime ", "external_decoy", " EXTERNAL_DECOY "} {
 		input := fmt.Sprintf(`{"message":"m","source":%q}`+"\n", src)
 		res, err := Parse(FormatJSON, strings.NewReader(input), defaultOpts())
 		if !errors.Is(err, ErrReservedSource) {
@@ -79,15 +82,17 @@ func TestParseFormatAndReservedSources(t *testing.T) {
 	opts.RemapReservedSources = true
 	input := `{"message":"a","source":"audit"}` + "\n" +
 		`{"message":"b","source":"ebpf"}` + "\n" +
-		`{"message":"c","source":"runtime"}` + "\n"
+		`{"message":"c","source":"runtime"}` + "\n" +
+		`{"message":"d","source":"external_decoy"}` + "\n"
 	res, err := Parse(FormatJSON, strings.NewReader(input), opts)
 	if err != nil {
 		t.Fatalf("remap parse err = %v", err)
 	}
-	if len(res.Events) != 3 ||
+	if len(res.Events) != 4 ||
 		res.Events[0].Source != "external_audit" ||
 		res.Events[1].Source != "external_ebpf" ||
-		res.Events[2].Source != "external_runtime" {
+		res.Events[2].Source != "external_runtime" ||
+		res.Events[3].Source != "external_runtime" {
 		t.Fatalf("remapped events = %+v", res.Events)
 	}
 
@@ -100,6 +105,18 @@ func TestParseFormatAndReservedSources(t *testing.T) {
 	badRuntime.DefaultSource = " \x00Runtime "
 	if _, err := Parse(FormatJSON, strings.NewReader(`{"message":"x"}`), badRuntime); !errors.Is(err, ErrReservedSource) {
 		t.Fatalf("reserved runtime default source err = %v, want ErrReservedSource", err)
+	}
+	badDecoy := defaultOpts()
+	badDecoy.DefaultSource = " EXTERNAL_DECOY\x00 "
+	if _, err := Parse(FormatJSON, strings.NewReader(`{"message":"x"}`), badDecoy); !errors.Is(err, ErrReservedSource) {
+		t.Fatalf("reserved external_decoy default source err = %v, want ErrReservedSource", err)
+	}
+	remapDecoy := defaultOpts()
+	remapDecoy.RemapReservedSources = true
+	remapDecoy.DefaultSource = "external_decoy"
+	remapped, err := Parse(FormatJSON, strings.NewReader(`{"message":"x"}`+"\n"), remapDecoy)
+	if err != nil || len(remapped.Events) != 1 || remapped.Events[0].Source != "external_runtime" {
+		t.Fatalf("remap external_decoy res=%+v err=%v", remapped, err)
 	}
 }
 
@@ -267,82 +284,6 @@ func TestRFC6587OctetCounting(t *testing.T) {
 	}
 }
 
-func TestCEFParsingAndEscapes(t *testing.T) {
-	prefix := `<134>Aug 14 2024 10:00:00 fw01`
-	line := prefix + ` CEF:0|Vendor\|One|Prod\\duct|1.0|SIG-1|Alert Name|8|src=10.1.2.3 shost=web01 suser=alice sproc=sshd rt=1700000000123 msg=hello\=world\nline2 extra=value with spaces`
-	res, err := Parse(FormatCEF, strings.NewReader(line+"\n"), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 {
-		t.Fatalf("cef res=%+v err=%v", res, err)
-	}
-	ev := res.Events[0]
-	if ev.Hostname != "web01" || ev.SrcIP != "10.1.2.3" || ev.Actor != "alice" || ev.Process != "sshd" {
-		t.Fatalf("cef event = %+v", ev)
-	}
-	if ev.Severity != models.SeverityHigh {
-		t.Fatalf("cef severity = %q, want high", ev.Severity)
-	}
-	if ev.Message != "hello=world\nline2" {
-		t.Fatalf("cef message = %q", ev.Message)
-	}
-	if ev.Fields["device_vendor"] != "Vendor|One" || ev.Fields["device_product"] != `Prod\duct` {
-		t.Fatalf("cef header fields = %+v", ev.Fields)
-	}
-	if ev.Fields["extra"] != "value with spaces" {
-		t.Fatalf("cef extension extra = %q", ev.Fields["extra"])
-	}
-	wantTS := time.UnixMilli(1700000000123).UTC()
-	if !ev.Timestamp.Equal(wantTS) {
-		t.Fatalf("cef timestamp = %v, want %v", ev.Timestamp, wantTS)
-	}
-
-	hostLine := `CEF:0|V|P|1|S|N|3|host_id=external-99 msg=only-ext`
-	res, err = Parse(FormatCEF, strings.NewReader(hostLine), defaultOpts())
-	if err != nil || len(res.Events) != 1 {
-		t.Fatalf("host cef res=%+v err=%v", res, err)
-	}
-	if res.Events[0].HostID != "host_internal" || res.Events[0].Fields["external_host_id"] != "external-99" {
-		t.Fatalf("cef host isolation failed: %+v", res.Events[0])
-	}
-	if _, exists := res.Events[0].Fields["host_id"]; exists {
-		t.Fatalf("cef leaked host_id field: %+v", res.Events[0].Fields)
-	}
-}
-
-func TestLEEFDelimiters(t *testing.T) {
-	cases := []struct {
-		name  string
-		line  string
-		msg   string
-		src   string
-		count int
-	}{
-		{"1.0-tab", "LEEF:1.0|Vendor|Prod|1.0|E1|src=1.1.1.1\tmsg=tab msg\tuser=bob", "tab msg", "1.1.1.1", 3},
-		{"2.0-caret", "LEEF:2.0|Vendor|Prod|2.0|E2|^|src=2.2.2.2^msg=caret msg^severity=9", "caret msg", "2.2.2.2", 3},
-		{"2.0-literal-pipe", "LEEF:2.0|Vendor|Prod|2.0|E3|||src=3.3.3.3|msg=pipe msg", "pipe msg", "3.3.3.3", 2},
-		{"2.0-hex-tab", "LEEF:2.0|Vendor|Prod|2.0|E4|0x09|src=4.4.4.4\tmsg=hex tab", "hex tab", "4.4.4.4", 2},
-		{"2.0-hex-pipe", "LEEF:2.0|Vendor|Prod|2.0|E5|0x7c|src=5.5.5.5|msg=hex pipe", "hex pipe", "5.5.5.5", 2},
-		{"2.0-x09", "LEEF:2.0|Vendor|Prod|2.0|E6|x09|src=6.6.6.6\tmsg=x09", "x09", "6.6.6.6", 2},
-		{"2.0-omitted", "LEEF:2.0|Vendor|Prod|2.0|E7|src=7.7.7.7\tmsg=omitted", "omitted", "7.7.7.7", 2},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			res, err := Parse(FormatLEEF, strings.NewReader(tc.line+"\n"), defaultOpts())
-			if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 {
-				t.Fatalf("res=%+v err=%v", res, err)
-			}
-			ev := res.Events[0]
-			if ev.Message != tc.msg || ev.SrcIP != tc.src {
-				t.Fatalf("event message=%q src=%q fields=%+v", ev.Message, ev.SrcIP, ev.Fields)
-			}
-		})
-	}
-	sevLine := "LEEF:2.0|V|P|2.0|E|^|severity=9^msg=sev"
-	res, err := Parse(FormatLEEF, strings.NewReader(sevLine), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.Events[0].Severity != models.SeverityCritical {
-		t.Fatalf("leef severity res=%+v err=%v", res, err)
-	}
-}
-
 func TestJSONLAndArrayNormalization(t *testing.T) {
 	big := "18446744073709551615"
 	line1 := fmt.Sprintf(`{"timestamp":"2024-05-06T07:08:09Z","severity":"warn","host":"web-1","source":"app","actor":"alice","src_ip":"10.0.0.5","process":"bash","message":"m1","event_id":%s,"host_id":"ext-1"}`, big)
@@ -412,98 +353,6 @@ func TestJSONL64BitTimestampAndLineBounds(t *testing.T) {
 	res, err := Parse(FormatJSON, strings.NewReader(tooLong+okLine), defaultOpts())
 	if err != nil || len(res.Events) != 1 || res.ParseErrors != 1 {
 		t.Fatalf("line bounds res parsed=%d errors=%d err=%v", len(res.Events), res.ParseErrors, err)
-	}
-}
-
-func TestOTLPUnpackingIsolationDepthAndTimestamps(t *testing.T) {
-	payload := `{
-	  "resourceLogs": [{
-	    "resource": {"attributes": [
-	      {"key":"host.id","value":{"stringValue":"external-host-7"}},
-	      {"key":"host.name","value":{"stringValue":"otlp-host"}},
-	      {"key":"service.name","value":{"stringValue":"svc"}}
-	    ]},
-	    "scopeLogs": [{
-	      "scope": {"name":"lib","version":"1.0"},
-	      "logRecords": [{
-	        "timeUnixNano": "1700000000123456789",
-	        "severityNumber": 17,
-	        "severityText": "ERROR",
-	        "body": {"stringValue": "otlp body"},
-	        "attributes": [
-	          {"key":"int","value":{"intValue":"9007199254740993"}},
-	          {"key":"dbl","value":{"doubleValue":1.5}},
-	          {"key":"bool","value":{"boolValue":true}},
-	          {"key":"kv","value":{"kvlistValue":{"values":[{"key":"a","value":{"stringValue":"b"}}]}}},
-	          {"key":"arr","value":{"arrayValue":{"values":[{"stringValue":"x"},{"intValue":2}]}}}
-	        ],
-	        "traceId": "abc",
-	        "spanId": "def"
-	      }]
-	    }]
-	  }]
-	}`
-	res, err := Parse(FormatOTLP, strings.NewReader(payload), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 {
-		t.Fatalf("otlp res=%+v err=%v", res, err)
-	}
-	ev := res.Events[0]
-	if ev.Hostname != "otlp-host" || ev.Message != "otlp body" || ev.Severity != models.SeverityHigh || ev.HostID != "host_internal" {
-		t.Fatalf("otlp event = %+v", ev)
-	}
-	if ev.Fields["external_host_id"] != "external-host-7" {
-		t.Fatalf("otlp external host = %q", ev.Fields["external_host_id"])
-	}
-	if _, exists := ev.Fields["host.id"]; exists {
-		t.Fatalf("otlp leaked host.id field: %+v", ev.Fields)
-	}
-	if ev.Fields["int"] != "9007199254740993" || ev.Fields["dbl"] != "1.5" || ev.Fields["bool"] != "true" {
-		t.Fatalf("otlp scalar fields = %+v", ev.Fields)
-	}
-	if ev.Fields["kv"] != `{"a":"b"}` || ev.Fields["arr"] != `["x",2]` {
-		t.Fatalf("otlp composite fields kv=%q arr=%q", ev.Fields["kv"], ev.Fields["arr"])
-	}
-	wantNanos := time.Unix(1700000000, 123456789).UTC()
-	if !ev.Timestamp.Equal(wantNanos) {
-		t.Fatalf("otlp timestamp = %v want %v", ev.Timestamp, wantNanos)
-	}
-
-	overflow := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[
-	  {"timeUnixNano":"999999999999999999999999999","severityNumber":9,"body":{"stringValue":"o1"}},
-	  {"timeUnixNano":1e30,"observedTimeUnixNano":"1700000000000000000","severityNumber":9,"body":{"stringValue":"o2"}},
-	  {"timeUnixNano":"18446744073709551616","severityNumber":9,"body":{"stringValue":"o3"}}
-	]}]}]}`
-	res, err = Parse(FormatOTLP, strings.NewReader(overflow), defaultOpts())
-	if err != nil || len(res.Events) != 3 {
-		t.Fatalf("overflow otlp res=%+v err=%v", res, err)
-	}
-	if !res.Events[0].Timestamp.Equal(testNow()) || !res.Events[2].Timestamp.Equal(testNow()) {
-		t.Fatalf("overflow timestamps not fallback: %v %v", res.Events[0].Timestamp, res.Events[2].Timestamp)
-	}
-	if !res.Events[1].Timestamp.Equal(time.Unix(1700000000, 0).UTC()) {
-		t.Fatalf("observed fallback timestamp = %v", res.Events[1].Timestamp)
-	}
-
-	inner := `{"stringValue":"leaf"}`
-	for i := 0; i < MaxOTLPNestDepth+8; i++ {
-		inner = `{"kvlistValue":{"values":[{"key":"n","value":` + inner + `}]}}`
-	}
-	deepPayload := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","severityNumber":9,"body":` + inner + `}]}]}]}`
-	res, err = Parse(FormatOTLP, strings.NewReader(deepPayload), defaultOpts())
-	if err != nil {
-		t.Fatalf("deep otlp err = %v", err)
-	}
-	if len(res.Events) != 1 {
-		t.Fatalf("deep otlp events = %d", len(res.Events))
-	}
-	if len(res.Events[0].Message) > MaxMessageBytes {
-		t.Fatalf("deep body message too long: %d", len(res.Events[0].Message))
-	}
-
-	malformed := `{"resourceLogs":[`
-	res, err = Parse(FormatOTLP, strings.NewReader(malformed), defaultOpts())
-	if err != nil || res.ParseErrors == 0 {
-		t.Fatalf("malformed otlp res=%+v err=%v", res, err)
 	}
 }
 
@@ -827,160 +676,12 @@ func (m *memoryArchiveSource) Open(ctx context.Context, key string) (io.ReadClos
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
-func TestOTLPStructuredValuesResourceReuseAndBudget(t *testing.T) {
-	payload := `{
-	  "resourceLogs": [{
-	    "resource": {"attributes": [
-	      {"key":"host.id","value":{"stringValue":"res-host-id"}},
-	      {"key":"host.name","value":{"stringValue":"res-host"}},
-	      {"key":"service.name","value":{"stringValue":"svc-a"}},
-	      {"key":"env","value":{"stringValue":"prod"}}
-	    ]},
-	    "scopeLogs": [{
-	      "scope": {"name":"lib1","version":"1"},
-	      "logRecords": [
-	        {"timeUnixNano":"1700000000000000000","body":{"stringValue":"one"},"attributes":[
-	          {"key":"nested","value":{"kvlistValue":{"values":[{"key":"inner","value":{"arrayValue":{"values":[{"intValue":1},{"stringValue":"z"}]}}}]}}}
-	        ]},
-	        {"timeUnixNano":"1700000000000000001","body":{"stringValue":"two"}}
-	      ]
-	    }, {
-	      "scope": {"name":"lib2"},
-	      "logRecords": [
-	        {"timeUnixNano":"1700000000000000002","body":{"stringValue":"three"}}
-	      ]
-	    }]
-	  }]
-	}`
-	res, err := Parse(FormatOTLP, strings.NewReader(payload), defaultOpts())
-	if err != nil || len(res.Events) != 3 || res.ParseErrors != 0 {
-		t.Fatalf("otlp reuse res=%+v err=%v", res, err)
-	}
-	for i, ev := range res.Events {
-		if ev.Hostname != "res-host" || ev.HostID != "host_internal" {
-			t.Fatalf("event %d host isolation = %+v", i, ev)
-		}
-		if ev.Fields["external_host_id"] != "res-host-id" ||
-			ev.Fields["service.name"] != "svc-a" ||
-			ev.Fields["env"] != "prod" {
-			t.Fatalf("event %d resource fields = %+v", i, ev.Fields)
-		}
-		if _, exists := ev.Fields["host.id"]; exists {
-			t.Fatalf("event %d leaked host.id: %+v", i, ev.Fields)
-		}
-	}
-	if got := res.Events[0].Fields["nested"]; got != `{"inner":[1,"z"]}` {
-		t.Fatalf("nested composite field = %q", got)
-	}
-
-	items := strings.TrimSuffix(strings.Repeat(`{"intValue":1},`, 1000), ",")
-	budgetPayload := fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{
-	  "timeUnixNano":"1700000000000000000",
-	  "body":{"arrayValue":{"values":[%s]}},
-	  "attributes":[{"key":"arr","value":{"arrayValue":{"values":[%s]}}}]
-	}]}]}]}`, items, items)
-	res, err = Parse(FormatOTLP, strings.NewReader(budgetPayload), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 {
-		t.Fatalf("otlp budget res=%+v err=%v", res, err)
-	}
-	ev := res.Events[0]
-	if len(ev.Message) > MaxMessageBytes {
-		t.Fatalf("otlp budget message len=%d", len(ev.Message))
-	}
-	if got, ok := ev.Fields["arr"]; !ok || len(got) > MaxFieldValueBytes {
-		t.Fatalf("otlp budget field len=%d ok=%v", len(got), ok)
-	}
-	if strings.Count(ev.Message, "1") > maxOTLPValueNodes {
-		t.Fatalf("otlp budget nodes not bounded: %q", ev.Message)
-	}
-	if !strings.Contains(strings.Join(res.Warnings, "|"), "value budget exceeded") {
-		t.Fatalf("otlp budget warnings = %v", res.Warnings)
-	}
-}
-
-func TestCEFWhitespaceScanAndLineBounds(t *testing.T) {
-	pad := strings.Repeat(" ", 100000)
-	line := "CEF:0|Vendor|Product|1.0|SIG|Name|5|msg=" + pad + "tail key=val\n"
-	res, err := Parse(FormatCEF, strings.NewReader(line), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 {
-		t.Fatalf("cef whitespace res=%+v err=%v", res, err)
-	}
-	if res.Events[0].Message != "tail" || res.Events[0].Fields["key"] != "val" {
-		t.Fatalf("cef whitespace event = %+v", res.Events[0])
-	}
-
-	bigCEF := "CEF:0|Vendor|Product|1.0|SIG|Name|5|msg=" + strings.Repeat("a", MaxLineBytes) + "\n"
-	res, err = Parse(FormatCEF, strings.NewReader(bigCEF), defaultOpts())
-	if err != nil || len(res.Events) != 0 || res.ParseErrors != 1 {
-		t.Fatalf("cef oversize res=%+v err=%v", res, err)
-	}
-	if !strings.Contains(strings.Join(res.Warnings, "|"), "maximum length") {
-		t.Fatalf("cef oversize warnings = %v", res.Warnings)
-	}
-
-	bigLEEF := "LEEF:1.0|Vendor|Product|1.0|E1|msg=" + strings.Repeat("a", MaxLineBytes) + "\n"
-	res, err = Parse(FormatLEEF, strings.NewReader(bigLEEF), defaultOpts())
-	if err != nil || len(res.Events) != 0 || res.ParseErrors != 1 {
-		t.Fatalf("leef oversize res=%+v err=%v", res, err)
-	}
-	if !strings.Contains(strings.Join(res.Warnings, "|"), "maximum length") {
-		t.Fatalf("leef oversize warnings = %v", res.Warnings)
-	}
-
-	bigSyslog := `<34>1 2024-01-02T03:04:05Z host app 1 ID - ` + strings.Repeat("a", MaxLineBytes) + "\n"
-	res, err = Parse(FormatSyslog, strings.NewReader(bigSyslog), defaultOpts())
-	if err != nil || len(res.Events) != 0 || res.ParseErrors != 1 {
-		t.Fatalf("syslog oversize res=%+v err=%v", res, err)
-	}
-
-	validFrame := `<34>1 2024-01-02T03:04:05Z host app 1 ID - octet message`
-	bigFrame := strings.Repeat("A", MaxLineBytes+1)
-	octetInput := fmt.Sprintf("%d %s%d %s\n", len(bigFrame), bigFrame, len(validFrame), validFrame)
-	res, err = Parse(FormatSyslog, strings.NewReader(octetInput), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 1 {
-		t.Fatalf("syslog oversized octet res=%+v err=%v", res, err)
-	}
-	if res.Events[0].Message != "octet message" {
-		t.Fatalf("syslog oversized octet follow-up message = %q", res.Events[0].Message)
-	}
-	if !strings.Contains(strings.Join(res.Warnings, "|"), "maximum length") {
-		t.Fatalf("syslog oversized octet warnings = %v", res.Warnings)
-	}
-}
-
-func TestOTLPIncrementalMaxEventsAndDefaultSource(t *testing.T) {
-	opts := defaultOpts()
-	opts.MaxEvents = 2
-	payload := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[
-	  {"timeUnixNano":"1700000000000000000","body":{"stringValue":"one"}},
-	  {"timeUnixNano":"1700000000000000001","body":{"stringValue":"two"}},
-	  {"attributes":"not-an-array","body":{"stringValue":"bad"}}
-	]}]}]}`
-	res, err := Parse(FormatOTLP, strings.NewReader(payload), opts)
-	if err != nil || len(res.Events) != 2 || res.ParseErrors != 0 || !res.Truncated {
-		t.Fatalf("otlp incremental res=%+v err=%v", res, err)
-	}
-	if res.Events[0].Message != "one" || res.Events[1].Message != "two" {
-		t.Fatalf("otlp incremental events = %+v", res.Events)
-	}
-	if !strings.Contains(strings.Join(res.Warnings, "|"), "truncated: max_events") {
-		t.Fatalf("otlp incremental warnings = %v", res.Warnings)
-	}
-
-	exact := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[
-	  {"body":{"stringValue":"one"}},
-	  {"body":{"stringValue":"two"}}
-	]}]}]}`
-	res, err = Parse(FormatOTLP, strings.NewReader(exact), opts)
-	if err != nil || len(res.Events) != 2 || res.ParseErrors != 0 || res.Truncated {
-		t.Fatalf("otlp exact max res=%+v err=%v", res, err)
-	}
-
+func TestJSONDefaultSourceNormalization(t *testing.T) {
 	rawDefault := " \x00APP\x07Source " + strings.Repeat("Z", 100)
 	wantDefault := "appsource " + strings.Repeat("z", 54)
 	sourceOpts := defaultOpts()
 	sourceOpts.DefaultSource = rawDefault
-	res, err = Parse(FormatJSON, strings.NewReader(`{"message":"x"}`+"\n"), sourceOpts)
+	res, err := Parse(FormatJSON, strings.NewReader(`{"message":"x"}`+"\n"), sourceOpts)
 	if err != nil || len(res.Events) != 1 {
 		t.Fatalf("default source parse res=%+v err=%v", res, err)
 	}
@@ -1037,153 +738,6 @@ func TestDatadogSymlinkComponentsRejected(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
 		t.Fatalf("symlink component file %q err = %v, want symlink rejection", filePath, err)
-	}
-}
-
-func TestOTLPUnixNanosOverflowRejected(t *testing.T) {
-	payload := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[
-	  {"timeUnixNano":"1e20","body":{"stringValue":"sci-string"}},
-	  {"timeUnixNano":1e20,"body":{"stringValue":"sci-number"}},
-	  {"timeUnixNano":"9223372036854775808","body":{"stringValue":"int-overflow"}},
-	  {"timeUnixNano":"18446744073709551616","body":{"stringValue":"uint-overflow"}},
-	  {"timeUnixNano":"1700000000123456789","body":{"stringValue":"valid"}}
-	]}]}]}`
-	res, err := Parse(FormatOTLP, strings.NewReader(payload), defaultOpts())
-	if err != nil || len(res.Events) != 5 || res.ParseErrors != 0 {
-		t.Fatalf("otlp nanos overflow res=%+v err=%v", res, err)
-	}
-	for i := 0; i < 4; i++ {
-		if !res.Events[i].Timestamp.Equal(testNow()) {
-			t.Fatalf("overflow event %d timestamp = %v, want fallback %v", i, res.Events[i].Timestamp, testNow())
-		}
-	}
-	want := time.Unix(1700000000, 123456789).UTC()
-	if !res.Events[4].Timestamp.Equal(want) {
-		t.Fatalf("valid nanos timestamp = %v, want %v", res.Events[4].Timestamp, want)
-	}
-	if !strings.Contains(strings.Join(res.Warnings, "|"), "otlp: invalid timeUnixNano") {
-		t.Fatalf("nanos warnings = %v", res.Warnings)
-	}
-	if _, ok := parseUnixNanosString("1e20"); ok {
-		t.Fatal("parseUnixNanosString(1e20) accepted")
-	}
-	if _, ok := parseUnixNanosString("9.3e18"); ok {
-		t.Fatal("parseUnixNanosString(9.3e18) accepted")
-	}
-	if _, ok := parseUnixNanosString("9223372036854775808"); ok {
-		t.Fatal("parseUnixNanosString(int64 overflow) accepted")
-	}
-	if _, ok := parseUnixNanosValue(float64(1e20)); ok {
-		t.Fatal("parseUnixNanosValue(1e20) accepted")
-	}
-	got, ok := parseUnixNanosString("1e18")
-	if !ok || !got.Equal(time.Unix(1000000000, 0).UTC()) {
-		t.Fatalf("parseUnixNanosString(1e18) = %v, %v", got, ok)
-	}
-}
-
-func TestOTLPExhaustedAttributeIsolation(t *testing.T) {
-	items := strings.TrimSuffix(strings.Repeat(`{"intValue":1},`, 1000), ",")
-	payload := fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{
-	  "attributes":[
-	    {"key":"huge","value":{"arrayValue":{"values":[%s]}}},
-	    {"key":"after","value":{"stringValue":"real-value"}}
-	  ],
-	  "body":{"arrayValue":{"values":[{"stringValue":"body-real"}]}}
-	}]}]}]}`, items)
-	res, err := Parse(FormatOTLP, strings.NewReader(payload), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 {
-		t.Fatalf("otlp isolation res=%+v err=%v", res, err)
-	}
-	ev := res.Events[0]
-	if ev.Fields["after"] != "real-value" {
-		t.Fatalf("valid attribute after exhausted attribute = %q, fields=%+v", ev.Fields["after"], ev.Fields)
-	}
-	if ev.Message != `["body-real"]` {
-		t.Fatalf("body after exhausted attribute = %q", ev.Message)
-	}
-	if got, ok := ev.Fields["huge"]; ok && len(got) > MaxFieldValueBytes {
-		t.Fatalf("exhausted attribute not bounded: len=%d", len(got))
-	}
-	if !strings.Contains(strings.Join(res.Warnings, "|"), "value budget exceeded") {
-		t.Fatalf("budget warnings = %v", res.Warnings)
-	}
-}
-
-func TestOTLPPropertyOrderAndDeterministicFields(t *testing.T) {
-	ordered := `{"resourceLogs":[{
-	  "scopeLogs":[
-	    {"logRecords":[{"body":{"stringValue":"first"}}],"scope":{"name":"lib","version":"2.0"}},
-	    {"logRecords":[{"body":{"stringValue":"second"}}]}
-	  ],
-	  "resource":{"attributes":[
-	    {"key":"host.name","value":{"stringValue":"ordered-host"}},
-	    {"key":"host.id","value":{"stringValue":"ordered-id"}},
-	    {"key":"service.name","value":{"stringValue":"svc"}}
-	  ]}
-	}]}`
-	res, err := Parse(FormatOTLP, strings.NewReader(ordered), defaultOpts())
-	if err != nil || len(res.Events) != 2 || res.ParseErrors != 0 {
-		t.Fatalf("ordered otlp res=%+v err=%v", res, err)
-	}
-	for i, ev := range res.Events {
-		if ev.Hostname != "ordered-host" || ev.Fields["external_host_id"] != "ordered-id" || ev.Fields["service.name"] != "svc" {
-			t.Fatalf("event %d resource metadata = %+v", i, ev)
-		}
-	}
-	if res.Events[0].Fields["scope_name"] != "lib" || res.Events[0].Fields["scope_version"] != "2.0" {
-		t.Fatalf("event 0 scope metadata missing: %+v", res.Events[0].Fields)
-	}
-	if _, ok := res.Events[1].Fields["scope_name"]; ok {
-		t.Fatalf("event 1 inherited unrelated scope: %+v", res.Events[1].Fields)
-	}
-
-	var attrs []string
-	attrs = append(attrs, `{"key":"host.id","value":{"stringValue":"det-id"}}`)
-	for i := 0; i < 80; i++ {
-		attrs = append(attrs, fmt.Sprintf(`{"key":"res_attr_%03d","value":{"stringValue":"v%03d"}}`, i, i))
-	}
-	var records strings.Builder
-	for i := 0; i < 100; i++ {
-		if i > 0 {
-			records.WriteByte(',')
-		}
-		records.WriteString(`{"timeUnixNano":"1700000000000000000","body":{"stringValue":"same"}}`)
-	}
-	detPayload := fmt.Sprintf(`{"resourceLogs":[{"resource":{"attributes":[%s]},"scopeLogs":[{"logRecords":[%s]}]}]}`,
-		strings.Join(attrs, ","), records.String())
-	opts := defaultOpts()
-	opts.MaxEvents = 200
-	detRes, err := Parse(FormatOTLP, strings.NewReader(detPayload), opts)
-	if err != nil || len(detRes.Events) != 100 || detRes.ParseErrors != 0 {
-		t.Fatalf("deterministic otlp count=%d errors=%d err=%v", len(detRes.Events), detRes.ParseErrors, err)
-	}
-	first := detRes.Events[0].Fields
-	if len(first) != MaxFieldsPerEvent {
-		t.Fatalf("deterministic field count = %d, want %d", len(first), MaxFieldsPerEvent)
-	}
-	if first["external_host_id"] != "det-id" || first["res_attr_000"] != "v000" {
-		t.Fatalf("deterministic first fields = %+v", first)
-	}
-	for i := 1; i < len(detRes.Events); i++ {
-		got := detRes.Events[i].Fields
-		if len(got) != len(first) {
-			t.Fatalf("event %d field count = %d", i, len(got))
-		}
-		for k, v := range first {
-			if got[k] != v {
-				t.Fatalf("event %d field %q = %q, want %q", i, k, got[k], v)
-			}
-		}
-	}
-	detRes2, err := Parse(FormatOTLP, strings.NewReader(detPayload), opts)
-	if err != nil || len(detRes2.Events) != 100 {
-		t.Fatalf("second deterministic parse err=%v", err)
-	}
-	for k, v := range first {
-		if detRes2.Events[0].Fields[k] != v {
-			t.Fatalf("nondeterministic field %q = %q, want %q", k, detRes2.Events[0].Fields[k], v)
-		}
 	}
 }
 
@@ -1334,130 +888,17 @@ func TestNullRecordsRejected(t *testing.T) {
 	if err != nil || res.ParseErrors != 1 || len(res.Events) != 1 || res.Events[0].Message != "ok" {
 		t.Fatalf("canonical array null res=%+v err=%v", res, err)
 	}
-	otlpPayload := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[null,{"body":{"stringValue":"ok"}}]}]}]}`
-	res, err = Parse(FormatOTLP, strings.NewReader(otlpPayload), defaultOpts())
-	if err != nil || res.ParseErrors != 1 || len(res.Events) != 1 || res.Events[0].Message != "ok" {
-		t.Fatalf("otlp null record res=%+v err=%v", res, err)
-	}
 }
 
-func TestScientificNotationNanosTimestamp(t *testing.T) {
-	payload := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1.25e18","body":{"stringValue":"sci"}}]}]}]}`
-	res, err := Parse(FormatOTLP, strings.NewReader(payload), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 {
-		t.Fatalf("sci otlp res=%+v err=%v", res, err)
-	}
-	want := time.Unix(1250000000, 0).UTC()
-	if !res.Events[0].Timestamp.Equal(want) {
-		t.Fatalf("sci timestamp = %v, want %v", res.Events[0].Timestamp, want)
-	}
-	got, ok := parseUnixNanosString("1.25e18")
-	if !ok || !got.Equal(want) {
-		t.Fatalf("parseUnixNanosString(1.25e18) = %v, %v", got, ok)
-	}
-}
-
-func TestOTLPScalarBudgetAndAttributeBounds(t *testing.T) {
-	huge := strings.Repeat("a", maxOTLPValueBytes+1)
-	scalarPayload := fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{
-	  "body":{"stringValue":%q},
-	  "attributes":[{"key":"big","value":{"stringValue":%q}}]
-	}]}]}]}`, huge, huge)
-	res, err := Parse(FormatOTLP, strings.NewReader(scalarPayload), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 {
-		t.Fatalf("scalar budget res=%+v err=%v", res, err)
-	}
-	if !strings.Contains(strings.Join(res.Warnings, "|"), "value budget exceeded") {
-		t.Fatalf("scalar budget warnings = %v", res.Warnings)
-	}
-
-	attrs := []string{`{"key":"","value":{"stringValue":"empty"}}`}
-	for i := 0; i < 2000; i++ {
-		attrs = append(attrs, fmt.Sprintf(`{"key":"k_%04d","value":{"stringValue":"v%04d"}}`, i, i))
-	}
-	attrs = append(attrs, `{"key":"host.id","value":{"stringValue":"host-late"}}`)
-	for i := 0; i < 100; i++ {
-		attrs = append(attrs, `{"key":"host.id","value":{"stringValue":"dup"}}`)
-	}
-	attrs = append(attrs, `{"key":"","value":{"stringValue":"empty2"}}`)
-	arrayJSON := "[" + strings.Join(attrs, ",") + "]"
-	dec := json.NewDecoder(strings.NewReader(arrayJSON))
-	flags := &otlpValueFlags{}
-	parsed, err := parseOTLPKeyValueArray(dec, MaxFieldValueBytes, flags)
-	if err != nil {
-		t.Fatalf("parse attr array err = %v", err)
-	}
-	if len(parsed) > MaxFieldsPerEvent+17 {
-		t.Fatalf("parsed attr count = %d, want bounded", len(parsed))
-	}
-	payload := fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{
-	  "body":{"stringValue":"attrs"},
-	  "attributes":%s
-	}]}]}]}`, arrayJSON)
-	res, err = Parse(FormatOTLP, strings.NewReader(payload), defaultOpts())
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 {
-		t.Fatalf("attr bounds res=%+v err=%v", res, err)
-	}
-	ev := res.Events[0]
-	if len(ev.Fields) > MaxFieldsPerEvent {
-		t.Fatalf("field count = %d, max %d", len(ev.Fields), MaxFieldsPerEvent)
-	}
-	if ev.Fields["external_host_id"] != "host-late" {
-		t.Fatalf("special host.id dropped: %+v", ev.Fields)
-	}
-	if _, exists := ev.Fields[""]; exists {
-		t.Fatalf("empty attribute key kept: %+v", ev.Fields)
-	}
-}
-
-func TestOTLPSharedScopeAndDefaultHostNormalizedOnce(t *testing.T) {
-	huge := strings.Repeat("s\x00", 32<<10)
-	quotedRaw, err := json.Marshal(huge)
-	if err != nil {
-		t.Fatalf("marshal scope: %v", err)
-	}
-	quoted := string(quotedRaw)
-	var records strings.Builder
-	for i := 0; i < 500; i++ {
-		if i > 0 {
-			records.WriteByte(',')
-		}
-		records.WriteString(`{"timeUnixNano":"1700000000000000000","body":{"stringValue":"scope"}}`)
-	}
-	payload := fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{
-	  "scope":{"name":%s,"version":%s},
-	  "logRecords":[%s]
-	}]}]}`, quoted, quoted, records.String())
-	opts := defaultOpts()
-	opts.MaxEvents = 500
-	opts.DefaultHost = strings.Repeat("h\x00", 32<<10)
-	runtime.GC()
+func TestJSONDefaultHostNormalizedOnce(t *testing.T) {
 	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	res, err := Parse(FormatOTLP, strings.NewReader(payload), opts)
-	runtime.ReadMemStats(&after)
-	if err != nil || len(res.Events) != 500 || res.ParseErrors != 0 {
-		t.Fatalf("scope parse count=%d errors=%d err=%v", len(res.Events), res.ParseErrors, err)
-	}
-	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 8<<20 {
-		t.Fatalf("otlp scope parse allocated %d bytes", alloc)
-	}
-	for i, ev := range res.Events {
-		if len(ev.Fields["scope_name"]) > MaxFieldValueBytes || strings.IndexByte(ev.Fields["scope_name"], 0) >= 0 {
-			t.Fatalf("event %d scope_name invalid len=%d", i, len(ev.Fields["scope_name"]))
-		}
-		if len(ev.Hostname) > 255 || strings.IndexByte(ev.Hostname, 0) >= 0 || ev.Hostname == "" {
-			t.Fatalf("event %d hostname invalid len=%d", i, len(ev.Hostname))
-		}
-	}
-
 	jsonInput := strings.Repeat(`{"message":"json"}`+"\n", 500)
-	opts = defaultOpts()
+	opts := defaultOpts()
 	opts.MaxEvents = 500
 	opts.DefaultHost = strings.Repeat("d\x00", 32<<10)
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	res, err = Parse(FormatJSON, strings.NewReader(jsonInput), opts)
+	res, err := Parse(FormatJSON, strings.NewReader(jsonInput), opts)
 	runtime.ReadMemStats(&after)
 	if err != nil || len(res.Events) != 500 {
 		t.Fatalf("json default host res=%d err=%v", len(res.Events), err)
@@ -1467,45 +908,6 @@ func TestOTLPSharedScopeAndDefaultHostNormalizedOnce(t *testing.T) {
 	}
 	if len(res.Events[0].Hostname) > 255 || strings.IndexByte(res.Events[0].Hostname, 0) >= 0 || res.Events[0].Hostname == "" {
 		t.Fatalf("json hostname invalid len=%d", len(res.Events[0].Hostname))
-	}
-}
-
-func TestOTLPMaxEventsRetainsTrailingScopeAndResource(t *testing.T) {
-	payload := `{"resourceLogs":[{
-	  "scopeLogs":[{
-	    "logRecords":[
-	      {"body":{"stringValue":"first"}},
-	      {"body":{"stringValue":"second"}},
-	      {"body":{"stringValue":"third"}}
-	    ],
-	    "scope":{"name":"late-scope","version":"2.0"}
-	  }],
-	  "resource":{"attributes":[
-	    {"key":"host.id","value":{"stringValue":"late-host-id"}},
-	    {"key":"host.name","value":{"stringValue":"late-host"}}
-	  ]}
-	},{
-	  "resource":{"attributes":[{"key":"host.id","value":{"stringValue":"other-host-id"}}]},
-	  "scopeLogs":[{"logRecords":[{"body":{"stringValue":"other"}}]}]
-	}]}`
-	opts := defaultOpts()
-	opts.MaxEvents = 1
-	res, err := Parse(FormatOTLP, strings.NewReader(payload), opts)
-	if err != nil || len(res.Events) != 1 || res.ParseErrors != 0 || !res.Truncated {
-		t.Fatalf("otlp early stop res=%+v err=%v", res, err)
-	}
-	ev := res.Events[0]
-	if ev.Message != "first" {
-		t.Fatalf("retained message = %q", ev.Message)
-	}
-	if ev.Fields["external_host_id"] != "late-host-id" || ev.Hostname != "late-host" {
-		t.Fatalf("trailing resource lost: host=%q fields=%+v", ev.Hostname, ev.Fields)
-	}
-	if ev.Fields["scope_name"] != "late-scope" || ev.Fields["scope_version"] != "2.0" {
-		t.Fatalf("trailing scope lost: %+v", ev.Fields)
-	}
-	if !strings.Contains(strings.Join(res.Warnings, "|"), "truncated: max_events") {
-		t.Fatalf("truncation warnings = %v", res.Warnings)
 	}
 }
 
@@ -1522,55 +924,13 @@ func TestProvenancePreservedAfterSixtyFiveOrdinaryFields(t *testing.T) {
 		t.Fatalf("sanitize provenance lost: len=%d fields=%+v", len(ev.Fields), ev.Fields)
 	}
 
-	var otlpAttrs []string
-	for i := 0; i < 65; i++ {
-		otlpAttrs = append(otlpAttrs, fmt.Sprintf(`{"key":"aaa_%03d","value":{"stringValue":"v%03d"}}`, i, i))
-	}
-	otlpAttrs = append(otlpAttrs, `{"key":"host.id","value":{"stringValue":"late-otlp"}}`)
-	otlpPayload := fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{
-	  "body":{"stringValue":"m"},
-	  "attributes":[%s]
-	}]}]}]}`, strings.Join(otlpAttrs, ","))
-	res, err := Parse(FormatOTLP, strings.NewReader(otlpPayload), defaultOpts())
-	if err != nil || len(res.Events) != 1 {
-		t.Fatalf("otlp parse res=%+v err=%v", res, err)
-	}
-	if res.Events[0].Fields["external_host_id"] != "late-otlp" || len(res.Events[0].Fields) > MaxFieldsPerEvent {
-		t.Fatalf("otlp provenance lost: len=%d fields=%+v", len(res.Events[0].Fields), res.Events[0].Fields)
-	}
-
-	var cefParts []string
-	for i := 0; i < 65; i++ {
-		cefParts = append(cefParts, fmt.Sprintf("aaa_%03d=v%03d", i, i))
-	}
-	cefParts = append(cefParts, "host_id=late-cef")
-	cefLine := "CEF:0|V|P|1|S|N|3|" + strings.Join(cefParts, " ") + "\n"
-	res, err = Parse(FormatCEF, strings.NewReader(cefLine), defaultOpts())
-	if err != nil || len(res.Events) != 1 {
-		t.Fatalf("cef parse res=%+v err=%v", res, err)
-	}
-	if res.Events[0].Fields["external_host_id"] != "late-cef" || len(res.Events[0].Fields) > MaxFieldsPerEvent {
-		t.Fatalf("cef provenance lost: len=%d fields=%+v", len(res.Events[0].Fields), res.Events[0].Fields)
-	}
-
-	leefParts := append([]string(nil), cefParts[:len(cefParts)-1]...)
-	leefParts = append(leefParts, "host_id=late-leef")
-	leefLine := "LEEF:1.0|V|P|1.0|E1|" + strings.Join(leefParts, "\t") + "\n"
-	res, err = Parse(FormatLEEF, strings.NewReader(leefLine), defaultOpts())
-	if err != nil || len(res.Events) != 1 {
-		t.Fatalf("leef parse res=%+v err=%v", res, err)
-	}
-	if res.Events[0].Fields["external_host_id"] != "late-leef" || len(res.Events[0].Fields) > MaxFieldsPerEvent {
-		t.Fatalf("leef provenance lost: len=%d fields=%+v", len(res.Events[0].Fields), res.Events[0].Fields)
-	}
-
 	var jsonParts []string
 	for i := 0; i < 65; i++ {
 		jsonParts = append(jsonParts, fmt.Sprintf(`"aaa_%03d":"v%03d"`, i, i))
 	}
 	jsonParts = append(jsonParts, `"host_id":"late-json"`)
 	jsonLine := `{"message":"m",` + strings.Join(jsonParts, ",") + "}\n"
-	res, err = Parse(FormatJSON, strings.NewReader(jsonLine), defaultOpts())
+	res, err := Parse(FormatJSON, strings.NewReader(jsonLine), defaultOpts())
 	if err != nil || len(res.Events) != 1 {
 		t.Fatalf("json parse res=%+v err=%v", res, err)
 	}
@@ -1649,37 +1009,7 @@ func TestArchiveSourcesNoFDLeak(t *testing.T) {
 	}
 }
 
-func TestFinalDiffFixesOTLPProvenancePanicJSONLReservedAndDefaultHost(t *testing.T) {
-	// 1. OTLP resource with 64 ordinary attrs + original_timestamp + additional ordinary attrs (no panic, provenance preserved)
-	var attrParts []string
-	for i := 0; i < 64; i++ {
-		attrParts = append(attrParts, fmt.Sprintf(`{"key":"a_%02d","value":{"stringValue":"v"}}`, i))
-	}
-	attrParts = append(attrParts, `{"key":"original_timestamp","value":{"stringValue":"2024-01-01T00:00:00Z"}}`)
-	attrParts = append(attrParts, `{"key":"a_00_early","value":{"stringValue":"v"}}`)
-	attrParts = append(attrParts, `{"key":"z_99_late","value":{"stringValue":"v"}}`)
-	for i := 0; i < 20; i++ {
-		attrParts = append(attrParts, fmt.Sprintf(`{"key":"b_%02d","value":{"stringValue":"v"}}`, i))
-	}
-	attrParts = append(attrParts, `{"key":"external_host_id","value":{"stringValue":"ext-otlp-85"}}`)
-
-	payload := fmt.Sprintf(`{"resourceLogs":[{"resource":{"attributes":[%s],"attributes":[{"key":"dup_extra","value":{"stringValue":"x"}}]},"scopeLogs":[{"logRecords":[{"body":{"stringValue":"hello"}}]}]}]}`, strings.Join(attrParts, ","))
-	res, err := Parse(FormatOTLP, strings.NewReader(payload), ParseOptions{Now: time.Now().UTC()})
-	if err != nil {
-		t.Fatalf("Parse OTLP: %v", err)
-	}
-	if len(res.Events) != 1 {
-		t.Fatalf("events = %d, want 1", len(res.Events))
-	}
-	ev := res.Events[0]
-	if ev.Fields["original_timestamp"] != "2024-01-01T00:00:00Z" || ev.Fields["external_host_id"] != "ext-otlp-85" {
-		t.Fatalf("OTLP provenance lost: orig=%q ext=%q len=%d", ev.Fields["original_timestamp"], ev.Fields["external_host_id"], len(ev.Fields))
-	}
-	if len(ev.Fields) > MaxFieldsPerEvent {
-		t.Fatalf("OTLP fields len = %d, want <= %d", len(ev.Fields), MaxFieldsPerEvent)
-	}
-
-	// 2. JSONL with 65 ordinary keys + explicit external_host_id & original_timestamp (not via host_id alias)
+func TestJSONLProvenancePreservedAndDefaultHost(t *testing.T) {
 	obj := map[string]any{"message": "jsonl-prov"}
 	for i := 0; i < 65; i++ {
 		obj[fmt.Sprintf("a_%02d", i)] = "v"

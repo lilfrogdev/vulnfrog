@@ -707,7 +707,7 @@ func TestReconcilerVerifiedRemediationLoop(t *testing.T) {
 			return []models.DeliveryOutboxItem{{
 				ID:          "dlv_case_resolved",
 				WorkspaceID: workspaceID,
-				Kind:        models.DeliveryKindCaseAlert,
+				Kind:        models.DeliveryKindCaseWebhook,
 				DedupeKey:   "case:verified:" + c.ID,
 				PayloadJSON: `{"case_id":"` + c.ID + `","action":"resolve"}`,
 			}}
@@ -1022,6 +1022,19 @@ func TestReconcilerEpisodeReopensAfterManualClose(t *testing.T) {
 	reopened := second.OpenedCases[0]
 	if reopened.ID == firstCase.ID || reopened.Episode != 2 || reopened.State != models.CaseStateOpen {
 		t.Fatalf("reopened case = %+v, first ID=%s", reopened, firstCase.ID)
+	}
+	items, err := env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("case opened outbox = %+v, %v", items, err)
+	}
+	for _, item := range items {
+		var payload CaseOpenedOutboxPayload
+		if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Reopened != (payload.CaseID == reopened.ID) {
+			t.Fatalf("unexpected reopened flag: %+v", payload)
+		}
 	}
 	old, err := env.store.GetCase(env.ctx, env.ws, firstCase.ID)
 	if err != nil || old.Episode != 1 || old.ClosedMs == nil || old.State != models.CaseStateClosed {
@@ -1673,7 +1686,7 @@ func TestReconcilerOpenNotifiedPreventsDuplicateOutboxAfterPrune(t *testing.T) {
 		t.Fatalf("get opened case: %v", err)
 	}
 	if !opened.OpenNotified || len(opened.DeliveryState) != 0 || opened.State != models.CaseStateOpen {
-		t.Fatalf("opened case = %+v, want open_notified wakeup-only", opened)
+		t.Fatalf("opened case = %+v, want open_notified", opened)
 	}
 	items, err := env.store.ClaimPendingDeliveriesByKinds(env.ctx, []string{models.DeliveryKindCaseOpened}, env.now.Add(time.Second), time.Minute, 10)
 	if err != nil || len(items) != 1 {
@@ -3293,7 +3306,7 @@ func TestReconcilerRouteRecheckAfterEmptyTransition(t *testing.T) {
 	if err := json.Unmarshal([]byte(items[0].PayloadJSON), &payload); err != nil {
 		t.Fatalf("decode return payload: %v", err)
 	}
-	if !payload.RouteRecheck || payload.CaseID != caseID || payload.HostID != env.hostID || payload.Episode != 1 {
+	if !payload.RouteRecheck || payload.Reopened || payload.CaseID != caseID || payload.HostID != env.hostID || payload.Episode != 1 {
 		t.Fatalf("return payload = %+v", payload)
 	}
 }
@@ -3356,7 +3369,7 @@ func TestReconcilerRouteRecheckOnExpiredAcceptedRisk(t *testing.T) {
 	if err := json.Unmarshal([]byte(items[0].PayloadJSON), &payload); err != nil {
 		t.Fatalf("decode expiry payload: %v", err)
 	}
-	if !payload.RouteRecheck || payload.CaseID != caseID || payload.HostID != env.hostID || payload.Episode != 1 {
+	if !payload.RouteRecheck || !payload.Reopened || payload.CaseID != caseID || payload.HostID != env.hostID || payload.Episode != 1 {
 		t.Fatalf("expiry payload = %+v", payload)
 	}
 }

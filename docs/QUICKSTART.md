@@ -1,7 +1,7 @@
-# Vulnfrog Quickstart (`v0.22.0`)
+# Vulnfrog Quickstart (`v0.23.0`)
 
 Headless, agent-native Linux security in pure-Go binaries with zero telemetry.
-Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.22.0`).
+Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.23.0`).
 
 ## Try It in 10 Seconds
 
@@ -37,12 +37,12 @@ before deploying a server.
 
 The one-line installer above works on macOS and Linux and verifies SHA-256 plus
 Cosign when `cosign` is on `PATH`. Pin the release with `--version`, for example
-`... | sh -s -- --version v0.22.0`, or download the script and run
-`sh install.sh --version v0.22.0`:
+`... | sh -s -- --version v0.23.0`, or download the script and run
+`sh install.sh --version v0.23.0`:
 
 ```bash
 # GitHub raw fallback pinned to a release tag:
-# curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.22.0/scripts/install.sh | sh
+# curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.0/scripts/install.sh | sh
 vulnfrog version
 ```
 
@@ -51,12 +51,12 @@ Windows (PowerShell 5.1+ / 7+, CLI only):
 ```powershell
 irm https://vulnfrog.com/install.ps1 | iex
 # GitHub raw fallback pinned to a release tag:
-# irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.22.0/scripts/install.ps1 | iex
+# irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.0/scripts/install.ps1 | iex
 vulnfrog version
 ```
 
 Download the script to pin the installed binary with `-Version`, for example
-`.\install.ps1 -Version v0.22.0`.
+`.\install.ps1 -Version v0.23.0`.
 
 Native Linux packages (`.deb` / `.rpm` from [GitHub Releases](https://github.com/lilfrogdev/vulnfrog/releases), FHS `/usr/bin/...`):
 
@@ -177,8 +177,8 @@ are in [distribution/mcp-clients.md](distribution/mcp-clients.md).
 In T3 Code, run `vulnfrog mcp-config --client t3-code --write` and apply the printed `t3_mcp_server_update` payload (defaults to the native `vulnfrog mcp` stdio bridge with cross-process OAuth refresh).
 
 During `vulnfrog login`, the consent presets are: **Read-only Triage** (read-only
-`*:read`), **Fleet Operator** (daily ops: enroll, tags, suppressions, alerts,
-wakeups, policy, and compliance exports, but excludes API keys (`keys:manage`),
+`*:read`), **Fleet Operator** (daily ops: enroll, tags, suppressions, signed
+webhooks, policy, and compliance exports, but excludes API keys (`keys:manage`),
 member/role/workspace administration, host deletion/moves, and host agent token
 rotation (`hosts:rotate-token`)), and **Authorize selected** (the permissions you
 check in the picker). For OAuth callers (`vulnfrog login`), rotating or revoking

@@ -162,48 +162,6 @@ func TestValidateRouteOptions(t *testing.T) {
 	}
 }
 
-func TestValidateAlertRouteOptions(t *testing.T) {
-	if err := ValidateAlertRouteOptions(models.AlertChannelWebhook, &models.RouteOptions{PayloadMode: "compact"}); err != nil {
-		t.Fatalf("webhook compact rejected: %v", err)
-	}
-	for _, chType := range []models.AlertChannelType{
-		models.AlertChannelDiscord, models.AlertChannelSlack, models.AlertChannelTelegram,
-		models.AlertChannelEmail, models.AlertChannelPagerDuty,
-	} {
-		err := ValidateAlertRouteOptions(chType, &models.RouteOptions{PayloadMode: "compact"})
-		if err == nil || err.Error() != "payload_mode compact is only supported for webhook alert channels" {
-			t.Fatalf("channel %q compact error = %v", chType, err)
-		}
-		if err := ValidateAlertRouteOptions(chType, &models.RouteOptions{PayloadMode: "standard"}); err != nil {
-			t.Fatalf("channel %q standard rejected: %v", chType, err)
-		}
-		if err := ValidateAlertRouteOptions(chType, nil); err != nil {
-			t.Fatalf("channel %q nil options rejected: %v", chType, err)
-		}
-	}
-	if err := ValidateAlertRouteOptions(models.AlertChannelSlack, &models.RouteOptions{Categories: []models.FindingCategory{"bogus"}, PayloadMode: "compact"}); err == nil {
-		t.Fatal("expected underlying route validation error")
-	}
-}
-
-func TestValidateWakeupRouteOptions(t *testing.T) {
-	if err := ValidateWakeupRouteOptions(models.WakeupTargetAgentWebhook, &models.RouteOptions{PayloadMode: "compact"}); err != nil {
-		t.Fatalf("agent_webhook compact rejected: %v", err)
-	}
-	for _, target := range []models.WakeupTargetType{models.WakeupTargetOpenClaw, models.WakeupTargetHermes} {
-		err := ValidateWakeupRouteOptions(target, &models.RouteOptions{PayloadMode: "compact"})
-		if err == nil || err.Error() != "payload_mode compact is only supported for agent_webhook wakeups" {
-			t.Fatalf("target %q compact error = %v", target, err)
-		}
-		if err := ValidateWakeupRouteOptions(target, &models.RouteOptions{PayloadMode: "standard"}); err != nil {
-			t.Fatalf("target %q standard rejected: %v", target, err)
-		}
-		if err := ValidateWakeupRouteOptions(target, nil); err != nil {
-			t.Fatalf("target %q nil options rejected: %v", target, err)
-		}
-	}
-}
-
 func TestValidateAlertCooldown(t *testing.T) {
 	if err := ValidateAlertCooldown(nil); err != nil {
 		t.Fatalf("nil cooldown error: %v", err)

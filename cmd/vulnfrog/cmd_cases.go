@@ -45,6 +45,8 @@ func (a *cliApp) cmdCases(args []string, g globalFlags) int {
 		return a.cmdCasesProofs(args[1:], g)
 	case "verify-proof":
 		return a.cmdCasesVerifyProof(args[1:], g)
+	case "links":
+		return a.cmdCaseLinks(args[1:], g)
 	default:
 		fmt.Fprintf(a.stderr, "vulnfrog cases: unknown subcommand %q\n", args[0])
 		a.printCasesUsage(a.stderr)
@@ -64,6 +66,7 @@ func (a *cliApp) printCasesUsage(w io.Writer) {
 	fmt.Fprintln(w, "  link-change    link a commit, pull request, or deployment to a case")
 	fmt.Fprintln(w, "  proofs <id>    list signed verification proofs and offline envelopes")
 	fmt.Fprintln(w, "  verify-proof   verify a proof envelope offline against a public key")
+	fmt.Fprintln(w, "  links          list, add, or delete external case links")
 }
 
 func (a *cliApp) cmdMaintenance(args []string, g globalFlags) int {

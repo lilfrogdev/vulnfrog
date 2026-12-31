@@ -70,7 +70,7 @@ func wave1SeedInventoryPlans(t *testing.T, s *SQLiteStore, ws string, now time.T
 func wave1SeedOutboxPlans(t *testing.T, s *SQLiteStore, ws string, now time.Time) {
 	t.Helper()
 	ctx := context.Background()
-	kinds := []string{models.DeliveryKindAlert, models.DeliveryKindAudit, models.DeliveryKindWakeup}
+	kinds := []string{models.DeliveryKindWebhook, models.DeliveryKindAudit, models.DeliveryKindCaseWebhook}
 	seed := func(id, kind, status string, next, created time.Time, leaseUntil *time.Time) {
 		item := models.DeliveryOutboxItem{
 			ID:            id,
@@ -100,12 +100,12 @@ func wave1SeedOutboxPlans(t *testing.T, s *SQLiteStore, ws string, now time.Time
 			now.Add(-time.Duration(i+1)*time.Minute), now.Add(-time.Duration(220-i)*time.Second), nil)
 	}
 	for i := 0; i < 20; i++ {
-		seed(fmt.Sprintf("pending_future_%02d", i), models.DeliveryKindAlert, models.DeliveryStatusPending,
+		seed(fmt.Sprintf("pending_future_%02d", i), models.DeliveryKindWebhook, models.DeliveryStatusPending,
 			now.Add(time.Hour), now, nil)
 	}
 	for i := 0; i < 30; i++ {
 		active := now.Add(time.Hour)
-		seed(fmt.Sprintf("leased_active_%02d", i), models.DeliveryKindAlert, models.DeliveryStatusLeased,
+		seed(fmt.Sprintf("leased_active_%02d", i), models.DeliveryKindWebhook, models.DeliveryStatusLeased,
 			now.Add(-time.Hour), now.Add(-time.Hour), &active)
 	}
 	for i := 0; i < 10; i++ {
@@ -114,15 +114,15 @@ func wave1SeedOutboxPlans(t *testing.T, s *SQLiteStore, ws string, now time.Time
 			now.Add(-2*time.Hour), now.Add(-2*time.Hour), &expired)
 	}
 	for i := 0; i < 5; i++ {
-		seed(fmt.Sprintf("leased_null_%02d", i), models.DeliveryKindWakeup, models.DeliveryStatusLeased,
+		seed(fmt.Sprintf("leased_null_%02d", i), models.DeliveryKindCaseWebhook, models.DeliveryStatusLeased,
 			now.Add(-3*time.Hour), now.Add(-3*time.Hour), nil)
 	}
 	for i := 0; i < 50; i++ {
-		seed(fmt.Sprintf("delivered_%02d", i), models.DeliveryKindAlert, models.DeliveryStatusDelivered,
+		seed(fmt.Sprintf("delivered_%02d", i), models.DeliveryKindWebhook, models.DeliveryStatusDelivered,
 			now.Add(-4*time.Hour), now.Add(-4*time.Hour), nil)
 	}
 	for i := 0; i < 10; i++ {
-		seed(fmt.Sprintf("dead_%02d", i), models.DeliveryKindAlert, models.DeliveryStatusDeadLetter,
+		seed(fmt.Sprintf("dead_%02d", i), models.DeliveryKindWebhook, models.DeliveryStatusDeadLetter,
 			now.Add(-4*time.Hour), now.Add(-4*time.Hour), nil)
 	}
 }
@@ -198,7 +198,7 @@ func TestOutboxWave1ClaimQueryPlans(t *testing.T) {
 			kinds []string
 		}{
 			{name: "unfiltered"},
-			{name: "kind-filtered", kinds: []string{models.DeliveryKindAlert, models.DeliveryKindAudit}},
+			{name: "kind-filtered", kinds: []string{models.DeliveryKindWebhook, models.DeliveryKindAudit}},
 		}
 		for _, tc := range cases {
 			q, args := claimPendingDeliveriesQuery(tc.kinds, now, 10)
@@ -578,16 +578,16 @@ func wave1SeedClaimRows(t *testing.T, s *SQLiteStore, ws, prefix string, now tim
 		lease                 *time.Time
 		attempts, maxAttempts int
 	}{
-		{id: "p_future", kind: models.DeliveryKindAlert, status: models.DeliveryStatusPending, next: now.Add(5 * time.Minute), created: now.Add(-time.Hour), attempts: 0, maxAttempts: 3},
-		{id: "u1", kind: models.DeliveryKindAlert, status: models.DeliveryStatusLeased, next: now.Add(-10 * time.Minute), created: now.Add(-10 * time.Minute), lease: &activeLease, attempts: 1, maxAttempts: 3},
-		{id: "d1", kind: models.DeliveryKindAlert, status: models.DeliveryStatusDelivered, next: now.Add(-10 * time.Minute), created: now.Add(-10 * time.Minute), attempts: 1, maxAttempts: 3},
+		{id: "p_future", kind: models.DeliveryKindWebhook, status: models.DeliveryStatusPending, next: now.Add(5 * time.Minute), created: now.Add(-time.Hour), attempts: 0, maxAttempts: 3},
+		{id: "u1", kind: models.DeliveryKindWebhook, status: models.DeliveryStatusLeased, next: now.Add(-10 * time.Minute), created: now.Add(-10 * time.Minute), lease: &activeLease, attempts: 1, maxAttempts: 3},
+		{id: "d1", kind: models.DeliveryKindWebhook, status: models.DeliveryStatusDelivered, next: now.Add(-10 * time.Minute), created: now.Add(-10 * time.Minute), attempts: 1, maxAttempts: 3},
 		{id: "dl1", kind: models.DeliveryKindAudit, status: models.DeliveryStatusDeadLetter, next: now.Add(-10 * time.Minute), created: now.Add(-10 * time.Minute), attempts: 3, maxAttempts: 3},
 		{id: "e1", kind: models.DeliveryKindAudit, status: models.DeliveryStatusLeased, next: now.Add(-5 * time.Minute), created: now.Add(-10 * time.Minute), lease: &expiredLease, attempts: 1, maxAttempts: 3},
-		{id: "p1", kind: models.DeliveryKindAlert, status: models.DeliveryStatusPending, next: now.Add(-5 * time.Minute), created: now.Add(-10 * time.Minute), attempts: 0, maxAttempts: 3},
-		{id: "n0", kind: models.DeliveryKindAlert, status: models.DeliveryStatusLeased, next: now.Add(-4 * time.Minute), created: now.Add(-9 * time.Minute), attempts: 1, maxAttempts: 3},
-		{id: "n1", kind: models.DeliveryKindWakeup, status: models.DeliveryStatusLeased, next: now.Add(-4 * time.Minute), created: now.Add(-9 * time.Minute), attempts: 1, maxAttempts: 3},
+		{id: "p1", kind: models.DeliveryKindWebhook, status: models.DeliveryStatusPending, next: now.Add(-5 * time.Minute), created: now.Add(-10 * time.Minute), attempts: 0, maxAttempts: 3},
+		{id: "n0", kind: models.DeliveryKindWebhook, status: models.DeliveryStatusLeased, next: now.Add(-4 * time.Minute), created: now.Add(-9 * time.Minute), attempts: 1, maxAttempts: 3},
+		{id: "n1", kind: models.DeliveryKindCaseWebhook, status: models.DeliveryStatusLeased, next: now.Add(-4 * time.Minute), created: now.Add(-9 * time.Minute), attempts: 1, maxAttempts: 3},
 		{id: "p2", kind: models.DeliveryKindAudit, status: models.DeliveryStatusPending, next: now.Add(-1 * time.Minute), created: now.Add(-2 * time.Minute), attempts: 0, maxAttempts: 3},
-		{id: "e2", kind: models.DeliveryKindAlert, status: models.DeliveryStatusLeased, next: now, created: now.Add(-20 * time.Minute), lease: &expiredBoundary, attempts: 1, maxAttempts: 3},
+		{id: "e2", kind: models.DeliveryKindWebhook, status: models.DeliveryStatusLeased, next: now, created: now.Add(-20 * time.Minute), lease: &expiredBoundary, attempts: 1, maxAttempts: 3},
 	}
 	for _, row := range rows {
 		id := prefix + row.id
@@ -704,7 +704,7 @@ func TestClaimPendingDeliveriesWave1KindFilter(t *testing.T) {
 		t.Fatalf("ensure workspace: %v", err)
 	}
 	wave1SeedClaimRows(t, s, ws, "k_", now)
-	claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindAlert, models.DeliveryKindAudit}, now, leaseDuration, 100)
+	claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindWebhook, models.DeliveryKindAudit}, now, leaseDuration, 100)
 	if err != nil {
 		t.Fatalf("claim kind-filtered rows: %v", err)
 	}
@@ -712,7 +712,7 @@ func TestClaimPendingDeliveriesWave1KindFilter(t *testing.T) {
 		t.Fatalf("kind-filtered claimed order = %v, want %v", got, want)
 	}
 	if st := wave1ReadOutboxState(t, s, "k_n1"); st.status != models.DeliveryStatusLeased || st.attempts != 1 || st.leaseUntil != "" {
-		t.Fatalf("wakeup n1 after kind-filtered claim = %+v, want untouched", st)
+		t.Fatalf("case webhook n1 after kind-filtered claim = %+v, want untouched", st)
 	}
 }
 
@@ -732,33 +732,33 @@ func TestClaimPendingDeliveriesWave1Exhaustion(t *testing.T) {
 		t.Fatalf("prepare exhausted audit outbox row: %v", err)
 	}
 	if _, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
-		ID: "alert_exhaust", WorkspaceID: ws, Kind: models.DeliveryKindAlert, DedupeKey: "alert_exhaust",
+		ID: "webhook_exhaust", WorkspaceID: ws, Kind: models.DeliveryKindWebhook, DedupeKey: "webhook_exhaust",
 		PayloadJSON: `{}`, Status: models.DeliveryStatusPending, Attempts: 2, MaxAttempts: 2,
 		NextAttemptAt: now.Add(-time.Minute), CreatedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute),
 	}); err != nil {
-		t.Fatalf("seed exhausted alert: %v", err)
+		t.Fatalf("seed exhausted webhook: %v", err)
 	}
 	if _, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
-		ID: "alert_ok", WorkspaceID: ws, Kind: models.DeliveryKindAlert, DedupeKey: "alert_ok",
+		ID: "webhook_ok", WorkspaceID: ws, Kind: models.DeliveryKindWebhook, DedupeKey: "webhook_ok",
 		PayloadJSON: `{}`, Status: models.DeliveryStatusPending, Attempts: 0, MaxAttempts: 3,
 		NextAttemptAt: now.Add(-30 * time.Second), CreatedAt: now.Add(-30 * time.Second), UpdatedAt: now.Add(-30 * time.Second),
 	}); err != nil {
-		t.Fatalf("seed normal alert: %v", err)
+		t.Fatalf("seed normal webhook: %v", err)
 	}
 	claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, nil, now, leaseDuration, 10)
 	if err != nil {
 		t.Fatalf("claim with exhausted rows: %v", err)
 	}
-	if got, want := wave1DeliveryIDs(claimed), []string{"alert_ok"}; !slices.Equal(got, want) {
+	if got, want := wave1DeliveryIDs(claimed), []string{"webhook_ok"}; !slices.Equal(got, want) {
 		t.Fatalf("exhaustion claim IDs = %v, want %v", got, want)
 	}
 	auditState := wave1ReadOutboxState(t, s, auditRes.OutboxID)
 	if auditState.status != models.DeliveryStatusDeadLetter || auditState.attempts != 5 || auditState.maxAttempts != 5 || auditState.leaseUntil != "" || auditState.lastError != "retry budget exhausted" {
 		t.Fatalf("exhausted audit outbox state = %+v", auditState)
 	}
-	alertState := wave1ReadOutboxState(t, s, "alert_exhaust")
-	if alertState.status != models.DeliveryStatusDeadLetter || alertState.attempts != 2 || alertState.lastError != "retry budget exhausted" {
-		t.Fatalf("exhausted alert outbox state = %+v", alertState)
+	webhookState := wave1ReadOutboxState(t, s, "webhook_exhaust")
+	if webhookState.status != models.DeliveryStatusDeadLetter || webhookState.attempts != 2 || webhookState.lastError != "retry budget exhausted" {
+		t.Fatalf("exhausted webhook outbox state = %+v", webhookState)
 	}
 	var markerSeq, markerEventTime int64
 	var markerReason, markerRecorded string

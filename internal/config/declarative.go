@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -15,7 +14,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
-	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 )
@@ -30,16 +28,13 @@ type DeclarativeStore interface {
 	CreateWorkspaceRole(ctx context.Context, role models.WorkspaceRole) error
 	UpdateWorkspaceRole(ctx context.Context, role models.WorkspaceRole) error
 	GetWorkspaceRoleByName(ctx context.Context, workspaceID, name string) (*models.WorkspaceRole, error)
-	UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error
-	ListAlertChannels(ctx context.Context, workspaceID string) ([]models.AlertChannel, error)
-	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error
-	ListAgentWakeups(ctx context.Context, workspaceID string) ([]models.AgentWakeup, error)
+	UpsertWebhook(ctx context.Context, webhook models.Webhook) error
+	ListWebhooks(ctx context.Context, workspaceID string) ([]models.Webhook, error)
 }
 type DeclarativeConfig struct {
-	Workspaces    []DeclarativeWorkspace    `yaml:"workspaces" json:"workspaces"`
-	Roles         []DeclarativeRole         `yaml:"roles" json:"roles"`
-	AlertChannels []DeclarativeAlertChannel `yaml:"alert_channels" json:"alert_channels"`
-	Wakeups       []DeclarativeWakeup       `yaml:"wakeups" json:"wakeups"`
+	Workspaces []DeclarativeWorkspace `yaml:"workspaces" json:"workspaces"`
+	Roles      []DeclarativeRole      `yaml:"roles" json:"roles"`
+	Webhooks   []DeclarativeWebhook   `yaml:"webhooks,omitempty" json:"webhooks,omitempty"`
 }
 type DeclarativeWorkspace struct {
 	ID     string             `yaml:"id" json:"id"`
@@ -99,35 +94,22 @@ type DeclarativeRole struct {
 	Description string   `yaml:"description" json:"description"`
 	Permissions []string `yaml:"permissions" json:"permissions"`
 }
-type DeclarativeAlertChannel struct {
-	Workspace       string                    `yaml:"workspace" json:"workspace"`
-	Name            string                    `yaml:"name" json:"name"`
-	Type            string                    `yaml:"type" json:"type"`
-	Enabled         *bool                     `yaml:"enabled" json:"enabled"`
-	MinSeverity     string                    `yaml:"min_severity" json:"min_severity"`
-	Config          map[string]string         `yaml:"config" json:"config"`
-	HostTags        *map[string]string        `yaml:"host_tags,omitempty" json:"host_tags,omitempty"`
-	Categories      *[]models.FindingCategory `yaml:"categories,omitempty" json:"categories,omitempty"`
-	CooldownMinutes *int                      `yaml:"cooldown_minutes,omitempty" json:"cooldown_minutes,omitempty"`
-	TimeoutSeconds  *int                      `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
-	PayloadMode     *string                   `yaml:"payload_mode,omitempty" json:"payload_mode,omitempty"`
-}
-type DeclarativeWakeup struct {
-	Workspace       string                    `yaml:"workspace" json:"workspace"`
-	Name            string                    `yaml:"name" json:"name"`
-	TargetType      string                    `yaml:"target_type" json:"target_type"`
-	Enabled         *bool                     `yaml:"enabled" json:"enabled"`
-	MinSeverity     string                    `yaml:"min_severity" json:"min_severity"`
-	Events          []string                  `yaml:"events" json:"events"`
-	CooldownMinutes *int                      `yaml:"cooldown_minutes" json:"cooldown_minutes"`
-	MaxPerHour      *int                      `yaml:"max_per_hour" json:"max_per_hour"`
-	IncludeMCPToken *bool                     `yaml:"include_mcp_token" json:"include_mcp_token"`
-	RepeatMode      string                    `yaml:"repeat_mode" json:"repeat_mode"`
-	Config          map[string]string         `yaml:"config" json:"config"`
-	HostTags        *map[string]string        `yaml:"host_tags,omitempty" json:"host_tags,omitempty"`
-	Categories      *[]models.FindingCategory `yaml:"categories,omitempty" json:"categories,omitempty"`
-	TimeoutSeconds  *int                      `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
-	PayloadMode     *string                   `yaml:"payload_mode,omitempty" json:"payload_mode,omitempty"`
+type DeclarativeWebhook struct {
+	Workspace       string                           `yaml:"workspace" json:"workspace"`
+	Name            string                           `yaml:"name" json:"name"`
+	URL             string                           `yaml:"url" json:"url"`
+	Enabled         *bool                            `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	PayloadFormat   string                           `yaml:"payload_format,omitempty" json:"payload_format,omitempty"`
+	SigningSecret   string                           `yaml:"signing_secret,omitempty" json:"signing_secret,omitempty"`
+	Headers         map[string]string                `yaml:"headers,omitempty" json:"headers,omitempty"`
+	MinSeverity     string                           `yaml:"min_severity,omitempty" json:"min_severity,omitempty"`
+	Events          []string                         `yaml:"events,omitempty" json:"events,omitempty"`
+	CooldownMinutes *int                             `yaml:"cooldown_minutes,omitempty" json:"cooldown_minutes,omitempty"`
+	MaxPerHour      *int                             `yaml:"max_per_hour,omitempty" json:"max_per_hour,omitempty"`
+	RepeatMode      string                           `yaml:"repeat_mode,omitempty" json:"repeat_mode,omitempty"`
+	IncludeMCPToken bool                             `yaml:"include_mcp_token,omitempty" json:"include_mcp_token,omitempty"`
+	PromptTemplate  string                           `yaml:"prompt_template,omitempty" json:"prompt_template,omitempty"`
+	RouteOptions    *models.NotificationRouteOptions `yaml:"route_options,omitempty" json:"route_options,omitempty"`
 }
 type DeclarativeAuditAction struct {
 	WorkspaceID  string `json:"workspace_id"`
@@ -140,8 +122,7 @@ type ReconcileReport struct {
 	WorkspacesEnsured                 int
 	PoliciesApplied                   int
 	RolesReconciled                   int
-	AlertChannelsUpserted             int
-	WakeupsUpserted                   int
+	WebhooksUpserted                  int
 	Actions                           []DeclarativeAuditAction
 	CompliancePolicyChangedWorkspaces []string
 	PreviousPolicies                  map[string]models.Policy
@@ -163,26 +144,14 @@ type plannedRole struct {
 	permissions []string
 	existing    *models.WorkspaceRole
 }
-type plannedChannel struct {
-	workspaceID     string
-	name            string
-	channelType     models.AlertChannelType
-	enabled         bool
-	minSeverity     models.Severity
-	config          map[string]string
-	routeOptions    models.RouteOptions
-	cooldownMinutes *int
-	existing        *models.AlertChannel
-}
-type plannedWakeup struct {
-	model    models.AgentWakeup
-	existing *models.AgentWakeup
+type plannedWebhook struct {
+	model    models.Webhook
+	existing *models.Webhook
 }
 type reconcilePlan struct {
 	workspaces []plannedWorkspace
 	roles      []plannedRole
-	channels   []plannedChannel
-	wakeups    []plannedWakeup
+	webhooks   []plannedWebhook
 }
 
 func ReconcileDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeConfig) (*ReconcileReport, error) {
@@ -243,38 +212,26 @@ func ReconcileDeclarative(ctx context.Context, st DeclarativeStore, decl Declara
 		report.RolesReconciled++
 		report.Actions = append(report.Actions, DeclarativeAuditAction{WorkspaceID: role.workspaceID, Action: action, ResourceType: "role", ResourceID: roleID, Message: fmt.Sprintf("%s role %q", action, role.name)})
 	}
-	for _, ch := range plan.channels {
-		chID, createdAt, config := id.New("ach"), time.Time{}, ch.config
-		if ch.existing != nil {
-			chID, createdAt, config = ch.existing.ID, ch.existing.CreatedAt, mergePreservingDeclarativeSecrets(config, ch.existing.Config)
-		}
-		if err := st.UpsertAlertChannel(ctx, models.AlertChannel{RouteOptions: ch.routeOptions, ID: chID, WorkspaceID: ch.workspaceID, Name: ch.name, Type: ch.channelType, Enabled: ch.enabled, MinSeverity: ch.minSeverity, CooldownMinutes: ch.cooldownMinutes, Config: config, CreatedAt: createdAt, UpdatedAt: time.Now().UTC()}); err != nil {
-			return rollback(err)
-		}
-		report.AlertChannelsUpserted++
-		report.Actions = append(report.Actions, DeclarativeAuditAction{WorkspaceID: ch.workspaceID, Action: "alert.upsert", ResourceType: "alert_channel", ResourceID: chID, Message: fmt.Sprintf("upserted alert channel %q", ch.name)})
-	}
-	for _, w := range plan.wakeups {
+	for _, w := range plan.webhooks {
 		model := w.model
-		model.ID = id.New("wkp")
+		model.ID = id.New("whk")
 		if w.existing != nil {
 			model.ID = w.existing.ID
 			model.CreatedAt = w.existing.CreatedAt
-			model.Config = mergePreservingDeclarativeSecrets(model.Config, w.existing.Config)
 		}
 		model.UpdatedAt = time.Now().UTC()
-		if err := st.UpsertAgentWakeup(ctx, model); err != nil {
+		if err := st.UpsertWebhook(ctx, model); err != nil {
 			return rollback(err)
 		}
-		report.WakeupsUpserted++
-		report.Actions = append(report.Actions, DeclarativeAuditAction{WorkspaceID: model.WorkspaceID, Action: "wakeup.upsert", ResourceType: "wakeup", ResourceID: model.ID, Message: fmt.Sprintf("upserted wakeup %q", model.Name)})
+		report.WebhooksUpserted++
+		report.Actions = append(report.Actions, DeclarativeAuditAction{WorkspaceID: model.WorkspaceID, Action: "webhook.upsert", ResourceType: "webhook", ResourceID: model.ID, Message: fmt.Sprintf("upserted webhook %q", model.Name)})
 	}
 	return report, nil
 }
 func planDeclarative(ctx context.Context, st DeclarativeStore, decl DeclarativeConfig) (*reconcilePlan, error) {
-	return planDeclarativeSeeded(ctx, st, decl, time.Now().UTC(), nil)
+	return planDeclarativeSeeded(ctx, st, decl, time.Now().UTC(), nil, false)
 }
-func planDeclarativeSeeded(ctx context.Context, st DeclarativeStore, decl DeclarativeConfig, now time.Time, seed map[string]string) (*reconcilePlan, error) {
+func planDeclarativeSeeded(ctx context.Context, st DeclarativeStore, decl DeclarativeConfig, now time.Time, seed map[string]string, allowMasked bool) (*reconcilePlan, error) {
 	plan := &reconcilePlan{}
 	declared := maps.Clone(seed)
 	if declared == nil {
@@ -362,40 +319,16 @@ func planDeclarativeSeeded(ctx context.Context, st DeclarativeStore, decl Declar
 		plan.roles = append(plan.roles, plannedRole{workspaceID: wsID, name: name, description: role.Description, permissions: perms, existing: existing})
 	}
 
-	for _, ch := range decl.AlertChannels {
-		wsID, err := resolveDeclarativeWorkspaceRef(ctx, st, ch.Workspace, declared)
-		if err != nil {
-			return nil, err
-		}
-		chName := strings.TrimSpace(ch.Name)
-		if err := markDeclared("alert channel", wsID, chName); err != nil {
-			return nil, err
-		}
-		channels, err := st.ListAlertChannels(ctx, wsID)
-		if err != nil {
-			return nil, err
-		}
-		policy, err := policyFor(wsID)
-		if err != nil {
-			return nil, err
-		}
-		planned, err := buildDeclarativeAlertChannel(ch, wsID, policy, findAlertChannelByName(channels, chName))
-		if err != nil {
-			return nil, err
-		}
-		plan.channels = append(plan.channels, planned)
-	}
-
-	for _, w := range decl.Wakeups {
+	for _, w := range decl.Webhooks {
 		wsID, err := resolveDeclarativeWorkspaceRef(ctx, st, w.Workspace, declared)
 		if err != nil {
 			return nil, err
 		}
 		wName := strings.TrimSpace(w.Name)
-		if err := markDeclared("wakeup", wsID, wName); err != nil {
+		if err := markDeclared("webhook", wsID, wName); err != nil {
 			return nil, err
 		}
-		existingWakeups, err := st.ListAgentWakeups(ctx, wsID)
+		existingWebhooks, err := st.ListWebhooks(ctx, wsID)
 		if err != nil {
 			return nil, err
 		}
@@ -403,11 +336,11 @@ func planDeclarativeSeeded(ctx context.Context, st DeclarativeStore, decl Declar
 		if err != nil {
 			return nil, err
 		}
-		planned, err := buildDeclarativeWakeup(w, wsID, policy, findWakeupByName(existingWakeups, wName))
+		planned, err := buildDeclarativeWebhook(w, wsID, policy, findWebhookByName(existingWebhooks, wName), allowMasked)
 		if err != nil {
 			return nil, err
 		}
-		plan.wakeups = append(plan.wakeups, planned)
+		plan.webhooks = append(plan.webhooks, planned)
 	}
 
 	return plan, nil
@@ -522,15 +455,12 @@ func (declarativeOfflineStore) GetPolicy(context.Context, string) (*models.Polic
 func (declarativeOfflineStore) GetWorkspaceRoleByName(context.Context, string, string) (*models.WorkspaceRole, error) {
 	return nil, models.ErrNotFound
 }
-func (declarativeOfflineStore) ListAlertChannels(context.Context, string) ([]models.AlertChannel, error) {
-	return nil, nil
-}
-func (declarativeOfflineStore) ListAgentWakeups(context.Context, string) ([]models.AgentWakeup, error) {
+func (declarativeOfflineStore) ListWebhooks(context.Context, string) ([]models.Webhook, error) {
 	return nil, nil
 }
 
 func ValidateDeclarativeConfig(decl DeclarativeConfig, now time.Time) error {
-	_, err := planDeclarativeSeeded(context.Background(), declarativeOfflineStore{}, decl, now, map[string]string{models.DefaultWorkspaceID: models.DefaultWorkspaceID, "default": models.DefaultWorkspaceID})
+	_, err := planDeclarativeSeeded(context.Background(), declarativeOfflineStore{}, decl, now, map[string]string{models.DefaultWorkspaceID: models.DefaultWorkspaceID, "default": models.DefaultWorkspaceID}, true)
 	return err
 }
 
@@ -695,10 +625,6 @@ func applyEnum[T ~string](dst *T, raw *string, name string, valid func(T) bool) 
 	return nil
 }
 
-func validAlertChannelType(t models.AlertChannelType) bool {
-	return slices.Contains([]models.AlertChannelType{models.AlertChannelDiscord, models.AlertChannelSlack, models.AlertChannelTelegram, models.AlertChannelEmail, models.AlertChannelPagerDuty, models.AlertChannelWebhook}, t)
-}
-
 func findByName[T any](items []T, name func(*T) string, target string) *T {
 	for i := range items {
 		if strings.EqualFold(name(&items[i]), target) {
@@ -707,11 +633,8 @@ func findByName[T any](items []T, name func(*T) string, target string) *T {
 	}
 	return nil
 }
-func findAlertChannelByName(channels []models.AlertChannel, name string) *models.AlertChannel {
-	return findByName(channels, func(c *models.AlertChannel) string { return c.Name }, name)
-}
-func findWakeupByName(items []models.AgentWakeup, name string) *models.AgentWakeup {
-	return findByName(items, func(w *models.AgentWakeup) string { return w.Name }, name)
+func findWebhookByName(items []models.Webhook, name string) *models.Webhook {
+	return findByName(items, func(w *models.Webhook) string { return w.Name }, name)
 }
 
 var declarativeSecretKeys = map[string]bool{"routing_key": true, "secret": true, "bot_token": true, "password": true, "auth_header": true, "webhook_url": true, "token": true, "bearer_token": true, "webhook_secret": true}
@@ -720,222 +643,12 @@ const declarativeUnresolvedEnv = secret.MaskedPrefix + "unresolved_env"
 
 func IsDeclarativeUnresolvedEnv(v string) bool { return v == declarativeUnresolvedEnv }
 
-func mergePreservingDeclarativeSecrets(incoming, existing map[string]string) map[string]string {
-	merged := secret.MergeMasked(incoming, existing, IsDeclarativeSecretKey, 4, true, true)
-	for k, v := range incoming {
-		if IsDeclarativeSecretKey(k) && (v == declarativeUnresolvedEnv || (IsDeclarativeMasked(v) && existing[k] == "")) {
-			merged[k] = v
-		}
-	}
-	return merged
-}
-
 func IsDeclarativeSecretKey(key string) bool {
 	return declarativeSecretKeys[strings.ToLower(strings.TrimSpace(key))]
 }
 
 func IsDeclarativeMasked(v string) bool {
 	return v == secret.Masked || strings.HasPrefix(v, secret.MaskedPrefix)
-}
-
-var declarativeAlertURLFields = map[models.AlertChannelType]string{models.AlertChannelWebhook: "url", models.AlertChannelDiscord: "webhook_url", models.AlertChannelSlack: "webhook_url", models.AlertChannelTelegram: "api_base", models.AlertChannelPagerDuty: "endpoint"}
-
-func validateDeclarativeAlertChannel(name string, chType models.AlertChannelType, cfg map[string]string) error {
-	if secret.HasUnresolved(cfg, IsDeclarativeSecretKey) {
-		return fmt.Errorf("declarative alert channel %q: config contains an unresolved masked secret", name)
-	}
-	if chType == models.AlertChannelWebhook {
-		if err := secret.ValidateOptionalHMACSecret(fmt.Sprintf("declarative alert channel %q secret", name), cfg["secret"]); err != nil {
-			return err
-		}
-	}
-	if chType == models.AlertChannelEmail {
-		if err := netutil.ValidateSMTPConfig(cfg["smtp_host"], cfg["smtp_port"], cfg["require_starttls"]); err != nil {
-			return fmt.Errorf("declarative alert channel %q: %w", name, err)
-		}
-		return nil
-	}
-	field, ok := declarativeAlertURLFields[chType]
-	if !ok {
-		return nil
-	}
-	raw := strings.TrimSpace(cfg[field])
-	if raw == "" || IsDeclarativeMasked(raw) {
-		return nil
-	}
-	if _, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(raw); err != nil {
-		return fmt.Errorf("declarative alert channel %q: invalid %s: %w", name, field, err)
-	}
-	return nil
-}
-
-func buildDeclarativeAlertChannel(ch DeclarativeAlertChannel, wsID string, policy models.Policy, existing *models.AlertChannel) (plannedChannel, error) {
-	name := strings.TrimSpace(ch.Name)
-	if name == "" {
-		return plannedChannel{}, errors.New("declarative alert channel: name is required")
-	}
-	channelType := models.AlertChannelType(strings.ToLower(strings.TrimSpace(ch.Type)))
-	if !validAlertChannelType(channelType) {
-		return plannedChannel{}, fmt.Errorf("declarative alert channel %q: invalid type %q", name, ch.Type)
-	}
-	severity := models.Severity(strings.ToLower(strings.TrimSpace(ch.MinSeverity)))
-	if severity == "" {
-		severity = policy.EffectiveDefaultAlertSeverity()
-		if existing != nil && existing.MinSeverity != "" {
-			severity = existing.MinSeverity
-		}
-	}
-	if models.SeverityRank(severity) == 0 {
-		return plannedChannel{}, fmt.Errorf("declarative alert channel %q: invalid min_severity %q", name, ch.MinSeverity)
-	}
-	enabled := pick(ch.Enabled, existing, func(e *models.AlertChannel) bool { return e.Enabled }, true)
-	cfg := maps.Clone(ch.Config)
-	var existingRoute models.RouteOptions
-	if existing != nil {
-		cfg = mergePreservingDeclarativeSecrets(cfg, existing.Config)
-		existingRoute = existing.RouteOptions
-	}
-	if err := validateDeclarativeAlertChannel(name, channelType, cfg); err != nil {
-		return plannedChannel{}, err
-	}
-	opts := declarativeRouteOptions(existingRoute, ch.HostTags, ch.Categories, ch.TimeoutSeconds, ch.PayloadMode)
-	if err := notification.ValidateAlertRouteOptions(channelType, &opts); err != nil {
-		return plannedChannel{}, fmt.Errorf("declarative alert channel %q: %w", name, err)
-	}
-	cooldown := intPtrCopy(ch.CooldownMinutes)
-	if cooldown == nil && existing != nil {
-		cooldown = intPtrCopy(existing.CooldownMinutes)
-	}
-	if err := notification.ValidateAlertCooldown(cooldown); err != nil {
-		return plannedChannel{}, fmt.Errorf("declarative alert channel %q: %w", name, err)
-	}
-	if existing != nil && existing.RouteOptions.HasUpdate() && cooldown == nil && !opts.HasUpdate() {
-		opts.ClearRouteOptions = true
-	}
-	return plannedChannel{workspaceID: wsID, name: name, channelType: channelType, enabled: enabled, minSeverity: severity, config: cfg, routeOptions: opts, cooldownMinutes: cooldown, existing: existing}, nil
-}
-func declarativeRouteOptions(existing models.RouteOptions, hostTags *map[string]string, categories *[]models.FindingCategory, timeoutSeconds *int, payloadMode *string) models.RouteOptions {
-	opts := models.RouteOptions{PayloadMode: existing.PayloadMode, TimeoutSeconds: intPtrCopy(existing.TimeoutSeconds), HostTags: maps.Clone(existing.HostTags), Categories: slices.Clone(existing.Categories)}
-	if hostTags != nil {
-		opts.HostTags = maps.Clone(*hostTags)
-		if *hostTags == nil {
-			opts.HostTags = map[string]string{}
-		}
-	}
-	if categories != nil {
-		opts.Categories = append([]models.FindingCategory{}, (*categories)...)
-	}
-	if timeoutSeconds != nil {
-		opts.TimeoutSeconds = intPtrCopy(timeoutSeconds)
-	}
-	if payloadMode != nil {
-		opts.PayloadMode = *payloadMode
-	}
-	return opts
-}
-
-const (
-	declarativeDefaultCooldownMinutes = 30
-	declarativeDefaultMaxPerHour      = 10
-)
-
-var declarativeDefaultEvents = []string{models.WakeupEventRuntimeDetection, models.WakeupEventAttackPath, models.WakeupEventFIMChange, models.WakeupEventKEVCVE, models.WakeupEventKEVPromoted, models.WakeupEventEPSSSpike, models.WakeupEventFindingOpened}
-
-func validateDeclarativeWakeup(w *models.AgentWakeup) error {
-	if w == nil {
-		return errors.New("wakeup is required")
-	}
-	w.Name = strings.TrimSpace(w.Name)
-	if w.Name == "" {
-		return errors.New("wakeup: name is required")
-	}
-	w.TargetType = models.WakeupTargetType(strings.ToLower(strings.TrimSpace(string(w.TargetType))))
-	if !slices.Contains([]models.WakeupTargetType{models.WakeupTargetOpenClaw, models.WakeupTargetHermes, models.WakeupTargetAgentWebhook}, w.TargetType) {
-		return fmt.Errorf("wakeup: invalid target_type %q", w.TargetType)
-	}
-	if err := notification.ValidateWakeupOpenClawMCPToken(w.TargetType, w.IncludeMCPToken); err != nil {
-		return err
-	}
-
-	w.MinSeverity = models.Severity(strings.ToLower(strings.TrimSpace(string(w.MinSeverity))))
-	if w.MinSeverity == "" {
-		w.MinSeverity = models.SeverityHigh
-	}
-	if models.SeverityRank(w.MinSeverity) == 0 {
-		return fmt.Errorf("wakeup: invalid min_severity %q", w.MinSeverity)
-	}
-
-	if len(w.Events) == 0 {
-		w.Events = slices.Clone(declarativeDefaultEvents)
-	} else {
-		events := make([]string, 0, len(w.Events))
-		for _, raw := range w.Events {
-			ev := strings.ToLower(strings.TrimSpace(raw))
-			if !slices.Contains(declarativeDefaultEvents, ev) {
-				return fmt.Errorf("wakeup: invalid event %q", raw)
-			}
-			if !slices.Contains(events, ev) {
-				events = append(events, ev)
-			}
-		}
-		w.Events = events
-	}
-
-	if w.CooldownMinutes < 0 {
-		return errors.New("wakeup: cooldown_minutes must be >= 0")
-	}
-	if w.MaxPerHour < 0 {
-		return errors.New("wakeup: max_per_hour must be >= 0")
-	}
-
-	if w.Config == nil {
-		w.Config = map[string]string{}
-	}
-	if secret.HasUnresolved(w.Config, IsDeclarativeSecretKey) {
-		return errors.New("wakeup: config contains an unresolved masked secret")
-	}
-	for _, key := range []string{"secret", "webhook_secret"} {
-		if raw := w.Config[key]; raw != "" {
-			trimmed := strings.TrimSpace(raw)
-			if err := secret.ValidateOptionalHMACSecret(fmt.Sprintf("wakeup %q %s", w.Name, key), trimmed); err != nil {
-				return err
-			}
-			w.Config[key] = trimmed
-		}
-	}
-	rawURL := strings.TrimSpace(w.Config["url"])
-	if rawURL == "" {
-		return errors.New("wakeup: config.url is required")
-	}
-	parsed, err := netutil.DefaultWebhookEgressPolicy().ValidateURL(rawURL)
-	if err != nil {
-		return fmt.Errorf("wakeup: %w", err)
-	}
-	if w.IncludeMCPToken {
-		if err := notification.ValidateWakeupTokenDeliveryURL(rawURL); err != nil {
-			return err
-		}
-	}
-	w.Config["url"] = rawURL
-	if err := notification.ValidatePromptTemplate(strings.TrimSpace(w.Config["prompt_template"])); err != nil {
-		return fmt.Errorf("wakeup: %w", err)
-	}
-
-	if w.TargetType == models.WakeupTargetOpenClaw {
-		endpointMode := strings.ToLower(strings.TrimSpace(w.Config["endpoint_mode"]))
-		if endpointMode != "" && endpointMode != "agent" && endpointMode != "wake" {
-			return fmt.Errorf("wakeup: invalid endpoint_mode %q", endpointMode)
-		}
-		wakeMode := strings.ToLower(strings.TrimSpace(w.Config["wake_mode"]))
-		if wakeMode != "" && wakeMode != "now" && wakeMode != "next-heartbeat" {
-			return fmt.Errorf("wakeup: invalid wake_mode %q", wakeMode)
-		}
-		w.Config["url"] = normalizeDeclarativeOpenClawURL(parsed, endpointMode)
-	}
-	if err := notification.ValidateWakeupRouteOptions(w.TargetType, &w.RouteOptions); err != nil {
-		return err
-	}
-	return nil
 }
 
 func pick[T any, E any](v *T, existing *E, get func(*E) T, def T) T {
@@ -947,68 +660,212 @@ func pick[T any, E any](v *T, existing *E, get func(*E) T, def T) T {
 	}
 	return def
 }
-func buildDeclarativeWakeup(w DeclarativeWakeup, wsID string, policy models.Policy, existing *models.AgentWakeup) (plannedWakeup, error) {
+
+func preserveEmptySensitiveHeaders(incoming, existing map[string]string) map[string]string {
+	if incoming == nil {
+		return nil
+	}
+	existingLower := make(map[string]string, len(existing))
+	for k, v := range existing {
+		existingLower[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	out := maps.Clone(incoming)
+	for k, v := range out {
+		if notification.IsSensitiveWebhookHeader(k) && v == "" {
+			if prev, ok := existingLower[strings.ToLower(strings.TrimSpace(k))]; ok {
+				out[k] = prev
+			}
+		}
+	}
+	return out
+}
+
+func declarativeWebhookRouteOptions(existing models.RouteOptions, spec *models.NotificationRouteOptions) models.RouteOptions {
+	opts := models.RouteOptions{PayloadMode: existing.PayloadMode, TimeoutSeconds: intPtrCopy(existing.TimeoutSeconds), HostTags: maps.Clone(existing.HostTags), Categories: slices.Clone(existing.Categories)}
+	if spec == nil {
+		return opts
+	}
+	if spec.HostTags != nil {
+		opts.HostTags = maps.Clone(spec.HostTags)
+		if opts.HostTags == nil {
+			opts.HostTags = map[string]string{}
+		}
+	}
+	if spec.Categories != nil {
+		opts.Categories = append([]models.FindingCategory{}, spec.Categories...)
+	}
+	if spec.TimeoutSeconds != nil {
+		opts.TimeoutSeconds = intPtrCopy(spec.TimeoutSeconds)
+	}
+	if mode := strings.TrimSpace(spec.PayloadMode); mode != "" {
+		opts.PayloadMode = mode
+	}
+	return opts
+}
+
+func buildDeclarativeWebhook(w DeclarativeWebhook, wsID string, policy models.Policy, existing *models.Webhook, allowMasked bool) (plannedWebhook, error) {
 	name := strings.TrimSpace(w.Name)
 	if name == "" {
-		return plannedWakeup{}, errors.New("declarative wakeup: name is required")
+		return plannedWebhook{}, errors.New("declarative webhook: name is required")
 	}
-	enabled := pick(w.Enabled, existing, func(e *models.AgentWakeup) bool { return e.Enabled }, true)
-	minSeverity := models.Severity(strings.ToLower(strings.TrimSpace(w.MinSeverity)))
-	if minSeverity == "" && existing != nil {
-		minSeverity = existing.MinSeverity
+	model := models.Webhook{
+		WorkspaceID:     wsID,
+		Name:            name,
+		URL:             strings.TrimSpace(w.URL),
+		Enabled:         pick(w.Enabled, existing, func(e *models.Webhook) bool { return e.Enabled }, true),
+		PayloadFormat:   models.WebhookPayloadFormat(strings.ToLower(strings.TrimSpace(w.PayloadFormat))),
+		SigningSecret:   strings.TrimSpace(w.SigningSecret),
+		Headers:         maps.Clone(w.Headers),
+		MinSeverity:     models.Severity(strings.ToLower(strings.TrimSpace(w.MinSeverity))),
+		Events:          append([]string(nil), w.Events...),
+		CooldownMinutes: pick(w.CooldownMinutes, existing, func(e *models.Webhook) int { return e.CooldownMinutes }, notification.DefaultWebhookCooldownMinutes),
+		MaxPerHour:      pick(w.MaxPerHour, existing, func(e *models.Webhook) int { return e.MaxPerHour }, notification.DefaultWebhookMaxPerHour),
+		RepeatMode:      strings.ToLower(strings.TrimSpace(w.RepeatMode)),
+		IncludeMCPToken: w.IncludeMCPToken,
+		PromptTemplate:  strings.TrimSpace(w.PromptTemplate),
 	}
-	if minSeverity == "" {
-		minSeverity = policy.EffectiveDefaultAlertSeverity()
+	for k, v := range model.Headers {
+		if notification.IsSensitiveWebhookHeader(k) {
+			model.Headers[k] = strings.TrimSpace(v)
+		}
 	}
-	cooldown := pick(w.CooldownMinutes, existing, func(e *models.AgentWakeup) int { return e.CooldownMinutes }, declarativeDefaultCooldownMinutes)
-	maxPerHour := pick(w.MaxPerHour, existing, func(e *models.AgentWakeup) int { return e.MaxPerHour }, declarativeDefaultMaxPerHour)
-	includeMCPToken := pick(w.IncludeMCPToken, existing, func(e *models.AgentWakeup) bool { return e.IncludeMCPToken }, false)
-	repeatMode := strings.ToLower(strings.TrimSpace(w.RepeatMode))
-	if repeatMode == "" && existing != nil {
-		repeatMode = existing.RepeatMode
-	}
-	if repeatMode == "" {
-		repeatMode = models.WakeupRepeatCooldown
-	}
-	if repeatMode != models.WakeupRepeatCooldown && repeatMode != models.WakeupRepeatOnce {
-		return plannedWakeup{}, fmt.Errorf("declarative wakeup %q: invalid repeat_mode %q", name, w.RepeatMode)
-	}
-	events := append([]string(nil), w.Events...)
-	if w.Events == nil && existing != nil {
-		events = append([]string(nil), existing.Events...)
-	}
-	cfg := maps.Clone(w.Config)
 	var existingRoute models.RouteOptions
 	if existing != nil {
-		cfg = mergePreservingDeclarativeSecrets(cfg, existing.Config)
+		if model.PayloadFormat == "" {
+			model.PayloadFormat = existing.PayloadFormat
+		}
+		if model.MinSeverity == "" {
+			model.MinSeverity = existing.MinSeverity
+		}
+		if model.SigningSecret == "" {
+			model.SigningSecret = existing.SigningSecret
+		}
+		model.Headers = preserveEmptySensitiveHeaders(model.Headers, existing.Headers)
+		if model.RepeatMode == "" {
+			model.RepeatMode = existing.RepeatMode
+		}
+		if model.PromptTemplate == "" {
+			model.PromptTemplate = existing.PromptTemplate
+		}
+		if w.Events == nil {
+			model.Events = slices.Clone(existing.Events)
+		}
 		existingRoute = existing.RouteOptions
+		model = notification.MergeMaskedWebhookSecrets(model, *existing)
 	}
-	model := models.AgentWakeup{WorkspaceID: wsID, Name: name, TargetType: models.WakeupTargetType(strings.ToLower(strings.TrimSpace(w.TargetType))), Enabled: enabled, MinSeverity: minSeverity, Events: events, CooldownMinutes: cooldown, MaxPerHour: maxPerHour, IncludeMCPToken: includeMCPToken, RepeatMode: repeatMode, Config: cfg}
-	if w.IncludeMCPToken == nil && existing != nil {
-		model.DelegatedByType, model.DelegatedByUserID, model.DelegatedByKeyID = existing.DelegatedByType, existing.DelegatedByUserID, existing.DelegatedByKeyID
-		model.DelegatedPerms = append([]string(nil), existing.DelegatedPerms...)
-	} else if includeMCPToken {
-		model.DelegatedByType, model.DelegatedPerms = models.WakeupDelegatorDeclarative, models.ReadOnlyPermissions()
+	model.RouteOptions = declarativeWebhookRouteOptions(existingRoute, w.RouteOptions)
+	if model.IncludeMCPToken {
+		model.DelegatedByType = models.WebhookDelegatorDeclarative
+		model.DelegatedPerms = models.ReadOnlyPermissions()
 	}
-	model.RouteOptions = declarativeRouteOptions(existingRoute, w.HostTags, w.Categories, w.TimeoutSeconds, w.PayloadMode)
-	if err := validateDeclarativeWakeup(&model); err != nil {
-		return plannedWakeup{}, err
+	if hasUnresolvedDeclarativeWebhookSecrets(model) {
+		return plannedWebhook{}, fmt.Errorf("declarative webhook %q: contains an unresolved masked secret", name)
+	}
+	target := &model
+	if allowMasked && existing == nil && hasMaskedDeclarativeWebhookSecrets(model) {
+		check := model
+		if IsDeclarativeMasked(check.SigningSecret) {
+			check.SigningSecret = strings.Repeat("x", secret.MinHMACSecretBytes)
+		}
+		if len(model.Headers) > 0 {
+			check.Headers = maps.Clone(model.Headers)
+			for k, v := range check.Headers {
+				if notification.IsSensitiveWebhookHeader(k) && IsDeclarativeMasked(v) {
+					check.Headers[k] = "masked"
+				}
+			}
+		}
+		target = &check
+	}
+	if err := notification.ValidateWebhookWithDefault(target, policy.EffectiveDefaultAlertSeverity()); err != nil {
+		return plannedWebhook{}, fmt.Errorf("declarative webhook %q: %w", name, err)
 	}
 	if existing != nil && existing.RouteOptions.HasUpdate() && !model.RouteOptions.HasUpdate() {
 		model.ClearRouteOptions = true
 	}
-	return plannedWakeup{model: model, existing: existing}, nil
+	return plannedWebhook{model: model, existing: existing}, nil
 }
 
-func normalizeDeclarativeOpenClawURL(u *url.URL, endpointMode string) string {
-	if u == nil {
-		return ""
+func hasUnresolvedDeclarativeWebhookSecrets(w models.Webhook) bool {
+	if strings.Contains(w.SigningSecret, declarativeUnresolvedEnv) || strings.Contains(w.URL, declarativeUnresolvedEnv) {
+		return true
 	}
-	clone := *u
-	if clone.Path == "" || clone.Path == "/" {
-		clone.Path = map[bool]string{true: "/hooks/wake", false: "/hooks/agent"}[endpointMode == "wake"]
+	for _, v := range w.Headers {
+		if strings.Contains(v, declarativeUnresolvedEnv) {
+			return true
+		}
 	}
-	return clone.String()
+	return false
+}
+
+func hasMaskedDeclarativeWebhookSecrets(w models.Webhook) bool {
+	if IsDeclarativeMasked(w.SigningSecret) {
+		return true
+	}
+	for k, v := range w.Headers {
+		if notification.IsSensitiveWebhookHeader(k) && IsDeclarativeMasked(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func ExportDeclarativeWebhook(w models.Webhook) DeclarativeWebhook {
+	masked := notification.MaskWebhookSecrets(w)
+	enabled, cooldown, maxPerHour := masked.Enabled, masked.CooldownMinutes, masked.MaxPerHour
+	out := DeclarativeWebhook{
+		Workspace:       masked.WorkspaceID,
+		Name:            masked.Name,
+		URL:             masked.URL,
+		Enabled:         &enabled,
+		PayloadFormat:   string(masked.PayloadFormat),
+		SigningSecret:   masked.SigningSecretMasked,
+		Headers:         maps.Clone(masked.Headers),
+		MinSeverity:     string(masked.MinSeverity),
+		Events:          slices.Clone(masked.Events),
+		CooldownMinutes: &cooldown,
+		MaxPerHour:      &maxPerHour,
+		RepeatMode:      masked.RepeatMode,
+		IncludeMCPToken: masked.IncludeMCPToken,
+		PromptTemplate:  masked.PromptTemplate,
+	}
+	if masked.RouteOptions.HasUpdate() {
+		route := masked.RouteOptions
+		out.RouteOptions = &route
+	}
+	return out
+}
+
+func ExportDeclarativeConfig(decl DeclarativeConfig) DeclarativeConfig {
+	out := decl
+	if len(decl.Webhooks) == 0 {
+		return out
+	}
+	out.Webhooks = make([]DeclarativeWebhook, len(decl.Webhooks))
+	for i, w := range decl.Webhooks {
+		masked := notification.MaskWebhookSecrets(models.Webhook{URL: w.URL, SigningSecret: w.SigningSecret, Headers: w.Headers})
+		clone := w
+		clone.URL, clone.SigningSecret, clone.Headers = masked.URL, masked.SigningSecretMasked, maps.Clone(masked.Headers)
+		if w.Enabled != nil {
+			v := *w.Enabled
+			clone.Enabled = &v
+		}
+		if w.CooldownMinutes != nil {
+			v := *w.CooldownMinutes
+			clone.CooldownMinutes = &v
+		}
+		if w.MaxPerHour != nil {
+			v := *w.MaxPerHour
+			clone.MaxPerHour = &v
+		}
+		clone.Events = slices.Clone(w.Events)
+		if w.RouteOptions != nil {
+			route := *w.RouteOptions
+			clone.RouteOptions = &route
+		}
+		out.Webhooks[i] = clone
+	}
+	return out
 }
 
 func slugify(s string) string {
@@ -1031,7 +888,7 @@ func slugify(s string) string {
 }
 
 func declarativeEmpty(c DeclarativeConfig) bool {
-	return len(c.Workspaces)+len(c.Roles)+len(c.AlertChannels)+len(c.Wakeups) == 0
+	return len(c.Workspaces)+len(c.Roles)+len(c.Webhooks) == 0
 }
 
 var expandDeclarative = ExpandDeclarative
@@ -1060,23 +917,46 @@ func ExpandDeclarative(d *DeclarativeConfig) {
 		expandEnvFields(&role.Workspace, &role.Name, &role.Description)
 		expandStringList(&role.Permissions)
 	}
-	for i := range d.AlertChannels {
-		ch := &d.AlertChannels[i]
-		expandEnvFields(&ch.Workspace, &ch.Name, &ch.Type, &ch.MinSeverity, ch.PayloadMode)
-		ch.Config = expandDeclarativeMap(ch.Config, true)
-		if ch.HostTags != nil {
-			*ch.HostTags = expandDeclarativeMap(*ch.HostTags, false)
-		}
-	}
-	for i := range d.Wakeups {
-		w := &d.Wakeups[i]
-		expandEnvFields(&w.Workspace, &w.Name, &w.TargetType, &w.MinSeverity, &w.RepeatMode, w.PayloadMode)
+	for i := range d.Webhooks {
+		w := &d.Webhooks[i]
+		expandEnvFields(&w.Workspace, &w.Name, &w.PayloadFormat, &w.MinSeverity, &w.RepeatMode, &w.PromptTemplate)
 		expandStringList(&w.Events)
-		w.Config = expandDeclarativeMap(w.Config, true)
-		if w.HostTags != nil {
-			*w.HostTags = expandDeclarativeMap(*w.HostTags, false)
+		w.URL = expandDeclarativeSecretString(w.URL)
+		w.SigningSecret = expandDeclarativeSecretString(w.SigningSecret)
+		w.Headers = expandDeclarativeHeaders(w.Headers)
+		if w.RouteOptions != nil {
+			if w.RouteOptions.HostTags != nil {
+				w.RouteOptions.HostTags = expandDeclarativeMap(w.RouteOptions.HostTags, false)
+			}
+			w.RouteOptions.PayloadMode = ExpandEnvVars(w.RouteOptions.PayloadMode)
 		}
 	}
+}
+
+func expandDeclarativeSecretString(s string) string {
+	if s == "" {
+		return s
+	}
+	if hasUnsetSecretEnvRef(s) {
+		return declarativeUnresolvedEnv
+	}
+	return ExpandEnvVars(s)
+}
+
+func expandDeclarativeHeaders(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return in
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		key := ExpandEnvVars(k)
+		if notification.IsSensitiveWebhookHeader(key) && hasUnsetSecretEnvRef(v) {
+			out[key] = declarativeUnresolvedEnv
+			continue
+		}
+		out[key] = ExpandEnvVars(v)
+	}
+	return out
 }
 
 func expandEnvFields(fields ...*string) {

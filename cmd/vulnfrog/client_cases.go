@@ -152,3 +152,23 @@ func (c *hubClient) CancelMaintenanceWindow(ctx context.Context, windowID string
 	_, err := c.do(ctx, http.MethodDelete, "/api/v1/maintenance-windows/"+url.PathEscape(windowID), nil, nil, "")
 	return err
 }
+
+type CaseLinkCreateRequest struct {
+	Provider    string `json:"provider"`
+	ExternalID  string `json:"external_id"`
+	ExternalURL string `json:"external_url"`
+	Title       string `json:"title,omitempty"`
+	Status      string `json:"status,omitempty"`
+}
+
+func (c *hubClient) ListCaseLinks(ctx context.Context, caseID string) ([]models.CaseExternalLink, error) {
+	return getListParams[models.CaseExternalLink](c, ctx, "/api/v1/cases/"+url.PathEscape(caseID)+"/links", "links", nil)
+}
+
+func (c *hubClient) CreateCaseLink(ctx context.Context, caseID string, req CaseLinkCreateRequest) (models.CaseExternalLink, error) {
+	return doKeyed[models.CaseExternalLink](c, ctx, http.MethodPost, "/api/v1/cases/"+url.PathEscape(caseID)+"/links", "link", req)
+}
+
+func (c *hubClient) DeleteCaseLink(ctx context.Context, caseID, linkID string) error {
+	return delPath(c, ctx, "/api/v1/cases/"+url.PathEscape(caseID)+"/links/"+url.PathEscape(linkID))
+}

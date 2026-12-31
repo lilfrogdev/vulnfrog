@@ -20,7 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/audit"
@@ -38,7 +37,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
 const (
@@ -108,7 +107,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	tlsOutboundMinVersionFlag := fs.String("tls-outbound-min-version", "", "minimum outbound TLS version (1.2 or 1.3)")
 	proofSigningKeyFlag := fs.String("proof-signing-key", "", "path to ECDSA P-256 private key PEM for signing remediation verification proofs")
 	airgapMode := fs.Bool("airgap-mode", false, "disable all outbound OSV/KEV/EPSS network requests")
-	logDriver := fs.String("log-driver", "", "external log store driver (parquet, s3_parquet, clickhouse)")
+	logDriver := fs.String("log-driver", "", "external log store driver (parquet, s3_parquet)")
 	logDir := fs.String("log-dir", "", "directory for local Parquet security log archive")
 	logRetentionDays := fs.Int("log-retention-days", 0, "security log and history retention in days (0 = keep forever)")
 	autoCloseVerifiedCases := fs.Bool("auto-close-verified-cases", false, "auto-close verified remediation cases")
@@ -325,10 +324,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		Driver:                     cfg.LogStore.Driver,
 		Dir:                        cfg.LogStore.Dir,
 		RetentionDays:              cfg.LogStore.RetentionDays,
-		ClickHouseURL:              cfg.LogStore.ClickHouseURL,
-		ClickHouseDB:               cfg.LogStore.ClickHouseDB,
-		ClickHouseUser:             cfg.LogStore.ClickHouseUser,
-		ClickHousePassword:         cfg.LogStore.ClickHousePassword,
 		S3Endpoint:                 cfg.LogStore.S3Endpoint,
 		S3Region:                   cfg.LogStore.S3Region,
 		S3Bucket:                   cfg.LogStore.S3Bucket,
@@ -344,8 +339,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		S3UploadConcurrency:        cfg.LogStore.S3.UploadConcurrency,
 		S3UploadsPerPass:           cfg.LogStore.S3.UploadsPerPass,
 		S3PassBudget:               cfg.LogStore.S3.PassBudget,
-		ClickHouseTimeout:          cfg.LogStore.ClickHouse.Timeout,
-		ClickHouseMaxInsertRows:    cfg.LogStore.ClickHouse.MaxInsertRows,
 	}
 	if lsCfg.Dir == "" && (lsCfg.Driver == "" || lsCfg.Driver == logstore.DriverParquet || lsCfg.Driver == logstore.DriverS3Parquet) {
 		lsCfg.Dir = defaultLogDir(cfg.DBPath)
@@ -365,9 +358,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		log.Printf("reconcile declarative config: %v", secret.ScrubSecrets(err.Error()))
 		return 1
 	}
-	if n := report.WorkspacesEnsured + report.PoliciesApplied + report.RolesReconciled + report.AlertChannelsUpserted + report.WakeupsUpserted; n > 0 {
-		log.Printf("declarative config reconciled: %d workspaces, %d policies, %d roles, %d alert channels, %d wakeups",
-			report.WorkspacesEnsured, report.PoliciesApplied, report.RolesReconciled, report.AlertChannelsUpserted, report.WakeupsUpserted)
+	if n := report.WorkspacesEnsured + report.PoliciesApplied + report.RolesReconciled + report.WebhooksUpserted; n > 0 {
+		log.Printf("declarative config reconciled: %d workspaces, %d policies, %d roles, %d webhooks",
+			report.WorkspacesEnsured, report.PoliciesApplied, report.RolesReconciled, report.WebhooksUpserted)
 	}
 	persistDeclarativeAudit(ctx, st, ls, report.Actions)
 	for _, wsID := range report.CompliancePolicyChangedWorkspaces {
@@ -420,14 +413,18 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		advisoryFetcher = osvClient
 	}
 	anlz := analyzer.New(osvQuerier)
-	alertRouter := alerts.NewRouterWithTLS(st, nil, outboundTLSMin)
 
 	triageOpts := analyzer.TriageOptions{OSV: advisoryFetcher, OfflineBundle: bundle, OfflineOnly: cfg.AirgapMode, TLSMinVersion: outboundTLSMin}
 	triageEngine := analyzer.NewTriageEngine(triageOpts)
 	effectiveURL := cfg.EffectiveBaseURL()
-	wakeupDispatcher := wakeups.NewDispatcherWithTLS(st, authenticator, nil, outboundTLSMin)
-	if err := wakeupDispatcher.SetCanonicalBaseURL(effectiveURL); err != nil {
-		logWakeupBaseURLWarning(effectiveURL, err)
+	webhookDispatcher := webhooks.NewDispatcherWithOptions(webhooks.DispatcherOptions{
+		Store:         st,
+		Minter:        authenticator,
+		TLSMinVersion: outboundTLSMin,
+		AirgapMode:    cfg.AirgapMode,
+	})
+	if err := webhookDispatcher.SetCanonicalBaseURL(effectiveURL); err != nil {
+		logWebhookBaseURLWarning(effectiveURL, err)
 	}
 
 	var apiSrv *api.Server
@@ -456,7 +453,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		Auth:        authenticator,
 		Triage:      triageEngine,
 		BaseURL:     effectiveURL,
-		Wakeups:     wakeupDispatcher,
+		Webhooks:    webhookDispatcher,
 		Services:    svcs,
 		ShutdownCtx: ctx,
 	})
@@ -470,7 +467,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		Triage:                  triageEngine,
 		OSVClient:               osvClient,
 		OSVQuerier:              osvQuerier,
-		Alerts:                  alertRouter,
+		Webhooks:                webhookDispatcher,
 		BaseURL:                 cfg.BaseURL,
 		PublicURL:               cfg.PublicURL,
 		TrustedProxies:          append([]string(nil), cfg.RateLimit.TrustedProxies...),
@@ -497,7 +494,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		OutboxPollInterval:      cfg.Delivery.PollInterval,
 		Services:                svcs,
 		MCPHandler:              mcpSrv,
-		Wakeups:                 wakeupDispatcher,
 		RateLimit:               hubRateLimitConfig(cfg.RateLimit),
 		OIDC:                    oidcClient,
 		LogRetentionDays:        cfg.LogStore.RetentionDays,
@@ -518,7 +514,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	go func() { defer close(outboxDone); apiSrv.RunDeliveryOutboxLoop(outboxCtx) }()
 	defer stopOutbox()
 
-	go runOfflineDetector(ctx, st, alertRouter, effectiveURL, cfg.OfflineCheckInterval)
+	go runOfflineDetector(ctx, st, cfg.OfflineCheckInterval)
 	go runAuthArtifactPruner(ctx, st)
 	go runSignalPruner(ctx, st)
 	logDays, historyDays, snapshotDays := cfg.LogStore.RetentionDays, cfg.EffectiveHistoryRetentionDays(), cfg.EffectiveSnapshotRetentionDays()
@@ -679,8 +675,8 @@ func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
 	}
 	baseURL := strings.TrimSpace(effectiveURL)
 	safeBaseURL := redactServerURL(baseURL)
-	if err := validateWakeupCanonicalBaseURL(baseURL); err != nil {
-		fmt.Fprintf(stderr, "warning: base_url %q is not usable for token-bearing wakeups (%v); token-bearing wakeups require a canonical https:// or loopback http:// base_url\n", safeBaseURL, redactURLCredentials(err.Error()))
+	if err := validateWebhookCanonicalBaseURL(baseURL); err != nil {
+		fmt.Fprintf(stderr, "warning: base_url %q is not usable for token-bearing webhooks (%v); token-bearing webhooks require a canonical https:// or loopback http:// base_url\n", safeBaseURL, redactURLCredentials(err.Error()))
 	}
 	if cfg.AllowHTTPBootstrap && !isLoopbackListenAddr(cfg.ListenAddr) && strings.HasPrefix(strings.ToLower(baseURL), "http://") {
 		fmt.Fprintf(stderr, "warning: allow_http_bootstrap is enabled over plaintext %q on non-loopback %q; disable it after setup or run 'vulnfrog server init' locally\n", safeBaseURL, cfg.ListenAddr)
@@ -694,12 +690,12 @@ func validateServeStartup(cfg *config.HubConfig, stderr io.Writer) error {
 	return nil
 }
 
-func logWakeupBaseURLWarning(baseURL string, err error) {
-	log.Printf("warning: base_url %q is not usable for token-bearing wakeups (%v); token-bearing wakeups require a canonical https:// or loopback http:// base_url", redactServerURL(baseURL), redactURLCredentials(err.Error()))
+func logWebhookBaseURLWarning(baseURL string, err error) {
+	log.Printf("warning: base_url %q is not usable for token-bearing webhooks (%v); token-bearing webhooks require a canonical https:// or loopback http:// base_url", redactServerURL(baseURL), redactURLCredentials(err.Error()))
 }
 
-func validateWakeupCanonicalBaseURL(baseURL string) error {
-	return wakeups.NewDispatcher(nil, nil, nil).SetCanonicalBaseURL(baseURL)
+func validateWebhookCanonicalBaseURL(baseURL string) error {
+	return webhooks.NewDispatcherWithOptions(webhooks.DispatcherOptions{}).SetCanonicalBaseURL(baseURL)
 }
 
 func bootstrapConfiguredAdmin(ctx context.Context, st store.Store, authenticator *auth.LocalAdminAuth, email, password string) error {
@@ -1657,7 +1653,7 @@ func randomPassword() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-func runOfflineDetector(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL string, interval time.Duration) {
+func runOfflineDetector(ctx context.Context, st store.Store, interval time.Duration) {
 	if interval <= 0 {
 		interval = offlineCheckInterval
 	}
@@ -1668,7 +1664,7 @@ func runOfflineDetector(ctx context.Context, st store.Store, alertRouter *alerts
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			sweepOfflineHosts(ctx, st, alertRouter, baseURL)
+			sweepOfflineHosts(ctx, st)
 		}
 	}
 }
@@ -1728,17 +1724,17 @@ func runSignalPruneOnce(ctx context.Context, st store.Store, now time.Time) {
 	}
 }
 
-func sweepOfflineHosts(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL string) {
+func sweepOfflineHosts(ctx context.Context, st store.Store) {
 	workspaces, err := st.ListWorkspaces(ctx)
 	if err != nil || len(workspaces) == 0 {
 		workspaces = []models.Workspace{{ID: models.DefaultWorkspaceID}}
 	}
 	for _, ws := range workspaces {
-		sweepWorkspaceOfflineHosts(ctx, st, alertRouter, baseURL, ws.ID)
+		sweepWorkspaceOfflineHosts(ctx, st, ws.ID)
 	}
 }
 
-func sweepWorkspaceOfflineHosts(ctx context.Context, st store.Store, alertRouter *alerts.Router, baseURL, wid string) {
+func sweepWorkspaceOfflineHosts(ctx context.Context, st store.Store, wid string) {
 	policy, err := st.GetPolicy(ctx, wid)
 	if err != nil || policy == nil || policy.HeartbeatOfflineMins <= 0 {
 		return
@@ -1763,7 +1759,6 @@ func sweepWorkspaceOfflineHosts(ctx context.Context, st store.Store, alertRouter
 		if err := st.UpdateHostHeartbeat(ctx, wid, fresh.ID, fresh.LastHeartbeatAt, models.HostStatusOffline); err != nil {
 			continue
 		}
-		alertRouter.DispatchHostOffline(ctx, wid, *fresh, *policy, baseURL)
 	}
 }
 

@@ -53,6 +53,7 @@ type CaseOpenedOutboxPayload struct {
 	CaseID           string          `json:"case_id,omitempty"`
 	HostID           string          `json:"host_id,omitempty"`
 	Episode          int             `json:"episode,omitempty"`
+	Reopened         bool            `json:"reopened,omitempty"`
 	OpenSeverity     models.Severity `json:"open_severity,omitempty"`
 	RouteRecheck     bool            `json:"route_recheck,omitempty"`
 	TargetKind       string          `json:"target_kind,omitempty"`

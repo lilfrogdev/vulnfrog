@@ -11,9 +11,9 @@ import { useReducedMotion } from "@/lib/use-media-query";
 
 export const PHONE = { width: 320, height: 560 };
 
-type PhoneStage = "hermes-typing" | "report" | "reacted" | "maya-typing" | "done";
+type PhoneStage = "responder-typing" | "report" | "reacted" | "maya-typing" | "done";
 const NEXT_STAGE: Partial<Record<PhoneStage, { next: PhoneStage; delay: number }>> = {
-  "hermes-typing": { next: "report", delay: 800 },
+  "responder-typing": { next: "report", delay: 800 },
   report: { next: "reacted", delay: 500 },
   reacted: { next: "maya-typing", delay: 450 },
   "maya-typing": { next: "done", delay: 1050 },
@@ -47,17 +47,16 @@ const StatusBar = React.memo(function StatusBar() {
   );
 });
 
-function HermesReport({ showEmoji, showMaya, still }: { showEmoji: boolean; showMaya: boolean; still: boolean }) {
+function ResponderReport({ showEmoji, showMaya, still }: { showEmoji: boolean; showMaya: boolean; still: boolean }) {
   return (
     <div className="space-y-3 px-[3.5cqw] text-[4.1cqw] leading-[1.32]">
       <div className={still ? "flex gap-2" : "animate-phone-msg flex gap-2"}>
-        <div className="mt-0.5 size-8 shrink-0 overflow-hidden rounded-[8px] ring-1 ring-black/10 dark:ring-white/15">
-          <img src="/hermes-mark.svg" width="32" height="32" alt="" className="dark:hidden" />
-          <img src="/hermes-mark-dark.svg" width="32" height="32" alt="" className="hidden dark:block" />
+        <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-[8px] bg-[#1f8a4c] text-[12px] font-bold text-white ring-1 ring-black/10 dark:ring-white/15">
+          R
         </div>
         <div className="min-w-0 flex-1">
           <div className="mb-1 flex items-center gap-1.5">
-            <strong className="text-[14.5px]">Hermes</strong>
+            <strong className="text-[14.5px]">Responder</strong>
             <span className={`rounded-[3px] bg-black/6 px-1 text-[9px] leading-[14px] font-semibold dark:bg-white/10 ${secondary}`}>
               APP
             </span>
@@ -83,7 +82,7 @@ function HermesReport({ showEmoji, showMaya, still }: { showEmoji: boolean; show
             <span className="text-[#1f8a4c] dark:text-[#4ade80]">✓ egress blocked, shell exited</span>
           </pre>
           <p className={`mt-1.5 border-l-[3px] pl-1.5 text-[3.4cqw] ${border} ${secondary}`}>
-            Woken by Vulnfrog
+            Woken by Vulnfrog signed webhook
           </p>
           {showEmoji && (
             <div className={still ? "mt-1.5 flex items-center gap-1.5 text-[3.5cqw]" : "animate-phone-msg mt-1.5 flex items-center gap-1.5 text-[3.5cqw]"}>
@@ -104,7 +103,7 @@ function HermesReport({ showEmoji, showMaya, still }: { showEmoji: boolean; show
               <strong className="text-[14.5px]">Maya</strong>
               <span className={`text-[11px] ${secondary}`}>9:42 AM</span>
             </div>
-            <p>Thanks Hermes, rotating the deploy keys now.</p>
+            <p>Thanks Responder, rotating the deploy keys now.</p>
           </div>
         </div>
       )}
@@ -120,7 +119,7 @@ const tabs = [
 ] as const;
 
 function Channel({ stage, still }: { stage: PhoneStage; still: boolean }) {
-  const typingAuthor = stage === "hermes-typing" ? "Hermes" : stage === "maya-typing" ? "Maya" : null;
+  const typingAuthor = stage === "responder-typing" ? "Responder" : stage === "maya-typing" ? "Maya" : null;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className={`flex items-center gap-2 border-b pt-0.5 pr-4 pb-2 pl-2 ${border}`}>
@@ -138,8 +137,8 @@ function Channel({ stage, still }: { stage: PhoneStage; still: boolean }) {
         <span className={`flex-1 border-t ${border}`} />Today<span className={`flex-1 border-t ${border}`} />
       </div>
       <div className="min-h-0 flex-1 overflow-hidden">
-        {stage !== "hermes-typing" && (
-          <HermesReport
+        {stage !== "responder-typing" && (
+          <ResponderReport
             showEmoji={stage === "reacted" || stage === "maya-typing" || stage === "done"}
             showMaya={stage === "done"}
             still={still}
@@ -170,14 +169,14 @@ function Channel({ stage, still }: { stage: PhoneStage; still: boolean }) {
 
 export const PhoneBody = React.memo(function PhoneBody({ play }: { play: boolean }) {
   const still = useReducedMotion();
-  const [stage, setStage] = React.useState<PhoneStage>("hermes-typing");
+  const [stage, setStage] = React.useState<PhoneStage>("responder-typing");
   const activeStage: PhoneStage = still ? "done" : stage;
 
   React.useEffect(() => {
     if (still) return;
     if (!play) {
-      if (stage === "hermes-typing") return;
-      const resetTimer = window.setTimeout(() => setStage("hermes-typing"), 220);
+      if (stage === "responder-typing") return;
+      const resetTimer = window.setTimeout(() => setStage("responder-typing"), 220);
       return () => window.clearTimeout(resetTimer);
     }
     const transition = NEXT_STAGE[stage];
@@ -189,7 +188,7 @@ export const PhoneBody = React.memo(function PhoneBody({ play }: { play: boolean
   return (
     <div
       role="img"
-      aria-label="Slack #security-alerts channel. Vulnfrog woke Hermes with 15 minutes of read-only MCP access and a custom responder prompt. Hermes confirmed a reverse shell from www-data on web-01 followed by a /etc/shadow read, blocked outbound C2 traffic, and killed pid 18422."
+      aria-label="Responder channel #security-alerts. Vulnfrog sent a signed webhook that woke Responder with 15 minutes of read-only MCP access and a custom responder prompt. Responder confirmed a reverse shell from www-data on web-01 followed by a /etc/shadow read, blocked outbound C2 traffic, and killed pid 18422."
       className="w-full rounded-[inherit] bg-[#101012] p-[6px] text-left shadow-[inset_0_0_0_2px_#55565a]"
       style={{ maxWidth: PHONE.width, height: PHONE.height, fontFamily: "-apple-system, BlinkMacSystemFont, system-ui, sans-serif" }}
     >

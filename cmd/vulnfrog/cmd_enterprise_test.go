@@ -1,17 +1,9 @@
 package main
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -84,40 +76,17 @@ func entRun(t *testing.T, h *cliHarness, args ...string) (string, string) {
 	return out, errOut
 }
 
-func entTestCertDER(t *testing.T) []byte {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "idp.example"},
-		NotBefore:             time.Now().UTC().Add(-time.Hour),
-		NotAfter:              time.Now().UTC().Add(24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create certificate: %v", err)
-	}
-	return der
-}
-
-func entTestMetadataXML(certDER []byte) string {
-	certB64 := base64.StdEncoding.EncodeToString(certDER)
-	return fmt.Sprintf(`<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://idp.example/entity"><md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:KeyDescriptor use="signing"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:X509Data><ds:X509Certificate>%s</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor><md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example/sso"/></md:IDPSSODescriptor></md:EntityDescriptor>`, certB64)
-}
-
 func TestCmdEnterpriseUsage(t *testing.T) {
 	h := newCLI(t)
 	code, out, errOut := h.run("help")
 	if code != 0 {
 		t.Fatalf("help exit code = %d, stderr: %s", code, errOut)
 	}
-	for _, want := range []string{"export", "tickets", "saml", "scim", "risk", "Enterprise workflow"} {
+	for _, want := range []string{"export", "webhooks", "events", "scim", "risk", "Enterprise workflow"} {
 		requireContains(t, out, want)
+	}
+	for _, gone := range []string{"tickets", "saml", "wakeup", "alert "} {
+		requireNotContains(t, out, gone)
 	}
 }
 
@@ -134,67 +103,41 @@ func TestCmdEnterpriseArgumentValidation(t *testing.T) {
 	if err := os.WriteFile(validDocPath, []byte(`{"@context":"https://openvex.dev/ns/v0.2.0","version":1,"statements":[]}`), 0o600); err != nil {
 		t.Fatalf("write doc: %v", err)
 	}
-	certPath := filepath.Join(tmp, "idp.pem")
-	if err := os.WriteFile(certPath, []byte("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
-		t.Fatalf("write cert: %v", err)
-	}
-	metaPath := filepath.Join(tmp, "idp-meta.xml")
-	if err := os.WriteFile(metaPath, []byte(entTestMetadataXML(entTestCertDER(t))), 0o600); err != nil {
-		t.Fatalf("write metadata: %v", err)
-	}
 	future := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
-
 	usageCases := [][]string{
 		{"export"},
 		{"export", "bogus"},
+		{"export", "sinks"},
+		{"export", "dispatch"},
 		{"export", "ocsf", "--types", "bogus"},
 		{"export", "ocsf", "--format", "xml"},
 		{"export", "ocsf", "extra"},
-		{"export", "sinks"},
-		{"export", "sinks", "bogus"},
-		{"export", "sinks", "list", "extra"},
-		{"export", "sinks", "add"},
-		{"export", "sinks", "add", "--name", "n", "--kind", "bogus"},
-		{"export", "sinks", "add", "--name", "n", "--kind", "datadog", "--min-severity", "bogus"},
-		{"export", "sinks", "add", "--name", "n", "--kind", "datadog", "--types", "bogus"},
-		{"export", "sinks", "add", "--name", "n", "--kind", "datadog", "--config", "bad"},
-		{"export", "sinks", "add", "--name", "n", "--kind", "datadog", "extra"},
-		{"export", "sinks", "delete"},
-		{"export", "sinks", "delete", "a", "b"},
-		{"export", "dispatch", "--types", "bogus"},
-		{"export", "dispatch", "extra"},
-		{"tickets"},
-		{"tickets", "bogus"},
-		{"tickets", "integrations"},
-		{"tickets", "integrations", "bogus"},
-		{"tickets", "integrations", "list", "extra"},
-		{"tickets", "integrations", "add"},
-		{"tickets", "integrations", "add", "--name", "n", "--provider", "bogus"},
-		{"tickets", "integrations", "add", "--name", "n", "--provider", "jira", "--config", "bad"},
-		{"tickets", "integrations", "add", "--name", "n", "--provider", "jira", "extra"},
-		{"tickets", "integrations", "delete"},
-		{"tickets", "integrations", "delete", "a", "b"},
-		{"tickets", "list", "extra"},
-		{"tickets", "sync"},
-		{"tickets", "sync", "--integration-id", "i", "--entity-type", "bogus", "--entity-id", "e"},
-		{"tickets", "sync", "--integration-id", "i", "--entity-type", "case", "--entity-id", "e", "extra"},
-		{"tickets", "pull"},
-		{"tickets", "pull", "a", "b"},
-		{"tickets", "sync-proof"},
-		{"tickets", "sync-proof", "a", "b"},
-		{"saml"},
-		{"saml", "bogus"},
-		{"saml", "list", "extra"},
-		{"saml", "add"},
-		{"saml", "add", "--name", "p"},
-		{"saml", "add", "--name", "p", "--sp-entity-id", "sp", "--idp-entity-id", "idp", "--idp-sso-url", "https://idp.example/sso", "--idp-cert", certPath, "--binding", "artifact"},
-		{"saml", "add", "--name", "p", "--sp-entity-id", "sp", "--idp-entity-id", "idp", "--idp-sso-url", "https://idp.example/sso", "--idp-cert", certPath, "--default-role", "owner"},
-		{"saml", "add", "--name", "p", "--sp-entity-id", "sp", "--idp-metadata", metaPath, "--idp-entity-id", "idp"},
-		{"saml", "add", "--name", "p", "--sp-entity-id", "sp", "extra"},
-		{"saml", "delete"},
-		{"saml", "delete", "a", "b"},
-		{"saml", "metadata"},
-		{"saml", "metadata", "a", "b"},
+		{"webhooks"},
+		{"webhooks", "bogus"},
+		{"webhooks", "get"},
+		{"webhooks", "get", "a", "b"},
+		{"webhooks", "add"},
+		{"webhooks", "add", "--name", "hook"},
+		{"webhooks", "add", "--url", "https://hooks.example.com/hook"},
+		{"webhooks", "update"},
+		{"webhooks", "delete"},
+		{"webhooks", "delete", "a", "b"},
+		{"webhooks", "test"},
+		{"webhooks", "deliveries", "a", "b"},
+		{"webhooks", "deliveries", "--limit", "0"},
+		{"events", "extra"},
+		{"events", "--format", "xml"},
+		{"events", "--min-severity", "bogus"},
+		{"events", "--limit", "0"},
+		{"events", "--limit", "501"},
+		{"cases", "links"},
+		{"cases", "links", "bogus"},
+		{"cases", "links", "list"},
+		{"cases", "links", "add", "case_1"},
+		{"cases", "links", "add", "case_1", "--provider", "jira"},
+		{"cases", "links", "add", "case_1", "--provider", "jira", "--external-id", "SEC-1"},
+		{"cases", "links", "delete", "case_1"},
+		{"cases", "links", "delete", "case_1", "link_1", "extra"},
 		{"scim"},
 		{"scim", "bogus"},
 		{"scim", "tokens"},
@@ -252,18 +195,7 @@ func TestCmdEnterpriseArgumentValidation(t *testing.T) {
 	if err := os.WriteFile(nonObjectPath, []byte(`[1,2,3]`), 0o600); err != nil {
 		t.Fatalf("write array json: %v", err)
 	}
-	badMetaPath := filepath.Join(tmp, "bad-meta.xml")
-	if err := os.WriteFile(badMetaPath, []byte("<not-metadata/>"), 0o600); err != nil {
-		t.Fatalf("write bad metadata: %v", err)
-	}
-	emptyCertPath := filepath.Join(tmp, "empty.pem")
-	if err := os.WriteFile(emptyCertPath, nil, 0o600); err != nil {
-		t.Fatalf("write empty cert: %v", err)
-	}
 	errorCases := [][]string{
-		{"saml", "add", "--name", "p", "--sp-entity-id", "sp", "--idp-entity-id", "idp", "--idp-sso-url", "https://idp.example/sso", "--idp-cert", filepath.Join(tmp, "missing.pem")},
-		{"saml", "add", "--name", "p", "--sp-entity-id", "sp", "--idp-entity-id", "idp", "--idp-sso-url", "https://idp.example/sso", "--idp-cert", emptyCertPath},
-		{"saml", "add", "--name", "p", "--sp-entity-id", "sp", "--idp-metadata", badMetaPath},
 		{"risk", "vex", "import", "--file", filepath.Join(tmp, "missing.json"), "--owner", "o", "--expires-at", future},
 		{"risk", "vex", "import", "--file", badJSONPath, "--owner", "o", "--expires-at", future},
 		{"risk", "vex", "import", "--file", nonObjectPath, "--owner", "o", "--expires-at", future},
@@ -283,29 +215,10 @@ func TestCmdEnterpriseArgumentValidation(t *testing.T) {
 func TestCmdEnterpriseExport(t *testing.T) {
 	const ocsfJSON = `{"version":"1.3.0","events":[{"class_uid":2002}]}`
 	const ndjsonBody = "{\"class_uid\":2002}\n{\"class_uid\":2004}\n"
-	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	sink := models.SIEMExportSink{
-		ID: "snk_1", WorkspaceID: "ws_default", Name: "prod-splunk", Kind: models.SIEMSinkSplunkHEC,
-		Enabled: true, MinSeverity: models.SeverityHigh, EventTypes: []string{"finding", "case"},
-		Config: map[string]string{"url": "https://splunk.example"}, CreatedAt: now, UpdatedAt: now,
-	}
 	rec := &entRecorder{}
-	var gotSinkBody struct {
-		Name        string            `json:"name"`
-		Kind        string            `json:"kind"`
-		Enabled     bool              `json:"enabled"`
-		MinSeverity string            `json:"min_severity"`
-		EventTypes  []string          `json:"event_types"`
-		Config      map[string]string `json:"config"`
-	}
-	var gotDispatchBody struct {
-		Types  []string `json:"types"`
-		SinkID string   `json:"sink_id"`
-	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := rec.record(r)
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/export/ocsf":
+		rec.record(r)
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/export/ocsf" {
 			if r.URL.Query().Get("format") == "ndjson" {
 				w.Header().Set("Content-Type", "application/x-ndjson")
 				_, _ = io.WriteString(w, ndjsonBody)
@@ -313,32 +226,9 @@ func TestCmdEnterpriseExport(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, ocsfJSON)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/export/siem/sinks":
-			entWriteJSON(w, map[string]any{"sinks": []models.SIEMExportSink{sink}})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/export/siem/sinks":
-			if err := json.Unmarshal(body, &gotSinkBody); err != nil {
-				http.Error(w, "bad body", http.StatusBadRequest)
-				return
-			}
-			out := sink
-			out.Name = gotSinkBody.Name
-			out.Kind = models.SIEMSinkKind(gotSinkBody.Kind)
-			out.Enabled = gotSinkBody.Enabled
-			out.MinSeverity = models.Severity(gotSinkBody.MinSeverity)
-			out.EventTypes = gotSinkBody.EventTypes
-			out.Config = gotSinkBody.Config
-			entWriteJSON(w, out)
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/export/siem/sinks/snk_1":
-			entWriteJSON(w, map[string]bool{"ok": true})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/export/siem/dispatch":
-			if err := json.Unmarshal(body, &gotDispatchBody); err != nil {
-				http.Error(w, "bad body", http.StatusBadRequest)
-				return
-			}
-			entWriteJSON(w, SIEMDispatchResponse{Enqueued: 2, Events: 4})
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 
@@ -387,473 +277,106 @@ func TestCmdEnterpriseExport(t *testing.T) {
 	if req.RawQuery != "format=json" {
 		t.Fatalf("default ocsf query = %q", req.RawQuery)
 	}
-
-	out, _ = entRun(t, h, append([]string{"export", "sinks", "list"}, base...)...)
-	for _, want := range []string{"ID", "NAME", "KIND", "MIN SEV", "snk_1", "prod-splunk", "splunk_hec", "high"} {
-		requireContains(t, out, want)
-	}
-	out, _ = entRun(t, h, append([]string{"export", "sinks", "list", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	var sinksResp struct {
-		Sinks []models.SIEMExportSink `json:"sinks"`
-	}
-	if err := json.Unmarshal([]byte(out), &sinksResp); err != nil {
-		t.Fatalf("decode sinks JSON: %v", err)
-	}
-	if len(sinksResp.Sinks) != 1 || sinksResp.Sinks[0].ID != "snk_1" {
-		t.Fatalf("sinks JSON = %+v", sinksResp.Sinks)
-	}
-
-	out, _ = entRun(t, h, append([]string{
-		"export", "sinks", "add", "--name", "prod-splunk", "--kind", "splunk_hec",
-		"--min-severity", "high", "--types", "finding,case",
-		"--config", "url=https://splunk.example/services/collector", "--config", "token=secret123", "--json",
-	}, base...)...)
-	requireValidJSON(t, out)
-	var addResp models.SIEMExportSink
-	if err := json.Unmarshal([]byte(out), &addResp); err != nil {
-		t.Fatalf("decode sink add JSON: %v", err)
-	}
-	if addResp.ID != "snk_1" || addResp.Name != "prod-splunk" {
-		t.Fatalf("sink add JSON = %+v", addResp)
-	}
-	req = rec.last(t)
-	if req.Method != http.MethodPost || req.Path != "/api/v1/export/siem/sinks" {
-		t.Fatalf("sink add request = %+v", req)
-	}
-	if !gotSinkBody.Enabled || gotSinkBody.Name != "prod-splunk" || gotSinkBody.Kind != "splunk_hec" || gotSinkBody.MinSeverity != "high" ||
-		len(gotSinkBody.EventTypes) != 2 || gotSinkBody.EventTypes[0] != "finding" || gotSinkBody.EventTypes[1] != "case" ||
-		gotSinkBody.Config["url"] != "https://splunk.example/services/collector" || gotSinkBody.Config["token"] != "secret123" {
-		t.Fatalf("sink add body = %+v", gotSinkBody)
-	}
-
-	out, _ = entRun(t, h, append([]string{"export", "sinks", "delete", "snk_1", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	var delResp map[string]any
-	if err := json.Unmarshal([]byte(out), &delResp); err != nil {
-		t.Fatalf("decode delete JSON: %v", err)
-	}
-	if delResp["ok"] != true || delResp["deleted"] != "snk_1" {
-		t.Fatalf("delete JSON = %v", delResp)
-	}
-	req = rec.last(t)
-	if req.Method != http.MethodDelete || req.Path != "/api/v1/export/siem/sinks/snk_1" {
-		t.Fatalf("sink delete request = %+v", req)
-	}
-
-	out, _ = entRun(t, h, append([]string{"export", "dispatch", "--types", "finding", "--sink-id", "snk_1", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	var dispatchResp SIEMDispatchResponse
-	if err := json.Unmarshal([]byte(out), &dispatchResp); err != nil {
-		t.Fatalf("decode dispatch JSON: %v", err)
-	}
-	if dispatchResp.Enqueued != 2 || dispatchResp.Events != 4 {
-		t.Fatalf("dispatch JSON = %+v", dispatchResp)
-	}
-	req = rec.last(t)
-	if req.Method != http.MethodPost || req.Path != "/api/v1/export/siem/dispatch" {
-		t.Fatalf("dispatch request = %+v", req)
-	}
-	if len(gotDispatchBody.Types) != 1 || gotDispatchBody.Types[0] != "finding" || gotDispatchBody.SinkID != "snk_1" {
-		t.Fatalf("dispatch body = %+v", gotDispatchBody)
-	}
-
-	out, _ = entRun(t, h, append([]string{"export", "dispatch"}, base...)...)
-	requireContains(t, out, "enqueued=2")
-	requireContains(t, out, "events=4")
-	req = rec.last(t)
-	var emptyDispatch map[string]any
-	if err := json.Unmarshal(req.Body, &emptyDispatch); err != nil {
-		t.Fatalf("decode empty dispatch body: %v", err)
-	}
-	if types, ok := emptyDispatch["types"].([]any); !ok || len(types) != 0 {
-		t.Fatalf("empty dispatch types = %#v", emptyDispatch["types"])
-	}
-	if _, ok := emptyDispatch["sink_id"]; !ok {
-		t.Fatalf("empty dispatch missing sink_id: %v", emptyDispatch)
-	}
 }
 
-func TestCmdEnterpriseTickets(t *testing.T) {
-	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	integ := models.TicketIntegration{
-		ID: "int_1", WorkspaceID: "ws_default", Name: "jira-prod", Provider: models.TicketProviderJira,
-		Enabled: true, Config: map[string]string{"url": "https://jira.example"}, CreatedAt: now, UpdatedAt: now,
-	}
-	link := models.TicketLink{
-		ID: "link_1", WorkspaceID: "ws_default", IntegrationID: "int_1", EntityType: "case", EntityID: "case_1",
-		Status: "open", SyncState: "synced", ExternalID: "SEC-42", ExternalURL: "https://jira.example/browse/SEC-42",
-		OwnerTag: "team-a", CreatedAt: now, UpdatedAt: now,
-	}
-	rec := &entRecorder{}
-	var gotIntegrationBody struct {
-		Name     string            `json:"name"`
-		Provider string            `json:"provider"`
-		Enabled  bool              `json:"enabled"`
-		Config   map[string]string `json:"config"`
-	}
-	var gotSyncBody struct {
-		IntegrationID string `json:"integration_id"`
-		EntityType    string `json:"entity_type"`
-		EntityID      string `json:"entity_id"`
-		OwnerTag      string `json:"owner_tag"`
-	}
+func TestCmdEnterpriseExportTruncationWarnings(t *testing.T) {
+	const line = "{\"class_uid\":2002}\n"
+	var ocsfCalls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := rec.record(r)
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tickets/integrations":
-			entWriteJSON(w, map[string]any{"integrations": []models.TicketIntegration{integ}})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tickets/integrations":
-			if err := json.Unmarshal(body, &gotIntegrationBody); err != nil {
-				http.Error(w, "bad body", http.StatusBadRequest)
-				return
-			}
-			out := integ
-			out.Name = gotIntegrationBody.Name
-			out.Provider = models.TicketProvider(gotIntegrationBody.Provider)
-			out.Enabled = gotIntegrationBody.Enabled
-			out.Config = gotIntegrationBody.Config
-			entWriteJSON(w, out)
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/tickets/integrations/int_1":
-			entWriteJSON(w, map[string]bool{"ok": true})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tickets":
-			entWriteJSON(w, map[string]any{"tickets": []models.TicketLink{link}})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tickets/sync":
-			if err := json.Unmarshal(body, &gotSyncBody); err != nil {
-				http.Error(w, "bad body", http.StatusBadRequest)
-				return
-			}
-			outLink := link
-			outLink.ID = "link_2"
-			outLink.OwnerTag = gotSyncBody.OwnerTag
-			entWriteJSON(w, TicketSyncResponse{Ticket: outLink, Created: true})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tickets/link_1/pull":
-			entWriteJSON(w, link)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cases/case_1/tickets/sync-proof":
-			entWriteJSON(w, TicketSyncProofResponse{Closed: 2, CaseID: "case_1"})
-		default:
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/export/ocsf" {
 			http.NotFound(w, r)
+			return
 		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		switch ocsfCalls.Add(1) {
+		case 1:
+			w.Header().Set("X-Vulnfrog-Truncated", "true")
+		case 2:
+			w.Header().Set("X-Vulnfrog-Partial", "true")
+		}
+		_, _ = io.WriteString(w, line)
 	}))
 	defer srv.Close()
 
 	h := newCLI(t)
 	base := []string{"--url", srv.URL, "--key", "test-key"}
-
-	out, _ := entRun(t, h, append([]string{"tickets", "integrations", "list"}, base...)...)
-	for _, want := range []string{"ID", "NAME", "PROVIDER", "int_1", "jira-prod", "jira"} {
-		requireContains(t, out, want)
+	for i := 0; i < 2; i++ {
+		code, out, errOut := h.run(append([]string{"export", "ocsf", "--format", "ndjson"}, base...)...)
+		if code != 0 {
+			t.Fatalf("ocsf truncated run %d exit code = %d, stderr: %s", i+1, code, errOut)
+		}
+		if out != line {
+			t.Fatalf("ocsf truncated run %d output = %q, want %q", i+1, out, line)
+		}
+		lower := strings.ToLower(errOut)
+		if !strings.Contains(lower, "warning") || !strings.Contains(lower, "truncated") || !strings.Contains(lower, "partial") {
+			t.Fatalf("ocsf truncated run %d stderr = %q, want warning", i+1, errOut)
+		}
 	}
-	out, _ = entRun(t, h, append([]string{"tickets", "integrations", "list", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	var integrationsResp struct {
-		Integrations []models.TicketIntegration `json:"integrations"`
+	code, out, errOut := h.run(append([]string{"export", "ocsf", "--format", "ndjson"}, base...)...)
+	if code != 0 || out != line {
+		t.Fatalf("ocsf complete run code=%d out=%q stderr=%q", code, out, errOut)
 	}
-	if err := json.Unmarshal([]byte(out), &integrationsResp); err != nil {
-		t.Fatalf("decode integrations JSON: %v", err)
+	if strings.Contains(strings.ToLower(errOut), "warning") {
+		t.Fatalf("ocsf complete run stderr = %q, want no warning", errOut)
 	}
-	if len(integrationsResp.Integrations) != 1 || integrationsResp.Integrations[0].ID != "int_1" {
-		t.Fatalf("integrations JSON = %+v", integrationsResp.Integrations)
-	}
-
-	out, _ = entRun(t, h, append([]string{
-		"tickets", "integrations", "add", "--name", "jira-prod", "--provider", "jira",
-		"--config", "url=https://jira.example", "--config", "project=SEC", "--json",
-	}, base...)...)
-	requireValidJSON(t, out)
-	var addIntegrationResp models.TicketIntegration
-	if err := json.Unmarshal([]byte(out), &addIntegrationResp); err != nil {
-		t.Fatalf("decode integration add JSON: %v", err)
-	}
-	if addIntegrationResp.ID != "int_1" || addIntegrationResp.Name != "jira-prod" {
-		t.Fatalf("integration add JSON = %+v", addIntegrationResp)
-	}
-	req := rec.last(t)
-	if req.Method != http.MethodPost || req.Path != "/api/v1/tickets/integrations" {
-		t.Fatalf("integration add request = %+v", req)
-	}
-	if !gotIntegrationBody.Enabled || gotIntegrationBody.Name != "jira-prod" || gotIntegrationBody.Provider != "jira" ||
-		gotIntegrationBody.Config["url"] != "https://jira.example" || gotIntegrationBody.Config["project"] != "SEC" {
-		t.Fatalf("integration add body = %+v", gotIntegrationBody)
-	}
-
-	out, _ = entRun(t, h, append([]string{"tickets", "integrations", "delete", "int_1", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	req = rec.last(t)
-	if req.Method != http.MethodDelete || req.Path != "/api/v1/tickets/integrations/int_1" {
-		t.Fatalf("integration delete request = %+v", req)
-	}
-
-	out, _ = entRun(t, h, append([]string{"tickets", "list", "--integration-id", "int_1", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	var ticketsResp struct {
-		Tickets []models.TicketLink `json:"tickets"`
-	}
-	if err := json.Unmarshal([]byte(out), &ticketsResp); err != nil {
-		t.Fatalf("decode tickets JSON: %v", err)
-	}
-	if len(ticketsResp.Tickets) != 1 || ticketsResp.Tickets[0].ID != "link_1" {
-		t.Fatalf("tickets JSON = %+v", ticketsResp.Tickets)
-	}
-	req = rec.last(t)
-	if req.Method != http.MethodGet || req.Path != "/api/v1/tickets" || req.RawQuery != "integration_id=int_1" {
-		t.Fatalf("tickets list request = %+v", req)
-	}
-	out, _ = entRun(t, h, append([]string{"tickets", "list"}, base...)...)
-	for _, want := range []string{"link_1", "int_1", "case", "case_1", "open", "synced", "team-a", "https://jira.example/browse/SEC-42"} {
-		requireContains(t, out, want)
-	}
-
-	out, _ = entRun(t, h, append([]string{
-		"tickets", "sync", "--integration-id", "int_1", "--entity-type", "case", "--entity-id", "case_1",
-		"--owner", "team-a", "--json",
-	}, base...)...)
-	requireValidJSON(t, out)
-	var syncResp TicketSyncResponse
-	if err := json.Unmarshal([]byte(out), &syncResp); err != nil {
-		t.Fatalf("decode sync JSON: %v", err)
-	}
-	if !syncResp.Created || syncResp.Ticket.ID != "link_2" || syncResp.Ticket.OwnerTag != "team-a" {
-		t.Fatalf("sync JSON = %+v", syncResp)
-	}
-	req = rec.last(t)
-	if req.Method != http.MethodPost || req.Path != "/api/v1/tickets/sync" {
-		t.Fatalf("sync request = %+v", req)
-	}
-	if gotSyncBody.IntegrationID != "int_1" || gotSyncBody.EntityType != "case" || gotSyncBody.EntityID != "case_1" || gotSyncBody.OwnerTag != "team-a" {
-		t.Fatalf("sync body = %+v", gotSyncBody)
-	}
-	out, _ = entRun(t, h, append([]string{"tickets", "sync", "--integration-id", "int_1", "--entity-type", "finding", "--entity-id", "fp_1"}, base...)...)
-	requireContains(t, out, "link_2")
-	requireContains(t, out, "created")
-	requireContains(t, out, "https://jira.example/browse/SEC-42")
-	req = rec.last(t)
-	var findingSync map[string]any
-	if err := json.Unmarshal(req.Body, &findingSync); err != nil {
-		t.Fatalf("decode finding sync body: %v", err)
-	}
-	if findingSync["entity_type"] != "finding" {
-		t.Fatalf("finding sync body = %v", findingSync)
-	}
-	if _, has := findingSync["owner_tag"]; has {
-		t.Fatalf("finding sync body unexpectedly included owner_tag: %v", findingSync)
-	}
-
-	out, _ = entRun(t, h, append([]string{"tickets", "pull", "link_1", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	var pulled models.TicketLink
-	if err := json.Unmarshal([]byte(out), &pulled); err != nil {
-		t.Fatalf("decode pull JSON: %v", err)
-	}
-	if pulled.ID != "link_1" || pulled.ExternalID != "SEC-42" {
-		t.Fatalf("pull JSON = %+v", pulled)
-	}
-	req = rec.last(t)
-	if req.Method != http.MethodPost || req.Path != "/api/v1/tickets/link_1/pull" {
-		t.Fatalf("pull request = %+v", req)
-	}
-	out, _ = entRun(t, h, append([]string{"tickets", "pull", "link_1"}, base...)...)
-	requireContains(t, out, "Ticket link link_1")
-	requireContains(t, out, "SEC-42")
-
-	out, _ = entRun(t, h, append([]string{"tickets", "sync-proof", "case_1", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	var proofResp TicketSyncProofResponse
-	if err := json.Unmarshal([]byte(out), &proofResp); err != nil {
-		t.Fatalf("decode sync-proof JSON: %v", err)
-	}
-	if proofResp.Closed != 2 || proofResp.CaseID != "case_1" {
-		t.Fatalf("sync-proof JSON = %+v", proofResp)
-	}
-	req = rec.last(t)
-	if req.Method != http.MethodPost || req.Path != "/api/v1/cases/case_1/tickets/sync-proof" {
-		t.Fatalf("sync-proof request = %+v", req)
-	}
-	out, _ = entRun(t, h, append([]string{"tickets", "sync-proof", "case_1"}, base...)...)
-	requireContains(t, out, "Closed 2 ticket(s) for case case_1")
 }
 
-func TestCmdEnterpriseSAML(t *testing.T) {
-	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	provider := models.SAMLProvider{
-		ID: "sp_1", WorkspaceID: "ws_default", Name: "corp-idp", Enabled: true,
-		SPEntityID: "https://vulnfrog.example/saml/sp", IDPEntityID: "https://idp.example/entity",
-		IDPSSOURL: "https://idp.example/sso", IDPSSOBinding: "redirect",
-		IDPCertsPEM: "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n",
-		DefaultRole: "viewer", AutoProvision: true, CreatedAt: now, UpdatedAt: now,
-	}
-	certDER := entTestCertDER(t)
-	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}))
-	metadataXML := `<?xml version="1.0" encoding="UTF-8"?><md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://vulnfrog.example/saml/sp"/>`
-	rec := &entRecorder{}
-	var gotCreateBody struct {
-		Name          string `json:"name"`
-		Enabled       bool   `json:"enabled"`
-		SPEntityID    string `json:"sp_entity_id"`
-		IDPEntityID   string `json:"idp_entity_id"`
-		IDPSSOURL     string `json:"idp_sso_url"`
-		IDPSSOBinding string `json:"idp_sso_binding"`
-		IDPCertsPEM   string `json:"idp_certs_pem"`
-		DefaultRole   string `json:"default_role"`
-		AutoProvision bool   `json:"auto_provision"`
-	}
+func TestCmdEnterpriseErrorStatuses(t *testing.T) {
+	var hits atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := rec.record(r)
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/saml/providers":
-			entWriteJSON(w, map[string]any{"providers": []models.SAMLProvider{provider}})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/saml/providers":
-			gotCreateBody = struct {
-				Name          string `json:"name"`
-				Enabled       bool   `json:"enabled"`
-				SPEntityID    string `json:"sp_entity_id"`
-				IDPEntityID   string `json:"idp_entity_id"`
-				IDPSSOURL     string `json:"idp_sso_url"`
-				IDPSSOBinding string `json:"idp_sso_binding"`
-				IDPCertsPEM   string `json:"idp_certs_pem"`
-				DefaultRole   string `json:"default_role"`
-				AutoProvision bool   `json:"auto_provision"`
-			}{}
-			if err := json.Unmarshal(body, &gotCreateBody); err != nil {
-				http.Error(w, "bad body", http.StatusBadRequest)
-				return
-			}
-			out := provider
-			out.Name = gotCreateBody.Name
-			out.Enabled = gotCreateBody.Enabled
-			out.SPEntityID = gotCreateBody.SPEntityID
-			out.IDPEntityID = gotCreateBody.IDPEntityID
-			out.IDPSSOURL = gotCreateBody.IDPSSOURL
-			out.IDPSSOBinding = gotCreateBody.IDPSSOBinding
-			out.IDPCertsPEM = gotCreateBody.IDPCertsPEM
-			out.DefaultRole = gotCreateBody.DefaultRole
-			out.AutoProvision = gotCreateBody.AutoProvision
-			entWriteJSON(w, out)
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/saml/providers/sp_1":
-			entWriteJSON(w, map[string]bool{"ok": true})
-		case r.Method == http.MethodGet && r.URL.Path == "/auth/saml/sp_1/metadata":
-			w.Header().Set("Content-Type", "application/xml")
-			_, _ = io.WriteString(w, metadataXML)
-		default:
-			http.NotFound(w, r)
-		}
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "upstream unavailable"})
 	}))
 	defer srv.Close()
 
 	tmp := t.TempDir()
-	certPath := filepath.Join(tmp, "idp.pem")
-	if err := os.WriteFile(certPath, []byte(certPEM), 0o600); err != nil {
-		t.Fatalf("write cert: %v", err)
+	docPath := filepath.Join(tmp, "doc.json")
+	if err := os.WriteFile(docPath, []byte(`{"@context":"https://openvex.dev/ns/v0.2.0","version":1,"statements":[]}`), 0o600); err != nil {
+		t.Fatalf("write doc: %v", err)
 	}
-	metaPath := filepath.Join(tmp, "idp-meta.xml")
-	if err := os.WriteFile(metaPath, []byte(entTestMetadataXML(certDER)), 0o600); err != nil {
-		t.Fatalf("write metadata: %v", err)
-	}
+	future := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
 
+	cases := [][]string{
+		{"export", "ocsf"},
+		{"webhooks", "list"},
+		{"webhooks", "get", "whk_1"},
+		{"webhooks", "add", "--name", "n", "--url", "https://hooks.example.com/hook"},
+		{"webhooks", "update", "whk_1", "--name", "n"},
+		{"webhooks", "delete", "whk_1"},
+		{"webhooks", "test", "whk_1"},
+		{"webhooks", "deliveries"},
+		{"events"},
+		{"cases", "links", "list", "case_1"},
+		{"cases", "links", "add", "case_1", "--provider", "jira", "--external-id", "SEC-1", "--url", "https://jira.example.com/browse/SEC-1"},
+		{"cases", "links", "delete", "case_1", "link_1"},
+		{"scim", "tokens", "list"},
+		{"scim", "tokens", "create", "--name", "ci"},
+		{"scim", "tokens", "revoke", "sct_1"},
+		{"scim", "mappings", "list"},
+		{"scim", "mappings", "set", "scg_1", "--role", "viewer"},
+		{"risk", "list"},
+		{"risk", "accept", "--target-type", "finding", "--target", "fp_1", "--owner", "team", "--justification-code", "component_not_present", "--justification", "not present", "--expires-at", future},
+		{"risk", "revoke", "ra_1", "--reason", "done"},
+		{"risk", "vex", "export"},
+		{"risk", "vex", "import", "--file", docPath, "--owner", "team", "--expires-at", future},
+	}
 	h := newCLI(t)
-	base := []string{"--url", srv.URL, "--key", "test-key"}
-
-	out, _ := entRun(t, h, append([]string{"saml", "list"}, base...)...)
-	for _, want := range []string{"ID", "NAME", "SP ENTITY ID", "sp_1", "corp-idp", "https://idp.example/entity", "redirect"} {
-		requireContains(t, out, want)
-	}
-	out, _ = entRun(t, h, append([]string{"saml", "list", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	var listResp struct {
-		Providers []models.SAMLProvider `json:"providers"`
-	}
-	if err := json.Unmarshal([]byte(out), &listResp); err != nil {
-		t.Fatalf("decode SAML list JSON: %v", err)
-	}
-	if len(listResp.Providers) != 1 || listResp.Providers[0].ID != "sp_1" {
-		t.Fatalf("SAML list JSON = %+v", listResp.Providers)
-	}
-
-	out, _ = entRun(t, h, append([]string{
-		"saml", "add", "--name", "corp-idp", "--sp-entity-id", "https://vulnfrog.example/saml/sp",
-		"--idp-entity-id", "https://idp.example/entity", "--idp-sso-url", "https://idp.example/sso",
-		"--idp-cert", certPath, "--default-role", "viewer", "--auto-provision", "--json",
-	}, base...)...)
-	requireValidJSON(t, out)
-	var addResp models.SAMLProvider
-	if err := json.Unmarshal([]byte(out), &addResp); err != nil {
-		t.Fatalf("decode SAML add JSON: %v", err)
-	}
-	if addResp.ID != "sp_1" || addResp.Name != "corp-idp" {
-		t.Fatalf("SAML add JSON = %+v", addResp)
-	}
-	req := rec.last(t)
-	if req.Method != http.MethodPost || req.Path != "/api/v1/saml/providers" {
-		t.Fatalf("SAML add request = %+v", req)
-	}
-	if !gotCreateBody.Enabled || gotCreateBody.Name != "corp-idp" || gotCreateBody.SPEntityID != "https://vulnfrog.example/saml/sp" ||
-		gotCreateBody.IDPEntityID != "https://idp.example/entity" || gotCreateBody.IDPSSOURL != "https://idp.example/sso" ||
-		gotCreateBody.IDPSSOBinding != "redirect" || gotCreateBody.IDPCertsPEM != strings.TrimSpace(certPEM) ||
-		gotCreateBody.DefaultRole != "viewer" || !gotCreateBody.AutoProvision {
-		t.Fatalf("SAML add body = %+v", gotCreateBody)
-	}
-
-	out, _ = entRun(t, h, append([]string{
-		"saml", "add", "--name", "meta-idp", "--sp-entity-id", "sp-meta",
-		"--idp-metadata", metaPath, "--json",
-	}, base...)...)
-	requireValidJSON(t, out)
-	req = rec.last(t)
-	if req.Method != http.MethodPost || req.Path != "/api/v1/saml/providers" {
-		t.Fatalf("SAML metadata add request = %+v", req)
-	}
-	if gotCreateBody.Name != "meta-idp" || gotCreateBody.SPEntityID != "sp-meta" ||
-		gotCreateBody.IDPEntityID != "https://idp.example/entity" || gotCreateBody.IDPSSOURL != "https://idp.example/sso" ||
-		gotCreateBody.IDPSSOBinding != "post" || !strings.Contains(gotCreateBody.IDPCertsPEM, "BEGIN CERTIFICATE") ||
-		gotCreateBody.DefaultRole != "" || gotCreateBody.AutoProvision {
-		t.Fatalf("SAML metadata add body = %+v", gotCreateBody)
-	}
-	var metaAddResp models.SAMLProvider
-	if err := json.Unmarshal([]byte(out), &metaAddResp); err != nil {
-		t.Fatalf("decode metadata SAML add JSON: %v", err)
-	}
-	if metaAddResp.ID != "sp_1" {
-		t.Fatalf("metadata add JSON = %+v", metaAddResp)
-	}
-
-	out, _ = entRun(t, h, append([]string{"saml", "delete", "sp_1", "--json"}, base...)...)
-	requireValidJSON(t, out)
-	req = rec.last(t)
-	if req.Method != http.MethodDelete || req.Path != "/api/v1/saml/providers/sp_1" {
-		t.Fatalf("SAML delete request = %+v", req)
-	}
-
-	out, _ = entRun(t, h, append([]string{"saml", "metadata", "sp_1"}, base...)...)
-	if out != metadataXML {
-		t.Fatalf("SAML metadata output = %q, want %q", out, metadataXML)
-	}
-	req = rec.last(t)
-	if req.Method != http.MethodGet || req.Path != "/auth/saml/sp_1/metadata" {
-		t.Fatalf("SAML metadata request = %+v", req)
-	}
-	outPath := filepath.Join(tmp, "sp-metadata.xml")
-	out, _ = entRun(t, h, append([]string{"saml", "metadata", "sp_1", "--out", outPath, "--json"}, base...)...)
-	requireValidJSON(t, out)
-	var metaConfirm struct {
-		OK    bool   `json:"ok"`
-		Out   string `json:"out"`
-		Bytes int    `json:"bytes"`
-	}
-	if err := json.Unmarshal([]byte(out), &metaConfirm); err != nil {
-		t.Fatalf("decode metadata confirmation: %v", err)
-	}
-	if !metaConfirm.OK || metaConfirm.Out != outPath || metaConfirm.Bytes != len(metadataXML) {
-		t.Fatalf("metadata confirmation = %+v", metaConfirm)
-	}
-	data, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatalf("read metadata file: %v", err)
-	}
-	if string(data) != metadataXML {
-		t.Fatalf("metadata file = %q, want %q", string(data), metadataXML)
-	}
-	if info, err := os.Stat(outPath); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("metadata file mode = %v err=%v", info, err)
+	for _, tc := range cases {
+		before := hits.Load()
+		args := append(append([]string{}, tc...), "--url", srv.URL, "--key", "test-key")
+		code, _, errOut := h.run(args...)
+		if code != 1 {
+			t.Errorf("%v exit code = %d, want 1 (stderr: %s)", tc, code, errOut)
+		}
+		if !strings.Contains(errOut, "HTTP 503") || !strings.Contains(errOut, "upstream unavailable") {
+			t.Errorf("%v stderr = %q, want HTTP 503 error", tc, errOut)
+		}
+		if hits.Load() != before+1 {
+			t.Errorf("%v did not make exactly one HTTP request", tc)
+		}
 	}
 }
 
@@ -1264,160 +787,4 @@ func TestCmdEnterpriseRisk(t *testing.T) {
 		"risk", "vex", "import", "--file", docPath, "--owner", "sec-team", "--expires-at", expiresStr,
 	}, base...)...)
 	requireContains(t, out, "Imported 1 risk acceptance(s)")
-}
-
-func TestCmdEnterpriseExportTruncationWarnings(t *testing.T) {
-	const line = "{\"class_uid\":2002}\n"
-	var ocsfCalls atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/export/ocsf":
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			switch ocsfCalls.Add(1) {
-			case 1:
-				w.Header().Set("X-Vulnfrog-Truncated", "true")
-			case 2:
-				w.Header().Set("X-Vulnfrog-Partial", "true")
-			}
-			_, _ = io.WriteString(w, line)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/export/siem/dispatch":
-			var req SIEMDispatchRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, "bad body", http.StatusBadRequest)
-				return
-			}
-			resp := map[string]any{"enqueued": 1, "events": 2}
-			if req.SinkID == "snk_partial" {
-				resp["partial"] = true
-				resp["truncated"] = true
-			}
-			entWriteJSON(w, resp)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	h := newCLI(t)
-	base := []string{"--url", srv.URL, "--key", "test-key"}
-
-	for i := 0; i < 2; i++ {
-		code, out, errOut := h.run(append([]string{"export", "ocsf", "--format", "ndjson"}, base...)...)
-		if code != 0 {
-			t.Fatalf("ocsf truncated run %d exit code = %d, stderr: %s", i+1, code, errOut)
-		}
-		if out != line {
-			t.Fatalf("ocsf truncated run %d output = %q, want %q", i+1, out, line)
-		}
-		lower := strings.ToLower(errOut)
-		if !strings.Contains(lower, "warning") || !strings.Contains(lower, "truncated") || !strings.Contains(lower, "partial") {
-			t.Fatalf("ocsf truncated run %d stderr = %q, want warning", i+1, errOut)
-		}
-	}
-	code, out, errOut := h.run(append([]string{"export", "ocsf", "--format", "ndjson"}, base...)...)
-	if code != 0 || out != line {
-		t.Fatalf("ocsf complete run code=%d out=%q stderr=%q", code, out, errOut)
-	}
-	if strings.Contains(strings.ToLower(errOut), "warning") {
-		t.Fatalf("ocsf complete run stderr = %q, want no warning", errOut)
-	}
-
-	code, out, errOut = h.run(append([]string{"export", "dispatch", "--types", "finding", "--sink-id", "snk_partial", "--json"}, base...)...)
-	if code != 0 {
-		t.Fatalf("partial dispatch exit code = %d, stderr: %s", code, errOut)
-	}
-	requireValidJSON(t, out)
-	var dispatchResp SIEMDispatchResponse
-	if err := json.Unmarshal([]byte(out), &dispatchResp); err != nil {
-		t.Fatalf("decode partial dispatch JSON: %v", err)
-	}
-	if dispatchResp.Enqueued != 1 || dispatchResp.Events != 2 || !dispatchResp.Partial || !dispatchResp.Truncated {
-		t.Fatalf("partial dispatch JSON = %+v", dispatchResp)
-	}
-	lower := strings.ToLower(errOut)
-	if !strings.Contains(lower, "warning") || !strings.Contains(lower, "truncated") || !strings.Contains(lower, "partial") {
-		t.Fatalf("partial dispatch stderr = %q, want warning", errOut)
-	}
-
-	code, out, errOut = h.run(append([]string{"export", "dispatch", "--types", "finding", "--json"}, base...)...)
-	if code != 0 {
-		t.Fatalf("complete dispatch exit code = %d, stderr: %s", code, errOut)
-	}
-	requireValidJSON(t, out)
-	dispatchResp = SIEMDispatchResponse{}
-	if err := json.Unmarshal([]byte(out), &dispatchResp); err != nil {
-		t.Fatalf("decode complete dispatch JSON: %v", err)
-	}
-	if dispatchResp.Partial || dispatchResp.Truncated {
-		t.Fatalf("complete dispatch JSON = %+v", dispatchResp)
-	}
-	if strings.Contains(strings.ToLower(errOut), "warning") {
-		t.Fatalf("complete dispatch stderr = %q, want no warning", errOut)
-	}
-}
-
-func TestCmdEnterpriseErrorStatuses(t *testing.T) {
-	var hits atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "upstream unavailable"})
-	}))
-	defer srv.Close()
-
-	tmp := t.TempDir()
-	certPath := filepath.Join(tmp, "idp.pem")
-	if err := os.WriteFile(certPath, []byte("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
-		t.Fatalf("write cert: %v", err)
-	}
-	docPath := filepath.Join(tmp, "doc.json")
-	if err := os.WriteFile(docPath, []byte(`{"@context":"https://openvex.dev/ns/v0.2.0","version":1,"statements":[]}`), 0o600); err != nil {
-		t.Fatalf("write doc: %v", err)
-	}
-	future := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
-
-	cases := [][]string{
-		{"export", "ocsf"},
-		{"export", "sinks", "list"},
-		{"export", "sinks", "add", "--name", "n", "--kind", "datadog"},
-		{"export", "sinks", "delete", "snk_1"},
-		{"export", "dispatch"},
-		{"tickets", "integrations", "list"},
-		{"tickets", "integrations", "add", "--name", "n", "--provider", "jira"},
-		{"tickets", "integrations", "delete", "int_1"},
-		{"tickets", "list"},
-		{"tickets", "sync", "--integration-id", "int_1", "--entity-type", "case", "--entity-id", "case_1"},
-		{"tickets", "pull", "link_1"},
-		{"tickets", "sync-proof", "case_1"},
-		{"saml", "list"},
-		{"saml", "add", "--name", "p", "--sp-entity-id", "sp", "--idp-entity-id", "idp", "--idp-sso-url", "https://idp.example/sso", "--idp-cert", certPath},
-		{"saml", "delete", "sp_1"},
-		{"saml", "metadata", "sp_1"},
-		{"scim", "tokens", "list"},
-		{"scim", "tokens", "create", "--name", "ci"},
-		{"scim", "tokens", "revoke", "sct_1"},
-		{"scim", "mappings", "list"},
-		{"scim", "mappings", "set", "scg_1", "--role", "viewer"},
-		{"risk", "list"},
-		{"risk", "accept", "--target-type", "finding", "--target", "fp_1", "--owner", "team", "--justification-code", "component_not_present", "--justification", "not present", "--expires-at", future},
-		{"risk", "revoke", "ra_1", "--reason", "done"},
-		{"risk", "vex", "export"},
-		{"risk", "vex", "import", "--file", docPath, "--owner", "team", "--expires-at", future},
-	}
-	h := newCLI(t)
-	for _, tc := range cases {
-		before := hits.Load()
-		args := append(append([]string{}, tc...), "--url", srv.URL, "--key", "test-key")
-		code, _, errOut := h.run(args...)
-		if code != 1 {
-			t.Errorf("%v exit code = %d, want 1 (stderr: %s)", tc, code, errOut)
-		}
-		if !strings.Contains(errOut, "HTTP 503") || !strings.Contains(errOut, "upstream unavailable") {
-			t.Errorf("%v stderr = %q, want HTTP 503 error", tc, errOut)
-		}
-		if hits.Load() != before+1 {
-			t.Errorf("%v did not make exactly one HTTP request", tc)
-		}
-	}
 }

@@ -38,9 +38,9 @@ const (
 )
 
 const (
-	WakeupOAuthClientID   = "vulnfrog-wakeup"
-	DefaultWakeupTokenTTL = 15 * time.Minute
-	MaxWakeupTokenTTL     = 15 * time.Minute
+	WebhookOAuthClientID   = "vulnfrog-webhook"
+	DefaultWebhookTokenTTL = 15 * time.Minute
+	MaxWebhookTokenTTL     = 15 * time.Minute
 )
 
 var (
@@ -512,22 +512,6 @@ func (a *LocalAdminAuth) LoginOrProvisionOIDCUser(ctx context.Context, workspace
 
 	sessionUser := result.User
 	token, err := a.CreateSessionTokenContext(ctx, sessionUser)
-	if err != nil {
-		return nil, "", false, err
-	}
-	return &sessionUser, token, result.Provisioned, nil
-}
-
-func (a *LocalAdminAuth) LoginOrProvisionSAMLUser(ctx context.Context, params store.SAMLReconcileParams) (*models.User, string, bool, error) {
-	result, err := a.st.ReconcileSAMLUser(ctx, params)
-	if err != nil {
-		return nil, "", false, err
-	}
-	if result == nil {
-		return nil, "", false, store.ErrSAMLUserNotProvisioned
-	}
-	sessionUser := result.User
-	token, err := a.CreateWorkspaceBoundSessionTokenContext(ctx, sessionUser)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -1169,35 +1153,99 @@ func ValidateCaseTokenResource(resource string) error {
 	return nil
 }
 
-// MintWakeupMCPToken fails closed: wakeup tokens must be bound to an active case.
-func (a *LocalAdminAuth) MintWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, ttl time.Duration) (string, time.Time, error) {
-	return "", time.Time{}, fmt.Errorf("%w: wakeup tokens must be bound to an active case", ErrWakeupDelegationDenied)
+func CanDelegateWebhookMCPToken(p *Principal) bool {
+	if p == nil || p.IsCaseToken() || !p.HasPermission(models.PermAlertsWrite) {
+		return false
+	}
+	for _, perm := range models.ReadOnlyPermissions() {
+		if !p.HasPermission(perm) {
+			return false
+		}
+	}
+	return true
 }
 
-// MintCaseWakeupMCPToken mints a short-lived token bound to one active case and wakeup.
-func (a *LocalAdminAuth) MintCaseWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, caseID string, caseVersion int64, triggerFindingID, triggerEvent, resource string, ttl time.Duration) (string, time.Time, error) {
+func ApplyWebhookDelegation(w *models.Webhook, p *Principal) error {
+	if w == nil {
+		return ErrForbidden
+	}
+	if !w.IncludeMCPToken {
+		w.DelegatedByUserID = ""
+		w.DelegatedByType = ""
+		w.DelegatedByKeyID = ""
+		w.DelegatedPerms = nil
+		return nil
+	}
+	if !CanDelegateWebhookMCPToken(p) {
+		return ErrForbidden
+	}
+	required := models.ReadOnlyPermissions()
+	delegated := strictIntersectPermissions(p.EffectivePermissions(), required)
+	if !permCovers(delegated, required) {
+		return ErrForbidden
+	}
+	switch p.Kind {
+	case PrincipalUser:
+		uid := strings.TrimSpace(p.UserID)
+		if uid == "" {
+			uid = strings.TrimSpace(p.ID)
+		}
+		if uid == "" {
+			return ErrForbidden
+		}
+		w.DelegatedByType = models.WebhookDelegatorSession
+		w.DelegatedByUserID = uid
+		w.DelegatedByKeyID = ""
+	case PrincipalOAuth:
+		uid := strings.TrimSpace(p.UserID)
+		if uid == "" {
+			return ErrForbidden
+		}
+		w.DelegatedByType = models.WebhookDelegatorOAuth
+		w.DelegatedByUserID = uid
+		w.DelegatedByKeyID = ""
+	case PrincipalAPIKey:
+		kid := strings.TrimSpace(p.ID)
+		if kid == "" {
+			return ErrForbidden
+		}
+		w.DelegatedByType = models.WebhookDelegatorAPIKey
+		w.DelegatedByUserID = strings.TrimSpace(p.UserID)
+		w.DelegatedByKeyID = kid
+	default:
+		return ErrForbidden
+	}
+	w.DelegatedPerms = delegated
+	return nil
+}
+
+// MintCaseWebhookMCPToken mints a short-lived read-only vfo_ token bound to one active case and webhook.
+func (a *LocalAdminAuth) MintCaseWebhookMCPToken(ctx context.Context, workspaceID string, webhook models.Webhook, caseID string, caseVersion int64, triggerFindingID, triggerEvent, resource string, ttl time.Duration) (string, time.Time, error) {
 	workspaceID = strings.TrimSpace(workspaceID)
 	if workspaceID == "" {
 		return "", time.Time{}, ErrInvalidWorkspace
 	}
 	triggerFindingID = strings.TrimSpace(triggerFindingID)
 	triggerEvent = strings.TrimSpace(triggerEvent)
-	destinationURL := strings.TrimSpace(wakeup.Config["url"])
-	if !wakeup.IncludeMCPToken || strings.TrimSpace(wakeup.ID) == "" || (wakeup.WorkspaceID != "" && wakeup.WorkspaceID != workspaceID) || strings.TrimSpace(caseID) == "" || strings.TrimSpace(resource) == "" {
-		return "", time.Time{}, fmt.Errorf("%w: wakeup token delegation is not enabled for workspace", ErrWakeupDelegationDenied)
+	destinationURL := strings.TrimSpace(webhook.URL)
+	if !webhook.IncludeMCPToken || strings.TrimSpace(webhook.ID) == "" || (webhook.WorkspaceID != "" && webhook.WorkspaceID != workspaceID) || strings.TrimSpace(caseID) == "" || strings.TrimSpace(resource) == "" {
+		return "", time.Time{}, fmt.Errorf("%w: webhook token delegation is not enabled for workspace", ErrWebhookDelegationDenied)
 	}
-	if caseVersion < 1 || wakeup.UpdatedAt.IsZero() || destinationURL == "" || triggerFindingID == "" || triggerEvent == "" {
-		return "", time.Time{}, fmt.Errorf("%w: case version, wakeup revision, destination, trigger finding, and trigger event are required", ErrWakeupDelegationDenied)
+	if caseVersion < 1 || webhook.UpdatedAt.IsZero() || destinationURL == "" || triggerEvent == "" {
+		return "", time.Time{}, fmt.Errorf("%w: case version, webhook revision, destination, and trigger event are required", ErrWebhookDelegationDenied)
+	}
+	parsedDest, err := url.Parse(destinationURL)
+	if err != nil || !strings.EqualFold(parsedDest.Scheme, "https") || strings.TrimSpace(parsedDest.Hostname()) == "" {
+		return "", time.Time{}, fmt.Errorf("%w: webhook token delivery requires an HTTPS destination URL", ErrWebhookDelegationDenied)
 	}
 	if err := ValidateCaseTokenResource(resource); err != nil {
-		return "", time.Time{}, fmt.Errorf("%w: %v", ErrWakeupDelegationDenied, err)
+		return "", time.Time{}, fmt.Errorf("%w: %v", ErrWebhookDelegationDenied, err)
 	}
-	normalizedResource := resource
 	if ttl <= 0 {
-		ttl = DefaultWakeupTokenTTL
+		ttl = DefaultWebhookTokenTTL
 	}
-	if ttl > MaxWakeupTokenTTL {
-		ttl = MaxWakeupTokenTTL
+	if ttl > MaxWebhookTokenTTL {
+		ttl = MaxWebhookTokenTTL
 	}
 	raw, hash, _, err := a.GenerateToken("vfo")
 	if err != nil {
@@ -1205,20 +1253,20 @@ func (a *LocalAdminAuth) MintCaseWakeupMCPToken(ctx context.Context, workspaceID
 	}
 	now := a.now().UTC()
 	expiresAt := now.Add(ttl)
-	params := store.WakeupTokenMintParams{
+	params := store.WebhookTokenMintParams{
 		WorkspaceID:         workspaceID,
-		WakeupID:            wakeup.ID,
-		ExpectedUpdatedAt:   wakeup.UpdatedAt,
+		WebhookID:           webhook.ID,
+		ExpectedUpdatedAt:   webhook.UpdatedAt,
 		ExpectedURL:         destinationURL,
 		CaseID:              caseID,
 		ExpectedCaseVersion: caseVersion,
 		TriggerFindingID:    triggerFindingID,
 		TriggerEvent:        triggerEvent,
-		Resource:            normalizedResource,
+		Resource:            resource,
 		Token: models.OAuthToken{
 			ID:          id.New("otok"),
 			TokenHash:   hash,
-			ClientID:    WakeupOAuthClientID,
+			ClientID:    WebhookOAuthClientID,
 			WorkspaceID: workspaceID,
 			Scope:       "",
 			Permissions: []string{},
@@ -1227,7 +1275,7 @@ func (a *LocalAdminAuth) MintCaseWakeupMCPToken(ctx context.Context, workspaceID
 		},
 		NowFunc: a.now,
 	}
-	if err := a.st.MintWakeupOAuthTokenAtomic(ctx, params); err != nil {
+	if err := a.st.MintWebhookOAuthTokenAtomic(ctx, params); err != nil {
 		return "", time.Time{}, err
 	}
 	return raw, expiresAt, nil
@@ -1243,7 +1291,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 		return nil, ErrInvalidToken
 	}
 	if tok.UserID == "" {
-		if tok.ClientID != WakeupOAuthClientID ||
+		if tok.ClientID != WebhookOAuthClientID ||
 			strings.TrimSpace(tok.WorkspaceID) == "" ||
 			strings.TrimSpace(tok.CaseID) == "" ||
 			strings.TrimSpace(tok.WakeupID) == "" ||
@@ -1253,13 +1301,13 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			tok.RefreshExpiresAt != nil {
 			return nil, ErrInvalidToken
 		}
-		if !tok.CreatedAt.IsZero() && tok.ExpiresAt.Sub(tok.CreatedAt) > MaxWakeupTokenTTL {
+		if !tok.CreatedAt.IsZero() && tok.ExpiresAt.Sub(tok.CreatedAt) > MaxWebhookTokenTTL {
 			return nil, ErrInvalidToken
 		}
 		if err := ValidateCaseTokenResource(tok.Resource); err != nil {
 			return nil, ErrInvalidToken
 		}
-		if err := a.st.RevalidateCaseWakeupToken(ctx, *tok, now); err != nil {
+		if err := a.st.RevalidateCaseWebhookToken(ctx, *tok, now); err != nil {
 			return nil, ErrInvalidToken
 		}
 		if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) >= 5*time.Minute {
@@ -1272,7 +1320,7 @@ func (a *LocalAdminAuth) VerifyOAuthToken(ctx context.Context, rawToken string) 
 			ClientID:      tok.ClientID,
 			WorkspaceID:   tok.WorkspaceID,
 			AllWorkspaces: false,
-			Name:          "wakeup-agent",
+			Name:          "webhook-agent",
 			Role:          "case_reader",
 			Scopes:        nil,
 			Permissions:   nil,

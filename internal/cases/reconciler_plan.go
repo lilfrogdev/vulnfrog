@@ -115,11 +115,12 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 	outboxItems := make([]models.DeliveryOutboxItem, 0)
 	retiredIDs := make(map[string]bool)
 	retiredList := make([]string, 0)
-	enqueueCaseOpened := func(caseID string, episode int, severity models.Severity, dedupeKey string, routeRecheck bool) error {
+	enqueueCaseOpened := func(caseID string, episode int, severity models.Severity, dedupeKey string, routeRecheck, reopenedFromAcceptedRisk bool) error {
 		payloadJSON, marshalErr := json.Marshal(CaseOpenedOutboxPayload{
 			CaseID:       caseID,
 			HostID:       hostID,
 			Episode:      episode,
+			Reopened:     reopenedFromAcceptedRisk || episode > 1,
 			OpenSeverity: severity,
 			RouteRecheck: routeRecheck,
 		})
@@ -196,7 +197,7 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 					if severityEscalated {
 						dedupeKey += ":severity:" + string(openSeverity)
 					}
-					if err := enqueueCaseOpened(updated.ID, updated.Episode, openSeverity, dedupeKey, false); err != nil {
+					if err := enqueueCaseOpened(updated.ID, updated.Episode, openSeverity, dedupeKey, false, reopenedFromAcceptedRisk); err != nil {
 						return nil, err
 					}
 					if severityEscalated || active.MemberHashHex != g.MemberHashHex {
@@ -205,7 +206,7 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 					}
 				} else if routeInputsChanged {
 					dedupeKey := "case_opened:" + updated.ID + ":route_recheck:" + strconv.FormatInt(updated.Version+1, 10) + ":" + routeInputsHash
-					if err := enqueueCaseOpened(updated.ID, updated.Episode, openSeverity, dedupeKey, true); err != nil {
+					if err := enqueueCaseOpened(updated.ID, updated.Episode, openSeverity, dedupeKey, true, reopenedFromAcceptedRisk); err != nil {
 						return nil, err
 					}
 				}
@@ -256,7 +257,7 @@ func (r *Reconciler) planHostCaseDeltas(workspaceID, hostID string, host *models
 		openSeverity := findingsOpenSeverity(openFindings)
 		openedPlans[newCase.ID] = openedCasePlan{findings: openFindings, severity: openSeverity}
 		if len(openFindings) > 0 {
-			if err := enqueueCaseOpened(newCase.ID, episode, openSeverity, "case_opened:"+newCase.ID, false); err != nil {
+			if err := enqueueCaseOpened(newCase.ID, episode, openSeverity, "case_opened:"+newCase.ID, false, false); err != nil {
 				return nil, err
 			}
 			notifyOpenedIDs = append(notifyOpenedIDs, newCase.ID)

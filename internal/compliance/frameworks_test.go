@@ -132,6 +132,10 @@ func fwTestOpts(now time.Time, hosts ...models.Host) FrameworkEvalOptions {
 	}
 }
 
+func fwTestCC67Control() fwControlDef {
+	return fwAutomatedControl("CC6.7", "Access", "Encryption", "desc", "remediation", fwCheckTransportEncryption)
+}
+
 func fwTestControl(t *testing.T, eval FrameworkEvaluation, id string) FrameworkControlResult {
 	t.Helper()
 	for _, control := range eval.Controls {
@@ -152,9 +156,33 @@ func fwTestEvaluate(t *testing.T, frameworkID string, hosts []models.Host, snaps
 	return eval
 }
 
+func fwTestEvalControl(t *testing.T, ctl fwControlDef, hosts []models.Host, snapshots map[string]*models.Snapshot, findings []models.Finding, opts FrameworkEvalOptions) FrameworkControlResult {
+	t.Helper()
+	if opts.MaxFreshnessAge <= 0 {
+		opts.MaxFreshnessAge = DefaultFrameworkMaxFreshnessAge
+	}
+	if opts.MaxClockSkew <= 0 {
+		opts.MaxClockSkew = models.DefaultMaxClockSkew
+	}
+	entries := make([]fwHostEntry, 0, len(hosts))
+	observed := 0
+	for _, host := range hosts {
+		snap := snapshots[host.ID]
+		entries = append(entries, fwHostEntry{Host: host, Snapshot: snap, Distro: fwHostDistro(host, snap), Eligible: true})
+		if snap != nil {
+			observed++
+		}
+	}
+	byHost := make(map[string][]models.Finding, len(hosts))
+	for _, finding := range findings {
+		byHost[finding.HostID] = append(byHost[finding.HostID], finding)
+	}
+	return fwEvaluateControl(ctl, entries, byHost, opts, opts.Now, len(hosts), observed)
+}
+
 func TestFrameworksCatalogMetadata(t *testing.T) {
 	frameworks := ListFrameworks()
-	wantIDs := []string{"cis_ubuntu", "cis_rhel", "cis_debian", "soc2", "iso27001", "pci_dss_v4", "hipaa"}
+	wantIDs := []string{"cis_ubuntu", "cis_rhel", "cis_debian"}
 	if len(frameworks) != len(wantIDs) {
 		t.Fatalf("frameworks = %d, want %d", len(frameworks), len(wantIDs))
 	}
@@ -162,10 +190,6 @@ func TestFrameworksCatalogMetadata(t *testing.T) {
 		"cis_ubuntu": "24.04-v1.0.0",
 		"cis_rhel":   "9-v2.0.0",
 		"cis_debian": "12-v1.1.0",
-		"soc2":       "2017-2022",
-		"iso27001":   "2022",
-		"pci_dss_v4": "4.0.1",
-		"hipaa":      "45 CFR 164.312",
 	}
 	for i, info := range frameworks {
 		if info.ID != wantIDs[i] {
@@ -210,9 +234,12 @@ func TestFrameworksCatalogMetadata(t *testing.T) {
 	if !reflect.DeepEqual(cisDebian.TargetDistros, []string{"debian"}) {
 		t.Errorf("cis_debian targets = %v", cisDebian.TargetDistros)
 	}
-	for _, idx := range []int{3, 4, 5, 6} {
-		if len(frameworks[idx].TargetDistros) != 0 {
-			t.Errorf("framework %s should not be distro filtered", frameworks[idx].ID)
+	for _, removed := range []string{"soc2", "iso27001", "pci_dss_v4", "hipaa"} {
+		if ValidFrameworkID(removed) {
+			t.Errorf("removed framework %q is still valid", removed)
+		}
+		if _, err := EvaluateFramework(removed, nil, nil, nil, FrameworkEvalOptions{}); err == nil {
+			t.Errorf("removed framework %q did not return error", removed)
 		}
 	}
 
@@ -226,19 +253,11 @@ func TestFrameworksCatalogMetadata(t *testing.T) {
 		"cis_ubuntu": {"1.5.1", "3.5.2", "4.1.1", "1.5.3", "5.3.1", "2.1.1", "1.2.1", "1.9.1", "1.6.1", "1.1.1", "1.4.1"},
 		"cis_rhel":   {"1.1.1", "1.1.2", "1.1.3", "1.1.4", "4.1.1", "1.5.1", "3.5.2", "1.5.3", "5.3.1", "2.1.1", "1.1.5", "1.4.1", "1.3.1"},
 		"cis_debian": {"1.5.1", "3.5.2", "4.1.1", "1.5.3", "5.3.1", "2.1.1", "1.2.1", "1.9.1", "1.6.1", "1.1.1", "1.4.1"},
-		"soc2":       {"CC6.1", "CC6.6", "CC6.7", "CC6.8", "CC7.1", "CC7.2", "CC8.1"},
-		"iso27001":   {"A.8.8", "A.8.9", "A.8.15", "A.8.16", "A.8.20", "A.8.24", "A.8.26"},
-		"pci_dss_v4": {"Req-1", "Req-2", "Req-4", "Req-6", "Req-8", "Req-10", "Req-11"},
-		"hipaa":      {"164.312(a)(1)", "164.312(b)", "164.312(c)(1)", "164.312(d)", "164.312(e)(1)"},
 	}
 	expectedModes := map[string]map[string]string{
 		"cis_ubuntu": {"1.6.1": EvidenceModePartial, "1.1.1": EvidenceModeManual, "1.4.1": EvidenceModeManual},
 		"cis_rhel":   {"1.1.5": EvidenceModeManual, "1.4.1": EvidenceModeManual, "1.3.1": EvidenceModeManual},
 		"cis_debian": {"1.6.1": EvidenceModePartial, "1.1.1": EvidenceModeManual, "1.4.1": EvidenceModeManual},
-		"soc2":       {"CC6.1": EvidenceModePartial, "CC6.6": EvidenceModePartial, "CC6.7": EvidenceModeAutomated, "CC6.8": EvidenceModePartial, "CC7.1": EvidenceModePartial, "CC7.2": EvidenceModePartial, "CC8.1": EvidenceModeManual},
-		"iso27001":   {"A.8.8": EvidenceModePartial, "A.8.9": EvidenceModePartial, "A.8.15": EvidenceModeAutomated, "A.8.16": EvidenceModePartial, "A.8.20": EvidenceModePartial, "A.8.24": EvidenceModeAutomated, "A.8.26": EvidenceModeManual},
-		"pci_dss_v4": {"Req-1": EvidenceModePartial, "Req-2": EvidenceModePartial, "Req-4": EvidenceModeAutomated, "Req-6": EvidenceModePartial, "Req-8": EvidenceModePartial, "Req-10": EvidenceModeAutomated, "Req-11": EvidenceModePartial},
-		"hipaa":      {"164.312(a)(1)": EvidenceModePartial, "164.312(b)": EvidenceModeAutomated, "164.312(c)(1)": EvidenceModePartial, "164.312(d)": EvidenceModePartial, "164.312(e)(1)": EvidenceModeAutomated},
 	}
 	for _, info := range frameworks {
 		eval := fwTestEvaluate(t, info.ID, nil, nil, nil, FrameworkEvalOptions{Now: fwTestNow})
@@ -320,15 +339,15 @@ func TestFrameworkEvidenceHonesty(t *testing.T) {
 	if apparmorControl.HostEvidence[0].ObservedFields["facts.compliance.apparmor_profile_enforcement"] != "uncollected" {
 		t.Fatalf("apparmor host fields = %+v", apparmorControl.HostEvidence[0].ObservedFields)
 	}
-	soc2AppArmor := fwTestEvaluate(t, "soc2", []models.Host{apparmorHost}, map[string]*models.Snapshot{apparmorHost.ID: apparmorSnap}, nil, fwTestOpts(fwTestNow, apparmorHost))
-	cc68 := fwTestControl(t, soc2AppArmor, "CC6.8")
+	cc68Ctl := fwPartialControl("CC6.8", "Access", "MAC", "desc", "guidance", "remediation", fwCheckMACEnforcement)
+	cc68 := fwTestEvalControl(t, cc68Ctl, []models.Host{apparmorHost}, map[string]*models.Snapshot{apparmorHost.ID: apparmorSnap}, nil, fwTestOpts(fwTestNow, apparmorHost))
 	if cc68.Status == FrameworkStatusPass || cc68.AutomatedSubstatus != FrameworkStatusUnknown {
 		t.Fatalf("CC6.8 apparmor status=%q substatus=%q, want unknown/unknown", cc68.Status, cc68.AutomatedSubstatus)
 	}
 
 	// Partial control technical pass maps to manual_review, technical fail to fail, missing evidence to unknown.
-	soc2Eval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: snap}, nil, opts)
-	cc61 := fwTestControl(t, soc2Eval, "CC6.1")
+	cc61Ctl := fwPartialControl("CC6.1", "Access", "Access", "desc", "guidance", "remediation", fwCheckSSHAndPasswordPolicy)
+	cc61 := fwTestEvalControl(t, cc61Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: snap}, nil, opts)
 	if cc61.Status != FrameworkStatusManualReview || cc61.AutomatedSubstatus != FrameworkStatusPass {
 		t.Errorf("CC6.1 healthy status=%q substatus=%q, want manual_review/pass", cc61.Status, cc61.AutomatedSubstatus)
 	}
@@ -338,8 +357,7 @@ func TestFrameworkEvidenceHonesty(t *testing.T) {
 
 	sshFailSnap := fwTestHealthySnapshot(ubuntu, fwTestNow)
 	sshFailSnap.Facts.SSH.PermitRootLogin = "yes"
-	soc2Fail := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: sshFailSnap}, nil, opts)
-	cc61Fail := fwTestControl(t, soc2Fail, "CC6.1")
+	cc61Fail := fwTestEvalControl(t, cc61Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: sshFailSnap}, nil, opts)
 	if cc61Fail.Status != FrameworkStatusFail || cc61Fail.AutomatedSubstatus != FrameworkStatusFail || cc61Fail.FailedHosts != 1 {
 		t.Errorf("CC6.1 ssh violation status=%q substatus=%q counts=%+v", cc61Fail.Status, cc61Fail.AutomatedSubstatus, cc61Fail)
 	}
@@ -393,16 +411,17 @@ func TestFrameworkEvidenceHonesty(t *testing.T) {
 	sshCryptoUnobserved := fwTestHealthySnapshot(ubuntu, fwTestNow)
 	sshCryptoUnobserved.Facts.Compliance.SSHCryptoObserved = false
 	sshCryptoUnobserved.Facts.Compliance.WeakSSHCrypto = nil
-	sshCryptoEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: sshCryptoUnobserved}, nil, opts)
-	if got := fwTestControl(t, sshCryptoEval, "CC6.7").Status; got != FrameworkStatusUnknown {
+	cc67Ctl := fwAutomatedControl("CC6.7", "Access", "Encryption", "desc", "remediation", fwCheckTransportEncryption)
+	sshCryptoEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: sshCryptoUnobserved}, nil, opts)
+	if got := sshCryptoEval.Status; got != FrameworkStatusUnknown {
 		t.Errorf("ssh crypto unobserved CC6.7 status = %q, want unknown", got)
 	}
 
 	weakSSHCrypto := fwTestHealthySnapshot(ubuntu, fwTestNow)
 	weakSSHCrypto.Facts.Compliance.SSHCryptoObserved = false
 	weakSSHCrypto.Facts.Compliance.WeakSSHCrypto = []string{"cipher:3des-cbc"}
-	weakSSHCryptoEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: weakSSHCrypto}, nil, opts)
-	if got := fwTestControl(t, weakSSHCryptoEval, "CC6.7").Status; got != FrameworkStatusFail {
+	weakSSHCryptoEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: weakSSHCrypto}, nil, opts)
+	if got := weakSSHCryptoEval.Status; got != FrameworkStatusFail {
 		t.Errorf("weak ssh crypto CC6.7 status = %q, want fail", got)
 	}
 
@@ -470,11 +489,14 @@ func TestFrameworkEvidenceHonesty(t *testing.T) {
 		t.Run("collector_"+tc.collector, func(t *testing.T) {
 			badSnap := fwTestHealthySnapshot(ubuntu, fwTestNow)
 			delete(badSnap.Facts.CollectorReports, tc.collector)
-			frameworkID := "cis_ubuntu"
 			if !tc.present {
-				frameworkID = "soc2"
+				result := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: badSnap}, nil, opts)
+				if result.Status != FrameworkStatusUnknown {
+					t.Errorf("missing %s collector control status = %q, want unknown", tc.collector, result.Status)
+				}
+				return
 			}
-			badEval := fwTestEvaluate(t, frameworkID, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: badSnap}, nil, opts)
+			badEval := fwTestEvaluate(t, "cis_ubuntu", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: badSnap}, nil, opts)
 			if got := fwTestControl(t, badEval, tc.control).Status; got != FrameworkStatusUnknown {
 				t.Errorf("missing %s collector control status = %q, want unknown", tc.collector, got)
 			}
@@ -485,8 +507,8 @@ func TestFrameworkEvidenceHonesty(t *testing.T) {
 	expiredCertSnap := fwTestHealthySnapshot(ubuntu, fwTestNow)
 	expiredCertSnap.Facts.TLSCerts[0].NotAfter = fwTestNow.Add(-2 * time.Hour)
 	expiredCertSnap.Facts.TLSCerts[0].Expired = false
-	expiredCertEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: expiredCertSnap}, nil, opts)
-	if got := fwTestControl(t, expiredCertEval, "CC6.7").Status; got != FrameworkStatusFail {
+	expiredCertEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: expiredCertSnap}, nil, opts)
+	if got := expiredCertEval.Status; got != FrameworkStatusFail {
 		t.Errorf("expired certificate status = %q, want fail", got)
 	}
 
@@ -589,34 +611,30 @@ func TestFrameworkFindingHonesty(t *testing.T) {
 		Category: models.CategoryExposure, Severity: models.SeverityHigh,
 		Status: models.FindingStatusOpen, Title: "Exposure",
 	}
-	eval = fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, snaps, []models.Finding{openExposure}, opts)
-	cc66 := fwTestControl(t, eval, "CC6.6")
+	cc66Ctl := fwPartialControl("CC6.6", "Access", "Boundary", "desc", "guidance", "remediation", fwCheckFirewallAndExposures)
+	cc66 := fwTestEvalControl(t, cc66Ctl, []models.Host{ubuntu}, snaps, []models.Finding{openExposure}, opts)
 	if cc66.Status != FrameworkStatusFail || cc66.AutomatedSubstatus != FrameworkStatusFail {
 		t.Errorf("open exposure CC6.6 status=%q substatus=%q, want fail/fail", cc66.Status, cc66.AutomatedSubstatus)
 	}
 
-	eval = fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, snaps, nil, noVisibility)
-	cc66 = fwTestControl(t, eval, "CC6.6")
+	cc66 = fwTestEvalControl(t, cc66Ctl, []models.Host{ubuntu}, snaps, nil, noVisibility)
 	if cc66.Status != FrameworkStatusUnknown || cc66.AutomatedSubstatus != FrameworkStatusUnknown {
 		t.Errorf("exposure absence hidden findings CC6.6 status=%q substatus=%q, want unknown/unknown", cc66.Status, cc66.AutomatedSubstatus)
 	}
 
-	eval = fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, snaps, nil, noAnalysis)
-	cc66 = fwTestControl(t, eval, "CC6.6")
+	cc66 = fwTestEvalControl(t, cc66Ctl, []models.Host{ubuntu}, snaps, nil, noAnalysis)
 	if cc66.Status != FrameworkStatusUnknown || cc66.AutomatedSubstatus != FrameworkStatusUnknown {
 		t.Errorf("exposure absence no analysis CC6.6 status=%q substatus=%q", cc66.Status, cc66.AutomatedSubstatus)
 	}
 
 	missingPorts := fwTestHealthySnapshot(ubuntu, fwTestNow)
 	delete(missingPorts.Facts.CollectorReports, "ports")
-	eval = fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: missingPorts}, nil, opts)
-	cc66 = fwTestControl(t, eval, "CC6.6")
+	cc66 = fwTestEvalControl(t, cc66Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: missingPorts}, nil, opts)
 	if cc66.Status != FrameworkStatusUnknown || cc66.AutomatedSubstatus != FrameworkStatusUnknown {
 		t.Errorf("exposure absence missing ports CC6.6 status=%q substatus=%q", cc66.Status, cc66.AutomatedSubstatus)
 	}
 
-	eval = fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, snaps, nil, opts)
-	cc66 = fwTestControl(t, eval, "CC6.6")
+	cc66 = fwTestEvalControl(t, cc66Ctl, []models.Host{ubuntu}, snaps, nil, opts)
 	if cc66.Status != FrameworkStatusManualReview || cc66.AutomatedSubstatus != FrameworkStatusPass {
 		t.Errorf("exposure absence full evidence CC6.6 status=%q substatus=%q, want manual_review/pass", cc66.Status, cc66.AutomatedSubstatus)
 	}
@@ -742,23 +760,24 @@ func TestFrameworkRound1Regressions(t *testing.T) {
 	}
 	fileOnly.Facts.Compliance.SSHCryptoObserved = false
 	fileOnly.Facts.Compliance.WeakSSHCrypto = nil
-	fileOnlyEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: fileOnly}, nil, opts)
-	if got := fwTestControl(t, fileOnlyEval, "CC6.7").Status; got != FrameworkStatusUnknown {
+	cc67Ctl := fwTestCC67Control()
+	fileOnlyEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: fileOnly}, nil, opts)
+	if got := fileOnlyEval.Status; got != FrameworkStatusUnknown {
 		t.Errorf("file-only tls cert CC6.7 status = %q, want unknown", got)
 	}
 
 	unknownVersion := fwTestHealthySnapshot(ubuntu, fwTestNow)
 	unknownVersion.Facts.TLSCerts[0].Source = "probe"
 	unknownVersion.Facts.TLSCerts[0].TLSVersion = "TLS 9.9"
-	unknownVersionEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: unknownVersion}, nil, opts)
-	if got := fwTestControl(t, unknownVersionEval, "CC6.7").Status; got != FrameworkStatusUnknown {
+	unknownVersionEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: unknownVersion}, nil, opts)
+	if got := unknownVersionEval.Status; got != FrameworkStatusUnknown {
 		t.Errorf("unrecognized live tls version CC6.7 status = %q, want unknown", got)
 	}
 
 	futureCert := fwTestHealthySnapshot(ubuntu, fwTestNow)
 	futureCert.Facts.TLSCerts[0].NotBefore = fwTestNow.Add(time.Hour)
-	futureEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: futureCert}, nil, opts)
-	if got := fwTestControl(t, futureEval, "CC6.7").Status; got != FrameworkStatusFail {
+	futureEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: futureCert}, nil, opts)
+	if got := futureEval.Status; got != FrameworkStatusFail {
 		t.Errorf("future not_before certificate CC6.7 status = %q, want fail", got)
 	}
 }
@@ -780,10 +799,11 @@ func TestFrameworkRound2Regressions(t *testing.T) {
 		})
 	}
 
+	cc67Ctl := fwTestCC67Control()
 	emptyCerts := fwTestHealthySnapshot(ubuntu, fwTestNow)
 	emptyCerts.Facts.TLSCerts = nil
-	emptyCertsEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: emptyCerts}, nil, opts)
-	if got := fwTestControl(t, emptyCertsEval, "CC6.7").Status; got != FrameworkStatusPass {
+	emptyCertsEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: emptyCerts}, nil, opts)
+	if got := emptyCertsEval.Status; got != FrameworkStatusPass {
 		t.Errorf("empty tls certs with authoritative ssh crypto CC6.7 status = %q, want pass", got)
 	}
 
@@ -795,8 +815,8 @@ func TestFrameworkRound2Regressions(t *testing.T) {
 		NotAfter:   fwTestNow.Add(48 * time.Hour),
 		TLSVersion: "",
 	}}
-	fileOnlyCertEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: fileOnlyCert}, nil, opts)
-	if got := fwTestControl(t, fileOnlyCertEval, "CC6.7").Status; got != FrameworkStatusPass {
+	fileOnlyCertEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: fileOnlyCert}, nil, opts)
+	if got := fileOnlyCertEval.Status; got != FrameworkStatusPass {
 		t.Errorf("file-only tls cert with authoritative ssh crypto CC6.7 status = %q, want pass", got)
 	}
 
@@ -808,8 +828,8 @@ func TestFrameworkRound2Regressions(t *testing.T) {
 		NotAfter:   fwTestNow.Add(-1 * time.Hour),
 		TLSVersion: "",
 	}}
-	expiredFileOnlyEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: expiredFileOnly}, nil, opts)
-	if got := fwTestControl(t, expiredFileOnlyEval, "CC6.7").Status; got != FrameworkStatusFail {
+	expiredFileOnlyEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: expiredFileOnly}, nil, opts)
+	if got := expiredFileOnlyEval.Status; got != FrameworkStatusFail {
 		t.Errorf("expired file-only tls cert with authoritative ssh crypto CC6.7 status = %q, want fail", got)
 	}
 
@@ -817,8 +837,8 @@ func TestFrameworkRound2Regressions(t *testing.T) {
 	emptyNoSSH.Facts.TLSCerts = nil
 	emptyNoSSH.Facts.Compliance.SSHCryptoObserved = false
 	emptyNoSSH.Facts.Compliance.WeakSSHCrypto = nil
-	emptyNoSSHEval := fwTestEvaluate(t, "soc2", []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: emptyNoSSH}, nil, opts)
-	if got := fwTestControl(t, emptyNoSSHEval, "CC6.7").Status; got != FrameworkStatusUnknown {
+	emptyNoSSHEval := fwTestEvalControl(t, cc67Ctl, []models.Host{ubuntu}, map[string]*models.Snapshot{ubuntu.ID: emptyNoSSH}, nil, opts)
+	if got := emptyNoSSHEval.Status; got != FrameworkStatusUnknown {
 		t.Errorf("empty tls certs without authoritative ssh crypto CC6.7 status = %q, want unknown", got)
 	}
 }
@@ -832,8 +852,8 @@ func TestFrameworkDeterministicOrdering(t *testing.T) {
 		hostA.ID: fwTestHealthySnapshot(hostA, fwTestNow),
 	}
 	opts := fwTestOpts(fwTestNow, hosts...)
-	first := fwTestEvaluate(t, "soc2", hosts, snaps, nil, opts)
-	second := fwTestEvaluate(t, "soc2", hosts, snaps, nil, opts)
+	first := fwTestEvaluate(t, "cis_ubuntu", hosts, snaps, nil, opts)
+	second := fwTestEvaluate(t, "cis_ubuntu", hosts, snaps, nil, opts)
 	if !reflect.DeepEqual(first, second) {
 		t.Fatal("evaluation output is not deterministic")
 	}
@@ -850,7 +870,49 @@ func TestFrameworkDeterministicOrdering(t *testing.T) {
 		t.Errorf("evaluated_at = %v, want %v", first.EvaluatedAt, fwTestNow)
 	}
 	// Default reference time path should not panic.
-	if _, err := EvaluateFramework("soc2", nil, nil, nil, FrameworkEvalOptions{}); err != nil {
+	if _, err := EvaluateFramework("cis_ubuntu", nil, nil, nil, FrameworkEvalOptions{}); err != nil {
 		t.Errorf("default options evaluation error: %v", err)
+	}
+}
+
+func TestControlCrosswalksCatalog(t *testing.T) {
+	crosswalks := ControlCrosswalks()
+	if len(crosswalks) != 19 || len(crosswalks) != len(TrackedControls) {
+		t.Fatalf("crosswalks = %d, want 19", len(crosswalks))
+	}
+	for i, crosswalk := range crosswalks {
+		if crosswalk.ControlID != TrackedControls[i] {
+			t.Errorf("crosswalk %d control = %q, want %q", i, crosswalk.ControlID, TrackedControls[i])
+		}
+		if crosswalk.Family == "" || len(crosswalk.CrosswalkTags) == 0 {
+			t.Errorf("crosswalk %s missing family or tags: %+v", crosswalk.ControlID, crosswalk)
+		}
+		seen := map[string]bool{}
+		for _, tag := range crosswalk.CrosswalkTags {
+			if tag == "" || seen[tag] {
+				t.Errorf("crosswalk %s has empty or duplicate tag %q", crosswalk.ControlID, tag)
+			}
+			seen[tag] = true
+		}
+	}
+	tagsByControl := map[string][]string{}
+	for _, crosswalk := range crosswalks {
+		tagsByControl[crosswalk.ControlID] = crosswalk.CrosswalkTags
+	}
+	for control, want := range map[string]string{
+		"CM-6": "PCI-DSS-2.2",
+		"IA-2": "ISO27001-A.8.5",
+		"SI-2": "SOC2-CC7.1",
+		"SC-8": "HIPAA-164.312(e)(1)",
+	} {
+		found := false
+		for _, tag := range tagsByControl[control] {
+			if tag == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s crosswalk tags = %v, missing %q", control, tagsByControl[control], want)
+		}
 	}
 }

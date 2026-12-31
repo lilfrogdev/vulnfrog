@@ -139,8 +139,10 @@ func (s *Server) handleDeleteMaintenanceWindow(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "unable to cancel maintenance window")
 		return
 	}
-	if err := s.store.WakeDeferredDeliveriesByKind(ctx, p.WorkspaceID, models.DeliveryKindCaseOpened, now); err != nil {
-		log.Printf("api: wake deferred case openings: %v", err)
+	for _, kind := range []string{models.DeliveryKindCaseOpened, models.DeliveryKindCaseWebhook, models.DeliveryKindWebhook} {
+		if err := s.store.WakeDeferredDeliveriesByKind(ctx, p.WorkspaceID, kind, now); err != nil {
+			log.Printf("api: wake deferred %s deliveries: %v", kind, err)
+		}
 	}
 	s.wakeDeliveryOutboxWorkers()
 	s.recordAudit(ctx, p.WorkspaceID, p, "maintenance_window.cancel", "maintenance_window", windowID, "success", "cancelled maintenance window")

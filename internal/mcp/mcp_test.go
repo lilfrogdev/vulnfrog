@@ -24,7 +24,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
 var mcpTestTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) {
@@ -459,14 +459,11 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"assess_cve":                true,
 		"list_findings":             true,
 		"get_host_drift":            true,
-		"create_enrollment_token":   true,
 		"get_agent_install_command": true,
 		"set_host_tags":             true,
 		"get_fleet_overview":        true,
 		"suppress_finding":          true,
 		"unsuppress_finding":        true,
-		"list_alert_channels":       true,
-		"upsert_alert_channel":      true,
 		"get_policy":                true,
 		"update_policy":             true,
 		"get_compliance_summary":    true,
@@ -481,10 +478,11 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"list_pending_pairings":     true,
 		"approve_pairing":           true,
 		"reject_pairing":            true,
-		"list_wakeups":              true,
-		"upsert_wakeup":             true,
-		"delete_wakeup":             true,
-		"test_wakeup":               true,
+		"list_webhooks":             true,
+		"upsert_webhook":            true,
+		"delete_webhook":            true,
+		"test_webhook":              true,
+		"list_webhook_deliveries":   true,
 		"list_workspaces":           true,
 		"list_roles":                true,
 		"list_members":              true,
@@ -601,12 +599,12 @@ func TestReadTools(t *testing.T) {
 		t.Errorf("get_host_drift missing host error = %q", text)
 	}
 
-	result, text, isErr = callTool(t, s, token, "list_alert_channels", map[string]any{})
+	result, text, isErr = callTool(t, s, token, "list_webhooks", map[string]any{})
 	if isErr {
-		t.Fatalf("list_alert_channels error: %s", text)
+		t.Fatalf("list_webhooks error: %s", text)
 	}
-	if channels := asSlice(t, result["channels"]); len(channels) != 0 {
-		t.Errorf("alert channel count = %d, want 0", len(channels))
+	if list := asSlice(t, result["webhooks"]); len(list) != 0 {
+		t.Errorf("webhook count = %d, want 0", len(list))
 	}
 
 	result, text, isErr = callTool(t, s, token, "get_policy", map[string]any{})
@@ -1036,12 +1034,12 @@ func TestReadOnlyKeyCannotWrite(t *testing.T) {
 		t.Errorf("suppress_finding error = %q", text)
 	}
 
-	_, text, isErr = callTool(t, s, token, "create_enrollment_token", map[string]any{"label": "nope"})
+	_, text, isErr = callTool(t, s, token, "get_agent_install_command", map[string]any{"label": "nope", "use_enroll_token": true})
 	if !isErr {
-		t.Fatal("create_enrollment_token with read-only key succeeded")
+		t.Fatal("get_agent_install_command with read-only key succeeded")
 	}
 	if !strings.Contains(text, "forbidden: missing permission hosts:enroll") {
-		t.Errorf("create_enrollment_token error = %q", text)
+		t.Errorf("get_agent_install_command error = %q", text)
 	}
 }
 
@@ -1052,11 +1050,11 @@ func TestWriteTools(t *testing.T) {
 	host, finding := seedHost(t, st)
 	token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
 
-	result, text, isErr := callTool(t, s, token, "create_enrollment_token", map[string]any{
-		"label": "vps-1",
+	result, text, isErr := callTool(t, s, token, "get_agent_install_command", map[string]any{
+		"label": "vps-1", "use_enroll_token": true,
 	})
 	if isErr {
-		t.Fatalf("create_enrollment_token error: %s", text)
+		t.Fatalf("get_agent_install_command error: %s", text)
 	}
 	rawToken, _ := result["raw_token"].(string)
 	if !strings.HasPrefix(rawToken, "vfe_") {
@@ -1067,8 +1065,8 @@ func TestWriteTools(t *testing.T) {
 	if install != wantInstall {
 		t.Errorf("install_command = %q, want %q", install, wantInstall)
 	}
-	if result["pair_command"] != "curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --workspace 'ws_default'" {
-		t.Errorf("pair_command = %v", result["pair_command"])
+	if result["mode"] != "enroll_token" {
+		t.Errorf("mode = %v, want enroll_token", result["mode"])
 	}
 	if result["server_url"] != "https://vulnfrog.test" {
 		t.Errorf("server_url = %v", result["server_url"])
@@ -1085,13 +1083,11 @@ func TestWriteTools(t *testing.T) {
 	}
 
 	for _, args := range []map[string]any{
-		{"label": "negative", "ttl_minutes": -1},
-		{"label": "negative", "ttl_hours": -1},
-		{"label": "too big", "ttl_hours": 169},
-		{"label": "too big", "ttl_minutes": 10081},
+		{"use_enroll_token": true, "ttl_minutes": -1},
+		{"use_enroll_token": true, "ttl_minutes": 10081},
 	} {
-		if _, text, isErr = callTool(t, s, token, "create_enrollment_token", args); !isErr {
-			t.Errorf("create_enrollment_token(%v) accepted an invalid ttl", args)
+		if _, text, isErr = callTool(t, s, token, "get_agent_install_command", args); !isErr {
+			t.Errorf("get_agent_install_command(%v) accepted an invalid ttl", args)
 		}
 	}
 
@@ -1143,28 +1139,6 @@ func TestWriteTools(t *testing.T) {
 	}
 	if updated.FindingCounts.Critical != 1 || updated.PostureScore != analyzer.ComputePostureScore(hostFindings) {
 		t.Errorf("after unsuppress counts = %+v score = %d, want %d", updated.FindingCounts, updated.PostureScore, analyzer.ComputePostureScore(hostFindings))
-	}
-
-	result, text, isErr = callTool(t, s, token, "upsert_alert_channel", map[string]any{
-		"name":         "Ops webhook",
-		"type":         "webhook",
-		"enabled":      true,
-		"min_severity": "high",
-		"config":       map[string]string{"url": "https://example.com/hook"},
-	})
-	if isErr {
-		t.Fatalf("upsert_alert_channel error: %s", text)
-	}
-	channel := asMap(t, result["channel"])
-	if channel["type"] != "webhook" || channel["enabled"] != true || channel["name"] != "Ops webhook" {
-		t.Errorf("channel = %+v", channel)
-	}
-	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
-	if err != nil {
-		t.Fatalf("list alert channels: %v", err)
-	}
-	if len(channels) != 1 || channels[0].Type != models.AlertChannelWebhook {
-		t.Fatalf("stored channels = %+v", channels)
 	}
 
 	result, text, isErr = callTool(t, s, token, "update_policy", map[string]any{
@@ -2338,14 +2312,11 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 		{"search_inventory", models.PermHostsRead},
 		{"assess_cve", models.PermFindingsRead},
 		{"get_host_drift", models.PermHostsRead},
-		{"create_enrollment_token", models.PermHostsEnroll},
 		{"get_agent_install_command", models.PermHostsEnroll},
 		{"set_host_tags", models.PermHostsEnroll},
 		{"get_fleet_overview", models.PermHostsRead},
 		{"suppress_finding", models.PermFindingsSuppress},
 		{"unsuppress_finding", models.PermFindingsSuppress},
-		{"list_alert_channels", models.PermAlertsRead},
-		{"upsert_alert_channel", models.PermAlertsWrite},
 		{"get_policy", models.PermComplianceRead},
 		{"update_policy", models.PermCompliancePolicy},
 		{"get_compliance_summary", models.PermComplianceRead},
@@ -2361,13 +2332,14 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 		{"list_pending_pairings", models.PermHostsEnroll},
 		{"approve_pairing", models.PermHostsEnroll},
 		{"reject_pairing", models.PermHostsEnroll},
-		{"list_wakeups", models.PermAlertsRead},
-		{"upsert_wakeup", models.PermAlertsWrite},
-		{"delete_wakeup", models.PermAlertsWrite},
-		{"test_wakeup", models.PermAlertsWrite},
+		{"list_webhooks", models.PermAlertsRead},
+		{"upsert_webhook", models.PermAlertsWrite},
+		{"delete_webhook", models.PermAlertsWrite},
+		{"test_webhook", models.PermAlertsWrite},
+		{"list_webhook_deliveries", models.PermAlertsRead},
 	}
-	if len(cases) != 36 {
-		t.Fatalf("permission-gated tool count = %d, want 36", len(cases))
+	if len(cases) != 34 {
+		t.Fatalf("permission-gated tool count = %d, want 34", len(cases))
 	}
 	for _, tc := range cases {
 		_, text, isErr := callTool(t, s, token, tc.tool, map[string]any{})
@@ -2545,101 +2517,6 @@ func TestMultiWorkspaceOAuthTokenSwitching(t *testing.T) {
 	}
 }
 
-func TestPagerDutyAlertChannelMasking(t *testing.T) {
-	t.Parallel()
-	s, st, a := newTestServer(t)
-	ctx := context.Background()
-	token := createKey(t, a, "alert-writer", models.PermAlertsRead, models.PermAlertsWrite)
-
-	const routingKey = "pd-routing-key-1234"
-	result, text, isErr := callTool(t, s, token, "upsert_alert_channel", map[string]any{
-		"name":         "PagerDuty",
-		"type":         "pagerduty",
-		"enabled":      true,
-		"min_severity": "high",
-		"config": map[string]string{
-			"routing_key": routingKey,
-			"endpoint":    "https://events.pagerduty.com/v2/enqueue",
-		},
-	})
-	if isErr {
-		t.Fatalf("upsert_alert_channel pagerduty error: %s", text)
-	}
-	channel := asMap(t, result["channel"])
-	if channel["type"] != "pagerduty" {
-		t.Errorf("channel type = %v, want pagerduty", channel["type"])
-	}
-	if got := asMap(t, channel["config"])["routing_key"]; got != "****1234" {
-		t.Errorf("returned routing_key = %v, want masked", got)
-	}
-	channelID, _ := channel["id"].(string)
-
-	result, text, isErr = callTool(t, s, token, "list_alert_channels", map[string]any{})
-	if isErr {
-		t.Fatalf("list_alert_channels error: %s", text)
-	}
-	channels := asSlice(t, result["channels"])
-	if len(channels) != 1 {
-		t.Fatalf("channel count = %d, want 1", len(channels))
-	}
-	if got := asMap(t, asMap(t, channels[0])["config"])["routing_key"]; got != "****1234" {
-		t.Errorf("listed routing_key = %v, want masked", got)
-	}
-
-	stored, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
-	if err != nil {
-		t.Fatalf("get alert channel: %v", err)
-	}
-	if stored.Config["routing_key"] != routingKey {
-		t.Errorf("stored routing_key = %q, want raw secret", stored.Config["routing_key"])
-	}
-
-	result, text, isErr = callTool(t, s, token, "upsert_alert_channel", map[string]any{
-		"id":           channelID,
-		"name":         "PagerDuty v2",
-		"type":         "pagerduty",
-		"enabled":      true,
-		"min_severity": "critical",
-		"config": map[string]string{
-			"routing_key": "****1234",
-			"endpoint":    "https://events.pagerduty.com/v2/enqueue",
-		},
-	})
-	if isErr {
-		t.Fatalf("update alert channel error: %s", text)
-	}
-	if got := asMap(t, asMap(t, result["channel"])["config"])["routing_key"]; got != "****1234" {
-		t.Errorf("updated routing_key = %v, want masked", got)
-	}
-	stored, err = st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
-	if err != nil {
-		t.Fatalf("get alert channel after update: %v", err)
-	}
-	if stored.Config["routing_key"] != routingKey {
-		t.Errorf("routing_key after masked update = %q, want %q", stored.Config["routing_key"], routingKey)
-	}
-}
-
-func TestUpsertAlertChannelRejectsMetadataURL(t *testing.T) {
-	t.Parallel()
-	s, _, a := newTestServer(t)
-	token := createKey(t, a, "alert-writer", models.PermAlertsRead, models.PermAlertsWrite)
-
-	_, text, isErr := callTool(t, s, token, "upsert_alert_channel", map[string]any{
-		"name":         "SSRF",
-		"type":         "webhook",
-		"enabled":      true,
-		"min_severity": "high",
-		"config":       map[string]string{"url": "http://169.254.169.254/latest/meta-data/"},
-	})
-	if !isErr {
-		t.Fatal("upsert_alert_channel accepted a cloud metadata URL")
-	}
-	if !strings.Contains(text, "invalid channel config") {
-		t.Errorf("error text = %q, want invalid channel config", text)
-	}
-}
-
 func seedPairing(t *testing.T, st store.Store, id, code string, expiresAt time.Time) {
 	t.Helper()
 	if err := st.CreateHostPairing(context.Background(), models.HostPairing{
@@ -2796,159 +2673,34 @@ func TestPairingToolsWorkspaceIsolation(t *testing.T) {
 	if result["install_command"] != wantCommand {
 		t.Errorf("install_command = %q, want %q", result["install_command"], wantCommand)
 	}
-	result, text, isErr = callTool(t, s, rawB, "create_enrollment_token", map[string]any{"label": "ws-b-token"})
+	result, text, isErr = callTool(t, s, rawB, "get_agent_install_command", map[string]any{"label": "ws-b-token", "use_enroll_token": true})
 	if isErr {
-		t.Fatalf("create_enrollment_token ws_b error: %s", text)
+		t.Fatalf("get_agent_install_command ws_b error: %s", text)
 	}
-	wantPair := `curl -fsSL --proto '=https' --proto-redir '=https' 'https://vulnfrog.test/install.sh' | sudo sh -s -- --pair --workspace 'ws_b'`
-	if result["pair_command"] != wantPair {
-		t.Errorf("pair_command = %q, want %q", result["pair_command"], wantPair)
+	if got := asMap(t, result["token"])["workspace_id"]; got != "ws_b" {
+		t.Errorf("enrollment token workspace = %v, want ws_b", got)
 	}
 }
 
-func newWakeupTarget(t *testing.T) (*httptest.Server, <-chan map[string]any) {
-	t.Helper()
-	received := make(chan map[string]any, 4)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&payload)
-		received <- payload
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"run_123"}`))
-	}))
-	t.Cleanup(ts.Close)
-	return ts, received
-}
-
-func TestWakeupTools(t *testing.T) {
-	t.Parallel()
-	s, st, a := newTestServer(t)
-	s.wakeups = wakeups.NewDispatcher(st, a, nil)
-	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
-	ctx := context.Background()
-	writer := createKey(t, a, "wakeup-writer", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
-	reader := createKey(t, a, "wakeup-reader", models.PermAlertsRead)
-	ts, received := newWakeupTarget(t)
-
-	const targetToken = "wakeup-token-secret-9876"
-	result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name":              "SOC webhook",
-		"target_type":       "agent_webhook",
-		"min_severity":      "high",
-		"events":            []string{"runtime_detection", "finding_opened"},
-		"include_mcp_token": true,
-		"config":            map[string]string{"url": ts.URL, "token": targetToken},
-	})
-	if isErr {
-		t.Fatalf("upsert_wakeup error: %s", text)
-	}
-	wakeup := asMap(t, result["wakeup"])
-	if wakeup["enabled"] != true || wakeup["min_severity"] != "high" {
-		t.Errorf("wakeup defaults = %+v", wakeup)
-	}
-	if wakeup["cooldown_minutes"] != float64(30) || wakeup["max_per_hour"] != float64(10) {
-		t.Errorf("wakeup limits = %+v", wakeup)
-	}
-	if got := asMap(t, wakeup["config"])["token"]; got != "****9876" {
-		t.Errorf("returned wakeup token = %v, want masked", got)
-	}
-	wakeupID, _ := wakeup["id"].(string)
-	if wakeupID == "" {
-		t.Fatal("upsert_wakeup returned empty id")
-	}
-
-	stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
-	if err != nil {
-		t.Fatalf("get wakeup: %v", err)
-	}
-	if stored.Config["token"] != targetToken || !stored.IncludeMCPToken {
-		t.Errorf("stored wakeup = %+v", stored)
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"id":          wakeupID,
-		"name":        "SOC webhook v2",
-		"target_type": "agent_webhook",
-		"config":      map[string]string{"url": ts.URL, "token": "****9876"},
-	})
-	if isErr {
-		t.Fatalf("update wakeup error: %s", text)
-	}
-	if got := asMap(t, asMap(t, result["wakeup"])["config"])["token"]; got != "****9876" {
-		t.Errorf("updated wakeup token = %v, want masked", got)
-	}
-	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
-	if err != nil {
-		t.Fatalf("get wakeup after update: %v", err)
-	}
-	if stored.Config["token"] != targetToken {
-		t.Errorf("wakeup token after masked update = %q, want raw", stored.Config["token"])
-	}
-
-	result, text, isErr = callTool(t, s, reader, "list_wakeups", map[string]any{})
-	if isErr {
-		t.Fatalf("list_wakeups error: %s", text)
-	}
-	list := asSlice(t, result["wakeups"])
-	if len(list) != 1 {
-		t.Fatalf("list_wakeups count = %d, want 1", len(list))
-	}
-	if got := asMap(t, asMap(t, list[0])["config"])["token"]; got != "****9876" {
-		t.Errorf("listed wakeup token = %v, want masked", got)
-	}
-
-	for _, tool := range []string{"upsert_wakeup", "delete_wakeup", "test_wakeup"} {
-		_, text, isErr = callTool(t, s, reader, tool, map[string]any{
-			"id":          wakeupID,
-			"name":        "x",
-			"target_type": "agent_webhook",
-			"config":      map[string]string{"url": ts.URL},
-		})
-		if !isErr || text != "forbidden: missing permission alerts:write" {
-			t.Errorf("%s with alerts:read error = %q isError = %v", tool, text, isErr)
-		}
-	}
-
-	result, text, isErr = callTool(t, s, writer, "test_wakeup", map[string]any{"id": wakeupID})
-	if isErr {
-		t.Fatalf("test_wakeup error: %s", text)
-	}
-	if result["ok"] != true {
-		t.Errorf("test_wakeup ok = %v", result["ok"])
-	}
-	if ev := asMap(t, result["event"]); ev["status"] != "sent" {
-		t.Errorf("test_wakeup event = %+v", ev)
-	}
-	payload := <-received
-	if _, ok := asMap(t, payload)["mcp"]; !ok {
-		t.Errorf("wakeup payload missing mcp block: %+v", payload)
-	}
-
-	result, text, isErr = callTool(t, s, writer, "delete_wakeup", map[string]any{"id": wakeupID})
-	if isErr {
-		t.Fatalf("delete_wakeup error: %s", text)
-	}
-	if result["ok"] != true || result["id"] != wakeupID {
-		t.Errorf("delete_wakeup result = %+v", result)
-	}
-	if _, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID); !errors.Is(err, store.ErrNotFound) {
-		t.Errorf("get deleted wakeup error = %v, want not found", err)
-	}
-}
-
-func newWakeupTargetWithHeaders(t *testing.T) (*httptest.Server, <-chan map[string]any, <-chan http.Header) {
+func newWebhookTargetWithHeaders(t *testing.T, s *Server) (*httptest.Server, <-chan map[string]any, <-chan http.Header) {
 	t.Helper()
 	received := make(chan map[string]any, 4)
 	headers := make(chan http.Header, 4)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode webhook body: %v", err)
+		}
 		received <- payload
 		headers <- r.Header.Clone()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(ts.Close)
+	s.webhooks = webhooks.NewDispatcher(s.store, s.auth, ts.Client())
+	if err := s.webhooks.SetCanonicalBaseURL(s.baseURL); err != nil {
+		t.Fatalf("SetCanonicalBaseURL: %v", err)
+	}
 	return ts, received, headers
 }
 
@@ -2962,15 +2714,15 @@ func mcpBearerRequest(t *testing.T, s *Server, token string, body []byte) *httpt
 	return rec
 }
 
-func seedActiveCaseForWakeup(t *testing.T, st store.Store, host models.Host) (models.Case, models.Finding) {
+func seedActiveCaseForWebhook(t *testing.T, st store.Store, host models.Host) (models.Case, models.Finding) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC()
 	finding := models.Finding{
-		ID:          "fnd_wakeup_case_1",
+		ID:          "fnd_webhook_case_1",
 		WorkspaceID: host.WorkspaceID,
 		HostID:      host.ID,
-		Fingerprint: "fp-wakeup-case-1",
+		Fingerprint: "fp-webhook-case-1",
 		RuleID:      "cve-package",
 		Category:    models.CategoryCVE,
 		Severity:    models.SeverityCritical,
@@ -2986,11 +2738,11 @@ func seedActiveCaseForWakeup(t *testing.T, st store.Store, host models.Host) (mo
 	if err != nil {
 		t.Fatalf("GetHostCaseState: %v", err)
 	}
-	key := sha256.Sum256([]byte("case-wakeup:" + host.ID))
-	memberHash := sha256.Sum256([]byte("member-wakeup:" + finding.ID))
+	key := sha256.Sum256([]byte("case-webhook:" + host.ID))
+	memberHash := sha256.Sum256([]byte("member-webhook:" + finding.ID))
 	c := models.Case{
 		WorkspaceID:        host.WorkspaceID,
-		ID:                 "cas_wakeup_1",
+		ID:                 "cas_webhook_1",
 		HostID:             host.ID,
 		CaseKey:            key[:],
 		Episode:            1,
@@ -3036,46 +2788,42 @@ func seedActiveCaseForWakeup(t *testing.T, st store.Store, host models.Host) (mo
 	return *stored, finding
 }
 
-func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
+func TestWebhookMCPTokenIsReadOnly(t *testing.T) {
 	t.Parallel()
 	s, st, a := newTestServer(t)
-	s.wakeups = wakeups.NewDispatcher(st, a, nil)
-	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
 	host, _ := seedHost(t, st)
-	c, finding := seedActiveCaseForWakeup(t, st, host)
-	writer := createKey(t, a, "wakeup-writer", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
-	ts, received, headers := newWakeupTargetWithHeaders(t)
+	c, finding := seedActiveCaseForWebhook(t, st, host)
+	writer := createKey(t, a, "webhook-writer", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
+	ts, received, headers := newWebhookTargetWithHeaders(t, s)
 
-	result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name":              "MCP wakeup",
-		"target_type":       "agent_webhook",
+	result, text, isErr := callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"name":              "MCP webhook",
 		"include_mcp_token": true,
-		"config":            map[string]string{"url": ts.URL},
+		"url":               ts.URL,
 	})
 	if isErr {
-		t.Fatalf("upsert_wakeup error: %s", text)
+		t.Fatalf("upsert_webhook error: %s", text)
 	}
-	wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
+	webhookID, _ := asMap(t, result["webhook"])["id"].(string)
 
-	// Test wakeups never mint or embed bearer tokens.
-	result, text, isErr = callTool(t, s, writer, "test_wakeup", map[string]any{"id": wakeupID})
+	// Test webhooks never mint or embed bearer tokens.
+	result, text, isErr = callTool(t, s, writer, "test_webhook", map[string]any{"id": webhookID})
 	if isErr || result["ok"] != true {
-		t.Fatalf("test_wakeup error=%s result=%v", text, result)
+		t.Fatalf("test_webhook error=%s result=%v", text, result)
 	}
 	testPayload := <-received
 	testHeaders := <-headers
 	if got := testHeaders.Get("X-Vulnfrog-MCP-Token"); got != "" {
-		t.Fatalf("test_wakeup unexpectedly sent MCP token header: %q", got)
+		t.Fatalf("test_webhook unexpectedly sent MCP token header: %q", got)
 	}
-	if mcpMap, ok := testPayload["mcp"].(map[string]any); ok {
-		if tok, _ := mcpMap["token"].(string); tok != "" {
-			t.Fatalf("test_wakeup leaked token in JSON body: %q", tok)
-		}
+	testBody, _ := json.Marshal(testPayload)
+	if testPayload["event"] != models.WebhookEventTest || testPayload["token_expires_at"] != nil || bytes.Contains(testBody, []byte("vfo_")) {
+		t.Fatal("test_webhook returned an unexpected event or included token data")
 	}
 
 	// Real case dispatch mints a case-scoped token delivered only via header.
 	before := time.Now().UTC()
-	events := s.wakeups.DispatchCase(context.Background(), host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+	events := s.webhooks.DispatchCaseEvent(context.Background(), host.WorkspaceID, models.WebhookEventCaseOpened, host, c, []models.Finding{finding}, nil, s.baseURL)
 	if len(events) != 1 || events[0].Status != "sent" {
 		t.Fatalf("DispatchCase events = %+v", events)
 	}
@@ -3085,338 +2833,38 @@ func TestWakeupMCPTokenIsReadOnly(t *testing.T) {
 	if !strings.HasPrefix(token, "vfo_") {
 		t.Fatalf("header X-Vulnfrog-MCP-Token = %q, want vfo_ prefix", token)
 	}
-	mcpMap := asMap(t, payload["mcp"])
-	if bodyTok, _ := mcpMap["token"].(string); bodyTok != "" {
-		t.Fatalf("wakeup JSON body leaked bearer token: %q", bodyTok)
+	body, _ := json.Marshal(payload)
+	if bytes.Contains(body, []byte(token)) {
+		t.Fatal("webhook JSON body leaked bearer token")
 	}
-	expiresRaw, _ := mcpMap["token_expires_at"].(string)
+	expiresRaw, _ := payload["token_expires_at"].(string)
 	expiresAt, err := time.Parse(time.RFC3339, expiresRaw)
 	if err != nil {
 		t.Fatalf("parse token expiry %q: %v", expiresRaw, err)
 	}
 	if ttl := expiresAt.Sub(before); ttl < 14*time.Minute || ttl > 16*time.Minute {
-		t.Errorf("wakeup mcp token ttl = %v, want about 15m", ttl)
+		t.Errorf("webhook mcp token ttl = %v, want about 15m", ttl)
 	}
 
 	// Case-bound token may read its assigned case resource, but is denied all tools.
-	storedWakeup, err := st.GetAgentWakeup(context.Background(), models.DefaultWorkspaceID, wakeupID)
-	if err != nil {
-		t.Fatalf("GetAgentWakeup: %v", err)
-	}
-	readToken, _, err := a.MintCaseWakeupMCPToken(context.Background(), models.DefaultWorkspaceID, *storedWakeup, c.ID, c.Version, finding.ID, models.WakeupEventFindingOpened, s.baseURL+"/mcp", time.Minute)
-	if err != nil {
-		t.Fatalf("MintCaseWakeupMCPToken: %v", err)
-	}
 	readReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"vulnfrog://cases/` + c.ID + `"}}`)
-	readRec := mcpBearerRequest(t, s, readToken, readReq)
+	readRec := mcpBearerRequest(t, s, token, readReq)
 	if readRec.Code != http.StatusOK || strings.Contains(readRec.Body.String(), `"error"`) {
 		t.Fatalf("case token resources/read failed: code=%d body=%s", readRec.Code, readRec.Body.String())
 	}
-	for _, toolName := range []string{"list_hosts", "suppress_finding", "approve_pairing"} {
+	for _, toolName := range []string{"list_hosts", "suppress_finding", "approve_pairing", "list_webhooks", "upsert_webhook"} {
 		body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"` + toolName + `","arguments":{}}}`)
-		rec := mcpBearerRequest(t, s, readToken, body)
+		rec := mcpBearerRequest(t, s, token, body)
 		if !strings.Contains(rec.Body.String(), `-32024`) {
 			t.Errorf("case token tools/call(%s) = %s, want -32024 forbidden", toolName, rec.Body.String())
 		}
 	}
 	crossWS := httptest.NewRequest(http.MethodPost, "/mcp?workspace=ws_other", bytes.NewReader(readReq))
-	crossWS.Header.Set("Authorization", "Bearer "+readToken)
+	crossWS.Header.Set("Authorization", "Bearer "+token)
 	crossRec := httptest.NewRecorder()
 	s.ServeHTTP(crossRec, crossWS)
 	if crossRec.Code != http.StatusForbidden {
 		t.Errorf("case token workspace override status = %d, want 403", crossRec.Code)
-	}
-}
-
-func TestWakeupToolsIncludeMCPTokenAuthorization(t *testing.T) {
-	t.Parallel()
-	s, st, a := newTestServer(t)
-	s.wakeups = wakeups.NewDispatcher(st, a, nil)
-	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
-	ctx := context.Background()
-	ts, received := newWakeupTarget(t)
-	alertsWriter := createKey(t, a, "alerts-writer", models.PermAlertsRead, models.PermAlertsWrite)
-	delegator := createKey(t, a, "wakeup-delegator", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
-
-	result, text, isErr := callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
-		"name": "plain wakeup", "target_type": "agent_webhook",
-		"config": map[string]string{"url": ts.URL},
-	})
-	if isErr {
-		t.Fatalf("alerts:write create plain wakeup error: %s", text)
-	}
-	plainID, _ := asMap(t, result["wakeup"])["id"].(string)
-	if plainID == "" {
-		t.Fatal("upsert_wakeup returned empty id")
-	}
-	if _, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
-		"id": plainID, "name": "plain wakeup v2", "target_type": "agent_webhook",
-		"config": map[string]string{"url": ts.URL},
-	}); isErr {
-		t.Fatalf("alerts:write update plain wakeup error: %s", text)
-	}
-	if _, text, isErr = callTool(t, s, alertsWriter, "test_wakeup", map[string]any{"id": plainID}); isErr {
-		t.Fatalf("alerts:write test plain wakeup error: %s", text)
-	}
-	<-received
-	if _, text, isErr = callTool(t, s, alertsWriter, "delete_wakeup", map[string]any{"id": plainID}); isErr {
-		t.Fatalf("alerts:write delete plain wakeup error: %s", text)
-	}
-
-	_, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
-		"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
-		"config": map[string]string{"url": ts.URL},
-	})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write create include_mcp_token wakeup error = %q isError = %v", text, isErr)
-	}
-	if result, text, isErr = callTool(t, s, alertsWriter, "list_wakeups", map[string]any{}); isErr {
-		t.Fatalf("list_wakeups error: %s", text)
-	}
-	if list := asSlice(t, result["wakeups"]); len(list) != 0 {
-		t.Errorf("forbidden create persisted wakeups = %+v", list)
-	}
-
-	result, text, isErr = callTool(t, s, delegator, "upsert_wakeup", map[string]any{
-		"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
-		"config": map[string]string{"url": ts.URL},
-	})
-	if isErr {
-		t.Fatalf("delegator create include_mcp_token wakeup error: %s", text)
-	}
-	wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
-	if wakeupID == "" {
-		t.Fatal("upsert_wakeup returned empty id")
-	}
-	stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
-	if err != nil {
-		t.Fatalf("get wakeup: %v", err)
-	}
-	if !stored.IncludeMCPToken || stored.DelegatedByType != models.WakeupDelegatorAPIKey || stored.DelegatedByKeyID == "" {
-		t.Errorf("delegated wakeup provenance = %+v", stored)
-	}
-	result, text, isErr = callTool(t, s, delegator, "test_wakeup", map[string]any{"id": wakeupID})
-	if isErr {
-		t.Fatalf("delegator test_wakeup error: %s", text)
-	}
-	testBody := <-received
-	if mcpMap, ok := testBody["mcp"].(map[string]any); ok {
-		if token, _ := mcpMap["token"].(string); token != "" {
-			t.Errorf("delegator test_wakeup unexpectedly leaked token %q in JSON body", token)
-		}
-	}
-
-	result, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
-		"name": "upgrade target", "target_type": "agent_webhook",
-		"config": map[string]string{"url": ts.URL},
-	})
-	if isErr {
-		t.Fatalf("create upgrade target error: %s", text)
-	}
-	upgradeID, _ := asMap(t, result["wakeup"])["id"].(string)
-	_, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
-		"id": upgradeID, "name": "upgrade target", "target_type": "agent_webhook", "include_mcp_token": true,
-		"config": map[string]string{"url": ts.URL},
-	})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write enable include_mcp_token on update error = %q isError = %v", text, isErr)
-	}
-	if stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, upgradeID); err != nil {
-		t.Fatalf("get upgrade target: %v", err)
-	}
-	if stored.IncludeMCPToken {
-		t.Error("forbidden update persisted include_mcp_token")
-	}
-
-	_, text, isErr = callTool(t, s, alertsWriter, "upsert_wakeup", map[string]any{
-		"id": wakeupID, "name": "hijacked", "target_type": "agent_webhook",
-		"config": map[string]string{"url": ts.URL},
-	})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write update delegated wakeup error = %q isError = %v", text, isErr)
-	}
-	if stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID); err != nil {
-		t.Fatalf("get delegated wakeup: %v", err)
-	}
-	if stored.Name != "token wakeup" {
-		t.Errorf("forbidden update changed wakeup name to %q", stored.Name)
-	}
-
-	_, text, isErr = callTool(t, s, alertsWriter, "test_wakeup", map[string]any{"id": wakeupID})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write test delegated wakeup error = %q isError = %v", text, isErr)
-	}
-	select {
-	case payload := <-received:
-		t.Fatalf("forbidden wakeup test delivered payload: %+v", payload)
-	default:
-	}
-}
-
-func TestWakeupToolsAlertsWriteOnlyAndProvenance(t *testing.T) {
-	t.Parallel()
-	s, st, a := newTestServer(t)
-	s.wakeups = wakeups.NewDispatcher(st, a, nil)
-	_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
-	ctx := context.Background()
-	ts, received := newWakeupTarget(t)
-	writeOnly := createKey(t, a, "alerts-write-only", models.PermAlertsWrite)
-	delegator := createKey(t, a, "wakeup-delegator", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
-
-	result, text, isErr := callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
-		"name": "plain wakeup", "target_type": "agent_webhook",
-		"config": map[string]string{"url": ts.URL},
-	})
-	if isErr {
-		t.Fatalf("alerts:write-only create plain wakeup error: %s", text)
-	}
-	plainID, _ := asMap(t, result["wakeup"])["id"].(string)
-	if plainID == "" {
-		t.Fatal("upsert_wakeup returned empty id")
-	}
-	if _, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
-		"id": plainID, "name": "plain wakeup v2", "target_type": "agent_webhook",
-		"config": map[string]string{"url": ts.URL},
-	}); isErr {
-		t.Fatalf("alerts:write-only update plain wakeup error: %s", text)
-	}
-	if _, text, isErr = callTool(t, s, writeOnly, "test_wakeup", map[string]any{"id": plainID}); isErr {
-		t.Fatalf("alerts:write-only test plain wakeup error: %s", text)
-	}
-	<-received
-	if _, text, isErr = callTool(t, s, writeOnly, "delete_wakeup", map[string]any{"id": plainID}); isErr {
-		t.Fatalf("alerts:write-only delete plain wakeup error: %s", text)
-	}
-
-	_, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
-		"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
-		"config": map[string]string{"url": ts.URL},
-	})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write-only create include_mcp_token wakeup error = %q isError = %v", text, isErr)
-	}
-
-	result, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
-		"name": "upgrade target", "target_type": "agent_webhook",
-		"config": map[string]string{"url": ts.URL},
-	})
-	if isErr {
-		t.Fatalf("create upgrade target error: %s", text)
-	}
-	upgradeID, _ := asMap(t, result["wakeup"])["id"].(string)
-	_, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
-		"id": upgradeID, "name": "upgrade target", "target_type": "agent_webhook", "include_mcp_token": true,
-		"config": map[string]string{"url": ts.URL},
-	})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write-only enable include_mcp_token on update error = %q isError = %v", text, isErr)
-	}
-	stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, upgradeID)
-	if err != nil {
-		t.Fatalf("get upgrade target: %v", err)
-	}
-	if stored.IncludeMCPToken {
-		t.Error("forbidden update persisted include_mcp_token")
-	}
-
-	result, text, isErr = callTool(t, s, delegator, "upsert_wakeup", map[string]any{
-		"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
-		"config": map[string]string{"url": ts.URL},
-	})
-	if isErr {
-		t.Fatalf("delegator create include_mcp_token wakeup error: %s", text)
-	}
-	wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
-
-	_, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
-		"id": wakeupID, "name": "hijacked", "target_type": "agent_webhook",
-		"config": map[string]string{"url": ts.URL},
-	})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write-only update token wakeup error = %q isError = %v", text, isErr)
-	}
-	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
-	if err != nil {
-		t.Fatalf("get token wakeup: %v", err)
-	}
-	if stored.Name != "token wakeup" {
-		t.Errorf("forbidden update changed wakeup name to %q", stored.Name)
-	}
-	_, text, isErr = callTool(t, s, writeOnly, "test_wakeup", map[string]any{"id": wakeupID})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write-only test token wakeup error = %q isError = %v", text, isErr)
-	}
-	select {
-	case payload := <-received:
-		t.Fatalf("forbidden wakeup test delivered payload: %+v", payload)
-	default:
-	}
-
-	declarativeID := "wkp_declarative"
-	if err := st.UpsertAgentWakeup(ctx, models.AgentWakeup{
-		ID: declarativeID, WorkspaceID: models.DefaultWorkspaceID, Name: "declarative wakeup",
-		TargetType: models.WakeupTargetAgentWebhook, Enabled: true,
-		Config: map[string]string{"url": ts.URL}, IncludeMCPToken: true,
-		DelegatedByType: models.WakeupDelegatorDeclarative,
-		DelegatedPerms:  models.ReadOnlyPermissions(),
-		UpdatedAt:       time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("seed declarative wakeup: %v", err)
-	}
-	_, text, isErr = callTool(t, s, writeOnly, "upsert_wakeup", map[string]any{
-		"id": declarativeID, "name": "hijacked", "target_type": "agent_webhook",
-		"config": map[string]string{"url": ts.URL},
-	})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write-only update declarative token wakeup error = %q isError = %v", text, isErr)
-	}
-	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, declarativeID)
-	if err != nil {
-		t.Fatalf("get declarative wakeup: %v", err)
-	}
-	if stored.Name != "declarative wakeup" {
-		t.Errorf("forbidden update changed declarative wakeup name to %q", stored.Name)
-	}
-	_, text, isErr = callTool(t, s, writeOnly, "test_wakeup", map[string]any{"id": declarativeID})
-	if !isErr || !strings.Contains(text, "forbidden:") {
-		t.Errorf("alerts:write-only test declarative token wakeup error = %q isError = %v", text, isErr)
-	}
-	select {
-	case payload := <-received:
-		t.Fatalf("forbidden declarative wakeup test delivered payload: %+v", payload)
-	default:
-	}
-
-	result, text, isErr = callTool(t, s, delegator, "upsert_wakeup", map[string]any{
-		"name": "spoof wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
-		"delegated_by_type": "declarative", "delegated_perms": models.ReadOnlyPermissions(),
-		"delegated_by_user_id": "usr_spoof", "delegated_by_key_id": "key_spoof",
-		"config": map[string]string{"url": ts.URL},
-	})
-	if isErr {
-		t.Fatalf("create spoof wakeup error: %s", text)
-	}
-	spoofID, _ := asMap(t, result["wakeup"])["id"].(string)
-	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, spoofID)
-	if err != nil {
-		t.Fatalf("get spoof wakeup: %v", err)
-	}
-	if stored.DelegatedByType != models.WakeupDelegatorAPIKey || stored.DelegatedByKeyID == "" || stored.DelegatedByUserID != "" {
-		t.Errorf("spoofed provenance persisted = %+v", stored)
-	}
-
-	if _, text, isErr = callTool(t, s, delegator, "upsert_wakeup", map[string]any{
-		"id": declarativeID, "name": "declarative wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
-		"config": map[string]string{"url": ts.URL},
-	}); isErr {
-		t.Fatalf("delegator update declarative wakeup error: %s", text)
-	}
-	stored, err = st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, declarativeID)
-	if err != nil {
-		t.Fatalf("get updated declarative wakeup: %v", err)
-	}
-	if stored.DelegatedByType != models.WakeupDelegatorAPIKey || stored.DelegatedByKeyID == "" {
-		t.Errorf("declarative wakeup edit provenance = %+v, want caller api key provenance", stored)
 	}
 }
 
@@ -3439,7 +2887,7 @@ func TestMCPCookieCrossOriginRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create session token: %v", err)
 	}
-	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_wakeups","arguments":{}}}`)
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_webhooks","arguments":{}}}`)
 
 	crossOrigin := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
@@ -3469,33 +2917,31 @@ func TestMCPCookieCrossOriginRejected(t *testing.T) {
 	}
 }
 
-func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
+func TestWebhookMCPTokenLiveDelegatorRecheck(t *testing.T) {
 	t.Parallel()
 	scopes := append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)
 
 	t.Run("api key deleted", func(t *testing.T) {
 		s, st, a := newTestServer(t)
-		s.wakeups = wakeups.NewDispatcher(st, a, nil)
-		_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
 		ctx := context.Background()
 		host, _ := seedHost(t, st)
-		c, finding := seedActiveCaseForWakeup(t, st, host)
-		ts, received, headers := newWakeupTargetWithHeaders(t)
-		delegator := createKey(t, a, "wakeup-delegator", scopes...)
+		c, finding := seedActiveCaseForWebhook(t, st, host)
+		ts, received, headers := newWebhookTargetWithHeaders(t, s)
+		delegator := createKey(t, a, "webhook-delegator", scopes...)
 		key, err := st.GetAPIKeyByHash(ctx, a.HashToken(delegator))
 		if err != nil {
 			t.Fatalf("get delegator key: %v", err)
 		}
-		result, text, isErr := callTool(t, s, delegator, "upsert_wakeup", map[string]any{
-			"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+		result, text, isErr := callTool(t, s, delegator, "upsert_webhook", map[string]any{
+			"name": "token webhook", "include_mcp_token": true,
 			"cooldown_minutes": 0,
-			"config":           map[string]string{"url": ts.URL},
+			"url":              ts.URL,
 		})
 		if isErr {
-			t.Fatalf("create include_mcp_token wakeup error: %s", text)
+			t.Fatalf("create include_mcp_token webhook error: %s", text)
 		}
-		_ = asMap(t, result["wakeup"])["id"]
-		events := s.wakeups.DispatchCase(ctx, host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+		_ = asMap(t, result["webhook"])["id"]
+		events := s.webhooks.DispatchCaseEvent(ctx, host.WorkspaceID, models.WebhookEventCaseOpened, host, c, []models.Finding{finding}, nil, s.baseURL)
 		if len(events) != 1 || events[0].Status != "sent" {
 			t.Fatalf("DispatchCase before revocation = %+v", events)
 		}
@@ -3510,25 +2956,23 @@ func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
 			t.Errorf("revoked delegator token status = %d, want 401", rec.Code)
 		}
 		// Subsequent dispatch must fail minting and deliver nothing.
-		events = s.wakeups.DispatchCase(ctx, host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+		events = s.webhooks.DispatchCaseEvent(ctx, host.WorkspaceID, models.WebhookEventCaseOpened, host, c, []models.Finding{finding}, nil, s.baseURL)
 		if len(events) != 1 || events[0].Status != "failed" || !strings.Contains(events[0].Error, "delegator api key not found") {
 			t.Errorf("DispatchCase after delegator key deletion = %+v", events)
 		}
 		select {
 		case payload := <-received:
-			t.Fatalf("wakeup delivered after delegator key deletion: %+v", payload)
+			t.Fatalf("webhook delivered after delegator key deletion: %+v", payload)
 		default:
 		}
 	})
 
 	t.Run("workspace membership removed", func(t *testing.T) {
 		s, st, a := newTestServer(t)
-		s.wakeups = wakeups.NewDispatcher(st, a, nil)
-		_ = s.wakeups.SetCanonicalBaseURL(s.baseURL)
 		ctx := context.Background()
 		host, _ := seedHost(t, st)
-		c, finding := seedActiveCaseForWakeup(t, st, host)
-		ts, received, headers := newWakeupTargetWithHeaders(t)
+		c, finding := seedActiveCaseForWebhook(t, st, host)
+		ts, received, headers := newWebhookTargetWithHeaders(t, s)
 		user, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "delegator@example.com", "supersecret", models.SystemRoleAdmin)
 		if err != nil {
 			t.Fatalf("create user: %v", err)
@@ -3544,16 +2988,16 @@ func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create session token: %v", err)
 		}
-		result, text, isErr := callToolWithSession(t, s, session, "upsert_wakeup", map[string]any{
-			"name": "token wakeup", "target_type": "agent_webhook", "include_mcp_token": true,
+		result, text, isErr := callToolWithSession(t, s, session, "upsert_webhook", map[string]any{
+			"name": "token webhook", "include_mcp_token": true,
 			"cooldown_minutes": 0,
-			"config":           map[string]string{"url": ts.URL},
+			"url":              ts.URL,
 		})
 		if isErr {
-			t.Fatalf("create include_mcp_token wakeup error: %s", text)
+			t.Fatalf("create include_mcp_token webhook error: %s", text)
 		}
-		_ = asMap(t, result["wakeup"])["id"]
-		events := s.wakeups.DispatchCase(ctx, host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+		_ = asMap(t, result["webhook"])["id"]
+		events := s.webhooks.DispatchCaseEvent(ctx, host.WorkspaceID, models.WebhookEventCaseOpened, host, c, []models.Finding{finding}, nil, s.baseURL)
 		if len(events) != 1 || events[0].Status != "sent" {
 			t.Fatalf("DispatchCase before membership removal = %+v", events)
 		}
@@ -3566,13 +3010,13 @@ func TestWakeupMCPTokenLiveDelegatorRecheck(t *testing.T) {
 		if rec := mcpBearerRequest(t, s, token, readReq); rec.Code != http.StatusUnauthorized {
 			t.Errorf("removed member token status = %d, want 401", rec.Code)
 		}
-		events = s.wakeups.DispatchCase(ctx, host.WorkspaceID, host, c, &finding, models.WakeupEventFindingOpened, s.baseURL)
+		events = s.webhooks.DispatchCaseEvent(ctx, host.WorkspaceID, models.WebhookEventCaseOpened, host, c, []models.Finding{finding}, nil, s.baseURL)
 		if len(events) != 1 || events[0].Status != "failed" || !strings.Contains(events[0].Error, "delegator is not a workspace member") {
 			t.Errorf("DispatchCase after membership removal = %+v", events)
 		}
 		select {
 		case payload := <-received:
-			t.Fatalf("wakeup delivered after membership removal: %+v", payload)
+			t.Fatalf("webhook delivered after membership removal: %+v", payload)
 		default:
 		}
 	})
@@ -3597,7 +3041,7 @@ func TestMCPSessionRevocationAfterLogout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create session token: %v", err)
 	}
-	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_wakeups","arguments":{}}}`)
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_webhooks","arguments":{}}}`)
 	rec := mcpRequestWithCookie(t, s, sessionToken, body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("MCP with session cookie status = %d, body %s", rec.Code, rec.Body.String())
@@ -3795,57 +3239,57 @@ func TestUpdatePolicyTriageAndCanary(t *testing.T) {
 	}
 }
 
-func TestWakeupRepeatMode(t *testing.T) {
+func TestWebhookRepeatMode(t *testing.T) {
 	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
-	writer := createKey(t, a, "wakeup-writer", models.PermAlertsRead, models.PermAlertsWrite)
-	config := map[string]string{"url": "https://hooks.example.com/wake"}
+	writer := createKey(t, a, "webhook-writer", models.PermAlertsRead, models.PermAlertsWrite)
+	url := "https://hooks.example.com/webhook"
 
-	result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name": "fire-once", "target_type": "agent_webhook", "repeat_mode": "once", "config": config,
+	result, text, isErr := callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"name": "fire-once", "repeat_mode": "once", "url": url,
 	})
 	if isErr {
-		t.Fatalf("upsert_wakeup error: %s", text)
+		t.Fatalf("upsert_webhook error: %s", text)
 	}
-	wakeup := asMap(t, result["wakeup"])
-	if wakeup["repeat_mode"] != models.WakeupRepeatOnce {
-		t.Errorf("repeat_mode = %v, want once", wakeup["repeat_mode"])
+	webhook := asMap(t, result["webhook"])
+	if webhook["repeat_mode"] != models.WebhookRepeatOnce {
+		t.Errorf("repeat_mode = %v, want once", webhook["repeat_mode"])
 	}
-	wakeupID, _ := wakeup["id"].(string)
-	if wakeupID == "" {
-		t.Fatal("upsert_wakeup returned empty id")
+	webhookID, _ := webhook["id"].(string)
+	if webhookID == "" {
+		t.Fatal("upsert_webhook returned empty id")
 	}
 
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"id": wakeupID, "name": "fire-once v2", "target_type": "agent_webhook", "config": config,
+	result, text, isErr = callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"id": webhookID, "name": "fire-once v2", "url": url,
 	})
 	if isErr {
-		t.Fatalf("update wakeup error: %s", text)
+		t.Fatalf("update webhook error: %s", text)
 	}
-	if got := asMap(t, result["wakeup"])["repeat_mode"]; got != models.WakeupRepeatOnce {
+	if got := asMap(t, result["webhook"])["repeat_mode"]; got != models.WebhookRepeatOnce {
 		t.Errorf("preserved repeat_mode = %v, want once", got)
 	}
-	stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
+	stored, err := st.GetWebhook(ctx, models.DefaultWorkspaceID, webhookID)
 	if err != nil {
-		t.Fatalf("get wakeup: %v", err)
+		t.Fatalf("get webhook: %v", err)
 	}
-	if stored.RepeatMode != models.WakeupRepeatOnce {
+	if stored.RepeatMode != models.WebhookRepeatOnce {
 		t.Errorf("stored repeat_mode = %q, want once", stored.RepeatMode)
 	}
 
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"id": wakeupID, "name": "fire-once v3", "target_type": "agent_webhook", "repeat_mode": "cooldown", "config": config,
+	result, text, isErr = callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"id": webhookID, "name": "fire-once v3", "repeat_mode": "cooldown", "url": url,
 	})
 	if isErr {
-		t.Fatalf("update wakeup repeat_mode error: %s", text)
+		t.Fatalf("update webhook repeat_mode error: %s", text)
 	}
-	if got := asMap(t, result["wakeup"])["repeat_mode"]; got != models.WakeupRepeatCooldown {
+	if got := asMap(t, result["webhook"])["repeat_mode"]; got != models.WebhookRepeatCooldown {
 		t.Errorf("updated repeat_mode = %v, want cooldown", got)
 	}
 
-	_, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"id": wakeupID, "name": "fire-once v4", "target_type": "agent_webhook", "repeat_mode": "always", "config": config,
+	_, text, isErr = callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"id": webhookID, "name": "fire-once v4", "repeat_mode": "always", "url": url,
 	})
 	if !isErr || !strings.Contains(text, "invalid repeat_mode") {
 		t.Errorf("invalid repeat_mode error = %q isError = %v", text, isErr)
@@ -3867,26 +3311,26 @@ func TestQueryAuditLog(t *testing.T) {
 	writer := createKey(t, a, "auditor", auth.ScopeRead, auth.ScopeWrite)
 	reader := createKey(t, a, "audit-reader", models.PermLogsRead)
 
-	const wakeupSecret = "wakeup-token-secret-audit-42"
+	const webhookSecret = "webhook-token-secret-audit-42"
 	if _, text, isErr := callTool(t, s, writer, "update_policy", map[string]any{
 		"default_triage_prompt": "triage everything",
 		"canary_paths":          []string{"/etc/vulnfrog-canary"},
 	}); isErr {
 		t.Fatalf("update_policy error: %s", text)
 	}
-	if _, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name": "audit webhook", "target_type": "agent_webhook", "repeat_mode": "once",
-		"config": map[string]string{"url": "https://hooks.example.com/audit", "token": wakeupSecret},
+	if _, text, isErr := callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"name": "audit webhook", "repeat_mode": "once",
+		"url": "https://hooks.example.com/audit", "signing_secret": webhookSecret,
 	}); isErr {
-		t.Fatalf("upsert_wakeup error: %s", text)
+		t.Fatalf("upsert_webhook error: %s", text)
 	}
-	result, text, isErr := callTool(t, s, writer, "create_enrollment_token", map[string]any{"label": "audit-host"})
+	result, text, isErr := callTool(t, s, writer, "get_agent_install_command", map[string]any{"label": "audit-host", "use_enroll_token": true})
 	if isErr {
-		t.Fatalf("create_enrollment_token error: %s", text)
+		t.Fatalf("get_agent_install_command error: %s", text)
 	}
 	rawToken, _ := result["raw_token"].(string)
 	if rawToken == "" {
-		t.Fatal("create_enrollment_token returned empty raw token")
+		t.Fatal("get_agent_install_command returned empty raw token")
 	}
 	if _, text, isErr := callTool(t, s, writer, "suppress_finding", map[string]any{
 		"fingerprint": finding.Fingerprint, "reason": "accepted risk",
@@ -3915,10 +3359,10 @@ func TestQueryAuditLog(t *testing.T) {
 			t.Errorf("audit event metadata = %+v", event)
 		}
 	}
-	if strings.Contains(text, wakeupSecret) || strings.Contains(text, rawToken) {
+	if strings.Contains(text, webhookSecret) || strings.Contains(text, rawToken) {
 		t.Errorf("audit query leaked a secret: %s", text)
 	}
-	for _, action := range []string{"policy.update", "wakeup.upsert", "enrollment_token.create", "finding.suppress"} {
+	for _, action := range []string{"policy.update", "webhook.create", "enrollment_token.create", "finding.suppress"} {
 		if strings.Count(text, action) < 1 {
 			t.Errorf("audit query missing action %q", action)
 		}
@@ -4160,10 +3604,10 @@ func TestMCPPrompts(t *testing.T) {
 		t.Fatalf("decode prompts/list: %v", err)
 	}
 	want := map[string]int{
-		"onboard_workspace":        1,
-		"add_server":               4,
-		"setup_alerts_and_wakeups": 1,
-		"triage_fleet":             2,
+		"onboard_workspace": 1,
+		"add_server":        4,
+		"setup_webhooks":    1,
+		"triage_fleet":      2,
 	}
 	if len(listing.Prompts) != len(want) {
 		t.Fatalf("prompt count = %d, want %d", len(listing.Prompts), len(want))
@@ -4203,7 +3647,7 @@ func TestMCPPrompts(t *testing.T) {
 		"fapolicyd_policy", "off", "auto", "required",
 		"--enable-logs", "--enable-ebpf", "--canary-path",
 		"env", "role", "region", "owner", "tier",
-		"upsert_alert_channel", "upsert_wakeup", "repeat_mode", "once",
+		"upsert_webhook", "repeat_mode", "once",
 		"default_alert_severity", "critical", "high", "medium", "low",
 		"Optional server-host configuration note", "log_store.retention_days", "VULNFROG_LOG_RETENTION_DAYS", "--log-retention-days",
 		"Read-only safety", "forbidden", "vulnfrog policy set", "vulnfrog enroll command",
@@ -4236,16 +3680,16 @@ func TestMCPPrompts(t *testing.T) {
 		}
 	}
 
-	alerts := getPromptText(t, s, token, "setup_alerts_and_wakeups", map[string]string{"workspace": "ws_demo"})
+	alerts := getPromptText(t, s, token, "setup_webhooks", map[string]string{"workspace": "ws_demo"})
 	for _, needle := range []string{
-		"Workspace: ws_demo", "upsert_alert_channel", "upsert_wakeup",
-		"openclaw", "hermes", "agent_webhook", "repeat_mode", "once",
-		"include_mcp_token", "test_wakeup", "list_wakeups",
+		"Workspace: ws_demo", "upsert_webhook",
+		"native", "compact", "ocsf", "repeat_mode", "once",
+		"include_mcp_token", "test_webhook", "list_webhooks", "list_webhook_deliveries",
 		"default_alert_severity", "critical", "high", "medium", "low",
-		"kev_promoted", "epss_spike",
+		"case.opened", "runtime.alert", "cve.kev",
 	} {
 		if !strings.Contains(alerts, needle) {
-			t.Errorf("setup_alerts_and_wakeups prompt missing %q", needle)
+			t.Errorf("setup_webhooks prompt missing %q", needle)
 		}
 	}
 
@@ -4291,13 +3735,13 @@ func TestInstallCommandRejectsRemotePlaintextHTTP(t *testing.T) {
 			s := NewServer(Options{Store: st, Auth: a, BaseURL: tc.baseURL})
 			token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
 
-			for _, tool := range []string{"get_agent_install_command", "create_enrollment_token"} {
-				_, text, isErr := callTool(t, s, token, tool, map[string]any{"label": "host"})
+			for _, useToken := range []bool{false, true} {
+				_, text, isErr := callTool(t, s, token, "get_agent_install_command", map[string]any{"label": "host", "use_enroll_token": useToken})
 				if isErr != tc.wantErr {
-					t.Fatalf("%s error = %v (%s), want error=%v", tool, isErr, text, tc.wantErr)
+					t.Fatalf("use_enroll_token=%v error = %v (%s), want error=%v", useToken, isErr, text, tc.wantErr)
 				}
 				if tc.wantErr && !strings.Contains(text, "plaintext HTTP") {
-					t.Errorf("%s error = %q, want plaintext HTTP refusal", tool, text)
+					t.Errorf("use_enroll_token=%v error = %q, want plaintext HTTP refusal", useToken, text)
 				}
 			}
 			tokens, err := st.ListEnrollmentTokens(context.Background(), models.DefaultWorkspaceID)
@@ -5250,41 +4694,6 @@ func TestGetHostDetailFullViewerReturnsAllCategories(t *testing.T) {
 	}
 }
 
-func TestUpsertRejectsShortHMACSecrets(t *testing.T) {
-	t.Parallel()
-	s, _, a := newTestServer(t)
-	writer := createKey(t, a, "alerts-writer", models.PermAlertsWrite)
-	strong := strings.Repeat("a", 16)
-
-	_, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"name": "Short webhook", "type": "webhook", "enabled": true,
-		"config": map[string]string{"url": "https://example.com/hook", "secret": "short"},
-	})
-	if !isErr || !strings.Contains(text, "at least 16 bytes") {
-		t.Errorf("short alert secret error = %q, isErr = %v", text, isErr)
-	}
-	if _, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"name": "Strong webhook", "type": "webhook", "enabled": true,
-		"config": map[string]string{"url": "https://example.com/hook", "secret": strong},
-	}); isErr {
-		t.Errorf("strong alert secret error: %s", text)
-	}
-
-	_, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name": "Short wakeup", "target_type": "agent_webhook",
-		"config": map[string]string{"url": "https://hooks.example.com/wake", "secret": "short"},
-	})
-	if !isErr || !strings.Contains(text, "at least 16 bytes") {
-		t.Errorf("short wakeup secret error = %q, isErr = %v", text, isErr)
-	}
-	if _, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name": "Strong wakeup", "target_type": "agent_webhook",
-		"config": map[string]string{"url": "https://hooks.example.com/wake", "secret": strong},
-	}); isErr {
-		t.Errorf("strong wakeup secret error: %s", text)
-	}
-}
-
 func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
 	t.Parallel()
 	ls, err := logstore.NewParquetStore(t.TempDir())
@@ -5294,7 +4703,7 @@ func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
 	s, _, a := newTestServerWithLogStore(t, ls)
 	token := createKey(t, a, "logs-reader", models.AllPermissions()...)
 
-	// Guard exact 38-tool MCP contract.
+	// Guard exact 36-tool MCP contract.
 	listReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
 	listReq.Header.Set("Authorization", "Bearer "+token)
 	listRec := httptest.NewRecorder()
@@ -5310,8 +4719,8 @@ func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 38 {
-		t.Fatalf("MCP tool count = %d, want 38", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 36 {
+		t.Fatalf("MCP tool count = %d, want 36", len(listResp.Result.Tools))
 	}
 
 	ts := time.Date(2025, 4, 1, 10, 0, 0, 0, time.UTC)
@@ -5664,237 +5073,6 @@ func TestUpdatePolicyReconcileUsesPagedService(t *testing.T) {
 	}
 	if complianceFindings == 0 {
 		t.Fatal("reconcile did not persist compliance findings")
-	}
-}
-
-func TestAlertChannelAndWakeupRouteOptionsPreserveAndClear(t *testing.T) {
-	t.Parallel()
-	s, st, a := newTestServer(t)
-	ctx := context.Background()
-	writer := createKey(t, a, "routing-writer", auth.ScopeRead, auth.ScopeWrite)
-
-	result, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"name":             "Routed webhook",
-		"type":             "webhook",
-		"enabled":          true,
-		"min_severity":     "high",
-		"host_tags":        map[string]string{"env": "prod", "role": "web"},
-		"categories":       []string{"cve", "exposure"},
-		"timeout_seconds":  12,
-		"payload_mode":     "compact",
-		"cooldown_minutes": 15,
-		"config":           map[string]string{"url": "https://example.com/hook"},
-	})
-	if isErr {
-		t.Fatalf("upsert_alert_channel route options error: %s", text)
-	}
-	channel := asMap(t, result["channel"])
-	channelID, _ := channel["id"].(string)
-	if channel["payload_mode"] != "compact" || channel["timeout_seconds"] != float64(12) || channel["cooldown_minutes"] != float64(15) {
-		t.Errorf("channel route fields = %+v", channel)
-	}
-	if tags := asMap(t, channel["host_tags"]); tags["env"] != "prod" || tags["role"] != "web" {
-		t.Errorf("channel host_tags = %+v", channel["host_tags"])
-	}
-	if cats := asStrings(t, channel["categories"]); !containsValue(cats, "cve") || !containsValue(cats, "exposure") {
-		t.Errorf("channel categories = %v", cats)
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"id":     channelID,
-		"name":   "Routed webhook v2",
-		"type":   "webhook",
-		"config": map[string]string{"url": "https://example.com/hook"},
-	})
-	if isErr {
-		t.Fatalf("update alert channel error: %s", text)
-	}
-	channel = asMap(t, result["channel"])
-	if channel["enabled"] != true || channel["min_severity"] != "high" ||
-		channel["payload_mode"] != "compact" || channel["timeout_seconds"] != float64(12) || channel["cooldown_minutes"] != float64(15) {
-		t.Errorf("alert update did not preserve fields: %+v", channel)
-	}
-	if tags := asMap(t, channel["host_tags"]); tags["env"] != "prod" {
-		t.Errorf("alert update did not preserve host_tags: %+v", channel["host_tags"])
-	}
-	if cats := asStrings(t, channel["categories"]); !containsValue(cats, "cve") {
-		t.Errorf("alert update did not preserve categories: %v", cats)
-	}
-
-	for name, args := range map[string]map[string]any{
-		"compact on discord": {
-			"name": "Bad compact", "type": "discord", "enabled": true, "payload_mode": "compact",
-			"config": map[string]string{"webhook_url": "https://example.com/hook"},
-		},
-		"invalid category": {
-			"name": "Bad category", "type": "webhook", "enabled": true, "categories": []string{"bogus"},
-			"config": map[string]string{"url": "https://example.com/hook"},
-		},
-		"timeout range": {
-			"name": "Bad timeout", "type": "webhook", "enabled": true, "timeout_seconds": 0,
-			"config": map[string]string{"url": "https://example.com/hook"},
-		},
-		"cooldown range": {
-			"name": "Bad cooldown", "type": "webhook", "enabled": true, "cooldown_minutes": 43201,
-			"config": map[string]string{"url": "https://example.com/hook"},
-		},
-	} {
-		if _, text, isErr := callTool(t, s, writer, "upsert_alert_channel", args); !isErr {
-			t.Errorf("upsert_alert_channel accepted %s: %s", name, text)
-		}
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"id":               channelID,
-		"name":             "Routed webhook v2",
-		"type":             "webhook",
-		"clear_host_tags":  true,
-		"clear_categories": true,
-		"config":           map[string]string{"url": "https://example.com/hook"},
-	})
-	if isErr {
-		t.Fatalf("clear alert route options error: %s", text)
-	}
-	channel = asMap(t, result["channel"])
-	if _, ok := channel["host_tags"]; ok {
-		t.Errorf("clear_host_tags did not clear: %+v", channel["host_tags"])
-	}
-	if _, ok := channel["categories"]; ok {
-		t.Errorf("clear_categories did not clear: %+v", channel["categories"])
-	}
-	result, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"id":               channelID,
-		"name":             "Routed webhook v2",
-		"type":             "webhook",
-		"timeout_seconds":  nil,
-		"payload_mode":     nil,
-		"cooldown_minutes": nil,
-		"config":           map[string]string{"url": "https://example.com/hook"},
-	})
-	if isErr {
-		t.Fatalf("clear alert route scalars error: %s", text)
-	}
-	channel = asMap(t, result["channel"])
-	for _, field := range []string{"timeout_seconds", "payload_mode", "cooldown_minutes"} {
-		if _, ok := channel[field]; ok {
-			t.Errorf("clearing %s left value: %+v", field, channel[field])
-		}
-	}
-	storedChannel, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
-	if err != nil {
-		t.Fatalf("GetAlertChannel: %v", err)
-	}
-	if storedChannel.RouteOptions.HasUpdate() || storedChannel.CooldownMinutes != nil {
-		t.Errorf("stored alert route not cleared: %+v", storedChannel.RouteOptions)
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name":              "Routed wakeup",
-		"target_type":       "agent_webhook",
-		"enabled":           true,
-		"min_severity":      "critical",
-		"events":            []string{"kev_cve", "finding_opened"},
-		"cooldown_minutes":  7,
-		"max_per_hour":      3,
-		"repeat_mode":       "once",
-		"include_mcp_token": true,
-		"host_tags":         map[string]string{"env": "prod"},
-		"categories":        []string{"cve"},
-		"timeout_seconds":   9,
-		"payload_mode":      "compact",
-		"config":            map[string]string{"url": "https://hooks.example.com/wake"},
-	})
-	if isErr {
-		t.Fatalf("upsert_wakeup route options error: %s", text)
-	}
-	wakeup := asMap(t, result["wakeup"])
-	wakeupID, _ := wakeup["id"].(string)
-	if wakeup["host_tags"] == nil || wakeup["payload_mode"] != "compact" || wakeup["timeout_seconds"] != float64(9) {
-		t.Errorf("wakeup route fields = %+v", wakeup)
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"id":          wakeupID,
-		"name":        "Routed wakeup v2",
-		"target_type": "agent_webhook",
-		"config":      map[string]string{"url": "https://hooks.example.com/wake"},
-	})
-	if isErr {
-		t.Fatalf("update wakeup error: %s", text)
-	}
-	wakeup = asMap(t, result["wakeup"])
-	if wakeup["enabled"] != true || wakeup["min_severity"] != "critical" ||
-		wakeup["cooldown_minutes"] != float64(7) || wakeup["max_per_hour"] != float64(3) ||
-		wakeup["repeat_mode"] != "once" || wakeup["include_mcp_token"] != true ||
-		wakeup["payload_mode"] != "compact" || wakeup["timeout_seconds"] != float64(9) {
-		t.Errorf("wakeup update did not preserve fields: %+v", wakeup)
-	}
-	if events := asStrings(t, wakeup["events"]); len(events) != 2 || !containsValue(events, "kev_cve") {
-		t.Errorf("wakeup update events = %v", events)
-	}
-	if tags := asMap(t, wakeup["host_tags"]); tags["env"] != "prod" {
-		t.Errorf("wakeup update host_tags = %+v", wakeup["host_tags"])
-	}
-	if cats := asStrings(t, wakeup["categories"]); !containsValue(cats, "cve") {
-		t.Errorf("wakeup update categories = %v", cats)
-	}
-
-	for name, args := range map[string]map[string]any{
-		"compact on openclaw": {
-			"name": "Bad compact", "target_type": "openclaw", "payload_mode": "compact",
-			"config": map[string]string{"url": "https://hooks.example.com/wake"},
-		},
-		"invalid event": {
-			"name": "Bad event", "target_type": "agent_webhook", "events": []string{"bogus"},
-			"config": map[string]string{"url": "https://hooks.example.com/wake"},
-		},
-		"invalid category": {
-			"name": "Bad category", "target_type": "agent_webhook", "categories": []string{"bogus"},
-			"config": map[string]string{"url": "https://hooks.example.com/wake"},
-		},
-	} {
-		if _, text, isErr := callTool(t, s, writer, "upsert_wakeup", args); !isErr {
-			t.Errorf("upsert_wakeup accepted %s: %s", name, text)
-		}
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"id":                wakeupID,
-		"name":              "Routed wakeup v2",
-		"target_type":       "agent_webhook",
-		"enabled":           false,
-		"min_severity":      "low",
-		"events":            []string{"attack_path"},
-		"cooldown_minutes":  12,
-		"max_per_hour":      4,
-		"repeat_mode":       "cooldown",
-		"include_mcp_token": false,
-		"clear_host_tags":   true,
-		"clear_categories":  true,
-		"timeout_seconds":   nil,
-		"payload_mode":      nil,
-		"config":            map[string]string{"url": "https://hooks.example.com/wake"},
-	})
-	if isErr {
-		t.Fatalf("clear wakeup route options error: %s", text)
-	}
-	wakeup = asMap(t, result["wakeup"])
-	if wakeup["enabled"] != false || wakeup["min_severity"] != "low" ||
-		wakeup["cooldown_minutes"] != float64(12) || wakeup["max_per_hour"] != float64(4) ||
-		wakeup["repeat_mode"] != "cooldown" || wakeup["include_mcp_token"] != false {
-		t.Errorf("wakeup update did not apply fields: %+v", wakeup)
-	}
-	for _, field := range []string{"host_tags", "categories", "timeout_seconds", "payload_mode"} {
-		if _, ok := wakeup[field]; ok {
-			t.Errorf("cleared wakeup %s left value: %+v", field, wakeup[field])
-		}
-	}
-	storedWakeup, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
-	if err != nil {
-		t.Fatalf("GetAgentWakeup: %v", err)
-	}
-	if storedWakeup.RouteOptions.HasUpdate() {
-		t.Errorf("stored wakeup route not cleared: %+v", storedWakeup.RouteOptions)
 	}
 }
 
@@ -6253,19 +5431,11 @@ func (s *mcpRouteProbeStore) upsert(ctx context.Context, call func() error) erro
 	return err
 }
 
-func (s *mcpRouteProbeStore) UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error {
-	return s.upsert(ctx, func() error { return s.Store.UpsertAlertChannel(ctx, ch) })
-}
-
-func (s *mcpRouteProbeStore) UpsertAgentWakeupIfAuthorized(ctx context.Context, w models.AgentWakeup, allow bool) error {
-	return s.upsert(ctx, func() error { return s.Store.UpsertAgentWakeupIfAuthorized(ctx, w, allow) })
-}
-
 func (s *mcpRouteProbeStore) UpsertPolicy(ctx context.Context, policy models.Policy) error {
 	return s.upsert(ctx, func() error { return s.Store.UpsertPolicy(ctx, policy) })
 }
 
-func TestMCPRouteUpdatesStageRecheckOutbox(t *testing.T) {
+func TestMCPPolicyUpdateStagesRecheckOutbox(t *testing.T) {
 	t.Parallel()
 	s, st, a := newTestServer(t)
 	ctx := context.Background()
@@ -6275,200 +5445,42 @@ func TestMCPRouteUpdatesStageRecheckOutbox(t *testing.T) {
 	probe.onEnqueue = func(item models.DeliveryOutboxItem) {
 		staged++
 		var payload struct {
-			TargetKind       string `json:"target_kind"`
-			TargetID         string `json:"target_id"`
 			ExpectedRouteSig string `json:"expected_route_sig"`
 		}
 		if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
 			t.Fatalf("decode staged payload: %v", err)
 		}
-		switch payload.TargetKind {
-		case "alert_channel":
-			ch, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, payload.TargetID)
-			if err != nil || api.AlertRouteSig(*ch) != payload.ExpectedRouteSig {
-				t.Fatalf("alert channel not persisted before staging: err=%v", err)
-			}
-		case "wakeup":
-			w, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, payload.TargetID)
-			if err != nil || api.WakeupRouteSig(*w) != payload.ExpectedRouteSig {
-				t.Fatalf("wakeup not persisted before staging: err=%v", err)
-			}
-		default:
-			p, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
-			if err != nil || api.PolicyRouteSig(*p) != payload.ExpectedRouteSig {
-				t.Fatalf("policy not persisted before staging: err=%v", err)
-			}
+		p, err := st.GetPolicy(ctx, models.DefaultWorkspaceID)
+		if err != nil || api.PolicyRouteSig(*p) != payload.ExpectedRouteSig {
+			t.Fatalf("policy not persisted before staging: err=%v", err)
 		}
 	}
 	s.store = probe
 
-	claimCaseOpened := func() []models.DeliveryOutboxItem {
-		t.Helper()
-		items, err := st.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseOpened}, time.Now().UTC().Add(time.Minute), time.Minute, 20)
-		if err != nil {
-			t.Fatalf("claim case_opened outbox: %v", err)
-		}
-		return items
-	}
-	decodePayload := func(item models.DeliveryOutboxItem) map[string]any {
-		t.Helper()
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
-			t.Fatalf("decode route recheck payload: %v", err)
-		}
-		return payload
-	}
-
-	result, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"name": "route-hook", "type": "webhook", "enabled": true, "min_severity": "high",
-		"config": map[string]string{"url": "https://example.com/hook"},
-	})
-	if isErr {
-		t.Fatalf("create alert channel error: %s", text)
-	}
-	channelID := asMap(t, result["channel"])["id"].(string)
-	if items := claimCaseOpened(); len(items) != 0 {
-		t.Fatalf("alert channel create staged route recheck: %+v", items)
-	}
-	if _, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"id": channelID, "name": "route-hook", "type": "webhook", "enabled": true, "min_severity": "medium",
-		"config": map[string]string{"url": "https://example.com/hook"},
-	}); isErr {
-		t.Fatalf("update alert channel error: %s", text)
-	}
-	items := claimCaseOpened()
-	if len(items) != 1 || items[0].Kind != models.DeliveryKindCaseOpened || !strings.Contains(items[0].DedupeKey, "route_recheck:channel_route:alert_channel:"+channelID) {
-		t.Fatalf("alert channel update outbox = %+v", items)
-	}
-	payload := decodePayload(items[0])
-	if payload["route_recheck"] != true || payload["target_kind"] != "alert_channel" || payload["target_id"] != channelID || payload["expected_route_sig"] == nil || payload["expected_route_sig"] == "" {
-		t.Fatalf("alert channel route recheck payload = %+v", payload)
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name": "route-wakeup", "target_type": "agent_webhook", "min_severity": "high",
-		"config": map[string]string{"url": "https://example.com/wakeup"},
-	})
-	if isErr {
-		t.Fatalf("create wakeup error: %s", text)
-	}
-	wakeupID := asMap(t, result["wakeup"])["id"].(string)
-	if items := claimCaseOpened(); len(items) != 0 {
-		t.Fatalf("wakeup create staged route recheck: %+v", items)
-	}
-	if _, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"id": wakeupID, "name": "route-wakeup", "target_type": "agent_webhook", "min_severity": "critical",
-		"config": map[string]string{"url": "https://example.com/wakeup"},
-	}); isErr {
-		t.Fatalf("update wakeup error: %s", text)
-	}
-	items = claimCaseOpened()
-	if len(items) != 1 || items[0].Kind != models.DeliveryKindCaseOpened || !strings.Contains(items[0].DedupeKey, "route_recheck:wakeup_route:wakeup:"+wakeupID) {
-		t.Fatalf("wakeup update outbox = %+v", items)
-	}
-	payload = decodePayload(items[0])
-	if payload["route_recheck"] != true || payload["target_kind"] != "wakeup" || payload["target_id"] != wakeupID || payload["expected_route_sig"] == nil || payload["expected_route_sig"] == "" {
-		t.Fatalf("wakeup route recheck payload = %+v", payload)
-	}
-
-	if _, text, isErr = callTool(t, s, writer, "update_policy", map[string]any{"min_alert_severity": "critical"}); isErr {
+	if _, text, isErr := callTool(t, s, writer, "update_policy", map[string]any{"min_alert_severity": "critical"}); isErr {
 		t.Fatalf("update policy floor error: %s", text)
 	}
-	items = claimCaseOpened()
+	items, err := st.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseOpened}, time.Now().UTC().Add(time.Minute), time.Minute, 20)
+	if err != nil {
+		t.Fatalf("claim case_opened outbox: %v", err)
+	}
 	if len(items) != 1 || items[0].Kind != models.DeliveryKindCaseOpened || !strings.Contains(items[0].DedupeKey, "route_recheck:policy_floor") {
 		t.Fatalf("policy floor update outbox = %+v", items)
 	}
-	payload = decodePayload(items[0])
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(items[0].PayloadJSON), &payload); err != nil {
+		t.Fatalf("decode route recheck payload: %v", err)
+	}
 	if payload["route_recheck"] != true || payload["expected_route_sig"] == nil || payload["expected_route_sig"] == "" {
 		t.Fatalf("policy floor route recheck payload = %+v", payload)
 	}
-	if staged != 3 {
-		t.Fatalf("staged route recheck count = %d, want 3", staged)
+	if staged != 1 {
+		t.Fatalf("staged route recheck count = %d, want 1", staged)
 	}
 }
 
 func TestMCPRouteRecheckRollbackUsesUncancelledContext(t *testing.T) {
 	t.Parallel()
-	t.Run("alert channel", func(t *testing.T) {
-		t.Parallel()
-		s, st, a := newTestServer(t)
-		probe := &mcpRouteProbeStore{Store: st}
-		s.store = probe
-		ctx := context.Background()
-		writer := createKey(t, a, "rollback-channel-writer", auth.ScopeRead, auth.ScopeWrite)
-		result, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-			"name": "rollback-channel", "type": "webhook", "enabled": true, "min_severity": "high",
-			"config": map[string]string{"url": "https://example.com/hook"},
-		})
-		if isErr {
-			t.Fatalf("create alert channel error: %s", text)
-		}
-		channelID := asMap(t, result["channel"])["id"].(string)
-		reqCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		probe.armRollback(cancel)
-		_, text, isErr = callToolWithContext(t, reqCtx, s, writer, "upsert_alert_channel", map[string]any{
-			"id": channelID, "name": "rollback-channel", "type": "webhook", "min_severity": "critical",
-			"config": map[string]string{"url": "https://example.com/hook"},
-		})
-		if !isErr || !strings.Contains(text, "injected route recheck enqueue failure") {
-			t.Fatalf("update error = %q isError = %v", text, isErr)
-		}
-		probe.mu.Lock()
-		enqueueErr, rollbackErr := probe.enqueueCtxErr, probe.rollbackCtxErr
-		probe.mu.Unlock()
-		if enqueueErr != nil || rollbackErr != nil {
-			t.Fatalf("stage ctx err = %v, rollback ctx err = %v", enqueueErr, rollbackErr)
-		}
-		stored, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
-		if err != nil {
-			t.Fatalf("load alert channel: %v", err)
-		}
-		if stored.MinSeverity != models.SeverityHigh {
-			t.Fatalf("alert channel rollback min_severity = %q, want high", stored.MinSeverity)
-		}
-	})
-
-	t.Run("wakeup", func(t *testing.T) {
-		t.Parallel()
-		s, st, a := newTestServer(t)
-		probe := &mcpRouteProbeStore{Store: st}
-		s.store = probe
-		ctx := context.Background()
-		writer := createKey(t, a, "rollback-wakeup-writer", auth.ScopeRead, auth.ScopeWrite)
-		result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
-			"name": "rollback-wakeup", "target_type": "agent_webhook", "min_severity": "high",
-			"config": map[string]string{"url": "https://example.com/wakeup"},
-		})
-		if isErr {
-			t.Fatalf("create wakeup error: %s", text)
-		}
-		wakeupID := asMap(t, result["wakeup"])["id"].(string)
-		reqCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		probe.armRollback(cancel)
-		_, text, isErr = callToolWithContext(t, reqCtx, s, writer, "upsert_wakeup", map[string]any{
-			"id": wakeupID, "name": "rollback-wakeup", "target_type": "agent_webhook", "min_severity": "critical",
-			"config": map[string]string{"url": "https://example.com/wakeup"},
-		})
-		if !isErr || !strings.Contains(text, "injected route recheck enqueue failure") {
-			t.Fatalf("update error = %q isError = %v", text, isErr)
-		}
-		probe.mu.Lock()
-		enqueueErr, rollbackErr := probe.enqueueCtxErr, probe.rollbackCtxErr
-		probe.mu.Unlock()
-		if enqueueErr != nil || rollbackErr != nil {
-			t.Fatalf("stage ctx err = %v, rollback ctx err = %v", enqueueErr, rollbackErr)
-		}
-		stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
-		if err != nil {
-			t.Fatalf("load wakeup: %v", err)
-		}
-		if stored.MinSeverity != models.SeverityHigh {
-			t.Fatalf("wakeup rollback min_severity = %q, want high", stored.MinSeverity)
-		}
-	})
-
 	t.Run("policy floor", func(t *testing.T) {
 		t.Parallel()
 		s, st, a := newTestServer(t)
@@ -6505,79 +5517,6 @@ func TestMCPRouteRecheckRollbackUsesUncancelledContext(t *testing.T) {
 	})
 }
 
-func TestMCPRouteRecheckRollbackClearsFirstHostTags(t *testing.T) {
-	t.Parallel()
-	t.Run("alert channel", func(t *testing.T) {
-		t.Parallel()
-		s, st, a := newTestServer(t)
-		probe := &mcpRouteProbeStore{Store: st}
-		s.store = probe
-		ctx := context.Background()
-		writer := createKey(t, a, "rollback-channel-tags-writer", auth.ScopeRead, auth.ScopeWrite)
-		result, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-			"name": "rollback-channel-tags", "type": "webhook", "enabled": true, "min_severity": "high",
-			"config": map[string]string{"url": "https://example.com/hook"},
-		})
-		if isErr {
-			t.Fatalf("create alert channel error: %s", text)
-		}
-		channelID := asMap(t, result["channel"])["id"].(string)
-		reqCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		probe.armRollback(cancel)
-		_, text, isErr = callToolWithContext(t, reqCtx, s, writer, "upsert_alert_channel", map[string]any{
-			"id": channelID, "name": "rollback-channel-tags", "type": "webhook", "min_severity": "high",
-			"host_tags": map[string]string{"env": "prod"},
-			"config":    map[string]string{"url": "https://example.com/hook"},
-		})
-		if !isErr || !strings.Contains(text, "injected route recheck enqueue failure") {
-			t.Fatalf("update error = %q isError = %v", text, isErr)
-		}
-		stored, err := st.GetAlertChannel(ctx, models.DefaultWorkspaceID, channelID)
-		if err != nil {
-			t.Fatalf("load alert channel: %v", err)
-		}
-		if len(stored.HostTags) != 0 {
-			t.Fatalf("alert channel rollback host_tags = %+v, want empty", stored.HostTags)
-		}
-	})
-
-	t.Run("wakeup", func(t *testing.T) {
-		t.Parallel()
-		s, st, a := newTestServer(t)
-		probe := &mcpRouteProbeStore{Store: st}
-		s.store = probe
-		ctx := context.Background()
-		writer := createKey(t, a, "rollback-wakeup-tags-writer", auth.ScopeRead, auth.ScopeWrite)
-		result, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
-			"name": "rollback-wakeup-tags", "target_type": "agent_webhook", "min_severity": "high",
-			"config": map[string]string{"url": "https://example.com/wakeup"},
-		})
-		if isErr {
-			t.Fatalf("create wakeup error: %s", text)
-		}
-		wakeupID := asMap(t, result["wakeup"])["id"].(string)
-		reqCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		probe.armRollback(cancel)
-		_, text, isErr = callToolWithContext(t, reqCtx, s, writer, "upsert_wakeup", map[string]any{
-			"id": wakeupID, "name": "rollback-wakeup-tags", "target_type": "agent_webhook", "min_severity": "high",
-			"host_tags": map[string]string{"env": "prod"},
-			"config":    map[string]string{"url": "https://example.com/wakeup"},
-		})
-		if !isErr || !strings.Contains(text, "injected route recheck enqueue failure") {
-			t.Fatalf("update error = %q isError = %v", text, isErr)
-		}
-		stored, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, wakeupID)
-		if err != nil {
-			t.Fatalf("load wakeup: %v", err)
-		}
-		if len(stored.HostTags) != 0 {
-			t.Fatalf("wakeup rollback host_tags = %+v, want empty", stored.HostTags)
-		}
-	})
-}
-
 func TestMCPToolsSchemaNullableClearingAndScanGateMerging(t *testing.T) {
 	t.Parallel()
 	s, st, a := newTestServer(t)
@@ -6605,11 +5544,17 @@ func TestMCPToolsSchemaNullableClearingAndScanGateMerging(t *testing.T) {
 		"ssh_failed_threshold": true, "ssh_quiet_hours": true, "max_suppression_hours": true,
 		"notification_max_attempts": true, "notification_retry_seconds": true,
 		"verification_freshness_minutes": true, "host_tags": true, "categories": true,
-		"cooldown_minutes": true, "timeout_seconds": true, "payload_mode": true,
+		"route_options": true, "timeout_seconds": true, "payload_mode": true,
 	}
 	found := map[string]bool{}
 	for _, tool := range listing.Tools {
 		props, _ := tool.InputSchema["properties"].(map[string]any)
+		if tool.Name == "upsert_webhook" {
+			route := asMap(t, props["route_options"])
+			for name, prop := range asMap(t, route["properties"]) {
+				props[name] = prop
+			}
+		}
 		for name, raw := range props {
 			if !nullableProps[name] {
 				continue

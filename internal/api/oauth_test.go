@@ -27,7 +27,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -2143,7 +2142,6 @@ func newOIDCTestEnv(t *testing.T, mutate func(*auth.OIDCConfig)) *oidcTestEnv {
 		Store:              st,
 		Auth:               a,
 		Analyzer:           analyzer.New(nil),
-		Alerts:             alerts.NewRouter(st, nil),
 		BaseURL:            "",
 		LogStore:           logStore,
 		OIDC:               oidcClient,
@@ -2833,7 +2831,6 @@ func TestOAuthRefreshRotationFailureReturns500AndKeepsOldTokenUsable(t *testing.
 		Store:              wrapped,
 		Auth:               a,
 		Analyzer:           analyzer.New(nil),
-		Alerts:             alerts.NewRouter(wrapped, nil),
 		BaseURL:            "http://hub.test",
 		DisableRateLimit:   true,
 		AllowHTTPBootstrap: true,
@@ -2908,7 +2905,6 @@ func newOAuthCapEnv(t *testing.T, maxDynamicClients int) *oauthCapEnv {
 		Store:                  st,
 		Auth:                   a,
 		Analyzer:               analyzer.New(nil),
-		Alerts:                 alerts.NewRouter(st, nil),
 		BaseURL:                "http://hub.test",
 		DisableRateLimit:       true,
 		AllowHTTPBootstrap:     true,
@@ -3386,7 +3382,6 @@ func TestOAuthDeviceExchangeDBFailureReturns500AndAllowsRetry(t *testing.T) {
 		Store:              wrapped,
 		Auth:               a,
 		Analyzer:           analyzer.New(nil),
-		Alerts:             alerts.NewRouter(wrapped, nil),
 		BaseURL:            "http://hub.test",
 		DisableRateLimit:   true,
 		AllowHTTPBootstrap: true,

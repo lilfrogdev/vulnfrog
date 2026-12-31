@@ -18,7 +18,6 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -27,7 +26,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
 type flakeyLogStore struct {
@@ -149,7 +148,7 @@ func readOutboxPayloads(t *testing.T, dbPath string) []string {
 	return out
 }
 
-func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
+func TestDeliveryOutboxWebhooksAuditAndHealth(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
@@ -160,50 +159,52 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	}
 	flakeyLogs := &flakeyLogStore{LogStore: parquetStore}
 
-	var alertFail atomic.Bool
-	alertFail.Store(true)
-	var alertDelivered atomic.Int32
-	alertSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if alertFail.Load() {
+	var findingFail atomic.Bool
+	findingFail.Store(true)
+	var findingDelivered atomic.Int32
+	findingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if findingFail.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		alertDelivered.Add(1)
+		findingDelivered.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer alertSrv.Close()
+	defer findingSrv.Close()
 
-	var wakeupFail atomic.Bool
-	wakeupFail.Store(true)
-	var wakeupMu sync.Mutex
-	var wakeupKeys []string
-	wakeupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.ReadAll(r.Body)
-		wakeupMu.Lock()
-		wakeupKeys = append(wakeupKeys, r.Header.Get("Idempotency-Key"))
-		wakeupMu.Unlock()
-		if wakeupFail.Load() {
+	var webhookFail atomic.Bool
+	webhookFail.Store(true)
+	var keysMu sync.Mutex
+	var keys []string
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload webhooks.NativePayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode case delivery: %v", err)
+		}
+		key := r.Header.Get("Idempotency-Key")
+		if key == "" || key != payload.DeliveryID || key != r.Header.Get(webhooks.HeaderDeliveryID) {
+			t.Errorf("webhook idempotency key %q does not identify delivery %q", key, payload.DeliveryID)
+		}
+		keysMu.Lock()
+		keys = append(keys, key)
+		keysMu.Unlock()
+		if webhookFail.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"wake_ok"}`)
+		_, _ = io.WriteString(w, `{"id":"webhook_ok"}`)
 	}))
-	defer wakeupSrv.Close()
+	defer webhookSrv.Close()
 
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
-	router := alerts.NewRouter(st, httpClient)
-	dispatcher := wakeups.NewDispatcher(st, a, httpClient)
-	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-		t.Fatalf("set canonical base URL: %v", err)
-	}
+	dispatcher := webhooks.NewDispatcher(st, a, httpClient)
 	server := api.NewServer(api.Options{
 		Store:                st,
 		Auth:                 a,
 		Analyzer:             analyzer.New(nil),
-		Alerts:               router,
-		Wakeups:              dispatcher,
+		Webhooks:             dispatcher,
 		LogStore:             flakeyLogs,
 		BaseURL:              "http://hub.test",
 		DisableRateLimit:     true,
@@ -213,9 +214,6 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	})
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
-	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-		t.Fatalf("set canonical base URL: %v", err)
-	}
 
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -225,42 +223,40 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	env.setupAdmin()
 
 	const (
-		alertSecret  = "super-secret-alert-hmac-123456"
-		wakeupSecret = "super-secret-wakeup-hmac-654321"
-		wakeupToken  = "super-secret-wakeup-bearer-999"
+		findingSecret = "super-secret-finding-hmac-123456"
+		webhookSecret = "super-secret-webhook-hmac-654321"
+		webhookToken  = "super-secret-webhook-bearer-999"
 	)
 	ws := models.DefaultWorkspaceID
 	now := time.Now().UTC()
-	if err := st.UpsertAlertChannel(ctx, models.AlertChannel{
-		ID:          "ch_outbox",
-		WorkspaceID: ws,
-		Name:        "Webhook",
-		Type:        models.AlertChannelWebhook,
-		Enabled:     true,
-		MinSeverity: models.SeverityHigh,
-		Config:      map[string]string{"url": alertSrv.URL + "/hook?token=" + alertSecret, "secret": alertSecret},
-		CreatedAt:   now,
-		UpdatedAt:   now,
+	if err := st.UpsertWebhook(ctx, models.Webhook{
+		ID:            "whk_finding",
+		WorkspaceID:   ws,
+		Name:          "Finding Webhook",
+		Events:        []string{models.WebhookEventFindingCritical},
+		Enabled:       true,
+		MinSeverity:   models.SeverityHigh,
+		URL:           findingSrv.URL + "/hook?token=" + findingSecret,
+		SigningSecret: findingSecret,
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}); err != nil {
-		t.Fatalf("UpsertAlertChannel: %v", err)
+		t.Fatalf("UpsertWebhook: %v", err)
 	}
-	if err := st.UpsertAgentWakeup(ctx, models.AgentWakeup{
-		ID:          "wk_outbox",
-		WorkspaceID: ws,
-		Name:        "Triage Webhook",
-		TargetType:  models.WakeupTargetAgentWebhook,
-		Enabled:     true,
-		MinSeverity: models.SeverityHigh,
-		Events:      []string{models.WakeupEventFindingOpened},
-		Config: map[string]string{
-			"url":        wakeupSrv.URL + "/wake",
-			"auth_token": wakeupToken,
-			"secret":     wakeupSecret,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
+	if err := st.UpsertWebhook(ctx, models.Webhook{
+		ID:            "whk_outbox",
+		WorkspaceID:   ws,
+		Name:          "Triage Webhook",
+		Enabled:       true,
+		MinSeverity:   models.SeverityHigh,
+		Events:        []string{models.WebhookEventCaseOpened},
+		URL:           webhookSrv.URL + "/case",
+		Headers:       map[string]string{"Authorization": "Bearer " + webhookToken},
+		SigningSecret: webhookSecret,
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}); err != nil {
-		t.Fatalf("UpsertAgentWakeup: %v", err)
+		t.Fatalf("UpsertWebhook: %v", err)
 	}
 
 	host := models.Host{ID: "hst_1", WorkspaceID: ws, Hostname: "web-01", Status: models.HostStatusOnline}
@@ -279,9 +275,14 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 
 	seedOutboxActiveCase(t, st, host, finding)
 
-	// 1. Trigger alert + wakeup failures and audit append failure to populate delivery_outbox.
+	// Fail both webhook receivers and the audit store.
 	flakeyLogs.failAppend.Store(true)
-	router.DispatchFindings(ctx, ws, host, []models.Finding{finding}, models.DefaultPolicy(ws), "http://hub.test")
+	c, err := st.GetCase(ctx, ws, "cas_outbox_"+host.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatcher.DispatchCaseEvent(ctx, ws, models.WebhookEventCaseOpened, host, *c, []models.Finding{finding}, nil, "http://hub.test")
+	finding.ID = "fnd_unassociated"
 	dispatcher.DispatchFindings(ctx, ws, host, []models.Finding{finding}, "http://hub.test")
 	var wsResp map[string]any
 	resp := env.request(http.MethodPost, "/api/v1/workspaces", map[string]string{"name": "Outbox Audit WS"}, "", &wsResp)
@@ -290,10 +291,10 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	// Outbox payloads must never store destination secrets or bearer tokens.
 	payloads := readOutboxPayloads(t, dbPath)
 	if len(payloads) < 3 {
-		t.Fatalf("expected >= 3 outbox rows (alert, wakeup, audit), got %d", len(payloads))
+		t.Fatalf("expected >= 3 outbox rows (finding, case, audit), got %d", len(payloads))
 	}
 	for _, raw := range payloads {
-		for _, forbidden := range []string{alertSecret, wakeupSecret, wakeupToken, "vf_secret_should_not_leak"} {
+		for _, forbidden := range []string{findingSecret, webhookSecret, webhookToken, "vf_secret_should_not_leak"} {
 			if strings.Contains(raw, forbidden) {
 				t.Fatalf("outbox payload leaked secret %q: %s", forbidden, raw)
 			}
@@ -307,23 +308,22 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 		t.Fatalf("health outbox_pending = %d, want >= 3", got)
 	}
 
-	// 2. Recover downstream receivers & log store, drain outbox, verify stable wakeup Idempotency-Key.
-	alertFail.Store(false)
-	wakeupFail.Store(false)
+	// Recover both receivers and the log store, then drain the outbox.
+	findingFail.Store(false)
+	webhookFail.Store(false)
 	flakeyLogs.failAppend.Store(false)
 	makeOutboxDue(t, dbPath)
 	if processed := server.ProcessDeliveryOutboxOnce(ctx); processed < 3 {
 		t.Fatalf("ProcessDeliveryOutboxOnce processed %d, want >= 3", processed)
 	}
-	if alertDelivered.Load() != 1 {
-		t.Fatalf("alertDelivered = %d, want 1", alertDelivered.Load())
+	if findingDelivered.Load() != 1 {
+		t.Fatalf("findingDelivered = %d, want 1", findingDelivered.Load())
 	}
-	wakeupMu.Lock()
-	keys := append([]string(nil), wakeupKeys...)
-	wakeupMu.Unlock()
-	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
-		t.Fatalf("wakeup retry must reuse Idempotency-Key, got %v", keys)
+	keysMu.Lock()
+	if len(keys) != 2 || keys[0] != keys[1] {
+		t.Errorf("case webhook keys = %q, want the same key on the first attempt and retry", keys)
 	}
+	keysMu.Unlock()
 
 	var auditRes models.LogQueryResult
 	resp = env.request(http.MethodGet, "/api/v1/audit?action=workspace.create", nil, "", &auditRes)
@@ -341,8 +341,8 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	if _, err := st.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
 		ID:            "dlv_dead",
 		WorkspaceID:   ws,
-		Kind:          models.DeliveryKindAlert,
-		DedupeKey:     "alert:dead:1",
+		Kind:          models.DeliveryKindWebhook,
+		DedupeKey:     "webhook:dead:1",
 		PayloadJSON:   `{invalid-json`,
 		MaxAttempts:   1,
 		NextAttemptAt: now.Add(-time.Minute),
@@ -356,23 +356,28 @@ func TestDeliveryOutboxAlertWakeupAuditAndHealth(t *testing.T) {
 	if got := int(health["outbox_dead_letter"].(float64)); got != 1 {
 		t.Fatalf("health outbox_dead_letter = %d, want 1", got)
 	}
+
+	if _, err := st.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+		WorkspaceID: ws, Kind: "unsupported", DedupeKey: "unsupported:1", PayloadJSON: `{}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if processed := server.ProcessDeliveryOutboxOnce(ctx); processed != 0 {
+		t.Fatalf("worker with audit enabled claimed %d unsupported deliveries", processed)
+	}
 }
 
-func newWakeupOutboxEnv(t *testing.T) (*testEnv, *api.Server, string) {
+func newWebhookOutboxEnv(t *testing.T, httpClient *http.Client) (*testEnv, *api.Server, string) {
 	t.Helper()
 	st, dbPath := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
 
-	httpClient := &http.Client{Timeout: 5 * time.Second}
 	a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
-	dispatcher := wakeups.NewDispatcher(st, a, httpClient)
-	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-		t.Fatalf("set canonical base URL: %v", err)
-	}
+	dispatcher := webhooks.NewDispatcher(st, a, httpClient)
 	server := api.NewServer(api.Options{
 		Store:                st,
 		Auth:                 a,
 		Analyzer:             analyzer.New(nil),
-		Wakeups:              dispatcher,
+		Webhooks:             dispatcher,
 		BaseURL:              "http://hub.test",
 		DisableRateLimit:     true,
 		DisableOutboxWorkers: true,
@@ -396,26 +401,23 @@ func newWakeupOutboxEnv(t *testing.T) (*testEnv, *api.Server, string) {
 	return env, server, dbPath
 }
 
-func wakeupOutboxPayload(t *testing.T, wakeupID, eventID, baseURL string) string {
+func webhookOutboxPayload(t *testing.T, webhookID, eventID, baseURL string) string {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{
-		"wakeup_id": wakeupID,
-		"event_id":  eventID,
-		"trigger":   models.WakeupEventFindingOpened,
-		"base_url":  baseURL,
-		"host":      map[string]any{"id": "hst_outbox", "hostname": "web-01"},
-		"finding": map[string]any{
-			"id":          "fnd_outbox",
-			"fingerprint": "fp-outbox-1",
-			"severity":    "high",
-			"category":    "exposure",
-			"title":       "Outbox wakeup",
-			"description": "desc",
-		},
-		"first_seen_at": time.Now().UTC(),
+	raw, err := json.Marshal(webhooks.WebhookOutboxPayload{
+		WebhookID:   webhookID,
+		DeliveryID:  eventID,
+		EventType:   models.WebhookEventCaseOpened,
+		BaseURL:     baseURL,
+		HostID:      "hst_outbox",
+		CaseID:      "cas_outbox_hst_outbox",
+		FindingID:   "fnd_outbox",
+		Fingerprint: "fp-outbox-1",
+		Severity:    models.SeverityHigh,
+		Title:       "Outbox webhook",
+		FirstSeenAt: time.Now().UTC(),
 	})
 	if err != nil {
-		t.Fatalf("encode wakeup outbox payload: %v", err)
+		t.Fatalf("encode webhook outbox payload: %v", err)
 	}
 	return string(raw)
 }
@@ -434,39 +436,41 @@ func countOAuthTokens(t *testing.T, dbPath string) int {
 	return n
 }
 
-func TestWakeupOutboxDeadLetterAndTransientRetry(t *testing.T) {
+func TestWebhookOutboxDeadLetterAndTransientRetry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("revoked delegator dead letters without HTTP or minted tokens", func(t *testing.T) {
 		t.Parallel()
 		var requests atomic.Int32
-		wakeupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webhookSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
 			w.WriteHeader(http.StatusOK)
 		}))
-		defer wakeupSrv.Close()
-		env, server, dbPath := newWakeupOutboxEnv(t)
+		defer webhookSrv.Close()
+		env, server, dbPath := newWebhookOutboxEnv(t, webhookSrv.Client())
 
 		delegatorPerms := append(models.ReadOnlyPermissions(), models.PermAlertsWrite)
-		role := env.createRole(t, models.DefaultWorkspaceID, "wakeup-delegator", delegatorPerms)
+		role := env.createRole(t, models.DefaultWorkspaceID, "webhook-delegator", delegatorPerms)
 		userClient, userID := env.seedWorkspaceUser(t, models.DefaultWorkspaceID, "delegator@example.com", role.Name)
-		var created wakeupResponse
-		resp := env.wsRequest(userClient, http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("revoked-delegator", true, wakeupSrv.URL), "", "", &created)
+		var created webhookResponse
+		resp := env.wsRequest(userClient, http.MethodPost, "/api/v1/webhooks", map[string]any{
+			"name": "revoked-delegator", "include_mcp_token": true, "url": webhookSrv.URL,
+		}, "", "", &created)
 		requireStatus(t, resp, http.StatusCreated)
 		resp = env.request(http.MethodDelete, "/api/v1/members/"+userID, nil, "", nil)
 		requireStatus(t, resp, http.StatusOK)
 
 		if _, err := env.store.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
-			ID:            "dlv_wakeup_dead",
+			ID:            "dlv_webhook_dead",
 			WorkspaceID:   models.DefaultWorkspaceID,
-			Kind:          models.DeliveryKindWakeup,
-			DedupeKey:     "wakeup:dead:1",
-			PayloadJSON:   wakeupOutboxPayload(t, created.Wakeup.ID, "evt_dead", "https://hub.test"),
+			Kind:          models.DeliveryKindCaseWebhook,
+			DedupeKey:     "webhook:dead:1",
+			PayloadJSON:   webhookOutboxPayload(t, created.Webhook.ID, "evt_dead", "https://hub.test"),
 			MaxAttempts:   5,
 			NextAttemptAt: time.Now().UTC().Add(-time.Minute),
 		}); err != nil {
-			t.Fatalf("enqueue wakeup dead-letter item: %v", err)
+			t.Fatalf("enqueue webhook dead-letter item: %v", err)
 		}
 		if processed := server.ProcessDeliveryOutboxOnce(ctx); processed != 1 {
 			t.Fatalf("ProcessDeliveryOutboxOnce processed %d, want 1", processed)
@@ -483,43 +487,45 @@ func TestWakeupOutboxDeadLetterAndTransientRetry(t *testing.T) {
 			t.Fatalf("dead letters = %+v, err=%v, want 1 item with 1 attempt", dead, err)
 		}
 		if requests.Load() != 0 {
-			t.Fatalf("revoked wakeup made %d HTTP request(s), want 0", requests.Load())
+			t.Fatalf("revoked webhook made %d HTTP request(s), want 0", requests.Load())
 		}
 		if n := countOAuthTokens(t, dbPath); n != 0 {
-			t.Fatalf("revoked wakeup minted %d token(s), want 0", n)
+			t.Fatalf("revoked webhook minted %d token(s), want 0", n)
 		}
 	})
 
 	t.Run("transient HTTP 500 stays pending for retry", func(t *testing.T) {
 		t.Parallel()
 		var requests atomic.Int32
-		wakeupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webhookSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
 			_, _ = io.ReadAll(r.Body)
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
-		defer wakeupSrv.Close()
-		env, server, _ := newWakeupOutboxEnv(t)
+		defer webhookSrv.Close()
+		env, server, _ := newWebhookOutboxEnv(t, webhookSrv.Client())
 
-		var created wakeupResponse
-		resp := env.request(http.MethodPost, "/api/v1/wakeups", wakeupRequestForTest("transient", true, wakeupSrv.URL), "", &created)
+		var created webhookResponse
+		resp := env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+			"name": "transient", "include_mcp_token": true, "url": webhookSrv.URL,
+		}, "", &created)
 		requireStatus(t, resp, http.StatusCreated)
 		if _, err := env.store.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
-			ID:            "dlv_wakeup_retry",
+			ID:            "dlv_webhook_retry",
 			WorkspaceID:   models.DefaultWorkspaceID,
-			Kind:          models.DeliveryKindWakeup,
-			DedupeKey:     "wakeup:retry:1",
-			PayloadJSON:   wakeupOutboxPayload(t, created.Wakeup.ID, "evt_retry", "https://hub.test"),
+			Kind:          models.DeliveryKindCaseWebhook,
+			DedupeKey:     "webhook:retry:1",
+			PayloadJSON:   webhookOutboxPayload(t, created.Webhook.ID, "evt_retry", "https://hub.test"),
 			MaxAttempts:   5,
 			NextAttemptAt: time.Now().UTC().Add(-time.Minute),
 		}); err != nil {
-			t.Fatalf("enqueue wakeup retry item: %v", err)
+			t.Fatalf("enqueue webhook retry item: %v", err)
 		}
 		if processed := server.ProcessDeliveryOutboxOnce(ctx); processed != 1 {
 			t.Fatalf("ProcessDeliveryOutboxOnce processed %d, want 1", processed)
 		}
 		if requests.Load() != 1 {
-			t.Fatalf("wakeup HTTP requests = %d, want 1", requests.Load())
+			t.Fatalf("webhook HTTP requests = %d, want 1", requests.Load())
 		}
 		stats, err := env.store.DeliveryOutboxStats(ctx, models.DefaultWorkspaceID)
 		if err != nil {

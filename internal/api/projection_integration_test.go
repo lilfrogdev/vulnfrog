@@ -60,15 +60,15 @@ func newProjectionTestEnv(t *testing.T, reg *metrics.Registry) *projectionTestEn
 
 	wakeSrv, wakeRec := newRequestRecorder(t)
 	env.wakeRec = wakeRec
-	resp := env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
+	resp := env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
 		"name":              "projection-agent",
-		"target_type":       "agent_webhook",
+		"events":            []string{models.WebhookEventCaseOpened},
 		"enabled":           true,
 		"min_severity":      "info",
 		"cooldown_minutes":  0,
 		"max_per_hour":      0,
 		"include_mcp_token": true,
-		"config":            map[string]string{"url": wakeSrv.URL},
+		"url":               wakeSrv.URL,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusCreated)
 
@@ -115,7 +115,7 @@ func newProjectionTestEnv(t *testing.T, reg *metrics.Registry) *projectionTestEn
 		return false
 	})
 	if caseToken == "" {
-		t.Fatal("wakeup did not deliver a case-scoped token")
+		t.Fatal("webhook did not deliver a case-scoped token")
 	}
 	c := env.findPackageCase("", "openssl")
 	return &projectionTestEnv{

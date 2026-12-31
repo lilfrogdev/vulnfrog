@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -23,6 +22,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
 type streamNoNotifyStore struct{ store.Store }
@@ -1139,7 +1139,7 @@ func TestStreamNoGzipAndRollingWriteDeadline(t *testing.T) {
 			Store:                  st,
 			Auth:                   a,
 			Analyzer:               analyzer.New(nil),
-			Alerts:                 alerts.NewRouter(st, nil),
+			Webhooks:               webhooks.NewDispatcher(st, a, nil),
 			BaseURL:                "http://hub.test",
 			MCPHandler:             s,
 			DisableRateLimit:       true,

@@ -43,11 +43,6 @@ type S3LogStoreConfig struct {
 	PassBudget        time.Duration `yaml:"pass_budget"`
 }
 
-type ClickHouseLogStoreConfig struct {
-	Timeout       time.Duration `yaml:"timeout"`
-	MaxInsertRows int           `yaml:"max_insert_rows"`
-}
-
 type hubOperationsYAML struct {
 	AutoCloseVerifiedCases yaml.Node     `yaml:"auto_close_verified_cases"`
 	StaleSnapshotThreshold yaml.Node     `yaml:"stale_snapshot_threshold"`
@@ -88,11 +83,6 @@ type s3LogStoreYAML struct {
 	PassBudget        yaml.Node `yaml:"pass_budget"`
 }
 
-type clickHouseLogStoreYAML struct {
-	Timeout       yaml.Node `yaml:"timeout"`
-	MaxInsertRows yaml.Node `yaml:"max_insert_rows"`
-}
-
 func (c HubConfig) EffectiveHistoryRetentionDays() int {
 	if c.Retention.HistoryDays != nil {
 		return *c.Retention.HistoryDays
@@ -130,7 +120,6 @@ var operationsIntBounds = []intBound{
 	{"log_store.parquet.compact_batch_mib", "VULNFROG_PARQUET_COMPACT_BATCH_MIB", 1, 128, func(c *HubConfig) *int { return &c.LogStore.Parquet.CompactBatchMiB }},
 	{"log_store.s3.upload_concurrency", "VULNFROG_S3_UPLOAD_CONCURRENCY", 1, 16, func(c *HubConfig) *int { return &c.LogStore.S3.UploadConcurrency }},
 	{"log_store.s3.uploads_per_pass", "VULNFROG_S3_UPLOADS_PER_PASS", 1, 256, func(c *HubConfig) *int { return &c.LogStore.S3.UploadsPerPass }},
-	{"log_store.clickhouse.max_insert_rows", "VULNFROG_CLICKHOUSE_MAX_INSERT_ROWS", 0, 10000, func(c *HubConfig) *int { return &c.LogStore.ClickHouse.MaxInsertRows }},
 }
 
 var operationsDurationBounds = []durationBound{
@@ -141,7 +130,6 @@ var operationsDurationBounds = []durationBound{
 	{"log_store.s3.timeout", "VULNFROG_S3_TIMEOUT", 5 * time.Second, 120 * time.Second, func(c *HubConfig) *time.Duration { return &c.LogStore.S3.Timeout }},
 	{"log_store.s3.reconcile_interval", "VULNFROG_S3_RECONCILE_INTERVAL", 5 * time.Second, 300 * time.Second, func(c *HubConfig) *time.Duration { return &c.LogStore.S3.ReconcileInterval }},
 	{"log_store.s3.pass_budget", "VULNFROG_S3_PASS_BUDGET", time.Second, 60 * time.Second, func(c *HubConfig) *time.Duration { return &c.LogStore.S3.PassBudget }},
-	{"log_store.clickhouse.timeout", "VULNFROG_CLICKHOUSE_TIMEOUT", 5 * time.Second, 120 * time.Second, func(c *HubConfig) *time.Duration { return &c.LogStore.ClickHouse.Timeout }},
 }
 
 func (c HubConfig) ValidateOperations() error {
@@ -259,8 +247,6 @@ func mergeLogStoreTuningYAML(dst *LogStoreConfig, src logStoreYAML) error {
 		assignYAML(src.S3.UploadConcurrency, "server: log_store.s3.upload_concurrency", &dst.S3.UploadConcurrency, parseInt),
 		assignYAML(src.S3.UploadsPerPass, "server: log_store.s3.uploads_per_pass", &dst.S3.UploadsPerPass, parseInt),
 		assignYAML(src.S3.PassBudget, "server: log_store.s3.pass_budget", &dst.S3.PassBudget, time.ParseDuration),
-		assignYAML(src.ClickHouse.Timeout, "server: log_store.clickhouse.timeout", &dst.ClickHouse.Timeout, time.ParseDuration),
-		assignYAML(src.ClickHouse.MaxInsertRows, "server: log_store.clickhouse.max_insert_rows", &dst.ClickHouse.MaxInsertRows, parseInt),
 	)
 }
 

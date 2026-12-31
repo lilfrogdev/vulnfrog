@@ -19,22 +19,17 @@ import (
 )
 
 type LogStoreConfig struct {
-	Driver             string                   `yaml:"driver"`
-	Dir                string                   `yaml:"dir"`
-	RetentionDays      int                      `yaml:"retention_days"`
-	ClickHouseURL      string                   `yaml:"clickhouse_url"`
-	ClickHouseDB       string                   `yaml:"clickhouse_db"`
-	ClickHouseUser     string                   `yaml:"clickhouse_user"`
-	ClickHousePassword string                   `yaml:"clickhouse_password"`
-	S3Endpoint         string                   `yaml:"s3_endpoint"`
-	S3Region           string                   `yaml:"s3_region"`
-	S3Bucket           string                   `yaml:"s3_bucket"`
-	S3Prefix           string                   `yaml:"s3_prefix"`
-	S3AccessKey        string                   `yaml:"s3_access_key"`
-	S3SecretKey        string                   `yaml:"s3_secret_key"`
-	Parquet            ParquetLogStoreConfig    `yaml:"parquet"`
-	S3                 S3LogStoreConfig         `yaml:"s3"`
-	ClickHouse         ClickHouseLogStoreConfig `yaml:"clickhouse"`
+	Driver        string                `yaml:"driver"`
+	Dir           string                `yaml:"dir"`
+	RetentionDays int                   `yaml:"retention_days"`
+	S3Endpoint    string                `yaml:"s3_endpoint"`
+	S3Region      string                `yaml:"s3_region"`
+	S3Bucket      string                `yaml:"s3_bucket"`
+	S3Prefix      string                `yaml:"s3_prefix"`
+	S3AccessKey   string                `yaml:"s3_access_key"`
+	S3SecretKey   string                `yaml:"s3_secret_key"`
+	Parquet       ParquetLogStoreConfig `yaml:"parquet"`
+	S3            S3LogStoreConfig      `yaml:"s3"`
 }
 
 type RateLimitTierConfig struct {
@@ -223,22 +218,17 @@ type oidcYAML struct {
 }
 
 type logStoreYAML struct {
-	Driver             string                 `yaml:"driver"`
-	Dir                string                 `yaml:"dir"`
-	RetentionDays      yaml.Node              `yaml:"retention_days"`
-	ClickHouseURL      string                 `yaml:"clickhouse_url"`
-	ClickHouseDB       string                 `yaml:"clickhouse_db"`
-	ClickHouseUser     string                 `yaml:"clickhouse_user"`
-	ClickHousePassword string                 `yaml:"clickhouse_password"`
-	S3Endpoint         string                 `yaml:"s3_endpoint"`
-	S3Region           string                 `yaml:"s3_region"`
-	S3Bucket           string                 `yaml:"s3_bucket"`
-	S3Prefix           string                 `yaml:"s3_prefix"`
-	S3AccessKey        string                 `yaml:"s3_access_key"`
-	S3SecretKey        string                 `yaml:"s3_secret_key"`
-	Parquet            parquetLogStoreYAML    `yaml:"parquet"`
-	S3                 s3LogStoreYAML         `yaml:"s3"`
-	ClickHouse         clickHouseLogStoreYAML `yaml:"clickhouse"`
+	Driver        string              `yaml:"driver"`
+	Dir           string              `yaml:"dir"`
+	RetentionDays yaml.Node           `yaml:"retention_days"`
+	S3Endpoint    string              `yaml:"s3_endpoint"`
+	S3Region      string              `yaml:"s3_region"`
+	S3Bucket      string              `yaml:"s3_bucket"`
+	S3Prefix      string              `yaml:"s3_prefix"`
+	S3AccessKey   string              `yaml:"s3_access_key"`
+	S3SecretKey   string              `yaml:"s3_secret_key"`
+	Parquet       parquetLogStoreYAML `yaml:"parquet"`
+	S3            s3LogStoreYAML      `yaml:"s3"`
 }
 
 func DefaultHubConfig() HubConfig {
@@ -277,9 +267,6 @@ func DefaultHubConfig() HubConfig {
 				UploadConcurrency: 4,
 				UploadsPerPass:    32,
 				PassBudget:        5 * time.Second,
-			},
-			ClickHouse: ClickHouseLogStoreConfig{
-				Timeout: 30 * time.Second,
 			},
 		},
 		TLS: TLSConfig{
@@ -743,18 +730,6 @@ func mergeLogStore(dst *HubConfig, src logStoreYAML) error {
 	if src.Dir != "" {
 		dst.LogStore.Dir = src.Dir
 	}
-	if src.ClickHouseURL != "" {
-		dst.LogStore.ClickHouseURL = src.ClickHouseURL
-	}
-	if src.ClickHouseDB != "" {
-		dst.LogStore.ClickHouseDB = src.ClickHouseDB
-	}
-	if src.ClickHouseUser != "" {
-		dst.LogStore.ClickHouseUser = src.ClickHouseUser
-	}
-	if src.ClickHousePassword != "" {
-		dst.LogStore.ClickHousePassword = src.ClickHousePassword
-	}
 	if src.S3Endpoint != "" {
 		dst.LogStore.S3Endpoint = src.S3Endpoint
 	}
@@ -809,10 +784,6 @@ func expandHubConfig(cfg *HubConfig) {
 
 	cfg.LogStore.Driver = ExpandEnvVars(cfg.LogStore.Driver)
 	cfg.LogStore.Dir = ExpandEnvVars(cfg.LogStore.Dir)
-	cfg.LogStore.ClickHouseURL = ExpandEnvVars(cfg.LogStore.ClickHouseURL)
-	cfg.LogStore.ClickHouseDB = ExpandEnvVars(cfg.LogStore.ClickHouseDB)
-	cfg.LogStore.ClickHouseUser = ExpandEnvVars(cfg.LogStore.ClickHouseUser)
-	cfg.LogStore.ClickHousePassword = ExpandEnvVars(cfg.LogStore.ClickHousePassword)
 	cfg.LogStore.S3Endpoint = ExpandEnvVars(cfg.LogStore.S3Endpoint)
 	cfg.LogStore.S3Region = ExpandEnvVars(cfg.LogStore.S3Region)
 	cfg.LogStore.S3Bucket = ExpandEnvVars(cfg.LogStore.S3Bucket)
@@ -933,18 +904,6 @@ func applyHubEnv(cfg *HubConfig) error {
 	}
 	if v := os.Getenv("VULNFROG_LOG_DIR"); v != "" {
 		cfg.LogStore.Dir = v
-	}
-	if v := os.Getenv("VULNFROG_CLICKHOUSE_URL"); v != "" {
-		cfg.LogStore.ClickHouseURL = v
-	}
-	if v := os.Getenv("VULNFROG_CLICKHOUSE_DB"); v != "" {
-		cfg.LogStore.ClickHouseDB = v
-	}
-	if v := os.Getenv("VULNFROG_CLICKHOUSE_USER"); v != "" {
-		cfg.LogStore.ClickHouseUser = v
-	}
-	if v := os.Getenv("VULNFROG_CLICKHOUSE_PASSWORD"); v != "" {
-		cfg.LogStore.ClickHousePassword = v
 	}
 	if v := os.Getenv("VULNFROG_S3_ENDPOINT"); v != "" {
 		cfg.LogStore.S3Endpoint = v

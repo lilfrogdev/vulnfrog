@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -13,7 +14,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/cases"
@@ -21,6 +21,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
 const caseActionBodyLimit = 16 << 10
@@ -317,10 +318,9 @@ func (s *Server) handleAcknowledgeCase(w http.ResponseWriter, r *http.Request, p
 	s.runCaseLifecycle(w, r, p, caseLifecyclePlan{
 		caseID:              strings.TrimSpace(r.PathValue("id")),
 		expectedCaseVersion: req.ExpectedCaseVersion,
-		alertAction:         alerts.CaseAlertActionAcknowledge,
+		webhookEvent:        models.WebhookEventCaseAcknowledged,
 		auditAction:         "case.acknowledge",
 		auditMessage:        "acknowledged case",
-		wakeOutbox:          true,
 		transition:          s.store.AcknowledgeCase,
 	})
 }
@@ -354,11 +354,10 @@ func (s *Server) handleResolveCase(w http.ResponseWriter, r *http.Request, p *au
 		expectedCaseVersion: req.ExpectedCaseVersion,
 		reason:              reason,
 		resolutionKind:      resolutionKind,
-		alertAction:         alerts.CaseAlertActionResolve,
+		webhookEvent:        models.WebhookEventCaseResolved,
 		revokeOAuthTokens:   true,
 		auditAction:         "case.resolve",
 		auditMessage:        "resolved case manually",
-		wakeOutbox:          true,
 		transition:          s.store.ResolveCaseManual,
 	})
 }
@@ -404,6 +403,7 @@ func (s *Server) handleAcceptCaseRisk(w http.ResponseWriter, r *http.Request, p 
 		now:                 now,
 		reason:              reason,
 		acceptedUntilMs:     &untilMs,
+		webhookEvent:        models.WebhookEventCaseResolved,
 		auditAction:         "case.accept_risk",
 		auditMessage:        "accepted case risk",
 		transition:          s.store.AcceptCaseRisk,
@@ -417,11 +417,10 @@ type caseLifecyclePlan struct {
 	reason              string
 	resolutionKind      string
 	acceptedUntilMs     *int64
-	alertAction         string
+	webhookEvent        string
 	revokeOAuthTokens   bool
 	auditAction         string
 	auditMessage        string
-	wakeOutbox          bool
 	transition          func(context.Context, store.CaseLifecycleTransitionParams) (*models.Case, error)
 }
 
@@ -437,18 +436,6 @@ func (s *Server) runCaseLifecycle(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 	c := caseProj.Case
-	var hostVal models.Host
-	if plan.alertAction != "" {
-		hostVal = models.Host{ID: c.HostID, WorkspaceID: p.WorkspaceID, Hostname: c.Hostname}
-		host, herr := s.store.GetHost(ctx, p.WorkspaceID, c.HostID)
-		if herr != nil && !errors.Is(herr, store.ErrNotFound) {
-			writeError(w, http.StatusInternalServerError, "unable to load host")
-			return
-		}
-		if herr == nil && host != nil {
-			hostVal = *host
-		}
-	}
 	now := plan.now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -462,17 +449,7 @@ func (s *Server) runCaseLifecycle(w http.ResponseWriter, r *http.Request, p *aut
 		ResolutionKind:      plan.resolutionKind,
 		AcceptedUntilMs:     plan.acceptedUntilMs,
 		NowMs:               now.UnixMilli(),
-	}
-	if plan.alertAction != "" {
-		configured := s.configuredBaseURL()
-		if plan.alertAction == alerts.CaseAlertActionAcknowledge {
-			params.OutboxItems = alerts.BuildCaseAcknowledgeOutboxItems(p.WorkspaceID, hostVal, c, configured, now)
-		} else {
-			params.OutboxItems = alerts.BuildCaseResolveOutboxItems(p.WorkspaceID, hostVal, c, configured, now)
-		}
-		params.BuildChannelOutboxItem = func(liveCase models.Case, channelID string) *models.DeliveryOutboxItem {
-			return alerts.BuildCaseChannelOutboxItem(p.WorkspaceID, hostVal, liveCase, channelID, plan.alertAction, configured, now)
-		}
+		OutboxItems:         caseWebhookOutbox(p.WorkspaceID, c, plan.webhookEvent, now),
 	}
 	updated, err := plan.transition(ctx, params)
 	if err != nil {
@@ -486,15 +463,46 @@ func (s *Server) runCaseLifecycle(w http.ResponseWriter, r *http.Request, p *aut
 		_ = s.store.RevokeCaseOAuthTokens(ctx, p.WorkspaceID, c.ID, now)
 	}
 	s.recordAudit(ctx, p.WorkspaceID, p, plan.auditAction, "case", c.ID, "success", plan.auditMessage)
-	if plan.wakeOutbox {
-		s.wakeDeliveryOutboxWorkers()
-	}
+	s.wakeDeliveryOutboxWorkers()
 	proj, err := cases.ProjectCaseForPrincipal(ctx, s.store, p, *updated)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load case")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"case": proj.Case})
+}
+
+// Case events are committed with the transition; the dispatcher queues individual retries.
+const caseEventPrefix = "case_event:"
+
+type caseEventPayload struct {
+	CaseID    string `json:"case_id"`
+	HostID    string `json:"host_id"`
+	EventType string `json:"event_type"`
+}
+
+func caseWebhookOutbox(workspaceID string, c models.Case, event string, now time.Time) []models.DeliveryOutboxItem {
+	payload, _ := json.Marshal(caseEventPayload{CaseID: c.ID, HostID: c.HostID, EventType: event})
+	return []models.DeliveryOutboxItem{{
+		WorkspaceID:   workspaceID,
+		Kind:          models.DeliveryKindCaseWebhook,
+		DedupeKey:     fmt.Sprintf("%s%s:%s:%d", caseEventPrefix, c.ID, event, c.Version+1),
+		PayloadJSON:   string(payload),
+		NextAttemptAt: now,
+	}}
+}
+
+func (s *Server) deliverCaseEvent(ctx context.Context, item models.DeliveryOutboxItem) error {
+	var payload caseEventPayload
+	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil || payload.CaseID == "" {
+		return webhooks.ErrInvalidWebhookPayload
+	}
+	switch payload.EventType {
+	case models.WebhookEventCaseAcknowledged, models.WebhookEventCaseResolved, models.WebhookEventCaseVerified:
+		return s.deliverQueuedCaseEvent(ctx, item, payload.CaseID, payload.EventType)
+	default:
+		return webhooks.ErrInvalidWebhookPayload
+	}
 }
 
 type linkCaseChangeRequest struct {

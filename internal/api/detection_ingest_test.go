@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -53,7 +52,6 @@ func newDetectionTestEnvWithLogStore(t *testing.T, ls logstore.LogStore) *detect
 		Store:              st,
 		Auth:               a,
 		Analyzer:           analyzer.New(nil),
-		Alerts:             alerts.NewRouter(st, nil),
 		BaseURL:            "http://hub.test",
 		LogStore:           ls,
 		DisableRateLimit:   true,
@@ -670,28 +668,10 @@ func TestIngestLogsAuthorizationAndFormats(t *testing.T) {
 			expectedFormat: "syslog",
 		},
 		{
-			name:           "cef",
-			format:         "cef",
-			payload:        "CEF:0|V|P|1.0|100|Alert|8|src=10.0.0.1 shost=web01 suser=alice sproc=sshd msg=hello world\n",
-			expectedFormat: "cef",
-		},
-		{
-			name:           "leef",
-			format:         "leef",
-			payload:        "LEEF:1.0|Vendor|Prod|1.0|E1|src=1.1.1.1\tmsg=hello\n",
-			expectedFormat: "leef",
-		},
-		{
 			name:           "json",
 			format:         "json",
 			payload:        `{"severity":"high","source":"app","host":"web-1","actor":"alice","message":"hello"}`,
 			expectedFormat: "json",
-		},
-		{
-			name:           "otlp",
-			format:         "otlp",
-			payload:        `{"resourceLogs":[{"resource":{"attributes":[{"key":"host.name","value":{"stringValue":"otlp-host"}}]},"scopeLogs":[{"scope":{"name":"lib"},"logRecords":[{"timeUnixNano":"1700000000000000000","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"otlp body"}}]}]}]}`,
-			expectedFormat: "otlp",
 		},
 		{
 			name:   "canonical",
@@ -726,6 +706,20 @@ func TestIngestLogsAuthorizationAndFormats(t *testing.T) {
 		})
 	}
 
+	for _, format := range []string{"cef", "leef", "otlp"} {
+		var errOut struct {
+			Error string `json:"error"`
+		}
+		resp := env.request(http.MethodPost, "/api/v1/ingest/logs", map[string]any{
+			"format":  format,
+			"payload": "x",
+		}, policyKey, &errOut)
+		requireStatus(t, resp, http.StatusBadRequest)
+		if errOut.Error != "unsupported log format" {
+			t.Fatalf("format %q error = %q, want unsupported log format", format, errOut.Error)
+		}
+	}
+
 	res, err := env.logStore.Query(context.Background(), models.DefaultWorkspaceID, models.LogQuery{Limit: 100})
 	if err != nil {
 		t.Fatalf("query ingested logs: %v", err)
@@ -752,7 +746,7 @@ func TestIngestLogsReservedSourcesAndHostAttribution(t *testing.T) {
 	policyKey := env.createScopedKey(t, "policy", []string{models.PermCompliancePolicy})
 	ctx := context.Background()
 
-	for _, source := range []string{"audit", "  AUDIT  ", "ebpf", " Eb\x00Pf ", "runtime", " Runtime\x00 "} {
+	for _, source := range []string{"audit", "  AUDIT  ", "ebpf", " Eb\x00Pf ", "runtime", " Runtime\x00 ", "external_decoy", " EXTERNAL_DECOY\x00 "} {
 		var errOut struct {
 			Error string `json:"error"`
 		}
@@ -767,7 +761,7 @@ func TestIngestLogsReservedSourcesAndHostAttribution(t *testing.T) {
 			t.Fatalf("source %q error = %q", source, errOut.Error)
 		}
 	}
-	for _, source := range []string{"audit", " EBPF ", "eb\x00pf", "runtime"} {
+	for _, source := range []string{"audit", " EBPF ", "eb\x00pf", "runtime", "external_decoy"} {
 		var errOut struct {
 			Error string `json:"error"`
 		}
@@ -781,7 +775,7 @@ func TestIngestLogsReservedSourcesAndHostAttribution(t *testing.T) {
 			t.Fatalf("event source %q error = %q", source, errOut.Error)
 		}
 	}
-	for _, source := range []string{"audit", "ebpf", "runtime"} {
+	for _, source := range []string{"audit", "ebpf", "runtime", "external_decoy"} {
 		resp := env.request(http.MethodPost, "/api/v1/ingest/logs", map[string]any{
 			"format":  "json",
 			"payload": fmt.Sprintf(`{"source":%q,"message":"x"}`, source),

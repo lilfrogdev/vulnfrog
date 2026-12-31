@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/audit"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -820,7 +819,7 @@ func TestSweepOfflineHostsAcrossWorkspaces(t *testing.T) {
 		}
 	}
 
-	sweepOfflineHosts(ctx, st, alerts.NewRouter(st, nil), "http://hub.test")
+	sweepOfflineHosts(ctx, st)
 
 	cases := []struct {
 		workspace string
@@ -898,11 +897,11 @@ func TestValidateServeStartup(t *testing.T) {
 			want: []string{"allow_http_bootstrap"},
 		},
 		{
-			name: "non-loopback plaintext base url warns token-bearing wakeups unusable",
+			name: "non-loopback plaintext base url warns token-bearing webhooks unusable",
 			mutate: func(c *config.HubConfig) {
 				c.BaseURL = "http://hub.internal:8080"
 			},
-			want: []string{"token-bearing wakeups", "canonical https:// or loopback http://"},
+			want: []string{"token-bearing webhooks", "canonical https:// or loopback http://"},
 		},
 	}
 	for _, tc := range cases {
@@ -994,7 +993,7 @@ func TestValidateServeStartupRedactsBaseURLCredentials(t *testing.T) {
 	if err := validateServeStartup(&warnCfg, &warnStderr); err != nil {
 		t.Fatalf("validateServeStartup(http): %v", err)
 	}
-	if !strings.Contains(warnStderr.String(), "token-bearing wakeups") {
+	if !strings.Contains(warnStderr.String(), "token-bearing webhooks") {
 		t.Fatalf("stderr missing wakeup warning:\n%s", warnStderr.String())
 	}
 
@@ -1002,22 +1001,22 @@ func TestValidateServeStartupRedactsBaseURLCredentials(t *testing.T) {
 	prev := log.Writer()
 	log.SetOutput(&logged)
 	t.Cleanup(func() { log.SetOutput(prev) })
-	logWakeupBaseURLWarning(cfg.BaseURL, fmt.Errorf("wakeup: invalid canonical base URL: invalid mcp endpoint"))
+	logWebhookBaseURLWarning(cfg.BaseURL, fmt.Errorf("webhook: invalid canonical base URL: invalid mcp endpoint"))
 	if strings.Contains(logged.String(), "supersecretpass") || strings.Contains(logged.String(), "user:") {
 		t.Fatalf("log warning leaked URL credentials:\n%s", logged.String())
 	}
 }
 
-func TestWakeupCanonicalBaseURLValidation(t *testing.T) {
+func TestWebhookCanonicalBaseURLValidation(t *testing.T) {
 	t.Parallel()
 	for _, valid := range []string{"", "https://hub.example", "https://hub.example/", "http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
-		if err := validateWakeupCanonicalBaseURL(valid); err != nil {
-			t.Errorf("validateWakeupCanonicalBaseURL(%q) = %v, want nil", valid, err)
+		if err := validateWebhookCanonicalBaseURL(valid); err != nil {
+			t.Errorf("validateWebhookCanonicalBaseURL(%q) = %v, want nil", valid, err)
 		}
 	}
 	for _, invalid := range []string{"http://hub.example", "ftp://hub.example", "https://user:pass@hub.example"} {
-		if err := validateWakeupCanonicalBaseURL(invalid); err == nil {
-			t.Errorf("validateWakeupCanonicalBaseURL(%q) = nil, want error", invalid)
+		if err := validateWebhookCanonicalBaseURL(invalid); err == nil {
+			t.Errorf("validateWebhookCanonicalBaseURL(%q) = nil, want error", invalid)
 		}
 	}
 }

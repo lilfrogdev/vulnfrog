@@ -358,7 +358,7 @@ func TestGovernanceChainDuplicateConflictIdempotentAndDelivered(t *testing.T) {
 	}
 }
 
-func TestMarkDeliverySucceededClearsAuditPayloadOnly(t *testing.T) {
+func TestMarkDeliverySucceededClearsPayload(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
@@ -384,10 +384,8 @@ func TestMarkDeliverySucceededClearsAuditPayloadOnly(t *testing.T) {
 	}
 
 	kinds := []string{
-		models.DeliveryKindAlert,
-		models.DeliveryKindWakeup,
-		models.DeliveryKindCaseAlert,
-		models.DeliveryKindCaseWakeup,
+		models.DeliveryKindCaseWebhook,
+		models.DeliveryKindWebhook,
 		models.DeliveryKindCaseOpened,
 	}
 	for _, kind := range kinds {
@@ -456,8 +454,8 @@ func TestMarkDeliverySucceededClearsAuditPayloadOnly(t *testing.T) {
 	if _, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
 		ID:            "dlv_leased_untouched",
 		WorkspaceID:   ws,
-		Kind:          models.DeliveryKindWakeup,
-		DedupeKey:     "wakeup:leased",
+		Kind:          models.DeliveryKindWebhook,
+		DedupeKey:     "webhook:leased",
 		PayloadJSON:   leasedPayload,
 		NextAttemptAt: now,
 		CreatedAt:     now,
@@ -476,8 +474,8 @@ func TestMarkDeliverySucceededClearsAuditPayloadOnly(t *testing.T) {
 	deadPayload := `{"dead_letter":true}`
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO delivery_outbox(id, workspace_id, kind, dedupe_key, payload_json, status, attempts, max_attempts, next_attempt_at, lease_until, last_error, created_at, updated_at, delivered_at)
-		 VALUES('dlv_dead_untouched', ?, ?, 'alert:dead', ?, 'dead_letter', 2, 2, ?, NULL, 'exhausted', ?, ?, NULL)`,
-		ws, models.DeliveryKindCaseAlert, deadPayload, formatTime(now), formatTime(now), formatTime(now)); err != nil {
+		 VALUES('dlv_dead_untouched', ?, ?, 'case_webhook:dead', ?, 'dead_letter', 2, 2, ?, NULL, 'exhausted', ?, ?, NULL)`,
+		ws, models.DeliveryKindCaseWebhook, deadPayload, formatTime(now), formatTime(now), formatTime(now)); err != nil {
 		t.Fatalf("insert dead letter row: %v", err)
 	}
 
@@ -494,8 +492,8 @@ func TestMarkDeliverySucceededClearsAuditPayloadOnly(t *testing.T) {
 		}
 	}
 	checkUntouched("dlv_pending_untouched", models.DeliveryStatusPending, models.DeliveryKindAudit, "audit:pending", pendingPayload)
-	checkUntouched("dlv_leased_untouched", models.DeliveryStatusLeased, models.DeliveryKindWakeup, "wakeup:leased", leasedPayload)
-	checkUntouched("dlv_dead_untouched", models.DeliveryStatusDeadLetter, models.DeliveryKindCaseAlert, "alert:dead", deadPayload)
+	checkUntouched("dlv_leased_untouched", models.DeliveryStatusLeased, models.DeliveryKindWebhook, "webhook:leased", leasedPayload)
+	checkUntouched("dlv_dead_untouched", models.DeliveryStatusDeadLetter, models.DeliveryKindCaseWebhook, "case_webhook:dead", deadPayload)
 }
 
 func TestGovernanceChainMigrationUpgradeAndFreshDB(t *testing.T) {
@@ -560,8 +558,8 @@ func TestGovernanceChainMigrationUpgradeAndFreshDB(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 26", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
+		t.Fatalf("upgraded schema version = %d (err=%v), want 27", version, err)
 	}
 	for _, wsID := range []string{"ws_legacy_a", "ws_legacy_b"} {
 		var enabledAt int64

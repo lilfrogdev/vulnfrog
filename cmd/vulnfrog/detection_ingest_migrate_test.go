@@ -800,10 +800,7 @@ func TestCLIIngestDryRunFormats(t *testing.T) {
 		expected int
 	}{
 		{"syslog", "<163>1 2024-03-04T05:06:07Z host1 app1 1234 ID47 - hello world\n", 1},
-		{"cef", "CEF:0|V|P|1|S|N|8|src=10.1.2.3 shost=web01 suser=alice sproc=sshd msg=hello\n", 1},
-		{"leef", "LEEF:1.0|Vendor|Prod|1.0|E1|src=1.1.1.1\tmsg=tab msg\tuser=bob\n", 1},
 		{"json", "{\"message\":\"m1\",\"source\":\"app\"}\n{\"message\":\"m2\",\"source\":\"app\"}\n", 2},
-		{"otlp", `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000123456789","severityNumber":17,"body":{"stringValue":"otlp body"}}]}]}]}`, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.format, func(t *testing.T) {
@@ -849,8 +846,10 @@ func TestCLIIngestDryRunFormats(t *testing.T) {
 		t.Fatalf("human dry run code=%d out=%q", code, out)
 	}
 
-	if code, _, _ := h.run("ingest", "--format", "bogus", "--input", "-", "--dry-run"); code != 2 {
-		t.Fatalf("bogus format code=%d want 2", code)
+	for _, format := range []string{"bogus", "cef", "leef", "otlp"} {
+		if code, _, _ := h.run("ingest", "--format", format, "--input", "-", "--dry-run"); code != 2 {
+			t.Fatalf("unsupported format %q code=%d want 2", format, code)
+		}
 	}
 	if code, _, _ := h.run("ingest", "--format", "json", "--input", dir, "--dry-run"); code != 2 {
 		t.Fatalf("directory raw format code=%d want 2", code)

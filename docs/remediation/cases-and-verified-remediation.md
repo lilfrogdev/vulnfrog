@@ -2,7 +2,8 @@
 
 Vulnfrog turns findings into host-scoped remediation **cases** with a
 deterministic lifecycle, CI/CD change linking, fresh-evidence verification,
-signed offline proofs, case-scoped agent wakeups, and episode-aware alerting.
+signed offline proofs, case-scoped webhook MCP tokens, and episode-aware signed
+webhook delivery.
 This document describes the operator workflow and the boundaries that make a
 verified closure trustworthy.
 
@@ -12,8 +13,8 @@ verified closure trustworthy.
 - [CI/CD change linking](#cicd-change-linking)
 - [Fresh verification and signed proofs](#fresh-verification-and-signed-proofs)
 - [Verified closure exports](#verified-closure-exports)
-- [Case-scoped wakeup credentials and prompt boundary](#case-scoped-wakeup-credentials-and-prompt-boundary)
-- [PagerDuty lifecycle, maintenance and storm auto-pause](#pagerduty-lifecycle-maintenance-and-storm-auto-pause)
+- [Case-scoped webhook credentials and prompt boundary](#case-scoped-webhook-credentials-and-prompt-boundary)
+- [Case lifecycle webhooks, maintenance and storm auto-pause](#case-lifecycle-webhooks-maintenance-and-storm-auto-pause)
 - [MCP resources and `detail`](#mcp-resources-and-detail)
 - [Cross-model council verification](#cross-model-council-verification)
 - [Factory and GitOps remediation loops](#factory-and-gitops-remediation-loops)
@@ -52,9 +53,9 @@ episode and its history/proofs.
 Reconciliation also stores a `route_inputs_hash` over the case's open finding
 routing inputs (finding ID, category, status, severity, and KEV flag, plus host
 tags). When an already-notified open case's routing inputs change, or when host
-tags, alert channel/wakeup routing, or the policy severity floor change, the
-server stages a route recheck so alert channels and wakeups re-evaluate their
-selectors without opening a new episode. `route_inputs_hash` is routing
+tags, webhook routing, or the policy severity floor change, the server stages a
+route recheck so signed webhooks re-evaluate their selectors without opening a
+new episode. `route_inputs_hash` is routing
 bookkeeping, separate from the frozen member and evidence hashes used for
 verification and signed proofs.
 
@@ -81,8 +82,8 @@ verification and signed proofs.
   `resolution_kind=verified`, and transitions directly to `closed` only when
   `server.auto_close_verified_cases` (`VULNFROG_AUTO_CLOSE_VERIFIED_CASES`,
   default `false`) is enabled (otherwise the case remains `verified`).
-- Closing or detaching a case revokes its case-scoped MCP tokens. Moving a host
-  detaches its cases while retaining historical proofs.
+- Closing or detaching a case revokes its case-scoped webhook MCP tokens. Moving
+  a host detaches its cases while retaining historical proofs.
 
 ## CI/CD change linking
 
@@ -158,6 +159,27 @@ Explicitly passing `--expected-version <= 0` is rejected with exit code 2 rather
 than being silently replaced by the auto-fetched version. `vulnfrog cases
 link-change` requires an explicit positive `--expected-version` and rejects
 omitted or non-positive values with exit code 2.
+
+### Generic external links
+
+External ticketing and SOAR bridges can attach their own references to a case
+without vendor adapters in core:
+
+```bash
+vulnfrog cases links list <case-id>
+vulnfrog cases links add <case-id> --provider jira --external-id SEC-42 \
+  --external-url https://jira.example.com/browse/SEC-42 --title "SEC-42" --status open
+vulnfrog cases links delete <case-id> <link-id>
+```
+
+`GET/POST /api/v1/cases/{id}/links` and
+`DELETE /api/v1/cases/{id}/links/{link_id}` validate the provider label (1-64
+lowercase alphanumeric/`-`/`_`/`.` characters), external ID (up to 256
+characters), and `http`/`https` URL (required, up to 2048 bytes, no userinfo or
+control characters). Reads require `findings:read`; writes require the
+dedicated `cases:link_change` permission. Links are unique per
+`(workspace, case, provider, external_id)`, are removed with the case, and are
+recorded in the governance audit log.
 
 ## Fresh verification and signed proofs
 
@@ -302,43 +324,47 @@ All four (`GET /api/v1/cases/{id}/proofs`,
 existing exports. Only fully valid proofs (payload hash, signing key ID,
 governance sequence/entry hash present) are included.
 
-## Case-scoped wakeup credentials and prompt boundary
+## Case-scoped webhook credentials and prompt boundary
 
-Wakeups are now **case-scoped**. Legacy generic wakeup MCP tokens fail closed;
-minting requires an active case, wakeup, target resource, and delegator.
+Unified signed webhooks can wake an external responder with a **case-scoped**
+MCP credential. Legacy non-case-scoped webhook tokens fail closed; minting
+requires an active case, a live webhook, target resource, and delegator.
 
 ### Short-lived tokens
 
 - Tokens use the `vfo_` prefix, default/max TTL **15 minutes**, and are
   non-refreshable (no refresh token or refresh expiry). They carry no scopes or
-  permissions; access is only via the case binding.
-- **Mint-time atomic checks** (`MintWakeupOAuthTokenAtomic`, single transaction):
-  verifies the live wakeup exists, has token delegation enabled, and matches the
-  expected `updated_at` and URL; the delegator still exists, is unexpired, is a
-  workspace member, and covers the required read permissions (`alerts:write`
-  plus read-only permissions); the case is active at `expected_case_version`
-  (not closed or detached); the live trigger finding (`trigger_finding_id`) is
-  active in `case_findings` for the case; the event subscription and severity
-  threshold still match; TTL is <= 15 minutes; no refresh token or refresh
-  expiry is present; and the resource is the canonical `<base_url>/mcp`
-  indicator.
-- **Persisted token bindings** on `oauth_tokens`: `case_id`, `wakeup_id`,
-  `wakeup_updated_at`, `wakeup_binding_hash` (SHA-256 over workspace, wakeup
-  ID/updated_at/URL, delegator identity, case ID, and resource), and the
-  canonical `resource`. Case version, trigger finding ID, and delegator
-  identity are validated atomically at mint time and are not stored as separate
-  columns on `oauth_tokens`. The only allowed read URIs are
-  `vulnfrog://cases/{case_id}` and `vulnfrog://cases/{case_id}/evidence`. Every
-  `tools/call` request is denied, as are `vulnfrog://cases/{case_id}/proofs` and
-  any resource outside the bound case.
+  permissions; access is only via the case binding. Minting requires
+  `include_mcp_token: true` on the webhook and an **HTTPS** destination URL;
+  plaintext HTTP destinations are rejected at validation and delivery.
+- **Mint-time atomic checks** (`MintCaseWebhookMCPToken`, single transaction):
+  verifies the live webhook exists, has token delegation enabled, and matches
+  the expected revision and destination URL; the delegator still exists, is
+  unexpired, is a workspace member, and covers the required read permissions
+  (`alerts:write` plus read-only permissions); the case is active at
+  `expected_case_version` (not closed or detached); the live trigger finding
+  (`trigger_finding_id`) is active in `case_findings` for the case; the event
+  subscription and severity threshold still match; TTL is <= 15 minutes; no
+  refresh token or refresh expiry is present; and the resource is the canonical
+  `<base_url>/mcp` indicator.
+- **Persisted token bindings** on `oauth_tokens`: `case_id`, the webhook
+  webhook ID, webhook updated-at, webhook binding hash, and the canonical
+  `resource`. The binding hash covers workspace, webhook ID/updated_at/URL,
+  delegator identity, case ID, and the resource. Case version, trigger
+  finding ID, and delegator identity are validated atomically at mint time and
+  are not stored as separate columns on `oauth_tokens`. The only allowed read
+  URIs are `vulnfrog://cases/{case_id}` and
+  `vulnfrog://cases/{case_id}/evidence`. Every `tools/call` request is denied,
+  as are `vulnfrog://cases/{case_id}/proofs` and any resource outside the bound
+  case.
 - **Access-time live revalidation** (on every authenticated request): verifies
   the token is not revoked/expired; the canonical `/mcp` resource indicator
-  matches; the live wakeup exists, still has token delegation enabled, and its
-  live config binding matches `wakeup_updated_at` and `wakeup_binding_hash`; the
+  matches; the live webhook exists, still has token delegation enabled, and its
+  live webhook binding matches the stored updated-at and binding hash; the
   delegator (session/OAuth user or API key) still exists, is unexpired, is a
   workspace member, still has `alerts:write`, and still covers the required read
   permissions; and the bound case and host still exist with the case active
-  (not closed or detached). Revocation, case closure or detachment, wakeup
+  (not closed or detached). Revocation, case closure or detachment, webhook
   modification, or delegation loss invalidates the token immediately.
 - Case tokens are rejected if they attempt to switch workspace via
   `X-Workspace-ID` or `?workspace=`, and cannot use normal permission checks.
@@ -346,11 +372,11 @@ minting requires an active case, wakeup, target resource, and delegator.
 ### Delivery and prompt-injection boundary
 
 - The token is delivered only out-of-band in the `X-Vulnfrog-MCP-Token` request
-  header. It is never placed in the webhook body, prompt, stored wakeup event, or
-  delivery outbox payload. Outbox retries remint a fresh token.
-- OpenClaw cannot accept out-of-band token headers, so `include_mcp_token=true`
-  with an OpenClaw wakeup is rejected at validation and delivery. Use Hermes or
-  `agent_webhook` for token-bearing wakeups.
+  header. It is never placed in the webhook body, prompt, stored delivery record,
+  or delivery outbox payload. Outbox retries remint a fresh token.
+- Test deliveries (`vulnfrog webhooks test`, `POST /api/v1/webhooks/{id}/test`,
+  and `test_webhook`) never mint an MCP token, even when `include_mcp_token` is
+  set, and token-bearing webhooks require an HTTPS destination URL.
 - Prompt templates accept only the trusted server-controlled placeholders:
   `{{case_id}}`, `{{resource_uri}}`, `{{severity}}`, `{{event}}`,
   `{{workspace_id}}`, and `{{mcp_resource}}`. Host/finding-controlled values
@@ -361,23 +387,23 @@ minting requires an active case, wakeup, target resource, and delegator.
   base URL, never from host-controlled strings. Finding content is treated as
   untrusted data and scrubbed of secrets before dispatch.
 
-## PagerDuty lifecycle, maintenance and storm auto-pause
+## Case lifecycle webhooks, maintenance and storm auto-pause
 
-### Episode-scoped PagerDuty events
+### Case lifecycle webhook events
 
-PagerDuty channels receive case lifecycle notifications with `event_action`:
+Unified signed webhooks receive case lifecycle events with `event` and a unique
+`delivery_id`:
 
-- `trigger`: new case open (includes full alert payload; respects channel
+- `case.opened`: new case open (includes the signed payload; respects webhook
   severity threshold and maintenance windows)
-- `acknowledge`: case acknowledged/investigating (action-only event)
-- `resolve`: case resolved/closed/detached (action-only event)
+- `case.acknowledged`: case acknowledged/investigating
+- `case.verified`: verification proof committed
+- `case.resolved`: case resolved/closed/detached
+- `case.reopened`: a new case episode opened for the same target
 
-The `dedup_key` is deterministically derived from workspace, channel, case ID,
-and **episode**, so each recurrence is a distinct PagerDuty incident and
-re-triggering/acknowledging/resolving is idempotent per episode. Delivery state
-is tracked per channel on the case (`triggered`, `acknowledged`, `resolved`).
-Queued triggers are dropped if the case has since closed, verified, or detached;
-duplicate/untracked acknowledge or resolve actions are not sent.
+Payloads use the webhook's configured `payload_format` (`native`, `compact`, or
+`ocsf`). Case-scoped MCP tokens are minted only for eligible case events when
+`include_mcp_token: true`; outbox retries remint a fresh token.
 
 ### Maintenance windows
 
@@ -386,22 +412,21 @@ Maintenance windows are workspace-scoped with scope `workspace`, `host`, or
 and can be cancelled (idempotently). While a host is in an active maintenance
 window:
 
-- new PagerDuty/alert triggers and wakeup dispatches are suppressed,
+- new webhook triggers are deferred (recorded as `maintenance_deferred`),
 - **resolve** notifications and governance/proof delivery are never suppressed.
 
 ### Durable storm auto-pause
 
-Each alert channel and wakeup keeps durable storm counters in SQLite (bucket
-start, count, paused-until). When a burst reaches the threshold (default **20
-case opens in 60 seconds**; the 20th opening and subsequent triggers are
-suppressed, so a burst of >20 opens trips the pause), further triggers for that
-channel/wakeup are paused (default **15 minutes**). The first trip enqueues a
-storm-summary alert where applicable. Pause state survives restarts. Storm
-pausing never blocks `resolve` events or governance/proof delivery. Because
-state is per channel/wakeup, one noisy destination cannot silence other
-channels. Workspace `policy.storm` overrides the defaults per workspace:
-`window_seconds` (`10..3600`, default `60`), `threshold` (`2..1000`, default
-`20`), and `pause_seconds` (`30..86400`, default `900`).
+Each webhook keeps durable storm counters in SQLite (bucket start, count,
+paused-until). When a burst reaches the threshold (default **20 case opens in 60
+seconds**; the 20th opening and subsequent triggers are suppressed, so a burst of
+>20 opens trips the pause), further triggers for that webhook are paused (default
+**15 minutes**) and deliveries are recorded as `storm_paused`. Pause state
+survives restarts. Storm pausing never blocks `resolve` events or
+governance/proof delivery. Because state is per webhook, one noisy destination
+cannot silence other webhooks. Workspace `policy.storm` overrides the defaults
+per workspace: `window_seconds` (`10..3600`, default `60`), `threshold`
+(`2..1000`, default `20`), and `pause_seconds` (`30..86400`, default `900`).
 
 ## MCP resources and `detail`
 
@@ -417,8 +442,8 @@ Supported resource methods:
   case-scoped tokens)
 - `resources/templates/list`: URI templates such as the case resource template
 - `resources/read`: reads case details/evidence with normal workspace and
-  permission scoping; case-scoped wakeup tokens are restricted to their bound
-  case resource and its `/evidence` resource only
+  permission scoping; case-scoped webhook MCP tokens are restricted to their
+  bound case resource and its `/evidence` resource only
 
 `detail` accepts `summary` or `full` alongside the existing `compact: true`
 alias (`compact=true` is equivalent to `detail=summary`; contradictory
@@ -504,15 +529,17 @@ Wire the resulting log lines into the `--input` path above (or a JSONL
 shipper); the parser strips the `[INFO] ` (and `[WARNING] ` / `[ERROR] `)
 prefix before decoding JSON.
 
-OCSF and Elastic export can run side by side with the existing stack. The
-Elastic sink posts individual OCSF JSON documents to `<url>/<index>/_doc`
-configured through `--config url=... --config index=...`; it does not use a
-global `--url` flag and does not use `/_bulk`:
+OCSF export and signed webhooks can run side by side with the existing stack.
+Pull OCSF events or point a `payload_format: ocsf` signed webhook at a bridge you
+control, and attach external ticket URLs through generic case links:
 
 ```bash
 vulnfrog export ocsf --types finding,runtime,case --format ndjson --out findings.ocsf.ndjson
-vulnfrog export sinks add --name sec-onion-elastic --kind elastic --config url=https://elastic.internal:9200 --config index=ocsf-events --min-severity medium
-vulnfrog export dispatch
+vulnfrog events --after-id evt_... --format ocsf --out events.ocsf.ndjson
+vulnfrog webhooks create --name sec-onion-bridge --url https://bridge.internal/ocsf \
+  --payload-format ocsf --min-severity medium
+vulnfrog cases links add <case-id> --provider security-onion --external-id CASE-42 \
+  --external-url https://security-onion.internal/cases/CASE-42 --status open
 ```
 
 ## OpenHack purple-team verification and companion schema gates
@@ -553,8 +580,8 @@ verification against `cmd_scan_gate.go` before it can be enabled.
   timestamps. Clock skew beyond tolerance blocks rather than passes.
 - **Case-scoped tokens are intentionally narrow.** They expire within 15
   minutes, cannot refresh, cannot perform write/authorization actions, are
-  invalidated on case closure/move or delegation change, and are unsupported on
-  OpenClaw.
+  invalidated on case closure/move or delegation change, and require an HTTPS
+  webhook destination.
 - **Prompt rendering is intentionally rigid.** Only the six trusted placeholders
   render; custom host/finding content is untrusted data and fallback prompts are
   static.

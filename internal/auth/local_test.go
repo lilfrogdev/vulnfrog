@@ -1004,13 +1004,13 @@ func deleteUserRow(t *testing.T, dbPath, userID string) {
 	}
 }
 
-func setupWakeupCase(t *testing.T, st *sqlite.SQLiteStore, ws, seed, delegatorType, delegatorUserID, delegatorKeyID string) (models.AgentWakeup, string, string) {
+func setupWebhookCase(t *testing.T, st *sqlite.SQLiteStore, ws, seed, delegatorType, delegatorUserID, delegatorKeyID string) (models.Webhook, string, string) {
 	t.Helper()
 	ctx := context.Background()
 	hostID := "host_" + seed
 	caseID := "case_" + seed
 	findingID := "fnd_" + seed
-	if err := st.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "wakeup-host-" + seed, Status: models.HostStatusOnline, Revision: 1}); err != nil {
+	if err := st.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "webhook-host-" + seed, Status: models.HostStatusOnline, Revision: 1}); err != nil {
 		t.Fatalf("UpsertHost: %v", err)
 	}
 	host, err := st.GetHost(ctx, ws, hostID)
@@ -1053,41 +1053,40 @@ func setupWakeupCase(t *testing.T, st *sqlite.SQLiteStore, ws, seed, delegatorTy
 	}
 	if _, err := st.UpsertFindings(ctx, ws, hostID, []models.Finding{{
 		ID: findingID, Fingerprint: "fp-" + findingID, RuleID: "rule-" + seed, Category: models.CategoryCVE,
-		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "wakeup finding " + seed,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "webhook finding " + seed,
 	}}, time.Now().UTC()); err != nil {
 		t.Fatalf("UpsertFindings: %v", err)
 	}
-	w := models.AgentWakeup{
-		ID:                "wkp_" + seed,
+	w := models.Webhook{
+		ID:                "whk_" + seed,
 		WorkspaceID:       ws,
-		Name:              "Wakeup " + seed,
-		TargetType:        models.WakeupTargetAgentWebhook,
+		Name:              "Webhook " + seed,
 		Enabled:           true,
 		MinSeverity:       models.SeverityHigh,
-		Events:            []string{models.WakeupEventFindingOpened},
+		Events:            []string{models.WebhookEventCaseOpened},
 		IncludeMCPToken:   true,
-		Config:            map[string]string{"url": "https://hooks.example.com/" + seed},
+		URL:               "https://hooks.example.com/" + seed,
 		DelegatedByType:   delegatorType,
 		DelegatedByUserID: delegatorUserID,
 		DelegatedByKeyID:  delegatorKeyID,
 		DelegatedPerms:    models.ReadOnlyPermissions(),
 	}
-	return persistWakeup(t, st, w), hostID, caseID
+	return persistWebhook(t, st, w), hostID, caseID
 }
 
-func mintCaseWakeupToken(t *testing.T, a *LocalAdminAuth, st *sqlite.SQLiteStore, ws string, wakeup models.AgentWakeup, caseID, triggerFindingID string, ttl time.Duration) (string, time.Time) {
+func mintCaseWebhookToken(t *testing.T, a *LocalAdminAuth, st *sqlite.SQLiteStore, ws string, webhook models.Webhook, caseID, triggerFindingID string, ttl time.Duration) (string, time.Time) {
 	t.Helper()
 	ctx := context.Background()
 	if triggerFindingID == "" {
-		triggerFindingID = "fnd_" + strings.TrimPrefix(wakeup.ID, "wkp_")
+		triggerFindingID = "fnd_" + strings.TrimPrefix(webhook.ID, "whk_")
 	}
 	c, err := st.GetCase(ctx, ws, caseID)
 	if err != nil {
 		t.Fatalf("GetCase: %v", err)
 	}
-	raw, expiresAt, err := a.MintCaseWakeupMCPToken(ctx, ws, wakeup, caseID, c.Version, triggerFindingID, models.WakeupEventFindingOpened, "https://hub.example.com/mcp", ttl)
+	raw, expiresAt, err := a.MintCaseWebhookMCPToken(ctx, ws, webhook, caseID, c.Version, triggerFindingID, models.WebhookEventCaseOpened, "https://hub.example.com/mcp", ttl)
 	if err != nil {
-		t.Fatalf("MintCaseWakeupMCPToken(%s): %v", wakeup.DelegatedByType, err)
+		t.Fatalf("MintCaseWebhookMCPToken(%s): %v", webhook.DelegatedByType, err)
 	}
 	return raw, expiresAt
 }
@@ -1227,45 +1226,45 @@ func TestCanonicalMCPEndpoint(t *testing.T) {
 	}
 }
 
-func TestMintCaseWakeupMCPToken(t *testing.T) {
+func TestMintCaseWebhookMCPToken(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	a, st, owner := setupMultiWorkspace(t)
-	wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "mint", models.WakeupDelegatorSession, owner.ID, "")
+	webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "mint", models.WebhookDelegatorSession, owner.ID, "")
 	c, err := st.GetCase(ctx, "ws_a", caseID)
 	if err != nil {
 		t.Fatalf("GetCase: %v", err)
 	}
 	const findingID = "fnd_mint"
-	const triggerEvent = models.WakeupEventFindingOpened
+	const triggerEvent = models.WebhookEventCaseOpened
 
 	before := time.Now().UTC()
-	raw, expiresAt, err := a.MintCaseWakeupMCPToken(ctx, "  ws_a  ", wakeup, caseID, c.Version, findingID, triggerEvent, "https://hub.example.com/mcp", 0)
+	raw, expiresAt, err := a.MintCaseWebhookMCPToken(ctx, "  ws_a  ", webhook, caseID, c.Version, findingID, triggerEvent, "https://hub.example.com/mcp", 0)
 	if err != nil {
-		t.Fatalf("MintCaseWakeupMCPToken: %v", err)
+		t.Fatalf("MintCaseWebhookMCPToken: %v", err)
 	}
 	if !strings.HasPrefix(raw, "vfo_") {
 		t.Errorf("raw token = %q, want vfo_ prefix", raw)
 	}
-	if ttl := expiresAt.Sub(before); ttl < DefaultWakeupTokenTTL-time.Second || ttl > DefaultWakeupTokenTTL+time.Second {
-		t.Errorf("ttl = %v, want %v (DefaultWakeupTokenTTL)", ttl, DefaultWakeupTokenTTL)
+	if ttl := expiresAt.Sub(before); ttl < DefaultWebhookTokenTTL-time.Second || ttl > DefaultWebhookTokenTTL+time.Second {
+		t.Errorf("ttl = %v, want %v (DefaultWebhookTokenTTL)", ttl, DefaultWebhookTokenTTL)
 	}
 
 	stored, err := st.GetOAuthTokenByAccessHash(ctx, a.HashToken(raw))
 	if err != nil {
 		t.Fatalf("GetOAuthTokenByAccessHash: %v", err)
 	}
-	if stored.ClientID != WakeupOAuthClientID || stored.UserID != "" || stored.WorkspaceID != "ws_a" {
+	if stored.ClientID != WebhookOAuthClientID || stored.UserID != "" || stored.WorkspaceID != "ws_a" {
 		t.Errorf("unexpected stored token identity: %+v", stored)
 	}
-	if stored.CaseID != caseID || stored.WakeupID != wakeup.ID || stored.Resource != "https://hub.example.com/mcp" {
+	if stored.CaseID != caseID || stored.WakeupID != webhook.ID || stored.Resource != "https://hub.example.com/mcp" {
 		t.Errorf("unexpected stored binding: %+v", stored)
 	}
 	if len(stored.WakeupBindingHash) != 32 || stored.WakeupUpdatedAt == "" {
 		t.Errorf("stored binding hash/updated_at = %d bytes / %q", len(stored.WakeupBindingHash), stored.WakeupUpdatedAt)
 	}
 	if stored.RefreshTokenHash != "" || stored.RefreshExpiresAt != nil {
-		t.Errorf("wakeup token stored refresh credentials: %+v", stored)
+		t.Errorf("webhook token stored refresh credentials: %+v", stored)
 	}
 	if stored.Scope != "" || len(stored.Permissions) != 0 {
 		t.Errorf("stored scope/permissions = %q/%v, want empty", stored.Scope, stored.Permissions)
@@ -1276,46 +1275,46 @@ func TestMintCaseWakeupMCPToken(t *testing.T) {
 		ttl  time.Duration
 	}{{"negative", -time.Minute}, {"oversized", 2 * time.Hour}} {
 		start := time.Now().UTC()
-		_, exp, err := a.MintCaseWakeupMCPToken(ctx, "ws_a", wakeup, caseID, c.Version, findingID, triggerEvent, "https://hub.example.com/mcp", tc.ttl)
+		_, exp, err := a.MintCaseWebhookMCPToken(ctx, "ws_a", webhook, caseID, c.Version, findingID, triggerEvent, "https://hub.example.com/mcp", tc.ttl)
 		if err != nil {
-			t.Fatalf("MintCaseWakeupMCPToken(%s): %v", tc.name, err)
+			t.Fatalf("MintCaseWebhookMCPToken(%s): %v", tc.name, err)
 		}
-		if got := exp.Sub(start); got < MaxWakeupTokenTTL-time.Second || got > MaxWakeupTokenTTL+time.Second {
-			t.Errorf("%s ttl = %v, want %v", tc.name, got, MaxWakeupTokenTTL)
+		if got := exp.Sub(start); got < MaxWebhookTokenTTL-time.Second || got > MaxWebhookTokenTTL+time.Second {
+			t.Errorf("%s ttl = %v, want %v", tc.name, got, MaxWebhookTokenTTL)
 		}
 	}
 
 	t.Run("validation", func(t *testing.T) {
 		t.Parallel()
 		resource := "https://hub.example.com/mcp"
-		if _, _, err := a.MintCaseWakeupMCPToken(ctx, "   ", wakeup, caseID, c.Version, findingID, triggerEvent, resource, time.Minute); !errors.Is(err, ErrInvalidWorkspace) {
+		if _, _, err := a.MintCaseWebhookMCPToken(ctx, "   ", webhook, caseID, c.Version, findingID, triggerEvent, resource, time.Minute); !errors.Is(err, ErrInvalidWorkspace) {
 			t.Fatalf("empty workspace error = %v, want ErrInvalidWorkspace", err)
 		}
-		disabled := wakeup
+		disabled := webhook
 		disabled.IncludeMCPToken = false
 		for _, tc := range []struct {
 			name     string
-			wakeup   models.AgentWakeup
+			webhook  models.Webhook
 			caseID   string
 			resource string
 		}{
 			{"disabled include token", disabled, caseID, resource},
-			{"missing wakeup id", func() models.AgentWakeup { w := wakeup; w.ID = ""; return w }(), caseID, resource},
-			{"workspace mismatch", func() models.AgentWakeup { w := wakeup; w.WorkspaceID = "ws_b"; return w }(), caseID, resource},
-			{"missing case id", wakeup, "  ", resource},
-			{"missing resource", wakeup, caseID, "  "},
-			{"invalid resource scheme", wakeup, caseID, "mcp://cases/" + caseID},
-			{"invalid resource query", wakeup, caseID, "https://vulnfrog.example/mcp?token=1"},
-			{"invalid resource path", wakeup, caseID, "https://vulnfrog.example/not-mcp"},
-			{"invalid resource vulnfrog uri", wakeup, caseID, "vulnfrog://cases/" + caseID},
-			{"invalid resource http", wakeup, caseID, "http://hub.example.com/mcp"},
-			{"invalid resource trailing slash", wakeup, caseID, "https://hub.example.com/mcp/"},
-			{"invalid resource missing mcp", wakeup, caseID, "https://hub.example.com"},
-			{"invalid resource fragment", wakeup, caseID, "https://hub.example.com/mcp#frag"},
-			{"invalid resource userinfo", wakeup, caseID, "https://user:pass@hub.example.com/mcp"},
+			{"missing webhook id", func() models.Webhook { w := webhook; w.ID = ""; return w }(), caseID, resource},
+			{"workspace mismatch", func() models.Webhook { w := webhook; w.WorkspaceID = "ws_b"; return w }(), caseID, resource},
+			{"missing case id", webhook, "  ", resource},
+			{"missing resource", webhook, caseID, "  "},
+			{"invalid resource scheme", webhook, caseID, "mcp://cases/" + caseID},
+			{"invalid resource query", webhook, caseID, "https://vulnfrog.example/mcp?token=1"},
+			{"invalid resource path", webhook, caseID, "https://vulnfrog.example/not-mcp"},
+			{"invalid resource vulnfrog uri", webhook, caseID, "vulnfrog://cases/" + caseID},
+			{"invalid resource http", webhook, caseID, "http://hub.example.com/mcp"},
+			{"invalid resource trailing slash", webhook, caseID, "https://hub.example.com/mcp/"},
+			{"invalid resource missing mcp", webhook, caseID, "https://hub.example.com"},
+			{"invalid resource fragment", webhook, caseID, "https://hub.example.com/mcp#frag"},
+			{"invalid resource userinfo", webhook, caseID, "https://user:pass@hub.example.com/mcp"},
 		} {
-			if _, _, err := a.MintCaseWakeupMCPToken(ctx, "ws_a", tc.wakeup, tc.caseID, c.Version, findingID, triggerEvent, tc.resource, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
-				t.Errorf("%s error = %v, want ErrWakeupDelegationDenied", tc.name, err)
+			if _, _, err := a.MintCaseWebhookMCPToken(ctx, "ws_a", tc.webhook, tc.caseID, c.Version, findingID, triggerEvent, tc.resource, time.Minute); !errors.Is(err, ErrWebhookDelegationDenied) {
+				t.Errorf("%s error = %v, want ErrWebhookDelegationDenied", tc.name, err)
 			}
 		}
 		for _, tc := range []struct {
@@ -1323,27 +1322,23 @@ func TestMintCaseWakeupMCPToken(t *testing.T) {
 			caseVersion    int64
 			triggerFinding string
 			triggerEvent   string
-			wakeup         models.AgentWakeup
+			webhook        models.Webhook
 		}{
-			{"empty trigger finding", c.Version, "  ", triggerEvent, wakeup},
-			{"empty trigger event", c.Version, findingID, "  ", wakeup},
-			{"zero case version", 0, findingID, triggerEvent, wakeup},
-			{"missing wakeup updated at", c.Version, findingID, triggerEvent, func() models.AgentWakeup { w := wakeup; w.UpdatedAt = time.Time{}; return w }()},
-			{"missing destination url", c.Version, findingID, triggerEvent, func() models.AgentWakeup { w := wakeup; w.Config = map[string]string{}; return w }()},
-			{"unsubscribed event", c.Version, findingID, models.WakeupEventRuntimeDetection, wakeup},
+			{"empty trigger event", c.Version, findingID, "  ", webhook},
+			{"zero case version", 0, findingID, triggerEvent, webhook},
+			{"missing webhook updated at", c.Version, findingID, triggerEvent, func() models.Webhook { w := webhook; w.UpdatedAt = time.Time{}; return w }()},
+			{"missing destination url", c.Version, findingID, triggerEvent, func() models.Webhook { w := webhook; w.URL = ""; return w }()},
+			{"unsubscribed event", c.Version, findingID, models.WebhookEventRuntimeAlert, webhook},
 		} {
-			if _, _, err := a.MintCaseWakeupMCPToken(ctx, "ws_a", tc.wakeup, caseID, tc.caseVersion, tc.triggerFinding, tc.triggerEvent, resource, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
-				t.Errorf("%s error = %v, want ErrWakeupDelegationDenied", tc.name, err)
+			if _, _, err := a.MintCaseWebhookMCPToken(ctx, "ws_a", tc.webhook, caseID, tc.caseVersion, tc.triggerFinding, tc.triggerEvent, resource, time.Minute); !errors.Is(err, ErrWebhookDelegationDenied) {
+				t.Errorf("%s error = %v, want ErrWebhookDelegationDenied", tc.name, err)
 			}
 		}
-		if _, _, err := a.MintCaseWakeupMCPToken(ctx, "ws_a", wakeup, caseID, c.Version+1, findingID, triggerEvent, resource, time.Minute); !errors.Is(err, store.ErrStaleCaseVersion) {
+		if _, _, err := a.MintCaseWebhookMCPToken(ctx, "ws_a", webhook, caseID, c.Version+1, findingID, triggerEvent, resource, time.Minute); !errors.Is(err, store.ErrStaleCaseVersion) {
 			t.Errorf("stale case version error = %v, want ErrStaleCaseVersion", err)
 		}
-		if _, _, err := a.MintCaseWakeupMCPToken(ctx, "ws_a", wakeup, caseID, c.Version, "fnd_missing", triggerEvent, resource, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
-			t.Errorf("missing trigger finding error = %v, want ErrWakeupDelegationDenied", err)
-		}
-		if _, _, err := a.MintWakeupMCPToken(ctx, "ws_a", wakeup, time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
-			t.Errorf("unbound MintWakeupMCPToken error = %v, want ErrWakeupDelegationDenied", err)
+		if _, _, err := a.MintCaseWebhookMCPToken(ctx, "ws_a", webhook, caseID, c.Version, "fnd_missing", triggerEvent, resource, time.Minute); !errors.Is(err, ErrWebhookDelegationDenied) {
+			t.Errorf("missing trigger finding error = %v, want ErrWebhookDelegationDenied", err)
 		}
 	})
 
@@ -1353,14 +1348,14 @@ func TestMintCaseWakeupMCPToken(t *testing.T) {
 			t.Run(string(status), func(t *testing.T) {
 				t.Parallel()
 				a, st, owner, dbPath := setupMultiWorkspaceAtPath(t)
-				wakeup, hostID, caseID := setupWakeupCase(t, st, "ws_a", "status_"+string(status), models.WakeupDelegatorSession, owner.ID, "")
+				webhook, hostID, caseID := setupWebhookCase(t, st, "ws_a", "status_"+string(status), models.WebhookDelegatorSession, owner.ID, "")
 				c, err := st.GetCase(context.Background(), "ws_a", caseID)
 				if err != nil {
 					t.Fatalf("GetCase: %v", err)
 				}
 				setFindingStatus(t, dbPath, "ws_a", hostID, "fnd_status_"+string(status), status)
-				if _, _, err := a.MintCaseWakeupMCPToken(context.Background(), "ws_a", wakeup, caseID, c.Version, "fnd_status_"+string(status), triggerEvent, "https://hub.example.com/mcp", time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
-					t.Fatalf("%s finding error = %v, want ErrWakeupDelegationDenied", status, err)
+				if _, _, err := a.MintCaseWebhookMCPToken(context.Background(), "ws_a", webhook, caseID, c.Version, "fnd_status_"+string(status), triggerEvent, "https://hub.example.com/mcp", time.Minute); !errors.Is(err, ErrWebhookDelegationDenied) {
+					t.Fatalf("%s finding error = %v, want ErrWebhookDelegationDenied", status, err)
 				}
 			})
 		}
@@ -1379,20 +1374,20 @@ func setFindingStatus(t *testing.T, dbPath, ws, hostID, findingID string, status
 	}
 }
 
-func persistWakeup(t *testing.T, st *sqlite.SQLiteStore, w models.AgentWakeup) models.AgentWakeup {
+func persistWebhook(t *testing.T, st *sqlite.SQLiteStore, w models.Webhook) models.Webhook {
 	t.Helper()
 	if w.ID == "" {
-		w.ID = id.New("wkp")
+		w.ID = id.New("whk")
 	}
-	if w.Config == nil {
-		w.Config = map[string]string{"url": "https://hooks.example.com/wakeup"}
+	if w.URL == "" {
+		w.URL = "https://hooks.example.com/webhook"
 	}
-	if err := st.UpsertAgentWakeup(context.Background(), w); err != nil {
-		t.Fatalf("UpsertAgentWakeup: %v", err)
+	if err := st.UpsertWebhook(context.Background(), w); err != nil {
+		t.Fatalf("UpsertWebhook: %v", err)
 	}
-	stored, err := st.GetAgentWakeup(context.Background(), w.WorkspaceID, w.ID)
+	stored, err := st.GetWebhook(context.Background(), w.WorkspaceID, w.ID)
 	if err != nil {
-		t.Fatalf("GetAgentWakeup: %v", err)
+		t.Fatalf("GetWebhook: %v", err)
 	}
 	return *stored
 }
@@ -1402,19 +1397,19 @@ type mintErrorStore struct {
 	err error
 }
 
-func (m *mintErrorStore) MintWakeupOAuthTokenAtomic(context.Context, store.WakeupTokenMintParams) error {
+func (m *mintErrorStore) MintWebhookOAuthTokenAtomic(context.Context, store.WebhookTokenMintParams) error {
 	return m.err
 }
 
-func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
+func TestMintWebhookMCPTokenAtomicFailures(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	const findingID = "fnd_atomic"
-	const triggerEvent = models.WakeupEventFindingOpened
-	newEnv := func(t *testing.T) (*LocalAdminAuth, *sqlite.SQLiteStore, string, models.AgentWakeup, string) {
+	const triggerEvent = models.WebhookEventCaseOpened
+	newEnv := func(t *testing.T) (*LocalAdminAuth, *sqlite.SQLiteStore, string, models.Webhook, string) {
 		t.Helper()
 		a, st, owner := setupMultiWorkspace(t)
-		w, _, caseID := setupWakeupCase(t, st, "ws_a", "atomic", models.WakeupDelegatorSession, owner.ID, "")
+		w, _, caseID := setupWebhookCase(t, st, "ws_a", "atomic", models.WebhookDelegatorSession, owner.ID, "")
 		return a, st, "ws_a", w, caseID
 	}
 
@@ -1423,11 +1418,11 @@ func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
 		a, st, ws, w, caseID := newEnv(t)
 		updated := w
 		updated.UpdatedAt = w.UpdatedAt.Add(time.Second)
-		if err := st.UpsertAgentWakeup(ctx, updated); err != nil {
-			t.Fatalf("UpsertAgentWakeup: %v", err)
+		if err := st.UpsertWebhook(ctx, updated); err != nil {
+			t.Fatalf("UpsertWebhook: %v", err)
 		}
-		if _, _, err := a.MintCaseWakeupMCPToken(ctx, ws, w, caseID, 1, findingID, triggerEvent, "https://hub.example.com/mcp", time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
-			t.Fatalf("stale wakeup error = %v, want ErrWakeupDelegationDenied", err)
+		if _, _, err := a.MintCaseWebhookMCPToken(ctx, ws, w, caseID, 1, findingID, triggerEvent, "https://hub.example.com/mcp", time.Minute); !errors.Is(err, ErrWebhookDelegationDenied) {
+			t.Fatalf("stale webhook error = %v, want ErrWebhookDelegationDenied", err)
 		}
 	})
 
@@ -1435,24 +1430,24 @@ func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
 		t.Parallel()
 		a, st, ws, w, caseID := newEnv(t)
 		updated := w
-		updated.Config = map[string]string{"url": "https://hooks.example.com/moved"}
+		updated.URL = "https://hooks.example.com/moved"
 		updated.UpdatedAt = w.UpdatedAt.Add(time.Second)
-		if err := st.UpsertAgentWakeup(ctx, updated); err != nil {
-			t.Fatalf("UpsertAgentWakeup: %v", err)
+		if err := st.UpsertWebhook(ctx, updated); err != nil {
+			t.Fatalf("UpsertWebhook: %v", err)
 		}
-		if _, _, err := a.MintCaseWakeupMCPToken(ctx, ws, w, caseID, 1, findingID, triggerEvent, "https://hub.example.com/mcp", time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
-			t.Fatalf("changed url error = %v, want ErrWakeupDelegationDenied", err)
+		if _, _, err := a.MintCaseWebhookMCPToken(ctx, ws, w, caseID, 1, findingID, triggerEvent, "https://hub.example.com/mcp", time.Minute); !errors.Is(err, ErrWebhookDelegationDenied) {
+			t.Fatalf("changed url error = %v, want ErrWebhookDelegationDenied", err)
 		}
 	})
 
-	t.Run("deleted wakeup", func(t *testing.T) {
+	t.Run("deleted webhook", func(t *testing.T) {
 		t.Parallel()
 		a, st, ws, w, caseID := newEnv(t)
-		if err := st.DeleteAgentWakeup(ctx, ws, w.ID); err != nil {
-			t.Fatalf("DeleteAgentWakeup: %v", err)
+		if err := st.DeleteWebhook(ctx, ws, w.ID); err != nil {
+			t.Fatalf("DeleteWebhook: %v", err)
 		}
-		if _, _, err := a.MintCaseWakeupMCPToken(ctx, ws, w, caseID, 1, findingID, triggerEvent, "https://hub.example.com/mcp", time.Minute); !errors.Is(err, ErrWakeupDelegationDenied) {
-			t.Fatalf("deleted wakeup error = %v, want ErrWakeupDelegationDenied", err)
+		if _, _, err := a.MintCaseWebhookMCPToken(ctx, ws, w, caseID, 1, findingID, triggerEvent, "https://hub.example.com/mcp", time.Minute); !errors.Is(err, ErrWebhookDelegationDenied) {
+			t.Fatalf("deleted webhook error = %v, want ErrWebhookDelegationDenied", err)
 		}
 	})
 
@@ -1461,23 +1456,23 @@ func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
 		a, st, ws, w, caseID := newEnv(t)
 		transient := errors.New("transient db failure")
 		a.st = &mintErrorStore{SQLiteStore: st, err: transient}
-		_, _, err := a.MintCaseWakeupMCPToken(ctx, ws, w, caseID, 1, findingID, triggerEvent, "https://hub.example.com/mcp", time.Minute)
+		_, _, err := a.MintCaseWebhookMCPToken(ctx, ws, w, caseID, 1, findingID, triggerEvent, "https://hub.example.com/mcp", time.Minute)
 		if !errors.Is(err, transient) {
 			t.Fatalf("transient error = %v, want %v", err, transient)
 		}
-		if errors.Is(err, ErrWakeupDelegationDenied) {
+		if errors.Is(err, ErrWebhookDelegationDenied) {
 			t.Fatalf("transient error was wrapped as delegation denial: %v", err)
 		}
 	})
 }
 
-func TestWakeupTokenAuthentication(t *testing.T) {
+func TestWebhookTokenAuthentication(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	a, st, owner := setupMultiWorkspace(t)
 	ws := "ws_a"
-	wakeup, _, caseID := setupWakeupCase(t, st, ws, "auth", models.WakeupDelegatorSession, owner.ID, "")
-	raw, expiresAt := mintCaseWakeupToken(t, a, st, ws, wakeup, caseID, "", 0)
+	webhook, _, caseID := setupWebhookCase(t, st, ws, "auth", models.WebhookDelegatorSession, owner.ID, "")
+	raw, expiresAt := mintCaseWebhookToken(t, a, st, ws, webhook, caseID, "", 0)
 	resource := "https://hub.example.com/mcp"
 
 	req := httptest.NewRequest("GET", "/api/v1/hosts", nil)
@@ -1489,13 +1484,13 @@ func TestWakeupTokenAuthentication(t *testing.T) {
 	if p.Kind != PrincipalOAuth || p.WorkspaceID != ws || p.AllWorkspaces || p.UserID != "" {
 		t.Errorf("unexpected principal: %+v", p)
 	}
-	if p.Role != "case_reader" || p.Name != "wakeup-agent" {
+	if p.Role != "case_reader" || p.Name != "webhook-agent" {
 		t.Errorf("unexpected role/name: %+v", p)
 	}
 	if !p.IsCaseToken() || p.CaseBinding == nil {
 		t.Fatalf("principal is not a case token: %+v", p)
 	}
-	if p.CaseBinding.WorkspaceID != ws || p.CaseBinding.CaseID != caseID || p.CaseBinding.WakeupID != wakeup.ID ||
+	if p.CaseBinding.WorkspaceID != ws || p.CaseBinding.CaseID != caseID || p.CaseBinding.WakeupID != webhook.ID ||
 		p.CaseBinding.Resource != resource || len(p.CaseBinding.BindingHash) != 32 || p.CaseBinding.WakeupUpdatedAt == "" {
 		t.Errorf("unexpected case binding: %+v", p.CaseBinding)
 	}
@@ -1520,12 +1515,12 @@ func TestWakeupTokenAuthentication(t *testing.T) {
 			t.Errorf("case token unexpectedly has scope %q", scope)
 		}
 	}
-	if CanDelegateWakeupMCPToken(p) {
-		t.Error("case token must never delegate wakeup tokens")
+	if CanDelegateWebhookMCPToken(p) {
+		t.Error("case token must never delegate webhook tokens")
 	}
-	delegated := models.AgentWakeup{IncludeMCPToken: true}
-	if err := ApplyWakeupDelegation(&delegated, p); !errors.Is(err, ErrForbidden) {
-		t.Errorf("ApplyWakeupDelegation case token error = %v, want ErrForbidden", err)
+	delegated := models.Webhook{IncludeMCPToken: true}
+	if err := ApplyWebhookDelegation(&delegated, p); !errors.Is(err, ErrForbidden) {
+		t.Errorf("ApplyWebhookDelegation case token error = %v, want ErrForbidden", err)
 	}
 
 	for _, tc := range []struct {
@@ -1594,24 +1589,24 @@ func TestWakeupTokenAuthentication(t *testing.T) {
 		t.Fatalf("RevokeOAuthToken: %v", err)
 	}
 	if _, err := a.VerifyOAuthToken(ctx, raw); !errors.Is(err, ErrInvalidToken) {
-		t.Fatalf("revoked wakeup token error = %v, want ErrInvalidToken", err)
+		t.Fatalf("revoked webhook token error = %v, want ErrInvalidToken", err)
 	}
 
-	expiringRaw, expiringAt := mintCaseWakeupToken(t, a, st, ws, wakeup, caseID, "", 0)
+	expiringRaw, expiringAt := mintCaseWebhookToken(t, a, st, ws, webhook, caseID, "", 0)
 	originalNow := a.now
 	a.now = func() time.Time { return expiringAt.Add(time.Second) }
 	if _, err := a.VerifyOAuthToken(ctx, expiringRaw); !errors.Is(err, ErrInvalidToken) {
-		t.Fatalf("expired wakeup token error = %v, want ErrInvalidToken", err)
+		t.Fatalf("expired webhook token error = %v, want ErrInvalidToken", err)
 	}
 	a.now = originalNow
 }
 
-func TestWakeupTokenRejectsExcessiveLifetime(t *testing.T) {
+func TestWebhookTokenRejectsExcessiveLifetime(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	a, st, owner := setupMultiWorkspace(t)
-	wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "ttl", models.WakeupDelegatorSession, owner.ID, "")
-	raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+	webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "ttl", models.WebhookDelegatorSession, owner.ID, "")
+	raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 	stored, err := st.GetOAuthTokenByAccessHash(ctx, a.HashToken(raw))
 	if err != nil {
 		t.Fatalf("GetOAuthTokenByAccessHash: %v", err)
@@ -1624,15 +1619,15 @@ func TestWakeupTokenRejectsExcessiveLifetime(t *testing.T) {
 	}
 }
 
-func TestWakeupTokenLiveRevalidation(t *testing.T) {
+func TestWebhookTokenLiveRevalidation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("deleted delegator user", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner, dbPath := setupMultiWorkspaceAtPath(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "deleted_user", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "deleted_user", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		if _, err := a.VerifyOAuthToken(ctx, raw); err != nil {
 			t.Fatalf("VerifyOAuthToken before delete: %v", err)
 		}
@@ -1649,8 +1644,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateAPIKey: %v", err)
 		}
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "revoked_key", models.WakeupDelegatorAPIKey, "", key.ID)
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "revoked_key", models.WebhookDelegatorAPIKey, "", key.ID)
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		if _, err := a.VerifyOAuthToken(ctx, raw); err != nil {
 			t.Fatalf("VerifyOAuthToken before revoke: %v", err)
 		}
@@ -1671,8 +1666,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateAPIKey: %v", err)
 		}
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "expired_key", models.WakeupDelegatorAPIKey, "", key.ID)
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "expired_key", models.WebhookDelegatorAPIKey, "", key.ID)
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		if _, err := a.VerifyOAuthToken(ctx, raw); err != nil {
 			t.Fatalf("VerifyOAuthToken before expiry: %v", err)
 		}
@@ -1684,37 +1679,37 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 		}
 	})
 
-	t.Run("changed wakeup url", func(t *testing.T) {
+	t.Run("changed webhook url", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "changed_url", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "changed_url", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		if _, err := a.VerifyOAuthToken(ctx, raw); err != nil {
 			t.Fatalf("VerifyOAuthToken before change: %v", err)
 		}
-		updated := wakeup
-		updated.Config = map[string]string{"url": "https://evil.example.com/wakeup"}
-		if err := st.UpsertAgentWakeup(ctx, updated); err != nil {
-			t.Fatalf("UpsertAgentWakeup: %v", err)
+		updated := webhook
+		updated.URL = "https://evil.example.com/webhook"
+		if err := st.UpsertWebhook(ctx, updated); err != nil {
+			t.Fatalf("UpsertWebhook: %v", err)
 		}
 		if _, err := a.VerifyOAuthToken(ctx, raw); !errors.Is(err, ErrInvalidToken) {
-			t.Fatalf("changed wakeup url error = %v, want ErrInvalidToken", err)
+			t.Fatalf("changed webhook url error = %v, want ErrInvalidToken", err)
 		}
 	})
 
 	t.Run("disabled include mcp token", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "disabled", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "disabled", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		if _, err := a.VerifyOAuthToken(ctx, raw); err != nil {
 			t.Fatalf("VerifyOAuthToken before disable: %v", err)
 		}
-		updated := wakeup
+		updated := webhook
 		updated.IncludeMCPToken = false
-		updated.UpdatedAt = wakeup.UpdatedAt.Add(time.Second)
-		if err := st.UpsertAgentWakeup(ctx, updated); err != nil {
-			t.Fatalf("UpsertAgentWakeup: %v", err)
+		updated.UpdatedAt = webhook.UpdatedAt.Add(time.Second)
+		if err := st.UpsertWebhook(ctx, updated); err != nil {
+			t.Fatalf("UpsertWebhook: %v", err)
 		}
 		if _, err := a.VerifyOAuthToken(ctx, raw); !errors.Is(err, ErrInvalidToken) {
 			t.Fatalf("disabled include_mcp_token error = %v, want ErrInvalidToken", err)
@@ -1724,8 +1719,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	t.Run("closed case", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "closed", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "closed", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		if _, err := a.VerifyOAuthToken(ctx, raw); err != nil {
 			t.Fatalf("VerifyOAuthToken before close: %v", err)
 		}
@@ -1747,8 +1742,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	t.Run("detached case", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, hostID, caseID := setupWakeupCase(t, st, "ws_a", "detached", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, hostID, caseID := setupWebhookCase(t, st, "ws_a", "detached", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		stored, err := st.GetOAuthTokenByAccessHash(ctx, a.HashToken(raw))
 		if err != nil {
 			t.Fatalf("GetOAuthTokenByAccessHash: %v", err)
@@ -1765,8 +1760,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	t.Run("tampered binding hash", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "tampered", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "tampered", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		stored, err := st.GetOAuthTokenByAccessHash(ctx, a.HashToken(raw))
 		if err != nil {
 			t.Fatalf("GetOAuthTokenByAccessHash: %v", err)
@@ -1784,8 +1779,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	t.Run("refresh credentials attached", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "refresh", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "refresh", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		stored, err := st.GetOAuthTokenByAccessHash(ctx, a.HashToken(raw))
 		if err != nil {
 			t.Fatalf("GetOAuthTokenByAccessHash: %v", err)
@@ -1810,8 +1805,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	t.Run("ttl over max", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "longttl", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "longttl", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		stored, err := st.GetOAuthTokenByAccessHash(ctx, a.HashToken(raw))
 		if err != nil {
 			t.Fatalf("GetOAuthTokenByAccessHash: %v", err)
@@ -1827,8 +1822,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	t.Run("revoked token", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "revoked_token", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "revoked_token", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		stored, err := st.GetOAuthTokenByAccessHash(ctx, a.HashToken(raw))
 		if err != nil {
 			t.Fatalf("GetOAuthTokenByAccessHash: %v", err)
@@ -1844,8 +1839,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	t.Run("expired token", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "expired_token", models.WakeupDelegatorSession, owner.ID, "")
-		raw, expiresAt := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "expired_token", models.WebhookDelegatorSession, owner.ID, "")
+		raw, expiresAt := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		originalNow := a.now
 		a.now = func() time.Time { return expiresAt.Add(time.Second) }
 		defer func() { a.now = originalNow }()
@@ -1857,8 +1852,8 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	t.Run("missing or malformed binding", func(t *testing.T) {
 		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
-		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "malformed", models.WakeupDelegatorSession, owner.ID, "")
-		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
+		webhook, _, caseID := setupWebhookCase(t, st, "ws_a", "malformed", models.WebhookDelegatorSession, owner.ID, "")
+		raw, _ := mintCaseWebhookToken(t, a, st, "ws_a", webhook, caseID, "", time.Minute)
 		stored, err := st.GetOAuthTokenByAccessHash(ctx, a.HashToken(raw))
 		if err != nil {
 			t.Fatalf("GetOAuthTokenByAccessHash: %v", err)
@@ -1868,9 +1863,10 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 			mutate func(*models.OAuthToken)
 		}{
 			{"wrong client", func(tok *models.OAuthToken) { tok.ClientID = "rogue" }},
+			{"retired client", func(tok *models.OAuthToken) { tok.ClientID = "vulnfrog-wakeup" }},
 			{"missing workspace", func(tok *models.OAuthToken) { tok.WorkspaceID = "" }},
 			{"missing case", func(tok *models.OAuthToken) { tok.CaseID = "" }},
-			{"missing wakeup", func(tok *models.OAuthToken) { tok.WakeupID = "" }},
+			{"missing webhook", func(tok *models.OAuthToken) { tok.WakeupID = "" }},
 			{"missing resource", func(tok *models.OAuthToken) { tok.Resource = "" }},
 			{"legacy case uri resource", func(tok *models.OAuthToken) { tok.Resource = "vulnfrog://cases/" + tok.CaseID }},
 			{"non-loopback http resource", func(tok *models.OAuthToken) { tok.Resource = "http://hub.example.com/mcp" }},
@@ -1949,41 +1945,41 @@ func TestAPIKeyCaseAndScanPermissions(t *testing.T) {
 	}
 }
 
-func TestApplyWakeupDelegation(t *testing.T) {
+func TestApplyWebhookDelegation(t *testing.T) {
 	t.Parallel()
 	readOnly := models.ReadOnlyPermissions()
 	admin := &Principal{Kind: PrincipalUser, ID: "usr_1", WorkspaceID: "ws_a", Permissions: append([]string{models.PermAlertsWrite}, readOnly...)}
-	w := models.AgentWakeup{IncludeMCPToken: true}
-	if err := ApplyWakeupDelegation(&w, admin); err != nil {
-		t.Fatalf("ApplyWakeupDelegation: %v", err)
+	w := models.Webhook{IncludeMCPToken: true}
+	if err := ApplyWebhookDelegation(&w, admin); err != nil {
+		t.Fatalf("ApplyWebhookDelegation: %v", err)
 	}
-	if w.DelegatedByType != models.WakeupDelegatorSession || w.DelegatedByUserID != "usr_1" || w.DelegatedByKeyID != "" || !slices.Equal(w.DelegatedPerms, readOnly) {
+	if w.DelegatedByType != models.WebhookDelegatorSession || w.DelegatedByUserID != "usr_1" || w.DelegatedByKeyID != "" || !slices.Equal(w.DelegatedPerms, readOnly) {
 		t.Fatalf("unexpected delegation: %+v", w)
 	}
-	if err := ApplyWakeupDelegation(&w, &Principal{Kind: PrincipalAPIKey, ID: "key_1", UserID: "usr_1", Permissions: admin.Permissions}); err != nil {
-		t.Fatalf("ApplyWakeupDelegation api key: %v", err)
+	if err := ApplyWebhookDelegation(&w, &Principal{Kind: PrincipalAPIKey, ID: "key_1", UserID: "usr_1", Permissions: admin.Permissions}); err != nil {
+		t.Fatalf("ApplyWebhookDelegation api key: %v", err)
 	}
-	if w.DelegatedByType != models.WakeupDelegatorAPIKey || w.DelegatedByKeyID != "key_1" || w.DelegatedByUserID != "usr_1" {
+	if w.DelegatedByType != models.WebhookDelegatorAPIKey || w.DelegatedByKeyID != "key_1" || w.DelegatedByUserID != "usr_1" {
 		t.Fatalf("unexpected api key delegation: %+v", w)
 	}
 	viewer := &Principal{Kind: PrincipalUser, ID: "usr_1", Permissions: readOnly}
-	if err := ApplyWakeupDelegation(&w, viewer); !errors.Is(err, ErrForbidden) {
+	if err := ApplyWebhookDelegation(&w, viewer); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("viewer delegation error = %v, want ErrForbidden", err)
 	}
-	disabled := models.AgentWakeup{IncludeMCPToken: false}
-	if err := ApplyWakeupDelegation(&disabled, nil); err != nil || disabled.DelegatedPerms != nil || disabled.DelegatedByType != "" {
-		t.Fatalf("disabled delegation: err=%v wakeup=%+v", err, disabled)
+	disabled := models.Webhook{IncludeMCPToken: false}
+	if err := ApplyWebhookDelegation(&disabled, nil); err != nil || disabled.DelegatedPerms != nil || disabled.DelegatedByType != "" {
+		t.Fatalf("disabled delegation: err=%v webhook=%+v", err, disabled)
 	}
-	if err := ApplyWakeupDelegation(nil, admin); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("nil wakeup error = %v, want ErrForbidden", err)
+	if err := ApplyWebhookDelegation(nil, admin); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("nil webhook error = %v, want ErrForbidden", err)
 	}
 	caseToken := &Principal{Kind: PrincipalOAuth, ID: "tok_case", WorkspaceID: "ws_a", Permissions: admin.Permissions, CaseBinding: &models.CaseBinding{WorkspaceID: "ws_a", CaseID: "case_1"}}
 	caseToken.IndexPermissions()
-	if CanDelegateWakeupMCPToken(caseToken) {
-		t.Fatal("case token must not delegate wakeup tokens")
+	if CanDelegateWebhookMCPToken(caseToken) {
+		t.Fatal("case token must not delegate webhook tokens")
 	}
-	caseWakeup := models.AgentWakeup{IncludeMCPToken: true}
-	if err := ApplyWakeupDelegation(&caseWakeup, caseToken); !errors.Is(err, ErrForbidden) {
+	caseWebhook := models.Webhook{IncludeMCPToken: true}
+	if err := ApplyWebhookDelegation(&caseWebhook, caseToken); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("case token delegation error = %v, want ErrForbidden", err)
 	}
 }
@@ -2621,15 +2617,15 @@ func TestPrincipalExpiresAt(t *testing.T) {
 	now2 := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
 	a2.now = func() time.Time { return now2 }
 
-	wakeupExp := now2.Add(time.Minute)
-	wakeup, _, wakeupCaseID := setupWakeupCase(t, st2, "ws_a", "expiry", models.WakeupDelegatorSession, user2.ID, "")
-	wakeupRaw, _ := mintCaseWakeupToken(t, a2, st2, "ws_a", wakeup, wakeupCaseID, "", time.Minute)
-	wakeupPrincipal, err := a2.VerifyOAuthToken(ctx, wakeupRaw)
+	webhookExp := now2.Add(time.Minute)
+	webhook, _, webhookCaseID := setupWebhookCase(t, st2, "ws_a", "expiry", models.WebhookDelegatorSession, user2.ID, "")
+	webhookRaw, _ := mintCaseWebhookToken(t, a2, st2, "ws_a", webhook, webhookCaseID, "", time.Minute)
+	webhookPrincipal, err := a2.VerifyOAuthToken(ctx, webhookRaw)
 	if err != nil {
-		t.Fatalf("VerifyOAuthToken wakeup: %v", err)
+		t.Fatalf("VerifyOAuthToken webhook: %v", err)
 	}
-	if wakeupPrincipal.ExpiresAt == nil || !wakeupPrincipal.ExpiresAt.Equal(wakeupExp) || wakeupPrincipal.ExpiresAt.Location() != time.UTC {
-		t.Fatalf("wakeup ExpiresAt = %v, want %v UTC", wakeupPrincipal.ExpiresAt, wakeupExp)
+	if webhookPrincipal.ExpiresAt == nil || !webhookPrincipal.ExpiresAt.Equal(webhookExp) || webhookPrincipal.ExpiresAt.Location() != time.UTC {
+		t.Fatalf("webhook ExpiresAt = %v, want %v UTC", webhookPrincipal.ExpiresAt, webhookExp)
 	}
 
 	pinnedExp := now2.Add(30 * time.Minute)
@@ -2674,7 +2670,7 @@ func TestPrincipalExpiresAt(t *testing.T) {
 		"session":   session,
 		"api_key":   expiringPrincipal,
 		"permanent": permanentPrincipal,
-		"wakeup":    wakeupPrincipal,
+		"webhook":   webhookPrincipal,
 		"pinned":    pinnedPrincipal,
 		"multi":     multiPrincipal,
 		"resolved":  resolved,

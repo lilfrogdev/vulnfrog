@@ -352,8 +352,8 @@ func TestEvidencePackSignedRoundTripAndDeterministicManifest(t *testing.T) {
 	if manifest1.WorkspaceID != "ws-test" || manifest1.HostCount != 2 {
 		t.Fatalf("unexpected manifest header: %+v", manifest1)
 	}
-	if len(manifest1.Frameworks) != 7 {
-		t.Fatalf("frameworks = %v, want 7", manifest1.Frameworks)
+	if len(manifest1.Frameworks) != 3 {
+		t.Fatalf("frameworks = %v, want 3", manifest1.Frameworks)
 	}
 	if !sort.StringsAreSorted(manifest1.Frameworks) {
 		t.Fatalf("frameworks not sorted: %v", manifest1.Frameworks)
@@ -480,7 +480,7 @@ func TestEvidencePackSignedRoundTripAndDeterministicManifest(t *testing.T) {
 		t.Fatal("expected unknown framework to be rejected")
 	}
 	dupFramework := epTestOptions()
-	dupFramework.Frameworks = []string{"soc2", "soc2"}
+	dupFramework.Frameworks = []string{"cis_ubuntu", "cis_ubuntu"}
 	if _, _, err := BuildEvidencePack(hosts, snapshots, findings, dupFramework); err == nil {
 		t.Fatal("expected duplicate framework to be rejected")
 	}
@@ -490,7 +490,7 @@ func TestEvidencePackUnsignedAndDowngradeProtection(t *testing.T) {
 	key := epTestGenerateKey(t)
 	wrongKey := epTestGenerateKey(t)
 	opts := epTestOptions()
-	opts.Frameworks = []string{"soc2", "iso27001"}
+	opts.Frameworks = []string{"cis_ubuntu", "cis_rhel"}
 	unsignedArchive, unsignedManifest := epTestBuild(t, opts)
 	unsignedArchive2, _ := epTestBuild(t, opts)
 	if !bytes.Equal(unsignedArchive, unsignedArchive2) {
@@ -533,7 +533,7 @@ func TestEvidencePackUnsignedAndDowngradeProtection(t *testing.T) {
 	}
 
 	signedOpts := epTestOptions()
-	signedOpts.Frameworks = []string{"soc2", "iso27001"}
+	signedOpts.Frameworks = []string{"cis_ubuntu", "cis_rhel"}
 	signedOpts.SigningKeyPEM = key.privPEM
 	signedArchive, signedManifest := epTestBuild(t, signedOpts)
 	if !signedManifest.Signed {
@@ -560,7 +560,7 @@ func TestEvidencePackUnsignedAndDowngradeProtection(t *testing.T) {
 func TestEvidencePackTamperDetection(t *testing.T) {
 	key := epTestGenerateKey(t)
 	opts := epTestOptions()
-	opts.Frameworks = []string{"soc2", "iso27001"}
+	opts.Frameworks = []string{"cis_ubuntu", "cis_rhel"}
 	archive, _ := epTestBuild(t, opts)
 	verifyOpts := EvidencePackVerifyOptions{AllowUnsigned: true}
 	tarBytes := epTestDecompress(t, archive)
@@ -759,7 +759,7 @@ func TestEvidencePackTamperDetection(t *testing.T) {
 
 	t.Run("signed manifest tamper fails signature", func(t *testing.T) {
 		signedOpts := epTestOptions()
-		signedOpts.Frameworks = []string{"soc2", "iso27001"}
+		signedOpts.Frameworks = []string{"cis_ubuntu", "cis_rhel"}
 		signedOpts.SigningKeyPEM = key.privPEM
 		signedArchive, _ := epTestBuild(t, signedOpts)
 		tampered := epTestRewriteArchive(t, signedArchive, func(entries []epTestRawEntry) []epTestRawEntry {
@@ -887,7 +887,7 @@ func TestEvidencePackResign(t *testing.T) {
 	oldKey := epTestGenerateKey(t)
 	newKey := epTestGenerateKey(t)
 	opts := epTestOptions()
-	opts.Frameworks = []string{"soc2", "iso27001"}
+	opts.Frameworks = []string{"cis_ubuntu", "cis_rhel"}
 	unsignedArchive, unsignedManifest := epTestBuild(t, opts)
 
 	if _, _, err := ResignEvidencePackArchive(unsignedArchive, newKey.priv, EvidencePackVerifyOptions{}); err == nil {
@@ -913,7 +913,7 @@ func TestEvidencePackResign(t *testing.T) {
 	epTestExpectInvalid(t, unsignedResigned, EvidencePackVerifyOptions{PubKeyPEM: oldKey.pubPEM, PubKeySupplied: true}, "resigned with wrong key")
 
 	signedOpts := epTestOptions()
-	signedOpts.Frameworks = []string{"soc2", "iso27001"}
+	signedOpts.Frameworks = []string{"cis_ubuntu", "cis_rhel"}
 	signedOpts.SigningKeyPEM = oldKey.privPEM
 	signedArchive, signedManifest := epTestBuild(t, signedOpts)
 
@@ -954,10 +954,10 @@ func TestEvidencePackResign(t *testing.T) {
 func TestEvidencePackManifestValidationHelpers(t *testing.T) {
 	key := epTestGenerateKey(t)
 	opts := epTestOptions()
-	opts.Frameworks = []string{"soc2"}
+	opts.Frameworks = []string{"cis_ubuntu"}
 	opts.SigningKeyPEM = key.privPEM
 	archive, manifest := epTestBuild(t, opts)
-	if manifest.Frameworks[0] != "soc2" {
+	if manifest.Frameworks[0] != "cis_ubuntu" {
 		t.Fatalf("frameworks = %v", manifest.Frameworks)
 	}
 	var decoded map[string]any

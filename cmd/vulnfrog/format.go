@@ -96,6 +96,16 @@ func joinOrDash(items []string) string {
 	return strings.Join(parts, ", ")
 }
 
+func writeJSONField(a *cliApp, g globalFlags, payload any, label string) (int, bool) {
+	if !g.JSON {
+		return 0, false
+	}
+	if err := writeJSONOut(a.stdout, payload); err != nil {
+		return a.errf("encode %s: %v", label, err), true
+	}
+	return 0, true
+}
+
 func writeJSONOut(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)

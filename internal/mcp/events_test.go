@@ -465,8 +465,8 @@ func TestLegacyProtocolPreservedAndDiscoverInterleaved(t *testing.T) {
 	if _, ok := legacyTools["cacheScope"]; ok {
 		t.Fatalf("legacy tools/list included cacheScope: %+v", legacyTools)
 	}
-	if got := len(asSlice(t, legacyTools["tools"])); got != 38 {
-		t.Fatalf("legacy tools count = %d, want 38", got)
+	if got := len(asSlice(t, legacyTools["tools"])); got != 36 {
+		t.Fatalf("legacy tools count = %d, want 36", got)
 	}
 	legacyPrompts := evResultMap(t, evRequest(t, s, token, "prompts/list", nil, nil))
 	if _, ok := legacyPrompts["resultType"]; ok {
@@ -522,8 +522,8 @@ func TestLegacyProtocolPreservedAndDiscoverInterleaved(t *testing.T) {
 	if modernTools["resultType"] != "complete" || modernTools["ttlMs"] != float64(0) || modernTools["cacheScope"] != "private" {
 		t.Fatalf("modern tools/list metadata = %+v", modernTools)
 	}
-	if got := len(asSlice(t, modernTools["tools"])); got != 38 {
-		t.Fatalf("modern tools count = %d, want 38", got)
+	if got := len(asSlice(t, modernTools["tools"])); got != 36 {
+		t.Fatalf("modern tools count = %d, want 36", got)
 	}
 	modernPrompts := evResultMap(t, evRequest(t, s, token, "prompts/list", nil, evModernHeaders("prompts/list", "")))
 	if modernPrompts["resultType"] != "complete" || modernPrompts["ttlMs"] != float64(0) || modernPrompts["cacheScope"] != "private" {
@@ -1659,38 +1659,37 @@ func TestEventCursorSecurity(t *testing.T) {
 	}, evModernHeaders("events/poll", store.SignalKindRuntimeDetected)), -32602, "Invalid cursor")
 
 	seedCaseResourceFixture(t, st, models.DefaultWorkspaceID, "hst_ev_case", "case_ev_test", "fnd_ev_case", models.CategoryRuntime)
-	declarativeWakeup := models.AgentWakeup{
-		ID:              "wkp_ev_test",
+	declarativeWebhook := models.Webhook{
+		ID:              "whk_ev_test",
 		WorkspaceID:     models.DefaultWorkspaceID,
-		Name:            "declarative wakeup",
-		TargetType:      models.WakeupTargetAgentWebhook,
+		Name:            "declarative webhook",
 		Enabled:         true,
 		MinSeverity:     models.SeverityHigh,
-		Events:          []string{models.WakeupEventFindingOpened},
-		Config:          map[string]string{"url": "https://agent.example/hook"},
+		Events:          []string{models.WebhookEventCaseOpened},
+		URL:             "https://agent.example/hook",
 		IncludeMCPToken: true,
-		DelegatedByType: models.WakeupDelegatorDeclarative,
+		DelegatedByType: models.WebhookDelegatorDeclarative,
 		DelegatedPerms:  models.ReadOnlyPermissions(),
 		UpdatedAt:       now,
 	}
-	if err := st.UpsertAgentWakeup(ctx, declarativeWakeup); err != nil {
-		t.Fatalf("UpsertAgentWakeup: %v", err)
+	if err := st.UpsertWebhook(ctx, declarativeWebhook); err != nil {
+		t.Fatalf("UpsertWebhook: %v", err)
 	}
-	storedWakeup, err := st.GetAgentWakeup(ctx, models.DefaultWorkspaceID, declarativeWakeup.ID)
+	storedWebhook, err := st.GetWebhook(ctx, models.DefaultWorkspaceID, declarativeWebhook.ID)
 	if err != nil {
-		t.Fatalf("GetAgentWakeup: %v", err)
+		t.Fatalf("GetWebhook: %v", err)
 	}
 	caseRec, err := st.GetCase(ctx, models.DefaultWorkspaceID, "case_ev_test")
 	if err != nil {
 		t.Fatalf("GetCase: %v", err)
 	}
-	wakeupToken1, _, err := a.MintCaseWakeupMCPToken(ctx, models.DefaultWorkspaceID, *storedWakeup, caseRec.ID, caseRec.Version, "fnd_ev_case", models.WakeupEventFindingOpened, "https://vulnfrog.test/mcp", time.Minute)
+	webhookToken1, _, err := a.MintCaseWebhookMCPToken(ctx, models.DefaultWorkspaceID, *storedWebhook, caseRec.ID, caseRec.Version, "fnd_ev_case", models.WebhookEventCaseOpened, "https://vulnfrog.test/mcp", time.Minute)
 	if err != nil {
-		t.Fatalf("MintCaseWakeupMCPToken 1: %v", err)
+		t.Fatalf("MintCaseWebhookMCPToken 1: %v", err)
 	}
-	wakeupToken2, _, err := a.MintCaseWakeupMCPToken(ctx, models.DefaultWorkspaceID, *storedWakeup, caseRec.ID, caseRec.Version, "fnd_ev_case", models.WakeupEventFindingOpened, "https://vulnfrog.test/mcp", time.Minute)
+	webhookToken2, _, err := a.MintCaseWebhookMCPToken(ctx, models.DefaultWorkspaceID, *storedWebhook, caseRec.ID, caseRec.Version, "fnd_ev_case", models.WebhookEventCaseOpened, "https://vulnfrog.test/mcp", time.Minute)
 	if err != nil {
-		t.Fatalf("MintCaseWakeupMCPToken 2: %v", err)
+		t.Fatalf("MintCaseWebhookMCPToken 2: %v", err)
 	}
 	for _, tc := range []struct {
 		name    string
@@ -1705,7 +1704,7 @@ func TestEventCursorSecurity(t *testing.T) {
 		{"tools/call", "tools/call", map[string]any{"name": "list_hosts", "arguments": map[string]any{}}, nil},
 		{"prompts/list", "prompts/list", nil, nil},
 	} {
-		for _, token := range []string{wakeupToken1, wakeupToken2} {
+		for _, token := range []string{webhookToken1, webhookToken2} {
 			evExpectError(t, evRequest(t, s, token, tc.method, tc.params, tc.headers), errCodeForbidden, "forbidden: case-scoped token is restricted to assigned case resources")
 		}
 	}

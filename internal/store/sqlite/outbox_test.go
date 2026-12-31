@@ -47,8 +47,8 @@ func TestDeliveryOutboxLifecycleDedupeLeaseCASAndPrune(t *testing.T) {
 	item := models.DeliveryOutboxItem{
 		ID:            "dlv_1",
 		WorkspaceID:   ws,
-		Kind:          models.DeliveryKindAlert,
-		DedupeKey:     "alert:ch1:fp1",
+		Kind:          models.DeliveryKindWebhook,
+		DedupeKey:     "webhook:whk1:fp1",
 		PayloadJSON:   `{"channel_id":"ch1"}`,
 		MaxAttempts:   2,
 		NextAttemptAt: now,
@@ -113,9 +113,9 @@ func TestDeliveryOutboxLifecycleDedupeLeaseCASAndPrune(t *testing.T) {
 	deliveredOld := models.DeliveryOutboxItem{
 		ID:            "dlv_done_old",
 		WorkspaceID:   ws,
-		Kind:          models.DeliveryKindWakeup,
-		DedupeKey:     "wakeup:old",
-		PayloadJSON:   `{"wakeup_id":"w1"}`,
+		Kind:          models.DeliveryKindCaseWebhook,
+		DedupeKey:     "case_webhook:old",
+		PayloadJSON:   `{"webhook_id":"w1"}`,
 		MaxAttempts:   3,
 		NextAttemptAt: oldTime,
 		CreatedAt:     oldTime,

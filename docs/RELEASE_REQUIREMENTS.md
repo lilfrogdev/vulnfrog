@@ -15,7 +15,7 @@ major releases.
   `golang.org/x/crypto`, `golang.org/x/sys`, `golang.org/x/term`,
   `gopkg.in/yaml.v3`, and `modernc.org/sqlite`. Adding, removing, or swapping a
   direct dependency requires a release plan that explicitly accounts for it.
-- **MCP surface stays exact.** The server exposes exactly 38 MCP tools. Tool
+- **MCP surface stays exact.** The server exposes exactly 36 MCP tools. Tool
   additions, removals, or schema changes that affect clients require an explicit
   planned release rather than a patch surprise.
 - **Frozen paths stay untouched when out of scope.** Files frozen by a release
