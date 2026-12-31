@@ -156,9 +156,10 @@ expect_ci_race_fail "CI_RACE_PACKAGES_FILE override with --list" \
 
 echo "PASS ci-race.sh negative checks"
 
-parse_ci_yaml() {
-  local out="$1"
-  local err="$2"
+parse_workflow_yaml() {
+  local workflow="$1"
+  local out="$2"
+  local err="$3"
   : >"$err"
   if command -v ruby >/dev/null 2>&1; then
     if ruby -ryaml -rjson -e '
@@ -174,12 +175,12 @@ parse_ci_yaml() {
       end
       data = YAML.respond_to?(:safe_load_file) ? YAML.safe_load_file(ARGV[0]) : YAML.safe_load(File.read(ARGV[0]))
       puts JSON.generate(stringify(data))
-    ' "$ROOT/.github/workflows/ci.yml" >"$out" 2>>"$err"; then
+    ' "$workflow" >"$out" 2>>"$err"; then
       return 0
     fi
   fi
   if command -v python3 >/dev/null 2>&1; then
-    if python3 - "$ROOT/.github/workflows/ci.yml" >"$out" 2>>"$err" <<'PY'
+    if python3 - "$workflow" >"$out" 2>>"$err" <<'PY'
 import json
 import sys
 import yaml
@@ -207,16 +208,16 @@ PY
   return 1
 }
 
-parse_ci_yaml "$WORK/ci.json" "$WORK/yaml.err" \
+parse_workflow_yaml "$ROOT/.github/workflows/ci.yml" "$WORK/ci.json" "$WORK/yaml.err" \
   || die "failed to parse ci.yml with ruby or python3+yaml: $(cat "$WORK/yaml.err" 2>/dev/null || true)"
 
-python3 - "$WORK/ci.json" "$ROOT" "$WORK/aggregator.sh" <<'PY'
+python3 - "$WORK/ci.json" "$ROOT" "$WORK/aggregator.sh" "$WORK/ci-ebpf-gate.sh" <<'PY'
 import json
 import os
 import re
 import sys
 
-json_path, root, aggregator_path = sys.argv[1:4]
+json_path, root, aggregator_path, ci_ebpf_script_path = sys.argv[1:5]
 
 
 def fail(msg):
@@ -246,6 +247,7 @@ code_jobs = [
     "smoke-native",
     "linux-packaging",
     "windows-cli",
+    "ebpf-kernel-gate",
 ]
 required_jobs = ["changes", "site-check", "docker", "test"] + code_jobs
 for name in required_jobs:
@@ -303,6 +305,7 @@ expected_env_fields = [
     ("SMOKE_NATIVE_RESULT", "smoke-native", "result"),
     ("LINUX_PACKAGING_RESULT", "linux-packaging", "result"),
     ("WINDOWS_CLI_RESULT", "windows-cli", "result"),
+    ("EBPF_KERNEL_GATE_RESULT", "ebpf-kernel-gate", "result"),
     ("SITE_CHECK_RESULT", "site-check", "result"),
 ]
 for name, job, field in expected_env_fields:
@@ -340,6 +343,7 @@ expected_cache_markers = {
     "race-core": ".github/ci-cache/race",
     "linux-packaging": ".github/ci-cache/linux-cross",
     "windows-cli": ".github/ci-cache/windows-cross",
+    "ebpf-kernel-gate": ".github/ci-cache/ebpf-kernel",
 }
 variant_contents = {}
 for job_name in code_jobs:
@@ -389,14 +393,14 @@ for job_name in code_jobs:
                 variant_contents[expected_marker] = variant_file.read()
 
 distinct_markers = sorted(set(expected_cache_markers.values()))
-if len(distinct_markers) != 7:
-    fail("expected exactly 7 distinct .github/ci-cache marker files")
+if len(distinct_markers) != 8:
+    fail("expected exactly 8 distinct .github/ci-cache marker files")
 for marker in distinct_markers:
     abs_path = os.path.join(root, marker)
     if not os.path.isfile(abs_path) or os.path.getsize(abs_path) == 0:
         fail("cache variant file missing or empty: %s" % marker)
-if len(variant_contents) != 7:
-    fail("expected cache contents for all 7 distinct marker files")
+if len(variant_contents) != 8:
+    fail("expected cache contents for all 8 distinct marker files")
 contents = list(variant_contents.values())
 if len(set(contents)) != len(contents):
     fail(".github/ci-cache variant files must have pairwise-distinct contents")
@@ -447,11 +451,311 @@ for job_name, expected_args in race_job_args.items():
     if "--list" in all_run_text(jobs[job_name]):
         fail("%s must not use --list in run steps" % job_name)
 
+
+def check_dual_arch_matrix(job_name, job):
+    if job.get("runs-on") != "${{ matrix.runner }}":
+        fail("%s: runs-on must be ${{ matrix.runner }}" % job_name)
+    strategy = job.get("strategy")
+    if not isinstance(strategy, dict):
+        fail("%s: strategy must be a mapping" % job_name)
+    if strategy.get("fail-fast") is not False:
+        fail("%s: strategy.fail-fast must be false" % job_name)
+    matrix = strategy.get("matrix")
+    if not isinstance(matrix, dict):
+        fail("%s: strategy.matrix must be a mapping" % job_name)
+    include = matrix.get("include")
+    if not isinstance(include, list) or len(include) != 2:
+        fail("%s: strategy.matrix.include must have exactly two entries" % job_name)
+    expected = {("amd64", "ubuntu-24.04"), ("arm64", "ubuntu-24.04-arm")}
+    actual = set()
+    for entry in include:
+        if not isinstance(entry, dict) or set(entry.keys()) != {"arch", "runner"}:
+            fail("%s: matrix include entry must have exactly arch and runner keys" % job_name)
+        actual.add((entry.get("arch"), entry.get("runner")))
+    if actual != expected:
+        fail("%s: matrix include mismatch: got %r expected %r" % (job_name, sorted(actual), sorted(expected)))
+
+
+def has_pinned_checkout(job):
+    pinned_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+    checkout_steps = [
+        step
+        for step in job.get("steps", [])
+        if isinstance(step, dict)
+        and isinstance(step.get("uses"), str)
+        and step["uses"].startswith("actions/checkout@")
+    ]
+    return bool(checkout_steps) and all(
+        step["uses"] == pinned_checkout and is_unconditional_failing_step(step)
+        for step in checkout_steps
+    )
+
+
+def has_compile_ebpf_command(commands):
+    compile_re = re.compile(
+        r"CGO_ENABLED=0[ \t]+GOFIPS140=v1\.0\.0[ \t]+go test -c[ \t]+-o[ \t]+\"\$\{RUNNER_TEMP\}/ebpf\.test\"[ \t]+\./internal/ebpf$"
+    )
+    return any(
+        any(compile_re.fullmatch(line.strip()) for line in cmd.splitlines())
+        for cmd in commands
+    )
+
+
+def find_fail_closed_ebpf_sudo_command(commands):
+    sudo_re = re.compile(
+        r"^sudo[ \t]+VULNFROG_EBPF_KERNEL_TEST=1[ \t]+GODEBUG=fips140=only[ \t]+\"\$\{RUNNER_TEMP\}/ebpf\.test\"[ \t]+-test\.v[ \t]+-test\.count=1[ \t]+-test\.run[ \t]+'\^TestExtendedOpenatRealKernelGate\$'[ \t]*\|[ \t]*tee[ \t]+\"\$out\"$"
+    )
+    pass_re = "^--- PASS: TestExtendedOpenatRealKernelGate([[:space:]]|$)"
+    for cmd in commands:
+        if (
+            "set -euo pipefail" in cmd
+            and any(sudo_re.fullmatch(line.strip()) for line in cmd.splitlines())
+            and "--- SKIP:" in cmd
+            and pass_re in cmd
+            and cmd.count("exit 1") >= 2
+        ):
+            return cmd
+    return None
+
+
+ebpf_job = jobs["ebpf-kernel-gate"]
+check_dual_arch_matrix("ebpf-kernel-gate", ebpf_job)
+if not has_pinned_checkout(ebpf_job):
+    fail("ebpf-kernel-gate must unconditionally use pinned actions/checkout")
+ebpf_commands = unconditional_run_commands(ebpf_job)
+if not has_compile_ebpf_command(ebpf_commands):
+    fail("ebpf-kernel-gate must unconditionally compile ./internal/ebpf to ${RUNNER_TEMP}/ebpf.test with CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -c")
+ebpf_run_cmd = find_fail_closed_ebpf_sudo_command(ebpf_commands)
+if not ebpf_run_cmd:
+    fail("ebpf-kernel-gate must unconditionally run ${RUNNER_TEMP}/ebpf.test under sudo with pipefail and fail-closed SKIP/anchored-PASS enforcement")
+
 with open(aggregator_path, "w", encoding="utf-8") as f:
     f.write(run)
+with open(ci_ebpf_script_path, "w", encoding="utf-8") as f:
+    f.write(ebpf_run_cmd + "\n")
 PY
 
 echo "PASS ci.yml structure and cache variant checks"
+
+parse_workflow_yaml "$ROOT/.github/workflows/release.yml" "$WORK/release.json" "$WORK/yaml-release.err" \
+  || die "failed to parse release.yml with ruby or python3+yaml: $(cat "$WORK/yaml-release.err" 2>/dev/null || true)"
+
+python3 - "$WORK/release.json" "$WORK/release-ebpf-gate.sh" <<'PY'
+import json
+import re
+import sys
+
+release_json_path, release_ebpf_script_path = sys.argv[1:3]
+
+
+def fail(msg):
+    sys.stderr.write("FAIL: " + msg + "\n")
+    sys.exit(1)
+
+
+with open(release_json_path, encoding="utf-8") as f:
+    release = json.load(f)
+
+if not isinstance(release, dict):
+    fail("release.yml did not parse to a mapping")
+jobs = release.get("jobs")
+if not isinstance(jobs, dict):
+    fail("release.yml missing top-level jobs mapping")
+
+pinned_checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+pinned_setup_go = "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff"
+
+
+def is_unconditional_failing_step(step):
+    return (
+        isinstance(step, dict)
+        and "if" not in step
+        and step.get("continue-on-error") in (None, False)
+    )
+
+
+def unconditional_run_commands(job):
+    commands = []
+    for step in job.get("steps", []):
+        if is_unconditional_failing_step(step) and isinstance(step.get("run"), str):
+            commands.append(step["run"].strip())
+    return commands
+
+
+test_job = jobs.get("test")
+if not isinstance(test_job, dict):
+    fail("release.yml missing jobs.test mapping")
+if "if" in test_job or test_job.get("continue-on-error") not in (None, False):
+    fail("release.yml jobs.test must be unconditional and fail-closed")
+vfvet = "CGO_ENABLED=0 GOFIPS140=v1.0.0 go run ./tools/vfvet/main.go"
+if not any(cmd == vfvet for cmd in unconditional_run_commands(test_job)):
+    fail("release.yml jobs.test must unconditionally run " + vfvet)
+
+ebpf_job = jobs.get("ebpf-kernel-gate")
+if not isinstance(ebpf_job, dict):
+    fail("release.yml missing jobs.ebpf-kernel-gate mapping")
+if "if" in ebpf_job or ebpf_job.get("continue-on-error") not in (None, False):
+    fail("release.yml ebpf-kernel-gate must be unconditional and fail-closed")
+if ebpf_job.get("runs-on") != "${{ matrix.runner }}":
+    fail("release.yml ebpf-kernel-gate: runs-on must be ${{ matrix.runner }}")
+strategy = ebpf_job.get("strategy")
+if not isinstance(strategy, dict):
+    fail("release.yml ebpf-kernel-gate: strategy must be a mapping")
+if strategy.get("fail-fast") is not False:
+    fail("release.yml ebpf-kernel-gate: strategy.fail-fast must be false")
+matrix = strategy.get("matrix")
+if not isinstance(matrix, dict):
+    fail("release.yml ebpf-kernel-gate: strategy.matrix must be a mapping")
+include = matrix.get("include")
+if not isinstance(include, list) or len(include) != 2:
+    fail("release.yml ebpf-kernel-gate: strategy.matrix.include must have exactly two entries")
+expected_include = {("amd64", "ubuntu-24.04"), ("arm64", "ubuntu-24.04-arm")}
+actual_include = set()
+for entry in include:
+    if not isinstance(entry, dict) or set(entry.keys()) != {"arch", "runner"}:
+        fail("release.yml ebpf-kernel-gate: matrix include entry must have exactly arch and runner keys")
+    actual_include.add((entry.get("arch"), entry.get("runner")))
+if actual_include != expected_include:
+    fail(
+        "release.yml ebpf-kernel-gate: matrix include mismatch: got %r expected %r"
+        % (sorted(actual_include), sorted(expected_include))
+    )
+
+checkout_steps = [
+    step
+    for step in ebpf_job.get("steps", [])
+    if isinstance(step, dict)
+    and isinstance(step.get("uses"), str)
+    and step["uses"].startswith("actions/checkout@")
+]
+if not checkout_steps or any(
+    step["uses"] != pinned_checkout or not is_unconditional_failing_step(step)
+    for step in checkout_steps
+):
+    fail("release.yml ebpf-kernel-gate: actions/checkout must be unconditional and pinned to " + pinned_checkout)
+
+setup_steps = [
+    step
+    for step in ebpf_job.get("steps", [])
+    if isinstance(step, dict)
+    and isinstance(step.get("uses"), str)
+    and step["uses"].startswith("actions/setup-go@")
+]
+if not setup_steps:
+    fail("release.yml ebpf-kernel-gate: missing actions/setup-go step")
+for step in setup_steps:
+    if step["uses"] != pinned_setup_go or not is_unconditional_failing_step(step):
+        fail("release.yml ebpf-kernel-gate: actions/setup-go must be unconditional and pinned to " + pinned_setup_go)
+    with_ = step.get("with")
+    if not isinstance(with_, dict):
+        fail("release.yml ebpf-kernel-gate: actions/setup-go step missing with mapping")
+    if with_.get("cache") is not True:
+        fail("release.yml ebpf-kernel-gate: actions/setup-go cache must be true")
+    cdp = with_.get("cache-dependency-path")
+    if not isinstance(cdp, str) or cdp.splitlines() != ["go.sum", ".github/ci-cache/ebpf-kernel"]:
+        fail("release.yml ebpf-kernel-gate: cache-dependency-path must be go.sum plus .github/ci-cache/ebpf-kernel")
+
+ebpf_commands = unconditional_run_commands(ebpf_job)
+compile_re = re.compile(
+    r"CGO_ENABLED=0[ \t]+GOFIPS140=v1\.0\.0[ \t]+go test -c[ \t]+-o[ \t]+\"\$\{RUNNER_TEMP\}/ebpf\.test\"[ \t]+\./internal/ebpf$"
+)
+if not any(
+    any(compile_re.fullmatch(line.strip()) for line in cmd.splitlines())
+    for cmd in ebpf_commands
+):
+    fail("release.yml ebpf-kernel-gate must unconditionally compile ./internal/ebpf to ${RUNNER_TEMP}/ebpf.test with CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -c")
+sudo_re = re.compile(
+    r"^sudo[ \t]+VULNFROG_EBPF_KERNEL_TEST=1[ \t]+GODEBUG=fips140=only[ \t]+\"\$\{RUNNER_TEMP\}/ebpf\.test\"[ \t]+-test\.v[ \t]+-test\.count=1[ \t]+-test\.run[ \t]+'\^TestExtendedOpenatRealKernelGate\$'[ \t]*\|[ \t]*tee[ \t]+\"\$out\"$"
+)
+pass_re = "^--- PASS: TestExtendedOpenatRealKernelGate([[:space:]]|$)"
+release_ebpf_cmd = None
+for cmd in ebpf_commands:
+    if (
+        "set -euo pipefail" in cmd
+        and any(sudo_re.fullmatch(line.strip()) for line in cmd.splitlines())
+        and "--- SKIP:" in cmd
+        and pass_re in cmd
+        and cmd.count("exit 1") >= 2
+    ):
+        release_ebpf_cmd = cmd
+        break
+if not release_ebpf_cmd:
+    fail("release.yml ebpf-kernel-gate must unconditionally run ${RUNNER_TEMP}/ebpf.test under sudo with pipefail and fail-closed SKIP/anchored-PASS enforcement")
+
+binaries = jobs.get("binaries")
+if not isinstance(binaries, dict):
+    fail("release.yml missing jobs.binaries mapping")
+binaries_needs = binaries.get("needs")
+if not isinstance(binaries_needs, list) or not all(isinstance(x, str) for x in binaries_needs):
+    fail("release.yml jobs.binaries.needs must be a list of job names")
+if not {"test", "ebpf-kernel-gate"}.issubset(set(binaries_needs)):
+    fail("release.yml jobs.binaries.needs must include test and ebpf-kernel-gate")
+
+for pub_job in ("docker", "docker-agent", "helm"):
+    job = jobs.get(pub_job)
+    if not isinstance(job, dict):
+        fail("release.yml missing downstream publication job: " + pub_job)
+    dep = job.get("needs")
+    deps = [dep] if isinstance(dep, str) else dep
+    if not isinstance(deps, list) or "binaries" not in deps:
+        fail("release.yml jobs.%s.needs must include binaries (gating on ebpf-kernel-gate)" % pub_job)
+
+with open(release_ebpf_script_path, "w", encoding="utf-8") as f:
+    f.write(release_ebpf_cmd + "\n")
+PY
+
+# Execute extracted workflow scripts directly against a stub sudo to verify fail-closed runtime behavior.
+mkdir -p "$WORK/ebpf-stub-bin" "$WORK/ebpf-runner-temp"
+cat >"$WORK/ebpf-stub-bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+expected_bin="${RUNNER_TEMP}/ebpf.test"
+if [ "$#" -ne 7 ] \
+  || [ "$1" != "VULNFROG_EBPF_KERNEL_TEST=1" ] \
+  || [ "$2" != "GODEBUG=fips140=only" ] \
+  || [ "$3" != "$expected_bin" ] \
+  || [ "$4" != "-test.v" ] \
+  || [ "$5" != "-test.count=1" ] \
+  || [ "$6" != "-test.run" ] \
+  || [ "$7" != '^TestExtendedOpenatRealKernelGate$' ]; then
+  echo "unexpected sudo invocation: $*" >&2
+  exit 99
+fi
+printf '%s' "${STUB_EBPF_OUT:-}"
+exit "${STUB_EBPF_RC:-0}"
+EOF
+chmod +x "$WORK/ebpf-stub-bin/sudo"
+
+run_extracted_ebpf_gate() {
+  local script="$1"
+  local out="$2"
+  local rc="$3"
+  : >"$WORK/ebpf-runner-temp/ebpf.test"
+  PATH="$WORK/ebpf-stub-bin:$PATH" \
+    RUNNER_TEMP="$WORK/ebpf-runner-temp" \
+    STUB_EBPF_OUT="$out" \
+    STUB_EBPF_RC="$rc" \
+    bash "$script" >"$WORK/ebpf-run.log" 2>&1
+}
+
+for pair in "ci.yml:$WORK/ci-ebpf-gate.sh" "release.yml:$WORK/release-ebpf-gate.sh"; do
+  wf="${pair%%:*}"
+  script="${pair#*:}"
+  run_extracted_ebpf_gate "$script" $'=== RUN   TestExtendedOpenatRealKernelGate\n--- PASS: TestExtendedOpenatRealKernelGate (0.12s)\nPASS\n' 0 \
+    || { cat "$WORK/ebpf-run.log" >&2 || true; die "$wf extracted ebpf-kernel-gate script rejected valid pass"; }
+  expect_fail "$wf rejects prefix-similar child PASS" \
+    run_extracted_ebpf_gate "$script" $'=== RUN   TestExtendedOpenatRealKernelGateChild\n--- PASS: TestExtendedOpenatRealKernelGateChild (0.01s)\nPASS\n' 0
+  expect_fail "$wf rejects SKIP output" \
+    run_extracted_ebpf_gate "$script" $'=== RUN   TestExtendedOpenatRealKernelGate\n--- SKIP: TestExtendedOpenatRealKernelGate (0.00s)\nPASS\n' 0
+  expect_fail "$wf rejects PASS combined with SKIP" \
+    run_extracted_ebpf_gate "$script" $'--- SKIP: TestExtendedOpenatRealKernelGateChild (0.00s)\n--- PASS: TestExtendedOpenatRealKernelGate (0.12s)\n' 0
+  expect_fail "$wf rejects non-zero sudo exit even with PASS text" \
+    run_extracted_ebpf_gate "$script" $'--- PASS: TestExtendedOpenatRealKernelGate (0.12s)\n' 1
+  expect_fail "$wf rejects empty output" \
+    run_extracted_ebpf_gate "$script" "" 0
+done
+
+echo "PASS release.yml structure checks"
 
 CODE_JOB_ENV_VARS="
 LINT_AND_FIPS_RESULT
@@ -465,6 +769,7 @@ RACE_CORE_RESULT
 SMOKE_NATIVE_RESULT
 LINUX_PACKAGING_RESULT
 WINDOWS_CLI_RESULT
+EBPF_KERNEL_GATE_RESULT
 "
 
 run_aggregator() {
@@ -492,6 +797,7 @@ run_aggregator() {
     SMOKE_NATIVE_RESULT="$code_result" \
     LINUX_PACKAGING_RESULT="$code_result" \
     WINDOWS_CLI_RESULT="$code_result" \
+    EBPF_KERNEL_GATE_RESULT="$code_result" \
     SITE_CHECK_RESULT="$site_check" \
     "$@" \
     bash "$WORK/aggregator.sh" >"$WORK/aggregator.log" 2>&1

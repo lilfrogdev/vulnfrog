@@ -138,7 +138,7 @@ credentials.
 
 ### HKDF-SHA256 Stage 1 purpose-separated dual readers
 
-v0.21.1 ships Stage 1 purpose-separated key derivation. Keys are derived from
+v0.22.0 ships Stage 1 purpose-separated key derivation. Keys are derived from
 the configured session secret with HKDF-SHA256 for distinct purposes:
 
 | Purpose | HKDF info |
@@ -151,10 +151,10 @@ the configured session secret with HKDF-SHA256 for distinct purposes:
 The dual readers accept both the legacy v1 format and the purpose-separated v2
 format, so existing session cookies, OAuth CSRF tokens, OIDC transaction state,
 and MCP event cursors stay readable after upgrade. Writers remain on v1
-throughout v0.21.1: `defaultTokenFormatVersion = tokenFormatV1` in
+throughout v0.22.0: `defaultTokenFormatVersion = tokenFormatV1` in
 `internal/auth/local.go:192` still selects legacy v1 writers for new sessions and
 tokens, while the v2 writer path remains test-gated for a future release. This
-keeps rolling upgrades and rollbacks across v0.21.1 from invalidating live
+keeps rolling upgrades and rollbacks across v0.22.0 from invalidating live
 sessions or tokens. The auth layer fails closed when key initialization is
 incomplete.
 

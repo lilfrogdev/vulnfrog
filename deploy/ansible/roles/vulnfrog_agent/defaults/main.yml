@@ -1,5 +1,5 @@
 ---
-vulnfrog_agent_version: "0.21.1"
+vulnfrog_agent_version: "0.22.0"
 # auto resolves to package on Debian/RedHat families and binary elsewhere.
 vulnfrog_agent_install_method: auto
 vulnfrog_agent_release_base_url: "https://github.com/lilfrogdev/vulnfrog/releases/download"

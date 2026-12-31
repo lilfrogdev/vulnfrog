@@ -462,6 +462,49 @@ jobs:
           test -s bin/vulnfrog-windows-amd64.exe
           test -s bin/vulnfrog-windows-arm64.exe
 
+  ebpf-kernel-gate:
+    runs-on: ${{ matrix.runner }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/ebpf-kernel
+
+      - name: Compile eBPF kernel gate test binary
+        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -c -o "${RUNNER_TEMP}/ebpf.test" ./internal/ebpf
+
+      - name: Run eBPF real-kernel gate under sudo
+        run: |
+          set -euo pipefail
+          out="$(mktemp)"
+          trap 'rm -f "$out" "${RUNNER_TEMP}/ebpf.test"' EXIT
+          sudo VULNFROG_EBPF_KERNEL_TEST=1 GODEBUG=fips140=only "${RUNNER_TEMP}/ebpf.test" -test.v -test.count=1 -test.run '^TestExtendedOpenatRealKernelGate$' | tee "$out"
+          if grep -Fq -- '--- SKIP:' "$out"; then
+            echo "ERROR: TestExtendedOpenatRealKernelGate skipped; failing closed." >&2
+            exit 1
+          fi
+          if ! grep -Eq '^--- PASS: TestExtendedOpenatRealKernelGate([[:space:]]|$)' "$out"; then
+            echo "ERROR: missing explicit '--- PASS: TestExtendedOpenatRealKernelGate' output; failing closed." >&2
+            exit 1
+          fi
+
   site-check:
     runs-on: ubuntu-latest
     needs: changes
@@ -480,7 +523,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    needs: [changes, lint-and-fips, fips-strict, vet-unix, vet-windows, race-api, race-store, race-cli, race-core, smoke-native, linux-packaging, windows-cli, site-check]
+    needs: [changes, lint-and-fips, fips-strict, vet-unix, vet-windows, race-api, race-store, race-cli, race-core, smoke-native, linux-packaging, windows-cli, ebpf-kernel-gate, site-check]
     if: always()
     env:
       CHANGES_RESULT: ${{ needs.changes.result }}
@@ -497,6 +540,7 @@ jobs:
       SMOKE_NATIVE_RESULT: ${{ needs.smoke-native.result }}
       LINUX_PACKAGING_RESULT: ${{ needs.linux-packaging.result }}
       WINDOWS_CLI_RESULT: ${{ needs.windows-cli.result }}
+      EBPF_KERNEL_GATE_RESULT: ${{ needs.ebpf-kernel-gate.result }}
       SITE_CHECK_RESULT: ${{ needs.site-check.result }}
     steps:
       - name: Verify required CI results
@@ -517,6 +561,7 @@ jobs:
           echo "  smoke-native: ${SMOKE_NATIVE_RESULT:-}"
           echo "  linux-packaging: ${LINUX_PACKAGING_RESULT:-}"
           echo "  windows-cli: ${WINDOWS_CLI_RESULT:-}"
+          echo "  ebpf-kernel-gate: ${EBPF_KERNEL_GATE_RESULT:-}"
           echo "  site-check: ${SITE_CHECK_RESULT:-}"
 
           failed=0
@@ -556,6 +601,7 @@ jobs:
             check_result "smoke-native" success "${SMOKE_NATIVE_RESULT:-}"
             check_result "linux-packaging" success "${LINUX_PACKAGING_RESULT:-}"
             check_result "windows-cli" success "${WINDOWS_CLI_RESULT:-}"
+            check_result "ebpf-kernel-gate" success "${EBPF_KERNEL_GATE_RESULT:-}"
           elif [ "${CODE_CHANGED:-}" = "false" ]; then
             check_result "lint-and-fips" skipped "${LINT_AND_FIPS_RESULT:-}"
             check_result "fips-strict" skipped "${FIPS_STRICT_RESULT:-}"
@@ -568,6 +614,7 @@ jobs:
             check_result "smoke-native" skipped "${SMOKE_NATIVE_RESULT:-}"
             check_result "linux-packaging" skipped "${LINUX_PACKAGING_RESULT:-}"
             check_result "windows-cli" skipped "${WINDOWS_CLI_RESULT:-}"
+            check_result "ebpf-kernel-gate" skipped "${EBPF_KERNEL_GATE_RESULT:-}"
           fi
 
           if [ "${SITE_CHANGED:-}" = "true" ]; then

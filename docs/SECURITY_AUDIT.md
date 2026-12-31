@@ -1,7 +1,7 @@
-# Vulnfrog v0.21.1 Security Audit
+# Vulnfrog v0.22.0 Security Audit
 
-**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta; 2026-12-28 v0.21.0 delta; 2026-12-29 v0.21.1 patch delta
-**Audited release:** `v0.21.1`
+**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta; 2026-12-28 v0.21.0 delta; 2026-12-29 v0.21.1 patch delta; 2026-12-30 v0.22.0 delta
+**Audited release:** `v0.22.0`
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
@@ -54,11 +54,28 @@ while ordinary CVE and toxic findings still fall back to legacy-compatible
 `CollectorAuthoritative` on missing reports; full raw-report remediation is tracked
 separately before tagging `v0.21.1`.
 
+The v0.22.0 delta (still schema `v25`, exactly 7 direct Go dependencies, and
+exactly 38 MCP tools) closes that `v0.21.1` pre-tag Gate 3 evidence-integrity
+exception: PR #88 enforces the unified Evidence Coverage Contract (evidence
+schema v2 / observation schema v1), canonical `present`/`absent`/`unknown`
+observations with structured reason codes, strict raw-report authority, and
+dual-clock freshness across collectors, analyzer, ingest, case verification, and
+fleet surface projections. It also adds opt-in `process_exe_inspection` and
+`container_preload_check` (both disabled by default and read-only), safe
+`/etc/rc.local` FIM migration with per-entry provenance guards, authoritative
+running-vs-installed kernel posture (`internal/kernelposture`), a shared
+`internal/purl` parser and OpenVEX/OCI VEX hardening, server-origin priority
+scoring, host-bound scan baselines, eBPF write-flag persistence and corroborated
+rules, an OCI digest-keyed cache, detection rule health, DNS/Suricata ingest,
+the `vfvet`/`vfmutate` shift-left gates and fuzz/property suites, and the
+automated dual-arch real-kernel `ebpf-kernel-gate` CI and Release gate. These are
+verified in I11 of §2 and summarized in the v0.22.0 architecture delta below.
+
 ---
 
 ## 1. Executive summary and architecture baseline
 
-The v0.21.1 tree preserves four non-negotiable architectural properties
+The v0.22.0 tree preserves four non-negotiable architectural properties
 introduced in the v0.10.0 two-binary refactor:
 
 | Property | Verified evidence |
@@ -74,7 +91,7 @@ Governance audit events are SHA-256 hash-chained per workspace. SQLite's
 verification is exposed via `GET /api/v1/audit/verify`, `vulnfrog audit verify`,
 and MCP `verify_audit_log` (optional checkpoint anchors).
 
-The v0.21.1 tree also records exactly 7 direct Go dependencies
+The v0.22.0 tree also records exactly 7 direct Go dependencies
 (`github.com/cilium/ebpf`, `github.com/parquet-go/parquet-go`,
 `golang.org/x/crypto`, `golang.org/x/sys`, `golang.org/x/term`,
 `gopkg.in/yaml.v3`, `modernc.org/sqlite`) and exactly 38 MCP tools. The new
@@ -116,7 +133,7 @@ agent reads `server_url` / `VULNFROG_SERVER_URL` from
   (`vulnfrog/v2/oidc-tx-aes256-gcm`), and MCP event cursor AEAD
   (`vulnfrog/v2/mcp-event-cursor-aes256-gcm`). Stage 1 uses dual readers: v1
   tokens and cookies remain accepted while v1 writers stay unchanged and remain
-  the default in v0.21.1 (`defaultTokenFormatVersion = tokenFormatV1` in
+  the default in v0.22.0 (`defaultTokenFormatVersion = tokenFormatV1` in
   `internal/auth/local.go:192`; v2 writers remain test-gated for a future
   release), and cross-purpose or cross-version inputs are rejected.
 - **Independent inbound and outbound TLS 1.2/1.3 floors.** Server inbound
@@ -246,14 +263,60 @@ and case-scoped wakeups are in
   expiry (max 365 days or policy cap), owner/approver and justification
   validation, verified-proof-only `fixed`, non-destructive suppression union,
   and strict OpenVEX v0.2.0 import/export. Release `security/vex.json` still has 0
-  statements in v0.21.1, so no release `.openvex.json` asset is emitted.
+  statements in v0.22.0, so no release `.openvex.json` asset is emitted.
 - **Opt-in pinned auto-upgrade (`internal/releaseverify`, `cmd/agent/upgrade.go`).**
   Separate `vulnfrog-agent-upgrade.service`/`.timer` disabled by default; Cosign
   keyless OIDC or operator-managed ECDSA P-256 verification over strict
   `SHA256SUMS`, `no-follow` bounded reads, rollout-wave gating, monotonic SemVer
   anti-downgrade, smoke checks, atomic host lock, and rollback with failed-release
   suppression. Hub remains an untrusted mirror. HKDF Stage 1 writers remain v1
-  in v0.21.1.
+  in v0.22.0.
+
+### v0.22.0 architecture delta
+
+- **Unified Evidence Coverage Contract (schema v2 / observation v1).** Snapshot
+  facts carry canonical `present`/`absent`/`unknown` observations with structured
+  reason codes (`internal/models/evidence.go`). Collector authority requires raw
+  `collector_reports` entries and enforces freshness against both ingest and
+  evaluation clocks; carried inventory, stale observations, missing capabilities,
+  and unknown observations cannot resolve findings or verify closure. This closes
+  the `v0.21.1` Gate 3 evidence-integrity exception across analyzer, ingest, case
+  verification, SQLite transactions, and fleet surface projections.
+- **Opt-in posture inspection.** `process_exe_inspection` (default `false`) reads
+  `/proc/<pid>/exe` with PID start-time guarding and a 500-process bound;
+  `container_preload_check` (default `false`) reads only the allowlisted
+  `/containers/{id}/archive?path=/etc/ld.so.preload` archive path with an 8 KiB
+  cap and strict FullID + Runtime identity. Both are read-only, disabled in
+  `node-posture`, and require fresh authoritative observations to close findings.
+- **Authoritative kernel posture (`internal/kernelposture`).** Running kernel
+  identity is taken from `/proc/sys/kernel/osrelease` (with `uname -r` fallback
+  for the kernel release), `/proc/version` (for the build revision), and
+  livepatch inspection (sysfs, ksplice, kpatch), compared against installed
+  Debian/RPM/Alpine kernel packages, and used for the `kernel-reboot-required`
+  finding, running-kernel CVE evaluation, and case verification.
+- **FIM migration and provenance.** Safe `/etc/rc.local` FIM migration and
+  per-entry observation/provenance guards prevent untrusted or stale entries from
+  closing or emitting transitions.
+- **Shared PURL/VEX identity (`internal/purl`).** One parser canonicalizes package
+  PURLs and distro/version identity for OpenVEX/OCI VEX matching and kernel
+  package comparison.
+- **Priority scoring and scan baselines.** `priority_score` / `priority_version`
+  `v1` factors only server-origin host tags (agent-origin tags excluded fail
+  closed), preserving untagged and cloud-NAT parity. Host-bound scan baselines use
+  anchored no-follow file I/O and fail closed to `history: unknown` when
+  comparability cannot be proven.
+- **Runtime eBPF, OCI cache, detection, and ingest.** eBPF write-flag persistence
+  on `sys_enter_openat`, corroborated rules, urgent runtime scheduling, 5-minute
+  summary compaction, CLI canary traps, workspace-scoped auth bursts, and
+  host/workspace behavioral reset; Hub digest-keyed OCI cache; detection rule
+  health diagnostics; DNS/Suricata log ingest.
+- **Shift-left and real-kernel gates.** `tools/vfvet` runs 8 zero-dependency
+  static invariants in CI (`lint-and-fips`) and Release (`test`), `tools/vfmutate`
+  provides a mutation harness (`make test-mutate`), and CI and Release run the
+  dual-arch `ebpf-kernel-gate` (`ubuntu-24.04` amd64 + `ubuntu-24.04-arm` arm64)
+  executing `TestExtendedOpenatRealKernelGate` under `GODEBUG=fips140=only` and
+  failing closed on skips or missing anchored pass output; release binaries
+  depend on that job.
 
 ### Schema v25 surface
 
@@ -513,7 +576,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Email SMTP egress is DNS-pinned and requires STARTTLS when configured | `netutil.ValidateSMTPTarget` and `ValidateSMTPConfig` reject control characters, raw control bytes, non-numeric or out-of-range ports, malformed hosts, bracketed IPv6 zones, and metadata/blocked hosts. `ParseRequireStartTLS` accepts only boolean spellings. `SendSMTP` resolves once through `DefaultWebhookEgressPolicy().DialContext` (which permits loopback and private/LAN relays but blocks metadata and other blocked addresses), dials the pinned IP, requires STARTTLS before AUTH when `require_starttls` is true, and uses the configured outbound TLS floor. When `require_starttls` is false, STARTTLS is opportunistic and `net/smtp.PlainAuth` permits plaintext authentication only to `localhost`, `127.0.0.1`, or `::1`. | `internal/netutil.TestValidateSMTPTarget`, `TestParseRequireStartTLS`, `TestValidateSMTPConfigRejectsRawControlCharacters`, `TestSendSMTPRequiresStartTLSBeforeAuth`, `TestSendSMTPStartTLSSuccessPreservesHostname`, `TestSendSMTPFailsOverAcrossCandidateIPsWithinBudget`, `TestSendSMTPBlocksMetadataTargets`, `TestSMTPValidationErrorsDoNotDiscloseCredentials`; `internal/alerts.TestNewEmailNotifierRejectsRawControlSMTPConfig`, `TestEmailNotifierRequireStartTLS` |
 | `base_url` and `public_url` are origin-only; `trusted_proxies` fails startup validation | `netutil.ValidateBaseURL` accepts only `http`/`https` origins, rejects path, query, fragment, userinfo, control characters, whitespace, invalid ports, and malformed hosts, and strips a trailing slash. Config loading and serve startup validate both URLs; invalid `rate_limit.trusted_proxies` entries abort startup before opening the database. | `internal/netutil.TestValidateBaseURL`; `internal/config.TestLoadHubConfigPublicURL`, `TestValidateBaseURL`, `TestLoadHubConfigTrustedProxiesValidation`; `cmd/vulnfrog.TestValidateServeStartup`, `TestInitRejectsInvalidBaseURLBeforeOpeningDB`, `TestBaseURLFlagOverridesInvalidConfiguredBaseURL` |
 | Prometheus metrics listener is disabled by default and loopback-only | `metrics.ValidateLoopbackAddr` accepts only literal `127.0.0.1` or `::1` with a numeric port in `1..65535`; `server.metrics_listen` is validated before database open and the dedicated listener serves `/metrics` in Prometheus text format with bounded label cardinality coercion. Non-loopback addresses are rejected. | `internal/metrics.TestValidateLoopbackAddr`, `TestPrometheusExpositionFormat`, `TestLabelCardinalityCoercion`, `TestHandlerRoutesAndMethods`; `cmd/vulnfrog.TestServeRejectsNonLoopbackMetricsListenBeforeDatabase`, `TestMetricsListenerServesBuildInfoAndShutsDown` |
-| HKDF-SHA256 Stage 1 separates key purposes with dual readers | `internal/auth/local.go` derives 32-byte session HMAC, OAuth CSRF HMAC, OIDC transaction AEAD, and MCP cursor AEAD keys with distinct `vulnfrog/v2/...` info strings through `crypto/hkdf`. Stage 1 accepts v1 and v2 inputs but keeps v1 writers (`defaultTokenFormatVersion = tokenFormatV1` at `internal/auth/local.go:192`) unchanged and the default in v0.21.1 (v2 writers remain test-gated for a future release); cross-purpose and cross-version tokens are rejected, including prefixed or version-tagged masquerades. | `internal/auth.TestHKDFStage1FrozenVectors`, `TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections`, `TestHKDFStage1CSRFValidation`, `TestHKDFStage1SessionRevocationParity`, `TestHKDFStage1IndependentV2Verification`, `TestHKDFStage1ConcurrentSharedInstances` |
+| HKDF-SHA256 Stage 1 separates key purposes with dual readers | `internal/auth/local.go` derives 32-byte session HMAC, OAuth CSRF HMAC, OIDC transaction AEAD, and MCP cursor AEAD keys with distinct `vulnfrog/v2/...` info strings through `crypto/hkdf`. Stage 1 accepts v1 and v2 inputs but keeps v1 writers (`defaultTokenFormatVersion = tokenFormatV1` at `internal/auth/local.go:192`) unchanged and the default in v0.22.0 (v2 writers remain test-gated for a future release); cross-purpose and cross-version tokens are rejected, including prefixed or version-tagged masquerades. | `internal/auth.TestHKDFStage1FrozenVectors`, `TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections`, `TestHKDFStage1CSRFValidation`, `TestHKDFStage1SessionRevocationParity`, `TestHKDFStage1IndependentV2Verification`, `TestHKDFStage1ConcurrentSharedInstances` |
 | Verified closure requires fresh authoritative evidence and an ECDSA P-256 proof | `internal/cases` freezes case membership and predicates at deployment, blocks verification on membership drift, stale or pre-deployment evidence, non-authoritative or legacy collectors, failed/unknown predicates, or missing signing key. `internal/proof` verifies canonical `vulnfrog.proof.v1` payloads signed with `ECDSA-P256-SHA256-DER`. The proof row, `case.verified` audit event, and governance chain entry commit in one transaction; proof rows are update/replace protected by triggers. `vulnfrog cases verify-proof` verifies envelopes offline and requires complete checkpoint flags together. | `internal/cases.TestComputeCaseKeyDeterministicAndCanonical`, `TestGroupHostFindingsDeterministicGroupingAndExclusions`, `TestCompareEcosystemVersionComparators`, `TestReconcilerVerifiedRemediationLoop`, `TestReconcilerMissingSigningKeyBlocks`, `TestReconcilerBlocksPredeploymentAndEpochMismatch`, `TestReconcilerMembershipChangedBlocks`, `TestReconcilerEpisodeReopensAfterManualClose`; `internal/proof.TestSignVerifyRoundTrip`, `TestVerifyRejectsTamperAndNonCanonical`, `TestVerifyEnvelopeOffline`, `TestVerifyEnvelopeCheckpoint`, `TestVerifyEnvelopeGovernanceReceipt`, `TestSigningDigestDomainSeparation`; `internal/api.TestVerifiedCaseEndToEndAndComplianceClosures`, `TestCaseRESTProjectionScrubsHiddenPredicatesAndProofAuth`, `TestVerifiedClosureExportDerivesFromSignedPredicatesAndEnrichesCVE`, `TestVerificationBlocksMissingCollectedAtWithZeroProofs`, `TestMixedCategoryProofAndRestrictedExportsHideRestrictedMembers`; `cmd/vulnfrog.TestCasesVerifyProofOffline` |
 | Case-scoped wakeups cannot call tools or escape their case | `MintWakeupMCPToken` fails closed; `MintCaseWakeupMCPToken` validates the active case version and trigger finding at mint time (neither is retained in the token binding or revalidated on access) and binds the token, active case, wakeup config hash, delegator, and canonical resource in one transaction. Access-time revalidation denies tools, proofs, other resources, workspace switching, revoked delegators, closed or detached cases, and modified wakeups. Tokens are delivered only in `X-Vulnfrog-MCP-Token`, never in webhook bodies, prompts, stored events, or outbox payloads; REST/MCP validation and delivery reject OpenClaw token-bearing wakeups. Prompt placeholders are restricted to six trusted server values (enforced on REST/MCP save and via safe-brief fallback on delivery). | `internal/auth.TestMintCaseWakeupMCPToken`, `TestMintWakeupMCPTokenAtomicFailures`, `TestWakeupTokenLiveRevalidation`; `internal/mcp.TestCaseBoundTokenResourceSecurity`, `TestCaseBoundTokenHostProjectionRestricted`, `TestCaseBoundTokenRevokedOnDelegatorRevocation`, `TestCaseWakeupDeliveredTokenScopesBothProtocols`, `TestResourceProofsEnvelopeVerifiesDirectly`, `TestCryptoCBOMResourceProjectionAndCaseTokenDenied`; `internal/api.TestWakeupMCPTokenDelegationFailsClosed`, `TestLegacyUnsafeTriagePromptDoesNotBlockUnrelatedPolicyUpdate` |
 
@@ -532,10 +595,26 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | SCIM 2.0 enforces hashed tokens, role ceilings, and atomic revocation | `internal/auth/scim` implements RFC 7643/7644 with `vf_scim_` tokens stored as SHA-256 hashes, workspace isolation, bounded bodies (1 MiB) and PatchOps (100), role-ceiling checks, persistent denial tombstones, CAS group updates, and atomic revocation of sessions, OAuth tokens, and API keys on deprovisioning. | `internal/auth/scim.TestBearerTokenAuthentication`, `TestUsersCRUDAndPatch`, `TestPutGroupCASConflict`, `TestWorkspaceIsolation`, `TestSCIMPatchPartialFieldsExplicitRemovalAndReprovision`, `TestRequestLimitsAndContentTypes`; `internal/api.TestSCIMProvisioningRevocationAndGroupCeiling`, `TestSCIMHTTPReprovisioningAfterDelete`, `TestOAuthTokenEndpointsRejectSCIMDeniedUsers` |
 | OCSF v1.3.0 export and SIEM sinks validate schemas and egress | `internal/export/ocsf` maps findings/runtime/cases/compliance to classes 2001-2005, validates required structured objects and enums, deep-scrubs secrets, and delivers through SSRF-pinned TLS sinks with disabled redirects, response-size caps, secret masking, and credential discard on destination changes. | `internal/export/ocsf.TestOCSF130StructuredObjectsAndEnums`, `TestValidateEventRejectsInvalidSchemas`, `TestSinkConfigValidationAndSSRF`, `TestSinkRedirectsDisabled`, `TestDeepSecretScrubbing`, `TestGoldenFixturesAllClasses`; `internal/api.TestSIEMExportSinksOCSFAndDispatch`, `TestOCSFExportRejectsOversizedEventForJSONAndNDJSON` |
 | Ticketing and ChatOps reject redirects, oversize responses, and replays | `internal/ticketing` implements Jira/GitHub/GitLab/Linear/ServiceNow adapters with SSRF-pinned egress, redirect rejection, response caps, deterministic dedupe keys, CAS sync reservations, stale-claim takeover, marker-deduplicated comments, proof-triggered closure, and signed Slack/Teams ChatOps verification (HMAC, timestamp skew, tenant, replay cache). | `internal/ticketing.TestAdapterRejectsRedirectsAndOversizedResponses`, `TestSyncTicketIdempotencyStaleTakeoverAndCAS`, `TestCloseTicketsForProofOccurrenceMatchingAndIdempotency`, `TestVerifySlackActionValidBadSkewTenantAndReplay`, `TestVerifyTeamsActionValidBadSkewTenantKeyAndReplay`; `internal/api.TestTicketSyncProofOutboxAndOpenVEXFixed`, `TestChatOpsSignedActionsAndIntegrationUpdate`, `TestTicketIntegrationDestinationChangeAtomicRejectsRacingReservation` |
-| Risk acceptance is bounded, non-destructive, and fail-closed on OpenVEX import | `internal/vex` requires target type/owner/approver/justification, mandatory bounded expiry (max 365 days or policy `max_suppression_hours`), verified-proof-only `fixed`, non-destructive suppression union, atomic create/revoke/import, and strict OpenVEX v0.2.0 structure/depth/statement/status validation. Release `security/vex.json` still has 0 statements in v0.21.1. | `internal/vex.TestValidateRiskAcceptanceRejections`, `TestParseAndValidateOpenVEXRejections`, `TestParseAndValidateOpenVEXStatementLimit`, `TestImportOpenVEXMatchesExactlyAndCommitsAtomically`, `TestImportOpenVEXRejections`, `TestGenerateOpenVEXZeroCoverageAcceptanceEmitsNothing`; `internal/api.TestRiskAcceptanceOpenVEXAndFailClosedImport`, `TestRiskAcceptanceAutoExpiry`, `TestRiskAcceptanceDirectFindingAndFingerprintSuppress` |
+| Risk acceptance is bounded, non-destructive, and fail-closed on OpenVEX import | `internal/vex` requires target type/owner/approver/justification, mandatory bounded expiry (max 365 days or policy `max_suppression_hours`), verified-proof-only `fixed`, non-destructive suppression union, atomic create/revoke/import, and strict OpenVEX v0.2.0 structure/depth/statement/status validation. Release `security/vex.json` still has 0 statements in v0.22.0. | `internal/vex.TestValidateRiskAcceptanceRejections`, `TestParseAndValidateOpenVEXRejections`, `TestParseAndValidateOpenVEXStatementLimit`, `TestImportOpenVEXMatchesExactlyAndCommitsAtomically`, `TestImportOpenVEXRejections`, `TestGenerateOpenVEXZeroCoverageAcceptanceEmitsNothing`; `internal/api.TestRiskAcceptanceOpenVEXAndFailClosedImport`, `TestRiskAcceptanceAutoExpiry`, `TestRiskAcceptanceDirectFindingAndFingerprintSuppress` |
 | Multi-framework compliance is honest and evidence packs are tamper-evident | Seven catalogs classify `automated`/`partial`/`manual` controls explicitly; manual/unknown evidence never passes silently; evidence packs bound compressed/decompressed/entry counts, canonicalize and hash every entry, sign `ECDSA-P256-SHA256-DER` over a domain-separated manifest digest, reject unsigned downgrades when a key is supplied, and detect tampering. Crypto graphs preserve `unknown` for non-authoritative/stale evidence across CNSA 2.0, NIST IR 8547, and EU DORA. | `internal/compliance.TestFrameworksCatalogMetadata`, `TestFrameworkEvidenceHonesty`, `TestEvidencePackSignedRoundTripAndDeterministicManifest`, `TestEvidencePackUnsignedAndDowngradeProtection`, `TestEvidencePackTamperDetection`; `internal/compliance.TestCryptoGraphReadinessHonesty`, `TestCryptoGraphPolicyCNSA20`, `TestCryptoGraphPolicyNISTIR8547`, `TestCryptoGraphPolicyEUDORA`, `TestCryptoGraphRound3NonAuthoritativeNodesHaveNilPQCReady` |
 | Node-posture disables host-only probes and pod enrichment | `cmd/agent` forces `EnableExtendedProbes = false`, disables the runtime pod enricher, and uses a non-collecting proc root in `node-posture`; Helm `agent.podEnrichment.enabled` injects only Downward API `VULNFROG_POD_NAME`/`VULNFROG_POD_NAMESPACE` env vars with no extra mounts or privileges, and `agent.mode` remains locked to `node-posture`. | `cmd/agent.TestNodePostureForcesExtendedProbesOff`, `TestEBPFExtendedProbesSensorOptions`; `internal/ebpf.TestProbeDefsForExtendedProbes`, `TestOpenatExtendedPrefixesWithCanaryCounts`, `TestPodMetadataCacheSanitizationAndCaps`; Helm manifest verifier |
-| HKDF Stage 1 writers remain v1 in v0.21.1 | `internal/auth/local.go:192` keeps `defaultTokenFormatVersion = tokenFormatV1`; dual readers accept v1 and v2 while v2 writer activation remains test-gated for a future release, preserving rolling upgrade and rollback compatibility and rejecting cross-purpose/cross-version inputs. | `internal/auth.TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1FrozenVectors`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections` |
+| HKDF Stage 1 writers remain v1 in v0.22.0 | `internal/auth/local.go:192` keeps `defaultTokenFormatVersion = tokenFormatV1`; dual readers accept v1 and v2 while v2 writer activation remains test-gated for a future release, preserving rolling upgrade and rollback compatibility and rejecting cross-purpose/cross-version inputs. | `internal/auth.TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1FrozenVectors`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections` |
+
+### I11. v0.22.0 evidence coverage, eBPF kernel gate, priority/baseline, and shift-left verification invariants
+
+| Sub-property | Enforcement | Regression tests / gates |
+| --- | --- | --- |
+| Evidence Coverage Contract enforces canonical observations and dual-clock freshness | `internal/models/evidence.go` defines evidence schema v2 / observation schema v1 (`present`/`absent`/`unknown` with the 9 structured reasons), `ValidateObservation`, `EvaluateResourceObservation`, `EvaluateCollectorAuthority`, and `CanCloseFinding`. Missing raw `collector_reports`, carried inventory, stale observations at either the ingest or evaluation clock, non-authoritative reports, or missing required capabilities keep findings open and block verification across analyzer (`strictCollectorAuthority`, `strictCollectorAuthorityBoth`), ingest, remediation cases (`internal/cases`), and fleet projections. PR #88 closes the `v0.21.1` pre-tag Gate 3 exception. | `internal/models.TestObservationValidationAndCapabilities`, `TestEvaluateCollectorAuthorityStrict`, `TestEvaluateResourceObservationAndCanCloseFinding`, `TestCarriedInventoryCannotEstablishAuthority`, `TestValidateSnapshotEvidenceNewEvidenceContradictions`; `internal/analyzer.TestR102ResourceObservationsAtIngestAndEvaluation`, `TestR102CarriedPackageReportCannotProveAbsence`, `TestR103NestedKernelEvidenceAtBothClocks`, `TestR103StaleFindingRequiresCurrentOwner`; `internal/api.TestEvidenceCoverageUnknownReasonsPreserveOpenAndSuppressedFindings`, `TestEvidenceCoverageStaleAtIngestNeverRehabilitated`, `TestSnapshotAcceptanceRollsBackExpiredFIM`, `TestIngestRejectsContradictoryCarriedInventory`; `internal/cases.TestObservationFromSnapshotPreservesRawCollectorAuthority`, `TestObservationDurableCollectorsCannotBeOverridden`, `TestEvaluateVerificationFreshnessBudgetStricterOnly` |
+| Opt-in process executable inspection is default-off, read-only, and bounded | `internal/config/agent.go` defaults `process_exe_inspection` to false; `internal/collectors/processes.go` bounds inspection to `maxProcessExeInspect` (500) and `internal/collectors/processes_linux.go` guards PID start time while mapping denied/truncated reads to `unknown`; `internal/analyzer/masquerade.go` emits `High` findings for standalone masquerading or fileless signals (subject to benign exclusions) and upgrades them to `Critical` when corroborated (including verified host preload); `cmd/agent` forces the opt-in off in `node-posture`. | `internal/config.TestAgentPostureOptInsDefaultFalse`, `TestLoadAgentConfigPostureOptInsYAMLAndEnv`; `internal/collectors.TestInspectProcessExesFromProcIdentityAndNamespace`, `TestInspectProcessExesFromProcCapAndPIDReuse`; `internal/analyzer.TestMasqueradeBenignExclusions`, `TestMasqueradeSingleSignalHighAndCorroboratedCritical`, `TestMasqueradeHostPreloadUntrustedDoesNotCorroborate`, `TestFilelessProcessFindings`; `cmd/agent.TestPostureOptInFlagsRunScanAndCollectFacts` |
+| Opt-in container preload check is default-off, allowlisted, and identity-bound | `internal/collectors/container_source.go` allows only `GET /containers/{id}/archive?path=/etc/ld.so.preload`, regular-file archive entries, and `maxContainerPreloadBytes` (8 KiB); `internal/collectors/docker.go` caps checks at `maxContainerPreloadChecks` (64) running containers and enforces strict 64-hex `FullID` + `Runtime` identity; `internal/analyzer/fim.go` (`evaluateContainerPreloadFindings`) enforces strict identity and fresh authoritative observations with carry-forward guards; `node-posture` disables it. | `internal/config.TestAgentPostureOptInsDefaultFalse`; `internal/collectors.TestDockerCompatRequestAllowlistIncludesPreload`, `TestReadArchiveRegularFileCapped`, `TestReadContainerPreloadStates`, `TestCollectDockerPreloadCheckDisabledMakesZeroPreloadRequests`; `internal/analyzer.TestEvaluateContainerPreloadFindings`, `TestEvaluateContainerPreloadRequiresStrictIdentityAndFreshness`; `internal/api.TestEvidenceCoverageShortContainerIDCannotClosePreloadFinding` |
+| FIM observations have safe migration and per-entry authority | `internal/collectors/fim.go` migrates `/etc/rc.local` safely; `internal/analyzer/fim.go` (`EvaluateFIMWithOptions`, `FilterAuthoritativePreAcceptFIMFindings`) requires fresh authoritative FIM observations and per-entry provenance before emitting transitions or suppressing findings. | `internal/analyzer.TestFIMChangesSafeMigrationAndAuthority`, `TestFilterAuthoritativePreAcceptFIMFindings`, `TestEvaluateFIMStampsEvidenceProvenance`, `TestEvaluateFIMStaleObservationsProduceNoTransitions`, `TestFIMStaleOrUnknownCollectorReportsProduceNoTransitions`; `internal/api.TestEvidenceCoverageMixedFIMObservationSyncAndAsync` |
+| Running kernel posture is authoritative and used for CVE evaluation and verification | `internal/kernelposture` (`EvaluateAt`, `SameKernelTrack`, `IsKernelImagePackage`) compares the running kernel against installed RPM/Debian/Alpine kernel packages; `internal/collectors/host.go` reads the kernel release from `/proc/sys/kernel/osrelease` (or `uname -r` fallback) and `internal/collectors/host_linux.go` parses `/proc/version` build revision and inspects livepatch state; `internal/analyzer` emits `kernel-reboot-required` and evaluates running-kernel CVEs; `internal/cases` verifies kernel predicates against the running kernel. | `internal/collectors.TestParseProcVersionBuild`, `TestCollectHostKernelFromFSLivepatchInspection`, `TestCollectHostPopulatesKernelMetadata`; `internal/kernelposture.TestCanonicalArchAndPackageRecognition`, `TestSameKernelTrack`, `TestEvaluateStrictPreconditions`, `TestEvaluateDebianUbuntuAndBackports`, `TestEvaluateRPMNormalizationPairingAndFailures`, `TestEvaluateAlpineMissingArchGuard`; `internal/analyzer.TestAnalyzeRunningKernelSourceMappingAndReboot`, `TestAnalyzeKernelRebootIndependentOfOSV`, `TestAnalyzeNonRunningKernelCVEOnlyTagsKernelPackage`; `internal/cases.TestEvaluateVerificationKernelPackagePredicates`, `TestR103NestedKernelVerificationClocks`; `internal/api.TestEvidenceCoverageKernelLifecycleFreezeAndVerification` |
+| Package PURL identity and OpenVEX/OCI VEX matching are canonicalized | `internal/purl` (`Parse`, `RPMVersion`, `ParseDistro`, `RPMDistro`) provides one canonical parser for package PURLs and distro identity; `internal/vex` and `internal/oci` use strict versioned product matching and bounded parsing. | `internal/purl.TestR103NumericReleaseAndEmptyQualifiers`; `internal/oci.TestVEXPurlAndDigestStrictness`, `FuzzVEXProductMatch`; `internal/vex.TestImportOpenVEXStrictCanonicalVersionedIdentity`, `TestCanonicalProductIdentityPreservesDistinctions`, `FuzzVEXProductMatch` |
+| Server-origin priority scoring excludes agent-origin tags | `internal/models.Host.ServerOriginTags` exposes only `TagSources` entries marked `server`; `internal/analyzer.ResolveAssetCriticality`, `ComputeAttackPathPriority`, and `ComputeTriageHostPriority` emit versioned `priority_score`/`priority_version` `v1` with untagged and cloud-NAT parity; `TagSources` is internal-only (`json:"-"`) and schema v25 is unchanged. | `internal/analyzer.TestPriorityResolveAssetCriticality`, `TestPriorityComputeAttackPathPriority`, `TestPriorityComputeTriageHostPriority`, `TestPriorityUntaggedBuildAttackPathsParity`, `TestPriorityCloudNATParity`, `TestPriorityTriageEvaluateParityAndSorting` |
+| Scan baselines are host-bound, anchored, and fail closed | `cmd/vulnfrog/baseline.go` (`compareScanBaselineWithBuildIssue`, `buildScanBaseline`, `BuildTopImpactPlan`, `scrubTerminalAdvisoryIDs`) records a versioned host binding, deterministic 5-way categorization, a top-20% impact plan, and the 3-CVE brief cap; `readScanBaselineFile`/`writeScanBaselineFile` use anchored `O_NOFOLLOW`/`O_NONBLOCK` I/O on Unix (`baseline_fs_unix.go`) and `os.Root` with `Lstat`/`Stat`/`SameFile` checks on non-Unix (`baseline_fs_other.go`); unprovable comparability yields `history: unknown`. | `cmd/vulnfrog.TestScanBaselineAnchoredFileReadWriteSecurity`, `TestScanBaselineStrictParsingAndStructure`, `TestScanBaselineComparisonFailClosed`, `TestScanBaselineCategorizationAndEdgeCases`, `TestBuildTopImpactPlanAndBriefRendering`, `TestBaselineRejectsCompleteCarriedCollector` |
+| Runtime eBPF, OCI cache, detection health, and DNS/Suricata ingest | `internal/ebpf` adds `sys_enter_openat` write-flag persistence, corroborated rules, 5-minute summary compaction, workspace-scoped auth bursts, and host/workspace reset; `internal/oci` caches inventories by validated digest key with workspace/provenance isolation; `internal/detection` evaluates rule health; `internal/ingest` parses AdGuard Home, CoreDNS, systemd-resolved, and Suricata EVE DNS data. | `internal/ebpf.TestIsWriteOpenFlagsPortable`, `TestExeDeletedAndOpenFlagsLogRoundTrip`, `TestRulePreloadPersistence`, `TestBehavioralSummaryCrossWindowDedup`, `TestBehavioralAuthBurstScopedWorkspaceResetAndResetHost`, `TestHelianAttackChainStagesExplicit`; `internal/api.TestRuntimeIngestHistoricalAndPreloadEvidence`, `TestBehavioralAuthBurstMoveAndDeleteReset`, `TestRulesHealthEndpointSuppressionRatiosStaleAndSignals`, `TestIngestLogsDNSAndSuricataFormats`; `internal/oci.TestWorkspaceAndRepositoryIsolationAuthorizationAndProvenance`, `TestChangedAdvisoryReevaluationUsesCachedInventoryWithoutPullOrOSV`; `internal/detection.TestEvaluateHealthSuppressionCountsAndRatios`, `TestEvaluateHealthSignalTaxonomyAndStaleRules`, `TestDNSIngestToDetectionIntegration`; `internal/ingest.TestDNSAndSuricataFormatRegistration`, `TestComputeDNSFeaturesDeterministicAndBounds`, `TestSuricataEVEVerificationFixtures` |
+| Shift-left invariants, mutation testing, and fuzz/property suites | `tools/vfvet` enforces 8 zero-dependency static checks in CI (`lint-and-fips`) and Release (`test`) via `go run ./tools/vfvet/main.go`, `tools/vfmutate` provides the mutation harness (`make test-mutate`), `internal/export/ocsf` and `internal/secret` use a zero-allocation fast path for separator-free sensitive keys (with single-builder normalization for separator-containing keys and cached struct-field masks in `internal/export/ocsf`), and native fuzz/property suites cover parser boundaries (seed corpora run under standard `go test`). | `tools/vfvet.TestDualClockFreshness`, `TestSinglePURL`, `TestAgentReadonly`, `TestNoTestSleepRatchet`, `TestStorageBoundary`, `TestSecretLeak`, `TestTypographyDash`, `TestGate1Surface`, `TestRealRepoSmoke`; `tools/vfmutate.TestDiffBaseFiltersMutantsToChangedLines`, `TestAllFamiliesGenerateCompilingMutants`; `internal/export/ocsf.TestSensitiveMapKeyOpaqueValueScrubbing`, `TestSensitiveKeyRedactsNestedStructures`; `internal/analyzer.TestGate3FingerprintAndCloudNATParity`; `internal/auth/saml.FuzzSAMLXMLDOM`; `internal/externalscan.FuzzEvaluateSARIFAndCycloneDX`; `internal/oci.FuzzVEXProductMatch`; `internal/pkgversion.FuzzCompareEcosystem`; `internal/proof.FuzzDecodeAndValidateProof`; `internal/vex.FuzzVEXProductMatch` |
+| Dual-arch real-kernel eBPF gate fails closed and blocks release binaries | `.github/workflows/ci.yml` and `.github/workflows/release.yml` run `ebpf-kernel-gate` on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm` (arm64), compiling the eBPF test binary and running `TestExtendedOpenatRealKernelGate` under sudo with `VULNFROG_EBPF_KERNEL_TEST=1` and `GODEBUG=fips140=only`; both jobs explicitly fail on `--- SKIP:` or missing anchored `^--- PASS: TestExtendedOpenatRealKernelGate([[:space:]]\|$)` output, and Release `binaries` declares `needs: [test, ebpf-kernel-gate]` (which gates `docker`, `docker-agent`, and `helm`). `internal/ebpf/program_linux.go` zeroes the `RingEventFileOpen` stack buffer via `asm.Mov.Imm` + `asm.StoreMem` so all tracepoint specs marshal valid BPF opcodes and attach on real kernels. | `internal/ebpf.TestBuildTracepointProgramSpecAllMarshalCleanly`, `TestExtendedOpenatRealKernelGate`, `TestExtendedOpenatRealKernelGateChild`; `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/test-ci-gates.sh` |
 
 ---
 
@@ -558,7 +637,7 @@ All fixes below are present in the v0.10.0 tree and covered by the listed tests.
 | C-11 | I3 | High | OAuth consent/device CSRF tokens were valid independent of the session, and an empty device decision could be treated as approval. | `csrfSignedValue` binds the nonce to the pending/current session cookie hash; `handleOAuthDeviceApprove` requires an explicit `approve` or `deny`. | `internal/api.TestOAuthCSRFIsRequired`, `TestOAuthDeviceApproveRequiresExplicitDecision` |
 | C-12 | I3 | High | Unauthenticated login attempts could trigger unlimited 64 MiB Argon2id hashes, exhausting memory. | `acquireArgonSlot` caps Argon2 work at 8 concurrent operations with a bounded wait; `rateLimitMiddleware` adds a universal auth tier (`20/min`, burst `10`) and returns `429` + `Retry-After` on saturation. | `internal/auth.TestSaturatedArgonSlotsReturnBusy`, `TestCanceledContextDoesNotWaitForArgonSlot`; `internal/api.TestRateLimitTiersRejectAndAdvertiseHeaders` |
 | C-13 | I4 | Critical | Alert channels accepted metadata/link-local targets and followed redirects; SMTP dialing ignored context cancellation. | Notifier constructors and `ValidateChannelConfig` use `netutil.DefaultWebhookEgressPolicy().ValidateURL`; the client blocks redirects by default; `netutil.SendSMTP` applies a context deadline and closes on cancel. | `internal/alerts.TestNotifiersRejectMetadataEgress`, `TestAlertRedirectToMetadataNotFollowed`; `internal/netutil.TestSendSMTPContextBoundsOperation` |
-| C-14 | I4 | High | Declarative config validated only literal host strings, missing IPv4-mapped IPv6 and link-local metadata targets; alert-channel URLs were not uniformly checked. | `validateDeclarativeTargetURL` and `validateDeclarativeAlertChannel` call the unified `EgressPolicy.ValidateURL`; `ParseAddr` unmaps and strips zones. | `internal/config.TestReconcileDeclarativeRejectsMappedMetadataEgress`, `TestReconcileDeclarativeRejectsMaskedAlertSecrets` |
+| C-14 | I4 | High | Declarative config validated only literal host strings, missing IPv4-mapped IPv6 and link-local metadata targets; alert-channel URLs were not uniformly checked. | `validateDeclarativeWakeup` and `validateDeclarativeAlertChannel` call the unified `EgressPolicy.ValidateURL`; `ParseAddr` unmaps and strips zones. | `internal/config.TestReconcileDeclarativeRejectsMappedMetadataEgress`, `TestReconcileDeclarativeRejectsMaskedAlertSecrets` |
 | C-15 | I4 | High | Wakeup egress could inherit `HTTP_PROXY`/`HTTPS_PROXY` and bypass IP checks; multicast, broadcast, and the Azure metadata VIP (`168.63.129.16`) were not blocked. | `DefaultWebhookEgressPolicy` sets `ProxyFromEnv: false`; `Transport` leaves `Proxy` nil; `IsBlockedMetadataAddr` covers Azure VIP, multicast, broadcast, and link-local. | `internal/netutil.TestTransportPreservesDefaults`, `TestEgressPolicyIsBlockedAddr`; `internal/wakeups.TestValidateWakeupRejectsExtendedMetadataTargets`, `TestDefaultClientDoesNotFollowRedirects` |
 | C-16 | I4 | Medium | OSV and EPSS caches grew without bound, and arbitrary strings could be sent as EPSS CVE IDs, amplifying outbound requests. | `osvMaxCacheEntries` / `evictCacheLocked`, `maxEPSSCacheEntries` / `TriageEngine.epssCacheLimit()`, and `triage.cveIDPattern` before `fetchEPSS`. | `internal/analyzer.TestOSVCachesStayBoundedUnderHighCardinality`, `TestOSVCacheSweepsExpiredBeforeEvictingLive`, `TestTriageEPSSCacheStaysBounded`, `TestTriageEPSSRejectsInvalidCVEIDs` |
 | C-17 | I4 | Medium | A snapshot could contain an unbounded package or container-package list, driving CPU and memory during analysis. | `handleIngestSnapshot` returns `413` above 10,000 packages and 10,000 container packages. | `internal/api.TestIngestSnapshotRejectsOversizedPackageLists` |
@@ -678,7 +757,7 @@ and the SQLite schema remains free of raw audit tables.
 | Unified module | Replaced / now shared by | Notes |
 | --- | --- | --- |
 | `internal/netutil/ip.go` | IP classifiers previously duplicated in `internal/ebpf` (`IsPublicIP`), `internal/collectors` (`IsPublicBind`), `internal/analyzer` (`isLoopbackHost`), and `cmd/vulnfrog/format.go` (`classifyIP`). Adds `ParseAddr`, metadata checks, `ParseTrustedProxies`, and `ClientIP`. | Thin wrappers remain where an exported API is part of a package contract. |
-| `internal/netutil/ssrf.go` | `internal/alerts`, `internal/wakeups`, `internal/config/declarative`. | One `EgressPolicy` with DNS pinning, post-connect `RemoteAddr` verification, redirect policy, and proxy policy. |
+| `internal/netutil/ssrf.go` | `internal/alerts`, `internal/wakeups`, `internal/config/declarative.go`. | One `EgressPolicy` with DNS pinning, post-connect `RemoteAddr` verification, redirect policy, and proxy policy. |
 | `internal/secret/secret.go` | Secret masking/merging and URL sanitization in alerts, wakeups, and declarative config. | Centralizes `Mask`, `IsMasked`, `MaskMap`, `MergeMasked`, `HasUnresolved`, and `SanitizeURLSecrets`. |
 | `internal/api/ratelimit.go` | Replaces the ad-hoc pairing limiter with a universal tiered token-bucket limiter. | Five tiers, bounded bucket map, trusted-proxy-aware client IP, standard headers. |
 | `internal/api/body.go` | Shared gzip/JSON body limits (`readMaybeGzipJSON`), scheme parsing (`requestScheme`), and post-ingest fan-out (`afterFindingsPersisted`). | Used by snapshot/log/runtime ingest and install/root URL generation. |
@@ -823,7 +902,7 @@ risk acceptances suppress matching findings only until their mandatory bounded
 expiry and never delete evidence; expired or revoked acceptances reopen findings
 when no other applicable acceptance or suppression remains.
 OpenVEX import requires an operator-supplied owner and expiry. Workspace OpenVEX
-is distinct from release `security/vex.json` (0 statements in v0.21.1, no release
+is distinct from release `security/vex.json` (0 statements in v0.22.0, no release
 `.openvex.json` emitted).
 
 **G20: multi-framework compliance and evidence packs are not a certification.**
@@ -861,6 +940,9 @@ The most relevant packages for this audit:
 - `internal/auth/saml`, `internal/auth/scim`: XML 1.0 DOM/Exclusive C14N/XML-DSig/anti-XSW/replay hardening; SCIM RFC 7643/7644 bearer tokens, role ceilings, denial tombstones, CAS updates, and atomic revocation (`saml_test.go`, `scim_test.go`).
 - `internal/export/ocsf`, `internal/ticketing`: OCSF v1.3.0 schema/enum validation and SSRF-pinned sinks; provider adapters, redirect/oversize rejection, CAS sync, proof-triggered closure, and signed Slack/Teams ChatOps (`ocsf_test.go`, `ticketing_test.go`).
 - `internal/vex`, `internal/compliance`: bounded risk acceptance and strict OpenVEX v0.2.0 import/export; seven honest multi-framework catalogs, signed/tamper-evident Continuous Evidence Packs, and Crypto Asset Graph/HNDL planner honesty (`vex_test.go`, `frameworks_test.go`, `evidence_pack_test.go`, `crypto_graph_test.go`).
+- `internal/kernelposture`, `internal/purl`, `internal/models/evidence.go`: authoritative running-vs-installed kernel comparison, canonical package PURL/distro parsing, canonical observations (`present`/`absent`/`unknown`), strict raw-report authority, and dual-clock freshness.
+- `internal/collectors/host_test.go`, `internal/collectors/processes_test.go`, `internal/collectors/container_source_test.go`: `/proc/version` build and livepatch inspection, PID start-time-guarded executable inspection, and allowlisted 8 KiB container preload archive reads.
+- `tools/vfvet`, `tools/vfmutate`, `bench/`: 8 static invariant checks in CI (`vfvet`), mutation testing harness (`vfmutate`), deterministic ABBA benchmark comparison, and the dual-arch fail-closed real-kernel `ebpf-kernel-gate` workflow jobs.
 - `internal/releaseverify`: strict `SHA256SUMS`, signed release headers, canonical DER ECDSA P-256 verification, bounded `O_NOFOLLOW` reads (`verify_test.go`); `cmd/agent` auto-upgrade wave/rollback/pin tests (`upgrade_test.go`, `extended_probes_test.go`).
 - `internal/secret`: masking, merging, URL sanitization.
 - `internal/api`: OAuth state machines, pairing and atomic pairing quotas, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, host token rotation (`hosts:rotate-token`, dual-slot confirm/revoke), case lifecycle and compliance closure exports, case-scoped wakeup authorization, OIDC callback/cookie/redirect and password-lockdown paths.
@@ -877,7 +959,7 @@ The most relevant packages for this audit:
 - `internal/compliance`: POA&M CSV formula neutralization and `include_verified=true` closure projection.
 - `internal/mcp`: 38-tool permission matrix, case resources and proof envelopes, case-scoped wakeup token enforcement, prompts, tag filters, workspace isolation, and MCP Events signal catalog, opaque cursors, and live SSE streaming.
 - `internal/logstore`: path traversal, S3 key construction, ClickHouse parameterization, and TLS minimum floors on ClickHouse/S3/custom HTTP clients.
-- `.github/workflows`: SHA-pinned action refs, least-privilege permissions, SLSA v1.0 Build L2 provenance attestations.
+- `.github/workflows`: SHA-pinned action refs, least-privilege permissions, SLSA v1.0 Build L2 provenance attestations, `vfvet` static invariants, and the dual-arch fail-closed `ebpf-kernel-gate` job.
 
 ---
 
@@ -1153,6 +1235,15 @@ only to library-linked `RuleToxicPublicService` findings
 (`internal/analyzer/analyzer.go`), and full raw-report remediation is tracked
 separately before tagging `v0.21.1`.
 
+**Closed in v0.22.0:** PR #88 closed this pre-tag Gate 3 exception by
+enforcing the unified Evidence Coverage Contract (evidence schema v2 /
+observation schema v1) and strict raw-report authority: `Analyze` and
+`CarryForwardUnverifiedFindingsWithOptions` require raw `collector_reports`
+entries for authoritative collector decisions, missing raw reports or unknown
+observations keep findings open, carried inventory cannot prove absence, and
+freshness is checked against both ingest and evaluation clocks across analyzer,
+ingest, case verification, and fleet surface projections.
+
 Regression coverage: `internal/analyzer.TestCarryForwardUnverifiedFindingsCollectorCompleteness`,
 `TestComputeDriftSkipsNonAuthoritativeCollectors`, `internal/api.TestFullSnapshotCarriesForwardOnFailedCollectors`.
 
@@ -1361,9 +1452,14 @@ All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12
 
 ## 13. Supply-Chain Hardening: Reproducible Go Binaries, CycloneDX 1.6 SBOMs, OpenVEX v0.2.0 & SLSA v1.0 Build L2
 
-The v0.21.1 release keeps the same supply-chain gates and the artifact inventory
-with the `vulnfrog-agent` container image and OCI Helm chart (`0.6.1`) described
-in this section. Release `security/vex.json` has 0 statements in v0.21.1, so no
+The v0.22.0 release keeps the same supply-chain gates and the artifact inventory
+with the `vulnfrog-agent` container image and OCI Helm chart (`0.7.0`) described
+in this section. Both CI and Release test jobs run `tools/vfvet`. It also adds
+the dual-arch `ebpf-kernel-gate` job (`ubuntu-24.04`
+amd64 + `ubuntu-24.04-arm` arm64) to CI and the Release workflow, running
+`TestExtendedOpenatRealKernelGate` under strict FIPS and failing closed on skips
+or missing pass output; the Release `binaries` job depends on it. Release
+`security/vex.json` has 0 statements in v0.22.0, so no
 release `.openvex.json` asset is emitted; workspace risk acceptance separately
 supports workspace OpenVEX v0.2.0 export/import and is not a release artifact.
 
@@ -1373,7 +1469,7 @@ CLI `vulnfrog-windows-amd64.exe` and `vulnfrog-windows-arm64.exe`), 8 Linux `.de
 and `.rpm` packages for `vulnfrog` and `vulnfrog-agent` on `amd64` and `arm64`, 10
 per-binary CycloneDX 1.6 SBOMs (`<binary>.cdx.json`), `SHA256SUMS` with its keyless
 Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`), the optional OpenVEX v0.2.0
-document only when reviewed statements apply (omitted in v0.21.1 because
+document only when reviewed statements apply (omitted in v0.22.0 because
 `security/vex.json` has 0 statements), the multi-arch GHCR server image (`ghcr.io/lilfrogdev/vulnfrog`,
 `linux/amd64` and `linux/arm64`), the multi-arch `vulnfrog-agent` GHCR image
 (`ghcr.io/lilfrogdev/vulnfrog-agent`, `linux/amd64` and `linux/arm64`), and the

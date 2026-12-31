@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 FROM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
-ARG VERSION=0.21.1
+ARG VERSION=0.22.0
 ARG COMMIT=dev
 ARG SOURCE_DATE_EPOCH=0
 ARG BUILD_DATE=
@@ -14,7 +14,7 @@ COPY internal ./internal
 RUN set -eu; \
 	fips_build=true; \
 	if [ -z "${GOFIPS140}" ] || [ "${GOFIPS140}" = "off" ]; then fips_build=false; fi; \
-	version="${VERSION:-0.21.1}"; \
+	version="${VERSION:-0.22.0}"; \
 	commit="${COMMIT:-dev}"; \
 	epoch="${SOURCE_DATE_EPOCH:-0}"; \
 	case "${epoch}" in \
