@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
+	"gopkg.in/yaml.v3"
 )
 
 var configTestDBTemplate = testdb.NewTemplate(func(path string) (io.Closer, error) { return sqlite.Open(path) })
@@ -28,12 +30,11 @@ func assertReconcileReport(t *testing.T, report *ReconcileReport) {
 	if report.WorkspacesEnsured != 1 ||
 		report.PoliciesApplied != 1 ||
 		report.RolesReconciled != 1 ||
-		report.AlertChannelsUpserted != 1 ||
-		report.WakeupsUpserted != 2 {
+		report.WebhooksUpserted != 2 {
 		t.Fatalf("unexpected report counts: %+v", *report)
 	}
-	if len(report.Actions) != 6 {
-		t.Fatalf("actions = %d, want 6: %+v", len(report.Actions), report.Actions)
+	if len(report.Actions) != 5 {
+		t.Fatalf("actions = %d, want 5: %+v", len(report.Actions), report.Actions)
 	}
 	for _, action := range report.Actions {
 		if action.WorkspaceID == "" || action.Action == "" ||
@@ -59,9 +60,8 @@ func countWorkspaceName(t *testing.T, st *sqlite.SQLiteStore, name string) int {
 }
 
 func TestReconcileDeclarativeEndToEnd(t *testing.T) {
-	t.Setenv("PAGERDUTY_ROUTING_KEY", "pd-routing-key")
-	t.Setenv("OPENCLAW_TOKEN", "openclaw-token")
-	t.Setenv("HERMES_SECRET", "hermes-secret-16b")
+	t.Setenv("WEBHOOK_SIGNING_SECRET", "  hook-signing-secret-0123456789  ")
+	t.Setenv("WEBHOOK_AUTH_TOKEN", "header-token-secret")
 
 	body := `
 server:
@@ -91,30 +91,31 @@ declarative:
         - "hosts:read"
         - "findings:read"
         - "hosts:read"
-  alert_channels:
+  webhooks:
     - workspace: "Acme"
-      name: "PagerDuty"
-      type: "pagerduty"
-      min_severity: "critical"
-      config:
-        routing_key: "${PAGERDUTY_ROUTING_KEY}"
-  wakeups:
-    - workspace: "Acme"
-      name: "OpenClaw"
-      target_type: "openclaw"
+      name: "Primary Hook"
+      url: "https://hooks.example.com/primary"
+      signing_secret: "${WEBHOOK_SIGNING_SECRET}"
+      headers:
+        Authorization: "Bearer ${WEBHOOK_AUTH_TOKEN}"
+        X-Trace: "trace-1"
       min_severity: "high"
-      events: ["runtime_detection"]
-      config:
-        url: "https://openclaw.example.com/hooks/agent"
-        token: "${OPENCLAW_TOKEN}"
+      events: ["finding.critical", "case.opened"]
+      cooldown_minutes: 15
+      max_per_hour: 5
+      repeat_mode: "once"
+      prompt_template: "Investigate {{case_id}}"
+      route_options:
+        host_tags:
+          env: "prod"
+        categories: ["cve"]
+        timeout_seconds: 12
+        payload_mode: "compact"
     - workspace: "Acme"
-      name: "Hermes"
-      target_type: "hermes"
+      name: "Token Hook"
+      url: "https://agent.example.com/hook"
       include_mcp_token: true
       min_severity: "high"
-      config:
-        url: "https://hermes.example.com/hook"
-        secret: "${HERMES_SECRET}"
 `
 	cfg, err := LoadHubConfig(writeHubYAML(t, body))
 	if err != nil {
@@ -122,6 +123,9 @@ declarative:
 	}
 	if cfg.SessionSecret != "local-secret" {
 		t.Fatalf("SessionSecret = %q, want local-secret", cfg.SessionSecret)
+	}
+	if len(cfg.Declarative.Webhooks) != 2 {
+		t.Fatalf("declarative webhooks = %d, want 2", len(cfg.Declarative.Webhooks))
 	}
 
 	st := openDeclarativeStore(t)
@@ -132,7 +136,7 @@ declarative:
 		t.Fatalf("first reconcile: %v", err)
 	}
 	assertReconcileReport(t, report)
-	assertActionsHaveNoSecrets(t, report, "pd-routing-key", "openclaw-token", "hermes-secret-16b")
+	assertActionsHaveNoSecrets(t, report, "hook-signing-secret-0123456789", "header-token-secret")
 
 	ws, err := st.GetWorkspaceByName(ctx, "Acme")
 	if err != nil {
@@ -171,75 +175,84 @@ declarative:
 		t.Errorf("role permissions = %v, want %v", role.Permissions, want)
 	}
 
-	channels, err := st.ListAlertChannels(ctx, ws.ID)
+	webhookList, err := st.ListWebhooks(ctx, ws.ID)
 	if err != nil {
-		t.Fatalf("list alert channels: %v", err)
+		t.Fatalf("list webhooks: %v", err)
 	}
-	if len(channels) != 1 {
-		t.Fatalf("alert channels = %d, want 1", len(channels))
+	if len(webhookList) != 2 {
+		t.Fatalf("webhooks = %d, want 2", len(webhookList))
 	}
-	if channels[0].Type != models.AlertChannelPagerDuty ||
-		channels[0].MinSeverity != models.SeverityCritical ||
-		!channels[0].Enabled {
-		t.Errorf("unexpected alert channel: %+v", channels[0])
+	primary := findWebhookByName(webhookList, "Primary Hook")
+	if primary == nil {
+		t.Fatal("Primary Hook not found")
 	}
-	if got := channels[0].Config["routing_key"]; got != "pd-routing-key" {
-		t.Errorf("routing_key = %q, want expanded key", got)
+	if primary.Enabled != true ||
+		primary.PayloadFormat != models.WebhookFormatNative ||
+		primary.MinSeverity != models.SeverityHigh ||
+		primary.CooldownMinutes != 15 ||
+		primary.MaxPerHour != 5 ||
+		primary.RepeatMode != models.WebhookRepeatOnce ||
+		primary.IncludeMCPToken ||
+		primary.PromptTemplate != "Investigate {{case_id}}" {
+		t.Errorf("unexpected Primary Hook: %+v", *primary)
+	}
+	if got := primary.SigningSecret; got != "hook-signing-secret-0123456789" {
+		t.Errorf("SigningSecret = %q, want trimmed expanded secret", got)
+	}
+	if !primary.SigningSecretConfigured {
+		t.Error("SigningSecretConfigured = false, want true")
+	}
+	if got := primary.Headers["Authorization"]; got != "Bearer header-token-secret" {
+		t.Errorf("Authorization header = %q, want expanded value", got)
+	}
+	if got := primary.Headers["X-Trace"]; got != "trace-1" {
+		t.Errorf("X-Trace header = %q, want trace-1", got)
+	}
+	if want := []string{models.WebhookEventFindingCritical, models.WebhookEventCaseOpened}; !slices.Equal(primary.Events, want) {
+		t.Errorf("Primary Hook events = %v, want %v", primary.Events, want)
+	}
+	if primary.RouteOptions.HostTags["env"] != "prod" ||
+		!slices.Equal(primary.RouteOptions.Categories, []models.FindingCategory{models.CategoryCVE}) ||
+		primary.RouteOptions.TimeoutSeconds == nil || *primary.RouteOptions.TimeoutSeconds != 12 ||
+		primary.RouteOptions.PayloadMode != "compact" {
+		t.Errorf("unexpected route options: %+v", primary.RouteOptions)
+	}
+	if primary.DelegatedByType != "" || primary.DelegatedByUserID != "" ||
+		primary.DelegatedByKeyID != "" || len(primary.DelegatedPerms) != 0 {
+		t.Errorf("unexpected Primary Hook delegation: type=%q user=%q key=%q perms=%v",
+			primary.DelegatedByType, primary.DelegatedByUserID, primary.DelegatedByKeyID, primary.DelegatedPerms)
 	}
 
-	wakeupList, err := st.ListAgentWakeups(ctx, ws.ID)
-	if err != nil {
-		t.Fatalf("list wakeups: %v", err)
+	tokenHook := findWebhookByName(webhookList, "Token Hook")
+	if tokenHook == nil {
+		t.Fatal("Token Hook not found")
 	}
-	if len(wakeupList) != 2 {
-		t.Fatalf("wakeups = %d, want 2", len(wakeupList))
+	if !tokenHook.IncludeMCPToken ||
+		tokenHook.Enabled != true ||
+		tokenHook.PayloadFormat != models.WebhookFormatNative ||
+		tokenHook.MinSeverity != models.SeverityHigh ||
+		tokenHook.CooldownMinutes != notification.DefaultWebhookCooldownMinutes ||
+		tokenHook.MaxPerHour != notification.DefaultWebhookMaxPerHour ||
+		tokenHook.RepeatMode != models.WebhookRepeatCooldown {
+		t.Errorf("unexpected Token Hook: %+v", *tokenHook)
 	}
-	openClaw := findWakeupByName(wakeupList, "OpenClaw")
-	if openClaw == nil {
-		t.Fatal("OpenClaw wakeup not found")
+	if !slices.Equal(tokenHook.Events, notification.DefaultWebhookEvents()) {
+		t.Errorf("Token Hook events = %v, want defaults", tokenHook.Events)
 	}
-	if openClaw.TargetType != models.WakeupTargetOpenClaw ||
-		openClaw.IncludeMCPToken ||
-		openClaw.MinSeverity != models.SeverityHigh ||
-		openClaw.CooldownMinutes != 30 ||
-		openClaw.MaxPerHour != 10 ||
-		!openClaw.Enabled {
-		t.Errorf("unexpected OpenClaw wakeup: %+v", *openClaw)
+	if tokenHook.SigningSecret != "" || tokenHook.SigningSecretConfigured {
+		t.Errorf("Token Hook unexpected signing secret state: %+v", *tokenHook)
 	}
-	if got := openClaw.Config["token"]; got != "openclaw-token" {
-		t.Errorf("OpenClaw token = %q, want expanded token", got)
-	}
-	if want := []string{models.WakeupEventRuntimeDetection}; !slices.Equal(openClaw.Events, want) {
-		t.Errorf("OpenClaw events = %v, want %v", openClaw.Events, want)
-	}
-	if openClaw.DelegatedByType != "" || openClaw.DelegatedByUserID != "" ||
-		openClaw.DelegatedByKeyID != "" || len(openClaw.DelegatedPerms) != 0 {
-		t.Errorf("unexpected OpenClaw delegation: type=%q user=%q key=%q perms=%v",
-			openClaw.DelegatedByType, openClaw.DelegatedByUserID, openClaw.DelegatedByKeyID, openClaw.DelegatedPerms)
-	}
-
-	hermes := findWakeupByName(wakeupList, "Hermes")
-	if hermes == nil {
-		t.Fatal("Hermes wakeup not found")
-	}
-	if hermes.TargetType != models.WakeupTargetHermes || !hermes.IncludeMCPToken {
-		t.Errorf("unexpected Hermes wakeup: %+v", *hermes)
-	}
-	if got := hermes.Config["secret"]; got != "hermes-secret-16b" {
-		t.Errorf("Hermes secret = %q, want expanded secret", got)
-	}
-	if hermes.DelegatedByType != models.WakeupDelegatorDeclarative ||
-		hermes.DelegatedByUserID != "" ||
-		hermes.DelegatedByKeyID != "" ||
-		!slices.Equal(hermes.DelegatedPerms, models.ReadOnlyPermissions()) {
-		t.Errorf("unexpected Hermes delegation: type=%q user=%q key=%q perms=%v",
-			hermes.DelegatedByType, hermes.DelegatedByUserID, hermes.DelegatedByKeyID, hermes.DelegatedPerms)
+	if tokenHook.DelegatedByType != models.WebhookDelegatorDeclarative ||
+		tokenHook.DelegatedByUserID != "" ||
+		tokenHook.DelegatedByKeyID != "" ||
+		!slices.Equal(tokenHook.DelegatedPerms, models.ReadOnlyPermissions()) {
+		t.Errorf("unexpected Token Hook delegation: type=%q user=%q key=%q perms=%v",
+			tokenHook.DelegatedByType, tokenHook.DelegatedByUserID, tokenHook.DelegatedByKeyID, tokenHook.DelegatedPerms)
 	}
 
 	firstRoleID := role.ID
-	firstChannelID := channels[0].ID
-	firstOpenClawID := openClaw.ID
-	firstHermesID := hermes.ID
+	firstPrimaryID := primary.ID
+	firstTokenID := tokenHook.ID
 
 	report, err = ReconcileDeclarative(ctx, st, cfg.Declarative)
 	if err != nil {
@@ -279,29 +292,18 @@ declarative:
 		t.Errorf("role id changed: %q -> %q", firstRoleID, role2.ID)
 	}
 
-	channels2, err := st.ListAlertChannels(ctx, ws.ID)
+	webhooks2, err := st.ListWebhooks(ctx, ws.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(channels2) != 1 || channels2[0].ID != firstChannelID {
-		t.Fatalf("alert channel not idempotent: %+v", channels2)
+	if len(webhooks2) != 2 {
+		t.Fatalf("webhooks after second reconcile = %d, want 2", len(webhooks2))
 	}
-	if got := channels2[0].Config["routing_key"]; got != "pd-routing-key" {
-		t.Errorf("routing_key after second reconcile = %q", got)
+	if got := findWebhookByName(webhooks2, "Primary Hook"); got == nil || got.ID != firstPrimaryID || got.SigningSecret != "hook-signing-secret-0123456789" || got.Headers["Authorization"] != "Bearer header-token-secret" {
+		t.Errorf("Primary Hook not idempotent: %+v", got)
 	}
-
-	wakeups2, err := st.ListAgentWakeups(ctx, ws.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(wakeups2) != 2 {
-		t.Fatalf("wakeups after second reconcile = %d, want 2", len(wakeups2))
-	}
-	if got := findWakeupByName(wakeups2, "OpenClaw"); got == nil || got.ID != firstOpenClawID {
-		t.Errorf("OpenClaw wakeup not idempotent: %+v", got)
-	}
-	if got := findWakeupByName(wakeups2, "Hermes"); got == nil || got.ID != firstHermesID {
-		t.Errorf("Hermes wakeup not idempotent: %+v", got)
+	if got := findWebhookByName(webhooks2, "Token Hook"); got == nil || got.ID != firstTokenID || !got.IncludeMCPToken || got.DelegatedByType != models.WebhookDelegatorDeclarative {
+		t.Errorf("Token Hook not idempotent: %+v", got)
 	}
 }
 
@@ -360,10 +362,11 @@ func TestReconcileDeclarativeRoleUpdateIsIdempotent(t *testing.T) {
 
 func TestReconcileDeclarativeValidationErrors(t *testing.T) {
 	cases := map[string]DeclarativeConfig{
-		"invalid_channel_type": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name: "Bad",
-				Type: "carrier_pigeon",
+		"invalid_payload_format": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:          "Bad",
+				URL:           "https://hooks.example.com/bad",
+				PayloadFormat: "carrier_pigeon",
 			}},
 		},
 		"reserved_system_role": {
@@ -372,11 +375,17 @@ func TestReconcileDeclarativeValidationErrors(t *testing.T) {
 				Permissions: []string{"hosts:read"},
 			}},
 		},
-		"ssrf_metadata_wakeup": {
-			Wakeups: []DeclarativeWakeup{{
-				Name:       "Bad",
-				TargetType: "hermes",
-				Config:     map[string]string{"url": "http://169.254.169.254/latest"},
+		"ssrf_metadata_webhook": {
+			Webhooks: []DeclarativeWebhook{{
+				Name: "Bad",
+				URL:  "http://169.254.169.254/latest",
+			}},
+		},
+		"reserved_header": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:    "BadHeader",
+				URL:     "https://hooks.example.com/hook",
+				Headers: map[string]string{"X-Vulnfrog-Signature": "forged"},
 			}},
 		},
 	}
@@ -404,18 +413,18 @@ func TestReconcileDeclarativeValidationFailureWritesNothing(t *testing.T) {
 			Name:        "responder",
 			Permissions: []string{"hosts:read"},
 		}},
-		AlertChannels: []DeclarativeAlertChannel{{
-			Workspace: "Acme",
-			Name:      "PagerDuty",
-			Type:      "pagerduty",
-			Config:    map[string]string{"routing_key": "pd-key"},
-		}},
-		Wakeups: []DeclarativeWakeup{{
-			Workspace:  "Acme",
-			Name:       "Bad",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "http://169.254.169.254/latest"},
-		}},
+		Webhooks: []DeclarativeWebhook{
+			{
+				Workspace: "Acme",
+				Name:      "Good",
+				URL:       "https://hooks.example.com/good",
+			},
+			{
+				Workspace: "Acme",
+				Name:      "Bad",
+				URL:       "http://169.254.169.254/latest",
+			},
+		},
 	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err == nil {
 		t.Fatal("expected validation error")
@@ -436,19 +445,12 @@ func TestReconcileDeclarativeValidationFailureWritesNothing(t *testing.T) {
 			t.Fatalf("role responder was written despite validation failure")
 		}
 	}
-	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	webhookList, err := st.ListWebhooks(ctx, "ws_acme")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(channels) != 0 {
-		t.Fatalf("alert channels = %d, want 0", len(channels))
-	}
-	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(wakeups) != 0 {
-		t.Fatalf("wakeups = %d, want 0", len(wakeups))
+	if len(webhookList) != 0 {
+		t.Fatalf("webhooks = %d, want 0", len(webhookList))
 	}
 }
 
@@ -457,49 +459,45 @@ func TestReconcileDeclarativePreservesSecretsWhenUnset(t *testing.T) {
 	ctx := context.Background()
 
 	decl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{{
-			Name:   "PagerDuty",
-			Type:   "pagerduty",
-			Config: map[string]string{"routing_key": "pd-secret"},
-		}},
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "Hermes",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "hermes-secret-16b"},
+		Webhooks: []DeclarativeWebhook{{
+			Name:          "Hook",
+			URL:           "https://hooks.example.com/hook",
+			SigningSecret: "hook-signing-secret-16b",
+			Headers: map[string]string{
+				"Authorization": "Bearer header-secret-value",
+				"X-Trace":       "trace-old",
+			},
 		}},
 	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("first reconcile: %v", err)
 	}
 
-	decl.AlertChannels[0].Config = map[string]string{"routing_key": ""}
-	decl.Wakeups[0].Config = map[string]string{"url": "https://hermes.example.com/hook", "secret": ""}
+	decl.Webhooks[0].SigningSecret = ""
+	decl.Webhooks[0].Headers = map[string]string{
+		"Authorization": "",
+		"X-Trace":       "trace-new",
+	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("second reconcile: %v", err)
 	}
 
-	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	channel := findAlertChannelByName(channels, "PagerDuty")
-	if channel == nil {
-		t.Fatal("PagerDuty channel not found")
+	hook := findWebhookByName(list, "Hook")
+	if hook == nil {
+		t.Fatal("Hook webhook not found")
 	}
-	if got := channel.Config["routing_key"]; got != "pd-secret" {
-		t.Errorf("routing_key = %q, want preserved secret", got)
+	if hook.SigningSecret != "hook-signing-secret-16b" {
+		t.Errorf("SigningSecret = %q, want preserved secret", hook.SigningSecret)
 	}
-
-	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
-	if err != nil {
-		t.Fatal(err)
+	if hook.Headers["Authorization"] != "Bearer header-secret-value" {
+		t.Errorf("Authorization = %q, want preserved header secret", hook.Headers["Authorization"])
 	}
-	hermes := findWakeupByName(wakeups, "Hermes")
-	if hermes == nil {
-		t.Fatal("Hermes wakeup not found")
-	}
-	if got := hermes.Config["secret"]; got != "hermes-secret-16b" {
-		t.Errorf("secret = %q, want preserved secret", got)
+	if hook.Headers["X-Trace"] != "trace-new" {
+		t.Errorf("X-Trace = %q, want trace-new", hook.Headers["X-Trace"])
 	}
 }
 
@@ -590,16 +588,14 @@ func TestDeclarativeFapolicydPolicy(t *testing.T) {
 	}
 }
 
-func TestReconcileDeclarativeWakeupRepeatMode(t *testing.T) {
-	t.Setenv("WAKEUP_REPEAT_MODE", "ONCE")
+func TestReconcileDeclarativeWebhookRepeatMode(t *testing.T) {
+	t.Setenv("WEBHOOK_REPEAT_MODE", "ONCE")
 	body := `
 declarative:
-  wakeups:
+  webhooks:
     - name: "Once"
-      target_type: "hermes"
-      repeat_mode: "${WAKEUP_REPEAT_MODE}"
-      config:
-        url: "https://hermes.example.com/hook"
+      url: "https://hooks.example.com/hook"
+      repeat_mode: "${WEBHOOK_REPEAT_MODE}"
 `
 	cfg, err := LoadHubConfig(writeHubYAML(t, body))
 	if err != nil {
@@ -611,53 +607,60 @@ declarative:
 	if _, err := ReconcileDeclarative(ctx, st, cfg.Declarative); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+	list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
 	if err != nil {
-		t.Fatalf("list wakeups: %v", err)
+		t.Fatalf("list webhooks: %v", err)
 	}
-	wakeup := findWakeupByName(wakeups, "Once")
-	if wakeup == nil {
-		t.Fatal("Once wakeup not found")
+	hook := findWebhookByName(list, "Once")
+	if hook == nil {
+		t.Fatal("Once webhook not found")
 	}
-	if wakeup.RepeatMode != models.WakeupRepeatOnce {
-		t.Errorf("RepeatMode = %q, want %q", wakeup.RepeatMode, models.WakeupRepeatOnce)
+	if hook.RepeatMode != models.WebhookRepeatOnce {
+		t.Errorf("RepeatMode = %q, want %q", hook.RepeatMode, models.WebhookRepeatOnce)
 	}
 }
 
-func TestReconcileDeclarativeWakeupRepeatModeDefaultsToCooldown(t *testing.T) {
+func TestReconcileDeclarativeWebhookRepeatModeDefaultsToCooldown(t *testing.T) {
 	st := openDeclarativeStore(t)
 	ctx := context.Background()
 	decl := DeclarativeConfig{
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "Default",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+		Webhooks: []DeclarativeWebhook{{
+			Name: "Default",
+			URL:  "https://hooks.example.com/hook",
 		}},
 	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
+	list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
 	if err != nil {
-		t.Fatalf("list wakeups: %v", err)
+		t.Fatalf("list webhooks: %v", err)
 	}
-	wakeup := findWakeupByName(wakeups, "Default")
-	if wakeup == nil {
-		t.Fatal("Default wakeup not found")
+	hook := findWebhookByName(list, "Default")
+	if hook == nil {
+		t.Fatal("Default webhook not found")
 	}
-	if wakeup.RepeatMode != models.WakeupRepeatCooldown {
-		t.Errorf("RepeatMode = %q, want %q", wakeup.RepeatMode, models.WakeupRepeatCooldown)
+	if hook.RepeatMode != models.WebhookRepeatCooldown {
+		t.Errorf("RepeatMode = %q, want %q", hook.RepeatMode, models.WebhookRepeatCooldown)
+	}
+	if hook.CooldownMinutes != notification.DefaultWebhookCooldownMinutes || hook.MaxPerHour != notification.DefaultWebhookMaxPerHour {
+		t.Errorf("defaults = cooldown %d max %d, want %d/%d", hook.CooldownMinutes, hook.MaxPerHour, notification.DefaultWebhookCooldownMinutes, notification.DefaultWebhookMaxPerHour)
+	}
+	if hook.PayloadFormat != models.WebhookFormatNative || !hook.Enabled || hook.MinSeverity != models.SeverityHigh {
+		t.Errorf("unexpected defaults: %+v", *hook)
+	}
+	if !slices.Equal(hook.Events, notification.DefaultWebhookEvents()) {
+		t.Errorf("Events = %v, want default events", hook.Events)
 	}
 }
 
 func TestReconcileDeclarativeInvalidRepeatMode(t *testing.T) {
 	st := openDeclarativeStore(t)
 	decl := DeclarativeConfig{
-		Wakeups: []DeclarativeWakeup{{
+		Webhooks: []DeclarativeWebhook{{
 			Name:       "Bad",
-			TargetType: "hermes",
+			URL:        "https://hooks.example.com/hook",
 			RepeatMode: "sometimes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook"},
 		}},
 	}
 	_, err := ReconcileDeclarative(context.Background(), st, decl)
@@ -667,43 +670,15 @@ func TestReconcileDeclarativeInvalidRepeatMode(t *testing.T) {
 }
 
 func TestReconcileDeclarativeRejectsMappedMetadataEgress(t *testing.T) {
-	const mapped = "http://[::ffff:169.254.169.254]/"
 	cases := map[string]DeclarativeConfig{
-		"wakeup": {
-			Wakeups: []DeclarativeWakeup{{
-				Name:       "Bad",
-				TargetType: "hermes",
-				Config:     map[string]string{"url": mapped},
-			}},
-		},
-		"webhook": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name:   "Hook",
-				Type:   "webhook",
-				Config: map[string]string{"url": mapped},
-			}},
-		},
-		"discord": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name:   "Discord",
-				Type:   "discord",
-				Config: map[string]string{"webhook_url": mapped},
-			}},
-		},
-		"telegram": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name:   "Telegram",
-				Type:   "telegram",
-				Config: map[string]string{"bot_token": "t", "chat_id": "1", "api_base": mapped},
-			}},
-		},
-		"pagerduty": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name:   "PagerDuty",
-				Type:   "pagerduty",
-				Config: map[string]string{"routing_key": "rk", "endpoint": mapped},
-			}},
-		},
+		"mapped_v4": {Webhooks: []DeclarativeWebhook{{
+			Name: "Bad",
+			URL:  "http://[::ffff:169.254.169.254]/",
+		}}},
+		"mapped_v6": {Webhooks: []DeclarativeWebhook{{
+			Name: "BadMetadata",
+			URL:  "http://[::ffff:a9fe:a9fe]/latest",
+		}}},
 	}
 	for name, decl := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -715,82 +690,51 @@ func TestReconcileDeclarativeRejectsMappedMetadataEgress(t *testing.T) {
 	}
 }
 
-func TestReconcileDeclarativeRejectsMaskedAlertSecrets(t *testing.T) {
-	st := openDeclarativeStore(t)
-	decl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{{
-			Name:   "PagerDuty",
-			Type:   "pagerduty",
-			Config: map[string]string{"routing_key": "********"},
-		}},
-	}
-	_, err := ReconcileDeclarative(context.Background(), st, decl)
-	if err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
-		t.Fatalf("error = %v, want unresolved masked secret", err)
-	}
-}
-
-func TestReconcileDeclarativeRejectsMaskedWakeupSecrets(t *testing.T) {
-	st := openDeclarativeStore(t)
-	decl := DeclarativeConfig{
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "Masked",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook", "token": "****oken"},
-		}},
-	}
-	_, err := ReconcileDeclarative(context.Background(), st, decl)
-	if err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
-		t.Fatalf("error = %v, want unresolved masked secret", err)
-	}
-}
-
-func TestReconcileDeclarativeRejectsShortHMACSecrets(t *testing.T) {
+func TestReconcileDeclarativeRejectsMaskedWebhookSecrets(t *testing.T) {
 	cases := map[string]DeclarativeConfig{
-		"webhook_channel_secret": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name:   "Hook",
-				Type:   "webhook",
-				Config: map[string]string{"url": "https://hooks.example.com/hook", "secret": "short-secret"},
-			}},
-		},
-		"wakeup_secret": {
-			Wakeups: []DeclarativeWakeup{{
-				Name:       "ShortSecret",
-				TargetType: "hermes",
-				Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "short-secret"},
-			}},
-		},
-		"wakeup_webhook_secret": {
-			Wakeups: []DeclarativeWakeup{{
-				Name:       "ShortWebhookSecret",
-				TargetType: "hermes",
-				Config:     map[string]string{"url": "https://hermes.example.com/hook", "webhook_secret": "short-secret"},
-			}},
-		},
+		"signing_secret": {Webhooks: []DeclarativeWebhook{{
+			Name:          "Masked",
+			URL:           "https://hooks.example.com/hook",
+			SigningSecret: secret.Masked,
+		}}},
+		"sensitive_header": {Webhooks: []DeclarativeWebhook{{
+			Name:    "MaskedHeader",
+			URL:     "https://hooks.example.com/hook",
+			Headers: map[string]string{"Authorization": "****oken"},
+		}}},
 	}
 	for name, decl := range cases {
 		t.Run(name, func(t *testing.T) {
 			st := openDeclarativeStore(t)
 			_, err := ReconcileDeclarative(context.Background(), st, decl)
-			if err == nil || !strings.Contains(err.Error(), "at least 16 bytes") {
-				t.Fatalf("error = %v, want HMAC secret length error", err)
+			if err == nil || !strings.Contains(err.Error(), "unresolved") {
+				t.Fatalf("error = %v, want unresolved masked secret", err)
 			}
 		})
+	}
+}
+
+func TestReconcileDeclarativeRejectsShortHMACSecrets(t *testing.T) {
+	decl := DeclarativeConfig{
+		Webhooks: []DeclarativeWebhook{{
+			Name:          "ShortSecret",
+			URL:           "https://hooks.example.com/hook",
+			SigningSecret: "short-secret",
+		}},
+	}
+	st := openDeclarativeStore(t)
+	_, err := ReconcileDeclarative(context.Background(), st, decl)
+	if err == nil || !strings.Contains(err.Error(), "at least 16 bytes") {
+		t.Fatalf("error = %v, want HMAC secret length error", err)
 	}
 }
 
 func TestReconcileDeclarativeAcceptsEmptyOrLongHMACSecrets(t *testing.T) {
 	long := strings.Repeat("s", 16)
 	decl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{
-			{Name: "Empty", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/empty"}},
-			{Name: "Long", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/long", "secret": long}},
-		},
-		Wakeups: []DeclarativeWakeup{
-			{Name: "EmptySecret", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/empty"}},
-			{Name: "LongSecret", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/secret", "secret": long}},
-			{Name: "LongWebhookSecret", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/webhook", "webhook_secret": strings.Repeat("w", 32)}},
+		Webhooks: []DeclarativeWebhook{
+			{Name: "EmptySecret", URL: "https://hooks.example.com/empty"},
+			{Name: "LongSecret", URL: "https://hooks.example.com/secret", SigningSecret: long},
 		},
 	}
 	st := openDeclarativeStore(t)
@@ -798,43 +742,37 @@ func TestReconcileDeclarativeAcceptsEmptyOrLongHMACSecrets(t *testing.T) {
 		t.Fatalf("reconcile: %v", err)
 	}
 
-	wakeups, err := st.ListAgentWakeups(context.Background(), models.DefaultWorkspaceID)
+	list, err := st.ListWebhooks(context.Background(), models.DefaultWorkspaceID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	preserved := findWakeupByName(wakeups, "LongSecret")
-	if preserved == nil {
-		t.Fatal("LongSecret wakeup not found")
+	if empty := findWebhookByName(list, "EmptySecret"); empty == nil || empty.SigningSecret != "" || empty.SigningSecretConfigured {
+		t.Fatalf("EmptySecret = %+v, want unset secret", empty)
 	}
-	if got := preserved.Config["secret"]; got != long {
-		t.Errorf("LongSecret secret = %q, want preserved", got)
+	preserved := findWebhookByName(list, "LongSecret")
+	if preserved == nil {
+		t.Fatal("LongSecret webhook not found")
+	}
+	if preserved.SigningSecret != long {
+		t.Errorf("LongSecret SigningSecret = %q, want preserved", preserved.SigningSecret)
 	}
 }
 
-func TestMergePreservingDeclarativeSecretsSentinels(t *testing.T) {
-	existing := map[string]string{
-		"routing_key": "real-routing-key",
-		"secret":      "real-secret-16bytes",
-		"token":       "real-token",
+func TestPreserveEmptySensitiveHeaders(t *testing.T) {
+	got := preserveEmptySensitiveHeaders(map[string]string{
+		"Authorization": "",
+		"X-Trace":       "",
+	}, map[string]string{
+		"Authorization": "Bearer existing-secret",
+	})
+	if got["Authorization"] != "Bearer existing-secret" {
+		t.Errorf("Authorization = %q, want preserved", got["Authorization"])
 	}
-	merged := mergePreservingDeclarativeSecrets(map[string]string{
-		"routing_key": "",
-		"secret":      "********",
-		"token":       "****oken",
-	}, existing)
-	if merged["routing_key"] != "real-routing-key" {
-		t.Errorf("routing_key = %q, want preserved", merged["routing_key"])
+	if got["X-Trace"] != "" {
+		t.Errorf("X-Trace = %q, want empty", got["X-Trace"])
 	}
-	if merged["secret"] != "real-secret-16bytes" {
-		t.Errorf("secret = %q, want preserved", merged["secret"])
-	}
-	if merged["token"] != "real-token" {
-		t.Errorf("token = %q, want preserved", merged["token"])
-	}
-
-	cleared := mergePreservingDeclarativeSecrets(map[string]string{"url": ""}, map[string]string{"url": "https://old.example"})
-	if cleared["url"] != "" {
-		t.Errorf("non-secret url = %q, want cleared", cleared["url"])
+	if preserveEmptySensitiveHeaders(nil, map[string]string{"Authorization": "x"}) != nil {
+		t.Error("nil incoming headers should stay nil")
 	}
 }
 
@@ -846,25 +784,15 @@ declarative:
     - name: "Acme"
       policy:
         default_alert_severity: "${WORKSPACE_DEFAULT_ALERT_SEVERITY}"
-  alert_channels:
+  webhooks:
     - workspace: "Acme"
       name: "Inherited"
-      type: "pagerduty"
-      config:
-        routing_key: "pd-key"
+      url: "https://hooks.example.com/inherited"
+      events: ["finding.critical", "cve.kev", "case.opened"]
     - workspace: "Acme"
       name: "Explicit"
-      type: "pagerduty"
+      url: "https://hooks.example.com/explicit"
       min_severity: "low"
-      config:
-        routing_key: "pd-key-2"
-  wakeups:
-    - workspace: "Acme"
-      name: "Inherited"
-      target_type: "hermes"
-      events: ["kev_promoted", "epss_spike"]
-      config:
-        url: "https://hermes.example.com/hook"
 `
 	cfg, err := LoadHubConfig(writeHubYAML(t, body))
 	if err != nil {
@@ -885,33 +813,21 @@ declarative:
 		t.Fatalf("DefaultAlertSeverity = %q, want %q", policy.DefaultAlertSeverity, models.SeverityCritical)
 	}
 
-	channels, err := st.ListAlertChannels(ctx, "ws_acme")
+	list, err := st.ListWebhooks(ctx, "ws_acme")
 	if err != nil {
-		t.Fatalf("list channels: %v", err)
+		t.Fatalf("list webhooks: %v", err)
 	}
-	inherited := findAlertChannelByName(channels, "Inherited")
+	inherited := findWebhookByName(list, "Inherited")
 	if inherited == nil || inherited.MinSeverity != models.SeverityCritical {
-		t.Fatalf("inherited channel = %+v, want min severity critical", inherited)
+		t.Fatalf("inherited webhook = %+v, want min severity critical", inherited)
 	}
-	explicit := findAlertChannelByName(channels, "Explicit")
+	wantEvents := []string{models.WebhookEventFindingCritical, models.WebhookEventCVEKEV, models.WebhookEventCaseOpened}
+	if !slices.Equal(inherited.Events, wantEvents) {
+		t.Errorf("Inherited events = %v, want %v", inherited.Events, wantEvents)
+	}
+	explicit := findWebhookByName(list, "Explicit")
 	if explicit == nil || explicit.MinSeverity != models.SeverityLow {
-		t.Fatalf("explicit channel = %+v, want min severity low", explicit)
-	}
-
-	wakeups, err := st.ListAgentWakeups(ctx, "ws_acme")
-	if err != nil {
-		t.Fatalf("list wakeups: %v", err)
-	}
-	wakeup := findWakeupByName(wakeups, "Inherited")
-	if wakeup == nil {
-		t.Fatal("Inherited wakeup not found")
-	}
-	if wakeup.MinSeverity != models.SeverityCritical {
-		t.Errorf("wakeup MinSeverity = %q, want %q", wakeup.MinSeverity, models.SeverityCritical)
-	}
-	wantEvents := []string{models.WakeupEventKEVPromoted, models.WakeupEventEPSSSpike}
-	if !slices.Equal(wakeup.Events, wantEvents) {
-		t.Errorf("wakeup Events = %v, want %v", wakeup.Events, wantEvents)
+		t.Fatalf("explicit webhook = %+v, want min severity low", explicit)
 	}
 }
 
@@ -929,37 +845,22 @@ func TestReconcileDeclarativeDefaultAlertSeverityFromStoredPolicy(t *testing.T) 
 	}
 
 	decl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{{
-			Name:   "Stored",
-			Type:   "pagerduty",
-			Config: map[string]string{"routing_key": "pd-key"},
-		}},
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "Stored",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+		Webhooks: []DeclarativeWebhook{{
+			Name: "Stored",
+			URL:  "https://hooks.example.com/hook",
 		}},
 	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 
-	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
 	if err != nil {
-		t.Fatalf("list channels: %v", err)
+		t.Fatalf("list webhooks: %v", err)
 	}
-	channel := findAlertChannelByName(channels, "Stored")
-	if channel == nil || channel.MinSeverity != models.SeverityMedium {
-		t.Fatalf("stored policy channel = %+v, want min severity medium", channel)
-	}
-
-	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
-	if err != nil {
-		t.Fatalf("list wakeups: %v", err)
-	}
-	wakeup := findWakeupByName(wakeups, "Stored")
-	if wakeup == nil || wakeup.MinSeverity != models.SeverityMedium {
-		t.Fatalf("stored policy wakeup = %+v, want min severity medium", wakeup)
+	hook := findWebhookByName(list, "Stored")
+	if hook == nil || hook.MinSeverity != models.SeverityMedium {
+		t.Fatalf("stored policy webhook = %+v, want min severity medium", hook)
 	}
 }
 
@@ -1026,73 +927,196 @@ func TestReconcileDeclarativeValidatesRuntimeAllowlistGlobs(t *testing.T) {
 	}
 }
 
-func TestDeclarativeEmailChannelValidation(t *testing.T) {
-	cases := []struct {
-		name    string
-		cfg     map[string]string
-		wantErr bool
-	}{
-		{"valid public relay", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "587", "require_starttls": "true"}, false},
-		{"valid private relay", map[string]string{"smtp_host": "10.0.0.10", "smtp_port": "2525", "require_starttls": "false"}, false},
-		{"valid loopback relay", map[string]string{"smtp_host": "127.0.0.1", "smtp_port": "1025"}, false},
-		{"valid port only", map[string]string{"smtp_port": "587"}, false},
-		{"reject metadata ip", map[string]string{"smtp_host": "169.254.169.254"}, true},
-		{"reject metadata hostname", map[string]string{"smtp_host": "metadata.google.internal"}, true},
-		{"reject scheme", map[string]string{"smtp_host": "smtps://smtp.example.com"}, true},
-		{"reject path", map[string]string{"smtp_host": "smtp.example.com/path"}, true},
-		{"reject userinfo", map[string]string{"smtp_host": "user@smtp.example.com"}, true},
-		{"reject invalid port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "99999"}, true},
-		{"reject invalid port only", map[string]string{"smtp_port": "notaport"}, true},
-		{"reject invalid require_starttls", map[string]string{"smtp_host": "smtp.example.com", "require_starttls": "sometimes"}, true},
-		{"reject control smtp_host", map[string]string{"smtp_host": "smtp.example.com\r\n"}, true},
-		{"reject control smtp_port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "587\n"}, true},
-		{"reject control require_starttls", map[string]string{"smtp_host": "smtp.example.com", "require_starttls": "true\r\n"}, true},
-		{"reject masked prefix smtp_host", map[string]string{"smtp_host": "****smtp.example.com"}, true},
-		{"reject masked smtp_host", map[string]string{"smtp_host": secret.Masked}, true},
-		{"reject masked prefix smtp_port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "****\r\n"}, true},
-		{"reject masked smtp_port", map[string]string{"smtp_host": "smtp.example.com", "smtp_port": secret.Masked}, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := validateDeclarativeAlertChannel("Email", models.AlertChannelEmail, tc.cfg)
-			if tc.wantErr && err == nil {
-				t.Fatalf("validateDeclarativeAlertChannel(%v) = nil, want error", tc.cfg)
-			}
-			if !tc.wantErr && err != nil {
-				t.Fatalf("validateDeclarativeAlertChannel(%v) = %v, want nil", tc.cfg, err)
-			}
-		})
-	}
-}
-
-func TestReconcileDeclarativeEmailChannel(t *testing.T) {
-	st := openDeclarativeStore(t)
-	decl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{{
-			Name: "Email",
-			Type: "email",
-			Config: map[string]string{
-				"smtp_host":        "smtp.example.com",
-				"smtp_port":        "587",
-				"require_starttls": "true",
-				"from":             "alerts@example.com",
-				"to":               "ops@example.com",
-			},
+func TestDeclarativeWebhookIncludeMCPTokenRequiresHTTPS(t *testing.T) {
+	now := time.Now().UTC()
+	httpToken := DeclarativeConfig{
+		Webhooks: []DeclarativeWebhook{{
+			Name:            "TokenHTTP",
+			URL:             "http://hooks.example.com/hook",
+			IncludeMCPToken: true,
 		}},
 	}
-	if _, err := ReconcileDeclarative(context.Background(), st, decl); err != nil {
-		t.Fatalf("ReconcileDeclarative: %v", err)
+	if err := ValidateDeclarativeConfig(httpToken, now); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("non-HTTPS token webhook error = %v, want HTTPS requirement", err)
 	}
-	channels, err := st.ListAlertChannels(context.Background(), models.DefaultWorkspaceID)
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	if _, err := ReconcileDeclarative(ctx, st, httpToken); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("ReconcileDeclarative error = %v, want HTTPS requirement", err)
+	}
+	if list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID); err != nil || len(list) != 0 {
+		t.Fatalf("webhooks written despite HTTPS rejection: %v err=%v", list, err)
+	}
+
+	httpsToken := DeclarativeConfig{
+		Webhooks: []DeclarativeWebhook{{
+			Name:            "TokenHTTPS",
+			URL:             "https://hooks.example.com/hook",
+			IncludeMCPToken: true,
+		}},
+	}
+	if err := ValidateDeclarativeConfig(httpsToken, now); err != nil {
+		t.Fatalf("HTTPS token webhook rejected offline: %v", err)
+	}
+	if _, err := ReconcileDeclarative(ctx, st, httpsToken); err != nil {
+		t.Fatalf("reconcile HTTPS token webhook: %v", err)
+	}
+	list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch := findAlertChannelByName(channels, "Email")
-	if ch == nil {
-		t.Fatal("Email channel not found")
+	hook := findWebhookByName(list, "TokenHTTPS")
+	if hook == nil || !hook.IncludeMCPToken {
+		t.Fatalf("TokenHTTPS = %+v, want include_mcp_token true", hook)
 	}
-	if ch.Type != models.AlertChannelEmail || ch.Config["smtp_host"] != "smtp.example.com" || ch.Config["require_starttls"] != "true" {
-		t.Fatalf("stored email channel = %+v", ch)
+	if hook.DelegatedByType != models.WebhookDelegatorDeclarative ||
+		!slices.Equal(hook.DelegatedPerms, models.ReadOnlyPermissions()) {
+		t.Fatalf("delegation = type %q perms %v, want declarative read-only", hook.DelegatedByType, hook.DelegatedPerms)
+	}
+}
+
+func TestExportDeclarativeWebhookMasksSecrets(t *testing.T) {
+	original := models.Webhook{
+		ID:              "whk_export",
+		WorkspaceID:     "ws_acme",
+		Name:            "Hook",
+		URL:             "https://user:supersecret@hooks.example.com/path?token=query-secret-value&mode=1",
+		Enabled:         true,
+		PayloadFormat:   models.WebhookFormatCompact,
+		SigningSecret:   "signing-secret-0123456789",
+		Headers:         map[string]string{"Authorization": "Bearer header-secret-0123456789", "X-Api-Key": "api-key-secret", "X-Trace": "trace-value"},
+		MinSeverity:     models.SeverityHigh,
+		Events:          []string{models.WebhookEventCaseOpened},
+		CooldownMinutes: 15,
+		MaxPerHour:      5,
+		RepeatMode:      models.WebhookRepeatOnce,
+		PromptTemplate:  "Investigate {{case_id}}",
+		RouteOptions: models.RouteOptions{
+			HostTags:       map[string]string{"env": "prod"},
+			Categories:     []models.FindingCategory{models.CategoryCVE},
+			TimeoutSeconds: intPtr(12),
+			PayloadMode:    "compact",
+		},
+	}
+	exported := ExportDeclarativeWebhook(original)
+	if exported.Workspace != "ws_acme" || exported.Name != "Hook" {
+		t.Fatalf("exported identity = %+v", exported)
+	}
+	if exported.Enabled == nil || !*exported.Enabled || exported.PayloadFormat != "compact" || exported.MinSeverity != "high" {
+		t.Fatalf("exported scalar fields = %+v", exported)
+	}
+	if exported.CooldownMinutes == nil || *exported.CooldownMinutes != 15 || exported.MaxPerHour == nil || *exported.MaxPerHour != 5 {
+		t.Fatalf("exported limits = %+v", exported)
+	}
+	if exported.RepeatMode != models.WebhookRepeatOnce || exported.PromptTemplate != "Investigate {{case_id}}" {
+		t.Fatalf("exported mode/prompt = %+v", exported)
+	}
+	if !slices.Equal(exported.Events, original.Events) {
+		t.Errorf("exported events = %v, want %v", exported.Events, original.Events)
+	}
+	if exported.RouteOptions == nil || exported.RouteOptions.HostTags["env"] != "prod" ||
+		!slices.Equal(exported.RouteOptions.Categories, []models.FindingCategory{models.CategoryCVE}) ||
+		exported.RouteOptions.TimeoutSeconds == nil || *exported.RouteOptions.TimeoutSeconds != 12 ||
+		exported.RouteOptions.PayloadMode != "compact" {
+		t.Fatalf("exported route options = %+v", exported.RouteOptions)
+	}
+	if want := secret.Mask(original.SigningSecret, 4); exported.SigningSecret != want {
+		t.Errorf("SigningSecret = %q, want masked %q", exported.SigningSecret, want)
+	}
+	if want := secret.Mask(original.Headers["Authorization"], 4); exported.Headers["Authorization"] != want {
+		t.Errorf("Authorization = %q, want masked %q", exported.Headers["Authorization"], want)
+	}
+	if want := secret.Mask(original.Headers["X-Api-Key"], 4); exported.Headers["X-Api-Key"] != want {
+		t.Errorf("X-Api-Key = %q, want masked %q", exported.Headers["X-Api-Key"], want)
+	}
+	if exported.Headers["X-Trace"] != "trace-value" {
+		t.Errorf("X-Trace = %q, want unchanged", exported.Headers["X-Trace"])
+	}
+
+	rawDecl := DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+		Workspace:     original.WorkspaceID,
+		Name:          original.Name,
+		URL:           original.URL,
+		Enabled:       boolPtr(true),
+		SigningSecret: original.SigningSecret,
+		Headers:       map[string]string{"Authorization": original.Headers["Authorization"], "X-Api-Key": original.Headers["X-Api-Key"], "X-Trace": original.Headers["X-Trace"]},
+	}}}
+	safeDecl := ExportDeclarativeConfig(rawDecl)
+	if rawDecl.Webhooks[0].SigningSecret != original.SigningSecret {
+		t.Error("ExportDeclarativeConfig mutated input signing secret")
+	}
+	rawYAML, err := yaml.Marshal(DeclarativeConfig{Webhooks: []DeclarativeWebhook{exported}})
+	if err != nil {
+		t.Fatalf("marshal exported webhook: %v", err)
+	}
+	safeYAML, err := yaml.Marshal(safeDecl)
+	if err != nil {
+		t.Fatalf("marshal safe declarative config: %v", err)
+	}
+	for _, leak := range []string{
+		original.SigningSecret, "header-secret-0123456789", "api-key-secret",
+		"supersecret", "query-secret-value",
+	} {
+		if strings.Contains(string(rawYAML), leak) {
+			t.Errorf("exported webhook yaml leaked %q: %s", leak, rawYAML)
+		}
+		if strings.Contains(string(safeYAML), leak) {
+			t.Errorf("safe declarative yaml leaked %q: %s", leak, safeYAML)
+		}
+	}
+	safeHook := safeDecl.Webhooks[0]
+	if safeHook.SigningSecret != secret.Mask(original.SigningSecret, 4) ||
+		safeHook.Headers["Authorization"] != secret.Mask(original.Headers["Authorization"], 4) ||
+		strings.Contains(safeHook.URL, "supersecret") || strings.Contains(safeHook.URL, "query-secret-value") {
+		t.Fatalf("ExportDeclarativeConfig did not mask secrets: %+v", safeHook)
+	}
+}
+
+func TestExportDeclarativeConfigRoundTripPreservesSecrets(t *testing.T) {
+	st := openDeclarativeStore(t)
+	ctx := context.Background()
+	raw := DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+		Workspace:     models.DefaultWorkspaceID,
+		Name:          "RoundTrip",
+		URL:           "https://hooks.example.com/hook",
+		SigningSecret: "signing-secret-0123456789",
+		Headers:       map[string]string{"Authorization": "Bearer header-secret-0123456789", "X-Trace": "trace-value"},
+	}}}
+	if _, err := ReconcileDeclarative(ctx, st, raw); err != nil {
+		t.Fatalf("seed reconcile: %v", err)
+	}
+	list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook := findWebhookByName(list, "RoundTrip")
+	if hook == nil {
+		t.Fatal("RoundTrip webhook not found")
+	}
+	exported := ExportDeclarativeWebhook(*hook)
+	exportedDecl := ExportDeclarativeConfig(DeclarativeConfig{Webhooks: []DeclarativeWebhook{exported}})
+	if err := ValidateDeclarativeConfig(exportedDecl, time.Now().UTC()); err != nil {
+		t.Fatalf("exported config rejected offline: %v", err)
+	}
+	if _, err := ReconcileDeclarative(ctx, st, exportedDecl); err != nil {
+		t.Fatalf("apply exported config: %v", err)
+	}
+	list, err = st.ListWebhooks(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := findWebhookByName(list, "RoundTrip")
+	if updated == nil || updated.ID != hook.ID {
+		t.Fatalf("RoundTrip webhook after round trip = %+v, want id %q", updated, hook.ID)
+	}
+	if updated.SigningSecret != "signing-secret-0123456789" {
+		t.Errorf("SigningSecret = %q, want preserved raw secret", updated.SigningSecret)
+	}
+	if updated.Headers["Authorization"] != "Bearer header-secret-0123456789" {
+		t.Errorf("Authorization = %q, want preserved raw header", updated.Headers["Authorization"])
+	}
+	if updated.Headers["X-Trace"] != "trace-value" {
+		t.Errorf("X-Trace = %q, want trace-value", updated.Headers["X-Trace"])
 	}
 }
 
@@ -1301,90 +1325,72 @@ func TestDeclarativeSharedValidationParity(t *testing.T) {
 
 	st := openDeclarativeStore(t)
 	ctx := context.Background()
-	wakeupCases := map[string]DeclarativeConfig{
-		"untrusted_wakeup_prompt": {
-			Wakeups: []DeclarativeWakeup{{
-				Name:       "BadPrompt",
-				TargetType: "hermes",
-				Config:     map[string]string{"url": "https://hermes.example.com/hook", "prompt_template": "{{untrusted}}"},
+	webhookCases := map[string]DeclarativeConfig{
+		"untrusted_webhook_prompt": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:           "BadPrompt",
+				URL:            "https://hooks.example.com/hook",
+				PromptTemplate: "{{untrusted}}",
 			}},
 		},
-		"openclaw_include_mcp_token": {
-			Wakeups: []DeclarativeWakeup{{
-				Name:            "OpenClaw",
-				TargetType:      "openclaw",
-				IncludeMCPToken: boolPtr(true),
-				Config:          map[string]string{"url": "https://openclaw.example.com/hooks/agent"},
+		"webhook_http_mcp_token": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:            "Token",
+				URL:             "http://hooks.example.com/hook",
+				IncludeMCPToken: true,
 			}},
 		},
-		"wakeup_compact_hermes": {
-			Wakeups: []DeclarativeWakeup{{
-				Name:        "Compacted",
-				TargetType:  "hermes",
-				PayloadMode: strPtr("compact"),
-				Config:      map[string]string{"url": "https://hermes.example.com/hook"},
+		"webhook_bad_payload_format": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:          "BadFormat",
+				URL:           "https://hooks.example.com/hook",
+				PayloadFormat: "tiny",
 			}},
 		},
-		"wakeup_bad_categories": {
-			Wakeups: []DeclarativeWakeup{{
-				Name:       "BadCats",
-				TargetType: "hermes",
-				Categories: &[]models.FindingCategory{"nope"},
-				Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+		"webhook_bad_payload_mode": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:         "BadMode",
+				URL:          "https://hooks.example.com/hook",
+				RouteOptions: &models.NotificationRouteOptions{PayloadMode: "tiny"},
 			}},
 		},
-		"wakeup_bad_timeout": {
-			Wakeups: []DeclarativeWakeup{{
-				Name:           "BadTimeout",
-				TargetType:     "hermes",
-				TimeoutSeconds: intPtr(0),
-				Config:         map[string]string{"url": "https://hermes.example.com/hook"},
+		"webhook_bad_categories": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:         "BadCats",
+				URL:          "https://hooks.example.com/hook",
+				RouteOptions: &models.NotificationRouteOptions{Categories: []models.FindingCategory{"nope"}},
 			}},
 		},
-	}
-	for name, decl := range wakeupCases {
-		t.Run(name, func(t *testing.T) {
-			if _, err := ReconcileDeclarative(ctx, st, decl); err == nil {
-				t.Fatalf("expected validation error for %s", name)
-			}
-		})
-	}
-
-	channelCases := map[string]DeclarativeConfig{
-		"channel_compact_slack": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name:        "Slack",
-				Type:        "slack",
-				PayloadMode: strPtr("compact"),
-				Config:      map[string]string{"webhook_url": "https://hooks.slack.com/services/x"},
+		"webhook_bad_timeout": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:         "BadTimeout",
+				URL:          "https://hooks.example.com/hook",
+				RouteOptions: &models.NotificationRouteOptions{TimeoutSeconds: intPtr(0)},
 			}},
 		},
-		"channel_bad_payload_mode": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name:        "Hook",
-				Type:        "webhook",
-				PayloadMode: strPtr("tiny"),
-				Config:      map[string]string{"url": "https://hooks.example.com/hook"},
-			}},
-		},
-		"channel_bad_categories": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name:       "Hook",
-				Type:       "webhook",
-				Categories: &[]models.FindingCategory{"nope"},
-				Config:     map[string]string{"url": "https://hooks.example.com/hook"},
-			}},
-		},
-		"channel_bad_cooldown": {
-			AlertChannels: []DeclarativeAlertChannel{{
-				Name:            "Hook",
-				Type:            "webhook",
+		"webhook_bad_cooldown": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:            "BadCooldown",
+				URL:             "https://hooks.example.com/hook",
 				CooldownMinutes: intPtr(43201),
-				Config:          map[string]string{"url": "https://hooks.example.com/hook"},
+			}},
+		},
+		"webhook_bad_event": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:   "BadEvent",
+				URL:    "https://hooks.example.com/hook",
+				Events: []string{"not.an.event"},
+			}},
+		},
+		"webhook_negative_max_per_hour": {
+			Webhooks: []DeclarativeWebhook{{
+				Name:       "BadRate",
+				URL:        "https://hooks.example.com/hook",
+				MaxPerHour: intPtr(-1),
 			}},
 		},
 	}
-	for name, decl := range channelCases {
+	for name, decl := range webhookCases {
 		t.Run(name, func(t *testing.T) {
 			if _, err := ReconcileDeclarative(ctx, st, decl); err == nil {
 				t.Fatalf("expected validation error for %s", name)
@@ -1402,19 +1408,11 @@ func TestDeclarativeSharedValidationParity(t *testing.T) {
 			},
 		}},
 		Roles: []DeclarativeRole{{Workspace: "Acme", Name: "responder", Permissions: []string{"hosts:read"}}},
-		AlertChannels: []DeclarativeAlertChannel{{
-			Workspace:   "Acme",
-			Name:        "Hook",
-			Type:        "webhook",
-			PayloadMode: strPtr("compact"),
-			Config:      map[string]string{"url": "https://hooks.example.com/hook"},
-		}},
-		Wakeups: []DeclarativeWakeup{{
-			Workspace:   "Acme",
-			Name:        "Webhook",
-			TargetType:  "agent_webhook",
-			PayloadMode: strPtr("compact"),
-			Config:      map[string]string{"url": "https://agent.example.com/hook"},
+		Webhooks: []DeclarativeWebhook{{
+			Workspace:    "Acme",
+			Name:         "Webhook",
+			URL:          "https://hooks.example.com/hook",
+			RouteOptions: &models.NotificationRouteOptions{PayloadMode: "compact", HostTags: map[string]string{"env": "prod"}},
 		}},
 	}
 	if err := ValidateDeclarativeConfig(valid, now); err != nil {
@@ -1439,32 +1437,25 @@ func TestReconcileDeclarativePreservesOmittedRouteAndThreshold(t *testing.T) {
 			Name:   "Acme",
 			Policy: &DeclarativePolicy{DefaultAlertSeverity: strPtr("high")},
 		}},
-		AlertChannels: []DeclarativeAlertChannel{{
+		Webhooks: []DeclarativeWebhook{{
 			Workspace:       "Acme",
 			Name:            "Hook",
-			Type:            "webhook",
+			URL:             "https://hooks.example.com/hook",
+			PayloadFormat:   "compact",
+			SigningSecret:   "hook-signing-secret-16b",
+			Headers:         map[string]string{"Authorization": "Bearer stored-value", "X-Trace": "old"},
 			MinSeverity:     "low",
-			HostTags:        &tags,
-			Categories:      &cats,
-			CooldownMinutes: intPtr(5),
-			TimeoutSeconds:  intPtr(15),
-			PayloadMode:     strPtr("compact"),
-			Config:          map[string]string{"url": "https://hooks.example.com/hook"},
-		}},
-		Wakeups: []DeclarativeWakeup{{
-			Workspace:       "Acme",
-			Name:            "Hermes",
-			TargetType:      "hermes",
-			MinSeverity:     "critical",
-			Events:          []string{models.WakeupEventRuntimeDetection},
+			Events:          []string{models.WebhookEventCaseOpened},
 			CooldownMinutes: intPtr(5),
 			MaxPerHour:      intPtr(3),
 			RepeatMode:      "once",
-			HostTags:        &tags,
-			Categories:      &cats,
-			TimeoutSeconds:  intPtr(15),
-			PayloadMode:     strPtr("standard"),
-			Config:          map[string]string{"url": "https://hermes.example.com/hook"},
+			PromptTemplate:  "Investigate {{case_id}}",
+			RouteOptions: &models.NotificationRouteOptions{
+				HostTags:       tags,
+				Categories:     cats,
+				TimeoutSeconds: intPtr(15),
+				PayloadMode:    "compact",
+			},
 		}},
 	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
@@ -1472,140 +1463,148 @@ func TestReconcileDeclarativePreservesOmittedRouteAndThreshold(t *testing.T) {
 	}
 
 	decl.Workspaces[0].Policy.DefaultAlertSeverity = strPtr("critical")
-	decl.AlertChannels[0].MinSeverity = ""
-	decl.AlertChannels[0].HostTags = nil
-	decl.AlertChannels[0].Categories = nil
-	decl.AlertChannels[0].CooldownMinutes = nil
-	decl.AlertChannels[0].TimeoutSeconds = nil
-	decl.AlertChannels[0].PayloadMode = nil
-	decl.AlertChannels[0].Config = nil
-	decl.Wakeups[0].MinSeverity = ""
-	decl.Wakeups[0].Events = nil
-	decl.Wakeups[0].CooldownMinutes = nil
-	decl.Wakeups[0].MaxPerHour = nil
-	decl.Wakeups[0].RepeatMode = ""
-	decl.Wakeups[0].HostTags = nil
-	decl.Wakeups[0].Categories = nil
-	decl.Wakeups[0].TimeoutSeconds = nil
-	decl.Wakeups[0].PayloadMode = nil
-	decl.Wakeups[0].Config = nil
+	w := &decl.Webhooks[0]
+	w.PayloadFormat = ""
+	w.SigningSecret = ""
+	w.Headers = nil
+	w.MinSeverity = ""
+	w.Events = nil
+	w.CooldownMinutes = nil
+	w.MaxPerHour = nil
+	w.RepeatMode = ""
+	w.PromptTemplate = ""
+	w.RouteOptions = nil
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("update reconcile: %v", err)
 	}
 
-	channels, err := st.ListAlertChannels(ctx, "ws_acme")
+	list, err := st.ListWebhooks(ctx, "ws_acme")
 	if err != nil {
 		t.Fatal(err)
 	}
-	channel := findAlertChannelByName(channels, "Hook")
-	if channel == nil {
-		t.Fatal("Hook channel not found")
+	hook := findWebhookByName(list, "Hook")
+	if hook == nil {
+		t.Fatal("Hook webhook not found")
 	}
-	if channel.MinSeverity != models.SeverityLow || channel.CooldownMinutes == nil || *channel.CooldownMinutes != 5 ||
-		channel.TimeoutSeconds == nil || *channel.TimeoutSeconds != 15 || channel.PayloadMode != "compact" ||
-		channel.HostTags["env"] != "prod" || !slices.Equal(channel.Categories, cats) ||
-		channel.Config["url"] != "https://hooks.example.com/hook" {
-		t.Fatalf("channel omitted fields not preserved: %+v", channel)
+	if hook.PayloadFormat != models.WebhookFormatCompact ||
+		hook.SigningSecret != "hook-signing-secret-16b" ||
+		hook.Headers["Authorization"] != "Bearer stored-value" ||
+		hook.Headers["X-Trace"] != "old" ||
+		hook.MinSeverity != models.SeverityLow ||
+		!slices.Equal(hook.Events, []string{models.WebhookEventCaseOpened}) ||
+		hook.CooldownMinutes != 5 ||
+		hook.MaxPerHour != 3 ||
+		hook.RepeatMode != models.WebhookRepeatOnce ||
+		hook.PromptTemplate != "Investigate {{case_id}}" {
+		t.Fatalf("webhook omitted fields not preserved: %+v", *hook)
 	}
-
-	wakeups, err := st.ListAgentWakeups(ctx, "ws_acme")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wakeup := findWakeupByName(wakeups, "Hermes")
-	if wakeup == nil {
-		t.Fatal("Hermes wakeup not found")
-	}
-	if wakeup.MinSeverity != models.SeverityCritical || wakeup.CooldownMinutes != 5 || wakeup.MaxPerHour != 3 ||
-		wakeup.RepeatMode != models.WakeupRepeatOnce || !slices.Equal(wakeup.Events, []string{models.WakeupEventRuntimeDetection}) ||
-		wakeup.HostTags["env"] != "prod" || !slices.Equal(wakeup.Categories, cats) ||
-		wakeup.TimeoutSeconds == nil || *wakeup.TimeoutSeconds != 15 || wakeup.PayloadMode != "standard" {
-		t.Fatalf("wakeup omitted fields not preserved: %+v", *wakeup)
+	if hook.RouteOptions.HostTags["env"] != "prod" ||
+		!slices.Equal(hook.RouteOptions.Categories, cats) ||
+		hook.RouteOptions.TimeoutSeconds == nil || *hook.RouteOptions.TimeoutSeconds != 15 ||
+		hook.RouteOptions.PayloadMode != "compact" {
+		t.Fatalf("webhook route options not preserved: %+v", hook.RouteOptions)
 	}
 
-	emptyTags := map[string]string{}
-	emptyCats := []models.FindingCategory{}
-	decl.AlertChannels[0].HostTags = &emptyTags
-	decl.AlertChannels[0].Categories = &emptyCats
-	decl.Wakeups[0].HostTags = &emptyTags
+	decl.Webhooks[0].RouteOptions = &models.NotificationRouteOptions{
+		HostTags:   map[string]string{},
+		Categories: []models.FindingCategory{},
+	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("clear selectors reconcile: %v", err)
 	}
-	channels, err = st.ListAlertChannels(ctx, "ws_acme")
+	list, err = st.ListWebhooks(ctx, "ws_acme")
 	if err != nil {
 		t.Fatal(err)
 	}
-	channel = findAlertChannelByName(channels, "Hook")
-	if channel == nil || len(channel.HostTags) != 0 || len(channel.Categories) != 0 || channel.CooldownMinutes == nil || *channel.CooldownMinutes != 5 {
-		t.Fatalf("explicit empty route fields were not cleared: %+v", channel)
-	}
-	wakeups, err = st.ListAgentWakeups(ctx, "ws_acme")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wakeup = findWakeupByName(wakeups, "Hermes")
-	if wakeup == nil || len(wakeup.HostTags) != 0 || !slices.Equal(wakeup.Categories, cats) {
-		t.Fatalf("wakeup explicit empty host_tags not cleared or omitted categories lost: %+v", wakeup)
+	hook = findWebhookByName(list, "Hook")
+	if hook == nil || len(hook.RouteOptions.HostTags) != 0 || len(hook.RouteOptions.Categories) != 0 ||
+		hook.RouteOptions.TimeoutSeconds == nil || *hook.RouteOptions.TimeoutSeconds != 15 ||
+		hook.RouteOptions.PayloadMode != "compact" {
+		t.Fatalf("explicit empty route fields not cleared or omitted fields lost: %+v", hook)
 	}
 }
 
 func TestReconcileDeclarativeRedactedRoundTripSafety(t *testing.T) {
 	st := openDeclarativeStore(t)
 	ctx := context.Background()
+	rawURL := "https://hooks.example.com/hook?token=url-secret-value"
 	decl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{{
-			Name:   "PagerDuty",
-			Type:   "pagerduty",
-			Config: map[string]string{"routing_key": "pd-secret"},
-		}},
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "Hermes",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "hermes-secret-16b"},
+		Webhooks: []DeclarativeWebhook{{
+			Name:          "RoundTrip",
+			URL:           rawURL,
+			SigningSecret: "signing-secret-0123456789",
+			Headers:       map[string]string{"Authorization": "Bearer header-secret-0123456789", "X-Trace": "trace-value"},
 		}},
 	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("initial reconcile: %v", err)
 	}
-	decl.AlertChannels[0].Config = map[string]string{"routing_key": secret.Masked}
-	decl.Wakeups[0].Config = map[string]string{"url": "https://hermes.example.com/hook", "secret": secret.Mask("hermes-secret-16b", 4)}
+	list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := findWebhookByName(list, "RoundTrip")
+	if stored == nil {
+		t.Fatal("RoundTrip webhook not found")
+	}
+	exported := ExportDeclarativeWebhook(*stored)
+	if strings.Contains(exported.URL, "url-secret-value") || !strings.Contains(exported.URL, "REDACTED") {
+		t.Fatalf("exported URL not sanitized: %q", exported.URL)
+	}
+	if exported.SigningSecret != secret.Mask("signing-secret-0123456789", 4) {
+		t.Fatalf("exported SigningSecret = %q, want masked", exported.SigningSecret)
+	}
+	if exported.Headers["Authorization"] != secret.Mask("Bearer header-secret-0123456789", 4) {
+		t.Fatalf("exported Authorization = %q, want masked", exported.Headers["Authorization"])
+	}
+	decl.Webhooks[0] = exported
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("masked update reconcile: %v", err)
 	}
-	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	list, err = st.ListWebhooks(ctx, models.DefaultWorkspaceID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ch := findAlertChannelByName(channels, "PagerDuty"); ch == nil || ch.Config["routing_key"] != "pd-secret" {
-		t.Fatalf("masked channel secret was not preserved: %+v", ch)
-	}
-	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if wk := findWakeupByName(wakeups, "Hermes"); wk == nil || wk.Config["secret"] != "hermes-secret-16b" {
-		t.Fatalf("masked wakeup secret was not preserved: %+v", wk)
+	updated := findWebhookByName(list, "RoundTrip")
+	if updated == nil || updated.SigningSecret != "signing-secret-0123456789" ||
+		updated.Headers["Authorization"] != "Bearer header-secret-0123456789" ||
+		updated.URL != rawURL {
+		t.Fatalf("masked round trip lost secrets: %+v", updated)
 	}
 
-	decl.AlertChannels[0].Config = map[string]string{"routing_key": secret.Masked, "token": secret.Masked}
-	if _, err := ReconcileDeclarative(ctx, st, decl); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
-		t.Fatalf("masked secret without existing value error = %v", err)
+	decl.Webhooks[0].SigningSecret = "****wrong"
+	if _, err := ReconcileDeclarative(ctx, st, decl); err == nil || !strings.Contains(err.Error(), "unresolved") {
+		t.Fatalf("mismatched masked secret error = %v, want unresolved", err)
+	}
+	decl.Webhooks[0].SigningSecret = secret.Masked
+	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
+		t.Fatalf("masked sentinel secret should preserve existing: %v", err)
+	}
+	list, err = st.ListWebhooks(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := findWebhookByName(list, "RoundTrip"); got == nil || got.SigningSecret != "signing-secret-0123456789" {
+		t.Fatalf("masked sentinel secret was not preserved: %+v", got)
 	}
 
 	newDecl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{{
-			Name:   "NewMasked",
-			Type:   "pagerduty",
-			Config: map[string]string{"routing_key": secret.Masked},
-		}},
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "NewMasked",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook", "token": secret.Masked},
+		Webhooks: []DeclarativeWebhook{{
+			Name:          "NewMasked",
+			URL:           "https://hooks.example.com/new",
+			SigningSecret: secret.Masked,
+			Headers:       map[string]string{"Authorization": secret.Masked},
 		}},
 	}
-	if _, err := ReconcileDeclarative(ctx, st, newDecl); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
-		t.Fatalf("new masked secret error = %v", err)
+	if _, err := ReconcileDeclarative(ctx, st, newDecl); err == nil || !strings.Contains(err.Error(), "unresolved") {
+		t.Fatalf("new masked secret error = %v, want unresolved", err)
+	}
+	list, err = st.ListWebhooks(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if findWebhookByName(list, "NewMasked") != nil {
+		t.Fatal("NewMasked webhook written despite masked secret rejection")
 	}
 }
 
@@ -1660,6 +1659,15 @@ func TestExpandDeclarativeNewStringFields(t *testing.T) {
 	t.Setenv("SCAN_PKG", "openssl")
 	t.Setenv("ROUTE_MODE", "compact")
 	t.Setenv("HOST_ENV", "prod")
+	t.Setenv("HOOK_NAME", "Expanded Hook")
+	t.Setenv("WEBHOOK_HOST", "hooks.example.com")
+	t.Setenv("PAYLOAD_FORMAT", "compact")
+	t.Setenv("MIN_SEVERITY", "high")
+	t.Setenv("REPEAT_MODE", "once")
+	t.Setenv("PROMPT_REF", "Investigate {{case_id}}")
+	t.Setenv("SIGNING_SECRET", "expanded-signing-secret-16")
+	t.Setenv("HEADER_TOKEN", "header-token-value")
+	t.Setenv("EVENT_NAME", "case.opened")
 	decl := DeclarativeConfig{
 		Workspaces: []DeclarativeWorkspace{{
 			Name: "Acme",
@@ -1674,17 +1682,21 @@ func TestExpandDeclarativeNewStringFields(t *testing.T) {
 				}},
 			}},
 		}},
-		AlertChannels: []DeclarativeAlertChannel{{
-			Name:        "Hook",
-			Type:        "webhook",
-			PayloadMode: strPtr("${ROUTE_MODE}"),
-			HostTags:    &map[string]string{"env": "${HOST_ENV}"},
-		}},
-		Wakeups: []DeclarativeWakeup{{
-			Name:        "Hermes",
-			TargetType:  "hermes",
-			PayloadMode: strPtr("${ROUTE_MODE}"),
-			HostTags:    &map[string]string{"env": "${HOST_ENV}"},
+		Webhooks: []DeclarativeWebhook{{
+			Workspace:      "Acme",
+			Name:           "${HOOK_NAME}",
+			URL:            "https://${WEBHOOK_HOST}/hook",
+			PayloadFormat:  "${PAYLOAD_FORMAT}",
+			SigningSecret:  "${SIGNING_SECRET}",
+			Headers:        map[string]string{"Authorization": "Bearer ${HEADER_TOKEN}", "X-Env": "${HOST_ENV}"},
+			MinSeverity:    "${MIN_SEVERITY}",
+			Events:         []string{"${EVENT_NAME}"},
+			RepeatMode:     "${REPEAT_MODE}",
+			PromptTemplate: "${PROMPT_REF}",
+			RouteOptions: &models.NotificationRouteOptions{
+				PayloadMode: "${ROUTE_MODE}",
+				HostTags:    map[string]string{"env": "${HOST_ENV}"},
+			},
 		}},
 	}
 	ExpandDeclarative(&decl)
@@ -1692,11 +1704,20 @@ func TestExpandDeclarativeNewStringFields(t *testing.T) {
 	if *sg.FailOn != "medium" || (*sg.Exceptions)[0].ID != "ex-openssl" || (*sg.Exceptions)[0].PackageName != "openssl" || (*sg.Exceptions)[0].Reason != "approved exception" {
 		t.Fatalf("scan gate strings not expanded: %+v", (*sg.Exceptions)[0])
 	}
-	if *decl.AlertChannels[0].PayloadMode != "compact" || (*decl.AlertChannels[0].HostTags)["env"] != "prod" {
-		t.Fatalf("channel strings not expanded: %+v", decl.AlertChannels[0])
+	w := decl.Webhooks[0]
+	if w.Name != "Expanded Hook" || w.URL != "https://hooks.example.com/hook" ||
+		w.PayloadFormat != "compact" || w.MinSeverity != "high" || w.RepeatMode != "once" ||
+		w.PromptTemplate != "Investigate {{case_id}}" || w.SigningSecret != "expanded-signing-secret-16" {
+		t.Fatalf("webhook strings not expanded: %+v", w)
 	}
-	if *decl.Wakeups[0].PayloadMode != "compact" || (*decl.Wakeups[0].HostTags)["env"] != "prod" {
-		t.Fatalf("wakeup strings not expanded: %+v", decl.Wakeups[0])
+	if w.Headers["Authorization"] != "Bearer header-token-value" || w.Headers["X-Env"] != "prod" {
+		t.Fatalf("webhook headers not expanded: %+v", w.Headers)
+	}
+	if !slices.Equal(w.Events, []string{"case.opened"}) {
+		t.Fatalf("webhook events not expanded: %v", w.Events)
+	}
+	if w.RouteOptions == nil || w.RouteOptions.PayloadMode != "compact" || w.RouteOptions.HostTags["env"] != "prod" {
+		t.Fatalf("webhook route options not expanded: %+v", w.RouteOptions)
 	}
 }
 
@@ -1739,60 +1760,35 @@ func TestReconcileDeclarativePreservesDisabledEnabledOnUpdate(t *testing.T) {
 	st := openDeclarativeStore(t)
 	ctx := context.Background()
 	decl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{{
+		Webhooks: []DeclarativeWebhook{{
 			Name:    "Hook",
-			Type:    "webhook",
+			URL:     "https://hooks.example.com/hook",
 			Enabled: boolPtr(false),
-			Config:  map[string]string{"url": "https://hooks.example.com/hook"},
-		}},
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "Wake",
-			TargetType: "hermes",
-			Enabled:    boolPtr(false),
-			Config:     map[string]string{"url": "https://hermes.example.com/hook"},
 		}},
 	}
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("initial reconcile: %v", err)
 	}
 
-	decl.AlertChannels[0].Enabled = nil
-	decl.AlertChannels[0].MinSeverity = "low"
-	decl.AlertChannels = append(decl.AlertChannels, DeclarativeAlertChannel{
-		Name:   "NewHook",
-		Type:   "webhook",
-		Config: map[string]string{"url": "https://hooks.example.com/new"},
-	})
-	decl.Wakeups[0].Enabled = nil
-	decl.Wakeups[0].MinSeverity = "low"
-	decl.Wakeups = append(decl.Wakeups, DeclarativeWakeup{
-		Name:       "NewWake",
-		TargetType: "hermes",
-		Config:     map[string]string{"url": "https://hermes.example.com/new"},
+	decl.Webhooks[0].Enabled = nil
+	decl.Webhooks[0].MinSeverity = "low"
+	decl.Webhooks = append(decl.Webhooks, DeclarativeWebhook{
+		Name: "NewHook",
+		URL:  "https://hooks.example.com/new",
 	})
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("update reconcile: %v", err)
 	}
 
-	channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+	list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hook := findAlertChannelByName(channels, "Hook"); hook == nil || hook.Enabled {
-		t.Fatalf("disabled channel was reactivated: %+v", hook)
+	if hook := findWebhookByName(list, "Hook"); hook == nil || hook.Enabled || hook.MinSeverity != models.SeverityLow {
+		t.Fatalf("disabled webhook was reactivated or not updated: %+v", hook)
 	}
-	if newHook := findAlertChannelByName(channels, "NewHook"); newHook == nil || !newHook.Enabled {
-		t.Fatalf("new channel with omitted enabled not enabled by default: %+v", newHook)
-	}
-	wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if wake := findWakeupByName(wakeups, "Wake"); wake == nil || wake.Enabled {
-		t.Fatalf("disabled wakeup was reactivated: %+v", wake)
-	}
-	if newWake := findWakeupByName(wakeups, "NewWake"); newWake == nil || !newWake.Enabled {
-		t.Fatalf("new wakeup with omitted enabled not enabled by default: %+v", newWake)
+	if newHook := findWebhookByName(list, "NewHook"); newHook == nil || !newHook.Enabled {
+		t.Fatalf("new webhook with omitted enabled not enabled by default: %+v", newHook)
 	}
 }
 
@@ -1808,18 +1804,11 @@ func (s declarativeFailingStore) CreateWorkspaceRole(ctx context.Context, role m
 	return s.SQLiteStore.CreateWorkspaceRole(ctx, role)
 }
 
-func (s declarativeFailingStore) UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error {
-	if s.failOp == "channel" {
-		return errors.New("injected channel failure")
+func (s declarativeFailingStore) UpsertWebhook(ctx context.Context, webhook models.Webhook) error {
+	if s.failOp == "webhook" {
+		return errors.New("injected webhook failure")
 	}
-	return s.SQLiteStore.UpsertAlertChannel(ctx, ch)
-}
-
-func (s declarativeFailingStore) UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error {
-	if s.failOp == "wakeup" {
-		return errors.New("injected wakeup failure")
-	}
-	return s.SQLiteStore.UpsertAgentWakeup(ctx, wakeup)
+	return s.SQLiteStore.UpsertWebhook(ctx, webhook)
 }
 
 type declarativeCancelStore struct {
@@ -1898,7 +1887,7 @@ func TestDeclarativeRejectsDuplicateWorkspaceNamesBeforeWrites(t *testing.T) {
 
 func TestReconcileDeclarativeRollsBackPolicyOnLaterWriteFailure(t *testing.T) {
 	ctx := context.Background()
-	for _, failOp := range []string{"role", "channel", "wakeup"} {
+	for _, failOp := range []string{"role", "webhook"} {
 		t.Run(failOp, func(t *testing.T) {
 			st := openDeclarativeStore(t)
 			initial := DeclarativeConfig{
@@ -1922,17 +1911,10 @@ func TestReconcileDeclarativeRollsBackPolicyOnLaterWriteFailure(t *testing.T) {
 					Name:        "responder",
 					Permissions: []string{"hosts:read"},
 				}},
-				AlertChannels: []DeclarativeAlertChannel{{
+				Webhooks: []DeclarativeWebhook{{
 					Workspace: "ws_acme",
 					Name:      "Hook",
-					Type:      "webhook",
-					Config:    map[string]string{"url": "https://hooks.example.com/hook"},
-				}},
-				Wakeups: []DeclarativeWakeup{{
-					Workspace:  "ws_acme",
-					Name:       "Wake",
-					TargetType: "hermes",
-					Config:     map[string]string{"url": "https://hermes.example.com/hook"},
+					URL:       "https://hooks.example.com/hook",
 				}},
 			}
 			report, err := ReconcileDeclarative(ctx, declarativeFailingStore{SQLiteStore: st, failOp: failOp}, updated)
@@ -1977,29 +1959,38 @@ func TestDeclarativeRejectsDuplicateDeclarationsBeforeWrites(t *testing.T) {
 			},
 			want: "duplicate role",
 		},
-		"channel": {
+		"webhook": {
 			decl: DeclarativeConfig{
 				Workspaces: []DeclarativeWorkspace{{Name: "Acme", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")}}},
-				AlertChannels: []DeclarativeAlertChannel{
-					{Workspace: "Acme", Name: "Hook", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/hook"}},
-					{Workspace: "Acme", Name: " hook ", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/hook2"}},
+				Webhooks: []DeclarativeWebhook{
+					{Workspace: "Acme", Name: "Hook", URL: "https://hooks.example.com/hook"},
+					{Workspace: "Acme", Name: " hook ", URL: "https://hooks.example.com/hook2"},
 				},
 			},
-			want: "duplicate alert channel",
+			want: "duplicate webhook",
 		},
-		"wakeup": {
+		"webhook_other_workspace_allowed": {
 			decl: DeclarativeConfig{
-				Workspaces: []DeclarativeWorkspace{{Name: "Acme", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")}}},
-				Wakeups: []DeclarativeWakeup{
-					{Workspace: "Acme", Name: "Wake", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/hook"}},
-					{Workspace: "Acme", Name: " wake ", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/hook2"}},
+				Workspaces: []DeclarativeWorkspace{
+					{Name: "Acme", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")}},
+					{Name: "Beta", Policy: &DeclarativePolicy{MinAlertSeverity: strPtr("medium")}},
+				},
+				Webhooks: []DeclarativeWebhook{
+					{Workspace: "Acme", Name: "Hook", URL: "https://hooks.example.com/hook"},
+					{Workspace: "Beta", Name: "Hook", URL: "https://hooks.example.com/hook2"},
 				},
 			},
-			want: "duplicate wakeup",
+			want: "",
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			if tc.want == "" {
+				if err := ValidateDeclarativeConfig(tc.decl, time.Now().UTC()); err != nil {
+					t.Fatalf("ValidateDeclarativeConfig error = %v, want nil", err)
+				}
+				return
+			}
 			if err := ValidateDeclarativeConfig(tc.decl, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("ValidateDeclarativeConfig error = %v, want %q", err, tc.want)
 			}
@@ -2027,33 +2018,32 @@ func TestValidateDeclarativeConfigOfflineParity(t *testing.T) {
 	}
 
 	httpToken := DeclarativeConfig{
-		Wakeups: []DeclarativeWakeup{{
+		Webhooks: []DeclarativeWebhook{{
 			Name:            "TokenHTTP",
-			TargetType:      "hermes",
-			IncludeMCPToken: boolPtr(true),
-			Config:          map[string]string{"url": "http://hermes.example.com/hook"},
+			URL:             "http://hooks.example.com/hook",
+			IncludeMCPToken: true,
 		}},
 	}
 	if err := ValidateDeclarativeConfig(httpToken, now); err == nil || !strings.Contains(err.Error(), "HTTPS") {
-		t.Fatalf("non-HTTPS token-bearing wakeup error = %v, want HTTPS requirement", err)
+		t.Fatalf("non-HTTPS token-bearing webhook error = %v, want HTTPS requirement", err)
 	}
 
 	secretValue := strings.Repeat("s", 16)
 	padded := DeclarativeConfig{
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "PaddedSecret",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "  " + secretValue + "  "},
+		Webhooks: []DeclarativeWebhook{{
+			Name:          "PaddedSecret",
+			URL:           "https://hooks.example.com/hook",
+			SigningSecret: "  " + secretValue + "  ",
 		}},
 	}
 	if err := ValidateDeclarativeConfig(padded, now); err != nil {
-		t.Fatalf("whitespace-padded wakeup secret rejected offline: %v", err)
+		t.Fatalf("whitespace-padded signing secret rejected offline: %v", err)
 	}
 	shortPadded := DeclarativeConfig{
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "ShortPadded",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook", "secret": "  " + strings.Repeat("s", 15) + "  "},
+		Webhooks: []DeclarativeWebhook{{
+			Name:          "ShortPadded",
+			URL:           "https://hooks.example.com/hook",
+			SigningSecret: "  " + strings.Repeat("s", 15) + "  ",
 		}},
 	}
 	if err := ValidateDeclarativeConfig(shortPadded, now); err == nil || !strings.Contains(err.Error(), "at least 16 bytes") {
@@ -2061,34 +2051,31 @@ func TestValidateDeclarativeConfigOfflineParity(t *testing.T) {
 	}
 
 	st := openDeclarativeStore(t)
-	webhookSecret := strings.Repeat("w", 20)
+	headerSecret := "header-secret-token-123"
 	decl := DeclarativeConfig{
-		Wakeups: []DeclarativeWakeup{{
-			Name:       "PaddedSecret",
-			TargetType: "hermes",
-			Config: map[string]string{
-				"url":            "https://hermes.example.com/hook",
-				"secret":         "  " + secretValue + "  ",
-				"webhook_secret": "\t" + webhookSecret + "\n",
-			},
+		Webhooks: []DeclarativeWebhook{{
+			Name:          "PaddedSecret",
+			URL:           "https://hooks.example.com/hook",
+			SigningSecret: "  " + secretValue + "  ",
+			Headers:       map[string]string{"Authorization": "\t" + headerSecret + "\n"},
 		}},
 	}
 	if _, err := ReconcileDeclarative(context.Background(), st, decl); err != nil {
 		t.Fatalf("reconcile padded secrets: %v", err)
 	}
-	wakeups, err := st.ListAgentWakeups(context.Background(), models.DefaultWorkspaceID)
+	list, err := st.ListWebhooks(context.Background(), models.DefaultWorkspaceID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wakeup := findWakeupByName(wakeups, "PaddedSecret")
-	if wakeup == nil {
-		t.Fatal("PaddedSecret wakeup not found")
+	hook := findWebhookByName(list, "PaddedSecret")
+	if hook == nil {
+		t.Fatal("PaddedSecret webhook not found")
 	}
-	if got := wakeup.Config["secret"]; got != secretValue {
-		t.Errorf("secret = %q, want trimmed %q", got, secretValue)
+	if got := hook.SigningSecret; got != secretValue {
+		t.Errorf("SigningSecret = %q, want trimmed %q", got, secretValue)
 	}
-	if got := wakeup.Config["webhook_secret"]; got != webhookSecret {
-		t.Errorf("webhook_secret = %q, want trimmed %q", got, webhookSecret)
+	if got := hook.Headers["Authorization"]; got != headerSecret {
+		t.Errorf("Authorization = %q, want trimmed %q", got, headerSecret)
 	}
 }
 
@@ -2183,50 +2170,80 @@ func TestDeclarativeRejectsWorkspaceAliasConflictsBeforeWrites(t *testing.T) {
 func TestExpandDeclarativeRejectsUnsetSecretEnvRefs(t *testing.T) {
 	const (
 		unsetSecretVar = "VULNFROG_TEST_DECLARATIVE_UNSET_SECRET"
-		unsetTokenVar  = "VULNFROG_TEST_DECLARATIVE_UNSET_TOKEN"
+		unsetHeaderVar = "VULNFROG_TEST_DECLARATIVE_UNSET_HEADER"
+		unsetURLVar    = "VULNFROG_TEST_DECLARATIVE_UNSET_URL"
 	)
-	for _, name := range []string{unsetSecretVar, unsetTokenVar} {
+	for _, name := range []string{unsetSecretVar, unsetHeaderVar, unsetURLVar} {
 		t.Setenv(name, "placeholder")
 		if err := os.Unsetenv(name); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cases := map[string]DeclarativeConfig{
-		"alert_channel_routing_key": {AlertChannels: []DeclarativeAlertChannel{{
-			Name:   "PagerDuty",
-			Type:   "pagerduty",
-			Config: map[string]string{"routing_key": "${" + unsetSecretVar + "}"},
-		}}},
-		"wakeup_token": {Wakeups: []DeclarativeWakeup{{
-			Name:       "Hermes",
-			TargetType: "hermes",
-			Config:     map[string]string{"url": "https://hermes.example.com/hook", "token": "${" + unsetTokenVar + "}"},
-		}}},
+	cases := map[string]struct {
+		decl DeclarativeConfig
+		want string
+	}{
+		"webhook_signing_secret": {
+			decl: DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+				Name:          "Hook",
+				URL:           "https://hooks.example.com/hook",
+				SigningSecret: "${" + unsetSecretVar + "}",
+			}}},
+			want: "unresolved",
+		},
+		"webhook_sensitive_header": {
+			decl: DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+				Name:    "HookHeader",
+				URL:     "https://hooks.example.com/hook",
+				Headers: map[string]string{"Authorization": "Bearer ${" + unsetHeaderVar + "}"},
+			}}},
+			want: "unresolved",
+		},
+		"webhook_url_unset_env": {
+			decl: DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+				Name: "HookURL",
+				URL:  "https://${" + unsetURLVar + "}/hook",
+			}}},
+		},
+		"webhook_empty_fallback": {
+			decl: DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+				Name:          "HookEmptyFB",
+				URL:           "https://hooks.example.com/hook",
+				SigningSecret: "${" + unsetSecretVar + ":-}",
+			}}},
+			want: "unresolved",
+		},
+		"webhook_nested_unset_fallback": {
+			decl: DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+				Name:          "HookNestedFB",
+				URL:           "https://hooks.example.com/hook",
+				SigningSecret: "${" + unsetSecretVar + ":-${" + unsetSecretVar + ":-}}",
+			}}},
+			want: "unresolved",
+		},
 	}
-	for name, decl := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			decl := tc.decl
 			expandDeclarative(&decl)
-			if err := ValidateDeclarativeConfig(decl, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
-				t.Fatalf("ValidateDeclarativeConfig error = %v, want unresolved masked secret", err)
+			err := ValidateDeclarativeConfig(decl, time.Now().UTC())
+			if err == nil {
+				t.Fatal("ValidateDeclarativeConfig accepted unresolved env secret")
+			}
+			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ValidateDeclarativeConfig error = %v, want %q", err, tc.want)
 			}
 			st := openDeclarativeStore(t)
 			ctx := context.Background()
-			if _, err := ReconcileDeclarative(ctx, st, decl); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
-				t.Fatalf("ReconcileDeclarative error = %v, want unresolved masked secret", err)
+			if _, err := ReconcileDeclarative(ctx, st, decl); err == nil {
+				t.Fatal("ReconcileDeclarative accepted unresolved env secret")
 			}
-			channels, err := st.ListAlertChannels(ctx, models.DefaultWorkspaceID)
+			list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(channels) != 0 {
-				t.Fatalf("alert channels written despite unresolved env secret: %+v", channels)
-			}
-			wakeups, err := st.ListAgentWakeups(ctx, models.DefaultWorkspaceID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(wakeups) != 0 {
-				t.Fatalf("wakeups written despite unresolved env secret: %+v", wakeups)
+			if len(list) != 0 {
+				t.Fatalf("webhooks written despite unresolved env secret: %+v", list)
 			}
 		})
 	}
@@ -2239,22 +2256,27 @@ func TestExpandDeclarativeUnsetNonSecretEnvExpandsNormally(t *testing.T) {
 		t.Fatal(err)
 	}
 	decl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{{
-			Name: "PagerDuty",
-			Type: "pagerduty",
-			Config: map[string]string{
-				"routing_key": "${" + unsetVar + "}",
-				"endpoint":    "https://${" + unsetVar + "}.example.com",
-			},
+		Webhooks: []DeclarativeWebhook{{
+			Name:           "Hook",
+			URL:            "https://hooks.example.com/hook",
+			SigningSecret:  "${" + unsetVar + "}",
+			Headers:        map[string]string{"Authorization": "Bearer ${" + unsetVar + "}", "X-Trace": "trace-${" + unsetVar + "}"},
+			PromptTemplate: "Investigate ${" + unsetVar + "}",
 		}},
 	}
 	ExpandDeclarative(&decl)
-	cfg := decl.AlertChannels[0].Config
-	if got := cfg["routing_key"]; got != secret.MaskedPrefix+"unresolved_env" {
-		t.Fatalf("routing_key = %q, want unresolved marker", got)
+	w := decl.Webhooks[0]
+	if w.SigningSecret != secret.MaskedPrefix+"unresolved_env" {
+		t.Fatalf("SigningSecret = %q, want unresolved marker", w.SigningSecret)
 	}
-	if got := cfg["endpoint"]; got != "https://.example.com" {
-		t.Fatalf("endpoint = %q, want normal env expansion", got)
+	if w.Headers["Authorization"] != secret.MaskedPrefix+"unresolved_env" {
+		t.Fatalf("Authorization = %q, want unresolved marker", w.Headers["Authorization"])
+	}
+	if w.Headers["X-Trace"] != "trace-" {
+		t.Fatalf("X-Trace = %q, want normal env expansion", w.Headers["X-Trace"])
+	}
+	if w.PromptTemplate != "Investigate " {
+		t.Fatalf("PromptTemplate = %q, want normal env expansion", w.PromptTemplate)
 	}
 }
 
@@ -2270,17 +2292,29 @@ func TestExpandDeclarativeSecretEnvFallbackAndExistingResource(t *testing.T) {
 	}
 
 	decl := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{
-			{Name: "WithDefault", Type: "pagerduty", Config: map[string]string{"routing_key": "${" + unsetVar + ":-fallback-routing-key}"}},
-			{Name: "PrimarySet", Type: "pagerduty", Config: map[string]string{"routing_key": "${" + setVar + ":-${" + unsetVar + "}}"}},
+		Webhooks: []DeclarativeWebhook{
+			{
+				Name:          "WithDefault",
+				URL:           "https://hooks.example.com/default",
+				SigningSecret: "${" + unsetVar + ":-fallback-signing-secret-16}",
+				Headers:       map[string]string{"Authorization": "Bearer ${" + unsetVar + ":-fallback-header-token}"},
+			},
+			{
+				Name:          "PrimarySet",
+				URL:           "https://hooks.example.com/primary",
+				SigningSecret: "${" + setVar + ":-${" + unsetVar + "}}",
+			},
 		},
 	}
 	ExpandDeclarative(&decl)
-	if got := decl.AlertChannels[0].Config["routing_key"]; got != "fallback-routing-key" {
-		t.Fatalf("fallback routing_key = %q, want fallback-routing-key", got)
+	if got := decl.Webhooks[0].SigningSecret; got != "fallback-signing-secret-16" {
+		t.Fatalf("fallback SigningSecret = %q, want fallback", got)
 	}
-	if got := decl.AlertChannels[1].Config["routing_key"]; got != "primary-secret-value" {
-		t.Fatalf("primary routing_key = %q, want primary-secret-value", got)
+	if got := decl.Webhooks[0].Headers["Authorization"]; got != "Bearer fallback-header-token" {
+		t.Fatalf("fallback Authorization = %q, want fallback", got)
+	}
+	if got := decl.Webhooks[1].SigningSecret; got != "primary-secret-value" {
+		t.Fatalf("primary SigningSecret = %q, want primary-secret-value", got)
 	}
 
 	st := openDeclarativeStore(t)
@@ -2288,25 +2322,54 @@ func TestExpandDeclarativeSecretEnvFallbackAndExistingResource(t *testing.T) {
 	if _, err := ReconcileDeclarative(ctx, st, decl); err != nil {
 		t.Fatalf("seed reconcile: %v", err)
 	}
-	update := DeclarativeConfig{
-		AlertChannels: []DeclarativeAlertChannel{
-			{Name: "WithDefault", Type: "pagerduty", Config: map[string]string{"routing_key": "${" + unsetVar + "}"}},
-		},
+	list, err := st.ListWebhooks(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
 	}
+	seeded := findWebhookByName(list, "WithDefault")
+	if seeded == nil || seeded.SigningSecret != "fallback-signing-secret-16" ||
+		seeded.Headers["Authorization"] != "Bearer fallback-header-token" {
+		t.Fatalf("seeded WithDefault webhook = %+v", seeded)
+	}
+
+	update := DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+		Name:          "WithDefault",
+		URL:           "https://hooks.example.com/default",
+		SigningSecret: "${" + unsetVar + "}",
+	}}}
 	ExpandDeclarative(&update)
-	if _, err := ReconcileDeclarative(ctx, st, update); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+	if err := ValidateDeclarativeConfig(update, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved") {
 		t.Fatalf("existing resource unset secret error = %v, want unresolved masked secret", err)
 	}
+	if _, err := ReconcileDeclarative(ctx, st, update); err == nil || !strings.Contains(err.Error(), "unresolved") {
+		t.Fatalf("existing resource reconcile error = %v, want unresolved masked secret", err)
+	}
+	list, err = st.ListWebhooks(ctx, models.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := findWebhookByName(list, "WithDefault"); got == nil || got.SigningSecret != "fallback-signing-secret-16" {
+		t.Fatalf("existing webhook secret changed after unresolved update: %+v", got)
+	}
+
 	for _, expr := range []string{"${" + unsetVar + ":-}", "${" + unsetVar + ":-${" + unsetVar + ":-}}"} {
-		emptyFB := DeclarativeConfig{AlertChannels: []DeclarativeAlertChannel{{Name: "EmptyFB", Type: "pagerduty", Config: map[string]string{"routing_key": expr}}}}
+		emptyFB := DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+			Name:          "EmptyFB",
+			URL:           "https://hooks.example.com/empty-fb",
+			SigningSecret: expr,
+		}}}
 		ExpandDeclarative(&emptyFB)
-		if err := ValidateDeclarativeConfig(emptyFB, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
+		if err := ValidateDeclarativeConfig(emptyFB, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved") {
 			t.Fatalf("empty fallback %q error = %v, want unresolved masked secret", expr, err)
 		}
 	}
-	wkUnset := DeclarativeConfig{Wakeups: []DeclarativeWakeup{{Name: "WkPass", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/hook", "password": "${" + unsetVar + "}"}}}}
-	ExpandDeclarative(&wkUnset)
-	if err := ValidateDeclarativeConfig(wkUnset, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved masked secret") {
-		t.Fatalf("wakeup unset password error = %v, want unresolved masked secret", err)
+	headerUnset := DeclarativeConfig{Webhooks: []DeclarativeWebhook{{
+		Name:    "HeaderUnset",
+		URL:     "https://hooks.example.com/header",
+		Headers: map[string]string{"Authorization": "${" + unsetVar + "}"},
+	}}}
+	ExpandDeclarative(&headerUnset)
+	if err := ValidateDeclarativeConfig(headerUnset, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved") {
+		t.Fatalf("header unset password error = %v, want unresolved masked secret", err)
 	}
 }

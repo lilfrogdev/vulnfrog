@@ -15,6 +15,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
@@ -1907,7 +1908,7 @@ func netutilRedact(err error) string {
 	if err == nil {
 		return ""
 	}
-	return redactURLError(err).Error()
+	return netutil.RedactURLError(err).Error()
 }
 
 func truncatedError(err error) error {

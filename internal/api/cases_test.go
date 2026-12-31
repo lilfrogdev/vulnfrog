@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -27,7 +26,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
 type versionedCaseOSV map[string][]analyzer.Vulnerability
@@ -98,10 +97,7 @@ func newCasesTestEnvWithStoreWrapper(t *testing.T, wrap func(*sqlite.SQLiteStore
 		}},
 	}
 	logs := &lifecycleLogStore{}
-	dispatcher := wakeups.NewDispatcher(st, a, nil)
-	if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-		t.Fatalf("set canonical base URL: %v", err)
-	}
+	dispatcher := webhooks.NewDispatcher(st, a, webhookTestClient())
 	var serverStore store.Store = st
 	if wrap != nil {
 		serverStore = wrap(st)
@@ -110,8 +106,7 @@ func newCasesTestEnvWithStoreWrapper(t *testing.T, wrap func(*sqlite.SQLiteStore
 		Store:              serverStore,
 		Auth:               a,
 		OSVQuerier:         osv,
-		Alerts:             alerts.NewRouter(st, nil),
-		Wakeups:            dispatcher,
+		Webhooks:           dispatcher,
 		LogStore:           logs,
 		BaseURL:            "http://hub.test",
 		DisableRateLimit:   true,
@@ -255,29 +250,29 @@ func TestVerifiedCaseEndToEndAndComplianceClosures(t *testing.T) {
 	wakeSrv, wakeRec := newRequestRecorder(t)
 	alertSrv, alertRec := newRequestRecorder(t)
 
-	// Wakeup target receives case tokens in the header and no hostname/title in the prompt.
-	resp := env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
+	// Case tokens belong in the header and untrusted fields stay out of the prompt.
+	resp := env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
 		"name":              "case-agent",
-		"target_type":       "agent_webhook",
+		"events":            []string{models.WebhookEventCaseOpened},
 		"enabled":           true,
 		"min_severity":      "info",
 		"cooldown_minutes":  0,
 		"max_per_hour":      0,
 		"include_mcp_token": true,
-		"config":            map[string]string{"url": wakeSrv.URL},
+		"url":               wakeSrv.URL,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusCreated)
 
-	resp = env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":         "pager",
-		"type":         "pagerduty",
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name":         "case-events",
+		"events":       []string{models.WebhookEventCaseOpened, models.WebhookEventCaseVerified},
 		"enabled":      true,
 		"min_severity": "info",
-		"config":       map[string]string{"routing_key": "rk-case-test-123456", "endpoint": alertSrv.URL},
+		"url":          alertSrv.URL,
 	}, "", nil)
-	requireStatus(t, resp, http.StatusOK)
+	requireStatus(t, resp, http.StatusCreated)
 
-	// 1. Vulnerable snapshot opens a case and dispatches a case wakeup with a header-only MCP token.
+	// 1. Vulnerable snapshot opens a case and dispatches a webhook with a header-only MCP token.
 	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	env.srv.WaitBackground()
@@ -287,7 +282,7 @@ func TestVerifiedCaseEndToEndAndComplianceClosures(t *testing.T) {
 
 	wakeReqs := wakeRec.all()
 	if len(wakeReqs) == 0 {
-		t.Fatal("expected case wakeup delivery on snapshot ingest")
+		t.Fatal("expected case webhook delivery on snapshot ingest")
 	}
 	var caseToken string
 	for _, req := range wakeReqs {
@@ -296,18 +291,19 @@ func TestVerifiedCaseEndToEndAndComplianceClosures(t *testing.T) {
 		}
 		caseToken = req.header.Get("X-Vulnfrog-MCP-Token")
 		rawBody := string(req.body)
-		if strings.Contains(rawBody, "case-host") {
-			t.Fatalf("wakeup payload leaked hostname: %s", rawBody)
+		prompt, _ := decodeBodyMap(t, req.body)["prompt"].(string)
+		if prompt == "" || strings.Contains(prompt, "case-host") {
+			t.Fatalf("missing or unsafe webhook prompt: %s", prompt)
 		}
 		if strings.Contains(rawBody, caseToken) {
-			t.Fatalf("wakeup payload leaked MCP token")
+			t.Fatalf("webhook payload leaked MCP token")
 		}
-		if strings.Contains(strings.ToLower(rawBody), "openssl vulnerable package") {
-			t.Fatalf("wakeup prompt or payload leaked finding title: %s", rawBody)
+		if strings.Contains(strings.ToLower(prompt), "openssl vulnerable package") {
+			t.Fatalf("webhook prompt leaked finding title: %s", prompt)
 		}
 	}
 	if !strings.HasPrefix(caseToken, "vfo_") {
-		t.Fatalf("case wakeup token = %q, want vfo_ header token", caseToken)
+		t.Fatalf("case webhook token = %q, want vfo_ header token", caseToken)
 	}
 
 	c := env.findPackageCase("", "openssl")
@@ -331,7 +327,7 @@ func TestVerifiedCaseEndToEndAndComplianceClosures(t *testing.T) {
 	}
 
 	if len(alertRec.all()) == 0 {
-		t.Fatal("expected PagerDuty trigger delivery")
+		t.Fatal("expected case.opened delivery")
 	}
 
 	// 3. Scoped CI key with only cases:link_change links a deployed change with idempotency and strict state errors.
@@ -421,7 +417,7 @@ func TestVerifiedCaseEndToEndAndComplianceClosures(t *testing.T) {
 		t.Fatalf("predeployment snapshot did not block verification: %+v", blocked.Case)
 	}
 
-	// 6. Fresh authoritative patched snapshot verifies the case and queues signed proof + PagerDuty resolve.
+	// 6. A fresh patched snapshot verifies the case and queues case.verified with signed proof.
 	startedAt := time.Now().UTC()
 	time.Sleep(5 * time.Millisecond)
 	collectedAt := time.Now().UTC()
@@ -476,17 +472,20 @@ func TestVerifiedCaseEndToEndAndComplianceClosures(t *testing.T) {
 		t.Fatalf("verified replay ack = %+v, want change %s idempotent=true with current case version", verifiedReplay, ack.ChangeID)
 	}
 
-	// Deliver queued PagerDuty resolve and assert resolve action reached the channel.
+	// Deliver the queued verification event with proof.
 	env.srv.ProcessDeliveryOutboxOnce(context.Background())
-	sawResolve := false
+	sawVerified := false
 	for _, req := range alertRec.all() {
-		payloadMap := decodeBodyMap(t, req.body)
-		if payloadMap["event_action"] == alerts.CaseAlertActionResolve {
-			sawResolve = true
+		var event webhooks.NativePayload
+		if err := json.Unmarshal(req.body, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Event == models.WebhookEventCaseVerified && event.Proof != nil && event.Proof.ID == proofResp.Proofs[0].ID && event.Proof.CaseID == c.ID {
+			sawVerified = true
 		}
 	}
-	if !sawResolve {
-		t.Fatalf("PagerDuty resolve was not delivered to channel; deliveries=%d", len(alertRec.all()))
+	if !sawVerified {
+		t.Fatalf("case.verified was not delivered with proof; deliveries=%d", len(alertRec.all()))
 	}
 
 	// 8. Compliance default excludes verified closures; include_verified includes proof columns/rows.
@@ -812,18 +811,11 @@ func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
 	}
 	open := func(st *sqlite.SQLiteStore, disableWorkers bool) (*api.Server, *casesTestEnv, func()) {
 		a := auth.NewLocalAdminAuth(st, "test-session-secret", false)
-		dispatcher := wakeups.NewDispatcher(st, a, nil)
-		if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-			_ = st.Close()
-			t.Fatalf("set canonical base URL: %v", err)
-		}
 		logs := &lifecycleLogStore{}
 		srv := api.NewServer(api.Options{
 			Store:                  st,
 			Auth:                   a,
 			OSVQuerier:             osv,
-			Alerts:                 alerts.NewRouter(st, nil),
-			Wakeups:                dispatcher,
 			LogStore:               logs,
 			BaseURL:                "http://hub.test",
 			DisableRateLimit:       true,
@@ -832,11 +824,6 @@ func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
 			DisableAnalysisWorkers: disableWorkers,
 		})
 		ts := httptest.NewServer(srv.Handler())
-		if err := dispatcher.SetCanonicalBaseURL("https://hub.test"); err != nil {
-			ts.Close()
-			_ = st.Close()
-			t.Fatalf("set canonical base URL: %v", err)
-		}
 		jar, err := cookiejar.New(nil)
 		if err != nil {
 			ts.Close()
@@ -1200,14 +1187,14 @@ func TestCaseNotificationsNotDuplicatedAcrossSnapshotsAndAdvisoryRefresh(t *test
 	_, agentToken := env.enrollNamedHost("case-dedup-host")
 	alertSrv, alertRec := newRequestRecorder(t)
 
-	resp := env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":         "pager-dedup",
-		"type":         "pagerduty",
+	resp := env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name":         "case-dedup",
+		"events":       []string{models.WebhookEventCaseOpened},
 		"enabled":      true,
 		"min_severity": "info",
-		"config":       map[string]string{"routing_key": "rk-dedup-test-123456", "endpoint": alertSrv.URL},
+		"url":          alertSrv.URL,
 	}, "", nil)
-	requireStatus(t, resp, http.StatusOK)
+	requireStatus(t, resp, http.StatusCreated)
 
 	for i := 0; i < 3; i++ {
 		resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
@@ -1223,12 +1210,12 @@ func TestCaseNotificationsNotDuplicatedAcrossSnapshotsAndAdvisoryRefresh(t *test
 	triggers := 0
 	for _, req := range alertRec.all() {
 		payload := decodeBodyMap(t, req.body)
-		if payload["event_action"] == alerts.CaseAlertActionTrigger {
+		if payload["event"] == models.WebhookEventCaseOpened {
 			triggers++
 		}
 	}
 	if triggers != 1 {
-		t.Fatalf("PagerDuty trigger count = %d, want exactly 1 across repeated snapshots and advisory refresh", triggers)
+		t.Fatalf("case.opened count = %d, want exactly 1 across repeated snapshots and advisory refresh", triggers)
 	}
 }
 
@@ -1781,16 +1768,16 @@ func TestVerifiedClosureExportKeepsImmutableEpisodeFactsAfterRecurrence(t *testi
 	}
 }
 
-func TestBlockedWakeupReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *testing.T) {
+func TestBlockedWebhookReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *testing.T) {
 	t.Parallel()
 	env := newCasesTestEnv(t)
-	_, agentToken := env.enrollNamedHost("blocked-wakeup-host")
+	_, agentToken := env.enrollNamedHost("blocked-webhook-host")
 
 	release := make(chan struct{})
 	entered := make(chan struct{}, 1)
 	finished := make(chan struct{}, 1)
 	var requests atomic.Int32
-	blockedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	blockedSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
 		requests.Add(1)
 		select {
@@ -1811,15 +1798,15 @@ func TestBlockedWakeupReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *tes
 	releaseReceiver := func() { releaseOnce.Do(func() { close(release) }) }
 	defer releaseReceiver()
 
-	resp := env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
+	resp := env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
 		"name":              "blocked-agent",
-		"target_type":       "agent_webhook",
+		"events":            []string{models.WebhookEventCaseOpened},
 		"enabled":           true,
 		"min_severity":      "info",
 		"cooldown_minutes":  0,
 		"max_per_hour":      0,
 		"include_mcp_token": true,
-		"config":            map[string]string{"url": blockedSrv.URL},
+		"url":               blockedSrv.URL,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusCreated)
 
@@ -1832,21 +1819,21 @@ func TestBlockedWakeupReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *tes
 	elapsed := time.Since(start)
 	requireStatus(t, resp, http.StatusOK)
 	if elapsed >= 500*time.Millisecond {
-		t.Fatalf("snapshot ingest blocked for %s with blocked wakeup receiver", elapsed)
+		t.Fatalf("snapshot ingest blocked for %s with blocked webhook receiver", elapsed)
 	}
 	select {
 	case <-entered:
 	case <-time.After(12 * time.Second):
-		t.Fatal("wakeup delivery never reached receiver")
+		t.Fatal("webhook delivery never reached receiver")
 	}
 	releaseReceiver()
 	select {
 	case <-finished:
 	case <-time.After(3 * time.Second):
-		t.Fatal("wakeup delivery did not complete after release")
+		t.Fatal("webhook delivery did not complete after release")
 	}
 	if requests.Load() != 1 {
-		t.Fatalf("wakeup requests = %d, want 1", requests.Load())
+		t.Fatalf("webhook requests = %d, want 1", requests.Load())
 	}
 }
 
@@ -1889,29 +1876,17 @@ func TestAdvisoryCaseEscalationUsesCaseDedupAndOutboxWithoutFindingOpened(t *tes
 	for env.srv.ProcessDeliveryOutboxOnce(context.Background()) > 0 {
 	}
 
-	alertSrv, alertRec := newRequestRecorder(t)
 	wakeSrv, wakeRec := newRequestRecorder(t)
-	var channelResp struct {
-		Channel models.AlertChannel `json:"channel"`
-	}
-	resp = env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":         "case-escalation-pager",
-		"type":         "pagerduty",
-		"enabled":      true,
-		"min_severity": "info",
-		"config":       map[string]string{"routing_key": "rk-case-escalation-123456", "endpoint": alertSrv.URL},
-	}, "", &channelResp)
-	requireStatus(t, resp, http.StatusOK)
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
 		"name":              "case-escalation-agent",
-		"target_type":       "agent_webhook",
+		"payload_format":    "compact",
 		"enabled":           true,
 		"min_severity":      "info",
-		"events":            []string{models.WakeupEventFindingOpened, models.WakeupEventKEVPromoted, models.WakeupEventKEVCVE, models.WakeupEventEPSSSpike},
+		"events":            []string{models.WebhookEventCVEKEV, models.WebhookEventFindingHigh, models.WebhookEventFindingCritical},
 		"cooldown_minutes":  0,
 		"max_per_hour":      0,
 		"include_mcp_token": true,
-		"config":            map[string]string{"url": wakeSrv.URL},
+		"url":               wakeSrv.URL,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusCreated)
 
@@ -1922,21 +1897,10 @@ func TestAdvisoryCaseEscalationUsesCaseDedupAndOutboxWithoutFindingOpened(t *tes
 	requireStatus(t, resp, http.StatusOK)
 	env.srv.WaitBackground()
 	processOutboxUntil(t, env.srv, 8*time.Second, func() bool {
-		return len(alertRec.all()) > 0 && len(wakeRec.all()) > 0
+		return len(wakeRec.all()) > 0
 	})
 
-	expectedDedup := alerts.CasePagerDutyDedupKey(models.DefaultWorkspaceID, channelResp.Channel.ID, c.ID, c.Episode)
-	sawEscalationAlert := false
-	for _, req := range alertRec.all() {
-		payload := decodeBodyMap(t, req.body)
-		if payload["dedup_key"] == expectedDedup && payload["event_action"] == alerts.CaseAlertActionTrigger {
-			sawEscalationAlert = true
-		}
-	}
-	if !sawEscalationAlert {
-		t.Fatalf("case escalation did not use case PagerDuty dedup key %q; alerts=%d", expectedDedup, len(alertRec.all()))
-	}
-	sawEscalationWakeup := false
+	sawEscalationWebhook := false
 	sawCaseFindingOpened := false
 	for _, req := range wakeRec.all() {
 		payload := decodeBodyMap(t, req.body)
@@ -1944,17 +1908,17 @@ func TestAdvisoryCaseEscalationUsesCaseDedupAndOutboxWithoutFindingOpened(t *tes
 			continue
 		}
 		switch payload["event"] {
-		case models.WakeupEventKEVPromoted, models.WakeupEventEPSSSpike, models.WakeupEventKEVCVE:
-			sawEscalationWakeup = true
-		case models.WakeupEventFindingOpened:
+		case models.WebhookEventCVEKEV:
+			sawEscalationWebhook = true
+		case models.WebhookEventFindingHigh, models.WebhookEventFindingCritical:
 			sawCaseFindingOpened = true
 		}
 	}
-	if !sawEscalationWakeup {
-		t.Fatal("case escalation did not deliver through case wakeup outbox")
+	if !sawEscalationWebhook {
+		t.Fatal("case escalation did not deliver through the webhook")
 	}
 	if sawCaseFindingOpened {
-		t.Fatal("case escalation emitted finding_opened event")
+		t.Fatal("case escalation emitted a duplicate finding event")
 	}
 }
 
@@ -2132,23 +2096,23 @@ func setupCaseNotificationReceivers(t *testing.T, env *casesTestEnv) (*requestRe
 	t.Helper()
 	alertSrv, alertRec := newRequestRecorder(t)
 	wakeSrv, wakeRec := newRequestRecorder(t)
-	resp := env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":         "maint-pager",
-		"type":         "pagerduty",
+	resp := env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name":         "maint-case",
+		"events":       []string{models.WebhookEventCaseOpened},
 		"enabled":      true,
 		"min_severity": "info",
-		"config":       map[string]string{"routing_key": "rk-maint-test-123456", "endpoint": alertSrv.URL},
+		"url":          alertSrv.URL,
 	}, "", nil)
-	requireStatus(t, resp, http.StatusOK)
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
+	requireStatus(t, resp, http.StatusCreated)
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
 		"name":              "maint-agent",
-		"target_type":       "agent_webhook",
+		"events":            []string{models.WebhookEventCaseOpened},
 		"enabled":           true,
 		"min_severity":      "info",
 		"cooldown_minutes":  0,
 		"max_per_hour":      0,
 		"include_mcp_token": true,
-		"config":            map[string]string{"url": wakeSrv.URL},
+		"url":               wakeSrv.URL,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusCreated)
 	return alertRec, wakeRec
@@ -2535,7 +2499,7 @@ func TestCaseOpenedDuringMaintenanceDefersThenDelivers(t *testing.T) {
 		for env.srv.ProcessDeliveryOutboxOnce(context.Background()) > 0 {
 		}
 		if len(alertRec.all()) != 0 || len(wakeRec.all()) != 0 {
-			t.Fatalf("maintenance window leaked notifications: alerts=%d wakeups=%d", len(alertRec.all()), len(wakeRec.all()))
+			t.Fatalf("maintenance window leaked webhooks: standard=%d token-bearing=%d", len(alertRec.all()), len(wakeRec.all()))
 		}
 		resp = env.request(http.MethodDelete, "/api/v1/maintenance-windows/"+window.ID, nil, "", nil)
 		requireStatus(t, resp, http.StatusOK)
@@ -2557,7 +2521,7 @@ func TestCaseOpenedDuringMaintenanceDefersThenDelivers(t *testing.T) {
 		for env.srv.ProcessDeliveryOutboxOnce(context.Background()) > 0 {
 		}
 		if len(alertRec.all()) != 0 || len(wakeRec.all()) != 0 {
-			t.Fatalf("maintenance window leaked notifications: alerts=%d wakeups=%d", len(alertRec.all()), len(wakeRec.all()))
+			t.Fatalf("maintenance window leaked webhooks: standard=%d token-bearing=%d", len(alertRec.all()), len(wakeRec.all()))
 		}
 		env.processOutboxUntil(t, 8*time.Second, func() bool {
 			return len(alertRec.all()) > 0 && len(wakeRec.all()) > 0
@@ -2596,7 +2560,7 @@ func TestCaseResolvedDuringMaintenanceProducesNoNotifications(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if len(alertRec.all()) != 0 || len(wakeRec.all()) != 0 {
-		t.Fatalf("resolved-in-maintenance case notified after cancel: alerts=%d wakeups=%d", len(alertRec.all()), len(wakeRec.all()))
+		t.Fatalf("resolved-in-maintenance case notified after cancel: standard=%d token-bearing=%d", len(alertRec.all()), len(wakeRec.all()))
 	}
 }
 
@@ -2731,55 +2695,49 @@ func TestCaseSeverityEscalationNotifiesHighThresholdDestinations(t *testing.T) {
 	highWakeSrv, highWakeRec := newRequestRecorder(t)
 	lowWakeSrv, lowWakeRec := newRequestRecorder(t)
 
-	var highChannelResp struct {
-		Channel models.AlertChannel `json:"channel"`
-	}
-	resp := env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":         "high-only-pager",
-		"type":         "pagerduty",
+	resp := env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name":         "high-only-case",
+		"events":       []string{models.WebhookEventCaseOpened},
 		"enabled":      true,
 		"min_severity": "high",
-		"config":       map[string]string{"routing_key": "rk-high-escalation-123456", "endpoint": highAlertSrv.URL},
-	}, "", &highChannelResp)
-	requireStatus(t, resp, http.StatusOK)
-
-	var lowChannelResp struct {
-		Channel models.AlertChannel `json:"channel"`
-	}
-	resp = env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":         "low-all-pager",
-		"type":         "pagerduty",
-		"enabled":      true,
-		"min_severity": "low",
-		"config":       map[string]string{"routing_key": "rk-low-escalation-123456", "endpoint": lowAlertSrv.URL},
-	}, "", &lowChannelResp)
-	requireStatus(t, resp, http.StatusOK)
-
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
-		"name":              "high-only-agent",
-		"target_type":       "agent_webhook",
-		"enabled":           true,
-		"min_severity":      "high",
-		"repeat_mode":       models.WakeupRepeatOnce,
-		"events":            []string{models.WakeupEventFindingOpened},
-		"cooldown_minutes":  0,
-		"max_per_hour":      0,
-		"include_mcp_token": true,
-		"config":            map[string]string{"url": highWakeSrv.URL},
+		"url":          highAlertSrv.URL,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusCreated)
 
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
-		"name":              "low-once-agent",
-		"target_type":       "agent_webhook",
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name":         "low-all-case",
+		"events":       []string{models.WebhookEventCaseOpened},
+		"enabled":      true,
+		"min_severity": "low",
+		"url":          lowAlertSrv.URL,
+	}, "", nil)
+	requireStatus(t, resp, http.StatusCreated)
+
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name":              "high-only-agent",
+		"payload_format":    "compact",
 		"enabled":           true,
-		"min_severity":      "low",
-		"repeat_mode":       models.WakeupRepeatOnce,
-		"events":            []string{models.WakeupEventFindingOpened},
+		"min_severity":      "high",
+		"repeat_mode":       models.WebhookRepeatOnce,
+		"events":            []string{models.WebhookEventCaseOpened},
 		"cooldown_minutes":  0,
 		"max_per_hour":      0,
 		"include_mcp_token": true,
-		"config":            map[string]string{"url": lowWakeSrv.URL},
+		"url":               highWakeSrv.URL,
+	}, "", nil)
+	requireStatus(t, resp, http.StatusCreated)
+
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name":              "low-once-agent",
+		"payload_format":    "compact",
+		"enabled":           true,
+		"min_severity":      "low",
+		"repeat_mode":       models.WebhookRepeatOnce,
+		"events":            []string{models.WebhookEventCaseOpened},
+		"cooldown_minutes":  0,
+		"max_per_hour":      0,
+		"include_mcp_token": true,
+		"url":               lowWakeSrv.URL,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusCreated)
 
@@ -2795,13 +2753,13 @@ func TestCaseSeverityEscalationNotifiesHighThresholdDestinations(t *testing.T) {
 		t.Fatalf("initial case severity = %s, want low", c.Severity)
 	}
 	if len(highAlertRec.all()) != 0 {
-		t.Fatalf("low-severity case triggered high-threshold alert channel: %d", len(highAlertRec.all()))
+		t.Fatalf("low-severity case triggered high-threshold native webhook: %d", len(highAlertRec.all()))
 	}
 	if len(highWakeRec.all()) != 0 {
-		t.Fatalf("low-severity case triggered high-threshold wakeup: %d", len(highWakeRec.all()))
+		t.Fatalf("low-severity case triggered high-threshold compact webhook: %d", len(highWakeRec.all()))
 	}
 	if len(lowAlertRec.all()) != 1 || len(lowWakeRec.all()) != 1 {
-		t.Fatalf("low-threshold initial deliveries: alerts=%d wakeups=%d, want 1/1", len(lowAlertRec.all()), len(lowWakeRec.all()))
+		t.Fatalf("low-threshold initial deliveries: native=%d compact=%d, want 1/1", len(lowAlertRec.all()), len(lowWakeRec.all()))
 	}
 
 	// Prune delivered outbox rows so escalation tests durable per-destination dedupe, not just outbox keys.
@@ -2823,29 +2781,29 @@ func TestCaseSeverityEscalationNotifiesHighThresholdDestinations(t *testing.T) {
 		return len(highAlertRec.all()) > 0 && len(highWakeRec.all()) > 0
 	})
 
-	expectedDedup := alerts.CasePagerDutyDedupKey(models.DefaultWorkspaceID, highChannelResp.Channel.ID, c.ID, c.Episode)
 	triggers := 0
 	for _, req := range highAlertRec.all() {
 		payload := decodeBodyMap(t, req.body)
-		if payload["dedup_key"] == expectedDedup && payload["event_action"] == alerts.CaseAlertActionTrigger {
+		caseSummary, _ := payload["case"].(map[string]any)
+		if payload["event"] == models.WebhookEventCaseOpened && caseSummary["id"] == c.ID {
 			triggers++
 		}
 	}
 	if triggers != 1 {
-		t.Fatalf("escalated case PagerDuty trigger count = %d, want 1", triggers)
+		t.Fatalf("escalated case webhook count = %d, want 1", triggers)
 	}
-	wakeupsDelivered := 0
+	compactDelivered := 0
 	for _, req := range highWakeRec.all() {
 		payload := decodeBodyMap(t, req.body)
-		if payload["case_id"] == c.ID && payload["event"] == models.WakeupEventFindingOpened {
-			wakeupsDelivered++
+		if payload["case_id"] == c.ID && payload["event"] == models.WebhookEventCaseOpened {
+			compactDelivered++
 		}
 	}
-	if wakeupsDelivered != 1 {
-		t.Fatalf("escalated case wakeup count = %d, want 1", wakeupsDelivered)
+	if compactDelivered != 1 {
+		t.Fatalf("escalated compact webhook count = %d, want 1", compactDelivered)
 	}
 	if len(lowAlertRec.all()) != 1 || len(lowWakeRec.all()) != 1 {
-		t.Fatalf("already-notified low-threshold destinations duplicated after post-prune escalation: alerts=%d wakeups=%d", len(lowAlertRec.all()), len(lowWakeRec.all()))
+		t.Fatalf("already-notified low-threshold destinations duplicated after post-prune escalation: native=%d compact=%d", len(lowAlertRec.all()), len(lowWakeRec.all()))
 	}
 
 	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)

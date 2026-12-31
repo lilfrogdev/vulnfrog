@@ -53,6 +53,10 @@ func TestMigration26KEVAndTrigramIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	var version int
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
+		t.Fatalf("upgraded schema version = %d (err=%v), want 27", version, err)
+	}
 	var ids string
 	if err := s.db.QueryRowContext(ctx, `SELECT group_concat(id ORDER BY id) FROM findings WHERE kev = 1`).Scan(&ids); err != nil || ids != "f00,f01,f02,f03,f04,f05" {
 		t.Fatalf("backfilled KEV ids = %s, err = %v", ids, err)
@@ -94,7 +98,7 @@ func TestMigration26KEVAndTrigramIndexes(t *testing.T) {
 	check("updatetext", 0, 0)
 }
 
-func TestSQLiteQueryPlansV26(t *testing.T) {
+func TestSQLiteQueryPlansV27(t *testing.T) {
 	t.Parallel()
 	s := newTestStore(t)
 	const ws = models.DefaultWorkspaceID
@@ -107,7 +111,9 @@ func TestSQLiteQueryPlansV26(t *testing.T) {
 	where, args := findingWhere(ws, store.FindingFilter{Status: models.FindingStatusOpen})
 	check(fleetFindingCountsSQL+where, args, "COVERING INDEX idx_findings_ws_status_rank_cat")
 	check(workspacePostureCountsSQL, []any{ws}, "COVERING INDEX idx_findings_ws_status_rank_cat")
-	check(pendingCaseAlertSiblingSQL, []any{ws, "case", "channel"}, "idx_delivery_outbox_ws_kind_active")
+	check(`SELECT EXISTS(SELECT 1 FROM delivery_outbox WHERE workspace_id = ? AND kind = ? AND status IN ('pending','leased')
+        AND json_extract(payload_json, '$.case_id') = ? AND json_extract(payload_json, '$.webhook_id') = ?)`,
+		[]any{ws, models.DeliveryKindCaseWebhook, "case", "webhook"}, "idx_delivery_outbox_ws_kind_active")
 	check(pendingDeliveryCountsSQL, nil, "COVERING INDEX idx_delivery_outbox_kind_active")
 	query, args := listCasesQuery(ws, store.CaseFilter{}, 0, "")
 	check(query, args, "idx_case_findings_ws_case_active")

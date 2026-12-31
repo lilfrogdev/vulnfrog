@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlutil"
 )
 
 var _ store.SignalReader = (*SQLiteStore)(nil)
@@ -361,6 +363,102 @@ func (s *SQLiteStore) PollSignals(ctx context.Context, q store.SignalQuery) (sto
 		}
 	}
 	page.Records = records
+	return page, nil
+}
+
+func (s *SQLiteStore) ListWorkspaceSignals(ctx context.Context, q store.WorkspaceSignalQuery) (store.WorkspaceSignalPage, error) {
+	limit := q.Limit
+	if limit <= 0 {
+		limit = store.DefaultSignalPollLimit
+	}
+	if limit > store.MaxSignalPollLimit {
+		limit = store.MaxSignalPollLimit
+	}
+
+	tx, err := s.reader().BeginTx(ctx, nil)
+	if err != nil {
+		return store.WorkspaceSignalPage{}, err
+	}
+	defer tx.Rollback()
+
+	var afterRowID int64
+	rawAfter := strings.TrimSpace(q.AfterID)
+	if rawAfter != "" {
+		if parsed, perr := strconv.ParseInt(rawAfter, 10, 64); perr == nil {
+			if parsed < 0 {
+				return store.WorkspaceSignalPage{}, store.ErrNotFound
+			}
+			afterRowID = parsed
+		} else {
+			err := tx.QueryRowContext(ctx,
+				`SELECT rowid FROM mcp_signals WHERE workspace_id = ? AND event_id = ?`,
+				q.WorkspaceID, rawAfter).Scan(&afterRowID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.WorkspaceSignalPage{}, store.ErrNotFound
+			}
+			if err != nil {
+				return store.WorkspaceSignalPage{}, err
+			}
+		}
+	}
+
+	filters := []string{"workspace_id = ?"}
+	args := []any{q.WorkspaceID}
+	if afterRowID > 0 {
+		filters = append(filters, "rowid > ?")
+		args = append(args, afterRowID)
+	}
+	if len(q.Kinds) > 0 {
+		for _, k := range q.Kinds {
+			args = append(args, k)
+		}
+		filters = append(filters, "kind IN ("+sqlutil.InPlaceholders(len(q.Kinds))+")")
+	}
+	if strings.TrimSpace(q.HostID) != "" {
+		filters = append(filters, "host_id = ?")
+		args = append(args, strings.TrimSpace(q.HostID))
+	}
+	if q.MinSeverityRank > 0 {
+		filters = append(filters, "severity_rank >= ?")
+		args = append(args, q.MinSeverityRank)
+	}
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT rowid, workspace_id, kind, seq, event_id, occurred_at, host_id, finding_id, category, severity_rank, rule_id, change_kind
+		 FROM mcp_signals WHERE `+strings.Join(filters, " AND ")+` ORDER BY rowid ASC LIMIT ?`,
+		append(args, limit+1)...)
+	if err != nil {
+		return store.WorkspaceSignalPage{}, err
+	}
+	records := make([]store.SignalRecord, 0, limit)
+	for rows.Next() {
+		var rec store.SignalRecord
+		var occurredAt, category string
+		if err := rows.Scan(&rec.RowID, &rec.WorkspaceID, &rec.Kind, &rec.Seq, &rec.EventID, &occurredAt, &rec.HostID, &rec.FindingID, &category, &rec.SeverityRank, &rec.RuleID, &rec.ChangeKind); err != nil {
+			rows.Close()
+			return store.WorkspaceSignalPage{}, err
+		}
+		rec.OccurredAt = parseTime(occurredAt)
+		rec.Category = models.FindingCategory(category)
+		records = append(records, rec)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return store.WorkspaceSignalPage{}, err
+	}
+
+	page := store.WorkspaceSignalPage{
+		Records: records,
+	}
+	if len(records) > limit {
+		page.HasMore = true
+		page.Records = records[:limit]
+	}
+	if len(page.Records) > 0 {
+		page.NextAfterID = strconv.FormatInt(page.Records[len(page.Records)-1].RowID, 10)
+	} else if afterRowID > 0 {
+		page.NextAfterID = strconv.FormatInt(afterRowID, 10)
+	}
 	return page, nil
 }
 

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -19,7 +18,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/audit"
@@ -33,10 +31,11 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/notification"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
 const (
@@ -59,7 +58,7 @@ type Options struct {
 	Triage                 *analyzer.TriageEngine
 	BaseURL                string
 	LogStore               logstore.LogStore
-	Wakeups                *wakeups.Dispatcher
+	Webhooks               *webhooks.Dispatcher
 	AnalysisPending        func(workspaceID string, hostIDs []string) int
 	AirgapMode             bool
 	DisableOSVNetwork      bool
@@ -75,7 +74,7 @@ type Server struct {
 	triage                 *analyzer.TriageEngine
 	baseURL                string
 	logStore               logstore.LogStore
-	wakeups                *wakeups.Dispatcher
+	webhooks               *webhooks.Dispatcher
 	services               *service.Services
 	tools                  map[string]*tool
 	order                  []string
@@ -109,7 +108,7 @@ func NewServer(opts Options) *Server {
 		triage:                 opts.Triage,
 		baseURL:                strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
 		logStore:               opts.LogStore,
-		wakeups:                opts.Wakeups,
+		webhooks:               opts.Webhooks,
 		services:               opts.Services,
 		tools:                  map[string]*tool{},
 		broker:                 newSignalBroker(defaultMaxStreamsPerPrincipal, defaultMaxStreamsPerWorkspace, defaultMaxStreamsPerServer),
@@ -578,11 +577,6 @@ func (s *Server) registerTools() {
 		"host_id": stringSchema("Host ID to inspect."),
 		"limit":   integerSchema("Maximum number of drift events to return, default 50.", 1),
 	}, "host_id"), s.getHostDrift)
-	s.register("create_enrollment_token", "Issue a one-time enrollment token and a secure install command for onboarding a new host.", models.PermHostsEnroll, objectSchema(map[string]any{
-		"label":       stringSchema("Human-readable label for the host being enrolled."),
-		"ttl_minutes": map[string]any{"type": "integer", "description": "Token lifetime in minutes, default 15, max 10080 (168h).", "minimum": 1, "maximum": 10080},
-		"ttl_hours":   integerSchema("Token lifetime in hours (legacy, max 168).", 1),
-	}), s.createEnrollmentToken)
 	s.register("get_agent_install_command", "Build a copy-paste install command for enrolling a remote Linux host, with tailored /install.sh flags, AWS-style tags, and zero-secret pairing or a one-time enrollment token.", models.PermHostsEnroll, objectSchema(map[string]any{
 		"enable_logs": boolSchema("Enable security log shipping (--enable-logs)."), "enable_ebpf": boolSchema("Enable the Linux CO-RE eBPF runtime sensor (--enable-ebpf)."),
 		"canary_paths": stringArraySchema("Canary trap paths to monitor (--canary-path)."), "fim_paths": stringArraySchema("Additional file integrity monitoring paths (--fim-path)."),
@@ -621,22 +615,10 @@ func (s *Server) registerTools() {
 	s.register("unsuppress_finding", "Remove a suppression by fingerprint and reopen the affected findings.", models.PermFindingsSuppress, objectSchema(map[string]any{
 		"fingerprint": stringSchema("Finding fingerprint to unsuppress."),
 	}, "fingerprint"), s.unsuppressFinding)
-	s.register("list_alert_channels", "List configured Discord, Slack, Telegram, email, PagerDuty, and webhook alert channels with secrets masked.", models.PermAlertsRead, objectSchema(map[string]any{}), s.listAlertChannels)
-	s.register("upsert_alert_channel", "Create or update an alert channel and return the stored channel with secrets masked.", models.PermAlertsWrite, objectSchema(map[string]any{
-		"id":           stringSchema("Existing channel ID to update; omit to create a channel."),
-		"name":         stringSchema("Display name for the channel."),
-		"type":         enumSchema("Delivery type.", "discord", "slack", "telegram", "email", "pagerduty", "webhook"),
-		"enabled":      boolSchema("Whether the channel is active."),
-		"min_severity": enumSchema("Minimum severity that triggers an alert. Omit to inherit the workspace policy default_alert_severity (default high).", "critical", "high", "medium", "low", "info"),
-		"config":       configSchema("Type-specific configuration such as webhook URLs, bot tokens, routing keys, or SMTP settings."),
-		"host_tags":    nullableConfigSchema("Only route findings from hosts matching these tags; null or {} clears."), "categories": nullableStringArraySchema("Only route these finding categories; null or [] clears."),
-		"cooldown_minutes": map[string]any{"type": []string{"integer", "null"}, "description": "Per-channel cooldown minutes; null clears to inherit workspace default."}, "timeout_seconds": map[string]any{"type": []string{"integer", "null"}, "description": "Delivery timeout seconds; null clears."},
-		"payload_mode": nullableEnumSchema("Payload format; null or empty clears.", "standard", "compact"), "clear_host_tags": boolSchema("Clear existing route host_tags."), "clear_categories": boolSchema("Clear existing route categories."),
-	}, "name", "type", "config"), s.upsertAlertChannel)
 	s.register("get_policy", "Return alert thresholds, certificate windows, heartbeat timeout, and OSV settings.", models.PermComplianceRead, objectSchema(map[string]any{}), s.getPolicy)
 	s.register("update_policy", "Merge fields onto the current policy and return the saved policy.", models.PermCompliancePolicy, objectSchema(map[string]any{
 		"min_alert_severity":         enumSchema("Minimum severity that triggers alerts.", "critical", "high", "medium", "low", "info"),
-		"default_alert_severity":     enumSchema("Default minimum severity inherited by new alert channels and agent wakeups when min_severity is omitted.", "critical", "high", "medium", "low"),
+		"default_alert_severity":     enumSchema("Default minimum severity inherited by new webhooks when min_severity is omitted.", "critical", "high", "medium", "low"),
 		"alert_cooldown_minutes":     integerSchema("Minutes between repeat alerts for the same fingerprint.", 0),
 		"cert_warn_days":             integerSchema("Days before certificate expiry to warn.", 0),
 		"cert_high_days":             integerSchema("Days before certificate expiry to raise a high finding.", 0),
@@ -648,7 +630,7 @@ func (s *Server) registerTools() {
 		"runtime_allowlist":          stringArraySchema("eBPF runtime allowlist entries; replaced wholesale when provided."),
 		"default_triage_prompt":      stringSchema("Default prompt used when triaging findings."),
 		"canary_paths":               stringArraySchema("eBPF canary trap paths; normalized and replaced wholesale when provided."),
-		"enforce_min_alert_severity": boolSchema("Enforce min_alert_severity as a floor for alert and wakeup routing."),
+		"enforce_min_alert_severity": boolSchema("Enforce min_alert_severity as a floor for webhook routing."),
 		"storm":                      nullableObjectSchema(map[string]any{"window_seconds": integerSchema("Storm window seconds.", 10), "threshold": integerSchema("Storm event threshold.", 2), "pause_seconds": integerSchema("Storm pause seconds.", 30)}),
 		"notification_max_attempts":  map[string]any{"type": []string{"integer", "null"}, "description": "Max delivery attempts; null clears."}, "notification_retry_seconds": map[string]any{"type": []string{"integer", "null"}, "description": "Retry delay seconds; null clears."},
 		"verification_freshness_minutes": map[string]any{"type": []string{"integer", "null"}, "description": "Verification freshness minutes; null clears."}, "additional_sensitive_ports": map[string]any{"type": []string{"array", "null"}, "description": "Additional sensitive ports; null or [] clears.", "items": map[string]any{"type": "integer"}},
@@ -720,29 +702,41 @@ func (s *Server) registerTools() {
 	s.register("reject_pairing", "Reject a pending pairing request.", models.PermHostsEnroll, objectSchema(map[string]any{
 		"code": stringSchema("Pairing code (e.g. PAIR-7K4M) or pairing ID."),
 	}, "code"), s.rejectPairing)
-	s.register("list_wakeups", "List configured external agent wakeups with secrets masked.", models.PermAlertsRead, objectSchema(map[string]any{}), s.listWakeups)
-	s.register("upsert_wakeup", "Create or update an external agent wakeup and return it with secrets masked.", models.PermAlertsWrite, objectSchema(map[string]any{
-		"id":                stringSchema("Existing wakeup ID to update; omit to create one."),
-		"name":              stringSchema("Display name for the wakeup."),
-		"target_type":       enumSchema("Wakeup target type.", "openclaw", "hermes", "agent_webhook"),
-		"enabled":           map[string]any{"type": "boolean", "description": "Whether the wakeup is active, default true.", "default": true},
-		"min_severity":      enumSchema("Minimum severity that triggers a wakeup. Omit to inherit the workspace policy default_alert_severity (default high).", "critical", "high", "medium", "low", "info"),
-		"events":            stringArraySchema("Trigger events: runtime_detection, attack_path, fim_change, kev_cve, kev_promoted, epss_spike, finding_opened."),
-		"cooldown_minutes":  map[string]any{"type": []string{"integer", "null"}, "description": "Minutes between repeat wakeups for the same fingerprint, default 30.", "minimum": 0, "default": 30},
-		"max_per_hour":      map[string]any{"type": "integer", "description": "Maximum wakeups per hour, default 10.", "minimum": 0, "default": 10},
-		"repeat_mode":       enumSchema("Whether repeat wakeups follow the cooldown window or fire once per fingerprint.", "cooldown", "once"),
-		"include_mcp_token": boolSchema("When true, mint a 15-minute single-workspace read-only MCP OAuth token for the woken agent."),
-		"config":            configSchema("Target config including url, token/secret, OpenClaw agent_id/wake_mode/endpoint_mode/deliver, or prompt_template."),
-		"host_tags":         nullableConfigSchema("Only wake on findings from hosts matching these tags; null or {} clears."), "categories": nullableStringArraySchema("Only wake on these finding categories; null or [] clears."),
-		"timeout_seconds": map[string]any{"type": []string{"integer", "null"}, "description": "Delivery timeout seconds; null clears."}, "payload_mode": nullableEnumSchema("Payload format; null or empty clears.", "standard", "compact"),
-		"clear_host_tags": boolSchema("Clear existing route host_tags."), "clear_categories": boolSchema("Clear existing route categories."),
-	}, "name", "target_type", "config"), s.upsertWakeup)
-	s.register("delete_wakeup", "Delete an external agent wakeup by ID.", models.PermAlertsWrite, objectSchema(map[string]any{
-		"id": stringSchema("Wakeup ID to delete."),
-	}, "id"), s.deleteWakeup)
-	s.register("test_wakeup", "Send a test wakeup event to the configured target and return the delivery result.", models.PermAlertsWrite, objectSchema(map[string]any{
-		"id": stringSchema("Wakeup ID to test."),
-	}, "id"), s.testWakeup)
+	s.register("list_webhooks", "List workspace webhooks with secrets masked.", models.PermAlertsRead, objectSchema(map[string]any{}), s.listWebhooks)
+	s.register("upsert_webhook", "Create a webhook with name and url, or update an existing webhook by id. Returns the webhook with secrets masked.", models.PermAlertsWrite, objectSchema(map[string]any{
+		"id":                stringSchema("Existing webhook ID to update. Omit to create a webhook."),
+		"name":              stringSchema("Webhook display name. Required on creation."),
+		"url":               stringSchema("Destination URL. Required on creation. Changing it clears previous headers."),
+		"enabled":           map[string]any{"type": "boolean", "description": "Enable deliveries.", "default": true},
+		"payload_format":    enumSchema("Delivery payload format. Defaults to native.", "native", "compact", "ocsf"),
+		"signing_secret":    stringSchema("HMAC signing secret of at least 16 bytes. An empty string disables signing."),
+		"headers":           configSchema("Custom HTTP headers. Send an empty object to clear them."),
+		"min_severity":      enumSchema("Minimum severity. New webhooks inherit default_alert_severity when omitted.", "critical", "high", "medium", "low", "info"),
+		"events":            map[string]any{"type": "array", "description": "Events to deliver. Defaults to all non-test events.", "items": enumSchema("Event type.", append(webhooks.DefaultEvents(), models.WebhookEventTest)...)},
+		"cooldown_minutes":  map[string]any{"type": "integer", "description": "Minutes between deliveries for a fingerprint.", "minimum": notification.MinCooldownMinutes, "maximum": notification.MaxCooldownMinutes, "default": webhooks.DefaultCooldownMinutes},
+		"max_per_hour":      map[string]any{"type": "integer", "description": "Maximum deliveries per hour. Zero disables the limit.", "minimum": 0, "default": webhooks.DefaultMaxPerHour},
+		"repeat_mode":       enumSchema("Repeat after the cooldown or deliver only once per fingerprint.", "cooldown", "once"),
+		"include_mcp_token": boolSchema("Send a short-lived read-only token for the active case over HTTPS. Requires all workspace read permissions."),
+		"prompt_template":   stringSchema("Optional triage prompt using approved placeholders such as {{case_id}} and {{resource_uri}}."),
+		"route_options": nullableObjectSchema(map[string]any{
+			"host_tags":        nullableConfigSchema("Match these host tags. Null or {} clears the filter."),
+			"categories":       nullableStringArraySchema("Match these finding categories. Null or [] clears the filter."),
+			"timeout_seconds":  map[string]any{"type": []string{"integer", "null"}, "description": "Delivery timeout in seconds. Null clears it."},
+			"payload_mode":     nullableEnumSchema("Route payload mode. Null clears it.", "standard", "compact"),
+			"clear_host_tags":  boolSchema("Clear the host tag filter."),
+			"clear_categories": boolSchema("Clear the category filter."),
+		}),
+	}), s.upsertWebhook)
+	s.register("delete_webhook", "Delete a workspace webhook by ID.", models.PermAlertsWrite, objectSchema(map[string]any{
+		"id": stringSchema("Webhook ID to delete."),
+	}, "id"), s.deleteWebhook)
+	s.register("test_webhook", "Send a test event without an MCP token and return the delivery result.", models.PermAlertsWrite, objectSchema(map[string]any{
+		"id": stringSchema("Webhook ID to test."),
+	}, "id"), s.testWebhook)
+	s.register("list_webhook_deliveries", "List recent webhook deliveries, newest first.", models.PermAlertsRead, objectSchema(map[string]any{
+		"webhook_id": stringSchema("Optional webhook ID to filter by."),
+		"limit":      map[string]any{"type": "integer", "description": "Maximum deliveries to return.", "minimum": 1, "maximum": 100, "default": 50},
+	}), s.listWebhookDeliveries)
 	s.register("list_workspaces", "List workspaces accessible to the authenticated caller with their role and permissions.", "", objectSchema(map[string]any{}), s.listWorkspaces)
 	s.register("list_roles", "List system and custom RBAC roles and their granular permissions in the workspace.", models.PermMembersRead, objectSchema(map[string]any{}), s.listRoles)
 	s.register("list_members", "List workspace members with their assigned roles and granular permissions.", models.PermMembersRead, objectSchema(map[string]any{}), s.listMembers)
@@ -2113,18 +2107,6 @@ func (s *Server) getHostDrift(ctx context.Context, p *auth.Principal, raw json.R
 	return map[string]any{"drift": drift}, nil
 }
 
-func (s *Server) listAlertChannels(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
-	channels, err := s.store.ListAlertChannels(ctx, p.WorkspaceID)
-	if err != nil {
-		return nil, err
-	}
-	masked := make([]models.AlertChannel, 0, len(channels))
-	for _, ch := range channels {
-		masked = append(masked, alerts.MaskChannelSecrets(ch))
-	}
-	return map[string]any{"channels": masked}, nil
-}
-
 func (s *Server) getPolicy(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	policy, err := s.policyOrDefault(ctx, p.WorkspaceID)
 	if err != nil {
@@ -2159,67 +2141,6 @@ func applyPolicyDefaults(policy *models.Policy) {
 	if policy.DefaultAlertSeverity == "" {
 		policy.DefaultAlertSeverity = models.SeverityHigh
 	}
-}
-
-func (s *Server) createEnrollmentToken(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
-	var args struct {
-		Label      string `json:"label"`
-		TTLMinutes int    `json:"ttl_minutes"`
-		TTLHours   int    `json:"ttl_hours"`
-	}
-	if err := decodeArgs(raw, &args); err != nil {
-		return nil, err
-	}
-	if args.TTLMinutes < 0 || args.TTLHours < 0 {
-		return nil, errors.New("ttl must not be negative")
-	}
-	if args.TTLHours > 168 || args.TTLMinutes > 10080 {
-		return nil, errors.New("token lifetime must not exceed 168 hours")
-	}
-	ttlMinutes := args.TTLMinutes + args.TTLHours*60
-	if ttlMinutes == 0 {
-		ttlMinutes = 15
-	}
-	if ttlMinutes > 10080 {
-		return nil, errors.New("token lifetime must not exceed 168 hours")
-	}
-	ttl := time.Duration(ttlMinutes) * time.Minute
-	installCmd, err := curlInstallCmd(strings.TrimRight(s.baseURL, "/") + "/install.sh")
-	if err != nil {
-		return nil, err
-	}
-
-	rawToken, hash, prefix, err := s.auth.GenerateToken("vfe")
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now().UTC()
-	token := models.EnrollmentToken{
-		ID:          id.New("enr"),
-		WorkspaceID: p.WorkspaceID,
-		Label:       strings.TrimSpace(args.Label),
-		TokenHash:   hash,
-		TokenPrefix: prefix,
-		ExpiresAt:   now.Add(ttl),
-		CreatedAt:   now,
-	}
-	if err := s.store.CreateEnrollmentToken(ctx, token); err != nil {
-		return nil, err
-	}
-	s.recordAudit(ctx, p, "enrollment_token.create", "enrollment_token", token.ID, "success", "created enrollment token")
-
-	install := fmt.Sprintf("export VULNFROG_ENROLL_TOKEN=%s && %s | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh", shellQuote(rawToken), installCmd)
-	pairCommand := fmt.Sprintf("%s | sudo sh -s -- --pair", installCmd)
-	if p.WorkspaceID != "" {
-		pairCommand += " --workspace " + shellQuote(p.WorkspaceID)
-	}
-	return map[string]any{
-		"token":           token,
-		"raw_token":       rawToken,
-		"install_command": install,
-		"pair_command":    pairCommand,
-		"server_url":      s.baseURL,
-	}, nil
 }
 
 func (s *Server) getAgentInstallCommand(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
@@ -2554,112 +2475,6 @@ func (s *Server) unsuppressFinding(ctx context.Context, p *auth.Principal, raw j
 	return map[string]any{"fingerprint": args.Fingerprint, "hosts": hosts}, nil
 }
 
-func (s *Server) upsertAlertChannel(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
-	var args struct {
-		routeOptionsPatch
-		ID              string              `json:"id"`
-		Name            string              `json:"name"`
-		Type            string              `json:"type"`
-		Enabled         optionalField[bool] `json:"enabled"`
-		MinSeverity     string              `json:"min_severity"`
-		CooldownMinutes optionalField[int]  `json:"cooldown_minutes"`
-		Config          map[string]string   `json:"config"`
-	}
-	if err := decodeArgs(raw, &args); err != nil {
-		return nil, err
-	}
-	if err := requireValue("name", args.Name); err != nil {
-		return nil, err
-	}
-	channelType, err := parseChannelType(args.Type)
-	if err != nil {
-		return nil, err
-	}
-	if args.Config == nil {
-		return nil, errors.New("config is required")
-	}
-	var existing *models.AlertChannel
-	if args.ID != "" {
-		defer api.LockRouteConfig("alert_channel:" + p.WorkspaceID + ":" + args.ID)()
-		found, err := s.store.GetAlertChannel(ctx, p.WorkspaceID, args.ID)
-		if err != nil {
-			return nil, notFoundError(err, "alert channel", args.ID)
-		}
-		existing = found
-	}
-	var minSeverity models.Severity
-	if strings.TrimSpace(args.MinSeverity) != "" {
-		parsed, err := parseSeverity(args.MinSeverity)
-		if err != nil {
-			return nil, fmt.Errorf("min_severity: %w", err)
-		}
-		minSeverity = parsed
-	} else if existing != nil && strings.TrimSpace(string(existing.MinSeverity)) != "" {
-		minSeverity = existing.MinSeverity
-	} else {
-		policy, err := s.policyOrDefault(ctx, p.WorkspaceID)
-		if err != nil {
-			return nil, err
-		}
-		minSeverity = policy.EffectiveDefaultAlertSeverity()
-	}
-
-	now := time.Now().UTC()
-	channel := models.AlertChannel{
-		ID:          id.New("chan"),
-		WorkspaceID: p.WorkspaceID,
-		Name:        strings.TrimSpace(args.Name),
-		Type:        channelType,
-		Enabled:     !args.Enabled.Null && args.Enabled.Value,
-		MinSeverity: minSeverity,
-		Config:      args.Config,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}
-	if existing != nil {
-		channel = *existing
-		channel.WorkspaceID = p.WorkspaceID
-		channel.Name = strings.TrimSpace(args.Name)
-		channel.Type = channelType
-		channel.MinSeverity = minSeverity
-		channel.Config = alerts.MergeMaskedConfig(args.Config, existing.Config)
-		channel.UpdatedAt = now
-		if args.Enabled.Set {
-			channel.Enabled = !args.Enabled.Null && args.Enabled.Value
-		}
-	}
-	channel.RouteOptions = args.routeOptionsPatch.applyTo(channel.RouteOptions)
-	if err := applyOptionalInt(&channel.CooldownMinutes, args.CooldownMinutes, notification.ValidateAlertCooldown); err != nil {
-		return nil, err
-	}
-	if err := notification.ValidateAlertCooldown(channel.CooldownMinutes); err != nil {
-		return nil, err
-	}
-	if err := alerts.ValidateChannelConfig(string(channel.Type), channel.Config); err != nil {
-		return nil, fmt.Errorf("invalid channel config: %w", err)
-	}
-	if err := notification.ValidateAlertRouteOptions(channel.Type, &channel.RouteOptions); err != nil {
-		return nil, err
-	}
-	if existing != nil {
-		channel.ClearRouteOptions = !channel.RouteOptions.HasUpdate() && channel.CooldownMinutes == nil && (existing.RouteOptions.HasUpdate() || existing.CooldownMinutes != nil)
-	}
-	if err := s.store.UpsertAlertChannel(ctx, channel); err != nil {
-		return nil, err
-	}
-	if existing != nil && channel.Enabled && (!existing.Enabled || channel.MinSeverity != existing.MinSeverity || !maps.Equal(channel.HostTags, existing.HostTags) || !slices.Equal(channel.Categories, existing.Categories)) {
-		if err := api.StageRouteRecheckSweep(ctx, s.store, p.WorkspaceID, "", "alert_channel", channel.ID, "channel_route", api.AlertRouteSig(channel)); err != nil {
-			return nil, rollbackRoute(ctx, err, func(rbCtx context.Context) error {
-				rb := *existing
-				rb.ClearRouteOptions = !rb.RouteOptions.HasUpdate() && rb.CooldownMinutes == nil && (channel.RouteOptions.HasUpdate() || channel.CooldownMinutes != nil)
-				return s.store.UpsertAlertChannel(rbCtx, rb)
-			}, "alert channel")
-		}
-	}
-	s.recordAudit(ctx, p, "alert.upsert", "alert_channel", channel.ID, "success", "upserted alert channel")
-	return map[string]any{"channel": alerts.MaskChannelSecrets(channel)}, nil
-}
-
 func (s *Server) listPendingPairings(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
 		Status string `json:"status"`
@@ -2791,176 +2606,201 @@ func pairingTransitionError(err error, code string) error {
 	return err
 }
 
-func (s *Server) listWakeups(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
-	list, err := s.store.ListAgentWakeups(ctx, p.WorkspaceID)
+func (s *Server) listWebhooks(ctx context.Context, p *auth.Principal, _ json.RawMessage) (any, error) {
+	list, err := s.store.ListWebhooks(ctx, p.WorkspaceID)
 	if err != nil {
 		return nil, err
 	}
-	masked := make([]models.AgentWakeup, 0, len(list))
-	for _, w := range list {
-		masked = append(masked, wakeups.MaskWakeupSecrets(w))
+	masked := make([]models.Webhook, 0, len(list))
+	for _, wh := range list {
+		masked = append(masked, webhooks.MaskWebhookSecrets(wh))
 	}
-	return map[string]any{"wakeups": masked}, nil
+	return map[string]any{"webhooks": masked}, nil
 }
 
-func (s *Server) upsertWakeup(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+var errWebhookDelegation = errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+
+func (s *Server) webhookForWrite(ctx context.Context, p *auth.Principal, webhookID string) (*models.Webhook, error) {
+	wh, err := s.store.GetWebhook(ctx, p.WorkspaceID, webhookID)
+	if err != nil {
+		return nil, notFoundError(err, "webhook", webhookID)
+	}
+	if wh.IncludeMCPToken && !auth.CanDelegateWebhookMCPToken(p) {
+		return nil, errWebhookDelegation
+	}
+	return wh, nil
+}
+
+func (s *Server) upsertWebhook(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		routeOptionsPatch
-		ID              string            `json:"id"`
-		Name            string            `json:"name"`
-		TargetType      string            `json:"target_type"`
-		Enabled         *bool             `json:"enabled"`
-		MinSeverity     string            `json:"min_severity"`
-		Events          *[]string         `json:"events"`
-		CooldownMinutes *int              `json:"cooldown_minutes"`
-		MaxPerHour      *int              `json:"max_per_hour"`
-		RepeatMode      *string           `json:"repeat_mode"`
-		IncludeMCPToken *bool             `json:"include_mcp_token"`
-		Config          map[string]string `json:"config"`
+		ID              string                           `json:"id"`
+		Name            *string                          `json:"name"`
+		URL             *string                          `json:"url"`
+		Enabled         *bool                            `json:"enabled"`
+		PayloadFormat   *models.WebhookPayloadFormat     `json:"payload_format"`
+		SigningSecret   *string                          `json:"signing_secret"`
+		Headers         map[string]string                `json:"headers"`
+		MinSeverity     *models.Severity                 `json:"min_severity"`
+		Events          *[]string                        `json:"events"`
+		CooldownMinutes *int                             `json:"cooldown_minutes"`
+		MaxPerHour      *int                             `json:"max_per_hour"`
+		RepeatMode      *string                          `json:"repeat_mode"`
+		IncludeMCPToken *bool                            `json:"include_mcp_token"`
+		PromptTemplate  *string                          `json:"prompt_template"`
+		RouteOptions    optionalField[routeOptionsPatch] `json:"route_options"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if err := requireValue("name", args.Name); err != nil {
-		return nil, err
+	var existing *models.Webhook
+	webhookID := strings.TrimSpace(args.ID)
+	if webhookID != "" {
+		defer api.LockRouteConfig("webhook:" + p.WorkspaceID + ":" + webhookID)()
+		var err error
+		existing, err = s.webhookForWrite(ctx, p, webhookID)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err := requireValue("target_type", args.TargetType); err != nil {
-		return nil, err
+	now := time.Now().UTC()
+	var wh models.Webhook
+	if existing != nil {
+		wh = *existing
+	} else {
+		wh = models.Webhook{
+			ID:              id.New("whk"),
+			WorkspaceID:     p.WorkspaceID,
+			Enabled:         true,
+			CooldownMinutes: webhooks.DefaultCooldownMinutes,
+			MaxPerHour:      webhooks.DefaultMaxPerHour,
+			CreatedAt:       now,
+		}
 	}
-	if args.Config == nil {
-		return nil, errors.New("config is required")
+	wh.UpdatedAt = now
+	setIfSet(&wh.Name, args.Name)
+	setIfSet(&wh.URL, args.URL)
+	setIfSet(&wh.Enabled, args.Enabled)
+	setIfSet(&wh.PayloadFormat, args.PayloadFormat)
+	setIfSet(&wh.SigningSecret, args.SigningSecret)
+	setIfSet(&wh.MinSeverity, args.MinSeverity)
+	setIfSet(&wh.Events, args.Events)
+	setIfSet(&wh.CooldownMinutes, args.CooldownMinutes)
+	setIfSet(&wh.MaxPerHour, args.MaxPerHour)
+	setIfSet(&wh.RepeatMode, args.RepeatMode)
+	setIfSet(&wh.IncludeMCPToken, args.IncludeMCPToken)
+	setIfSet(&wh.PromptTemplate, args.PromptTemplate)
+	if err := auth.ApplyWebhookDelegation(&wh, p); err != nil {
+		return nil, errWebhookDelegation
 	}
 
-	now := time.Now().UTC()
-	w := models.AgentWakeup{
-		ID:              strings.TrimSpace(args.ID),
-		WorkspaceID:     p.WorkspaceID,
-		Name:            strings.TrimSpace(args.Name),
-		TargetType:      models.WakeupTargetType(args.TargetType),
-		Enabled:         true,
-		MinSeverity:     models.Severity(args.MinSeverity),
-		CooldownMinutes: wakeups.DefaultCooldownMinutes,
-		MaxPerHour:      wakeups.DefaultMaxPerHour,
-		Config:          args.Config,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+	// Only restore masked credentials for the original destination.
+	wh.URL = strings.TrimSpace(wh.URL)
+	wh.Headers = args.Headers
+	if existing != nil && (wh.URL == existing.URL || wh.URL == secret.SanitizeURLSecrets(existing.URL)) {
+		wh = webhooks.MergeMaskedWebhookSecrets(wh, *existing)
 	}
-	var existing *models.AgentWakeup
-	if w.ID != "" {
-		defer api.LockRouteConfig("wakeup:" + p.WorkspaceID + ":" + w.ID)()
-		loaded, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, w.ID)
-		if err != nil {
-			return nil, notFoundError(err, "wakeup", w.ID)
-		}
-		existing = loaded
-		w = *existing
-		w.WorkspaceID = p.WorkspaceID
-		w.Name = strings.TrimSpace(args.Name)
-		w.TargetType = models.WakeupTargetType(args.TargetType)
-		if strings.TrimSpace(args.MinSeverity) != "" {
-			w.MinSeverity = models.Severity(args.MinSeverity)
-		}
-		w.Config = wakeups.MergeMaskedWakeupConfig(args.Config, existing.Config)
-		w.UpdatedAt = now
-	} else {
-		w.ID = id.New("wkp")
-	}
-	setIfSet(&w.Enabled, args.Enabled)
-	setIfSet(&w.Events, args.Events)
-	setIfSet(&w.CooldownMinutes, args.CooldownMinutes)
-	setIfSet(&w.MaxPerHour, args.MaxPerHour)
-	setIfSet(&w.RepeatMode, args.RepeatMode)
-	setIfSet(&w.IncludeMCPToken, args.IncludeMCPToken)
-	w.RouteOptions = args.routeOptionsPatch.applyTo(w.RouteOptions)
-	w.ClearRouteOptions = false
-	if (existing != nil && existing.IncludeMCPToken) || w.IncludeMCPToken {
-		if !auth.CanDelegateWakeupMCPToken(p) {
-			return nil, errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
-		}
-	}
-	if err := auth.ApplyWakeupDelegation(&w, p); err != nil {
-		return nil, errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+	if args.RouteOptions.Null {
+		wh.RouteOptions = models.NotificationRouteOptions{}
+	} else if args.RouteOptions.Set {
+		wh.RouteOptions = args.RouteOptions.Value.applyTo(wh.RouteOptions)
 	}
 	policy, err := s.policyOrDefault(ctx, p.WorkspaceID)
 	if err != nil {
 		return nil, err
 	}
-	if err := wakeups.ValidateWakeupWithDefault(&w, policy.EffectiveDefaultAlertSeverity()); err != nil {
+	if err := webhooks.ValidateWebhookWithDefault(&wh, policy.EffectiveDefaultAlertSeverity()); err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return nil, errors.New("webhook: invalid destination URL")
+		}
 		return nil, err
 	}
-	if err := notification.ValidateWakeupRouteOptions(w.TargetType, &w.RouteOptions); err != nil {
-		return nil, err
-	}
-	if existing != nil {
-		w.ClearRouteOptions = !w.RouteOptions.HasUpdate() && existing.RouteOptions.HasUpdate()
-	}
-	if err := s.store.UpsertAgentWakeupIfAuthorized(ctx, w, auth.CanDelegateWakeupMCPToken(p)); err != nil {
+	wh.ClearRouteOptions = existing != nil && existing.RouteOptions.HasUpdate() && !wh.RouteOptions.HasUpdate()
+	if err := s.store.UpsertWebhookIfAuthorized(ctx, wh, auth.CanDelegateWebhookMCPToken(p)); err != nil {
 		if errors.Is(err, store.ErrForbidden) {
-			return nil, errors.New("forbidden: include_mcp_token requires alerts:write and all workspace read permissions")
+			return nil, errWebhookDelegation
 		}
 		return nil, err
 	}
-	if existing != nil && w.Enabled && (!existing.Enabled || w.MinSeverity != existing.MinSeverity || !maps.Equal(w.HostTags, existing.HostTags) || !slices.Equal(w.Categories, existing.Categories) || !slices.Equal(w.Events, existing.Events)) {
-		if err := api.StageRouteRecheckSweep(ctx, s.store, p.WorkspaceID, "", "wakeup", w.ID, "wakeup_route", api.WakeupRouteSig(w)); err != nil {
-			return nil, rollbackRoute(ctx, err, func(rbCtx context.Context) error {
-				rb := *existing
-				rb.ClearRouteOptions = !rb.RouteOptions.HasUpdate() && w.RouteOptions.HasUpdate()
-				return s.store.UpsertAgentWakeupIfAuthorized(rbCtx, rb, auth.CanDelegateWakeupMCPToken(p))
-			}, "wakeup")
-		}
+	if existing == nil {
+		s.recordAudit(ctx, p, "webhook.create", "webhook", wh.ID, "success", "created webhook")
+	} else {
+		s.recordAudit(ctx, p, "webhook.update", "webhook", wh.ID, "success", "updated webhook")
 	}
-	s.recordAudit(ctx, p, "wakeup.upsert", "wakeup", w.ID, "success", "upserted wakeup")
-	return map[string]any{"wakeup": wakeups.MaskWakeupSecrets(w)}, nil
+	return map[string]any{"webhook": webhooks.MaskWebhookSecrets(wh)}, nil
 }
 
-func (s *Server) deleteWakeup(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+func webhookIDArg(raw json.RawMessage) (string, error) {
 	var args struct {
 		ID string `json:"id"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
-		return nil, err
+		return "", err
 	}
-	if err := requireValue("id", args.ID); err != nil {
-		return nil, err
-	}
-	defer api.LockRouteConfig("wakeup:" + p.WorkspaceID + ":" + args.ID)()
-	if err := s.store.DeleteAgentWakeup(ctx, p.WorkspaceID, args.ID); err != nil {
-		return nil, notFoundError(err, "wakeup", args.ID)
-	}
-	s.recordAudit(ctx, p, "wakeup.delete", "wakeup", args.ID, "success", "deleted wakeup")
-	return map[string]any{"ok": true, "id": args.ID}, nil
+	return strings.TrimSpace(args.ID), requireValue("id", args.ID)
 }
 
-func (s *Server) testWakeup(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+func (s *Server) deleteWebhook(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	webhookID, err := webhookIDArg(raw)
+	if err != nil {
+		return nil, err
+	}
+	defer api.LockRouteConfig("webhook:" + p.WorkspaceID + ":" + webhookID)()
+	if _, err := s.webhookForWrite(ctx, p, webhookID); err != nil {
+		return nil, err
+	}
+	if err := s.store.DeleteWebhook(ctx, p.WorkspaceID, webhookID); err != nil {
+		return nil, notFoundError(err, "webhook", webhookID)
+	}
+	s.recordAudit(ctx, p, "webhook.delete", "webhook", webhookID, "success", "deleted webhook")
+	return map[string]any{"ok": true, "id": webhookID}, nil
+}
+
+func (s *Server) testWebhook(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
+	webhookID, err := webhookIDArg(raw)
+	if err != nil {
+		return nil, err
+	}
+	wh, err := s.webhookForWrite(ctx, p, webhookID)
+	if err != nil {
+		s.recordAudit(ctx, p, "webhook.test", "webhook", webhookID, "failure", "webhook unavailable or access denied")
+		return nil, err
+	}
+	if s.webhooks == nil {
+		s.recordAudit(ctx, p, "webhook.test", "webhook", webhookID, "failure", "webhook dispatcher is not configured")
+		return nil, errors.New("webhook dispatcher is not configured")
+	}
+	delivery, err := s.webhooks.SendTest(ctx, p.WorkspaceID, *wh, s.baseURL)
+	if err != nil {
+		s.recordAudit(ctx, p, "webhook.test", "webhook", webhookID, "failure", "webhook test delivery failed")
+		if delivery == nil {
+			return nil, errors.New("webhook test delivery failed")
+		}
+	} else {
+		s.recordAudit(ctx, p, "webhook.test", "webhook", webhookID, "success", "sent test webhook")
+	}
+	return map[string]any{"ok": err == nil, "delivery": delivery}, nil
+}
+
+func (s *Server) listWebhookDeliveries(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		ID string `json:"id"`
+		WebhookID string `json:"webhook_id"`
+		Limit     int    `json:"limit"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if err := requireValue("id", args.ID); err != nil {
+	if args.Limit <= 0 {
+		args.Limit = 50
+	}
+	deliveries, err := s.store.ListWebhookDeliveries(ctx, p.WorkspaceID, strings.TrimSpace(args.WebhookID), min(args.Limit, 100))
+	if err != nil {
 		return nil, err
 	}
-	w, err := s.store.GetAgentWakeup(ctx, p.WorkspaceID, args.ID)
-	if err != nil {
-		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "wakeup not found")
-		return nil, notFoundError(err, "wakeup", args.ID)
+	if deliveries == nil {
+		deliveries = []models.WebhookDelivery{}
 	}
-	if w.IncludeMCPToken && !auth.CanDelegateWakeupMCPToken(p) {
-		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "forbidden: missing read permissions for include_mcp_token wakeup")
-		return nil, errors.New("forbidden: testing an include_mcp_token wakeup requires alerts:write and all workspace read permissions")
-	}
-	if s.wakeups == nil {
-		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "wakeup dispatcher not configured")
-		return nil, errors.New("wakeup dispatcher is not configured")
-	}
-	ev, err := s.wakeups.TestWakeup(ctx, p.WorkspaceID, *w, s.baseURL)
-	if err != nil {
-		s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "failure", "wakeup test delivery failed")
-		return nil, err
-	}
-	s.recordAudit(ctx, p, "wakeup.test", "wakeup", args.ID, "success", "sent test wakeup")
-	return map[string]any{"ok": true, "event": ev}, nil
+	return map[string]any{"deliveries": deliveries}, nil
 }
 
 type scanGatePatch struct {
@@ -3594,10 +3434,6 @@ func parseStatus(raw string) (models.FindingStatus, error) {
 
 func parseCategory(raw string) (models.FindingCategory, error) {
 	return parseEnum(raw, "category", models.CategoryExposure, models.CategoryToxicCombo, models.CategorySSH, models.CategoryFirewall, models.CategoryDocker, models.CategoryCVE, models.CategoryTLS, models.CategoryCompliance, models.CategoryFIM, models.CategoryLogs, models.CategoryRuntime)
-}
-
-func parseChannelType(raw string) (models.AlertChannelType, error) {
-	return parseEnum(raw, "channel type", models.AlertChannelDiscord, models.AlertChannelSlack, models.AlertChannelTelegram, models.AlertChannelEmail, models.AlertChannelPagerDuty, models.AlertChannelWebhook)
 }
 
 func hostIDs(hosts []models.Host) []string {

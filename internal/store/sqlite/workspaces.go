@@ -3,10 +3,8 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -413,16 +411,10 @@ func (s *SQLiteStore) DeleteWorkspaceWithAudit(ctx context.Context, workspaceID 
 	return result, nil
 }
 
-type caseDetachConn interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-const deleteDetachedCaseWakeupRangeSQL = `DELETE FROM delivery_outbox
+const deleteDetachedCaseOpenedRangeSQL = `DELETE FROM delivery_outbox
  WHERE workspace_id = ? AND kind = ? AND dedupe_key >= ? AND dedupe_key < ? AND status IN ('pending','retry','leased')`
 
-func deleteDetachedCaseOutboxExactKeys(ctx context.Context, conn caseDetachConn, workspaceID, kind string, keys []string) error {
+func deleteDetachedCaseOutboxExactKeys(ctx context.Context, conn execer, workspaceID, kind string, keys []string) error {
 	for _, chunk := range sqlutil.ChunkStrings(keys, batchLoadChunkSize) {
 		args := make([]any, 0, len(chunk)+2)
 		args = append(args, workspaceID, kind)
@@ -438,28 +430,24 @@ func deleteDetachedCaseOutboxExactKeys(ctx context.Context, conn caseDetachConn,
 	return nil
 }
 
-func detachHostCasesConn(ctx context.Context, conn caseDetachConn, workspaceID, hostID string, now time.Time) error {
+func detachHostCasesConn(ctx context.Context, conn sqlExecutor, workspaceID, hostID string, now time.Time) error {
 	now = now.UTC()
 	nowMs := now.UnixMilli()
 	detachedAt := formatTime(now)
 
-	type sourceCase struct {
-		id            string
-		deliveryState string
-	}
 	caseRows, err := conn.QueryContext(ctx,
-		`SELECT id, delivery_state_json FROM cases WHERE workspace_id = ? AND host_id = ? ORDER BY id ASC`, workspaceID, hostID)
+		`SELECT id FROM cases WHERE workspace_id = ? AND host_id = ? ORDER BY id ASC`, workspaceID, hostID)
 	if err != nil {
 		return err
 	}
-	var sourceCases []sourceCase
+	var openedExactKeys []string
 	for caseRows.Next() {
-		var sc sourceCase
-		if err := caseRows.Scan(&sc.id, &sc.deliveryState); err != nil {
+		var caseID string
+		if err := caseRows.Scan(&caseID); err != nil {
 			caseRows.Close()
 			return err
 		}
-		sourceCases = append(sourceCases, sc)
+		openedExactKeys = append(openedExactKeys, "case_opened:"+caseID)
 	}
 	caseRows.Close()
 	if err := caseRows.Err(); err != nil {
@@ -485,120 +473,24 @@ func detachHostCasesConn(ctx context.Context, conn caseDetachConn, workspaceID, 
 		detachedAt, workspaceID, workspaceID, hostID); err != nil {
 		return err
 	}
-	wakeupExactKeys := make([]string, 0, len(sourceCases))
-	openedExactKeys := make([]string, 0, len(sourceCases))
-	for _, sc := range sourceCases {
-		wakeupExactKeys = append(wakeupExactKeys, "case_wakeup:"+sc.id)
-		openedExactKeys = append(openedExactKeys, "case_opened:"+sc.id)
+	if len(openedExactKeys) == 0 {
+		return nil
 	}
-	if err := deleteDetachedCaseOutboxExactKeys(ctx, conn, workspaceID, models.DeliveryKindCaseWakeup, wakeupExactKeys); err != nil {
+	if _, err := conn.ExecContext(ctx,
+		`DELETE FROM delivery_outbox
+		 WHERE workspace_id = ? AND kind = ? AND status IN ('pending','retry','leased')
+		   AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.case_id') END
+		       IN (SELECT id FROM cases WHERE workspace_id = ? AND host_id = ?)`,
+		workspaceID, models.DeliveryKindCaseWebhook, workspaceID, hostID); err != nil {
 		return err
 	}
 	if err := deleteDetachedCaseOutboxExactKeys(ctx, conn, workspaceID, models.DeliveryKindCaseOpened, openedExactKeys); err != nil {
 		return err
 	}
-	for _, sc := range sourceCases {
-		if _, err := conn.ExecContext(ctx, deleteDetachedCaseWakeupRangeSQL,
-			workspaceID, models.DeliveryKindCaseWakeup, "case_wakeup:"+sc.id+":", "case_wakeup:"+sc.id+";"); err != nil {
+	for _, key := range openedExactKeys {
+		if _, err := conn.ExecContext(ctx, deleteDetachedCaseOpenedRangeSQL,
+			workspaceID, models.DeliveryKindCaseOpened, key+":", key+";"); err != nil {
 			return err
-		}
-		if _, err := conn.ExecContext(ctx, deleteDetachedCaseWakeupRangeSQL,
-			workspaceID, models.DeliveryKindCaseOpened, "case_opened:"+sc.id+":", "case_opened:"+sc.id+";"); err != nil {
-			return err
-		}
-	}
-
-	type pendingAlertResolve struct {
-		channel string
-		state   models.CaseChannelDeliveryState
-	}
-	channelTypes := make(map[string]string)
-	for _, sc := range sourceCases {
-		var states map[string]models.CaseChannelDeliveryState
-		if sc.deliveryState != "" && sc.deliveryState != "{}" {
-			if err := json.Unmarshal([]byte(sc.deliveryState), &states); err != nil {
-				continue
-			}
-		}
-		if len(states) == 0 {
-			continue
-		}
-		channels := make([]string, 0, len(states))
-		for ch := range states {
-			channels = append(channels, ch)
-		}
-		sort.Strings(channels)
-		var resolves []pendingAlertResolve
-		changed := false
-		for _, ch := range channels {
-			st := states[ch]
-			if st.Resolved {
-				continue
-			}
-			inFlight := st.DesiredAction == "trigger" || st.DesiredAction == "acknowledge" || st.DesiredAction == "resolve"
-			if !st.Triggered && !st.TriggerAttempted && !inFlight {
-				continue
-			}
-			st.DesiredAction = "resolve"
-			st.LastActionAtMs = nowMs
-			states[ch] = st
-			changed = true
-			if st.Triggered || st.TriggerAttempted {
-				resolves = append(resolves, pendingAlertResolve{channel: ch, state: st})
-			}
-		}
-		if changed {
-			raw, err := json.Marshal(states)
-			if err != nil {
-				return err
-			}
-			if len(raw) > models.MaxCaseDeliveryStateJSONBytes {
-				return fmt.Errorf("delivery_state_json exceeds %d bytes", models.MaxCaseDeliveryStateJSONBytes)
-			}
-			if _, err := conn.ExecContext(ctx,
-				`UPDATE cases SET delivery_state_json = ? WHERE workspace_id = ? AND id = ?`,
-				string(raw), workspaceID, sc.id); err != nil {
-				return err
-			}
-		}
-		for _, resolve := range resolves {
-			ch, st := resolve.channel, resolve.state
-			channelType, cached := channelTypes[ch]
-			if !cached {
-				var lookedUp string
-				if err := conn.QueryRowContext(ctx, `SELECT channel_type FROM alert_channels WHERE workspace_id = ? AND id = ?`, workspaceID, ch).Scan(&lookedUp); err == nil && lookedUp != "" {
-					channelType = lookedUp
-					channelTypes[ch] = channelType
-				} else {
-					channelType = string(models.AlertChannelPagerDuty)
-				}
-			}
-			payload := map[string]any{
-				"case_id":        sc.id,
-				"workspace_id":   workspaceID,
-				"host_id":        hostID,
-				"channel_id":     ch,
-				"channel_type":   channelType,
-				"action":         "resolve",
-				"desired_action": "resolve",
-				"dedup_key":      st.DedupKey,
-				"detached_at_ms": nowMs,
-			}
-			dedupe := fmt.Sprintf("case_alert:resolve:%s:%s:%d", sc.id, ch, nowMs)
-			item := models.DeliveryOutboxItem{
-				WorkspaceID:   workspaceID,
-				Kind:          models.DeliveryKindCaseAlert,
-				DedupeKey:     dedupe,
-				PayloadJSON:   encodeAnyMap(payload),
-				Status:        models.DeliveryStatusPending,
-				MaxAttempts:   5,
-				NextAttemptAt: now,
-				CreatedAt:     now,
-				UpdatedAt:     now,
-			}
-			if err := insertOutboxTx(ctx, conn, item, workspaceID, now); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -651,7 +543,7 @@ func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspace
 			toWorkspaceID, hostID); err != nil {
 			return err
 		}
-		for _, table := range []string{"snapshots", "snapshot_evidence_meta", "findings", "drift_events", "inventory_packages", "inventory_containers", "inventory_services", "alert_events", "host_tags", "analysis_jobs"} {
+		for _, table := range []string{"snapshots", "snapshot_evidence_meta", "findings", "drift_events", "inventory_packages", "inventory_containers", "inventory_services", "host_tags", "analysis_jobs"} {
 			if _, err := conn.ExecContext(ctx, `UPDATE `+table+` SET workspace_id = ? WHERE workspace_id = ? AND host_id = ?`, toWorkspaceID, fromWorkspaceID, hostID); err != nil {
 				return err
 			}
@@ -1124,9 +1016,6 @@ func (s *SQLiteStore) DeleteWorkspaceMember(ctx context.Context, workspaceID, us
 
 		nowStr := formatTime(time.Now().UTC())
 		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM saml_identities WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -1721,10 +1610,6 @@ func (s *SQLiteStore) DeleteWorkspaceMemberAuthorized(ctx context.Context, actor
 
 		if _, err := conn.ExecContext(ctx,
 			`DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx,
-			`DELETE FROM saml_identities WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID); err != nil {
 			return err
 		}
 		nowStr := formatTime(now)

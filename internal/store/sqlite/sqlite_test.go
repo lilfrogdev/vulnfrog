@@ -281,20 +281,20 @@ func TestCrossWorkspaceIsolation(t *testing.T) {
 		t.Fatalf("cross-workspace get finding error = %v, want ErrNotFound", err)
 	}
 
-	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{ID: "chan_1", WorkspaceID: ws1, Name: "one", Type: models.AlertChannelDiscord, MinSeverity: models.SeverityHigh}); err != nil {
+	if err := s.UpsertWebhook(ctx, models.Webhook{ID: "chan_1", WorkspaceID: ws1, Name: "one", URL: "https://example.invalid/hook", MinSeverity: models.SeverityHigh}); err != nil {
 		t.Fatalf("create channel ws1: %v", err)
 	}
-	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{ID: "chan_2", WorkspaceID: ws2, Name: "two", Type: models.AlertChannelSlack, MinSeverity: models.SeverityLow}); err != nil {
+	if err := s.UpsertWebhook(ctx, models.Webhook{ID: "chan_2", WorkspaceID: ws2, Name: "two", URL: "https://example.invalid/hook", MinSeverity: models.SeverityLow}); err != nil {
 		t.Fatalf("create channel ws2: %v", err)
 	}
-	if _, err := s.GetAlertChannel(ctx, ws2, "chan_1"); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.GetWebhook(ctx, ws2, "chan_1"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("cross-workspace get channel error = %v, want ErrNotFound", err)
 	}
-	channels, err := s.ListAlertChannels(ctx, ws2)
+	channels, err := s.ListWebhooks(ctx, ws2)
 	if err != nil || len(channels) != 1 || channels[0].ID != "chan_2" {
 		t.Fatalf("list channels ws2 = %+v, %v", channels, err)
 	}
-	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{ID: "chan_1", WorkspaceID: ws2, Name: "hijack", Type: models.AlertChannelWebhook}); !errors.Is(err, store.ErrConflict) {
+	if err := s.UpsertWebhook(ctx, models.Webhook{ID: "chan_1", WorkspaceID: ws2, Name: "hijack", URL: "https://example.invalid/hook"}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("cross-workspace upsert channel error = %v, want ErrConflict", err)
 	}
 
@@ -757,121 +757,6 @@ func TestEnrollmentTokens(t *testing.T) {
 	}
 	if _, err := s.GetEnrollmentTokenByHash(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing token error = %v, want ErrNotFound", err)
-	}
-}
-
-func TestAlertChannelsEventsAndCooldown(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	s := newTestStore(t)
-	const ws1 = models.DefaultWorkspaceID
-	const ws2 = "ws_second"
-	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: ws2, Name: "Second"}); err != nil {
-		t.Fatalf("ensure workspace: %v", err)
-	}
-	mustHost(t, s, ws1, "host_1", "alpha")
-
-	channel := models.AlertChannel{
-		ID:          "chan_primary",
-		WorkspaceID: ws1,
-		Name:        "Primary Discord",
-		Type:        models.AlertChannelDiscord,
-		Enabled:     true,
-		MinSeverity: models.SeverityHigh,
-		Config:      map[string]string{"webhook_url": "https://example.invalid/hook"},
-	}
-	if err := s.UpsertAlertChannel(ctx, channel); err != nil {
-		t.Fatalf("upsert channel: %v", err)
-	}
-	got, err := s.GetAlertChannel(ctx, ws1, channel.ID)
-	if err != nil {
-		t.Fatalf("get channel: %v", err)
-	}
-	if got.ID == "" || got.CreatedAt.IsZero() || got.UpdatedAt.IsZero() {
-		t.Fatalf("channel defaults not applied: %+v", got)
-	}
-	if got.Config["webhook_url"] != "https://example.invalid/hook" || !got.Enabled {
-		t.Fatalf("channel config not persisted: %+v", got)
-	}
-
-	channel.Name = "Renamed"
-	channel.Enabled = false
-	if err := s.UpsertAlertChannel(ctx, channel); err != nil {
-		t.Fatalf("update channel: %v", err)
-	}
-	got, err = s.GetAlertChannel(ctx, ws1, channel.ID)
-	if err != nil {
-		t.Fatalf("get updated channel: %v", err)
-	}
-	if got.Name != "Renamed" || got.Enabled {
-		t.Fatalf("channel not updated: %+v", got)
-	}
-
-	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{WorkspaceID: ws2, Name: "Slack", Type: models.AlertChannelSlack, MinSeverity: models.SeverityLow}); err != nil {
-		t.Fatalf("upsert channel ws2: %v", err)
-	}
-	list, err := s.ListAlertChannels(ctx, ws1)
-	if err != nil || len(list) != 1 || list[0].ID != channel.ID {
-		t.Fatalf("list channels ws1 = %+v, %v", list, err)
-	}
-
-	t1 := ts(2026, 5, 1, 0, 0, 0)
-	t2 := ts(2026, 5, 1, 1, 0, 0)
-	t3 := ts(2026, 5, 1, 2, 0, 0)
-	t4 := ts(2026, 5, 1, 3, 0, 0)
-
-	last, err := s.GetLastAlertSentAt(ctx, ws1, channel.ID, "fp-alert")
-	if err != nil || last != nil {
-		t.Fatalf("initial cooldown lookup = %v, %v", last, err)
-	}
-
-	events := []models.AlertEvent{
-		{WorkspaceID: ws1, ChannelID: channel.ID, HostID: "host_1", Fingerprint: "fp-alert", Severity: models.SeverityHigh, Title: "one", Status: "sent", SentAt: t1},
-		{WorkspaceID: ws1, ChannelID: channel.ID, HostID: "host_1", Fingerprint: "fp-alert", Severity: models.SeverityHigh, Title: "two", Status: "sent", SentAt: t2},
-		{WorkspaceID: ws1, ChannelID: channel.ID, HostID: "host_1", Fingerprint: "fp-alert", Severity: models.SeverityHigh, Title: "failed", Status: "failed", SentAt: t4},
-		{WorkspaceID: ws1, ChannelID: channel.ID, HostID: "host_1", Fingerprint: "fp-other", Severity: models.SeverityLow, Title: "other", Status: "sent", SentAt: t3},
-	}
-	for _, ev := range events {
-		if err := s.CreateAlertEvent(ctx, ev); err != nil {
-			t.Fatalf("create alert event: %v", err)
-		}
-	}
-
-	last, err = s.GetLastAlertSentAt(ctx, ws1, channel.ID, "fp-alert")
-	if err != nil || last == nil {
-		t.Fatalf("cooldown lookup = %v, %v", last, err)
-	}
-	assertTime(t, "last alert sent", *last, t2)
-
-	if last, err := s.GetLastAlertSentAt(ctx, ws2, channel.ID, "fp-alert"); err != nil || last != nil {
-		t.Fatalf("cross-workspace cooldown lookup = %v, %v", last, err)
-	}
-
-	eventsOut, err := s.ListAlertEvents(ctx, ws1, 10)
-	if err != nil || len(eventsOut) != 4 {
-		t.Fatalf("list alert events = %+v, %v", eventsOut, err)
-	}
-	for _, ev := range eventsOut {
-		if ev.ChannelName != "Renamed" || ev.Hostname != "alpha" {
-			t.Fatalf("alert event joins missing: %+v", ev)
-		}
-	}
-	if !eventsOut[0].SentAt.Equal(t4) || !eventsOut[1].SentAt.Equal(t3) {
-		t.Fatalf("alert events not ordered by sent_at desc: %+v", eventsOut)
-	}
-	limited, err := s.ListAlertEvents(ctx, ws1, 2)
-	if err != nil || len(limited) != 2 {
-		t.Fatalf("limited alert events = %+v, %v", limited, err)
-	}
-
-	if err := s.DeleteAlertChannel(ctx, ws1, channel.ID); err != nil {
-		t.Fatalf("delete channel: %v", err)
-	}
-	if _, err := s.GetAlertChannel(ctx, ws1, channel.ID); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("deleted channel lookup error = %v, want ErrNotFound", err)
-	}
-	if err := s.DeleteAlertChannel(ctx, ws1, channel.ID); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("second channel delete error = %v, want ErrNotFound", err)
 	}
 }
 
@@ -5011,8 +4896,8 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
-		t.Fatalf("schema version = %d (err=%v), want 26", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
+		t.Fatalf("schema version = %d (err=%v), want 27", version, err)
 	}
 	// Verify idx_findings_host is kept, idx_snapshots_host is dropped, and no raw log tables exist.
 	var hasFindingsHost, hasSnapshotsHost, hasRankIdx, rawTables int
@@ -5804,8 +5689,8 @@ func TestHostTagProvenanceSchemaVersion(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query schema version: %v", err)
 	}
-	if version != 26 {
-		t.Fatalf("schema version = %d, want 26", version)
+	if version != 27 {
+		t.Fatalf("schema version = %d, want 27", version)
 	}
 }
 

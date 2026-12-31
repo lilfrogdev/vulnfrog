@@ -381,44 +381,6 @@ func encodePolicyOptions(p models.Policy) (string, error) {
 	return string(raw), nil
 }
 
-type alertRouteJSON struct {
-	models.RouteOptions
-	CooldownMinutes *int `json:"cooldown_minutes,omitempty"`
-}
-
-func encodeAlertRoute(ch models.AlertChannel) (string, error) {
-	if ch.ClearRouteOptions {
-		return "{}", nil
-	}
-	raw, err := json.Marshal(alertRouteJSON{RouteOptions: ch.RouteOptions, CooldownMinutes: ch.CooldownMinutes})
-	return string(raw), err
-}
-
-func decodeAlertRoute(raw string, ch *models.AlertChannel) error {
-	var route alertRouteJSON
-	if err := decodeStrictOptions(raw, &route); err != nil {
-		return fmt.Errorf("decode alert channel route: %w", err)
-	}
-	ch.RouteOptions = route.RouteOptions
-	ch.CooldownMinutes = route.CooldownMinutes
-	return nil
-}
-
-func encodeWakeupRoute(w models.AgentWakeup) (string, error) {
-	if w.ClearRouteOptions {
-		return "{}", nil
-	}
-	raw, err := json.Marshal(w.RouteOptions)
-	return string(raw), err
-}
-
-func decodeWakeupRoute(raw string, w *models.AgentWakeup) error {
-	if err := decodeStrictOptions(raw, &w.RouteOptions); err != nil {
-		return fmt.Errorf("decode agent wakeup route: %w", err)
-	}
-	return nil
-}
-
 func decodeStrictOptions(raw string, dst any) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -3418,137 +3380,6 @@ func (s *SQLiteStore) listDriftEvents(ctx context.Context, workspaceID string, h
 	return events, rows.Err()
 }
 
-func (s *SQLiteStore) UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error {
-	if ch.ID == "" {
-		ch.ID = id.New("chan")
-	}
-	now := time.Now().UTC()
-	if ch.CreatedAt.IsZero() {
-		ch.CreatedAt = now
-	}
-	if ch.UpdatedAt.IsZero() {
-		ch.UpdatedAt = now
-	}
-	var existingWorkspace string
-	err := s.reader().QueryRowContext(ctx, `SELECT workspace_id FROM alert_channels WHERE id = ?`, ch.ID).Scan(&existingWorkspace)
-	if err == nil && existingWorkspace != ch.WorkspaceID {
-		return store.ErrConflict
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	routeJSON, err := encodeAlertRoute(ch)
-	if err != nil {
-		return err
-	}
-	hasRouteUpdate := ch.RouteOptions.HasUpdate() || ch.CooldownMinutes != nil
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO alert_channels(id, workspace_id, name, channel_type, enabled, min_severity, config_json, route_json, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(id) DO UPDATE SET
-			name = excluded.name,
-			channel_type = excluded.channel_type,
-			enabled = excluded.enabled,
-			min_severity = excluded.min_severity,
-			config_json = excluded.config_json,
-			route_json = CASE WHEN ? = 1 THEN excluded.route_json ELSE alert_channels.route_json END,
-			updated_at = excluded.updated_at
-		 WHERE alert_channels.workspace_id = excluded.workspace_id`,
-		ch.ID, ch.WorkspaceID, ch.Name, string(ch.Type), boolInt(ch.Enabled), string(ch.MinSeverity), encodeStringMap(ch.Config), routeJSON, formatTime(ch.CreatedAt), formatTime(ch.UpdatedAt), boolInt(hasRouteUpdate))
-	if err != nil {
-		return mapConflict(err)
-	}
-	return conflictIfUnchanged(res)
-}
-
-func (s *SQLiteStore) GetAlertChannel(ctx context.Context, workspaceID, channelID string) (*models.AlertChannel, error) {
-	row := s.reader().QueryRowContext(ctx,
-		`SELECT `+alertChannelColumns+` FROM alert_channels WHERE workspace_id = ? AND id = ?`, workspaceID, channelID)
-	ch, err := scanAlertChannel(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, store.ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &ch, nil
-}
-
-func (s *SQLiteStore) ListAlertChannels(ctx context.Context, workspaceID string) ([]models.AlertChannel, error) {
-	rows, err := s.reader().QueryContext(ctx,
-		`SELECT `+alertChannelColumns+` FROM alert_channels WHERE workspace_id = ? ORDER BY name COLLATE NOCASE ASC, created_at ASC`,
-		workspaceID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	channels := []models.AlertChannel{}
-	for rows.Next() {
-		ch, err := scanAlertChannel(rows)
-		if err != nil {
-			return nil, err
-		}
-		channels = append(channels, ch)
-	}
-	return channels, rows.Err()
-}
-
-func (s *SQLiteStore) DeleteAlertChannel(ctx context.Context, workspaceID, channelID string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM alert_channels WHERE workspace_id = ? AND id = ?`, workspaceID, channelID)
-	return notFoundIfEmpty(res, err)
-}
-
-func (s *SQLiteStore) CreateAlertEvent(ctx context.Context, ev models.AlertEvent) error {
-	if ev.ID == "" {
-		ev.ID = id.New("alert")
-	}
-	if ev.SentAt.IsZero() {
-		ev.SentAt = time.Now().UTC()
-	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO alert_events(id, workspace_id, channel_id, host_id, fingerprint, severity, title, status, error, sent_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ev.ID, ev.WorkspaceID, ev.ChannelID, ev.HostID, ev.Fingerprint, string(ev.Severity), ev.Title, ev.Status, ev.Error, formatTime(ev.SentAt))
-	return mapConflict(err)
-}
-
-func (s *SQLiteStore) ListAlertEvents(ctx context.Context, workspaceID string, limit int) ([]models.AlertEvent, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	rows, err := s.reader().QueryContext(ctx,
-		`SELECT `+alertEventColumns+` FROM alert_events e LEFT JOIN alert_channels c ON c.workspace_id = e.workspace_id AND c.id = e.channel_id LEFT JOIN hosts h ON h.workspace_id = e.workspace_id AND h.id = e.host_id WHERE e.workspace_id = ? ORDER BY e.sent_at DESC LIMIT ?`,
-		workspaceID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	events := []models.AlertEvent{}
-	for rows.Next() {
-		ev, err := scanAlertEvent(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, ev)
-	}
-	return events, rows.Err()
-}
-
-func (s *SQLiteStore) GetLastAlertSentAt(ctx context.Context, workspaceID, channelID, fingerprint string) (*time.Time, error) {
-	var sentAt string
-	err := s.reader().QueryRowContext(ctx,
-		`SELECT sent_at FROM alert_events WHERE workspace_id = ? AND channel_id = ? AND fingerprint = ? AND status = 'sent' ORDER BY sent_at DESC LIMIT 1`,
-		workspaceID, channelID, fingerprint).Scan(&sentAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	t := parseTime(sentAt)
-	return &t, nil
-}
-
 const hostColumns = `id, workspace_id, hostname, os, distro, distro_version, kernel, arch, uptime_seconds, agent_uptime_seconds, ips_json, agent_version, agent_token_hash, tags_json, status, posture_score, finding_counts_json, latest_snapshot_id, revision, last_heartbeat_at, last_snapshot_at, created_at`
 
 const findingColumns = `f.id, f.workspace_id, f.host_id, f.snapshot_id, f.fingerprint, f.rule_id, f.category, f.severity, f.status, f.title, f.description, f.evidence_json, f.remediation, f.remediation_cmd, f.toxic_factors_json, f.cve_ids_json, f.port, f.service, f.first_seen_at, f.last_seen_at, f.resolved_at`
@@ -3558,10 +3389,6 @@ const findingsByIDsQuery = `SELECT ` + findingColumns + `, COALESCE(h.hostname, 
 const suppressionColumns = `id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at`
 
 const driftColumns = `d.id, d.workspace_id, d.host_id, d.prev_snapshot_id, d.curr_snapshot_id, d.kind, d.severity, d.title, d.detail, d.metadata_json, d.created_at`
-
-const alertChannelColumns = `id, workspace_id, name, channel_type, enabled, min_severity, config_json, route_json, created_at, updated_at`
-
-const alertEventColumns = `e.id, e.workspace_id, e.channel_id, COALESCE(c.name, ''), e.host_id, COALESCE(h.hostname, ''), e.fingerprint, e.severity, e.title, e.status, e.error, e.sent_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -3666,39 +3493,6 @@ func scanDriftEvent(row rowScanner) (models.DriftEvent, error) {
 	ev.Metadata = decodeAnyMap(metadata)
 	ev.CreatedAt = parseTime(createdAt)
 	ev.Hostname = hostname
-	return ev, nil
-}
-
-func scanAlertChannel(row rowScanner) (models.AlertChannel, error) {
-	var ch models.AlertChannel
-	var channelType, severity, config, route, createdAt, updatedAt string
-	var enabled int
-	err := row.Scan(&ch.ID, &ch.WorkspaceID, &ch.Name, &channelType, &enabled, &severity, &config, &route, &createdAt, &updatedAt)
-	if err != nil {
-		return ch, err
-	}
-	ch.Type = models.AlertChannelType(channelType)
-	ch.Enabled = enabled != 0
-	ch.MinSeverity = models.Severity(severity)
-	ch.Config = decodeStringMap(config)
-	if err := decodeAlertRoute(route, &ch); err != nil {
-		return ch, err
-	}
-	ch.CreatedAt = parseTime(createdAt)
-	ch.UpdatedAt = parseTime(updatedAt)
-	return ch, nil
-}
-
-func scanAlertEvent(row rowScanner) (models.AlertEvent, error) {
-	var ev models.AlertEvent
-	var severity, sentAt string
-	err := row.Scan(&ev.ID, &ev.WorkspaceID, &ev.ChannelID, &ev.ChannelName, &ev.HostID, &ev.Hostname, &ev.Fingerprint,
-		&severity, &ev.Title, &ev.Status, &ev.Error, &sentAt)
-	if err != nil {
-		return ev, err
-	}
-	ev.Severity = models.Severity(severity)
-	ev.SentAt = parseTime(sentAt)
 	return ev, nil
 }
 

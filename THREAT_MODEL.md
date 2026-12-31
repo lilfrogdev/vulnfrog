@@ -1,12 +1,12 @@
-# Vulnfrog Threat Model (`v0.22.0`)
+# Vulnfrog Threat Model (`v0.23.0`)
 
-This document describes what Vulnfrog trusts, what it does not trust, where the boundaries sit in `v0.22.0`, and which threats are deliberately out of scope. It names the code paths and controls that implement each boundary so operators can verify the claims against the tree.
+This document describes what Vulnfrog trusts, what it does not trust, where the boundaries sit in `v0.23.0`, and which threats are deliberately out of scope. It names the code paths and controls that implement each boundary so operators can verify the claims against the tree.
 
 ## Trust Boundaries
 
 ### Hub
 
-The Hub is the Vulnfrog server binary (`cmd/vulnfrog`, started as `vulnfrog serve`). It stores posture metadata, findings, cases, users, RBAC state, OAuth token hashes, and governance chain headers in SQLite, loads proof signing keys from configured PEM files rather than storing signing material in SQLite, and writes security logs and runtime events to Parquet, S3, or ClickHouse. The Hub is the policy and control plane. It accepts agent snapshots, operator API calls, MCP requests, OAuth and OIDC logins, and alert/wakeup delivery state.
+The Hub is the Vulnfrog server binary (`cmd/vulnfrog`, started as `vulnfrog serve`). It stores posture metadata, findings, cases, users, RBAC state, OAuth token hashes, and governance chain headers in SQLite, loads proof signing keys from configured PEM files rather than storing signing material in SQLite, and writes security logs and runtime events to local Parquet or S3 Parquet. The Hub is the policy and control plane. It accepts agent snapshots, operator API calls, MCP requests, OAuth and OIDC logins, and signed webhook delivery state.
 
 The Hub host and its database are trusted to enforce workspace isolation, RBAC, verification, and audit recording. Compromise of the Hub is covered below: it is a serious confidentiality and integrity event, but it does not grant command execution on monitored hosts through the agent.
 
@@ -18,19 +18,19 @@ The agent has no Hub-to-agent control channel. It does not listen on a network p
 
 ### Operator CLI and MCP Clients
 
-Operators use the `vulnfrog` CLI and MCP clients (native Streamable HTTP `/mcp`, or the stdio bridge `vulnfrog mcp`) against the Hub API. These clients authenticate with API keys, OAuth 2.1 tokens, sessions, or case-scoped wakeup tokens. They are untrusted relative to the Hub: every request is authorized server-side against workspace membership, RBAC permissions, resource case bindings, and token state.
+Operators use the `vulnfrog` CLI and MCP clients (native Streamable HTTP `/mcp`, or the stdio bridge `vulnfrog mcp`) against the Hub API. These clients authenticate with API keys, OAuth 2.1 tokens, sessions, or case-scoped webhook MCP tokens. They are untrusted relative to the Hub: every request is authorized server-side against workspace membership, RBAC permissions, resource case bindings, and token state.
 
 CLI users with local shell access to a Hub or monitored host can read local config files and credentials available to their OS user. That local access is outside the network trust boundary.
 
 ### Hub and Agent Outbound Egress
 
-Both binaries make outbound connections by design. The Hub's outbound egress covers: default advisory lookups unless `airgap_mode: true`, optional ACME, optional OIDC provider endpoints, configured alert and wakeup webhooks, Telegram and PagerDuty alert APIs, SMTP relays, and optional S3 or ClickHouse log stores. The Hub does not probe agent-provided TLS endpoints. The agent's outbound egress covers its configured Hub, optional configured `tls_endpoints` probes, and potentially remote Docker CLI contexts. Exact destinations and controls are listed in the egress inventory below.
+Both binaries make outbound connections by design. The Hub's outbound egress covers: default advisory lookups unless `airgap_mode: true`, optional ACME, optional OIDC provider endpoints, configured unified signed webhooks, and the optional S3 Parquet log store and S3 outbox uploads. `airgap_mode: true` blocks outbound signed-webhook delivery; the cursor pull events API and OCSF export are inbound-only and remain available. The Hub does not probe agent-provided TLS endpoints. The agent's outbound egress covers its configured Hub, optional configured `tls_endpoints` probes, and potentially remote Docker CLI contexts. Exact destinations and controls are listed in the egress inventory below.
 
 ### External AI Responder Agents
 
-Vulnfrog can wake an external AI agent or automation through an alert/wakeup webhook (`agent_webhook`, OpenClaw, Hermes) when a case or finding event matches. Wakeups are outbound notifications, not a trust relationship. The external responder runs outside Vulnfrog and can receive case context, a rendered prompt, and optionally a short-lived case-scoped MCP token (`include_mcp_token: true`, supported on `agent_webhook` and Hermes; OpenClaw explicitly rejects `include_mcp_token: true` during validation).
+Vulnfrog can notify an external AI agent, automation, or bridge through a unified signed webhook when a case or finding event matches (`case.opened`, `case.acknowledged`, `case.verified`, `case.resolved`, `case.reopened`, `finding.critical`, `finding.high`, `runtime.alert`, `fim.changed`, `attack_path.opened`, `cve.kev`). Webhooks are outbound notifications, not a trust relationship. The external responder runs outside Vulnfrog and can receive case context, a rendered prompt, and optionally a short-lived case-scoped MCP token (`include_mcp_token: true`, which requires an HTTPS destination URL). Integrators that prefer pull delivery can use the workspace-scoped cursor pull events API (`GET /api/v1/events`) or pull OCSF export (`GET /api/v1/export/ocsf`), both of which make no outbound call.
 
-Prompt input from findings and hosts is treated as untrusted data. Prompt templates accept only server-controlled placeholders, delivered alerts and wakeups are scrubbed of recognized secrets, and wakeup MCP tokens are read-only, case-scoped, and live-revalidated. The external agent's own tools, credentials, and downstream actions remain outside Vulnfrog's boundary.
+Prompt input from findings and hosts is treated as untrusted data. Prompt templates accept only server-controlled placeholders, delivered webhooks are scrubbed of recognized secrets, and webhook MCP tokens are read-only, case-scoped, and live-revalidated. The external agent's own tools, credentials, and downstream actions remain outside Vulnfrog's boundary.
 
 ## Hub Compromise and Monitored Host Execution
 
@@ -70,7 +70,7 @@ Collector subprocesses use `internal/collectors.safeCommandEnv` (via `commandCon
 
 ### Agent Dependency Isolation
 
-The agent binary is built from `cmd/agent` and must not link Hub-side packages. `.github/workflows/ci.yml` and `.github/workflows/release.yml` enforce fail-closed dependency isolation across both `linux/amd64` and `linux/arm64`, failing on `go list -deps` failures, empty dependency output, `grep` exit errors, or any match against `modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/saml|auth/scim|api|alerts|wakeups|mcp|compliance|cases|proof|externalscan|k8s|oci|export|ticketing|vex)|cmd/vulnfrog|golang\.org/x/term`. This keeps database drivers, HTTP server auth/session code, wakeup dispatch, MCP server code, and CLI-only packages out of the host-resident binary.
+The agent binary is built from `cmd/agent` and must not link Hub-side packages. `.github/workflows/ci.yml` and `.github/workflows/release.yml` enforce fail-closed dependency isolation across both `linux/amd64` and `linux/arm64`, failing on `go list -deps` failures, empty dependency output, `grep` exit errors, or any match against `modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex)|cmd/vulnfrog|golang\.org/x/term`. This keeps database drivers, HTTP server auth/session code, webhook dispatch, MCP server code, and CLI-only packages out of the host-resident binary.
 
 ### Privileged Install and Upgrade Paths
 
@@ -88,14 +88,14 @@ Guidance: install from signed GitHub Releases, review or verify `/install.sh`, o
 A compromised Hub cannot run commands on monitored hosts through the agent, but it can:
 
 - Suppress or alter findings in its database
-- Forge alerts and wakeups to configured targets
-- Expose Hub-configured secrets: session secret, OIDC client secret, webhook and SMTP credentials, and proof signing key
+- Forge signed webhooks or event exports to configured targets
+- Expose Hub-configured secrets: session secret, OIDC client secret, webhook signing secrets and custom headers, and proof signing key
 
 Treat Hub host access and Hub backups as sensitive. External log shipping and off-host audit checkpoint anchoring limit what a Hub compromise can hide.
 
 ### Agent Credential Rotation
 
-Agent credentials support overlapping dual-token rotation introduced in schema migration 20 (current schema is v25). Rotation requires `hosts:rotate-token`, which is excluded from the Fleet Operator preset. Overlap grace is 60 to 3600 seconds, mutations are optimistic on `expected_generation`, and the old token slot auto-retires on the first committed heartbeat or snapshot authenticated with the new primary token.
+Agent credentials support overlapping dual-token rotation introduced in schema migration 20 (current schema is v27). Rotation requires `hosts:rotate-token`, which is excluded from the Fleet Operator preset. Overlap grace is 60 to 3600 seconds, mutations are optimistic on `expected_generation`, and the old token slot auto-retires on the first committed heartbeat or snapshot authenticated with the new primary token.
 
 ## Cryptographic Verification Boundaries
 
@@ -136,7 +136,7 @@ Release automation lives in `.github/workflows/release.yml`, with reproducibilit
 - **Signing:** keyless Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`) over `SHA256SUMS`, covering 10 pure-Go binaries, 10 deterministic compressed archives, 8 Linux `.deb`/`.rpm` packages, 10 CycloneDX 1.6 SBOMs (`*.cdx.json`), and optional OpenVEX v0.2.0 (`vulnfrog_<version>.openvex.json`). GHCR server and agent images and the OCI Helm chart are also keyless-Cosign-signed. Linux packages are covered by signed `SHA256SUMS` rather than individually signed. Separate from release VEX, workspace risk acceptance supports exporting and importing workspace OpenVEX v0.2.0 documents with `vulnfrog risk vex export|import`.
 - **Reproducible binaries:** `make verify-reproducible` (`./scripts/verify-reproducible.sh`) compares two clean local builds for the selected `GOOS`/`GOARCH` target under identical `SOURCE_DATE_EPOCH`, UTC `BUILD_DATE`, 12-char `COMMIT`, `VERSION`, Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, and `-trimpath -buildvcs=false`. `.deb`/`.rpm` archive metadata and container image layers are outside the byte-identical claim.
 - **SBOMs:** deterministic CycloneDX 1.6 SBOMs (`*.cdx.json`) generated with checksum-pinned `cyclonedx-gomod -std -noserial -notimestamp`.
-- **VEX:** release OpenVEX v0.2.0 from `security/vex.json`, which has 0 statements in `v0.22.0`; therefore no release `.openvex.json` asset is emitted, because the artifact is produced only when human-reviewed statements apply to release PURLs and is never fabricated or emitted empty. This is distinct from workspace risk acceptance, which stores owned, time-bounded acceptances in SQLite and can export or import a workspace OpenVEX v0.2.0 document (`vulnfrog risk vex export|import`).
+- **VEX:** release OpenVEX v0.2.0 from `security/vex.json`, which has 0 statements in `v0.23.0`; therefore no release `.openvex.json` asset is emitted, because the artifact is produced only when human-reviewed statements apply to release PURLs and is never fabricated or emitted empty. This is distinct from workspace risk acceptance, which stores owned, time-bounded acceptances in SQLite and can export or import a workspace OpenVEX v0.2.0 document (`vulnfrog risk vex export|import`).
 - **Provenance:** SLSA v1.0 Build L2 provenance via `actions/attest-build-provenance` on release artifacts and GHCR server and agent images. Vulnfrog does not claim SLSA v1.0 Build L3 (which requires isolated builds and unforgeable provenance, for example via a trusted reusable builder workflow).
 - **FIPS 140-3:** official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (NIST CMVP Certificate #5247) with default `GODEBUG=fips140=on`. `GODEBUG=fips140=only` is Go's strict testing/assessment mode used in CI, and `GODEBUG=fips140=off` disables runtime FIPS mode. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not to an independent FIPS certification of Vulnfrog itself.
 
@@ -148,17 +148,17 @@ These surfaces are pure-Go Apache-2.0 Core features added in `v0.21.0`. They ext
 
 The Kubernetes collector and native OCI scanner are read-only clients. `internal/k8s` runs client-side in the CLI (even when `--hub` evaluates the collected snapshot on the Hub), parses kubeconfig and in-cluster credentials strictly, validates HTTPS URLs, pins DNS and blocks metadata/SSRF targets, and rejects cross-origin credential redirects. Cluster collection relies on opt-in least-privilege RBAC in the Helm chart (`k8sCollector`: `get`/`list` only on pods, namespaces, nodes, services, service accounts, daemonsets, and RBAC objects; no `secrets` access and never the `default` ServiceAccount). `internal/oci` scans Registry v2 endpoints and local OCI layouts or tar archives with pinned HTTPS and SSRF egress, trusted bearer-token auth-realm validation before attaching credentials, credential stripping on cross-origin redirects, tar path normalization against traversal, decompression-bomb ratio/size guards, and bounded whiteout/replacement tracking. OCI archive extraction and package parsing (dpkg, apk, RPM, Go, npm, PyPI) never execute image content.
 
-### SAML 2.0 and SCIM 2.0 (`internal/auth/saml`, `internal/auth/scim`)
+### SCIM 2.0 (`internal/auth/scim`)
 
-SAML 2.0 service-provider support is pure stdlib: a strict XML 1.0 DOM parser, Exclusive C14N canonicalization, RSA/ECDSA XML-DSig verification, and explicit anti-XSW checks (exactly one direct-child Assertion, unique IDs, no encrypted assertions, signed assertion/response verification, destination/recipient/audience/InResponseTo validation) plus XXE and comment-splitting rejection, assertion lifetime caps, clock-skew bounds, and assertion-ID replay protection. SCIM 2.0 (`/scim/v2/...`, RFC 7643/7644) authenticates workspace-scoped bearer tokens (`vf_scim_` prefix) stored only as hashes, enforces role ceilings against workspace RBAC, writes persistent workspace denial tombstones for deprovisioned users to block stale credential reuse, and revokes sessions, OAuth tokens, and API keys atomically in a single SQLite transaction (after deletion, authorized SCIM `POST /scim/v2/Users` reprovisioning creates a new SCIM resource ID while reusing the internal user ID; deactivated resources require reactivation).
+SCIM 2.0 (`/scim/v2/...`, RFC 7643/7644) authenticates workspace-scoped bearer tokens (`vf_scim_` prefix) stored only as hashes, enforces role ceilings against workspace RBAC, writes persistent workspace denial tombstones for deprovisioned users to block stale credential reuse, and revokes sessions, OAuth tokens, and API keys atomically in a single SQLite transaction (after deletion, authorized SCIM `POST /scim/v2/Users` reprovisioning creates a new SCIM resource ID while reusing the internal user ID; deactivated resources require reactivation). Hand-rolled SAML 2.0 support was removed in `v0.23.0`; see the `v0.23.0` section below.
 
-### OCSF export, ticketing, ChatOps, detection, and ingest (`internal/export/ocsf`, `internal/ticketing`, `internal/detection`, `internal/ingest`, `internal/migrate/wazuh`)
+### OCSF export, signed webhooks, events, detection, and ingest (`internal/export/ocsf`, `internal/webhooks`, `internal/detection`, `internal/ingest`, `internal/migrate/wazuh`)
 
-OCSF v1.3.0 export mappers and SIEM/ticketing adapters share the SSRF-pinned egress policy, reject redirects, and cap response sizes. Slack/Teams ChatOps action handlers are API-driven inbound webhook endpoints that verify incoming HMAC signatures, timestamp skew, tenant checks, and replay state rather than outbound signing or CLI subcommands. The custom detection engine is non-Turing-complete and zero-`regexp`: it performs bounded YAML preflight, linear bounded glob matching with work limits, and fixed evaluation budgets for Sigma/Falco imports and backtests. Universal log ingest validates formats and reserved source names, rejects symlinks and non-regular archive components with descriptor-relative `O_NOFOLLOW` opens, and enforces decompression ratio, per-file, and total size guards for Datadog local archive imports. `vulnfrog migrate wazuh` is a read-only planner and rollout artifact generator; it never modifies a Wazuh Manager or target host and requires explicit operator execution of generated rollout scripts.
+OCSF v1.3.0 mappers serialize data for pull exports and signed webhooks. Case links store external references. Webhook requests use the SSRF-pinned egress policy, reject redirects, and cap response sizes. Webhook delivery signs payloads with HMAC-SHA256 (`X-Vulnfrog-Signature` over `X-Vulnfrog-Timestamp` plus body) with a five-minute anti-replay window, validates destination URLs through the shared egress policy, blocks outbound delivery in `airgap_mode: true`, and requires an HTTPS destination when `include_mcp_token: true`. The cursor pull events API is workspace-scoped and airgap-safe. The custom detection engine is non-Turing-complete and zero-`regexp`: it performs bounded YAML preflight, linear bounded glob matching with work limits, and fixed evaluation budgets for Sigma/Falco imports and backtests. Universal log ingest validates formats and reserved source names (`audit`, `ebpf`, `runtime`, and `external_decoy`), supports Syslog, JSON/JSONL, Datadog archives, DNS, and Suricata, rejects symlinks and non-regular archive components with descriptor-relative `O_NOFOLLOW` opens, and enforces decompression ratio, per-file, and total size guards for Datadog local archive imports. `vulnfrog migrate wazuh` is a read-only planner and rollout artifact generator; it never modifies a Wazuh Manager or target host and requires explicit operator execution of generated rollout scripts.
 
 ## v0.22.0 Surface Trust Boundaries
 
-These controls were added in `v0.22.0`. They preserve the read-only agent boundary, the Hub-to-agent command isolation, schema `v25`, exactly 7 direct Go dependencies, and exactly 38 MCP tools.
+These controls were added in `v0.22.0`. The current `v0.23.0` tree preserves the read-only agent boundary, the Hub-to-agent command isolation, schema `v27`, exactly 7 direct Go dependencies, and 36 MCP tools.
 
 ### Evidence Coverage Contract (`internal/models/evidence.go`, `internal/analyzer`, `internal/api`, `internal/cases`)
 
@@ -178,11 +178,31 @@ Running kernel identity is derived from `/proc/sys/kernel/osrelease` (with `unam
 
 ### Shift-left and dual-arch real-kernel gates (`tools/vfvet`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)
 
-CI (`lint-and-fips`) and Release (`test`) run the zero-dependency `tools/vfvet` static invariant checker (8 checks), and standard CI/Release Go tests exercise the fuzz seed corpora and `tools/vfmutate` harness tests (the repository also ships `make test-mutate` and native Go fuzz targets for on-demand adversarial runs). The `ebpf-kernel-gate` job runs on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm` (arm64), executes `TestExtendedOpenatRealKernelGate` under `GODEBUG=fips140=only`, and fails closed on skips or missing anchored pass output. Release binary publication depends on this gate.
+CI (`lint-and-fips`) and Release (`test`) run the zero-dependency `tools/vfvet` static invariant checker (9 checks including `vf-layer-dag`), and standard CI/Release Go tests exercise the fuzz seed corpora and `tools/vfmutate` harness tests (the repository also ships `make test-mutate` and native Go fuzz targets for on-demand adversarial runs). The `ebpf-kernel-gate` job runs on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm` (arm64), executes `TestExtendedOpenatRealKernelGate` under `GODEBUG=fips140=only`, and fails closed on skips or missing anchored pass output. Release binary publication depends on this gate.
+
+## v0.23.0 Surface Trust Boundaries
+
+These changes were made in `v0.23.0`. They preserve the read-only agent boundary, the Hub-to-agent command isolation, schema `v27`, exactly 7 direct Go dependencies, and 36 MCP tools.
+
+### Unified signed webhooks, pull events, and case external links (`internal/webhooks`, `internal/api`, `internal/export/ocsf`)
+
+- **API-first outbound consolidation.** Hardcoded vendor alert channels, legacy external agent wakeup adapters, vendor SIEM push sinks, bidirectional ticketing adapters, and Slack/Teams ChatOps handlers were removed. Core now exposes Unified Signed Webhooks (`/api/v1/webhooks`), the Cursor Pull Events API (`GET /api/v1/events`), pull OCSF export (`GET /api/v1/export/ocsf`), and Generic Case External Links (`/api/v1/cases/{id}/links`). External bridges own provider credentials and protocol logic; core holds only the workspace-scoped webhook destination, optional signing secret, and masked custom headers.
+- **Webhook validation and egress.** Destination URLs use `netutil.DefaultWebhookEgressPolicy` (DNS-pinned egress, metadata/link-local blocks, redirects disabled, environment proxies ignored). Custom headers reject hop-by-hop names and `X-Vulnfrog-*` reserved names. Signing secrets must be at least 16 bytes, are masked on every read, and reused only against an unchanged destination URL. Delivery is blocked in `airgap_mode: true`. Payloads are scrubbed of recognized secrets; prompts render only the six server-controlled placeholders.
+- **Payload formats and signing.** Webhooks send `payload_format: "native" | "compact" | "ocsf"`; `ocsf` reuses the pure OCSF v1.3.0 serializer. Signed deliveries carry `X-Vulnfrog-Signature` (`sha256=<hex>` over `<timestamp>.<body>` with the signing secret), `X-Vulnfrog-Timestamp`, `X-Vulnfrog-Event`, and `X-Vulnfrog-Delivery-ID`; receivers should reject timestamps outside a five-minute skew.
+- **Case-scoped webhook MCP tokens.** `include_mcp_token: true` requires an HTTPS destination URL and mints a 15-minute read-only `vfo_` token bound to one active case, webhook, and delegator. The token is delivered only in `X-Vulnfrog-MCP-Token`, never in the payload body, prompt, stored delivery row, or outbox payload; outbox retries remint a fresh token. Test deliveries never mint tokens. Token access is limited to the bound case summary and evidence resources, denied `tools/call`, cannot switch workspaces, and is revalidated live.
+- **Pull events and case links.** `GET /api/v1/events` is workspace-scoped, permission-filtered per event kind, cursor-based (`after_id`, `limit`, `kind`, `host_id`, `min_severity`, `format=native|ocsf`), and returns `next_after_id` and `has_more`; `GET /api/v1/export/ocsf` requires `compliance:export`. `GET/POST/DELETE /api/v1/cases/{id}/links` validates provider labels, bounded text fields, and `http`/`https` URLs without userinfo; reads require `findings:read`, writes require `cases:link_change`, and links are unique per workspace, case, provider, and external ID.
+
+### Option B authentication: OIDC, OAuth 2.1, and SCIM 2.0 (`internal/auth/oidc.go`, `internal/auth/scim`, `internal/api/oauth.go`)
+
+The hand-rolled SAML 2.0 service provider (`internal/auth/saml/`, `/api/v1/saml/*`, `/auth/saml/*`, `vulnfrog saml`, and its SQLite tables) was removed in pre-1.0 `v0.23.0` to eliminate custom XML DOM, canonicalization, and XML-DSig attack surface. OIDC SSO, OAuth 2.1 (PKCE and Device Flow), SCIM 2.0 provisioning/deprovisioning (`/api/v1/scim/*`, `/scim/v2/*`, `vulnfrog scim`), and RBAC with multi-workspace isolation remain in place unchanged.
+
+### Trimmed compliance, log store, and ingest surfaces
+
+The thin organization compliance catalogs were replaced by crosswalk control tags on the 19 NIST 800-53 controls; CIS Linux benchmarks (`cis_ubuntu`, `cis_rhel`, `cis_debian`), NIST/FedRAMP/STIG/OSCAL 1.1.2, POA&M, CycloneDX 1.6 CBOM, the Fleet Crypto Asset Graph/PQC planner, and signed Continuous Evidence Packs remain. The ClickHouse log-store driver was removed, retaining local Parquet and S3 Parquet. The `otlp`, `cef`, and `leef` ingest parsers were removed, retaining `syslog`, `json`/`jsonl`, `datadog-s3`, `dns`, and `suricata`; `external_decoy` is reserved alongside `audit`, `ebpf`, and `runtime`.
 
 ## Prompt-Injection Defenses and Secret Scrubbing
 
-`ValidatePromptTemplate` in `internal/notification/validation.go` (wrapped by `internal/wakeups/wakeups.go`) permits only 6 trusted, server-controlled placeholders:
+`ValidatePromptTemplate` in `internal/notification/validation.go` (used by unified signed webhooks) permits only 6 trusted, server-controlled placeholders:
 
 - `{{case_id}}`
 - `{{resource_uri}}`
@@ -193,9 +213,9 @@ CI (`lint-and-fips`) and Release (`test`) run the zero-dependency `tools/vfvet` 
 
 Untrusted finding and host fields (`{{title}}`, `{{host}}`, `{{description}}`, `{{remediation_cmd}}`, `{{mcp_token}}`, `{{mcp_url}}`, and so on) are rejected at save time, and delivery falls back to a safe default prompt when a template is invalid.
 
-Wakeup MCP tokens (`auth.MaxWakeupTokenTTL = 15 * time.Minute`) are case-scoped, read-only, non-refreshable, denied `tools/call` and workspace switching, bound to the case resource and evidence URI, and revalidated against live case, wakeup, and delegator state on every request.
+Case-scoped webhook MCP tokens (`auth.MaxWebhookTokenTTL = 15 * time.Minute`) are case-scoped, read-only, non-refreshable, denied `tools/call` and workspace switching, bound to the case resource and evidence URI, and revalidated against live case, webhook, and delegator state on every request. Minting requires an HTTPS webhook destination URL.
 
-Pattern-based secret scrubbing covers process snapshots, eBPF runtime events, alerts, and wakeups. It strips recognized PEM blocks, URL userinfo, HTTP auth headers, and known token prefixes. `retain_process_args: false` is the default and covers process snapshots, while eBPF events can carry scrubbed arguments. Collected security-log messages and sudo command fields (`internal/collectors/logs.go`, `internal/api/logs.go`) are outside that scrubber and can retain secrets through transmission and persistence.
+Pattern-based secret scrubbing covers process snapshots, eBPF runtime events, and outbound signed webhook payloads. It strips recognized PEM blocks, URL userinfo, HTTP auth headers, and known token prefixes. `retain_process_args: false` is the default and covers process snapshots, while eBPF events can carry scrubbed arguments. Collected security-log messages and sudo command fields (`internal/collectors/logs.go`, `internal/api/logs.go`) are outside that scrubber and can retain secrets through transmission and persistence.
 
 ## Egress Inventory, SSRF Policy, and Auth Controls
 
@@ -207,30 +227,26 @@ Pattern-based secret scrubbing covers process snapshots, eBPF runtime events, al
 | `api.osv.dev`, CISA KEV, FIRST EPSS | Yes (Hub) | `airgap_mode: true` (uses signed offline bundles) |
 | ACME certificate issuance and renewal | Optional | TLS configuration mode |
 | OIDC IdP endpoints (discovery, JWKS, token, conditional UserInfo in `internal/auth/oidc.go`) | Optional | OIDC configuration |
-| Configured alert and wakeup webhooks | Optional | Alert/wakeup configuration |
-| Telegram and PagerDuty alert APIs (`internal/alerts/notifiers.go`) | Optional | Alert channel configuration |
-| SMTP relays | Optional | Email alert channel configuration |
-| S3 or ClickHouse log stores | Optional | Log store configuration |
+| Configured unified signed webhooks (`internal/webhooks`) | Optional | Webhook configuration; blocked by `airgap_mode: true` |
+| S3 Parquet log store and S3 outbox uploads (`internal/logstore`) | Optional | Log store configuration |
 | Agent TLS certificate probes (`internal/collectors/tls.go`) | Optional | Configured `tls_endpoints` (agent-only; `tls_paths` reads local certificate files) |
 | Remote Docker CLI contexts | Optional | Local Docker CLI context and agent run flags |
 | Kubernetes API server (`internal/k8s`, client-side CLI collection) | Optional | Configured kubeconfig / in-cluster credentials and `vulnfrog k8s scan` invocation (`--hub` evaluates collected snapshots on the Hub) |
 | OCI registries (`internal/oci`, Registry v2; local layouts/archives skip registry calls but still query OSV unless `--offline`) | Optional | Scan target, `--offline`, `--allow-private-registry`, and configured registry/Docker credentials |
-| OCSF SIEM sinks: Splunk HEC, Microsoft Sentinel, Google SecOps, Datadog, Elastic, Syslog-CEF (`internal/export/ocsf`) | Optional | Sink configuration; delivery only when a sink is enabled and dispatched |
-| Ticketing provider APIs: Jira, GitHub, GitLab, Linear, ServiceNow (`internal/ticketing`; Slack/Teams ChatOps are inbound signed webhooks) | Optional | Integration configuration and enabled sync/dispatch actions |
 | Wazuh Manager API (`vulnfrog migrate wazuh`, read-only agent discovery) | Optional | `migrate wazuh --url/--user`; offline `--export-file` makes no network call |
 
 `bench/egress-proof.sh` is a zero-telemetry verification harness for specific scenarios, not a blanket proof for every configuration. It traces network and process syscalls for an air-gap signed-bundle server flow and a `scan --submit` agent flow with logs, eBPF runtime collection, and TLS probes disabled, and optionally runs the scenario inside a `unshare -rn` network namespace. It fails on non-allowed INET destinations and runs a positive control to confirm detection.
 
 ### SSRF and TLS Policy
 
-Implemented in `internal/netutil/ssrf.go` and `internal/netutil/smtp.go`. Webhooks, wakeups, OIDC, and SMTP use `netutil.DefaultWebhookEgressPolicy`:
+Implemented in `internal/netutil/ssrf.go`. Unified signed webhooks, case-scoped token destinations, and OIDC use `netutil.DefaultWebhookEgressPolicy`:
 
 - DNS resolution, IP pinning, and a post-connect `RemoteAddr` re-check
 - Blocks cloud metadata, VIP, link-local, multicast, broadcast, and unspecified addresses, including IPv4-mapped IPv6 and zone IDs
-- Permits loopback and private/LAN destinations for internal relays and webhooks
+- Permits loopback and private/LAN destinations for internal webhooks and bridges
 - Disables redirects and environment proxies by default
 
-SMTP STARTTLS is mandatory only when `require_starttls` is enabled; otherwise STARTTLS can be opportunistic. Advisory (`internal/analyzer/osv.go`) and log-store (`internal/logstore/clickhouse.go`, S3) clients use separate transports that can honor environment proxies.
+Advisory (`internal/analyzer/osv.go`) and S3 Parquet log-store clients use separate transports that can honor environment proxies.
 
 Independent inbound and outbound TLS 1.2/1.3 floors apply to server, agent, and CLI connections, and `TestInsecureSkipVerifyAllowlist` guards against unallowlisted `InsecureSkipVerify` use. Configured agent `tls_endpoints` probes (`internal/collectors/tls.go`) bypass the outbound TLS minimum-version floor and verify observed certificates separately so they can inspect weak ciphers and certificates; under Go 1.26.12, legacy TLS below 1.2 can only be negotiated when runtime FIPS mode is disabled (`GODEBUG=fips140=off`), because both `fips140=on` and `fips140=only` restrict TLS to 1.2 and 1.3.
 
@@ -243,7 +259,7 @@ Implemented in `internal/api/oauth.go`, `internal/auth/oidc.go`, and `internal/a
 - **Device Flow:** RFC 8628-based flow with explicit approve/deny and session-bound CSRF. The device exchange does not enforce `client_id`.
 - **OIDC SSO:** pure-Go implementation with fail-closed built-in role reconciliation (`ReconcileOIDCUser`).
 - **RBAC:** transactional privilege ceilings (`withImmediateTx`).
-- **Key separation:** Stage 1 HKDF-SHA256 purpose-separated dual readers; writers remain on v1 (`defaultTokenFormatVersion = tokenFormatV1` in `internal/auth/local.go:192`) throughout `v0.22.0`, and v2 writers remain test-gated for a future release.
+- **Key separation:** Stage 1 HKDF-SHA256 purpose-separated dual readers; writers remain on v1 (`defaultTokenFormatVersion = tokenFormatV1` in `internal/auth/local.go:192`) throughout `v0.23.0`, and v2 writers remain test-gated for a future release.
 - **Password hashing:** Argon2id concurrency cap (`argonMaxConcurrent = 8`).
 - **Abuse limits:** configurable tiered rate limiting and atomic pairing quotas.
 
@@ -256,7 +272,7 @@ These threats are intentionally outside Vulnfrog's security claims:
 - **Host-side automated remediation execution.** Remediation is performed outside Vulnfrog via operator or responder SSH, IaC, or other tooling.
 - **Compromised Hub host OS or disk access without external log shipping and off-host audit checkpoint anchoring.** A Hub-level attacker can rewrite local state and chain history if nothing is anchored elsewhere.
 - **L3/L4 network denial of service.**
-- **Arbitrary downstream actions by an external AI responder agent using credentials outside Vulnfrog.** Vulnfrog scopes the wakeup token and scrubs data it sends; it does not control the responder's other tools or credentials.
+- **Arbitrary downstream actions by an external AI responder agent using credentials outside Vulnfrog.** Vulnfrog scopes the webhook MCP token and scrubs data it sends; it does not control the responder's other tools or credentials.
 
 ## Related Documents
 

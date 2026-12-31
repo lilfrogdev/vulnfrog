@@ -45,7 +45,7 @@ func cpTestBuildPack(t *testing.T, signingKeyPEM []byte) ([]byte, compliance.Evi
 	opts := compliance.EvidencePackOptions{
 		WorkspaceID:   "ws-test",
 		Now:           time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
-		Frameworks:    []string{"soc2"},
+		Frameworks:    []string{"cis_ubuntu"},
 		Policy:        models.DefaultPolicy("ws-test"),
 		FrameworkEval: compliance.FrameworkEvalOptions{FindingsVisible: true},
 	}
@@ -71,13 +71,13 @@ func TestCompliancePackFrameworksTableAndJSON(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"frameworks": []compliance.FrameworkInfo{
 				{
-					ID:             "soc2",
-					Name:           "SOC 2",
-					Version:        "2017-2022",
-					ControlCount:   7,
-					AutomatedCount: 1,
-					PartialCount:   5,
-					ManualCount:    1,
+					ID:             "cis_ubuntu",
+					Name:           "CIS Ubuntu Linux 24.04",
+					Version:        "24.04-v1.0.0",
+					ControlCount:   11,
+					AutomatedCount: 8,
+					PartialCount:   1,
+					ManualCount:    2,
 				},
 			},
 		})
@@ -92,7 +92,7 @@ func TestCompliancePackFrameworksTableAndJSON(t *testing.T) {
 	if gotPath != "/api/v1/compliance/frameworks" || gotAuth != "Bearer test-key" {
 		t.Fatalf("request path=%q auth=%q", gotPath, gotAuth)
 	}
-	for _, want := range []string{"ID", "NAME", "VERSION", "CONTROLS", "AUTOMATED", "PARTIAL", "MANUAL", "soc2", "SOC 2", "2017-2022"} {
+	for _, want := range []string{"ID", "NAME", "VERSION", "CONTROLS", "AUTOMATED", "PARTIAL", "MANUAL", "cis_ubuntu", "CIS Ubuntu Linux 24.04", "24.04-v1.0.0"} {
 		requireContains(t, out, want)
 	}
 
@@ -107,7 +107,7 @@ func TestCompliancePackFrameworksTableAndJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
 		t.Fatalf("decode frameworks JSON: %v", err)
 	}
-	if len(decoded.Frameworks) != 1 || decoded.Frameworks[0].ID != "soc2" || decoded.Frameworks[0].ControlCount != 7 {
+	if len(decoded.Frameworks) != 1 || decoded.Frameworks[0].ID != "cis_ubuntu" || decoded.Frameworks[0].ControlCount != 11 {
 		t.Fatalf("decoded frameworks = %+v", decoded.Frameworks)
 	}
 
@@ -118,7 +118,7 @@ func TestCompliancePackFrameworksTableAndJSON(t *testing.T) {
 func TestCompliancePackEvaluateTableAndJSON(t *testing.T) {
 	rate := 50.0
 	eval := compliance.FrameworkEvaluation{
-		Framework:            compliance.FrameworkInfo{ID: "soc2", Name: "SOC 2", Version: "2017-2022"},
+		Framework:            compliance.FrameworkInfo{ID: "cis_ubuntu", Name: "CIS Ubuntu Linux 24.04", Version: "24.04-v1.0.0"},
 		EvaluatedAt:          time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
 		TotalHosts:           3,
 		EligibleHosts:        3,
@@ -130,13 +130,13 @@ func TestCompliancePackEvaluateTableAndJSON(t *testing.T) {
 		AutomatedPassRate:    &rate,
 		Controls: []compliance.FrameworkControlResult{
 			{
-				ControlID:    "CC6.7",
+				ControlID:    "1.5.1",
 				Title:        "Transport encryption",
 				EvidenceMode: compliance.EvidenceModeAutomated,
 				Status:       compliance.FrameworkStatusPass,
 			},
 			{
-				ControlID:          "CC6.1",
+				ControlID:          "1.6.1",
 				Title:              "Logical access",
 				EvidenceMode:       compliance.EvidenceModePartial,
 				Status:             compliance.FrameworkStatusFail,
@@ -149,7 +149,7 @@ func TestCompliancePackEvaluateTableAndJSON(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotTags = r.URL.Query()["tag"]
-		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/compliance/frameworks/soc2" {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/compliance/frameworks/cis_ubuntu" {
 			http.NotFound(w, r)
 			return
 		}
@@ -158,22 +158,22 @@ func TestCompliancePackEvaluateTableAndJSON(t *testing.T) {
 	defer srv.Close()
 
 	h := newCLI(t)
-	code, out, errOut := h.run("compliance", "evaluate", "--framework", "soc2", "--tag", "env=prod",
+	code, out, errOut := h.run("compliance", "evaluate", "--framework", "cis_ubuntu", "--tag", "env=prod",
 		"--url", srv.URL, "--key", "test-key")
 	if code != 0 {
 		t.Fatalf("exit code = %d, stderr: %s", code, errOut)
 	}
-	if gotPath != "/api/v1/compliance/frameworks/soc2" || len(gotTags) != 1 || gotTags[0] != "env=prod" {
+	if gotPath != "/api/v1/compliance/frameworks/cis_ubuntu" || len(gotTags) != 1 || gotTags[0] != "env=prod" {
 		t.Fatalf("request path=%q tags=%v", gotPath, gotTags)
 	}
 	for _, want := range []string{
 		"Framework:", "Version:", "Hosts:", "Controls:", "Automated pass rate: 50.0%",
-		"CONTROL", "MODE", "STATUS", "AUTO", "TITLE", "CC6.7", "Transport encryption", "CC6.1", "fail",
+		"CONTROL", "MODE", "STATUS", "AUTO", "TITLE", "1.5.1", "Transport encryption", "1.6.1", "fail",
 	} {
 		requireContains(t, out, want)
 	}
 
-	code, out, errOut = h.run("compliance", "evaluate", "--framework", "soc2", "--json",
+	code, out, errOut = h.run("compliance", "evaluate", "--framework", "cis_ubuntu", "--json",
 		"--url", srv.URL, "--key", "test-key")
 	if code != 0 {
 		t.Fatalf("json exit code = %d, stderr: %s", code, errOut)
@@ -183,14 +183,14 @@ func TestCompliancePackEvaluateTableAndJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
 		t.Fatalf("decode evaluation JSON: %v", err)
 	}
-	if decoded.Framework.ID != "soc2" || len(decoded.Controls) != 2 || decoded.PassedControls != 1 {
+	if decoded.Framework.ID != "cis_ubuntu" || len(decoded.Controls) != 2 || decoded.PassedControls != 1 {
 		t.Fatalf("decoded evaluation = %+v", decoded)
 	}
 
 	for _, tc := range [][]string{
 		{"compliance", "evaluate", "--url", srv.URL, "--key", "test-key"},
-		{"compliance", "evaluate", "--framework", "soc2", "extra", "--url", srv.URL, "--key", "test-key"},
-		{"compliance", "evaluate", "--framework", "soc2", "--tag", "bad key=x", "--url", srv.URL, "--key", "test-key"},
+		{"compliance", "evaluate", "--framework", "cis_ubuntu", "extra", "--url", srv.URL, "--key", "test-key"},
+		{"compliance", "evaluate", "--framework", "cis_ubuntu", "--tag", "bad key=x", "--url", srv.URL, "--key", "test-key"},
 	} {
 		code, _, _ = h.run(tc...)
 		if code != 2 {
@@ -223,7 +223,7 @@ func TestCompliancePackEvidencePackLocalSigningZeroTrust(t *testing.T) {
 	h := newCLI(t)
 	code, out, errOut := h.run("compliance", "evidence-pack",
 		"--out", outPath,
-		"--frameworks", "soc2, iso27001",
+		"--frameworks", "cis_ubuntu, cis_rhel",
 		"--include-verified",
 		"--tag", "env=prod",
 		"--sign-key", privPath,
@@ -243,7 +243,7 @@ func TestCompliancePackEvidencePackLocalSigningZeroTrust(t *testing.T) {
 	if err := json.Unmarshal(gotBody, &reqBody); err != nil {
 		t.Fatalf("decode request body %q: %v", string(gotBody), err)
 	}
-	if len(reqBody.Frameworks) != 2 || reqBody.Frameworks[0] != "soc2" || reqBody.Frameworks[1] != "iso27001" ||
+	if len(reqBody.Frameworks) != 2 || reqBody.Frameworks[0] != "cis_ubuntu" || reqBody.Frameworks[1] != "cis_rhel" ||
 		len(reqBody.Tags) != 1 || reqBody.Tags[0] != "env=prod" || !reqBody.IncludeVerified {
 		t.Fatalf("request body = %+v", reqBody)
 	}
@@ -312,7 +312,7 @@ func TestCompliancePackEvidencePackUnsignedHub(t *testing.T) {
 	outPath := filepath.Join(t.TempDir(), "evidence.tar.gz")
 	h := newCLI(t)
 	code, out, errOut := h.run("compliance", "evidence-pack",
-		"--out", outPath, "--frameworks", "soc2", "--tag", "env=prod", "--json",
+		"--out", outPath, "--frameworks", "cis_ubuntu", "--tag", "env=prod", "--json",
 		"--url", srv.URL, "--key", "test-key")
 	if code != 0 {
 		t.Fatalf("exit code = %d, stderr: %s", code, errOut)
@@ -345,8 +345,10 @@ func TestCompliancePackEvidencePackUnsignedHub(t *testing.T) {
 
 	before := requests
 	for _, tc := range [][]string{
-		{"compliance", "evidence-pack", "--frameworks", "soc2", "--url", srv.URL, "--key", "test-key"},
+		{"compliance", "evidence-pack", "--frameworks", "cis_ubuntu", "--url", srv.URL, "--key", "test-key"},
 		{"compliance", "evidence-pack", "--out", filepath.Join(t.TempDir(), "x.tar.gz"), "--frameworks", "bogus", "--url", srv.URL, "--key", "test-key"},
+		{"compliance", "evidence-pack", "--out", filepath.Join(t.TempDir(), "x.tar.gz"), "--frameworks", "soc2", "--url", srv.URL, "--key", "test-key"},
+		{"compliance", "evidence-pack", "--out", filepath.Join(t.TempDir(), "x.tar.gz"), "--frameworks", "hipaa", "--url", srv.URL, "--key", "test-key"},
 		{"compliance", "evidence-pack", "--out", filepath.Join(t.TempDir(), "x.tar.gz"), "extra", "--url", srv.URL, "--key", "test-key"},
 		{"compliance", "evidence-pack", "--out", filepath.Join(t.TempDir(), "x.tar.gz"), "--sign-key=", "--url", srv.URL, "--key", "test-key"},
 		{"compliance", "evidence-pack", "--out", filepath.Join(t.TempDir(), "x.tar.gz"), "--source-pubkey=", "--url", srv.URL, "--key", "test-key"},
@@ -377,7 +379,7 @@ func TestCompliancePackEvidencePackHubSignedDownloadMetadata(t *testing.T) {
 	outPath := filepath.Join(t.TempDir(), "evidence.tar.gz")
 	h := newCLI(t)
 	code, out, errOut := h.run("compliance", "evidence-pack",
-		"--out", outPath, "--frameworks", "soc2", "--json",
+		"--out", outPath, "--frameworks", "cis_ubuntu", "--json",
 		"--url", srv.URL, "--key", "test-key")
 	if code != 0 {
 		t.Fatalf("exit code = %d, stderr: %s", code, errOut)

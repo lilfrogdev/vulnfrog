@@ -68,7 +68,7 @@ func (a *cliApp) cmdConfigExport(args []string, g globalFlags) int {
 		return a.errf("workspace %q not found", g.Workspace)
 	}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].ID < targets[j].ID })
-	decl := config.DeclarativeConfig{Workspaces: []config.DeclarativeWorkspace{}, Roles: []config.DeclarativeRole{}, AlertChannels: []config.DeclarativeAlertChannel{}, Wakeups: []config.DeclarativeWakeup{}}
+	decl := config.DeclarativeConfig{Workspaces: []config.DeclarativeWorkspace{}, Roles: []config.DeclarativeRole{}, Webhooks: []config.DeclarativeWebhook{}}
 	anyOK := false
 	for _, ws := range targets {
 		wc, item := c.withWorkspace(ws.ID), config.DeclarativeWorkspace{ID: ws.ID, Name: ws.Name}
@@ -80,13 +80,8 @@ func (a *cliApp) cmdConfigExport(args []string, g globalFlags) int {
 		}); err != nil {
 			return a.errf("%v", err)
 		}
-		if err := exportOne(ctx, &anyOK, "list alert channels", ws.ID, wc.ListAlertChannels, func(list []models.AlertChannel) {
-			decl.AlertChannels = append(decl.AlertChannels, mapSlice(list, declChannelFromModel)...)
-		}); err != nil {
-			return a.errf("%v", err)
-		}
-		if err := exportOne(ctx, &anyOK, "list wakeups", ws.ID, wc.ListWakeups, func(list []models.AgentWakeup) {
-			decl.Wakeups = append(decl.Wakeups, mapSlice(list, declWakeupFromModel)...)
+		if err := exportOne(ctx, &anyOK, "list webhooks", ws.ID, wc.ListWebhooks, func(list []models.Webhook) {
+			decl.Webhooks = append(decl.Webhooks, declWebhooksFromModels(ws.ID, list)...)
 		}); err != nil {
 			return a.errf("%v", err)
 		}
@@ -96,8 +91,7 @@ func (a *cliApp) cmdConfigExport(args []string, g globalFlags) int {
 		return a.errf("no accessible workspace resources")
 	}
 	sortScoped(decl.Roles, func(v config.DeclarativeRole) (string, string) { return v.Workspace, v.Name })
-	sortScoped(decl.AlertChannels, func(v config.DeclarativeAlertChannel) (string, string) { return v.Workspace, v.Name })
-	sortScoped(decl.Wakeups, func(v config.DeclarativeWakeup) (string, string) { return v.Workspace, v.Name })
+	sortScoped(decl.Webhooks, func(v config.DeclarativeWebhook) (string, string) { return v.Workspace, v.Name })
 	data, err := yaml.Marshal(decl)
 	if g.JSON {
 		data, err = json.MarshalIndent(decl, "", "  ")
@@ -150,9 +144,9 @@ func (a *cliApp) cmdConfigValidate(args []string, g globalFlags) int {
 		return a.usagef("config validate: %v", err)
 	}
 	if g.JSON {
-		return a.emitJSON(map[string]any{"valid": true, "workspaces": len(decl.Workspaces), "roles": len(decl.Roles), "alert_channels": len(decl.AlertChannels), "wakeups": len(decl.Wakeups)}, "encode config validation")
+		return a.emitJSON(map[string]any{"valid": true, "workspaces": len(decl.Workspaces), "roles": len(decl.Roles), "webhooks": len(decl.Webhooks)}, "encode config validation")
 	}
-	fmt.Fprintf(a.stdout, "valid: %d workspaces, %d roles, %d alert channels, %d wakeups\n", len(decl.Workspaces), len(decl.Roles), len(decl.AlertChannels), len(decl.Wakeups))
+	fmt.Fprintf(a.stdout, "valid: %d workspaces, %d roles, %d webhooks\n", len(decl.Workspaces), len(decl.Roles), len(decl.Webhooks))
 	return 0
 }
 func (a *cliApp) cmdConfigApply(args []string, g globalFlags) int {

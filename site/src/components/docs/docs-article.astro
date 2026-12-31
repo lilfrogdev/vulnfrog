@@ -25,7 +25,7 @@ function formatProse(html: string) {
       const anchor = `<a class="docs-heading-anchor" href="#${id}" aria-label="Link to section">#</a>`;
       return `${start}${formatDocHeading(text)}${anchor}${end}`;
     })
-    .replaceAll("\u2014", "–");
+    .replaceAll("\u2014", "-");
 }
 ---
 

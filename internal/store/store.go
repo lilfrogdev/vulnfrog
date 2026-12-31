@@ -3,8 +3,6 @@ package store
 import (
 	"context"
 	"crypto/ecdsa"
-	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"time"
 
@@ -22,8 +20,7 @@ var (
 
 	ErrAuditWorkspaceNotFound = errors.New("audit workspace not found")
 
-	ErrForbidden              = errors.New("forbidden")
-	ErrWakeupDelegationDenied = errors.New("wakeup token delegation denied")
+	ErrForbidden = errors.New("forbidden")
 
 	ErrAlreadyInitialized        = errors.New("already initialized")
 	ErrOIDCUserNotProvisioned    = errors.New("oidc user not provisioned")
@@ -168,39 +165,6 @@ type RolePatch struct {
 	Permissions *[]string
 }
 
-type WakeupTokenMintParams struct {
-	WorkspaceID         string
-	WakeupID            string
-	ExpectedUpdatedAt   time.Time
-	ExpectedURL         string
-	CaseID              string
-	ExpectedCaseVersion int64
-	TriggerFindingID    string
-	TriggerEvent        string
-	Resource            string
-	Token               models.OAuthToken
-	Now                 time.Time
-	NowFunc             func() time.Time
-}
-
-func ComputeWakeupBindingHash(workspaceID, wakeupID, wakeupUpdatedAt, destinationURL, delegatorType, delegatorUserID, delegatorKeyID, caseID, resource string) []byte {
-	parts := []string{workspaceID, wakeupID, wakeupUpdatedAt, destinationURL, delegatorType, delegatorUserID, delegatorKeyID, caseID, resource}
-	total := len("vulnfrog.wakeup-binding.v1\x00")
-	for _, p := range parts {
-		total += 4 + len(p)
-	}
-	buf := make([]byte, 0, total)
-	buf = append(buf, "vulnfrog.wakeup-binding.v1\x00"...)
-	for _, p := range parts {
-		buf = binary.BigEndian.AppendUint32(buf, uint32(len(p)))
-		buf = append(buf, p...)
-	}
-	sum := sha256.Sum256(buf)
-	out := make([]byte, 32)
-	copy(out, sum[:])
-	return out
-}
-
 type PendingCaseHost = models.HostCaseState
 
 type HistoryRetentionOptions struct {
@@ -313,17 +277,6 @@ type CaseLifecycleTransitionParams struct {
 	NowMs                  int64
 	OutboxItems            []models.DeliveryOutboxItem
 	BuildChannelOutboxItem func(c models.Case, channelID string) *models.DeliveryOutboxItem
-}
-
-type CompleteCaseAlertDeliveryParams struct {
-	WorkspaceID             string
-	CaseID                  string
-	ChannelID               string
-	Action                  string
-	DedupKey                string
-	NowMs                   int64
-	ReconciledAckOutbox     *models.DeliveryOutboxItem
-	ReconciledResolveOutbox *models.DeliveryOutboxItem
 }
 
 // OIDCReconcileParams describes one atomic OIDC identity and membership reconciliation.
@@ -479,6 +432,8 @@ type Store interface {
 	OutboxStore
 	GovernanceStore
 	EnterpriseStore
+	WebhookStore
+	CaseLinkStore
 
 	GetDBStats(ctx context.Context) (DBStats, error)
 	Close() error
@@ -598,6 +553,7 @@ type FindingsStore interface {
 
 	// Durable Finding Signals
 	SignalReader
+	ListWorkspaceSignals(ctx context.Context, q WorkspaceSignalQuery) (WorkspaceSignalPage, error)
 }
 
 type CaseStore interface {
@@ -629,8 +585,6 @@ type CaseStore interface {
 	UpdateCaseDeliveryState(ctx context.Context, workspaceID, caseID, channelID string, state models.CaseChannelDeliveryState) error
 	SetCaseChannelDesiredAction(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64) (models.CaseChannelDeliveryState, error)
 	SetCaseChannelDesiredActionWithOutbox(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64, item *models.DeliveryOutboxItem) (models.CaseChannelDeliveryState, error)
-	CompleteCaseAlertDelivery(ctx context.Context, params CompleteCaseAlertDeliveryParams) (models.CaseChannelDeliveryState, error)
-	CancelPendingCaseAlertTriggerFenced(ctx context.Context, workspaceID, caseID, channelID, expectedDedupKey, itemID string, expectedAttempts int, now time.Time) (bool, error)
 	CommitCaseVerification(ctx context.Context, params CommitCaseVerificationParams) (*CommitCaseVerificationResult, error)
 	ListCaseProofs(ctx context.Context, workspaceID, caseID string) ([]models.CaseProof, error)
 	ListWorkspaceVerifiedProofs(ctx context.Context, workspaceID string, limit int) ([]models.CaseProof, error)
@@ -643,10 +597,7 @@ type CaseStore interface {
 	GetMaintenanceWindow(ctx context.Context, workspaceID, windowID string) (*models.MaintenanceWindow, error)
 	CancelMaintenanceWindow(ctx context.Context, workspaceID, windowID string, cancelledAt time.Time) error
 	ListActiveMaintenanceWindows(ctx context.Context, workspaceID string, at time.Time) ([]models.MaintenanceWindow, error)
-	RecordAlertChannelStorm(ctx context.Context, workspaceID, channelID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (paused bool, justPaused bool, state models.StormState, err error)
-	RecordWakeupStorm(ctx context.Context, workspaceID, wakeupID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (paused bool, justPaused bool, state models.StormState, err error)
 	RevokeCaseOAuthTokens(ctx context.Context, workspaceID, caseID string, revokedAt time.Time) error
-	RevalidateCaseWakeupToken(ctx context.Context, tok models.OAuthToken, now time.Time) error
 }
 
 type AuthRBACStore interface {
@@ -764,27 +715,6 @@ type AuthRBACStore interface {
 }
 
 type OutboxStore interface {
-	// Alert Channels & Events
-	UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error
-	GetAlertChannel(ctx context.Context, workspaceID, channelID string) (*models.AlertChannel, error)
-	ListAlertChannels(ctx context.Context, workspaceID string) ([]models.AlertChannel, error)
-	DeleteAlertChannel(ctx context.Context, workspaceID, channelID string) error
-	CreateAlertEvent(ctx context.Context, ev models.AlertEvent) error
-	ListAlertEvents(ctx context.Context, workspaceID string, limit int) ([]models.AlertEvent, error)
-	GetLastAlertSentAt(ctx context.Context, workspaceID, channelID, fingerprint string) (*time.Time, error)
-
-	// External Agent Wakeups
-	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error
-	UpsertAgentWakeupIfAuthorized(ctx context.Context, wakeup models.AgentWakeup, allowTokenWakeup bool) error
-	MintWakeupOAuthTokenAtomic(ctx context.Context, params WakeupTokenMintParams) error
-	GetAgentWakeup(ctx context.Context, workspaceID, wakeupID string) (*models.AgentWakeup, error)
-	ListAgentWakeups(ctx context.Context, workspaceID string) ([]models.AgentWakeup, error)
-	DeleteAgentWakeup(ctx context.Context, workspaceID, wakeupID string) error
-	CreateWakeupEvent(ctx context.Context, ev models.WakeupEvent) error
-	ListWakeupEvents(ctx context.Context, workspaceID string, limit int) ([]models.WakeupEvent, error)
-	GetLastWakeupSentAt(ctx context.Context, workspaceID, wakeupID, fingerprint string) (*time.Time, error)
-	CountWakeupEventsSince(ctx context.Context, workspaceID, wakeupID string, since time.Time) (int, error)
-
 	// Delivery Outbox
 	EnqueueDelivery(ctx context.Context, item models.DeliveryOutboxItem) (bool, error)
 	ClaimPendingDeliveries(ctx context.Context, now time.Time, leaseDuration time.Duration, limit int) ([]models.DeliveryOutboxItem, error)

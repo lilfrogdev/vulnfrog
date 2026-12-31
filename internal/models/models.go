@@ -728,46 +728,6 @@ type DriftEvent struct {
 	CreatedAt      time.Time      `json:"created_at"`
 }
 
-type AlertChannelType string
-
-const (
-	AlertChannelDiscord   AlertChannelType = "discord"
-	AlertChannelSlack     AlertChannelType = "slack"
-	AlertChannelTelegram  AlertChannelType = "telegram"
-	AlertChannelEmail     AlertChannelType = "email"
-	AlertChannelPagerDuty AlertChannelType = "pagerduty"
-	AlertChannelWebhook   AlertChannelType = "webhook"
-)
-
-type AlertChannel struct {
-	RouteOptions    `yaml:",inline"`
-	ID              string            `json:"id"`
-	WorkspaceID     string            `json:"workspace_id"`
-	Name            string            `json:"name"`
-	Type            AlertChannelType  `json:"type"`
-	Enabled         bool              `json:"enabled"`
-	MinSeverity     Severity          `json:"min_severity"`
-	CooldownMinutes *int              `json:"cooldown_minutes,omitempty" yaml:"cooldown_minutes,omitempty"`
-	Config          map[string]string `json:"config"`
-	CreatedAt       time.Time         `json:"created_at"`
-	UpdatedAt       time.Time         `json:"updated_at"`
-}
-
-type AlertEvent struct {
-	ID          string    `json:"id"`
-	WorkspaceID string    `json:"workspace_id"`
-	ChannelID   string    `json:"channel_id"`
-	ChannelName string    `json:"channel_name,omitempty"`
-	HostID      string    `json:"host_id,omitempty"`
-	Hostname    string    `json:"hostname,omitempty"`
-	Fingerprint string    `json:"fingerprint"`
-	Severity    Severity  `json:"severity"`
-	Title       string    `json:"title"`
-	Status      string    `json:"status"`
-	Error       string    `json:"error,omitempty"`
-	SentAt      time.Time `json:"sent_at"`
-}
-
 type APIKey struct {
 	ID          string     `json:"id"`
 	WorkspaceID string     `json:"workspace_id"`
@@ -1358,59 +1318,6 @@ type HostPairing struct {
 	UpdatedAt     time.Time         `json:"updated_at"`
 }
 
-type WakeupTargetType string
-
-const (
-	WakeupTargetOpenClaw     WakeupTargetType = "openclaw"
-	WakeupTargetHermes       WakeupTargetType = "hermes"
-	WakeupTargetAgentWebhook WakeupTargetType = "agent_webhook"
-)
-
-const (
-	WakeupEventRuntimeDetection = "runtime_detection"
-	WakeupEventAttackPath       = "attack_path"
-	WakeupEventFIMChange        = "fim_change"
-	WakeupEventKEVCVE           = "kev_cve"
-	WakeupEventKEVPromoted      = "kev_promoted"
-	WakeupEventEPSSSpike        = "epss_spike"
-	WakeupEventFindingOpened    = "finding_opened"
-)
-
-const (
-	WakeupRepeatCooldown = "cooldown"
-	WakeupRepeatOnce     = "once"
-)
-
-type AgentWakeup struct {
-	RouteOptions    `yaml:",inline"`
-	ID              string            `json:"id"`
-	WorkspaceID     string            `json:"workspace_id"`
-	Name            string            `json:"name"`
-	TargetType      WakeupTargetType  `json:"target_type"`
-	Enabled         bool              `json:"enabled"`
-	MinSeverity     Severity          `json:"min_severity"`
-	Events          []string          `json:"events"`
-	CooldownMinutes int               `json:"cooldown_minutes"`
-	MaxPerHour      int               `json:"max_per_hour"`
-	IncludeMCPToken bool              `json:"include_mcp_token"`
-	RepeatMode      string            `json:"repeat_mode"`
-	Config          map[string]string `json:"config"`
-	CreatedAt       time.Time         `json:"created_at"`
-	UpdatedAt       time.Time         `json:"updated_at"`
-
-	DelegatedByUserID string   `json:"-"`
-	DelegatedByType   string   `json:"-"`
-	DelegatedByKeyID  string   `json:"-"`
-	DelegatedPerms    []string `json:"-"`
-}
-
-const (
-	WakeupDelegatorSession     = "session"
-	WakeupDelegatorAPIKey      = "api_key"
-	WakeupDelegatorOAuth       = "oauth"
-	WakeupDelegatorDeclarative = "declarative"
-)
-
 type AuthSession struct {
 	ID             string     `json:"id"`
 	UserID         string     `json:"user_id"`
@@ -1419,24 +1326,6 @@ type AuthSession struct {
 	CreatedAt      time.Time  `json:"created_at"`
 	ExpiresAt      time.Time  `json:"expires_at"`
 	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
-}
-
-type WakeupEvent struct {
-	ID           string    `json:"id"`
-	WorkspaceID  string    `json:"workspace_id"`
-	WakeupID     string    `json:"wakeup_id"`
-	WakeupName   string    `json:"wakeup_name,omitempty"`
-	HostID       string    `json:"host_id,omitempty"`
-	Hostname     string    `json:"hostname,omitempty"`
-	TriggerEvent string    `json:"trigger_event"`
-	Fingerprint  string    `json:"fingerprint"`
-	Severity     Severity  `json:"severity"`
-	Title        string    `json:"title"`
-	Status       string    `json:"status"`
-	HTTPStatus   int       `json:"http_status,omitempty"`
-	ResponseID   string    `json:"response_id,omitempty"`
-	Error        string    `json:"error,omitempty"`
-	SentAt       time.Time `json:"sent_at"`
 }
 
 type CryptoEndpointSummary struct {
@@ -1640,9 +1529,7 @@ type AnalysisJob struct {
 }
 
 const (
-	DeliveryKindAlert  = "alert"
-	DeliveryKindWakeup = "wakeup"
-	DeliveryKindAudit  = "audit"
+	DeliveryKindAudit = "audit"
 
 	DeliveryStatusPending    = "pending"
 	DeliveryStatusLeased     = "leased"

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -73,75 +72,6 @@ func parseCategoryFlags(values []string) ([]models.FindingCategory, error) {
 	return notification.ValidateCategories(cats)
 }
 
-type routeFlagValues struct {
-	hostTags, categories           stringListFlag
-	clearHostTags, clearCategories *bool
-	timeout, payloadMode           *string
-}
-
-func (r *routeFlagValues) register(fs *flag.FlagSet) {
-	fs.Var(&r.hostTags, "host-tag", "route by host tag KEY[=VALUE] (repeatable)")
-	fs.Var(&r.categories, "category", "route by finding category (repeatable)")
-	r.clearHostTags = fs.Bool("clear-host-tags", false, "clear host tag routing")
-	r.clearCategories = fs.Bool("clear-categories", false, "clear category routing")
-	r.timeout = fs.String("timeout", "", "notification timeout duration (e.g. 15s)")
-	r.payloadMode = fs.String("payload-mode", "", "payload mode (standard or compact)")
-}
-func (r *routeFlagValues) parse(visited map[string]bool) (hostTags *map[string]string, categories *[]models.FindingCategory, timeoutSec *int, payloadMode *string, err error) {
-	if (visited["host-tag"] && *r.clearHostTags) || (visited["category"] && *r.clearCategories) {
-		return nil, nil, nil, nil, errors.New("route selection and clear flags are mutually exclusive")
-	}
-	if *r.clearHostTags {
-		hostTags = &map[string]string{}
-	} else if visited["host-tag"] {
-		var tags map[string]string
-		if tags, err = parseHostTagFlags(r.hostTags); err != nil {
-			return nil, nil, nil, nil, err
-		}
-		hostTags = &tags
-	}
-	if *r.clearCategories {
-		categories = &[]models.FindingCategory{}
-	} else if visited["category"] {
-		var cats []models.FindingCategory
-		if cats, err = parseCategoryFlags(r.categories); err != nil {
-			return nil, nil, nil, nil, err
-		}
-		categories = &cats
-	}
-	if visited["timeout"] {
-		var v int
-		if v, err = parseWholeSecondsDuration("--timeout", *r.timeout, notification.MinTimeoutSeconds, notification.MaxTimeoutSeconds); err != nil {
-			return nil, nil, nil, nil, err
-		}
-		timeoutSec = &v
-	}
-	if visited["payload-mode"] {
-		mode := strings.ToLower(strings.TrimSpace(*r.payloadMode))
-		payloadMode = &mode
-	}
-	return hostTags, categories, timeoutSec, payloadMode, nil
-}
-func validateRouteFlags(channelType string, wakeup bool, hostTags *map[string]string, categories *[]models.FindingCategory, timeoutSec *int, payloadMode *string) error {
-	opts := models.RouteOptions{TimeoutSeconds: timeoutSec}
-	if hostTags != nil {
-		opts.HostTags = *hostTags
-	}
-	if categories != nil {
-		opts.Categories = *categories
-	}
-	if payloadMode != nil {
-		opts.PayloadMode = *payloadMode
-	}
-	switch {
-	case !wakeup && channelType != "":
-		return notification.ValidateAlertRouteOptions(models.AlertChannelType(channelType), &opts)
-	case wakeup && validWakeupTargetType(channelType):
-		return notification.ValidateWakeupRouteOptions(models.WakeupTargetType(channelType), &opts)
-	default:
-		return notification.ValidateRouteOptions(&opts)
-	}
-}
 func printRouteOptions(w io.Writer, labelWidth int, opts models.RouteOptions) {
 	printLine := func(label, val string) { fmt.Fprintf(w, "  %-*s%s\n", labelWidth, label, val) }
 	if len(opts.HostTags) > 0 {

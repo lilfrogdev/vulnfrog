@@ -735,7 +735,7 @@ func (s *Server) handleIngestSnapshotWithRefsMode(w http.ResponseWriter, r *http
 		}
 	}
 	committedHost = s.autoResolveStaleSSHBruteforce(ctx, p.WorkspaceID, committedHost, snap, commitNow)
-	s.afterFindingsPersisted(ctx, p.WorkspaceID, committedHost, persisted, analysis.policy, r, false)
+	s.afterFindingsPersisted(ctx, p.WorkspaceID, committedHost, persisted, false)
 
 	resp := map[string]any{
 		"snapshot_id":    snap.ID,
@@ -772,7 +772,6 @@ func snapshotInventoryRefsResponse(facts models.SnapshotFacts) (*models.Snapshot
 type snapshotAnalysis struct {
 	res             analyzer.AnalysisResult
 	rawRes          analyzer.AnalysisResult
-	policy          *models.Policy
 	osvFailed       bool
 	osvRecorded     bool
 	knownSupFPs     map[string]struct{}
@@ -995,7 +994,6 @@ func (s *Server) analyzeSnapshot(
 	}
 	analysis := &snapshotAnalysis{
 		rawRes:          rawRes,
-		policy:          policy,
 		osvFailed:       osvFailed,
 		osvRecorded:     osvRecorded,
 		nextEvidenceExp: earliestSnapshotEvidenceExpiry(&snap, now),
@@ -2331,7 +2329,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	}
 	committedHost = s.autoResolveStaleSSHBruteforce(ctx, job.WorkspaceID, committedHost, *snap, commitNow)
 	complete("completed")
-	s.afterFindingsPersistedWithBaseURL(ctx, job.WorkspaceID, committedHost, persisted, analysis.policy, job.BaseURL, false)
+	s.afterFindingsPersisted(ctx, job.WorkspaceID, committedHost, persisted, false)
 }
 
 func snapshotRequiresEvidenceAuthority(facts models.SnapshotFacts) bool {

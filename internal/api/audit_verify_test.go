@@ -21,7 +21,6 @@ import (
 
 	"github.com/parquet-go/parquet-go"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -229,7 +228,6 @@ func newAuditVerifyEnvWithLogDir(t *testing.T) (*testEnv, string) {
 		Store:              st,
 		Auth:               a,
 		Analyzer:           analyzer.New(nil),
-		Alerts:             alerts.NewRouter(st, nil),
 		BaseURL:            "http://hub.test",
 		LogStore:           logStore,
 		DisableRateLimit:   true,
@@ -569,7 +567,6 @@ func newAuditFaultEnv(t *testing.T, logs logstore.LogStore) (*testEnv, *api.Serv
 		Store:                wrapped,
 		Auth:                 a,
 		Analyzer:             analyzer.New(nil),
-		Alerts:               alerts.NewRouter(st, nil),
 		BaseURL:              "http://hub.test",
 		LogStore:             logs,
 		DisableRateLimit:     true,
@@ -909,7 +906,6 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 		Store:                st,
 		Auth:                 a,
 		Analyzer:             analyzer.New(nil),
-		Alerts:               alerts.NewRouter(st, nil),
 		BaseURL:              "http://hub.test",
 		DisableRateLimit:     true,
 		AllowHTTPBootstrap:   true,
@@ -932,10 +928,10 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 
 	now := time.Now().UTC()
 	if _, err := st.EnqueueDelivery(context.Background(), models.DeliveryOutboxItem{
-		ID:            "dlv_alert_still_runs",
+		ID:            "dlv_webhook_still_runs",
 		WorkspaceID:   models.DefaultWorkspaceID,
-		Kind:          models.DeliveryKindAlert,
-		DedupeKey:     "alert:test-nil-logstore",
+		Kind:          models.DeliveryKindWebhook,
+		DedupeKey:     "webhook:test-nil-logstore",
 		PayloadJSON:   `{}`,
 		Status:        models.DeliveryStatusPending,
 		MaxAttempts:   3,
@@ -943,7 +939,7 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}); err != nil {
-		t.Fatalf("EnqueueDelivery alert: %v", err)
+		t.Fatalf("EnqueueDelivery webhook: %v", err)
 	}
 
 	expireOutbox := func() {
@@ -961,7 +957,7 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 
 	expireOutbox()
 	if processed := nilServer.ProcessDeliveryOutboxOnce(context.Background()); processed != 1 {
-		t.Fatalf("first ProcessDeliveryOutboxOnce = %d, want 1 (alert only)", processed)
+		t.Fatalf("first ProcessDeliveryOutboxOnce = %d, want 1 (webhook only)", processed)
 	}
 	for i := 0; i < 6; i++ {
 		expireOutbox()
@@ -984,12 +980,12 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 	if auditStatus != models.DeliveryStatusLeased || auditAttempts != 1 {
 		t.Fatalf("deferred audit row = (status=%q, attempts=%d), want (leased, 1)", auditStatus, auditAttempts)
 	}
-	var alertAttempts int
-	if err := db.QueryRow(`SELECT attempts FROM delivery_outbox WHERE id = 'dlv_alert_still_runs'`).Scan(&alertAttempts); err != nil {
-		t.Fatalf("query alert outbox row: %v", err)
+	var webhookAttempts int
+	if err := db.QueryRow(`SELECT attempts FROM delivery_outbox WHERE id = 'dlv_webhook_still_runs'`).Scan(&webhookAttempts); err != nil {
+		t.Fatalf("query webhook outbox row: %v", err)
 	}
-	if alertAttempts < 1 {
-		t.Fatalf("alert outbox attempts = %d, want >= 1", alertAttempts)
+	if webhookAttempts < 1 {
+		t.Fatalf("webhook outbox attempts = %d, want >= 1", webhookAttempts)
 	}
 
 	parquetStore, err := logstore.NewParquetStore(t.TempDir())
@@ -1000,7 +996,6 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 		Store:                st,
 		Auth:                 a,
 		Analyzer:             analyzer.New(nil),
-		Alerts:               alerts.NewRouter(st, nil),
 		LogStore:             parquetStore,
 		BaseURL:              "http://hub.test",
 		DisableRateLimit:     true,

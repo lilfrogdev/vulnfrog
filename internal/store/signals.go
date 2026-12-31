@@ -35,6 +35,7 @@ const (
 )
 
 type SignalRecord struct {
+	RowID        int64
 	WorkspaceID  string
 	Kind         string
 	Seq          int64
@@ -46,6 +47,21 @@ type SignalRecord struct {
 	SeverityRank int
 	RuleID       string
 	ChangeKind   string
+}
+
+type WorkspaceSignalQuery struct {
+	WorkspaceID     string
+	AfterID         string
+	Kinds           []string
+	HostID          string
+	MinSeverityRank int
+	Limit           int
+}
+
+type WorkspaceSignalPage struct {
+	Records     []SignalRecord
+	NextAfterID string
+	HasMore     bool
 }
 
 type SignalNotification struct {

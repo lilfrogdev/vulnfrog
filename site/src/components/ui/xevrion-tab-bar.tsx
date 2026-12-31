@@ -1,4 +1,4 @@
-// Tab bar — xevrion ui-lab (https://github.com/xevrion/ui-lab). MIT License, Copyright (c) 2026 Yash Bavadiya.
+// Tab bar - xevrion ui-lab (https://github.com/xevrion/ui-lab). MIT License, Copyright (c) 2026 Yash Bavadiya.
 // Adapted: imports from framer-motion (the same API as `motion/react`, already installed here), and
 // its hydration-safe useReducedMotion now lives in lib/use-media-query.ts. The demo phone and its
 // screens were dropped: components/alert-phone.tsx builds the phone on this tab bar instead.

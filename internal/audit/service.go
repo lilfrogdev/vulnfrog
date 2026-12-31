@@ -290,11 +290,7 @@ func (s *Service) PruneLogs(ctx context.Context, retentionDays int) (int, error)
 	maxDays := int(now.Sub(time.Unix(0, 0).UTC()) / (24 * time.Hour))
 	cutoff := time.Unix(0, 0).UTC()
 	if retentionDays < maxDays {
-		if s.logStore.Driver() == logstore.DriverClickHouse {
-			cutoff = now.AddDate(0, 0, -retentionDays).Truncate(time.Millisecond)
-		} else {
-			cutoff = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -retentionDays)
-		}
+		cutoff = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -retentionDays)
 	}
 
 	var workspaces []string

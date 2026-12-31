@@ -23,7 +23,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 func fixtureHash(seed string) []byte {
@@ -168,18 +167,17 @@ func seedCasesWithFindings(t *testing.T, st store.Store, workspaceID, hostID str
 	}
 }
 
-func mintCaseTokenForTest(t *testing.T, st store.Store, a *auth.LocalAdminAuth, workspaceID, caseID, wakeupID, resource, delegatorType, delegatorUserID, delegatorKeyID string) string {
+func mintCaseTokenForTest(t *testing.T, st store.Store, a *auth.LocalAdminAuth, workspaceID, caseID, webhookID, resource, delegatorType, delegatorUserID, delegatorKeyID string) string {
 	t.Helper()
 	ctx := context.Background()
-	w := models.AgentWakeup{
-		ID:                wakeupID,
+	w := models.Webhook{
+		ID:                webhookID,
 		WorkspaceID:       workspaceID,
-		Name:              wakeupID,
-		TargetType:        models.WakeupTargetAgentWebhook,
+		Name:              webhookID,
 		Enabled:           true,
 		MinSeverity:       models.SeverityHigh,
-		Events:            []string{models.WakeupEventFindingOpened},
-		Config:            map[string]string{"url": "https://agent.example/hook"},
+		Events:            []string{models.WebhookEventCaseOpened},
+		URL:               "https://agent.example/hook",
 		IncludeMCPToken:   true,
 		DelegatedByType:   delegatorType,
 		DelegatedByUserID: delegatorUserID,
@@ -187,12 +185,12 @@ func mintCaseTokenForTest(t *testing.T, st store.Store, a *auth.LocalAdminAuth, 
 		DelegatedPerms:    models.ReadOnlyPermissions(),
 		UpdatedAt:         time.Now().UTC(),
 	}
-	if err := st.UpsertAgentWakeup(ctx, w); err != nil {
-		t.Fatalf("UpsertAgentWakeup: %v", err)
+	if err := st.UpsertWebhook(ctx, w); err != nil {
+		t.Fatalf("UpsertWebhook: %v", err)
 	}
-	stored, err := st.GetAgentWakeup(ctx, workspaceID, wakeupID)
+	stored, err := st.GetWebhook(ctx, workspaceID, webhookID)
 	if err != nil {
-		t.Fatalf("GetAgentWakeup: %v", err)
+		t.Fatalf("GetWebhook: %v", err)
 	}
 	c, err := st.GetCase(ctx, workspaceID, caseID)
 	if err != nil {
@@ -208,9 +206,9 @@ func mintCaseTokenForTest(t *testing.T, st store.Store, a *auth.LocalAdminAuth, 
 	if resource == "" {
 		resource = "https://vulnfrog.test/mcp"
 	}
-	raw, _, err := a.MintCaseWakeupMCPToken(ctx, workspaceID, *stored, caseID, c.Version, findings[0].FindingID, models.WakeupEventFindingOpened, resource, time.Minute)
+	raw, _, err := a.MintCaseWebhookMCPToken(ctx, workspaceID, *stored, caseID, c.Version, findings[0].FindingID, models.WebhookEventCaseOpened, resource, time.Minute)
 	if err != nil {
-		t.Fatalf("MintCaseWakeupMCPToken: %v", err)
+		t.Fatalf("MintCaseWebhookMCPToken: %v", err)
 	}
 	return raw
 }
@@ -459,7 +457,7 @@ func TestCaseBoundTokenResourceSecurity(t *testing.T) {
 		"case_a": {{ID: "fnd_a", Category: models.CategoryExposure}},
 		"case_b": {{ID: "fnd_b", Category: models.CategoryExposure}},
 	})
-	token := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_a", "wkp_case_a", "", models.WakeupDelegatorDeclarative, "", "")
+	token := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_a", "whk_case_a", "", models.WebhookDelegatorDeclarative, "", "")
 
 	legacyInit := evResultMap(t, evRequest(t, s, token, "initialize", nil, nil))
 	legacyCaps := asMap(t, legacyInit["capabilities"])
@@ -601,9 +599,9 @@ func TestCaseBoundTokenResourceSecurity(t *testing.T) {
 		t.Fatalf("?workspace= with case token status = %d, want 403", queryRec.Code)
 	}
 
-	badResourceToken := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_a", "wkp_case_bad", "https://evil.example/mcp", models.WakeupDelegatorDeclarative, "", "")
+	badResourceToken := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_a", "whk_case_bad", "https://evil.example/mcp", models.WebhookDelegatorDeclarative, "", "")
 	evExpectError(t, evRequest(t, s, badResourceToken, "resources/list", nil, nil), errCodeForbidden, caseTokenForbiddenMessage)
-	endpointToken := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_a", "wkp_case_endpoint", "https://vulnfrog.test/mcp", models.WakeupDelegatorDeclarative, "", "")
+	endpointToken := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_a", "whk_case_endpoint", "https://vulnfrog.test/mcp", models.WebhookDelegatorDeclarative, "", "")
 	if _, rpcErr := decodeResultErr(evRequest(t, s, endpointToken, "resources/list", nil, nil)); rpcErr != nil {
 		t.Fatalf("canonical endpoint resource token rejected: %+v", rpcErr)
 	}
@@ -646,7 +644,7 @@ func TestCaseBoundTokenHostProjectionRestricted(t *testing.T) {
 	if err := st.UpsertHost(ctx, *host); err != nil {
 		t.Fatalf("UpsertHost: %v", err)
 	}
-	token := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_bound", "wkp_bound", "", models.WakeupDelegatorDeclarative, "", "")
+	token := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_bound", "whk_bound", "", models.WebhookDelegatorDeclarative, "", "")
 
 	forbidden := map[string]bool{
 		"tags":                     true,
@@ -710,7 +708,7 @@ func TestCaseBoundTokenRevokedOnDelegatorRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAPIKeyByHash: %v", err)
 	}
-	token := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_revoke", "wkp_revoke", "", models.WakeupDelegatorAPIKey, "", key.ID)
+	token := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_revoke", "whk_revoke", "", models.WebhookDelegatorAPIKey, "", key.ID)
 	if rec := evRequest(t, s, token, "resources/list", nil, nil); rec.Code != http.StatusOK {
 		t.Fatalf("active delegator case token status = %d, body %s", rec.Code, rec.Body.String())
 	}
@@ -1060,13 +1058,9 @@ func TestResourceReadDetailModes(t *testing.T) {
 	}
 }
 
-func TestCaseWakeupDeliveredTokenScopesBothProtocols(t *testing.T) {
+func TestCaseWebhookDeliveredTokenScopesBothProtocols(t *testing.T) {
 	t.Parallel()
 	s, st, a := newTestServer(t)
-	s.wakeups = wakeups.NewDispatcher(st, a, nil)
-	if err := s.wakeups.SetCanonicalBaseURL(s.baseURL); err != nil {
-		t.Fatalf("SetCanonicalBaseURL: %v", err)
-	}
 	ctx := context.Background()
 	ws := models.DefaultWorkspaceID
 	seedCasesWithFindings(t, st, ws, "hst_wake_scopes", []string{"case_wake_a", "case_wake_b"}, map[string][]models.Finding{
@@ -1085,18 +1079,17 @@ func TestCaseWakeupDeliveredTokenScopesBothProtocols(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetFinding: %v", err)
 	}
-	writer := createKey(t, a, "wakeup-delivery-writer", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
-	ts, received, headers := newWakeupTargetWithHeaders(t)
-	if _, text, isErr := callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name":              "case scoped wakeup",
-		"target_type":       "agent_webhook",
+	writer := createKey(t, a, "webhook-delivery-writer", append([]string{models.PermAlertsWrite}, models.ReadOnlyPermissions()...)...)
+	ts, received, headers := newWebhookTargetWithHeaders(t, s)
+	if _, text, isErr := callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"name":              "case scoped webhook",
 		"include_mcp_token": true,
-		"events":            []string{models.WakeupEventFindingOpened},
-		"config":            map[string]string{"url": ts.URL},
+		"events":            []string{models.WebhookEventCaseOpened},
+		"url":               ts.URL,
 	}); isErr {
-		t.Fatalf("upsert_wakeup error: %s", text)
+		t.Fatalf("upsert_webhook error: %s", text)
 	}
-	events := s.wakeups.DispatchCase(ctx, ws, *host, *caseA, findingA, models.WakeupEventFindingOpened, s.baseURL)
+	events := s.webhooks.DispatchCaseEvent(ctx, ws, models.WebhookEventCaseOpened, *host, *caseA, []models.Finding{*findingA}, nil, s.baseURL)
 	if len(events) != 1 || events[0].Status != "sent" {
 		t.Fatalf("DispatchCase events = %+v, want one sent event", events)
 	}
@@ -2216,7 +2209,7 @@ func TestCryptoCBOMResourceProjectionAndCaseTokenDenied(t *testing.T) {
 		t.Fatalf("cbom template missing for authorized principal: %+v", templates)
 	}
 
-	caseToken := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_cbom", "wkp_cbom_case", "", models.WakeupDelegatorDeclarative, "", "")
+	caseToken := mintCaseTokenForTest(t, st, a, models.DefaultWorkspaceID, "case_cbom", "whk_cbom_case", "", models.WebhookDelegatorDeclarative, "", "")
 	evExpectError(t, evRequest(t, s, caseToken, "resources/read",
 		map[string]any{"uri": "vulnfrog://crypto/cbom"}, nil), errCodeForbidden, caseTokenForbiddenMessage)
 }

@@ -917,7 +917,7 @@ func checkAgentDeps(root string) []finding {
 		results = append(results, <-ch)
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].arch < results[j].arch })
-	forbidden := regexp.MustCompile(`modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/saml|auth/scim|api|alerts|wakeups|mcp|compliance|cases|proof|externalscan|k8s|oci|export|ticketing|vex)|cmd/vulnfrog|golang\.org/x/term`)
+	forbidden := regexp.MustCompile(`modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex)|cmd/vulnfrog|golang\.org/x/term`)
 	var findings []finding
 	for _, res := range results {
 		if res.err != nil {
@@ -1142,16 +1142,13 @@ var layerDAGLayers = map[string]int{
 	"internal/cases":             2,
 	"internal/audit":             2,
 	"internal/auth":              2,
-	"internal/auth/saml":         2,
 	"internal/auth/scim":         2,
 	"internal/store":             2,
 	"internal/store/sqlite":      2,
 	"internal/logstore":          2,
 	"internal/export":            2,
 	"internal/export/ocsf":       2,
-	"internal/alerts":            2,
-	"internal/ticketing":         2,
-	"internal/wakeups":           2,
+	"internal/webhooks":          2,
 	"internal/migrate/wazuh":     2,
 	"internal/service":           3,
 	"internal/api":               3,
@@ -1268,7 +1265,7 @@ var secretFieldPattern = regexp.MustCompile(`(?i)(passwordhash|signingsecret|pri
 var secretLogPattern = regexp.MustCompile(`(?i)(secret|token|password|privatekey|cookie|authheader)`)
 
 func checkSecretLeak(root string, _ bool) ([]finding, error) {
-	scopes := []string{"internal/models", "internal/api", "internal/auth", "internal/audit", "internal/alerts"}
+	scopes := []string{"internal/models", "internal/api", "internal/auth", "internal/audit", "internal/webhooks"}
 	var findings []finding
 	err := walkGoFiles(root, scopes, nonTestFiles, func(rel, full string) error {
 		src, err := readSource(full)

@@ -15,7 +15,6 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -45,7 +44,6 @@ func newLogTestEnv(t *testing.T) *logTestEnv {
 		Store:              st,
 		Auth:               a,
 		Analyzer:           analyzer.New(nil),
-		Alerts:             alerts.NewRouter(st, nil),
 		BaseURL:            "http://hub.test",
 		LogStore:           logStore,
 		AllowHTTPBootstrap: true,

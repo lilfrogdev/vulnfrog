@@ -24,7 +24,6 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -183,9 +182,8 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 	}
 	sort.Strings(tables)
 	wantTables := []string{
-		"agent_wakeups", "alert_channels", "alert_events", "analysis_jobs", "api_keys", "auth_sessions",
-		"case_changes", "case_findings", "case_proofs", "cases",
-		"chatops_integrations", "chatops_replay_cache", "chatops_user_links",
+		"analysis_jobs", "api_keys", "auth_sessions",
+		"case_changes", "case_external_links", "case_findings", "case_proofs", "cases",
 		"delivery_outbox", "drift_events", "enrollment_tokens",
 		"findings", "findings_fts", "findings_fts_config", "findings_fts_data", "findings_fts_docsize", "findings_fts_idx",
 		"governance_chain", "governance_chain_dead_letters", "governance_chain_meta", "host_pairings", "host_snapshot_projections", "host_tags", "hosts",
@@ -194,11 +192,9 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 		"mcp_signal_heads", "mcp_signals",
 		"oauth_auth_codes", "oauth_clients", "oauth_device_codes", "oauth_tokens",
 		"policies", "posture_history", "risk_acceptance_coverages", "risk_acceptances",
-		"saml_assertion_replays", "saml_authn_requests", "saml_identities", "saml_providers",
 		"schema_migrations", "scim_group_members", "scim_groups", "scim_tokens", "scim_users", "scim_workspace_denials",
-		"siem_export_sinks", "snapshot_evidence_meta", "snapshot_inventory_blocks", "snapshots", "suppressions",
-		"ticket_integrations", "ticket_links",
-		"users", "wakeup_events", "workspace_invites", "workspace_members", "workspace_roles", "workspaces",
+		"snapshot_evidence_meta", "snapshot_inventory_blocks", "snapshots", "suppressions",
+		"users", "webhook_deliveries", "webhooks", "workspace_invites", "workspace_members", "workspace_roles", "workspaces",
 	}
 	if !reflect.DeepEqual(tables, wantTables) {
 		t.Fatalf("sqlite tables = %v, want %v", tables, wantTables)
@@ -798,7 +794,6 @@ func newRuntimeIngestEnv(t *testing.T) *runtimeIngestEnv {
 		Store:                  faultStore,
 		Auth:                   a,
 		Analyzer:               analyzer.New(nil),
-		Alerts:                 alerts.NewRouter(st, nil),
 		LogStore:               faultLog,
 		BaseURL:                "http://hub.test",
 		DisableRateLimit:       true,

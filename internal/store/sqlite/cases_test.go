@@ -265,34 +265,6 @@ func setupVerifiableCaseFixture(t *testing.T, s *SQLiteStore, ws, hostID, caseID
 	}
 }
 
-func seedWakeupCaseForTest(t *testing.T, s *SQLiteStore, workspaceID, caseID string) {
-	t.Helper()
-	ctx := context.Background()
-	now := time.Now().UTC()
-	nowMs := now.UnixMilli()
-	mustHost(t, s, workspaceID, "host_unused", "unused-host")
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO cases(workspace_id, id, host_id, case_key, episode, kind, target_json, state, severity, version, member_hash, created_ms, updated_ms, last_seen_ms, delivery_state_json)
-		 VALUES(?, ?, 'host_unused', ?, 1, 'fallback', '{}', 'open', 'high', 1, ?, ?, ?, ?, '{}')`,
-		workspaceID, caseID, caseTestHash("case-key-"+workspaceID+"-"+caseID), caseTestHash("member-"+caseID), nowMs, nowMs, nowMs)
-	if err != nil {
-		t.Fatalf("seed wakeup case: %v", err)
-	}
-	if err := insertFinding(ctx, s.db, models.Finding{
-		ID: "fnd_mint", WorkspaceID: workspaceID, HostID: "host_unused", Fingerprint: "fp-mint",
-		RuleID: "rule-mint", Category: models.CategoryCVE, Severity: models.SeverityHigh,
-		Status: models.FindingStatusOpen, Title: "mint finding", FirstSeenAt: now, LastSeenAt: now,
-	}); err != nil {
-		t.Fatalf("seed wakeup finding: %v", err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO case_findings(workspace_id, case_id, finding_id, fingerprint, rule_id, category, target_hash, first_seen_ms, last_seen_ms, active)
-		 VALUES(?, ?, 'fnd_mint', 'fp-mint', 'rule-mint', 'cve', ?, ?, ?, 1)`,
-		workspaceID, caseID, caseTestHash("target-mint"), nowMs, nowMs); err != nil {
-		t.Fatalf("seed wakeup case finding: %v", err)
-	}
-}
-
 func makeCaseForReconcile(ws, hostID, id, key string) models.Case {
 	nowMs := time.Now().UTC().UnixMilli()
 	return models.Case{
@@ -341,8 +313,8 @@ func TestMigrationV19FreshAndUpgrade(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
-		t.Fatalf("fresh schema version = %d (err=%v), want 26", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
+		t.Fatalf("fresh schema version = %d (err=%v), want 27", version, err)
 	}
 	for _, table := range []string{"cases", "case_findings", "case_changes", "case_proofs", "maintenance_windows", "snapshot_evidence_meta"} {
 		var sqlText string
@@ -445,8 +417,8 @@ func TestMigrationV19FreshAndUpgrade(t *testing.T) {
 		t.Fatalf("open upgraded: %v", err)
 	}
 	defer upgraded.Close()
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
-		t.Fatalf("upgraded version = %d (err=%v), want 26", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
+		t.Fatalf("upgraded version = %d (err=%v), want 27", version, err)
 	}
 	legacyTok, err := upgraded.GetOAuthTokenByAccessHash(ctx, "legacy-hash")
 	if err != nil {
@@ -699,7 +671,7 @@ func TestCaseReconciliationLifecycleAndVerification(t *testing.T) {
 			PayloadHash: caseTestHashArray("audit-verify-1"), PayloadJSON: `{"event":"case.verified"}`,
 		},
 		OutboxItems: []models.DeliveryOutboxItem{{
-			ID: "dlv_case_verified", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert, DedupeKey: "case:verified:case_1",
+			ID: "dlv_case_verified", WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook, DedupeKey: "case:verified:case_1",
 			PayloadJSON: `{"case_id":"case_1","action":"resolve"}`,
 		}},
 	}
@@ -719,7 +691,7 @@ func TestCaseReconciliationLifecycleAndVerification(t *testing.T) {
 		PayloadHash: caseTestHashArray("audit-verify-fail"), PayloadJSON: `{"event":"case.verify.fail"}`,
 	}
 	failParams.OutboxItems = []models.DeliveryOutboxItem{{
-		ID: "dlv_foreign", WorkspaceID: "ws_foreign", Kind: models.DeliveryKindCaseAlert,
+		ID: "dlv_foreign", WorkspaceID: "ws_foreign", Kind: models.DeliveryKindCaseWebhook,
 		DedupeKey: "case:verified:foreign", PayloadJSON: `{"action":"resolve"}`,
 	}}
 	_, err = s.CommitCaseVerification(ctx, failParams)
@@ -913,15 +885,7 @@ func TestMoveHostDetachesCasesRetainsProofsAndRevokesTokens(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	nowMs := now.UnixMilli()
-	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
-		ID: "chan_pd", WorkspaceID: src, Name: "PD", Type: models.AlertChannelPagerDuty, Enabled: true, MinSeverity: models.SeverityHigh,
-	}); err != nil {
-		t.Fatalf("create pagerduty channel: %v", err)
-	}
 	c1 := makeCaseForReconcile(src, hostID, "case_move", "move-key")
-	c1.DeliveryState = map[string]models.CaseChannelDeliveryState{
-		"chan_pd": {DedupKey: "pd-dedup-1", Triggered: true, Resolved: false},
-	}
 	finding := models.CaseFinding{
 		WorkspaceID: src, CaseID: "case_move", FindingID: "fnd_move", Fingerprint: "fp-fnd_move", RuleID: "rule-fnd_move",
 		Category: models.CategoryCVE, TargetHash: caseTestHash("target-move"), FirstSeenMs: nowMs, LastSeenMs: nowMs, Active: true,
@@ -982,18 +946,18 @@ func TestMoveHostDetachesCasesRetainsProofsAndRevokesTokens(t *testing.T) {
 		t.Fatalf("commit verification: %v", err)
 	}
 	if err := s.CreateOAuthToken(ctx, models.OAuthToken{
-		ID: "tok_case_move", TokenHash: "tok-case-move-hash", ClientID: "vulnfrog-wakeup", WorkspaceID: src,
-		Scope: "read", CaseID: "case_move", WakeupID: "wkp_x", WakeupUpdatedAt: "x",
+		ID: "tok_case_move", TokenHash: "tok-case-move-hash", ClientID: "vulnfrog-webhook", WorkspaceID: src,
+		Scope: "read", CaseID: "case_move", WakeupID: "whk_x", WakeupUpdatedAt: "x",
 		WakeupBindingHash: caseTestHash("binding"), Resource: "mcp://case/case_move",
 		ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now,
 	}); err != nil {
 		t.Fatalf("create bound token: %v", err)
 	}
 	if _, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
-		ID: "dlv_case_wakeup_move", WorkspaceID: src, Kind: models.DeliveryKindCaseWakeup, DedupeKey: "case_wakeup:case_move",
+		ID: "dlv_case_webhook_move", WorkspaceID: src, Kind: models.DeliveryKindCaseWebhook, DedupeKey: "webhook:whk_x:case.opened:delivery_move",
 		PayloadJSON: `{"case_id":"case_move","host_id":"host_move_1"}`, CreatedAt: now, UpdatedAt: now, NextAttemptAt: now,
 	}); err != nil {
-		t.Fatalf("enqueue case wakeup: %v", err)
+		t.Fatalf("enqueue case webhook: %v", err)
 	}
 
 	if err := s.MoveHost(ctx, src, dst, hostID); err != nil {
@@ -1026,21 +990,9 @@ func TestMoveHostDetachesCasesRetainsProofsAndRevokesTokens(t *testing.T) {
 	if err != nil || tok.RevokedAt == nil {
 		t.Fatalf("bound token after move = %+v, %v", tok, err)
 	}
-	var pendingWakeups int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE id = 'dlv_case_wakeup_move' AND workspace_id = ?`, src).Scan(&pendingWakeups); err != nil || pendingWakeups != 0 {
-		t.Fatalf("pending case wakeup after move = %d, %v", pendingWakeups, err)
-	}
-	var payload string
-	var kind string
-	if err := s.db.QueryRowContext(ctx, `SELECT kind, payload_json FROM delivery_outbox WHERE workspace_id = ? AND kind = ? ORDER BY created_at DESC LIMIT 1`, src, models.DeliveryKindCaseAlert).Scan(&kind, &payload); err != nil {
-		t.Fatalf("resolve outbox row missing: %v", err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
-		t.Fatalf("decode resolve payload: %v", err)
-	}
-	if decoded["action"] != "resolve" || decoded["case_id"] != "case_move" || decoded["channel_id"] != "chan_pd" {
-		t.Fatalf("resolve payload = %+v", decoded)
+	var pendingWebhooks int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE id = 'dlv_case_webhook_move' AND workspace_id = ?`, src).Scan(&pendingWebhooks); err != nil || pendingWebhooks != 0 {
+		t.Fatalf("pending case webhook after move = %d, %v", pendingWebhooks, err)
 	}
 	destState, err := s.GetHostCaseState(ctx, dst, hostID)
 	if err != nil {
@@ -1051,50 +1003,50 @@ func TestMoveHostDetachesCasesRetainsProofsAndRevokesTokens(t *testing.T) {
 	}
 }
 
-func setupWakeupCaseEnv(t *testing.T, s *SQLiteStore, ws string, delegatorType, delegatorUserID, delegatorKeyID string) (models.AgentWakeup, string, string) {
+func setupWebhookCaseEnv(t *testing.T, s *SQLiteStore, ws string, delegatorType, delegatorUserID, delegatorKeyID string) (models.Webhook, string, string) {
 	t.Helper()
 	ctx := context.Background()
-	mustUser(t, s, ws, "usr_wakeup_delegator", "wakeup-delegator@example.com")
+	mustUser(t, s, ws, "usr_webhook_delegator", "webhook-delegator@example.com")
 	adminRole := mustRoleID(t, s, ws, models.SystemRoleAdmin)
-	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_wakeup_delegator", adminRole); err != nil {
+	if err := s.UpsertWorkspaceMember(ctx, ws, "usr_webhook_delegator", adminRole); err != nil {
 		t.Fatalf("add delegator: %v", err)
 	}
-	hostID := "host_wakeup_case"
-	caseID := "case_wakeup_1"
-	if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "wakeup-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
+	hostID := "host_webhook_case"
+	caseID := "case_webhook_1"
+	if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "webhook-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
 		t.Fatalf("upsert host: %v", err)
 	}
-	c := makeCaseForReconcile(ws, hostID, caseID, "wakeup-key")
+	c := makeCaseForReconcile(ws, hostID, caseID, "webhook-key")
 	nowMs := time.Now().UTC().UnixMilli()
 	finding := models.CaseFinding{
-		WorkspaceID: ws, CaseID: caseID, FindingID: "fnd_wakeup", Fingerprint: "fp-w", RuleID: "rule-w",
+		WorkspaceID: ws, CaseID: caseID, FindingID: "fnd_webhook", Fingerprint: "fp-w", RuleID: "rule-w",
 		Category: models.CategoryCVE, TargetHash: caseTestHash("target-w"), FirstSeenMs: nowMs, LastSeenMs: nowMs, Active: true,
 	}
 	applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, map[string][]models.CaseFinding{caseID: {finding}})
 	if _, err := s.UpsertFindings(ctx, ws, hostID, []models.Finding{{
-		ID: "fnd_wakeup", Fingerprint: "fp-w", RuleID: "rule-w", Category: models.CategoryCVE,
-		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "wakeup finding",
+		ID: "fnd_webhook", Fingerprint: "fp-w", RuleID: "rule-w", Category: models.CategoryCVE,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Title: "webhook finding",
 	}}, time.Now().UTC()); err != nil {
-		t.Fatalf("seed wakeup finding: %v", err)
+		t.Fatalf("seed webhook finding: %v", err)
 	}
-	w := models.AgentWakeup{
-		ID: "wkp_case", WorkspaceID: ws, Name: "Case wakeup", TargetType: models.WakeupTargetOpenClaw,
-		Enabled: true, Events: []string{models.WakeupEventFindingOpened},
-		IncludeMCPToken: true, Config: map[string]string{"url": "https://hooks.example.com/case"},
+	w := models.Webhook{
+		ID: "whk_case", WorkspaceID: ws, Name: "Case webhook",
+		Enabled: true, Events: []string{models.WebhookEventCaseOpened},
+		IncludeMCPToken: true, URL: "https://hooks.example.com/case",
 		DelegatedByType: delegatorType, DelegatedByUserID: delegatorUserID, DelegatedByKeyID: delegatorKeyID,
 		DelegatedPerms: models.ReadOnlyPermissions(),
 	}
-	if err := s.UpsertAgentWakeup(ctx, w); err != nil {
-		t.Fatalf("upsert wakeup: %v", err)
+	if err := s.UpsertWebhook(ctx, w); err != nil {
+		t.Fatalf("upsert webhook: %v", err)
 	}
-	stored, err := s.GetAgentWakeup(ctx, ws, w.ID)
+	stored, err := s.GetWebhook(ctx, ws, w.ID)
 	if err != nil {
-		t.Fatalf("get wakeup: %v", err)
+		t.Fatalf("get webhook: %v", err)
 	}
 	return *stored, hostID, caseID
 }
 
-func TestMintAndRevalidateCaseWakeupToken(t *testing.T) {
+func TestMintAndRevalidateCaseWebhookToken(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -1103,65 +1055,65 @@ func TestMintAndRevalidateCaseWakeupToken(t *testing.T) {
 		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
-		wakeup, _, caseID := setupWakeupCaseEnv(t, s, ws, models.WakeupDelegatorSession, "usr_wakeup_delegator", "")
+		webhook, _, caseID := setupWebhookCaseEnv(t, s, ws, models.WebhookDelegatorSession, "usr_webhook_delegator", "")
 		token := func(id, hash string) models.OAuthToken {
-			return models.OAuthToken{ID: id, TokenHash: hash, ClientID: "vulnfrog-wakeup", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)}
+			return models.OAuthToken{ID: id, TokenHash: hash, ClientID: "vulnfrog-webhook", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)}
 		}
-		params := store.WakeupTokenMintParams{
-			WorkspaceID: ws, WakeupID: wakeup.ID, ExpectedUpdatedAt: wakeup.UpdatedAt,
+		params := store.WebhookTokenMintParams{
+			WorkspaceID: ws, WebhookID: webhook.ID, ExpectedUpdatedAt: webhook.UpdatedAt,
 			ExpectedURL: "https://hooks.example.com/case", CaseID: caseID, ExpectedCaseVersion: 1,
-			TriggerFindingID: "fnd_wakeup", TriggerEvent: models.WakeupEventFindingOpened,
+			TriggerFindingID: "fnd_webhook", TriggerEvent: models.WebhookEventCaseOpened,
 			Resource: "mcp://cases/" + caseID, Token: token("otok_ok", "hash-ok"), Now: now,
 		}
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, params); err != nil {
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, params); err != nil {
 			t.Fatalf("mint: %v", err)
 		}
 		minted, err := s.GetOAuthTokenByAccessHash(ctx, "hash-ok")
 		if err != nil {
 			t.Fatalf("get minted token: %v", err)
 		}
-		if minted.CaseID != caseID || minted.WakeupID != wakeup.ID || minted.Resource != "mcp://cases/"+caseID ||
+		if minted.CaseID != caseID || minted.WakeupID != webhook.ID || minted.Resource != "mcp://cases/"+caseID ||
 			len(minted.WakeupBindingHash) != 32 || minted.WakeupUpdatedAt == "" || len(minted.Permissions) != 0 {
 			t.Fatalf("minted token binding = %+v", minted)
 		}
-		if err := s.RevalidateCaseWakeupToken(ctx, *minted, now.Add(time.Minute)); err != nil {
+		if err := s.RevalidateCaseWebhookToken(ctx, *minted, now.Add(time.Minute)); err != nil {
 			t.Fatalf("revalidate minted token: %v", err)
 		}
 
 		missingCase := params
 		missingCase.Token = token("otok_nocase", "hash-nocase")
 		missingCase.CaseID = ""
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, missingCase); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, missingCase); !errors.Is(err, store.ErrWebhookDelegationDenied) {
 			t.Fatalf("missing case err = %v", err)
 		}
 		missingResource := params
 		missingResource.Token = token("otok_nores", "hash-nores")
 		missingResource.Resource = ""
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, missingResource); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, missingResource); !errors.Is(err, store.ErrWebhookDelegationDenied) {
 			t.Fatalf("missing resource err = %v", err)
 		}
 		refresh := params
 		refresh.Token = token("otok_refresh", "hash-refresh")
 		refresh.Token.RefreshTokenHash = "refresh"
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, refresh); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, refresh); !errors.Is(err, store.ErrWebhookDelegationDenied) {
 			t.Fatalf("refresh token err = %v", err)
 		}
 		longTTL := params
 		longTTL.Token = token("otok_long", "hash-long")
 		longTTL.Token.ExpiresAt = now.Add(20 * time.Minute)
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, longTTL); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, longTTL); !errors.Is(err, store.ErrWebhookDelegationDenied) {
 			t.Fatalf("long ttl err = %v", err)
 		}
 		staleVersion := params
 		staleVersion.Token = token("otok_stalev", "hash-stalev")
 		staleVersion.ExpectedCaseVersion = 99
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, staleVersion); !errors.Is(err, store.ErrStaleCaseVersion) {
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, staleVersion); !errors.Is(err, store.ErrStaleCaseVersion) {
 			t.Fatalf("stale case version err = %v", err)
 		}
 		inactiveFinding := params
 		inactiveFinding.Token = token("otok_nofind", "hash-nofind")
 		inactiveFinding.TriggerFindingID = "fnd_missing"
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, inactiveFinding); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, inactiveFinding); !errors.Is(err, store.ErrWebhookDelegationDenied) {
 			t.Fatalf("missing trigger finding err = %v", err)
 		}
 		c, _ := s.GetCase(ctx, ws, caseID)
@@ -1173,10 +1125,10 @@ func TestMintAndRevalidateCaseWakeupToken(t *testing.T) {
 		}
 		closed := params
 		closed.Token = token("otok_closed", "hash-closed")
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, closed); !errors.Is(err, store.ErrCaseDetached) {
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, closed); !errors.Is(err, store.ErrCaseDetached) {
 			t.Fatalf("closed case mint err = %v", err)
 		}
-		if err := s.RevalidateCaseWakeupToken(ctx, *minted, now.Add(time.Minute)); !errors.Is(err, store.ErrCaseDetached) {
+		if err := s.RevalidateCaseWebhookToken(ctx, *minted, now.Add(time.Minute)); !errors.Is(err, store.ErrCaseDetached) {
 			t.Fatalf("revalidate closed case err = %v", err)
 		}
 	})
@@ -1185,63 +1137,63 @@ func TestMintAndRevalidateCaseWakeupToken(t *testing.T) {
 		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
-		wakeup, _, caseID := setupWakeupCaseEnv(t, s, ws, models.WakeupDelegatorSession, "usr_wakeup_delegator", "")
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, store.WakeupTokenMintParams{
-			WorkspaceID: ws, WakeupID: wakeup.ID, ExpectedUpdatedAt: wakeup.UpdatedAt, ExpectedURL: "https://hooks.example.com/case",
-			CaseID: caseID, ExpectedCaseVersion: 1, TriggerFindingID: "fnd_wakeup",
-			TriggerEvent: models.WakeupEventFindingOpened, Resource: "mcp://cases/" + caseID,
-			Token: models.OAuthToken{ID: "otok_user", TokenHash: "hash-user", ClientID: "vulnfrog-wakeup", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)},
+		webhook, _, caseID := setupWebhookCaseEnv(t, s, ws, models.WebhookDelegatorSession, "usr_webhook_delegator", "")
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, store.WebhookTokenMintParams{
+			WorkspaceID: ws, WebhookID: webhook.ID, ExpectedUpdatedAt: webhook.UpdatedAt, ExpectedURL: "https://hooks.example.com/case",
+			CaseID: caseID, ExpectedCaseVersion: 1, TriggerFindingID: "fnd_webhook",
+			TriggerEvent: models.WebhookEventCaseOpened, Resource: "mcp://cases/" + caseID,
+			Token: models.OAuthToken{ID: "otok_user", TokenHash: "hash-user", ClientID: "vulnfrog-webhook", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)},
 			Now:   now,
 		}); err != nil {
 			t.Fatalf("mint: %v", err)
 		}
 		tok, _ := s.GetOAuthTokenByAccessHash(ctx, "hash-user")
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = 'usr_wakeup_delegator'`); err != nil {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = 'usr_webhook_delegator'`); err != nil {
 			t.Fatalf("delete user: %v", err)
 		}
-		if err := s.RevalidateCaseWakeupToken(ctx, *tok, now.Add(time.Minute)); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		if err := s.RevalidateCaseWebhookToken(ctx, *tok, now.Add(time.Minute)); !errors.Is(err, store.ErrWebhookDelegationDenied) {
 			t.Fatalf("deleted user revalidate err = %v", err)
 		}
 	})
 
-	t.Run("revalidate api key expiry and wakeup url change", func(t *testing.T) {
+	t.Run("revalidate api key expiry and webhook url change", func(t *testing.T) {
 		t.Parallel()
 		s := newTestStore(t)
 		const ws = models.DefaultWorkspaceID
 		if err := s.CreateAPIKey(ctx, models.APIKey{ID: "key_wake", WorkspaceID: ws, Name: "Key", KeyHash: "key-wake-hash", KeyPrefix: "vf_", Scopes: []string{"read", "write"}}); err != nil {
 			t.Fatalf("create api key: %v", err)
 		}
-		wakeup, _, caseID := setupWakeupCaseEnv(t, s, ws, models.WakeupDelegatorAPIKey, "", "key_wake")
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, store.WakeupTokenMintParams{
-			WorkspaceID: ws, WakeupID: wakeup.ID, ExpectedUpdatedAt: wakeup.UpdatedAt, ExpectedURL: "https://hooks.example.com/case",
-			CaseID: caseID, ExpectedCaseVersion: 1, TriggerFindingID: "fnd_wakeup",
-			TriggerEvent: models.WakeupEventFindingOpened, Resource: "mcp://cases/" + caseID,
-			Token: models.OAuthToken{ID: "otok_key", TokenHash: "hash-key", ClientID: "vulnfrog-wakeup", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)},
+		webhook, _, caseID := setupWebhookCaseEnv(t, s, ws, models.WebhookDelegatorAPIKey, "", "key_wake")
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, store.WebhookTokenMintParams{
+			WorkspaceID: ws, WebhookID: webhook.ID, ExpectedUpdatedAt: webhook.UpdatedAt, ExpectedURL: "https://hooks.example.com/case",
+			CaseID: caseID, ExpectedCaseVersion: 1, TriggerFindingID: "fnd_webhook",
+			TriggerEvent: models.WebhookEventCaseOpened, Resource: "mcp://cases/" + caseID,
+			Token: models.OAuthToken{ID: "otok_key", TokenHash: "hash-key", ClientID: "vulnfrog-webhook", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)},
 			Now:   now,
 		}); err != nil {
 			t.Fatalf("mint api key token: %v", err)
 		}
 		tok, _ := s.GetOAuthTokenByAccessHash(ctx, "hash-key")
-		if err := s.RevalidateCaseWakeupToken(ctx, *tok, now.Add(time.Minute)); err != nil {
+		if err := s.RevalidateCaseWebhookToken(ctx, *tok, now.Add(time.Minute)); err != nil {
 			t.Fatalf("valid api key revalidate: %v", err)
 		}
 		if _, err := s.db.ExecContext(ctx, `UPDATE api_keys SET expires_at = ? WHERE workspace_id = ? AND id = 'key_wake'`, formatTime(now.Add(-time.Minute)), ws); err != nil {
 			t.Fatalf("expire api key: %v", err)
 		}
-		if err := s.RevalidateCaseWakeupToken(ctx, *tok, now.Add(time.Minute)); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		if err := s.RevalidateCaseWebhookToken(ctx, *tok, now.Add(time.Minute)); !errors.Is(err, store.ErrWebhookDelegationDenied) {
 			t.Fatalf("expired api key revalidate err = %v", err)
 		}
 		if _, err := s.db.ExecContext(ctx, `UPDATE api_keys SET expires_at = NULL WHERE workspace_id = ? AND id = 'key_wake'`, ws); err != nil {
 			t.Fatalf("clear api key expiry: %v", err)
 		}
-		if err := s.RevalidateCaseWakeupToken(ctx, *tok, now.Add(time.Minute)); err != nil {
+		if err := s.RevalidateCaseWebhookToken(ctx, *tok, now.Add(time.Minute)); err != nil {
 			t.Fatalf("restored api key revalidate: %v", err)
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE agent_wakeups SET config_json = ? WHERE workspace_id = ? AND id = ?`,
-			`{"url":"https://evil.example.com/case"}`, ws, wakeup.ID); err != nil {
-			t.Fatalf("change wakeup url: %v", err)
+		if _, err := s.db.ExecContext(ctx, `UPDATE webhooks SET url = ? WHERE workspace_id = ? AND id = ?`,
+			"https://evil.example.com/case", ws, webhook.ID); err != nil {
+			t.Fatalf("change webhook url: %v", err)
 		}
-		if err := s.RevalidateCaseWakeupToken(ctx, *tok, now.Add(time.Minute)); !errors.Is(err, store.ErrWakeupDelegationDenied) {
+		if err := s.RevalidateCaseWebhookToken(ctx, *tok, now.Add(time.Minute)); !errors.Is(err, store.ErrWebhookDelegationDenied) {
 			t.Fatalf("changed url revalidate err = %v", err)
 		}
 	})
@@ -1295,74 +1247,60 @@ func TestMaintenanceWindowsAndStormPause(t *testing.T) {
 		t.Fatal("expected maintenance window >30d to fail")
 	}
 
-	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
-		ID: "chan_storm", WorkspaceID: ws, Name: "Storm", Type: models.AlertChannelWebhook, Enabled: true, MinSeverity: models.SeverityHigh,
+	if err := s.UpsertWebhook(ctx, models.Webhook{
+		ID: "chan_storm", WorkspaceID: ws, Name: "Storm", URL: "https://example.invalid/hook", Enabled: true, MinSeverity: models.SeverityHigh,
 	}); err != nil {
 		t.Fatalf("create channel: %v", err)
 	}
 	t0 := now
-	paused, justPaused, state, err := s.RecordAlertChannelStorm(ctx, ws, "chan_storm", t0, time.Minute, 3, 5*time.Minute)
+	paused, justPaused, state, err := s.RecordWebhookStorm(ctx, ws, "chan_storm", t0, time.Minute, 3, 5*time.Minute)
 	if err != nil || paused || justPaused || state.StormCount != 1 {
 		t.Fatalf("storm hit 1 = %v/%v/%+v/%v", paused, justPaused, state, err)
 	}
-	_, _, _, err = s.RecordAlertChannelStorm(ctx, ws, "chan_storm", t0.Add(10*time.Second), time.Minute, 3, 5*time.Minute)
+	_, _, _, err = s.RecordWebhookStorm(ctx, ws, "chan_storm", t0.Add(10*time.Second), time.Minute, 3, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("storm hit 2: %v", err)
 	}
-	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_storm", t0.Add(20*time.Second), time.Minute, 3, 5*time.Minute)
+	paused, justPaused, state, err = s.RecordWebhookStorm(ctx, ws, "chan_storm", t0.Add(20*time.Second), time.Minute, 3, 5*time.Minute)
 	if err != nil || !paused || !justPaused || state.StormCount != 3 || state.StormPausedUntilMs != t0.Add(20*time.Second).Add(5*time.Minute).UnixMilli() {
 		t.Fatalf("storm hit 3 = %v/%v/%+v/%v", paused, justPaused, state, err)
 	}
-	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_storm", t0.Add(40*time.Second), time.Minute, 3, 5*time.Minute)
+	paused, justPaused, state, err = s.RecordWebhookStorm(ctx, ws, "chan_storm", t0.Add(40*time.Second), time.Minute, 3, 5*time.Minute)
 	if err != nil || !paused || justPaused || state.StormCount != 3 {
 		t.Fatalf("storm while paused = %v/%v/%+v/%v", paused, justPaused, state, err)
 	}
-
-	if err := s.UpsertAgentWakeup(ctx, models.AgentWakeup{
-		ID: "wkp_storm", WorkspaceID: ws, Name: "Storm", TargetType: models.WakeupTargetOpenClaw, Enabled: true,
-	}); err != nil {
-		t.Fatalf("create wakeup: %v", err)
-	}
-	paused, justPaused, state, err = s.RecordWakeupStorm(ctx, ws, "wkp_storm", t0, time.Minute, 2, time.Minute)
-	if err != nil || paused || justPaused || state.StormCount != 1 {
-		t.Fatalf("wakeup storm hit 1 = %v/%v/%+v/%v", paused, justPaused, state, err)
-	}
-	paused, justPaused, state, err = s.RecordWakeupStorm(ctx, ws, "wkp_storm", t0.Add(time.Second), time.Minute, 2, time.Minute)
-	if err != nil || !paused || !justPaused || state.StormCount != 2 {
-		t.Fatalf("wakeup storm hit 2 = %v/%v/%+v/%v", paused, justPaused, state, err)
-	}
 }
 
-func TestRecordAlertChannelStormShortPauseResetsBucket(t *testing.T) {
+func TestRecordWebhookStormShortPauseResetsBucket(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
 	defer s.Close()
 	const ws = models.DefaultWorkspaceID
-	if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
-		ID: "chan_short_storm", WorkspaceID: ws, Name: "Short Storm", Type: models.AlertChannelWebhook, Enabled: true, MinSeverity: models.SeverityHigh,
+	if err := s.UpsertWebhook(ctx, models.Webhook{
+		ID: "chan_short_storm", WorkspaceID: ws, Name: "Short Storm", URL: "https://example.invalid/hook", Enabled: true, MinSeverity: models.SeverityHigh,
 	}); err != nil {
 		t.Fatalf("create channel: %v", err)
 	}
 	t0 := time.Now().UTC().Truncate(time.Millisecond)
 	window, pause := 2*time.Minute, 30*time.Second
-	paused, justPaused, state, err := s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0, window, 2, pause)
+	paused, justPaused, state, err := s.RecordWebhookStorm(ctx, ws, "chan_short_storm", t0, window, 2, pause)
 	if err != nil || paused || justPaused || state.StormCount != 1 {
 		t.Fatalf("storm hit 1 = %v/%v/%+v/%v", paused, justPaused, state, err)
 	}
-	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0.Add(10*time.Second), window, 2, pause)
+	paused, justPaused, state, err = s.RecordWebhookStorm(ctx, ws, "chan_short_storm", t0.Add(10*time.Second), window, 2, pause)
 	if err != nil || !paused || !justPaused || state.StormCount != 2 {
 		t.Fatalf("storm hit 2 = %v/%v/%+v/%v", paused, justPaused, state, err)
 	}
-	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0.Add(20*time.Second), window, 2, pause)
+	paused, justPaused, state, err = s.RecordWebhookStorm(ctx, ws, "chan_short_storm", t0.Add(20*time.Second), window, 2, pause)
 	if err != nil || !paused || justPaused || state.StormCount != 2 {
 		t.Fatalf("storm during pause = %v/%v/%+v/%v", paused, justPaused, state, err)
 	}
-	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0.Add(45*time.Second), window, 2, pause)
+	paused, justPaused, state, err = s.RecordWebhookStorm(ctx, ws, "chan_short_storm", t0.Add(45*time.Second), window, 2, pause)
 	if err != nil || paused || justPaused || state.StormCount != 1 || state.StormBucketMs != t0.Add(45*time.Second).UnixMilli() || state.StormPausedUntilMs != 0 {
 		t.Fatalf("storm after short pause = %v/%v/%+v/%v", paused, justPaused, state, err)
 	}
-	paused, justPaused, state, err = s.RecordAlertChannelStorm(ctx, ws, "chan_short_storm", t0.Add(50*time.Second), window, 2, pause)
+	paused, justPaused, state, err = s.RecordWebhookStorm(ctx, ws, "chan_short_storm", t0.Add(50*time.Second), window, 2, pause)
 	if err != nil || !paused || !justPaused || state.StormCount != 2 {
 		t.Fatalf("storm re-tripped = %v/%v/%+v/%v", paused, justPaused, state, err)
 	}
@@ -1383,8 +1321,8 @@ func TestCommitCaseVerificationRollbackOnFinalOutboxFailure(t *testing.T) {
 			name: "duplicate outbox primary key",
 			items: func(ws string) []models.DeliveryOutboxItem {
 				return []models.DeliveryOutboxItem{
-					{ID: "dlv_dup", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert, DedupeKey: "case:verified:dup1", PayloadJSON: `{"action":"resolve"}`},
-					{ID: "dlv_dup", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert, DedupeKey: "case:verified:dup2", PayloadJSON: `{"action":"resolve"}`},
+					{ID: "dlv_dup", WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook, DedupeKey: "case:verified:dup1", PayloadJSON: `{"action":"resolve"}`},
+					{ID: "dlv_dup", WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook, DedupeKey: "case:verified:dup2", PayloadJSON: `{"action":"resolve"}`},
 				}
 			},
 			wantErr: "constraint failed: UNIQUE constraint failed: delivery_outbox.id (1555)",
@@ -1393,8 +1331,8 @@ func TestCommitCaseVerificationRollbackOnFinalOutboxFailure(t *testing.T) {
 			name: "foreign workspace outbox item",
 			items: func(ws string) []models.DeliveryOutboxItem {
 				return []models.DeliveryOutboxItem{
-					{ID: "dlv_first", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert, DedupeKey: "case:verified:first", PayloadJSON: `{"action":"resolve"}`},
-					{ID: "dlv_foreign", WorkspaceID: "ws_foreign", Kind: models.DeliveryKindCaseAlert, DedupeKey: "case:verified:foreign", PayloadJSON: `{"action":"resolve"}`},
+					{ID: "dlv_first", WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook, DedupeKey: "case:verified:first", PayloadJSON: `{"action":"resolve"}`},
+					{ID: "dlv_foreign", WorkspaceID: "ws_foreign", Kind: models.DeliveryKindCaseWebhook, DedupeKey: "case:verified:foreign", PayloadJSON: `{"action":"resolve"}`},
 				}
 			},
 			wantErr: `delivery outbox item workspace "ws_foreign" does not match "ws_default"`,
@@ -1564,7 +1502,7 @@ func TestCaseNotificationTransactions(t *testing.T) {
 	if c, err := s.GetCase(ctx, ws, caseID); err != nil || !c.OpenNotified {
 		t.Fatalf("opened: %+v %v", c, err)
 	}
-	item := models.DeliveryOutboxItem{WorkspaceID: "other", Kind: models.DeliveryKindCaseAlert, DedupeKey: "alert:notify", PayloadJSON: `{}`}
+	item := models.DeliveryOutboxItem{WorkspaceID: "other", Kind: models.DeliveryKindCaseWebhook, DedupeKey: "webhook:notify", PayloadJSON: `{}`}
 	set := func(action string) error {
 		_, err := s.SetCaseChannelDesiredActionWithOutbox(ctx, ws, caseID, "chan", action, "key", 0, &item)
 		return err
@@ -1639,120 +1577,6 @@ func TestCaseChannelDesiredActionAndDeliveryStateMerge(t *testing.T) {
 	if st := got.DeliveryState["chan_2"]; st.DesiredAction != "trigger" {
 		t.Fatalf("chan_2 clobbered = %+v", st)
 	}
-}
-
-func TestCancelPendingCaseAlertTriggerFenced(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	const ws = models.DefaultWorkspaceID
-	now := time.Now().UTC().Truncate(time.Millisecond)
-	payload := func(caseID, channelID, action, dedupKey string) string {
-		b, err := json.Marshal(map[string]string{
-			"action": action, "case_id": caseID, "channel_id": channelID, "dedup_key": dedupKey,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-	setup := func(t *testing.T, suffix string) (*SQLiteStore, string) {
-		t.Helper()
-		s := newTestStore(t)
-		t.Cleanup(func() { s.Close() })
-		hostID, caseID := "host_"+suffix, "case_"+suffix
-		mustHost(t, s, ws, hostID, hostID)
-		c := makeCaseForReconcile(ws, hostID, caseID, "key_"+suffix)
-		c.DeliveryState = map[string]models.CaseChannelDeliveryState{
-			"chan_cancel": {DedupKey: "dedup-cancel", DesiredAction: "trigger"},
-		}
-		applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
-		return s, caseID
-	}
-	enqueuePending := func(t *testing.T, s *SQLiteStore, item models.DeliveryOutboxItem) {
-		t.Helper()
-		item.WorkspaceID, item.Kind, item.NextAttemptAt = ws, models.DeliveryKindCaseAlert, now
-		if ok, err := s.EnqueueDelivery(ctx, item); err != nil || !ok {
-			t.Fatalf("enqueue %s: ok=%v err=%v", item.ID, ok, err)
-		}
-	}
-	countItem := func(t *testing.T, s *SQLiteStore, itemID string) int {
-		t.Helper()
-		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE id = ?`, itemID).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-
-	t.Run("fencing and payload mismatch", func(t *testing.T) {
-		s, caseID := setup(t, "cancel_a")
-		item := models.DeliveryOutboxItem{
-			ID: "dlv_cancel_a", DedupeKey: "case_alert:chan_cancel:" + caseID + ":1:trigger",
-			PayloadJSON: payload(caseID, "chan_cancel", "trigger", "dedup-cancel"),
-		}
-		enqueuePending(t, s, item)
-		claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseAlert}, now, time.Minute, 10)
-		if err != nil || len(claimed) != 1 || claimed[0].Attempts != 1 {
-			t.Fatalf("claim = %+v, %v", claimed, err)
-		}
-		reject := func(label string, targetCase, targetChannel, expectedDedup string, attempts int) {
-			t.Helper()
-			cleared, err := s.CancelPendingCaseAlertTriggerFenced(ctx, ws, targetCase, targetChannel, expectedDedup, item.ID, attempts, now)
-			if cleared || !errors.Is(err, store.ErrNotFound) {
-				t.Fatalf("%s = %v/%v, want false/ErrNotFound", label, cleared, err)
-			}
-			if got := countItem(t, s, item.ID); got != 1 {
-				t.Fatalf("%s deleted item, count=%d", label, got)
-			}
-		}
-		reject("zero attempts", caseID, "chan_cancel", "dedup-cancel", 0)
-		reject("stale attempts", caseID, "chan_cancel", "dedup-cancel", 2)
-		reject("wrong case", "case_other", "chan_cancel", "dedup-cancel", 1)
-		reject("wrong channel", caseID, "chan_other", "dedup-cancel", 1)
-		reject("wrong dedup", caseID, "chan_cancel", "dedup-other", 1)
-		if got, err := s.GetCase(ctx, ws, caseID); err != nil || got.DeliveryState["chan_cancel"].DesiredAction != "trigger" {
-			t.Fatalf("desired action after rejects = %+v, %v", got, err)
-		}
-		cleared, err := s.CancelPendingCaseAlertTriggerFenced(ctx, ws, caseID, "chan_cancel", "dedup-cancel", item.ID, 1, now)
-		if err != nil || !cleared {
-			t.Fatalf("cancel = %v/%v, want true/nil", cleared, err)
-		}
-		if got := countItem(t, s, item.ID); got != 0 {
-			t.Fatalf("cancelled item count = %d", got)
-		}
-		if got, err := s.GetCase(ctx, ws, caseID); err != nil || got.DeliveryState["chan_cancel"].DesiredAction != "" {
-			t.Fatalf("desired action after cancel = %+v, %v", got, err)
-		}
-	})
-
-	t.Run("preserves desired action with sibling", func(t *testing.T) {
-		s, caseID := setup(t, "cancel_b")
-		item := models.DeliveryOutboxItem{
-			ID: "dlv_cancel_b1", DedupeKey: "case_alert:chan_cancel:" + caseID + ":1:trigger",
-			PayloadJSON: payload(caseID, "chan_cancel", "trigger", "dedup-cancel"),
-		}
-		enqueuePending(t, s, item)
-		if claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseAlert}, now, time.Minute, 10); err != nil || len(claimed) != 1 {
-			t.Fatalf("claim = %+v, %v", claimed, err)
-		}
-		enqueuePending(t, s, models.DeliveryOutboxItem{
-			ID: "dlv_cancel_b2", DedupeKey: "case_alert:chan_cancel:" + caseID + ":2:trigger",
-			PayloadJSON: payload(caseID, "chan_cancel", "trigger", "dedup-cancel"),
-		})
-		cleared, err := s.CancelPendingCaseAlertTriggerFenced(ctx, ws, caseID, "chan_cancel", "dedup-cancel", item.ID, 1, now)
-		if err != nil || cleared {
-			t.Fatalf("cancel with sibling = %v/%v, want false/nil", cleared, err)
-		}
-		if got := countItem(t, s, item.ID); got != 0 {
-			t.Fatalf("cancelled item count = %d", got)
-		}
-		if got := countItem(t, s, "dlv_cancel_b2"); got != 1 {
-			t.Fatalf("sibling count = %d", got)
-		}
-		if got, err := s.GetCase(ctx, ws, caseID); err != nil || got.DeliveryState["chan_cancel"].DesiredAction != "trigger" {
-			t.Fatalf("desired action with sibling = %+v, %v", got, err)
-		}
-	})
 }
 
 func TestSnapshotEvidenceMetaAndProofPagination(t *testing.T) {
@@ -2649,139 +2473,6 @@ func TestVerifiedCaseImmutability(t *testing.T) {
 	}
 }
 
-func TestDetachHostSetsPagerDutyDesiredResolveAndCancelsOutbox(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	now := time.Now().UTC().Truncate(time.Millisecond)
-	t.Run("move host", func(t *testing.T) {
-		t.Parallel()
-		s := newTestStore(t)
-		defer s.Close()
-		const src = "ws_detach_src"
-		const dst = "ws_detach_dst"
-		const hostID = "host_detach_1"
-		const caseID = "case_detach_1"
-		if err := s.EnsureWorkspace(ctx, models.Workspace{ID: src, Name: "Source"}); err != nil {
-			t.Fatalf("ensure src: %v", err)
-		}
-		if err := s.EnsureWorkspace(ctx, models.Workspace{ID: dst, Name: "Dest"}); err != nil {
-			t.Fatalf("ensure dst: %v", err)
-		}
-		mustHost(t, s, src, hostID, "detach-host")
-		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: src, Hostname: "detach-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
-			t.Fatalf("set host: %v", err)
-		}
-		c := makeCaseForReconcile(src, hostID, caseID, "detach-key")
-		c.DeliveryState = map[string]models.CaseChannelDeliveryState{
-			"chan_inflight":  {DedupKey: "ded-1", Triggered: false, DesiredAction: "trigger"},
-			"chan_triggered": {DedupKey: "ded-2", Triggered: true, DesiredAction: "acknowledge"},
-			"chan_resolved":  {DedupKey: "ded-3", Triggered: true, Resolved: true},
-			"chan_idle":      {DedupKey: "ded-4"},
-		}
-		applyInitialReconcile(t, s, src, hostID, []models.Case{c}, nil)
-		for _, item := range []models.DeliveryOutboxItem{
-			{ID: "dlv_wake_range", WorkspaceID: src, Kind: models.DeliveryKindCaseWakeup, DedupeKey: "case_wakeup:" + caseID + ":wkp_1:fp:evt", PayloadJSON: `{}`, CreatedAt: now, UpdatedAt: now, NextAttemptAt: now},
-			{ID: "dlv_wake_exact", WorkspaceID: src, Kind: models.DeliveryKindCaseWakeup, DedupeKey: "case_wakeup:" + caseID, PayloadJSON: `{}`, CreatedAt: now, UpdatedAt: now, NextAttemptAt: now},
-			{ID: "dlv_opened", WorkspaceID: src, Kind: models.DeliveryKindCaseOpened, DedupeKey: "case_opened:" + caseID, PayloadJSON: `{}`, CreatedAt: now, UpdatedAt: now, NextAttemptAt: now},
-			{ID: "dlv_wake_other", WorkspaceID: src, Kind: models.DeliveryKindCaseWakeup, DedupeKey: "case_wakeup:other_case:wkp:fp:evt", PayloadJSON: `{}`, CreatedAt: now, UpdatedAt: now, NextAttemptAt: now},
-		} {
-			if _, err := s.EnqueueDelivery(ctx, item); err != nil {
-				t.Fatalf("enqueue %s: %v", item.ID, err)
-			}
-		}
-		if err := s.MoveHost(ctx, src, dst, hostID); err != nil {
-			t.Fatalf("move host: %v", err)
-		}
-		moved, err := s.GetCase(ctx, src, caseID)
-		if err != nil {
-			t.Fatalf("get moved case: %v", err)
-		}
-		if st := moved.DeliveryState["chan_inflight"]; st.DesiredAction != "resolve" || st.Triggered || st.LastActionAtMs <= 0 {
-			t.Fatalf("inflight channel state = %+v", st)
-		}
-		if st := moved.DeliveryState["chan_triggered"]; st.DesiredAction != "resolve" || !st.Triggered || st.LastActionAtMs <= 0 {
-			t.Fatalf("triggered channel state = %+v", st)
-		}
-		if st := moved.DeliveryState["chan_resolved"]; st.DesiredAction != "" || st.LastActionAtMs != 0 || !st.Resolved {
-			t.Fatalf("resolved channel state mutated = %+v", st)
-		}
-		if st := moved.DeliveryState["chan_idle"]; st.DesiredAction != "" || st.LastActionAtMs != 0 {
-			t.Fatalf("idle channel state mutated = %+v", st)
-		}
-		var remaining []string
-		rows, err := s.db.QueryContext(ctx, `SELECT id FROM delivery_outbox WHERE workspace_id = ? ORDER BY id`, src)
-		if err != nil {
-			t.Fatalf("query outbox: %v", err)
-		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				t.Fatalf("scan outbox id: %v", err)
-			}
-			remaining = append(remaining, id)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			t.Fatalf("outbox rows err: %v", err)
-		}
-		for _, id := range remaining {
-			if id != "dlv_wake_other" && !strings.HasPrefix(id, "case_alert:resolve:") && !strings.HasPrefix(id, "dlv_") {
-				continue
-			}
-			if id == "dlv_wake_range" || id == "dlv_wake_exact" || id == "dlv_opened" {
-				t.Fatalf("detached outbox item survived: %s", id)
-			}
-		}
-		var hasOther, hasResolve int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE workspace_id = ? AND id = 'dlv_wake_other'`, src).Scan(&hasOther); err != nil || hasOther != 1 {
-			t.Fatalf("other case wakeup count = %d, %v", hasOther, err)
-		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE workspace_id = ? AND kind = ?`, src, models.DeliveryKindCaseAlert).Scan(&hasResolve); err != nil || hasResolve != 1 {
-			t.Fatalf("resolve alert count = %d, %v", hasResolve, err)
-		}
-		var payload string
-		if err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM delivery_outbox WHERE workspace_id = ? AND kind = ?`, src, models.DeliveryKindCaseAlert).Scan(&payload); err != nil {
-			t.Fatalf("get resolve payload: %v", err)
-		}
-		var decoded map[string]any
-		if err := json.Unmarshal([]byte(payload), &decoded); err != nil || decoded["channel_id"] != "chan_triggered" || decoded["action"] != "resolve" {
-			t.Fatalf("resolve payload = %+v, %v", decoded, err)
-		}
-	})
-	t.Run("delete host", func(t *testing.T) {
-		t.Parallel()
-		s := newTestStore(t)
-		defer s.Close()
-		const ws = models.DefaultWorkspaceID
-		const hostID = "host_del_detach"
-		const caseID = "case_del_detach"
-		mustHost(t, s, ws, hostID, "del-host")
-		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "del-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
-			t.Fatalf("set host: %v", err)
-		}
-		c := makeCaseForReconcile(ws, hostID, caseID, "del-detach-key")
-		c.DeliveryState = map[string]models.CaseChannelDeliveryState{
-			"chan_pending": {DedupKey: "ded-d", Triggered: false, DesiredAction: "acknowledge"},
-		}
-		applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
-		if err := s.DeleteHost(ctx, ws, hostID); err != nil {
-			t.Fatalf("delete host: %v", err)
-		}
-		detached, err := s.GetCase(ctx, ws, caseID)
-		if err != nil || detached.DetachedMs == nil {
-			t.Fatalf("detached case = %+v, %v", detached, err)
-		}
-		if st := detached.DeliveryState["chan_pending"]; st.DesiredAction != "resolve" || st.Triggered || st.LastActionAtMs <= 0 {
-			t.Fatalf("pending channel after delete = %+v", st)
-		}
-		var alertCount int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE workspace_id = ? AND kind = ?`, ws, models.DeliveryKindCaseAlert).Scan(&alertCount); err != nil || alertCount != 0 {
-			t.Fatalf("unexpected immediate alert on delete = %d, %v", alertCount, err)
-		}
-	})
-}
-
 func TestListHostsWithPendingCasesAfterPagination(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -2915,7 +2606,7 @@ func TestCaseQueryPlansUseIndexes(t *testing.T) {
 		return joinPlan(planRows(query, args...))
 	}
 
-	outboxPlan := plan(deleteDetachedCaseWakeupRangeSQL, models.DefaultWorkspaceID, models.DeliveryKindCaseWakeup, "case_wakeup:case_x:", "case_wakeup:case_x;")
+	outboxPlan := plan(deleteDetachedCaseOpenedRangeSQL, models.DefaultWorkspaceID, models.DeliveryKindCaseOpened, "case_opened:case_x:", "case_opened:case_x;")
 	if !strings.Contains(outboxPlan, "idx_delivery_outbox_ws_kind_dedupe") {
 		t.Fatalf("detach outbox cancellation plan = %s, want idx_delivery_outbox_ws_kind_dedupe", outboxPlan)
 	}
@@ -3359,116 +3050,6 @@ func TestRecordCaseChangeContainerPackageFamily(t *testing.T) {
 	})
 }
 
-func TestCompleteCaseAlertDeliveryAfterDeferredAcknowledgement(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	s := newTestStore(t)
-	defer s.Close()
-	const ws = models.DefaultWorkspaceID
-	const hostID, caseID = "host_deferred", "case_deferred"
-	mustHost(t, s, ws, hostID, "deferred-host")
-	c := makeCaseForReconcile(ws, hostID, caseID, "deferred-key")
-	applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
-	acked, err := s.AcknowledgeCase(ctx, store.CaseLifecycleTransitionParams{
-		WorkspaceID: ws, CaseID: caseID, ExpectedCaseVersion: 1, Actor: "alice",
-	})
-	if err != nil || len(acked.DeliveryState) != 0 {
-		t.Fatalf("ack before trigger = %+v, %v", acked, err)
-	}
-	ackItem := models.DeliveryOutboxItem{
-		ID: "dlv_deferred_ack", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert,
-		DedupeKey: "case_alert:reconciled:acknowledge:chan:case_deferred:1", PayloadJSON: `{"action":"acknowledge"}`,
-	}
-	next, err := s.CompleteCaseAlertDelivery(ctx, store.CompleteCaseAlertDeliveryParams{
-		WorkspaceID: ws, CaseID: caseID, ChannelID: "chan", Action: "trigger",
-		DedupKey: "deferred", ReconciledAckOutbox: &ackItem,
-	})
-	if err != nil || !next.Triggered || next.Acknowledged || next.DesiredAction != "acknowledge" {
-		t.Fatalf("deferred trigger = %+v, %v", next, err)
-	}
-	found, err := s.HasDeliveryDedupeKey(ctx, ws, ackItem.DedupeKey)
-	if err != nil || !found {
-		t.Fatalf("reconciled acknowledgement queued = %v, %v", found, err)
-	}
-}
-
-func TestCompleteCaseAlertDeliveryAtomic(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	s := newTestStore(t)
-	defer s.Close()
-	const ws = models.DefaultWorkspaceID
-	const hostID = "host_cad"
-	const caseID = "case_cad"
-	now := time.Now().UTC().Truncate(time.Millisecond)
-	nowMs := now.UnixMilli()
-	mustHost(t, s, ws, hostID, "cad-host")
-	if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "cad-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
-		t.Fatalf("upsert host: %v", err)
-	}
-	c := makeCaseForReconcile(ws, hostID, caseID, "cad-key")
-	c.DeliveryState = map[string]models.CaseChannelDeliveryState{
-		"chan_resolve": {DedupKey: "d1", DesiredAction: "resolve"},
-		"chan_ack":     {DedupKey: "d2", DesiredAction: "acknowledge"},
-	}
-	applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
-	resolveOutbox := &models.DeliveryOutboxItem{
-		ID: "dlv_rec_resolve", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert,
-		DedupeKey: "case_alert:reconciled:resolve:chan_resolve:case_cad:1", PayloadJSON: `{"action":"resolve"}`,
-	}
-	ackOutbox := &models.DeliveryOutboxItem{
-		ID: "dlv_rec_ack", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert,
-		DedupeKey: "case_alert:reconciled:acknowledge:chan_ack:case_cad:1", PayloadJSON: `{"action":"acknowledge"}`,
-	}
-	next, err := s.CompleteCaseAlertDelivery(ctx, store.CompleteCaseAlertDeliveryParams{
-		WorkspaceID: ws, CaseID: caseID, ChannelID: "chan_resolve", Action: "trigger",
-		DedupKey: "d1", NowMs: nowMs + 1, ReconciledResolveOutbox: resolveOutbox,
-	})
-	if err != nil {
-		t.Fatalf("complete trigger with reconcile resolve: %v", err)
-	}
-	if !next.Triggered || next.Resolved || next.DesiredAction != "resolve" || next.LastAction != "trigger" || next.LastActionAtMs != nowMs+1 {
-		t.Fatalf("next after trigger = %+v", next)
-	}
-	var outboxCount int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE workspace_id = ? AND id = ?`, ws, "dlv_rec_resolve").Scan(&outboxCount); err != nil || outboxCount != 1 {
-		t.Fatalf("reconciled resolve outbox count = %d, %v", outboxCount, err)
-	}
-	next, err = s.CompleteCaseAlertDelivery(ctx, store.CompleteCaseAlertDeliveryParams{
-		WorkspaceID: ws, CaseID: caseID, ChannelID: "chan_ack", Action: "trigger",
-		DedupKey: "d2", NowMs: nowMs + 2, ReconciledAckOutbox: ackOutbox,
-	})
-	if err != nil {
-		t.Fatalf("complete trigger with reconcile ack: %v", err)
-	}
-	if !next.Triggered || next.Resolved || next.DesiredAction != "acknowledge" || next.LastActionAtMs != nowMs+2 {
-		t.Fatalf("next after trigger ack = %+v", next)
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE workspace_id = ? AND id = ?`, ws, "dlv_rec_ack").Scan(&outboxCount); err != nil || outboxCount != 1 {
-		t.Fatalf("reconciled ack outbox count = %d, %v", outboxCount, err)
-	}
-	badOutbox := &models.DeliveryOutboxItem{
-		ID: "dlv_bad_ws", WorkspaceID: "ws_foreign", Kind: models.DeliveryKindCaseAlert,
-		DedupeKey: "case_alert:reconciled:resolve:chan_resolve:case_cad:1:bad", PayloadJSON: `{"action":"resolve"}`,
-	}
-	if _, err := s.CompleteCaseAlertDelivery(ctx, store.CompleteCaseAlertDeliveryParams{
-		WorkspaceID: ws, CaseID: caseID, ChannelID: "chan_resolve", Action: "acknowledge",
-		DedupKey: "d1", NowMs: nowMs + 3, ReconciledResolveOutbox: badOutbox,
-	}); err == nil || !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("foreign reconciled outbox err = %v", err)
-	}
-	reloaded, err := s.GetCase(ctx, ws, caseID)
-	if err != nil {
-		t.Fatalf("reload case: %v", err)
-	}
-	if st := reloaded.DeliveryState["chan_resolve"]; st.LastAction != "trigger" || st.LastActionAtMs != nowMs+1 || !st.Triggered || st.DesiredAction != "resolve" {
-		t.Fatalf("delivery state mutated on failed reconcile insert: %+v", st)
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_outbox WHERE workspace_id = ? AND id = ?`, "ws_foreign", "dlv_bad_ws").Scan(&outboxCount); err != nil || outboxCount != 0 {
-		t.Fatalf("bad outbox inserted = %d, %v", outboxCount, err)
-	}
-}
-
 func TestCaseLifecycleAtomicDesiredActions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -3526,7 +3107,7 @@ func TestCaseLifecycleAtomicDesiredActions(t *testing.T) {
 	if _, err := s.ResolveCaseManual(ctx, store.CaseLifecycleTransitionParams{
 		WorkspaceID: ws, CaseID: "case_res", ExpectedCaseVersion: 1, Actor: "alice",
 		Reason: "fixed", ResolutionKind: models.CaseResolutionManual, NowMs: nowMs + 2,
-		OutboxItems: []models.DeliveryOutboxItem{{ID: "dlv_bad", WorkspaceID: "ws_other", Kind: models.DeliveryKindCaseAlert, DedupeKey: "bad", PayloadJSON: `{}`}},
+		OutboxItems: []models.DeliveryOutboxItem{{ID: "dlv_bad", WorkspaceID: "ws_other", Kind: models.DeliveryKindCaseWebhook, DedupeKey: "bad", PayloadJSON: `{}`}},
 	}); err == nil {
 		t.Fatal("expected foreign outbox workspace to fail")
 	}
@@ -3584,7 +3165,7 @@ func TestCaseLifecycleAtomicDesiredActions(t *testing.T) {
 			WorkspaceID: ws, EventID: "aud_ver_deliv_bad", EventTimeMs: nowMs + 5,
 			PayloadHash: caseTestHashArray("audit-ver-deliv-bad"), PayloadJSON: `{"event":"case.verified"}`,
 		},
-		OutboxItems: []models.DeliveryOutboxItem{{ID: "dlv_bad_ver", WorkspaceID: "ws_other", Kind: models.DeliveryKindCaseAlert, DedupeKey: "bad", PayloadJSON: `{}`}},
+		OutboxItems: []models.DeliveryOutboxItem{{ID: "dlv_bad_ver", WorkspaceID: "ws_other", Kind: models.DeliveryKindCaseWebhook, DedupeKey: "bad", PayloadJSON: `{}`}},
 	}
 	if _, err := s.CommitCaseVerification(ctx, badParams); err == nil {
 		t.Fatal("expected foreign verification outbox workspace to fail")
@@ -3634,8 +3215,8 @@ func TestCaseLifecycleTransitionBuildsChannelOutboxInTx(t *testing.T) {
 	build := func(action string) func(models.Case, string) *models.DeliveryOutboxItem {
 		return func(c models.Case, channelID string) *models.DeliveryOutboxItem {
 			return &models.DeliveryOutboxItem{
-				WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert,
-				DedupeKey:   "case_alert:" + channelID + ":" + c.ID + ":" + action,
+				WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook,
+				DedupeKey:   "case_webhook:" + channelID + ":" + c.ID + ":" + action,
 				PayloadJSON: `{"channel_id":"` + channelID + `","action":"` + action + `"}`,
 			}
 		}
@@ -3653,7 +3234,7 @@ func TestCaseLifecycleTransitionBuildsChannelOutboxInTx(t *testing.T) {
 	var dedupeKey, payloadJSON string
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT dedupe_key, payload_json FROM delivery_outbox WHERE workspace_id = ? AND dedupe_key = ?`,
-		ws, "case_alert:chan_live:case_ack_tx:acknowledge").Scan(&dedupeKey, &payloadJSON); err != nil {
+		ws, "case_webhook:chan_live:case_ack_tx:acknowledge").Scan(&dedupeKey, &payloadJSON); err != nil {
 		t.Fatalf("ack builder outbox missing: %v", err)
 	}
 	if !strings.Contains(payloadJSON, `"action":"acknowledge"`) {
@@ -3672,7 +3253,7 @@ func TestCaseLifecycleTransitionBuildsChannelOutboxInTx(t *testing.T) {
 	}
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT dedupe_key, payload_json FROM delivery_outbox WHERE workspace_id = ? AND dedupe_key = ?`,
-		ws, "case_alert:chan_live:case_res_tx:resolve").Scan(&dedupeKey, &payloadJSON); err != nil {
+		ws, "case_webhook:chan_live:case_res_tx:resolve").Scan(&dedupeKey, &payloadJSON); err != nil {
 		t.Fatalf("resolve builder outbox missing: %v", err)
 	}
 	if !strings.Contains(payloadJSON, `"action":"resolve"`) {
@@ -3683,8 +3264,8 @@ func TestCaseLifecycleTransitionBuildsChannelOutboxInTx(t *testing.T) {
 		"chan_live": {DedupKey: "d1", Triggered: true},
 	})
 	dup := models.DeliveryOutboxItem{
-		WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert,
-		DedupeKey: "case_alert:chan_live:case_res_dedupe:resolve", PayloadJSON: `{"prebuilt":true}`,
+		WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook,
+		DedupeKey: "case_webhook:chan_live:case_res_dedupe:resolve", PayloadJSON: `{"prebuilt":true}`,
 	}
 	if _, err := s.ResolveCaseManual(ctx, store.CaseLifecycleTransitionParams{
 		WorkspaceID: ws, CaseID: "case_res_dedupe", ExpectedCaseVersion: 1, Actor: "alice",
@@ -3697,7 +3278,7 @@ func TestCaseLifecycleTransitionBuildsChannelOutboxInTx(t *testing.T) {
 	var count int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM delivery_outbox WHERE workspace_id = ? AND dedupe_key = ?`,
-		ws, "case_alert:chan_live:case_res_dedupe:resolve").Scan(&count); err != nil || count != 1 {
+		ws, "case_webhook:chan_live:case_res_dedupe:resolve").Scan(&count); err != nil || count != 1 {
 		t.Fatalf("deduped outbox count = %d, %v", count, err)
 	}
 }
@@ -3773,7 +3354,7 @@ func TestDeferDeliveryFencedAndWakeDeferred(t *testing.T) {
 	}
 	for _, item := range []models.DeliveryOutboxItem{
 		{ID: "dlv_open", WorkspaceID: ws, Kind: models.DeliveryKindCaseOpened, DedupeKey: "opened:1", PayloadJSON: `{}`, CreatedAt: now, UpdatedAt: now, NextAttemptAt: now},
-		{ID: "dlv_wake_future", WorkspaceID: ws, Kind: models.DeliveryKindCaseWakeup, DedupeKey: "wake:1", PayloadJSON: `{}`, CreatedAt: now, UpdatedAt: now, NextAttemptAt: future},
+		{ID: "dlv_webhook_future", WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook, DedupeKey: "webhook:1", PayloadJSON: `{}`, CreatedAt: now, UpdatedAt: now, NextAttemptAt: future},
 	} {
 		if _, err := s.EnqueueDelivery(ctx, item); err != nil {
 			t.Fatalf("enqueue %s: %v", item.ID, err)
@@ -3817,8 +3398,8 @@ func TestDeferDeliveryFencedAndWakeDeferred(t *testing.T) {
 		t.Fatalf("woken row = status=%s attempts=%d next=%s", status, attempts, nextAttempt)
 	}
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT next_attempt_at FROM delivery_outbox WHERE id = 'dlv_wake_future'`).Scan(&nextAttempt); err != nil || nextAttempt != formatTime(future) {
-		t.Fatalf("future wakeup next = %s, %v", nextAttempt, err)
+		`SELECT next_attempt_at FROM delivery_outbox WHERE id = 'dlv_webhook_future'`).Scan(&nextAttempt); err != nil || nextAttempt != formatTime(future) {
+		t.Fatalf("future webhook next = %s, %v", nextAttempt, err)
 	}
 	claimed, err = s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseOpened}, now, time.Minute, 10)
 	if err != nil || len(claimed) != 1 || claimed[0].ID != "dlv_open" || claimed[0].Attempts != 1 {
@@ -3855,69 +3436,68 @@ func TestDeferDeliveryFencedAndWakeDeferred(t *testing.T) {
 	}
 }
 
-func TestMintWakeupOAuthTokenAtomicStrictGuards(t *testing.T) {
+func TestMintWebhookOAuthTokenAtomicStrictGuards(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	s := newTestStore(t)
 	defer s.Close()
 	const ws = models.DefaultWorkspaceID
-	wakeup, _, caseID := setupWakeupCaseEnv(t, s, ws, models.WakeupDelegatorSession, "usr_wakeup_delegator", "")
+	webhook, _, caseID := setupWebhookCaseEnv(t, s, ws, models.WebhookDelegatorSession, "usr_webhook_delegator", "")
 	token := func(id string) models.OAuthToken {
-		return models.OAuthToken{ID: id, TokenHash: id + "-hash", ClientID: "vulnfrog-wakeup", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)}
+		return models.OAuthToken{ID: id, TokenHash: id + "-hash", ClientID: "vulnfrog-webhook", WorkspaceID: ws, Scope: "read", ExpiresAt: now.Add(10 * time.Minute)}
 	}
-	base := store.WakeupTokenMintParams{
-		WorkspaceID: ws, WakeupID: wakeup.ID, ExpectedUpdatedAt: wakeup.UpdatedAt,
+	base := store.WebhookTokenMintParams{
+		WorkspaceID: ws, WebhookID: webhook.ID, ExpectedUpdatedAt: webhook.UpdatedAt,
 		ExpectedURL: "https://hooks.example.com/case", CaseID: caseID, ExpectedCaseVersion: 1,
-		TriggerFindingID: "fnd_wakeup", TriggerEvent: models.WakeupEventFindingOpened,
+		TriggerFindingID: "fnd_webhook", TriggerEvent: models.WebhookEventCaseOpened,
 		Resource: "mcp://cases/" + caseID, Token: token("otok_guard_ok"), Now: now,
 	}
-	if err := s.MintWakeupOAuthTokenAtomic(ctx, base); err != nil {
+	if err := s.MintWebhookOAuthTokenAtomic(ctx, base); err != nil {
 		t.Fatalf("baseline mint: %v", err)
 	}
-	checkDenied := func(name string, mutate func(*store.WakeupTokenMintParams)) {
+	checkDenied := func(name string, mutate func(*store.WebhookTokenMintParams)) {
 		t.Helper()
 		params := base
 		params.Token = token("otok_" + name)
 		mutate(&params)
-		if err := s.MintWakeupOAuthTokenAtomic(ctx, params); !errors.Is(err, store.ErrWakeupDelegationDenied) {
-			t.Fatalf("%s err = %v, want ErrWakeupDelegationDenied", name, err)
+		if err := s.MintWebhookOAuthTokenAtomic(ctx, params); !errors.Is(err, store.ErrWebhookDelegationDenied) {
+			t.Fatalf("%s err = %v, want ErrWebhookDelegationDenied", name, err)
 		}
 	}
-	checkDenied("missing_url", func(p *store.WakeupTokenMintParams) { p.ExpectedURL = "" })
-	checkDenied("missing_updated_at", func(p *store.WakeupTokenMintParams) { p.ExpectedUpdatedAt = time.Time{} })
-	checkDenied("missing_trigger_finding", func(p *store.WakeupTokenMintParams) { p.TriggerFindingID = " " })
-	checkDenied("missing_trigger_event", func(p *store.WakeupTokenMintParams) { p.TriggerEvent = "" })
-	checkDenied("zero_case_version", func(p *store.WakeupTokenMintParams) { p.ExpectedCaseVersion = 0 })
-	checkDenied("unsubscribed_event", func(p *store.WakeupTokenMintParams) { p.TriggerEvent = models.WakeupEventRuntimeDetection })
-	checkDenied("unknown_finding", func(p *store.WakeupTokenMintParams) { p.TriggerFindingID = "fnd_missing" })
+	checkDenied("missing_url", func(p *store.WebhookTokenMintParams) { p.ExpectedURL = "" })
+	checkDenied("missing_updated_at", func(p *store.WebhookTokenMintParams) { p.ExpectedUpdatedAt = time.Time{} })
+	checkDenied("missing_trigger_finding", func(p *store.WebhookTokenMintParams) { p.TriggerFindingID = " " })
+	checkDenied("missing_trigger_event", func(p *store.WebhookTokenMintParams) { p.TriggerEvent = "" })
+	checkDenied("zero_case_version", func(p *store.WebhookTokenMintParams) { p.ExpectedCaseVersion = 0 })
+	checkDenied("unsubscribed_event", func(p *store.WebhookTokenMintParams) { p.TriggerEvent = models.WebhookEventRuntimeAlert })
+	checkDenied("unknown_finding", func(p *store.WebhookTokenMintParams) { p.TriggerFindingID = "fnd_missing" })
 
-	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'suppressed' WHERE workspace_id = ? AND id = 'fnd_wakeup'`, ws); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'suppressed' WHERE workspace_id = ? AND id = 'fnd_webhook'`, ws); err != nil {
 		t.Fatalf("suppress finding: %v", err)
 	}
-	checkDenied("suppressed_finding", func(*store.WakeupTokenMintParams) {})
-	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'resolved' WHERE workspace_id = ? AND id = 'fnd_wakeup'`, ws); err != nil {
+	checkDenied("suppressed_finding", func(*store.WebhookTokenMintParams) {})
+	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'resolved' WHERE workspace_id = ? AND id = 'fnd_webhook'`, ws); err != nil {
 		t.Fatalf("resolve finding: %v", err)
 	}
-	checkDenied("resolved_finding", func(*store.WakeupTokenMintParams) {})
-	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'open', severity = 'low' WHERE workspace_id = ? AND id = 'fnd_wakeup'`, ws); err != nil {
+	checkDenied("resolved_finding", func(*store.WebhookTokenMintParams) {})
+	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET status = 'open', severity = 'low' WHERE workspace_id = ? AND id = 'fnd_webhook'`, ws); err != nil {
 		t.Fatalf("downgrade finding: %v", err)
 	}
-	checkDenied("below_severity", func(*store.WakeupTokenMintParams) {})
-	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET severity = 'high' WHERE workspace_id = ? AND id = 'fnd_wakeup'`, ws); err != nil {
+	checkDenied("below_severity", func(*store.WebhookTokenMintParams) {})
+	if _, err := s.db.ExecContext(ctx, `UPDATE findings SET severity = 'high' WHERE workspace_id = ? AND id = 'fnd_webhook'`, ws); err != nil {
 		t.Fatalf("restore finding severity: %v", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE agent_wakeups SET enabled = 0 WHERE workspace_id = ? AND id = ?`, ws, wakeup.ID); err != nil {
-		t.Fatalf("disable wakeup: %v", err)
+	if _, err := s.db.ExecContext(ctx, `UPDATE webhooks SET enabled = 0 WHERE workspace_id = ? AND id = ?`, ws, webhook.ID); err != nil {
+		t.Fatalf("disable webhook: %v", err)
 	}
-	checkDenied("disabled_wakeup", func(*store.WakeupTokenMintParams) {})
-	if _, err := s.db.ExecContext(ctx, `UPDATE agent_wakeups SET enabled = 1, events_json = '["FINDING_OPENED"]' WHERE workspace_id = ? AND id = ?`, ws, wakeup.ID); err != nil {
-		t.Fatalf("restore wakeup: %v", err)
+	checkDenied("disabled_webhook", func(*store.WebhookTokenMintParams) {})
+	if _, err := s.db.ExecContext(ctx, `UPDATE webhooks SET enabled = 1, events_json = '["CASE.OPENED"]' WHERE workspace_id = ? AND id = ?`, ws, webhook.ID); err != nil {
+		t.Fatalf("restore webhook: %v", err)
 	}
 	params := base
 	params.Token = token("otok_guard_ci")
-	params.TriggerEvent = "finding_opened"
-	if err := s.MintWakeupOAuthTokenAtomic(ctx, params); err != nil {
+	if err := s.MintWebhookOAuthTokenAtomic(ctx, params); err != nil {
 		t.Fatalf("case-insensitive subscribed event mint: %v", err)
 	}
 }
@@ -4025,9 +3605,9 @@ func TestCountPendingDeliveriesByKind(t *testing.T) {
 	items := []models.DeliveryOutboxItem{
 		{ID: "dlv_count_p1", WorkspaceID: ws, Kind: models.DeliveryKindAudit, DedupeKey: "audit:1", PayloadJSON: "{}", Status: models.DeliveryStatusPending},
 		{ID: "dlv_count_p2", WorkspaceID: ws, Kind: models.DeliveryKindAudit, DedupeKey: "audit:2", PayloadJSON: "{}", Status: models.DeliveryStatusPending},
-		{ID: "dlv_count_l1", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert, DedupeKey: "alert:1", PayloadJSON: "{}", Status: models.DeliveryStatusLeased},
+		{ID: "dlv_count_l1", WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook, DedupeKey: "webhook:1", PayloadJSON: "{}", Status: models.DeliveryStatusLeased},
 		{ID: "dlv_count_d1", WorkspaceID: ws, Kind: models.DeliveryKindAudit, DedupeKey: "audit:3", PayloadJSON: "{}", Status: models.DeliveryStatusDelivered},
-		{ID: "dlv_count_dl1", WorkspaceID: ws, Kind: models.DeliveryKindWakeup, DedupeKey: "wakeup:1", PayloadJSON: "{}", Status: models.DeliveryStatusDeadLetter},
+		{ID: "dlv_count_dl1", WorkspaceID: ws, Kind: models.DeliveryKindWebhook, DedupeKey: "webhook:1", PayloadJSON: "{}", Status: models.DeliveryStatusDeadLetter},
 	}
 	for _, item := range items {
 		item.CreatedAt, item.UpdatedAt, item.NextAttemptAt = now, now, now
@@ -4040,7 +3620,7 @@ func TestCountPendingDeliveriesByKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CountPendingDeliveriesByKind: %v", err)
 	}
-	want := map[string]int{models.DeliveryKindAudit: 2, models.DeliveryKindCaseAlert: 1}
+	want := map[string]int{models.DeliveryKindAudit: 2, models.DeliveryKindCaseWebhook: 1}
 	if len(counts) != len(want) {
 		t.Fatalf("pending delivery counts = %v, want %v", counts, want)
 	}
@@ -5174,16 +4754,11 @@ func TestCaseLifecycleTransitionsNeverMoveUpdatedMsBackward(t *testing.T) {
 		applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
 		baseMs := c.UpdatedMs
 		advancedMs := baseMs + 5000
-		// Advance cases.updated_ms without bumping version via real alert delivery completion.
-		if _, err := s.CompleteCaseAlertDelivery(ctx, store.CompleteCaseAlertDeliveryParams{
-			WorkspaceID: ws,
-			CaseID:      id,
-			ChannelID:   "ch_1",
-			Action:      "trigger",
-			DedupKey:    "dedup-" + id,
-			NowMs:       advancedMs,
-		}); err != nil {
-			t.Fatalf("CompleteCaseAlertDelivery: %v", err)
+		if err := s.UpdateCaseDeliveryState(ctx, ws, id, "ch_1", models.CaseChannelDeliveryState{Triggered: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.SetCaseChannelDesiredAction(ctx, ws, id, "ch_1", "trigger", "dedup-"+id, advancedMs); err != nil {
+			t.Fatal(err)
 		}
 		loaded, err := s.GetCase(ctx, ws, id)
 		if err != nil {
@@ -5595,22 +5170,49 @@ func TestGetActiveCasesForFindings(t *testing.T) {
 	}
 }
 
-type detachChannelLookupCounter struct {
-	*sql.Tx
-	channelLookups int
-}
-
-func (c *detachChannelLookupCounter) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	if strings.Contains(query, "SELECT channel_type FROM alert_channels") {
-		c.channelLookups++
-	}
-	return c.Tx.QueryRowContext(ctx, query, args...)
-}
-
-func TestDetachHostCasesBatchedOutboxAndChannelTypeCache(t *testing.T) {
+func TestDetachHostCasesBatchedOutbox(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	t.Run("delete host cancels only active webhook retries for its cases", func(t *testing.T) {
+		t.Parallel()
+		s := newTestStore(t)
+		defer s.Close()
+		const ws = models.DefaultWorkspaceID
+		for _, host := range []string{"host_a", "host_b"} {
+			mustHost(t, s, ws, host, host)
+			insertCaseTestRow(t, s, ws, host, "case_"+host, "key_"+host, "open", 1, now.UnixMilli(), nil, nil)
+		}
+		rows := []struct {
+			id, status, payload string
+			keep                bool
+		}{
+			{"pending", models.DeliveryStatusPending, `{"case_id":"case_host_a"}`, false},
+			{"leased", models.DeliveryStatusLeased, `{"case_id":"case_host_a"}`, false},
+			{"done", models.DeliveryStatusDelivered, `{"case_id":"case_host_a"}`, true},
+			{"other", models.DeliveryStatusPending, `{"case_id":"case_host_b"}`, true},
+			{"invalid", models.DeliveryStatusPending, `{`, true},
+		}
+		for _, row := range rows {
+			if ok, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
+				ID: row.id, WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook, Status: row.status,
+				DedupeKey: "webhook:whk_a:case.opened:" + row.id, PayloadJSON: row.payload,
+			}); err != nil || !ok {
+				t.Fatalf("enqueue %s: ok=%t err=%v", row.id, ok, err)
+			}
+		}
+		if err := s.DeleteHost(ctx, ws, "host_a"); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			var present bool
+			err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_outbox WHERE id=?)`, row.id).Scan(&present)
+			if err != nil || present != row.keep {
+				t.Fatalf("%s present=%t err=%v, want %t", row.id, present, err, row.keep)
+			}
+		}
+	})
 
 	t.Run("move host deletes exact keys in batches and preserves shared prefixes", func(t *testing.T) {
 		t.Parallel()
@@ -5644,26 +5246,19 @@ func TestDetachHostCasesBatchedOutboxAndChannelTypeCache(t *testing.T) {
 			id, ws, kind, dedupeKey, status string
 		}
 		seeds := []outboxSeed{
-			{"dlv_p_wake_exact", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p", "retry"},
-			{"dlv_p_wake_range", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p:wkp_1:fp:evt", models.DeliveryStatusPending},
 			{"dlv_p_open_exact", src, models.DeliveryKindCaseOpened, "case_opened:case_p", models.DeliveryStatusPending},
 			{"dlv_p_open_range", src, models.DeliveryKindCaseOpened, "case_opened:case_p:mw_1:host:case_p", models.DeliveryStatusPending},
-			{"dlv_b_wake_exact", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_b", models.DeliveryStatusLeased},
-			{"dlv_b_wake_range", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_b:wkp_1:fp:evt", models.DeliveryStatusPending},
 			{"dlv_b_open_exact", src, models.DeliveryKindCaseOpened, "case_opened:case_b", models.DeliveryStatusPending},
 			{"dlv_b_open_range", src, models.DeliveryKindCaseOpened, "case_opened:case_b:mw_1:host:case_b", models.DeliveryStatusPending},
-			{"dlv_done_delivered", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_done", models.DeliveryStatusDelivered},
-			{"dlv_p2_wake_exact", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p2", models.DeliveryStatusPending},
-			{"dlv_p2_wake_range", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p2:wkp_1:fp:evt", models.DeliveryStatusPending},
+			{"dlv_done_delivered", src, models.DeliveryKindCaseOpened, "case_opened:case_done", models.DeliveryStatusDelivered},
 			{"dlv_p2_open_exact", src, models.DeliveryKindCaseOpened, "case_opened:case_p2", models.DeliveryStatusPending},
 			{"dlv_p2_open_range", src, models.DeliveryKindCaseOpened, "case_opened:case_p2:mw_1:host:case_p2", models.DeliveryStatusPending},
-			{"dlv_p0_wake_range", src, models.DeliveryKindCaseWakeup, "case_wakeup:case_p0:wkp_1:fp:evt", models.DeliveryStatusPending},
 			{"dlv_p0_open_range", src, models.DeliveryKindCaseOpened, "case_opened:case_p0:mw_1:host:case_p0", models.DeliveryStatusPending},
-			{"dlv_dst_same_key", dst, models.DeliveryKindCaseWakeup, "case_wakeup:case_p", models.DeliveryStatusPending},
+			{"dlv_dst_same_key", dst, models.DeliveryKindCaseOpened, "case_opened:case_p", models.DeliveryStatusPending},
 		}
 		wantDeleted := map[string]bool{
-			"dlv_p_wake_exact": true, "dlv_p_wake_range": true, "dlv_p_open_exact": true, "dlv_p_open_range": true,
-			"dlv_b_wake_exact": true, "dlv_b_wake_range": true, "dlv_b_open_exact": true, "dlv_b_open_range": true,
+			"dlv_p_open_exact": true, "dlv_p_open_range": true,
+			"dlv_b_open_exact": true, "dlv_b_open_range": true,
 		}
 		for _, seed := range seeds {
 			if ok, err := s.EnqueueDelivery(ctx, models.DeliveryOutboxItem{
@@ -5717,180 +5312,6 @@ func TestDetachHostCasesBatchedOutboxAndChannelTypeCache(t *testing.T) {
 			t.Fatalf("remaining outbox count = %d, want %d", len(remaining), len(seeds)-len(wantDeleted))
 		}
 	})
-
-	t.Run("delete host uses configured channel type and falls back to pagerduty", func(t *testing.T) {
-		t.Parallel()
-		s := newTestStore(t)
-		defer s.Close()
-		const ws = models.DefaultWorkspaceID
-		const hostID = "host_detach_channel_types"
-		const caseID = "case_detach_channel_types"
-		mustHost(t, s, ws, hostID, "detach-channel-host")
-		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "detach-channel-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
-			t.Fatalf("set host: %v", err)
-		}
-		if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
-			ID: "chan_slack_detach", WorkspaceID: ws, Name: "Slack", Type: models.AlertChannelSlack,
-			Enabled: true, MinSeverity: models.SeverityHigh,
-		}); err != nil {
-			t.Fatalf("create slack channel: %v", err)
-		}
-		insertCaseTestRow(t, s, ws, hostID, caseID, "key-chan", "open", 1, now.UnixMilli(), nil, nil)
-		states := map[string]models.CaseChannelDeliveryState{
-			"chan_slack_detach":   {DedupKey: "dedup-slack", Triggered: true, DesiredAction: "acknowledge"},
-			"chan_missing_detach": {DedupKey: "dedup-missing", Triggered: true, DesiredAction: "acknowledge"},
-		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE cases SET delivery_state_json = ? WHERE workspace_id = ? AND id = ?`, encodeJSON(states), ws, caseID); err != nil {
-			t.Fatalf("set delivery state: %v", err)
-		}
-		if err := s.DeleteHost(ctx, ws, hostID); err != nil {
-			t.Fatalf("delete host: %v", err)
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT payload_json FROM delivery_outbox WHERE workspace_id = ? AND kind = ?`, ws, models.DeliveryKindCaseAlert)
-		if err != nil {
-			t.Fatalf("query resolve outbox: %v", err)
-		}
-		defer rows.Close()
-		channelTypes := map[string]string{}
-		for rows.Next() {
-			var payload string
-			if err := rows.Scan(&payload); err != nil {
-				t.Fatalf("scan resolve payload: %v", err)
-			}
-			var decoded map[string]any
-			if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
-				t.Fatalf("decode resolve payload: %v", err)
-			}
-			if decoded["action"] != "resolve" || decoded["case_id"] != caseID {
-				t.Fatalf("resolve payload = %+v", decoded)
-			}
-			channelID, _ := decoded["channel_id"].(string)
-			channelType, _ := decoded["channel_type"].(string)
-			channelTypes[channelID] = channelType
-		}
-		if err := rows.Err(); err != nil {
-			t.Fatalf("resolve rows err: %v", err)
-		}
-		if len(channelTypes) != 2 || channelTypes["chan_slack_detach"] != string(models.AlertChannelSlack) ||
-			channelTypes["chan_missing_detach"] != string(models.AlertChannelPagerDuty) {
-			t.Fatalf("resolve channel types = %v", channelTypes)
-		}
-	})
-
-	t.Run("channel type lookups are cached per detach transaction", func(t *testing.T) {
-		t.Parallel()
-		s := newTestStore(t)
-		defer s.Close()
-		const ws = models.DefaultWorkspaceID
-		const hostID = "host_detach_cache"
-		mustHost(t, s, ws, hostID, "detach-cache-host")
-		if err := s.UpsertHost(ctx, models.Host{ID: hostID, WorkspaceID: ws, Hostname: "detach-cache-host", Status: models.HostStatusOnline, Revision: 1}); err != nil {
-			t.Fatalf("set host: %v", err)
-		}
-		if err := s.UpsertAlertChannel(ctx, models.AlertChannel{
-			ID: "chan_slack_cache", WorkspaceID: ws, Name: "Slack Cache", Type: models.AlertChannelSlack,
-			Enabled: true, MinSeverity: models.SeverityHigh,
-		}); err != nil {
-			t.Fatalf("create slack channel: %v", err)
-		}
-		states := map[string]models.CaseChannelDeliveryState{
-			"chan_slack_cache":   {DedupKey: "dedup-slack", Triggered: true, DesiredAction: "acknowledge"},
-			"chan_missing_cache": {DedupKey: "dedup-missing", Triggered: true, DesiredAction: "acknowledge"},
-		}
-		nowMs := now.UnixMilli()
-		for _, caseID := range []string{"case_cache_a", "case_cache_b"} {
-			insertCaseTestRow(t, s, ws, hostID, caseID, "key-"+caseID, "open", 1, nowMs, nil, nil)
-			if _, err := s.db.ExecContext(ctx, `UPDATE cases SET delivery_state_json = ? WHERE workspace_id = ? AND id = ?`, encodeJSON(states), ws, caseID); err != nil {
-				t.Fatalf("set state %s: %v", caseID, err)
-			}
-		}
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatalf("begin tx: %v", err)
-		}
-		defer tx.Rollback()
-		counter := &detachChannelLookupCounter{Tx: tx}
-		if err := detachHostCasesConn(ctx, counter, ws, hostID, now); err != nil {
-			t.Fatalf("detach host cases: %v", err)
-		}
-		if counter.channelLookups != 3 {
-			t.Fatalf("alert channel lookups = %d, want 3", counter.channelLookups)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatalf("commit detach: %v", err)
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT payload_json FROM delivery_outbox WHERE workspace_id = ? AND kind = ?`, ws, models.DeliveryKindCaseAlert)
-		if err != nil {
-			t.Fatalf("query resolve outbox: %v", err)
-		}
-		defer rows.Close()
-		resolveCounts := map[string]int{}
-		for rows.Next() {
-			var payload string
-			if err := rows.Scan(&payload); err != nil {
-				t.Fatalf("scan resolve payload: %v", err)
-			}
-			var decoded map[string]any
-			if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
-				t.Fatalf("decode resolve payload: %v", err)
-			}
-			channelID, _ := decoded["channel_id"].(string)
-			channelType, _ := decoded["channel_type"].(string)
-			if channelID == "chan_slack_cache" && channelType != string(models.AlertChannelSlack) {
-				t.Fatalf("slack resolve channel_type = %q", channelType)
-			}
-			if channelID == "chan_missing_cache" && channelType != string(models.AlertChannelPagerDuty) {
-				t.Fatalf("missing resolve channel_type = %q", channelType)
-			}
-			resolveCounts[channelID]++
-		}
-		if err := rows.Err(); err != nil {
-			t.Fatalf("resolve rows err: %v", err)
-		}
-		if resolveCounts["chan_slack_cache"] != 2 || resolveCounts["chan_missing_cache"] != 2 {
-			t.Fatalf("resolve counts = %v, want 2 per channel", resolveCounts)
-		}
-	})
-}
-
-func TestCancelPendingCaseAlertTriggerPreservesAttemptedState(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	const ws = models.DefaultWorkspaceID
-	now := time.Now().UTC().Truncate(time.Millisecond)
-	s := newTestStore(t)
-	defer s.Close()
-	const hostID, caseID = "host_cancel_attempt", "case_cancel_attempt"
-	mustHost(t, s, ws, hostID, hostID)
-	c := makeCaseForReconcile(ws, hostID, caseID, "cancel-attempt-key")
-	c.DeliveryState = map[string]models.CaseChannelDeliveryState{
-		"chan_cancel": {DedupKey: "dedup-cancel", DesiredAction: "trigger", TriggerAttempted: true},
-	}
-	applyInitialReconcile(t, s, ws, hostID, []models.Case{c}, nil)
-	item := models.DeliveryOutboxItem{
-		ID: "dlv_cancel_attempt", WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert,
-		DedupeKey:     "case_alert:chan_cancel:" + caseID + ":1:trigger",
-		PayloadJSON:   `{"action":"trigger","case_id":"` + caseID + `","channel_id":"chan_cancel","dedup_key":"dedup-cancel"}`,
-		NextAttemptAt: now,
-	}
-	if ok, err := s.EnqueueDelivery(ctx, item); err != nil || !ok {
-		t.Fatalf("enqueue: %v %v", ok, err)
-	}
-	if claimed, err := s.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindCaseAlert}, now, time.Minute, 10); err != nil || len(claimed) != 1 {
-		t.Fatalf("claim: %+v %v", claimed, err)
-	}
-	cleared, err := s.CancelPendingCaseAlertTriggerFenced(ctx, ws, caseID, "chan_cancel", "dedup-cancel", item.ID, 1, now)
-	if err != nil || !cleared {
-		t.Fatalf("cancel = %v, %v; want true, nil", cleared, err)
-	}
-	got, err := s.GetCase(ctx, ws, caseID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, ok := got.DeliveryState["chan_cancel"]
-	if !ok || st.DesiredAction != "" || !st.TriggerAttempted || st.DedupKey != "dedup-cancel" || st.Triggered || st.Acknowledged || st.Resolved {
-		t.Fatalf("state after cancel = %+v (present=%v)", st, ok)
-	}
 }
 
 func TestListCasesOrderByIDPaginatesAcrossUpdatedMsMutations(t *testing.T) {
@@ -5990,8 +5411,8 @@ func TestCaseLifecycleOutboxInheritsNotificationMaxAttempts(t *testing.T) {
 	}
 	build := func(c models.Case, channelID string) *models.DeliveryOutboxItem {
 		return &models.DeliveryOutboxItem{
-			WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert,
-			DedupeKey:   "case_alert:" + channelID + ":" + c.ID,
+			WorkspaceID: ws, Kind: models.DeliveryKindCaseWebhook,
+			DedupeKey:   "case_webhook:" + channelID + ":" + c.ID,
 			PayloadJSON: `{}`,
 		}
 	}
@@ -6010,7 +5431,7 @@ func TestCaseLifecycleOutboxInheritsNotificationMaxAttempts(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	for _, key := range []string{"case_alert:chan_live:case_attempts_ack", "case_alert:chan_live:case_attempts_res"} {
+	for _, key := range []string{"case_webhook:chan_live:case_attempts_ack", "case_webhook:chan_live:case_attempts_res"} {
 		var got int
 		if err := s.db.QueryRowContext(ctx, `SELECT max_attempts FROM delivery_outbox WHERE workspace_id = ? AND dedupe_key = ?`, ws, key).Scan(&got); err != nil {
 			t.Fatalf("query %s: %v", key, err)

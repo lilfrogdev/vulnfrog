@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +17,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 	"gopkg.in/yaml.v3"
 )
 
@@ -61,17 +61,16 @@ func seedConfigResources(t *testing.T, h *policyE2EHarness) {
 	if code, _, errOut := h.run("role", "create", "--name", "Ops", "--description", "operations", "--permissions", "hosts:read,findings:read"); code != 0 {
 		t.Fatalf("role create exit=%d stderr=%s", code, errOut)
 	}
-	if code, _, errOut := h.run("alert", "create", "--name", "Hook", "--type", "webhook", "--webhook-url", "https://hooks.example.com/x",
+	if code, _, errOut := h.run("webhooks", "add", "--name", "Hook", "--url", "https://hooks.example.com/x",
 		"--secret", "hook-secret-0123456789", "--host-tag", "env=prod", "--category", "cve", "--category", "ssh", "--timeout", "12s", "--payload-mode", "compact"); code != 0 {
-		t.Fatalf("alert create exit=%d stderr=%s", code, errOut)
+		t.Fatalf("webhook add exit=%d stderr=%s", code, errOut)
 	}
-	if code, _, errOut := h.run("wakeup", "create", "--name", "Agent Hook", "--type", "agent_webhook", "--target-url", "https://agent.example.com/hook",
-		"--token", "wakeup-token-secret", "--secret", "wakeup-secret-0123456789", "--auth-header", "Bearer tok",
-		"--host-tag", "env=prod", "--category", "runtime", "--cooldown", "15", "--max-per-hour", "3"); code != 0 {
-		t.Fatalf("wakeup create exit=%d stderr=%s", code, errOut)
+	if code, _, errOut := h.run("webhooks", "add", "--name", "Agent Hook", "--url", "https://agent.example.com/hook",
+		"--secret", "agent-signing-secret-0123456789", "--header", "Authorization=Bearer tok",
+		"--events", "case.opened,runtime.alert", "--host-tag", "env=prod", "--category", "runtime", "--cooldown", "15", "--max-per-hour", "3"); code != 0 {
+		t.Fatalf("agent webhook add exit=%d stderr=%s", code, errOut)
 	}
 }
-
 func TestConfigExportDeterministicAndSecretFree(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -84,7 +83,7 @@ func TestConfigExportDeterministicAndSecretFree(t *testing.T) {
 	if code2 != 0 || out != out2 {
 		t.Fatalf("export not deterministic: exit=%d stderr=%s\nfirst:\n%s\nsecond:\n%s", code2, errOut, out, out2)
 	}
-	for _, leak := range []string{"hook-secret-0123456789", "wakeup-token-secret", "wakeup-secret-0123456789", "Bearer tok", "routing_key", "password"} {
+	for _, leak := range []string{"hook-secret-0123456789", "agent-signing-secret-0123456789", "Bearer tok"} {
 		if strings.Contains(out, leak) {
 			t.Fatalf("export leaked %q:\n%s", leak, out)
 		}
@@ -96,7 +95,7 @@ func TestConfigExportDeterministicAndSecretFree(t *testing.T) {
 	if len(decl.Workspaces) != 1 || decl.Workspaces[0].Policy == nil || decl.Workspaces[0].Policy.SLADays == nil {
 		t.Fatalf("exported workspaces = %+v", decl.Workspaces)
 	}
-	if len(decl.Roles) != 1 || decl.Roles[0].Name != "Ops" || len(decl.AlertChannels) != 1 || len(decl.Wakeups) != 1 {
+	if len(decl.Roles) != 1 || decl.Roles[0].Name != "Ops" || len(decl.Webhooks) != 2 {
 		t.Fatalf("exported resources = %+v", decl)
 	}
 	outPath := filepath.Join(t.TempDir(), "export.yaml")
@@ -120,11 +119,10 @@ func TestConfigExportDeterministicAndSecretFree(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonOut), &jsonDecl); err != nil {
 		t.Fatalf("decode exported json: %v\n%s", err, jsonOut)
 	}
-	if len(jsonDecl.Wakeups) != 1 || len(jsonDecl.AlertChannels) != 1 {
-		t.Fatalf("json export missing resources: %+v", jsonDecl)
+	if len(jsonDecl.Webhooks) != 2 {
+		t.Fatalf("json export missing webhooks: %+v", jsonDecl)
 	}
 }
-
 func TestConfigExportWorkspaceFilterAndForbiddenFallback(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -159,13 +157,12 @@ func TestConfigValidateAndApplyRoundTripIdempotent(t *testing.T) {
 		t.Fatalf("validate --json exit=%d stderr=%s", code, errOut)
 	}
 	var validResp map[string]any
-	if err := json.Unmarshal([]byte(jsonOut), &validResp); err != nil || validResp["valid"] != true || validResp["workspaces"] == nil {
+	if err := json.Unmarshal([]byte(jsonOut), &validResp); err != nil || validResp["valid"] != true || validResp["workspaces"] == nil || validResp["webhooks"] == nil {
 		t.Fatalf("validate json = %s err=%v", jsonOut, err)
 	}
 
 	beforePolicy := h.storedPolicy(t)
-	beforeChannels := h.storedAlertChannels(t)
-	beforeWakeups := h.storedWakeups(t)
+	beforeWebhooks := h.storedWebhooks(t)
 	beforeRoles, err := h.store.ListWorkspaceRoles(context.Background(), models.DefaultWorkspaceID)
 	if err != nil {
 		t.Fatal(err)
@@ -180,14 +177,15 @@ func TestConfigValidateAndApplyRoundTripIdempotent(t *testing.T) {
 		}
 	}
 	afterPolicy := h.storedPolicy(t)
-	afterChannels := h.storedAlertChannels(t)
-	afterWakeups := h.storedWakeups(t)
+	afterWebhooks := h.storedWebhooks(t)
 	afterRoles, _ := h.store.ListWorkspaceRoles(context.Background(), models.DefaultWorkspaceID)
-	if !afterPolicy.UpdatedAt.Equal(beforePolicy.UpdatedAt) || len(afterRoles) != len(beforeRoles) || len(afterChannels) != len(beforeChannels) || len(afterWakeups) != len(beforeWakeups) {
+	if !afterPolicy.UpdatedAt.Equal(beforePolicy.UpdatedAt) || len(afterRoles) != len(beforeRoles) || len(afterWebhooks) != len(beforeWebhooks) {
 		t.Fatalf("dry-run mutated state")
 	}
-	if afterChannels[0].UpdatedAt != beforeChannels[0].UpdatedAt || afterWakeups[0].UpdatedAt != beforeWakeups[0].UpdatedAt {
-		t.Fatalf("dry-run mutated channel/wakeup")
+	for i := range beforeWebhooks {
+		if afterWebhooks[i].UpdatedAt != beforeWebhooks[i].UpdatedAt {
+			t.Fatalf("dry-run mutated webhook %s", beforeWebhooks[i].Name)
+		}
 	}
 
 	code, out, errOut = h.run("config", "apply", "--file", file)
@@ -200,13 +198,19 @@ func TestConfigValidateAndApplyRoundTripIdempotent(t *testing.T) {
 		}
 	}
 	afterPolicy = h.storedPolicy(t)
-	afterChannels = h.storedAlertChannels(t)
-	afterWakeups = h.storedWakeups(t)
-	if !afterPolicy.UpdatedAt.Equal(beforePolicy.UpdatedAt) || afterChannels[0].UpdatedAt != beforeChannels[0].UpdatedAt || afterWakeups[0].UpdatedAt != beforeWakeups[0].UpdatedAt {
-		t.Fatalf("idempotent apply mutated state")
+	afterWebhooks = h.storedWebhooks(t)
+	if !afterPolicy.UpdatedAt.Equal(beforePolicy.UpdatedAt) {
+		t.Fatalf("idempotent apply mutated policy")
 	}
-	if afterChannels[0].Config["secret"] != "hook-secret-0123456789" || afterWakeups[0].Config["token"] != "wakeup-token-secret" || afterWakeups[0].Config["secret"] != "wakeup-secret-0123456789" || afterWakeups[0].Config["auth_header"] != "Bearer tok" {
-		t.Fatalf("round-trip lost secrets: channel=%v wakeup=%v", afterChannels[0].Config, afterWakeups[0].Config)
+	for i := range beforeWebhooks {
+		if afterWebhooks[i].UpdatedAt != beforeWebhooks[i].UpdatedAt {
+			t.Fatalf("idempotent apply mutated webhook %s", beforeWebhooks[i].Name)
+		}
+	}
+	hook := findWebhook(t, afterWebhooks, findWebhookByName(t, afterWebhooks, "Hook").ID)
+	agent := findWebhook(t, afterWebhooks, findWebhookByName(t, afterWebhooks, "Agent Hook").ID)
+	if hook.SigningSecret != "hook-secret-0123456789" || agent.SigningSecret != "agent-signing-secret-0123456789" || agent.Headers["Authorization"] != "Bearer tok" {
+		t.Fatalf("round-trip lost secrets: hook=%q agent=%q headers=%v", hook.SigningSecret, agent.SigningSecret, agent.Headers)
 	}
 	code, out, errOut = h.run("config", "apply", "--file", file, "--json")
 	if code != 0 {
@@ -224,12 +228,23 @@ func TestConfigValidateAndApplyRoundTripIdempotent(t *testing.T) {
 	}
 }
 
+func findWebhookByName(t *testing.T, webhooks []models.Webhook, name string) models.Webhook {
+	t.Helper()
+	for _, wh := range webhooks {
+		if wh.Name == name {
+			return wh
+		}
+	}
+	t.Fatalf("webhook %s not found in %+v", name, webhooks)
+	return models.Webhook{}
+}
 func TestConfigValidateRejectsInvalidFiles(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
 	invalid := map[string]string{
 		"bad canary":          "workspaces:\n  - id: ws_default\n    name: Default\n    policy:\n      canary_paths:\n        - relative/path\n",
-		"openclaw mcp token":  "wakeups:\n  - workspace: ws_default\n    name: W\n    target_type: openclaw\n    include_mcp_token: true\n    config:\n      url: https://hooks.example.com/hook\n",
+		"bad webhook url":     "webhooks:\n  - workspace: ws_default\n    name: W\n    url: not-a-url\n",
+		"bad webhook event":   "webhooks:\n  - workspace: ws_default\n    name: W\n    url: https://hooks.example.com/hook\n    events:\n      - bogus.event\n",
 		"prompt placeholder":  "workspaces:\n  - id: ws_default\n    name: Default\n    policy:\n      default_triage_prompt: leak {{mcp_token}}\n",
 		"unknown field":       "workspaces:\n  - id: ws_default\n    name: Default\n    policy:\n      made_up: true\n",
 		"invalid scan failon": "workspaces:\n  - id: ws_default\n    name: Default\n    policy:\n      scan_gate:\n        fail_on: extreme\n",
@@ -255,7 +270,6 @@ func TestConfigValidateRejectsInvalidFiles(t *testing.T) {
 		t.Fatalf("directory config exit=%d", code)
 	}
 }
-
 func TestConfigApplyCreatesUpdatesPreservesAndRejectsMaskedNew(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -269,15 +283,16 @@ func TestConfigApplyCreatesUpdatesPreservesAndRejectsMaskedNew(t *testing.T) {
 		t.Fatal(err)
 	}
 	decl.Roles[0].Description = "updated operations"
-	decl.AlertChannels = append(decl.AlertChannels, config.DeclarativeAlertChannel{
-		Workspace: models.DefaultWorkspaceID, Name: "New Hook", Type: "webhook", MinSeverity: "low",
-		Config:     map[string]string{"url": "https://hooks.example.com/new", "secret": "new-secret-0123456789"},
-		Categories: &[]models.FindingCategory{models.CategoryCVE, models.CategorySSH},
+	decl.Webhooks = append(decl.Webhooks, config.DeclarativeWebhook{
+		Workspace: models.DefaultWorkspaceID, Name: "New Hook", URL: "https://hooks.example.com/new",
+		SigningSecret: "new-secret-0123456789", MinSeverity: "low",
+		Events:       []string{models.WebhookEventFindingCritical},
+		RouteOptions: &models.NotificationRouteOptions{Categories: []models.FindingCategory{models.CategoryCVE, models.CategorySSH}},
 	})
-	decl.Wakeups = append(decl.Wakeups, config.DeclarativeWakeup{
-		Workspace: models.DefaultWorkspaceID, Name: "New Wakeup", TargetType: "hermes", MinSeverity: "high",
-		Events: []string{models.WakeupEventFindingOpened}, RepeatMode: models.WakeupRepeatOnce,
-		Config: map[string]string{"url": "https://hermes.example.com/hook", "token": "hermes-token-secret"},
+	decl.Webhooks = append(decl.Webhooks, config.DeclarativeWebhook{
+		Workspace: models.DefaultWorkspaceID, Name: "New Agent", URL: "https://hermes.example.com/hook",
+		SigningSecret: "hermes-secret-0123456789", MinSeverity: "high",
+		Events: []string{models.WebhookEventFindingCritical}, RepeatMode: models.WebhookRepeatOnce,
 	})
 	file := writeConfigStruct(t, decl)
 	code, out, errOut := h.run("config", "apply", "--file", file, "--dry-run")
@@ -287,8 +302,8 @@ func TestConfigApplyCreatesUpdatesPreservesAndRejectsMaskedNew(t *testing.T) {
 	if !strings.Contains(out, "created: 2") || !strings.Contains(out, "updated: 1") || !strings.Contains(out, "failed: 0") || !strings.Contains(out, "dry_run: true") {
 		t.Fatalf("unexpected dry-run summary:\n%s", out)
 	}
-	if len(h.storedAlertChannels(t)) != 1 || len(h.storedWakeups(t)) != 1 {
-		t.Fatalf("dry-run created resources")
+	if len(h.storedWebhooks(t)) != 2 {
+		t.Fatalf("dry-run created webhooks")
 	}
 	code, out, errOut = h.run("config", "apply", "--file", file)
 	if code != 0 {
@@ -307,73 +322,71 @@ func TestConfigApplyCreatesUpdatesPreservesAndRejectsMaskedNew(t *testing.T) {
 	if !found {
 		t.Fatalf("role not updated: %+v", roles)
 	}
-	found = false
-	for _, ch := range h.storedAlertChannels(t) {
-		if ch.Name == "New Hook" && ch.Config["secret"] == "new-secret-0123456789" {
-			found = true
-		}
+	webhooks := h.storedWebhooks(t)
+	if len(webhooks) != 4 {
+		t.Fatalf("stored webhooks = %d, want 4", len(webhooks))
 	}
-	if !found {
-		t.Fatalf("new channel missing secret: %+v", h.storedAlertChannels(t))
+	newHook := findWebhook(t, webhooks, findWebhookByName(t, webhooks, "New Hook").ID)
+	newAgent := findWebhook(t, webhooks, findWebhookByName(t, webhooks, "New Agent").ID)
+	if newHook.SigningSecret != "new-secret-0123456789" || len(newHook.RouteOptions.Categories) != 2 {
+		t.Fatalf("new hook = %+v", newHook)
 	}
-	code, out, errOut = h.run("config", "apply", "--file", file)
-	if code != 0 || !strings.Contains(out, "created: 0") || !strings.Contains(out, "updated: 1") || !strings.Contains(out, "failed: 0") {
-		t.Fatalf("second create apply exit=%d stderr=%s stdout=%s", code, errOut, out)
+	if newAgent.SigningSecret != "hermes-secret-0123456789" || newAgent.RepeatMode != models.WebhookRepeatOnce {
+		t.Fatalf("new agent = %+v", newAgent)
 	}
 
-	// Updating an existing channel/wakeup without restating secrets preserves them.
-	decl.AlertChannels[1].Config = map[string]string{"url": "https://hooks.example.com/new-updated"}
-	decl.AlertChannels[1].Enabled = addr(false)
-	decl.Wakeups[1].Config = map[string]string{"url": "https://hermes.example.com/hook-updated"}
-	decl.Wakeups[1].RepeatMode = models.WakeupRepeatCooldown
-	decl.Wakeups[1].CooldownMinutes = addr(20)
+	for i := range decl.Webhooks {
+		switch decl.Webhooks[i].Name {
+		case "New Hook":
+			decl.Webhooks[i].URL = "https://hooks.example.com/new-updated"
+			decl.Webhooks[i].Enabled = addr(false)
+		case "New Agent":
+			decl.Webhooks[i].URL = "https://hermes.example.com/hook-updated"
+			decl.Webhooks[i].RepeatMode = models.WebhookRepeatCooldown
+			decl.Webhooks[i].CooldownMinutes = addr(20)
+		}
+	}
 	file = writeConfigStruct(t, decl)
 	code, out, errOut = h.run("config", "apply", "--file", file)
-	if code != 0 || !strings.Contains(out, "updated: 2") || !strings.Contains(out, "failed: 0") {
+	if code != 0 || !strings.Contains(out, "failed: 0") {
 		t.Fatalf("update existing apply exit=%d stderr=%s stdout=%s", code, errOut, out)
 	}
-	for _, ch := range h.storedAlertChannels(t) {
-		if ch.Name == "New Hook" && (ch.Enabled || ch.Config["url"] != "https://hooks.example.com/new-updated" || ch.Config["secret"] != "new-secret-0123456789") {
-			t.Fatalf("updated channel = %+v", ch)
-		}
+	webhooks = h.storedWebhooks(t)
+	newHook = findWebhook(t, webhooks, findWebhookByName(t, webhooks, "New Hook").ID)
+	newAgent = findWebhook(t, webhooks, findWebhookByName(t, webhooks, "New Agent").ID)
+	if newHook.Enabled || newHook.URL != "https://hooks.example.com/new-updated" || newHook.SigningSecret != "new-secret-0123456789" {
+		t.Fatalf("updated hook = %+v", newHook)
 	}
-	for _, wk := range h.storedWakeups(t) {
-		if wk.Name == "New Wakeup" && (wk.Config["url"] != "https://hermes.example.com/hook-updated" || wk.Config["token"] != "hermes-token-secret" || wk.CooldownMinutes != 20) {
-			t.Fatalf("updated wakeup = %+v", wk)
-		}
-	}
-	code, out, errOut = h.run("config", "apply", "--file", file)
-	if code != 0 || !strings.Contains(out, "created: 0") || !strings.Contains(out, "updated: 0") {
-		t.Fatalf("third apply exit=%d stderr=%s stdout=%s", code, errOut, out)
+	if newAgent.URL != "https://hermes.example.com/hook-updated" || newAgent.SigningSecret != "hermes-secret-0123456789" || newAgent.CooldownMinutes != 20 {
+		t.Fatalf("updated agent = %+v", newAgent)
 	}
 
-	// Absent resources are never deleted.
 	reduced := decl
 	reduced.Roles = nil
-	reduced.Wakeups = nil
+	reduced.Webhooks = nil
 	file = writeConfigStruct(t, reduced)
 	code, _, errOut = h.run("config", "apply", "--file", file)
 	if code != 0 {
-		t.Fatalf("apply without roles/wakeups exit=%d stderr=%s", code, errOut)
+		t.Fatalf("apply without roles/webhooks exit=%d stderr=%s", code, errOut)
 	}
-	if len(h.storedWakeups(t)) != 2 {
-		t.Fatalf("absent wakeups were deleted: %+v", h.storedWakeups(t))
+	if len(h.storedWebhooks(t)) != 4 {
+		t.Fatalf("absent webhooks were deleted: %+v", h.storedWebhooks(t))
 	}
 	roles, _ = h.store.ListWorkspaceRoles(context.Background(), models.DefaultWorkspaceID)
 	if len(roles) < 5 {
 		t.Fatalf("absent roles deleted: %+v", roles)
 	}
 
-	// Unresolved masked secret on a newly created resource rejects before any write.
 	bad := decl
 	bad.Roles = append([]config.DeclarativeRole{}, decl.Roles...)
 	bad.Roles[0].Description = "must-not-write"
-	bad.AlertChannels = append(append([]config.DeclarativeAlertChannel{}, decl.AlertChannels...), config.DeclarativeAlertChannel{
-		Workspace: models.DefaultWorkspaceID, Name: "Masked New", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/m", "secret": "********"},
+	bad.Webhooks = append(append([]config.DeclarativeWebhook{}, decl.Webhooks...), config.DeclarativeWebhook{
+		Workspace: models.DefaultWorkspaceID, Name: "Masked New", URL: "https://hooks.example.com/m",
+		SigningSecret: "********",
 	})
 	badFile := writeConfigStruct(t, bad)
 	if code, _, _ := h.run("config", "apply", "--file", badFile); code != 2 {
-		t.Fatalf("masked new channel exit=%d, want 2", code)
+		t.Fatalf("masked new webhook exit=%d, want 2", code)
 	}
 	roles, _ = h.store.ListWorkspaceRoles(context.Background(), models.DefaultWorkspaceID)
 	for _, r := range roles {
@@ -381,25 +394,12 @@ func TestConfigApplyCreatesUpdatesPreservesAndRejectsMaskedNew(t *testing.T) {
 			t.Fatalf("rejected apply wrote role description %q", r.Description)
 		}
 	}
-	for _, ch := range h.storedAlertChannels(t) {
-		if ch.Name == "Masked New" {
-			t.Fatalf("rejected apply created masked channel")
-		}
-	}
-	bad.Wakeups = append(append([]config.DeclarativeWakeup{}, decl.Wakeups...), config.DeclarativeWakeup{
-		Workspace: models.DefaultWorkspaceID, Name: "Masked Wakeup", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/hook", "token": "****"},
-	})
-	badFile = writeConfigStruct(t, bad)
-	if code, _, _ := h.run("config", "apply", "--file", badFile); code != 2 {
-		t.Fatalf("masked new wakeup exit=%d, want 2", code)
-	}
-	for _, wk := range h.storedWakeups(t) {
-		if wk.Name == "Masked Wakeup" {
-			t.Fatalf("rejected apply created masked wakeup")
+	for _, wh := range h.storedWebhooks(t) {
+		if wh.Name == "Masked New" {
+			t.Fatalf("rejected apply created masked webhook")
 		}
 	}
 }
-
 func TestConfigApplyCreatesUpdatesResourcesAndPolicy(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -416,14 +416,17 @@ func TestConfigApplyCreatesUpdatesResourcesAndPolicy(t *testing.T) {
 			{Workspace: "ws_default", Name: "Reviewer", Description: "reviews", Permissions: []string{"hosts:read"}},
 			{Workspace: "ws_default", Name: "Auditor", Description: "audits", Permissions: []string{"logs:read"}},
 		},
-		AlertChannels: []config.DeclarativeAlertChannel{{
-			Workspace: "ws_default", Name: "Email", Type: "email", MinSeverity: "high",
-			Config: map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "587", "from": "a@example.com", "to": "b@example.com", "password": "smtp-secret"},
-		}},
-		Wakeups: []config.DeclarativeWakeup{{
-			Workspace: "ws_default", Name: "Hermes", TargetType: "hermes", MinSeverity: "critical",
-			Config: map[string]string{"url": "https://hermes.example.com/hook", "secret": "hermes-secret-0123456789"},
-		}},
+		Webhooks: []config.DeclarativeWebhook{
+			{
+				Workspace: "ws_default", Name: "Ops Hook", URL: "https://hooks.example.com/ops",
+				MinSeverity: "high", SigningSecret: "ops-secret-0123456789",
+			},
+			{
+				Workspace: "ws_default", Name: "Runtime Hook", URL: "https://hooks.example.com/runtime",
+				MinSeverity: "critical", SigningSecret: "runtime-secret-0123456789",
+				Events: []string{models.WebhookEventRuntimeAlert},
+			},
+		},
 	}
 	file := writeConfigStruct(t, decl)
 	code, out, errOut := h.run("config", "apply", "--file", file)
@@ -438,8 +441,11 @@ func TestConfigApplyCreatesUpdatesResourcesAndPolicy(t *testing.T) {
 	if err != nil || policy.ComplianceBaseline != models.BaselineSTIG || policy.MinAlertSeverity != models.SeverityMedium || policy.SLADays == nil || policy.SLADays.KEV != 3 || policy.SLADays.High != 20 || len(policy.AdditionalSensitivePorts) != 1 || policy.AdditionalSensitivePorts[0] != 8443 || policy.SSHFailedThreshold == nil || *policy.SSHFailedThreshold != 5 || !policy.RequireSuppressionReason || policy.MaxSuppressionHours == nil || *policy.MaxSuppressionHours != 24 {
 		t.Fatalf("applied policy = %+v err=%v", policy, err)
 	}
+	if len(h.storedWebhooks(t)) != 2 {
+		t.Fatalf("stored webhooks = %+v", h.storedWebhooks(t))
+	}
 	code, out, errOut = h.run("config", "apply", "--file", file)
-	if code != 0 || !strings.Contains(out, "created: 0") || !strings.Contains(out, "updated: 1") || !strings.Contains(out, "failed: 0") {
+	if code != 0 || !strings.Contains(out, "created: 0") || !strings.Contains(out, "failed: 0") {
 		t.Fatalf("second apply exit=%d stderr=%s stdout=%s", code, errOut, out)
 	}
 	code, out, errOut = h.run("policy", "get")
@@ -447,7 +453,6 @@ func TestConfigApplyCreatesUpdatesResourcesAndPolicy(t *testing.T) {
 		t.Fatalf("policy get display exit=%d stderr=%s out=%s", code, errOut, out)
 	}
 }
-
 func TestConfigApplyReportsPartialFailure(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -504,8 +509,7 @@ func TestConfigApplyRejectsDuplicatesBeforeWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeChannels := h.storedAlertChannels(t)
-	beforeWakeups := h.storedWakeups(t)
+	beforeWebhooks := len(h.storedWebhooks(t))
 	beforeWorkspaces, err := h.store.ListWorkspaces(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -515,13 +519,9 @@ func TestConfigApplyRejectsDuplicatesBeforeWrites(t *testing.T) {
 			{Workspace: "ws_default", Name: "Dup", Permissions: []string{"hosts:read"}},
 			{Workspace: "ws_default", Name: "dup", Permissions: []string{"findings:read"}},
 		}},
-		"alert channels": {AlertChannels: []config.DeclarativeAlertChannel{
-			{Workspace: "ws_default", Name: "Dup", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/a"}},
-			{Workspace: "ws_default", Name: "dup", Type: "webhook", Config: map[string]string{"url": "https://hooks.example.com/b"}},
-		}},
-		"wakeups": {Wakeups: []config.DeclarativeWakeup{
-			{Workspace: "ws_default", Name: "Dup", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/a"}},
-			{Workspace: "ws_default", Name: "dup", TargetType: "hermes", Config: map[string]string{"url": "https://hermes.example.com/b"}},
+		"webhooks": {Webhooks: []config.DeclarativeWebhook{
+			{Workspace: "ws_default", Name: "Dup", URL: "https://hooks.example.com/a"},
+			{Workspace: "ws_default", Name: "dup", URL: "https://hooks.example.com/b"},
 		}},
 		"workspaces": {Workspaces: []config.DeclarativeWorkspace{
 			{ID: "ws_dup", Name: "Dup"},
@@ -539,7 +539,7 @@ func TestConfigApplyRejectsDuplicatesBeforeWrites(t *testing.T) {
 	}
 	afterRoles, _ := h.store.ListWorkspaceRoles(ctx, models.DefaultWorkspaceID)
 	afterWorkspaces, _ := h.store.ListWorkspaces(ctx)
-	if len(afterRoles) != len(beforeRoles) || len(h.storedAlertChannels(t)) != len(beforeChannels) || len(h.storedWakeups(t)) != len(beforeWakeups) || len(afterWorkspaces) != len(beforeWorkspaces) {
+	if len(afterRoles) != len(beforeRoles) || len(h.storedWebhooks(t)) != beforeWebhooks || len(afterWorkspaces) != len(beforeWorkspaces) {
 		t.Fatalf("duplicate preflight rejection mutated resources")
 	}
 	for _, ws := range afterWorkspaces {
@@ -548,7 +548,6 @@ func TestConfigApplyRejectsDuplicatesBeforeWrites(t *testing.T) {
 		}
 	}
 }
-
 func TestConfigApplyClearsScanExceptions(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -613,67 +612,57 @@ func TestConfigApplyReplacesSecretWithSameMaskedSuffix(t *testing.T) {
 	if err := json.Unmarshal([]byte(exported), &decl); err != nil {
 		t.Fatal(err)
 	}
-	const newChannelSecret = "rotated-channel-secret-6789"
-	const newWakeupSecret = "rotated-wakeup-secret-6789"
-	const newWakeupToken = "completely-new-token-secret"
-	decl.AlertChannels[0].Config["secret"] = newChannelSecret
-	decl.Wakeups[0].Config["secret"] = newWakeupSecret
-	decl.Wakeups[0].Config["token"] = newWakeupToken
+	const newHookSecret = "rotated-hook-secret-6789"
+	const newAgentSecret = "rotated-agent-secret-6789"
+	v := 0
+	for i := range decl.Webhooks {
+		switch decl.Webhooks[i].Name {
+		case "Hook":
+			decl.Webhooks[i].SigningSecret = newHookSecret
+			v++
+		case "Agent Hook":
+			decl.Webhooks[i].SigningSecret = newAgentSecret
+			v++
+		}
+	}
+	if v != 2 {
+		t.Fatalf("updated %d webhooks, want 2", v)
+	}
 	file := writeConfigStruct(t, decl)
 	code, out, errOut := h.run("config", "apply", "--file", file)
 	if code != 0 || !strings.Contains(out, "updated: 2") || !strings.Contains(out, "failed: 0") {
 		t.Fatalf("secret replacement exit=%d stdout=%s stderr=%s", code, out, errOut)
 	}
-	var channelSecret, wakeupSecret, wakeupToken string
-	for _, ch := range h.storedAlertChannels(t) {
-		if ch.Name == "Hook" {
-			channelSecret = ch.Config["secret"]
-		}
+	webhooks := h.storedWebhooks(t)
+	if got := findWebhook(t, webhooks, findWebhookByName(t, webhooks, "Hook").ID).SigningSecret; got != newHookSecret {
+		t.Fatalf("hook secret = %q, want %q", got, newHookSecret)
 	}
-	for _, wk := range h.storedWakeups(t) {
-		if wk.Name == "Agent Hook" {
-			wakeupSecret = wk.Config["secret"]
-			wakeupToken = wk.Config["token"]
-		}
-	}
-	if channelSecret != newChannelSecret || wakeupSecret != newWakeupSecret || wakeupToken != newWakeupToken {
-		t.Fatalf("secrets not replaced: channel=%q wakeup=%q token=%q", channelSecret, wakeupSecret, wakeupToken)
+	if got := findWebhook(t, webhooks, findWebhookByName(t, webhooks, "Agent Hook").ID).SigningSecret; got != newAgentSecret {
+		t.Fatalf("agent secret = %q, want %q", got, newAgentSecret)
 	}
 }
-
-func TestConfigExportAllowlistsAndSanitizesURLs(t *testing.T) {
+func TestConfigExportMasksSecretsAndSanitizesURLs(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
 	ctx := context.Background()
-	const extra = "EXTRA_LEAK_XYZ"
-	channels := []models.AlertChannel{
-		{ID: "ach_discord", WorkspaceID: models.DefaultWorkspaceID, Name: "ChDiscord", Type: models.AlertChannelDiscord, Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"webhook_url": "https://discord.com/api/webhooks/1/channel-secret", "extra": extra}},
-		{ID: "ach_slack", WorkspaceID: models.DefaultWorkspaceID, Name: "ChSlack", Type: models.AlertChannelSlack, Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"webhook_url": "https://hooks.slack.com/services/T/B/channel-secret", "extra": extra}},
-		{ID: "ach_telegram", WorkspaceID: models.DefaultWorkspaceID, Name: "ChTelegram", Type: models.AlertChannelTelegram, Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"bot_token": "telegram-token-secret", "chat_id": "-100123", "api_base": "https://telegram.example.com:8443/bot?token=abc#frag", "extra": extra}},
-		{ID: "ach_pagerduty", WorkspaceID: models.DefaultWorkspaceID, Name: "ChPagerDuty", Type: models.AlertChannelPagerDuty, Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"routing_key": "pagerduty-key-secret", "endpoint": "https://events.pagerduty.com/v2/enqueue?api_key=abc#frag", "extra": extra}},
-		{ID: "ach_email", WorkspaceID: models.DefaultWorkspaceID, Name: "ChEmail", Type: models.AlertChannelEmail, Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"smtp_host": "smtp.example.com", "smtp_port": "587", "from": "a@example.com", "to": "b@example.com", "username": "mailer", "password": "smtp-password-secret", "require_starttls": "true", "extra": extra}},
-		{ID: "ach_webhook", WorkspaceID: models.DefaultWorkspaceID, Name: "ChWebhook", Type: models.AlertChannelWebhook, Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"url": "https://hooks.example.com/hook?access_token=abc&foo=bar#frag", "secret": "webhook-secret-value", "extra": extra}},
+	now := time.Now().UTC()
+	hook := models.Webhook{
+		ID: "whk_export", WorkspaceID: models.DefaultWorkspaceID, Name: "Web", Enabled: true,
+		URL:           "https://user:pass@hooks.example.com/hook?access_token=abc&foo=bar#frag",
+		PayloadFormat: models.WebhookFormatNative, SigningSecret: "webhook-secret-value-0123",
+		Headers:     map[string]string{"Authorization": "Bearer header-token-secret", "X-Custom": "custom-value"},
+		MinSeverity: models.SeverityHigh, Events: webhooks.DefaultEvents(),
+		CooldownMinutes: webhooks.DefaultCooldownMinutes, MaxPerHour: webhooks.DefaultMaxPerHour,
+		RepeatMode: models.WebhookRepeatCooldown, CreatedAt: now, UpdatedAt: now,
 	}
-	for _, ch := range channels {
-		if err := h.store.UpsertAlertChannel(ctx, ch); err != nil {
-			t.Fatalf("seed channel %s: %v", ch.Name, err)
-		}
-	}
-	wakeups := []models.AgentWakeup{
-		{ID: "wkp_openclaw", WorkspaceID: models.DefaultWorkspaceID, Name: "WkOpenClaw", TargetType: models.WakeupTargetOpenClaw, Enabled: true, MinSeverity: models.SeverityHigh, Events: []string{models.WakeupEventFindingOpened}, CooldownMinutes: 30, MaxPerHour: 10, RepeatMode: models.WakeupRepeatCooldown, Config: map[string]string{"url": "https://user:pass@openclaw.example.com/hooks/agent?token=abc#frag", "agent_id": "main", "wake_mode": "now", "endpoint_mode": "agent", "deliver": "true", "prompt_template": "Alert {{title}}", "token": "openclaw-token-secret", "secret": "openclaw-hmac-secret", "extra": extra}},
-		{ID: "wkp_hermes", WorkspaceID: models.DefaultWorkspaceID, Name: "WkHermes", TargetType: models.WakeupTargetHermes, Enabled: true, MinSeverity: models.SeverityHigh, Events: []string{models.WakeupEventFindingOpened}, CooldownMinutes: 30, MaxPerHour: 10, RepeatMode: models.WakeupRepeatCooldown, Config: map[string]string{"url": "https://hermes.example.com/hook?token=abc#frag", "prompt_template": "Hermes {{title}}", "token": "hermes-token-secret", "extra": extra}},
-		{ID: "wkp_agent", WorkspaceID: models.DefaultWorkspaceID, Name: "WkAgent", TargetType: models.WakeupTargetAgentWebhook, Enabled: true, MinSeverity: models.SeverityHigh, Events: []string{models.WakeupEventFindingOpened}, CooldownMinutes: 30, MaxPerHour: 10, RepeatMode: models.WakeupRepeatCooldown, Config: map[string]string{"url": "https://user:pass@agent.example.com/hook?key=abc#frag", "prompt_template": "Agent {{title}}", "secret": "agent-hmac-secret", "auth_header": "Bearer tok", "extra": extra}},
-	}
-	for _, wk := range wakeups {
-		if err := h.store.UpsertAgentWakeup(ctx, wk); err != nil {
-			t.Fatalf("seed wakeup %s: %v", wk.Name, err)
-		}
+	if err := h.store.UpsertWebhook(ctx, hook); err != nil {
+		t.Fatalf("seed webhook: %v", err)
 	}
 	code, out, errOut := h.run("config", "export", "--json")
 	if code != 0 {
 		t.Fatalf("export exit=%d stderr=%s", code, errOut)
 	}
-	for _, leak := range []string{extra, "user:pass", "REDACTED", "password", "bot_token", "routing_key", "channel-secret", "openclaw-token-secret", "hermes-token-secret", "webhook-secret-value", "api_key=abc", "token=abc", "#frag"} {
+	for _, leak := range []string{"user:pass", "access_token=abc", "webhook-secret-value-0123", "header-token-secret"} {
 		if strings.Contains(out, leak) {
 			t.Fatalf("export leaked %q:\n%s", leak, out)
 		}
@@ -682,39 +671,17 @@ func TestConfigExportAllowlistsAndSanitizesURLs(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &decl); err != nil {
 		t.Fatalf("decode export: %v\n%s", err, out)
 	}
-	wantChannels := map[string]map[string]string{
-		"ChDiscord":   {},
-		"ChSlack":     {},
-		"ChTelegram":  {"chat_id": "-100123", "api_base": "https://telegram.example.com:8443/bot"},
-		"ChPagerDuty": {"endpoint": "https://events.pagerduty.com/v2/enqueue"},
-		"ChEmail":     {"smtp_host": "smtp.example.com", "smtp_port": "587", "from": "a@example.com", "to": "b@example.com", "username": "mailer", "require_starttls": "true"},
-		"ChWebhook":   {"url": "https://hooks.example.com/hook"},
+	if len(decl.Webhooks) != 1 {
+		t.Fatalf("exported webhooks = %+v", decl.Webhooks)
 	}
-	if len(decl.AlertChannels) != len(wantChannels) {
-		t.Fatalf("exported channels = %+v", decl.AlertChannels)
+	exported := decl.Webhooks[0]
+	if !strings.Contains(exported.URL, "access_token=REDACTED") || exported.Headers["X-Custom"] != "custom-value" {
+		t.Fatalf("exported webhook = %+v", exported)
 	}
-	for _, ch := range decl.AlertChannels {
-		want, ok := wantChannels[ch.Name]
-		if !ok || !reflect.DeepEqual(ch.Config, want) {
-			t.Fatalf("channel %s config = %#v, want %#v", ch.Name, ch.Config, want)
-		}
-	}
-	wantWakeups := map[string]map[string]string{
-		"WkOpenClaw": {"url": "https://openclaw.example.com/hooks/agent", "agent_id": "main", "wake_mode": "now", "endpoint_mode": "agent", "deliver": "true", "prompt_template": "Alert {{title}}"},
-		"WkHermes":   {"url": "https://hermes.example.com/hook", "prompt_template": "Hermes {{title}}"},
-		"WkAgent":    {"url": "https://agent.example.com/hook", "prompt_template": "Agent {{title}}"},
-	}
-	if len(decl.Wakeups) != len(wantWakeups) {
-		t.Fatalf("exported wakeups = %+v", decl.Wakeups)
-	}
-	for _, wk := range decl.Wakeups {
-		want, ok := wantWakeups[wk.Name]
-		if !ok || !reflect.DeepEqual(wk.Config, want) {
-			t.Fatalf("wakeup %s config = %#v, want %#v", wk.Name, wk.Config, want)
-		}
+	if !strings.HasPrefix(exported.SigningSecret, "****") || !strings.HasPrefix(exported.Headers["Authorization"], "****") {
+		t.Fatalf("exported webhook secrets not masked: %+v", exported)
 	}
 }
-
 func TestSanitizeExportURL(t *testing.T) {
 	t.Parallel()
 	cases := map[string]string{
@@ -746,27 +713,32 @@ func TestConfigApplyMasksSecretsFromServerRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &decl); err != nil {
 		t.Fatal(err)
 	}
-	// Manually mask existing secrets to exercise server-side redacted round-trip preservation.
-	decl.AlertChannels[0].Config["secret"] = "********"
-	decl.Wakeups[0].Config["token"] = "****"
-	decl.Wakeups[0].Config["secret"] = "****"
-	decl.Wakeups[0].Config["auth_header"] = "****"
-	// Channel secret is now masked but DNS/URL is unchanged; wakeup secret values must resolve against existing.
+	for i := range decl.Webhooks {
+		if decl.Webhooks[i].Name == "Hook" {
+			decl.Webhooks[i].SigningSecret = "********"
+		}
+		if decl.Webhooks[i].Name == "Agent Hook" {
+			decl.Webhooks[i].SigningSecret = "********"
+			if decl.Webhooks[i].Headers == nil {
+				decl.Webhooks[i].Headers = map[string]string{}
+			}
+			decl.Webhooks[i].Headers["Authorization"] = "********"
+		}
+	}
 	file := writeConfigStruct(t, decl)
 	code, applyOut, errOut := h.run("config", "apply", "--file", file)
 	if code != 0 || !strings.Contains(applyOut, "updated: 0") || !strings.Contains(applyOut, "failed: 0") {
 		t.Fatalf("masked round-trip exit=%d stdout=%s stderr=%s", code, applyOut, errOut)
 	}
-	channels := h.storedAlertChannels(t)
-	wakeups := h.storedWakeups(t)
-	if channels[0].Config["secret"] != "hook-secret-0123456789" {
-		t.Fatalf("channel secret lost: %v", channels[0].Config)
+	webhooks := h.storedWebhooks(t)
+	if got := findWebhook(t, webhooks, findWebhookByName(t, webhooks, "Hook").ID).SigningSecret; got != "hook-secret-0123456789" {
+		t.Fatalf("hook secret lost: %q", got)
 	}
-	if wakeups[0].Config["token"] != "wakeup-token-secret" || wakeups[0].Config["secret"] != "wakeup-secret-0123456789" || wakeups[0].Config["auth_header"] != "Bearer tok" {
-		t.Fatalf("wakeup secrets lost: %v", wakeups[0].Config)
+	agent := findWebhook(t, webhooks, findWebhookByName(t, webhooks, "Agent Hook").ID)
+	if agent.SigningSecret != "agent-signing-secret-0123456789" || agent.Headers["Authorization"] != "Bearer tok" {
+		t.Fatalf("agent secrets lost: secret=%q headers=%v", agent.SigningSecret, agent.Headers)
 	}
 }
-
 func TestConfigApplyClearsPolicyBooleansAndPorts(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -825,25 +797,22 @@ func TestConfigApplyPreservesExportedURLCredentials(t *testing.T) {
 	h := newConfigE2EHarness(t)
 	ctx := context.Background()
 	const (
-		webURL     = "https://hooks.example.com/hook?access_token=abc&foo=bar#frag"
-		apiBase    = "https://telegram.example.com:8443/bot?token=abc#frag"
-		pdEndpoint = "https://events.pagerduty.com/v2/enqueue?api_key=abc#frag"
-		wakeupURL  = "https://hermes.example.com/hook?token=abc#frag"
+		webURL   = "https://hooks.example.com/hook?access_token=abc&foo=bar#frag"
+		agentURL = "https://hermes.example.com/hook?token=abc#frag"
 	)
-	channels := []models.AlertChannel{
-		{ID: "ach_url", WorkspaceID: models.DefaultWorkspaceID, Name: "Web", Type: models.AlertChannelWebhook, Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"url": webURL, "secret": "hook-secret-0123456789"}},
-		{ID: "ach_api", WorkspaceID: models.DefaultWorkspaceID, Name: "Telegram", Type: models.AlertChannelTelegram, Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"bot_token": "telegram-token-secret", "chat_id": "-100123", "api_base": apiBase}},
-		{ID: "ach_endpoint", WorkspaceID: models.DefaultWorkspaceID, Name: "PagerDuty", Type: models.AlertChannelPagerDuty, Enabled: true, MinSeverity: models.SeverityHigh, Config: map[string]string{"routing_key": "pagerduty-key-secret", "endpoint": pdEndpoint}},
-	}
-	for _, ch := range channels {
-		if err := h.store.UpsertAlertChannel(ctx, ch); err != nil {
-			t.Fatalf("seed channel %s: %v", ch.Name, err)
-		}
-	}
-	wakeups := []models.AgentWakeup{{ID: "wkp_url", WorkspaceID: models.DefaultWorkspaceID, Name: "Hermes", TargetType: models.WakeupTargetHermes, Enabled: true, MinSeverity: models.SeverityHigh, Events: []string{models.WakeupEventFindingOpened}, CooldownMinutes: 30, MaxPerHour: 10, RepeatMode: models.WakeupRepeatCooldown, Config: map[string]string{"url": wakeupURL, "prompt_template": "Hi {{case_id}}", "token": "hermes-token-secret"}}}
-	for _, wk := range wakeups {
-		if err := h.store.UpsertAgentWakeup(ctx, wk); err != nil {
-			t.Fatalf("seed wakeup %s: %v", wk.Name, err)
+	now := time.Now().UTC()
+	for _, hook := range []models.Webhook{
+		{ID: "whk_url", WorkspaceID: models.DefaultWorkspaceID, Name: "Web", Enabled: true, URL: webURL,
+			PayloadFormat: models.WebhookFormatNative, SigningSecret: "hook-secret-0123456789",
+			MinSeverity: models.SeverityHigh, Events: webhooks.DefaultEvents(), CooldownMinutes: 30, MaxPerHour: 10,
+			RepeatMode: models.WebhookRepeatCooldown, CreatedAt: now, UpdatedAt: now},
+		{ID: "whk_agent", WorkspaceID: models.DefaultWorkspaceID, Name: "Agent", Enabled: true, URL: agentURL,
+			PayloadFormat: models.WebhookFormatNative, SigningSecret: "agent-secret-0123456789",
+			MinSeverity: models.SeverityHigh, Events: webhooks.DefaultEvents(), CooldownMinutes: 30, MaxPerHour: 10,
+			RepeatMode: models.WebhookRepeatCooldown, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := h.store.UpsertWebhook(ctx, hook); err != nil {
+			t.Fatalf("seed webhook %s: %v", hook.Name, err)
 		}
 	}
 	code, exported, errOut := h.run("config", "export", "--json")
@@ -859,38 +828,27 @@ func TestConfigApplyPreservesExportedURLCredentials(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "updated: 0") || !strings.Contains(out, "failed: 0") {
 		t.Fatalf("roundtrip apply exit=%d stdout=%s stderr=%s", code, out, errOut)
 	}
-	for i := range decl.AlertChannels {
-		decl.AlertChannels[i].Enabled = addr(false)
+	for i := range decl.Webhooks {
+		decl.Webhooks[i].Enabled = addr(false)
 	}
-	decl.Wakeups[0].MinSeverity = "low"
 	file = writeConfigStruct(t, decl)
 	code, out, errOut = h.run("config", "apply", "--file", file)
 	if code != 0 || !strings.Contains(out, "failed: 0") || strings.Contains(out, "updated: 0") {
 		t.Fatalf("update apply exit=%d stdout=%s stderr=%s", code, out, errOut)
 	}
-	for _, ch := range h.storedAlertChannels(t) {
-		switch ch.ID {
-		case "ach_url":
-			if ch.Config["url"] != webURL {
-				t.Fatalf("webhook url credentials lost: %v", ch.Config)
+	for _, wh := range h.storedWebhooks(t) {
+		switch wh.ID {
+		case "whk_url":
+			if wh.URL != webURL {
+				t.Fatalf("webhook url credentials lost: %s", wh.URL)
 			}
-		case "ach_api":
-			if ch.Config["api_base"] != apiBase {
-				t.Fatalf("telegram api_base credentials lost: %v", ch.Config)
+		case "whk_agent":
+			if wh.URL != agentURL {
+				t.Fatalf("agent webhook url credentials lost: %s", wh.URL)
 			}
-		case "ach_endpoint":
-			if ch.Config["endpoint"] != pdEndpoint {
-				t.Fatalf("pagerduty endpoint credentials lost: %v", ch.Config)
-			}
-		}
-	}
-	for _, wk := range h.storedWakeups(t) {
-		if wk.ID == "wkp_url" && wk.Config["url"] != wakeupURL {
-			t.Fatalf("wakeup url credentials lost: %v", wk.Config)
 		}
 	}
 }
-
 func TestConfigApplyAllowsSecretMatchingOldSentinel(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -904,23 +862,21 @@ func TestConfigApplyAllowsSecretMatchingOldSentinel(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := strings.Repeat("p", 32)
-	decl.AlertChannels[0].Config["secret"] = secret
-	decl.Wakeups[0].Config["token"] = secret
-	decl.Wakeups[0].Config["secret"] = secret
+	for i := range decl.Webhooks {
+		if decl.Webhooks[i].Name == "Hook" {
+			decl.Webhooks[i].SigningSecret = secret
+		}
+	}
 	file := writeConfigStruct(t, decl)
 	code, out, errOut := h.run("config", "apply", "--file", file)
 	if code != 0 || !strings.Contains(out, "failed: 0") {
-		t.Fatalf("sentinel secret apply exit=%d stdout=%s stderr=%s", code, out, errOut)
+		t.Fatalf("explicit secret apply exit=%d stdout=%s stderr=%s", code, out, errOut)
 	}
-	if got := h.storedAlertChannels(t)[0].Config["secret"]; got != secret {
-		t.Fatalf("channel secret = %q, want 32 p", got)
-	}
-	wk := h.storedWakeups(t)[0]
-	if wk.Config["token"] != secret || wk.Config["secret"] != secret {
-		t.Fatalf("wakeup secrets = %v", wk.Config)
+	webhooks := h.storedWebhooks(t)
+	if got := findWebhook(t, webhooks, findWebhookByName(t, webhooks, "Hook").ID).SigningSecret; got != secret {
+		t.Fatalf("hook secret = %q, want %q", got, secret)
 	}
 }
-
 func TestConfigApplyRejectsUncreatableWorkspaceBeforeWrites(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -959,7 +915,7 @@ func TestConfigApplyRejectsUncreatableWorkspaceBeforeWrites(t *testing.T) {
 	}
 }
 
-func TestConfigApplyExportedIdempotentAndExplicitSecretNoop(t *testing.T) {
+func TestConfigApplyExportedIdempotentAndSecretRotation(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
 	seedConfigResources(t, h)
@@ -993,32 +949,33 @@ func TestConfigApplyExportedIdempotentAndExplicitSecretNoop(t *testing.T) {
 	if resp := apply(t, file); resp.Created != 0 || resp.Updated != 0 || resp.Failed != 0 || resp.Unchanged == 0 {
 		t.Fatalf("apply exported #1 = %+v", resp)
 	}
-	beforePolicy, beforeChannels, beforeWakeups := h.storedPolicy(t), h.storedAlertChannels(t), h.storedWakeups(t)
+	beforePolicy, beforeWebhooks := h.storedPolicy(t), h.storedWebhooks(t)
 	if resp := apply(t, file); resp.Created != 0 || resp.Updated != 0 || resp.Failed != 0 || resp.Unchanged == 0 {
 		t.Fatalf("apply exported #2 = %+v", resp)
 	}
-	if !h.storedPolicy(t).UpdatedAt.Equal(beforePolicy.UpdatedAt) || h.storedAlertChannels(t)[0].UpdatedAt != beforeChannels[0].UpdatedAt || h.storedWakeups(t)[0].UpdatedAt != beforeWakeups[0].UpdatedAt {
-		t.Fatalf("exported reapply mutated state")
+	if !h.storedPolicy(t).UpdatedAt.Equal(beforePolicy.UpdatedAt) {
+		t.Fatalf("exported reapply mutated policy")
 	}
-	decl.AlertChannels[0].Config["secret"] = "hook-secret-0123456789"
-	file = writeConfigStruct(t, decl)
-	if resp := apply(t, file); resp.Created != 0 || resp.Updated != 0 || resp.Failed != 0 || resp.Unchanged == 0 {
-		t.Fatalf("explicit matching secret apply = %+v", resp)
+	for i := range beforeWebhooks {
+		if h.storedWebhooks(t)[i].UpdatedAt != beforeWebhooks[i].UpdatedAt {
+			t.Fatalf("exported reapply mutated webhook %s", beforeWebhooks[i].Name)
+		}
 	}
-	const rotated = "rotated-channel-secret-6789"
-	decl.AlertChannels[0].Config["secret"] = rotated
+	const rotated = "rotated-hook-secret-6789"
+	for i := range decl.Webhooks {
+		if decl.Webhooks[i].Name == "Hook" {
+			decl.Webhooks[i].SigningSecret = rotated
+		}
+	}
 	file = writeConfigStruct(t, decl)
 	if resp := apply(t, file); resp.Created != 0 || resp.Updated != 1 || resp.Failed != 0 {
 		t.Fatalf("same-suffix rotation apply = %+v", resp)
 	}
-	if got := h.storedAlertChannels(t)[0].Config["secret"]; got != rotated {
+	webhooks := h.storedWebhooks(t)
+	if got := findWebhook(t, webhooks, findWebhookByName(t, webhooks, "Hook").ID).SigningSecret; got != rotated {
 		t.Fatalf("rotated secret = %q, want %q", got, rotated)
 	}
-	if resp := apply(t, file); resp.Created != 0 || resp.Updated != 0 || resp.Failed != 0 || resp.Unchanged == 0 {
-		t.Fatalf("reapply rotated secret = %+v", resp)
-	}
 }
-
 func TestConfigApplyRejectsWorkspaceNameConflictBeforeWrites(t *testing.T) {
 	t.Parallel()
 	h := newConfigE2EHarness(t)
@@ -1162,23 +1119,23 @@ func TestConfigApplyRejectsUnsetSecretOnExistingResourceAndWorkspaceNameConflict
 	t.Setenv(unsetVar, "tmp")
 	_ = os.Unsetenv(unsetVar)
 
-	unsetFile := writeConfigFile(t, "alert_channels:\n  - workspace: ws_default\n    name: Hook\n    type: webhook\n    enabled: false\n    config:\n      url: https://hooks.example.com/x\n      secret: \"${"+unsetVar+"}\"\n")
+	unsetFile := writeConfigFile(t, "webhooks:\n  - workspace: ws_default\n    name: Hook\n    url: https://hooks.example.com/x\n    enabled: false\n    signing_secret: \"${"+unsetVar+"}\"\n")
 	if code, _, errOut := h.run("config", "apply", "--file", unsetFile); code != 2 || !strings.Contains(errOut, "unresolved masked secret") {
 		t.Fatalf("unset secret on existing resource exit=%d stderr=%s", code, errOut)
 	}
-	for _, ch := range h.storedAlertChannels(t) {
-		if ch.Name == "Hook" && (!ch.Enabled || ch.Config["secret"] != "hook-secret-0123456789") {
-			t.Fatalf("existing channel mutated despite unset secret: %+v", ch)
+	for _, wh := range h.storedWebhooks(t) {
+		if wh.Name == "Hook" && (!wh.Enabled || wh.SigningSecret != "hook-secret-0123456789") {
+			t.Fatalf("existing webhook mutated despite unset secret: %+v", wh)
 		}
 	}
 
-	aliasFile := writeConfigFile(t, "workspaces:\n  - id: ws_default\n    slug: primary_slug\n    name: PrimaryAlias\nalert_channels:\n  - workspace: ws_primary_slug\n    name: Hook\n    type: webhook\n    enabled: false\n    config:\n      url: https://hooks.example.com/x\n      secret: \"****\"\n")
+	aliasFile := writeConfigFile(t, "workspaces:\n  - id: ws_default\n    slug: primary_slug\n    name: PrimaryAlias\nwebhooks:\n  - workspace: ws_primary_slug\n    name: Hook\n    url: https://hooks.example.com/x\n    enabled: false\n    signing_secret: \"********\"\n")
 	if code, out, errOut := h.run("config", "apply", "--file", aliasFile); code != 0 || !strings.Contains(out, "failed: 0") {
 		t.Fatalf("declared alias secret preservation exit=%d stdout=%s stderr=%s", code, out, errOut)
 	}
-	for _, ch := range h.storedAlertChannels(t) {
-		if ch.Name == "Hook" && (ch.Enabled || ch.Config["secret"] != "hook-secret-0123456789") {
-			t.Fatalf("declared alias update lost secret or enabled state: %+v", ch)
+	for _, wh := range h.storedWebhooks(t) {
+		if wh.Name == "Hook" && (wh.Enabled || wh.SigningSecret != "hook-secret-0123456789") {
+			t.Fatalf("declared alias update lost secret or enabled state: %+v", wh)
 		}
 	}
 

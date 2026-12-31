@@ -1,6 +1,6 @@
 # Migration Guide: Wazuh, Falco, and Datadog
 
-This guide covers three common paths to self-hosted Vulnfrog `v0.22.0`:
+This guide covers three common paths to self-hosted Vulnfrog `v0.23.0`:
 
 1. Wazuh 4.x agent fleet discovery and rollout planning
 2. Falco custom rule shadow import and cutover
@@ -228,27 +228,26 @@ if you prefer.
 
 ### Ingest existing log streams
 
-Vulnfrog universal ingest accepts existing Syslog, CEF, LEEF, JSONL, and OTLP
+Vulnfrog universal ingest accepts existing Syslog, JSON/JSONL, DNS, and Suricata
 streams into the same log store, search, and detection pipeline:
 
 ```bash
 # Validate locally first (no server contact)
 vulnfrog ingest --format syslog --input ./auth.log --dry-run
-vulnfrog ingest --format cef --input ./cef-export.ndjson --dry-run
-vulnfrog ingest --format leef --input ./leef-export.log --dry-run
 vulnfrog ingest --format json --input ./app-events.jsonl --dry-run
-vulnfrog ingest --format otlp --input ./otlp-logs.json --dry-run
+vulnfrog ingest --format dns --input ./queries.jsonl --dry-run
+vulnfrog ingest --format suricata --input ./eve.json --dry-run
 
 # Upload after validation
 vulnfrog ingest --format syslog --input ./auth.log --hostname web-1 --source auth
 ```
 
-`--input -` reads stdin for raw formats (`otlp` expects one OTLP JSON envelope
-per input, not newline-delimited JSONL). `--host` (existing host ID) or
+`--input -` reads stdin for raw formats. `--host` (existing host ID) or
 `--hostname` attribute events, and `--source` sets a custom source label;
-reserved system sources (`audit`, `ebpf`, `runtime`) are rejected. Scripts can
-also call `POST /api/v1/ingest/logs` with the same format names and bounded
-batches (max 500 events per batch; requires `compliance:policy`).
+reserved system sources (`audit`, `ebpf`, `runtime`, `external_decoy`) are
+rejected. Scripts can also call `POST /api/v1/ingest/logs` with the same format
+names and bounded batches (max 500 events per batch; requires
+`compliance:policy`).
 
 ### Import local Datadog archive exports
 
@@ -275,15 +274,15 @@ complete success.
 1. Deploy a self-hosted Hub and enroll Linux hosts per [SETUP.md](../SETUP.md).
 2. Enable opt-in eBPF runtime detection and log shipping per
    [SETUP.md](../SETUP.md) / [DETECTION_AND_COMPLIANCE.md](../DETECTION_AND_COMPLIANCE.md).
-3. Configure SIEM export if you want OCSF v1.3.0 findings delivered to Splunk
-   HEC, Microsoft Sentinel, Google SecOps, Datadog, Elastic, or Syslog-CEF sinks
-   (`vulnfrog export sinks`, `vulnfrog export dispatch`), and ticketing/ChatOps
-   if you use Jira/GitHub/GitLab/Linear/ServiceNow or signed Slack/Teams
-   workflows. See [OPERATIONS.md](../OPERATIONS.md).
-4. Generate multi-framework compliance evaluations and signed Continuous
-   Evidence Packs (`vulnfrog compliance frameworks|evaluate|evidence-pack`) and
-   manage accepted risk with owned expiring acceptances plus workspace OpenVEX
+3. Export OCSF v1.3.0 findings with `vulnfrog export ocsf` or pull cursor events
+   from `GET /api/v1/events` / `vulnfrog events`, or configure unified signed
+   webhooks with `payload_format: ocsf` (`vulnfrog webhooks`). External bridges
+   can attach ticket URLs through generic case links (`vulnfrog cases links`).
+   See [OPERATIONS.md](../OPERATIONS.md).
+4. Generate CIS Linux compliance evaluations and signed Continuous Evidence
+   Packs (`vulnfrog compliance frameworks|evaluate|evidence-pack`) and manage
+   accepted risk with owned expiring acceptances plus workspace OpenVEX
    (`vulnfrog risk ...`).
-5. Keep Datadog for APM/tracing if desired; point alerts/webhooks at Vulnfrog
-   or your chosen SIEM, and retire Datadog Cloud Security rules once the Vulnfrog
-   fleet has been validated in parallel.
+5. Keep Datadog for APM/tracing if desired; consume Vulnfrog signed webhooks or
+   pull events/OCSF from your chosen SIEM, and retire Datadog Cloud Security
+   rules once the Vulnfrog fleet has been validated in parallel.

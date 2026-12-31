@@ -2,8 +2,8 @@
 
 Vulnfrog is headless, so every interactive and machine identity is explicit: OAuth
 2.1 for MCP clients and the CLI, RFC 8628 device flow for terminals, API keys for
-automation, optional OIDC SSO or SAML 2.0 single sign-on for humans, and SCIM 2.0
-provisioning and deprovisioning. All of it is workspace-scoped and audited.
+automation, optional OIDC SSO for humans, and SCIM 2.0 provisioning and
+deprovisioning. All of it is workspace-scoped and audited.
 
 ## Contents
 
@@ -13,7 +13,6 @@ provisioning and deprovisioning. All of it is workspace-scoped and audited.
 - [Device flow (RFC 8628)](#device-flow-rfc-8628)
 - [API keys](#api-keys)
 - [OIDC single sign-on](#oidc-single-sign-on)
-- [SAML 2.0 single sign-on](#saml-20-single-sign-on)
 - [SCIM 2.0 provisioning and deprovisioning](#scim-20-provisioning-and-deprovisioning)
 - [Workspaces and RBAC](#workspaces-and-rbac)
 - [Field-level read projections](#field-level-read-projections)
@@ -30,8 +29,9 @@ provisioning and deprovisioning. All of it is workspace-scoped and audited.
 | Agent host token (`vfa_` prefix) | `vulnfrog-agent` | Until rotated or revoked; `vulnfrog hosts rotate-token` and `vulnfrog hosts revoke-token` replace or revoke tokens without re-enrolling (overlap grace 60s to 3600s) |
 | Session cookie | Zero-JS consent, device-approval, and invite pages | 7 days |
 | OIDC SSO | Okta, Entra ID, Google, Keycloak, Authentik | Provider session + Vulnfrog token |
-| SAML 2.0 SSO | Workspace-configured SAML IdPs | Assertion session + Vulnfrog session |
 | SCIM 2.0 bearer token (`vf_scim_` prefix) | Identity-provider provisioning clients | Until expired or revoked |
+
+`v0.23.0` removes the pre-1.0 hand-rolled SAML 2.0 service provider. OIDC SSO, OAuth 2.1 (PKCE and Device Flow), SCIM 2.0 provisioning and deprovisioning, and RBAC remain supported in 100% Apache-2.0 Core with zero feature paywalls; see [CORE-COMMITMENT.md](../CORE-COMMITMENT.md).
 
 Discovery and health:
 
@@ -138,7 +138,7 @@ credentials.
 
 ### HKDF-SHA256 Stage 1 purpose-separated dual readers
 
-v0.22.0 ships Stage 1 purpose-separated key derivation. Keys are derived from
+v0.23.0 ships Stage 1 purpose-separated key derivation. Keys are derived from
 the configured session secret with HKDF-SHA256 for distinct purposes:
 
 | Purpose | HKDF info |
@@ -151,10 +151,10 @@ the configured session secret with HKDF-SHA256 for distinct purposes:
 The dual readers accept both the legacy v1 format and the purpose-separated v2
 format, so existing session cookies, OAuth CSRF tokens, OIDC transaction state,
 and MCP event cursors stay readable after upgrade. Writers remain on v1
-throughout v0.22.0: `defaultTokenFormatVersion = tokenFormatV1` in
+throughout v0.23.0: `defaultTokenFormatVersion = tokenFormatV1` in
 `internal/auth/local.go:192` still selects legacy v1 writers for new sessions and
 tokens, while the v2 writer path remains test-gated for a future release. This
-keeps rolling upgrades and rollbacks across v0.22.0 from invalidating live
+keeps rolling upgrades and rollbacks across v0.23.0 from invalidating live
 sessions or tokens. The auth layer fails closed when key initialization is
 incomplete.
 
@@ -250,9 +250,9 @@ and it is compatible with the CMVP-validated Go Cryptographic Module v1.0.0
 `GODEBUG=fips140=only` mode, a conservative Vulnfrog project policy restricts OIDC
 ID tokens to RSA and ECDSA; the Go Cryptographic Module v1.0.0 / CMVP #5247 itself
 includes EdDSA. OIDC needs no bundled identity provider and no external auth
-service; any standards-compliant OpenID Provider works. Native SAML 2.0
-service-provider support is available separately (see
-[SAML 2.0 single sign-on](#saml-20-single-sign-on)).
+service; any standards-compliant OpenID Provider works. SCIM 2.0 provisioning is
+documented separately (see
+[SCIM 2.0 provisioning and deprovisioning](#scim-20-provisioning-and-deprovisioning)).
 
 **Endpoints.** Register `<base_url>/auth/oidc/callback` as the redirect URI. Sign-in
 starts at `<base_url>/auth/oidc/login` with authorization code + PKCE `S256` and a
@@ -366,63 +366,6 @@ accepts `group=role` pairs.
   and short clock skew. Transaction state lives in an encrypted single-use
   `HttpOnly` cookie.
 
-## SAML 2.0 single sign-on
-
-Vulnfrog Server includes native SAML 2.0 service-provider support in 100%
-Apache-2.0 Core with pure-stdlib Go XML and cryptography. It adds no new `go.mod`
-dependencies and works alongside OIDC and password login. Every SAML provider is
-bound to one workspace, so assertions cannot cross workspace boundaries.
-
-- **Crypto and XML hardening.** `internal/auth/saml` uses a strict XML 1.0 DOM
-  parser, Exclusive C14N canonicalization, and RSA/ECDSA XML-DSig verification of
-  the signed Response and/or Assertion with pinned IdP certificates. It rejects
-  DTD/entity expansion (XXE), disallowed comments and comment-splitting tricks,
-  duplicate IDs, multiple or nested assertions, and encrypted assertions (anti-XSW
-  wrapping checks). Assertions require exactly one direct-child `Assertion`,
-  bounded lifetime (maximum 24 hours), bounded clock skew (default 120 seconds,
-  maximum 300 seconds), matching destination/recipient/audience/InResponseTo, and
-  a valid AuthnStatement.
-- **Replay protection.** Each signed-in assertion ID is recorded before a session
-  is issued, so replaying a captured assertion is rejected. Login transactions are
-  sealed in a 10-minute `vf_saml_tx` cookie and tied to a single-use AuthnRequest ID.
-- **Roles and access.** Workspace role mappings resolve to built-in roles
-  (`viewer` or `member` via `default_role`; mapped roles follow the same
-  fail-closed deterministic reconciliation as OIDC) and optional `auto_provision`
-  creates the user on first successful login. Allowed email domains restrict
-  accepted identities. Workspace sessions minted through SAML use the same OAuth
-  2.1 / OAuth authorization server session model as other interactive logins.
-- **Endpoints.** Admins configure providers through `GET/POST /api/v1/saml/providers`
-  and `PUT/DELETE /api/v1/saml/providers/{id}` (all require `workspace:manage`).
-  The SP metadata is served at `GET /auth/saml/{id}/metadata`, sign-in starts at
-  `GET /auth/saml/{id}/login` with HTTP-Redirect or HTTP-POST binding, and the
-  assertion consumer service is `POST /auth/saml/{id}/acs`. Register the ACS URL
-  and SP entity ID from the metadata with your IdP.
-- **CLI.**
-
-  ```bash
-  vulnfrog saml list
-  vulnfrog saml add --name "Corp IdP" --sp-entity-id https://vulnfrog.example.com/saml \
-    --idp-metadata ./idp-metadata.xml --default-role viewer --auto-provision
-  vulnfrog saml metadata <provider-id> --out sp-metadata.xml
-  vulnfrog saml delete <provider-id>
-  ```
-
-  `vulnfrog saml add` accepts either `--idp-metadata` or explicit
-  `--idp-entity-id`, `--idp-sso-url`, and `--idp-cert` PEM files, plus optional
-  `--binding redirect|post`, `--default-role viewer|member`, and
-  `--auto-provision`.
-- **Audit.** Completed sign-ins and policy denials append `auth.saml.login` or
-  `auth.saml.denied` events (with `transport: "saml"`) to the external log
-  store, and SAML provider create/update/delete writes `saml.provider.create`,
-  `saml.provider.update`, and `saml.provider.delete` (some early malformed
-  request or routing errors return without emitting an audit event). Login audit
-  payloads can record the authenticated email and subject for attribution; raw
-  SAML assertions and private/signing credentials are never written to audit
-  payloads.
-- **Visibility.** `vulnfrog doctor` currently reports OIDC SSO status only; use
-  `vulnfrog saml list` to inspect configured SAML providers. SAML adds no MCP
-  tools: the surface remains exactly 38 tools.
-
 ## SCIM 2.0 provisioning and deprovisioning
 
 SCIM 2.0 (`internal/auth/scim`, `/scim/v2/`) implements RFC 7643 and RFC 7644 for
@@ -473,13 +416,13 @@ Apache-2.0 Core with no new dependencies.
 - **Audit.** Token creation/revocation and group role changes append
   `scim.token.create`, `scim.token.revoke`, and `scim.group.role` governance audit
   events to the external log store. SCIM adds no MCP tools: the surface remains
-  exactly 38 tools.
+  exactly 36 tools.
 
 ## Workspaces and RBAC
 
 Workspaces are many-to-many: a user belongs to any number of workspaces with a
 different role in each. Every host, finding, snapshot, suppression, drift event, log
-event, FIM baseline, alert channel, agent wakeup, pairing request, policy, API key,
+event, FIM baseline, signed webhook, pairing request, policy, API key,
 role, member, and invite is workspace-scoped.
 
 ```bash
@@ -496,7 +439,7 @@ Four built-in system roles cover the common cases:
 | Role | Intent |
 | --- | --- |
 | `owner` | Full workspace control, including membership and deletion |
-| `admin` | Operate the workspace: policy, alerts, wakeups, enrollment, members |
+| `admin` | Operate the workspace: policy, signed webhooks, enrollment, members |
 | `member` | Day-to-day triage, suppression, and read access |
 | `viewer` | Read-only posture, findings, compliance, logs, and crypto |
 
@@ -519,8 +462,8 @@ and inventory reads, `findings:read` gates triage, `findings:suppress` gates
 suppressions, `hosts:enroll` gates enrollment, pairing approval, install commands,
 and server-side tag changes, `compliance:read`/`compliance:export`/`compliance:policy`
 gate compliance reads, exports, and policy, plus `logs:read`, `fim:read`,
-`runtime:read`, `alerts:read` (alert channels and wakeup listing), `alerts:write`
-(alert/wakeup mutations and tests), and `members:read`. Legacy scopes expand to the
+`runtime:read`, `alerts:read` (signed webhook and delivery history listing),
+`alerts:write` (webhook mutations and tests), and `members:read`. Legacy scopes expand to the
 same catalog (`read` → all read permissions, `write` → read plus write, `admin` → all
 permissions).
 
@@ -637,7 +580,7 @@ RBAC, session/OAuth/OIDC, and host-token metadata tables alongside posture
 metadata, but not raw audit log events or the audited secrets.
 
 Query the same trail over REST at `/api/v1/audit` or through the `query_audit_log`
-MCP tool. Audit events flow through the same Parquet, S3, or ClickHouse store as
+MCP tool. Audit events flow through the same Parquet or S3 Parquet store as
 security logs and runtime telemetry, so retention, backup, and air-gap handling are
 identical. See [OPERATIONS.md](OPERATIONS.md#log-storage-and-retention).
 
@@ -659,7 +602,7 @@ vulnfrog audit verify --checkpoint <seq>:<hash>
 
 The same check is available at `GET /api/v1/audit/verify` (requires
 `logs:read`; optional `checkpoint` query parameter) and through the
-`verify_audit_log` MCP tool (among the server's 38 MCP tools). For S3 and S3-Parquet
+`verify_audit_log` MCP tool (among the server's 36 MCP tools). For S3 and S3-Parquet
 log stores, verification covers the local query mirror of the archive.
 
 ## Security notes
@@ -668,8 +611,8 @@ log stores, verification covers the local query mirror of the archive.
   `openssl rand -hex 32` yields 32 bytes) and `cookie_secure: true` behind HTTPS.
   Session cookies back the browser consent, device-approval, and invite pages;
   API and MCP clients should use OAuth tokens or API keys. The same 16-byte HMAC
-  minimum applies to webhook alert `secret` values and agent wakeup `secret` /
-  `webhook_secret` values when they are set.
+  minimum applies to unified signed webhook `signing_secret` values when they
+  are set.
 - Prefer OIDC SSO with `disable_password_login: true` for human access in regulated
   environments, and keep local bootstrap available over SSH for break-glass.
 - Scope API keys to the smallest workspace and permission set. Keys are hashed at

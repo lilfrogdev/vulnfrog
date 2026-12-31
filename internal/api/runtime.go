@@ -105,7 +105,7 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 
-	// In-memory dedup/retry state does not survive Hub restarts; ClickHouse/Parquet appends may partially commit on error.
+	// In-memory dedup/retry state does not survive Hub restarts; Parquet appends may partially commit on error.
 	var tx *ebpf.BehavioralBatchTx
 	if s.behavioral != nil {
 		tx = s.behavioral.BeginRuntimeBatch(p.WorkspaceID, host.ID, now)
@@ -254,7 +254,7 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 	unlockHost()
 	unlockHost = nil
 	if len(findingsToUpsert) > 0 {
-		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, policy, r, true)
+		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, true)
 	}
 
 	resp := map[string]any{

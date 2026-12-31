@@ -146,11 +146,7 @@ func isLowerHex(s string) bool {
 	return true
 }
 
-const (
-	DeliveryKindCaseAlert  = "case_alert"
-	DeliveryKindCaseWakeup = "case_wakeup"
-	DeliveryKindCaseOpened = "case_opened"
-)
+const DeliveryKindCaseOpened = "case_opened"
 
 const (
 	MaxCaseTargetJSONBytes        = 2 << 10

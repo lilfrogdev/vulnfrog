@@ -15,7 +15,6 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
-	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 var gzipReaders sync.Pool
@@ -160,10 +159,7 @@ func (s *Server) isSecureCookieRequest(r *http.Request) bool {
 	return s.requestScheme(r) == "https"
 }
 
-func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, r *http.Request, recalcHost bool) {
-	s.afterFindingsPersistedWithBaseURL(ctx, workspaceID, host, findings, policy, s.configuredBaseURL(), recalcHost)
-}
-func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, policy *models.Policy, _ string, recalcHost bool) {
+func (s *Server) afterFindingsPersisted(ctx context.Context, workspaceID string, host *models.Host, findings []models.Finding, recalcHost bool) {
 	if host == nil {
 		return
 	}
@@ -174,14 +170,6 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 	}
 	now := time.Now().UTC()
 	s.recordFleetPostureDebounced(ctx, workspaceID, now)
-	if policy == nil {
-		loaded, err := s.loadWorkspacePolicy(ctx, workspaceID)
-		if err != nil {
-			log.Printf("api: load workspace policy: %v", err)
-		} else {
-			policy = loaded
-		}
-	}
 	if s.cases != nil {
 		if _, err := s.cases.ReconcileHost(ctx, workspaceID, host.ID, nil); err != nil {
 			log.Printf("api: reconcile cases for host %s: %v", host.ID, err)
@@ -189,40 +177,6 @@ func (s *Server) afterFindingsPersistedWithBaseURL(ctx context.Context, workspac
 			return
 		}
 	}
-	remaining := findings
-	if s.cases != nil && len(findings) > 0 {
-		skip := func(f models.Finding) bool {
-			return evidenceBool(f.Evidence, "kev_promoted") || evidenceBool(f.Evidence, "epss_spike")
-		}
-		resolved := store.ResolveActiveCaseFindingGroups(ctx, s.store, workspaceID, findings, skip)
-		if len(resolved.Failed) == 0 {
-			remaining = resolved.Unassociated
-		} else {
-			associated := make(map[string]struct{}, len(findings))
-			for _, g := range resolved.Groups {
-				for _, f := range g.Findings {
-					associated[f.ID] = struct{}{}
-				}
-			}
-			remaining = make([]models.Finding, 0, len(resolved.Unassociated)+len(resolved.Failed))
-			for _, f := range findings {
-				if !skip(f) {
-					if _, ok := associated[f.ID]; ok {
-						continue
-					}
-				}
-				remaining = append(remaining, f)
-			}
-		}
-	}
-	configured := s.configuredBaseURL()
-	if len(remaining) > 0 {
-		if policy != nil {
-			s.dispatchAlertsAsync(workspaceID, *host, remaining, *policy, configured)
-		}
-		if s.cases == nil {
-			s.dispatchWakeupsAsync(workspaceID, *host, remaining, configured)
-		}
-	}
+	s.dispatchFindingsAsync(workspaceID, *host, findings)
 	s.wakeDeliveryOutboxWorkers()
 }

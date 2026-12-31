@@ -87,7 +87,7 @@ export const guideGroups = [
       sections: ["mcp-client-configuration", "cli-reference-and-completions"],
     },
   ]),
-  guide("AUTHENTICATION.md", "Authentication", "Manage identities, OAuth/OIDC/SAML SSO, SCIM provisioning, RBAC, and audit logs.", Fingerprint, [
+  guide("AUTHENTICATION.md", "Authentication", "Manage identities, OAuth 2.1/OIDC SSO, SCIM provisioning, RBAC, and audit logs.", Fingerprint, [
     {
       path: "", title: "OAuth 2.1 & API Keys",
       sections: [
@@ -96,13 +96,13 @@ export const guideGroups = [
       ],
     },
     { path: "oidc-sso", title: "OIDC Single Sign-On", sections: ["oidc-single-sign-on"] },
-    { path: "saml-scim", title: "SAML 2.0 & SCIM 2.0", sections: ["saml-20-single-sign-on", "scim-20-provisioning-and-deprovisioning"] },
+    { path: "scim", title: "SCIM 2.0", sections: ["scim-20-provisioning-and-deprovisioning"] },
     {
       path: "rbac", title: "Workspaces, RBAC & Audit",
       sections: ["workspaces-and-rbac", "field-level-read-projections", "governance-audit-log", "security-notes"],
     },
   ]),
-  guide("DETECTION_AND_COMPLIANCE.md", "Detection & Compliance", "Trace threats, runtime detections, CVE triage, and compliance evidence.", Radar, [
+  guide("DETECTION_AND_COMPLIANCE.md", "Detection & Compliance", "Trace threats, runtime detections, CVE triage, compliance evidence, and CBOM/PQC posture.", Radar, [
     {
       path: "", title: "Collectors & Attack Paths",
       sections: [
@@ -130,7 +130,7 @@ export const guideGroups = [
       ],
     },
   ]),
-  guide("OPERATIONS.md", "Operations", "Configure log storage, universal ingest, alerts, SIEM and ticketing, Kubernetes and OCI, config, and maintenance.", SlidersHorizontal, [
+  guide("OPERATIONS.md", "Operations", "Configure log storage, universal ingest, signed webhooks, events and case links, Kubernetes and OCI, config, and maintenance.", SlidersHorizontal, [
     {
       path: "", title: "Storage & Pipeline",
       sections: [
@@ -141,8 +141,8 @@ export const guideGroups = [
     },
     { path: "configuration", title: "Configuration Reference", sections: ["configuration-reference"] },
     {
-      path: "alerts", title: "Alerts & Wakeups",
-      sections: ["alerts-and-agent-wakeups", "ocsf-siem-export-ticketing-and-chatops"],
+      path: "alerts", title: "Webhooks & Events",
+      sections: ["ocsf-export-signed-webhooks-pull-events-and-case-links", "signed-webhooks-and-outbound-delivery"],
     },
     { path: "k8s-oci", title: "Kubernetes & OCI", sections: ["kubernetes-posture-and-oci-image-scanning"] },
     {

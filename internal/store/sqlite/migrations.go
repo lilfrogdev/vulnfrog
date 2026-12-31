@@ -1199,6 +1199,7 @@ var migrations = []migration{
 		`CREATE INDEX IF NOT EXISTS idx_suppressions_ws_expires ON suppressions(workspace_id, expires_at) WHERE expires_at IS NOT NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_analysis_jobs_active_created ON analysis_jobs(status, created_at, id, lease_until) WHERE status = 'pending' OR status = 'running'`,
 	}, postMigrate: backfillMigration26Tx},
+	apiFirstMigration,
 }
 
 func backfillHostTagsTx(ctx context.Context, tx sqlTxConn) error {

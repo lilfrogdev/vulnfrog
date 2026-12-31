@@ -8,7 +8,6 @@ cmd/vulnfrog/enroll_ssh_test.go 1
 cmd/vulnfrog/mcp_events_test.go 3
 cmd/vulnfrog/mcp_stdio_test.go 1
 cmd/vulnfrog/tls_test.go 1
-internal/alerts/alerts_test.go 3
 internal/analyzer/osv_test.go 11
 internal/analyzer/priority_test.go 2
 internal/api/api_test.go 1
@@ -30,4 +29,3 @@ internal/logstore/logstore_test.go 1
 internal/logstore/s3_test.go 4
 internal/mcp/stream_test.go 3
 internal/migrate/wazuh/wazuh_test.go 1
-internal/wakeups/wakeups_test.go 3

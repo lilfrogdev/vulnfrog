@@ -141,7 +141,7 @@ var oauthPermissionGroupSpecs = []oauthPermissionGroupSpec{
 			{Value: models.PermLogsRead, Label: "Query archived security logs"},
 			{Value: models.PermFIMRead, Label: "View file integrity status"},
 			{Value: models.PermRuntimeRead, Label: "View runtime sensor events"},
-			{Value: models.PermAlertsRead, Label: "View alert & wakeup channels"},
+			{Value: models.PermAlertsRead, Label: "View webhooks and deliveries"},
 			{Value: models.PermMembersRead, Label: "View workspaces, roles & members"},
 		},
 	},
@@ -150,7 +150,7 @@ var oauthPermissionGroupSpecs = []oauthPermissionGroupSpec{
 		Permissions: []oauthPermissionOption{
 			{Value: models.PermHostsEnroll, Label: "Create enrollment tokens & approve pairings"},
 			{Value: models.PermFindingsSuppress, Label: "Suppress or unsuppress findings"},
-			{Value: models.PermAlertsWrite, Label: "Manage alert channels & wakeups"},
+			{Value: models.PermAlertsWrite, Label: "Manage webhooks"},
 			{Value: models.PermComplianceExport, Label: "Export compliance reports (POA&M / OSCAL)"},
 			{Value: models.PermCompliancePolicy, Label: "Update workspace policy & allowlists"},
 			{Value: models.PermCasesLinkChange, Label: "Link remediation changes to cases"},
@@ -424,7 +424,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
   {{end}}
   <div class="preset-guide">
     {{if .ShowReadOnly}}<p><strong>Read-only Triage:</strong> View hosts, inventory, findings, compliance, crypto, and logs. No writes.</p>{{end}}
-    {{if .ShowOperator}}<p><strong>Fleet Operator:</strong> Enroll and tag hosts, suppress findings, manage alerts, wakeups and policy, and export compliance reports. It <strong>excludes</strong> API keys (<code class="scope-token">keys:manage</code>), managing users/roles/workspaces, and host deletion/moves.</p>{{end}}
+    {{if .ShowOperator}}<p><strong>Fleet Operator:</strong> Enroll and tag hosts, suppress findings, manage webhooks and policy, and export compliance reports. It <strong>excludes</strong> API keys (<code class="scope-token">keys:manage</code>), managing users/roles/workspaces, and host deletion/moves.</p>{{end}}
     <p><strong>Authorize selected:</strong> Grant the checked permissions below, including any admin scopes your role allows for API keys, roles, workspaces, and destructive actions.</p>
   </div>
   <details class="perm-details">

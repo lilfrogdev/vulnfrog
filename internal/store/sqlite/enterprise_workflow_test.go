@@ -5,9 +5,9 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -124,7 +124,7 @@ func openLegacyEnterpriseDB(t *testing.T, path string, version int) *sql.DB {
 	return raw
 }
 
-func TestEnterpriseMigrationV25FreshAndPopulatedUpgrade(t *testing.T) {
+func TestEnterpriseMigrationV27FreshAndPopulatedUpgrade(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	fresh, err := Open(filepath.Join(t.TempDir(), "fresh.db"))
@@ -133,19 +133,27 @@ func TestEnterpriseMigrationV25FreshAndPopulatedUpgrade(t *testing.T) {
 	}
 	defer fresh.Close()
 	var version int
-	if err := fresh.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
-		t.Fatalf("fresh schema version = %d err=%v, want 26", version, err)
+	if err := fresh.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
+		t.Fatalf("fresh schema version = %d err=%v, want 27", version, err)
 	}
 	for _, table := range []string{
-		"siem_export_sinks", "ticket_integrations", "ticket_links", "chatops_integrations",
-		"chatops_user_links", "chatops_replay_cache", "saml_providers", "saml_authn_requests",
-		"saml_identities", "saml_assertion_replays", "scim_tokens", "scim_users",
+		"scim_tokens", "scim_users",
 		"scim_workspace_denials", "scim_groups", "scim_group_members", "risk_acceptances",
-		"risk_acceptance_coverages",
+		"risk_acceptance_coverages", "webhooks", "webhook_deliveries", "case_external_links",
 	} {
 		var count int
 		if err := fresh.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("table %s count=%d err=%v, want 1", table, count, err)
+		}
+	}
+	for _, dropped := range []string{
+		"alert_channels", "alert_events", "agent_wakeups", "wakeup_events", "siem_export_sinks",
+		"ticket_links", "ticket_integrations", "chatops_integrations", "chatops_user_links", "chatops_replay_cache",
+		"saml_providers", "saml_authn_requests", "saml_identities", "saml_assertion_replays",
+	} {
+		var count int
+		if err := fresh.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, dropped).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("dropped table %s count=%d err=%v, want 0", dropped, count, err)
 		}
 	}
 	var apiUserIDCol, sessionBoundCol int
@@ -185,8 +193,8 @@ func TestEnterpriseMigrationV25FreshAndPopulatedUpgrade(t *testing.T) {
 		t.Fatalf("open upgraded: %v", err)
 	}
 	defer upgraded.Close()
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
-		t.Fatalf("upgraded schema version = %d err=%v, want 26", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
+		t.Fatalf("upgraded schema version = %d err=%v, want 27", version, err)
 	}
 	legacyKey, err := upgraded.GetAPIKeyByHash(ctx, "hash_legacy")
 	if err != nil || legacyKey.UserID != "" {
@@ -213,21 +221,64 @@ func TestEnterpriseMigrationV25FreshAndPopulatedUpgrade(t *testing.T) {
 	}
 }
 
+func TestMigrationV27PreservesSCIM(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		version, tableDelta int
+	}{{25, -1}, {26, -11}} {
+		t.Run(fmt.Sprintf("v%d", tc.version), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "scim.db")
+			raw := openLegacyEnterpriseDB(t, path, tc.version)
+			defer raw.Close()
+			for _, stmt := range []string{
+				`INSERT INTO workspaces(id, name, created_at) VALUES('ws', 'Upgrade', CURRENT_TIMESTAMP)`,
+				`INSERT INTO users(id, workspace_id, email, password_hash, role, created_at) VALUES('usr', 'ws', 'user@example.test', 'hash', 'member', CURRENT_TIMESTAMP)`,
+				`INSERT INTO scim_tokens(id, workspace_id, name, token_hash, token_prefix, created_at) VALUES('tok', 'ws', 'Token', 'hash', 'prefix', CURRENT_TIMESTAMP)`,
+				`INSERT INTO scim_users(id, workspace_id, user_id, user_name, created_at, updated_at) VALUES('su', 'ws', 'usr', 'user', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+				`INSERT INTO scim_workspace_denials(id, workspace_id, email_lower, denied_at) VALUES('deny', 'ws', 'denied@example.test', CURRENT_TIMESTAMP)`,
+				`INSERT INTO scim_groups(id, workspace_id, display_name, created_at, updated_at) VALUES('sg', 'ws', 'Group', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+				`INSERT INTO scim_group_members(workspace_id, group_id, scim_user_id, created_at) VALUES('ws', 'sg', 'su', CURRENT_TIMESTAMP)`,
+			} {
+				if _, err := raw.Exec(stmt); err != nil {
+					t.Fatalf("seed v%d: %v", tc.version, err)
+				}
+			}
+			tableCount := func(db *sql.DB) int {
+				t.Helper()
+				var count int
+				if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'`).Scan(&count); err != nil {
+					t.Fatal(err)
+				}
+				return count
+			}
+			before := tableCount(raw)
+			if err := raw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			upgraded, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upgraded.Close()
+			after := tableCount(upgraded.db)
+			if after-before != tc.tableDelta {
+				t.Fatalf("table count changed by %d, want %d", after-before, tc.tableDelta)
+			}
+			for _, table := range []string{"scim_tokens", "scim_users", "scim_workspace_denials", "scim_groups", "scim_group_members"} {
+				var count int
+				if err := upgraded.db.QueryRow(`SELECT COUNT(*) FROM ` + table + ` WHERE workspace_id='ws'`).Scan(&count); err != nil || count != 1 {
+					t.Fatalf("after upgrade %s count=%d err=%v, want 1", table, count, err)
+				}
+			}
+		})
+	}
+}
+
 func TestEnterpriseCrossWorkspaceFKAndBatchRollback(t *testing.T) {
 	t.Parallel()
 	s, ctx := openEnterpriseStore(t)
 	seedEnterpriseWorkspace(t, s, "ws_fk_a")
 	seedEnterpriseWorkspace(t, s, "ws_fk_b")
-	if err := s.UpsertTicketIntegration(ctx, models.TicketIntegration{ID: "tki_a", WorkspaceID: "ws_fk_a", Name: "Jira", Provider: models.TicketProviderJira, Enabled: true}); err != nil {
-		t.Fatalf("upsert integration: %v", err)
-	}
-	_, _, _, err := s.ReserveTicketLink(ctx, store.TicketLinkReservationParams{
-		Link: models.TicketLink{WorkspaceID: "ws_fk_b", IntegrationID: "tki_a", DedupeKey: "dedupe-cross", EntityType: "finding", EntityID: "fnd_1"},
-		Now:  time.Now().UTC(),
-	})
-	if err == nil {
-		t.Fatal("cross-workspace ticket link reservation unexpectedly succeeded")
-	}
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO risk_acceptances(id, workspace_id, target_type, target_value, owner, approver_id, justification, expires_at, created_at, updated_at)
 		 VALUES('ra_a', 'ws_fk_a', 'cve', 'CVE-2026-0001', 'owner', 'approver', 'justification', ?, ?, ?)`,
@@ -249,177 +300,12 @@ func TestEnterpriseCrossWorkspaceFKAndBatchRollback(t *testing.T) {
 		},
 		Coverages: []models.RiskAcceptanceCoverage{{WorkspaceID: "ws_fk_a", AcceptanceID: "ra_batch_dup", Fingerprint: "fp_batch", CVEID: "CVE-2026-0002"}},
 	}
-	_, err = s.CreateRiskAcceptancesBatchAtomic(ctx, store.RiskAcceptanceBatchCreateParams{Items: []store.RiskAcceptanceBatchItem{item, item}, Now: now})
+	_, err := s.CreateRiskAcceptancesBatchAtomic(ctx, store.RiskAcceptanceBatchCreateParams{Items: []store.RiskAcceptanceBatchItem{item, item}, Now: now})
 	if !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("batch duplicate err = %v, want ErrConflict", err)
 	}
 	if _, err := s.GetRiskAcceptance(ctx, "ws_fk_a", "ra_batch_dup"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("rolled back acceptance err = %v, want ErrNotFound", err)
-	}
-}
-
-func TestEnterpriseTicketReservationCASAndStaleTakeover(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	seedEnterpriseWorkspace(t, s, "ws_ticket")
-	if err := s.UpsertTicketIntegration(ctx, models.TicketIntegration{ID: "tki_1", WorkspaceID: "ws_ticket", Name: "Linear", Provider: models.TicketProviderLinear, Enabled: true}); err != nil {
-		t.Fatalf("upsert integration: %v", err)
-	}
-	base := time.Now().UTC()
-	params := store.TicketLinkReservationParams{
-		Link: models.TicketLink{WorkspaceID: "ws_ticket", IntegrationID: "tki_1", DedupeKey: "finding:fp-1:100", EntityType: "finding", EntityID: "fnd_1", Fingerprint: "fp-1", FindingFirstSeenMs: 100},
-		Now:  base,
-	}
-	existing, reserved, version, err := s.ReserveTicketLink(ctx, params)
-	if err != nil || !reserved || version != 1 || existing != nil {
-		t.Fatalf("first reserve existing=%v reserved=%v version=%d err=%v", existing, reserved, version, err)
-	}
-	existing, reserved, version, err = s.ReserveTicketLink(ctx, params)
-	if !errors.Is(err, store.ErrTicketReservationPending) || reserved || version != 1 || existing == nil || existing.AttemptVersion != 1 {
-		t.Fatalf("pending reserve existing=%v reserved=%v version=%d err=%v", existing, reserved, version, err)
-	}
-	if err := s.FinalizeTicketLink(ctx, store.TicketLinkFinalizeParams{WorkspaceID: "ws_ticket", LinkID: existing.ID, ExpectedAttemptVersion: 2, ExternalID: "LIN-2", SyncState: "synced", UpdatedAt: base}); !errors.Is(err, store.ErrTicketStaleAttempt) {
-		t.Fatalf("stale finalize err = %v, want ErrTicketStaleAttempt", err)
-	}
-	if err := s.FinalizeTicketLink(ctx, store.TicketLinkFinalizeParams{WorkspaceID: "ws_ticket", LinkID: existing.ID, ExpectedAttemptVersion: 1, ExternalID: "LIN-1", ExternalURL: "https://linear.example/LIN-1", Status: "open", SyncState: "synced", UpdatedAt: base}); err != nil {
-		t.Fatalf("finalize v1: %v", err)
-	}
-	link, err := s.GetTicketLinkByDedupeKey(ctx, "ws_ticket", "tki_1", "finding:fp-1:100")
-	if err != nil || link.SyncState != "synced" || link.ExternalID != "LIN-1" || link.AttemptVersion != 1 {
-		t.Fatalf("finalized link = %+v err=%v", link, err)
-	}
-
-	staleParams := params
-	staleParams.Link = models.TicketLink{WorkspaceID: "ws_ticket", IntegrationID: "tki_1", DedupeKey: "finding:fp-stale:200", EntityType: "finding", EntityID: "fnd_2", Fingerprint: "fp-stale", FindingFirstSeenMs: 200}
-	staleParams.Now = base
-	_, reserved, version, err = s.ReserveTicketLink(ctx, staleParams)
-	if err != nil || !reserved || version != 1 {
-		t.Fatalf("stale base reserve reserved=%v version=%d err=%v", reserved, version, err)
-	}
-	staleParams.Now = base.Add(2 * store.TicketLinkReservationStaleAfter)
-	existing, reserved, version, err = s.ReserveTicketLink(ctx, staleParams)
-	if err != nil || !reserved || version != 2 || existing == nil {
-		t.Fatalf("stale takeover existing=%v reserved=%v version=%d err=%v", existing, reserved, version, err)
-	}
-	if err := s.FinalizeTicketLink(ctx, store.TicketLinkFinalizeParams{WorkspaceID: "ws_ticket", LinkID: existing.ID, ExpectedAttemptVersion: 1, ExternalID: "LIN-STALE", SyncState: "synced", UpdatedAt: staleParams.Now}); !errors.Is(err, store.ErrTicketStaleAttempt) {
-		t.Fatalf("old attempt finalize err = %v, want ErrTicketStaleAttempt", err)
-	}
-	if err := s.FinalizeTicketLink(ctx, store.TicketLinkFinalizeParams{WorkspaceID: "ws_ticket", LinkID: existing.ID, ExpectedAttemptVersion: 2, ExternalID: "LIN-STALE", SyncState: "synced", UpdatedAt: staleParams.Now}); err != nil {
-		t.Fatalf("new attempt finalize: %v", err)
-	}
-
-	raceParams := params
-	raceParams.Link = models.TicketLink{WorkspaceID: "ws_ticket", IntegrationID: "tki_1", DedupeKey: "finding:fp-race:300", EntityType: "finding", EntityID: "fnd_3", Fingerprint: "fp-race", FindingFirstSeenMs: 300}
-	raceParams.Now = base
-	const workers = 8
-	var wg sync.WaitGroup
-	results := make(chan struct {
-		reserved bool
-		err      error
-	}, workers)
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, ok, _, callErr := s.ReserveTicketLink(ctx, raceParams)
-			results <- struct {
-				reserved bool
-				err      error
-			}{reserved: ok, err: callErr}
-		}()
-	}
-	wg.Wait()
-	close(results)
-	reservedCount := 0
-	for res := range results {
-		if res.err == nil && res.reserved {
-			reservedCount++
-			continue
-		}
-		if !errors.Is(res.err, store.ErrTicketReservationPending) {
-			t.Fatalf("concurrent reservation err = %v, want nil or ErrTicketReservationPending", res.err)
-		}
-	}
-	if reservedCount != 1 {
-		t.Fatalf("concurrent reserved count = %d, want 1", reservedCount)
-	}
-}
-
-func TestEnterpriseChatOpsClearingLinksAndReplay(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	seedEnterpriseWorkspace(t, s, "ws_chatops")
-	seedEnterpriseUser(t, s, "ws_chatops", "usr_chatops", "chatops@example.test", models.SystemRoleMember)
-	now := time.Now().UTC()
-	integ := models.ChatOpsIntegration{ID: "cho_1", WorkspaceID: "ws_chatops", Name: "Slack", Provider: models.ChatOpsProviderSlack, Enabled: true, ExternalTenantID: "T1", SigningSecret: "secret-one-16bytes", CreatedAt: now, UpdatedAt: now}
-	if err := s.UpsertChatOpsIntegration(ctx, integ); err != nil {
-		t.Fatalf("upsert chatops: %v", err)
-	}
-	link := models.ChatOpsUserLink{WorkspaceID: "ws_chatops", IntegrationID: "cho_1", Provider: models.ChatOpsProviderSlack, ExternalTenantID: "T1", ExternalUserID: "U1", UserID: "usr_chatops", CreatedAt: now}
-	if err := s.UpsertChatOpsUserLink(ctx, link); err != nil {
-		t.Fatalf("upsert link: %v", err)
-	}
-	claim := store.ChatOpsReplayClaimParams{WorkspaceID: "ws_chatops", IntegrationID: "cho_1", Provider: models.ChatOpsProviderSlack, ReplayKey: "rk-1", ExpiresAt: now.Add(time.Minute), Now: now}
-	claimed, err := s.ClaimChatOpsReplayKey(ctx, claim)
-	if err != nil || !claimed {
-		t.Fatalf("claim initial = %v err=%v", claimed, err)
-	}
-	claimed, err = s.ClaimChatOpsReplayKey(ctx, claim)
-	if err != nil || claimed {
-		t.Fatalf("replay duplicate = %v err=%v, want false", claimed, err)
-	}
-
-	tenantUpdate := integ
-	tenantUpdate.ExternalTenantID = "T2"
-	tenantUpdate.Name = "Slack Renamed"
-	if err := s.UpdateChatOpsIntegrationClearingLinksAtomic(ctx, tenantUpdate); err != nil {
-		t.Fatalf("tenant update: %v", err)
-	}
-	if links, err := s.ListChatOpsUserLinks(ctx, "ws_chatops", "cho_1"); err != nil || len(links) != 0 {
-		t.Fatalf("links after tenant change = %+v err=%v, want empty", links, err)
-	}
-	claimed, err = s.ClaimChatOpsReplayKey(ctx, claim)
-	if err != nil || !claimed {
-		t.Fatalf("replay claim after tenant clear = %v err=%v, want true", claimed, err)
-	}
-	tenantUpdate.ExternalTenantID = "T2"
-	tenantUpdate.SigningSecret = "secret-two-16bytes"
-	if err := s.UpsertChatOpsUserLink(ctx, link); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("stale tenant link upsert err = %v, want ErrConflict", err)
-	}
-	link.ExternalTenantID = "T2"
-	if err := s.UpsertChatOpsUserLink(ctx, link); err != nil {
-		t.Fatalf("upsert link second: %v", err)
-	}
-	if err := s.UpdateChatOpsIntegrationClearingLinksAtomic(ctx, tenantUpdate); err != nil {
-		t.Fatalf("secret update: %v", err)
-	}
-	if links, err := s.ListChatOpsUserLinks(ctx, "ws_chatops", "cho_1"); err != nil || len(links) != 0 {
-		t.Fatalf("links after secret change = %+v err=%v, want empty", links, err)
-	}
-	claim.ReplayKey = "rk-2"
-	claimed, err = s.ClaimChatOpsReplayKey(ctx, claim)
-	if err != nil || !claimed {
-		t.Fatalf("claim rk-2 before secret change = %v err=%v", claimed, err)
-	}
-	if err := s.UpdateChatOpsIntegrationClearingLinksAtomic(ctx, models.ChatOpsIntegration{ID: "cho_1", WorkspaceID: "ws_chatops", Name: "Slack Renamed", Provider: models.ChatOpsProviderSlack, Enabled: true, ExternalTenantID: "T2", SigningSecret: "secret-three-16bytes", UpdatedAt: now.Add(time.Second)}); err != nil {
-		t.Fatalf("secret update 2: %v", err)
-	}
-	if links, err := s.ListChatOpsUserLinks(ctx, "ws_chatops", "cho_1"); err != nil || len(links) != 0 {
-		t.Fatalf("links after second secret change = %+v err=%v", links, err)
-	}
-	claimed, err = s.ClaimChatOpsReplayKey(ctx, claim)
-	if err != nil || !claimed {
-		t.Fatalf("claim rk-2 after secret clear = %v err=%v, want true", claimed, err)
-	}
-	got, err := s.GetChatOpsIntegration(ctx, "ws_chatops", "cho_1")
-	if err != nil || got.SigningSecretMasked == "" || got.SigningSecretMasked == got.SigningSecret || !got.SigningSecretConfigured {
-		t.Fatalf("chatops integration = %+v err=%v", got, err)
-	}
-	badProvider := tenantUpdate
-	badProvider.Provider = models.ChatOpsProviderTeams
-	if err := s.UpdateChatOpsIntegrationClearingLinksAtomic(ctx, badProvider); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("provider change err = %v, want ErrConflict", err)
 	}
 }
 
@@ -948,112 +834,6 @@ func TestEnterpriseRiskAcceptanceUnionApplicability(t *testing.T) {
 	}
 }
 
-func TestEnterpriseReconcileSAMLDenialPrecedenceAndIsolation(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	seedEnterpriseWorkspace(t, s, "ws_saml_a")
-	seedEnterpriseWorkspace(t, s, "ws_saml_b")
-	now := time.Now().UTC()
-	for _, ws := range []string{"ws_saml_a", "ws_saml_b"} {
-		if err := s.UpsertSAMLProvider(ctx, models.SAMLProvider{
-			ID: "saml_" + ws, WorkspaceID: ws, Name: "IdP " + ws, Enabled: true,
-			SPEntityID: "sp-" + ws, IDPEntityID: "idp-" + ws, IDPSSOURL: "https://idp.example.test/sso", IDPCertsPEM: "cert",
-		}); err != nil {
-			t.Fatalf("upsert saml provider %s: %v", ws, err)
-		}
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO scim_workspace_denials(id, workspace_id, user_id, email_lower, reason, denied_at) VALUES('scd_saml', 'ws_saml_a', '', 'blocked@example.test', 'deprovisioned', ?)`,
-		formatTime(now)); err != nil {
-		t.Fatalf("insert denial: %v", err)
-	}
-	if _, err := s.ReconcileSAMLUser(ctx, store.SAMLReconcileParams{
-		WorkspaceID: "ws_saml_a", ProviderID: "saml_ws_saml_a", IDPEntityID: "idp-ws_saml_a", Subject: "sub-blocked",
-		Email: "blocked@example.test", RoleName: "member", AutoProvision: true, NewUserID: "usr_should_not_exist", Now: now,
-	}); !errors.Is(err, store.ErrSAMLUserDisabled) {
-		t.Fatalf("denied saml reconcile err = %v, want ErrSAMLUserDisabled", err)
-	}
-	if _, err := s.GetUserByIDGlobal(ctx, "usr_should_not_exist"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("denied auto-provision created user err=%v", err)
-	}
-
-	seedEnterpriseUser(t, s, "ws_saml_a", "usr_saml_a", "cross@example.test", models.SystemRoleMember)
-	if _, err := s.ReconcileSAMLUser(ctx, store.SAMLReconcileParams{
-		WorkspaceID: "ws_saml_b", ProviderID: "saml_ws_saml_b", IDPEntityID: "idp-ws_saml_b", Subject: "sub-cross",
-		Email: "cross@example.test", RoleName: "member", AutoProvision: false, Now: now,
-	}); !errors.Is(err, store.ErrSAMLUserNotProvisioned) {
-		t.Fatalf("cross-workspace email link err = %v, want ErrSAMLUserNotProvisioned", err)
-	}
-	provisioned, err := s.ReconcileSAMLUser(ctx, store.SAMLReconcileParams{
-		WorkspaceID: "ws_saml_b", ProviderID: "saml_ws_saml_b", IDPEntityID: "idp-ws_saml_b", Subject: "sub-cross",
-		Email: "cross@example.test", RoleName: "owner", AutoProvision: true, NewUserID: "usr_saml_b", Now: now,
-	})
-	if err != nil || !provisioned.Provisioned || provisioned.User.ID != "usr_saml_b" {
-		t.Fatalf("saml auto provision = %+v err=%v", provisioned, err)
-	}
-	memberB, err := s.GetWorkspaceMember(ctx, "ws_saml_b", provisioned.User.ID)
-	if err != nil || memberB.RoleName == models.SystemRoleOwner {
-		t.Fatalf("saml provisioned role = %+v err=%v, must not be owner", memberB, err)
-	}
-}
-
-func TestEnterpriseReconcileSAMLCIMPrecedenceAndDenialByBoundUser(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	seedEnterpriseWorkspace(t, s, "ws_saml_prec")
-	now := time.Now().UTC()
-	if err := s.UpsertSAMLProvider(ctx, models.SAMLProvider{
-		ID: "saml_prec", WorkspaceID: "ws_saml_prec", Name: "IdP", Enabled: true,
-		SPEntityID: "sp-prec", IDPEntityID: "idp-prec", IDPSSOURL: "https://idp.example.test/sso", IDPCertsPEM: "cert",
-	}); err != nil {
-		t.Fatalf("upsert provider: %v", err)
-	}
-	seedEnterpriseUser(t, s, "ws_saml_prec", "usr_saml_prec", "prec@example.test", models.SystemRoleMember)
-	scimUser, err := s.ProvisionOrUpdateSCIMUserAtomic(ctx, store.SCIMUserUpsertParams{
-		WorkspaceID: "ws_saml_prec", SCIMUserID: "scu_prec", UserID: "usr_saml_prec", UserName: "prec@example.test", Email: "prec@example.test",
-		Active: true, RoleName: models.SystemRoleViewer, IsCreate: true, Now: now,
-	})
-	if err != nil {
-		t.Fatalf("create scim mapped user: %v", err)
-	}
-	viewerRoleID := enterpriseRoleID(t, s, "ws_saml_prec", models.SystemRoleViewer)
-	if _, err := s.db.ExecContext(ctx, `UPDATE workspace_members SET role_id = ? WHERE workspace_id = 'ws_saml_prec' AND user_id = 'usr_saml_prec'`, viewerRoleID); err != nil {
-		t.Fatalf("set viewer membership: %v", err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO scim_groups(id, workspace_id, display_name, mapped_role, created_at, updated_at) VALUES('scg_prec', 'ws_saml_prec', 'SAMLC', ?, ?, ?)`,
-		models.SystemRoleViewer, formatTime(now), formatTime(now)); err != nil {
-		t.Fatalf("insert scim group: %v", err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO scim_group_members(workspace_id, group_id, scim_user_id, created_at) VALUES('ws_saml_prec', 'scg_prec', ?, ?)`,
-		scimUser.User.ID, formatTime(now)); err != nil {
-		t.Fatalf("insert group member: %v", err)
-	}
-	reconciled, err := s.ReconcileSAMLUser(ctx, store.SAMLReconcileParams{
-		WorkspaceID: "ws_saml_prec", ProviderID: "saml_prec", IDPEntityID: "idp-prec", Subject: "sub-prec",
-		Email: "prec@example.test", RoleName: models.SystemRoleAdmin, AutoProvision: false, Now: now,
-	})
-	if err != nil || reconciled.Provisioned {
-		t.Fatalf("saml reconcile user = %+v err=%v", reconciled, err)
-	}
-	member, err := s.GetWorkspaceMember(ctx, "ws_saml_prec", "usr_saml_prec")
-	if err != nil || member.RoleName != models.SystemRoleViewer {
-		t.Fatalf("scim mapped role precedence member = %+v err=%v, want viewer", member, err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO scim_workspace_denials(id, workspace_id, user_id, email_lower, reason, denied_at) VALUES('scd_saml_bound', 'ws_saml_prec', 'usr_saml_prec', 'prec@example.test', 'deprovisioned', ?)`,
-		formatTime(now)); err != nil {
-		t.Fatalf("insert bound denial: %v", err)
-	}
-	if _, err := s.ReconcileSAMLUser(ctx, store.SAMLReconcileParams{
-		WorkspaceID: "ws_saml_prec", ProviderID: "saml_prec", IDPEntityID: "idp-prec", Subject: "sub-prec",
-		Email: "prec@example.test", RoleName: models.SystemRoleViewer, AutoProvision: false, Now: now,
-	}); !errors.Is(err, store.ErrSAMLUserDisabled) {
-		t.Fatalf("bound user denial err = %v, want ErrSAMLUserDisabled", err)
-	}
-}
-
 func TestEnterpriseReconcileOIDCDenialAndSCIMRolePrecedence(t *testing.T) {
 	t.Parallel()
 	s, ctx := openEnterpriseStore(t)
@@ -1173,44 +953,6 @@ func TestEnterpriseMoveHostCleansRiskCoverageAndSuppressionCache(t *testing.T) {
 	got, err := s.GetFindingByFingerprint(ctx, "ws_move_to", "fp-move-risk")
 	if err != nil || got.Status != models.FindingStatusOpen {
 		t.Fatalf("moved finding = %+v err=%v, want open", got, err)
-	}
-}
-
-func TestEnterpriseSAMLReconcileNoCrossWorkspaceEmailLink(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	seedEnterpriseWorkspace(t, s, "ws_saml_x1")
-	seedEnterpriseWorkspace(t, s, "ws_saml_x2")
-	now := time.Now().UTC()
-	for _, ws := range []string{"ws_saml_x1", "ws_saml_x2"} {
-		if err := s.UpsertSAMLProvider(ctx, models.SAMLProvider{ID: "saml_" + ws, WorkspaceID: ws, Name: "IdP", Enabled: true, SPEntityID: "sp-" + ws, IDPEntityID: "idp-" + ws, IDPSSOURL: "https://idp.example.test/sso", IDPCertsPEM: "cert"}); err != nil {
-			t.Fatalf("provider %s: %v", ws, err)
-		}
-	}
-	seedEnterpriseUser(t, s, "ws_saml_x1", "usr_x1", strings.ToLower("X1@Example.Test"), models.SystemRoleMember)
-	if _, err := s.ReconcileSAMLUser(ctx, store.SAMLReconcileParams{
-		WorkspaceID: "ws_saml_x2", ProviderID: "saml_ws_saml_x2", IDPEntityID: "idp-ws_saml_x2", Subject: "sub-x",
-		Email: "x1@example.test", RoleName: "admin", AutoProvision: false, Now: now,
-	}); !errors.Is(err, store.ErrSAMLUserNotProvisioned) {
-		t.Fatalf("cross workspace saml link err = %v, want ErrSAMLUserNotProvisioned", err)
-	}
-	auto, err := s.ReconcileSAMLUser(ctx, store.SAMLReconcileParams{
-		WorkspaceID: "ws_saml_x2", ProviderID: "saml_ws_saml_x2", IDPEntityID: "idp-ws_saml_x2", Subject: "sub-x",
-		Email: "x1@example.test", RoleName: "owner", AutoProvision: true, NewUserID: "usr_x2_new", Now: now,
-	})
-	if err != nil || !auto.Provisioned || auto.User.ID != "usr_x2_new" {
-		t.Fatalf("saml autoprovision cross workspace = %+v err=%v", auto, err)
-	}
-	member, err := s.GetWorkspaceMember(ctx, "ws_saml_x2", "usr_x2_new")
-	if err != nil || member.RoleName == models.SystemRoleOwner {
-		t.Fatalf("saml provisioned member = %+v err=%v, must not be owner", member, err)
-	}
-	second, err := s.ReconcileSAMLUser(ctx, store.SAMLReconcileParams{
-		WorkspaceID: "ws_saml_x2", ProviderID: "saml_ws_saml_x2", IDPEntityID: "idp-ws_saml_x2", Subject: "sub-x",
-		Email: "x1@example.test", RoleName: "admin", AutoProvision: false, Now: now.Add(time.Minute),
-	})
-	if err != nil || second.Provisioned || second.User.ID != "usr_x2_new" {
-		t.Fatalf("saml existing identity reconcile = %+v err=%v", second, err)
 	}
 }
 
@@ -1509,133 +1251,6 @@ func TestEnterpriseSCIMGroupPatchClearingAndCAS(t *testing.T) {
 	}
 }
 
-func TestEnterpriseSAMLRemovedMemberRejectedAndIdentityPurged(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	seedEnterpriseWorkspace(t, s, "ws_saml_member")
-	now := time.Now().UTC()
-	if err := s.UpsertSAMLProvider(ctx, models.SAMLProvider{
-		ID: "saml_member", WorkspaceID: "ws_saml_member", Name: "IdP", Enabled: true,
-		SPEntityID: "sp-member", IDPEntityID: "idp-member", IDPSSOURL: "https://idp.example.test/sso", IDPCertsPEM: "cert",
-	}); err != nil {
-		t.Fatalf("upsert provider: %v", err)
-	}
-	params := store.SAMLReconcileParams{
-		WorkspaceID: "ws_saml_member", ProviderID: "saml_member", IDPEntityID: "idp-member",
-		Subject: "sub-member", Email: "saml-member@example.test", RoleName: models.SystemRoleMember,
-		AutoProvision: true, NewUserID: "usr_saml_member", Now: now,
-	}
-	provisioned, err := s.ReconcileSAMLUser(ctx, params)
-	if err != nil || !provisioned.Provisioned {
-		t.Fatalf("saml provision = %+v err=%v", provisioned, err)
-	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = 'ws_saml_member' AND user_id = 'usr_saml_member'`); err != nil {
-		t.Fatalf("manual membership removal: %v", err)
-	}
-	var identities int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM saml_identities WHERE workspace_id = 'ws_saml_member' AND user_id = 'usr_saml_member'`).Scan(&identities); err != nil || identities != 1 {
-		t.Fatalf("identity count after manual removal = %d err=%v, want 1", identities, err)
-	}
-	params.AutoProvision = false
-	params.NewUserID = ""
-	if _, err := s.ReconcileSAMLUser(ctx, params); !errors.Is(err, store.ErrSAMLUserNotProvisioned) {
-		t.Fatalf("reconcile removed saml member err = %v, want ErrSAMLUserNotProvisioned", err)
-	}
-	if _, err := s.GetWorkspaceMember(ctx, "ws_saml_member", "usr_saml_member"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("removed saml member restored err = %v, want ErrNotFound", err)
-	}
-	if err := s.UpsertWorkspaceMember(ctx, "ws_saml_member", "usr_saml_member", enterpriseRoleID(t, s, "ws_saml_member", models.SystemRoleMember)); err != nil {
-		t.Fatalf("restore membership: %v", err)
-	}
-	if err := s.DeleteWorkspaceMember(ctx, "ws_saml_member", "usr_saml_member"); err != nil {
-		t.Fatalf("delete workspace member: %v", err)
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM saml_identities WHERE workspace_id = 'ws_saml_member' AND user_id = 'usr_saml_member'`).Scan(&identities); err != nil || identities != 0 {
-		t.Fatalf("identity count after delete member = %d err=%v, want 0", identities, err)
-	}
-
-	secondParams := params
-	secondParams.Subject = "sub-member-2"
-	secondParams.Email = "saml-member-2@example.test"
-	secondParams.AutoProvision = true
-	secondParams.NewUserID = "usr_saml_member_2"
-	if _, err := s.ReconcileSAMLUser(ctx, secondParams); err != nil {
-		t.Fatalf("provision second saml user: %v", err)
-	}
-	ownerActor := seedEnterpriseActor(t, s, "ws_saml_member", "usr_saml_owner", "saml-owner@example.test", models.SystemRoleOwner)
-	if err := s.DeleteWorkspaceMemberAuthorized(ctx, ownerActor, "ws_saml_member", "usr_saml_member_2"); err != nil {
-		t.Fatalf("authorized delete workspace member: %v", err)
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM saml_identities WHERE workspace_id = 'ws_saml_member' AND user_id = 'usr_saml_member_2'`).Scan(&identities); err != nil || identities != 0 {
-		t.Fatalf("identity count after authorized delete = %d err=%v, want 0", identities, err)
-	}
-}
-
-func TestEnterpriseSAMLExpiryCleanupIsBounded(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	seedEnterpriseWorkspace(t, s, "ws_saml_prune")
-	now := time.Now().UTC()
-	if err := s.UpsertSAMLProvider(ctx, models.SAMLProvider{
-		ID: "saml_prune", WorkspaceID: "ws_saml_prune", Name: "IdP", Enabled: true,
-		SPEntityID: "sp-prune", IDPEntityID: "idp-prune", IDPSSOURL: "https://idp.example.test/sso", IDPCertsPEM: "cert",
-	}); err != nil {
-		t.Fatalf("upsert provider: %v", err)
-	}
-	expired := formatTime(now.Add(-time.Hour))
-	pastRecorded := formatTime(now.Add(-2 * time.Hour))
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatalf("begin seed tx: %v", err)
-	}
-	for i := 0; i < 505; i++ {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO saml_authn_requests(request_id, workspace_id, provider_id, relay_state_hash, csrf_nonce_hash, return_to, acs_url, expires_at, consumed_at, created_at)
-			 VALUES(?, 'ws_saml_prune', 'saml_prune', 'relay', 'csrf', '/', 'https://sp.example/acs', ?, NULL, ?)`,
-			"old_req_"+strconvItoa(i), expired, pastRecorded); err != nil {
-			tx.Rollback()
-			t.Fatalf("seed old authn request %d: %v", i, err)
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO saml_assertion_replays(workspace_id, provider_id, assertion_id, expires_at, recorded_at)
-			 VALUES('ws_saml_prune', 'saml_prune', ?, ?, ?)`,
-			"old_assert_"+strconvItoa(i), expired, pastRecorded); err != nil {
-			tx.Rollback()
-			t.Fatalf("seed old assertion replay %d: %v", i, err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatalf("commit seed tx: %v", err)
-	}
-	if err := s.CreateSAMLAuthnRequest(ctx, models.SAMLAuthnRequest{
-		RequestID: "new_req", WorkspaceID: "ws_saml_prune", ProviderID: "saml_prune",
-		RelayStateHash: "r2", CSRFNonceHash: "c2", ReturnTo: "/", ACSURL: "https://sp.example/acs",
-		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
-	}); err != nil {
-		t.Fatalf("create authn request: %v", err)
-	}
-	var remainingAuthn int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM saml_authn_requests WHERE workspace_id = 'ws_saml_prune' AND expires_at <= ?`, formatTime(now)).Scan(&remainingAuthn); err != nil {
-		t.Fatalf("count remaining expired authn requests: %v", err)
-	}
-	if remainingAuthn != 5 {
-		t.Fatalf("remaining expired authn requests = %d, want 5 after one bounded 500 delete", remainingAuthn)
-	}
-	if err := s.RecordSAMLAssertionReplay(ctx, store.SAMLAssertionReplayParams{
-		WorkspaceID: "ws_saml_prune", ProviderID: "saml_prune", AssertionID: "new_assert",
-		ExpiresAt: now.Add(time.Hour), RecordedAt: now,
-	}); err != nil {
-		t.Fatalf("record assertion replay: %v", err)
-	}
-	var remainingReplays int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM saml_assertion_replays WHERE workspace_id = 'ws_saml_prune' AND expires_at <= ?`, formatTime(now)).Scan(&remainingReplays); err != nil {
-		t.Fatalf("count remaining expired assertion replays: %v", err)
-	}
-	if remainingReplays != 5 {
-		t.Fatalf("remaining expired assertion replays = %d, want 5 after one bounded 500 delete", remainingReplays)
-	}
-}
-
 func strconvItoa(n int) string {
 	if n == 0 {
 		return "0"
@@ -1648,50 +1263,6 @@ func strconvItoa(n int) string {
 		n /= 10
 	}
 	return string(buf[i:])
-}
-
-func TestEnterpriseTicketTakeoverClearsLastError(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	seedEnterpriseWorkspace(t, s, "ws_ticket_err")
-	if err := s.UpsertTicketIntegration(ctx, models.TicketIntegration{ID: "tki_err", WorkspaceID: "ws_ticket_err", Name: "Linear", Provider: models.TicketProviderLinear, Enabled: true}); err != nil {
-		t.Fatalf("upsert integration: %v", err)
-	}
-	now := time.Now().UTC()
-	params := store.TicketLinkReservationParams{
-		Link: models.TicketLink{
-			WorkspaceID: "ws_ticket_err", IntegrationID: "tki_err", DedupeKey: "finding:fp-err:1",
-			EntityType: "finding", EntityID: "fnd_err", Fingerprint: "fp-err", FindingFirstSeenMs: 1,
-		},
-		Now: now,
-	}
-	existing, reserved, version, err := s.ReserveTicketLink(ctx, params)
-	if err != nil || !reserved || version != 1 || existing != nil {
-		t.Fatalf("initial reserve reserved=%v version=%d err=%v", reserved, version, err)
-	}
-	link, err := s.GetTicketLinkByDedupeKey(ctx, "ws_ticket_err", "tki_err", "finding:fp-err:1")
-	if err != nil {
-		t.Fatalf("get reserved link: %v", err)
-	}
-	if err := s.FinalizeTicketLink(ctx, store.TicketLinkFinalizeParams{
-		WorkspaceID: "ws_ticket_err", LinkID: link.ID, ExpectedAttemptVersion: 1,
-		Status: "open", SyncState: "failed", LastError: "provider exploded", UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("finalize failed link: %v", err)
-	}
-	params.Link.OwnerTag = "alice"
-	params.Now = now.Add(time.Second)
-	existing, reserved, version, err = s.ReserveTicketLink(ctx, params)
-	if err != nil || !reserved || version != 2 || existing == nil {
-		t.Fatalf("takeover reserve existing=%+v reserved=%v version=%d err=%v", existing, reserved, version, err)
-	}
-	if existing.LastError != "" {
-		t.Fatalf("takeover last_error = %q, want empty", existing.LastError)
-	}
-	reloaded, err := s.GetTicketLink(ctx, "ws_ticket_err", link.ID)
-	if err != nil || reloaded.LastError != "" || reloaded.OwnerTag != "alice" {
-		t.Fatalf("reloaded takeover link = %+v err=%v, want empty last_error and owner_tag alice", reloaded, err)
-	}
 }
 
 func TestEnterpriseOAuthIssuanceEnforcesSCIMDenialAndMembership(t *testing.T) {
@@ -1897,166 +1468,6 @@ func TestEnterpriseRiskAcceptanceEmptyCoverageFailsClosedAndCanonicalIdentity(t 
 	zeroGot, err := s.GetFindingByFingerprint(ctx, "ws_risk_canon", "fp-zero-cov")
 	if err != nil || zeroGot.Status != models.FindingStatusOpen || zeroGot.Suppression != nil {
 		t.Fatalf("zero coverage finding = %+v err=%v, want open fail-closed", zeroGot, err)
-	}
-}
-
-func TestEnterpriseChatOpsAtomicCASStaleLinksAndAudit(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	seedEnterpriseWorkspace(t, s, "ws_chatops_atomic")
-	seedEnterpriseUser(t, s, "ws_chatops_atomic", "usr_chatops_atomic", "chatops-atomic@example.test", models.SystemRoleMember)
-	now := time.Now().UTC()
-	integ := models.ChatOpsIntegration{
-		ID: "cho_atomic", WorkspaceID: "ws_chatops_atomic", Name: "Slack", Provider: models.ChatOpsProviderSlack,
-		Enabled: true, ExternalTenantID: "T1", SigningSecret: "secret-one-16bytes", CreatedAt: now, UpdatedAt: now,
-	}
-	if err := s.UpsertChatOpsIntegration(ctx, integ); err != nil {
-		t.Fatalf("upsert chatops integration: %v", err)
-	}
-	link := models.ChatOpsUserLink{
-		WorkspaceID: "ws_chatops_atomic", IntegrationID: integ.ID, Provider: models.ChatOpsProviderSlack,
-		ExternalTenantID: "T1", ExternalUserID: "U_ATOMIC", UserID: "usr_chatops_atomic", CreatedAt: now,
-	}
-	if err := s.UpsertChatOpsUserLink(ctx, link); err != nil {
-		t.Fatalf("upsert chatops link: %v", err)
-	}
-	staleProvider := link
-	staleProvider.Provider = models.ChatOpsProviderTeams
-	if err := s.UpsertChatOpsUserLink(ctx, staleProvider); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("mismatched provider link err = %v, want ErrConflict", err)
-	}
-	staleTenant := link
-	staleTenant.ExternalTenantID = "T2"
-	if err := s.UpsertChatOpsUserLink(ctx, staleTenant); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("mismatched tenant link err = %v, want ErrConflict", err)
-	}
-	claim := store.ChatOpsReplayClaimParams{
-		WorkspaceID: "ws_chatops_atomic", IntegrationID: integ.ID, Provider: models.ChatOpsProviderSlack,
-		ReplayKey: "rk-atomic", ExpiresAt: now.Add(time.Minute), Now: now,
-	}
-	if claimed, err := s.ClaimChatOpsReplayKey(ctx, claim); err != nil || !claimed {
-		t.Fatalf("initial replay claim = %v err=%v", claimed, err)
-	}
-	current, err := s.GetChatOpsIntegration(ctx, "ws_chatops_atomic", integ.ID)
-	if err != nil {
-		t.Fatalf("get chatops integration: %v", err)
-	}
-	staleUpdate := *current
-	staleUpdate.Name = "Stale"
-	staleExpected := now.Add(-time.Second)
-	if err := s.UpdateChatOpsIntegrationAtomic(ctx, store.ChatOpsIntegrationUpdateParams{
-		Integration: staleUpdate, ExpectedUpdatedAt: &staleExpected, ClearLinks: true,
-	}); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("stale chatops CAS err = %v, want ErrConflict", err)
-	}
-	if links, err := s.ListChatOpsUserLinks(ctx, "ws_chatops_atomic", integ.ID); err != nil || len(links) != 1 {
-		t.Fatalf("links after stale CAS = %+v err=%v, want 1", links, err)
-	}
-	immutable := *current
-	immutable.Provider = models.ChatOpsProviderTeams
-	if err := s.UpdateChatOpsIntegrationAtomic(ctx, store.ChatOpsIntegrationUpdateParams{
-		Integration: immutable, ExpectedUpdatedAt: &current.UpdatedAt,
-	}); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("immutable provider update err = %v, want ErrConflict", err)
-	}
-	valid := *current
-	valid.Name = "Slack Atomic"
-	valid.UpdatedAt = now.Add(time.Second)
-	if err := s.UpdateChatOpsIntegrationAtomic(ctx, store.ChatOpsIntegrationUpdateParams{
-		Integration: valid, ExpectedUpdatedAt: &current.UpdatedAt, ClearLinks: true,
-	}); err != nil {
-		t.Fatalf("valid atomic chatops update: %v", err)
-	}
-	if links, err := s.ListChatOpsUserLinks(ctx, "ws_chatops_atomic", integ.ID); err != nil || len(links) != 0 {
-		t.Fatalf("links after ClearLinks = %+v err=%v, want 0", links, err)
-	}
-	if claimed, err := s.ClaimChatOpsReplayKey(ctx, claim); err != nil || !claimed {
-		t.Fatalf("replay claim after ClearLinks = %v err=%v, want true", claimed, err)
-	}
-	updated, err := s.GetChatOpsIntegration(ctx, "ws_chatops_atomic", integ.ID)
-	if err != nil || updated.Name != "Slack Atomic" {
-		t.Fatalf("updated chatops integration = %+v err=%v", updated, err)
-	}
-
-	seedWakeupCaseForTest(t, s, "ws_chatops_atomic", "case_chatops_ack")
-	ackAt := now.Add(2 * time.Minute)
-	acked, auditRes, err := s.AcknowledgeCaseWithAuditAtomic(ctx, store.ChatOpsAcknowledgeParams{
-		WorkspaceID: "ws_chatops_atomic", CaseID: "case_chatops_ack", Actor: "usr_chatops_atomic",
-		Reason: "ack via chatops", Now: ackAt, Audit: enterpriseAuditParams("ws_chatops_atomic", "audit_ack_chatops", ackAt),
-	})
-	if err != nil {
-		t.Fatalf("atomic acknowledge: %v", err)
-	}
-	if acked.State != models.CaseStateInvestigating || acked.AcknowledgedBy != "usr_chatops_atomic" || acked.Version != 2 {
-		t.Fatalf("acknowledged case = %+v, want investigating v2", acked)
-	}
-	if auditRes == nil || auditRes.Entry.EventID != "audit_ack_chatops" {
-		t.Fatalf("acknowledge audit result = %+v, want chain entry", auditRes)
-	}
-	var caseGen int64
-	if err := s.db.QueryRowContext(ctx, `SELECT case_generation FROM hosts WHERE workspace_id = 'ws_chatops_atomic' AND id = 'host_unused'`).Scan(&caseGen); err != nil || caseGen < 1 {
-		t.Fatalf("host case_generation after ack = %d err=%v, want incremented", caseGen, err)
-	}
-
-	nowMs := ackAt.UnixMilli()
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO cases(workspace_id, id, host_id, case_key, episode, kind, target_json, state, severity, version, member_hash, created_ms, updated_ms, last_seen_ms, delivery_state_json)
-		 VALUES('ws_chatops_atomic', 'case_chatops_rollback', 'host_chatops_rollback', ?, 1, 'fallback', '{}', 'open', 'high', 1, ?, ?, ?, ?, '{}')`,
-		caseTestHash("case-rollback-chatops"), caseTestHash("member-rollback-chatops"), nowMs, nowMs, nowMs); err != nil {
-		t.Fatalf("seed rollback case: %v", err)
-	}
-	badAckAudit := enterpriseAuditParams("ws_chatops_atomic", "", ackAt)
-	if _, _, err := s.AcknowledgeCaseWithAuditAtomic(ctx, store.ChatOpsAcknowledgeParams{
-		WorkspaceID: "ws_chatops_atomic", CaseID: "case_chatops_rollback", Actor: "usr_chatops_atomic",
-		Now: ackAt, Audit: badAckAudit,
-	}); err == nil {
-		t.Fatal("atomic acknowledge with invalid audit unexpectedly succeeded")
-	}
-	rollbackCase, err := s.GetCase(ctx, "ws_chatops_atomic", "case_chatops_rollback")
-	if err != nil || rollbackCase.State != models.CaseStateOpen || rollbackCase.Version != 1 {
-		t.Fatalf("rollback case = %+v err=%v, want untouched open v1", rollbackCase, err)
-	}
-
-	mustHost(t, s, "ws_chatops_atomic", "host_sup_atomic", "sup-atomic")
-	finding := models.Finding{
-		Fingerprint: "fp_sup_atomic", RuleID: "rule-sup-atomic", Category: models.CategoryCVE, Severity: models.SeverityHigh,
-		Title: "suppression atomic finding", Evidence: map[string]any{"package": "openssl", "version": "1.0"},
-	}
-	if _, err := s.ReplaceHostFindings(ctx, "ws_chatops_atomic", "host_sup_atomic", []models.Finding{finding}, now); err != nil {
-		t.Fatalf("seed suppression finding: %v", err)
-	}
-	if _, err := s.UpsertSuppressionWithAuditAtomic(ctx, store.SuppressionWithAuditParams{
-		Suppression: models.Suppression{
-			ID: "sup_atomic_ok", WorkspaceID: "ws_chatops_atomic", Fingerprint: "fp_sup_atomic",
-			Reason: "atomic suppress", CreatedBy: "chatops-atomic@example.test", CreatedAt: now,
-		},
-		Audit: enterpriseAuditParams("ws_chatops_atomic", "audit_sup_atomic_ok", now),
-	}); err != nil {
-		t.Fatalf("atomic suppression: %v", err)
-	}
-	gotFinding, err := s.GetFindingByFingerprint(ctx, "ws_chatops_atomic", "fp_sup_atomic")
-	if err != nil || gotFinding.Status != models.FindingStatusSuppressed {
-		t.Fatalf("finding after atomic suppression = %+v err=%v, want suppressed", gotFinding, err)
-	}
-	rollbackFinding := models.Finding{
-		Fingerprint: "fp_sup_rollback", RuleID: "rule-sup-rollback", Category: models.CategoryCVE, Severity: models.SeverityHigh,
-		Title: "suppression rollback finding", Evidence: map[string]any{"package": "openssl", "version": "1.0"},
-	}
-	if _, err := s.ReplaceHostFindings(ctx, "ws_chatops_atomic", "host_sup_atomic", []models.Finding{finding, rollbackFinding}, now); err != nil {
-		t.Fatalf("seed rollback finding: %v", err)
-	}
-	if _, err := s.UpsertSuppressionWithAuditAtomic(ctx, store.SuppressionWithAuditParams{
-		Suppression: models.Suppression{
-			ID: "sup_atomic_bad", WorkspaceID: "ws_chatops_atomic", Fingerprint: "fp_sup_rollback",
-			Reason: "bad audit", CreatedBy: "chatops-atomic@example.test", CreatedAt: now,
-		},
-		Audit: enterpriseAuditParams("ws_chatops_atomic", "", now),
-	}); err == nil {
-		t.Fatal("atomic suppression with invalid audit unexpectedly succeeded")
-	}
-	rollbackFindingGot, err := s.GetFindingByFingerprint(ctx, "ws_chatops_atomic", "fp_sup_rollback")
-	if err != nil || rollbackFindingGot.Status != models.FindingStatusOpen {
-		t.Fatalf("finding after rolled back suppression = %+v err=%v, want open", rollbackFindingGot, err)
 	}
 }
 
@@ -2375,30 +1786,6 @@ func TestEnterpriseSCIMCleanupEmailSyncGroupCASAndReprovision(t *testing.T) {
 	const ws = "ws_scim_cleanup"
 	seedEnterpriseWorkspace(t, s, ws)
 	now := time.Now().UTC()
-	if err := s.UpsertSAMLProvider(ctx, models.SAMLProvider{
-		ID: "saml_cleanup", WorkspaceID: ws, Name: "IdP", Enabled: true,
-		SPEntityID: "sp-clean", IDPEntityID: "idp-clean", IDPSSOURL: "https://idp.example.test/sso", IDPCertsPEM: "cert",
-	}); err != nil {
-		t.Fatalf("upsert saml provider: %v", err)
-	}
-	insertIdentity := func(userID, subject string) {
-		t.Helper()
-		if _, err := s.db.ExecContext(ctx,
-			`INSERT INTO saml_identities(workspace_id, provider_id, idp_entity_id, subject, user_id, email, created_at, updated_at)
-			 VALUES(?, 'saml_cleanup', 'idp-clean', ?, ?, 'cleanup@example.test', ?, ?)`,
-			ws, subject, userID, formatTime(now), formatTime(now)); err != nil {
-			t.Fatalf("insert saml identity %s: %v", subject, err)
-		}
-	}
-	countIdentities := func(userID string) int {
-		t.Helper()
-		var count int
-		if err := s.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM saml_identities WHERE workspace_id = ? AND user_id = ?`, ws, userID).Scan(&count); err != nil {
-			t.Fatalf("count saml identities: %v", err)
-		}
-		return count
-	}
 	deact, err := s.ProvisionOrUpdateSCIMUserAtomic(ctx, store.SCIMUserUpsertParams{
 		WorkspaceID: ws, SCIMUserID: "scu_deact_cleanup", UserName: "deact@example.test",
 		Email: "deact@example.test", Active: true, RoleName: models.SystemRoleMember, IsCreate: true, Now: now,
@@ -2406,24 +1793,16 @@ func TestEnterpriseSCIMCleanupEmailSyncGroupCASAndReprovision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create deactivation user: %v", err)
 	}
-	insertIdentity(deact.User.UserID, "sub-deact-1")
 	if _, err := s.ProvisionOrUpdateSCIMUserAtomic(ctx, store.SCIMUserUpsertParams{
 		WorkspaceID: ws, SCIMUserID: deact.User.ID, IsPatch: true,
 		ActiveSet: enterpriseBoolPtr(false), ExpectedUpdatedAt: &deact.User.UpdatedAt, Now: now.Add(time.Minute),
 	}); err != nil {
 		t.Fatalf("deactivate cleanup user: %v", err)
 	}
-	if got := countIdentities(deact.User.UserID); got != 0 {
-		t.Fatalf("saml identities after SCIM deactivation = %d, want 0", got)
-	}
-	insertIdentity(deact.User.UserID, "sub-deact-2")
 	if _, err := s.DeleteSCIMUserAtomic(ctx, store.SCIMUserDeleteParams{
 		WorkspaceID: ws, SCIMUserID: deact.User.ID, Now: now.Add(2 * time.Minute),
 	}); err != nil {
 		t.Fatalf("delete cleanup user: %v", err)
-	}
-	if got := countIdentities(deact.User.UserID); got != 0 {
-		t.Fatalf("saml identities after SCIM deletion = %d, want 0", got)
 	}
 	syncUser, err := s.ProvisionOrUpdateSCIMUserAtomic(ctx, store.SCIMUserUpsertParams{
 		WorkspaceID: ws, SCIMUserID: "scu_sync_cleanup", UserName: "sync-user",
@@ -2714,272 +2093,6 @@ func TestEnterpriseRiskAcceptanceZeroCoverageRejectedAndStrictIdentity(t *testin
 	}
 }
 
-func TestEnterpriseTicketSyncStateCAS(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	const ws = "ws_ticket_cas"
-	seedEnterpriseWorkspace(t, s, ws)
-	now := time.Now().UTC()
-	if err := s.UpsertTicketIntegration(ctx, models.TicketIntegration{
-		ID: "tki_cas", WorkspaceID: ws, Name: "Linear", Provider: models.TicketProviderLinear, Enabled: true,
-	}); err != nil {
-		t.Fatalf("upsert ticket integration: %v", err)
-	}
-	existing, reserved, version, err := s.ReserveTicketLink(ctx, store.TicketLinkReservationParams{
-		Link: models.TicketLink{
-			WorkspaceID: ws, IntegrationID: "tki_cas", DedupeKey: "finding:fp_cas:1",
-			EntityType: "finding", EntityID: "fnd_cas", Fingerprint: "fp_cas", FindingFirstSeenMs: 1,
-		},
-		Now: now,
-	})
-	if err != nil || !reserved || existing != nil || version != 1 {
-		t.Fatalf("reserve ticket link existing=%+v reserved=%v version=%d err=%v", existing, reserved, version, err)
-	}
-	link, err := s.GetTicketLinkByDedupeKey(ctx, ws, "tki_cas", "finding:fp_cas:1")
-	if err != nil {
-		t.Fatalf("get reserved ticket link: %v", err)
-	}
-	if err := s.FinalizeTicketLink(ctx, store.TicketLinkFinalizeParams{
-		WorkspaceID: ws, LinkID: link.ID, ExpectedAttemptVersion: version,
-		Status: "open", SyncState: "synced", UpdatedAt: now.Add(time.Second),
-	}); err != nil {
-		t.Fatalf("finalize ticket link: %v", err)
-	}
-	base := store.TicketLinkSyncStateParams{
-		WorkspaceID: ws, LinkID: link.ID, Status: "open", SyncState: "synced",
-		UpdatedAt: now.Add(2 * time.Second), RequireNotClosed: true, AllowedStates: []string{"synced"},
-	}
-	if err := s.UpdateTicketLinkSyncState(ctx, base); err != nil {
-		t.Fatalf("valid ticket sync state CAS: %v", err)
-	}
-	disallowed := base
-	disallowed.AllowedStates = []string{"creating"}
-	disallowed.UpdatedAt = now.Add(3 * time.Second)
-	if err := s.UpdateTicketLinkSyncState(ctx, disallowed); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("disallowed sync_state update err = %v, want ErrConflict", err)
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE ticket_links SET sync_state = 'closed' WHERE workspace_id = ? AND id = ?`, ws, link.ID); err != nil {
-		t.Fatalf("mark ticket link closed: %v", err)
-	}
-	closed := base
-	closed.SyncState = "synced"
-	closed.UpdatedAt = now.Add(4 * time.Second)
-	if err := s.UpdateTicketLinkSyncState(ctx, closed); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("closed sync_state update err = %v, want ErrConflict", err)
-	}
-	missing := base
-	missing.LinkID = "tkl_missing"
-	if err := s.UpdateTicketLinkSyncState(ctx, missing); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("missing ticket link update err = %v, want ErrNotFound", err)
-	}
-}
-
-func TestEnterpriseChatOpsTransactionalAuthAndAckOutbox(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	const ws = "ws_chatops_auth"
-	seedEnterpriseWorkspace(t, s, ws)
-	now := time.Now().UTC()
-	userID := "usr_chatops_auth"
-	seedEnterpriseUser(t, s, ws, userID, "chatops-auth@example.test", models.SystemRoleMember)
-	if err := s.UpsertChatOpsIntegration(ctx, models.ChatOpsIntegration{
-		ID: "cho_auth", WorkspaceID: ws, Name: "Slack Auth", Provider: models.ChatOpsProviderSlack,
-		Enabled: true, ExternalTenantID: "TAUTH", SigningSecret: "secret-auth-16bytes", CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("upsert chatops integration: %v", err)
-	}
-	if err := s.UpsertChatOpsUserLink(ctx, models.ChatOpsUserLink{
-		WorkspaceID: ws, IntegrationID: "cho_auth", Provider: models.ChatOpsProviderSlack,
-		ExternalTenantID: "TAUTH", ExternalUserID: "UAUTH", UserID: userID, CreatedAt: now,
-	}); err != nil {
-		t.Fatalf("upsert chatops user link: %v", err)
-	}
-	validAuth := &store.ChatOpsAuthCheck{
-		IntegrationID: "cho_auth", Provider: models.ChatOpsProviderSlack, ExternalTenantID: "TAUTH",
-		ExternalUserID: "UAUTH", UserID: userID, RequiredPerm: models.PermFindingsSuppress,
-	}
-	seedWakeupCaseForTest(t, s, ws, "case_chatops_auth")
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE cases SET delivery_state_json = ? WHERE workspace_id = ? AND id = ?`,
-		`{"chan_auth":{"trigger_attempted":true,"triggered":true,"desired_action":"trigger"}}`, ws, "case_chatops_auth"); err != nil {
-		t.Fatalf("seed case delivery state: %v", err)
-	}
-	wrongTenant := *validAuth
-	wrongTenant.ExternalTenantID = "TWRONG"
-	if _, _, err := s.AcknowledgeCaseWithAuditAtomic(ctx, store.ChatOpsAcknowledgeParams{
-		WorkspaceID: ws, CaseID: "case_chatops_auth", Actor: userID, Now: now,
-		AuthCheck: &wrongTenant, Audit: enterpriseAuditParams(ws, "audit_ack_auth_wrong_tenant", now),
-	}); !errors.Is(err, store.ErrForbidden) {
-		t.Fatalf("ack with mismatched tenant err = %v, want ErrForbidden", err)
-	}
-	untouchedCase, err := s.GetCase(ctx, ws, "case_chatops_auth")
-	if err != nil || untouchedCase.State != models.CaseStateOpen {
-		t.Fatalf("case after forbidden ack = %+v err=%v, want open", untouchedCase, err)
-	}
-	baseItem := models.DeliveryOutboxItem{
-		WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert, DedupeKey: "base_ack_auth",
-		PayloadJSON: `{"action":"acknowledge"}`, Status: models.DeliveryStatusPending,
-	}
-	ackAt := now.Add(time.Minute)
-	acked, auditRes, err := s.AcknowledgeCaseWithAuditAtomic(ctx, store.ChatOpsAcknowledgeParams{
-		WorkspaceID: ws, CaseID: "case_chatops_auth", Actor: userID, Now: ackAt,
-		AuthCheck: validAuth, OutboxItems: []models.DeliveryOutboxItem{baseItem},
-		BuildChannelOutboxItem: func(c models.Case, channelID string) *models.DeliveryOutboxItem {
-			return &models.DeliveryOutboxItem{
-				WorkspaceID: ws, Kind: models.DeliveryKindCaseAlert, DedupeKey: "ack:" + channelID,
-				PayloadJSON: `{"action":"acknowledge","channel_id":"` + channelID + `"}`,
-				Status:      models.DeliveryStatusPending,
-			}
-		},
-		Audit: enterpriseAuditParams(ws, "audit_ack_auth_ok", ackAt),
-	})
-	if err != nil {
-		t.Fatalf("ack with valid chatops auth: %v", err)
-	}
-	if acked.State != models.CaseStateInvestigating || auditRes == nil || auditRes.Entry.EventID != "audit_ack_auth_ok" {
-		t.Fatalf("acked case=%+v audit=%+v, want investigating with audit", acked, auditRes)
-	}
-	for _, key := range []string{"base_ack_auth", "ack:chan_auth"} {
-		var count int
-		if err := s.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM delivery_outbox WHERE workspace_id = ? AND dedupe_key = ?`, ws, key).Scan(&count); err != nil || count != 1 {
-			t.Fatalf("ack outbox row %s count=%d err=%v, want 1", key, count, err)
-		}
-	}
-	mustHost(t, s, ws, "host_chatops_auth", "chatops-auth")
-	if _, err := s.ReplaceHostFindings(ctx, ws, "host_chatops_auth", []models.Finding{
-		{Fingerprint: "fp_chat_auth_ok", RuleID: "rule-chat-ok", Category: models.CategoryCVE, Severity: models.SeverityHigh, Title: "chat auth ok", Evidence: map[string]any{"package": "openssl", "version": "1.0"}},
-		{Fingerprint: "fp_chat_auth_fail", RuleID: "rule-chat-fail", Category: models.CategoryCVE, Severity: models.SeverityHigh, Title: "chat auth fail", Evidence: map[string]any{"package": "openssl", "version": "1.0"}},
-	}, now); err != nil {
-		t.Fatalf("seed chatops auth findings: %v", err)
-	}
-	missingPerm := *validAuth
-	missingPerm.RequiredPerm = models.PermWorkspaceManage
-	if _, err := s.UpsertSuppressionWithAuditAtomic(ctx, store.SuppressionWithAuditParams{
-		Suppression: models.Suppression{
-			ID: "sup_chat_perm", WorkspaceID: ws, Fingerprint: "fp_chat_auth_fail",
-			Reason: "missing perm", CreatedBy: userID, CreatedAt: now,
-		},
-		AuthCheck: &missingPerm, Audit: enterpriseAuditParams(ws, "audit_sup_chat_perm", now),
-	}); !errors.Is(err, store.ErrForbidden) {
-		t.Fatalf("suppression with missing perm err = %v, want ErrForbidden", err)
-	}
-	wrongUser := *validAuth
-	wrongUser.UserID = "usr_chatops_other"
-	if _, err := s.UpsertSuppressionWithAuditAtomic(ctx, store.SuppressionWithAuditParams{
-		Suppression: models.Suppression{
-			ID: "sup_chat_user", WorkspaceID: ws, Fingerprint: "fp_chat_auth_fail",
-			Reason: "wrong user", CreatedBy: userID, CreatedAt: now,
-		},
-		AuthCheck: &wrongUser, Audit: enterpriseAuditParams(ws, "audit_sup_chat_user", now),
-	}); !errors.Is(err, store.ErrForbidden) {
-		t.Fatalf("suppression with mismatched user err = %v, want ErrForbidden", err)
-	}
-	okSup, err := s.UpsertSuppressionWithAuditAtomic(ctx, store.SuppressionWithAuditParams{
-		Suppression: models.Suppression{
-			ID: "sup_chat_ok", WorkspaceID: ws, Fingerprint: "fp_chat_auth_ok",
-			Reason: "valid chatops suppress", CreatedBy: userID, CreatedAt: now,
-		},
-		AuthCheck: validAuth, Audit: enterpriseAuditParams(ws, "audit_sup_chat_ok_auth", now),
-	})
-	if err != nil || okSup == nil {
-		t.Fatalf("suppression with valid chatops auth = %+v err=%v", okSup, err)
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE chatops_integrations SET enabled = 0 WHERE workspace_id = ? AND id = ?`, ws, "cho_auth"); err != nil {
-		t.Fatalf("disable chatops integration: %v", err)
-	}
-	if _, err := s.UpsertSuppressionWithAuditAtomic(ctx, store.SuppressionWithAuditParams{
-		Suppression: models.Suppression{
-			ID: "sup_chat_disabled", WorkspaceID: ws, Fingerprint: "fp_chat_auth_fail",
-			Reason: "disabled integration", CreatedBy: userID, CreatedAt: now,
-		},
-		AuthCheck: validAuth, Audit: enterpriseAuditParams(ws, "audit_sup_chat_disabled", now),
-	}); !errors.Is(err, store.ErrForbidden) {
-		t.Fatalf("suppression with disabled integration err = %v, want ErrForbidden", err)
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE chatops_integrations SET enabled = 1 WHERE workspace_id = ? AND id = ?`, ws, "cho_auth"); err != nil {
-		t.Fatalf("enable chatops integration: %v", err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO scim_workspace_denials(id, workspace_id, user_id, email_lower, reason, denied_at) VALUES('scd_chat_auth', ?, ?, 'chatops-auth@example.test', 'deprovisioned', ?)`,
-		ws, userID, formatTime(now)); err != nil {
-		t.Fatalf("insert chatops user denial: %v", err)
-	}
-	if _, err := s.UpsertSuppressionWithAuditAtomic(ctx, store.SuppressionWithAuditParams{
-		Suppression: models.Suppression{
-			ID: "sup_chat_scim", WorkspaceID: ws, Fingerprint: "fp_chat_auth_fail",
-			Reason: "scim denied", CreatedBy: userID, CreatedAt: now,
-		},
-		AuthCheck: validAuth, Audit: enterpriseAuditParams(ws, "audit_sup_chat_scim", now),
-	}); !errors.Is(err, store.ErrForbidden) {
-		t.Fatalf("suppression with scim denied user err = %v, want ErrForbidden", err)
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE scim_workspace_denials SET cleared_at = ? WHERE workspace_id = ? AND id = 'scd_chat_auth'`, formatTime(now), ws); err != nil {
-		t.Fatalf("clear chatops user denial: %v", err)
-	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, ws, userID); err != nil {
-		t.Fatalf("remove chatops user membership: %v", err)
-	}
-	if _, err := s.UpsertSuppressionWithAuditAtomic(ctx, store.SuppressionWithAuditParams{
-		Suppression: models.Suppression{
-			ID: "sup_chat_member", WorkspaceID: ws, Fingerprint: "fp_chat_auth_fail",
-			Reason: "membership removed", CreatedBy: userID, CreatedAt: now,
-		},
-		AuthCheck: validAuth, Audit: enterpriseAuditParams(ws, "audit_sup_chat_member", now),
-	}); !errors.Is(err, store.ErrForbidden) {
-		t.Fatalf("suppression with removed membership err = %v, want ErrForbidden", err)
-	}
-	failFinding, err := s.GetFindingByFingerprint(ctx, ws, "fp_chat_auth_fail")
-	if err != nil || failFinding.Status != models.FindingStatusOpen {
-		t.Fatalf("finding after forbidden suppressions = %+v err=%v, want open", failFinding, err)
-	}
-}
-
-func TestEnterpriseChatOpsReplayPruningBounded(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	const ws = "ws_replay_prune"
-	seedEnterpriseWorkspace(t, s, ws)
-	now := time.Now().UTC()
-	if err := s.UpsertChatOpsIntegration(ctx, models.ChatOpsIntegration{
-		ID: "cho_prune", WorkspaceID: ws, Name: "Prune", Provider: models.ChatOpsProviderSlack,
-		Enabled: true, ExternalTenantID: "TPRUNE", SigningSecret: "secret-prune-16bytes", CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("upsert prune chatops integration: %v", err)
-	}
-	expired := formatTime(now.Add(-time.Minute))
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatalf("begin prune seed tx: %v", err)
-	}
-	for i := 0; i < 505; i++ {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO chatops_replay_cache(workspace_id, integration_id, provider, replay_key, expires_at) VALUES(?, ?, ?, ?, ?)`,
-			ws, "cho_prune", string(models.ChatOpsProviderSlack), "old_"+strconvItoa(i), expired); err != nil {
-			tx.Rollback()
-			t.Fatalf("insert expired replay key %d: %v", i, err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatalf("commit prune seed tx: %v", err)
-	}
-	claimed, err := s.ClaimChatOpsReplayKey(ctx, store.ChatOpsReplayClaimParams{
-		WorkspaceID: ws, IntegrationID: "cho_prune", Provider: models.ChatOpsProviderSlack,
-		ReplayKey: "fresh", ExpiresAt: now.Add(time.Minute), Now: now,
-	})
-	if err != nil || !claimed {
-		t.Fatalf("claim fresh replay key = %v err=%v, want true", claimed, err)
-	}
-	var remaining int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chatops_replay_cache WHERE workspace_id = ? AND replay_key LIKE 'old_%'`, ws).Scan(&remaining); err != nil || remaining != 5 {
-		t.Fatalf("remaining expired replay keys = %d err=%v, want 5", remaining, err)
-	}
-	var fresh int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chatops_replay_cache WHERE workspace_id = ? AND replay_key = 'fresh'`, ws).Scan(&fresh); err != nil || fresh != 1 {
-		t.Fatalf("fresh replay key count = %d err=%v, want 1", fresh, err)
-	}
-}
-
 func TestEnterpriseRound3SCIMPutPreservesActiveAndReprovisionEmail(t *testing.T) {
 	t.Parallel()
 	s, ctx := openEnterpriseStore(t)
@@ -3181,164 +2294,6 @@ func TestEnterpriseRound3ListFindingsExpiresRiskAcceptanceWithAudit(t *testing.T
 	finding, err := s.GetFindingByFingerprint(ctx, ws, "fp_r3_auto")
 	if err != nil || finding.Status != models.FindingStatusOpen || finding.Suppression != nil {
 		t.Fatalf("finding after auto expiry = %+v err=%v, want open", finding, err)
-	}
-}
-
-func TestEnterpriseRound3TicketLinkClosingProtectionAndReclaim(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	const ws = "ws_r3_ticket_closing"
-	seedEnterpriseWorkspace(t, s, ws)
-	now := time.Now().UTC()
-	if err := s.UpsertTicketIntegration(ctx, models.TicketIntegration{
-		ID: "tki_r3_closing", WorkspaceID: ws, Name: "Closing", Provider: models.TicketProviderLinear, Enabled: true,
-	}); err != nil {
-		t.Fatalf("upsert integration: %v", err)
-	}
-	_, reserved, version, err := s.ReserveTicketLink(ctx, store.TicketLinkReservationParams{
-		Link: models.TicketLink{
-			WorkspaceID: ws, IntegrationID: "tki_r3_closing", DedupeKey: "finding:fp_r3_closing:1",
-			EntityType: "finding", EntityID: "fnd_r3_closing", Fingerprint: "fp_r3_closing",
-		},
-		Now: now,
-	})
-	if err != nil || !reserved || version != 1 {
-		t.Fatalf("reserve link reserved=%v version=%d err=%v", reserved, version, err)
-	}
-	link, err := s.GetTicketLinkByDedupeKey(ctx, ws, "tki_r3_closing", "finding:fp_r3_closing:1")
-	if err != nil {
-		t.Fatalf("get reserved link: %v", err)
-	}
-	if err := s.FinalizeTicketLink(ctx, store.TicketLinkFinalizeParams{
-		WorkspaceID: ws, LinkID: link.ID, ExpectedAttemptVersion: version,
-		Status: "open", SyncState: "synced", UpdatedAt: now.Add(time.Second),
-	}); err != nil {
-		t.Fatalf("finalize link: %v", err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE ticket_links SET sync_state = 'closing', updated_at = ? WHERE workspace_id = ? AND id = ?`,
-		formatTime(now.Add(2*time.Second)), ws, link.ID); err != nil {
-		t.Fatalf("mark link closing: %v", err)
-	}
-	stalePull := store.TicketLinkSyncStateParams{
-		WorkspaceID: ws, LinkID: link.ID, Status: "open", SyncState: "synced",
-		UpdatedAt: now.Add(3 * time.Second), RequireNotClosed: true, AllowedStates: []string{"closing"},
-	}
-	if err := s.UpdateTicketLinkSyncState(ctx, stalePull); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("stale pull on closing err = %v, want ErrConflict", err)
-	}
-	got, err := s.GetTicketLink(ctx, ws, link.ID)
-	if err != nil || got.SyncState != "closing" {
-		t.Fatalf("link after stale pull = %+v err=%v, want closing", got, err)
-	}
-	freshThreshold := now.Add(time.Second)
-	freshReclaim := store.TicketLinkSyncStateParams{
-		WorkspaceID: ws, LinkID: link.ID, Status: "open", SyncState: "synced",
-		UpdatedAt: now.Add(4 * time.Second), AllowedStates: []string{"synced"}, StaleClosingBefore: &freshThreshold,
-	}
-	if err := s.UpdateTicketLinkSyncState(ctx, freshReclaim); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("fresh closing reclaim err = %v, want ErrConflict", err)
-	}
-	staleThreshold := now.Add(2 * time.Second)
-	reclaim := store.TicketLinkSyncStateParams{
-		WorkspaceID: ws, LinkID: link.ID, Status: "open", SyncState: "synced", CommentPosted: true, OwnerTag: "owner-r3",
-		UpdatedAt: now.Add(5 * time.Second), AllowedStates: []string{"synced"}, StaleClosingBefore: &staleThreshold,
-	}
-	if err := s.UpdateTicketLinkSyncState(ctx, reclaim); err != nil {
-		t.Fatalf("stale closing reclaim: %v", err)
-	}
-	got, err = s.GetTicketLink(ctx, ws, link.ID)
-	if err != nil || got.SyncState != "synced" || !got.CommentPosted || got.OwnerTag != "owner-r3" {
-		t.Fatalf("reclaimed link = %+v err=%v, want synced with progress preserved", got, err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE ticket_links SET sync_state = 'close_pending' WHERE workspace_id = ? AND id = ?`, ws, link.ID); err != nil {
-		t.Fatalf("mark link close_pending: %v", err)
-	}
-	closePendingPull := store.TicketLinkSyncStateParams{
-		WorkspaceID: ws, LinkID: link.ID, Status: "open", SyncState: "synced",
-		UpdatedAt: now.Add(6 * time.Second), RequireNotClosed: true, AllowedStates: []string{"close_pending"},
-	}
-	if err := s.UpdateTicketLinkSyncState(ctx, closePendingPull); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("stale pull on close_pending err = %v, want ErrConflict", err)
-	}
-}
-
-func TestEnterpriseRound3UpdateTicketIntegrationAtomicCASAndInUse(t *testing.T) {
-	t.Parallel()
-	s, ctx := openEnterpriseStore(t)
-	const ws = "ws_r3_ticket_atomic"
-	seedEnterpriseWorkspace(t, s, ws)
-	now := time.Now().UTC()
-	if err := s.UpsertTicketIntegration(ctx, models.TicketIntegration{
-		ID: "tki_r3_atomic", WorkspaceID: ws, Name: "Original", Provider: models.TicketProviderGitHub, Enabled: true,
-		Config:    map[string]string{"base_url": "https://api.example.test", "token": "tok", "repo": "acme/app"},
-		CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("upsert integration: %v", err)
-	}
-	existing, err := s.GetTicketIntegration(ctx, ws, "tki_r3_atomic")
-	if err != nil {
-		t.Fatalf("get integration: %v", err)
-	}
-	_, reserved, _, err := s.ReserveTicketLink(ctx, store.TicketLinkReservationParams{
-		Link: models.TicketLink{
-			WorkspaceID: ws, IntegrationID: "tki_r3_atomic", DedupeKey: "finding:fp_r3_atomic:1",
-			EntityType: "finding", EntityID: "fnd_r3_atomic", Fingerprint: "fp_r3_atomic",
-		},
-		Now: now,
-	})
-	if err != nil || !reserved {
-		t.Fatalf("reserve active link reserved=%v err=%v", reserved, err)
-	}
-	updated := *existing
-	updated.Name = "Renamed"
-	updated.Config = map[string]string{"base_url": "https://api.example.test", "token": "tok", "repo": "acme/changed"}
-	updated.UpdatedAt = existing.UpdatedAt.Add(time.Second)
-	expected := existing.UpdatedAt
-	badProvider := updated
-	badProvider.Provider = models.TicketProviderJira
-	if err := s.UpdateTicketIntegrationAtomic(ctx, badProvider, &expected, false); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("provider change err = %v, want ErrConflict", err)
-	}
-	if err := s.UpdateTicketIntegrationAtomic(ctx, updated, &expected, true); !errors.Is(err, store.ErrInUse) {
-		t.Fatalf("destination change with active links err = %v, want ErrInUse", err)
-	}
-	stale := expected.Add(-time.Minute)
-	if err := s.UpdateTicketIntegrationAtomic(ctx, updated, &stale, false); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("stale CAS err = %v, want ErrConflict", err)
-	}
-	if err := s.UpdateTicketIntegrationAtomic(ctx, updated, &expected, false); err != nil {
-		t.Fatalf("valid atomic update: %v", err)
-	}
-	afterUpdate, err := s.GetTicketIntegration(ctx, ws, "tki_r3_atomic")
-	if err != nil || afterUpdate.Name != "Renamed" || afterUpdate.Config["repo"] != "acme/changed" {
-		t.Fatalf("integration after atomic update = %+v err=%v", afterUpdate, err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE ticket_links SET status = 'closed' WHERE workspace_id = ? AND integration_id = ?`, ws, "tki_r3_atomic"); err != nil {
-		t.Fatalf("mark link status closed only: %v", err)
-	}
-	second := *afterUpdate
-	second.Name = "Renamed Again"
-	second.Config = map[string]string{"base_url": "https://api.example.test", "token": "tok", "repo": "acme/final"}
-	second.UpdatedAt = afterUpdate.UpdatedAt.Add(time.Second)
-	secondExpected := afterUpdate.UpdatedAt
-	if err := s.UpdateTicketIntegrationAtomic(ctx, second, &secondExpected, true); !errors.Is(err, store.ErrInUse) {
-		t.Fatalf("destination change with non-closed sync_state err = %v, want ErrInUse", err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE ticket_links SET status = 'closed', sync_state = 'closed' WHERE workspace_id = ? AND integration_id = ?`, ws, "tki_r3_atomic"); err != nil {
-		t.Fatalf("close active link: %v", err)
-	}
-	if err := s.UpdateTicketIntegrationAtomic(ctx, second, &secondExpected, true); err != nil {
-		t.Fatalf("destination change with closed links: %v", err)
-	}
-	staleRetry := second
-	staleRetry.Name = "Stale"
-	staleRetry.UpdatedAt = second.UpdatedAt.Add(time.Second)
-	if err := s.UpdateTicketIntegrationAtomic(ctx, staleRetry, &secondExpected, false); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("stale CAS after successful update err = %v, want ErrConflict", err)
 	}
 }
 

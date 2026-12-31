@@ -89,53 +89,31 @@ func TestDefaultAlertSeverityInheritance(t *testing.T) {
 		t.Errorf("invalid default_alert_severity error = %q isError = %v", text, isErr)
 	}
 
-	result, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"name": "Inherited webhook", "type": "webhook", "enabled": true,
-		"config": map[string]string{"url": "https://example.com/hook"},
+	result, text, isErr = callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"name": "Inherited webhook",
+		"url":  "https://hooks.example.com/wake",
 	})
 	if isErr {
-		t.Fatalf("upsert_alert_channel inherited error: %s", text)
+		t.Fatalf("upsert_webhook inherited error: %s", text)
 	}
-	if got := asMap(t, result["channel"])["min_severity"]; got != string(models.SeverityMedium) {
-		t.Errorf("inherited channel min_severity = %v, want medium", got)
+	if got := asMap(t, result["webhook"])["min_severity"]; got != string(models.SeverityMedium) {
+		t.Errorf("inherited webhook min_severity = %v, want medium", got)
 	}
 
-	result, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"name": "Explicit webhook", "type": "webhook", "enabled": true, "min_severity": "low",
-		"config": map[string]string{"url": "https://example.com/hook2"},
+	result, text, isErr = callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"name": "Explicit webhook", "min_severity": "critical",
+		"events": []string{models.WebhookEventCVEKEV, models.WebhookEventCaseOpened},
+		"url":    "https://hooks.example.com/wake2",
 	})
 	if isErr {
-		t.Fatalf("upsert_alert_channel explicit error: %s", text)
+		t.Fatalf("upsert_webhook explicit error: %s", text)
 	}
-	if got := asMap(t, result["channel"])["min_severity"]; got != string(models.SeverityLow) {
-		t.Errorf("explicit channel min_severity = %v, want low", got)
+	webhook := asMap(t, result["webhook"])
+	if got := webhook["min_severity"]; got != string(models.SeverityCritical) {
+		t.Errorf("explicit webhook min_severity = %v, want critical", got)
 	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name": "Inherited wakeup", "target_type": "agent_webhook",
-		"config": map[string]string{"url": "https://hooks.example.com/wake"},
-	})
-	if isErr {
-		t.Fatalf("upsert_wakeup inherited error: %s", text)
-	}
-	if got := asMap(t, result["wakeup"])["min_severity"]; got != string(models.SeverityMedium) {
-		t.Errorf("inherited wakeup min_severity = %v, want medium", got)
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name": "Explicit wakeup", "target_type": "agent_webhook", "min_severity": "critical",
-		"events": []string{models.WakeupEventKEVPromoted, models.WakeupEventEPSSSpike},
-		"config": map[string]string{"url": "https://hooks.example.com/wake2"},
-	})
-	if isErr {
-		t.Fatalf("upsert_wakeup explicit error: %s", text)
-	}
-	wakeup := asMap(t, result["wakeup"])
-	if got := wakeup["min_severity"]; got != string(models.SeverityCritical) {
-		t.Errorf("explicit wakeup min_severity = %v, want critical", got)
-	}
-	if events := asStrings(t, wakeup["events"]); len(events) != 2 {
-		t.Errorf("wakeup events = %v, want kev_promoted and epss_spike", events)
+	if events := asStrings(t, webhook["events"]); len(events) != 2 {
+		t.Errorf("webhook events = %v, want cve.kev and case.opened", events)
 	}
 
 	result, text, isErr = callTool(t, s, writer, "get_policy", map[string]any{})
@@ -230,50 +208,27 @@ func TestUpsertByIDPreservesMinSeverity(t *testing.T) {
 	s, _, a := newTestServer(t)
 	writer := createKey(t, a, "alerts-writer", models.PermAlertsWrite)
 
-	result, text, isErr := callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"name": "Critical hook", "type": "webhook", "enabled": true, "min_severity": "critical",
-		"config": map[string]string{"url": "https://example.com/hook"},
+	result, text, isErr := callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"name": "Critical webhook", "min_severity": "critical",
+		"url": "https://hooks.example.com/wake",
 	})
 	if isErr {
-		t.Fatalf("upsert_alert_channel create error: %s", text)
+		t.Fatalf("upsert_webhook create error: %s", text)
 	}
-	channelID, _ := asMap(t, result["channel"])["id"].(string)
-	if channelID == "" {
-		t.Fatal("created channel has no id")
+	webhookID, _ := asMap(t, result["webhook"])["id"].(string)
+	if webhookID == "" {
+		t.Fatal("created webhook has no id")
 	}
 
-	result, text, isErr = callTool(t, s, writer, "upsert_alert_channel", map[string]any{
-		"id": channelID, "name": "Critical hook", "type": "webhook", "enabled": true,
-		"config": map[string]string{"url": "https://example.com/hook"},
+	result, text, isErr = callTool(t, s, writer, "upsert_webhook", map[string]any{
+		"id": webhookID, "name": "Critical webhook",
+		"url": "https://hooks.example.com/wake",
 	})
 	if isErr {
-		t.Fatalf("upsert_alert_channel update error: %s", text)
+		t.Fatalf("upsert_webhook update error: %s", text)
 	}
-	if got := asMap(t, result["channel"])["min_severity"]; got != string(models.SeverityCritical) {
-		t.Errorf("channel update clobbered min_severity to %v, want critical", got)
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"name": "Critical wakeup", "target_type": "agent_webhook", "min_severity": "critical",
-		"config": map[string]string{"url": "https://hooks.example.com/wake"},
-	})
-	if isErr {
-		t.Fatalf("upsert_wakeup create error: %s", text)
-	}
-	wakeupID, _ := asMap(t, result["wakeup"])["id"].(string)
-	if wakeupID == "" {
-		t.Fatal("created wakeup has no id")
-	}
-
-	result, text, isErr = callTool(t, s, writer, "upsert_wakeup", map[string]any{
-		"id": wakeupID, "name": "Critical wakeup", "target_type": "agent_webhook",
-		"config": map[string]string{"url": "https://hooks.example.com/wake"},
-	})
-	if isErr {
-		t.Fatalf("upsert_wakeup update error: %s", text)
-	}
-	if got := asMap(t, result["wakeup"])["min_severity"]; got != string(models.SeverityCritical) {
-		t.Errorf("wakeup update clobbered min_severity to %v, want critical", got)
+	if got := asMap(t, result["webhook"])["min_severity"]; got != string(models.SeverityCritical) {
+		t.Errorf("webhook update clobbered min_severity to %v, want critical", got)
 	}
 }
 

@@ -19,7 +19,7 @@ func FeatureParityReport() []ParityItem {
 		{
 			Capability:   "Auth / Audit / Firewall / Syslog Logs",
 			WazuhFeature: "Log collector and decoders for host and network logs",
-			VulnfrogCap:  "Universal log ingest for syslog, CEF, LEEF, JSON, OTLP, and log store queries",
+			VulnfrogCap:  "Universal log ingest for syslog, JSON, Datadog archives, DNS, Suricata, and log store queries",
 			Status:       "full",
 			Notes:        "Point existing log shippers at VulnFrog ingest and keep the original sources intact.",
 		},

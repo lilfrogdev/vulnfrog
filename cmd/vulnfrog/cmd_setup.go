@@ -59,7 +59,7 @@ func (a *cliApp) cmdSetup(args []string, g globalFlags) int {
 	dbPath := p.fs.String("db", "", "SQLite database path")
 	email := p.fs.String("email", "", "bootstrap admin email")
 	password := p.fs.String("password", "", "bootstrap admin password")
-	alertSeverity := p.fs.String("alert-severity", "", "default alert severity threshold for alerts and wakeups: critical, high, medium, or low")
+	alertSeverity := p.fs.String("alert-severity", "", "default alert severity threshold for webhooks: critical, high, medium, or low")
 	logRetentionDays := p.fs.Int("log-retention-days", 30, "security log and history retention in days (0 = keep forever)")
 	systemd := p.fs.Bool("systemd", false, "local mode: also write vulnfrog-server.service")
 	force := p.fs.Bool("force", false, "overwrite existing files")

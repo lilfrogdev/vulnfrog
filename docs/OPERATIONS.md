@@ -1,8 +1,8 @@
 # Operations
 
 Run Vulnfrog Server day to day: choose where events live and how long they are
-kept, configure alerts and agent wakeups, reconcile configuration as code, protect
-the API, operate air-gapped, and diagnose problems without leaking data.
+kept, configure signed webhooks and pull events, reconcile configuration as code,
+protect the API, operate air-gapped, and diagnose problems without leaking data.
 
 ## Contents
 
@@ -15,10 +15,10 @@ the API, operate air-gapped, and diagnose problems without leaking data.
 - [Security hardening defaults (v0.12.1)](#security-hardening-defaults-v0121)
 - [Strict FIPS runtime mode](#strict-fips-runtime-mode)
 - [Universal log ingest and Datadog archives](#universal-log-ingest-and-datadog-archives)
-- [OCSF SIEM export, ticketing, and ChatOps](#ocsf-siem-export-ticketing-and-chatops)
+- [OCSF export, signed webhooks, pull events, and case links](#ocsf-export-signed-webhooks-pull-events-and-case-links)
 - [Kubernetes posture and OCI image scanning](#kubernetes-posture-and-oci-image-scanning)
 - [Declarative IaC](#declarative-iac)
-- [Alerts and agent wakeups](#alerts-and-agent-wakeups)
+- [Signed webhooks and outbound delivery](#signed-webhooks-and-outbound-delivery)
 - [Rate limiting and CSRF protection](#rate-limiting-and-csrf-protection)
 - [Air-gap and offline bundles](#air-gap-and-offline-bundles)
 - [Backups and routine operations](#backups-and-routine-operations)
@@ -32,7 +32,7 @@ Vulnfrog separates **posture metadata** from **raw events**:
 - **SQLite** holds hosts, tags, snapshots, findings, drift, policy, RBAC, and FIM
   baselines. It never holds raw security log, runtime, or audit events.
 - **The log store** holds security logs, runtime telemetry, and the governance audit
-  trail. Pick one of three drivers. The default needs no external database. Note: when
+  trail. Pick one of two drivers. The default needs no external database. Note: when
   `server.yaml` uses a `server:` wrapper block, nest `log_store:` under `server:` (a
   top-level `log_store:` alongside `server:` is ignored).
 
@@ -46,7 +46,7 @@ fleets.
 ```yaml
 server:
   log_store:
-    driver: "parquet"        # parquet | s3_parquet | clickhouse
+    driver: "parquet"        # parquet | s3_parquet
     dir: ""                  # defaults to <db_dir>/logs
     retention_days: 30
     parquet:
@@ -135,24 +135,6 @@ extend or disable local retention before startup if you need older partitions.
 Start the server and check historical results with `vulnfrog logs`. Objects not
 yet uploaded require recovery from the old host's cache and outbox backup.
 
-### Driver 3: `clickhouse`
-
-Optional external ClickHouse backend for large fleets that need high-volume
-analytical queries and already operate ClickHouse.
-
-```yaml
-server:
-  log_store:
-    driver: "clickhouse"
-    clickhouse_url: "http://localhost:8123"
-    clickhouse_db: "vulnfrog"
-    clickhouse_user: "${VULNFROG_CLICKHOUSE_USER}"
-    clickhouse_password: "${VULNFROG_CLICKHOUSE_PASSWORD}"
-    clickhouse:
-      timeout: 30s
-      max_insert_rows: 0
-```
-
 ### Retention
 
 The server's retention window is independent of bucket lifecycle rules:
@@ -174,14 +156,14 @@ windows safely to the Unix epoch before date arithmetic.
 | --- | --- |
 | `14` | Small personal VPS with limited disk |
 | `30` | Default; general operational triage |
-| `90` | SOC 2-style evidence and quarterly investigations |
+| `90` | Quarterly investigations and audit evidence |
 | `365` | FedRAMP / regulated retention |
 | `0` | Keep everything until you prune manually |
 
 **What pruning does.** On startup and every 24 hours the server prunes:
 
 1. **Expired log partitions** older than `retention_days` from the active log store
-   (local Parquet cache for either Parquet driver, or ClickHouse). Pending S3
+   (local Parquet cache for either Parquet driver). Pending S3
    uploads protect their day partitions.
 2. **Historical SQLite posture history** (old snapshots, drift events, and posture
    history rows beyond the same window) while **always preserving each host's
@@ -265,7 +247,7 @@ read error; pagination alone cannot recover skipped files.
 
 ### Transactional delivery outbox
 
-Migration 13 adds SQLite `delivery_outbox` for alert and wakeup delivery metadata
+Migration 13 adds SQLite `delivery_outbox` for signed webhook delivery metadata
 and durable redacted audit intents when an audit append fails. Keep secrets out of
 payloads: workers resolve destination credentials from configuration at delivery
 time, and audit retry payloads scrub secrets from messages and fields before
@@ -328,18 +310,20 @@ raw log, runtime-event, or audit data; those stay in the external log store.
 `host.revision` also lets clients detect ordering: compare the revision before and
 after an asynchronous ingest instead of relying on wall-clock timestamps.
 
-The current SQLite schema is **v25** (migrations 1-25 in
-`internal/store/sqlite/migrations.go`). Historical migrations remain unchanged:
-migration 12 added `hosts.revision` and `analysis_jobs`, 14 added
+The current SQLite schema is **v27** (migrations 1-27 in
+`internal/store/sqlite/migrations.go` and `migrations_apifirst.go`). Historical migrations remain unchanged.
+Migration 12 added `hosts.revision` and `analysis_jobs`, 14 added
 `hosts.inventory_hash` and composite indexes, 15 added compact host snapshot
 summaries, 20 added overlapping dual-token agent credential slots, 21-23 added
 case/snapshot indexes and content-addressed inventory blocks, and 24 added typed
-policy/routing option columns. Migration 25 adds only control-plane metadata
-tables for SIEM export sinks, ticketing integrations and links, ChatOps
-integrations/user links/replay cache, SAML providers/authn requests/identities/
-assertion replays, SCIM tokens/users/denials/groups/members, and risk
-acceptances/coverages. Like earlier schemas it stores zero raw security log,
-runtime-event, or audit rows in SQLite; those remain in the external log store.
+policy/routing option columns. Migration 25 adds control-plane metadata tables
+including SCIM tokens/users/denials/groups/members and risk
+acceptances/coverages. Migration 26 backfills `findings.kev` and adds query indexes
+and FTS5 search for findings and inventory packages. Migration 27 adds unified webhook tables
+(`webhooks`, `webhook_deliveries`) and generic case external links
+(`case_external_links`). It drops 14 legacy SAML, alert, wakeup, ticketing, ChatOps,
+and SIEM tables. All five SCIM tables remain intact. Raw security logs, runtime
+events, and audit rows remain in the external log store.
 
 ## Liveness, readiness and evidence confidence
 
@@ -376,13 +360,13 @@ Scale measurements and their comparison rules are documented in [evidence/egress
 
 The eBPF programs exclude the agent’s own TGID and filter `connect` and `setuid` before reserving ring buffer space. The kernel’s `openat` prefix allowlist includes configured canary paths and forwards non-canonical paths (`//`, `/./`, `/../`) to userspace. The agent reuses ring buffer records with zero-allocation `ReadInto`. The hub uses per-host locking and bounded circular rings in `BehavioralEngine`.
 
-Agent collectors run in two stages with bounded parallelism. Docker inventory prefers the Engine archive API over the Unix socket (falling back to `docker exec` when unavailable), deduplicating work by immutable image ID. The agent suppresses unchanged fast snapshots for up to 30 minutes.
+Agent collectors run in two stages with bounded parallelism. Docker package inspection uses read-only `GET /containers/{id}/archive` requests over the Docker-compatible API, and CLI metadata fallback uses `docker ps` and `inspect` only; package readers never execute commands in containers. Work is deduplicated by immutable image ID. The agent suppresses unchanged fast snapshots for up to 30 minutes.
 
 `Analyzer.Analyze` uses pre-indexed lookups. The OSV LRU cache holds up to 32,768 entries with O(1) access. Advisory re-evaluation pages through hosts sequentially with parallel per-page analysis and uses a circuit breaker for EPSS requests.
 
 Rate-limit middleware passes authentication through the request context and evicts entries in batches. `TouchAPIKey` and `TouchOAuthToken` have a 5m debounce. The server caches AEAD instances, pools HTTP gzip response writers and uses a fast path in `readMaybeGzipJSON`. MCP uses compact JSON and caches the tool schema list.
 
-Parquet uses Zstd compression. LogStore caches workspace statistics and updates them incrementally. Records with `FieldsJSON == "{}"` skip JSON parsing. S3 results now sort in descending order and outbox counters take O(1) time to read. ClickHouse skips redundant `SELECT count()` queries and caches statistics with a TTL.
+Parquet uses Zstd compression. LogStore caches workspace statistics and updates them incrementally. Records with `FieldsJSON == "{}"` skip JSON parsing. S3 results now sort in descending order and outbox counters take O(1) time to read.
 
 `OfflineBundle` uses an inverted package index. `TriageEngine` uses an `RWMutex` for concurrent reads. Attack paths use `BuildAttackPaths` directly. `/attack-paths`, `/fim`, `/runtime/summary` and MCP batch fleet queries.
 
@@ -466,7 +450,7 @@ server:
 | `server.offline_check_interval` | `30s` | Duration `5s..300s`. Cadence of the background offline-host detector sweep. | `VULNFROG_OFFLINE_CHECK_INTERVAL` | `--offline-check-interval` |
 | `server.analysis.workers` | `4` | Integer `1..64`. Concurrent async snapshot analysis workers. | `VULNFROG_ANALYSIS_WORKERS` | `--analysis-workers` |
 | `server.analysis.max_pending` | `128` | Integer `1..4096`. Pending analysis job cap; overflow returns `503` on async ingest. | `VULNFROG_ANALYSIS_MAX_PENDING` | config/env only |
-| `server.delivery.workers` | `4` | Integer `1..64`. Concurrent delivery outbox workers for alerts and wakeups. | `VULNFROG_DELIVERY_WORKERS` | `--delivery-workers` |
+| `server.delivery.workers` | `4` | Integer `1..64`. Concurrent delivery outbox workers for signed webhooks and audit retries. | `VULNFROG_DELIVERY_WORKERS` | `--delivery-workers` |
 | `server.delivery.poll_interval` | `5s` | Duration `1s..60s`. Delivery outbox poll cadence. | `VULNFROG_DELIVERY_POLL_INTERVAL` | config/env only |
 | `server.retention.prune_interval` | `24h` | Duration `15m..168h`. Cadence of log and SQLite history pruning. | `VULNFROG_PRUNE_INTERVAL` | `--prune-interval` |
 | `server.retention.snapshot_prune_budget_mib` | `16` | Integer `1..128`. Per-transaction-batch snapshot prune byte budget in MiB. | `VULNFROG_SNAPSHOT_PRUNE_BUDGET_MIB` | `--snapshot-prune-budget-mib` |
@@ -494,12 +478,6 @@ These values are separate from credentials and endpoint settings.
 | `server.log_store.s3.upload_concurrency` | `4` | Integer `1..16`. Concurrent in-flight uploads. | `VULNFROG_S3_UPLOAD_CONCURRENCY` |
 | `server.log_store.s3.uploads_per_pass` | `32` | Integer `1..256`. Maximum uploads attempted per reconciliation pass. | `VULNFROG_S3_UPLOADS_PER_PASS` |
 | `server.log_store.s3.pass_budget` | `5s` | Duration `1s..60s`. Time budget for each reconciliation pass. | `VULNFROG_S3_PASS_BUDGET` |
-| `server.log_store.clickhouse.timeout` | `30s` | Duration `5s..120s`. ClickHouse HTTP request timeout. | `VULNFROG_CLICKHOUSE_TIMEOUT` |
-| `server.log_store.clickhouse.max_insert_rows` | `0` | Integer `0..10000`. Maximum rows per insert batch; `0` uses the driver default. When greater than `0`, chunks are committed synchronously per batch; a mid-batch failure leaves earlier chunks committed, so caller or agent retries may deliver duplicate rows. | `VULNFROG_CLICKHOUSE_MAX_INSERT_ROWS` |
-
-When `clickhouse.max_insert_rows` is greater than `0`, chunks are committed
-synchronously per batch. A mid-batch failure leaves earlier chunks committed, so
-caller or agent retries may deliver duplicate rows.
 
 ### TLS termination
 
@@ -557,8 +535,8 @@ Inbound and outbound TLS floors are configured independently. Both default to
 
 The server inbound floor applies to the built-in HTTPS listener (`server.tls`).
 The outbound floor applies to every server client, including OSV, KEV, and EPSS
-advisory fetches, alert and wakeup webhooks, OIDC discovery and token requests,
-S3 and ClickHouse clients, SMTP STARTTLS, and agent wakeup delivery. The agent
+advisory fetches, unified signed webhooks, OIDC discovery and token requests,
+and S3 Parquet log-store and outbox uploads. The agent
 floor applies to its server connections, including `scan --submit`, `run`,
 `pair`, `enroll`, and `upgrade`. Pass the subcommand before the flag, for
 example `vulnfrog-agent run --tls-min-version 1.3`; Go's `flag` parser parses
@@ -654,7 +632,7 @@ server:
 | Component | Variables |
 | --- | --- |
 | Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_PUBLIC_URL`, `VULNFROG_METRICS_LISTEN`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_OFFLINE_BUNDLE_MAX_AGE`, `VULNFROG_BUNDLE_PUBKEY`, `VULNFROG_PROOF_SIGNING_KEY_FILE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_MIN_VERSION`, `VULNFROG_TLS_OUTBOUND_MIN_VERSION`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
-| Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_CLICKHOUSE_URL`, `VULNFROG_CLICKHOUSE_DB`, `VULNFROG_CLICKHOUSE_USER`, `VULNFROG_CLICKHOUSE_PASSWORD`, `VULNFROG_CLICKHOUSE_TIMEOUT`, `VULNFROG_CLICKHOUSE_MAX_INSERT_ROWS`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY`, `VULNFROG_S3_TIMEOUT`, `VULNFROG_S3_RECONCILE_INTERVAL`, `VULNFROG_S3_UPLOAD_CONCURRENCY`, `VULNFROG_S3_UPLOADS_PER_PASS`, `VULNFROG_S3_PASS_BUDGET`, `VULNFROG_PARQUET_COMPACT_MIN_FILES`, `VULNFROG_PARQUET_AUTO_COMPACT_MIN_FILES`, `VULNFROG_PARQUET_COMPACT_BATCH_MIB` |
+| Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY`, `VULNFROG_S3_TIMEOUT`, `VULNFROG_S3_RECONCILE_INTERVAL`, `VULNFROG_S3_UPLOAD_CONCURRENCY`, `VULNFROG_S3_UPLOADS_PER_PASS`, `VULNFROG_S3_PASS_BUDGET`, `VULNFROG_PARQUET_COMPACT_MIN_FILES`, `VULNFROG_PARQUET_AUTO_COMPACT_MIN_FILES`, `VULNFROG_PARQUET_COMPACT_BATCH_MIB` |
 | Server tuning and retention | `VULNFROG_AUTO_CLOSE_VERIFIED_CASES`, `VULNFROG_STALE_SNAPSHOT_THRESHOLD`, `VULNFROG_OFFLINE_CHECK_INTERVAL`, `VULNFROG_ANALYSIS_WORKERS`, `VULNFROG_ANALYSIS_MAX_PENDING`, `VULNFROG_DELIVERY_WORKERS`, `VULNFROG_DELIVERY_POLL_INTERVAL`, `VULNFROG_PRUNE_INTERVAL`, `VULNFROG_SNAPSHOT_PRUNE_BUDGET_MIB`, `VULNFROG_HISTORY_RETENTION_DAYS`, `VULNFROG_SNAPSHOT_RETENTION_DAYS` |
 | Server OIDC SSO | `VULNFROG_OIDC_ENABLED`, `VULNFROG_OIDC_DISPLAY_NAME`, `VULNFROG_OIDC_ISSUER_URL`, `VULNFROG_OIDC_CLIENT_ID`, `VULNFROG_OIDC_CLIENT_SECRET`, `VULNFROG_OIDC_SCOPES`, `VULNFROG_OIDC_ALLOWED_DOMAINS`, `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED`, `VULNFROG_OIDC_GROUP_CLAIM`, `VULNFROG_OIDC_GROUP_ROLE_MAP`, `VULNFROG_OIDC_DEFAULT_ROLE`, `VULNFROG_OIDC_AUTO_PROVISION`, `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN`, `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` |
 | Server rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
@@ -750,7 +728,7 @@ assignments, URL credentials and sensitive query parameters, HTTP
 `vfk_`, `vfa_`, `vfo_`, `ghp_`, `github_pat_`, `sk-`, `AKIA`, `xoxb-`, JWTs), and
 PEM blocks. Runtime detection evaluates behavioral and signature rules against
 raw arguments in memory first, then redacts retained runtime events, log-store
-records, findings, and outbound alert/wakeup payloads. Opting into argument
+records, findings, and outbound signed webhook payloads. Opting into argument
 retention never disables scrubbing.
 
 ### HMAC secret minimums
@@ -760,8 +738,7 @@ Go 1.26 strict FIPS mode (`GODEBUG=fips140=only`) panics on HMAC keys shorter th
 recommends 32+ bytes. The rule applies to:
 
 - `server.session_secret` on server startup;
-- a webhook alert channel `secret` when non-empty;
-- an agent wakeup `secret` or `webhook_secret` when non-empty.
+- a unified signed webhook `signing_secret` when non-empty.
 
 REST returns `400 Bad Request`, MCP returns a JSON-RPC tool error, and startup
 or declarative reconciliation returns a validation error for short values;
@@ -840,7 +817,7 @@ Under `GODEBUG=fips140=only`, a conservative Vulnfrog project policy rejects
 families (the Go Cryptographic Module v1.0.0 / CMVP #5247 itself includes EdDSA).
 Strict mode also rejects HMAC keys below 112 bits (14 bytes), while Vulnfrog
 enforces a 16-byte (128-bit) minimum (32+ bytes recommended) for
-`session_secret`, webhook `secret`, and wakeup `secret` / `webhook_secret`.
+`session_secret` and unified signed webhook `signing_secret`.
 
 ### Runtime introspection fields
 
@@ -869,30 +846,28 @@ enforcement, and module version (e.g. `FIPS 140-3: enabled (module v1.0.0)` or
 ## Universal log ingest and Datadog archives
 
 Vulnfrog can ingest logs that did not come from the agent's file tailer, so
-existing Syslog/CEF/LEEF/JSON/OTLP streams and local Datadog archive exports can
+existing Syslog, JSON/JSONL, DNS, Suricata, and local Datadog archive exports can
 feed the same log store, detection rules, search, and compliance evidence.
 
 ```bash
 vulnfrog ingest --format syslog --input ./auth.log --hostname web-1 --source auth
-vulnfrog ingest --format cef --input ./cef.ndjson --dry-run
-vulnfrog ingest --format leef --input ./leef.log
 vulnfrog ingest --format json --input ./events.jsonl --source app
-vulnfrog ingest --format otlp --input ./otlp-logs.json
+vulnfrog ingest --format dns --input ./queries.jsonl --source dns
+vulnfrog ingest --format suricata --input ./eve.json --source suricata
 vulnfrog ingest --format datadog-s3 --input ./datadog-archive/ --dry-run
 vulnfrog ingest --format datadog-s3 --input ./datadog-archive/ --hostname web-1
 ```
 
 - **Formats.** `syslog` parses RFC 5424, RFC 3164, and RFC 6587 octet-counted
-  framing; `cef` parses ArcSight CEF escaping and extensions; `leef` parses LEEF
-  delimiters; `json`/`jsonl` accepts JSON objects or arrays with 64-bit timestamp
-  handling and line bounds; `otlp` parses one OTLP JSON log export envelope per
-  input (not newline-delimited JSONL) with resource, scope, attribute,
-  isolation-depth, and timestamp bounds. `--input -` reads
+  framing; `json`/`jsonl` accepts JSON objects or arrays with 64-bit timestamp
+  handling and line bounds; `dns` parses AdGuard Home, CoreDNS, and
+  systemd-resolved DNS log records; `suricata` parses Suricata EVE JSON; and
+  `datadog-s3` imports local Datadog JSONL/gzip archives. `--input -` reads
   stdin for the raw formats. `--dry-run` parses and validates locally without
   contacting the server. `--host`/`--hostname` attribute events, and
   `--source` sets a custom source label.
 - **HTTP API.** `POST /api/v1/ingest/logs` (requires `compliance:policy`) accepts
-  a bounded JSON body (`format`: `syslog|cef|leef|json|otlp|canonical`,
+  a bounded JSON body (`format`: `syslog|json|datadog-s3|dns|suricata|canonical`,
   `payload` for raw text formats, `events` for `canonical`, optional `host_id`,
   `hostname`, `source`, and `dry_run`; max 2 MiB request, 4 MiB gzip-expanded,
   max 500 events per batch). The CLI uploads parsed canonical events in bounded
@@ -903,62 +878,91 @@ vulnfrog ingest --format datadog-s3 --input ./datadog-archive/ --hostname web-1
   `.gz`, concatenated gzip members) and emits deduplicated canonical events.
   Despite the historical format name, it performs **local file import**, not an
   S3 fetch, and `--input -` is rejected.
-- **Safety bounds.** Reserved sources (`audit`, `ebpf`, and `runtime`) are
-  rejected for custom sources so external ingest cannot impersonate system-owned
-  streams. Raw inputs are capped at 4 MiB. Datadog archive walks reject symlinked directories and
+- **Safety bounds.** Reserved sources (`audit`, `ebpf`, `runtime`, and
+  `external_decoy`) are rejected for custom sources so external ingest cannot
+  impersonate system-owned streams. Raw inputs are capped at 4 MiB. Datadog archive walks reject symlinked directories and
   symlinked file components, open files descriptor-relatively with `O_NOFOLLOW`
   and regular-file checks, cap file count (default 1000, max 5000), per-file and
   total compressed/decompressed sizes, compression ratio (decompression-bomb
   guard), total events, parse errors, and dedupe entries, and report partial
   progress on late corruption instead of silently succeeding.
 
-## OCSF SIEM export, ticketing, and ChatOps
+## OCSF export, signed webhooks, pull events, and case links
 
-**OCSF v1.3.0 SIEM export.** Vulnfrog maps findings, runtime events, cases, and
+Vulnfrog exposes outbound integration through three API-first primitives:
+unified signed webhooks, a workspace-scoped cursor pull events API (plus pull
+OCSF export), and generic case external links. Core does not embed vendor
+ticketing, ChatOps, or SIEM push adapters; external bridges call these APIs
+using their own credentials and protocol logic.
+
+**OCSF v1.3.0 export.** Vulnfrog maps findings, runtime events, cases, and
 compliance results to OCSF v1.3.0 Findings category classes `2001` (Security
 Finding), `2002` (Vulnerability Finding), `2003` (Compliance Finding), `2004`
-(Detection Finding), and `2005` (Incident Finding). Export to JSON or NDJSON or
-deliver through configured sinks:
+(Detection Finding), and `2005` (Incident Finding). Pull an OCSF snapshot or
+stream:
 
 ```bash
 vulnfrog export ocsf --types finding,runtime,case,compliance --format ndjson --out ocsf.ndjson
-vulnfrog export sinks list
-vulnfrog export sinks add --name splunk --kind splunk_hec --config url=https://splunk.example/services/collector --config token=...
-vulnfrog export dispatch --types finding --sink-id <sink-id>
+vulnfrog events --after-id evt_... --format ocsf --out events.ocsf.ndjson
 ```
 
-Supported sink kinds are `splunk_hec`, `sentinel`, `google_secops`, `datadog`,
-`elastic`, and `syslog_cef` (TLS syslog with CEF, optional framing). Sink
-delivery is optional and disabled until configured; egress uses the shared
-SSRF-pinned policy with disabled redirects, response-size caps, pinned TLS floors,
-secret masking, and credential discard when a destination changes. Delivery
-state is outbox-backed so retries are bounded and failure payloads are scrubbed.
+`GET /api/v1/export/ocsf` requires `compliance:export`; `GET /api/v1/events`
+with `format=ocsf` uses the same serializer and requires the per-kind read
+permissions below. Both return OCSF class `2001`-`2005` events with scrubbed
+fields.
 
-**Bidirectional ticketing.** Connect Jira, GitHub, GitLab, Linear, or ServiceNow:
+**Cursor pull events.** `GET /api/v1/events` is a workspace-scoped,
+airgap-safe cursor stream over runtime detections, FIM changes, attack paths,
+KEV promotions, and critical findings:
 
 ```bash
-vulnfrog tickets integrations list
-vulnfrog tickets integrations add --name jira --provider jira --config url=https://acme.atlassian.net --config project=SEC --config email=secops@example.com --config api_token=...
-vulnfrog tickets sync --integration-id <id> --entity-type case --entity-id <case-id>
-vulnfrog tickets list
-vulnfrog tickets pull <link-id>
-vulnfrog tickets sync-proof <case-id>
+vulnfrog events --after-id evt_123 --limit 100 --kind runtime.detected,fim.changed \
+  --host-id hst_web1 --min-severity high --format native
 ```
 
-Ticket links use deterministic dedupe keys and occurrence awareness, optimistic
-CAS reservations and stale-claim takeover for concurrent sync, and marker-based
-comment deduplication. When a verified remediation proof closes a case, linked
-tickets can be closed automatically with proof markers; `pull` reconciles remote
-status back while refusing to override verified closed links. Provider adapters
-reject redirects and oversized responses and never carry credentials to a
-changed host.
+- **Query parameters:** `after_id` (opaque cursor from the prior page),
+  `limit`, repeatable/comma-separated `kind`, `host_id`, `min_severity`, and
+  `format=native|ocsf`. Responses include `events`, `next_after_id`, and
+  `has_more`; pass `next_after_id` as the next `after_id`. An unknown
+  `after_id` returns `400`.
+- **Event kinds and permissions:** `runtime.detected` requires `findings:read`
+  and `runtime:read`; `fim.changed` requires `findings:read` and `fim:read`;
+  `attack_path.opened`, `cve.kev`, and `finding.critical` require
+  `findings:read`. Event objects carry identifiers, kind, timestamps, severity,
+  category, and rule metadata (and OCSF events in `format=ocsf`), all scoped to
+  the caller's workspace.
+- **Air-gap behavior:** pull events and OCSF export are inbound-only and remain
+  available in `airgap_mode: true`; no outbound connection is made.
 
-**Signed Slack/Teams ChatOps.** ChatOps action handlers are **API-driven signed
-webhooks**, not CLI subcommands. Register a Slack or Teams integration with its
-signing secret/tenant configuration; incoming action requests are verified with
-HMAC signatures, timestamp skew bounds, tenant checks, and a replay cache before
-performing allowlisted actions. Secrets are masked in API responses, and
-workspace/user links bind actions to authorized operators.
+**Unified signed webhooks.** Manage outbound webhooks with the REST API
+(`/api/v1/webhooks`), the CLI (`vulnfrog webhooks list|create|update|delete|test|deliveries`),
+or MCP tools (`list_webhooks`, `upsert_webhook`, `delete_webhook`,
+`test_webhook`, `list_webhook_deliveries`). See
+[Signed webhooks and outbound delivery](#signed-webhooks-and-outbound-delivery)
+for payload fields, HMAC verification, routing, storm controls, and case-scoped
+MCP tokens. `POST /api/v1/webhooks/{id}/test` and `vulnfrog webhooks test`
+deliver a signed `webhook.test` event and never mint an MCP token.
+
+**Generic case external links.** External ticketing and SOAR bridges attach
+external references to a case without vendor adapters in core:
+
+```bash
+vulnfrog cases links list <case-id>
+vulnfrog cases links add <case-id> --provider jira --external-id SEC-42 \
+  --external-url https://jira.example.com/browse/SEC-42 --title "SEC-42" --status open
+vulnfrog cases links delete <case-id> <link-id>
+```
+
+- Endpoints: `GET /api/v1/cases/{id}/links`, `POST /api/v1/cases/{id}/links`, and
+  `DELETE /api/v1/cases/{id}/links/{link_id}`.
+- Fields: `provider` (1-64 lowercase alphanumeric/`-`/`_`/`.`), `external_id`
+  (up to 256 characters), `external_url` (required, `http` or `https` only, up to
+  2048 bytes, no userinfo or control characters), optional `title`, `status`, and
+  bounded `metadata`.
+- Authorization and uniqueness: reads require `findings:read`; writes require
+  `cases:link_change`. Links are unique per `(workspace, case, provider,
+  external_id)` and are removed with the case or workspace. Mutations are
+  recorded in the governance audit log.
 
 ## Kubernetes posture and OCI image scanning
 
@@ -1037,7 +1041,7 @@ set and no policy violation occurred).
 ## Declarative IaC
 
 Add a `declarative:` block to `server.yaml` (top-level, or nested under `server:`)
-to manage workspaces, policies, custom roles, alert channels, and wakeups as code.
+to manage workspaces, policies, custom roles, and unified signed webhooks as code.
 Every `vulnfrog serve` startup reconciles the block idempotently: records are
 matched by name and updated in place, so restarts never create duplicates. String
 values expand `${ENV_VAR}` and `${ENV_VAR:-default}` before reconciliation.
@@ -1058,31 +1062,26 @@ declarative:
     - workspace: "production"
       name: "decl-reader"
       permissions: ["hosts:read", "findings:read", "compliance:export"]
-  alert_channels:
+  webhooks:
     - workspace: "production"
-      name: "pagerduty-primary"
-      type: "pagerduty"
+      name: "soc-agent"
+      url: "${SOC_WEBHOOK_URL:-https://agents.example.com/hook}"
+      payload_format: "ocsf"              # native | compact | ocsf
+      events: ["case.opened", "case.verified", "runtime.alert"]
       min_severity: "high"
-      config:
-        routing_key: "${PAGERDUTY_ROUTING_KEY}"
-  wakeups:
-    - workspace: "production"
-      name: "openclaw-soc"
-      target_type: "openclaw"
-      include_mcp_token: false     # OpenClaw rejects out-of-band tokens; use a preconfigured connector
-      min_severity: "high"
-      repeat_mode: "once"          # send once per open finding, then once_skipped
-      config:
-        url: "${OPENCLAW_HOOK_URL:-https://openclaw.example.com}"
-        token: "${OPENCLAW_HOOK_TOKEN}"
-        prompt_template: "Investigate case {{case_id}} ({{severity}}): {{resource_uri}}"
+      cooldown_minutes: 30
+      max_per_hour: 10
+      repeat_mode: "cooldown"             # cooldown | once
+      include_mcp_token: true             # requires an HTTPS destination URL
+      signing_secret: "${SOC_WEBHOOK_SECRET}"
+      prompt_template: "Investigate case {{case_id}} ({{severity}}, {{event}}): {{resource_uri}}"
 ```
 
-Secrets stay in the environment; the server masks them on every REST and MCP read.
-Every reconciliation action is written to the governance audit log with
-`transport: "declarative"`. See [`vulnfrog.example.yaml`](../vulnfrog.example.yaml)
-for a complete example, including `default_alert_severity`, alert cooldowns,
-certificate thresholds, and `kev_promoted` / `epss_spike` wakeup events.
+Secrets stay in the environment; the server masks signing secrets, sensitive
+headers, and URL credentials on every REST and MCP read. Every reconciliation
+action is written to the governance audit log with `transport: "declarative"`.
+See [`vulnfrog.example.yaml`](../vulnfrog.example.yaml) for a complete example,
+including `default_alert_severity`, webhook cooldowns, and certificate thresholds.
 
 The same declarative configuration can be exported, validated, and applied
 against a running server without editing `server.yaml`:
@@ -1094,8 +1093,8 @@ vulnfrog config apply --file config.yaml --dry-run
 vulnfrog config apply --file config.yaml
 ```
 
-`config export` writes workspaces, policies, custom roles, alert channels, and
-wakeups in deterministic order, exports only authorized resources and custom
+`config export` writes workspaces, policies, custom roles, and signed webhooks in
+deterministic order, exports only authorized resources and custom
 roles (never built-in system roles), omits recognized secret fields (tokens,
 keys, passwords, and masked values), strips URL userinfo, query strings, and
 fragments while preserving URL paths and prompt text (review exported files
@@ -1112,24 +1111,26 @@ writing.
 Re-applying an exported file preserves existing secrets: omitted or masked
 values (`********` or `****suffix`) leave stored secrets unchanged, explicit new
 values replace them, and an unresolved masked secret on a new resource is
-rejected before any write. Policy `default_triage_prompt` and wakeup
-`config.prompt_template` (including the CLI `--prompt-file` path) all run the
+rejected before any write. Policy `default_triage_prompt` and webhook
+`prompt_template` (including the CLI `--prompt-file` path) all run the
 same six-placeholder validator for `{{case_id}}`, `{{resource_uri}}`,
 `{{severity}}`, `{{event}}`, `{{workspace_id}}`, and `{{mcp_resource}}`;
 unsupported placeholders are rejected by `config validate`, REST, and MCP, and
 legacy stored templates fall back to the built-in safe brief at delivery.
 
-## Alerts and agent wakeups
+## Signed webhooks and outbound delivery
 
-Vulnfrog alerts humans through Discord, Slack, Telegram, email, PagerDuty, and
-generic webhooks, and wakes external AI agents through OpenClaw, Hermes, or a
-generic agent webhook. The server **never stores an LLM key**: it sends a structured
-brief to a gateway you already control.
+Vulnfrog delivers outbound notifications through unified signed webhooks. Core
+ships no vendor chat, email, paging, or agent-gateway adapters and **never stores
+an LLM key**: it sends a signed HTTP request to an endpoint you control, and any
+downstream provider integration lives there. Each webhook can deliver `native`,
+`compact`, or `ocsf` JSON payloads and can optionally wake an external responder
+with a short-lived case-scoped MCP token.
 
 ### Default alert severity
 
-Workspace policy carries `default_alert_severity`, inherited by alert channels and
-wakeups that omit `min_severity`. Set it once per workspace:
+Workspace policy carries `default_alert_severity`, inherited by webhooks that
+omit `min_severity`. Set it once per workspace:
 
 ```bash
 vulnfrog policy set --alert-severity high
@@ -1137,13 +1138,12 @@ vulnfrog setup --alert-severity high
 ```
 
 The onboarding interview and declarative `workspaces[].policy.default_alert_severity`
-set the same value. Explicit per-channel or per-wakeup `min_severity` always wins
-unless the workspace severity floor is enforced.
+set the same value. Explicit per-webhook `min_severity` always wins unless the
+workspace severity floor is enforced.
 
 ### Routing selectors, severity floors, and delivery budgets
 
-Alert channels and wakeups accept scoped routing options, validated on create
-and update:
+Webhooks accept scoped routing options, validated on create and update:
 
 - **Selectors:** repeatable `--host-tag k=v` (a bare `--host-tag env` matches any
   host carrying the key) and repeatable `--category <category>` limit delivery
@@ -1155,23 +1155,19 @@ and update:
   `default_alert_severity` on creation and preserves the existing stored
   threshold on update. Workspace `min_alert_severity` is a floor; setting
   `enforce_min_alert_severity: true` (or
-  `vulnfrog policy set --enforce-min-alert-severity`) raises any channel or
-  wakeup threshold that is less severe than that floor. Otherwise an explicit
-  per-channel or per-wakeup `min_severity` wins.
-- **Cooldowns:** per-channel `--cooldown <minutes>` overrides workspace
-  `alert_cooldown_minutes` (default `60`; `0` disables cooldown; per-channel
-  override max `43200`), and `--inherit-cooldown` clears the override so the
-  channel follows the workspace value again. Wakeups use their own `--cooldown`
-  (default `30`) and `--max-per-hour` (default `10`).
+  `vulnfrog policy set --enforce-min-alert-severity`) raises any webhook
+  threshold that is less severe than that floor. Otherwise an explicit
+  per-webhook `min_severity` wins.
+- **Cooldowns and rate limits:** `--cooldown <minutes>` deduplicates repeat
+  deliveries for the same fingerprint (default `30`), and `--max-per-hour`
+  caps total deliveries per webhook (default `10`) so a scan burst cannot flood
+  a responder. `--repeat-mode cooldown|once` selects cooldown-based repeats or
+  one delivery per finding fingerprint (later triggers record `once_skipped`).
 - **Timeouts and payloads:** `--timeout` accepts a whole number of seconds from
-  `1s` to `30s` (default `10s`) for alert channels and wakeups.
-  `--payload-mode standard|compact` defaults to `standard`; `compact` is
-  supported only by generic `webhook` alert channels and `agent_webhook`
-  wakeups and is rejected for other types. Compact `webhook` alert payloads
-  keep workspace/host identifiers, fingerprint, title, severity, category, rule,
-  case/dedup metadata, and `url` without evidence or remediation fields;
-  compact `agent_webhook` wakeup payloads keep event, severity, workspace, case,
-  resource URI, and MCP metadata while omitting `prompt` and `evidence`.
+  `1s` to `30s` (default `10s`). `--payload-format native|compact|ocsf` defaults
+  to `native`; `compact` keeps identifiers, severity, category, rule, case
+  metadata, and resource URI while omitting bulky evidence and prompt text;
+  `ocsf` uses the OCSF v1.3.0 serializer.
 - **Storm and retry policy:** workspace `policy.storm` overrides the storm
   defaults (`window_seconds` `10..3600` default `60`, `threshold` `2..1000`
   default `20`, `pause_seconds` `30..86400` default `900`). Workspace
@@ -1182,198 +1178,88 @@ and update:
   `--notification-retry-seconds`.
 
 ```bash
-vulnfrog alert create --name ops-webhook --type webhook \
-  --webhook-url https://hooks.example.com/ops --min-severity high \
-  --host-tag env=prod --category cve --category exposure \
-  --cooldown 15 --timeout 15s --payload-mode compact
-vulnfrog wakeup create --name hermes-prod --type hermes \
-  --target-url https://hermes.example.com/hook --secret "$HERMES_WEBHOOK_SECRET" \
-  --host-tag env=prod --category runtime --timeout 20s \
-  --prompt-file ./runbooks/hermes-triage.md
+vulnfrog webhooks create --name ops-hook --url https://hooks.example.com/ops \
+  --payload-format ocsf --min-severity high --host-tag env=prod \
+  --category cve --category exposure --cooldown 15 --max-per-hour 20 \
+  --events case.opened,case.verified,runtime.alert
+vulnfrog webhooks create --name soc-agent --url https://agents.example.com/hook \
+  --payload-format compact --secret "$WEBHOOK_SECRET" --include-mcp-token \
+  --host-tag env=prod --category runtime \
+  --prompt-file ./runbooks/agent-triage.md
 vulnfrog policy set --min-alert-severity high --enforce-min-alert-severity \
   --storm-threshold 25 --notification-max-attempts 6 --notification-retry-seconds 10
 ```
 
-### PagerDuty Events API v2
+### Signed webhook protocol and lifecycle
 
-PagerDuty is a native channel type. The server POSTs Events API v2 payloads to
-`https://events.pagerduty.com/v2/enqueue` by default, with `event_action:
-"trigger"`, using the finding fingerprint as `dedup_key` for finding alerts and
-an episode-scoped `dedup_key` for case alerts (so each case episode triggers,
-acknowledges, and resolves cleanly), plus host, rule, controls, remediation, and
-toxic-factor context in `payload.custom_details`. Point `--endpoint` at a
-relay/proxy when required.
-
-```bash
-vulnfrog alert create --name pagerduty-primary --type pagerduty \
-  --routing-key "$PAGERDUTY_ROUTING_KEY" --min-severity high
-vulnfrog alert list                 # secrets masked in output
-vulnfrog alert test <channel-id>    # sends a real test event
-vulnfrog alert history              # delivery status and errors
-vulnfrog alert delete <channel-id>
-```
-
-The same channels are available over MCP (`list_alert_channels`,
-`upsert_alert_channel`) and REST (`/api/v1/alert-channels`). Secrets such as
-`routing_key`, bot tokens, webhook URLs, and SMTP passwords are masked on every read
-and preserved when you re-submit the masked value. A webhook channel `secret` used
-for HMAC signing must be at least 16 bytes when set, and delivery refuses a
-legacy short secret.
-
-### Email alert channels
-
-Email channels send through DNS-pinned SMTP. `smtp_port` must be numeric in
-`1..65535` (default `587`). `require_starttls` is parsed as a boolean (`true`,
-`1`, `yes` or `false`, `0`, `no`; empty defaults to `false`). Configured values
-with control characters, raw control bytes, or any other spelling are rejected
-at validation and delivery.
-
-```yaml
-declarative:
-  alert_channels:
-    - workspace: "production"
-      type: "email"
-      name: "soc-email"
-      config:
-        smtp_host: "smtp.example.com"
-        smtp_port: "587"
-        require_starttls: "true"
-        from: "vulnfrog@example.com"
-        to: "soc@example.com"
-```
-
-The SMTP client resolves the configured hostname once through the shared
-`DefaultWebhookEgressPolicy`, checks every candidate IP against the blocked
-address rules, and dials the vetted IP directly instead of re-resolving at
-connect time. That policy permits loopback and private/LAN destinations so
-operators can use internal or local SMTP relays, while blocking metadata and
-other blocked addresses and pinning the dial to the resolved IP so DNS
-rebinding cannot redirect delivery.
-
-When `require_starttls` is `true`, the server requires the `STARTTLS` extension
-and fails closed before authentication if the server does not offer it.
-STARTTLS uses the server outbound TLS floor (`server.tls.outbound_min_version`).
-Without `require_starttls`, STARTTLS is negotiated when offered, but Go's
-`net/smtp.PlainAuth` permits plaintext authentication on `localhost`; set
-`require_starttls: true` to prevent cleartext credential transmission over
-unencrypted connections. On the CLI, pass `--require-starttls` with
-`vulnfrog alert create` (or update with `--id`) for an `email` channel to write
-`require_starttls: "true"`.
-
-### External agent wakeups
-
-A wakeup delivers a finding to an external agent gateway with a ready-to-use
-incident brief. Types: `openclaw`, `hermes`, and `agent_webhook`.
-
-- **Cooldown** (`--cooldown`, minutes) deduplicates repeat wakeups for the same
-  finding fingerprint.
-- **Repeat policy** (`--repeat-mode cooldown|once`). `cooldown` (the default)
-  re-sends after the cooldown window. `once` sends the first time a finding is seen
-  and then records `once_skipped` for every duplicate open finding, without
-  re-sending or consuming hourly quota.
-- **Hourly storm budget** (`--max-per-hour`) caps total deliveries per wakeup so a
-  scan burst cannot flood the agent.
-- **Prompt inheritance.** If a wakeup omits `config.prompt_template`, it inherits
-  the workspace `policy.default_triage_prompt`, so one policy change steers every
-  external agent. The hierarchy is wakeup `prompt_template` → workspace
-  `default_triage_prompt` → built-in incident brief. Prompt templates accept
-  only the six trusted server-controlled placeholders `{{case_id}}`,
+- **Events.** Supported event names are `case.opened`, `case.acknowledged`,
+  `case.verified`, `case.resolved`, `case.reopened`, `finding.critical`,
+  `finding.high`, `runtime.alert`, `fim.changed`, `attack_path.opened`, and
+  `cve.kev`. Omitting `events` subscribes to all 11. Test dispatches send
+  `webhook.test`.
+- **Signing and headers.** When a signing secret is configured (minimum 16
+  bytes), the server sends `X-Vulnfrog-Signature: sha256=<hex>` computed as
+  HMAC-SHA256 over `<X-Vulnfrog-Timestamp>.<raw body>` plus
+  `X-Vulnfrog-Timestamp` (Unix seconds), alongside `X-Vulnfrog-Event` and
+  `X-Vulnfrog-Delivery-ID`. Receivers should verify the signature in constant
+  time and reject timestamps outside a five-minute window. Custom headers are
+  bounded, sensitive values are masked on reads, and `X-Vulnfrog-*` plus
+  hop-by-hop headers are rejected.
+- **Egress and air-gap.** Destinations use the shared
+  `netutil.DefaultWebhookEgressPolicy` with DNS-pinned egress, metadata and
+  link-local blocking, disabled redirects, and no environment proxy. In
+  `airgap_mode: true`, outbound webhook delivery is blocked and recorded as a
+  failed delivery; pull events and OCSF export remain available.
+- **Prompt inheritance and runbooks.** If a webhook omits `prompt_template`, it
+  inherits workspace `policy.default_triage_prompt`. Prompt templates accept only
+  the six trusted server-controlled placeholders `{{case_id}}`,
   `{{resource_uri}}`, `{{severity}}`, `{{event}}`, `{{workspace_id}}`, and
-  `{{mcp_resource}}`; REST, MCP, and declarative validation (including
-  `config validate`, `config apply`, and startup reconciliation) reject
-  unsupported placeholders on wakeup and policy updates, while legacy stored
+  `{{mcp_resource}}`. `vulnfrog webhooks create --prompt-file FILE` (or update
+  with `--id`) and `vulnfrog policy set --prompt-file FILE` load the template
+  from a bounded local regular file of at most 64 KiB (non-regular files are
+  rejected; contents must be valid UTF-8 without NUL bytes). Invalid placeholders
+  are rejected by REST, MCP, and declarative validation, while legacy stored
   templates fall back to the built-in safe brief at delivery time.
-- **Local prompt runbooks (`--prompt-file`).** `vulnfrog wakeup create
-  --prompt-file FILE` (create or update with `--id`) and `vulnfrog policy set
-  --prompt-file FILE` load the template from a bounded local regular file of at
-  most 64 KiB. The path is checked as a regular file before opening, so a FIFO
-  or other non-regular file is rejected instead of blocking. Contents must be
-  non-empty valid UTF-8 with no NUL bytes and pass the same six-placeholder
-  validation as `--prompt-template`.
-- **15-minute case-scoped read-only wakeup token** (`--include-mcp-token`) mints
-  a `vfo_` OAuth token bound to the active remediation case, wakeup, and
-  workspace (validating the active case version and trigger finding at mint
-  time; neither is retained in the token binding or revalidated on access).
-  Supported targets (Hermes and `agent_webhook`) receive the token only in the
-  `X-Vulnfrog-MCP-Token` HTTP request header; it is never placed in the JSON
-  body, prompt, stored wakeup event, or delivery outbox payload, and outbox
-  retries remint a fresh token. REST, MCP, and declarative validation
-  (including startup reconciliation) all reject `include_mcp_token: true` on
-  OpenClaw wakeups, and delivery also rejects any legacy stored OpenClaw wakeup
-  with `include_mcp_token: true` because OpenClaw cannot accept out-of-band
-  token headers; leave `include_mcp_token` disabled on OpenClaw wakeups and use
-  a preconfigured connector. The woken agent can read only that case's MCP
-  resources (`vulnfrog://cases/{case_id}` and
-  `vulnfrog://cases/{case_id}/evidence`), not call `tools/call`, and not cross
-  into another workspace. Tokens expire within 15 minutes, carry no refresh
-  token, and are revoked immediately when the case closes, is detached, or the
-  wakeup changes. Legacy generic wakeup tokens fail closed. Test deliveries
-  (`vulnfrog wakeup test`, `POST /api/v1/wakeups/{id}/test`, and `test_wakeup`)
-  never mint MCP tokens, even when `include_mcp_token` is set. See
-  [remediation/cases-and-verified-remediation.md](remediation/cases-and-verified-remediation.md#case-scoped-wakeup-credentials-and-prompt-boundary).
-- **HMAC signing secrets** (`secret` or `webhook_secret`) must be at least 16 bytes
-  when set. The dispatcher re-validates before signing, so a short legacy secret
-  causes a clear configuration/delivery error rather than a FIPS panic.
-- **No LLM keys in the server.** OpenClaw receives `message`, `name`, `agentId`,
-  `wakeMode`, and `deliver` (or `text` and `mode` in `endpoint_mode: wake`);
-  Hermes and `agent_webhook` receive the structured incident payload with
-  `event_id`, `event`, `severity`, `workspace_id`, `case_id`, `resource_uri`,
-  `prompt`, `evidence`, `mcp.resource`, `mcp.token_expires_at`, and `sent_at`.
-  The case-scoped token itself is sent only in the `X-Vulnfrog-MCP-Token`
-  header.
+- **15-minute case-scoped read-only webhook MCP token.** Setting
+  `include_mcp_token: true` requires an **HTTPS** destination URL and mints a
+  `vfo_` OAuth token bound to the active remediation case, webhook, and
+  workspace. The token is sent only in the `X-Vulnfrog-MCP-Token` request
+  header; it is never placed in the JSON body, prompt, stored delivery record,
+  or outbox payload, and outbox retries remint a fresh token. The woken agent
+  can read only that case's MCP resources (`vulnfrog://cases/{case_id}` and
+  `vulnfrog://cases/{case_id}/evidence`), cannot call `tools/call`, and cannot
+  cross into another workspace. Tokens expire within 15 minutes, carry no
+  refresh token, and are revoked immediately when the case closes, is detached,
+  or the webhook changes. Test deliveries (`vulnfrog webhooks test`,
+  `POST /api/v1/webhooks/{id}/test`, and `test_webhook`) never mint MCP tokens,
+  even when `include_mcp_token` is set. See
+  [remediation/cases-and-verified-remediation.md](remediation/cases-and-verified-remediation.md#case-scoped-webhook-credentials-and-prompt-boundary).
+- **Delivery history and outbox.** Each dispatch records `sent`, `failed`,
+  `cooldown_skipped`, `once_skipped`, `rate_limited`, `storm_paused`, or
+  `maintenance_deferred` with HTTP status and masked error details. Transient
+  failures retry through the delivery outbox with bounded attempts; list history
+  with `vulnfrog webhooks deliveries` or `GET /api/v1/webhooks/deliveries`.
 
 ```bash
-# OpenClaw: /hooks/agent, bearer token, agent "soc" (no out-of-band MCP token)
-vulnfrog wakeup create --name soc-openclaw --type openclaw \
-  --target-url https://openclaw.example.com --token "$OPENCLAW_HOOK_TOKEN" \
-  --agent-id soc --cooldown 30 --max-per-hour 10 \
-  --min-severity high --events runtime_detection,attack_path,kev_cve
-
-# Hermes: HMAC-SHA256 X-Hub-Signature-256 + X-Vulnfrog-Signature, header-only MCP token
-vulnfrog wakeup create --name hermes-responder --type hermes \
-  --target-url https://hermes.example.com/hook --secret "$HERMES_WEBHOOK_SECRET" \
-  --include-mcp-token --cooldown 15 --max-per-hour 6 --min-severity critical
-
-vulnfrog wakeup list
-vulnfrog wakeup test <wakeup-id>
-vulnfrog wakeup history        # sent, cooldown_skipped, once_skipped, rate_limited, failed
-vulnfrog wakeup delete <wakeup-id>
+vulnfrog webhooks list
+vulnfrog webhooks test <webhook-id>
+vulnfrog webhooks deliveries [--webhook-id <webhook-id>] [--limit 50]
+vulnfrog webhooks delete <webhook-id>
 ```
 
-Trigger events: `runtime_detection`, `attack_path`, `fim_change`, `kev_cve`,
-`kev_promoted`, `epss_spike`, and `finding_opened` (the default set). A custom
-`--prompt-template` can use only the six trusted placeholders `{{case_id}}`,
-`{{resource_uri}}`, `{{severity}}`, `{{event}}`, `{{workspace_id}}`, and
-`{{mcp_resource}}`. Templates with any other placeholder are rejected by REST,
-MCP, and declarative validation, and any legacy stored template with unsupported
-placeholders falls back to the built-in safe brief at delivery time. Delivery history is available over REST at `/api/v1/wakeups/events` and via
-`vulnfrog wakeup history`; wakeup rules and test dispatches can be managed through
-the `list_wakeups`, `upsert_wakeup`, `delete_wakeup`, and `test_wakeup` MCP tools.
-
-Set one workspace prompt and inherit it everywhere; use `once` for page-once
-behavior:
-
-```bash
-vulnfrog policy set \
-  --default-triage-prompt "Investigate case {{case_id}} ({{severity}}, {{event}}) in {{workspace_id}} via {{resource_uri}} and {{mcp_resource}}." \
-  --canary-path /etc/vulnfrog/canary-creds.txt
-
-vulnfrog wakeup create --name page-once --type agent_webhook \
-  --target-url https://agents.example.com/hook --min-severity high \
-  --events runtime_detection --repeat-mode once
-```
-
-Alert, wakeup, and pairing endpoints over the authenticated REST API:
+Webhook and delivery endpoints over the authenticated REST API:
 
 | Endpoint | Method | Use |
 | --- | --- | --- |
-| `/api/v1/alert-channels` | `GET`, `POST` | List or upsert Discord, Slack, Telegram, email, PagerDuty, and webhook channels |
-| `/api/v1/alert-channels/{id}/test` | `POST` | Send a test notification |
-| `/api/v1/alert-events` | `GET` | Alert delivery history |
-| `/api/v1/wakeups` | `GET`, `POST` | List or upsert OpenClaw, Hermes, and agent-webhook wakeups |
-| `/api/v1/wakeups/{id}` | `PUT`, `PATCH`, `DELETE` | Update or delete a wakeup |
-| `/api/v1/wakeups/{id}/test` | `POST` | Send a test wakeup (never mints an MCP token) |
-| `/api/v1/wakeups/events` | `GET` | Wakeup delivery history (`sent`, `cooldown_skipped`, `once_skipped`, `rate_limited`, `failed`) |
+| `/api/v1/webhooks` | `GET`, `POST` | List or create unified signed webhooks (`alerts:read`/`alerts:write`) |
+| `/api/v1/webhooks/{id}` | `GET`, `PUT`, `PATCH`, `DELETE` | Read, update, or delete a webhook |
+| `/api/v1/webhooks/{id}/test` | `POST` | Send a signed `webhook.test` delivery (never mints an MCP token) |
+| `/api/v1/webhooks/{id}/deliveries` | `GET` | Per-webhook delivery history |
+| `/api/v1/webhooks/deliveries` | `GET` | Workspace delivery history (`webhook_id`, `limit`) |
+| `/api/v1/events` | `GET` | Workspace-scoped cursor pull event stream (`after_id`, `limit`, `kind`, `host_id`, `min_severity`, `format`) |
+| `/api/v1/export/ocsf` | `GET` | Pull OCSF v1.3.0 export (`compliance:export`) |
+| `/api/v1/cases/{id}/links` | `GET`, `POST` | List or attach generic external case links |
+| `/api/v1/cases/{id}/links/{link_id}` | `DELETE` | Remove a generic external case link |
 | `/api/v1/pairings` | `GET` | List pending/approved/rejected/consumed pairing requests |
 | `/api/v1/pairings/{code}/approve` | `POST` | Approve a zero-secret pairing request |
 | `/api/v1/pairings/{code}/reject` | `POST` | Reject a pairing request |
@@ -1576,8 +1462,8 @@ refresh bundles before it lapses) when age-based rollback resistance is required
 
 - **SQLite:** back up `/var/lib/vulnfrog/` including WAL files, or use SQLite's
   online backup API. Do not copy mid-write without a consistent snapshot.
-- **Log store:** include the Parquet directory, S3 bucket, or ClickHouse database in
-  the backup plan if you need events beyond the retention window.
+- **Log store:** include the Parquet directory or S3 bucket in the backup plan if
+  you need events beyond the retention window.
 - **Config:** keep `/etc/vulnfrog/server.yaml` readable only by root and the
   `vulnfrog` group. `session_secret` rotation invalidates browser sessions; plan it
   with re-login.
@@ -1608,7 +1494,7 @@ telemetry and no hosted control plane: diagnostics are local unless you send the
 | `401` from an MCP client | Point it at `https://<server>/mcp`; approve the OAuth consent or device code; host agent tokens are not valid for MCP |
 | `403` on password login | `disable_password_login: true`; use SSO, an API key, or headless `vulnfrog server auth approve` |
 | `403` on `POST /api/v1/auth/setup` | HTTP bootstrap is closed by default; run `vulnfrog server init`, or opt in with `allow_http_bootstrap` for a controlled workflow |
-| `400` for a secret value | HMAC secrets need at least 16 bytes; use `openssl rand -hex 32` for `session_secret`, webhook `secret`, and wakeup `secret` / `webhook_secret` |
+| `400` for a secret value | HMAC secrets need at least 16 bytes; use `openssl rand -hex 32` for `session_secret` and unified signed webhook signing secrets |
 | Process arguments are missing from inventory | Expected: args are stripped by default; opt in with `--retain-process-args` / `retain_process_args` / `VULNFROG_RETAIN_PROCESS_ARGS` |
 | `upgrade: --insecure requires --sha256` | Pin the digest explicitly when using `--insecure` or a non-loopback plaintext `http://` download |
 | Pairing request expired | Codes last 15 minutes; rerun `vulnfrog-agent pair` and approve promptly |
@@ -1654,22 +1540,21 @@ Layout:
 ```text
 cmd/vulnfrog/              operator CLI + server entrypoint
 cmd/agent/                 read-only host agent entrypoint (pair|enroll|scan|run)
-internal/alerts/           alert routing, PagerDuty Events API v2, notifiers
+internal/webhooks/          unified signed webhook dispatch, HMAC signing, routing, budgets
 internal/analyzer/         findings, attack paths, drift, OSV/KEV/EPSS triage
-internal/api/              REST API, OAuth 2.1, pairing, wakeups, /install.sh, MCP transport
+internal/api/              REST API, OAuth 2.1, pairing, webhooks, events, case links, /install.sh, MCP transport
 internal/auth/             API keys, agent tokens, OAuth 2.1, sessions, permissions
 internal/collectors/       ports, firewall, SSH, Docker, packages, TLS, host, FIM, logs
 internal/config/           server/agent YAML, env config, declarative reconciliation
 internal/ebpf/             CO-RE eBPF runtime sensor, behavioral detection, canary traps, BTF preflight
 internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, fleet CBOM/PQC, POA&M/OSCAL export
-internal/logstore/         Parquet, S3 Parquet, and ClickHouse security log archive
-internal/mcp/              38 MCP tools and 4 prompts over Streamable HTTP
-internal/models/           hosts, findings, drift, alerts, wakeups, pairing, RBAC, OAuth
+internal/logstore/         local Parquet and S3 Parquet security log archive
+internal/mcp/              36 MCP tools and 4 prompts over Streamable HTTP
+internal/models/           hosts, findings, drift, webhooks, cases, pairing, RBAC, OAuth
 internal/netutil/          shared IP classification, trusted proxies, SSRF egress policy, TLS
 internal/secret/           shared secret masking, merging, and URL sanitization
 internal/store/            SQLite persistence
-internal/wakeups/          OpenClaw/Hermes/agent-webhook dispatch and budgets
-scripts/smoke-cli.sh       end-to-end two-binary, pairing, alert, wakeup, declarative smoke test
+scripts/smoke-cli.sh       end-to-end two-binary, pairing, signed webhook, declarative smoke test
 deploy/systemd/            hardened production units
 docs/SECURITY_AUDIT.md     v0.11.0 addendum plus the v0.10.3 invariant matrix and binary accounting
 SKILL.md                   portable agent skill for MCP workflows

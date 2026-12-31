@@ -941,56 +941,10 @@ func (s *Server) reevaluateWorkspace(ctx context.Context, workspaceID string, re
 				}
 			}
 			dispatch := s.classifyAdvisoryFindings(entry.item.open, persisted, &res)
-			escalations := make([]models.Finding, 0, len(dispatch))
-			for _, finding := range dispatch {
-				if evidenceBool(finding.Evidence, "kev_promoted") || evidenceBool(finding.Evidence, "epss_spike") {
-					escalations = append(escalations, finding)
-				}
-			}
-			if len(escalations) == 0 {
-				continue
-			}
-			var groups []store.ActiveCaseFindingGroup
-			unassociated := escalations
-			if s.cases != nil {
-				resolved := store.ResolveActiveCaseFindingGroups(ctx, s.store, workspaceID, escalations, nil)
-				groups = resolved.Groups
-				unassociated = resolved.Unassociated
-				for _, lookupErr := range resolved.LookupErrors {
-					log.Printf("api: advisory reeval active case lookup for finding %s: %v", lookupErr.FindingID, lookupErr.Err)
-					recordFailure("case lookup failed")
-				}
-			}
-			configured := s.configuredBaseURL()
-			queuedCaseEscalation := false
-			for _, group := range groups {
-				if s.alerts != nil {
-					if err := s.alerts.DispatchCaseEscalation(ctx, workspaceID, host, group.Case, group.Findings, *policy, configured); err != nil {
-						log.Printf("api: case escalation alert failed for case %s: %v", group.Case.ID, err)
-						recordFailure("case escalation alert failed")
-					}
-				}
-				if s.wakeups != nil {
-					if err := s.wakeups.EnqueueCaseEscalations(ctx, workspaceID, host, group.Case, group.Findings, configured); err != nil {
-						log.Printf("api: case escalation wakeup enqueue failed for case %s: %v", group.Case.ID, err)
-						recordFailure("case escalation wakeup enqueue failed")
-					} else {
-						queuedCaseEscalation = true
-					}
-				}
-			}
-			if queuedCaseEscalation {
+			if len(dispatch) > 0 {
+				events := s.webhooks.DispatchFindings(ctx, workspaceID, host, dispatch, s.configuredBaseURL())
+				res.AlertsDispatched += len(events)
 				s.wakeDeliveryOutboxWorkers()
-			}
-			if len(unassociated) > 0 {
-				if s.alerts != nil {
-					events := s.alerts.DispatchFindings(ctx, workspaceID, host, unassociated, *policy, configured)
-					res.AlertsDispatched += len(events)
-				}
-				if s.wakeups != nil {
-					events := s.wakeups.DispatchFindings(ctx, workspaceID, host, unassociated, configured)
-					res.WakeupsDispatched += len(events)
-				}
 			}
 		}
 
@@ -1060,15 +1014,19 @@ func (s *Server) classifyAdvisoryFindings(previous map[string]models.Finding, pe
 			continue
 		}
 		nowKEV := evidenceBool(finding.Evidence, "kev")
+		notify := false
 		if !evidenceBool(prev.Evidence, "kev") && nowKEV {
 			res.KEVPromotions++
-			dispatch = append(dispatch, withTransientEvidence(finding, "kev_promoted"))
+			notify = true
 		}
 		nowEPSS := evidenceFloat(finding.Evidence, "epss_score")
 		prevEPSS := evidenceFloat(prev.Evidence, "epss_score")
 		if nowEPSS >= threshold && (prevEPSS < threshold || nowEPSS-prevEPSS >= 0.10) {
 			res.EPSSSpikes++
-			dispatch = append(dispatch, withTransientEvidence(finding, "epss_spike"))
+			notify = true
+		}
+		if notify {
+			dispatch = append(dispatch, finding)
 		}
 	}
 	return dispatch
@@ -1254,12 +1212,6 @@ func cloneEvidenceMap(evidence map[string]any) map[string]any {
 		out[key] = value
 	}
 	return out
-}
-
-func withTransientEvidence(finding models.Finding, key string) models.Finding {
-	finding.Evidence = cloneEvidenceMap(finding.Evidence)
-	finding.Evidence[key] = true
-	return finding
 }
 
 func evidenceBool(evidence map[string]any, key string) bool {

@@ -175,7 +175,7 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 	unlockHost()
 	unlockHost = nil
 	if len(persisted) > 0 {
-		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, nil, r, false)
+		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, false)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": len(req.Events), "findings_created": len(anomalies)})

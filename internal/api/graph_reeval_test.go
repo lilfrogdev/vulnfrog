@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -25,7 +24,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
 func TestAttackPathsAndHostRiskGraphAPI(t *testing.T) {
@@ -291,14 +290,13 @@ func newAdvisoryReevalEnv(t *testing.T, fx *advisoryFixture) *reevalEnv {
 		KEVURL:      fx.server.URL + "/kev.json",
 		EPSSBaseURL: fx.server.URL + "/epss",
 	})
-	dispatcher := wakeups.NewDispatcher(st, a, nil)
+	dispatcher := webhooks.NewDispatcher(st, a, webhookTestClient())
 	server := api.NewServer(api.Options{
 		Store:              st,
 		Auth:               a,
 		Analyzer:           analyzer.New(osvClient),
 		Triage:             triage,
-		Alerts:             alerts.NewRouter(st, nil),
-		Wakeups:            dispatcher,
+		Webhooks:           dispatcher,
 		BaseURL:            "http://hub.test",
 		DisableRateLimit:   true,
 		OSVClient:          osvClient,
@@ -380,25 +378,15 @@ func TestProactiveAdvisoryReevalEndToEnd(t *testing.T) {
 	resp = env.request(http.MethodPut, "/api/v1/policy", map[string]any{"alert_cooldown_minutes": 0}, "", nil)
 	requireStatus(t, resp, http.StatusOK)
 
-	alertSrv, alertRec := newRequestRecorder(t)
 	wakeSrv, wakeRec := newRequestRecorder(t)
-
-	resp = env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":         "reeval-alerts",
-		"type":         "webhook",
-		"enabled":      true,
-		"min_severity": "low",
-		"config":       map[string]string{"url": alertSrv.URL},
-	}, "", nil)
-	requireStatus(t, resp, http.StatusOK)
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
-		"name":             "reeval-wakeups",
-		"target_type":      "agent_webhook",
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name":             "reeval-webhooks",
+		"events":           []string{models.WebhookEventCVEKEV, models.WebhookEventCaseOpened},
 		"min_severity":     "low",
 		"cooldown_minutes": 0,
 		"max_per_hour":     0,
 		"repeat_mode":      "once",
-		"config":           map[string]string{"url": wakeSrv.URL},
+		"url":              wakeSrv.URL,
 	}, "", nil)
 	requireStatus(t, resp, http.StatusCreated)
 
@@ -413,15 +401,12 @@ func TestProactiveAdvisoryReevalEndToEnd(t *testing.T) {
 		t.Fatalf("first refresh result = %+v", first)
 	}
 	processOutboxUntil(t, env.srv, 8*time.Second, func() bool {
-		if len(alertRec.all()) == 0 {
-			return false
-		}
 		sawKEV, sawOpened := false, false
 		for _, req := range wakeRec.all() {
 			switch decodeBodyMap(t, req.body)["event"] {
-			case models.WakeupEventKEVPromoted:
+			case models.WebhookEventCVEKEV:
 				sawKEV = true
-			case models.WakeupEventFindingOpened:
+			case models.WebhookEventCaseOpened:
 				sawOpened = true
 			}
 		}
@@ -440,27 +425,7 @@ func TestProactiveAdvisoryReevalEndToEnd(t *testing.T) {
 		t.Fatalf("posture score = %d, want below %d", detail.Host.PostureScore, ingest.PostureScore)
 	}
 
-	if len(alertRec.all()) == 0 {
-		t.Fatal("alert webhook received no notifications after refresh")
-	}
-	sawKEVPromotion, sawEPSSSpike, sawFindingOpened := false, false, false
-	for _, req := range wakeRec.all() {
-		payload := decodeBodyMap(t, req.body)
-		switch payload["event"] {
-		case models.WakeupEventKEVPromoted:
-			sawKEVPromotion = true
-		case models.WakeupEventEPSSSpike:
-			sawEPSSSpike = true
-		case models.WakeupEventFindingOpened:
-			sawFindingOpened = true
-		}
-	}
-	if !sawKEVPromotion || !sawFindingOpened {
-		t.Fatalf("wakeup events kev=%t epss=%t opened=%t", sawKEVPromotion, sawEPSSSpike, sawFindingOpened)
-	}
-
-	alertsBefore := len(alertRec.all())
-	wakeupsBefore := len(wakeRec.all())
+	webhooksBefore := len(wakeRec.all())
 	kevNotModifiedBefore := fx.stats()
 
 	var second models.AdvisoryRefreshResult
@@ -472,11 +437,8 @@ func TestProactiveAdvisoryReevalEndToEnd(t *testing.T) {
 	if second.KEVModified {
 		t.Fatal("unchanged KEV feed reported modified")
 	}
-	if got := len(alertRec.all()); got != alertsBefore {
-		t.Fatalf("alert webhook duplicated on unchanged refresh: %d -> %d", alertsBefore, got)
-	}
-	if got := len(wakeRec.all()); got != wakeupsBefore {
-		t.Fatalf("wakeup webhook duplicated on unchanged refresh: %d -> %d", wakeupsBefore, got)
+	if got := len(wakeRec.all()); got != webhooksBefore {
+		t.Fatalf("webhook duplicated on unchanged refresh: %d -> %d", webhooksBefore, got)
 	}
 	if fx.stats() <= kevNotModifiedBefore {
 		t.Fatal("KEV feed did not return 304 on unchanged refresh")
@@ -711,63 +673,6 @@ func TestAdvisoriesRefreshRBAC(t *testing.T) {
 	requireStatus(t, resp, http.StatusForbidden)
 }
 
-func TestAlertAndWakeupSeverityPreservedOnUpdateByID(t *testing.T) {
-	t.Parallel()
-	env := newTestEnv(t)
-	env.setupAdmin()
-
-	var createdChannel struct {
-		Channel models.AlertChannel `json:"channel"`
-	}
-	resp := env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":         "critical-hook",
-		"type":         "webhook",
-		"enabled":      true,
-		"min_severity": "critical",
-		"config":       map[string]string{"url": "https://example.com/hook"},
-	}, "", &createdChannel)
-	requireStatus(t, resp, http.StatusOK)
-	if createdChannel.Channel.MinSeverity != models.SeverityCritical {
-		t.Fatalf("created channel severity = %q", createdChannel.Channel.MinSeverity)
-	}
-
-	var updatedChannel struct {
-		Channel models.AlertChannel `json:"channel"`
-	}
-	resp = env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"id":      createdChannel.Channel.ID,
-		"name":    "critical-hook",
-		"type":    "webhook",
-		"enabled": true,
-		"config":  map[string]string{"url": "https://example.com/hook"},
-	}, "", &updatedChannel)
-	requireStatus(t, resp, http.StatusOK)
-	if updatedChannel.Channel.MinSeverity != models.SeverityCritical {
-		t.Fatalf("update without min_severity clobbered channel severity to %q", updatedChannel.Channel.MinSeverity)
-	}
-
-	var createdWakeup wakeupResponse
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
-		"name":         "critical-wakeup",
-		"target_type":  "agent_webhook",
-		"min_severity": "critical",
-		"config":       map[string]string{"url": "https://agent.example.com/wakeup"},
-	}, "", &createdWakeup)
-	requireStatus(t, resp, http.StatusCreated)
-
-	var updatedWakeup wakeupResponse
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
-		"id":          createdWakeup.Wakeup.ID,
-		"name":        "critical-wakeup",
-		"target_type": "agent_webhook",
-		"config":      map[string]string{"url": "https://agent.example.com/wakeup"},
-	}, "", &updatedWakeup)
-	requireStatus(t, resp, http.StatusOK)
-	if updatedWakeup.Wakeup.MinSeverity != models.SeverityCritical {
-		t.Fatalf("update without min_severity clobbered wakeup severity to %q", updatedWakeup.Wakeup.MinSeverity)
-	}
-}
-
 func TestPolicyDefaultAlertSeverityAndInheritance(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t)
@@ -796,56 +701,25 @@ func TestPolicyDefaultAlertSeverityAndInheritance(t *testing.T) {
 		requireStatus(t, resp, http.StatusBadRequest)
 	}
 
-	var inherited struct {
-		Channel models.AlertChannel `json:"channel"`
-	}
-	resp = env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":    "inherited",
-		"type":    "webhook",
-		"enabled": true,
-		"config":  map[string]string{"url": "https://example.com/hook"},
-	}, "", &inherited)
-	requireStatus(t, resp, http.StatusOK)
-	if inherited.Channel.MinSeverity != models.SeverityCritical {
-		t.Fatalf("inherited channel min_severity = %q", inherited.Channel.MinSeverity)
-	}
-
-	var explicit struct {
-		Channel models.AlertChannel `json:"channel"`
-	}
-	resp = env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
-		"name":         "explicit",
-		"type":         "webhook",
-		"enabled":      true,
-		"min_severity": "medium",
-		"config":       map[string]string{"url": "https://example.com/hook"},
-	}, "", &explicit)
-	requireStatus(t, resp, http.StatusOK)
-	if explicit.Channel.MinSeverity != models.SeverityMedium {
-		t.Fatalf("explicit channel min_severity = %q", explicit.Channel.MinSeverity)
-	}
-
-	var inheritedWakeup wakeupResponse
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
-		"name":        "inherited wakeup",
-		"target_type": "agent_webhook",
-		"config":      map[string]string{"url": "https://agent.example.com/wakeup"},
-	}, "", &inheritedWakeup)
+	var inheritedWebhook webhookResponse
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name": "inherited webhook",
+		"url":  "https://agent.example.com/webhook",
+	}, "", &inheritedWebhook)
 	requireStatus(t, resp, http.StatusCreated)
-	if inheritedWakeup.Wakeup.MinSeverity != models.SeverityCritical {
-		t.Fatalf("inherited wakeup min_severity = %q", inheritedWakeup.Wakeup.MinSeverity)
+	if inheritedWebhook.Webhook.MinSeverity != models.SeverityCritical {
+		t.Fatalf("inherited webhook min_severity = %q", inheritedWebhook.Webhook.MinSeverity)
 	}
 
-	var explicitWakeup wakeupResponse
-	resp = env.request(http.MethodPost, "/api/v1/wakeups", map[string]any{
-		"name":         "explicit wakeup",
-		"target_type":  "agent_webhook",
+	var explicitWebhook webhookResponse
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
+		"name":         "explicit webhook",
 		"min_severity": "low",
-		"config":       map[string]string{"url": "https://agent.example.com/wakeup"},
-	}, "", &explicitWakeup)
+		"url":          "https://agent.example.com/webhook",
+	}, "", &explicitWebhook)
 	requireStatus(t, resp, http.StatusCreated)
-	if explicitWakeup.Wakeup.MinSeverity != models.SeverityLow {
-		t.Fatalf("explicit wakeup min_severity = %q", explicitWakeup.Wakeup.MinSeverity)
+	if explicitWebhook.Webhook.MinSeverity != models.SeverityLow {
+		t.Fatalf("explicit webhook min_severity = %q", explicitWebhook.Webhook.MinSeverity)
 	}
 
 	legacy := models.DefaultPolicy(models.DefaultWorkspaceID)
@@ -859,18 +733,15 @@ func TestPolicyDefaultAlertSeverityAndInheritance(t *testing.T) {
 		t.Fatalf("legacy policy fallback = %q", policyResp.Policy.DefaultAlertSeverity)
 	}
 
-	var legacyChannel struct {
-		Channel models.AlertChannel `json:"channel"`
-	}
-	resp = env.request(http.MethodPost, "/api/v1/alert-channels", map[string]any{
+	var legacyWebhook webhookResponse
+	resp = env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
 		"name":    "legacy-inherited",
-		"type":    "webhook",
 		"enabled": true,
-		"config":  map[string]string{"url": "https://example.com/legacy"},
-	}, "", &legacyChannel)
-	requireStatus(t, resp, http.StatusOK)
-	if legacyChannel.Channel.MinSeverity != models.SeverityHigh {
-		t.Fatalf("legacy policy did not fall back to high for new channels: %q", legacyChannel.Channel.MinSeverity)
+		"url":     "https://example.com/legacy",
+	}, "", &legacyWebhook)
+	requireStatus(t, resp, http.StatusCreated)
+	if legacyWebhook.Webhook.MinSeverity != models.SeverityHigh {
+		t.Fatalf("legacy policy did not fall back to high for new webhooks: %q", legacyWebhook.Webhook.MinSeverity)
 	}
 }
 

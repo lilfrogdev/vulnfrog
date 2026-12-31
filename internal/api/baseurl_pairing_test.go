@@ -21,7 +21,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
+	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
 var testAdminHash = sync.OnceValues(func() (string, error) {
@@ -446,22 +446,24 @@ func TestPairingCapacityQuotaAndRecovery(t *testing.T) {
 	}
 }
 
-type countingWakeupMinter struct {
-	inner  wakeups.TokenMinter
-	calls  atomic.Int32
-	minted atomic.Int32
+type countingWebhookMinter struct {
+	inner    webhooks.TokenMinter
+	calls    atomic.Int32
+	minted   atomic.Int32
+	resource string
 }
 
-func (m *countingWakeupMinter) MintCaseWakeupMCPToken(ctx context.Context, workspaceID string, wakeup models.AgentWakeup, caseID string, expectedCaseVersion int64, triggerFindingID, triggerEvent, resource string, ttl time.Duration) (string, time.Time, error) {
+func (m *countingWebhookMinter) MintCaseWebhookMCPToken(ctx context.Context, workspaceID string, webhook models.Webhook, caseID string, expectedCaseVersion int64, triggerFindingID, triggerEvent, resource string, ttl time.Duration) (string, time.Time, error) {
 	m.calls.Add(1)
-	token, expiresAt, err := m.inner.MintCaseWakeupMCPToken(ctx, workspaceID, wakeup, caseID, expectedCaseVersion, triggerFindingID, triggerEvent, resource, ttl)
+	m.resource = resource
+	token, expiresAt, err := m.inner.MintCaseWebhookMCPToken(ctx, workspaceID, webhook, caseID, expectedCaseVersion, triggerFindingID, triggerEvent, resource, ttl)
 	if err == nil && token != "" {
 		m.minted.Add(1)
 	}
 	return token, expiresAt, err
 }
 
-func setupWakeupAPITestEnv(t *testing.T) (*auth.LocalAdminAuth, *sqlite.SQLiteStore, string, *models.User) {
+func setupWebhookAPITestEnv(t *testing.T) (*auth.LocalAdminAuth, *sqlite.SQLiteStore, string, *models.User) {
 	t.Helper()
 	ctx := context.Background()
 	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
@@ -499,28 +501,27 @@ func setupWakeupAPITestEnv(t *testing.T) (*auth.LocalAdminAuth, *sqlite.SQLiteSt
 	return a, st, ws, user
 }
 
-func apiDelegatedWakeup(ws, userID, rawURL string) models.AgentWakeup {
-	return models.AgentWakeup{
+func apiDelegatedWebhook(ws, userID, rawURL string) models.Webhook {
+	return models.Webhook{
 		ID:                "wk_deleg",
 		WorkspaceID:       ws,
 		Name:              "Primary gateway",
-		TargetType:        models.WakeupTargetAgentWebhook,
+		URL:               rawURL,
 		Enabled:           true,
 		MinSeverity:       models.SeverityHigh,
-		Events:            wakeups.DefaultEvents(),
+		Events:            webhooks.DefaultEvents(),
 		IncludeMCPToken:   true,
-		DelegatedByType:   models.WakeupDelegatorSession,
+		DelegatedByType:   models.WebhookDelegatorSession,
 		DelegatedByUserID: userID,
 		DelegatedPerms:    models.ReadOnlyPermissions(),
-		Config:            map[string]string{"url": rawURL},
 	}
 }
 
-func apiWakeupTestHost(ws string) models.Host {
+func apiWebhookTestHost(ws string) models.Host {
 	return models.Host{ID: "host_1", WorkspaceID: ws, Hostname: "web-1", OS: "linux"}
 }
 
-func apiWakeupTestFinding(ws string) models.Finding {
+func apiWebhookTestFinding(ws string) models.Finding {
 	return models.Finding{
 		ID:          "fnd_1",
 		WorkspaceID: ws,
@@ -535,14 +536,14 @@ func apiWakeupTestFinding(ws string) models.Finding {
 	}
 }
 
-type capturedWakeupHTTP struct {
+type capturedWebhookHTTP struct {
 	headers http.Header
 	body    []byte
 }
 
-func seedWakeupHostAndCase(t *testing.T, ctx context.Context, st *sqlite.SQLiteStore, server *Server, ws string) (models.Host, models.Finding) {
+func seedWebhookHostAndCase(t *testing.T, ctx context.Context, st *sqlite.SQLiteStore, server *Server, ws string) (models.Host, models.Finding) {
 	t.Helper()
-	host := apiWakeupTestHost(ws)
+	host := apiWebhookTestHost(ws)
 	host.Status = models.HostStatusOnline
 	if err := st.UpsertHost(ctx, host); err != nil {
 		t.Fatalf("UpsertHost: %v", err)
@@ -551,7 +552,7 @@ func seedWakeupHostAndCase(t *testing.T, ctx context.Context, st *sqlite.SQLiteS
 	if err != nil {
 		t.Fatalf("GetHost: %v", err)
 	}
-	finding := apiWakeupTestFinding(ws)
+	finding := apiWebhookTestFinding(ws)
 	now := time.Now().UTC()
 	finding.FirstSeenAt = now
 	finding.LastSeenAt = now
@@ -570,54 +571,50 @@ func seedWakeupHostAndCase(t *testing.T, ctx context.Context, st *sqlite.SQLiteS
 	return host, persisted[0]
 }
 
-func TestPublicURLPrecedenceForTokenBearingWakeups(t *testing.T) {
+func TestPublicURLPrecedenceForTokenBearingWebhooks(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	requests := make(chan capturedWakeupHTTP, 2)
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	requests := make(chan capturedWebhookHTTP, 2)
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		requests <- capturedWakeupHTTP{headers: r.Header.Clone(), body: body}
+		requests <- capturedWebhookHTTP{headers: r.Header.Clone(), body: body}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(target.Close)
 
-	a, st, ws, user := setupWakeupAPITestEnv(t)
-	if err := st.UpsertAgentWakeup(ctx, apiDelegatedWakeup(ws, user.ID, target.URL)); err != nil {
-		t.Fatalf("UpsertAgentWakeup: %v", err)
+	a, st, ws, user := setupWebhookAPITestEnv(t)
+	if err := st.UpsertWebhook(ctx, apiDelegatedWebhook(ws, user.ID, target.URL)); err != nil {
+		t.Fatalf("UpsertWebhook: %v", err)
 	}
-	minter := &countingWakeupMinter{inner: a}
-	d := wakeups.NewDispatcher(st, minter, target.Client())
+	minter := &countingWebhookMinter{inner: a}
+	d := webhooks.NewDispatcher(st, minter, target.Client())
 	server := NewServer(Options{
 		Store:                  st,
 		Auth:                   a,
-		Wakeups:                d,
+		Webhooks:               d,
 		PublicURL:              "https://public.example.com/",
 		BaseURL:                "https://base.example.com",
 		DisableRateLimit:       true,
 		DisableAnalysisWorkers: true,
 		DisableOutboxWorkers:   true,
 	})
-	host, finding := seedWakeupHostAndCase(t, ctx, st, server, ws)
-	server.dispatchWakeupsAsync(ws, host, []models.Finding{finding}, "http://request-host.invalid")
+	host, finding := seedWebhookHostAndCase(t, ctx, st, server, ws)
+	server.dispatchFindingsAsync(ws, host, []models.Finding{finding})
 	server.WaitBackground()
 
-	var req capturedWakeupHTTP
+	var req capturedWebhookHTTP
 	select {
 	case req = <-requests:
 	default:
-		t.Fatal("expected a delivered wakeup request")
+		t.Fatal("expected a delivered webhook request")
 	}
-	var payload struct {
-		MCP struct {
-			Resource string `json:"resource"`
-		} `json:"mcp"`
-	}
+	var payload webhooks.NativePayload
 	if err := json.Unmarshal(req.body, &payload); err != nil {
-		t.Fatalf("decode wakeup payload: %v", err)
+		t.Fatalf("decode webhook payload: %v", err)
 	}
-	if payload.MCP.Resource != "https://public.example.com/mcp" {
-		t.Fatalf("mcp.resource = %q, want public url", payload.MCP.Resource)
+	if minter.resource != "https://public.example.com/mcp" || payload.BaseURL != "https://public.example.com" {
+		t.Fatalf("token resource = %q, base URL = %q, want public URL", minter.resource, payload.BaseURL)
 	}
 	if tok := req.headers.Get("X-Vulnfrog-MCP-Token"); tok == "" || minter.minted.Load() != 1 {
 		t.Fatalf("token = %q minted = %d, want one minted token", tok, minter.minted.Load())
@@ -627,27 +624,27 @@ func TestPublicURLPrecedenceForTokenBearingWakeups(t *testing.T) {
 	}
 }
 
-func TestTokenBearingWakeupFailsClosedWithoutConfiguredBaseURL(t *testing.T) {
+func TestTokenBearingWebhookFailsClosedWithoutConfiguredBaseURL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	requests := make(chan struct{}, 2)
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- struct{}{}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(target.Close)
 
-	a, st, ws, user := setupWakeupAPITestEnv(t)
-	if err := st.UpsertAgentWakeup(ctx, apiDelegatedWakeup(ws, user.ID, target.URL)); err != nil {
-		t.Fatalf("UpsertAgentWakeup: %v", err)
+	a, st, ws, user := setupWebhookAPITestEnv(t)
+	if err := st.UpsertWebhook(ctx, apiDelegatedWebhook(ws, user.ID, target.URL)); err != nil {
+		t.Fatalf("UpsertWebhook: %v", err)
 	}
-	minter := &countingWakeupMinter{inner: a}
-	d := wakeups.NewDispatcher(st, minter, target.Client())
+	minter := &countingWebhookMinter{inner: a}
+	d := webhooks.NewDispatcher(st, minter, target.Client())
 	server := NewServer(Options{
 		Store:                  st,
 		Auth:                   a,
-		Wakeups:                d,
+		Webhooks:               d,
 		DisableRateLimit:       true,
 		DisableAnalysisWorkers: true,
 		DisableOutboxWorkers:   true,
@@ -655,30 +652,28 @@ func TestTokenBearingWakeupFailsClosedWithoutConfiguredBaseURL(t *testing.T) {
 	if server.configuredBaseURL() != "" {
 		t.Fatalf("configuredBaseURL = %q, want empty", server.configuredBaseURL())
 	}
-	host, finding := seedWakeupHostAndCase(t, ctx, st, server, ws)
-	// Drain the case_opened outbox item created during case reconciliation before asserting dispatch outbox is empty.
-	_, _ = st.ClaimPendingDeliveries(ctx, time.Now().UTC().Add(time.Hour), time.Minute, 10)
-	server.dispatchWakeupsAsync(ws, host, []models.Finding{finding}, "http://request-host.invalid")
+	host, finding := seedWebhookHostAndCase(t, ctx, st, server, ws)
+	server.dispatchFindingsAsync(ws, host, []models.Finding{finding})
 	server.WaitBackground()
 
 	select {
 	case <-requests:
-		t.Fatal("token-bearing wakeup sent a request without a configured base URL")
+		t.Fatal("token-bearing webhook sent a request without a configured base URL")
 	default:
 	}
 	if minter.calls.Load() != 0 || minter.minted.Load() != 0 {
 		t.Fatalf("minter calls=%d minted=%d, want 0/0", minter.calls.Load(), minter.minted.Load())
 	}
-	events, err := st.ListWakeupEvents(ctx, ws, 10)
+	events, err := st.ListWebhookDeliveries(ctx, ws, "", 10)
 	if err != nil {
-		t.Fatalf("ListWakeupEvents: %v", err)
+		t.Fatalf("ListWebhookDeliveries: %v", err)
 	}
 	if len(events) != 1 || events[0].Status != "failed" || !strings.Contains(events[0].Error, "canonical base URL") {
-		t.Fatalf("wakeup events = %+v, want one failed event with canonical base URL error", events)
+		t.Fatalf("webhook events = %+v, want one failed event with canonical base URL error", events)
 	}
-	outbox, err := st.ClaimPendingDeliveries(ctx, time.Now().UTC().Add(time.Hour), time.Minute, 10)
+	outbox, err := st.ClaimPendingDeliveriesByKinds(ctx, []string{models.DeliveryKindWebhook, models.DeliveryKindCaseWebhook}, time.Now().UTC().Add(time.Hour), time.Minute, 10)
 	if err != nil {
-		t.Fatalf("ClaimPendingDeliveries: %v", err)
+		t.Fatalf("ClaimPendingDeliveriesByKinds: %v", err)
 	}
 	if len(outbox) != 0 {
 		t.Fatalf("outbox len = %d, want 0 for delegation denial", len(outbox))
@@ -758,34 +753,35 @@ func TestWorkspaceMutationHandlersRejectRevokedSessionPrincipal(t *testing.T) {
 	}
 }
 
-func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
+func TestTokenlessWebhookRequestFallbackBaseURL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	requests := make(chan capturedWakeupHTTP, 4)
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	requests := make(chan capturedWebhookHTTP, 4)
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		requests <- capturedWakeupHTTP{headers: r.Header.Clone(), body: body}
+		requests <- capturedWebhookHTTP{headers: r.Header.Clone(), body: body}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(target.Close)
 
-	a, st, ws, user := setupWakeupAPITestEnv(t)
-	w := apiDelegatedWakeup(ws, user.ID, target.URL)
+	a, st, ws, user := setupWebhookAPITestEnv(t)
+	w := apiDelegatedWebhook(ws, user.ID, target.URL)
 	w.ID = "wk_plain"
 	w.Name = "Plain gateway"
 	w.IncludeMCPToken = false
+	w.Events = []string{models.WebhookEventFindingHigh}
 	w.DelegatedByType = ""
 	w.DelegatedByUserID = ""
 	w.DelegatedPerms = nil
-	if err := st.UpsertAgentWakeup(ctx, w); err != nil {
-		t.Fatalf("UpsertAgentWakeup: %v", err)
+	if err := st.UpsertWebhook(ctx, w); err != nil {
+		t.Fatalf("UpsertWebhook: %v", err)
 	}
-	d := wakeups.NewDispatcher(st, a, target.Client())
+	d := webhooks.NewDispatcher(st, a, target.Client())
 	server := NewServer(Options{
 		Store:                  st,
 		Auth:                   a,
-		Wakeups:                d,
+		Webhooks:               d,
 		DisableRateLimit:       true,
 		DisableAnalysisWorkers: true,
 		DisableOutboxWorkers:   true,
@@ -794,10 +790,7 @@ func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
 		t.Fatalf("configuredBaseURL = %q, want empty", server.configuredBaseURL())
 	}
 
-	ingestReq := httptest.NewRequest(http.MethodPost, "http://request-host.invalid/api/v1/ingest/snapshot", nil)
-	ingestReq.Host = "request-host.invalid"
-	ingestReq.RemoteAddr = "203.0.113.9:5000"
-	host := apiWakeupTestHost(ws)
+	host := apiWebhookTestHost(ws)
 	host.Status = models.HostStatusOnline
 	if err := st.UpsertHost(ctx, host); err != nil {
 		t.Fatalf("UpsertHost: %v", err)
@@ -806,7 +799,7 @@ func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetHost: %v", err)
 	}
-	finding := apiWakeupTestFinding(ws)
+	finding := apiWebhookTestFinding(ws)
 	now := time.Now().UTC()
 	finding.FirstSeenAt = now
 	finding.LastSeenAt = now
@@ -814,64 +807,43 @@ func TestTokenlessWakeupRequestFallbackBaseURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CommitHostAnalysisWithOrigin: %v", err)
 	}
-	server.afterFindingsPersisted(ctx, ws, &host, persisted, nil, ingestReq, false)
+	server.afterFindingsPersisted(ctx, ws, &host, persisted, false)
 	server.WaitBackground()
-	for range 3 {
-		if server.ProcessDeliveryOutboxOnce(ctx) == 0 {
-			break
-		}
-	}
-	// Enqueued case_wakeup has NextAttemptAt = now + 5s; deliver it directly to exercise outbox delivery.
-	pending, err := st.ClaimPendingDeliveries(ctx, time.Now().UTC().Add(time.Minute), time.Minute, 10)
-	if err != nil {
-		t.Fatalf("ClaimPendingDeliveries: %v", err)
-	}
-	for _, item := range pending {
-		server.processDelivery(ctx, item)
-	}
-	decodeMCP := func(req capturedWakeupHTTP) (string, string) {
+	checkTokenless := func(req capturedWebhookHTTP) {
 		t.Helper()
-		var payload struct {
-			MCP struct {
-				Resource string `json:"resource"`
-			} `json:"mcp"`
-		}
+		var payload webhooks.NativePayload
 		if err := json.Unmarshal(req.body, &payload); err != nil {
-			t.Fatalf("decode wakeup payload: %v: %s", err, req.body)
+			t.Fatalf("decode webhook payload: %v: %s", err, req.body)
 		}
-		return payload.MCP.Resource, req.headers.Get("X-Vulnfrog-MCP-Token")
+		if payload.BaseURL != "" || req.headers.Get("X-Vulnfrog-MCP-Token") != "" || strings.Contains(string(req.body), "request-host.invalid") {
+			t.Fatalf("tokenless webhook should omit the token and request-derived base URL: %s", req.body)
+		}
 	}
 	select {
 	case req := <-requests:
-		resource, token := decodeMCP(req)
-		if resource != "" || token != "" || strings.Contains(string(req.body), "request-host.invalid") {
-			t.Fatalf("async mcp = resource %q token %q (body=%s), want empty resource and no request-derived host", resource, token, req.body)
-		}
+		checkTokenless(req)
 	default:
-		t.Fatal("expected an async tokenless wakeup request")
+		t.Fatal("expected an async tokenless webhook request")
 	}
 
-	_, rawKey, err := a.CreateAPIKey(ctx, ws, "wakeup-test", []string{auth.ScopeAdmin}, nil)
+	_, rawKey, err := a.CreateAPIKey(ctx, ws, "webhook-test", []string{auth.ScopeAdmin}, nil)
 	if err != nil {
 		t.Fatalf("create api key: %v", err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "http://request-host.invalid/api/v1/wakeups/wk_plain/test", nil)
+	req := httptest.NewRequest(http.MethodPost, "http://request-host.invalid/api/v1/webhooks/wk_plain/test", nil)
 	req.Host = "request-host.invalid"
 	req.RemoteAddr = "203.0.113.9:5000"
 	req.Header.Set("Authorization", "Bearer "+rawKey)
 	rec := httptest.NewRecorder()
 	server.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("wakeup test status = %d, want 200: %s", rec.Code, rec.Body.String())
+		t.Fatalf("webhook test status = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
 	select {
 	case gotReq := <-requests:
-		resource, token := decodeMCP(gotReq)
-		if resource != "" || token != "" || strings.Contains(string(gotReq.body), "request-host.invalid") {
-			t.Fatalf("test wakeup mcp = resource %q token %q (body=%s), want empty resource and no request-derived host", resource, token, gotReq.body)
-		}
+		checkTokenless(gotReq)
 	default:
-		t.Fatal("expected a test tokenless wakeup request")
+		t.Fatal("expected a test tokenless webhook request")
 	}
 }
 

@@ -405,8 +405,8 @@ func TestCompliancePackFrameworksAndEvaluateEndpoints(t *testing.T) {
 	}
 	resp := env.request(http.MethodGet, "/api/v1/compliance/frameworks", nil, "", &listing)
 	requireStatus(t, resp, http.StatusOK)
-	if len(listing.Frameworks) != 7 {
-		t.Fatalf("frameworks count = %d, want 7", len(listing.Frameworks))
+	if len(listing.Frameworks) != 3 {
+		t.Fatalf("frameworks count = %d, want 3", len(listing.Frameworks))
 	}
 	seen := map[string]bool{}
 	for _, fw := range listing.Frameworks {
@@ -415,16 +415,27 @@ func TestCompliancePackFrameworksAndEvaluateEndpoints(t *testing.T) {
 			t.Fatalf("framework %s control counts inconsistent: %+v", fw.ID, fw)
 		}
 	}
-	for _, id := range []string{"cis_ubuntu", "cis_rhel", "cis_debian", "soc2", "iso27001", "pci_dss_v4", "hipaa"} {
+	for _, id := range []string{"cis_ubuntu", "cis_rhel", "cis_debian"} {
 		if !seen[id] {
 			t.Fatalf("framework %s missing from list", id)
 		}
 	}
+	for _, removed := range []string{"soc2", "iso27001", "pci_dss_v4", "hipaa"} {
+		if seen[removed] {
+			t.Fatalf("removed framework %s still listed", removed)
+		}
+		resp, raw := env.rawRequest(http.MethodGet, "/api/v1/compliance/frameworks/"+removed, nil, "")
+		requireStatus(t, resp, http.StatusNotFound)
+		var body map[string]string
+		if err := json.Unmarshal(raw, &body); err != nil || body["error"] != "unknown compliance framework" {
+			t.Fatalf("removed framework %s error = %s", removed, string(raw))
+		}
+	}
 
 	var eval compliance.FrameworkEvaluation
-	resp = env.request(http.MethodGet, "/api/v1/compliance/frameworks/soc2", nil, "", &eval)
+	resp = env.request(http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu", nil, "", &eval)
 	requireStatus(t, resp, http.StatusOK)
-	if eval.Framework.ID != "soc2" || eval.TotalHosts != 1 || eval.EligibleHosts != 1 || eval.ObservedHosts != 1 || eval.ExcludedHosts != 0 {
+	if eval.Framework.ID != "cis_ubuntu" || eval.TotalHosts != 1 || eval.EligibleHosts != 1 || eval.ObservedHosts != 1 || eval.ExcludedHosts != 0 {
 		t.Fatalf("unexpected framework evaluation header: %+v", eval)
 	}
 	if len(eval.Controls) != eval.Framework.ControlCount {
@@ -437,7 +448,7 @@ func TestCompliancePackFrameworksAndEvaluateEndpoints(t *testing.T) {
 			}
 		}
 	}
-	_, raw := env.rawRequest(http.MethodGet, "/api/v1/compliance/frameworks/soc2", nil, "")
+	_, raw := env.rawRequest(http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu", nil, "")
 	for _, marker := range []string{"hst_other", "other-host", "other-leak", "fp-other-leak"} {
 		if strings.Contains(string(raw), marker) {
 			t.Fatalf("other workspace marker %q leaked into framework evaluation", marker)
@@ -451,13 +462,13 @@ func TestCompliancePackFrameworksAndEvaluateEndpoints(t *testing.T) {
 		t.Fatalf("unknown framework error = %s", string(raw))
 	}
 
-	resp = env.request(http.MethodGet, "/api/v1/compliance/frameworks/soc2?tag=env=prod", nil, "", &eval)
+	resp = env.request(http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu?tag=env=prod", nil, "", &eval)
 	requireStatus(t, resp, http.StatusOK)
 	if eval.TotalHosts != 1 {
 		t.Fatalf("tagged framework eval total_hosts = %d, want 1", eval.TotalHosts)
 	}
 
-	resp, raw = env.rawRequest(http.MethodGet, "/api/v1/compliance/frameworks/soc2?tag=env=nonexistent", nil, "")
+	resp, raw = env.rawRequest(http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu?tag=env=nonexistent", nil, "")
 	requireStatus(t, resp, http.StatusOK)
 	eval = compliance.FrameworkEvaluation{}
 	if err := json.Unmarshal(raw, &eval); err != nil {
@@ -478,7 +489,7 @@ func TestCompliancePackFrameworksAndEvaluateEndpoints(t *testing.T) {
 		t.Fatal("empty tag evaluation leaked other workspace data")
 	}
 
-	resp = env.request(http.MethodGet, "/api/v1/compliance/frameworks/soc2?tag==bad", nil, "", nil)
+	resp = env.request(http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu?tag==bad", nil, "", nil)
 	requireStatus(t, resp, http.StatusBadRequest)
 }
 
@@ -553,12 +564,12 @@ func TestCompliancePackFindingAbsenceControlsRequireCommittedCaseState(t *testin
 			wrapper.configure(tc.mutate)
 
 			var eval compliance.FrameworkEvaluation
-			resp := env.request(http.MethodGet, "/api/v1/compliance/frameworks/soc2", nil, "", &eval)
+			resp := env.request(http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu", nil, "", &eval)
 			requireStatus(t, resp, http.StatusOK)
-			for _, controlID := range []string{"CC7.1", "CC6.6"} {
+			for _, controlID := range []string{"1.9.1"} {
 				ctl := packsFindControl(t, eval, controlID)
-				if ctl.AutomatedSubstatus != compliance.FrameworkStatusUnknown {
-					t.Fatalf("%s: %s automated_substatus = %q, want unknown", tc.name, controlID, ctl.AutomatedSubstatus)
+				if ctl.Status != compliance.FrameworkStatusUnknown {
+					t.Fatalf("%s: %s status = %q, want unknown", tc.name, controlID, ctl.Status)
 				}
 				ev, ok := packsHostEvidenceFor(ctl, hostID)
 				if !ok || ev.ObservedFields["analysis.completed"] != "false" {
@@ -598,21 +609,14 @@ func TestCompliancePackFrameworkRBACHostEvidenceAndAnalysisEvidence(t *testing.T
 		t.Fatalf("host case state not committed: %+v", state)
 	}
 
-	eval := evalAdmin(t, "/api/v1/compliance/frameworks/soc2")
-	ctl := packsFindControl(t, eval, "CC7.1")
-	if ctl.AutomatedSubstatus != compliance.FrameworkStatusPass {
-		t.Fatalf("CC7.1 with committed analysis = %q, want pass", ctl.AutomatedSubstatus)
-	}
-	if ctl.Status != compliance.FrameworkStatusManualReview {
-		t.Fatalf("CC7.1 partial control status = %q, want manual_review", ctl.Status)
-	}
-	exposureCtl := packsFindControl(t, eval, "CC6.6")
-	if exposureCtl.AutomatedSubstatus != compliance.FrameworkStatusPass {
-		t.Fatalf("CC6.6 with committed analysis = %q, want pass", exposureCtl.AutomatedSubstatus)
+	eval := evalAdmin(t, "/api/v1/compliance/frameworks/cis_ubuntu")
+	ctl := packsFindControl(t, eval, "1.9.1")
+	if ctl.Status != compliance.FrameworkStatusPass {
+		t.Fatalf("1.9.1 with committed analysis = %q, want pass", ctl.Status)
 	}
 
 	complianceOnlyKey := env.createScopedKey(t, "packs-compliance-only", []string{models.PermComplianceRead})
-	resp, raw := env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/soc2", nil, complianceOnlyKey)
+	resp, raw := env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu", nil, complianceOnlyKey)
 	requireStatus(t, resp, http.StatusOK)
 	if strings.Contains(string(raw), "host_evidence") || strings.Contains(string(raw), "packs-hidden-host") {
 		t.Fatalf("framework evaluation leaked host evidence without hosts:read: %s", string(raw))
@@ -621,20 +625,20 @@ func TestCompliancePackFrameworkRBACHostEvidenceAndAnalysisEvidence(t *testing.T
 	if err := json.Unmarshal(raw, &evalNoHosts); err != nil {
 		t.Fatalf("decode no-host evaluation: %v", err)
 	}
-	if packsFindControl(t, evalNoHosts, "CC7.1").AutomatedSubstatus != compliance.FrameworkStatusUnknown {
-		t.Fatal("CC7.1 should be unknown without findings:read")
+	if packsFindControl(t, evalNoHosts, "1.9.1").Status != compliance.FrameworkStatusUnknown {
+		t.Fatal("1.9.1 should be unknown without findings:read")
 	}
 
 	hostsComplianceKey := env.createScopedKey(t, "packs-hosts-compliance", []string{models.PermComplianceRead, models.PermHostsRead})
-	resp, raw = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/soc2", nil, hostsComplianceKey)
+	resp, raw = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu", nil, hostsComplianceKey)
 	requireStatus(t, resp, http.StatusOK)
 	var evalNoFindings compliance.FrameworkEvaluation
 	if err := json.Unmarshal(raw, &evalNoFindings); err != nil {
 		t.Fatalf("decode no-findings evaluation: %v", err)
 	}
-	ctlNoFindings := packsFindControl(t, evalNoFindings, "CC7.1")
-	if ctlNoFindings.AutomatedSubstatus != compliance.FrameworkStatusUnknown {
-		t.Fatalf("CC7.1 without findings:read = %q, want unknown", ctlNoFindings.AutomatedSubstatus)
+	ctlNoFindings := packsFindControl(t, evalNoFindings, "1.9.1")
+	if ctlNoFindings.Status != compliance.FrameworkStatusUnknown {
+		t.Fatalf("1.9.1 without findings:read = %q, want unknown", ctlNoFindings.Status)
 	}
 	evNoFindings, ok := packsHostEvidenceFor(ctlNoFindings, hostID)
 	if !ok || evNoFindings.ObservedFields["findings.visible"] != "false" {
@@ -642,7 +646,7 @@ func TestCompliancePackFrameworkRBACHostEvidenceAndAnalysisEvidence(t *testing.T
 	}
 
 	findingsComplianceKey := env.createScopedKey(t, "packs-findings-compliance", []string{models.PermComplianceRead, models.PermFindingsRead})
-	resp, raw = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/soc2", nil, findingsComplianceKey)
+	resp, raw = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu", nil, findingsComplianceKey)
 	requireStatus(t, resp, http.StatusOK)
 	if strings.Contains(string(raw), "host_evidence") || strings.Contains(string(raw), "packs-hidden-host") {
 		t.Fatalf("framework evaluation leaked host evidence without hosts:read: %s", string(raw))
@@ -651,19 +655,19 @@ func TestCompliancePackFrameworkRBACHostEvidenceAndAnalysisEvidence(t *testing.T
 	if err := json.Unmarshal(raw, &evalFindingsNoHosts); err != nil {
 		t.Fatalf("decode findings-no-hosts evaluation: %v", err)
 	}
-	if packsFindControl(t, evalFindingsNoHosts, "CC7.1").AutomatedSubstatus != compliance.FrameworkStatusPass {
-		t.Fatal("CC7.1 should pass with findings:read and committed analysis evidence")
+	if packsFindControl(t, evalFindingsNoHosts, "1.9.1").Status != compliance.FrameworkStatusPass {
+		t.Fatal("1.9.1 should pass with findings:read and committed analysis evidence")
 	}
 
-	resp, archive := env.rawRequest(http.MethodPost, "/api/v1/compliance/evidence-pack?frameworks=soc2", nil, "")
+	resp, archive := env.rawRequest(http.MethodPost, "/api/v1/compliance/evidence-pack?frameworks=cis_ubuntu", nil, "")
 	requireStatus(t, resp, http.StatusOK)
 	entries := readEvidencePackEntries(t, archive)
 	var packEval compliance.FrameworkEvaluation
-	if err := json.Unmarshal(entries["frameworks/soc2.json"], &packEval); err != nil {
+	if err := json.Unmarshal(entries["frameworks/cis_ubuntu.json"], &packEval); err != nil {
 		t.Fatalf("decode evidence pack framework evaluation: %v", err)
 	}
-	if packsFindControl(t, packEval, "CC7.1").AutomatedSubstatus != compliance.FrameworkStatusPass {
-		t.Fatal("evidence pack CC7.1 should pass after committed analysis evidence")
+	if packsFindControl(t, packEval, "1.9.1").Status != compliance.FrameworkStatusPass {
+		t.Fatal("evidence pack 1.9.1 should pass after committed analysis evidence")
 	}
 
 	now2 := time.Now().UTC()
@@ -691,24 +695,24 @@ func TestCompliancePackFrameworkRBACHostEvidenceAndAnalysisEvidence(t *testing.T
 		t.Fatalf("accept uncommitted snapshot: %v", err)
 	}
 
-	eval = evalAdmin(t, "/api/v1/compliance/frameworks/soc2")
-	uncommittedCtl := packsFindControl(t, eval, "CC7.1")
-	if uncommittedCtl.AutomatedSubstatus != compliance.FrameworkStatusUnknown {
-		t.Fatalf("CC7.1 with uncommitted snapshot = %q, want unknown", uncommittedCtl.AutomatedSubstatus)
+	eval = evalAdmin(t, "/api/v1/compliance/frameworks/cis_ubuntu")
+	uncommittedCtl := packsFindControl(t, eval, "1.9.1")
+	if uncommittedCtl.Status != compliance.FrameworkStatusUnknown {
+		t.Fatalf("1.9.1 with uncommitted snapshot = %q, want unknown", uncommittedCtl.Status)
 	}
 	ev, ok := packsHostEvidenceFor(uncommittedCtl, hostID)
 	if !ok || ev.ObservedFields["analysis.completed"] != "false" {
-		t.Fatalf("expected uncommitted analysis evidence for CC7.1, got %+v (ok=%t)", ev, ok)
+		t.Fatalf("expected uncommitted analysis evidence for 1.9.1, got %+v (ok=%t)", ev, ok)
 	}
-	resp, archive = env.rawRequest(http.MethodPost, "/api/v1/compliance/evidence-pack?frameworks=soc2", nil, "")
+	resp, archive = env.rawRequest(http.MethodPost, "/api/v1/compliance/evidence-pack?frameworks=cis_ubuntu", nil, "")
 	requireStatus(t, resp, http.StatusOK)
 	entries = readEvidencePackEntries(t, archive)
 	packEval = compliance.FrameworkEvaluation{}
-	if err := json.Unmarshal(entries["frameworks/soc2.json"], &packEval); err != nil {
+	if err := json.Unmarshal(entries["frameworks/cis_ubuntu.json"], &packEval); err != nil {
 		t.Fatalf("decode uncommitted evidence pack evaluation: %v", err)
 	}
-	if got := packsFindControl(t, packEval, "CC7.1").AutomatedSubstatus; got != compliance.FrameworkStatusUnknown {
-		t.Fatalf("evidence pack CC7.1 with uncommitted snapshot = %q, want unknown", got)
+	if got := packsFindControl(t, packEval, "1.9.1").Status; got != compliance.FrameworkStatusUnknown {
+		t.Fatalf("evidence pack 1.9.1 with uncommitted snapshot = %q, want unknown", got)
 	}
 }
 
@@ -875,12 +879,12 @@ func TestEvidencePackRBACMatrix(t *testing.T) {
 	hostsOnly := env.createScopedKey(t, "packs-hosts-only", []string{models.PermHostsRead})
 	resp, _ = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks", nil, hostsOnly)
 	requireStatus(t, resp, http.StatusForbidden)
-	resp, _ = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/soc2", nil, hostsOnly)
+	resp, _ = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu", nil, hostsOnly)
 	requireStatus(t, resp, http.StatusForbidden)
 	complianceOnly := env.createScopedKey(t, "packs-compliance-only-fw", []string{models.PermComplianceRead})
 	resp, _ = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks", nil, complianceOnly)
 	requireStatus(t, resp, http.StatusOK)
-	resp, _ = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/soc2", nil, complianceOnly)
+	resp, _ = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu", nil, complianceOnly)
 	requireStatus(t, resp, http.StatusOK)
 }
 
@@ -998,8 +1002,8 @@ func TestEvidencePackSignedAndUnsigned(t *testing.T) {
 		}
 
 		mergeKey := env.createScopedKey(t, "signed-pack-merge", fullScopes)
-		resp, archive = env.doJSON(http.MethodPost, "/api/v1/compliance/evidence-pack?frameworks=soc2&tag=env=prod", map[string]any{
-			"frameworks": []string{"hipaa"},
+		resp, archive = env.doJSON(http.MethodPost, "/api/v1/compliance/evidence-pack?frameworks=cis_rhel&tag=env=prod", map[string]any{
+			"frameworks": []string{"cis_ubuntu"},
 			"tags":       []string{"env=prod"},
 		}, mergeKey, nil)
 		requireStatus(t, resp, http.StatusOK)
@@ -1007,8 +1011,8 @@ func TestEvidencePackSignedAndUnsigned(t *testing.T) {
 		if err != nil || !merged.Valid || merged.Manifest == nil {
 			t.Fatalf("verify merged pack: err=%v result=%+v", err, merged)
 		}
-		if got := strings.Join(merged.Manifest.Frameworks, ","); got != "hipaa,soc2" {
-			t.Fatalf("merged frameworks = %q, want hipaa,soc2", got)
+		if got := strings.Join(merged.Manifest.Frameworks, ","); got != "cis_rhel,cis_ubuntu" {
+			t.Fatalf("merged frameworks = %q, want cis_rhel,cis_ubuntu", got)
 		}
 		if merged.Manifest.HostCount != 1 {
 			t.Fatalf("merged pack host count = %d, want 1", merged.Manifest.HostCount)
@@ -1034,7 +1038,9 @@ func TestEvidencePackSignedAndUnsigned(t *testing.T) {
 			{name: "malformed json", path: "/api/v1/compliance/evidence-pack", body: []byte("{"), headers: map[string]string{"Content-Type": "application/json"}},
 			{name: "invalid framework body", path: "/api/v1/compliance/evidence-pack", body: []byte(`{"frameworks":["bogus"]}`), headers: map[string]string{"Content-Type": "application/json"}},
 			{name: "invalid tag body", path: "/api/v1/compliance/evidence-pack", body: []byte(`{"tags":["=bad"]}`), headers: map[string]string{"Content-Type": "application/json"}},
-			{name: "invalid framework query", path: "/api/v1/compliance/evidence-pack?frameworks=soc2,bogus", body: nil, headers: nil},
+			{name: "removed framework body", path: "/api/v1/compliance/evidence-pack", body: []byte(`{"frameworks":["soc2"]}`), headers: map[string]string{"Content-Type": "application/json"}},
+			{name: "removed framework query", path: "/api/v1/compliance/evidence-pack?frameworks=hipaa", body: nil, headers: nil},
+			{name: "invalid framework query", path: "/api/v1/compliance/evidence-pack?frameworks=cis_ubuntu,bogus", body: nil, headers: nil},
 			{name: "invalid tag query", path: "/api/v1/compliance/evidence-pack?tag==bad", body: nil, headers: nil},
 		} {
 			resp, _ := env.requestRawWithClient(&http.Client{}, http.MethodPost, tc.path, tc.body, mergeKey, tc.headers)
@@ -1110,7 +1116,7 @@ func TestCompliancePackEmptyTagSkipsFindingLookup(t *testing.T) {
 	seedPacksFinding(t, env.store, models.DefaultWorkspaceID, hostID, "packs-tag-host", "fp-primary-secret", "Primary secret finding marker", models.CategoryExposure, models.SeverityCritical)
 
 	rec.resetFilters()
-	resp, raw := env.rawRequest(http.MethodGet, "/api/v1/compliance/frameworks/soc2?tag=env=missing", nil, "")
+	resp, raw := env.rawRequest(http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu?tag=env=missing", nil, "")
 	requireStatus(t, resp, http.StatusOK)
 	if filters := rec.recordedFilters(); len(filters) != 0 {
 		t.Fatalf("empty tag framework evaluation queried findings: %+v", filters)
@@ -1145,7 +1151,7 @@ func TestCompliancePackEmptyTagSkipsFindingLookup(t *testing.T) {
 	}
 
 	rec.resetFilters()
-	resp = env.request(http.MethodGet, "/api/v1/compliance/frameworks/soc2?tag=env=prod", nil, "", &eval)
+	resp = env.request(http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu?tag=env=prod", nil, "", &eval)
 	requireStatus(t, resp, http.StatusOK)
 	if eval.TotalHosts != 1 {
 		t.Fatalf("prod tag evaluation total_hosts = %d, want 1", eval.TotalHosts)
@@ -1157,7 +1163,7 @@ func TestCompliancePackEmptyTagSkipsFindingLookup(t *testing.T) {
 
 	rec.resetFilters()
 	complianceOnlyKey := env.createScopedKey(t, "packs-no-findings-read", []string{models.PermComplianceRead})
-	resp, _ = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/soc2?tag=env=prod", nil, complianceOnlyKey)
+	resp, _ = env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/cis_ubuntu?tag=env=prod", nil, complianceOnlyKey)
 	requireStatus(t, resp, http.StatusOK)
 	if filters := rec.recordedFilters(); len(filters) != 0 {
 		t.Fatalf("framework evaluation without findings:read queried findings: %+v", filters)

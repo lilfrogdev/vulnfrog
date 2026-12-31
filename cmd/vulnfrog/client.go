@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -61,69 +60,10 @@ type ListEnrollmentTokensResponse = apitypes.ListEnrollmentTokensResponse
 type AuthPrincipal = apitypes.AuthPrincipal
 type AuthMeResponse = apitypes.AuthMeResponse
 type ErrorResponse = apitypes.ErrorResponse
-type optionalInt struct {
-	Set   bool
-	Value *int
-}
-
-func (o optionalInt) MarshalJSON() ([]byte, error) { return json.Marshal(o.Value) }
-
-type AlertChannelUpsertRequest struct {
-	ID              string                    `json:"id,omitempty"`
-	Name            string                    `json:"name,omitempty"`
-	Type            string                    `json:"type,omitempty"`
-	Enabled         *bool                     `json:"enabled,omitempty"`
-	MinSeverity     *string                   `json:"min_severity,omitempty"`
-	HostTags        *map[string]string        `json:"host_tags,omitempty"`
-	Categories      *[]models.FindingCategory `json:"categories,omitempty"`
-	CooldownMinutes optionalInt               `json:"cooldown_minutes,omitzero"`
-	TimeoutSeconds  *int                      `json:"timeout_seconds,omitempty"`
-	PayloadMode     *string                   `json:"payload_mode,omitempty"`
-	Config          map[string]string         `json:"config,omitempty"`
-}
-type TestResultResponse = apitypes.TestResultResponse
-type WakeupUpsertRequest struct {
-	ID              string                    `json:"id,omitempty"`
-	Name            string                    `json:"name"`
-	TargetType      string                    `json:"target_type"`
-	Enabled         *bool                     `json:"enabled,omitempty"`
-	MinSeverity     string                    `json:"min_severity"`
-	HostTags        *map[string]string        `json:"host_tags,omitempty"`
-	Categories      *[]models.FindingCategory `json:"categories,omitempty"`
-	TimeoutSeconds  *int                      `json:"timeout_seconds,omitempty"`
-	PayloadMode     *string                   `json:"payload_mode,omitempty"`
-	Events          []string                  `json:"events,omitempty"`
-	CooldownMinutes *int                      `json:"cooldown_minutes,omitempty"`
-	MaxPerHour      *int                      `json:"max_per_hour,omitempty"`
-	IncludeMCPToken bool                      `json:"include_mcp_token"`
-	RepeatMode      string                    `json:"repeat_mode,omitempty"`
-	Config          map[string]string         `json:"config,omitempty"`
-}
-type WakeupUpdateRequest struct {
-	Name            *string                   `json:"name,omitempty"`
-	TargetType      *string                   `json:"target_type,omitempty"`
-	Enabled         *bool                     `json:"enabled,omitempty"`
-	MinSeverity     *string                   `json:"min_severity,omitempty"`
-	HostTags        *map[string]string        `json:"host_tags,omitempty"`
-	Categories      *[]models.FindingCategory `json:"categories,omitempty"`
-	TimeoutSeconds  *int                      `json:"timeout_seconds,omitempty"`
-	PayloadMode     *string                   `json:"payload_mode,omitempty"`
-	Events          *[]string                 `json:"events,omitempty"`
-	CooldownMinutes *int                      `json:"cooldown_minutes,omitempty"`
-	MaxPerHour      *int                      `json:"max_per_hour,omitempty"`
-	IncludeMCPToken *bool                     `json:"include_mcp_token,omitempty"`
-	RepeatMode      *string                   `json:"repeat_mode,omitempty"`
-	Config          map[string]string         `json:"config,omitempty"`
-}
 type StormPolicyPatch = config.DeclarativeStormPolicy
 type ScanGatePolicyPatch = config.DeclarativeScanGatePolicy
 type SLAPolicyPatch = config.DeclarativeSLAPolicy
 type PolicyUpdateRequest = config.DeclarativePolicy
-type WakeupTestResponse struct {
-	OK    bool                `json:"ok"`
-	Event *models.WakeupEvent `json:"event,omitempty"`
-	Error string              `json:"error,omitempty"`
-}
 type DeviceAuthResponse struct {
 	DeviceCode              string `json:"device_code"`
 	UserCode                string `json:"user_code"`
@@ -1136,57 +1076,6 @@ func (c *hubClient) ApprovePairing(ctx context.Context, code, workspace string) 
 func (c *hubClient) RejectPairing(ctx context.Context, code string) (models.HostPairing, error) {
 	return doKeyed[models.HostPairing](c, ctx, http.MethodPost, "/api/v1/pairings/"+url.PathEscape(code)+"/reject", "pairing", struct{}{})
 }
-func (c *hubClient) ListAlertChannels(ctx context.Context) ([]models.AlertChannel, error) {
-	return getListParams[models.AlertChannel](c, ctx, "/api/v1/alert-channels", "channels", nil)
-}
-func (c *hubClient) UpsertAlertChannel(ctx context.Context, req AlertChannelUpsertRequest) (models.AlertChannel, error) {
-	return doKeyed[models.AlertChannel](c, ctx, http.MethodPost, "/api/v1/alert-channels", "channel", req)
-}
-func (c *hubClient) upsertAlertChannelWithStatus(ctx context.Context, req AlertChannelUpsertRequest) (models.AlertChannel, bool, error) {
-	data, err := c.do(ctx, http.MethodPost, "/api/v1/alert-channels", nil, req, "")
-	if err != nil {
-		return models.AlertChannel{}, false, err
-	}
-	var out struct {
-		Channel   models.AlertChannel `json:"channel"`
-		Unchanged bool                `json:"unchanged"`
-	}
-	if err := json.Unmarshal(data, &out); err != nil {
-		return models.AlertChannel{}, false, err
-	}
-	return out.Channel, out.Unchanged, nil
-}
-func (c *hubClient) DeleteAlertChannel(ctx context.Context, id string) error {
-	return delPath(c, ctx, "/api/v1/alert-channels/"+url.PathEscape(id))
-}
-func (c *hubClient) TestAlertChannel(ctx context.Context, id string) (TestResultResponse, error) {
-	return postInto[TestResultResponse](c, ctx, "/api/v1/alert-channels/"+url.PathEscape(id)+"/test", struct{}{})
-}
-func (c *hubClient) ListAlertEvents(ctx context.Context, limit int) ([]models.AlertEvent, error) {
-	params := url.Values{}
-	setPositiveInt(params, "limit", limit)
-	return getListParams[models.AlertEvent](c, ctx, "/api/v1/alert-events", "events", params)
-}
-func (c *hubClient) ListWakeups(ctx context.Context) ([]models.AgentWakeup, error) {
-	return getListParams[models.AgentWakeup](c, ctx, "/api/v1/wakeups", "wakeups", nil)
-}
-func (c *hubClient) UpsertWakeup(ctx context.Context, req WakeupUpsertRequest) (models.AgentWakeup, error) {
-	return doKeyed[models.AgentWakeup](c, ctx, http.MethodPost, "/api/v1/wakeups", "wakeup", req)
-}
-func (c *hubClient) UpdateWakeup(ctx context.Context, id string, req WakeupUpdateRequest) (models.AgentWakeup, error) {
-	return doKeyed[models.AgentWakeup](c, ctx, http.MethodPut, "/api/v1/wakeups/"+url.PathEscape(id), "wakeup", req)
-}
-func (c *hubClient) DeleteWakeup(ctx context.Context, id string) error {
-	return delPath(c, ctx, "/api/v1/wakeups/"+url.PathEscape(id))
-}
-func (c *hubClient) TestWakeup(ctx context.Context, id string) (WakeupTestResponse, error) {
-	return postInto[WakeupTestResponse](c, ctx, "/api/v1/wakeups/"+url.PathEscape(id)+"/test", struct{}{})
-}
-func (c *hubClient) ListWakeupEvents(ctx context.Context, limit int) ([]models.WakeupEvent, error) {
-	params := url.Values{}
-	setPositiveInt(params, "limit", limit)
-	return getListParams[models.WakeupEvent](c, ctx, "/api/v1/wakeups/events", "events", params)
-}
 func (c *hubClient) ResolveHostID(ctx context.Context, hostRef string) (string, error) {
 	ref := strings.TrimSpace(hostRef)
 	if ref == "" {
@@ -1645,21 +1534,6 @@ func sanitizeExportURL(raw string) string {
 	u.User, u.RawQuery, u.ForceQuery, u.Fragment = nil, "", false, ""
 	return u.String()
 }
-func exportConfig(cfg map[string]string, keys []string) map[string]string {
-	out := map[string]string{}
-	for _, k := range keys {
-		v, ok := cfg[k]
-		if !ok || config.IsDeclarativeSecretKey(k) || config.IsDeclarativeMasked(v) {
-			continue
-		}
-		if !exportURLKeys[k] {
-			out[k] = v
-		} else if s := sanitizeExportURL(v); s != "" {
-			out[k] = s
-		}
-	}
-	return out
-}
 func jsonOut[T any](in any) (out T) {
 	raw, _ := json.Marshal(in)
 	_ = json.Unmarshal(raw, &out)
@@ -1676,14 +1550,13 @@ func declPolicyFromModel(p models.Policy) *config.DeclarativePolicy {
 	}
 	return out
 }
-func declChannelFromModel(ch models.AlertChannel) config.DeclarativeAlertChannel {
-	out := jsonOut[config.DeclarativeAlertChannel](ch)
-	out.Workspace, out.Config = ch.WorkspaceID, exportConfig(ch.Config, alertExportKeys[strings.ToLower(string(ch.Type))])
-	return out
-}
-func declWakeupFromModel(wk models.AgentWakeup) config.DeclarativeWakeup {
-	out := jsonOut[config.DeclarativeWakeup](wk)
-	out.Workspace, out.Config = wk.WorkspaceID, exportConfig(wk.Config, wakeupExportKeys[strings.ToLower(string(wk.TargetType))])
+func declWebhooksFromModels(wsID string, list []models.Webhook) []config.DeclarativeWebhook {
+	out := make([]config.DeclarativeWebhook, 0, len(list))
+	for _, wh := range list {
+		d := config.ExportDeclarativeWebhook(wh)
+		d.Workspace = wsID
+		out = append(out, d)
+	}
 	return out
 }
 func declRolesFromModels(wsID string, roles []models.WorkspaceRole) []config.DeclarativeRole {
@@ -1708,63 +1581,14 @@ type httpDeclarativeStore struct {
 	ws                map[string]models.WorkspaceSummary
 	existed, failedWS map[string]bool
 	roles             map[string][]models.WorkspaceRole
-	chans             map[string][]models.AlertChannel
-	wakeups           map[string][]models.AgentWakeup
+	webhooks          map[string][]models.Webhook
 	policies          map[string]*config.DeclarativePolicy
-	preserved         map[string]map[string]bool
 	prepareErr        error
 }
 
 func newHTTPDeclarativeStore(c *hubClient, dryRun bool) *httpDeclarativeStore {
 	return &httpDeclarativeStore{c: c, dryRun: dryRun, existed: map[string]bool{}, failedWS: map[string]bool{}, roles: map[string][]models.WorkspaceRole{},
-		chans: map[string][]models.AlertChannel{}, wakeups: map[string][]models.AgentWakeup{}, policies: map[string]*config.DeclarativePolicy{}, preserved: map[string]map[string]bool{}}
-}
-func blankMaskedSecrets(cfg map[string]string) map[string]string {
-	out := maps.Clone(cfg)
-	for k, v := range out {
-		if config.IsDeclarativeSecretKey(k) && config.IsDeclarativeMasked(v) {
-			out[k] = ""
-		}
-	}
-	return out
-}
-func (s *httpDeclarativeStore) preserveConfig(key string, raw, existing map[string]string) {
-	out := map[string]bool{}
-	for _, k := range strings.Fields("routing_key secret bot_token password auth_header webhook_url token bearer_token webhook_secret") {
-		if config.IsDeclarativeUnresolvedEnv(raw[k]) {
-			continue
-		}
-		masked := config.IsDeclarativeMasked(raw[k])
-		out[k] = raw[k] == "" || masked
-		if _, ok := existing[k]; ok && masked {
-			raw[k] = ""
-		}
-	}
-	s.preserved[key] = out
-}
-func configsMatch(incoming, existing map[string]string) bool {
-	out := map[string]string{}
-	maps.Copy(out, existing)
-	for k, v := range incoming {
-		if !config.IsDeclarativeMasked(v) && !(exportURLKeys[k] && v != "" && existing[k] != "" && v == sanitizeExportURL(existing[k])) {
-			out[k] = v
-		}
-	}
-	return maps.Equal(existing, out)
-}
-func alertChannelEqual(e, d models.AlertChannel, desired map[string]string) bool {
-	orig := e.Config
-	e.ID, e.WorkspaceID, e.CreatedAt, e.UpdatedAt, e.Config = "", "", time.Time{}, time.Time{}, nil
-	d.ID, d.WorkspaceID, d.CreatedAt, d.UpdatedAt, d.Config = "", "", time.Time{}, time.Time{}, nil
-	return reflect.DeepEqual(e, d) && configsMatch(desired, orig)
-}
-func wakeupEqual(e, d models.AgentWakeup, desired map[string]string) bool {
-	orig := e.Config
-	e.ID, e.WorkspaceID, e.CreatedAt, e.UpdatedAt, e.Config = "", "", time.Time{}, time.Time{}, nil
-	d.ID, d.WorkspaceID, d.CreatedAt, d.UpdatedAt, d.Config = "", "", time.Time{}, time.Time{}, nil
-	e.DelegatedByType, e.DelegatedByUserID, e.DelegatedByKeyID, e.DelegatedPerms = "", "", "", nil
-	d.DelegatedByType, d.DelegatedByUserID, d.DelegatedByKeyID, d.DelegatedPerms = "", "", "", nil
-	return reflect.DeepEqual(e, d) && configsMatch(desired, orig)
+		webhooks: map[string][]models.Webhook{}, policies: map[string]*config.DeclarativePolicy{}}
 }
 func policiesEqual(a, b models.Policy) bool {
 	a.UpdatedAt, b.UpdatedAt = time.Time{}, time.Time{}
@@ -1955,68 +1779,40 @@ func (s *httpDeclarativeStore) UpdateWorkspaceRole(ctx context.Context, r models
 		return ignoreFirst(s.c.withWorkspace(r.WorkspaceID).UpdateRole(ctx, r.ID, nil, &r.Description, &perms))
 	})
 }
-func (s *httpDeclarativeStore) ListAlertChannels(ctx context.Context, wsID string) ([]models.AlertChannel, error) {
-	return loadList(ctx, s, wsID, s.chans, func(id string) ([]models.AlertChannel, error) { return s.c.withWorkspace(id).ListAlertChannels(ctx) }, func(ch *models.AlertChannel) { ch.Config = blankMaskedSecrets(ch.Config) })
-}
-func (s *httpDeclarativeStore) UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error {
-	ws, name := ch.WorkspaceID, ch.Name
-	if s.failedWS[ws] {
-		return s.record("alert_channel", "failed", ws, name, errWorkspaceFailed)
-	}
-	existing := findBy(s.chans[ws], name, func(c models.AlertChannel) string { return c.Name })
-	var existingCfg map[string]string
-	if existing != nil {
-		existingCfg = existing.Config
-	}
-	desired := s.outgoingConfig("alert_channel\x00"+ws+"\x00"+strings.ToLower(strings.TrimSpace(name)), ch.Config, existingCfg)
-	if existing != nil && alertChannelEqual(*existing, ch, desired) {
-		return s.record("alert_channel", "unchanged", ws, name, nil)
-	}
-	action := map[bool]string{true: "created", false: "updated"}[existing == nil]
-	if s.dryRun {
-		return s.record("alert_channel", action, ws, name, nil)
-	}
-	enabled, minSev, mode := ch.Enabled, string(ch.MinSeverity), ch.RouteOptions.PayloadMode
-	req := AlertChannelUpsertRequest{Name: name, Type: string(ch.Type), Enabled: &enabled, MinSeverity: &minSev, HostTags: &ch.RouteOptions.HostTags, Categories: &ch.RouteOptions.Categories, CooldownMinutes: optionalInt{Set: true, Value: ch.CooldownMinutes}, TimeoutSeconds: ch.RouteOptions.TimeoutSeconds, PayloadMode: &mode, Config: desired}
-	if existing != nil {
-		req.ID = existing.ID
-	}
-	_, unchanged, err := s.c.withWorkspace(ws).upsertAlertChannelWithStatus(ctx, req)
-	if err != nil {
-		return s.record("alert_channel", "failed", ws, name, err)
-	}
-	if unchanged {
-		action = "unchanged"
-	}
-	return s.record("alert_channel", action, ws, name, nil)
-}
-func (s *httpDeclarativeStore) ListAgentWakeups(ctx context.Context, wsID string) ([]models.AgentWakeup, error) {
-	return loadList(ctx, s, wsID, s.wakeups, func(id string) ([]models.AgentWakeup, error) { return s.c.withWorkspace(id).ListWakeups(ctx) }, func(wk *models.AgentWakeup) { wk.Config = blankMaskedSecrets(wk.Config) })
-}
-func (s *httpDeclarativeStore) UpsertAgentWakeup(ctx context.Context, w models.AgentWakeup) error {
-	ws, name := w.WorkspaceID, w.Name
-	existing := findBy(s.wakeups[ws], name, func(v models.AgentWakeup) string { return v.Name })
-	var existingCfg map[string]string
-	if existing != nil {
-		existingCfg = existing.Config
-	}
-	desired := s.outgoingConfig("wakeup\x00"+ws+"\x00"+strings.ToLower(strings.TrimSpace(name)), w.Config, existingCfg)
-	same := existing != nil && wakeupEqual(*existing, w, desired)
-	return s.upsert("wakeup", ws, name, existing != nil, same, func() error {
-		enabled, minSev, cooldown, maxPer, include, mode := w.Enabled, string(w.MinSeverity), w.CooldownMinutes, w.MaxPerHour, w.IncludeMCPToken, w.RouteOptions.PayloadMode
-		req := WakeupUpsertRequest{Name: name, TargetType: string(w.TargetType), Enabled: &enabled, MinSeverity: minSev, HostTags: &w.RouteOptions.HostTags, Categories: &w.RouteOptions.Categories, CooldownMinutes: &cooldown, MaxPerHour: &maxPer, IncludeMCPToken: include, RepeatMode: w.RepeatMode, Events: w.Events, TimeoutSeconds: w.RouteOptions.TimeoutSeconds, PayloadMode: &mode, Config: desired}
-		if existing != nil {
-			req.ID = existing.ID
+func (s *httpDeclarativeStore) ListWebhooks(ctx context.Context, wsID string) ([]models.Webhook, error) {
+	return loadList(ctx, s, wsID, s.webhooks, func(id string) ([]models.Webhook, error) {
+		list, err := s.c.withWorkspace(id).ListWebhooks(ctx)
+		if err != nil {
+			return nil, err
 		}
-		return ignoreFirst(s.c.withWorkspace(ws).UpsertWakeup(ctx, req))
-	})
+		for i := range list {
+			list[i] = declarativeExistingWebhook(list[i])
+		}
+		return list, nil
+	}, func(*models.Webhook) {})
 }
-func (s *httpDeclarativeStore) outgoingConfig(rk string, cfg, existing map[string]string) map[string]string {
-	out := maps.Clone(cfg)
-	maps.DeleteFunc(out, func(k, v string) bool {
-		return s.preserved[rk][k] || (exportURLKeys[k] && v != "" && existing[k] != "" && v == sanitizeExportURL(existing[k]))
+func (s *httpDeclarativeStore) UpsertWebhook(ctx context.Context, wh models.Webhook) error {
+	ws, name := wh.WorkspaceID, wh.Name
+	if s.failedWS[ws] {
+		return s.record("webhook", "failed", ws, name, errWorkspaceFailed)
+	}
+	if _, err := s.ListWebhooks(ctx, ws); err != nil {
+		return s.record("webhook", "failed", ws, name, err)
+	}
+	existing := findBy(s.webhooks[ws], name, func(v models.Webhook) string { return v.Name })
+	same := existing != nil && webhookEqualForDeclarative(*existing, wh)
+	return s.upsert("webhook", ws, name, existing != nil, same, func() error {
+		updated, err := s.c.withWorkspace(ws).UpsertWebhook(ctx, wh)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			*existing = declarativeExistingWebhook(updated)
+		} else {
+			s.webhooks[ws] = append(s.webhooks[ws], declarativeExistingWebhook(updated))
+		}
+		return nil
 	})
-	return out
 }
 func (s *httpDeclarativeStore) declWSID(ws config.DeclarativeWorkspace) (string, string) {
 	id, slug := strings.TrimSpace(ws.ID), strings.TrimSpace(ws.Slug)
@@ -2032,13 +1828,6 @@ func (s *httpDeclarativeStore) declWSID(ws config.DeclarativeWorkspace) (string,
 	}
 	return id, name
 }
-func existingConfig[T any](list []T, name string, pick func(T) (string, map[string]string)) map[string]string {
-	if e := findBy(list, name, func(v T) string { n, _ := pick(v); return n }); e != nil {
-		_, cfg := pick(*e)
-		return cfg
-	}
-	return nil
-}
 func (s *httpDeclarativeStore) prepare(ctx context.Context, decl *config.DeclarativeConfig) {
 	if err := s.loadWS(ctx); err != nil {
 		s.prepareErr = err
@@ -2051,7 +1840,6 @@ func (s *httpDeclarativeStore) prepare(ctx context.Context, decl *config.Declara
 			liveNames[strings.ToLower(strings.TrimSpace(w.Name))] = w.ID
 		}
 	}
-	declAliases := maps.Clone(s.ws)
 	for _, ws := range decl.Workspaces {
 		id, name := s.declWSID(ws)
 		if id == "" {
@@ -2068,38 +1856,7 @@ func (s *httpDeclarativeStore) prepare(ctx context.Context, decl *config.Declara
 				return
 			}
 		}
-		aliases := []string{id, strings.TrimSpace(ws.Slug), strings.TrimPrefix(strings.ToLower(id), "ws_"), strings.TrimSpace(name)}
-		if slug := strings.ToLower(strings.TrimSpace(ws.Slug)); slug != "" {
-			aliases = append(aliases, "ws_"+slug)
-		}
-		for _, alias := range aliases {
-			if k := strings.ToLower(strings.TrimSpace(alias)); k != "" {
-				declAliases[k] = models.WorkspaceSummary{ID: id, Name: name}
-			}
-		}
-	}
-	wsRef := func(ref string) string {
-		ref = strings.ToLower(strings.TrimSpace(ref))
-		if w, ok := declAliases[ref]; ok {
-			return w.ID
-		}
-		return "ws_" + ref
-	}
-	for i := range decl.AlertChannels {
-		c := &decl.AlertChannels[i]
-		ws := wsRef(c.Workspace)
-		list, _ := s.ListAlertChannels(ctx, ws)
-		s.preserveConfig("alert_channel\x00"+ws+"\x00"+strings.ToLower(strings.TrimSpace(c.Name)), c.Config, existingConfig(list, c.Name, func(v models.AlertChannel) (string, map[string]string) { return v.Name, v.Config }))
-	}
-	for i := range decl.Wakeups {
-		w := &decl.Wakeups[i]
-		ws := wsRef(w.Workspace)
-		list, _ := s.ListAgentWakeups(ctx, ws)
-		s.preserveConfig("wakeup\x00"+ws+"\x00"+strings.ToLower(strings.TrimSpace(w.Name)), w.Config, existingConfig(list, w.Name, func(v models.AgentWakeup) (string, map[string]string) { return v.Name, v.Config }))
 	}
 }
 
-var alertExportKeys = map[string][]string{"discord": {}, "slack": {}, "telegram": {"chat_id", "api_base"}, "pagerduty": {"endpoint"}, "email": {"smtp_host", "smtp_port", "from", "to", "username", "require_starttls"}, "webhook": {"url"}}
-var wakeupExportKeys = map[string][]string{"openclaw": {"url", "agent_id", "wake_mode", "endpoint_mode", "deliver", "prompt_template"}, "hermes": {"url", "prompt_template"}, "agent_webhook": {"url", "prompt_template"}}
-var exportURLKeys = map[string]bool{"url": true, "api_base": true, "endpoint": true}
 var errWorkspaceFailed = errors.New("workspace creation failed")

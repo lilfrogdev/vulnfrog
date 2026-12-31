@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/netip"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -78,15 +76,6 @@ func ValidateRouteOptions(opts *models.RouteOptions) error {
 	}
 	opts.HostTags, opts.Categories, opts.PayloadMode = hostTags, categories, mode
 	return nil
-}
-func validateCompactRoute(opts *models.RouteOptions, allowed bool, msg string) error {
-	return firstErr(ValidateRouteOptions(opts), condErr(opts != nil && opts.PayloadMode == PayloadModeCompact && !allowed, errors.New(msg)))
-}
-func ValidateAlertRouteOptions(chType models.AlertChannelType, opts *models.RouteOptions) error {
-	return validateCompactRoute(opts, chType == models.AlertChannelWebhook, "payload_mode compact is only supported for webhook alert channels")
-}
-func ValidateWakeupRouteOptions(targetType models.WakeupTargetType, opts *models.RouteOptions) error {
-	return validateCompactRoute(opts, targetType == models.WakeupTargetAgentWebhook, "payload_mode compact is only supported for agent_webhook wakeups")
 }
 func validateIntRange(name string, v *int, minV, maxV int) error {
 	return condErr(v != nil && (*v < minV || *v > maxV), fmt.Errorf("notification: %s must be between %d and %d", name, minV, maxV))
@@ -275,22 +264,6 @@ func ValidateScanGatePolicyWithOptions(sg *models.ScanGatePolicy, now time.Time,
 		out = append(out, validated)
 	}
 	return &models.ScanGatePolicy{FailOn: failOn, FailOnKEV: sg.FailOnKEV, FailOnUnknown: sg.FailOnUnknown, Exceptions: out}, nil
-}
-func ValidateWakeupOpenClawMCPToken(targetType models.WakeupTargetType, includeMCPToken bool) error {
-	return condErr(targetType == models.WakeupTargetOpenClaw && includeMCPToken, errors.New("wakeup: openclaw targets do not support include_mcp_token; configure a dedicated workspace API key instead"))
-}
-func ValidateWakeupTokenDeliveryURL(raw string) error {
-	const msg = "wakeup: token-bearing wakeups require an HTTPS target URL"
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Hostname() == "" {
-		return errors.New(msg)
-	}
-	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	addr, perr := netip.ParseAddr(h)
-	if strings.EqualFold(u.Scheme, "https") || (strings.EqualFold(u.Scheme, "http") && (h == "localhost" || (perr == nil && addr.IsLoopback()))) {
-		return nil
-	}
-	return errors.New(msg)
 }
 func ValidatePolicyOptions(opts *models.PolicyOptions, now time.Time) error {
 	if opts == nil {

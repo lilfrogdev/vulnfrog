@@ -2,9 +2,9 @@
 
 What Vulnfrog collects, how it turns snapshots into attack paths and detections, and
 how it maps the result to NIST SP 800-53 Rev 5, FedRAMP readiness and ConMon,
-STIG, `fapolicyd`, seven multi-framework compliance packs, signed Continuous
-Evidence Packs, owned risk acceptance and OpenVEX, and CNSA 2.0 transition
-visibility.
+STIG, `fapolicyd`, CIS Linux benchmarks with crosswalk control tags, signed
+Continuous Evidence Packs, owned risk acceptance and OpenVEX, and CNSA 2.0
+transition visibility.
 
 ## Contents
 
@@ -71,7 +71,7 @@ evidence stays open while that collector's structured report is non-authoritativ
 an `unavailable` collector never resolves a finding and never emits a bogus removal
 drift event, so one failed collector cannot silently clear prior risk.
 
-Snapshots from v0.22.0+ agents carry canonical `present` / `absent` / `unknown`
+Snapshots from v0.23.0+ agents carry canonical `present` / `absent` / `unknown`
 resource observations with structured reason codes under the unified Evidence
 Coverage Contract (evidence schema v2, observation schema v1). Collector
 authority is strict on raw `collector_reports`: a missing raw report, non-complete
@@ -469,8 +469,8 @@ server:
   above it.
 - `kev_promoted` fires when a CVE is newly added to CISA KEV after a prior
   evaluation.
-- Both events can drive alert channels and agent wakeups (see
-  [OPERATIONS.md](OPERATIONS.md#alerts-and-agent-wakeups)).
+- Both events can trigger signed webhooks and workspace pull events (see
+  [OPERATIONS.md](OPERATIONS.md#signed-webhooks-and-outbound-delivery)).
 
 Trigger a refresh on demand:
 
@@ -660,20 +660,23 @@ SP 800-53 Rev 5 controls, applying these ConMon remediation SLAs, and exporting
 OSCAL 1.1.2 and POA&M artifacts. It does not confer FedRAMP authorization or
 certification; an agency's authorizing official makes that determination.
 
-**Multi-framework compliance packs.** Seven additional catalogs ship in
-`internal/compliance`: `cis_ubuntu` (CIS Ubuntu Linux 24.04), `cis_rhel` (CIS
-Red Hat Enterprise Linux 9), `cis_debian` (CIS Debian Linux 12), `soc2` (SOC 2
-Trust Services Criteria), `iso27001` (ISO/IEC 27001:2022), `pci_dss_v4` (PCI DSS
-v4.0.1), and `hipaa` (HIPAA Security Rule Technical Safeguards). Every control
-is classified honestly as `automated`, `partial`, or `manual`; partial and manual
-controls carry explicit guidance and are never silently reported as passed.
-Manual controls are counted separately, and automated pass rates exclude controls
-that require human evidence. Manage them with:
+**CIS Linux benchmarks and NIST crosswalks.** Three CIS Linux catalogs ship
+in `internal/compliance`: `cis_ubuntu` (CIS Ubuntu Linux 24.04), `cis_rhel` (CIS
+Red Hat Enterprise Linux 9), and `cis_debian` (CIS Debian Linux 12). Every
+control is classified honestly as `automated`, `partial`, or `manual`; partial
+and manual controls carry explicit guidance and are never silently reported as
+passed. Manual controls are counted separately, and automated pass rates
+exclude controls that require human evidence. The 19 tracked NIST SP 800-53
+Rev 5 controls carry crosswalk tags for SOC 2, ISO/IEC 27001, PCI DSS v4, and
+HIPAA mappings (`compliance.ControlCrosswalks`); these are control mapping tags
+on NIST controls, not separate compliance packs or certifications. `v0.23.0`
+removed the thin organization-specific catalogs in favor of these crosswalks.
+Manage them with:
 
 ```bash
 vulnfrog compliance frameworks
-vulnfrog compliance evaluate --framework soc2 --tag env=prod
-vulnfrog compliance evidence-pack --out evidence.tar.gz --frameworks soc2,iso27001
+vulnfrog compliance evaluate --framework cis_ubuntu --tag env=prod
+vulnfrog compliance evidence-pack --out evidence.tar.gz --frameworks cis_ubuntu,cis_rhel
 vulnfrog compliance verify-pack evidence.tar.gz --pubkey signing.pub.pem
 ```
 
@@ -751,6 +754,11 @@ case without creating a proof; only the reconciler writes verified closure. See
   and strict `expected_case_version`; links record `commit`, `pull_request`, or
   `deployment` changes with `proposed` or `deployed` phase. Deploying a change
   advances the host's evidence epoch and freezes the verification baseline.
+- **Generic case external links.** `GET/POST/DELETE /api/v1/cases/{id}/links`
+  (CLI `vulnfrog cases links list|add|delete`) attach external ticket URLs,
+  external IDs, provider labels, and statuses from any external Jira, Linear,
+  GitHub, ServiceNow, n8n, or SOAR bridge without vendor adapters in core.
+  Reads require `findings:read`; writes require `cases:link_change`.
 - **Fresh post-change verification.** A deployed change verifies only when the
   snapshot is for the same workspace and host, latest and analyzed, from a newer
   `host_revision` with the matching evidence epoch; case membership still
@@ -776,19 +784,19 @@ case without creating a proof; only the reconciler writes verified closure. See
   `vulnfrog://cases/{case_id}/proofs`; verified closure rows in POA&M and OSCAL
   exports are opt-in with `include_verified=true` and require both
   `compliance:export` and `findings:read`.
-- **Maintenance windows and alert lifecycle.** Workspace-scoped maintenance
-  windows (scope `workspace`, `host`, or `tags`, maximum 30 days) suppress new
-  alert triggers and wakeup dispatches while never suppressing resolve
-  notifications or governance/proof delivery. PagerDuty channels receive
-  episode-scoped `trigger`, `acknowledge`, and `resolve` events with a
-  deterministic dedup key per workspace, channel, case, and episode. Durable
-  per-channel and per-wakeup storm counters pause further triggers for a
-  configurable pause (default 15 minutes) when a burst reaches a configurable
-  threshold (default 20 case opens in 60 seconds; the 20th opening and
-  subsequent triggers are suppressed). Workspace `policy.storm` overrides
-  `window_seconds`, `threshold`, and `pause_seconds` (`10..3600`, `2..1000`,
-  `30..86400`). Pause state survives restarts, and storm pausing never blocks
-  resolve events or governance/proof delivery.
+- **Maintenance windows and case lifecycle webhooks.** Workspace-scoped
+  maintenance windows (scope `workspace`, `host`, or `tags`, maximum 30 days)
+  suppress new webhook triggers while never suppressing resolve notifications
+  or governance/proof delivery. Unified signed webhooks receive case lifecycle
+  events (`case.opened`, `case.acknowledged`, `case.verified`, `case.resolved`,
+  `case.reopened`) with a delivery ID per event. Durable per-webhook storm
+  counters pause further triggers for a configurable pause (default 15
+  minutes) when a burst reaches a configurable threshold (default 20 case opens
+  in 60 seconds; the 20th opening and subsequent triggers are suppressed).
+  Workspace `policy.storm` overrides `window_seconds`, `threshold`, and
+  `pause_seconds` (`10..3600`, `2..1000`, `30..86400`). Pause state survives
+  restarts, and storm pausing never blocks resolve events or governance/proof
+  delivery.
 
 ## Risk acceptance and OpenVEX
 
@@ -833,7 +841,7 @@ vulnfrog risk vex import --file workspace.openvex.json --owner security@example.
   fail-closed and mutates nothing.
 - **Distinct from release VEX.** Workspace OpenVEX is separate from the release
   supply-chain `security/vex.json` used by `scripts/generate-vex.sh`. Release
-  `security/vex.json` has 0 statements in `v0.22.0`, so no release
+  `security/vex.json` has 0 statements in `v0.23.0`, so no release
   `.openvex.json` asset is emitted. Workspace export/import is an operator
   workflow and never changes release artifacts.
 
@@ -1037,12 +1045,12 @@ Corresponding MCP tools include `assess_cve`, `list_findings`, `get_host_detail`
 `query_security_logs`, `query_audit_log`, `get_fim_status`, `get_runtime_summary`,
 and `query_runtime_events`. See [SKILL.md](../SKILL.md) for the full agent workflow.
 
-### MCP resources and case-scoped wakeups
+### MCP resources and case-scoped webhook MCP tokens
 
 The MCP server exposes resources over both legacy streamable HTTP
 (`2025-03-26`) and modern (`2026-07-28`) protocol versions through
 `resources/list`, `resources/templates/list`, and `resources/read`, while
-preserving the 38-tool MCP surface:
+preserving the 36-tool MCP surface:
 
 | Resource | Use |
 | --- | --- |
@@ -1062,24 +1070,25 @@ supplied. `detail=full` returns complete records. See
 [remediation/cases-and-verified-remediation.md](remediation/cases-and-verified-remediation.md)
 for full resource, projection, and export rules.
 
-Case-scoped wakeup MCP credentials (`vfo_` prefix) are short-lived and read-only.
-Default and maximum TTL is 15 minutes, they are non-refreshable (no refresh token
-or refresh expiry), and they carry no scopes or independent permissions; access
-is only through the bound case. Minting requires an active case, a live wakeup
-with token delegation enabled, a target resource, and a valid delegator, checked
-atomically. Access is restricted to `vulnfrog://cases/{case_id}` and
+Case-scoped webhook MCP credentials (`vfo_` prefix) are short-lived and
+read-only. Default and maximum TTL is 15 minutes, they are non-refreshable (no
+refresh token or refresh expiry), and they carry no scopes or independent
+permissions; access is only through the bound case. A unified signed webhook
+mints one when `include_mcp_token: true` is set, which requires an HTTPS
+destination URL. Minting requires an active case, a live webhook with token
+delegation enabled, a target resource, and a valid delegator, checked atomically.
+Access is restricted to `vulnfrog://cases/{case_id}` and
 `vulnfrog://cases/{case_id}/evidence`; every `tools/call` request is denied, as
 are `vulnfrog://cases/{case_id}/proofs` and any resource outside the bound case.
 The token cannot switch workspaces through `X-Workspace-ID` or `?workspace=`.
-Closing or detaching a case, moving its host, modifying the wakeup, or losing
+Closing or detaching a case, moving its host, modifying the webhook, or losing
 delegation permissions invalidates the token immediately.
 
 The token is delivered only out-of-band in the `X-Vulnfrog-MCP-Token` request
-header and is never placed in the webhook body, prompt, stored wakeup event, or
-delivery outbox payload; outbox retries remint a fresh token. OpenClaw cannot
-accept out-of-band token headers, so `include_mcp_token=true` with an OpenClaw
-wakeup is rejected at validation and delivery; use Hermes or `agent_webhook` for
-token-bearing wakeups. Prompt rendering accepts only the trusted
-server-controlled placeholders `{{case_id}}`, `{{resource_uri}}`, `{{severity}}`,
-`{{event}}`, `{{workspace_id}}`, and `{{mcp_resource}}`; host/finding-controlled
-values and legacy unsafe prompts fall back to a safe static default.
+header and is never placed in the webhook body, prompt, stored delivery record,
+or delivery outbox payload; outbox retries remint a fresh token. Plaintext HTTP
+destinations are rejected for token-bearing webhooks, and test deliveries never
+mint a token. Prompt rendering accepts only the trusted server-controlled
+placeholders `{{case_id}}`, `{{resource_uri}}`, `{{severity}}`, `{{event}}`,
+`{{workspace_id}}`, and `{{mcp_resource}}`; host/finding-controlled values and
+legacy unsafe prompts fall back to a safe static default.

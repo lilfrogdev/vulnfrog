@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/alerts"
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -24,7 +23,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
-	"github.com/lilfrogdev/vulnfrog/internal/wakeups"
 )
 
 func newAdvisoryLoopServer(t *testing.T, baseURL string, client *http.Client, opts api.Options) (*api.Server, *testEnv) {
@@ -43,8 +41,6 @@ func newAdvisoryLoopServer(t *testing.T, baseURL string, client *http.Client, op
 	opts.Auth = a
 	opts.Analyzer = analyzer.New(osvClient)
 	opts.Triage = triage
-	opts.Alerts = alerts.NewRouter(st, nil)
-	opts.Wakeups = wakeups.NewDispatcher(st, a, nil)
 	opts.BaseURL = "http://hub.test"
 	opts.DisableRateLimit = true
 	opts.OSVClient = osvClient
@@ -233,8 +229,6 @@ func newOfflineBundleServerWithStore(t *testing.T, opts api.Options, offlineTria
 	opts.Auth = a
 	opts.Analyzer = analyzer.New(osvClient)
 	opts.Triage = triage
-	opts.Alerts = alerts.NewRouter(st, nil)
-	opts.Wakeups = wakeups.NewDispatcher(st, a, nil)
 	opts.BaseURL = "http://hub.test"
 	opts.DisableRateLimit = true
 	opts.OSVClient = osvClient

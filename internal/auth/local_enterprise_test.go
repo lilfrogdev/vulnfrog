@@ -25,8 +25,8 @@ type enterpriseStubStore struct {
 	deniedUsers    map[string]bool
 	deniedEmails   map[string]bool
 	deniedErr      error
-	reconcileFn    func(context.Context, store.SAMLReconcileParams) (*store.SAMLReconcileResult, error)
-	lastReconcile  *store.SAMLReconcileParams
+	mintWebhookFn  func(context.Context, store.WebhookTokenMintParams) error
+	revalidateFn   func(context.Context, models.OAuthToken, time.Time) error
 }
 
 func newEnterpriseStubStore() *enterpriseStubStore {
@@ -246,13 +246,25 @@ func (s *enterpriseStubStore) IsSCIMDeniedInWorkspace(ctx context.Context, works
 	return false, nil
 }
 
-func (s *enterpriseStubStore) ReconcileSAMLUser(ctx context.Context, params store.SAMLReconcileParams) (*store.SAMLReconcileResult, error) {
-	cp := params
-	s.lastReconcile = &cp
-	if s.reconcileFn != nil {
-		return s.reconcileFn(ctx, params)
+func (s *enterpriseStubStore) MintWebhookOAuthTokenAtomic(ctx context.Context, params store.WebhookTokenMintParams) error {
+	if s.mintWebhookFn != nil {
+		return s.mintWebhookFn(ctx, params)
 	}
-	return nil, store.ErrNotFound
+	tok := params.Token
+	tok.CaseID = params.CaseID
+	tok.WakeupID = params.WebhookID
+	tok.WakeupUpdatedAt = params.ExpectedUpdatedAt.UTC().Format(time.RFC3339Nano)
+	tok.WakeupBindingHash = store.ComputeWebhookBindingHash(params.WorkspaceID, params.WebhookID, tok.WakeupUpdatedAt, params.ExpectedURL, models.WebhookDelegatorSession, "usr_admin", "", params.CaseID, params.Resource)
+	tok.Resource = params.Resource
+	s.oauthTokens[tok.TokenHash] = tok
+	return nil
+}
+
+func (s *enterpriseStubStore) RevalidateCaseWebhookToken(ctx context.Context, tok models.OAuthToken, now time.Time) error {
+	if s.revalidateFn != nil {
+		return s.revalidateFn(ctx, tok, now)
+	}
+	return nil
 }
 
 func seedEnterpriseOAuthToken(st *enterpriseStubStore, a *LocalAdminAuth, tok models.OAuthToken) string {
@@ -550,72 +562,81 @@ func TestEnterpriseSCIMDenialAuthFlows(t *testing.T) {
 	}
 }
 
-func TestEnterpriseLoginOrProvisionSAMLUser(t *testing.T) {
+func TestWebhookMCPTokenDelegationMintAndRevalidation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	st := newEnterpriseStubStore()
 	a := NewLocalAdminAuth(st, "enterprise-session-secret", false)
 	a.now = func() time.Time { return now }
 
-	u := models.User{ID: "usr_saml", WorkspaceID: "ws_a", Email: "saml@example.com", Role: models.SystemRoleMember, AuthProvider: "saml"}
-	st.addUser(u)
-	st.addMember("ws_a", u.ID, models.SystemRoleMember, []string{models.PermHostsRead, models.PermAlertsRead})
+	adminPerms := append(models.ReadOnlyPermissions(), models.PermAlertsWrite)
+	admin := &Principal{Kind: PrincipalUser, ID: "usr_admin", UserID: "usr_admin", WorkspaceID: "ws_a", Permissions: adminPerms}
+	admin.IndexPermissions()
+	viewer := &Principal{Kind: PrincipalUser, ID: "usr_view", UserID: "usr_view", WorkspaceID: "ws_a", Permissions: models.ReadOnlyPermissions()}
+	viewer.IndexPermissions()
+	caseTok := &Principal{Kind: PrincipalOAuth, ID: "otok_1", WorkspaceID: "ws_a", CaseBinding: &models.CaseBinding{CaseID: "cas_1"}}
 
-	st.reconcileFn = func(ctx context.Context, params store.SAMLReconcileParams) (*store.SAMLReconcileResult, error) {
-		return &store.SAMLReconcileResult{User: u, Provisioned: true}, nil
+	if !CanDelegateWebhookMCPToken(admin) {
+		t.Fatal("admin should be able to delegate webhook MCP tokens")
 	}
-	params := store.SAMLReconcileParams{
-		WorkspaceID:   "ws_a",
-		ProviderID:    "saml_1",
-		IDPEntityID:   "https://idp.example.com",
-		Subject:       "sub-123",
-		Email:         "saml@example.com",
-		RoleName:      models.SystemRoleMember,
-		AutoProvision: true,
-		NewUserID:     "usr_new",
-		Now:           now,
+	if CanDelegateWebhookMCPToken(viewer) || CanDelegateWebhookMCPToken(caseTok) || CanDelegateWebhookMCPToken(nil) {
+		t.Fatal("viewer, case token, and nil must not delegate webhook MCP tokens")
 	}
-	user, token, provisioned, err := a.LoginOrProvisionSAMLUser(ctx, params)
+
+	wh := models.Webhook{
+		ID:              "whk_1",
+		WorkspaceID:     "ws_a",
+		URL:             "https://hooks.example.com/vulnfrog",
+		Enabled:         true,
+		IncludeMCPToken: true,
+		UpdatedAt:       now,
+	}
+	if err := ApplyWebhookDelegation(&wh, admin); err != nil {
+		t.Fatalf("ApplyWebhookDelegation admin: %v", err)
+	}
+	if wh.DelegatedByType != models.WebhookDelegatorSession || wh.DelegatedByUserID != "usr_admin" || !slices.Equal(wh.DelegatedPerms, models.ReadOnlyPermissions()) {
+		t.Fatalf("unexpected delegation fields: %+v", wh)
+	}
+	if err := ApplyWebhookDelegation(&wh, viewer); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("viewer delegation error = %v, want ErrForbidden", err)
+	}
+
+	// Non-HTTPS destination must fail closed even before touching store.
+	httpWH := wh
+	httpWH.URL = "http://hooks.example.com/vulnfrog"
+	if _, _, err := a.MintCaseWebhookMCPToken(ctx, "ws_a", httpWH, "cas_1", 1, "fnd_1", models.WebhookEventCaseOpened, "https://hub.example.com/mcp", 10*time.Minute); !errors.Is(err, ErrWebhookDelegationDenied) {
+		t.Fatalf("HTTP webhook token mint error = %v, want ErrWebhookDelegationDenied", err)
+	}
+
+	// TTL > 15m must be clamped to 15m and token must verify with CaseBinding.
+	raw, exp, err := a.MintCaseWebhookMCPToken(ctx, "ws_a", wh, "cas_1", 1, "fnd_1", models.WebhookEventCaseOpened, "https://hub.example.com/mcp", time.Hour)
 	if err != nil {
-		t.Fatalf("LoginOrProvisionSAMLUser: %v", err)
+		t.Fatalf("MintCaseWebhookMCPToken: %v", err)
 	}
-	if !provisioned || user == nil || user.ID != u.ID {
-		t.Fatalf("LoginOrProvisionSAMLUser = user %+v provisioned %v", user, provisioned)
+	if !strings.HasPrefix(raw, "vfo_") {
+		t.Fatalf("token prefix = %q, want vfo_", raw)
 	}
-	if st.lastReconcile == nil || st.lastReconcile.Subject != "sub-123" || st.lastReconcile.ProviderID != "saml_1" || st.lastReconcile.WorkspaceID != "ws_a" {
-		t.Fatalf("reconcile params not forwarded: %+v", st.lastReconcile)
+	if got := exp.Sub(now); got != MaxWebhookTokenTTL {
+		t.Fatalf("ttl = %v, want %v", got, MaxWebhookTokenTTL)
 	}
 
-	payload, err := a.parseSessionToken(token)
-	if err != nil || !payload.WorkspaceBound || payload.WID != "ws_a" {
-		t.Fatalf("SAML session payload = %+v err = %v", payload, err)
-	}
-	if stored := st.sessions[payload.SID]; !stored.WorkspaceBound {
-		t.Fatal("SAML auth session was not persisted as workspace_bound")
-	}
-	principal, err := a.VerifySessionToken(ctx, token)
+	principal, err := a.VerifyOAuthToken(ctx, raw)
 	if err != nil {
-		t.Fatalf("VerifySessionToken: %v", err)
+		t.Fatalf("VerifyOAuthToken: %v", err)
 	}
-	if principal.AllWorkspaces || principal.WorkspaceID != "ws_a" {
-		t.Fatalf("SAML principal = %+v, want workspace-bound ws_a", principal)
+	if !principal.IsCaseToken() || principal.ClientID != WebhookOAuthClientID || principal.CaseBinding.CaseID != "cas_1" || principal.CaseBinding.WakeupID != "whk_1" {
+		t.Fatalf("unexpected webhook token principal: %+v", principal)
 	}
-
-	st.reconcileFn = func(ctx context.Context, params store.SAMLReconcileParams) (*store.SAMLReconcileResult, error) {
-		return nil, store.ErrSAMLUserDisabled
-	}
-	if _, _, _, err := a.LoginOrProvisionSAMLUser(ctx, params); !errors.Is(err, store.ErrSAMLUserDisabled) {
-		t.Fatalf("disabled SAML user error = %v, want ErrSAMLUserDisabled", err)
-	}
-	if len(st.sessions) != 1 {
-		t.Fatalf("sessions after failed reconcile = %d, want 1", len(st.sessions))
+	if len(principal.Permissions) != 0 || principal.HasPermission(models.PermFindingsRead) {
+		t.Fatalf("case-scoped webhook token must have no workspace-wide permissions: %+v", principal)
 	}
 
-	st.reconcileFn = func(ctx context.Context, params store.SAMLReconcileParams) (*store.SAMLReconcileResult, error) {
-		return nil, nil
+	// Fail closed when store revalidation rejects token (e.g. delegator revoked or webhook edited).
+	st.revalidateFn = func(context.Context, models.OAuthToken, time.Time) error {
+		return store.ErrWebhookDelegationDenied
 	}
-	if _, _, _, err := a.LoginOrProvisionSAMLUser(ctx, params); !errors.Is(err, store.ErrSAMLUserNotProvisioned) {
-		t.Fatalf("nil SAML reconcile error = %v, want ErrSAMLUserNotProvisioned", err)
+	if _, err := a.VerifyOAuthToken(ctx, raw); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("revoked delegation VerifyOAuthToken error = %v, want ErrInvalidToken", err)
 	}
 }

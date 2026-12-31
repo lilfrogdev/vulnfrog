@@ -45,7 +45,7 @@ test("anchors follow their sections across pages and guides without touching cod
   const example = `
 [Enrollment](#agent-enrollment)
 [Production](SETUP.md?ref=latest#production-deployment)
-[Alerts](OPERATIONS.md#alerts-and-agent-wakeups)
+[Webhooks](OPERATIONS.md#signed-webhooks-and-outbound-delivery)
 
 \`\`\`text
 ## Not a section
@@ -60,7 +60,7 @@ test("anchors follow their sections across pages and guides without touching cod
   const client = linked.get("setup/mcp-cli")!;
   assert.match(client, /href="\/docs\/setup\/enrollment#agent-enrollment"/);
   assert.match(client, /href="\/docs\/setup\/deploy\?ref=latest#production-deployment"/);
-  assert.match(client, /href="\/docs\/operations\/alerts#alerts-and-agent-wakeups"/);
+  assert.match(client, /href="\/docs\/operations\/alerts#signed-webhooks-and-outbound-delivery"/);
   assert.match(client, /href="\/docs\/authentication\/rbac#roles-and-permissions"/);
   assert.match(client, /## Not a section\n\[Example\]\(#agent-enrollment\)/);
   assert.match(linked.get("operations/configuration")!, /\/docs\/detection-and-compliance\/runtime#enable-and-tune-the-sensor/);
