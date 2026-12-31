@@ -55,7 +55,7 @@ func TestParseFormatAndReservedSources(t *testing.T) {
 	for _, s := range []string{
 		"audit", "AUDIT", " audit\x00", "ebpf", "EBPF", "\x00ebpf ",
 		"runtime", "Runtime", " runtime\x00", "\x00RUNTIME",
-		"external_decoy", "EXTERNAL_DECOY", " external_decoy\x00", "\x00EXTERNAL_DECOY ",
+		" ext\u0081ERnal_\x1fDECOY\x00 ", "external_decoy", "EXTERNAL_DECOY", " external_decoy\x00", "\x00EXTERNAL_DECOY ",
 	} {
 		if !IsReservedSource(s) {
 			t.Fatalf("IsReservedSource(%q) = false, want true", s)
@@ -67,7 +67,7 @@ func TestParseFormatAndReservedSources(t *testing.T) {
 		}
 	}
 
-	for _, src := range []string{"audit", "EBPF", " runtime ", "external_decoy", " EXTERNAL_DECOY "} {
+	for _, src := range []string{"audit", "EBPF", " runtime ", "external_decoy", " EXTERNAL_DECOY ", "Exte\trnal_\nDeCoy "} {
 		input := fmt.Sprintf(`{"message":"m","source":%q}`+"\n", src)
 		res, err := Parse(FormatJSON, strings.NewReader(input), defaultOpts())
 		if !errors.Is(err, ErrReservedSource) {

@@ -139,29 +139,30 @@ type User struct {
 }
 
 type Host struct {
-	ID                 string            `json:"id"`
-	WorkspaceID        string            `json:"workspace_id"`
-	Hostname           string            `json:"hostname"`
-	OS                 string            `json:"os"`
-	Distro             string            `json:"distro"`
-	DistroVersion      string            `json:"distro_version"`
-	Kernel             string            `json:"kernel"`
-	Arch               string            `json:"arch"`
-	UptimeSeconds      int64             `json:"uptime_seconds"`
-	AgentUptimeSeconds int64             `json:"agent_uptime_seconds,omitempty"`
-	IPs                []string          `json:"ips"`
-	AgentVersion       string            `json:"agent_version"`
-	AgentTokenHash     string            `json:"-"`
-	Tags               map[string]string `json:"tags,omitempty"`
-	TagSources         map[string]string `json:"-"`
-	Status             HostStatus        `json:"status"`
-	PostureScore       int               `json:"posture_score"`
-	FindingCounts      SeverityCounts    `json:"finding_counts"`
-	LatestSnapshotID   string            `json:"latest_snapshot_id,omitempty"`
-	Revision           int64             `json:"revision"`
-	LastHeartbeatAt    time.Time         `json:"last_heartbeat_at"`
-	LastSnapshotAt     *time.Time        `json:"last_snapshot_at,omitempty"`
-	CreatedAt          time.Time         `json:"created_at"`
+	ID                 string                     `json:"id"`
+	WorkspaceID        string                     `json:"workspace_id"`
+	Hostname           string                     `json:"hostname"`
+	OS                 string                     `json:"os"`
+	Distro             string                     `json:"distro"`
+	DistroVersion      string                     `json:"distro_version"`
+	Kernel             string                     `json:"kernel"`
+	Arch               string                     `json:"arch"`
+	UptimeSeconds      int64                      `json:"uptime_seconds"`
+	AgentUptimeSeconds int64                      `json:"agent_uptime_seconds,omitempty"`
+	IPs                []string                   `json:"ips"`
+	AgentVersion       string                     `json:"agent_version"`
+	AgentTokenHash     string                     `json:"-"`
+	Tags               map[string]string          `json:"tags,omitempty"`
+	TagSources         map[string]string          `json:"-"`
+	Status             HostStatus                 `json:"status"`
+	PostureScore       int                        `json:"posture_score"`
+	FindingCounts      SeverityCounts             `json:"finding_counts"`
+	LatestSnapshotID   string                     `json:"latest_snapshot_id,omitempty"`
+	Revision           int64                      `json:"revision"`
+	LastHeartbeatAt    time.Time                  `json:"last_heartbeat_at"`
+	LastSnapshotAt     *time.Time                 `json:"last_snapshot_at,omitempty"`
+	CreatedAt          time.Time                  `json:"created_at"`
+	RuntimeOverseer    *HostRuntimeOverseerStatus `json:"runtime_overseer,omitempty"`
 }
 
 func (h Host) AwaitingFirstSnapshot() bool {
@@ -1198,6 +1199,24 @@ const (
 	RuntimeKindNetBind    = "net_bind"
 )
 
+type HostRuntimeOverseerStatus struct {
+	Active                   bool       `json:"active"`
+	RuntimeStalled           bool       `json:"runtime_stalled"`
+	RuntimeSustainedDrops    bool       `json:"runtime_sustained_drops"`
+	EventsCaptured           int64      `json:"events_captured,omitempty"`
+	EventsDropped            int64      `json:"events_dropped,omitempty"`
+	DeliveryDropped          int64      `json:"delivery_dropped,omitempty"`
+	LastEventsCapturedDelta  int64      `json:"last_events_captured_delta,omitempty"`
+	LastEventsDroppedDelta   int64      `json:"last_events_dropped_delta,omitempty"`
+	LastDeliveryDroppedDelta int64      `json:"last_delivery_dropped_delta,omitempty"`
+	SustainedDropWindows     int        `json:"sustained_drop_windows,omitempty"`
+	CounterResets            int        `json:"counter_resets,omitempty"`
+	LastProgressAt           *time.Time `json:"last_progress_at,omitempty"`
+	LastObservedAt           *time.Time `json:"last_observed_at,omitempty"`
+	LastResetAt              *time.Time `json:"last_reset_at,omitempty"`
+	Reason                   string     `json:"reason,omitempty"`
+}
+
 type RuntimeSensorStatus struct {
 	Enabled         bool      `json:"enabled"`
 	Active          bool      `json:"active"`
@@ -1583,25 +1602,27 @@ type AnalysisJobStats struct {
 }
 
 type EvidenceConfidence struct {
-	Level                  string     `json:"level"`
-	ObservedHosts          int        `json:"observed_hosts"`
-	TotalHosts             int        `json:"total_hosts"`
-	AwaitingFirstSnapshot  int        `json:"awaiting_first_snapshot"`
-	StaleHosts             int        `json:"stale_hosts"`
-	CollectorGaps          int        `json:"collector_gaps"`
-	AnalysisPending        int        `json:"analysis_pending"`
-	AnalysisFailed         int        `json:"analysis_failed"`
-	OldestPendingSeconds   int64      `json:"oldest_pending_seconds,omitempty"`
-	AdvisoryStatus         string     `json:"advisory_status"`
-	AdvisoryLastRefreshAt  *time.Time `json:"advisory_last_refresh_at,omitempty"`
-	AdvisoryLastError      string     `json:"advisory_last_error,omitempty"`
-	RuntimeCaptureDropped  int64      `json:"runtime_capture_dropped,omitempty"`
-	RuntimeDeliveryDropped int64      `json:"runtime_delivery_dropped,omitempty"`
-	OutboxPending          int        `json:"outbox_pending,omitempty"`
-	OutboxDeadLetter       int        `json:"outbox_dead_letter,omitempty"`
-	LogUploadPending       int        `json:"log_upload_pending,omitempty"`
-	LogUploadFailed        int        `json:"log_upload_failed,omitempty"`
-	Reasons                []string   `json:"reasons,omitempty"`
+	Level                     string     `json:"level"`
+	ObservedHosts             int        `json:"observed_hosts"`
+	TotalHosts                int        `json:"total_hosts"`
+	AwaitingFirstSnapshot     int        `json:"awaiting_first_snapshot"`
+	StaleHosts                int        `json:"stale_hosts"`
+	CollectorGaps             int        `json:"collector_gaps"`
+	AnalysisPending           int        `json:"analysis_pending"`
+	AnalysisFailed            int        `json:"analysis_failed"`
+	OldestPendingSeconds      int64      `json:"oldest_pending_seconds,omitempty"`
+	AdvisoryStatus            string     `json:"advisory_status"`
+	AdvisoryLastRefreshAt     *time.Time `json:"advisory_last_refresh_at,omitempty"`
+	AdvisoryLastError         string     `json:"advisory_last_error,omitempty"`
+	RuntimeCaptureDropped     int64      `json:"runtime_capture_dropped,omitempty"`
+	RuntimeDeliveryDropped    int64      `json:"runtime_delivery_dropped,omitempty"`
+	RuntimeStalledHosts       int        `json:"runtime_stalled_hosts,omitempty"`
+	RuntimeSustainedDropHosts int        `json:"runtime_sustained_drop_hosts,omitempty"`
+	OutboxPending             int        `json:"outbox_pending,omitempty"`
+	OutboxDeadLetter          int        `json:"outbox_dead_letter,omitempty"`
+	LogUploadPending          int        `json:"log_upload_pending,omitempty"`
+	LogUploadFailed           int        `json:"log_upload_failed,omitempty"`
+	Reasons                   []string   `json:"reasons,omitempty"`
 }
 
 const (

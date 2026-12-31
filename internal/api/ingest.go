@@ -137,7 +137,11 @@ func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusServiceUnavailable, "request canceled")
 		return
 	}
-	updated, confirmRes, err := s.store.RecordHostHeartbeatWithTokenConfirm(ctx, p.WorkspaceID, p.HostID, s.currentTime(), req.AgentVersion, req.UptimeSeconds, req.AgentUptimeSeconds, confirm)
+	now := s.currentTime()
+	updated, confirmRes, err := s.store.RecordHostHeartbeatWithTokenConfirm(ctx, p.WorkspaceID, p.HostID, now, req.AgentVersion, req.UptimeSeconds, req.AgentUptimeSeconds, confirm)
+	if err == nil && s.overseer != nil {
+		s.overseer.ObserveHeartbeatOptionalUptime(p.WorkspaceID, p.HostID, now, req.AgentUptimeSeconds)
+	}
 	unlockHost()
 	if err != nil {
 		switch {
@@ -501,7 +505,7 @@ func (s *Server) handleIngestSnapshotWithRefsMode(w http.ResponseWriter, r *http
 	}
 	updatedHost, ok := s.acceptIngestSnapshot(
 		w, ctx, p, host, snap, drift, fimFindings, fimLogs, evidenceMeta,
-		isAsync, confirm, &confirmEvent, releaseHostLock,
+		isAsync, !carriedForward["runtime"], confirm, &confirmEvent, releaseHostLock,
 	)
 	if !ok {
 		return
@@ -849,6 +853,7 @@ func (s *Server) acceptIngestSnapshot(
 	fimLogs []models.SecurityLogEvent,
 	evidenceMeta *models.SnapshotEvidenceMeta,
 	isAsync bool,
+	observeRuntime bool,
 	confirm store.AgentTokenConfirmation,
 	confirmEvent *models.SecurityLogEvent,
 	unlockHost func(),
@@ -898,6 +903,13 @@ func (s *Server) acceptIngestSnapshot(
 		if err := s.logStore.Append(ctx, p.WorkspaceID, fimLogs); err != nil {
 			log.Printf("api: append FIM log events: %v", err)
 		}
+	}
+	if observeRuntime && s.overseer != nil {
+		observedAt := snap.CollectedAt
+		if observedAt.IsZero() || (!snap.CreatedAt.IsZero() && observedAt.After(snap.CreatedAt)) {
+			observedAt = snap.CreatedAt
+		}
+		s.overseer.ObserveSnapshotWithRawCollectedAt(p.WorkspaceID, host.ID, observedAt, snap.CollectedAt, 0, snap.Facts.RuntimeSensor)
 	}
 	unlockHost()
 	s.deliverAgentTokenConfirm(ctx, *confirmEvent, confirmRes)

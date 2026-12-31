@@ -55,6 +55,9 @@ func (s *FleetService) evidenceInput(ctx context.Context, workspaceID string, ho
 			in.Advisory.Status = models.AdvisoryStatusDisabled
 		}
 	}
+	if s.opts.RuntimeOverseer != nil {
+		in.RuntimeOverseer = s.opts.RuntimeOverseer.SnapshotWorkspace(workspaceID, hosts, now)
+	}
 	return in
 }
 
@@ -222,6 +225,14 @@ func (s *FleetService) GetOverviewWithOptions(ctx context.Context, workspaceID s
 		}
 	}
 	if p.CanReadSnapshot {
+		if p.CanReadRuntime {
+			for i := range o.Hosts {
+				if st, ok := in.RuntimeOverseer[o.Hosts[i].ID]; ok {
+					stCopy := st
+					o.Hosts[i].RuntimeOverseer = &stCopy
+				}
+			}
+		}
 		conf := ComputeEvidenceConfidence(in)
 		o.EvidenceConfidence = &conf
 	}

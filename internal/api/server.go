@@ -144,6 +144,7 @@ type Server struct {
 	outboxNextWakeAt     time.Time
 	routeConfigLocks     keylock.Locker
 	rateLimiter          *rateLimiter
+	decoyWindows         sync.Map
 	backtestSem          chan struct{}
 	oidc                 *auth.OIDCClient
 	allowHTTPBootstrap   bool
@@ -169,6 +170,7 @@ type Server struct {
 	epssSpikeThreshold      float64
 	advisoryRefreshInterval time.Duration
 	services                *service.Services
+	overseer                *service.RuntimeWatchdogOverseer
 	advisoryReevalPageSize  int
 	staleSnapshotThreshold  time.Duration
 	advisoryMu              sync.RWMutex
@@ -437,14 +439,24 @@ func NewServer(opts Options) *Server {
 	for i := range s.hostWriteLocks {
 		s.hostWriteLocks[i] = make(chan struct{}, 1)
 	}
+	s.overseer = service.NewRuntimeWatchdogOverseer(service.RuntimeOverseerConfig{}, s.metrics)
 	if opts.Services != nil {
 		s.services = opts.Services
+		if existing := s.services.RuntimeOverseer(); existing != nil {
+			s.overseer = existing
+			if s.metrics != nil {
+				s.overseer.SetMetrics(s.metrics)
+			}
+		} else {
+			s.services.SetRuntimeOverseer(s.overseer)
+		}
 	} else {
 		s.services = service.New(service.Options{
 			Store: s.store, LogStore: s.logStore, AirgapMode: s.airgapMode,
 			DisableOSVNetwork: s.disableOSVNetwork, IsKEV: s.isKEV, AdvisoryHealth: s.AdvisoryHealth,
 			StaleSnapshotThreshold: s.staleSnapshotThreshold, OutboxLeaseDuration: s.outboxLeaseDuration,
 			OutboxRetryBackoff: s.outboxRetryBackoff, WakeOutbox: s.wakeDeliveryOutboxWorkers,
+			RuntimeOverseer: s.overseer,
 		})
 	}
 	if !opts.DisableRateLimit {
@@ -1372,6 +1384,12 @@ func (s *Server) Handler() http.Handler {
 	s.registerCaseRoutes(mux)
 	s.registerCaseLinkRoutes(mux)
 	s.registerWebhookRoutes(mux)
+	mux.HandleFunc("GET /api/v1/decoys/integrations", s.withPerm(models.PermComplianceRead, s.handleListDecoyIntegrations))
+	mux.HandleFunc("GET /api/v1/decoys/integrations/{id}", s.withPerm(models.PermComplianceRead, s.handleGetDecoyIntegration))
+	mux.HandleFunc("POST /api/v1/decoys/integrations", withNoStore(s.withPerm(models.PermCompliancePolicy, s.handleWriteDecoyIntegration)))
+	mux.HandleFunc("PATCH /api/v1/decoys/integrations/{id}", s.withPerm(models.PermCompliancePolicy, s.handleWriteDecoyIntegration))
+	mux.HandleFunc("DELETE /api/v1/decoys/integrations/{id}", s.withPerm(models.PermCompliancePolicy, s.handleDeleteDecoyIntegration))
+	mux.HandleFunc("POST /api/v1/decoys/events", s.handleDecoyEvent)
 	s.registerEventRoutes(mux)
 	s.registerEnterpriseWorkflowRoutes(mux)
 	s.registerSCIMRoutes(mux)

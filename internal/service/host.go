@@ -38,6 +38,12 @@ func (s *HostService) GetHostDetailWithOptions(ctx context.Context, workspaceID,
 	p := auth.HostDetailProjectionFor(principal)
 	d := &HostDetail{Host: *host, Projection: p}
 	if p.CanReadSnapshot {
+		if p.CanReadRuntime && s.opts.RuntimeOverseer != nil {
+			if st, ok := s.opts.RuntimeOverseer.EvaluateHost(workspaceID, hostID, host.Status, s.opts.Now()); ok {
+				stCopy := st
+				d.Host.RuntimeOverseer = &stCopy
+			}
+		}
 		snapLimit := 1
 		if opts.IncludePreviousSnapshot {
 			snapLimit = 2

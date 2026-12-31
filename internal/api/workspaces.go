@@ -179,8 +179,14 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 		res, err := s.store.DeleteWorkspaceWithAudit(ctx, target.ID, auditParams)
-		if err == nil && s.behavioral != nil {
-			s.behavioral.ResetWorkspace(target.ID)
+		if err == nil {
+			if s.behavioral != nil {
+				s.behavioral.ResetWorkspace(target.ID)
+			}
+			if s.overseer != nil {
+				s.overseer.DeleteWorkspace(target.ID)
+			}
+			s.deleteWorkspaceDecoyWindows(target.ID)
 		}
 		unlockAll()
 		if errors.Is(err, store.ErrAuditWorkspaceNotFound) {
@@ -317,8 +323,13 @@ func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.
 		return
 	}
 	err = s.store.MoveHost(ctx, p.WorkspaceID, target.ID, hostID)
-	if err == nil && p.WorkspaceID != target.ID && s.behavioral != nil {
-		s.behavioral.ResetHost(hostID)
+	if err == nil && p.WorkspaceID != target.ID {
+		if s.behavioral != nil {
+			s.behavioral.ResetHost(hostID)
+		}
+		if s.overseer != nil {
+			s.overseer.DeleteHost(p.WorkspaceID, hostID)
+		}
 	}
 	unlockHost()
 	if err != nil {

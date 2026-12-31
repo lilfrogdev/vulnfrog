@@ -27,12 +27,32 @@ type Options struct {
 	OutboxRetryBackoff            time.Duration
 	Now                           func() time.Time
 	WakeOutbox                    func()
+	RuntimeOverseer               *RuntimeWatchdogOverseer
 }
 type Services struct {
 	Fleet   *FleetService
 	Host    *HostService
 	Finding *FindingService
 	Audit   *audit.Service
+}
+
+func (s *Services) RuntimeOverseer() *RuntimeWatchdogOverseer {
+	if s == nil || s.Fleet == nil {
+		return nil
+	}
+	return s.Fleet.opts.RuntimeOverseer
+}
+
+func (s *Services) SetRuntimeOverseer(o *RuntimeWatchdogOverseer) {
+	if s == nil {
+		return
+	}
+	if s.Fleet != nil {
+		s.Fleet.opts.RuntimeOverseer = o
+	}
+	if s.Host != nil {
+		s.Host.opts.RuntimeOverseer = o
+	}
 }
 
 func New(opts Options) *Services {
