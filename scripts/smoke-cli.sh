@@ -45,24 +45,152 @@ UPG_PID=""
 AIRGAP_PID=""
 cleanup() {
     for pid in "${AIRGAP_PID}" "${SERVER_PID}" "${BOOT_SERVER_PID}" "${DECL_SERVER_PID}" "${MOCK_PID}" "${AGENT_PID}" "${UPG_PID}"; do
-        [ -n "${pid}" ] || continue
-        if kill -0 "${pid}" 2>/dev/null; then
-            {
-                kill "${pid}" 2>/dev/null || true
-                for _ in 1 2 3 4 5 6 7 8 9 10; do
-                    kill -0 "${pid}" 2>/dev/null || break
-                    sleep 0.1
-                done
-                if kill -0 "${pid}" 2>/dev/null; then
-                    kill -9 "${pid}" 2>/dev/null || true
-                fi
-                wait "${pid}" 2>/dev/null || true
-            } 2>/dev/null
-        fi
+        stop_pid "${pid}"
     done
     rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
+
+stop_pid() {
+    local pid="${1:-}"
+    [ -n "${pid}" ] || return 0
+    kill -0 "${pid}" 2>/dev/null || return 0
+    kill "${pid}" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "${pid}" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+        kill -9 "${pid}" 2>/dev/null || true
+    fi
+    wait "${pid}" 2>/dev/null || true
+}
+
+wait_health() {
+    local url="$1" tries="$2" delay="$3" pid="${4:-}" i=0
+    while [ "$i" -lt "${tries}" ]; do
+        if [ -n "${pid}" ] && ! kill -0 "${pid}" 2>/dev/null; then
+            return 1
+        fi
+        if curl -fsS --connect-timeout 2 --max-time 10 "${url}" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep "${delay}"
+        i=$((i + 1))
+    done
+    return 1
+}
+
+wait_http_ok() {
+    local url="$1" tries="$2" delay="$3" pid="$4" i=0
+    shift 4
+    while [ "$i" -lt "${tries}" ]; do
+        if [ -n "${pid}" ] && ! kill -0 "${pid}" 2>/dev/null; then
+            return 1
+        fi
+        if curl -fsS --connect-timeout 1 --max-time 2 "$@" "${url}" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep "${delay}"
+        i=$((i + 1))
+    done
+    return 1
+}
+
+file_perm() {
+    python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "$1"
+}
+
+new_secret() {
+    python3 -c 'import secrets; print(secrets.token_hex(32))'
+}
+
+sha256_file() {
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+json_check() {
+    local file="$1" code
+    shift
+    code="$(cat)"
+    python3 -c "import json, sys
+d = json.load(open(sys.argv[1], encoding='utf-8'))
+${code}" "${file}" "$@"
+}
+
+json_scalar() {
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+value = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2])
+if not value:
+    raise SystemExit(f"missing {sys.argv[2]}")
+print(value)
+PY
+}
+
+json_pair() {
+    json_check "$1" "$2" "$3" <<'PY'
+print(d.get(sys.argv[2], ""), d.get(sys.argv[3], ""))
+PY
+}
+
+oauth_pkce() {
+    python3 - <<'PY'
+import base64, hashlib, secrets
+verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).rstrip(b"=").decode()
+challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+print(verifier, challenge)
+PY
+}
+
+extract_csrf() {
+    python3 - "$1" "${2:-page}" <<'PY'
+import re, sys
+html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+if not match:
+    raise SystemExit(f"csrf token missing from {sys.argv[2]}")
+print(match.group(1))
+PY
+}
+
+extract_auth_code() {
+    python3 - "$1" <<'PY'
+import sys
+from urllib.parse import urlsplit, parse_qs
+location = ""
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    if line.lower().startswith("location:"):
+        location = line.split(":", 1)[1].strip()
+if not location:
+    raise SystemExit("authorize redirect missing Location header")
+code = parse_qs(urlsplit(location).query).get("code", [""])[0]
+if not code:
+    raise SystemExit("authorize redirect missing code")
+print(code)
+PY
+}
+
+oauth_tokens() {
+    json_check "$1" <<'PY'
+print(d.get("access_token", ""), d.get("refresh_token", ""))
+PY
+}
+
+mcp_check() {
+    local file="$1" code
+    shift
+    code="$(cat)"
+    python3 -c "import json, sys
+d = json.load(open(sys.argv[1], encoding='utf-8'))
+assert 'error' not in d, d.get('error')
+result = d.get('result') or {}
+assert not result.get('isError'), result
+content = result.get('content') or []
+assert content, 'empty tool content'
+payload = json.loads(content[0]['text'])
+${code}" "${file}" "$@"
+}
 
 free_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || true
@@ -104,7 +232,7 @@ unset VULNFROG_ADMIN_EMAIL VULNFROG_ADMIN_PASSWORD
 AIRGAP_PORT="$(alloc_port)" || fail "could not allocate an airgap port"
 USED_PORTS="${USED_PORTS} ${AIRGAP_PORT}"
 AIRGAP_URL="http://127.0.0.1:${AIRGAP_PORT}"
-AIRGAP_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+AIRGAP_SECRET="$(new_secret)"
 EXPECTED_VERSION="${VERSION:-0.22.0}"
 env VULNFROG_SESSION_SECRET="${AIRGAP_SECRET}" \
     "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${AIRGAP_PORT}" --base-url "${AIRGAP_URL}" \
@@ -135,21 +263,11 @@ then
     cat "${WORK_DIR}/airgap.log" >&2 || true
     fail "airgap server verification failed"
 fi
-if kill -0 "${AIRGAP_PID}" 2>/dev/null; then
-    kill "${AIRGAP_PID}" 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "${AIRGAP_PID}" 2>/dev/null || break
-        sleep 0.1
-    done
-    if kill -0 "${AIRGAP_PID}" 2>/dev/null; then
-        kill -9 "${AIRGAP_PID}" 2>/dev/null || true
-    fi
-    wait "${AIRGAP_PID}" 2>/dev/null || true
-fi
+stop_pid "${AIRGAP_PID}"
 AIRGAP_PID=""
 
 # --- smoke server runs through `vulnfrog serve` on a real server database --------------------
-SMOKE_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" || fail "could not generate smoke session secret"
+SMOKE_SECRET="$(new_secret)" || fail "could not generate smoke session secret"
 
 "$CLI_BIN" bundle keygen --private-key "${WORK_DIR}/smoke-bundle.key" \
     --bundle-pubkey "${WORK_DIR}/smoke-bundle.pub" >/dev/null \
@@ -251,20 +369,7 @@ env -u VULNFROG_ALLOW_HTTP_BOOTSTRAP VULNFROG_SESSION_SECRET="${SMOKE_SECRET}" \
     --db "${WORK_DIR}/smoke.db" --log-dir "${WORK_DIR}/logs" >"${WORK_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
 
-ready=0
-i=0
-while [ "$i" -lt 75 ]; do
-    if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-        break
-    fi
-    if curl -fsS --connect-timeout 2 --max-time 10 "${BASE_URL}/api/v1/health" >/dev/null 2>&1; then
-        ready=1
-        break
-    fi
-    sleep 0.2
-    i=$((i + 1))
-done
-if [ "${ready}" -ne 1 ]; then
+if ! wait_health "${BASE_URL}/api/v1/health" 75 0.2 "${SERVER_PID}"; then
     printf '%s\n' "--- server.log ---" >&2
     cat "${WORK_DIR}/server.log" >&2 || true
     fail "server did not become healthy at ${BASE_URL}"
@@ -865,9 +970,7 @@ export NO_COLOR=1
 
 CLI_VERSION_JSON="$("$CLI_BIN" version --json 2>&1)" || fail "vulnfrog version --json failed"
 printf '%s\n' "${CLI_VERSION_JSON}" > "${WORK_DIR}/cli-version.json"
-EXPECT_FIPS="$(python3 - "${WORK_DIR}/cli-version.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+EXPECT_FIPS="$(json_check "${WORK_DIR}/cli-version.json" <<'PY'
 for key in ("fips_build", "fips_enabled", "fips_enforced"):
     assert isinstance(d.get(key), bool), (key, d)
 assert isinstance(d.get("fips_module_version"), str) and d["fips_module_version"], d
@@ -878,9 +981,7 @@ PY
 ROOT_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/root.json" -w '%{http_code}' "${BASE_URL}/")" \
     || fail "GET / request failed"
 [ "${ROOT_CODE}" = "200" ] || fail "GET / returned HTTP ${ROOT_CODE}"
-ROOT_VERSION="$(python3 - "${WORK_DIR}/root.json" "${WORK_DIR}/cli-version.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+ROOT_VERSION="$(json_check "${WORK_DIR}/root.json" "${WORK_DIR}/cli-version.json" <<'PY'
 v = json.load(open(sys.argv[2], encoding="utf-8"))
 assert d.get("name") == "vulnfrog-server", d
 assert d.get("mode") == "headless", d
@@ -899,18 +1000,14 @@ PY
 NOTFOUND_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/notfound.json" -w '%{http_code}' "${BASE_URL}/not-a-page")" \
     || fail "GET /not-a-page request failed"
 [ "${NOTFOUND_CODE}" = "404" ] || fail "GET /not-a-page returned HTTP ${NOTFOUND_CODE}"
-python3 - "${WORK_DIR}/notfound.json" <<'PY' || fail "404 JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/notfound.json" <<'PY' || fail "404 JSON invalid"
 assert d.get("error") == "not found", d
 PY
 
 HEALTH_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/health.json" -w '%{http_code}' "${BASE_URL}/api/v1/health")" \
     || fail "GET /api/v1/health request failed"
 [ "${HEALTH_CODE}" = "200" ] || fail "GET /api/v1/health returned HTTP ${HEALTH_CODE}"
-python3 - "${WORK_DIR}/health.json" "${WORK_DIR}/cli-version.json" <<'PY' || fail "health JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/health.json" "${WORK_DIR}/cli-version.json" <<'PY' || fail "health JSON invalid"
 v = json.load(open(sys.argv[2], encoding="utf-8"))
 assert d.get("mode") == "headless", d
 assert "demo_mode" not in d, d
@@ -932,9 +1029,7 @@ PY
 READY_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/ready.json" -w '%{http_code}' "${BASE_URL}/api/v1/ready")" \
     || fail "GET /api/v1/ready request failed"
 [ "$READY_CODE" = "200" ] || fail "GET /api/v1/ready returned HTTP $READY_CODE"
-python3 - "$WORK_DIR/ready.json" "${WORK_DIR}/cli-version.json" <<'PY' || fail "readiness JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "$WORK_DIR/ready.json" "${WORK_DIR}/cli-version.json" <<'PY' || fail "readiness JSON invalid"
 v = json.load(open(sys.argv[2], encoding="utf-8"))
 assert d.get("ready") is True and d.get("status") == "ready", d
 for key in ("fips_build", "fips_enabled", "fips_enforced", "fips_module_version"):
@@ -954,9 +1049,7 @@ grep -Eqi 'domain|tls' "${TLS_BAD_LOG}" \
 AUTH_STATUS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/auth-status.json" -w '%{http_code}' \
     "${BASE_URL}/api/v1/auth/status")" || fail "GET /api/v1/auth/status request failed"
 [ "${AUTH_STATUS_CODE}" = "200" ] || fail "GET /api/v1/auth/status returned HTTP ${AUTH_STATUS_CODE}"
-python3 - "${WORK_DIR}/auth-status.json" <<'PY' || fail "auth status JSON does not report OIDC disabled"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/auth-status.json" <<'PY' || fail "auth status JSON does not report OIDC disabled"
 assert d.get("oidc_enabled") is False, d
 PY
 
@@ -982,7 +1075,7 @@ AGENT_VERSION="$(printf '%s\n' "${AGENT_VERSION_OUT}" | awk 'NR==1{print $2}')"
 "$CLI_BIN" login --url "${BASE_URL}" --key "${API_KEY}" >/dev/null || fail "vulnfrog login failed"
 CONFIG_FILE="${XDG_CONFIG_HOME}/vulnfrog/config.yaml"
 [ -f "${CONFIG_FILE}" ] || fail "login did not write ${CONFIG_FILE}"
-PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${CONFIG_FILE}")" \
+PERM="$(file_perm "${CONFIG_FILE}")" \
     || fail "could not stat ${CONFIG_FILE}"
 [ "${PERM}" = "600" ] || fail "config permissions are ${PERM:-unknown}, want 600"
 
@@ -1004,9 +1097,7 @@ printf '%s\n' "${HOST_TAG_TEXT}" | grep -q 'smoke_flag' || fail "host detail mis
 
 "$CLI_BIN" hosts --tag smoke_tier=gold --json >"${WORK_DIR}/hosts-tag.json" \
     || fail "vulnfrog hosts --tag smoke_tier=gold failed"
-python3 - "${WORK_DIR}/hosts-tag.json" <<'PY' || fail "hosts --tag smoke_tier=gold JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/hosts-tag.json" <<'PY' || fail "hosts --tag smoke_tier=gold JSON invalid"
 assert d.get("count") == 1, d.get("count")
 hosts = d.get("hosts") or []
 assert len(hosts) == 1, hosts
@@ -1018,9 +1109,7 @@ PY
 
 "$CLI_BIN" hosts --tag smoke_tier=gold --tag smoke_flag --json >"${WORK_DIR}/hosts-tag-and.json" \
     || fail "vulnfrog hosts with repeated --tag failed"
-python3 - "${WORK_DIR}/hosts-tag-and.json" <<'PY' || fail "hosts repeated --tag AND filter invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/hosts-tag-and.json" <<'PY' || fail "hosts repeated --tag AND filter invalid"
 assert d.get("count") == 1, d.get("count")
 hosts = d.get("hosts") or []
 names = {(h.get("hostname") or (h.get("host") or {}).get("hostname")) for h in hosts if isinstance(h, dict)}
@@ -1029,9 +1118,7 @@ PY
 
 "$CLI_BIN" findings --tag smoke_tier=gold --json >"${WORK_DIR}/findings-tag.json" \
     || fail "vulnfrog findings --tag smoke_tier=gold failed"
-python3 - "${WORK_DIR}/findings-tag.json" "${PROD_API_HOST_ID}" <<'PY' || fail "findings --tag filter returned foreign hosts"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/findings-tag.json" "${PROD_API_HOST_ID}" <<'PY' || fail "findings --tag filter returned foreign hosts"
 items = d.get("findings") if isinstance(d, dict) else d
 assert items, "no findings matched the host tag"
 assert all(f.get("host_id") == sys.argv[2] for f in items), sorted({f.get("host_id") for f in items})
@@ -1039,17 +1126,13 @@ PY
 
 "$CLI_BIN" compliance --tag smoke_tier=gold --json >"${WORK_DIR}/compliance-tag.json" \
     || fail "vulnfrog compliance --tag smoke_tier=gold failed"
-python3 - "${WORK_DIR}/compliance-tag.json" <<'PY' || fail "compliance --tag JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/compliance-tag.json" <<'PY' || fail "compliance --tag JSON invalid"
 assert d, "compliance --tag returned an empty document"
 PY
 
 "$CLI_BIN" crypto --tag smoke_tier=gold --json >"${WORK_DIR}/crypto-tag.json" \
     || fail "vulnfrog crypto --tag smoke_tier=gold failed"
-python3 - "${WORK_DIR}/crypto-tag.json" <<'PY' || fail "crypto --tag filter returned foreign hosts"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/crypto-tag.json" <<'PY' || fail "crypto --tag filter returned foreign hosts"
 hosts = d.get("hosts") or []
 assert hosts, "crypto --tag returned no hosts"
 names = {h.get("hostname") for h in hosts if isinstance(h, dict)}
@@ -1082,9 +1165,7 @@ drift_line = next((line for line in text.splitlines() if "Version Drift" in line
 assert "vulnfrog-agent upgrade" in drift_line and "enroll ssh --upgrade" not in drift_line, f"drift line should recommend binary-only upgrade: {drift_line!r}"
 PY
 "$CLI_BIN" status --json >"${WORK_DIR}/status.json" || fail "vulnfrog status --json failed (version drift check)"
-python3 - "${WORK_DIR}/status.json" <<'PY' || fail "status --json version drift payload invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/status.json" <<'PY' || fail "status --json version drift payload invalid"
 drift = d.get("version_drift") or {}
 assert drift.get("server_version"), drift
 assert drift.get("drifted_count", 0) >= 1, drift
@@ -1099,9 +1180,7 @@ printf '%s\n' "${HOSTS_TEXT}" | grep -Fq '[DRIFT]' \
     || fail "vulnfrog hosts table does not mark drifted agents with [DRIFT]"
 "$CLI_BIN" hosts --filter drift --json >"${WORK_DIR}/hosts-drift.json" \
     || fail "vulnfrog hosts --filter drift --json failed"
-python3 - "${WORK_DIR}/hosts-drift.json" <<'PY' || fail "hosts --filter drift JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/hosts-drift.json" <<'PY' || fail "hosts --filter drift JSON invalid"
 assert d.get("count", 0) >= 1, d
 hosts = d.get("hosts") or []
 assert hosts, d
@@ -1127,9 +1206,7 @@ CSRF_RL_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/auth-
 
 "$CLI_BIN" findings >/dev/null || fail "vulnfrog findings failed"
 "$CLI_BIN" findings --json >"${WORK_DIR}/findings.json" || fail "vulnfrog findings --json failed"
-read -r FINDING_ID FINDING_FP <<<"$(python3 - "${WORK_DIR}/findings.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+read -r FINDING_ID FINDING_FP <<<"$(json_check "${WORK_DIR}/findings.json" <<'PY'
 items = d.get("findings") if isinstance(d, dict) else d
 if items is None and isinstance(d, dict):
     result = d.get("result")
@@ -1162,9 +1239,7 @@ grep -q 'exploitable_now' "${WORK_DIR}/triage.json" || fail "triage JSON missing
 [ -s "${WORK_DIR}/poam.csv" ] || fail "POA&M CSV is empty"
 head -n 1 "${WORK_DIR}/poam.csv" | grep -q ',' || fail "POA&M CSV header is missing"
 "$CLI_BIN" compliance oscal --out "${WORK_DIR}/oscal.json" >/dev/null || fail "vulnfrog compliance oscal failed"
-python3 - "${WORK_DIR}/oscal.json" <<'PY' || fail "OSCAL JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/oscal.json" <<'PY' || fail "OSCAL JSON invalid"
 assert "assessment-results" in d, d.keys()
 PY
 
@@ -1196,9 +1271,7 @@ fi
 if [ "$(uname -s)" = "Linux" ]; then
     "$CLI_BIN" scan --offline --json >"${WORK_DIR}/scan-local.json" 2>"${WORK_DIR}/scan-local.err" \
         || { cat "${WORK_DIR}/scan-local.err" >&2 || true; fail "vulnfrog scan --offline --json failed on Linux"; }
-    python3 - "${WORK_DIR}/scan-local.json" <<'PY' || fail "vulnfrog scan --offline --json output invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+    json_check "${WORK_DIR}/scan-local.json" <<'PY' || fail "vulnfrog scan --offline --json output invalid"
 assert isinstance(d, dict), type(d)
 hostname = d.get("hostname")
 assert isinstance(hostname, str) and hostname.strip(), hostname
@@ -1235,9 +1308,7 @@ grep -qi 'loopback' "${WORK_DIR}/enroll-ssh-loopback.err" \
     || fail "enroll ssh loopback rejection missing loopback diagnostic: $(cat "${WORK_DIR}/enroll-ssh-loopback.err")"
 "$CLI_BIN" enroll ssh --url "https://vf.example.test" ops@example.test --dry-run --json >"${WORK_DIR}/enroll-ssh-dryrun.json" \
     || fail "vulnfrog enroll ssh --dry-run --json failed"
-python3 - "${WORK_DIR}/enroll-ssh-dryrun.json" <<'PY' || fail "enroll ssh dry-run JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/enroll-ssh-dryrun.json" <<'PY' || fail "enroll ssh dry-run JSON invalid"
 assert d.get("dry_run") is True, d
 assert d.get("server_url") == "https://vf.example.test", d
 hosts = d.get("hosts") or []
@@ -1347,7 +1418,7 @@ assert first.get("jsonrpc") == "2.0" and first.get("id") == 1, first
 assert "result" in first and "error" not in first, first
 assert second.get("jsonrpc") == "2.0" and second.get("id") == 2, second
 tools = (second.get("result") or {}).get("tools") or []
-assert len(tools) == 36, f"tools/list returned {len(tools)} tools, want 36"
+assert len(tools) == 48, f"tools/list returned {len(tools)} tools, want 48"
 PY
 
 # --- v0.10.2 `mcp-config --write`: back up, preserve unrelated entries, never leak a secret ---
@@ -1357,9 +1428,7 @@ JSON
 "$CLI_BIN" mcp-config --client antigravity --auth oauth --write --path "${WORK_DIR}/mcp-test.json" >/dev/null \
     || fail "vulnfrog mcp-config --write (json) failed"
 [ -f "${WORK_DIR}/mcp-test.json.bak" ] || fail "mcp-config --write did not create a JSON backup"
-python3 - "${WORK_DIR}/mcp-test.json" "${API_KEY}" <<'PY' || fail "mcp-config --write JSON merge invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/mcp-test.json" "${API_KEY}" <<'PY' || fail "mcp-config --write JSON merge invalid"
 servers = d.get("mcpServers") or {}
 assert "other" in servers, sorted(servers)
 assert "vulnfrog" in servers, sorted(servers)
@@ -1444,9 +1513,7 @@ fi
 # --- v0.9.0 fleet CBOM / PQC readiness -----------------------------------------------
 "$CLI_BIN" crypto >/dev/null || fail "vulnfrog crypto failed"
 "$CLI_BIN" crypto --json >"${WORK_DIR}/crypto.json" || fail "vulnfrog crypto --json failed"
-python3 - "${WORK_DIR}/crypto.json" <<'PY' || fail "crypto posture JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/crypto.json" <<'PY' || fail "crypto posture JSON invalid"
 for key in ("pqc_readiness_pct", "tls_endpoints_total", "tls_pqc_enabled", "tls_legacy_count",
             "weak_cert_count", "ssh_pqc_hosts", "ssh_total_hosts", "tls_version_counts", "hosts", "endpoints"):
     assert key in d, (key, sorted(d))
@@ -1469,9 +1536,7 @@ PY
 # --- v0.9.0 workspace policy: default triage prompt + canary paths -------------------
 "$CLI_BIN" policy get >/dev/null || fail "vulnfrog policy get failed"
 "$CLI_BIN" policy get --json >"${WORK_DIR}/policy-before.json" || fail "vulnfrog policy get --json failed"
-python3 - "${WORK_DIR}/policy-before.json" <<'PY' || fail "server policy is missing the seeded triage prompt/canary paths"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/policy-before.json" <<'PY' || fail "server policy is missing the seeded triage prompt/canary paths"
 policy = d.get("policy") or {}
 assert (policy.get("default_triage_prompt") or "").strip(), policy
 assert policy.get("canary_paths"), policy
@@ -1482,9 +1547,7 @@ PY
     --canary-paths "/etc/vulnfrog/canary-creds.txt,/tmp/smoke-canary.txt" \
     --json >"${WORK_DIR}/policy-set.json" || fail "vulnfrog policy set failed"
 "$CLI_BIN" policy get --json >"${WORK_DIR}/policy-after.json" || fail "vulnfrog policy get --json failed after update"
-python3 - "${WORK_DIR}/policy-after.json" <<'PY' || fail "policy update did not round-trip"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/policy-after.json" <<'PY' || fail "policy update did not round-trip"
 policy = d.get("policy") or {}
 assert policy.get("default_triage_prompt") == "SMOKE_TRIAGE_DEFAULT case={{case_id}} uri={{resource_uri}}", policy
 assert policy.get("canary_paths") == ["/etc/vulnfrog/canary-creds.txt", "/tmp/smoke-canary.txt"], policy.get("canary_paths")
@@ -1492,27 +1555,21 @@ PY
 
 # --- v0.10.1 fapolicyd policy round-trip ---------------------------------------------
 "$CLI_BIN" policy get --json >"${WORK_DIR}/policy-fap-before.json" || fail "vulnfrog policy get --json failed (fapolicyd)"
-python3 - "${WORK_DIR}/policy-fap-before.json" <<'PY' || fail "initial fapolicyd policy is not auto"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/policy-fap-before.json" <<'PY' || fail "initial fapolicyd policy is not auto"
 policy = d.get("policy") or {}
 assert policy.get("fapolicyd_policy") == "auto", policy
 PY
 
 "$CLI_BIN" policy set --fapolicyd-policy required --json >"${WORK_DIR}/policy-fap-req.json" \
     || fail "vulnfrog policy set --fapolicyd-policy required failed"
-python3 - "${WORK_DIR}/policy-fap-req.json" <<'PY' || fail "fapolicyd policy did not update to required"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/policy-fap-req.json" <<'PY' || fail "fapolicyd policy did not update to required"
 policy = d.get("policy") or {}
 assert policy.get("fapolicyd_policy") == "required", policy
 PY
 
 "$CLI_BIN" policy set --fapolicyd-policy auto --json >"${WORK_DIR}/policy-fap-auto.json" \
     || fail "vulnfrog policy set --fapolicyd-policy auto failed"
-python3 - "${WORK_DIR}/policy-fap-auto.json" <<'PY' || fail "fapolicyd policy did not restore to auto"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/policy-fap-auto.json" <<'PY' || fail "fapolicyd policy did not restore to auto"
 policy = d.get("policy") or {}
 assert policy.get("fapolicyd_policy") == "auto", policy
 PY
@@ -1520,18 +1577,14 @@ PY
 # --- v0.11.0 default alert severity round-trip, attack paths, & advisory refresh -------
 "$CLI_BIN" policy set --alert-severity critical --json >"${WORK_DIR}/policy-sev-crit.json" \
     || fail "vulnfrog policy set --alert-severity critical failed"
-python3 - "${WORK_DIR}/policy-sev-crit.json" <<'PY' || fail "default_alert_severity did not update to critical"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/policy-sev-crit.json" <<'PY' || fail "default_alert_severity did not update to critical"
 policy = d.get("policy") or {}
 assert policy.get("default_alert_severity") == "critical", policy
 PY
 
 "$CLI_BIN" policy set --alert-severity high --json >"${WORK_DIR}/policy-sev-high.json" \
     || fail "vulnfrog policy set --alert-severity high failed"
-python3 - "${WORK_DIR}/policy-sev-high.json" <<'PY' || fail "default_alert_severity did not restore to high"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/policy-sev-high.json" <<'PY' || fail "default_alert_severity did not restore to high"
 policy = d.get("policy") or {}
 assert policy.get("default_alert_severity") == "high", policy
 PY
@@ -1540,9 +1593,7 @@ PATHS_TEXT="$("$CLI_BIN" paths 2>&1)" || fail "vulnfrog paths failed"
 printf '%s\n' "${PATHS_TEXT}" | grep -Eq 'Chain:[[:space:]]+External/Network -> ' \
     || fail "vulnfrog paths human output does not print a forward chain starting at External/Network"
 "$CLI_BIN" paths --json >"${WORK_DIR}/attack-paths.json" || fail "vulnfrog paths --json failed"
-python3 - "${WORK_DIR}/attack-paths.json" <<'PY' || fail "vulnfrog paths --json payload invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/attack-paths.json" <<'PY' || fail "vulnfrog paths --json payload invalid"
 paths = d.get("paths") or []
 assert d.get("total_paths", 0) >= 1 and len(paths) >= 1, d
 hosts = {p.get("hostname") for p in paths}
@@ -1555,9 +1606,7 @@ PY
 "$CLI_BIN" paths explain prod-api-1 >/dev/null || fail "vulnfrog paths explain prod-api-1 failed"
 "$CLI_BIN" paths explain prod-api-1 --json >"${WORK_DIR}/paths-explain.json" \
     || fail "vulnfrog paths explain prod-api-1 --json failed"
-python3 - "${WORK_DIR}/paths-explain.json" <<'PY' || fail "vulnfrog paths explain prod-api-1 JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/paths-explain.json" <<'PY' || fail "vulnfrog paths explain prod-api-1 JSON invalid"
 assert d.get("hostname") == "prod-api-1", d
 assert len(d.get("attack_paths") or []) >= 1, d
 assert len(d.get("nodes") or []) >= 2, d
@@ -1566,9 +1615,7 @@ PY
 
 "$CLI_BIN" advisories refresh --json >"${WORK_DIR}/advisories-refresh.json" \
     || fail "vulnfrog advisories refresh --json failed"
-python3 - "${WORK_DIR}/advisories-refresh.json" <<'PY' || fail "vulnfrog advisories refresh JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/advisories-refresh.json" <<'PY' || fail "vulnfrog advisories refresh JSON invalid"
 assert d.get("hosts_evaluated", 0) >= 1, d
 assert d.get("offline_bundle_used") is True, d
 assert d.get("packages_queried", 0) > 0, d
@@ -1580,9 +1627,7 @@ PY
 "$CLI_BIN" audit >/dev/null || fail "vulnfrog audit failed"
 "$CLI_BIN" audit --action policy.update --limit 50 --json >"${WORK_DIR}/audit-policy.json" \
     || fail "vulnfrog audit --action policy.update failed"
-python3 - "${WORK_DIR}/audit-policy.json" <<'PY' || fail "policy.update audit event invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/audit-policy.json" <<'PY' || fail "policy.update audit event invalid"
 events = d.get("events") or []
 assert events, "no policy.update audit events"
 for ev in events:
@@ -1594,9 +1639,7 @@ matches = [e for e in events
 assert matches, events
 PY
 "$CLI_BIN" audit --limit 500 --json >"${WORK_DIR}/audit-all.json" || fail "vulnfrog audit --json failed"
-python3 - "${WORK_DIR}/audit-all.json" <<'PY' || fail "seeded audit events missing"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/audit-all.json" <<'PY' || fail "seeded audit events missing"
 events = d.get("events") or []
 assert events, "audit log is empty"
 assert all(e.get("source") == "audit" for e in events), events
@@ -1621,9 +1664,7 @@ mcp_post() {
 
 mcp_post '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
     "${WORK_DIR}/mcp-initialize.json" "initialize"
-python3 - "${WORK_DIR}/mcp-initialize.json" <<'PY' || fail "MCP initialize invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/mcp-initialize.json" <<'PY' || fail "MCP initialize invalid"
 result = d.get("result") or {}
 assert result.get("protocolVersion"), d
 assert (result.get("serverInfo") or {}).get("name") == "vulnfrog", d
@@ -1665,12 +1706,10 @@ assert "WARNING:" in warning and "truncated=true" in warning, warning
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "${WORK_DIR}/mcp-tools.json" "tools/list"
-python3 - "${WORK_DIR}/mcp-tools.json" <<'PY' || fail "MCP tools/list invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/mcp-tools.json" <<'PY' || fail "MCP tools/list invalid"
 tools = (d.get("result") or {}).get("tools")
 assert tools is not None, "missing result.tools"
-assert len(tools) == 36, f"expected 36 tools, got {len(tools)}"
+assert len(tools) == 48, f"expected 48 tools, got {len(tools)}"
 names = {t.get("name") for t in tools}
 for want in (
     "list_workspaces", "list_roles", "list_members",
@@ -1679,6 +1718,10 @@ for want in (
     "get_crypto_posture", "query_audit_log", "verify_audit_log",
     "set_host_tags", "get_fleet_overview", "get_agent_install_command",
     "get_attack_paths", "explain_host_risk",
+    "list_cases", "get_case", "update_case", "link_case_change",
+    "list_k8s_clusters", "get_k8s_posture", "get_k8s_attack_paths",
+    "list_oci_images", "get_oci_image_findings",
+    "list_risk_acceptances", "create_risk_acceptance", "revoke_risk_acceptance",
 ):
     assert want in names, f"missing tool {want}: {sorted(names)}"
 PY
@@ -1704,58 +1747,26 @@ PY
 
 mcp_post '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"get_attack_paths","arguments":{}}}' \
     "${WORK_DIR}/mcp-attack-paths.json" "tools/call get_attack_paths"
-python3 - "${WORK_DIR}/mcp-attack-paths.json" <<'PY' || fail "MCP tools/call get_attack_paths invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d["error"]
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-attack-paths.json <<'PY' || fail "MCP tools/call get_attack_paths invalid"
 assert payload.get("total_paths", 0) >= 1, payload
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"explain_host_risk","arguments":{"host_id":"prod-api-1"}}}' \
     "${WORK_DIR}/mcp-explain-risk.json" "tools/call explain_host_risk"
-python3 - "${WORK_DIR}/mcp-explain-risk.json" <<'PY' || fail "MCP tools/call explain_host_risk invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d["error"]
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-explain-risk.json <<'PY' || fail "MCP tools/call explain_host_risk invalid"
 assert payload.get("hostname") == "prod-api-1", payload
 assert len(payload.get("attack_paths") or []) >= 1, payload
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}' \
     "${WORK_DIR}/mcp-call.json" "tools/call list_hosts"
-python3 - "${WORK_DIR}/mcp-call.json" <<'PY' || fail "MCP tools/call list_hosts invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d["error"]
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-call.json <<'PY' || fail "MCP tools/call list_hosts invalid"
 assert "hosts" in payload, payload.keys()
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_crypto_posture","arguments":{}}}' \
     "${WORK_DIR}/mcp-crypto.json" "tools/call get_crypto_posture"
-python3 - "${WORK_DIR}/mcp-crypto.json" <<'PY' || fail "MCP tools/call get_crypto_posture invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d["error"]
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-crypto.json <<'PY' || fail "MCP tools/call get_crypto_posture invalid"
 for key in ("pqc_readiness_pct", "tls_pqc_enabled", "ssh_pqc_hosts", "endpoints",
             "kex_ready", "signature_ready", "library_ready"):
     assert key in payload, (key, sorted(payload))
@@ -1771,15 +1782,7 @@ PY
 
 mcp_post '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"query_audit_log","arguments":{"action":"policy.update","limit":50}}}' \
     "${WORK_DIR}/mcp-audit.json" "tools/call query_audit_log"
-python3 - "${WORK_DIR}/mcp-audit.json" <<'PY' || fail "MCP tools/call query_audit_log invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d["error"]
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-audit.json <<'PY' || fail "MCP tools/call query_audit_log invalid"
 assert "events" in payload and "total" in payload, sorted(payload)
 assert payload["events"], "no audit events returned"
 assert all(e.get("source") == "audit" for e in payload["events"]), payload["events"]
@@ -1789,9 +1792,7 @@ PY
 curl -fsS --connect-timeout 2 --max-time 10 -H "Authorization: Bearer $API_KEY" \
     "$BASE_URL/api/v1/audit/verify" -o "${WORK_DIR}/audit-verify.json" \
     || fail "GET /api/v1/audit/verify failed"
-python3 - "${WORK_DIR}/audit-verify.json" <<'PY' || fail "GET /api/v1/audit/verify invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/audit-verify.json" <<'PY' || fail "GET /api/v1/audit/verify invalid"
 assert d.get("status") == "valid", d
 assert d.get("valid") is True, d
 assert d.get("verified_count", 0) >= 1, d
@@ -1801,9 +1802,7 @@ PY
 
 "$CLI_BIN" audit verify --json >"${WORK_DIR}/audit-verify-cli.json" \
     || fail "vulnfrog audit verify --json failed"
-AUDIT_CHECKPOINT="$(python3 - "${WORK_DIR}/audit-verify-cli.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+AUDIT_CHECKPOINT="$(json_check "${WORK_DIR}/audit-verify-cli.json" <<'PY'
 assert d.get("valid") is True, d
 cp = d.get("checkpoint") or {}
 head_hash = cp.get("head_hash") or ""
@@ -1814,24 +1813,14 @@ PY
 
 "$CLI_BIN" audit verify --checkpoint "${AUDIT_CHECKPOINT}" --json >"${WORK_DIR}/audit-verify-checkpoint.json" \
     || fail "vulnfrog audit verify --checkpoint failed"
-python3 - "${WORK_DIR}/audit-verify-checkpoint.json" <<'PY' || fail "vulnfrog audit verify --checkpoint invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/audit-verify-checkpoint.json" <<'PY' || fail "vulnfrog audit verify --checkpoint invalid"
 assert d.get("valid") is True, d
 assert d.get("checkpoint_verified") is True, d
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":151,"method":"tools/call","params":{"name":"verify_audit_log","arguments":{}}}' \
     "${WORK_DIR}/mcp-audit-verify.json" "tools/call verify_audit_log"
-python3 - "${WORK_DIR}/mcp-audit-verify.json" "${WORK_DIR}/audit-verify-cli.json" <<'PY' || fail "MCP tools/call verify_audit_log invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d["error"]
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-audit-verify.json "${WORK_DIR}"/audit-verify-cli.json <<'PY' || fail "MCP tools/call verify_audit_log invalid"
 assert payload.get("valid") is True, payload
 cli = json.load(open(sys.argv[2], encoding="utf-8"))
 assert payload.get("checkpoint") == cli.get("checkpoint"), (payload.get("checkpoint"), cli.get("checkpoint"))
@@ -1839,9 +1828,7 @@ PY
 
 # --- v0.10.2 MCP onboarding prompts ---------------------------------------------------------
 mcp_post '{"jsonrpc":"2.0","id":6,"method":"prompts/list"}' "${WORK_DIR}/mcp-prompts.json" "prompts/list"
-python3 - "${WORK_DIR}/mcp-prompts.json" <<'PY' || fail "MCP prompts/list invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/mcp-prompts.json" <<'PY' || fail "MCP prompts/list invalid"
 result = d.get("result") or {}
 prompts = result.get("prompts")
 assert prompts is not None, sorted(result)
@@ -1852,9 +1839,7 @@ PY
 
 mcp_post '{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"onboard_workspace","arguments":{}}}' \
     "${WORK_DIR}/mcp-prompt-onboard.json" "prompts/get onboard_workspace"
-python3 - "${WORK_DIR}/mcp-prompt-onboard.json" <<'PY' || fail "MCP prompts/get onboard_workspace invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/mcp-prompt-onboard.json" <<'PY' || fail "MCP prompts/get onboard_workspace invalid"
 assert "error" not in d, d.get("error")
 result = d.get("result") or {}
 messages = result.get("messages") or []
@@ -1870,9 +1855,7 @@ PY
 
 mcp_post '{"jsonrpc":"2.0","id":8,"method":"prompts/get","params":{"name":"add_server","arguments":{"hostname":"app-01","tags":"env=prod,role=web"}}}' \
     "${WORK_DIR}/mcp-prompt-add-server.json" "prompts/get add_server"
-python3 - "${WORK_DIR}/mcp-prompt-add-server.json" <<'PY' || fail "MCP prompts/get add_server invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/mcp-prompt-add-server.json" <<'PY' || fail "MCP prompts/get add_server invalid"
 assert "error" not in d, d.get("error")
 result = d.get("result") or {}
 messages = result.get("messages") or []
@@ -1887,15 +1870,7 @@ PY
 # --- v0.10.2 MCP install command generation -------------------------------------------------
 mcp_post '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_agent_install_command","arguments":{"enable_logs":true,"enable_ebpf":true,"canary_paths":["/etc/vulnfrog/canary.txt"],"tags":{"env":"prod","tier":"edge"}}}}' \
     "${WORK_DIR}/mcp-install-command.json" "tools/call get_agent_install_command"
-python3 - "${WORK_DIR}/mcp-install-command.json" <<'PY' || fail "MCP get_agent_install_command invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d.get("error")
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-install-command.json <<'PY' || fail "MCP get_agent_install_command invalid"
 assert payload.get("mode") == "pair", payload
 command = payload.get("install_command") or ""
 assert command.strip(), payload
@@ -1906,29 +1881,13 @@ PY
 # --- v0.10.2 MCP host tags: set, replace, and tag-scoped fleet reads ------------------------
 mcp_post "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"set_host_tags\",\"arguments\":{\"host_id\":\"${PROD_API_HOST_ID}\",\"tags\":{\"owner\":\"smoke-team\",\"pci\":\"\"}}}}" \
     "${WORK_DIR}/mcp-set-tags.json" "tools/call set_host_tags"
-python3 - "${WORK_DIR}/mcp-set-tags.json" <<'PY' || fail "MCP set_host_tags invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d.get("error")
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-set-tags.json <<'PY' || fail "MCP set_host_tags invalid"
 assert isinstance(payload, dict) and payload, payload
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_fleet_overview","arguments":{"tags":{"owner":"smoke-team"}}}}' \
     "${WORK_DIR}/mcp-fleet-overview.json" "tools/call get_fleet_overview"
-python3 - "${WORK_DIR}/mcp-fleet-overview.json" <<'PY' || fail "MCP get_fleet_overview tag filter invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d.get("error")
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-fleet-overview.json <<'PY' || fail "MCP get_fleet_overview tag filter invalid"
 assert payload.get("host_count") == 1, payload
 hosts = payload.get("hosts") or []
 assert len(hosts) == 1, hosts
@@ -1939,28 +1898,14 @@ PY
 
 mcp_post '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"list_hosts","arguments":{"tags":{"pci":""}}}}' \
     "${WORK_DIR}/mcp-tag-hosts.json" "tools/call list_hosts (key-only tag)"
-python3 - "${WORK_DIR}/mcp-tag-hosts.json" <<'PY' || fail "MCP list_hosts key-only tag filter invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d.get("error")
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-tag-hosts.json <<'PY' || fail "MCP list_hosts key-only tag filter invalid"
 names = {(h.get("hostname") or (h.get("host") or {}).get("hostname")) for h in (payload.get("hosts") or []) if isinstance(h, dict)}
 assert names == {"prod-api-1"}, names
 PY
 
 mcp_post '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"list_findings","arguments":{"tags":{"owner":"smoke-team"}}}}' \
     "${WORK_DIR}/mcp-tag-findings.json" "tools/call list_findings (tag filter)"
-python3 - "${WORK_DIR}/mcp-tag-findings.json" "${PROD_API_HOST_ID}" <<'PY' || fail "MCP list_findings tag filter invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d.get("error")
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-tag-findings.json "${PROD_API_HOST_ID}" <<'PY' || fail "MCP list_findings tag filter invalid"
 findings = payload.get("findings") or []
 assert findings, "no findings matched owner=smoke-team"
 assert all(f.get("host_id") == sys.argv[2] for f in findings), sorted({f.get("host_id") for f in findings})
@@ -1968,14 +1913,7 @@ PY
 
 mcp_post '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"get_crypto_posture","arguments":{"tags":{"owner":"smoke-team"}}}}' \
     "${WORK_DIR}/mcp-tag-crypto.json" "tools/call get_crypto_posture (tag filter)"
-python3 - "${WORK_DIR}/mcp-tag-crypto.json" <<'PY' || fail "MCP get_crypto_posture tag filter invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d.get("error")
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/mcp-tag-crypto.json <<'PY' || fail "MCP get_crypto_posture tag filter invalid"
 hosts = payload.get("hosts") or []
 assert hosts, "crypto posture returned no hosts"
 names = {h.get("hostname") for h in hosts if isinstance(h, dict)}
@@ -1986,9 +1924,7 @@ PY
 HARDEN_STATUS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/hardening-status.json" -w '%{http_code}' \
     "${BASE_URL}/api/v1/auth/status")" || fail "GET /api/v1/auth/status (hardening) failed"
 [ "${HARDEN_STATUS_CODE}" = "200" ] || fail "GET /api/v1/auth/status (hardening) returned HTTP ${HARDEN_STATUS_CODE}"
-python3 - "${WORK_DIR}/hardening-status.json" <<'PY' || fail "auth status does not report closed-by-default HTTP bootstrap"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/hardening-status.json" <<'PY' || fail "auth status does not report closed-by-default HTTP bootstrap"
 assert d.get("initialized") is True, d
 assert d.get("http_bootstrap_enabled") is False, d
 PY
@@ -2048,9 +1984,7 @@ RBAC_KEY_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/rbac
     -d '{"name":"smoke-hosts-read","scopes":["hosts:read"]}' \
     "${BASE_URL}/api/v1/api-keys")" || fail "POST /api/v1/api-keys (hosts:read) failed"
 [ "${RBAC_KEY_CODE}" = "201" ] || fail "POST /api/v1/api-keys returned HTTP ${RBAC_KEY_CODE}, want 201"
-read -r RBAC_KEY RBAC_KEY_ID <<<"$(python3 - "${WORK_DIR}/rbac-key.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+read -r RBAC_KEY RBAC_KEY_ID <<<"$(json_check "${WORK_DIR}/rbac-key.json" <<'PY'
 print(d.get("raw_key", ""), (d.get("api_key") or {}).get("id", ""))
 PY
 )" || fail "could not read hosts:read key response"
@@ -2060,9 +1994,7 @@ RBAC_HOST_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/rba
     -H "Authorization: Bearer ${RBAC_KEY}" "${BASE_URL}/api/v1/hosts/${HOST_ID}")" \
     || fail "GET /api/v1/hosts/{id} with hosts:read key failed"
 [ "${RBAC_HOST_CODE}" = "200" ] || fail "hosts:read key GET /api/v1/hosts/{id} returned HTTP ${RBAC_HOST_CODE}, want 200"
-python3 - "${WORK_DIR}/rbac-host.json" <<'PY' || fail "REST host detail leaked sections beyond hosts:read"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/rbac-host.json" <<'PY' || fail "REST host detail leaked sections beyond hosts:read"
 assert "host" in d, d.keys()
 forbidden = {"findings", "drift", "attack_surface", "latest_snapshot", "previous_snapshot"}
 present = forbidden & set(d)
@@ -2076,15 +2008,7 @@ RBAC_MCP_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/rbac
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_host_detail\",\"arguments\":{\"host_id\":\"${HOST_ID}\"}}}" \
     "${BASE_URL}/mcp")" || fail "MCP get_host_detail with hosts:read key failed"
 [ "${RBAC_MCP_CODE}" = "200" ] || fail "MCP get_host_detail with hosts:read key returned HTTP ${RBAC_MCP_CODE}, want 200"
-python3 - "${WORK_DIR}/rbac-mcp-host.json" <<'PY' || fail "MCP get_host_detail leaked sections beyond hosts:read"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d.get("error")
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/rbac-mcp-host.json <<'PY' || fail "MCP get_host_detail leaked sections beyond hosts:read"
 assert "host" in payload, payload.keys()
 forbidden = {"findings", "drift", "attack_surface", "latest_snapshot", "previous_snapshot"}
 present = forbidden & set(payload)
@@ -2113,9 +2037,7 @@ OAUTH_REDIRECT_URI="http://127.0.0.1:43210/callback"
 PR_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth-pr.json" -w '%{http_code}' \
     "${BASE_URL}/.well-known/oauth-protected-resource")" || fail "GET oauth-protected-resource failed"
 [ "${PR_CODE}" = "200" ] || fail "GET /.well-known/oauth-protected-resource returned HTTP ${PR_CODE}"
-python3 - "${WORK_DIR}/oauth-pr.json" <<'PY' || fail "oauth-protected-resource metadata invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/oauth-pr.json" <<'PY' || fail "oauth-protected-resource metadata invalid"
 assert str(d.get("resource", "")).endswith("/mcp"), d
 assert d.get("authorization_servers"), d
 PY
@@ -2123,9 +2045,7 @@ PY
 AS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth-as.json" -w '%{http_code}' \
     "${BASE_URL}/.well-known/oauth-authorization-server")" || fail "GET oauth-authorization-server failed"
 [ "${AS_CODE}" = "200" ] || fail "GET /.well-known/oauth-authorization-server returned HTTP ${AS_CODE}"
-python3 - "${WORK_DIR}/oauth-as.json" <<'PY' || fail "oauth-authorization-server metadata invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/oauth-as.json" <<'PY' || fail "oauth-authorization-server metadata invalid"
 for key in ("authorization_endpoint", "token_endpoint", "registration_endpoint",
             "device_authorization_endpoint", "revocation_endpoint"):
     value = d.get(key)
@@ -2139,23 +2059,9 @@ REG_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth-reg
     -d "{\"client_name\":\"Smoke MCP Client\",\"redirect_uris\":[\"${OAUTH_REDIRECT_URI}\"]}" \
     "${BASE_URL}/oauth/register")" || fail "POST /oauth/register failed"
 [ "${REG_CODE}" = "201" ] || fail "POST /oauth/register returned HTTP ${REG_CODE}"
-OAUTH_CLIENT_ID="$(python3 - "${WORK_DIR}/oauth-register.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-client_id = d.get("client_id") or ""
-if not client_id:
-    raise SystemExit("registration missing client_id")
-print(client_id)
-PY
-)" || fail "dynamic client registration missing client_id"
+OAUTH_CLIENT_ID="$(json_scalar "${WORK_DIR}/oauth-register.json" client_id)" || fail "dynamic client registration missing client_id"
 
-PKCE="$(python3 - <<'PY'
-import base64, hashlib, secrets
-verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).rstrip(b"=").decode()
-challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-print(verifier, challenge)
-PY
-)"
+PKCE="$(oauth_pkce)"
 read -r CODE_VERIFIER CODE_CHALLENGE <<<"${PKCE}"
 [ -n "${CODE_VERIFIER}" ] && [ -n "${CODE_CHALLENGE}" ] || fail "could not generate PKCE verifier/challenge"
 
@@ -2172,15 +2078,7 @@ AUTH_GET_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "code_challenge_method=S256" \
     -o "${WORK_DIR}/oauth-authorize.html" -w '%{http_code}')" || fail "GET /oauth/authorize failed"
 [ "${AUTH_GET_CODE}" = "200" ] || fail "GET /oauth/authorize returned HTTP ${AUTH_GET_CODE}"
-CSRF_TOKEN="$(python3 - "${WORK_DIR}/oauth-authorize.html" <<'PY'
-import re, sys
-html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-match = re.search(r'name="csrf_token" value="([^"]+)"', html)
-if not match:
-    raise SystemExit("csrf token missing from authorize page")
-print(match.group(1))
-PY
-)" || fail "could not extract authorize csrf_token"
+CSRF_TOKEN="$(extract_csrf "${WORK_DIR}/oauth-authorize.html" "authorize page")" || fail "could not extract authorize csrf_token"
 
 AUTH_POST_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     -c "${OAUTH_JAR}" -b "${OAUTH_JAR}" \
@@ -2204,21 +2102,7 @@ for headers in "${WORK_DIR}/oauth-authorize-get.headers" "${WORK_DIR}/oauth-auth
     grep -Eqi "^content-security-policy:.*form-action 'self' http://127.0.0.1:43210" "${headers}" \
         || fail "authorize response missing CSP form-action in ${headers}"
 done
-AUTH_CODE="$(python3 - "${WORK_DIR}/oauth-authorize-post.headers" <<'PY'
-import sys
-from urllib.parse import urlsplit, parse_qs
-location = ""
-for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
-    if line.lower().startswith("location:"):
-        location = line.split(":", 1)[1].strip()
-if not location:
-    raise SystemExit("authorize redirect missing Location header")
-code = parse_qs(urlsplit(location).query).get("code", [""])[0]
-if not code:
-    raise SystemExit("authorize redirect missing code")
-print(code)
-PY
-)" || fail "authorize redirect did not yield an authorization code"
+AUTH_CODE="$(extract_auth_code "${WORK_DIR}/oauth-authorize-post.headers")" || fail "authorize redirect did not yield an authorization code"
 
 TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth-token.json" -w '%{http_code}' \
     -X POST "${BASE_URL}/oauth/token" \
@@ -2228,12 +2112,7 @@ TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth-t
     --data-urlencode "client_id=${OAUTH_CLIENT_ID}" \
     --data-urlencode "code_verifier=${CODE_VERIFIER}")" || fail "POST /oauth/token (authorization_code) failed"
 [ "${TOKEN_CODE}" = "200" ] || fail "POST /oauth/token (authorization_code) returned HTTP ${TOKEN_CODE}"
-read -r OAUTH_ACCESS OAUTH_REFRESH <<<"$(python3 - "${WORK_DIR}/oauth-token.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-print(d.get("access_token", ""), d.get("refresh_token", ""))
-PY
-)" || fail "could not read authorization_code tokens"
+read -r OAUTH_ACCESS OAUTH_REFRESH <<<"$(oauth_tokens "${WORK_DIR}/oauth-token.json")" || fail "could not read authorization_code tokens"
 printf '%s' "${OAUTH_ACCESS}" | grep -q '^vfo_' || fail "access token missing vfo_ prefix"
 printf '%s' "${OAUTH_REFRESH}" | grep -q '^vfr_' || fail "refresh token missing vfr_ prefix"
 
@@ -2244,15 +2123,7 @@ OAUTH_MCP_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oau
     -d '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"list_workspaces","arguments":{}}}' \
     "${BASE_URL}/mcp")" || fail "POST /mcp (OAuth token) failed"
 [ "${OAUTH_MCP_CODE}" = "200" ] || fail "POST /mcp with OAuth token returned HTTP ${OAUTH_MCP_CODE}"
-python3 - "${WORK_DIR}/oauth-mcp-workspaces.json" <<'PY' || fail "OAuth MCP list_workspaces invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert "error" not in d, d.get("error")
-result = d.get("result") or {}
-assert not result.get("isError"), result
-content = result.get("content") or []
-assert content, "empty tool content"
-payload = json.loads(content[0]["text"])
+mcp_check "${WORK_DIR}"/oauth-mcp-workspaces.json <<'PY' || fail "OAuth MCP list_workspaces invalid"
 assert "workspaces" in payload and payload["workspaces"], payload
 PY
 
@@ -2262,12 +2133,7 @@ REFRESH_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth
     --data-urlencode "refresh_token=${OAUTH_REFRESH}" \
     --data-urlencode "client_id=${OAUTH_CLIENT_ID}")" || fail "POST /oauth/token (refresh_token) failed"
 [ "${REFRESH_CODE}" = "200" ] || fail "POST /oauth/token (refresh_token) returned HTTP ${REFRESH_CODE}"
-read -r ROTATED_ACCESS ROTATED_REFRESH <<<"$(python3 - "${WORK_DIR}/oauth-refresh.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-print(d.get("access_token", ""), d.get("refresh_token", ""))
-PY
-)" || fail "could not read rotated tokens"
+read -r ROTATED_ACCESS ROTATED_REFRESH <<<"$(oauth_tokens "${WORK_DIR}/oauth-refresh.json")" || fail "could not read rotated tokens"
 [ "${ROTATED_ACCESS}" != "${OAUTH_ACCESS}" ] || fail "refresh rotation returned the same access token"
 [ "${ROTATED_REFRESH}" != "${OAUTH_REFRESH}" ] || fail "refresh rotation returned the same refresh token"
 
@@ -2360,20 +2226,7 @@ VULNFROG_SESSION_SECRET="smoke-boot-session-secret-0123456789abcdef" \
     "$CLI_BIN" serve --airgap-mode=false --listen "127.0.0.1:${BOOT_PORT}" --base-url "${BOOT_URL}" \
     --db "${WORK_DIR}/bootstrap.db" --log-dir "${WORK_DIR}/bootstrap-logs" >"${WORK_DIR}/bootstrap-server.log" 2>&1 &
 BOOT_SERVER_PID=$!
-boot_ready=0
-i=0
-while [ "$i" -lt 75 ]; do
-    if ! kill -0 "${BOOT_SERVER_PID}" 2>/dev/null; then
-        break
-    fi
-    if curl -fsS --connect-timeout 2 --max-time 10 "${BOOT_URL}/api/v1/health" >/dev/null 2>&1; then
-        boot_ready=1
-        break
-    fi
-    sleep 0.2
-    i=$((i + 1))
-done
-if [ "${boot_ready}" -ne 1 ]; then
+if ! wait_health "${BOOT_URL}/api/v1/health" 75 0.2 "${BOOT_SERVER_PID}"; then
     cat "${WORK_DIR}/bootstrap-server.log" >&2 || true
     fail "bootstrap server did not become healthy at ${BOOT_URL}"
 fi
@@ -2418,9 +2271,7 @@ done
 "$CLI_BIN" role create --name "auditor" --permissions "hosts:read,compliance:export" >/dev/null \
     || fail "vulnfrog role create failed"
 "$CLI_BIN" role list --json >"${WORK_DIR}/roles.json" || fail "vulnfrog role list --json failed"
-python3 - "${WORK_DIR}/roles.json" <<'PY' || fail "custom auditor role not listed correctly"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/roles.json" <<'PY' || fail "custom auditor role not listed correctly"
 roles = d.get("roles", d if isinstance(d, list) else [])
 matches = [r for r in roles if isinstance(r, dict) and r.get("name") == "auditor"]
 assert matches, "auditor role missing"
@@ -2431,9 +2282,7 @@ PY
 # Invite + join creates the auditor account and membership.
 "$CLI_BIN" invite create --email "auditor@example.test" --role "auditor" --json >"${WORK_DIR}/invite.json" \
     || fail "vulnfrog invite create failed"
-INVITE_URL="$(python3 - "${WORK_DIR}/invite.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+INVITE_URL="$(json_check "${WORK_DIR}/invite.json" <<'PY'
 url = d.get("invite_url") or ""
 if not url:
     raise SystemExit("invite response missing invite_url")
@@ -2447,12 +2296,7 @@ DEVICE_CODE_HTTP="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/d
     -X POST "${BOOT_URL}/oauth/device" \
     --data-urlencode "client_id=vulnfrog-cli")" || fail "POST /oauth/device failed"
 [ "${DEVICE_CODE_HTTP}" = "200" ] || fail "POST /oauth/device returned HTTP ${DEVICE_CODE_HTTP}"
-read -r DEVICE_CODE USER_CODE <<<"$(python3 - "${WORK_DIR}/device.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-print(d.get("device_code", ""), d.get("user_code", ""))
-PY
-)" || fail "could not read device authorization response"
+read -r DEVICE_CODE USER_CODE <<<"$(json_pair "${WORK_DIR}/device.json" device_code user_code)" || fail "could not read device authorization response"
 [ -n "${DEVICE_CODE}" ] || fail "device flow missing device_code"
 [ -n "${USER_CODE}" ] || fail "device flow missing user_code"
 
@@ -2464,9 +2308,7 @@ DEVICE_TOKEN_HTTP="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/
     --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:device_code" \
     --data-urlencode "device_code=${DEVICE_CODE}")" || fail "POST /oauth/token (device_code) failed"
 [ "${DEVICE_TOKEN_HTTP}" = "200" ] || fail "POST /oauth/token (device_code) returned HTTP ${DEVICE_TOKEN_HTTP}"
-AUDITOR_TOKEN="$(python3 - "${WORK_DIR}/device-token.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+AUDITOR_TOKEN="$(json_check "${WORK_DIR}/device-token.json" <<'PY'
 token = d.get("access_token") or ""
 if not token:
     raise SystemExit("device token response missing access_token")
@@ -2520,23 +2362,9 @@ BOOT_REG_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/boot
     -d "{\"client_name\":\"Smoke Operator Consent\",\"redirect_uris\":[\"${BOOT_OAUTH_REDIRECT_URI}\"]}" \
     "${BOOT_URL}/oauth/register")" || fail "POST /oauth/register (bootstrap consent) failed"
 [ "${BOOT_REG_CODE}" = "201" ] || fail "POST /oauth/register (bootstrap consent) returned HTTP ${BOOT_REG_CODE}"
-BOOT_OAUTH_CLIENT_ID="$(python3 - "${WORK_DIR}/boot-oauth-register.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-client_id = d.get("client_id") or ""
-if not client_id:
-    raise SystemExit("registration missing client_id")
-print(client_id)
-PY
-)" || fail "bootstrap OAuth registration missing client_id"
+BOOT_OAUTH_CLIENT_ID="$(json_scalar "${WORK_DIR}/boot-oauth-register.json" client_id)" || fail "bootstrap OAuth registration missing client_id"
 
-BOOT_PKCE="$(python3 - <<'PY'
-import base64, hashlib, secrets
-verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).rstrip(b"=").decode()
-challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-print(verifier, challenge)
-PY
-)"
+BOOT_PKCE="$(oauth_pkce)"
 read -r BOOT_CODE_VERIFIER BOOT_CODE_CHALLENGE <<<"${BOOT_PKCE}"
 [ -n "${BOOT_CODE_VERIFIER}" ] && [ -n "${BOOT_CODE_CHALLENGE}" ] || fail "could not generate bootstrap PKCE verifier/challenge"
 
@@ -2552,15 +2380,7 @@ BOOT_AUTH_GET_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "code_challenge_method=S256" \
     -o "${WORK_DIR}/boot-oauth-login.html" -w '%{http_code}')" || fail "GET /oauth/authorize (bootstrap consent) failed"
 [ "${BOOT_AUTH_GET_CODE}" = "200" ] || fail "GET /oauth/authorize (bootstrap consent) returned HTTP ${BOOT_AUTH_GET_CODE}"
-BOOT_CSRF_TOKEN="$(python3 - "${WORK_DIR}/boot-oauth-login.html" <<'PY'
-import re, sys
-html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-match = re.search(r'name="csrf_token" value="([^"]+)"', html)
-if not match:
-    raise SystemExit("csrf token missing from bootstrap login page")
-print(match.group(1))
-PY
-)" || fail "could not extract bootstrap login csrf_token"
+BOOT_CSRF_TOKEN="$(extract_csrf "${WORK_DIR}/boot-oauth-login.html" "bootstrap login page")" || fail "could not extract bootstrap login csrf_token"
 
 BOOT_LOGIN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     -c "${BOOT_OAUTH_JAR}" -b "${BOOT_OAUTH_JAR}" \
@@ -2589,15 +2409,7 @@ for needle in ("<details", "Customize individual permissions",
 assert "<script" not in html.lower(), "consent page must not contain <script"
 PY
 
-BOOT_CONSENT_CSRF="$(python3 - "${WORK_DIR}/boot-oauth-consent.html" <<'PY'
-import re, sys
-html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-match = re.search(r'name="csrf_token" value="([^"]+)"', html)
-if not match:
-    raise SystemExit("csrf token missing from bootstrap consent page")
-print(match.group(1))
-PY
-)" || fail "could not extract bootstrap consent csrf_token"
+BOOT_CONSENT_CSRF="$(extract_csrf "${WORK_DIR}/boot-oauth-consent.html" "bootstrap consent page")" || fail "could not extract bootstrap consent csrf_token"
 
 BOOT_APPROVE_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     -c "${BOOT_OAUTH_JAR}" -b "${BOOT_OAUTH_JAR}" \
@@ -2613,21 +2425,7 @@ BOOT_APPROVE_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "csrf_token=${BOOT_CONSENT_CSRF}" \
     --data-urlencode "decision=approve_operator")" || fail "POST /oauth/authorize (approve_operator) failed"
 [ "${BOOT_APPROVE_CODE}" = "302" ] || fail "POST /oauth/authorize (approve_operator) returned HTTP ${BOOT_APPROVE_CODE}, want 302"
-BOOT_AUTH_CODE="$(python3 - "${WORK_DIR}/boot-oauth-approve.headers" <<'PY'
-import sys
-from urllib.parse import urlsplit, parse_qs
-location = ""
-for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
-    if line.lower().startswith("location:"):
-        location = line.split(":", 1)[1].strip()
-if not location:
-    raise SystemExit("authorize redirect missing Location header")
-code = parse_qs(urlsplit(location).query).get("code", [""])[0]
-if not code:
-    raise SystemExit("authorize redirect missing code")
-print(code)
-PY
-)" || fail "approve_operator redirect did not yield an authorization code"
+BOOT_AUTH_CODE="$(extract_auth_code "${WORK_DIR}/boot-oauth-approve.headers")" || fail "approve_operator redirect did not yield an authorization code"
 
 BOOT_TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/boot-oauth-token.json" -w '%{http_code}' \
     -X POST "${BOOT_URL}/oauth/token" \
@@ -2637,22 +2435,12 @@ BOOT_TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/bo
     --data-urlencode "client_id=${BOOT_OAUTH_CLIENT_ID}" \
     --data-urlencode "code_verifier=${BOOT_CODE_VERIFIER}")" || fail "POST /oauth/token (approve_operator) failed"
 [ "${BOOT_TOKEN_CODE}" = "200" ] || fail "POST /oauth/token (approve_operator) returned HTTP ${BOOT_TOKEN_CODE}"
-BOOT_OPERATOR_TOKEN="$(python3 - "${WORK_DIR}/boot-oauth-token.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-token = d.get("access_token") or ""
-if not token:
-    raise SystemExit("operator token response missing access_token")
-print(token)
-PY
-)" || fail "operator token response missing access_token"
+BOOT_OPERATOR_TOKEN="$(json_scalar "${WORK_DIR}/boot-oauth-token.json" access_token)" || fail "operator token response missing access_token"
 
 BOOT_ME_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/boot-oauth-me.json" -w '%{http_code}' \
     -H "Authorization: Bearer ${BOOT_OPERATOR_TOKEN}" "${BOOT_URL}/api/v1/auth/me")" || fail "GET /api/v1/auth/me (operator) failed"
 [ "${BOOT_ME_CODE}" = "200" ] || fail "GET /api/v1/auth/me (operator) returned HTTP ${BOOT_ME_CODE}"
-python3 - "${WORK_DIR}/boot-oauth-me.json" <<'PY' || fail "Fleet Operator preset scopes are incorrect"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/boot-oauth-me.json" <<'PY' || fail "Fleet Operator preset scopes are incorrect"
 principal = d.get("principal") if isinstance(d.get("principal"), dict) else d
 perms = set(principal.get("permissions") or [])
 required = {"hosts:read", "hosts:enroll", "findings:suppress", "alerts:write", "compliance:export", "compliance:policy"}
@@ -2685,9 +2473,7 @@ if [ -z "${PAIR_CODE}" ]; then
 fi
 
 "$CLI_BIN" enroll pending --json >"${WORK_DIR}/pairings.json" || fail "vulnfrog enroll pending --json failed"
-python3 - "${WORK_DIR}/pairings.json" "${PAIR_CODE}" <<'PY' || fail "enroll pending --json did not list the pairing code"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/pairings.json" "${PAIR_CODE}" <<'PY' || fail "enroll pending --json did not list the pairing code"
 want = sys.argv[2]
 found = []
 def walk(o):
@@ -2703,9 +2489,7 @@ walk(d)
 assert want in found, f"{want} not in {found}"
 PY
 
-PAIRED_HOSTNAME="$(python3 - "${WORK_DIR}/pairings.json" "${PAIR_CODE}" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+PAIRED_HOSTNAME="$(json_check "${WORK_DIR}/pairings.json" "${PAIR_CODE}" <<'PY'
 want = sys.argv[2]
 result = ""
 def walk(o):
@@ -2740,7 +2524,7 @@ wait "${AGENT_PID}" || { cat "${WORK_DIR}/agent-pair.log" >&2 || true; fail "vul
 AGENT_PID=""
 
 [ -f "${WORK_DIR}/paired.token" ] || fail "pair did not persist ${WORK_DIR}/paired.token"
-PAIR_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${WORK_DIR}/paired.token")" \
+PAIR_PERM="$(file_perm "${WORK_DIR}/paired.token")" \
     || fail "could not stat paired.token"
 [ "${PAIR_PERM}" = "600" ] || fail "paired token permissions are ${PAIR_PERM}, want 600"
 PAIRED_TOKEN="$(cat "${WORK_DIR}/paired.token")"
@@ -2764,12 +2548,10 @@ if printf '%s\n' "${NB_PAIR_OUTPUT}" | grep -q -- '--workspace <workspace>'; the
 fi
 NB_PENDING="${WORK_DIR}/nb-agent.token.pending"
 [ -f "${NB_PENDING}" ] || fail "pair --non-blocking did not create ${NB_PENDING}"
-NB_PENDING_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${NB_PENDING}")" \
+NB_PENDING_PERM="$(file_perm "${NB_PENDING}")" \
     || fail "could not stat nb-agent.token.pending"
 [ "${NB_PENDING_PERM}" = "600" ] || fail "nb-agent.token.pending permissions are ${NB_PENDING_PERM}, want 600"
-python3 - "${NB_PENDING}" <<'PY' || fail "nb-agent.token.pending is missing pairing_id/poll_secret"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${NB_PENDING}" <<'PY' || fail "nb-agent.token.pending is missing pairing_id/poll_secret"
 assert d.get("pairing_id"), d
 assert d.get("poll_secret"), d
 PY
@@ -2783,9 +2565,7 @@ printf '%s\n' "${BG_PAIR_OUTPUT}" | grep -Eq 'PAIR-[A-Z0-9]{4,}' \
 # --- v0.12.0 async snapshot ingest: 202 + analysis_pending -> host converges -----------------
 "$CLI_BIN" host "${PAIRED_HOSTNAME}" --json >"${WORK_DIR}/paired-host-before-async.json" \
     || fail "vulnfrog host (paired, before async) --json failed"
-PAIRED_HOST_ID="$(python3 - "${WORK_DIR}/paired-host-before-async.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+PAIRED_HOST_ID="$(json_check "${WORK_DIR}/paired-host-before-async.json" <<'PY'
 host = d.get("host") if isinstance(d.get("host"), dict) else d
 host_id = host.get("id") or ""
 if not host_id:
@@ -2807,9 +2587,7 @@ ASYNC_SNAP_CODE="$(curl -sS --connect-timeout 2 --max-time 15 -o "${WORK_DIR}/as
     -H "Authorization: Bearer ${PAIRED_TOKEN}" -H "Content-Type: application/json" \
     -d "${ASYNC_PAYLOAD}" "${BOOT_URL}/api/v1/ingest/snapshot?async=1")" || fail "POST /api/v1/ingest/snapshot?async=1 failed"
 [ "${ASYNC_SNAP_CODE}" = "202" ] || { cat "${WORK_DIR}/async-snapshot.json" >&2 || true; fail "async snapshot returned HTTP ${ASYNC_SNAP_CODE}, want 202"; }
-ASYNC_SNAPSHOT_ID="$(python3 - "${WORK_DIR}/async-snapshot.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+ASYNC_SNAPSHOT_ID="$(json_check "${WORK_DIR}/async-snapshot.json" <<'PY'
 assert d.get("status") == "accepted", d
 assert d.get("analysis_status") == "pending", d
 snapshot_id = d.get("snapshot_id") or ""
@@ -2857,9 +2635,7 @@ EMPTY_COMPLIANCE_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_D
     -H "Authorization: Bearer ${EMPTY_KEY}" "${BOOT_URL}/api/v1/compliance/summary")" \
     || fail "GET /api/v1/compliance/summary on an empty workspace failed"
 [ "${EMPTY_COMPLIANCE_CODE}" = "200" ] || { cat "${WORK_DIR}/empty-compliance.json" >&2 || true; fail "empty workspace compliance summary returned HTTP ${EMPTY_COMPLIANCE_CODE}, want 200"; }
-python3 - "${WORK_DIR}/empty-compliance.json" <<'PY' || fail "empty workspace compliance readiness is not insufficient_evidence/zero"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/empty-compliance.json" <<'PY' || fail "empty workspace compliance readiness is not insufficient_evidence/zero"
 assert d.get("assessment_status") == "insufficient_evidence", d
 assert d.get("readiness_score") == 0, d
 assert d.get("control_pass_rate") == 0, d
@@ -2874,9 +2650,7 @@ ENROLL_TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/
     -d '{"label":"v013-evidence","ttl_minutes":15}' \
     "${BOOT_URL}/api/v1/enrollment-tokens")" || fail "POST /api/v1/enrollment-tokens (empty workspace) failed"
 [ "${ENROLL_TOKEN_CODE}" = "201" ] || { cat "${WORK_DIR}/evidence-enroll-token.json" >&2 || true; fail "enrollment token returned HTTP ${ENROLL_TOKEN_CODE}, want 201"; }
-EVIDENCE_ENROLL_TOKEN="$(python3 - "${WORK_DIR}/evidence-enroll-token.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+EVIDENCE_ENROLL_TOKEN="$(json_check "${WORK_DIR}/evidence-enroll-token.json" <<'PY'
 token = d.get("raw_token") or ""
 if not token:
     raise SystemExit("enrollment token response missing raw_token")
@@ -2889,12 +2663,7 @@ EVIDENCE_ENROLL_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DI
     -d "{\"hostname\":\"${EVIDENCE_HOSTNAME}\",\"os\":\"linux\",\"distro\":\"Ubuntu\",\"distro_version\":\"24.04\",\"kernel\":\"6.8.0-45-generic\",\"arch\":\"amd64\",\"agent_version\":\"0.13.0\"}" \
     "${BOOT_URL}/api/v1/ingest/enroll")" || fail "POST /api/v1/ingest/enroll (evidence host) failed"
 [ "${EVIDENCE_ENROLL_CODE}" = "200" ] || { cat "${WORK_DIR}/evidence-enroll.json" >&2 || true; fail "evidence host enroll returned HTTP ${EVIDENCE_ENROLL_CODE}, want 200"; }
-read -r EVIDENCE_HOST_ID EVIDENCE_AGENT_TOKEN < <(python3 - "${WORK_DIR}/evidence-enroll.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-print(d.get("host_id") or "", d.get("agent_token") or "")
-PY
-) || fail "could not extract the evidence host id and agent token"
+read -r EVIDENCE_HOST_ID EVIDENCE_AGENT_TOKEN < <(json_pair "${WORK_DIR}/evidence-enroll.json" host_id agent_token) || fail "could not extract the evidence host id and agent token"
 [ -n "${EVIDENCE_HOST_ID}" ] && [ -n "${EVIDENCE_AGENT_TOKEN}" ] || fail "evidence host enroll response is missing host_id/agent_token"
 
 python3 - "${EVIDENCE_HOSTNAME}" >"${WORK_DIR}/evidence-snap-1.json" <<'PY'
@@ -2932,9 +2701,7 @@ EVIDENCE_SNAP1_CODE="$(curl -sS --connect-timeout 2 --max-time 15 -o "${WORK_DIR
     -d @"${WORK_DIR}/evidence-snap-1.json" "${BOOT_URL}/api/v1/ingest/snapshot?async=1")" \
     || fail "POST /api/v1/ingest/snapshot?async=1 (evidence host) failed"
 [ "${EVIDENCE_SNAP1_CODE}" = "202" ] || { cat "${WORK_DIR}/evidence-snap-1-response.json" >&2 || true; fail "evidence snapshot returned HTTP ${EVIDENCE_SNAP1_CODE}, want 202"; }
-EVIDENCE_SNAP1_ID="$(python3 - "${WORK_DIR}/evidence-snap-1-response.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+EVIDENCE_SNAP1_ID="$(json_check "${WORK_DIR}/evidence-snap-1-response.json" <<'PY'
 assert d.get("status") == "accepted", d
 assert d.get("analysis_status") == "pending", d
 sid = d.get("snapshot_id") or ""
@@ -3012,9 +2779,7 @@ EVIDENCE_SNAP2_CODE="$(curl -sS --connect-timeout 2 --max-time 15 -o "${WORK_DIR
     -d @"${WORK_DIR}/evidence-snap-2.json" "${BOOT_URL}/api/v1/ingest/snapshot?async=1")" \
     || fail "POST /api/v1/ingest/snapshot?async=1 (collector unavailable) failed"
 [ "${EVIDENCE_SNAP2_CODE}" = "202" ] || { cat "${WORK_DIR}/evidence-snap-2-response.json" >&2 || true; fail "collector-unavailable snapshot returned HTTP ${EVIDENCE_SNAP2_CODE}, want 202"; }
-EVIDENCE_SNAP2_ID="$(python3 - "${WORK_DIR}/evidence-snap-2-response.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+EVIDENCE_SNAP2_ID="$(json_check "${WORK_DIR}/evidence-snap-2-response.json" <<'PY'
 assert d.get("analysis_status") == "pending", d
 sid = d.get("snapshot_id") or ""
 if not sid:
@@ -3080,9 +2845,7 @@ PY
 # --- v0.10.2 agent tag baseline: server overrides win and stale agent tags are pruned --------
 "$CLI_BIN" host "${PAIRED_HOSTNAME}" --json >"${WORK_DIR}/paired-host-initial.json" \
     || fail "vulnfrog host (paired) --json failed"
-python3 - "${WORK_DIR}/paired-host-initial.json" <<'PY' || fail "paired agent baseline tags missing"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/paired-host-initial.json" <<'PY' || fail "paired agent baseline tags missing"
 host = d.get("host") if isinstance(d.get("host"), dict) else d
 tags = host.get("tags") or {}
 assert tags.get("env") == "agent-val", tags
@@ -3102,9 +2865,7 @@ PY
 
 "$CLI_BIN" host "${PAIRED_HOSTNAME}" --json >"${WORK_DIR}/paired-host-merged.json" \
     || fail "vulnfrog host (paired) --json failed after re-tagging"
-python3 - "${WORK_DIR}/paired-host-merged.json" <<'PY' || fail "agent tag merge/server-override semantics invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/paired-host-merged.json" <<'PY' || fail "agent tag merge/server-override semantics invalid"
 host = d.get("host") if isinstance(d.get("host"), dict) else d
 tags = host.get("tags") or {}
 assert tags.get("env") == "server-override", tags
@@ -3191,15 +2952,8 @@ PY
 WEBHOOK_SECRET="${WEBHOOK_SECRET}" python3 "${WORK_DIR}/mock_server.py" "${MOCK_PORT}" "${WORK_DIR}" \
     >"${WORK_DIR}/mock.log" 2>&1 &
 MOCK_PID=$!
-mock_ready=0
-for ((i=0; i<50; i++)); do
-    if curl -fsS --cacert "${WORK_DIR}/mock.crt" --connect-timeout 1 --max-time 2 "${MOCK_BASE}/health" >/dev/null 2>&1; then
-        mock_ready=1
-        break
-    fi
-    sleep 0.1
-done
-[ "${mock_ready}" -eq 1 ] || { cat "${WORK_DIR}/mock.log" >&2 || true; fail "mock listener did not start"; }
+wait_http_ok "${MOCK_BASE}/health" 50 0.1 "${MOCK_PID}" --cacert "${WORK_DIR}/mock.crt" \
+    || { cat "${WORK_DIR}/mock.log" >&2 || true; fail "mock listener did not start"; }
 
 "$CLI_BIN" webhooks add --name smoke-case --url "${MOCK_BASE}/case" --format native \
     --secret "${WEBHOOK_SECRET}" --events case.opened --min-severity high --include-mcp-token \
@@ -3300,9 +3054,7 @@ TOKEN_HOSTS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
     '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}' \
     "${WORK_DIR}/token-hosts.json" "webhook token list_hosts")"
 [ "${TOKEN_HOSTS_CODE}" = "200" ] || fail "webhook MCP token list_hosts returned HTTP ${TOKEN_HOSTS_CODE}"
-python3 - "${WORK_DIR}/token-hosts.json" <<'PY' || fail "webhook MCP case token was allowed to call list_hosts"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/token-hosts.json" <<'PY' || fail "webhook MCP case token was allowed to call list_hosts"
 assert (d.get("error") or {}).get("code") == -32024 and "result" not in d, d
 PY
 
@@ -3310,9 +3062,7 @@ TOKEN_SUPPRESS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
     '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"suppress_finding","arguments":{"fingerprint":"x","reason":"smoke"}}}' \
     "${WORK_DIR}/token-suppress.json" "webhook token suppress_finding")"
 [ "${TOKEN_SUPPRESS_CODE}" = "200" ] || fail "webhook MCP token suppress_finding returned HTTP ${TOKEN_SUPPRESS_CODE}"
-python3 - "${WORK_DIR}/token-suppress.json" <<'PY' || fail "webhook MCP token was allowed to suppress findings"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/token-suppress.json" <<'PY' || fail "webhook MCP token was allowed to suppress findings"
 assert (d.get("error") or {}).get("code") == -32024 and "result" not in d, d
 PY
 
@@ -3324,9 +3074,7 @@ PY
 TOKEN_CASE_READ_CODE="$(mcp_call_token "${MCP_TOKEN}" \
     "${CASE_READ_PAYLOAD}" "${WORK_DIR}/token-case-read.json" "webhook token resources/read assigned case")"
 [ "${TOKEN_CASE_READ_CODE}" = "200" ] || fail "webhook MCP token resources/read assigned case returned HTTP ${TOKEN_CASE_READ_CODE}"
-python3 - "${WORK_DIR}/token-case-read.json" "${MCP_CASE_ID}" <<'PY' || fail "webhook MCP token could not read its assigned case resource"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/token-case-read.json" "${MCP_CASE_ID}" <<'PY' || fail "webhook MCP token could not read its assigned case resource"
 assert not d.get("error"), d.get("error")
 result = d.get("result") or {}
 contents = result.get("contents") or []
@@ -3343,9 +3091,7 @@ PY
 TOKEN_EVIDENCE_READ_CODE="$(mcp_call_token "${MCP_TOKEN}" \
     "${EVIDENCE_READ_PAYLOAD}" "${WORK_DIR}/token-evidence-read.json" "webhook token resources/read assigned case evidence")"
 [ "${TOKEN_EVIDENCE_READ_CODE}" = "200" ] || fail "webhook MCP token resources/read case evidence returned HTTP ${TOKEN_EVIDENCE_READ_CODE}"
-python3 - "${WORK_DIR}/token-evidence-read.json" "${MCP_CASE_ID}" <<'PY' || fail "webhook MCP token could not read its assigned case evidence resource"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/token-evidence-read.json" "${MCP_CASE_ID}" <<'PY' || fail "webhook MCP token could not read its assigned case evidence resource"
 assert not d.get("error"), d.get("error")
 result = d.get("result") or {}
 assert result.get("contents"), result
@@ -3360,9 +3106,7 @@ PY
 TOKEN_CROSS_CODE="$(mcp_call_token "${MCP_TOKEN}" \
     "${CROSS_CASE_PAYLOAD}" "${WORK_DIR}/token-cross.json" "webhook token resources/read cross-case")"
 [ "${TOKEN_CROSS_CODE}" = "200" ] || fail "webhook MCP token cross-case resource read returned HTTP ${TOKEN_CROSS_CODE}"
-python3 - "${WORK_DIR}/token-cross.json" <<'PY' || fail "webhook MCP token escaped its assigned case resource"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/token-cross.json" <<'PY' || fail "webhook MCP token escaped its assigned case resource"
 error = d.get("error") or {}
 assert error.get("code") == -32024, f"cross-case read was not denied with -32024: {d}"
 PY
@@ -3419,9 +3163,8 @@ PY
 "$CLI_BIN" webhooks add --name smoke-once --url "${MOCK_BASE}/runtime" --secret "${WEBHOOK_SECRET}" \
     --min-severity critical --events runtime.alert --include-mcp-token --repeat-mode once \
     --json >"${WORK_DIR}/webhook-once.json" || fail "vulnfrog webhooks add (repeat_mode once) failed"
-python3 - "${WORK_DIR}/webhook-once.json" <<'PY' || fail "webhook repeat_mode once not set"
-import json, sys
-hook = json.load(open(sys.argv[1], encoding="utf-8"))["webhook"]
+json_check "${WORK_DIR}/webhook-once.json" <<'PY' || fail "webhook repeat_mode once not set"
+hook = d["webhook"]
 assert hook["name"] == "smoke-once" and hook["id"] and hook["repeat_mode"] == "once"
 PY
 
@@ -3447,17 +3190,13 @@ cat >"${WORK_DIR}/recon-payload.json" <<'JSON'
 ]}
 JSON
 post_runtime_file "${WORK_DIR}/recon-payload.json" "${WORK_DIR}/recon.json" "recon burst"
-python3 - "${WORK_DIR}/recon.json" <<'PY' || fail "recon burst batch created no findings"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/recon.json" <<'PY' || fail "recon burst batch created no findings"
 assert d.get("accepted") == 6, d
 assert d.get("findings_created", 0) >= 1, d
 PY
 "$CLI_BIN" findings --category runtime --status open --limit 500 --json >"${WORK_DIR}/runtime-findings.json" \
     || fail "vulnfrog findings --category runtime failed"
-python3 - "${WORK_DIR}/runtime-findings.json" <<'PY' || fail "runtime-agentic-recon-burst finding missing"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/runtime-findings.json" <<'PY' || fail "runtime-agentic-recon-burst finding missing"
 rules = {f.get("rule_id") for f in (d.get("findings") or [])}
 assert "runtime-agentic-recon-burst" in rules, sorted(rules)
 PY
@@ -3469,17 +3208,13 @@ cat >"${WORK_DIR}/canary-payload.json" <<'JSON'
 ]}
 JSON
 post_runtime_file "${WORK_DIR}/canary-payload.json" "${WORK_DIR}/canary.json" "canary trap"
-python3 - "${WORK_DIR}/canary.json" <<'PY' || fail "canary trap batch created no findings"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/canary.json" <<'PY' || fail "canary trap batch created no findings"
 assert d.get("accepted") == 1, d
 assert d.get("findings_created", 0) >= 2, d
 PY
 "$CLI_BIN" findings --category runtime --status open --limit 500 --json >"${WORK_DIR}/runtime-findings2.json" \
     || fail "vulnfrog findings --category runtime failed after canary"
-python3 - "${WORK_DIR}/runtime-findings2.json" <<'PY' || fail "canary/attack-chain runtime findings missing"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/runtime-findings2.json" <<'PY' || fail "canary/attack-chain runtime findings missing"
 findings = d.get("findings") or []
 by_rule = {}
 for f in findings:
@@ -3551,9 +3286,7 @@ PY
 
 # --- v0.20.0 CBOM export, scan-gate CLI, and completion -------------------------------------
 "$CLI_BIN" crypto cbom >"${WORK_DIR}/smoke-cbom.json" || fail "vulnfrog crypto cbom failed"
-python3 - "${WORK_DIR}/smoke-cbom.json" <<'PY' || fail "crypto cbom JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/smoke-cbom.json" <<'PY' || fail "crypto cbom JSON invalid"
 assert d.get("bomFormat") == "CycloneDX", d
 assert d.get("specVersion") == "1.6", d
 PY
@@ -3572,9 +3305,7 @@ rules:
 YAML
 "$CLI_BIN" rules validate --file "${WORK_DIR}/v021-rule.yaml" --json >"${WORK_DIR}/v021-rule.json" \
     || fail "vulnfrog rules validate --json failed for a valid native YAML rule"
-python3 - "${WORK_DIR}/v021-rule.json" <<'PY' || fail "v0.21.0 rules validate JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/v021-rule.json" <<'PY' || fail "v0.21.0 rules validate JSON invalid"
 assert d.get("valid") is True, d
 assert d.get("format") == "yaml", d
 assert d.get("rule_count") == 1, d
@@ -3588,9 +3319,7 @@ JSONL
 "$CLI_BIN" ingest --format json --input "${WORK_DIR}/v021-events.jsonl" --dry-run --json \
     >"${WORK_DIR}/v021-ingest.json" \
     || fail "vulnfrog ingest --format json --dry-run --json failed"
-python3 - "${WORK_DIR}/v021-ingest.json" <<'PY' || fail "v0.21.0 ingest dry-run JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/v021-ingest.json" <<'PY' || fail "v0.21.0 ingest dry-run JSON invalid"
 assert d.get("format") == "json", d
 assert d.get("dry_run") is True, d
 assert d.get("parsed") == 1, d
@@ -3599,9 +3328,7 @@ PY
 
 "$CLI_BIN" compliance frameworks --json >"${WORK_DIR}/v021-frameworks.json" \
     || fail "vulnfrog compliance frameworks --json failed"
-python3 - "${WORK_DIR}/v021-frameworks.json" <<'PY' || fail "v0.21.0 compliance frameworks JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/v021-frameworks.json" <<'PY' || fail "v0.21.0 compliance frameworks JSON invalid"
 frameworks = d.get("frameworks") or []
 expected = {"cis_ubuntu", "cis_rhel", "cis_debian"}
 ids = [f["id"] for f in frameworks]
@@ -3614,9 +3341,7 @@ JSON
 "$CLI_BIN" scan-gate --input "${WORK_DIR}/smoke-scan-gate-input.json" --format cyclonedx-json \
     --fail-on-unknown=false --output json >"${WORK_DIR}/smoke-scan-gate-output.json" \
     || fail "vulnfrog scan-gate failed"
-python3 - "${WORK_DIR}/smoke-scan-gate-output.json" <<'PY' || fail "scan-gate evaluation JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/smoke-scan-gate-output.json" <<'PY' || fail "scan-gate evaluation JSON invalid"
 assert d.get("decision") in ("pass", "fail", "unknown"), d
 assert d.get("complete") is True, d
 assert isinstance(d.get("violations"), list), d
@@ -3630,9 +3355,7 @@ done
 
 # --- v0.20.0 cases + maintenance windows CLI workflow --------------------------------------
 "$CLI_BIN" cases list --json >"${WORK_DIR}/smoke-cases.json" || fail "vulnfrog cases list --json failed"
-SMOKE_CASE_ID="$(python3 - "${WORK_DIR}/smoke-cases.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+SMOKE_CASE_ID="$(json_check "${WORK_DIR}/smoke-cases.json" <<'PY'
 cases = d.get("cases") or []
 assert cases, "server has no cases for cases CLI smoke"
 open_cases = [c for c in cases if c.get("state") == "open"]
@@ -3642,9 +3365,7 @@ PY
 )" || fail "cases list --json did not include an open case"
 "$CLI_BIN" cases show "${SMOKE_CASE_ID}" --json >"${WORK_DIR}/smoke-case-show.json" \
     || fail "vulnfrog cases show failed"
-python3 - "${WORK_DIR}/smoke-case-show.json" "${SMOKE_CASE_ID}" <<'PY' || fail "cases show JSON invalid"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/smoke-case-show.json" "${SMOKE_CASE_ID}" <<'PY' || fail "cases show JSON invalid"
 c = d.get("case") or {}
 assert c.get("id") == sys.argv[2], c
 assert isinstance(d.get("findings"), list), d
@@ -3652,9 +3373,7 @@ assert isinstance(d.get("changes"), list), d
 PY
 "$CLI_BIN" cases ack "${SMOKE_CASE_ID}" --json >"${WORK_DIR}/smoke-case-ack.json" \
     || fail "vulnfrog cases ack failed"
-CASE_VERSION="$(python3 - "${WORK_DIR}/smoke-case-ack.json" "${SMOKE_CASE_ID}" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+CASE_VERSION="$(json_check "${WORK_DIR}/smoke-case-ack.json" "${SMOKE_CASE_ID}" <<'PY'
 c = d.get("case") or {}
 assert c.get("id") == sys.argv[2], c
 assert c.get("version", 0) >= 2, c
@@ -3686,9 +3405,7 @@ PY
 "$CLI_BIN" maintenance create --scope workspace --starts now --duration 2h \
     --reason "smoke patch window" --json >"${WORK_DIR}/smoke-maint-create.json" \
     || fail "vulnfrog maintenance create failed"
-MAINT_ID="$(python3 - "${WORK_DIR}/smoke-maint-create.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+MAINT_ID="$(json_check "${WORK_DIR}/smoke-maint-create.json" <<'PY'
 w = d.get("maintenance_window") or {}
 assert w.get("id"), d
 assert w.get("scope") == "workspace" and w.get("reason") == "smoke patch window", w
@@ -3783,36 +3500,14 @@ DECL_KEY="$(printf '%s\n' "${DECL_KEY_OUT}" | grep -Eo 'vfk_[A-Za-z0-9_-]+' | he
 start_decl_server() {
     "$CLI_BIN" serve --config "${WORK_DIR}/decl-server.yaml" >"${WORK_DIR}/decl-server.log" 2>&1 &
     DECL_SERVER_PID=$!
-    local decl_ready=0 j=0
-    while [ "$j" -lt 75 ]; do
-        if ! kill -0 "${DECL_SERVER_PID}" 2>/dev/null; then
-            break
-        fi
-        if curl -fsS --connect-timeout 2 --max-time 10 "${DECL_URL}/api/v1/health" >/dev/null 2>&1; then
-            decl_ready=1
-            break
-        fi
-        sleep 0.2
-        j=$((j + 1))
-    done
-    if [ "${decl_ready}" -ne 1 ]; then
+    if ! wait_health "${DECL_URL}/api/v1/health" 75 0.2 "${DECL_SERVER_PID}"; then
         cat "${WORK_DIR}/decl-server.log" >&2 || true
         fail "declarative server did not become healthy at ${DECL_URL}"
     fi
 }
 
 stop_decl_server() {
-    if [ -n "${DECL_SERVER_PID}" ] && kill -0 "${DECL_SERVER_PID}" 2>/dev/null; then
-        kill "${DECL_SERVER_PID}" 2>/dev/null || true
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
-            kill -0 "${DECL_SERVER_PID}" 2>/dev/null || break
-            sleep 0.1
-        done
-        if kill -0 "${DECL_SERVER_PID}" 2>/dev/null; then
-            kill -9 "${DECL_SERVER_PID}" 2>/dev/null || true
-        fi
-        wait "${DECL_SERVER_PID}" 2>/dev/null || true
-    fi
+    stop_pid "${DECL_SERVER_PID}"
     DECL_SERVER_PID=""
 }
 
@@ -3932,17 +3627,7 @@ PY
 
 stop_decl_server
 
-if [ -n "${BOOT_SERVER_PID}" ] && kill -0 "${BOOT_SERVER_PID}" 2>/dev/null; then
-    kill "${BOOT_SERVER_PID}" 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "${BOOT_SERVER_PID}" 2>/dev/null || break
-        sleep 0.1
-    done
-    if kill -0 "${BOOT_SERVER_PID}" 2>/dev/null; then
-        kill -9 "${BOOT_SERVER_PID}" 2>/dev/null || true
-    fi
-    wait "${BOOT_SERVER_PID}" 2>/dev/null || true
-fi
+stop_pid "${BOOT_SERVER_PID}"
 BOOT_SERVER_PID=""
 
 # --- v0.10.0 agent self-upgrade: help, dry-run, checksum enforcement & atomic replace --------
@@ -3972,11 +3657,7 @@ magic = b"\x7fELF" if goos == "linux" else b"\xcf\xfa\xed\xfe"
 with open(path, "wb") as handle:
     handle.write(magic + bytes(range(256)))
 PY
-UPG_SHA="$(python3 - "${UPG_DIR}/${UPG_ASSET}" <<'PY'
-import hashlib, sys
-print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
-PY
-)" || fail "could not hash the fake upgrade asset"
+UPG_SHA="$(sha256_file "${UPG_DIR}/${UPG_ASSET}")" || fail "could not hash the fake upgrade asset"
 [ -n "${UPG_SHA}" ] || fail "fake upgrade asset hash is empty"
 printf '%s  %s\n' "${UPG_SHA}" "${UPG_ASSET}" >"${UPG_DIR}/SHA256SUMS"
 
@@ -3996,30 +3677,15 @@ class Handler(SimpleHTTPRequestHandler):
 ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 PY
 UPG_PID=$!
-upg_ready=0
-i=0
-while [ "$i" -lt 50 ]; do
-    if ! kill -0 "${UPG_PID}" 2>/dev/null; then
-        break
-    fi
-    if curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${UPG_PORT}/SHA256SUMS" >/dev/null 2>&1; then
-        upg_ready=1
-        break
-    fi
-    sleep 0.1
-    i=$((i + 1))
-done
-[ "${upg_ready}" -eq 1 ] || fail "fake upgrade HTTP server did not start on port ${UPG_PORT}"
+wait_http_ok "http://127.0.0.1:${UPG_PORT}/SHA256SUMS" 50 0.1 "${UPG_PID}" \
+    || fail "fake upgrade HTTP server did not start on port ${UPG_PORT}"
 
 UPG_URL="http://127.0.0.1:${UPG_PORT}"
 FAKE_TARGET="${WORK_DIR}/fake-agent-bin"
 printf 'placeholder-agent-binary\n' >"${FAKE_TARGET}"
 chmod 700 "${FAKE_TARGET}"
 target_sha() {
-    python3 - "$1" <<'PY'
-import hashlib, sys
-print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
-PY
+    sha256_file "$1"
 }
 FAKE_ORIG_SHA="$(target_sha "${FAKE_TARGET}")" || fail "could not hash the placeholder agent binary"
 
@@ -4045,14 +3711,11 @@ grep -qi 'checksum mismatch' "${WORK_DIR}/upgrade-badsha.log" \
     >"${WORK_DIR}/upgrade-ok.log" 2>&1 \
     || { cat "${WORK_DIR}/upgrade-ok.log" >&2 || true; fail "vulnfrog-agent upgrade failed"; }
 [ "$(target_sha "${FAKE_TARGET}")" = "${UPG_SHA}" ] || fail "upgrade did not install the downloaded bytes"
-UPG_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${FAKE_TARGET}")" \
+UPG_PERM="$(file_perm "${FAKE_TARGET}")" \
     || fail "could not stat the upgraded agent binary"
 [ "${UPG_PERM}" = "755" ] || fail "upgraded agent permissions are ${UPG_PERM}, want 755"
 
-if [ -n "${UPG_PID}" ] && kill -0 "${UPG_PID}" 2>/dev/null; then
-    kill "${UPG_PID}" 2>/dev/null || true
-    wait "${UPG_PID}" 2>/dev/null || true
-fi
+stop_pid "${UPG_PID}"
 UPG_PID=""
 
 # --- v0.12.0 guided VPS provisioner: ordered dry-run plan + unsafe target rejection ---------
@@ -4121,9 +3784,7 @@ grep -Eiq '^x-ratelimit-limit:[[:space:]]*[0-9]+' "${WORK_DIR}/auth-rl.headers" 
     || fail "429 response is missing X-RateLimit-Limit"
 grep -Eiq '^x-ratelimit-remaining:[[:space:]]*0[[:space:]]*$' "${WORK_DIR}/auth-rl.headers" \
     || fail "429 response does not report X-RateLimit-Remaining: 0"
-python3 - "${WORK_DIR}/auth-rl.json" <<'PY' || fail "429 response body is not the rate limit error"
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+json_check "${WORK_DIR}/auth-rl.json" <<'PY' || fail "429 response body is not the rate limit error"
 assert d == {"error": "rate limit exceeded"}, d
 PY
 
@@ -4137,7 +3798,7 @@ grep -Eq 'retention_days:[[:space:]]*90' "${SETUP_DIR}/server.yaml" \
     || fail "setup remote did not persist retention_days: 90 to server.yaml"
 [ -f "${SETUP_DIR}/docker-compose.yml" ] || fail "setup remote did not write docker-compose.yml"
 [ -f "${SETUP_DIR}/vulnfrog-server.service" ] || fail "setup remote did not write vulnfrog-server.service"
-SETUP_PERM="$(python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "${SETUP_DIR}/server.yaml")" \
+SETUP_PERM="$(file_perm "${SETUP_DIR}/server.yaml")" \
     || fail "could not stat ${SETUP_DIR}/server.yaml"
 [ "${SETUP_PERM}" = "600" ] || fail "server.yaml permissions are ${SETUP_PERM}, want 600"
 if find "${SETUP_DIR}" -name '*.db' -print -quit | grep -q .; then

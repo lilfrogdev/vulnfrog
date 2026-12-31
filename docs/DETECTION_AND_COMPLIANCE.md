@@ -1050,7 +1050,7 @@ and `query_runtime_events`. See [SKILL.md](../SKILL.md) for the full agent workf
 The MCP server exposes resources over both legacy streamable HTTP
 (`2025-03-26`) and modern (`2026-07-28`) protocol versions through
 `resources/list`, `resources/templates/list`, and `resources/read`, while
-preserving the 36-tool MCP surface:
+preserving the 48-tool MCP surface:
 
 | Resource | Use |
 | --- | --- |

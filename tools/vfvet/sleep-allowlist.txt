@@ -1,5 +1,5 @@
 # Ratchet allowlist: <relpath> <max time.Sleep calls>; only shrink, never grow.
-cmd/agent/agent_test.go 16
+cmd/agent/agent_test.go 4
 cmd/agent/client_test.go 1
 cmd/agent/provision_test.go 1
 cmd/agent/signals_unix_test.go 2
@@ -8,13 +8,10 @@ cmd/vulnfrog/enroll_ssh_test.go 1
 cmd/vulnfrog/mcp_events_test.go 3
 cmd/vulnfrog/mcp_stdio_test.go 1
 cmd/vulnfrog/tls_test.go 1
-internal/analyzer/osv_test.go 11
 internal/analyzer/priority_test.go 2
 internal/api/api_test.go 1
-internal/api/cases_test.go 16
 internal/api/compliance_test.go 1
-internal/api/enterprise_workflow_test.go 1
-internal/api/evidence_coverage_test.go 3
+internal/api/evidence_coverage_suppression_test.go 1
 internal/api/host_tokens_test.go 3
 internal/api/ingest_async_test.go 4
 internal/api/ingest_heartbeat_test.go 1

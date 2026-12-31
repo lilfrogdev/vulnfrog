@@ -20,10 +20,12 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
-	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/k8s"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/oci"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
+	"github.com/lilfrogdev/vulnfrog/internal/service"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
@@ -994,39 +996,25 @@ func encodeOCIScanResponse(resp *OCIScanResponse, limit int) (*boundedResponseBu
 	return buf, nil
 }
 
-func writeBoundedK8sOCIResponse(w http.ResponseWriter, value any) {
-	var (
-		buf *boundedResponseBuffer
-		err error
-	)
-	switch typed := value.(type) {
-	case K8sEvaluateResponse:
-		buf, err = encodeK8sEvaluateResponse(&typed, maxK8sOCIResponseBytes)
-	case *K8sEvaluateResponse:
-		buf, err = encodeK8sEvaluateResponse(typed, maxK8sOCIResponseBytes)
-	case oci.ScanReport:
-		buf, err = encodeOCIScanResponse(&typed, maxK8sOCIResponseBytes)
-	case *oci.ScanReport:
-		buf, err = encodeOCIScanResponse(typed, maxK8sOCIResponseBytes)
+func writeK8sOCIResultError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errScanResponseTooLarge):
+		writeError(w, http.StatusInternalServerError, "response exceeds size limit")
+	case errors.Is(err, store.ErrK8sOCITooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, "scan results exceed persistence size limit")
 	default:
-		writeError(w, http.StatusInternalServerError, "unable to encode response")
-		return
+		writeError(w, http.StatusInternalServerError, "unable to save scan results")
 	}
-	if err != nil {
-		if errors.Is(err, errScanResponseTooLarge) {
-			writeError(w, http.StatusInternalServerError, "response exceeds size limit")
-		} else {
-			writeError(w, http.StatusInternalServerError, "unable to encode response")
-		}
-		return
-	}
+}
+
+func writeBoundedK8sOCIResponse(w http.ResponseWriter, buf *boundedResponseBuffer) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.buf.Bytes())
 }
 
 func sanitizeK8sOCIAuditValue(raw string, maxBytes int) string {
-	cleaned := collectors.ScrubSecrets(singleLine(raw))
+	cleaned := secret.ScrubSecrets(singleLine(raw))
 	cleaned = strings.TrimSpace(cleaned)
 	return truncateRuntimePodField(cleaned, maxBytes)
 }
@@ -1198,6 +1186,7 @@ func (s *Server) handleK8sEvaluate(w http.ResponseWriter, r *http.Request, p *au
 		cloudProvider string
 	)
 	if req.Cluster != nil {
+		*req.Cluster = k8s.NormalizeClusterSnapshot(*req.Cluster)
 		opts := k8s.DefaultPostureOptions()
 		opts.Now = s.currentTime
 		report, err := k8s.EvaluatePostureContext(ctx, *req.Cluster, opts)
@@ -1296,6 +1285,22 @@ func (s *Server) handleK8sEvaluate(w http.ResponseWriter, r *http.Request, p *au
 	if audit != nil {
 		auditFindings = len(audit.Findings)
 	}
+	buf, err := encodeK8sEvaluateResponse(&resp, maxK8sOCIResponseBytes)
+	if err != nil {
+		writeK8sOCIResultError(w, err)
+		return
+	}
+	if posture != nil {
+		rec := store.K8sPostureSnapshot{
+			WorkspaceID: workspaceID, ClusterName: clusterName, CloudProvider: cloudProvider,
+			Complete: complete, EvaluatedAt: posture.EvaluatedAt, PostureScore: k8s.PostureScore(posture),
+			PostureFindingsCount: postureFindings, AuditFindingsCount: auditFindings, AttackPathsCount: len(paths),
+		}
+		if err := service.PersistK8sEvaluation(ctx, s.store, rec, buf.buf.Bytes()); err != nil {
+			writeK8sOCIResultError(w, err)
+			return
+		}
+	}
 	resourceID := sanitizeK8sOCIAuditValue(clusterName, 128)
 	if resourceID == "" {
 		resourceID = "cluster"
@@ -1307,7 +1312,7 @@ func (s *Server) handleK8sEvaluate(w http.ResponseWriter, r *http.Request, p *au
 	summaryMsg := fmt.Sprintf("cluster=%s posture_findings=%d audit_findings=%d attack_paths=%d complete=%t",
 		resourceID, postureFindings, auditFindings, len(paths), complete)
 	s.recordAudit(ctx, workspaceID, p, "k8s.evaluate", "k8s_cluster", resourceID, outcome, summaryMsg)
-	writeBoundedK8sOCIResponse(w, resp)
+	writeBoundedK8sOCIResponse(w, buf)
 }
 
 func splitEnvCSV(raw string) []string {
@@ -1988,6 +1993,19 @@ func (s *Server) handleOCIScan(w http.ResponseWriter, r *http.Request, p *auth.P
 		oci.CorrelateScanReport(&report, targets)
 	}
 
+	buf, err := encodeOCIScanResponse(&report, maxK8sOCIResponseBytes)
+	if err != nil {
+		writeK8sOCIResultError(w, err)
+		return
+	}
+	rec := store.OCIScanMetadata{
+		WorkspaceID: workspaceID, ImageRef: imageRef, ImageDigest: req.ImageDigest,
+		Registry: req.Registry, Repository: req.Repository, Platform: req.Platform,
+	}
+	if err := service.PersistOCIScan(ctx, s.store, rec, report, buf.buf.Bytes()); err != nil {
+		writeK8sOCIResultError(w, err)
+		return
+	}
 	auditRef := sanitizeK8sOCIAuditValue(report.Image.Reference, 256)
 	auditDigest := sanitizeK8sOCIAuditValue(report.Image.Digest, 128)
 	resourceID := auditDigest
@@ -2004,5 +2022,5 @@ func (s *Server) handleOCIScan(w http.ResponseWriter, r *http.Request, p *auth.P
 	summaryMsg := fmt.Sprintf("reference=%s digest=%s packages=%d vulnerabilities=%d complete=%t",
 		auditRef, auditDigest, report.Summary.TotalPackages, report.Summary.TotalVulns, report.Complete)
 	s.recordAudit(ctx, workspaceID, p, "oci.scan", "oci_image", resourceID, outcome, summaryMsg)
-	writeBoundedK8sOCIResponse(w, report)
+	writeBoundedK8sOCIResponse(w, buf)
 }

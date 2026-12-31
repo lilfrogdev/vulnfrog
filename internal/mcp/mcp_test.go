@@ -486,6 +486,18 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"list_workspaces":           true,
 		"list_roles":                true,
 		"list_members":              true,
+		"list_cases":                true,
+		"get_case":                  true,
+		"update_case":               true,
+		"link_case_change":          true,
+		"list_k8s_clusters":         true,
+		"get_k8s_posture":           true,
+		"get_k8s_attack_paths":      true,
+		"list_oci_images":           true,
+		"get_oci_image_findings":    true,
+		"list_risk_acceptances":     true,
+		"create_risk_acceptance":    true,
+		"revoke_risk_acceptance":    true,
 	}
 	if len(listing.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d", len(listing.Tools), len(want))
@@ -2337,9 +2349,22 @@ func TestEveryPermissionGatedToolRequiresItsPermission(t *testing.T) {
 		{"delete_webhook", models.PermAlertsWrite},
 		{"test_webhook", models.PermAlertsWrite},
 		{"list_webhook_deliveries", models.PermAlertsRead},
+		{"get_crypto_posture", models.PermComplianceRead + " or " + models.PermHostsRead},
+		{"list_cases", models.PermFindingsRead},
+		{"get_case", models.PermFindingsRead},
+		{"update_case", models.PermFindingsSuppress},
+		{"link_case_change", models.PermCasesLinkChange},
+		{"list_k8s_clusters", models.PermScansEvaluate + " or " + models.PermComplianceRead},
+		{"get_k8s_posture", models.PermScansEvaluate + " or " + models.PermComplianceRead},
+		{"get_k8s_attack_paths", models.PermFindingsRead},
+		{"list_oci_images", models.PermScansEvaluate + " or " + models.PermFindingsRead},
+		{"get_oci_image_findings", models.PermScansEvaluate + " or " + models.PermFindingsRead},
+		{"list_risk_acceptances", models.PermFindingsRead},
+		{"create_risk_acceptance", models.PermFindingsSuppress},
+		{"revoke_risk_acceptance", models.PermFindingsSuppress},
 	}
-	if len(cases) != 34 {
-		t.Fatalf("permission-gated tool count = %d, want 34", len(cases))
+	if len(cases) != 47 {
+		t.Fatalf("permission-gated tool count = %d, want 47", len(cases))
 	}
 	for _, tc := range cases {
 		_, text, isErr := callTool(t, s, token, tc.tool, map[string]any{})
@@ -4703,7 +4728,7 @@ func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
 	s, _, a := newTestServerWithLogStore(t, ls)
 	token := createKey(t, a, "logs-reader", models.AllPermissions()...)
 
-	// Guard exact 36-tool MCP contract.
+	// Guard exact 48-tool MCP contract.
 	listReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
 	listReq.Header.Set("Authorization", "Bearer "+token)
 	listRec := httptest.NewRecorder()
@@ -4719,8 +4744,8 @@ func TestMCPLogSearchCompletenessMetadataAndInvalidCursor(t *testing.T) {
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 36 {
-		t.Fatalf("MCP tool count = %d, want 36", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 48 {
+		t.Fatalf("MCP tool count = %d, want 48", len(listResp.Result.Tools))
 	}
 
 	ts := time.Date(2025, 4, 1, 10, 0, 0, 0, time.UTC)

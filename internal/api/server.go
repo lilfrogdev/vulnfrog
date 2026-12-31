@@ -466,7 +466,7 @@ func NewServer(opts Options) *Server {
 			AutoCloseVerified: opts.AutoCloseVerifiedCases,
 			OnOutboxWake:      s.wakeDeliveryOutboxWorkers,
 			BuildResolveOutbox: func(workspaceID string, _ models.Host, c models.Case, now time.Time) []models.DeliveryOutboxItem {
-				return caseWebhookOutbox(workspaceID, c, models.WebhookEventCaseVerified, now)
+				return webhooks.CaseEventOutbox(workspaceID, c, models.WebhookEventCaseVerified, now)
 			},
 			Metrics: s.metrics,
 		})
@@ -1002,7 +1002,7 @@ func (s *Server) processDelivery(ctx context.Context, item models.DeliveryOutbox
 	case models.DeliveryKindAudit:
 		err = s.deliverAuditOutboxItem(attempt, item)
 	case models.DeliveryKindWebhook, models.DeliveryKindCaseWebhook:
-		if item.Kind == models.DeliveryKindCaseWebhook && strings.HasPrefix(item.DedupeKey, caseEventPrefix) {
+		if item.Kind == models.DeliveryKindCaseWebhook && strings.HasPrefix(item.DedupeKey, webhooks.CaseEventPrefix) {
 			err = s.deliverCaseEvent(attempt, item)
 		} else if s.webhooks != nil {
 			cancelled, err = s.webhooks.DeliverOutboxItemWithOutcome(attempt, item)

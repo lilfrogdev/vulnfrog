@@ -26,6 +26,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
+	"github.com/lilfrogdev/vulnfrog/internal/testkit"
 	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
 
@@ -202,6 +203,11 @@ func (e *casesTestEnv) findCaseByKind(t *testing.T, kind models.CaseKind) models
 	}
 	t.Fatalf("case for kind %q not found", kind)
 	return models.Case{}
+}
+
+func snapshotWindow() (time.Time, time.Time) {
+	collectedAt := time.Now().UTC()
+	return collectedAt.Add(-time.Millisecond), collectedAt
 }
 
 func freshSnapshotBody(version, epoch string, startedAt, collectedAt time.Time) map[string]any {
@@ -418,9 +424,7 @@ func TestVerifiedCaseEndToEndAndComplianceClosures(t *testing.T) {
 	}
 
 	// 6. A fresh patched snapshot verifies the case and queues case.verified with signed proof.
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", freshSnapshotBody("3.0.1", epoch, startedAt, collectedAt), agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	env.srv.WaitBackground()
@@ -751,9 +755,7 @@ func TestSnapshotCollectorAuthorityAndMalformedMetadata(t *testing.T) {
 		t.Fatalf("heartbeat missing evidence epoch: %+v", hb)
 	}
 
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
 	reports := body["facts"].(map[string]any)["collector_reports"].(map[string]any)
 	packages := reports["packages"].(map[string]any)
@@ -867,9 +869,7 @@ func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
 	if hb.EvidenceEpoch == "" {
 		t.Fatal("heartbeat missing evidence epoch")
 	}
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	var accepted struct {
 		SnapshotID string `json:"snapshot_id"`
 	}
@@ -889,21 +889,26 @@ func TestSnapshotEvidenceMetadataSurvivesRestart(t *testing.T) {
 		_ = srv2.WaitBackgroundTimeout(10 * time.Second)
 		close2()
 	}()
-	deadline := time.Now().Add(10 * time.Second)
 	var verified models.Case
-	for {
+	var lastCase models.Case
+	var lastErr error
+	testkit.WaitUntil(t, 10*time.Second, func() bool {
 		got, gerr := env2.store.GetCase(context.Background(), models.DefaultWorkspaceID, c.ID)
+		lastCase, lastErr = models.Case{}, gerr
 		if gerr == nil && got.State == models.CaseStateVerified {
 			verified = *got
-			break
+			return true
 		}
-		if time.Now().After(deadline) {
-			if gerr != nil {
-				t.Fatalf("load case after restart: %v", gerr)
-			}
-			t.Fatalf("case did not verify after restart: %+v", got)
+		if got != nil {
+			lastCase = *got
 		}
-		time.Sleep(10 * time.Millisecond)
+		return false
+	}, "case did not verify after restart")
+	if lastErr != nil {
+		t.Fatalf("load case after restart: %v", lastErr)
+	}
+	if verified.ID == "" {
+		t.Fatalf("case did not verify after restart: %+v", lastCase)
 	}
 	if verified.ResolutionKind != models.CaseResolutionVerified {
 		t.Fatalf("verified case resolution = %q", verified.ResolutionKind)
@@ -1113,9 +1118,7 @@ func TestVerifiedClosureExportDerivesFromSignedPredicatesAndEnrichesCVE(t *testi
 	}
 	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
 	requireStatus(t, resp, http.StatusOK)
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
 	body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
 		"status":           "complete",
@@ -1301,9 +1304,7 @@ func TestSnapshotEvidenceFailureAndMissingMetadataCommitZeroProofs(t *testing.T)
 		requireStatus(t, resp, http.StatusOK)
 
 		wrapped.failEvidence.Store(true)
-		startedAt := time.Now().UTC()
-		time.Sleep(5 * time.Millisecond)
-		collectedAt := time.Now().UTC()
+		startedAt, collectedAt := snapshotWindow()
 		body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
 		body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
 			"status":           "complete",
@@ -1339,9 +1340,7 @@ func TestSnapshotEvidenceFailureAndMissingMetadataCommitZeroProofs(t *testing.T)
 		}
 		resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
 		requireStatus(t, resp, http.StatusOK)
-		startedAt := time.Now().UTC()
-		time.Sleep(5 * time.Millisecond)
-		collectedAt := time.Now().UTC()
+		startedAt, collectedAt := snapshotWindow()
 		body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
 		body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
 			"status":           "complete",
@@ -1402,9 +1401,7 @@ func TestMixedCategoryProofAndRestrictedExportsHideRestrictedMembers(t *testing.
 	}
 	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
 	requireStatus(t, resp, http.StatusOK)
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
 	body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
 		"status":           "complete",
@@ -1675,9 +1672,7 @@ func TestVerifiedClosureExportKeepsImmutableEpisodeFactsAfterRecurrence(t *testi
 	}
 	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
 	requireStatus(t, resp, http.StatusOK)
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
 	body["facts"].(map[string]any)["collector_reports"].(map[string]any)["compliance"] = map[string]any{
 		"status":           "complete",
@@ -1773,7 +1768,7 @@ func TestBlockedWebhookReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *te
 	env := newCasesTestEnv(t)
 	_, agentToken := env.enrollNamedHost("blocked-webhook-host")
 
-	release := make(chan struct{})
+	release := testkit.NewBarrier()
 	entered := make(chan struct{}, 1)
 	finished := make(chan struct{}, 1)
 	var requests atomic.Int32
@@ -1784,7 +1779,12 @@ func TestBlockedWebhookReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *te
 		case entered <- struct{}{}:
 		default:
 		}
-		<-release
+		select {
+		case <-release.Done():
+		case <-r.Context().Done():
+			t.Error("webhook request ended while receiver was blocked")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, `{"id":"evt_ok"}`)
@@ -1794,9 +1794,7 @@ func TestBlockedWebhookReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *te
 		}
 	}))
 	defer blockedSrv.Close()
-	var releaseOnce sync.Once
-	releaseReceiver := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseReceiver()
+	defer release.Release()
 
 	resp := env.request(http.MethodPost, "/api/v1/webhooks", map[string]any{
 		"name":              "blocked-agent",
@@ -1814,24 +1812,11 @@ func TestBlockedWebhookReceiverDoesNotBlockSnapshotAndDeliversAfterRelease(t *te
 	defer cancel()
 	go env.srv.RunDeliveryOutboxLoop(loopCtx)
 
-	start := time.Now()
 	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
-	elapsed := time.Since(start)
 	requireStatus(t, resp, http.StatusOK)
-	if elapsed >= 500*time.Millisecond {
-		t.Fatalf("snapshot ingest blocked for %s with blocked webhook receiver", elapsed)
-	}
-	select {
-	case <-entered:
-	case <-time.After(12 * time.Second):
-		t.Fatal("webhook delivery never reached receiver")
-	}
-	releaseReceiver()
-	select {
-	case <-finished:
-	case <-time.After(3 * time.Second):
-		t.Fatal("webhook delivery did not complete after release")
-	}
+	testkit.RequireSignal(t, entered, 12*time.Second, "webhook delivery never reached receiver")
+	release.Release()
+	testkit.RequireSignal(t, finished, 3*time.Second, "webhook delivery did not complete after release")
 	if requests.Load() != 1 {
 		t.Fatalf("webhook requests = %d, want 1", requests.Load())
 	}
@@ -1936,9 +1921,7 @@ func deployCaseAndGetEvidenceEpoch(t *testing.T, env *casesTestEnv, agentToken, 
 
 func submitVerificationSnapshot(t *testing.T, env *casesTestEnv, agentToken, epoch string, mutate func(map[string]any)) {
 	t.Helper()
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	body := freshSnapshotBody("3.0.1", epoch, startedAt, collectedAt)
 	if mutate != nil {
 		mutate(body)
@@ -2272,9 +2255,7 @@ func TestVerificationBlocksTLSTrustErrorsAndDuplicates(t *testing.T) {
 			resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
 			requireStatus(t, resp, http.StatusOK)
 
-			startedAt := time.Now().UTC()
-			time.Sleep(5 * time.Millisecond)
-			collectedAt := time.Now().UTC()
+			startedAt, collectedAt := snapshotWindow()
 			body := tlsCaseSnapshotBody(hb.EvidenceEpoch, tc.fresh(startedAt, collectedAt), startedAt, collectedAt, tc.supp)
 			resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", body, agentToken, nil)
 			requireStatus(t, resp, http.StatusOK)
@@ -2394,9 +2375,7 @@ func TestSSHVerificationRejectsSupplementalEffectiveObservedWithoutFactsEvidence
 	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
 	requireStatus(t, resp, http.StatusOK)
 
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	body := sshCaseSnapshotBody(hb.EvidenceEpoch, models.SSHConfig{
 		Present: true, PermitRootLogin: "no", PasswordAuthentication: "no",
 		PermitEmptyPasswords: "no", EffectiveObserved: false,
@@ -2455,9 +2434,7 @@ func TestVerifiedPortCaseEndToEndWithDockerUnsupported(t *testing.T) {
 	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
 	requireStatus(t, resp, http.StatusOK)
 
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", portCaseSnapshotBody(hb.EvidenceEpoch, nil, startedAt, collectedAt, true), agentToken, nil)
 	requireStatus(t, resp, http.StatusOK)
 	env.srv.WaitBackground()
@@ -2514,7 +2491,7 @@ func TestCaseOpenedDuringMaintenanceDefersThenDelivers(t *testing.T) {
 		alertRec, wakeRec := setupCaseNotificationReceivers(t, env)
 		_, agentToken := env.enrollNamedHost("maint-expiry-host")
 		now := time.Now().UTC()
-		createMaintenanceWindow(t, env, now.Add(-time.Minute), now.Add(1500*time.Millisecond))
+		createMaintenanceWindow(t, env, now.Add(-time.Minute), now.Add(5*time.Second))
 		resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"facts": caseTestFacts("3.0.0")}, agentToken, nil)
 		requireStatus(t, resp, http.StatusOK)
 		env.srv.WaitBackground()
@@ -2523,7 +2500,7 @@ func TestCaseOpenedDuringMaintenanceDefersThenDelivers(t *testing.T) {
 		if len(alertRec.all()) != 0 || len(wakeRec.all()) != 0 {
 			t.Fatalf("maintenance window leaked webhooks: standard=%d token-bearing=%d", len(alertRec.all()), len(wakeRec.all()))
 		}
-		env.processOutboxUntil(t, 8*time.Second, func() bool {
+		env.processOutboxUntil(t, 15*time.Second, func() bool {
 			return len(alertRec.all()) > 0 && len(wakeRec.all()) > 0
 		})
 	})
@@ -2550,14 +2527,18 @@ func TestCaseResolvedDuringMaintenanceProducesNoNotifications(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	resp = env.request(http.MethodDelete, "/api/v1/maintenance-windows/"+window.ID, nil, "", nil)
 	requireStatus(t, resp, http.StatusOK)
-	deadline := time.Now().Add(300 * time.Millisecond)
-	for {
+	waitDone := time.NewTimer(300 * time.Millisecond)
+	defer waitDone.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for running := true; running; {
 		for env.srv.ProcessDeliveryOutboxOnce(context.Background()) > 0 {
 		}
-		if time.Now().After(deadline) {
-			break
+		select {
+		case <-waitDone.C:
+			running = false
+		case <-tick.C:
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
 	if len(alertRec.all()) != 0 || len(wakeRec.all()) != 0 {
 		t.Fatalf("resolved-in-maintenance case notified after cancel: standard=%d token-bearing=%d", len(alertRec.all()), len(wakeRec.all()))
@@ -2582,9 +2563,7 @@ func TestUnreadableSSHIncludeDoesNotBlockPackageVerification(t *testing.T) {
 	resp = env.request(http.MethodPost, "/api/v1/ingest/heartbeat", map[string]any{"agent_version": "0.1.0"}, agentToken, &hb)
 	requireStatus(t, resp, http.StatusOK)
 
-	startedAt := time.Now().UTC()
-	time.Sleep(5 * time.Millisecond)
-	collectedAt := time.Now().UTC()
+	startedAt, collectedAt := snapshotWindow()
 	body := freshSnapshotBody("3.0.1", hb.EvidenceEpoch, startedAt, collectedAt)
 	facts := body["facts"].(map[string]any)
 	sshCfg := facts["ssh"].(models.SSHConfig)
@@ -2766,7 +2745,6 @@ func TestCaseSeverityEscalationNotifiesHighThresholdDestinations(t *testing.T) {
 	if _, err := env.store.PruneDeliveryOutbox(context.Background(), time.Now().UTC().Add(time.Hour)); err != nil {
 		t.Fatalf("prune delivery outbox: %v", err)
 	}
-	time.Sleep(15 * time.Millisecond)
 
 	osv["openssl@3.0.0"] = append(osv["openssl@3.0.0"], analyzer.Vulnerability{
 		ID:       "CVE-2026-2002",

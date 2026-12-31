@@ -1200,6 +1200,7 @@ var migrations = []migration{
 		`CREATE INDEX IF NOT EXISTS idx_analysis_jobs_active_created ON analysis_jobs(status, created_at, id, lease_until) WHERE status = 'pending' OR status = 'running'`,
 	}, postMigrate: backfillMigration26Tx},
 	apiFirstMigration,
+	migrationK8sOCIPersistence,
 }
 
 func backfillHostTagsTx(ctx context.Context, tx sqlTxConn) error {

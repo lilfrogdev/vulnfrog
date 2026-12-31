@@ -416,7 +416,7 @@ Apache-2.0 Core with no new dependencies.
 - **Audit.** Token creation/revocation and group role changes append
   `scim.token.create`, `scim.token.revoke`, and `scim.group.role` governance audit
   events to the external log store. SCIM adds no MCP tools: the surface remains
-  exactly 36 tools.
+  exactly 48 tools.
 
 ## Workspaces and RBAC
 
@@ -602,7 +602,7 @@ vulnfrog audit verify --checkpoint <seq>:<hash>
 
 The same check is available at `GET /api/v1/audit/verify` (requires
 `logs:read`; optional `checkpoint` query parameter) and through the
-`verify_audit_log` MCP tool (among the server's 36 MCP tools). For S3 and S3-Parquet
+`verify_audit_log` MCP tool (among the server's 48 MCP tools). For S3 and S3-Parquet
 log stores, verification covers the local query mirror of the archive.
 
 ## Security notes

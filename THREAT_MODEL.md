@@ -95,7 +95,7 @@ Treat Hub host access and Hub backups as sensitive. External log shipping and of
 
 ### Agent Credential Rotation
 
-Agent credentials support overlapping dual-token rotation introduced in schema migration 20 (current schema is v27). Rotation requires `hosts:rotate-token`, which is excluded from the Fleet Operator preset. Overlap grace is 60 to 3600 seconds, mutations are optimistic on `expected_generation`, and the old token slot auto-retires on the first committed heartbeat or snapshot authenticated with the new primary token.
+Agent credentials support overlapping dual-token rotation introduced in schema migration 20 (current schema is v28). Rotation requires `hosts:rotate-token`, which is excluded from the Fleet Operator preset. Overlap grace is 60 to 3600 seconds, mutations are optimistic on `expected_generation`, and the old token slot auto-retires on the first committed heartbeat or snapshot authenticated with the new primary token.
 
 ## Cryptographic Verification Boundaries
 
@@ -158,7 +158,7 @@ OCSF v1.3.0 mappers serialize data for pull exports and signed webhooks. Case li
 
 ## v0.22.0 Surface Trust Boundaries
 
-These controls were added in `v0.22.0`. The current `v0.23.0` tree preserves the read-only agent boundary, the Hub-to-agent command isolation, schema `v27`, exactly 7 direct Go dependencies, and 36 MCP tools.
+These controls were added in `v0.22.0`. The current `v0.23.0` tree preserves the read-only agent boundary, the Hub-to-agent command isolation, schema `v28`, exactly 7 direct Go dependencies, and 48 MCP tools.
 
 ### Evidence Coverage Contract (`internal/models/evidence.go`, `internal/analyzer`, `internal/api`, `internal/cases`)
 
@@ -182,7 +182,7 @@ CI (`lint-and-fips`) and Release (`test`) run the zero-dependency `tools/vfvet` 
 
 ## v0.23.0 Surface Trust Boundaries
 
-These changes were made in `v0.23.0`. They preserve the read-only agent boundary, the Hub-to-agent command isolation, schema `v27`, exactly 7 direct Go dependencies, and 36 MCP tools.
+These changes were made in `v0.23.0`. They preserve the read-only agent boundary, the Hub-to-agent command isolation, schema `v28`, exactly 7 direct Go dependencies, and 48 MCP tools.
 
 ### Unified signed webhooks, pull events, and case external links (`internal/webhooks`, `internal/api`, `internal/export/ocsf`)
 

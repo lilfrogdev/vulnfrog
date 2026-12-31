@@ -73,7 +73,7 @@ gates and fuzz/property suites, and the automated dual-arch real-kernel
 `ebpf-kernel-gate` CI and Release gate. These are verified in I11 of §2 and
 summarized in the v0.22.0 architecture delta below.
 
-The v0.23.0 delta (schema `v27`, exactly 7 direct Go dependencies, and exactly 36
+The v0.23.0 delta (schema `v28`, exactly 7 direct Go dependencies, and exactly 48
 MCP tools) consolidates outbound integrations into three API-first primitives
 (Unified Signed Webhooks, Cursor Pull Events API plus pull OCSF export, and
 Generic Case External Links), removes the hand-rolled SAML 2.0 service provider,
@@ -93,7 +93,7 @@ introduced in the v0.10.0 two-binary refactor:
 | **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
 | **Unified FIPS 140-3 builds** | Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS 140-3 mode enabled by default. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of the Vulnfrog application itself. `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` returns true when `FIPSBuild == "true"` or `crypto/fips140.Enabled()`; in the current tree (added post-v0.16.0), `version.FIPSEnabled()`, `version.FIPSEnforced()`, and `version.FIPSModuleVersion()` expose `fips_enabled` (true in default `on` and strict `only`), `fips_enforced` (true only in `only`), and `fips_module_version` (e.g. `v1.0.0`). Default production runtime mode is `GODEBUG=fips140=on`; `GODEBUG=fips140=only` is Go's best-effort strict testing/assessment mode retained in CI and release test gates; `GODEBUG=fips140=off` disables runtime FIPS mode. |
 | **Strict `cmd/agent` dependency isolation** | `.github/workflows/ci.yml` and `.github/workflows/release.yml` verify `cmd/agent` dependency closure fail-closed on both `linux/amd64` and `linux/arm64`, failing on `go list -deps` errors, empty dependency output, `grep` exit errors, or any match against the forbidden package set (including SQLite, `internal/store`, `internal/logstore`, `internal/auth`, `internal/auth/scim`, `internal/api`, `internal/webhooks`, `internal/mcp`, `internal/compliance`, `internal/cases`, `internal/proof`, `internal/externalscan`, `internal/k8s`, `internal/oci`, `internal/export`, `internal/vex`, `cmd/vulnfrog`, and `golang.org/x/term`). |
-| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v27 (`internal/store/sqlite/migrations.go`, `migrations_apifirst.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content; migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers; migrations 21-23 add case/query indexes and content-addressed snapshot inventory blocks; migration 24 adds typed policy/routing option columns (`options_json`, `route_json`, `route_inputs_hash`); migration 25 adds SCIM and risk-acceptance control-plane metadata tables. Migration 26 adds `findings.kev`, FTS5 search, and query indexes. Migration 27 adds `webhooks`, `webhook_deliveries`, and `case_external_links` while dropping the removed SAML tables, still with zero raw log/runtime/audit tables in SQLite. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to local Parquet or S3 Parquet. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v28 (`internal/store/sqlite/migrations.go`, `migrations_apifirst.go`, `migrations_k8s_oci.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content; migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers; migrations 21-23 add case/query indexes and content-addressed snapshot inventory blocks; migration 24 adds typed policy/routing option columns (`options_json`, `route_json`, `route_inputs_hash`); migration 25 adds SCIM and risk-acceptance control-plane metadata tables. Migration 26 adds `findings.kev`, FTS5 search, and query indexes. Migration 27 adds `webhooks`, `webhook_deliveries`, and `case_external_links` while dropping the removed SAML tables, still with zero raw log/runtime/audit tables in SQLite. Migration 28 adds Kubernetes posture snapshots and OCI scan reports. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to local Parquet or S3 Parquet. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
 Governance audit events are SHA-256 hash-chained per workspace. SQLite's
 `governance_chain` table stores only 32-byte `payload_hash`, `prev_hash`, and
@@ -104,7 +104,7 @@ and MCP `verify_audit_log` (optional checkpoint anchors).
 The v0.23.0 tree also records exactly 7 direct Go dependencies
 (`github.com/cilium/ebpf`, `github.com/parquet-go/parquet-go`,
 `golang.org/x/crypto`, `golang.org/x/sys`, `golang.org/x/term`,
-`gopkg.in/yaml.v3`, `modernc.org/sqlite`) and exactly 36 MCP tools. The
+`gopkg.in/yaml.v3`, `modernc.org/sqlite`) and exactly 48 MCP tools. The
 detection, ingest, migrating, Kubernetes, OCI, SCIM, OCSF, webhook, OpenVEX, and
 release-verification packages add no new module dependencies.
 
@@ -348,8 +348,9 @@ and case-scoped webhook MCP tokens are in
      `vulnfrog cases links ...`): attach external ticket URLs, external IDs,
      provider labels, and statuses from any external bridge without vendor
      adapters in core.
-- **MCP surface count.** Exactly 36 MCP tools: removed 6 vendor alert/wakeup
-  tools plus the duplicate `create_enrollment_token`, and added 5 webhook tools.
+- **MCP surface count.** The server exposes 48 tools. The release removes 6
+  vendor alert/wakeup tools and the duplicate `create_enrollment_token`, adds
+  5 webhook tools, and adds 12 tools for cases, Kubernetes, OCI, and risk acceptance.
 - **Option B authentication.** Removed the hand-rolled SAML 2.0 service
   provider (`internal/auth/saml/`, `/api/v1/saml/*`, `/auth/saml/*`,
   `vulnfrog saml`, and the four `saml_*` SQLite tables) to eliminate custom XML
@@ -368,10 +369,10 @@ and case-scoped webhook MCP tokens are in
   retaining `syslog`, `json`/`jsonl`, `datadog-s3`, `dns`, and `suricata`
   (with `external_decoy` reserved alongside `audit`, `ebpf`, and `runtime`).
 
-### Schema v27 surface
+### Schema v28 surface
 
-`migrations.go` and `migrations_apifirst.go` contain migrations 1-27. The
-resulting application tables include
+`migrations.go`, `migrations_apifirst.go`, and `migrations_k8s_oci.go` contain
+migrations 1-28. The resulting application tables include
 `schema_migrations`, `workspaces`, `policies`, `users`, `api_keys`,
 `enrollment_tokens`, `hosts`, `snapshots`, `findings`, `suppressions`,
 `drift_events`, `inventory_packages`,
@@ -386,7 +387,8 @@ resulting application tables include
 `snapshot_inventory_blocks`, `webhooks`, `webhook_deliveries`,
 `scim_tokens`, `scim_users`,
 `scim_workspace_denials`, `scim_groups`, `scim_group_members`,
-`risk_acceptances`, and `risk_acceptance_coverages`. Migration 7 adds
+`risk_acceptances`, `risk_acceptance_coverages`, `k8s_posture_snapshots`, and
+`oci_digest_scans`. Migration 7 adds
 `oauth_tokens.family_id` and `oauth_tokens.auth_code_hash` plus their indexes;
 migration 8 adds `policies.fapolicyd_policy`; migration 9 adds the `host_tags`
 current-state table keyed by `(host_id, key)` with a `source` column (`agent` or
@@ -424,7 +426,8 @@ Migration 26 backfills `findings.kev`, adds query indexes, and creates the FTS5
 virtual tables `findings_fts` and `inventory_packages_fts` with their shadow tables.
 Migration 27 adds `webhooks`, `webhook_deliveries`, and `case_external_links`.
 It removes 14 legacy tables for SAML, alerts, wakeups, ticketing, ChatOps, and SIEM
-while retaining all five SCIM tables. `host_tags`
+while retaining all five SCIM tables. Migration 28 adds workspace-scoped
+Kubernetes posture snapshots and OCI reports by digest and platform. `host_tags`
 stores current label state only, not tag history; `analysis_jobs` stores queue
 state only, not raw logs, runtime events, or audit records; `case_proofs` stores
 canonical proof payloads, signatures, proof governance linkage
@@ -674,7 +677,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Cursor pull events and OCSF export are workspace-scoped, permission-filtered, and airgap-safe | `GET /api/v1/events` requires `findings:read` and filters each event kind by its additional read permission (`runtime:read`, `fim:read`), validates `format=native|ocsf`, `min_severity`, `kind`, and `after_id` cursors, and returns `next_after_id`/`has_more`; `GET /api/v1/export/ocsf` requires `compliance:export` and shares the OCSF v1.3.0 serializer; both make no outbound call. | `internal/api.TestEventsAPIPermissionsCursorsFiltersOCSFAndAirgap`; `internal/export/ocsf` test suite |
 | Generic case external links validate inputs and enforce RBAC | `api.validateCaseLinkProvider`, `validateCaseLinkURL`, `validateCaseLinkMetadata`, and bounded text validators reject control characters, userinfo, non-http(s) schemes, oversized fields, and invalid provider labels; reads require `findings:read`, writes require `cases:link_change`, and duplicates per `(workspace, case, provider, external_id)` are rejected. | `internal/api.TestCaseExternalLinksAPICRUDValidationRBACAndAudit` |
 | Hand-rolled SAML 2.0 is removed; OIDC, OAuth 2.1, and SCIM 2.0 remain intact | `internal/auth/saml` and the `/api/v1/saml/*`, `/auth/saml/*`, and `vulnfrog saml` surfaces are removed (routes return `404`; schema migration 27 drops the four `saml_*` tables). OIDC discovery/JWKS verification, OAuth 2.1 PKCE and Device Flow, SCIM 2.0 RFC 7643/7644 provisioning, role ceilings, denial tombstones, and atomic revocation remain. | `internal/api.TestWebhooksAPICRUDRBACMaskingTestAuditAndOutbox`, `TestSCIMProvisioningRevocationAndGroupCeiling`, `TestSCIMHTTPReprovisioningAfterDelete`; `internal/auth` OIDC/HKDF suites; `internal/api` OAuth suites |
-| MCP tool surface is exactly 36 tools | Removed the 6 vendor alert/wakeup tools and duplicate `create_enrollment_token`; added `list_webhooks`, `upsert_webhook`, `delete_webhook`, `test_webhook`, and `list_webhook_deliveries`. Agent isolation excludes `internal/webhooks` and `internal/api`. | `internal/mcp` 36-tool contract tests; `internal/api.TestWebhooksAPICRUDRBACMaskingTestAuditAndOutbox`; CI `cmd/agent` dependency-isolation gate |
+| MCP tool surface is exactly 48 tools | Removed the 6 vendor alert/wakeup tools and duplicate `create_enrollment_token`; added `list_webhooks`, `upsert_webhook`, `delete_webhook`, `test_webhook`, and `list_webhook_deliveries`, plus 12 tools for cases, Kubernetes, OCI, and risk acceptance. Agent isolation excludes `internal/webhooks` and `internal/api`. | `internal/mcp` 48-tool contract tests; `internal/api.TestWebhooksAPICRUDRBACMaskingTestAuditAndOutbox`; CI `cmd/agent` dependency-isolation gate |
 | Compliance catalogs, log-store drivers, and ingest formats are trimmed to the supported set | `/api/v1/compliance/frameworks` lists exactly `cis_ubuntu`, `cis_rhel`, and `cis_debian` (removed thin org catalogs return `404`), and `compliance.ControlCrosswalks` populates non-empty crosswalk tags for all 19 NIST controls; `logstore.Open` accepts only `parquet` and `s3_parquet`; `ingest.ParseFormat` accepts only `syslog`, `json`, `datadog-s3`, `canonical`, `dns`, and `suricata` and reserves `audit`, `ebpf`, `runtime`, and `external_decoy`. | `internal/compliance.TestFrameworksCatalogMetadata`, `TestControlCrosswalksCatalog`; `internal/api.TestCompliancePackFrameworksAndEvaluateEndpoints`; `internal/logstore.TestOpenDispatch`; `internal/ingest.TestParseFormatAndReservedSources`; `internal/api.TestIngestLogsDNSAndSuricataFormats` |
 
 ---
@@ -1007,7 +1010,7 @@ The most relevant packages for this audit:
 - `internal/secret` handles masking, merging, URL sanitization, and webhook redaction.
 - `internal/api`: OAuth state machines, pairing and atomic pairing quotas, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, host token rotation (`hosts:rotate-token`, dual-slot confirm/revoke), case lifecycle and compliance closure exports, unified signed webhook/authz and case-scoped token delivery, cursor events, generic case external links, OIDC callback/cookie/redirect and password-lockdown paths.
 - `internal/auth`: API keys, sessions, OAuth token verification, Argon2 slots, HKDF-SHA256 Stage 1 purpose-separated dual readers (`local.go`, `hkdf_stage1_test.go`), case-scoped webhook token minting/revalidation, OIDC discovery/JWKS/token verification and role resolution, and field-level host-detail projections (`projection.go`).
-- `internal/store/sqlite`: migrations 1-27, atomic initial-admin bootstrap, dual-token rotation slots with constraints/triggers, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, transactional authorized member/role/invite mutations (`BEGIN IMMEDIATE`), atomic pairing capacity quotas, case and proof tables, snapshot projections and content-addressed inventory blocks, typed policy/routing option columns, unified webhook/delivery and generic case-link tables (migration 27, no raw event rows), SCIM and risk-acceptance control-plane tables, governance chain tables, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors.
+- `internal/store/sqlite`: migrations 1-28, atomic initial-admin bootstrap, dual-token rotation slots with constraints/triggers, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, transactional authorized member/role/invite mutations (`BEGIN IMMEDIATE`), atomic pairing capacity quotas, case and proof tables, snapshot projections and content-addressed inventory blocks, typed policy/routing option columns, unified webhook/delivery and generic case-link tables (migration 27, no raw event rows), SCIM and risk-acceptance control-plane tables, governance chain tables, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors.
 - `internal/webhooks`, `internal/export/ocsf`: SSRF-pinned egress, redirect blocking, HMAC-SHA256 signing and anti-replay, `native`/`compact`/`ocsf` payload validation, airgap blocking, delivery budgets, case-scoped token delivery and prompt boundaries, HMAC secret minimums, and outbound secret scrubbing.
 - `internal/config`: declarative SSRF and secret-mask validation, OIDC YAML/env validation, HTTP-bootstrap opt-in, 16-byte HMAC secret validation, origin-only `base_url`/`public_url`, startup `trusted_proxies` validation, TLS minimum versions for server and agent, loopback-only metrics listen validation, offline bundle keyring/max-age validation, and proof signing key validation.
 - `internal/analyzer`, `internal/ebpf`: bounded caches, behavioral state, runtime-event argument redaction, multi-key P-256 offline bundle keyring parsing/rotation, bundle `max_age` freshness enforcement, and analyzer TLS floors.
@@ -1017,7 +1020,7 @@ The most relevant packages for this audit:
 - `cmd/agent`: atomic upgrade, token persistence, CollectLogs timeout, client TLS floors, and `--tls-min-version` / `VULNFROG_AGENT_TLS_MIN_VERSION` precedence.
 - `cmd/vulnfrog`: password prompt, version drift, report escaping, the concurrent `vulnfrog mcp` stdio bridge (parallel streams + tool calls, cancellation), `cases verify-proof` offline verification, bundle keyring/`--bundle-max-age` verification, metrics listener startup/shutdown, and client TLS floor precedence.
 - `internal/compliance`: POA&M CSV formula neutralization and `include_verified=true` closure projection.
-- `internal/mcp`: 36-tool permission matrix, case resources and proof envelopes, case-scoped webhook token enforcement, prompts, tag filters, workspace isolation, and MCP Events signal catalog, opaque cursors, and live SSE streaming.
+- `internal/mcp`: 48-tool permission matrix, case resources and proof envelopes, case-scoped webhook token enforcement, prompts, tag filters, workspace isolation, and MCP Events signal catalog, opaque cursors, and live SSE streaming.
 - `internal/logstore`: path traversal, S3 key construction, and TLS minimum floors on S3/custom HTTP clients.
 - `.github/workflows`: SHA-pinned action refs, least-privilege permissions, SLSA v1.0 Build L2 provenance attestations, `vfvet` static invariants, and the dual-arch fail-closed `ebpf-kernel-gate` job.
 

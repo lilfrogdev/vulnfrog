@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -449,7 +448,7 @@ func (s *Server) runCaseLifecycle(w http.ResponseWriter, r *http.Request, p *aut
 		ResolutionKind:      plan.resolutionKind,
 		AcceptedUntilMs:     plan.acceptedUntilMs,
 		NowMs:               now.UnixMilli(),
-		OutboxItems:         caseWebhookOutbox(p.WorkspaceID, c, plan.webhookEvent, now),
+		OutboxItems:         webhooks.CaseEventOutbox(p.WorkspaceID, c, plan.webhookEvent, now),
 	}
 	updated, err := plan.transition(ctx, params)
 	if err != nil {
@@ -472,28 +471,8 @@ func (s *Server) runCaseLifecycle(w http.ResponseWriter, r *http.Request, p *aut
 	writeJSON(w, http.StatusOK, map[string]any{"case": proj.Case})
 }
 
-// Case events are committed with the transition; the dispatcher queues individual retries.
-const caseEventPrefix = "case_event:"
-
-type caseEventPayload struct {
-	CaseID    string `json:"case_id"`
-	HostID    string `json:"host_id"`
-	EventType string `json:"event_type"`
-}
-
-func caseWebhookOutbox(workspaceID string, c models.Case, event string, now time.Time) []models.DeliveryOutboxItem {
-	payload, _ := json.Marshal(caseEventPayload{CaseID: c.ID, HostID: c.HostID, EventType: event})
-	return []models.DeliveryOutboxItem{{
-		WorkspaceID:   workspaceID,
-		Kind:          models.DeliveryKindCaseWebhook,
-		DedupeKey:     fmt.Sprintf("%s%s:%s:%d", caseEventPrefix, c.ID, event, c.Version+1),
-		PayloadJSON:   string(payload),
-		NextAttemptAt: now,
-	}}
-}
-
 func (s *Server) deliverCaseEvent(ctx context.Context, item models.DeliveryOutboxItem) error {
-	var payload caseEventPayload
+	var payload webhooks.CaseEventPayload
 	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil || payload.CaseID == "" {
 		return webhooks.ErrInvalidWebhookPayload
 	}

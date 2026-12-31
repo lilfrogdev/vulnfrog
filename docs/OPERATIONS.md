@@ -310,8 +310,9 @@ raw log, runtime-event, or audit data; those stay in the external log store.
 `host.revision` also lets clients detect ordering: compare the revision before and
 after an asynchronous ingest instead of relying on wall-clock timestamps.
 
-The current SQLite schema is **v27** (migrations 1-27 in
-`internal/store/sqlite/migrations.go` and `migrations_apifirst.go`). Historical migrations remain unchanged.
+The current SQLite schema is **v28** (migrations 1-28 in
+`internal/store/sqlite/migrations.go`, `migrations_apifirst.go`, and
+`migrations_k8s_oci.go`). Historical migrations remain unchanged.
 Migration 12 added `hosts.revision` and `analysis_jobs`, 14 added
 `hosts.inventory_hash` and composite indexes, 15 added compact host snapshot
 summaries, 20 added overlapping dual-token agent credential slots, 21-23 added
@@ -322,8 +323,11 @@ acceptances/coverages. Migration 26 backfills `findings.kev` and adds query inde
 and FTS5 search for findings and inventory packages. Migration 27 adds unified webhook tables
 (`webhooks`, `webhook_deliveries`) and generic case external links
 (`case_external_links`). It drops 14 legacy SAML, alert, wakeup, ticketing, ChatOps,
-and SIEM tables. All five SCIM tables remain intact. Raw security logs, runtime
-events, and audit rows remain in the external log store.
+and SIEM tables. All five SCIM tables remain intact. Migration 28 stores
+up to 200 posture snapshots per Kubernetes cluster in `k8s_posture_snapshots`
+and the latest OCI scan per digest and platform in `oci_digest_scans`. Both
+tables are workspace-scoped. Raw security logs, runtime events, and audit
+rows remain in the external log store.
 
 ## Liveness, readiness and evidence confidence
 
@@ -1549,7 +1553,7 @@ internal/config/           server/agent YAML, env config, declarative reconcilia
 internal/ebpf/             CO-RE eBPF runtime sensor, behavioral detection, canary traps, BTF preflight
 internal/compliance/       NIST 800-53 mapping, FedRAMP ConMon SLAs, fleet CBOM/PQC, POA&M/OSCAL export
 internal/logstore/         local Parquet and S3 Parquet security log archive
-internal/mcp/              36 MCP tools and 4 prompts over Streamable HTTP
+internal/mcp/              48 MCP tools and 4 prompts over Streamable HTTP
 internal/models/           hosts, findings, drift, webhooks, cases, pairing, RBAC, OAuth
 internal/netutil/          shared IP classification, trusted proxies, SSRF egress policy, TLS
 internal/secret/           shared secret masking, merging, and URL sanitization

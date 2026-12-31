@@ -15,11 +15,11 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
-	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
@@ -113,7 +113,10 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 	}
 
 	logEvents := make([]models.SecurityLogEvent, 0, len(req.Events))
+	liveEvents := make([]models.RuntimeEvent, 0, len(req.Events))
 	findingsToUpsert := make([]models.Finding, 0)
+	replayedCustomFindings := make([]models.Finding, 0)
+	replayedCustomEvents := 0
 	freshPending := make(map[string][]models.Finding)
 	allFindingEventIDs := make([]string, 0)
 	acceptedCount := 0
@@ -144,8 +147,16 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 				acceptedCount++
 				refreshed := make([]models.Finding, len(pending.Findings))
 				copy(refreshed, pending.Findings)
+				hadCustom := false
 				for j := range refreshed {
 					refreshed[j].LastSeenAt = now
+					if strings.HasPrefix(refreshed[j].RuleID, "custom:") {
+						replayedCustomFindings = append(replayedCustomFindings, refreshed[j])
+						hadCustom = true
+					}
+				}
+				if hadCustom {
+					replayedCustomEvents++
 				}
 				findingsToUpsert = append(findingsToUpsert, refreshed...)
 				allFindingEventIDs = append(allFindingEventIDs, evt.ID)
@@ -170,6 +181,7 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			evt.SensorMode = models.RuntimeModeCoreEBPF
 		}
 		sanitizeRuntimePodEvent(evt)
+		liveEvents = append(liveEvents, *evt)
 
 		canaryMatch, matchedCanary, isCanary := ebpf.EvaluateCanaryAccess(evt, policy.CanaryPaths)
 		var match ebpf.DetectionMatch
@@ -227,6 +239,20 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		}
 	}
 
+	liveFindings, liveByEvent, liveBatchRes := s.evaluateLiveRuntimeEvents(ctx, p.WorkspaceID, *host, liveEvents, policy, now)
+	if len(liveFindings) > 0 {
+		findingsToUpsert = append(findingsToUpsert, liveFindings...)
+		for evtID, extra := range liveByEvent {
+			hadPrior := len(freshPending[evtID]) > 0
+			freshPending[evtID] = append(freshPending[evtID], extra...)
+			if !hadPrior {
+				allFindingEventIDs = append(allFindingEventIDs, evtID)
+			}
+		}
+	}
+	findingsToUpsert = mergeCustomLiveFindings(findingsToUpsert)
+	liveAudit := buildMergedLiveRuntimeAuditSummary(liveBatchRes, replayedCustomFindings, replayedCustomEvents)
+
 	if len(logEvents) > 0 {
 		if err := s.logStore.Append(ctx, p.WorkspaceID, logEvents); err != nil {
 			if tx != nil {
@@ -255,6 +281,9 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 	unlockHost = nil
 	if len(findingsToUpsert) > 0 {
 		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, true)
+	}
+	if liveAudit != nil {
+		s.recordLiveDetectionAudit(ctx, p.WorkspaceID, p, host.ID, liveAudit)
 	}
 
 	resp := map[string]any{
@@ -402,11 +431,11 @@ func boundRuntimeEvidenceValue(value any) any {
 func scrubEvidenceValue(value any) any {
 	switch typed := value.(type) {
 	case string:
-		return collectors.ScrubSecrets(typed)
+		return secret.ScrubSecrets(typed)
 	case []string:
 		out := make([]string, len(typed))
 		for i, item := range typed {
-			out[i] = collectors.ScrubSecrets(item)
+			out[i] = secret.ScrubSecrets(item)
 		}
 		return out
 	case []any:
@@ -418,7 +447,7 @@ func scrubEvidenceValue(value any) any {
 	case map[string]string:
 		out := make(map[string]string, len(typed))
 		for k, v := range typed {
-			out[k] = collectors.ScrubSecrets(v)
+			out[k] = secret.ScrubSecrets(v)
 		}
 		return out
 	case map[string]any:

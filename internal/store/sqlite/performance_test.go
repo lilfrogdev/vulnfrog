@@ -54,8 +54,8 @@ func TestMigration26KEVAndTrigramIndexes(t *testing.T) {
 	}
 	defer s.Close()
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 27", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != expectedSchemaVersion {
+		t.Fatalf("upgraded schema version = %d (err=%v), want %d", version, err, expectedSchemaVersion)
 	}
 	var ids string
 	if err := s.db.QueryRowContext(ctx, `SELECT group_concat(id ORDER BY id) FROM findings WHERE kev = 1`).Scan(&ids); err != nil || ids != "f00,f01,f02,f03,f04,f05" {

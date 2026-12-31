@@ -465,8 +465,8 @@ func TestLegacyProtocolPreservedAndDiscoverInterleaved(t *testing.T) {
 	if _, ok := legacyTools["cacheScope"]; ok {
 		t.Fatalf("legacy tools/list included cacheScope: %+v", legacyTools)
 	}
-	if got := len(asSlice(t, legacyTools["tools"])); got != 36 {
-		t.Fatalf("legacy tools count = %d, want 36", got)
+	if got := len(asSlice(t, legacyTools["tools"])); got != 48 {
+		t.Fatalf("legacy tools count = %d, want 48", got)
 	}
 	legacyPrompts := evResultMap(t, evRequest(t, s, token, "prompts/list", nil, nil))
 	if _, ok := legacyPrompts["resultType"]; ok {
@@ -522,8 +522,8 @@ func TestLegacyProtocolPreservedAndDiscoverInterleaved(t *testing.T) {
 	if modernTools["resultType"] != "complete" || modernTools["ttlMs"] != float64(0) || modernTools["cacheScope"] != "private" {
 		t.Fatalf("modern tools/list metadata = %+v", modernTools)
 	}
-	if got := len(asSlice(t, modernTools["tools"])); got != 36 {
-		t.Fatalf("modern tools count = %d, want 36", got)
+	if got := len(asSlice(t, modernTools["tools"])); got != 48 {
+		t.Fatalf("modern tools count = %d, want 48", got)
 	}
 	modernPrompts := evResultMap(t, evRequest(t, s, token, "prompts/list", nil, evModernHeaders("prompts/list", "")))
 	if modernPrompts["resultType"] != "complete" || modernPrompts["ttlMs"] != float64(0) || modernPrompts["cacheScope"] != "private" {

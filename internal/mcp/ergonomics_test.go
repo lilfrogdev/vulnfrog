@@ -1009,8 +1009,8 @@ func TestErgonomicsToolCountAndSchemas(t *testing.T) {
 	t.Parallel()
 	s, _, _ := newTestServer(t)
 	tools := s.toolList()
-	if len(tools) != 36 {
-		t.Fatalf("MCP tool count = %d, want 36", len(tools))
+	if len(tools) != 48 {
+		t.Fatalf("MCP tool count = %d, want 48", len(tools))
 	}
 	byName := map[string]map[string]any{}
 	for _, tool := range tools {

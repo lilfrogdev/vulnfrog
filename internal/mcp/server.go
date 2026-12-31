@@ -740,6 +740,9 @@ func (s *Server) registerTools() {
 	s.register("list_workspaces", "List workspaces accessible to the authenticated caller with their role and permissions.", "", objectSchema(map[string]any{}), s.listWorkspaces)
 	s.register("list_roles", "List system and custom RBAC roles and their granular permissions in the workspace.", models.PermMembersRead, objectSchema(map[string]any{}), s.listRoles)
 	s.register("list_members", "List workspace members with their assigned roles and granular permissions.", models.PermMembersRead, objectSchema(map[string]any{}), s.listMembers)
+	s.registerCaseTools()
+	s.registerK8sOCITools()
+	s.registerRiskAcceptanceTools()
 }
 
 func (s *Server) register(name, description, perm string, schema map[string]any, run func(context.Context, *auth.Principal, json.RawMessage) (any, error)) {
