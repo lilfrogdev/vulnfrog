@@ -688,7 +688,7 @@ func TestParseOnlineCPUs(t *testing.T) {
 			}
 		}
 	}
-	for _, bad := range []string{"", " ", "-0", "+0", "+1", "-1", "0--0", "0-+2", "0 - 2", "0-1-2", "3-1", "0,,2", "abc", "0-70000"} {
+	for _, bad := range []string{"", " ", " 0\n", "0 \n", "0\n\n", "00", "01", "-0", "+0", "+1", "-1", "0--0", "0-+2", "0 - 2", "0, 1-2\n", "0-1 ,2\n", "0-1,\t2-3\n", "0-1,\n2-3\n", "0-1-2", "3-1", "0,,2", "abc", "0-70000"} {
 		if got, err := parseOnlineCPUs(bad); err == nil {
 			t.Fatalf("parseOnlineCPUs(%q) = %v, want error", bad, got)
 		}

@@ -455,8 +455,8 @@ func readOnlineCPUs(path string) ([]int, error) {
 
 func parseCPUIndex(raw string) (int, error) {
 	const maxCPUIndex = 65535
-	if raw == "" {
-		return 0, fmt.Errorf("empty cpu index %q", raw)
+	if raw == "" || (len(raw) > 1 && raw[0] == '0') {
+		return 0, fmt.Errorf("invalid cpu index %q", raw)
 	}
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < '0' || raw[i] > '9' {
@@ -471,13 +471,12 @@ func parseCPUIndex(raw string) (int, error) {
 }
 
 func parseOnlineCPUs(raw string) ([]int, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSuffix(raw, "\n")
 	if trimmed == "" {
 		return nil, errors.New("empty online cpu list")
 	}
 	seen := make(map[int]struct{})
 	for _, part := range strings.Split(trimmed, ",") {
-		part = strings.TrimSpace(part)
 		if part == "" {
 			return nil, fmt.Errorf("empty cpu range element in %q", raw)
 		}
