@@ -1339,10 +1339,25 @@ func TestOAuthCSPStrictOnErrorsAndDevice(t *testing.T) {
 		"http://127.0.0.1:9999/cb\r",
 		"http://127.0.0.1:9999/cb\u00a0",
 		"http://user:pass@127.0.0.1:9999/cb",
+		"https://:443/cb",
+		"http://:8080/cb",
+		"https://client.example/cb\u009f",
 		"javascript:alert(1)",
 		"intent://foo",
 	}
+	authedBrowser := oauthBrowser(t)
+	oauthSessionLogin(t, env, authedBrowser, "admin@example.com", "supersecret")
 	for i, redirect := range malicious {
+		regBody, _ := json.Marshal(map[string]any{"client_name": "bad", "redirect_uris": []string{redirect}})
+		regResp, err := http.Post(env.server.URL+"/oauth/register", "application/json", bytes.NewReader(regBody))
+		if err != nil {
+			t.Fatalf("register malicious redirect %q: %v", redirect, err)
+		}
+		regResp.Body.Close()
+		if redirect != "http://user:pass@127.0.0.1:9999/cb" && redirect != "http://127.0.0.1:9999/cb; form-action *" && regResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("register malicious redirect %q status = %d, want 400", redirect, regResp.StatusCode)
+		}
+
 		clientID := fmt.Sprintf("cli_malicious_%d", i)
 		if err := env.store.CreateOAuthClient(context.Background(), models.OAuthClient{
 			ClientID:                clientID,
@@ -1356,6 +1371,10 @@ func TestOAuthCSPStrictOnErrorsAndDevice(t *testing.T) {
 		}
 		params := oauthAuthorizeValues(clientID, redirect, "read", "", challenge)
 		resp, _ = oauthGet(t, oauthBrowser(t), env.server.URL+"/oauth/authorize?"+params.Encode())
+		requireStatus(t, resp, http.StatusOK)
+		oauthAssertCSP(t, resp, oauthStrictCSPValue)
+		// Authenticated consent page must also stay strict when stored redirect URI is malformed.
+		resp, _ = oauthGet(t, authedBrowser, env.server.URL+"/oauth/authorize?"+params.Encode())
 		requireStatus(t, resp, http.StatusOK)
 		oauthAssertCSP(t, resp, oauthStrictCSPValue)
 	}
@@ -3532,6 +3551,28 @@ func TestOAuthAuthorizeEmptyScopePresetsAndMultiHopCSP(t *testing.T) {
 	requireStatus(t, resp, http.StatusFound)
 	multiTokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier3)
 	oauthAssertOperatorScope(t, multiTokens["scope"].(string))
+	// Runtime RBAC still clamps writes per workspace: viewer in default is denied, owner in ws2 succeeds.
+	multiAccess := multiTokens["access_token"].(string)
+	for _, tc := range []struct {
+		wsID string
+		want int
+	}{
+		{models.DefaultWorkspaceID, http.StatusForbidden},
+		{ws2, http.StatusCreated},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/enrollment-tokens", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+multiAccess)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Workspace-ID", tc.wsID)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("enroll token in %s: %v", tc.wsID, err)
+		}
+		r.Body.Close()
+		if r.StatusCode != tc.want {
+			t.Fatalf("enroll token in %s status = %d, want %d", tc.wsID, r.StatusCode, tc.want)
+		}
+	}
 
 	// Viewer requesting write-only scope gets a visible explanation banner alongside Deny.
 	env.seedWorkspaceUserWithPassword(t, models.DefaultWorkspaceID, "viewer-only@example.com", models.SystemRoleViewer, "supersecret")

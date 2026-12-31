@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
@@ -283,6 +284,14 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func validOAuthRedirectURI(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Fragment != "" {
 		return false
@@ -293,7 +302,7 @@ func validOAuthRedirectURI(raw string) bool {
 	}
 	switch scheme {
 	case "https":
-		return u.Host != ""
+		return u.Hostname() != ""
 	case "http":
 		switch strings.ToLower(u.Hostname()) {
 		case "127.0.0.1", "localhost", "::1":
@@ -504,9 +513,11 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			s.redirectOAuthError(w, r, p.RedirectURI, p.State, "invalid_scope", err.Error())
 			return
 		}
-		availablePerms := s.oauthEffectivePermissions(r.Context(), user, wsID)
+		var availablePerms []string
 		if wsID == "" {
 			availablePerms = s.oauthUserAvailablePermissions(r.Context(), user)
+		} else {
+			availablePerms = s.oauthEffectivePermissions(r.Context(), user, wsID)
 		}
 		allowedPerms := models.IntersectPermissions(availablePerms, requestedPerms)
 		perms, errMsg := oauthResolveSubmittedPermissions(decision, form, allowedPerms)
@@ -1118,9 +1129,11 @@ func (s *Server) handleOAuthDeviceApprove(w http.ResponseWriter, r *http.Request
 		s.renderAuthorizeDeviceForUser(w, r, http.StatusBadRequest, sessionUser, boundWS, userCode, email, "This device request has an invalid scope.", form.Get("workspace_id"), oauthCheckedPermissions(form))
 		return
 	}
-	availablePerms := s.oauthEffectivePermissions(r.Context(), user, wsID)
+	var availablePerms []string
 	if wsID == "" {
 		availablePerms = s.oauthUserAvailablePermissions(r.Context(), user)
+	} else {
+		availablePerms = s.oauthEffectivePermissions(r.Context(), user, wsID)
 	}
 	allowedPerms := models.IntersectPermissions(availablePerms, requestedPerms)
 	perms, errMsg := oauthResolveSubmittedPermissions(decision, form, allowedPerms)

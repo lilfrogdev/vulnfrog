@@ -105,7 +105,7 @@ func oauthFormActionCSP(redirectURI string) string {
 		return oauthStrictCSP
 	}
 	for _, r := range redirectURI {
-		if r < 0x20 || r == 0x7f || r == ';' {
+		if unicode.IsControl(r) || r == ';' {
 			return oauthStrictCSP
 		}
 	}
@@ -118,14 +118,14 @@ func oauthFormActionCSP(redirectURI string) string {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme == "https" {
-		if u.Host == "" {
+		if u.Hostname() == "" {
 			return oauthStrictCSP
 		}
 		// Allow multi-hop HTTPS callback chains (e.g. client callback redirecting across domains).
 		return oauthStrictCSP + " https:"
 	}
 	if scheme == "http" {
-		if u.Host == "" {
+		if u.Hostname() == "" {
 			return oauthStrictCSP
 		}
 		return oauthStrictCSP + " http://" + u.Host + " https:"
