@@ -64,14 +64,28 @@ func beginImmediate(ctx context.Context, conn *sql.Conn) error {
 	return err
 }
 
+func withImmediateResult[T any](ctx context.Context, s *SQLiteStore, fn func(*sql.Conn) (T, error)) (T, error) {
+	var result T
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var err error
+		result, err = fn(conn)
+		return err
+	})
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return result, nil
+}
+
 func (s *SQLiteStore) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return err
+		return wrapBusyError(err)
 	}
 	defer conn.Close()
 	if err := beginImmediate(ctx, conn); err != nil {
-		return err
+		return wrapBusyError(err)
 	}
 	committed := false
 	defer func() {
@@ -80,10 +94,10 @@ func (s *SQLiteStore) withImmediateTx(ctx context.Context, fn func(conn *sql.Con
 		}
 	}()
 	if err := fn(conn); err != nil {
-		return err
+		return wrapBusyError(err)
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return err
+		return wrapBusyError(err)
 	}
 	committed = true
 	return nil

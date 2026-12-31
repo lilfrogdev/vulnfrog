@@ -16,6 +16,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlutil"
 )
 
 func (s *SQLiteStore) ReplaceHostInventory(ctx context.Context, workspaceID, hostID, hostname string, facts models.SnapshotFacts, updatedAt time.Time) error {
@@ -24,15 +25,9 @@ func (s *SQLiteStore) ReplaceHostInventory(ctx context.Context, workspaceID, hos
 		updatedAt = time.Now().UTC()
 	}
 	inv := prepareHostInventory(hostname, facts)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := replaceHostInventoryTx(ctx, tx, workspaceID, hostID, hostname, inv, updatedAt); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		return replaceHostInventoryTx(ctx, tx, workspaceID, hostID, hostname, inv, updatedAt)
+	})
 }
 
 func inventoryDigest(values ...any) string {
@@ -204,13 +199,11 @@ func replaceHostPackagesIncremental(ctx context.Context, tx sqlTxConn, workspace
 	const deleteChunk = 500
 	for start := 0; start < len(toDelete); start += deleteChunk {
 		chunk := toDelete[start:min(start+deleteChunk, len(toDelete))]
-		placeholders := make([]string, len(chunk))
 		args := make([]any, len(chunk))
 		for i, rowid := range chunk {
-			placeholders[i] = "?"
 			args[i] = rowid
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM inventory_packages WHERE rowid IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM inventory_packages WHERE rowid IN (`+sqlutil.InPlaceholders(len(chunk))+`)`, args...); err != nil {
 			return err
 		}
 	}
@@ -445,6 +438,10 @@ func searchInventoryPackagesQuery(workspaceID string, filter store.InventoryFilt
 		args = append(args, filter.HostID)
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
+		if match := trigramMatch(q); match != "" {
+			query += ` AND p.rowid IN (SELECT rowid FROM inventory_packages_fts WHERE inventory_packages_fts MATCH ?)`
+			args = append(args, match)
+		}
 		query += ` AND (instr(lower(p.name), ?) > 0 OR instr(lower(p.version), ?) > 0 OR instr(lower(p.ecosystem), ?) > 0 OR instr(lower(p.container_name), ?) > 0 OR instr(lower(p.hostname), ?) > 0)`
 		args = append(args, q, q, q, q, q)
 	}
@@ -584,6 +581,10 @@ func (s *SQLiteStore) CountHosts(ctx context.Context, workspaceID string) (int, 
 	return n, err
 }
 
+const workspacePostureCountsSQL = `SELECT COALESCE(SUM(severity_rank = 5),0),COALESCE(SUM(severity_rank = 4),0),
+COALESCE(SUM(severity_rank = 3),0),COALESCE(SUM(severity_rank = 2),0),COALESCE(SUM(category = 'toxic_combo'),0)
+FROM findings WHERE workspace_id = ? AND status = 'open'`
+
 func (s *SQLiteStore) GetWorkspacePostureSummary(ctx context.Context, workspaceID string) (models.PosturePoint, error) {
 	p := models.PosturePoint{WorkspaceID: workspaceID}
 	if err := s.expireStaleSuppressions(ctx, workspaceID); err != nil {
@@ -603,9 +604,7 @@ FROM hosts WHERE workspace_id = ?`, workspaceID).Scan(&p.HostsTotal, &scored, &p
 	} else if scored > 0 {
 		p.PostureScore = total / scored
 	}
-	err = s.reader().QueryRowContext(ctx, `SELECT COALESCE(SUM(severity = 'critical'),0),COALESCE(SUM(severity = 'high'),0),
-COALESCE(SUM(severity = 'medium'),0),COALESCE(SUM(severity = 'low'),0),COALESCE(SUM(category = 'toxic_combo'),0)
-FROM findings WHERE workspace_id = ? AND status = 'open'`, workspaceID).Scan(&p.CriticalCount, &p.HighCount, &p.MediumCount, &p.LowCount, &p.ToxicCount)
+	err = s.reader().QueryRowContext(ctx, workspacePostureCountsSQL, workspaceID).Scan(&p.CriticalCount, &p.HighCount, &p.MediumCount, &p.LowCount, &p.ToxicCount)
 	return p, err
 }
 

@@ -341,8 +341,8 @@ func TestMigrationV19FreshAndUpgrade(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 25 {
-		t.Fatalf("fresh schema version = %d (err=%v), want 25", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
+		t.Fatalf("fresh schema version = %d (err=%v), want 26", version, err)
 	}
 	for _, table := range []string{"cases", "case_findings", "case_changes", "case_proofs", "maintenance_windows", "snapshot_evidence_meta"} {
 		var sqlText string
@@ -445,8 +445,8 @@ func TestMigrationV19FreshAndUpgrade(t *testing.T) {
 		t.Fatalf("open upgraded: %v", err)
 	}
 	defer upgraded.Close()
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 25 {
-		t.Fatalf("upgraded version = %d (err=%v), want 25", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
+		t.Fatalf("upgraded version = %d (err=%v), want 26", version, err)
 	}
 	legacyTok, err := upgraded.GetOAuthTokenByAccessHash(ctx, "legacy-hash")
 	if err != nil {
@@ -3024,8 +3024,8 @@ func TestCaseQueryPlansUseIndexes(t *testing.T) {
 	if got := plan(findingsByIDsQuery, encodeJSON([]string{"fnd_x"}), models.DefaultWorkspaceID); !strings.Contains(got, "SEARCH f USING INDEX sqlite_autoindex_findings_1 (id=?)") {
 		t.Fatalf("findings by ids plan = %s, want findings primary key seek", got)
 	}
-	if got := plan(listCaseFindingsByCaseIDsQuery(true), encodeJSON([]string{"case_x"}), models.DefaultWorkspaceID); !strings.Contains(got, "SEARCH cf USING INDEX sqlite_autoindex_case_findings_1 (workspace_id=? AND case_id=?)") {
-		t.Fatalf("case findings by case ids plan = %s, want case_findings primary key seek", got)
+	if got := plan(listCaseFindingsByCaseIDsQuery(true), encodeJSON([]string{"case_x"}), models.DefaultWorkspaceID); !strings.Contains(got, "SEARCH cf USING INDEX idx_case_findings_ws_case_active (workspace_id=? AND case_id=?)") {
+		t.Fatalf("case findings by case ids plan = %s, want active case_findings index seek", got)
 	}
 	if got := plan(listCaseFindingCategoriesQuery, encodeJSON([]string{"case_x"}), models.DefaultWorkspaceID); !strings.Contains(got, "SEARCH f USING INDEX sqlite_autoindex_findings_1 (id=?) LEFT-JOIN") {
 		t.Fatalf("case finding categories plan = %s, want findings primary key seek", got)

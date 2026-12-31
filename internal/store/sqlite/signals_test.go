@@ -94,8 +94,8 @@ func TestSignalMigrationV17SchemaIndexesAndCascade(t *testing.T) {
 	s := newTestStore(t)
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 25 {
-		t.Fatalf("schema version = %d (err=%v), want 25", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
+		t.Fatalf("schema version = %d (err=%v), want 26", version, err)
 	}
 	for _, table := range []string{"mcp_signal_heads", "mcp_signals"} {
 		var sqlText string
@@ -388,8 +388,8 @@ func TestSignalRollbackAndSuppressionOnlyEditsEmitNothing(t *testing.T) {
 		t.Fatalf("BeginTx: %v", err)
 	}
 	finding := testFinding("fp-rollback", models.CategoryRuntime, models.SeverityHigh, "runtime")
-	if _, err := syncHostFindingsTx(ctx, tx, ws, "h_tx", []models.Finding{finding}, t0, false); err != nil {
-		t.Fatalf("syncHostFindingsTx: %v", err)
+	if _, _, err := s.syncHostFindingsWithSignalsCategoryTx(ctx, tx, ws, "h_tx", []models.Finding{finding}, t0, false, true, ""); err != nil {
+		t.Fatalf("syncHostFindingsWithSignalsCategoryTx: %v", err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
@@ -1089,10 +1089,10 @@ func TestSignalOnSignalCommittedFiresAfterCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
-	if _, _, err := syncHostFindingsWithSignalsTx(ctx, tx, ws, "h_notify",
+	if _, _, err := s.syncHostFindingsWithSignalsCategoryTx(ctx, tx, ws, "h_notify",
 		[]models.Finding{testFinding("fp-notify-rollback", models.CategoryExposure, models.SeverityCritical, "r")},
-		t0.Add(5*time.Minute), false); err != nil {
-		t.Fatalf("syncHostFindingsWithSignalsTx: %v", err)
+		t0.Add(5*time.Minute), false, true, ""); err != nil {
+		t.Fatalf("syncHostFindingsWithSignalsCategoryTx: %v", err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)

@@ -14,6 +14,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlutil"
 )
 
 const workspaceRoleColumns = `id, workspace_id, name, description, permissions_json, is_system, created_at, updated_at`
@@ -34,81 +35,73 @@ func seedSystemRolesTx(ctx context.Context, tx sqlExecutor, workspaceID string, 
 }
 
 func (s *SQLiteStore) EnsureSystemRoles(ctx context.Context, workspaceID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if err := seedSystemRolesTx(ctx, tx, workspaceID, time.Now().UTC()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if err := seedSystemRolesTx(ctx, tx, workspaceID, time.Now().UTC()); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // BootstrapInitialAdmin creates the first workspace admin, roles, and owner membership atomically.
 func (s *SQLiteStore) BootstrapInitialAdmin(ctx context.Context, workspaceID string, user models.User) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		var workspaceExists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&workspaceExists); err != nil {
+			return err
+		}
+		if workspaceExists == 0 {
+			return store.ErrNotFound
+		}
 
-	var workspaceExists int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&workspaceExists); err != nil {
-		return err
-	}
-	if workspaceExists == 0 {
-		return store.ErrNotFound
-	}
+		var existingUsers int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE workspace_id = ?`, workspaceID).Scan(&existingUsers); err != nil {
+			return err
+		}
+		if existingUsers > 0 {
+			return store.ErrAlreadyInitialized
+		}
 
-	var existingUsers int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE workspace_id = ?`, workspaceID).Scan(&existingUsers); err != nil {
-		return err
-	}
-	if existingUsers > 0 {
-		return store.ErrAlreadyInitialized
-	}
+		now := time.Now().UTC()
+		if user.ID == "" {
+			user.ID = id.New("usr")
+		}
+		user.WorkspaceID = workspaceID
+		if user.AuthProvider == "" {
+			user.AuthProvider = "local"
+		}
+		if user.CreatedAt.IsZero() {
+			user.CreatedAt = now
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO users(id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			user.ID, user.WorkspaceID, user.Email, user.PasswordHash, user.Role, user.AuthProvider, user.OIDCIssuer, user.OIDCSubject, formatTime(user.CreatedAt)); err != nil {
+			return mapConflict(err)
+		}
 
-	now := time.Now().UTC()
-	if user.ID == "" {
-		user.ID = id.New("usr")
-	}
-	user.WorkspaceID = workspaceID
-	if user.AuthProvider == "" {
-		user.AuthProvider = "local"
-	}
-	if user.CreatedAt.IsZero() {
-		user.CreatedAt = now
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO users(id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		user.ID, user.WorkspaceID, user.Email, user.PasswordHash, user.Role, user.AuthProvider, user.OIDCIssuer, user.OIDCSubject, formatTime(user.CreatedAt)); err != nil {
-		return mapConflict(err)
-	}
+		if err := seedSystemRolesTx(ctx, tx, workspaceID, now); err != nil {
+			return err
+		}
 
-	if err := seedSystemRolesTx(ctx, tx, workspaceID, now); err != nil {
-		return err
-	}
+		var ownerRoleID string
+		err := tx.QueryRowContext(ctx,
+			`SELECT id FROM workspace_roles WHERE workspace_id = ? AND lower(name) = lower(?) AND is_system = 1 LIMIT 1`,
+			workspaceID, models.SystemRoleOwner).Scan(&ownerRoleID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("bootstrap: built-in owner role missing")
+		}
+		if err != nil {
+			return err
+		}
 
-	var ownerRoleID string
-	err = tx.QueryRowContext(ctx,
-		`SELECT id FROM workspace_roles WHERE workspace_id = ? AND lower(name) = lower(?) AND is_system = 1 LIMIT 1`,
-		workspaceID, models.SystemRoleOwner).Scan(&ownerRoleID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("bootstrap: built-in owner role missing")
-	}
-	if err != nil {
-		return err
-	}
-
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)
 		 ON CONFLICT(workspace_id, user_id) DO UPDATE SET role_id = excluded.role_id`,
-		workspaceID, user.ID, ownerRoleID, formatTime(now)); err != nil {
-		return mapConflict(err)
-	}
-	return tx.Commit()
+			workspaceID, user.ID, ownerRoleID, formatTime(now)); err != nil {
+			return mapConflict(err)
+		}
+		return nil
+	})
 }
 
 // ReconcileOIDCUser links or provisions an OIDC identity and reconciles its membership atomically.
@@ -131,145 +124,138 @@ func (s *SQLiteStore) ReconcileOIDCUser(ctx context.Context, params store.OIDCRe
 		now = time.Now().UTC()
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	var workspaceExists int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, params.WorkspaceID).Scan(&workspaceExists); err != nil {
-		return nil, err
-	}
-	if workspaceExists == 0 {
-		return nil, store.ErrNotFound
-	}
-
-	if err := seedSystemRolesTx(ctx, tx, params.WorkspaceID, now); err != nil {
-		return nil, err
-	}
-	if denied, err := isSCIMDeniedQ(ctx, tx, params.WorkspaceID, "", params.Email); err != nil {
-		return nil, err
-	} else if denied {
-		return nil, scimAccessDeniedError()
-	}
-
-	var systemRoleID string
-	err = tx.QueryRowContext(ctx,
-		`SELECT id FROM workspace_roles WHERE workspace_id = ? AND lower(name) = lower(?) AND is_system = 1 LIMIT 1`,
-		params.WorkspaceID, roleName).Scan(&systemRoleID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("oidc reconcile: built-in role %q is missing", roleName)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	user, err := scanUserRow(tx.QueryRowContext(ctx,
-		`SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at
-		 FROM users WHERE oidc_issuer = ? AND oidc_subject = ?`, params.Issuer, params.Subject))
-	if errors.Is(err, sql.ErrNoRows) {
-		user, err = nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	if user == nil && params.EmailVerified {
-		existing, lookupErr := scanUserRow(tx.QueryRowContext(ctx,
-			`SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at
-			 FROM users WHERE lower(email) = lower(?) ORDER BY created_at ASC LIMIT 1`, params.Email))
-		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
-			return nil, lookupErr
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (*store.OIDCReconcileResult, error) {
+		var workspaceExists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, params.WorkspaceID).Scan(&workspaceExists); err != nil {
+			return nil, err
 		}
-		if lookupErr == nil {
-			if existing.OIDCSubject != "" && (existing.OIDCIssuer != params.Issuer || existing.OIDCSubject != params.Subject) {
-				return nil, store.ErrOIDCIdentityConflict
-			}
-			res, linkErr := tx.ExecContext(ctx,
-				`UPDATE users SET oidc_issuer = ?, oidc_subject = ? WHERE id = ? AND (oidc_subject = '' OR (oidc_issuer = ? AND oidc_subject = ?))`,
-				params.Issuer, params.Subject, existing.ID, params.Issuer, params.Subject)
-			if linkErr != nil {
-				return nil, linkErr
-			}
-			linked, linkErr := res.RowsAffected()
-			if linkErr != nil {
-				return nil, linkErr
-			}
-			if linked == 0 {
-				return nil, store.ErrOIDCIdentityConflict
-			}
-			existing.OIDCIssuer = params.Issuer
-			existing.OIDCSubject = params.Subject
-			user = existing
+		if workspaceExists == 0 {
+			return nil, store.ErrNotFound
 		}
-	}
-	if user != nil {
-		if denied, err := isSCIMDeniedQ(ctx, tx, params.WorkspaceID, user.ID, user.Email); err != nil {
+
+		if err := seedSystemRolesTx(ctx, tx, params.WorkspaceID, now); err != nil {
+			return nil, err
+		}
+		if denied, err := isSCIMDeniedQ(ctx, tx, params.WorkspaceID, "", params.Email); err != nil {
 			return nil, err
 		} else if denied {
 			return nil, scimAccessDeniedError()
 		}
-	}
 
-	provisioned := false
-	if user == nil {
-		if !params.AutoProvision {
-			return nil, store.ErrOIDCUserNotProvisioned
+		var systemRoleID string
+		err := tx.QueryRowContext(ctx,
+			`SELECT id FROM workspace_roles WHERE workspace_id = ? AND lower(name) = lower(?) AND is_system = 1 LIMIT 1`,
+			params.WorkspaceID, roleName).Scan(&systemRoleID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("oidc reconcile: built-in role %q is missing", roleName)
 		}
-		newUserID := params.NewUserID
-		if newUserID == "" {
-			newUserID = id.New("usr")
+		if err != nil {
+			return nil, err
 		}
-		newUser := models.User{
-			ID:           newUserID,
-			WorkspaceID:  params.WorkspaceID,
-			Email:        params.Email,
-			Role:         roleName,
-			AuthProvider: "oidc",
-			OIDCIssuer:   params.Issuer,
-			OIDCSubject:  params.Subject,
-			CreatedAt:    now,
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO users(id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			newUser.ID, newUser.WorkspaceID, newUser.Email, "", newUser.Role, newUser.AuthProvider, newUser.OIDCIssuer, newUser.OIDCSubject, formatTime(newUser.CreatedAt)); err != nil {
-			return nil, mapConflict(err)
-		}
-		user = &newUser
-		provisioned = true
-	}
 
-	var existingRoleName string
-	var existingIsSystem int
-	err = tx.QueryRowContext(ctx,
-		`SELECT wr.name, wr.is_system FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id
+		user, err := scanUserRow(tx.QueryRowContext(ctx,
+			`SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at
+		 FROM users WHERE oidc_issuer = ? AND oidc_subject = ?`, params.Issuer, params.Subject))
+		if errors.Is(err, sql.ErrNoRows) {
+			user, err = nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		if user == nil && params.EmailVerified {
+			existing, lookupErr := scanUserRow(tx.QueryRowContext(ctx,
+				`SELECT id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at
+			 FROM users WHERE lower(email) = lower(?) ORDER BY created_at ASC LIMIT 1`, params.Email))
+			if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+				return nil, lookupErr
+			}
+			if lookupErr == nil {
+				if existing.OIDCSubject != "" && (existing.OIDCIssuer != params.Issuer || existing.OIDCSubject != params.Subject) {
+					return nil, store.ErrOIDCIdentityConflict
+				}
+				res, linkErr := tx.ExecContext(ctx,
+					`UPDATE users SET oidc_issuer = ?, oidc_subject = ? WHERE id = ? AND (oidc_subject = '' OR (oidc_issuer = ? AND oidc_subject = ?))`,
+					params.Issuer, params.Subject, existing.ID, params.Issuer, params.Subject)
+				if linkErr != nil {
+					return nil, linkErr
+				}
+				linked, linkErr := res.RowsAffected()
+				if linkErr != nil {
+					return nil, linkErr
+				}
+				if linked == 0 {
+					return nil, store.ErrOIDCIdentityConflict
+				}
+				existing.OIDCIssuer = params.Issuer
+				existing.OIDCSubject = params.Subject
+				user = existing
+			}
+		}
+		if user != nil {
+			if denied, err := isSCIMDeniedQ(ctx, tx, params.WorkspaceID, user.ID, user.Email); err != nil {
+				return nil, err
+			} else if denied {
+				return nil, scimAccessDeniedError()
+			}
+		}
+
+		provisioned := false
+		if user == nil {
+			if !params.AutoProvision {
+				return nil, store.ErrOIDCUserNotProvisioned
+			}
+			newUserID := params.NewUserID
+			if newUserID == "" {
+				newUserID = id.New("usr")
+			}
+			newUser := models.User{
+				ID:           newUserID,
+				WorkspaceID:  params.WorkspaceID,
+				Email:        params.Email,
+				Role:         roleName,
+				AuthProvider: "oidc",
+				OIDCIssuer:   params.Issuer,
+				OIDCSubject:  params.Subject,
+				CreatedAt:    now,
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO users(id, workspace_id, email, password_hash, role, auth_provider, oidc_issuer, oidc_subject, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				newUser.ID, newUser.WorkspaceID, newUser.Email, "", newUser.Role, newUser.AuthProvider, newUser.OIDCIssuer, newUser.OIDCSubject, formatTime(newUser.CreatedAt)); err != nil {
+				return nil, mapConflict(err)
+			}
+			user = &newUser
+			provisioned = true
+		}
+
+		var existingRoleName string
+		var existingIsSystem int
+		err = tx.QueryRowContext(ctx,
+			`SELECT wr.name, wr.is_system FROM workspace_members wm JOIN workspace_roles wr ON wr.id = wm.role_id
 		 WHERE wm.workspace_id = ? AND wm.user_id = ?`, params.WorkspaceID, user.ID).Scan(&existingRoleName, &existingIsSystem)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	effectiveRoleID := systemRoleID
-	mappedRole, mappedCount, err := scimMappedRoleForUserQ(ctx, tx, params.WorkspaceID, user.ID)
-	if err != nil {
-		return nil, err
-	}
-	if mappedCount > 0 && mappedRole != nil && !mappedRole.IsOwner {
-		effectiveRoleID = mappedRole.ID
-	}
-	if !(existingIsSystem == 1 && strings.EqualFold(existingRoleName, models.SystemRoleOwner)) {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)
-			 ON CONFLICT(workspace_id, user_id) DO UPDATE SET role_id = excluded.role_id`,
-			params.WorkspaceID, user.ID, effectiveRoleID, formatTime(now)); err != nil {
-			return nil, mapConflict(err)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
 		}
-	}
+		effectiveRoleID := systemRoleID
+		mappedRole, mappedCount, err := scimMappedRoleForUserQ(ctx, tx, params.WorkspaceID, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		if mappedCount > 0 && mappedRole != nil && !mappedRole.IsOwner {
+			effectiveRoleID = mappedRole.ID
+		}
+		if !(existingIsSystem == 1 && strings.EqualFold(existingRoleName, models.SystemRoleOwner)) {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)
+			 ON CONFLICT(workspace_id, user_id) DO UPDATE SET role_id = excluded.role_id`,
+				params.WorkspaceID, user.ID, effectiveRoleID, formatTime(now)); err != nil {
+				return nil, mapConflict(err)
+			}
+		}
 
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	user.WorkspaceID = params.WorkspaceID
-	return &store.OIDCReconcileResult{User: *user, Provisioned: provisioned}, nil
+		user.WorkspaceID = params.WorkspaceID
+		return &store.OIDCReconcileResult{User: *user, Provisioned: provisioned}, nil
+	})
 }
 
 func scanUserRow(row rowScanner) (*models.User, error) {
@@ -362,7 +348,8 @@ func deleteWorkspaceMutationsConn(ctx context.Context, conn *sql.Conn, workspace
 
 func (s *SQLiteStore) DeleteWorkspace(ctx context.Context, workspaceID string) error {
 	defer s.invalidateSuppressionExpiry(workspaceID)
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	return s.withRiskAcceptanceTx(ctx, func(conn *sql.Conn, invalidate func(...string)) error {
+		invalidate(workspaceID)
 		var exists int
 		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&exists); err != nil {
 			return err
@@ -384,7 +371,8 @@ func (s *SQLiteStore) DeleteWorkspace(ctx context.Context, workspaceID string) e
 func (s *SQLiteStore) DeleteWorkspaceWithAudit(ctx context.Context, workspaceID string, auditParams store.GovernanceAuditAppendParams) (*store.GovernanceAuditAppendResult, error) {
 	defer s.invalidateSuppressionExpiry(workspaceID)
 	var result *store.GovernanceAuditAppendResult
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := s.withRiskAcceptanceTx(ctx, func(conn *sql.Conn, invalidate func(...string)) error {
+		invalidate(workspaceID)
 		var exists int
 		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&exists); err != nil {
 			return err
@@ -435,16 +423,14 @@ const deleteDetachedCaseWakeupRangeSQL = `DELETE FROM delivery_outbox
  WHERE workspace_id = ? AND kind = ? AND dedupe_key >= ? AND dedupe_key < ? AND status IN ('pending','retry','leased')`
 
 func deleteDetachedCaseOutboxExactKeys(ctx context.Context, conn caseDetachConn, workspaceID, kind string, keys []string) error {
-	for _, chunk := range chunkStrings(keys, batchLoadChunkSize) {
-		placeholders := make([]string, len(chunk))
+	for _, chunk := range sqlutil.ChunkStrings(keys, batchLoadChunkSize) {
 		args := make([]any, 0, len(chunk)+2)
 		args = append(args, workspaceID, kind)
-		for i, key := range chunk {
-			placeholders[i] = "?"
+		for _, key := range chunk {
 			args = append(args, key)
 		}
 		query := `DELETE FROM delivery_outbox
- WHERE workspace_id = ? AND kind = ? AND status IN ('pending','retry','leased') AND dedupe_key IN (` + strings.Join(placeholders, ",") + `)`
+ WHERE workspace_id = ? AND kind = ? AND status IN ('pending','retry','leased') AND dedupe_key IN (` + sqlutil.InPlaceholders(len(chunk)) + `)`
 		if _, err := conn.ExecContext(ctx, query, args...); err != nil {
 			return err
 		}
@@ -619,7 +605,8 @@ func detachHostCasesConn(ctx context.Context, conn caseDetachConn, workspaceID, 
 }
 
 func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspaceID, hostID string) error {
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := s.withRiskAcceptanceTx(ctx, func(conn *sql.Conn, invalidate func(...string)) error {
+		invalidate(fromWorkspaceID, toWorkspaceID)
 		var oldRev int64
 		var prevHash, prevExpRaw sql.NullString
 		if err := conn.QueryRowContext(ctx,
@@ -708,7 +695,7 @@ func (s *SQLiteStore) MoveHost(ctx context.Context, fromWorkspaceID, toWorkspace
 			return err
 		}
 		for _, upd := range updates {
-			if _, err := conn.ExecContext(ctx, `UPDATE findings SET evidence_json = ? WHERE workspace_id = ? AND id = ?`, upd.raw, toWorkspaceID, upd.id); err != nil {
+			if _, err := conn.ExecContext(ctx, `UPDATE findings SET evidence_json = ?, kev = 0 WHERE workspace_id = ? AND id = ?`, upd.raw, toWorkspaceID, upd.id); err != nil {
 				return err
 			}
 		}
@@ -898,53 +885,49 @@ func checkRoleExpansionPendingInvitesConn(ctx context.Context, conn *sql.Conn, w
 }
 
 func (s *SQLiteStore) DeleteWorkspaceRole(ctx context.Context, workspaceID, roleID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		var isSystem int
+		var roleName string
+		err := tx.QueryRowContext(ctx, `SELECT is_system, name FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID).Scan(&isSystem, &roleName)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if isSystem != 0 {
+			return store.ErrSystemRole
+		}
+		var groupRefs int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM scim_groups WHERE workspace_id = ? AND (lower(mapped_role) = lower(?) OR mapped_role = ?)`,
+			workspaceID, roleName, roleID).Scan(&groupRefs); err != nil {
+			return err
+		}
+		if groupRefs > 0 {
+			return store.ErrInUse
+		}
 
-	var isSystem int
-	var roleName string
-	err = tx.QueryRowContext(ctx, `SELECT is_system, name FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID).Scan(&isSystem, &roleName)
-	if errors.Is(err, sql.ErrNoRows) {
-		return store.ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if isSystem != 0 {
-		return store.ErrSystemRole
-	}
-	var groupRefs int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM scim_groups WHERE workspace_id = ? AND (lower(mapped_role) = lower(?) OR mapped_role = ?)`,
-		workspaceID, roleName, roleID).Scan(&groupRefs); err != nil {
-		return err
-	}
-	if groupRefs > 0 {
-		return store.ErrInUse
-	}
+		var members, pendingInvites int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ? AND role_id = ?`, workspaceID, roleID).Scan(&members); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_invites WHERE workspace_id = ? AND role_id = ? AND accepted_at IS NULL`, workspaceID, roleID).Scan(&pendingInvites); err != nil {
+			return err
+		}
+		if members > 0 || pendingInvites > 0 {
+			return store.ErrInUse
+		}
 
-	var members, pendingInvites int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ? AND role_id = ?`, workspaceID, roleID).Scan(&members); err != nil {
-		return err
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_invites WHERE workspace_id = ? AND role_id = ? AND accepted_at IS NULL`, workspaceID, roleID).Scan(&pendingInvites); err != nil {
-		return err
-	}
-	if members > 0 || pendingInvites > 0 {
-		return store.ErrInUse
-	}
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_invites WHERE workspace_id = ? AND role_id = ? AND accepted_at IS NOT NULL`, workspaceID, roleID); err != nil {
-		return err
-	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID)
-	if err := notFoundIfEmpty(res, err); err != nil {
-		return err
-	}
-	return tx.Commit()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_invites WHERE workspace_id = ? AND role_id = ? AND accepted_at IS NOT NULL`, workspaceID, roleID); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID)
+		if err := notFoundIfEmpty(res, err); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteStore) GetWorkspaceRole(ctx context.Context, workspaceID, roleID string) (*models.WorkspaceRole, error) {
@@ -997,56 +980,52 @@ func (s *SQLiteStore) ListWorkspaceRoles(ctx context.Context, workspaceID string
 }
 
 func (s *SQLiteStore) UpsertWorkspaceMember(ctx context.Context, workspaceID, userID, roleID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var roleExists int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID).Scan(&roleExists); err != nil {
-		return err
-	}
-	if roleExists == 0 {
-		return store.ErrNotFound
-	}
-
-	var userExists int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id = ?`, userID).Scan(&userExists); err != nil {
-		return err
-	}
-	if userExists == 0 {
-		return store.ErrNotFound
-	}
-
-	var currentRoleID string
-	err = tx.QueryRowContext(ctx, `SELECT role_id FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID).Scan(&currentRoleID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if err == nil {
-		var ownerRoleID string
-		if err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_roles WHERE workspace_id = ? AND name = ?`, workspaceID, models.SystemRoleOwner).Scan(&ownerRoleID); err != nil {
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		var roleExists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_roles WHERE workspace_id = ? AND id = ?`, workspaceID, roleID).Scan(&roleExists); err != nil {
 			return err
 		}
-		if currentRoleID == ownerRoleID && roleID != ownerRoleID {
-			var owners int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ? AND role_id = ?`, workspaceID, ownerRoleID).Scan(&owners); err != nil {
+		if roleExists == 0 {
+			return store.ErrNotFound
+		}
+
+		var userExists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id = ?`, userID).Scan(&userExists); err != nil {
+			return err
+		}
+		if userExists == 0 {
+			return store.ErrNotFound
+		}
+
+		var currentRoleID string
+		err := tx.QueryRowContext(ctx, `SELECT role_id FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID).Scan(&currentRoleID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			var ownerRoleID string
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_roles WHERE workspace_id = ? AND name = ?`, workspaceID, models.SystemRoleOwner).Scan(&ownerRoleID); err != nil {
 				return err
 			}
-			if owners <= 1 {
-				return store.ErrLastOwner
+			if currentRoleID == ownerRoleID && roleID != ownerRoleID {
+				var owners int
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ? AND role_id = ?`, workspaceID, ownerRoleID).Scan(&owners); err != nil {
+					return err
+				}
+				if owners <= 1 {
+					return store.ErrLastOwner
+				}
 			}
 		}
-	}
 
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO workspace_members(workspace_id, user_id, role_id, created_at) VALUES(?, ?, ?, ?)
 		 ON CONFLICT(workspace_id, user_id) DO UPDATE SET role_id = excluded.role_id`,
-		workspaceID, userID, roleID, formatTime(time.Now().UTC())); err != nil {
-		return mapConflict(err)
-	}
-	return tx.Commit()
+			workspaceID, userID, roleID, formatTime(time.Now().UTC())); err != nil {
+			return mapConflict(err)
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteStore) GetWorkspaceMember(ctx context.Context, workspaceID, userID string) (*models.WorkspaceMember, error) {
@@ -1117,55 +1096,51 @@ func (s *SQLiteStore) ListUserWorkspaces(ctx context.Context, userID string) ([]
 }
 
 func (s *SQLiteStore) DeleteWorkspaceMember(ctx context.Context, workspaceID, userID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var roleName string
-	err = tx.QueryRowContext(ctx,
-		`SELECT wr.name FROM workspace_members wm
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		var roleName string
+		err := tx.QueryRowContext(ctx,
+			`SELECT wr.name FROM workspace_members wm
 		 JOIN workspace_roles wr ON wr.id = wm.role_id
 		 WHERE wm.workspace_id = ? AND wm.user_id = ?`, workspaceID, userID).Scan(&roleName)
-	if errors.Is(err, sql.ErrNoRows) {
-		return store.ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-
-	if strings.EqualFold(roleName, models.SystemRoleOwner) {
-		var owners int
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM workspace_members wm
-			 JOIN workspace_roles wr ON wr.id = wm.role_id
-			 WHERE wm.workspace_id = ? AND wr.name = ?`, workspaceID, models.SystemRoleOwner).Scan(&owners); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		if err != nil {
 			return err
 		}
-		if owners <= 1 {
-			return store.ErrLastOwner
-		}
-	}
 
-	nowStr := formatTime(time.Now().UTC())
-	if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM saml_identities WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE oauth_tokens SET revoked_at = ? WHERE user_id = ? AND workspace_id = ? AND revoked_at IS NULL`,
-		nowStr, userID, workspaceID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND workspace_id = ? AND revoked_at IS NULL`,
-		nowStr, userID, workspaceID); err != nil {
-		return err
-	}
-	return tx.Commit()
+		if strings.EqualFold(roleName, models.SystemRoleOwner) {
+			var owners int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM workspace_members wm
+			 JOIN workspace_roles wr ON wr.id = wm.role_id
+			 WHERE wm.workspace_id = ? AND wr.name = ?`, workspaceID, models.SystemRoleOwner).Scan(&owners); err != nil {
+				return err
+			}
+			if owners <= 1 {
+				return store.ErrLastOwner
+			}
+		}
+
+		nowStr := formatTime(time.Now().UTC())
+		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM saml_identities WHERE workspace_id = ? AND user_id = ?`, workspaceID, userID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE oauth_tokens SET revoked_at = ? WHERE user_id = ? AND workspace_id = ? AND revoked_at IS NULL`,
+			nowStr, userID, workspaceID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND workspace_id = ? AND revoked_at IS NULL`,
+			nowStr, userID, workspaceID); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteStore) CreateWorkspaceInvite(ctx context.Context, invite models.WorkspaceInvite) error {

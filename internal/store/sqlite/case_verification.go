@@ -18,6 +18,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlutil"
 )
 
 const caseProofColumns = `workspace_id, id, case_id, change_id, snapshot_id, host_revision, predicate_version, verifier_version, observed_ms, verified_ms, member_hash, evidence_hash, payload_json, payload_hash, signature_der, signing_key_id, governance_event_id, governance_seq, governance_entry_hash, closure_findings_json`
@@ -405,7 +406,7 @@ type closureFindingValidationRow struct {
 
 func loadClosureFindingValidationRowsTx(ctx context.Context, conn *sql.Conn, workspaceID, caseID string, findingIDs []string) (map[string]closureFindingValidationRow, error) {
 	out := make(map[string]closureFindingValidationRow, len(findingIDs))
-	for _, chunk := range chunkStrings(findingIDs, batchLoadChunkSize) {
+	for _, chunk := range sqlutil.ChunkStrings(findingIDs, batchLoadChunkSize) {
 		rows, err := conn.QueryContext(ctx,
 			`SELECT req.value,
 			        cf.finding_id, cf.fingerprint, cf.rule_id, cf.category,

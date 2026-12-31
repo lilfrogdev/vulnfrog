@@ -38,7 +38,7 @@ func (s *SQLiteStore) CreateOAuthClient(ctx context.Context, client models.OAuth
 
 const oauthDynamicClientStaleRetention = 24 * time.Hour
 
-func pruneStaleDynamicOAuthClientsTx(ctx context.Context, tx *sql.Tx, staleCutoff, now time.Time) (int64, error) {
+func pruneStaleDynamicOAuthClientsTx(ctx context.Context, tx sqlTxConn, staleCutoff, now time.Time) (int64, error) {
 	nowStr := formatTime(now.UTC())
 	res, err := tx.ExecContext(ctx,
 		`DELETE FROM oauth_clients WHERE is_dynamic = 1 AND created_at < ?
@@ -53,20 +53,9 @@ func pruneStaleDynamicOAuthClientsTx(ctx context.Context, tx *sql.Tx, staleCutof
 }
 
 func (s *SQLiteStore) PruneStaleDynamicOAuthClients(ctx context.Context, staleCutoff, now time.Time) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	n, err := pruneStaleDynamicOAuthClientsTx(ctx, tx, staleCutoff, now)
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return n, nil
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (int64, error) {
+		return pruneStaleDynamicOAuthClientsTx(ctx, tx, staleCutoff, now)
+	})
 }
 
 func (s *SQLiteStore) RegisterDynamicOAuthClient(ctx context.Context, client models.OAuthClient, maxClients int, staleCutoff time.Time, now time.Time) error {
@@ -77,42 +66,38 @@ func (s *SQLiteStore) RegisterDynamicOAuthClient(ctx context.Context, client mod
 	if client.TokenEndpointAuthMethod == "" {
 		client.TokenEndpointAuthMethod = "none"
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if maxClients > 0 {
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients WHERE is_dynamic = 1`).Scan(&count); err != nil {
-			return err
-		}
-		if count >= maxClients {
-			pruned, err := pruneStaleDynamicOAuthClientsTx(ctx, tx, staleCutoff, now)
-			if err != nil {
-				return err
-			}
+	var limitReached bool
+	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if maxClients > 0 {
+			var count int
 			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients WHERE is_dynamic = 1`).Scan(&count); err != nil {
 				return err
 			}
 			if count >= maxClients {
-				if pruned > 0 {
-					if err := tx.Commit(); err != nil {
-						return err
-					}
+				if _, err := pruneStaleDynamicOAuthClientsTx(ctx, tx, staleCutoff, now); err != nil {
+					return err
 				}
-				return store.ErrOAuthClientLimitReached
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients WHERE is_dynamic = 1`).Scan(&count); err != nil {
+					return err
+				}
+				if count >= maxClients {
+					limitReached = true
+					return nil
+				}
 			}
 		}
-	}
 
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO oauth_clients(client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at, is_dynamic) VALUES(?, ?, ?, ?, ?, ?, 1)`,
-		client.ClientID, client.ClientName, encodeStrings(client.RedirectURIs), encodeStrings(client.GrantTypes), client.TokenEndpointAuthMethod, formatTime(client.CreatedAt)); err != nil {
-		return mapConflict(err)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO oauth_clients(client_id, client_name, redirect_uris_json, grant_types_json, token_endpoint_auth_method, created_at, is_dynamic) VALUES(?, ?, ?, ?, ?, ?, 1)`,
+			client.ClientID, client.ClientName, encodeStrings(client.RedirectURIs), encodeStrings(client.GrantTypes), client.TokenEndpointAuthMethod, formatTime(client.CreatedAt)); err != nil {
+			return mapConflict(err)
+		}
+		return nil
+	})
+	if err == nil && limitReached {
+		return store.ErrOAuthClientLimitReached
 	}
-	return tx.Commit()
+	return err
 }
 
 func (s *SQLiteStore) GetOAuthClient(ctx context.Context, clientID string) (*models.OAuthClient, error) {
@@ -177,43 +162,36 @@ func (s *SQLiteStore) GetOAuthAuthCode(ctx context.Context, codeHash string) (*m
 }
 
 func (s *SQLiteStore) ConsumeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time) (*models.OAuthAuthCode, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (*models.OAuthAuthCode, error) {
+		code, err := scanOAuthAuthCode(tx.QueryRowContext(ctx,
+			`SELECT `+oauthAuthCodeColumns+` FROM oauth_auth_codes WHERE code_hash = ?`, codeHash))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if code.UsedAt != nil {
+			return nil, store.ErrConflict
+		}
 
-	code, err := scanOAuthAuthCode(tx.QueryRowContext(ctx,
-		`SELECT `+oauthAuthCodeColumns+` FROM oauth_auth_codes WHERE code_hash = ?`, codeHash))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, store.ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if code.UsedAt != nil {
-		return nil, store.ErrConflict
-	}
-
-	res, err := tx.ExecContext(ctx,
-		`UPDATE oauth_auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL`,
-		formatTime(usedAt), codeHash)
-	if err != nil {
-		return nil, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if n != 1 {
-		return nil, store.ErrConflict
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	used := usedAt
-	code.UsedAt = &used
-	return &code, nil
+		res, err := tx.ExecContext(ctx,
+			`UPDATE oauth_auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL`,
+			formatTime(usedAt), codeHash)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n != 1 {
+			return nil, store.ErrConflict
+		}
+		used := usedAt
+		code.UsedAt = &used
+		return &code, nil
+	})
 }
 
 func (s *SQLiteStore) CreateOAuthDeviceCode(ctx context.Context, dc models.OAuthDeviceCode) error {
@@ -295,42 +273,35 @@ func (s *SQLiteStore) deviceCodeUpdateResult(ctx context.Context, res sql.Result
 }
 
 func (s *SQLiteStore) ConsumeOAuthDeviceCode(ctx context.Context, deviceCodeHash string) (*models.OAuthDeviceCode, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx,
-		`UPDATE oauth_device_codes SET status = ? WHERE device_code_hash = ? AND status = ?`,
-		models.DeviceCodeStatusConsumed, deviceCodeHash, models.DeviceCodeStatusApproved)
-	if err != nil {
-		return nil, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash).Scan(&exists); err != nil {
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (*models.OAuthDeviceCode, error) {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE oauth_device_codes SET status = ? WHERE device_code_hash = ? AND status = ?`,
+			models.DeviceCodeStatusConsumed, deviceCodeHash, models.DeviceCodeStatusApproved)
+		if err != nil {
 			return nil, err
 		}
-		if exists == 0 {
-			return nil, store.ErrNotFound
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
 		}
-		return nil, store.ErrConflict
-	}
+		if n == 0 {
+			var exists int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash).Scan(&exists); err != nil {
+				return nil, err
+			}
+			if exists == 0 {
+				return nil, store.ErrNotFound
+			}
+			return nil, store.ErrConflict
+		}
 
-	dc, err := scanOAuthDeviceCode(tx.QueryRowContext(ctx,
-		`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash))
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &dc, nil
+		dc, err := scanOAuthDeviceCode(tx.QueryRowContext(ctx,
+			`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash))
+		if err != nil {
+			return nil, err
+		}
+		return &dc, nil
+	})
 }
 
 func isSCIMDeniedInWorkspaceExec(ctx context.Context, q querier, workspaceID, userID, email string) (bool, error) {
@@ -410,61 +381,55 @@ func oauthIssuanceUserAllowedTx(ctx context.Context, q querier, workspaceID, use
 
 func (s *SQLiteStore) ExchangeOAuthDeviceCode(ctx context.Context, deviceCodeHash string, now time.Time, tok models.OAuthToken) (*models.OAuthDeviceCode, error) {
 	liveClock := now.IsZero()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	if liveClock {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
-
-	res, err := tx.ExecContext(ctx,
-		`UPDATE oauth_device_codes SET status = ? WHERE device_code_hash = ? AND status = ? AND expires_at > ?`,
-		models.DeviceCodeStatusConsumed, deviceCodeHash, models.DeviceCodeStatusApproved, formatTime(now))
-	if err != nil {
-		return nil, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		var status, expiresAt string
-		err := tx.QueryRowContext(ctx,
-			`SELECT status, expires_at FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash).Scan(&status, &expiresAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, store.ErrNotFound
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (*models.OAuthDeviceCode, error) {
+		if liveClock {
+			now = time.Now().UTC()
+		} else {
+			now = now.UTC()
 		}
+
+		res, err := tx.ExecContext(ctx,
+			`UPDATE oauth_device_codes SET status = ? WHERE device_code_hash = ? AND status = ? AND expires_at > ?`,
+			models.DeviceCodeStatusConsumed, deviceCodeHash, models.DeviceCodeStatusApproved, formatTime(now))
 		if err != nil {
 			return nil, err
 		}
-		if !now.Before(parseTime(expiresAt)) {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			var status, expiresAt string
+			err := tx.QueryRowContext(ctx,
+				`SELECT status, expires_at FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash).Scan(&status, &expiresAt)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, store.ErrNotFound
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !now.Before(parseTime(expiresAt)) {
+				return nil, store.ErrTokenExpired
+			}
+			return nil, store.ErrConflict
+		}
+
+		dc, err := scanOAuthDeviceCode(tx.QueryRowContext(ctx,
+			`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash))
+		if err != nil {
+			return nil, err
+		}
+		if liveClock && !time.Now().UTC().Before(dc.ExpiresAt) {
 			return nil, store.ErrTokenExpired
 		}
-		return nil, store.ErrConflict
-	}
-
-	dc, err := scanOAuthDeviceCode(tx.QueryRowContext(ctx,
-		`SELECT `+oauthDeviceCodeColumns+` FROM oauth_device_codes WHERE device_code_hash = ?`, deviceCodeHash))
-	if err != nil {
-		return nil, err
-	}
-	if liveClock && !time.Now().UTC().Before(dc.ExpiresAt) {
-		return nil, store.ErrTokenExpired
-	}
-	if err := oauthIssuanceUserAllowedTx(ctx, tx, tok.WorkspaceID, tok.UserID); err != nil {
-		return nil, err
-	}
-	if err := insertOAuthToken(ctx, tx, tok); err != nil {
-		return nil, fmt.Errorf("insert oauth token: %v", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &dc, nil
+		if err := oauthIssuanceUserAllowedTx(ctx, tx, tok.WorkspaceID, tok.UserID); err != nil {
+			return nil, err
+		}
+		if err := insertOAuthToken(ctx, tx, tok); err != nil {
+			return nil, fmt.Errorf("insert oauth token: %v", err)
+		}
+		return &dc, nil
+	})
 }
 
 func (s *SQLiteStore) CreateOAuthToken(ctx context.Context, tok models.OAuthToken) error {
@@ -474,84 +439,76 @@ func (s *SQLiteStore) CreateOAuthToken(ctx context.Context, tok models.OAuthToke
 func (s *SQLiteStore) RotateOAuthRefreshToken(ctx context.Context, oldTokenID string, newTok models.OAuthToken, now time.Time) error {
 	now = now.UTC()
 	nowStr := formatTime(now)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx,
-		`UPDATE oauth_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND refresh_expires_at IS NOT NULL AND refresh_expires_at > ?`,
-		nowStr, oldTokenID, nowStr)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		var revoked, expiry sql.NullString
-		err = tx.QueryRowContext(ctx, `SELECT revoked_at, refresh_expires_at FROM oauth_tokens WHERE id = ?`, oldTokenID).Scan(&revoked, &expiry)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrNotFound
-		}
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE oauth_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND refresh_expires_at IS NOT NULL AND refresh_expires_at > ?`,
+			nowStr, oldTokenID, nowStr)
 		if err != nil {
 			return err
 		}
-		if revoked.Valid {
-			return store.ErrTokenAlreadyRevoked
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
 		}
-		return store.ErrTokenExpired
-	}
-	var oldWS, oldUser sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT workspace_id, user_id FROM oauth_tokens WHERE id = ?`, oldTokenID).Scan(&oldWS, &oldUser); err != nil {
-		return err
-	}
-	checkWS, checkUser := oldWS.String, oldUser.String
-	if checkWS == "" {
-		checkWS = newTok.WorkspaceID
-		if checkUser == "" {
-			checkUser = newTok.UserID
+		if n != 1 {
+			var revoked, expiry sql.NullString
+			err = tx.QueryRowContext(ctx, `SELECT revoked_at, refresh_expires_at FROM oauth_tokens WHERE id = ?`, oldTokenID).Scan(&revoked, &expiry)
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if revoked.Valid {
+				return store.ErrTokenAlreadyRevoked
+			}
+			return store.ErrTokenExpired
 		}
-	}
-	if err := oauthIssuanceUserAllowedTx(ctx, tx, checkWS, checkUser); err != nil {
-		return err
-	}
-	if err := insertOAuthToken(ctx, tx, newTok); err != nil {
-		return fmt.Errorf("insert replacement OAuth token: %w", err)
-	}
-	return tx.Commit()
+		var oldWS, oldUser sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT workspace_id, user_id FROM oauth_tokens WHERE id = ?`, oldTokenID).Scan(&oldWS, &oldUser); err != nil {
+			return err
+		}
+		checkWS, checkUser := oldWS.String, oldUser.String
+		if checkWS == "" {
+			checkWS = newTok.WorkspaceID
+			if checkUser == "" {
+				checkUser = newTok.UserID
+			}
+		}
+		if err := oauthIssuanceUserAllowedTx(ctx, tx, checkWS, checkUser); err != nil {
+			return err
+		}
+		if err := insertOAuthToken(ctx, tx, newTok); err != nil {
+			return fmt.Errorf("insert replacement OAuth token: %w", err)
+		}
+		return nil
+	})
 }
 
 // ExchangeOAuthAuthCode claims the code and inserts its token in one transaction.
 func (s *SQLiteStore) ExchangeOAuthAuthCode(ctx context.Context, codeHash string, usedAt time.Time, tok models.OAuthToken) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if err := oauthIssuanceUserAllowedTx(ctx, tx, tok.WorkspaceID, tok.UserID); err != nil {
-		return err
-	}
-	res, err := tx.ExecContext(ctx,
-		`UPDATE oauth_auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL`,
-		formatTime(usedAt), codeHash)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		return store.ErrConflict
-	}
-	if err := insertOAuthToken(ctx, tx, tok); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if err := oauthIssuanceUserAllowedTx(ctx, tx, tok.WorkspaceID, tok.UserID); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE oauth_auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL`,
+			formatTime(usedAt), codeHash)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return store.ErrConflict
+		}
+		if err := insertOAuthToken(ctx, tx, tok); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 type tokenExecer interface {
@@ -639,33 +596,29 @@ const oauthRevokedRetention = 7 * 24 * time.Hour
 
 func (s *SQLiteStore) PruneExpiredOAuthArtifacts(ctx context.Context, now time.Time) error {
 	now = now.UTC()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_auth_codes WHERE expires_at < ?`, formatTime(now)); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_device_codes WHERE expires_at < ?`, formatTime(now)); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM oauth_tokens WHERE revoked_at IS NOT NULL AND revoked_at < ?`,
-		formatTime(now.Add(-oauthRevokedRetention))); err != nil {
-		return err
-	}
-	expiredBefore := formatTime(now.Add(-oauthRevokedRetention))
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM oauth_tokens WHERE (refresh_expires_at IS NULL AND expires_at < ?) OR (refresh_expires_at IS NOT NULL AND refresh_expires_at < ?)`,
-		expiredBefore, expiredBefore); err != nil {
-		return err
-	}
-	if _, err := pruneStaleDynamicOAuthClientsTx(ctx, tx, now.Add(-oauthDynamicClientStaleRetention), now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_auth_codes WHERE expires_at < ?`, formatTime(now)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_device_codes WHERE expires_at < ?`, formatTime(now)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM oauth_tokens WHERE revoked_at IS NOT NULL AND revoked_at < ?`,
+			formatTime(now.Add(-oauthRevokedRetention))); err != nil {
+			return err
+		}
+		expiredBefore := formatTime(now.Add(-oauthRevokedRetention))
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM oauth_tokens WHERE (refresh_expires_at IS NULL AND expires_at < ?) OR (refresh_expires_at IS NOT NULL AND refresh_expires_at < ?)`,
+			expiredBefore, expiredBefore); err != nil {
+			return err
+		}
+		if _, err := pruneStaleDynamicOAuthClientsTx(ctx, tx, now.Add(-oauthDynamicClientStaleRetention), now); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func tokenOrNotFound(row *sql.Row) (*models.OAuthToken, error) {
@@ -734,126 +687,122 @@ func (s *SQLiteStore) MintWakeupOAuthTokenAtomic(ctx context.Context, params sto
 		strings.TrimSpace(params.TriggerEvent) == "" {
 		return fmt.Errorf("%w: case version, wakeup revision, destination, trigger finding, and trigger event are required", store.ErrWakeupDelegationDenied)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	w, err := scanAgentWakeup(tx.QueryRowContext(ctx,
-		`SELECT `+agentWakeupColumns+` FROM agent_wakeups WHERE workspace_id = ? AND id = ?`,
-		params.WorkspaceID, params.WakeupID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w: wakeup no longer exists", store.ErrWakeupDelegationDenied)
-	}
-	if err != nil {
-		return err
-	}
-	if !w.Enabled || !w.IncludeMCPToken {
-		return fmt.Errorf("%w: wakeup token delegation disabled", store.ErrWakeupDelegationDenied)
-	}
-	if !w.UpdatedAt.Equal(params.ExpectedUpdatedAt) {
-		return fmt.Errorf("%w: wakeup was modified before token mint", store.ErrWakeupDelegationDenied)
-	}
-	if strings.TrimSpace(w.Config["url"]) != strings.TrimSpace(params.ExpectedURL) {
-		return fmt.Errorf("%w: wakeup destination changed", store.ErrWakeupDelegationDenied)
-	}
-	if len(w.Events) > 0 {
-		subscribed := false
-		for _, ev := range w.Events {
-			if strings.EqualFold(strings.TrimSpace(ev), strings.TrimSpace(params.TriggerEvent)) {
-				subscribed = true
-				break
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		w, err := scanAgentWakeup(tx.QueryRowContext(ctx,
+			`SELECT `+agentWakeupColumns+` FROM agent_wakeups WHERE workspace_id = ? AND id = ?`,
+			params.WorkspaceID, params.WakeupID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: wakeup no longer exists", store.ErrWakeupDelegationDenied)
+		}
+		if err != nil {
+			return err
+		}
+		if !w.Enabled || !w.IncludeMCPToken {
+			return fmt.Errorf("%w: wakeup token delegation disabled", store.ErrWakeupDelegationDenied)
+		}
+		if !w.UpdatedAt.Equal(params.ExpectedUpdatedAt) {
+			return fmt.Errorf("%w: wakeup was modified before token mint", store.ErrWakeupDelegationDenied)
+		}
+		if strings.TrimSpace(w.Config["url"]) != strings.TrimSpace(params.ExpectedURL) {
+			return fmt.Errorf("%w: wakeup destination changed", store.ErrWakeupDelegationDenied)
+		}
+		if len(w.Events) > 0 {
+			subscribed := false
+			for _, ev := range w.Events {
+				if strings.EqualFold(strings.TrimSpace(ev), strings.TrimSpace(params.TriggerEvent)) {
+					subscribed = true
+					break
+				}
+			}
+			if !subscribed {
+				return fmt.Errorf("%w: trigger event is not subscribed by wakeup", store.ErrWakeupDelegationDenied)
 			}
 		}
-		if !subscribed {
-			return fmt.Errorf("%w: trigger event is not subscribed by wakeup", store.ErrWakeupDelegationDenied)
+
+		var now time.Time
+		switch {
+		case params.NowFunc != nil:
+			now = params.NowFunc().UTC()
+		case !params.Now.IsZero():
+			now = params.Now.UTC()
+		default:
+			now = time.Now().UTC()
 		}
-	}
+		eff, err := evaluateWakeupDelegatorTx(ctx, tx, w, now)
+		if err != nil {
+			return err
+		}
+		required := models.ReadOnlyPermissions()
+		if !permCovers(eff, required) {
+			return fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
+		}
 
-	var now time.Time
-	switch {
-	case params.NowFunc != nil:
-		now = params.NowFunc().UTC()
-	case !params.Now.IsZero():
-		now = params.Now.UTC()
-	default:
-		now = time.Now().UTC()
-	}
-	eff, err := evaluateWakeupDelegatorTx(ctx, tx, w, now)
-	if err != nil {
-		return err
-	}
-	required := models.ReadOnlyPermissions()
-	if !permCovers(eff, required) {
-		return fmt.Errorf("%w: delegator permissions no longer cover required read permissions", store.ErrWakeupDelegationDenied)
-	}
-
-	tok := params.Token
-	if strings.TrimSpace(tok.RefreshTokenHash) != "" || tok.RefreshExpiresAt != nil {
-		return fmt.Errorf("%w: case wakeup token must not carry refresh credentials", store.ErrWakeupDelegationDenied)
-	}
-	if !now.Before(tok.ExpiresAt) || tok.ExpiresAt.Sub(now) > 15*time.Minute {
-		return fmt.Errorf("%w: case wakeup token ttl exceeds 15m", store.ErrWakeupDelegationDenied)
-	}
-	if err := requireActiveCaseTx(ctx, tx, params.WorkspaceID, params.CaseID, params.ExpectedCaseVersion); err != nil {
-		return err
-	}
-	rows, err := tx.QueryContext(ctx,
-		`SELECT f.id, f.severity FROM case_findings cf
+		tok := params.Token
+		if strings.TrimSpace(tok.RefreshTokenHash) != "" || tok.RefreshExpiresAt != nil {
+			return fmt.Errorf("%w: case wakeup token must not carry refresh credentials", store.ErrWakeupDelegationDenied)
+		}
+		if !now.Before(tok.ExpiresAt) || tok.ExpiresAt.Sub(now) > 15*time.Minute {
+			return fmt.Errorf("%w: case wakeup token ttl exceeds 15m", store.ErrWakeupDelegationDenied)
+		}
+		if err := requireActiveCaseTx(ctx, tx, params.WorkspaceID, params.CaseID, params.ExpectedCaseVersion); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT f.id, f.severity FROM case_findings cf
 		 JOIN findings f ON f.workspace_id = cf.workspace_id AND f.id = cf.finding_id
 		 WHERE cf.workspace_id = ? AND cf.case_id = ? AND cf.active = 1 AND f.status = 'open'`,
-		params.WorkspaceID, params.CaseID)
-	if err != nil {
-		return err
-	}
-	triggerOpen, maxRank := false, 0
-	for rows.Next() {
-		var fid string
-		var severity models.Severity
-		if err := rows.Scan(&fid, &severity); err != nil {
-			rows.Close()
+			params.WorkspaceID, params.CaseID)
+		if err != nil {
 			return err
 		}
-		triggerOpen = triggerOpen || fid == params.TriggerFindingID
-		maxRank = max(maxRank, models.SeverityRank(severity))
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if !triggerOpen {
-		return fmt.Errorf("%w: trigger finding is not active and open in case", store.ErrWakeupDelegationDenied)
-	}
-	minSeverity := w.MinSeverity
-	if strings.TrimSpace(string(minSeverity)) == "" {
-		var policySeverity string
-		err := tx.QueryRowContext(ctx,
-			`SELECT default_alert_severity FROM policies WHERE workspace_id = ?`, params.WorkspaceID).Scan(&policySeverity)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		triggerOpen, maxRank := false, 0
+		for rows.Next() {
+			var fid string
+			var severity models.Severity
+			if err := rows.Scan(&fid, &severity); err != nil {
+				rows.Close()
+				return err
+			}
+			triggerOpen = triggerOpen || fid == params.TriggerFindingID
+			maxRank = max(maxRank, models.SeverityRank(severity))
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
 			return err
 		}
-		minSeverity = models.SeverityHigh
-		if models.ValidAlertSeverity(models.Severity(policySeverity)) {
-			minSeverity = models.Severity(policySeverity)
+		if !triggerOpen {
+			return fmt.Errorf("%w: trigger finding is not active and open in case", store.ErrWakeupDelegationDenied)
 		}
-	}
-	if maxRank < models.SeverityRank(minSeverity) {
-		return fmt.Errorf("%w: open case severity is below wakeup threshold", store.ErrWakeupDelegationDenied)
-	}
-	bindingHash := store.ComputeWakeupBindingHash(w.WorkspaceID, w.ID, formatTime(w.UpdatedAt),
-		strings.TrimSpace(w.Config["url"]), w.DelegatedByType, w.DelegatedByUserID, w.DelegatedByKeyID,
-		params.CaseID, params.Resource)
-	tok.CaseID = params.CaseID
-	tok.WakeupID = w.ID
-	tok.WakeupUpdatedAt = formatTime(w.UpdatedAt)
-	tok.WakeupBindingHash = bindingHash
-	tok.Resource = params.Resource
-	tok.Permissions = []string{}
-	if err := insertOAuthToken(ctx, tx, tok); err != nil {
-		return err
-	}
-	return tx.Commit()
+		minSeverity := w.MinSeverity
+		if strings.TrimSpace(string(minSeverity)) == "" {
+			var policySeverity string
+			err := tx.QueryRowContext(ctx,
+				`SELECT default_alert_severity FROM policies WHERE workspace_id = ?`, params.WorkspaceID).Scan(&policySeverity)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			minSeverity = models.SeverityHigh
+			if models.ValidAlertSeverity(models.Severity(policySeverity)) {
+				minSeverity = models.Severity(policySeverity)
+			}
+		}
+		if maxRank < models.SeverityRank(minSeverity) {
+			return fmt.Errorf("%w: open case severity is below wakeup threshold", store.ErrWakeupDelegationDenied)
+		}
+		bindingHash := store.ComputeWakeupBindingHash(w.WorkspaceID, w.ID, formatTime(w.UpdatedAt),
+			strings.TrimSpace(w.Config["url"]), w.DelegatedByType, w.DelegatedByUserID, w.DelegatedByKeyID,
+			params.CaseID, params.Resource)
+		tok.CaseID = params.CaseID
+		tok.WakeupID = w.ID
+		tok.WakeupUpdatedAt = formatTime(w.UpdatedAt)
+		tok.WakeupBindingHash = bindingHash
+		tok.Resource = params.Resource
+		tok.Permissions = []string{}
+		if err := insertOAuthToken(ctx, tx, tok); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteStore) RevokeCaseOAuthTokens(ctx context.Context, workspaceID, caseID string, revokedAt time.Time) error {
@@ -881,7 +830,7 @@ func (s *SQLiteStore) RevalidateCaseWakeupToken(ctx context.Context, tok models.
 	if !now.Before(tok.ExpiresAt) {
 		return fmt.Errorf("%w: %w", store.ErrWakeupDelegationDenied, store.ErrTokenExpired)
 	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}

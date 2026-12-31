@@ -77,11 +77,11 @@ func seedEnterpriseActor(t *testing.T, s *SQLiteStore, workspaceID, userID, emai
 	}
 }
 
-func openEnterpriseV24DB(t *testing.T, path string) *sql.DB {
+func openLegacyEnterpriseDB(t *testing.T, path string, version int) *sql.DB {
 	t.Helper()
 	raw, err := sql.Open("sqlite", buildDSN(path))
 	if err != nil {
-		t.Fatalf("open v24 raw: %v", err)
+		t.Fatalf("open v%d raw: %v", version, err)
 	}
 	raw.SetMaxOpenConns(1)
 	raw.SetMaxIdleConns(1)
@@ -91,7 +91,7 @@ func openEnterpriseV24DB(t *testing.T, path string) *sql.DB {
 	}
 	ctx := context.Background()
 	for _, m := range migrations {
-		if m.version >= 25 {
+		if m.version > version {
 			break
 		}
 		for _, stmt := range m.statements {
@@ -133,8 +133,8 @@ func TestEnterpriseMigrationV25FreshAndPopulatedUpgrade(t *testing.T) {
 	}
 	defer fresh.Close()
 	var version int
-	if err := fresh.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 25 {
-		t.Fatalf("fresh schema version = %d err=%v, want 25", version, err)
+	if err := fresh.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
+		t.Fatalf("fresh schema version = %d err=%v, want 26", version, err)
 	}
 	for _, table := range []string{
 		"siem_export_sinks", "ticket_integrations", "ticket_links", "chatops_integrations",
@@ -157,7 +157,7 @@ func TestEnterpriseMigrationV25FreshAndPopulatedUpgrade(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "populated-v24.db")
-	raw := openEnterpriseV24DB(t, path)
+	raw := openLegacyEnterpriseDB(t, path, 24)
 	stamp := formatTime(ts(2026, 5, 1, 10, 0, 0).UTC())
 	future := formatTime(time.Now().UTC().Add(24 * time.Hour))
 	if _, err := raw.Exec(`INSERT INTO workspaces(id, name, created_at) VALUES('ws_upgrade', 'Upgrade', ?)`, stamp); err != nil {
@@ -185,8 +185,8 @@ func TestEnterpriseMigrationV25FreshAndPopulatedUpgrade(t *testing.T) {
 		t.Fatalf("open upgraded: %v", err)
 	}
 	defer upgraded.Close()
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 25 {
-		t.Fatalf("upgraded schema version = %d err=%v, want 25", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
+		t.Fatalf("upgraded schema version = %d err=%v, want 26", version, err)
 	}
 	legacyKey, err := upgraded.GetAPIKeyByHash(ctx, "hash_legacy")
 	if err != nil || legacyKey.UserID != "" {

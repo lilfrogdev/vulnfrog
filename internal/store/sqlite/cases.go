@@ -15,6 +15,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlutil"
 )
 
 const caseSelectColumns = `c.workspace_id, c.id, c.host_id, COALESCE(h.hostname, ''), c.case_key, c.episode, c.kind, c.target_json, c.state, c.severity, c.version, c.member_hash, c.created_ms, c.updated_ms, c.last_seen_ms, c.acknowledged_by, c.acknowledged_ms, c.active_change_id, c.blocked_reason, c.accepted_until_ms, c.resolution_kind, c.resolution_reason, c.closed_ms, c.detached_ms, c.delivery_state_json, c.open_notified, c.open_notified_severity, (SELECT COUNT(*) FROM case_findings cf WHERE cf.workspace_id = c.workspace_id AND cf.case_id = c.id AND cf.active = 1), c.route_inputs_hash`
@@ -141,12 +142,10 @@ func listCasesQuery(workspaceID string, filter store.CaseFilter, cursorUpdatedMs
 		filterArgs = append(filterArgs, string(filter.State))
 	}
 	if len(filter.States) > 0 {
-		placeholders := make([]string, len(filter.States))
-		for i, st := range filter.States {
-			placeholders[i] = "?"
+		for _, st := range filter.States {
 			filterArgs = append(filterArgs, string(st))
 		}
-		where += ` AND c.state IN (` + strings.Join(placeholders, ",") + `)`
+		where += ` AND c.state IN (` + sqlutil.InPlaceholders(len(filter.States)) + `)`
 	}
 	if filter.Kind != "" {
 		where += ` AND c.kind = ?`
@@ -294,11 +293,11 @@ func (s *SQLiteStore) ListCaseFindings(ctx context.Context, workspaceID, caseID 
 
 func (s *SQLiteStore) ListCaseFindingsByCaseIDs(ctx context.Context, workspaceID string, caseIDs []string, activeOnly bool) (map[string][]models.CaseFinding, error) {
 	out := map[string][]models.CaseFinding{}
-	ids := normalizeBatchIDs(caseIDs)
+	ids := sqlutil.NormalizeBatchIDs(caseIDs)
 	if len(ids) == 0 {
 		return out, nil
 	}
-	for _, chunk := range chunkStrings(ids, batchLoadChunkSize) {
+	for _, chunk := range sqlutil.ChunkStrings(ids, batchLoadChunkSize) {
 		rows, err := s.reader().QueryContext(ctx, listCaseFindingsByCaseIDsQuery(activeOnly), encodeJSON(chunk), workspaceID)
 		if err != nil {
 			return nil, err
@@ -324,11 +323,11 @@ func (s *SQLiteStore) ListCaseFindingCategories(ctx context.Context, workspaceID
 		return nil, err
 	}
 	out := map[string][]store.CaseFindingCategory{}
-	ids := normalizeBatchIDs(caseIDs)
+	ids := sqlutil.NormalizeBatchIDs(caseIDs)
 	if len(ids) == 0 {
 		return out, nil
 	}
-	for _, chunk := range chunkStrings(ids, batchLoadChunkSize) {
+	for _, chunk := range sqlutil.ChunkStrings(ids, batchLoadChunkSize) {
 		rows, err := s.reader().QueryContext(ctx, listCaseFindingCategoriesQuery, encodeJSON(chunk), workspaceID)
 		if err != nil {
 			return nil, err
@@ -455,7 +454,7 @@ func (s *SQLiteStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, cas
 		}
 	}
 	byID := make(map[string]models.Finding, len(findingIDs))
-	for _, chunk := range chunkStrings(dedupeExactNonEmpty(findingIDs), batchLoadChunkSize) {
+	for _, chunk := range sqlutil.ChunkStrings(dedupeExactNonEmpty(findingIDs), batchLoadChunkSize) {
 		fRows, err := tx.QueryContext(ctx, openCaseFindingsByIDsQuery, encodeJSON(chunk), workspaceID)
 		if err != nil {
 			return store.OpenCaseFindings{}, err
@@ -496,7 +495,7 @@ func (s *SQLiteStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, cas
 	var sups []models.Suppression
 	nowTime := time.Now().UTC()
 	now := formatTime(nowTime)
-	for _, chunk := range chunkStrings(fingerprints, batchLoadChunkSize) {
+	for _, chunk := range sqlutil.ChunkStrings(fingerprints, batchLoadChunkSize) {
 		supRows, err := tx.QueryContext(ctx, activeSuppressionsByFingerprintsQuery, encodeJSON(chunk), workspaceID, now)
 		if err != nil {
 			return store.OpenCaseFindings{}, err
@@ -518,7 +517,7 @@ func (s *SQLiteStore) LoadOpenCaseFindings(ctx context.Context, workspaceID, cas
 	if err != nil {
 		return store.OpenCaseFindings{}, err
 	}
-	attachSuppressions(candidates, sups, acceptances)
+	attachSuppressions(candidates, sups, newRiskAcceptanceIndex(acceptances), nowTime)
 
 	for _, f := range candidates {
 		if f.Status != models.FindingStatusOpen {
@@ -563,7 +562,7 @@ func (s *SQLiteStore) GetActiveCasesForFindings(ctx context.Context, workspaceID
 	findingCase := make(map[string]string)
 	var caseIDs []string
 	seenCases := make(map[string]struct{})
-	for _, chunk := range chunkStrings(ids, batchLoadChunkSize) {
+	for _, chunk := range sqlutil.ChunkStrings(ids, batchLoadChunkSize) {
 		rows, err := tx.QueryContext(ctx, activeCasesForFindingsQuery, encodeJSON(chunk), workspaceID)
 		if err != nil {
 			return nil, err
@@ -593,7 +592,7 @@ func (s *SQLiteStore) GetActiveCasesForFindings(ctx context.Context, workspaceID
 		return out, nil
 	}
 	hydrated := make(map[string]models.Case, len(caseIDs))
-	for _, chunk := range chunkStrings(caseIDs, batchLoadChunkSize) {
+	for _, chunk := range sqlutil.ChunkStrings(caseIDs, batchLoadChunkSize) {
 		rows, err := tx.QueryContext(ctx, casesByIDsQuery, encodeJSON(chunk), workspaceID)
 		if err != nil {
 			return nil, err

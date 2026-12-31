@@ -12,6 +12,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlutil"
 )
 
 const caseChangeColumns = `cc.workspace_id, cc.id, cc.case_id, cc.idempotency_key, cc.request_hash, cc.kind, cc.repository_ref, cc.change_ref, cc.commit_digest, cc.artifact_digest, cc.phase, cc.actor_kind, cc.actor_id, cc.created_ms, cc.deployed_ms, cc.deployment_revision, cc.baseline_snapshot_id, cc.baseline_member_hash, cc.predicate_version, cc.predicates_json`
@@ -357,11 +358,11 @@ func (s *SQLiteStore) ListCaseChanges(ctx context.Context, workspaceID, caseID s
 
 func (s *SQLiteStore) GetCaseChangesByIDs(ctx context.Context, workspaceID string, changeIDs []string) (map[string]models.CaseChange, error) {
 	out := map[string]models.CaseChange{}
-	ids := normalizeBatchIDs(changeIDs)
+	ids := sqlutil.NormalizeBatchIDs(changeIDs)
 	if len(ids) == 0 {
 		return out, nil
 	}
-	for _, chunk := range chunkStrings(ids, batchLoadChunkSize) {
+	for _, chunk := range sqlutil.ChunkStrings(ids, batchLoadChunkSize) {
 		rows, err := s.reader().QueryContext(ctx, getCaseChangesByIDsQuery, encodeJSON(chunk), workspaceID)
 		if err != nil {
 			return nil, err

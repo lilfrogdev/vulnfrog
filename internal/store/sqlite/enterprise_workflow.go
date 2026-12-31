@@ -3219,13 +3219,14 @@ func (s *SQLiteStore) ListSCIMGroups(ctx context.Context, workspaceID string, fi
 
 const riskAcceptanceColumns = `id, workspace_id, target_type, target_value, host_id, owner, approver_id, approver_email, justification_code, justification, vex_status, impact_statement, status, expires_at, revoked_at, revoked_by, revoke_reason, created_at, updated_at`
 
-func scanRiskAcceptance(row rowScanner) (models.RiskAcceptance, error) {
+func scanRiskAcceptance(row rowScanner, extra ...any) (models.RiskAcceptance, error) {
 	var a models.RiskAcceptance
 	var targetType, status, expiresAt, createdAt, updatedAt string
 	var revokedAt sql.NullString
-	err := row.Scan(&a.ID, &a.WorkspaceID, &targetType, &a.TargetValue, &a.HostID, &a.Owner, &a.ApproverID, &a.ApproverEmail,
+	dest := []any{&a.ID, &a.WorkspaceID, &targetType, &a.TargetValue, &a.HostID, &a.Owner, &a.ApproverID, &a.ApproverEmail,
 		&a.JustificationCode, &a.Justification, &a.VEXStatus, &a.ImpactStatement, &status, &expiresAt, &revokedAt,
-		&a.RevokedBy, &a.RevokeReason, &createdAt, &updatedAt)
+		&a.RevokedBy, &a.RevokeReason, &createdAt, &updatedAt}
+	err := row.Scan(append(dest, extra...)...)
 	if err != nil {
 		return a, err
 	}
@@ -3243,57 +3244,152 @@ type activeRiskAcceptance struct {
 	Coverages  []models.RiskAcceptanceCoverage
 }
 
-func loadActiveRiskAcceptances(ctx context.Context, q querier, workspaceID string, now time.Time) ([]activeRiskAcceptance, error) {
-	rows, err := q.QueryContext(ctx,
-		`SELECT `+riskAcceptanceColumns+` FROM risk_acceptances
-		 WHERE workspace_id = ? AND status = ? AND expires_at > ?
-		 ORDER BY created_at ASC, id ASC`,
-		workspaceID, string(models.RiskAcceptanceStatusActive), formatTime(now))
-	if err != nil {
+type riskAcceptanceCacheEntry struct {
+	index          *riskAcceptanceIndex
+	loadedAt       time.Time
+	earliestExpiry time.Time
+}
+
+func (s *SQLiteStore) cachedRiskAcceptanceIndex(ctx context.Context, q querier, workspaceID string, now time.Time) (*riskAcceptanceIndex, error) {
+	var uv int64
+	if err := q.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err != nil {
 		return nil, err
 	}
-	var acceptances []activeRiskAcceptance
-	index := map[string]int{}
-	for rows.Next() {
-		a, err := scanRiskAcceptance(rows)
+
+	s.riskAcceptanceMu.RLock()
+	knownUV := s.riskAcceptanceUserVersion
+	s.riskAcceptanceMu.RUnlock()
+	if diff := int32(uv - knownUV); diff > 0 {
+		s.riskAcceptanceMu.Lock()
+		if int32(uv-s.riskAcceptanceUserVersion) > 0 {
+			s.riskAcceptanceGen++
+			clear(s.riskAcceptanceCache)
+			s.riskAcceptanceUserVersion = uv
+		}
+		s.riskAcceptanceMu.Unlock()
+	} else if diff < 0 {
+		active, err := loadActiveRiskAcceptances(ctx, q, workspaceID, now)
 		if err != nil {
-			rows.Close()
 			return nil, err
 		}
-		index[a.ID] = len(acceptances)
-		acceptances = append(acceptances, activeRiskAcceptance{Acceptance: a})
+		return newRiskAcceptanceIndex(active), nil
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+
+	s.riskAcceptanceMu.RLock()
+	entry, ok := s.riskAcceptanceCache[workspaceID]
+	gen := s.riskAcceptanceGen
+	curUV := s.riskAcceptanceUserVersion
+	s.riskAcceptanceMu.RUnlock()
+	if ok && curUV == uv && !now.Before(entry.loadedAt) && (entry.earliestExpiry.IsZero() || now.Before(entry.earliestExpiry)) {
+		return entry.index, nil
+	}
+	active, err := loadActiveRiskAcceptances(ctx, q, workspaceID, now)
+	if err != nil {
 		return nil, err
 	}
-	rows.Close()
-	if len(acceptances) == 0 {
-		return nil, nil
+	entry = riskAcceptanceCacheEntry{index: newRiskAcceptanceIndex(active), loadedAt: now}
+	for _, a := range active {
+		if expiry := a.Acceptance.ExpiresAt; entry.earliestExpiry.IsZero() || expiry.Before(entry.earliestExpiry) {
+			entry.earliestExpiry = expiry
+		}
 	}
-	covRows, err := q.QueryContext(ctx,
-		`SELECT c.workspace_id, c.acceptance_id, c.fingerprint, c.host_id, c.cve_id, c.package_name, c.package_version, c.ecosystem, c.product_id
-		 FROM risk_acceptances a
-		 CROSS JOIN risk_acceptance_coverages c
-		   ON c.workspace_id = a.workspace_id AND c.acceptance_id = a.id
-		 WHERE a.workspace_id = ? AND a.status = ? AND a.expires_at > ?
-		 ORDER BY c.acceptance_id ASC, c.fingerprint ASC, c.host_id ASC, c.cve_id ASC`,
+	s.riskAcceptanceMu.Lock()
+	if s.riskAcceptanceGen == gen && s.riskAcceptanceUserVersion == uv {
+		s.riskAcceptanceCache[workspaceID] = entry
+	}
+	s.riskAcceptanceMu.Unlock()
+	return entry.index, nil
+}
+
+// Hold the cache lock across COMMIT so the next writer cannot observe the previous generation.
+func (s *SQLiteStore) withRiskAcceptanceTx(ctx context.Context, fn func(*sql.Conn, func(...string)) error) error {
+	var changed, clearAll bool
+	var workspaces []string
+	var prevUV, nextUV int64
+	invalidate := func(ids ...string) {
+		changed = true
+		if len(ids) == 0 {
+			clearAll = true
+			return
+		}
+		workspaces = append(workspaces, ids...)
+	}
+	locked := false
+	defer func() {
+		if locked {
+			s.riskAcceptanceMu.Unlock()
+		}
+	}()
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := fn(conn, invalidate); err != nil {
+			return err
+		}
+		if changed {
+			if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&prevUV); err != nil {
+				return err
+			}
+			nextUV = int64(int32(prevUV) + 1)
+			if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, nextUV)); err != nil {
+				return err
+			}
+			s.riskAcceptanceMu.Lock()
+			locked = true
+		}
+		return nil
+	})
+	if err == nil && changed {
+		s.riskAcceptanceGen++
+		if clearAll || prevUV != s.riskAcceptanceUserVersion {
+			clear(s.riskAcceptanceCache)
+		} else {
+			for _, ws := range workspaces {
+				delete(s.riskAcceptanceCache, ws)
+			}
+		}
+		s.riskAcceptanceUserVersion = nextUV
+	}
+	return err
+}
+
+func loadActiveRiskAcceptances(ctx context.Context, q querier, workspaceID string, now time.Time) ([]activeRiskAcceptance, error) {
+	return loadRiskAcceptancesByExpiry(ctx, q, workspaceID, now, false)
+}
+
+func loadRiskAcceptancesByExpiry(ctx context.Context, q querier, workspaceID string, now time.Time, expired bool) ([]activeRiskAcceptance, error) {
+	op := ">"
+	if expired {
+		op = "<="
+	}
+	rows, err := q.QueryContext(ctx,
+		`SELECT a.*, c.acceptance_id, COALESCE(c.fingerprint,''), COALESCE(c.host_id,''), COALESCE(c.cve_id,''),
+		        COALESCE(c.package_name,''), COALESCE(c.package_version,''), COALESCE(c.ecosystem,''), COALESCE(c.product_id,'')
+		 FROM (SELECT `+riskAcceptanceColumns+` FROM risk_acceptances
+		       WHERE workspace_id = ? AND status = ? AND expires_at `+op+` ?) a
+		 LEFT JOIN risk_acceptance_coverages c ON c.workspace_id = a.workspace_id AND c.acceptance_id = a.id
+		 ORDER BY a.created_at, a.id, c.fingerprint, c.host_id, c.cve_id`,
 		workspaceID, string(models.RiskAcceptanceStatusActive), formatTime(now))
 	if err != nil {
 		return nil, err
 	}
-	defer covRows.Close()
-	for covRows.Next() {
+	defer rows.Close()
+	var acceptances []activeRiskAcceptance
+	for rows.Next() {
+		var id sql.NullString
 		var c models.RiskAcceptanceCoverage
-		if err := covRows.Scan(&c.WorkspaceID, &c.AcceptanceID, &c.Fingerprint, &c.HostID, &c.CVEID,
-			&c.PackageName, &c.PackageVersion, &c.Ecosystem, &c.ProductID); err != nil {
+		a, err := scanRiskAcceptance(rows, &id, &c.Fingerprint, &c.HostID, &c.CVEID, &c.PackageName, &c.PackageVersion, &c.Ecosystem, &c.ProductID)
+		if err != nil {
 			return nil, err
 		}
-		if i, ok := index[c.AcceptanceID]; ok {
-			acceptances[i].Coverages = append(acceptances[i].Coverages, c)
+		if len(acceptances) == 0 || acceptances[len(acceptances)-1].Acceptance.ID != a.ID {
+			acceptances = append(acceptances, activeRiskAcceptance{Acceptance: a})
+		}
+		if id.Valid {
+			c.AcceptanceID, c.WorkspaceID = id.String, workspaceID
+			last := &acceptances[len(acceptances)-1]
+			last.Coverages = append(last.Coverages, c)
 		}
 	}
-	return acceptances, covRows.Err()
+	return acceptances, rows.Err()
 }
 
 func coverageIsZero(cov models.RiskAcceptanceCoverage) bool {
@@ -3343,99 +3439,6 @@ func riskAcceptanceActive(a activeRiskAcceptance, now time.Time) bool {
 	return a.Acceptance.ExpiresAt.After(now)
 }
 
-func directAcceptanceMatches(a activeRiskAcceptance, f models.Finding) bool {
-	acc := a.Acceptance
-	if acc.HostID != "" && acc.HostID != f.HostID {
-		return false
-	}
-	targetType := strings.ToLower(strings.TrimSpace(string(acc.TargetType)))
-	targetValue := strings.TrimSpace(acc.TargetValue)
-	targetOK := targetValue == ""
-	if targetType == string(models.RiskAcceptanceTargetFingerprint) && targetValue == f.Fingerprint {
-		targetOK = true
-	}
-	if targetType == string(models.RiskAcceptanceTargetFinding) && (targetValue == f.ID || targetValue == f.Fingerprint) {
-		targetOK = true
-	}
-	if !targetOK {
-		return false
-	}
-	if len(a.Coverages) == 0 {
-		return false
-	}
-	for _, cov := range a.Coverages {
-		if coverageIsZero(cov) {
-			continue
-		}
-		if cov.HostID != "" && cov.HostID != f.HostID {
-			continue
-		}
-		if cov.Fingerprint != "" && cov.Fingerprint != f.Fingerprint {
-			continue
-		}
-		if cov.Fingerprint == "" && !targetOK {
-			continue
-		}
-		if !coveragePinsMatch(cov, f) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-func cveCoveredByAcceptance(a activeRiskAcceptance, f models.Finding, cve string) bool {
-	acc := a.Acceptance
-	if acc.HostID != "" && acc.HostID != f.HostID {
-		return false
-	}
-	if len(a.Coverages) == 0 {
-		return false
-	}
-	for _, cov := range a.Coverages {
-		if coverageIsZero(cov) {
-			continue
-		}
-		cveID := strings.TrimSpace(cov.CVEID)
-		if cveID == "" {
-			cveID = strings.TrimSpace(acc.TargetValue)
-		}
-		if !strings.EqualFold(cveID, cve) {
-			continue
-		}
-		if cov.HostID != "" && cov.HostID != f.HostID {
-			continue
-		}
-		if cov.Fingerprint != "" && cov.Fingerprint != f.Fingerprint {
-			continue
-		}
-		if !coveragePinsMatch(cov, f) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-func acceptanceAppliesToFinding(a activeRiskAcceptance, f models.Finding, now time.Time) bool {
-	if !riskAcceptanceActive(a, now) {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(string(a.Acceptance.TargetType))) {
-	case string(models.RiskAcceptanceTargetFinding), string(models.RiskAcceptanceTargetFingerprint):
-		return directAcceptanceMatches(a, f)
-	case string(models.RiskAcceptanceTargetCVE):
-		for _, cve := range models.ExtractFindingCVEs(f) {
-			if cveCoveredByAcceptance(a, f, cve) {
-				return true
-			}
-		}
-		return false
-	default:
-		return false
-	}
-}
-
 func syntheticRiskSuppression(a activeRiskAcceptance, f models.Finding) models.Suppression {
 	expires := a.Acceptance.ExpiresAt
 	reason := strings.TrimSpace(a.Acceptance.Justification)
@@ -3456,52 +3459,6 @@ func syntheticRiskSuppression(a activeRiskAcceptance, f models.Finding) models.S
 		ExpiresAt:   &expires,
 		CreatedAt:   a.Acceptance.CreatedAt,
 	}
-}
-
-func riskAcceptanceSuppressionForFinding(acceptances []activeRiskAcceptance, f models.Finding, now time.Time) (models.Suppression, bool) {
-	for _, a := range acceptances {
-		if !riskAcceptanceActive(a, now) {
-			continue
-		}
-		targetType := strings.ToLower(strings.TrimSpace(string(a.Acceptance.TargetType)))
-		if targetType != string(models.RiskAcceptanceTargetFinding) && targetType != string(models.RiskAcceptanceTargetFingerprint) {
-			continue
-		}
-		if directAcceptanceMatches(a, f) {
-			return syntheticRiskSuppression(a, f), true
-		}
-	}
-	cves := models.ExtractFindingCVEs(f)
-	if len(cves) == 0 {
-		return models.Suppression{}, false
-	}
-	var firstMatch *activeRiskAcceptance
-	for _, cve := range cves {
-		matched := false
-		for i := range acceptances {
-			a := acceptances[i]
-			if !riskAcceptanceActive(a, now) {
-				continue
-			}
-			if strings.ToLower(strings.TrimSpace(string(a.Acceptance.TargetType))) != string(models.RiskAcceptanceTargetCVE) {
-				continue
-			}
-			if cveCoveredByAcceptance(a, f, cve) {
-				matched = true
-				if firstMatch == nil {
-					firstMatch = &acceptances[i]
-				}
-				break
-			}
-		}
-		if !matched {
-			return models.Suppression{}, false
-		}
-	}
-	if firstMatch == nil {
-		return models.Suppression{}, false
-	}
-	return syntheticRiskSuppression(*firstMatch, f), true
 }
 
 type suppressionReconcileScope struct {
@@ -3650,28 +3607,6 @@ func (idx *riskAcceptanceIndex) candidateCoverageRefs(f models.Finding) []riskAc
 				add(idx.byHostFPCVE[hostID+"\x00"+fp+"\x00"+cve])
 			}
 		}
-	}
-	return out
-}
-
-func (idx *riskAcceptanceIndex) candidateAcceptances(f models.Finding) []activeRiskAcceptance {
-	refs := idx.candidateCoverageRefs(f)
-	if len(refs) == 0 {
-		return nil
-	}
-	seen := map[int]struct{}{}
-	indices := make([]int, 0, len(refs))
-	for _, ref := range refs {
-		if _, ok := seen[ref.acceptanceIdx]; ok {
-			continue
-		}
-		seen[ref.acceptanceIdx] = struct{}{}
-		indices = append(indices, ref.acceptanceIdx)
-	}
-	sort.Ints(indices)
-	out := make([]activeRiskAcceptance, 0, len(indices))
-	for _, i := range indices {
-		out = append(out, idx.acceptances[i])
 	}
 	return out
 }
@@ -4115,7 +4050,8 @@ func (s *SQLiteStore) CreateRiskAcceptanceAtomic(ctx context.Context, params sto
 	now := normalizeNow(params.Now)
 	defer s.invalidateSuppressionExpiry(workspaceID)
 	var result *store.RiskAcceptanceMutationResult
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := s.withRiskAcceptanceTx(ctx, func(conn *sql.Conn, invalidate func(...string)) error {
+		invalidate(workspaceID)
 		var wsExists int
 		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&wsExists); err != nil {
 			return err
@@ -4214,7 +4150,8 @@ func (s *SQLiteStore) CreateRiskAcceptancesBatchAtomic(ctx context.Context, para
 	}
 	defer s.invalidateSuppressionExpiry(workspaceID)
 	var result *store.RiskAcceptanceBatchResult
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := s.withRiskAcceptanceTx(ctx, func(conn *sql.Conn, invalidate func(...string)) error {
+		invalidate(workspaceID)
 		var wsExists int
 		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspaces WHERE id = ?`, workspaceID).Scan(&wsExists); err != nil {
 			return err
@@ -4420,7 +4357,8 @@ func (s *SQLiteStore) RevokeRiskAcceptanceAtomic(ctx context.Context, params sto
 	now := normalizeNow(params.Now)
 	defer s.invalidateSuppressionExpiry(workspaceID)
 	var result *store.RiskAcceptanceMutationResult
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := s.withRiskAcceptanceTx(ctx, func(conn *sql.Conn, invalidate func(...string)) error {
+		invalidate(workspaceID)
 		existing, err := scanRiskAcceptance(conn.QueryRowContext(ctx,
 			`SELECT `+riskAcceptanceColumns+` FROM risk_acceptances WHERE workspace_id = ? AND id = ?`, workspaceID, acceptanceID))
 		if errors.Is(err, sql.ErrNoRows) {
@@ -4503,7 +4441,7 @@ func (s *SQLiteStore) ExpireStaleRiskAcceptances(ctx context.Context, now time.T
 	stamp := formatTime(now)
 	var total int64
 	var workspaces []string
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := s.withRiskAcceptanceTx(ctx, func(conn *sql.Conn, invalidate func(...string)) error {
 		rows, err := conn.QueryContext(ctx,
 			`SELECT DISTINCT workspace_id FROM risk_acceptances WHERE status = ? AND expires_at <= ? ORDER BY workspace_id ASC`,
 			string(models.RiskAcceptanceStatusActive), stamp)
@@ -4523,34 +4461,13 @@ func (s *SQLiteStore) ExpireStaleRiskAcceptances(ctx context.Context, now time.T
 			return err
 		}
 		rows.Close()
+		if len(workspaces) > 0 {
+			invalidate()
+		}
 		for _, ws := range workspaces {
-			expiredRows, err := conn.QueryContext(ctx,
-				`SELECT `+riskAcceptanceColumns+` FROM risk_acceptances
-				 WHERE workspace_id = ? AND status = ? AND expires_at <= ? ORDER BY created_at ASC, id ASC`,
-				ws, string(models.RiskAcceptanceStatusActive), stamp)
+			expired, err := loadRiskAcceptancesByExpiry(ctx, conn, ws, now, true)
 			if err != nil {
 				return err
-			}
-			var expired []activeRiskAcceptance
-			for expiredRows.Next() {
-				a, err := scanRiskAcceptance(expiredRows)
-				if err != nil {
-					expiredRows.Close()
-					return err
-				}
-				expired = append(expired, activeRiskAcceptance{Acceptance: a})
-			}
-			if err := expiredRows.Err(); err != nil {
-				expiredRows.Close()
-				return err
-			}
-			expiredRows.Close()
-			for i := range expired {
-				coverages, err := loadRiskAcceptanceCoveragesQ(ctx, conn, ws, expired[i].Acceptance.ID)
-				if err != nil {
-					return err
-				}
-				expired[i].Coverages = coverages
 			}
 			res, err := conn.ExecContext(ctx,
 				`UPDATE risk_acceptances SET status = ?, updated_at = ? WHERE workspace_id = ? AND status = ? AND expires_at <= ?`,

@@ -439,6 +439,8 @@ func (s *SQLiteStore) DeferDeliveryFenced(ctx context.Context, itemID string, ex
 	})
 }
 
+const pendingCaseAlertSiblingSQL = `SELECT EXISTS(SELECT 1 FROM delivery_outbox WHERE workspace_id = ? AND kind = 'case_alert' AND status IN ('pending','leased') AND json_extract(payload_json, '$.case_id') = ? AND json_extract(payload_json, '$.channel_id') = ? AND json_extract(payload_json, '$.action') = 'trigger')`
+
 func (s *SQLiteStore) CancelPendingCaseAlertTriggerFenced(ctx context.Context, workspaceID, caseID, channelID, expectedDedupKey, itemID string, expectedAttempts int, now time.Time) (bool, error) {
 	if strings.TrimSpace(workspaceID) == "" || caseID == "" || channelID == "" || itemID == "" || expectedAttempts <= 0 {
 		return false, store.ErrNotFound
@@ -472,7 +474,7 @@ func (s *SQLiteStore) CancelPendingCaseAlertTriggerFenced(ctx context.Context, w
 			return store.ErrNotFound
 		}
 		var sibling bool
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_outbox WHERE workspace_id = ? AND kind = 'case_alert' AND status IN ('pending','leased') AND json_extract(payload_json, '$.case_id') = ? AND json_extract(payload_json, '$.channel_id') = ? AND json_extract(payload_json, '$.action') = 'trigger')`, workspaceID, caseID, channelID).Scan(&sibling); err != nil {
+		if err := conn.QueryRowContext(ctx, pendingCaseAlertSiblingSQL, workspaceID, caseID, channelID).Scan(&sibling); err != nil {
 			return err
 		}
 		if sibling {

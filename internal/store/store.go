@@ -472,50 +472,32 @@ type CommitAnalysisOptions struct {
 }
 
 type Store interface {
-	GetHostSnapshotSummaries(ctx context.Context, workspaceID string, hostIDs []string, includeSurface bool) (map[string]HostSnapshotSummary, error)
-	GetLatestSnapshotProjections(ctx context.Context, workspaceID string, hostIDs []string, kind SnapshotProjectionKind) (map[string]*models.Snapshot, error)
-	GetFleetFindingOverview(ctx context.Context, workspaceID string, filter FindingFilter, topLimit int) (FleetFindingOverview, error)
+	FleetStore
+	FindingsStore
+	CaseStore
+	AuthRBACStore
+	OutboxStore
+	GovernanceStore
+	EnterpriseStore
+
 	GetDBStats(ctx context.Context) (DBStats, error)
 	Close() error
 	Ping(ctx context.Context) error
+}
 
+type FleetStore interface {
 	// Workspaces & Policies
 	EnsureWorkspace(ctx context.Context, ws models.Workspace) error
 	GetWorkspace(ctx context.Context, workspaceID string) (*models.Workspace, error)
 	GetPolicy(ctx context.Context, workspaceID string) (*models.Policy, error)
 	UpsertPolicy(ctx context.Context, policy models.Policy) error
 
-	// Users
-	CountUsers(ctx context.Context, workspaceID string) (int, error)
-	CreateUser(ctx context.Context, user models.User) error
-	GetUserByEmail(ctx context.Context, workspaceID, email string) (*models.User, error)
-	GetUserByID(ctx context.Context, workspaceID, userID string) (*models.User, error)
-	UpdateUserPasswordHash(ctx context.Context, userID, passwordHash string, now time.Time) error
-
-	// Initial admin bootstrap & OIDC reconciliation
-	BootstrapInitialAdmin(ctx context.Context, workspaceID string, user models.User) error
-	ReconcileOIDCUser(ctx context.Context, params OIDCReconcileParams) (*OIDCReconcileResult, error)
-
-	// API Keys
-	CreateAPIKey(ctx context.Context, key models.APIKey) error
-	ListAPIKeys(ctx context.Context, workspaceID string) ([]models.APIKey, error)
-	GetAPIKeyByHash(ctx context.Context, keyHash string) (*models.APIKey, error)
-	TouchAPIKey(ctx context.Context, workspaceID, keyID string, usedAt time.Time) error
-	DeleteAPIKey(ctx context.Context, workspaceID, keyID string) error
-
-	// Auth Sessions
-	CreateAuthSession(ctx context.Context, session models.AuthSession) error
-	CreateAuthSessionIfPasswordHash(ctx context.Context, session models.AuthSession, expectedPasswordHash string) error
-	GetAuthSession(ctx context.Context, sessionID string) (*models.AuthSession, error)
-	RevokeAuthSession(ctx context.Context, sessionID string, revokedAt time.Time) error
-	RevokeUserAuthSessions(ctx context.Context, userID string, revokedAt time.Time) error
-	PruneAuthSessions(ctx context.Context, now time.Time) error
-
-	// Enrollment Tokens
-	CreateEnrollmentToken(ctx context.Context, token models.EnrollmentToken) error
-	ListEnrollmentTokens(ctx context.Context, workspaceID string) ([]models.EnrollmentToken, error)
-	GetEnrollmentTokenByHash(ctx context.Context, tokenHash string) (*models.EnrollmentToken, error)
-	MarkEnrollmentTokenUsed(ctx context.Context, workspaceID, tokenID, hostID string, usedAt time.Time) error
+	// Workspaces (extended)
+	ListWorkspaces(ctx context.Context) ([]models.Workspace, error)
+	GetWorkspaceByName(ctx context.Context, name string) (*models.Workspace, error)
+	DeleteWorkspace(ctx context.Context, workspaceID string) error
+	DeleteWorkspaceWithAudit(ctx context.Context, workspaceID string, auditParams GovernanceAuditAppendParams) (*GovernanceAuditAppendResult, error)
+	CountWorkspaces(ctx context.Context) (int, error)
 
 	// Hosts
 	UpsertHost(ctx context.Context, host models.Host) error
@@ -545,6 +527,9 @@ type Store interface {
 	RefreshHostPosture(ctx context.Context, workspaceID, hostID string) error
 	DeleteHost(ctx context.Context, workspaceID, hostID string) error
 
+	// Hosts (extended)
+	MoveHost(ctx context.Context, fromWorkspaceID, toWorkspaceID, hostID string) error
+
 	// Durable Analysis Jobs
 	LeaseAnalysisJob(ctx context.Context, now time.Time, leaseDuration time.Duration) (*models.AnalysisJob, error)
 	CompleteAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error
@@ -572,6 +557,23 @@ type Store interface {
 	GetSnapshotInventoryContainerPackages(ctx context.Context, workspaceID, hostID, digest string) ([]models.ContainerPackageInfo, error)
 	GetLatestSnapshotWithInlineRecovery(ctx context.Context, workspaceID, hostID string, recovery InlineSnapshotRecovery) (*models.Snapshot, error)
 
+	GetHostSnapshotSummaries(ctx context.Context, workspaceID string, hostIDs []string, includeSurface bool) (map[string]HostSnapshotSummary, error)
+	GetLatestSnapshotProjections(ctx context.Context, workspaceID string, hostIDs []string, kind SnapshotProjectionKind) (map[string]*models.Snapshot, error)
+
+	// Fleet Inventory & Posture History
+	ReplaceHostInventory(ctx context.Context, workspaceID, hostID, hostname string, facts models.SnapshotFacts, updatedAt time.Time) error
+	SearchInventoryPackages(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryPackage, error)
+	SearchInventoryContainers(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryContainer, error)
+	SearchInventoryServices(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryService, error)
+	RecordPostureHistory(ctx context.Context, point models.PosturePoint) error
+	ListPostureHistory(ctx context.Context, workspaceID string, since time.Time, limit int) ([]models.PosturePoint, error)
+
+	// Retention
+	PruneExpiredHistory(ctx context.Context, retentionDays int, now time.Time) (int64, error)
+	PruneExpiredHistoryWithOptions(ctx context.Context, opts HistoryRetentionOptions, now time.Time) (int64, error)
+}
+
+type FindingsStore interface {
 	// Findings
 	ReplaceHostFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error)
 	UpsertFindings(ctx context.Context, workspaceID, hostID string, findings []models.Finding, now time.Time) ([]models.Finding, error)
@@ -581,6 +583,8 @@ type Store interface {
 	GetFindingByFingerprint(ctx context.Context, workspaceID, fingerprint string) (*models.Finding, error)
 	ResolveFinding(ctx context.Context, workspaceID, findingID string, now time.Time) (*models.Finding, *models.Host, error)
 	ResolveStaleHostFindings(ctx context.Context, workspaceID, hostID string, expectedRevision int64, snapCollectedAt time.Time, findingIDs []string, maxLastSeen time.Time, now time.Time, opts ...CommitAnalysisOptions) (int64, *models.Host, error)
+
+	GetFleetFindingOverview(ctx context.Context, workspaceID string, filter FindingFilter, topLimit int) (FleetFindingOverview, error)
 
 	// Suppressions
 	UpsertSuppression(ctx context.Context, sup models.Suppression) error
@@ -592,29 +596,66 @@ type Store interface {
 	ListDriftEvents(ctx context.Context, workspaceID, hostID string, limit int) ([]models.DriftEvent, error)
 	ListDriftEventsByHosts(ctx context.Context, workspaceID string, hostIDs []string, limit int) ([]models.DriftEvent, error)
 
-	// Alert Channels & Events
-	UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error
-	GetAlertChannel(ctx context.Context, workspaceID, channelID string) (*models.AlertChannel, error)
-	ListAlertChannels(ctx context.Context, workspaceID string) ([]models.AlertChannel, error)
-	DeleteAlertChannel(ctx context.Context, workspaceID, channelID string) error
-	CreateAlertEvent(ctx context.Context, ev models.AlertEvent) error
-	ListAlertEvents(ctx context.Context, workspaceID string, limit int) ([]models.AlertEvent, error)
-	GetLastAlertSentAt(ctx context.Context, workspaceID, channelID, fingerprint string) (*time.Time, error)
+	// Durable Finding Signals
+	SignalReader
+}
 
-	// Fleet Inventory & Posture History
-	ReplaceHostInventory(ctx context.Context, workspaceID, hostID, hostname string, facts models.SnapshotFacts, updatedAt time.Time) error
-	SearchInventoryPackages(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryPackage, error)
-	SearchInventoryContainers(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryContainer, error)
-	SearchInventoryServices(ctx context.Context, workspaceID string, filter InventoryFilter) ([]models.InventoryService, error)
-	RecordPostureHistory(ctx context.Context, point models.PosturePoint) error
-	ListPostureHistory(ctx context.Context, workspaceID string, since time.Time, limit int) ([]models.PosturePoint, error)
+type CaseStore interface {
+	// Cases & Verification
+	GetHostCaseState(ctx context.Context, workspaceID, hostID string) (*models.HostCaseState, error)
+	ListPendingCaseHosts(ctx context.Context, limit int) ([]models.HostCaseState, error)
+	ListHostsWithPendingCasesAfter(ctx context.Context, afterWorkspaceID, afterHostID string, limit int) ([]PendingCaseHost, error)
+	ListHostsWithPendingCasesAtAfter(ctx context.Context, afterWorkspaceID, afterHostID string, nowMs int64, limit int) ([]PendingCaseHost, error)
+	SetHostEvidenceEpoch(ctx context.Context, workspaceID, hostID, epoch string) error
+	ListCases(ctx context.Context, workspaceID string, filter CaseFilter) ([]models.Case, error)
+	GetCase(ctx context.Context, workspaceID, caseID string) (*models.Case, error)
+	ListHostCases(ctx context.Context, workspaceID, hostID string, includeClosed bool) ([]models.Case, error)
+	ListCaseFindings(ctx context.Context, workspaceID, caseID string, activeOnly bool) ([]models.CaseFinding, error)
+	ListCaseFindingsByCaseIDs(ctx context.Context, workspaceID string, caseIDs []string, activeOnly bool) (map[string][]models.CaseFinding, error)
+	ListCaseFindingCategories(ctx context.Context, workspaceID string, caseIDs []string) (map[string][]CaseFindingCategory, error)
+	LoadOpenCaseFindings(ctx context.Context, workspaceID, caseID string) (OpenCaseFindings, error)
+	GetActiveCaseForFinding(ctx context.Context, workspaceID, findingID string) (*models.Case, error)
+	GetActiveCasesForFindings(ctx context.Context, workspaceID string, findingIDs []string) (map[string]models.Case, error)
+	ListHostCaseMaxEpisodes(ctx context.Context, workspaceID, hostID string) (map[string]int, error)
+	ApplyHostCaseReconciliation(ctx context.Context, update CaseReconcileHostUpdate) error
+	AcknowledgeCase(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
+	ResolveCaseManual(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
+	AcceptCaseRisk(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
+	RecordCaseChange(ctx context.Context, params RecordCaseChangeParams) (*RecordCaseChangeResult, error)
+	ListCaseChanges(ctx context.Context, workspaceID, caseID string) ([]models.CaseChange, error)
+	GetCaseChangesByIDs(ctx context.Context, workspaceID string, changeIDs []string) (map[string]models.CaseChange, error)
+	GetCaseChange(ctx context.Context, workspaceID, changeID string) (*models.CaseChange, error)
+	GetCaseChangeByIdempotencyKey(ctx context.Context, workspaceID, caseID, idempotencyKey string) (*models.CaseChange, error)
+	UpdateCaseDeliveryState(ctx context.Context, workspaceID, caseID, channelID string, state models.CaseChannelDeliveryState) error
+	SetCaseChannelDesiredAction(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64) (models.CaseChannelDeliveryState, error)
+	SetCaseChannelDesiredActionWithOutbox(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64, item *models.DeliveryOutboxItem) (models.CaseChannelDeliveryState, error)
+	CompleteCaseAlertDelivery(ctx context.Context, params CompleteCaseAlertDeliveryParams) (models.CaseChannelDeliveryState, error)
+	CancelPendingCaseAlertTriggerFenced(ctx context.Context, workspaceID, caseID, channelID, expectedDedupKey, itemID string, expectedAttempts int, now time.Time) (bool, error)
+	CommitCaseVerification(ctx context.Context, params CommitCaseVerificationParams) (*CommitCaseVerificationResult, error)
+	ListCaseProofs(ctx context.Context, workspaceID, caseID string) ([]models.CaseProof, error)
+	ListWorkspaceVerifiedProofs(ctx context.Context, workspaceID string, limit int) ([]models.CaseProof, error)
+	ListWorkspaceVerifiedProofsPage(ctx context.Context, workspaceID string, afterVerifiedMs int64, afterID string, limit int) ([]models.CaseProof, error)
+	SaveSnapshotEvidenceMeta(ctx context.Context, meta models.SnapshotEvidenceMeta) error
+	UpdateSnapshotEvidenceOSVFailed(ctx context.Context, workspaceID, snapshotID string, osvFailed bool) error
+	GetSnapshotEvidenceMeta(ctx context.Context, workspaceID, snapshotID string) (*models.SnapshotEvidenceMeta, error)
+	CreateMaintenanceWindow(ctx context.Context, win models.MaintenanceWindow) error
+	ListMaintenanceWindows(ctx context.Context, workspaceID string, includeCancelled bool) ([]models.MaintenanceWindow, error)
+	GetMaintenanceWindow(ctx context.Context, workspaceID, windowID string) (*models.MaintenanceWindow, error)
+	CancelMaintenanceWindow(ctx context.Context, workspaceID, windowID string, cancelledAt time.Time) error
+	ListActiveMaintenanceWindows(ctx context.Context, workspaceID string, at time.Time) ([]models.MaintenanceWindow, error)
+	RecordAlertChannelStorm(ctx context.Context, workspaceID, channelID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (paused bool, justPaused bool, state models.StormState, err error)
+	RecordWakeupStorm(ctx context.Context, workspaceID, wakeupID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (paused bool, justPaused bool, state models.StormState, err error)
+	RevokeCaseOAuthTokens(ctx context.Context, workspaceID, caseID string, revokedAt time.Time) error
+	RevalidateCaseWakeupToken(ctx context.Context, tok models.OAuthToken, now time.Time) error
+}
 
-	// Workspaces (extended)
-	ListWorkspaces(ctx context.Context) ([]models.Workspace, error)
-	GetWorkspaceByName(ctx context.Context, name string) (*models.Workspace, error)
-	DeleteWorkspace(ctx context.Context, workspaceID string) error
-	DeleteWorkspaceWithAudit(ctx context.Context, workspaceID string, auditParams GovernanceAuditAppendParams) (*GovernanceAuditAppendResult, error)
-	CountWorkspaces(ctx context.Context) (int, error)
+type AuthRBACStore interface {
+	// Users
+	CountUsers(ctx context.Context, workspaceID string) (int, error)
+	CreateUser(ctx context.Context, user models.User) error
+	GetUserByEmail(ctx context.Context, workspaceID, email string) (*models.User, error)
+	GetUserByID(ctx context.Context, workspaceID, userID string) (*models.User, error)
+	UpdateUserPasswordHash(ctx context.Context, userID, passwordHash string, now time.Time) error
 
 	// Users (extended)
 	GetUserByEmailGlobal(ctx context.Context, email string) (*models.User, error)
@@ -622,8 +663,30 @@ type Store interface {
 	GetUserByOIDCIdentity(ctx context.Context, issuer, subject string) (*models.User, error)
 	LinkUserOIDCIdentity(ctx context.Context, userID, issuer, subject string) error
 
-	// Hosts (extended)
-	MoveHost(ctx context.Context, fromWorkspaceID, toWorkspaceID, hostID string) error
+	// Initial admin bootstrap & OIDC reconciliation
+	BootstrapInitialAdmin(ctx context.Context, workspaceID string, user models.User) error
+	ReconcileOIDCUser(ctx context.Context, params OIDCReconcileParams) (*OIDCReconcileResult, error)
+
+	// API Keys
+	CreateAPIKey(ctx context.Context, key models.APIKey) error
+	ListAPIKeys(ctx context.Context, workspaceID string) ([]models.APIKey, error)
+	GetAPIKeyByHash(ctx context.Context, keyHash string) (*models.APIKey, error)
+	TouchAPIKey(ctx context.Context, workspaceID, keyID string, usedAt time.Time) error
+	DeleteAPIKey(ctx context.Context, workspaceID, keyID string) error
+
+	// Auth Sessions
+	CreateAuthSession(ctx context.Context, session models.AuthSession) error
+	CreateAuthSessionIfPasswordHash(ctx context.Context, session models.AuthSession, expectedPasswordHash string) error
+	GetAuthSession(ctx context.Context, sessionID string) (*models.AuthSession, error)
+	RevokeAuthSession(ctx context.Context, sessionID string, revokedAt time.Time) error
+	RevokeUserAuthSessions(ctx context.Context, userID string, revokedAt time.Time) error
+	PruneAuthSessions(ctx context.Context, now time.Time) error
+
+	// Enrollment Tokens
+	CreateEnrollmentToken(ctx context.Context, token models.EnrollmentToken) error
+	ListEnrollmentTokens(ctx context.Context, workspaceID string) ([]models.EnrollmentToken, error)
+	GetEnrollmentTokenByHash(ctx context.Context, tokenHash string) (*models.EnrollmentToken, error)
+	MarkEnrollmentTokenUsed(ctx context.Context, workspaceID, tokenID, hostID string, usedAt time.Time) error
 
 	// RBAC Roles
 	EnsureSystemRoles(ctx context.Context, workspaceID string) error
@@ -698,63 +761,17 @@ type Store interface {
 	RejectHostPairing(ctx context.Context, idOrCode, workspaceID, rejectedBy string, now time.Time) (*models.HostPairing, error)
 	ConsumeHostPairing(ctx context.Context, pairingID, secretHash, hostID string, now time.Time) (*models.HostPairing, error)
 	PruneExpiredHostPairings(ctx context.Context, now time.Time) error
+}
 
-	// Retention
-	PruneExpiredHistory(ctx context.Context, retentionDays int, now time.Time) (int64, error)
-	PruneExpiredHistoryWithOptions(ctx context.Context, opts HistoryRetentionOptions, now time.Time) (int64, error)
-
-	// Durable Finding Signals
-	SignalReader
-
-	// Enterprise Workflow
-	EnterpriseWorkflowStore
-
-	// Cases & Verification
-	GetHostCaseState(ctx context.Context, workspaceID, hostID string) (*models.HostCaseState, error)
-	ListPendingCaseHosts(ctx context.Context, limit int) ([]models.HostCaseState, error)
-	ListHostsWithPendingCasesAfter(ctx context.Context, afterWorkspaceID, afterHostID string, limit int) ([]PendingCaseHost, error)
-	ListHostsWithPendingCasesAtAfter(ctx context.Context, afterWorkspaceID, afterHostID string, nowMs int64, limit int) ([]PendingCaseHost, error)
-	SetHostEvidenceEpoch(ctx context.Context, workspaceID, hostID, epoch string) error
-	ListCases(ctx context.Context, workspaceID string, filter CaseFilter) ([]models.Case, error)
-	GetCase(ctx context.Context, workspaceID, caseID string) (*models.Case, error)
-	ListHostCases(ctx context.Context, workspaceID, hostID string, includeClosed bool) ([]models.Case, error)
-	ListCaseFindings(ctx context.Context, workspaceID, caseID string, activeOnly bool) ([]models.CaseFinding, error)
-	ListCaseFindingsByCaseIDs(ctx context.Context, workspaceID string, caseIDs []string, activeOnly bool) (map[string][]models.CaseFinding, error)
-	ListCaseFindingCategories(ctx context.Context, workspaceID string, caseIDs []string) (map[string][]CaseFindingCategory, error)
-	LoadOpenCaseFindings(ctx context.Context, workspaceID, caseID string) (OpenCaseFindings, error)
-	GetActiveCaseForFinding(ctx context.Context, workspaceID, findingID string) (*models.Case, error)
-	GetActiveCasesForFindings(ctx context.Context, workspaceID string, findingIDs []string) (map[string]models.Case, error)
-	ListHostCaseMaxEpisodes(ctx context.Context, workspaceID, hostID string) (map[string]int, error)
-	ApplyHostCaseReconciliation(ctx context.Context, update CaseReconcileHostUpdate) error
-	AcknowledgeCase(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
-	ResolveCaseManual(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
-	AcceptCaseRisk(ctx context.Context, params CaseLifecycleTransitionParams) (*models.Case, error)
-	RecordCaseChange(ctx context.Context, params RecordCaseChangeParams) (*RecordCaseChangeResult, error)
-	ListCaseChanges(ctx context.Context, workspaceID, caseID string) ([]models.CaseChange, error)
-	GetCaseChangesByIDs(ctx context.Context, workspaceID string, changeIDs []string) (map[string]models.CaseChange, error)
-	GetCaseChange(ctx context.Context, workspaceID, changeID string) (*models.CaseChange, error)
-	GetCaseChangeByIdempotencyKey(ctx context.Context, workspaceID, caseID, idempotencyKey string) (*models.CaseChange, error)
-	UpdateCaseDeliveryState(ctx context.Context, workspaceID, caseID, channelID string, state models.CaseChannelDeliveryState) error
-	SetCaseChannelDesiredAction(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64) (models.CaseChannelDeliveryState, error)
-	SetCaseChannelDesiredActionWithOutbox(ctx context.Context, workspaceID, caseID, channelID, desiredAction, dedupKey string, nowMs int64, item *models.DeliveryOutboxItem) (models.CaseChannelDeliveryState, error)
-	CompleteCaseAlertDelivery(ctx context.Context, params CompleteCaseAlertDeliveryParams) (models.CaseChannelDeliveryState, error)
-	CancelPendingCaseAlertTriggerFenced(ctx context.Context, workspaceID, caseID, channelID, expectedDedupKey, itemID string, expectedAttempts int, now time.Time) (bool, error)
-	CommitCaseVerification(ctx context.Context, params CommitCaseVerificationParams) (*CommitCaseVerificationResult, error)
-	ListCaseProofs(ctx context.Context, workspaceID, caseID string) ([]models.CaseProof, error)
-	ListWorkspaceVerifiedProofs(ctx context.Context, workspaceID string, limit int) ([]models.CaseProof, error)
-	ListWorkspaceVerifiedProofsPage(ctx context.Context, workspaceID string, afterVerifiedMs int64, afterID string, limit int) ([]models.CaseProof, error)
-	SaveSnapshotEvidenceMeta(ctx context.Context, meta models.SnapshotEvidenceMeta) error
-	UpdateSnapshotEvidenceOSVFailed(ctx context.Context, workspaceID, snapshotID string, osvFailed bool) error
-	GetSnapshotEvidenceMeta(ctx context.Context, workspaceID, snapshotID string) (*models.SnapshotEvidenceMeta, error)
-	CreateMaintenanceWindow(ctx context.Context, win models.MaintenanceWindow) error
-	ListMaintenanceWindows(ctx context.Context, workspaceID string, includeCancelled bool) ([]models.MaintenanceWindow, error)
-	GetMaintenanceWindow(ctx context.Context, workspaceID, windowID string) (*models.MaintenanceWindow, error)
-	CancelMaintenanceWindow(ctx context.Context, workspaceID, windowID string, cancelledAt time.Time) error
-	ListActiveMaintenanceWindows(ctx context.Context, workspaceID string, at time.Time) ([]models.MaintenanceWindow, error)
-	RecordAlertChannelStorm(ctx context.Context, workspaceID, channelID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (paused bool, justPaused bool, state models.StormState, err error)
-	RecordWakeupStorm(ctx context.Context, workspaceID, wakeupID string, now time.Time, window time.Duration, threshold int, pauseDuration time.Duration) (paused bool, justPaused bool, state models.StormState, err error)
-	RevokeCaseOAuthTokens(ctx context.Context, workspaceID, caseID string, revokedAt time.Time) error
-	RevalidateCaseWakeupToken(ctx context.Context, tok models.OAuthToken, now time.Time) error
+type OutboxStore interface {
+	// Alert Channels & Events
+	UpsertAlertChannel(ctx context.Context, ch models.AlertChannel) error
+	GetAlertChannel(ctx context.Context, workspaceID, channelID string) (*models.AlertChannel, error)
+	ListAlertChannels(ctx context.Context, workspaceID string) ([]models.AlertChannel, error)
+	DeleteAlertChannel(ctx context.Context, workspaceID, channelID string) error
+	CreateAlertEvent(ctx context.Context, ev models.AlertEvent) error
+	ListAlertEvents(ctx context.Context, workspaceID string, limit int) ([]models.AlertEvent, error)
+	GetLastAlertSentAt(ctx context.Context, workspaceID, channelID, fingerprint string) (*time.Time, error)
 
 	// External Agent Wakeups
 	UpsertAgentWakeup(ctx context.Context, wakeup models.AgentWakeup) error
@@ -785,7 +802,9 @@ type Store interface {
 	ListDeadLetterDeliveries(ctx context.Context, workspaceID string, limit int) ([]models.DeliveryOutboxItem, error)
 	DeliveryOutboxStats(ctx context.Context, workspaceID string) (models.DeliveryOutboxStats, error)
 	PruneDeliveryOutbox(ctx context.Context, cutoff time.Time) (int64, error)
+}
 
+type GovernanceStore interface {
 	// Governance Audit Chain
 	AppendGovernanceAudit(ctx context.Context, params GovernanceAuditAppendParams) (*GovernanceAuditAppendResult, error)
 	GetGovernanceChainEntryByEventID(ctx context.Context, workspaceID, eventID string) (*models.GovernanceChainEntry, error)
@@ -797,4 +816,8 @@ type Store interface {
 	FinishGovernancePrune(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, commitBoundary bool, now time.Time) error
 	RecoverAbandonedGovernancePrunes(ctx context.Context, now time.Time) (int64, error)
 	RecordGovernancePruneBoundary(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, now time.Time) error
+}
+
+type EnterpriseStore interface {
+	EnterpriseWorkflowStore
 }

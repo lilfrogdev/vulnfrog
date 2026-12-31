@@ -56,19 +56,14 @@ func (s *SQLiteStore) UpsertAgentWakeupIfAuthorized(ctx context.Context, w model
 		return store.ErrForbidden
 	}
 	w = normalizeAgentWakeup(w)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	routeJSON, err := encodeWakeupRoute(w)
-	if err != nil {
-		return err
-	}
-	hasRouteUpdate := w.RouteOptions.HasUpdate()
-	res, err := tx.ExecContext(ctx,
-		`INSERT INTO agent_wakeups(id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, repeat_mode, config_json, route_json, delegated_by_user_id, delegated_by_type, delegated_by_key_id, delegated_perms_json, created_at, updated_at)
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		routeJSON, err := encodeWakeupRoute(w)
+		if err != nil {
+			return err
+		}
+		hasRouteUpdate := w.RouteOptions.HasUpdate()
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO agent_wakeups(id, workspace_id, name, target_type, enabled, min_severity, events_json, cooldown_minutes, max_per_hour, include_mcp_token, repeat_mode, config_json, route_json, delegated_by_user_id, delegated_by_type, delegated_by_key_id, delegated_perms_json, created_at, updated_at)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
@@ -89,36 +84,37 @@ func (s *SQLiteStore) UpsertAgentWakeupIfAuthorized(ctx context.Context, w model
 			updated_at = excluded.updated_at
 		 WHERE agent_wakeups.workspace_id = excluded.workspace_id
 		   AND (? = 1 OR agent_wakeups.include_mcp_token = 0)`,
-		w.ID, w.WorkspaceID, w.Name, string(w.TargetType), boolInt(w.Enabled), string(w.MinSeverity), encodeStrings(w.Events),
-		w.CooldownMinutes, w.MaxPerHour, boolInt(w.IncludeMCPToken), w.RepeatMode, encodeStringMap(w.Config), routeJSON,
-		w.DelegatedByUserID, w.DelegatedByType, w.DelegatedByKeyID, encodeStrings(w.DelegatedPerms),
-		formatTime(w.CreatedAt), formatTime(w.UpdatedAt), boolInt(hasRouteUpdate), boolInt(allowTokenWakeup))
-	if err != nil {
-		return mapConflict(err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		var existingWorkspace string
-		var includeToken int
-		err := tx.QueryRowContext(ctx, `SELECT workspace_id, include_mcp_token FROM agent_wakeups WHERE id = ?`, w.ID).Scan(&existingWorkspace, &includeToken)
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.ErrConflict
+			w.ID, w.WorkspaceID, w.Name, string(w.TargetType), boolInt(w.Enabled), string(w.MinSeverity), encodeStrings(w.Events),
+			w.CooldownMinutes, w.MaxPerHour, boolInt(w.IncludeMCPToken), w.RepeatMode, encodeStringMap(w.Config), routeJSON,
+			w.DelegatedByUserID, w.DelegatedByType, w.DelegatedByKeyID, encodeStrings(w.DelegatedPerms),
+			formatTime(w.CreatedAt), formatTime(w.UpdatedAt), boolInt(hasRouteUpdate), boolInt(allowTokenWakeup))
+		if err != nil {
+			return mapConflict(err)
 		}
+		n, err := res.RowsAffected()
 		if err != nil {
 			return err
 		}
-		if existingWorkspace != w.WorkspaceID {
+		if n == 0 {
+			var existingWorkspace string
+			var includeToken int
+			err := tx.QueryRowContext(ctx, `SELECT workspace_id, include_mcp_token FROM agent_wakeups WHERE id = ?`, w.ID).Scan(&existingWorkspace, &includeToken)
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.ErrConflict
+			}
+			if err != nil {
+				return err
+			}
+			if existingWorkspace != w.WorkspaceID {
+				return store.ErrConflict
+			}
+			if includeToken != 0 && !allowTokenWakeup {
+				return store.ErrForbidden
+			}
 			return store.ErrConflict
 		}
-		if includeToken != 0 && !allowTokenWakeup {
-			return store.ErrForbidden
-		}
-		return store.ErrConflict
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 func (s *SQLiteStore) GetAgentWakeup(ctx context.Context, workspaceID, wakeupID string) (*models.AgentWakeup, error) {

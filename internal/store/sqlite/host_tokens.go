@@ -35,7 +35,7 @@ func isValidSHA256Hex(h string) bool {
 }
 
 func wrapBusyError(err error) error {
-	if isBusyError(err) {
+	if !errors.Is(err, store.ErrBusy) && isBusyError(err) {
 		return fmt.Errorf("%w: %v", store.ErrBusy, err)
 	}
 	return err
@@ -271,7 +271,7 @@ func (s *SQLiteStore) ValidateHostAgentToken(ctx context.Context, workspaceID, h
 	var hostIDVal, workspaceIDVal, hostname string
 	var cred hostCredentialState
 	dest := append([]any{&hostIDVal, &workspaceIDVal, &hostname}, cred.scanDest()...)
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, workspace_id, hostname, `+hostCredentialColumns+`
 		 FROM hosts WHERE workspace_id = ? AND id = ?`,
 		workspaceID, hostID).Scan(dest...)

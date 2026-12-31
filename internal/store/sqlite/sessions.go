@@ -88,21 +88,17 @@ func (s *SQLiteStore) RevokeUserAuthSessions(ctx context.Context, userID string,
 }
 
 func (s *SQLiteStore) PruneAuthSessions(ctx context.Context, now time.Time) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	nowStr := formatTime(now.UTC())
-	revokedBefore := formatTime(now.UTC().Add(-24 * time.Hour))
-	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE expires_at <= ?`, nowStr); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM auth_sessions WHERE revoked_at IS NOT NULL AND revoked_at < ?`,
-		revokedBefore); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		nowStr := formatTime(now.UTC())
+		revokedBefore := formatTime(now.UTC().Add(-24 * time.Hour))
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE expires_at <= ?`, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM auth_sessions WHERE revoked_at IS NOT NULL AND revoked_at < ?`,
+			revokedBefore); err != nil {
+			return err
+		}
+		return nil
+	})
 }

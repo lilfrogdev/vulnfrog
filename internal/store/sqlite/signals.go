@@ -61,7 +61,7 @@ func (s *SQLiteStore) notifySignals(notifications []store.SignalNotification) {
 
 func isKEVText(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	return s == "true" || s == "1" || s == "yes"
+	return s == "true" || s == "1" || s == "yes" || s == "on"
 }
 
 func evidenceBool(evidence map[string]any, key string) bool {
@@ -467,63 +467,56 @@ func (s *SQLiteStore) PruneExpiredSignals(ctx context.Context, now time.Time) (i
 }
 
 func (s *SQLiteStore) pruneSignalExpiredBatch(ctx context.Context, cutoff string) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	type signalEntry struct {
-		rowid       int64
-		workspaceID string
-		kind        string
-		seq         int64
-	}
-	rows, err := tx.QueryContext(ctx,
-		`SELECT rowid, workspace_id, kind, seq FROM mcp_signals WHERE occurred_at < ? ORDER BY occurred_at ASC, rowid ASC LIMIT ?`,
-		cutoff, store.SignalPruneBatchSize)
-	if err != nil {
-		return 0, err
-	}
-	entries := make([]signalEntry, 0, store.SignalPruneBatchSize)
-	for rows.Next() {
-		var e signalEntry
-		if err := rows.Scan(&e.rowid, &e.workspaceID, &e.kind, &e.seq); err != nil {
-			rows.Close()
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (int64, error) {
+		type signalEntry struct {
+			rowid       int64
+			workspaceID string
+			kind        string
+			seq         int64
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT rowid, workspace_id, kind, seq FROM mcp_signals WHERE occurred_at < ? ORDER BY occurred_at ASC, rowid ASC LIMIT ?`,
+			cutoff, store.SignalPruneBatchSize)
+		if err != nil {
 			return 0, err
 		}
-		entries = append(entries, e)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if len(entries) == 0 {
-		return 0, nil
-	}
-
-	rowids := make([]any, len(entries))
-	maxSeq := map[signalHeadKey]int64{}
-	for i, e := range entries {
-		rowids[i] = e.rowid
-		key := signalHeadKey{workspaceID: e.workspaceID, kind: e.kind}
-		if e.seq > maxSeq[key] {
-			maxSeq[key] = e.seq
+		entries := make([]signalEntry, 0, store.SignalPruneBatchSize)
+		for rows.Next() {
+			var e signalEntry
+			if err := rows.Scan(&e.rowid, &e.workspaceID, &e.kind, &e.seq); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			entries = append(entries, e)
 		}
-	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM mcp_signals WHERE rowid IN (?`+strings.Repeat(",?", len(rowids)-1)+`)`, rowids...); err != nil {
-		return 0, err
-	}
-	for key, seq := range maxSeq {
-		if err := advanceSignalFloorTx(ctx, tx, key.workspaceID, key.kind, seq); err != nil {
+		rows.Close()
+		if err := rows.Err(); err != nil {
 			return 0, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return int64(len(entries)), nil
+		if len(entries) == 0 {
+			return 0, nil
+		}
+
+		rowids := make([]any, len(entries))
+		maxSeq := map[signalHeadKey]int64{}
+		for i, e := range entries {
+			rowids[i] = e.rowid
+			key := signalHeadKey{workspaceID: e.workspaceID, kind: e.kind}
+			if e.seq > maxSeq[key] {
+				maxSeq[key] = e.seq
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM mcp_signals WHERE rowid IN (?`+strings.Repeat(",?", len(rowids)-1)+`)`, rowids...); err != nil {
+			return 0, err
+		}
+		for key, seq := range maxSeq {
+			if err := advanceSignalFloorTx(ctx, tx, key.workspaceID, key.kind, seq); err != nil {
+				return 0, err
+			}
+		}
+		return int64(len(entries)), nil
+	})
 }
 
 type signalHeadKey struct {
@@ -532,133 +525,119 @@ type signalHeadKey struct {
 }
 
 func (s *SQLiteStore) pruneSignalBelowBatch(ctx context.Context, workspaceID, kind string) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	var cutoff int64
-	err = tx.QueryRowContext(ctx,
-		`SELECT seq FROM mcp_signals WHERE workspace_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1 OFFSET ?`,
-		workspaceID, kind, store.SignalMaxPerWorkspaceKind-1).Scan(&cutoff)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-
-	rows, err := tx.QueryContext(ctx,
-		`SELECT rowid, seq FROM mcp_signals WHERE workspace_id = ? AND kind = ? AND seq < ? ORDER BY seq ASC LIMIT ?`,
-		workspaceID, kind, cutoff, store.SignalPruneBatchSize)
-	if err != nil {
-		return 0, err
-	}
-	rowids := make([]any, 0, store.SignalPruneBatchSize)
-	var maxSeq int64
-	for rows.Next() {
-		var rowid, seq int64
-		if err := rows.Scan(&rowid, &seq); err != nil {
-			rows.Close()
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (int64, error) {
+		var cutoff int64
+		err := tx.QueryRowContext(ctx,
+			`SELECT seq FROM mcp_signals WHERE workspace_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1 OFFSET ?`,
+			workspaceID, kind, store.SignalMaxPerWorkspaceKind-1).Scan(&cutoff)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		if err != nil {
 			return 0, err
 		}
-		rowids = append(rowids, rowid)
-		if seq > maxSeq {
-			maxSeq = seq
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if len(rowids) == 0 {
-		return 0, nil
-	}
 
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM mcp_signals WHERE rowid IN (?`+strings.Repeat(",?", len(rowids)-1)+`)`, rowids...); err != nil {
-		return 0, err
-	}
-	if err := advanceSignalFloorTx(ctx, tx, workspaceID, kind, maxSeq); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return int64(len(rowids)), nil
+		rows, err := tx.QueryContext(ctx,
+			`SELECT rowid, seq FROM mcp_signals WHERE workspace_id = ? AND kind = ? AND seq < ? ORDER BY seq ASC LIMIT ?`,
+			workspaceID, kind, cutoff, store.SignalPruneBatchSize)
+		if err != nil {
+			return 0, err
+		}
+		rowids := make([]any, 0, store.SignalPruneBatchSize)
+		var maxSeq int64
+		for rows.Next() {
+			var rowid, seq int64
+			if err := rows.Scan(&rowid, &seq); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			rowids = append(rowids, rowid)
+			if seq > maxSeq {
+				maxSeq = seq
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		if len(rowids) == 0 {
+			return 0, nil
+		}
+
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM mcp_signals WHERE rowid IN (?`+strings.Repeat(",?", len(rowids)-1)+`)`, rowids...); err != nil {
+			return 0, err
+		}
+		if err := advanceSignalFloorTx(ctx, tx, workspaceID, kind, maxSeq); err != nil {
+			return 0, err
+		}
+		return int64(len(rowids)), nil
+	})
 }
 
 func (s *SQLiteStore) pruneSignalWorkspaceBatch(ctx context.Context, workspaceID string) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	var count int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM mcp_signals WHERE workspace_id = ?`, workspaceID).Scan(&count); err != nil {
-		return 0, err
-	}
-	excess := count - int64(store.SignalMaxPerWorkspace)
-	if excess <= 0 {
-		return 0, nil
-	}
-	limit := int64(store.SignalPruneBatchSize)
-	if excess < limit {
-		limit = excess
-	}
-
-	rows, err := tx.QueryContext(ctx,
-		`SELECT rowid, kind, seq FROM mcp_signals WHERE workspace_id = ? ORDER BY rowid ASC LIMIT ?`,
-		workspaceID, limit)
-	if err != nil {
-		return 0, err
-	}
-	type entry struct {
-		rowid int64
-		kind  string
-		seq   int64
-	}
-	entries := make([]entry, 0, limit)
-	for rows.Next() {
-		var e entry
-		if err := rows.Scan(&e.rowid, &e.kind, &e.seq); err != nil {
-			rows.Close()
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (int64, error) {
+		var count int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM mcp_signals WHERE workspace_id = ?`, workspaceID).Scan(&count); err != nil {
 			return 0, err
 		}
-		entries = append(entries, e)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if len(entries) == 0 {
-		return 0, nil
-	}
-
-	rowids := make([]any, len(entries))
-	maxSeq := map[string]int64{}
-	for i, e := range entries {
-		rowids[i] = e.rowid
-		if e.seq > maxSeq[e.kind] {
-			maxSeq[e.kind] = e.seq
+		excess := count - int64(store.SignalMaxPerWorkspace)
+		if excess <= 0 {
+			return 0, nil
 		}
-	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM mcp_signals WHERE rowid IN (?`+strings.Repeat(",?", len(rowids)-1)+`)`, rowids...); err != nil {
-		return 0, err
-	}
-	for kind, seq := range maxSeq {
-		if err := advanceSignalFloorTx(ctx, tx, workspaceID, kind, seq); err != nil {
+		limit := int64(store.SignalPruneBatchSize)
+		if excess < limit {
+			limit = excess
+		}
+
+		rows, err := tx.QueryContext(ctx,
+			`SELECT rowid, kind, seq FROM mcp_signals WHERE workspace_id = ? ORDER BY rowid ASC LIMIT ?`,
+			workspaceID, limit)
+		if err != nil {
 			return 0, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return int64(len(rowids)), nil
+		type entry struct {
+			rowid int64
+			kind  string
+			seq   int64
+		}
+		entries := make([]entry, 0, limit)
+		for rows.Next() {
+			var e entry
+			if err := rows.Scan(&e.rowid, &e.kind, &e.seq); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			entries = append(entries, e)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		if len(entries) == 0 {
+			return 0, nil
+		}
+
+		rowids := make([]any, len(entries))
+		maxSeq := map[string]int64{}
+		for i, e := range entries {
+			rowids[i] = e.rowid
+			if e.seq > maxSeq[e.kind] {
+				maxSeq[e.kind] = e.seq
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM mcp_signals WHERE rowid IN (?`+strings.Repeat(",?", len(rowids)-1)+`)`, rowids...); err != nil {
+			return 0, err
+		}
+		for kind, seq := range maxSeq {
+			if err := advanceSignalFloorTx(ctx, tx, workspaceID, kind, seq); err != nil {
+				return 0, err
+			}
+		}
+		return int64(len(rowids)), nil
+	})
 }
 
 func advanceSignalFloorTx(ctx context.Context, tx sqlTxConn, workspaceID, kind string, seq int64) error {
