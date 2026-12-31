@@ -558,8 +558,8 @@ func TestGovernanceChainMigrationUpgradeAndFreshDB(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 27", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != expectedSchemaVersion {
+		t.Fatalf("upgraded schema version = %d (err=%v), want %d", version, err, expectedSchemaVersion)
 	}
 	for _, wsID := range []string{"ws_legacy_a", "ws_legacy_b"} {
 		var enabledAt int64

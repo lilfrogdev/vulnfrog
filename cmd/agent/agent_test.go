@@ -2189,6 +2189,8 @@ func TestDaemonHeartbeatEpochNoImmediateScanAndAbortsSupersededRetry(t *testing.
 	var hbEpochACount, hbEpochBCount atomic.Int32
 	hbEpochAReady := make(chan struct{}, 1)
 	hbEpochBReady := make(chan struct{}, 1)
+	hbEpochAQuiet := make(chan struct{}, 1)
+	hbEpochBQuiet := make(chan struct{}, 1)
 	var servedEpoch atomic.Value
 	servedEpoch.Store("")
 	collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
@@ -2207,16 +2209,30 @@ func TestDaemonHeartbeatEpochNoImmediateScanAndAbortsSupersededRetry(t *testing.
 			switch ep {
 			case "epoch-a":
 				// Second heartbeat for epoch-a guarantees the first response's epochs.set completed.
-				if hbEpochACount.Add(1) == 2 {
+				n := hbEpochACount.Add(1)
+				if n == 2 {
 					select {
 					case hbEpochAReady <- struct{}{}:
 					default:
 					}
 				}
+				if n == 5 {
+					select {
+					case hbEpochAQuiet <- struct{}{}:
+					default:
+					}
+				}
 			case "epoch-b":
-				if hbEpochBCount.Add(1) == 2 {
+				n := hbEpochBCount.Add(1)
+				if n == 2 {
 					select {
 					case hbEpochBReady <- struct{}{}:
+					default:
+					}
+				}
+				if n == 5 {
+					select {
+					case hbEpochBQuiet <- struct{}{}:
 					default:
 					}
 				}
@@ -2291,7 +2307,11 @@ func TestDaemonHeartbeatEpochNoImmediateScanAndAbortsSupersededRetry(t *testing.
 	case <-time.After(2 * time.Second):
 		t.Fatal("heartbeat did not store epoch-a")
 	}
-	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-hbEpochAQuiet:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat did not complete additional epoch-a cycles")
+	}
 	if got := epochACalls.Load(); got != 0 {
 		t.Fatalf("epoch-a attempts before local trigger = %d, want 0 (heartbeat must not trigger scan)", got)
 	}
@@ -2320,7 +2340,11 @@ func TestDaemonHeartbeatEpochNoImmediateScanAndAbortsSupersededRetry(t *testing.
 		t.Fatal("heartbeat did not store epoch-b")
 	}
 
-	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-hbEpochBQuiet:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat did not complete additional epoch-b cycles")
+	}
 	if got := epochACalls.Load(); got != 1 {
 		t.Fatalf("epoch-a attempts = %d, want 1 (superseded retries must abort early)", got)
 	}
@@ -5408,7 +5432,6 @@ func TestRunRuntimeShipperFinalDrainAndStorm(t *testing.T) {
 			defer close(done)
 			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
 		}()
-		time.Sleep(30 * time.Millisecond)
 		cancel()
 		select {
 		case ids := <-delivered:
@@ -5479,7 +5502,6 @@ func TestRunRuntimeShipperFinalDrainAndStorm(t *testing.T) {
 			defer close(done)
 			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
 		}()
-		time.Sleep(30 * time.Millisecond)
 		cancel()
 		select {
 		case ids := <-delivered:
@@ -5527,7 +5549,6 @@ func TestRunRuntimeShipperFinalDrainAndStorm(t *testing.T) {
 			defer close(done)
 			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
 		}()
-		time.Sleep(30 * time.Millisecond)
 		start := time.Now()
 		cancel()
 		select {
@@ -5592,15 +5613,17 @@ func TestRunRuntimeShipperFinalDrainAndStorm(t *testing.T) {
 			})
 		}
 		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
+		pollTicker := time.NewTicker(10 * time.Millisecond)
+		defer pollTicker.Stop()
+		for {
 			mu.Lock()
 			delivered := acceptedCount
 			mu.Unlock()
 			dropped := sensor.Status().EventsDropped
-			if int64(delivered)+dropped >= total {
+			if int64(delivered)+dropped >= total || time.Now().After(deadline) {
 				break
 			}
-			time.Sleep(10 * time.Millisecond)
+			<-pollTicker.C
 		}
 		cancel()
 		select {

@@ -24,6 +24,8 @@ var sqliteTestTemplate = testdb.NewTemplate(func(path string) (io.Closer, error)
 	return Open(path)
 })
 
+const expectedSchemaVersion = 28
+
 func newFreshTestStore(t *testing.T) *SQLiteStore {
 	t.Helper()
 	s, err := Open(filepath.Join(t.TempDir(), "vulnfrog.db"))
@@ -4896,8 +4898,8 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
-		t.Fatalf("schema version = %d (err=%v), want 27", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != expectedSchemaVersion {
+		t.Fatalf("schema version = %d (err=%v), want %d", version, err, expectedSchemaVersion)
 	}
 	// Verify idx_findings_host is kept, idx_snapshots_host is dropped, and no raw log tables exist.
 	var hasFindingsHost, hasSnapshotsHost, hasRankIdx, rawTables int
@@ -5689,8 +5691,8 @@ func TestHostTagProvenanceSchemaVersion(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query schema version: %v", err)
 	}
-	if version != 27 {
-		t.Fatalf("schema version = %d, want 27", version)
+	if version != expectedSchemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, expectedSchemaVersion)
 	}
 }
 

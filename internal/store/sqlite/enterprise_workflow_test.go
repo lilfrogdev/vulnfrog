@@ -133,13 +133,14 @@ func TestEnterpriseMigrationV27FreshAndPopulatedUpgrade(t *testing.T) {
 	}
 	defer fresh.Close()
 	var version int
-	if err := fresh.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
-		t.Fatalf("fresh schema version = %d err=%v, want 27", version, err)
+	if err := fresh.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != expectedSchemaVersion {
+		t.Fatalf("fresh schema version = %d err=%v, want %d", version, err, expectedSchemaVersion)
 	}
 	for _, table := range []string{
 		"scim_tokens", "scim_users",
 		"scim_workspace_denials", "scim_groups", "scim_group_members", "risk_acceptances",
 		"risk_acceptance_coverages", "webhooks", "webhook_deliveries", "case_external_links",
+		"k8s_posture_snapshots", "oci_digest_scans",
 	} {
 		var count int
 		if err := fresh.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil || count != 1 {
@@ -193,8 +194,8 @@ func TestEnterpriseMigrationV27FreshAndPopulatedUpgrade(t *testing.T) {
 		t.Fatalf("open upgraded: %v", err)
 	}
 	defer upgraded.Close()
-	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
-		t.Fatalf("upgraded schema version = %d err=%v, want 27", version, err)
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != expectedSchemaVersion {
+		t.Fatalf("upgraded schema version = %d err=%v, want %d", version, err, expectedSchemaVersion)
 	}
 	legacyKey, err := upgraded.GetAPIKeyByHash(ctx, "hash_legacy")
 	if err != nil || legacyKey.UserID != "" {
@@ -225,7 +226,7 @@ func TestMigrationV27PreservesSCIM(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		version, tableDelta int
-	}{{25, -1}, {26, -11}} {
+	}{{25, 1}, {26, -9}, {27, 2}} {
 		t.Run(fmt.Sprintf("v%d", tc.version), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "scim.db")
 			raw := openLegacyEnterpriseDB(t, path, tc.version)

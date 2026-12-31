@@ -11,6 +11,26 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 )
 
+// Case events are committed with the transition and dispatched asynchronously.
+const CaseEventPrefix = "case_event:"
+
+type CaseEventPayload struct {
+	CaseID    string `json:"case_id"`
+	HostID    string `json:"host_id"`
+	EventType string `json:"event_type"`
+}
+
+func CaseEventOutbox(workspaceID string, c models.Case, event string, now time.Time) []models.DeliveryOutboxItem {
+	payload, _ := json.Marshal(CaseEventPayload{CaseID: c.ID, HostID: c.HostID, EventType: event})
+	return []models.DeliveryOutboxItem{{
+		WorkspaceID:   workspaceID,
+		Kind:          models.DeliveryKindCaseWebhook,
+		DedupeKey:     fmt.Sprintf("%s%s:%s:%d", CaseEventPrefix, c.ID, event, c.Version+1),
+		PayloadJSON:   string(payload),
+		NextAttemptAt: now,
+	}}
+}
+
 type PayloadInput struct {
 	EventType       string
 	DeliveryID      string

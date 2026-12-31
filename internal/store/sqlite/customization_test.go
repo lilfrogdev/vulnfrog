@@ -118,8 +118,8 @@ func TestCustomizationMigrationV23ToV24Upgrade(t *testing.T) {
 	}
 	defer s.Close()
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 27 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 27", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != expectedSchemaVersion {
+		t.Fatalf("upgraded schema version = %d (err=%v), want %d", version, err, expectedSchemaVersion)
 	}
 
 	policy, err := s.GetPolicy(ctx, "ws_v23")

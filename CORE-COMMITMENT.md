@@ -24,7 +24,7 @@ Features shipped today in `v0.23.0` are Apache-2.0 with zero feature paywalls, i
 - Owned risk acceptance with OpenVEX export and import
 - Opt-in cryptographically pinned agent auto-upgrade with Hub mirroring and version drift visibility
 - Verified remediation cases and signed closure proofs
-- CLI and MCP tools (36 tools) plus MCP Events
+- CLI and MCP tools (48 tools) plus MCP Events
 
 ## Pre-1.0 Architecture Change Notice (`v0.23.0`)
 

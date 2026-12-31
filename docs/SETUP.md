@@ -1319,7 +1319,7 @@ plus the portable agent skill, is in [SKILL.md](../SKILL.md).
 | `setup_webhooks` | Configure unified signed webhooks (`payload_format`, routing, `repeat_mode`, `include_mcp_token`) and test delivery | `workspace?` |
 | `triage_fleet` | Prioritized fleet triage across posture, findings, attack surface, CVEs, compliance, crypto, and runtime telemetry | `tags?`, `cve_id?` |
 
-The server exposes 36 tools, including `list_hosts`, `get_host_detail`,
+The server exposes 48 tools, including `list_hosts`, `get_host_detail`,
 `get_fleet_overview`, `get_attack_surface`, `get_attack_paths`, `explain_host_risk`,
 `search_inventory`, `assess_cve`, `list_findings`, `get_host_drift`,
 `get_compliance_summary`, `get_crypto_posture`, `export_poam`,
@@ -1328,8 +1328,12 @@ The server exposes 36 tools, including `list_hosts`, `get_host_detail`,
 `set_host_tags`, `suppress_finding`, `unsuppress_finding`, `list_webhooks`,
 `upsert_webhook`, `delete_webhook`, `test_webhook`, `list_webhook_deliveries`,
 `get_policy`, `update_policy`, `list_pending_pairings`, `approve_pairing`,
-`reject_pairing`, `list_workspaces`, `list_roles`, and `list_members`. Each tool
-enforces the same granular permissions as REST; see
+`reject_pairing`, `list_workspaces`, `list_roles`, `list_members`,
+`list_cases`, `get_case`, `update_case`, `link_case_change`,
+`list_k8s_clusters`, `get_k8s_posture`, `get_k8s_attack_paths`,
+`list_oci_images`, `get_oci_image_findings`, `list_risk_acceptances`,
+`create_risk_acceptance`, and `revoke_risk_acceptance`. For the permissions
+each tool requires, see
 [AUTHENTICATION.md](AUTHENTICATION.md#roles-and-permissions).
 
 ### MCP Events (SEP-3415)

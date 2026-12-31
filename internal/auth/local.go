@@ -20,6 +20,8 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -65,9 +67,25 @@ const (
 const argonMaxConcurrent = 8
 
 var (
-	argonSem      = make(chan struct{}, argonMaxConcurrent)
-	argonSlotWait = 2 * time.Second
+	argonSem         = make(chan struct{}, argonMaxConcurrent)
+	argonSlotWait    = 2 * time.Second
+	fastArgonForTest atomic.Bool
 )
+
+func EnableFastArgon2ForTest() func() {
+	if flag.Lookup("test.v") == nil {
+		panic("auth: EnableFastArgon2ForTest may only be called under go test")
+	}
+	prev := fastArgonForTest.Swap(true)
+	return func() { fastArgonForTest.Store(prev) }
+}
+
+func currentArgonParams() (memory uint32, iterations uint32, threads uint8) {
+	if fastArgonForTest.Load() {
+		return 1024, 1, 1
+	}
+	return argonMemory, argonTime, argonThreads
+}
 
 // acquireArgonSlot bounds concurrent Argon2id work so password verification cannot exhaust memory.
 func acquireArgonSlot(ctx context.Context) (func(), error) {
@@ -100,7 +118,7 @@ func verifyPasswordWithSlot(ctx context.Context, hash, password string) (bool, e
 // verifyPasswordHash burns dummy hash work for passwordless users so timing stays uniform.
 func verifyPasswordHash(ctx context.Context, hash, password string) (bool, error) {
 	if hash == "" {
-		if _, err := verifyPasswordWithSlot(ctx, dummyPasswordHash, password); err != nil {
+		if _, err := verifyPasswordWithSlot(ctx, currentDummyPasswordHash(), password); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -117,26 +135,47 @@ func hashPasswordWithSlot(ctx context.Context, password string) (string, error) 
 	return HashPassword(password)
 }
 
-var dummyPasswordHash = func() string {
-	hash, err := HashPassword("vulnfrog-dummy-password")
-	if err != nil {
-		panic("auth: unable to generate dummy password hash: " + err.Error())
-	}
-	return hash
-}()
-
-// HashPassword hashes a password with Argon2id in PHC string format.
-func HashPassword(password string) (string, error) {
+func hashPasswordWithParams(password string, memory, iterations uint32, threads uint8) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	key := argon2.IDKey([]byte(password), salt, iterations, memory, threads, argonKeyLen)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
-		argon2.Version, argonMemory, argonTime, argonThreads,
+		argon2.Version, memory, iterations, threads,
 		base64.RawStdEncoding.EncodeToString(salt),
 		base64.RawStdEncoding.EncodeToString(key),
 	), nil
+}
+
+func mustDummyPasswordHash(password string, memory, iterations uint32, threads uint8) string {
+	hash, err := hashPasswordWithParams(password, memory, iterations, threads)
+	if err != nil {
+		panic("auth: unable to generate dummy password hash: " + err.Error())
+	}
+	return hash
+}
+
+var (
+	dummyPasswordHashProd = sync.OnceValue(func() string {
+		return mustDummyPasswordHash("vulnfrog-dummy-password", argonMemory, argonTime, argonThreads)
+	})
+	dummyPasswordHashFast = sync.OnceValue(func() string {
+		return mustDummyPasswordHash("vulnfrog-dummy-password", 1024, 1, 1)
+	})
+)
+
+func currentDummyPasswordHash() string {
+	if fastArgonForTest.Load() {
+		return dummyPasswordHashFast()
+	}
+	return dummyPasswordHashProd()
+}
+
+// HashPassword hashes a password with Argon2id in PHC string format.
+func HashPassword(password string) (string, error) {
+	memory, iterations, threads := currentArgonParams()
+	return hashPasswordWithParams(password, memory, iterations, threads)
 }
 
 // VerifyPassword verifies Argon2id hashes, falling back to bcrypt for legacy users.
@@ -360,7 +399,7 @@ func (a *LocalAdminAuth) Login(ctx context.Context, workspaceID, email, password
 	if errors.Is(err, store.ErrNotFound) {
 		user, err = a.st.GetUserByEmailGlobal(ctx, email)
 		if err != nil || user == nil {
-			if _, verr := verifyPasswordWithSlot(ctx, dummyPasswordHash, password); verr != nil {
+			if _, verr := verifyPasswordWithSlot(ctx, currentDummyPasswordHash(), password); verr != nil {
 				return nil, "", verr
 			}
 			return nil, "", ErrInvalidCreds
@@ -385,7 +424,7 @@ func (a *LocalAdminAuth) Login(ctx context.Context, workspaceID, email, password
 			}
 		}
 	} else if err != nil || user == nil {
-		if _, verr := verifyPasswordWithSlot(ctx, dummyPasswordHash, password); verr != nil {
+		if _, verr := verifyPasswordWithSlot(ctx, currentDummyPasswordHash(), password); verr != nil {
 			return nil, "", verr
 		}
 		return nil, "", ErrInvalidCreds
@@ -421,7 +460,7 @@ func (a *LocalAdminAuth) AuthenticateCredentials(ctx context.Context, email, pas
 		user, err = a.st.GetUserByEmail(ctx, models.DefaultWorkspaceID, email)
 	}
 	if err != nil || user == nil {
-		if _, verr := verifyPasswordWithSlot(ctx, dummyPasswordHash, password); verr != nil {
+		if _, verr := verifyPasswordWithSlot(ctx, currentDummyPasswordHash(), password); verr != nil {
 			return nil, verr
 		}
 		return nil, ErrInvalidCreds

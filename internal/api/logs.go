@@ -1,34 +1,44 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/detection"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/notification"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
-	maxLogBatchEvents     = 500
-	maxLogBodyBytes       = 1 << 20
-	maxLogMessageBytes    = 4096
-	maxFIMRecent          = 50
-	sshBurstWindow        = 15 * time.Minute
-	sshBurstQueryLimit    = 2000
-	sshBurstQueryMaxPages = 6
+	maxLogBatchEvents         = 500
+	maxLogBodyBytes           = 1 << 20
+	maxLogMessageBytes        = 4096
+	maxFIMRecent              = 50
+	sshBurstWindow            = 15 * time.Minute
+	sshBurstQueryLimit        = 2000
+	sshBurstQueryMaxPages     = 6
+	liveDetectionBatchTimeout = detection.DefaultLiveMaxBatchDuration
+	maxLiveEvidenceEventIDs   = 5
+	maxLiveAuditRuleIDs       = 16
+	maxLiveAuditMessageBytes  = 512
+	maxLiveFindingTitleBytes  = 256
 )
 
 func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -161,6 +171,10 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 		anomalies = analyzer.DetectLogAnomaliesWithPolicy(p.WorkspaceID, *host, windowEvents, policy, now)
 	}
 	anomalies = s.correlateAuthBurst(ctx, p.WorkspaceID, *host, anomalies, now)
+	liveFindings, liveAudit := s.evaluateLiveLogEvents(ctx, p.WorkspaceID, *host, req.Events, policy, now)
+	if len(liveFindings) > 0 {
+		anomalies = append(anomalies, liveFindings...)
+	}
 	var persisted []models.Finding
 	if len(anomalies) > 0 {
 		persisted, err = s.store.UpsertFindings(ctx, p.WorkspaceID, host.ID, anomalies, now)
@@ -176,6 +190,9 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 	unlockHost = nil
 	if len(persisted) > 0 {
 		s.afterFindingsPersisted(ctx, p.WorkspaceID, host, persisted, false)
+	}
+	if liveAudit != nil {
+		s.recordLiveDetectionAudit(ctx, p.WorkspaceID, p, host.ID, liveAudit)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": len(req.Events), "findings_created": len(anomalies)})
@@ -531,4 +548,738 @@ func truncateLogMessage(message string) string {
 		cut = cut[:len(cut)-1]
 	}
 	return cut
+}
+
+type workspaceDetectionRuleReader interface {
+	GetWorkspaceDetectionRulesYAML(ctx context.Context, workspaceID string) ([]byte, map[string]struct{}, error)
+}
+
+type serverLiveDetectionState struct {
+	mu       sync.RWMutex
+	engine   *detection.LiveEngine
+	explicit map[string]bool
+	loaded   map[string]bool
+}
+
+var serverLiveEngines sync.Map
+
+func (s *Server) getOrCreateLiveDetectionState() *serverLiveDetectionState {
+	if s == nil {
+		return nil
+	}
+	if existing, ok := serverLiveEngines.Load(s); ok {
+		return existing.(*serverLiveDetectionState)
+	}
+	created := &serverLiveDetectionState{
+		engine:   detection.NewLiveEngine(detection.LiveEngineOptions{}),
+		explicit: make(map[string]bool),
+		loaded:   make(map[string]bool),
+	}
+	actual, loaded := serverLiveEngines.LoadOrStore(s, created)
+	if !loaded && s.bgCtx != nil && s.bgCtx.Err() == nil {
+		context.AfterFunc(s.bgCtx, func() {
+			serverLiveEngines.Delete(s)
+		})
+	}
+	return actual.(*serverLiveDetectionState)
+}
+
+func (s *Server) SetLiveDetectionEngine(engine *detection.LiveEngine) {
+	state := s.getOrCreateLiveDetectionState()
+	if state == nil {
+		return
+	}
+	if engine == nil {
+		engine = detection.NewLiveEngine(detection.LiveEngineOptions{})
+	}
+	state.mu.Lock()
+	state.engine = engine
+	state.loaded = make(map[string]bool)
+	state.mu.Unlock()
+}
+
+func (s *Server) SetLiveDetectionRules(workspaceID string, rules []detection.Rule, shadowRuleIDs map[string]struct{}) error {
+	return s.SetLiveDetectionConfig(workspaceID, detection.WorkspaceRuleConfig{
+		Rules:         rules,
+		DefaultMode:   detection.RuleModeActive,
+		ShadowRuleIDs: shadowRuleIDs,
+	})
+}
+
+func (s *Server) SetLiveDetectionYAML(workspaceID string, rawYAML []byte, shadowRuleIDs map[string]struct{}) error {
+	if s == nil {
+		return errors.New("api: nil server")
+	}
+	rules, err := detection.ParseRulesYAML(rawYAML)
+	if err != nil {
+		return err
+	}
+	return s.SetLiveDetectionRules(workspaceID, rules, shadowRuleIDs)
+}
+
+func (s *Server) SetLiveDetectionConfig(workspaceID string, cfg detection.WorkspaceRuleConfig) error {
+	if s == nil {
+		return errors.New("api: nil server")
+	}
+	state := s.getOrCreateLiveDetectionState()
+	state.mu.RLock()
+	eng := state.engine
+	state.mu.RUnlock()
+	if err := eng.SetWorkspaceConfig(workspaceID, cfg); err != nil {
+		return err
+	}
+	state.mu.Lock()
+	state.explicit[workspaceID] = true
+	state.mu.Unlock()
+	return nil
+}
+
+func (s *Server) ClearLiveDetectionRules(workspaceID string) {
+	if s == nil || workspaceID == "" {
+		return
+	}
+	state := s.getOrCreateLiveDetectionState()
+	state.mu.Lock()
+	eng := state.engine
+	state.explicit[workspaceID] = true
+	state.mu.Unlock()
+	if eng != nil {
+		eng.ClearWorkspace(workspaceID)
+	}
+}
+
+func (s *Server) liveDetectionEngineForWorkspace(ctx context.Context, workspaceID string) *detection.LiveEngine {
+	if s == nil || workspaceID == "" {
+		return nil
+	}
+	var state *serverLiveDetectionState
+	if existing, ok := serverLiveEngines.Load(s); ok {
+		state = existing.(*serverLiveDetectionState)
+	}
+	if state != nil {
+		state.mu.RLock()
+		eng := state.engine
+		isExplicit := state.explicit[workspaceID]
+		isLoaded := state.loaded[workspaceID]
+		state.mu.RUnlock()
+		if eng != nil && (isExplicit || isLoaded || eng.WorkspaceRuleCount(workspaceID) > 0) {
+			return eng
+		}
+	}
+	if s.store == nil {
+		return nil
+	}
+	reader, ok := s.store.(workspaceDetectionRuleReader)
+	if !ok {
+		return nil
+	}
+	if state == nil {
+		state = s.getOrCreateLiveDetectionState()
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.explicit[workspaceID] || state.loaded[workspaceID] {
+		return state.engine
+	}
+	rawYAML, shadowIDs, err := reader.GetWorkspaceDetectionRulesYAML(ctx, workspaceID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			state.loaded[workspaceID] = true
+		} else {
+			log.Printf("api: load workspace live detection rules: %v", secret.ScrubSecrets(err.Error()))
+		}
+		return state.engine
+	}
+	state.loaded[workspaceID] = true
+	if len(bytes.TrimSpace(rawYAML)) > 0 {
+		if cerr := state.engine.SetWorkspaceYAML(workspaceID, rawYAML, shadowIDs); cerr != nil {
+			log.Printf("api: compile workspace live detection rules: %v", secret.ScrubSecrets(cerr.Error()))
+		}
+	}
+	return state.engine
+}
+
+type liveDetectionAuditSummary struct {
+	outcome string
+	message string
+}
+
+func (s *Server) evaluateLiveLogEvents(
+	ctx context.Context,
+	workspaceID string,
+	host models.Host,
+	events []models.SecurityLogEvent,
+	policy *models.Policy,
+	now time.Time,
+) ([]models.Finding, *liveDetectionAuditSummary) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	engine := s.liveDetectionEngineForWorkspace(ctx, workspaceID)
+	if engine == nil || engine.WorkspaceRuleCount(workspaceID) == 0 {
+		return nil, nil
+	}
+
+	evalEvents := events
+	if policy != nil && len(policy.RuntimeAllowlist) > 0 {
+		hasRuntime := false
+		for i := range events {
+			src := detection.CanonicalizeSource(events[i].Source)
+			if src == "ebpf" || src == "runtime" {
+				hasRuntime = true
+				break
+			}
+		}
+		if hasRuntime {
+			filtered := make([]models.SecurityLogEvent, 0, len(events))
+			for i := range events {
+				src := detection.CanonicalizeSource(events[i].Source)
+				if src == "ebpf" || src == "runtime" {
+					rt := ebpf.LogEventToRuntimeEvent(events[i])
+					if ebpf.MatchesAllowlist(&rt, policy.RuntimeAllowlist) {
+						continue
+					}
+				}
+				filtered = append(filtered, events[i])
+			}
+			evalEvents = filtered
+		}
+	}
+	if len(evalEvents) == 0 {
+		return nil, nil
+	}
+
+	evalCtx, cancel := context.WithTimeout(ctx, liveDetectionBatchTimeout)
+	defer cancel()
+	res := engine.EvaluateLogBatch(evalCtx, workspaceID, evalEvents)
+	findings := liveLogMatchesToFindings(workspaceID, host, evalEvents, res.Matches, now)
+	auditSummary := buildLiveDetectionAuditSummary("logs", res)
+	return findings, auditSummary
+}
+
+func (s *Server) evaluateLiveRuntimeEvents(
+	ctx context.Context,
+	workspaceID string,
+	host models.Host,
+	events []models.RuntimeEvent,
+	policy *models.Policy,
+	now time.Time,
+) ([]models.Finding, map[string][]models.Finding, detection.LiveBatchResult) {
+	if len(events) == 0 {
+		return nil, nil, detection.LiveBatchResult{}
+	}
+	engine := s.liveDetectionEngineForWorkspace(ctx, workspaceID)
+	if engine == nil || engine.WorkspaceRuleCount(workspaceID) == 0 {
+		return nil, nil, detection.LiveBatchResult{}
+	}
+
+	evalEvents := events
+	if policy != nil && len(policy.RuntimeAllowlist) > 0 {
+		filtered := make([]models.RuntimeEvent, 0, len(events))
+		for i := range events {
+			ev := events[i]
+			if ebpf.MatchesAllowlist(&ev, policy.RuntimeAllowlist) {
+				continue
+			}
+			filtered = append(filtered, ev)
+		}
+		evalEvents = filtered
+	}
+	if len(evalEvents) == 0 {
+		return nil, nil, detection.LiveBatchResult{}
+	}
+
+	evalCtx, cancel := context.WithTimeout(ctx, liveDetectionBatchTimeout)
+	defer cancel()
+	res := engine.EvaluateRuntimeBatch(evalCtx, workspaceID, evalEvents)
+	findings, byEvent := liveRuntimeMatchesToFindings(workspaceID, host, evalEvents, res.Matches, now)
+	return findings, byEvent, res
+}
+
+func canonicalCustomRuleID(ruleID string) string {
+	trimmed := strings.TrimSpace(ruleID)
+	if strings.HasPrefix(trimmed, "custom:") {
+		return trimmed
+	}
+	return "custom:" + trimmed
+}
+
+func liveFindingCategory(match detection.LiveEventMatch) models.FindingCategory {
+	if match.Source == detection.SourceRuntime {
+		return models.CategoryRuntime
+	}
+	return models.CategoryLogs
+}
+
+func liveFindingTitle(match detection.LiveEventMatch, canonicalRuleID string) string {
+	title := strings.TrimSpace(secret.ScrubSecrets(match.Title))
+	if title == "" {
+		title = canonicalRuleID
+	}
+	return truncateRuntimeBytes(title, maxLiveFindingTitleBytes)
+}
+
+func liveFindingDescription(match detection.LiveEventMatch, canonicalRuleID string) string {
+	desc := strings.TrimSpace(secret.ScrubSecrets(match.Description))
+	if desc == "" {
+		desc = fmt.Sprintf("Custom live detection rule %s matched telemetry.", canonicalRuleID)
+	}
+	if summary := strings.TrimSpace(secret.ScrubSecrets(match.RedactedSummary)); summary != "" {
+		desc += " Matched summary: " + summary
+	}
+	return truncateRuntimeField(secret.ScrubSecrets(desc))
+}
+
+func appendUniqueEventID(ids []string, eventID string) []string {
+	if eventID == "" || len(ids) >= maxLiveEvidenceEventIDs {
+		return ids
+	}
+	for _, existing := range ids {
+		if existing == eventID {
+			return ids
+		}
+	}
+	return append(ids, eventID)
+}
+
+func liveLogMatchesToFindings(
+	workspaceID string,
+	host models.Host,
+	events []models.SecurityLogEvent,
+	matches []detection.LiveEventMatch,
+	now time.Time,
+) []models.Finding {
+	if len(matches) == 0 {
+		return nil
+	}
+	type aggregated struct {
+		finding  models.Finding
+		count    int
+		eventIDs []string
+	}
+	order := make([]string, 0, len(matches))
+	byFP := make(map[string]*aggregated, len(matches))
+
+	for _, m := range matches {
+		if m.EventIndex < 0 || m.EventIndex >= len(events) {
+			continue
+		}
+		ev := events[m.EventIndex]
+		eventID := truncateRuntimeBytes(secret.ScrubSecrets(strings.TrimSpace(m.EventID)), maxRuntimeShortBytes)
+		canonicalRuleID := canonicalCustomRuleID(m.RuleID)
+		category := liveFindingCategory(m)
+		fp := analyzer.Fingerprint(workspaceID, host.ID, canonicalRuleID, string(category))
+
+		if agg, exists := byFP[fp]; exists {
+			agg.count++
+			agg.eventIDs = appendUniqueEventID(agg.eventIDs, eventID)
+			agg.finding.Evidence["match_count"] = agg.count
+			agg.finding.Evidence["event_ids"] = agg.eventIDs
+			continue
+		}
+
+		severity := m.Severity
+		if severity == "" {
+			severity = models.SeverityMedium
+		}
+		canonicalSrc := detection.CanonicalizeSource(ev.Source)
+		service := strings.TrimSpace(secret.ScrubSecrets(ev.Process))
+		if service == "" {
+			service = canonicalSrc
+		}
+		service = truncateRuntimeBytes(service, maxRuntimeShortBytes)
+
+		eventIDs := appendUniqueEventID(nil, eventID)
+		evidence := map[string]any{
+			"rule_id":        canonicalRuleID,
+			"custom_rule_id": m.RuleID,
+			"rule_source":    string(m.Source),
+			"source":         canonicalSrc,
+			"event_id":       eventID,
+			"event_ids":      eventIDs,
+			"match_count":    1,
+		}
+		if m.RedactedSummary != "" {
+			evidence["summary"] = m.RedactedSummary
+		}
+		if m.Category != "" {
+			evidence["rule_category"] = m.Category
+		}
+		if len(m.MITREAttack) > 0 {
+			evidence["mitre_attack"] = append([]string(nil), m.MITREAttack...)
+			evidence["mitre_technique"] = m.MITREAttack[0]
+		}
+		if !m.Timestamp.IsZero() {
+			evidence["event_timestamp"] = m.Timestamp.UTC().Format(time.RFC3339Nano)
+		}
+		if ev.Category != "" {
+			evidence["event_category"] = ev.Category
+		}
+		if ev.SrcIP != "" {
+			evidence["src_ip"] = ev.SrcIP
+		}
+		if ev.Actor != "" {
+			evidence["actor"] = ev.Actor
+		}
+		if ev.Process != "" {
+			evidence["process"] = ev.Process
+		}
+		scrubEvidenceSecrets(evidence)
+		boundRuntimeEvidence(evidence)
+
+		finding := models.Finding{
+			ID:          id.New("fnd"),
+			WorkspaceID: workspaceID,
+			HostID:      host.ID,
+			Hostname:    host.Hostname,
+			SnapshotID:  host.LatestSnapshotID,
+			Fingerprint: fp,
+			RuleID:      canonicalRuleID,
+			Category:    category,
+			Severity:    severity,
+			Status:      models.FindingStatusOpen,
+			Title:       liveFindingTitle(m, canonicalRuleID),
+			Description: liveFindingDescription(m, canonicalRuleID),
+			Evidence:    evidence,
+			Remediation: "Investigate the matching telemetry and review the custom detection rule configuration.",
+			Controls:    analyzer.ControlsForRule(canonicalRuleID, string(category)),
+			Service:     service,
+			FirstSeenAt: now,
+			LastSeenAt:  now,
+		}
+		order = append(order, fp)
+		byFP[fp] = &aggregated{finding: finding, count: 1, eventIDs: eventIDs}
+	}
+
+	out := make([]models.Finding, 0, len(order))
+	for _, fp := range order {
+		out = append(out, byFP[fp].finding)
+	}
+	return out
+}
+
+func liveRuntimeMatchesToFindings(
+	workspaceID string,
+	host models.Host,
+	events []models.RuntimeEvent,
+	matches []detection.LiveEventMatch,
+	now time.Time,
+) ([]models.Finding, map[string][]models.Finding) {
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	type aggregated struct {
+		finding      models.Finding
+		count        int
+		eventIDs     []string
+		ownerEventID string
+	}
+	order := make([]string, 0, len(matches))
+	byFP := make(map[string]*aggregated, len(matches))
+
+	for _, m := range matches {
+		if m.EventIndex < 0 || m.EventIndex >= len(events) {
+			continue
+		}
+		evtCopy := events[m.EventIndex]
+		ebpf.RedactRuntimeEvent(&evtCopy)
+		truncateRuntimeEventFields(&evtCopy)
+
+		eventID := truncateRuntimeBytes(secret.ScrubSecrets(strings.TrimSpace(m.EventID)), maxRuntimeShortBytes)
+		canonicalRuleID := canonicalCustomRuleID(m.RuleID)
+		category := liveFindingCategory(m)
+		fp := analyzer.Fingerprint(workspaceID, host.ID, canonicalRuleID, string(category))
+
+		if agg, exists := byFP[fp]; exists {
+			agg.count++
+			agg.eventIDs = appendUniqueEventID(agg.eventIDs, eventID)
+			agg.finding.Evidence["match_count"] = agg.count
+			agg.finding.Evidence["event_ids"] = agg.eventIDs
+			continue
+		}
+
+		severity := m.Severity
+		if severity == "" {
+			severity = models.SeverityMedium
+		}
+		eventIDs := appendUniqueEventID(nil, eventID)
+		evidence := map[string]any{
+			"rule_id":        canonicalRuleID,
+			"custom_rule_id": m.RuleID,
+			"rule_source":    string(m.Source),
+			"source":         "ebpf",
+			"event_id":       eventID,
+			"event_ids":      eventIDs,
+			"match_count":    1,
+			"kind":           evtCopy.Kind,
+			"uid":            evtCopy.UID,
+			"sensor_mode":    evtCopy.SensorMode,
+		}
+		if m.RedactedSummary != "" {
+			evidence["summary"] = m.RedactedSummary
+		}
+		if m.Category != "" {
+			evidence["rule_category"] = m.Category
+		}
+		if len(m.MITREAttack) > 0 {
+			evidence["mitre_attack"] = append([]string(nil), m.MITREAttack...)
+			evidence["mitre_technique"] = m.MITREAttack[0]
+		}
+		if !m.Timestamp.IsZero() {
+			evidence["event_timestamp"] = m.Timestamp.UTC().Format(time.RFC3339Nano)
+		}
+		if evtCopy.PID != 0 {
+			evidence["pid"] = evtCopy.PID
+		}
+		if evtCopy.PPID != 0 {
+			evidence["ppid"] = evtCopy.PPID
+		}
+		if evtCopy.Comm != "" {
+			evidence["comm"] = evtCopy.Comm
+		}
+		if evtCopy.Exe != "" {
+			evidence["exe"] = evtCopy.Exe
+		}
+		if evtCopy.Args != "" {
+			evidence["args"] = evtCopy.Args
+		}
+		if evtCopy.FilePath != "" {
+			evidence["file_path"] = evtCopy.FilePath
+		}
+		if evtCopy.DestIP != "" {
+			evidence["dest_ip"] = evtCopy.DestIP
+		}
+		if evtCopy.DestPort != 0 {
+			evidence["dest_port"] = int(evtCopy.DestPort)
+		}
+		if evtCopy.ContainerID != "" {
+			evidence["container_id"] = evtCopy.ContainerID
+		}
+		if evtCopy.PodName != "" {
+			evidence["pod_name"] = evtCopy.PodName
+		}
+		if evtCopy.PodNamespace != "" {
+			evidence["pod_namespace"] = evtCopy.PodNamespace
+		}
+		if evtCopy.ContainerName != "" {
+			evidence["container_name"] = evtCopy.ContainerName
+		}
+		if evtCopy.ImageDigest != "" {
+			evidence["image_digest"] = evtCopy.ImageDigest
+		}
+		scrubEvidenceSecrets(evidence)
+		boundRuntimeEvidence(evidence)
+
+		service := truncateRuntimeBytes(strings.TrimSpace(secret.ScrubSecrets(evtCopy.Comm)), maxRuntimeShortBytes)
+		finding := models.Finding{
+			ID:          id.New("fnd"),
+			WorkspaceID: workspaceID,
+			HostID:      host.ID,
+			Hostname:    host.Hostname,
+			SnapshotID:  host.LatestSnapshotID,
+			Fingerprint: fp,
+			RuleID:      canonicalRuleID,
+			Category:    category,
+			Severity:    severity,
+			Status:      models.FindingStatusOpen,
+			Title:       liveFindingTitle(m, canonicalRuleID),
+			Description: liveFindingDescription(m, canonicalRuleID),
+			Evidence:    evidence,
+			Remediation: "Investigate the matching telemetry and review the custom detection rule configuration.",
+			Controls:    analyzer.ControlsForRule(canonicalRuleID, string(category)),
+			Service:     service,
+			Port:        int(evtCopy.DestPort),
+			FirstSeenAt: now,
+			LastSeenAt:  now,
+		}
+		order = append(order, fp)
+		byFP[fp] = &aggregated{finding: finding, count: 1, eventIDs: eventIDs, ownerEventID: events[m.EventIndex].ID}
+	}
+
+	out := make([]models.Finding, 0, len(order))
+	byEvent := make(map[string][]models.Finding, len(order))
+	for _, fp := range order {
+		agg := byFP[fp]
+		out = append(out, agg.finding)
+		if agg.ownerEventID != "" {
+			byEvent[agg.ownerEventID] = append(byEvent[agg.ownerEventID], agg.finding)
+		}
+	}
+	return out, byEvent
+}
+
+func formatAuditRuleCounts(matches []detection.LiveEventMatch) string {
+	if len(matches) == 0 {
+		return ""
+	}
+	counts := make(map[string]int)
+	for _, m := range matches {
+		counts[m.RuleID]++
+	}
+	ids := make([]string, 0, len(counts))
+	for ruleID := range counts {
+		ids = append(ids, ruleID)
+	}
+	sort.Strings(ids)
+	extra := 0
+	if len(ids) > maxLiveAuditRuleIDs {
+		extra = len(ids) - maxLiveAuditRuleIDs
+		ids = ids[:maxLiveAuditRuleIDs]
+	}
+	parts := make([]string, 0, len(ids)+1)
+	for _, ruleID := range ids {
+		parts = append(parts, fmt.Sprintf("%s:%d", ruleID, counts[ruleID]))
+	}
+	if extra > 0 {
+		parts = append(parts, fmt.Sprintf("+%d_more", extra))
+	}
+	return strings.Join(parts, ",")
+}
+
+func buildLiveDetectionAuditSummary(stream string, res detection.LiveBatchResult) *liveDetectionAuditSummary {
+	if len(res.Matches) == 0 && len(res.ShadowMatches) == 0 && !res.Truncated {
+		return nil
+	}
+	outcome := "matched"
+	if res.Truncated {
+		outcome = "truncated"
+	} else if len(res.Matches) == 0 && len(res.ShadowMatches) > 0 {
+		outcome = "shadow"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "live custom detection evaluated %d %s event(s) active=%d shadow=%d", res.EvaluatedEvents, stream, len(res.Matches), len(res.ShadowMatches))
+	if activeList := formatAuditRuleCounts(res.Matches); activeList != "" {
+		b.WriteString(" rules=")
+		b.WriteString(activeList)
+	}
+	if shadowList := formatAuditRuleCounts(res.ShadowMatches); shadowList != "" {
+		b.WriteString(" shadow_rules=")
+		b.WriteString(shadowList)
+	}
+	if res.Truncated {
+		reason := res.TruncatedReason
+		if reason == "" {
+			reason = "budget"
+		}
+		b.WriteString(" truncated=")
+		b.WriteString(reason)
+	}
+	msg := truncateRuntimeBytes(secret.ScrubSecrets(b.String()), maxLiveAuditMessageBytes)
+	return &liveDetectionAuditSummary{
+		outcome: outcome,
+		message: msg,
+	}
+}
+
+func mergeCustomLiveFindings(findings []models.Finding) []models.Finding {
+	if len(findings) <= 1 {
+		return findings
+	}
+	out := make([]models.Finding, 0, len(findings))
+	customIdx := make(map[string]int)
+	for _, f := range findings {
+		if !strings.HasPrefix(f.RuleID, "custom:") || f.Fingerprint == "" {
+			out = append(out, f)
+			continue
+		}
+		idx, exists := customIdx[f.Fingerprint]
+		if !exists {
+			cp := f
+			if f.Evidence != nil {
+				ev := make(map[string]any, len(f.Evidence))
+				for k, v := range f.Evidence {
+					ev[k] = v
+				}
+				if ids := evidenceStringSlice(f.Evidence["event_ids"]); len(ids) > 0 {
+					ev["event_ids"] = ids
+				}
+				cp.Evidence = ev
+			}
+			customIdx[f.Fingerprint] = len(out)
+			out = append(out, cp)
+			continue
+		}
+		dst := &out[idx]
+		if dst.Evidence == nil {
+			dst.Evidence = make(map[string]any)
+		}
+		prevCount := evidenceInt(dst.Evidence["match_count"])
+		if prevCount <= 0 {
+			prevCount = 1
+		}
+		addCount := evidenceInt(f.Evidence["match_count"])
+		if addCount <= 0 {
+			addCount = 1
+		}
+		dst.Evidence["match_count"] = prevCount + addCount
+		ids := evidenceStringSlice(dst.Evidence["event_ids"])
+		if evID, _ := dst.Evidence["event_id"].(string); evID != "" {
+			ids = appendUniqueEventID(ids, evID)
+		}
+		for _, id := range evidenceStringSlice(f.Evidence["event_ids"]) {
+			ids = appendUniqueEventID(ids, id)
+		}
+		if evID, _ := f.Evidence["event_id"].(string); evID != "" {
+			ids = appendUniqueEventID(ids, evID)
+		}
+		if len(ids) > 0 {
+			dst.Evidence["event_ids"] = ids
+		}
+	}
+	return out
+}
+
+func evidenceStringSlice(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		return append([]string(nil), s...)
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok && str != "" {
+				out = append(out, str)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func buildMergedLiveRuntimeAuditSummary(fresh detection.LiveBatchResult, replayed []models.Finding, replayedEventCount int) *liveDetectionAuditSummary {
+	combined := fresh
+	if len(fresh.Matches) > 0 {
+		combined.Matches = append([]detection.LiveEventMatch(nil), fresh.Matches...)
+	}
+	hasReplayed := false
+	for _, f := range replayed {
+		if !strings.HasPrefix(f.RuleID, "custom:") {
+			continue
+		}
+		hasReplayed = true
+		ruleID, _ := f.Evidence["custom_rule_id"].(string)
+		if ruleID == "" {
+			ruleID = strings.TrimPrefix(f.RuleID, "custom:")
+		}
+		count := evidenceInt(f.Evidence["match_count"])
+		if count <= 0 {
+			count = 1
+		}
+		for range count {
+			combined.Matches = append(combined.Matches, detection.LiveEventMatch{
+				RuleMatch: detection.RuleMatch{RuleID: ruleID},
+			})
+		}
+	}
+	if hasReplayed && replayedEventCount > 0 {
+		combined.EvaluatedEvents += replayedEventCount
+	}
+	return buildLiveDetectionAuditSummary("runtime", combined)
+}
+
+func (s *Server) recordLiveDetectionAudit(ctx context.Context, workspaceID string, p *auth.Principal, hostID string, summary *liveDetectionAuditSummary) {
+	if s == nil || summary == nil {
+		return
+	}
+	s.recordAudit(ctx, workspaceID, p, "detection.live.evaluate", "host", hostID, summary.outcome, summary.message)
 }
