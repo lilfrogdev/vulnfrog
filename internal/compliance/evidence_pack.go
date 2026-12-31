@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/ecdsa"
-	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding"
 	"encoding/base64"
 	"encoding/hex"
@@ -28,13 +28,14 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
 const (
 	EvidencePackSchema          = "vulnfrog.evidence_pack.v1"
 	EvidencePackSigSchema       = "vulnfrog.evidence_pack_sig.v1"
-	EvidencePackSignatureAlg    = "ECDSA-P256-SHA256-DER"
+	EvidencePackSignatureAlg    = proof.SignatureAlg
 	EvidencePackDomainSeparator = "vulnfrog.evidence_pack.v1\x00"
 
 	VerifyModeSignedAndVerified = "signed_and_verified"
@@ -433,7 +434,10 @@ func resolveEvidencePackSigningKey(key *ecdsa.PrivateKey, keyPEM []byte) (*ecdsa
 	}
 	priv := key
 	if priv == nil && len(keyPEM) > 0 {
-		parsed, err := keymaterial.ParsePrivateKeyPEM(keyPEM, "evidence pack signing", maxEvidencePackKeyPEMBytes)
+		if len(keyPEM) > maxEvidencePackKeyPEMBytes {
+			return nil, "", fmt.Errorf("evidence pack signing private key exceeds %d bytes", maxEvidencePackKeyPEMBytes)
+		}
+		parsed, err := proof.ParsePrivateKeyPEM(keyPEM)
 		if err != nil {
 			return nil, "", err
 		}
@@ -442,10 +446,10 @@ func resolveEvidencePackSigningKey(key *ecdsa.PrivateKey, keyPEM []byte) (*ecdsa
 	if priv == nil {
 		return nil, "", nil
 	}
-	if err := keymaterial.ValidatePrivateKey(priv, "evidence pack signing"); err != nil {
+	if err := proof.ValidatePrivateKey(priv); err != nil {
 		return nil, "", err
 	}
-	keyID, err := keymaterial.KeyID(&priv.PublicKey, "evidence pack signing")
+	keyID, err := proof.KeyID(&priv.PublicKey)
 	if err != nil {
 		return nil, "", err
 	}
@@ -504,20 +508,16 @@ func emitEvidencePack(files map[string][]byte, manifest EvidencePackManifest, pr
 
 	if priv != nil {
 		manifestDigest := sha256.Sum256(manifestJSON)
-		signingInput := make([]byte, 0, len(EvidencePackDomainSeparator)+len(manifestDigest))
-		signingInput = append(signingInput, EvidencePackDomainSeparator...)
-		signingInput = append(signingInput, manifestDigest[:]...)
-		signingDigest := sha256.Sum256(signingInput)
-		sigDER, err := ecdsa.SignASN1(rand.Reader, priv, signingDigest[:])
+		envelope, err := proof.SignDigest(EvidencePackDomainSeparator, EvidencePackSigSchema, manifestDigest, priv)
 		if err != nil {
 			return nil, EvidencePackManifest{}, fmt.Errorf("sign evidence pack manifest: %w", err)
 		}
 		sig := EvidencePackSignature{
-			Algorithm:      EvidencePackSignatureAlg,
-			ManifestSHA256: hex.EncodeToString(manifestDigest[:]),
-			Schema:         EvidencePackSigSchema,
-			SignatureB64:   base64.StdEncoding.EncodeToString(sigDER),
-			SigningKeyID:   keyID,
+			Algorithm:      envelope.Algorithm,
+			ManifestSHA256: envelope.PayloadDigestHex,
+			Schema:         envelope.Schema,
+			SignatureB64:   envelope.SignatureB64,
+			SigningKeyID:   envelope.SigningKeyID,
 		}
 		sigJSON, err := marshalCanonicalJSONBounded(sig, maxEvidencePackSigBytes)
 		if err != nil {
@@ -591,10 +591,13 @@ func emitEvidencePack(files map[string][]byte, manifest EvidencePackManifest, pr
 }
 
 func ResignEvidencePackArchive(archiveBytes []byte, privKey *ecdsa.PrivateKey, sourceVerifyOpts EvidencePackVerifyOptions) ([]byte, EvidencePackManifest, error) {
-	if err := keymaterial.ValidatePrivateKey(privKey, "evidence pack re-signing"); err != nil {
+	if privKey == nil {
+		return nil, EvidencePackManifest{}, errors.New("evidence pack re-signing private key is nil")
+	}
+	if err := proof.ValidatePrivateKey(privKey); err != nil {
 		return nil, EvidencePackManifest{}, err
 	}
-	keyID, err := keymaterial.KeyID(&privKey.PublicKey, "evidence pack re-signing")
+	keyID, err := proof.KeyID(&privKey.PublicKey)
 	if err != nil {
 		return nil, EvidencePackManifest{}, err
 	}
@@ -687,17 +690,20 @@ func verifyEvidencePackReaderDetailed(r io.Reader, opts EvidencePackVerifyOption
 	var pub *ecdsa.PublicKey
 	if opts.PubKey != nil && !opts.PubKeySupplied && len(opts.PubKeyPEM) == 0 {
 		pub = opts.PubKey
-		if err := keymaterial.ValidatePublicKey(pub, "evidence pack verification"); err != nil {
+		if err := proof.ValidatePublicKey(pub); err != nil {
 			return fail(err.Error())
 		}
 	} else {
-		parsedPub, err := keymaterial.ParsePublicKeyPEM(opts.PubKeyPEM, "evidence pack verification", maxEvidencePackKeyPEMBytes)
+		if len(opts.PubKeyPEM) > maxEvidencePackKeyPEMBytes {
+			return fail(fmt.Sprintf("evidence pack verification public key exceeds %d bytes", maxEvidencePackKeyPEMBytes))
+		}
+		parsedPub, err := proof.ParsePublicKeyPEM(opts.PubKeyPEM)
 		if err != nil {
 			return fail(err.Error())
 		}
 		pub = parsedPub
 	}
-	pubKeyID, err := keymaterial.KeyID(pub, "evidence pack verification")
+	pubKeyID, err := proof.KeyID(pub)
 	if err != nil {
 		return fail(err.Error())
 	}
@@ -707,34 +713,22 @@ func verifyEvidencePackReaderDetailed(r io.Reader, opts EvidencePackVerifyOption
 	if parsed.sig == nil {
 		return fail("signed evidence pack is missing manifest.sig")
 	}
-	if parsed.sig.Schema != EvidencePackSigSchema {
-		return fail("evidence pack signature schema mismatch")
-	}
-	if parsed.sig.Algorithm != EvidencePackSignatureAlg {
-		return fail("evidence pack signature algorithm mismatch")
-	}
 	actualManifestSHA := hex.EncodeToString(parsed.manifestSHA256[:])
-	if parsed.sig.ManifestSHA256 != actualManifestSHA {
+	if subtle.ConstantTimeCompare([]byte(parsed.sig.ManifestSHA256), []byte(actualManifestSHA)) != 1 {
 		return fail("evidence pack signature manifest digest mismatch")
 	}
-	if parsed.sig.SigningKeyID != pubKeyID {
-		return fail("evidence pack signature signing key id does not match public key")
-	}
-	if parsed.manifest.SigningKeyID != pubKeyID {
+	if subtle.ConstantTimeCompare([]byte(parsed.manifest.SigningKeyID), []byte(pubKeyID)) != 1 {
 		return fail("evidence pack manifest signing key id does not match public key")
 	}
-	signingInput := make([]byte, 0, len(EvidencePackDomainSeparator)+len(parsed.manifestSHA256))
-	signingInput = append(signingInput, EvidencePackDomainSeparator...)
-	signingInput = append(signingInput, parsed.manifestSHA256[:]...)
-	signingDigest := sha256.Sum256(signingInput)
-	if !ecdsa.VerifyASN1(pub, signingDigest[:], parsed.sigDER) {
-		return fail("evidence pack signature verification failed")
+	verifiedKeyID, err := proof.VerifyDigest(EvidencePackDomainSeparator, EvidencePackSigSchema, parsed.sig.Schema, parsed.sig.Algorithm, parsed.sig.SigningKeyID, parsed.sig.SignatureB64, parsed.manifestSHA256, pub)
+	if err != nil {
+		return fail("evidence pack " + err.Error())
 	}
 	result.Valid = true
 	result.Signed = true
 	result.SignatureVerified = true
 	result.VerificationMode = VerifyModeSignedAndVerified
-	result.SigningKeyID = pubKeyID
+	result.SigningKeyID = verifiedKeyID
 	result.Errors = nil
 	return result, parsed, nil
 }
@@ -1668,21 +1662,9 @@ func decodeStrictEvidenceSignature(raw []byte) (EvidencePackSignature, []byte, e
 	if !isLowerHex64(sig.SigningKeyID) {
 		return sig, nil, errors.New("evidence pack signature signing_key_id must be 64 lowercase hex")
 	}
-	if sig.SignatureB64 == "" {
-		return sig, nil, errors.New("evidence pack signature is empty")
-	}
-	if strings.ContainsAny(sig.SignatureB64, " \t\r\n") {
-		return sig, nil, errors.New("evidence pack signature contains whitespace")
-	}
-	der, err := base64.StdEncoding.Strict().DecodeString(sig.SignatureB64)
+	der, err := proof.DecodeCanonicalSignatureB64(sig.SignatureB64)
 	if err != nil {
-		return sig, nil, fmt.Errorf("decode evidence pack signature: %w", err)
-	}
-	if len(der) == 0 {
-		return sig, nil, errors.New("evidence pack signature is empty")
-	}
-	if base64.StdEncoding.EncodeToString(der) != sig.SignatureB64 {
-		return sig, nil, errors.New("evidence pack signature base64 is not canonical")
+		return sig, nil, fmt.Errorf("evidence pack %s", err.Error())
 	}
 	return sig, der, nil
 }

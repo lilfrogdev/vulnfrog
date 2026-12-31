@@ -291,10 +291,7 @@ func CanonicalizePayload(p Payload) (Payload, []byte, [32]byte, error) {
 }
 
 func SigningDigest(canonicalPayload []byte) [32]byte {
-	buf := make([]byte, 0, len(DomainSeparator)+len(canonicalPayload))
-	buf = append(buf, DomainSeparator...)
-	buf = append(buf, canonicalPayload...)
-	return sha256.Sum256(buf)
+	return DigestSigningInput(DomainSeparator, canonicalPayload)
 }
 
 func Sign(p Payload, priv *ecdsa.PrivateKey) (*SignedProof, error) {
@@ -443,21 +440,9 @@ func VerifyEnvelopeDetailed(env OfflineEnvelope, pub *ecdsa.PublicKey, checkpoin
 	if subtle.ConstantTimeCompare([]byte(env.SigningKeyID), []byte(expectedKeyID)) != 1 {
 		return nil, errors.New("proof signing_key_id does not match public key")
 	}
-	if env.SignatureB64 == "" {
-		return nil, errors.New("proof signature is empty")
-	}
-	if strings.ContainsAny(env.SignatureB64, " \t\r\n") {
-		return nil, errors.New("proof signature contains whitespace")
-	}
-	sigDER, err := base64.StdEncoding.Strict().DecodeString(env.SignatureB64)
+	sigDER, err := DecodeCanonicalSignatureB64(env.SignatureB64)
 	if err != nil {
-		return nil, fmt.Errorf("decode proof signature: %w", err)
-	}
-	if len(sigDER) == 0 {
-		return nil, errors.New("proof signature is empty")
-	}
-	if base64.StdEncoding.EncodeToString(sigDER) != env.SignatureB64 {
-		return nil, errors.New("proof signature base64 is not canonical")
+		return nil, fmt.Errorf("proof %s", err.Error())
 	}
 	payload, hash, err := Verify([]byte(env.PayloadJSON), sigDER, pub)
 	if err != nil {

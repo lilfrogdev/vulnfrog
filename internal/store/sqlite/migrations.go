@@ -1204,6 +1204,7 @@ var migrations = []migration{
 	migrationDelegation,
 	migrationDecoys,
 	migrationHACoordination,
+	migrationHAFencing,
 }
 
 func backfillHostTagsTx(ctx context.Context, tx sqlTxConn) error {

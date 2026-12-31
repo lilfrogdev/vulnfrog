@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,7 +25,7 @@ var sqliteTestTemplate = testdb.NewTemplate(func(path string) (io.Closer, error)
 	return Open(path)
 })
 
-const expectedSchemaVersion = 31
+const expectedSchemaVersion = 32
 
 func newFreshTestStore(t *testing.T) *SQLiteStore {
 	t.Helper()
@@ -2495,6 +2496,62 @@ func TestPruneExpiredHistory(t *testing.T) {
 	}
 }
 
+func TestMigrationV32HAFencingFromV31(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "fencing.db")
+	raw := openLegacyEnterpriseDB(t, path, 31)
+	_, err := raw.Exec(`
+		INSERT INTO workspaces(id, name, created_at) VALUES ('ws', 'Upgrade', CURRENT_TIMESTAMP);
+		INSERT INTO hosts(id, workspace_id, hostname, created_at) VALUES ('h', 'ws', 'host', CURRENT_TIMESTAMP);
+		INSERT INTO analysis_jobs(id, workspace_id, host_id, snapshot_id, host_revision, status, attempts, created_at, updated_at)
+			VALUES ('job', 'ws', 'h', 'snap', 3, 'running', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+		INSERT INTO governance_chain_meta(workspace_id, chain_enabled_at_ms, pruned_before_ms, pruned_through_seq, pruned_at_ms, updated_at)
+			VALUES ('ws', 10, 20, 2, 30, CURRENT_TIMESTAMP)`)
+	if closeErr := raw.Close(); err != nil || closeErr != nil {
+		t.Fatalf("seed v31: %v, close: %v", err, closeErr)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var version, jobs, meta, leases, indexes int
+	err = s.db.QueryRow(`SELECT (SELECT MAX(version) FROM schema_migrations),
+		(SELECT COUNT(*) FROM analysis_jobs WHERE id = 'job' AND snapshot_id = 'snap' AND host_revision = 3
+			AND status = 'running' AND attempts = 1 AND lease_token = ''),
+		(SELECT COUNT(*) FROM governance_chain_meta WHERE workspace_id = 'ws' AND chain_enabled_at_ms = 10
+			AND pruned_before_ms = 20 AND pruned_through_seq = 2 AND pruned_at_ms = 30 AND prune_token = ''),
+		(SELECT COUNT(*) FROM governance_prune_leases),
+		(SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_governance_prune_leases_started')`).
+		Scan(&version, &jobs, &meta, &leases, &indexes)
+	if err != nil || version != expectedSchemaVersion || jobs != 1 || meta != 1 || leases != 0 || indexes != 1 {
+		t.Fatalf("v%d jobs=%d meta=%d leases=%d indexes=%d err=%v", version, jobs, meta, leases, indexes, err)
+	}
+	ctx := t.Context()
+	now := time.Now().UTC()
+	job, err := s.LeaseAnalysisJob(ctx, now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := s.BeginGovernancePrune(ctx, "ws", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM schema_migrations WHERE version = 32`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migrate(ctx); err != nil {
+		t.Fatalf("repeat migration: %v", err)
+	}
+	if got, err := s.GetHostAnalysisJob(ctx, "ws", "h"); err != nil || got.LeaseToken != job.LeaseToken || got.LeaseToken == "" {
+		t.Fatalf("repeated migration lost analysis lease: %v", err)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM governance_prune_leases WHERE workspace_id = 'ws' AND prune_token = ?`,
+		token).Scan(&leases); err != nil || leases != 1 {
+		t.Fatalf("repeated migration lost prune lease: %d, %v", leases, err)
+	}
+}
+
 func TestMigrationV12HostRevisionAndAnalysisJobs(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -2961,7 +3018,7 @@ func TestAnalysisJobLeaseBackoffAndRecovery(t *testing.T) {
 		t.Fatalf("early rele lease error = %v, want ErrNotFound", err)
 	}
 
-	if err := s.FailAnalysisJob(ctx, job.ID, snapID, "collector boom", 60*time.Second, t0.Add(10*time.Second)); err != nil {
+	if err := s.FailAnalysisJob(ctx, job.ID, snapID, leased.LeaseToken, "collector boom", 60*time.Second, t0.Add(10*time.Second)); err != nil {
 		t.Fatalf("fail job: %v", err)
 	}
 	backoff, err := s.GetHostAnalysisJob(ctx, ws, "host_lease")
@@ -2979,14 +3036,14 @@ func TestAnalysisJobLeaseBackoffAndRecovery(t *testing.T) {
 	if err != nil || leased.Attempts != 2 {
 		t.Fatalf("second lease = %+v, %v", leased, err)
 	}
-	if err := s.FailAnalysisJob(ctx, job.ID, snapID, "still failing", time.Minute, t0.Add(80*time.Second)); err != nil {
+	if err := s.FailAnalysisJob(ctx, job.ID, snapID, leased.LeaseToken, "still failing", time.Minute, t0.Add(80*time.Second)); err != nil {
 		t.Fatalf("second fail: %v", err)
 	}
 	leased, err = s.LeaseAnalysisJob(ctx, t0.Add(3*time.Minute), 30*time.Second)
 	if err != nil || leased.Attempts != 3 {
 		t.Fatalf("third lease = %+v, %v", leased, err)
 	}
-	if err := s.FailAnalysisJob(ctx, job.ID, snapID, "fatal", time.Minute, t0.Add(3*time.Minute)); err != nil {
+	if err := s.FailAnalysisJob(ctx, job.ID, snapID, leased.LeaseToken, "fatal", time.Minute, t0.Add(3*time.Minute)); err != nil {
 		t.Fatalf("third fail: %v", err)
 	}
 	failed, err := s.GetHostAnalysisJob(ctx, ws, "host_lease")
@@ -3021,7 +3078,7 @@ func TestAnalysisJobLeaseBackoffAndRecovery(t *testing.T) {
 	if err != nil || released.Attempts != 2 {
 		t.Fatalf("released-job lease = %+v, %v", released, err)
 	}
-	if err := s.ReleaseAnalysisJob(ctx, released.ID, released.SnapshotID, recoverAt.Add(30*time.Second)); err != nil {
+	if err := s.ReleaseAnalysisJob(ctx, released.ID, released.SnapshotID, released.LeaseToken, recoverAt.Add(30*time.Second)); err != nil {
 		t.Fatalf("release job: %v", err)
 	}
 	released, err = s.GetHostAnalysisJob(ctx, ws, "host_recover")
@@ -3043,6 +3100,138 @@ func TestAnalysisJobLeaseBackoffAndRecovery(t *testing.T) {
 	count, err = s.CountPendingAnalysisJobs(ctx, ws, []string{})
 	if err != nil || count != 0 {
 		t.Fatalf("pending count for empty host list = %d, %v; want 0", count, err)
+	}
+}
+
+func TestLeaseAnalysisJobTokenFencing(t *testing.T) {
+	t.Parallel()
+	ctx, s := t.Context(), newTestStore(t)
+	now := ts(2026, 7, 5, 9, 0, 0)
+	job := acceptJobForTest(t, s, models.DefaultWorkspaceID, "host_fence", "snap_fence", now)
+	lease := func(at time.Time) *models.AnalysisJob {
+		t.Helper()
+		j, err := s.LeaseAnalysisJob(ctx, at, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := hex.DecodeString(j.LeaseToken)
+		if err != nil || len(b) != 16 || j.LeaseToken != hex.EncodeToString(b) || j.ID != job.ID || j.SnapshotID != job.SnapshotID {
+			t.Fatalf("invalid lease for %s: %v", job.ID, err)
+		}
+		raw, err := json.Marshal(j)
+		if err != nil || strings.Contains(string(raw), j.LeaseToken) || strings.Contains(string(raw), "LeaseToken") || strings.Contains(string(raw), "lease_token") {
+			t.Fatalf("lease token exposed in job JSON or marshal failed: %v", err)
+		}
+		return j
+	}
+	assertRunning := func(want *models.AnalysisJob) {
+		t.Helper()
+		got, err := s.GetHostAnalysisJob(ctx, job.WorkspaceID, job.HostID)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("active lease changed: %+v, %v", got, err)
+		}
+	}
+	old := lease(now)
+	current := lease(*old.LeaseUntil)
+	if old.LeaseToken == current.LeaseToken || current.Attempts != 2 {
+		t.Fatal("reclaim did not rotate the lease")
+	}
+	at := current.UpdatedAt.Add(time.Second)
+	for _, token := range []string{"", "wrong", old.LeaseToken} {
+		if err := s.CompleteAnalysisJob(ctx, job.ID, job.SnapshotID, token, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FailAnalysisJob(ctx, job.ID, job.SnapshotID, token, "stale", time.Hour, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReleaseAnalysisJob(ctx, job.ID, job.SnapshotID, token, at); err != nil {
+			t.Fatal(err)
+		}
+		assertRunning(current)
+	}
+	for i := range 2 {
+		if err := s.ReleaseAnalysisJob(ctx, job.ID, job.SnapshotID, current.LeaseToken, at.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var token string
+	var attempts int
+	if err := s.db.QueryRowContext(ctx, `SELECT attempts, lease_token FROM analysis_jobs WHERE id = ? AND status = 'pending'`,
+		job.ID).Scan(&attempts, &token); err != nil || attempts != 1 || token != "" {
+		t.Fatalf("double release: attempts=%d, token cleared=%t, err=%v", attempts, token == "", err)
+	}
+	next := lease(at.Add(2 * time.Second))
+	if next.Attempts != current.Attempts || next.LeaseToken == current.LeaseToken {
+		t.Fatal("re-leasing a released attempt must rotate its token")
+	}
+	if err := s.ReleaseAnalysisJob(ctx, job.ID, job.SnapshotID, current.LeaseToken, at.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	assertRunning(next)
+	recovered, err := s.RecoverRunningAnalysisJobs(ctx, at.Add(4*time.Second))
+	if err != nil || recovered != 1 {
+		t.Fatalf("RecoverRunningAnalysisJobs = (%d, %v), want (1, nil)", recovered, err)
+	}
+	for _, fn := range []func() error{
+		func() error {
+			return s.CompleteAnalysisJob(ctx, job.ID, job.SnapshotID, next.LeaseToken, at.Add(5*time.Second))
+		},
+		func() error {
+			return s.FailAnalysisJob(ctx, job.ID, job.SnapshotID, next.LeaseToken, "stale", time.Hour, at.Add(5*time.Second))
+		},
+		func() error {
+			return s.ReleaseAnalysisJob(ctx, job.ID, job.SnapshotID, next.LeaseToken, at.Add(5*time.Second))
+		},
+	} {
+		if err := fn(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reclaimed := lease(at.Add(6 * time.Second))
+	if reclaimed.LeaseToken == next.LeaseToken {
+		t.Fatal("re-lease after recovery must rotate token")
+	}
+	if err := s.CompleteAnalysisJob(ctx, job.ID, job.SnapshotID, reclaimed.LeaseToken, at.Add(7*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, fn := range []func() error{
+		func() error {
+			return s.FailAnalysisJob(ctx, job.ID, job.SnapshotID, reclaimed.LeaseToken, "replay", time.Hour, at.Add(8*time.Second))
+		},
+		func() error {
+			return s.ReleaseAnalysisJob(ctx, job.ID, job.SnapshotID, reclaimed.LeaseToken, at.Add(8*time.Second))
+		},
+	} {
+		if err := fn(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done, err := s.GetHostAnalysisJob(ctx, job.WorkspaceID, job.HostID)
+	if err != nil || done.Status != models.AnalysisJobStatusCompleted || done.LeaseToken != "" {
+		t.Fatalf("replayed completed token mutated job: %+v, %v", done, err)
+	}
+}
+
+func TestLeaseAnalysisJobMoveClearsToken(t *testing.T) {
+	t.Parallel()
+	ctx, s := t.Context(), newTestStore(t)
+	now := ts(2026, 7, 5, 9, 0, 0)
+	const dst = "ws_move"
+	if err := s.EnsureWorkspace(ctx, models.Workspace{ID: dst, Name: "Move"}); err != nil {
+		t.Fatal(err)
+	}
+	job := acceptJobForTest(t, s, models.DefaultWorkspaceID, "host_move", "snap_move", now)
+	leased, err := s.LeaseAnalysisJob(ctx, now, time.Minute)
+	if err != nil || leased.LeaseToken == "" {
+		t.Fatalf("lease before move: %v", err)
+	}
+	if err := s.MoveHost(ctx, job.WorkspaceID, dst, job.HostID); err != nil {
+		t.Fatal(err)
+	}
+	var token string
+	if err := s.db.QueryRowContext(ctx, `SELECT lease_token FROM analysis_jobs
+		WHERE workspace_id = ? AND host_id = ? AND status = 'pending'`, dst, job.HostID).Scan(&token); err != nil || token != "" {
+		t.Fatalf("moved job did not clear lease: %v", err)
 	}
 }
 
@@ -3107,6 +3296,10 @@ func TestCompleteAnalysisJobIgnoresSupersededSnapshot(t *testing.T) {
 
 	t0 := ts(2026, 7, 6, 10, 0, 0)
 	job := acceptJobForTest(t, s, ws, "host_complete", "snap_old", t0)
+	old, err := s.LeaseAnalysisJob(ctx, t0, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, coalesced, err := s.AcceptSnapshotAtomic(ctx, ws, models.Host{ID: "host_complete"}, models.Snapshot{ID: "snap_new", CreatedAt: t0.Add(time.Minute)}, nil, nil, true, "", 0)
 	if err != nil {
 		t.Fatalf("accept newer snapshot: %v", err)
@@ -3115,7 +3308,11 @@ func TestCompleteAnalysisJobIgnoresSupersededSnapshot(t *testing.T) {
 		t.Fatalf("coalesced job = %+v", coalesced)
 	}
 
-	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_old", t0.Add(2*time.Minute)); err != nil {
+	var token string
+	if err := s.db.QueryRowContext(ctx, `SELECT lease_token FROM analysis_jobs WHERE id = ?`, job.ID).Scan(&token); err != nil || token != "" {
+		t.Fatalf("superseded token persisted: %v", err)
+	}
+	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_old", old.LeaseToken, t0.Add(2*time.Minute)); err != nil {
 		t.Fatalf("complete superseded job: %v", err)
 	}
 	pending, err := s.GetHostAnalysisJob(ctx, ws, "host_complete")
@@ -3126,14 +3323,24 @@ func TestCompleteAnalysisJobIgnoresSupersededSnapshot(t *testing.T) {
 		t.Fatalf("superseded complete changed job: %+v", pending)
 	}
 
-	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_new", t0.Add(3*time.Minute)); err != nil {
+	current, err := s.LeaseAnalysisJob(ctx, t0.Add(2*time.Minute), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_old", current.LeaseToken, t0.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetHostAnalysisJob(ctx, ws, "host_complete"); err != nil || got.Status != models.AnalysisJobStatusRunning {
+		t.Fatalf("wrong snapshot completed job: %+v, %v", got, err)
+	}
+	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_new", current.LeaseToken, t0.Add(3*time.Minute)); err != nil {
 		t.Fatalf("complete current job: %v", err)
 	}
 	done, err := s.GetHostAnalysisJob(ctx, ws, "host_complete")
 	if err != nil {
 		t.Fatalf("get completed job: %v", err)
 	}
-	if done.Status != models.AnalysisJobStatusCompleted || done.LeaseUntil != nil {
+	if done.Status != models.AnalysisJobStatusCompleted || done.LeaseUntil != nil || done.LeaseToken != "" {
 		t.Fatalf("completed job = %+v", done)
 	}
 }
@@ -3158,14 +3365,14 @@ func TestPruneExpiredHistoryKeepsActiveJobSnapshots(t *testing.T) {
 		t.Fatalf("active job snapshot pruned: %v", err)
 	}
 
-	if err := s.CompleteAnalysisJob(ctx, "missing", "snap_job_old", now); err != nil {
+	job, err := s.LeaseAnalysisJob(ctx, now, time.Minute)
+	if err != nil {
+		t.Fatalf("lease prune job: %v", err)
+	}
+	if err := s.CompleteAnalysisJob(ctx, "missing", "snap_job_old", job.LeaseToken, now); err != nil {
 		t.Fatalf("complete placeholder: %v", err)
 	}
-	job, err := s.GetHostAnalysisJob(ctx, ws, "host_prune_job")
-	if err != nil {
-		t.Fatalf("get prune job: %v", err)
-	}
-	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_job_old", now); err != nil {
+	if err := s.CompleteAnalysisJob(ctx, job.ID, "snap_job_old", job.LeaseToken, now); err != nil {
 		t.Fatalf("complete prune job: %v", err)
 	}
 	if _, err := s.PruneExpiredHistory(ctx, 30, now); err != nil {
@@ -3370,7 +3577,7 @@ func TestAnalysisJobStatsListHostsPageAndPing(t *testing.T) {
 				t.Fatalf("re-lease job1: %v", err)
 			}
 		}
-		if err := s.FailAnalysisJob(ctx, job1.ID, job1.SnapshotID, "boom", 0, t0.Add(time.Duration(4+i)*time.Minute)); err != nil {
+		if err := s.FailAnalysisJob(ctx, job1.ID, job1.SnapshotID, job1.LeaseToken, "boom", 0, t0.Add(time.Duration(4+i)*time.Minute)); err != nil {
 			t.Fatalf("fail job1: %v", err)
 		}
 	}

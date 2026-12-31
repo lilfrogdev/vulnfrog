@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -92,7 +93,10 @@ func TestPostgresMigrationIdempotencyAndConcurrentBoot(t *testing.T) {
 	ctx, s := t.Context(), testPostgres(t)
 	dsn := postgresSchemaDSN(t, s)
 	// Recreate Lane D's v29 schema with a live HA nonce before concurrent upgrades.
-	_, err := s.db.ExecContext(ctx, `DROP TABLE delegation_receipts, delegated_grants, decoy_replay_nonces, decoy_integrations;
+	_, err := s.db.ExecContext(ctx, `DROP TABLE delegation_receipts, delegated_grants, decoy_replay_nonces, decoy_integrations, governance_prune_leases;
+		DROP TRIGGER trg_analysis_jobs_clear_lease_token ON analysis_jobs;
+		ALTER TABLE analysis_jobs DROP COLUMN lease_token;
+		ALTER TABLE governance_chain_meta DROP COLUMN prune_token;
 		DELETE FROM schema_migrations WHERE version > 29;
 		INSERT INTO ha_replay_nonces VALUES ('upgrade', 'nonce', '2099-01-01T00:00:00Z')`)
 	mustNoErr(t, err)
@@ -135,18 +139,31 @@ func TestPostgresMigrationIdempotencyAndConcurrentBoot(t *testing.T) {
 
 	var maxVersion, versionCount int
 	mustNoErr(t, s.db.QueryRowContext(ctx,
-		`SELECT MAX(version), COUNT(*) FILTER (WHERE version BETWEEN 28 AND 31) FROM schema_migrations`).Scan(&maxVersion, &versionCount))
-	if schemaVersion != 31 || maxVersion != schemaVersion || versionCount != 4 {
+		`SELECT MAX(version), COUNT(*) FILTER (WHERE version BETWEEN 28 AND 32) FROM schema_migrations`).Scan(&maxVersion, &versionCount))
+	if schemaVersion != 32 || maxVersion != schemaVersion || versionCount != 5 {
 		t.Fatalf("schema version max=%d count=%d constant=%d", maxVersion, versionCount, schemaVersion)
 	}
 	var tables, nonces int
 	mustNoErr(t, s.db.QueryRowContext(ctx, `SELECT COUNT(*), (SELECT COUNT(*) FROM ha_replay_nonces WHERE scope='upgrade')
 		FROM pg_tables WHERE schemaname=current_schema() AND tablename IN
-		('delegated_grants','delegation_receipts','decoy_integrations','decoy_replay_nonces')`).Scan(&tables, &nonces))
-	if tables != 4 || nonces != 1 {
+		('delegated_grants','delegation_receipts','decoy_integrations','decoy_replay_nonces','governance_prune_leases')`).Scan(&tables, &nonces))
+	if tables != 5 || nonces != 1 {
 		t.Fatalf("upgrade tables=%d nonces=%d", tables, nonces)
 	}
 	ws := models.DefaultWorkspaceID
+	_, err = s.db.ExecContext(ctx, `INSERT INTO hosts(id, workspace_id, hostname, created_at) VALUES ('upgrade', $1, 'host', now())`, ws)
+	mustNoErr(t, err)
+	var token string
+	mustNoErr(t, s.db.QueryRowContext(ctx, `INSERT INTO analysis_jobs
+		(id, workspace_id, host_id, snapshot_id, host_revision, status, lease_token, created_at, updated_at)
+		VALUES ('job', $1, 'upgrade', 'snap', 1, 'pending', 'stale', now(), now()) RETURNING lease_token`, ws).Scan(&token))
+	if token != "" {
+		t.Fatal("upgraded schema retained a token on a pending job")
+	}
+	now := time.Now().UTC()
+	_, pruneToken, err := replicas[0].BeginGovernancePrune(ctx, ws, now)
+	mustNoErr(t, err)
+	mustNoErr(t, replicas[1].FinishGovernancePrune(ctx, ws, pruneToken, 0, 0, false, now))
 	var workspaces, policies, roles, distinctRoles int
 	mustNoErr(t, s.db.QueryRowContext(ctx,
 		`SELECT (SELECT COUNT(*) FROM workspaces WHERE id = $1),
@@ -2205,23 +2222,24 @@ func TestPostgresMultiReplicaConcurrencyHAAndSkipLocked(t *testing.T) {
 
 	// Governance prune ref-count and abandoned lease recovery
 	pruneAt := now.Add(time.Hour)
-	headSeq, err := replicaA.BeginGovernancePrune(ctx, ws, pruneAt)
+	headSeq, tokenA, err := replicaA.BeginGovernancePrune(ctx, ws, pruneAt)
 	mustNoErr(t, err)
 	if headSeq != chainCount {
 		t.Fatalf("prune head seq=%d", headSeq)
 	}
-	_, err = replicaB.BeginGovernancePrune(ctx, ws, pruneAt)
+	_, tokenB, err := replicaB.BeginGovernancePrune(ctx, ws, pruneAt)
 	mustNoErr(t, err)
 	pruneActive, pruneStarted := governancePruneState(t, ctx, replicaA, ws)
 	if pruneActive != 2 || pruneStarted != pruneAt.UnixMilli() {
 		t.Fatalf("prune refcount active=%d started=%d", pruneActive, pruneStarted)
 	}
-	mustNoErr(t, replicaB.FinishGovernancePrune(ctx, ws, 0, 0, false, pruneAt.Add(time.Minute)))
+	mustNoErr(t, replicaB.FinishGovernancePrune(ctx, ws, tokenB, 0, 0, false, pruneAt.Add(time.Minute)))
+	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, ws, tokenB, pruneAt.UnixMilli(), headSeq, true, pruneAt.Add(time.Minute)))
 	pruneActive, pruneStarted = governancePruneState(t, ctx, replicaA, ws)
 	if pruneActive != 1 || pruneStarted != pruneAt.UnixMilli() {
 		t.Fatalf("prune refcount after first finish active=%d started=%d", pruneActive, pruneStarted)
 	}
-	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, ws, 0, 0, false, pruneAt.Add(2*time.Minute)))
+	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, ws, tokenA, 0, 0, false, pruneAt.Add(2*time.Minute)))
 	pruneActive, pruneStarted = governancePruneState(t, ctx, replicaA, ws)
 	if pruneActive != 0 || pruneStarted != 0 {
 		t.Fatalf("prune refcount after second finish active=%d started=%d", pruneActive, pruneStarted)
@@ -2229,10 +2247,10 @@ func TestPostgresMultiReplicaConcurrencyHAAndSkipLocked(t *testing.T) {
 	recoveryWorkspace := "ws-ha-2"
 	mustNoErr(t, replicaA.EnsureWorkspace(ctx, models.Workspace{ID: recoveryWorkspace, Name: "HA Two", CreatedAt: now}))
 	recoveryBase := time.Unix(20000, 0).UTC()
-	_, err = replicaA.BeginGovernancePrune(ctx, ws, recoveryBase)
+	_, _, err = replicaA.BeginGovernancePrune(ctx, ws, recoveryBase)
 	mustNoErr(t, err)
 	recentStart := recoveryBase.Add(store.GovernancePruneLeaseTTL + 10*time.Minute)
-	_, err = replicaB.BeginGovernancePrune(ctx, recoveryWorkspace, recentStart)
+	_, _, err = replicaB.BeginGovernancePrune(ctx, recoveryWorkspace, recentStart)
 	mustNoErr(t, err)
 	recovered, err := replicaA.RecoverAbandonedGovernancePrunes(ctx, recoveryBase.Add(2*store.GovernancePruneLeaseTTL))
 	mustNoErr(t, err)
@@ -2350,7 +2368,7 @@ func TestPostgresMultiReplicaConcurrencyHAAndSkipLocked(t *testing.T) {
 					jobErrs <- err
 					return
 				}
-				if job.Status != models.AnalysisJobStatusRunning || job.Attempts != 1 || job.LeaseUntil == nil {
+				if job.Status != models.AnalysisJobStatusRunning || job.Attempts != 1 || job.LeaseUntil == nil || len(job.LeaseToken) != 32 {
 					jobErrs <- fmt.Errorf("unexpected leased job %+v", job)
 					return
 				}
@@ -2381,13 +2399,18 @@ func TestPostgresMultiReplicaConcurrencyHAAndSkipLocked(t *testing.T) {
 	}
 	firstJob, err := replicaA.GetHostAnalysisJob(ctx, ws, "ha-host-00")
 	mustNoErr(t, err)
-	if firstJob.Status != models.AnalysisJobStatusRunning || firstJob.Attempts != 1 || firstJob.LeaseUntil == nil {
+	if firstJob.Status != models.AnalysisJobStatusRunning || firstJob.Attempts != 1 || firstJob.LeaseUntil == nil || firstJob.LeaseToken == "" {
 		t.Fatalf("live job status changed %+v", firstJob)
 	}
 	recoveredExpired, err := replicaA.RecoverRunningAnalysisJobs(ctx, now.Add(2*time.Minute))
 	mustNoErr(t, err)
 	if recoveredExpired != jobCount {
 		t.Fatalf("recovered expired jobs=%d", recoveredExpired)
+	}
+	var retained int
+	mustNoErr(t, replicaB.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM analysis_jobs WHERE lease_token <> ''`).Scan(&retained))
+	if retained != 0 {
+		t.Fatalf("expired jobs retained %d lease tokens", retained)
 	}
 
 	// HA rate limit across replicas
@@ -2642,24 +2665,42 @@ func TestPostgresStaleAnalysisJobFencingRegression(t *testing.T) {
 	if leaseB == nil || leaseB.ID != leaseA.ID || leaseB.Attempts != 2 || leaseB.Status != models.AnalysisJobStatusRunning || leaseB.LeaseUntil == nil {
 		t.Fatalf("replica B lease %+v", leaseB)
 	}
-	leaseBUntil := *leaseB.LeaseUntil
-
-	mustNoErr(t, replicaA.FailAnalysisJob(ctx, leaseA.ID, leaseA.SnapshotID, "stale worker failure", 30*time.Second, reclaimAt))
-	mustNoErr(t, replicaA.CompleteAnalysisJob(ctx, leaseA.ID, leaseA.SnapshotID, reclaimAt))
-
+	checkFenced := func(worker *PostgresStore, old, active *models.AnalysisJob) {
+		t.Helper()
+		b, err := hex.DecodeString(active.LeaseToken)
+		if err != nil || len(b) != 16 || active.LeaseToken != hex.EncodeToString(b) || old.LeaseToken == "" ||
+			old.LeaseToken == active.LeaseToken || active.ID != old.ID || active.SnapshotID != old.SnapshotID {
+			t.Fatal("expected a fresh lease token for the same job and snapshot")
+		}
+		at := active.UpdatedAt.Add(time.Second)
+		for _, token := range []string{"", "unknown", old.LeaseToken} {
+			mustNoErr(t, worker.FailAnalysisJob(ctx, old.ID, old.SnapshotID, token, "stale worker failure", time.Minute, at))
+			mustNoErr(t, worker.CompleteAnalysisJob(ctx, old.ID, old.SnapshotID, token, at))
+			mustNoErr(t, worker.ReleaseAnalysisJob(ctx, old.ID, old.SnapshotID, token, at))
+			got, err := replicaA.GetHostAnalysisJob(ctx, ws, hostID)
+			mustNoErr(t, err)
+			if !reflect.DeepEqual(got, active) {
+				t.Fatalf("stale worker mutated active attempt %d: %+v", active.Attempts, got)
+			}
+		}
+	}
+	checkFenced(replicaA, leaseA, leaseB)
+	leaseC, err := replicaB.LeaseAnalysisJob(ctx, *leaseB.LeaseUntil, time.Minute)
+	mustNoErr(t, err)
+	checkFenced(replicaB, leaseB, leaseC)
+	at := leaseC.UpdatedAt.Add(2 * time.Second)
+	mustNoErr(t, replicaA.ReleaseAnalysisJob(ctx, job.ID, snapID, leaseC.LeaseToken, at))
+	mustNoErr(t, replicaB.ReleaseAnalysisJob(ctx, job.ID, snapID, leaseC.LeaseToken, at))
+	leaseD, err := replicaA.LeaseAnalysisJob(ctx, at, time.Minute)
+	mustNoErr(t, err)
+	if leaseD.Attempts != leaseC.Attempts {
+		t.Fatalf("replayed release changed attempt: %d, want %d", leaseD.Attempts, leaseC.Attempts)
+	}
+	checkFenced(replicaB, leaseC, leaseD)
+	mustNoErr(t, replicaB.CompleteAnalysisJob(ctx, job.ID, snapID, leaseD.LeaseToken, at.Add(2*time.Second)))
 	got, err := replicaA.GetHostAnalysisJob(ctx, ws, hostID)
 	mustNoErr(t, err)
-	if got.Status != models.AnalysisJobStatusRunning || got.Attempts != 2 || got.LeaseUntil == nil || !got.LeaseUntil.Equal(leaseBUntil) {
-		t.Fatalf("stale worker mutated replica B lease %+v want lease %v", got, leaseBUntil)
-	}
-	if got.LastError != "" {
-		t.Fatalf("stale worker wrote last_error %q", got.LastError)
-	}
-
-	mustNoErr(t, replicaB.CompleteAnalysisJob(ctx, leaseB.ID, leaseB.SnapshotID, reclaimAt.Add(time.Second)))
-	got, err = replicaA.GetHostAnalysisJob(ctx, ws, hostID)
-	mustNoErr(t, err)
-	if got.Status != models.AnalysisJobStatusCompleted || got.LeaseUntil != nil {
+	if got.Status != models.AnalysisJobStatusCompleted || got.LeaseUntil != nil || got.LeaseToken != "" {
 		t.Fatalf("replica B completion not applied %+v", got)
 	}
 }
@@ -2669,81 +2710,157 @@ func TestPostgresExpiredGovernancePruneFencingRegression(t *testing.T) {
 	replicaB := openReplica(t, replicaA)
 	ws := models.DefaultWorkspaceID
 	t0 := time.Unix(40000, 0).UTC()
-	_, err := replicaA.BeginGovernancePrune(ctx, ws, t0)
+	head, expired, err := replicaA.BeginGovernancePrune(ctx, ws, t0)
 	mustNoErr(t, err)
 	reclaimAt := t0.Add(store.GovernancePruneLeaseTTL + time.Minute)
-	_, err = replicaB.BeginGovernancePrune(ctx, ws, reclaimAt)
+	nextHead, current, err := replicaB.BeginGovernancePrune(ctx, ws, reclaimAt)
 	mustNoErr(t, err)
-	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, ws, 0, 0, false, t0.Add(store.GovernancePruneLeaseTTL+2*time.Minute)))
+	if head != 0 || nextHead != head || len(expired) != 32 || len(current) != 32 || expired == current {
+		t.Fatal("expected different tokens for identical empty heads")
+	}
+	for _, token := range []string{expired, "", "unknown"} {
+		mustNoErr(t, replicaA.FinishGovernancePrune(ctx, ws, token, 9000, head, true, reclaimAt.Add(time.Second)))
+	}
 
 	snap, err := replicaA.GetGovernanceChainSnapshot(ctx, ws)
 	mustNoErr(t, err)
-	if !snap.Meta.PruneActive || snap.Meta.PruneStartedAtMs != reclaimAt.UnixMilli() {
-		t.Fatalf("expired prune cleared replica B active state %+v", snap.Meta)
+	if !snap.Meta.PruneActive || snap.Meta.PruneStartedAtMs != reclaimAt.UnixMilli() || snap.Meta.PrunedBeforeMs != 0 || !snap.Meta.UpdatedAt.Equal(reclaimAt) {
+		t.Fatalf("expired prune changed replica B state %+v", snap.Meta)
 	}
 
-	mustNoErr(t, replicaB.FinishGovernancePrune(ctx, ws, 0, 0, false, reclaimAt.Add(time.Minute)))
+	mustNoErr(t, replicaB.FinishGovernancePrune(ctx, ws, current, 0, 0, false, reclaimAt.Add(time.Minute)))
+	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, ws, current, 9000, head, true, reclaimAt.Add(2*time.Minute)))
 	snap, err = replicaA.GetGovernanceChainSnapshot(ctx, ws)
 	mustNoErr(t, err)
-	if snap.Meta.PruneActive || snap.Meta.PruneStartedAtMs != 0 {
+	if snap.Meta.PruneActive || snap.Meta.PruneStartedAtMs != 0 || snap.Meta.PrunedBeforeMs != 0 {
 		t.Fatalf("replica B finish did not clear prune state %+v", snap.Meta)
 	}
 
-	// Same-store Begin A -> expire -> Begin B -> Finish B first must clear B's marker.
 	t1 := reclaimAt.Add(time.Hour)
-	_, err = replicaA.BeginGovernancePrune(ctx, ws, t1)
+	_, expired, err = replicaA.BeginGovernancePrune(ctx, ws, t1)
 	mustNoErr(t, err)
 	t2 := t1.Add(store.GovernancePruneLeaseTTL + time.Minute)
-	_, err = replicaA.BeginGovernancePrune(ctx, ws, t2)
+	_, current, err = replicaA.BeginGovernancePrune(ctx, ws, t2)
 	mustNoErr(t, err)
-	// Unmatched finish from replicaB (never called Begin on this epoch) must not clear.
-	mustNoErr(t, replicaB.FinishGovernancePrune(ctx, ws, 0, 0, false, t2.Add(time.Second)))
+	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, ws, expired, 9000, 0, true, t2.Add(time.Second)))
 	snap, err = replicaA.GetGovernanceChainSnapshot(ctx, ws)
 	mustNoErr(t, err)
-	if !snap.Meta.PruneActive {
-		t.Fatalf("unmatched finish cleared active prune %+v", snap.Meta)
+	if !snap.Meta.PruneActive || snap.Meta.PrunedBeforeMs != 0 {
+		t.Fatalf("same-store expired finish changed active prune %+v", snap.Meta)
 	}
-	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, ws, 0, 0, false, t2.Add(2*time.Second)))
+	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, ws, current, 0, 0, false, t2.Add(2*time.Second)))
 	snap, err = replicaA.GetGovernanceChainSnapshot(ctx, ws)
 	mustNoErr(t, err)
 	if snap.Meta.PruneActive || snap.Meta.PruneStartedAtMs != 0 {
 		t.Fatalf("same-store active finish did not clear prune state %+v", snap.Meta)
 	}
 
-	// Same-store head=0 expired + recovered, event appended, head=1 begun: stale Finish(0) must not clear head=1.
 	wsSeq := "ws-prune-head-zero"
 	mustNoErr(t, replicaA.EnsureWorkspace(ctx, models.Workspace{ID: wsSeq, Name: "Prune Head Zero", CreatedAt: t2}))
 	t3 := t2.Add(time.Hour)
-	head0, err := replicaA.BeginGovernancePrune(ctx, wsSeq, t3)
+	head0, crashed, err := replicaA.BeginGovernancePrune(ctx, wsSeq, t3)
 	mustNoErr(t, err)
 	if head0 != 0 {
 		t.Fatalf("initial head = %d, want 0", head0)
 	}
 	t4 := t3.Add(store.GovernancePruneLeaseTTL + time.Minute)
-	recovered, err := replicaA.RecoverAbandonedGovernancePrunes(ctx, t4)
+	recovered, err := replicaB.RecoverAbandonedGovernancePrunes(ctx, t4)
 	mustNoErr(t, err)
 	if recovered != 1 {
 		t.Fatalf("recovered = %d, want 1", recovered)
 	}
+	headAgain, restarted, err := replicaA.BeginGovernancePrune(ctx, wsSeq, t4)
+	mustNoErr(t, err)
+	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, wsSeq, crashed, 9000, head0, true, t4.Add(time.Second)))
+	snapSeq, err := replicaB.GetGovernanceChainSnapshot(ctx, wsSeq)
+	mustNoErr(t, err)
+	if headAgain != head0 || !snapSeq.Meta.PruneActive || snapSeq.Meta.PrunedBeforeMs != 0 {
+		t.Fatalf("recovered token changed new prune at identical head %+v", snapSeq.Meta)
+	}
+	mustNoErr(t, replicaB.FinishGovernancePrune(ctx, wsSeq, restarted, 0, headAgain, false, t4.Add(time.Second)))
 	_, err = replicaA.AppendGovernanceAudit(ctx, governanceAuditParams(wsSeq, "evt-head-1", t4.Add(time.Second)))
 	mustNoErr(t, err)
-	head1, err := replicaA.BeginGovernancePrune(ctx, wsSeq, t4.Add(2*time.Second))
+	head1, active, err := replicaA.BeginGovernancePrune(ctx, wsSeq, t4.Add(2*time.Second))
 	mustNoErr(t, err)
 	if head1 != 1 {
 		t.Fatalf("second head = %d, want 1", head1)
 	}
-	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, wsSeq, 0, head0, false, t4.Add(3*time.Second)))
-	snapSeq, err := replicaA.GetGovernanceChainSnapshot(ctx, wsSeq)
-	mustNoErr(t, err)
-	if !snapSeq.Meta.PruneActive {
-		t.Fatalf("stale Finish(head=0) cleared active head=1 prune %+v", snapSeq.Meta)
-	}
-	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, wsSeq, 0, head1, false, t4.Add(4*time.Second)))
+	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, wsSeq, crashed, 9000, head0, true, t4.Add(3*time.Second)))
 	snapSeq, err = replicaA.GetGovernanceChainSnapshot(ctx, wsSeq)
 	mustNoErr(t, err)
-	if snapSeq.Meta.PruneActive || snapSeq.Meta.PruneStartedAtMs != 0 {
+	if !snapSeq.Meta.PruneActive || snapSeq.Meta.PrunedBeforeMs != 0 {
+		t.Fatalf("stale Finish(head=0) cleared active head=1 prune %+v", snapSeq.Meta)
+	}
+	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, wsSeq, active, t4.Add(3*time.Second).UnixMilli(), head1, true, t4.Add(4*time.Second)))
+	snapSeq, err = replicaA.GetGovernanceChainSnapshot(ctx, wsSeq)
+	mustNoErr(t, err)
+	if snapSeq.Meta.PruneActive || snapSeq.Meta.PruneStartedAtMs != 0 || snapSeq.Meta.PrunedThroughSeq != 1 {
 		t.Fatalf("active Finish(head=1) did not clear prune state %+v", snapSeq.Meta)
 	}
+
+	// Expired finish without intervening reclamation or recovery must not advance cutoff.
+	wsExp := "ws-prune-expired-no-reclaim"
+	mustNoErr(t, replicaA.EnsureWorkspace(ctx, models.Workspace{ID: wsExp, Name: "Prune Expired", CreatedAt: t4}))
+	tExp := t4.Add(time.Hour)
+	_, expTok, err := replicaA.BeginGovernancePrune(ctx, wsExp, tExp)
+	mustNoErr(t, err)
+	mustNoErr(t, replicaA.FinishGovernancePrune(ctx, wsExp, expTok, 1000, 0, true, tExp.Add(store.GovernancePruneLeaseTTL+time.Second)))
+	snapExp, err := replicaA.GetGovernanceChainSnapshot(ctx, wsExp)
+	mustNoErr(t, err)
+	if snapExp.Meta.PrunedBeforeMs != 0 || !snapExp.Meta.PruneActive {
+		t.Fatalf("expired Finish advanced cutoff without reclaim: %+v", snapExp.Meta)
+	}
+}
+
+func TestPostgresGovernancePruneRecoveryPreservesLiveLeases(t *testing.T) {
+	ctx, a := t.Context(), testPostgres(t)
+	b := openReplica(t, a)
+	ws := models.DefaultWorkspaceID
+	start := time.Unix(50000, 0).UTC()
+	later := start.Add(time.Minute)
+	recoverAt := start.Add(store.GovernancePruneLeaseTTL)
+	_, stale, err := a.BeginGovernancePrune(ctx, ws, start)
+	mustNoErr(t, err)
+	_, live, err := b.BeginGovernancePrune(ctx, ws, later)
+	mustNoErr(t, err)
+	_, err = a.db.ExecContext(ctx, `INSERT INTO governance_chain_meta
+		(workspace_id, prune_active, prune_started_at_ms, pruned_before_ms, updated_at)
+		VALUES ('legacy', 1, 0, 1000, $1)`, start)
+	mustNoErr(t, err)
+	mustNoErr(t, a.RecordGovernancePruneBoundary(ctx, ws, 2000, -1, later))
+	check := func(workspace string, count int, started int64, token string, cutoff int64) {
+		t.Helper()
+		var active, leases int
+		var stamp, boundary int64
+		var current string
+		mustNoErr(t, b.db.QueryRowContext(ctx, `SELECT prune_active, prune_started_at_ms, prune_token, pruned_before_ms,
+			(SELECT COUNT(*) FROM governance_prune_leases WHERE workspace_id = $1)
+			FROM governance_chain_meta WHERE workspace_id = $1`, workspace).
+			Scan(&active, &stamp, &current, &boundary, &leases))
+		if count != active || count != leases || stamp != started || current != token || cutoff != boundary {
+			t.Fatalf("%s active=%d leases=%d started=%d token match=%t boundary=%d", workspace, active, leases, stamp, current == token, boundary)
+		}
+	}
+	check(ws, 2, later.UnixMilli(), live, 2000)
+	if n, err := a.RecoverAbandonedGovernancePrunes(ctx, recoverAt); err != nil || n != 2 {
+		t.Fatalf("initial recovery: %d workspaces, %v", n, err)
+	}
+	if n, err := b.RecoverAbandonedGovernancePrunes(ctx, recoverAt); err != nil || n != 0 {
+		t.Fatalf("repeat recovery: %d workspaces, %v", n, err)
+	}
+	check("legacy", 0, 0, "", 1000)
+	mustNoErr(t, a.FinishGovernancePrune(ctx, ws, stale, 9000, 0, true, recoverAt))
+	mustNoErr(t, b.FinishGovernancePrune(ctx, "legacy", live, 9000, 0, true, recoverAt))
+	check("legacy", 0, 0, "", 1000)
+	check(ws, 1, later.UnixMilli(), live, 2000)
+	_, newest, err := a.BeginGovernancePrune(ctx, ws, recoverAt)
+	mustNoErr(t, err)
+	check(ws, 2, recoverAt.UnixMilli(), newest, 2000)
+	mustNoErr(t, b.FinishGovernancePrune(ctx, ws, newest, 3000, 0, true, recoverAt))
+	mustNoErr(t, a.FinishGovernancePrune(ctx, ws, newest, 9000, 0, true, recoverAt))
+	check(ws, 1, later.UnixMilli(), live, 3000)
+	mustNoErr(t, a.FinishGovernancePrune(ctx, ws, live, 2500, 0, true, recoverAt))
+	check(ws, 0, 0, "", 3000)
 }
 
 func TestPostgresCaseExpiredRiskAcceptanceReopensAndAuditsRegression(t *testing.T) {

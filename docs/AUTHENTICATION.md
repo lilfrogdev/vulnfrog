@@ -30,6 +30,7 @@ deprovisioning. All of it is workspace-scoped and audited.
 | Session cookie | Zero-JS consent, device-approval, and invite pages | 7 days |
 | OIDC SSO | Okta, Entra ID, Google, Keycloak, Authentik | Provider session + Vulnfrog token |
 | SCIM 2.0 bearer token (`vf_scim_` prefix) | Identity-provider provisioning clients | Until expired or revoked |
+| Delegated JIT MCP grant (`vfg_` prefix) | Subagents and child MCP clients minted by a user, API key, or OAuth caller | Short TTL (default 5m, maximum 15m), single-use by default or bounded `max_uses` |
 
 `v0.23.0` removes the pre-1.0 hand-rolled SAML 2.0 service provider. OIDC SSO, OAuth 2.1 (PKCE and Device Flow), SCIM 2.0 provisioning and deprovisioning, and RBAC remain supported in 100% Apache-2.0 Core with zero feature paywalls; see [CORE-COMMITMENT.md](../CORE-COMMITMENT.md).
 
@@ -527,6 +528,64 @@ cross-workspace requests are rejected. Multi-workspace OAuth tokens may target
 another workspace through the `workspace` argument on MCP tools; host agent tokens
 are always pinned to their host and workspace.
 
+### Delegated just-in-time MCP grants
+
+Delegated JIT MCP grants let a primary caller mint a short-lived child token
+(`vfg_` prefix) for a subagent instead of sharing a broad OAuth token or API key.
+The child token is accepted only on `/mcp` (and on the delegation mint endpoint),
+never on general REST API routes, and is stored hashed at rest. A grant is
+strictly attenuated relative to its parent:
+
+- **Attenuated scope.** `allowed_tools` is a subset of built-in MCP tools only,
+  `allowed_perms` is a subset of the parent's effective and token permissions, and
+  `resource_scope` narrows `host_ids` and `case_ids`; a child cannot drop a parent
+  filter or widen a scope. Child grants must list at least one tool or resource
+  filter, and plugin tools/resources are unavailable to delegated grants.
+- **Depth and expiry.** Grants start at depth 1 and can be narrowed further up to
+  depth 4. TTL defaults to 5 minutes and cannot exceed 15 minutes or the parent's
+  expiry. Root permissions, API-key/OAuth scopes, key expiry, workspace
+  membership, and SCIM denials are re-checked on every use.
+- **Use limits.** Grants are single-use by default (`single_use: true`,
+  `max_uses: 1`); callers can request a bounded `max_uses` up to 100. A child's
+  `max_uses` cannot exceed the parent's remaining uses, and a single-use parent
+  forces single-use children. Every allowed action consumes one use across the
+  whole ancestor chain atomically.
+- **Method and resource enforcement.** Delegated grants may call only
+  `initialize`, `ping`, `server/discover`, `tools/list`, `tools/call`, and
+  `resources/read`. `tools/list` is filtered to allowed tools. Tool arguments
+  are validated against the resource scope (`host_id`/`case_id` filters), and
+  `suppress_finding` is denied when a resource scope is set. Resource reads are
+  limited to case summary, evidence, and proofs for scoped cases and host risk
+  graphs for scoped hosts, and `vulnfrog://lessons` is explicitly denied.
+- **Cascade revocation.** Revoking a grant recursively revokes all descendant
+  grants and records both the direct `revoked` and descendant
+  `cascade_revoked` receipts. Revoked, expired, exhausted, or invalid ancestors
+  deny the whole chain. Callers with `keys:manage` can list and revoke grants
+  across the workspace; other callers are limited to grants they own.
+
+Manage grants from the CLI (mutating commands return the one-time token only at
+mint time):
+
+```bash
+vulnfrog grants create --subject reviewer --tool list_findings --tool get_case \
+  --perm findings:read --host host-123 --case case-456 --ttl 5m
+vulnfrog grants list --subject reviewer --active-only
+vulnfrog grants revoke dgt_abc123 --reason "task complete"
+vulnfrog grants receipts --root dgt_root123 --event denied --limit 50
+```
+
+`create` accepts `--subject` (required), repeatable or comma-separated `--tool`,
+`--perm`, `--host`, and `--case`, `--ttl` (Go duration) or `--expires-at`
+(RFC3339), `--single-use` (default true), and `--max-uses`. Passing
+`--single-use=false` requires `--max-uses` above 0, and `--single-use=true`
+cannot be combined with `--max-uses` greater than 1. `list` filters by `--root`,
+`--parent`, `--subject`, and `--active-only` with `--limit` (1-500) and
+`--offset`. `receipts` filters by `--grant`, `--root`, `--child`, `--event`,
+`--tool`, and `--outcome` with `--limit` and `--offset`. The REST surface is
+`POST /api/v1/delegation/grants`, `GET /api/v1/delegation/grants`,
+`DELETE /api/v1/delegation/grants/{id}`, and `GET /api/v1/delegation/receipts`.
+Case-scoped webhook tokens and host agent tokens cannot mint grants.
+
 ## Field-level read projections
 
 Composite host and fleet reads enforce field-level RBAC before the server queries
@@ -543,7 +602,7 @@ MCP tools `get_host_detail` and `get_fleet_overview`.
 | Raw snapshots | `hosts:read` **and** `findings:read` |
 | Snapshot compliance facts and compliance findings | `compliance:read` |
 | Snapshot FIM facts and FIM findings | `fim:read` |
-| Snapshot runtime-sensor facts and runtime findings | `runtime:read` |
+| Snapshot runtime-sensor facts, runtime findings, and `runtime_overseer` watchdog status | `runtime:read` |
 | Log-category findings | `logs:read` |
 
 The four built-in roles (`owner`, `admin`, `member`, `viewer`) retain full read
@@ -607,6 +666,17 @@ The same check is available at `GET /api/v1/audit/verify` (requires
 `logs:read`; optional `checkpoint` query parameter) and through the
 `verify_audit_log` MCP tool (among the server's 48 MCP tools). For S3 and S3-Parquet
 log stores, verification covers the local query mirror of the archive.
+
+Delegated JIT grants have a dedicated append-only `delegation_receipts` table
+recording `minted`, `consumed`, `denied`, `revoked`, and `cascade_revoked` events
+with the attenuated scope, tool name, outcome, reason, `governance_seq`, and a
+domain-separated SHA-256 `receipt_hash`. Each receipt is appended in the same
+transaction as a `delegation.<event>` governance audit entry, so its
+`governance_seq` points into the workspace hash chain. Database triggers reject
+updates, deletes, replacements, and truncation of receipts in both SQLite and
+PostgreSQL; the matching audit event records `resource_type: delegated_grant`,
+grant and root IDs, parent/child identities, tool name, outcome, reason, and the
+receipt content hash.
 
 ## Security notes
 

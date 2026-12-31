@@ -147,7 +147,7 @@ func TestAdvisoryLockKey(t *testing.T) {
 
 func TestPostgresSchemaParity(t *testing.T) {
 	var sqlite string
-	for _, file := range []string{"migrations.go", "migrations_apifirst.go", "migrations_k8s_oci.go", "migrations_delegation.go", "migrations_decoys.go", "migrations_ha.go"} {
+	for _, file := range []string{"migrations.go", "migrations_apifirst.go", "migrations_k8s_oci.go", "migrations_delegation.go", "migrations_decoys.go", "migrations_ha.go", "migrations_ha_fencing.go"} {
 		src, err := os.ReadFile("../sqlite/" + file)
 		if err != nil {
 			t.Fatal(err)
@@ -173,7 +173,7 @@ func TestPostgresSchemaParity(t *testing.T) {
 	for _, m := range regexp.MustCompile(`ALTER TABLE (\w+) ADD COLUMN (\w+)`).FindAllStringSubmatch(sqlite, -1) {
 		want[m[1]][m[2]] = true
 	}
-	got := tables(migrationDDL + schemaDDL + triggerDDL + haDDL + delegationDDL + decoyDDL)
+	got := tables(migrationDDL + schemaDDL + triggerDDL + haDDL + delegationDDL + decoyDDL + haFencingDDL)
 	for _, m := range regexp.MustCompile(`DROP TABLE IF EXISTS (\w+)`).FindAllStringSubmatch(sqlite, -1) {
 		delete(want, m[1])
 		if got[m[1]] != nil {
@@ -396,7 +396,7 @@ func TestPostgresQueueLeases(t *testing.T) {
 	lockedCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	j, err := s.LeaseAnalysisJob(lockedCtx, now, time.Minute)
-	if err != nil || j.ID != "b" || j.Attempts != 1 {
+	if err != nil || j.ID != "b" || j.Attempts != 1 || len(j.LeaseToken) != 32 {
 		t.Fatal("analysis did not skip locked row", err)
 	}
 	items, err := s.ClaimPendingDeliveriesByKinds(lockedCtx, []string{"webhook"}, now, time.Minute, 5)
@@ -409,17 +409,21 @@ func TestPostgresQueueLeases(t *testing.T) {
 	if n, err := s.RecoverRunningAnalysisJobs(ctx, now); err != nil || n != 0 {
 		t.Fatal("recovered a live lease", n, err)
 	}
-	if err := s.CompleteAnalysisJob(ctx, "b", "old", now); err != nil {
+	if err := s.CompleteAnalysisJob(ctx, "b", "old", j.LeaseToken, now); err != nil {
 		t.Fatal(err)
 	}
 	if j, err := s.GetHostAnalysisJob(ctx, ws, "b"); err != nil || j.Status != "running" {
 		t.Fatal("stale snapshot completed job", err)
 	}
-	if err := s.FailAnalysisJob(ctx, "b", "snap", "retry", time.Minute, now); err != nil {
+	if err := s.FailAnalysisJob(ctx, "b", "snap", j.LeaseToken, "retry", time.Minute, now); err != nil {
 		t.Fatal(err)
 	}
 	if stats, err := s.AnalysisJobStats(ctx, ws, []string{"b"}, now.Add(time.Second)); err != nil || stats.Pending != 1 || stats.OldestPendingSeconds != 1 {
 		t.Fatal(stats, err)
+	}
+	var token string
+	if err := s.db.QueryRow(`UPDATE analysis_jobs SET lease_token = 'stale' WHERE id = 'b' RETURNING lease_token`).Scan(&token); err != nil || token != "" {
+		t.Fatalf("non-running job retained a lease token: %v", err)
 	}
 	if err := s.MarkDeliverySucceededFenced(ctx, "b", 2, now); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal("stale delivery completion accepted", err)

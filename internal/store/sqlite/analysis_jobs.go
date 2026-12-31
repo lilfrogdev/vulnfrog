@@ -2,7 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -15,16 +17,27 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlutil"
 )
 
-const analysisJobColumns = `id, workspace_id, host_id, snapshot_id, host_revision, status, attempts, max_attempts, lease_until, last_error, base_url, created_at, updated_at`
+const analysisJobColumns = `id, workspace_id, host_id, snapshot_id, host_revision, status, attempts, max_attempts, lease_until, lease_token, last_error, base_url, created_at, updated_at`
+
+func newFencingToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
 
 func scanAnalysisJob(row rowScanner) (models.AnalysisJob, error) {
 	var job models.AnalysisJob
 	var leaseUntil sql.NullString
 	var createdAt, updatedAt string
 	err := row.Scan(&job.ID, &job.WorkspaceID, &job.HostID, &job.SnapshotID, &job.HostRevision, &job.Status,
-		&job.Attempts, &job.MaxAttempts, &leaseUntil, &job.LastError, &job.BaseURL, &createdAt, &updatedAt)
+		&job.Attempts, &job.MaxAttempts, &leaseUntil, &job.LeaseToken, &job.LastError, &job.BaseURL, &createdAt, &updatedAt)
 	if err != nil {
 		return job, err
+	}
+	if job.Status != models.AnalysisJobStatusRunning {
+		job.LeaseToken = ""
 	}
 	job.LeaseUntil = parseNullTime(leaseUntil)
 	job.CreatedAt = parseTime(createdAt)
@@ -450,6 +463,7 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 					attempts = excluded.attempts,
 					max_attempts = excluded.max_attempts,
 					lease_until = NULL,
+					lease_token = '',
 					last_error = '',
 					base_url = excluded.base_url,
 					updated_at = excluded.updated_at`,
@@ -903,17 +917,21 @@ func (s *SQLiteStore) LeaseAnalysisJob(ctx context.Context, now time.Time, lease
 
 			if job.Attempts >= job.MaxAttempts {
 				if _, err := tx.ExecContext(ctx,
-					`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?`,
+					`UPDATE analysis_jobs SET status = ?, lease_until = NULL, lease_token = '', last_error = ?, updated_at = ? WHERE id = ?`,
 					models.AnalysisJobStatusFailed, "lease expired after max attempts", nowStr, job.ID); err != nil {
 					return err
 				}
 				continue
 			}
 
+			job.LeaseToken, err = newFencingToken()
+			if err != nil {
+				return err
+			}
 			leaseUntil := now.Add(leaseDuration)
 			if _, err := tx.ExecContext(ctx,
-				`UPDATE analysis_jobs SET status = ?, attempts = attempts + 1, lease_until = ?, updated_at = ? WHERE id = ?`,
-				models.AnalysisJobStatusRunning, formatTime(leaseUntil), nowStr, job.ID); err != nil {
+				`UPDATE analysis_jobs SET status = ?, attempts = attempts + 1, lease_until = ?, lease_token = ?, updated_at = ? WHERE id = ?`,
+				models.AnalysisJobStatusRunning, formatTime(leaseUntil), job.LeaseToken, nowStr, job.ID); err != nil {
 				return err
 			}
 			job.Status = models.AnalysisJobStatusRunning
@@ -934,47 +952,37 @@ func (s *SQLiteStore) LeaseAnalysisJob(ctx context.Context, now time.Time, lease
 	return leased, nil
 }
 
-func (s *SQLiteStore) CompleteAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error {
+const analysisLeaseWhere = ` WHERE id = ? AND snapshot_id = ? AND status = 'running' AND lease_token <> '' AND lease_token = ?`
+
+func (s *SQLiteStore) CompleteAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, leaseToken string, now time.Time) error {
+	if leaseToken == "" {
+		return nil
+	}
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = '', updated_at = ? WHERE id = ? AND snapshot_id = ?`,
-		models.AnalysisJobStatusCompleted, formatTime(now), jobID, expectedSnapshotID)
+		`UPDATE analysis_jobs SET status = 'completed', lease_until = NULL, lease_token = '', last_error = '', updated_at = ?`+analysisLeaseWhere,
+		formatTime(now), jobID, expectedSnapshotID, leaseToken)
 	return err
 }
 
-func (s *SQLiteStore) FailAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, errMsg string, retryAfter time.Duration, now time.Time) error {
-	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
-		var attempts, maxAttempts int
-		err := tx.QueryRowContext(ctx,
-			`SELECT attempts, max_attempts FROM analysis_jobs WHERE id = ? AND snapshot_id = ?`, jobID, expectedSnapshotID).
-			Scan(&attempts, &maxAttempts)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-
-		if attempts >= maxAttempts {
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?`,
-				models.AnalysisJobStatusFailed, errMsg, formatTime(now), jobID); err != nil {
-				return err
-			}
-		} else {
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE analysis_jobs SET status = ?, lease_until = ?, last_error = ?, updated_at = ? WHERE id = ?`,
-				models.AnalysisJobStatusPending, formatTime(now.Add(retryAfter)), errMsg, formatTime(now), jobID); err != nil {
-				return err
-			}
-		}
+func (s *SQLiteStore) FailAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, leaseToken, errMsg string, retryAfter time.Duration, now time.Time) error {
+	if leaseToken == "" {
 		return nil
-	})
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE analysis_jobs SET
+		status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+		lease_until = CASE WHEN attempts >= max_attempts THEN NULL ELSE ? END,
+		lease_token = '', last_error = ?, updated_at = ?`+analysisLeaseWhere,
+		formatTime(now.Add(retryAfter)), errMsg, formatTime(now), jobID, expectedSnapshotID, leaseToken)
+	return err
 }
 
-func (s *SQLiteStore) ReleaseAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE analysis_jobs SET status = ?, attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, lease_until = NULL, updated_at = ? WHERE id = ? AND snapshot_id = ? AND status = ?`,
-		models.AnalysisJobStatusPending, formatTime(now), jobID, expectedSnapshotID, models.AnalysisJobStatusRunning)
+func (s *SQLiteStore) ReleaseAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, leaseToken string, now time.Time) error {
+	if leaseToken == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE analysis_jobs SET status = 'pending', attempts = MAX(0, attempts - 1),
+		lease_until = NULL, lease_token = '', updated_at = ?`+analysisLeaseWhere,
+		formatTime(now), jobID, expectedSnapshotID, leaseToken)
 	return err
 }
 
@@ -982,12 +990,12 @@ func (s *SQLiteStore) RecoverRunningAnalysisJobs(ctx context.Context, now time.T
 	return withImmediateResult(ctx, s, func(tx *sql.Conn) (int64, error) {
 		nowStr := formatTime(now)
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = CASE WHEN last_error = '' THEN ? ELSE last_error END, updated_at = ? WHERE status = ? AND attempts >= max_attempts`,
+			`UPDATE analysis_jobs SET status = ?, lease_until = NULL, lease_token = '', last_error = CASE WHEN last_error = '' THEN ? ELSE last_error END, updated_at = ? WHERE status = ? AND attempts >= max_attempts`,
 			models.AnalysisJobStatusFailed, "lease expired after max attempts", nowStr, models.AnalysisJobStatusRunning); err != nil {
 			return 0, err
 		}
 		res, err := tx.ExecContext(ctx,
-			`UPDATE analysis_jobs SET status = ?, lease_until = NULL, updated_at = ? WHERE status = ? AND attempts < max_attempts`,
+			`UPDATE analysis_jobs SET status = ?, lease_until = NULL, lease_token = '', updated_at = ? WHERE status = ? AND attempts < max_attempts`,
 			models.AnalysisJobStatusPending, nowStr, models.AnalysisJobStatusRunning)
 		if err != nil {
 			return 0, err

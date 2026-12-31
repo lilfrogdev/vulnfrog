@@ -338,6 +338,53 @@ the list with `PUT /api/v1/policy` or the `update_policy` MCP tool
 one agent binary, one monitoring process, or one rule-scoped exec path and
 argument list, rather than broad paths.
 
+### Runtime Watchdog Overseer
+
+The Runtime Watchdog Overseer is a server-side, per-workspace and per-host state
+tracker that watches runtime sensor telemetry even when the agent process is still
+sending heartbeats and snapshots. It detects three failure modes that ordinary
+host liveness and eBPF event matching can miss:
+
+- **Silent sensor stall.** An enabled, active sensor on a non-offline host whose
+  `events_captured` counter makes no progress for longer than the stall threshold
+  (default 35 minutes) is flagged `runtime_stalled`. Any capture delta resets the
+  stall state.
+- **Sustained telemetry drops.** The overseer tracks `events_dropped` and
+  `delivery_dropped` deltas across snapshots. A burst of 100 or more combined
+  drops in a snapshot, or two consecutive snapshots with drops
+  (`sustained_drop_windows >= 2`), flags `runtime_sustained_drops`. A snapshot with
+  zero drop deltas clears the windows and the flag.
+- **Counter resets and agent restarts.** A decrease in captured, dropped, or
+  delivery counters, or a regressing `agent_uptime_seconds` on heartbeat, is
+  treated as a counter reset or agent restart. The baseline and progress timer are
+  recomputed so a restart does not look like a stall, `counter_resets` and
+  `last_reset_at` are recorded, and a post-restart snapshot is baselined cleanly.
+  Duplicate or out-of-order older snapshots are ignored, and an inactive or
+  disabled sensor clears stall and drop flags.
+
+The current status is projected as `runtime_overseer` on host detail and on each
+host in the fleet overview (REST `GET /api/v1/hosts/{id}`,
+`GET /api/v1/overview`, and MCP `get_host_detail` / `get_fleet_overview`). Fields
+include `active`, `runtime_stalled`, `runtime_sustained_drops`,
+`events_captured`, `events_dropped`, `delivery_dropped`,
+`last_events_captured_delta`, `last_events_dropped_delta`,
+`last_delivery_dropped_delta`, `sustained_drop_windows`, `counter_resets`,
+`last_progress_at`, `last_observed_at`, `last_reset_at`, and a human `reason`.
+The projection is gated on `runtime:read` (together with the snapshot-read
+projection); callers without `runtime:read` receive no `runtime_overseer` data and
+the server skips the underlying state evaluation for them.
+
+Prometheus metrics expose fleet-wide state on the loopback metrics listener:
+`vulnfrog_runtime_overseer_stalled_hosts` and
+`vulnfrog_runtime_overseer_sustained_drop_hosts` gauges, plus the
+`vulnfrog_runtime_overseer_events_total{signal="stalled"|"sustained_drops"|"counter_reset"}`
+counter. `EvidenceConfidence` includes `runtime_stalled_hosts` and
+`runtime_sustained_drop_hosts`: any such host adds a reason and degrades
+confidence, and if all observed hosts are stalled or have sustained drops,
+confidence drops to `low`. See
+[OPERATIONS.md](OPERATIONS.md#liveness-readiness-and-evidence-confidence) for the
+confidence rules.
+
 ## Canary traps
 
 eBPF canary file traps flag reads of decoy credential or honeypot paths. Set
@@ -357,6 +404,61 @@ vulnfrog policy set \
 Place canaries where an intruder would look for credentials, not where a backup
 or indexer will read them: canary trap alerts are evaluated before
 `policy.runtime_allowlist` and cannot be suppressed by allowlist entries.
+
+### External decoy integrations
+
+External decoy integrations ingest telemetry from third-party honeypots and decoy
+systems as a dedicated low-trust source without letting external data impersonate
+native eBPF canaries or authoritative host telemetry. Each integration belongs to
+one workspace and is bound to one host, with a generated dedicated bearer token
+(`vfd_` prefix, shown only once at creation and stored hashed), an `enabled` flag,
+and a `max_events_per_minute` quota (1-1000, default 60):
+
+```bash
+vulnfrog decoys create --name dmz-honeypot --host-id host-123 --max-events-per-minute 60
+vulnfrog decoys list
+vulnfrog decoys delete dec_abc123
+```
+
+The REST surface is `GET /api/v1/decoys/integrations` and
+`GET /api/v1/decoys/integrations/{id}` (require `compliance:read`),
+`POST /api/v1/decoys/integrations`, `PATCH /api/v1/decoys/integrations/{id}`,
+and `DELETE /api/v1/decoys/integrations/{id}` (require `compliance:policy`), and
+`POST /api/v1/decoys/events` (integration bearer token only). Integration
+create, update, and delete operations append governance audit events
+`decoy_integration.create`, `decoy_integration.update`, and
+`decoy_integration.delete`. The event endpoint requires an `Authorization: Bearer
+vfd_...` header, looks up the integration by token hash, rejects disabled,
+deleted, wrong-workspace, or wrong-host credentials, and enforces the per-minute
+sliding-window event quota with `429` and `Retry-After` when exceeded.
+
+Event payloads carry `workspace_id`, `host_id`, `nonce`, `timestamp`,
+`decoy_key`, `actor`, `src_ip`, `message`, and `fields`. Timestamps must fall
+within a bounded freshness window (not older than 5 minutes and not more than 2
+minutes in the future). Nonces must be 8-128 printable ASCII characters; the
+server hashes each nonce with SHA-256 and claims it in the persisted
+`decoy_replay_nonces` table for 10 minutes, returning `409` for a replay across
+requests or replicas. Ingested events are forced to `source: external_decoy`,
+reserved provenance keys are stripped, sensitive fields such as `pass`/`pwd`/
+`passwd` and sensitive webhook-style headers are redacted, and the server adds
+`integration_id`, `decoy_key`, `provenance: external_decoy`, and
+`corroboration_required: true`. `external_decoy` is a reserved log source:
+custom and universal external ingest rejects attempts to set it so remote data
+cannot forge integration provenance.
+
+Each accepted event upserts a finding with rule `external-decoy-alert` (severity
+`medium`, category logs, fingerprint
+`external_decoy:<integration-id>:<host-id>:<decoy-key>`) whose evidence records
+`native_canary: false`, `corroboration_required: true`, `corroborated`,
+`corroborating_finding_ids`, and `attack_chain_eligible`. The server checks the
+same host for open, non-decoy findings in runtime, FIM, or log categories in the
+previous 15 minutes, excluding unverified or carried-forward evidence, and records
+up to 16 corroborating finding IDs. An uncorroborated external decoy finding is
+never treated as a native eBPF canary and is excluded from Security Context Graph
+attack-chain eligibility (`attack_chain_eligible` and the graph builder require
+`corroborated: true`); corroboration with independent host activity makes it
+eligible. Repeated unresolved alerts for the same fingerprint within 5 minutes
+are deduplicated and skip duplicate notifications.
 
 ## File integrity monitoring
 
@@ -661,12 +763,58 @@ OSCAL 1.1.2 and POA&M artifacts. It does not confer FedRAMP authorization or
 certification; an agency's authorizing official makes that determination.
 
 **CIS Linux benchmarks and NIST crosswalks.** Three CIS Linux catalogs ship
-in `internal/compliance`: `cis_ubuntu` (CIS Ubuntu Linux 24.04), `cis_rhel` (CIS
-Red Hat Enterprise Linux 9), and `cis_debian` (CIS Debian Linux 12). Every
+in `internal/compliance`: `cis_ubuntu` (CIS Ubuntu Linux 24.04, version
+`24.04-v1.0.0`), `cis_rhel` (CIS Red Hat Enterprise Linux 9, version
+`9-v2.0.0`), and `cis_debian` (CIS Debian Linux 12, version `12-v1.1.0`). Every
 control is classified honestly as `automated`, `partial`, or `manual`; partial
 and manual controls carry explicit guidance and are never silently reported as
 passed. Manual controls are counted separately, and automated pass rates
-exclude controls that require human evidence. The 19 tracked NIST SP 800-53
+exclude controls that require human evidence.
+
+The automated Linux checks inspect SSH server hardening (`PermitRootLogin`,
+password authentication, empty passwords, `MaxAuthTries`, X11 forwarding) and
+strong SSH cryptographic algorithms (`1.5.2`), active firewall with default
+inbound deny/drop (`3.5.2`) and no critical/high public network exposures
+(`3.5.3`), active `auditd` with loaded rules and non-ignore log actions, kernel
+sysctl hardening (ASLR, IP forwarding, rp_filter, redirects, syncookies,
+suid_dumpable, dmesg_restrict), shadow/passwd account state (no empty passwords,
+no extra UID 0 accounts, `login.defs` password maximum age and minimum length),
+active time synchronization, enabled automatic security updates, no open
+critical/high CVE findings with authoritative package and completed OSV analysis
+evidence (`1.9.1`, including RHEL), running-kernel reboot-required posture with
+livepatch awareness (`1.9.2`), host FIM `/etc/ld.so.preload` absence and
+critical system file permissions (`1.3.2`), and absence of running processes
+holding deleted shared libraries (`1.9.3`). The RHEL catalog adds SELinux enforcing,
+fapolicyd enforcing, a non-legacy system crypto policy, and FIPS mode. Partially
+automatable controls such as AppArmor audit module enablement and exposed-workload
+checks remain `partial` with manual review guidance; mount options, GRUB
+bootloader password, RHEL separate `/var/log/audit`, and AIDE scheduling remain
+`manual`. Evidence honesty is enforced: distro-ineligible hosts are excluded,
+missing or non-authoritative or stale collector reports (24h freshness by
+default) yield `unknown` rather than pass, partial controls return
+`manual_review` unless an automated check fails, any eligible host failure fails
+the control, and evidence packs record the same per-host status and observed
+fields.
+
+**CIS Kubernetes persisted-posture evaluation.** A `cis_kubernetes` catalog (CIS
+Kubernetes Benchmark `1.9.0`) evaluates the latest persisted cluster posture and
+audit reports in `k8s_posture_snapshots` (up to 200 snapshots per cluster,
+workspace-scoped). Its ten controls cover privileged containers (`K8S-001`),
+host namespaces (`K8S-002`), hostPath volumes (`K8S-003`), dangerous container
+security contexts and exposed root workloads (`K8S-004`, `K8S-010`), cluster-admin
+bindings (`K8S-007`), risky RBAC grants (`K8S-008`), default ServiceAccount and
+token automount usage (`K8S-005`, `K8S-006`), anonymous API access audit findings
+(`K8S-AUDIT-004`), and audit-log pod exec, RBAC escalation, privileged pod
+creation, and ServiceAccount token creation activity
+(`K8S-AUDIT-001`, `K8S-AUDIT-003`, `K8S-AUDIT-005`, `K8S-AUDIT-006`); exposed
+workload evidence (`K8S-009`) is a `partial` control because NetworkPolicy and Pod
+Security Admission enforcement are not collected. A matching rule fails the
+control; missing, malformed, stale (older than 24h), future-dated, truncated, or
+incomplete posture or audit evidence yields `unknown` rather than pass; the
+partial exposure control returns `manual_review` when no matching exposure finding
+fails.
+
+The 19 tracked NIST SP 800-53
 Rev 5 controls carry crosswalk tags for SOC 2, ISO/IEC 27001, PCI DSS v4, and
 HIPAA mappings (`compliance.ControlCrosswalks`); these are control mapping tags
 on NIST controls, not separate compliance packs or certifications. `v0.23.0`
@@ -676,6 +824,7 @@ Manage them with:
 ```bash
 vulnfrog compliance frameworks
 vulnfrog compliance evaluate --framework cis_ubuntu --tag env=prod
+vulnfrog compliance evaluate --framework cis_kubernetes
 vulnfrog compliance evidence-pack --out evidence.tar.gz --frameworks cis_ubuntu,cis_rhel
 vulnfrog compliance verify-pack evidence.tar.gz --pubkey signing.pub.pem
 ```
@@ -1050,7 +1199,8 @@ and `query_runtime_events`. See [SKILL.md](../SKILL.md) for the full agent workf
 The MCP server exposes resources over both legacy streamable HTTP
 (`2025-03-26`) and modern (`2026-07-28`) protocol versions through
 `resources/list`, `resources/templates/list`, and `resources/read`, while
-preserving the 48-tool MCP surface:
+preserving the built-in 48-tool MCP surface (Hub-configured plugins may add
+prefixed plugin tools and resources):
 
 | Resource | Use |
 | --- | --- |
@@ -1059,8 +1209,25 @@ preserving the 48-tool MCP surface:
 | `vulnfrog://cases/{case_id}/proofs` | Signed verification proofs and offline envelopes; requires `compliance:export` and `findings:read`, supports `detail`. |
 | `vulnfrog://hosts/{host_id}/risk` | Host risk explanation graph; requires `hosts:read` and `findings:read`, supports `detail`. |
 | `vulnfrog://crypto/cbom` | CycloneDX 1.6 CBOM; requires `compliance:export` and `hosts:read`; does not accept `detail` or `compact`. |
+| `vulnfrog://lessons` and `vulnfrog://lessons/{id}` | Read-only operational and triage lessons distilled from active risk acceptances (`ra-<id>`) and closed, verified, or accepted-risk case closures (`case-<id>`) with a recorded resolution; requires `findings:read`. |
 
 Ordinary tokens need `findings:read` to read case summary and evidence resources.
+`vulnfrog://lessons` surfaces up to 50 workspace-scoped lessons ordered by most
+recent update, with item IDs `ra-<risk-acceptance-id>` for active risk
+acceptances and `case-<case-id>` for visible closed, verified, or accepted-risk
+cases that have a resolution reason or kind. Each lesson contains a redacted
+`rationale`, structured kind/state/target fields, and is limited to 1024 runes per
+text field; secrets and decoy/delegation token prefixes are scrubbed with the same
+scrubber used for decoy telemetry. Case lessons are projected through the same
+case RBAC visibility rules as case reads, so narrower principals see only
+projections they are allowed to read. The list and item resources are
+workspace-bound, never cross-workspace, and are denied to case-scoped webhook
+tokens and delegated JIT MCP grants (those tokens are not shown the resource and
+receive forbidden errors on read). Successful reads append the governance audit
+action `mcp.resource.lessons.read` with `resource_type: mcp_resource`,
+`resource_id: vulnfrog://lessons...`, and `outcome: success`; missing or hidden
+lesson IDs return `-32602` without a success audit. Resource listing pagination
+places the lessons resource in the final page boundary after the CBOM resource.
 `detail` accepts `summary` or `full` (and `compact: true` remains an alias for
 `summary`); contradictory combinations are rejected. Supported tools
 (`get_host_detail`, `get_fleet_overview`, `get_compliance_summary`, and

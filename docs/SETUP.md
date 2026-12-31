@@ -56,6 +56,14 @@ security log and runtime events to the configured log store. Agents are pull-fre
 the server never opens a connection to a monitored host. See
 [OPERATIONS.md](OPERATIONS.md) for log storage and retention.
 
+The default metadata store is pure-Go SQLite. For multi-replica high availability,
+set `server.database.driver: postgres` and `server.database.url` (or
+`VULNFROG_DATABASE_URL`) to share metadata, governance chain digests, delegation
+and decoy state, and cross-replica coordination in PostgreSQL. Signed subprocess
+plugins extend the CLI and Hub MCP surface without being compiled into the server;
+the two first-party plugins are `plugins/cloud-aws` and
+`plugins/migrate-wazuh`.
+
 ## Requirements
 
 - **Server:** Linux, macOS, or any platform Go targets; a static `vulnfrog` binary,
@@ -538,6 +546,51 @@ mid-write without a consistent snapshot. The security log archive lives in the l
 store instead: include the Parquet directory or S3 bucket in your backup plan if
 you need historical events.
 
+### PostgreSQL HA deployment
+
+Set `server.database.driver: postgres` to replace SQLite with a shared PostgreSQL
+metadata store. Provide the connection string in `server.database.url` or
+`VULNFROG_DATABASE_URL`; pool and TLS settings use the exact config keys
+`max_open_conns`, `max_idle_conns`, `conn_max_lifetime`, `sslmode`, and
+`allow_insecure` (environment variables `VULNFROG_DATABASE_DRIVER`,
+`VULNFROG_DATABASE_URL`, `VULNFROG_DATABASE_MAX_OPEN_CONNS`,
+`VULNFROG_DATABASE_MAX_IDLE_CONNS`, `VULNFROG_DATABASE_CONN_MAX_LIFETIME`,
+`VULNFROG_DATABASE_SSLMODE`, and `VULNFROG_DATABASE_ALLOW_INSECURE`):
+
+```yaml
+server:
+  database:
+    driver: postgres
+    url: "postgres://vulnfrog:${VULNFROG_DATABASE_PASSWORD}@db.example.com:5432/vulnfrog"
+    max_open_conns: 16
+    max_idle_conns: 8
+    conn_max_lifetime: "30m"
+    sslmode: verify-full
+```
+
+Remote database hosts require TLS and default to `sslmode=verify-full` when the
+DSN and `database.sslmode` omit it. The accepted sslmode values are `disable`,
+`allow`, `prefer`, `require`, `verify-ca`, and `verify-full`; insecure modes on a
+remote host fail startup unless `allow_insecure: true` is explicitly set. The
+minimum TLS version is 1.2 (configurable through
+`server.tls.outbound_min_version` / `VULNFROG_TLS_OUTBOUND_MIN_VERSION`), and
+connections must satisfy the selected TLS policy including hostname verification
+for `verify-full`. PostgreSQL MD5 authentication is rejected; use SCRAM-SHA-256.
+The driver is pure-Go pgx and works under FIPS 140-3 mode, and connection errors
+redact the DSN.
+
+Startup runs schema migrations under a PostgreSQL advisory lock and bootstraps the
+default workspace if needed, so replicas can start concurrently against an empty
+database. Every replica shares the same PostgreSQL coordination tables: rate-limit
+buckets, MCP event-stream leases, OIDC replay nonces, delivery outbox claims and
+analysis job leases (`FOR UPDATE SKIP LOCKED`), hash-chained governance audit
+appends, and database-fenced analysis job and governance prune lease generations.
+The log store remains separate (local Parquet or S3 Parquet); configure the same
+retention and backup policy on every replica. Back up PostgreSQL with `pg_dump` or
+your provider's snapshot mechanism instead of copying a SQLite file, and note that
+`vulnfrog server db downgrade-v22` is SQLite-only. See
+[OPERATIONS.md](OPERATIONS.md#configuration-reference) for the full key reference.
+
 ## CLI reference and completions
 
 `vulnfrog` is one binary with two roles. As a client it talks to the Vulnfrog Server
@@ -631,6 +684,9 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `--client-tls-min-versi
 | `vulnfrog cases links list\|add\|delete <case-id>` | Manage generic case external links: `list <case-id>`, `add <case-id> --provider P --external-id ID --external-url URL [--title T] [--status S]`, and `delete <case-id> <link-id>` |
 | `vulnfrog mcp [--config FILE]` | Run the built-in stdio-to-HTTP MCP bridge for local MCP clients (auto-refreshing OAuth, zero `npx`) |
 | `vulnfrog mcp-config --client <claude\|codex\|opencode\|antigravity\|pi\|t3-code\|hermes\|openclaw\|cursor\|windsurf\|cline\|zed> [--auth oauth\|api-key] [--transport auto\|http\|stdio] [--write] [--path file]` | Print a ready-to-paste MCP client config (`t3-code` defaults to `stdio` with OAuth auth and to `http` with `--auth api-key`; the six newer clients default to `stdio`; `--path` targets legacy or custom config paths); `--write` updates file-backed client configs in place; see [distribution/mcp-clients.md](distribution/mcp-clients.md) |
+| `vulnfrog plugin <list\|verify\|pack\|install\|remove\|run>` | Manage signed offline subprocess plugins. `list [--plugin-dir DIR]`; `verify [name] [--pubkey FILE] [--plugin-dir DIR] [--allow-unsigned-dev]`; `pack <dir-or-manifest> -o FILE (--sign-key FILE \| --allow-unsigned-dev)`; `install --offline FILE (--pubkey FILE \| --allow-unsigned-dev) [--plugin-dir DIR] [--airgap]`; `remove <name> [--plugin-dir DIR]`; `run <name> (--pubkey FILE \| --allow-unsigned-dev) [--plugin-dir DIR] [--airgap] [--timeout DUR] [-- args...]` |
+| `vulnfrog decoys list\|create\|delete` | Manage host-bound external decoy integrations: `list`, `create --name NAME --host-id ID [--max-events-per-minute N]`, and `delete <id>` (all write/inspect commands accept `--json`) |
+| `vulnfrog grants create\|list\|revoke\|receipts` | Manage delegated JIT MCP grants: `create --subject ID [--tool name]... [--perm p]... [--host id]... [--case id]... [--ttl 5m] [--expires-at RFC3339] [--single-use[=false]] [--max-uses n]`, `list [--root id] [--parent id] [--subject ID] [--active-only] [--limit n] [--offset n]`, `revoke <grant-id> [--reason text]`, and `receipts [--grant id] [--root id] [--child ID] [--event type] [--tool name] [--outcome outcome] [--limit n] [--offset n]` |
 | `vulnfrog report --out report.html` | Write a self-contained offline HTML executive report with fleet CBOM/PQC readiness, fapolicyd compliance status, and host tags |
 
 Every read command accepts `--json` for scripting and agent use. Exports such as
@@ -1335,6 +1391,23 @@ The server exposes 48 tools, including `list_hosts`, `get_host_detail`,
 `create_risk_acceptance`, and `revoke_risk_acceptance`. For the permissions
 each tool requires, see
 [AUTHENTICATION.md](AUTHENTICATION.md#roles-and-permissions).
+
+### Delegated just-in-time MCP grants
+
+`vulnfrog grants` mints short-lived, strictly attenuated child MCP credentials
+(`vfg_` prefix) for subagents instead of sharing a user OAuth token or API key.
+`vulnfrog grants create --subject reviewer --tool list_findings --tool get_case
+--perm findings:read --host host-123 --ttl 5m` returns the grant, the one-time
+token (shown once, stored hashed), and an immutable mint receipt. Child grants can
+be further narrowed to depth 4 and never exceed the parent tool allowlist,
+permission ceiling, resource scope, expiry, or remaining uses; revocation cascades
+to all descendants. The token is accepted only on `/mcp` (and on the delegation
+mint endpoint), never on general REST API routes; it advertises only allowed
+tools in `tools/list`, supports single-use or `--max-uses`, and records every
+mint, allowed use, denial, and revocation in the append-only
+`delegation_receipts` table linked to the workspace governance audit chain. See
+[AUTHENTICATION.md](AUTHENTICATION.md#delegated-just-in-time-mcp-grants) for the
+full model and REST/CLI fields.
 
 ### MCP Events (SEP-3415)
 

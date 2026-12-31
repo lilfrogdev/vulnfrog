@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
@@ -135,6 +137,37 @@ func (s *Server) handleComplianceFrameworks(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"frameworks": compliance.ListFrameworks()})
 }
 
+func (s *Server) loadWorkspaceK8sPostureSnapshots(ctx context.Context, workspaceID string) ([]store.K8sPostureSnapshot, bool, error) {
+	const k8sListCap = 200
+	clusters, err := s.store.ListK8sClusters(ctx, workspaceID, k8sListCap)
+	if err != nil {
+		return nil, false, err
+	}
+	truncated := false
+	if len(clusters) >= k8sListCap {
+		total := 0
+		if err := s.store.VisitLatestK8sAttackPaths(ctx, workspaceID, func(_ json.RawMessage) (bool, error) {
+			total++
+			return total <= k8sListCap, nil
+		}); err != nil {
+			return nil, false, err
+		}
+		truncated = total > k8sListCap
+	}
+	snaps := make([]store.K8sPostureSnapshot, 0, len(clusters))
+	for _, cluster := range clusters {
+		snap, err := s.store.GetLatestK8sPostureSnapshot(ctx, workspaceID, cluster.ClusterName)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		snaps = append(snaps, *snap)
+	}
+	return snaps, truncated, nil
+}
+
 func (s *Server) handleComplianceFrameworkEvaluate(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if !compliance.ValidFrameworkID(id) {
@@ -147,6 +180,33 @@ func (s *Server) handleComplianceFrameworkEvaluate(w http.ResponseWriter, r *htt
 		return
 	}
 	ctx := r.Context()
+	if id == compliance.FrameworkCISKubernetes {
+		var k8sSnapshots []store.K8sPostureSnapshot
+		var k8sTruncated bool
+		if len(tagFilter) == 0 {
+			k8sSnapshots, k8sTruncated, err = s.loadWorkspaceK8sPostureSnapshots(ctx, p.WorkspaceID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "unable to load compliance data")
+				return
+			}
+		}
+		eval, err := compliance.EvaluateFramework(id, nil, nil, nil, compliance.FrameworkEvalOptions{
+			Now:                   s.currentTime(),
+			K8sSnapshots:          k8sSnapshots,
+			K8sSnapshotsTruncated: k8sTruncated,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to evaluate compliance framework")
+			return
+		}
+		if !p.HasPermission(models.PermHostsRead) {
+			for i := range eval.Controls {
+				eval.Controls[i].HostEvidence = nil
+			}
+		}
+		writeJSON(w, http.StatusOK, eval)
+		return
+	}
 	hosts, err := s.store.ListHosts(ctx, p.WorkspaceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load compliance data")
@@ -360,6 +420,15 @@ func (s *Server) handleComplianceEvidencePack(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	var k8sSnapshots []store.K8sPostureSnapshot
+	var k8sTruncated bool
+	if slices.Contains(frameworks, compliance.FrameworkCISKubernetes) && len(tagFilter) == 0 {
+		k8sSnapshots, k8sTruncated, err = s.loadWorkspaceK8sPostureSnapshots(ctx, p.WorkspaceID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load compliance data")
+			return
+		}
+	}
 	now := s.currentTime()
 	archive, manifest, err := compliance.BuildEvidencePack(hosts, analysisSnapshots, findings, compliance.EvidencePackOptions{
 		WorkspaceID:   p.WorkspaceID,
@@ -371,9 +440,11 @@ func (s *Server) handleComplianceEvidencePack(w http.ResponseWriter, r *http.Req
 		IsKEV:         s.isKEV,
 		CBOMSnapshots: cbomSnapshots,
 		FrameworkEval: compliance.FrameworkEvalOptions{
-			Now:             now,
-			FindingsVisible: true,
-			AnalysisByHost:  analysisByHost,
+			Now:                   now,
+			FindingsVisible:       true,
+			AnalysisByHost:        analysisByHost,
+			K8sSnapshots:          k8sSnapshots,
+			K8sSnapshotsTruncated: k8sTruncated,
 		},
 		SigningKey: s.proofSigningKey,
 	})

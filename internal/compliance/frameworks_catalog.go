@@ -16,10 +16,94 @@ type fwCatalogDef struct {
 	Controls []fwControlDef
 }
 
+type fwK8sControlDef struct {
+	ControlID      string
+	Section        string
+	Title          string
+	Description    string
+	EvidenceMode   string
+	ManualGuidance string
+	Remediation    string
+	PostureRules   []string
+	AuditRules     []string
+}
+
+type fwK8sCatalogDef struct {
+	Info     FrameworkInfo
+	Controls []fwK8sControlDef
+}
+
 var fwAllCatalogs = buildFWCatalogs()
 var fwCachedInfos = buildFWInfos(fwAllCatalogs)
 var fwCatalogByID = buildFWCatalogIndex(fwAllCatalogs)
 var fwListCatalogs = applyFWCachedInfos(fwAllCatalogs, fwCachedInfos)
+var fwAllK8sCatalogs = []fwK8sCatalogDef{fwCISKubernetesDefinition()}
+var fwK8sCatalogByID = buildFWK8sCatalogIndex(fwAllK8sCatalogs)
+
+func fwK8sAutomatedControl(id, section, title, description, remediation string, postureRules, auditRules []string) fwK8sControlDef {
+	return fwK8sControlDef{
+		ControlID:    id,
+		Section:      section,
+		Title:        title,
+		Description:  description,
+		EvidenceMode: EvidenceModeAutomated,
+		Remediation:  remediation,
+		PostureRules: append([]string(nil), postureRules...),
+		AuditRules:   append([]string(nil), auditRules...),
+	}
+}
+
+func fwK8sPartialControl(id, section, title, description, guidance, remediation string, postureRules, auditRules []string) fwK8sControlDef {
+	return fwK8sControlDef{
+		ControlID:      id,
+		Section:        section,
+		Title:          title,
+		Description:    description,
+		EvidenceMode:   EvidenceModePartial,
+		ManualGuidance: guidance,
+		Remediation:    remediation,
+		PostureRules:   append([]string(nil), postureRules...),
+		AuditRules:     append([]string(nil), auditRules...),
+	}
+}
+
+func fwBuildKubernetesFrameworkDef(id, name, version, description string, controls []fwK8sControlDef) fwK8sCatalogDef {
+	info := FrameworkInfo{
+		ID:           id,
+		Name:         name,
+		Version:      version,
+		Description:  description,
+		ControlCount: len(controls),
+	}
+	for _, control := range controls {
+		switch control.EvidenceMode {
+		case EvidenceModeAutomated:
+			info.AutomatedCount++
+		case EvidenceModePartial:
+			info.PartialCount++
+		case EvidenceModeManual:
+			info.ManualCount++
+		}
+	}
+	return fwK8sCatalogDef{Info: info, Controls: controls}
+}
+
+func buildFWK8sCatalogIndex(catalogs []fwK8sCatalogDef) map[string]fwK8sCatalogDef {
+	index := make(map[string]fwK8sCatalogDef, len(catalogs))
+	for _, def := range catalogs {
+		index[def.Info.ID] = def
+	}
+	return index
+}
+
+func fwKubernetesFrameworkDefinitions() []fwK8sCatalogDef {
+	return fwAllK8sCatalogs
+}
+
+func fwKubernetesFrameworkByID(id string) (fwK8sCatalogDef, bool) {
+	def, ok := fwK8sCatalogByID[id]
+	return def, ok
+}
 
 func fwAutomatedControl(id, section, title, description, remediation string, check fwCheckFunc) fwControlDef {
 	return fwControlDef{
@@ -208,6 +292,41 @@ func fwCISUbuntuDefinition() fwCatalogDef {
 			"Verify grub.cfg contains a password_pbkdf2 entry and that /boot/grub permissions restrict unauthorized edits.",
 			"Generate a PBKDF2 GRUB password hash and configure password_pbkdf2 and restricted boot entries.",
 		),
+		fwAutomatedControl(
+			"1.5.2", "SSH Server Configuration",
+			"Ensure SSH server uses strong cryptographic algorithms",
+			"Checks authoritative compliance evidence that SSH cryptographic algorithms were observed with no weak ciphers, MACs, or key exchange algorithms.",
+			"Disable weak SSH ciphers, MACs, and key exchange algorithms in sshd_config and reload sshd.",
+			fwCheckSSHCrypto,
+		),
+		fwAutomatedControl(
+			"1.9.2", "Vulnerability Management",
+			"Ensure running kernel matches latest installed security kernel",
+			"Checks that no open kernel-reboot-required finding exists and that the running kernel matches the latest installed kernel or has active livepatch coverage.",
+			"Reboot the host to boot the latest installed kernel or apply active livepatch coverage.",
+			fwCheckKernelRebootPosture,
+		),
+		fwAutomatedControl(
+			"1.3.2", "Filesystem Integrity",
+			"Ensure /etc/ld.so.preload is absent and critical system file permissions are hardened",
+			"Checks authoritative FIM evidence that /etc/ld.so.preload is absent and critical system files are owned by root with restricted permissions.",
+			"Remove /etc/ld.so.preload if present and set root ownership and restrictive permissions on /etc/passwd, /etc/sudoers, /etc/ssh/sshd_config, and /etc/audit/auditd.conf.",
+			fwCheckHostFIMIntegrity,
+		),
+		fwAutomatedControl(
+			"1.9.3", "Vulnerability Management",
+			"Ensure no running services hold deleted shared libraries",
+			"Checks authoritative stale library evidence for running processes holding deleted shared libraries.",
+			"Restart affected services so running processes no longer reference deleted shared libraries.",
+			fwCheckStaleLibraries,
+		),
+		fwAutomatedControl(
+			"3.5.3", "Firewall Configuration",
+			"Ensure no critical or high public network exposures exist",
+			"Checks for absent open critical or high exposure findings with authoritative port, firewall, and completed analysis evidence.",
+			"Close or firewall public exposures and rerun analysis.",
+			fwCheckNoExposureFindings,
+		),
 	}
 	return fwBuildFrameworkDef(
 		"cis_ubuntu",
@@ -312,6 +431,48 @@ func fwCISRHELDefinition() fwCatalogDef {
 			"Verify an AIDE cron job or systemd timer exists and that baseline and log files are protected.",
 			"Install AIDE, initialize the database, and schedule recurring integrity checks.",
 		),
+		fwAutomatedControl(
+			"1.9.1", "Vulnerability Management",
+			"Ensure installed packages have no critical or high vulnerabilities",
+			"Checks for absent open critical or high CVE findings with authoritative package and completed OSV analysis evidence.",
+			"Apply security updates for packages with critical or high CVE findings and rerun analysis.",
+			fwCheckNoCVEFindings,
+		),
+		fwAutomatedControl(
+			"1.5.2", "SSH Server Configuration",
+			"Ensure SSH server uses strong cryptographic algorithms",
+			"Checks authoritative compliance evidence that SSH cryptographic algorithms were observed with no weak ciphers, MACs, or key exchange algorithms.",
+			"Disable weak SSH ciphers, MACs, and key exchange algorithms in sshd_config and reload sshd.",
+			fwCheckSSHCrypto,
+		),
+		fwAutomatedControl(
+			"1.9.2", "Vulnerability Management",
+			"Ensure running kernel matches latest installed security kernel",
+			"Checks that no open kernel-reboot-required finding exists and that the running kernel matches the latest installed kernel or has active livepatch coverage.",
+			"Reboot the host to boot the latest installed kernel or apply active livepatch coverage.",
+			fwCheckKernelRebootPosture,
+		),
+		fwAutomatedControl(
+			"1.3.2", "Filesystem Integrity",
+			"Ensure /etc/ld.so.preload is absent and critical system file permissions are hardened",
+			"Checks authoritative FIM evidence that /etc/ld.so.preload is absent and critical system files are owned by root with restricted permissions.",
+			"Remove /etc/ld.so.preload if present and set root ownership and restrictive permissions on /etc/passwd, /etc/sudoers, /etc/ssh/sshd_config, and /etc/audit/auditd.conf.",
+			fwCheckHostFIMIntegrity,
+		),
+		fwAutomatedControl(
+			"1.9.3", "Vulnerability Management",
+			"Ensure no running services hold deleted shared libraries",
+			"Checks authoritative stale library evidence for running processes holding deleted shared libraries.",
+			"Restart affected services so running processes no longer reference deleted shared libraries.",
+			fwCheckStaleLibraries,
+		),
+		fwAutomatedControl(
+			"3.5.3", "Firewall Configuration",
+			"Ensure no critical or high public network exposures exist",
+			"Checks for absent open critical or high exposure findings with authoritative port, firewall, and completed analysis evidence.",
+			"Close or firewall public exposures and rerun analysis.",
+			fwCheckNoExposureFindings,
+		),
 	}
 	return fwBuildFrameworkDef(
 		"cis_rhel",
@@ -403,6 +564,41 @@ func fwCISDebianDefinition() fwCatalogDef {
 			"Verify grub.cfg contains a password_pbkdf2 entry and that /boot/grub permissions restrict unauthorized edits.",
 			"Generate a PBKDF2 GRUB password hash and configure password_pbkdf2 and restricted boot entries.",
 		),
+		fwAutomatedControl(
+			"1.5.2", "SSH Server Configuration",
+			"Ensure SSH server uses strong cryptographic algorithms",
+			"Checks authoritative compliance evidence that SSH cryptographic algorithms were observed with no weak ciphers, MACs, or key exchange algorithms.",
+			"Disable weak SSH ciphers, MACs, and key exchange algorithms in sshd_config and reload sshd.",
+			fwCheckSSHCrypto,
+		),
+		fwAutomatedControl(
+			"1.9.2", "Vulnerability Management",
+			"Ensure running kernel matches latest installed security kernel",
+			"Checks that no open kernel-reboot-required finding exists and that the running kernel matches the latest installed kernel or has active livepatch coverage.",
+			"Reboot the host to boot the latest installed kernel or apply active livepatch coverage.",
+			fwCheckKernelRebootPosture,
+		),
+		fwAutomatedControl(
+			"1.3.2", "Filesystem Integrity",
+			"Ensure /etc/ld.so.preload is absent and critical system file permissions are hardened",
+			"Checks authoritative FIM evidence that /etc/ld.so.preload is absent and critical system files are owned by root with restricted permissions.",
+			"Remove /etc/ld.so.preload if present and set root ownership and restrictive permissions on /etc/passwd, /etc/sudoers, /etc/ssh/sshd_config, and /etc/audit/auditd.conf.",
+			fwCheckHostFIMIntegrity,
+		),
+		fwAutomatedControl(
+			"1.9.3", "Vulnerability Management",
+			"Ensure no running services hold deleted shared libraries",
+			"Checks authoritative stale library evidence for running processes holding deleted shared libraries.",
+			"Restart affected services so running processes no longer reference deleted shared libraries.",
+			fwCheckStaleLibraries,
+		),
+		fwAutomatedControl(
+			"3.5.3", "Firewall Configuration",
+			"Ensure no critical or high public network exposures exist",
+			"Checks for absent open critical or high exposure findings with authoritative port, firewall, and completed analysis evidence.",
+			"Close or firewall public exposures and rerun analysis.",
+			fwCheckNoExposureFindings,
+		),
 	}
 	return fwBuildFrameworkDef(
 		"cis_debian",
@@ -410,6 +606,89 @@ func fwCISDebianDefinition() fwCatalogDef {
 		"12-v1.1.0",
 		"CIS Debian Linux 12 benchmark controls evaluated from host compliance, SSH, firewall, package, and analysis evidence.",
 		[]string{"debian"},
+		controls,
+	)
+}
+
+func fwCISKubernetesDefinition() fwK8sCatalogDef {
+	controls := []fwK8sControlDef{
+		fwK8sAutomatedControl(
+			"5.2.1", "Pod Security Standards",
+			"Minimize the admission of privileged containers",
+			"Checks persisted cluster posture evidence for privileged containers and privileged DaemonSet templates.",
+			"Remove privileged mode and grant only specific capabilities required by the workload.",
+			[]string{"K8S-001"}, nil,
+		),
+		fwK8sAutomatedControl(
+			"5.2.2", "Pod Security Standards",
+			"Minimize the admission of containers sharing host namespaces",
+			"Checks persisted cluster posture evidence for pods and DaemonSets sharing host PID, network, or IPC namespaces.",
+			"Disable hostPID, hostNetwork, and hostIPC unless strictly required and isolated.",
+			[]string{"K8S-002"}, nil,
+		),
+		fwK8sAutomatedControl(
+			"5.2.3", "Pod Security Standards",
+			"Minimize the admission of containers mounting hostPath volumes",
+			"Checks persisted cluster posture evidence for pods mounting hostPath volumes.",
+			"Remove hostPath volumes or restrict them to read-only, non-sensitive paths.",
+			[]string{"K8S-003"}, nil,
+		),
+		fwK8sAutomatedControl(
+			"5.2.5", "Pod Security Standards",
+			"Minimize containers with privilege escalation, dangerous capabilities, or root execution",
+			"Checks persisted cluster posture evidence for dangerous capabilities, privilege escalation, and root execution on exposed workloads.",
+			"Drop dangerous capabilities, set allowPrivilegeEscalation false, and run containers as non-root.",
+			[]string{"K8S-004", "K8S-010"}, nil,
+		),
+		fwK8sAutomatedControl(
+			"5.1.1", "RBAC and Service Accounts",
+			"Ensure cluster-admin role is only used where required",
+			"Checks persisted cluster posture evidence for cluster-admin bindings to non-system or broad subjects.",
+			"Bind cluster-admin only to tightly controlled, audited individual identities and avoid broad groups.",
+			[]string{"K8S-007"}, nil,
+		),
+		fwK8sAutomatedControl(
+			"5.1.3", "RBAC and Service Accounts",
+			"Minimize wildcard and privilege-escalation permissions in RBAC Roles and ClusterRoles",
+			"Checks persisted cluster posture evidence for risky RBAC grants including wildcard, escalation, secret read, and pod exec permissions.",
+			"Restrict RBAC rules to least privilege and avoid wildcard, escalation, secret read, pod exec, and token creation grants.",
+			[]string{"K8S-008"}, nil,
+		),
+		fwK8sAutomatedControl(
+			"5.1.5", "RBAC and Service Accounts",
+			"Ensure default service accounts are not actively used and tokens are not automounted",
+			"Checks persisted cluster posture evidence for workloads using the default ServiceAccount or automounting ServiceAccount tokens.",
+			"Assign dedicated least-privilege ServiceAccounts and disable automountServiceAccountToken where API access is not required.",
+			[]string{"K8S-005", "K8S-006"}, nil,
+		),
+		fwK8sPartialControl(
+			"5.3.2", "Network Policies and Pod Security Admission",
+			"Ensure exposed workloads are minimized and namespaces enforce NetworkPolicy and Pod Security Admission",
+			"Checks persisted cluster posture evidence for exposed workloads; NetworkPolicy and Pod Security Admission enforcement are not collected in posture reports and require manual review.",
+			"Review namespace NetworkPolicy coverage and Pod Security Admission labels and enforcement directly on the cluster.",
+			"Limit external exposure, prefer internal services, restrict NodePort or host port usage, and enforce NetworkPolicy and Pod Security Admission.",
+			[]string{"K8S-009"}, nil,
+		),
+		fwK8sAutomatedControl(
+			"1.2.1", "Control Plane API Server",
+			"Ensure anonymous API server requests are disallowed",
+			"Checks persisted cluster audit log evidence for anonymous API access findings.",
+			"Disable anonymous authentication and anonymous authorization on the Kubernetes API server.",
+			nil, []string{"K8S-AUDIT-004"},
+		),
+		fwK8sAutomatedControl(
+			"3.2.1", "Control Plane Audit Logging",
+			"Ensure Kubernetes audit logs show no unauthorized pod exec, RBAC escalation, privileged pod creation, or ServiceAccount token creation",
+			"Checks persisted cluster audit log evidence for interactive pod access, RBAC escalation, privileged pod creation, and ServiceAccount token creation.",
+			"Review and remove unauthorized access paths, tighten RBAC, and restrict privileged pod and token creation.",
+			nil, []string{"K8S-AUDIT-001", "K8S-AUDIT-003", "K8S-AUDIT-005", "K8S-AUDIT-006"},
+		),
+	}
+	return fwBuildKubernetesFrameworkDef(
+		FrameworkCISKubernetes,
+		"CIS Kubernetes Benchmark",
+		"1.9.0",
+		"CIS Kubernetes Benchmark controls evaluated from persisted cluster posture findings and audit log reports.",
 		controls,
 	)
 }
