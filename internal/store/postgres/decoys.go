@@ -110,13 +110,21 @@ func (s *PostgresStore) PruneExpiredDecoyReplayNonces(ctx context.Context, now t
 }
 
 func (s *PostgresStore) ListDecoyCorroboratingFindingIDs(ctx context.Context, workspaceID, hostID string, since, now time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, COALESCE(evidence_json::jsonb->>'evidence_observed_at','') FROM findings
-		WHERE workspace_id=$1 AND host_id=$2 AND status='open' AND last_seen_at BETWEEN $3 AND $4
-		AND category IN ($5,$6,$7) AND rule_id<>$8
-		AND LOWER(TRIM(COALESCE(evidence_json::jsonb->>'source','')))<>$9
-		AND COALESCE(evidence_json::jsonb->'evidence_unverified','false') NOT IN ('true','1')
-		AND COALESCE(evidence_json::jsonb->'evidence_carried_forward','false') NOT IN ('true','1')
-		ORDER BY last_seen_at DESC, id LIMIT 64`, workspaceID, hostID, pgTime(since), pgTime(now),
+	// Round the inclusive last_seen_at bound up, keeping nanoseconds for evidence_observed_at.
+	lower := pgTime(since.Add(time.Microsecond - time.Nanosecond))
+	// PostgreSQL rejects escaped NUL even when extracting an unrelated JSON field.
+	// U+0001 works across database encodings and cannot match a source, flag or timestamp.
+	rows, err := s.db.QueryContext(ctx, `WITH candidates AS (
+			SELECT id, last_seen_at, replace(evidence_json, E'\\u0000', E'\\u0001')::jsonb AS evidence
+			FROM findings
+			WHERE workspace_id=$1 AND host_id=$2 AND status='open' AND last_seen_at BETWEEN $3 AND $4
+			AND category IN ($5,$6,$7) AND rule_id<>$8
+		)
+		SELECT id, COALESCE(evidence->>'evidence_observed_at','') FROM candidates
+		WHERE LOWER(TRIM(COALESCE(evidence->>'source','')))<>$9
+		AND COALESCE(evidence->'evidence_unverified','false') NOT IN ('true','1')
+		AND COALESCE(evidence->'evidence_carried_forward','false') NOT IN ('true','1')
+		ORDER BY last_seen_at DESC, id LIMIT 64`, workspaceID, hostID, lower, pgTime(now),
 		models.CategoryRuntime, models.CategoryFIM, models.CategoryLogs, models.RuleExternalDecoyAlert, models.LogSourceExternalDecoy)
 	if err != nil {
 		return nil, SanitizeError(err)

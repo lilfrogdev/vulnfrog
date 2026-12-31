@@ -386,9 +386,6 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	} else if recovered > 0 {
 		log.Printf("recovered %d abandoned governance audit prune marker(s)", recovered)
 	}
-	if haMode {
-		go api.RunHAStatePruner(ctx, st, haStatePruneInterval)
-	}
 
 	lsCfg := logstore.Config{
 		Driver:                     cfg.LogStore.Driver,
@@ -593,6 +590,9 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	go runOfflineDetector(ctx, st, cfg.OfflineCheckInterval)
 	go runAuthArtifactPruner(ctx, st)
 	go runSignalPruner(ctx, st)
+	if haMode {
+		go api.RunHAStatePruner(ctx, st, haStatePruneInterval)
+	}
 	logDays, historyDays, snapshotDays := cfg.LogStore.RetentionDays, cfg.EffectiveHistoryRetentionDays(), cfg.EffectiveSnapshotRetentionDays()
 	if logDays > 0 || historyDays > 0 || snapshotDays > 0 {
 		go runRetentionPruner(ctx, st, ls, logDays, historyDays, snapshotDays, cfg.Retention.PruneInterval)

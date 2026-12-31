@@ -8,6 +8,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 )
 
 func TestPostgresDecoyReplayAndWorkspaceCascade(t *testing.T) {
@@ -129,5 +130,79 @@ func TestPostgresDecoyCorroboration(t *testing.T) {
 	mustNoErr(t, err)
 	if len(ids) != 16 || ids[15] != "valid-14" {
 		t.Fatalf("corroboration limit: %v", ids)
+	}
+}
+
+func TestPostgresDecoyCorroborationParity(t *testing.T) {
+	pg := testPostgres(t)
+	lite, err := sqlite.Open(":memory:")
+	mustNoErr(t, err)
+	t.Cleanup(func() { mustNoErr(t, lite.Close()) })
+
+	ws := models.DefaultWorkspaceID
+	at := time.Unix(1700000000, 123456000).UTC()
+	since := at.Add(time.Nanosecond)
+	next := at.Add(time.Microsecond)
+	finding := func(id string, evidence map[string]any) models.Finding {
+		return models.Finding{ID: id, Fingerprint: id, RuleID: "rule", Category: models.CategoryRuntime, Evidence: evidence}
+	}
+	for name, s := range map[string]store.Store{"sqlite": lite, "postgres": pg} {
+		t.Run(name+"/since", func(t *testing.T) {
+			ctx := t.Context()
+			mustNoErr(t, s.UpsertHost(ctx, models.Host{ID: "bounds", WorkspaceID: ws, Hostname: "bounds", CreatedAt: at}))
+			_, err := s.UpsertFindings(ctx, ws, "bounds", []models.Finding{finding("first", nil)}, at)
+			mustNoErr(t, err)
+			_, err = s.UpsertFindings(ctx, ws, "bounds", []models.Finding{
+				finding("next", nil),
+				finding("observed-at", map[string]any{"evidence_observed_at": since.Format(time.RFC3339Nano)}),
+				finding("observed-before", map[string]any{"evidence_observed_at": at.Format(time.RFC3339Nano)}),
+			}, next)
+			mustNoErr(t, err)
+			for _, tc := range []struct {
+				start time.Time
+				want  []string
+			}{
+				{at, []string{"next", "observed-at", "observed-before", "first"}},
+				{since, []string{"next", "observed-at"}},
+			} {
+				ids, err := s.ListDecoyCorroboratingFindingIDs(ctx, ws, "bounds", tc.start, next)
+				mustNoErr(t, err)
+				if !slices.Equal(ids, tc.want) {
+					t.Errorf("since %s: got %v, want %v", tc.start, ids, tc.want)
+				}
+			}
+		})
+		t.Run(name+"/escaped-NUL", func(t *testing.T) {
+			ctx := t.Context()
+			mustNoErr(t, s.UpsertHost(ctx, models.Host{ID: "nul", WorkspaceID: ws, Hostname: "nul", CreatedAt: at}))
+			// Source and flag exclusions precede LIMIT 64. Invalid observations consume a slot.
+			var findings []models.Finding
+			excluded := []map[string]any{
+				{"detail": "ok\x00note", "source": "external_decoy"},
+				{"detail": "ok\x00note", "evidence_unverified": true},
+				{"detail": "ok\x00note", "evidence_carried_forward": 1},
+			}
+			for i := range 65 {
+				findings = append(findings, finding(fmt.Sprintf("excluded-%02d", i), excluded[i%len(excluded)]))
+			}
+			for i := range 63 {
+				findings = append(findings, finding(fmt.Sprintf("invalid-%02d", i), map[string]any{"evidence_observed_at": "invalid"}))
+			}
+			findings = append(findings,
+				finding("valid-64", map[string]any{"detail": "ok\x00note", "literal": `\u0000`}),
+				finding("valid-65", nil))
+			_, err := s.UpsertFindings(ctx, ws, "nul", findings, at)
+			mustNoErr(t, err)
+			ids, err := s.ListDecoyCorroboratingFindingIDs(ctx, ws, "nul", at, next)
+			mustNoErr(t, err)
+			if !slices.Equal(ids, []string{"valid-64"}) {
+				t.Fatalf("got %v, want only valid-64", ids)
+			}
+			stored, err := s.GetFinding(ctx, ws, "valid-64")
+			mustNoErr(t, err)
+			if stored.Evidence["detail"] != "ok\x00note" || stored.Evidence["literal"] != `\u0000` {
+				t.Fatal("stored evidence changed")
+			}
+		})
 	}
 }
