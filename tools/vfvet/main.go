@@ -1120,6 +1120,7 @@ var layerDAGLayers = map[string]int{
 	"internal/proof":             0,
 	"internal/releaseverify":     0,
 	"internal/metrics":           0,
+	"internal/store/sqlutil":     0,
 	"internal/testdb":            0,
 	"internal/config":            1,
 	"internal/pkgidentity":       1,
