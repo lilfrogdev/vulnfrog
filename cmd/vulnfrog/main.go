@@ -390,6 +390,8 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdMCP(cmdArgs, g)
 	case "mcp-config":
 		return a.cmdMCPConfig(cmdArgs, g)
+	case "plugin":
+		return a.cmdPlugin(cmdArgs, g)
 	case "report":
 		return a.cmdReport(cmdArgs, g)
 	case "bundle":
@@ -409,6 +411,9 @@ func (a *cliApp) run(args []string) int {
 	case "grants":
 		return a.cmdGrants(cmdArgs, g)
 	default:
+		if code, handled := a.dispatchPluginCommand(command, cmdArgs, g); handled {
+			return code
+		}
 		fmt.Fprintf(a.stderr, "vulnfrog: unknown command %q\n", command)
 		fmt.Fprintln(a.stderr, "run 'vulnfrog help' for usage")
 		return 2
@@ -534,6 +539,7 @@ Commands:
                   (create, command, ssh, list, pending, approve, reject)
     mcp           Run stdio MCP bridge for local MCP clients
     mcp-config    Print or write MCP client configuration
+    plugin        Manage signed offline CLI plugins (list, verify, pack, install, remove, run)
     migrate       Generate a Wazuh migration plan and parity artifacts
     report        Generate a fleet report
     bundle        Generate keys, sign, and verify offline advisory bundles

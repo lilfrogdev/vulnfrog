@@ -917,7 +917,7 @@ func checkAgentDeps(root string) []finding {
 		results = append(results, <-ch)
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].arch < results[j].arch })
-	forbidden := regexp.MustCompile(`modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex)|cmd/vulnfrog|golang\.org/x/term`)
+	forbidden := regexp.MustCompile(`modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex|pluginhost)|cmd/vulnfrog|golang\.org/x/term`)
 	var findings []finding
 	for _, res := range results {
 		if res.err != nil {
@@ -1156,6 +1156,7 @@ var layerDAGLayers = map[string]int{
 	"internal/api":               3,
 	"internal/mcp":               3,
 	"internal/client":            3,
+	"internal/pluginhost":        3,
 	"internal/vex/cmd/vexgen":    4,
 	"cmd/vulnfrog":               4,
 	"cmd/agent":                  4,

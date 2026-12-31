@@ -290,6 +290,12 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	pluginProviders, err := loadHubPluginProviders(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server: load plugins: %s\n", secret.ScrubSecrets(err.Error()))
+		return 1
+	}
+
 	var metricsReg *metrics.Registry
 	var metricsSrv *http.Server
 	var metricsLn net.Listener
@@ -458,6 +464,12 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		ShutdownCtx: ctx,
 	})
 	defer mcpSrv.Close()
+	for _, provider := range pluginProviders {
+		if err := mcpSrv.RegisterPluginProvider(provider); err != nil {
+			fmt.Fprintf(stderr, "vulnfrog server: register plugin: %s\n", secret.ScrubSecrets(err.Error()))
+			return 1
+		}
+	}
 
 	apiSrv = api.NewServer(api.Options{
 		Store:                   st,

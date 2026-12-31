@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,13 +9,17 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/releaseverify"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 	"gopkg.in/yaml.v3"
 )
 
@@ -86,6 +91,23 @@ func (c *TLSConfig) OutboundMinVersionUint16() (uint16, error) {
 	return netutil.ParseTLSMinVersion(c.OutboundMinVersion)
 }
 
+type PluginsConfig struct {
+	Dir            string                `yaml:"dir"`
+	PubKeyFile     string                `yaml:"pubkey_file"`
+	DefaultTimeout time.Duration         `yaml:"default_timeout"`
+	Allow          []AllowedPluginConfig `yaml:"allow"`
+}
+
+type AllowedPluginConfig struct {
+	Name       string   `yaml:"name"`
+	Version    string   `yaml:"version,omitempty"`
+	SHA256     string   `yaml:"sha256"`
+	AllowedEnv []string `yaml:"allowed_env,omitempty"`
+	Perm       string   `yaml:"perm,omitempty"`
+	AnyPerms   []string `yaml:"any_perms,omitempty"`
+	AllPerms   []string `yaml:"all_perms,omitempty"`
+}
+
 type HubConfig struct {
 	ListenAddr                    string        `yaml:"listen_addr"`
 	MetricsListenAddr             string        `yaml:"metrics_listen"`
@@ -121,6 +143,7 @@ type HubConfig struct {
 	RateLimit               RateLimitConfig   `yaml:"rate_limit"`
 	OIDC                    OIDCConfig        `yaml:"oidc"`
 	TLS                     TLSConfig         `yaml:"tls"`
+	Plugins                 PluginsConfig     `yaml:"plugins"`
 }
 
 type hubYAML struct {
@@ -152,6 +175,15 @@ type hubYAML struct {
 	RateLimit               *rateLimitYAML    `yaml:"rate_limit"`
 	OIDC                    *oidcYAML         `yaml:"oidc"`
 	TLS                     *tlsYAML          `yaml:"tls"`
+	Plugins                 *pluginsYAML      `yaml:"plugins"`
+}
+
+type pluginsYAML struct {
+	Dir              string                `yaml:"dir"`
+	PubKeyFile       string                `yaml:"pubkey_file"`
+	DefaultTimeout   *string               `yaml:"default_timeout"`
+	AllowUnsignedDev *bool                 `yaml:"allow_unsigned_dev"`
+	Allow            []AllowedPluginConfig `yaml:"allow"`
 }
 
 func decodeYAMLNodeString(node yaml.Node) (string, bool, error) {
@@ -373,6 +405,9 @@ func LoadHubConfig(path string) (HubConfig, error) {
 	if err := ValidateOIDCConfig(&cfg.OIDC); err != nil {
 		return cfg, err
 	}
+	if err := ValidatePluginsConfig(&cfg.Plugins); err != nil {
+		return cfg, err
+	}
 	if err := cfg.ValidateMetricsListenAddr(); err != nil {
 		return cfg, fmt.Errorf("server: metrics_listen: %w", err)
 	}
@@ -580,6 +615,11 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	}
 	if src.TLS != nil {
 		if err := mergeTLS(&dst.TLS, *src.TLS); err != nil {
+			return err
+		}
+	}
+	if src.Plugins != nil {
+		if err := mergePlugins(&dst.Plugins, *src.Plugins); err != nil {
 			return err
 		}
 	}
@@ -812,6 +852,13 @@ func expandHubConfig(cfg *HubConfig) {
 	}
 
 	expandDeclarative(&cfg.Declarative)
+	cfg.Plugins.Dir = ExpandEnvVars(cfg.Plugins.Dir)
+	cfg.Plugins.PubKeyFile = ExpandEnvVars(cfg.Plugins.PubKeyFile)
+	for i := range cfg.Plugins.Allow {
+		cfg.Plugins.Allow[i].Name = ExpandEnvVars(cfg.Plugins.Allow[i].Name)
+		cfg.Plugins.Allow[i].Version = ExpandEnvVars(cfg.Plugins.Allow[i].Version)
+		cfg.Plugins.Allow[i].SHA256 = ExpandEnvVars(cfg.Plugins.Allow[i].SHA256)
+	}
 }
 
 func applyHubEnv(cfg *HubConfig) error {
@@ -1384,6 +1431,183 @@ func validateACMEDomain(domain string) error {
 			continue
 		}
 		return fmt.Errorf("server: tls.domains: domain %q contains invalid character %q", domain, c)
+	}
+	return nil
+}
+
+func mergePlugins(dst *PluginsConfig, src pluginsYAML) error {
+	if src.AllowUnsignedDev != nil && *src.AllowUnsignedDev {
+		return errors.New("server: plugins.allow_unsigned_dev is forbidden on Hub; unsigned plugins are strictly CLI-only")
+	}
+	if src.Dir != "" {
+		dst.Dir = src.Dir
+	}
+	if src.PubKeyFile != "" {
+		dst.PubKeyFile = src.PubKeyFile
+	}
+	if src.DefaultTimeout != nil {
+		raw := strings.TrimSpace(ExpandEnvVars(*src.DefaultTimeout))
+		if raw == "" {
+			return errors.New("server: plugins.default_timeout must not be empty")
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("server: plugins.default_timeout: invalid duration %q", raw)
+		}
+		if d <= 0 {
+			return fmt.Errorf("server: plugins.default_timeout must be > 0, got %s", d)
+		}
+		dst.DefaultTimeout = d
+	}
+	if src.Allow != nil {
+		dst.Allow = make([]AllowedPluginConfig, len(src.Allow))
+		for i, entry := range src.Allow {
+			entry.AllowedEnv = append([]string(nil), entry.AllowedEnv...)
+			entry.AnyPerms = append([]string(nil), entry.AnyPerms...)
+			entry.AllPerms = append([]string(nil), entry.AllPerms...)
+			dst.Allow[i] = entry
+		}
+	}
+	return nil
+}
+
+func ValidatePluginsConfig(cfg *PluginsConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	cfg.Dir = strings.TrimSpace(cfg.Dir)
+	cfg.PubKeyFile = strings.TrimSpace(cfg.PubKeyFile)
+	if cfg.DefaultTimeout < 0 {
+		return fmt.Errorf("server: plugins.default_timeout must be >= 0, got %s", cfg.DefaultTimeout)
+	}
+	if cfg.Dir == "" && cfg.PubKeyFile == "" && len(cfg.Allow) == 0 {
+		return nil
+	}
+	if cfg.Dir == "" && len(cfg.Allow) > 0 {
+		cfg.Dir = "/usr/libexec/vulnfrog/plugins"
+	}
+	if cfg.Dir != "" {
+		if err := validateSafeHubPluginPath("plugins.dir", cfg.Dir); err != nil {
+			return err
+		}
+		cfg.Dir = path.Clean(cfg.Dir)
+	}
+	if len(cfg.Allow) > 0 && cfg.PubKeyFile == "" {
+		return errors.New("server: plugins.pubkey_file is required when plugins.allow is configured")
+	}
+	if cfg.PubKeyFile != "" {
+		if err := validateSafeHubPluginPath("plugins.pubkey_file", cfg.PubKeyFile); err != nil {
+			return err
+		}
+		cfg.PubKeyFile = path.Clean(cfg.PubKeyFile)
+	}
+	seen := make(map[string]struct{}, len(cfg.Allow))
+	for i := range cfg.Allow {
+		entry := &cfg.Allow[i]
+		entry.Name = strings.TrimSpace(entry.Name)
+		entry.Version = strings.TrimSpace(entry.Version)
+		entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
+		entry.Perm = strings.TrimSpace(entry.Perm)
+		if !validPluginConfigName(entry.Name) {
+			return fmt.Errorf("server: plugins.allow[%d].name %q is invalid", i, entry.Name)
+		}
+		if _, dup := seen[entry.Name]; dup {
+			return fmt.Errorf("server: plugins.allow contains duplicate plugin %q", entry.Name)
+		}
+		seen[entry.Name] = struct{}{}
+		if entry.Version != "" {
+			parsedVer, err := version.ParseSemver(entry.Version)
+			if err != nil || parsedVer.ExactTag() != entry.Version {
+				return fmt.Errorf("server: plugins.allow[%s].version %q must be canonical semver vX.Y.Z", entry.Name, entry.Version)
+			}
+		}
+		if len(entry.SHA256) != 64 {
+			return fmt.Errorf("server: plugins.allow[%s].sha256 must be a 64-character hex SHA-256 digest", entry.Name)
+		}
+		if _, err := hex.DecodeString(entry.SHA256); err != nil {
+			return fmt.Errorf("server: plugins.allow[%s].sha256 is invalid hex", entry.Name)
+		}
+		if entry.Perm != "" && !models.ValidPermission(entry.Perm) {
+			return fmt.Errorf("server: plugins.allow[%s].perm %q is invalid", entry.Name, entry.Perm)
+		}
+		for j, p := range entry.AnyPerms {
+			trimmed := strings.TrimSpace(p)
+			if !models.ValidPermission(trimmed) {
+				return fmt.Errorf("server: plugins.allow[%s].any_perms contains invalid permission %q", entry.Name, p)
+			}
+			entry.AnyPerms[j] = trimmed
+		}
+		for j, p := range entry.AllPerms {
+			trimmed := strings.TrimSpace(p)
+			if !models.ValidPermission(trimmed) {
+				return fmt.Errorf("server: plugins.allow[%s].all_perms contains invalid permission %q", entry.Name, p)
+			}
+			entry.AllPerms[j] = trimmed
+		}
+		for _, envName := range entry.AllowedEnv {
+			if err := validatePluginConfigEnvName(envName); err != nil {
+				return fmt.Errorf("server: plugins.allow[%s].allowed_env: %w", entry.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func validateSafeHubPluginPath(field, raw string) error {
+	if strings.IndexFunc(raw, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return fmt.Errorf("server: %s contains control characters", field)
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return fmt.Errorf("server: %s must be an absolute path", field)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return fmt.Errorf("server: %s must not contain '..' segments", field)
+		}
+	}
+	clean := path.Clean(raw)
+	if clean == "/" || releaseverify.IsUnsafeTrustPath(clean) {
+		return fmt.Errorf("server: %s %q is in an untrusted location", field, clean)
+	}
+	return nil
+}
+
+func validPluginConfigName(name string) bool {
+	if len(name) == 0 || len(name) > 63 || name[0] < 'a' || name[0] > 'z' || name[len(name)-1] == '-' || strings.Contains(name, "--") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validatePluginConfigEnvName(name string) error {
+	if name == "" {
+		return errors.New("env var name must not be empty")
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		if i == 0 {
+			ok = (c >= 'A' && c <= 'Z') || c == '_'
+		}
+		if !ok {
+			return fmt.Errorf("invalid env var name %q", name)
+		}
+	}
+	for _, prefix := range []string{"VULNFROG_", "LD_", "DYLD_", "OIDC_", "SCIM_", "DATABASE_", "DB_", "SESSION_", "PROOF_"} {
+		if strings.HasPrefix(name, prefix) {
+			return fmt.Errorf("forbidden env var %q", name)
+		}
+	}
+	switch name {
+	case "GODEBUG", "GOFIPS140", "PATH", "HOME", "TMPDIR", "LANG", "TZ", "IFS", "BASH_ENV", "ENV":
+		return fmt.Errorf("forbidden env var %q", name)
 	}
 	return nil
 }
