@@ -248,6 +248,7 @@ code_jobs = [
     "linux-packaging",
     "windows-cli",
     "ebpf-kernel-gate",
+    "postgres-ha",
 ]
 required_jobs = ["changes", "site-check", "docker", "test"] + code_jobs
 for name in required_jobs:
@@ -306,6 +307,7 @@ expected_env_fields = [
     ("LINUX_PACKAGING_RESULT", "linux-packaging", "result"),
     ("WINDOWS_CLI_RESULT", "windows-cli", "result"),
     ("EBPF_KERNEL_GATE_RESULT", "ebpf-kernel-gate", "result"),
+    ("POSTGRES_HA_RESULT", "postgres-ha", "result"),
     ("SITE_CHECK_RESULT", "site-check", "result"),
 ]
 for name, job, field in expected_env_fields:
@@ -344,6 +346,7 @@ expected_cache_markers = {
     "linux-packaging": ".github/ci-cache/linux-cross",
     "windows-cli": ".github/ci-cache/windows-cross",
     "ebpf-kernel-gate": ".github/ci-cache/ebpf-kernel",
+    "postgres-ha": ".github/ci-cache/race",
 }
 variant_contents = {}
 for job_name in code_jobs:
@@ -528,6 +531,41 @@ if not has_compile_ebpf_command(ebpf_commands):
 ebpf_run_cmd = find_fail_closed_ebpf_sudo_command(ebpf_commands)
 if not ebpf_run_cmd:
     fail("ebpf-kernel-gate must unconditionally run ${RUNNER_TEMP}/ebpf.test under sudo with pipefail and fail-closed SKIP/anchored-PASS enforcement")
+
+agent_steps = [
+    step["run"] for step in jobs["lint-and-fips"]["steps"]
+    if is_unconditional_failing_step(step) and step.get("name") == "Agent dependency isolation"
+]
+if len(agent_steps) != 1 or 'grep -E "$forbidden"' not in agent_steps[0]:
+    fail("lint-and-fips must enforce Agent dependency isolation")
+forbidden = re.search(r"(?m)^\s*forbidden='([^']+)'$", agent_steps[0])
+if not forbidden or r"github\.com/jackc/pgx|internal/store/postgres" not in forbidden.group(1):
+    fail("Agent dependency isolation must explicitly exclude pgx and the Postgres store")
+for dep in ("internal/pluginhost", "github.com/jackc/pgx/v5", "internal/store/postgres"):
+    if not re.search(forbidden.group(1), dep):
+        fail("Agent dependency isolation must reject %s" % dep)
+
+postgres_job = jobs.get("postgres-ha")
+if not isinstance(postgres_job, dict):
+    fail("ci.yml missing jobs.postgres-ha mapping")
+postgres_services = postgres_job.get("services")
+if not isinstance(postgres_services, dict):
+    fail("postgres-ha must define services mapping")
+postgres_service = postgres_services.get("postgres")
+if not isinstance(postgres_service, dict):
+    fail("postgres-ha must define services.postgres mapping")
+if postgres_service.get("image") != "postgres:16-alpine":
+    fail("postgres-ha services.postgres.image must be postgres:16-alpine")
+if not any(
+    "set -euo pipefail" in cmd
+    and "VULNFROG_POSTGRES_TEST_URL=" in cmd
+    and 'go test -race -v -count=1 ./internal/store/postgres/... | tee "$out"' in cmd
+    and """if grep -Fq -- '--- SKIP:' "$out"; then""" in cmd
+    and """if ! grep -Eq '^--- PASS: ' "$out"; then""" in cmd
+    and cmd.count("exit 1") >= 2
+    for cmd in unconditional_run_commands(postgres_job)
+):
+    fail("postgres-ha must run live tests, fail on --- SKIP: and require passing test output")
 
 with open(aggregator_path, "w", encoding="utf-8") as f:
     f.write(run)
@@ -770,6 +808,7 @@ SMOKE_NATIVE_RESULT
 LINUX_PACKAGING_RESULT
 WINDOWS_CLI_RESULT
 EBPF_KERNEL_GATE_RESULT
+POSTGRES_HA_RESULT
 "
 
 run_aggregator() {
@@ -798,6 +837,7 @@ run_aggregator() {
     LINUX_PACKAGING_RESULT="$code_result" \
     WINDOWS_CLI_RESULT="$code_result" \
     EBPF_KERNEL_GATE_RESULT="$code_result" \
+    POSTGRES_HA_RESULT="$code_result" \
     SITE_CHECK_RESULT="$site_check" \
     "$@" \
     bash "$WORK/aggregator.sh" >"$WORK/aggregator.log" 2>&1

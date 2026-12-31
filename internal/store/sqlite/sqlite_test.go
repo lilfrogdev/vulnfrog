@@ -24,7 +24,7 @@ var sqliteTestTemplate = testdb.NewTemplate(func(path string) (io.Closer, error)
 	return Open(path)
 })
 
-const expectedSchemaVersion = 30
+const expectedSchemaVersion = 31
 
 func newFreshTestStore(t *testing.T) *SQLiteStore {
 	t.Helper()

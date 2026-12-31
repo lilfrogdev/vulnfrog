@@ -900,16 +900,22 @@ func checkAgentDeps(root string) []finding {
 				"CGO_ENABLED=0",
 				"GOFIPS140=v1.0.0",
 			)
-			out, err := cmd.CombinedOutput()
-			text := string(out)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
 			var pkgs []string
-			for _, line := range strings.Split(text, "\n") {
+			for _, line := range strings.Split(stdout.String(), "\n") {
 				line = strings.TrimSpace(line)
 				if line != "" {
 					pkgs = append(pkgs, line)
 				}
 			}
-			ch <- result{arch: arch, pkgs: pkgs, err: err, out: strings.TrimSpace(text)}
+			errText := strings.TrimSpace(stderr.String())
+			if errText == "" {
+				errText = strings.TrimSpace(stdout.String())
+			}
+			ch <- result{arch: arch, pkgs: pkgs, err: err, out: errText}
 		}(arch)
 	}
 	results := make([]result, 0, len(arches))
@@ -917,7 +923,7 @@ func checkAgentDeps(root string) []finding {
 		results = append(results, <-ch)
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].arch < results[j].arch })
-	forbidden := regexp.MustCompile(`modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex|pluginhost)|cmd/vulnfrog|golang\.org/x/term`)
+	forbidden := regexp.MustCompile(`modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex|pluginhost)|cmd/vulnfrog|golang\.org/x/term|github\.com/jackc/pgx|internal/store/postgres`)
 	var findings []finding
 	for _, res := range results {
 		if res.err != nil {
@@ -1042,7 +1048,7 @@ var forbiddenDDL = regexp.MustCompile("(?is)\\bCREATE\\s+(?:TEMP\\s+|TEMPORARY\\
 
 func checkStorageBoundary(root string, _ bool) ([]finding, error) {
 	var findings []finding
-	err := walkGoFiles(root, []string{"internal/store/sqlite"}, nonTestFiles, func(rel, full string) error {
+	err := walkGoFiles(root, []string{"internal/store/sqlite", "internal/store/postgres"}, nonTestFiles, func(rel, full string) error {
 		src, err := readSource(full)
 		if err != nil {
 			return err
@@ -1147,6 +1153,7 @@ var layerDAGLayers = map[string]int{
 	"internal/auth/scim":         2,
 	"internal/store":             2,
 	"internal/store/sqlite":      2,
+	"internal/store/postgres":    2,
 	"internal/logstore":          2,
 	"internal/export":            2,
 	"internal/export/ocsf":       2,
@@ -1237,11 +1244,17 @@ func checkLayerDAG(root string, skipDeps bool) ([]finding, error) {
 	cmd := exec.Command("go", "list", "-json", "./internal/...", "./cmd/...")
 	cmd.Dir = root
 	cmd.Env = filteredEnv(os.Environ(), "CGO_ENABLED=0", "GOFIPS140=v1.0.0")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("go list -json ./internal/... ./cmd/... failed: %w: %s", err, strings.TrimSpace(string(out)))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errText := strings.TrimSpace(stderr.String())
+		if errText == "" {
+			errText = strings.TrimSpace(stdout.String())
+		}
+		return nil, fmt.Errorf("go list -json ./internal/... ./cmd/... failed: %w: %s", err, errText)
 	}
-	dec := json.NewDecoder(bytes.NewReader(out))
+	dec := json.NewDecoder(&stdout)
 	var pkgs []layerPkg
 	for {
 		var gp goListLayerPkg
@@ -1641,6 +1654,7 @@ func checkTypography(root string, _ bool) ([]finding, error) {
 
 var expectedDirectDeps = []string{
 	"github.com/cilium/ebpf",
+	"github.com/jackc/pgx/v5",
 	"github.com/parquet-go/parquet-go",
 	"golang.org/x/crypto",
 	"golang.org/x/sys",

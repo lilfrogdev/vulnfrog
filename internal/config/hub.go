@@ -108,27 +108,38 @@ type AllowedPluginConfig struct {
 	AllPerms   []string `yaml:"all_perms,omitempty"`
 }
 
+type DatabaseConfig struct {
+	Driver          string        `yaml:"driver"`
+	URL             string        `yaml:"url"`
+	MaxOpenConns    int           `yaml:"max_open_conns"`
+	MaxIdleConns    int           `yaml:"max_idle_conns"`
+	ConnMaxLifetime time.Duration `yaml:"conn_max_lifetime"`
+	SSLMode         string        `yaml:"sslmode"`
+	AllowInsecure   bool          `yaml:"allow_insecure"`
+}
+
 type HubConfig struct {
-	ListenAddr                    string        `yaml:"listen_addr"`
-	MetricsListenAddr             string        `yaml:"metrics_listen"`
-	BaseURL                       string        `yaml:"base_url"`
-	PublicURL                     string        `yaml:"public_url"`
-	DBPath                        string        `yaml:"db_path"`
-	SessionSecret                 string        `yaml:"session_secret"`
-	AdminEmail                    string        `yaml:"admin_email"`
-	AdminPassword                 string        `yaml:"admin_password"`
-	CookieSecure                  bool          `yaml:"cookie_secure"`
-	EnableOSV                     bool          `yaml:"enable_osv"`
-	AgentDownloadURL              string        `yaml:"agent_download_url"`
-	AgentBinaryDir                string        `yaml:"agent_binary_dir"`
-	OfflineBundlePath             string        `yaml:"offline_bundle_path"`
-	OfflineBundlePubKeyPath       string        `yaml:"offline_bundle_pubkey"`
-	OfflineBundlePubKeyConfigured bool          `yaml:"-"`
-	ProofSigningKeyFile           string        `yaml:"proof_signing_key_file"`
-	ProofSigningKeyFileConfigured bool          `yaml:"-"`
-	AirgapMode                    bool          `yaml:"airgap_mode"`
-	AllowHTTPBootstrap            bool          `yaml:"allow_http_bootstrap"`
-	OfflineBundleMaxAge           time.Duration `yaml:"offline_bundle_max_age"`
+	ListenAddr                    string         `yaml:"listen_addr"`
+	MetricsListenAddr             string         `yaml:"metrics_listen"`
+	BaseURL                       string         `yaml:"base_url"`
+	PublicURL                     string         `yaml:"public_url"`
+	DBPath                        string         `yaml:"db_path"`
+	Database                      DatabaseConfig `yaml:"database"`
+	SessionSecret                 string         `yaml:"session_secret"`
+	AdminEmail                    string         `yaml:"admin_email"`
+	AdminPassword                 string         `yaml:"admin_password"`
+	CookieSecure                  bool           `yaml:"cookie_secure"`
+	EnableOSV                     bool           `yaml:"enable_osv"`
+	AgentDownloadURL              string         `yaml:"agent_download_url"`
+	AgentBinaryDir                string         `yaml:"agent_binary_dir"`
+	OfflineBundlePath             string         `yaml:"offline_bundle_path"`
+	OfflineBundlePubKeyPath       string         `yaml:"offline_bundle_pubkey"`
+	OfflineBundlePubKeyConfigured bool           `yaml:"-"`
+	ProofSigningKeyFile           string         `yaml:"proof_signing_key_file"`
+	ProofSigningKeyFileConfigured bool           `yaml:"-"`
+	AirgapMode                    bool           `yaml:"airgap_mode"`
+	AllowHTTPBootstrap            bool           `yaml:"allow_http_bootstrap"`
+	OfflineBundleMaxAge           time.Duration  `yaml:"offline_bundle_max_age"`
 	// AdvisoryRefreshInterval is the background advisory refresh cadence; 0 disables the loop.
 	AdvisoryRefreshInterval time.Duration     `yaml:"advisory_refresh_interval"`
 	EPSSSpikeThreshold      float64           `yaml:"epss_spike_threshold"`
@@ -147,28 +158,29 @@ type HubConfig struct {
 }
 
 type hubYAML struct {
-	ListenAddr              string    `yaml:"listen_addr"`
-	MetricsListenAddr       string    `yaml:"metrics_listen"`
-	BaseURL                 string    `yaml:"base_url"`
-	PublicURL               string    `yaml:"public_url"`
-	DBPath                  string    `yaml:"db_path"`
-	SessionSecret           string    `yaml:"session_secret"`
-	AdminEmail              string    `yaml:"admin_email"`
-	AdminPassword           string    `yaml:"admin_password"`
-	LegacyDemo              *bool     `yaml:"demo"`
-	CookieSecure            *bool     `yaml:"cookie_secure"`
-	EnableOSV               *bool     `yaml:"enable_osv"`
-	AgentDownloadURL        string    `yaml:"agent_download_url"`
-	AgentBinaryDir          string    `yaml:"agent_binary_dir"`
-	OfflineBundlePath       string    `yaml:"offline_bundle_path"`
-	OfflineBundlePubKeyPath yaml.Node `yaml:"offline_bundle_pubkey"`
-	BundlePubKeyPath        yaml.Node `yaml:"bundle_pubkey"`
-	ProofSigningKeyFile     yaml.Node `yaml:"proof_signing_key_file"`
-	AirgapMode              *bool     `yaml:"airgap_mode"`
-	AllowHTTPBootstrap      *bool     `yaml:"allow_http_bootstrap"`
-	OfflineBundleMaxAge     yaml.Node `yaml:"offline_bundle_max_age"`
-	AdvisoryRefreshInterval *string   `yaml:"advisory_refresh_interval"`
-	EPSSSpikeThreshold      *float64  `yaml:"epss_spike_threshold"`
+	ListenAddr              string        `yaml:"listen_addr"`
+	MetricsListenAddr       string        `yaml:"metrics_listen"`
+	BaseURL                 string        `yaml:"base_url"`
+	PublicURL               string        `yaml:"public_url"`
+	DBPath                  string        `yaml:"db_path"`
+	Database                *databaseYAML `yaml:"database"`
+	SessionSecret           string        `yaml:"session_secret"`
+	AdminEmail              string        `yaml:"admin_email"`
+	AdminPassword           string        `yaml:"admin_password"`
+	LegacyDemo              *bool         `yaml:"demo"`
+	CookieSecure            *bool         `yaml:"cookie_secure"`
+	EnableOSV               *bool         `yaml:"enable_osv"`
+	AgentDownloadURL        string        `yaml:"agent_download_url"`
+	AgentBinaryDir          string        `yaml:"agent_binary_dir"`
+	OfflineBundlePath       string        `yaml:"offline_bundle_path"`
+	OfflineBundlePubKeyPath yaml.Node     `yaml:"offline_bundle_pubkey"`
+	BundlePubKeyPath        yaml.Node     `yaml:"bundle_pubkey"`
+	ProofSigningKeyFile     yaml.Node     `yaml:"proof_signing_key_file"`
+	AirgapMode              *bool         `yaml:"airgap_mode"`
+	AllowHTTPBootstrap      *bool         `yaml:"allow_http_bootstrap"`
+	OfflineBundleMaxAge     yaml.Node     `yaml:"offline_bundle_max_age"`
+	AdvisoryRefreshInterval *string       `yaml:"advisory_refresh_interval"`
+	EPSSSpikeThreshold      *float64      `yaml:"epss_spike_threshold"`
 	hubOperationsYAML       `yaml:",inline"`
 	LogStore                *logStoreYAML     `yaml:"log_store"`
 	Declarative             DeclarativeConfig `yaml:"declarative"`
@@ -184,6 +196,16 @@ type pluginsYAML struct {
 	DefaultTimeout   *string               `yaml:"default_timeout"`
 	AllowUnsignedDev *bool                 `yaml:"allow_unsigned_dev"`
 	Allow            []AllowedPluginConfig `yaml:"allow"`
+}
+
+type databaseYAML struct {
+	Driver          string    `yaml:"driver"`
+	URL             string    `yaml:"url"`
+	MaxOpenConns    yaml.Node `yaml:"max_open_conns"`
+	MaxIdleConns    yaml.Node `yaml:"max_idle_conns"`
+	ConnMaxLifetime yaml.Node `yaml:"conn_max_lifetime"`
+	SSLMode         string    `yaml:"sslmode"`
+	AllowInsecure   *bool     `yaml:"allow_insecure"`
 }
 
 func decodeYAMLNodeString(node yaml.Node) (string, bool, error) {
@@ -268,6 +290,7 @@ func DefaultHubConfig() HubConfig {
 		ListenAddr:              ":8080",
 		BaseURL:                 "http://localhost:8080",
 		DBPath:                  "./vulnfrog.db",
+		Database:                DatabaseConfig{Driver: "sqlite"},
 		EnableOSV:               true,
 		AdvisoryRefreshInterval: 30 * time.Minute,
 		EPSSSpikeThreshold:      0.20,
@@ -376,6 +399,9 @@ func LoadHubConfig(path string) (HubConfig, error) {
 		return cfg, err
 	}
 	if err := ValidateTLSConfig(&cfg.TLS); err != nil {
+		return cfg, err
+	}
+	if err := ValidateDatabaseConfig(&cfg.Database); err != nil {
 		return cfg, err
 	}
 	if cfg.PublicURL != "" {
@@ -613,6 +639,11 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	if src.OIDC != nil {
 		mergeOIDC(&dst.OIDC, *src.OIDC)
 	}
+	if src.Database != nil {
+		if err := mergeDatabase(&dst.Database, *src.Database); err != nil {
+			return err
+		}
+	}
 	if src.TLS != nil {
 		if err := mergeTLS(&dst.TLS, *src.TLS); err != nil {
 			return err
@@ -625,6 +656,89 @@ func mergeHubYAML(dst *HubConfig, src hubYAML) error {
 	}
 	if !declarativeEmpty(src.Declarative) {
 		dst.Declarative = src.Declarative
+	}
+	return nil
+}
+
+func mergeDatabase(dst *DatabaseConfig, src databaseYAML) error {
+	if src.Driver != "" {
+		dst.Driver = src.Driver
+	}
+	if src.URL != "" {
+		dst.URL = src.URL
+	}
+	if src.SSLMode != "" {
+		dst.SSLMode = src.SSLMode
+	}
+	if src.AllowInsecure != nil {
+		dst.AllowInsecure = *src.AllowInsecure
+	}
+	return errors.Join(
+		assignYAML(src.MaxOpenConns, "server: database.max_open_conns", &dst.MaxOpenConns, parseDatabaseNonNegativeInt),
+		assignYAML(src.MaxIdleConns, "server: database.max_idle_conns", &dst.MaxIdleConns, parseDatabaseNonNegativeInt),
+		assignYAML(src.ConnMaxLifetime, "server: database.conn_max_lifetime", &dst.ConnMaxLifetime, parseDatabaseDuration),
+	)
+}
+
+func parseDatabaseNonNegativeInt(raw string) (int, error) {
+	n, err := parseInt(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("must be >= 0, got %d", n)
+	}
+	return n, nil
+}
+
+func parseDatabaseDuration(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q", raw)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("must be >= 0, got %q", raw)
+	}
+	return d, nil
+}
+
+func ValidateDatabaseConfig(cfg *DatabaseConfig) error {
+	cfg.Driver = strings.ToLower(strings.TrimSpace(cfg.Driver))
+	if cfg.Driver == "" {
+		cfg.Driver = "sqlite"
+	}
+	switch cfg.Driver {
+	case "sqlite", "postgres":
+	default:
+		return fmt.Errorf("server: database.driver must be sqlite or postgres, got %q", cfg.Driver)
+	}
+	cfg.URL = strings.TrimSpace(cfg.URL)
+	cfg.SSLMode = strings.ToLower(strings.TrimSpace(cfg.SSLMode))
+	if cfg.MaxOpenConns < 0 {
+		return fmt.Errorf("server: database.max_open_conns must be >= 0, got %d", cfg.MaxOpenConns)
+	}
+	if cfg.MaxIdleConns < 0 {
+		return fmt.Errorf("server: database.max_idle_conns must be >= 0, got %d", cfg.MaxIdleConns)
+	}
+	if cfg.ConnMaxLifetime < 0 {
+		return fmt.Errorf("server: database.conn_max_lifetime must be >= 0, got %s", cfg.ConnMaxLifetime)
+	}
+	if cfg.MaxOpenConns > 0 && cfg.MaxIdleConns > cfg.MaxOpenConns {
+		return fmt.Errorf("server: database.max_idle_conns (%d) must not exceed max_open_conns (%d)", cfg.MaxIdleConns, cfg.MaxOpenConns)
+	}
+	if cfg.SSLMode != "" {
+		switch cfg.SSLMode {
+		case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+		default:
+			return fmt.Errorf("server: database.sslmode must be one of disable, allow, prefer, require, verify-ca, verify-full, got %q", cfg.SSLMode)
+		}
+	}
+	if cfg.Driver == "postgres" && cfg.URL == "" {
+		return errors.New("server: database.url (or VULNFROG_DATABASE_URL) is required when database.driver is postgres")
 	}
 	return nil
 }
@@ -800,6 +914,9 @@ func expandHubConfig(cfg *HubConfig) {
 	cfg.BaseURL = ExpandEnvVars(cfg.BaseURL)
 	cfg.PublicURL = ExpandEnvVars(cfg.PublicURL)
 	cfg.DBPath = ExpandEnvVars(cfg.DBPath)
+	cfg.Database.Driver = ExpandEnvVars(cfg.Database.Driver)
+	cfg.Database.URL = ExpandEnvVars(cfg.Database.URL)
+	cfg.Database.SSLMode = ExpandEnvVars(cfg.Database.SSLMode)
 	cfg.SessionSecret = ExpandEnvVars(cfg.SessionSecret)
 	cfg.AdminEmail = ExpandEnvVars(cfg.AdminEmail)
 	cfg.AdminPassword = ExpandEnvVars(cfg.AdminPassword)
@@ -876,6 +993,43 @@ func applyHubEnv(cfg *HubConfig) error {
 	}
 	if v := os.Getenv("VULNFROG_DB_PATH"); v != "" {
 		cfg.DBPath = v
+	}
+	if v := os.Getenv("VULNFROG_DATABASE_DRIVER"); v != "" {
+		cfg.Database.Driver = v
+	}
+	if v := os.Getenv("VULNFROG_DATABASE_URL"); v != "" {
+		cfg.Database.URL = v
+	}
+	if v := os.Getenv("VULNFROG_DATABASE_MAX_OPEN_CONNS"); v != "" {
+		n, err := parseDatabaseNonNegativeInt(v)
+		if err != nil {
+			return fmt.Errorf("VULNFROG_DATABASE_MAX_OPEN_CONNS: %w", err)
+		}
+		cfg.Database.MaxOpenConns = n
+	}
+	if v := os.Getenv("VULNFROG_DATABASE_MAX_IDLE_CONNS"); v != "" {
+		n, err := parseDatabaseNonNegativeInt(v)
+		if err != nil {
+			return fmt.Errorf("VULNFROG_DATABASE_MAX_IDLE_CONNS: %w", err)
+		}
+		cfg.Database.MaxIdleConns = n
+	}
+	if v := os.Getenv("VULNFROG_DATABASE_CONN_MAX_LIFETIME"); v != "" {
+		d, err := parseDatabaseDuration(v)
+		if err != nil {
+			return fmt.Errorf("VULNFROG_DATABASE_CONN_MAX_LIFETIME: %w", err)
+		}
+		cfg.Database.ConnMaxLifetime = d
+	}
+	if v := os.Getenv("VULNFROG_DATABASE_SSLMODE"); v != "" {
+		cfg.Database.SSLMode = v
+	}
+	if v := os.Getenv("VULNFROG_DATABASE_ALLOW_INSECURE"); v != "" {
+		b, ok := parseEnvBool(v)
+		if !ok {
+			return fmt.Errorf("VULNFROG_DATABASE_ALLOW_INSECURE: invalid bool %q", v)
+		}
+		cfg.Database.AllowInsecure = b
 	}
 	if v := os.Getenv("VULNFROG_SESSION_SECRET"); v != "" {
 		cfg.SessionSecret = v

@@ -277,6 +277,10 @@ func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if haRateLimitHandled(r.Context()) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if isHostTokenPath(r.URL.Path) {
 			setNoStoreHeaders(w)
 		}
