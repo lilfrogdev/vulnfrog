@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgdb"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -31,24 +32,7 @@ const (
 )
 
 func ParseOSRelease(content string) (distro, version string) {
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		value = strings.Trim(strings.TrimSpace(value), `"'`)
-		switch strings.TrimSpace(key) {
-		case "ID":
-			distro = value
-		case "VERSION_ID":
-			version = value
-		}
-	}
-	return distro, version
+	return pkgdb.ParseOSRelease(content)
 }
 
 func ParseProcUptime(content string) int64 {

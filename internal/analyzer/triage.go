@@ -136,10 +136,8 @@ type hostEvaluation struct {
 	host                     models.Host
 	snapshot                 *models.Snapshot
 	now                      time.Time
-	fwIdx                    firewallIndex
-	fwReady                  bool
+	baseIdx                  *snapshotIndex
 	reachIdx                 *reachabilityIndex
-	containerInv             *containerInventory
 	facts                    models.SnapshotFacts
 	result                   models.TriageHostResult
 	present                  bool
@@ -949,7 +947,7 @@ func evaluateHostWithStatus(query triageQuery, input TriageHostInput) (models.Tr
 			continue
 		}
 		if idx == nil {
-			idx = newHostRuntimeSnapshotIndex(facts, input.Snapshot, ev.now, ev.firewall(), nil)
+			idx = newHostRuntimeSnapshotIndexFrom(ev.snapshotIndex(), facts, input.Snapshot, ev.now, nil)
 		}
 		if idx.packageHasUnverifiedService(pkg.Name) {
 			ev.serviceStateUnverified = true
@@ -1527,9 +1525,65 @@ func unsupportedContainerReachability(snap *models.Snapshot, now time.Time) mode
 	return decision
 }
 
+func aggregateReachabilityDecision(decision models.ReachabilityDecision) models.ReachabilityDecision {
+	out := decision
+	out.Reasons = uniqueStrings(out.Reasons)
+	switch out.State {
+	case models.Reachable:
+		out.EvidenceHashes = sortedUniqueStrings(out.EvidenceHashes)
+	case models.Unknown:
+		out.EvidenceHashes = nil
+	}
+	return out
+}
+
+func uniqueStrings(values []string) []string {
+	if len(values) < 2 {
+		return values
+	}
+	dup := false
+	for i := 1; i < len(values) && !dup; i++ {
+		for j := 0; j < i; j++ {
+			if values[i] == values[j] {
+				dup = true
+				break
+			}
+		}
+	}
+	if !dup {
+		return values
+	}
+	out := values[:1]
+	for _, v := range values[1:] {
+		found := false
+		for _, existing := range out {
+			if existing == v {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func sortedUniqueStrings(values []string) []string {
+	if len(values) == 0 {
+		return values
+	}
+	out := uniqueStrings(values)
+	sort.Strings(out)
+	return out
+}
+
 func aggregateReachabilityDecisions(decisions []models.ReachabilityDecision) models.ReachabilityDecision {
 	if len(decisions) == 0 {
 		return EvaluateReachability(ReachabilityRequest{})
+	}
+	if len(decisions) == 1 {
+		return aggregateReachabilityDecision(decisions[0])
 	}
 	var bestReach *models.ReachabilityDecision
 	var unknowns []models.ReachabilityDecision
@@ -2560,12 +2614,15 @@ func evaluateVersionRangesChecked(ecosystem string, ranges []versionRange, insta
 	return versionNotAffected, "", "", false
 }
 
-func (ev *hostEvaluation) containers() *containerInventory {
-	if ev.containerInv == nil {
-		inv := newContainerInventory(ev.facts.Docker.Containers)
-		ev.containerInv = &inv
+func (ev *hostEvaluation) snapshotIndex() *snapshotIndex {
+	if ev.baseIdx == nil {
+		ev.baseIdx = newSnapshotIndex(ev.facts, false)
 	}
-	return ev.containerInv
+	return ev.baseIdx
+}
+
+func (ev *hostEvaluation) containers() *containerInventory {
+	return &ev.snapshotIndex().containerInv
 }
 
 func (ev *hostEvaluation) associateContainer(container models.DockerContainer, confirmed bool) {
@@ -2591,16 +2648,12 @@ func (ev *hostEvaluation) associateContainer(container models.DockerContainer, c
 }
 
 func (ev *hostEvaluation) firewall() firewallIndex {
-	if !ev.fwReady {
-		ev.fwIdx = newFirewallIndex(ev.facts.Firewall)
-		ev.fwReady = true
-	}
-	return ev.fwIdx
+	return ev.snapshotIndex().fwIdx
 }
 
 func (ev *hostEvaluation) reachability() *reachabilityIndex {
 	if ev.reachIdx == nil {
-		ev.reachIdx = newReachabilityIndexWithFirewall(ev.facts, ev.firewall())
+		ev.reachIdx = newReachabilityIndexForSnapshot(ev.facts, ev.snapshotIndex())
 	}
 	return ev.reachIdx
 }
@@ -2617,7 +2670,7 @@ func (ev *hostEvaluation) packageListeningSockets(name, version, arch string, ca
 		out = append(out, socket)
 	}
 	inv := ev.containers()
-	ctrNSPIDs := containerNamespacePIDSet(ev.facts.Processes)
+	ctrNSPIDs := ev.snapshotIndex().containerNSPIDs
 	for _, socket := range ev.facts.Ports {
 		if inv.owned(socket) {
 			continue

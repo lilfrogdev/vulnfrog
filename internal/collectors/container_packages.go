@@ -2,13 +2,15 @@ package collectors
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgdb"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgidentity"
 )
 
 const (
@@ -25,81 +27,73 @@ func ParseDpkgStatus(raw string, ctr models.DockerContainer) []models.ContainerP
 	return packages
 }
 
-func parseDpkgStatusCapped(raw string, ctr models.DockerContainer, maxRows, maxBytes int) ([]models.ContainerPackageInfo, bool, bool) {
-	packages := []models.ContainerPackageInfo{}
-	containerUbuntu := strings.Contains(strings.ToLower(ctr.Image), "ubuntu")
-	inferredFallback := make([]bool, 0)
-	total, truncated := 2, false
+type containerPackageCollector struct {
+	base     models.ContainerPackageInfo
+	packages []models.ContainerPackageInfo
+	budget   pkgdb.Budget
+}
 
-	appendPkg := func(pkg models.ContainerPackageInfo) bool {
-		if len(packages) >= maxRows {
-			truncated = true
-			return false
-		}
-		encoded, err := json.Marshal(pkg)
-		if err != nil {
-			truncated = true
-			return false
-		}
-		added := len(encoded)
-		if len(packages) > 0 {
-			added++
-		}
-		if total+added > maxBytes {
-			truncated = true
-			return false
-		}
-		total += added
-		packages = append(packages, pkg)
-		return true
+func newContainerPackageCollector(ctr models.DockerContainer, kind PackageDBKind, maxRows, maxBytes, hint int) containerPackageCollector {
+	return containerPackageCollector{
+		base: models.ContainerPackageInfo{
+			ContainerID: ctr.ID, ContainerName: ctr.Name, Image: ctr.Image, ImageDigest: ctr.ImageDigest, Manager: string(kind),
+		},
+		packages: make([]models.ContainerPackageInfo, 0, min(hint, max(0, maxRows), 1024)),
+		budget:   pkgdb.NewBudget(maxRows, maxBytes),
 	}
+}
 
-	malformed, stopped := walkDpkgStatus(raw, func(stanza dpkgStanza) bool {
-		ecosystem := "Debian"
-		originLower := strings.ToLower(strings.TrimSpace(stanza.origin))
-		maintLower := strings.ToLower(strings.TrimSpace(stanza.maintainer))
-		verLower := strings.ToLower(stanza.version)
-		inferred := false
-		if strings.HasPrefix(originLower, "ubuntu") || strings.Contains(verLower, "ubuntu") || strings.Contains(maintLower, "ubuntu") {
-			ecosystem = "Ubuntu"
-			containerUbuntu = true
-		} else if !strings.HasPrefix(originLower, "debian") && !strings.Contains(verLower, "deb") && !strings.Contains(maintLower, "debian") {
-			inferred = true
+func (c *containerPackageCollector) add(name, version, arch, ecosystem, origin string) bool {
+	pkg := c.base
+	pkg.Name, pkg.Version, pkg.Arch = name, version, arch
+	pkg.Ecosystem, pkg.Origin = ecosystem, origin
+	if !c.budget.Take(pkgdb.ContainerPackageInfoJSONLen(pkg)) {
+		return false
+	}
+	c.packages = append(c.packages, pkg)
+	return true
+}
+
+func packageHint(raw string, bytesPerRow, maxRows int) int {
+	if maxRows <= 0 {
+		return 0
+	}
+	hint := len(raw)/bytesPerRow + 1
+	if hint > maxRows {
+		hint = maxRows
+	}
+	if hint > 1024 {
+		hint = 1024
+	}
+	return hint
+}
+
+func parseDpkgStatusCapped(raw string, ctr models.DockerContainer, maxRows, maxBytes int) ([]models.ContainerPackageInfo, bool, bool) {
+	c := newContainerPackageCollector(ctr, PackageDBKindDpkg, maxRows, maxBytes, packageHint(raw, 160, maxRows))
+	fallback := "Debian"
+	if strings.Contains(strings.ToLower(ctr.Image), "ubuntu") {
+		fallback = "Ubuntu"
+	}
+	var inferredRows []int
+	malformed, stopped := pkgdb.WalkDpkgStatus(raw, func(s pkgdb.DpkgStanza) bool {
+		ecosystem, origin, inferred := pkgidentity.InferDebEcosystem(s.Version, s.Origin, s.Maintainer, fallback)
+		if ecosystem == "Ubuntu" {
+			fallback = "Ubuntu"
 		}
-		preservedOrigin := ""
-		if models.ThirdPartyDebVendor(stanza.version, stanza.origin, stanza.maintainer) != "" {
-			ecosystem = models.EcosystemThirdParty
-			inferred = false
-		} else if stanza.origin != "" && models.ThirdPartyDebVendor(stanza.version, "", "") != "" {
-			preservedOrigin = stanza.origin
-		}
-		pkg := models.ContainerPackageInfo{
-			ContainerID:   ctr.ID,
-			ContainerName: ctr.Name,
-			Image:         ctr.Image,
-			ImageDigest:   ctr.ImageDigest,
-			Name:          stanza.name,
-			Version:       stanza.version,
-			Arch:          stanza.arch,
-			Ecosystem:     ecosystem,
-			Manager:       "dpkg",
-			Origin:        preservedOrigin,
-		}
-		if !appendPkg(pkg) {
+		if !c.add(s.Name, s.Version, s.Arch, ecosystem, origin) {
 			return false
 		}
-		inferredFallback = append(inferredFallback, inferred)
+		if inferred && fallback == "Debian" {
+			inferredRows = append(inferredRows, len(c.packages)-1)
+		}
 		return true
 	})
-	truncated = truncated || stopped
-	if containerUbuntu {
-		for i, inferred := range inferredFallback {
-			if inferred && packages[i].Ecosystem == "Debian" {
-				packages[i].Ecosystem = "Ubuntu"
-			}
+	if fallback == "Ubuntu" {
+		for _, i := range inferredRows {
+			c.packages[i].Ecosystem = fallback
 		}
 	}
-	return packages, truncated, malformed
+	return c.packages, stopped, malformed
 }
 
 // ParseApkInstalled parses a /lib/apk/db/installed dump.
@@ -109,43 +103,20 @@ func ParseApkInstalled(raw string, ctr models.DockerContainer) []models.Containe
 }
 
 func parseApkInstalledCapped(raw string, ctr models.DockerContainer, maxRows, maxBytes int) ([]models.ContainerPackageInfo, bool, bool) {
-	packages := []models.ContainerPackageInfo{}
-	total, truncated := 2, false
-	malformed, stopped := walkApkInstalled(raw, func(stanza apkStanza) bool {
-		pkg := models.ContainerPackageInfo{
-			ContainerID:   ctr.ID,
-			ContainerName: ctr.Name,
-			Image:         ctr.Image,
-			ImageDigest:   ctr.ImageDigest,
-			Name:          stanza.name,
-			Version:       stanza.version,
-			Arch:          stanza.arch,
-			Ecosystem:     "Alpine",
-			Manager:       "apk",
-		}
-		if len(packages) >= maxRows {
-			truncated = true
-			return false
-		}
-		encoded, err := json.Marshal(pkg)
-		if err != nil {
-			truncated = true
-			return false
-		}
-		added := len(encoded)
-		if len(packages) > 0 {
-			added++
-		}
-		if total+added > maxBytes {
-			truncated = true
-			return false
-		}
-		total += added
-		packages = append(packages, pkg)
-		return true
+	c := newContainerPackageCollector(ctr, PackageDBKindApk, maxRows, maxBytes, packageHint(raw, 32, maxRows))
+	malformed, stopped := pkgdb.WalkApkInstalled(raw, func(s pkgdb.ApkStanza) bool {
+		return c.add(s.Name, s.Version, s.Arch, "Alpine", "")
 	})
-	truncated = truncated || stopped
-	return packages, truncated, malformed
+	return c.packages, stopped, malformed
+}
+
+func parseContainerRPM(data []byte, ctr models.DockerContainer, maxRows, maxBytes int) ([]models.ContainerPackageInfo, bool, bool) {
+	c := newContainerPackageCollector(ctr, PackageDBKindRpm, maxRows, maxBytes, 0)
+	partial, _ := pkgdb.WalkRPMDatabase("", data, func(p pkgdb.RPMPackage) bool {
+		return c.add(p.Name, p.Version, p.Arch, "Red Hat", "")
+	})
+	capped := c.budget.Capped() || (partial && len(c.packages) == pkgdb.MaxRPMPackages)
+	return c.packages, capped, partial && !capped
 }
 
 // CollectContainerPackages reads package databases via the read-only container archive API.
@@ -213,19 +184,12 @@ func collectContainerPackagesWithSource(ctx context.Context, docker models.Docke
 			return
 		}
 		ctr := r.ctr
-		readers := []struct {
-			kind  PackageDBKind
-			parse func(string, models.DockerContainer, int, int) ([]models.ContainerPackageInfo, bool, bool)
-		}{
-			{PackageDBKindDpkg, parseDpkgStatusCapped},
-			{PackageDBKindApk, parseApkInstalledCapped},
-		}
-		for _, reader := range readers {
+		for _, kind := range []PackageDBKind{PackageDBKindDpkg, PackageDBKindApk, PackageDBKindRpm} {
 			if ctx.Err() != nil {
 				r.canceled = true
 				return
 			}
-			raw, err := source.ReadPackageDB(ctx, ctr.ID, reader.kind)
+			raw, err := source.ReadPackageDB(ctx, ctr.ID, kind)
 			truncated := errors.Is(err, errContainerPackageDBTruncated)
 			if errors.Is(err, errContainerFileNotFound) {
 				continue
@@ -235,13 +199,28 @@ func collectContainerPackagesWithSource(ctx context.Context, docker models.Docke
 					r.canceled = true
 					return
 				}
+				var statusErr collectorStatusError
+				if errors.As(err, &statusErr) && statusErr.status == models.CollectorStatusUnsupported {
+					continue
+				}
 				r.failed = true
 				return
 			}
-			parsed, capped, malformed := reader.parse(string(raw), ctr, maxContainerPackagesRetained, maxContainerPackagesJSONBytes)
+			var parsed []models.ContainerPackageInfo
+			var capped, malformed bool
+			switch kind {
+			case PackageDBKindDpkg:
+				parsed, capped, malformed = parseDpkgStatusCapped(string(raw), ctr, maxContainerPackagesRetained, maxContainerPackagesJSONBytes)
+			case PackageDBKindApk:
+				parsed, capped, malformed = parseApkInstalledCapped(string(raw), ctr, maxContainerPackagesRetained, maxContainerPackagesJSONBytes)
+			case PackageDBKindRpm:
+				parsed, capped, malformed = parseContainerRPM(raw, ctr, maxContainerPackagesRetained, maxContainerPackagesJSONBytes)
+			}
 			if malformed {
 				r.failed = true
-				return
+				if kind != PackageDBKindRpm || (len(parsed) == 0 && !truncated) {
+					return
+				}
 			}
 			r.success = true
 			r.truncated = truncated || capped
@@ -254,7 +233,7 @@ func collectContainerPackagesWithSource(ctx context.Context, docker models.Docke
 	})
 	successes, failures, unsupported, canceled := 0, 0, 0, 0
 	truncated := false
-	budget := containerPackageBudget{total: 2}
+	budget := pkgdb.NewBudget(maxContainerPackagesRetained, maxContainerPackagesJSONBytes)
 	for i, r := range results {
 		if r == nil {
 			continue
@@ -276,15 +255,15 @@ func collectContainerPackagesWithSource(ctx context.Context, docker models.Docke
 		truncated = truncated || r.truncated
 		ctr := docker.Containers[i]
 		for _, pkg := range r.packages {
-			if budget.capped {
-				break
-			}
 			pkg.ContainerID, pkg.ContainerName = ctr.ID, ctr.Name
 			pkg.ImageDigest = ctr.ImageDigest
-			budget.add(&packages, pkg)
+			if !budget.Take(pkgdb.ContainerPackageInfoJSONLen(pkg)) {
+				break
+			}
+			packages = append(packages, pkg)
 		}
 	}
-	truncated = truncated || budget.capped
+	truncated = truncated || budget.Capped()
 	if checked > 0 && successes == 0 && failures > 0 && canceled == 0 {
 		return packages, statusError(models.CollectorStatusUnavailable, fmt.Errorf("container package read failed for %d container(s)", failures))
 	}
@@ -301,43 +280,35 @@ func collectContainerPackagesWithSource(ctx context.Context, docker models.Docke
 	return packages, nil
 }
 
-type containerPackageBudget struct {
-	total  int
-	capped bool
-}
-
-func (b *containerPackageBudget) add(packages *[]models.ContainerPackageInfo, pkg models.ContainerPackageInfo) {
-	if b.capped {
-		return
-	}
-	if len(*packages) >= maxContainerPackagesRetained {
-		b.capped = true
-		return
-	}
-	raw, err := json.Marshal(pkg)
-	if err != nil {
-		b.capped = true
-		return
-	}
-	added := len(raw)
-	if len(*packages) > 0 {
-		added++
-	}
-	if b.total+added > maxContainerPackagesJSONBytes {
-		b.capped = true
-		return
-	}
-	b.total += added
-	*packages = append(*packages, pkg)
-}
+var containerPackageDBDirs = []string{"/var/lib/dpkg", "/lib/apk", "/usr/lib/apk", "/var/lib/rpm", "/usr/lib/sysimage/rpm"}
 
 func containerMountsPackageDB(mounts []string) bool {
 	for _, m := range mounts {
-		if strings.Contains(m, "/var/lib/dpkg") || strings.Contains(m, "/lib/apk") {
-			return true
+		dst := containerMountDestination(m)
+		if dst == "" || dst == "." {
+			continue
+		}
+		for _, dir := range containerPackageDBDirs {
+			if dst == dir || dst == "/" || strings.HasPrefix(dir, dst+"/") || strings.HasPrefix(dst, dir+"/") {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func containerMountDestination(mount string) string {
+	mount = strings.TrimSpace(mount)
+	if mount == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(mount, ':'); idx >= 0 {
+		mount = mount[idx+1:]
+		if next := strings.IndexByte(mount, ':'); next >= 0 {
+			mount = mount[:next]
+		}
+	}
+	return path.Clean(strings.TrimSpace(mount))
 }
 
 var errContainerFileNotFound = errors.New("container file not found")

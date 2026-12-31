@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -126,6 +127,10 @@ func TestDockerCompatRequestAllowlist(t *testing.T) {
 		{"inspect", http.MethodGet, "/containers/aa1122334455/json", nil, false},
 		{"dpkg archive", http.MethodGet, "/containers/aa1122334455/archive", url.Values{"path": {"/var/lib/dpkg/status"}}, false},
 		{"apk archive", http.MethodGet, "/containers/aa1122334455/archive", url.Values{"path": {"/lib/apk/db/installed"}}, false},
+		{"rpm sqlite archive", http.MethodGet, "/containers/aa1122334455/archive", url.Values{"path": {"/var/lib/rpm/rpmdb.sqlite"}}, false},
+		{"sysimage rpm sqlite archive", http.MethodGet, "/containers/aa1122334455/archive", url.Values{"path": {"/usr/lib/sysimage/rpm/rpmdb.sqlite"}}, false},
+		{"rpm ndb archive", http.MethodGet, "/containers/aa1122334455/archive", url.Values{"path": {"/var/lib/rpm/Packages.db"}}, false},
+		{"sysimage rpm ndb archive", http.MethodGet, "/containers/aa1122334455/archive", url.Values{"path": {"/usr/lib/sysimage/rpm/Packages.db"}}, false},
 		{"post rejected", http.MethodPost, "/containers/json", nil, true},
 		{"versioned prefix rejected", http.MethodGet, "/v1.41/containers/json", nil, true},
 		{"exec endpoint rejected", http.MethodGet, "/containers/aa1122334455/exec", nil, true},
@@ -289,27 +294,172 @@ func TestDockerCompatSourceRejectsRedirects(t *testing.T) {
 	}
 }
 
-func TestDockerCompatSourceRPMUnsupportedWithoutRequests(t *testing.T) {
+func TestDockerCompatSourceRPM(t *testing.T) {
 	t.Parallel()
+	ctr := models.DockerContainer{ID: "aa1122334455", State: "running", Name: "web", Image: "fedora", ImageDigest: "sha256:digest"}
+	posture := models.DockerPosture{Available: true, Containers: []models.DockerContainer{ctr}}
+	sourceFor := func(t *testing.T, dbPath string, data []byte) ContainerSource {
+		t.Helper()
+		archive := makeSingleFileTar(t, filepath.Base(dbPath), string(data))
+		sock := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/containers/"+ctr.ID+"/archive" {
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				http.Error(w, "unexpected request", http.StatusForbidden)
+				return
+			}
+			if r.URL.Query().Get("path") != dbPath {
+				http.Error(w, "no such file", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-tar")
+			_, _ = w.Write(archive)
+		})
+		return NewDockerCompatSource("docker", sock)
+	}
+	for _, dbPath := range []string{"/var/lib/rpm/rpmdb.sqlite", "/usr/lib/sysimage/rpm/rpmdb.sqlite", "/var/lib/rpm/Packages.db", "/usr/lib/sysimage/rpm/Packages.db"} {
+		t.Run(dbPath, func(t *testing.T) {
+			data := rpmFixture(t, dbPath)
+			source := sourceFor(t, dbPath, data)
+			raw, err := source.ReadPackageDB(t.Context(), ctr.ID, PackageDBKindRpm)
+			if err != nil || !bytes.Equal(data, raw) {
+				t.Fatalf("read %d of %d bytes: %v", len(raw), len(data), err)
+			}
+			packages, err := collectContainerPackagesWithSource(t.Context(), posture, source)
+			want := models.ContainerPackageInfo{ContainerID: ctr.ID, ContainerName: ctr.Name, Image: ctr.Image, ImageDigest: ctr.ImageDigest,
+				Name: "OpenSSL-libs", Version: "1:3.0.7-24.el9", Arch: "x86_64", Manager: "rpm", Ecosystem: "Red Hat"}
+			if err != nil || len(packages) != 2 || packages[0] != want {
+				t.Fatalf("packages=%+v err=%v, want first row %+v", packages, err, want)
+			}
+			if !containerMountsPackageDB([]string{"/data:" + filepath.Dir(dbPath) + ":ro"}) {
+				t.Fatal("mounted RPM database eligible for deduplication")
+			}
+		})
+	}
+	t.Run("truncated binary", func(t *testing.T) {
+		data := make([]byte, maxContainerPackageBytes+1)
+		copy(data, rpmFixture(t, "rpmdb.sqlite"))
+		copy(data[10000:], "\n\nbinary")
+		source := sourceFor(t, "/var/lib/rpm/rpmdb.sqlite", data)
+		raw, err := source.ReadPackageDB(t.Context(), ctr.ID, PackageDBKindRpm)
+		if !errors.Is(err, errContainerPackageDBTruncated) || !bytes.Equal(raw, data[:maxContainerPackageBytes]) {
+			t.Fatalf("binary prefix changed, length=%d err=%v", len(raw), err)
+		}
+		packages, err := collectContainerPackagesWithSource(t.Context(), posture, source)
+		if len(packages) != 2 || statusOf(t, err) != models.CollectorStatusPartial || !isTruncatedError(err) {
+			t.Fatalf("truncated database: packages=%+v err=%v", packages, err)
+		}
+	})
+	t.Run("corrupt", func(t *testing.T) {
+		source := sourceFor(t, "/var/lib/rpm/Packages.db", []byte("RpmP"))
+		packages, err := collectContainerPackagesWithSource(t.Context(), posture, source)
+		if len(packages) != 0 || statusOf(t, err) != models.CollectorStatusUnavailable {
+			t.Fatalf("corrupt database: packages=%+v err=%v", packages, err)
+		}
+	})
+}
+
+func TestContainerMountsPackageDBAncestors(t *testing.T) {
+	t.Parallel()
+	for _, mount := range []string{
+		"/host/data:/var/lib:ro",
+		"/host/sys:/usr/lib/sysimage:ro",
+		"/host/var:/var",
+		"/host/root:/:ro",
+		"/host/usrlib:/usr/lib:ro",
+		"/host/dpkg:/var/lib/dpkg:ro",
+		"/host/status:/var/lib/dpkg/status:ro",
+		"/host/apk:/lib/apk/db:ro",
+		"/host/apk2:/usr/lib/apk:ro",
+		"/host/rpm:/var/lib/rpm:ro",
+		"/host/sysrpm:/usr/lib/sysimage/rpm:ro",
+		"bare:/var/lib/rpm",
+		"/var/lib/rpm",
+	} {
+		if !containerMountsPackageDB([]string{mount}) {
+			t.Errorf("mount %q not detected as package DB mount", mount)
+		}
+	}
+	for _, mount := range []string{
+		"/host/app:/app:ro",
+		"/host/data:/data",
+		"/host/bin:/usr/bin:ro",
+		"/host/other:/var/lib/other:ro",
+		"",
+	} {
+		if containerMountsPackageDB([]string{mount}) {
+			t.Errorf("unrelated mount %q rejected for deduplication", mount)
+		}
+	}
+}
+
+func TestReadOnlyImageDedupeRespectsAncestorMounts(t *testing.T) {
+	t.Parallel()
+	run := func(mounts []string) int {
+		ctrs := []models.DockerContainer{
+			{ID: "aa1122334455", Name: "web-a", State: "running", Image: "img", ImageID: "sha256:same", ReadOnlyRootfs: true, Mounts: mounts},
+			{ID: "bb1122334455", Name: "web-b", State: "running", Image: "img", ImageID: "sha256:same", ReadOnlyRootfs: true, Mounts: mounts},
+		}
+		source := &fakeContainerSource{readFn: func(_ context.Context, _ string, kind PackageDBKind) ([]byte, error) {
+			if kind == PackageDBKindDpkg {
+				return []byte("Package: openssl\nStatus: install ok installed\nVersion: 1.0\nArchitecture: amd64\n\n"), nil
+			}
+			return nil, errContainerFileNotFound
+		}}
+		_, err := collectContainerPackagesWithSource(context.Background(), models.DockerPosture{Available: true, Containers: ctrs}, source)
+		if err != nil {
+			t.Fatalf("collect with mounts %v: %v", mounts, err)
+		}
+		source.mu.Lock()
+		defer source.mu.Unlock()
+		return len(source.calls)
+	}
+	if got := run([]string{"/host/app:/app:ro"}); got != 1 {
+		t.Fatalf("unrelated mount dedupe reads = %d, want 1", got)
+	}
+	for _, mount := range []string{"/host/data:/var/lib:ro", "/host/sys:/usr/lib/sysimage:ro", "/host/root:/:ro"} {
+		if got := run([]string{mount}); got != 2 {
+			t.Fatalf("ancestor mount %q dedupe reads = %d, want 2", mount, got)
+		}
+	}
+}
+
+func TestDockerCompatSourceMissingRPMAndUnknownKind(t *testing.T) {
 	var requests atomic.Int32
 	sockPath := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		http.NotFound(w, r)
+		http.Error(w, "no such file", http.StatusNotFound)
 	})
 	source := NewDockerCompatSource("docker", sockPath)
 	_, err := source.ReadPackageDB(context.Background(), "aa1122334455", PackageDBKindRpm)
-	if got := statusOf(t, err); got != models.CollectorStatusUnsupported {
-		t.Fatalf("rpm status = %q, want unsupported", got)
+	if !errors.Is(err, errContainerFileNotFound) || requests.Load() != 4 {
+		t.Fatalf("missing RPM: requests=%d err=%v", requests.Load(), err)
 	}
-	if requests.Load() != 0 {
-		t.Fatalf("rpm read made %d HTTP request(s)", requests.Load())
-	}
+	requests.Store(0)
 	_, err = source.ReadPackageDB(context.Background(), "aa1122334455", PackageDBKind("rpmdb"))
 	if got := statusOf(t, err); got != models.CollectorStatusUnsupported {
 		t.Fatalf("unknown kind status = %q, want unsupported", got)
 	}
 	if requests.Load() != 0 {
 		t.Fatalf("unknown kind made %d HTTP request(s)", requests.Load())
+	}
+}
+
+func TestContainerRPMRowAndByteLimits(t *testing.T) {
+	ctr := models.DockerContainer{ID: "aa1122334455", Name: "<api>", Image: "fedora", ImageDigest: "sha256:digest"}
+	data := rpmFixture(t, "Packages.db")
+	first, capped, malformed := parseContainerRPM(data, ctr, 1, maxContainerPackagesJSONBytes)
+	if malformed || !capped || len(first) != 1 {
+		t.Fatalf("row limit: capped=%t malformed=%t packages=%+v", capped, malformed, first)
+	}
+	raw, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ limit, want int }{{len(raw) - 1, 0}, {len(raw), 1}} {
+		got, capped, malformed := parseContainerRPM(data, ctr, 2, tc.limit)
+		if malformed || !capped || len(got) != tc.want {
+			t.Fatalf("byte limit %d: capped=%t malformed=%t packages=%+v", tc.limit, capped, malformed, got)
+		}
 	}
 }
 
@@ -578,6 +728,21 @@ func TestCollectContainerPackagesUnsupportedAndMixedInventories(t *testing.T) {
 	}
 	if len(packages) != 0 {
 		t.Fatalf("all missing packages = %+v, want empty", packages)
+	}
+	if len(allMissing.calls) != 3 || allMissing.calls[2] != PackageDBKindRpm {
+		t.Fatalf("database probes = %v, want RPM last", allMissing.calls)
+	}
+	unsupported := &fakeContainerSource{readFn: func(_ context.Context, _ string, kind PackageDBKind) ([]byte, error) {
+		if kind == PackageDBKindRpm {
+			return nil, statusError(models.CollectorStatusUnsupported, errors.New("unsupported source"))
+		}
+		return nil, errContainerFileNotFound
+	}}
+	_, err = collectContainerPackagesWithSource(context.Background(), models.DockerPosture{
+		Available: true, Containers: []models.DockerContainer{running("aa1122334455")},
+	}, unsupported)
+	if got := statusOf(t, err); got != models.CollectorStatusUnsupported {
+		t.Fatalf("unsupported source status = %q, err=%v", got, err)
 	}
 
 	mixed := &fakeContainerSource{readFn: func(_ context.Context, id string, kind PackageDBKind) ([]byte, error) {

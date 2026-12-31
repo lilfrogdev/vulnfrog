@@ -5507,7 +5507,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			runtimeCarried[col] = true
 		}
 	}
-	hostRuntimeIdx := newHostRuntimeSnapshotIndex(facts, &snap, freshNow, idx.fwIdx, runtimeCarried)
+	hostRuntimeIdx := newHostRuntimeSnapshotIndexFrom(idx, facts, &snap, freshNow, runtimeCarried)
 
 	makeFinding := func(spec findingSpec) models.Finding {
 		parts := make([]string, 0, len(spec.FingerprintParts)+2)
@@ -6364,7 +6364,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 		}
 	}
 	if len(vulnsByPackage) > 0 || (hasOSVReport && len(osvReport.PerPackage) > 0) {
-		reachIdx = newReachabilityIndexWithFirewall(facts, idx.fwIdx)
+		reachIdx = newReachabilityIndexForSnapshot(facts, idx)
 		type pkgNameVerKey struct{ name, version string }
 		packages := make(map[string][]models.PackageInfo, len(facts.Packages))
 		rawPackagesByKey := make(map[string][]models.PackageInfo, len(facts.Packages))
@@ -6788,15 +6788,18 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			grouped := make(map[ecoKey]*cveEvalTarget, len(vulnsByPackage))
 			groupedVulns := make(map[ecoKey]*vulnSliceBuilder, len(vulnsByPackage))
 			installedSeenByEco := make(map[ecoKey]map[models.PackageInfo]struct{}, len(vulnsByPackage))
-			coveredSourceKeys := make(map[string]struct{})
-			coveredInv := make(map[coveredInvTuple]struct{}, len(osvReport.PerPackage))
-			canonMatchedVulnIDsByRawKey := make(map[string]map[string]struct{})
-			rpmMatchedVulnIDsByCanonKey := make(map[string]map[string]struct{})
+			var coveredSourceKeys map[string]struct{}
+			var coveredInv map[coveredInvTuple]struct{}
+			var canonMatchedVulnIDsByRawKey map[string]map[string]struct{}
+			var rpmMatchedVulnIDsByCanonKey map[string]map[string]struct{}
 			recordOutcomeIDs := func(name, ver, normEco string, vulns []Vulnerability, extraRPM bool) {
 				if len(vulns) == 0 {
 					return
 				}
 				rk := name + "@" + ver
+				if canonMatchedVulnIDsByRawKey == nil {
+					canonMatchedVulnIDsByRawKey = make(map[string]map[string]struct{})
+				}
 				if canonMatchedVulnIDsByRawKey[rk] == nil {
 					canonMatchedVulnIDsByRawKey[rk] = make(map[string]struct{}, len(vulns))
 				}
@@ -6805,6 +6808,9 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				}
 				if extraRPM || IsRPMEcosystem(normEco) {
 					rpmKey := name + "@" + strings.TrimPrefix(strings.TrimSpace(ver), "0:")
+					if rpmMatchedVulnIDsByCanonKey == nil {
+						rpmMatchedVulnIDsByCanonKey = make(map[string]map[string]struct{})
+					}
 					if rpmMatchedVulnIDsByCanonKey[rpmKey] == nil {
 						rpmMatchedVulnIDsByCanonKey[rpmKey] = make(map[string]struct{}, len(vulns))
 					}
@@ -7004,6 +7010,9 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					continue
 				}
 				if usedSourceAlias {
+					if coveredSourceKeys == nil {
+						coveredSourceKeys = make(map[string]struct{})
+					}
 					rk := getRawKey()
 					coveredSourceKeys[matchedSourceKey] = struct{}{}
 					if rk == matchedSourceKey {
@@ -7013,6 +7022,9 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 						coveredSourceKeys[rk] = struct{}{}
 					}
 				} else {
+					if coveredInv == nil {
+						coveredInv = make(map[coveredInvTuple]struct{}, len(osvReport.PerPackage))
+					}
 					for _, cand := range matched {
 						coveredInv[invTupleFor(cand)] = struct{}{}
 					}
@@ -7080,7 +7092,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			}
 			var collKeys map[string]bool
 			var handledCoarseSources map[string]bool
-			filterConsumedCoarse := func(key string, isRPM bool, list []Vulnerability) []Vulnerability {
+			filterConsumedCoarse := func(key string, list []Vulnerability) []Vulnerability {
 				if len(list) == 0 {
 					return list
 				}
@@ -7101,57 +7113,6 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				}
 				return filtered
 			}
-			var rpmCanonAllRPM map[string]bool
-			ensureRPMCanon := func() {
-				if rpmCanonAllRPM != nil {
-					return
-				}
-				rpmCanonAllRPM = make(map[string]bool, len(packages)+len(kernelSourceAlias))
-				rpmCanonSeen := make(map[string]bool, len(packages)+len(kernelSourceAlias))
-				recordRPMCanon := func(pk string, isRPM bool) {
-					if kn, kv, ok := splitPkgKey(pk); ok {
-						rk := kn + "@" + strings.TrimPrefix(strings.TrimSpace(kv), "0:")
-						if !rpmCanonSeen[rk] {
-							rpmCanonSeen[rk] = true
-							rpmCanonAllRPM[rk] = isRPM
-						} else if !isRPM {
-							rpmCanonAllRPM[rk] = false
-						}
-					}
-				}
-				for pk, cands := range packages {
-					for _, cand := range cands {
-						recordRPMCanon(pk, IsRPMEcosystem(osvEcosystem(cand)))
-					}
-				}
-				for sk, ap := range kernelSourceAlias {
-					recordRPMCanon(sk, IsRPMEcosystem(osvEcosystem(ap)))
-				}
-			}
-			keyAllRPM := func(key string) bool {
-				if ap, ok := kernelSourceAlias[key]; ok {
-					if !IsRPMEcosystem(osvEcosystem(ap)) {
-						return false
-					}
-					if len(packages[key]) == 0 {
-						return true
-					}
-				}
-				cands := packages[key]
-				if len(cands) == 0 {
-					if kn, kv, ok := splitPkgKey(key); ok {
-						ensureRPMCanon()
-						return rpmCanonAllRPM[kn+"@"+strings.TrimPrefix(strings.TrimSpace(kv), "0:")]
-					}
-					return false
-				}
-				for _, cand := range cands {
-					if !IsRPMEcosystem(osvEcosystem(cand)) {
-						return false
-					}
-				}
-				return true
-			}
 			if !osvReport.CoarseCollisionDiscarded && len(vulnsByPackage) > 0 {
 				collKeys = packageKeyEcosystemCollisions(queryPackages)
 				if len(kernelSourceAlias) > 0 {
@@ -7168,7 +7129,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 							continue
 						}
 						aliasPkg := kernelSourceAlias[sourceKey]
-						sourceVulns := filterConsumedCoarse(sourceKey, IsRPMEcosystem(osvEcosystem(aliasPkg)), vulnsByPackage[sourceKey])
+						sourceVulns := filterConsumedCoarse(sourceKey, vulnsByPackage[sourceKey])
 						if len(sourceVulns) == 0 {
 							continue
 						}
@@ -7219,7 +7180,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 						continue
 					}
 					if collKeys[key] {
-						if len(filterConsumedCoarse(key, keyAllRPM(key), vulnsByPackage[key])) > 0 {
+						if len(filterConsumedCoarse(key, vulnsByPackage[key])) > 0 {
 							osvFailed = true
 							if len(incompleteOSVPackages) > 0 {
 								for _, cand := range packages[key] {
@@ -7237,7 +7198,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 						continue
 					}
 					if _, coveredSrc := coveredSourceKeys[key]; coveredSrc {
-						if len(filterConsumedCoarse(key, keyAllRPM(key), vulnsByPackage[key])) > 0 {
+						if len(filterConsumedCoarse(key, vulnsByPackage[key])) > 0 {
 							osvFailed = true
 							incompleteOSVPackages = nil
 						}
@@ -7248,7 +7209,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				sort.Strings(coarseKeys)
 				for _, key := range coarseKeys {
 					cands := packages[key]
-					vulns := filterConsumedCoarse(key, keyAllRPM(key), vulnsByPackage[key])
+					vulns := filterConsumedCoarse(key, vulnsByPackage[key])
 					if len(cands) == 0 {
 						if len(vulns) > 0 {
 							osvFailed = true
@@ -7570,56 +7531,48 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 				targetLowerNames[lowerName] = struct{}{}
 			}
 			if len(targets) > 1 || len(facts.Packages) > 1 {
-				emittedRawBaseCount = make(map[cveBaseFPKey]int, len(targets))
-				emittedVerByRawBase = make(map[cveBaseFPKey]map[string]struct{}, len(targets))
-				emittedCaseByRawBase = make(map[cveBaseFPKey]map[string]struct{}, len(targets))
-				installedBaseFPCount = make(map[cveBaseFPKey]int, len(targets))
-				installedCaseVariants = make(map[cveBaseFPKey]map[string]struct{}, len(targets))
-				ecoCountByBaseVer = make(map[cveBaseNameVerKey]int, len(targets))
-				distinctCanonEcosByBaseFP = make(map[cveBaseFPKey]map[string]struct{}, len(targets))
-				seenInstalledVer := make(map[cveBaseNameVerKey]struct{}, len(targets))
-				recordInstalledVer := func(pkg models.PackageInfo, canonEco string) {
-					exactName := strings.TrimSpace(pkg.Name)
-					bk := cveBaseFPKey{exactName, canonEco}
-					lbk := cveBaseFPKey{strings.ToLower(exactName), canonEco}
-					if installedCaseVariants[lbk] == nil {
-						installedCaseVariants[lbk] = make(map[string]struct{}, 1)
-					}
-					installedCaseVariants[lbk][exactName] = struct{}{}
-					canonVer := canonicalVersionForCarry(strings.TrimSpace(pkg.Version), canonEco)
-					vk := cveBaseNameVerKey{exactName, canonEco, canonVer}
-					if _, dup := seenInstalledVer[vk]; !dup {
-						seenInstalledVer[vk] = struct{}{}
-						installedBaseFPCount[bk]++
+				baseCount := make(map[cveBaseFPKey]int, len(targets))
+				anyBaseCollision := false
+				for i, target := range targets {
+					fpk := cveBaseFPKey{strings.ToLower(target.pkg.Name), strings.ToLower(targetFPEcos[i])}
+					baseCount[fpk]++
+					if baseCount[fpk] > 1 {
+						anyBaseCollision = true
 					}
 				}
-				for i, target := range targets {
-					exactName := strings.TrimSpace(target.pkg.Name)
-					lowerName := strings.ToLower(target.pkg.Name)
-					lowerFPEco := strings.ToLower(targetFPEcos[i])
-					ver := strings.TrimSpace(target.pkg.Version)
-					fpk := cveBaseFPKey{lowerName, lowerFPEco}
-					emittedRawBaseCount[fpk]++
-					if emittedCaseByRawBase[fpk] == nil {
-						emittedCaseByRawBase[fpk] = make(map[string]struct{}, 1)
+				emittedRawBaseCount = baseCount
+				if anyBaseCollision {
+					emittedVerByRawBase = make(map[cveBaseFPKey]map[string]struct{}, len(targets))
+					emittedCaseByRawBase = make(map[cveBaseFPKey]map[string]struct{}, len(targets))
+					ecoCountByBaseVer = make(map[cveBaseNameVerKey]int, len(targets))
+					distinctCanonEcosByBaseFP = make(map[cveBaseFPKey]map[string]struct{}, len(targets))
+					for i, target := range targets {
+						exactName := strings.TrimSpace(target.pkg.Name)
+						lowerName := strings.ToLower(target.pkg.Name)
+						lowerFPEco := strings.ToLower(targetFPEcos[i])
+						ver := strings.TrimSpace(target.pkg.Version)
+						fpk := cveBaseFPKey{lowerName, lowerFPEco}
+						if emittedCaseByRawBase[fpk] == nil {
+							emittedCaseByRawBase[fpk] = make(map[string]struct{}, 1)
+						}
+						emittedCaseByRawBase[fpk][exactName] = struct{}{}
+						if distinctCanonEcosByBaseFP[fpk] == nil {
+							distinctCanonEcosByBaseFP[fpk] = make(map[string]struct{}, 1)
+						}
+						distinctCanonEcosByBaseFP[fpk][targetCanonEcos[i]] = struct{}{}
+						ecoCountByBaseVer[cveBaseNameVerKey{exactName, lowerFPEco, ver}]++
+						canonVer := canonicalVersionForCarry(ver, targetCanonEcos[i])
+						if emittedVerByRawBase[fpk] == nil {
+							emittedVerByRawBase[fpk] = make(map[string]struct{}, 1)
+						}
+						emittedVerByRawBase[fpk][canonVer] = struct{}{}
 					}
-					emittedCaseByRawBase[fpk][exactName] = struct{}{}
-					if distinctCanonEcosByBaseFP[fpk] == nil {
-						distinctCanonEcosByBaseFP[fpk] = make(map[string]struct{}, 1)
-					}
-					distinctCanonEcosByBaseFP[fpk][targetCanonEcos[i]] = struct{}{}
-					ecoCountByBaseVer[cveBaseNameVerKey{exactName, lowerFPEco, ver}]++
-					canonVer := canonicalVersionForCarry(ver, targetCanonEcos[i])
-					if emittedVerByRawBase[fpk] == nil {
-						emittedVerByRawBase[fpk] = make(map[string]struct{}, 1)
-					}
-					emittedVerByRawBase[fpk][canonVer] = struct{}{}
-					recordInstalledVer(target.pkg, targetCanonEcos[i])
 				}
 				// Track installed sibling versions in evidence without changing standalone legacy fingerprints.
 				runningMatchesInstalled := false
-				installedSameTrackVersions := make(map[string]struct{})
+				var installedSameTrackVersions map[string]struct{}
 				if runningResolved && kernelAssessment.RunningPackage != nil {
+					installedSameTrackVersions = make(map[string]struct{})
 					runEco := osvEcosystem(runningPkg)
 					for _, instPkg := range facts.Packages {
 						if !kernelposture.IsKernelImagePackage(instPkg) || !kernelposture.SameKernelTrack(instPkg, *kernelAssessment.RunningPackage) {
@@ -7637,38 +7590,91 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					}
 				}
 				synthesizedSingleKernel := runningResolved && !runningMatchesInstalled && len(installedSameTrackVersions) <= 1
-				for _, instPkg := range facts.Packages {
-					lowerName := strings.ToLower(strings.TrimSpace(instPkg.Name))
-					if _, ok := targetLowerNames[lowerName]; !ok {
-						continue
-					}
-					instKey := pkgKey(instPkg)
-					instNorm := instPkg
-					if models.IsThirdPartyDebPackage(instNorm) {
-						instNorm.Ecosystem = models.EcosystemThirdParty
-					} else if instDistro := osvHostDistro(host, facts); instDistro != "" || hostVer != "" {
-						if normalized := normalizedPackageEcosystemForHost(instNorm, instDistro, hostVer); normalized != "" {
-							instNorm.Ecosystem = normalized
+				scanInstalled := func(yield func(models.PackageInfo, string)) {
+					for _, instPkg := range facts.Packages {
+						lowerName := strings.ToLower(strings.TrimSpace(instPkg.Name))
+						if _, ok := targetLowerNames[lowerName]; !ok {
+							continue
 						}
-					}
-					instFixEco := osvEcosystem(instNorm)
-					if runningResolved && kernelAssessment.RunningPackage != nil &&
-						kernelposture.IsKernelImagePackage(instPkg) &&
-						kernelposture.SameKernelTrack(instPkg, *kernelAssessment.RunningPackage) {
-						if strings.EqualFold(instPkg.Name, kernelAssessment.RunningPackage.Name) {
-							if cmp, err := pkgversion.CompareEcosystem(instFixEco, instPkg.Version, kernelAssessment.RunningPackage.Version); err == nil && cmp == 0 {
+						instNorm := instPkg
+						if models.IsThirdPartyDebPackage(instNorm) {
+							instNorm.Ecosystem = models.EcosystemThirdParty
+						} else if targetHostDistro != "" || hostVer != "" {
+							if normalized := normalizedPackageEcosystemForHost(instNorm, targetHostDistro, hostVer); normalized != "" {
+								instNorm.Ecosystem = normalized
+							}
+						}
+						instFixEco := osvEcosystem(instNorm)
+						if runningResolved && kernelAssessment.RunningPackage != nil &&
+							kernelposture.IsKernelImagePackage(instPkg) &&
+							kernelposture.SameKernelTrack(instPkg, *kernelAssessment.RunningPackage) {
+							if strings.EqualFold(instPkg.Name, kernelAssessment.RunningPackage.Name) {
+								if cmp, err := pkgversion.CompareEcosystem(instFixEco, instPkg.Version, kernelAssessment.RunningPackage.Version); err == nil && cmp == 0 {
+									continue
+								}
+							}
+							if synthesizedSingleKernel && pkgKey(instPkg) != canonicalRunningKey {
 								continue
 							}
 						}
-						if synthesizedSingleKernel && instKey != canonicalRunningKey {
-							continue
+						instCanonEco := canonicalEvidenceEcoForHostDistro(effectivePackageEvidenceEcosystemForHost(instPkg, targetHostDistro, hostVer), targetHostDistro, hostVer)
+						if strings.EqualFold(strings.TrimSpace(instFixEco), models.EcosystemThirdParty) || models.IsThirdPartyDebPackage(instPkg) {
+							instCanonEco = strings.ToLower(models.EcosystemThirdParty)
+						}
+						yield(instPkg, instCanonEco)
+					}
+				}
+				installedCaseFirst := make(map[cveBaseFPKey]string, len(targets))
+				installedVerFirst := make(map[cveBaseFPKey]string, len(targets))
+				hasCaseCollision := false
+				hasVersionCollision := false
+				observeInstalled := func(pkg models.PackageInfo, canonEco string) {
+					exactName := strings.TrimSpace(pkg.Name)
+					lbk := cveBaseFPKey{strings.ToLower(exactName), canonEco}
+					if prev, ok := installedCaseFirst[lbk]; ok {
+						if prev != exactName {
+							hasCaseCollision = true
+						}
+					} else {
+						installedCaseFirst[lbk] = exactName
+					}
+					bk := cveBaseFPKey{exactName, canonEco}
+					canonVer := canonicalVersionForCarry(strings.TrimSpace(pkg.Version), canonEco)
+					if prev, ok := installedVerFirst[bk]; ok {
+						if prev != canonVer {
+							hasVersionCollision = true
+						}
+					} else {
+						installedVerFirst[bk] = canonVer
+					}
+				}
+				for i, target := range targets {
+					observeInstalled(target.pkg, targetCanonEcos[i])
+				}
+				scanInstalled(observeInstalled)
+				if hasCaseCollision || hasVersionCollision {
+					installedBaseFPCount = make(map[cveBaseFPKey]int, len(targets))
+					installedCaseVariants = make(map[cveBaseFPKey]map[string]struct{}, len(targets))
+					seenInstalledVer := make(map[cveBaseNameVerKey]struct{}, len(targets))
+					recordInstalledVer := func(pkg models.PackageInfo, canonEco string) {
+						exactName := strings.TrimSpace(pkg.Name)
+						bk := cveBaseFPKey{exactName, canonEco}
+						lbk := cveBaseFPKey{strings.ToLower(exactName), canonEco}
+						if installedCaseVariants[lbk] == nil {
+							installedCaseVariants[lbk] = make(map[string]struct{}, 1)
+						}
+						installedCaseVariants[lbk][exactName] = struct{}{}
+						canonVer := canonicalVersionForCarry(strings.TrimSpace(pkg.Version), canonEco)
+						vk := cveBaseNameVerKey{exactName, canonEco, canonVer}
+						if _, dup := seenInstalledVer[vk]; !dup {
+							seenInstalledVer[vk] = struct{}{}
+							installedBaseFPCount[bk]++
 						}
 					}
-					instCanonEco := canonicalEvidenceEcoForHostDistro(effectivePackageEvidenceEcosystemForHost(instPkg, targetHostDistro, hostVer), targetHostDistro, hostVer)
-					if strings.EqualFold(strings.TrimSpace(instFixEco), models.EcosystemThirdParty) || models.IsThirdPartyDebPackage(instPkg) {
-						instCanonEco = strings.ToLower(models.EcosystemThirdParty)
+					for i, target := range targets {
+						recordInstalledVer(target.pkg, targetCanonEcos[i])
 					}
-					recordInstalledVer(instPkg, instCanonEco)
+					scanInstalled(recordInstalledVer)
 				}
 			}
 		}
@@ -7701,7 +7707,7 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			}
 			maskedFacts.CollectorReports = maskedReports
 			reachSnap.Facts = maskedFacts
-			effectiveReachIdx = newReachabilityIndexWithFirewall(maskedFacts, idx.fwIdx)
+			effectiveReachIdx = newReachabilityIndexForSnapshot(maskedFacts, idx)
 		}
 		for targetIdx, target := range targets {
 			pkg, installed, vulns := target.pkg, target.installed, target.vulns
@@ -8312,13 +8318,14 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 			if socket.Port > 0 {
 				reachPorts = []int{socket.Port}
 			}
-			decisions := make([]models.ReachabilityDecision, 0, len(installed))
-			for _, candidate := range installed {
+			var reachability models.ReachabilityDecision
+			if len(installed) == 1 {
+				candidate := installed[0]
 				candVer := candidate.Version
 				if candVer == "" {
 					candVer = pkg.Version
 				}
-				decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
+				reachability = aggregateReachabilityDecision(EvaluateReachability(ReachabilityRequest{
 					Snapshot:       &reachSnap,
 					PackageName:    pkg.Name,
 					PackageVersion: candVer,
@@ -8330,8 +8337,28 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 					Now:            freshNow,
 					Index:          effectiveReachIdx,
 				}))
+			} else {
+				decisions := make([]models.ReachabilityDecision, 0, len(installed))
+				for _, candidate := range installed {
+					candVer := candidate.Version
+					if candVer == "" {
+						candVer = pkg.Version
+					}
+					decisions = append(decisions, EvaluateReachability(ReachabilityRequest{
+						Snapshot:       &reachSnap,
+						PackageName:    pkg.Name,
+						PackageVersion: candVer,
+						Architecture:   candidate.Arch,
+						CaseSensitive:  IsRPMEcosystem(fixEcosystem) || IsRPMEcosystem(pkg.Manager) || IsRPMEcosystem(candidate.Ecosystem) || IsRPMEcosystem(candidate.Manager),
+						Service:        pkg.Name,
+						Ports:          reachPorts,
+						Exposed:        exposed,
+						Now:            freshNow,
+						Index:          effectiveReachIdx,
+					}))
+				}
+				reachability = aggregateReachabilityDecisions(decisions)
 			}
-			reachability := aggregateReachabilityDecisions(decisions)
 			finding.Reachability = &reachability
 			findings[len(findings)-1].Reachability = &reachability
 			cveFindings = append(cveFindings, cveExposure{finding, socket, exposed, fixEcosystem})
@@ -8745,10 +8772,10 @@ func (a *Analyzer) AnalyzeWithOptions(ctx context.Context, workspaceID string, h
 }
 
 func groupedSockets(ports []models.ListeningSocket, fwIdx firewallIndex) []models.ListeningSocket {
-	index := make(map[string]int, len(ports))
+	index := make(map[socketKey]int, len(ports))
 	out := make([]models.ListeningSocket, 0, len(ports))
 	for _, socket := range ports {
-		key := fmt.Sprintf("%s/%d", normalizeProtocol(socket.Protocol), socket.Port)
+		key := socketKey{proto: normalizeProtocol(socket.Protocol), port: socket.Port}
 		if existing, ok := index[key]; ok {
 			socketRank := firewallStatusRank(fwIdx.status(socket))
 			existingRank := firewallStatusRank(fwIdx.status(out[existing]))
@@ -9726,8 +9753,7 @@ func newSnapshotIndexWithFirewall(f models.SnapshotFacts, full bool, fwIdx firew
 	if !full {
 		return x
 	}
-	x.publicPorts = map[int]bool{}
-	x.runningContainerPkgs = map[string]struct{}{}
+	x.running = make([]string, 0, len(f.Processes)+len(f.Services)+len(f.Docker.Containers)+len(f.Ports))
 	add := func(s string) { x.running = append(x.running, strings.ToLower(strings.TrimSpace(s))) }
 	for _, p := range f.Processes {
 		add(p.Comm + " " + p.Args)
@@ -9744,6 +9770,9 @@ func newSnapshotIndexWithFirewall(f models.SnapshotFacts, full bool, fwIdx firew
 	}
 	for _, p := range f.ContainerPackages {
 		if res := x.containerInv.resolveExplicit(p.ContainerID, p.ContainerName); res.state == containerMatchFound && containerRunningState(res.container.State) {
+			if x.runningContainerPkgs == nil {
+				x.runningContainerPkgs = make(map[string]struct{}, len(f.ContainerPackages))
+			}
 			x.runningContainerPkgs[strings.ToLower(p.Name)] = struct{}{}
 		}
 	}
@@ -9752,6 +9781,9 @@ func newSnapshotIndexWithFirewall(f models.SnapshotFacts, full bool, fwIdx firew
 			add(s.Process + " " + s.ContainerName)
 		}
 		if s.Public {
+			if x.publicPorts == nil {
+				x.publicPorts = make(map[int]bool, len(f.Ports))
+			}
 			x.publicPorts[s.Port] = true
 		}
 	}
@@ -9759,13 +9791,22 @@ func newSnapshotIndexWithFirewall(f models.SnapshotFacts, full bool, fwIdx firew
 }
 
 func newHostRuntimeSnapshotIndex(f models.SnapshotFacts, snap *models.Snapshot, now time.Time, fwIdx firewallIndex, carried map[string]bool) *snapshotIndex {
+	base := &snapshotIndex{
+		fwIdx:           fwIdx,
+		containers:      f.Docker.Containers,
+		containerInv:    newContainerInventory(f.Docker.Containers),
+		containerNSPIDs: containerNamespacePIDSet(f.Processes),
+	}
+	return newHostRuntimeSnapshotIndexFrom(base, f, snap, now, carried)
+}
+
+func newHostRuntimeSnapshotIndexFrom(base *snapshotIndex, f models.SnapshotFacts, snap *models.Snapshot, now time.Time, carried map[string]bool) *snapshotIndex {
 	x := &snapshotIndex{
-		fwIdx:                fwIdx,
-		containers:           f.Docker.Containers,
-		containerInv:         newContainerInventory(f.Docker.Containers),
-		containerNSPIDs:      containerNamespacePIDSet(f.Processes),
-		publicPorts:          map[int]bool{},
-		runningContainerPkgs: map[string]struct{}{},
+		fwIdx:           base.fwIdx,
+		containers:      f.Docker.Containers,
+		containerInv:    base.containerInv,
+		containerNSPIDs: base.containerNSPIDs,
+		running:         make([]string, 0, len(f.Processes)+len(f.Services)+len(f.Ports)),
 	}
 	add := func(s string) { x.running = append(x.running, strings.ToLower(strings.TrimSpace(s))) }
 	if !carried["processes"] && triagePositiveCollectorFresh(f, snap, "processes", now) {
@@ -9795,6 +9836,9 @@ func newHostRuntimeSnapshotIndex(f models.SnapshotFacts, snap *models.Snapshot, 
 				add(s.Process)
 			}
 			if s.Public {
+				if x.publicPorts == nil {
+					x.publicPorts = make(map[int]bool, len(f.Ports))
+				}
 				x.publicPorts[s.Port] = true
 			}
 		}

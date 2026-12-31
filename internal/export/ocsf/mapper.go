@@ -13,7 +13,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
@@ -1608,12 +1607,12 @@ func scrubString(s string) string {
 	if s == "" {
 		return s
 	}
-	out := collectors.ScrubSecrets(s)
+	out := secret.ScrubSecrets(s)
 	trimmed := strings.TrimSpace(out)
 	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		if sanitized := secret.SanitizeURLSecrets(trimmed); sanitized != "" {
-			out = collectors.ScrubSecrets(sanitized)
+			out = secret.ScrubSecrets(sanitized)
 		}
 	}
 	return out
@@ -1657,7 +1656,7 @@ func scrubValue(v reflect.Value, redactAll bool) {
 	case reflect.String:
 		if v.CanSet() {
 			if redactAll {
-				v.SetString(collectors.RedactedValue)
+				v.SetString(secret.RedactedValue)
 			} else {
 				v.SetString(scrubString(v.String()))
 			}
@@ -1697,7 +1696,7 @@ func scrubDeepMode(v reflect.Value, redactAll bool) reflect.Value {
 	switch v.Kind() {
 	case reflect.String:
 		if redactAll {
-			return reflect.ValueOf(collectors.RedactedValue).Convert(v.Type())
+			return reflect.ValueOf(secret.RedactedValue).Convert(v.Type())
 		}
 		return reflect.ValueOf(scrubString(v.String())).Convert(v.Type())
 	case reflect.Interface:
@@ -1708,7 +1707,7 @@ func scrubDeepMode(v reflect.Value, redactAll bool) reflect.Value {
 			elem := v.Elem()
 			if elem.Kind() == reflect.String || elem.Kind() == reflect.Bool || isScalarReflectKind(elem.Kind()) {
 				out := reflect.New(v.Type()).Elem()
-				redacted := reflect.ValueOf(collectors.RedactedValue)
+				redacted := reflect.ValueOf(secret.RedactedValue)
 				if redacted.Type().AssignableTo(v.Type()) {
 					out.Set(redacted)
 					return out
@@ -1887,7 +1886,7 @@ func redactedSensitiveScalar(v reflect.Value) reflect.Value {
 	if !v.IsValid() {
 		return v
 	}
-	redacted := reflect.ValueOf(collectors.RedactedValue)
+	redacted := reflect.ValueOf(secret.RedactedValue)
 	if redacted.Type().AssignableTo(v.Type()) {
 		return redacted
 	}
@@ -1901,7 +1900,7 @@ func scrubErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-	return truncateUTF8(scrubString(collectors.ScrubSecrets(netutilRedact(err))), 1024)
+	return truncateUTF8(scrubString(secret.ScrubSecrets(netutilRedact(err))), 1024)
 }
 
 func netutilRedact(err error) string {

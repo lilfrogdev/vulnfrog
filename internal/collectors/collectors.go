@@ -23,12 +23,15 @@ var safeBinDirs = []string{"/usr/sbin", "/usr/bin", "/sbin", "/bin"}
 
 const safePathEnv = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
 
-var defaultInventoryPaths = []string{
-	"/var/lib/dpkg/status",
-	"/lib/apk/db/installed",
+var rpmDatabasePaths = []string{
 	"/var/lib/rpm/rpmdb.sqlite",
-	"/var/lib/rpm/Packages",
+	"/usr/lib/sysimage/rpm/rpmdb.sqlite",
+	"/var/lib/rpm/Packages.db",
+	"/usr/lib/sysimage/rpm/Packages.db",
 }
+
+var nodeInventoryPaths = append([]string{"/var/lib/dpkg/status", "/lib/apk/db/installed"}, rpmDatabasePaths...)
+var defaultInventoryPaths = append(append([]string{}, nodeInventoryPaths...), "/var/lib/rpm/Packages", "/usr/lib/sysimage/rpm/Packages")
 
 var DefaultTLSPaths = []string{
 	"/etc/letsencrypt/live/*/fullchain.pem",
@@ -620,13 +623,13 @@ func PackageDBFingerprintInRoot(hostRoot string) string {
 	defer root.Close()
 	hasher := sha256.New()
 	found := false
-	for _, rel := range []string{"var/lib/dpkg/status", "lib/apk/db/installed"} {
-		info, statErr := root.Lstat(rel)
+	for _, path := range nodeInventoryPaths {
+		info, statErr := root.Lstat(strings.TrimPrefix(path, "/"))
 		if statErr != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		found = true
-		fmt.Fprintf(hasher, "/%s|%d|%d\n", rel, info.Size(), info.ModTime().UnixNano())
+		fmt.Fprintf(hasher, "%s|%d|%d\n", path, info.Size(), info.ModTime().UnixNano())
 	}
 	if !found {
 		return ""

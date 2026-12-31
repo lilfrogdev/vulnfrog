@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -104,12 +105,11 @@ func validateDockerCompatRequest(method, path string, query url.Values) error {
 	if !ok || len(query) != 1 || len(values) != 1 {
 		return errors.New("docker-compatible archive query must contain exactly one path")
 	}
-	switch values[0] {
-	case "/var/lib/dpkg/status", "/lib/apk/db/installed", containerPreloadPath:
+	if values[0] == "/var/lib/dpkg/status" || values[0] == "/lib/apk/db/installed" ||
+		values[0] == containerPreloadPath || slices.Contains(rpmDatabasePaths, values[0]) {
 		return nil
-	default:
-		return fmt.Errorf("docker-compatible archive path %q rejected", values[0])
 	}
+	return fmt.Errorf("docker-compatible archive path %q rejected", values[0])
 }
 
 func (s *dockerCompatSource) request(ctx context.Context, path string, query url.Values) (*http.Response, error) {
@@ -218,22 +218,36 @@ func (s *dockerCompatSource) ReadPackageDB(ctx context.Context, id string, kind 
 	if !containerIDPattern.MatchString(id) {
 		return nil, fmt.Errorf("invalid container id %q", truncateRunes(id, 64))
 	}
-	var dbPath, expectedBase string
+	var paths []string
 	switch kind {
 	case PackageDBKindDpkg:
-		dbPath, expectedBase = "/var/lib/dpkg/status", "status"
+		paths = []string{"/var/lib/dpkg/status"}
 	case PackageDBKindApk:
-		dbPath, expectedBase = "/lib/apk/db/installed", "installed"
+		paths = []string{"/lib/apk/db/installed"}
 	case PackageDBKindRpm:
-		return nil, statusError(models.CollectorStatusUnsupported, errors.New("live container rpm database decoding unsupported"))
+		paths = rpmDatabasePaths
 	default:
 		return nil, statusError(models.CollectorStatusUnsupported, fmt.Errorf("unsupported container package database kind %q", kind))
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, containerPackageTimeout)
 	defer cancel()
+	for _, dbPath := range paths {
+		data, err := s.readPackageArchive(cctx, id, dbPath)
+		if errors.Is(err, errContainerFileNotFound) {
+			continue
+		}
+		if kind != PackageDBKindRpm && errors.Is(err, errContainerPackageDBTruncated) {
+			data = []byte(trimToStanzaBoundary(string(data)))
+		}
+		return data, err
+	}
+	return nil, errContainerFileNotFound
+}
+
+func (s *dockerCompatSource) readPackageArchive(ctx context.Context, id, dbPath string) ([]byte, error) {
 	query := url.Values{"path": []string{dbPath}}
-	resp, err := s.request(cctx, "/containers/"+id+"/archive", query)
+	resp, err := s.request(ctx, "/containers/"+id+"/archive", query)
 	if err != nil {
 		return nil, err
 	}
@@ -249,13 +263,13 @@ func (s *dockerCompatSource) ReadPackageDB(ctx context.Context, id string, kind 
 		resp.Body.Close()
 		return nil, fmt.Errorf("%s archive returned unexpected content type %q", s.runtime, contentType)
 	}
-	data, truncated, err := readArchiveRegularFileSafe(resp.Body, expectedBase)
+	data, truncated, err := readArchiveRegularFileSafe(resp.Body, path.Base(dbPath))
 	resp.Body.Close()
 	if err != nil {
 		return nil, err
 	}
 	if truncated {
-		return []byte(trimToStanzaBoundary(string(data))), errContainerPackageDBTruncated
+		return data, errContainerPackageDBTruncated
 	}
 	return data, nil
 }

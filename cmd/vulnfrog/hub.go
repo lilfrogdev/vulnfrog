@@ -25,7 +25,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/audit"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
-	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
@@ -363,7 +362,7 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		if len(report.Actions) > 0 {
 			persistDeclarativeAudit(ctx, st, ls, report.Actions)
 		}
-		log.Printf("reconcile declarative config: %v", collectors.ScrubSecrets(err.Error()))
+		log.Printf("reconcile declarative config: %v", secret.ScrubSecrets(err.Error()))
 		return 1
 	}
 	if n := report.WorkspacesEnsured + report.PoliciesApplied + report.RolesReconciled + report.AlertChannelsUpserted + report.WakeupsUpserted; n > 0 {
@@ -380,11 +379,11 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			for prevWS, prevPol := range report.PreviousPolicies {
 				if rbErr := st.UpsertPolicy(rbCtx, prevPol); rbErr != nil {
-					log.Printf("rollback declarative policy (%s): %v", prevWS, collectors.ScrubSecrets(rbErr.Error()))
+					log.Printf("rollback declarative policy (%s): %v", prevWS, secret.ScrubSecrets(rbErr.Error()))
 				}
 			}
 			rbCancel()
-			log.Printf("reconcile declarative compliance policy (%s): %v", wsID, collectors.ScrubSecrets(err.Error()))
+			log.Printf("reconcile declarative compliance policy (%s): %v", wsID, secret.ScrubSecrets(err.Error()))
 			return 1
 		}
 	}
@@ -1807,7 +1806,7 @@ func runRetentionPruneOnceWithOptions(ctx context.Context, st store.Store, ls lo
 	if ls != nil && logDays > 0 {
 		svc := audit.NewService(audit.ServiceOptions{Store: st, LogStore: ls, Now: func() time.Time { return now }})
 		if pruned, err := svc.PruneLogs(ctx, logDays); err != nil {
-			log.Printf("prune logs: %v", collectors.ScrubSecrets(err.Error()))
+			log.Printf("prune logs: %v", secret.ScrubSecrets(err.Error()))
 		} else if pruned > 0 {
 			log.Printf("pruned %d expired log partition(s)", pruned)
 		}
@@ -1850,7 +1849,7 @@ func persistDeclarativeAudit(ctx context.Context, st store.Store, ls logstore.Lo
 			},
 		}
 		if _, err := svc.Record(ctx, ev); err != nil {
-			log.Printf("record declarative audit event: %v", collectors.ScrubSecrets(err.Error()))
+			log.Printf("record declarative audit event: %v", secret.ScrubSecrets(err.Error()))
 		}
 	}
 }

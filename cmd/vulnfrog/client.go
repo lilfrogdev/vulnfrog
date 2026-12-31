@@ -8,11 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lilfrogdev/vulnfrog/internal/config"
-	"github.com/lilfrogdev/vulnfrog/internal/detection"
-	"github.com/lilfrogdev/vulnfrog/internal/models"
-	"github.com/lilfrogdev/vulnfrog/internal/netutil"
-	"github.com/lilfrogdev/vulnfrog/internal/version"
 	"io"
 	"maps"
 	"net/http"
@@ -24,123 +19,48 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/api/apitypes"
+	vfclient "github.com/lilfrogdev/vulnfrog/internal/client"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/detection"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
-type APIError struct {
-	StatusCode int
-	Message    string
-	Code       string
-}
+type APIError = vfclient.APIError
 
-func (e *APIError) Error() string {
-	msg := fmt.Sprintf("HTTP %d", e.StatusCode)
-	if e.Message != "" {
-		msg += ": " + e.Message
-	}
-	if e.StatusCode == http.StatusUnauthorized {
-		msg += " (hint: run 'vulnfrog login <server-url>' or set VULNFROG_URL and VULNFROG_API_KEY)"
-	}
-	return msg
-}
-
-type HealthResponse struct {
-	Ready                *bool    `json:"ready,omitempty"`
-	ReadinessReasons     []string `json:"readiness_reasons,omitempty"`
-	EvidenceLevel        string   `json:"evidence_level,omitempty"`
-	AnalysisPending      int      `json:"analysis_pending,omitempty"`
-	AnalysisFailed       int      `json:"analysis_failed,omitempty"`
-	AdvisoryStatus       string   `json:"advisory_status,omitempty"`
-	OldestPendingSeconds int64    `json:"oldest_pending_seconds,omitempty"`
-	Status               string   `json:"status"`
-	Version              string   `json:"version"`
-	Mode                 string   `json:"mode"`
-	FIPSBuild            bool     `json:"fips_build"`
-	FIPSEnabled          *bool    `json:"fips_enabled,omitempty"`
-	FIPSEnforced         *bool    `json:"fips_enforced,omitempty"`
-	FIPSModuleVersion    string   `json:"fips_module_version,omitempty"`
-	AirgapMode           bool     `json:"airgap_mode"`
-	LogDriver            string   `json:"log_driver"`
-	LogRetentionDays     *int     `json:"log_retention_days,omitempty"`
-	OIDCEnabled          bool     `json:"oidc_enabled,omitempty"`
-	OIDCDisplayName      string   `json:"oidc_display_name,omitempty"`
-	TLSMode              string   `json:"tls_mode,omitempty"`
-	OutboxPending        int      `json:"outbox_pending,omitempty"`
-	OutboxDeadLetter     int      `json:"outbox_dead_letter,omitempty"`
-	LogUploadPending     int      `json:"log_upload_pending,omitempty"`
-	LogUploadFailed      int      `json:"log_upload_failed,omitempty"`
-}
+type HealthResponse apitypes.HealthResponse
 
 func (h HealthResponse) fipsEffectiveEnabled() bool {
-	if h.FIPSEnabled != nil {
-		return *h.FIPSEnabled
-	}
-	return h.FIPSBuild
+	return apitypes.HealthResponse(h).FIPSEffectiveEnabled()
 }
 func (h HealthResponse) fipsEnforced() bool {
-	return h.FIPSEnforced != nil && *h.FIPSEnforced
+	return apitypes.HealthResponse(h).IsFIPSEnforced()
 }
 func (h HealthResponse) fipsStatusLabel() string {
-	if !h.fipsEffectiveEnabled() {
-		if h.FIPSModuleVersion != "" {
-			return fmt.Sprintf("disabled (module %s)", h.FIPSModuleVersion)
-		}
-		return "disabled"
-	}
-	if h.fipsEnforced() {
-		if h.FIPSModuleVersion != "" {
-			return fmt.Sprintf("enabled (enforced, module %s)", h.FIPSModuleVersion)
-		}
-		return "enabled (enforced)"
-	}
-	if h.FIPSModuleVersion != "" {
-		return fmt.Sprintf("enabled (module %s)", h.FIPSModuleVersion)
-	}
-	return "enabled"
+	return apitypes.HealthResponse(h).FIPSStatusLabel()
 }
 
-type HostDetailResponse struct {
-	Host             models.Host                 `json:"host"`
-	LatestSnapshot   *models.Snapshot            `json:"latest_snapshot,omitempty"`
-	PreviousSnapshot *models.Snapshot            `json:"previous_snapshot,omitempty"`
-	Findings         []models.Finding            `json:"findings"`
-	AttackSurface    []models.AttackSurfaceEntry `json:"attack_surface"`
-	Drift            []models.DriftEvent         `json:"drift"`
-}
-type InventoryPackagesResponse struct {
-	Type  string                    `json:"type"`
-	Items []models.InventoryPackage `json:"items"`
-	Total int                       `json:"total"`
-}
-type InventoryContainersResponse struct {
-	Type  string                      `json:"type"`
-	Items []models.InventoryContainer `json:"items"`
-	Total int                         `json:"total"`
-}
-type InventoryServicesResponse struct {
-	Type  string                    `json:"type"`
-	Items []models.InventoryService `json:"items"`
-	Total int                       `json:"total"`
-}
-type CreateEnrollmentTokenResponse struct {
-	Token          models.EnrollmentToken `json:"token"`
-	RawToken       string                 `json:"raw_token"`
-	InstallCommand string                 `json:"install_command"`
-	PairCommand    string                 `json:"pair_command,omitempty"`
-	ServerURL      string                 `json:"server_url"`
-}
-type AuthMeResponse struct {
-	Principal struct {
-		Kind          string   `json:"kind"`
-		ID            string   `json:"id"`
-		UserID        string   `json:"user_id"`
-		Email         string   `json:"email"`
-		Name          string   `json:"name"`
-		WorkspaceID   string   `json:"workspace_id"`
-		Role          string   `json:"role"`
-		Permissions   []string `json:"permissions"`
-		AllWorkspaces bool     `json:"all_workspaces"`
-	} `json:"principal"`
-}
+type HostDetailResponse = apitypes.HostDetailResponse
+type ListHostsResponse = apitypes.ListHostsResponse
+type HostTagsUpdateRequest = apitypes.HostTagsUpdateRequest
+type HostTagsReplaceRequest = apitypes.HostTagsReplaceRequest
+type HostTagsResponse = apitypes.HostTagsResponse
+type ListFindingsResponse = apitypes.ListFindingsResponse
+type FindingSuppressRequest = apitypes.FindingSuppressRequest
+type FindingSuppressResponse = apitypes.FindingSuppressResponse
+type FindingUnsuppressRequest = apitypes.FindingUnsuppressRequest
+type InventoryPackagesResponse = apitypes.InventoryPackagesResponse
+type InventoryContainersResponse = apitypes.InventoryContainersResponse
+type InventoryServicesResponse = apitypes.InventoryServicesResponse
+type CreateEnrollmentTokenRequest = apitypes.CreateEnrollmentTokenRequest
+type CreateEnrollmentTokenResponse = apitypes.CreateEnrollmentTokenResponse
+type ListEnrollmentTokensResponse = apitypes.ListEnrollmentTokensResponse
+type AuthPrincipal = apitypes.AuthPrincipal
+type AuthMeResponse = apitypes.AuthMeResponse
+type ErrorResponse = apitypes.ErrorResponse
 type optionalInt struct {
 	Set   bool
 	Value *int
@@ -161,10 +81,7 @@ type AlertChannelUpsertRequest struct {
 	PayloadMode     *string                   `json:"payload_mode,omitempty"`
 	Config          map[string]string         `json:"config,omitempty"`
 }
-type TestResultResponse struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
-}
+type TestResultResponse = apitypes.TestResultResponse
 type WakeupUpsertRequest struct {
 	ID              string                    `json:"id,omitempty"`
 	Name            string                    `json:"name"`
@@ -227,34 +144,11 @@ type MoveHostResponse struct {
 	FromWorkspaceID string `json:"from_workspace_id,omitempty"`
 	ToWorkspaceID   string `json:"to_workspace_id"`
 }
-type HostTokenStatusResponse struct {
-	HostID             string `json:"host_id"`
-	WorkspaceID        string `json:"workspace_id"`
-	Generation         int64  `json:"generation"`
-	Active             bool   `json:"active"`
-	OverlapActive      bool   `json:"overlap_active"`
-	PreviousValidUntil string `json:"previous_valid_until,omitempty"`
-}
-type RotateHostTokenRequest struct {
-	ExpectedGeneration int64  `json:"expected_generation"`
-	GraceSeconds       *int64 `json:"grace_seconds,omitempty"`
-	Mode               string `json:"mode,omitempty"`
-}
-type RotateHostTokenResponse struct {
-	HostID             string `json:"host_id"`
-	WorkspaceID        string `json:"workspace_id"`
-	Generation         int64  `json:"generation"`
-	AgentToken         string `json:"agent_token"`
-	PreviousValidUntil string `json:"previous_valid_until,omitempty"`
-}
-type RevokeHostTokenRequest struct {
-	ExpectedGeneration int64  `json:"expected_generation"`
-	Target             string `json:"target"`
-}
-type RevokeHostTokenResponse struct {
-	OK         bool  `json:"ok"`
-	Generation int64 `json:"generation"`
-}
+type HostTokenStatusResponse = apitypes.HostTokenStatusResponse
+type RotateHostTokenRequest = apitypes.RotateHostTokenRequest
+type RotateHostTokenResponse = apitypes.RotateHostTokenResponse
+type RevokeHostTokenRequest = apitypes.RevokeHostTokenRequest
+type RevokeHostTokenResponse = apitypes.RevokeHostTokenResponse
 type CreateInviteResponse struct {
 	Invite    models.WorkspaceInvite `json:"invite"`
 	RawToken  string                 `json:"raw_token"`
@@ -374,6 +268,54 @@ func (c *hubClient) withWorkspace(wsID string) *hubClient {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return &hubClient{baseURL: c.baseURL, apiKey: c.apiKey, bearerToken: c.bearerToken, refreshToken: c.refreshToken, tokenExpiresAt: c.tokenExpiresAt, workspace: strings.TrimSpace(wsID), configPath: c.configPath, onTokenRefresh: c.onTokenRefresh, httpClient: c.httpClient}
+}
+
+func (c *hubClient) vfClient() (*vfclient.Client, error) {
+	baseURL, workspace, bearer, apiKey := c.authSnapshot()
+	return vfclient.New(vfclient.Config{
+		BaseURL:           baseURL,
+		APIKey:            apiKey,
+		BearerToken:       bearer,
+		WorkspaceID:       workspace,
+		HTTPClient:        c.httpClient,
+		AllowInsecureHTTP: true,
+	})
+}
+
+func doSDK[Req any, Resp any](c *hubClient, ctx context.Context, method, path string, params url.Values, reqBody *Req) (out Resp, err error) {
+	baseURL, _, _, _ := c.authSnapshot()
+	if err := validateServerURL(baseURL); err != nil {
+		return out, err
+	}
+	authenticated := strings.HasPrefix(path, "/api/v1/")
+	proactiveRefreshed := false
+	if authenticated && c.shouldRefresh() {
+		err := c.refreshTokens(ctx)
+		if errors.Is(err, errTokenPersist) {
+			return out, err
+		}
+		proactiveRefreshed = err == nil
+	}
+	call := func() (Resp, error) {
+		var zero Resp
+		vc, err := c.vfClient()
+		if err != nil {
+			return zero, err
+		}
+		return vfclient.Do[Req, Resp](ctx, vc, method, path, params, reqBody)
+	}
+	out, err = call()
+	if err != nil && authenticated && !proactiveRefreshed && c.hasRefreshToken() {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
+			if rerr := c.refreshTokens(ctx); errors.Is(rerr, errTokenPersist) {
+				return out, rerr
+			} else if rerr == nil {
+				out, err = call()
+			}
+		}
+	}
+	return out, err
 }
 func (c *hubClient) shouldRefreshWithin(window time.Duration) bool {
 	c.mu.Lock()
@@ -598,40 +540,45 @@ func saveOAuthTokens(path, access, refresh string, expiresAt time.Time) error {
 	return saveConfigFile(path, latest)
 }
 func (c *hubClient) Health(ctx context.Context) (HealthResponse, error) {
-	return getInto[HealthResponse](c, ctx, "/api/v1/health", nil)
+	out, err := doSDK[struct{}, apitypes.HealthResponse](c, ctx, http.MethodGet, "/api/v1/health", nil, nil)
+	return HealthResponse(out), err
 }
 func (c *hubClient) AuthMe(ctx context.Context) (AuthMeResponse, error) {
-	return getInto[AuthMeResponse](c, ctx, "/api/v1/auth/me", nil)
+	return doSDK[struct{}, apitypes.AuthMeResponse](c, ctx, http.MethodGet, "/api/v1/auth/me", nil, nil)
 }
 func (c *hubClient) Overview(ctx context.Context) (models.FleetOverview, error) {
-	return getInto[models.FleetOverview](c, ctx, "/api/v1/overview", nil)
+	return doSDK[struct{}, models.FleetOverview](c, ctx, http.MethodGet, "/api/v1/overview", nil, nil)
 }
 func (c *hubClient) ListHosts(ctx context.Context, tags ...string) ([]models.Host, error) {
 	params := url.Values{}
 	addTagParams(params, tags)
-	return getKeyedList[models.Host](c, ctx, "/api/v1/hosts", "hosts", params)
+	out, err := doSDK[struct{}, apitypes.ListHostsResponse](c, ctx, http.MethodGet, "/api/v1/hosts", params, nil)
+	if err != nil {
+		return nil, err
+	}
+	return nonNilSlice(out.Hosts), nil
 }
 func (c *hubClient) GetHostTags(ctx context.Context, hostID string) (map[string]string, error) {
-	return doTags(c, ctx, http.MethodGet, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", nil)
+	return doTagsSDK[struct{}](c, ctx, http.MethodGet, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", nil)
 }
 func (c *hubClient) SetHostTags(ctx context.Context, hostID string, tags map[string]string) (map[string]string, error) {
-	return doTags(c, ctx, http.MethodPut, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", map[string]any{"tags": tags})
+	req := apitypes.HostTagsReplaceRequest{Tags: tags}
+	return doTagsSDK(c, ctx, http.MethodPut, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", &req)
 }
 func (c *hubClient) UpdateHostTags(ctx context.Context, hostID string, set map[string]string, unset []string) (map[string]string, error) {
-	return doTags(c, ctx, http.MethodPatch, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", map[string]any{"set": set, "unset": unset})
+	req := apitypes.HostTagsUpdateRequest{Set: set, Unset: unset}
+	return doTagsSDK(c, ctx, http.MethodPatch, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags", &req)
 }
 func (c *hubClient) DeleteHostTag(ctx context.Context, hostID, key string) (map[string]string, error) {
-	return doTags(c, ctx, http.MethodDelete, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags/"+url.PathEscape(key), nil)
+	return doTagsSDK[struct{}](c, ctx, http.MethodDelete, "/api/v1/hosts/"+url.PathEscape(hostID)+"/tags/"+url.PathEscape(key), nil)
 }
-func decodeTags(data []byte) (map[string]string, error) {
-	var out struct {
-		Tags map[string]string `json:"tags"`
-	}
-	if err := decodeAPIResponse(data, &out); err != nil {
+func doTagsSDK[Req any](c *hubClient, ctx context.Context, method, path string, reqBody *Req) (map[string]string, error) {
+	out, err := doSDK[Req, apitypes.HostTagsResponse](c, ctx, method, path, nil, reqBody)
+	if err != nil {
 		return nil, err
 	}
 	if out.Tags == nil {
-		out.Tags = map[string]string{}
+		return map[string]string{}, nil
 	}
 	return out.Tags, nil
 }
@@ -643,7 +590,7 @@ func addTagParams(params url.Values, tags []string) {
 	}
 }
 func (c *hubClient) HostDetail(ctx context.Context, hostID string) (HostDetailResponse, error) {
-	return getInto[HostDetailResponse](c, ctx, "/api/v1/hosts/"+url.PathEscape(hostID), nil)
+	return doSDK[struct{}, apitypes.HostDetailResponse](c, ctx, http.MethodGet, "/api/v1/hosts/"+url.PathEscape(hostID), nil, nil)
 }
 func isValidWorkspaceID(ws string) bool {
 	if !strings.HasPrefix(ws, "ws_") || len(ws) <= 3 || len(ws) > 1024 {
@@ -948,7 +895,11 @@ func (c *hubClient) ListFindings(ctx context.Context, hostID, severity, category
 	setParams(params, "host_id", hostID, "severity", severity, "category", category, "status", status, "q", q)
 	addTagParams(params, tags)
 	setPositiveInt(params, "limit", limit)
-	return getKeyedList[models.Finding](c, ctx, "/api/v1/findings", "findings", params)
+	out, err := doSDK[struct{}, apitypes.ListFindingsResponse](c, ctx, http.MethodGet, "/api/v1/findings", params, nil)
+	if err != nil {
+		return nil, err
+	}
+	return nonNilSlice(out.Findings), nil
 }
 func (c *hubClient) AttackPaths(ctx context.Context, hostID, severity string, limit int, tags ...string) (models.AttackPathsResponse, error) {
 	params := url.Values{}
@@ -964,10 +915,14 @@ func (c *hubClient) RefreshAdvisories(ctx context.Context) (models.AdvisoryRefre
 	return postInto[models.AdvisoryRefreshResult](c, ctx, "/api/v1/advisories/refresh", struct{}{})
 }
 func (c *hubClient) SuppressFinding(ctx context.Context, fingerprint, reason, hostID string, expiresHours int) error {
-	return c.postJSON(ctx, "/api/v1/findings/suppress", map[string]any{"fingerprint": fingerprint, "reason": reason, "host_id": hostID, "expires_hours": expiresHours}, nil)
+	req := apitypes.FindingSuppressRequest{Fingerprint: fingerprint, Reason: reason, HostID: hostID, ExpiresHours: expiresHours}
+	_, err := doSDK[apitypes.FindingSuppressRequest, apitypes.FindingSuppressResponse](c, ctx, http.MethodPost, "/api/v1/findings/suppress", nil, &req)
+	return err
 }
 func (c *hubClient) UnsuppressFinding(ctx context.Context, fingerprint string) error {
-	return c.postJSON(ctx, "/api/v1/findings/unsuppress", map[string]string{"fingerprint": fingerprint}, nil)
+	req := apitypes.FindingUnsuppressRequest{Fingerprint: fingerprint}
+	_, err := doSDK[apitypes.FindingUnsuppressRequest, FindingSuppressResponse](c, ctx, http.MethodPost, "/api/v1/findings/unsuppress", nil, &req)
+	return err
 }
 func (c *hubClient) ResolveFinding(ctx context.Context, findingID string) (*models.Finding, error) {
 	out, err := postInto[struct {
@@ -988,7 +943,7 @@ func (c *hubClient) InventoryPackages(ctx context.Context, hostID, q string, lim
 	params := url.Values{"type": {"packages"}}
 	setParams(params, "host_id", hostID, "q", q)
 	setPositiveInt(params, "limit", limit)
-	return getInto[InventoryPackagesResponse](c, ctx, "/api/v1/inventory", params)
+	return doSDK[struct{}, apitypes.InventoryPackagesResponse](c, ctx, http.MethodGet, "/api/v1/inventory", params, nil)
 }
 func (c *hubClient) InventoryContainers(ctx context.Context, hostID, q string, publicOnly bool, limit int) (InventoryContainersResponse, error) {
 	params := url.Values{"type": {"containers"}}
@@ -997,7 +952,7 @@ func (c *hubClient) InventoryContainers(ctx context.Context, hostID, q string, p
 		params.Set("public_only", "true")
 	}
 	setPositiveInt(params, "limit", limit)
-	return getInto[InventoryContainersResponse](c, ctx, "/api/v1/inventory", params)
+	return doSDK[struct{}, apitypes.InventoryContainersResponse](c, ctx, http.MethodGet, "/api/v1/inventory", params, nil)
 }
 func (c *hubClient) InventoryServices(ctx context.Context, hostID, q string, publicOnly bool, limit int) (InventoryServicesResponse, error) {
 	params := url.Values{"type": {"services"}}
@@ -1006,7 +961,7 @@ func (c *hubClient) InventoryServices(ctx context.Context, hostID, q string, pub
 		params.Set("public_only", "true")
 	}
 	setPositiveInt(params, "limit", limit)
-	return getInto[InventoryServicesResponse](c, ctx, "/api/v1/inventory", params)
+	return doSDK[struct{}, apitypes.InventoryServicesResponse](c, ctx, http.MethodGet, "/api/v1/inventory", params, nil)
 }
 
 type ComplianceSummaryResponse struct {
@@ -1160,10 +1115,8 @@ func (c *hubClient) RuntimeEvents(ctx context.Context, hostID, kind, severity, r
 	return getInto[models.RuntimeEventsResponse](c, ctx, "/api/v1/runtime/events", params)
 }
 func (c *hubClient) CreateEnrollmentToken(ctx context.Context, label string, ttlMinutes int) (CreateEnrollmentTokenResponse, error) {
-	return postInto[CreateEnrollmentTokenResponse](c, ctx, "/api/v1/enrollment-tokens", struct {
-		Label      string `json:"label"`
-		TTLMinutes int    `json:"ttl_minutes,omitempty"`
-	}{label, ttlMinutes})
+	req := apitypes.CreateEnrollmentTokenRequest{Label: label, TTLMinutes: ttlMinutes}
+	return doSDK[apitypes.CreateEnrollmentTokenRequest, apitypes.CreateEnrollmentTokenResponse](c, ctx, http.MethodPost, "/api/v1/enrollment-tokens", nil, &req)
 }
 func (c *hubClient) ListEnrollmentTokens(ctx context.Context) ([]models.EnrollmentToken, error) {
 	return getListParams[models.EnrollmentToken](c, ctx, "/api/v1/enrollment-tokens", "tokens", nil)
@@ -1545,44 +1498,10 @@ func decodeAPIErrorPayload(data []byte) (apiErrorPayload, bool) {
 	return payload, true
 }
 func newAPIError(status int, data []byte) *APIError {
-	payload, decoded := decodeAPIErrorPayload(data)
-	return &APIError{
-		StatusCode: status,
-		Message:    apiErrorMessageFromPayload(status, data, payload, decoded),
-		Code:       apiErrorCodeFromPayload(payload, decoded),
-	}
-}
-func apiErrorCodeFromPayload(payload apiErrorPayload, decoded bool) string {
-	if decoded {
-		return strings.TrimSpace(payload.Error)
-	}
-	return ""
+	return vfclient.NewAPIError(status, data)
 }
 func apiErrorMessage(status int, data []byte) string {
-	payload, decoded := decodeAPIErrorPayload(data)
-	return apiErrorMessageFromPayload(status, data, payload, decoded)
-}
-func apiErrorMessageFromPayload(status int, data []byte, payload apiErrorPayload, decoded bool) string {
-	if decoded {
-		if msg := strings.TrimSpace(payload.ErrorDescription); msg != "" {
-			return shortenMessage(msg)
-		}
-		if msg := strings.TrimSpace(payload.Error); msg != "" {
-			return shortenMessage(msg)
-		}
-	}
-	if msg := strings.TrimSpace(string(data)); msg != "" {
-		return shortenMessage(msg)
-	}
-	return http.StatusText(status)
-}
-func shortenMessage(s string) string {
-	s = strings.TrimSpace(s)
-	runes := []rune(s)
-	if len(runes) > 200 {
-		return string(runes[:200]) + "..."
-	}
-	return s
+	return vfclient.NewAPIError(status, data).Message
 }
 func decodeAPIResponse(data []byte, out any) error {
 	if out == nil {
@@ -1641,12 +1560,14 @@ func nonNilSlice[T any](in []T) []T {
 	return in
 }
 func getInto[T any](c *hubClient, ctx context.Context, path string, params url.Values) (out T, err error) {
-	err = c.getJSON(ctx, path, params, &out, "")
-	return
+	return doSDK[struct{}, T](c, ctx, http.MethodGet, path, params, nil)
 }
 func postInto[T any](c *hubClient, ctx context.Context, path string, body any) (out T, err error) {
-	err = c.postJSON(ctx, path, body, &out)
-	return
+	if body == nil {
+		return doSDK[struct{}, T](c, ctx, http.MethodPost, path, nil, nil)
+	}
+	req := body
+	return doSDK[any, T](c, ctx, http.MethodPost, path, nil, &req)
 }
 func doKeyed[T any](c *hubClient, ctx context.Context, method, path, key string, body any) (T, error) {
 	data, err := c.do(ctx, method, path, nil, body, "")
@@ -1689,13 +1610,6 @@ func getKeyedList[T any](c *hubClient, ctx context.Context, path, key string, pa
 		return nonNilSlice(out), nil
 	}
 	return getListParams[T](c, ctx, path, key, params)
-}
-func doTags(c *hubClient, ctx context.Context, method, path string, body any) (map[string]string, error) {
-	data, err := c.do(ctx, method, path, nil, body, "")
-	if err != nil {
-		return nil, err
-	}
-	return decodeTags(data)
 }
 func roleBody(roleRef string) map[string]any {
 	if strings.HasPrefix(roleRef, "rol_") {

@@ -8,10 +8,10 @@ import (
 	"log"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
@@ -136,12 +136,12 @@ func (s *Service) DeliverRecorded(ctx context.Context, event models.SecurityLogE
 	defer cancel()
 	if appendErr == nil {
 		if err := s.store.MarkDeliverySucceededFenced(saveCtx, res.OutboxID, res.Attempts, s.now()); err != nil && !errors.Is(err, store.ErrNotFound) {
-			log.Printf("audit: mark delivery succeeded failed for %s: %v", res.OutboxID, collectors.ScrubSecrets(err.Error()))
+			log.Printf("audit: mark delivery succeeded failed for %s: %v", res.OutboxID, secret.ScrubSecrets(err.Error()))
 		}
 		return &res.Entry, nil
 	}
-	if _, err := s.store.MarkDeliveryRetryOrDeadLetterFenced(saveCtx, res.OutboxID, res.Attempts, collectors.ScrubSecrets(appendErr.Error()), s.now().Add(s.retryBackoff), s.now()); err != nil && !errors.Is(err, store.ErrNotFound) {
-		log.Printf("audit: schedule delivery retry failed for %s: %v", res.OutboxID, collectors.ScrubSecrets(err.Error()))
+	if _, err := s.store.MarkDeliveryRetryOrDeadLetterFenced(saveCtx, res.OutboxID, res.Attempts, secret.ScrubSecrets(appendErr.Error()), s.now().Add(s.retryBackoff), s.now()); err != nil && !errors.Is(err, store.ErrNotFound) {
+		log.Printf("audit: schedule delivery retry failed for %s: %v", res.OutboxID, secret.ScrubSecrets(err.Error()))
 	}
 	if s.onOutboxWake != nil {
 		s.onOutboxWake()
@@ -204,7 +204,7 @@ func (s *Service) DeliverOutboxItem(ctx context.Context, item models.DeliveryOut
 	if len(p.Fields) > 0 {
 		fields = make(map[string]string, len(p.Fields))
 		for k, v := range p.Fields {
-			fields[k] = collectors.ScrubSecrets(v)
+			fields[k] = secret.ScrubSecrets(v)
 		}
 	}
 	event := models.SecurityLogEvent{
@@ -216,10 +216,10 @@ func (s *Service) DeliverOutboxItem(ctx context.Context, item models.DeliveryOut
 		Source:      source,
 		Category:    p.Category,
 		Severity:    p.Severity,
-		Actor:       collectors.ScrubSecrets(p.Actor),
+		Actor:       secret.ScrubSecrets(p.Actor),
 		SrcIP:       p.SrcIP,
-		Process:     collectors.ScrubSecrets(p.Process),
-		Message:     collectors.ScrubSecrets(p.Message),
+		Process:     secret.ScrubSecrets(p.Process),
+		Message:     secret.ScrubSecrets(p.Message),
 		Fields:      fields,
 	}
 	if s.store != nil {

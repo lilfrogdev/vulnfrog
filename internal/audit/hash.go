@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
@@ -41,15 +41,15 @@ func NormalizeAndScrubEvent(event models.SecurityLogEvent, now time.Time) models
 		event.Timestamp = now
 	}
 	event.Timestamp = TruncateEventTime(event.Timestamp)
-	event.Actor = collectors.ScrubSecrets(event.Actor)
-	event.Process = collectors.ScrubSecrets(event.Process)
-	event.Message = collectors.ScrubSecrets(event.Message)
+	event.Actor = secret.ScrubSecrets(event.Actor)
+	event.Process = secret.ScrubSecrets(event.Process)
+	event.Message = secret.ScrubSecrets(event.Message)
 	if len(event.Fields) == 0 {
 		event.Fields = nil
 	} else {
 		fields := make(map[string]string, len(event.Fields))
 		for k, v := range event.Fields {
-			fields[k] = collectors.ScrubSecrets(v)
+			fields[k] = secret.ScrubSecrets(v)
 		}
 		event.Fields = fields
 	}

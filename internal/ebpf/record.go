@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 )
 
 const (
@@ -145,7 +145,7 @@ func RedactRuntimeEvent(evt *models.RuntimeEvent) {
 	if evt == nil {
 		return
 	}
-	evt.Args = collectors.RedactProcessArgs(evt.Args)
+	evt.Args = secret.RedactProcessArgs(evt.Args)
 }
 
 // EnrichFromProc fills missing process metadata from procfs.
