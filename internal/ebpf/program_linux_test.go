@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -694,24 +695,69 @@ func TestParseOnlineCPUs(t *testing.T) {
 	}
 }
 
-func allowedGateCPUs() []int {
-	var set unix.CPUSet
-	if err := unix.SchedGetaffinity(0, &set); err != nil {
-		return []int{-1}
+func TestReadOnlineCPUsFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "online")
+	if err := os.WriteFile(validPath, []byte("0,2-3\n"), 0o600); err != nil {
+		t.Fatalf("write valid online file: %v", err)
+	}
+	got, err := readOnlineCPUs(validPath)
+	if err != nil {
+		t.Fatalf("readOnlineCPUs(valid) unexpected error: %v", err)
+	}
+	want := []int{0, 2, 3}
+	if len(got) != len(want) || got[0] != 0 || got[1] != 2 || got[2] != 3 {
+		t.Fatalf("readOnlineCPUs(valid) = %v, want %v", got, want)
+	}
+
+	if _, err := readOnlineCPUs(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("readOnlineCPUs(missing) succeeded, want error")
+	}
+	for name, content := range map[string]string{"empty": "", "malformed": "3-1\n"} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s file: %v", name, err)
+		}
+		if _, err := readOnlineCPUs(p); err == nil {
+			t.Fatalf("readOnlineCPUs(%s) succeeded, want error", name)
+		}
+	}
+}
+
+func allowedGateCPUs() ([]int, error) {
+	const maxCPUs = 65536
+	var (
+		set   unix.CPUSetDynamic
+		limit int
+		err   error
+	)
+	for size := 1024; size <= maxCPUs; size *= 2 {
+		set = unix.NewCPUSet(size)
+		err = unix.SchedGetaffinityDynamic(0, set)
+		if err == nil {
+			limit = size
+			break
+		}
+		if !errors.Is(err, unix.EINVAL) {
+			return nil, fmt.Errorf("sched_getaffinity: %w", err)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sched_getaffinity (up to %d CPUs): %w", maxCPUs, err)
 	}
 	var allowed []int
-	for cpu := 0; cpu < 1024; cpu++ {
+	for cpu := 0; cpu < limit; cpu++ {
 		if set.IsSet(cpu) {
 			allowed = append(allowed, cpu)
 		}
 	}
 	if len(allowed) == 0 {
-		return []int{-1}
+		return nil, errors.New("sched_getaffinity returned empty CPU set")
 	}
 	if len(allowed) == 1 {
-		return allowed
+		return allowed, nil
 	}
-	return []int{allowed[0], allowed[len(allowed)-1]}
+	return []int{allowed[0], allowed[len(allowed)-1]}, nil
 }
 
 func TestExtendedOpenatRealKernelGate(t *testing.T) {
@@ -790,10 +836,11 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 		totalEvents     int
 		decodeErrs      int
 		byKind          = map[string]int{}
+		trackedTargets  = map[string]bool{}
 		targetEvents    = map[string][]models.RuntimeEvent{}
-		activeTarget    string
 		childEvents     []models.RuntimeEvent
 		fileOpenSamples []string
+		flushedSeq      uint64
 		readErr         error
 		childPID        uint32
 		readerWG        sync.WaitGroup
@@ -812,6 +859,13 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 		var rec ringbuf.Record
 		for {
 			if err := reader.ReadInto(&rec); err != nil {
+				if errors.Is(err, ringbuf.ErrFlushed) {
+					mu.Lock()
+					flushedSeq++
+					mu.Unlock()
+					notify()
+					continue
+				}
 				if !errors.Is(err, ringbuf.ErrClosed) {
 					mu.Lock()
 					readErr = err
@@ -830,8 +884,8 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 			mu.Lock()
 			totalEvents++
 			byKind[evt.Kind]++
-			if evt.Kind == models.RuntimeKindFileOpen && activeTarget != "" && evt.FilePath == activeTarget {
-				targetEvents[activeTarget] = append(targetEvents[activeTarget], evt)
+			if evt.Kind == models.RuntimeKindFileOpen && trackedTargets[evt.FilePath] {
+				targetEvents[evt.FilePath] = append(targetEvents[evt.FilePath], evt)
 				notify()
 			}
 			if childPID != 0 && evt.PID == childPID && len(childEvents) < 16 {
@@ -848,23 +902,52 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 		readerWG.Wait()
 	}()
 
-	gateCPUs := allowedGateCPUs()
+	flushAndDrain := func(timer *time.Timer) {
+		mu.Lock()
+		before := flushedSeq
+		mu.Unlock()
+		if err := reader.Flush(); err != nil {
+			t.Fatalf("flush ring buffer: %v", err)
+		}
+		for {
+			mu.Lock()
+			done := flushedSeq > before
+			err := readErr
+			mu.Unlock()
+			if err != nil {
+				t.Fatalf("read ring buffer during flush: %v", err)
+			}
+			if done {
+				return
+			}
+			select {
+			case <-wakeCh:
+			case <-timer.C:
+				t.Fatal("timed out waiting for ring buffer flush")
+			}
+		}
+	}
+
+	gateCPUs, err := allowedGateCPUs()
+	if err != nil {
+		t.Fatalf("discover allowed gate CPUs: %v", err)
+	}
 	expected := make(map[string]uint32, len(gateCPUs))
 	for _, cpu := range gateCPUs {
 		target := fmt.Sprintf("/tmp/vf-openat-gate-%d-c%d-%d", os.Getpid(), cpu, time.Now().UnixNano())
 		defer os.Remove(target)
 
 		mu.Lock()
-		activeTarget = target
+		trackedTargets[target] = true
 		childEvents = nil
 		childPID = 0
 		mu.Unlock()
 
 		cmd := exec.Command(os.Args[0], "-test.run=^TestExtendedOpenatRealKernelGateChild$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "VULNFROG_EBPF_KERNEL_GATE_PATH="+target)
-		if cpu >= 0 {
-			cmd.Env = append(cmd.Env, "VULNFROG_EBPF_KERNEL_GATE_CPU="+strconv.Itoa(cpu))
-		}
+		cmd.Env = append(os.Environ(),
+			"VULNFROG_EBPF_KERNEL_GATE_PATH="+target,
+			"VULNFROG_EBPF_KERNEL_GATE_CPU="+strconv.Itoa(cpu),
+		)
 		var childOut bytes.Buffer
 		cmd.Stdout = &childOut
 		cmd.Stderr = &childOut
@@ -887,10 +970,10 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 		matched := false
 		for !matched {
 			mu.Lock()
-			var matches []models.RuntimeEvent
+			matchCount := 0
 			for _, evt := range targetEvents[target] {
 				if evt.PID == pid {
-					matches = append(matches, evt)
+					matchCount++
 				}
 			}
 			err := readErr
@@ -899,7 +982,16 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 				timer.Stop()
 				t.Fatalf("cpu %d: read ring buffer: %v", cpu, err)
 			}
-			if len(matches) > 0 {
+			if matchCount > 0 {
+				flushAndDrain(timer)
+				mu.Lock()
+				var matches []models.RuntimeEvent
+				for _, evt := range targetEvents[target] {
+					if evt.PID == pid {
+						matches = append(matches, evt)
+					}
+				}
+				mu.Unlock()
 				if len(matches) != 1 {
 					timer.Stop()
 					t.Fatalf("cpu %d: captured %d openat events for pid %d target %s, want 1", cpu, len(matches), pid, target)
@@ -916,6 +1008,7 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 			case <-wakeCh:
 			case <-timer.C:
 				kernelRaw, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+				cpus, cpusErr := onlineCPUs()
 				mu.Lock()
 				tot := totalEvents
 				decErrs := decodeErrs
@@ -931,14 +1024,15 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 				openSamples := append([]string(nil), fileOpenSamples...)
 				mu.Unlock()
 				t.Fatalf(
-					"cpu %d: timed out waiting for child pid %d openat event for %s (arch=%s kernel=%q pageSize=%d onlineCPUs=%v totalEvents=%d decodeErrs=%d byKind=%v targetEvents=%d childEvents=%v fileOpenSamples=%v childOut=%q)\nformat:\n%s",
+					"cpu %d: timed out waiting for child pid %d openat event for %s (arch=%s kernel=%q pageSize=%d onlineCPUs=%v onlineCPUsErr=%v totalEvents=%d decodeErrs=%d byKind=%v targetEvents=%d childEvents=%v fileOpenSamples=%v childOut=%q)\nformat:\n%s",
 					cpu,
 					pid,
 					target,
 					runtime.GOARCH,
 					strings.TrimSpace(string(kernelRaw)),
 					os.Getpagesize(),
-					onlineCPUs(),
+					cpus,
+					cpusErr,
 					tot,
 					decErrs,
 					kinds,
@@ -953,7 +1047,12 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 		timer.Stop()
 	}
 
+	finalTimer := time.NewTimer(5 * time.Second)
+	flushAndDrain(finalTimer)
+	finalTimer.Stop()
+
 	mu.Lock()
+	var dupMsg string
 	for target, pid := range expected {
 		count := 0
 		for _, evt := range targetEvents[target] {
@@ -962,11 +1061,14 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 			}
 		}
 		if count != 1 {
-			mu.Unlock()
-			t.Fatalf("captured %d openat events for pid %d target %s, want 1", count, pid, target)
+			dupMsg = fmt.Sprintf("captured %d openat events for pid %d target %s, want 1", count, pid, target)
+			break
 		}
 	}
 	mu.Unlock()
+	if dupMsg != "" {
+		t.Fatal(dupMsg)
+	}
 }
 
 func TestExtendedOpenatRealKernelGateChild(t *testing.T) {
@@ -974,18 +1076,17 @@ func TestExtendedOpenatRealKernelGateChild(t *testing.T) {
 	if target == "" {
 		t.Skip("helper process for TestExtendedOpenatRealKernelGate")
 	}
-	if rawCPU := os.Getenv("VULNFROG_EBPF_KERNEL_GATE_CPU"); rawCPU != "" {
-		cpu, err := strconv.Atoi(rawCPU)
-		if err != nil || cpu < 0 || cpu >= 1024 {
-			t.Fatalf("invalid VULNFROG_EBPF_KERNEL_GATE_CPU=%q", rawCPU)
-		}
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		var set unix.CPUSet
-		set.Set(cpu)
-		if err := unix.SchedSetaffinity(0, &set); err != nil {
-			t.Fatalf("pin child to cpu %d: %v", cpu, err)
-		}
+	rawCPU := os.Getenv("VULNFROG_EBPF_KERNEL_GATE_CPU")
+	cpu, err := strconv.Atoi(rawCPU)
+	if err != nil || cpu < 0 || cpu >= 65536 {
+		t.Fatalf("invalid VULNFROG_EBPF_KERNEL_GATE_CPU=%q", rawCPU)
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	set := unix.NewCPUSet(max(1024, cpu+1))
+	set.Set(cpu)
+	if err := unix.SchedSetaffinityDynamic(0, set); err != nil {
+		t.Fatalf("pin child to cpu %d: %v", cpu, err)
 	}
 	fd, err := unix.Open(target, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC, 0o600)
 	if err != nil {

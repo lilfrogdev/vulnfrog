@@ -380,7 +380,11 @@ func attachTracepoint(group, name string, prog *ebpf.Program) (io.Closer, error)
 		_ = primary.Close()
 		return nil, err
 	}
-	cpus := onlineCPUs()
+	cpus, err := onlineCPUs()
+	if err != nil {
+		_ = primary.Close()
+		return nil, fmt.Errorf("discover online cpus for %s/%s: %w", group, name, err)
+	}
 	extraFDs := make([]int, 0, max(0, len(cpus)-1))
 	attr := unix.PerfEventAttr{
 		Type:        unix.PERF_TYPE_TRACEPOINT,
@@ -430,21 +434,23 @@ func tracepointEventID(group, name string) (uint64, error) {
 	return tid, nil
 }
 
-func onlineCPUs() []int {
-	if raw, err := os.ReadFile("/sys/devices/system/cpu/online"); err == nil {
-		if cpus, err := parseOnlineCPUs(string(raw)); err == nil && len(cpus) > 0 {
-			return cpus
-		}
+func onlineCPUs() ([]int, error) {
+	return readOnlineCPUs("/sys/devices/system/cpu/online")
+}
+
+func readOnlineCPUs(path string) ([]int, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	n := runtime.NumCPU()
-	if n < 1 {
-		n = 1
+	cpus, err := parseOnlineCPUs(string(raw))
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	cpus := make([]int, n)
-	for i := range cpus {
-		cpus[i] = i
+	if len(cpus) == 0 {
+		return nil, fmt.Errorf("empty online cpu list in %s", path)
 	}
-	return cpus
+	return cpus, nil
 }
 
 func parseOnlineCPUs(raw string) ([]int, error) {
