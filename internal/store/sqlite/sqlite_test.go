@@ -3691,8 +3691,8 @@ func TestListFindingsQueryPlans(t *testing.T) {
 		singleStatus := store.FindingFilter{HostID: "h_plan_1", Status: models.FindingStatusOpen}
 		query, args := listFindingsPlanQuery(singleStatus)
 		plan := explainPlanDetails(t, s, query, args...)
-		if !strings.Contains(plan, "idx_findings_ws_status") || strings.Contains(plan, "idx_findings_ws_status_rank") {
-			t.Fatalf("%s single-host status plan = %s, want idx_findings_ws_status without rank index", phase, plan)
+		if !strings.Contains(plan, "idx_findings_ws_host_status_rank_last") || strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s single-host status plan = %s", phase, plan)
 		}
 
 		singleHostID := store.FindingFilter{HostIDs: []string{"h_plan_1"}}
@@ -3702,8 +3702,8 @@ func TestListFindingsQueryPlans(t *testing.T) {
 		}
 		query, args = listFindingsPlanQuery(singleHostID)
 		plan = explainPlanDetails(t, s, query, args...)
-		if !strings.Contains(plan, "idx_findings_host") || strings.Contains(plan, "idx_findings_ws_status_rank") {
-			t.Fatalf("%s single-host no-status plan = %s, want idx_findings_host without rank index", phase, plan)
+		if !strings.Contains(plan, "idx_findings_ws_host_rank_last") || strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s single-host all-status plan = %s", phase, plan)
 		}
 
 		workspaceWide := store.FindingFilter{Status: models.FindingStatusOpen}
@@ -3728,8 +3728,8 @@ func TestListFindingsQueryPlans(t *testing.T) {
 		singleOverviewQuery := selectFindingRowsSQL(singleOverviewWhereOrder, 10)
 		singleOverviewArgs = append(singleOverviewArgs, 10)
 		plan = explainPlanDetails(t, s, singleOverviewQuery, singleOverviewArgs...)
-		if !strings.Contains(plan, "idx_findings_ws_status") || strings.Contains(plan, "idx_findings_overview_top") {
-			t.Fatalf("%s single-host overview top plan = %s, want idx_findings_ws_status without overview index", phase, plan)
+		if (!strings.Contains(plan, "idx_findings_ws_status") && !strings.Contains(plan, "idx_findings_ws_host_status_rank_last")) || strings.Contains(plan, "idx_findings_overview_top") {
+			t.Fatalf("%s single-host overview top plan = %s, want host and status index", phase, plan)
 		}
 	}
 
@@ -5011,8 +5011,8 @@ func TestMigrationV15SummariesIndexesChunkedPruneAndSQLRBAC(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 25 {
-		t.Fatalf("schema version = %d (err=%v), want 25", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
+		t.Fatalf("schema version = %d (err=%v), want 26", version, err)
 	}
 	// Verify idx_findings_host is kept, idx_snapshots_host is dropped, and no raw log tables exist.
 	var hasFindingsHost, hasSnapshotsHost, hasRankIdx, rawTables int
@@ -5796,7 +5796,7 @@ func TestHostTagSourcesUntaggedGuardAndBatching(t *testing.T) {
 	}
 }
 
-func TestHostTagProvenanceSchemaVersionStays25(t *testing.T) {
+func TestHostTagProvenanceSchemaVersion(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s := newTestStore(t)
@@ -5804,8 +5804,8 @@ func TestHostTagProvenanceSchemaVersionStays25(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("query schema version: %v", err)
 	}
-	if version != 25 {
-		t.Fatalf("schema version = %d, want 25", version)
+	if version != 26 {
+		t.Fatalf("schema version = %d, want 26", version)
 	}
 }
 

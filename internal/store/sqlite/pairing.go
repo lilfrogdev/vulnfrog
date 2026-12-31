@@ -148,7 +148,7 @@ func (s *SQLiteStore) ApproveHostPairing(ctx context.Context, idOrCode, workspac
 	if workspaceID == "" {
 		return nil, errors.New("pairing: workspace is required")
 	}
-	return s.transitionHostPairing(ctx, idOrCode, workspaceID, now, func(ctx context.Context, tx *sql.Tx, p models.HostPairing, at string) error {
+	return s.transitionHostPairing(ctx, idOrCode, workspaceID, now, func(ctx context.Context, tx *sql.Conn, p models.HostPairing, at string) error {
 		var res sql.Result
 		var err error
 		if p.WorkspaceID != "" {
@@ -172,7 +172,7 @@ func (s *SQLiteStore) RejectHostPairing(ctx context.Context, idOrCode, workspace
 	if workspaceID == "" {
 		return nil, errors.New("pairing: workspace is required")
 	}
-	return s.transitionHostPairing(ctx, idOrCode, workspaceID, now, func(ctx context.Context, tx *sql.Tx, p models.HostPairing, at string) error {
+	return s.transitionHostPairing(ctx, idOrCode, workspaceID, now, func(ctx context.Context, tx *sql.Conn, p models.HostPairing, at string) error {
 		res, err := tx.ExecContext(ctx,
 			`UPDATE host_pairings SET status = ?, approved_by = ?, updated_at = ? WHERE id = ? AND status = ? AND expires_at > ? AND (workspace_id = ? OR (workspace_id = '' AND (SELECT COUNT(*) FROM workspaces) = 1 AND EXISTS (SELECT 1 FROM workspaces WHERE id = ?)))`,
 			string(models.PairingStatusRejected), rejectedBy, at, p.ID, string(models.PairingStatusPending), at, workspaceID, workspaceID)
@@ -183,87 +183,73 @@ func (s *SQLiteStore) RejectHostPairing(ctx context.Context, idOrCode, workspace
 	})
 }
 
-func (s *SQLiteStore) transitionHostPairing(ctx context.Context, idOrCode, workspaceID string, now time.Time, apply func(context.Context, *sql.Tx, models.HostPairing, string) error) (*models.HostPairing, error) {
+func (s *SQLiteStore) transitionHostPairing(ctx context.Context, idOrCode, workspaceID string, now time.Time, apply func(context.Context, *sql.Conn, models.HostPairing, string) error) (*models.HostPairing, error) {
 	now = now.UTC()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (*models.HostPairing, error) {
+		p, err := scanHostPairing(tx.QueryRowContext(ctx,
+			`SELECT `+hostPairingColumns+` FROM host_pairings WHERE id = ? OR pairing_code = ?`, idOrCode, idOrCode))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		var wsCount int
+		var onlyWSID string
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(id), '') FROM workspaces`).Scan(&wsCount, &onlyWSID); err != nil {
+			return nil, err
+		}
+		if !(p.WorkspaceID == workspaceID || (p.WorkspaceID == "" && wsCount == 1 && onlyWSID == workspaceID)) {
+			return nil, store.ErrNotFound
+		}
+		if p.Status != models.PairingStatusPending || !p.ExpiresAt.After(now) {
+			return nil, store.ErrConflict
+		}
+		if err := apply(ctx, tx, p, formatTime(now)); err != nil {
+			return nil, err
+		}
 
-	p, err := scanHostPairing(tx.QueryRowContext(ctx,
-		`SELECT `+hostPairingColumns+` FROM host_pairings WHERE id = ? OR pairing_code = ?`, idOrCode, idOrCode))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, store.ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	var wsCount int
-	var onlyWSID string
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(id), '') FROM workspaces`).Scan(&wsCount, &onlyWSID); err != nil {
-		return nil, err
-	}
-	if !(p.WorkspaceID == workspaceID || (p.WorkspaceID == "" && wsCount == 1 && onlyWSID == workspaceID)) {
-		return nil, store.ErrNotFound
-	}
-	if p.Status != models.PairingStatusPending || !p.ExpiresAt.After(now) {
-		return nil, store.ErrConflict
-	}
-	if err := apply(ctx, tx, p, formatTime(now)); err != nil {
-		return nil, err
-	}
-
-	updated, err := scanHostPairing(tx.QueryRowContext(ctx,
-		`SELECT `+hostPairingColumns+` FROM host_pairings WHERE id = ?`, p.ID))
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &updated, nil
+		updated, err := scanHostPairing(tx.QueryRowContext(ctx,
+			`SELECT `+hostPairingColumns+` FROM host_pairings WHERE id = ?`, p.ID))
+		if err != nil {
+			return nil, err
+		}
+		return &updated, nil
+	})
 }
 
 func (s *SQLiteStore) ConsumeHostPairing(ctx context.Context, pairingID, secretHash, hostID string, now time.Time) (*models.HostPairing, error) {
 	now = now.UTC()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (*models.HostPairing, error) {
+		p, err := scanHostPairing(tx.QueryRowContext(ctx,
+			`SELECT `+hostPairingColumns+` FROM host_pairings WHERE id = ?`, pairingID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if subtle.ConstantTimeCompare([]byte(p.SecretHash), []byte(secretHash)) != 1 || p.Status != models.PairingStatusApproved || !p.ExpiresAt.After(now) {
+			return nil, store.ErrConflict
+		}
 
-	p, err := scanHostPairing(tx.QueryRowContext(ctx,
-		`SELECT `+hostPairingColumns+` FROM host_pairings WHERE id = ?`, pairingID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, store.ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if subtle.ConstantTimeCompare([]byte(p.SecretHash), []byte(secretHash)) != 1 || p.Status != models.PairingStatusApproved || !p.ExpiresAt.After(now) {
-		return nil, store.ErrConflict
-	}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE host_pairings SET status = ?, host_id = ?, updated_at = ? WHERE id = ? AND secret_hash = ? AND status = ?`,
+			string(models.PairingStatusConsumed), hostID, formatTime(now), p.ID, secretHash, string(models.PairingStatusApproved))
+		if err != nil {
+			return nil, err
+		}
+		if err := conflictIfUnchanged(res); err != nil {
+			return nil, err
+		}
 
-	res, err := tx.ExecContext(ctx,
-		`UPDATE host_pairings SET status = ?, host_id = ?, updated_at = ? WHERE id = ? AND secret_hash = ? AND status = ?`,
-		string(models.PairingStatusConsumed), hostID, formatTime(now), p.ID, secretHash, string(models.PairingStatusApproved))
-	if err != nil {
-		return nil, err
-	}
-	if err := conflictIfUnchanged(res); err != nil {
-		return nil, err
-	}
-
-	updated, err := scanHostPairing(tx.QueryRowContext(ctx,
-		`SELECT `+hostPairingColumns+` FROM host_pairings WHERE id = ?`, p.ID))
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &updated, nil
+		updated, err := scanHostPairing(tx.QueryRowContext(ctx,
+			`SELECT `+hostPairingColumns+` FROM host_pairings WHERE id = ?`, p.ID))
+		if err != nil {
+			return nil, err
+		}
+		return &updated, nil
+	})
 }
 
 func (s *SQLiteStore) PruneExpiredHostPairings(ctx context.Context, now time.Time) error {

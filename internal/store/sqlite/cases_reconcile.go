@@ -12,6 +12,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlutil"
 )
 
 type activeReconciledCase struct {
@@ -264,7 +265,7 @@ func syncCaseFindingsTx(ctx context.Context, conn *sql.Conn, workspaceID, caseID
 		})
 		findingIDs = append(findingIDs, f.FindingID)
 	}
-	for _, chunk := range chunkStrings(findingIDs, 64) {
+	for _, chunk := range sqlutil.ChunkStrings(findingIDs, 64) {
 		if _, err := conn.ExecContext(ctx,
 			`UPDATE case_findings SET active = 0
 			 WHERE workspace_id = ? AND active = 1 AND case_id <> ? AND finding_id IN (SELECT value FROM json_each(?))`,

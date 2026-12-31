@@ -12,6 +12,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/sqlutil"
 )
 
 const analysisJobColumns = `id, workspace_id, host_id, snapshot_id, host_revision, status, attempts, max_attempts, lease_until, last_error, base_url, created_at, updated_at`
@@ -59,7 +60,7 @@ func (s *SQLiteStore) RecordHostHeartbeat(ctx context.Context, workspaceID, host
 	if err != nil {
 		return nil, err
 	}
-	if err := attachSingleHostTagSources(ctx, s.db, &host); err != nil {
+	if err := attachSingleHostTagSources(ctx, s.reader(), &host); err != nil {
 		return nil, err
 	}
 	return &host, nil
@@ -431,7 +432,7 @@ func (s *SQLiteStore) acceptSnapshotWithEvidenceAtomic(ctx context.Context, work
 			}
 		}
 		if len(fimFindings) > 0 {
-			_, emitted, err := syncHostFindingsWithSignalsTx(ctx, conn, workspaceID, host.ID, fimFindings, now, false)
+			_, emitted, err := s.syncHostFindingsWithSignalsCategoryTx(ctx, conn, workspaceID, host.ID, fimFindings, now, false, true, "")
 			if err != nil {
 				return err
 			}
@@ -503,7 +504,7 @@ func (s *SQLiteStore) CommitHostAnalysisWithEvidence(ctx context.Context, worksp
 	return s.commitHostAnalysisWithEvidence(ctx, workspaceID, hostID, expectedRevision, origin, snapshotID, osvFailed, osvRecorded, findings, drift, now, false, opt)
 }
 
-func verifyHostSuppressionParityTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, findings []models.Finding, now time.Time, knownActiveFPs, knownActiveRA map[string]struct{}) error {
+func (s *SQLiteStore) verifyHostSuppressionParityTx(ctx context.Context, tx sqlTxConn, workspaceID, hostID string, findings []models.Finding, now time.Time, knownActiveFPs, knownActiveRA map[string]struct{}) error {
 	nowStr := formatTime(now)
 	seenFPs := make(map[string]struct{}, len(knownActiveFPs))
 	seenRA := make(map[string]struct{}, len(knownActiveRA))
@@ -602,12 +603,11 @@ func verifyHostSuppressionParityTx(ctx context.Context, tx sqlTxConn, workspaceI
 	}
 
 	if len(findings) > 0 {
-		acceptances, err := loadActiveRiskAcceptances(ctx, tx, workspaceID, now)
+		riskIdx, err := s.cachedRiskAcceptanceIndex(ctx, tx, workspaceID, now)
 		if err != nil {
 			return err
 		}
-		if len(acceptances) > 0 {
-			riskIdx := newRiskAcceptanceIndex(acceptances)
+		if len(riskIdx.acceptances) > 0 {
 			for _, f := range findings {
 				if f.RuleID != analyzer.RuleCVEPackage {
 					continue
@@ -667,147 +667,148 @@ func (c analysisClock) checkExpiry() error {
 
 func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, workspaceID, hostID string, expectedRevision int64, origin models.AnalysisOrigin, snapshotID string, osvFailed bool, osvRecorded bool, findings []models.Finding, drift []models.DriftEvent, now time.Time, preserveExistingOSV bool, opt store.CommitAnalysisOptions) ([]models.Finding, *models.Host, error) {
 	clock := newAnalysisClock(now, opt)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer tx.Rollback()
-
-	now = clock.current()
-	if !opt.EvidenceExpiry.IsZero() && now.After(opt.EvidenceExpiry) {
-		return nil, nil, store.ErrEvidenceExpired
-	}
-
-	row := tx.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
-	current, err := scanHost(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, store.ErrNotFound
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	if current.Revision != expectedRevision {
-		return nil, nil, store.ErrStaleRevision
-	}
-	if err := attachSingleHostTagSources(ctx, tx, &current); err != nil {
-		return nil, nil, err
-	}
-	if origin == models.OriginSnapshot {
-		if snapshotID == "" || current.LatestSnapshotID != snapshotID {
-			return nil, nil, store.ErrStaleRevision
+	var current models.Host
+	var persisted []models.Finding
+	var signalNotifications []store.SignalNotification
+	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		now = clock.current()
+		if !opt.EvidenceExpiry.IsZero() && now.After(opt.EvidenceExpiry) {
+			return store.ErrEvidenceExpired
 		}
-	}
 
-	if opt.ExpectedCaseGeneration != nil {
-		var currentCaseGen int64
-		if err := tx.QueryRowContext(ctx, `SELECT case_generation FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&currentCaseGen); err != nil {
-			return nil, nil, err
+		row := tx.QueryRowContext(ctx, `SELECT `+hostColumns+` FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID)
+		var err error
+		current, err = scanHost(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
 		}
-		if currentCaseGen != *opt.ExpectedCaseGeneration {
-			return nil, nil, store.ErrAnalysisGenerationChanged
+		if err != nil {
+			return err
 		}
-	}
+		if current.Revision != expectedRevision {
+			return store.ErrStaleRevision
+		}
+		if err := attachSingleHostTagSources(ctx, tx, &current); err != nil {
+			return err
+		}
+		if origin == models.OriginSnapshot {
+			if snapshotID == "" || current.LatestSnapshotID != snapshotID {
+				return store.ErrStaleRevision
+			}
+		}
 
-	if opt.EnforceSuppressionParity {
-		if err := verifyHostSuppressionParityTx(ctx, tx, workspaceID, hostID, findings, now, opt.KnownActiveSuppressionFPs, opt.KnownActiveRiskAcceptanceIDs); err != nil {
-			return nil, nil, err
+		if opt.ExpectedCaseGeneration != nil {
+			var currentCaseGen int64
+			if err := tx.QueryRowContext(ctx, `SELECT case_generation FROM hosts WHERE workspace_id = ? AND id = ?`, workspaceID, hostID).Scan(&currentCaseGen); err != nil {
+				return err
+			}
+			if currentCaseGen != *opt.ExpectedCaseGeneration {
+				return store.ErrAnalysisGenerationChanged
+			}
 		}
-	}
 
-	persisted, signalNotifications, err := syncHostFindingsWithSignalsCoreTx(ctx, tx, workspaceID, hostID, findings, now, true, false)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(opt.ResolvedEvidencePatches) > 0 {
-		if err := patchResolvedFindingsEvidenceTx(ctx, tx, workspaceID, hostID, opt.ResolvedEvidencePatches); err != nil {
-			return nil, nil, err
+		if opt.EnforceSuppressionParity {
+			if err := s.verifyHostSuppressionParityTx(ctx, tx, workspaceID, hostID, findings, now, opt.KnownActiveSuppressionFPs, opt.KnownActiveRiskAcceptanceIDs); err != nil {
+				return err
+			}
 		}
-	}
-	if len(drift) > 0 {
-		if err := createDriftEventsTx(ctx, tx, drift); err != nil {
-			return nil, nil, err
+
+		persisted, signalNotifications, err = s.syncHostFindingsWithSignalsCategoryTx(ctx, tx, workspaceID, hostID, findings, now, true, false, "")
+		if err != nil {
+			return err
 		}
-	}
+		if len(opt.ResolvedEvidencePatches) > 0 {
+			if err := patchResolvedFindingsEvidenceTx(ctx, tx, workspaceID, hostID, opt.ResolvedEvidencePatches); err != nil {
+				return err
+			}
+		}
+		if len(drift) > 0 {
+			if err := createDriftEventsTx(ctx, tx, drift); err != nil {
+				return err
+			}
+		}
 
-	all, err := loadHostFindingsTx(ctx, tx, workspaceID, hostID)
-	if err != nil {
-		return nil, nil, err
-	}
-	counts := analyzer.CountOpenFindings(all)
-	postureSnapshotID := current.LatestSnapshotID
-	if origin == models.OriginSnapshot && snapshotID != "" {
-		postureSnapshotID = snapshotID
-	}
-	postureSnap, err := loadSnapshotForPostureTx(ctx, tx, workspaceID, postureSnapshotID)
-	if err != nil {
-		return nil, nil, err
-	}
-	score := analyzer.ComputePostureScoreForSnapshot(all, postureSnap)
+		all, err := loadHostFindingsTx(ctx, tx, workspaceID, hostID)
+		if err != nil {
+			return err
+		}
+		counts := analyzer.CountOpenFindings(all)
+		postureSnapshotID := current.LatestSnapshotID
+		if origin == models.OriginSnapshot && snapshotID != "" {
+			postureSnapshotID = snapshotID
+		}
+		postureSnap, err := loadSnapshotForPostureTx(ctx, tx, workspaceID, postureSnapshotID)
+		if err != nil {
+			return err
+		}
+		score := analyzer.ComputePostureScoreForSnapshot(all, postureSnap)
 
-	grantVerification := false
-	if origin == models.OriginSnapshot {
-		switch {
-		case osvRecorded:
-			res, err := tx.ExecContext(ctx,
-				`UPDATE snapshot_evidence_meta SET osv_failed = ?, osv_recorded = 1
+		grantVerification := false
+		if origin == models.OriginSnapshot {
+			switch {
+			case osvRecorded:
+				res, err := tx.ExecContext(ctx,
+					`UPDATE snapshot_evidence_meta SET osv_failed = ?, osv_recorded = 1
 				 WHERE workspace_id = ? AND snapshot_id = ? AND host_id = ?`,
-				boolInt(osvFailed), workspaceID, snapshotID, hostID)
-			if err != nil {
-				return nil, nil, err
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return nil, nil, err
-			}
-			grantVerification = n == 1
-		case preserveExistingOSV:
-			var exists int
-			if err := tx.QueryRowContext(ctx,
-				`SELECT EXISTS(SELECT 1 FROM snapshot_evidence_meta WHERE workspace_id = ? AND snapshot_id = ? AND host_id = ? AND osv_recorded = 1)`,
-				workspaceID, snapshotID, hostID).Scan(&exists); err != nil {
-				return nil, nil, err
-			}
-			grantVerification = exists == 1
-		default:
-			res, err := tx.ExecContext(ctx,
-				`UPDATE snapshot_evidence_meta SET osv_failed = 0, osv_recorded = 0
+					boolInt(osvFailed), workspaceID, snapshotID, hostID)
+				if err != nil {
+					return err
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				grantVerification = n == 1
+			case preserveExistingOSV:
+				var exists int
+				if err := tx.QueryRowContext(ctx,
+					`SELECT EXISTS(SELECT 1 FROM snapshot_evidence_meta WHERE workspace_id = ? AND snapshot_id = ? AND host_id = ? AND osv_recorded = 1)`,
+					workspaceID, snapshotID, hostID).Scan(&exists); err != nil {
+					return err
+				}
+				grantVerification = exists == 1
+			default:
+				res, err := tx.ExecContext(ctx,
+					`UPDATE snapshot_evidence_meta SET osv_failed = 0, osv_recorded = 0
 				 WHERE workspace_id = ? AND snapshot_id = ? AND host_id = ?`,
-				workspaceID, snapshotID, hostID)
-			if err != nil {
-				return nil, nil, err
+					workspaceID, snapshotID, hostID)
+				if err != nil {
+					return err
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				grantVerification = n == 1
 			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return nil, nil, err
-			}
-			grantVerification = n == 1
 		}
-	}
 
-	update := `UPDATE hosts SET posture_score = ?, finding_counts_json = ?, status = CASE WHEN status = ? AND latest_snapshot_id <> '' THEN ? ELSE status END, case_generation = case_generation + 1, case_pending = 1`
-	args := []any{score, encodeJSON(counts), string(models.HostStatusAwaitingFirstSnapshot), string(models.HostStatusOnline)}
-	if grantVerification {
-		update += `, verification_snapshot_id = ?, verification_case_gen = case_generation + 1`
-		args = append(args, snapshotID)
-	} else {
-		update += `, verification_snapshot_id = '', verification_case_gen = 0`
-	}
-	update += ` WHERE workspace_id = ? AND id = ? AND revision = ?`
-	args = append(args, workspaceID, hostID, expectedRevision)
-	if _, err := tx.ExecContext(ctx, update, args...); err != nil {
-		return nil, nil, err
-	}
+		update := `UPDATE hosts SET posture_score = ?, finding_counts_json = ?, status = CASE WHEN status = ? AND latest_snapshot_id <> '' THEN ? ELSE status END, case_generation = case_generation + 1, case_pending = 1`
+		args := []any{score, encodeJSON(counts), string(models.HostStatusAwaitingFirstSnapshot), string(models.HostStatusOnline)}
+		if grantVerification {
+			update += `, verification_snapshot_id = ?, verification_case_gen = case_generation + 1`
+			args = append(args, snapshotID)
+		} else {
+			update += `, verification_snapshot_id = '', verification_case_gen = 0`
+		}
+		update += ` WHERE workspace_id = ? AND id = ? AND revision = ?`
+		args = append(args, workspaceID, hostID, expectedRevision)
+		if _, err := tx.ExecContext(ctx, update, args...); err != nil {
+			return err
+		}
 
-	current.PostureScore = score
-	current.FindingCounts = counts
-	if current.Status == models.HostStatusAwaitingFirstSnapshot && current.LatestSnapshotID != "" {
-		current.Status = models.HostStatusOnline
-	}
+		current.PostureScore = score
+		current.FindingCounts = counts
+		if current.Status == models.HostStatusAwaitingFirstSnapshot && current.LatestSnapshotID != "" {
+			current.Status = models.HostStatusOnline
+		}
 
-	if err := clock.checkExpiry(); err != nil {
-		return nil, nil, err
-	}
-	if err := tx.Commit(); err != nil {
+		if err := clock.checkExpiry(); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, nil, err
 	}
 	for _, f := range persisted {
@@ -820,86 +821,117 @@ func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, worksp
 	return persisted, &current, nil
 }
 
+var postureEvidence = [...]map[string]any{
+	nil,
+	{"exposed": true},
+	{"fix_available": false},
+}
+
+// Preserve JSON types: analyzer accepts boolean and text flags, but only numeric EPSS.
+const hostPostureFindingsSQL = `SELECT category, severity,
+	CASE
+		WHEN category <> 'cve' OR NOT json_valid(evidence_json) THEN 0
+		WHEN json_type(evidence_json, '$.exposed') = 'true' OR
+			(json_type(evidence_json, '$.exposed') = 'text' AND
+			 lower(trim(json_extract(evidence_json, '$.exposed'), ` + evidenceSpaceSQL + `)) IN ('yes','true','on','1')) THEN 1
+		WHEN kev = 1 AND json_type(evidence_json, '$.kev') IN ('true','text') THEN 0
+		WHEN json_type(evidence_json, '$.epss_score') IN ('integer','real') AND json_extract(evidence_json, '$.epss_score') >= 0.1 THEN 0
+		WHEN lower(replace(trim(json_extract(evidence_json, '$.fix_status'), ` + evidenceSpaceSQL + `), 'K', 'k')) = 'unknown' THEN 0
+		WHEN json_type(evidence_json, '$.fix_available') = 'true' THEN 0
+		WHEN json_type(evidence_json, '$.fix_available') = 'false' THEN 2
+		WHEN json_type(evidence_json, '$.package') = 'text' AND trim(json_extract(evidence_json, '$.package'), ` + evidenceSpaceSQL + `) <> ''
+			AND (json_type(evidence_json, '$.fixed_version') IS NOT 'text' OR trim(json_extract(evidence_json, '$.fixed_version'), ` + evidenceSpaceSQL + `) = '') THEN 2
+		ELSE 0
+	END AS bucket, COUNT(*)
+	FROM findings WHERE workspace_id = ? AND host_id = ? AND status = 'open'
+	GROUP BY category, severity, bucket`
+
 func loadHostFindingsTx(ctx context.Context, tx sqlExecutor, workspaceID, hostID string) ([]models.Finding, error) {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT category, severity, status, CASE WHEN category = 'cve' THEN evidence_json ELSE '' END FROM findings WHERE workspace_id = ? AND host_id = ? AND status = 'open'`,
-		workspaceID, hostID)
+	rows, err := tx.QueryContext(ctx, hostPostureFindingsSQL, workspaceID, hostID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	findings := []models.Finding{}
+	type postureBucket struct {
+		finding models.Finding
+		count   int
+	}
+	var buckets []postureBucket
+	total := 0
 	for rows.Next() {
-		var category, severity, status, evidence string
-		if err := rows.Scan(&category, &severity, &status, &evidence); err != nil {
+		f := models.Finding{Status: models.FindingStatusOpen}
+		var bucket, count int
+		if err := rows.Scan(&f.Category, &f.Severity, &bucket, &count); err != nil {
 			return nil, err
 		}
-		var details map[string]any
-		if category == string(models.CategoryCVE) {
-			details = decodeAnyMap(evidence)
-		}
-		findings = append(findings, models.Finding{
-			Category: models.FindingCategory(category),
-			Severity: models.Severity(severity),
-			Status:   models.FindingStatus(status),
-			Evidence: details,
-		})
+		f.Evidence = postureEvidence[bucket]
+		buckets = append(buckets, postureBucket{f, count})
+		total += count
 	}
-	return findings, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	findings := make([]models.Finding, 0, total)
+	for _, b := range buckets {
+		for range b.count {
+			findings = append(findings, b.finding)
+		}
+	}
+	return findings, nil
 }
 
+const leaseAnalysisJobSQL = `SELECT ` + analysisJobColumns + ` FROM analysis_jobs
+WHERE status = 'pending' AND (lease_until IS NULL OR lease_until <= ?)
+UNION ALL
+SELECT ` + analysisJobColumns + ` FROM analysis_jobs
+WHERE status = 'running' AND (lease_until IS NULL OR lease_until <= ?)
+ORDER BY created_at ASC, id ASC LIMIT 1`
+
 func (s *SQLiteStore) LeaseAnalysisJob(ctx context.Context, now time.Time, leaseDuration time.Duration) (*models.AnalysisJob, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	var leased *models.AnalysisJob
+	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		nowStr := formatTime(now)
+		for {
+			row := tx.QueryRowContext(ctx, leaseAnalysisJobSQL, nowStr, nowStr)
+			job, err := scanAnalysisJob(row)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+
+			if job.Attempts >= job.MaxAttempts {
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?`,
+					models.AnalysisJobStatusFailed, "lease expired after max attempts", nowStr, job.ID); err != nil {
+					return err
+				}
+				continue
+			}
+
+			leaseUntil := now.Add(leaseDuration)
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE analysis_jobs SET status = ?, attempts = attempts + 1, lease_until = ?, updated_at = ? WHERE id = ?`,
+				models.AnalysisJobStatusRunning, formatTime(leaseUntil), nowStr, job.ID); err != nil {
+				return err
+			}
+			job.Status = models.AnalysisJobStatusRunning
+			job.Attempts++
+			job.LeaseUntil = &leaseUntil
+			job.UpdatedAt = now.UTC()
+
+			leased = &job
+			return nil
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-
-	nowStr := formatTime(now)
-	for {
-		row := tx.QueryRowContext(ctx,
-			`SELECT `+analysisJobColumns+` FROM analysis_jobs
-			 WHERE (status = ? AND (lease_until IS NULL OR lease_until <= ?))
-			    OR (status = ? AND (lease_until IS NULL OR lease_until <= ?))
-			 ORDER BY created_at ASC, id ASC LIMIT 1`,
-			models.AnalysisJobStatusPending, nowStr, models.AnalysisJobStatusRunning, nowStr)
-		job, err := scanAnalysisJob(row)
-		if errors.Is(err, sql.ErrNoRows) {
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
-			return nil, store.ErrNotFound
-		}
-		if err != nil {
-			return nil, err
-		}
-
-		if job.Attempts >= job.MaxAttempts {
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?`,
-				models.AnalysisJobStatusFailed, "lease expired after max attempts", nowStr, job.ID); err != nil {
-				return nil, err
-			}
-			continue
-		}
-
-		leaseUntil := now.Add(leaseDuration)
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE analysis_jobs SET status = ?, attempts = attempts + 1, lease_until = ?, updated_at = ? WHERE id = ?`,
-			models.AnalysisJobStatusRunning, formatTime(leaseUntil), nowStr, job.ID); err != nil {
-			return nil, err
-		}
-		job.Status = models.AnalysisJobStatusRunning
-		job.Attempts++
-		job.LeaseUntil = &leaseUntil
-		job.UpdatedAt = now.UTC()
-
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return &job, nil
+	if leased == nil {
+		return nil, store.ErrNotFound
 	}
+	return leased, nil
 }
 
 func (s *SQLiteStore) CompleteAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error {
@@ -910,37 +942,33 @@ func (s *SQLiteStore) CompleteAnalysisJob(ctx context.Context, jobID, expectedSn
 }
 
 func (s *SQLiteStore) FailAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, errMsg string, retryAfter time.Duration, now time.Time) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		var attempts, maxAttempts int
+		err := tx.QueryRowContext(ctx,
+			`SELECT attempts, max_attempts FROM analysis_jobs WHERE id = ? AND snapshot_id = ?`, jobID, expectedSnapshotID).
+			Scan(&attempts, &maxAttempts)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 
-	var attempts, maxAttempts int
-	err = tx.QueryRowContext(ctx,
-		`SELECT attempts, max_attempts FROM analysis_jobs WHERE id = ? AND snapshot_id = ?`, jobID, expectedSnapshotID).
-		Scan(&attempts, &maxAttempts)
-	if errors.Is(err, sql.ErrNoRows) {
+		if attempts >= maxAttempts {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?`,
+				models.AnalysisJobStatusFailed, errMsg, formatTime(now), jobID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE analysis_jobs SET status = ?, lease_until = ?, last_error = ?, updated_at = ? WHERE id = ?`,
+				models.AnalysisJobStatusPending, formatTime(now.Add(retryAfter)), errMsg, formatTime(now), jobID); err != nil {
+				return err
+			}
+		}
 		return nil
-	}
-	if err != nil {
-		return err
-	}
-
-	if attempts >= maxAttempts {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?`,
-			models.AnalysisJobStatusFailed, errMsg, formatTime(now), jobID); err != nil {
-			return err
-		}
-	} else {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE analysis_jobs SET status = ?, lease_until = ?, last_error = ?, updated_at = ? WHERE id = ?`,
-			models.AnalysisJobStatusPending, formatTime(now.Add(retryAfter)), errMsg, formatTime(now), jobID); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	})
 }
 
 func (s *SQLiteStore) ReleaseAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error {
@@ -951,32 +979,25 @@ func (s *SQLiteStore) ReleaseAnalysisJob(ctx context.Context, jobID, expectedSna
 }
 
 func (s *SQLiteStore) RecoverRunningAnalysisJobs(ctx context.Context, now time.Time) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	nowStr := formatTime(now)
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = CASE WHEN last_error = '' THEN ? ELSE last_error END, updated_at = ? WHERE status = ? AND attempts >= max_attempts`,
-		models.AnalysisJobStatusFailed, "lease expired after max attempts", nowStr, models.AnalysisJobStatusRunning); err != nil {
-		return 0, err
-	}
-	res, err := tx.ExecContext(ctx,
-		`UPDATE analysis_jobs SET status = ?, lease_until = NULL, updated_at = ? WHERE status = ? AND attempts < max_attempts`,
-		models.AnalysisJobStatusPending, nowStr, models.AnalysisJobStatusRunning)
-	if err != nil {
-		return 0, err
-	}
-	recovered, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return recovered, nil
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (int64, error) {
+		nowStr := formatTime(now)
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE analysis_jobs SET status = ?, lease_until = NULL, last_error = CASE WHEN last_error = '' THEN ? ELSE last_error END, updated_at = ? WHERE status = ? AND attempts >= max_attempts`,
+			models.AnalysisJobStatusFailed, "lease expired after max attempts", nowStr, models.AnalysisJobStatusRunning); err != nil {
+			return 0, err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE analysis_jobs SET status = ?, lease_until = NULL, updated_at = ? WHERE status = ? AND attempts < max_attempts`,
+			models.AnalysisJobStatusPending, nowStr, models.AnalysisJobStatusRunning)
+		if err != nil {
+			return 0, err
+		}
+		recovered, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		return recovered, nil
+	})
 }
 
 func (s *SQLiteStore) AnalysisJobStats(ctx context.Context, workspaceID string, hostIDs []string, now time.Time) (models.AnalysisJobStats, error) {
@@ -1023,12 +1044,10 @@ func (s *SQLiteStore) CountPendingAnalysisJobs(ctx context.Context, workspaceID 
 	query := `SELECT COUNT(*) FROM analysis_jobs WHERE workspace_id = ? AND status IN (?, ?)`
 	args := []any{workspaceID, models.AnalysisJobStatusPending, models.AnalysisJobStatusRunning}
 	if hostIDs != nil {
-		placeholders := make([]string, len(hostIDs))
-		for i, hostID := range hostIDs {
-			placeholders[i] = "?"
+		for _, hostID := range hostIDs {
 			args = append(args, hostID)
 		}
-		query += ` AND host_id IN (` + strings.Join(placeholders, ",") + `)`
+		query += ` AND host_id IN (` + sqlutil.InPlaceholders(len(hostIDs)) + `)`
 	}
 	var count int
 	if err := s.reader().QueryRowContext(ctx, query, args...).Scan(&count); err != nil {

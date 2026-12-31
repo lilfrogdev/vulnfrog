@@ -14,8 +14,8 @@ import (
 type migration struct {
 	version            int
 	statements         []string
-	postMigrate        func(context.Context, *sql.Tx) error
-	upgradePostMigrate func(context.Context, *sql.Tx) error
+	postMigrate        func(context.Context, sqlTxConn) error
+	upgradePostMigrate func(context.Context, sqlTxConn) error
 }
 
 var migrations = []migration{
@@ -1189,9 +1189,19 @@ var migrations = []migration{
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_risk_acceptance_cov_fp ON risk_acceptance_coverages(workspace_id, fingerprint, host_id)`,
 	}, postMigrate: backfillMigration25Tx},
+	{version: 26, statements: []string{
+		`CREATE INDEX IF NOT EXISTS idx_findings_ws_status_rank_cat ON findings(workspace_id, status, severity_rank, category)`,
+		`CREATE INDEX IF NOT EXISTS idx_findings_ws_host_status_rank_last ON findings(workspace_id, host_id, status, severity_rank DESC, last_seen_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_findings_ws_host_rank_last ON findings(workspace_id, host_id, severity_rank DESC, last_seen_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_ws_kind_active ON delivery_outbox(workspace_id, kind, status) WHERE status IN ('pending','leased')`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_outbox_kind_active ON delivery_outbox(kind, status) WHERE status IN ('pending','leased')`,
+		`CREATE INDEX IF NOT EXISTS idx_case_findings_ws_case_active ON case_findings(workspace_id, case_id) WHERE active = 1`,
+		`CREATE INDEX IF NOT EXISTS idx_suppressions_ws_expires ON suppressions(workspace_id, expires_at) WHERE expires_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_analysis_jobs_active_created ON analysis_jobs(status, created_at, id, lease_until) WHERE status = 'pending' OR status = 'running'`,
+	}, postMigrate: backfillMigration26Tx},
 }
 
-func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
+func backfillHostTagsTx(ctx context.Context, tx sqlTxConn) error {
 	now := formatTime(time.Now().UTC())
 	rows, err := tx.QueryContext(ctx, `SELECT id, workspace_id, tags_json FROM hosts`)
 	if err != nil {
@@ -1240,7 +1250,7 @@ func backfillHostTagsTx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func backfillRBACTx(ctx context.Context, tx *sql.Tx) error {
+func backfillRBACTx(ctx context.Context, tx sqlTxConn) error {
 	now := time.Now().UTC()
 
 	rows, err := tx.QueryContext(ctx, `SELECT id FROM workspaces`)
@@ -1325,7 +1335,7 @@ func legacyRoleName(role string, hasOwner bool) string {
 	}
 }
 
-func backfillGovernanceChainMetaTx(ctx context.Context, tx *sql.Tx) error {
+func backfillGovernanceChainMetaTx(ctx context.Context, tx sqlTxConn) error {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	rows, err := tx.QueryContext(ctx, `SELECT id FROM workspaces`)
 	if err != nil {
@@ -1354,7 +1364,7 @@ func backfillGovernanceChainMetaTx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func backfillMigration19Tx(ctx context.Context, tx *sql.Tx) error {
+func backfillMigration19Tx(ctx context.Context, tx sqlTxConn) error {
 	nowStr := formatTime(time.Now().UTC())
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE oauth_tokens SET revoked_at = ? WHERE client_id = 'vulnfrog-wakeup' AND (case_id = '' OR wakeup_binding_hash IS NULL) AND revoked_at IS NULL`,
@@ -1404,7 +1414,7 @@ func backfillMigration19Tx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func backfillMigration20Tx(ctx context.Context, tx *sql.Tx) error {
+func backfillMigration20Tx(ctx context.Context, tx sqlTxConn) error {
 	nowStr := formatTime(time.Now().UTC())
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id, permissions_json FROM workspace_roles WHERE is_system = 1 AND lower(name) IN ('owner', 'admin')`)
@@ -1449,7 +1459,7 @@ func backfillMigration20Tx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func backfillMigration22Tx(ctx context.Context, tx *sql.Tx) error {
+func backfillMigration22Tx(ctx context.Context, tx sqlTxConn) error {
 	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(hosts)`)
 	if err != nil {
 		return err
@@ -1484,7 +1494,7 @@ type columnDDL struct {
 	ddl  string
 }
 
-func ensureColumnsTx(ctx context.Context, tx *sql.Tx, table string, cols []columnDDL) error {
+func ensureColumnsTx(ctx context.Context, tx sqlTxConn, table string, cols []columnDDL) error {
 	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return err
@@ -1516,7 +1526,7 @@ func ensureColumnsTx(ctx context.Context, tx *sql.Tx, table string, cols []colum
 	return nil
 }
 
-func backfillMigration24Tx(ctx context.Context, tx *sql.Tx) error {
+func backfillMigration24Tx(ctx context.Context, tx sqlTxConn) error {
 	if err := ensureColumnsTx(ctx, tx, "policies", []columnDDL{
 		{"options_json", `ALTER TABLE policies ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'`},
 	}); err != nil {
@@ -1537,7 +1547,7 @@ func backfillMigration24Tx(ctx context.Context, tx *sql.Tx) error {
 	})
 }
 
-func backfillMigration25Tx(ctx context.Context, tx *sql.Tx) error {
+func backfillMigration25Tx(ctx context.Context, tx sqlTxConn) error {
 	if err := ensureColumnsTx(ctx, tx, "api_keys", []columnDDL{
 		{"user_id", `ALTER TABLE api_keys ADD COLUMN user_id TEXT REFERENCES users(id) ON DELETE CASCADE`},
 	}); err != nil {
@@ -1551,7 +1561,48 @@ func backfillMigration25Tx(ctx context.Context, tx *sql.Tx) error {
 	})
 }
 
-func backfillMigration23Tx(ctx context.Context, tx *sql.Tx) error {
+// Match strings.TrimSpace for evidence values, including non-ASCII whitespace.
+const evidenceSpaceSQL = "'\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'"
+
+func backfillMigration26Tx(ctx context.Context, tx sqlTxConn) error {
+	if err := ensureColumnsTx(ctx, tx, "findings", []columnDDL{
+		{"kev", `ALTER TABLE findings ADD COLUMN kev INTEGER NOT NULL DEFAULT 0`},
+	}); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET kev = 1 WHERE category = 'cve' AND json_valid(evidence_json) AND
+		(json_extract(evidence_json, '$.kev') = 1 OR lower(trim(json_extract(evidence_json, '$.kev'), `+evidenceSpaceSQL+`)) IN ('1','true','yes','on'))`); err != nil {
+		return err
+	}
+	if err := createTrigramIndex(ctx, tx, "findings", []string{"id", "title", "description", "rule_id", "service", "fingerprint", "cve_ids_json"}); err != nil {
+		return err
+	}
+	return createTrigramIndex(ctx, tx, "inventory_packages", []string{"name", "version", "ecosystem", "container_name", "hostname"})
+}
+
+func createTrigramIndex(ctx context.Context, tx sqlTxConn, table string, columns []string) error {
+	fts := table + "_fts"
+	fields := strings.Join(columns, ", ")
+	oldFields := "old." + strings.Join(columns, ", old.")
+	newFields := "new." + strings.Join(columns, ", new.")
+	insert := `INSERT INTO ` + fts + `(rowid, ` + fields + `) VALUES(new.rowid, ` + newFields + `);`
+	remove := `INSERT INTO ` + fts + `(` + fts + `, rowid, ` + fields + `) VALUES('delete', old.rowid, ` + oldFields + `);`
+	for _, stmt := range []string{
+		`CREATE VIRTUAL TABLE IF NOT EXISTS ` + fts + ` USING fts5(` + fields + `, content='` + table + `', content_rowid='rowid', tokenize='trigram')`,
+		`CREATE TRIGGER IF NOT EXISTS ` + fts + `_insert AFTER INSERT ON ` + table + ` BEGIN ` + insert + ` END`,
+		`CREATE TRIGGER IF NOT EXISTS ` + fts + `_delete AFTER DELETE ON ` + table + ` BEGIN ` + remove + ` END`,
+		`CREATE TRIGGER IF NOT EXISTS ` + fts + `_update AFTER UPDATE ON ` + table + `
+		 WHEN (old.rowid, ` + oldFields + `) IS NOT (new.rowid, ` + newFields + `) BEGIN ` + remove + insert + ` END`,
+		`INSERT INTO ` + fts + `(` + fts + `) VALUES('rebuild')`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func backfillMigration23Tx(ctx context.Context, tx sqlTxConn) error {
 	if err := ensureColumnsTx(ctx, tx, "snapshots", []columnDDL{
 		{"facts_encoding", `ALTER TABLE snapshots ADD COLUMN facts_encoding INTEGER NOT NULL DEFAULT 0`},
 		{"facts_blob", `ALTER TABLE snapshots ADD COLUMN facts_blob BLOB`},
@@ -1608,55 +1659,51 @@ func backfillMigration23Tx(ctx context.Context, tx *sql.Tx) error {
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version INTEGER PRIMARY KEY,
 		applied_at TEXT NOT NULL
 	)`); err != nil {
-		return err
-	}
-
-	var prevMaxVersion int
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&prevMaxVersion); err != nil {
-		return err
-	}
-	maxVersion := migrations[len(migrations)-1].version
-	if prevMaxVersion > maxVersion {
-		return fmt.Errorf("database schema version %d is newer than supported version %d", prevMaxVersion, maxVersion)
-	}
-
-	for _, m := range migrations {
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&count); err != nil {
 			return err
 		}
-		if count > 0 {
-			continue
-		}
-		for _, stmt := range m.statements {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return err
-			}
-		}
-		if m.postMigrate != nil {
-			if err := m.postMigrate(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if m.upgradePostMigrate != nil && prevMaxVersion > 0 && prevMaxVersion < m.version {
-			if err := m.upgradePostMigrate(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(time.Now().UTC())); err != nil {
+
+		var prevMaxVersion int
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&prevMaxVersion); err != nil {
 			return err
 		}
-	}
+		maxVersion := migrations[len(migrations)-1].version
+		if prevMaxVersion > maxVersion {
+			return fmt.Errorf("database schema version %d is newer than supported version %d", prevMaxVersion, maxVersion)
+		}
 
-	return tx.Commit()
+		for _, m := range migrations {
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&count); err != nil {
+				return err
+			}
+			if count > 0 {
+				continue
+			}
+			for _, stmt := range m.statements {
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					return err
+				}
+			}
+			if m.postMigrate != nil {
+				if err := m.postMigrate(ctx, tx); err != nil {
+					return err
+				}
+			}
+			if m.upgradePostMigrate != nil && prevMaxVersion > 0 && prevMaxVersion < m.version {
+				if err := m.upgradePostMigrate(ctx, tx); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, formatTime(time.Now().UTC())); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
 }

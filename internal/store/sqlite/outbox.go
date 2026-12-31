@@ -23,7 +23,7 @@ WHERE EXISTS (
 	  AND governance_chain_dead_letters.seq <= m.pruned_through_seq
 )`
 
-func insertGovernanceAuditDeadLetterTx(ctx context.Context, tx *sql.Tx, workspaceID, eventID, reason string, recordedAt time.Time) error {
+func insertGovernanceAuditDeadLetterTx(ctx context.Context, tx sqlTxConn, workspaceID, eventID, reason string, recordedAt time.Time) error {
 	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO governance_chain_dead_letters(workspace_id, event_id, seq, event_time_ms, reason, recorded_at)
 	SELECT workspace_id, event_id, seq, event_time_ms, ?, ?
 	FROM governance_chain WHERE workspace_id = ? AND event_id = ?`,
@@ -135,52 +135,46 @@ func (s *SQLiteStore) ClaimPendingDeliveriesByKinds(ctx context.Context, kinds [
 	if limit <= 0 {
 		limit = 16
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	stamp := formatTime(now)
-	query, args := claimPendingDeliveriesQuery(kinds, now, limit)
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	items, err := readDeliveries(rows)
-	if err != nil {
-		return nil, err
-	}
-	until := now.Add(leaseDuration)
-	claimed := items[:0]
-	for _, item := range items {
-		if item.Attempts >= item.MaxAttempts {
-			_, err = tx.ExecContext(ctx, `UPDATE delivery_outbox SET status='dead_letter', lease_until=NULL, last_error=CASE WHEN last_error='' THEN 'retry budget exhausted' ELSE last_error END, updated_at=? WHERE id=?`, stamp, item.ID)
-			if err != nil {
-				return nil, err
-			}
-			if item.Kind == models.DeliveryKindAudit {
-				reason := item.LastError
-				if reason == "" {
-					reason = "retry budget exhausted"
-				}
-				if err := insertGovernanceAuditDeadLetterTx(ctx, tx, item.WorkspaceID, strings.TrimPrefix(item.DedupeKey, "audit:"), reason, now); err != nil {
-					return nil, err
-				}
-			}
-			continue
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE delivery_outbox SET status='leased', attempts=attempts+1, lease_until=?, updated_at=? WHERE id=?`, formatTime(until), stamp, item.ID)
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) ([]models.DeliveryOutboxItem, error) {
+		stamp := formatTime(now)
+		query, args := claimPendingDeliveriesQuery(kinds, now, limit)
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
-		item.Status, item.LeaseUntil, item.UpdatedAt = models.DeliveryStatusLeased, &until, now
-		item.Attempts++
-		claimed = append(claimed, item)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return claimed, nil
+		items, err := readDeliveries(rows)
+		if err != nil {
+			return nil, err
+		}
+		until := now.Add(leaseDuration)
+		claimed := items[:0]
+		for _, item := range items {
+			if item.Attempts >= item.MaxAttempts {
+				_, err = tx.ExecContext(ctx, `UPDATE delivery_outbox SET status='dead_letter', lease_until=NULL, last_error=CASE WHEN last_error='' THEN 'retry budget exhausted' ELSE last_error END, updated_at=? WHERE id=?`, stamp, item.ID)
+				if err != nil {
+					return nil, err
+				}
+				if item.Kind == models.DeliveryKindAudit {
+					reason := item.LastError
+					if reason == "" {
+						reason = "retry budget exhausted"
+					}
+					if err := insertGovernanceAuditDeadLetterTx(ctx, tx, item.WorkspaceID, strings.TrimPrefix(item.DedupeKey, "audit:"), reason, now); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE delivery_outbox SET status='leased', attempts=attempts+1, lease_until=?, updated_at=? WHERE id=?`, formatTime(until), stamp, item.ID)
+			if err != nil {
+				return nil, err
+			}
+			item.Status, item.LeaseUntil, item.UpdatedAt = models.DeliveryStatusLeased, &until, now
+			item.Attempts++
+			claimed = append(claimed, item)
+		}
+		return claimed, nil
+	})
 }
 
 func (s *SQLiteStore) MarkDeliverySucceeded(ctx context.Context, itemID string, deliveredAt time.Time) error {
@@ -189,37 +183,33 @@ func (s *SQLiteStore) MarkDeliverySucceeded(ctx context.Context, itemID string, 
 
 func (s *SQLiteStore) MarkDeliverySucceededFenced(ctx context.Context, itemID string, expectedAttempts int, deliveredAt time.Time) error {
 	stamp := formatTime(deliveredAt)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var workspaceID, kind, dedupeKey string
-	err = tx.QueryRowContext(ctx, `UPDATE delivery_outbox SET status='delivered', lease_until=NULL, last_error='',
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		var workspaceID, kind, dedupeKey string
+		err := tx.QueryRowContext(ctx, `UPDATE delivery_outbox SET status='delivered', lease_until=NULL, last_error='',
  payload_json=CASE WHEN kind IN ('audit','alert','wakeup','case_alert','case_wakeup','case_opened') THEN '' ELSE payload_json END, delivered_at=?, updated_at=?
  WHERE id=? AND status='leased' AND (? <= 0 OR attempts=?)
  RETURNING workspace_id, kind, dedupe_key`, stamp, stamp, itemID, expectedAttempts, expectedAttempts).
-		Scan(&workspaceID, &kind, &dedupeKey)
-	if errors.Is(err, sql.ErrNoRows) && expectedAttempts > 0 {
-		err = tx.QueryRowContext(ctx, `UPDATE delivery_outbox SET status='delivered', lease_until=NULL, last_error='', payload_json='', delivered_at=?, updated_at=?
+			Scan(&workspaceID, &kind, &dedupeKey)
+		if errors.Is(err, sql.ErrNoRows) && expectedAttempts > 0 {
+			err = tx.QueryRowContext(ctx, `UPDATE delivery_outbox SET status='delivered', lease_until=NULL, last_error='', payload_json='', delivered_at=?, updated_at=?
  WHERE id=? AND kind='audit' AND status IN ('pending','leased','dead_letter')
  RETURNING workspace_id, kind, dedupe_key`, stamp, stamp, itemID).
-			Scan(&workspaceID, &kind, &dedupeKey)
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return store.ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if kind == models.DeliveryKindAudit {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM governance_chain_dead_letters WHERE workspace_id = ? AND event_id = ?`,
-			workspaceID, strings.TrimPrefix(dedupeKey, "audit:")); err != nil {
+				Scan(&workspaceID, &kind, &dedupeKey)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		if kind == models.DeliveryKindAudit {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM governance_chain_dead_letters WHERE workspace_id = ? AND event_id = ?`,
+				workspaceID, strings.TrimPrefix(dedupeKey, "audit:")); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteStore) MarkDeliveryRetryOrDeadLetter(ctx context.Context, itemID, errMsg string, nextAttemptAt, now time.Time) (bool, error) {
@@ -230,63 +220,52 @@ func (s *SQLiteStore) MarkDeliveryRetryOrDeadLetterFenced(ctx context.Context, i
 	if len(errMsg) > 1024 {
 		errMsg = errMsg[:1024]
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-
-	var status, workspaceID, kind, dedupeKey string
-	err = tx.QueryRowContext(ctx, `UPDATE delivery_outbox SET
+	return withImmediateResult(ctx, s, func(tx *sql.Conn) (bool, error) {
+		var status, workspaceID, kind, dedupeKey string
+		err := tx.QueryRowContext(ctx, `UPDATE delivery_outbox SET
  status=CASE WHEN attempts>=max_attempts THEN 'dead_letter' ELSE 'pending' END,
  next_attempt_at=CASE WHEN attempts>=max_attempts THEN next_attempt_at ELSE ? END,
  lease_until=NULL,last_error=?,updated_at=?
  WHERE id=? AND status='leased' AND (? <= 0 OR attempts=?)
  RETURNING status, workspace_id, kind, dedupe_key`, formatTime(nextAttemptAt), errMsg, formatTime(now), itemID, expectedAttempts, expectedAttempts).
-		Scan(&status, &workspaceID, &kind, &dedupeKey)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, store.ErrNotFound
-	}
-	if err != nil {
-		return false, err
-	}
-	if status == models.DeliveryStatusDeadLetter && kind == models.DeliveryKindAudit {
-		if err := insertGovernanceAuditDeadLetterTx(ctx, tx, workspaceID, strings.TrimPrefix(dedupeKey, "audit:"), errMsg, now); err != nil {
+			Scan(&status, &workspaceID, &kind, &dedupeKey)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, store.ErrNotFound
+		}
+		if err != nil {
 			return false, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return status == models.DeliveryStatusDeadLetter, nil
+		if status == models.DeliveryStatusDeadLetter && kind == models.DeliveryKindAudit {
+			if err := insertGovernanceAuditDeadLetterTx(ctx, tx, workspaceID, strings.TrimPrefix(dedupeKey, "audit:"), errMsg, now); err != nil {
+				return false, err
+			}
+		}
+		return status == models.DeliveryStatusDeadLetter, nil
+	})
 }
 
 func (s *SQLiteStore) MarkDeliveryDeadLetterFenced(ctx context.Context, itemID string, expectedAttempts int, errMsg string, now time.Time) error {
 	if len(errMsg) > 1024 {
 		errMsg = errMsg[:1024]
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx,
-		`UPDATE delivery_outbox
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE delivery_outbox
 		 SET status='dead_letter', lease_until=NULL, last_error=?, updated_at=?
 		 WHERE id=? AND status='leased' AND (? <= 0 OR attempts=?)`,
-		errMsg, formatTime(now), itemID, expectedAttempts, expectedAttempts)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return store.ErrNotFound
-	}
-	return tx.Commit()
+			errMsg, formatTime(now), itemID, expectedAttempts, expectedAttempts)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return store.ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteStore) RequeueDeliveryFenced(ctx context.Context, itemID string, expectedAttempts int, nextAttemptAt, now time.Time) error {
@@ -312,9 +291,11 @@ func (s *SQLiteStore) CancelDeliveryFenced(ctx context.Context, itemID string, e
 	return nil
 }
 
+const pendingDeliveryCountsSQL = `SELECT kind, COUNT(*) FROM delivery_outbox INDEXED BY idx_delivery_outbox_kind_active WHERE status IN ('pending','leased') GROUP BY kind`
+
 func (s *SQLiteStore) CountPendingDeliveriesByKind(ctx context.Context) (map[string]int, error) {
 	rows, err := s.reader().QueryContext(ctx,
-		`SELECT kind, COUNT(*) FROM delivery_outbox WHERE status IN ('pending','leased') GROUP BY kind`)
+		pendingDeliveryCountsSQL)
 	if err != nil {
 		return nil, err
 	}

@@ -455,8 +455,8 @@ func TestMigration23UpgradeAndDualFormatCoexistence(t *testing.T) {
 	defer s.Close()
 
 	var version int
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 25 {
-		t.Fatalf("upgraded schema version = %d (err=%v), want 25", version, err)
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 26 {
+		t.Fatalf("upgraded schema version = %d (err=%v), want 26", version, err)
 	}
 	var tableSQL string
 	if err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='snapshot_inventory_blocks'`).Scan(&tableSQL); err != nil {

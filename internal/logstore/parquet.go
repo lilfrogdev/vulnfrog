@@ -3,7 +3,6 @@ package logstore
 import (
 	"bytes"
 	"cmp"
-	"container/heap"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -57,6 +56,19 @@ type parquetRow struct {
 	FieldsJSON  string `parquet:"fields_json"`
 }
 
+type filterRow struct {
+	ID        string `parquet:"id"`
+	HostID    string `parquet:"host_id"`
+	Timestamp int64  `parquet:"timestamp"`
+	Source    string `parquet:"source"`
+	Category  string `parquet:"category"`
+	Severity  string `parquet:"severity"`
+}
+
+type PageQuerier interface {
+	QueryPage(ctx context.Context, workspaceID string, q models.LogQuery) (models.LogQueryResult, error)
+}
+
 const parquetMetaCacheLimit = 4096
 
 type parquetMetaKey struct {
@@ -66,6 +78,12 @@ type parquetMetaKey struct {
 type parquetMetaEntry struct {
 	rows, minTS, maxTS int64
 	ok                 bool
+	info               os.FileInfo
+	host               parquetStringBounds
+	source             parquetStringBounds
+	category           parquetStringBounds
+	severity           parquetStringBounds
+	rowGroups          []parquetRowGroupSummary
 	lastUsed           uint64
 }
 type ParquetStore struct {
@@ -431,14 +449,15 @@ func (s *ParquetStore) eligiblePartitionFiles(ctx context.Context, files []strin
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		_, minTS, maxTS, _, ok, statErr := s.cachedParquetFileStats(path)
+		key, entry, statErr := s.cachedParquetFileEntry(path)
 		if statErr != nil {
 			recordSkip(path, statErr)
 			continue
 		}
-		if !ok {
+		if !entry.ok {
 			continue
 		}
+		minTS, maxTS := entry.minTS, entry.maxTS
 		if bounds.hasSince && maxTS < bounds.sinceNS {
 			continue
 		}
@@ -453,7 +472,15 @@ func (s *ParquetStore) eligiblePartitionFiles(ctx context.Context, files []strin
 				continue
 			}
 		}
-		eligible = append(eligible, partitionFileMeta{path: path, minTS: minTS, maxTS: maxTS})
+		if bounds.prunesFileBounds(entry.host, entry.source, entry.category, entry.severity) {
+			n := int64(len(entry.rowGroups))
+			if n < 1 {
+				n = 1
+			}
+			s.prunedRowGroups.Add(n)
+			continue
+		}
+		eligible = append(eligible, partitionFileMetaFromEntry(key, entry))
 	}
 	// Order by max event timestamp so scan-cap cursors never skip newer unvisited files.
 	sort.Slice(eligible, func(i, j int) bool {
@@ -466,6 +493,15 @@ func (s *ParquetStore) eligiblePartitionFiles(ctx context.Context, files []strin
 }
 
 func (s *ParquetStore) Query(ctx context.Context, workspaceID string, q models.LogQuery) (models.LogQueryResult, error) {
+	return s.query(ctx, workspaceID, q, false)
+}
+
+// QueryPage returns up to limit events with exact (timestamp, id) cursor parity to Query, stopping at limit+1 matches.
+func (s *ParquetStore) QueryPage(ctx context.Context, workspaceID string, q models.LogQuery) (models.LogQueryResult, error) {
+	return s.query(ctx, workspaceID, q, true)
+}
+
+func (s *ParquetStore) query(ctx context.Context, workspaceID string, q models.LogQuery, page bool) (models.LogQueryResult, error) {
 	result := models.LogQueryResult{Events: []models.SecurityLogEvent{}}
 	if err := validateWorkspaceID(workspaceID); err != nil {
 		return result, err
@@ -497,7 +533,18 @@ func (s *ParquetStore) Query(ctx context.Context, workspaceID string, q models.L
 	prepared := preparedQuery{LogQuery: q, severity: string(q.Severity)}
 	prepared.Query = strings.ToLower(q.Query)
 	prepared.Actor = strings.ToLower(strings.TrimSpace(q.Actor))
-	bounds := scanBounds{hasCursor: !cursorTS.IsZero(), cursorNS: cursorTS.UnixNano(), cursorID: cursorID}
+	narrow := prepared.Actor == "" && prepared.Query == ""
+	bounds := scanBounds{
+		hasCursor:     !cursorTS.IsZero(),
+		cursorNS:      cursorTS.UnixNano(),
+		cursorID:      cursorID,
+		hostID:        q.HostID,
+		source:        q.Source,
+		excludeSource: q.ExcludeSource,
+		category:      q.Category,
+		severity:      string(q.Severity),
+		narrow:        narrow,
+	}
 	if !q.Since.IsZero() {
 		prepared.hasSince, prepared.sinceNS = true, q.Since.UTC().UnixNano()
 		bounds.hasSince, bounds.sinceNS = true, prepared.sinceNS
@@ -543,23 +590,57 @@ scan:
 				return result, err
 			}
 
-			if err := scanPartitionMerged(ctx, eligible, bounds, &s.prunedRowGroups, recordSkip, func(row parquetRow) bool {
+			if err := scanPartitionMerged(ctx, eligible, bounds, &s.prunedRowGroups, recordSkip, func(row *scanRow) (bool, error) {
 				if scanned >= parquetMaxScanRows {
 					scanCapHit = true
-					return false
+					return false, nil
+				}
+				if narrow {
+					if !matchFilterRow(row.filterRow, &prepared) {
+						scanned++
+						if scanned == 1 || row.Timestamp < lastScannedTS || (row.Timestamp == lastScannedTS && row.ID < lastScannedID) {
+							lastScannedTS = row.Timestamp
+							lastScannedID = row.ID
+						}
+						return true, nil
+					}
+					full, err := row.materialize()
+					if err != nil {
+						return false, err
+					}
+					scanned++
+					if scanned == 1 || row.Timestamp < lastScannedTS || (row.Timestamp == lastScannedTS && row.ID < lastScannedID) {
+						lastScannedTS = row.Timestamp
+						lastScannedID = row.ID
+					}
+					total++
+					if total <= limit {
+						matched = append(matched, eventFromRowWithFields(full, nil, false))
+					}
+					if page && total > limit {
+						return false, nil
+					}
+					return true, nil
+				}
+				full, err := row.materialize()
+				if err != nil {
+					return false, err
 				}
 				scanned++
 				if scanned == 1 || row.Timestamp < lastScannedTS || (row.Timestamp == lastScannedTS && row.ID < lastScannedID) {
 					lastScannedTS = row.Timestamp
 					lastScannedID = row.ID
 				}
-				if ok, fields, decoded := matchRow(row, &prepared); ok {
+				if ok, fields, decoded := matchRow(full, &prepared); ok {
 					total++
 					if total <= limit {
-						matched = append(matched, eventFromRowWithFields(row, fields, decoded))
+						matched = append(matched, eventFromRowWithFields(full, fields, decoded))
+					}
+					if page && total > limit {
+						return false, nil
 					}
 				}
-				return true
+				return true, nil
 			}); err != nil {
 				return result, err
 			}
@@ -589,7 +670,7 @@ scan:
 				}
 			}
 		}
-		if scanCapHit {
+		if scanCapHit || (page && total > limit) {
 			break scan
 		}
 	}
@@ -659,20 +740,25 @@ func (s *ParquetStore) ScanAuditEvents(ctx context.Context, workspaceID string, 
 			beforePartial, beforeSkipped, beforeWarnings := partial, skipped, len(warnings)
 			missingFile = false
 
-			eligible, err := s.eligiblePartitionFiles(ctx, files, scanBounds{}, recordSkip)
+			auditBounds := scanBounds{source: "audit"}
+			eligible, err := s.eligiblePartitionFiles(ctx, files, auditBounds, recordSkip)
 			if err != nil {
 				return partial, warnings, err
 			}
 
-			if err := scanPartitionMerged(ctx, eligible, scanBounds{}, nil, recordSkip, func(row parquetRow) bool {
-				if !strings.EqualFold(row.Source, "audit") {
-					return true
+			if err := scanPartitionMerged(ctx, eligible, auditBounds, nil, recordSkip, func(row *scanRow) (bool, error) {
+				full, err := row.materialize()
+				if err != nil {
+					return false, err
 				}
-				if err := visit(eventFromRow(row)); err != nil {
+				if !strings.EqualFold(full.Source, "audit") {
+					return true, nil
+				}
+				if err := visit(eventFromRow(full)); err != nil {
 					visitErr = err
-					return false
+					return false, nil
 				}
-				return true
+				return true, nil
 			}); err != nil {
 				return partial, warnings, err
 			}
@@ -751,7 +837,12 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 		return res, err
 	}
 
-	bounds := scanBounds{hasCursor: !cursorTS.IsZero(), cursorNS: cursorTS.UnixNano(), cursorID: cursorID}
+	wantHosts := make([]string, 0, len(want))
+	for hostID := range want {
+		wantHosts = append(wantHosts, hostID)
+	}
+	sort.Strings(wantHosts)
+	bounds := scanBounds{hasCursor: !cursorTS.IsZero(), cursorNS: cursorTS.UnixNano(), cursorID: cursorID, wantHosts: wantHosts, source: "ebpf", narrow: true}
 	if !q.Since.IsZero() {
 		bounds.hasSince, bounds.sinceNS = true, q.Since.UTC().UnixNano()
 	}
@@ -799,13 +890,45 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 			if s.onRuntimeBeforeScan != nil {
 				s.onRuntimeBeforeScan(attempt)
 			}
-			if err := scanPartitionMerged(ctx, eligible, bounds, &s.prunedRowGroups, recordSkip, func(row parquetRow) bool {
+			if err := scanPartitionMerged(ctx, eligible, bounds, &s.prunedRowGroups, recordSkip, func(row *scanRow) (bool, error) {
 				if missingFile && attempt == 0 {
-					return false
+					return false, nil
 				}
 				if scanned >= maxScan {
 					scanCapHit = true
-					return false
+					return false, nil
+				}
+				if (bounds.hasSince && row.Timestamp < bounds.sinceNS) || (bounds.hasUntil && row.Timestamp > bounds.untilNS) || !strings.EqualFold(row.Source, "ebpf") {
+					scanned++
+					if !hasLastScanned || row.Timestamp < lastScannedTS || (row.Timestamp == lastScannedTS && row.ID < lastScannedID) {
+						hasLastScanned = true
+						lastScannedTS = row.Timestamp
+						lastScannedID = row.ID
+					}
+					return true, nil
+				}
+				if _, ok := want[row.HostID]; !ok {
+					scanned++
+					if !hasLastScanned || row.Timestamp < lastScannedTS || (row.Timestamp == lastScannedTS && row.ID < lastScannedID) {
+						hasLastScanned = true
+						lastScannedTS = row.Timestamp
+						lastScannedID = row.ID
+					}
+					return true, nil
+				}
+				cur := res.Events[row.HostID]
+				if len(cur) >= perHostLimit {
+					scanned++
+					if !hasLastScanned || row.Timestamp < lastScannedTS || (row.Timestamp == lastScannedTS && row.ID < lastScannedID) {
+						hasLastScanned = true
+						lastScannedTS = row.Timestamp
+						lastScannedID = row.ID
+					}
+					return true, nil
+				}
+				full, err := row.materialize()
+				if err != nil {
+					return false, err
 				}
 				scanned++
 				if !hasLastScanned || row.Timestamp < lastScannedTS || (row.Timestamp == lastScannedTS && row.ID < lastScannedID) {
@@ -813,26 +936,16 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 					lastScannedTS = row.Timestamp
 					lastScannedID = row.ID
 				}
-				if (bounds.hasSince && row.Timestamp < bounds.sinceNS) || (bounds.hasUntil && row.Timestamp > bounds.untilNS) || !strings.EqualFold(row.Source, "ebpf") {
-					return true
-				}
-				if _, ok := want[row.HostID]; !ok {
-					return true
-				}
-				cur := res.Events[row.HostID]
-				if len(cur) >= perHostLimit {
-					return true
-				}
-				cur = append(cur, eventFromRow(row))
+				cur = append(cur, eventFromRow(full))
 				res.Events[row.HostID] = cur
 				if len(cur) == perHostLimit {
 					fullHosts++
 					if fullHosts >= len(want) {
 						allFull = true
-						return false
+						return false, nil
 					}
 				}
-				return true
+				return true, nil
 			}); err != nil {
 				return res, err
 			}
@@ -875,19 +988,34 @@ func (s *ParquetStore) QueryRuntimeByHosts(ctx context.Context, workspaceID stri
 }
 
 type partitionFileMeta struct {
-	path  string
-	minTS int64
-	maxTS int64
+	path      string
+	minTS     int64
+	maxTS     int64
+	metaKey   parquetMetaKey
+	metaInfo  os.FileInfo
+	trusted   bool
+	rowGroups []parquetRowGroupSummary
+	host      parquetStringBounds
+	source    parquetStringBounds
+	category  parquetStringBounds
+	severity  parquetStringBounds
 }
 
 type scanBounds struct {
-	hasSince  bool
-	sinceNS   int64
-	hasUntil  bool
-	untilNS   int64
-	hasCursor bool
-	cursorNS  int64
-	cursorID  string
+	hasSince      bool
+	sinceNS       int64
+	hasUntil      bool
+	untilNS       int64
+	hasCursor     bool
+	cursorNS      int64
+	cursorID      string
+	hostID        string
+	wantHosts     []string
+	source        string
+	excludeSource string
+	category      string
+	severity      string
+	narrow        bool
 }
 
 func (b scanBounds) overlaps(minTS, maxTS int64) bool {
@@ -941,7 +1069,12 @@ func openParquetFileScanner(path string, bounds scanBounds, prunedCounter *atomi
 	if len(allRGs) == len(metaRGs) {
 		rowGroups = make([]parquet.RowGroup, 0, len(allRGs))
 		for i, rg := range metaRGs {
-			if lo, hi, ok := rowGroupTimestampBounds(rg); ok && !bounds.overlaps(lo, hi) {
+			s := summarizeRowGroup(rg)
+			if s.rows <= 0 {
+				rowGroups = append(rowGroups, allRGs[i])
+				continue
+			}
+			if (s.tsOK && !bounds.overlaps(s.minTS, s.maxTS)) || bounds.prunesSummary(s) {
 				if prunedCounter != nil {
 					prunedCounter.Add(1)
 				}
@@ -1021,95 +1154,6 @@ func (sc *parquetFileScanner) nextEligible(bounds scanBounds) (bool, error) {
 	}
 }
 
-type parquetScannerHeap []*parquetFileScanner
-
-func (h parquetScannerHeap) Len() int { return len(h) }
-
-func (h parquetScannerHeap) Less(i, j int) bool {
-	if h[i].cur.Timestamp == h[j].cur.Timestamp {
-		return h[i].cur.ID > h[j].cur.ID
-	}
-	return h[i].cur.Timestamp > h[j].cur.Timestamp
-}
-
-func (h parquetScannerHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-
-func (h *parquetScannerHeap) Push(x any) { *h = append(*h, x.(*parquetFileScanner)) }
-
-func (h *parquetScannerHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	old[n-1] = nil
-	*h = old[:n-1]
-	return item
-}
-
-func scanPartitionMerged(ctx context.Context, files []partitionFileMeta, bounds scanBounds, prunedCounter *atomic.Int64, onSkip func(string, error), visit func(parquetRow) bool) error {
-	var h parquetScannerHeap
-	defer func() {
-		for _, sc := range h {
-			sc.close()
-		}
-	}()
-
-	nextIdx := 0
-	openNext := func() error {
-		for nextIdx < len(files) && (len(h) == 0 || files[nextIdx].maxTS >= h[0].cur.Timestamp) {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			meta := files[nextIdx]
-			nextIdx++
-			sc, err := openParquetFileScanner(meta.path, bounds, prunedCounter)
-			if err != nil {
-				onSkip(meta.path, err)
-				continue
-			}
-			ok, err := sc.nextEligible(bounds)
-			if err != nil {
-				sc.close()
-				onSkip(meta.path, err)
-				continue
-			}
-			if !ok {
-				sc.close()
-				continue
-			}
-			heap.Push(&h, sc)
-		}
-		return nil
-	}
-
-	if err := openNext(); err != nil {
-		return err
-	}
-	for len(h) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		top := h[0]
-		if !visit(top.cur) {
-			return nil
-		}
-		ok, err := top.nextEligible(bounds)
-		if err != nil {
-			heap.Pop(&h)
-			top.close()
-			onSkip(top.path, err)
-		} else if !ok {
-			heap.Pop(&h)
-			top.close()
-		} else {
-			heap.Fix(&h, 0)
-		}
-		if err := openNext(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func hasFields(v string) bool { return v != "" && v != "{}" && v != "null" }
 
 type preparedQuery struct {
@@ -1145,11 +1189,18 @@ outer:
 	return false
 }
 
-func matchRow(row parquetRow, q *preparedQuery) (bool, map[string]string, bool) {
+func matchFilterRow(row filterRow, q *preparedQuery) bool {
 	if (q.hasSince && row.Timestamp < q.sinceNS) || (q.hasUntil && row.Timestamp > q.untilNS) {
-		return false, nil, false
+		return false
 	}
 	if (q.HostID != "" && row.HostID != q.HostID) || (q.Source != "" && !strings.EqualFold(row.Source, q.Source)) || (q.ExcludeSource != "" && strings.EqualFold(row.Source, q.ExcludeSource)) || (q.Category != "" && !strings.EqualFold(row.Category, q.Category)) || (q.Severity != "" && !strings.EqualFold(row.Severity, q.severity)) {
+		return false
+	}
+	return true
+}
+
+func matchRow(row parquetRow, q *preparedQuery) (bool, map[string]string, bool) {
+	if !matchFilterRow(filterRow{HostID: row.HostID, Timestamp: row.Timestamp, Source: row.Source, Category: row.Category, Severity: row.Severity}, q) {
 		return false, nil, false
 	}
 	var fields map[string]string
@@ -1297,33 +1348,8 @@ func (s *ParquetStore) statsLocked(ctx context.Context, workspaceID string) (mod
 }
 
 func (s *ParquetStore) cachedParquetFileStats(path string) (rows, minTS, maxTS, size int64, ok bool, err error) {
-	s.metaMu.Lock()
-	epoch := s.metaEpoch
-	key := s.metaPathKey[path]
-	if entry, hit := s.metaCache[key]; hit {
-		s.metaSeq++
-		entry.lastUsed = s.metaSeq
-		s.metaCache[key] = entry
-		s.metaMu.Unlock()
-		return entry.rows, entry.minTS, entry.maxTS, key.size, entry.ok, nil
-	}
-	s.metaMu.Unlock()
-
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, 0, 0, -1, false, err
-	}
-	key = parquetMetaKey{path: path, size: info.Size(), modTime: info.ModTime().UnixNano()}
-	s.footerReads.Add(1)
-	rows, minTS, maxTS, ok, err = parquetFileStats(path)
-	if err == nil {
-		s.metaMu.Lock()
-		if epoch == s.metaEpoch {
-			s.cacheMetaLocked(key, parquetMetaEntry{rows: rows, minTS: minTS, maxTS: maxTS, ok: ok})
-		}
-		s.metaMu.Unlock()
-	}
-	return rows, minTS, maxTS, key.size, ok, err
+	key, entry, err := s.cachedParquetFileEntry(path)
+	return entry.rows, entry.minTS, entry.maxTS, key.size, entry.ok, err
 }
 
 func (s *ParquetStore) removeMetaLocked(path string) {
@@ -1360,71 +1386,8 @@ func (s *ParquetStore) cacheMetaLocked(key parquetMetaKey, entry parquetMetaEntr
 }
 
 func parquetFileStats(path string) (rows, minTS, maxTS int64, ok bool, err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, 0, 0, false, fmt.Errorf("logstore: open partition: %w", err)
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return 0, 0, 0, false, fmt.Errorf("logstore: stat partition: %w", err)
-	}
-	pf, err := parquet.OpenFile(f, info.Size())
-	if err != nil {
-		return 0, 0, 0, false, fmt.Errorf("logstore: open parquet metadata: %w", err)
-	}
-	if err := validateParquetRowGroups(pf); err != nil {
-		return 0, 0, 0, false, err
-	}
-	rows = pf.NumRows()
-	for _, rg := range pf.Metadata().RowGroups {
-		if rg.NumRows == 0 {
-			continue
-		}
-		lo, hi, found := rowGroupTimestampBounds(rg)
-		if !found {
-			ok = false
-			break
-		}
-		if !ok || lo < minTS {
-			minTS = lo
-		}
-		if !ok || hi > maxTS {
-			maxTS = hi
-		}
-		ok = true
-	}
-	if !ok && rows > 0 {
-		type timestampRow struct {
-			Timestamp int64 `parquet:"timestamp"`
-		}
-		reader := parquet.NewGenericReader[timestampRow](pf)
-		defer reader.Close()
-		var batch [256]timestampRow
-		for {
-			n, err := reader.Read(batch[:])
-			for _, row := range batch[:n] {
-				if !ok || row.Timestamp < minTS {
-					minTS = row.Timestamp
-				}
-				if !ok || row.Timestamp > maxTS {
-					maxTS = row.Timestamp
-				}
-				ok = true
-			}
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return 0, 0, 0, false, fmt.Errorf("logstore: read timestamps: %w", err)
-			}
-			if n == 0 {
-				return 0, 0, 0, false, io.ErrNoProgress
-			}
-		}
-	}
-	return rows, minTS, maxTS, ok, nil
+	_, entry, err := readParquetMetaEntry(path)
+	return entry.rows, entry.minTS, entry.maxTS, entry.ok, err
 }
 
 func validateParquetRowGroups(pf *parquet.File) error {
@@ -1836,13 +1799,13 @@ func (s *ParquetStore) selectCompactionFiles(ctx context.Context, candidates []c
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if _, lo, hi, size, ok, err := s.cachedParquetFileStats(c.path); err == nil && ok {
-				if size > bytesLeft {
+			if key, entry, err := s.cachedParquetFileEntry(c.path); err == nil && entry.ok {
+				if key.size > bytesLeft {
 					byteLimited = true
 					break
 				}
-				packed = append(packed, partitionFileMeta{path: c.path, minTS: lo, maxTS: hi})
-				bytesLeft -= size
+				packed = append(packed, partitionFileMetaFromEntry(key, entry))
+				bytesLeft -= key.size
 			}
 		}
 		if len(packed) >= minGroup || (byteLimited && len(packed) >= 2) {
@@ -1870,37 +1833,132 @@ func (s *ParquetStore) mergeFiles(ctx context.Context, ws, dir string, files []p
 		parquet.ColumnPageBuffers(parquet.NewFileBufferPool(s.baseDir, ".tmp-*.parquet")),
 	)
 	var meta parquetMetaEntry
+	var haveWritten bool
+	var lastTS int64
 	var lastID string
 	var sameKeyRows []parquetRow
+	var sameKeyHasNonAudit bool
 	var writeErr error
 	var skipped bool
-	var buf [1]parquetRow
-	scanErr := scanPartitionMerged(ctx, files, scanBounds{}, nil, func(string, error) { skipped = true }, func(row parquetRow) bool {
-		if skipped {
-			return false
+	var curBucketKey int64
+	haveBucket := false
+	curBucket := make([]parquetRow, 0, 256)
+	flushBucket := func() error {
+		if len(curBucket) == 0 {
+			return nil
 		}
-		sameKey := meta.ok && row.Timestamp == meta.minTS && row.ID == lastID
+		rows := curBucket
+		slices.SortFunc(rows, func(a, b parquetRow) int {
+			if c := strings.Compare(a.Source, b.Source); c != 0 {
+				return c
+			}
+			if c := strings.Compare(a.HostID, b.HostID); c != 0 {
+				return c
+			}
+			if a.Timestamp != b.Timestamp {
+				if a.Timestamp > b.Timestamp {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(b.ID, a.ID)
+		})
+		for start := 0; start < len(rows); {
+			end := start + 1
+			for end < len(rows) && end-start < 4096 && rows[end].Source == rows[start].Source {
+				end++
+			}
+			chunk := rows[start:end]
+			slices.SortStableFunc(chunk, func(a, b parquetRow) int {
+				if a.Timestamp != b.Timestamp {
+					if a.Timestamp > b.Timestamp {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(b.ID, a.ID)
+			})
+			s := parquetRowGroupSummary{
+				rows:     int64(len(chunk)),
+				minTS:    chunk[len(chunk)-1].Timestamp,
+				maxTS:    chunk[0].Timestamp,
+				tsOK:     true,
+				host:     summarizeRowStringBounds(chunk, func(r parquetRow) string { return r.HostID }),
+				source:   summarizeRowStringBounds(chunk, func(r parquetRow) string { return r.Source }),
+				category: summarizeRowStringBounds(chunk, func(r parquetRow) string { return r.Category }),
+				severity: summarizeRowStringBounds(chunk, func(r parquetRow) string { return r.Severity }),
+			}
+			for off := 0; off < len(chunk); off += 256 {
+				batch := chunk[off:min(off+256, len(chunk))]
+				if _, err := w.Write(batch); err != nil {
+					return err
+				}
+			}
+			if err := w.Flush(); err != nil {
+				return err
+			}
+			meta.rowGroups = append(meta.rowGroups, s)
+			start = end
+		}
+		curBucket = curBucket[:0]
+		return nil
+	}
+	scanErr := scanPartitionMerged(ctx, files, scanBounds{}, nil, func(string, error) { skipped = true }, func(row *scanRow) (bool, error) {
+		if skipped {
+			return false, nil
+		}
+		full, err := row.materialize()
+		if err != nil {
+			return false, err
+		}
+		sameKey := haveWritten && full.Timestamp == lastTS && full.ID == lastID
+		isAudit := strings.EqualFold(full.Source, "audit")
 		if !sameKey {
 			sameKeyRows = sameKeyRows[:0]
-		} else if strings.EqualFold(row.Source, "audit") {
-			if slices.Contains(sameKeyRows, row) {
-				return true
+			sameKeyHasNonAudit = false
+		} else if isAudit {
+			if slices.Contains(sameKeyRows, full) {
+				return true, nil
 			}
-		} else {
-			return true
+		} else if sameKeyHasNonAudit {
+			return true, nil
+		}
+		haveWritten = true
+		lastTS = full.Timestamp
+		lastID = full.ID
+		sameKeyRows = append(sameKeyRows, full)
+		if !isAudit {
+			sameKeyHasNonAudit = true
 		}
 		if !meta.ok {
-			meta.maxTS = row.Timestamp
-			meta.ok = true
+			meta.minTS, meta.maxTS, meta.ok = full.Timestamp, full.Timestamp, true
+		} else {
+			if full.Timestamp < meta.minTS {
+				meta.minTS = full.Timestamp
+			}
+			if full.Timestamp > meta.maxTS {
+				meta.maxTS = full.Timestamp
+			}
 		}
-		meta.minTS = row.Timestamp
 		meta.rows++
-		lastID = row.ID
-		sameKeyRows = append(sameKeyRows, row)
-		buf[0] = row
-		_, writeErr = w.Write(buf[:])
-		return writeErr == nil
+		bucketKey := full.Timestamp / int64(time.Hour)
+		if haveBucket && bucketKey != curBucketKey {
+			if err := flushBucket(); err != nil {
+				writeErr = err
+				return false, nil
+			}
+		}
+		haveBucket = true
+		curBucketKey = bucketKey
+		curBucket = append(curBucket, full)
+		return true, nil
 	})
+	if scanErr == nil && writeErr == nil && !skipped && haveBucket {
+		writeErr = flushBucket()
+	}
+	if writeErr == nil && !skipped && meta.ok {
+		meta.host, meta.source, meta.category, meta.severity = summarizeFileStringBounds(meta.rowGroups)
+	}
 	if err := errors.Join(scanErr, writeErr, w.Close(), tmp.Close()); err != nil {
 		return 0, err
 	}
@@ -1946,6 +2004,7 @@ func (s *ParquetStore) mergeFiles(ctx context.Context, ws, dir string, files []p
 		return 0, err
 	}
 	s.invalidateStats(ws)
+	meta.info = info
 	s.metaMu.Lock()
 	s.cacheMetaLocked(parquetMetaKey{path, info.Size(), info.ModTime().UnixNano()}, meta)
 	s.metaMu.Unlock()
