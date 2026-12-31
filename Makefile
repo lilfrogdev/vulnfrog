@@ -263,7 +263,7 @@ endef
 
 export BUILD_ARCHIVES_PY
 
-.PHONY: all build build-go build-linux build-windows build-archives test test-cli verify-reproducible check-shiftleft clean
+.PHONY: all build build-go build-linux build-windows build-archives test test-cli verify-reproducible check-shiftleft test-mutate clean
 
 all: build
 
@@ -310,6 +310,10 @@ verify-reproducible:
 
 check-shiftleft:
 	CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) run ./tools/vfvet/main.go
+
+test-mutate:
+	CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) run ./tools/vfmutate/main.go -pkg ./internal/govhash -workers=4 -min-kill=1.00
+	CGO_ENABLED=0 GOFIPS140=$(GOFIPS140) $(GO) run ./tools/vfmutate/main.go -pkg ./internal/proof -workers=4 -min-kill=0.90
 
 clean:
 	rm -rf $(BIN_DIR)

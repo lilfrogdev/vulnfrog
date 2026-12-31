@@ -66,8 +66,11 @@ func decodePath(raw string) ([]string, error) {
 }
 
 func Parse(raw string) (Package, error) {
+	if strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return Package{}, errors.New("control character in purl")
+	}
 	raw = strings.TrimSpace(raw)
-	if len(raw) < 5 || !strings.EqualFold(raw[:4], "pkg:") {
+	if len(raw) < 5 || len(raw) > 2048 || !strings.EqualFold(raw[:4], "pkg:") {
 		return Package{}, errors.New("purl must start with pkg:")
 	}
 	if strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
