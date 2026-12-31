@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -20,7 +21,6 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
-	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
@@ -663,6 +663,57 @@ func tracepointFieldOffset(format, field string) (int, bool) {
 	return 0, false
 }
 
+func TestParseOnlineCPUs(t *testing.T) {
+	valid := []struct {
+		raw  string
+		want []int
+	}{
+		{"0\n", []int{0}},
+		{"0-3", []int{0, 1, 2, 3}},
+		{"0,2-4,7\n", []int{0, 2, 3, 4, 7}},
+		{"2-3,0-1,2", []int{0, 1, 2, 3}},
+	}
+	for _, tc := range valid {
+		got, err := parseOnlineCPUs(tc.raw)
+		if err != nil {
+			t.Fatalf("parseOnlineCPUs(%q) unexpected error: %v", tc.raw, err)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("parseOnlineCPUs(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Fatalf("parseOnlineCPUs(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		}
+	}
+	for _, bad := range []string{"", " ", "-1", "3-1", "0,,2", "abc", "0-70000"} {
+		if got, err := parseOnlineCPUs(bad); err == nil {
+			t.Fatalf("parseOnlineCPUs(%q) = %v, want error", bad, got)
+		}
+	}
+}
+
+func allowedGateCPUs() []int {
+	var set unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &set); err != nil {
+		return []int{-1}
+	}
+	var allowed []int
+	for cpu := 0; cpu < 1024; cpu++ {
+		if set.IsSet(cpu) {
+			allowed = append(allowed, cpu)
+		}
+	}
+	if len(allowed) == 0 {
+		return []int{-1}
+	}
+	if len(allowed) == 1 {
+		return allowed
+	}
+	return []int{allowed[0], allowed[len(allowed)-1]}
+}
+
 func TestExtendedOpenatRealKernelGate(t *testing.T) {
 	if os.Getenv("VULNFROG_EBPF_KERNEL_TEST") != "1" {
 		t.Skip("set VULNFROG_EBPF_KERNEL_TEST=1 to run real-kernel eBPF openat probe gate")
@@ -703,11 +754,9 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 	}
 	defer rbMap.Close()
 
-	target := fmt.Sprintf("/tmp/vf-openat-gate-%d-%d", os.Getpid(), time.Now().UnixNano())
-	defer os.Remove(target)
 	var (
 		progs []*ebpf.Program
-		links []link.Link
+		links []io.Closer
 	)
 	defer func() {
 		for _, l := range links {
@@ -719,13 +768,13 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 	}()
 	selfPID := uint32(os.Getpid())
 	for _, def := range probeDefsFor(true) {
-		spec := buildTracepointProgramSpecWithOptions(def.name, rbMap.FD(), def.eventType, selfPID, []string{target}, true)
+		spec := buildTracepointProgramSpecWithOptions(def.name, rbMap.FD(), def.eventType, selfPID, nil, true)
 		prog, err := ebpf.NewProgram(spec)
 		if err != nil {
 			t.Fatalf("load %s/%s: %v", def.group, def.name, err)
 		}
 		progs = append(progs, prog)
-		l, err := link.Tracepoint(def.group, def.name, prog, nil)
+		l, err := attachTracepoint(def.group, def.name, prog)
 		if err != nil {
 			t.Fatalf("attach %s/%s: %v", def.group, def.name, err)
 		}
@@ -741,7 +790,8 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 		totalEvents     int
 		decodeErrs      int
 		byKind          = map[string]int{}
-		targetEvents    []models.RuntimeEvent
+		targetEvents    = map[string][]models.RuntimeEvent{}
+		activeTarget    string
 		childEvents     []models.RuntimeEvent
 		fileOpenSamples []string
 		readErr         error
@@ -780,8 +830,8 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 			mu.Lock()
 			totalEvents++
 			byKind[evt.Kind]++
-			if evt.Kind == models.RuntimeKindFileOpen && evt.FilePath == target {
-				targetEvents = append(targetEvents, evt)
+			if evt.Kind == models.RuntimeKindFileOpen && activeTarget != "" && evt.FilePath == activeTarget {
+				targetEvents[activeTarget] = append(targetEvents[activeTarget], evt)
 				notify()
 			}
 			if childPID != 0 && evt.PID == childPID && len(childEvents) < 16 {
@@ -798,86 +848,144 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 		readerWG.Wait()
 	}()
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestExtendedOpenatRealKernelGateChild$", "-test.count=1")
-	cmd.Env = append(os.Environ(), "VULNFROG_EBPF_KERNEL_GATE_PATH="+target)
-	var childOut bytes.Buffer
-	cmd.Stdout = &childOut
-	cmd.Stderr = &childOut
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start child openat process: %v", err)
-	}
-	pid := uint32(cmd.Process.Pid)
-	mu.Lock()
-	childPID = pid
-	mu.Unlock()
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("child openat process failed: %v\n%s", err, childOut.String())
-	}
-	if _, err := os.Stat(target); err != nil {
-		t.Fatalf("child openat process did not create %s: %v\n%s", target, err, childOut.String())
+	gateCPUs := allowedGateCPUs()
+	expected := make(map[string]uint32, len(gateCPUs))
+	for _, cpu := range gateCPUs {
+		target := fmt.Sprintf("/tmp/vf-openat-gate-%d-c%d-%d", os.Getpid(), cpu, time.Now().UnixNano())
+		defer os.Remove(target)
+
+		mu.Lock()
+		activeTarget = target
+		childEvents = nil
+		childPID = 0
+		mu.Unlock()
+
+		cmd := exec.Command(os.Args[0], "-test.run=^TestExtendedOpenatRealKernelGateChild$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "VULNFROG_EBPF_KERNEL_GATE_PATH="+target)
+		if cpu >= 0 {
+			cmd.Env = append(cmd.Env, "VULNFROG_EBPF_KERNEL_GATE_CPU="+strconv.Itoa(cpu))
+		}
+		var childOut bytes.Buffer
+		cmd.Stdout = &childOut
+		cmd.Stderr = &childOut
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("cpu %d: start child openat process: %v", cpu, err)
+		}
+		pid := uint32(cmd.Process.Pid)
+		expected[target] = pid
+		mu.Lock()
+		childPID = pid
+		mu.Unlock()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("cpu %d: child openat process failed: %v\n%s", cpu, err, childOut.String())
+		}
+		if _, err := os.Stat(target); err != nil {
+			t.Fatalf("cpu %d: child openat process did not create %s: %v\n%s", cpu, target, err, childOut.String())
+		}
+
+		timer := time.NewTimer(5 * time.Second)
+		matched := false
+		for !matched {
+			mu.Lock()
+			var matches []models.RuntimeEvent
+			for _, evt := range targetEvents[target] {
+				if evt.PID == pid {
+					matches = append(matches, evt)
+				}
+			}
+			err := readErr
+			mu.Unlock()
+			if err != nil {
+				timer.Stop()
+				t.Fatalf("cpu %d: read ring buffer: %v", cpu, err)
+			}
+			if len(matches) > 0 {
+				if len(matches) != 1 {
+					timer.Stop()
+					t.Fatalf("cpu %d: captured %d openat events for pid %d target %s, want 1", cpu, len(matches), pid, target)
+				}
+				want := uint32(unix.O_WRONLY | unix.O_CREAT)
+				if matches[0].OpenFlags&want != want {
+					timer.Stop()
+					t.Fatalf("cpu %d: captured OpenFlags = %#x, want bits %#x", cpu, matches[0].OpenFlags, want)
+				}
+				matched = true
+				break
+			}
+			select {
+			case <-wakeCh:
+			case <-timer.C:
+				kernelRaw, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+				mu.Lock()
+				tot := totalEvents
+				decErrs := decodeErrs
+				kinds := make(map[string]int, len(byKind))
+				for k, v := range byKind {
+					kinds[k] = v
+				}
+				tgtCount := len(targetEvents[target])
+				childSamples := make([]string, 0, len(childEvents))
+				for _, ce := range childEvents {
+					childSamples = append(childSamples, fmt.Sprintf("kind=%s path=%q flags=%#x comm=%q", ce.Kind, ce.FilePath, ce.OpenFlags, ce.Comm))
+				}
+				openSamples := append([]string(nil), fileOpenSamples...)
+				mu.Unlock()
+				t.Fatalf(
+					"cpu %d: timed out waiting for child pid %d openat event for %s (arch=%s kernel=%q pageSize=%d onlineCPUs=%v totalEvents=%d decodeErrs=%d byKind=%v targetEvents=%d childEvents=%v fileOpenSamples=%v childOut=%q)\nformat:\n%s",
+					cpu,
+					pid,
+					target,
+					runtime.GOARCH,
+					strings.TrimSpace(string(kernelRaw)),
+					os.Getpagesize(),
+					onlineCPUs(),
+					tot,
+					decErrs,
+					kinds,
+					tgtCount,
+					childSamples,
+					openSamples,
+					strings.TrimSpace(childOut.String()),
+					strings.TrimSpace(string(format)),
+				)
+			}
+		}
+		timer.Stop()
 	}
 
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-	for {
-		mu.Lock()
-		for _, evt := range targetEvents {
+	mu.Lock()
+	for target, pid := range expected {
+		count := 0
+		for _, evt := range targetEvents[target] {
 			if evt.PID == pid {
-				mu.Unlock()
-				want := uint32(unix.O_WRONLY | unix.O_CREAT)
-				if evt.OpenFlags&want != want {
-					t.Fatalf("captured OpenFlags = %#x, want bits %#x", evt.OpenFlags, want)
-				}
-				return
+				count++
 			}
 		}
-		err := readErr
-		mu.Unlock()
-		if err != nil {
-			t.Fatalf("read ring buffer: %v", err)
-		}
-		select {
-		case <-wakeCh:
-		case <-timer.C:
-			kernelRaw, _ := os.ReadFile("/proc/sys/kernel/osrelease")
-			mu.Lock()
-			tot := totalEvents
-			decErrs := decodeErrs
-			kinds := make(map[string]int, len(byKind))
-			for k, v := range byKind {
-				kinds[k] = v
-			}
-			tgtCount := len(targetEvents)
-			childSamples := make([]string, 0, len(childEvents))
-			for _, ce := range childEvents {
-				childSamples = append(childSamples, fmt.Sprintf("kind=%s path=%q flags=%#x comm=%q", ce.Kind, ce.FilePath, ce.OpenFlags, ce.Comm))
-			}
-			openSamples := append([]string(nil), fileOpenSamples...)
+		if count != 1 {
 			mu.Unlock()
-			t.Fatalf(
-				"timed out waiting for child pid %d openat event for %s (arch=%s kernel=%q pageSize=%d totalEvents=%d decodeErrs=%d byKind=%v targetEvents=%d childEvents=%v fileOpenSamples=%v childOut=%q)\nformat:\n%s",
-				pid,
-				target,
-				runtime.GOARCH,
-				strings.TrimSpace(string(kernelRaw)),
-				os.Getpagesize(),
-				tot,
-				decErrs,
-				kinds,
-				tgtCount,
-				childSamples,
-				openSamples,
-				strings.TrimSpace(childOut.String()),
-				strings.TrimSpace(string(format)),
-			)
+			t.Fatalf("captured %d openat events for pid %d target %s, want 1", count, pid, target)
 		}
 	}
+	mu.Unlock()
 }
 
 func TestExtendedOpenatRealKernelGateChild(t *testing.T) {
 	target := os.Getenv("VULNFROG_EBPF_KERNEL_GATE_PATH")
 	if target == "" {
 		t.Skip("helper process for TestExtendedOpenatRealKernelGate")
+	}
+	if rawCPU := os.Getenv("VULNFROG_EBPF_KERNEL_GATE_CPU"); rawCPU != "" {
+		cpu, err := strconv.Atoi(rawCPU)
+		if err != nil || cpu < 0 || cpu >= 1024 {
+			t.Fatalf("invalid VULNFROG_EBPF_KERNEL_GATE_CPU=%q", rawCPU)
+		}
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		var set unix.CPUSet
+		set.Set(cpu)
+		if err := unix.SchedSetaffinity(0, &set); err != nil {
+			t.Fatalf("pin child to cpu %d: %v", cpu, err)
+		}
 	}
 	fd, err := unix.Open(target, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC, 0o600)
 	if err != nil {

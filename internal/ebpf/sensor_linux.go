@@ -6,8 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,7 +32,7 @@ type platformState struct {
 	wg            sync.WaitGroup
 	rbMap         *ebpf.Map
 	progs         []*ebpf.Program
-	links         []link.Link
+	links         []io.Closer
 	reader        *ringbuf.Reader
 	lastTelemetry time.Time
 	burstWindow   time.Time
@@ -112,7 +115,7 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 
 	var (
 		progs        []*ebpf.Program
-		links        []link.Link
+		links        []io.Closer
 		attached     []string
 		failedProbes []string
 	)
@@ -123,7 +126,7 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 			failedProbes = append(failedProbes, fmt.Sprintf("%s/%s: %v", def.group, def.name, err))
 			continue
 		}
-		l, err := link.Tracepoint(def.group, def.name, prog, nil)
+		l, err := attachTracepoint(def.group, def.name, prog)
 		if err != nil {
 			_ = prog.Close()
 			failedProbes = append(failedProbes, fmt.Sprintf("%s/%s: %v", def.group, def.name, err))
@@ -321,7 +324,7 @@ func (s *Sensor) stopPlatform() error {
 	return firstErr
 }
 
-func closeProbeResources(links []link.Link, progs []*ebpf.Program, reader *ringbuf.Reader, rbMap *ebpf.Map) {
+func closeProbeResources(links []io.Closer, progs []*ebpf.Program, reader *ringbuf.Reader, rbMap *ebpf.Map) {
 	if reader != nil {
 		_ = reader.Close()
 	}
@@ -338,6 +341,147 @@ func closeProbeResources(links []link.Link, progs []*ebpf.Program, reader *ringb
 	if rbMap != nil {
 		_ = rbMap.Close()
 	}
+}
+
+type tracepointAttachment struct {
+	primary  link.Link
+	extraFDs []int
+}
+
+func (a *tracepointAttachment) Close() error {
+	var errs []error
+	// Close extra per-CPU perf FDs before detaching the BPF link so our program's 0 return suppresses perf output.
+	for _, fd := range a.extraFDs {
+		if err := unix.Close(fd); err != nil && !errors.Is(err, unix.EBADF) {
+			errs = append(errs, err)
+		}
+	}
+	a.extraFDs = nil
+	if a.primary != nil {
+		if err := a.primary.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		a.primary = nil
+	}
+	return errors.Join(errs...)
+}
+
+// attachTracepoint keeps per-CPU perf lists non-empty for sys_enter_* probes on kernels with the 2c2b322acdcc regression.
+func attachTracepoint(group, name string, prog *ebpf.Program) (io.Closer, error) {
+	primary, err := link.Tracepoint(group, name, prog, nil)
+	if err != nil {
+		return nil, err
+	}
+	if group != "syscalls" || !strings.HasPrefix(name, "sys_enter_") {
+		return primary, nil
+	}
+	tid, err := tracepointEventID(group, name)
+	if err != nil {
+		_ = primary.Close()
+		return nil, err
+	}
+	cpus := onlineCPUs()
+	extraFDs := make([]int, 0, max(0, len(cpus)-1))
+	attr := unix.PerfEventAttr{
+		Type:        unix.PERF_TYPE_TRACEPOINT,
+		Config:      tid,
+		Sample_type: unix.PERF_SAMPLE_RAW,
+		Sample:      1,
+		Wakeup:      1,
+	}
+	for _, cpu := range cpus {
+		if cpu == 0 {
+			continue
+		}
+		fd, err := unix.PerfEventOpen(&attr, -1, cpu, -1, unix.PERF_FLAG_FD_CLOEXEC)
+		if err != nil {
+			if errors.Is(err, unix.ENODEV) {
+				continue
+			}
+			for _, openFD := range extraFDs {
+				_ = unix.Close(openFD)
+			}
+			_ = primary.Close()
+			return nil, fmt.Errorf("open per-cpu perf tracepoint %s/%s cpu %d: %w", group, name, cpu, err)
+		}
+		extraFDs = append(extraFDs, fd)
+	}
+	return &tracepointAttachment{primary: primary, extraFDs: extraFDs}, nil
+}
+
+func tracepointEventID(group, name string) (uint64, error) {
+	var (
+		raw []byte
+		err error
+	)
+	for _, base := range []string{"/sys/kernel/tracing/events", "/sys/kernel/debug/tracing/events"} {
+		raw, err = os.ReadFile(fmt.Sprintf("%s/%s/%s/id", base, group, name))
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read tracepoint event id %s/%s: %w", group, name, err)
+	}
+	tid, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse tracepoint event id %s/%s: %w", group, name, err)
+	}
+	return tid, nil
+}
+
+func onlineCPUs() []int {
+	if raw, err := os.ReadFile("/sys/devices/system/cpu/online"); err == nil {
+		if cpus, err := parseOnlineCPUs(string(raw)); err == nil && len(cpus) > 0 {
+			return cpus
+		}
+	}
+	n := runtime.NumCPU()
+	if n < 1 {
+		n = 1
+	}
+	cpus := make([]int, n)
+	for i := range cpus {
+		cpus[i] = i
+	}
+	return cpus
+}
+
+func parseOnlineCPUs(raw string) ([]int, error) {
+	const maxCPUIndex = 65535
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("empty online cpu list")
+	}
+	seen := make(map[int]struct{})
+	for _, part := range strings.Split(trimmed, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("empty cpu range element in %q", raw)
+		}
+		if loStr, hiStr, ok := strings.Cut(part, "-"); ok {
+			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
+			if err1 != nil || err2 != nil || lo < 0 || hi < lo || hi > maxCPUIndex {
+				return nil, fmt.Errorf("invalid cpu range %q", part)
+			}
+			for cpu := lo; cpu <= hi; cpu++ {
+				seen[cpu] = struct{}{}
+			}
+			continue
+		}
+		cpu, err := strconv.Atoi(part)
+		if err != nil || cpu < 0 || cpu > maxCPUIndex {
+			return nil, fmt.Errorf("invalid cpu index %q", part)
+		}
+		seen[cpu] = struct{}{}
+	}
+	cpus := make([]int, 0, len(seen))
+	for cpu := range seen {
+		cpus = append(cpus, cpu)
+	}
+	sort.Ints(cpus)
+	return cpus, nil
 }
 
 func (s *Sensor) markUnavailableInfo(reason string, info KernelInfo) {
