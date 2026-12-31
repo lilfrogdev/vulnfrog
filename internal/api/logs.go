@@ -19,6 +19,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/detection"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
+	"github.com/lilfrogdev/vulnfrog/internal/ingest"
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/notification"
@@ -61,8 +62,9 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request, p *auth
 	ctx := r.Context()
 	now := time.Now().UTC()
 	for i := range req.Events {
-		if strings.EqualFold(strings.TrimSpace(req.Events[i].Source), "audit") {
-			writeError(w, http.StatusBadRequest, "reserved log source: audit")
+		switch source := ingest.ReservedSource(req.Events[i].Source); source {
+		case "audit", models.LogSourceExternalDecoy:
+			writeError(w, http.StatusBadRequest, "reserved log source: "+source)
 			return
 		}
 	}

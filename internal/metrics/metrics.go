@@ -57,6 +57,7 @@ var (
 	verificationOut   = []string{"passed", "failed", "unknown", "blocked", "other"}
 	externalScanOut   = []string{"pass", "fail", "unknown", "error", "other"}
 	reachabilityState = []string{"reachable", "not_observed", "unknown", "other"}
+	overseerSignals   = []string{"stalled", "sustained_drops", "counter_reset", "other"}
 )
 
 func enumSet(values []string) map[string]struct{} {
@@ -89,10 +90,13 @@ type Registry struct {
 	verification  map[string]uint64
 	externalScans map[string]uint64
 	reachability  map[string]uint64
+	overseer      map[string]uint64
 	hist          histogram
 
-	analysisQueue int64
-	deliveryQueue map[string]int64
+	analysisQueue          int64
+	deliveryQueue          map[string]int64
+	overseerStalledHosts   int64
+	overseerSustainedDrops int64
 
 	allowedSnapshots     map[string]struct{}
 	allowedAnalysis      map[string]struct{}
@@ -104,6 +108,7 @@ type Registry struct {
 	allowedVerification  map[string]struct{}
 	allowedExternalScans map[string]struct{}
 	allowedReachability  map[string]struct{}
+	allowedOverseer      map[string]struct{}
 }
 
 func NewRegistry() *Registry {
@@ -116,6 +121,7 @@ func NewRegistry() *Registry {
 		verification:         make(map[string]uint64),
 		externalScans:        make(map[string]uint64),
 		reachability:         make(map[string]uint64),
+		overseer:             make(map[string]uint64),
 		deliveryQueue:        make(map[string]int64),
 		allowedSnapshots:     enumSet(snapshotOutcomes),
 		allowedAnalysis:      enumSet(analysisOutcomes),
@@ -127,6 +133,7 @@ func NewRegistry() *Registry {
 		allowedVerification:  enumSet(verificationOut),
 		allowedExternalScans: enumSet(externalScanOut),
 		allowedReachability:  enumSet(reachabilityState),
+		allowedOverseer:      enumSet(overseerSignals),
 	}
 	for _, v := range snapshotOutcomes {
 		r.snapshots[v] = 0
@@ -156,6 +163,9 @@ func NewRegistry() *Registry {
 	}
 	for _, v := range reachabilityState {
 		r.reachability[v] = 0
+	}
+	for _, v := range overseerSignals {
+		r.overseer[v] = 0
 	}
 	return r
 }
@@ -245,6 +255,24 @@ func (r *Registry) IncReachability(state string) {
 	r.mu.Unlock()
 }
 
+func (r *Registry) SetRuntimeOverseerHosts(stalled, sustainedDrops int) {
+	if stalled < 0 {
+		stalled = 0
+	}
+	if sustainedDrops < 0 {
+		sustainedDrops = 0
+	}
+	atomic.StoreInt64(&r.overseerStalledHosts, int64(stalled))
+	atomic.StoreInt64(&r.overseerSustainedDrops, int64(sustainedDrops))
+}
+
+func (r *Registry) IncRuntimeOverseerSignal(signal string) {
+	s := coerce(signal, r.allowedOverseer)
+	r.mu.Lock()
+	r.overseer[s]++
+	r.mu.Unlock()
+}
+
 func escapeLabel(v string) string {
 	v = strings.ReplaceAll(v, "\\", "\\\\")
 	v = strings.ReplaceAll(v, "\n", "\\n")
@@ -285,6 +313,7 @@ func (r *Registry) writeMetrics(w *bufio.Writer) {
 	verification := cloneMap(r.verification)
 	externalScans := cloneMap(r.externalScans)
 	reachability := cloneMap(r.reachability)
+	overseer := cloneMap(r.overseer)
 	buckets, histCount, histSum := r.hist.snapshot()
 	deliveryQueue := make(map[string]int64, len(r.deliveryQueue))
 	for k, v := range r.deliveryQueue {
@@ -292,6 +321,8 @@ func (r *Registry) writeMetrics(w *bufio.Writer) {
 	}
 	r.mu.RUnlock()
 	analysisQueue := atomic.LoadInt64(&r.analysisQueue)
+	overseerStalled := atomic.LoadInt64(&r.overseerStalledHosts)
+	overseerDrops := atomic.LoadInt64(&r.overseerSustainedDrops)
 
 	writeHeader := func(name, help, typ string) {
 		fmt.Fprintf(w, "# HELP %s %s\n", name, help)
@@ -370,6 +401,17 @@ func (r *Registry) writeMetrics(w *bufio.Writer) {
 	writeHeader("vulnfrog_reachability_total", "Reachability verdict states.", "counter")
 	for _, v := range reachabilityState {
 		fmt.Fprintf(w, "vulnfrog_reachability_total{state=\"%s\"} %d\n", escapeLabel(v), reachability[v])
+	}
+
+	writeHeader("vulnfrog_runtime_overseer_stalled_hosts", "Hosts with stalled runtime sensors.", "gauge")
+	fmt.Fprintf(w, "vulnfrog_runtime_overseer_stalled_hosts %d\n", overseerStalled)
+
+	writeHeader("vulnfrog_runtime_overseer_sustained_drop_hosts", "Hosts with sustained runtime telemetry drops.", "gauge")
+	fmt.Fprintf(w, "vulnfrog_runtime_overseer_sustained_drop_hosts %d\n", overseerDrops)
+
+	writeHeader("vulnfrog_runtime_overseer_events_total", "Runtime overseer lifecycle signals.", "counter")
+	for _, v := range overseerSignals {
+		fmt.Fprintf(w, "vulnfrog_runtime_overseer_events_total{signal=\"%s\"} %d\n", escapeLabel(v), overseer[v])
 	}
 }
 

@@ -587,3 +587,29 @@ func TestLogsAndFIMWorkspaceIsolation(t *testing.T) {
 		t.Fatalf("fim host filter leaked across workspaces: %+v", fim)
 	}
 }
+
+func TestAgentLogsRejectReservedDecoyBatch(t *testing.T) {
+	t.Parallel()
+	env := newLogTestEnv(t)
+	env.setupAdmin()
+	hostID, agent := env.enrollHost()
+	policy := env.createScopedKey(t, "policy", []string{models.PermCompliancePolicy})
+	for _, source := range []string{"external_decoy", " EXTERNAL_DECOY ", "ex\x00tern\u0081al_\nDecoy\t"} {
+		events := []models.SecurityLogEvent{{Source: "app", Message: "before"}, {Source: source, Message: "spoof"}}
+		var out struct{ Error string }
+		resp := env.request(http.MethodPost, "/api/v1/agent/logs", map[string]any{"events": events}, agent, &out)
+		requireStatus(t, resp, http.StatusBadRequest)
+		if out.Error != "reserved log source: external_decoy" {
+			t.Fatalf("unexpected error %q", out.Error)
+		}
+		resp = env.request(http.MethodPost, "/api/v1/ingest/logs", map[string]any{"format": "canonical", "host_id": hostID, "events": events}, policy, &out)
+		requireStatus(t, resp, http.StatusBadRequest)
+		if out.Error != "reserved log source" {
+			t.Fatalf("canonical error %q", out.Error)
+		}
+	}
+	got, err := env.logStore.Query(t.Context(), models.DefaultWorkspaceID, models.LogQuery{HostID: hostID})
+	if err != nil || len(got.Events) != 0 {
+		t.Fatalf("rejected batch persisted %d events, err=%v", len(got.Events), err)
+	}
+}

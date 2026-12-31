@@ -67,6 +67,10 @@ func TestPrometheusExpositionFormat(t *testing.T) {
 	reg.IncVerification("passed")
 	reg.IncExternalScan("pass")
 	reg.IncReachability("reachable")
+	reg.SetRuntimeOverseerHosts(2, 3)
+	reg.IncRuntimeOverseerSignal("stalled")
+	reg.IncRuntimeOverseerSignal("sustained_drops")
+	reg.IncRuntimeOverseerSignal("counter_reset")
 
 	rec := httptest.NewRecorder()
 	NewHandler(reg).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -97,6 +101,9 @@ func TestPrometheusExpositionFormat(t *testing.T) {
 		"vulnfrog_verification_total",
 		"vulnfrog_external_scans_total",
 		"vulnfrog_reachability_total",
+		"vulnfrog_runtime_overseer_stalled_hosts",
+		"vulnfrog_runtime_overseer_sustained_drop_hosts",
+		"vulnfrog_runtime_overseer_events_total",
 	}
 	for _, family := range requiredFamilies {
 		if !strings.Contains(body, "# HELP "+family+" ") || !strings.Contains(body, "# TYPE "+family+" ") {
@@ -137,6 +144,12 @@ func TestPrometheusExpositionFormat(t *testing.T) {
 		`vulnfrog_verification_total{outcome="passed"} 1`,
 		`vulnfrog_external_scans_total{outcome="pass"} 1`,
 		`vulnfrog_reachability_total{state="reachable"} 1`,
+		`vulnfrog_runtime_overseer_stalled_hosts 2`,
+		`vulnfrog_runtime_overseer_sustained_drop_hosts 3`,
+		`vulnfrog_runtime_overseer_events_total{signal="stalled"} 1`,
+		`vulnfrog_runtime_overseer_events_total{signal="sustained_drops"} 1`,
+		`vulnfrog_runtime_overseer_events_total{signal="counter_reset"} 1`,
+		`vulnfrog_runtime_overseer_events_total{signal="other"} 0`,
 		`vulnfrog_build_info{version="`,
 		`,fips="`,
 	}
@@ -241,6 +254,8 @@ func TestLabelCardinalityCoercion(t *testing.T) {
 	reg.IncVerification("passed\x00")
 	reg.IncExternalScan("trivy-123")
 	reg.IncReachability("reachable")
+	reg.IncRuntimeOverseerSignal("secret_signal")
+	reg.SetRuntimeOverseerHosts(-3, -4)
 
 	var b strings.Builder
 	w := bufio.NewWriter(&b)
@@ -248,7 +263,7 @@ func TestLabelCardinalityCoercion(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := b.String()
-	for _, leaked := range []string{"host-12345", "CVE-2026-0001", "slack", "rate_limited", "/etc/passwd", "secret_collector", "partial-ish", "workspace_42", "trivy-123"} {
+	for _, leaked := range []string{"host-12345", "CVE-2026-0001", "slack", "rate_limited", "/etc/passwd", "secret_collector", "partial-ish", "workspace_42", "trivy-123", "secret_signal"} {
 		if strings.Contains(body, leaked) {
 			t.Errorf("unbounded label value %q leaked into metrics output", leaked)
 		}
@@ -264,6 +279,9 @@ func TestLabelCardinalityCoercion(t *testing.T) {
 		`vulnfrog_case_transitions_total{state="other"} 1`,
 		`vulnfrog_verification_total{outcome="other"} 1`,
 		`vulnfrog_external_scans_total{outcome="other"} 1`,
+		`vulnfrog_runtime_overseer_events_total{signal="other"} 1`,
+		`vulnfrog_runtime_overseer_stalled_hosts 0`,
+		`vulnfrog_runtime_overseer_sustained_drop_hosts 0`,
 	}
 	for _, want := range checks {
 		if !strings.Contains(body, want) {

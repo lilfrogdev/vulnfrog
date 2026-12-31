@@ -1202,6 +1202,7 @@ var migrations = []migration{
 	apiFirstMigration,
 	migrationK8sOCIPersistence,
 	migrationDelegation,
+	migrationDecoys,
 }
 
 func backfillHostTagsTx(ctx context.Context, tx sqlTxConn) error {

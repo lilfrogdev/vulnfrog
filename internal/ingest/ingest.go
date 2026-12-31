@@ -81,8 +81,15 @@ func ParseFormat(raw string) (Format, error) {
 }
 
 func IsReservedSource(raw string) bool {
-	s := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(raw, "\x00", "")))
-	return s == "audit" || s == "ebpf" || s == "runtime" || s == "external_decoy"
+	return ReservedSource(raw) != ""
+}
+
+func ReservedSource(raw string) string {
+	switch s := canonicalSource(raw); s {
+	case "audit", "ebpf", "runtime", models.LogSourceExternalDecoy:
+		return s
+	}
+	return ""
 }
 
 func Parse(format Format, r io.Reader, opts ParseOptions) (ParseResult, error) {

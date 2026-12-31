@@ -48,28 +48,31 @@ type authStatusResponse struct {
 }
 
 type HostDetailResponse struct {
-	Host             models.Host                 `json:"host"`
-	LatestSnapshot   *models.Snapshot            `json:"latest_snapshot,omitempty"`
-	PreviousSnapshot *models.Snapshot            `json:"previous_snapshot,omitempty"`
-	Findings         []models.Finding            `json:"findings"`
-	AttackSurface    []models.AttackSurfaceEntry `json:"attack_surface"`
-	Drift            []models.DriftEvent         `json:"drift"`
+	Host             models.Host                       `json:"host"`
+	LatestSnapshot   *models.Snapshot                  `json:"latest_snapshot,omitempty"`
+	PreviousSnapshot *models.Snapshot                  `json:"previous_snapshot,omitempty"`
+	Findings         []models.Finding                  `json:"findings"`
+	AttackSurface    []models.AttackSurfaceEntry       `json:"attack_surface"`
+	Drift            []models.DriftEvent               `json:"drift"`
+	RuntimeOverseer  *models.HostRuntimeOverseerStatus `json:"runtime_overseer,omitempty"`
 }
 
 // MarshalJSON omits unauthorized sub-sections while still emitting [] for authorized empty ones.
 func (r HostDetailResponse) MarshalJSON() ([]byte, error) {
 	type hostDetailJSON struct {
-		Host             models.Host                  `json:"host"`
-		LatestSnapshot   *models.Snapshot             `json:"latest_snapshot,omitempty"`
-		PreviousSnapshot *models.Snapshot             `json:"previous_snapshot,omitempty"`
-		Findings         *[]models.Finding            `json:"findings,omitempty"`
-		AttackSurface    *[]models.AttackSurfaceEntry `json:"attack_surface,omitempty"`
-		Drift            *[]models.DriftEvent         `json:"drift,omitempty"`
+		Host             models.Host                       `json:"host"`
+		LatestSnapshot   *models.Snapshot                  `json:"latest_snapshot,omitempty"`
+		PreviousSnapshot *models.Snapshot                  `json:"previous_snapshot,omitempty"`
+		Findings         *[]models.Finding                 `json:"findings,omitempty"`
+		AttackSurface    *[]models.AttackSurfaceEntry      `json:"attack_surface,omitempty"`
+		Drift            *[]models.DriftEvent              `json:"drift,omitempty"`
+		RuntimeOverseer  *models.HostRuntimeOverseerStatus `json:"runtime_overseer,omitempty"`
 	}
 	aux := hostDetailJSON{
 		Host:             r.Host,
 		LatestSnapshot:   r.LatestSnapshot,
 		PreviousSnapshot: r.PreviousSnapshot,
+		RuntimeOverseer:  r.RuntimeOverseer,
 	}
 	if r.Findings != nil {
 		aux.Findings = &r.Findings
@@ -465,6 +468,11 @@ func (s *Server) handleHostDetail(w http.ResponseWriter, r *http.Request, p *aut
 	}
 
 	resp := HostDetailResponse{Host: detail.Host, LatestSnapshot: detail.LatestSnapshot, PreviousSnapshot: detail.PreviousSnapshot}
+	if detail.Projection.CanReadSnapshot && detail.Projection.CanReadRuntime {
+		resp.RuntimeOverseer = detail.Host.RuntimeOverseer
+	} else {
+		resp.Host.RuntimeOverseer = nil
+	}
 	if detail.Projection.CanReadFindings {
 		resp.Findings = nonNil(detail.Findings)
 	}
@@ -501,8 +509,13 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 	err = s.store.DeleteHost(ctx, p.WorkspaceID, hostID)
-	if err == nil && s.behavioral != nil {
-		s.behavioral.ResetHost(hostID)
+	if err == nil {
+		if s.behavioral != nil {
+			s.behavioral.ResetHost(hostID)
+		}
+		if s.overseer != nil {
+			s.overseer.DeleteHost(p.WorkspaceID, hostID)
+		}
 	}
 	unlockHost()
 	if err != nil {

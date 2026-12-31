@@ -291,8 +291,8 @@ func TestResourceCapabilitiesAndDiscovery(t *testing.T) {
 	if modernTemplates["resultType"] != "complete" || modernTemplates["ttlMs"] != float64(0) || modernTemplates["cacheScope"] != "private" {
 		t.Fatalf("modern templates/list metadata = %+v", modernTemplates)
 	}
-	if len(asSlice(t, modernTemplates["resourceTemplates"])) != 5 {
-		t.Fatalf("ordinary templates = %d, want 5", len(asSlice(t, modernTemplates["resourceTemplates"])))
+	if len(asSlice(t, modernTemplates["resourceTemplates"])) != 6 {
+		t.Fatalf("ordinary templates = %d, want 6", len(asSlice(t, modernTemplates["resourceTemplates"])))
 	}
 
 	modernRead := evResultMap(t, evRequest(t, s, token, "resources/read",
@@ -767,8 +767,8 @@ func TestResourceListPaginationAndCursorBinding(t *testing.T) {
 		cursor, _ = page["nextCursor"].(string)
 		pages++
 	}
-	if len(seen) != 240 {
-		t.Fatalf("total paginated resources = %d, want 240", len(seen))
+	if len(seen) != 241 {
+		t.Fatalf("total paginated resources = %d, want 241", len(seen))
 	}
 	if pages != 5 {
 		t.Fatalf("pages = %d, want 5", pages)
@@ -1007,8 +1007,8 @@ func TestResourceListPaginationBeyondThousandCases(t *testing.T) {
 			t.Fatalf("pagination did not terminate after %d pages (seen=%d)", pages, len(seen))
 		}
 	}
-	if len(seen) != caseCount*2 {
-		t.Fatalf("paginated resources = %d, want %d", len(seen), caseCount*2)
+	if len(seen) != caseCount*2+1 {
+		t.Fatalf("paginated resources = %d, want %d", len(seen), caseCount*2+1)
 	}
 }
 
@@ -1748,7 +1748,7 @@ func TestResourceListIncrementalPaginationAcrossSections(t *testing.T) {
 	for _, hostID := range []string{"hst_inc_00", "hst_inc_01", "hst_inc_02", "hst_inc_03"} {
 		want = append(want, "vulnfrog://hosts/"+hostID+"/risk")
 	}
-	want = append(want, "vulnfrog://crypto/cbom")
+	want = append(want, "vulnfrog://crypto/cbom", "vulnfrog://lessons")
 	if len(seen) != len(want) {
 		t.Fatalf("paginated resources = %d, want %d (seen=%v)", len(seen), len(want), seen)
 	}
@@ -2482,8 +2482,8 @@ func TestResourceListCaseVisibilityBatchesPerRawPage(t *testing.T) {
 			t.Fatalf("pagination did not terminate after %d pages (seen=%d)", pages, len(seen))
 		}
 	}
-	if len(seen) != caseCount*2 {
-		t.Fatalf("resources listed = %d, want %d", len(seen), caseCount*2)
+	if len(seen) != caseCount*2+1 {
+		t.Fatalf("resources listed = %d, want %d", len(seen), caseCount*2+1)
 	}
 	if counting.nonEmptyCaseBatches < 2 {
 		t.Fatalf("non-empty ListCases batches = %d, want at least 2 raw pages", counting.nonEmptyCaseBatches)

@@ -436,6 +436,7 @@ type Store interface {
 	CaseLinkStore
 	K8sOCIStore
 	DelegationStore
+	DecoyStore
 
 	GetDBStats(ctx context.Context) (DBStats, error)
 	Close() error

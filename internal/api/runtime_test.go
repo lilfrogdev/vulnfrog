@@ -184,7 +184,8 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 	wantTables := []string{
 		"analysis_jobs", "api_keys", "auth_sessions",
 		"case_changes", "case_external_links", "case_findings", "case_proofs", "cases",
-		"delegated_grants", "delegation_receipts", "delivery_outbox", "drift_events", "enrollment_tokens",
+		"decoy_integrations", "decoy_replay_nonces", "delegated_grants", "delegation_receipts",
+		"delivery_outbox", "drift_events", "enrollment_tokens",
 		"findings", "findings_fts", "findings_fts_config", "findings_fts_data", "findings_fts_docsize", "findings_fts_idx",
 		"governance_chain", "governance_chain_dead_letters", "governance_chain_meta", "host_pairings", "host_snapshot_projections", "host_tags", "hosts",
 		"inventory_containers", "inventory_packages", "inventory_packages_fts", "inventory_packages_fts_config", "inventory_packages_fts_data", "inventory_packages_fts_docsize", "inventory_packages_fts_idx", "inventory_services",

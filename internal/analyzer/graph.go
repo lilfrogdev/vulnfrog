@@ -230,6 +230,9 @@ func (b *graphBuilder) collectSignals(events []models.RuntimeEvent) []graphSigna
 		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
 			continue
 		}
+		if finding.RuleID == models.RuleExternalDecoyAlert && !evidenceBool(finding.Evidence, "corroborated") {
+			continue
+		}
 		if finding.Category != models.CategoryRuntime && finding.Category != models.CategoryLogs && finding.Category != models.CategoryFIM {
 			if _, ok := graphIntrusionRules[finding.RuleID]; !ok {
 				continue
@@ -434,6 +437,9 @@ func (b *graphBuilder) hostRootPrivileged() bool {
 		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
 			continue
 		}
+		if finding.RuleID == models.RuleExternalDecoyAlert && !evidenceBool(finding.Evidence, "corroborated") {
+			continue
+		}
 		switch finding.RuleID {
 		case RuleDockerPrivileged, RuleDockerSockMount, RuleDockerRootUser:
 			if b.dockerFresh {
@@ -464,6 +470,9 @@ func (b *graphBuilder) hostRootPrivileged() bool {
 func (b *graphBuilder) missingDefenses() bool {
 	for _, finding := range b.open {
 		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
+		if finding.RuleID == models.RuleExternalDecoyAlert && !evidenceBool(finding.Evidence, "corroborated") {
 			continue
 		}
 		switch finding.RuleID {
@@ -1200,6 +1209,9 @@ func (b *graphBuilder) attachWeaknesses(parts *graphPathParts, service, hostID s
 		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
 			continue
 		}
+		if finding.RuleID == models.RuleExternalDecoyAlert && !evidenceBool(finding.Evidence, "corroborated") {
+			continue
+		}
 		include := false
 		switch finding.RuleID {
 		case RuleFirewallInactive, RuleFirewallDefaultAllow:
@@ -1887,6 +1899,9 @@ func (b *graphBuilder) collectMisconfigVectors() []*graphVector {
 		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
 			continue
 		}
+		if finding.RuleID == models.RuleExternalDecoyAlert && !evidenceBool(finding.Evidence, "corroborated") {
+			continue
+		}
 		switch finding.RuleID {
 		case RuleSSHRootLogin, RuleSSHPasswordAuth, RuleSSHEmptyPasswords, RuleToxicPublicSSH:
 			vector := get("ssh")
@@ -2307,6 +2322,9 @@ func (b *graphBuilder) buildActiveIntrusionPaths() []models.AttackPath {
 	verifiedOpen := make([]models.Finding, 0, len(b.open))
 	for _, finding := range b.open {
 		if evidenceBool(finding.Evidence, "evidence_unverified") || evidenceBool(finding.Evidence, "evidence_carried_forward") {
+			continue
+		}
+		if finding.RuleID == models.RuleExternalDecoyAlert && !evidenceBool(finding.Evidence, "corroborated") {
 			continue
 		}
 		verifiedOpen = append(verifiedOpen, finding)
