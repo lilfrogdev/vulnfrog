@@ -1,4 +1,4 @@
-package vfvet_test
+package main
 
 import (
 	"bytes"
@@ -334,6 +334,61 @@ func TestGate1Surface(t *testing.T) {
 	writeFile(t, svcRoot, "deploy/systemd/vulnfrog-agent.service", badService)
 	res = runVfvet(t, svcRoot, nil, "-checks", "vf-gate1-surface", "-skip-deps")
 	requireFail(t, res, "points outside", "RemoveIPC")
+}
+
+func TestLayerDAG(t *testing.T) {
+	valid := []layerPkg{
+		{Path: "internal/models"},
+		{Path: "internal/notification", Imports: []string{"internal/models"}},
+		{Path: "internal/collectors", Imports: []string{"internal/models", "internal/pkgidentity", "internal/config"}},
+		{Path: "internal/service"},
+		{Path: "internal/api", Imports: []string{"internal/collectors", "internal/service", "internal/config"}},
+		{Path: "cmd/vulnfrog", Imports: []string{"internal/api"}},
+	}
+	if findings := checkLayerDAGGraph(valid); len(findings) != 0 {
+		t.Fatalf("expected 0 findings, got %v", findings)
+	}
+
+	upward := []struct {
+		name    string
+		pkgs    []layerPkg
+		needles []string
+	}{
+		{"L0->L1", []layerPkg{{Path: "internal/models", Imports: []string{"internal/notification"}}}, []string{"internal/models (L0)", "internal/notification (L1)"}},
+		{"L1->L2", []layerPkg{{Path: "internal/pkgidentity", Imports: []string{"internal/collectors"}}}, []string{"internal/pkgidentity (L1)", "internal/collectors (L2)"}},
+		{"L2->L3", []layerPkg{{Path: "internal/collectors", Imports: []string{"internal/service"}}}, []string{"internal/collectors (L2)", "internal/service (L3)"}},
+		{"L3->L4", []layerPkg{{Path: "internal/api", Imports: []string{"cmd/vulnfrog"}}}, []string{"internal/api (L3)", "cmd/vulnfrog (L4)"}},
+	}
+	for _, tc := range upward {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := checkLayerDAGGraph(tc.pkgs)
+			if len(findings) != 1 {
+				t.Fatalf("expected 1 finding, got %d: %v", len(findings), findings)
+			}
+			for _, needle := range tc.needles {
+				if !strings.Contains(findings[0].Message, needle) {
+					t.Fatalf("finding %q missing %q", findings[0].Message, needle)
+				}
+			}
+		})
+	}
+
+	unclassified := checkLayerDAGGraph([]layerPkg{{Path: "internal/newpkg"}})
+	if len(unclassified) != 1 || !strings.Contains(unclassified[0].Message, "unclassified package internal/newpkg") {
+		t.Fatalf("expected unclassified package finding, got %v", unclassified)
+	}
+
+	ratcheted := checkLayerDAGGraph([]layerPkg{{Path: "internal/config", Imports: []string{"internal/ebpf"}}})
+	if len(ratcheted) != 0 {
+		t.Fatalf("expected ratcheted edge allowed, got %v", ratcheted)
+	}
+	unratcheted := checkLayerDAGGraph([]layerPkg{{Path: "internal/pkgidentity", Imports: []string{"internal/ebpf"}}})
+	if len(unratcheted) != 1 || !strings.Contains(unratcheted[0].Message, "layer DAG violation") {
+		t.Fatalf("expected unratcheted edge violation, got %v", unratcheted)
+	}
+
+	res := runVfvet(t, t.TempDir(), nil, "-checks", "vf-layer-dag", "-skip-deps")
+	requirePass(t, res)
 }
 
 func TestCheckSelection(t *testing.T) {

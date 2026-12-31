@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 )
 
 const (
@@ -2120,7 +2120,7 @@ func hasExactToken(fields []string, want string) bool {
 
 // EventToLogEvent converts a runtime event into the canonical security log shape.
 func EventToLogEvent(evt models.RuntimeEvent) models.SecurityLogEvent {
-	evt.Args = collectors.RedactProcessArgs(evt.Args)
+	evt.Args = secret.RedactProcessArgs(evt.Args)
 	sev := evt.Severity
 	if sev == "" {
 		sev = models.SeverityInfo

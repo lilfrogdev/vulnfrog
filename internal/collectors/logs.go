@@ -1045,3 +1045,12 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
+
+func containsAnyToken(value string, tokens []string) bool {
+	for _, token := range tokens {
+		if strings.Contains(value, token) {
+			return true
+		}
+	}
+	return false
+}

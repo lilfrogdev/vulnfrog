@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgdb"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgidentity"
 	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
 )
 
@@ -17,7 +19,7 @@ var apkPackagePattern = regexp.MustCompile(`^(.+)-([0-9][0-9A-Za-z._+~-]*)$`)
 
 func ParseDpkgQuery(output string) []models.PackageInfo {
 	packages := []models.PackageInfo{}
-	for _, raw := range strings.Split(output, "\n") {
+	for raw := range strings.SplitSeq(output, "\n") {
 		line := strings.TrimRight(raw, "\r")
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -26,7 +28,7 @@ func ParseDpkgQuery(output string) []models.PackageInfo {
 		if len(fields) < 4 {
 			continue
 		}
-		if strings.TrimSpace(fields[3]) != "install ok installed" {
+		if installed, _ := pkgdb.ValidDpkgStatus(strings.TrimSpace(fields[3])); !installed {
 			continue
 		}
 		source := ""
@@ -52,12 +54,11 @@ func ParseDpkgQuery(output string) []models.PackageInfo {
 			Manager:   "dpkg",
 			Source:    source,
 		}
-		if vendor := models.ThirdPartyDebVendor(pkg.Version, origin, maintainer); vendor != "" {
+		ecosystem, pkgOrigin, _ := pkgidentity.InferDebEcosystem(pkg.Version, origin, maintainer, "Ubuntu")
+		if ecosystem == models.EcosystemThirdParty {
 			pkg.Ecosystem = models.EcosystemThirdParty
-			pkg.Origin = vendor
-		} else if origin != "" && models.ThirdPartyDebVendor(pkg.Version, "", "") != "" {
-			pkg.Origin = origin
 		}
+		pkg.Origin = pkgOrigin
 		packages = append(packages, pkg)
 	}
 	return packages
@@ -118,15 +119,15 @@ const (
 func parseApkInstalledPackages(raw string) ([]models.PackageInfo, bool, bool) {
 	packages := []models.PackageInfo{}
 	capped := false
-	malformed, _ := walkApkInstalled(raw, func(stanza apkStanza) bool {
+	malformed, _ := pkgdb.WalkApkInstalled(raw, func(stanza pkgdb.ApkStanza) bool {
 		if len(packages) >= maxHostPackages {
 			capped = true
 			return true
 		}
 		packages = append(packages, models.PackageInfo{
-			Name:      stanza.name,
-			Version:   stanza.version,
-			Arch:      stanza.arch,
+			Name:      stanza.Name,
+			Version:   stanza.Version,
+			Arch:      stanza.Arch,
 			Ecosystem: "Alpine",
 			Manager:   "apk",
 		})

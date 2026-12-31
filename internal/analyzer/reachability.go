@@ -71,34 +71,62 @@ func newReachabilityIndex(facts models.SnapshotFacts) *reachabilityIndex {
 }
 
 func newReachabilityIndexWithFirewall(facts models.SnapshotFacts, fwIdx firewallIndex) *reachabilityIndex {
+	return newReachabilityIndexParts(facts, fwIdx, containerNamespacePIDSet(facts.Processes), nil)
+}
+
+func newReachabilityIndexForSnapshot(facts models.SnapshotFacts, idx *snapshotIndex) *reachabilityIndex {
+	if idx == nil {
+		return newReachabilityIndex(facts)
+	}
+	return newReachabilityIndexParts(facts, idx.fwIdx, idx.containerNSPIDs, &idx.containerInv)
+}
+
+func newReachabilityIndexParts(facts models.SnapshotFacts, fwIdx firewallIndex, containerNSPIDs map[int]struct{}, sharedInv *containerInventory) *reachabilityIndex {
 	x := &reachabilityIndex{
 		fwIdx:              fwIdx,
-		packages:           make(map[string][]reachabilityPackage),
-		portsByPID:         make(map[int][]models.ListeningSocket),
-		libsByPackage:      make(map[string][]models.LoadedLibrary),
+		packages:           make(map[string][]reachabilityPackage, len(facts.Packages)),
+		portsByPID:         make(map[int][]models.ListeningSocket, len(facts.Ports)),
+		libsByPackage:      make(map[string][]models.LoadedLibrary, len(facts.LoadedLibraries)),
 		processes:          facts.Processes,
-		containerNSPIDs:    containerNamespacePIDSet(facts.Processes),
+		containerNSPIDs:    containerNSPIDs,
 		ambiguousOwnership: ambiguousLoadedLibraryOwnership(facts.LoadedLibraries),
 	}
 	if len(facts.Docker.Containers) > 0 {
-		inv := newContainerInventory(facts.Docker.Containers)
-		x.containerInv = &inv
-	}
-	addPkg := func(name, version, arch, ecosystem, manager string) {
-		key := strings.ToLower(strings.TrimSpace(name))
-		if key == "" {
-			return
+		if sharedInv != nil {
+			x.containerInv = sharedInv
+		} else {
+			inv := newContainerInventory(facts.Docker.Containers)
+			x.containerInv = &inv
 		}
-		x.packages[key] = append(x.packages[key], reachabilityPackage{
-			name:      strings.TrimSpace(name),
-			version:   version,
-			arch:      arch,
-			ecosystem: ecosystem,
-			manager:   manager,
-		})
 	}
-	for _, pkg := range facts.Packages {
-		addPkg(pkg.Name, pkg.Version, pkg.Arch, pkg.Ecosystem, pkg.Manager)
+	if len(facts.Packages) > 0 {
+		all := make([]reachabilityPackage, len(facts.Packages))
+		next := 0
+		for _, pkg := range facts.Packages {
+			key := strings.ToLower(strings.TrimSpace(pkg.Name))
+			if key == "" {
+				continue
+			}
+			val := reachabilityPackage{
+				name:      strings.TrimSpace(pkg.Name),
+				version:   pkg.Version,
+				arch:      pkg.Arch,
+				ecosystem: pkg.Ecosystem,
+				manager:   pkg.Manager,
+			}
+			if existing, ok := x.packages[key]; ok {
+				x.packages[key] = append(existing, val)
+				continue
+			}
+			if next < len(all) {
+				slot := all[next : next+1 : next+1]
+				slot[0] = val
+				next++
+				x.packages[key] = slot
+			} else {
+				x.packages[key] = []reachabilityPackage{val}
+			}
+		}
 	}
 	for _, socket := range facts.Ports {
 		if socket.PID > 0 {

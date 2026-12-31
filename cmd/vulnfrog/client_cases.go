@@ -7,55 +7,23 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/api/apitypes"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
 )
 
-type CaseListResponse struct {
-	Cases      []models.Case `json:"cases"`
-	NextCursor string        `json:"next_cursor"`
-}
-
-type CaseDetailResponse struct {
-	Case        models.Case         `json:"case"`
-	Findings    []models.Finding    `json:"findings"`
-	Changes     []models.CaseChange `json:"changes"`
-	Proofs      []models.CaseProof  `json:"proofs,omitempty"`
-	ProofIDs    []string            `json:"proof_ids,omitempty"`
-	AttackPaths []models.AttackPath `json:"attack_paths"`
-}
-
-type LinkCaseChangeRequest struct {
-	Phase               string `json:"phase"`
-	Kind                string `json:"kind"`
-	RepositoryRef       string `json:"repository_ref"`
-	ChangeRef           string `json:"change_ref"`
-	CommitDigest        string `json:"commit_digest"`
-	ArtifactDigest      string `json:"artifact_digest,omitempty"`
-	ExpectedCaseVersion int64  `json:"expected_case_version"`
-	IdempotencyKey      string `json:"idempotency_key,omitempty"`
-}
-
-type LinkCaseChangeResponse struct {
-	ChangeID    string                 `json:"change_id"`
-	CaseID      string                 `json:"case_id"`
-	CaseVersion int64                  `json:"case_version"`
-	Phase       models.CaseChangePhase `json:"phase"`
-	Idempotent  bool                   `json:"idempotent"`
-}
+type CaseListResponse = apitypes.CaseListResponse
+type CaseDetailResponse = apitypes.CaseDetailResponse
+type CaseMutationResponse = apitypes.CaseMutationResponse
+type LinkCaseChangeRequest = apitypes.LinkCaseChangeRequest
+type LinkCaseChangeResponse = apitypes.LinkCaseChangeResponse
+type CreateMaintenanceWindowRequest = apitypes.CreateMaintenanceWindowRequest
+type ListMaintenanceWindowsResponse = apitypes.ListMaintenanceWindowsResponse
+type CreateMaintenanceWindowResponse = apitypes.CreateMaintenanceWindowResponse
 
 type CaseProofsResponse struct {
 	Proofs    []models.CaseProof      `json:"proofs"`
 	Envelopes []proof.OfflineEnvelope `json:"envelopes"`
-}
-
-type CreateMaintenanceWindowRequest struct {
-	Scope    string            `json:"scope"`
-	HostID   string            `json:"host_id,omitempty"`
-	Selector map[string]string `json:"selector,omitempty"`
-	StartsAt *time.Time        `json:"starts_at,omitempty"`
-	EndsAt   *time.Time        `json:"ends_at,omitempty"`
-	Reason   string            `json:"reason"`
 }
 
 func (c *hubClient) ListCases(ctx context.Context, hostID, state, kind, severity, cursor string, limit int) (*CaseListResponse, error) {

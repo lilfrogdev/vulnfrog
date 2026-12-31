@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -77,6 +78,114 @@ type CollectorAuthorityOptions struct {
 	RequiredCapability string
 	RequireRawReport   bool
 	CarriedCollectors  map[string]bool
+}
+
+type FreshnessWindow struct {
+	ReferenceNow time.Time
+	IngestNow    time.Time
+	MaxAge       time.Duration
+	MaxClockSkew time.Duration
+}
+
+func NewFreshnessWindow(referenceNow, ingestNow time.Time, maxAge, maxClockSkew time.Duration) FreshnessWindow {
+	if maxAge <= 0 {
+		maxAge = DefaultMaxFreshnessAge
+	}
+	if maxClockSkew <= 0 {
+		maxClockSkew = DefaultMaxClockSkew
+	}
+	return FreshnessWindow{ReferenceNow: referenceNow, IngestNow: ingestNow, MaxAge: maxAge, MaxClockSkew: maxClockSkew}
+}
+
+// Age is bounded by the later clock, while future skew is bounded by the earlier clock.
+func (w FreshnessWindow) EffectiveNow() time.Time {
+	if w.IngestNow.After(w.ReferenceNow) {
+		return w.IngestNow
+	}
+	return w.ReferenceNow
+}
+
+func (w FreshnessWindow) Age(observedAt time.Time) time.Duration {
+	return max(0, w.EffectiveNow().Sub(observedAt))
+}
+
+func (w FreshnessWindow) IsFutureSkewed(observedAt time.Time) bool {
+	return (!w.ReferenceNow.IsZero() && observedAt.After(w.ReferenceNow.Add(w.MaxClockSkew))) ||
+		(!w.IngestNow.IsZero() && observedAt.After(w.IngestNow.Add(w.MaxClockSkew)))
+}
+
+func (w FreshnessWindow) IsFresh(observedAt time.Time) bool {
+	return !w.ReferenceNow.IsZero() && !w.IngestNow.IsZero() && !observedAt.IsZero() &&
+		w.MaxAge > 0 && w.MaxClockSkew >= 0 && !w.IsFutureSkewed(observedAt) && w.Age(observedAt) <= w.MaxAge
+}
+
+func (w FreshnessWindow) ValidateTimestamp(observedAt time.Time) (fresh bool, reason string) {
+	if !w.IsFresh(observedAt) {
+		return false, ObservationReasonStale
+	}
+	return true, ""
+}
+
+type EvidenceAuthority struct {
+	Collector     string
+	Authoritative bool
+	Fresh         bool
+	Carried       bool
+	Truncated     bool
+	Status        string
+	Reason        string
+	SchemaVersion int
+	Capabilities  []string
+}
+
+func (a EvidenceAuthority) HasCapability(cap string) bool {
+	return ValidCapabilityToken(cap) && slices.Contains(a.Capabilities, cap)
+}
+
+func (a EvidenceAuthority) IsTrustworthy() bool {
+	return a.Collector != "" && a.Authoritative && a.Fresh && !a.Carried && !a.Truncated &&
+		a.Status == CollectorStatusComplete && a.Reason == ""
+}
+
+// The window supplies both clocks; authority options may further restrict its time limits.
+func EvaluateEvidenceAuthority(facts SnapshotFacts, collector string, window FreshnessWindow, opts CollectorAuthorityOptions) EvidenceAuthority {
+	rep, found := facts.RawCollectorReport(collector)
+	a := EvidenceAuthority{
+		Collector: collector, Status: rep.Status, Truncated: rep.Truncated, SchemaVersion: rep.SchemaVersion,
+		Carried: opts.CarriedCollectors[collector] || rep.Observation.IsCarriedInventory(),
+	}
+	if !found || strings.TrimSpace(collector) == "" || !validCapabilityList(facts.AgentCapabilities) || !validCapabilityList(rep.Capabilities) {
+		a.Reason = ObservationReasonPartial
+		return a
+	}
+	a.Capabilities = slices.Concat(facts.AgentCapabilities, rep.Capabilities)
+	if opts.MaxFreshnessAge > 0 {
+		window.MaxAge = min(window.MaxAge, opts.MaxFreshnessAge)
+	}
+	if opts.MaxClockSkew > 0 {
+		window.MaxClockSkew = min(window.MaxClockSkew, opts.MaxClockSkew)
+	}
+	a.Fresh = !a.Carried && window.IsFresh(rep.CollectedAt) &&
+		(rep.StartedAt.IsZero() || (!rep.StartedAt.After(rep.CollectedAt) && window.IsFresh(rep.StartedAt)))
+	if obs := rep.Observation; obs != nil {
+		a.Fresh = a.Fresh && obs.ObservedAt != nil && window.IsFresh(*obs.ObservedAt)
+	}
+	switch {
+	case a.Carried:
+		a.Reason = ObservationReasonStale
+	case a.Truncated:
+		a.Reason = ObservationReasonTruncated
+	case rep.SchemaVersion < opts.RequireSchemaVer || facts.EvidenceSchemaVersion < opts.RequireSchemaVer:
+		a.Reason = ObservationReasonLegacyAgent
+	default:
+		opts.ReferenceNow = window.EffectiveNow()
+		opts.MaxFreshnessAge, opts.MaxClockSkew = window.MaxAge, window.MaxClockSkew
+		a.Authoritative, a.Reason = EvaluateCollectorAuthority(facts, collector, opts)
+		if a.Authoritative && !a.Fresh {
+			a.Authoritative, a.Reason = false, ObservationReasonStale
+		}
+	}
+	return a
 }
 
 func ValidObservationState(state string) bool {

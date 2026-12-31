@@ -187,12 +187,67 @@ func TestCollectNodePostureRejectsSymlinkEscape(t *testing.T) {
 	}
 }
 
+func rpmFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "pkgdb", "testdata", filepath.Base(name)+".bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestCollectNodePostureRPM(t *testing.T) {
+	for _, tc := range []struct{ path, distro, ecosystem string }{
+		{"var/lib/rpm/rpmdb.sqlite", "rocky", "Red Hat"},
+		{"usr/lib/sysimage/rpm/rpmdb.sqlite", "fedora", "Fedora"},
+		{"var/lib/rpm/Packages.db", "ol", "Oracle Linux"},
+		{"usr/lib/sysimage/rpm/Packages.db", "sles", "SUSE"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			root := t.TempDir()
+			writeHostTestFile(t, root, "etc/os-release", "ID="+tc.distro+"\nVERSION_ID=9\n")
+			writeHostTestFile(t, root, tc.path, string(rpmFixture(t, tc.path)))
+			facts := CollectNodePosture(context.Background(), Options{NodeName: "node-alpha", HostRoot: root})
+			report := facts.CollectorReports["packages"]
+			if report.Status != models.CollectorStatusComplete || !report.Authoritative || report.Truncated ||
+				facts.InventoryHash == "" || len(facts.Packages) != 2 {
+				t.Fatalf("report=%+v hash=%q packages=%+v", report, facts.InventoryHash, facts.Packages)
+			}
+			want := models.PackageInfo{Name: "OpenSSL-libs", Version: "1:3.0.7-24.el9", Arch: "x86_64", Manager: "rpm",
+				Ecosystem: tc.ecosystem, RPMDistroRefined: tc.ecosystem != "Red Hat"}
+			if facts.Packages[0] != want || facts.Packages[1].Version != "2026a-1" {
+				t.Fatalf("RPM packages=%+v, want first row %+v", facts.Packages, want)
+			}
+		})
+	}
+	t.Run("corrupt database", func(t *testing.T) {
+		root := t.TempDir()
+		writeHostTestFile(t, root, "var/lib/rpm/rpmdb.sqlite", "sqlite-bytes")
+		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-alpha", HostRoot: root})
+		report := facts.CollectorReports["packages"]
+		if report.Status != models.CollectorStatusPartial || report.Authoritative || report.Error == "" || len(facts.Packages) != 0 {
+			t.Fatalf("corrupt database report=%+v packages=%+v", report, facts.Packages)
+		}
+	})
+	t.Run("bounded database", func(t *testing.T) {
+		root := t.TempDir()
+		data := make([]byte, maxPackageListBytes+1)
+		copy(data, rpmFixture(t, "rpmdb.sqlite"))
+		writeHostTestFile(t, root, "var/lib/rpm/rpmdb.sqlite", string(data))
+		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-alpha", HostRoot: root})
+		report := facts.CollectorReports["packages"]
+		if report.Status != models.CollectorStatusPartial || report.Authoritative || !report.Truncated || len(facts.Packages) != 2 {
+			t.Fatalf("bounded database report=%+v packages=%+v", report, facts.Packages)
+		}
+	})
+}
+
 func TestCollectNodePosturePackageDatabaseModes(t *testing.T) {
 	t.Parallel()
-	t.Run("rpm reports unsupported", func(t *testing.T) {
+	t.Run("legacy Berkeley DB reports unsupported", func(t *testing.T) {
 		root := t.TempDir()
 		writeHostTestFile(t, root, "etc/os-release", "ID=rocky\nVERSION_ID=\"9.4\"\n")
-		writeHostTestFile(t, root, "var/lib/rpm/rpmdb.sqlite", "sqlite-bytes")
+		writeHostTestFile(t, root, "var/lib/rpm/Packages", "\x61\x15\x06\x00")
 		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-alpha", HostRoot: root, Mode: models.SnapshotModeFull})
 		report := facts.CollectorReports["packages"]
 		if report.Status != models.CollectorStatusUnsupported || report.Authoritative {
@@ -395,18 +450,18 @@ func TestCollectNodePosturePackageBounds(t *testing.T) {
 	for i := range wide {
 		wide[i] = models.PackageInfo{Name: strings.Repeat("a", 6000), Version: "1.0", Ecosystem: "Debian", Manager: "dpkg"}
 	}
-	budget := nodePackageBudget{total: 2}
+	collector := newNodePackageCollector("", "")
 	for _, pkg := range wide {
-		budget.add(pkg)
+		collector.add(pkg)
 	}
-	if !budget.capped || len(budget.packages) == 0 || len(budget.packages) >= len(wide) {
-		t.Fatalf("byte bound capped=%v len=%d, want partial subset", budget.capped, len(budget.packages))
+	if !collector.budget.Capped() || len(collector.packages) == 0 || len(collector.packages) >= len(wide) {
+		t.Fatalf("byte bound capped=%v len=%d, want partial subset", collector.budget.Capped(), len(collector.packages))
 	}
 
-	oversized := nodePackageBudget{total: 2}
+	oversized := newNodePackageCollector("", "")
 	oversized.add(models.PackageInfo{Name: strings.Repeat("a", maxNodePosturePackageBytes)})
-	if !oversized.capped || len(oversized.packages) != 0 {
-		t.Fatalf("first package exceeding limit capped=%v len=%d, want capped empty", oversized.capped, len(oversized.packages))
+	if !oversized.budget.Capped() || len(oversized.packages) != 0 {
+		t.Fatalf("first package exceeding limit capped=%v len=%d, want capped empty", oversized.budget.Capped(), len(oversized.packages))
 	}
 }
 

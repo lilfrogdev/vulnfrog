@@ -68,6 +68,142 @@ func hasEvidenceIssue(result EvidenceValidationResult, code string) bool {
 	return false
 }
 
+func TestFreshnessWindowClockBoundaries(t *testing.T) {
+	now := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	ingest := now.Add(-4 * time.Minute)
+	for _, w := range []FreshnessWindow{
+		NewFreshnessWindow(now, ingest, 0, -1),
+		NewFreshnessWindow(ingest, now, -1, 0),
+	} {
+		if w.MaxAge != DefaultMaxFreshnessAge || w.MaxClockSkew != DefaultMaxClockSkew || w.EffectiveNow() != now || w.Age(ingest) != 4*time.Minute {
+			t.Fatalf("unexpected window %+v, age=%s", w, w.Age(ingest))
+		}
+		for _, tc := range []struct {
+			at            time.Time
+			fresh, skewed bool
+		}{
+			{now.Add(-DefaultMaxFreshnessAge), true, false},
+			{now.Add(-DefaultMaxFreshnessAge - time.Nanosecond), false, false},
+			{ingest.Add(DefaultMaxClockSkew), true, false},
+			{ingest.Add(DefaultMaxClockSkew + time.Nanosecond), false, true},
+			{time.Time{}, false, false},
+		} {
+			fresh, reason := w.ValidateTimestamp(tc.at)
+			if fresh != tc.fresh || w.IsFresh(tc.at) != tc.fresh || w.IsFutureSkewed(tc.at) != tc.skewed || (reason == "") != fresh {
+				t.Fatalf("window=%+v at=%v: fresh=%t reason=%q skewed=%t", w, tc.at, fresh, reason, w.IsFutureSkewed(tc.at))
+			}
+		}
+	}
+	for _, w := range []FreshnessWindow{{}, NewFreshnessWindow(now, time.Time{}, 0, 0), NewFreshnessWindow(time.Time{}, now, 0, 0)} {
+		if w.IsFresh(now) {
+			t.Fatalf("missing clock accepted: %+v", w)
+		}
+	}
+	if w := NewFreshnessWindow(now, ingest, 2*time.Minute, time.Second); w.Age(now.Add(time.Minute)) != 0 {
+		t.Fatalf("future age = %s, want 0", w.Age(now.Add(time.Minute)))
+	}
+}
+
+func TestEvidenceAuthorityDualClockAndReportRequirements(t *testing.T) {
+	now := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	ingest := now.Add(-3 * time.Minute)
+	window := NewFreshnessWindow(now, ingest, 10*time.Minute, time.Minute)
+	opts := CollectorAuthorityOptions{RequireSchemaVer: CurrentEvidenceSchemaVersion, RequiredCapability: CapabilityProcessExeInspection}
+	valid := CollectorReport{
+		Status: CollectorStatusComplete, Authoritative: true, CoverageVersion: CurrentCoverageVersion,
+		SchemaVersion: CurrentEvidenceSchemaVersion, Capabilities: []string{CapabilityProcessExeInspection},
+		StartedAt: ingest.Add(-time.Minute), CollectedAt: ingest,
+		Observation: &Observation{State: ObservationStatePresent, ObservedAt: &ingest},
+	}
+	facts := SnapshotFacts{
+		EvidenceSchemaVersion: CurrentEvidenceSchemaVersion, AgentCapabilities: []string{CapabilityEvidenceCoverageV1},
+		CollectorReports: map[string]CollectorReport{"processes": valid},
+	}
+	eval := func() EvidenceAuthority { return EvaluateEvidenceAuthority(facts, "processes", window, opts) }
+	a := eval()
+	if !a.IsTrustworthy() || !a.HasCapability(CapabilityProcessExeInspection) || !a.HasCapability(CapabilityEvidenceCoverageV1) ||
+		a.HasCapability("") || a.HasCapability("other") || a.SchemaVersion != CurrentEvidenceSchemaVersion || a.Collector != "processes" {
+		t.Fatalf("complete authority: %+v", a)
+	}
+	if (EvidenceAuthority{}).IsTrustworthy() || EvaluateEvidenceAuthority(facts, "missing", window, opts).IsTrustworthy() ||
+		EvaluateEvidenceAuthority(facts, "processes", FreshnessWindow{}, opts).IsTrustworthy() {
+		t.Fatal("missing report or clocks established authority")
+	}
+	stale := now.Add(-11 * time.Minute)
+	for _, tc := range []struct {
+		name, reason string
+		change       func(*CollectorReport)
+	}{
+		{"stale at reference", ObservationReasonStale, func(r *CollectorReport) { r.StartedAt = stale }},
+		{"future at ingest", ObservationReasonStale, func(r *CollectorReport) { r.CollectedAt = now }},
+		{"missing collection time", ObservationReasonStale, func(r *CollectorReport) { r.CollectedAt = time.Time{} }},
+		{"inverted timestamps", ObservationReasonStale, func(r *CollectorReport) { r.StartedAt = ingest.Add(time.Second) }},
+		{"observation future at ingest", ObservationReasonStale, func(r *CollectorReport) { r.Observation.ObservedAt = &now }},
+		{"stale observation", ObservationReasonStale, func(r *CollectorReport) { r.Observation.ObservedAt = &stale }},
+		{"missing observation time", ObservationReasonStale, func(r *CollectorReport) { r.Observation.ObservedAt = nil }},
+		{"carried detail", ObservationReasonStale, func(r *CollectorReport) { r.Observation.Detail = CarriedInventoryDetailPrefix }},
+		{"unknown observation", ObservationReasonDenied, func(r *CollectorReport) {
+			r.Observation.State, r.Observation.Reason = ObservationStateUnknown, ObservationReasonDenied
+		}},
+		{"truncated", ObservationReasonTruncated, func(r *CollectorReport) { r.Truncated = true }},
+		{"incomplete", ObservationReasonPartial, func(r *CollectorReport) { r.Status = CollectorStatusPartial }},
+		{"not authoritative", ObservationReasonPartial, func(r *CollectorReport) { r.Authoritative = false }},
+		{"error", ObservationReasonPartial, func(r *CollectorReport) { r.Error = "unreadable" }},
+		{"missing coverage", ObservationReasonPartial, func(r *CollectorReport) { r.CoverageVersion = 0 }},
+		{"missing capability", ObservationReasonSkipped, func(r *CollectorReport) { r.Capabilities = nil }},
+		{"report below floor", ObservationReasonLegacyAgent, func(r *CollectorReport) { r.SchemaVersion-- }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep, obs := valid, *valid.Observation
+			rep.Observation = &obs
+			tc.change(&rep)
+			facts.CollectorReports["processes"] = rep
+			got := eval()
+			if got.IsTrustworthy() || got.Authoritative || got.Reason != tc.reason || got.Truncated != rep.Truncated ||
+				got.Carried != rep.Observation.IsCarriedInventory() || (tc.reason == ObservationReasonStale && got.Fresh) {
+				t.Fatalf("invalid report: %+v", got)
+			}
+		})
+	}
+	facts.CollectorReports["processes"] = valid
+	opts.CarriedCollectors = map[string]bool{"processes": true}
+	if got := eval(); !got.Carried || got.Fresh || got.IsTrustworthy() {
+		t.Fatalf("carried report: %+v", got)
+	}
+	opts.CarriedCollectors = nil
+	facts.EvidenceSchemaVersion--
+	if got := eval(); got.IsTrustworthy() || got.Reason != ObservationReasonLegacyAgent {
+		t.Fatalf("legacy snapshot: %+v", got)
+	}
+	facts.EvidenceSchemaVersion = CurrentEvidenceSchemaVersion
+	facts.CollectorReports["processes"] = func() CollectorReport {
+		rep := valid
+		rep.Capabilities = []string{"bad capability"}
+		return rep
+	}()
+	if got := eval(); got.IsTrustworthy() || got.Reason != ObservationReasonPartial || len(got.Capabilities) != 0 {
+		t.Fatalf("invalid capabilities: %+v", got)
+	}
+	facts.CollectorReports["processes"] = valid
+	opts.MaxFreshnessAge = 2 * time.Minute
+	if got := eval(); got.IsTrustworthy() || got.Reason != ObservationReasonStale {
+		t.Fatalf("tighter option max age: %+v", got)
+	}
+	opts.MaxFreshnessAge = 0
+	obsAt := ingest.Add(2 * time.Second)
+	repWithSkew := valid
+	repWithSkew.CollectedAt = obsAt
+	repWithSkew.Observation = &Observation{State: ObservationStatePresent, ObservedAt: &obsAt}
+	facts.CollectorReports["processes"] = repWithSkew
+	if got := eval(); !got.IsTrustworthy() {
+		t.Fatalf("skew within window: %+v", got)
+	}
+	opts.MaxClockSkew = time.Nanosecond
+	if got := eval(); got.IsTrustworthy() || got.Reason != ObservationReasonStale {
+		t.Fatalf("tighter option skew: %+v", got)
+	}
+}
+
 func TestCarriedInventoryCannotEstablishAuthority(t *testing.T) {
 	now := time.Now().UTC()
 	snap := validEvidenceSnapshot(now)

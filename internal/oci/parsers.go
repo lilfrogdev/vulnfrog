@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgdb"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgidentity"
 )
 
 type sourceKind int
@@ -138,57 +140,11 @@ func isPackageDBKind(kind sourceKind) bool {
 }
 
 func sanitizeText(s string, max int) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	s = b.String()
-	if max > 0 && len(s) > max {
-		s = s[:max]
-		for len(s) > 0 && !utf8.ValidString(s) {
-			s = s[:len(s)-1]
-		}
-	}
-	return strings.Clone(strings.TrimSpace(s))
+	return pkgdb.SanitizeText(s, max)
 }
 
 func parseOSRelease(data []byte) (string, string) {
-	distro := ""
-	version := ""
-	for rawLine := range strings.SplitSeq(string(data), "\n") {
-		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		if len(value) >= 2 && ((value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'')) {
-			value = value[1 : len(value)-1]
-			value = strings.NewReplacer(`\"`, `"`, `\\`, `\`, `\$`, `$`, "\\`", "`").Replace(value)
-		}
-		switch key {
-		case "ID":
-			distro = strings.ToLower(sanitizeText(strings.Clone(value), 64))
-		case "VERSION_ID":
-			version = sanitizeText(strings.Clone(value), 64)
-		}
-	}
-	return distro, version
-}
-
-type dpkgFields struct {
-	name, status, version, arch, source, origin, maintainer string
+	return pkgdb.ParseOSRelease(string(data))
 }
 
 func parseDpkgStatusFile(data []byte, location string) []ImagePackage {
@@ -197,126 +153,36 @@ func parseDpkgStatusFile(data []byte, location string) []ImagePackage {
 }
 
 func parseDpkgStatusFileBudget(data []byte, location string, remaining int) ([]ImagePackage, bool) {
-	budget := newPackageBudget(remaining)
+	if remaining <= 0 {
+		return nil, len(bytes.TrimSpace(data)) != 0
+	}
 	var out []ImagePackage
 	seen := map[string]struct{}{}
-	var current dpkgFields
-	seenStanza := false
-	stop := false
-	flush := func() {
-		if seenStanza {
-			if pkg, ok := dpkgPackageFromFields(current, location); ok {
-				key := pkg.Name + "\x00" + pkg.Version + "\x00" + pkg.Arch
-				if _, dup := seen[key]; !dup {
-					if !budget.take() {
-						stop = true
-					} else {
-						seen[key] = struct{}{}
-						out = append(out, pkg)
-					}
-				}
-			}
+	limited := pkgdb.WalkImageDpkgStatus(string(data), func(s pkgdb.DpkgStanza) bool {
+		name, version := sanitizeText(s.Name, 256), sanitizeText(s.Version, 256)
+		if name == "" || version == "" {
+			return true
 		}
-		current = dpkgFields{}
-		seenStanza = false
-	}
-	text := string(data)
-	for pos := 0; pos < len(text); {
-		if budget.remaining <= 0 {
-			if trimmedRemainder(text, pos) {
-				budget.limited = true
-			}
-			break
+		arch := sanitizeText(s.Arch, 64)
+		key := name + "\x00" + version + "\x00" + arch
+		if _, dup := seen[key]; dup {
+			return true
 		}
-		rawLine, next := nextTextLine(text, pos)
-		pos = next
-		line := strings.TrimRight(rawLine, "\r")
-		if strings.TrimSpace(line) == "" {
-			flush()
-			if stop {
-				break
-			}
-			continue
-		}
-		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
-			continue
-		}
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		key, value, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		seenStanza = true
-		switch strings.TrimSpace(key) {
-		case "Package":
-			current.name = strings.Clone(strings.TrimSpace(value))
-		case "Status":
-			current.status = strings.Clone(strings.TrimSpace(value))
-		case "Version":
-			current.version = strings.Clone(strings.TrimSpace(value))
-		case "Architecture":
-			current.arch = strings.Clone(strings.TrimSpace(value))
-		case "Source":
-			current.source = strings.Clone(strings.TrimSpace(value))
-		case "Origin":
-			current.origin = strings.Clone(strings.TrimSpace(value))
-		case "Maintainer":
-			current.maintainer = strings.Clone(strings.TrimSpace(value))
-		}
-	}
-	if !stop {
-		flush()
-	}
-	return out, budget.limited
-}
-
-func dpkgPackageFromFields(f dpkgFields, location string) (ImagePackage, bool) {
-	name := sanitizeText(f.name, 256)
-	version := sanitizeText(f.version, 256)
-	if name == "" || version == "" {
-		return ImagePackage{}, false
-	}
-	fields := strings.Fields(f.status)
-	if len(fields) < 3 {
-		return ImagePackage{}, false
-	}
-	if (fields[0] != "install" && fields[0] != "hold") || fields[1] != "ok" || fields[2] != "installed" {
-		return ImagePackage{}, false
-	}
-	arch := sanitizeText(f.arch, 64)
-	source := sanitizeText(f.source, 256)
-	if idx := strings.Index(source, " ("); idx >= 0 {
-		source = strings.TrimSpace(source[:idx])
-	}
-	origin := sanitizeText(f.origin, 128)
-	maintainer := strings.TrimSpace(f.maintainer)
-	ecosystem := "Debian"
-	pkgOrigin := origin
-	if vendor := models.ThirdPartyDebVendor(version, origin, maintainer); vendor != "" {
-		ecosystem = models.EcosystemThirdParty
-		if vendor != models.EcosystemThirdParty {
+		seen[key] = struct{}{}
+		source, _, _ := strings.Cut(sanitizeText(s.Source, 256), " (")
+		origin := sanitizeText(s.Origin, 128)
+		ecosystem, vendor, _ := pkgidentity.InferDebEcosystem(version, origin, s.Maintainer, "Debian")
+		pkgOrigin := origin
+		if ecosystem == models.EcosystemThirdParty && vendor != models.EcosystemThirdParty {
 			pkgOrigin = sanitizeText(vendor, 128)
 		}
-	} else {
-		lowerOrigin := strings.ToLower(origin)
-		lowerVersion := strings.ToLower(version)
-		lowerMaintainer := strings.ToLower(maintainer)
-		if strings.HasPrefix(lowerOrigin, "ubuntu") || strings.Contains(lowerVersion, "ubuntu") || strings.Contains(lowerMaintainer, "ubuntu") {
-			ecosystem = "Ubuntu"
-		}
-	}
-	return ImagePackage{
-		Name:      name,
-		Version:   version,
-		Arch:      arch,
-		Ecosystem: ecosystem,
-		Manager:   "dpkg",
-		Source:    source,
-		Origin:    pkgOrigin,
-		Location:  location,
-	}, true
+		out = append(out, ImagePackage{
+			Name: name, Version: version, Arch: arch, Ecosystem: ecosystem, Manager: "dpkg",
+			Source: strings.TrimSpace(source), Origin: pkgOrigin, Location: location,
+		})
+		return len(out) < remaining
+	})
+	return out, limited
 }
 
 func parseApkInstalled(data []byte, location string) []ImagePackage {
@@ -325,81 +191,28 @@ func parseApkInstalled(data []byte, location string) []ImagePackage {
 }
 
 func parseApkInstalledBudget(data []byte, location string, remaining int) ([]ImagePackage, bool) {
-	budget := newPackageBudget(remaining)
+	if remaining <= 0 {
+		return nil, len(bytes.TrimSpace(data)) != 0
+	}
 	var out []ImagePackage
 	seen := map[string]struct{}{}
-	var name, version, arch, origin string
-	seenStanza := false
-	stop := false
-	flush := func() {
-		if seenStanza {
-			n := sanitizeText(name, 256)
-			v := sanitizeText(version, 256)
-			if n != "" && v != "" {
-				key := n + "\x00" + v + "\x00" + arch
-				if _, dup := seen[key]; !dup {
-					if !budget.take() {
-						stop = true
-					} else {
-						seen[key] = struct{}{}
-						out = append(out, ImagePackage{
-							Name:      n,
-							Version:   v,
-							Arch:      sanitizeText(arch, 64),
-							Ecosystem: "Alpine",
-							Manager:   "apk",
-							Origin:    sanitizeText(origin, 128),
-							Location:  location,
-						})
-					}
-				}
-			}
+	limited := pkgdb.WalkImageApkInstalled(string(data), func(s pkgdb.ApkStanza) bool {
+		name, version := sanitizeText(s.Name, 256), sanitizeText(s.Version, 256)
+		if name == "" || version == "" {
+			return true
 		}
-		name, version, arch, origin = "", "", "", ""
-		seenStanza = false
-	}
-	text := string(data)
-	for pos := 0; pos < len(text); {
-		if budget.remaining <= 0 {
-			if trimmedRemainder(text, pos) {
-				budget.limited = true
-			}
-			break
+		key := name + "\x00" + version + "\x00" + s.Arch
+		if _, dup := seen[key]; dup {
+			return true
 		}
-		rawLine, next := nextTextLine(text, pos)
-		pos = next
-		line := strings.TrimRight(rawLine, "\r")
-		if strings.TrimSpace(line) == "" {
-			flush()
-			if stop {
-				break
-			}
-			continue
-		}
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		if len(line) < 2 || line[1] != ':' {
-			seenStanza = true
-			continue
-		}
-		seenStanza = true
-		value := strings.TrimSpace(line[2:])
-		switch line[0] {
-		case 'P':
-			name = strings.Clone(value)
-		case 'V':
-			version = strings.Clone(value)
-		case 'A':
-			arch = strings.Clone(value)
-		case 'o':
-			origin = strings.Clone(value)
-		}
-	}
-	if !stop {
-		flush()
-	}
-	return out, budget.limited
+		seen[key] = struct{}{}
+		out = append(out, ImagePackage{
+			Name: name, Version: version, Arch: sanitizeText(s.Arch, 64), Ecosystem: "Alpine",
+			Manager: "apk", Origin: sanitizeText(s.Origin, 128), Location: location,
+		})
+		return len(out) < remaining
+	})
+	return out, limited
 }
 
 func parseGoMod(data []byte, location string) []ImagePackage {

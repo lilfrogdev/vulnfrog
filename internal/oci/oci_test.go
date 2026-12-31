@@ -30,6 +30,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgdb"
 )
 
 type tarEntry struct {
@@ -1893,6 +1894,27 @@ func TestParseVEXBounds(t *testing.T) {
 	}
 }
 
+func TestImagePackageStanzaCompatibility(t *testing.T) {
+	dpkg := "Package: old\nPackage: foo\nStatus: hold ok installed extra\nVersion: 2\nSource: foo-src (2)\nextra\n\n"
+	apk := "P:old\nP:foo\nV:2\no:foo-src\nextra\n\n"
+	for _, tc := range []struct {
+		raw   string
+		parse func([]byte, string, int) ([]ImagePackage, bool)
+	}{
+		{dpkg, parseDpkgStatusFileBudget},
+		{apk, parseApkInstalledBudget},
+	} {
+		rows, limited := tc.parse([]byte(tc.raw+tc.raw), "/db", 2)
+		if limited || len(rows) != 1 || rows[0].Name != "foo" || rows[0].Version != "2" ||
+			(rows[0].Source != "foo-src" && rows[0].Origin != "foo-src") {
+			t.Fatalf("image rows=%+v limited=%t", rows, limited)
+		}
+		if _, limited := tc.parse([]byte(tc.raw+"# unconsumed"), "/db", 1); !limited {
+			t.Fatal("nonblank input after the last allowed row went unreported")
+		}
+	}
+}
+
 func TestParsersDpkgApkGoModPackageLockRequirementsMetadata(t *testing.T) {
 	dpkg := []byte("Package: ubuntu-good\nStatus: install ok installed\nVersion: 1.0-1ubuntu1\nArchitecture: amd64\nOrigin: Ubuntu\n\n" +
 		"Package: docker-thirdparty\nStatus: install ok installed\nVersion: 5:24.0.7-1~ubuntu.22.04~jammy\nArchitecture: amd64\nOrigin: Docker\nMaintainer: Docker <support@docker.com>\n\n" +
@@ -2110,7 +2132,7 @@ func compileGoTestBinary() ([]byte, error) {
 	outPath := filepath.Join(dir, "goapp")
 	cmd := exec.Command("go", "build", "-o", outPath, ".")
 	cmd.Dir = appDir
-	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off", "GOSUMDB=off")
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off", "GOSUMDB=off")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("go build: %v: %s", err, string(output))
 	}
@@ -3505,27 +3527,18 @@ func TestPrevalidateELFRejectsUnsafeSections(t *testing.T) {
 }
 
 func TestRPMSQLiteStrictBoundsAndWarnings(t *testing.T) {
-	overColumns := make([]byte, 1+maxSQLiteColumns+1)
-	overColumns[0] = byte(len(overColumns))
-	for i := 1; i < len(overColumns); i++ {
-		overColumns[i] = 8
-	}
-	if _, err := parseSQLiteRecord(overColumns); err == nil || !strings.Contains(err.Error(), "column") {
-		t.Fatalf("excessive column count error = %v", err)
-	}
-
 	validHeader := buildRPMHeaderForTest(t, "openssl", "3.0.7", "1", "", "x86_64")
-	if _, ok := parseRPMHeader(validHeader); !ok {
+	if _, ok := pkgdb.ParseRPMHeader(validHeader); !ok {
 		t.Fatal("valid RPM header rejected")
 	}
 	unterminated := append([]byte(nil), validHeader...)
 	unterminated[len(unterminated)-1] = 'x'
-	if _, ok := parseRPMHeader(unterminated); ok {
+	if _, ok := pkgdb.ParseRPMHeader(unterminated); ok {
 		t.Fatal("unterminated RPM string tag accepted")
 	}
 	badExtent := append([]byte(nil), validHeader...)
 	binary.BigEndian.PutUint32(badExtent[8+12:8+16], 1<<20)
-	if _, ok := parseRPMHeader(badExtent); ok {
+	if _, ok := pkgdb.ParseRPMHeader(badExtent); ok {
 		t.Fatal("out-of-bounds RPM field extent accepted")
 	}
 
@@ -3539,138 +3552,14 @@ func TestRPMSQLiteStrictBoundsAndWarnings(t *testing.T) {
 	if !partial || len(warnings) == 0 {
 		t.Fatalf("malformed header row should warn and be partial: partial=%v warnings=%v", partial, warnings)
 	}
-
-	const pageSize = 512
-	totalPages := maxVisitedPages + 8
-	data := make([]byte, totalPages*pageSize)
-	for p := 1; p <= totalPages; p++ {
-		off := (p - 1) * pageSize
-		next := uint32(p + 1)
-		if p == totalPages {
-			next = 0
-		}
-		binary.BigEndian.PutUint32(data[off:off+4], next)
-	}
-	r := &sqliteReader{
-		data:       data,
-		pageSize:   pageSize,
-		usableSize: pageSize,
-		maxPage:    uint32(totalPages),
-		visited:    map[uint32]struct{}{},
-	}
-	payloadSize := uint64(5000*(pageSize-4) + 100)
-	if payloadSize > maxSQLiteRecordBytes {
-		t.Fatal("test overflow payload exceeds record cap")
-	}
-	page := make([]byte, pageSize)
-	cellPtr := 8
-	header := encodeVarint(payloadSize)
-	copy(page[cellPtr:], header)
-	cellPtr += len(header)
-	page[cellPtr] = 1
-	cellPtr++
-	maxLocal := r.usableSize - 35
-	minLocal := ((r.usableSize - 12) * 32 / 255) - 23
-	local := int(payloadSize)
-	if local > maxLocal {
-		k := minLocal + int((payloadSize-uint64(minLocal))%uint64(r.usableSize-4))
-		if k <= maxLocal {
-			local = k
-		} else {
-			local = minLocal
-		}
-	}
-	binary.BigEndian.PutUint32(page[cellPtr+local:cellPtr+local+4], 1)
-	if _, err := r.readTableCell(page, 8); !errors.Is(err, errSQLiteOverflowLimit) {
-		t.Fatalf("overflow budget error = %v, want overflow limit", err)
-	}
 }
 
-func TestRPMSQLiteOverflowChainAndSchemaColumnCaps(t *testing.T) {
-	buildOverflowCell := func(chunks int) (*sqliteReader, []byte) {
-		t.Helper()
-		const pageSize = 512
-		totalPages := chunks
-		data := make([]byte, totalPages*pageSize)
-		for p := 1; p <= totalPages; p++ {
-			off := (p - 1) * pageSize
-			next := uint32(p + 1)
-			if p == totalPages {
-				next = 0
-			}
-			binary.BigEndian.PutUint32(data[off:off+4], next)
-		}
-		r := &sqliteReader{
-			data:       data,
-			pageSize:   pageSize,
-			usableSize: pageSize,
-			maxPage:    uint32(totalPages),
-			visited:    map[uint32]struct{}{},
-		}
-		payloadSize := uint64(39 + chunks*(pageSize-4))
-		page := make([]byte, pageSize)
-		cellPtr := 8
-		header := encodeVarint(payloadSize)
-		copy(page[cellPtr:], header)
-		cellPtr += len(header)
-		page[cellPtr] = 1
-		cellPtr++
-		maxLocal := r.usableSize - 35
-		minLocal := ((r.usableSize - 12) * 32 / 255) - 23
-		local := int(payloadSize)
-		if local > maxLocal {
-			k := minLocal + int((payloadSize-uint64(minLocal))%uint64(r.usableSize-4))
-			if k <= maxLocal {
-				local = k
-			} else {
-				local = minLocal
-			}
-		}
-		binary.BigEndian.PutUint32(page[cellPtr+local:cellPtr+local+4], 1)
-		return r, page
+func TestRPMSQLiteSchemaWarnings(t *testing.T) {
+	var columns strings.Builder
+	for i := range 63 {
+		fmt.Fprintf(&columns, "c%d TEXT,", i)
 	}
-
-	r, page := buildOverflowCell(maxSQLiteOverflowPages)
-	payload, err := r.readTableCell(page, 8)
-	if err != nil {
-		t.Fatalf("overflow chain at limit rejected: %v", err)
-	}
-	wantLen := 39 + maxSQLiteOverflowPages*(512-4)
-	if len(payload) != wantLen {
-		t.Fatalf("overflow payload length = %d, want %d", len(payload), wantLen)
-	}
-	r, page = buildOverflowCell(maxSQLiteOverflowPages + 1)
-	if _, err := r.readTableCell(page, 8); !errors.Is(err, errSQLiteOverflowLimit) {
-		t.Fatalf("overflow chain beyond limit error = %v, want overflow limit", err)
-	}
-
-	makeSchema := func(cols, blobAt int) string {
-		parts := make([]string, cols)
-		for i := range parts {
-			if i == blobAt {
-				parts[i] = "blob BLOB"
-			} else {
-				parts[i] = fmt.Sprintf("c%d TEXT", i)
-			}
-		}
-		return "CREATE TABLE Packages (" + strings.Join(parts, ", ") + ")"
-	}
-	if got, err := findSQLiteBlobColumn(makeSchema(maxSQLiteColumns, maxSQLiteColumns-1)); err != nil || got != maxSQLiteColumns-1 {
-		t.Fatalf("schema at column limit blob index = %d err=%v, want %d", got, err, maxSQLiteColumns-1)
-	}
-	if _, err := findSQLiteBlobColumn(makeSchema(maxSQLiteColumns+1, 0)); !errors.Is(err, errSQLiteSchemaLimit) {
-		t.Fatalf("over-column schema error = %v, want errSQLiteSchemaLimit", err)
-	}
-	if _, err := findSQLiteBlobColumn(makeSchema(maxSQLiteColumns+1, maxSQLiteColumns)); !errors.Is(err, errSQLiteSchemaLimit) {
-		t.Fatalf("over-column schema trailing blob error = %v, want errSQLiteSchemaLimit", err)
-	}
-	if got, err := findSQLiteBlobColumn("CREATE TABLE Packages (a DECIMAL(10,2), blob BLOB)"); err != nil || got != 1 {
-		t.Fatalf("nested type comma blob index = %d err=%v, want 1", got, err)
-	}
-	if _, err := findSQLiteBlobColumn("CREATE TABLE Packages"); !errors.Is(err, errSQLiteSchemaMalformed) {
-		t.Fatalf("malformed schema error = %v, want errSQLiteSchemaMalformed", err)
-	}
-	overSchema := makeSchema(maxSQLiteColumns+1, maxSQLiteColumns-1)
+	overSchema := "CREATE TABLE Packages (" + columns.String() + "blob BLOB, b TEXT)"
 	rpmHeader := buildRPMHeaderForTest(t, "openssl", "3.0.7", "1", "", "x86_64")
 	overDB := buildTestSQLiteDBWithSchema(t, overSchema, rpmHeader)
 	_, partial, warnings := parseRPMDatabase("/var/lib/rpm/rpmdb.sqlite", overDB)
@@ -3836,7 +3725,7 @@ func TestSanitizeLabelsScrubsOriginalKeyAndDeterministic(t *testing.T) {
 	}
 }
 
-func TestFinalPolishGenericRPMVEXAndEmptySQLiteSchema(t *testing.T) {
+func TestFinalPolishGenericRPMVEX(t *testing.T) {
 	if got := osvEcosystemName("RPM"); got != "" {
 		t.Fatalf("osvEcosystemName(\"RPM\") = %q, want empty", got)
 	}
@@ -3845,12 +3734,6 @@ func TestFinalPolishGenericRPMVEXAndEmptySQLiteSchema(t *testing.T) {
 	}
 	if productMatchesPURL("pkg:rpm/fedora/redhat/openssl@1.1", ImagePackage{Name: "openssl", Version: "1.1", Ecosystem: "Fedora"}) {
 		t.Fatal("ambiguous multi-family RPM namespace must not match")
-	}
-	if _, err := findSQLiteBlobColumn("CREATE TABLE Packages ()"); !errors.Is(err, errSQLiteSchemaMalformed) {
-		t.Fatalf("empty schema err = %v, want errSQLiteSchemaMalformed", err)
-	}
-	if _, err := findSQLiteBlobColumn("CREATE TABLE Packages (hnum INTEGER, , blob BLOB)"); !errors.Is(err, errSQLiteSchemaMalformed) {
-		t.Fatalf("blank column schema err = %v, want errSQLiteSchemaMalformed", err)
 	}
 	rep, err := EvaluatePackages(context.Background(), ImageMetadata{Reference: "example/rpm:1"}, []ImagePackage{{
 		Name:      "openssl",

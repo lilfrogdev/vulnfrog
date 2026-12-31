@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
@@ -40,6 +42,85 @@ func fwTestStatuses(t *testing.T, entries []models.AttackSurfaceEntry) map[int]s
 		statuses[entry.Port] = entry.FirewallStatus
 	}
 	return statuses
+}
+
+func TestFirewallIndexConcurrentStatusAndReachability(t *testing.T) {
+	posture := collectors.ParseIPTablesSave(`-P INPUT DROP
+-P OUTPUT ACCEPT
+-A INPUT -p tcp --dport 22 -j ACCEPT
+-A INPUT -p tcp --dport 443 -j ACCEPT
+-A INPUT -j REJECT --reject-with icmp-host-prohibited
+`)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	collected := now.Add(-time.Minute)
+	reports := map[string]models.CollectorReport{}
+	for _, name := range []string{"loaded_libraries", "packages", "ports", "firewall"} {
+		reports[name] = models.CollectorReport{
+			Status: models.CollectorStatusComplete, Authoritative: true,
+			CoverageVersion: models.CurrentCoverageVersion, CollectedAt: collected,
+		}
+	}
+	sockets := []models.ListeningSocket{
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, PID: 100, Process: "sshd", Public: true},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, PID: 100, Process: "nginx", Public: true},
+		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 80, PID: 100, Process: "nginx", Public: true},
+		{Protocol: "tcp", BindAddress: "::", Port: 8080, PID: 100, Process: "nginx", Public: true},
+	}
+	facts := models.SnapshotFacts{
+		Host:     models.HostMetadata{Hostname: "web1"},
+		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.13", Arch: "amd64"}},
+		LoadedLibraries: []models.LoadedLibrary{{
+			PID: 100, ProcessStart: 1, SONAME: "libssl.so.3", PackageName: "openssl",
+			Version: "3.0.13", Architecture: "amd64", Provenance: "dpkg_owner", Device: "8:1",
+		}},
+		Ports:            sockets,
+		Firewall:         posture,
+		CollectorReports: reports,
+	}
+	snap := &models.Snapshot{ID: "snap_concurrent_fw", CreatedAt: now, CollectedAt: collected, Facts: facts}
+	fwIdx := newFirewallIndex(posture)
+	idx := newReachabilityIndexWithFirewall(facts, fwIdx)
+	want := map[int]string{
+		22:   FirewallStatusExposed,
+		443:  FirewallStatusExposed,
+		80:   FirewallStatusBlocked,
+		8080: FirewallStatusBlocked,
+	}
+	const workers = 8
+	const iterations = 40
+	errs := make(chan string, workers*2)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				for _, socket := range sockets {
+					if got := fwIdx.status(socket); got != want[socket.Port] {
+						errs <- fmt.Sprintf("fwIdx port %d status = %q, want %q", socket.Port, got, want[socket.Port])
+						return
+					}
+					if got := idx.fwIdx.status(socket); got != want[socket.Port] {
+						errs <- fmt.Sprintf("reachability fwIdx port %d status = %q, want %q", socket.Port, got, want[socket.Port])
+						return
+					}
+				}
+				decision := EvaluateReachability(ReachabilityRequest{
+					Snapshot: snap, Index: idx, PackageName: "openssl", PackageVersion: "3.0.13",
+					Architecture: "amd64", Now: now.Add(time.Minute),
+				})
+				if decision.State != models.Reachable || decision.HighestStage != models.ReachabilityStageExposed {
+					errs <- fmt.Sprintf("reachability decision = state %q stage %q", decision.State, decision.HighestStage)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Error(msg)
+	}
 }
 
 func TestOracleIPTablesCatchAllBlocksExposure(t *testing.T) {

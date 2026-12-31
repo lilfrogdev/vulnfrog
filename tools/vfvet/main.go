@@ -1,15 +1,15 @@
-//go:build ignore
-
 package main
 
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,6 +42,7 @@ var checkOrder = []string{
 	"vf-secret-leak",
 	"vf-typography-dash",
 	"vf-gate1-surface",
+	"vf-layer-dag",
 }
 
 var checkImpls = map[string]checkFunc{
@@ -53,6 +54,7 @@ var checkImpls = map[string]checkFunc{
 	"vf-secret-leak":          checkSecretLeak,
 	"vf-typography-dash":      checkTypography,
 	"vf-gate1-surface":        checkGate1Surface,
+	"vf-layer-dag":            checkLayerDAG,
 }
 
 func main() {
@@ -1094,6 +1096,171 @@ func checkStorageBoundary(root string, _ bool) ([]finding, error) {
 		return nil
 	})
 	return findings, err
+}
+
+type layerPkg struct {
+	Path    string
+	Imports []string
+}
+
+const moduleImportPrefix = "github.com/lilfrogdev/vulnfrog/"
+
+var layerDAGLayers = map[string]int{
+	"internal/id":                0,
+	"internal/version":           0,
+	"internal/govhash":           0,
+	"internal/keylock":           0,
+	"internal/keymaterial":       0,
+	"internal/netutil":           0,
+	"internal/secret":            0,
+	"internal/pkgversion":        0,
+	"internal/purl":              0,
+	"internal/models":            0,
+	"internal/pkgdb":             0,
+	"internal/proof":             0,
+	"internal/releaseverify":     0,
+	"internal/metrics":           0,
+	"internal/testdb":            0,
+	"internal/config":            1,
+	"internal/pkgidentity":       1,
+	"internal/extension":         1,
+	"internal/api/apitypes":      1,
+	"internal/notification":      1,
+	"internal/kernelposture":     1,
+	"internal/collectors":        2,
+	"internal/ebpf":              2,
+	"internal/analyzer":          2,
+	"internal/analyzer/baseline": 2,
+	"internal/oci":               2,
+	"internal/k8s":               2,
+	"internal/vex":               2,
+	"internal/externalscan":      2,
+	"internal/compliance":        2,
+	"internal/detection":         2,
+	"internal/ingest":            2,
+	"internal/cases":             2,
+	"internal/audit":             2,
+	"internal/auth":              2,
+	"internal/auth/saml":         2,
+	"internal/auth/scim":         2,
+	"internal/store":             2,
+	"internal/store/sqlite":      2,
+	"internal/logstore":          2,
+	"internal/export":            2,
+	"internal/export/ocsf":       2,
+	"internal/alerts":            2,
+	"internal/ticketing":         2,
+	"internal/wakeups":           2,
+	"internal/migrate/wazuh":     2,
+	"internal/service":           3,
+	"internal/api":               3,
+	"internal/mcp":               3,
+	"internal/client":            3,
+	"cmd/vulnfrog":               4,
+	"cmd/agent":                  4,
+	"cmd/vulnfrog-migrate":       4,
+}
+
+var layerDAGRatchet = map[string]bool{
+	"internal/config -> internal/ebpf": true,
+}
+
+func layerDAGEdgeKey(from, to string) string {
+	return from + " -> " + to
+}
+
+func checkLayerDAGGraph(pkgs []layerPkg) []finding {
+	var findings []finding
+	reported := map[string]bool{}
+	for _, pkg := range pkgs {
+		if _, ok := layerDAGLayers[pkg.Path]; ok || reported[pkg.Path] {
+			continue
+		}
+		reported[pkg.Path] = true
+		findings = append(findings, finding{
+			Path:    pkg.Path,
+			Message: fmt.Sprintf("unclassified package %s must be assigned an explicit layer in layerDAGLayers", pkg.Path),
+		})
+	}
+	for _, pkg := range pkgs {
+		impLayer, ok := layerDAGLayers[pkg.Path]
+		if !ok {
+			continue
+		}
+		imports := append([]string(nil), pkg.Imports...)
+		sort.Strings(imports)
+		for _, rawImp := range imports {
+			imp := strings.TrimPrefix(rawImp, moduleImportPrefix)
+			depLayer, ok := layerDAGLayers[imp]
+			if !ok {
+				if !reported[imp] {
+					reported[imp] = true
+					findings = append(findings, finding{
+						Path:    pkg.Path,
+						Message: fmt.Sprintf("unclassified imported package %s must be assigned an explicit layer in layerDAGLayers", imp),
+					})
+				}
+				continue
+			}
+			if impLayer >= depLayer {
+				continue
+			}
+			if layerDAGRatchet[layerDAGEdgeKey(pkg.Path, imp)] {
+				continue
+			}
+			findings = append(findings, finding{
+				Path:    pkg.Path,
+				Message: fmt.Sprintf("layer DAG violation: %s (L%d) imports %s (L%d), upward dependency is forbidden", pkg.Path, impLayer, imp, depLayer),
+			})
+		}
+	}
+	sort.Slice(findings, func(i, j int) bool {
+		if findings[i].Path != findings[j].Path {
+			return findings[i].Path < findings[j].Path
+		}
+		return findings[i].Message < findings[j].Message
+	})
+	return findings
+}
+
+type goListLayerPkg struct {
+	ImportPath string
+	Imports    []string
+}
+
+func checkLayerDAG(root string, skipDeps bool) ([]finding, error) {
+	if skipDeps {
+		return nil, nil
+	}
+	cmd := exec.Command("go", "list", "-json", "./internal/...", "./cmd/...")
+	cmd.Dir = root
+	cmd.Env = filteredEnv(os.Environ(), "CGO_ENABLED=0", "GOFIPS140=v1.0.0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("go list -json ./internal/... ./cmd/... failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	dec := json.NewDecoder(bytes.NewReader(out))
+	var pkgs []layerPkg
+	for {
+		var gp goListLayerPkg
+		if err := dec.Decode(&gp); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, fmt.Errorf("decode go list output: %w", err)
+		}
+		rel, ok := strings.CutPrefix(gp.ImportPath, moduleImportPrefix)
+		if !ok {
+			continue
+		}
+		var imports []string
+		for _, imp := range gp.Imports {
+			if r, ok := strings.CutPrefix(imp, moduleImportPrefix); ok {
+				imports = append(imports, r)
+			}
+		}
+		pkgs = append(pkgs, layerPkg{Path: rel, Imports: imports})
+	}
+	return checkLayerDAGGraph(pkgs), nil
 }
 
 var secretFieldPattern = regexp.MustCompile(`(?i)(passwordhash|signingsecret|privatekey|tokenhash|codehash|clientsecret)`)

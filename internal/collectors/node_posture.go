@@ -2,7 +2,6 @@ package collectors
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +13,9 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgdb"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgidentity"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -356,48 +358,25 @@ func collectNodePosturePackages(ctx context.Context, root *os.Root, distro, dist
 		return []models.PackageInfo{}, unavailable(fmt.Errorf("read host apk database: %w", err))
 	}
 
-	for _, rpmPath := range []string{
-		"var/lib/rpm",
-		"var/lib/rpm/Packages",
-		"var/lib/rpm/rpmdb.sqlite",
-		"usr/lib/sysimage/rpm",
-	} {
+	for _, rpmPath := range rpmDatabasePaths {
+		if err := ctx.Err(); err != nil {
+			return []models.PackageInfo{}, unavailable(err)
+		}
+		data, truncated, err := readNodeFile(root, rpmPath, limit)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return []models.PackageInfo{}, unavailable(fmt.Errorf("read host rpm database: %w", err))
+		}
+		return collectNodeRPMPackages(rpmPath, data, distro, distroVersion, truncated)
+	}
+	for _, rpmPath := range []string{"var/lib/rpm/Packages", "usr/lib/sysimage/rpm/Packages"} {
 		if _, err := root.Lstat(rpmPath); err == nil {
-			return []models.PackageInfo{}, unsupported(errors.New("live host rpm database decoding unsupported"))
+			return []models.PackageInfo{}, unsupported(errors.New("legacy Berkeley DB RPM database is unsupported"))
 		}
 	}
 	return []models.PackageInfo{}, unsupported(errors.New("no supported host package database found"))
-}
-
-type nodePackageBudget struct {
-	packages []models.PackageInfo
-	total    int
-	capped   bool
-}
-
-func (b *nodePackageBudget) add(pkg models.PackageInfo) {
-	if b.capped {
-		return
-	}
-	if len(b.packages) >= maxNodePosturePackages {
-		b.capped = true
-		return
-	}
-	raw, err := json.Marshal(pkg)
-	if err != nil {
-		b.capped = true
-		return
-	}
-	added := len(raw)
-	if len(b.packages) > 0 {
-		added++
-	}
-	if b.total+added > maxNodePosturePackageBytes {
-		b.capped = true
-		return
-	}
-	b.total += added
-	b.packages = append(b.packages, pkg)
 }
 
 func finalizeNodePosturePackages(packages []models.PackageInfo, capped, dbTruncated bool, dbMessage string) ([]models.PackageInfo, models.CollectorReport) {
@@ -420,42 +399,71 @@ func finalizeNodePosturePackages(packages []models.PackageInfo, capped, dbTrunca
 
 type nodePackageCollector struct {
 	ecosystem string
-	budget    nodePackageBudget
+	budget    pkgdb.Budget
+	packages  []models.PackageInfo
 }
 
 func newNodePackageCollector(distro, distroVersion string) nodePackageCollector {
 	return nodePackageCollector{
 		ecosystem: packageEcosystem(distro, distroVersion),
-		budget:    nodePackageBudget{total: 2},
+		budget:    pkgdb.NewBudget(maxNodePosturePackages, maxNodePosturePackageBytes),
+		packages:  []models.PackageInfo{},
 	}
 }
 
-func (c *nodePackageCollector) add(pkg models.PackageInfo) {
+func (c *nodePackageCollector) add(pkg models.PackageInfo) bool {
 	if c.ecosystem != "" && !models.IsThirdPartyDebPackage(pkg) {
 		pkg.Ecosystem = c.ecosystem
 	}
-	c.budget.add(pkg)
+	if !c.budget.Take(pkgdb.PackageInfoJSONLen(pkg)) {
+		return false
+	}
+	c.packages = append(c.packages, pkg)
+	return true
 }
 
 func (c *nodePackageCollector) finish(malformed, dbTruncated bool, dbMessage string) ([]models.PackageInfo, models.CollectorReport) {
-	packages := c.budget.packages
-	if packages == nil {
-		packages = []models.PackageInfo{}
-	}
 	if malformed {
-		return packages, models.CollectorReport{
+		return c.packages, models.CollectorReport{
 			Status:        models.CollectorStatusPartial,
 			Error:         "malformed package database",
 			Authoritative: false,
+			Truncated:     dbTruncated || c.budget.Capped(),
 		}
 	}
-	return finalizeNodePosturePackages(packages, c.budget.capped, dbTruncated, dbMessage)
+	return finalizeNodePosturePackages(c.packages, c.budget.Capped(), dbTruncated, dbMessage)
+}
+
+func collectNodeRPMPackages(path string, data []byte, distro, distroVersion string, truncated bool) ([]models.PackageInfo, models.CollectorReport) {
+	collector := newNodePackageCollector(distro, distroVersion)
+	if pkgversion.RPMDistribution(distro) == "" {
+		collector.ecosystem = "Red Hat"
+	}
+	partial, warnings := pkgdb.WalkRPMDatabaseLimit(path, data, maxNodePosturePackages, func(p pkgdb.RPMPackage) bool {
+		return collector.add(models.PackageInfo{
+			Name: p.Name, Version: p.Version, Arch: p.Arch, Manager: "rpm",
+			Ecosystem: "Red Hat", RPMDistroRefined: collector.ecosystem != "Red Hat",
+		})
+	})
+	capped := collector.budget.Capped() || (partial && len(collector.packages) == maxNodePosturePackages)
+	if partial && !capped && !truncated {
+		msg := "RPM database is partial or malformed"
+		if len(warnings) > 0 {
+			msg = warnings[0]
+		}
+		return collector.packages, models.CollectorReport{
+			Status:        models.CollectorStatusPartial,
+			Error:         truncateRunes(msg, 256),
+			Authoritative: false,
+		}
+	}
+	return finalizeNodePosturePackages(collector.packages, capped, truncated, "host rpm database truncated")
 }
 
 func collectNodeDpkgPackages(raw, distro, distroVersion string, dbTruncated bool, dbMessage string) ([]models.PackageInfo, models.CollectorReport) {
 	collector := newNodePackageCollector(distro, distroVersion)
-	malformed, _ := walkDpkgStatus(raw, func(stanza dpkgStanza) bool {
-		if collector.budget.capped {
+	malformed, _ := pkgdb.WalkDpkgStatus(raw, func(stanza pkgdb.DpkgStanza) bool {
+		if collector.budget.Capped() {
 			return true
 		}
 		collector.add(nodeDpkgPackageInfo(stanza))
@@ -466,14 +474,14 @@ func collectNodeDpkgPackages(raw, distro, distroVersion string, dbTruncated bool
 
 func collectNodeApkPackages(raw, distro, distroVersion string, dbTruncated bool, dbMessage string) ([]models.PackageInfo, models.CollectorReport) {
 	collector := newNodePackageCollector(distro, distroVersion)
-	malformed, _ := walkApkInstalled(raw, func(stanza apkStanza) bool {
-		if collector.budget.capped {
+	malformed, _ := pkgdb.WalkApkInstalled(raw, func(stanza pkgdb.ApkStanza) bool {
+		if collector.budget.Capped() {
 			return true
 		}
 		collector.add(models.PackageInfo{
-			Name:      stanza.name,
-			Version:   stanza.version,
-			Arch:      stanza.arch,
+			Name:      stanza.Name,
+			Version:   stanza.Version,
+			Arch:      stanza.Arch,
 			Ecosystem: "Alpine",
 			Manager:   "apk",
 		})
@@ -482,30 +490,16 @@ func collectNodeApkPackages(raw, distro, distroVersion string, dbTruncated bool,
 	return collector.finish(malformed, dbTruncated, dbMessage)
 }
 
-func nodeDpkgPackageInfo(stanza dpkgStanza) models.PackageInfo {
-	source := strings.TrimSpace(stanza.source)
-	if idx := strings.Index(source, " ("); idx >= 0 {
-		source = strings.TrimSpace(source[:idx])
-	}
-	pkg := models.PackageInfo{
-		Name:      stanza.name,
-		Version:   stanza.version,
-		Arch:      stanza.arch,
-		Ecosystem: "Debian",
+func nodeDpkgPackageInfo(stanza pkgdb.DpkgStanza) models.PackageInfo {
+	source, _, _ := strings.Cut(stanza.Source, " (")
+	ecosystem, origin, _ := pkgidentity.InferDebEcosystem(stanza.Version, stanza.Origin, stanza.Maintainer, "Debian")
+	return models.PackageInfo{
+		Name:      stanza.Name,
+		Version:   stanza.Version,
+		Arch:      stanza.Arch,
+		Ecosystem: ecosystem,
 		Manager:   "dpkg",
-		Source:    source,
+		Source:    strings.TrimSpace(source),
+		Origin:    origin,
 	}
-	originLower := strings.ToLower(strings.TrimSpace(stanza.origin))
-	maintLower := strings.ToLower(strings.TrimSpace(stanza.maintainer))
-	verLower := strings.ToLower(stanza.version)
-	if strings.HasPrefix(originLower, "ubuntu") || strings.Contains(verLower, "ubuntu") || strings.Contains(maintLower, "ubuntu") {
-		pkg.Ecosystem = "Ubuntu"
-	}
-	if vendor := models.ThirdPartyDebVendor(stanza.version, stanza.origin, stanza.maintainer); vendor != "" {
-		pkg.Ecosystem = models.EcosystemThirdParty
-		pkg.Origin = vendor
-	} else if stanza.origin != "" && models.ThirdPartyDebVendor(stanza.version, "", "") != "" {
-		pkg.Origin = stanza.origin
-	}
-	return pkg
 }

@@ -1,7 +1,6 @@
 package analyzer
 
 import (
-	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -212,6 +211,9 @@ func newFirewallIndex(f models.FirewallPosture) firewallIndex {
 		return firewallIndex{inactive: true}
 	}
 	idx := firewallIndex{defaultAllow: strings.EqualFold(strings.TrimSpace(f.DefaultInbound), "allow")}
+	if len(f.Rules) > 0 {
+		idx.rules = make([]indexedRule, 0, len(f.Rules))
+	}
 	isUFW := strings.EqualFold(strings.TrimSpace(f.Backend), "ufw")
 	hasV6Raw := false
 	for _, rule := range f.Rules {
@@ -848,7 +850,7 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 				candidate = svcIdx[si]
 				si++
 			}
-			finding := fIdx.active[candidate]
+			finding := fIdx.findings[fIdx.active[candidate]]
 			if finding.RuleID == RuleServiceNeedsRestart && (!canExposeStale || idx.socketIsContainerOwned(socket) ||
 				!staleFindingOwnsSocket(finding, effectiveSocket, facts.StaleLibraries) ||
 				!evidenceBool(finding.Evidence, "public_exposed") || status != FirewallStatusExposed) {
@@ -931,7 +933,8 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 }
 
 type surfaceFindingIndex struct {
-	active            []models.Finding
+	findings          []models.Finding
+	active            []int
 	byPort            map[int][]int
 	byZeroPortService map[string][]int
 }
@@ -948,21 +951,22 @@ func findingEffectivePort(finding models.Finding) int {
 
 func newSurfaceFindingIndex(findings []models.Finding) surfaceFindingIndex {
 	idx := surfaceFindingIndex{
-		active:            make([]models.Finding, 0, len(findings)),
+		findings:          findings,
+		active:            make([]int, 0, len(findings)),
 		byPort:            make(map[int][]int),
 		byZeroPortService: make(map[string][]int),
 	}
-	for _, finding := range findings {
+	for i, finding := range findings {
 		if finding.Status == models.FindingStatusResolved {
 			continue
 		}
-		i := len(idx.active)
-		idx.active = append(idx.active, finding)
+		activeIndex := len(idx.active)
+		idx.active = append(idx.active, i)
 		if port := findingEffectivePort(finding); port > 0 {
-			idx.byPort[port] = append(idx.byPort[port], i)
+			idx.byPort[port] = append(idx.byPort[port], activeIndex)
 		} else if finding.Service != "" {
 			key := strings.ToLower(finding.Service)
-			idx.byZeroPortService[key] = append(idx.byZeroPortService[key], i)
+			idx.byZeroPortService[key] = append(idx.byZeroPortService[key], activeIndex)
 		}
 	}
 	return idx
@@ -1155,7 +1159,7 @@ func surfaceSummary(socket models.ListeningSocket, status, containerName string,
 	service := strings.TrimSpace(socket.Process)
 	if service == "" {
 		if isSensitivePort(socket.Port) {
-			service = fmt.Sprintf("port-%d", socket.Port)
+			service = "port-" + strconv.Itoa(socket.Port)
 		} else if name := portServiceName(socket.Port); name != "" {
 			service = name
 		} else {
@@ -1178,9 +1182,19 @@ func surfaceSummary(socket models.ListeningSocket, status, containerName string,
 	case status == FirewallStatusBlocked:
 		state = "blocked by host firewall"
 	}
-	summary := fmt.Sprintf("%s/%d %s %s", normalizeProtocol(socket.Protocol), socket.Port, service, state)
+	var b strings.Builder
+	b.Grow(len(socket.Protocol) + len(service) + len(state) + len(containerName) + 32)
+	b.WriteString(normalizeProtocol(socket.Protocol))
+	b.WriteByte('/')
+	b.WriteString(strconv.Itoa(socket.Port))
+	b.WriteByte(' ')
+	b.WriteString(service)
+	b.WriteByte(' ')
+	b.WriteString(state)
 	if containerName != "" {
-		summary += fmt.Sprintf(" (container %s)", containerName)
+		b.WriteString(" (container ")
+		b.WriteString(containerName)
+		b.WriteByte(')')
 	}
-	return summary
+	return b.String()
 }
