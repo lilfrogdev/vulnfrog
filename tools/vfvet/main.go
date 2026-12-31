@@ -900,16 +900,22 @@ func checkAgentDeps(root string) []finding {
 				"CGO_ENABLED=0",
 				"GOFIPS140=v1.0.0",
 			)
-			out, err := cmd.CombinedOutput()
-			text := string(out)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
 			var pkgs []string
-			for _, line := range strings.Split(text, "\n") {
+			for _, line := range strings.Split(stdout.String(), "\n") {
 				line = strings.TrimSpace(line)
 				if line != "" {
 					pkgs = append(pkgs, line)
 				}
 			}
-			ch <- result{arch: arch, pkgs: pkgs, err: err, out: strings.TrimSpace(text)}
+			errText := strings.TrimSpace(stderr.String())
+			if errText == "" {
+				errText = strings.TrimSpace(stdout.String())
+			}
+			ch <- result{arch: arch, pkgs: pkgs, err: err, out: errText}
 		}(arch)
 	}
 	results := make([]result, 0, len(arches))
@@ -1238,11 +1244,17 @@ func checkLayerDAG(root string, skipDeps bool) ([]finding, error) {
 	cmd := exec.Command("go", "list", "-json", "./internal/...", "./cmd/...")
 	cmd.Dir = root
 	cmd.Env = filteredEnv(os.Environ(), "CGO_ENABLED=0", "GOFIPS140=v1.0.0")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("go list -json ./internal/... ./cmd/... failed: %w: %s", err, strings.TrimSpace(string(out)))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errText := strings.TrimSpace(stderr.String())
+		if errText == "" {
+			errText = strings.TrimSpace(stdout.String())
+		}
+		return nil, fmt.Errorf("go list -json ./internal/... ./cmd/... failed: %w: %s", err, errText)
 	}
-	dec := json.NewDecoder(bytes.NewReader(out))
+	dec := json.NewDecoder(&stdout)
 	var pkgs []layerPkg
 	for {
 		var gp goListLayerPkg
