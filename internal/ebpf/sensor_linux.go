@@ -453,8 +453,24 @@ func readOnlineCPUs(path string) ([]int, error) {
 	return cpus, nil
 }
 
-func parseOnlineCPUs(raw string) ([]int, error) {
+func parseCPUIndex(raw string) (int, error) {
 	const maxCPUIndex = 65535
+	if raw == "" {
+		return 0, fmt.Errorf("empty cpu index %q", raw)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, fmt.Errorf("invalid cpu index %q", raw)
+		}
+	}
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || v > maxCPUIndex {
+		return 0, fmt.Errorf("invalid cpu index %q", raw)
+	}
+	return int(v), nil
+}
+
+func parseOnlineCPUs(raw string) ([]int, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, errors.New("empty online cpu list")
@@ -466,9 +482,9 @@ func parseOnlineCPUs(raw string) ([]int, error) {
 			return nil, fmt.Errorf("empty cpu range element in %q", raw)
 		}
 		if loStr, hiStr, ok := strings.Cut(part, "-"); ok {
-			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
-			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
-			if err1 != nil || err2 != nil || lo < 0 || hi < lo || hi > maxCPUIndex {
+			lo, err1 := parseCPUIndex(loStr)
+			hi, err2 := parseCPUIndex(hiStr)
+			if err1 != nil || err2 != nil || hi < lo {
 				return nil, fmt.Errorf("invalid cpu range %q", part)
 			}
 			for cpu := lo; cpu <= hi; cpu++ {
@@ -476,9 +492,9 @@ func parseOnlineCPUs(raw string) ([]int, error) {
 			}
 			continue
 		}
-		cpu, err := strconv.Atoi(part)
-		if err != nil || cpu < 0 || cpu > maxCPUIndex {
-			return nil, fmt.Errorf("invalid cpu index %q", part)
+		cpu, err := parseCPUIndex(part)
+		if err != nil {
+			return nil, err
 		}
 		seen[cpu] = struct{}{}
 	}
