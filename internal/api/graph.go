@@ -253,6 +253,7 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		writeError(w, http.StatusInternalServerError, "unable to list hosts")
 		return
 	}
+	allHosts := hosts
 	hosts = filterHostsForGraph(hosts, hostFilter, tagFilter)
 	proj := auth.HostDetailProjectionFor(p)
 	filter := analyzer.AttackPathFilter{
@@ -261,13 +262,63 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		Severity: severity,
 		Limit:    limit,
 	}
+	var cloudSnaps []models.CloudPostureSnapshot
+	if proj.CanReadHost {
+		cloudSnaps, err = s.latestCloudSnapshotsAllProviders(ctx, p.WorkspaceID)
+		if err != nil {
+			mapEnterpriseStoreError(w, err, "unable to load cloud posture snapshots")
+			return
+		}
+	}
+	ambiguityHosts := allHosts
+	if proj.CanReadHost && len(cloudSnaps) > 0 && len(hosts) < len(allHosts) {
+		selected := make(map[string]struct{}, len(hosts))
+		for _, host := range hosts {
+			selected[host.ID] = struct{}{}
+		}
+		filteredOut := make([]models.Host, 0, len(allHosts)-len(hosts))
+		for _, host := range allHosts {
+			if _, ok := selected[host.ID]; !ok {
+				filteredOut = append(filteredOut, host)
+			}
+		}
+		filteredOutSnaps, err := s.latestSnapshots(ctx, p.WorkspaceID, filteredOut)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+			return
+		}
+		ambiguityHosts = make([]models.Host, 0, len(allHosts))
+		for _, host := range allHosts {
+			clone := host
+			if snap := filteredOutSnaps[host.ID]; snap != nil && len(snap.Facts.Host.IPs) > 0 {
+				merged := make([]string, 0, len(host.IPs)+len(snap.Facts.Host.IPs))
+				merged = append(merged, host.IPs...)
+				merged = append(merged, snap.Facts.Host.IPs...)
+				clone.IPs = merged
+			}
+			ambiguityHosts = append(ambiguityHosts, clone)
+		}
+	}
 	if len(hosts) == 0 {
 		if err := s.enrichFindingsForWorkspace(ctx, p.WorkspaceID, nil); err != nil {
 			writeError(w, http.StatusInternalServerError, "unable to load policy")
 			return
 		}
 		response := analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions())
-		if projected := auth.ProjectAttackPathsResponse(&response, proj); projected != nil {
+		if len(cloudSnaps) > 0 {
+			cloudPaths, err := s.graphCloudAttackPaths(ctx, p.WorkspaceID, cloudSnaps, nil, ambiguityHosts, hostFilter, tagFilter, severity)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "unable to load cloud posture snapshots")
+				return
+			}
+			mergeCloudAttackPaths(&response, cloudPaths)
+			if projected := auth.ProjectAttackPathsResponse(&response, proj); projected != nil {
+				response = *projected
+			}
+			if filter.Limit > 0 && len(response.Paths) > filter.Limit {
+				response.Paths = response.Paths[:filter.Limit]
+			}
+		} else if projected := auth.ProjectAttackPathsResponse(&response, proj); projected != nil {
 			response = *projected
 		}
 		writeJSON(w, http.StatusOK, response)
@@ -334,6 +385,14 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 	buildFilter := filter
 	buildFilter.Limit = 0
 	response := analyzer.BuildAttackPaths(p.WorkspaceID, inputs, buildFilter, s.graphOptions())
+	if len(cloudSnaps) > 0 {
+		cloudPaths, err := s.graphCloudAttackPaths(ctx, p.WorkspaceID, cloudSnaps, inputs, ambiguityHosts, hostFilter, tagFilter, severity)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to load cloud posture snapshots")
+			return
+		}
+		mergeCloudAttackPaths(&response, cloudPaths)
+	}
 	if projected := auth.ProjectAttackPathsResponse(&response, proj); projected != nil {
 		response = *projected
 	}

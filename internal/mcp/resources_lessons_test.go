@@ -213,7 +213,7 @@ func TestLessonsResourceDiscoveryAndCaseWakeup(t *testing.T) {
 		t.Fatal("expected CBOM at page boundary")
 	}
 	last := evResultMap(t, evRequest(t, s, reader, "resources/list", map[string]any{"cursor": first["nextCursor"]}, nil))
-	if items := asSlice(t, last["resources"]); len(items) != 1 || asMap(t, items[0])["uri"] != lessonsURI || last["nextCursor"] != nil {
+	if items := asSlice(t, last["resources"]); len(items) != 2 || asMap(t, items[0])["uri"] != lessonsURI || asMap(t, items[1])["uri"] != "vulnfrog://cloud/posture" || last["nextCursor"] != nil {
 		t.Fatal("lessons pagination boundary")
 	}
 	evResultMap(t, evRequest(t, s, reader, "resources/read", map[string]any{"uri": lessonsURI}, nil))

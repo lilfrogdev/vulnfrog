@@ -26,8 +26,8 @@ func TestPostgresEBPFBaselineDDLParity(t *testing.T) {
 	defer db.Close()
 	var version int
 	mustNoErr(t, db.QueryRowContext(t.Context(), `SELECT MAX(version) FROM schema_migrations`).Scan(&version))
-	if schemaVersion != 33 || version != schemaVersion {
-		t.Fatalf("schema versions: SQLite=%d PostgreSQL=%d, want 33", version, schemaVersion)
+	if schemaVersion != 34 || version != schemaVersion {
+		t.Fatalf("schema versions: SQLite=%d PostgreSQL=%d, want 34", version, schemaVersion)
 	}
 	rows, err := db.QueryContext(t.Context(), `SELECT name,type FROM pragma_table_info('ebpf_workload_baselines') ORDER BY cid`)
 	mustNoErr(t, err)

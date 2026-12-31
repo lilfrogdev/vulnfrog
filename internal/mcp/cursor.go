@@ -185,7 +185,7 @@ func (s *Server) openResourceCursor(raw, workspaceID, subject, filterHash string
 		return resourceCursorState{}, errInvalidCursor
 	}
 	switch cur.Section {
-	case resourceSectionCaseToken, resourceSectionCases, resourceSectionHosts, resourceSectionCBOM, resourceSectionDone:
+	case resourceSectionCaseToken, resourceSectionCases, resourceSectionHosts, resourceSectionCBOM, resourceSectionLessons, resourceSectionCloud, resourceSectionDone:
 	default:
 		return resourceCursorState{}, errInvalidCursor
 	}

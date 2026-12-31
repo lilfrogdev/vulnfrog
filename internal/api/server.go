@@ -1393,6 +1393,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerCaseRoutes(mux)
 	s.registerCaseLinkRoutes(mux)
 	s.registerWebhookRoutes(mux)
+	s.registerCloudPostureRoutes(mux)
 	mux.HandleFunc("GET /api/v1/decoys/integrations", s.withPerm(models.PermComplianceRead, s.handleListDecoyIntegrations))
 	mux.HandleFunc("GET /api/v1/decoys/integrations/{id}", s.withPerm(models.PermComplianceRead, s.handleGetDecoyIntegration))
 	mux.HandleFunc("POST /api/v1/decoys/integrations", withNoStore(s.withPerm(models.PermCompliancePolicy, s.handleWriteDecoyIntegration)))

@@ -11,7 +11,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
-const schemaVersion = 33
+const schemaVersion = 34
 
 const schemaDDL = `
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -1253,6 +1253,40 @@ CREATE TRIGGER trg_snapshot_evidence_meta_guard_v23_downgrade BEFORE INSERT ON s
 	FOR EACH ROW WHEN (NEW.collectors_encoding = 0) EXECUTE FUNCTION guard_snapshot_encoding();
 `
 
+const cloudPostureDDL = `
+CREATE TABLE IF NOT EXISTS cloud_posture_snapshots (
+	id TEXT COLLATE "C" NOT NULL,
+	workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	provider TEXT NOT NULL CHECK (provider IN ('aws','gcp','azure')),
+	account_id TEXT NOT NULL,
+	region TEXT NOT NULL,
+	collected_at TIMESTAMPTZ NOT NULL,
+	received_at TIMESTAMPTZ NOT NULL,
+	coverage_status TEXT NOT NULL CHECK (coverage_status IN ('complete','partial','skipped','truncated')),
+	asset_count INTEGER NOT NULL CHECK (asset_count >= 0),
+	finding_count INTEGER NOT NULL CHECK (finding_count >= 0),
+	content_hash TEXT NOT NULL,
+	coverage_json BYTEA NOT NULL,
+	assets_json BYTEA NOT NULL,
+	findings_json BYTEA NOT NULL,
+	PRIMARY KEY (workspace_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_posture_account ON cloud_posture_snapshots(workspace_id, provider, account_id, collected_at DESC, received_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_cloud_posture_workspace ON cloud_posture_snapshots(workspace_id, collected_at DESC, received_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS cloud_assets (
+	workspace_id TEXT NOT NULL,
+	snapshot_id TEXT COLLATE "C" NOT NULL,
+	ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+	asset_id TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	region TEXT NOT NULL,
+	public_exposed BOOLEAN NOT NULL,
+	PRIMARY KEY (workspace_id, snapshot_id, ordinal),
+	FOREIGN KEY (workspace_id, snapshot_id) REFERENCES cloud_posture_snapshots(workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_assets_kind ON cloud_assets(workspace_id, kind, public_exposed);
+`
+
 const migrationDDL = `CREATE TABLE IF NOT EXISTS schema_migrations (
 	version INTEGER PRIMARY KEY,
 	applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -1276,7 +1310,15 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 		for _, m := range []struct {
 			version int
 			ddl     string
-		}{{28, schemaDDL + triggerDDL}, {29, haDDL}, {30, delegationDDL}, {31, decoyDDL}, {32, haFencingDDL}, {33, ebpfBaselineDDL}} {
+		}{
+			{28, schemaDDL + triggerDDL},
+			{29, haDDL},
+			{30, delegationDDL},
+			{31, decoyDDL},
+			{32, haFencingDDL},
+			{33, ebpfBaselineDDL},
+			{34, cloudPostureDDL},
+		} {
 			if version >= m.version {
 				continue
 			}

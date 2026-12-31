@@ -435,6 +435,7 @@ type Store interface {
 	WebhookStore
 	CaseLinkStore
 	K8sOCIStore
+	CloudPostureStore
 	DelegationStore
 	DecoyStore
 	HACoordinator
