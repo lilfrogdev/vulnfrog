@@ -2098,10 +2098,10 @@ AUTH_POST_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "password=${ADMIN_PASSWORD}" \
     --data-urlencode "workspace_id=")" || fail "POST /oauth/authorize failed"
 [ "${AUTH_POST_CODE}" = "302" ] || fail "POST /oauth/authorize returned HTTP ${AUTH_POST_CODE}, want 302"
-for headers in "${WORK_DIR}/oauth-authorize-get.headers" "${WORK_DIR}/oauth-authorize-post.headers"; do
-    grep -Eqi "^content-security-policy:.*form-action 'self' http://127.0.0.1:43210" "${headers}" \
-        || fail "authorize response missing CSP form-action in ${headers}"
-done
+grep -Eqi "^content-security-policy:.*form-action 'self'[[:space:]]*$" "${WORK_DIR}/oauth-authorize-get.headers" \
+    || fail "unauthenticated authorize login response missing strict CSP form-action 'self'"
+grep -Eqi "^content-security-policy:.*form-action 'self' http://127.0.0.1:43210 https:" "${WORK_DIR}/oauth-authorize-post.headers" \
+    || fail "authorize redirect response missing CSP form-action in ${WORK_DIR}/oauth-authorize-post.headers"
 AUTH_CODE="$(extract_auth_code "${WORK_DIR}/oauth-authorize-post.headers")" || fail "authorize redirect did not yield an authorization code"
 
 TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth-token.json" -w '%{http_code}' \

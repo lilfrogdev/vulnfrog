@@ -106,14 +106,17 @@ are zero-JS HTML with one-click presets:
 
 | Button | `decision` | Grants |
 | --- | --- | --- |
-| **Read-only Triage (Recommended)** | `approve_readonly` | Requested `*:read` permissions only |
-| **Fleet Operator** | `approve_operator` | Operational scopes such as `hosts:enroll`, `findings:suppress`, `alerts:write`, `compliance:export`, and `compliance:policy`; excludes admin scopes including API key management (`keys:manage`), member/role/workspace administration, and host deletion/moves |
+| **Authorize Read-only Triage (Recommended)** | `approve_readonly` | Requested `*:read` permissions only |
+| **Authorize Fleet Operator** | `approve_operator` | Operational scopes such as `hosts:enroll`, `findings:suppress`, `alerts:write`, `compliance:export`, and `compliance:policy`; excludes admin scopes including API key management (`keys:manage`), member/role/workspace administration, and host deletion/moves |
 | **Authorize selected** | `approve` | The permissions currently checked in the picker |
 | **Deny** | `deny` | No token; the redirect carries `error=access_denied` |
 
 A collapsible `<details>` section, **Customize individual permissions**, exposes
 the requested **Read & Inventory**, **Operations & Triage**, and **Admin &
-Destructive** checkboxes for fine-grained downscoping. Presets are intersected
+Destructive** checkboxes for fine-grained downscoping. When an OAuth/MCP client
+omits `scope`, Vulnfrog treats it as requesting the user's available workspace
+role permissions, which you can immediately narrow with either preset or the
+permission picker. Presets are intersected
 with both the requested scopes and the user's workspace RBAC, and the server
 fails closed when the intersection is empty. Fleet Operator never grants
 `hosts:delete`, `hosts:rotate-token`, `keys:manage`, `workspace:manage`,

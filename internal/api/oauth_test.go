@@ -1239,10 +1239,10 @@ func TestOAuthAuthorizeCSPFormAction(t *testing.T) {
 		redirect string
 		source   string
 	}{
-		{"localhost", "http://localhost:9999/cb", "http://localhost:9999"},
-		{"loopback", "http://127.0.0.1:9999/cb", "http://127.0.0.1:9999"},
-		{"https", "https://client.example/cb", "https://client.example"},
-		{"custom scheme", "cursor://callback", "cursor:"},
+		{"localhost", "http://localhost:9999/cb", "http://localhost:9999 https:"},
+		{"loopback", "http://127.0.0.1:9999/cb", "http://127.0.0.1:9999 https:"},
+		{"https", "https://client.example/cb", "https:"},
+		{"custom scheme", "cursor://callback", "cursor: https:"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1255,7 +1255,7 @@ func TestOAuthAuthorizeCSPFormAction(t *testing.T) {
 
 			resp, body := oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
 			requireStatus(t, resp, http.StatusOK)
-			oauthAssertCSP(t, resp, want)
+			oauthAssertCSP(t, resp, oauthStrictCSPValue)
 			if !strings.Contains(body, "Sign in to Vulnfrog") {
 				t.Fatalf("expected login page: %s", body)
 			}
@@ -1339,10 +1339,25 @@ func TestOAuthCSPStrictOnErrorsAndDevice(t *testing.T) {
 		"http://127.0.0.1:9999/cb\r",
 		"http://127.0.0.1:9999/cb\u00a0",
 		"http://user:pass@127.0.0.1:9999/cb",
+		"https://:443/cb",
+		"http://:8080/cb",
+		"https://client.example/cb\u009f",
 		"javascript:alert(1)",
 		"intent://foo",
 	}
+	authedBrowser := oauthBrowser(t)
+	oauthSessionLogin(t, env, authedBrowser, "admin@example.com", "supersecret")
 	for i, redirect := range malicious {
+		regBody, _ := json.Marshal(map[string]any{"client_name": "bad", "redirect_uris": []string{redirect}})
+		regResp, err := http.Post(env.server.URL+"/oauth/register", "application/json", bytes.NewReader(regBody))
+		if err != nil {
+			t.Fatalf("register malicious redirect %q: %v", redirect, err)
+		}
+		regResp.Body.Close()
+		if redirect != "http://user:pass@127.0.0.1:9999/cb" && redirect != "http://127.0.0.1:9999/cb; form-action *" && regResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("register malicious redirect %q status = %d, want 400", redirect, regResp.StatusCode)
+		}
+
 		clientID := fmt.Sprintf("cli_malicious_%d", i)
 		if err := env.store.CreateOAuthClient(context.Background(), models.OAuthClient{
 			ClientID:                clientID,
@@ -1356,6 +1371,10 @@ func TestOAuthCSPStrictOnErrorsAndDevice(t *testing.T) {
 		}
 		params := oauthAuthorizeValues(clientID, redirect, "read", "", challenge)
 		resp, _ = oauthGet(t, oauthBrowser(t), env.server.URL+"/oauth/authorize?"+params.Encode())
+		requireStatus(t, resp, http.StatusOK)
+		oauthAssertCSP(t, resp, oauthStrictCSPValue)
+		// Authenticated consent page must also stay strict when stored redirect URI is malformed.
+		resp, _ = oauthGet(t, authedBrowser, env.server.URL+"/oauth/authorize?"+params.Encode())
 		requireStatus(t, resp, http.StatusOK)
 		oauthAssertCSP(t, resp, oauthStrictCSPValue)
 	}
@@ -1537,10 +1556,10 @@ func TestOAuthAuthorizeOperatorPreset(t *testing.T) {
 	resp, body := oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
 	requireStatus(t, resp, http.StatusOK)
 	csrf := oauthCSRF(t, body)
-	oauthAssertCSP(t, resp, oauthStrictCSPValue+" http://127.0.0.1:9999")
+	oauthAssertCSP(t, resp, oauthStrictCSPValue+" http://127.0.0.1:9999 https:")
 	oauthAssertPresetConsentHTML(t, body)
-	if !strings.Contains(body, "Read-only Triage (Recommended)") {
-		t.Fatalf("consent page missing read-only preset: %s", body)
+	if !strings.Contains(body, "Authorize Read-only Triage (Recommended)") || !strings.Contains(body, "Authorize Fleet Operator") {
+		t.Fatalf("consent page missing clear immediate preset button labels: %s", body)
 	}
 
 	resp, _ = oauthSubmitConsent(t, env, browser, params, csrf, "approve_operator", nil, false)
@@ -3444,5 +3463,126 @@ func TestOAuthDeviceExchangeDBFailureReturns500AndAllowsRetry(t *testing.T) {
 	requireStatus(t, resp, http.StatusOK)
 	if out["access_token"] == nil || out["access_token"] == "" {
 		t.Fatalf("retry exchange missing access_token: %+v", out)
+	}
+}
+
+func TestOAuthAuthorizeEmptyScopePresetsAndMultiHopCSP(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	env.setupAdmin()
+
+	redirectURI := "https://grok.com/connectors-oauth-exchange-code"
+	clientID := oauthRegisterClient(t, env, redirectURI)["client_id"].(string)
+	verifier, challenge := oauthPKCE(t)
+	params := oauthAuthorizeValues(clientID, redirectURI, "", "grok-empty-scope", challenge)
+	browser := oauthBrowser(t)
+
+	// Login page stays strictly self-only so password forms never redirect off-origin.
+	resp, body := oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
+	requireStatus(t, resp, http.StatusOK)
+	oauthAssertCSP(t, resp, oauthStrictCSPValue)
+	if !strings.Contains(body, "Sign in to Vulnfrog") {
+		t.Fatalf("expected login page: %s", body)
+	}
+
+	login := oauthCloneValues(params)
+	login.Set("csrf_token", oauthCSRF(t, body))
+	login.Set("action", "login")
+	login.Set("email", "admin@example.com")
+	login.Set("password", "supersecret")
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", login)
+	requireStatus(t, resp, http.StatusOK)
+	oauthAssertCSP(t, resp, oauthStrictCSPValue+" https:")
+	oauthAssertPresetConsentHTML(t, body)
+	if !strings.Contains(body, "Full workspace access") {
+		t.Fatalf("empty scope consent page missing Full workspace access label: %s", body)
+	}
+
+	// Empty decision (e.g. pressing Enter) returns HTTP 400 with a visible error banner.
+	emptyDecision := oauthCloneValues(params)
+	emptyDecision.Set("csrf_token", oauthCSRF(t, body))
+	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", emptyDecision)
+	requireStatus(t, resp, http.StatusBadRequest)
+	if !strings.Contains(body, "Choose an authorization option to continue, or click Deny.") {
+		t.Fatalf("empty decision did not render visible error banner: %s", body)
+	}
+
+	// Fleet Operator preset succeeds with empty client scope and allows multi-hop HTTPS redirects.
+	resp, _ = oauthSubmitConsent(t, env, browser, params, oauthCSRF(t, body), "approve_operator", nil, false)
+	requireStatus(t, resp, http.StatusFound)
+	oauthAssertCSP(t, resp, oauthStrictCSPValue+" https:")
+	tokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier)
+	oauthAssertOperatorScope(t, tokens["scope"].(string))
+
+	// Read-only preset also succeeds with empty client scope.
+	verifier2, challenge2 := oauthPKCE(t)
+	params2 := oauthAuthorizeValues(clientID, redirectURI, "", "grok-ro", challenge2)
+	resp, body = oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params2.Encode())
+	requireStatus(t, resp, http.StatusOK)
+	resp, _ = oauthSubmitConsent(t, env, browser, params2, oauthCSRF(t, body), "approve_readonly", nil, false)
+	requireStatus(t, resp, http.StatusFound)
+	roTokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier2)
+	for _, p := range strings.Fields(roTokens["scope"].(string)) {
+		if !strings.HasSuffix(p, ":read") {
+			t.Fatalf("read-only preset leaked non-read permission %q", p)
+		}
+	}
+
+	// Multi-workspace user (viewer in default, owner in second) can approve Fleet Operator across all workspaces.
+	ws2 := env.createWorkspace(t, "ProdOps", "prodops")
+	_, multiUserID := env.seedWorkspaceUserWithPassword(t, models.DefaultWorkspaceID, "multi-op@example.com", models.SystemRoleViewer, "supersecret")
+	ownerRole, err := env.store.GetWorkspaceRoleByName(context.Background(), ws2, models.SystemRoleOwner)
+	if err != nil {
+		t.Fatalf("get ws2 owner role: %v", err)
+	}
+	if err := env.store.UpsertWorkspaceMember(context.Background(), ws2, multiUserID, ownerRole.ID); err != nil {
+		t.Fatalf("add ws2 owner membership: %v", err)
+	}
+	multiBrowser := oauthBrowser(t)
+	oauthSessionLogin(t, env, multiBrowser, "multi-op@example.com", "supersecret")
+	verifier3, challenge3 := oauthPKCE(t)
+	params3 := oauthAuthorizeValues(clientID, redirectURI, "", "multi-ws", challenge3)
+	resp, body = oauthGet(t, multiBrowser, env.server.URL+"/oauth/authorize?"+params3.Encode())
+	requireStatus(t, resp, http.StatusOK)
+	if !strings.Contains(body, `value="approve_operator"`) {
+		t.Fatalf("multi-workspace owner missing Fleet Operator button: %s", body)
+	}
+	resp, _ = oauthSubmitConsent(t, env, multiBrowser, params3, oauthCSRF(t, body), "approve_operator", nil, false)
+	requireStatus(t, resp, http.StatusFound)
+	multiTokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier3)
+	oauthAssertOperatorScope(t, multiTokens["scope"].(string))
+	// Runtime RBAC still clamps writes per workspace: viewer in default is denied, owner in ws2 succeeds.
+	multiAccess := multiTokens["access_token"].(string)
+	for _, tc := range []struct {
+		wsID string
+		want int
+	}{
+		{models.DefaultWorkspaceID, http.StatusForbidden},
+		{ws2, http.StatusCreated},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/enrollment-tokens", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+multiAccess)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Workspace-ID", tc.wsID)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("enroll token in %s: %v", tc.wsID, err)
+		}
+		r.Body.Close()
+		if r.StatusCode != tc.want {
+			t.Fatalf("enroll token in %s status = %d, want %d", tc.wsID, r.StatusCode, tc.want)
+		}
+	}
+
+	// Viewer requesting write-only scope gets a visible explanation banner alongside Deny.
+	env.seedWorkspaceUserWithPassword(t, models.DefaultWorkspaceID, "viewer-only@example.com", models.SystemRoleViewer, "supersecret")
+	viewerBrowser := oauthBrowser(t)
+	oauthSessionLogin(t, env, viewerBrowser, "viewer-only@example.com", "supersecret")
+	_, challenge4 := oauthPKCE(t)
+	params4 := oauthAuthorizeValues(clientID, redirectURI, models.PermHostsEnroll, "no-overlap", challenge4)
+	resp, body = oauthGet(t, viewerBrowser, env.server.URL+"/oauth/authorize?"+params4.Encode())
+	requireStatus(t, resp, http.StatusOK)
+	if !strings.Contains(body, "Your account does not have any of the requested permissions. Click Deny to cancel.") {
+		t.Fatalf("empty permission group consent page missing explanation banner: %s", body)
 	}
 }

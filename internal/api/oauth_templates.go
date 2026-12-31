@@ -105,7 +105,7 @@ func oauthFormActionCSP(redirectURI string) string {
 		return oauthStrictCSP
 	}
 	for _, r := range redirectURI {
-		if r < 0x20 || r == 0x7f || r == ';' {
+		if unicode.IsControl(r) || r == ';' {
 			return oauthStrictCSP
 		}
 	}
@@ -117,13 +117,20 @@ func oauthFormActionCSP(redirectURI string) string {
 		return oauthStrictCSP
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme == "http" || scheme == "https" {
-		if u.Host == "" {
+	if scheme == "https" {
+		if u.Hostname() == "" {
 			return oauthStrictCSP
 		}
-		return oauthStrictCSP + " " + scheme + "://" + u.Host
+		// Allow multi-hop HTTPS callback chains (e.g. client callback redirecting across domains).
+		return oauthStrictCSP + " https:"
 	}
-	return oauthStrictCSP + " " + scheme + ":"
+	if scheme == "http" {
+		if u.Hostname() == "" {
+			return oauthStrictCSP
+		}
+		return oauthStrictCSP + " http://" + u.Host + " https:"
+	}
+	return oauthStrictCSP + " " + scheme + ": https:"
 }
 
 type oauthPermissionGroupSpec struct {
@@ -344,6 +351,7 @@ button,.btn-sso{
 .divider{display:flex;align-items:center;gap:12px;margin:18px 0;color:var(--muted);font-size:13px}
 .divider::before,.divider::after{content:"";flex:1;height:1px;background:var(--border)}
 .divider+form{margin-top:0}
+.preset-hint{margin:0 0 10px}
 .preset-guide{
   margin:12px 0 16px;padding:14px 16px;border:1px solid var(--border);border-radius:12px;
   background:var(--bg);color:var(--muted);font-size:13px;line-height:1.55;
@@ -416,9 +424,10 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
   {{if or .ShowReadOnly .ShowOperator}}
   <fieldset class="presets">
     <legend>Authorize with a preset</legend>
+    <p class="hint preset-hint">Click a preset to authorize immediately, or expand permissions below and click Authorize selected.</p>
     <div class="preset-actions">
-      {{if .ShowReadOnly}}<button class="primary" type="submit" name="decision" value="approve_readonly">Read-only Triage (Recommended)</button>{{end}}
-      {{if .ShowOperator}}<button class="secondary" type="submit" name="decision" value="approve_operator">Fleet Operator</button>{{end}}
+      {{if .ShowReadOnly}}<button class="primary" type="submit" name="decision" value="approve_readonly">Authorize Read-only Triage (Recommended)</button>{{end}}
+      {{if .ShowOperator}}<button class="secondary" type="submit" name="decision" value="approve_operator">Authorize Fleet Operator</button>{{end}}
     </div>
   </fieldset>
   {{end}}
@@ -491,6 +500,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     {{if .PermissionGroups}}
     {{template "permissions" .}}
     {{else}}
+    {{if not .Error}}<div class="banner" role="alert">Your account does not have any of the requested permissions. Click Deny to cancel.</div>{{end}}
     <div class="actions">
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
     </div>
