@@ -1375,6 +1375,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerEventRoutes(mux)
 	s.registerEnterpriseWorkflowRoutes(mux)
 	s.registerSCIMRoutes(mux)
+	s.registerDelegationRoutes(mux)
 
 	if s.mcpHandler != nil {
 		mux.Handle("/mcp", s.mcpHandler)
@@ -1552,6 +1553,10 @@ func (s *Server) authenticateRESTPrincipal(w http.ResponseWriter, r *http.Reques
 		} else {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 		}
+		return nil, false
+	}
+	if p.IsDelegatedGrant() {
+		writeError(w, http.StatusForbidden, "forbidden: delegated grant token cannot access REST API")
 		return nil, false
 	}
 	if p.IsCaseToken() {

@@ -99,7 +99,7 @@ func TestAuditVerifyRequiresLogsReadAndChainsRESTWrites(t *testing.T) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", env.dbPath)
+	db, err := sql.Open("sqlite", env.dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -838,7 +838,7 @@ func TestDeleteWorkspaceCommittedAuditDeliveryFailureRetriesWithoutDuplicate(t *
 		t.Fatalf("GetWorkspace(%s) after delete err = %v, want ErrNotFound", wsTarget, err)
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -944,7 +944,7 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 
 	expireOutbox := func() {
 		t.Helper()
-		db, err := sql.Open("sqlite", dbPath)
+		db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 		if err != nil {
 			t.Fatalf("open raw sqlite: %v", err)
 		}
@@ -964,7 +964,7 @@ func TestNilLogStoreDeferredAuditSurvivesLeaseExpiryAndRecovers(t *testing.T) {
 		_ = nilServer.ProcessDeliveryOutboxOnce(context.Background())
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
