@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -2092,37 +2093,40 @@ func TestMetricsListenerServesBuildInfoAndShutsDown(t *testing.T) {
 	if _, _, err := startMetricsServer("0.0.0.0:9091", metrics.NewRegistry()); err == nil {
 		t.Fatal("startMetricsServer accepted a non-loopback address")
 	}
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := probe.Addr().String()
-	_ = probe.Close()
-
-	srv, ln, err := startMetricsServer(addr, metrics.NewRegistry())
+	defer ln.Close()
+	srv, err := metrics.NewServer(ln.Addr().String(), metrics.NewRegistry())
 	if err != nil {
-		t.Fatalf("startMetricsServer: %v", err)
+		t.Fatal(err)
 	}
+	serveMetrics(srv, ln)
 	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get("http://" + addr + "/metrics")
+	resp, err := client.Get("http://" + ln.Addr().String() + "/metrics")
 	if err != nil {
 		shutdownMetricsServer(srv, ln)
 		t.Fatalf("GET /metrics: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	shutdownMetricsServer(srv, ln)
+	if err != nil {
+		t.Fatalf("read /metrics: %v", err)
+	}
 	if resp.StatusCode != http.StatusOK {
-		shutdownMetricsServer(srv, ln)
 		t.Fatalf("GET /metrics status = %d", resp.StatusCode)
 	}
 	if !strings.Contains(string(body), "vulnfrog_build_info") {
-		shutdownMetricsServer(srv, ln)
 		t.Fatalf("GET /metrics missing vulnfrog_build_info:\n%s", body)
 	}
-	shutdownMetricsServer(srv, ln)
-	if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
-		_ = conn.Close()
-		t.Fatal("metrics listener still accepting after shutdown")
+	_ = ln.SetDeadline(time.Now())
+	if conn, err := ln.Accept(); !errors.Is(err, net.ErrClosed) {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		t.Fatalf("Accept after shutdown = %v, want net.ErrClosed", err)
 	}
 }
 

@@ -620,13 +620,17 @@ func startMetricsServer(addr string, reg *metrics.Registry) (*http.Server, net.L
 	if err != nil {
 		return nil, nil, err
 	}
+	serveMetrics(metricsSrv, metricsLn)
+	return metricsSrv, metricsLn, nil
+}
+
+func serveMetrics(metricsSrv *http.Server, metricsLn net.Listener) {
 	go func() {
 		if err := metricsSrv.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("metrics server: %v", err)
 		}
 	}()
 	log.Printf("vulnfrog metrics listening on %s", metricsLn.Addr().String())
-	return metricsSrv, metricsLn, nil
 }
 
 func shutdownMetricsServer(metricsSrv *http.Server, metricsLn net.Listener) {
