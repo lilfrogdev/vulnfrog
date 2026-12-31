@@ -1539,6 +1539,9 @@ func (a *LocalAdminAuth) AuthenticateRequest(r *http.Request) (*Principal, error
 		err error
 	)
 	if raw, ok := bearerToken(r); ok {
+		if strings.HasPrefix(raw, "vfg_") {
+			return a.authenticateDelegatedRequest(r, raw)
+		}
 		if strings.HasPrefix(raw, "vfo_") {
 			p, err = a.VerifyOAuthToken(r.Context(), raw)
 		} else {

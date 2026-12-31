@@ -211,12 +211,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	principal, err := s.authenticate(r)
 	if err != nil {
+		var denied *auth.DelegatedGrantDeniedError
+		if errors.As(err, &denied) {
+			s.recordDelegatedGrantDeniedFromRequest(r, denied)
+		}
 		if errors.Is(err, auth.ErrForbidden) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
 		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.baseURL))
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if principal.IsDelegatedGrant() && !s.allowDelegatedRequest(w, r, principal) {
 		return
 	}
 	if principal.Kind == auth.PrincipalUser &&
@@ -261,7 +268,7 @@ func (s *Server) authenticate(r *http.Request) (*auth.Principal, error) {
 	principal, err := s.auth.AuthenticateRequest(r)
 	if err != nil {
 		if errors.Is(err, auth.ErrForbidden) {
-			return nil, auth.ErrForbidden
+			return nil, err
 		}
 		return nil, auth.ErrUnauthorized
 	}
@@ -288,6 +295,10 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, principal *a
 		return
 	}
 
+	if principal.IsDelegatedGrant() && !delegatedMethodAllowed(req.Method) {
+		writeRPC(w, http.StatusOK, req.ID, nil, s.denyDelegatedRPC(r.Context(), principal, req.Method, "method not allowed"))
+		return
+	}
 	if principal.IsCaseToken() {
 		switch req.Method {
 		case "initialize", "ping", "server/discover", "resources/list", "resources/templates/list", "resources/read":
@@ -335,6 +346,9 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, principal *a
 }
 
 func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rpcRequest, protocolVer string) (any, *rpcError) {
+	if principal.IsDelegatedGrant() && !delegatedMethodAllowed(req.Method) {
+		return nil, s.denyDelegatedRPC(ctx, principal, req.Method, "method not allowed")
+	}
 	switch req.Method {
 	case "initialize":
 		if protocolVer == modernProtocolVersion {
@@ -364,6 +378,9 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 		return s.discoverResultForPrincipal(principal), nil
 	case "tools/list":
 		result := map[string]any{"tools": s.toolList()}
+		if principal.IsDelegatedGrant() {
+			result["tools"] = s.delegatedTools(principal)
+		}
 		if protocolVer == modernProtocolVersion {
 			result["resultType"] = "complete"
 			result["ttlMs"] = 0
@@ -399,6 +416,11 @@ func (s *Server) dispatch(ctx context.Context, principal *auth.Principal, req rp
 	case "resources/templates/list":
 		return s.listResourceTemplates(principal, protocolVer)
 	case "resources/read":
+		if principal.IsDelegatedGrant() {
+			if err := s.authorizeAndConsumeDelegatedResourceRead(ctx, principal, req.Params); err != nil {
+				return nil, err
+			}
+		}
 		return s.readResource(ctx, principal, req.Params, protocolVer, req.ID)
 	case "events/list":
 		return s.listEvents(ctx, principal, req.Params)
@@ -417,9 +439,15 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(raw, &params); err != nil {
+		if principal.IsDelegatedGrant() {
+			return nil, s.denyDelegatedRPC(ctx, principal, "tools/call", "invalid params")
+		}
 		return nil, &rpcError{Code: -32602, Message: "Invalid params"}
 	}
 	t, ok := s.tools[params.Name]
+	if principal.IsDelegatedGrant() && (!ok || !delegatedToolAllowed(principal, params.Name)) {
+		return s.denyDelegatedTool(ctx, principal, params.Name, "tool not allowed"), nil
+	}
 	if !ok {
 		return nil, &rpcError{Code: -32602, Message: "Unknown tool: " + params.Name}
 	}
@@ -435,10 +463,13 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 	}
 	effPrincipal, err := s.auth.ResolvePrincipalWorkspace(ctx, principal, wsArg)
 	if err != nil {
+		if principal.IsDelegatedGrant() {
+			return s.denyDelegatedTool(ctx, principal, params.Name, "unauthorized workspace"), nil
+		}
 		return textResult("forbidden: unauthorized workspace", true), nil
 	}
 	if t.perm != "" && !effPrincipal.HasPermission(t.perm) {
-		return textResult(fmt.Sprintf("forbidden: missing permission %s", t.perm), true), nil
+		return s.missingToolPermission(ctx, effPrincipal, params.Name, t.perm), nil
 	}
 	if len(t.anyPerms) > 0 {
 		allowed := false
@@ -449,12 +480,17 @@ func (s *Server) callTool(ctx context.Context, principal *auth.Principal, raw js
 			}
 		}
 		if !allowed {
-			return textResult(fmt.Sprintf("forbidden: missing permission %s", strings.Join(t.anyPerms, " or ")), true), nil
+			return s.missingToolPermission(ctx, effPrincipal, params.Name, strings.Join(t.anyPerms, " or ")), nil
 		}
 	}
 	for _, perm := range t.allPerms {
 		if !effPrincipal.HasPermission(perm) {
-			return textResult(fmt.Sprintf("forbidden: missing permission %s", perm), true), nil
+			return s.missingToolPermission(ctx, effPrincipal, params.Name, perm), nil
+		}
+	}
+	if effPrincipal.IsDelegatedGrant() {
+		if denied := s.authorizeAndConsumeDelegatedTool(ctx, effPrincipal, t, params.Arguments); denied != nil {
+			return denied, nil
 		}
 	}
 

@@ -435,6 +435,7 @@ type Store interface {
 	WebhookStore
 	CaseLinkStore
 	K8sOCIStore
+	DelegationStore
 
 	GetDBStats(ctx context.Context) (DBStats, error)
 	Close() error

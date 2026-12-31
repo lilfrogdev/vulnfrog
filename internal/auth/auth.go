@@ -41,6 +41,7 @@ const (
 )
 
 type Principal struct {
+	Delegation           *models.DelegatedGrantBinding `json:"delegation,omitempty"`
 	permSet              map[string]struct{}
 	Kind                 PrincipalKind       `json:"kind"`
 	ID                   string              `json:"id"`

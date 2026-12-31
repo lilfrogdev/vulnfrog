@@ -404,6 +404,8 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdSCIM(cmdArgs, g)
 	case "risk":
 		return a.cmdRisk(cmdArgs, g)
+	case "grants":
+		return a.cmdGrants(cmdArgs, g)
 	default:
 		fmt.Fprintf(a.stderr, "vulnfrog: unknown command %q\n", command)
 		fmt.Fprintln(a.stderr, "run 'vulnfrog help' for usage")
@@ -520,6 +522,7 @@ Commands:
     events        Pull workspace events with cursor pagination
     scim          Manage SCIM 2.0 tokens and group role mappings
     risk          Manage risk acceptances and OpenVEX export/import
+    grants        Create, list, revoke, or audit delegated MCP grants
 
   Administration
     serve         Run the VulnFrog server in this process
