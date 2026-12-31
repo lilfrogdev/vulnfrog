@@ -1,0 +1,67 @@
+api_version: vulnfrog.plugin/v1
+name: azure
+version: v0.1.0
+min_vulnfrog_version: v0.22.0
+license: Apache-2.0
+description: Read-only Azure CSPM posture evaluator plugin for VulnFrog
+capabilities:
+  cli_commands:
+    - name: azure
+      summary: Run read-only Azure CSPM posture evaluation
+      usage: "vulnfrog plugin run azure -- [--snapshot file.json | --live --subscription SUBSCRIPTION_ID] [--json]"
+  scanners:
+    - name: azure-cspm
+      description: Read-only Azure CSPM checks across RBAC, Storage, NSG, Key Vault, and AKS/IMDS
+      capabilities:
+        - azure-rbac
+        - azure-storage
+        - azure-nsg
+        - azure-keyvault
+        - azure-aks-imds
+  mcp_tools:
+    - name: azure_scan_subscription
+      description: Evaluate Azure subscription security posture (RBAC, Storage, NSG, Key Vault, AKS/IMDS) from an offline snapshot or read-only Azure ARM APIs
+      read_only: true
+      perm: "hosts:read"
+      input_schema:
+        type: object
+        properties:
+          snapshot_file:
+            type: string
+          snapshot:
+            type: object
+          live:
+            type: boolean
+          subscription_id:
+            type: string
+          checks:
+            type: array
+            items:
+              type: string
+        additionalProperties: false
+  mcp_resources:
+    - uri: "vulnfrog://plugins/azure/posture"
+      name: Azure CSPM Posture
+      description: Read-only Azure CSPM posture summary
+      mime_type: application/json
+      perm: "hosts:read"
+  egress_domains:
+    - login.microsoftonline.com
+    - management.azure.com
+  allowed_env_vars:
+    - AZURE_TENANT_ID
+    - AZURE_CLIENT_ID
+    - AZURE_CLIENT_SECRET
+    - AZURE_SUBSCRIPTION_ID
+    - AZURE_ACCESS_TOKEN
+  supports_airgap: true
+artifacts:
+  linux/amd64:
+    bin: vulnfrog-plugin-azure-linux-amd64
+    sha256: ""
+  linux/arm64:
+    bin: vulnfrog-plugin-azure-linux-arm64
+    sha256: ""
+  darwin/arm64:
+    bin: vulnfrog-plugin-azure-darwin-arm64
+    sha256: ""
