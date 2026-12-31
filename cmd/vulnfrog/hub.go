@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -35,6 +36,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
+	"github.com/lilfrogdev/vulnfrog/internal/store/postgres"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
@@ -45,7 +47,64 @@ const (
 	logPruneInterval     = 24 * time.Hour
 	authPruneInterval    = 15 * time.Minute
 	signalPruneInterval  = 15 * time.Minute
+	haStatePruneInterval = 5 * time.Minute
 )
+
+type snapshotPruneBudgetSetter interface {
+	SetSnapshotPruneByteBudget(int64) error
+}
+
+func pgConnCount(name string, n int) (int32, error) {
+	if n < 0 || n > math.MaxInt32 {
+		return 0, fmt.Errorf("database.%s out of range for postgres: %d", name, n)
+	}
+	return int32(n), nil
+}
+
+// openHubStore enables HA coordination only for shared backends.
+func openHubStore(ctx context.Context, cfg config.HubConfig, outboundTLSMin uint16) (store.Store, bool, error) {
+	driver := strings.ToLower(strings.TrimSpace(cfg.Database.Driver))
+	switch driver {
+	case "", "sqlite":
+		st, err := sqlite.Open(cfg.DBPath)
+		if err != nil {
+			return nil, false, err
+		}
+		return st, false, nil
+	case "postgres":
+		pgCfg, err := hubPostgresConfig(cfg, outboundTLSMin)
+		if err != nil {
+			return nil, true, err
+		}
+		st, err := postgres.OpenWithConfig(ctx, pgCfg)
+		if err != nil {
+			return nil, true, err
+		}
+		return st, true, nil
+	default:
+		return nil, false, fmt.Errorf("unsupported database driver %q", driver)
+	}
+}
+
+func hubPostgresConfig(cfg config.HubConfig, outboundTLSMin uint16) (postgres.Config, error) {
+	maxConns, err := pgConnCount("max_open_conns", cfg.Database.MaxOpenConns)
+	if err != nil {
+		return postgres.Config{}, err
+	}
+	maxIdleConns, err := pgConnCount("max_idle_conns", cfg.Database.MaxIdleConns)
+	if err != nil {
+		return postgres.Config{}, err
+	}
+	return postgres.Config{
+		DSN:             cfg.Database.URL,
+		SSLMode:         cfg.Database.SSLMode,
+		TLSMinVersion:   outboundTLSMin,
+		AllowInsecure:   cfg.Database.AllowInsecure,
+		MaxConns:        maxConns,
+		MaxIdleConns:    maxIdleConns,
+		ConnMaxLifetime: cfg.Database.ConnMaxLifetime,
+	}, nil
+}
 
 // runServerCommand dispatches `vulnfrog server` subcommands; a bare invocation prints usage.
 func runServerCommand(args []string, stdout, stderr io.Writer) int {
@@ -309,21 +368,26 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 		defer shutdownMetricsServer(metricsSrv, metricsLn)
 	}
 
-	st, err := sqlite.Open(cfg.DBPath)
+	st, haMode, err := openHubStore(ctx, cfg, outboundTLSMin)
 	if err != nil {
-		log.Printf("open database: %v", err)
+		log.Printf("open database: %s", secret.ScrubSecrets(err.Error()))
 		return 1
 	}
 	defer st.Close()
-	if err := st.SetSnapshotPruneByteBudget(int64(cfg.Retention.SnapshotPruneBudgetMiB) << 20); err != nil {
-		log.Printf("configure snapshot prune budget: %v", err)
-		return 1
+	if setter, ok := st.(snapshotPruneBudgetSetter); ok {
+		if err := setter.SetSnapshotPruneByteBudget(int64(cfg.Retention.SnapshotPruneBudgetMiB) << 20); err != nil {
+			log.Printf("configure snapshot prune budget: %v", err)
+			return 1
+		}
 	}
 	if recovered, err := st.RecoverAbandonedGovernancePrunes(ctx, time.Now().UTC()); err != nil {
 		log.Printf("recover abandoned governance prune markers: %v", err)
 		return 1
 	} else if recovered > 0 {
 		log.Printf("recovered %d abandoned governance audit prune marker(s)", recovered)
+	}
+	if haMode {
+		go api.RunHAStatePruner(ctx, st, haStatePruneInterval)
 	}
 
 	lsCfg := logstore.Config{
@@ -538,7 +602,11 @@ func runServerServe(args []string, stdout, stderr io.Writer) int {
 	}
 
 	log.Printf("vulnfrog server %s listening on %s (base URL %s, tls %s, log store %s)", version.Version, cfg.ListenAddr, redactServerURL(effectiveURL), cfg.TLS.Mode, ls.Driver())
-	if err := serveWithTLS(ctx, cfg, apiSrv.Handler(), func() {
+	handler := apiSrv.Handler()
+	if haMode {
+		handler = apiSrv.HAHandler(api.HAOptions{Enabled: true})
+	}
+	if err := serveWithTLS(ctx, cfg, handler, func() {
 		shutdownMetricsServer(metricsSrv, metricsLn)
 		stopOutbox()
 		select {
@@ -839,14 +907,19 @@ func runInitWithOptions(args []string, stdin io.Reader, stdout, stderr io.Writer
 		name = "bootstrap-admin"
 	}
 
-	st, err := sqlite.Open(cfg.DBPath)
+	outboundTLSMin, err := cfg.TLS.OutboundMinVersionUint16()
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog server init: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog server init: tls.outbound_min_version: %v\n", err)
+		return 1
+	}
+	ctx := context.Background()
+	st, _, err := openHubStore(ctx, cfg, outboundTLSMin)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server init: open database: %s\n", secret.ScrubSecrets(err.Error()))
 		return 1
 	}
 	defer st.Close()
 
-	ctx := context.Background()
 	authenticator := auth.NewLocalAdminAuth(st, "", false)
 	needsSetup, err := authenticator.NeedsSetup(ctx, models.DefaultWorkspaceID)
 	if err != nil {
@@ -1052,15 +1125,20 @@ func runKeyCreate(args []string, stdout, stderr io.Writer) int {
 		cfg.DBPath = *dbPath
 	}
 
-	st, err := sqlite.Open(cfg.DBPath)
+	outboundTLSMin, err := cfg.TLS.OutboundMinVersionUint16()
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog server key create: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog server key create: tls.outbound_min_version: %v\n", err)
+		return 1
+	}
+	ctx := context.Background()
+	st, _, err := openHubStore(ctx, cfg, outboundTLSMin)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server key create: open database: %s\n", secret.ScrubSecrets(err.Error()))
 		return 1
 	}
 	defer st.Close()
 
 	authenticator := auth.NewLocalAdminAuth(st, "", false)
-	ctx := context.Background()
 	targetWSID := models.DefaultWorkspaceID
 	if ref := strings.TrimSpace(*workspaceRef); ref != "" {
 		ws, err := st.GetWorkspace(ctx, ref)
@@ -1164,14 +1242,19 @@ func runWorkspaceCreate(args []string, stdout, stderr io.Writer) int {
 	if set["db"] {
 		cfg.DBPath = *dbPath
 	}
-	st, err := sqlite.Open(cfg.DBPath)
+	outboundTLSMin, err := cfg.TLS.OutboundMinVersionUint16()
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog server workspace create: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog server workspace create: tls.outbound_min_version: %v\n", err)
+		return 1
+	}
+	ctx := context.Background()
+	st, _, err := openHubStore(ctx, cfg, outboundTLSMin)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server workspace create: open database: %s\n", secret.ScrubSecrets(err.Error()))
 		return 1
 	}
 	defer st.Close()
 
-	ctx := context.Background()
 	if existing, err := st.GetWorkspaceByName(ctx, trimmedName); err == nil {
 		fmt.Fprintf(stderr, "vulnfrog server workspace create: workspace name %q already exists (%s)\n", trimmedName, existing.ID)
 		return 1
@@ -1219,9 +1302,14 @@ func runWorkspaceList(args []string, stdout, stderr io.Writer) int {
 	if set["db"] {
 		cfg.DBPath = *dbPath
 	}
-	st, err := sqlite.Open(cfg.DBPath)
+	outboundTLSMin, err := cfg.TLS.OutboundMinVersionUint16()
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog server workspace list: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog server workspace list: tls.outbound_min_version: %v\n", err)
+		return 1
+	}
+	st, _, err := openHubStore(context.Background(), cfg, outboundTLSMin)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server workspace list: open database: %s\n", secret.ScrubSecrets(err.Error()))
 		return 1
 	}
 	defer st.Close()
@@ -1314,6 +1402,10 @@ func runServerDBDowngradeV22(args []string, stdout, stderr io.Writer) int {
 	if set["db"] {
 		cfg.DBPath = *dbPath
 	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Database.Driver), "postgres") {
+		fmt.Fprintln(stderr, "vulnfrog server db downgrade-v22: only supported for sqlite databases")
+		return 2
+	}
 	target := strings.TrimSpace(cfg.DBPath)
 	if target == "" {
 		fmt.Fprintln(stderr, "vulnfrog server db downgrade-v22: database path is required")
@@ -1389,14 +1481,19 @@ func runAuthApprove(args []string, stdout, stderr io.Writer) int {
 	if set["db"] {
 		cfg.DBPath = *dbPath
 	}
-	st, err := sqlite.Open(cfg.DBPath)
+	outboundTLSMin, err := cfg.TLS.OutboundMinVersionUint16()
 	if err != nil {
-		fmt.Fprintf(stderr, "vulnfrog server auth approve: open database: %v\n", err)
+		fmt.Fprintf(stderr, "vulnfrog server auth approve: tls.outbound_min_version: %v\n", err)
+		return 1
+	}
+	ctx := context.Background()
+	st, _, err := openHubStore(ctx, cfg, outboundTLSMin)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnfrog server auth approve: open database: %s\n", secret.ScrubSecrets(err.Error()))
 		return 1
 	}
 	defer st.Close()
 
-	ctx := context.Background()
 	dc, err := st.GetOAuthDeviceCodeByUserCode(ctx, userCode)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

@@ -142,6 +142,7 @@ func TestEnterpriseMigrationV27FreshAndPopulatedUpgrade(t *testing.T) {
 		"risk_acceptance_coverages", "webhooks", "webhook_deliveries", "case_external_links",
 		"k8s_posture_snapshots", "oci_digest_scans",
 		"delegated_grants", "delegation_receipts", "decoy_integrations", "decoy_replay_nonces",
+		"ha_rate_limits", "ha_replay_nonces", "ha_stream_leases",
 	} {
 		var count int
 		if err := fresh.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil || count != 1 {
@@ -227,7 +228,7 @@ func TestMigrationV27PreservesSCIM(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		version, tableDelta int
-	}{{25, 5}, {26, -5}, {27, 6}, {28, 4}, {29, 2}} {
+	}{{25, 8}, {26, -2}, {27, 9}, {28, 7}, {29, 5}, {30, 3}} {
 		t.Run(fmt.Sprintf("v%d", tc.version), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "scim.db")
 			raw := openLegacyEnterpriseDB(t, path, tc.version)

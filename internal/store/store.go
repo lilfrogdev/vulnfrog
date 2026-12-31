@@ -437,6 +437,7 @@ type Store interface {
 	K8sOCIStore
 	DelegationStore
 	DecoyStore
+	HACoordinator
 
 	GetDBStats(ctx context.Context) (DBStats, error)
 	Close() error

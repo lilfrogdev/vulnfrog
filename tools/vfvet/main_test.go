@@ -182,6 +182,31 @@ func TestAgentReadonly(t *testing.T) {
 	requireFail(t, res, "cmd/agent/net.go", "network listener", "cmd/agent/server.go", "http.Server", "internal/collectors/write.go", "forbidden file write", "internal/ebpf/open.go", "non-read-only os.OpenFile")
 }
 
+func TestAgentDepsRejectPluginHostAndPostgres(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module github.com/lilfrogdev/vulnfrog\ngo 1.26.12\nrequire github.com/jackc/pgx/v5 v5.14.1\nreplace github.com/jackc/pgx/v5 => ./pgx\n")
+	writeFile(t, root, "pgx/go.mod", "module github.com/jackc/pgx/v5\ngo 1.26.12\n")
+	writeFile(t, root, "pgx/pgx.go", "package pgx\n")
+	writeFile(t, root, "internal/pluginhost/host.go", "package pluginhost\n")
+	writeFile(t, root, "internal/store/postgres/postgres.go", "package postgres\nimport _ \"github.com/jackc/pgx/v5\"\n")
+	writeFile(t, root, "cmd/agent/main.go", `package main
+import (
+	_ "github.com/lilfrogdev/vulnfrog/internal/pluginhost"
+	_ "github.com/lilfrogdev/vulnfrog/internal/store/postgres"
+)
+func main() {}
+`)
+	findings := checkAgentDeps(root)
+	for _, arch := range []string{"amd64", "arm64"} {
+		for _, dep := range []string{"github.com/jackc/pgx/v5", "github.com/lilfrogdev/vulnfrog/internal/pluginhost", "github.com/lilfrogdev/vulnfrog/internal/store/postgres"} {
+			want := "forbidden agent dependency (linux/" + arch + "): " + dep
+			if !strings.Contains(fmt.Sprint(findings), want) {
+				t.Errorf("missing %q in %v", want, findings)
+			}
+		}
+	}
+}
+
 func TestNoTestSleepRatchet(t *testing.T) {
 	root := t.TempDir()
 	allow := "# ratchet\ninternal/bar/zero_test.go 5\ninternal/foo/listed_test.go 2\n"
@@ -275,6 +300,7 @@ go 1.26.12
 require github.com/cilium/ebpf v0.22.0
 
 require (
+	github.com/jackc/pgx/v5 v5.14.1
 	github.com/parquet-go/parquet-go v0.33.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sys v0.50.0
@@ -357,6 +383,7 @@ func TestLayerDAG(t *testing.T) {
 		{"L0->L1", []layerPkg{{Path: "internal/models", Imports: []string{"internal/notification"}}}, []string{"internal/models (L0)", "internal/notification (L1)"}},
 		{"L1->L2", []layerPkg{{Path: "internal/pkgidentity", Imports: []string{"internal/collectors"}}}, []string{"internal/pkgidentity (L1)", "internal/collectors (L2)"}},
 		{"L2->L3", []layerPkg{{Path: "internal/collectors", Imports: []string{"internal/service"}}}, []string{"internal/collectors (L2)", "internal/service (L3)"}},
+		{"postgres->pluginhost", []layerPkg{{Path: "internal/store/postgres", Imports: []string{"internal/pluginhost"}}}, []string{"internal/store/postgres (L2)", "internal/pluginhost (L3)"}},
 		{"L3->L4", []layerPkg{{Path: "internal/api", Imports: []string{"cmd/vulnfrog"}}}, []string{"internal/api (L3)", "cmd/vulnfrog (L4)"}},
 	}
 	for _, tc := range upward {

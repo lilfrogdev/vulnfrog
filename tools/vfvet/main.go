@@ -917,7 +917,7 @@ func checkAgentDeps(root string) []finding {
 		results = append(results, <-ch)
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].arch < results[j].arch })
-	forbidden := regexp.MustCompile(`modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex|pluginhost)|cmd/vulnfrog|golang\.org/x/term`)
+	forbidden := regexp.MustCompile(`modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex|pluginhost)|cmd/vulnfrog|golang\.org/x/term|github\.com/jackc/pgx|internal/store/postgres`)
 	var findings []finding
 	for _, res := range results {
 		if res.err != nil {
@@ -1042,7 +1042,7 @@ var forbiddenDDL = regexp.MustCompile("(?is)\\bCREATE\\s+(?:TEMP\\s+|TEMPORARY\\
 
 func checkStorageBoundary(root string, _ bool) ([]finding, error) {
 	var findings []finding
-	err := walkGoFiles(root, []string{"internal/store/sqlite"}, nonTestFiles, func(rel, full string) error {
+	err := walkGoFiles(root, []string{"internal/store/sqlite", "internal/store/postgres"}, nonTestFiles, func(rel, full string) error {
 		src, err := readSource(full)
 		if err != nil {
 			return err
@@ -1147,6 +1147,7 @@ var layerDAGLayers = map[string]int{
 	"internal/auth/scim":         2,
 	"internal/store":             2,
 	"internal/store/sqlite":      2,
+	"internal/store/postgres":    2,
 	"internal/logstore":          2,
 	"internal/export":            2,
 	"internal/export/ocsf":       2,
@@ -1641,6 +1642,7 @@ func checkTypography(root string, _ bool) ([]finding, error) {
 
 var expectedDirectDeps = []string{
 	"github.com/cilium/ebpf",
+	"github.com/jackc/pgx/v5",
 	"github.com/parquet-go/parquet-go",
 	"golang.org/x/crypto",
 	"golang.org/x/sys",
