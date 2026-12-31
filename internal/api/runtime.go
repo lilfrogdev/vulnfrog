@@ -20,6 +20,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/logstore"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
+	"github.com/lilfrogdev/vulnfrog/internal/service"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
@@ -105,6 +106,38 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 
+	var resumedPending *service.PendingBaselineCommit
+	if s.ebpfBaselines != nil {
+		resumedPending, err = s.ebpfBaselines.ResumePendingCommit(ctx, p.WorkspaceID, host.ID, now)
+		if err != nil {
+			if errors.Is(err, store.ErrBusy) {
+				w.Header().Set("Retry-After", "1")
+				writeError(w, http.StatusServiceUnavailable, "database is busy")
+			} else {
+				writeError(w, http.StatusInternalServerError, "unable to save runtime baselines")
+			}
+			return
+		}
+		if resumedPending != nil && s.behavioral != nil && len(resumedPending.Pending) > 0 {
+			resumedTx := s.behavioral.BeginRuntimeBatch(p.WorkspaceID, host.ID, now)
+			resumedTx.CommitAfterLogAppend(resumedPending.Pending)
+		}
+	}
+
+	var baselineBatch *service.EBPFBaselineBatch
+	if s.ebpfBaselines != nil {
+		baselineBatch, err = s.ebpfBaselines.BeginHostBatch(ctx, p.WorkspaceID, host.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrBusy) {
+				w.Header().Set("Retry-After", "1")
+				writeError(w, http.StatusServiceUnavailable, "database is busy")
+			} else {
+				writeError(w, http.StatusInternalServerError, "unable to load runtime baselines")
+			}
+			return
+		}
+	}
+
 	// In-memory dedup/retry state does not survive Hub restarts; Parquet appends may partially commit on error.
 	var tx *ebpf.BehavioralBatchTx
 	if s.behavioral != nil {
@@ -112,6 +145,20 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		defer tx.Rollback()
 	}
 
+	resumedIDs := map[string][]models.Finding{}
+	if resumedPending != nil {
+		for evtID, list := range resumedPending.Pending {
+			cloned := make([]models.Finding, len(list))
+			copy(cloned, list)
+			resumedIDs[evtID] = cloned
+		}
+	}
+
+	type preparedRuntimeEvent struct {
+		evt  *models.RuntimeEvent
+		meta runtimeEventMeta
+	}
+	prepared := make([]preparedRuntimeEvent, 0, len(req.Events))
 	logEvents := make([]models.SecurityLogEvent, 0, len(req.Events))
 	liveEvents := make([]models.RuntimeEvent, 0, len(req.Events))
 	findingsToUpsert := make([]models.Finding, 0)
@@ -137,6 +184,30 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		}
 		clamped := !origTS.IsZero() && !origTS.Equal(evt.Timestamp)
 		historical := !origTS.IsZero() && origTS.Before(now.Add(-5*time.Minute))
+		if resumedFindings, ok := resumedIDs[evt.ID]; ok {
+			delete(resumedIDs, evt.ID)
+			if tx != nil {
+				tx.MarkBatchSeen(evt.ID)
+			}
+			acceptedCount++
+			hadCustom := false
+			for j := range resumedFindings {
+				resumedFindings[j].LastSeenAt = now
+				if strings.HasPrefix(resumedFindings[j].RuleID, "custom:") {
+					replayedCustomFindings = append(replayedCustomFindings, resumedFindings[j])
+					hadCustom = true
+				}
+			}
+			if hadCustom {
+				replayedCustomEvents++
+			}
+			findingsToUpsert = append(findingsToUpsert, resumedFindings...)
+			freshPending[evt.ID] = resumedFindings
+			if len(resumedFindings) > 0 {
+				allFindingEventIDs = append(allFindingEventIDs, evt.ID)
+			}
+			continue
+		}
 		if tx != nil && tx.IsCommittedDuplicate(evt.ID) {
 			duplicateCount++
 			continue
@@ -182,7 +253,37 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		}
 		sanitizeRuntimePodEvent(evt)
 		liveEvents = append(liveEvents, *evt)
+		prepared = append(prepared, preparedRuntimeEvent{
+			evt:  evt,
+			meta: runtimeEventMeta{origTS: origTS, clamped: clamped, historical: historical},
+		})
+	}
+	for leftoverID, leftoverFindings := range resumedIDs {
+		freshPending[leftoverID] = leftoverFindings
+	}
 
+	// Evaluate live custom rules before baseline learning so critical custom matches poison profiles.
+	liveFindings, liveByEvent, liveBatchRes := s.evaluateLiveRuntimeEvents(ctx, p.WorkspaceID, *host, liveEvents, policy, now)
+	liveCriticalByEvent := map[string][]ebpf.DetectionMatch{}
+	for _, m := range liveBatchRes.Matches {
+		evtID := ebpf.SanitizeRuntimeEventID(m.EventID)
+		if evtID == "" {
+			continue
+		}
+		ruleID := canonicalCustomRuleID(m.RuleID)
+		if !ebpf.IsNonSuppressibleRule(ruleID, m.Severity) {
+			continue
+		}
+		liveCriticalByEvent[evtID] = append(liveCriticalByEvent[evtID], ebpf.DetectionMatch{
+			RuleID:   ruleID,
+			Title:    m.Title,
+			Severity: m.Severity,
+		})
+	}
+
+	for _, item := range prepared {
+		evt := item.evt
+		meta := item.meta
 		canaryMatch, matchedCanary, isCanary := ebpf.EvaluateCanaryAccess(evt, policy.CanaryPaths)
 		var match ebpf.DetectionMatch
 		var matched bool
@@ -200,10 +301,34 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		var behavioralAlerts []ebpf.BehavioralAlert
 		if tx != nil {
 			behavioralEvt := *evt
-			if !origTS.IsZero() {
-				behavioralEvt.Timestamp = origTS
+			if !meta.origTS.IsZero() {
+				behavioralEvt.Timestamp = meta.origTS
 			}
 			behavioralAlerts = tx.ObserveRuntime(behavioralEvt, policy.RuntimeAllowlist, policy.CanaryPaths, now)
+		}
+		var baselineRes ebpf.BaselineEvalResult
+		if baselineBatch != nil && !meta.historical {
+			customCritical := liveCriticalByEvent[evt.ID]
+			allMatches := make([]ebpf.DetectionMatch, 0, len(behavioralAlerts)+len(customCritical)+1)
+			if matched {
+				allMatches = append(allMatches, match)
+			}
+			for j := range behavioralAlerts {
+				allMatches = append(allMatches, behavioralAlerts[j].Match)
+			}
+			allMatches = append(allMatches, customCritical...)
+			baselineRes = baselineBatch.EvaluateEvent(evt, allMatches, now)
+			if baselineRes.SuppressedPrimary {
+				matched = false
+				match = ebpf.DetectionMatch{}
+				evt.RuleID = ""
+				evt.RuleTitle = ""
+				evt.MITRETechnique = ""
+				evt.Severity = models.SeverityInfo
+			}
+			if len(baselineRes.SuppressedRuleIDs) > 0 {
+				behavioralAlerts = filterSuppressedBehavioralAlerts(behavioralAlerts, baselineRes.SuppressedRuleIDs)
+			}
 		}
 		// Evaluate on the raw event, then scrub and bound everything before persistence or alerting.
 		ebpf.RedactRuntimeEvent(evt)
@@ -216,7 +341,6 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		}
 		truncateRuntimeEventFields(evt)
 
-		meta := runtimeEventMeta{origTS: origTS, clamped: clamped, historical: historical}
 		logEvents = append(logEvents, ebpf.EventToLogEvent(*evt))
 		evtFindings := make([]models.Finding, 0)
 		if matched && models.SeverityRank(match.Severity) >= models.SeverityRank(models.SeverityHigh) {
@@ -232,6 +356,11 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			logEvents = append(logEvents, ebpf.EventToLogEvent(alert.Event))
 			evtFindings = append(evtFindings, runtimeBehavioralFindingWithMeta(p.WorkspaceID, *host, alert, now, meta))
 		}
+		if baselineRes.Deviation != nil {
+			evtFindings = append(evtFindings, runtimeBaselineDeviationFinding(p.WorkspaceID, *host, *evt, baselineRes, now, meta))
+			deviationEvent := runtimeBaselineDeviationEvent(p.WorkspaceID, *host, evt.ID, *evt, baselineRes)
+			logEvents = append(logEvents, ebpf.EventToLogEvent(deviationEvent))
+		}
 		findingsToUpsert = append(findingsToUpsert, evtFindings...)
 		freshPending[evt.ID] = evtFindings
 		if len(evtFindings) > 0 {
@@ -239,7 +368,6 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		}
 	}
 
-	liveFindings, liveByEvent, liveBatchRes := s.evaluateLiveRuntimeEvents(ctx, p.WorkspaceID, *host, liveEvents, policy, now)
 	if len(liveFindings) > 0 {
 		findingsToUpsert = append(findingsToUpsert, liveFindings...)
 		for evtID, extra := range liveByEvent {
@@ -259,6 +387,21 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 				tx.Rollback()
 			}
 			writeError(w, http.StatusInternalServerError, "unable to store runtime events")
+			return
+		}
+	}
+	if baselineBatch != nil {
+		if err := baselineBatch.Commit(ctx); err != nil && !errors.Is(err, store.ErrEBPFBaselineCapacity) {
+			s.ebpfBaselines.SavePendingCommit(p.WorkspaceID, host.ID, baselineBatch, freshPending, now)
+			if tx != nil {
+				tx.Rollback()
+			}
+			if errors.Is(err, store.ErrBusy) {
+				w.Header().Set("Retry-After", "1")
+				writeError(w, http.StatusServiceUnavailable, "database is busy")
+			} else {
+				writeError(w, http.StatusInternalServerError, "unable to save runtime baselines")
+			}
 			return
 		}
 	}

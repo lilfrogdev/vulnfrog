@@ -513,6 +513,9 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request, p *aut
 		if s.behavioral != nil {
 			s.behavioral.ResetHost(hostID)
 		}
+		if s.ebpfBaselines != nil {
+			s.ebpfBaselines.ResetHost(hostID)
+		}
 		if s.overseer != nil {
 			s.overseer.DeleteHost(p.WorkspaceID, hostID)
 		}

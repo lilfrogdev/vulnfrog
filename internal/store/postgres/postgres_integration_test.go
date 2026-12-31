@@ -93,7 +93,9 @@ func TestPostgresMigrationIdempotencyAndConcurrentBoot(t *testing.T) {
 	ctx, s := t.Context(), testPostgres(t)
 	dsn := postgresSchemaDSN(t, s)
 	// Recreate Lane D's v29 schema with a live HA nonce before concurrent upgrades.
-	_, err := s.db.ExecContext(ctx, `DROP TABLE delegation_receipts, delegated_grants, decoy_replay_nonces, decoy_integrations, governance_prune_leases;
+	_, err := s.db.ExecContext(ctx, `DROP TABLE delegation_receipts, delegated_grants, decoy_replay_nonces, decoy_integrations, governance_prune_leases, ebpf_workload_baselines;
+		DROP TRIGGER trg_hosts_clear_ebpf_workload_baselines ON hosts;
+		DROP FUNCTION clear_host_ebpf_workload_baselines();
 		DROP TRIGGER trg_analysis_jobs_clear_lease_token ON analysis_jobs;
 		ALTER TABLE analysis_jobs DROP COLUMN lease_token;
 		ALTER TABLE governance_chain_meta DROP COLUMN prune_token;
@@ -139,15 +141,15 @@ func TestPostgresMigrationIdempotencyAndConcurrentBoot(t *testing.T) {
 
 	var maxVersion, versionCount int
 	mustNoErr(t, s.db.QueryRowContext(ctx,
-		`SELECT MAX(version), COUNT(*) FILTER (WHERE version BETWEEN 28 AND 32) FROM schema_migrations`).Scan(&maxVersion, &versionCount))
-	if schemaVersion != 32 || maxVersion != schemaVersion || versionCount != 5 {
+		`SELECT MAX(version), COUNT(*) FILTER (WHERE version BETWEEN 28 AND 33) FROM schema_migrations`).Scan(&maxVersion, &versionCount))
+	if schemaVersion != 33 || maxVersion != schemaVersion || versionCount != 6 {
 		t.Fatalf("schema version max=%d count=%d constant=%d", maxVersion, versionCount, schemaVersion)
 	}
 	var tables, nonces int
 	mustNoErr(t, s.db.QueryRowContext(ctx, `SELECT COUNT(*), (SELECT COUNT(*) FROM ha_replay_nonces WHERE scope='upgrade')
 		FROM pg_tables WHERE schemaname=current_schema() AND tablename IN
-		('delegated_grants','delegation_receipts','decoy_integrations','decoy_replay_nonces','governance_prune_leases')`).Scan(&tables, &nonces))
-	if tables != 5 || nonces != 1 {
+		('delegated_grants','delegation_receipts','decoy_integrations','decoy_replay_nonces','governance_prune_leases','ebpf_workload_baselines')`).Scan(&tables, &nonces))
+	if tables != 6 || nonces != 1 {
 		t.Fatalf("upgrade tables=%d nonces=%d", tables, nonces)
 	}
 	ws := models.DefaultWorkspaceID

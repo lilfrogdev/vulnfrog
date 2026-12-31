@@ -438,6 +438,7 @@ type Store interface {
 	DelegationStore
 	DecoyStore
 	HACoordinator
+	EBPFBaselineStore
 
 	GetDBStats(ctx context.Context) (DBStats, error)
 	Close() error
