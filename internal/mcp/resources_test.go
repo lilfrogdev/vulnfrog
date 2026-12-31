@@ -291,8 +291,8 @@ func TestResourceCapabilitiesAndDiscovery(t *testing.T) {
 	if modernTemplates["resultType"] != "complete" || modernTemplates["ttlMs"] != float64(0) || modernTemplates["cacheScope"] != "private" {
 		t.Fatalf("modern templates/list metadata = %+v", modernTemplates)
 	}
-	if len(asSlice(t, modernTemplates["resourceTemplates"])) != 6 {
-		t.Fatalf("ordinary templates = %d, want 6", len(asSlice(t, modernTemplates["resourceTemplates"])))
+	if len(asSlice(t, modernTemplates["resourceTemplates"])) != 7 {
+		t.Fatalf("ordinary templates = %d, want 7", len(asSlice(t, modernTemplates["resourceTemplates"])))
 	}
 
 	modernRead := evResultMap(t, evRequest(t, s, token, "resources/read",
@@ -1748,7 +1748,7 @@ func TestResourceListIncrementalPaginationAcrossSections(t *testing.T) {
 	for _, hostID := range []string{"hst_inc_00", "hst_inc_01", "hst_inc_02", "hst_inc_03"} {
 		want = append(want, "vulnfrog://hosts/"+hostID+"/risk")
 	}
-	want = append(want, "vulnfrog://crypto/cbom", "vulnfrog://lessons")
+	want = append(want, "vulnfrog://crypto/cbom", "vulnfrog://lessons", "vulnfrog://cloud/posture")
 	if len(seen) != len(want) {
 		t.Fatalf("paginated resources = %d, want %d (seen=%v)", len(seen), len(want), seen)
 	}
@@ -1757,8 +1757,8 @@ func TestResourceListIncrementalPaginationAcrossSections(t *testing.T) {
 			t.Fatalf("missing resource %q in paginated results", uri)
 		}
 	}
-	if pages != 7 {
-		t.Fatalf("pages = %d, want 7", pages)
+	if pages != 8 {
+		t.Fatalf("pages = %d, want 8", pages)
 	}
 	if counting.maxCaseLimit > 4 || counting.maxCaseLimit == 0 {
 		t.Fatalf("ListCases max limit = %d, want small incremental batch <= 4", counting.maxCaseLimit)

@@ -1206,6 +1206,7 @@ var migrations = []migration{
 	migrationHACoordination,
 	migrationHAFencing,
 	migrationEBPFBaseline,
+	migrationCloudPosture,
 }
 
 func backfillHostTagsTx(ctx context.Context, tx sqlTxConn) error {

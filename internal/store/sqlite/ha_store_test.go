@@ -30,8 +30,8 @@ func TestHAMigrationFromV30(t *testing.T) {
 	err = s.db.QueryRow(`SELECT (SELECT MAX(version) FROM schema_migrations), count(*) FROM sqlite_schema
 		WHERE type='table' AND name IN ('delegated_grants','delegation_receipts','decoy_integrations',
 		'decoy_replay_nonces','ha_rate_limits','ha_replay_nonces','ha_stream_leases',
-		'governance_prune_leases','ebpf_workload_baselines')`).Scan(&version, &tables)
-	if err != nil || version != expectedSchemaVersion || tables != 9 {
+		'governance_prune_leases','ebpf_workload_baselines','cloud_assets','cloud_posture_snapshots')`).Scan(&version, &tables)
+	if err != nil || version != expectedSchemaVersion || tables != 11 {
 		t.Fatalf("version=%d tables=%d err=%v", version, tables, err)
 	}
 	now := time.Unix(100, 0)

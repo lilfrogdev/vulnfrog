@@ -403,6 +403,8 @@ func (a *cliApp) run(args []string) int {
 		return a.cmdExport(cmdArgs, g)
 	case "decoys":
 		return a.cmdDecoys(cmdArgs, g)
+	case "cloud":
+		return a.cmdCloud(cmdArgs, g)
 	case "webhooks":
 		return a.cmdWebhooks(cmdArgs, g)
 	case "events":
@@ -529,6 +531,7 @@ Commands:
   Enterprise workflow
     export        Export OCSF events
     decoys        Manage host-bound external decoy integrations
+    cloud         Import cloud posture scans and view posture and snapshots
     webhooks      Manage unified signed webhooks and delivery history
     events        Pull workspace events with cursor pagination
     scim          Manage SCIM 2.0 tokens and group role mappings
