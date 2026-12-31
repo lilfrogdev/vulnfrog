@@ -310,9 +310,10 @@ raw log, runtime-event, or audit data; those stay in the external log store.
 `host.revision` also lets clients detect ordering: compare the revision before and
 after an asynchronous ingest instead of relying on wall-clock timestamps.
 
-The current SQLite schema is **v28** (migrations 1-28 in
-`internal/store/sqlite/migrations.go`, `migrations_apifirst.go`, and
-`migrations_k8s_oci.go`). Historical migrations remain unchanged.
+The current SQLite schema is **v32** (migrations 1-32 in
+`internal/store/sqlite/migrations.go`, `migrations_apifirst.go`,
+`migrations_k8s_oci.go`, `migrations_delegation.go`, `migrations_decoys.go`,
+`migrations_ha.go`, and `migrations_ha_fencing.go`). Historical migrations remain unchanged.
 Migration 12 added `hosts.revision` and `analysis_jobs`, 14 added
 `hosts.inventory_hash` and composite indexes, 15 added compact host snapshot
 summaries, 20 added overlapping dual-token agent credential slots, 21-23 added
@@ -326,8 +327,54 @@ and FTS5 search for findings and inventory packages. Migration 27 adds unified w
 and SIEM tables. All five SCIM tables remain intact. Migration 28 stores
 up to 200 posture snapshots per Kubernetes cluster in `k8s_posture_snapshots`
 and the latest OCI scan per digest and platform in `oci_digest_scans`. Both
-tables are workspace-scoped. Raw security logs, runtime events, and audit
-rows remain in the external log store.
+tables are workspace-scoped. Migration 29 adds `delegated_grants` and append-only
+`delegation_receipts`; migration 30 adds `decoy_integrations` and
+`decoy_replay_nonces`; migration 31 adds the HA coordination tables
+`ha_rate_limits`, `ha_stream_leases`, and `ha_replay_nonces`; migration 32 adds
+DB-fenced cryptographic lease tokens (`analysis_jobs.lease_token`,
+`governance_chain_meta.prune_token`, and `governance_prune_leases`). Raw security logs,
+runtime events, and audit rows remain in the external log store.
+
+### PostgreSQL HA lease fencing and coordination
+
+The PostgreSQL store (schema version 32) backs multiple active server replicas
+with shared database coordination, where PostgreSQL is the sole source of truth
+with zero process-local lease or prune tracking state across replicas:
+
+- **Analysis job leases.** `LeaseAnalysisJob` selects the oldest eligible job
+  with `FOR UPDATE SKIP LOCKED`, increments its persisted `attempts` counter,
+  sets `lease_until`, and persists a fresh cryptographic 16-byte random hex
+  `lease_token` on `analysis_jobs`. `CompleteAnalysisJob`, `FailAnalysisJob`,
+  and `ReleaseAnalysisJob` require the matching `snapshot_id` and `lease_token`
+  while `status = 'running'` and clear `lease_token` on transition; non-running
+  updates also clear `lease_token` via trigger. `RecoverRunningAnalysisJobs`
+  recovers only expired leases. A stalled replica therefore cannot complete,
+  fail, or release a newer replica's lease (even on the same `snapshot_id` or
+  same attempt number), and live leases held by a peer are never stolen on
+  startup.
+- **Governance prune leases.** `BeginGovernancePrune` acquires a per-workspace
+  advisory lock, purges expired rows from `governance_prune_leases`, inserts a
+  fresh cryptographic 16-byte random hex `prune_token`, and synchronizes
+  `governance_chain_meta` (`prune_active`, `prune_started_at_ms`, `prune_token`).
+  `FinishGovernancePrune` requires the matching `prune_token` and rejects stale,
+  unmatched, or replayed finishes with zero state mutation, including identical
+  `headSeq` recovery after crash or expiry. Stale prune leases are reclaimed by
+  `RecoverAbandonedGovernancePrunes` after the prune lease TTL while preserving
+  still-live sibling leases.
+- **Outbox and governance chain.** `ClaimPendingDeliveries` claims outbox items
+  across replicas with `FOR UPDATE SKIP LOCKED` and fenced attempt updates.
+  Governance audit appends take a per-workspace advisory lock so sequence numbers
+  and hash links stay monotonic under concurrent replica writes.
+- **Shared HTTP coordination.** When the driver is `postgres`, the server wraps
+  its handler in HA middleware backed by `ha_rate_limits`, `ha_stream_leases`,
+  and `ha_replay_nonces`: rate-limit buckets are shared across replicas and fail
+  closed with `503` on store errors, MCP `events/stream` requests acquire
+  renewable per-principal leases (default 8 concurrent streams per principal,
+  90s TTL, renewed every 30s) and release them on disconnect, and OIDC callback
+  state is claimed once across replicas by a hashed replay nonce. Expired HA
+  state is pruned every five minutes. SQLite keeps serving these tables for
+  single-node compatibility, while only PostgreSQL enables cross-replica HA
+  semantics.
 
 ## Liveness, readiness and evidence confidence
 
@@ -343,6 +390,20 @@ A ready server can still have incomplete evidence. Check `evidence_confidence` i
 - Coverage: `observed_hosts`, `total_hosts`, `awaiting_first_snapshot`, `stale_hosts`, `collector_gaps`.
 - Analysis and advisories: `analysis_pending`, `analysis_failed`, `advisory_status`.
 - Capture and delivery: `runtime_capture_dropped`, `runtime_delivery_dropped`, `outbox_dead_letter`, `log_upload_failed`.
+- Runtime watchdog: `runtime_stalled_hosts`, `runtime_sustained_drop_hosts`.
+
+The Runtime Watchdog Overseer contributes `runtime_stalled_hosts` and
+`runtime_sustained_drop_hosts` to evidence confidence. Any stalled host or
+sustained-drop host adds a reason and degrades confidence to at least `degraded`;
+if every observed host has a stalled sensor or sustained drops, confidence is
+capped at `low`. Per-host `runtime_overseer` status is projected only for
+principals with `runtime:read`. The gauges
+`vulnfrog_runtime_overseer_stalled_hosts` and
+`vulnfrog_runtime_overseer_sustained_drop_hosts` and the counter
+`vulnfrog_runtime_overseer_events_total{signal=...}` are exposed on the metrics
+listener. See
+[DETECTION_AND_COMPLIANCE.md](DETECTION_AND_COMPLIANCE.md#runtime-watchdog-overseer)
+for thresholds and signals.
 
 ## Fleet-scale SQLite and Parquet behavior (v0.15.0)
 
@@ -631,16 +692,109 @@ server:
 `logs_enabled`, `logs_interval`, `log_cursor_file`, `ebpf_enabled`,
 `runtime_interval`.
 
+### PostgreSQL database configuration
+
+`server.database` selects the metadata store. `driver` accepts `sqlite` (the
+default when unset) or `postgres`. `url` (or `VULNFROG_DATABASE_URL`) is required
+for postgres and must be a PostgreSQL connection string. Pool and TLS fields are:
+
+| Key | Env var | Behavior |
+| --- | --- | --- |
+| `server.database.driver` | `VULNFROG_DATABASE_DRIVER` | `sqlite` or `postgres`; other values fail startup |
+| `server.database.url` | `VULNFROG_DATABASE_URL` | PostgreSQL DSN; redacted in errors and logs |
+| `server.database.max_open_conns` | `VULNFROG_DATABASE_MAX_OPEN_CONNS` | Integer `>= 0`; `0` leaves the pgx pool default |
+| `server.database.max_idle_conns` | `VULNFROG_DATABASE_MAX_IDLE_CONNS` | Integer `>= 0`; must not exceed `max_open_conns` when that is nonzero |
+| `server.database.conn_max_lifetime` | `VULNFROG_DATABASE_CONN_MAX_LIFETIME` | Go duration (`0` or empty leaves the driver default); negative values fail startup |
+| `server.database.sslmode` | `VULNFROG_DATABASE_SSLMODE` | `disable`, `allow`, `prefer`, `require`, `verify-ca`, or `verify-full` |
+| `server.database.allow_insecure` | `VULNFROG_DATABASE_ALLOW_INSECURE` | Boolean; required to permit `disable`, `allow`, or `prefer` against a remote host |
+
+```yaml
+server:
+  database:
+    driver: postgres
+    url: "postgres://vulnfrog:${VULNFROG_DATABASE_PASSWORD}@db.example.com:5432/vulnfrog"
+    max_open_conns: 16
+    max_idle_conns: 8
+    conn_max_lifetime: "30m"
+    sslmode: verify-full
+    allow_insecure: false
+```
+
+Remote hosts default to `verify-full` when no sslmode is supplied. TLS 1.2 is
+the minimum (the outbound TLS floor follows `server.tls.outbound_min_version`,
+default `1.2`), `verify-full` enforces the configured hostname, and connection
+fallbacks must satisfy the same TLS policy. PostgreSQL MD5 authentication is
+rejected: the driver sets `!md5` and expects SCRAM-SHA-256. The pure-Go pgx
+driver is FIPS 140-3 compatible. Startup applies schema migrations 28-32 under
+a `pg_advisory_xact_lock`, then bootstraps the default workspace idempotently.
+PostgreSQL enables the HA middleware described under
+[PostgreSQL HA deployment](SETUP.md#postgresql-ha-deployment) and
+[Durable analysis pipeline and host revisions](#durable-analysis-pipeline-and-host-revisions).
+
+### Signed subprocess plugins
+
+Hub-side plugins are disabled by default. Configure `server.plugins` with an
+absolute plugin directory and a pinned ECDSA P-256 public key or keyring, then
+explicitly allowlist each plugin name and binary digest:
+
+```yaml
+server:
+  plugins:
+    dir: "/usr/libexec/vulnfrog/plugins"          # default when allow is non-empty
+    pubkey_file: "/etc/vulnfrog/plugins.pub.pem"  # required when allow is set
+    default_timeout: "30s"
+    allow:
+      - name: aws
+        version: "v0.1.0"                         # optional canonical semver
+        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        perm: "compliance:read"                  # optional RBAC gate for plugin tools/resources
+        # any_perms: []
+        # all_perms: []
+        allowed_env:
+          - "AWS_REGION"                          # only allowlisted env vars reach the child
+```
+
+| Key | Behavior |
+| --- | --- |
+| `server.plugins.dir` | Absolute path without `..`, control characters, or unsafe trust paths; defaults to `/usr/libexec/vulnfrog/plugins` when `allow` is non-empty |
+| `server.plugins.pubkey_file` | Absolute PEM file holding 1 to 16 distinct ECDSA P-256 public keys; required whenever `allow` is configured |
+| `server.plugins.default_timeout` | Positive Go duration such as `30s`; bounds each plugin subprocess invocation |
+| `server.plugins.allow[].name` | Plugin name matching the signed manifest and tool/resource prefix; duplicates are rejected |
+| `server.plugins.allow[].version` | Optional canonical semver `vX.Y.Z`; when set, the installed version must match |
+| `server.plugins.allow[].sha256` | Required 64-character lowercase hex SHA-256 of the platform plugin binary |
+| `server.plugins.allow[].allowed_env` | Allowlisted environment variable names exposed to the subprocess; sensitive prefixes such as `VULNFROG_`, `LD_`, `DYLD_`, `OIDC_`, `SCIM_`, `DATABASE_`, `DB_`, `SESSION_`, `PROOF_`, `GODEBUG`, and `GOFIPS140` are rejected |
+| `server.plugins.allow[].perm`, `any_perms`, `all_perms` | Optional Hub policy override applied to the plugin's declared MCP tool/resource permissions; every declared tool/resource still requires a valid RBAC permission |
+
+Fail-closed rules matter: `server.plugins.allow_unsigned_dev: true` is rejected
+at config load with "forbidden on Hub; unsigned plugins are strictly CLI-only",
+unsigned development plugins are never loaded in Hub mode, and Hub verification
+requires root-owned, non-group/world-writable files under trusted absolute paths.
+The plugin directory, `plugins.lock.json`, manifest, checksums, signature, and
+binary are re-verified on load; the binary hash must match both the signed
+manifest and the Hub pin, and each invocation re-checks the binary on disk.
+Plugins run as isolated child subprocesses via `--vulnfrog-plugin-rpc` over NDJSON
+JSON-RPC 2.0 (`plugin/describe`, `scan/run`, `mcp/call`), receive only the
+scrubbed base environment plus allowlisted variables (and `VULNFROG_AIRGAP_MODE=1`
+when air-gap mode is active), have bounded output (16 MiB scan, 512 KiB MCP
+response, 64 KiB stderr), and are killed by process group on timeout on Linux. Plugin MCP
+tools must be prefixed with `<name>_` and declare an RBAC permission; plugin
+resources must stay under `vulnfrog://plugins/<name>/`. Plugin MCP calls and
+resource reads are audited as `plugin.tool.call` and `plugin.resource.read`,
+response fields are secret-scrubbed, and delegated-grant or case-scoped tokens
+are denied plugin tools/resources.
+
 ### Environment variables
 
 | Component | Variables |
 | --- | --- |
 | Server | `VULNFROG_LISTEN_ADDR`, `VULNFROG_BASE_URL`, `VULNFROG_DB_PATH`, `VULNFROG_SESSION_SECRET`, `VULNFROG_ADMIN_EMAIL`, `VULNFROG_ADMIN_PASSWORD`, `VULNFROG_ALLOW_HTTP_BOOTSTRAP`, `VULNFROG_COOKIE_SECURE`, `VULNFROG_ENABLE_OSV`, `VULNFROG_PUBLIC_URL`, `VULNFROG_METRICS_LISTEN`, `VULNFROG_OFFLINE_BUNDLE`, `VULNFROG_OFFLINE_BUNDLE_MAX_AGE`, `VULNFROG_BUNDLE_PUBKEY`, `VULNFROG_PROOF_SIGNING_KEY_FILE`, `VULNFROG_AGENT_DOWNLOAD_URL`, `VULNFROG_AGENT_BINARY_DIR`, `VULNFROG_AIRGAP_MODE`, `VULNFROG_ADVISORY_REFRESH_INTERVAL`, `VULNFROG_EPSS_SPIKE_THRESHOLD`, `VULNFROG_TLS_MODE`, `VULNFROG_TLS_MIN_VERSION`, `VULNFROG_TLS_OUTBOUND_MIN_VERSION`, `VULNFROG_TLS_DOMAINS`, `VULNFROG_TLS_EMAIL`, `VULNFROG_TLS_CACHE_DIR`, `VULNFROG_TLS_HTTP_LISTEN_ADDR`, `VULNFROG_TLS_DIRECTORY_URL`, `VULNFROG_TLS_CERT_FILE`, `VULNFROG_TLS_KEY_FILE` |
+| Server database | `VULNFROG_DATABASE_DRIVER`, `VULNFROG_DATABASE_URL`, `VULNFROG_DATABASE_MAX_OPEN_CONNS`, `VULNFROG_DATABASE_MAX_IDLE_CONNS`, `VULNFROG_DATABASE_CONN_MAX_LIFETIME`, `VULNFROG_DATABASE_SSLMODE`, `VULNFROG_DATABASE_ALLOW_INSECURE` |
 | Server log store | `VULNFROG_LOG_DRIVER`, `VULNFROG_LOG_DIR`, `VULNFROG_LOG_RETENTION_DAYS`, `VULNFROG_S3_ENDPOINT`, `VULNFROG_S3_REGION`, `VULNFROG_S3_BUCKET`, `VULNFROG_S3_PREFIX`, `VULNFROG_S3_ACCESS_KEY`, `VULNFROG_S3_SECRET_KEY`, `VULNFROG_S3_TIMEOUT`, `VULNFROG_S3_RECONCILE_INTERVAL`, `VULNFROG_S3_UPLOAD_CONCURRENCY`, `VULNFROG_S3_UPLOADS_PER_PASS`, `VULNFROG_S3_PASS_BUDGET`, `VULNFROG_PARQUET_COMPACT_MIN_FILES`, `VULNFROG_PARQUET_AUTO_COMPACT_MIN_FILES`, `VULNFROG_PARQUET_COMPACT_BATCH_MIB` |
 | Server tuning and retention | `VULNFROG_AUTO_CLOSE_VERIFIED_CASES`, `VULNFROG_STALE_SNAPSHOT_THRESHOLD`, `VULNFROG_OFFLINE_CHECK_INTERVAL`, `VULNFROG_ANALYSIS_WORKERS`, `VULNFROG_ANALYSIS_MAX_PENDING`, `VULNFROG_DELIVERY_WORKERS`, `VULNFROG_DELIVERY_POLL_INTERVAL`, `VULNFROG_PRUNE_INTERVAL`, `VULNFROG_SNAPSHOT_PRUNE_BUDGET_MIB`, `VULNFROG_HISTORY_RETENTION_DAYS`, `VULNFROG_SNAPSHOT_RETENTION_DAYS` |
 | Server OIDC SSO | `VULNFROG_OIDC_ENABLED`, `VULNFROG_OIDC_DISPLAY_NAME`, `VULNFROG_OIDC_ISSUER_URL`, `VULNFROG_OIDC_CLIENT_ID`, `VULNFROG_OIDC_CLIENT_SECRET`, `VULNFROG_OIDC_SCOPES`, `VULNFROG_OIDC_ALLOWED_DOMAINS`, `VULNFROG_OIDC_EMAIL_VERIFIED_REQUIRED`, `VULNFROG_OIDC_GROUP_CLAIM`, `VULNFROG_OIDC_GROUP_ROLE_MAP`, `VULNFROG_OIDC_DEFAULT_ROLE`, `VULNFROG_OIDC_AUTO_PROVISION`, `VULNFROG_OIDC_DISABLE_PASSWORD_LOGIN`, `VULNFROG_OIDC_ALLOW_INSECURE_HTTP` |
 | Server rate limits | `VULNFROG_RATE_LIMIT_ENABLED`, `VULNFROG_RATE_LIMIT_TRUSTED_PROXIES`, `VULNFROG_RATE_LIMIT_MAX_BUCKETS`, `VULNFROG_RATE_LIMIT_AUTH_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AUTH_BURST`, `VULNFROG_RATE_LIMIT_PAIRING_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PAIRING_BURST`, `VULNFROG_RATE_LIMIT_PUBLIC_PER_MINUTE`, `VULNFROG_RATE_LIMIT_PUBLIC_BURST`, `VULNFROG_RATE_LIMIT_AGENT_PER_MINUTE`, `VULNFROG_RATE_LIMIT_AGENT_BURST`, `VULNFROG_RATE_LIMIT_API_PER_MINUTE`, `VULNFROG_RATE_LIMIT_API_BURST` |
 | CLI | `VULNFROG_URL`, `VULNFROG_API_KEY`, `VULNFROG_WORKSPACE`, `VULNFROG_CLIENT_TLS_MIN_VERSION`, `XDG_CONFIG_HOME`, `NO_COLOR` |
+| CLI plugins | `VULNFROG_PLUGIN_DIR`, `VULNFROG_PLUGIN_PUBKEY`, `VULNFROG_AIRGAP_MODE` (also used by `vulnfrog serve` for server air-gap mode) |
 | Agent | `VULNFROG_SERVER_URL`, `VULNFROG_AGENT_TOKEN`, `VULNFROG_ENROLL_TOKEN` (preferred), `VULNFROG_ENROLLMENT_TOKEN` (legacy), `VULNFROG_INTERVAL`, `VULNFROG_INVENTORY_INTERVAL`, `VULNFROG_HEARTBEAT`, `VULNFROG_AGENT_TLS_MIN_VERSION`, `VULNFROG_TLS_PATHS`, `VULNFROG_TLS_ENDPOINTS`, `VULNFROG_DOCKER_SOCKET`, `VULNFROG_AGENT_TAGS`, `VULNFROG_RETAIN_PROCESS_ARGS`, `VULNFROG_INSECURE_SKIP_TLS`, `VULNFROG_FIM_PATHS`, `VULNFROG_CANARY_PATHS`, `VULNFROG_ENABLE_LOGS`, `VULNFROG_LOGS_INTERVAL`, `VULNFROG_LOG_CURSOR_FILE`, `VULNFROG_ENABLE_EBPF`, `VULNFROG_RUNTIME_INTERVAL` |
 
 ### FIM, log shipping, and runtime detection
@@ -1462,10 +1616,64 @@ timestamps authenticate when a bundle was signed but do not by themselves preven
 rollback to an older validly signed bundle. Set `offline_bundle_max_age` (and
 refresh bundles before it lapses) when age-based rollback resistance is required.
 
+### Air-gapped plugins
+
+Signed subprocess plugins are packaged and installed entirely offline. Build a
+deterministic signed plugin bundle on a connected workstation, copy the bundle and
+public key across the air gap, and install from local disk:
+
+```bash
+# On the build host (source directory containing plugin.yaml and binaries, or a manifest path)
+vulnfrog plugin pack ./plugins/cloud-aws -o aws.tar.gz --sign-key plugin.key.pem
+
+# On the offline host
+vulnfrog plugin install --offline aws.tar.gz --pubkey plugin.pub.pem --airgap
+vulnfrog plugin verify aws --pubkey plugin.pub.pem
+vulnfrog plugin list
+vulnfrog plugin run aws --pubkey plugin.pub.pem --airgap -- --snapshot account.json --json
+```
+
+The bundle is a deterministic `.tar.gz` archive containing `plugin.yaml`,
+`SHA256SUMS` (including the signed `# vulnfrog-plugin: <name>@<version>` header),
+`SHA256SUMS.sig` (detached ECDSA P-256 signature over the checksums), and one or
+more declared platform binaries. `plugin install` rejects any online source
+(`http://`, `https://`, or `scheme://`) and requires `--offline`; `--pubkey` or
+`VULNFROG_PLUGIN_PUBKEY` is required unless `--allow-unsigned-dev` is passed in
+CLI mode. Installation writes `<plugin-dir>/<name>/` plus `plugins.lock.json`,
+refuses downgrades, rejects undeclared archive entries and trailing data, and
+re-verifies the manifest checksum, binary checksum, signature, `min_vulnfrog_version`,
+platform support, and lockfile match. `--plugin-dir` or `VULNFROG_PLUGIN_DIR`
+selects the plugin directory (default `$XDG_DATA_HOME/vulnfrog/plugins`, falling
+back to `~/.local/share/vulnfrog/plugins`). `--airgap` (or
+`VULNFROG_AIRGAP_MODE=true`) fails closed unless the manifest declares
+`supports_airgap: true` and exports `VULNFROG_AIRGAP_MODE=1` to each plugin
+subprocess. `plugin remove <name>` deletes the installed directory and lockfile
+entry. Unknown commands that match an installed plugin's declared CLI command are
+dispatched to that plugin after verification; plugin shadowing of built-in
+commands is rejected.
+
+Two first-party plugins ship in the repository, both version `v0.1.0` with
+`min_vulnfrog_version: v0.22.0`, `supports_airgap: true`, and read-only MCP
+declarations:
+
+| Plugin | Capabilities and isolation | MCP surface |
+| --- | --- | --- |
+| `plugins/cloud-aws` (name `aws`) | Read-only AWS CSPM snapshot and live SigV4 evaluator. CLI `aws` accepts `--snapshot file.json` or `--live [--region us-east-1] [--endpoint-url URL] [--airgap] [--json]`; scanner `aws-cspm` covers `aws-iam`, `aws-s3`, `aws-ec2-sg`, `aws-kms`, and `aws-imds-eks` with rules `AWS-IAM-001` through `AWS-EKS-002`. Live mode uses read-only AWS APIs and credentials only from allowlisted environment variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`; egress is limited to AWS service domains such as `sts.amazonaws.com`, `iam.amazonaws.com`, `s3.amazonaws.com`, `ec2.amazonaws.com`, `kms.amazonaws.com`, and `eks.amazonaws.com`; `--airgap` or `VULNFROG_AIRGAP_MODE=1` blocks all live network access. | Tool `aws_scan_account` (`read_only: true`, `compliance:read`) and resource `vulnfrog://plugins/aws/posture` (`compliance:read`). |
+| `plugins/migrate-wazuh` (name `migrate-wazuh`) | Offline Wazuh agent migration planner and readiness assessor. CLI `migrate-wazuh` accepts `--export-file agents.json [--out-dir DIR] [--ssh-user root] [--ssh-port 22] [--server-url URL] [--json]`; scanner `wazuh-migration-readiness` covers `wazuh-export` and `linux-readiness`. It parses a bounded Wazuh agents export JSON, reports Linux migration coverage and feature parity, and can render `parity-report.json`, `parity-report.md`, `inventory.ini`, and `rollout-parallel.sh` artifacts. It declares `egress_domains: []` and no allowed environment variables. | Tool `migrate-wazuh_plan` (`read_only: true`, `hosts:read`). |
+
+Both plugins only publish signed manifests, binaries, and read-only MCP
+capabilities; they never run inside the Hub process and are subject to the same
+subprocess verification, environment scrubbing, timeout, output caps, and audit
+rules as any other plugin.
+
 ## Backups and routine operations
 
 - **SQLite:** back up `/var/lib/vulnfrog/` including WAL files, or use SQLite's
   online backup API. Do not copy mid-write without a consistent snapshot.
+- **PostgreSQL HA:** back up the shared PostgreSQL database with `pg_dump` or a
+  managed consistent snapshot, and back up every replica's plugin directory and
+  pinned `plugins.pubkey_file` if signed plugins are enabled. Keep the Parquet/S3
+  log archive backup plan alongside the database.
 - **Log store:** include the Parquet directory or S3 bucket in the backup plan if
   you need events beyond the retention window.
 - **Config:** keep `/etc/vulnfrog/server.yaml` readable only by root and the

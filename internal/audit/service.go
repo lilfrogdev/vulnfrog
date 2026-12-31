@@ -293,8 +293,12 @@ func (s *Service) PruneLogs(ctx context.Context, retentionDays int) (int, error)
 		cutoff = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -retentionDays)
 	}
 
+	type pruneLease struct {
+		headSeq int64
+		token   string
+	}
 	var workspaces []string
-	preHeads := map[string]int64{}
+	leases := map[string]pruneLease{}
 	if s.store != nil {
 		list, err := s.store.ListGovernanceChainWorkspaceIDs(ctx)
 		if err != nil {
@@ -304,19 +308,18 @@ func (s *Service) PruneLogs(ctx context.Context, retentionDays int) (int, error)
 		if len(workspaces) == 0 {
 			workspaces = []string{models.DefaultWorkspaceID}
 		}
-		started := make([]string, 0, len(workspaces))
-		for _, ws := range workspaces {
-			headSeq, err := s.store.BeginGovernancePrune(ctx, ws, now)
+		for i, ws := range workspaces {
+			headSeq, pruneToken, err := s.store.BeginGovernancePrune(ctx, ws, now)
 			if err != nil {
 				rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				for _, startedWS := range started {
-					_ = s.store.FinishGovernancePrune(rollbackCtx, startedWS, 0, preHeads[startedWS], false, s.now())
+				for _, startedWS := range workspaces[:i] {
+					lease := leases[startedWS]
+					_ = s.store.FinishGovernancePrune(rollbackCtx, startedWS, lease.token, 0, lease.headSeq, false, s.now())
 				}
 				cancel()
 				return 0, err
 			}
-			preHeads[ws] = headSeq
-			started = append(started, ws)
+			leases[ws] = pruneLease{headSeq: headSeq, token: pruneToken}
 		}
 	}
 
@@ -327,22 +330,13 @@ func (s *Service) PruneLogs(ctx context.Context, retentionDays int) (int, error)
 		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		all := append([]string(nil), workspaces...)
-		seen := map[string]bool{}
-		for _, ws := range all {
-			seen[ws] = true
-		}
 		for ws := range cutoffs {
-			if !seen[ws] {
+			if _, started := leases[ws]; !started {
 				all = append(all, ws)
-				seen[ws] = true
 			}
 		}
 		var errs []error
 		for _, ws := range all {
-			maxSeq, tracked := preHeads[ws]
-			if !tracked {
-				maxSeq = -1
-			}
 			wsCutoff := fallback
 			if c, ok := cutoffs[ws]; ok && !c.IsZero() {
 				wsCutoff = c
@@ -356,7 +350,13 @@ func (s *Service) PruneLogs(ctx context.Context, retentionDays int) (int, error)
 			if commit && !wsCutoff.IsZero() {
 				prunedBeforeMs = wsCutoff.UTC().UnixMilli()
 			}
-			if err := s.store.FinishGovernancePrune(finishCtx, ws, prunedBeforeMs, maxSeq, commit, s.now()); err != nil {
+			var err error
+			if lease, started := leases[ws]; started {
+				err = s.store.FinishGovernancePrune(finishCtx, ws, lease.token, prunedBeforeMs, lease.headSeq, commit, s.now())
+			} else if commit {
+				err = s.store.RecordGovernancePruneBoundary(finishCtx, ws, prunedBeforeMs, -1, s.now())
+			}
+			if err != nil {
 				errs = append(errs, err)
 			}
 		}

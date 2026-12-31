@@ -750,6 +750,126 @@ func TestNewOfflineEnvelopeNormalizesHashes(t *testing.T) {
 	}
 }
 
+func TestDigestEnvelopeRoundTripAndRejections(t *testing.T) {
+	priv, _, pubPEM, keyID := generatedKey(t)
+	pub, err := ParsePublicKeyPEM(pubPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		domain = "vulnfrog.test_digest.v1\x00"
+		schema = "vulnfrog.test_digest_sig.v1"
+	)
+	digest := sha256.Sum256([]byte("manifest-bytes"))
+	env, err := SignDigest(domain, schema, digest, priv)
+	if err != nil {
+		t.Fatalf("SignDigest: %v", err)
+	}
+	if env.Schema != schema || env.Algorithm != SignatureAlg || env.SigningKeyID != keyID {
+		t.Fatalf("unexpected envelope metadata: %+v", env)
+	}
+	if env.PayloadDigestHex != hex.EncodeToString(digest[:]) {
+		t.Fatalf("payload digest hex = %q", env.PayloadDigestHex)
+	}
+	if len(env.SignatureDER) == 0 || base64.StdEncoding.EncodeToString(env.SignatureDER) != env.SignatureB64 {
+		t.Fatalf("signature encoding mismatch")
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "signature_der") || strings.Contains(string(raw), "payload_digest_hex\":\"") == false {
+		t.Fatalf("unexpected digest envelope JSON: %s", raw)
+	}
+	verifiedKeyID, err := VerifyDigest(domain, schema, env.Schema, env.Algorithm, env.SigningKeyID, env.SignatureB64, digest, pub)
+	if err != nil {
+		t.Fatalf("VerifyDigest: %v", err)
+	}
+	if verifiedKeyID != keyID {
+		t.Fatalf("verified key id = %q, want %q", verifiedKeyID, keyID)
+	}
+
+	if _, err := VerifyDigest("other.domain\x00", schema, env.Schema, env.Algorithm, env.SigningKeyID, env.SignatureB64, digest, pub); err == nil {
+		t.Fatal("expected wrong domain separator rejection")
+	}
+	if _, err := VerifyDigest(domain, "other.schema", env.Schema, env.Algorithm, env.SigningKeyID, env.SignatureB64, digest, pub); err == nil {
+		t.Fatal("expected wrong schema rejection")
+	}
+	if _, err := VerifyDigest(domain, schema, env.Schema, "ECDSA-P384-SHA384-DER", env.SigningKeyID, env.SignatureB64, digest, pub); err == nil {
+		t.Fatal("expected wrong algorithm rejection")
+	}
+	if _, err := VerifyDigest(domain, schema, env.Schema, env.Algorithm, strings.Repeat("0", 64), env.SignatureB64, digest, pub); err == nil {
+		t.Fatal("expected wrong key id rejection")
+	}
+	if _, err := VerifyDigest(domain, schema, env.Schema, env.Algorithm, env.SigningKeyID, " "+env.SignatureB64, digest, pub); err == nil {
+		t.Fatal("expected whitespace signature rejection")
+	}
+	for _, badB64 := range []string{
+		base64.RawStdEncoding.EncodeToString([]byte{0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01}),
+		"AR==",
+	} {
+		if _, err := VerifyDigest(domain, schema, env.Schema, env.Algorithm, env.SigningKeyID, badB64, digest, pub); err == nil {
+			t.Fatalf("expected non-canonical base64 rejection for %q", badB64)
+		}
+	}
+	otherDigest := digest
+	otherDigest[0] ^= 0xff
+	if _, err := VerifyDigest(domain, schema, env.Schema, env.Algorithm, env.SigningKeyID, env.SignatureB64, otherDigest, pub); err == nil {
+		t.Fatal("expected tampered digest rejection")
+	}
+	tamperedDER := append([]byte(nil), env.SignatureDER...)
+	tamperedDER[len(tamperedDER)-1] ^= 0xff
+	tamperedB64 := base64.StdEncoding.EncodeToString(tamperedDER)
+	if _, err := VerifyDigest(domain, schema, env.Schema, env.Algorithm, env.SigningKeyID, tamperedB64, digest, pub); err == nil || !strings.Contains(err.Error(), "signature verification failed") {
+		t.Fatalf("tampered signature error = %v", err)
+	}
+	if _, err := VerifyDigest(domain, schema, env.Schema, env.Algorithm, env.SigningKeyID, env.SignatureB64, digest, nil); err == nil {
+		t.Fatal("expected nil public key rejection")
+	}
+	wrongCurve := *pub
+	wrongCurve.Curve = elliptic.P384()
+	if _, err := VerifyDigest(domain, schema, env.Schema, env.Algorithm, env.SigningKeyID, env.SignatureB64, digest, &wrongCurve); err == nil {
+		t.Fatal("expected wrong curve public key rejection")
+	}
+	if _, err := SignDigest(domain, schema, digest, nil); err == nil {
+		t.Fatal("expected nil private key rejection")
+	}
+	if _, err := SignDigest(domain, "", digest, priv); err == nil {
+		t.Fatal("expected empty schema rejection")
+	}
+	if _, err := VerifyDigest(domain, "", env.Schema, env.Algorithm, env.SigningKeyID, env.SignatureB64, digest, pub); err == nil {
+		t.Fatal("expected empty expected schema rejection")
+	}
+}
+
+func TestDigestSigningInputAndCanonicalSignatureDecode(t *testing.T) {
+	payload := []byte(`{"hello":"world"}`)
+	if DigestSigningInput(DomainSeparator, payload) != SigningDigest(payload) {
+		t.Fatal("DigestSigningInput does not match SigningDigest")
+	}
+	if DigestSigningInput("a\x00", payload) == DigestSigningInput("b\x00", payload) {
+		t.Fatal("domain separator did not change digest")
+	}
+
+	der := []byte{0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01}
+	encoded := base64.StdEncoding.EncodeToString(der)
+	decoded, err := DecodeCanonicalSignatureB64(encoded)
+	if err != nil || !bytes.Equal(decoded, der) {
+		t.Fatalf("DecodeCanonicalSignatureB64 canonical = %x err=%v", decoded, err)
+	}
+	for name, bad := range map[string]string{
+		"empty":        "",
+		"whitespace":   " " + encoded,
+		"newline":      encoded + "\n",
+		"invalid":      "!!!",
+		"noncanonical": strings.TrimRight(encoded, "="),
+	} {
+		if _, err := DecodeCanonicalSignatureB64(bad); err == nil {
+			t.Errorf("DecodeCanonicalSignatureB64 accepted %s value %q", name, bad)
+		}
+	}
+}
+
 func TestDecodeAndValidatePayload(t *testing.T) {
 	priv, _, _, _ := generatedKey(t)
 	signed, err := Sign(testPayload(), priv)

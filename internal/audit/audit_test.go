@@ -1513,6 +1513,29 @@ func TestPruneLogsExplicitCutoffRecordsBoundary(t *testing.T) {
 	}
 }
 
+func TestPruneLogsRecordsBoundaryForLogOnlyWorkspace(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	e := setupEnv(t, &testClock{t: now})
+	ctx := t.Context()
+	ev := mkEvent("log_only", now.AddDate(0, 0, -10), "old", nil)
+	ev.WorkspaceID = "ws_log_only"
+	if err := e.ls.Append(ctx, ev.WorkspaceID, []models.SecurityLogEvent{ev}); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := e.svc.PruneLogs(ctx, 5); err != nil || deleted == 0 {
+		t.Fatalf("prune log-only workspace: deleted=%d err=%v", deleted, err)
+	}
+	snap, err := e.store.GetGovernanceChainSnapshot(ctx, ev.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -5)
+	if snap.Meta.PruneActive || snap.Meta.PrunedBeforeMs != cutoff.UnixMilli() {
+		t.Fatalf("log-only workspace boundary: %+v", snap.Meta)
+	}
+}
+
 func TestPruneLogsS3ProtectedPartition(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1660,7 +1683,7 @@ func TestVerifyPruneActiveInconclusive(t *testing.T) {
 	e := setupEnv(t, clock)
 	mustRecord(t, e.svc, mkEvent("aud_pa_1", base, "one", nil))
 	mustRecord(t, e.svc, mkEvent("aud_pa_2", base.Add(time.Millisecond), "two", nil))
-	if _, err := e.store.BeginGovernancePrune(ctx, models.DefaultWorkspaceID, clock.Now()); err != nil {
+	if _, _, err := e.store.BeginGovernancePrune(ctx, models.DefaultWorkspaceID, clock.Now()); err != nil {
 		t.Fatalf("BeginGovernancePrune: %v", err)
 	}
 	res := mustVerify(t, e.svc, audit.VerifyOptions{})

@@ -491,9 +491,9 @@ type FleetStore interface {
 
 	// Durable Analysis Jobs
 	LeaseAnalysisJob(ctx context.Context, now time.Time, leaseDuration time.Duration) (*models.AnalysisJob, error)
-	CompleteAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error
-	FailAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, errMsg string, retryAfter time.Duration, now time.Time) error
-	ReleaseAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error
+	CompleteAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, leaseToken string, now time.Time) error
+	FailAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, leaseToken, errMsg string, retryAfter time.Duration, now time.Time) error
+	ReleaseAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, leaseToken string, now time.Time) error
 	RecoverRunningAnalysisJobs(ctx context.Context, now time.Time) (int64, error)
 	CountPendingAnalysisJobs(ctx context.Context, workspaceID string, hostIDs []string) (int, error)
 	AnalysisJobStats(ctx context.Context, workspaceID string, hostIDs []string, now time.Time) (models.AnalysisJobStats, error)
@@ -746,8 +746,8 @@ type GovernanceStore interface {
 	ListGovernanceChainPage(ctx context.Context, workspaceID string, afterSeq, maxSeq int64, limit int) ([]models.GovernanceChainEntry, error)
 	LookupGovernanceChainSeqsByEventIDs(ctx context.Context, workspaceID string, eventIDs []string) (map[string]int64, error)
 	ListGovernanceChainWorkspaceIDs(ctx context.Context) ([]string, error)
-	BeginGovernancePrune(ctx context.Context, workspaceID string, now time.Time) (int64, error)
-	FinishGovernancePrune(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, commitBoundary bool, now time.Time) error
+	BeginGovernancePrune(ctx context.Context, workspaceID string, now time.Time) (int64, string, error)
+	FinishGovernancePrune(ctx context.Context, workspaceID, pruneToken string, prunedBeforeMs int64, maxThroughSeq int64, commitBoundary bool, now time.Time) error
 	RecoverAbandonedGovernancePrunes(ctx context.Context, now time.Time) (int64, error)
 	RecordGovernancePruneBoundary(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, now time.Time) error
 }

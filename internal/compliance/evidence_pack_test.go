@@ -25,6 +25,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/proof"
 	"github.com/lilfrogdev/vulnfrog/internal/version"
 )
 
@@ -948,6 +949,88 @@ func TestEvidencePackResign(t *testing.T) {
 	}
 	if _, _, err := ResignEvidencePackArchive([]byte("not an archive"), newKey.priv, EvidencePackVerifyOptions{}); err == nil {
 		t.Fatal("expected invalid archive resign to fail")
+	}
+}
+
+func TestEvidencePackSignatureInteroperatesWithProofDigest(t *testing.T) {
+	key := epTestGenerateKey(t)
+	opts := epTestOptions()
+	opts.Frameworks = []string{"cis_ubuntu"}
+	opts.SigningKeyPEM = key.privPEM
+	archive, manifest := epTestBuild(t, opts)
+	if !manifest.Signed {
+		t.Fatal("expected signed manifest")
+	}
+	entries := epTestTarEntries(t, epTestDecompress(t, archive))
+	var manifestRaw, sigRaw []byte
+	for _, entry := range entries {
+		switch entry.name {
+		case "manifest.json":
+			manifestRaw = entry.data
+		case "manifest.sig":
+			sigRaw = entry.data
+		}
+	}
+	if len(manifestRaw) == 0 || len(sigRaw) == 0 {
+		t.Fatal("missing manifest.json or manifest.sig")
+	}
+	var sig EvidencePackSignature
+	if err := json.Unmarshal(sigRaw, &sig); err != nil {
+		t.Fatalf("unmarshal manifest.sig: %v", err)
+	}
+	pub, err := proof.ParsePublicKeyPEM(key.pubPEM)
+	if err != nil {
+		t.Fatalf("proof.ParsePublicKeyPEM: %v", err)
+	}
+	manifestDigest := sha256.Sum256(manifestRaw)
+	verifiedKeyID, err := proof.VerifyDigest(
+		EvidencePackDomainSeparator, EvidencePackSigSchema,
+		sig.Schema, sig.Algorithm, sig.SigningKeyID, sig.SignatureB64,
+		manifestDigest, pub,
+	)
+	if err != nil {
+		t.Fatalf("proof.VerifyDigest on evidence pack signature: %v", err)
+	}
+	if verifiedKeyID != key.keyID {
+		t.Fatalf("verified key id = %q, want %q", verifiedKeyID, key.keyID)
+	}
+	if _, err := proof.VerifyDigest(
+		"wrong.domain\x00", EvidencePackSigSchema,
+		sig.Schema, sig.Algorithm, sig.SigningKeyID, sig.SignatureB64,
+		manifestDigest, pub,
+	); err == nil {
+		t.Fatal("expected wrong domain separator rejection on evidence pack signature")
+	}
+
+	external, err := proof.SignDigest(EvidencePackDomainSeparator, EvidencePackSigSchema, manifestDigest, key.priv)
+	if err != nil {
+		t.Fatalf("proof.SignDigest external signature: %v", err)
+	}
+	externalSig := EvidencePackSignature{
+		Algorithm:      external.Algorithm,
+		ManifestSHA256: external.PayloadDigestHex,
+		Schema:         external.Schema,
+		SignatureB64:   external.SignatureB64,
+		SigningKeyID:   external.SigningKeyID,
+	}
+	externalRaw, err := marshalCanonicalJSON(externalSig)
+	if err != nil {
+		t.Fatalf("marshal external manifest.sig: %v", err)
+	}
+	rewritten := epTestRewriteArchive(t, archive, func(entries []epTestRawEntry) []epTestRawEntry {
+		for i := range entries {
+			if entries[i].name == "manifest.sig" {
+				entries[i].data = externalRaw
+			}
+		}
+		return entries
+	})
+	result, err := VerifyEvidencePackReader(bytes.NewReader(rewritten), EvidencePackVerifyOptions{PubKeyPEM: key.pubPEM})
+	if err != nil {
+		t.Fatalf("VerifyEvidencePackReader external signature: %v", err)
+	}
+	if !result.Valid || !result.Signed || !result.SignatureVerified || result.SigningKeyID != key.keyID {
+		t.Fatalf("external proof.SignDigest evidence pack verification = %+v", result)
 	}
 }
 

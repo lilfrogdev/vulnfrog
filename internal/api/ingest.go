@@ -2066,7 +2066,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	}
 	handleErr := func(err error) {
 		if s.bgCtx.Err() != nil {
-			rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC())
+			rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, job.LeaseToken, time.Now().UTC())
 			if rerr != nil {
 				log.Printf("api: release analysis job: %v", rerr)
 				recordOutcome("failed")
@@ -2077,7 +2077,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 			return
 		}
 		backoff := s.analysisRetryBackoff * time.Duration(max(job.Attempts, 1))
-		ferr := s.store.FailAnalysisJob(context.Background(), job.ID, job.SnapshotID, err.Error(), backoff, time.Now().UTC())
+		ferr := s.store.FailAnalysisJob(context.Background(), job.ID, job.SnapshotID, job.LeaseToken, err.Error(), backoff, time.Now().UTC())
 		if ferr != nil {
 			log.Printf("api: fail analysis job: %v", ferr)
 			recordOutcome("failed")
@@ -2089,7 +2089,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 		s.updateAnalysisQueueMetric(context.Background())
 	}
 	complete := func(outcome string) {
-		if err := s.store.CompleteAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC()); err != nil {
+		if err := s.store.CompleteAnalysisJob(context.Background(), job.ID, job.SnapshotID, job.LeaseToken, time.Now().UTC()); err != nil {
 			log.Printf("api: complete analysis job: %v", err)
 			recordOutcome("failed")
 		} else {
@@ -2133,7 +2133,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	})
 	if err != nil {
 		if errors.Is(err, errSnapshotAnalysisAborted) {
-			rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC())
+			rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, job.LeaseToken, time.Now().UTC())
 			if rerr != nil {
 				log.Printf("api: release analysis job: %v", rerr)
 				recordOutcome("failed")
@@ -2317,7 +2317,7 @@ func (s *Server) executeDurableAnalysisJob(job *models.AnalysisJob) {
 	}
 	if err != nil {
 		if errors.Is(err, errSnapshotAnalysisAborted) {
-			rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, time.Now().UTC())
+			rerr := s.store.ReleaseAnalysisJob(context.Background(), job.ID, job.SnapshotID, job.LeaseToken, time.Now().UTC())
 			if rerr != nil {
 				log.Printf("api: release analysis job: %v", rerr)
 				recordOutcome("failed")

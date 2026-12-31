@@ -2,7 +2,9 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"time"
 
@@ -11,12 +13,20 @@ import (
 )
 
 const analysisJobColumns = `id, workspace_id, host_id, snapshot_id, host_revision, status, attempts, max_attempts,
-	lease_until, last_error, base_url, created_at, updated_at`
+	lease_until, lease_token, last_error, base_url, created_at, updated_at`
+
+func newFencingToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
 
 func scanAnalysisJob(row rowScanner) (*models.AnalysisJob, error) {
 	var job models.AnalysisJob
 	err := row.Scan(&job.ID, &job.WorkspaceID, &job.HostID, &job.SnapshotID, &job.HostRevision, &job.Status,
-		&job.Attempts, &job.MaxAttempts, &job.LeaseUntil, &job.LastError, &job.BaseURL, &job.CreatedAt, &job.UpdatedAt)
+		&job.Attempts, &job.MaxAttempts, &job.LeaseUntil, &job.LeaseToken, &job.LastError, &job.BaseURL, &job.CreatedAt, &job.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -24,6 +34,9 @@ func scanAnalysisJob(row rowScanner) (*models.AnalysisJob, error) {
 		return nil, SanitizeError(err)
 	}
 	job.CreatedAt, job.UpdatedAt = job.CreatedAt.UTC(), job.UpdatedAt.UTC()
+	if job.Status != models.AnalysisJobStatusRunning {
+		job.LeaseToken = ""
+	}
 	if job.LeaseUntil != nil {
 		*job.LeaseUntil = job.LeaseUntil.UTC()
 	}
@@ -34,6 +47,7 @@ const leaseAnalysisJobSQL = `UPDATE analysis_jobs SET
 	status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'running' END,
 	attempts = CASE WHEN attempts >= max_attempts THEN attempts ELSE attempts + 1 END,
 	lease_until = CASE WHEN attempts >= max_attempts THEN NULL ELSE $2::timestamptz END,
+	lease_token = CASE WHEN attempts >= max_attempts THEN '' ELSE $3 END,
 	last_error = CASE WHEN attempts >= max_attempts THEN 'lease expired after max attempts' ELSE last_error END,
 	updated_at = $1
 	WHERE id = (SELECT id FROM analysis_jobs
@@ -46,8 +60,12 @@ func (s *PostgresStore) LeaseAnalysisJob(ctx context.Context, now time.Time, lea
 		return nil, errors.New("analysis lease must be positive")
 	}
 	job, err := withTxResult(ctx, s, func(tx *sql.Tx) (*models.AnalysisJob, error) {
+		token, err := newFencingToken()
+		if err != nil {
+			return nil, err
+		}
 		for {
-			j, err := scanAnalysisJob(tx.QueryRowContext(ctx, leaseAnalysisJobSQL, now, haExpiry(now.Add(leaseDuration))))
+			j, err := scanAnalysisJob(tx.QueryRowContext(ctx, leaseAnalysisJobSQL, now, haExpiry(now.Add(leaseDuration)), token))
 			if errors.Is(err, store.ErrNotFound) {
 				return nil, nil
 			}
@@ -59,47 +77,41 @@ func (s *PostgresStore) LeaseAnalysisJob(ctx context.Context, now time.Time, lea
 	if err == nil && job == nil {
 		return nil, store.ErrNotFound
 	}
-	if err == nil && job != nil {
-		s.recordLeasedJobAttempt(job.ID, job.SnapshotID, job.Attempts)
-	}
 	return job, err
 }
 
-func (s *PostgresStore) CompleteAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error {
-	expectedAttempt := s.peekLeasedJobAttempt(jobID, expectedSnapshotID)
-	n, err := rowsAffected(s.db.ExecContext(ctx, `UPDATE analysis_jobs SET status = 'completed', lease_until = NULL, last_error = '', updated_at = $4
-		WHERE id = $1 AND snapshot_id = $2 AND status = 'running' AND ($3::int <= 0 OR attempts = $3::int)`,
-		jobID, expectedSnapshotID, expectedAttempt, now))
-	if err == nil && n > 0 && expectedAttempt > 0 {
-		s.clearLeasedJobAttempt(jobID, expectedSnapshotID, expectedAttempt)
+const analysisLeaseWhere = ` WHERE id = $1 AND snapshot_id = $2 AND status = 'running' AND lease_token <> '' AND lease_token = $3`
+
+func (s *PostgresStore) CompleteAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, leaseToken string, now time.Time) error {
+	if leaseToken == "" {
+		return nil
 	}
-	return err
+	_, err := s.db.ExecContext(ctx, `UPDATE analysis_jobs SET status = 'completed', lease_until = NULL,
+		lease_token = '', last_error = '', updated_at = $4`+analysisLeaseWhere,
+		jobID, expectedSnapshotID, leaseToken, now)
+	return SanitizeError(err)
 }
 
-func (s *PostgresStore) FailAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, errMsg string, retryAfter time.Duration, now time.Time) error {
-	expectedAttempt := s.peekLeasedJobAttempt(jobID, expectedSnapshotID)
-	n, err := rowsAffected(s.db.ExecContext(ctx, `UPDATE analysis_jobs SET
+func (s *PostgresStore) FailAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, leaseToken, errMsg string, retryAfter time.Duration, now time.Time) error {
+	if leaseToken == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE analysis_jobs SET
 		status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
-		lease_until = CASE WHEN attempts >= max_attempts THEN NULL ELSE $4::timestamptz END,
-		last_error = $3, updated_at = $5
-		WHERE id = $1 AND snapshot_id = $2 AND status = 'running' AND ($6::int <= 0 OR attempts = $6::int)`,
-		jobID, expectedSnapshotID, safeDiagnostic(errMsg), now.Add(retryAfter), now, expectedAttempt))
-	if err == nil && n > 0 && expectedAttempt > 0 {
-		s.clearLeasedJobAttempt(jobID, expectedSnapshotID, expectedAttempt)
-	}
-	return err
+		lease_until = CASE WHEN attempts >= max_attempts THEN NULL ELSE $5::timestamptz END,
+		lease_token = '', last_error = $4, updated_at = $6`+analysisLeaseWhere,
+		jobID, expectedSnapshotID, leaseToken, safeDiagnostic(errMsg), now.Add(retryAfter), now)
+	return SanitizeError(err)
 }
 
-func (s *PostgresStore) ReleaseAnalysisJob(ctx context.Context, jobID, expectedSnapshotID string, now time.Time) error {
-	expectedAttempt := s.peekLeasedJobAttempt(jobID, expectedSnapshotID)
-	n, err := rowsAffected(s.db.ExecContext(ctx, `UPDATE analysis_jobs SET status = 'pending', attempts = GREATEST(0, attempts - 1),
-		lease_until = NULL, updated_at = $3
-		WHERE id = $1 AND snapshot_id = $2 AND status = 'running' AND ($4::int <= 0 OR attempts = $4::int)`,
-		jobID, expectedSnapshotID, now, expectedAttempt))
-	if err == nil && n > 0 && expectedAttempt > 0 {
-		s.clearLeasedJobAttempt(jobID, expectedSnapshotID, expectedAttempt)
+func (s *PostgresStore) ReleaseAnalysisJob(ctx context.Context, jobID, expectedSnapshotID, leaseToken string, now time.Time) error {
+	if leaseToken == "" {
+		return nil
 	}
-	return err
+	_, err := s.db.ExecContext(ctx, `UPDATE analysis_jobs SET status = 'pending', attempts = GREATEST(0, attempts - 1),
+		lease_until = NULL, lease_token = '', updated_at = $4`+analysisLeaseWhere,
+		jobID, expectedSnapshotID, leaseToken, now)
+	return SanitizeError(err)
 }
 
 func (s *PostgresStore) RecoverRunningAnalysisJobs(ctx context.Context, now time.Time) (int64, error) {
@@ -108,7 +120,7 @@ func (s *PostgresStore) RecoverRunningAnalysisJobs(ctx context.Context, now time
 	err := s.db.QueryRowContext(ctx, `WITH recovered AS (
 		UPDATE analysis_jobs SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
 			last_error = CASE WHEN attempts >= max_attempts AND last_error = '' THEN 'lease expired after max attempts' ELSE last_error END,
-			lease_until = NULL, updated_at = $1
+			lease_until = NULL, lease_token = '', updated_at = $1
 		WHERE status = 'running' AND (lease_until IS NULL OR lease_until <= $1) RETURNING status
 	) SELECT COUNT(*) FROM recovered WHERE status = 'pending'`, now).Scan(&recovered)
 	return recovered, SanitizeError(err)

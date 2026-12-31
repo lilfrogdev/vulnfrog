@@ -4,9 +4,12 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 const (
+	FrameworkCISKubernetes = "cis_kubernetes"
+
 	EvidenceModeAutomated = "automated"
 	EvidenceModePartial   = "partial"
 	EvidenceModeManual    = "manual"
@@ -39,11 +42,13 @@ type HostAnalysisEvidence struct {
 }
 
 type FrameworkEvalOptions struct {
-	Now             time.Time
-	FindingsVisible bool
-	AnalysisByHost  map[string]HostAnalysisEvidence
-	MaxFreshnessAge time.Duration
-	MaxClockSkew    time.Duration
+	Now                   time.Time
+	FindingsVisible       bool
+	AnalysisByHost        map[string]HostAnalysisEvidence
+	MaxFreshnessAge       time.Duration
+	MaxClockSkew          time.Duration
+	K8sSnapshots          []store.K8sPostureSnapshot
+	K8sSnapshotsTruncated bool
 }
 
 type HostControlEvidence struct {
@@ -99,11 +104,38 @@ func ListFrameworks() []FrameworkInfo {
 	return out
 }
 
+func ListKubernetesFrameworks() []FrameworkInfo {
+	defs := fwKubernetesFrameworkDefinitions()
+	out := make([]FrameworkInfo, 0, len(defs))
+	for _, def := range defs {
+		info := def.Info
+		info.TargetDistros = append([]string(nil), def.Info.TargetDistros...)
+		out = append(out, info)
+	}
+	return out
+}
+
+func ListAllFrameworks() []FrameworkInfo {
+	out := ListFrameworks()
+	out = append(out, ListKubernetesFrameworks()...)
+	return out
+}
+
 func ValidFrameworkID(id string) bool {
-	_, ok := fwFrameworkByID(id)
+	if _, ok := fwFrameworkByID(id); ok {
+		return true
+	}
+	_, ok := fwKubernetesFrameworkByID(id)
 	return ok
 }
 
 func EvaluateFramework(frameworkID string, hosts []models.Host, snapshots map[string]*models.Snapshot, findings []models.Finding, opts FrameworkEvalOptions) (FrameworkEvaluation, error) {
+	if _, ok := fwKubernetesFrameworkByID(frameworkID); ok {
+		return fwEvaluateKubernetesFramework(opts.K8sSnapshots, opts)
+	}
 	return fwEvaluateFramework(frameworkID, hosts, snapshots, findings, opts)
+}
+
+func EvaluateKubernetesFramework(snapshots []store.K8sPostureSnapshot, opts FrameworkEvalOptions) (FrameworkEvaluation, error) {
+	return fwEvaluateKubernetesFramework(snapshots, opts)
 }

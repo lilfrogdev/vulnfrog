@@ -435,156 +435,150 @@ func normalizePruneTime(now time.Time) time.Time {
 	return now.UTC()
 }
 
-func isGovernancePruneLeaseExpired(pruneStartedAtMs int64, now time.Time) bool {
-	if pruneStartedAtMs <= 0 {
-		return true
-	}
-	return now.UTC().UnixMilli()-pruneStartedAtMs >= store.GovernancePruneLeaseTTL.Milliseconds()
+func syncPruneLeasesTx(ctx context.Context, conn *sql.Conn, workspaceID, newToken string, now time.Time) error {
+	_, err := conn.ExecContext(ctx, `UPDATE governance_chain_meta SET
+		(prune_active, prune_started_at_ms, prune_token) = (
+			SELECT COUNT(*), COALESCE(MAX(started_at_ms), 0), COALESCE(NULLIF(?2, ''),
+				(SELECT prune_token FROM governance_prune_leases WHERE workspace_id = ?1
+				 ORDER BY started_at_ms DESC, prune_token DESC LIMIT 1), '')
+			FROM governance_prune_leases WHERE workspace_id = ?1
+		), updated_at = ?3 WHERE workspace_id = ?1`, workspaceID, newToken, formatTime(now))
+	return err
 }
 
-func (s *SQLiteStore) BeginGovernancePrune(ctx context.Context, workspaceID string, now time.Time) (int64, error) {
+func (s *SQLiteStore) BeginGovernancePrune(ctx context.Context, workspaceID string, now time.Time) (int64, string, error) {
 	now = normalizePruneTime(now)
 	nowMs := now.UnixMilli()
 	var headSeq int64
+	var pruneToken string
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if err := conn.QueryRowContext(ctx,
 			`SELECT COALESCE(MAX(seq), 0) FROM governance_chain WHERE workspace_id = ?`, workspaceID).
 			Scan(&headSeq); err != nil {
 			return err
 		}
-		var pruneActive int
-		var pruneStartedAtMs int64
-		err := conn.QueryRowContext(ctx,
-			`SELECT prune_active, prune_started_at_ms FROM governance_chain_meta WHERE workspace_id = ?`, workspaceID).
-			Scan(&pruneActive, &pruneStartedAtMs)
-		if errors.Is(err, sql.ErrNoRows) {
-			_, err = conn.ExecContext(ctx,
-				`INSERT INTO governance_chain_meta(workspace_id, chain_enabled_at_ms, pruned_before_ms, pruned_through_seq, pruned_at_ms, prune_active, prune_started_at_ms, updated_at) VALUES (?, 0, 0, 0, 0, 1, ?, ?)`,
-				workspaceID, nowMs, formatTime(now))
+		if _, err := conn.ExecContext(ctx,
+			`DELETE FROM governance_prune_leases WHERE workspace_id = ? AND (started_at_ms <= 0 OR started_at_ms <= ?)`,
+			workspaceID, nowMs-store.GovernancePruneLeaseTTL.Milliseconds()); err != nil {
 			return err
 		}
+		var err error
+		pruneToken, err = newFencingToken()
 		if err != nil {
 			return err
 		}
-		nextActive := 1
-		nextStartedAtMs := nowMs
-		if pruneActive > 0 && !isGovernancePruneLeaseExpired(pruneStartedAtMs, now) {
-			nextActive = pruneActive + 1
-			nextStartedAtMs = max(pruneStartedAtMs, nowMs)
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO governance_prune_leases(workspace_id, prune_token, started_at_ms) VALUES (?, ?, ?)`,
+			workspaceID, pruneToken, nowMs); err != nil {
+			return err
 		}
-		_, err = conn.ExecContext(ctx,
-			`UPDATE governance_chain_meta SET prune_active = ?, prune_started_at_ms = ?, updated_at = ? WHERE workspace_id = ?`,
-			nextActive, nextStartedAtMs, formatTime(now), workspaceID)
-		return err
+		if _, err := conn.ExecContext(ctx, `INSERT INTO governance_chain_meta(workspace_id, updated_at)
+			SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM governance_chain_meta WHERE workspace_id = ?)`,
+			workspaceID, formatTime(now), workspaceID); err != nil {
+			return err
+		}
+		return syncPruneLeasesTx(ctx, conn, workspaceID, pruneToken, now)
 	})
-	return headSeq, err
+	if err != nil {
+		return 0, "", err
+	}
+	return headSeq, pruneToken, nil
 }
 
 func (s *SQLiteStore) RecoverAbandonedGovernancePrunes(ctx context.Context, now time.Time) (int64, error) {
 	now = normalizePruneTime(now)
-	var recovered int64
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx,
-			`UPDATE governance_chain_meta SET prune_active = 0, prune_started_at_ms = 0, updated_at = ? WHERE prune_active != 0 OR prune_started_at_ms != 0`,
-			formatTime(now))
-		if err != nil {
-			return err
+	return withImmediateResult(ctx, s, func(conn *sql.Conn) (int64, error) {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM governance_prune_leases`); err != nil {
+			return 0, err
 		}
-		recovered, err = res.RowsAffected()
-		return err
+		res, err := conn.ExecContext(ctx, `UPDATE governance_chain_meta
+			SET prune_active = 0, prune_started_at_ms = 0, prune_token = '', updated_at = ?
+			WHERE prune_active != 0 OR prune_started_at_ms != 0 OR prune_token != ''`, formatTime(now))
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
 	})
-	return recovered, err
 }
 
-func (s *SQLiteStore) FinishGovernancePrune(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, commitBoundary bool, now time.Time) error {
+func (s *SQLiteStore) FinishGovernancePrune(ctx context.Context, workspaceID, pruneToken string, prunedBeforeMs int64, maxThroughSeq int64, commitBoundary bool, now time.Time) error {
+	if pruneToken == "" {
+		return nil
+	}
 	now = normalizePruneTime(now)
-	updatedAt := formatTime(now)
+	cutoffMs := now.UnixMilli() - store.GovernancePruneLeaseTTL.Milliseconds()
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var existingBefore, existingThrough int64
-		err := conn.QueryRowContext(ctx,
-			`SELECT pruned_before_ms, pruned_through_seq FROM governance_chain_meta WHERE workspace_id = ?`, workspaceID).
-			Scan(&existingBefore, &existingThrough)
-		exists := err == nil
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		clearActive := func() error {
-			if !exists {
-				return nil
-			}
-			_, err := conn.ExecContext(ctx,
-				`UPDATE governance_chain_meta
-				 SET prune_active = CASE WHEN prune_active > 0 THEN prune_active - 1 ELSE 0 END,
-				     prune_started_at_ms = CASE WHEN prune_active > 1 THEN prune_started_at_ms ELSE 0 END,
-				     updated_at = ?
-				 WHERE workspace_id = ?`,
-				updatedAt, workspaceID)
-			return err
-		}
-		if !commitBoundary || prunedBeforeMs <= 0 {
-			return clearActive()
-		}
-		var throughSeq int64
-		switch {
-		case maxThroughSeq == 0:
-			throughSeq = 0
-			err = nil
-		case maxThroughSeq > 0:
-			err = conn.QueryRowContext(ctx,
-				`SELECT COALESCE(MAX(seq), 0) FROM governance_chain WHERE workspace_id = ? AND seq <= ? AND event_time_ms < ?`,
-				workspaceID, maxThroughSeq, prunedBeforeMs).Scan(&throughSeq)
-		default:
-			err = conn.QueryRowContext(ctx,
-				`SELECT COALESCE(MAX(seq), 0) FROM governance_chain WHERE workspace_id = ? AND event_time_ms < ?`,
-				workspaceID, prunedBeforeMs).Scan(&throughSeq)
-		}
+		res, err := conn.ExecContext(ctx,
+			`DELETE FROM governance_prune_leases WHERE workspace_id = ? AND prune_token = ? AND started_at_ms > 0 AND started_at_ms > ?`,
+			workspaceID, pruneToken, cutoffMs)
 		if err != nil {
 			return err
 		}
-		if !exists {
-			_, err = conn.ExecContext(ctx,
-				`INSERT INTO governance_chain_meta(workspace_id, chain_enabled_at_ms, pruned_before_ms, pruned_through_seq, pruned_at_ms, prune_active, prune_started_at_ms, updated_at) VALUES (?, 0, ?, ?, ?, 0, 0, ?)`,
-				workspaceID, prunedBeforeMs, throughSeq, now.UnixMilli(), updatedAt)
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
-		if prunedBeforeMs < existingBefore {
-			if throughSeq > existingThrough {
-				var minBlocking int64
-				if err := conn.QueryRowContext(ctx,
-					`SELECT COALESCE(MIN(seq), 0) FROM governance_chain WHERE workspace_id = ? AND seq > ? AND seq <= ? AND event_time_ms >= ? AND event_time_ms < ?`,
-					workspaceID, existingThrough, throughSeq, prunedBeforeMs, existingBefore).Scan(&minBlocking); err != nil {
-					return err
-				}
-				if minBlocking > 0 && minBlocking-1 < throughSeq {
-					throughSeq = minBlocking - 1
-				}
-			}
-			if throughSeq <= existingThrough {
-				return clearActive()
-			}
-			_, err = conn.ExecContext(ctx,
-				`UPDATE governance_chain_meta
-				 SET pruned_through_seq = ?, pruned_at_ms = ?,
-				     prune_active = CASE WHEN prune_active > 0 THEN prune_active - 1 ELSE 0 END,
-				     prune_started_at_ms = CASE WHEN prune_active > 1 THEN prune_started_at_ms ELSE 0 END,
-				     updated_at = ?
-				 WHERE workspace_id = ?`,
-				throughSeq, now.UnixMilli(), updatedAt, workspaceID)
+		if err := syncPruneLeasesTx(ctx, conn, workspaceID, "", now); err != nil {
 			return err
 		}
-		newThrough := max(existingThrough, throughSeq)
-		_, err = conn.ExecContext(ctx,
-			`UPDATE governance_chain_meta
-			 SET pruned_before_ms = ?, pruned_through_seq = ?, pruned_at_ms = ?,
-			     prune_active = CASE WHEN prune_active > 0 THEN prune_active - 1 ELSE 0 END,
-			     prune_started_at_ms = CASE WHEN prune_active > 1 THEN prune_started_at_ms ELSE 0 END,
-			     updated_at = ?
-			 WHERE workspace_id = ?`,
-			prunedBeforeMs, newThrough, now.UnixMilli(), updatedAt, workspaceID)
-		return err
+		if commitBoundary && prunedBeforeMs > 0 {
+			return recordGovernancePruneBoundaryTx(ctx, conn, workspaceID, prunedBeforeMs, maxThroughSeq, now)
+		}
+		return nil
 	})
 }
 
 func (s *SQLiteStore) RecordGovernancePruneBoundary(ctx context.Context, workspaceID string, prunedBeforeMs int64, maxThroughSeq int64, now time.Time) error {
-	return s.FinishGovernancePrune(ctx, workspaceID, prunedBeforeMs, maxThroughSeq, true, now)
+	if prunedBeforeMs <= 0 {
+		return nil
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return recordGovernancePruneBoundaryTx(ctx, conn, workspaceID, prunedBeforeMs, maxThroughSeq, normalizePruneTime(now))
+	})
+}
+
+func recordGovernancePruneBoundaryTx(ctx context.Context, conn *sql.Conn, workspaceID string, prunedBeforeMs, maxThroughSeq int64, now time.Time) error {
+	var throughSeq int64
+	if maxThroughSeq != 0 {
+		query := `SELECT COALESCE(MAX(seq), 0) FROM governance_chain WHERE workspace_id = ? AND event_time_ms < ?`
+		args := []any{workspaceID, prunedBeforeMs}
+		if maxThroughSeq > 0 {
+			query += ` AND seq <= ?`
+			args = append(args, maxThroughSeq)
+		}
+		if err := conn.QueryRowContext(ctx, query, args...).Scan(&throughSeq); err != nil {
+			return err
+		}
+	}
+	var existingBefore, existingThrough int64
+	err := conn.QueryRowContext(ctx, `SELECT pruned_before_ms, pruned_through_seq FROM governance_chain_meta WHERE workspace_id = ?`,
+		workspaceID).Scan(&existingBefore, &existingThrough)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = conn.ExecContext(ctx, `INSERT INTO governance_chain_meta
+			(workspace_id, pruned_before_ms, pruned_through_seq, pruned_at_ms, updated_at) VALUES (?, ?, ?, ?, ?)`,
+			workspaceID, prunedBeforeMs, throughSeq, now.UnixMilli(), formatTime(now))
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if prunedBeforeMs < existingBefore {
+		if throughSeq > existingThrough {
+			var minBlocking int64
+			if err := conn.QueryRowContext(ctx,
+				`SELECT COALESCE(MIN(seq), 0) FROM governance_chain WHERE workspace_id = ? AND seq > ? AND seq <= ? AND event_time_ms >= ? AND event_time_ms < ?`,
+				workspaceID, existingThrough, throughSeq, prunedBeforeMs, existingBefore).Scan(&minBlocking); err != nil {
+				return err
+			}
+			if minBlocking > 0 {
+				throughSeq = minBlocking - 1
+			}
+		}
+		if throughSeq <= existingThrough {
+			return nil
+		}
+	}
+	_, err = conn.ExecContext(ctx, `UPDATE governance_chain_meta SET
+		pruned_before_ms = ?, pruned_through_seq = ?, pruned_at_ms = ?, updated_at = ? WHERE workspace_id = ?`,
+		max(existingBefore, prunedBeforeMs), max(existingThrough, throughSeq), now.UnixMilli(), formatTime(now), workspaceID)
+	return err
 }

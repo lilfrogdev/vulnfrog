@@ -1,14 +1,20 @@
 package compliance
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/k8s"
+	"github.com/lilfrogdev/vulnfrog/internal/kernelposture"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/store"
 )
 
 type fwCheckFunc func(fwHostContext) fwHostOutcome
@@ -59,19 +65,24 @@ func fwStrictCollectorAuthoritative(snap *models.Snapshot, name string, now time
 	if !rep.StartedAt.IsZero() && rep.CollectedAt.Before(rep.StartedAt) {
 		return false
 	}
+	if rep.Observation != nil {
+		if rep.Observation.State != models.ObservationStatePresent {
+			return false
+		}
+		if rep.Observation.ObservedAt != nil && !rep.Observation.ObservedAt.IsZero() {
+			if now.Sub(*rep.Observation.ObservedAt) > maxAge || rep.Observation.ObservedAt.After(now.Add(maxSkew)) {
+				return false
+			}
+		}
+	}
 	return true
 }
 
-func fwEvaluateFramework(frameworkID string, hosts []models.Host, snapshots map[string]*models.Snapshot, findings []models.Finding, opts FrameworkEvalOptions) (FrameworkEvaluation, error) {
-	def, ok := fwFrameworkByID(frameworkID)
-	if !ok {
-		return FrameworkEvaluation{}, fmt.Errorf("unknown framework %q", frameworkID)
-	}
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
+func fwNormalizeEvalOptions(opts FrameworkEvalOptions) FrameworkEvalOptions {
+	if opts.Now.IsZero() {
+		opts.Now = time.Now().UTC()
 	} else {
-		now = now.UTC()
+		opts.Now = opts.Now.UTC()
 	}
 	if opts.MaxFreshnessAge <= 0 {
 		opts.MaxFreshnessAge = DefaultFrameworkMaxFreshnessAge
@@ -79,7 +90,16 @@ func fwEvaluateFramework(frameworkID string, hosts []models.Host, snapshots map[
 	if opts.MaxClockSkew <= 0 {
 		opts.MaxClockSkew = models.DefaultMaxClockSkew
 	}
-	opts.Now = now
+	return opts
+}
+
+func fwEvaluateFramework(frameworkID string, hosts []models.Host, snapshots map[string]*models.Snapshot, findings []models.Finding, opts FrameworkEvalOptions) (FrameworkEvaluation, error) {
+	def, ok := fwFrameworkByID(frameworkID)
+	if !ok {
+		return FrameworkEvaluation{}, fmt.Errorf("unknown framework %q", frameworkID)
+	}
+	opts = fwNormalizeEvalOptions(opts)
+	now := opts.Now
 
 	sortedHosts := append([]models.Host(nil), hosts...)
 	sort.SliceStable(sortedHosts, func(i, j int) bool {
@@ -925,6 +945,15 @@ func fwCheckNoExposureFindings(ctx fwHostContext) fwHostOutcome {
 	if reason := fwRequireCollector(ctx, "ports", fields); reason != "" {
 		return fwOutcome(FrameworkStatusUnknown, reason, fields)
 	}
+	if portsRep, ok := ctx.Snapshot.Facts.RawCollectorReport("ports"); ok {
+		incomplete := (portsRep.PortsCompleteFamilies != nil && !*portsRep.PortsCompleteFamilies) ||
+			(portsRep.PortsCompleteFamilies == nil && (ctx.Snapshot.Facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion || portsRep.SchemaVersion >= models.CurrentEvidenceSchemaVersion || portsRep.Observation != nil))
+		if incomplete {
+			fields["facts.collector_reports.ports.complete_families"] = "false"
+			return fwOutcome(FrameworkStatusUnknown, "ports collector did not observe complete address families", fields)
+		}
+		fields["facts.collector_reports.ports.complete_families"] = "true"
+	}
 	if reason := fwRequireCollector(ctx, "firewall", fields); reason != "" {
 		return fwOutcome(FrameworkStatusUnknown, reason, fields)
 	}
@@ -939,6 +968,243 @@ func fwCheckNoExposureFindings(ctx fwHostContext) fwHostOutcome {
 		return fwOutcome(FrameworkStatusUnknown, "matching completed analysis evidence for latest snapshot unavailable", fields)
 	}
 	return fwOutcome(FrameworkStatusPass, "no open critical or high exposure findings with authoritative port and firewall evidence", fields)
+}
+
+func fwOpenKernelRebootFindingPresent(findings []models.Finding) bool {
+	for _, finding := range findings {
+		if finding.Status == models.FindingStatusOpen && finding.RuleID == "kernel-reboot-required" {
+			return true
+		}
+	}
+	return false
+}
+
+func fwCheckKernelRebootPosture(ctx fwHostContext) fwHostOutcome {
+	fields := map[string]string{}
+	openReboot := fwOpenKernelRebootFindingPresent(ctx.Findings)
+	fields["findings.visible"] = fwBool(ctx.Opts.FindingsVisible)
+	fields["findings.open.kernel_reboot_required"] = fwBool(openReboot)
+	if openReboot {
+		return fwOutcome(FrameworkStatusFail, "open kernel-reboot-required finding present on host", fields)
+	}
+	if reason := fwRequireCollector(ctx, "host", fields); reason != "" {
+		return fwOutcome(FrameworkStatusUnknown, reason, fields)
+	}
+	if reason := fwRequireCollector(ctx, "packages", fields); reason != "" {
+		return fwOutcome(FrameworkStatusUnknown, reason, fields)
+	}
+	obsState, obsReason := models.EvaluateResourceObservation(ctx.Snapshot.Facts.Host.KernelObservation, ctx.Now, ctx.MaxAge, ctx.MaxSkew, true)
+	if obsState != models.ObservationStatePresent {
+		fields["facts.host.kernel_observation"] = obsState
+		if obsReason != "" {
+			fields["facts.host.kernel_observation_reason"] = obsReason
+		}
+		return fwOutcome(FrameworkStatusUnknown, "kernel observation missing, stale, future, or non-authoritative", fields)
+	}
+	// Align already-validated framework timestamps to ctx.Now so kernelposture's 15m default does not reject snapshots inside ctx.MaxAge.
+	evalFacts := ctx.Snapshot.Facts
+	reports := make(map[string]models.CollectorReport, len(evalFacts.CollectorReports))
+	obsAt := ctx.Now
+	for name, rep := range evalFacts.CollectorReports {
+		if name == "host" || name == "packages" {
+			rep.StartedAt = ctx.Now
+			rep.CollectedAt = ctx.Now
+			if rep.Observation != nil {
+				repObs := *rep.Observation
+				repObs.ObservedAt = &obsAt
+				rep.Observation = &repObs
+			}
+		}
+		reports[name] = rep
+	}
+	evalFacts.CollectorReports = reports
+	obsCopy := *evalFacts.Host.KernelObservation
+	obsCopy.ObservedAt = &obsAt
+	evalFacts.Host.KernelObservation = &obsCopy
+	assessment := kernelposture.Evaluate(ctx.Host, evalFacts, ctx.Now, nil)
+	fields["running_release"] = assessment.RunningRelease
+	fields["installed_latest"] = ""
+	if assessment.InstalledLatest != nil {
+		fields["installed_latest"] = assessment.InstalledLatest.Version
+		fields["installed_latest_package"] = assessment.InstalledLatest.Name
+	}
+	fields["livepatched"] = fwBool(assessment.Livepatched)
+	fields["reboot_required"] = fwBool(assessment.RebootRequired)
+	fields["reboot_observation_state"] = assessment.RebootObservation.State
+	fields["reboot_observation_reason"] = assessment.RebootObservation.Reason
+	if assessment.RebootRequired && !assessment.Livepatched {
+		return fwOutcome(FrameworkStatusFail, "running kernel does not match latest installed security kernel", fields)
+	}
+	if !ctx.Opts.FindingsVisible {
+		return fwOutcome(FrameworkStatusUnknown, "findings visibility is required to verify absence of open kernel reboot findings", fields)
+	}
+	if assessment.RunningRelease == "" {
+		return fwOutcome(FrameworkStatusUnknown, "running kernel release unobserved", fields)
+	}
+	if assessment.Livepatched {
+		return fwOutcome(FrameworkStatusPass, "kernel is covered by active livepatch", fields)
+	}
+	if assessment.RebootObservation.State == models.ObservationStateUnknown {
+		return fwOutcome(FrameworkStatusUnknown, "kernel reboot posture observation is unknown", fields)
+	}
+	return fwOutcome(FrameworkStatusPass, "running kernel matches latest installed security kernel", fields)
+}
+
+func fwParseFIMOctalMode(mode string) (uint32, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(mode))
+	trimmed = strings.TrimPrefix(trimmed, "0o")
+	if trimmed == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(trimmed, 8, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(value), true
+}
+
+func fwFindFIMEntry(entries []models.FIMEntry, target string) (models.FIMEntry, bool) {
+	for _, entry := range entries {
+		p := strings.TrimSpace(entry.Path)
+		if p == target || path.Clean(p) == target {
+			return entry, true
+		}
+	}
+	return models.FIMEntry{}, false
+}
+
+func fwFIMEntryObservationFresh(entry models.FIMEntry, now time.Time, maxAge, maxSkew time.Duration) bool {
+	if entry.Observation == nil || entry.Observation.ObservedAt == nil || entry.Observation.ObservedAt.IsZero() {
+		return true
+	}
+	obsAt := *entry.Observation.ObservedAt
+	return now.Sub(obsAt) <= maxAge && !obsAt.After(now.Add(maxSkew))
+}
+
+func fwCheckHostFIMIntegrity(ctx fwHostContext) fwHostOutcome {
+	fields := map[string]string{}
+	if reason := fwRequireCollector(ctx, "fim", fields); reason != "" {
+		return fwOutcome(FrameworkStatusUnknown, reason, fields)
+	}
+	entries := ctx.Snapshot.Facts.FIM
+	fields["facts.fim.entries"] = fwInt(len(entries))
+	if len(entries) == 0 {
+		return fwOutcome(FrameworkStatusUnknown, "fim evidence is empty or unavailable", fields)
+	}
+	preload, ok := fwFindFIMEntry(entries, "/etc/ld.so.preload")
+	if !ok {
+		fields["facts.fim.ld_so_preload"] = "unobserved"
+		return fwOutcome(FrameworkStatusUnknown, "/etc/ld.so.preload observation is missing", fields)
+	}
+	switch {
+	case preload.Exists:
+		fields["facts.fim.ld_so_preload"] = "present"
+		return fwOutcome(FrameworkStatusFail, "/etc/ld.so.preload is present on host", fields)
+	case preload.Observation != nil && preload.Observation.State == models.ObservationStateUnknown:
+		fields["facts.fim.ld_so_preload"] = "unknown"
+		return fwOutcome(FrameworkStatusUnknown, "/etc/ld.so.preload observation is unknown", fields)
+	case !fwFIMEntryObservationFresh(preload, ctx.Now, ctx.MaxAge, ctx.MaxSkew):
+		fields["facts.fim.ld_so_preload"] = "stale"
+		return fwOutcome(FrameworkStatusUnknown, "/etc/ld.so.preload observation is stale or future", fields)
+	case !preload.Exists && preload.MissingReason != "not_found" && (preload.Observation == nil || preload.Observation.State != models.ObservationStateAbsent):
+		fields["facts.fim.ld_so_preload"] = "unknown"
+		return fwOutcome(FrameworkStatusUnknown, "/etc/ld.so.preload absence is unverified", fields)
+	default:
+		fields["facts.fim.ld_so_preload"] = "absent"
+	}
+
+	critical := []string{"/etc/passwd", "/etc/sudoers", "/etc/ssh/sshd_config", "/etc/audit/auditd.conf"}
+	failed := false
+	unknown := false
+	issues := make([]string, 0, len(critical)+1)
+	for _, target := range critical {
+		entry, found := fwFindFIMEntry(entries, target)
+		key := "facts.fim." + strings.TrimPrefix(target, "/etc/")
+		key = strings.ReplaceAll(key, "/", "_")
+		if !found {
+			fields[key] = "unobserved"
+			unknown = true
+			issues = append(issues, target+" observation is missing")
+			continue
+		}
+		if entry.Observation != nil && entry.Observation.State == models.ObservationStateUnknown {
+			fields[key] = "unknown"
+			unknown = true
+			issues = append(issues, target+" observation is unknown")
+			continue
+		}
+		if !entry.Exists {
+			if target == "/etc/passwd" {
+				fields[key] = "unknown"
+				unknown = true
+				issues = append(issues, target+" presence is unverified")
+				continue
+			}
+			if !fwFIMEntryObservationFresh(entry, ctx.Now, ctx.MaxAge, ctx.MaxSkew) {
+				fields[key] = "stale"
+				unknown = true
+				issues = append(issues, target+" observation is stale or future")
+				continue
+			}
+			if entry.MissingReason == "not_found" && (entry.Observation == nil || entry.Observation.State == models.ObservationStateAbsent) {
+				fields[key] = "absent"
+				continue
+			}
+			fields[key] = "unknown"
+			unknown = true
+			issues = append(issues, target+" absence is unverified")
+			continue
+		}
+		fields[key+".uid"] = fwInt(entry.UID)
+		fields[key+".mode"] = entry.Mode
+		if entry.UID != 0 {
+			failed = true
+			issues = append(issues, target+" is not owned by root")
+		}
+		mode, ok := fwParseFIMOctalMode(entry.Mode)
+		if !ok {
+			unknown = true
+			issues = append(issues, target+" permission mode is unobserved")
+			continue
+		}
+		switch target {
+		case "/etc/passwd":
+			if mode&0o7133 != 0 {
+				failed = true
+				issues = append(issues, target+" permissions are too permissive")
+			}
+		case "/etc/sudoers", "/etc/ssh/sshd_config", "/etc/audit/auditd.conf":
+			if mode&0o7137 != 0 {
+				failed = true
+				issues = append(issues, target+" permissions are too permissive")
+			}
+		}
+		if !fwFIMEntryObservationFresh(entry, ctx.Now, ctx.MaxAge, ctx.MaxSkew) {
+			fields[key] = "stale"
+			unknown = true
+			issues = append(issues, target+" observation is stale or future")
+		}
+	}
+	if failed {
+		return fwOutcome(FrameworkStatusFail, fwJoinSummary(issues...), fields)
+	}
+	if unknown {
+		return fwOutcome(FrameworkStatusUnknown, fwJoinSummary(issues...), fields)
+	}
+	return fwOutcome(FrameworkStatusPass, "/etc/ld.so.preload is absent and critical system file permissions are hardened", fields)
+}
+
+func fwCheckStaleLibraries(ctx fwHostContext) fwHostOutcome {
+	fields := map[string]string{}
+	if reason := fwRequireCollector(ctx, "stale_libraries", fields); reason != "" {
+		return fwOutcome(FrameworkStatusUnknown, reason, fields)
+	}
+	stale := ctx.Snapshot.Facts.StaleLibraries
+	fields["facts.stale_libraries.count"] = fwInt(len(stale))
+	if len(stale) > 0 {
+		return fwOutcome(FrameworkStatusFail, "running processes hold deleted shared libraries", fields)
+	}
+	return fwOutcome(FrameworkStatusPass, "no running processes hold deleted shared libraries", fields)
 }
 
 func fwLegacyTLSVersion(version string) bool {
@@ -1116,4 +1382,401 @@ func fwCheckAccessControl(ctx fwHostContext) fwHostOutcome {
 		fwCheckPasswordAccountPolicy(ctx),
 		fwCheckMACEnforcement(ctx),
 	)
+}
+
+type fwK8sClusterEntry struct {
+	Snap               store.K8sPostureSnapshot
+	Posture            k8s.PostureReport
+	PostureValid       bool
+	PostureIntegrityOK bool
+	PostureReason      string
+	Audit              k8s.AuditReport
+	AuditPresent       bool
+	AuditValid         bool
+	AuditIntegrityOK   bool
+	AuditReason        string
+	Fresh              bool
+}
+
+func fwK8sTimestampFresh(ts, now time.Time, maxAge, maxSkew time.Duration) bool {
+	if ts.IsZero() {
+		return false
+	}
+	if now.Sub(ts) > maxAge {
+		return false
+	}
+	if ts.After(now.Add(maxSkew)) {
+		return false
+	}
+	return true
+}
+
+func fwK8sSnapshotFresh(snap store.K8sPostureSnapshot, now time.Time, maxAge, maxSkew time.Duration) bool {
+	return fwK8sTimestampFresh(snap.EvaluatedAt, now, maxAge, maxSkew)
+}
+
+func fwK8sParseClusterEntry(snap store.K8sPostureSnapshot, now time.Time, maxAge, maxSkew time.Duration) fwK8sClusterEntry {
+	entry := fwK8sClusterEntry{Snap: snap}
+	entry.Fresh = fwK8sSnapshotFresh(snap, now, maxAge, maxSkew)
+	postureRaw := bytes.TrimSpace(snap.PostureJSON)
+	switch {
+	case len(postureRaw) == 0 || postureRaw[0] != '{':
+		entry.PostureReason = "kubernetes posture report missing or malformed"
+	case json.Unmarshal(postureRaw, &entry.Posture) != nil:
+		entry.PostureReason = "kubernetes posture report malformed"
+	default:
+		entry.PostureValid = true
+		entry.PostureIntegrityOK = entry.Posture.Findings != nil &&
+			len(entry.Posture.Findings) == snap.PostureFindingsCount &&
+			(entry.Posture.Summary.TotalFindings == 0 || entry.Posture.Summary.TotalFindings == len(entry.Posture.Findings)) &&
+			fwK8sTimestampFresh(entry.Posture.EvaluatedAt, now, maxAge, maxSkew)
+		if entry.PostureIntegrityOK {
+			for _, f := range entry.Posture.Findings {
+				if strings.TrimSpace(f.RuleID) == "" {
+					entry.PostureIntegrityOK = false
+					break
+				}
+			}
+		}
+		if !entry.PostureIntegrityOK {
+			entry.PostureReason = "kubernetes posture report incomplete, inconsistent, or stale"
+		}
+	}
+	auditRaw := bytes.TrimSpace(snap.AuditJSON)
+	if len(auditRaw) > 0 {
+		entry.AuditPresent = true
+		switch {
+		case auditRaw[0] != '{':
+			entry.AuditReason = "kubernetes audit report malformed"
+		case json.Unmarshal(auditRaw, &entry.Audit) != nil:
+			entry.AuditReason = "kubernetes audit report malformed"
+		default:
+			entry.AuditValid = true
+			entry.AuditIntegrityOK = entry.Audit.Findings != nil &&
+				len(entry.Audit.Findings) == snap.AuditFindingsCount
+			if entry.AuditIntegrityOK {
+				for _, f := range entry.Audit.Findings {
+					if strings.TrimSpace(f.RuleID) == "" {
+						entry.AuditIntegrityOK = false
+						break
+					}
+				}
+			}
+			if !entry.AuditIntegrityOK {
+				entry.AuditReason = "kubernetes audit report incomplete or inconsistent"
+			}
+		}
+	}
+	return entry
+}
+
+func fwK8sRuleSet(rules []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(rules))
+	for _, rule := range rules {
+		rule = strings.TrimSpace(rule)
+		if rule != "" {
+			set[rule] = struct{}{}
+		}
+	}
+	return set
+}
+
+func fwK8sMatchedPostureFindings(report k8s.PostureReport, rules []string) (int, []string) {
+	set := fwK8sRuleSet(rules)
+	count := 0
+	matched := map[string]struct{}{}
+	for _, finding := range report.Findings {
+		if _, ok := set[finding.RuleID]; !ok {
+			continue
+		}
+		count++
+		matched[finding.RuleID] = struct{}{}
+	}
+	return count, fwK8sSortedKeys(matched)
+}
+
+func fwK8sMatchedAuditFindings(report k8s.AuditReport, rules []string) (int, []string) {
+	set := fwK8sRuleSet(rules)
+	count := 0
+	matched := map[string]struct{}{}
+	for _, finding := range report.Findings {
+		if _, ok := set[finding.RuleID]; !ok {
+			continue
+		}
+		count++
+		matched[finding.RuleID] = struct{}{}
+	}
+	return count, fwK8sSortedKeys(matched)
+}
+
+func fwK8sSortedKeys(set map[string]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for key := range set {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func fwK8sEvaluatedAtField(snap store.K8sPostureSnapshot) string {
+	if snap.EvaluatedAt.IsZero() {
+		return "unobserved"
+	}
+	return snap.EvaluatedAt.UTC().Format(time.RFC3339)
+}
+
+func fwK8sCheckPosture(entry fwK8sClusterEntry, rules []string) fwHostOutcome {
+	fields := map[string]string{
+		"cluster.evaluated_at":      fwK8sEvaluatedAtField(entry.Snap),
+		"cluster.snapshot_complete": fwBool(entry.Snap.Complete),
+		"cluster.snapshot_fresh":    fwBool(entry.Fresh),
+	}
+	if !entry.PostureValid {
+		fields["posture.valid"] = "false"
+		return fwOutcome(FrameworkStatusUnknown, entry.PostureReason, fields)
+	}
+	fields["posture.valid"] = "true"
+	fields["posture.complete"] = fwBool(entry.Posture.Complete)
+	fields["posture.truncated"] = fwBool(entry.Posture.Truncated)
+	count, matchedRules := fwK8sMatchedPostureFindings(entry.Posture, rules)
+	fields["posture.matching_findings"] = fwInt(count)
+	if count > 0 {
+		fields["posture.failed_rules"] = strings.Join(matchedRules, ",")
+		return fwOutcome(FrameworkStatusFail, "kubernetes posture finding present: "+strings.Join(matchedRules, ", "), fields)
+	}
+	if !entry.Snap.Complete || !entry.Posture.Complete || entry.Posture.Truncated || !entry.Fresh || !entry.PostureIntegrityOK {
+		return fwOutcome(FrameworkStatusUnknown, "kubernetes posture evidence is incomplete, inconsistent, truncated, stale, or future", fields)
+	}
+	return fwOutcome(FrameworkStatusPass, "no matching kubernetes posture findings with complete fresh evidence", fields)
+}
+
+func fwK8sCheckAudit(entry fwK8sClusterEntry, rules []string) fwHostOutcome {
+	fields := map[string]string{
+		"cluster.evaluated_at":      fwK8sEvaluatedAtField(entry.Snap),
+		"cluster.snapshot_complete": fwBool(entry.Snap.Complete),
+		"cluster.snapshot_fresh":    fwBool(entry.Fresh),
+		"audit.present":             "false",
+	}
+	if !entry.AuditPresent {
+		return fwOutcome(FrameworkStatusUnknown, "kubernetes audit log evidence is absent", fields)
+	}
+	fields["audit.present"] = "true"
+	if !entry.AuditValid {
+		fields["audit.valid"] = "false"
+		return fwOutcome(FrameworkStatusUnknown, entry.AuditReason, fields)
+	}
+	fields["audit.valid"] = "true"
+	fields["audit.lines_scanned"] = fwInt(entry.Audit.LinesScanned)
+	fields["audit.malformed_lines"] = fwInt(entry.Audit.MalformedLines)
+	fields["audit.truncated"] = fwBool(entry.Audit.Truncated)
+	count, matchedRules := fwK8sMatchedAuditFindings(entry.Audit, rules)
+	fields["audit.matching_findings"] = fwInt(count)
+	if count > 0 {
+		fields["audit.failed_rules"] = strings.Join(matchedRules, ",")
+		return fwOutcome(FrameworkStatusFail, "kubernetes audit finding present: "+strings.Join(matchedRules, ", "), fields)
+	}
+	if !entry.Snap.Complete || !entry.AuditIntegrityOK || entry.Audit.LinesScanned <= 0 || entry.Audit.Truncated || entry.Audit.MalformedLines != 0 || !entry.Fresh {
+		return fwOutcome(FrameworkStatusUnknown, "kubernetes audit log evidence is incomplete, inconsistent, malformed, stale, or future", fields)
+	}
+	return fwOutcome(FrameworkStatusPass, "no matching kubernetes audit findings with complete fresh evidence", fields)
+}
+
+func fwEvaluateKubernetesFramework(snapshots []store.K8sPostureSnapshot, opts FrameworkEvalOptions) (FrameworkEvaluation, error) {
+	def, ok := fwKubernetesFrameworkByID(FrameworkCISKubernetes)
+	if !ok {
+		return FrameworkEvaluation{}, fmt.Errorf("unknown framework %q", FrameworkCISKubernetes)
+	}
+	opts = fwNormalizeEvalOptions(opts)
+	now := opts.Now
+
+	latestByCluster := make(map[string]store.K8sPostureSnapshot, len(snapshots))
+	for _, snap := range snapshots {
+		cur, exists := latestByCluster[snap.ClusterName]
+		if !exists || snap.EvaluatedAt.After(cur.EvaluatedAt) || (snap.EvaluatedAt.Equal(cur.EvaluatedAt) && snap.ID > cur.ID) {
+			latestByCluster[snap.ClusterName] = snap
+		}
+	}
+	sorted := make([]store.K8sPostureSnapshot, 0, len(latestByCluster))
+	for _, snap := range latestByCluster {
+		sorted = append(sorted, snap)
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].ClusterName < sorted[j].ClusterName
+	})
+	entries := make([]fwK8sClusterEntry, 0, len(sorted))
+	for _, snap := range sorted {
+		entries = append(entries, fwK8sParseClusterEntry(snap, now, opts.MaxFreshnessAge, opts.MaxClockSkew))
+	}
+
+	info := def.Info
+	info.TargetDistros = append([]string(nil), def.Info.TargetDistros...)
+	eval := FrameworkEvaluation{
+		Framework:     info,
+		EvaluatedAt:   now,
+		TotalHosts:    len(entries),
+		EligibleHosts: len(entries),
+		ExcludedHosts: 0,
+		ObservedHosts: len(entries),
+		Controls:      make([]FrameworkControlResult, 0, len(def.Controls)),
+	}
+	automatedTotal, automatedPassed := 0, 0
+	for _, ctl := range def.Controls {
+		result := fwEvaluateK8sControl(ctl, entries, opts.K8sSnapshotsTruncated)
+		switch result.Status {
+		case FrameworkStatusPass:
+			eval.PassedControls++
+		case FrameworkStatusFail:
+			eval.FailedControls++
+		case FrameworkStatusManualReview:
+			eval.ManualReviewControls++
+		default:
+			eval.UnknownControls++
+		}
+		if ctl.EvidenceMode == EvidenceModeAutomated {
+			automatedTotal++
+			if result.Status == FrameworkStatusPass {
+				automatedPassed++
+			}
+		}
+		eval.Controls = append(eval.Controls, result)
+	}
+	if len(entries) > 0 && automatedTotal > 0 {
+		rate := math.Round(float64(automatedPassed)*10000.0/float64(automatedTotal)) / 100.0
+		eval.AutomatedPassRate = &rate
+	}
+	return eval, nil
+}
+
+func fwEvaluateK8sControl(ctl fwK8sControlDef, entries []fwK8sClusterEntry, truncated bool) FrameworkControlResult {
+	result := FrameworkControlResult{
+		ControlID:      ctl.ControlID,
+		Section:        ctl.Section,
+		Title:          ctl.Title,
+		Description:    ctl.Description,
+		EvidenceMode:   ctl.EvidenceMode,
+		ManualGuidance: ctl.ManualGuidance,
+		Remediation:    ctl.Remediation,
+	}
+	if ctl.EvidenceMode == EvidenceModeManual {
+		result.Status = FrameworkStatusManualReview
+		for _, entry := range entries {
+			result.HostEvidence = append(result.HostEvidence, HostControlEvidence{
+				HostID:   entry.Snap.ClusterName,
+				Hostname: entry.Snap.ClusterName,
+				Distro:   entry.Snap.CloudProvider,
+				Status:   FrameworkStatusManualReview,
+				Summary:  "manual verification required",
+			})
+			result.ManualHosts++
+		}
+		return result
+	}
+	if len(entries) == 0 {
+		result.Status = FrameworkStatusUnknown
+		if ctl.EvidenceMode == EvidenceModePartial {
+			result.AutomatedSubstatus = FrameworkStatusUnknown
+		}
+		return result
+	}
+
+	evidenceFields := map[string]struct{}{}
+	automatedFailed, automatedUnknown := false, false
+	anyHostFailed, anyHostUnknown := false, false
+	for _, entry := range entries {
+		var outcome fwHostOutcome
+		switch {
+		case len(ctl.PostureRules) > 0:
+			outcome = fwK8sCheckPosture(entry, ctl.PostureRules)
+		case len(ctl.AuditRules) > 0:
+			outcome = fwK8sCheckAudit(entry, ctl.AuditRules)
+		default:
+			outcome = fwOutcome(FrameworkStatusUnknown, "no check defined", nil)
+		}
+		if outcome.Status != FrameworkStatusPass && outcome.Status != FrameworkStatusFail && outcome.Status != FrameworkStatusUnknown {
+			outcome.Status = FrameworkStatusUnknown
+		}
+		for key := range outcome.Fields {
+			evidenceFields[key] = struct{}{}
+		}
+		hostStatus := outcome.Status
+		hostSummary := outcome.Summary
+		if ctl.EvidenceMode == EvidenceModePartial {
+			switch outcome.Status {
+			case FrameworkStatusFail:
+				automatedFailed = true
+			case FrameworkStatusPass:
+				hostStatus = FrameworkStatusManualReview
+				hostSummary = fwJoinSummary(outcome.Summary, "manual verification required")
+			default:
+				automatedUnknown = true
+			}
+		}
+		switch hostStatus {
+		case FrameworkStatusPass:
+			result.PassedHosts++
+		case FrameworkStatusFail:
+			result.FailedHosts++
+			anyHostFailed = true
+		case FrameworkStatusManualReview:
+			result.ManualHosts++
+		default:
+			result.UnknownHosts++
+			anyHostUnknown = true
+		}
+		var observed map[string]string
+		if len(outcome.Fields) > 0 {
+			observed = make(map[string]string, len(outcome.Fields))
+			for key, value := range outcome.Fields {
+				observed[key] = value
+			}
+		}
+		result.HostEvidence = append(result.HostEvidence, HostControlEvidence{
+			HostID:         entry.Snap.ClusterName,
+			Hostname:       entry.Snap.ClusterName,
+			Distro:         entry.Snap.CloudProvider,
+			Status:         hostStatus,
+			Summary:        hostSummary,
+			ObservedFields: observed,
+		})
+	}
+	if truncated {
+		evidenceFields["workspace.k8s_clusters_truncated"] = struct{}{}
+	}
+	if len(evidenceFields) > 0 {
+		result.EvidenceFields = make([]string, 0, len(evidenceFields))
+		for key := range evidenceFields {
+			result.EvidenceFields = append(result.EvidenceFields, key)
+		}
+		sort.Strings(result.EvidenceFields)
+	}
+
+	if ctl.EvidenceMode == EvidenceModePartial {
+		switch {
+		case automatedFailed:
+			result.AutomatedSubstatus = FrameworkStatusFail
+		case automatedUnknown || truncated:
+			result.AutomatedSubstatus = FrameworkStatusUnknown
+		default:
+			result.AutomatedSubstatus = FrameworkStatusPass
+		}
+		switch result.AutomatedSubstatus {
+		case FrameworkStatusFail:
+			result.Status = FrameworkStatusFail
+		case FrameworkStatusPass:
+			result.Status = FrameworkStatusManualReview
+		default:
+			result.Status = FrameworkStatusUnknown
+		}
+		return result
+	}
+
+	switch {
+	case anyHostFailed:
+		result.Status = FrameworkStatusFail
+	case anyHostUnknown || truncated:
+		result.Status = FrameworkStatusUnknown
+	default:
+		result.Status = FrameworkStatusPass
+	}
+	return result
 }

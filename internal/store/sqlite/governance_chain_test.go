@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -824,7 +825,7 @@ func TestGovernancePruneActiveToggleAndWorkspaceIDs(t *testing.T) {
 	}
 	appendTestAudit(t, s, ws, "aud_toggle", 1500, now)
 
-	head, err := s.BeginGovernancePrune(ctx, ws, t1)
+	head, token, err := s.BeginGovernancePrune(ctx, ws, t1)
 	if err != nil || head != 1 {
 		t.Fatalf("BeginGovernancePrune = (%d,%v), want (1,nil)", head, err)
 	}
@@ -836,7 +837,7 @@ func TestGovernancePruneActiveToggleAndWorkspaceIDs(t *testing.T) {
 		t.Fatalf("meta while prune active = %+v", snap.Meta)
 	}
 
-	if err := s.FinishGovernancePrune(ctx, ws, 2000, -1, false, t2); err != nil {
+	if err := s.FinishGovernancePrune(ctx, ws, token, 2000, -1, false, t2); err != nil {
 		t.Fatalf("FinishGovernancePrune(uncommitted): %v", err)
 	}
 	snap, err = s.GetGovernanceChainSnapshot(ctx, ws)
@@ -847,10 +848,11 @@ func TestGovernancePruneActiveToggleAndWorkspaceIDs(t *testing.T) {
 		t.Fatalf("meta after uncommitted finish = %+v", snap.Meta)
 	}
 
-	if _, err := s.BeginGovernancePrune(ctx, ws, t2); err != nil {
+	_, token, err = s.BeginGovernancePrune(ctx, ws, t2)
+	if err != nil {
 		t.Fatalf("BeginGovernancePrune second: %v", err)
 	}
-	if err := s.FinishGovernancePrune(ctx, ws, 2000, -1, true, t3); err != nil {
+	if err := s.FinishGovernancePrune(ctx, ws, token, 2000, -1, true, t3); err != nil {
 		t.Fatalf("FinishGovernancePrune(committed): %v", err)
 	}
 	snap, err = s.GetGovernanceChainSnapshot(ctx, ws)
@@ -880,6 +882,78 @@ func TestGovernancePruneActiveToggleAndWorkspaceIDs(t *testing.T) {
 	}
 }
 
+func TestGovernancePruneFencingAtEmptyHead(t *testing.T) {
+	t.Parallel()
+	ctx, s := t.Context(), newTestStore(t)
+	const ws = "empty-head"
+	now := ts(2026, 9, 6, 11, 0, 0)
+	begin := func(at time.Time) string {
+		t.Helper()
+		head, token, err := s.BeginGovernancePrune(ctx, ws, at)
+		if err != nil || head != 0 {
+			t.Fatalf("begin at empty head: %d, %v", head, err)
+		}
+		b, err := hex.DecodeString(token)
+		if err != nil || len(b) != 16 || token != hex.EncodeToString(b) {
+			t.Fatalf("invalid prune token: %v", err)
+		}
+		return token
+	}
+	finish := func(token string, cutoff int64, at time.Time) {
+		t.Helper()
+		if err := s.FinishGovernancePrune(ctx, ws, token, cutoff, 0, true, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(count int, started int64, token string, cutoff int64, updated time.Time) {
+		t.Helper()
+		var active, leases int
+		var start, before, through int64
+		var current, stamp string
+		err := s.db.QueryRowContext(ctx, `SELECT prune_active, prune_started_at_ms, prune_token,
+			pruned_before_ms, pruned_through_seq, updated_at,
+			(SELECT COUNT(*) FROM governance_prune_leases WHERE workspace_id = ?)
+			FROM governance_chain_meta WHERE workspace_id = ?`, ws, ws).
+			Scan(&active, &start, &current, &before, &through, &stamp, &leases)
+		if err != nil || active != count || leases != count || start != started || current != token ||
+			before != cutoff || through != 0 || stamp != formatTime(updated) {
+			t.Fatalf("active=%d leases=%d start=%d token match=%t boundary=%d/%d updated=%s err=%v",
+				active, leases, start, current == token, before, through, stamp, err)
+		}
+	}
+	expired := begin(now)
+	// Expired finish without intervening reclamation or recovery must reject boundary advance.
+	finish(expired, 1000, now.Add(store.GovernancePruneLeaseTTL+time.Second))
+	check(1, now.UnixMilli(), expired, 0, now)
+	reclaimAt := now.Add(store.GovernancePruneLeaseTTL)
+	crashed := begin(reclaimAt)
+	for _, token := range []string{expired, "", "unknown"} {
+		finish(token, 9000, reclaimAt.Add(time.Second))
+		check(1, reclaimAt.UnixMilli(), crashed, 0, reclaimAt)
+	}
+	restart := reclaimAt.Add(time.Minute)
+	if n, err := s.RecoverAbandonedGovernancePrunes(ctx, restart); err != nil || n != 1 {
+		t.Fatalf("recover: %d, %v", n, err)
+	}
+	check(0, 0, "", 0, restart)
+	first := begin(restart)
+	finish(crashed, 9000, restart.Add(time.Second))
+	check(1, restart.UnixMilli(), first, 0, restart)
+	later := restart.Add(time.Minute)
+	second := begin(later)
+	check(2, later.UnixMilli(), second, 0, later)
+	if err := s.RecordGovernancePruneBoundary(ctx, ws, 1000, -1, later.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	check(2, later.UnixMilli(), second, 1000, later.Add(time.Second))
+	finish(second, 2000, later.Add(2*time.Second))
+	finish(second, 9000, later.Add(3*time.Second))
+	check(1, restart.UnixMilli(), first, 2000, later.Add(2*time.Second))
+	finish(first, 1500, later.Add(4*time.Second))
+	finish(first, 9000, later.Add(5*time.Second))
+	check(0, 0, "", 2000, later.Add(4*time.Second))
+}
+
 func TestGovernancePruneAbandonedRecoveryAndLeaseExpiry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -896,15 +970,16 @@ func TestGovernancePruneAbandonedRecoveryAndLeaseExpiry(t *testing.T) {
 
 	// Simulate an abandoned prune marker left behind by a crashed process.
 	crashedAt := now.Add(2 * time.Minute)
-	if _, err := s.BeginGovernancePrune(ctx, ws, crashedAt); err != nil {
+	if _, _, err := s.BeginGovernancePrune(ctx, ws, crashedAt); err != nil {
 		t.Fatalf("BeginGovernancePrune(crashed): %v", err)
 	}
 	// A subsequent prune after lease expiry resets prune_active to 1 so Finish clears it completely.
 	afterExpiry := crashedAt.Add(store.GovernancePruneLeaseTTL)
-	if _, err := s.BeginGovernancePrune(ctx, ws, afterExpiry); err != nil {
+	_, token, err := s.BeginGovernancePrune(ctx, ws, afterExpiry)
+	if err != nil {
 		t.Fatalf("BeginGovernancePrune(after expiry): %v", err)
 	}
-	if err := s.FinishGovernancePrune(ctx, ws, 0, 0, false, afterExpiry.Add(time.Second)); err != nil {
+	if err := s.FinishGovernancePrune(ctx, ws, token, 0, 0, false, afterExpiry.Add(time.Second)); err != nil {
 		t.Fatalf("FinishGovernancePrune: %v", err)
 	}
 	snap, err := s.GetGovernanceChainSnapshot(ctx, ws)
@@ -919,7 +994,7 @@ func TestGovernancePruneAbandonedRecoveryAndLeaseExpiry(t *testing.T) {
 	}
 
 	// Restart recovery clears active markers immediately while preserving recorded boundaries.
-	if _, err := s.BeginGovernancePrune(ctx, ws, afterExpiry.Add(time.Minute)); err != nil {
+	if _, _, err := s.BeginGovernancePrune(ctx, ws, afterExpiry.Add(time.Minute)); err != nil {
 		t.Fatalf("BeginGovernancePrune(before restart): %v", err)
 	}
 	recovered, err := s.RecoverAbandonedGovernancePrunes(ctx, afterExpiry.Add(2*time.Minute))

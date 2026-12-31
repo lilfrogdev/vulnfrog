@@ -1541,6 +1541,7 @@ type AnalysisJob struct {
 	Attempts     int        `json:"attempts"`
 	MaxAttempts  int        `json:"max_attempts"`
 	LeaseUntil   *time.Time `json:"lease_until,omitempty"`
+	LeaseToken   string     `json:"-"`
 	LastError    string     `json:"last_error,omitempty"`
 	BaseURL      string     `json:"base_url,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`

@@ -47,26 +47,11 @@ type Config struct {
 	ConnectTimeout  time.Duration
 }
 
-type leasedJobRecord struct {
-	attempts int
-	seq      uint64
-}
-
-type pruneEpochRecord struct {
-	epoch   int64
-	headSeq int64
-}
-
 type PostgresStore struct {
 	db                      *sql.DB
 	snapshotPruneByteBudget atomic.Int64
 	signalObserverMu        sync.Mutex
 	signalObservers         []*signalObserver
-	leasedJobsMu            sync.Mutex
-	leasedJobSeq            uint64
-	leasedJobAttempts       map[string]leasedJobRecord
-	pruneEpochsMu           sync.Mutex
-	pruneEpochs             map[string][]pruneEpochRecord
 }
 
 type signalObserver struct {
@@ -391,139 +376,6 @@ func (s *PostgresStore) SetSnapshotPruneByteBudget(bytes int64) error {
 
 func (s *PostgresStore) SnapshotPruneByteBudget() int64 {
 	return s.snapshotPruneByteBudget.Load()
-}
-
-func leasedJobKey(jobID, snapshotID string) string {
-	return jobID + "\x00" + snapshotID
-}
-
-func (s *PostgresStore) recordLeasedJobAttempt(jobID, snapshotID string, attempts int) {
-	s.leasedJobsMu.Lock()
-	defer s.leasedJobsMu.Unlock()
-	if s.leasedJobAttempts == nil {
-		s.leasedJobAttempts = make(map[string]leasedJobRecord)
-	}
-	key := leasedJobKey(jobID, snapshotID)
-	if _, exists := s.leasedJobAttempts[key]; !exists && len(s.leasedJobAttempts) >= 4096 {
-		var oldestKey string
-		var oldestSeq uint64
-		for k, rec := range s.leasedJobAttempts {
-			if oldestKey == "" || rec.seq < oldestSeq {
-				oldestKey, oldestSeq = k, rec.seq
-			}
-		}
-		if oldestKey != "" {
-			delete(s.leasedJobAttempts, oldestKey)
-		}
-	}
-	s.leasedJobSeq++
-	s.leasedJobAttempts[key] = leasedJobRecord{attempts: attempts, seq: s.leasedJobSeq}
-}
-
-func (s *PostgresStore) peekLeasedJobAttempt(jobID, snapshotID string) int {
-	s.leasedJobsMu.Lock()
-	defer s.leasedJobsMu.Unlock()
-	return s.leasedJobAttempts[leasedJobKey(jobID, snapshotID)].attempts
-}
-
-func (s *PostgresStore) clearLeasedJobAttempt(jobID, snapshotID string, attempt int) {
-	s.leasedJobsMu.Lock()
-	defer s.leasedJobsMu.Unlock()
-	key := leasedJobKey(jobID, snapshotID)
-	if s.leasedJobAttempts[key].attempts == attempt {
-		delete(s.leasedJobAttempts, key)
-	}
-}
-
-func (s *PostgresStore) pushPruneEpoch(workspaceID string, epoch, headSeq int64) {
-	s.pruneEpochsMu.Lock()
-	defer s.pruneEpochsMu.Unlock()
-	if s.pruneEpochs == nil {
-		s.pruneEpochs = make(map[string][]pruneEpochRecord)
-	}
-	s.pruneEpochs[workspaceID] = append(s.pruneEpochs[workspaceID], pruneEpochRecord{epoch: epoch, headSeq: headSeq})
-}
-
-func (s *PostgresStore) matchPruneEpoch(workspaceID string, maxThroughSeq, dbEpoch int64) bool {
-	s.pruneEpochsMu.Lock()
-	defer s.pruneEpochsMu.Unlock()
-	records := s.pruneEpochs[workspaceID]
-	if len(records) == 0 {
-		return false
-	}
-	if maxThroughSeq >= 0 {
-		seqMatched := false
-		for _, rec := range records {
-			if rec.headSeq == maxThroughSeq {
-				seqMatched = true
-				if rec.epoch == dbEpoch {
-					return true
-				}
-			}
-		}
-		if seqMatched {
-			return false
-		}
-	}
-	for _, rec := range records {
-		if rec.epoch == dbEpoch {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *PostgresStore) consumePruneEpoch(workspaceID string, maxThroughSeq, dbEpoch int64, decremented bool) {
-	s.pruneEpochsMu.Lock()
-	defer s.pruneEpochsMu.Unlock()
-	records := s.pruneEpochs[workspaceID]
-	if len(records) == 0 {
-		return
-	}
-	removeIdx := -1
-	if decremented {
-		if maxThroughSeq >= 0 {
-			for i, rec := range records {
-				if rec.headSeq == maxThroughSeq && rec.epoch == dbEpoch {
-					removeIdx = i
-					break
-				}
-			}
-		}
-		if removeIdx < 0 {
-			for i, rec := range records {
-				if rec.epoch == dbEpoch {
-					removeIdx = i
-					break
-				}
-			}
-		}
-	} else {
-		if maxThroughSeq >= 0 {
-			for i, rec := range records {
-				if rec.headSeq == maxThroughSeq && rec.epoch < dbEpoch {
-					removeIdx = i
-					break
-				}
-			}
-		}
-		if removeIdx < 0 {
-			for i, rec := range records {
-				if rec.epoch < dbEpoch {
-					removeIdx = i
-					break
-				}
-			}
-		}
-	}
-	if removeIdx >= 0 {
-		records = slices.Delete(records, removeIdx, removeIdx+1)
-	}
-	if len(records) == 0 {
-		delete(s.pruneEpochs, workspaceID)
-	} else {
-		s.pruneEpochs[workspaceID] = records
-	}
 }
 
 func (s *PostgresStore) OnSignalCommitted(fn func(store.SignalNotification)) func() {

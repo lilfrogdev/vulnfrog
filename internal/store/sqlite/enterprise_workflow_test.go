@@ -228,7 +228,7 @@ func TestMigrationV27PreservesSCIM(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		version, tableDelta int
-	}{{25, 8}, {26, -2}, {27, 9}, {28, 7}, {29, 5}, {30, 3}} {
+	}{{25, 9}, {26, -1}, {27, 10}, {28, 8}, {29, 6}, {30, 4}, {31, 1}} {
 		t.Run(fmt.Sprintf("v%d", tc.version), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "scim.db")
 			raw := openLegacyEnterpriseDB(t, path, tc.version)

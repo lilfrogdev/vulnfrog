@@ -11,7 +11,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
-const schemaVersion = 31
+const schemaVersion = 32
 
 const schemaDDL = `
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -511,6 +511,7 @@ CREATE TABLE IF NOT EXISTS analysis_jobs (
 	attempts INTEGER NOT NULL DEFAULT 0,
 	max_attempts INTEGER NOT NULL DEFAULT 3,
 	lease_until TIMESTAMPTZ,
+	lease_token TEXT NOT NULL DEFAULT '',
 	last_error TEXT NOT NULL DEFAULT '',
 	base_url TEXT NOT NULL DEFAULT '',
 	created_at TIMESTAMPTZ NOT NULL,
@@ -571,6 +572,7 @@ CREATE TABLE IF NOT EXISTS governance_chain_meta (
 	pruned_at_ms BIGINT NOT NULL DEFAULT 0,
 	prune_active INTEGER NOT NULL DEFAULT 0,
 	prune_started_at_ms BIGINT NOT NULL DEFAULT 0,
+	prune_token TEXT NOT NULL DEFAULT '',
 	prune_epoch BIGINT NOT NULL DEFAULT 0,
 	updated_at TIMESTAMPTZ NOT NULL
 );
@@ -1094,7 +1096,32 @@ CREATE TABLE IF NOT EXISTS decoy_replay_nonces (
 CREATE INDEX IF NOT EXISTS idx_decoy_replay_nonces_expires ON decoy_replay_nonces(expires_at);
 `
 
-const triggerDDL = `
+const analysisLeaseTriggerDDL = `
+CREATE OR REPLACE FUNCTION clear_analysis_lease_token() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF NEW.status <> 'running' THEN
+		NEW.lease_token := '';
+	END IF;
+	RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_analysis_jobs_clear_lease_token ON analysis_jobs;
+CREATE TRIGGER trg_analysis_jobs_clear_lease_token BEFORE INSERT OR UPDATE ON analysis_jobs
+	FOR EACH ROW EXECUTE FUNCTION clear_analysis_lease_token();
+`
+
+const haFencingDDL = `
+ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS lease_token TEXT NOT NULL DEFAULT '';
+ALTER TABLE governance_chain_meta ADD COLUMN IF NOT EXISTS prune_token TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS governance_prune_leases (
+	workspace_id TEXT NOT NULL,
+	prune_token TEXT NOT NULL,
+	started_at_ms BIGINT NOT NULL,
+	PRIMARY KEY (workspace_id, prune_token)
+);
+CREATE INDEX IF NOT EXISTS idx_governance_prune_leases_started ON governance_prune_leases(started_at_ms);
+` + analysisLeaseTriggerDDL
+
+const triggerDDL = analysisLeaseTriggerDDL + `
 CREATE OR REPLACE FUNCTION reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
 	RAISE EXCEPTION '% is append-only', TG_TABLE_NAME;
@@ -1209,7 +1236,7 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 		for _, m := range []struct {
 			version int
 			ddl     string
-		}{{28, schemaDDL + triggerDDL}, {29, haDDL}, {30, delegationDDL}, {31, decoyDDL}} {
+		}{{28, schemaDDL + triggerDDL}, {29, haDDL}, {30, delegationDDL}, {31, decoyDDL}, {32, haFencingDDL}} {
 			if version >= m.version {
 				continue
 			}

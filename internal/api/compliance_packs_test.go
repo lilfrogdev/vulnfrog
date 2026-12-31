@@ -21,6 +21,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
+	"github.com/lilfrogdev/vulnfrog/internal/k8s"
 	"github.com/lilfrogdev/vulnfrog/internal/keymaterial"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
@@ -1298,5 +1299,179 @@ func TestIngestCryptoAssetsRejectsMalformedAndOversized(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestComplianceCISKubernetesEndToEnd(t *testing.T) {
+	t.Parallel()
+	env := newPacksTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	if err := env.store.EnsureWorkspace(ctx, models.Workspace{ID: "ws_other_k8s", Name: "Other K8s", CreatedAt: now}); err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	saveCluster := func(ws, name string, findings []k8s.PostureFinding) {
+		t.Helper()
+		postureBytes, err := json.Marshal(k8s.PostureReport{
+			ClusterName:   name,
+			CloudProvider: "eks",
+			EvaluatedAt:   now.Add(-5 * time.Minute),
+			Complete:      true,
+			Findings:      findings,
+		})
+		if err != nil {
+			t.Fatalf("marshal posture: %v", err)
+		}
+		auditBytes, err := json.Marshal(k8s.AuditReport{
+			LinesScanned: 100,
+			Findings:     []k8s.AuditFinding{},
+		})
+		if err != nil {
+			t.Fatalf("marshal audit: %v", err)
+		}
+		if err := env.store.SaveK8sPostureSnapshot(ctx, store.K8sPostureSnapshot{
+			WorkspaceID:          ws,
+			ClusterName:          name,
+			CloudProvider:        "eks",
+			Complete:             true,
+			PostureScore:         90,
+			PostureFindingsCount: len(findings),
+			PostureJSON:          postureBytes,
+			AuditJSON:            auditBytes,
+			AttackPathsJSON:      []byte(`[]`),
+			WarningsJSON:         []byte(`[]`),
+			EvaluatedAt:          now.Add(-5 * time.Minute),
+			CreatedAt:            now.Add(-5 * time.Minute),
+		}); err != nil {
+			t.Fatalf("SaveK8sPostureSnapshot(%s/%s): %v", ws, name, err)
+		}
+	}
+
+	saveCluster(models.DefaultWorkspaceID, "prod-clean", []k8s.PostureFinding{})
+	saveCluster(models.DefaultWorkspaceID, "prod-priv", []k8s.PostureFinding{{
+		RuleID:   "K8S-001",
+		Severity: models.SeverityCritical,
+		Resource: "priv-pod",
+		Kind:     "Pod",
+	}})
+	saveCluster("ws_other_k8s", "other-cluster-leak", []k8s.PostureFinding{{
+		RuleID:   "K8S-007",
+		Severity: models.SeverityCritical,
+		Resource: "leak-binding",
+		Kind:     "ClusterRoleBinding",
+	}})
+
+	var listing struct {
+		Frameworks []compliance.FrameworkInfo `json:"frameworks"`
+	}
+	resp := env.request(http.MethodGet, "/api/v1/compliance/frameworks", nil, "", &listing)
+	requireStatus(t, resp, http.StatusOK)
+	if len(listing.Frameworks) != 3 {
+		t.Fatalf("host frameworks count = %d, want 3", len(listing.Frameworks))
+	}
+
+	var eval compliance.FrameworkEvaluation
+	resp = env.request(http.MethodGet, "/api/v1/compliance/frameworks/cis_kubernetes", nil, "", &eval)
+	requireStatus(t, resp, http.StatusOK)
+	if eval.Framework.ID != compliance.FrameworkCISKubernetes || eval.TotalHosts != 2 || eval.ObservedHosts != 2 {
+		t.Fatalf("unexpected cis_kubernetes header: %+v", eval)
+	}
+	if got := packsFindControl(t, eval, "5.2.1").Status; got != compliance.FrameworkStatusFail {
+		t.Fatalf("5.2.1 status = %q, want fail", got)
+	}
+	if got := packsFindControl(t, eval, "5.1.1").Status; got != compliance.FrameworkStatusPass {
+		t.Fatalf("5.1.1 status = %q, want pass (other workspace K8S-007 must not leak)", got)
+	}
+	if got := packsFindControl(t, eval, "1.2.1").Status; got != compliance.FrameworkStatusPass {
+		t.Fatalf("1.2.1 status = %q, want pass", got)
+	}
+	_, rawEval := env.rawRequest(http.MethodGet, "/api/v1/compliance/frameworks/cis_kubernetes", nil, "")
+	if strings.Contains(string(rawEval), "other-cluster-leak") {
+		t.Fatalf("other workspace cluster leaked into cis_kubernetes evaluation")
+	}
+
+	complianceOnlyKey := env.createScopedKey(t, "k8s-compliance-only", []string{models.PermComplianceRead})
+	resp, rawScoped := env.rawRequestWithClient(&http.Client{}, http.MethodGet, "/api/v1/compliance/frameworks/cis_kubernetes", nil, complianceOnlyKey)
+	requireStatus(t, resp, http.StatusOK)
+	var scopedEval compliance.FrameworkEvaluation
+	if err := json.Unmarshal(rawScoped, &scopedEval); err != nil {
+		t.Fatalf("decode scoped cis_kubernetes eval: %v", err)
+	}
+	for _, ctl := range scopedEval.Controls {
+		if len(ctl.HostEvidence) != 0 {
+			t.Fatalf("compliance:read-only caller received cluster HostEvidence on %s", ctl.ControlID)
+		}
+	}
+
+	resp, archive := env.rawRequest(http.MethodPost, "/api/v1/compliance/evidence-pack?frameworks=cis_kubernetes", nil, "")
+	requireStatus(t, resp, http.StatusOK)
+	verifyRes, err := compliance.VerifyEvidencePackReader(bytes.NewReader(archive), compliance.EvidencePackVerifyOptions{AllowUnsigned: true})
+	if err != nil || !verifyRes.Valid {
+		t.Fatalf("verify cis_kubernetes evidence pack: err=%v res=%+v", err, verifyRes)
+	}
+	entries := readEvidencePackEntries(t, archive)
+	var packEval compliance.FrameworkEvaluation
+	if err := json.Unmarshal(entries["frameworks/cis_kubernetes.json"], &packEval); err != nil {
+		t.Fatalf("decode frameworks/cis_kubernetes.json: %v", err)
+	}
+	if packEval.TotalHosts != 2 || packsFindControl(t, packEval, "5.2.1").Status != compliance.FrameworkStatusFail ||
+		packsFindControl(t, packEval, "5.1.1").Status != compliance.FrameworkStatusPass {
+		t.Fatalf("unexpected evidence pack cis_kubernetes evaluation: %+v", packEval)
+	}
+	if strings.Contains(string(entries["frameworks/cis_kubernetes.json"]), "other-cluster-leak") {
+		t.Fatalf("other workspace cluster leaked into cis_kubernetes evidence pack")
+	}
+
+	// Workspace exceeding the 200-cluster list cap must fail closed to unknown rather than falsely passing.
+	truncEnv := newPacksTestEnv(t)
+	postureClean, err := json.Marshal(k8s.PostureReport{
+		ClusterName: "c", CloudProvider: "eks", EvaluatedAt: now.Add(-2 * time.Minute), Complete: true, Findings: []k8s.PostureFinding{},
+	})
+	if err != nil {
+		t.Fatalf("marshal clean posture: %v", err)
+	}
+	postureFail, err := json.Marshal(k8s.PostureReport{
+		ClusterName: "c", CloudProvider: "eks", EvaluatedAt: now.Add(-3 * time.Minute), Complete: true,
+		Findings: []k8s.PostureFinding{{RuleID: "K8S-001", Severity: models.SeverityCritical, Resource: "hidden-priv", Kind: "Pod"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal failing posture: %v", err)
+	}
+	auditClean, err := json.Marshal(k8s.AuditReport{LinesScanned: 10, Findings: []k8s.AuditFinding{}})
+	if err != nil {
+		t.Fatalf("marshal clean audit: %v", err)
+	}
+	if err := truncEnv.store.SaveK8sPostureSnapshot(ctx, store.K8sPostureSnapshot{
+		WorkspaceID: models.DefaultWorkspaceID, ClusterName: "cluster-000-oldest-failing", CloudProvider: "eks",
+		Complete: true, PostureScore: 50, PostureFindingsCount: 1, PostureJSON: postureFail, AuditJSON: auditClean,
+		AttackPathsJSON: []byte(`[]`), WarningsJSON: []byte(`[]`), EvaluatedAt: now.Add(-3 * time.Minute), CreatedAt: now.Add(-3 * time.Minute),
+	}); err != nil {
+		t.Fatalf("save failing cluster: %v", err)
+	}
+	for i := 1; i <= 200; i++ {
+		if err := truncEnv.store.SaveK8sPostureSnapshot(ctx, store.K8sPostureSnapshot{
+			WorkspaceID: models.DefaultWorkspaceID, ClusterName: fmt.Sprintf("cluster-%03d", i), CloudProvider: "eks",
+			Complete: true, PostureScore: 100, PostureJSON: postureClean, AuditJSON: auditClean,
+			AttackPathsJSON: []byte(`[]`), WarningsJSON: []byte(`[]`), EvaluatedAt: now.Add(-2 * time.Minute), CreatedAt: now.Add(-2 * time.Minute),
+		}); err != nil {
+			t.Fatalf("save cluster %d: %v", i, err)
+		}
+	}
+	var truncEval compliance.FrameworkEvaluation
+	resp = truncEnv.request(http.MethodGet, "/api/v1/compliance/frameworks/cis_kubernetes", nil, "", &truncEval)
+	requireStatus(t, resp, http.StatusOK)
+	if got := packsFindControl(t, truncEval, "5.2.1").Status; got != compliance.FrameworkStatusUnknown {
+		t.Fatalf("truncated 201-cluster evaluate 5.2.1 = %q, want unknown", got)
+	}
+	resp, truncArchive := truncEnv.rawRequest(http.MethodPost, "/api/v1/compliance/evidence-pack?frameworks=cis_kubernetes", nil, "")
+	requireStatus(t, resp, http.StatusOK)
+	truncEntries := readEvidencePackEntries(t, truncArchive)
+	var truncPackEval compliance.FrameworkEvaluation
+	if err := json.Unmarshal(truncEntries["frameworks/cis_kubernetes.json"], &truncPackEval); err != nil {
+		t.Fatalf("decode truncated pack eval: %v", err)
+	}
+	if got := packsFindControl(t, truncPackEval, "5.2.1").Status; got != compliance.FrameworkStatusUnknown {
+		t.Fatalf("truncated 201-cluster evidence-pack 5.2.1 = %q, want unknown", got)
 	}
 }

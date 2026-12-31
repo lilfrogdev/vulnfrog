@@ -807,7 +807,7 @@ func TestAutoResolveDeferredAfterWorkspaceMove(t *testing.T) {
 	if movedJob.ID == leasedJob.ID || movedJob.Status != models.AnalysisJobStatusPending || movedJob.HostRevision != movedHost.Revision {
 		t.Fatalf("moved running job = %+v, want fresh pending job at revision %d (old id %s)", movedJob, movedHost.Revision, leasedJob.ID)
 	}
-	if err := env.store.CompleteAnalysisJob(ctx, leasedJob.ID, leasedJob.SnapshotID, now); err != nil {
+	if err := env.store.CompleteAnalysisJob(ctx, leasedJob.ID, leasedJob.SnapshotID, leasedJob.LeaseToken, now); err != nil {
 		t.Fatalf("stale complete call: %v", err)
 	}
 	afterStaleComplete, err := env.store.GetHostAnalysisJob(ctx, dstWS, hostID)
