@@ -32,6 +32,9 @@ jobs:
             exit 1
           fi
 
+      - name: Shift-left static invariants (vfvet)
+        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go run ./tools/vfvet/main.go
+
       - name: Vet (linux/amd64, linux/arm64, darwin/arm64, windows/amd64, windows/arm64)
         run: |
           GOOS=linux GOARCH=amd64 go vet ./...
@@ -82,9 +85,50 @@ jobs:
             fi
           done
 
+  ebpf-kernel-gate:
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/ebpf-kernel
+
+      - name: Compile eBPF kernel gate test binary
+        run: CGO_ENABLED=0 GOFIPS140=v1.0.0 go test -c -o "${RUNNER_TEMP}/ebpf.test" ./internal/ebpf
+
+      - name: Run eBPF real-kernel gate under sudo
+        run: |
+          set -euo pipefail
+          out="$(mktemp)"
+          trap 'rm -f "$out" "${RUNNER_TEMP}/ebpf.test"' EXIT
+          sudo VULNFROG_EBPF_KERNEL_TEST=1 GODEBUG=fips140=only "${RUNNER_TEMP}/ebpf.test" -test.v -test.count=1 -test.run '^TestExtendedOpenatRealKernelGate$' | tee "$out"
+          if grep -Fq -- '--- SKIP:' "$out"; then
+            echo "ERROR: TestExtendedOpenatRealKernelGate skipped; failing closed." >&2
+            exit 1
+          fi
+          if ! grep -Eq '^--- PASS: TestExtendedOpenatRealKernelGate([[:space:]]|$)' "$out"; then
+            echo "ERROR: missing explicit '--- PASS: TestExtendedOpenatRealKernelGate' output; failing closed." >&2
+            exit 1
+          fi
+
   binaries:
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, ebpf-kernel-gate]
     permissions:
       contents: write
       id-token: write

@@ -1,12 +1,12 @@
 # Vulnfrog Open-Source Covenant
 
-This document records Vulnfrog's permanent commitment to open source, self-hosted parity, and data sovereignty for the `v0.21.1` codebase and every release after it.
+This document records Vulnfrog's permanent commitment to open source, self-hosted parity, and data sovereignty for the `v0.22.0` codebase and every release after it.
 
 ## 100% Apache-2.0 Forever, Zero Feature Paywalls
 
 Every Vulnfrog software feature is licensed under the [Apache License 2.0](LICENSE), permanently. There is no split edition: self-hosted Vulnfrog has complete feature parity and zero feature paywalls.
 
-Features shipped today in `v0.21.1` are Apache-2.0 with zero feature paywalls, including:
+Features shipped today in `v0.22.0` are Apache-2.0 with zero feature paywalls, including:
 
 - OIDC SSO and native SAML 2.0 single sign-on
 - SCIM 2.0 provisioning and deprovisioning
@@ -28,7 +28,7 @@ Features shipped today in `v0.21.1` are Apache-2.0 with zero feature paywalls, i
 - Verified remediation cases and signed closure proofs
 - MCP tools and MCP events
 
-Future software capabilities, if implemented (for example HA clustering, which is not shipped in `v0.21.1`), are covered by the same permanent Apache-2.0 commitment and zero feature paywalls.
+Future software capabilities, if implemented (for example HA clustering, which is not shipped in `v0.22.0`), are covered by the same permanent Apache-2.0 commitment and zero feature paywalls.
 
 ## The Only Potential Future Commercial Offering
 
@@ -52,6 +52,6 @@ You can verify this behavior yourself:
 
 - [`bench/egress-proof.sh`](bench/egress-proof.sh) traces representative air-gap server and agent flows and fails on non-allowed network destinations. Its scope is specific and documented in [THREAT_MODEL.md](THREAT_MODEL.md).
 - [THREAT_MODEL.md](THREAT_MODEL.md) covers trust boundaries, cryptographic verification limits, egress inventory, and prompt-injection defenses.
-- [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) records the verified security invariants and test evidence for `v0.21.1`.
+- [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) records the verified security invariants and test evidence for `v0.22.0`.
 - [SECURITY.md](SECURITY.md) explains how to report vulnerabilities privately.
 - [vulnfrog.com/trust](https://vulnfrog.com/trust) collects the public trust, covenant, supply-chain, and disclosure resources.

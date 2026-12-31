@@ -1,7 +1,7 @@
-# Vulnfrog Quickstart (`v0.21.1`)
+# Vulnfrog Quickstart (`v0.22.0`)
 
 Headless, agent-native Linux security in pure-Go binaries with zero telemetry.
-Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.21.1`).
+Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.22.0`).
 
 ## Try It in 10 Seconds
 
@@ -37,12 +37,12 @@ before deploying a server.
 
 The one-line installer above works on macOS and Linux and verifies SHA-256 plus
 Cosign when `cosign` is on `PATH`. Pin the release with `--version`, for example
-`... | sh -s -- --version v0.21.1`, or download the script and run
-`sh install.sh --version v0.21.1`:
+`... | sh -s -- --version v0.22.0`, or download the script and run
+`sh install.sh --version v0.22.0`:
 
 ```bash
 # GitHub raw fallback pinned to a release tag:
-# curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.21.1/scripts/install.sh | sh
+# curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.22.0/scripts/install.sh | sh
 vulnfrog version
 ```
 
@@ -51,23 +51,23 @@ Windows (PowerShell 5.1+ / 7+, CLI only):
 ```powershell
 irm https://vulnfrog.com/install.ps1 | iex
 # GitHub raw fallback pinned to a release tag:
-# irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.21.1/scripts/install.ps1 | iex
+# irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.22.0/scripts/install.ps1 | iex
 vulnfrog version
 ```
 
 Download the script to pin the installed binary with `-Version`, for example
-`.\install.ps1 -Version v0.21.1`.
+`.\install.ps1 -Version v0.22.0`.
 
 Native Linux packages (`.deb` / `.rpm` from [GitHub Releases](https://github.com/lilfrogdev/vulnfrog/releases), FHS `/usr/bin/...`):
 
 ```bash
 # Debian / Ubuntu (replace amd64 with arm64 on ARM64)
-sudo dpkg -i vulnfrog_0.21.1_linux_amd64.deb
-sudo dpkg -i vulnfrog-agent_0.21.1_linux_amd64.deb
+sudo dpkg -i vulnfrog_0.22.0_linux_amd64.deb
+sudo dpkg -i vulnfrog-agent_0.22.0_linux_amd64.deb
 
 # RHEL / Rocky / Alma / Fedora
-sudo rpm -Uvh vulnfrog_0.21.1_linux_amd64.rpm
-sudo rpm -Uvh vulnfrog-agent_0.21.1_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog_0.22.0_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog-agent_0.22.0_linux_amd64.rpm
 ```
 
 An Ansible role and Homebrew formula generator are documented in
@@ -150,12 +150,12 @@ docker compose up -d
 docker compose exec vulnfrog /vulnfrog server init --email ops@example.com
 ```
 
-Kubernetes (Helm chart `0.6.1`, with a restricted `vulnfrog-agent` DaemonSet and
+Kubernetes (Helm chart `0.7.0`, with a restricted `vulnfrog-agent` DaemonSet and
 fail-closed NetworkPolicies; see [distribution/helm.md](distribution/helm.md)):
 
 ```bash
 helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog \
-  --version 0.6.1 --namespace vulnfrog --values my-values.yaml
+  --version 0.7.0 --namespace vulnfrog --values my-values.yaml
 ```
 
 ## 4. Connect CLI and Coding Agents (MCP)

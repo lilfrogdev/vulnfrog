@@ -1,6 +1,6 @@
 ---
 name: vulnfrog
-description: Query and triage a self-hosted Vulnfrog Server (v0.21.1) over Streamable HTTP MCP (OAuth 2.1, OIDC/SAML SSO, or API key) using built-in prompts, resources, and exact 38 MCP tools. Review Linux and Kubernetes exposure, attack paths, SSH/firewall/Docker/TLS posture, CVE/KEV/EPSS triage, multi-framework compliance (NIST 800-53/FedRAMP/STIG/CIS/SOC 2/ISO 27001/PCI-DSS v4/HIPAA) with evidence packs, Fleet Crypto Asset Graph and CycloneDX 1.6 CBOM/PQC posture, SHA-256 governance audit chains, FIM, fapolicyd, and CO-RE eBPF runtime detection. Use the CLI for zero-setup scans, remediation cases with ECDSA P-256 proofs, CI scan-gate, k8s/oci scans, custom YAML/Sigma/Falco validation and backtesting, universal log ingest, Wazuh migration planning, OCSF SIEM export, ticketing, SCIM 2.0, risk acceptance/OpenVEX, declarative config, dual-token rotation, and opt-in pinned auto-upgrade.
+description: Query and triage a self-hosted Vulnfrog Server (v0.22.0) over Streamable HTTP MCP (OAuth 2.1, OIDC/SAML SSO, or API key) using built-in prompts, resources, and exact 38 MCP tools. Review Linux and Kubernetes exposure, attack paths, SSH/firewall/Docker/TLS posture, CVE/KEV/EPSS triage, multi-framework compliance (NIST 800-53/FedRAMP/STIG/CIS/SOC 2/ISO 27001/PCI-DSS v4/HIPAA) with evidence packs, Fleet Crypto Asset Graph and CycloneDX 1.6 CBOM/PQC posture, SHA-256 governance audit chains, FIM, fapolicyd, and CO-RE eBPF runtime detection. Use the CLI for zero-setup scans, remediation cases with ECDSA P-256 proofs, CI scan-gate, k8s/oci scans, custom YAML/Sigma/Falco validation and backtesting, universal log ingest, Wazuh migration planning, OCSF SIEM export, ticketing, SCIM 2.0, risk acceptance/OpenVEX, declarative config, dual-token rotation, and opt-in pinned auto-upgrade.
 ---
 
 # Vulnfrog
@@ -26,7 +26,7 @@ Rev 5 controls, ConMon remediation SLAs, and OSCAL/POA&M exports, plus a
 queryable security log / runtime event / governance audit archive and a fleet
 posture score.
 
-Vulnfrog v0.21.1 also ships read-only Kubernetes posture/audit scanning and
+Vulnfrog v0.22.0 also ships read-only Kubernetes posture/audit scanning and
 native OCI image scanning, custom detection rules with Sigma/Falco import and
 shadow replay, universal log ingest (Syslog/CEF/LEEF/JSONL/OTLP) and local
 Datadog archive import, a read-only Wazuh migration planner, seven
@@ -767,14 +767,14 @@ the MCP surface remains exactly 38 tools. Do not call them via `tools/call`.
   justification/owner/approver validation, non-destructive suppression union).
   `vulnfrog risk vex export|import` exports/imports workspace OpenVEX v0.2.0
   documents. Workspace OpenVEX is distinct from release `security/vex.json`,
-  which has 0 statements in v0.21.1 so no release `.openvex.json` is emitted.
+  which has 0 statements in v0.22.0 so no release `.openvex.json` is emitted.
 
 ## OIDC SSO
 
 Vulnfrog v0.10.3 added pure-Go, stdlib-only OpenID Connect SSO (zero new `go.mod`
 dependencies, compatible with the CMVP-validated Go Cryptographic Module v1.0.0 /
 Certificate #5247 and the default `GODEBUG=fips140=on` mode) for `vulnfrog login`
-and MCP OAuth. Native SAML 2.0 SSO is available separately in v0.21.1 (see the
+and MCP OAuth. Native SAML 2.0 SSO is available separately in v0.22.0 (see the
 SAML section above); OIDC itself remains pure stdlib. Under `GODEBUG=fips140=only`, a conservative
 Vulnfrog project policy restricts OIDC ID tokens to RSA and ECDSA (the Go
 Cryptographic Module v1.0.0 itself includes EdDSA).

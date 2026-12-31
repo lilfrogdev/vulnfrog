@@ -1,6 +1,6 @@
-# Vulnfrog Threat Model (`v0.21.1`)
+# Vulnfrog Threat Model (`v0.22.0`)
 
-This document describes what Vulnfrog trusts, what it does not trust, where the boundaries sit in `v0.21.1`, and which threats are deliberately out of scope. It names the code paths and controls that implement each boundary so operators can verify the claims against the tree.
+This document describes what Vulnfrog trusts, what it does not trust, where the boundaries sit in `v0.22.0`, and which threats are deliberately out of scope. It names the code paths and controls that implement each boundary so operators can verify the claims against the tree.
 
 ## Trust Boundaries
 
@@ -136,7 +136,7 @@ Release automation lives in `.github/workflows/release.yml`, with reproducibilit
 - **Signing:** keyless Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`) over `SHA256SUMS`, covering 10 pure-Go binaries, 10 deterministic compressed archives, 8 Linux `.deb`/`.rpm` packages, 10 CycloneDX 1.6 SBOMs (`*.cdx.json`), and optional OpenVEX v0.2.0 (`vulnfrog_<version>.openvex.json`). GHCR server and agent images and the OCI Helm chart are also keyless-Cosign-signed. Linux packages are covered by signed `SHA256SUMS` rather than individually signed. Separate from release VEX, workspace risk acceptance supports exporting and importing workspace OpenVEX v0.2.0 documents with `vulnfrog risk vex export|import`.
 - **Reproducible binaries:** `make verify-reproducible` (`./scripts/verify-reproducible.sh`) compares two clean local builds for the selected `GOOS`/`GOARCH` target under identical `SOURCE_DATE_EPOCH`, UTC `BUILD_DATE`, 12-char `COMMIT`, `VERSION`, Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, and `-trimpath -buildvcs=false`. `.deb`/`.rpm` archive metadata and container image layers are outside the byte-identical claim.
 - **SBOMs:** deterministic CycloneDX 1.6 SBOMs (`*.cdx.json`) generated with checksum-pinned `cyclonedx-gomod -std -noserial -notimestamp`.
-- **VEX:** release OpenVEX v0.2.0 from `security/vex.json`, which has 0 statements in `v0.21.1`; therefore no release `.openvex.json` asset is emitted, because the artifact is produced only when human-reviewed statements apply to release PURLs and is never fabricated or emitted empty. This is distinct from workspace risk acceptance, which stores owned, time-bounded acceptances in SQLite and can export or import a workspace OpenVEX v0.2.0 document (`vulnfrog risk vex export|import`).
+- **VEX:** release OpenVEX v0.2.0 from `security/vex.json`, which has 0 statements in `v0.22.0`; therefore no release `.openvex.json` asset is emitted, because the artifact is produced only when human-reviewed statements apply to release PURLs and is never fabricated or emitted empty. This is distinct from workspace risk acceptance, which stores owned, time-bounded acceptances in SQLite and can export or import a workspace OpenVEX v0.2.0 document (`vulnfrog risk vex export|import`).
 - **Provenance:** SLSA v1.0 Build L2 provenance via `actions/attest-build-provenance` on release artifacts and GHCR server and agent images. Vulnfrog does not claim SLSA v1.0 Build L3 (which requires isolated builds and unforgeable provenance, for example via a trusted reusable builder workflow).
 - **FIPS 140-3:** official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (NIST CMVP Certificate #5247) with default `GODEBUG=fips140=on`. `GODEBUG=fips140=only` is Go's strict testing/assessment mode used in CI, and `GODEBUG=fips140=off` disables runtime FIPS mode. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not to an independent FIPS certification of Vulnfrog itself.
 
@@ -155,6 +155,30 @@ SAML 2.0 service-provider support is pure stdlib: a strict XML 1.0 DOM parser, E
 ### OCSF export, ticketing, ChatOps, detection, and ingest (`internal/export/ocsf`, `internal/ticketing`, `internal/detection`, `internal/ingest`, `internal/migrate/wazuh`)
 
 OCSF v1.3.0 export mappers and SIEM/ticketing adapters share the SSRF-pinned egress policy, reject redirects, and cap response sizes. Slack/Teams ChatOps action handlers are API-driven inbound webhook endpoints that verify incoming HMAC signatures, timestamp skew, tenant checks, and replay state rather than outbound signing or CLI subcommands. The custom detection engine is non-Turing-complete and zero-`regexp`: it performs bounded YAML preflight, linear bounded glob matching with work limits, and fixed evaluation budgets for Sigma/Falco imports and backtests. Universal log ingest validates formats and reserved source names, rejects symlinks and non-regular archive components with descriptor-relative `O_NOFOLLOW` opens, and enforces decompression ratio, per-file, and total size guards for Datadog local archive imports. `vulnfrog migrate wazuh` is a read-only planner and rollout artifact generator; it never modifies a Wazuh Manager or target host and requires explicit operator execution of generated rollout scripts.
+
+## v0.22.0 Surface Trust Boundaries
+
+These controls were added in `v0.22.0`. They preserve the read-only agent boundary, the Hub-to-agent command isolation, schema `v25`, exactly 7 direct Go dependencies, and exactly 38 MCP tools.
+
+### Evidence Coverage Contract (`internal/models/evidence.go`, `internal/analyzer`, `internal/api`, `internal/cases`)
+
+Snapshots carry canonical `present`/`absent`/`unknown` observations with structured reason codes under evidence schema v2 and observation schema v1. Collector authority requires explicit raw `collector_reports` entries and enforces freshness against both ingest and evaluation clocks. Missing raw reports, stale or unknown observations, carried inventory, and missing required capabilities keep findings open and block case verification; they never silently resolve risk. This closes the `v0.21.1` pre-tag Gate 3 evidence-integrity exception. Legacy agents without raw reports or required capabilities are treated as non-authoritative legacy evidence, not as a complete observation.
+
+### Opt-in posture inspection (`process_exe_inspection`, `container_preload_check`)
+
+Both checks default to `false` and remain read-only. `process_exe_inspection` reads `/proc/<pid>/exe` with PID start-time guarding and bounded selection of at most 500 processes, and maps denied or truncated reads to `unknown` observations; standalone masquerading or fileless signals emit `High` findings (subject to benign exclusions) and corroboration upgrades them to `Critical`. `container_preload_check` reads only the allowlisted `/containers/{id}/archive?path=/etc/ld.so.preload` Docker-compatible endpoint, strictly validates regular-file archive entries, caps content at 8 KiB, checks at most 64 running containers, and requires strict 64-hex FullID plus Runtime identity before findings can close. `node-posture` forces both opt-ins off.
+
+### Authoritative kernel posture (`internal/kernelposture`)
+
+Running kernel identity is derived from `/proc/sys/kernel/osrelease` (with `uname -r` fallback for the kernel release), `/proc/version` (for the build revision), and read-only livepatch inspection, then compared with installed RPM/Debian/Alpine kernel packages to determine `kernel-reboot-required`, evaluate running-kernel CVEs, and verify kernel package cases. Livepatch or unknown kernel evidence yields explicit unknown/stale semantics rather than claiming the installed kernel is running.
+
+### Server-origin priority scoring and host-bound scan baselines (`internal/analyzer/priority.go`, `cmd/vulnfrog/baseline.go`)
+
+`priority_score` / `priority_version` `v1` uses only host tags whose internal provenance is `server`; agent-origin tags, unknown provenance, and forged sources are excluded fail-closed, and untagged plus cloud-NAT score/severity parity is preserved. Host-bound scan baselines (`--write-baseline` / `--baseline`) use anchored `O_NOFOLLOW`/`O_NONBLOCK` file I/O on Unix (`baseline_fs_unix.go`) and `os.Root` with `Lstat`/`Stat`/`SameFile` checks on non-Unix (`baseline_fs_other.go`), fail closed to `history: unknown` when comparability cannot be proven, and never mutate the scanned host.
+
+### Shift-left and dual-arch real-kernel gates (`tools/vfvet`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)
+
+CI (`lint-and-fips`) and Release (`test`) run the zero-dependency `tools/vfvet` static invariant checker (8 checks), and standard CI/Release Go tests exercise the fuzz seed corpora and `tools/vfmutate` harness tests (the repository also ships `make test-mutate` and native Go fuzz targets for on-demand adversarial runs). The `ebpf-kernel-gate` job runs on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm` (arm64), executes `TestExtendedOpenatRealKernelGate` under `GODEBUG=fips140=only`, and fails closed on skips or missing anchored pass output. Release binary publication depends on this gate.
 
 ## Prompt-Injection Defenses and Secret Scrubbing
 
@@ -219,7 +243,7 @@ Implemented in `internal/api/oauth.go`, `internal/auth/oidc.go`, and `internal/a
 - **Device Flow:** RFC 8628-based flow with explicit approve/deny and session-bound CSRF. The device exchange does not enforce `client_id`.
 - **OIDC SSO:** pure-Go implementation with fail-closed built-in role reconciliation (`ReconcileOIDCUser`).
 - **RBAC:** transactional privilege ceilings (`withImmediateTx`).
-- **Key separation:** Stage 1 HKDF-SHA256 purpose-separated dual readers; writers remain on v1 (`defaultTokenFormatVersion = tokenFormatV1` in `internal/auth/local.go:192`) throughout `v0.21.1`, and v2 writers remain test-gated for a future release.
+- **Key separation:** Stage 1 HKDF-SHA256 purpose-separated dual readers; writers remain on v1 (`defaultTokenFormatVersion = tokenFormatV1` in `internal/auth/local.go:192`) throughout `v0.22.0`, and v2 writers remain test-gated for a future release.
 - **Password hashing:** Argon2id concurrency cap (`argonMaxConcurrent = 8`).
 - **Abuse limits:** configurable tiered rate limiting and atomic pairing quotas.
 

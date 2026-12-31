@@ -2,6 +2,35 @@
 
 All notable changes to Vulnfrog are documented in this file.
 
+## [v0.22.0] - 2026-12-30
+
+### Evidence Coverage Contract, Opt-In Posture Checks & Authoritative Kernel Posture
+- **Unified evidence coverage, opt-in posture checks, and kernel posture (#88):**
+  - **Evidence Coverage Contract (schema v2 / observation v1):** Added canonical `present`/`absent`/`unknown` resource observations with structured reason codes, strict raw `collector_reports` authority, and dual-clock freshness enforcement (ingest and evaluation clocks) across collectors, analyzer, remediation case verification, SQLite transactions, and fleet surface projections. Carried inventory, missing raw reports, stale evidence, and unknown observations cannot resolve findings or verify cases. Closes the `v0.21.1` pre-tag Gate 3 evidence-integrity exception.
+  - **Opt-in `process_exe_inspection`:** Defaults to `false`. Reads `/proc/<pid>/exe` with PID start-time guarding, bounded 500-process selection, and `EACCES`/truncation mapped to `unknown` observations; emits `High` findings for standalone masquerading or fileless signals (with benign exclusions) and upgrades them to `Critical` with corroboration including verified host preload.
+  - **Opt-in `container_preload_check`:** Defaults to `false`. Uses the allowlisted `/containers/{id}/archive?path=/etc/ld.so.preload` Docker-compatible request, an 8 KiB content cap, regular-file archive validation, strict 64-hex FullID + Runtime identity, and carry-forward observations. Also added safe `/etc/rc.local` FIM migration and per-entry authoritative FIM provenance guards.
+  - **Authoritative running-vs-installed kernel posture (`internal/kernelposture`):** Added `/proc/sys/kernel/osrelease` (or `uname -r` fallback) release and `/proc/version` build revision plus livepatch inspection, distro-aware RPM/Debian/Alpine comparison, the `kernel-reboot-required` posture finding, and running-kernel CVE evaluation and case verification.
+  - **Shared PURL and VEX hardening:** Added the shared `internal/purl` parser for canonical package and PURL identity and hardened OpenVEX/OCI VEX matching (`internal/vex`, `internal/oci`).
+
+### Runtime eBPF, Detection, Priority Scoring, Baselines & Ingest
+- **eBPF persistence, detection, triage, baselines, and ingest (#84, #85, #86):**
+  - **Runtime eBPF persistence and detection (#85):** Added write-flag persistence on `sys_enter_openat`, corroborated detection rules, an urgent runtime shipper scheduler, 5-minute behavioral summary compaction, CLI canary traps (`vulnfrog canary`), workspace-scoped auth burst detection, host/workspace behavioral reset, and `v0.22` Helian chain assertions.
+  - **OCI cache, rule health, and log ingest (#84):** Added a Hub digest-keyed OCI scan cache with workspace isolation and provenance checks, detection rule health diagnostics (`vulnfrog rules health`), and DNS/Suricata log ingest (AdGuard Home, CoreDNS, systemd-resolved, and Suricata EVE JSON with DNS feature extraction).
+  - **Priority scoring and scan baselines (#86):** Added server-origin priority scoring (`priority_score` / `priority_version` `v1`) using only `server`-sourced host tags with fail-closed exclusion of agent-origin tags, preserving untagged and cloud-NAT parity and schema `v25`. Added versioned host-bound scan baselines (`vulnfrog scan --write-baseline` / `--baseline`) with anchored `O_NOFOLLOW`/`O_NONBLOCK` file I/O on Unix (`os.Root` + `Lstat`/`Stat`/`SameFile` on non-Unix), fail-closed `history: unknown`, deterministic 5-way finding categorization, a top-20% impact plan, and terminal advisory-ID scrubbing that preserves the 3-CVE brief cap.
+
+### Shift-Left Gates, Performance & Dual-Arch Real-Kernel eBPF CI
+- **Mechanical gates, benchmarks, scrubbing, and real-kernel CI (#87, #90, #91):**
+  - **Zero-dependency gates and benchmarks (#87):** Added `tools/vfvet` static invariant checker (8 checks), deterministic `bench/compare.py` + `bench/abba.sh` ABBA benchmark harness, and wired `vfvet` into CI (`lint-and-fips`) and Release (`test`).
+  - **Mutation testing and fuzz/property suites (#91):** Added the zero-dependency `tools/vfmutate` mutation testing harness (`make test-mutate`), 6 native Go fuzz functions across `internal/auth/saml`, `internal/externalscan`, `internal/oci`, `internal/pkgversion`, `internal/proof`, and `internal/vex`, plus analyzer property tests in `internal/analyzer`.
+  - **Scrubbing and test-loop speedup (#90):** Added a zero-allocation fast path for separator-free sensitive keys (with single-builder normalization for separator-containing keys and cached struct-field masks in `internal/export/ocsf`) across `internal/export/ocsf` and `internal/secret`, and sped up verification test loops.
+  - **Automated dual-arch real-kernel eBPF gate & `sys_enter_openat` opcode fix:** Added the `ebpf-kernel-gate` job to CI and the Release workflow (`ubuntu-24.04` amd64 + `ubuntu-24.04-arm` arm64) running `TestExtendedOpenatRealKernelGate` under strict FIPS (`GODEBUG=fips140=only`), failing closed on any `--- SKIP:` output or missing anchored `^--- PASS: TestExtendedOpenatRealKernelGate([[:space:]]|$)` output, and blocking release binary publication. Fixed the invalid `asm.StoreImm(..., asm.DWord)` BPF opcode in `RingEventFileOpen` (`internal/ebpf/program_linux.go`) to use `asm.Mov.Imm` + `asm.StoreMem` and added `TestBuildTracepointProgramSpecAllMarshalCleanly` so every tracepoint program spec marshals cleanly without requiring root.
+
+### Upgrade Notes
+- **Upgrade order:** Upgrade Hubs before agents so Hubs accept and evaluate `v0.22.0` structured evidence coverage observations, kernel posture metadata, and runtime event fields (`ExeDeleted`, `OpenFlags`) before agents emit them (5-minute behavioral summary compaction runs on the Hub); existing `v0.21.x` agents remain compatible during rolling upgrades.
+- **Gate 1 parity invariants:** Zero SQLite migrations (schema `v25` unchanged), exact 7 direct Go dependencies (`go.mod`/`go.sum` untouched), exact 38 MCP tools, and untouched read-only `deploy/systemd/vulnfrog-agent.service`.
+- **Helm chart:** Bumped to `0.7.0` (`appVersion: "0.22.0"`).
+- **Release VEX:** `security/vex.json` contains 0 statements; no release `.openvex.json` asset is emitted for `v0.22.0`. Workspace risk acceptance exports/imports workspace OpenVEX separately.
+
 ## [v0.21.1] - 2026-12-29
 
 ### First-Run Brief Credibility, Evidence-Based Exposure & Passive Attribution

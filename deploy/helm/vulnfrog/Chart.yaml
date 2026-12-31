@@ -2,8 +2,8 @@ apiVersion: v2
 name: vulnfrog
 description: Headless, agent-native Linux security posture server and restricted node-posture agent
 type: application
-version: 0.6.1
-appVersion: "0.21.1"
+version: 0.7.0
+appVersion: "0.22.0"
 home: https://vulnfrog.com
 sources:
   - https://github.com/lilfrogdev/vulnfrog

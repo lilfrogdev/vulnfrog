@@ -3,7 +3,9 @@
 package ebpf
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -179,9 +181,9 @@ func TestBuildTracepointProgramSpecDefaultGoldenMatchesMain(t *testing.T) {
 		{"exec_nil", RingEventExec, nil, 40, "413c1846647a93398110be8281629d755697af763e202f35772808a5f46efbfd"},
 		{"netconnect_nil", RingEventNetConnect, nil, 77, "6de5c5007d1c87f841c0a8b70b4d0f18001c9cfb31b662f9c9b5b68b5f3b6852"},
 		{"privesc_nil", RingEventPrivEsc, nil, 45, "7100969d887d82f509815337d0a65eaeb6a4fb28af0041dbd5f4875faa9eeab3"},
-		{"fileopen_nil", RingEventFileOpen, nil, 589, "7c16ee15d966d6234133f7f12970128260574e30b24566e1b8a037534224757f"},
-		{"fileopen_canary", RingEventFileOpen, []string{"/opt/traps/canary"}, 606, "0a804f0c216f7a15d49acdfeb0f88feff0fe301f89ada018cb995e5b4ae85285"},
-		{"fileopen_many17", RingEventFileOpen, distinctCanaries(17), 554, "03d98249d432679162b4f9eb32eb5bb7e43007e94106e7114921f8d96133b245"},
+		{"fileopen_nil", RingEventFileOpen, nil, 590, "1765c8e4b657b842559926b8245bf6b0a758bb6ed31bcde84acedf5ba29c140c"},
+		{"fileopen_canary", RingEventFileOpen, []string{"/opt/traps/canary"}, 607, "397a626f12cda713633b73ac7ddc012847e2232ed77a494e2751c7522d3c46d0"},
+		{"fileopen_many17", RingEventFileOpen, distinctCanaries(17), 555, "9c7ffe308d98d852efc46b12cdb0369650cf64802bba0c3a77e915cefa2cbf2b"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -202,6 +204,24 @@ func TestBuildTracepointProgramSpecDefaultGoldenMatchesMain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBuildTracepointProgramSpecAllMarshalCleanly(t *testing.T) {
+	canarySets := [][]string{nil, {"/opt/traps/canary"}, {"/etc/ld.so.preload"}, distinctCanaries(17)}
+	for _, extended := range []bool{false, true} {
+		for _, def := range probeDefsFor(extended) {
+			for i, canaries := range canarySets {
+				spec := buildTracepointProgramSpecWithOptions(def.name, 3, def.eventType, 4242, canaries, extended)
+				var buf bytes.Buffer
+				if err := spec.Instructions.Marshal(&buf, binary.LittleEndian); err != nil {
+					t.Fatalf("marshal %s extended=%v canaries[%d]: %v", def.name, extended, i, err)
+				}
+				if buf.Len() == 0 {
+					t.Fatalf("marshal %s extended=%v canaries[%d]: empty bytecode", def.name, extended, i)
+				}
+			}
+		}
 	}
 }
 

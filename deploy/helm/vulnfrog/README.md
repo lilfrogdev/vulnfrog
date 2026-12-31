@@ -2,8 +2,8 @@
 
 Helm chart for the Vulnfrog server and the restricted node-posture agent.
 
-- Chart version: `0.6.1`
-- Application version: `0.21.1`
+- Chart version: `0.7.0`
+- Application version: `0.22.0`
 - Server: single-replica StatefulSet with persistent SQLite and Parquet log storage
 - Agent: Linux DaemonSet with per-node host credentials, no host namespaces, no
   privileged containers, no shared enrollment secret, and an opt-in eBPF profile
@@ -109,7 +109,7 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | --- | --- | --- |
 | `server.enabled` | `true` | Deploy the server StatefulSet and Services. |
 | `server.replicas` | `1` | Fixed at `1`; the schema rejects any other value. |
-| `server.image.*` | `ghcr.io/lilfrogdev/vulnfrog:0.21.1` | Set `digest` to pin by digest (`repo@digest` wins over tag). |
+| `server.image.*` | `ghcr.io/lilfrogdev/vulnfrog:0.22.0` | Set `digest` to pin by digest (`repo@digest` wins over tag). |
 | `server.existingSecret` | `""` | Required when enabled. Keys: `session-secret`, optional `admin-email`, optional `admin-password`. |
 | `server.secretKeys.*` | see `values.yaml` | Override secret key names if your Secret uses different keys. |
 | `server.baseURL` | internal URL | Defaults to `https://<fullname>.<namespace>.svc.cluster.local:<port>` for manual TLS. |
@@ -149,7 +149,7 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | `server.logStore.clickhouse.timeout` | `30s` | ClickHouse HTTP timeout (`5s..120s`). |
 | `server.logStore.clickhouse.maxInsertRows` | `0` | Maximum rows per ClickHouse insert (`0..10000`; `0` uses the driver default). |
 | `agent.enabled` | `true` | Deploy the agent DaemonSet. |
-| `agent.image.*` | `ghcr.io/lilfrogdev/vulnfrog-agent:0.21.1` | Set `digest` to pin by digest. |
+| `agent.image.*` | `ghcr.io/lilfrogdev/vulnfrog-agent:0.22.0` | Set `digest` to pin by digest. |
 | `agent.mode` | `node-posture` | Only `node-posture` is accepted. |
 | `agent.serverURL` | internal HTTPS URL | Optional override; when empty the chart derives an `https://` URL and requires `server.enabled: true` with `server.tls.mode: manual` (never derives `http://`). When set, it must be a canonical credential-free `https://` URL with no `@`, `?`, `#`, whitespace, `..`, or port outside `1..65535`. |
 | `agent.tls.caConfigMap` | `""` | Optional ConfigMap mounted read-only at `/etc/ssl/certs/vulnfrog-ca.crt`; sets `SSL_CERT_FILE`. |
@@ -181,12 +181,12 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 server:
   image:
     repository: ghcr.io/lilfrogdev/vulnfrog
-    tag: "0.21.1"
+    tag: "0.22.0"
     digest: sha256:0123456789abcdef...
 agent:
   image:
     repository: ghcr.io/lilfrogdev/vulnfrog-agent
-    tag: "0.21.1"
+    tag: "0.22.0"
     digest: sha256:0123456789abcdef...
 ```
 

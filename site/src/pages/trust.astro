@@ -54,7 +54,7 @@ const FOOTER_COLUMNS: FooterColumn[] = [
     <div class="mx-auto max-w-5xl px-4 py-12 sm:px-6 sm:py-16">
       <header class="border-b pb-10">
         <p class="font-mono text-xs font-medium tracking-[0.08em] text-[var(--docs-accent)] uppercase">
-          Trust &amp; Verification · Apache-2.0 · v0.21.1
+          Trust &amp; Verification · Apache-2.0 · v0.22.0
         </p>
         <h1 class="mt-4 max-w-3xl text-4xl leading-[1.12] font-semibold tracking-tight text-balance sm:text-5xl">
           Verify everything yourself.
@@ -93,7 +93,7 @@ const FOOTER_COLUMNS: FooterColumn[] = [
             href="/docs/security-audit"
             class="font-medium text-[var(--docs-accent)] underline decoration-brand/40 underline-offset-4 transition-colors hover:decoration-brand"
           >
-            v0.21.1 security audit
+            v0.22.0 security audit
           </a>
         </div>
       </header>
@@ -105,12 +105,13 @@ const FOOTER_COLUMNS: FooterColumn[] = [
             Every Vulnfrog software feature is licensed under Apache-2.0, forever. There is one self-hosted build with
             complete feature parity and zero feature paywalls.
           </p>
-          <p>Shipped in v0.21.1:</p>
+          <p>Shipped in v0.22.0:</p>
           <ul>
             <li>OAuth 2.1, OIDC and SAML 2.0 SSO, SCIM 2.0 provisioning and deprovisioning, RBAC, and multi-workspace isolation.</li>
             <li>FIPS 140-3 Go module builds.</li>
             <li>SHA-256 governance audit chain.</li>
             <li>Pure-Go eBPF runtime detection with custom YAML, Sigma, and Falco rule validation and backtesting plus Falco shadow replay, alongside KEV/EPSS triage and OpenVEX risk acceptance.</li>
+            <li>Unified Evidence Coverage Contract (schema v2 / observation v1), opt-in process executable and container preload inspection (disabled by default), authoritative running-kernel posture, server-origin priority scoring, and host-bound scan baselines.</li>
             <li>Kubernetes posture scanning, native OCI image scanning, and attack paths.</li>
             <li>Multi-framework compliance (NIST, FedRAMP, STIG, CIS, SOC 2, ISO 27001, PCI-DSS v4, HIPAA) with OSCAL and POA&amp;M.</li>
             <li>Fleet Crypto Asset Graph (CNSA 2.0, NIST IR 8547, DORA) and signed evidence packs, plus CycloneDX 1.6 CBOM.</li>
@@ -121,7 +122,7 @@ const FOOTER_COLUMNS: FooterColumn[] = [
           </ul>
           <p>
             Future software capabilities, if implemented, remain Apache-2.0 with zero feature paywalls. This includes
-            capabilities such as HA clustering, which is not shipped in v0.21.1.
+            capabilities such as HA clustering, which is not shipped in v0.22.0.
           </p>
           <p>
             The only potential future commercial offering is an optional hosted or managed solution for teams that
@@ -186,9 +187,27 @@ const FOOTER_COLUMNS: FooterColumn[] = [
             privilege ceilings.
           </p>
 
+          <h3>Evidence coverage and shift-left gates</h3>
+          <p>
+            Snapshot facts carry canonical <code>present</code>/<code>absent</code>/<code>unknown</code> observations
+            with structured reason codes and dual-clock freshness enforcement, and collector authority requires
+            explicit raw <code>collector_reports</code>. Missing, stale, carried, or unknown evidence cannot resolve
+            findings or verify cases. Opt-in <code>process_exe_inspection</code> and{" "}
+            <code>container_preload_check</code> are disabled by default and read-only; priority scoring uses only
+            server-origin host tags; scan baselines use anchored <code>O_NOFOLLOW</code>/<code>O_NONBLOCK</code> file
+            I/O on Unix (<code>os.Root</code> with <code>Lstat</code>/<code>Stat</code>/<code>SameFile</code> on
+            non-Unix). CI (<code>lint-and-fips</code>) and Release (<code>test</code>) run the zero-dependency{" "}
+            <code>tools/vfvet</code> static invariant checker (8 checks), standard CI and Release Go tests exercise
+            the fuzz seed corpora and <code>tools/vfmutate</code> harness unit tests (with{" "}
+            <code>make test-mutate</code> and native Go fuzz targets available in the repository for on-demand runs),
+            and both CI and Release enforce the dual-arch <code>ebpf-kernel-gate</code> job on{" "}
+            <code>ubuntu-24.04</code> (amd64) and <code>ubuntu-24.04-arm</code> (arm64), failing closed on skipped or
+            missing anchored pass output.
+          </p>
+
           <p>
             Read the full <a href={`${REPO_URL}/blob/main/THREAT_MODEL.md`}>THREAT_MODEL.md</a> and the{" "}
-            <a href="/docs/security-audit">v0.21.1 security audit</a>.
+            <a href="/docs/security-audit">v0.22.0 security audit</a>.
           </p>
         </section>
 
@@ -215,14 +234,14 @@ const FOOTER_COLUMNS: FooterColumn[] = [
           <h3>SLSA v1.0 Build L2 provenance (downloaded release directory)</h3>
           <p>
             Binaries and GHCR images receive SLSA v1.0 Build L2 provenance generated by{" "}
-            <code>actions/attest-build-provenance</code>. Verify against a versioned tag such as <code>0.21.1</code> or
+            <code>actions/attest-build-provenance</code>. Verify against a versioned tag such as <code>0.22.0</code> or
             an immutable <code>@sha256:...</code> digest, not <code>:latest</code>:
           </p>
           <DocsCodeBlock label="Verify build provenance">
             <pre tabindex="0"><code>gh attestation verify --repo lilfrogdev/vulnfrog ./vulnfrog-linux-amd64 \
   && gh attestation verify --repo lilfrogdev/vulnfrog \
     --predicate-type https://slsa.dev/provenance/v1 \
-    oci://ghcr.io/lilfrogdev/vulnfrog:0.21.1</code></pre>
+    oci://ghcr.io/lilfrogdev/vulnfrog:0.22.0</code></pre>
           </DocsCodeBlock>
           <p>
             SLSA v1.0 Build L3 requires isolated builds and unforgeable provenance (for example via a trusted reusable
@@ -253,13 +272,19 @@ const FOOTER_COLUMNS: FooterColumn[] = [
             <code>-trimpath -buildvcs=false</code>. <code>.deb</code>/<code>.rpm</code> archive metadata and container
             image layers are outside the byte-identical claim.
           </p>
+          <p>
+            The release workflow also runs the dual-arch real-kernel <code>ebpf-kernel-gate</code> job on{" "}
+            <code>ubuntu-24.04</code> (amd64) and <code>ubuntu-24.04-arm</code> (arm64), executing{" "}
+            <code>TestExtendedOpenatRealKernelGate</code> under strict FIPS mode and failing closed on skipped or
+            missing pass output. Release binary publication depends on that job.
+          </p>
 
           <h3>OpenVEX v0.2.0 policy (repository root)</h3>
           <p>
             Human-reviewed VEX statements live in <code>security/vex.json</code>. A{" "}
             <code>{"vulnfrog_<version>.openvex.json"}</code> file is emitted only when reviewed statements apply to
-            release PURLs, and is never fabricated or emitted empty. v0.21.1 has 0 statements, so no{" "}
-            <code>.openvex.json</code> file is emitted for v0.21.1. Workspace risk-acceptance OpenVEX exports and
+            release PURLs, and is never fabricated or emitted empty. v0.22.0 has 0 statements, so no{" "}
+            <code>.openvex.json</code> file is emitted for v0.22.0. Workspace risk-acceptance OpenVEX exports and
             imports are separate from release artifacts. Inspect the source count from the repository root:
           </p>
           <DocsCodeBlock label="Check OpenVEX source statements">

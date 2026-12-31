@@ -71,20 +71,24 @@ evidence stays open while that collector's structured report is non-authoritativ
 an `unavailable` collector never resolves a finding and never emits a bogus removal
 drift event, so one failed collector cannot silently clear prior risk.
 
-Snapshots from agents that predate v0.13.0 do not send `collector_reports`, and a
-snapshot that omits an individual collector entry from `collector_reports` also falls
-back per collector to `CollectorAuthoritative`: when both structured and legacy
-`collectors` entries are absent, fast scans classify slow collectors as `skipped`
-while other collectors default to `complete` (authoritative unless explicitly marked
-failed in the legacy `collectors` list). Under this fallback, absent ordinary CVE or
-toxic findings can still resolve when collector reports are missing; currently only
-library-linked `RuleToxicPublicService` findings enforce strict raw
-`collector_reports` presence and freshness (this pre-tag Gate 3 evidence-integrity
-exception is recorded in [SECURITY_AUDIT.md](SECURITY_AUDIT.md)). Fast scans mark
-slow collectors (`packages`, `tls`, `container_packages`, `stale_libraries`,
-`crypto_assets`) as `skipped` and carry forward the previous inventory instead of
-resolving it; `loaded_libraries` is also skipped during fast scans without carrying
-prior loaded-library observations forward.
+Snapshots from v0.22.0+ agents carry canonical `present` / `absent` / `unknown`
+resource observations with structured reason codes under the unified Evidence
+Coverage Contract (evidence schema v2, observation schema v1). Collector
+authority is strict on raw `collector_reports`: a missing raw report, non-complete
+or non-authoritative report, carried inventory, missing required capability,
+stale observation, or unknown observation keeps findings open and cannot resolve
+them or verify remediation cases. `unknown` reasons distinguish `denied`,
+`unsupported`, `truncated`, `partial`, `skipped`, `stale`, `legacy_agent`,
+`livepatched`, and `ambiguous`. Freshness is enforced against both ingest and
+evaluation clocks, and snapshots from older agents that lack the raw reports or
+required capabilities are classified as legacy evidence rather than silently
+treated as complete. This closes the pre-tag Gate 3 evidence-integrity exception
+recorded for `v0.21.1` in [SECURITY_AUDIT.md](SECURITY_AUDIT.md). Fast scans
+still mark slow collectors (`packages`, `tls`, `container_packages`,
+`stale_libraries`, `crypto_assets`) as `skipped` and carry the previous inventory
+forward as non-authoritative inventory instead of resolving it; `loaded_libraries`
+is also skipped during fast scans without carrying prior loaded-library
+observations forward.
 
 ### Precision evidence and reachability
 
@@ -829,7 +833,7 @@ vulnfrog risk vex import --file workspace.openvex.json --owner security@example.
   fail-closed and mutates nothing.
 - **Distinct from release VEX.** Workspace OpenVEX is separate from the release
   supply-chain `security/vex.json` used by `scripts/generate-vex.sh`. Release
-  `security/vex.json` has 0 statements in `v0.21.1`, so no release
+  `security/vex.json` has 0 statements in `v0.22.0`, so no release
   `.openvex.json` asset is emitted. Workspace export/import is an operator
   workflow and never changes release artifacts.
 

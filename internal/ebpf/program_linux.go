@@ -90,8 +90,9 @@ func buildTracepointProgramSpecWithOptions(name string, ringBufFD int, eventType
 			asm.JEq.Imm(asm.R0, 0, "exit"),
 		)
 	case RingEventFileOpen:
+		insns = append(insns, asm.Mov.Imm(asm.R0, 0))
 		for off := int16(-64); off < 0; off += 8 {
-			insns = append(insns, asm.StoreImm(asm.R10, off, 0, asm.DWord))
+			insns = append(insns, asm.StoreMem(asm.R10, off, asm.R0, asm.DWord))
 		}
 		insns = append(insns,
 			asm.LoadMem(asm.R3, asm.R7, 24, asm.DWord),

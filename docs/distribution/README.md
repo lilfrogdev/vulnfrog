@@ -15,9 +15,9 @@ The `vulnfrog-agent` image is published at `ghcr.io/lilfrogdev/vulnfrog-agent`, 
 cosign verify \
   --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/lilfrogdev/vulnfrog-agent:0.21.1
+  ghcr.io/lilfrogdev/vulnfrog-agent:0.22.0
 
-gh attestation verify oci://ghcr.io/lilfrogdev/vulnfrog-agent:0.21.1 \
+gh attestation verify oci://ghcr.io/lilfrogdev/vulnfrog-agent:0.22.0 \
   --repo lilfrogdev/vulnfrog
 ```
 
@@ -37,11 +37,11 @@ The chart is published as an OCI artifact at `oci://ghcr.io/lilfrogdev/charts/vu
 cosign verify \
   --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/lilfrogdev/charts/vulnfrog:0.6.1
+  ghcr.io/lilfrogdev/charts/vulnfrog:0.7.0
 ```
 
 Resolve the immutable chart digest before installing:
 
 ```bash
-helm pull oci://ghcr.io/lilfrogdev/charts/vulnfrog --version 0.6.1
+helm pull oci://ghcr.io/lilfrogdev/charts/vulnfrog --version 0.7.0
 ```
