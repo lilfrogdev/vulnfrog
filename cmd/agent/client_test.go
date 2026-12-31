@@ -297,6 +297,224 @@ func TestTrimSnapshotToEnvelopeTrimsCryptoAssetsFirst(t *testing.T) {
 	}
 }
 
+func requireTruncatedCollectorObservation(t *testing.T, name string, rep models.CollectorReport) {
+	t.Helper()
+	if rep.Status != models.CollectorStatusPartial || rep.Authoritative || !rep.Truncated {
+		t.Fatalf("%s report = %+v, want partial non-authoritative truncated", name, rep)
+	}
+	if rep.Observation == nil {
+		t.Fatalf("%s report missing observation", name)
+	}
+	if rep.Observation.State != models.ObservationStateUnknown || rep.Observation.Reason != models.ObservationReasonTruncated {
+		t.Fatalf("%s observation = %+v, want unknown/truncated", name, rep.Observation)
+	}
+	if rep.Observation.SchemaVersion != models.CurrentObservationSchemaVersion {
+		t.Fatalf("%s observation schema = %d, want %d", name, rep.Observation.SchemaVersion, models.CurrentObservationSchemaVersion)
+	}
+	if rep.Observation.ObservedAt == nil || rep.Observation.ObservedAt.IsZero() {
+		t.Fatalf("%s observation observed_at = %v, want non-zero", name, rep.Observation.ObservedAt)
+	}
+	if err := models.ValidateObservation(*rep.Observation); err != nil {
+		t.Fatalf("%s observation invalid: %v", name, err)
+	}
+}
+
+func encodeSnapshotRequestBytes(t *testing.T, req SnapshotRequest) int {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(req); err != nil {
+		t.Fatalf("encode snapshot request: %v", err)
+	}
+	return buf.Len()
+}
+
+func TestBoundSnapshotRequestTrimsWithTruncatedObservation(t *testing.T) {
+	t.Run("packages only non-empty", func(t *testing.T) {
+		big := strings.Repeat("p", 350<<10)
+		req := SnapshotRequest{Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web-01", OS: "linux"},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages": {Status: models.CollectorStatusComplete, Authoritative: true},
+			},
+		}}
+		for i := 0; i < 16; i++ {
+			req.Facts.Packages = append(req.Facts.Packages, models.PackageInfo{Name: big, Version: "1.0", Ecosystem: "Debian", Manager: "dpkg"})
+		}
+		original := len(req.Facts.Packages)
+		if err := boundSnapshotRequest(&req); err != nil {
+			t.Fatalf("boundSnapshotRequest: %v", err)
+		}
+		if got := encodeSnapshotRequestBytes(t, req); got > maxSnapshotUncompressedBytes {
+			t.Fatalf("bounded request = %d bytes, want <= %d", got, maxSnapshotUncompressedBytes)
+		}
+		if len(req.Facts.Packages) == 0 || len(req.Facts.Packages) >= original {
+			t.Fatalf("packages len = %d, want partial non-empty subset of %d", len(req.Facts.Packages), original)
+		}
+		requireTruncatedCollectorObservation(t, "packages", req.Facts.CollectorReports["packages"])
+	})
+
+	t.Run("processes only non-empty", func(t *testing.T) {
+		args := strings.Repeat("a", 1500)
+		req := SnapshotRequest{Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web-01", OS: "linux"},
+			CollectorReports: map[string]models.CollectorReport{
+				"processes": {Status: models.CollectorStatusComplete, Authoritative: true},
+			},
+		}}
+		for i := 0; i < 3000; i++ {
+			req.Facts.Processes = append(req.Facts.Processes, models.ProcessInfo{PID: i + 1, PPID: 1, User: "root", Comm: "app", Args: args})
+		}
+		original := len(req.Facts.Processes)
+		if err := boundSnapshotRequest(&req); err != nil {
+			t.Fatalf("boundSnapshotRequest: %v", err)
+		}
+		if got := encodeSnapshotRequestBytes(t, req); got > maxSnapshotUncompressedBytes {
+			t.Fatalf("bounded request = %d bytes, want <= %d", got, maxSnapshotUncompressedBytes)
+		}
+		if len(req.Facts.Processes) == 0 || len(req.Facts.Processes) >= original {
+			t.Fatalf("processes len = %d, want partial non-empty subset of %d", len(req.Facts.Processes), original)
+		}
+		requireTruncatedCollectorObservation(t, "processes", req.Facts.CollectorReports["processes"])
+	})
+
+	t.Run("packages and processes together", func(t *testing.T) {
+		big := strings.Repeat("p", 350<<10)
+		args := strings.Repeat("a", 1500)
+		req := SnapshotRequest{Facts: models.SnapshotFacts{
+			Host: models.HostMetadata{Hostname: "web-01", OS: "linux"},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages":  {Status: models.CollectorStatusComplete, Authoritative: true},
+				"processes": {Status: models.CollectorStatusComplete, Authoritative: true},
+			},
+		}}
+		for i := 0; i < 8; i++ {
+			req.Facts.Packages = append(req.Facts.Packages, models.PackageInfo{Name: big, Version: "1.0", Ecosystem: "Debian", Manager: "dpkg"})
+		}
+		for i := 0; i < 3000; i++ {
+			req.Facts.Processes = append(req.Facts.Processes, models.ProcessInfo{PID: i + 1, PPID: 1, User: "root", Comm: "app", Args: args})
+		}
+		if err := boundSnapshotRequest(&req); err != nil {
+			t.Fatalf("boundSnapshotRequest: %v", err)
+		}
+		if got := encodeSnapshotRequestBytes(t, req); got > maxSnapshotUncompressedBytes {
+			t.Fatalf("bounded request = %d bytes, want <= %d", got, maxSnapshotUncompressedBytes)
+		}
+		requireTruncatedCollectorObservation(t, "packages", req.Facts.CollectorReports["packages"])
+		requireTruncatedCollectorObservation(t, "processes", req.Facts.CollectorReports["processes"])
+	})
+}
+
+func TestSubmitSnapshotTrimsWithInventoryRefsAndInlineFallback(t *testing.T) {
+	big := strings.Repeat("p", 350<<10)
+	args := strings.Repeat("a", 1500)
+	facts := models.SnapshotFacts{
+		Host: models.HostMetadata{Hostname: "web-01", OS: "linux"},
+		CollectorReports: map[string]models.CollectorReport{
+			"packages":  {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion},
+			"processes": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion},
+		},
+	}
+	for i := 0; i < 4; i++ {
+		facts.Packages = append(facts.Packages, models.PackageInfo{Name: big, Version: "1.0", Ecosystem: "Debian", Manager: "dpkg"})
+	}
+	for i := 0; i < 4000; i++ {
+		facts.Processes = append(facts.Processes, models.ProcessInfo{PID: i + 1, PPID: 1, User: "root", Comm: "app", Args: args})
+	}
+	_, pkgDigest, err := models.CanonicalPackagesJSON(facts.Packages)
+	if err != nil {
+		t.Fatalf("canonical packages digest: %v", err)
+	}
+
+	type captured struct {
+		path         string
+		req          SnapshotRequest
+		uncompressed int
+	}
+	requests := make(chan captured, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		zr, err := gzip.NewReader(r.Body)
+		if err != nil {
+			t.Errorf("gzip.NewReader: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		raw, readErr := io.ReadAll(zr)
+		_ = zr.Close()
+		if readErr != nil {
+			t.Errorf("read body: %v", readErr)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var decoded SnapshotRequest
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Errorf("decode request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requests <- captured{path: r.URL.Path, req: decoded, uncompressed: len(raw)}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == snapshotRefsPath {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":"inventory_ref_missing","error":"missing inventory ref"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap-1", HostID: "host-1"})
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "secret-token", false)
+	client.supportsInventoryRefs = true
+	client.confirmedPackagesSHA256 = pkgDigest
+	client.lastInlinePackagesAt = time.Now().UTC()
+
+	resp, err := client.SubmitSnapshot(context.Background(), SnapshotRequest{
+		CollectedAt:  time.Now().UTC(),
+		Facts:        facts,
+		SnapshotMode: models.SnapshotModeFast,
+	})
+	if err != nil {
+		t.Fatalf("SubmitSnapshot: %v", err)
+	}
+	if resp.SnapshotID != "snap-1" {
+		t.Fatalf("SnapshotID = %q, want snap-1", resp.SnapshotID)
+	}
+
+	first := <-requests
+	if first.path != snapshotRefsPath {
+		t.Fatalf("first request path = %q, want %q", first.path, snapshotRefsPath)
+	}
+	if first.req.InventoryRefs == nil || first.req.InventoryRefs.PackagesSHA256 != pkgDigest {
+		t.Fatalf("first request inventory_refs = %+v, want packages digest %q", first.req.InventoryRefs, pkgDigest)
+	}
+	if len(first.req.Facts.Packages) != 0 {
+		t.Fatalf("refs request carried %d packages", len(first.req.Facts.Packages))
+	}
+	if first.uncompressed > maxSnapshotUncompressedBytes {
+		t.Fatalf("refs request = %d bytes, want <= %d", first.uncompressed, maxSnapshotUncompressedBytes)
+	}
+	requireTruncatedCollectorObservation(t, "processes", first.req.Facts.CollectorReports["processes"])
+	if first.req.Facts.CollectorReports["packages"].Truncated {
+		t.Fatal("refs request packages report marked truncated while package inventory was moved to refs")
+	}
+
+	second := <-requests
+	if second.path != snapshotPath {
+		t.Fatalf("fallback request path = %q, want %q", second.path, snapshotPath)
+	}
+	if !second.req.InventoryRefs.IsEmpty() {
+		t.Fatalf("fallback request inventory_refs = %+v, want empty", second.req.InventoryRefs)
+	}
+	if second.uncompressed > maxSnapshotUncompressedBytes {
+		t.Fatalf("inline fallback request = %d bytes, want <= %d", second.uncompressed, maxSnapshotUncompressedBytes)
+	}
+	requireTruncatedCollectorObservation(t, "packages", second.req.Facts.CollectorReports["packages"])
+	requireTruncatedCollectorObservation(t, "processes", second.req.Facts.CollectorReports["processes"])
+
+	if len(facts.Packages) != 4 || len(facts.Processes) != 4000 || facts.CollectorReports["packages"].Truncated || facts.CollectorReports["processes"].Truncated {
+		t.Fatalf("SubmitSnapshot mutated caller facts: packages=%d processes=%d reports=%+v", len(facts.Packages), len(facts.Processes), facts.CollectorReports)
+	}
+}
+
 func TestHeartbeatRespectsDefaultTimeout(t *testing.T) {
 	orig := defaultRequestTimeout
 	defaultRequestTimeout = 20 * time.Millisecond

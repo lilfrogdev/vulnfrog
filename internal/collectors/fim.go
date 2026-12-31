@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
@@ -25,6 +26,7 @@ var DefaultFIMPaths = []string{
 	"/etc/ssh/sshd_config",
 	"/etc/hosts",
 	"/etc/crontab",
+	"/etc/rc.local",
 	"/etc/ld.so.preload",
 	"/etc/pam.d/common-auth",
 	"/etc/pam.d/sshd",
@@ -43,20 +45,49 @@ func CollectFIM(ctx context.Context, extraPaths []string) ([]models.FIMEntry, er
 func collectFIMPaths(ctx context.Context, paths []string) ([]models.FIMEntry, error) {
 	buf := make([]byte, 32<<10)
 	entries := make([]models.FIMEntry, 0, len(paths))
+	hasUnknown := false
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return entries, err
 		}
-		entries = append(entries, collectFIMEntry(path, buf))
+		entry := collectFIMEntry(path, buf)
+		if entry.Observation != nil && entry.Observation.State == models.ObservationStateUnknown &&
+			(entry.Observation.Reason == models.ObservationReasonDenied || entry.Observation.Reason == models.ObservationReasonPartial) {
+			hasUnknown = true
+		}
+		entries = append(entries, entry)
+	}
+	if hasUnknown {
+		return entries, statusError(models.CollectorStatusPartial, errors.New("fim: one or more files could not be inspected"))
 	}
 	return entries, nil
 }
 
+func fimObservation(state, reason, detail string, now time.Time) *models.Observation {
+	observedAt := now
+	return &models.Observation{
+		State:         state,
+		Reason:        reason,
+		SchemaVersion: models.CurrentObservationSchemaVersion,
+		ObservedAt:    &observedAt,
+		Detail:        detail,
+	}
+}
+
 func collectFIMEntry(path string, buf []byte) models.FIMEntry {
+	now := time.Now().UTC()
 	entry := models.FIMEntry{Path: path}
 	info, err := os.Stat(path)
 	if err != nil {
 		entry.MissingReason = fimMissingReason(err)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			entry.Observation = fimObservation(models.ObservationStateAbsent, "", "", now)
+		case errors.Is(err, fs.ErrPermission):
+			entry.Observation = fimObservation(models.ObservationStateUnknown, models.ObservationReasonDenied, "", now)
+		default:
+			entry.Observation = fimObservation(models.ObservationStateUnknown, models.ObservationReasonPartial, "", now)
+		}
 		return entry
 	}
 
@@ -69,15 +100,18 @@ func collectFIMEntry(path string, buf []byte) models.FIMEntry {
 	if info.IsDir() {
 		entry.Exists = false
 		entry.MissingReason = "is_directory"
+		entry.Observation = fimObservation(models.ObservationStateUnknown, models.ObservationReasonUnsupported, "", now)
 		return entry
 	}
 	if !info.Mode().IsRegular() {
 		entry.Exists = false
 		entry.MissingReason = "not_regular_file"
+		entry.Observation = fimObservation(models.ObservationStateUnknown, models.ObservationReasonUnsupported, "", now)
 		return entry
 	}
 	if info.Size() > MaxFIMFileSize {
 		entry.MissingReason = "exceeds_max_size"
+		entry.Observation = fimObservation(models.ObservationStatePresent, "", "", now)
 		return entry
 	}
 
@@ -86,13 +120,20 @@ func collectFIMEntry(path string, buf []byte) models.FIMEntry {
 	case errors.Is(err, errFIMTooLarge):
 		entry.Size = n
 		entry.MissingReason = "exceeds_max_size"
+		entry.Observation = fimObservation(models.ObservationStatePresent, "", "", now)
+	case errors.Is(err, fs.ErrPermission):
+		entry.MissingReason = "permission_denied"
+		entry.Observation = fimObservation(models.ObservationStateUnknown, models.ObservationReasonDenied, "", now)
 	case err != nil:
-		entry.MissingReason = fimMissingReason(err)
-	case n != entry.Size:
-		entry.Size = n
-		entry.SHA256 = sum
+		entry.MissingReason = "error"
+		entry.Observation = fimObservation(models.ObservationStateUnknown, models.ObservationReasonPartial, "", now)
 	default:
+		if n != entry.Size {
+			entry.Size = n
+		}
 		entry.SHA256 = sum
+		entry.MissingReason = ""
+		entry.Observation = fimObservation(models.ObservationStatePresent, "", "", now)
 	}
 	return entry
 }

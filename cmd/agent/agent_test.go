@@ -3066,6 +3066,132 @@ func TestResolveAgentTokenRestoresPendingServerOverDefault(t *testing.T) {
 	}
 }
 
+func TestPostureOptInFlagsRunScanAndCollectFacts(t *testing.T) {
+	fs, rv := newRunFlagSet()
+	if err := fs.Parse([]string{"--process-exe-inspection", "--container-preload-check"}); err != nil {
+		t.Fatalf("parse run flags: %v", err)
+	}
+	cfg := config.DefaultAgentConfig()
+	rv.apply(fs, &cfg)
+	if !cfg.ProcessExeInspection || !cfg.ContainerPreloadCheck {
+		t.Fatalf("run flags not applied: exe=%v preload=%v", cfg.ProcessExeInspection, cfg.ContainerPreloadCheck)
+	}
+
+	fsDefault, rvDefault := newRunFlagSet()
+	if err := fsDefault.Parse(nil); err != nil {
+		t.Fatalf("parse default run flags: %v", err)
+	}
+	cfgDefault := config.DefaultAgentConfig()
+	cfgDefault.ProcessExeInspection = true
+	cfgDefault.ContainerPreloadCheck = true
+	rvDefault.apply(fsDefault, &cfgDefault)
+	if !cfgDefault.ProcessExeInspection || !cfgDefault.ContainerPreloadCheck {
+		t.Fatalf("unset run flags dropped config values: %+v", cfgDefault)
+	}
+
+	nodeFs, nodeRv := newRunFlagSet()
+	if err := nodeFs.Parse([]string{
+		"--node-posture", "--node-name", "edge-01", "--host-root", "/host",
+		"--process-exe-inspection", "--container-preload-check",
+	}); err != nil {
+		t.Fatalf("parse node posture flags: %v", err)
+	}
+	nodeCfg := config.DefaultAgentConfig()
+	nodeRv.apply(nodeFs, &nodeCfg)
+	if nodeCfg.ProcessExeInspection || nodeCfg.ContainerPreloadCheck {
+		t.Fatalf("node posture did not force opt-ins false: exe=%v preload=%v", nodeCfg.ProcessExeInspection, nodeCfg.ContainerPreloadCheck)
+	}
+
+	var got collectors.Options
+	origCollectAll := collectAllFn
+	t.Cleanup(func() { collectAllFn = origCollectAll })
+	collectAllFn = func(ctx context.Context, opts collectors.Options) models.SnapshotFacts {
+		got = opts
+		return models.SnapshotFacts{Host: models.HostMetadata{Hostname: "h"}, SnapshotMode: opts.Mode, CollectorReports: map[string]models.CollectorReport{}}
+	}
+	code, _, stderr := captureCLIOutput(t, func() int {
+		return runCLI([]string{
+			"scan", "--json",
+			"--process-exe-inspection", "--container-preload-check",
+			"--fim-paths", filepath.Join(t.TempDir(), "fim-missing"),
+		})
+	})
+	if code != 0 {
+		t.Fatalf("scan exit=%d stderr=%q", code, stderr)
+	}
+	if !got.ProcessExeInspection || !got.ContainerPreloadCheck {
+		t.Fatalf("collectFacts options = %+v, want both opt-ins true", got)
+	}
+
+	nodeCfg.NodePosture = true
+	collected := collectFacts(context.Background(), nodeCfg, models.SnapshotModeFast, nil)
+	if collected.SnapshotMode != models.SnapshotModeFast {
+		t.Fatalf("SnapshotMode = %q", collected.SnapshotMode)
+	}
+	if got.ProcessExeInspection || got.ContainerPreloadCheck {
+		t.Fatalf("collectFacts node posture options = %+v, want both opt-ins false", got)
+	}
+}
+
+func TestFastSnapshotFingerprintIgnoresObservationPointers(t *testing.T) {
+	nowA := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	nowB := nowA.Add(time.Hour)
+	build := func(at time.Time) models.SnapshotFacts {
+		return models.SnapshotFacts{
+			SnapshotMode: models.SnapshotModeFast,
+			Host: models.HostMetadata{
+				Hostname:          "web-1",
+				KernelObservation: &models.Observation{State: models.ObservationStatePresent, SchemaVersion: 1, ObservedAt: &at},
+			},
+			Processes: []models.ProcessInfo{{
+				PID: 1, Comm: "init",
+				ExeObservation: &models.Observation{State: models.ObservationStatePresent, SchemaVersion: 1, ObservedAt: &at},
+			}},
+			Docker: models.DockerPosture{Containers: []models.DockerContainer{{
+				ID: "c1",
+				PreloadObservation: &models.Observation{
+					State: models.ObservationStateUnknown, Reason: models.ObservationReasonSkipped, SchemaVersion: 1, ObservedAt: &at,
+				},
+			}}},
+			FIM: []models.FIMEntry{{
+				Path: "/etc/passwd", Exists: true,
+				Observation: &models.Observation{State: models.ObservationStatePresent, SchemaVersion: 1, ObservedAt: &at},
+			}},
+			CollectorReports: map[string]models.CollectorReport{
+				"processes": {
+					Status: models.CollectorStatusPartial, Truncated: true,
+					Observation: &models.Observation{
+						State: models.ObservationStateUnknown, Reason: models.ObservationReasonTruncated, SchemaVersion: 1, ObservedAt: &at,
+					},
+				},
+			},
+		}
+	}
+	a := build(nowA)
+	b := build(nowB)
+	ha := fastSnapshotFingerprint(a, nil)
+	hb := fastSnapshotFingerprint(b, nil)
+	if ha == "" || ha != hb {
+		t.Fatalf("observation timestamps changed fingerprint: %q vs %q", ha, hb)
+	}
+	checkUnchanged := func(label string, obs *models.Observation) {
+		t.Helper()
+		if obs == nil || obs.ObservedAt == nil || !obs.ObservedAt.Equal(nowA) {
+			t.Fatalf("%s observation mutated: %+v", label, obs)
+		}
+	}
+	checkUnchanged("host kernel", a.Host.KernelObservation)
+	checkUnchanged("process exe", a.Processes[0].ExeObservation)
+	checkUnchanged("container preload", a.Docker.Containers[0].PreloadObservation)
+	checkUnchanged("fim", a.FIM[0].Observation)
+	checkUnchanged("collector report", a.CollectorReports["processes"].Observation)
+
+	b.FIM[0].Observation.State = models.ObservationStateAbsent
+	if hc := fastSnapshotFingerprint(b, nil); hc == ha {
+		t.Fatal("changed FIM observation state must change fingerprint")
+	}
+}
+
 func TestRunFlagRetainProcessArgs(t *testing.T) {
 	t.Parallel()
 	fs, rv := newRunFlagSet()

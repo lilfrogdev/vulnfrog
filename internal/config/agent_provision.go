@@ -111,6 +111,7 @@ type AgentProvisionSpec struct {
 	ServerURL, TLSMinVersion, LogCursorFile, DockerSocket, PodmanSocket             *string
 	Tags                                                                            map[string]string
 	EnableLogs, EnableEBPF, JournaldFallback, UseDefaultTLSPaths, RetainProcessArgs *bool
+	ProcessExeInspection, ContainerPreloadCheck                                     *bool
 	AutoUpgrade                                                                     *bool
 	AutoUpgradeWave, UpgradePubKey                                                  *string
 	FIMPaths, CanaryPaths, AuthLogPaths, AuditLogPaths, FirewallLogPaths            *[]string
@@ -377,6 +378,7 @@ var provisionYAMLFields = []struct{ field, section, nestedKey, flatKey string }{
 	{"ServerURL", "", "", "server_url"}, {"Interval", "", "", "interval"}, {"InventoryInterval", "", "", "inventory_interval"}, {"Heartbeat", "", "", "heartbeat"},
 	{"TLSPaths", "", "", "tls_paths"}, {"TLSEndpoints", "", "", "tls_endpoints"}, {"TLSMinVersion", "", "", "tls_min_version"}, {"UseDefaultTLSPaths", "", "", "use_default_tls_paths"},
 	{"DockerSocket", "", "", "docker_socket"}, {"PodmanSocket", "", "", "podman_socket"}, {"FIMPaths", "", "", "fim_paths"}, {"RetainProcessArgs", "", "", "retain_process_args"},
+	{"ProcessExeInspection", "", "", "process_exe_inspection"}, {"ContainerPreloadCheck", "", "", "container_preload_check"},
 	{"AutoUpgrade", "", "", "auto_upgrade"}, {"AutoUpgradeWave", "", "", "auto_upgrade_wave"}, {"UpgradePubKey", "", "", "upgrade_pubkey"},
 	{"EnableLogs", "logs", "enabled", "logs_enabled"}, {"LogsInterval", "logs", "interval", "logs_interval"}, {"LogCursorFile", "logs", "cursor_file", "log_cursor_file"},
 	{"AuthLogPaths", "logs", "auth_paths", "auth_log_paths"}, {"AuditLogPaths", "logs", "audit_paths", "audit_log_paths"}, {"FirewallLogPaths", "logs", "firewall_paths", "firewall_log_paths"},

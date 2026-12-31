@@ -314,28 +314,30 @@ const (
 )
 
 type SnapshotFacts struct {
-	Host              HostMetadata               `json:"host"`
-	Ports             []ListeningSocket          `json:"ports"`
-	Firewall          FirewallPosture            `json:"firewall"`
-	SSH               SSHConfig                  `json:"ssh"`
-	Docker            DockerPosture              `json:"docker"`
-	Packages          []PackageInfo              `json:"packages"`
-	TLSCerts          []TLSCertInfo              `json:"tls_certs"`
-	Processes         []ProcessInfo              `json:"processes,omitempty"`
-	Services          []ServiceInfo              `json:"services,omitempty"`
-	ContainerPackages []ContainerPackageInfo     `json:"container_packages,omitempty"`
-	StaleLibraries    []StaleLibraryProcess      `json:"stale_libraries,omitempty"`
-	LoadedLibraries   []LoadedLibrary            `json:"loaded_libraries,omitempty"`
-	CryptoAssets      *CryptoAssetEvidence       `json:"crypto_assets,omitempty"`
-	Compliance        *CompliancePosture         `json:"compliance,omitempty"`
-	FIM               []FIMEntry                 `json:"fim,omitempty"`
-	RuntimeSensor     *RuntimeSensorStatus       `json:"runtime_sensor,omitempty"`
-	SnapshotMode      string                     `json:"snapshot_mode,omitempty"`
-	CollectionMode    string                     `json:"collection_mode,omitempty"`
-	EvidenceEpoch     string                     `json:"evidence_epoch,omitempty"`
-	InventoryHash     string                     `json:"inventory_hash,omitempty"`
-	Collectors        []CollectorStatus          `json:"collectors,omitempty"`
-	CollectorReports  map[string]CollectorReport `json:"collector_reports,omitempty"`
+	Host                  HostMetadata               `json:"host"`
+	Ports                 []ListeningSocket          `json:"ports"`
+	Firewall              FirewallPosture            `json:"firewall"`
+	SSH                   SSHConfig                  `json:"ssh"`
+	Docker                DockerPosture              `json:"docker"`
+	Packages              []PackageInfo              `json:"packages"`
+	TLSCerts              []TLSCertInfo              `json:"tls_certs"`
+	Processes             []ProcessInfo              `json:"processes,omitempty"`
+	Services              []ServiceInfo              `json:"services,omitempty"`
+	ContainerPackages     []ContainerPackageInfo     `json:"container_packages,omitempty"`
+	StaleLibraries        []StaleLibraryProcess      `json:"stale_libraries,omitempty"`
+	LoadedLibraries       []LoadedLibrary            `json:"loaded_libraries,omitempty"`
+	CryptoAssets          *CryptoAssetEvidence       `json:"crypto_assets,omitempty"`
+	Compliance            *CompliancePosture         `json:"compliance,omitempty"`
+	FIM                   []FIMEntry                 `json:"fim,omitempty"`
+	RuntimeSensor         *RuntimeSensorStatus       `json:"runtime_sensor,omitempty"`
+	SnapshotMode          string                     `json:"snapshot_mode,omitempty"`
+	CollectionMode        string                     `json:"collection_mode,omitempty"`
+	EvidenceEpoch         string                     `json:"evidence_epoch,omitempty"`
+	InventoryHash         string                     `json:"inventory_hash,omitempty"`
+	Collectors            []CollectorStatus          `json:"collectors,omitempty"`
+	CollectorReports      map[string]CollectorReport `json:"collector_reports,omitempty"`
+	EvidenceSchemaVersion int                        `json:"evidence_schema_version,omitempty"`
+	AgentCapabilities     []string                   `json:"agent_capabilities,omitempty"`
 }
 
 const (
@@ -347,14 +349,17 @@ const (
 )
 
 type CollectorReport struct {
-	Status                string    `json:"status"`
-	Error                 string    `json:"error,omitempty"`
-	StartedAt             time.Time `json:"started_at,omitempty"`
-	CollectedAt           time.Time `json:"collected_at,omitempty"`
-	Authoritative         bool      `json:"authoritative"`
-	CoverageVersion       int       `json:"coverage_version,omitempty"`
-	Truncated             bool      `json:"truncated,omitempty"`
-	PortsCompleteFamilies *bool     `json:"ports_complete_families,omitempty"`
+	Status                string       `json:"status"`
+	Error                 string       `json:"error,omitempty"`
+	StartedAt             time.Time    `json:"started_at,omitempty"`
+	CollectedAt           time.Time    `json:"collected_at,omitempty"`
+	Authoritative         bool         `json:"authoritative"`
+	CoverageVersion       int          `json:"coverage_version,omitempty"`
+	Truncated             bool         `json:"truncated,omitempty"`
+	PortsCompleteFamilies *bool        `json:"ports_complete_families,omitempty"`
+	SchemaVersion         int          `json:"schema_version,omitempty"`
+	Observation           *Observation `json:"observation,omitempty"`
+	Capabilities          []string     `json:"capabilities,omitempty"`
 }
 
 func isSlowCollector(name string) bool {
@@ -376,6 +381,9 @@ func (f SnapshotFacts) CollectorReportFor(name string) CollectorReport {
 			} else {
 				status = CollectorStatusUnavailable
 			}
+		}
+		if status == CollectorStatusComplete && rep.Observation.IsCarriedInventory() {
+			status = CollectorStatusPartial
 		}
 		rep.Status = status
 		rep.Authoritative = status == CollectorStatusComplete
@@ -454,11 +462,18 @@ type SysctlHardening struct {
 }
 
 type ProcessInfo struct {
-	PID  int    `json:"pid"`
-	PPID int    `json:"ppid"`
-	User string `json:"user"`
-	Comm string `json:"comm"`
-	Args string `json:"args"`
+	PID               int          `json:"pid"`
+	PPID              int          `json:"ppid"`
+	User              string       `json:"user"`
+	Comm              string       `json:"comm"`
+	Args              string       `json:"args"`
+	StartTimeTicks    uint64       `json:"start_time_ticks,omitempty"`
+	Exe               string       `json:"exe,omitempty"`
+	ExeDeleted        bool         `json:"exe_deleted,omitempty"`
+	ExeMemfd          bool         `json:"exe_memfd,omitempty"`
+	InContainerNS     bool         `json:"in_container_ns,omitempty"`
+	NamespaceObserved bool         `json:"namespace_observed,omitempty"`
+	ExeObservation    *Observation `json:"exe_observation,omitempty"`
 }
 
 type ServiceInfo struct {
@@ -501,15 +516,19 @@ type CollectorStatus struct {
 }
 
 type HostMetadata struct {
-	Hostname      string   `json:"hostname"`
-	OS            string   `json:"os"`
-	Distro        string   `json:"distro"`
-	DistroVersion string   `json:"distro_version"`
-	Kernel        string   `json:"kernel"`
-	Arch          string   `json:"arch"`
-	UptimeSeconds int64    `json:"uptime_seconds"`
-	IPs           []string `json:"ips"`
-	AgentVersion  string   `json:"agent_version"`
+	Hostname          string               `json:"hostname"`
+	OS                string               `json:"os"`
+	Distro            string               `json:"distro"`
+	DistroVersion     string               `json:"distro_version"`
+	Kernel            string               `json:"kernel"`
+	Arch              string               `json:"arch"`
+	UptimeSeconds     int64                `json:"uptime_seconds"`
+	IPs               []string             `json:"ips"`
+	AgentVersion      string               `json:"agent_version"`
+	KernelVersion     string               `json:"kernel_version,omitempty"`
+	KernelBuild       string               `json:"kernel_build,omitempty"`
+	KernelLivepatch   *KernelLivepatchInfo `json:"kernel_livepatch,omitempty"`
+	KernelObservation *Observation         `json:"kernel_observation,omitempty"`
 }
 
 type ListeningSocket struct {
@@ -566,22 +585,27 @@ type DockerPosture struct {
 }
 
 type DockerContainer struct {
-	ID             string              `json:"id"`
-	Name           string              `json:"name"`
-	Image          string              `json:"image"`
-	ImageID        string              `json:"image_id,omitempty"`
-	ImageDigest    string              `json:"image_digest,omitempty"`
-	ReadOnlyRootfs bool                `json:"read_only_rootfs,omitempty"`
-	State          string              `json:"state"`
-	User           string              `json:"user"`
-	RunningAsRoot  bool                `json:"running_as_root"`
-	Privileged     bool                `json:"privileged"`
-	DockerSock     bool                `json:"docker_sock"`
-	HostNetwork    bool                `json:"host_network"`
-	HostPID        bool                `json:"host_pid"`
-	HostIPC        bool                `json:"host_ipc"`
-	Mounts         []string            `json:"mounts,omitempty"`
-	Ports          []DockerPortBinding `json:"ports,omitempty"`
+	ID                 string              `json:"id"`
+	Name               string              `json:"name"`
+	Image              string              `json:"image"`
+	ImageID            string              `json:"image_id,omitempty"`
+	ImageDigest        string              `json:"image_digest,omitempty"`
+	ReadOnlyRootfs     bool                `json:"read_only_rootfs,omitempty"`
+	State              string              `json:"state"`
+	User               string              `json:"user"`
+	RunningAsRoot      bool                `json:"running_as_root"`
+	Privileged         bool                `json:"privileged"`
+	DockerSock         bool                `json:"docker_sock"`
+	HostNetwork        bool                `json:"host_network"`
+	HostPID            bool                `json:"host_pid"`
+	HostIPC            bool                `json:"host_ipc"`
+	Mounts             []string            `json:"mounts,omitempty"`
+	Ports              []DockerPortBinding `json:"ports,omitempty"`
+	FullID             string              `json:"full_id,omitempty"`
+	Runtime            string              `json:"runtime,omitempty"`
+	PreloadObservation *Observation        `json:"preload_observation,omitempty"`
+	PreloadSHA256      string              `json:"preload_sha256,omitempty"`
+	PreloadTruncated   bool                `json:"preload_truncated,omitempty"`
 }
 
 type DockerPortBinding struct {
@@ -592,13 +616,14 @@ type DockerPortBinding struct {
 }
 
 type PackageInfo struct {
-	Name      string `json:"name"`
-	Version   string `json:"version"`
-	Arch      string `json:"arch,omitempty"`
-	Ecosystem string `json:"ecosystem"`
-	Manager   string `json:"manager"`
-	Source    string `json:"source,omitempty"`
-	Origin    string `json:"origin,omitempty"`
+	Name             string `json:"name"`
+	Version          string `json:"version"`
+	Arch             string `json:"arch,omitempty"`
+	Ecosystem        string `json:"ecosystem"`
+	Manager          string `json:"manager"`
+	Source           string `json:"source,omitempty"`
+	Origin           string `json:"origin,omitempty"`
+	RPMDistroRefined bool   `json:"rpm_distro_refined,omitempty"`
 }
 
 type TLSCertInfo struct {
@@ -888,6 +913,7 @@ const (
 	VerdictExploitableNow   TriageVerdict = "exploitable_now"
 	VerdictInternalOnly     TriageVerdict = "internal_only"
 	VerdictPresentMitigated TriageVerdict = "present_mitigated"
+	VerdictUnknown          TriageVerdict = "unknown"
 	VerdictNotAffected      TriageVerdict = "not_affected"
 )
 
@@ -903,9 +929,11 @@ type TriageRequest struct {
 type AdvisoryAffectedPackage struct {
 	Name         string   `json:"name"`
 	Ecosystem    string   `json:"ecosystem,omitempty"`
+	RangeType    string   `json:"range_type,omitempty"`
 	Introduced   string   `json:"introduced,omitempty"`
 	Fixed        string   `json:"fixed,omitempty"`
 	LastAffected string   `json:"last_affected,omitempty"`
+	Limit        string   `json:"limit,omitempty"`
 	Versions     []string `json:"versions,omitempty"`
 }
 
@@ -959,6 +987,7 @@ type TriageSummary struct {
 	ExploitableNow   int `json:"exploitable_now"`
 	InternalOnly     int `json:"internal_only"`
 	PresentMitigated int `json:"present_mitigated"`
+	Unknown          int `json:"unknown,omitempty"`
 	NotAffected      int `json:"not_affected"`
 }
 
@@ -1084,15 +1113,16 @@ type ComplianceSummary struct {
 }
 
 type FIMEntry struct {
-	Path          string    `json:"path"`
-	SHA256        string    `json:"sha256,omitempty"`
-	Size          int64     `json:"size"`
-	Mode          string    `json:"mode,omitempty"`
-	UID           int       `json:"uid"`
-	GID           int       `json:"gid"`
-	ModTime       time.Time `json:"mod_time,omitempty"`
-	Exists        bool      `json:"exists"`
-	MissingReason string    `json:"missing_reason,omitempty"`
+	Path          string       `json:"path"`
+	SHA256        string       `json:"sha256,omitempty"`
+	Size          int64        `json:"size"`
+	Mode          string       `json:"mode,omitempty"`
+	UID           int          `json:"uid"`
+	GID           int          `json:"gid"`
+	ModTime       time.Time    `json:"mod_time,omitempty"`
+	Exists        bool         `json:"exists"`
+	MissingReason string       `json:"missing_reason,omitempty"`
+	Observation   *Observation `json:"observation,omitempty"`
 }
 
 type SecurityLogEvent struct {

@@ -1187,3 +1187,63 @@ func TestServicePropagatesPolicyLoadErrors(t *testing.T) {
 		t.Fatalf("GetOverview error = %v, want policy error", err)
 	}
 }
+
+func TestR103FleetSurfaceMatchesHostEvidence(t *testing.T) {
+	ctx := context.Background()
+	st := testdb.OpenMemory(t, serviceTestDBTemplate, sqlite.Open)
+	const ws = models.DefaultWorkspaceID
+	admin := &auth.Principal{WorkspaceID: ws, Permissions: []string{models.PermHostsRead, models.PermFindingsRead, models.PermRuntimeRead}}
+	wrapped := &snapshotCountingStore{Store: st}
+	svcs := service.New(service.Options{Store: wrapped})
+	now := time.Now().UTC()
+	ingest := now.Add(-7 * time.Minute)
+	for _, mode := range []string{"current", "missing pid", "ports", "firewall", "stale_libraries", "container pid", "future at ingest", "other service"} {
+		t.Run(mode, func(t *testing.T) {
+			host := models.Host{ID: "h-" + mode, WorkspaceID: ws, Hostname: "web", Status: models.HostStatusOnline, LatestSnapshotID: "s-" + mode, LastSnapshotAt: &ingest, CreatedAt: ingest}
+			if err := st.UpsertHost(ctx, host); err != nil {
+				t.Fatal(err)
+			}
+			facts := models.SnapshotFacts{
+				EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion, CollectorReports: make(map[string]models.CollectorReport),
+				Host:           models.HostMetadata{IPs: []string{"8.8.8.8"}},
+				Ports:          []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Public: true, Process: "nginx", PID: 100}},
+				Firewall:       models.FirewallPosture{Active: true, Backend: "ufw", DefaultInbound: "allow"},
+				StaleLibraries: []models.StaleLibraryProcess{{PID: 100, Comm: "nginx", Service: "nginx.service", DeletedLibs: []string{"libssl.so.3"}}},
+			}
+			for _, col := range []string{"ports", "firewall", "stale_libraries", "host"} {
+				at := ingest
+				if mode == col {
+					at = now.Add(-16 * time.Minute)
+				}
+				if mode == "future at ingest" && col == "stale_libraries" {
+					at = now
+				}
+				facts.CollectorReports[col] = models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: at, CoverageVersion: models.CurrentCoverageVersion}
+			}
+			switch mode {
+			case "missing pid":
+				facts.Ports[0].PID = 0
+			case "container pid":
+				facts.Processes = []models.ProcessInfo{{PID: 100, InContainerNS: true, NamespaceObserved: true}}
+			case "other service":
+				facts.StaleLibraries[0].PID, facts.StaleLibraries[0].Service = 200, "other.service"
+			}
+			snap := models.Snapshot{ID: host.LatestSnapshotID, WorkspaceID: ws, HostID: host.ID, CreatedAt: ingest, CollectedAt: ingest, Facts: facts}
+			if err := st.CreateSnapshot(ctx, snap); err != nil {
+				t.Fatal(err)
+			}
+			previous := models.Finding{ID: "f-" + mode, SnapshotID: "old", Fingerprint: "fp-" + mode, Service: "nginx", Port: 443, RuleID: analyzer.RuleServiceNeedsRestart, Category: models.CategoryExposure, Severity: models.SeverityHigh, Status: models.FindingStatusOpen, Evidence: map[string]any{"pids": []int{100}, "public_exposed": true, "comm": "nginx"}}
+			if _, err := st.UpsertFindings(ctx, ws, host.ID, []models.Finding{previous}, ingest); err != nil {
+				t.Fatal(err)
+			}
+			detail, err := svcs.Host.GetHostDetail(ctx, ws, host.ID, admin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fleet, err := svcs.Fleet.GetAttackSurface(ctx, ws, admin, service.AttackSurfaceFilter{HostID: host.ID})
+			if err != nil || len(fleet) != 1 || !reflect.DeepEqual(detail.AttackSurface, fleet) || (fleet[0].FindingCount == 1) != (mode == "current") || wrapped.latestSnapshotCalls != 0 {
+				t.Fatalf("host=%+v fleet=%+v calls=%d err=%v", detail.AttackSurface, fleet, wrapped.latestSnapshotCalls, err)
+			}
+		})
+	}
+}

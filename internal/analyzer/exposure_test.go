@@ -475,8 +475,12 @@ func TestRuleExposureFirewalledScopesAndEvidence(t *testing.T) {
 			if _, ok := finding.Evidence["upstream_firewall_unverified"]; ok {
 				t.Fatalf("firewalled finding stamped upstream flag: %+v", finding.Evidence)
 			}
-			if finding.Evidence["exposure_note"] != "host firewall blocks or restricts inbound access to this listener" {
-				t.Fatalf("firewalled note = %v", finding.Evidence["exposure_note"])
+			wantNote := "host firewall blocks or restricts inbound access to this listener"
+			if tc.wantScope == ExposureScopeUnverifiedFirewall {
+				wantNote = "host firewall appears to block or restrict inbound access, but firewall evidence is stale or unverified"
+			}
+			if finding.Evidence["exposure_note"] != wantNote {
+				t.Fatalf("firewalled note = %v, want %q", finding.Evidence["exposure_note"], wantNote)
 			}
 			if strings.Contains(strings.ToLower(finding.Title), "internet") || strings.Contains(strings.ToLower(finding.Description), "internet") {
 				t.Fatalf("firewalled finding claimed internet exposure: %q / %q", finding.Title, finding.Description)
@@ -661,7 +665,7 @@ func TestAnalyzeLoadedLibraryExposureAndStrictCarryForward(t *testing.T) {
 		facts.LoadedLibraries[0].Architecture = "i386"
 		result := New(fake).Analyze(context.Background(), "ws_1", baseHost(), models.Snapshot{ID: "snap_loaded_multiarch", Facts: facts}, nil, policy, nil)
 		cve := mustRule(t, result.Findings, RuleCVEPackage)
-		if !evidenceBool(cve.Evidence, "exposed") || cve.Evidence["arch"] != "i386" || cve.Evidence["exposure_linkage"] != ExposureLinkageLoadedLibrary {
+		if !evidenceBool(cve.Evidence, "exposed") || cve.Evidence["linked_arch"] != "i386" || cve.Evidence["arch"] != nil || cve.Evidence["exposure_linkage"] != ExposureLinkageLoadedLibrary {
 			t.Fatalf("multiarch exposed cve evidence = %+v", cve.Evidence)
 		}
 	})
@@ -1136,16 +1140,16 @@ func TestGraphLoadedOnlyBlockedStaleAndFirewallPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("stale synthetic fallback classifies scope", func(t *testing.T) {
-		build := func(ips []string, withRaw bool) models.AttackPath {
-			snap := graphTestSnapshot("snap_stale_scope", nil, models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "allow"})
+	t.Run("stale observed listener classifies scope and empty ports never synthesize exposure", func(t *testing.T) {
+		build := func(ips []string, withRaw bool, ports []models.ListeningSocket) models.AttackPath {
+			snap := graphTestSnapshot("snap_stale_scope", ports, models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "allow"})
 			snap.Facts.Host.IPs = ips
-			if withRaw {
-				snap.Facts.CollectorReports = map[string]models.CollectorReport{
-					"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, CollectedAt: now},
-				}
+			setGraphStaleOwner(snap)
+			if !withRaw {
+				delete(snap.Facts.CollectorReports, "firewall")
 			}
 			finding := graphTestFinding("f_stale", RuleServiceNeedsRestart, models.CategoryExposure, models.SeverityHigh, "nginx", 443)
+			finding.Evidence["pids"] = []int{10}
 			finding.Evidence["public_exposed"] = true
 			finding.Evidence["deleted_libs"] = []string{"/usr/lib/libssl.so.3"}
 			explanation := BuildHostRiskExplanation(GraphHostInput{Host: fakeHost, Snapshot: snap, Findings: []models.Finding{finding}}, GraphOptions{Now: now})
@@ -1154,20 +1158,25 @@ func TestGraphLoadedOnlyBlockedStaleAndFirewallPaths(t *testing.T) {
 			}
 			return explanation.AttackPaths[0]
 		}
-		privatePath := build([]string{"10.0.0.5"}, true)
+		observed443 := []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 443, Process: "nginx", Public: true}}
+		emptyPortsPath := build([]string{"203.0.113.10"}, true, nil)
+		if entry, ok := graphNodeByKind(emptyPortsPath, models.GraphNodeInternet); ok {
+			t.Fatalf("empty ports synthesized exposure entry: %+v", entry)
+		}
+		privatePath := build([]string{"10.0.0.5"}, true, observed443)
 		if entry, ok := graphNodeByKind(privatePath, models.GraphNodeInternet); !ok || entry.Label != "External/Network" || entry.Metadata["exposure_scope"] != ExposureScopeWildcardPrivateHostIP {
 			t.Fatalf("private stale entry = %+v, want wildcard_private_host_ip External/Network", entry)
 		}
 		if strings.Contains(strings.ToLower(privatePath.Summary), "internet") {
 			t.Fatalf("private stale summary claimed internet: %q", privatePath.Summary)
 		}
-		publicPath := build([]string{"203.0.113.10"}, true)
+		publicPath := build([]string{"203.0.113.10"}, true, observed443)
 		if entry, ok := graphNodeByKind(publicPath, models.GraphNodeInternet); !ok || entry.Label != "Internet" || entry.Metadata["exposure_scope"] != ExposureScopePublicHostIP {
 			t.Fatalf("public stale entry = %+v, want public_host_ip Internet", entry)
 		}
-		unverifiedPath := build([]string{"203.0.113.10"}, false)
-		if entry, ok := graphNodeByKind(unverifiedPath, models.GraphNodeInternet); !ok || entry.Label != "External/Network" || entry.Metadata["exposure_scope"] != ExposureScopeUnverifiedFirewall {
-			t.Fatalf("unverified stale entry = %+v, want unverified_firewall External/Network", entry)
+		unverifiedPath := build([]string{"203.0.113.10"}, false, observed443)
+		if entry, ok := graphNodeByKind(unverifiedPath, models.GraphNodeInternet); ok {
+			t.Fatalf("missing firewall evidence established exposure: %+v", entry)
 		}
 	})
 
@@ -1327,6 +1336,9 @@ func TestTriageMixedSelectorGuardsAndClientQueries(t *testing.T) {
 				Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: tc.port, Process: tc.proc, Public: true}},
 				Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 				Packages: []models.PackageInfo{{Name: tc.server, Version: "1.0", Ecosystem: "Ubuntu", Manager: "dpkg", Arch: "amd64"}},
+				CollectorReports: map[string]models.CollectorReport{
+					"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+				},
 			}
 			resp, err := engine.Evaluate(context.Background(), models.TriageRequest{Package: tc.client, VersionLT: "99.0"}, []TriageHostInput{hostInput("client-"+tc.client, facts)})
 			if err != nil {
@@ -2328,6 +2340,7 @@ func TestFinalReviewIdentityAndDedupeRegressions(t *testing.T) {
 			CollectorReports: map[string]models.CollectorReport{
 				"processes": {Status: models.CollectorStatusComplete, Authoritative: true},
 				"services":  {Status: models.CollectorStatusComplete, Authoritative: true},
+				"docker":    {Status: models.CollectorStatusComplete, Authoritative: true},
 			},
 		}
 		idx := newSnapshotIndex(facts, true)
@@ -2341,8 +2354,8 @@ func TestFinalReviewIdentityAndDedupeRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Evaluate: %v", err)
 		}
-		if resp.Hosts[0].Verdict != models.VerdictPresentMitigated {
-			t.Fatalf("verdict = %s, want present_mitigated when container identity rejected (%v)", resp.Hosts[0].Verdict, resp.Hosts[0].Reasons)
+		if resp.Hosts[0].Verdict != models.VerdictInternalOnly {
+			t.Fatalf("verdict = %s, want internal_only when container identity rejected (%v)", resp.Hosts[0].Verdict, resp.Hosts[0].Reasons)
 		}
 	})
 

@@ -225,6 +225,16 @@ type RiskAcceptanceBatchItem struct {
 	Coverages  []models.RiskAcceptanceCoverage
 }
 
+type ActiveRiskAcceptanceFingerprint struct {
+	AcceptanceID string
+	TargetType   models.RiskAcceptanceTargetType
+	TargetValue  string
+	AccHostID    string
+	CovHostID    string
+	Fingerprint  string
+	ExpiresAt    time.Time
+}
+
 type RiskAcceptanceBatchCreateParams struct {
 	Items      []RiskAcceptanceBatchItem
 	Now        time.Time
@@ -355,6 +365,7 @@ type EnterpriseWorkflowStore interface {
 	ListRiskAcceptances(ctx context.Context, workspaceID string) ([]models.RiskAcceptance, error)
 	ListRiskAcceptanceCoverages(ctx context.Context, workspaceID, acceptanceID string) ([]models.RiskAcceptanceCoverage, error)
 	ListWorkspaceRiskAcceptanceCoverages(ctx context.Context, workspaceID string) ([]models.RiskAcceptanceCoverage, error)
+	ListActiveRiskAcceptanceFingerprints(ctx context.Context, workspaceID, hostID string, now time.Time) ([]ActiveRiskAcceptanceFingerprint, error)
 	RevokeRiskAcceptanceAtomic(ctx context.Context, params RiskAcceptanceRevokeParams) (*RiskAcceptanceMutationResult, error)
 	ExpireStaleRiskAcceptances(ctx context.Context, now time.Time) (int64, error)
 }

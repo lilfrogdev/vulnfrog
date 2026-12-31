@@ -482,6 +482,8 @@ func triageVerdictLabel(v models.TriageVerdict) string {
 		return "INTERNAL ONLY"
 	case models.VerdictPresentMitigated:
 		return "PRESENT MITIGATED"
+	case models.VerdictUnknown:
+		return "UNKNOWN"
 	case models.VerdictNotAffected:
 		return "NOT AFFECTED"
 	default:
@@ -497,10 +499,12 @@ func triageVerdictRank(v models.TriageVerdict) int {
 		return 1
 	case models.VerdictPresentMitigated:
 		return 2
-	case models.VerdictNotAffected:
+	case models.VerdictUnknown:
 		return 3
-	default:
+	case models.VerdictNotAffected:
 		return 4
+	default:
+		return 5
 	}
 }
 
@@ -636,8 +640,8 @@ func (a *cliApp) cmdTriage(args []string, g globalFlags) int {
 	}
 
 	s := resp.Summary
-	fmt.Fprintf(a.stdout, "Verdicts  %d EXPLOITABLE NOW / %d INTERNAL ONLY / %d PRESENT MITIGATED / %d NOT AFFECTED (%d hosts)\n",
-		s.ExploitableNow, s.InternalOnly, s.PresentMitigated, s.NotAffected, s.TotalHosts)
+	fmt.Fprintf(a.stdout, "Verdicts  %d EXPLOITABLE NOW / %d INTERNAL ONLY / %d PRESENT MITIGATED / %d UNKNOWN / %d NOT AFFECTED (%d hosts)\n",
+		s.ExploitableNow, s.InternalOnly, s.PresentMitigated, s.Unknown, s.NotAffected, s.TotalHosts)
 	fmt.Fprintln(a.stdout)
 
 	for _, w := range resp.Warnings {

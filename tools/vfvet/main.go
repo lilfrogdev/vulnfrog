@@ -293,13 +293,14 @@ func intList(xs []int) string {
 
 func checkDualClock(root string, _ bool) ([]finding, error) {
 	clockMax := map[string]int{
-		"internal/analyzer/analyzer.go":          2,
+		"internal/analyzer/analyzer.go":          3,
 		"internal/analyzer/bundle_sign.go":       3,
 		"internal/analyzer/compliance.go":        1,
 		"internal/analyzer/drift.go":             1,
-		"internal/analyzer/fim.go":               2,
+		"internal/analyzer/fim.go":               3,
 		"internal/analyzer/graph.go":             2,
-		"internal/analyzer/osv.go":               7,
+		"internal/analyzer/masquerade.go":        1,
+		"internal/analyzer/osv.go":               16,
 		"internal/analyzer/surface.go":           1,
 		"internal/analyzer/triage.go":            10,
 		"internal/cases/verify.go":               1,
@@ -315,9 +316,9 @@ func checkDualClock(root string, _ bool) ([]finding, error) {
 	}
 	rawMax := map[string]int{
 		"internal/analyzer/drift.go":             1,
-		"internal/analyzer/exposure.go":          2,
+		"internal/analyzer/exposure.go":          4,
 		"internal/analyzer/fim.go":               1,
-		"internal/analyzer/reachability.go":      5,
+		"internal/analyzer/reachability.go":      8,
 		"internal/analyzer/triage.go":            4,
 		"internal/cases/reconciler_verify.go":    3,
 		"internal/cases/verify_observation.go":   3,

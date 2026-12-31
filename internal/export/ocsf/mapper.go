@@ -545,6 +545,49 @@ func evidenceBool(evidence map[string]any, key string) bool {
 	return b
 }
 
+func advisoryFixAvailability(evidence map[string]any) (map[string]bool, bool) {
+	if evidence == nil {
+		return nil, false
+	}
+	raw, exists := evidence["advisory_fixes"]
+	if !exists || raw == nil {
+		return nil, false
+	}
+	out := make(map[string]bool)
+	record := func(id, fixed string) {
+		id = strings.ToUpper(strings.TrimSpace(id))
+		if id != "" && strings.TrimSpace(fixed) != "" {
+			out[id] = true
+		}
+	}
+	switch typed := raw.(type) {
+	case []models.PackageFixRequirement:
+		for _, fx := range typed {
+			record(fx.AdvisoryID, fx.RequiredFixedVersion)
+		}
+		return out, true
+	case []map[string]any:
+		for _, m := range typed {
+			id := firstNonEmpty(evidenceString(m, "advisory_id"), evidenceString(m, "cve_id"), evidenceString(m, "id"))
+			fixed := firstNonEmpty(evidenceString(m, "required_fixed_version"), evidenceString(m, "fixed_version"), evidenceString(m, "fix_version"))
+			record(id, fixed)
+		}
+		return out, true
+	case []any:
+		for _, item := range typed {
+			m, ok := item.(map[string]any)
+			if !ok || m == nil {
+				continue
+			}
+			id := firstNonEmpty(evidenceString(m, "advisory_id"), evidenceString(m, "cve_id"), evidenceString(m, "id"))
+			fixed := firstNonEmpty(evidenceString(m, "required_fixed_version"), evidenceString(m, "fixed_version"), evidenceString(m, "fix_version"))
+			record(id, fixed)
+		}
+		return out, true
+	}
+	return nil, false
+}
+
 func collectIdentifiers(f models.Finding) ([]string, []string) {
 	candidates := make([]string, 0, len(f.CVEIDs)+4)
 	candidates = append(candidates, f.CVEIDs...)
@@ -694,6 +737,7 @@ func MapFinding(f models.Finding, workspaceID string, now time.Time) Event {
 		}
 		vulns := make([]Vulnerability, 0, len(cves))
 		fixAvailable := evidenceBool(f.Evidence, "fix_available")
+		perAdvisoryFix, hasPerAdvisoryFix := advisoryFixAvailability(f.Evidence)
 		remediation := firstNonEmpty(f.Remediation, f.RemediationCmd)
 		ev.StatusID, ev.Status = findingStatusFromModel(f.Status, f.Suppression != nil)
 		for _, id := range cves {
@@ -701,13 +745,17 @@ func MapFinding(f models.Finding, workspaceID string, now time.Time) Event {
 			if strings.TrimSpace(remediation) != "" {
 				remediationObj = &Remediation{Desc: remediation}
 			}
+			cveFixAvail := fixAvailable
+			if hasPerAdvisoryFix {
+				cveFixAvail = perAdvisoryFix[strings.ToUpper(strings.TrimSpace(id))]
+			}
 			vulns = append(vulns, Vulnerability{
 				CVE:                &CVE{UID: id},
 				Title:              id,
 				Desc:               findingDesc(f),
 				Severity:           sevName,
 				IsExploitAvailable: f.KEV,
-				IsFixAvailable:     fixAvailable,
+				IsFixAvailable:     cveFixAvail,
 				Remediation:        remediationObj,
 				AffectedPackages:   pkgs,
 			})

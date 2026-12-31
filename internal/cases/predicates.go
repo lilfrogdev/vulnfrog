@@ -9,7 +9,10 @@ import (
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/kernelposture"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
 const (
@@ -24,10 +27,17 @@ func predicateID(family models.CaseKind, f models.Finding) string {
 }
 
 func normalizeRequirement(req models.PackageFixRequirement) models.PackageFixRequirement {
+	caseSens := req.CaseSensitive || analyzer.IsRPMEcosystem(req.Ecosystem) || analyzer.IsRPMEcosystem(req.Manager)
+	pkgName := canonicalText(req.PackageName)
+	if caseSens {
+		pkgName = strings.TrimSpace(req.PackageName)
+	}
 	return models.PackageFixRequirement{
 		AdvisoryID:             strings.TrimSpace(req.AdvisoryID),
 		Ecosystem:              canonicalText(req.Ecosystem),
-		PackageName:            canonicalText(req.PackageName),
+		Comparator:             canonicalText(req.Comparator),
+		PackageName:            pkgName,
+		CaseSensitive:          caseSens,
 		Manager:                canonicalText(req.Manager),
 		Arch:                   canonicalText(req.Arch),
 		ImageID:                canonicalImageID(req.ImageID),
@@ -35,6 +45,29 @@ func normalizeRequirement(req models.PackageFixRequirement) models.PackageFixReq
 		RequiredFixedVersion:   strings.TrimSpace(req.RequiredFixedVersion),
 		AdvisorySourceIdentity: strings.TrimSpace(req.AdvisorySourceIdentity),
 	}
+}
+
+func resolveHostFindingEcosystem(evidence map[string]any, fallbackEco, manager string, idx *snapshotIndex) string {
+	rawEco := canonicalText(evidenceString(evidence, "ecosystem"))
+	osvEco := canonicalText(evidenceString(evidence, "osv_ecosystem"))
+	eco := rawEco
+	if osvEco != "" && (rawEco == "" ||
+		osvEco == canonicalText(models.EcosystemThirdParty) ||
+		(strings.Contains(osvEco, ":") && (!strings.Contains(rawEco, ":") || pkgversion.NormalizeEcosystem(osvEco) == pkgversion.NormalizeEcosystem(rawEco)))) {
+		eco = osvEco
+	}
+	if eco == "" {
+		eco = canonicalText(fallbackEco)
+	}
+	if idx != nil && eco != "" && eco != canonicalText(models.EcosystemThirdParty) && !strings.Contains(eco, ":") {
+		if qualified := canonicalText(analyzer.NormalizeHostPackageEcosystem(models.PackageInfo{
+			Ecosystem: eco,
+			Manager:   manager,
+		}, idx.facts.Host)); qualified != "" && strings.Contains(qualified, ":") {
+			eco = qualified
+		}
+	}
+	return eco
 }
 
 func sortAndDedupRequirements(reqs []models.PackageFixRequirement) []models.PackageFixRequirement {
@@ -47,8 +80,14 @@ func sortAndDedupRequirements(reqs []models.PackageFixRequirement) []models.Pack
 		if out[i].Ecosystem != out[j].Ecosystem {
 			return out[i].Ecosystem < out[j].Ecosystem
 		}
+		if out[i].Comparator != out[j].Comparator {
+			return out[i].Comparator < out[j].Comparator
+		}
 		if out[i].PackageName != out[j].PackageName {
 			return out[i].PackageName < out[j].PackageName
+		}
+		if out[i].CaseSensitive != out[j].CaseSensitive {
+			return !out[i].CaseSensitive && out[j].CaseSensitive
 		}
 		if out[i].Manager != out[j].Manager {
 			return out[i].Manager < out[j].Manager
@@ -78,21 +117,223 @@ func sortAndDedupRequirements(reqs []models.PackageFixRequirement) []models.Pack
 }
 
 func advisoryFixToRequirement(fix PackageAdvisoryFix) models.PackageFixRequirement {
-	return normalizeRequirement(fix)
+	return models.PackageFixRequirement(fix)
+}
+
+func parseLegacyAdvisoriesStrict(raw any) ([]PackageAdvisoryFix, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	switch typed := raw.(type) {
+	case []string:
+		return nil, true
+	case []any:
+		allStrings := true
+		for _, item := range typed {
+			if _, ok := item.(string); !ok {
+				allStrings = false
+				break
+			}
+		}
+		if allStrings {
+			return nil, true
+		}
+	}
+	fixes, _, valid := parseAdvisoryFixValueStrict(raw)
+	if !valid {
+		return nil, false
+	}
+	return fixes, true
+}
+
+func evidenceArches(evidence map[string]any) []string {
+	if evidence == nil {
+		return nil
+	}
+	raw, exists := evidence["arches"]
+	if !exists || raw == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 2)
+	var out []string
+	add := func(s string) {
+		a := canonicalText(s)
+		if a == "" {
+			return
+		}
+		if _, dup := seen[a]; dup {
+			return
+		}
+		seen[a] = struct{}{}
+		out = append(out, a)
+	}
+	switch typed := raw.(type) {
+	case []string:
+		for _, s := range typed {
+			add(s)
+		}
+	case []any:
+		for _, item := range typed {
+			if s, ok := item.(string); ok {
+				add(s)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func validRequiredFixedVersion(eco, ver string) bool {
+	v := strings.TrimSpace(ver)
+	if v == "" || v == "0" || v == "*" {
+		return false
+	}
+	if strings.TrimSpace(eco) != "" && SupportedVersionEcosystem(eco) {
+		if _, err := pkgversion.CompareEcosystem(eco, v, v); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func validatePackageProofMetadata(evidence map[string]any) (fixComparator string, nonMonotonic bool, fixAvailableFalse bool, invalidReason string) {
+	if evidence == nil {
+		return "", false, false, ""
+	}
+	if rawComp, exists := evidence["fix_comparator"]; exists {
+		s, ok := rawComp.(string)
+		if !ok {
+			return "", false, false, "unsupported_version_comparator"
+		}
+		fixComparator = canonicalText(s)
+		if fixComparator != "" && fixComparator != "mixed" && !SupportedVersionEcosystem(fixComparator) {
+			return fixComparator, false, false, "unsupported_version_comparator"
+		}
+	}
+	if rawNonMono, exists := evidence["fix_non_monotonic"]; exists {
+		b, ok := rawNonMono.(bool)
+		if !ok {
+			return fixComparator, true, false, "non_monotonic_fix"
+		}
+		nonMonotonic = b
+	}
+	if rawAvail, exists := evidence["fix_available"]; exists {
+		b, ok := rawAvail.(bool)
+		if !ok {
+			return fixComparator, nonMonotonic, true, "unresolved_fix"
+		}
+		if !b {
+			fixAvailableFalse = true
+		}
+	}
+	if rawStatus, exists := evidence["fix_status"]; exists {
+		if _, ok := rawStatus.(string); !ok {
+			return fixComparator, nonMonotonic, fixAvailableFalse, "unresolved_fix"
+		}
+	}
+	if rawFixed, exists := evidence["fixed_version"]; exists {
+		if _, ok := rawFixed.(string); !ok {
+			return fixComparator, nonMonotonic, fixAvailableFalse, "unresolved_fix"
+		}
+	}
+	return fixComparator, nonMonotonic, fixAvailableFalse, ""
 }
 
 func advisoryFixFromMap(raw map[string]any) PackageAdvisoryFix {
-	return PackageAdvisoryFix{
-		AdvisoryID:             evidenceString(raw, "advisory_id", "cve_id", "id", "advisory"),
-		Ecosystem:              evidenceString(raw, "ecosystem"),
-		PackageName:            evidenceString(raw, "package_name", "package", "name"),
-		Manager:                evidenceString(raw, "manager"),
-		Arch:                   evidenceString(raw, "arch"),
-		ImageID:                evidenceString(raw, "image_id", "container_image"),
-		ApplicableRange:        evidenceString(raw, "applicable_range", "range"),
-		RequiredFixedVersion:   evidenceString(raw, "required_fixed_version", "fixed_version", "fix_version"),
-		AdvisorySourceIdentity: evidenceString(raw, "advisory_source_identity", "source_identity", "source"),
+	fix, _ := advisoryFixFromMapChecked(raw, false)
+	return fix
+}
+
+func advisoryFixFromMapChecked(raw map[string]any, strict bool) (PackageAdvisoryFix, bool) {
+	if raw == nil {
+		return PackageAdvisoryFix{}, false
 	}
+	readStr := func(keys ...string) (string, bool) {
+		val := ""
+		seen := false
+		for _, k := range keys {
+			v, exists := raw[k]
+			if !exists {
+				continue
+			}
+			s, ok := v.(string)
+			if !ok {
+				if strict {
+					return "", false
+				}
+				continue
+			}
+			trimmed := strings.TrimSpace(s)
+			if !seen {
+				val = trimmed
+				seen = true
+			} else if strict && trimmed != val {
+				return "", false
+			}
+		}
+		return val, true
+	}
+	var caseSens bool
+	if rawCS, exists := raw["case_sensitive"]; exists {
+		if b, ok := rawCS.(bool); ok {
+			caseSens = b
+		} else if strict {
+			return PackageAdvisoryFix{}, false
+		}
+	}
+	advID, ok := readStr("advisory_id", "cve_id", "id", "advisory")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	eco, ok := readStr("ecosystem")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	comp, ok := readStr("comparator", "fix_comparator")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	pkgName, ok := readStr("package_name", "package", "name")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	mgr, ok := readStr("manager")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	arch, ok := readStr("arch")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	imgID, ok := readStr("image_id", "container_image")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	appRange, ok := readStr("applicable_range", "range")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	reqFix, ok := readStr("required_fixed_version", "fixed_version", "fix_version")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	srcID, ok := readStr("advisory_source_identity", "source_identity", "source")
+	if !ok {
+		return PackageAdvisoryFix{}, false
+	}
+	return PackageAdvisoryFix{
+		AdvisoryID:             advID,
+		Ecosystem:              eco,
+		Comparator:             comp,
+		PackageName:            pkgName,
+		CaseSensitive:          caseSens,
+		Manager:                mgr,
+		Arch:                   arch,
+		ImageID:                imgID,
+		ApplicableRange:        appRange,
+		RequiredFixedVersion:   reqFix,
+		AdvisorySourceIdentity: srcID,
+	}, true
 }
 
 func isJSONNormalizedValue(value any, depth int) bool {
@@ -131,25 +372,69 @@ func isJSONNormalizedMap(m map[string]any, depth int) bool {
 }
 
 func parseAdvisoryFixValue(raw any) []PackageAdvisoryFix {
+	fixes, _, _ := parseAdvisoryFixValueChecked(raw, false)
+	return fixes
+}
+
+func parseAdvisoryFixValueStrict(raw any) ([]PackageAdvisoryFix, bool, bool) {
+	return parseAdvisoryFixValueChecked(raw, true)
+}
+
+func parseAdvisoryFixValueChecked(raw any, strict bool) ([]PackageAdvisoryFix, bool, bool) {
 	if raw == nil {
-		return nil
+		if strict {
+			return nil, true, false
+		}
+		return nil, false, true
 	}
 	switch typed := raw.(type) {
 	case []PackageAdvisoryFix:
-		return append([]PackageAdvisoryFix(nil), typed...)
+		if len(typed) == 0 {
+			return nil, true, false
+		}
+		return append([]PackageAdvisoryFix(nil), typed...), true, true
 	case []map[string]any:
+		if len(typed) == 0 {
+			return nil, true, false
+		}
 		out := make([]PackageAdvisoryFix, 0, len(typed))
 		for _, item := range typed {
-			out = append(out, advisoryFixFromMap(item))
+			if item == nil {
+				if strict {
+					return nil, true, false
+				}
+				continue
+			}
+			fix, ok := advisoryFixFromMapChecked(item, strict)
+			if !ok {
+				return nil, true, false
+			}
+			out = append(out, fix)
 		}
-		return out
+		if len(out) == 0 {
+			return nil, true, false
+		}
+		return out, true, true
 	case map[string]any:
-		return []PackageAdvisoryFix{advisoryFixFromMap(typed)}
+		if len(typed) == 0 {
+			return nil, true, false
+		}
+		fix, ok := advisoryFixFromMapChecked(typed, strict)
+		if !ok {
+			return nil, true, false
+		}
+		return []PackageAdvisoryFix{fix}, true, true
 	case []any:
+		if len(typed) == 0 {
+			return nil, true, false
+		}
 		out := make([]PackageAdvisoryFix, 0, len(typed))
 		allMaps := true
 		for _, item := range typed {
 			if item == nil {
+				if strict {
+					return nil, true, false
+				}
 				continue
 			}
 			mapped, ok := item.(map[string]any)
@@ -158,62 +443,167 @@ func parseAdvisoryFixValue(raw any) []PackageAdvisoryFix {
 				break
 			}
 			if mapped == nil {
+				if strict {
+					return nil, true, false
+				}
 				continue
 			}
-			out = append(out, advisoryFixFromMap(mapped))
+			fix, ok := advisoryFixFromMapChecked(mapped, strict)
+			if !ok {
+				return nil, true, false
+			}
+			out = append(out, fix)
 		}
 		if allMaps {
-			return out
+			if len(out) == 0 {
+				return nil, true, false
+			}
+			return out, true, true
 		}
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
-		return nil
+		return nil, true, false
 	}
 	var generic any
 	if err := json.Unmarshal(encoded, &generic); err != nil {
-		return nil
+		return nil, true, false
 	}
 	switch typed := generic.(type) {
 	case []any:
+		if len(typed) == 0 {
+			return nil, true, false
+		}
 		out := make([]PackageAdvisoryFix, 0, len(typed))
 		for _, item := range typed {
-			if mapped, ok := item.(map[string]any); ok {
-				out = append(out, advisoryFixFromMap(mapped))
+			if item == nil {
+				if strict {
+					return nil, true, false
+				}
+				continue
 			}
+			mapped, ok := item.(map[string]any)
+			if !ok || mapped == nil {
+				return nil, true, false
+			}
+			fix, ok := advisoryFixFromMapChecked(mapped, strict)
+			if !ok {
+				return nil, true, false
+			}
+			out = append(out, fix)
 		}
-		return out
+		if len(out) == 0 {
+			return nil, true, false
+		}
+		return out, true, true
 	case map[string]any:
-		return []PackageAdvisoryFix{advisoryFixFromMap(typed)}
+		if len(typed) == 0 {
+			return nil, true, false
+		}
+		fix, ok := advisoryFixFromMapChecked(typed, strict)
+		if !ok {
+			return nil, true, false
+		}
+		return []PackageAdvisoryFix{fix}, true, true
 	}
-	return nil
+	return nil, true, false
 }
 
 type packageRequirementDefaults struct {
-	Ecosystem   string
-	PackageName string
-	Manager     string
-	Arch        string
-	ImageID     string
+	Ecosystem     string
+	Comparator    string
+	PackageName   string
+	CaseSensitive bool
+	Manager       string
+	Arch          string
+	ImageID       string
 }
 
 func applyRequirementDefaults(req models.PackageFixRequirement, defaults packageRequirementDefaults) models.PackageFixRequirement {
-	if req.Ecosystem == "" {
+	if strings.TrimSpace(req.Ecosystem) == "" {
 		req.Ecosystem = defaults.Ecosystem
 	}
-	if req.PackageName == "" {
+	if strings.TrimSpace(req.Comparator) == "" {
+		req.Comparator = defaults.Comparator
+	}
+	if defaults.CaseSensitive || analyzer.IsRPMEcosystem(req.Ecosystem) || analyzer.IsRPMEcosystem(req.Manager) || analyzer.IsRPMEcosystem(defaults.Ecosystem) || analyzer.IsRPMEcosystem(defaults.Manager) {
+		req.CaseSensitive = true
+	}
+	if strings.TrimSpace(req.PackageName) == "" {
 		req.PackageName = defaults.PackageName
 	}
-	if req.Manager == "" {
+	if strings.TrimSpace(req.Manager) == "" {
 		req.Manager = defaults.Manager
 	}
-	if req.Arch == "" {
+	if strings.TrimSpace(req.Arch) == "" {
 		req.Arch = defaults.Arch
 	}
-	if req.ImageID == "" {
+	if strings.TrimSpace(req.ImageID) == "" {
 		req.ImageID = defaults.ImageID
 	}
 	return normalizeRequirement(req)
+}
+
+func requirementConflictsWithTarget(req models.PackageFixRequirement, targetPkg string, targetCaseSens bool, targetEco, targetMgr, targetArch, targetImageID string, isContainer bool) bool {
+	if reqMgr, tMgr := canonicalText(req.Manager), canonicalText(targetMgr); reqMgr != "" && tMgr != "" && reqMgr != tMgr {
+		return true
+	}
+	if reqArch, tArch := purl.CanonicalArch(req.Arch), purl.CanonicalArch(targetArch); reqArch != "" && tArch != "" && reqArch != tArch {
+		return true
+	}
+	if reqImg, tImg := canonicalImageID(req.ImageID), canonicalImageID(targetImageID); isContainer && reqImg != "" && tImg != "" && reqImg != tImg {
+		return true
+	}
+	if reqEco, tEco := canonicalText(req.Ecosystem), canonicalText(targetEco); reqEco != "" && tEco != "" {
+		tp := canonicalText(models.EcosystemThirdParty)
+		if (reqEco == tp) != (tEco == tp) {
+			return true
+		}
+		reqBase := pkgversion.NormalizeEcosystem(reqEco)
+		tBase := pkgversion.NormalizeEcosystem(tEco)
+		if reqBase != tBase {
+			return true
+		}
+		_, reqRel, reqHasRel := strings.Cut(reqEco, ":")
+		_, tRel, tHasRel := strings.Cut(tEco, ":")
+		if reqHasRel && tHasRel {
+			if reqBase == "alpine" {
+				reqRel = strings.TrimPrefix(reqRel, "v")
+				tRel = strings.TrimPrefix(tRel, "v")
+			}
+			if reqRel != tRel {
+				return true
+			}
+		}
+	}
+	reqPkg := strings.TrimSpace(req.PackageName)
+	tPkg := strings.TrimSpace(targetPkg)
+	if reqPkg != "" && tPkg != "" {
+		sameKernelTrack := false
+		if !isContainer && kernelposture.IsKernelImagePackageName(reqPkg) && kernelposture.IsKernelImagePackageName(tPkg) {
+			ra, ta := purl.CanonicalArch(req.Arch), purl.CanonicalArch(targetArch)
+			if ra == "" {
+				ra = ta
+			}
+			if ta == "" {
+				ta = ra
+			}
+			sameKernelTrack = kernelposture.SameKernelTrack(
+				models.PackageInfo{Name: tPkg, Ecosystem: targetEco, Arch: ta},
+				models.PackageInfo{Name: reqPkg, Ecosystem: req.Ecosystem, Arch: ra},
+			)
+		}
+		if !sameKernelTrack {
+			if req.CaseSensitive || targetCaseSens {
+				if reqPkg != tPkg {
+					return true
+				}
+			} else if !strings.EqualFold(reqPkg, tPkg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func normalizedAdvisoryRequirementsForFinding(f models.Finding, target models.CaseTarget) []models.PackageFixRequirement {
@@ -221,39 +611,50 @@ func normalizedAdvisoryRequirementsForFinding(f models.Finding, target models.Ca
 	if evidence == nil {
 		evidence = map[string]any{}
 	}
-	pkgName := canonicalText(evidenceString(evidence, "package", "package_name", "name"))
-	if pkgName == "" {
-		pkgName = canonicalText(target.PackageName)
+	manager := canonicalText(evidenceString(evidence, "manager"))
+	if manager == "" {
+		manager = canonicalText(target.Manager)
 	}
-	ecosystem := canonicalText(evidenceString(evidence, "ecosystem"))
-	if ecosystem == "" {
-		ecosystem = canonicalText(target.Ecosystem)
+	ecosystem := resolveHostFindingEcosystem(evidence, target.Ecosystem, manager, nil)
+	caseSensitive := evidenceBool(evidence, "case_disambiguated") || target.CaseSensitive || analyzer.IsRPMEcosystem(ecosystem) || analyzer.IsRPMEcosystem(manager)
+	rawPkg := strings.TrimSpace(evidenceString(evidence, "package", "package_name", "name"))
+	pkgName := canonicalText(rawPkg)
+	if caseSensitive {
+		pkgName = rawPkg
+		if pkgName == "" {
+			pkgName = strings.TrimSpace(target.PackageName)
+		}
+	} else if pkgName == "" {
+		pkgName = canonicalText(target.PackageName)
 	}
 	arch := canonicalText(evidenceString(evidence, "arch"))
 	if arch == "" {
 		arch = canonicalText(target.Arch)
-	}
-	manager := canonicalText(evidenceString(evidence, "manager"))
-	if manager == "" {
-		manager = canonicalText(target.Manager)
 	}
 	imageID := canonicalImageID(evidenceString(evidence, "image_id", "container_image"))
 	if imageID == "" {
 		imageID = canonicalImageID(target.ImageID)
 	}
 	defaults := packageRequirementDefaults{
-		Ecosystem:   ecosystem,
-		PackageName: pkgName,
-		Manager:     manager,
-		Arch:        arch,
-		ImageID:     imageID,
+		Ecosystem:     ecosystem,
+		PackageName:   pkgName,
+		CaseSensitive: caseSensitive,
+		Manager:       manager,
+		Arch:          arch,
+		ImageID:       imageID,
 	}
 	reqs := make([]models.PackageFixRequirement, 0)
-	for _, fix := range parseAdvisoryFixValue(evidence["advisory_fixes"]) {
-		reqs = append(reqs, applyRequirementDefaults(advisoryFixToRequirement(fix), defaults))
+	if rawFixes, hasFixes := evidence["advisory_fixes"]; hasFixes {
+		if fixes, _, valid := parseAdvisoryFixValueStrict(rawFixes); valid {
+			for _, fix := range fixes {
+				reqs = append(reqs, applyRequirementDefaults(advisoryFixToRequirement(fix), defaults))
+			}
+		}
 	}
-	for _, fix := range parseAdvisoryFixValue(evidence["advisories"]) {
-		reqs = append(reqs, applyRequirementDefaults(advisoryFixToRequirement(fix), defaults))
+	if legacyFixes, ok := parseLegacyAdvisoriesStrict(evidence["advisories"]); ok {
+		for _, fix := range legacyFixes {
+			reqs = append(reqs, applyRequirementDefaults(advisoryFixToRequirement(fix), defaults))
+		}
 	}
 	return sortAndDedupRequirements(reqs)
 }
@@ -269,8 +670,21 @@ func freezePackagePredicates(c models.Case, finding models.Finding, idx *snapsho
 	if evidence == nil {
 		evidence = map[string]any{}
 	}
-	pkgName := canonicalText(evidenceString(evidence, "package", "package_name", "name"))
-	if pkgName == "" {
+	rawPkgName := strings.TrimSpace(evidenceString(evidence, "package", "package_name", "name"))
+	rawEcoHint := evidenceString(evidence, "osv_ecosystem", "ecosystem")
+	rawMgrHint := canonicalText(evidenceString(evidence, "manager"))
+	if rawMgrHint == "" {
+		rawMgrHint = canonicalText(c.Target.Manager)
+	}
+	caseSensitive := evidenceBool(evidence, "case_disambiguated") || c.Target.CaseSensitive ||
+		analyzer.IsRPMEcosystem(rawEcoHint) || analyzer.IsRPMEcosystem(c.Target.Ecosystem) || analyzer.IsRPMEcosystem(rawMgrHint)
+	pkgName := canonicalText(rawPkgName)
+	if caseSensitive {
+		pkgName = rawPkgName
+		if pkgName == "" {
+			pkgName = strings.TrimSpace(c.Target.PackageName)
+		}
+	} else if pkgName == "" {
 		pkgName = canonicalText(c.Target.PackageName)
 	}
 	imageID := canonicalImageID(evidenceString(evidence, "image_id", "container_image"))
@@ -281,20 +695,13 @@ func freezePackagePredicates(c models.Case, finding models.Finding, idx *snapsho
 	if kind == "" {
 		kind = c.Target.Kind
 	}
-	ecosystem := canonicalText(evidenceString(evidence, "ecosystem"))
-	if ecosystem == "" {
-		ecosystem = canonicalText(c.Target.Ecosystem)
-	}
 	var snapEco, snapManager, snapArch string
 	if kind == models.CaseKindContainerPackage {
 		containerID := canonicalText(evidenceString(evidence, "container_id"))
 		containerName := canonicalText(evidenceString(evidence, "container_name", "container"))
-		snapEco, snapManager, snapArch = idx.resolveContainerPackageMetadata(pkgName, imageID, containerID, containerName)
+		snapEco, snapManager, snapArch = idx.resolveContainerPackageMetadataWithCase(pkgName, imageID, containerID, containerName, caseSensitive)
 	} else {
-		snapEco, snapManager, snapArch = idx.resolveHostPackageMetadata(pkgName)
-	}
-	if ecosystem == "" {
-		ecosystem = snapEco
+		snapEco, snapManager, snapArch = idx.resolveHostPackageMetadataWithCase(pkgName, caseSensitive)
 	}
 	manager := canonicalText(evidenceString(evidence, "manager"))
 	if manager == "" {
@@ -303,21 +710,69 @@ func freezePackagePredicates(c models.Case, finding models.Finding, idx *snapsho
 	if manager == "" {
 		manager = snapManager
 	}
-	archFallback := canonicalText(evidenceString(evidence, "arch"))
-	if archFallback == "" {
-		archFallback = canonicalText(c.Target.Arch)
+	var ecosystem string
+	if kind == models.CaseKindContainerPackage {
+		ecosystem = canonicalText(evidenceString(evidence, "ecosystem"))
+		if ecosystem == "" {
+			ecosystem = canonicalText(c.Target.Ecosystem)
+		}
+		if ecosystem == "" {
+			ecosystem = snapEco
+		}
+	} else {
+		fallbackEco := canonicalText(c.Target.Ecosystem)
+		if fallbackEco == "" {
+			fallbackEco = snapEco
+		}
+		ecosystem = resolveHostFindingEcosystem(evidence, fallbackEco, manager, idx)
+		if ecosystem == "" {
+			ecosystem = snapEco
+		}
 	}
-	if archFallback == "" {
-		archFallback = snapArch
+	if !caseSensitive && (analyzer.IsRPMEcosystem(ecosystem) || analyzer.IsRPMEcosystem(manager)) {
+		caseSensitive = true
+		if rawPkgName != "" {
+			pkgName = rawPkgName
+		} else if strings.TrimSpace(c.Target.PackageName) != "" {
+			pkgName = strings.TrimSpace(c.Target.PackageName)
+		}
+	}
+	multiArches := evidenceArches(evidence)
+	archFallback := canonicalText(evidenceString(evidence, "arch"))
+	if len(multiArches) > 1 {
+		archFallback = ""
+	} else {
+		if archFallback == "" && len(multiArches) == 1 {
+			archFallback = multiArches[0]
+		}
+		if archFallback == "" {
+			archFallback = canonicalText(c.Target.Arch)
+		}
+		if archFallback == "" {
+			archFallback = snapArch
+		}
 	}
 
-	defaults := packageRequirementDefaults{
-		Ecosystem:   ecosystem,
-		PackageName: pkgName,
-		Manager:     manager,
-		Arch:        archFallback,
-		ImageID:     imageID,
+	fixComparator, nonMonotonic, fixAvailableFalse, metaInvalidReason := validatePackageProofMetadata(evidence)
+	defaultComparator := fixComparator
+	if defaultComparator == "mixed" {
+		defaultComparator = ""
 	}
+	defaults := packageRequirementDefaults{
+		Ecosystem:     ecosystem,
+		Comparator:    defaultComparator,
+		PackageName:   pkgName,
+		CaseSensitive: caseSensitive,
+		Manager:       manager,
+		Arch:          archFallback,
+		ImageID:       imageID,
+	}
+	rawFixes, explicitFixesPresent := evidence["advisory_fixes"]
+	explicitFixesValid := true
+	if explicitFixesPresent {
+		_, _, explicitFixesValid = parseAdvisoryFixValueStrict(rawFixes)
+	}
+	_, legacyAdvisoriesValid := parseLegacyAdvisoriesStrict(evidence["advisories"])
 	explicit := normalizedAdvisoryRequirementsForFinding(finding, c.Target)
 	if advisoriesByFinding != nil {
 		for _, fix := range advisoriesByFinding[finding.ID] {
@@ -325,7 +780,44 @@ func freezePackagePredicates(c models.Case, finding models.Finding, idx *snapsho
 		}
 	}
 	for i := range explicit {
+		if kind != models.CaseKindContainerPackage && explicit[i].Ecosystem != "" &&
+			explicit[i].Ecosystem != canonicalText(models.EcosystemThirdParty) &&
+			!strings.Contains(explicit[i].Ecosystem, ":") &&
+			strings.Contains(ecosystem, ":") &&
+			pkgversion.NormalizeEcosystem(explicit[i].Ecosystem) == pkgversion.NormalizeEcosystem(ecosystem) {
+			explicit[i].Ecosystem = ecosystem
+		}
 		explicit[i] = applyRequirementDefaults(explicit[i], defaults)
+	}
+	var multiArchSet map[string]struct{}
+	if len(multiArches) > 1 {
+		multiArchSet = make(map[string]struct{}, len(multiArches))
+		for _, a := range multiArches {
+			multiArchSet[purl.CanonicalArch(a)] = struct{}{}
+		}
+	}
+	for _, req := range explicit {
+		// Preserve conflicting manager/image_id on frozen predicates for explicit verification reason codes; reject conflicting package/ecosystem/arch identities here.
+		if requirementConflictsWithTarget(req, pkgName, caseSensitive, ecosystem, "", archFallback, "", kind == models.CaseKindContainerPackage) {
+			return []models.FrozenPredicate{{
+				ID:                predicate.ID,
+				Family:            predicate.Family,
+				FindingID:         predicate.FindingID,
+				RuleID:            predicate.RuleID,
+				UnsupportedReason: "target_identity_mismatch",
+			}}
+		}
+		if len(multiArchSet) > 0 && req.Arch != "" {
+			if _, ok := multiArchSet[purl.CanonicalArch(req.Arch)]; !ok {
+				return []models.FrozenPredicate{{
+					ID:                predicate.ID,
+					Family:            predicate.Family,
+					FindingID:         predicate.FindingID,
+					RuleID:            predicate.RuleID,
+					UnsupportedReason: "target_identity_mismatch",
+				}}
+			}
+		}
 	}
 
 	advisorySet := make(map[string]struct{})
@@ -354,13 +846,38 @@ func freezePackagePredicates(c models.Case, finding models.Finding, idx *snapsho
 		return []models.FrozenPredicate{predicate}
 	}
 
+	if metaInvalidReason != "" {
+		return unsupported(metaInvalidReason)
+	}
+	if (explicitFixesPresent && !explicitFixesValid) || !legacyAdvisoriesValid {
+		return unsupported("unresolved_fix")
+	}
+	if fixAvailableFalse {
+		return unsupported("unresolved_fix")
+	}
 	fixStatus := canonicalText(evidenceString(evidence, "fix_status"))
 	fixedVersion := strings.TrimSpace(evidenceString(evidence, "fixed_version"))
 	if fixStatus == "unknown" {
 		return unsupported("unresolved_fix")
 	}
+	if nonMonotonic {
+		return unsupported("non_monotonic_fix")
+	}
+	if fixComparator == "mixed" {
+		for _, req := range explicit {
+			if strings.TrimSpace(req.Comparator) == "" {
+				return unsupported("unsupported_version_comparator")
+			}
+		}
+	}
 	reqs := append([]models.PackageFixRequirement(nil), explicit...)
 	if len(reqs) == 0 {
+		if explicitFixesPresent {
+			return unsupported("unresolved_fix")
+		}
+		if fixComparator == "mixed" {
+			return unsupported("unsupported_version_comparator")
+		}
 		if fixedVersion == "" {
 			return unsupported("unresolved_fix")
 		}
@@ -374,41 +891,95 @@ func freezePackagePredicates(c models.Case, finding models.Finding, idx *snapsho
 		if advisoryID == "" {
 			advisoryID = finding.RuleID
 		}
-		reqs = append(reqs, normalizeRequirement(models.PackageFixRequirement{
-			AdvisoryID:             advisoryID,
-			Ecosystem:              ecosystem,
-			PackageName:            pkgName,
-			Manager:                manager,
-			Arch:                   archFallback,
-			ImageID:                imageID,
-			ApplicableRange:        strings.TrimSpace(evidenceString(evidence, "applicable_range")),
-			RequiredFixedVersion:   fixedVersion,
-			AdvisorySourceIdentity: strings.TrimSpace(evidenceString(evidence, "advisory_source_identity")),
-		}))
-	} else if len(advisorySet) > 1 {
-		covered := make(map[string]struct{})
-		for _, req := range reqs {
-			if req.AdvisoryID != "" {
-				covered[req.AdvisoryID] = struct{}{}
-			}
+		reqArches := []string{archFallback}
+		if len(multiArches) > 1 {
+			reqArches = multiArches
 		}
-		for id := range advisorySet {
-			if _, ok := covered[id]; !ok {
-				return unsupported("incomplete_advisory_fixes")
+		for _, reqArch := range reqArches {
+			reqs = append(reqs, normalizeRequirement(models.PackageFixRequirement{
+				AdvisoryID:             advisoryID,
+				Ecosystem:              ecosystem,
+				Comparator:             fixComparator,
+				PackageName:            pkgName,
+				CaseSensitive:          caseSensitive,
+				Manager:                manager,
+				Arch:                   reqArch,
+				ImageID:                imageID,
+				ApplicableRange:        strings.TrimSpace(evidenceString(evidence, "applicable_range")),
+				RequiredFixedVersion:   fixedVersion,
+				AdvisorySourceIdentity: strings.TrimSpace(evidenceString(evidence, "advisory_source_identity")),
+			}))
+		}
+	} else {
+		if len(multiArches) > 1 {
+			expanded := make([]models.PackageFixRequirement, 0, len(reqs)*len(multiArches))
+			for _, req := range reqs {
+				if req.Arch != "" {
+					expanded = append(expanded, req)
+					continue
+				}
+				for _, a := range multiArches {
+					cp := req
+					cp.Arch = a
+					expanded = append(expanded, cp)
+				}
+			}
+			reqs = expanded
+			coveredByArch := make(map[string]map[string]struct{}, len(reqs))
+			for _, req := range reqs {
+				if req.AdvisoryID != "" && req.Arch != "" {
+					if coveredByArch[req.AdvisoryID] == nil {
+						coveredByArch[req.AdvisoryID] = make(map[string]struct{}, len(multiArches))
+					}
+					coveredByArch[req.AdvisoryID][purl.CanonicalArch(req.Arch)] = struct{}{}
+				}
+			}
+			requiredIDs := advisorySet
+			if len(requiredIDs) == 0 {
+				requiredIDs = make(map[string]struct{}, len(coveredByArch))
+				for id := range coveredByArch {
+					requiredIDs[id] = struct{}{}
+				}
+			}
+			for id := range requiredIDs {
+				for _, a := range multiArches {
+					if _, ok := coveredByArch[id][purl.CanonicalArch(a)]; !ok {
+						return unsupported("incomplete_advisory_fixes")
+					}
+				}
+			}
+		} else if len(advisorySet) > 1 {
+			covered := make(map[string]struct{})
+			for _, req := range reqs {
+				if req.AdvisoryID != "" {
+					covered[req.AdvisoryID] = struct{}{}
+				}
+			}
+			for id := range advisorySet {
+				if _, ok := covered[id]; !ok {
+					return unsupported("incomplete_advisory_fixes")
+				}
 			}
 		}
 	}
 
 	reqs = sortAndDedupRequirements(reqs)
 	for _, req := range reqs {
-		if req.RequiredFixedVersion == "" {
-			return unsupported("unresolved_fix")
-		}
 		if req.PackageName == "" {
 			return unsupported("unresolved_fix")
 		}
 		if !SupportedVersionEcosystem(req.Ecosystem) {
 			return unsupported("unsupported_ecosystem")
+		}
+		if req.Comparator != "" && !SupportedVersionEcosystem(req.Comparator) {
+			return unsupported("unsupported_version_comparator")
+		}
+		cmpEco := req.Ecosystem
+		if req.Comparator != "" {
+			cmpEco = req.Comparator
+		}
+		if !validRequiredFixedVersion(cmpEco, req.RequiredFixedVersion) {
+			return unsupported("unresolved_fix")
 		}
 	}
 	predicate.Package = reqs

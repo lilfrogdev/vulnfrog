@@ -37,6 +37,7 @@ func projectionRuntimeFacts(version string, at time.Time) models.SnapshotFacts {
 		PackageName: "openssl", Version: version, Architecture: "amd64", Provenance: "dpkg_owner",
 	}}
 	facts.CollectorReports = map[string]models.CollectorReport{
+		"host":             {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, StartedAt: at, CollectedAt: at},
 		"packages":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, StartedAt: at, CollectedAt: at},
 		"ports":            {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, StartedAt: at, CollectedAt: at},
 		"firewall":         {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: models.CurrentCoverageVersion, StartedAt: at, CollectedAt: at},

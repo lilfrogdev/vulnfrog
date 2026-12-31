@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/kernelposture"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
 )
 
 type baselineReasonError struct {
@@ -241,9 +243,11 @@ type offlineBundleMetadata struct {
 type canonicalBundlePackage struct {
 	Name         string   `json:"name"`
 	Ecosystem    string   `json:"ecosystem"`
+	RangeType    string   `json:"range_type,omitempty"`
 	Introduced   string   `json:"introduced"`
 	Fixed        string   `json:"fixed"`
 	LastAffected string   `json:"last_affected"`
+	Limit        string   `json:"limit,omitempty"`
 	Versions     []string `json:"versions"`
 }
 
@@ -287,12 +291,18 @@ func analyzeOfflineBundleMetadata(b *analyzer.OfflineBundle) offlineBundleMetada
 			}
 			sort.Strings(versions)
 			versions = slices.Compact(versions)
+			pkgName := strings.ToLower(name)
+			if strings.TrimSpace(ap.Ecosystem) == "" || analyzer.IsRPMEcosystem(eco) || analyzer.IsRPMEcosystem(ap.Ecosystem) {
+				pkgName = name
+			}
 			packages = append(packages, canonicalBundlePackage{
-				Name:         strings.ToLower(name),
+				Name:         pkgName,
 				Ecosystem:    eco,
+				RangeType:    strings.ToUpper(strings.TrimSpace(ap.RangeType)),
 				Introduced:   strings.TrimSpace(ap.Introduced),
 				Fixed:        strings.TrimSpace(ap.Fixed),
 				LastAffected: strings.TrimSpace(ap.LastAffected),
+				Limit:        strings.TrimSpace(ap.Limit),
 				Versions:     versions,
 			})
 		}
@@ -316,9 +326,11 @@ func analyzeOfflineBundleMetadata(b *analyzer.OfflineBundle) offlineBundleMetada
 			return cmp.Or(
 				cmp.Compare(a.Name, c.Name),
 				cmp.Compare(a.Ecosystem, c.Ecosystem),
+				cmp.Compare(a.RangeType, c.RangeType),
 				cmp.Compare(a.Introduced, c.Introduced),
 				cmp.Compare(a.Fixed, c.Fixed),
 				cmp.Compare(a.LastAffected, c.LastAffected),
+				cmp.Compare(a.Limit, c.Limit),
 				cmp.Compare(strings.Join(a.Versions, "\x00"), strings.Join(c.Versions, "\x00")),
 			) < 0
 		})
@@ -370,79 +382,11 @@ func baselineOSVEcosystem(pkg models.PackageInfo) string {
 }
 
 func baselineOSVNormalizeEcosystem(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "Linux"
-	}
-	base, release, hasRelease := strings.Cut(raw, ":")
-	release = strings.TrimSpace(release)
-	switch strings.ToLower(strings.TrimSpace(base)) {
-	case "ubuntu", "apt", "dpkg", "deb":
-		if hasRelease && release != "" {
-			return "Ubuntu:" + release
-		}
-		return "Ubuntu"
-	case "debian":
-		if hasRelease && release != "" {
-			return "Debian:" + release
-		}
-		return "Debian"
-	case "alpine", "apk":
-		if hasRelease && release != "" {
-			if !strings.HasPrefix(strings.ToLower(release), "v") {
-				release = "v" + release
-			}
-			return "Alpine:" + release
-		}
-		return "Alpine"
-	case "red hat", "redhat", "rhel", "centos", "fedora", "dnf", "yum", "rpm":
-		if hasRelease {
-			return raw
-		}
-		return "Red Hat"
-	}
-	return raw
+	return analyzer.NormalizeOSVEcosystem(raw)
 }
 
 func baselineOSVEcosystemParts(raw string) (string, string) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", ""
-	}
-	parts := strings.Split(raw, ":")
-	head := strings.ToLower(strings.TrimSpace(parts[0]))
-	firstDigitSegment := func() string {
-		for _, seg := range parts[1:] {
-			seg = strings.TrimSpace(seg)
-			if seg != "" && seg[0] >= '0' && seg[0] <= '9' {
-				return seg
-			}
-		}
-		return ""
-	}
-	switch head {
-	case "ubuntu", "apt", "dpkg", "deb":
-		return "ubuntu", firstDigitSegment()
-	case "debian":
-		if len(parts) > 1 {
-			return "debian", strings.TrimSpace(parts[1])
-		}
-		return "debian", ""
-	case "alpine", "apk":
-		if len(parts) > 1 {
-			release := strings.TrimSpace(parts[1])
-			release = strings.TrimLeft(release, "vV")
-			return "alpine", release
-		}
-		return "alpine", ""
-	case "red hat", "redhat", "rhel", "centos", "fedora", "dnf", "yum", "rpm":
-		return "red hat", firstDigitSegment()
-	default:
-		if len(parts) > 1 {
-			return head, strings.TrimSpace(parts[1])
-		}
-		return head, ""
-	}
+	return analyzer.OSVEcosystemParts(raw)
 }
 
 func baselineEcosystemsMatch(a, b string) bool {
@@ -715,11 +659,43 @@ func parseScanBaselineJSON(raw []byte) (models.ScanBaseline, error) {
 	return out, nil
 }
 
+func canonicalBaselineRPMVersion(ver, eco string) string {
+	ver = strings.TrimSpace(ver)
+	if !strings.HasPrefix(ver, "0:") {
+		return ver
+	}
+	if canon := canonicalBaselineEco(eco); canon != "" {
+		eco = canon
+	}
+	head, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(eco)), ":")
+	switch head {
+	case "rpm", "dnf", "yum", "zypper":
+		return strings.TrimPrefix(ver, "0:")
+	}
+	switch pkgversion.NormalizeEcosystem(eco) {
+	case "rhel", "centos", "rocky", "almalinux", "fedora", "amazon", "suse", "opensuse":
+		return strings.TrimPrefix(ver, "0:")
+	default:
+		return ver
+	}
+}
+
+func canonicalBaselineEco(eco string) string {
+	trimmed := strings.TrimSpace(eco)
+	if trimmed == "" {
+		return ""
+	}
+	if canonical := analyzer.EffectiveOSVEcosystem(models.PackageInfo{Ecosystem: trimmed}); canonical != "" {
+		return baselineNorm(canonical)
+	}
+	return baselineNorm(trimmed)
+}
+
 func baselinePackageIdentityEqual(name, version, arch, eco, otherName, otherVersion, otherArch, otherEco string) bool {
-	return baselineNorm(name) == baselineNorm(otherName) &&
-		baselineNorm(version) == baselineNorm(otherVersion) &&
+	return strings.TrimSpace(name) == strings.TrimSpace(otherName) &&
+		canonicalBaselineRPMVersion(version, eco) == canonicalBaselineRPMVersion(otherVersion, otherEco) &&
 		baselineNorm(arch) == baselineNorm(otherArch) &&
-		baselineNorm(eco) == baselineNorm(otherEco)
+		canonicalBaselineEco(eco) == canonicalBaselineEco(otherEco)
 }
 
 func baselineContainerScopeMatch(id, name, otherID, otherName string) bool {
@@ -784,7 +760,9 @@ func isBaselineContainerScopedFinding(f models.ScanBaselineFinding) bool {
 }
 
 func isBaselinePortExposureFinding(f models.ScanBaselineFinding) bool {
-	if f.Category == models.CategoryExposure && f.RuleID != analyzer.RuleServiceNeedsRestart {
+	if f.Category == models.CategoryExposure &&
+		f.RuleID != analyzer.RuleServiceNeedsRestart &&
+		f.RuleID != analyzer.RuleKernelRebootRequired {
 		return true
 	}
 	switch f.RuleID {
@@ -804,13 +782,6 @@ func baselineInventoryHasPort(inv models.ScanBaselineInventory, protocol string,
 		}
 	}
 	return false
-}
-
-func baselineKnownRecordMatchesFindingScope(rec models.ScanBaselineAdvisoryRecord, f models.ScanBaselineFinding) bool {
-	if !baselineContainerScopeMatch(f.ContainerID, f.ContainerName, rec.ContainerID, rec.ContainerName) {
-		return false
-	}
-	return baselinePackageIdentityEqual(f.Package, f.Version, f.Arch, f.Ecosystem, rec.Package, rec.Version, rec.Arch, rec.Ecosystem)
 }
 
 func baselineCVEListContainsRecord(ids []string, rec models.ScanBaselineAdvisoryRecord) bool {
@@ -870,12 +841,26 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 		}
 	}
 	type hostPkgIdentity struct{ name, version, arch, eco string }
+	type hostPkgNoArch struct{ name, version, eco string }
 	hostPkgExact := make(map[hostPkgIdentity]struct{}, len(b.Inventory.Packages))
+	hostPkgExactNoArch := make(map[hostPkgNoArch]struct{}, len(b.Inventory.Packages))
+	hostPkgArches := make(map[hostPkgNoArch][]string, len(b.Inventory.Packages))
+	seenArchByCanon := make(map[hostPkgIdentity]struct{}, len(b.Inventory.Packages))
 	for _, p := range b.Inventory.Packages {
-		hostPkgExact[hostPkgIdentity{baselineNorm(p.Name), baselineNorm(p.Version), baselineNorm(p.Arch), baselineNorm(p.Ecosystem)}] = struct{}{}
+		id := hostPkgIdentity{strings.TrimSpace(p.Name), strings.TrimSpace(p.Version), baselineNorm(p.Arch), baselineNorm(p.Ecosystem)}
+		hostPkgExact[id] = struct{}{}
+		hostPkgExactNoArch[hostPkgNoArch{id.name, id.version, id.eco}] = struct{}{}
+		canonVer := canonicalBaselineRPMVersion(p.Version, p.Ecosystem)
+		canonEco := canonicalBaselineEco(p.Ecosystem)
+		canonID := hostPkgIdentity{id.name, canonVer, id.arch, canonEco}
+		if _, dup := seenArchByCanon[canonID]; !dup {
+			seenArchByCanon[canonID] = struct{}{}
+			na := hostPkgNoArch{id.name, canonVer, canonEco}
+			hostPkgArches[na] = append(hostPkgArches[na], id.arch)
+		}
 	}
 	matchHostPkg := func(name, ver, arch, eco string) bool {
-		_, ok := hostPkgExact[hostPkgIdentity{baselineNorm(name), baselineNorm(ver), baselineNorm(arch), baselineNorm(eco)}]
+		_, ok := hostPkgExact[hostPkgIdentity{strings.TrimSpace(name), strings.TrimSpace(ver), baselineNorm(arch), baselineNorm(eco)}]
 		return ok
 	}
 	type containerPkgKey struct {
@@ -884,7 +869,7 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 	cPkgByID := make(map[containerPkgKey]map[string]struct{}, len(b.Inventory.ContainerPackages))
 	cPkgByName := make(map[containerPkgKey]map[string]struct{}, len(b.Inventory.ContainerPackages))
 	for _, p := range b.Inventory.ContainerPackages {
-		n, v, a, e := baselineNorm(p.Name), baselineNorm(p.Version), baselineNorm(p.Arch), baselineNorm(p.Ecosystem)
+		n, v, a, e := strings.TrimSpace(p.Name), strings.TrimSpace(p.Version), baselineNorm(p.Arch), baselineNorm(p.Ecosystem)
 		cid, cname := baselineNorm(p.ContainerID), baselineNorm(p.ContainerName)
 		if cid != "" {
 			k := containerPkgKey{cid, n, v, a, e}
@@ -902,21 +887,28 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 		}
 	}
 	matchContainerPkg := func(cid, cname, name, ver, arch, eco string) bool {
-		n, v, a, e := baselineNorm(name), baselineNorm(ver), baselineNorm(arch), baselineNorm(eco)
+		n, v, a, e := strings.TrimSpace(name), strings.TrimSpace(ver), baselineNorm(arch), baselineNorm(eco)
 		idNorm, nameNorm := baselineNorm(cid), baselineNorm(cname)
 		if idNorm != "" {
-			names, ok := cPkgByID[containerPkgKey{idNorm, n, v, a, e}]
-			if !ok {
-				return false
+			if names, ok := cPkgByID[containerPkgKey{idNorm, n, v, a, e}]; ok {
+				if nameNorm == "" {
+					return true
+				}
+				if _, ok := names[nameNorm]; ok {
+					return true
+				}
+				if _, ok := names[""]; ok {
+					return true
+				}
 			}
-			if nameNorm == "" {
-				return true
+			if nameNorm != "" {
+				if ids, ok := cPkgByName[containerPkgKey{nameNorm, n, v, a, e}]; ok {
+					if _, ok := ids[""]; ok {
+						return true
+					}
+				}
 			}
-			if _, ok := names[nameNorm]; ok {
-				return true
-			}
-			_, ok = names[""]
-			return ok
+			return false
 		}
 		if nameNorm != "" {
 			_, ok := cPkgByName[containerPkgKey{nameNorm, n, v, a, e}]
@@ -925,6 +917,7 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 		return false
 	}
 	knownHostCVEs := make(map[hostPkgIdentity]map[string]struct{}, len(b.AdvisoryHistory.KnownAdvisories))
+	knownHostCVEsNoArch := make(map[hostPkgNoArch]map[string]struct{}, len(b.AdvisoryHistory.KnownAdvisories))
 	knownContainerByID := make(map[containerPkgKey]map[string]map[string]struct{})
 	knownContainerAnyNameByID := make(map[containerPkgKey]map[string]struct{})
 	knownContainerByName := make(map[containerPkgKey]map[string]map[string]struct{})
@@ -947,16 +940,23 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 			if !matchHostPkg(rec.Package, rec.Version, rec.Arch, rec.Ecosystem) {
 				return baselineFail("malformed_baseline")
 			}
-			hk := hostPkgIdentity{baselineNorm(rec.Package), baselineNorm(rec.Version), baselineNorm(rec.Arch), baselineNorm(rec.Ecosystem)}
+			recCanonVer := canonicalBaselineRPMVersion(rec.Version, rec.Ecosystem)
+			recCanonEco := canonicalBaselineEco(rec.Ecosystem)
+			hk := hostPkgIdentity{strings.TrimSpace(rec.Package), recCanonVer, baselineNorm(rec.Arch), recCanonEco}
 			if knownHostCVEs[hk] == nil {
 				knownHostCVEs[hk] = make(map[string]struct{}, 1+len(rec.Aliases))
 			}
 			addKnownIDs(knownHostCVEs[hk], rec)
+			hna := hostPkgNoArch{hk.name, recCanonVer, recCanonEco}
+			if knownHostCVEsNoArch[hna] == nil {
+				knownHostCVEsNoArch[hna] = make(map[string]struct{}, 1+len(rec.Aliases))
+			}
+			addKnownIDs(knownHostCVEsNoArch[hna], rec)
 		} else {
 			if !matchContainerPkg(rec.ContainerID, rec.ContainerName, rec.Package, rec.Version, rec.Arch, rec.Ecosystem) {
 				return baselineFail("malformed_baseline")
 			}
-			n, v, a, e := baselineNorm(rec.Package), baselineNorm(rec.Version), baselineNorm(rec.Arch), baselineNorm(rec.Ecosystem)
+			n, v, a, e := strings.TrimSpace(rec.Package), strings.TrimSpace(rec.Version), baselineNorm(rec.Arch), baselineNorm(rec.Ecosystem)
 			cid, cname := baselineNorm(rec.ContainerID), baselineNorm(rec.ContainerName)
 			if cid != "" {
 				k := containerPkgKey{cid, n, v, a, e}
@@ -989,7 +989,7 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 		}
 	}
 	knownContainerHasCVE := func(f models.ScanBaselineFinding, upperID string) bool {
-		n, v, a, e := baselineNorm(f.Package), baselineNorm(f.Version), baselineNorm(f.Arch), baselineNorm(f.Ecosystem)
+		n, v, a, e := strings.TrimSpace(f.Package), strings.TrimSpace(f.Version), baselineNorm(f.Arch), baselineNorm(f.Ecosystem)
 		cid, cname := baselineNorm(f.ContainerID), baselineNorm(f.ContainerName)
 		if cid != "" {
 			if cname == "" {
@@ -1033,8 +1033,18 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 				return baselineFail("malformed_baseline")
 			}
 			var matchedPkg bool
+			var multiArchHost bool
+			fCanonVer := canonicalBaselineRPMVersion(f.Version, f.Ecosystem)
+			fCanonEco := canonicalBaselineEco(f.Ecosystem)
+			fHostNoArch := hostPkgNoArch{strings.TrimSpace(f.Package), fCanonVer, fCanonEco}
 			if !containerScoped {
 				matchedPkg = matchHostPkg(f.Package, f.Version, f.Arch, f.Ecosystem)
+				if arches := hostPkgArches[fHostNoArch]; len(arches) > 1 {
+					multiArchHost = true
+					if strings.TrimSpace(f.Arch) == "" {
+						_, matchedPkg = hostPkgExactNoArch[hostPkgNoArch{strings.TrimSpace(f.Package), strings.TrimSpace(f.Version), baselineNorm(f.Ecosystem)}]
+					}
+				}
 			} else {
 				matchedPkg = matchContainerPkg(f.ContainerID, f.ContainerName, f.Package, f.Version, f.Arch, f.Ecosystem)
 			}
@@ -1042,9 +1052,18 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 				return baselineFail("malformed_baseline")
 			}
 			var hostSet map[string]struct{}
+			var exactHostSet map[string]struct{}
+			requireExactArchHit := false
 			if !containerScoped {
-				hostSet = knownHostCVEs[hostPkgIdentity{baselineNorm(f.Package), baselineNorm(f.Version), baselineNorm(f.Arch), baselineNorm(f.Ecosystem)}]
+				exactHostSet = knownHostCVEs[hostPkgIdentity{strings.TrimSpace(f.Package), fCanonVer, baselineNorm(f.Arch), fCanonEco}]
+				if multiArchHost {
+					hostSet = knownHostCVEsNoArch[fHostNoArch]
+					requireExactArchHit = strings.TrimSpace(f.Arch) != ""
+				} else {
+					hostSet = exactHostSet
+				}
 			}
+			exactArchHit := !requireExactArchHit
 			for _, id := range f.CVEIDs {
 				upperID := strings.ToUpper(strings.TrimSpace(id))
 				if upperID == "" {
@@ -1053,12 +1072,18 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 				var covered bool
 				if !containerScoped {
 					_, covered = hostSet[upperID]
+					if covered && !exactArchHit {
+						_, exactArchHit = exactHostSet[upperID]
+					}
 				} else {
 					covered = knownContainerHasCVE(f, upperID)
 				}
 				if !covered {
 					return baselineFail("malformed_baseline")
 				}
+			}
+			if !exactArchHit {
+				return baselineFail("malformed_baseline")
 			}
 		}
 		if isBaselinePortExposureFinding(f) {
@@ -1123,10 +1148,35 @@ func validateScanBaselineStructure(b models.ScanBaseline) error {
 	return nil
 }
 
+func baselineEcosystemManager(eco string) string {
+	head, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(eco)), ":")
+	switch head {
+	case "ubuntu", "debian", "dpkg", "apt", "deb":
+		return "dpkg"
+	case "red hat", "redhat", "rhel", "centos", "rocky", "rocky linux", "alma", "alma linux", "almalinux", "fedora", "oracle", "oracle linux", "oraclelinux", "ol", "suse", "opensuse", "amazon", "amazon linux", "rpm", "dnf", "yum", "zypper":
+		return "rpm"
+	case "alpine", "apk":
+		return "apk"
+	default:
+		return ""
+	}
+}
+
 func baselineFindingRequiredCollectors(f models.ScanBaselineFinding) []string {
 	mf := models.Finding{RuleID: f.RuleID, Category: f.Category, Evidence: map[string]any{}}
 	if strings.TrimSpace(f.ExposureLinkage) != "" {
 		mf.Evidence["exposure_linkage"] = strings.TrimSpace(f.ExposureLinkage)
+	}
+	if f.Category == models.CategoryCVE && strings.TrimSpace(f.ContainerID) == "" && strings.TrimSpace(f.ContainerName) == "" {
+		if kernelposture.IsKernelImagePackage(models.PackageInfo{
+			Name:      f.Package,
+			Version:   f.Version,
+			Arch:      f.Arch,
+			Ecosystem: f.Ecosystem,
+			Manager:   baselineEcosystemManager(f.Ecosystem),
+		}) {
+			mf.Evidence["kernel_package"] = true
+		}
 	}
 	collectors := analyzer.FindingCollectors(mf)
 	appendUnique := func(name string) {
@@ -1205,8 +1255,10 @@ func validateCollectorCoverageOne(scan models.ScanBaseline) error {
 		if rep.CollectedAt == nil || rep.CollectedAt.IsZero() {
 			return baselineFail("incomplete_collector_coverage")
 		}
-		if rep.StartedAt != nil && !rep.StartedAt.IsZero() && rep.CollectedAt.Before(*rep.StartedAt) {
-			return baselineFail("incomplete_collector_coverage")
+		if rep.StartedAt != nil && !rep.StartedAt.IsZero() {
+			if rep.CollectedAt.Before(*rep.StartedAt) || rep.StartedAt.After(scan.CreatedAt.Add(models.DefaultMaxClockSkew)) || scan.CreatedAt.Sub(*rep.StartedAt) > models.DefaultMaxFreshnessAge {
+				return baselineFail("incomplete_collector_coverage")
+			}
 		}
 		if rep.CollectedAt.After(scan.CreatedAt.Add(models.DefaultMaxClockSkew)) {
 			return baselineFail("incomplete_collector_coverage")
@@ -1317,8 +1369,8 @@ func validBaselineAdvisoryReason(reason string) bool {
 	case "bundle_not_evaluated", "osv_not_evaluated", "advisory_evaluation_not_executed",
 		"bundle_evaluation_failed", "bundle_expired", "osv_lookup_failed", "filtered_or_unqueried_packages",
 		"skipped_advisory_queries", "advisory_pagination_incomplete", "advisory_details_incomplete",
-		"advisory_detail_fetch_failed", "package_key_collision", "advisory_partial_record",
-		"container_packages_not_evaluated", "incomplete_advisory_history":
+		"advisory_detail_fetch_failed", "advisory_lookup_incomplete", "package_key_collision",
+		"advisory_partial_record", "container_packages_not_evaluated", "incomplete_advisory_history":
 		return true
 	}
 	return false
@@ -1361,7 +1413,12 @@ func validateAdvisoryCompleteness(scan models.ScanBaseline) error {
 	return nil
 }
 
-func baselineKnownAdvisoryRecords(facts models.SnapshotFacts, report analyzer.OSVBatchReport, out map[string][]analyzer.Vulnerability) []models.ScanBaselineAdvisoryRecord {
+func baselineKnownAdvisoryRecords(facts models.SnapshotFacts, report analyzer.OSVBatchReport, out map[string][]analyzer.Vulnerability, refNow time.Time, kernelSourceAlias map[string]models.PackageInfo) []models.ScanBaselineAdvisoryRecord {
+	records, _ := baselineKnownAdvisoryRecordsWithStatus(facts, report, out, refNow, kernelSourceAlias)
+	return records
+}
+
+func baselineKnownAdvisoryRecordsWithStatus(facts models.SnapshotFacts, report analyzer.OSVBatchReport, out map[string][]analyzer.Vulnerability, refNow time.Time, kernelSourceAlias map[string]models.PackageInfo) ([]models.ScanBaselineAdvisoryRecord, bool) {
 	type recordKey struct {
 		containerID, containerName string
 		name, version, arch, eco   string
@@ -1375,7 +1432,7 @@ func baselineKnownAdvisoryRecords(facts models.SnapshotFacts, report analyzer.OS
 		}
 		key := recordKey{
 			containerID: strings.TrimSpace(containerID), containerName: strings.TrimSpace(containerName),
-			name: baselineNorm(pkg.Name), version: baselineNorm(pkg.Version), arch: baselineNorm(pkg.Arch),
+			name: strings.TrimSpace(pkg.Name), version: strings.TrimSpace(pkg.Version), arch: baselineNorm(pkg.Arch),
 			eco: baselineNorm(pkg.Ecosystem), id: id,
 		}
 		aliases := make([]string, 0, len(vuln.Aliases))
@@ -1391,7 +1448,10 @@ func baselineKnownAdvisoryRecords(facts models.SnapshotFacts, report analyzer.OS
 			merged = append(merged, aliases...)
 			sort.Strings(merged)
 			existing.Aliases = slices.Compact(merged)
-			if existing.Severity == "" {
+			inRank := models.SeverityRank(vuln.Severity)
+			curRank := models.SeverityRank(models.Severity(existing.Severity))
+			if inRank > curRank || (inRank == curRank && vuln.Severity != "" &&
+				(existing.Severity == "" || string(vuln.Severity) < existing.Severity)) {
 				existing.Severity = string(vuln.Severity)
 			}
 			records[key] = existing
@@ -1405,33 +1465,448 @@ func baselineKnownAdvisoryRecords(facts models.SnapshotFacts, report analyzer.OS
 		}
 	}
 	type hostPkgKey struct{ name, version, arch string }
-	pkgIndex := make(map[hostPkgKey][]models.PackageInfo, len(facts.Packages))
-	for _, pkg := range facts.Packages {
-		key := hostPkgKey{baselineNorm(pkg.Name), baselineNorm(pkg.Version), baselineNorm(pkg.Arch)}
-		pkgIndex[key] = append(pkgIndex[key], pkg)
+	type hostPkgEcoKey struct{ name, version, arch, eco string }
+	type hostPkgAnyArchKey struct{ name, version, eco string }
+	canonEcoKey := func(raw string) string {
+		base, rel := baselineOSVEcosystemParts(raw)
+		if rel != "" {
+			return base + ":" + rel
+		}
+		return base
 	}
-	for _, outcome := range report.PerPackage {
-		if strings.TrimSpace(outcome.Name) == "" {
+	pkgIndexAnyArch := make(map[hostPkgAnyArchKey][]models.PackageInfo, len(facts.Packages))
+	pkgIndexByEco := make(map[hostPkgEcoKey][]models.PackageInfo, len(facts.Packages)*2)
+	pkgIndexByCanonEco := make(map[hostPkgEcoKey][]models.PackageInfo, len(facts.Packages)*2)
+	pkgIndexByCanonVerEco := make(map[hostPkgEcoKey][]models.PackageInfo, len(facts.Packages)*2)
+	pkgIndexByCanonVerEcoAnyArch := make(map[hostPkgAnyArchKey][]models.PackageInfo, len(facts.Packages)*2)
+	baselineHost := models.Host{Distro: facts.Host.Distro, DistroVersion: facts.Host.DistroVersion}
+	hostNormPkgs := analyzer.NormalizePackagesForOSV(facts.Packages, baselineHost, facts)
+	ecosByPkgKey := make(map[string]string, len(facts.Packages))
+	ambiguousPkgKeys := make(map[string]bool)
+	for i, pkg := range facts.Packages {
+		nameTrim := strings.TrimSpace(pkg.Name)
+		verTrim := strings.TrimSpace(pkg.Version)
+		archNorm := baselineNorm(pkg.Arch)
+		pkgIndexAnyArch[hostPkgAnyArchKey{nameTrim, verTrim, ""}] = append(pkgIndexAnyArch[hostPkgAnyArchKey{nameTrim, verTrim, ""}], pkg)
+		osvEco := baselineOSVEcosystem(pkg)
+		canonVer := canonicalBaselineRPMVersion(verTrim, osvEco)
+		osvEcoNorm := baselineNorm(osvEco)
+		rawEcoNorm := baselineNorm(pkg.Ecosystem)
+		if osvEcoNorm != "" {
+			ek := hostPkgEcoKey{nameTrim, verTrim, archNorm, osvEcoNorm}
+			pkgIndexByEco[ek] = append(pkgIndexByEco[ek], pkg)
+		}
+		if rawEcoNorm != "" && rawEcoNorm != osvEcoNorm {
+			ek := hostPkgEcoKey{nameTrim, verTrim, archNorm, rawEcoNorm}
+			pkgIndexByEco[ek] = append(pkgIndexByEco[ek], pkg)
+		}
+		osvCanon := canonEcoKey(osvEco)
+		rawCanon := canonEcoKey(pkg.Ecosystem)
+		if nameTrim != "" {
+			pk := pkg.Name + "@" + pkg.Version
+			if prev, exists := ecosByPkgKey[pk]; exists && prev != osvCanon {
+				ambiguousPkgKeys[pk] = true
+			} else {
+				ecosByPkgKey[pk] = osvCanon
+			}
+		}
+		if osvCanon != "" {
+			ek := hostPkgEcoKey{nameTrim, verTrim, archNorm, osvCanon}
+			pkgIndexByCanonEco[ek] = append(pkgIndexByCanonEco[ek], pkg)
+			cvk := hostPkgEcoKey{nameTrim, canonVer, archNorm, osvCanon}
+			pkgIndexByCanonVerEco[cvk] = append(pkgIndexByCanonVerEco[cvk], pkg)
+			avk := hostPkgAnyArchKey{nameTrim, canonVer, osvCanon}
+			pkgIndexByCanonVerEcoAnyArch[avk] = append(pkgIndexByCanonVerEcoAnyArch[avk], pkg)
+		}
+		if rawCanon != "" && rawCanon != osvCanon {
+			ek := hostPkgEcoKey{nameTrim, verTrim, archNorm, rawCanon}
+			pkgIndexByCanonEco[ek] = append(pkgIndexByCanonEco[ek], pkg)
+			rawCanonVer := canonicalBaselineRPMVersion(verTrim, pkg.Ecosystem)
+			cvk := hostPkgEcoKey{nameTrim, rawCanonVer, archNorm, rawCanon}
+			pkgIndexByCanonVerEco[cvk] = append(pkgIndexByCanonVerEco[cvk], pkg)
+			avk := hostPkgAnyArchKey{nameTrim, rawCanonVer, rawCanon}
+			pkgIndexByCanonVerEcoAnyArch[avk] = append(pkgIndexByCanonVerEcoAnyArch[avk], pkg)
+		}
+		if i < len(hostNormPkgs) {
+			hnEco := analyzer.EffectiveOSVEcosystem(hostNormPkgs[i])
+			hnCanon := canonEcoKey(hnEco)
+			if hnCanon != "" && hnCanon != osvCanon && hnCanon != rawCanon {
+				ek := hostPkgEcoKey{nameTrim, verTrim, archNorm, hnCanon}
+				pkgIndexByCanonEco[ek] = append(pkgIndexByCanonEco[ek], pkg)
+				hnCanonVer := canonicalBaselineRPMVersion(verTrim, hnEco)
+				cvk := hostPkgEcoKey{nameTrim, hnCanonVer, archNorm, hnCanon}
+				pkgIndexByCanonVerEco[cvk] = append(pkgIndexByCanonVerEco[cvk], pkg)
+				avk := hostPkgAnyArchKey{nameTrim, hnCanonVer, hnCanon}
+				pkgIndexByCanonVerEcoAnyArch[avk] = append(pkgIndexByCanonVerEcoAnyArch[avk], pkg)
+			}
+		}
+	}
+	if kernelSourceAlias == nil {
+		_, _, kernelSourceAlias = analyzer.OSVPackagesForHostWithOptions(facts.Packages, models.Host{
+			Distro: facts.Host.Distro, DistroVersion: facts.Host.DistroVersion,
+		}, facts, refNow, nil)
+	}
+	for sourceKey, aliasPkg := range kernelSourceAlias {
+		aliasCanon := canonEcoKey(baselineOSVEcosystem(aliasPkg))
+		if prev, exists := ecosByPkgKey[sourceKey]; exists && prev != aliasCanon {
+			ambiguousPkgKeys[sourceKey] = true
+		} else {
+			ecosByPkgKey[sourceKey] = aliasCanon
+		}
+	}
+	var blankEcoMatcher *analyzer.BlankEcosystemMatcher
+	lookupByEco := func(name, ver, arch, outEco string) []models.PackageInfo {
+		nameTrim := strings.TrimSpace(name)
+		verTrim := strings.TrimSpace(ver)
+		archNorm := baselineNorm(arch)
+		if outEco == "" {
+			if blankEcoMatcher == nil {
+				blankEcoMatcher = analyzer.NewBlankEcosystemMatcher(facts.Packages, kernelSourceAlias, baselineHost, facts)
+			}
+			return blankEcoMatcher.Match(nameTrim, verTrim, archNorm)
+		}
+		if m := pkgIndexByEco[hostPkgEcoKey{nameTrim, verTrim, archNorm, baselineNorm(outEco)}]; len(m) > 0 {
+			return m
+		}
+		normEco := baselineOSVNormalizeEcosystem(outEco)
+		if normOSV := baselineNorm(normEco); normOSV != "" {
+			if m := pkgIndexByEco[hostPkgEcoKey{nameTrim, verTrim, archNorm, normOSV}]; len(m) > 0 {
+				return m
+			}
+		}
+		if canon := canonEcoKey(outEco); canon != "" {
+			if m := pkgIndexByCanonEco[hostPkgEcoKey{nameTrim, verTrim, archNorm, canon}]; len(m) > 0 {
+				return m
+			}
+			canonVer := canonicalBaselineRPMVersion(verTrim, normEco)
+			if m := pkgIndexByCanonVerEco[hostPkgEcoKey{nameTrim, canonVer, archNorm, canon}]; len(m) > 0 {
+				return m
+			}
+			if archNorm == "" {
+				if m := pkgIndexByCanonVerEcoAnyArch[hostPkgAnyArchKey{nameTrim, canonVer, canon}]; len(m) > 0 {
+					return m
+				}
+			}
+		}
+		return nil
+	}
+	hasRawInstalledForEco := func(name, ver, outEco string) bool {
+		nameTrim := strings.TrimSpace(name)
+		verTrim := strings.TrimSpace(ver)
+		if outEco == "" {
+			return len(pkgIndexAnyArch[hostPkgAnyArchKey{nameTrim, verTrim, ""}]) > 0
+		}
+		canon := canonEcoKey(outEco)
+		if canon == "" {
+			return false
+		}
+		canonVer := canonicalBaselineRPMVersion(verTrim, baselineOSVNormalizeEcosystem(outEco))
+		return len(pkgIndexByCanonVerEcoAnyArch[hostPkgAnyArchKey{nameTrim, canonVer, canon}]) > 0
+	}
+	type baselinePeerPair struct {
+		sourcePkg models.PackageInfo
+		aliasPkg  models.PackageInfo
+	}
+	peerPairsByTarget := make(map[hostPkgKey][]baselinePeerPair, len(kernelSourceAlias))
+	peerPairsByCanonTarget := make(map[hostPkgKey][]baselinePeerPair, len(kernelSourceAlias))
+	sourceKeys := make([]string, 0, len(kernelSourceAlias))
+	for sourceKey := range kernelSourceAlias {
+		sourceKeys = append(sourceKeys, sourceKey)
+	}
+	sort.Strings(sourceKeys)
+	for _, sourceKey := range sourceKeys {
+		aliasPkg := kernelSourceAlias[sourceKey]
+		sourceName, sourceVer, ok := splitBaselinePkgKey(sourceKey)
+		if !ok || strings.TrimSpace(sourceName) == "" {
 			continue
 		}
-		key := hostPkgKey{baselineNorm(outcome.Name), baselineNorm(outcome.Version), baselineNorm(outcome.Arch)}
-		for _, pkg := range pkgIndex[key] {
-			if !strings.EqualFold(strings.TrimSpace(outcome.Ecosystem), "") &&
-				!baselineEcosystemsMatch(outcome.Ecosystem, baselineOSVEcosystem(pkg)) &&
-				baselineNorm(outcome.Ecosystem) != baselineNorm(pkg.Ecosystem) {
-				continue
+		srcPkg := models.PackageInfo{
+			Name: sourceName, Version: sourceVer, Arch: aliasPkg.Arch,
+			Ecosystem: aliasPkg.Ecosystem, Manager: aliasPkg.Manager, Origin: aliasPkg.Origin,
+		}
+		pair := baselinePeerPair{sourcePkg: srcPkg, aliasPkg: aliasPkg}
+		tk := hostPkgKey{strings.TrimSpace(aliasPkg.Name), strings.TrimSpace(aliasPkg.Version), baselineNorm(aliasPkg.Arch)}
+		peerPairsByTarget[tk] = append(peerPairsByTarget[tk], pair)
+		canonVer := canonicalBaselineRPMVersion(strings.TrimSpace(aliasPkg.Version), baselineOSVEcosystem(aliasPkg))
+		ctk := hostPkgKey{strings.TrimSpace(aliasPkg.Name), canonVer, baselineNorm(aliasPkg.Arch)}
+		peerPairsByCanonTarget[ctk] = append(peerPairsByCanonTarget[ctk], pair)
+	}
+	reconcileForPkg := func(pkg models.PackageInfo, outEco string, vulns []analyzer.Vulnerability) []analyzer.Vulnerability {
+		if len(vulns) == 0 {
+			return vulns
+		}
+		tk := hostPkgKey{strings.TrimSpace(pkg.Name), strings.TrimSpace(pkg.Version), baselineNorm(pkg.Arch)}
+		pairs := peerPairsByTarget[tk]
+		if len(pairs) == 0 {
+			ecoHint := outEco
+			if ecoHint == "" {
+				ecoHint = baselineOSVEcosystem(pkg)
 			}
-			for _, vuln := range outcome.Vulns {
+			canonVer := canonicalBaselineRPMVersion(strings.TrimSpace(pkg.Version), baselineOSVNormalizeEcosystem(ecoHint))
+			pairs = peerPairsByCanonTarget[hostPkgKey{strings.TrimSpace(pkg.Name), canonVer, baselineNorm(pkg.Arch)}]
+		}
+		eco := strings.TrimSpace(outEco)
+		if eco == "" && len(pairs) > 0 {
+			eco = analyzer.EffectiveOSVEcosystem(pairs[0].aliasPkg)
+		}
+		if eco == "" {
+			eco = baselineOSVEcosystem(pkg)
+		}
+		ecoCanon := canonEcoKey(eco)
+		var peers []models.PackageInfo
+		for _, pair := range pairs {
+			aliasCanon := canonEcoKey(analyzer.EffectiveOSVEcosystem(pair.aliasPkg))
+			if ecoCanon == "" || aliasCanon == "" || ecoCanon == aliasCanon {
+				peers = append(peers, pair.sourcePkg, pair.aliasPkg)
+			}
+		}
+		return report.ReconcilePackageVulnerabilities(eco, pkg, peers, vulns)
+	}
+	type coveredBinaryKey struct {
+		name       string
+		version    string
+		arch       string
+		eco        string
+		thirdParty bool
+	}
+	coveredKeyFor := func(pkg models.PackageInfo) coveredBinaryKey {
+		tp := models.IsThirdPartyDebPackage(pkg)
+		eco := canonEcoKey(baselineOSVEcosystem(pkg))
+		if tp {
+			eco = strings.ToLower(models.EcosystemThirdParty)
+		}
+		return coveredBinaryKey{
+			name:       strings.TrimSpace(pkg.Name),
+			version:    strings.TrimSpace(pkg.Version),
+			arch:       baselineNorm(pkg.Arch),
+			eco:        eco,
+			thirdParty: tp,
+		}
+	}
+	coveredBinaryPkgs := make(map[coveredBinaryKey]struct{}, len(report.PerPackage))
+	coveredSourceKeys := make(map[string]struct{})
+	canonMatchedVulnIDsByRawKey := make(map[string]map[string]struct{})
+	rpmMatchedVulnIDsByCanonKey := make(map[string]map[string]struct{})
+	recordOutcomeIDs := func(name, ver, eco string, vulns []analyzer.Vulnerability, extraRPM bool) {
+		if len(vulns) == 0 {
+			return
+		}
+		rawKey := name + "@" + ver
+		if canonMatchedVulnIDsByRawKey[rawKey] == nil {
+			canonMatchedVulnIDsByRawKey[rawKey] = make(map[string]struct{}, len(vulns))
+		}
+		for _, vuln := range vulns {
+			analyzer.AddVulnerabilityIdentities(canonMatchedVulnIDsByRawKey[rawKey], vuln)
+		}
+		if extraRPM || analyzer.IsRPMEcosystem(eco) {
+			rpmKey := name + "@" + strings.TrimPrefix(strings.TrimSpace(ver), "0:")
+			if rpmMatchedVulnIDsByCanonKey[rpmKey] == nil {
+				rpmMatchedVulnIDsByCanonKey[rpmKey] = make(map[string]struct{}, len(vulns))
+			}
+			for _, vuln := range vulns {
+				analyzer.AddVulnerabilityIdentities(rpmMatchedVulnIDsByCanonKey[rpmKey], vuln)
+			}
+		}
+	}
+	unmatchedPositive := false
+	for _, outcome := range report.PerPackage {
+		if strings.TrimSpace(outcome.Name) == "" {
+			if len(outcome.Vulns) > 0 {
+				unmatchedPositive = true
+			}
+			continue
+		}
+		outEco := analyzer.NormalizeOutcomeEcosystemForHost(strings.TrimSpace(outcome.Ecosystem), baselineHost, facts)
+		rawOutKey := outcome.Name + "@" + outcome.Version
+		var matched []models.PackageInfo
+		usedSourceAlias := false
+		aliasKey := rawOutKey
+		if sk, aliasPkg, ok := analyzer.ResolveKernelSourceAlias(kernelSourceAlias, outcome.Name, outcome.Version, outEco); ok &&
+			(outEco != "" || !analyzer.HasBlankEcoSourceConflict(facts.Packages, aliasPkg, baselineHost, facts, outcome.Name, outcome.Version, outcome.Arch)) &&
+			(strings.EqualFold(strings.TrimSpace(outcome.Arch), strings.TrimSpace(aliasPkg.Arch)) ||
+				(strings.TrimSpace(outcome.Arch) == "" && !hasRawInstalledForEco(outcome.Name, outcome.Version, outEco))) {
+			matched = lookupByEco(aliasPkg.Name, aliasPkg.Version, aliasPkg.Arch, outEco)
+			if len(matched) > 0 {
+				usedSourceAlias = true
+				aliasKey = sk
+			}
+		}
+		if len(matched) == 0 {
+			matched = lookupByEco(outcome.Name, outcome.Version, outcome.Arch, outEco)
+		}
+		if len(matched) == 0 {
+			if len(outcome.Vulns) > 0 {
+				unmatchedPositive = true
+				recordOutcomeIDs(outcome.Name, outcome.Version, outEco, outcome.Vulns, analyzer.IsRPMEcosystem(outcome.Ecosystem))
+			}
+			continue
+		}
+		if usedSourceAlias {
+			coveredSourceKeys[aliasKey] = struct{}{}
+			if rawOutKey == aliasKey {
+				coveredSourceKeys[rawOutKey] = struct{}{}
+			} else if ap, hasRaw := kernelSourceAlias[rawOutKey]; hasRaw &&
+				(outEco == "" || canonEcoKey(outEco) == canonEcoKey(baselineOSVEcosystem(ap))) {
+				coveredSourceKeys[rawOutKey] = struct{}{}
+			}
+		} else {
+			for _, pkg := range matched {
+				coveredBinaryPkgs[coveredKeyFor(pkg)] = struct{}{}
+			}
+		}
+		matchedRPM := analyzer.IsRPMEcosystem(outcome.Ecosystem)
+		if !matchedRPM {
+			for _, pkg := range matched {
+				if analyzer.IsRPMEcosystem(baselineOSVEcosystem(pkg)) {
+					matchedRPM = true
+					break
+				}
+			}
+		}
+		recordOutcomeIDs(outcome.Name, outcome.Version, outEco, outcome.Vulns, matchedRPM)
+		if usedSourceAlias && aliasKey != rawOutKey {
+			if an, av, ok := splitBaselinePkgKey(aliasKey); ok {
+				recordOutcomeIDs(an, av, outEco, outcome.Vulns, matchedRPM)
+			}
+		}
+		for _, pkg := range matched {
+			for _, vuln := range reconcileForPkg(pkg, outEco, outcome.Vulns) {
 				add("", "", pkg, vuln)
 			}
 		}
 	}
-	for _, pkg := range facts.Packages {
-		if strings.TrimSpace(pkg.Name) == "" {
-			continue
+	if !report.CoarseCollisionDiscarded {
+		sourceKeysByTarget := make(map[hostPkgKey][]string, len(kernelSourceAlias))
+		sourceKeysByCanonTarget := make(map[hostPkgKey][]string, len(kernelSourceAlias))
+		for _, sourceKey := range sourceKeys {
+			aliasPkg := kernelSourceAlias[sourceKey]
+			target := hostPkgKey{strings.TrimSpace(aliasPkg.Name), strings.TrimSpace(aliasPkg.Version), baselineNorm(aliasPkg.Arch)}
+			sourceKeysByTarget[target] = append(sourceKeysByTarget[target], sourceKey)
+			canonVer := canonicalBaselineRPMVersion(strings.TrimSpace(aliasPkg.Version), baselineOSVEcosystem(aliasPkg))
+			ct := hostPkgKey{strings.TrimSpace(aliasPkg.Name), canonVer, baselineNorm(aliasPkg.Arch)}
+			sourceKeysByCanonTarget[ct] = append(sourceKeysByCanonTarget[ct], sourceKey)
 		}
-		for _, vuln := range out[pkg.Name+"@"+pkg.Version] {
-			add("", "", pkg, vuln)
+		filterConsumedCoarse := func(key string, isRPM bool, list []analyzer.Vulnerability) []analyzer.Vulnerability {
+			if len(list) == 0 {
+				return list
+			}
+			excludedIDs := canonMatchedVulnIDsByRawKey[key]
+			var rpmExcludedIDs map[string]struct{}
+			if kn, kv, ok := splitBaselinePkgKey(key); ok {
+				rpmExcludedIDs = rpmMatchedVulnIDsByCanonKey[kn+"@"+strings.TrimPrefix(strings.TrimSpace(kv), "0:")]
+			}
+			if len(excludedIDs) == 0 && len(rpmExcludedIDs) == 0 {
+				return list
+			}
+			var filtered []analyzer.Vulnerability
+			for _, v := range list {
+				if !analyzer.VulnerabilityMatchesIdentitySet(excludedIDs, v) &&
+					!analyzer.VulnerabilityMatchesIdentitySet(rpmExcludedIDs, v) {
+					filtered = append(filtered, v)
+				}
+			}
+			return filtered
+		}
+		pkgKeyAllRPM := make(map[string]bool, len(facts.Packages)+len(kernelSourceAlias))
+		pkgKeySeen := make(map[string]bool, len(facts.Packages)+len(kernelSourceAlias))
+		rpmCanonAllRPM := make(map[string]bool, len(facts.Packages)+len(kernelSourceAlias))
+		rpmCanonSeen := make(map[string]bool, len(facts.Packages)+len(kernelSourceAlias))
+		recordKeyRPM := func(pk string, isRPM bool) {
+			if !pkgKeySeen[pk] {
+				pkgKeySeen[pk] = true
+				pkgKeyAllRPM[pk] = isRPM
+			} else if !isRPM {
+				pkgKeyAllRPM[pk] = false
+			}
+			if kn, kv, ok := splitBaselinePkgKey(pk); ok {
+				rk := kn + "@" + strings.TrimPrefix(strings.TrimSpace(kv), "0:")
+				if !rpmCanonSeen[rk] {
+					rpmCanonSeen[rk] = true
+					rpmCanonAllRPM[rk] = isRPM
+				} else if !isRPM {
+					rpmCanonAllRPM[rk] = false
+				}
+			}
+		}
+		residualKeyIsRPM := func(pk string) bool {
+			if pkgKeySeen[pk] {
+				return pkgKeyAllRPM[pk]
+			}
+			if kn, kv, ok := splitBaselinePkgKey(pk); ok {
+				return rpmCanonAllRPM[kn+"@"+strings.TrimPrefix(strings.TrimSpace(kv), "0:")]
+			}
+			return false
+		}
+		for _, pkg := range facts.Packages {
+			if strings.TrimSpace(pkg.Name) != "" {
+				recordKeyRPM(pkg.Name+"@"+pkg.Version, analyzer.IsRPMEcosystem(baselineOSVEcosystem(pkg)))
+			}
+		}
+		for sourceKey, aliasPkg := range kernelSourceAlias {
+			recordKeyRPM(sourceKey, analyzer.IsRPMEcosystem(baselineOSVEcosystem(aliasPkg)))
+		}
+		matchedCoarseKeys := make(map[string]struct{}, len(facts.Packages)+len(kernelSourceAlias))
+		for _, pkg := range facts.Packages {
+			if strings.TrimSpace(pkg.Name) == "" {
+				continue
+			}
+			pk := pkg.Name + "@" + pkg.Version
+			pkgRPM := analyzer.IsRPMEcosystem(baselineOSVEcosystem(pkg))
+			matchedCoarseKeys[pk] = struct{}{}
+			if !ambiguousPkgKeys[pk] {
+				coarseVulns := filterConsumedCoarse(pk, pkgRPM, out[pk])
+				if _, covered := coveredBinaryPkgs[coveredKeyFor(pkg)]; !covered {
+					for _, vuln := range reconcileForPkg(pkg, "", coarseVulns) {
+						add("", "", pkg, vuln)
+					}
+				} else if len(coarseVulns) > 0 {
+					unmatchedPositive = true
+				}
+			}
+			target := hostPkgKey{strings.TrimSpace(pkg.Name), strings.TrimSpace(pkg.Version), baselineNorm(pkg.Arch)}
+			srcKeys := sourceKeysByTarget[target]
+			if len(srcKeys) == 0 {
+				canonVer := canonicalBaselineRPMVersion(strings.TrimSpace(pkg.Version), baselineOSVEcosystem(pkg))
+				srcKeys = sourceKeysByCanonTarget[hostPkgKey{strings.TrimSpace(pkg.Name), canonVer, baselineNorm(pkg.Arch)}]
+			}
+			for _, sourceKey := range srcKeys {
+				matchedCoarseKeys[sourceKey] = struct{}{}
+				if ambiguousPkgKeys[sourceKey] {
+					continue
+				}
+				if _, covered := coveredSourceKeys[sourceKey]; covered {
+					if len(filterConsumedCoarse(sourceKey, pkgRPM, out[sourceKey])) > 0 {
+						unmatchedPositive = true
+					}
+					continue
+				}
+				for _, vuln := range reconcileForPkg(pkg, "", filterConsumedCoarse(sourceKey, pkgRPM, out[sourceKey])) {
+					add("", "", pkg, vuln)
+				}
+			}
+		}
+		for pk, coarseVulns := range out {
+			if len(coarseVulns) == 0 {
+				continue
+			}
+			if ambiguousPkgKeys[pk] {
+				if len(filterConsumedCoarse(pk, residualKeyIsRPM(pk), coarseVulns)) > 0 {
+					unmatchedPositive = true
+					break
+				}
+				continue
+			}
+			if _, matched := matchedCoarseKeys[pk]; matched {
+				continue
+			}
+			if _, coveredSrc := coveredSourceKeys[pk]; coveredSrc {
+				continue
+			}
+			if len(filterConsumedCoarse(pk, residualKeyIsRPM(pk), coarseVulns)) == 0 {
+				continue
+			}
+			unmatchedPositive = true
+			break
 		}
 	}
 	outRecords := make([]models.ScanBaselineAdvisoryRecord, 0, len(records))
@@ -1450,7 +1925,7 @@ func baselineKnownAdvisoryRecords(facts models.SnapshotFacts, report analyzer.OS
 			cmp.Compare(a.ID, b.ID),
 		) < 0
 	})
-	return outRecords
+	return outRecords, unmatchedPositive
 }
 
 func advisoryHasPartialRecord(report analyzer.OSVBatchReport, out map[string][]analyzer.Vulnerability) bool {
@@ -1476,16 +1951,22 @@ func advisoryHasPartialRecord(report analyzer.OSVBatchReport, out map[string][]a
 }
 
 type baselineAdvisoryEvaluation struct {
-	Called bool
-	Report analyzer.OSVBatchReport
-	Out    map[string][]analyzer.Vulnerability
-	Err    error
+	Called         bool
+	CoarseFallback bool
+	Report         analyzer.OSVBatchReport
+	Out            map[string][]analyzer.Vulnerability
+	Err            error
 }
 
 type baselineAdvisoryConfig struct {
-	Bundle      *analyzer.OfflineBundle
-	SourceNames []string
-	LiveOSV     bool
+	Bundle                *analyzer.OfflineBundle
+	SourceNames           []string
+	LiveOSV               bool
+	Now                   time.Time
+	UnqueriedHostPackages bool
+	KernelSourceAlias     map[string]models.PackageInfo
+	AnalysisOSVFailed     bool
+	QueryKeyCollision     bool
 }
 
 func baselineSourceNamesContains(names []string, target string) bool {
@@ -1529,8 +2010,13 @@ func advisoryIncompleteReason(ev baselineAdvisoryEvaluation, facts models.Snapsh
 		}
 		return "bundle_evaluation_failed"
 	}
-	if report.FilteredPackageCount > 0 {
+	if report.FilteredPackageCount > 0 || cfg.UnqueriedHostPackages {
 		return "filtered_or_unqueried_packages"
+	}
+	for _, pkg := range facts.Packages {
+		if models.IsThirdPartyDebPackage(pkg) && !report.CoversThirdPartyPackage(pkg) {
+			return "filtered_or_unqueried_packages"
+		}
 	}
 	if report.SkippedQueryCount > 0 {
 		return "skipped_advisory_queries"
@@ -1538,14 +2024,37 @@ func advisoryIncompleteReason(ev baselineAdvisoryEvaluation, facts models.Snapsh
 	if report.UnconsumedPagination {
 		return "advisory_pagination_incomplete"
 	}
-	if report.DetailsTruncated {
+	if report.DetailsTruncated || report.DetailCapTruncated {
 		return "advisory_details_incomplete"
 	}
 	if report.DetailFetchFailed {
 		return "advisory_detail_fetch_failed"
 	}
-	if report.PackageKeyCollision {
+	hasCollision := report.PackageKeyCollision || cfg.QueryKeyCollision
+	if !hasCollision && (len(facts.Packages) > 1 || len(cfg.KernelSourceAlias) > 0) {
+		normPkgs := analyzer.NormalizePackagesForOSV(
+			append([]models.PackageInfo(nil), facts.Packages...),
+			models.Host{Distro: facts.Host.Distro, DistroVersion: facts.Host.DistroVersion},
+			facts,
+		)
+		for sourceKey, aliasPkg := range cfg.KernelSourceAlias {
+			if srcName, srcVer, ok := splitBaselinePkgKey(sourceKey); ok && strings.TrimSpace(srcName) != "" {
+				srcPkg := aliasPkg
+				srcPkg.Name = srcName
+				srcPkg.Version = srcVer
+				normPkgs = append(normPkgs, srcPkg)
+			}
+		}
+		hasCollision = analyzer.HasPackageKeyTupleCollision(normPkgs)
+	}
+	if report.CoarseCollisionDiscarded || (hasCollision && !baselineArchOnlyLosslessCollision(ev, facts, cfg.KernelSourceAlias)) {
 		return "package_key_collision"
+	}
+	if report.BundleErr != nil && !report.OSVEvaluated {
+		return "bundle_evaluation_failed"
+	}
+	if len(report.IncompleteKeys) > 0 || cfg.AnalysisOSVFailed {
+		return "advisory_lookup_incomplete"
 	}
 	if advisoryHasPartialRecord(report, ev.Out) {
 		return "advisory_partial_record"
@@ -1556,14 +2065,98 @@ func advisoryIncompleteReason(ev baselineAdvisoryEvaluation, facts models.Snapsh
 	return ""
 }
 
+func splitBaselinePkgKey(key string) (name, ver string, ok bool) {
+	idx := strings.LastIndexByte(key, '@')
+	if idx < 0 {
+		return key, "", false
+	}
+	return key[:idx], key[idx+1:], true
+}
+
+func baselineArchOnlyLosslessCollision(ev baselineAdvisoryEvaluation, facts models.SnapshotFacts, kernelSourceAlias map[string]models.PackageInfo) bool {
+	if ev.CoarseFallback || ev.Report.CoarseCollisionDiscarded || len(ev.Report.IncompleteKeys) > 0 || len(ev.Report.PerPackage) == 0 {
+		return false
+	}
+	hostMeta := models.Host{Distro: facts.Host.Distro, DistroVersion: facts.Host.DistroVersion}
+	type nameEco struct{ name, eco string }
+	seenKeyEco := make(map[string]nameEco, len(ev.Report.PerPackage))
+	type tupleID struct{ name, ver, arch, eco string }
+	covered := make(map[tupleID]struct{}, len(ev.Report.PerPackage))
+	for _, outcome := range ev.Report.PerPackage {
+		name := strings.TrimSpace(outcome.Name)
+		ver := strings.TrimSpace(outcome.Version)
+		if name == "" || ver == "" {
+			return false
+		}
+		normOutEco := analyzer.NormalizeOutcomeEcosystemForHost(strings.TrimSpace(outcome.Ecosystem), hostMeta, facts)
+		eco := canonicalBaselineEco(normOutEco)
+		key := name + "@" + ver
+		ne := nameEco{name, eco}
+		if prev, ok := seenKeyEco[key]; ok && prev != ne {
+			return false
+		}
+		seenKeyEco[key] = ne
+		covered[tupleID{name, canonicalBaselineRPMVersion(ver, normOutEco), baselineNorm(outcome.Arch), eco}] = struct{}{}
+	}
+	if len(facts.Packages) == 0 {
+		return true
+	}
+	normPkgs := analyzer.NormalizePackagesForOSV(
+		append([]models.PackageInfo(nil), facts.Packages...),
+		hostMeta,
+		facts,
+	)
+	checkPkg := func(pkg models.PackageInfo) bool {
+		if !analyzer.OSVQueryEligible(pkg) {
+			return true
+		}
+		name := strings.TrimSpace(pkg.Name)
+		ver := strings.TrimSpace(pkg.Version)
+		eco := canonicalBaselineEco(baselineOSVEcosystem(pkg))
+		key := name + "@" + ver
+		ne := nameEco{name, eco}
+		if prev, ok := seenKeyEco[key]; ok && prev != ne {
+			return false
+		}
+		seenKeyEco[key] = ne
+		_, ok := covered[tupleID{name, canonicalBaselineRPMVersion(ver, pkg.Ecosystem), baselineNorm(pkg.Arch), eco}]
+		return ok
+	}
+	for _, pkg := range normPkgs {
+		if !checkPkg(pkg) {
+			return false
+		}
+	}
+	for sourceKey, aliasPkg := range kernelSourceAlias {
+		srcName, srcVer, ok := splitBaselinePkgKey(sourceKey)
+		if !ok || strings.TrimSpace(srcName) == "" {
+			continue
+		}
+		if _, collided := seenKeyEco[srcName+"@"+srcVer]; !collided {
+			continue
+		}
+		srcPkg := aliasPkg
+		srcPkg.Name = srcName
+		srcPkg.Version = srcVer
+		if !checkPkg(srcPkg) {
+			return false
+		}
+	}
+	return true
+}
+
 func buildScanBaselineAdvisoryHistory(facts models.SnapshotFacts, policy models.Policy, ev baselineAdvisoryEvaluation, cfg baselineAdvisoryConfig) models.ScanBaselineAdvisoryHistory {
 	reason := advisoryIncompleteReason(ev, facts, cfg)
+	knownAdvisories, unmatchedPositive := baselineKnownAdvisoryRecordsWithStatus(facts, ev.Report, ev.Out, cfg.Now, cfg.KernelSourceAlias)
+	if reason == "" && unmatchedPositive {
+		reason = "advisory_lookup_incomplete"
+	}
 	history := models.ScanBaselineAdvisoryHistory{
 		Status:                     models.BaselineAdvisoryComplete,
 		HostPackagesEvaluated:      len(facts.Packages) == 0 || ev.Called,
 		ContainerPackagesEvaluated: len(facts.ContainerPackages) == 0,
 		Sources:                    make([]models.ScanBaselineAdvisorySource, 0),
-		KnownAdvisories:            baselineKnownAdvisoryRecords(facts, ev.Report, ev.Out),
+		KnownAdvisories:            knownAdvisories,
 		PolicyFingerprint:          computePolicyFingerprint(policy),
 	}
 	if reason != "" {
@@ -1662,29 +2255,802 @@ func baselineFindingContainerImage(f models.Finding) string {
 	return baselineEvidenceString(f.Evidence, "image")
 }
 
-func baselineContainerScopeForFinding(f models.Finding, facts models.SnapshotFacts) (string, string) {
+type baselineContainerRef struct {
+	id   string
+	name string
+}
+
+type baselineConvertNameVerKey struct{ name, ver string }
+type baselineConvertNameVerArchKey struct{ name, ver, arch string }
+type baselineConvertNameVerEcoKey struct{ name, ver, eco string }
+type baselineConvertCanonPkgKey struct{ name, ver, arch, eco string }
+type baselineConvertContPkgKey struct{ scope, name, ver, eco string }
+
+type baselineUniqueVal struct {
+	val       string
+	seen      bool
+	ambiguous bool
+	hasEmpty  bool
+}
+
+func (u *baselineUniqueVal) add(v string, failOnEmpty bool) {
+	u.seen = true
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		if failOnEmpty {
+			u.hasEmpty = true
+			u.ambiguous = true
+		}
+		return
+	}
+	if u.ambiguous {
+		return
+	}
+	if u.val != "" && !strings.EqualFold(u.val, trimmed) {
+		u.ambiguous = true
+		return
+	}
+	u.val = trimmed
+}
+
+func (u *baselineUniqueVal) merge(other baselineUniqueVal) {
+	if !other.seen {
+		return
+	}
+	u.seen = true
+	if other.hasEmpty {
+		u.hasEmpty = true
+		u.ambiguous = true
+	}
+	if other.ambiguous {
+		u.ambiguous = true
+		return
+	}
+	if other.val != "" {
+		u.add(other.val, false)
+	}
+}
+
+func (u baselineUniqueVal) unique() string {
+	if u.ambiguous || u.hasEmpty {
+		return ""
+	}
+	return u.val
+}
+
+type baselineUniqueEco struct {
+	val       string
+	canon     string
+	seen      bool
+	ambiguous bool
+}
+
+func (u *baselineUniqueEco) add(v string) {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return
+	}
+	u.seen = true
+	if u.ambiguous {
+		return
+	}
+	canon := canonicalBaselineEco(trimmed)
+	if u.val == "" {
+		u.val = trimmed
+		u.canon = canon
+		return
+	}
+	if u.canon != canon {
+		u.ambiguous = true
+		return
+	}
+	if trimmed < u.val {
+		u.val = trimmed
+	}
+}
+
+func (u *baselineUniqueEco) merge(other baselineUniqueEco) {
+	if !other.seen {
+		return
+	}
+	u.seen = true
+	if other.ambiguous {
+		u.ambiguous = true
+		return
+	}
+	if other.val != "" {
+		u.add(other.val)
+	}
+}
+
+func (u baselineUniqueEco) unique() string {
+	if u.ambiguous {
+		return ""
+	}
+	return u.val
+}
+
+type baselineConvertEcoArch struct {
+	eco  baselineUniqueEco
+	arch baselineUniqueVal
+}
+
+func (ea *baselineConvertEcoArch) add(eco, arch string) {
+	eco = strings.TrimSpace(eco)
+	if eco == "" {
+		return
+	}
+	ea.eco.add(eco)
+	if strings.TrimSpace(arch) != "" {
+		ea.arch.add(arch, false)
+	}
+}
+
+func (ea *baselineConvertEcoArch) merge(other baselineConvertEcoArch) {
+	if !other.eco.seen {
+		return
+	}
+	ea.eco.merge(other.eco)
+	ea.arch.merge(other.arch)
+}
+
+func (ea baselineConvertEcoArch) seen() bool {
+	return ea.eco.seen
+}
+
+func (ea baselineConvertEcoArch) resolve(wantArch string, allowMultiArchBlank bool) (string, string, bool) {
+	if ea.eco.ambiguous || ea.eco.val == "" {
+		return "", "", false
+	}
+	if strings.TrimSpace(wantArch) == "" && ea.arch.ambiguous {
+		if allowMultiArchBlank {
+			return ea.eco.val, "", true
+		}
+		return "", "", false
+	}
+	return ea.eco.val, ea.arch.unique(), true
+}
+
+func (ea baselineConvertEcoArch) hasConflict() bool {
+	return ea.eco.ambiguous
+}
+
+func baselineContIndexScopes(cid, cname string) ([3]string, int) {
+	var scopes [3]string
+	n := 0
+	if cid != "" {
+		scopes[n] = "id:" + cid
+		n++
+	}
+	if cname != "" {
+		scopes[n] = "name:" + cname
+		n++
+	}
+	if cid != "" && cname != "" {
+		scopes[n] = "both:" + cid + "\x00" + cname
+		n++
+	} else if cid != "" {
+		scopes[n] = "idonly:" + cid
+		n++
+	} else if cname != "" {
+		scopes[n] = "nameonly:" + cname
+		n++
+	}
+	return scopes, n
+}
+
+func baselineContQueryScopes(cid, cname string) ([3]string, int) {
+	var scopes [3]string
+	switch {
+	case cid != "" && cname != "":
+		scopes[0] = "both:" + cid + "\x00" + cname
+		scopes[1] = "idonly:" + cid
+		scopes[2] = "nameonly:" + cname
+		return scopes, 3
+	case cid != "":
+		scopes[0] = "id:" + cid
+		return scopes, 1
+	case cname != "":
+		scopes[0] = "name:" + cname
+		return scopes, 1
+	default:
+		return scopes, 0
+	}
+}
+
+type baselineVerEco struct {
+	ver string
+	eco string
+}
+
+type baselineDockerPortKey struct {
+	scope string
+	port  int
+}
+
+type baselineConvertIndex struct {
+	facts                        models.SnapshotFacts
+	dockerContainerByService     map[string]baselineContainerRef
+	hostEcoExactByNV             map[baselineConvertNameVerKey]baselineUniqueEco
+	hostEcoExactByNVA            map[baselineConvertNameVerArchKey]baselineUniqueEco
+	hostExactRawTuple            map[baselineConvertCanonPkgKey]string
+	hostExactRawTupleFolded      map[baselineConvertCanonPkgKey]string
+	hostExactRawTupleAnyA        map[baselineConvertNameVerEcoKey]string
+	hostExactRawTupleAnyAFolded  map[baselineConvertNameVerEcoKey]string
+	hostExactVerCanonEco         map[baselineConvertCanonPkgKey]string
+	hostExactVerCanonEcoFolded   map[baselineConvertCanonPkgKey]string
+	hostExactVerCanonEcoAnyA     map[baselineConvertNameVerEcoKey]string
+	hostExactVerCanonEcoAnyAFold map[baselineConvertNameVerEcoKey]string
+	hostVerEcoExactByCanon       map[baselineConvertCanonPkgKey]baselineVerEco
+	hostVerEcoExactByCanonAnyA   map[baselineConvertNameVerEcoKey]baselineVerEco
+	hostArchExactByNVE           map[baselineConvertNameVerEcoKey]baselineUniqueVal
+	hostEcoByNameVer             map[baselineConvertNameVerKey]baselineUniqueEco
+	hostEcoByNameVerAr           map[baselineConvertNameVerArchKey]baselineUniqueEco
+	hostVerEcoByCanon            map[baselineConvertCanonPkgKey]baselineVerEco
+	hostVerEcoByCanonAnyA        map[baselineConvertNameVerEcoKey]baselineVerEco
+	hostArchByNVE                map[baselineConvertNameVerEcoKey]baselineUniqueVal
+	contArchByKey                map[baselineConvertContPkgKey]baselineUniqueVal
+	contArchExactByKey           map[baselineConvertContPkgKey]baselineUniqueVal
+	hostToxicPkgExactByNV        map[baselineConvertNameVerKey]baselineConvertEcoArch
+	hostToxicPkgExactByNVA       map[baselineConvertNameVerArchKey]baselineConvertEcoArch
+	hostToxicPkgExactByN         map[string]baselineConvertEcoArch
+	hostToxicPkgByNV             map[baselineConvertNameVerKey]baselineConvertEcoArch
+	hostToxicPkgByNVA            map[baselineConvertNameVerArchKey]baselineConvertEcoArch
+	hostToxicPkgByN              map[string]baselineConvertEcoArch
+	contToxicPkgExactByScopeNV   map[baselineConvertContPkgKey]baselineConvertEcoArch
+	contToxicPkgExactByScopeNVA  map[baselineConvertCanonPkgKey]baselineConvertEcoArch
+	contToxicPkgByScopeNV        map[baselineConvertContPkgKey]baselineConvertEcoArch
+	contToxicPkgByScopeNVA       map[baselineConvertCanonPkgKey]baselineConvertEcoArch
+	cveToxicHostExactByNV        map[baselineConvertNameVerKey]baselineConvertEcoArch
+	cveToxicHostExactByN         map[string]baselineConvertEcoArch
+	cveToxicHostByNV             map[baselineConvertNameVerKey]baselineConvertEcoArch
+	cveToxicHostByN              map[string]baselineConvertEcoArch
+	cveToxicContExactByScopeNV   map[baselineConvertContPkgKey]baselineConvertEcoArch
+	cveToxicContExactByScopeN    map[baselineConvertNameVerKey]baselineConvertEcoArch
+	cveToxicContByScopeNV        map[baselineConvertContPkgKey]baselineConvertEcoArch
+	cveToxicContByScopeN         map[baselineConvertNameVerKey]baselineConvertEcoArch
+	sshTCPPorts                  map[int]bool
+	dockerProtoByKey             map[baselineDockerPortKey]baselineUniqueVal
+}
+
+func newBaselineConvertIndex(facts models.SnapshotFacts, findings []models.Finding) *baselineConvertIndex {
+	idx := &baselineConvertIndex{
+		facts:                        facts,
+		dockerContainerByService:     make(map[string]baselineContainerRef, len(facts.Docker.Containers)*2),
+		hostEcoExactByNV:             make(map[baselineConvertNameVerKey]baselineUniqueEco, len(facts.Packages)),
+		hostEcoExactByNVA:            make(map[baselineConvertNameVerArchKey]baselineUniqueEco, len(facts.Packages)),
+		hostExactRawTuple:            make(map[baselineConvertCanonPkgKey]string, len(facts.Packages)),
+		hostExactRawTupleFolded:      make(map[baselineConvertCanonPkgKey]string, len(facts.Packages)),
+		hostExactRawTupleAnyA:        make(map[baselineConvertNameVerEcoKey]string, len(facts.Packages)),
+		hostExactRawTupleAnyAFolded:  make(map[baselineConvertNameVerEcoKey]string, len(facts.Packages)),
+		hostExactVerCanonEco:         make(map[baselineConvertCanonPkgKey]string, len(facts.Packages)),
+		hostExactVerCanonEcoFolded:   make(map[baselineConvertCanonPkgKey]string, len(facts.Packages)),
+		hostExactVerCanonEcoAnyA:     make(map[baselineConvertNameVerEcoKey]string, len(facts.Packages)),
+		hostExactVerCanonEcoAnyAFold: make(map[baselineConvertNameVerEcoKey]string, len(facts.Packages)),
+		hostVerEcoExactByCanon:       make(map[baselineConvertCanonPkgKey]baselineVerEco, len(facts.Packages)),
+		hostVerEcoExactByCanonAnyA:   make(map[baselineConvertNameVerEcoKey]baselineVerEco, len(facts.Packages)),
+		hostArchExactByNVE:           make(map[baselineConvertNameVerEcoKey]baselineUniqueVal, len(facts.Packages)),
+		hostEcoByNameVer:             make(map[baselineConvertNameVerKey]baselineUniqueEco, len(facts.Packages)),
+		hostEcoByNameVerAr:           make(map[baselineConvertNameVerArchKey]baselineUniqueEco, len(facts.Packages)),
+		hostVerEcoByCanon:            make(map[baselineConvertCanonPkgKey]baselineVerEco, len(facts.Packages)),
+		hostVerEcoByCanonAnyA:        make(map[baselineConvertNameVerEcoKey]baselineVerEco, len(facts.Packages)),
+		hostArchByNVE:                make(map[baselineConvertNameVerEcoKey]baselineUniqueVal, len(facts.Packages)),
+		contArchByKey:                make(map[baselineConvertContPkgKey]baselineUniqueVal, len(facts.ContainerPackages)*3),
+		contArchExactByKey:           make(map[baselineConvertContPkgKey]baselineUniqueVal, len(facts.ContainerPackages)*3),
+		hostToxicPkgExactByNV:        make(map[baselineConvertNameVerKey]baselineConvertEcoArch, len(facts.Packages)),
+		hostToxicPkgExactByNVA:       make(map[baselineConvertNameVerArchKey]baselineConvertEcoArch, len(facts.Packages)),
+		hostToxicPkgExactByN:         make(map[string]baselineConvertEcoArch, len(facts.Packages)),
+		hostToxicPkgByNV:             make(map[baselineConvertNameVerKey]baselineConvertEcoArch, len(facts.Packages)),
+		hostToxicPkgByNVA:            make(map[baselineConvertNameVerArchKey]baselineConvertEcoArch, len(facts.Packages)),
+		hostToxicPkgByN:              make(map[string]baselineConvertEcoArch, len(facts.Packages)),
+		contToxicPkgExactByScopeNV:   make(map[baselineConvertContPkgKey]baselineConvertEcoArch),
+		contToxicPkgExactByScopeNVA:  make(map[baselineConvertCanonPkgKey]baselineConvertEcoArch),
+		contToxicPkgByScopeNV:        make(map[baselineConvertContPkgKey]baselineConvertEcoArch),
+		contToxicPkgByScopeNVA:       make(map[baselineConvertCanonPkgKey]baselineConvertEcoArch),
+		sshTCPPorts:                  make(map[int]bool, len(facts.Ports)),
+		dockerProtoByKey:             make(map[baselineDockerPortKey]baselineUniqueVal, len(facts.Ports)*3),
+	}
+	for _, c := range facts.Docker.Containers {
+		ref := baselineContainerRef{id: strings.TrimSpace(c.ID), name: strings.TrimSpace(c.Name)}
+		if k := strings.ToLower(ref.name); k != "" {
+			if _, exists := idx.dockerContainerByService[k]; !exists {
+				idx.dockerContainerByService[k] = ref
+			}
+		}
+		if k := strings.ToLower(ref.id); k != "" {
+			if _, exists := idx.dockerContainerByService[k]; !exists {
+				idx.dockerContainerByService[k] = ref
+			}
+		}
+	}
+	for _, socket := range facts.Ports {
+		proto := baselineNormalizeProtocol(socket.Protocol)
+		if proto == "tcp" {
+			idx.sshTCPPorts[socket.Port] = true
+		}
+		if proto == "" {
+			continue
+		}
+		sid := strings.ToLower(strings.TrimSpace(socket.ContainerID))
+		sname := strings.ToLower(strings.TrimSpace(socket.ContainerName))
+		scopes, nScopes := baselineContIndexScopes(sid, sname)
+		for _, scope := range scopes[:nScopes] {
+			k := baselineDockerPortKey{scope, socket.Port}
+			u := idx.dockerProtoByKey[k]
+			u.add(proto, false)
+			idx.dockerProtoByKey[k] = u
+		}
+	}
+	putDeterministicEco := func(m map[baselineConvertCanonPkgKey]string, k baselineConvertCanonPkgKey, eco string) {
+		if eco == "" {
+			return
+		}
+		if prev, ok := m[k]; !ok || eco < prev {
+			m[k] = eco
+		}
+	}
+	putDeterministicEcoAnyA := func(m map[baselineConvertNameVerEcoKey]string, k baselineConvertNameVerEcoKey, eco string) {
+		if eco == "" {
+			return
+		}
+		if prev, ok := m[k]; !ok || eco < prev {
+			m[k] = eco
+		}
+	}
+	putDeterministicVerEco := func(m map[baselineConvertCanonPkgKey]baselineVerEco, k baselineConvertCanonPkgKey, ver, eco string) {
+		if eco == "" {
+			return
+		}
+		cand := baselineVerEco{ver: ver, eco: eco}
+		if prev, ok := m[k]; !ok || cand.eco < prev.eco || (cand.eco == prev.eco && cand.ver < prev.ver) {
+			m[k] = cand
+		}
+	}
+	putDeterministicVerEcoAnyA := func(m map[baselineConvertNameVerEcoKey]baselineVerEco, k baselineConvertNameVerEcoKey, ver, eco string) {
+		if eco == "" {
+			return
+		}
+		cand := baselineVerEco{ver: ver, eco: eco}
+		if prev, ok := m[k]; !ok || cand.eco < prev.eco || (cand.eco == prev.eco && cand.ver < prev.ver) {
+			m[k] = cand
+		}
+	}
+	for _, pkg := range facts.Packages {
+		nameExact := strings.TrimSpace(pkg.Name)
+		nameNorm := baselineNorm(pkg.Name)
+		verTrim := strings.TrimSpace(pkg.Version)
+		archNorm := baselineNorm(pkg.Arch)
+		ecoTrim := strings.TrimSpace(pkg.Ecosystem)
+		ecoNorm := baselineNorm(pkg.Ecosystem)
+		if ecoTrim != "" {
+			addEco := func(m map[baselineConvertNameVerKey]baselineUniqueEco, name string) {
+				k := baselineConvertNameVerKey{name, verTrim}
+				u := m[k]
+				u.add(ecoTrim)
+				m[k] = u
+			}
+			addEcoArch := func(m map[baselineConvertNameVerArchKey]baselineUniqueEco, name string) {
+				k := baselineConvertNameVerArchKey{name, verTrim, archNorm}
+				u := m[k]
+				u.add(ecoTrim)
+				m[k] = u
+			}
+			addEco(idx.hostEcoExactByNV, nameExact)
+			addEco(idx.hostEcoByNameVer, nameNorm)
+			addEcoArch(idx.hostEcoExactByNVA, nameExact)
+			addEcoArch(idx.hostEcoByNameVerAr, nameNorm)
+		}
+		canonEco := canonicalBaselineEco(ecoTrim)
+		canonVer := canonicalBaselineRPMVersion(verTrim, ecoTrim)
+		putDeterministicEco(idx.hostExactRawTuple, baselineConvertCanonPkgKey{nameExact, verTrim, archNorm, ecoNorm}, ecoTrim)
+		putDeterministicEco(idx.hostExactRawTupleFolded, baselineConvertCanonPkgKey{nameNorm, verTrim, archNorm, ecoNorm}, ecoTrim)
+		putDeterministicEcoAnyA(idx.hostExactRawTupleAnyA, baselineConvertNameVerEcoKey{nameExact, verTrim, ecoNorm}, ecoTrim)
+		putDeterministicEcoAnyA(idx.hostExactRawTupleAnyAFolded, baselineConvertNameVerEcoKey{nameNorm, verTrim, ecoNorm}, ecoTrim)
+		putDeterministicEco(idx.hostExactVerCanonEco, baselineConvertCanonPkgKey{nameExact, verTrim, archNorm, canonEco}, ecoTrim)
+		putDeterministicEco(idx.hostExactVerCanonEcoFolded, baselineConvertCanonPkgKey{nameNorm, verTrim, archNorm, canonEco}, ecoTrim)
+		putDeterministicEcoAnyA(idx.hostExactVerCanonEcoAnyA, baselineConvertNameVerEcoKey{nameExact, verTrim, canonEco}, ecoTrim)
+		putDeterministicEcoAnyA(idx.hostExactVerCanonEcoAnyAFold, baselineConvertNameVerEcoKey{nameNorm, verTrim, canonEco}, ecoTrim)
+		putDeterministicVerEco(idx.hostVerEcoExactByCanon, baselineConvertCanonPkgKey{nameExact, canonVer, archNorm, canonEco}, verTrim, ecoTrim)
+		putDeterministicVerEcoAnyA(idx.hostVerEcoExactByCanonAnyA, baselineConvertNameVerEcoKey{nameExact, canonVer, canonEco}, verTrim, ecoTrim)
+		putDeterministicVerEco(idx.hostVerEcoByCanon, baselineConvertCanonPkgKey{nameNorm, canonVer, archNorm, canonEco}, verTrim, ecoTrim)
+		putDeterministicVerEcoAnyA(idx.hostVerEcoByCanonAnyA, baselineConvertNameVerEcoKey{nameNorm, canonVer, canonEco}, verTrim, ecoTrim)
+
+		nvekExact := baselineConvertNameVerEcoKey{nameExact, canonVer, canonEco}
+		aue := idx.hostArchExactByNVE[nvekExact]
+		aue.add(pkg.Arch, true)
+		idx.hostArchExactByNVE[nvekExact] = aue
+		nvek := baselineConvertNameVerEcoKey{nameNorm, canonVer, canonEco}
+		au := idx.hostArchByNVE[nvek]
+		au.add(pkg.Arch, true)
+		idx.hostArchByNVE[nvek] = au
+
+		// Toxic service fallback host package index (exact-case first, folded fallback).
+		eaENV := idx.hostToxicPkgExactByNV[baselineConvertNameVerKey{nameExact, verTrim}]
+		eaENV.add(ecoTrim, pkg.Arch)
+		idx.hostToxicPkgExactByNV[baselineConvertNameVerKey{nameExact, verTrim}] = eaENV
+		eaENVA := idx.hostToxicPkgExactByNVA[baselineConvertNameVerArchKey{nameExact, verTrim, archNorm}]
+		eaENVA.add(ecoTrim, pkg.Arch)
+		idx.hostToxicPkgExactByNVA[baselineConvertNameVerArchKey{nameExact, verTrim, archNorm}] = eaENVA
+		eaEN := idx.hostToxicPkgExactByN[nameExact]
+		eaEN.add(ecoTrim, pkg.Arch)
+		idx.hostToxicPkgExactByN[nameExact] = eaEN
+
+		eaNV := idx.hostToxicPkgByNV[baselineConvertNameVerKey{nameNorm, verTrim}]
+		eaNV.add(ecoTrim, pkg.Arch)
+		idx.hostToxicPkgByNV[baselineConvertNameVerKey{nameNorm, verTrim}] = eaNV
+		eaNVA := idx.hostToxicPkgByNVA[baselineConvertNameVerArchKey{nameNorm, verTrim, archNorm}]
+		eaNVA.add(ecoTrim, pkg.Arch)
+		idx.hostToxicPkgByNVA[baselineConvertNameVerArchKey{nameNorm, verTrim, archNorm}] = eaNVA
+		eaN := idx.hostToxicPkgByN[nameNorm]
+		eaN.add(ecoTrim, pkg.Arch)
+		idx.hostToxicPkgByN[nameNorm] = eaN
+	}
+	for _, pkg := range facts.ContainerPackages {
+		nameExact := strings.TrimSpace(pkg.Name)
+		nameNorm := baselineNorm(pkg.Name)
+		verTrim := strings.TrimSpace(pkg.Version)
+		archNorm := baselineNorm(pkg.Arch)
+		ecoNorm := baselineNorm(pkg.Ecosystem)
+		cid := strings.ToLower(strings.TrimSpace(pkg.ContainerID))
+		cname := strings.ToLower(strings.TrimSpace(pkg.ContainerName))
+		scopes, nScopes := baselineContIndexScopes(cid, cname)
+		for _, scope := range scopes[:nScopes] {
+			ke := baselineConvertContPkgKey{scope, nameExact, verTrim, ecoNorm}
+			ue := idx.contArchExactByKey[ke]
+			ue.add(pkg.Arch, false)
+			idx.contArchExactByKey[ke] = ue
+			kn := baselineConvertContPkgKey{scope, nameNorm, verTrim, ecoNorm}
+			un := idx.contArchByKey[kn]
+			un.add(pkg.Arch, false)
+			idx.contArchByKey[kn] = un
+
+			eckNV := baselineConvertContPkgKey{scope, nameExact, verTrim, ""}
+			eea := idx.contToxicPkgExactByScopeNV[eckNV]
+			eea.add(pkg.Ecosystem, pkg.Arch)
+			idx.contToxicPkgExactByScopeNV[eckNV] = eea
+			eckN := baselineConvertContPkgKey{scope, nameExact, "", ""}
+			eeaN := idx.contToxicPkgExactByScopeNV[eckN]
+			eeaN.add(pkg.Ecosystem, pkg.Arch)
+			idx.contToxicPkgExactByScopeNV[eckN] = eeaN
+			eckNVA := baselineConvertCanonPkgKey{scope, nameExact, verTrim, archNorm}
+			eeaA := idx.contToxicPkgExactByScopeNVA[eckNVA]
+			eeaA.add(pkg.Ecosystem, pkg.Arch)
+			idx.contToxicPkgExactByScopeNVA[eckNVA] = eeaA
+
+			ckNV := baselineConvertContPkgKey{scope, nameNorm, verTrim, ""}
+			ea := idx.contToxicPkgByScopeNV[ckNV]
+			ea.add(pkg.Ecosystem, pkg.Arch)
+			idx.contToxicPkgByScopeNV[ckNV] = ea
+			ckN := baselineConvertContPkgKey{scope, nameNorm, "", ""}
+			eaN := idx.contToxicPkgByScopeNV[ckN]
+			eaN.add(pkg.Ecosystem, pkg.Arch)
+			idx.contToxicPkgByScopeNV[ckN] = eaN
+			ckNVA := baselineConvertCanonPkgKey{scope, nameNorm, verTrim, archNorm}
+			eaA := idx.contToxicPkgByScopeNVA[ckNVA]
+			eaA.add(pkg.Ecosystem, pkg.Arch)
+			idx.contToxicPkgByScopeNVA[ckNVA] = eaA
+		}
+	}
+	for _, other := range findings {
+		if other.RuleID != analyzer.RuleCVEPackage {
+			continue
+		}
+		pkgRaw := baselineEvidenceString(other.Evidence, "package")
+		pkgExact := strings.TrimSpace(pkgRaw)
+		pkgNorm := baselineNorm(pkgRaw)
+		if pkgNorm == "" {
+			continue
+		}
+		verTrim := strings.TrimSpace(baselineEvidenceString(other.Evidence, "version"))
+		otherEco := baselineEvidenceString(other.Evidence, "ecosystem")
+		if otherEco == "" {
+			otherEco = baselineEvidenceString(other.Evidence, "osv_ecosystem")
+		}
+		otherArch := baselineEvidenceString(other.Evidence, "arch")
+		otherID, otherName := idx.containerScopeForFinding(other)
+		if otherID != "" || otherName != "" {
+			if idx.cveToxicContByScopeNV == nil {
+				idx.cveToxicContExactByScopeNV = make(map[baselineConvertContPkgKey]baselineConvertEcoArch)
+				idx.cveToxicContExactByScopeN = make(map[baselineConvertNameVerKey]baselineConvertEcoArch)
+				idx.cveToxicContByScopeNV = make(map[baselineConvertContPkgKey]baselineConvertEcoArch)
+				idx.cveToxicContByScopeN = make(map[baselineConvertNameVerKey]baselineConvertEcoArch)
+			}
+			cid, cname := strings.ToLower(strings.TrimSpace(otherID)), strings.ToLower(strings.TrimSpace(otherName))
+			scopes, nScopes := baselineContIndexScopes(cid, cname)
+			for _, scope := range scopes[:nScopes] {
+				ekNV := baselineConvertContPkgKey{scope, pkgExact, verTrim, ""}
+				eea := idx.cveToxicContExactByScopeNV[ekNV]
+				eea.add(otherEco, otherArch)
+				idx.cveToxicContExactByScopeNV[ekNV] = eea
+				kNV := baselineConvertContPkgKey{scope, pkgNorm, verTrim, ""}
+				ea := idx.cveToxicContByScopeNV[kNV]
+				ea.add(otherEco, otherArch)
+				idx.cveToxicContByScopeNV[kNV] = ea
+				if verTrim != "" {
+					ekAny := baselineConvertNameVerKey{scope, pkgExact}
+					eeaAny := idx.cveToxicContExactByScopeN[ekAny]
+					eeaAny.add(otherEco, otherArch)
+					idx.cveToxicContExactByScopeN[ekAny] = eeaAny
+					kAny := baselineConvertNameVerKey{scope, pkgNorm}
+					eaAny := idx.cveToxicContByScopeN[kAny]
+					eaAny.add(otherEco, otherArch)
+					idx.cveToxicContByScopeN[kAny] = eaAny
+				}
+			}
+		} else {
+			if otherEco != "" {
+				otherEco = idx.effectiveHostPackageEcosystem(pkgRaw, verTrim, otherArch, otherEco)
+			}
+			if idx.cveToxicHostByNV == nil {
+				idx.cveToxicHostExactByNV = make(map[baselineConvertNameVerKey]baselineConvertEcoArch)
+				idx.cveToxicHostExactByN = make(map[string]baselineConvertEcoArch)
+				idx.cveToxicHostByNV = make(map[baselineConvertNameVerKey]baselineConvertEcoArch)
+				idx.cveToxicHostByN = make(map[string]baselineConvertEcoArch)
+			}
+			ekNV := baselineConvertNameVerKey{pkgExact, verTrim}
+			eea := idx.cveToxicHostExactByNV[ekNV]
+			eea.add(otherEco, otherArch)
+			idx.cveToxicHostExactByNV[ekNV] = eea
+			eeaAny := idx.cveToxicHostExactByN[pkgExact]
+			eeaAny.add(otherEco, otherArch)
+			idx.cveToxicHostExactByN[pkgExact] = eeaAny
+
+			kNV := baselineConvertNameVerKey{pkgNorm, verTrim}
+			ea := idx.cveToxicHostByNV[kNV]
+			ea.add(otherEco, otherArch)
+			idx.cveToxicHostByNV[kNV] = ea
+			eaAny := idx.cveToxicHostByN[pkgNorm]
+			eaAny.add(otherEco, otherArch)
+			idx.cveToxicHostByN[pkgNorm] = eaAny
+		}
+	}
+	return idx
+}
+
+func (idx *baselineConvertIndex) containerScopeForFinding(f models.Finding) (string, string) {
 	id, name := baselineFindingContainerID(f), baselineFindingContainerName(f)
 	if id != "" || name != "" {
 		return id, name
 	}
 	if f.RuleID == analyzer.RuleToxicPublicDocker || f.Category == models.CategoryDocker {
-		if f.Service != "" {
-			for _, c := range facts.Docker.Containers {
-				if strings.EqualFold(strings.TrimSpace(c.Name), strings.TrimSpace(f.Service)) || strings.EqualFold(strings.TrimSpace(c.ID), strings.TrimSpace(f.Service)) {
-					return strings.TrimSpace(c.ID), strings.TrimSpace(c.Name)
-				}
+		if svc := strings.ToLower(strings.TrimSpace(f.Service)); svc != "" {
+			if ref, ok := idx.dockerContainerByService[svc]; ok {
+				return ref.id, ref.name
 			}
 		}
 	}
 	return "", ""
 }
 
+func (idx *baselineConvertIndex) effectiveHostPackageEcosystem(name, version, arch, rawEco string) string {
+	_, eco := idx.effectiveHostPackageIdentity(name, version, arch, rawEco)
+	return eco
+}
+
+func (idx *baselineConvertIndex) effectiveHostPackageIdentity(name, version, arch, rawEco string) (string, string) {
+	rawEco = strings.TrimSpace(rawEco)
+	nameExact := strings.TrimSpace(name)
+	nameNorm := baselineNorm(name)
+	verTrim := strings.TrimSpace(version)
+	archNorm := baselineNorm(arch)
+	if rawEco == "" {
+		if archNorm != "" {
+			if eco := idx.hostEcoExactByNVA[baselineConvertNameVerArchKey{nameExact, verTrim, archNorm}].unique(); eco != "" {
+				return verTrim, eco
+			}
+			return verTrim, idx.hostEcoByNameVerAr[baselineConvertNameVerArchKey{nameNorm, verTrim, archNorm}].unique()
+		}
+		if eco := idx.hostEcoExactByNV[baselineConvertNameVerKey{nameExact, verTrim}].unique(); eco != "" {
+			return verTrim, eco
+		}
+		return verTrim, idx.hostEcoByNameVer[baselineConvertNameVerKey{nameNorm, verTrim}].unique()
+	}
+	ecoNorm := baselineNorm(rawEco)
+	canonEco := canonicalBaselineEco(rawEco)
+	canonVer := canonicalBaselineRPMVersion(verTrim, rawEco)
+	if archNorm != "" {
+		// Exhaust exact-name matches before case-folded fallbacks.
+		if eco, ok := idx.hostExactRawTuple[baselineConvertCanonPkgKey{nameExact, verTrim, archNorm, ecoNorm}]; ok {
+			return verTrim, eco
+		}
+		if eco, ok := idx.hostExactVerCanonEco[baselineConvertCanonPkgKey{nameExact, verTrim, archNorm, canonEco}]; ok {
+			return verTrim, eco
+		}
+		if ve, ok := idx.hostVerEcoExactByCanon[baselineConvertCanonPkgKey{nameExact, canonVer, archNorm, canonEco}]; ok {
+			return ve.ver, ve.eco
+		}
+		if eco, ok := idx.hostExactRawTupleFolded[baselineConvertCanonPkgKey{nameNorm, verTrim, archNorm, ecoNorm}]; ok {
+			return verTrim, eco
+		}
+		if eco, ok := idx.hostExactVerCanonEcoFolded[baselineConvertCanonPkgKey{nameNorm, verTrim, archNorm, canonEco}]; ok {
+			return verTrim, eco
+		}
+		if ve, ok := idx.hostVerEcoByCanon[baselineConvertCanonPkgKey{nameNorm, canonVer, archNorm, canonEco}]; ok {
+			return ve.ver, ve.eco
+		}
+	} else {
+		if eco, ok := idx.hostExactRawTupleAnyA[baselineConvertNameVerEcoKey{nameExact, verTrim, ecoNorm}]; ok {
+			return verTrim, eco
+		}
+		if eco, ok := idx.hostExactVerCanonEcoAnyA[baselineConvertNameVerEcoKey{nameExact, verTrim, canonEco}]; ok {
+			return verTrim, eco
+		}
+		if ve, ok := idx.hostVerEcoExactByCanonAnyA[baselineConvertNameVerEcoKey{nameExact, canonVer, canonEco}]; ok {
+			return ve.ver, ve.eco
+		}
+		if eco, ok := idx.hostExactRawTupleAnyAFolded[baselineConvertNameVerEcoKey{nameNorm, verTrim, ecoNorm}]; ok {
+			return verTrim, eco
+		}
+		if eco, ok := idx.hostExactVerCanonEcoAnyAFold[baselineConvertNameVerEcoKey{nameNorm, verTrim, canonEco}]; ok {
+			return verTrim, eco
+		}
+		if ve, ok := idx.hostVerEcoByCanonAnyA[baselineConvertNameVerEcoKey{nameNorm, canonVer, canonEco}]; ok {
+			return ve.ver, ve.eco
+		}
+	}
+	norm := analyzer.NormalizePackagesForOSV([]models.PackageInfo{{
+		Name: name, Version: version, Arch: arch, Ecosystem: rawEco,
+	}}, models.Host{Distro: idx.facts.Host.Distro, DistroVersion: idx.facts.Host.DistroVersion}, idx.facts)
+	if len(norm) == 1 && strings.TrimSpace(norm[0].Ecosystem) != "" {
+		return verTrim, strings.TrimSpace(norm[0].Ecosystem)
+	}
+	return verTrim, rawEco
+}
+
+func (idx *baselineConvertIndex) uniqueHostArch(name, version, eco string) string {
+	canonVer := canonicalBaselineRPMVersion(version, eco)
+	canonEco := canonicalBaselineEco(eco)
+	kExact := baselineConvertNameVerEcoKey{strings.TrimSpace(name), canonVer, canonEco}
+	if u, ok := idx.hostArchExactByNVE[kExact]; ok {
+		return u.unique()
+	}
+	return idx.hostArchByNVE[baselineConvertNameVerEcoKey{baselineNorm(name), canonVer, canonEco}].unique()
+}
+
+func (idx *baselineConvertIndex) uniqueContainerArch(containerID, containerName, name, version, eco string) string {
+	cid := strings.ToLower(strings.TrimSpace(containerID))
+	cname := strings.ToLower(strings.TrimSpace(containerName))
+	scopes, nScopes := baselineContQueryScopes(cid, cname)
+	if nScopes == 0 {
+		return ""
+	}
+	nameExact := strings.TrimSpace(name)
+	nameNorm := baselineNorm(name)
+	verTrim := strings.TrimSpace(version)
+	ecoNorm := baselineNorm(eco)
+	var exact baselineUniqueVal
+	for _, scope := range scopes[:nScopes] {
+		exact.merge(idx.contArchExactByKey[baselineConvertContPkgKey{scope, nameExact, verTrim, ecoNorm}])
+	}
+	if exact.seen {
+		return exact.unique()
+	}
+	var folded baselineUniqueVal
+	for _, scope := range scopes[:nScopes] {
+		folded.merge(idx.contArchByKey[baselineConvertContPkgKey{scope, nameNorm, verTrim, ecoNorm}])
+	}
+	return folded.unique()
+}
+
+func (idx *baselineConvertIndex) reconstructDockerProtocol(f models.ScanBaselineFinding) string {
+	cid := strings.ToLower(strings.TrimSpace(f.ContainerID))
+	cname := strings.ToLower(strings.TrimSpace(f.ContainerName))
+	scopes, nScopes := baselineContQueryScopes(cid, cname)
+	if nScopes == 0 {
+		return ""
+	}
+	var combined baselineUniqueVal
+	for _, scope := range scopes[:nScopes] {
+		combined.merge(idx.dockerProtoByKey[baselineDockerPortKey{scope, f.Port}])
+	}
+	return combined.unique()
+}
+
+func (idx *baselineConvertIndex) reconstructSSHProtocol(port int) string {
+	if idx.sshTCPPorts[port] {
+		return "tcp"
+	}
+	return ""
+}
+
+func (idx *baselineConvertIndex) reconstructToxicServiceIdentity(f models.ScanBaselineFinding) (string, string, bool) {
+	containerScoped := strings.TrimSpace(f.ContainerID) != "" || strings.TrimSpace(f.ContainerName) != ""
+	pkgExact := strings.TrimSpace(f.Package)
+	pkgNorm := baselineNorm(f.Package)
+	verTrim := strings.TrimSpace(f.Version)
+	archNorm := baselineNorm(f.Arch)
+	if containerScoped {
+		cid := strings.ToLower(strings.TrimSpace(f.ContainerID))
+		cname := strings.ToLower(strings.TrimSpace(f.ContainerName))
+		scopes, nScopes := baselineContQueryScopes(cid, cname)
+		if nScopes == 0 {
+			return "", "", false
+		}
+		lookupCont := func(
+			pkgKey string,
+			cveNV map[baselineConvertContPkgKey]baselineConvertEcoArch,
+			cveN map[baselineConvertNameVerKey]baselineConvertEcoArch,
+			invNV map[baselineConvertContPkgKey]baselineConvertEcoArch,
+			invNVA map[baselineConvertCanonPkgKey]baselineConvertEcoArch,
+		) (baselineConvertEcoArch, baselineConvertEcoArch) {
+			var cveEA, invEA baselineConvertEcoArch
+			for _, scope := range scopes[:nScopes] {
+				if verTrim != "" {
+					cveEA.merge(cveNV[baselineConvertContPkgKey{scope, pkgKey, verTrim, ""}])
+					cveEA.merge(cveNV[baselineConvertContPkgKey{scope, pkgKey, "", ""}])
+				} else {
+					cveEA.merge(cveN[baselineConvertNameVerKey{scope, pkgKey}])
+				}
+				if verTrim != "" && archNorm != "" {
+					invEA.merge(invNVA[baselineConvertCanonPkgKey{scope, pkgKey, verTrim, archNorm}])
+				} else if verTrim != "" {
+					invEA.merge(invNV[baselineConvertContPkgKey{scope, pkgKey, verTrim, ""}])
+				} else {
+					invEA.merge(invNV[baselineConvertContPkgKey{scope, pkgKey, "", ""}])
+				}
+			}
+			return cveEA, invEA
+		}
+		cveEA, invEA := lookupCont(pkgExact, idx.cveToxicContExactByScopeNV, idx.cveToxicContExactByScopeN, idx.contToxicPkgExactByScopeNV, idx.contToxicPkgExactByScopeNVA)
+		if !cveEA.seen() && !invEA.seen() {
+			cveEA, invEA = lookupCont(pkgNorm, idx.cveToxicContByScopeNV, idx.cveToxicContByScopeN, idx.contToxicPkgByScopeNV, idx.contToxicPkgByScopeNVA)
+		}
+		if eco, arch, ok := cveEA.resolve(f.Arch, false); ok {
+			return eco, arch, true
+		}
+		if cveEA.hasConflict() {
+			return "", "", false
+		}
+		return invEA.resolve(f.Arch, false)
+	}
+	lookupHost := func(
+		pkgKey string,
+		cveNV map[baselineConvertNameVerKey]baselineConvertEcoArch,
+		cveN map[string]baselineConvertEcoArch,
+		invNV map[baselineConvertNameVerKey]baselineConvertEcoArch,
+		invNVA map[baselineConvertNameVerArchKey]baselineConvertEcoArch,
+		invN map[string]baselineConvertEcoArch,
+	) (baselineConvertEcoArch, baselineConvertEcoArch) {
+		var cveEA, invEA baselineConvertEcoArch
+		if verTrim != "" {
+			cveEA.merge(cveNV[baselineConvertNameVerKey{pkgKey, verTrim}])
+			cveEA.merge(cveNV[baselineConvertNameVerKey{pkgKey, ""}])
+		} else {
+			cveEA.merge(cveN[pkgKey])
+		}
+		if verTrim != "" && archNorm != "" {
+			invEA.merge(invNVA[baselineConvertNameVerArchKey{pkgKey, verTrim, archNorm}])
+		} else if verTrim != "" {
+			invEA.merge(invNV[baselineConvertNameVerKey{pkgKey, verTrim}])
+		} else {
+			invEA.merge(invN[pkgKey])
+		}
+		return cveEA, invEA
+	}
+	cveEA, invEA := lookupHost(pkgExact, idx.cveToxicHostExactByNV, idx.cveToxicHostExactByN, idx.hostToxicPkgExactByNV, idx.hostToxicPkgExactByNVA, idx.hostToxicPkgExactByN)
+	if !cveEA.seen() && !invEA.seen() {
+		cveEA, invEA = lookupHost(pkgNorm, idx.cveToxicHostByNV, idx.cveToxicHostByN, idx.hostToxicPkgByNV, idx.hostToxicPkgByNVA, idx.hostToxicPkgByN)
+	}
+	if eco, arch, ok := cveEA.resolve(f.Arch, true); ok {
+		return eco, arch, true
+	}
+	if cveEA.hasConflict() {
+		return "", "", false
+	}
+	return invEA.resolve(f.Arch, true)
+}
+
 func convertScanBaselineFindings(facts models.SnapshotFacts, findings []models.Finding) ([]models.ScanBaselineFinding, string) {
+	convIdx := newBaselineConvertIndex(facts, findings)
 	out := make([]models.ScanBaselineFinding, 0, len(findings))
 	issue := ""
 	for _, finding := range findings {
 		if finding.Status == models.FindingStatusSuppressed || finding.Status == models.FindingStatusResolved {
 			continue
+		}
+		findingEco := baselineEvidenceString(finding.Evidence, "ecosystem")
+		if findingEco == "" {
+			findingEco = baselineEvidenceString(finding.Evidence, "osv_ecosystem")
 		}
 		bf := models.ScanBaselineFinding{
 			Fingerprint:     strings.TrimSpace(finding.Fingerprint),
@@ -1695,7 +3061,7 @@ func convertScanBaselineFindings(facts models.SnapshotFacts, findings []models.F
 			Package:         baselineEvidenceString(finding.Evidence, "package"),
 			Version:         baselineEvidenceString(finding.Evidence, "version"),
 			Arch:            baselineEvidenceString(finding.Evidence, "arch"),
-			Ecosystem:       baselineEvidenceString(finding.Evidence, "ecosystem"),
+			Ecosystem:       findingEco,
 			Target:          baselineEvidenceString(finding.Evidence, "target"),
 			Port:            finding.Port,
 			Protocol:        baselineNormalizeProtocol(baselineEvidenceString(finding.Evidence, "protocol")),
@@ -1704,7 +3070,7 @@ func convertScanBaselineFindings(facts models.SnapshotFacts, findings []models.F
 			Exposed:         baselineEvidenceBoolPtr(finding.Evidence, "exposed"),
 			CVEIDs:          append([]string(nil), finding.CVEIDs...),
 		}
-		bf.ContainerID, bf.ContainerName = baselineContainerScopeForFinding(finding, facts)
+		bf.ContainerID, bf.ContainerName = convIdx.containerScopeForFinding(finding)
 		bf.ContainerImage = baselineFindingContainerImage(finding)
 		if bf.Target == "" && bf.Category == models.CategoryTLS {
 			bf.Target = bf.Service
@@ -1721,14 +3087,14 @@ func convertScanBaselineFindings(facts models.SnapshotFacts, findings []models.F
 			bf.CVEIDs[i] = strings.TrimSpace(bf.CVEIDs[i])
 		}
 		if bf.RuleID == analyzer.RuleToxicPublicDocker && bf.Protocol == "" {
-			bf.Protocol = baselineReconstructDockerProtocol(facts, bf)
+			bf.Protocol = convIdx.reconstructDockerProtocol(bf)
 		}
 		if bf.RuleID == analyzer.RuleToxicPublicSSH && bf.Protocol == "" {
-			bf.Protocol = baselineReconstructSSHProtocol(facts, bf.Port)
+			bf.Protocol = convIdx.reconstructSSHProtocol(bf.Port)
 		}
 		if isBaselineCVEFinding(bf) && strings.TrimSpace(bf.ContainerID) == "" && strings.TrimSpace(bf.ContainerName) == "" {
 			if strings.TrimSpace(bf.Ecosystem) != "" || bf.RuleID != analyzer.RuleToxicPublicService {
-				bf.Ecosystem = effectiveHostPackageEcosystem(facts, bf.Package, bf.Version, bf.Arch, bf.Ecosystem)
+				bf.Version, bf.Ecosystem = convIdx.effectiveHostPackageIdentity(bf.Package, bf.Version, bf.Arch, bf.Ecosystem)
 			}
 		}
 		if isBaselineCVEFinding(bf) && strings.TrimSpace(bf.Version) == "" {
@@ -1738,25 +3104,28 @@ func convertScanBaselineFindings(facts models.SnapshotFacts, findings []models.F
 		}
 		if bf.RuleID == analyzer.RuleToxicPublicService {
 			if strings.TrimSpace(bf.Version) != "" && strings.TrimSpace(bf.Ecosystem) == "" {
-				eco, arch, ok := reconstructToxicServicePackageIdentity(facts, findings, bf)
+				eco, arch, ok := convIdx.reconstructToxicServiceIdentity(bf)
 				if !ok {
 					if issue == "" {
 						issue = "ambiguous_inventory_match"
 					}
 				} else {
-					bf.Ecosystem = eco
 					if strings.TrimSpace(bf.Arch) == "" {
 						bf.Arch = arch
 					}
+					if strings.TrimSpace(bf.ContainerID) == "" && strings.TrimSpace(bf.ContainerName) == "" {
+						bf.Version, eco = convIdx.effectiveHostPackageIdentity(bf.Package, bf.Version, bf.Arch, eco)
+					}
+					bf.Ecosystem = eco
 				}
 			}
 		}
 		if (bf.Category == models.CategoryCVE || bf.RuleID == analyzer.RuleCVEPackage || bf.RuleID == analyzer.RuleToxicPublicService) && strings.TrimSpace(bf.Arch) == "" {
 			if strings.TrimSpace(bf.ContainerID) != "" || strings.TrimSpace(bf.ContainerName) != "" {
-				if arch := uniqueMatchingContainerPackageArch(facts.ContainerPackages, bf.ContainerID, bf.ContainerName, bf.Package, bf.Version, bf.Ecosystem); arch != "" {
+				if arch := convIdx.uniqueContainerArch(bf.ContainerID, bf.ContainerName, bf.Package, bf.Version, bf.Ecosystem); arch != "" {
 					bf.Arch = arch
 				}
-			} else if arch := uniqueMatchingHostPackageArch(facts.Packages, bf.Package, bf.Version, bf.Ecosystem); arch != "" {
+			} else if arch := convIdx.uniqueHostArch(bf.Package, bf.Version, bf.Ecosystem); arch != "" {
 				bf.Arch = arch
 			}
 		}
@@ -1774,203 +3143,22 @@ func convertScanBaselineFindings(facts models.SnapshotFacts, findings []models.F
 	return out, issue
 }
 
-func uniqueMatchingHostPackageArch(pkgs []models.PackageInfo, name, version, eco string) string {
-	arch := ""
-	for _, pkg := range pkgs {
-		if baselineNorm(pkg.Name) != baselineNorm(name) || baselineNorm(pkg.Version) != baselineNorm(version) || baselineNorm(pkg.Ecosystem) != baselineNorm(eco) {
-			continue
-		}
-		trimmed := strings.TrimSpace(pkg.Arch)
-		if trimmed == "" {
-			continue
-		}
-		if arch != "" && !strings.EqualFold(arch, trimmed) {
-			return ""
-		}
-		arch = trimmed
-	}
-	return arch
-}
-
-func uniqueMatchingContainerPackageArch(pkgs []models.ContainerPackageInfo, containerID, containerName, name, version, eco string) string {
-	arch := ""
-	for _, pkg := range pkgs {
-		if !baselineContainerScopeMatch(containerID, containerName, pkg.ContainerID, pkg.ContainerName) ||
-			baselineNorm(pkg.Name) != baselineNorm(name) || baselineNorm(pkg.Version) != baselineNorm(version) || baselineNorm(pkg.Ecosystem) != baselineNorm(eco) {
-			continue
-		}
-		trimmed := strings.TrimSpace(pkg.Arch)
-		if trimmed == "" {
-			continue
-		}
-		if arch != "" && !strings.EqualFold(arch, trimmed) {
-			return ""
-		}
-		arch = trimmed
-	}
-	return arch
-}
-
-func baselineReconstructDockerProtocol(facts models.SnapshotFacts, f models.ScanBaselineFinding) string {
-	protocols := make(map[string]struct{})
-	for _, socket := range facts.Ports {
-		if socket.Port != f.Port {
-			continue
-		}
-		if !baselineSocketOwnedByFinding(socket, f.ContainerID, f.ContainerName) {
-			continue
-		}
-		if proto := baselineNormalizeProtocol(socket.Protocol); proto != "" {
-			protocols[proto] = struct{}{}
-		}
-	}
-	if len(protocols) == 1 {
-		for proto := range protocols {
-			return proto
-		}
-	}
-	return ""
-}
-
-func baselineReconstructSSHProtocol(facts models.SnapshotFacts, port int) string {
-	for _, socket := range facts.Ports {
-		if socket.Port == port && strings.EqualFold(strings.TrimSpace(socket.Protocol), "tcp") {
-			return "tcp"
-		}
-	}
-	return ""
-}
-
-func baselineSocketOwnedByFinding(socket models.ListeningSocket, containerID, containerName string) bool {
-	socketID, socketName := strings.TrimSpace(socket.ContainerID), strings.TrimSpace(socket.ContainerName)
-	containerID, containerName = strings.TrimSpace(containerID), strings.TrimSpace(containerName)
-	matched := false
-	if socketID != "" && containerID != "" {
-		if !strings.EqualFold(socketID, containerID) {
-			return false
-		}
-		matched = true
-	}
-	if socketName != "" && containerName != "" {
-		if !strings.EqualFold(socketName, containerName) {
-			return false
-		}
-		matched = true
-	}
-	return matched
-}
-
-func reconstructToxicServicePackageIdentity(facts models.SnapshotFacts, findings []models.Finding, f models.ScanBaselineFinding) (string, string, bool) {
-	containerScoped := strings.TrimSpace(f.ContainerID) != "" || strings.TrimSpace(f.ContainerName) != ""
-	ecosystems := make(map[string]string)
-	arches := make(map[string]string)
-	addCandidate := func(eco, arch string) {
-		eco, arch = strings.TrimSpace(eco), strings.TrimSpace(arch)
-		if eco == "" {
-			return
-		}
-		key := strings.ToLower(eco)
-		if _, ok := ecosystems[key]; !ok {
-			ecosystems[key] = eco
-		}
-		if arch != "" {
-			if _, ok := arches[strings.ToLower(arch)]; !ok {
-				arches[strings.ToLower(arch)] = arch
-			}
-		}
-	}
-	for _, other := range findings {
-		if other.RuleID != analyzer.RuleCVEPackage {
-			continue
-		}
-		otherID, otherName := baselineContainerScopeForFinding(other, facts)
-		if containerScoped {
-			if (otherID == "" && otherName == "") || !baselineContainerScopeMatch(f.ContainerID, f.ContainerName, otherID, otherName) {
-				continue
-			}
-		} else if otherID != "" || otherName != "" {
-			continue
-		}
-		pkg := baselineEvidenceString(other.Evidence, "package")
-		if !strings.EqualFold(strings.TrimSpace(pkg), strings.TrimSpace(f.Package)) {
-			continue
-		}
-		ver := baselineEvidenceString(other.Evidence, "version")
-		if strings.TrimSpace(f.Version) != "" && strings.TrimSpace(ver) != "" && !strings.EqualFold(ver, f.Version) {
-			continue
-		}
-		otherEco := baselineEvidenceString(other.Evidence, "ecosystem")
-		otherArch := baselineEvidenceString(other.Evidence, "arch")
-		if !containerScoped && otherEco != "" {
-			otherEco = effectiveHostPackageEcosystem(facts, pkg, ver, otherArch, otherEco)
-		}
-		addCandidate(otherEco, otherArch)
-	}
-	if len(ecosystems) == 1 && (strings.TrimSpace(f.Arch) != "" || len(arches) <= 1) {
-		var eco, arch string
-		for _, v := range ecosystems {
-			eco = v
-		}
-		for _, v := range arches {
-			arch = v
-		}
-		return eco, arch, true
-	}
-	if len(ecosystems) > 1 {
-		return "", "", false
-	}
-	ecosystems = make(map[string]string)
-	arches = make(map[string]string)
-	if containerScoped {
-		for _, pkg := range facts.ContainerPackages {
-			if !baselineContainerScopeMatch(f.ContainerID, f.ContainerName, pkg.ContainerID, pkg.ContainerName) {
-				continue
-			}
-			if !strings.EqualFold(strings.TrimSpace(pkg.Name), strings.TrimSpace(f.Package)) ||
-				(strings.TrimSpace(f.Version) != "" && !strings.EqualFold(strings.TrimSpace(pkg.Version), strings.TrimSpace(f.Version))) ||
-				(strings.TrimSpace(f.Arch) != "" && !strings.EqualFold(strings.TrimSpace(pkg.Arch), strings.TrimSpace(f.Arch))) {
-				continue
-			}
-			addCandidate(pkg.Ecosystem, pkg.Arch)
-		}
-	} else {
-		for _, pkg := range facts.Packages {
-			if !strings.EqualFold(strings.TrimSpace(pkg.Name), strings.TrimSpace(f.Package)) ||
-				(strings.TrimSpace(f.Version) != "" && !strings.EqualFold(strings.TrimSpace(pkg.Version), strings.TrimSpace(f.Version))) ||
-				(strings.TrimSpace(f.Arch) != "" && !strings.EqualFold(strings.TrimSpace(pkg.Arch), strings.TrimSpace(f.Arch))) {
-				continue
-			}
-			addCandidate(pkg.Ecosystem, pkg.Arch)
-		}
-	}
-	if len(ecosystems) != 1 || len(arches) > 1 {
-		return "", "", false
-	}
-	var eco, arch string
-	for _, v := range ecosystems {
-		eco = v
-	}
-	for _, v := range arches {
-		arch = v
-	}
-	return eco, arch, true
-}
-
 type scanBaselineBuildInput struct {
-	Now              time.Time
-	Mode             string
-	HostID           string
-	ObservedHostname string
-	MachineIDRaw     string
-	SSHTarget        string
-	SSHPort          int
-	Facts            models.SnapshotFacts
-	Findings         []models.Finding
-	Policy           models.Policy
-	Advisory         baselineAdvisoryEvaluation
-	Bundle           *analyzer.OfflineBundle
-	SourceNames      []string
-	LiveOSV          bool
+	Now               time.Time
+	Mode              string
+	HostID            string
+	ObservedHostname  string
+	MachineIDRaw      string
+	SSHTarget         string
+	SSHPort           int
+	Facts             models.SnapshotFacts
+	Findings          []models.Finding
+	Policy            models.Policy
+	Advisory          baselineAdvisoryEvaluation
+	Bundle            *analyzer.OfflineBundle
+	SourceNames       []string
+	LiveOSV           bool
+	AnalysisOSVFailed bool
 }
 
 type scanBaselineBuildResult struct {
@@ -1978,48 +3166,84 @@ type scanBaselineBuildResult struct {
 	IssueReason string
 }
 
-func effectiveHostPackageEcosystem(facts models.SnapshotFacts, name, version, arch, rawEco string) string {
-	rawEco = strings.TrimSpace(rawEco)
-	if rawEco == "" {
-		matched := ""
-		for _, pkg := range facts.Packages {
-			if baselineNorm(pkg.Name) != baselineNorm(name) || baselineNorm(pkg.Version) != baselineNorm(version) {
-				continue
-			}
-			if strings.TrimSpace(arch) != "" && baselineNorm(pkg.Arch) != baselineNorm(arch) {
-				continue
-			}
-			eco := strings.TrimSpace(pkg.Ecosystem)
-			if eco == "" {
-				continue
-			}
-			if matched != "" && !strings.EqualFold(matched, eco) {
-				return ""
-			}
-			matched = eco
-		}
-		return matched
-	}
-	for _, pkg := range facts.Packages {
-		if baselinePackageIdentityEqual(pkg.Name, pkg.Version, pkg.Arch, pkg.Ecosystem, name, version, arch, rawEco) {
-			return strings.TrimSpace(pkg.Ecosystem)
-		}
-	}
-	norm := analyzer.OSVPackagesForHost([]models.PackageInfo{{
-		Name: name, Version: version, Arch: arch, Ecosystem: rawEco,
-	}}, models.Host{Distro: facts.Host.Distro, DistroVersion: facts.Host.DistroVersion}, facts)
-	if len(norm) == 1 && strings.TrimSpace(norm[0].Ecosystem) != "" {
-		return strings.TrimSpace(norm[0].Ecosystem)
-	}
-	return rawEco
-}
-
 func buildScanBaseline(in scanBaselineBuildInput) scanBaselineBuildResult {
 	effectiveFacts := in.Facts
+	hostMeta := models.Host{Distro: in.Facts.Host.Distro, DistroVersion: in.Facts.Host.DistroVersion}
+	unqueriedHostPackages := false
+	queryKeyCollision := false
+	var kernelSourceAlias map[string]models.PackageInfo
 	if len(in.Facts.Packages) > 0 {
-		effectiveFacts.Packages = analyzer.OSVPackagesForHost(in.Facts.Packages, models.Host{
-			Distro: in.Facts.Host.Distro, DistroVersion: in.Facts.Host.DistroVersion,
-		}, in.Facts)
+		queryPkgs, kernelAssessment, aliases := analyzer.OSVPackagesForHostWithOptions(in.Facts.Packages, hostMeta, in.Facts, in.Now, nil)
+		kernelSourceAlias = aliases
+		queryKeyCollision = analyzer.HasPackageKeyTupleCollision(queryPkgs)
+		effectiveFacts.Packages = append([]models.PackageInfo(nil), analyzer.NormalizePackagesForOSV(in.Facts.Packages, hostMeta, in.Facts)...)
+		for i, pkg := range effectiveFacts.Packages {
+			if strings.TrimSpace(pkg.Ecosystem) == "" {
+				effectiveFacts.Packages[i].Ecosystem = baselineOSVEcosystem(pkg)
+			}
+		}
+		type exactPkgKey struct{ name, version, arch, eco string }
+		exactKey := func(pkg models.PackageInfo) exactPkgKey {
+			eco := baselineOSVEcosystem(pkg)
+			return exactPkgKey{
+				name:    strings.TrimSpace(pkg.Name),
+				version: canonicalBaselineRPMVersion(pkg.Version, eco),
+				arch:    baselineNorm(pkg.Arch),
+				eco:     strings.ToLower(eco),
+			}
+		}
+		if kernelAssessment.RunningPackage != nil &&
+			(kernelAssessment.RebootObservation.State == models.ObservationStatePresent ||
+				kernelAssessment.RebootObservation.State == models.ObservationStateAbsent) {
+			normRun := analyzer.NormalizePackagesForOSV([]models.PackageInfo{*kernelAssessment.RunningPackage}, hostMeta, in.Facts)[0]
+			if strings.TrimSpace(normRun.Ecosystem) == "" {
+				normRun.Ecosystem = baselineOSVEcosystem(normRun)
+			}
+			runKey := exactKey(normRun)
+			foundRun := false
+			for i, pkg := range effectiveFacts.Packages {
+				if exactKey(pkg) == runKey {
+					effectiveFacts.Packages[i] = normRun
+					foundRun = true
+					break
+				}
+			}
+			if !foundRun {
+				effectiveFacts.Packages = append(append([]models.PackageInfo(nil), effectiveFacts.Packages...), normRun)
+			}
+		}
+		queriedSet := make(map[exactPkgKey]struct{}, len(queryPkgs))
+		for _, q := range queryPkgs {
+			if strings.TrimSpace(q.Name) == "" {
+				continue
+			}
+			queriedSet[exactKey(q)] = struct{}{}
+		}
+		for _, pkg := range effectiveFacts.Packages {
+			if strings.TrimSpace(pkg.Name) == "" {
+				continue
+			}
+			if _, ok := queriedSet[exactKey(pkg)]; !ok {
+				unqueriedHostPackages = true
+				break
+			}
+			if kernelposture.IsKernelImagePackage(pkg) && analyzer.OSVQueryEligible(pkg) {
+				if src := strings.TrimSpace(pkg.Source); src != "" && !strings.EqualFold(src, pkg.Name) {
+					srcPkg := pkg
+					srcPkg.Name = src
+					if analyzer.OSVQueryEligible(srcPkg) {
+						aliasTarget, ok := kernelSourceAlias[srcPkg.Name+"@"+srcPkg.Version]
+						if !ok {
+							aliasTarget, ok = kernelSourceAlias[srcPkg.Name+"@"+canonicalBaselineRPMVersion(srcPkg.Version, baselineOSVEcosystem(srcPkg))]
+						}
+						if !ok || exactKey(aliasTarget) != exactKey(pkg) {
+							unqueriedHostPackages = true
+							break
+						}
+					}
+				}
+			}
+		}
 	}
 	observed := strings.TrimSpace(in.ObservedHostname)
 	if !validObservedHostname(observed) {
@@ -2116,8 +3340,9 @@ func buildScanBaseline(in scanBaselineBuildInput) scanBaselineBuildResult {
 
 	coverage := make(map[string]models.ScanBaselineCollector, len(in.Facts.CollectorReports))
 	for name, rep := range in.Facts.CollectorReports {
+		status := strings.ToLower(strings.TrimSpace(rep.Status))
 		col := models.ScanBaselineCollector{
-			Status: strings.ToLower(strings.TrimSpace(rep.Status)), Authoritative: rep.Authoritative,
+			Status: status, Authoritative: in.Facts.CollectorAuthoritativeAt(name, in.Now),
 			Truncated: rep.Truncated, CoverageVersion: rep.CoverageVersion,
 		}
 		if !rep.StartedAt.IsZero() {
@@ -2137,7 +3362,9 @@ func buildScanBaseline(in scanBaselineBuildInput) scanBaselineBuildResult {
 
 	findings, issue := convertScanBaselineFindings(effectiveFacts, in.Findings)
 	advisory := buildScanBaselineAdvisoryHistory(effectiveFacts, in.Policy, in.Advisory, baselineAdvisoryConfig{
-		Bundle: in.Bundle, SourceNames: in.SourceNames, LiveOSV: in.LiveOSV,
+		Bundle: in.Bundle, SourceNames: in.SourceNames, LiveOSV: in.LiveOSV, Now: in.Now,
+		UnqueriedHostPackages: unqueriedHostPackages, KernelSourceAlias: kernelSourceAlias,
+		AnalysisOSVFailed: in.AnalysisOSVFailed, QueryKeyCollision: queryKeyCollision,
 	})
 	baseline := models.ScanBaseline{
 		SchemaVersion:     models.ScanBaselineSchemaVersion,
@@ -2229,24 +3456,41 @@ type baselineOSVRecorder struct {
 	bundle  *analyzer.OfflineBundle
 	liveOSV bool
 
-	mu     sync.Mutex
-	called bool
-	report analyzer.OSVBatchReport
-	out    map[string][]analyzer.Vulnerability
-	err    error
+	mu             sync.Mutex
+	called         bool
+	coarseFallback bool
+	report         analyzer.OSVBatchReport
+	out            map[string][]analyzer.Vulnerability
+	err            error
 }
 
 func newBaselineOSVRecorder(inner analyzer.OSVQuerier, bundle *analyzer.OfflineBundle, liveOSV bool) *baselineOSVRecorder {
 	return &baselineOSVRecorder{inner: inner, bundle: bundle, liveOSV: liveOSV}
 }
 
+func (r *baselineOSVRecorder) CanEvaluateQueries() bool {
+	if r == nil || r.inner == nil {
+		return false
+	}
+	if checker, ok := r.inner.(analyzer.OSVCapabilityChecker); ok {
+		return checker.CanEvaluateQueries()
+	}
+	return true
+}
+
 func (r *baselineOSVRecorder) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	out, _, err := r.QueryBatchReport(ctx, pkgs)
+	return out, err
+}
+
+func (r *baselineOSVRecorder) QueryBatchReport(ctx context.Context, pkgs []models.PackageInfo) (map[string][]analyzer.Vulnerability, analyzer.OSVBatchReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var out map[string][]analyzer.Vulnerability
 	var report analyzer.OSVBatchReport
 	var err error
+	coarseFallback := false
 	if r.inner == nil {
 		out = map[string][]analyzer.Vulnerability{}
 	} else if reporter, ok := r.inner.(analyzer.OSVBatchReporter); ok {
@@ -2260,20 +3504,37 @@ func (r *baselineOSVRecorder) QueryBatch(ctx context.Context, pkgs []models.Pack
 				report.BundleErr = err
 			}
 		}
+	} else if bundle, ok := r.inner.(*analyzer.OfflineBundle); ok {
+		out, report, err = bundle.QueryBatchOSVReport(ctx, pkgs)
+		if err != nil && report.BundleErr == nil && !report.BundleExpired {
+			report.BundleErr = err
+		}
 	} else {
-		out, err = r.inner.QueryBatch(ctx, pkgs)
+		coarseFallback = true
+		eligiblePkgs := make([]models.PackageInfo, 0, len(pkgs))
+		for _, pkg := range pkgs {
+			if analyzer.OSVQueryEligible(pkg) {
+				eligiblePkgs = append(eligiblePkgs, pkg)
+			}
+		}
+		out, err = r.inner.QueryBatch(ctx, eligiblePkgs)
 		report, out, err = r.fallbackReport(ctx, pkgs, out, err)
 	}
 	if out == nil {
 		out = map[string][]analyzer.Vulnerability{}
 	}
+	recordedOut := make(map[string][]analyzer.Vulnerability, len(out))
+	for key, vulns := range out {
+		recordedOut[key] = baselineCloneVulns(vulns)
+	}
 	r.mu.Lock()
 	r.called = true
+	r.coarseFallback = coarseFallback
 	r.report = report
-	r.out = out
+	r.out = recordedOut
 	r.err = err
 	r.mu.Unlock()
-	return out, err
+	return out, report, err
 }
 
 func (r *baselineOSVRecorder) evaluation() baselineAdvisoryEvaluation {
@@ -2283,12 +3544,21 @@ func (r *baselineOSVRecorder) evaluation() baselineAdvisoryEvaluation {
 	for key, vulns := range r.out {
 		out[key] = baselineCloneVulns(vulns)
 	}
-	return baselineAdvisoryEvaluation{Called: r.called, Report: r.report, Out: out, Err: r.err}
+	return baselineAdvisoryEvaluation{Called: r.called, CoarseFallback: r.coarseFallback, Report: r.report, Out: out, Err: r.err}
 }
 
 func (r *baselineOSVRecorder) fallbackReport(ctx context.Context, pkgs []models.PackageInfo, innerOut map[string][]analyzer.Vulnerability, innerErr error) (analyzer.OSVBatchReport, map[string][]analyzer.Vulnerability, error) {
+	eligibleKeys := make(map[string]struct{}, len(pkgs))
+	for _, pkg := range pkgs {
+		if analyzer.OSVQueryEligible(pkg) {
+			eligibleKeys[pkg.Name+"@"+pkg.Version] = struct{}{}
+		}
+	}
 	out := make(map[string][]analyzer.Vulnerability, len(innerOut))
 	for key, vulns := range innerOut {
+		if _, ok := eligibleKeys[key]; !ok {
+			continue
+		}
 		out[key] = baselineCloneVulns(vulns)
 	}
 	report := analyzer.OSVBatchReport{
@@ -2308,9 +3578,38 @@ func (r *baselineOSVRecorder) fallbackReport(ctx context.Context, pkgs []models.
 			report.FilteredPackageCount++
 		}
 	}
+	collidingEcoKeys := make(map[string]bool)
+	{
+		type ecoTag struct {
+			eco        string
+			thirdParty bool
+		}
+		seenKeyEco := make(map[string]ecoTag, len(pkgs))
+		for _, pkg := range pkgs {
+			if !analyzer.OSVQueryEligible(pkg) {
+				continue
+			}
+			key := pkg.Name + "@" + pkg.Version
+			tag := ecoTag{
+				eco:        strings.ToLower(baselineOSVEcosystem(pkg)),
+				thirdParty: models.IsThirdPartyDebPackage(pkg),
+			}
+			if prev, ok := seenKeyEco[key]; ok && prev != tag {
+				collidingEcoKeys[key] = true
+			} else if !ok {
+				seenKeyEco[key] = tag
+			}
+		}
+	}
+	if len(collidingEcoKeys) > 0 {
+		report.PackageKeyCollision = true
+	}
 	outcomeIndex := make(map[string]int)
 	for _, pkg := range pkgs {
-		if strings.TrimSpace(pkg.Name) == "" {
+		if !analyzer.OSVQueryEligible(pkg) {
+			continue
+		}
+		if collidingEcoKeys[pkg.Name+"@"+pkg.Version] {
 			continue
 		}
 		eco := baselineOSVEcosystem(pkg)
@@ -2325,12 +3624,31 @@ func (r *baselineOSVRecorder) fallbackReport(ctx context.Context, pkgs []models.
 		})
 		outcomeIndex[tuple] = len(report.PerPackage) - 1
 	}
+	if r.liveOSV && len(collidingEcoKeys) > 0 {
+		report.CoarseCollisionDiscarded = true
+	}
 	finalErr := innerErr
 	if r.bundle != nil {
 		report.BundleEvaluated = true
-		bundleOut, bundleOutcomes, collision, bundleErr := r.bundle.QueryBatchReport(ctx, pkgs)
-		if collision {
+		bundleOut, bundleReport, bundleErr := r.bundle.QueryBatchOSVReport(ctx, pkgs)
+		if bundleReport.PackageKeyCollision {
 			report.PackageKeyCollision = true
+		}
+		if len(bundleReport.IncompleteKeys) > 0 {
+			if report.IncompleteKeys == nil {
+				report.IncompleteKeys = make(map[string]bool, len(bundleReport.IncompleteKeys))
+			}
+			for k := range bundleReport.IncompleteKeys {
+				report.IncompleteKeys[k] = true
+			}
+		}
+		if len(bundleReport.ComparatorIncompleteKeys) > 0 {
+			if report.ComparatorIncompleteKeys == nil {
+				report.ComparatorIncompleteKeys = make(map[string]bool, len(bundleReport.ComparatorIncompleteKeys))
+			}
+			for k := range bundleReport.ComparatorIncompleteKeys {
+				report.ComparatorIncompleteKeys[k] = true
+			}
 		}
 		if bundleErr != nil {
 			report.BundleErr = bundleErr
@@ -2338,7 +3656,7 @@ func (r *baselineOSVRecorder) fallbackReport(ctx context.Context, pkgs []models.
 				finalErr = bundleErr
 			}
 		} else {
-			for _, outcome := range bundleOutcomes {
+			for _, outcome := range bundleReport.PerPackage {
 				tuple := strings.ToLower(outcome.Ecosystem) + "\x00" + outcome.Name + "\x00" + outcome.Version + "\x00" + baselineNorm(outcome.Arch)
 				if idx, ok := outcomeIndex[tuple]; ok {
 					report.PerPackage[idx].Vulns = baselineMergeVulns(report.PerPackage[idx].Vulns, outcome.Vulns)
@@ -2554,108 +3872,736 @@ func baselineIdentityVerified(b models.ScanBaselineHostBinding) bool {
 	return baselineIdentitySourceVerified(b) && b.HostFingerprint == computeHostFingerprint(b)
 }
 
+type baselineCVEPkgBucketKey struct{ pkg, ver string }
+
+type baselineFindingArchCacheKey struct {
+	fp, ruleID, pkg, ver, arch, eco, cves string
+}
+
+func baselineFindingArchKey(f models.ScanBaselineFinding) baselineFindingArchCacheKey {
+	return baselineFindingArchCacheKey{
+		fp:     f.Fingerprint,
+		ruleID: f.RuleID,
+		pkg:    f.Package,
+		ver:    f.Version,
+		arch:   f.Arch,
+		eco:    f.Ecosystem,
+		cves:   strings.Join(f.CVEIDs, "\x00"),
+	}
+}
+
 type baselineClassificationContext struct {
-	base          models.ScanBaseline
-	curr          models.ScanBaseline
-	baseFindings  map[string]models.ScanBaselineFinding
-	improvedSet   map[string]struct{}
-	baseOffline   *models.ScanBaselineAdvisorySource
-	hasOffline    bool
-	baseDigest    string
-	currDigest    string
-	offlineOnly   bool
-	currentBundle *analyzer.OfflineBundle
+	base                 models.ScanBaseline
+	curr                 models.ScanBaseline
+	baseFindingsByFP     map[string][]models.ScanBaselineFinding
+	baseCVEByPkgVer      map[baselineCVEPkgBucketKey][]models.ScanBaselineFinding
+	baseAllCVEByPkgVer   map[baselineCVEPkgBucketKey][]models.ScanBaselineFinding
+	baseHostPkgByNameVer map[baselineCVEPkgBucketKey][]models.ScanBaselinePackage
+	currHostPkgByNameVer map[baselineCVEPkgBucketKey][]models.ScanBaselinePackage
+	currHostPkgByName    map[string][]models.ScanBaselinePackage
+	baseContPkgByNameVer map[baselineCVEPkgBucketKey][]models.ScanBaselineContainerPackage
+	baseKnownAdvByPkgVer map[baselineCVEPkgBucketKey][]models.ScanBaselineAdvisoryRecord
+	currKnownAdvByPkgVer map[baselineCVEPkgBucketKey][]models.ScanBaselineAdvisoryRecord
+	baseFindingArches    map[baselineFindingArchCacheKey]map[string]struct{}
+	currFindingArches    map[baselineFindingArchCacheKey]map[string]struct{}
+	improvedSet          map[string]struct{}
+	baseOffline          *models.ScanBaselineAdvisorySource
+	hasOffline           bool
+	baseDigest           string
+	currDigest           string
+	offlineOnly          bool
+	currentBundle        *analyzer.OfflineBundle
+	bundleMetaLoaded     bool
+	bundleMeta           offlineBundleMetadata
+	bundleCorpusLoaded   bool
+	bundleCorpus         map[string]struct{}
+	bundleCorpusReason   string
 }
 
-func baselineFindingPackageScopeMatches(a, b models.ScanBaselineFinding) bool {
-	return baselineContainerScopeMatch(a.ContainerID, a.ContainerName, b.ContainerID, b.ContainerName) &&
-		baselinePackageIdentityEqual(a.Package, a.Version, a.Arch, a.Ecosystem, b.Package, b.Version, b.Arch, b.Ecosystem)
+func (c *baselineClassificationContext) currentBundleMeta() offlineBundleMetadata {
+	if !c.bundleMetaLoaded && c.currentBundle != nil {
+		c.bundleMeta = analyzeOfflineBundleMetadata(c.currentBundle)
+		c.bundleMetaLoaded = true
+	}
+	return c.bundleMeta
 }
 
-func (c *baselineClassificationContext) knownAdvisorySet(scan models.ScanBaseline, f models.ScanBaselineFinding, includeFindings bool) map[string]struct{} {
-	set := make(map[string]struct{})
-	add := func(id string) {
-		if upper := strings.ToUpper(strings.TrimSpace(id)); upper != "" {
-			set[upper] = struct{}{}
-		}
-	}
-	for _, rec := range scan.AdvisoryHistory.KnownAdvisories {
-		if !baselineKnownRecordMatchesFindingScope(rec, f) {
-			continue
-		}
-		add(rec.ID)
-		for _, alias := range rec.Aliases {
-			add(alias)
-		}
-	}
-	if includeFindings {
-		for _, g := range scan.Findings {
-			if !isBaselineCVEFinding(g) || !baselineFindingPackageScopeMatches(g, f) {
-				continue
-			}
-			for _, id := range g.CVEIDs {
-				add(id)
-			}
-		}
-	}
-	return set
-}
-
-func (c *baselineClassificationContext) advisoryFamily(f models.ScanBaselineFinding, id string) map[string]struct{} {
-	family := make(map[string]struct{})
-	add := func(value string) {
-		if upper := strings.ToUpper(strings.TrimSpace(value)); upper != "" {
-			family[upper] = struct{}{}
-		}
-	}
-	add(id)
-	for _, rec := range c.curr.AdvisoryHistory.KnownAdvisories {
-		if !baselineKnownRecordMatchesFindingScope(rec, f) {
-			continue
-		}
-		if baselineCVEListContainsRecord([]string{id}, rec) {
-			add(rec.ID)
-			for _, alias := range rec.Aliases {
-				add(alias)
-			}
-		}
-	}
-	return family
-}
-
-func (c *baselineClassificationContext) newAdvisoriesForFinding(f models.ScanBaselineFinding) ([]string, map[string]map[string]struct{}) {
-	baseKnown := c.knownAdvisorySet(c.base, f, true)
-	seen := make(map[string]struct{})
-	families := make(map[string]map[string]struct{})
-	for _, id := range f.CVEIDs {
-		family := c.advisoryFamily(f, id)
-		knownInBase := false
-		for token := range family {
-			if _, ok := baseKnown[token]; ok {
-				knownInBase = true
+func (c *baselineClassificationContext) checkDisappearingBundleFinding(bf models.ScanBaselineFinding, matchedCF *models.ScanBaselineFinding) string {
+	bk := baselineCVEBucket(bf.Package, bf.Version, bf.Ecosystem)
+	stillPresent := false
+	origPresent := false
+	matchedMgr := ""
+	matchedEco := strings.TrimSpace(bf.Ecosystem)
+	var sameTrackKernelReps []models.PackageInfo
+	containerScoped := strings.TrimSpace(bf.ContainerID) != "" || strings.TrimSpace(bf.ContainerName) != ""
+	if containerScoped {
+		for _, cpkg := range c.curr.Inventory.ContainerPackages {
+			if baselineContainerScopeMatch(bf.ContainerID, bf.ContainerName, cpkg.ContainerID, cpkg.ContainerName) &&
+				baselinePackageIdentityEqual(bf.Package, bf.Version, bf.Arch, bf.Ecosystem, cpkg.Name, cpkg.Version, cpkg.Arch, cpkg.Ecosystem) {
+				stillPresent = true
+				matchedMgr = strings.TrimSpace(cpkg.Manager)
+				if matchedEco == "" {
+					matchedEco = strings.TrimSpace(cpkg.Ecosystem)
+				}
 				break
 			}
 		}
-		if knownInBase {
+		if !stillPresent {
+			bfName := strings.TrimSpace(bf.Package)
+			bfCanonEco := canonicalBaselineEco(bf.Ecosystem)
+			for _, cpkg := range c.curr.Inventory.ContainerPackages {
+				if !baselineContainerScopeMatch(bf.ContainerID, bf.ContainerName, cpkg.ContainerID, cpkg.ContainerName) {
+					continue
+				}
+				if strings.TrimSpace(cpkg.Name) != bfName {
+					continue
+				}
+				if canonicalBaselineEco(cpkg.Ecosystem) == bfCanonEco ||
+					strings.EqualFold(bf.Ecosystem, models.EcosystemThirdParty) {
+					stillPresent = true
+					matchedMgr = strings.TrimSpace(cpkg.Manager)
+					if matchedEco == "" {
+						matchedEco = strings.TrimSpace(cpkg.Ecosystem)
+					}
+					break
+				}
+			}
+		}
+	} else {
+		baseArches := c.baseHostFindingArchesFor(bf)
+		archMatches := func(pkgArch string) bool {
+			if len(baseArches) == 0 {
+				return true
+			}
+			if _, hasBlank := baseArches[""]; hasBlank {
+				return true
+			}
+			pa := baselineNorm(pkgArch)
+			if pa == "" {
+				return true
+			}
+			_, ok := baseArches[pa]
+			return ok
+		}
+		for _, pkg := range c.currHostPkgByNameVer[bk] {
+			if !archMatches(pkg.Arch) {
+				continue
+			}
+			if baselinePackageIdentityEqual(bf.Package, bf.Version, "", bf.Ecosystem, pkg.Name, pkg.Version, "", pkg.Ecosystem) ||
+				(strings.EqualFold(bf.Ecosystem, models.EcosystemThirdParty) &&
+					strings.TrimSpace(pkg.Name) == strings.TrimSpace(bf.Package) &&
+					strings.TrimSpace(pkg.Version) == strings.TrimSpace(bf.Version)) {
+				stillPresent = true
+				origPresent = true
+				matchedMgr = strings.TrimSpace(pkg.Manager)
+				if matchedEco == "" {
+					matchedEco = strings.TrimSpace(pkg.Ecosystem)
+				}
+				break
+			}
+		}
+		bfName := strings.TrimSpace(bf.Package)
+		bfCanonEco := canonicalBaselineEco(bf.Ecosystem)
+		if !stillPresent {
+			for _, pkg := range c.currHostPkgByName[bfName] {
+				if canonicalBaselineEco(pkg.Ecosystem) == bfCanonEco ||
+					strings.EqualFold(bf.Ecosystem, models.EcosystemThirdParty) {
+					stillPresent = true
+					origPresent = true
+					matchedMgr = strings.TrimSpace(pkg.Manager)
+					if matchedEco == "" {
+						matchedEco = strings.TrimSpace(pkg.Ecosystem)
+					}
+					break
+				}
+			}
+		}
+		if matchedCF == nil && kernelposture.IsKernelImagePackageName(bfName) {
+			bfPkg := models.PackageInfo{
+				Name:      bfName,
+				Version:   strings.TrimSpace(bf.Version),
+				Arch:      strings.TrimSpace(bf.Arch),
+				Ecosystem: matchedEco,
+			}
+			for _, pkg := range c.curr.Inventory.Packages {
+				if !kernelposture.IsKernelImagePackageName(pkg.Name) || strings.EqualFold(strings.TrimSpace(pkg.Name), bfName) {
+					continue
+				}
+				if canonicalBaselineEco(pkg.Ecosystem) != bfCanonEco && !strings.EqualFold(bf.Ecosystem, models.EcosystemThirdParty) {
+					continue
+				}
+				candPkg := models.PackageInfo{
+					Name:      strings.TrimSpace(pkg.Name),
+					Version:   strings.TrimSpace(pkg.Version),
+					Arch:      strings.TrimSpace(pkg.Arch),
+					Ecosystem: strings.TrimSpace(pkg.Ecosystem),
+					Manager:   strings.TrimSpace(pkg.Manager),
+				}
+				pCheck := bfPkg
+				if pCheck.Arch == "" {
+					pCheck.Arch = candPkg.Arch
+				}
+				if kernelposture.SameKernelTrack(pCheck, candPkg) {
+					sameTrackKernelReps = append(sameTrackKernelReps, candPkg)
+					stillPresent = true
+					if matchedMgr == "" {
+						matchedMgr = candPkg.Manager
+					}
+					if matchedEco == "" {
+						matchedEco = candPkg.Ecosystem
+					}
+				}
+			}
+		}
+	}
+	if !stillPresent {
+		return ""
+	}
+	var retainedIDs map[string]struct{}
+	if matchedCF != nil {
+		retainedIDs = make(map[string]struct{}, len(matchedCF.CVEIDs)+4)
+		currWant := make(map[string]struct{}, len(matchedCF.CVEIDs))
+		for _, id := range matchedCF.CVEIDs {
+			if upper := strings.ToUpper(strings.TrimSpace(id)); upper != "" {
+				retainedIDs[upper] = struct{}{}
+				currWant[upper] = struct{}{}
+			}
+		}
+		currBK := baselineCVEBucket(matchedCF.Package, matchedCF.Version, matchedCF.Ecosystem)
+		var currArches map[string]struct{}
+		if !containerScoped {
+			currArches = c.currHostFindingArchesFor(*matchedCF)
+		}
+		for _, rec := range c.currKnownAdvByPkgVer[currBK] {
+			if containerScoped {
+				if !baselineContainerScopeMatch(matchedCF.ContainerID, matchedCF.ContainerName, rec.ContainerID, rec.ContainerName) {
+					continue
+				}
+			} else {
+				if strings.TrimSpace(rec.ContainerID) != "" || strings.TrimSpace(rec.ContainerName) != "" {
+					continue
+				}
+				if len(currArches) > 0 {
+					if _, hasBlank := currArches[""]; !hasBlank {
+						ra := baselineNorm(rec.Arch)
+						if ra != "" {
+							if _, ok := currArches[ra]; !ok {
+								continue
+							}
+						}
+					}
+				}
+			}
+			if !baselinePackageIdentityEqual(rec.Package, rec.Version, "", rec.Ecosystem, matchedCF.Package, matchedCF.Version, "", matchedCF.Ecosystem) &&
+				!(strings.EqualFold(matchedCF.Ecosystem, models.EcosystemThirdParty) && strings.TrimSpace(rec.Package) == strings.TrimSpace(matchedCF.Package) && strings.TrimSpace(rec.Version) == strings.TrimSpace(matchedCF.Version)) {
+				continue
+			}
+			matchedRec := len(currWant) == 0
+			if !matchedRec {
+				if _, ok := currWant[strings.ToUpper(strings.TrimSpace(rec.ID))]; ok {
+					matchedRec = true
+				} else {
+					for _, alias := range rec.Aliases {
+						if _, ok := currWant[strings.ToUpper(strings.TrimSpace(alias))]; ok {
+							matchedRec = true
+							break
+						}
+					}
+				}
+			}
+			if !matchedRec {
+				continue
+			}
+			if upper := strings.ToUpper(strings.TrimSpace(rec.ID)); upper != "" {
+				retainedIDs[upper] = struct{}{}
+			}
+			for _, alias := range rec.Aliases {
+				if upper := strings.ToUpper(strings.TrimSpace(alias)); upper != "" {
+					retainedIDs[upper] = struct{}{}
+				}
+			}
+		}
+	}
+	wantIDs := make(map[string]struct{}, len(bf.CVEIDs)+2)
+	for _, id := range bf.CVEIDs {
+		if upper := strings.ToUpper(strings.TrimSpace(id)); upper != "" {
+			wantIDs[upper] = struct{}{}
+		}
+	}
+	checkPkg := models.PackageInfo{
+		Name:      strings.TrimSpace(bf.Package),
+		Version:   strings.TrimSpace(bf.Version),
+		Arch:      strings.TrimSpace(bf.Arch),
+		Ecosystem: matchedEco,
+		Manager:   matchedMgr,
+	}
+	disappearingIDs := make(map[string]struct{}, len(wantIDs)+2)
+	for _, rec := range c.baseKnownAdvByPkgVer[bk] {
+		if containerScoped {
+			if !baselineContainerScopeMatch(bf.ContainerID, bf.ContainerName, rec.ContainerID, rec.ContainerName) {
+				continue
+			}
+		} else if strings.TrimSpace(rec.ContainerID) != "" || strings.TrimSpace(rec.ContainerName) != "" {
 			continue
 		}
+		if !baselinePackageIdentityEqual(rec.Package, rec.Version, "", rec.Ecosystem, bf.Package, bf.Version, "", bf.Ecosystem) &&
+			!(strings.EqualFold(bf.Ecosystem, models.EcosystemThirdParty) && strings.TrimSpace(rec.Package) == strings.TrimSpace(bf.Package) && strings.TrimSpace(rec.Version) == strings.TrimSpace(bf.Version)) {
+			continue
+		}
+		matchedRec := len(wantIDs) == 0
+		if !matchedRec {
+			if _, ok := wantIDs[strings.ToUpper(strings.TrimSpace(rec.ID))]; ok {
+				matchedRec = true
+			} else {
+				for _, alias := range rec.Aliases {
+					if _, ok := wantIDs[strings.ToUpper(strings.TrimSpace(alias))]; ok {
+						matchedRec = true
+						break
+					}
+				}
+			}
+		}
+		if !matchedRec {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(rec.Ecosystem), models.EcosystemThirdParty) {
+			checkPkg.Ecosystem = models.EcosystemThirdParty
+		}
+		if matchedCF != nil {
+			recRetained := false
+			if _, ok := retainedIDs[strings.ToUpper(strings.TrimSpace(rec.ID))]; ok {
+				recRetained = true
+			} else {
+				for _, alias := range rec.Aliases {
+					if _, ok := retainedIDs[strings.ToUpper(strings.TrimSpace(alias))]; ok {
+						recRetained = true
+						break
+					}
+				}
+			}
+			if recRetained {
+				continue
+			}
+		}
+		if upper := strings.ToUpper(strings.TrimSpace(rec.ID)); upper != "" {
+			disappearingIDs[upper] = struct{}{}
+		}
+	}
+	for id := range wantIDs {
+		if matchedCF != nil {
+			if _, retained := retainedIDs[id]; retained {
+				continue
+			}
+		}
+		disappearingIDs[id] = struct{}{}
+	}
+	if len(disappearingIDs) == 0 {
+		if matchedCF != nil {
+			return ""
+		}
+		return "incomparable_advisory_sources"
+	}
+	if c.currentBundle == nil {
+		return "incomparable_advisory_sources"
+	}
+	meta := c.currentBundleMeta()
+	if meta.CoverageDigest != c.currDigest {
+		return "incomparable_advisory_sources"
+	}
+	for id := range disappearingIDs {
+		if (containerScoped || origPresent) && !c.currentBundle.AdvisoryAppliesToPackage(id, checkPkg) {
+			return "incomparable_advisory_sources"
+		}
+		if len(sameTrackKernelReps) > 0 {
+			for _, rep := range sameTrackKernelReps {
+				if c.currentBundle.AdvisoryAppliesToPackage(id, rep) {
+					continue
+				}
+				if !c.currentBundle.AdvisoryAppliesToPackage(id, checkPkg) ||
+					!c.currentBundle.AdvisorySatisfiedByReplacements(id, checkPkg, []models.PackageInfo{rep}) {
+					return "incomparable_advisory_sources"
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func baselineCVEBucket(pkg, ver, eco string) baselineCVEPkgBucketKey {
+	return baselineCVEPkgBucketKey{strings.TrimSpace(pkg), canonicalBaselineRPMVersion(ver, eco)}
+}
+
+func baselineHostFindingArches(
+	knownAdvByPkgVer map[baselineCVEPkgBucketKey][]models.ScanBaselineAdvisoryRecord,
+	pkgByNV map[baselineCVEPkgBucketKey][]models.ScanBaselinePackage,
+	f models.ScanBaselineFinding,
+) map[string]struct{} {
+	bk := baselineCVEBucket(f.Package, f.Version, f.Ecosystem)
+	if len(f.CVEIDs) > 0 && len(knownAdvByPkgVer[bk]) > 0 {
+		wantIDs := make(map[string]struct{}, len(f.CVEIDs))
+		for _, id := range f.CVEIDs {
+			if upper := strings.ToUpper(strings.TrimSpace(id)); upper != "" {
+				wantIDs[upper] = struct{}{}
+			}
+		}
+		advArches := make(map[string]struct{}, 2)
+		for _, rec := range knownAdvByPkgVer[bk] {
+			if strings.TrimSpace(rec.ContainerID) != "" || strings.TrimSpace(rec.ContainerName) != "" {
+				continue
+			}
+			if !baselinePackageIdentityEqual(rec.Package, rec.Version, "", rec.Ecosystem, f.Package, f.Version, "", f.Ecosystem) {
+				continue
+			}
+			matched := false
+			if _, ok := wantIDs[strings.ToUpper(strings.TrimSpace(rec.ID))]; ok {
+				matched = true
+			} else {
+				for _, alias := range rec.Aliases {
+					if _, ok := wantIDs[strings.ToUpper(strings.TrimSpace(alias))]; ok {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				advArches[baselineNorm(rec.Arch)] = struct{}{}
+			}
+		}
+		if len(advArches) > 0 {
+			return advArches
+		}
+	}
+	if arch := baselineNorm(f.Arch); arch != "" {
+		return map[string]struct{}{arch: {}}
+	}
+	arches := make(map[string]struct{}, 2)
+	for _, pkg := range pkgByNV[bk] {
+		if baselinePackageIdentityEqual(pkg.Name, pkg.Version, "", pkg.Ecosystem, f.Package, f.Version, "", f.Ecosystem) {
+			arches[baselineNorm(pkg.Arch)] = struct{}{}
+		}
+	}
+	return arches
+}
+
+func baselineArchSetsOverlap(a, b map[string]struct{}) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for arch := range a {
+		if _, ok := b[arch]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *baselineClassificationContext) baseHostFindingArchesFor(f models.ScanBaselineFinding) map[string]struct{} {
+	key := baselineFindingArchKey(f)
+	if arches, ok := c.baseFindingArches[key]; ok {
+		return arches
+	}
+	arches := baselineHostFindingArches(c.baseKnownAdvByPkgVer, c.baseHostPkgByNameVer, f)
+	if c.baseFindingArches == nil {
+		c.baseFindingArches = make(map[baselineFindingArchCacheKey]map[string]struct{})
+	}
+	c.baseFindingArches[key] = arches
+	return arches
+}
+
+func (c *baselineClassificationContext) currHostFindingArchesFor(f models.ScanBaselineFinding) map[string]struct{} {
+	key := baselineFindingArchKey(f)
+	if arches, ok := c.currFindingArches[key]; ok {
+		return arches
+	}
+	arches := baselineHostFindingArches(c.currKnownAdvByPkgVer, c.currHostPkgByNameVer, f)
+	if c.currFindingArches == nil {
+		c.currFindingArches = make(map[baselineFindingArchCacheKey]map[string]struct{})
+	}
+	c.currFindingArches[key] = arches
+	return arches
+}
+
+func (c *baselineClassificationContext) baseFindingMatchesCurrFinding(baseF, currF models.ScanBaselineFinding) bool {
+	if !baselineContainerScopeMatch(baseF.ContainerID, baseF.ContainerName, currF.ContainerID, currF.ContainerName) {
+		return false
+	}
+	containerScoped := strings.TrimSpace(baseF.ContainerID) != "" || strings.TrimSpace(baseF.ContainerName) != "" ||
+		strings.TrimSpace(currF.ContainerID) != "" || strings.TrimSpace(currF.ContainerName) != ""
+	if containerScoped {
+		return baselinePackageIdentityEqual(baseF.Package, baseF.Version, baseF.Arch, baseF.Ecosystem, currF.Package, currF.Version, currF.Arch, currF.Ecosystem)
+	}
+	if !baselinePackageIdentityEqual(baseF.Package, baseF.Version, "", baseF.Ecosystem, currF.Package, currF.Version, "", currF.Ecosystem) {
+		return false
+	}
+	return baselineArchSetsOverlap(c.baseHostFindingArchesFor(baseF), c.currHostFindingArchesFor(currF))
+}
+
+func (c *baselineClassificationContext) samePackageFinding(baseF, currF models.ScanBaselineFinding) bool {
+	return baseF.RuleID == currF.RuleID && c.baseFindingMatchesCurrFinding(baseF, currF)
+}
+
+func (c *baselineClassificationContext) recordMatchesCurrFindingWithArches(rec models.ScanBaselineAdvisoryRecord, currF models.ScanBaselineFinding, currArches map[string]struct{}) bool {
+	if !baselineContainerScopeMatch(currF.ContainerID, currF.ContainerName, rec.ContainerID, rec.ContainerName) {
+		return false
+	}
+	containerScoped := strings.TrimSpace(currF.ContainerID) != "" || strings.TrimSpace(currF.ContainerName) != ""
+	if containerScoped {
+		return baselinePackageIdentityEqual(currF.Package, currF.Version, currF.Arch, currF.Ecosystem, rec.Package, rec.Version, rec.Arch, rec.Ecosystem)
+	}
+	if !baselinePackageIdentityEqual(currF.Package, currF.Version, "", currF.Ecosystem, rec.Package, rec.Version, "", rec.Ecosystem) {
+		return false
+	}
+	_, ok := currArches[baselineNorm(rec.Arch)]
+	return ok
+}
+
+func (c *baselineClassificationContext) baseInventoryHasCVEPackage(f models.ScanBaselineFinding) bool {
+	bk := baselineCVEBucket(f.Package, f.Version, f.Ecosystem)
+	containerScoped := strings.TrimSpace(f.ContainerID) != "" || strings.TrimSpace(f.ContainerName) != ""
+	if !containerScoped {
+		currArches := c.currHostFindingArchesFor(f)
+		if len(currArches) == 0 {
+			return false
+		}
+		for _, pkg := range c.baseHostPkgByNameVer[bk] {
+			if !baselinePackageIdentityEqual(pkg.Name, pkg.Version, "", pkg.Ecosystem, f.Package, f.Version, "", f.Ecosystem) {
+				continue
+			}
+			if _, ok := currArches[baselineNorm(pkg.Arch)]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	for _, pkg := range c.baseContPkgByNameVer[bk] {
+		if baselineContainerScopeMatch(f.ContainerID, f.ContainerName, pkg.ContainerID, pkg.ContainerName) &&
+			baselinePackageIdentityEqual(pkg.Name, pkg.Version, pkg.Arch, pkg.Ecosystem, f.Package, f.Version, f.Arch, f.Ecosystem) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *baselineClassificationContext) knownAdvisoryArchSet(scan models.ScanBaseline, f models.ScanBaselineFinding, includeFindings bool) map[string]map[string]struct{} {
+	byToken := make(map[string]map[string]struct{})
+	addArch := func(id, arch string) {
+		upper := strings.ToUpper(strings.TrimSpace(id))
+		if upper == "" {
+			return
+		}
+		set := byToken[upper]
+		if set == nil {
+			set = make(map[string]struct{}, 1)
+			byToken[upper] = set
+		}
+		set[arch] = struct{}{}
+	}
+	bk := baselineCVEBucket(f.Package, f.Version, f.Ecosystem)
+	containerScoped := strings.TrimSpace(f.ContainerID) != "" || strings.TrimSpace(f.ContainerName) != ""
+	records := scan.AdvisoryHistory.KnownAdvisories
+	if scan.CreatedAt.Equal(c.base.CreatedAt) && c.baseKnownAdvByPkgVer != nil {
+		records = c.baseKnownAdvByPkgVer[bk]
+	} else if scan.CreatedAt.Equal(c.curr.CreatedAt) && c.currKnownAdvByPkgVer != nil {
+		records = c.currKnownAdvByPkgVer[bk]
+	}
+	for _, rec := range records {
+		if !baselineContainerScopeMatch(f.ContainerID, f.ContainerName, rec.ContainerID, rec.ContainerName) {
+			continue
+		}
+		if containerScoped {
+			if !baselinePackageIdentityEqual(f.Package, f.Version, f.Arch, f.Ecosystem, rec.Package, rec.Version, rec.Arch, rec.Ecosystem) {
+				continue
+			}
+		} else if !baselinePackageIdentityEqual(f.Package, f.Version, "", f.Ecosystem, rec.Package, rec.Version, "", rec.Ecosystem) {
+			continue
+		}
+		arch := baselineNorm(rec.Arch)
+		addArch(rec.ID, arch)
+		for _, alias := range rec.Aliases {
+			addArch(alias, arch)
+		}
+	}
+	if includeFindings {
+		findings := scan.Findings
+		if scan.CreatedAt.Equal(c.base.CreatedAt) && c.baseAllCVEByPkgVer != nil {
+			findings = c.baseAllCVEByPkgVer[bk]
+		}
+		for _, g := range findings {
+			if !isBaselineCVEFinding(g) || !c.baseFindingMatchesCurrFinding(g, f) {
+				continue
+			}
+			var fallbackArches map[string]struct{}
+			for _, id := range g.CVEIDs {
+				upper := strings.ToUpper(strings.TrimSpace(id))
+				if upper == "" || len(byToken[upper]) > 0 {
+					continue
+				}
+				if containerScoped {
+					addArch(upper, baselineNorm(g.Arch))
+					continue
+				}
+				if fallbackArches == nil {
+					fallbackArches = c.baseHostFindingArchesFor(g)
+				}
+				for arch := range fallbackArches {
+					addArch(upper, arch)
+				}
+			}
+		}
+	}
+	return byToken
+}
+
+type baselineAdvisoryComponent struct {
+	tokens   map[string]struct{}
+	arches   map[string]struct{}
+	known    bool
+	knownSet bool
+	inBundle bool
+	bundleOk bool
+}
+
+func (c *baselineClassificationContext) advisoryComponentsForFinding(f models.ScanBaselineFinding) map[string]*baselineAdvisoryComponent {
+	bk := baselineCVEBucket(f.Package, f.Version, f.Ecosystem)
+	records := c.curr.AdvisoryHistory.KnownAdvisories
+	if c.currKnownAdvByPkgVer != nil {
+		records = c.currKnownAdvByPkgVer[bk]
+	}
+	var currArches map[string]struct{}
+	if strings.TrimSpace(f.ContainerID) == "" && strings.TrimSpace(f.ContainerName) == "" {
+		currArches = c.currHostFindingArchesFor(f)
+	}
+	byToken := make(map[string]*baselineAdvisoryComponent, len(records)*2)
+	for _, rec := range records {
+		if !c.recordMatchesCurrFindingWithArches(rec, f, currArches) {
+			continue
+		}
+		toks := make([]string, 0, 1+len(rec.Aliases))
+		if id := strings.ToUpper(strings.TrimSpace(rec.ID)); id != "" {
+			toks = append(toks, id)
+		}
+		for _, alias := range rec.Aliases {
+			if a := strings.ToUpper(strings.TrimSpace(alias)); a != "" {
+				toks = append(toks, a)
+			}
+		}
+		if len(toks) == 0 {
+			continue
+		}
+		var comp *baselineAdvisoryComponent
+		for _, t := range toks {
+			if existing := byToken[t]; existing != nil {
+				if comp == nil {
+					comp = existing
+				} else if existing != comp {
+					if len(existing.tokens) > len(comp.tokens) {
+						comp, existing = existing, comp
+					}
+					for et := range existing.tokens {
+						comp.tokens[et] = struct{}{}
+						byToken[et] = comp
+					}
+					for ea := range existing.arches {
+						if comp.arches == nil {
+							comp.arches = make(map[string]struct{}, len(existing.arches))
+						}
+						comp.arches[ea] = struct{}{}
+					}
+				}
+			}
+		}
+		if comp == nil {
+			comp = &baselineAdvisoryComponent{tokens: make(map[string]struct{}, len(toks))}
+		}
+		if comp.arches == nil {
+			comp.arches = make(map[string]struct{}, 1)
+		}
+		comp.arches[baselineNorm(rec.Arch)] = struct{}{}
+		for _, t := range toks {
+			comp.tokens[t] = struct{}{}
+			byToken[t] = comp
+		}
+	}
+	return byToken
+}
+
+func (c *baselineClassificationContext) baseInventoryHasComponentArch(f models.ScanBaselineFinding, comp *baselineAdvisoryComponent) bool {
+	containerScoped := strings.TrimSpace(f.ContainerID) != "" || strings.TrimSpace(f.ContainerName) != ""
+	if containerScoped || comp == nil || len(comp.arches) == 0 {
+		return c.baseInventoryHasCVEPackage(f)
+	}
+	bk := baselineCVEBucket(f.Package, f.Version, f.Ecosystem)
+	for _, pkg := range c.baseHostPkgByNameVer[bk] {
+		if !baselinePackageIdentityEqual(pkg.Name, pkg.Version, "", pkg.Ecosystem, f.Package, f.Version, "", f.Ecosystem) {
+			continue
+		}
+		if _, ok := comp.arches[baselineNorm(pkg.Arch)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func componentKnownInBase(comp *baselineAdvisoryComponent, upper string, baseKnown map[string]map[string]struct{}, containerScoped bool) bool {
+	if comp == nil {
+		return len(baseKnown[upper]) > 0
+	}
+	if !comp.knownSet {
+		comp.knownSet = true
+		for tok := range comp.tokens {
+			baseArches := baseKnown[tok]
+			if len(baseArches) == 0 {
+				continue
+			}
+			if containerScoped || len(comp.arches) == 0 || baselineArchSetsOverlap(comp.arches, baseArches) {
+				comp.known = true
+				break
+			}
+		}
+	}
+	return comp.known
+}
+
+func componentInCorpus(comp *baselineAdvisoryComponent, upper string, corpus map[string]struct{}) bool {
+	if _, ok := corpus[upper]; ok {
+		return true
+	}
+	if comp == nil {
+		return false
+	}
+	if !comp.bundleOk {
+		comp.bundleOk = true
+		for tok := range comp.tokens {
+			if _, ok := corpus[tok]; ok {
+				comp.inBundle = true
+				break
+			}
+		}
+	}
+	return comp.inBundle
+}
+
+func (c *baselineClassificationContext) newAdvisoriesForFinding(f models.ScanBaselineFinding, baseKnown map[string]map[string]struct{}, comps map[string]*baselineAdvisoryComponent) []string {
+	containerScoped := strings.TrimSpace(f.ContainerID) != "" || strings.TrimSpace(f.ContainerName) != ""
+	seen := make(map[string]struct{})
+	for _, id := range f.CVEIDs {
 		upper := strings.ToUpper(strings.TrimSpace(id))
 		if upper == "" {
 			continue
 		}
+		if componentKnownInBase(comps[upper], upper, baseKnown, containerScoped) {
+			continue
+		}
 		seen[upper] = struct{}{}
-		if families[upper] == nil {
-			families[upper] = make(map[string]struct{})
-		}
-		for token := range family {
-			families[upper][token] = struct{}{}
-		}
 	}
-	newIDs := sortedKeys(seen)
-	return newIDs, families
+	return sortedKeys(seen)
 }
 
 func (c *baselineClassificationContext) baselineBundleCorpus() (map[string]struct{}, string) {
+	if c.bundleCorpusLoaded {
+		return c.bundleCorpus, c.bundleCorpusReason
+	}
+	c.bundleCorpusLoaded = true
 	if c.baseOffline != nil && len(c.baseOffline.BundleAdvisoryIDs) > 0 {
 		corpus := make(map[string]struct{}, len(c.baseOffline.BundleAdvisoryIDs))
 		for _, id := range c.baseOffline.BundleAdvisoryIDs {
@@ -2663,26 +4609,31 @@ func (c *baselineClassificationContext) baselineBundleCorpus() (map[string]struc
 				corpus[upper] = struct{}{}
 			}
 		}
+		c.bundleCorpus = corpus
 		return corpus, ""
 	}
 	if c.currDigest == c.baseDigest {
 		if c.currentBundle == nil {
-			return nil, "incomparable_advisory_sources"
+			c.bundleCorpusReason = "incomparable_advisory_sources"
+			return nil, c.bundleCorpusReason
 		}
-		meta := analyzeOfflineBundleMetadata(c.currentBundle)
+		meta := c.currentBundleMeta()
 		if meta.CoverageDigest != c.currDigest || len(meta.ExpandedIDs) == 0 {
-			return nil, "incomparable_advisory_sources"
+			c.bundleCorpusReason = "incomparable_advisory_sources"
+			return nil, c.bundleCorpusReason
 		}
 		corpus := make(map[string]struct{}, len(meta.ExpandedIDs))
 		for _, id := range meta.ExpandedIDs {
 			corpus[id] = struct{}{}
 		}
+		c.bundleCorpus = corpus
 		return corpus, ""
 	}
-	return nil, "incomparable_advisory_sources"
+	c.bundleCorpusReason = "incomparable_advisory_sources"
+	return nil, c.bundleCorpusReason
 }
 
-func (c *baselineClassificationContext) checkBundleNewAdvisories(newIDs []string, families map[string]map[string]struct{}) string {
+func (c *baselineClassificationContext) checkBundleNewAdvisories(newIDs []string, comps map[string]*baselineAdvisoryComponent) string {
 	if !c.hasOffline {
 		return ""
 	}
@@ -2695,13 +4646,8 @@ func (c *baselineClassificationContext) checkBundleNewAdvisories(newIDs []string
 	}
 	for _, id := range newIDs {
 		upper := strings.ToUpper(strings.TrimSpace(id))
-		if _, ok := corpus[upper]; ok {
+		if componentInCorpus(comps[upper], upper, corpus) {
 			return "advisory_range_amended_in_bundle"
-		}
-		for token := range families[upper] {
-			if _, ok := corpus[token]; ok {
-				return "advisory_range_amended_in_bundle"
-			}
 		}
 	}
 	return ""
@@ -2735,8 +4681,9 @@ func (c *baselineClassificationContext) firewallDeteriorated(includeDefaultAllow
 }
 
 func (c *baselineClassificationContext) toxicServiceDeteriorated(f models.ScanBaselineFinding) bool {
-	for _, g := range c.base.Findings {
-		if g.RuleID != analyzer.RuleCVEPackage || !baselineFindingPackageScopeMatches(g, f) {
+	bk := baselineCVEBucket(f.Package, f.Version, f.Ecosystem)
+	for _, g := range c.baseCVEByPkgVer[bk] {
+		if g.RuleID != analyzer.RuleCVEPackage || !c.baseFindingMatchesCurrFinding(g, f) {
 			continue
 		}
 		if g.Exposed != nil && !*g.Exposed {
@@ -2748,39 +4695,34 @@ func (c *baselineClassificationContext) toxicServiceDeteriorated(f models.ScanBa
 }
 
 func (c *baselineClassificationContext) classifyCVE(f models.ScanBaselineFinding) (string, []string, string) {
-	containerScoped := strings.TrimSpace(f.ContainerID) != "" || strings.TrimSpace(f.ContainerName) != ""
 	if strings.TrimSpace(f.Version) == "" {
 		return "", nil, "ambiguous_inventory_match"
 	}
-	found := false
-	if !containerScoped {
-		for _, pkg := range c.base.Inventory.Packages {
-			if baselinePackageIdentityEqual(pkg.Name, pkg.Version, pkg.Arch, pkg.Ecosystem, f.Package, f.Version, f.Arch, f.Ecosystem) {
-				found = true
-				break
-			}
-		}
-	} else {
-		for _, pkg := range c.base.Inventory.ContainerPackages {
-			if baselineContainerScopeMatch(f.ContainerID, f.ContainerName, pkg.ContainerID, pkg.ContainerName) &&
-				baselinePackageIdentityEqual(pkg.Name, pkg.Version, pkg.Arch, pkg.Ecosystem, f.Package, f.Version, f.Arch, f.Ecosystem) {
-				found = true
-				break
-			}
-		}
-	}
-	if !found {
+	if !c.baseInventoryHasCVEPackage(f) {
 		return models.BaselineCategoryNewInventory, nil, ""
 	}
-	newIDs, families := c.newAdvisoriesForFinding(f)
+	baseKnown := c.knownAdvisoryArchSet(c.base, f, true)
+	comps := c.advisoryComponentsForFinding(f)
+	newIDs := c.newAdvisoriesForFinding(f, baseKnown, comps)
 	if len(newIDs) > 0 {
-		if reason := c.checkBundleNewAdvisories(newIDs, families); reason != "" {
-			return "", nil, reason
+		var pubIDs []string
+		for _, id := range newIDs {
+			upper := strings.ToUpper(strings.TrimSpace(id))
+			if c.baseInventoryHasComponentArch(f, comps[upper]) {
+				pubIDs = append(pubIDs, id)
+			}
 		}
-		return models.BaselineCategoryNewAdvisory, newIDs, ""
+		if len(pubIDs) > 0 {
+			if reason := c.checkBundleNewAdvisories(pubIDs, comps); reason != "" {
+				return "", nil, reason
+			}
+			return models.BaselineCategoryNewAdvisory, pubIDs, ""
+		}
+		return models.BaselineCategoryNewInventory, nil, ""
 	}
+	existedFP := c.samePackageFindingPresent(c.baseFindingsByFP[f.Fingerprint], f)
 	if f.RuleID == analyzer.RuleToxicPublicService {
-		if _, existed := c.baseFindings[f.Fingerprint]; !existed {
+		if !existedFP {
 			if f.Port > 0 && !baselineInventoryHasPort(c.base.Inventory, f.Protocol, f.Port) {
 				return models.BaselineCategoryNewInventory, nil, ""
 			}
@@ -2790,20 +4732,16 @@ func (c *baselineClassificationContext) classifyCVE(f models.ScanBaselineFinding
 			return "", nil, "unprovable_regression_cause"
 		}
 	}
-	if _, existed := c.baseFindings[f.Fingerprint]; existed {
+	if existedFP {
 		return models.BaselineCategoryUnchanged, nil, ""
 	}
-	known := c.knownAdvisorySet(c.base, f, true)
+	containerScoped := strings.TrimSpace(f.ContainerID) != "" || strings.TrimSpace(f.ContainerName) != ""
 	for _, id := range f.CVEIDs {
-		family := c.advisoryFamily(f, id)
-		hit := false
-		for token := range family {
-			if _, ok := known[token]; ok {
-				hit = true
-				break
-			}
+		upper := strings.ToUpper(strings.TrimSpace(id))
+		if upper == "" {
+			continue
 		}
-		if !hit {
+		if !componentKnownInBase(comps[upper], upper, baseKnown, containerScoped) {
 			return "", nil, "unprovable_regression_cause"
 		}
 	}
@@ -2893,7 +4831,7 @@ func (c *baselineClassificationContext) classifyContainer(f models.ScanBaselineF
 		if !baselineContainerOwnsPort(c.base, baseC, f.Protocol, f.Port) {
 			return models.BaselineCategoryNewInventory, nil, ""
 		}
-		if _, existed := c.baseFindings[f.Fingerprint]; existed {
+		if len(c.baseFindingsByFP[f.Fingerprint]) > 0 {
 			return models.BaselineCategoryUnchanged, nil, ""
 		}
 		for _, g := range c.base.Findings {
@@ -2907,7 +4845,7 @@ func (c *baselineClassificationContext) classifyContainer(f models.ScanBaselineF
 		}
 		return "", nil, "unprovable_regression_cause"
 	}
-	if _, existed := c.baseFindings[f.Fingerprint]; existed {
+	if len(c.baseFindingsByFP[f.Fingerprint]) > 0 {
 		return models.BaselineCategoryUnchanged, nil, ""
 	}
 	var deteriorated bool
@@ -2942,7 +4880,7 @@ func baselineHasFindingOnPort(scan models.ScanBaseline, f models.ScanBaselineFin
 }
 
 func (c *baselineClassificationContext) classifyExposure(f models.ScanBaselineFinding) (string, []string, string) {
-	if _, existed := c.baseFindings[f.Fingerprint]; existed {
+	if len(c.baseFindingsByFP[f.Fingerprint]) > 0 {
 		return models.BaselineCategoryUnchanged, nil, ""
 	}
 	if !baselineInventoryHasPort(c.base.Inventory, f.Protocol, f.Port) {
@@ -2982,7 +4920,26 @@ func (c *baselineClassificationContext) classifyTLS(f models.ScanBaselineFinding
 }
 
 func (c *baselineClassificationContext) classify(f models.ScanBaselineFinding) (string, []string, string) {
-	if _, existed := c.baseFindings[f.Fingerprint]; !existed {
+	existed := false
+	if isBaselineCVEFinding(f) {
+		if f.RuleID == analyzer.RuleToxicPublicService {
+			if prevs := c.baseFindingsByFP[f.Fingerprint]; len(prevs) > 0 {
+				if c.samePackageFindingPresent(prevs, f) || !c.baseInventoryHasCVEPackage(f) {
+					existed = true
+				}
+			}
+		} else {
+			bk := baselineCVEBucket(f.Package, f.Version, f.Ecosystem)
+			if c.samePackageFindingPresent(c.baseAllCVEByPkgVer[bk], f) {
+				existed = true
+			} else if len(c.baseFindingsByFP[f.Fingerprint]) > 0 && !c.baseInventoryHasCVEPackage(f) {
+				existed = true
+			}
+		}
+	} else {
+		existed = len(c.baseFindingsByFP[f.Fingerprint]) > 0
+	}
+	if !existed {
 		for _, collector := range baselineFindingRequiredCollectors(f) {
 			if _, ok := c.improvedSet[collector]; ok {
 				return models.BaselineCategoryCoverageImprovement, nil, ""
@@ -2995,10 +4952,12 @@ func (c *baselineClassificationContext) classify(f models.ScanBaselineFinding) (
 	if f.Category == models.CategoryDocker || f.RuleID == analyzer.RuleToxicPublicDocker {
 		return c.classifyContainer(f)
 	}
-	if f.Category == models.CategoryExposure && f.RuleID != analyzer.RuleServiceNeedsRestart {
+	if f.Category == models.CategoryExposure &&
+		f.RuleID != analyzer.RuleServiceNeedsRestart &&
+		f.RuleID != analyzer.RuleKernelRebootRequired {
 		return c.classifyExposure(f)
 	}
-	if _, existed := c.baseFindings[f.Fingerprint]; existed {
+	if len(c.baseFindingsByFP[f.Fingerprint]) > 0 {
 		return models.BaselineCategoryUnchanged, nil, ""
 	}
 	if f.Category == models.CategoryTLS {
@@ -3014,6 +4973,15 @@ type sortableFindingDelta struct {
 	cid, cname          string
 	target              string
 	port                int
+}
+
+func (c *baselineClassificationContext) samePackageFindingPresent(findings []models.ScanBaselineFinding, target models.ScanBaselineFinding) bool {
+	for _, f := range findings {
+		if c.samePackageFinding(f, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func baselineCategoryRank(category string) (int, bool) {
@@ -3110,19 +5078,59 @@ func compareScanBaselineWithBuildIssue(base, curr models.ScanBaseline, currentBu
 			return fail(baselineFailureReason(err))
 		}
 	}
-	baseFindings := make(map[string]models.ScanBaselineFinding, len(base.Findings))
+	baseFindingsByFP := make(map[string][]models.ScanBaselineFinding, len(base.Findings))
+	baseCVEByPkgVer := make(map[baselineCVEPkgBucketKey][]models.ScanBaselineFinding)
+	baseAllCVEByPkgVer := make(map[baselineCVEPkgBucketKey][]models.ScanBaselineFinding)
 	for _, f := range base.Findings {
-		if _, exists := baseFindings[f.Fingerprint]; !exists {
-			baseFindings[f.Fingerprint] = f
+		baseFindingsByFP[f.Fingerprint] = append(baseFindingsByFP[f.Fingerprint], f)
+		if isBaselineCVEFinding(f) {
+			bk := baselineCVEBucket(f.Package, f.Version, f.Ecosystem)
+			baseAllCVEByPkgVer[bk] = append(baseAllCVEByPkgVer[bk], f)
+			if f.RuleID == analyzer.RuleCVEPackage {
+				baseCVEByPkgVer[bk] = append(baseCVEByPkgVer[bk], f)
+			}
 		}
+	}
+	baseHostPkgByNameVer := make(map[baselineCVEPkgBucketKey][]models.ScanBaselinePackage, len(base.Inventory.Packages))
+	for _, pkg := range base.Inventory.Packages {
+		bk := baselineCVEBucket(pkg.Name, pkg.Version, pkg.Ecosystem)
+		baseHostPkgByNameVer[bk] = append(baseHostPkgByNameVer[bk], pkg)
+	}
+	currHostPkgByNameVer := make(map[baselineCVEPkgBucketKey][]models.ScanBaselinePackage, len(curr.Inventory.Packages))
+	currHostPkgByName := make(map[string][]models.ScanBaselinePackage, len(curr.Inventory.Packages))
+	for _, pkg := range curr.Inventory.Packages {
+		bk := baselineCVEBucket(pkg.Name, pkg.Version, pkg.Ecosystem)
+		currHostPkgByNameVer[bk] = append(currHostPkgByNameVer[bk], pkg)
+		if name := strings.TrimSpace(pkg.Name); name != "" {
+			currHostPkgByName[name] = append(currHostPkgByName[name], pkg)
+		}
+	}
+	baseContPkgByNameVer := make(map[baselineCVEPkgBucketKey][]models.ScanBaselineContainerPackage, len(base.Inventory.ContainerPackages))
+	for _, pkg := range base.Inventory.ContainerPackages {
+		bk := baselineCVEBucket(pkg.Name, pkg.Version, pkg.Ecosystem)
+		baseContPkgByNameVer[bk] = append(baseContPkgByNameVer[bk], pkg)
+	}
+	baseKnownAdvByPkgVer := make(map[baselineCVEPkgBucketKey][]models.ScanBaselineAdvisoryRecord, len(base.AdvisoryHistory.KnownAdvisories))
+	for _, rec := range base.AdvisoryHistory.KnownAdvisories {
+		bk := baselineCVEBucket(rec.Package, rec.Version, rec.Ecosystem)
+		baseKnownAdvByPkgVer[bk] = append(baseKnownAdvByPkgVer[bk], rec)
+	}
+	currKnownAdvByPkgVer := make(map[baselineCVEPkgBucketKey][]models.ScanBaselineAdvisoryRecord, len(curr.AdvisoryHistory.KnownAdvisories))
+	for _, rec := range curr.AdvisoryHistory.KnownAdvisories {
+		bk := baselineCVEBucket(rec.Package, rec.Version, rec.Ecosystem)
+		currKnownAdvByPkgVer[bk] = append(currKnownAdvByPkgVer[bk], rec)
 	}
 	improvedSet := make(map[string]struct{}, len(improved))
 	for _, name := range improved {
 		improvedSet[name] = struct{}{}
 	}
 	ctx := &baselineClassificationContext{
-		base: base, curr: curr, baseFindings: baseFindings, improvedSet: improvedSet,
-		hasOffline: baseHasOffline, currentBundle: currentBundle,
+		base: base, curr: curr, baseFindingsByFP: baseFindingsByFP,
+		baseCVEByPkgVer: baseCVEByPkgVer, baseAllCVEByPkgVer: baseAllCVEByPkgVer,
+		baseHostPkgByNameVer: baseHostPkgByNameVer, currHostPkgByNameVer: currHostPkgByNameVer, currHostPkgByName: currHostPkgByName, baseContPkgByNameVer: baseContPkgByNameVer,
+		baseKnownAdvByPkgVer: baseKnownAdvByPkgVer, currKnownAdvByPkgVer: currKnownAdvByPkgVer,
+		improvedSet: improvedSet,
+		hasOffline:  baseHasOffline, currentBundle: currentBundle,
 		offlineOnly: len(baseSourceNames) == 1 && baseSourceNames[0] == "offline_bundle",
 	}
 	if baseHasOffline {
@@ -3131,12 +5139,170 @@ func compareScanBaselineWithBuildIssue(base, curr models.ScanBaseline, currentBu
 		ctx.currDigest = strings.TrimSpace(currOfflineSrc.BundleCoverageDigest)
 	}
 	counts := models.ScanBaselineCategoryCounts{}
-	currFingerprints := make(map[string]struct{}, len(curr.Findings))
-	for _, f := range curr.Findings {
-		currFingerprints[f.Fingerprint] = struct{}{}
+	matchedBase := make([]bool, len(base.Findings))
+	matchedCurr := make([]bool, len(curr.Findings))
+	matchedCurrIdxByBase := make([]int, len(base.Findings))
+	for i := range matchedCurrIdxByBase {
+		matchedCurrIdxByBase[i] = -1
 	}
-	for _, f := range base.Findings {
-		if _, ok := currFingerprints[f.Fingerprint]; !ok {
+	matchBipartiteGroup := func(left, right []int, compat func(bi, cj int) bool, preferSameFP bool) {
+		if len(left) == 0 || len(right) == 0 {
+			return
+		}
+		if len(left) == 1 && len(right) == 1 {
+			if compat(left[0], right[0]) {
+				matchedBase[left[0]] = true
+				matchedCurr[right[0]] = true
+				matchedCurrIdxByBase[left[0]] = right[0]
+			}
+			return
+		}
+		adj := make([][]int, len(left))
+		var sameFPAdj [][]int
+		if preferSameFP {
+			sameFPAdj = make([][]int, len(left))
+		}
+		for u, bi := range left {
+			var cross []int
+			for v, cj := range right {
+				if !compat(bi, cj) {
+					continue
+				}
+				if preferSameFP && base.Findings[bi].Fingerprint == curr.Findings[cj].Fingerprint {
+					sameFPAdj[u] = append(sameFPAdj[u], v)
+					adj[u] = append(adj[u], v)
+				} else if preferSameFP {
+					cross = append(cross, v)
+				} else {
+					adj[u] = append(adj[u], v)
+				}
+			}
+			if len(cross) > 0 {
+				adj[u] = append(adj[u], cross...)
+			}
+		}
+		matchR := make([]int, len(right))
+		for v := range matchR {
+			matchR[v] = -1
+		}
+		runAugment := func(graph [][]int, u int, seen []bool) bool {
+			var dfs func(int) bool
+			dfs = func(cur int) bool {
+				for _, v := range graph[cur] {
+					if seen[v] {
+						continue
+					}
+					seen[v] = true
+					if matchR[v] == -1 || dfs(matchR[v]) {
+						matchR[v] = cur
+						return true
+					}
+				}
+				return false
+			}
+			return dfs(u)
+		}
+		matchedL := make([]bool, len(left))
+		if preferSameFP {
+			for u := range left {
+				if len(sameFPAdj[u]) == 0 {
+					continue
+				}
+				seen := make([]bool, len(right))
+				if runAugment(sameFPAdj, u, seen) {
+					matchedL[u] = true
+				}
+			}
+		}
+		for u := range left {
+			if matchedL[u] || len(adj[u]) == 0 {
+				continue
+			}
+			seen := make([]bool, len(right))
+			if runAugment(adj, u, seen) {
+				matchedL[u] = true
+			}
+		}
+		for v, u := range matchR {
+			if u >= 0 {
+				matchedBase[left[u]] = true
+				matchedCurr[right[v]] = true
+				matchedCurrIdxByBase[left[u]] = right[v]
+			}
+		}
+	}
+	baseByFP := make(map[string][]int, len(base.Findings))
+	var baseFPOrder []string
+	baseCVEBuckets := make(map[baselineCVEPkgBucketKey][]int)
+	var baseBucketOrder []baselineCVEPkgBucketKey
+	for i, bf := range base.Findings {
+		if isBaselineCVEFinding(bf) && bf.RuleID != analyzer.RuleToxicPublicService {
+			bk := baselineCVEBucket(bf.Package, bf.Version, bf.Ecosystem)
+			if _, exists := baseCVEBuckets[bk]; !exists {
+				baseBucketOrder = append(baseBucketOrder, bk)
+			}
+			baseCVEBuckets[bk] = append(baseCVEBuckets[bk], i)
+			continue
+		}
+		if _, exists := baseByFP[bf.Fingerprint]; !exists {
+			baseFPOrder = append(baseFPOrder, bf.Fingerprint)
+		}
+		baseByFP[bf.Fingerprint] = append(baseByFP[bf.Fingerprint], i)
+	}
+	currByFP := make(map[string][]int, len(curr.Findings))
+	currCVEBuckets := make(map[baselineCVEPkgBucketKey][]int)
+	for j, cf := range curr.Findings {
+		if isBaselineCVEFinding(cf) && cf.RuleID != analyzer.RuleToxicPublicService {
+			bk := baselineCVEBucket(cf.Package, cf.Version, cf.Ecosystem)
+			currCVEBuckets[bk] = append(currCVEBuckets[bk], j)
+			continue
+		}
+		currByFP[cf.Fingerprint] = append(currByFP[cf.Fingerprint], j)
+	}
+	for _, fp := range baseFPOrder {
+		matchBipartiteGroup(baseByFP[fp], currByFP[fp], func(bi, cj int) bool {
+			bf, cf := base.Findings[bi], curr.Findings[cj]
+			if isBaselineCVEFinding(bf) || isBaselineCVEFinding(cf) {
+				return ctx.samePackageFinding(bf, cf)
+			}
+			return true
+		}, false)
+	}
+	for _, bk := range baseBucketOrder {
+		matchBipartiteGroup(baseCVEBuckets[bk], currCVEBuckets[bk], func(bi, cj int) bool {
+			return ctx.samePackageFinding(base.Findings[bi], curr.Findings[cj])
+		}, true)
+	}
+	for i := range base.Findings {
+		bf := base.Findings[i]
+		if ctx.hasOffline && isBaselineCVEFinding(bf) {
+			var matchedCF *models.ScanBaselineFinding
+			missingCVE := false
+			if matchedBase[i] && matchedCurrIdxByBase[i] >= 0 {
+				cf := curr.Findings[matchedCurrIdxByBase[i]]
+				matchedCF = &cf
+				currIDs := make(map[string]struct{}, len(cf.CVEIDs))
+				for _, id := range cf.CVEIDs {
+					if upper := strings.ToUpper(strings.TrimSpace(id)); upper != "" {
+						currIDs[upper] = struct{}{}
+					}
+				}
+				for _, id := range bf.CVEIDs {
+					if upper := strings.ToUpper(strings.TrimSpace(id)); upper != "" {
+						if _, ok := currIDs[upper]; !ok {
+							missingCVE = true
+							break
+						}
+					}
+				}
+			}
+			if ctx.baseDigest != ctx.currDigest || !matchedBase[i] || missingCVE {
+				if reason := ctx.checkDisappearingBundleFinding(bf, matchedCF); reason != "" {
+					return fail(reason)
+				}
+			}
+		}
+		if !matchedBase[i] {
 			counts.Resolved++
 		}
 	}

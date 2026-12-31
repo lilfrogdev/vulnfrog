@@ -43,12 +43,32 @@ type fimChange struct {
 
 // EvaluateFIM reports integrity changes and suspicious files present in a snapshot.
 func EvaluateFIM(workspaceID string, host models.Host, snap models.Snapshot, prev *models.Snapshot, suppressions []models.Suppression) ([]models.Finding, []models.DriftEvent, []models.SecurityLogEvent) {
+	return EvaluateFIMWithOptions(workspaceID, host, snap, prev, suppressions, snap.CreatedAt, nil)
+}
+
+func EvaluateFIMWithOptions(workspaceID string, host models.Host, snap models.Snapshot, prev *models.Snapshot, suppressions []models.Suppression, refNow time.Time, carried map[string]bool) ([]models.Finding, []models.DriftEvent, []models.SecurityLogEvent) {
 	now := time.Now().UTC()
+	observedAt := snap.CollectedAt
+	if observedAt.IsZero() {
+		observedAt = snap.CreatedAt
+	}
+	if observedAt.IsZero() {
+		observedAt = now
+	}
 	hostname := host.Hostname
 	if hostname == "" {
 		hostname = snap.Facts.Host.Hostname
 	}
 
+	currRef := refNow
+	if currRef.IsZero() {
+		currRef = snap.CreatedAt
+	}
+	if currRef.IsZero() {
+		currRef = now
+	}
+	fimAuthoritative := !carried["fim"] && triageCollectorAuthoritativeFresh(snap.Facts, &snap, "fim", currRef)
+	modernSchema := fimModernSchema(snap.Facts)
 	findings := make([]models.Finding, 0)
 	logs := make([]models.SecurityLogEvent, 0)
 
@@ -56,27 +76,35 @@ func EvaluateFIM(workspaceID string, host models.Host, snap models.Snapshot, pre
 		if entry.Path != ldSoPreloadPath || !entry.Exists {
 			continue
 		}
+		if fimEntryEffectiveState(entry, true, currRef, snap.CreatedAt, modernSchema) != "present" {
+			continue
+		}
+		evidence := map[string]any{
+			"path":   entry.Path,
+			"sha256": entry.SHA256,
+			"mode":   entry.Mode,
+			"uid":    entry.UID,
+			"gid":    entry.GID,
+			"size":   entry.Size,
+		}
+		stampEvidenceProvenance(evidence, snap.ID, observedAt)
+		if !fimAuthoritative {
+			evidence["evidence_unverified"] = true
+		}
 		findings = append(findings, models.Finding{
-			ID:          id.New("fnd"),
-			WorkspaceID: workspaceID,
-			HostID:      host.ID,
-			Hostname:    hostname,
-			SnapshotID:  snap.ID,
-			Fingerprint: Fingerprint(host.ID, RuleFIMLdSoPreloadPresent, entry.Path),
-			RuleID:      RuleFIMLdSoPreloadPresent,
-			Category:    models.CategoryFIM,
-			Severity:    models.SeverityCritical,
-			Status:      models.FindingStatusOpen,
-			Title:       "Suspicious /etc/ld.so.preload file detected",
-			Description: "/etc/ld.so.preload forces the dynamic linker to load an arbitrary shared object into every process, a common technique for hiding rootkits and intercepting credentials.",
-			Evidence: map[string]any{
-				"path":   entry.Path,
-				"sha256": entry.SHA256,
-				"mode":   entry.Mode,
-				"uid":    entry.UID,
-				"gid":    entry.GID,
-				"size":   entry.Size,
-			},
+			ID:             id.New("fnd"),
+			WorkspaceID:    workspaceID,
+			HostID:         host.ID,
+			Hostname:       hostname,
+			SnapshotID:     snap.ID,
+			Fingerprint:    Fingerprint(host.ID, RuleFIMLdSoPreloadPresent, entry.Path),
+			RuleID:         RuleFIMLdSoPreloadPresent,
+			Category:       models.CategoryFIM,
+			Severity:       models.SeverityCritical,
+			Status:         models.FindingStatusOpen,
+			Title:          "Suspicious /etc/ld.so.preload file detected",
+			Description:    "/etc/ld.so.preload forces the dynamic linker to load an arbitrary shared object into every process, a common technique for hiding rootkits and intercepting credentials.",
+			Evidence:       evidence,
 			Remediation:    "Inspect the referenced library, remove /etc/ld.so.preload if it is not expected, and investigate the host for compromise.",
 			RemediationCmd: "sudo cat /etc/ld.so.preload && sudo rm -f /etc/ld.so.preload",
 			Service:        entry.Path,
@@ -87,12 +115,12 @@ func EvaluateFIM(workspaceID string, host models.Host, snap models.Snapshot, pre
 	}
 
 	var drift []models.DriftEvent
-	if prev != nil && snap.Facts.CollectorAuthoritative("fim") && prev.Facts.CollectorReportFor("fim").Status != models.CollectorStatusPartial {
-		changes := fimChanges(prev, snap)
+	if prev != nil && fimAuthoritative && prev.Facts.CollectorAuthoritativeAt("fim", prev.CreatedAt) {
+		changes := fimChangesWithRef(prev, snap, prev.CreatedAt, currRef)
 		drift = fimDriftEvents(workspaceID, host, hostname, prev.ID, snap.ID, changes, now)
 		for _, change := range changes {
 			if change.Path != ldSoPreloadPath || change.Change != "added" {
-				findings = append(findings, fimFinding(workspaceID, host, hostname, snap.ID, change, now))
+				findings = append(findings, fimFinding(workspaceID, host, hostname, snap.ID, change, now, observedAt))
 			}
 			logs = append(logs, fimLogEvent(workspaceID, host, hostname, change, now))
 		}
@@ -102,8 +130,81 @@ func EvaluateFIM(workspaceID string, host models.Host, snap models.Snapshot, pre
 	return findings, drift, logs
 }
 
+func FilterAuthoritativePreAcceptFIMFindings(findings []models.Finding, facts models.SnapshotFacts, refNow time.Time, carried map[string]bool) []models.Finding {
+	if len(findings) == 0 {
+		return findings
+	}
+	if carried != nil && carried["fim"] {
+		return nil
+	}
+	if !facts.CollectorAuthoritativeAt("fim", refNow) {
+		return nil
+	}
+	byPath := fimEntryMap(facts.FIM)
+	modernSchema := fimModernSchema(facts)
+	filtered := make([]models.Finding, 0, len(findings))
+	for _, finding := range findings {
+		path, _ := finding.Evidence["path"].(string)
+		entry, ok := byPath[path]
+		if ok {
+			state := fimEntryEffectiveState(entry, ok, refNow, refNow, modernSchema)
+			if state == "unknown" {
+				continue
+			}
+		}
+		filtered = append(filtered, finding)
+	}
+	return filtered
+}
+
+func fimModernSchema(facts models.SnapshotFacts) bool {
+	if facts.EvidenceSchemaVersion >= models.CurrentEvidenceSchemaVersion {
+		return true
+	}
+	if rep, ok := facts.RawCollectorReport("fim"); ok && rep.SchemaVersion >= models.CurrentEvidenceSchemaVersion {
+		return true
+	}
+	return false
+}
+
+func fimEntryEffectiveState(entry models.FIMEntry, ok bool, refNow, ingestNow time.Time, modernSchema bool) string {
+	if !ok {
+		return "unmonitored"
+	}
+	if modernSchema || entry.Observation != nil {
+		requireObservedAt := modernSchema || entry.Observation.SchemaVersion >= models.CurrentObservationSchemaVersion
+		state, _ := observationAtBoth(entry.Observation, refNow, ingestNow, requireObservedAt)
+		return state
+	}
+	if entry.Exists {
+		return "present"
+	}
+	switch strings.ToLower(strings.TrimSpace(entry.MissingReason)) {
+	case "not_found", "not found":
+		return "absent"
+	default:
+		return "unknown"
+	}
+}
+
+func fimEntryHashDenied(entry models.FIMEntry) bool {
+	switch strings.ToLower(strings.TrimSpace(entry.MissingReason)) {
+	case "permission_denied", "error":
+		return true
+	default:
+		return false
+	}
+}
+
 // fimChanges compares FIM entries between snapshots, sorted by path.
 func fimChanges(prev *models.Snapshot, curr models.Snapshot) []fimChange {
+	if prev == nil {
+		return nil
+	}
+	return fimChangesWithRef(prev, curr, prev.CreatedAt, curr.CreatedAt)
+}
+
+func fimChangesWithRef(prev *models.Snapshot, curr models.Snapshot, prevRef, currRef time.Time) []fimChange {
 	if prev == nil {
 		return nil
 	}
@@ -122,17 +223,19 @@ func fimChanges(prev *models.Snapshot, curr models.Snapshot) []fimChange {
 	sort.Strings(paths)
 
 	prevHadFIM := len(prev.Facts.FIM) > 0
-	currHadFIM := len(curr.Facts.FIM) > 0
 
 	changes := make([]fimChange, 0, len(paths))
 	for _, path := range paths {
 		prevEntry, prevOK := prevEntries[path]
 		currEntry, currOK := currEntries[path]
-		prevExists := prevOK && prevEntry.Exists
-		currExists := currOK && currEntry.Exists
+		prevState := fimEntryEffectiveState(prevEntry, prevOK, prevRef, prev.CreatedAt, fimModernSchema(prev.Facts))
+		currState := fimEntryEffectiveState(currEntry, currOK, currRef, curr.CreatedAt, fimModernSchema(curr.Facts))
 
 		switch {
-		case prevExists && currExists:
+		case prevState == "present" && currState == "present":
+			if !prevEntry.Exists || !currEntry.Exists || fimEntryHashDenied(prevEntry) || fimEntryHashDenied(currEntry) {
+				continue
+			}
 			switch {
 			case (prevEntry.SHA256 != "" && currEntry.SHA256 != "" && prevEntry.SHA256 != currEntry.SHA256) ||
 				(prevEntry.SHA256 != "" && currEntry.SHA256 == ""):
@@ -155,7 +258,7 @@ func fimChanges(prev *models.Snapshot, curr models.Snapshot) []fimChange {
 					Curr:     currEntry,
 				})
 			}
-		case !prevExists && currExists && prevHadFIM:
+		case currState == "present" && (prevState == "absent" || (path == ldSoPreloadPath && prevHadFIM && prevState == "unmonitored")):
 			severity := models.SeverityHigh
 			if path == ldSoPreloadPath {
 				severity = models.SeverityCritical
@@ -167,7 +270,7 @@ func fimChanges(prev *models.Snapshot, curr models.Snapshot) []fimChange {
 				Severity: severity,
 				Curr:     currEntry,
 			})
-		case prevExists && !currExists && currHadFIM:
+		case prevState == "present" && currState == "absent":
 			changes = append(changes, fimChange{
 				Path:     path,
 				Kind:     "fim_removed",
@@ -276,7 +379,7 @@ func fimDriftMetadata(change fimChange) map[string]any {
 	return metadata
 }
 
-func fimFinding(workspaceID string, host models.Host, hostname, snapshotID string, change fimChange, now time.Time) models.Finding {
+func fimFinding(workspaceID string, host models.Host, hostname, snapshotID string, change fimChange, now, observedAt time.Time) models.Finding {
 	evidence := map[string]any{
 		"path":   change.Path,
 		"change": change.Change,
@@ -307,6 +410,7 @@ func fimFinding(workspaceID string, host models.Host, hostname, snapshotID strin
 		evidence["prev_sha256"] = change.Prev.SHA256
 		evidence["prev_mode"] = change.Prev.Mode
 	}
+	stampEvidenceProvenance(evidence, snapshotID, observedAt)
 
 	return models.Finding{
 		ID:             id.New("fnd"),
@@ -328,6 +432,135 @@ func fimFinding(workspaceID string, host models.Host, hostname, snapshotID strin
 		Controls:       ControlsForRule(RuleFIMCriticalFileChanged, string(models.CategoryFIM)),
 		FirstSeenAt:    now,
 		LastSeenAt:     now,
+	}
+}
+
+func isValidFullContainerID(id string) bool {
+	if len(id) != 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func isCanonicalContainerRuntime(rt string) bool {
+	switch strings.ToLower(strings.TrimSpace(rt)) {
+	case "docker", "podman":
+		return true
+	}
+	return false
+}
+
+func containerIdentityKey(ctr models.DockerContainer) string {
+	return strings.ToLower(strings.TrimSpace(ctr.Runtime)) + "\x00" + strings.ToLower(ctr.FullID)
+}
+
+func resolveUniqueAuthoritativeContainer(containers []models.DockerContainer, fullID, runtime string) (models.DockerContainer, bool) {
+	if !isValidFullContainerID(fullID) || !isCanonicalContainerRuntime(runtime) {
+		return models.DockerContainer{}, false
+	}
+	wantID := strings.ToLower(fullID)
+	wantRuntime := strings.ToLower(strings.TrimSpace(runtime))
+	matches := 0
+	var matched models.DockerContainer
+	for _, ctr := range containers {
+		if strings.ToLower(ctr.FullID) != wantID || strings.ToLower(strings.TrimSpace(ctr.Runtime)) != wantRuntime {
+			continue
+		}
+		matches++
+		matched = ctr
+	}
+	if matches != 1 {
+		return models.DockerContainer{}, false
+	}
+	return matched, true
+}
+
+func containerPreloadFingerprintKey(ctr models.DockerContainer) string {
+	if !isValidFullContainerID(ctr.FullID) || !isCanonicalContainerRuntime(ctr.Runtime) {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(ctr.Runtime)) + ":" + strings.ToLower(ctr.FullID)
+}
+
+func evaluateContainerPreloadFindings(host models.Host, snap models.Snapshot, containers []models.DockerContainer, refNow time.Time, carried map[string]bool, add func(findingSpec) models.Finding) {
+	if carried != nil && carried["docker"] {
+		return
+	}
+	hasPreloadObservation := false
+	for _, ctr := range containers {
+		if ctr.PreloadObservation != nil {
+			hasPreloadObservation = true
+			break
+		}
+	}
+	if !hasPreloadObservation {
+		return
+	}
+	observedAt := snap.CreatedAt
+	if observedAt.IsZero() {
+		observedAt = refNow
+	}
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	idCounts := make(map[string]int, len(containers))
+	for _, ctr := range containers {
+		if !isValidFullContainerID(ctr.FullID) || !isCanonicalContainerRuntime(ctr.Runtime) {
+			continue
+		}
+		idCounts[containerIdentityKey(ctr)]++
+	}
+	for _, ctr := range containers {
+		if !isValidFullContainerID(ctr.FullID) || !isCanonicalContainerRuntime(ctr.Runtime) {
+			continue
+		}
+		if idCounts[containerIdentityKey(ctr)] != 1 {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(ctr.State), "running") {
+			continue
+		}
+		state, reason := observationAtBoth(ctr.PreloadObservation, refNow, snap.CreatedAt, true)
+		if state != models.ObservationStatePresent || reason != "" {
+			continue
+		}
+		evidence := map[string]any{
+			"container_id":      ctr.ID,
+			"container_full_id": ctr.FullID,
+			"container_runtime": ctr.Runtime,
+			"container":         ctr.Name,
+			"image":             ctr.Image,
+			"path":              ldSoPreloadPath,
+		}
+		if ctr.PreloadSHA256 != "" {
+			evidence["sha256"] = ctr.PreloadSHA256
+		}
+		if ctr.PreloadTruncated {
+			evidence["truncated"] = true
+		}
+		stampEvidenceProvenance(evidence, snap.ID, observedAt)
+		name := ctr.Name
+		if name == "" {
+			name = ctr.ID
+		}
+		key := containerPreloadFingerprintKey(ctr)
+		add(findingSpec{
+			RuleID:           RuleContainerLdSoPreload,
+			Category:         models.CategoryDocker,
+			Severity:         models.SeverityCritical,
+			Title:            fmt.Sprintf("Container %s has /etc/ld.so.preload present", name),
+			Description:      fmt.Sprintf("Container %q has a /etc/ld.so.preload file, allowing arbitrary shared objects to be injected into processes inside the container.", name),
+			Evidence:         evidence,
+			Remediation:      "Remove /etc/ld.so.preload from the container image or runtime filesystem and rebuild the container from a trusted base image.",
+			Service:          name,
+			FingerprintParts: []string{key, ldSoPreloadPath},
+		})
 	}
 }
 

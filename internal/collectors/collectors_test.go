@@ -25,6 +25,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -3011,4 +3013,441 @@ func TestMissingPodmanSocketReportsUnavailable(t *testing.T) {
 	if !errors.As(err, &statusErr) || statusErr.status != models.CollectorStatusUnavailable {
 		t.Fatalf("missing podman socket status = %v, want %s", err, models.CollectorStatusUnavailable)
 	}
+}
+
+func TestCollectAllEvidenceSchemaVersionAndCapabilities(t *testing.T) {
+	t.Run("canceled collection", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		facts := CollectAll(ctx, Options{CommandTimeout: time.Millisecond})
+		if facts.EvidenceSchemaVersion != models.CurrentEvidenceSchemaVersion {
+			t.Fatalf("EvidenceSchemaVersion = %d, want %d", facts.EvidenceSchemaVersion, models.CurrentEvidenceSchemaVersion)
+		}
+		wantCaps := []string{models.CapabilityEvidenceCoverageV1}
+		if facts.Host.KernelObservation != nil && facts.Host.KernelObservation.State == models.ObservationStatePresent {
+			wantCaps = append(wantCaps, models.CapabilityKernelPosture)
+		}
+		if len(facts.AgentCapabilities) != len(wantCaps) {
+			t.Fatalf("AgentCapabilities = %v, want %v", facts.AgentCapabilities, wantCaps)
+		}
+		for i := range wantCaps {
+			if facts.AgentCapabilities[i] != wantCaps[i] {
+				t.Fatalf("AgentCapabilities = %v, want %v", facts.AgentCapabilities, wantCaps)
+			}
+		}
+		for name, report := range facts.CollectorReports {
+			if report.SchemaVersion != models.CurrentEvidenceSchemaVersion {
+				t.Errorf("%s SchemaVersion = %d, want %d", name, report.SchemaVersion, models.CurrentEvidenceSchemaVersion)
+			}
+			if report.Observation != nil {
+				if err := models.ValidateObservation(*report.Observation); err != nil {
+					t.Errorf("%s invalid observation: %v", name, err)
+				}
+				if report.Observation.State == models.ObservationStateUnknown && (report.Authoritative || report.Status == models.CollectorStatusComplete) {
+					t.Errorf("%s has unknown observation on authoritative/complete report: %+v", name, report)
+				}
+			}
+		}
+	})
+
+	t.Run("process exe capability on linux", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		facts := CollectAll(ctx, Options{CommandTimeout: time.Millisecond, ProcessExeInspection: true})
+		want := []string{models.CapabilityEvidenceCoverageV1}
+		if facts.Host.KernelObservation != nil && facts.Host.KernelObservation.State == models.ObservationStatePresent {
+			want = append(want, models.CapabilityKernelPosture)
+		}
+		if runtime.GOOS == "linux" {
+			want = append(want, models.CapabilityProcessExeInspection)
+			sort.Strings(want)
+			if len(facts.AgentCapabilities) != len(want) {
+				t.Fatalf("AgentCapabilities = %v, want sorted %v", facts.AgentCapabilities, want)
+			}
+			for i := range want {
+				if facts.AgentCapabilities[i] != want[i] {
+					t.Fatalf("AgentCapabilities = %v, want sorted %v", facts.AgentCapabilities, want)
+				}
+			}
+			report := facts.CollectorReports["processes"]
+			if len(report.Capabilities) != 1 || report.Capabilities[0] != models.CapabilityProcessExeInspection {
+				t.Fatalf("processes capabilities = %v, want [%s]", report.Capabilities, models.CapabilityProcessExeInspection)
+			}
+		} else if len(facts.AgentCapabilities) != len(want) {
+			t.Fatalf("AgentCapabilities on non-linux = %v, want %v", facts.AgentCapabilities, want)
+		}
+	})
+
+	t.Run("container preload capability requires active socket", func(t *testing.T) {
+		dir, err := os.MkdirTemp("/tmp", "vf-cap-*")
+		if err != nil {
+			t.Fatalf("mkdirtemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		sockPath := filepath.Join(dir, "d.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix: %v", err)
+		}
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/containers/json" {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			http.NotFound(w, r)
+		})}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		facts := CollectAll(ctx, Options{
+			Mode:                  models.SnapshotModeFast,
+			CommandTimeout:        2 * time.Second,
+			DockerSocket:          sockPath,
+			ContainerPreloadCheck: true,
+			FIMPaths:              []string{filepath.Join(t.TempDir(), "missing-fim")},
+		})
+		hasCapability := false
+		for _, cap := range facts.AgentCapabilities {
+			if cap == models.CapabilityContainerPreloadCheck {
+				hasCapability = true
+			}
+		}
+		if !hasCapability {
+			t.Fatalf("AgentCapabilities = %v, missing %s", facts.AgentCapabilities, models.CapabilityContainerPreloadCheck)
+		}
+		report := facts.CollectorReports["docker"]
+		if len(report.Capabilities) != 1 || report.Capabilities[0] != models.CapabilityContainerPreloadCheck {
+			t.Fatalf("docker capabilities = %v, want [%s]", report.Capabilities, models.CapabilityContainerPreloadCheck)
+		}
+		if report.Status != models.CollectorStatusComplete || !report.Authoritative {
+			t.Fatalf("docker report = %+v, want complete authoritative", report)
+		}
+		for i := 1; i < len(facts.AgentCapabilities); i++ {
+			if facts.AgentCapabilities[i-1] > facts.AgentCapabilities[i] {
+				t.Fatalf("AgentCapabilities not sorted: %v", facts.AgentCapabilities)
+			}
+		}
+
+		withoutOptIn := CollectAll(ctx, Options{
+			Mode:           models.SnapshotModeFast,
+			CommandTimeout: 2 * time.Second,
+			DockerSocket:   sockPath,
+			FIMPaths:       []string{filepath.Join(t.TempDir(), "missing-fim")},
+		})
+		for _, cap := range withoutOptIn.AgentCapabilities {
+			if cap == models.CapabilityContainerPreloadCheck {
+				t.Fatalf("container preload capability present without opt-in: %v", withoutOptIn.AgentCapabilities)
+			}
+		}
+	})
+}
+
+func TestCollectAllPreservesPartialFIMEntriesFromError(t *testing.T) {
+	tooLongPath := "/" + strings.Repeat("a", 5000)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	facts := CollectAll(ctx, Options{
+		Mode:           models.SnapshotModeFast,
+		CommandTimeout: 2 * time.Second,
+		DockerSocket:   filepath.Join(t.TempDir(), "missing.sock"),
+		FIMPaths:       []string{tooLongPath},
+	})
+	report := facts.CollectorReports["fim"]
+	if report.Status != models.CollectorStatusPartial || report.Authoritative {
+		t.Fatalf("fim report = %+v, want partial non-authoritative", report)
+	}
+	found := false
+	for _, entry := range facts.FIM {
+		if entry.Path == tooLongPath {
+			found = true
+			if entry.Observation == nil || entry.Observation.State != models.ObservationStateUnknown || entry.Observation.Reason != models.ObservationReasonPartial {
+				t.Fatalf("too-long FIM entry observation = %+v, want unknown/partial", entry.Observation)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("partial FIM entries dropped on error: %d entries", len(facts.FIM))
+	}
+}
+
+func TestDockerContainerIdentityValidation(t *testing.T) {
+	upper := strings.ToUpper(strings.Repeat("ab", 32))
+	short := "abcdef012345"
+	badHex := strings.Repeat("a", 63) + "g"
+	raw := []byte(fmt.Sprintf(`[
+		{"Id":%q,"Name":"/upper","State":"running"},
+		{"Id":%q,"Name":"/short","State":"running"},
+		{"Id":%q,"Name":"/bad","State":"running"}
+	]`, upper, short, badHex))
+	containers, err := parseDockerInspectJSONWithRuntime(raw, "weird")
+	if err != nil {
+		t.Fatalf("parseDockerInspectJSONWithRuntime: %v", err)
+	}
+	if len(containers) != 3 {
+		t.Fatalf("containers len = %d, want 3", len(containers))
+	}
+	if containers[0].FullID != strings.ToLower(upper) || len(containers[0].FullID) != 64 {
+		t.Fatalf("FullID = %q, want normalized 64-hex id", containers[0].FullID)
+	}
+	if containers[0].Runtime != "docker" {
+		t.Fatalf("Runtime = %q, want canonical docker", containers[0].Runtime)
+	}
+	if containers[1].FullID != "" || containers[1].ID != short {
+		t.Fatalf("short id container = %+v, want empty FullID and short ID", containers[1])
+	}
+	if containers[2].FullID != "" {
+		t.Fatalf("non-hex full id accepted: %+v", containers[2])
+	}
+	rawPodman := []byte(fmt.Sprintf(`[{"Id":%q,"State":"running"}]`, upper))
+	podmanContainers, err := parseDockerInspectJSONWithRuntime(rawPodman, "podman")
+	if err != nil {
+		t.Fatalf("parse podman: %v", err)
+	}
+	if len(podmanContainers) != 1 || podmanContainers[0].Runtime != "podman" {
+		t.Fatalf("podman containers = %+v, want canonical podman runtime", podmanContainers)
+	}
+}
+
+func TestCollectDockerPreloadSkipsUnverifiedContainerIdentity(t *testing.T) {
+	fullA := strings.Repeat("a", 64)
+	fullB := strings.Repeat("b", 64)
+
+	run := func(t *testing.T, listJSON string, inspectHandler func(http.ResponseWriter, *http.Request)) (models.DockerPosture, error, int32) {
+		t.Helper()
+		var archiveRequests atomic.Int32
+		sockPath := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/containers/json":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(listJSON))
+			case strings.HasSuffix(r.URL.Path, "/archive"):
+				archiveRequests.Add(1)
+				http.NotFound(w, r)
+			case inspectHandler != nil:
+				inspectHandler(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+		posture, _, err := collectDockerWithOptions(context.Background(), "docker", sockPath, true)
+		return posture, err, archiveRequests.Load()
+	}
+
+	t.Run("failed inspect", func(t *testing.T) {
+		posture, err, archiveRequests := run(t,
+			fmt.Sprintf(`[{"Id":%q,"Names":["/web"],"Image":"img","State":"running"}]`, fullA),
+			func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "inspect failed", http.StatusInternalServerError)
+			})
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial", got)
+		}
+		if archiveRequests != 0 {
+			t.Fatalf("preload archive requests = %d, want 0", archiveRequests)
+		}
+		if len(posture.Containers) != 1 {
+			t.Fatalf("containers len = %d, want 1", len(posture.Containers))
+		}
+		obs := posture.Containers[0].PreloadObservation
+		if obs == nil || obs.State != models.ObservationStateUnknown ||
+			obs.Reason != models.ObservationReasonPartial || obs.Detail != "container_inspect_failed" {
+			t.Fatalf("preload observation = %+v, want unknown/partial container_inspect_failed", obs)
+		}
+	})
+
+	t.Run("short twelve character id", func(t *testing.T) {
+		const shortID = "abcdef012345"
+		posture, err, archiveRequests := run(t,
+			fmt.Sprintf(`[{"Id":%q,"Names":["/web"],"Image":"img","State":"running"}]`, shortID),
+			func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/containers/"+shortID+"/json" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"Id":%q,"Name":"/web","Config":{"Image":"img"},"State":{"Status":"running"}}`, shortID)
+			})
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial", got)
+		}
+		if archiveRequests != 0 {
+			t.Fatalf("preload archive requests = %d, want 0", archiveRequests)
+		}
+		if len(posture.Containers) != 1 {
+			t.Fatalf("containers len = %d, want 1", len(posture.Containers))
+		}
+		obs := posture.Containers[0].PreloadObservation
+		if obs == nil || obs.State != models.ObservationStateUnknown ||
+			obs.Reason != models.ObservationReasonAmbiguous || obs.Detail != "invalid_or_conflicting_container_identity" {
+			t.Fatalf("preload observation = %+v, want unknown/ambiguous invalid identity", obs)
+		}
+		if posture.Containers[0].FullID != "" {
+			t.Fatalf("short id populated FullID: %+v", posture.Containers[0])
+		}
+	})
+
+	t.Run("conflicting inspect id", func(t *testing.T) {
+		posture, err, archiveRequests := run(t,
+			fmt.Sprintf(`[{"Id":%q,"Names":["/web"],"Image":"img","State":"running"}]`, fullA),
+			func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/containers/"+fullA[:12]+"/json" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"Id":%q,"Name":"/web","Config":{"Image":"img"},"State":{"Status":"running"}}`, fullB)
+			})
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial", got)
+		}
+		if archiveRequests != 0 {
+			t.Fatalf("preload archive requests = %d, want 0", archiveRequests)
+		}
+		if len(posture.Containers) != 1 {
+			t.Fatalf("containers len = %d, want 1", len(posture.Containers))
+		}
+		obs := posture.Containers[0].PreloadObservation
+		if obs == nil || obs.State != models.ObservationStateUnknown ||
+			obs.Reason != models.ObservationReasonAmbiguous || obs.Detail != "invalid_or_conflicting_container_identity" {
+			t.Fatalf("preload observation = %+v, want unknown/ambiguous identity conflict", obs)
+		}
+	})
+
+	t.Run("duplicate full ids", func(t *testing.T) {
+		listJSON := fmt.Sprintf(`[
+			{"Id":%q,"Names":["/one"],"Image":"img","State":"running"},
+			{"Id":%q,"Names":["/two"],"Image":"img","State":"running"}
+		]`, fullA, fullA)
+		posture, err, archiveRequests := run(t, listJSON, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/containers/"+fullA[:12]+"/json" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"Id":%q,"Name":"/one","Config":{"Image":"img"},"State":{"Status":"running"}}`, fullA)
+		})
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial", got)
+		}
+		if archiveRequests != 0 {
+			t.Fatalf("preload archive requests = %d, want 0", archiveRequests)
+		}
+		if len(posture.Containers) != 2 {
+			t.Fatalf("containers len = %d, want 2", len(posture.Containers))
+		}
+		for i, ctr := range posture.Containers {
+			obs := ctr.PreloadObservation
+			if obs == nil || obs.State != models.ObservationStateUnknown ||
+				obs.Reason != models.ObservationReasonAmbiguous || obs.Detail != "invalid_or_conflicting_container_identity" {
+				t.Fatalf("container %d preload observation = %+v, want unknown/ambiguous duplicate identity", i, obs)
+			}
+		}
+	})
+
+	t.Run("duplicate full ids across truncation boundary", func(t *testing.T) {
+		fullDuplicate := strings.Repeat("a", 64)
+		ids := make([]string, maxDockerContainers+1)
+		shortToID := make(map[string]string, len(ids))
+		shortToState := make(map[string]string, len(ids))
+		for i := range ids {
+			if i == 0 || i == maxDockerContainers {
+				ids[i] = fullDuplicate
+			} else {
+				ids[i] = fmt.Sprintf("%012x", i+1) + strings.Repeat("0", 52)
+			}
+			short := ids[i][:12]
+			shortToID[short] = ids[i]
+			if i == 0 || i == maxDockerContainers {
+				shortToState[short] = "running"
+			} else {
+				shortToState[short] = "exited"
+			}
+		}
+		var list strings.Builder
+		list.WriteByte('[')
+		for i, id := range ids {
+			if i > 0 {
+				list.WriteByte(',')
+			}
+			fmt.Fprintf(&list, `{"Id":%q,"Names":["/c%d"],"Image":"img","State":%q}`, id, i, shortToState[id[:12]])
+		}
+		list.WriteByte(']')
+		posture, err, archiveRequests := run(t, list.String(), func(w http.ResponseWriter, r *http.Request) {
+			short := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/containers/"), "/json")
+			id := shortToID[short]
+			if id == "" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"Id":%q,"Name":"/c","Config":{"Image":"img"},"State":{"Status":%q}}`, id, shortToState[short])
+		})
+		if got := statusOf(t, err); got != models.CollectorStatusPartial {
+			t.Fatalf("status = %q, want partial", got)
+		}
+		if archiveRequests != 0 {
+			t.Fatalf("preload archive requests = %d, want 0", archiveRequests)
+		}
+		if len(posture.Containers) != maxDockerContainers {
+			t.Fatalf("containers len = %d, want %d", len(posture.Containers), maxDockerContainers)
+		}
+		obs := posture.Containers[0].PreloadObservation
+		if obs == nil || obs.State != models.ObservationStateUnknown ||
+			obs.Reason != models.ObservationReasonAmbiguous || obs.Detail != "invalid_or_conflicting_container_identity" {
+			t.Fatalf("container 1 preload observation = %+v, want unknown/ambiguous duplicate identity", obs)
+		}
+	})
+}
+
+func TestCollectNodePostureKernelTruncationAndKsplice(t *testing.T) {
+	t.Run("inactive sysfs with active ksplice", func(t *testing.T) {
+		root := t.TempDir()
+		writeHostTestFile(t, root, "etc/os-release", "ID=debian\nVERSION_ID=\"12\"\n")
+		writeHostTestFile(t, root, "proc/sys/kernel/osrelease", "6.1.0-27-amd64\n")
+		writeHostTestFile(t, root, "proc/version", "Linux version 6.1.0-27-amd64 () #1 SMP Debian 6.1.119-1\n")
+		writeHostTestFile(t, root, "sys/kernel/livepatch/patch-1/enabled", "0\n")
+		if err := os.MkdirAll(filepath.Join(root, "sys", "kernel", "ksplice", "patchA"), 0o755); err != nil {
+			t.Fatalf("mkdir ksplice: %v", err)
+		}
+		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-1", HostRoot: root, Mode: models.SnapshotModeFast})
+		livepatch := facts.Host.KernelLivepatch
+		if livepatch == nil || !livepatch.Active || livepatch.State != models.ObservationStatePresent || livepatch.Provider != "ksplice" {
+			t.Fatalf("KernelLivepatch = %+v, want active ksplice", livepatch)
+		}
+	})
+
+	t.Run("truncated proc version omits capability", func(t *testing.T) {
+		root := t.TempDir()
+		writeHostTestFile(t, root, "etc/os-release", "ID=debian\nVERSION_ID=\"12\"\n")
+		writeHostTestFile(t, root, "proc/sys/kernel/osrelease", "6.1.0-27-amd64\n")
+		writeHostTestFile(t, root, "proc/version", strings.Repeat("v", maxProcVersionBytes+1))
+		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-1", HostRoot: root, Mode: models.SnapshotModeFast})
+		obs := facts.Host.KernelObservation
+		if obs == nil || obs.State != models.ObservationStateUnknown || obs.Reason != models.ObservationReasonTruncated {
+			t.Fatalf("KernelObservation = %+v, want unknown/truncated", obs)
+		}
+		for _, capability := range facts.AgentCapabilities {
+			if capability == models.CapabilityKernelPosture {
+				t.Fatalf("AgentCapabilities = %v, must omit kernel posture for truncated version", facts.AgentCapabilities)
+			}
+		}
+	})
+
+	t.Run("truncated livepatch enabled", func(t *testing.T) {
+		root := t.TempDir()
+		writeHostTestFile(t, root, "etc/os-release", "ID=debian\nVERSION_ID=\"12\"\n")
+		writeHostTestFile(t, root, "proc/sys/kernel/osrelease", "6.1.0-27-amd64\n")
+		writeHostTestFile(t, root, "proc/version", "Linux version 6.1.0-27-amd64 () #1 SMP Debian 6.1.119-1\n")
+		writeHostTestFile(t, root, "sys/kernel/livepatch/patch-1/enabled", strings.Repeat("1", maxLivepatchEnabledBytes+1))
+		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-1", HostRoot: root, Mode: models.SnapshotModeFast})
+		livepatch := facts.Host.KernelLivepatch
+		if livepatch == nil || livepatch.State != models.ObservationStateUnknown ||
+			livepatch.Reason != models.ObservationReasonTruncated ||
+			livepatch.Detail != "livepatch_enabled_truncated" {
+			t.Fatalf("KernelLivepatch = %+v, want unknown/truncated", livepatch)
+		}
+	})
 }

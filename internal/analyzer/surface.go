@@ -800,10 +800,12 @@ func isLoopbackHost(host string) bool {
 }
 
 func ComputeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding) []models.AttackSurfaceEntry {
-	return computeAttackSurface(host, snap, findings, newSnapshotIndex(snap.Facts, false), time.Now().UTC())
+	return computeAttackSurface(host, snap, findings, newSnapshotIndex(snap.Facts, false), time.Now().UTC(), nil)
 }
-func computeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding, idx *snapshotIndex, now time.Time) []models.AttackSurfaceEntry {
+func computeAttackSurface(host models.Host, snap models.Snapshot, findings []models.Finding, idx *snapshotIndex, now time.Time, carried map[string]bool) []models.AttackSurfaceEntry {
 	facts := snap.Facts
+	portsFresh := !carried["ports"] && triageListenerEvidenceFresh(facts, &snap, now)
+	_, canExposeStale := staleLibrarySocketEvidence(&snap, now, carried, portsFresh)
 	fIdx := newSurfaceFindingIndex(findings)
 	entries := make([]models.AttackSurfaceEntry, 0, len(facts.Ports))
 	for _, socket := range facts.Ports {
@@ -847,6 +849,11 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 				si++
 			}
 			finding := fIdx.active[candidate]
+			if finding.RuleID == RuleServiceNeedsRestart && (!canExposeStale || idx.socketIsContainerOwned(socket) ||
+				!staleFindingOwnsSocket(finding, effectiveSocket, facts.StaleLibraries) ||
+				!evidenceBool(finding.Evidence, "public_exposed") || status != FirewallStatusExposed) {
+				continue
+			}
 			if effectivePort := findingEffectivePort(finding); effectivePort > 0 && effectiveSocket.Port != effectivePort {
 				continue
 			}
@@ -902,7 +909,7 @@ func computeAttackSurface(host models.Host, snap models.Snapshot, findings []mod
 			Toxic:          toxic,
 			FindingIDs:     findingIDs,
 			FindingCount:   openFindings,
-			Summary:        surfaceSummary(effectiveSocket, status, containerName, host, facts, idx.fwIdx, now),
+			Summary:        surfaceSummary(effectiveSocket, status, containerName, host, facts, idx.fwIdx, now, snap.CreatedAt, carried, portsFresh),
 		})
 	}
 
@@ -1144,7 +1151,7 @@ func findingMatchesSocketIdentityWithResolution(finding models.Finding, socket m
 	return true
 }
 
-func surfaceSummary(socket models.ListeningSocket, status, containerName string, host models.Host, facts models.SnapshotFacts, fwIdx firewallIndex, now time.Time) string {
+func surfaceSummary(socket models.ListeningSocket, status, containerName string, host models.Host, facts models.SnapshotFacts, fwIdx firewallIndex, now, ingestNow time.Time, carried map[string]bool, portsFresh bool) string {
 	service := strings.TrimSpace(socket.Process)
 	if service == "" {
 		if isSensitivePort(socket.Port) {
@@ -1156,16 +1163,20 @@ func surfaceSummary(socket models.ListeningSocket, status, containerName string,
 		}
 	}
 	state := "listening"
-	switch status {
-	case FirewallStatusExposed:
-		scope := classifyExposureScope(socket, host, facts, fwIdx, now, true)
+	switch {
+	case !portsFresh:
+		state = "listener evidence unverified"
+	case status == FirewallStatusExposed:
+		scope := classifyExposureScopeWithOptions(socket, host, facts, fwIdx, now, ingestNow, carried, true)
 		state = exposureScopeSummaryPhrase(scope)
-	case FirewallStatusRestricted:
-		state = "restricted by host firewall"
-	case FirewallStatusBlocked:
-		state = "blocked by host firewall"
-	case FirewallStatusLoopback:
+	case status == FirewallStatusLoopback:
 		state = "listening on loopback"
+	case !firewallEvidenceVerifiedWithOptions(facts, fwIdx, socket, now, ingestNow, carried, false):
+		state = "host firewall status unverified"
+	case status == FirewallStatusRestricted:
+		state = "restricted by host firewall"
+	case status == FirewallStatusBlocked:
+		state = "blocked by host firewall"
 	}
 	summary := fmt.Sprintf("%s/%d %s %s", normalizeProtocol(socket.Protocol), socket.Port, service, state)
 	if containerName != "" {

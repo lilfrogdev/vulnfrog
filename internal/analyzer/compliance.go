@@ -68,6 +68,11 @@ var ruleControls = map[string][]string{
 	RuleToxicPublicSSH:       {"IA-2", "AC-6", "SC-7"},
 	RuleServiceNeedsRestart:  {"SI-2", "RA-5"},
 
+	RuleProcessMasquerade:    {"SI-4", "SI-7"},
+	RuleProcessFileless:      {"SI-4", "SI-7"},
+	RuleContainerLdSoPreload: {"SI-7", "SC-39", "CM-6"},
+	RuleKernelRebootRequired: {"SI-2", "RA-5"},
+
 	RuleComplianceFIPSDisabled:        {"SC-13"},
 	RuleComplianceAuditdInactive:      {"AU-2", "AU-12"},
 	RuleComplianceASLRWeak:            {"SI-16", "CM-6"},

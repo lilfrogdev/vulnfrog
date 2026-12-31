@@ -1739,9 +1739,12 @@ func TestCarryForwardUnverifiedFindingsCollectorCompleteness(t *testing.T) {
 	}
 
 	t.Run("complete", func(t *testing.T) {
+		now := time.Now().UTC()
 		res := &AnalysisResult{}
 		facts := models.SnapshotFacts{CollectorReports: map[string]models.CollectorReport{
-			"packages": {Status: models.CollectorStatusComplete},
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ports":    {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
 		}}
 		CarryForwardUnverifiedFindings(res, facts, previous, false, false)
 		if len(res.Findings) != 0 {
@@ -1749,18 +1752,25 @@ func TestCarryForwardUnverifiedFindingsCollectorCompleteness(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy-complete", func(t *testing.T) {
+	t.Run("missing raw reports fail closed", func(t *testing.T) {
 		res := &AnalysisResult{}
 		CarryForwardUnverifiedFindings(res, models.SnapshotFacts{}, previous, false, false)
-		if len(res.Findings) != 0 {
-			t.Fatalf("carried findings = %d, want 0", len(res.Findings))
+		if len(res.Findings) != 2 {
+			t.Fatalf("carried findings = %d, want 2 (missing raw reports must not resolve open findings)", len(res.Findings))
 		}
 	})
 
 	t.Run("osv failed narrows toxic carry-forward", func(t *testing.T) {
+		now := time.Now().UTC()
 		sshToxic := models.Finding{Fingerprint: "fp-ssh-toxic", RuleID: RuleToxicPublicSSH, Category: models.CategoryToxicCombo, Severity: models.SeverityCritical, Status: models.FindingStatusOpen}
 		res := &AnalysisResult{}
-		CarryForwardUnverifiedFindings(res, models.SnapshotFacts{}, map[string]models.Finding{
+		facts := models.SnapshotFacts{CollectorReports: map[string]models.CollectorReport{
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ports":    {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ssh":      {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		}}
+		CarryForwardUnverifiedFindings(res, facts, map[string]models.Finding{
 			cve.Fingerprint:      cve,
 			toxic.Fingerprint:    toxic,
 			sshToxic.Fingerprint: sshToxic,
@@ -1776,10 +1786,17 @@ func TestCarryForwardUnverifiedFindingsCollectorCompleteness(t *testing.T) {
 	})
 
 	t.Run("fim transition", func(t *testing.T) {
+		now := time.Now().UTC()
 		transition := models.Finding{Fingerprint: "fp-fim-changed", RuleID: RuleFIMCriticalFileChanged, Category: models.CategoryFIM, Severity: models.SeverityHigh, Status: models.FindingStatusOpen}
 		preload := models.Finding{Fingerprint: "fp-preload", RuleID: RuleFIMLdSoPreloadPresent, Category: models.CategoryFIM, Severity: models.SeverityCritical, Status: models.FindingStatusOpen}
+		facts := models.SnapshotFacts{
+			FIM: []models.FIMEntry{{Path: ldSoPreloadPath, Exists: false, MissingReason: "not_found"}},
+			CollectorReports: map[string]models.CollectorReport{
+				"fim": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			},
+		}
 		res := &AnalysisResult{}
-		CarryForwardUnverifiedFindings(res, models.SnapshotFacts{}, map[string]models.Finding{
+		CarryForwardUnverifiedFindings(res, facts, map[string]models.Finding{
 			transition.Fingerprint: transition,
 			preload.Fingerprint:    preload,
 		}, true, false)
@@ -1787,19 +1804,57 @@ func TestCarryForwardUnverifiedFindingsCollectorCompleteness(t *testing.T) {
 			t.Fatalf("carried findings = %+v, want only %s", res.Findings, RuleFIMCriticalFileChanged)
 		}
 	})
+
+	t.Run("fim preload omitted or denied carries forward", func(t *testing.T) {
+		preload := models.Finding{
+			Fingerprint: "fp-preload", RuleID: RuleFIMLdSoPreloadPresent, Category: models.CategoryFIM,
+			Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+			Evidence: map[string]any{"path": ldSoPreloadPath, "evidence_observed_at": "2026-01-01T00:00:00Z", "evidence_snapshot_id": "snap_prev"},
+		}
+		omitted := models.SnapshotFacts{}
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindings(res, omitted, map[string]models.Finding{preload.Fingerprint: preload}, false, false)
+		if len(res.Findings) != 1 || res.Findings[0].RuleID != RuleFIMLdSoPreloadPresent {
+			t.Fatalf("omitted preload entry findings = %+v, want carried forward", res.Findings)
+		}
+		if res.Findings[0].Evidence["evidence_carried_forward"] != true || res.Findings[0].Evidence["evidence_snapshot_id"] != "snap_prev" {
+			t.Fatalf("carried evidence = %+v", res.Findings[0].Evidence)
+		}
+		if _, mutated := preload.Evidence["evidence_carried_forward"]; mutated {
+			t.Fatalf("previous evidence mutated in place: %+v", preload.Evidence)
+		}
+
+		denied := models.SnapshotFacts{FIM: []models.FIMEntry{{
+			Path: ldSoPreloadPath, Exists: true, MissingReason: "permission_denied",
+			Observation: &models.Observation{State: models.ObservationStateUnknown, Reason: models.ObservationReasonDenied},
+		}}}
+		res = &AnalysisResult{}
+		CarryForwardUnverifiedFindings(res, denied, map[string]models.Finding{preload.Fingerprint: preload}, false, false)
+		if len(res.Findings) != 1 || res.Findings[0].RuleID != RuleFIMLdSoPreloadPresent {
+			t.Fatalf("denied preload entry findings = %+v, want carried forward", res.Findings)
+		}
+	})
 }
 
 func TestComputeDriftSkipsNonAuthoritativeCollectors(t *testing.T) {
-	prev := models.Snapshot{ID: "snap_prev", Facts: models.SnapshotFacts{
+	now := time.Now().UTC()
+	prev := models.Snapshot{ID: "snap_prev", CreatedAt: now.Add(-time.Minute), Facts: models.SnapshotFacts{
 		Packages: []models.PackageInfo{{Name: "openssl", Version: "3.0.0", Arch: "amd64", Ecosystem: "Ubuntu"}},
 		FIM:      []models.FIMEntry{{Path: "/etc/passwd", Exists: true, SHA256: "aaa"}},
+		CollectorReports: map[string]models.CollectorReport{
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now.Add(-time.Minute)},
+			"fim":      {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now.Add(-time.Minute)},
+		},
 	}}
 	makeCurr := func(packagesStatus, fimStatus string) models.Snapshot {
-		return models.Snapshot{ID: "snap_curr", Facts: models.SnapshotFacts{
-			FIM: []models.FIMEntry{{Path: "/etc/group", Exists: true, SHA256: "bbb"}},
+		return models.Snapshot{ID: "snap_curr", CreatedAt: now, Facts: models.SnapshotFacts{
+			FIM: []models.FIMEntry{
+				{Path: "/etc/group", Exists: true, SHA256: "bbb"},
+				{Path: "/etc/passwd", Exists: false, MissingReason: "not_found"},
+			},
 			CollectorReports: map[string]models.CollectorReport{
-				"packages": {Status: packagesStatus},
-				"fim":      {Status: fimStatus},
+				"packages": {Status: packagesStatus, Authoritative: packagesStatus == models.CollectorStatusComplete, CollectedAt: now},
+				"fim":      {Status: fimStatus, Authoritative: fimStatus == models.CollectorStatusComplete, CollectedAt: now},
 			},
 		}}
 	}
@@ -1814,6 +1869,17 @@ func TestComputeDriftSkipsNonAuthoritativeCollectors(t *testing.T) {
 	control := ComputeDrift("ws_1", baseHost(), prev, makeCurr(models.CollectorStatusComplete, models.CollectorStatusComplete))
 	if !hasDriftKind(control, "package_removed") || !hasDriftKind(control, "fim_removed") {
 		t.Fatalf("authoritative control drift missing removal events: %+v", control)
+	}
+
+	omitted := models.Snapshot{ID: "snap_omitted", Facts: models.SnapshotFacts{
+		FIM: []models.FIMEntry{{Path: "/etc/group", Exists: true, SHA256: "bbb"}},
+		CollectorReports: map[string]models.CollectorReport{
+			"packages": {Status: models.CollectorStatusComplete},
+			"fim":      {Status: models.CollectorStatusComplete},
+		},
+	}}
+	if events := ComputeDrift("ws_1", baseHost(), prev, omitted); hasDriftKind(events, "fim_removed") {
+		t.Fatalf("omitted FIM entry produced fim_removed drift: %+v", events)
 	}
 
 	partialPrev := prev
@@ -1834,6 +1900,9 @@ func TestPackageUpgradeCommand(t *testing.T) {
 	}{
 		{models.PackageInfo{Name: "openssl", Manager: "apk"}, "sudo apk update && sudo apk upgrade openssl"},
 		{models.PackageInfo{Name: "openssl", Manager: "rpm"}, "sudo dnf upgrade -y openssl"},
+		{models.PackageInfo{Name: "OpenSSL", Ecosystem: "Oracle Linux:9"}, "sudo dnf upgrade -y OpenSSL"},
+		{models.PackageInfo{Name: "OpenSSL", Ecosystem: "sles-sap:15.5", Manager: "rpm"}, "sudo zypper update OpenSSL"},
+		{models.PackageInfo{Name: "OpenSSL", Ecosystem: "opensuse-leap"}, "sudo zypper update OpenSSL"},
 		{models.PackageInfo{Name: "openssl", Manager: "dpkg"}, "sudo apt-get update && sudo apt-get install --only-upgrade openssl"},
 		{models.PackageInfo{Name: "openssl"}, "sudo apt-get update && sudo apt-get install --only-upgrade openssl"},
 	}
@@ -2146,7 +2215,11 @@ func TestOSVCacheSweepsExpiredBeforeEvictingLive(t *testing.T) {
 }
 
 func staleLibrarySnapshot(facts models.SnapshotFacts) models.Snapshot {
-	return models.Snapshot{ID: "snap_stale", WorkspaceID: "ws_1", HostID: "host_1", Facts: facts}
+	now := time.Now().UTC()
+	facts.CollectorReports = map[string]models.CollectorReport{
+		"ports": lane4aKernelTestReport(now), "firewall": lane4aKernelTestReport(now), "stale_libraries": lane4aKernelTestReport(now),
+	}
+	return models.Snapshot{ID: "snap_stale", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
 }
 
 func TestStaleLibraryFindings(t *testing.T) {
@@ -2154,7 +2227,7 @@ func TestStaleLibraryFindings(t *testing.T) {
 
 	t.Run("public critical library is high", func(t *testing.T) {
 		facts := models.SnapshotFacts{
-			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 443, Process: "nginx", Public: true}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 443, PID: 100, Process: "nginx", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 			StaleLibraries: []models.StaleLibraryProcess{{
 				PID: 100, Comm: "nginx", User: "www-data", Service: "nginx.service",
@@ -2186,7 +2259,7 @@ func TestStaleLibraryFindings(t *testing.T) {
 
 	t.Run("local listener is medium", func(t *testing.T) {
 		facts := models.SnapshotFacts{
-			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8080, Process: "api", Public: false}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8080, PID: 200, Process: "api", Public: false}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: true, DefaultInbound: "deny"},
 			StaleLibraries: []models.StaleLibraryProcess{{
 				PID: 200, Comm: "api", Service: "api.service", ListeningPorts: []int{8080},
@@ -2219,7 +2292,7 @@ func TestStaleLibraryFindings(t *testing.T) {
 
 	t.Run("public non-critical library is medium", func(t *testing.T) {
 		facts := models.SnapshotFacts{
-			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8000, Process: "app", Public: true}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 8000, PID: 400, Process: "app", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 			StaleLibraries: []models.StaleLibraryProcess{{
 				PID: 400, Comm: "app", Service: "app.service", ListeningPorts: []int{8000},
@@ -2232,7 +2305,7 @@ func TestStaleLibraryFindings(t *testing.T) {
 
 	t.Run("worker pids deduplicate into one finding", func(t *testing.T) {
 		facts := models.SnapshotFacts{
-			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 80, Process: "nginx", Public: true}},
+			Ports:    []models.ListeningSocket{{Protocol: "tcp", Port: 80, PID: 101, Process: "nginx", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 			StaleLibraries: []models.StaleLibraryProcess{
 				{PID: 101, Comm: "nginx", Service: "nginx.service", ListeningPorts: []int{80}, DeletedLibs: []string{"/usr/lib/libssl.so.3"}},
@@ -2348,10 +2421,19 @@ func TestOfflineBundleQueryBatchDuplicateEmptyIDOrdering(t *testing.T) {
 	}
 	for _, pkg := range []models.PackageInfo{pkgs[0], pkgs[1]} {
 		var want []Vulnerability
+		aliasesByID := make(map[string][]string)
 		for _, adv := range advisories {
-			if v, ok := matchBundleAdvisory(adv, pkg); ok {
-				want = mergeVulnerabilities(want, []Vulnerability{v})
+			if er, ar := bundleAdvisoryVersionRanges(adv, pkg); len(er) > 0 || len(ar) > 0 {
+				cid := strings.ToUpper(strings.TrimSpace(adv.ID))
+				aliasesByID[cid] = append(aliasesByID[cid], adv.Aliases...)
 			}
+			if v, ok := matchBundleAdvisory(adv, pkg); ok {
+				want = mergeVulnerabilitiesForEcosystem(osvEcosystem(pkg), want, []Vulnerability{v})
+			}
+		}
+		for i := range want {
+			cid := strings.ToUpper(strings.TrimSpace(want[i].ID))
+			want[i].Aliases = unionSortedAliases(want[i].Aliases, aliasesByID[cid])
 		}
 		gotVulns := got[pkgKey(pkg)]
 		if len(gotVulns) != len(want) {
@@ -2612,6 +2694,254 @@ func TestComputeAttackSurfaceMixedTailscaleOwners(t *testing.T) {
 	}
 }
 
+func TestCarryForwardKernelFindingsLifecycle(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	prevObserved := "2026-12-28T12:00:00Z"
+	rebootFP := Fingerprint("host_1", RuleKernelRebootRequired)
+	cveFP := Fingerprint("host_1", RuleCVEPackage, "package", "linux-image-6.1.0-27-amd64", "debian:12")
+	reboot := models.Finding{
+		Fingerprint: rebootFP, RuleID: RuleKernelRebootRequired, Category: models.CategoryExposure,
+		Severity: models.SeverityMedium, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"installed_kernel_version": "6.1.120-1",
+			"evidence_observed_at":     prevObserved,
+			"evidence_snapshot_id":     "snap_prev",
+		},
+	}
+	cve := models.Finding{
+		Fingerprint: cveFP, RuleID: RuleCVEPackage, Category: models.CategoryCVE,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"package":              "linux-image-6.1.0-27-amd64",
+			"kernel_package":       true,
+			"evidence_observed_at": prevObserved,
+			"evidence_snapshot_id": "snap_prev",
+		},
+	}
+	previous := map[string]models.Finding{rebootFP: reboot, cveFP: cve}
+	rebootedPackages := []models.PackageInfo{lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1")}
+	rebootedFacts := lane4aKernelTestFacts(now, "6.1.0-28-amd64", "6.1.120-1", rebootedPackages)
+
+	res := &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, rebootedFacts, previous, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+		OSVEvaluated: false, OSVFailed: false, KernelQuerySucceeded: false,
+	})
+	if len(res.Findings) != 1 || res.Findings[0].RuleID != RuleCVEPackage {
+		t.Fatalf("disabled OSV carried = %+v, want only running-kernel CVE", res.Findings)
+	}
+	carried := res.Findings[0]
+	if carried.Evidence["evidence_carried_forward"] != true ||
+		carried.Evidence["evidence_observed_at"] != prevObserved ||
+		carried.Evidence["evidence_snapshot_id"] != "snap_prev" {
+		t.Fatalf("carried kernel evidence = %+v", carried.Evidence)
+	}
+	if _, mutated := cve.Evidence["evidence_carried_forward"]; mutated {
+		t.Fatalf("previous kernel evidence mutated: %+v", cve.Evidence)
+	}
+
+	oldFacts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", []models.PackageInfo{
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+		lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+	})
+	res = &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, oldFacts, previous, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+		OSVEvaluated: true, OSVFailed: true, KernelQuerySucceeded: false,
+	})
+	if len(res.Findings) != 2 {
+		t.Fatalf("OSV failure carried = %+v, want reboot and kernel CVE", res.Findings)
+	}
+
+	livepatchFacts := oldFacts
+	livepatchFacts.Host.KernelLivepatch = &models.KernelLivepatchInfo{Active: true, State: models.ObservationStatePresent}
+	res = &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, livepatchFacts, previous, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+		OSVEvaluated: true, OSVFailed: false, KernelQuerySucceeded: true,
+	})
+	if len(res.Findings) != 2 {
+		t.Fatalf("livepatched carried = %+v, want reboot and kernel CVE", res.Findings)
+	}
+
+	emitted := models.Finding{
+		Fingerprint: cveFP, RuleID: RuleCVEPackage, Category: models.CategoryCVE,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"package":              "linux-image-6.1.0-28-amd64",
+			"kernel_package":       true,
+			"evidence_observed_at": now.Format(time.RFC3339Nano),
+			"evidence_snapshot_id": "snap_curr",
+		},
+	}
+	res = &AnalysisResult{Findings: []models.Finding{emitted}}
+	CarryForwardUnverifiedFindingsWithOptions(res, rebootedFacts, previous, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+		OSVEvaluated: true, OSVFailed: true, KernelQuerySucceeded: false,
+	})
+	if len(res.Findings) != 1 || res.Findings[0].Evidence["evidence_snapshot_id"] != "snap_prev" ||
+		res.Findings[0].Evidence["evidence_carried_forward"] != true {
+		t.Fatalf("same-fingerprint kernel CVE protection = %+v", res.Findings)
+	}
+	if _, mutated := cve.Evidence["evidence_carried_forward"]; mutated {
+		t.Fatalf("previous kernel evidence mutated on same-fingerprint protection: %+v", cve.Evidence)
+	}
+}
+
+func TestCarryForwardPreloadAndProcessPIDFirst(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	prevPreload := models.Finding{
+		Fingerprint: Fingerprint("host_1", RuleFIMLdSoPreloadPresent, ldSoPreloadPath), RuleID: RuleFIMLdSoPreloadPresent,
+		Category: models.CategoryFIM, Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"path": ldSoPreloadPath, "evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	facts := models.SnapshotFacts{
+		EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+		CollectorReports:      map[string]models.CollectorReport{"fim": lane4aKernelTestReport(now)},
+		FIM: []models.FIMEntry{{
+			Path: ldSoPreloadPath, Exists: true, MissingReason: "permission_denied",
+			Observation: &models.Observation{State: models.ObservationStateUnknown, Reason: models.ObservationReasonDenied, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &now},
+		}},
+	}
+	emitted := models.Finding{
+		Fingerprint: prevPreload.Fingerprint, RuleID: RuleFIMLdSoPreloadPresent,
+		Category: models.CategoryFIM, Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{"path": ldSoPreloadPath, "evidence_observed_at": now.Format(time.RFC3339Nano), "evidence_snapshot_id": "snap_curr"},
+	}
+	res := &AnalysisResult{Findings: []models.Finding{emitted}}
+	CarryForwardUnverifiedFindingsWithOptions(res, facts, map[string]models.Finding{prevPreload.Fingerprint: prevPreload}, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+	})
+	if len(res.Findings) != 1 || res.Findings[0].Evidence["evidence_snapshot_id"] != "snap_prev" ||
+		res.Findings[0].Evidence["evidence_carried_forward"] != true {
+		t.Fatalf("FIM preload protection = %+v", res.Findings)
+	}
+
+	procFP := Fingerprint("host_1", RuleProcessMasquerade, "55", "100")
+	prevProc := models.Finding{
+		Fingerprint: procFP, RuleID: RuleProcessMasquerade, Category: models.CategoryFIM,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{"pid": 55, "start_time_ticks": uint64(100), "comm": "sshd", "exe": "/tmp/evil"},
+	}
+	processFacts := models.SnapshotFacts{
+		EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+		AgentCapabilities:     []string{models.CapabilityProcessExeInspection},
+		CollectorReports: map[string]models.CollectorReport{
+			"processes": lane4aKernelTestReport(now, models.CapabilityProcessExeInspection),
+		},
+		Processes: []models.ProcessInfo{{
+			PID: 55, StartTimeTicks: 0, Comm: "sshd", Exe: "/tmp/evil",
+			ExeObservation: &models.Observation{State: models.ObservationStateUnknown, Reason: models.ObservationReasonDenied, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &now},
+		}},
+	}
+	res = &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, processFacts, map[string]models.Finding{procFP: prevProc}, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+	})
+	if len(res.Findings) != 1 || res.Findings[0].Fingerprint != procFP {
+		t.Fatalf("live PID with unknown identity carried = %+v, want carried", res.Findings)
+	}
+
+	processFacts.Processes = nil
+	res = &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, processFacts, map[string]models.Finding{procFP: prevProc}, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+	})
+	if len(res.Findings) != 0 {
+		t.Fatalf("exited PID carried = %+v, want closed", res.Findings)
+	}
+}
+
+func TestCarryForwardContainerPreloadStrictIdentity(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	fullID := "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+	fp := Fingerprint("host_1", RuleContainerLdSoPreload, "docker:"+fullID, ldSoPreloadPath)
+	prev := models.Finding{
+		Fingerprint: fp, RuleID: RuleContainerLdSoPreload, Category: models.CategoryDocker,
+		Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"container_full_id": fullID, "container_runtime": "docker", "path": ldSoPreloadPath,
+			"evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	obsAt := now.Add(-30 * time.Second)
+	baseFacts := models.SnapshotFacts{
+		EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+		CollectorReports: map[string]models.CollectorReport{
+			"docker": lane4aKernelTestReport(now, models.CapabilityContainerPreloadCheck),
+		},
+	}
+	container := models.DockerContainer{
+		ID: fullID[:12], FullID: fullID, Runtime: "docker", Name: "web", State: "running",
+		PreloadObservation: &models.Observation{State: models.ObservationStateAbsent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &obsAt},
+	}
+	previous := map[string]models.Finding{fp: prev}
+
+	closedFacts := baseFacts
+	closedFacts.Docker.Containers = []models.DockerContainer{container}
+	res := &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, closedFacts, previous, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+	})
+	if len(res.Findings) != 0 {
+		t.Fatalf("verified absent container preload carried = %+v, want closed", res.Findings)
+	}
+
+	stopped := container
+	stopped.State = "exited"
+	stoppedFacts := baseFacts
+	stoppedFacts.Docker.Containers = []models.DockerContainer{stopped}
+	res = &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, stoppedFacts, previous, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+	})
+	if len(res.Findings) != 1 {
+		t.Fatalf("stopped container carried = %+v, want carried forward", res.Findings)
+	}
+
+	unknown := container
+	unknown.PreloadObservation = &models.Observation{State: models.ObservationStateUnknown, Reason: models.ObservationReasonPartial, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &obsAt}
+	unknownFacts := baseFacts
+	unknownFacts.Docker.Containers = []models.DockerContainer{unknown}
+	res = &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, unknownFacts, previous, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+	})
+	if len(res.Findings) != 1 {
+		t.Fatalf("unknown container preload carried = %+v, want carried forward", res.Findings)
+	}
+
+	duplicateFacts := baseFacts
+	duplicateFacts.Docker.Containers = []models.DockerContainer{container, container}
+	res = &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, duplicateFacts, previous, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+	})
+	if len(res.Findings) != 1 {
+		t.Fatalf("duplicate container identity carried = %+v, want carried forward", res.Findings)
+	}
+
+	shortPrev := prev
+	shortPrev.Evidence = map[string]any{"container_full_id": "", "container_runtime": "docker", "path": ldSoPreloadPath}
+	res = &AnalysisResult{}
+	CarryForwardUnverifiedFindingsWithOptions(res, closedFacts, map[string]models.Finding{fp: shortPrev}, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+	})
+	if len(res.Findings) != 1 {
+		t.Fatalf("missing full id carried = %+v, want carried forward", res.Findings)
+	}
+
+	res = &AnalysisResult{Findings: []models.Finding{{Fingerprint: "fp-open", RuleID: RuleProcessMasquerade, Status: models.FindingStatusSuppressed}}}
+	CarryForwardUnverifiedFindingsWithOptions(res, models.SnapshotFacts{}, nil, CarryForwardOptions{
+		Host: baseHost(), ApplySuppressions: true, Suppressions: nil, SuppressionNow: now,
+	})
+	if len(res.Findings) != 1 || res.Findings[0].Status != models.FindingStatusOpen {
+		t.Fatalf("empty suppressions did not reopen finding: %+v", res.Findings)
+	}
+}
+
 func TestComputeAttackSurfaceDualStackWildcardFamilyIsolation(t *testing.T) {
 	snap := models.Snapshot{
 		ID:          "snap_dual_stack_unattributed",
@@ -2642,5 +2972,561 @@ func TestComputeAttackSurfaceDualStackWildcardFamilyIsolation(t *testing.T) {
 		default:
 			t.Fatalf("unexpected bind address: %+v", entry)
 		}
+	}
+}
+
+func TestAnalyzeStaleFIMObservationsEmitNoTransitions(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	staleAt := now.Add(-time.Hour)
+	freshAt := now.Add(-30 * time.Second)
+	obs := func(at time.Time) *models.Observation {
+		return &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &at}
+	}
+	prev := models.Snapshot{
+		ID: "snap_prev", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now,
+		Facts: models.SnapshotFacts{FIM: []models.FIMEntry{{
+			Path: "/etc/passwd", Exists: true, SHA256: "aaaa", Mode: "0644", Observation: obs(staleAt),
+		}}},
+	}
+	curr := models.Snapshot{
+		ID: "snap_curr", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now,
+		Facts: models.SnapshotFacts{FIM: []models.FIMEntry{{
+			Path: "/etc/passwd", Exists: true, SHA256: "bbbb", Mode: "0644", Observation: obs(freshAt),
+		}}},
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = false
+	result := New(nil).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), curr, &prev, policy, nil, AnalyzeOptions{ReferenceNow: now})
+	assertNoRule(t, result.Findings, RuleFIMCriticalFileChanged)
+	if len(result.FIMLogEvents) != 0 {
+		t.Fatalf("stale FIM log events = %+v, want none", result.FIMLogEvents)
+	}
+	for _, event := range result.Drift {
+		if strings.HasPrefix(event.Kind, "fim_") {
+			t.Fatalf("stale FIM drift = %+v, want none", event)
+		}
+	}
+}
+
+func TestCarryForwardFIMTransitionProtection(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	obsAt := now.Add(-30 * time.Second)
+	staleAt := now.Add(-time.Hour)
+	path := "/etc/passwd"
+	fp := Fingerprint("host_1", RuleFIMCriticalFileChanged, path)
+	prev := models.Finding{
+		Fingerprint: fp, RuleID: RuleFIMCriticalFileChanged, Category: models.CategoryFIM,
+		Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"path": path, "change": "modified",
+			"evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	makeFacts := func(entry *models.FIMEntry, report models.CollectorReport) models.SnapshotFacts {
+		facts := models.SnapshotFacts{
+			EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+			CollectorReports:      map[string]models.CollectorReport{"fim": report},
+		}
+		if entry != nil {
+			facts.FIM = []models.FIMEntry{*entry}
+		}
+		return facts
+	}
+	complete := lane4aKernelTestReport(now)
+	presentObs := &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &obsAt}
+	staleObs := &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &staleAt}
+	unknownObs := &models.Observation{State: models.ObservationStateUnknown, Reason: models.ObservationReasonDenied, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &obsAt}
+	freshEntry := &models.FIMEntry{Path: path, Exists: true, SHA256: "bbbb", Observation: presentObs}
+	staleEntry := &models.FIMEntry{Path: path, Exists: true, SHA256: "bbbb", Observation: staleObs}
+	unknownEntry := &models.FIMEntry{Path: path, Exists: true, SHA256: "bbbb", Observation: unknownObs}
+	partialReport := complete
+	partialReport.Authoritative = false
+	partialReport.Status = models.CollectorStatusPartial
+
+	carry := func(res *AnalysisResult, facts models.SnapshotFacts, opts CarryForwardOptions) {
+		t.Helper()
+		opts.Host = baseHost()
+		opts.ReferenceNow = now
+		opts.CheckFreshness = true
+		CarryForwardUnverifiedFindingsWithOptions(res, facts, map[string]models.Finding{fp: prev}, opts)
+	}
+	for _, tc := range []struct {
+		name  string
+		entry *models.FIMEntry
+		extra models.SnapshotFacts
+		opts  CarryForwardOptions
+	}{
+		{"missing entry", nil, makeFacts(nil, complete), CarryForwardOptions{}},
+		{"stale entry", staleEntry, makeFacts(staleEntry, complete), CarryForwardOptions{}},
+		{"unknown entry", unknownEntry, makeFacts(unknownEntry, complete), CarryForwardOptions{}},
+		{"carried fim", freshEntry, makeFacts(freshEntry, complete), CarryForwardOptions{CarriedCollectors: map[string]bool{"fim": true}}},
+		{"non-authoritative fim", freshEntry, makeFacts(freshEntry, partialReport), CarryForwardOptions{}},
+	} {
+		t.Run(tc.name+" closure", func(t *testing.T) {
+			res := &AnalysisResult{}
+			carry(res, tc.extra, tc.opts)
+			if len(res.Findings) != 1 || res.Findings[0].Fingerprint != fp || res.Findings[0].Evidence["evidence_snapshot_id"] != "snap_prev" || res.Findings[0].Evidence["evidence_carried_forward"] != true {
+				t.Fatalf("carried FIM finding = %+v, want preserved provenance", res.Findings)
+			}
+		})
+	}
+
+	freshFacts := makeFacts(freshEntry, complete)
+	res := &AnalysisResult{}
+	carry(res, freshFacts, CarryForwardOptions{})
+	if len(res.Findings) != 0 {
+		t.Fatalf("fresh authoritative FIM finding carried = %+v, want closed", res.Findings)
+	}
+	emitted := models.Finding{
+		Fingerprint: fp, RuleID: RuleFIMCriticalFileChanged, Category: models.CategoryFIM,
+		Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"path": path, "change": "modified",
+			"evidence_observed_at": now.Format(time.RFC3339Nano), "evidence_snapshot_id": "snap_curr",
+		},
+	}
+	for _, tc := range []struct {
+		name  string
+		facts models.SnapshotFacts
+		opts  CarryForwardOptions
+	}{
+		{"stale overwrite", makeFacts(staleEntry, complete), CarryForwardOptions{}},
+		{"unknown overwrite", makeFacts(unknownEntry, complete), CarryForwardOptions{}},
+		{"missing overwrite", makeFacts(nil, complete), CarryForwardOptions{}},
+		{"carried overwrite", freshFacts, CarryForwardOptions{CarriedCollectors: map[string]bool{"fim": true}}},
+		{"non-authoritative overwrite", makeFacts(freshEntry, partialReport), CarryForwardOptions{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &AnalysisResult{Findings: []models.Finding{emitted}}
+			carry(res, tc.facts, tc.opts)
+			if len(res.Findings) != 1 || res.Findings[0].Evidence["evidence_snapshot_id"] != "snap_prev" || res.Findings[0].Evidence["evidence_carried_forward"] != true {
+				t.Fatalf("FIM overwrite protection = %+v, want previous provenance", res.Findings)
+			}
+		})
+	}
+	res = &AnalysisResult{Findings: []models.Finding{emitted}}
+	carry(res, freshFacts, CarryForwardOptions{})
+	if len(res.Findings) != 1 || res.Findings[0].Evidence["evidence_snapshot_id"] != "snap_curr" || res.Findings[0].Evidence["evidence_carried_forward"] != nil {
+		t.Fatalf("fresh FIM overwrite = %+v, want emitted provenance", res.Findings)
+	}
+}
+
+func TestCarryForwardModernFIMUntimestampedObservationsDoNotCloseFindings(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	preloadFP := Fingerprint("host_1", RuleFIMLdSoPreloadPresent, ldSoPreloadPath)
+	transitionFP := Fingerprint("host_1", RuleFIMCriticalFileChanged, "/etc/passwd")
+	preload := models.Finding{
+		Fingerprint: preloadFP, RuleID: RuleFIMLdSoPreloadPresent, Category: models.CategoryFIM,
+		Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"path": ldSoPreloadPath, "evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	transition := models.Finding{
+		Fingerprint: transitionFP, RuleID: RuleFIMCriticalFileChanged, Category: models.CategoryFIM,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"path": "/etc/passwd", "change": "modified",
+			"evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	previous := map[string]models.Finding{preloadFP: preload, transitionFP: transition}
+
+	cases := []struct {
+		name string
+		fim  func() []models.FIMEntry
+	}{
+		{
+			name: "nil observations",
+			fim: func() []models.FIMEntry {
+				return []models.FIMEntry{
+					{Path: ldSoPreloadPath, Exists: false, MissingReason: "not_found"},
+					{Path: "/etc/passwd", Exists: true, SHA256: "bbbb"},
+				}
+			},
+		},
+		{
+			name: "missing observed_at",
+			fim: func() []models.FIMEntry {
+				absent := &models.Observation{State: models.ObservationStateAbsent, SchemaVersion: models.CurrentObservationSchemaVersion}
+				present := &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion}
+				return []models.FIMEntry{
+					{Path: ldSoPreloadPath, Exists: false, MissingReason: "not_found", Observation: absent},
+					{Path: "/etc/passwd", Exists: true, SHA256: "bbbb", Observation: present},
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := models.SnapshotFacts{
+				EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+				CollectorReports:      map[string]models.CollectorReport{"fim": lane4aKernelTestReport(now)},
+				FIM:                   tc.fim(),
+			}
+			res := &AnalysisResult{}
+			CarryForwardUnverifiedFindingsWithOptions(res, facts, previous, CarryForwardOptions{
+				Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+			})
+			if len(res.Findings) != 2 {
+				t.Fatalf("carried findings = %+v, want both FIM findings preserved", res.Findings)
+			}
+			for _, finding := range res.Findings {
+				if finding.Evidence["evidence_carried_forward"] != true {
+					t.Fatalf("carried finding = %+v, want carried marker", finding)
+				}
+			}
+
+			res = &AnalysisResult{Findings: []models.Finding{
+				{
+					ID: "fnd_new_preload", Fingerprint: preloadFP, RuleID: RuleFIMLdSoPreloadPresent,
+					Category: models.CategoryFIM, Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+					Evidence: map[string]any{"path": ldSoPreloadPath},
+				},
+				{
+					ID: "fnd_new_transition", Fingerprint: transitionFP, RuleID: RuleFIMCriticalFileChanged,
+					Category: models.CategoryFIM, Severity: models.SeverityHigh, Status: models.FindingStatusOpen,
+					Evidence: map[string]any{"path": "/etc/passwd", "change": "modified"},
+				},
+			}}
+			CarryForwardUnverifiedFindingsWithOptions(res, facts, previous, CarryForwardOptions{
+				Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+			})
+			if len(res.Findings) != 2 {
+				t.Fatalf("overwrite protected findings = %+v, want both preserved", res.Findings)
+			}
+			for _, finding := range res.Findings {
+				prev, ok := previous[finding.Fingerprint]
+				if !ok || finding.ID != prev.ID || finding.Evidence["evidence_carried_forward"] != true {
+					t.Fatalf("overwrite protection failed: got %+v, want previous %+v", finding, prev)
+				}
+			}
+		})
+	}
+}
+
+func TestCarryForwardKernelCVESeverityRequiresMatchingRunningKernel(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	rebootFP := Fingerprint("host_1", RuleKernelRebootRequired)
+	cveFP := Fingerprint("host_1", RuleCVEPackage, "package", "linux-image-6.1.0-27-amd64", "debian")
+	reboot := models.Finding{
+		Fingerprint: rebootFP, RuleID: RuleKernelRebootRequired, Category: models.CategoryExposure,
+		Severity: models.SeverityMedium, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"running_kernel": "6.1.0-27-amd64", "running_kernel_version": "6.1.123-1",
+			"installed_kernel_version": "6.1.124-1",
+		},
+	}
+	cve := models.Finding{
+		Fingerprint: cveFP, RuleID: RuleCVEPackage, Category: models.CategoryCVE,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, CVEIDs: []string{"CVE-2026-4242"},
+		Evidence: map[string]any{
+			"package": "linux-image-6.1.0-27-amd64", "version": "6.1.119-1",
+			"kernel_package": true, "running": true,
+			"running_kernel": "6.1.0-27-amd64", "running_kernel_version": "6.1.119-1", "running_kernel_build": "6.1.119-1",
+			"evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	previous := map[string]models.Finding{rebootFP: reboot, cveFP: cve}
+	outage := CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+		OSVEvaluated: false, OSVFailed: true, KernelQuerySucceeded: false,
+	}
+
+	t.Run("different running kernel version does not elevate", func(t *testing.T) {
+		packages := []models.PackageInfo{
+			lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.123-1"),
+			lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.124-1"),
+		}
+		facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.123-1", packages)
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindingsWithOptions(res, facts, previous, outage)
+		gotReboot := mustRule(t, res.Findings, RuleKernelRebootRequired)
+		assertSeverity(t, gotReboot, models.SeverityMedium)
+		mustRule(t, res.Findings, RuleCVEPackage)
+	})
+
+	t.Run("matching running kernel elevates", func(t *testing.T) {
+		packages := []models.PackageInfo{
+			lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+			lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+		}
+		facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindingsWithOptions(res, facts, previous, outage)
+		gotReboot := mustRule(t, res.Findings, RuleKernelRebootRequired)
+		assertSeverity(t, gotReboot, models.SeverityHigh)
+	})
+
+	t.Run("missing current build does not elevate", func(t *testing.T) {
+		packages := []models.PackageInfo{
+			lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+			lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+		}
+		facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "", packages)
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindingsWithOptions(res, facts, previous, outage)
+		gotReboot := mustRule(t, res.Findings, RuleKernelRebootRequired)
+		assertSeverity(t, gotReboot, models.SeverityMedium)
+	})
+
+	t.Run("case different build does not elevate", func(t *testing.T) {
+		packages := []models.PackageInfo{
+			lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1+b1"),
+			lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+		}
+		cveUpper := cve
+		cveUpper.Evidence = map[string]any{
+			"package": "linux-image-6.1.0-27-amd64", "version": "6.1.119-1+b1",
+			"kernel_package": true, "running": true,
+			"running_kernel": "6.1.0-27-amd64", "running_kernel_version": "6.1.119-1+b1", "running_kernel_build": "6.1.119-1+B1",
+			"evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		}
+		facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1+b1", packages)
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindingsWithOptions(res, facts, map[string]models.Finding{rebootFP: reboot, cveFP: cveUpper}, outage)
+		gotReboot := mustRule(t, res.Findings, RuleKernelRebootRequired)
+		assertSeverity(t, gotReboot, models.SeverityMedium)
+	})
+
+	t.Run("unresolved running kernel package does not elevate", func(t *testing.T) {
+		facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", nil)
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindingsWithOptions(res, facts, previous, outage)
+		gotReboot := mustRule(t, res.Findings, RuleKernelRebootRequired)
+		assertSeverity(t, gotReboot, models.SeverityMedium)
+	})
+}
+
+func TestCarryForwardContainerPreloadProvenanceProtection(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	obsAt := now.Add(-30 * time.Second)
+	staleAt := now.Add(-time.Hour)
+	fullID := "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+	fp := Fingerprint("host_1", RuleContainerLdSoPreload, "docker:"+fullID, ldSoPreloadPath)
+	prev := models.Finding{
+		Fingerprint: fp, RuleID: RuleContainerLdSoPreload, Category: models.CategoryDocker,
+		Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"container_full_id": fullID, "container_runtime": "docker", "path": ldSoPreloadPath,
+			"evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	baseFacts := models.SnapshotFacts{
+		EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+		CollectorReports: map[string]models.CollectorReport{
+			"docker": lane4aKernelTestReport(now, models.CapabilityContainerPreloadCheck),
+		},
+	}
+	container := models.DockerContainer{
+		ID: fullID[:12], FullID: fullID, Runtime: "docker", Name: "web", State: "running",
+		PreloadObservation: &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &obsAt},
+	}
+	emitted := models.Finding{
+		Fingerprint: fp, RuleID: RuleContainerLdSoPreload, Category: models.CategoryDocker,
+		Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+		Evidence: map[string]any{
+			"container_full_id": fullID, "container_runtime": "docker", "path": ldSoPreloadPath,
+			"evidence_observed_at": now.Format(time.RFC3339Nano), "evidence_snapshot_id": "snap_curr",
+		},
+	}
+	for _, tc := range []struct {
+		name       string
+		containers []models.DockerContainer
+		carried    map[string]bool
+	}{
+		{"stopped", []models.DockerContainer{func() models.DockerContainer { c := container; c.State = "exited"; return c }()}, nil},
+		{"stale observation", []models.DockerContainer{func() models.DockerContainer {
+			c := container
+			c.PreloadObservation = &models.Observation{State: models.ObservationStatePresent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &staleAt}
+			return c
+		}()}, nil},
+		{"duplicate identity", []models.DockerContainer{container, container}, nil},
+		{"invalid short id", []models.DockerContainer{func() models.DockerContainer { c := container; c.FullID = "shortid"; return c }()}, nil},
+		{"carried docker", []models.DockerContainer{container}, map[string]bool{"docker": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := baseFacts
+			facts.Docker.Containers = tc.containers
+			res := &AnalysisResult{Findings: []models.Finding{emitted}}
+			CarryForwardUnverifiedFindingsWithOptions(res, facts, map[string]models.Finding{fp: prev}, CarryForwardOptions{
+				Host: baseHost(), ReferenceNow: now, CheckFreshness: true, CarriedCollectors: tc.carried,
+			})
+			if len(res.Findings) != 1 || res.Findings[0].Evidence["evidence_snapshot_id"] != "snap_prev" || res.Findings[0].Evidence["evidence_carried_forward"] != true {
+				t.Fatalf("container preload overwrite protection = %+v, want previous provenance", res.Findings)
+			}
+		})
+	}
+	t.Run("equal short ids cannot close", func(t *testing.T) {
+		shortFP := Fingerprint("host_1", RuleContainerLdSoPreload, "shortid", ldSoPreloadPath)
+		shortPrev := models.Finding{
+			Fingerprint: shortFP, RuleID: RuleContainerLdSoPreload, Category: models.CategoryDocker,
+			Severity: models.SeverityCritical, Status: models.FindingStatusOpen,
+			Evidence: map[string]any{"container_full_id": "shortid", "container_runtime": "docker", "path": ldSoPreloadPath},
+		}
+		absentAt := now.Add(-30 * time.Second)
+		facts := baseFacts
+		facts.Docker.Containers = []models.DockerContainer{{
+			ID: "shortid", FullID: "shortid", Runtime: "docker", Name: "web", State: "running",
+			PreloadObservation: &models.Observation{State: models.ObservationStateAbsent, SchemaVersion: models.CurrentObservationSchemaVersion, ObservedAt: &absentAt},
+		}}
+		res := &AnalysisResult{}
+		CarryForwardUnverifiedFindingsWithOptions(res, facts, map[string]models.Finding{shortFP: shortPrev}, CarryForwardOptions{
+			Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+		})
+		if len(res.Findings) != 1 || res.Findings[0].Fingerprint != shortFP || res.Findings[0].Evidence["evidence_carried_forward"] != true {
+			t.Fatalf("short-ID container closed = %+v, want carried forward", res.Findings)
+		}
+	})
+}
+
+func TestAnalyzePreservesLegacyKernelFingerprintAndSuppression(t *testing.T) {
+	host := baseHost()
+	host.DistroVersion = "12"
+	facts := models.SnapshotFacts{
+		Host: models.HostMetadata{Hostname: "web1", DistroVersion: "12"},
+		Packages: []models.PackageInfo{{
+			Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1", Arch: "amd64",
+			Ecosystem: "Debian", Manager: "dpkg", Source: "linux",
+		}},
+	}
+	rec := &recordingOSV{vulns: map[string][]Vulnerability{
+		"linux-image-6.1.0-27-amd64@6.1.119-1": {{
+			ID: "DSA-1234-1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-1000"}, Fixed: "6.1.120-1",
+		}},
+	}}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+	baselineFP := Fingerprint(host.ID, RuleCVEPackage, "package", "linux-image-6.1.0-27-amd64", "debian")
+	suppressions := []models.Suppression{{Fingerprint: baselineFP, HostID: host.ID}}
+	result := New(rec).Analyze(context.Background(), "ws_1", host, models.Snapshot{ID: "snap_legacy", Facts: facts}, nil, policy, suppressions)
+	cve := mustRule(t, result.Findings, RuleCVEPackage)
+	if cve.Fingerprint != baselineFP {
+		t.Fatalf("legacy kernel fingerprint = %q, want %q", cve.Fingerprint, baselineFP)
+	}
+	if cve.Status != models.FindingStatusSuppressed || cve.Suppression == nil {
+		t.Fatalf("legacy suppression not preserved: %+v", cve)
+	}
+	if cve.Evidence["ecosystem"] != "Debian" {
+		t.Fatalf("evidence ecosystem = %v, want raw Debian", cve.Evidence["ecosystem"])
+	}
+	fixes, ok := cve.Evidence["advisory_fixes"].([]models.PackageFixRequirement)
+	if !ok || len(fixes) != 2 {
+		t.Fatalf("advisory fixes = %#v", cve.Evidence["advisory_fixes"])
+	}
+	for _, fix := range fixes {
+		if fix.Ecosystem != "Debian:12" {
+			t.Fatalf("advisory fix ecosystem = %q, want normalized Debian:12", fix.Ecosystem)
+		}
+	}
+}
+
+func TestAnalyzeSynthesizedRunningKernelFingerprintMatchesLegacyInventory(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	packages := []models.PackageInfo{
+		{Name: "linux-image-6.1.0-27-amd64", Version: "6.1.119-1+deb12u1", Arch: "amd64", Ecosystem: "Debian", Manager: "dpkg", Source: "linux"},
+		lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+	}
+	facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+	snap := models.Snapshot{ID: "snap_inplace", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+	rec := &recordingOSV{vulns: map[string][]Vulnerability{
+		"linux-image-6.1.0-27-amd64@6.1.119-1": {{
+			ID: "DSA-1234-1", Severity: models.SeverityHigh, Aliases: []string{"CVE-2024-1000"}, Fixed: "6.1.120-1",
+		}},
+	}}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+	result := New(rec).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil, AnalyzeOptions{ReferenceNow: now})
+	cve := mustRule(t, result.Findings, RuleCVEPackage)
+	wantFP := Fingerprint("host_1", RuleCVEPackage, "package", "linux-image-6.1.0-27-amd64", "debian")
+	if cve.Fingerprint != wantFP {
+		t.Fatalf("synthesized running kernel fingerprint = %q, want %q", cve.Fingerprint, wantFP)
+	}
+	if cve.Evidence["version"] != "6.1.119-1" {
+		t.Fatalf("synthesized running kernel version = %v", cve.Evidence["version"])
+	}
+}
+
+func TestAnalyzeOSVMixedPartialErrorPreservesValidatedKernelEvidence(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	packages := []models.PackageInfo{
+		lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+	}
+	facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+	snap := models.Snapshot{ID: "snap_partial", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+	stub := &fakeOSV{
+		vulns: map[string][]Vulnerability{
+			"linux-image-6.1.0-27-amd64@6.1.119-1": {{
+				ID: "CVE-2024-9999", Severity: models.SeverityCritical, Aliases: []string{"CVE-2024-9999"},
+			}},
+		},
+		err: fmt.Errorf("osv partial batch failure"),
+	}
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+	result := New(stub).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil, AnalyzeOptions{ReferenceNow: now})
+	if !result.OSVFailed || result.OSVEvaluated || result.KernelQuerySucceeded {
+		t.Fatalf("mixed-result flags = failed:%t evaluated:%t kernel:%t", result.OSVFailed, result.OSVEvaluated, result.KernelQuerySucceeded)
+	}
+	fp := Fingerprint("host_1", RuleCVEPackage, "package", "linux-image-6.1.0-27-amd64", "debian")
+	prev := models.Finding{
+		Fingerprint: fp, RuleID: RuleCVEPackage, Category: models.CategoryCVE,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, CVEIDs: []string{"CVE-2024-0001"},
+		Evidence: map[string]any{
+			"package": "linux-image-6.1.0-27-amd64", "version": "6.1.119-1",
+			"kernel_package": true, "running": true,
+			"evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	CarryForwardUnverifiedFindingsWithOptions(&result, facts, map[string]models.Finding{fp: prev}, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+		OSVFailed: result.OSVFailed, OSVEvaluated: result.OSVEvaluated, KernelQuerySucceeded: result.KernelQuerySucceeded,
+	})
+	cves := ruleFindings(result.Findings, RuleCVEPackage)
+	if len(cves) != 1 {
+		t.Fatalf("mixed-result kernel CVE findings = %+v, want one preserved finding", cves)
+	}
+	cve := cves[0]
+	if cve.Evidence["evidence_snapshot_id"] != "snap_prev" || cve.Evidence["evidence_carried_forward"] != true {
+		t.Fatalf("mixed-result overwritten provenance = %+v", cve.Evidence)
+	}
+	if cve.Severity != models.SeverityHigh || len(cve.CVEIDs) != 1 || cve.CVEIDs[0] != "CVE-2024-0001" {
+		t.Fatalf("mixed-result overwritten evidence = severity:%s cves:%v", cve.Severity, cve.CVEIDs)
+	}
+}
+
+func TestAnalyzeProductionAirgapOSVClientPreservesKernelCVE(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	packages := []models.PackageInfo{
+		lane4aDebianKernelPackage("linux-image-6.1.0-27-amd64", "6.1.119-1"),
+		lane4aDebianKernelPackage("linux-image-6.1.0-28-amd64", "6.1.120-1"),
+	}
+	facts := lane4aKernelTestFacts(now, "6.1.0-27-amd64", "6.1.119-1", packages)
+	snap := models.Snapshot{ID: "snap_airgap", WorkspaceID: "ws_1", HostID: "host_1", CreatedAt: now, Facts: facts}
+	client := NewOSVClient("http://127.0.0.1:1", nil)
+	client.SetOfflineBundle(nil, true)
+	policy := models.DefaultPolicy("ws_1")
+	policy.EnableOSV = true
+	result := New(client).AnalyzeWithOptions(context.Background(), "ws_1", baseHost(), snap, nil, policy, nil, AnalyzeOptions{ReferenceNow: now})
+	if result.OSVFailed || result.OSVEvaluated || result.KernelQuerySucceeded {
+		t.Fatalf("airgap flags = failed:%t evaluated:%t kernel:%t, want all false", result.OSVFailed, result.OSVEvaluated, result.KernelQuerySucceeded)
+	}
+	fp := Fingerprint("host_1", RuleCVEPackage, "package", "linux-image-6.1.0-27-amd64", "debian")
+	prev := models.Finding{
+		Fingerprint: fp, RuleID: RuleCVEPackage, Category: models.CategoryCVE,
+		Severity: models.SeverityHigh, Status: models.FindingStatusOpen, CVEIDs: []string{"CVE-2024-0001"},
+		Evidence: map[string]any{
+			"package": "linux-image-6.1.0-27-amd64", "kernel_package": true, "running": true,
+			"evidence_observed_at": "2026-12-28T00:00:00Z", "evidence_snapshot_id": "snap_prev",
+		},
+	}
+	CarryForwardUnverifiedFindingsWithOptions(&result, facts, map[string]models.Finding{fp: prev}, CarryForwardOptions{
+		Host: baseHost(), ReferenceNow: now, CheckFreshness: true,
+		OSVEvaluated: result.OSVEvaluated, OSVFailed: result.OSVFailed, KernelQuerySucceeded: result.KernelQuerySucceeded,
+	})
+	carried := mustRule(t, result.Findings, RuleCVEPackage)
+	if carried.Fingerprint != fp || carried.Evidence["evidence_snapshot_id"] != "snap_prev" || carried.Evidence["evidence_carried_forward"] != true {
+		t.Fatalf("airgap kernel CVE not carried forward = %+v", carried)
 	}
 }

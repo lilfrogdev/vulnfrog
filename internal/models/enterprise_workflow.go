@@ -306,7 +306,7 @@ func evidenceStringField(evidence map[string]any, keys ...string) string {
 func ExtractFindingProductIdentity(f Finding) (pkgName, pkgVersion, ecosystem, productID string) {
 	pkgName = evidenceStringField(f.Evidence, "package_name", "package", "pkg", "name")
 	pkgVersion = evidenceStringField(f.Evidence, "package_version", "installed_version", "version", "pkg_version")
-	ecosystem = evidenceStringField(f.Evidence, "ecosystem", "package_ecosystem")
+	ecosystem = evidenceStringField(f.Evidence, "ecosystem", "package_ecosystem", "osv_ecosystem")
 	if pkgName == "" {
 		pkgName = strings.TrimSpace(f.Service)
 	}

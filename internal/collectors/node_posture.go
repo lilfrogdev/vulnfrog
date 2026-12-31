@@ -67,11 +67,21 @@ func CollectNodePosture(ctx context.Context, opts Options) models.SnapshotFacts 
 			StartedAt:       unsupportedAt,
 			CollectedAt:     unsupportedAt,
 			CoverageVersion: models.CurrentCoverageVersion,
+			SchemaVersion:   models.CurrentEvidenceSchemaVersion,
 			Authoritative:   false,
 		}
 	}
 
 	finish := func() models.SnapshotFacts {
+		facts.EvidenceSchemaVersion = models.CurrentEvidenceSchemaVersion
+		caps := []string{models.CapabilityEvidenceCoverageV1}
+		if facts.Host.KernelObservation != nil && facts.Host.KernelObservation.State == models.ObservationStatePresent {
+			caps = append(caps, models.CapabilityKernelPosture)
+			hostReport := facts.CollectorReports["host"]
+			hostReport.Capabilities = normalizeCapabilities(append(hostReport.Capabilities, models.CapabilityKernelPosture))
+			facts.CollectorReports["host"] = hostReport
+		}
+		facts.AgentCapabilities = normalizeCapabilities(caps)
 		facts.Collectors = make([]models.CollectorStatus, 0, len(nodePostureCollectorNames))
 		for _, name := range nodePostureCollectorNames {
 			report := facts.CollectorReports[name]
@@ -101,6 +111,7 @@ func CollectNodePosture(ctx context.Context, opts Options) models.SnapshotFacts 
 			StartedAt:       startedAt,
 			CollectedAt:     now,
 			CoverageVersion: models.CurrentCoverageVersion,
+			SchemaVersion:   models.CurrentEvidenceSchemaVersion,
 			Authoritative:   false,
 		}
 		facts.CollectorReports["host"] = report
@@ -116,6 +127,7 @@ func CollectNodePosture(ctx context.Context, opts Options) models.SnapshotFacts 
 			StartedAt:       startedAt,
 			CollectedAt:     time.Now().UTC(),
 			CoverageVersion: models.CurrentCoverageVersion,
+			SchemaVersion:   models.CurrentEvidenceSchemaVersion,
 			Authoritative:   false,
 		}
 		return finish()
@@ -140,6 +152,7 @@ func CollectNodePosture(ctx context.Context, opts Options) models.SnapshotFacts 
 		Status:          models.CollectorStatusComplete,
 		StartedAt:       hostStarted,
 		CoverageVersion: models.CurrentCoverageVersion,
+		SchemaVersion:   models.CurrentEvidenceSchemaVersion,
 		Authoritative:   true,
 	}
 	osRelease, osTruncated, osErr := readNodeFile(root, "etc/os-release", 1<<20)
@@ -177,6 +190,45 @@ func CollectNodePosture(ctx context.Context, opts Options) models.SnapshotFacts 
 			}
 		}
 	}
+	versionData, versionTruncated, versionErr := readNodeFile(root, "proc/version", maxProcVersionBytes)
+	if versionErr == nil && !versionTruncated {
+		raw := string(versionData)
+		facts.Host.KernelVersion = sanitizeBoundedText(strings.TrimSpace(raw), maxKernelVersionRunes)
+		facts.Host.KernelBuild = sanitizeBoundedText(ParseProcVersionBuild(raw), maxKernelBuildRunes)
+	}
+	facts.Host.KernelLivepatch = detectKernelLivepatchInRoot(root)
+	observedAt := time.Now().UTC()
+	kernelOK := kernelErr == nil && strings.TrimSpace(string(kernel)) != ""
+	versionOK := versionErr == nil && !versionTruncated && strings.TrimSpace(string(versionData)) != ""
+	switch {
+	case versionTruncated:
+		facts.Host.KernelObservation = &models.Observation{
+			State:         models.ObservationStateUnknown,
+			Reason:        models.ObservationReasonTruncated,
+			SchemaVersion: models.CurrentObservationSchemaVersion,
+			ObservedAt:    &observedAt,
+		}
+	case kernelOK && versionOK:
+		facts.Host.KernelObservation = &models.Observation{
+			State:         models.ObservationStatePresent,
+			SchemaVersion: models.CurrentObservationSchemaVersion,
+			ObservedAt:    &observedAt,
+		}
+	case errors.Is(kernelErr, fs.ErrPermission) || errors.Is(versionErr, fs.ErrPermission):
+		facts.Host.KernelObservation = &models.Observation{
+			State:         models.ObservationStateUnknown,
+			Reason:        models.ObservationReasonDenied,
+			SchemaVersion: models.CurrentObservationSchemaVersion,
+			ObservedAt:    &observedAt,
+		}
+	default:
+		facts.Host.KernelObservation = &models.Observation{
+			State:         models.ObservationStateUnknown,
+			Reason:        models.ObservationReasonPartial,
+			SchemaVersion: models.CurrentObservationSchemaVersion,
+			ObservedAt:    &observedAt,
+		}
+	}
 	hostReport.CollectedAt = time.Now().UTC()
 	facts.CollectorReports["host"] = hostReport
 
@@ -187,6 +239,7 @@ func CollectNodePosture(ctx context.Context, opts Options) models.SnapshotFacts 
 		pkgReport.StartedAt = packagesStarted
 		pkgReport.CollectedAt = time.Now().UTC()
 		pkgReport.CoverageVersion = models.CurrentCoverageVersion
+		pkgReport.SchemaVersion = models.CurrentEvidenceSchemaVersion
 		if pkgReport.Status == "" {
 			pkgReport.Status = models.CollectorStatusComplete
 			pkgReport.Authoritative = true
@@ -198,6 +251,7 @@ func CollectNodePosture(ctx context.Context, opts Options) models.SnapshotFacts 
 			StartedAt:       packagesStarted,
 			CollectedAt:     packagesStarted,
 			CoverageVersion: models.CurrentCoverageVersion,
+			SchemaVersion:   models.CurrentEvidenceSchemaVersion,
 			Authoritative:   false,
 		}
 	}

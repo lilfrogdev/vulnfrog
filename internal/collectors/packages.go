@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"regexp"
 	"strings"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
 )
 
 var apkPackagePattern = regexp.MustCompile(`^(.+)-([0-9][0-9A-Za-z._+~-]*)$`)
@@ -112,6 +115,57 @@ const (
 	maxHostPackages     = 10000
 )
 
+func parseApkInstalledPackages(raw string) ([]models.PackageInfo, bool, bool) {
+	packages := []models.PackageInfo{}
+	capped := false
+	malformed, _ := walkApkInstalled(raw, func(stanza apkStanza) bool {
+		if len(packages) >= maxHostPackages {
+			capped = true
+			return true
+		}
+		packages = append(packages, models.PackageInfo{
+			Name:      stanza.name,
+			Version:   stanza.version,
+			Arch:      stanza.arch,
+			Ecosystem: "Alpine",
+			Manager:   "apk",
+		})
+		return true
+	})
+	return packages, malformed, capped
+}
+
+func collectApkPackagesFromInstalledDB() ([]models.PackageInfo, error, bool) {
+	file, err := os.Open("/lib/apk/db/installed")
+	if err != nil {
+		return nil, nil, false
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxPackageListBytes+1))
+	if err != nil {
+		return nil, nil, false
+	}
+	truncated := len(data) > maxPackageListBytes
+	if truncated {
+		data = data[:maxPackageListBytes]
+	}
+	raw := string(data)
+	if truncated {
+		raw = trimToStanzaBoundary(raw)
+	}
+	packages, malformed, capped := parseApkInstalledPackages(raw)
+	if malformed {
+		return packages, statusError(models.CollectorStatusPartial, errors.New("malformed package database")), true
+	}
+	if capped {
+		return packages, truncatedStatusError(models.CollectorStatusPartial, fmt.Errorf("host package list truncated at %d packages", maxHostPackages)), true
+	}
+	if truncated {
+		return packages, truncatedStatusError(models.CollectorStatusPartial, errors.New("package list truncated")), true
+	}
+	return packages, nil, true
+}
+
 func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
 	managers := []struct {
 		name  string
@@ -126,6 +180,11 @@ func CollectPackages(ctx context.Context) ([]models.PackageInfo, error) {
 	foundSupported := false
 	var lastErr error
 	for _, manager := range managers {
+		if manager.name == "apk" {
+			if packages, err, ok := collectApkPackagesFromInstalledDB(); ok {
+				return packages, err
+			}
+		}
 		if _, found := lookupSafeBinary(manager.name); !found {
 			continue
 		}
@@ -175,13 +234,16 @@ func refinePackageEcosystems(packages []models.PackageInfo, distro, version stri
 		if models.IsThirdPartyDebPackage(packages[i]) {
 			continue
 		}
+		if packages[i].Manager == "rpm" && packages[i].Ecosystem == "Red Hat" && ecosystem != "Red Hat" && pkgversion.RPMDistribution(distro) == ecosystem {
+			packages[i].RPMDistroRefined = true
+		}
 		packages[i].Ecosystem = ecosystem
 	}
 	return packages
 }
 
 func packageEcosystem(distro, version string) string {
-	switch strings.ToLower(strings.TrimSpace(distro)) {
+	switch pkgversion.NormalizeEcosystem(distro) {
 	case "ubuntu":
 		return ecosystemWithVersion("Ubuntu", version)
 	case "debian":
@@ -192,10 +254,10 @@ func packageEcosystem(distro, version string) string {
 			return "Alpine"
 		}
 		return "Alpine:v" + alpineSeries(v)
-	case "rhel", "centos", "rocky", "almalinux", "redhat":
+	case "rhel", "centos", "rocky", "almalinux":
 		return "Red Hat"
 	}
-	return ""
+	return pkgversion.RPMDistribution(distro)
 }
 
 func ecosystemWithVersion(name, version string) string {

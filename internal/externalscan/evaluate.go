@@ -112,7 +112,7 @@ func Evaluate(ctx context.Context, req EvaluateRequest, opts EvaluateOptions) (*
 		countSeverity(&resp.Summary, f.Severity)
 		kevBlocked := f.KEV && effPolicy.FailOnKEV
 		violates := violatesEffectivePolicy(*f, effPolicy)
-		if violates && !kevBlocked {
+		if violates && !kevBlocked && f.ReliablePkg {
 			if ex, ok := matchActiveException(*f, exceptions, now); ok {
 				resp.ExceptionsApplied = append(resp.ExceptionsApplied, AppliedException{
 					ExceptionID: ex.ID, FindingID: f.ID, RuleID: f.RuleID, PackageName: f.PackageName,
@@ -132,7 +132,7 @@ func Evaluate(ctx context.Context, req EvaluateRequest, opts EvaluateOptions) (*
 	}
 
 	if req.CorrelateLive && len(resp.Violations) > 0 && len(opts.Live) > 0 {
-		matches, overlay, matchedFindings, err := correlateLive(ctx, req.Subject, findings, violationFindingIdx, opts.Live)
+		matches, overlay, matchedFindings, err := correlateLive(ctx, req.Subject, findings, violationFindingIdx, opts.Live, now)
 		if err != nil {
 			return nil, err
 		}

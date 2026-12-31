@@ -15,6 +15,10 @@ const driftPackageCap = 12
 type addDriftEvent func(kind string, severity models.Severity, title, detail string, metadata map[string]any)
 
 func ComputeDrift(workspaceID string, host models.Host, prev, curr models.Snapshot) []models.DriftEvent {
+	return computeDrift(workspaceID, host, prev, curr, curr.CreatedAt, nil)
+}
+
+func computeDrift(workspaceID string, host models.Host, prev, curr models.Snapshot, refNow time.Time, carried map[string]bool) []models.DriftEvent {
 	now := time.Now().UTC()
 	hostname := host.Hostname
 	if hostname == "" {
@@ -57,8 +61,8 @@ func ComputeDrift(workspaceID string, host models.Host, prev, curr models.Snapsh
 	if canDiffCollector(prev.Facts, curr.Facts, "tls") {
 		diffTLS(prev.Facts.TLSCerts, curr.Facts.TLSCerts, add)
 	}
-	if canDiffCollector(prev.Facts, curr.Facts, "fim") {
-		events = append(events, fimDriftEvents(workspaceID, host, hostname, prev.ID, curr.ID, fimChanges(&prev, curr), now)...)
+	if !carried["fim"] && prev.Facts.CollectorAuthoritativeAt("fim", prev.CreatedAt) && triageCollectorAuthoritativeFresh(curr.Facts, &curr, "fim", refNow) {
+		events = append(events, fimDriftEvents(workspaceID, host, hostname, prev.ID, curr.ID, fimChangesWithRef(&prev, curr, prev.CreatedAt, refNow), now)...)
 	}
 	return events
 }

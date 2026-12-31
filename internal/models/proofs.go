@@ -26,7 +26,9 @@ type VerificationResult struct {
 type PackageFixRequirement struct {
 	AdvisoryID             string `json:"advisory_id"`
 	Ecosystem              string `json:"ecosystem"`
+	Comparator             string `json:"comparator,omitempty"`
 	PackageName            string `json:"package_name"`
+	CaseSensitive          bool   `json:"case_sensitive,omitempty"`
 	Manager                string `json:"manager,omitempty"`
 	Arch                   string `json:"arch,omitempty"`
 	ImageID                string `json:"image_id,omitempty"`

@@ -161,21 +161,22 @@ const (
 )
 
 type CaseTarget struct {
-	Kind         CaseKind `json:"kind"`
-	Ecosystem    string   `json:"ecosystem,omitempty"`
-	Manager      string   `json:"manager,omitempty"`
-	PackageName  string   `json:"package_name,omitempty"`
-	Arch         string   `json:"arch,omitempty"`
-	ImageID      string   `json:"image_id,omitempty"`
-	Protocol     string   `json:"protocol,omitempty"`
-	Port         int      `json:"port,omitempty"`
-	NetNamespace string   `json:"net_namespace,omitempty"`
-	BindScope    string   `json:"bind_scope,omitempty"`
-	SSHFamily    string   `json:"ssh_family,omitempty"`
-	ConfigID     string   `json:"config_id,omitempty"`
-	TLSSource    string   `json:"tls_source,omitempty"`
-	TLSEndpoint  string   `json:"tls_endpoint,omitempty"`
-	Fingerprint  string   `json:"fingerprint,omitempty"`
+	Kind          CaseKind `json:"kind"`
+	Ecosystem     string   `json:"ecosystem,omitempty"`
+	Manager       string   `json:"manager,omitempty"`
+	PackageName   string   `json:"package_name,omitempty"`
+	CaseSensitive bool     `json:"case_sensitive,omitempty"`
+	Arch          string   `json:"arch,omitempty"`
+	ImageID       string   `json:"image_id,omitempty"`
+	Protocol      string   `json:"protocol,omitempty"`
+	Port          int      `json:"port,omitempty"`
+	NetNamespace  string   `json:"net_namespace,omitempty"`
+	BindScope     string   `json:"bind_scope,omitempty"`
+	SSHFamily     string   `json:"ssh_family,omitempty"`
+	ConfigID      string   `json:"config_id,omitempty"`
+	TLSSource     string   `json:"tls_source,omitempty"`
+	TLSEndpoint   string   `json:"tls_endpoint,omitempty"`
+	Fingerprint   string   `json:"fingerprint,omitempty"`
 }
 
 type CaseChannelDeliveryState struct {

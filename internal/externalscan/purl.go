@@ -2,19 +2,15 @@ package externalscan
 
 import (
 	"fmt"
-	"net/url"
 	"strings"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/pkgversion"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
-type PURL struct {
-	Raw        string
-	Type       string
-	Namespace  string
-	Name       string
-	Version    string
-	Qualifiers map[string]string
-	Subpath    string
-}
+type PURL purl.Package
 
 func (p PURL) Arch() string {
 	if v := p.Qualifiers["arch"]; v != "" {
@@ -29,77 +25,11 @@ func (p PURL) Distro() string { return p.Qualifiers["distro"] }
 func (p PURL) Ecosystem() string { return purlEcosystem(p) }
 
 func ParsePURL(raw string) (PURL, error) {
-	trimmed := strings.TrimSpace(raw)
-	if len(trimmed) < 4 || !strings.EqualFold(trimmed[:4], "pkg:") {
-		return PURL{}, fmt.Errorf("%w: purl must start with pkg:", ErrInvalidInput)
+	p, err := purl.Parse(raw)
+	if err != nil {
+		return PURL{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	rest := trimmed[4:]
-	out := PURL{Raw: trimmed, Qualifiers: map[string]string{}}
-	if idx := strings.IndexByte(rest, '#'); idx >= 0 {
-		sub, err := url.PathUnescape(rest[idx+1:])
-		if err != nil {
-			return PURL{}, fmt.Errorf("%w: invalid purl subpath", ErrInvalidInput)
-		}
-		out.Subpath = sub
-		rest = rest[:idx]
-	}
-	if idx := strings.IndexByte(rest, '?'); idx >= 0 {
-		q := rest[idx+1:]
-		rest = rest[:idx]
-		for _, pair := range strings.Split(q, "&") {
-			if pair == "" {
-				continue
-			}
-			k, v, ok := strings.Cut(pair, "=")
-			if !ok || k == "" {
-				return PURL{}, fmt.Errorf("%w: invalid purl qualifier", ErrInvalidInput)
-			}
-			key, err := url.QueryUnescape(k)
-			if err != nil {
-				return PURL{}, fmt.Errorf("%w: invalid purl qualifier", ErrInvalidInput)
-			}
-			val, err := url.QueryUnescape(v)
-			if err != nil {
-				return PURL{}, fmt.Errorf("%w: invalid purl qualifier", ErrInvalidInput)
-			}
-			out.Qualifiers[strings.ToLower(key)] = val
-		}
-	}
-	slash := strings.IndexByte(rest, '/')
-	if slash <= 0 {
-		return PURL{}, fmt.Errorf("%w: purl missing type or name", ErrInvalidInput)
-	}
-	out.Type = strings.ToLower(rest[:slash])
-	path := rest[slash+1:]
-	if at := strings.LastIndexByte(path, '@'); at >= 0 {
-		ver, err := url.PathUnescape(path[at+1:])
-		if err != nil {
-			return PURL{}, fmt.Errorf("%w: invalid purl version", ErrInvalidInput)
-		}
-		out.Version = ver
-		path = path[:at]
-	}
-	parts := strings.Split(path, "/")
-	if len(parts) == 0 || parts[len(parts)-1] == "" {
-		return PURL{}, fmt.Errorf("%w: purl missing name", ErrInvalidInput)
-	}
-	name, err := url.PathUnescape(parts[len(parts)-1])
-	if err != nil || name == "" {
-		return PURL{}, fmt.Errorf("%w: invalid purl name", ErrInvalidInput)
-	}
-	out.Name = name
-	if len(parts) > 1 {
-		nsParts := make([]string, 0, len(parts)-1)
-		for _, seg := range parts[:len(parts)-1] {
-			dec, err := url.PathUnescape(seg)
-			if err != nil {
-				return PURL{}, fmt.Errorf("%w: invalid purl namespace", ErrInvalidInput)
-			}
-			nsParts = append(nsParts, dec)
-		}
-		out.Namespace = strings.Join(nsParts, "/")
-	}
-	return out, nil
+	return PURL(p), nil
 }
 
 // purlPackageName preserves scoped namespaces for package ecosystems that use them.
@@ -120,8 +50,8 @@ func purlPackageName(p PURL) string {
 func purlEcosystem(p PURL) string {
 	switch p.Type {
 	case "deb":
-		hay := strings.ToLower(p.Namespace + " " + p.Distro())
-		if strings.Contains(hay, "ubuntu") {
+		family, _, _ := purl.ParseDistro(p.Distro())
+		if strings.EqualFold(p.Namespace, "ubuntu") || family == "ubuntu" {
 			return "ubuntu"
 		}
 		return "debian"
@@ -134,45 +64,26 @@ func purlEcosystem(p PURL) string {
 	}
 }
 
-func distroRelease(raw string) string {
-	s := strings.TrimSpace(raw)
-	idx := strings.IndexFunc(s, func(r rune) bool { return r >= '0' && r <= '9' })
-	if idx < 0 {
-		return ""
-	}
-	return strings.TrimSpace(s[idx:])
+func rpmDistroOSVName(raw string) string {
+	return pkgversion.RPMDistribution(strings.ReplaceAll(raw, "_", " "))
 }
 
 func osvEcosystemForPURL(p PURL) string {
 	eco := purlEcosystem(p)
-	rel := distroRelease(p.Distro())
+	var release string
 	switch eco {
-	case "ubuntu":
-		if rel != "" {
-			return "Ubuntu:" + rel
-		}
-		return "Ubuntu"
-	case "debian":
-		if rel != "" {
-			return "Debian:" + rel
-		}
-		return "Debian"
-	case "alpine":
-		if rel != "" {
-			if !strings.HasPrefix(strings.ToLower(rel), "v") {
-				rel = "v" + rel
-			}
-			return "Alpine:" + rel
-		}
-		return "Alpine"
+	case "debian", "ubuntu", "alpine":
+		_, release, _ = purl.ParseDistro(p.Distro())
 	case "rpm":
-		if rel != "" {
-			return "Red Hat:" + rel
+		var ok bool
+		eco, release, ok = purl.RPMDistro(p.Namespace, p.Distro())
+		if !ok {
+			return ""
 		}
-		return "Red Hat"
 	default:
 		return osvEcosystemName(eco)
 	}
+	return analyzer.NormalizeHostPackageEcosystem(models.PackageInfo{Ecosystem: eco}, models.HostMetadata{Distro: eco, DistroVersion: release})
 }
 
 func osvEcosystemName(raw string) string {
@@ -203,10 +114,11 @@ func osvEcosystemName(raw string) string {
 		}
 		return "Alpine"
 	case "rpm":
-		if hasRelease && release != "" {
-			return "Red Hat:" + release
+		name := rpmDistroOSVName(baseRaw)
+		if name != "" && release != "" {
+			return name + ":" + release
 		}
-		return "Red Hat"
+		return name
 	case "golang":
 		return "Go"
 	case "npm":
@@ -239,6 +151,9 @@ func canonicalEcosystem(raw string) string {
 	if rest != "" {
 		hay += " " + strings.ToLower(rest)
 	}
+	if rpmDistroOSVName(base) != "" {
+		return "rpm"
+	}
 	switch base {
 	case "ubuntu", "deb", "dpkg", "apt":
 		if strings.Contains(hay, "ubuntu") || base == "ubuntu" {
@@ -247,7 +162,7 @@ func canonicalEcosystem(raw string) string {
 		return "debian"
 	case "debian":
 		return "debian"
-	case "red hat", "redhat", "rhel", "centos", "rocky", "almalinux", "fedora", "rpm", "dnf", "yum":
+	case "rpm", "dnf", "yum", "zypper":
 		return "rpm"
 	case "alpine", "apk":
 		return "alpine"
@@ -272,4 +187,37 @@ func canonicalEcosystem(raw string) string {
 	default:
 		return base
 	}
+}
+
+func correlationEcosystemKeys(raw string) (exactKey, contextKey string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	lower := strings.ToLower(trimmed)
+	base, rel, hasRel := strings.Cut(lower, ":")
+	base = strings.TrimSpace(base)
+	rel = strings.TrimSpace(rel)
+	switch base {
+	case "rpm", "dnf", "yum", "zypper":
+		return "", ""
+	}
+	if rpmName := rpmDistroOSVName(base); rpmName != "" {
+		fam := strings.ToLower(rpmName)
+		if hasRel && rel != "" {
+			return fam + ":" + rel, fam
+		}
+		return fam, fam
+	}
+	canon := canonicalEcosystem(trimmed)
+	if canon == "" || canon == "rpm" {
+		return "", ""
+	}
+	if hasRel && rel != "" {
+		if canon == "alpine" {
+			rel = strings.TrimPrefix(rel, "v")
+		}
+		return canon + ":" + rel, canon
+	}
+	return canon, canon
 }

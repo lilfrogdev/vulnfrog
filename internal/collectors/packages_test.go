@@ -1,7 +1,12 @@
 package collectors
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
+	"time"
+
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
@@ -164,5 +169,181 @@ func TestRefinePackageEcosystemsPreservesThirdParty(t *testing.T) {
 	}
 	if debian[1].Ecosystem != "Debian:12" {
 		t.Fatalf("Debian package ecosystem = %q, want Debian:12", debian[1].Ecosystem)
+	}
+}
+
+func TestParseApkInstalledPackagesPreservesArchAndValidates(t *testing.T) {
+	raw := "P:busybox\nV:1.36.1-r5\nA:x86_64\n\n" +
+		"P:linux-lts\nV:6.6.50-r0\nA:aarch64\n\n" +
+		"P:noarchpkg\nV:1.0-r0\n\n"
+	packages, malformed, capped := parseApkInstalledPackages(raw)
+	if malformed || capped {
+		t.Fatalf("malformed=%v capped=%v, want false/false", malformed, capped)
+	}
+	if len(packages) != 3 {
+		t.Fatalf("packages = %+v, want 3", packages)
+	}
+	if packages[0].Name != "busybox" || packages[0].Version != "1.36.1-r5" || packages[0].Arch != "x86_64" ||
+		packages[0].Ecosystem != "Alpine" || packages[0].Manager != "apk" {
+		t.Fatalf("busybox = %+v", packages[0])
+	}
+	if packages[1].Arch != "aarch64" || packages[2].Arch != "" {
+		t.Fatalf("apk arches not preserved: %+v", packages)
+	}
+
+	malformedPackages, malformed, _ := parseApkInstalledPackages("P:ok\nV:1.0-r0\nA:x86_64\n\nnot-a-field\n\n")
+	if !malformed {
+		t.Fatal("malformed apk database not detected")
+	}
+	if len(malformedPackages) != 1 || malformedPackages[0].Name != "ok" || malformedPackages[0].Arch != "x86_64" {
+		t.Fatalf("valid apk stanzas not preserved: %+v", malformedPackages)
+	}
+}
+
+func TestParseRpmQueryKeepsRedHatEcosystem(t *testing.T) {
+	packages := ParseRpmQuery("kernel-core\t5.14.0-427.el9\tx86_64\n")
+	if len(packages) != 1 || packages[0].Ecosystem != "Red Hat" || packages[0].Arch != "x86_64" {
+		t.Fatalf("rpm packages = %+v, want Red Hat with arch", packages)
+	}
+	apk := ParseApkList("busybox-1.36.1-r5\n")
+	if len(apk) != 1 || apk[0].Name != "busybox" || apk[0].Version != "1.36.1-r5" || apk[0].Arch != "" {
+		t.Fatalf("ParseApkList changed behavior: %+v", apk)
+	}
+	// R99 #5: Oracle Linux and Fedora refine collector-default Red Hat RPM packages to their concrete distro.
+	ol := refinePackageEcosystems(ParseRpmQuery("openssl\t3.0.7-24.el9\tx86_64\n"), "ol", "9.4")
+	if len(ol) != 1 || ol[0].Ecosystem != "Oracle Linux" {
+		t.Fatalf("R99 #5 Oracle Linux refined ecosystem = %+v, want Oracle Linux", ol)
+	}
+	fed := refinePackageEcosystems(ParseRpmQuery("openssl\t3.2.1-1.fc40\tx86_64\n"), "fedora", "40")
+	if len(fed) != 1 || fed[0].Ecosystem != "Fedora" {
+		t.Fatalf("R99 #5 Fedora refined ecosystem = %+v, want Fedora", fed)
+	}
+	for distro, want := range map[string]string{"sles-sap": "SUSE", "opensuse-leap": "openSUSE", "centos-stream": "Red Hat", "amazon-linux": "Amazon Linux"} {
+		got := refinePackageEcosystems(ParseRpmQuery("widget\t1.0\tx86_64\n"), distro, "9")
+		if len(got) != 1 || got[0].Ecosystem != want {
+			t.Errorf("collector distro %s: packages=%+v, want %s", distro, got, want)
+		}
+	}
+}
+
+func TestR103CollectorRPMFingerprintAndSuppression(t *testing.T) {
+	now := time.Now().UTC()
+	const legacy = "b72a293cda13e0b09ed93657"
+	const query = "widget\t1.0-1\tx86_64\n"
+	for _, tc := range []struct{ distro, release, eco string }{
+		{"ol", "9", "Oracle Linux:9"}, {"fedora", "40", "Fedora:40"}, {"sles-sap", "15.5", "SUSE:15.5"}, {"amazon-linux", "2023", "Amazon Linux:2023"}, {"opensuse-leap", "15.6", "openSUSE:15.6"},
+	} {
+		t.Run(tc.distro, func(t *testing.T) {
+			host := models.Host{ID: "h", Distro: tc.distro, DistroVersion: tc.release}
+			raw := ParseRpmQuery(query)
+			refined := refinePackageEcosystems(ParseRpmQuery(query), tc.distro, tc.release)
+			data, _, err := models.CanonicalPackagesJSON(refined)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pkgs []models.PackageInfo
+			if err := json.Unmarshal(data, &pkgs); err != nil {
+				t.Fatal(err)
+			}
+			bundle := &analyzer.OfflineBundle{GeneratedAt: now, Advisories: []models.TriageAdvisory{{
+				ID: "CVE-2026-10307", Severity: models.SeverityHigh, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: tc.eco, Introduced: "0", Fixed: "2.0-1"}},
+			}}}
+			rep := models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now, CoverageVersion: models.CurrentCoverageVersion}
+			facts := models.SnapshotFacts{Host: models.HostMetadata{Distro: tc.distro, DistroVersion: tc.release}, Packages: pkgs, CollectorReports: map[string]models.CollectorReport{"host": rep, "packages": rep}}
+			sup := []models.Suppression{{HostID: "h", Fingerprint: legacy, Reason: "reviewed"}}
+			analyze := func() analyzer.AnalysisResult {
+				return analyzer.New(bundle).AnalyzeWithOptions(context.Background(), "ws", host, models.Snapshot{ID: "new", CreatedAt: now, Facts: facts}, nil, models.Policy{EnableOSV: true}, sup, analyzer.AnalyzeOptions{ReferenceNow: now})
+			}
+			check := func(res analyzer.AnalysisResult, wantLegacy bool) {
+				t.Helper()
+				count := 0
+				for _, f := range res.Findings {
+					if f.RuleID != analyzer.RuleCVEPackage {
+						continue
+					}
+					if f.SnapshotID == "old" {
+						if wantLegacy || f.Evidence["evidence_unverified"] != true || f.Evidence["evidence_carried_forward"] != true {
+							t.Fatalf("unexpected historical finding: %+v", f)
+						}
+						continue
+					}
+					if (f.Fingerprint == legacy) != wantLegacy || (f.Status == models.FindingStatusSuppressed) != wantLegacy || f.Evidence["osv_ecosystem"] != tc.eco && f.Evidence["ecosystem"] != tc.eco {
+						t.Fatalf("want legacy=%t with %s: %+v", wantLegacy, tc.eco, f)
+					}
+					count++
+				}
+				if count != 1 {
+					t.Fatalf("got %d %s advisory findings: %+v", count, tc.eco, res.Findings)
+				}
+			}
+			check(analyze(), true)
+			previous := models.Finding{HostID: "h", SnapshotID: "old", CVEIDs: []string{"CVE-2026-10307"}, RuleID: analyzer.RuleCVEPackage, Category: models.CategoryCVE, Status: models.FindingStatusSuppressed, Fingerprint: legacy, Evidence: map[string]any{
+				"package": raw[0].Name, "version": raw[0].Version, "arch": raw[0].Arch, "ecosystem": raw[0].Ecosystem,
+			}}
+			for _, prior := range []struct{ distro, arch string }{
+				{tc.distro, "x86_64"}, {tc.distro, "amd64"}, {tc.distro, "aarch64"}, {"rhel", "x86_64"},
+			} {
+				previous.Evidence["arch"] = prior.arch
+				raw[0].Arch = prior.arch
+				res := analyze()
+				analyzer.CarryForwardUnverifiedFindingsWithOptions(&res, facts, map[string]models.Finding{legacy: previous}, analyzer.CarryForwardOptions{
+					Host: host, ReferenceNow: now, IngestReferenceNow: now, OSVEvaluated: true, ApplySuppressions: true, SuppressionNow: now, Suppressions: sup,
+					SnapshotPackages: map[string][]models.PackageInfo{"old": raw}, SnapshotDistroVersions: map[string]string{"old": tc.release}, SnapshotDistros: map[string]string{"old": prior.distro},
+				})
+				check(res, prior.distro == tc.distro && prior.arch != "aarch64")
+			}
+			explicit := pkgs[0]
+			explicit.RPMDistroRefined = false
+			facts.Packages = []models.PackageInfo{explicit}
+			check(analyze(), false)
+			sibling := pkgs[0]
+			sibling.Arch = "aarch64"
+			facts.Packages = []models.PackageInfo{pkgs[0], sibling}
+			check(analyze(), false)
+		})
+	}
+}
+
+func TestR104CollectorMixedRPMArchitectureSuppression(t *testing.T) {
+	const legacy = "b72a293cda13e0b09ed93657"
+	now := time.Now().UTC()
+	host := models.Host{ID: "h", Distro: "ol", DistroVersion: "9"}
+	rep := models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now, CoverageVersion: models.CurrentCoverageVersion}
+	facts := models.SnapshotFacts{Host: models.HostMetadata{Distro: "ol", DistroVersion: "9"}, CollectorReports: map[string]models.CollectorReport{"host": rep, "packages": rep}}
+	bundle := &analyzer.OfflineBundle{GeneratedAt: now, Advisories: []models.TriageAdvisory{{
+		ID: "CVE-2026-10407", Severity: models.SeverityHigh, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Oracle Linux:9", Introduced: "0", Fixed: "2.0-1"}},
+	}}}
+	sup := []models.Suppression{{HostID: host.ID, Fingerprint: legacy, Reason: "accepted for x86_64"}}
+	opts := analyzer.CarryForwardOptions{Host: host, ReferenceNow: now, IngestReferenceNow: now, OSVEvaluated: true, ApplySuppressions: true, SuppressionNow: now, Suppressions: sup}
+	var previous map[string]models.Finding
+	for _, step := range []struct {
+		query      string
+		suppressed bool
+	}{
+		{"widget\t1.0-1\tx86_64\n", true},
+		{"widget\t1.0-1\tx86_64\nwidget\t1.0-1\taarch64\n", false},
+		{"widget\t1.0-1\taarch64\n", false},
+		{"widget\t1.0-1\tx86_64\n", true},
+	} {
+		facts.Packages = refinePackageEcosystems(ParseRpmQuery(step.query), host.Distro, host.DistroVersion)
+		res := analyzer.New(bundle).AnalyzeWithOptions(context.Background(), "ws", host, models.Snapshot{CreatedAt: now, Facts: facts}, nil, models.Policy{EnableOSV: true}, sup, analyzer.AnalyzeOptions{ReferenceNow: now})
+		analyzer.CarryForwardUnverifiedFindingsWithOptions(&res, facts, previous, opts)
+		previous = make(map[string]models.Finding)
+		for _, f := range res.Findings {
+			if f.RuleID != analyzer.RuleCVEPackage {
+				continue
+			}
+			if (f.Fingerprint == legacy) != step.suppressed || (f.Status == models.FindingStatusSuppressed) != step.suppressed {
+				t.Errorf("query %q: status=%s fingerprint=%s evidence=%v", step.query, f.Status, f.Fingerprint, f.Evidence)
+			}
+			previous[f.Fingerprint] = f
+		}
+		if len(previous) != 1 {
+			t.Fatalf("query %q: %+v", step.query, res.Findings)
+		}
+		if opts.SuppressedHistory == nil {
+			opts.SuppressedHistory = previous
+		}
+		opts.PreviousPackages = facts.Packages
 	}
 }

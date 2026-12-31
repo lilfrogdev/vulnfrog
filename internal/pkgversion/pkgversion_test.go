@@ -134,3 +134,65 @@ func TestCompareEcosystemErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeEcosystem(t *testing.T) {
+	cases := map[string]string{
+		"Red Hat":                    "rhel",
+		"Red Hat:Enterprise Linux:9": "rhel",
+		"redhat:9":                   "rhel",
+		"RHEL":                       "rhel",
+		"Oracle":                     "oracle",
+		"ol:8":                       "oracle",
+		"Oracle Linux:9":             "oracle",
+		"Rocky Linux:9":              "rocky",
+		"AlmaLinux:9":                "almalinux",
+		"Alma Linux:9":               "almalinux",
+		"amzn":                       "amazon",
+		"amzn:2023":                  "amazon",
+		"Amazon Linux:2023":          "amazon",
+		"sles":                       "suse",
+		"sles:15.5":                  "suse",
+		"openSUSE Leap:15.5":         "opensuse",
+		"Ubuntu:24.04":               "ubuntu",
+		"Debian":                     "debian",
+		"Alpine:v3.20":               "alpine",
+		"":                           "",
+	}
+	for input, want := range cases {
+		if got := NormalizeEcosystem(input); got != want {
+			t.Fatalf("NormalizeEcosystem(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestCompareEcosystemNormalizedDistroAliases(t *testing.T) {
+	cases := []struct {
+		ecosystem, installed, target string
+		want                         int
+	}{
+		{"Red Hat", "1.0-1.el9", "1.0-2.el9", -1},
+		{"Red Hat:Enterprise Linux:9", "1.0-2.el9", "1.0-10.el9", -1},
+		{"redhat", "1.0-2.el9", "1.0-2.el9", 0},
+		{"oracle", "1.0-2.el9", "1.0-10.el9", -1},
+		{"ol:9", "2:2.0-1", "1:3.0-1", 1},
+		{"amzn", "1.0-1.amzn2023", "1.0-2.amzn2023", -1},
+		{"Amazon Linux:2023", "1.0-1.amzn2023", "1.0-2.amzn2023", -1},
+		{"Rocky Linux:9", "1.0-1.el9", "2.0-1.el9", -1},
+		{"sles:15.5", "1.0-1", "1.0-2", -1},
+	}
+	for _, tc := range cases {
+		if !SupportedEcosystem(tc.ecosystem) {
+			t.Fatalf("SupportedEcosystem(%q) = false, want true", tc.ecosystem)
+		}
+		got, err := CompareEcosystem(tc.ecosystem, tc.installed, tc.target)
+		if err != nil {
+			t.Fatalf("CompareEcosystem(%q, %q, %q) error: %v", tc.ecosystem, tc.installed, tc.target, err)
+		}
+		if got != tc.want {
+			t.Fatalf("CompareEcosystem(%q, %q, %q) = %d, want %d", tc.ecosystem, tc.installed, tc.target, got, tc.want)
+		}
+	}
+	if _, err := CompareEcosystem("plan9:1", "1.0-1", "1.0-2"); err == nil {
+		t.Fatal("unsupported ecosystem alias should fail closed")
+	}
+}

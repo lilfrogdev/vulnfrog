@@ -261,10 +261,11 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	now, timeout, bundle := time.Now(), opts.Timeout, (*analyzer.OfflineBundle)(nil)
-	if deps.now != nil {
-		now = deps.now()
+	clock := deps.now
+	if clock == nil {
+		clock = time.Now
 	}
+	now, timeout, bundle := clock(), opts.Timeout, (*analyzer.OfflineBundle)(nil)
 	if timeout <= 0 {
 		timeout = 45 * time.Second
 	}
@@ -297,6 +298,7 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 		if bundle, err = loadScanBundle(ctx, path); err != nil {
 			return SecurityBrief{}, fmt.Errorf("load bundle: %w", err)
 		}
+		bundle = bundle.Indexed()
 	}
 	enableOSV, osvBudget := !opts.Offline || bundle != nil, time.Duration(0)
 	if enableOSV {
@@ -322,7 +324,7 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 		}
 		notes = append(notes, normalizeScanFacts(&facts)...)
 	} else {
-		sshOpts := scanSSHOptions{Target: opts.Target, Port: opts.SSHPort, Identity: opts.SSHIdentity, UseSudo: opts.UseSudo, IncludeMachineID: needBaseline, Timeout: timeout}
+		sshOpts := scanSSHOptions{Target: opts.Target, Port: opts.SSHPort, Identity: opts.SSHIdentity, UseSudo: opts.UseSudo, IncludeMachineID: needBaseline, Timeout: timeout, Now: now}
 		var err error
 		if mode = "ssh"; needBaseline && deps.collectSSHWithIdentity != nil {
 			var identity remoteHostIdentity
@@ -402,7 +404,7 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 		policy = loaded
 	}
 	policy.EnableOSV = enableOSV
-	analysis := analyzer.New(osvQuerier).Analyze(analyzeCtx, "scan", host, snap, nil, policy, nil)
+	analysis := analyzer.New(osvQuerier).AnalyzeWithOptions(analyzeCtx, "scan", host, snap, nil, policy, nil, analyzer.AnalyzeOptions{ReferenceNow: clock().UTC()})
 	if analysis.OSVFailed {
 		if opts.Offline && bundle != nil {
 			advisories, notes = "bundle (incomplete)", append(notes, "advisories: offline bundle matching failed or timed out; showing posture checks")
@@ -429,6 +431,7 @@ func runScan(ctx context.Context, opts scanOptions, deps scanDeps) (SecurityBrie
 			Now: now, Mode: mode, HostID: host.ID, ObservedHostname: observedHostname, MachineIDRaw: machineIDRaw,
 			SSHTarget: opts.Target, SSHPort: opts.SSHPort, Facts: facts, Findings: analysis.Findings,
 			Policy: policy, Advisory: advEval, Bundle: bundle, SourceNames: sourceNames, LiveOSV: liveOSV,
+			AnalysisOSVFailed: analysis.OSVFailed,
 		})
 		currentBaseline = buildResult.Baseline
 	}

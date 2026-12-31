@@ -240,14 +240,24 @@ func TestTriageVerdicts(t *testing.T) {
 	stopped := models.SnapshotFacts{
 		Host:     models.HostMetadata{Hostname: "stopped"},
 		Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
+		CollectorReports: map[string]models.CollectorReport{
+			"processes": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+			"services":  {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+		},
 	}
 
 	absent := models.SnapshotFacts{
 		Host:  models.HostMetadata{Hostname: "absent"},
 		Ports: []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Process: "sshd", Public: true}},
+		CollectorReports: map[string]models.CollectorReport{
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+		},
 	}
 
 	patched := exposedFacts("patched", "1:9.6p1-3ubuntu13.3")
+	patched.CollectorReports = map[string]models.CollectorReport{
+		"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+	}
 
 	hosts := []TriageHostInput{
 		{Host: models.Host{ID: "h_exposed", Hostname: "exposed"}, Snapshot: &models.Snapshot{Facts: exposed}},
@@ -274,7 +284,7 @@ func TestTriageVerdicts(t *testing.T) {
 		t.Fatalf("hosts = %d, want 7", len(response.Hosts))
 	}
 
-	wantOrder := []string{"exposed", "key-only", "internal", "stopped", "absent", "nosnap", "patched"}
+	wantOrder := []string{"exposed", "key-only", "internal", "stopped", "nosnap", "absent", "patched"}
 	for i, want := range wantOrder {
 		if response.Hosts[i].Hostname != want {
 			t.Fatalf("host order = %v, want %v", hostnames(response.Hosts), wantOrder)
@@ -285,7 +295,7 @@ func TestTriageVerdicts(t *testing.T) {
 		models.VerdictExploitableNow,
 		models.VerdictInternalOnly,
 		models.VerdictPresentMitigated,
-		models.VerdictNotAffected,
+		models.VerdictUnknown,
 		models.VerdictNotAffected,
 		models.VerdictNotAffected,
 	}
@@ -295,7 +305,7 @@ func TestTriageVerdicts(t *testing.T) {
 		}
 	}
 	summary := response.Summary
-	if summary.TotalHosts != 7 || summary.ExploitableNow != 2 || summary.InternalOnly != 1 || summary.PresentMitigated != 1 || summary.NotAffected != 3 {
+	if summary.TotalHosts != 7 || summary.ExploitableNow != 2 || summary.InternalOnly != 1 || summary.PresentMitigated != 1 || summary.Unknown != 1 || summary.NotAffected != 2 {
 		t.Fatalf("summary = %+v", summary)
 	}
 
@@ -335,7 +345,7 @@ func TestTriageAuthGatedSSHMitigation(t *testing.T) {
 		Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
 		SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no", EffectiveObserved: true},
 		CollectorReports: map[string]models.CollectorReport{
-			"ssh": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+			"ssh": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
 		},
 	}
 
@@ -382,6 +392,9 @@ func TestTriageMultiRangeAdvisory(t *testing.T) {
 			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8443, Process: "example", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 			Packages: []models.PackageInfo{{Name: "example", Version: version, Ecosystem: "Ubuntu", Manager: "dpkg"}},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+			},
 		}
 	}
 	hosts := []TriageHostInput{
@@ -442,6 +455,9 @@ func TestTriageExactVersionList(t *testing.T) {
 			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8443, Process: "exact-only", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
 			Packages: []models.PackageInfo{{Name: "exact-only", Version: version, Ecosystem: "Ubuntu", Manager: "dpkg"}},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+			},
 		}
 	}
 	response, err := engine.Evaluate(context.Background(), models.TriageRequest{CVEID: "CVE-2025-4343"}, []TriageHostInput{
@@ -861,7 +877,7 @@ func TestTriageAttachesReachabilityWithoutChangingVerdict(t *testing.T) {
 		t.Fatalf("unknown reachability = %+v", unknown.Reachability)
 	}
 	noSnap := results["nosnap"]
-	if noSnap.Verdict != models.VerdictNotAffected || noSnap.Reachability == nil || noSnap.Reachability.State != models.Unknown {
+	if noSnap.Verdict != models.VerdictUnknown || noSnap.Reachability == nil || noSnap.Reachability.State != models.Unknown {
 		t.Fatalf("no-snapshot result = %+v reachability = %+v", noSnap, noSnap.Reachability)
 	}
 	if !containsString(noSnap.Reachability.Reasons, "missing_snapshot") {
@@ -1007,7 +1023,7 @@ func TestTriageSSHMitigationRequiresAuthoritativeSSHCollector(t *testing.T) {
 			Packages: []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
 			SSH:      models.SSHConfig{Present: true, Port: 22, PermitRootLogin: "no", PasswordAuthentication: "no", EffectiveObserved: true},
 			CollectorReports: map[string]models.CollectorReport{
-				"ssh": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+				"ssh": {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
 			},
 		}
 	}
@@ -1073,7 +1089,7 @@ func TestTriageNodePostureDoesNotInferStoppedPackage(t *testing.T) {
 		CollectionMode: models.CollectionModeNodePosture,
 		Packages:       []models.PackageInfo{{Name: "openssh-server", Version: "1:9.6p1-3ubuntu13.2", Ecosystem: "Ubuntu", Manager: "dpkg"}},
 		CollectorReports: map[string]models.CollectorReport{
-			"packages":  {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1},
+			"packages":  {Status: models.CollectorStatusComplete, Authoritative: true, CoverageVersion: 1, CollectedAt: time.Now().UTC()},
 			"ports":     {Status: models.CollectorStatusUnsupported, Authoritative: false},
 			"firewall":  {Status: models.CollectorStatusUnsupported, Authoritative: false},
 			"ssh":       {Status: models.CollectorStatusUnsupported, Authoritative: false},
@@ -1678,6 +1694,11 @@ func TestTriageContainerThirdPartyAndVersionLTOverrideEcosystem(t *testing.T) {
 		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
 			ID: "c1", Name: "web", Image: "ubuntu:24.04", State: "running",
 		}}},
+		CollectorReports: map[string]models.CollectorReport{
+			"packages":           {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+			"container_packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+			"docker":             {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+		},
 	}
 	officialFacts := models.SnapshotFacts{
 		ContainerPackages: []models.ContainerPackageInfo{{
@@ -1714,6 +1735,11 @@ func TestTriageContainerThirdPartyAndVersionLTOverrideEcosystem(t *testing.T) {
 		Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{
 			ID: "c3", Name: "edge", Image: "ubuntu:24.04", State: "running",
 		}}},
+		CollectorReports: map[string]models.CollectorReport{
+			"packages":           {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+			"container_packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+			"docker":             {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+		},
 	}
 	overridden, err := engine.Evaluate(context.Background(), models.TriageRequest{
 		CVEID: "CVE-2025-6666", Package: "nodejs", VersionLT: "99.0",
@@ -1909,6 +1935,9 @@ func TestTriageUnfixableRemediationAndThirdPartyPackages(t *testing.T) {
 		Packages: []models.PackageInfo{{
 			Name: "nodejs", Version: "22.24.0-1nodesource1", Ecosystem: "Ubuntu:24.04", Manager: "dpkg", Origin: "NodeSource",
 		}},
+		CollectorReports: map[string]models.CollectorReport{
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+		},
 	}
 	officialFacts := models.SnapshotFacts{
 		Packages: []models.PackageInfo{{Name: "nodejs", Version: "18.19.1+dfsg-6ubuntu5", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}},
@@ -2042,6 +2071,9 @@ func TestTriageStandaloneDockerServiceAndPackageGuard(t *testing.T) {
 			Services: []models.ServiceInfo{{Unit: "docker.service", ActiveState: "active", Process: "dockerd"}},
 			Ports:    []models.ListeningSocket{{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 2375, Process: "dockerd", Public: true}},
 			Firewall: models.FirewallPosture{Backend: "ufw", Active: false},
+			CollectorReports: map[string]models.CollectorReport{
+				"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: time.Now().UTC()},
+			},
 		}
 		response, err := engine.Evaluate(context.Background(), models.TriageRequest{Package: "docker", VersionLT: "99.0"}, []TriageHostInput{hostInput("docker-pkg", facts)})
 		if err != nil {

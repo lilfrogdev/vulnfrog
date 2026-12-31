@@ -74,6 +74,108 @@ func sarifReportJSON(results []map[string]any, rules []map[string]any) []byte {
 	return b
 }
 
+func TestR102SARIFPackageIdentityAndLiveCorrelation(t *testing.T) {
+	now := time.Now().UTC()
+	live := func(id, version string) LiveHostInput {
+		return LiveHostInput{Host: models.Host{ID: id, Hostname: id}, Snapshot: &models.Snapshot{
+			CreatedAt: now, CollectedAt: now, Facts: models.SnapshotFacts{
+				EvidenceSchemaVersion: models.CurrentEvidenceSchemaVersion,
+				Packages:              []models.PackageInfo{{Name: "widget", Ecosystem: "Oracle Linux:9", Arch: "x86_64", Version: version}},
+				CollectorReports: map[string]models.CollectorReport{"packages": {
+					Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now, CoverageVersion: models.CurrentCoverageVersion,
+				}},
+			},
+		}}
+	}
+	const id = "CVE-2026-10208"
+	const prefix = "pkg:rpm/ol/widget"
+	const qualifiers = "?distro=oracle-linux-9&arch=amd64&epoch=1"
+	const product = prefix + "@1.0-1" + qualifiers
+	for _, tc := range []struct {
+		name         string
+		rule, result map[string]any
+		message      string
+		valid        bool
+	}{
+		{"qualified", nil, map[string]any{"purl": product}, "Installed Version: 1.0-1\nArchitecture: x86_64", true},
+		{"fallback", map[string]any{"packageUrl": prefix + qualifiers}, map[string]any{"installedVersion": "1.0-1"}, "Package: widget", true},
+		{"inline", nil, map[string]any{"purl": prefix + "@01%3A1.0-1" + qualifiers}, "", true},
+		{"properties", map[string]any{"ecosystem": "Oracle Linux:9", "arch": "amd64"}, map[string]any{"epoch": 1}, "Package: widget\nInstalled Version: 1.0-1", true},
+		{"inline conflict", nil, map[string]any{"purl": prefix + "@2:1.0-1" + qualifiers}, "", false},
+		{"wrong property", nil, map[string]any{"purl": product, "ecosystem": "Red Hat:9"}, "", false},
+		{"rule conflict", map[string]any{"architecture": "aarch64"}, map[string]any{"purl": product}, "", false},
+		{"message conflict", map[string]any{"purl": product}, nil, "Installed Version: 2:1.0-1", false},
+		{"package conflict", nil, map[string]any{"purl": product, "package": "Widget"}, "", false},
+		{"alias conflict", nil, map[string]any{"purl": product, "arch": "amd64", "architecture": "arm64"}, "", false},
+		{"release conflict", nil, map[string]any{"purl": product, "vulnfrog:ecosystem": "Oracle Linux:8"}, "", false},
+		{"malformed fallback", nil, map[string]any{"purl": product + "&bad", "package": "widget", "version": "1:1.0-1", "ecosystem": "Oracle Linux:9", "arch": "x86_64"}, "", false},
+		{"ambiguous distro", nil, map[string]any{"purl": "pkg:rpm/widget@1.0-1?arch=amd64&epoch=1"}, "", false},
+		{"non RPM epoch", nil, map[string]any{"purl": "pkg:deb/debian/widget@1.0-1?epoch=1"}, "", false},
+		{"conflicting distro", nil, map[string]any{"purl": "pkg:deb/debian/widget@1.0-1?distro=ubuntu-24.04"}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := sarifReportJSON([]map[string]any{{
+				"ruleId": id, "level": "error", "message": map[string]any{"text": tc.message}, "properties": tc.result,
+			}}, []map[string]any{{"id": id, "properties": tc.rule}})
+			resp, err := Evaluate(context.Background(), EvaluateRequest{
+				Format: FormatTrivySARIF, Report: raw, CorrelateLive: true, Policy: Policy{FailOn: models.SeverityHigh},
+			}, EvaluateOptions{Live: []LiveHostInput{live("epoch", "1:1.0-1"), live("plain", "1.0-1")}, Now: func() time.Time { return now }})
+			if err != nil || resp.Complete != tc.valid || resp.Decision != DecisionFail || len(resp.Violations) != 1 {
+				t.Fatalf("response=%+v err=%v", resp, err)
+			}
+			if !tc.valid {
+				if len(resp.Warnings) == 0 || len(resp.Matches) != 0 || resp.Violations[0].LiveMatched {
+					t.Fatalf("untrusted identity produced live correlation: %+v", resp)
+				}
+				return
+			}
+			if resp.Violations[0].Version != "1:1.0-1" || len(resp.Matches) != 2 ||
+				resp.Matches[0].HostID != "epoch" || resp.Matches[0].Confidence != ConfidenceExactPackage ||
+				resp.Matches[1].HostID != "plain" || resp.Matches[1].Confidence != ConfidenceContextual {
+				t.Fatalf("wrong RPM identity: %+v", resp)
+			}
+		})
+	}
+}
+
+func TestR102ConflictingIdentityCannotApplyException(t *testing.T) {
+	now := time.Now().UTC()
+	opts := EvaluateOptions{WorkspaceScanGate: &models.ScanGatePolicy{
+		FailOn: models.SeverityHigh, Exceptions: []models.ScanException{{
+			ID: "EX-1", RuleID: "CVE-2026-10208", PackageName: "widget", Ecosystem: "rpm", Reason: "reviewed", ExpiresAt: now.Add(time.Hour),
+		}},
+	}, Now: func() time.Time { return now }}
+	for _, arch := range []string{"amd64", "arm64"} {
+		report := sarifReportJSON([]map[string]any{{
+			"ruleId": "CVE-2026-10208", "level": "error", "properties": map[string]any{
+				"purl": "pkg:rpm/ol/widget@1.0?arch=x86_64", "architecture": arch,
+			},
+		}}, []map[string]any{{"id": "CVE-2026-10208"}})
+		resp, err := EvaluateInput(context.Background(), EvaluateRequestInput{Format: FormatTrivySARIF, Report: report}, opts)
+		if err != nil || (len(resp.ExceptionsApplied) == 1) != (arch == "amd64") || (resp.Decision == DecisionFail) != (arch == "arm64") {
+			t.Fatalf("arch %s: exception response=%+v err=%v", arch, resp, err)
+		}
+	}
+}
+
+func TestR102CycloneDXAndSARIFUseSameRPMIdentity(t *testing.T) {
+	for _, tc := range []struct{ token, eco, release string }{
+		{"sles-sap", "SUSE", "15.5"}, {"opensuse-leap", "openSUSE", "15.6"}, {"centos-stream", "CentOS", "9"},
+		{"oracle-linux", "Oracle Linux", "9"}, {"amazon-linux", "Amazon Linux", "2023"}, {"rocky-linux", "Rocky Linux", "9"}, {"alma-linux", "AlmaLinux", "9"},
+	} {
+		raw := "pkg:rpm/" + tc.token + "/widget@3.0?distro=" + tc.token + "-" + tc.release + "&epoch=2&arch=armhf&architecture=armv7l"
+		for _, arch := range []string{"armv7", "amd64"} {
+			cdx := componentPkg(&cdxComponent{PURL: raw, Version: "3.0", Properties: []cdxProperty{{Name: "architecture", Value: arch}}})
+			sarif := resultSarifPackage(nil, map[string]json.RawMessage{"purl": mustJSON(t, raw), "arch": mustJSON(t, arch)}, nil)
+			if cdx.Reliable != (arch == "armv7") || sarif.Reliable != cdx.Reliable || sarif.Invalid == cdx.Reliable ||
+				sarif.Version != "2:3.0" || cdx.Version != sarif.Version || sarif.CorrelationEco != tc.eco+":"+tc.release ||
+				componentFullEcosystem(cdx) != sarif.CorrelationEco {
+				t.Errorf("%s arch=%s: CDX=%+v SARIF=%+v", raw, arch, cdx, sarif)
+			}
+		}
+	}
+}
+
 func TestEvaluateTrivySARIFPolicyAndParsing(t *testing.T) {
 	rules := []map[string]any{
 		{
@@ -2295,5 +2397,731 @@ func TestEvaluateLegacyRequestWithWorkspaceGate(t *testing.T) {
 	}
 	if !explicit.Complete || explicit.Decision != DecisionPass || len(explicit.Violations) != 0 || len(explicit.ExceptionsApplied) != 0 {
 		t.Fatalf("explicit resp=%+v", explicit)
+	}
+}
+
+func TestEvaluateCycloneDXInconclusiveOfflineBundleMarksIncomplete(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	bundle := &analyzer.OfflineBundle{
+		GeneratedAt: now,
+		Advisories: []models.TriageAdvisory{{
+			ID:       "DSA-TEST",
+			Severity: models.SeverityHigh,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{
+				Name:       "widget",
+				Ecosystem:  "Debian:12",
+				RangeType:  "SEMVER",
+				Introduced: "0",
+				Fixed:      "1.0.0",
+			}},
+		}},
+	}
+	sbom := `{
+		"bomFormat": "CycloneDX",
+		"specVersion": "1.6",
+		"components": [{
+			"type": "library",
+			"name": "widget",
+			"version": "1:0.9.0-1",
+			"purl": "pkg:deb/debian/widget@1:0.9.0-1?arch=amd64&distro=debian-12"
+		}]
+	}`
+	resp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON,
+		Report: []byte(sbom),
+		Policy: Policy{FailOn: models.SeverityHigh},
+	}, EvaluateOptions{
+		OfflineBundle: bundle,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("EvaluateInput CycloneDX: %v", err)
+	}
+	if resp.Complete || resp.AdvisorySource == nil || len(resp.Warnings) == 0 {
+		t.Fatalf("R90 #5 CycloneDX inconclusive bundle = (complete=%v src=%+v warnings=%v), want complete=false with warning", resp.Complete, resp.AdvisorySource, resp.Warnings)
+	}
+}
+
+func TestEvaluateCycloneDXRPMDistroIdentityAndCoverage(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	sbom := `{
+		"bomFormat": "CycloneDX",
+		"specVersion": "1.6",
+		"components": [
+			{
+				"bom-ref": "centos-openssl",
+				"type": "library",
+				"name": "openssl",
+				"version": "1.0-1",
+				"purl": "pkg:rpm/centos/openssl@1.0-1?arch=x86_64&distro=centos-9"
+			},
+			{
+				"bom-ref": "fedora-curl",
+				"type": "library",
+				"name": "curl",
+				"version": "1.0-1",
+				"purl": "pkg:rpm/fedora/curl@1.0-1?arch=x86_64&distro=fedora-40"
+			}
+		]
+	}`
+	src := &AdvisorySourceInfo{Kind: "signed_bundle", Digest: "sha256:test"}
+
+	matchingBundle := &analyzer.OfflineBundle{
+		GeneratedAt: now,
+		Advisories: []models.TriageAdvisory{
+			{
+				ID:       "CESA-2026-0001",
+				Severity: models.SeverityHigh,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name:      "openssl",
+					Ecosystem: "CentOS:9",
+					Versions:  []string{"1.0-1"},
+				}},
+			},
+			{
+				ID:       "FEDORA-2026-0001",
+				Severity: models.SeverityCritical,
+				AffectedPackages: []models.AdvisoryAffectedPackage{{
+					Name:      "curl",
+					Ecosystem: "Fedora:40",
+					Versions:  []string{"1.0-1"},
+				}},
+			},
+		},
+	}
+	resp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON,
+		Report: []byte(sbom),
+		Policy: Policy{FailOn: models.SeverityHigh},
+	}, EvaluateOptions{
+		OfflineBundle:  matchingBundle,
+		BundleVerified: true,
+		BundleDigest:   "sha256:test",
+		AdvisorySource: src,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Evaluate matching CentOS/Fedora bundle: %v", err)
+	}
+	if !resp.Complete || resp.Decision != DecisionFail || len(resp.Violations) != 2 {
+		t.Fatalf("R96 #1 matching CentOS/Fedora resp=%+v, want complete=true decision=fail 2 violations", resp)
+	}
+	gotIDs := map[string]bool{}
+	for _, v := range resp.Violations {
+		gotIDs[v.ID] = true
+	}
+	if !gotIDs["CESA-2026-0001"] || !gotIDs["FEDORA-2026-0001"] {
+		t.Fatalf("R96 #1 violations=%+v, want CESA-2026-0001 and FEDORA-2026-0001", resp.Violations)
+	}
+
+	rhelOnlyBundle := &analyzer.OfflineBundle{
+		GeneratedAt: now,
+		Advisories: []models.TriageAdvisory{{
+			ID:       "RHSA-2026-0001",
+			Severity: models.SeverityHigh,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{
+				Name:      "zlib",
+				Ecosystem: "Red Hat:9",
+				Versions:  []string{"1.0-1"},
+			}},
+		}},
+	}
+	uncoveredResp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON,
+		Report: []byte(sbom),
+		Policy: Policy{FailOn: models.SeverityHigh},
+	}, EvaluateOptions{
+		OfflineBundle:  rhelOnlyBundle,
+		BundleVerified: true,
+		BundleDigest:   "sha256:test",
+		AdvisorySource: src,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Evaluate rhel-only bundle: %v", err)
+	}
+	if uncoveredResp.Complete || uncoveredResp.Decision == DecisionPass {
+		t.Fatalf("R96 #1 rhel-only bundle must fail closed for CentOS/Fedora, got resp=%+v", uncoveredResp)
+	}
+	warnText := strings.Join(uncoveredResp.Warnings, "\n")
+	if !strings.Contains(warnText, "CentOS:9") || !strings.Contains(warnText, "Fedora:40") {
+		t.Fatalf("R96 #1 warnings=%v, want CentOS:9 and Fedora:40 coverage warning", uncoveredResp.Warnings)
+	}
+
+	// R97 #6: Unknown RPM distro, generic RPM without distro, and conflicting distro/namespace must fail closed instead of passing as Red Hat.
+	for _, tc := range []struct {
+		name string
+		purl string
+	}{
+		{"unknown_rpm_distro", "pkg:rpm/opensuse-other/widget@1.0-1?distro=opensuse-other-9"},
+		{"generic_rpm_no_distro", "pkg:rpm/widget@1.0-1"},
+		{"conflicting_centos_rhel", "pkg:rpm/centos/widget@1.0-1?distro=rhel-9"},
+	} {
+		t.Run("R97_6_"+tc.name, func(t *testing.T) {
+			bom := map[string]any{
+				"bomFormat": "CycloneDX", "specVersion": "1.6",
+				"components": []map[string]any{{
+					"bom-ref": "c1", "type": "library", "name": "widget", "version": "1.0-1", "purl": tc.purl,
+				}},
+			}
+			r, err := Evaluate(context.Background(), EvaluateRequest{
+				Format: FormatCycloneDXJSON,
+				Report: mustJSON(t, bom),
+				Policy: Policy{FailOn: models.SeverityHigh},
+			}, EvaluateOptions{
+				OfflineBundle:  rhelOnlyBundle,
+				BundleVerified: true,
+				BundleDigest:   "sha256:test",
+				AdvisorySource: src,
+				Now:            func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("Evaluate %s: %v", tc.name, err)
+			}
+			if r.Complete || r.Decision == DecisionPass || len(r.Warnings) == 0 {
+				t.Fatalf("R97 #6 %s passed with rhel-only bundle: resp=%+v", tc.name, r)
+			}
+		})
+	}
+
+	// R97 #13: openSUSE:15.5 advisory must NOT match a Red Hat:9 host with identical package/version/arch.
+	suseBOM := map[string]any{
+		"bomFormat": "CycloneDX", "specVersion": "1.6",
+		"components": []map[string]any{{
+			"bom-ref": "suse-openssl", "type": "library", "name": "openssl", "version": "1.0-1",
+			"purl": "pkg:rpm/opensuse/openssl@1.0-1?arch=x86_64&distro=opensuse-15.5",
+		}},
+	}
+	suseBundle := &analyzer.OfflineBundle{
+		GeneratedAt: now,
+		Advisories: []models.TriageAdvisory{{
+			ID: "SUSE-SU-2026-0001", Severity: models.SeverityCritical,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "openssl", Ecosystem: "openSUSE:15.5", Versions: []string{"1.0-1"}}},
+		}},
+	}
+	rhelHostLive := []LiveHostInput{{
+		Host: models.Host{ID: "h-rhel9", Hostname: "rhel9-prod"},
+		Snapshot: &models.Snapshot{Facts: models.SnapshotFacts{
+			Packages: []models.PackageInfo{{Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"}},
+		}},
+	}}
+	corrResp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format:        FormatCycloneDXJSON,
+		Report:        mustJSON(t, suseBOM),
+		Policy:        Policy{FailOn: models.SeverityHigh},
+		CorrelateLive: true,
+	}, EvaluateOptions{
+		OfflineBundle:  suseBundle,
+		BundleVerified: true,
+		BundleDigest:   "sha256:test",
+		AdvisorySource: src,
+		Live:           rhelHostLive,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Evaluate R97 #13 cross-distro correlation: %v", err)
+	}
+	if len(corrResp.Violations) != 1 || len(corrResp.Matches) != 0 || corrResp.Violations[0].LiveMatched {
+		t.Fatalf("R97 #13 openSUSE:15.5 falsely correlated to Red Hat:9 host: matches=%+v violations=%+v", corrResp.Matches, corrResp.Violations)
+	}
+
+	// R98 #8 & #9: Oracle Linux vs Red Hat conflict/correlation AND duplicate PURL qualifiers must fail closed.
+	for _, tc := range []struct {
+		name string
+		purl string
+	}{
+		{"oracle_ns_rhel_distro", "pkg:rpm/oracle/widget@1.0-1?distro=rhel-9"},
+		{"duplicate_distro_qualifiers", "pkg:rpm/redhat/widget@1.0-1?distro=centos-9&distro=rhel-9"},
+	} {
+		t.Run("R98_"+tc.name, func(t *testing.T) {
+			bom := map[string]any{
+				"bomFormat": "CycloneDX", "specVersion": "1.6",
+				"components": []map[string]any{{
+					"bom-ref": "c1", "type": "library", "name": "widget", "version": "1.0-1", "purl": tc.purl,
+				}},
+			}
+			r, err := Evaluate(context.Background(), EvaluateRequest{
+				Format: FormatCycloneDXJSON,
+				Report: mustJSON(t, bom),
+				Policy: Policy{FailOn: models.SeverityHigh},
+			}, EvaluateOptions{
+				OfflineBundle:  rhelOnlyBundle,
+				BundleVerified: true,
+				BundleDigest:   "sha256:test",
+				AdvisorySource: src,
+				Now:            func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("Evaluate %s: %v", tc.name, err)
+			}
+			if r.Complete || r.Decision == DecisionPass || len(r.Warnings) == 0 {
+				t.Fatalf("R98 %s passed with rhel-only bundle: resp=%+v", tc.name, r)
+			}
+		})
+	}
+	rhel9BOM := map[string]any{
+		"bomFormat": "CycloneDX", "specVersion": "1.6",
+		"components": []map[string]any{{
+			"bom-ref": "rhel-openssl", "type": "library", "name": "openssl", "version": "1.0-1",
+			"purl": "pkg:rpm/redhat/openssl@1.0-1?arch=x86_64&distro=rhel-9",
+		}},
+	}
+	rhel9AdvBundle := &analyzer.OfflineBundle{
+		GeneratedAt: now,
+		Advisories: []models.TriageAdvisory{{
+			ID: "RHSA-2026-9808", Severity: models.SeverityCritical,
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "openssl", Ecosystem: "Red Hat:9", Versions: []string{"1.0-1"}}},
+		}},
+	}
+	olHostLive := []LiveHostInput{{
+		Host: models.Host{ID: "h-ol9", Hostname: "ol9-prod"},
+		Snapshot: &models.Snapshot{Facts: models.SnapshotFacts{
+			Packages: []models.PackageInfo{{Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Oracle Linux:9", Manager: "rpm"}},
+		}},
+	}}
+	olCorrResp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON, Report: mustJSON(t, rhel9BOM),
+		Policy: Policy{FailOn: models.SeverityHigh}, CorrelateLive: true,
+	}, EvaluateOptions{
+		OfflineBundle: rhel9AdvBundle, BundleVerified: true, BundleDigest: "sha256:test",
+		AdvisorySource: src, Live: olHostLive, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Evaluate R98 #8 Red Hat vs Oracle Linux: %v", err)
+	}
+	if len(olCorrResp.Violations) != 1 || len(olCorrResp.Matches) != 0 || olCorrResp.Violations[0].LiveMatched {
+		t.Fatalf("R98 #8 Red Hat:9 falsely correlated to Oracle Linux:9 host: matches=%+v violations=%+v", olCorrResp.Matches, olCorrResp.Violations)
+	}
+
+	// R99 #5: Collector-shaped Red Hat/rpm packages on an Oracle Linux 9 host must resolve to Oracle Linux:9 and NOT correlate to Red Hat:9.
+	olCollectorLive := []LiveHostInput{{
+		Host: models.Host{ID: "h-ol9-col", Hostname: "ol9-col", Distro: "ol", DistroVersion: "9"},
+		Snapshot: &models.Snapshot{
+			CreatedAt: now, CollectedAt: now,
+			Facts: models.SnapshotFacts{
+				Host:     models.HostMetadata{OS: "linux", Distro: "ol", DistroVersion: "9"},
+				Packages: []models.PackageInfo{{Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Red Hat", Manager: "rpm"}},
+			},
+		},
+	}}
+	olColResp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON, Report: mustJSON(t, rhel9BOM),
+		Policy: Policy{FailOn: models.SeverityHigh}, CorrelateLive: true,
+	}, EvaluateOptions{
+		OfflineBundle: rhel9AdvBundle, BundleVerified: true, BundleDigest: "sha256:test",
+		AdvisorySource: src, Live: olCollectorLive, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Evaluate R99 #5 collector-shaped Oracle Linux: %v", err)
+	}
+	if len(olColResp.Violations) != 1 || len(olColResp.Matches) != 0 || olColResp.Violations[0].LiveMatched {
+		t.Fatalf("R99 #5 Red Hat:9 falsely correlated to collector-shaped Oracle Linux:9 host: matches=%+v", olColResp.Matches)
+	}
+
+	// R99 #6: Invalid PURL + ecosystem property fallback, supplied low-severity finding with invalid PURL, and property-only rpm/rpm:9 must fail closed.
+	for _, tc := range []struct {
+		name string
+		bom  map[string]any
+	}{
+		{
+			name: "dup_purl_with_ecosystem_prop",
+			bom: map[string]any{
+				"bomFormat": "CycloneDX", "specVersion": "1.6",
+				"components": []map[string]any{{
+					"bom-ref": "c1", "type": "library", "name": "widget", "version": "1.0-1",
+					"purl":       "pkg:rpm/redhat/widget@1.0-1?distro=centos-9&distro=rhel-9",
+					"properties": []map[string]any{{"name": "ecosystem", "value": "Red Hat:9"}},
+				}},
+			},
+		},
+		{
+			name: "supplied_low_with_invalid_purl",
+			bom: map[string]any{
+				"bomFormat": "CycloneDX", "specVersion": "1.6",
+				"components": []map[string]any{{
+					"bom-ref": "c1", "type": "library", "name": "widget", "version": "1.0-1",
+					"purl": "pkg:rpm/redhat/widget@1.0-1?distro=centos-9&distro=rhel-9",
+				}},
+				"vulnerabilities": []map[string]any{{
+					"id": "CVE-2026-9906", "ratings": []map[string]any{{"severity": "low"}},
+					"affects": []map[string]any{{"ref": "c1"}},
+				}},
+			},
+		},
+		{
+			name: "property_only_generic_rpm",
+			bom: map[string]any{
+				"bomFormat": "CycloneDX", "specVersion": "1.6",
+				"components": []map[string]any{{
+					"bom-ref": "c1", "type": "library", "name": "widget", "version": "1.0-1",
+					"properties": []map[string]any{{"name": "ecosystem", "value": "rpm:9"}},
+				}},
+			},
+		},
+	} {
+		t.Run("R99_6_"+tc.name, func(t *testing.T) {
+			r, err := Evaluate(context.Background(), EvaluateRequest{
+				Format: FormatCycloneDXJSON, Report: mustJSON(t, tc.bom),
+				Policy: Policy{FailOn: models.SeverityHigh},
+			}, EvaluateOptions{
+				OfflineBundle: rhelOnlyBundle, BundleVerified: true, BundleDigest: "sha256:test",
+				AdvisorySource: src, Now: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("Evaluate R99 #6 %s: %v", tc.name, err)
+			}
+			if r.Complete || r.Decision == DecisionPass || len(r.Warnings) == 0 {
+				t.Fatalf("R99 #6 %s passed unexpectedly: resp=%+v", tc.name, r)
+			}
+		})
+	}
+
+	// R99 #23: Stale live package inventory must downgrade matches below exact_package.
+	staleAt := now.Add(-36 * time.Hour)
+	staleLive := []LiveHostInput{{
+		Host: models.Host{ID: "h-rhel9-stale", Hostname: "rhel9-stale", Distro: "rhel", DistroVersion: "9"},
+		Snapshot: &models.Snapshot{
+			CreatedAt: staleAt, CollectedAt: staleAt,
+			Facts: models.SnapshotFacts{
+				Host:     models.HostMetadata{OS: "linux", Distro: "rhel", DistroVersion: "9"},
+				Packages: []models.PackageInfo{{Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm"}},
+				CollectorReports: map[string]models.CollectorReport{
+					"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: staleAt, CoverageVersion: models.CurrentCoverageVersion},
+				},
+			},
+		},
+	}}
+	staleCorrResp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON, Report: mustJSON(t, rhel9BOM),
+		Policy: Policy{FailOn: models.SeverityHigh}, CorrelateLive: true,
+	}, EvaluateOptions{
+		OfflineBundle: rhel9AdvBundle, BundleVerified: true, BundleDigest: "sha256:test",
+		AdvisorySource: src, Live: staleLive, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Evaluate R99 #23 stale correlation: %v", err)
+	}
+	for _, m := range staleCorrResp.Matches {
+		if m.Confidence == ConfidenceExactPackage {
+			t.Fatalf("R99 #23 stale package report retained ConfidenceExactPackage: %+v", m)
+		}
+	}
+
+	// R100 #8: CycloneDX RPM epoch qualifier must combine with version for exact advisory lookup.
+	ol9ExactBundle := &analyzer.OfflineBundle{
+		GeneratedAt: now,
+		Advisories: []models.TriageAdvisory{{
+			ID: "ELSA-R100-8", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-10008"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Oracle Linux:9", Versions: []string{"1:1.0-1"}}},
+		}},
+	}
+	ol9EpochBOM := map[string]any{
+		"bomFormat": "CycloneDX", "specVersion": "1.5",
+		"components": []map[string]any{{
+			"type": "library", "name": "widget", "version": "1.0-1",
+			"purl": "pkg:rpm/ol/widget@1.0-1?distro=ol-9&epoch=1",
+		}},
+	}
+	epochResp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON, Report: mustJSON(t, ol9EpochBOM), Policy: Policy{FailOn: models.SeverityHigh},
+	}, EvaluateOptions{OfflineBundle: ol9ExactBundle, BundleVerified: true, BundleDigest: "sha256:test", AdvisorySource: src})
+	if err != nil {
+		t.Fatalf("Evaluate R100 #8 RPM epoch: %v", err)
+	}
+	if epochResp.Decision != DecisionFail || len(epochResp.Violations) != 1 {
+		t.Fatalf("R100 #8 RPM epoch qualifier missed exact 1:1.0-1 advisory: decision=%s violations=%d warnings=%v", epochResp.Decision, len(epochResp.Violations), epochResp.Warnings)
+	}
+
+	// R100 #9: Conflicting CycloneDX ecosystem properties must fail closed regardless of property order.
+	rh9AdvBundle := &analyzer.OfflineBundle{
+		GeneratedAt: now,
+		Advisories: []models.TriageAdvisory{{
+			ID: "RHSA-R100-9", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-10009"},
+			AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: "Red Hat:9", Introduced: "0", Fixed: "2.0-1"}},
+		}},
+	}
+	for _, order := range [][]map[string]string{
+		{{"name": "ecosystem", "value": "Oracle Linux:9"}, {"name": "vulnfrog:ecosystem", "value": "Red Hat:9"}},
+		{{"name": "vulnfrog:ecosystem", "value": "Red Hat:9"}, {"name": "ecosystem", "value": "Oracle Linux:9"}},
+	} {
+		conflictBOM := map[string]any{
+			"bomFormat": "CycloneDX", "specVersion": "1.5",
+			"components": []map[string]any{{
+				"type": "library", "name": "widget", "version": "1.0-1",
+				"properties": order,
+			}},
+		}
+		conflictResp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatCycloneDXJSON, Report: mustJSON(t, conflictBOM), Policy: Policy{FailOn: models.SeverityHigh},
+		}, EvaluateOptions{OfflineBundle: rh9AdvBundle, BundleVerified: true, BundleDigest: "sha256:test", AdvisorySource: src})
+		if err != nil {
+			t.Fatalf("Evaluate R100 #9 conflicting properties: %v", err)
+		}
+		if conflictResp.Complete {
+			t.Fatalf("R100 #9 conflicting ecosystem properties %v reported Complete=true (decision=%s)", order, conflictResp.Decision)
+		}
+	}
+
+	// R100 #18: Stale Docker/host metadata must not enrich fresh container/generic RPM packages into exact_package matches.
+	staleDockerLive := []LiveHostInput{{
+		Host: models.Host{ID: "h-r100-18", Hostname: "h-r100-18", Distro: "rhel", DistroVersion: "9"},
+		Snapshot: &models.Snapshot{
+			CreatedAt: now, CollectedAt: now,
+			Facts: models.SnapshotFacts{
+				Host: models.HostMetadata{OS: "linux", Distro: "rhel", DistroVersion: "9"},
+				Docker: models.DockerPosture{
+					Available:  true,
+					Containers: []models.DockerContainer{{ID: "c18", Name: "web", Image: "rhel:9", ImageID: "sha256:deadbeef", State: "running"}},
+				},
+				ContainerPackages: []models.ContainerPackageInfo{{
+					ContainerID: "c18", Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm",
+				}},
+				Packages: []models.PackageInfo{{
+					Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "rpm", Manager: "rpm",
+				}},
+				CollectorReports: map[string]models.CollectorReport{
+					"host":               {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: staleAt, CoverageVersion: models.CurrentCoverageVersion},
+					"docker":             {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: staleAt, CoverageVersion: models.CurrentCoverageVersion},
+					"packages":           {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now, CoverageVersion: models.CurrentCoverageVersion},
+					"container_packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now, CoverageVersion: models.CurrentCoverageVersion},
+				},
+			},
+		},
+	}}
+	enrichResp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON, Report: mustJSON(t, rhel9BOM),
+		Policy: Policy{FailOn: models.SeverityHigh}, CorrelateLive: true,
+	}, EvaluateOptions{
+		OfflineBundle: rhel9AdvBundle, BundleVerified: true, BundleDigest: "sha256:test",
+		AdvisorySource: src, Live: staleDockerLive, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Evaluate R100 #18 stale enrichment: %v", err)
+	}
+	for _, m := range enrichResp.Matches {
+		if m.ContainerID != "" {
+			if m.ContainerName != "" || m.ImageDigest != "" {
+				t.Fatalf("R100 #18 fresh container_package imported stale docker name/digest: %+v", m)
+			}
+		} else if m.Confidence == ConfidenceExactPackage {
+			t.Fatalf("R100 #18 stale host metadata produced exact_package match for generic RPM package: %+v", m)
+		}
+	}
+
+	// R101 #3: Component version fallback must resolve before applying RPM epoch qualifier.
+	fallbackEpochBOM := map[string]any{
+		"bomFormat": "CycloneDX", "specVersion": "1.5",
+		"components": []map[string]any{{
+			"type": "library", "name": "widget", "version": "1.0-1",
+			"purl": "pkg:rpm/ol/widget?distro=ol-9&epoch=1",
+		}},
+	}
+	fbResp, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON, Report: mustJSON(t, fallbackEpochBOM), Policy: Policy{FailOn: models.SeverityHigh},
+	}, EvaluateOptions{OfflineBundle: ol9ExactBundle, BundleVerified: true, BundleDigest: "sha256:test", AdvisorySource: src})
+	if err != nil {
+		t.Fatalf("Evaluate R101 #3 fallback epoch: %v", err)
+	}
+	if fbResp.Decision != DecisionFail || len(fbResp.Violations) != 1 {
+		t.Fatalf("R101 #3 component version fallback missed RPM epoch 1:1.0-1: decision=%s violations=%d warnings=%v", fbResp.Decision, len(fbResp.Violations), fbResp.Warnings)
+	}
+
+	// R101 #4: Conflicting arch/architecture and malformed PURL qualifiers must fail closed.
+	for _, badPURL := range []string{
+		"pkg:rpm/ol/widget@1.0-1?distro=ol-9&arch=x86_64&architecture=aarch64",
+		"pkg:rpm/ol/widget@1.0-1?distro=ol-9&arch",
+		"pkg:rpm/ol/widget@1.0-1?distro=ol-9&=x86_64",
+		"pkg:rpm/ol/widget@1.0-1?1bad=x",
+	} {
+		badBOM := map[string]any{
+			"bomFormat": "CycloneDX", "specVersion": "1.5",
+			"components": []map[string]any{{
+				"type": "library", "name": "widget", "version": "1.0-1", "purl": badPURL,
+			}},
+		}
+		badResp, err := Evaluate(context.Background(), EvaluateRequest{
+			Format: FormatCycloneDXJSON, Report: mustJSON(t, badBOM), Policy: Policy{FailOn: models.SeverityHigh},
+		}, EvaluateOptions{OfflineBundle: ol9ExactBundle, BundleVerified: true, BundleDigest: "sha256:test", AdvisorySource: src})
+		if err != nil {
+			t.Fatalf("Evaluate R101 #4 %q: %v", badPURL, err)
+		}
+		if badResp.Complete {
+			t.Fatalf("R101 #4 malformed/conflicting PURL %q reported Complete=true", badPURL)
+		}
+	}
+
+	// R101 #8: Future-at-ingest (+6m) and untimestamped legacy host/docker reports must not enable exact enrichment.
+	ingestAt := now.Add(-6 * time.Minute)
+	futureAndLegacyLive := []LiveHostInput{
+		{
+			Host: models.Host{ID: "h-r101-8-future", Hostname: "h-r101-8-future", Distro: "rhel", DistroVersion: "9"},
+			Snapshot: &models.Snapshot{
+				CreatedAt: ingestAt, CollectedAt: ingestAt,
+				Facts: models.SnapshotFacts{
+					Host:     models.HostMetadata{OS: "linux", Distro: "rhel", DistroVersion: "9"},
+					Packages: []models.PackageInfo{{Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "rpm", Manager: "rpm"}},
+					CollectorReports: map[string]models.CollectorReport{
+						"host":     {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now, CoverageVersion: models.CurrentCoverageVersion},
+						"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: ingestAt, CoverageVersion: models.CurrentCoverageVersion},
+					},
+				},
+			},
+		},
+		{
+			Host: models.Host{ID: "h-r101-8-legacy", Hostname: "h-r101-8-legacy", Distro: "rhel", DistroVersion: "9"},
+			Snapshot: &models.Snapshot{
+				CreatedAt: now, CollectedAt: now,
+				Facts: models.SnapshotFacts{
+					Host:   models.HostMetadata{OS: "linux", Distro: "rhel", DistroVersion: "9"},
+					Docker: models.DockerPosture{Available: true, Containers: []models.DockerContainer{{ID: "c8", Name: "web", ImageDigest: "sha256:cafe"}}},
+					ContainerPackages: []models.ContainerPackageInfo{{
+						ContainerID: "c8", Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "Red Hat:9", Manager: "rpm",
+					}},
+					Packages: []models.PackageInfo{{Name: "openssl", Version: "1.0-1", Arch: "x86_64", Ecosystem: "rpm", Manager: "rpm"}},
+					CollectorReports: map[string]models.CollectorReport{
+						"host":               {Status: models.CollectorStatusComplete, Authoritative: true},
+						"docker":             {Status: models.CollectorStatusComplete, Authoritative: true},
+						"packages":           {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+						"container_packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+					},
+				},
+			},
+		},
+	}
+	r101Corr, err := Evaluate(context.Background(), EvaluateRequest{
+		Format: FormatCycloneDXJSON, Report: mustJSON(t, rhel9BOM), Policy: Policy{FailOn: models.SeverityHigh}, CorrelateLive: true,
+	}, EvaluateOptions{OfflineBundle: rhel9AdvBundle, BundleVerified: true, BundleDigest: "sha256:test", AdvisorySource: src, Live: futureAndLegacyLive, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("Evaluate R101 #8: %v", err)
+	}
+	for _, m := range r101Corr.Matches {
+		if m.ContainerID == "" && m.Confidence == ConfidenceExactPackage {
+			t.Fatalf("R101 #8 future/untimestamped host enabled exact_package match: %+v", m)
+		}
+		if m.ContainerID != "" && (m.ContainerName != "" || m.ImageDigest != "") {
+			t.Fatalf("R101 #8 untimestamped legacy docker report enriched container metadata: %+v", m)
+		}
+	}
+}
+
+func TestR103DistributionIdentity(t *testing.T) {
+	for _, tc := range []struct{ raw, eco string }{
+		{"pkg:apk/alpine/zlib@1.2.11-r3?distro=3.15.0", "Alpine:v3.15"},
+		{"pkg:apk/alpine/musl@1.2.4-r2?arch=x86_64&distro=3.18.4&", "Alpine:v3.18"},
+		{"pkg:deb/debian/curl@7.50.3-1?arch=i386&distro=jessie", "Debian:8"},
+		{"pkg:deb/ubuntu/curl@1.0?arch=&distro=v24.04", "Ubuntu:24.04"},
+	} {
+		cdx := componentPkg(&cdxComponent{PURL: tc.raw})
+		sarif := resultSarifPackage(nil, map[string]json.RawMessage{"purl": mustJSON(t, tc.raw)}, nil)
+		if !cdx.Reliable || !sarif.Reliable || cdx.OSVEcosystem != tc.eco || sarif.CorrelationEco != tc.eco {
+			t.Errorf("%s: CDX=%+v SARIF=%+v", tc.raw, cdx, sarif)
+		}
+	}
+}
+
+func TestR103UnsupportedNamespacesCannotMatch(t *testing.T) {
+	now := time.Now().UTC()
+	const id = "CVE-2026-10303"
+	for _, tc := range []struct{ raw, eco string }{
+		{"pkg:apk/wolfi/widget@1.0", "Alpine"}, {"pkg:deb/kali/widget@1.0", "Debian"},
+		{"pkg:apk/wolfi/widget@1.0?distro=alpine-3.18", "Alpine"}, {"pkg:deb/kali/widget@1.0?distro=jessie", "Debian"},
+		{"pkg:deb/ubuntu/widget@1.0?distro=debian-12", "Ubuntu"},
+	} {
+		opts := EvaluateOptions{Now: func() time.Time { return now }, BundleVerified: true, BundleDigest: "sha256:test",
+			AdvisorySource: &AdvisorySourceInfo{Kind: "signed_bundle", Digest: "sha256:test"},
+			OfflineBundle: &analyzer.OfflineBundle{GeneratedAt: now, Advisories: []models.TriageAdvisory{{
+				ID: id, Severity: models.SeverityHigh, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "widget", Ecosystem: tc.eco, Versions: []string{"1.0"}}},
+			}}},
+			WorkspaceScanGate: &models.ScanGatePolicy{FailOn: models.SeverityHigh, Exceptions: []models.ScanException{{
+				ID: "ex", RuleID: id, PackageName: "widget", Ecosystem: strings.ToLower(tc.eco), Reason: "reviewed", ExpiresAt: now.Add(time.Hour),
+			}}},
+			Live: []LiveHostInput{{Host: models.Host{ID: "h"}, Snapshot: &models.Snapshot{CreatedAt: now, Facts: models.SnapshotFacts{Packages: []models.PackageInfo{{Name: "widget", Version: "1.0", Ecosystem: tc.eco, Arch: "amd64"}}}}}},
+		}
+		inventory := []byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"type":"library","name":"widget","version":"1.0","purl":"` + tc.raw + `"}]}`)
+		resp, err := EvaluateInput(context.Background(), EvaluateRequestInput{Format: FormatCycloneDXJSON, Report: inventory}, opts)
+		if err != nil || resp.Complete || len(resp.Violations)+len(resp.ExceptionsApplied) != 0 {
+			t.Fatalf("inventory %s: %+v %v", tc.raw, resp, err)
+		}
+		raw := sarifReportJSON([]map[string]any{{"ruleId": id, "level": "error", "properties": map[string]any{"purl": tc.raw, "package": "widget", "version": "1.0", "ecosystem": tc.eco}}}, []map[string]any{{"id": id}})
+		resp, err = EvaluateInput(context.Background(), EvaluateRequestInput{Format: FormatTrivySARIF, Report: raw, CorrelateLive: true}, opts)
+		if err != nil || resp.Complete || resp.Decision != DecisionFail || len(resp.Violations) != 1 || len(resp.ExceptionsApplied)+len(resp.Matches) != 0 {
+			t.Fatalf("SARIF %s: %+v %v", tc.raw, resp, err)
+		}
+	}
+}
+
+func TestR103ExactCorrelationRequiresHostIdentity(t *testing.T) {
+	now := time.Now().UTC()
+	rep := models.CollectorReport{Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now, CoverageVersion: models.CurrentCoverageVersion}
+	key, _ := correlationEcosystemKeys("Debian:12")
+	req := liveRequestKeys{exact: map[string]struct{}{pkgExactKey(key, "widget", "1.0", "amd64"): {}}}
+	for _, mode := range []string{"fresh", "missing", "partial", "self qualified"} {
+		snap := models.Snapshot{CreatedAt: now, Facts: models.SnapshotFacts{
+			Host:             models.HostMetadata{Distro: "debian", DistroVersion: "12"},
+			Packages:         []models.PackageInfo{{Name: "widget", Version: "1.0", Ecosystem: "Debian", Arch: "amd64"}},
+			CollectorReports: map[string]models.CollectorReport{"packages": rep},
+		}}
+		switch mode {
+		case "fresh":
+			snap.Facts.CollectorReports["host"] = rep
+		case "partial":
+			partial := rep
+			partial.Status, partial.Authoritative = models.CollectorStatusPartial, false
+			snap.Facts.CollectorReports["host"] = partial
+		case "self qualified":
+			snap.Facts.Packages[0].Ecosystem = "Debian:12"
+		}
+		idx, err := buildLiveIndex(context.Background(), []LiveHostInput{{Snapshot: &snap}}, req, now)
+		if err != nil || (len(idx.byExactPkg) == 1) != (mode == "fresh" || mode == "self qualified") {
+			t.Fatalf("%s: index=%+v err=%v", mode, idx, err)
+		}
+	}
+}
+
+func TestR104CycloneDXReleaseCoverage(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct{ name, raw, eco, fixed, other string }{
+		{"zlib", "pkg:apk/alpine/zlib@1.2.11-r3?arch=x86_64&distro=3.15.0", "Alpine:v3.15", "1.2.12-r0", "Alpine:v3.16"},
+		{"libc6", "pkg:deb/debian/libc6@2.36-9+deb12u4?arch=amd64&distro=debian-12.5", "Debian:12", "2.36-9+deb12u7", "Debian:11"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			family, _, _ := strings.Cut(tc.eco, ":")
+			report := mustJSON(t, map[string]any{"bomFormat": "CycloneDX", "specVersion": "1.6", "components": []map[string]string{{"type": "library", "name": tc.name, "purl": tc.raw}}})
+			for _, scoped := range []string{tc.eco, tc.other, ""} {
+				bundle := &analyzer.OfflineBundle{GeneratedAt: now, Advisories: []models.TriageAdvisory{{
+					ID: "CVE-2026-10400", Severity: models.SeverityLow, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: "unrelated", Ecosystem: family, Introduced: "0", Fixed: "2"}},
+				}}}
+				if scoped != "" {
+					bundle.Advisories = append(bundle.Advisories, models.TriageAdvisory{
+						ID: "CVE-2026-10401", Severity: models.SeverityCritical, AffectedPackages: []models.AdvisoryAffectedPackage{{Name: tc.name, Ecosystem: scoped, Introduced: "0", Fixed: tc.fixed}},
+					})
+				}
+				for _, b := range []*analyzer.OfflineBundle{bundle, bundle.Indexed()} {
+					if b.CoversPackageEcosystem(models.PackageInfo{Name: tc.name, Ecosystem: tc.eco}) != (scoped != tc.other) {
+						t.Errorf("incorrect coverage for %s with %q", tc.eco, scoped)
+					}
+				}
+				got, err := Evaluate(context.Background(), EvaluateRequest{Format: FormatCycloneDXJSON, Report: report, Policy: Policy{FailOn: models.SeverityHigh}}, EvaluateOptions{
+					OfflineBundle: bundle, BundleVerified: true, BundleDigest: "sha256:test", AdvisorySource: &AdvisorySourceInfo{Kind: "signed_bundle", Digest: "sha256:test"},
+				})
+				if err != nil || got.Complete != (scoped != tc.other) || (scoped == tc.eco && (got.Decision != DecisionFail || len(got.Violations) != 1)) || (scoped != tc.eco && len(got.Violations) != 0) {
+					t.Errorf("scoped=%q result=%+v err=%v", scoped, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestR104PURLReleaseSeries(t *testing.T) {
+	for _, tc := range []struct{ distro, eco string }{
+		{"rhel-9.4", "Red Hat:9"}, {"rocky-9.4", "Rocky Linux:9"}, {"alma-9.4", "AlmaLinux:9"},
+		{"centos-8.5", "CentOS:8"}, {"ol-9.4", "Oracle Linux:9"}, {"amzn-2023.6", "Amazon Linux:2023"},
+		{"sles-15.5.1", "SUSE:15.5"}, {"opensuse-15.6.1", "openSUSE:15.6"},
+	} {
+		ns, _, _ := strings.Cut(tc.distro, "-")
+		p := componentPkg(&cdxComponent{PURL: "pkg:rpm/" + ns + "/widget@1.0-1?distro=" + tc.distro})
+		if !p.Reliable || p.OSVEcosystem != tc.eco {
+			t.Errorf("%s: got %+v, want %s", tc.distro, p, tc.eco)
+		}
 	}
 }

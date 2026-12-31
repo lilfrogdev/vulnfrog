@@ -715,14 +715,20 @@ func markReportTruncated(facts *models.SnapshotFacts, name string) {
 			CoverageVersion: models.CurrentCoverageVersion,
 		}
 	}
-	if rep.Status == "" || rep.Status == models.CollectorStatusComplete {
-		rep.Status = models.CollectorStatusPartial
-	}
+	rep.Status = models.CollectorStatusPartial
 	if rep.Error == "" {
 		rep.Error = "snapshot envelope truncated"
 	}
 	rep.Authoritative = false
 	rep.Truncated = true
+	now := agentNowFn().UTC()
+	rep.Observation = &models.Observation{
+		State:         models.ObservationStateUnknown,
+		Reason:        models.ObservationReasonTruncated,
+		SchemaVersion: models.CurrentObservationSchemaVersion,
+		ObservedAt:    &now,
+		Detail:        "snapshot envelope truncated",
+	}
 	facts.CollectorReports[name] = rep
 }
 

@@ -91,7 +91,7 @@ type sarifRuleMeta struct {
 	UnknownSeverity bool
 	CVEProp         string
 	TagCVE          string
-	Pkg             sarifPkg
+	Pkg             sarifPackageFields
 }
 
 func parseTrivySARIF(ctx context.Context, raw []byte) (*sarifParseResult, error) {
@@ -114,6 +114,7 @@ func parseTrivySARIF(ctx context.Context, raw []byte) (*sarifParseResult, error)
 	out := &sarifParseResult{Complete: true}
 	totalResults := 0
 	unknownSeverityWarned := false
+	invalidIdentityWarned := false
 	for _, run := range report.Runs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -219,17 +220,25 @@ func parseTrivySARIF(ctx context.Context, raw []byte) (*sarifParseResult, error)
 				ruleID = id
 			}
 			pkg := resultSarifPackage(meta, result.Properties, result.Message)
+			if pkg.Invalid {
+				out.Complete = false
+				if !invalidIdentityWarned {
+					out.Warnings = append(out.Warnings, "SARIF finding has invalid or conflicting package identity")
+					invalidIdentityWarned = true
+				}
+			}
 			out.Findings = append(out.Findings, finding{
-				ID:           id,
-				RuleID:       ruleID,
-				Severity:     severity,
-				PackageName:  pkg.Name,
-				Version:      pkg.Version,
-				FixedVersion: pkg.Fixed,
-				Ecosystem:    pkg.Ecosystem,
-				Arch:         pkg.Arch,
-				ReliablePkg:  pkg.Reliable,
-				Reason:       policyReason(severity, false),
+				ID:             id,
+				RuleID:         ruleID,
+				Severity:       severity,
+				PackageName:    pkg.Name,
+				Version:        pkg.Version,
+				FixedVersion:   pkg.Fixed,
+				Ecosystem:      pkg.Ecosystem,
+				CorrelationEco: pkg.CorrelationEco,
+				Arch:           pkg.Arch,
+				ReliablePkg:    pkg.Reliable,
+				Reason:         policyReason(severity, false),
 			})
 		}
 	}
@@ -259,52 +268,86 @@ func newSarifRuleMeta(rule *sarifRule) sarifRuleMeta {
 }
 
 type sarifPkg struct {
-	Name, Version, Fixed, Ecosystem, Arch string
-	Reliable                              bool
+	Name, Version, Fixed, Ecosystem, CorrelationEco, Arch string
+	Reliable, Invalid                                     bool
 }
 
-func parseSarifProps(props map[string]json.RawMessage) sarifPkg {
-	var pkg sarifPkg
-	if purlRaw := propString(props, "purl", "package_url", "packageUrl"); purlRaw != "" {
-		if purl, err := ParsePURL(purlRaw); err == nil {
-			pkg.Name = purlPackageName(purl)
-			pkg.Version = purl.Version
-			pkg.Ecosystem = purl.Ecosystem()
-			pkg.Arch = purl.Arch()
+type sarifPackageFields struct {
+	purl                 *PURL
+	name, version, fixed string
+	properties           []cdxProperty
+	invalid              bool
+}
+
+func (f *sarifPackageFields) add(key, value string) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return
+	}
+	set := func(dst *string) {
+		if *dst != "" && *dst != value {
+			f.invalid = true
 		}
+		*dst = value
 	}
-	if v := propString(props, "package", "package_name", "packageName"); v != "" {
-		pkg.Name = v
+	key = strings.ToLower(strings.TrimSpace(key))
+	switch key {
+	case "purl", "package_url", "packageurl":
+		p, err := ParsePURL(value)
+		if err != nil || (f.purl != nil && f.purl.Raw != p.Raw) {
+			f.invalid = true
+			return
+		}
+		f.purl = &p
+	case "package", "package_name", "packagename":
+		set(&f.name)
+	case "installed version", "installed_version", "installedversion", "package_version", "packageversion", "version":
+		set(&f.version)
+	case "fixed version", "fixed_version", "fixedversion":
+		if f.fixed == "" {
+			f.fixed = value
+		}
+	case "arch", "architecture", "ecosystem", "vulnfrog:ecosystem", "epoch":
+		f.properties = append(f.properties, cdxProperty{Name: key, Value: value})
 	}
-	if v := propString(props, "installed_version", "installedVersion", "package_version", "version"); v != "" {
-		pkg.Version = v
+}
+
+func parseSarifProps(props map[string]json.RawMessage) sarifPackageFields {
+	var f sarifPackageFields
+	for _, key := range []string{"purl", "package_url", "packageUrl", "package", "package_name", "packageName",
+		"installed_version", "installedVersion", "package_version", "packageVersion", "version", "fixed_version", "fixedVersion",
+		"arch", "architecture", "ecosystem", "vulnfrog:ecosystem", "epoch"} {
+		raw, ok := props[key]
+		if !ok {
+			continue
+		}
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			if key != "epoch" {
+				f.invalid = true
+				continue
+			}
+			value = string(raw)
+		}
+		f.add(key, value)
 	}
-	if v := propString(props, "fixed_version", "fixedVersion"); v != "" {
-		pkg.Fixed = v
-	}
-	if v := propString(props, "ecosystem"); v != "" {
-		pkg.Ecosystem = canonicalEcosystem(v)
-	}
-	if v := propString(props, "architecture", "arch"); v != "" {
-		pkg.Arch = v
-	}
-	pkg.Ecosystem = canonicalEcosystem(pkg.Ecosystem)
-	return pkg
+	return f
 }
 
 func resultSarifPackage(meta *sarifRuleMeta, resultProps map[string]json.RawMessage, msg *sarifMessage) sarifPkg {
-	pkg := parseSarifProps(resultProps)
+	fields := parseSarifProps(resultProps)
 	if meta != nil {
-		fill := func(dst *string, src string) {
-			if *dst == "" {
-				*dst = src
-			}
+		rule := meta.Pkg
+		if rule.invalid || (fields.purl != nil && rule.purl != nil && fields.purl.Raw != rule.purl.Raw) {
+			fields.invalid = true
 		}
-		fill(&pkg.Name, meta.Pkg.Name)
-		fill(&pkg.Version, meta.Pkg.Version)
-		fill(&pkg.Fixed, meta.Pkg.Fixed)
-		fill(&pkg.Ecosystem, meta.Pkg.Ecosystem)
-		fill(&pkg.Arch, meta.Pkg.Arch)
+		if fields.purl == nil {
+			fields.purl = rule.purl
+		}
+		fields.add("package", rule.name)
+		fields.add("version", rule.version)
+		fields.add("fixed_version", rule.fixed)
+		fields.properties = append(fields.properties, rule.properties...)
 	}
 	if msg != nil && msg.Text != "" {
 		lines := strings.Split(msg.Text, "\n")
@@ -317,41 +360,17 @@ func resultSarifPackage(meta *sarifRuleMeta, resultProps map[string]json.RawMess
 			if !ok {
 				continue
 			}
-			value = strings.TrimSpace(value)
-			if value == "" {
-				continue
-			}
-			switch strings.ToLower(strings.TrimSpace(key)) {
-			case "package":
-				if pkg.Name == "" {
-					pkg.Name = value
-				}
-			case "installed version":
-				if pkg.Version == "" {
-					pkg.Version = value
-				}
-			case "fixed version":
-				if pkg.Fixed == "" {
-					pkg.Fixed = value
-				}
-			case "ecosystem":
-				if pkg.Ecosystem == "" {
-					pkg.Ecosystem = canonicalEcosystem(value)
-				}
-			case "architecture", "arch":
-				if pkg.Arch == "" {
-					pkg.Arch = value
-				}
-			}
+			fields.add(key, value)
 		}
 	}
-	pkg.Name = sanitizeField(pkg.Name, 256)
-	pkg.Version = sanitizeField(pkg.Version, 256)
-	pkg.Fixed = sanitizeField(pkg.Fixed, 256)
-	pkg.Arch = sanitizeField(pkg.Arch, 64)
-	pkg.Ecosystem = canonicalEcosystem(pkg.Ecosystem)
-	pkg.Reliable = pkg.Name != "" && pkg.Version != "" && pkg.Ecosystem != ""
-	return pkg
+	identity := resolvePackageIdentity(fields.purl, fields.name, fields.version, fields.properties)
+	invalid := fields.invalid || identity.PURLInvalid || identity.AmbiguousRPM || identity.ConflictingIdentity
+	return sarifPkg{
+		Name: sanitizeField(identity.Name, 256), Version: sanitizeField(identity.Version, 256),
+		Fixed: sanitizeField(fields.fixed, 256), Arch: sanitizeField(identity.Arch, 64),
+		Ecosystem: identity.Ecosystem, CorrelationEco: componentFullEcosystem(identity),
+		Reliable: !invalid && identity.Reliable, Invalid: invalid,
+	}
 }
 
 func propCVE(props map[string]json.RawMessage) string {

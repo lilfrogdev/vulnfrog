@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	maxDockerContainers    = 200
-	maxDockerResponseBytes = 4 << 20
-	dockerInspectBatchSize = 25
+	maxDockerContainers       = 200
+	maxDockerResponseBytes    = 4 << 20
+	dockerInspectBatchSize    = 25
+	maxContainerPreloadChecks = 64
 )
 
 type dockerInspectContainer struct {
@@ -80,7 +81,19 @@ type dockerPortBinding struct {
 	HostPort string `json:"HostPort"`
 }
 
+type containerInspectStatus uint8
+
+const (
+	containerInspectVerified containerInspectStatus = iota
+	containerInspectFailed
+	containerInspectAmbiguous
+)
+
 func ParseDockerInspectJSON(raw []byte) ([]models.DockerContainer, error) {
+	return parseDockerInspectJSONWithRuntime(raw, "docker")
+}
+
+func parseDockerInspectJSONWithRuntime(raw []byte, runtimeName string) ([]models.DockerContainer, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return []models.DockerContainer{}, nil
@@ -101,7 +114,7 @@ func ParseDockerInspectJSON(raw []byte) ([]models.DockerContainer, error) {
 		if err := json.Unmarshal(item, &source); err != nil {
 			return nil, fmt.Errorf("parse docker container: %w", err)
 		}
-		containers = append(containers, source.toModel())
+		containers = append(containers, source.toModel(runtimeName))
 	}
 	return containers, nil
 }
@@ -111,6 +124,11 @@ func CollectDocker(ctx context.Context, socketPath string) (models.DockerPosture
 }
 
 func collectDockerWithRuntime(ctx context.Context, runtimeName, socketPath string) (models.DockerPosture, error) {
+	posture, _, err := collectDockerWithOptions(ctx, runtimeName, socketPath, false)
+	return posture, err
+}
+
+func collectDockerWithOptions(ctx context.Context, runtimeName, socketPath string, preloadCheck bool) (models.DockerPosture, bool, error) {
 	if runtimeName != "podman" {
 		runtimeName = "docker"
 	}
@@ -130,43 +148,49 @@ func collectDockerWithRuntime(ctx context.Context, runtimeName, socketPath strin
 	if runtimeName == "docker" {
 		if detected := containerdOrCrioRuntime(socketPath); detected != "" {
 			posture.UnsupportedRuntime = detected
-			return posture, statusError(models.CollectorStatusUnsupported,
+			return posture, false, statusError(models.CollectorStatusUnsupported,
 				fmt.Errorf("%s socket %s is not supported; docker or podman compatibility API required", detected, socketPath))
 		}
 	}
 
-	containers, sockErr := dockerContainersViaSocket(ctx, socketPath)
+	containers, sockErr := dockerContainersViaSocket(ctx, socketPath, runtimeName, preloadCheck)
 	if sockErr == nil {
 		posture.Available = true
 		posture.Containers = containers
-		return posture, nil
+		return posture, true, nil
 	}
 	var statusErr collectorStatusError
 	if errors.As(sockErr, &statusErr) && statusErr.status == models.CollectorStatusPartial {
 		posture.Available = true
 		posture.Containers = containers
-		return posture, sockErr
+		return posture, true, sockErr
 	}
 
 	if runtimeName == "podman" {
 		if _, statErr := os.Stat(socketPath); errors.Is(statErr, fs.ErrNotExist) {
-			return posture, statusError(models.CollectorStatusUnavailable, fmt.Errorf("podman socket not found: %s", socketPath))
+			return posture, false, statusError(models.CollectorStatusUnavailable, fmt.Errorf("podman socket not found: %s", socketPath))
 		}
-		return posture, statusError(models.CollectorStatusUnavailable, fmt.Errorf("podman daemon unreachable: %w", sockErr))
+		return posture, false, statusError(models.CollectorStatusUnavailable, fmt.Errorf("podman daemon unreachable: %w", sockErr))
 	}
 
 	var cliContainers []models.DockerContainer
 	cliContainers, cliErr := dockerContainersViaCLI(ctx)
 	if cliErr == nil {
+		if preloadCheck {
+			applyCLIFallbackPreloadObservations(cliContainers)
+		}
 		posture.Available = true
 		posture.Containers = cliContainers
-		return posture, nil
+		return posture, false, nil
 	}
 	var cliStatus collectorStatusError
 	if errors.As(cliErr, &cliStatus) && cliStatus.status == models.CollectorStatusPartial {
+		if preloadCheck {
+			applyCLIFallbackPreloadObservations(cliContainers)
+		}
 		posture.Available = true
 		posture.Containers = cliContainers
-		return posture, cliErr
+		return posture, false, cliErr
 	}
 
 	// Socket presence or CLI binary indicates Docker is installed even when unreachable.
@@ -174,15 +198,15 @@ func collectDockerWithRuntime(ctx context.Context, runtimeName, socketPath strin
 	socketPresent := statErr == nil || errors.Is(statErr, fs.ErrPermission)
 	_, cliFound := lookupSafeBinary("docker")
 	if socketPresent || cliFound {
-		return posture, statusError(models.CollectorStatusUnavailable, fmt.Errorf("docker daemon unreachable: %w", sockErr))
+		return posture, false, statusError(models.CollectorStatusUnavailable, fmt.Errorf("docker daemon unreachable: %w", sockErr))
 	}
 	if detected := detectContainerdOrCrioSocket(); detected != "" {
 		posture.UnsupportedRuntime = detected
-		return posture, statusError(models.CollectorStatusUnsupported,
+		return posture, false, statusError(models.CollectorStatusUnsupported,
 			fmt.Errorf("%s detected without docker or podman compatibility socket", detected))
 	}
 
-	return posture, statusError(models.CollectorStatusUnsupported, errors.New("docker not installed"))
+	return posture, false, statusError(models.CollectorStatusUnsupported, errors.New("docker not installed"))
 }
 
 func containerdOrCrioRuntime(socketPath string) string {
@@ -213,7 +237,10 @@ func detectContainerdOrCrioSocket() string {
 	return ""
 }
 
-func (container dockerInspectContainer) toModel() models.DockerContainer {
+func (container dockerInspectContainer) toModel(runtimeName string) models.DockerContainer {
+	if runtimeName != "podman" {
+		runtimeName = "docker"
+	}
 	name := container.Name
 	if name == "" && len(container.Names) > 0 {
 		name = container.Names[0]
@@ -235,8 +262,15 @@ func (container dockerInspectContainer) toModel() models.DockerContainer {
 		imageID = container.Image
 	}
 
+	rawID := strings.TrimSpace(container.ID)
+	fullID := ""
+	if isValidFullContainerID(rawID) {
+		fullID = strings.ToLower(rawID)
+	}
 	result := models.DockerContainer{
-		ID:            shortContainerID(container.ID),
+		ID:            shortContainerID(rawID),
+		FullID:        fullID,
+		Runtime:       runtimeName,
 		Name:          strings.TrimPrefix(name, "/"),
 		Image:         image,
 		ImageID:       imageID,
@@ -386,17 +420,22 @@ func dockerSocketClient(socketPath string) *http.Client {
 	return client
 }
 func parseDockerSingleContainerJSON(raw []byte) (models.DockerContainer, error) {
+	return parseDockerSingleContainerJSONWithRuntime(raw, "docker")
+}
+
+func parseDockerSingleContainerJSONWithRuntime(raw []byte, runtimeName string) (models.DockerContainer, error) {
 	var source dockerInspectContainer
 	if err := json.Unmarshal(raw, &source); err != nil {
 		return models.DockerContainer{}, err
 	}
-	model := source.toModel()
+	model := source.toModel(runtimeName)
 	if model.ID == "" {
 		return models.DockerContainer{}, errors.New("empty container inspect payload")
 	}
 	return model, nil
 }
-func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models.DockerContainer, error) {
+
+func dockerContainersViaSocket(ctx context.Context, socketPath, runtimeName string, preloadCheck bool) ([]models.DockerContainer, error) {
 	client := dockerSocketClient(socketPath)
 
 	body, err := dockerGet(ctx, client, "http://docker/containers/json")
@@ -404,9 +443,16 @@ func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models
 		return nil, err
 	}
 
-	containers, err := ParseDockerInspectJSON(body)
+	containers, err := parseDockerInspectJSONWithRuntime(body, runtimeName)
 	if err != nil {
 		return nil, err
+	}
+	listedIDCounts := make(map[string]int, len(containers))
+	for i := range containers {
+		if !isValidFullContainerID(containers[i].FullID) {
+			continue
+		}
+		listedIDCounts[strings.ToLower(containers[i].FullID)]++
 	}
 	truncated := false
 	if len(containers) > maxDockerContainers {
@@ -414,24 +460,69 @@ func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models
 		truncated = true
 	}
 
+	inspectStates := make([]containerInspectStatus, len(containers))
 	var failedInspects atomic.Int32
 	parallelFor(len(containers), 4, func(i int) {
 		container := containers[i]
 		if container.ID == "" {
+			failedInspects.Add(1)
+			inspectStates[i] = containerInspectAmbiguous
 			return
 		}
 		raw, err := dockerGet(ctx, client, "http://docker/containers/"+url.PathEscape(container.ID)+"/json")
 		if err != nil {
 			failedInspects.Add(1)
+			inspectStates[i] = containerInspectFailed
 			return
 		}
-		parsed, err := parseDockerSingleContainerJSON(raw)
+		parsed, err := parseDockerSingleContainerJSONWithRuntime(raw, runtimeName)
 		if err != nil {
 			failedInspects.Add(1)
+			inspectStates[i] = containerInspectFailed
 			return
 		}
+		if !isValidFullContainerID(container.FullID) || !isValidFullContainerID(parsed.FullID) ||
+			!strings.EqualFold(container.FullID, parsed.FullID) {
+			failedInspects.Add(1)
+			inspectStates[i] = containerInspectAmbiguous
+			return
+		}
+		inspectStates[i] = containerInspectVerified
 		containers[i] = parsed
 	})
+
+	seenFullIDs := make(map[string][]int, len(containers))
+	for i := range containers {
+		if !isValidFullContainerID(containers[i].FullID) {
+			continue
+		}
+		key := strings.ToLower(containers[i].FullID)
+		seenFullIDs[key] = append(seenFullIDs[key], i)
+	}
+	markAmbiguous := func(i int) {
+		if inspectStates[i] == containerInspectVerified {
+			failedInspects.Add(1)
+		}
+		inspectStates[i] = containerInspectAmbiguous
+	}
+	for i := range containers {
+		if isValidFullContainerID(containers[i].FullID) &&
+			listedIDCounts[strings.ToLower(containers[i].FullID)] > 1 {
+			markAmbiguous(i)
+		}
+	}
+	for _, indexes := range seenFullIDs {
+		if len(indexes) < 2 {
+			continue
+		}
+		for _, i := range indexes {
+			markAmbiguous(i)
+		}
+	}
+
+	if preloadCheck {
+		applyPreloadChecksViaSocket(ctx, runtimeName, socketPath, containers, inspectStates)
+	}
 
 	failedCount := failedInspects.Load()
 	if truncated {
@@ -446,6 +537,70 @@ func dockerContainersViaSocket(ctx context.Context, socketPath string) ([]models
 	}
 
 	return containers, nil
+}
+
+func applyCLIFallbackPreloadObservations(containers []models.DockerContainer) {
+	now := time.Now().UTC()
+	for i := range containers {
+		if strings.EqualFold(containers[i].State, "running") {
+			containers[i].PreloadObservation = preloadObservation(models.ObservationStateUnknown, models.ObservationReasonUnsupported, "", now)
+		} else {
+			containers[i].PreloadObservation = preloadObservation(models.ObservationStateUnknown, models.ObservationReasonSkipped, "", now)
+		}
+	}
+}
+
+func applyPreloadChecksViaSocket(ctx context.Context, runtimeName, socketPath string, containers []models.DockerContainer, inspectStates []containerInspectStatus) {
+	now := time.Now().UTC()
+	type preloadJob struct {
+		index int
+		id    string
+	}
+	jobs := make([]preloadJob, 0)
+	runningChecked := 0
+	for i := range containers {
+		ctr := &containers[i]
+		if i >= len(inspectStates) || inspectStates[i] != containerInspectVerified {
+			if ctr.PreloadObservation == nil {
+				if i < len(inspectStates) && inspectStates[i] == containerInspectFailed {
+					ctr.PreloadObservation = preloadObservation(models.ObservationStateUnknown, models.ObservationReasonPartial, "container_inspect_failed", now)
+				} else {
+					ctr.PreloadObservation = preloadObservation(models.ObservationStateUnknown, models.ObservationReasonAmbiguous, "invalid_or_conflicting_container_identity", now)
+				}
+			}
+			continue
+		}
+		if !strings.EqualFold(ctr.State, "running") {
+			if ctr.PreloadObservation == nil {
+				ctr.PreloadObservation = preloadObservation(models.ObservationStateUnknown, models.ObservationReasonSkipped, "", now)
+			}
+			continue
+		}
+		if ctr.PreloadObservation != nil {
+			continue
+		}
+		if !isValidFullContainerID(ctr.FullID) || (ctr.Runtime != "docker" && ctr.Runtime != "podman") {
+			ctr.PreloadObservation = preloadObservation(models.ObservationStateUnknown, models.ObservationReasonAmbiguous, "invalid_or_conflicting_container_identity", now)
+			continue
+		}
+		if runningChecked >= maxContainerPreloadChecks {
+			ctr.PreloadObservation = preloadObservation(models.ObservationStateUnknown, models.ObservationReasonTruncated, "", now)
+			continue
+		}
+		runningChecked++
+		jobs = append(jobs, preloadJob{index: i, id: ctr.FullID})
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	source := &dockerCompatSource{runtime: runtimeName, socketPath: socketPath}
+	parallelFor(len(jobs), 4, func(i int) {
+		job := jobs[i]
+		result := source.ReadContainerPreload(ctx, job.id)
+		containers[job.index].PreloadObservation = result.Observation
+		containers[job.index].PreloadSHA256 = result.SHA256
+		containers[job.index].PreloadTruncated = result.Truncated
+	})
 }
 
 func dockerContainersViaCLI(ctx context.Context) ([]models.DockerContainer, error) {
@@ -567,6 +722,20 @@ func shortContainerID(id string) string {
 		return id[:12]
 	}
 	return id
+}
+
+func isValidFullContainerID(id string) bool {
+	if len(id) != 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func isRootUser(user string) bool {

@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/analyzer"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
+	"github.com/lilfrogdev/vulnfrog/internal/purl"
 )
 
 const (
@@ -41,6 +44,7 @@ type livePkgAsset struct {
 	imageDigest                 string
 	pkgName, version, arch, eco string
 	container                   bool
+	stale                       bool
 }
 
 type liveIndex struct {
@@ -65,27 +69,39 @@ func requestedLiveKeys(subject *Subject, findings []finding, violationFindingIdx
 	}
 	for _, idx := range violationFindingIdx {
 		f := findings[idx]
-		if !f.ReliablePkg || f.PackageName == "" || f.Ecosystem == "" {
+		if !f.ReliablePkg || f.PackageName == "" {
 			continue
 		}
-		eco := canonicalEcosystem(f.Ecosystem)
-		req.contextual[pkgContextKey(eco, f.PackageName)] = struct{}{}
-		if f.Version != "" && strings.TrimSpace(f.Arch) != "" {
-			req.exact[pkgExactKey(eco, f.PackageName, f.Version, f.Arch)] = struct{}{}
+		rawEco := f.CorrelationEco
+		if rawEco == "" {
+			rawEco = f.Ecosystem
+		}
+		exactEco, ctxEco := correlationEcosystemKeys(rawEco)
+		if ctxEco == "" {
+			continue
+		}
+		req.contextual[pkgContextKey(ctxEco, f.PackageName)] = struct{}{}
+		if f.Version != "" && strings.TrimSpace(f.Arch) != "" && exactEco != "" {
+			req.exact[pkgExactKey(exactEco, f.PackageName, f.Version, f.Arch)] = struct{}{}
 		}
 	}
 	return req
 }
 
 func pkgExactKey(eco, name, version, arch string) string {
-	return strings.Join([]string{eco, name, version, strings.ToLower(strings.TrimSpace(arch))}, "\x00")
+	if canonicalEcosystem(eco) == "rpm" {
+		if normalized, ok := purl.RPMVersion(version, ""); ok {
+			version = normalized
+		}
+	}
+	return strings.Join([]string{eco, name, version, purl.CanonicalArch(arch)}, "\x00")
 }
 
 func pkgContextKey(eco, name string) string {
 	return strings.Join([]string{eco, name}, "\x00")
 }
 
-func buildLiveIndex(ctx context.Context, live []LiveHostInput, req liveRequestKeys) (*liveIndex, error) {
+func buildLiveIndex(ctx context.Context, live []LiveHostInput, req liveRequestKeys, now time.Time) (*liveIndex, error) {
 	idx := &liveIndex{
 		byDigest:        map[string][]liveContainer{},
 		byExactPkg:      map[string][]livePkgAsset{},
@@ -100,47 +116,79 @@ func buildLiveIndex(ctx context.Context, live []LiveHostInput, req liveRequestKe
 		}
 		hostID := input.Host.ID
 		hostname := hostLabel(input.Host)
+		facts := input.Snapshot.Facts
+		hostFresh := facts.CollectorAuthoritativeAt("host", now) && facts.CollectorAuthoritativeAt("host", input.Snapshot.CreatedAt)
+		dockerFresh := analyzer.PositiveCollectorFresh(facts, input.Snapshot, "docker", now)
+		pkgsFresh := analyzer.PositiveCollectorFresh(facts, input.Snapshot, "packages", now)
+		contPkgsFresh := analyzer.PositiveCollectorFresh(facts, input.Snapshot, "container_packages", now)
 		containersByID := map[string]liveContainer{}
-		for _, ctr := range input.Snapshot.Facts.Docker.Containers {
-			lc := liveContainer{
-				hostID: hostID, hostname: hostname,
-				containerID: ctr.ID, containerName: ctr.Name, imageDigest: ctr.ImageDigest,
-			}
-			containersByID[ctr.ID] = lc
-			if req.digest == "" {
-				continue
-			}
-			if digest := normalizeDigest(ctr.ImageDigest); digest == req.digest {
-				idx.byDigest[digest] = append(idx.byDigest[digest], lc)
+		if dockerFresh {
+			for _, ctr := range facts.Docker.Containers {
+				lc := liveContainer{
+					hostID: hostID, hostname: hostname,
+					containerID: ctr.ID, containerName: ctr.Name, imageDigest: ctr.ImageDigest,
+				}
+				containersByID[ctr.ID] = lc
+				if req.digest == "" {
+					continue
+				}
+				if digest := normalizeDigest(ctr.ImageDigest); digest == req.digest {
+					idx.byDigest[digest] = append(idx.byDigest[digest], lc)
+				}
 			}
 		}
 		addAsset := func(asset livePkgAsset) {
-			eco := canonicalEcosystem(asset.eco)
-			if asset.pkgName == "" || eco == "" {
+			exactEco, ctxEco := correlationEcosystemKeys(asset.eco)
+			if asset.pkgName == "" || ctxEco == "" {
 				return
 			}
-			asset.eco = eco
-			ck := pkgContextKey(eco, asset.pkgName)
+			asset.eco = exactEco
+			ck := pkgContextKey(ctxEco, asset.pkgName)
 			if _, wanted := req.contextual[ck]; wanted {
 				idx.byContextualPkg[ck] = append(idx.byContextualPkg[ck], asset)
 			}
-			if len(req.exact) > 0 && asset.arch != "" && asset.version != "" {
-				ek := pkgExactKey(eco, asset.pkgName, asset.version, asset.arch)
+			if !asset.stale && len(req.exact) > 0 && asset.arch != "" && asset.version != "" && exactEco != "" {
+				ek := pkgExactKey(exactEco, asset.pkgName, asset.version, asset.arch)
 				if _, wanted := req.exact[ek]; wanted {
 					idx.byExactPkg[ek] = append(idx.byExactPkg[ek], asset)
 				}
 			}
 		}
-		for _, pkg := range input.Snapshot.Facts.Packages {
+		for _, pkg := range facts.Packages {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			pkgStale := !pkgsFresh
+			resolvedEco := ""
+			if hostFresh {
+				resolvedEco = analyzer.ResolveConcreteHostPackageEcosystem(pkg, facts.Host)
+			} else {
+				selfConcrete := analyzer.ResolveConcreteHostPackageEcosystem(pkg, models.HostMetadata{})
+				if selfConcrete != "" && !analyzer.PackageRequiresHostIdentity(pkg, selfConcrete, facts.Host.Distro) {
+					resolvedEco = selfConcrete
+				} else {
+					fallbackHost := facts.Host
+					if strings.TrimSpace(fallbackHost.Distro) == "" {
+						fallbackHost.Distro = input.Host.Distro
+					}
+					if strings.TrimSpace(fallbackHost.DistroVersion) == "" {
+						fallbackHost.DistroVersion = input.Host.DistroVersion
+					}
+					resolvedEco = analyzer.NormalizeHostPackageEcosystem(pkg, fallbackHost)
+					pkgStale = true
+				}
+			}
+			if resolvedEco == "" {
+				resolvedEco = pkg.Ecosystem
+				pkgStale = true
+			}
 			addAsset(livePkgAsset{
 				hostID: hostID, hostname: hostname,
-				pkgName: pkg.Name, version: pkg.Version, arch: pkg.Arch, eco: pkg.Ecosystem,
+				pkgName: pkg.Name, version: pkg.Version, arch: pkg.Arch, eco: resolvedEco,
+				stale: pkgStale,
 			})
 		}
-		for _, cp := range input.Snapshot.Facts.ContainerPackages {
+		for _, cp := range facts.ContainerPackages {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -159,6 +207,7 @@ func buildLiveIndex(ctx context.Context, live []LiveHostInput, req liveRequestKe
 				containerID: cp.ContainerID, containerName: containerName, imageDigest: digest,
 				pkgName: cp.Name, version: cp.Version, arch: cp.Arch, eco: cp.Ecosystem,
 				container: true,
+				stale:     !contPkgsFresh,
 			})
 		}
 	}
@@ -207,11 +256,15 @@ func collectLiveCandidates(idx *liveIndex, subjectDigest string, f finding) []Li
 		}
 	}
 
-	if len(candidates) < maxLiveMatches && f.ReliablePkg && f.PackageName != "" && f.Ecosystem != "" {
-		eco := canonicalEcosystem(f.Ecosystem)
+	if len(candidates) < maxLiveMatches && f.ReliablePkg && f.PackageName != "" {
+		rawEco := f.CorrelationEco
+		if rawEco == "" {
+			rawEco = f.Ecosystem
+		}
+		exactEco, ctxEco := correlationEcosystemKeys(rawEco)
 		exactHosts := map[string]struct{}{}
-		if f.Version != "" && strings.TrimSpace(f.Arch) != "" {
-			key := pkgExactKey(eco, f.PackageName, f.Version, f.Arch)
+		if f.Version != "" && strings.TrimSpace(f.Arch) != "" && exactEco != "" {
+			key := pkgExactKey(exactEco, f.PackageName, f.Version, f.Arch)
 			for _, asset := range idx.byExactPkg[key] {
 				if len(candidates) >= maxLiveMatches {
 					break
@@ -226,20 +279,27 @@ func collectLiveCandidates(idx *liveIndex, subjectDigest string, f finding) []Li
 				appendMatch(m)
 			}
 		}
-		for _, asset := range idx.byContextualPkg[pkgContextKey(eco, f.PackageName)] {
-			if len(candidates) >= maxLiveMatches {
-				break
+		if ctxEco != "" {
+			for _, asset := range idx.byContextualPkg[pkgContextKey(ctxEco, f.PackageName)] {
+				if len(candidates) >= maxLiveMatches {
+					break
+				}
+				if _, hasExact := exactHosts[asset.hostID]; hasExact {
+					continue
+				}
+				m := liveMatchFromAsset(asset, ConfidenceContextual)
+				switch {
+				case asset.stale && asset.container:
+					m.MatchBasis = "historical/stale container package inventory matches package name and ecosystem (unverified)"
+				case asset.stale:
+					m.MatchBasis = "historical/stale host package inventory matches package name and ecosystem (unverified)"
+				case asset.container:
+					m.MatchBasis = "package name and ecosystem match container package only"
+				default:
+					m.MatchBasis = "package name and ecosystem match host package only"
+				}
+				appendMatch(m)
 			}
-			if _, hasExact := exactHosts[asset.hostID]; hasExact {
-				continue
-			}
-			m := liveMatchFromAsset(asset, ConfidenceContextual)
-			if asset.container {
-				m.MatchBasis = "package name and ecosystem match container package only"
-			} else {
-				m.MatchBasis = "package name and ecosystem match host package only"
-			}
-			appendMatch(m)
 		}
 	}
 
@@ -363,12 +423,12 @@ func (b *liveOverlayBuilder) addFinding(findingIdx int, f finding, retained []Li
 	}
 }
 
-func correlateLive(ctx context.Context, subject *Subject, findings []finding, violationFindingIdx []int, live []LiveHostInput) ([]LiveMatch, *GraphOverlay, map[int]bool, error) {
+func correlateLive(ctx context.Context, subject *Subject, findings []finding, violationFindingIdx []int, live []LiveHostInput, now time.Time) ([]LiveMatch, *GraphOverlay, map[int]bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
 	req := requestedLiveKeys(subject, findings, violationFindingIdx)
-	idx, err := buildLiveIndex(ctx, live, req)
+	idx, err := buildLiveIndex(ctx, live, req, now)
 	if err != nil {
 		return nil, nil, nil, err
 	}

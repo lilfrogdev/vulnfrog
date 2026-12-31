@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -579,6 +581,664 @@ func TestCollectContainerPackagesUnsupportedAndMixedInventories(t *testing.T) {
 	}
 	if len(packages) != 1 || packages[0].Name != "openssl" {
 		t.Fatalf("mixed packages = %+v, want openssl preserved", packages)
+	}
+}
+
+func TestDockerCompatRequestAllowlistIncludesPreload(t *testing.T) {
+	err := validateDockerCompatRequest(http.MethodGet, "/containers/aa1122334455/archive", url.Values{"path": {"/etc/ld.so.preload"}})
+	if err != nil {
+		t.Fatalf("preload archive path rejected: %v", err)
+	}
+	err = validateDockerCompatRequest(http.MethodGet, "/containers/aa1122334455/archive", url.Values{"path": {"/etc/ld.so.preload2"}})
+	if err == nil {
+		t.Fatal("non-exact preload archive path accepted")
+	}
+}
+
+func TestIsArchiveMissingSpecificPathBody(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"path specific", `{"message":"Could not find the file /etc/ld.so.preload in container abc"}`, true},
+		{"base name specific", `{"message":"no such file ld.so.preload"}`, true},
+		{"stat missing phrase", `stat /etc/ld.so.preload: No such file or directory`, true},
+		{"lstat missing phrase", `{"message":"lstat /etc/ld.so.preload: no such file or directory"}`, true},
+		{"not found in container", `{"message":"/etc/ld.so.preload not found in container abc"}`, true},
+		{"stat permission denied rejected", `stat /etc/ld.so.preload: permission denied`, false},
+		{"uppercase path rejected", `{"message":"Could not find the file /etc/LD.SO.PRELOAD in container abc"}`, false},
+		{"other absolute path rejected", `{"message":"Could not find the file /tmp/ld.so.preload in container abc"}`, false},
+		{"other absolute path alongside target rejected", `{"message":"Could not find the file /tmp/ld.so.preload or /etc/ld.so.preload in container abc"}`, false},
+		{"decoupled missing other file with target path", `{"message":"open /etc/other: no such file or directory; requested /etc/ld.so.preload"}`, false},
+		{"decoupled missing other basename with target basename", `{"message":"Could not find the file other.so in container abc; note ld.so.preload"}`, false},
+		{"decoupled stat missing socket while checking target", `stat /var/run/docker.sock: no such file or directory while checking /etc/ld.so.preload`, false},
+		{"decoupled no such file other basename", `{"message":"no such file other.so (requested ld.so.preload)"}`, false},
+		{"no such filesystem rejected", `stat /etc/ld.so.preload: no such filesystem`, false},
+		{"trailing other file after no such file rejected", `requested /etc/ld.so.preload: no such file other.so`, false},
+		{"semicolon absolute path rejected", `{"message":"Could not find the file /etc/ld.so.preload;/tmp/other"}`, false},
+		{"in containerd metadata rejected pattern A", `{"message":"Could not find the file /etc/ld.so.preload in containerd metadata"}`, false},
+		{"in containerd metadata rejected pattern B", `{"message":"/etc/ld.so.preload not found in containerd metadata"}`, false},
+		{"in containerd metadata rejected pattern D", `{"message":"no such file /etc/ld.so.preload in containerd metadata"}`, false},
+		{"unicode nbsp extra token rejected", "{\"message\":\"Could not find the file /etc/ld.so.preload in container abc\u00a0metadata\"}", false},
+		{"formfeed extra token rejected", "{\"message\":\"Could not find the file /etc/ld.so.preload in container abc\fmetadata\"}", false},
+		{"prefixed basename rejected", `{"message":"no such file xld.so.preload"}`, false},
+		{"no such container rejected", `{"message":"No such container: /etc/ld.so.preload"}`, false},
+		{"wrong path same phrase", `{"message":"Could not find the file /etc/other.conf in container abc"}`, false},
+		{"prefixed path rejected", `{"message":"Could not find the file /etc/ld.so.preload.disabled in container abc"}`, false},
+		{"generic 404", `{"message":"Not Found"}`, false},
+		{"phrase without path", `{"message":"No such file or directory"}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isArchiveMissingSpecificPathBody([]byte(tc.body), "/etc/ld.so.preload"); got != tc.want {
+				t.Fatalf("isArchiveMissingSpecificPathBody(%q) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func buildPreloadTar(t *testing.T, entries ...struct {
+	name     string
+	typeflag byte
+	content  string
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range entries {
+		hdr := &tar.Header{Name: entry.name, Mode: 0o644, Typeflag: entry.typeflag}
+		if entry.typeflag == tar.TypeReg || entry.typeflag == tar.TypeRegA {
+			hdr.Size = int64(len(entry.content))
+		}
+		if entry.typeflag == tar.TypeSymlink || entry.typeflag == tar.TypeLink {
+			hdr.Linkname = "/etc/passwd"
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar header: %v", err)
+		}
+		if hdr.Size > 0 {
+			if _, err := tw.Write([]byte(entry.content)); err != nil {
+				t.Fatalf("tar write: %v", err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestReadArchiveRegularFileCapped(t *testing.T) {
+	t.Run("small file exact bytes", func(t *testing.T) {
+		data := buildPreloadTar(t, struct {
+			name     string
+			typeflag byte
+			content  string
+		}{"etc/ld.so.preload", tar.TypeReg, "LD_PRELOAD=/tmp/evil.so\n"})
+		got, truncated, err := readArchiveRegularFileCapped(bytes.NewReader(data), "ld.so.preload", maxContainerPreloadBytes, maxContainerPreloadTarBytes)
+		if err != nil || truncated || string(got) != "LD_PRELOAD=/tmp/evil.so\n" {
+			t.Fatalf("read = %q truncated=%v err=%v", got, truncated, err)
+		}
+	})
+
+	t.Run("zero byte file accepted", func(t *testing.T) {
+		data := buildPreloadTar(t, struct {
+			name     string
+			typeflag byte
+			content  string
+		}{"etc/ld.so.preload", tar.TypeReg, ""})
+		got, truncated, err := readArchiveRegularFileCapped(bytes.NewReader(data), "ld.so.preload", maxContainerPreloadBytes, maxContainerPreloadTarBytes)
+		if err != nil || truncated || len(got) != 0 {
+			t.Fatalf("read = len:%d truncated=%v err=%v, want empty present", len(got), truncated, err)
+		}
+	})
+
+	t.Run("oversized returns verified prefix", func(t *testing.T) {
+		content := strings.Repeat("x", maxContainerPreloadBytes+1024)
+		data := buildPreloadTar(t, struct {
+			name     string
+			typeflag byte
+			content  string
+		}{"etc/ld.so.preload", tar.TypeReg, content})
+		got, truncated, err := readArchiveRegularFileCapped(bytes.NewReader(data), "ld.so.preload", maxContainerPreloadBytes, maxContainerPreloadTarBytes)
+		if err != nil || !truncated || len(got) != maxContainerPreloadBytes {
+			t.Fatalf("read len=%d truncated=%v err=%v, want %d truncated", len(got), truncated, err, maxContainerPreloadBytes)
+		}
+	})
+
+	t.Run("short oversized prefix rejected", func(t *testing.T) {
+		content := strings.Repeat("x", maxContainerPreloadBytes+1024)
+		data := buildPreloadTar(t, struct {
+			name     string
+			typeflag byte
+			content  string
+		}{"etc/ld.so.preload", tar.TypeReg, content})
+		short := data[:512+4096]
+		if _, _, err := readArchiveRegularFileCapped(bytes.NewReader(short), "ld.so.preload", maxContainerPreloadBytes, maxContainerPreloadTarBytes); err == nil {
+			t.Fatal("short oversized prefix accepted")
+		}
+	})
+
+	t.Run("truncated small file rejected", func(t *testing.T) {
+		data := buildPreloadTar(t, struct {
+			name     string
+			typeflag byte
+			content  string
+		}{"etc/ld.so.preload", tar.TypeReg, "hello world"})
+		short := data[:512+3]
+		if _, _, err := readArchiveRegularFileCapped(bytes.NewReader(short), "ld.so.preload", maxContainerPreloadBytes, maxContainerPreloadTarBytes); err == nil {
+			t.Fatal("truncated small file accepted")
+		}
+	})
+
+	t.Run("rejects unsafe and unexpected entries", func(t *testing.T) {
+		makeTar := func(name string, typeflag byte) []byte {
+			return buildPreloadTar(t, struct {
+				name     string
+				typeflag byte
+				content  string
+			}{name, typeflag, "x"})
+		}
+		cases := []struct {
+			name string
+			data []byte
+			want string
+		}{
+			{"symlink", makeTar("etc/ld.so.preload", tar.TypeSymlink), "symlink"},
+			{"hardlink", makeTar("etc/ld.so.preload", tar.TypeLink), "hardlink"},
+			{"fifo", makeTar("etc/ld.so.preload", tar.TypeFifo), "type"},
+			{"device", makeTar("etc/ld.so.preload", tar.TypeChar), "type"},
+			{"traversal", makeTar("../etc/ld.so.preload", tar.TypeReg), "traversal"},
+			{"absolute", makeTar("/etc/ld.so.preload", tar.TypeReg), "rejected"},
+			{"wrong basename", makeTar("etc/other", tar.TypeReg), "unexpected archive entry"},
+			{
+				"too many entries",
+				buildPreloadTar(t, func() []struct {
+					name     string
+					typeflag byte
+					content  string
+				} {
+					entries := make([]struct {
+						name     string
+						typeflag byte
+						content  string
+					}, 17)
+					for i := range entries {
+						entries[i] = struct {
+							name     string
+							typeflag byte
+							content  string
+						}{fmt.Sprintf("d%d", i), tar.TypeDir, ""}
+					}
+					return entries
+				}()...),
+				"too many entries",
+			},
+			{
+				"multiple regular files",
+				buildPreloadTar(t,
+					struct {
+						name     string
+						typeflag byte
+						content  string
+					}{"etc/ld.so.preload", tar.TypeReg, "a"},
+					struct {
+						name     string
+						typeflag byte
+						content  string
+					}{"etc/other", tar.TypeReg, "b"},
+				),
+				"multiple regular files",
+			},
+			{
+				"trailing invalid member",
+				buildPreloadTar(t,
+					struct {
+						name     string
+						typeflag byte
+						content  string
+					}{"etc/ld.so.preload", tar.TypeReg, "ok"},
+					struct {
+						name     string
+						typeflag byte
+						content  string
+					}{"etc/link", tar.TypeSymlink, ""},
+				),
+				"symlink",
+			},
+			{
+				"no regular file",
+				buildPreloadTar(t, struct {
+					name     string
+					typeflag byte
+					content  string
+				}{"etc", tar.TypeDir, ""}),
+				"no regular file",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, _, err := readArchiveRegularFileCapped(bytes.NewReader(tc.data), "ld.so.preload", maxContainerPreloadBytes, maxContainerPreloadTarBytes); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("err = %v, want substring %q", err, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestReadContainerPreloadStates(t *testing.T) {
+	run := func(t *testing.T, handler http.HandlerFunc, id string) ContainerPreloadResult {
+		t.Helper()
+		sockPath := startContainerSourceServer(t, handler)
+		source := NewDockerCompatSource("docker", sockPath).(*dockerCompatSource)
+		result := source.ReadContainerPreload(context.Background(), id)
+		if result.Observation == nil {
+			t.Fatal("missing observation")
+		}
+		if err := models.ValidateObservation(*result.Observation); err != nil {
+			t.Fatalf("invalid observation %+v: %v", result.Observation, err)
+		}
+		if result.Observation.ObservedAt == nil || result.Observation.ObservedAt.IsZero() {
+			t.Fatalf("observation missing observed_at: %+v", result.Observation)
+		}
+		return result
+	}
+
+	t.Run("empty file present", func(t *testing.T) {
+		tarData := makeSingleFileTar(t, "ld.so.preload", "")
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("path") != "/etc/ld.so.preload" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-tar")
+			_, _ = w.Write(tarData)
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStatePresent || result.Truncated || result.SHA256 != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+			t.Fatalf("result = %+v, want present empty sha", result)
+		}
+	})
+
+	t.Run("content hashed", func(t *testing.T) {
+		tarData := makeSingleFileTar(t, "ld.so.preload", "LD_PRELOAD=/evil.so\n")
+		sum := sha256.Sum256([]byte("LD_PRELOAD=/evil.so\n"))
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-tar")
+			_, _ = w.Write(tarData)
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStatePresent || result.SHA256 != hex.EncodeToString(sum[:]) {
+			t.Fatalf("result = %+v, want present with sha %s", result, hex.EncodeToString(sum[:]))
+		}
+	})
+
+	t.Run("oversized truncated present", func(t *testing.T) {
+		tarData := makeSingleFileTar(t, "ld.so.preload", strings.Repeat("x", maxContainerPreloadBytes+512))
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-tar")
+			_, _ = w.Write(tarData)
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStatePresent || !result.Truncated || result.SHA256 != "" ||
+			result.Observation.Detail != "exceeds_8kib_cap_prefix_verified" {
+			t.Fatalf("result = %+v, want present truncated with verified prefix detail", result)
+		}
+	})
+
+	t.Run("path specific missing absent", func(t *testing.T) {
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Could not find the file /etc/ld.so.preload in container aa1122334455"}`))
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateAbsent || result.Observation.Reason != "" || result.SHA256 != "" || result.Truncated {
+			t.Fatalf("result = %+v, want absent", result)
+		}
+	})
+
+	t.Run("standalone basename missing absent", func(t *testing.T) {
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"no such file ld.so.preload"}`))
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateAbsent || result.Observation.Reason != "" {
+			t.Fatalf("result = %+v, want absent", result)
+		}
+	})
+
+	t.Run("other path in 404 partial", func(t *testing.T) {
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Could not find the file /tmp/ld.so.preload in container aa1122334455"}`))
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateUnknown || result.Observation.Reason != models.ObservationReasonPartial {
+			t.Fatalf("result = %+v, want unknown/partial", result)
+		}
+	})
+
+	t.Run("stat permission denied 404 partial", func(t *testing.T) {
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`stat /etc/ld.so.preload: permission denied`))
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateUnknown || result.Observation.Reason != models.ObservationReasonPartial {
+			t.Fatalf("result = %+v, want unknown/partial", result)
+		}
+	})
+
+	t.Run("uppercase path 404 partial", func(t *testing.T) {
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Could not find the file /etc/LD.SO.PRELOAD in container aa1122334455"}`))
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateUnknown || result.Observation.Reason != models.ObservationReasonPartial {
+			t.Fatalf("result = %+v, want unknown/partial", result)
+		}
+	})
+
+	t.Run("404 read error partial", func(t *testing.T) {
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err != nil {
+				return
+			}
+			body := `{"message":"Could not find the file /etc/ld.so.preload"}`
+			fmt.Fprintf(conn, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body)+64, body)
+			_ = conn.Close()
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateUnknown || result.Observation.Reason != models.ObservationReasonPartial {
+			t.Fatalf("result = %+v, want unknown/partial", result)
+		}
+	})
+
+	t.Run("oversized 404 body partial", func(t *testing.T) {
+		body := `{"message":"Could not find the file /etc/ld.so.preload in container aa1122334455"}` +
+			strings.Repeat(" ", maxContainerPreloadErrorBodyBytes)
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(body))
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateUnknown || result.Observation.Reason != models.ObservationReasonPartial {
+			t.Fatalf("result = %+v, want unknown/partial", result)
+		}
+	})
+
+	t.Run("generic 404 partial", func(t *testing.T) {
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateUnknown || result.Observation.Reason != models.ObservationReasonPartial {
+			t.Fatalf("result = %+v, want unknown/partial", result)
+		}
+	})
+
+	t.Run("no such container partial even with path", func(t *testing.T) {
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"No such container: /etc/ld.so.preload"}`))
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateUnknown || result.Observation.Reason != models.ObservationReasonPartial {
+			t.Fatalf("result = %+v, want unknown/partial", result)
+		}
+	})
+
+	t.Run("symlink archive partial", func(t *testing.T) {
+		tarData := buildPreloadTar(t, struct {
+			name     string
+			typeflag byte
+			content  string
+		}{"etc/ld.so.preload", tar.TypeSymlink, ""})
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-tar")
+			_, _ = w.Write(tarData)
+		}, "aa1122334455")
+		if result.Observation.State != models.ObservationStateUnknown || result.Observation.Reason != models.ObservationReasonPartial {
+			t.Fatalf("result = %+v, want unknown/partial", result)
+		}
+	})
+
+	t.Run("invalid id partial without request", func(t *testing.T) {
+		var requests atomic.Int32
+		result := run(t, func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			http.NotFound(w, r)
+		}, "../bad")
+		if requests.Load() != 0 {
+			t.Fatalf("invalid id made %d request(s)", requests.Load())
+		}
+		if result.Observation.State != models.ObservationStateUnknown || result.Observation.Reason != models.ObservationReasonPartial {
+			t.Fatalf("result = %+v, want unknown/partial", result)
+		}
+	})
+}
+
+func TestCollectDockerPreloadCheckViaSocket(t *testing.T) {
+	fullA := strings.Repeat("a", 64)
+	fullB := strings.Repeat("b", 64)
+	fullC := strings.Repeat("c", 64)
+	fullD := strings.Repeat("d", 64)
+	preloadTar := makeSingleFileTar(t, "ld.so.preload", "LD_PRELOAD=/evil.so\n")
+	preloadSum := sha256.Sum256([]byte("LD_PRELOAD=/evil.so\n"))
+	var preloadRequests atomic.Int32
+
+	sockPath := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/containers/json":
+			fmt.Fprintf(w, `[
+				{"Id":%q,"Names":["/web"],"Image":"nginx:1.25","State":"running"},
+				{"Id":%q,"Names":["/stopped"],"Image":"alpine:3.20","State":"exited"},
+				{"Id":%q,"Names":["/listed"],"Image":"redis:7","State":"running"}
+			]`, fullA, fullB, fullC)
+		case "/containers/" + fullA[:12] + "/json":
+			fmt.Fprintf(w, `{"Id":%q,"Name":"/web","Config":{"Image":"nginx:1.25","User":"nginx"},"State":{"Status":"running"}}`, fullA)
+		case "/containers/" + fullB[:12] + "/json":
+			fmt.Fprintf(w, `{"Id":%q,"Name":"/stopped","Config":{"Image":"alpine:3.20"},"State":{"Status":"exited"}}`, fullB)
+		case "/containers/" + fullC[:12] + "/json":
+			fmt.Fprintf(w, `{"Id":%q,"Name":"/inspect","Config":{"Image":"redis:7"},"State":{"Status":"running"}}`, fullD)
+		case "/containers/" + fullA + "/archive":
+			if r.URL.Query().Get("path") == "/etc/ld.so.preload" {
+				preloadRequests.Add(1)
+				w.Header().Set("Content-Type", "application/x-tar")
+				_, _ = w.Write(preloadTar)
+				return
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	posture, socketActive, err := collectDockerWithOptions(context.Background(), "podman", sockPath, true)
+	if got := statusOf(t, err); got != models.CollectorStatusPartial {
+		t.Fatalf("status = %q, want partial due conflict inspect (err=%v)", got, err)
+	}
+	if !socketActive {
+		t.Fatal("socketActive = false, want true")
+	}
+	if !posture.Available || len(posture.Containers) != 3 {
+		t.Fatalf("posture = %+v, want available with 3 containers", posture)
+	}
+	if preloadRequests.Load() != 1 {
+		t.Fatalf("preload archive requests = %d, want 1", preloadRequests.Load())
+	}
+	web := posture.Containers[0]
+	if web.ID != fullA[:12] || web.FullID != fullA || web.Runtime != "podman" {
+		t.Fatalf("container identity = %+v", web)
+	}
+	if web.PreloadObservation == nil || web.PreloadObservation.State != models.ObservationStatePresent ||
+		web.PreloadSHA256 != hex.EncodeToString(preloadSum[:]) || web.PreloadTruncated {
+		t.Fatalf("web preload = obs:%+v sha:%q truncated:%v", web.PreloadObservation, web.PreloadSHA256, web.PreloadTruncated)
+	}
+	if err := models.ValidateObservation(*web.PreloadObservation); err != nil {
+		t.Fatalf("web preload observation invalid: %v", err)
+	}
+	stopped := posture.Containers[1]
+	if stopped.PreloadObservation == nil || stopped.PreloadObservation.State != models.ObservationStateUnknown ||
+		stopped.PreloadObservation.Reason != models.ObservationReasonSkipped {
+		t.Fatalf("stopped preload = %+v, want unknown/skipped", stopped.PreloadObservation)
+	}
+	conflict := posture.Containers[2]
+	if conflict.Name != "listed" {
+		t.Fatalf("conflicting inspect data trusted: %+v", conflict)
+	}
+	if conflict.PreloadObservation == nil || conflict.PreloadObservation.State != models.ObservationStateUnknown ||
+		conflict.PreloadObservation.Reason != models.ObservationReasonAmbiguous ||
+		conflict.PreloadObservation.Detail != "invalid_or_conflicting_container_identity" {
+		t.Fatalf("conflict preload = %+v, want unknown/ambiguous identity detail", conflict.PreloadObservation)
+	}
+}
+
+func TestCollectDockerPreloadCheckDisabledMakesZeroPreloadRequests(t *testing.T) {
+	fullID := strings.Repeat("e", 64)
+	var preloadRequests atomic.Int32
+	sockPath := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/containers/json":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `[{"Id":%q,"Names":["/web"],"Image":"nginx:1.25","State":"running"}]`, fullID)
+		case "/containers/" + fullID[:12] + "/json":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"Id":%q,"Name":"/web","Config":{"Image":"nginx:1.25"},"State":{"Status":"running"}}`, fullID)
+		default:
+			if strings.HasPrefix(r.URL.Path, "/containers/") && strings.HasSuffix(r.URL.Path, "/archive") &&
+				r.URL.Query().Get("path") == "/etc/ld.so.preload" {
+				preloadRequests.Add(1)
+			}
+			http.NotFound(w, r)
+		}
+	})
+	posture, socketActive, err := collectDockerWithOptions(context.Background(), "docker", sockPath, false)
+	if err != nil {
+		t.Fatalf("collectDockerWithOptions: %v", err)
+	}
+	if !socketActive || len(posture.Containers) != 1 {
+		t.Fatalf("socketActive=%v containers=%d", socketActive, len(posture.Containers))
+	}
+	if preloadRequests.Load() != 0 {
+		t.Fatalf("preload archive requests = %d, want 0", preloadRequests.Load())
+	}
+	if posture.Containers[0].PreloadObservation != nil {
+		t.Fatalf("preload observation set while disabled: %+v", posture.Containers[0].PreloadObservation)
+	}
+}
+
+func TestCollectDockerPreloadCheckCapsRunningContainers(t *testing.T) {
+	preloadRequests := atomic.Int32{}
+	ids := make([]string, maxContainerPreloadChecks+1)
+	shortToFull := make(map[string]string, len(ids))
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%012x", i+1) + strings.Repeat("0", 52)
+		shortToFull[ids[i][:12]] = ids[i]
+	}
+	sockPath := startContainerSourceServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/containers/json" {
+			var b strings.Builder
+			b.WriteByte('[')
+			for i, id := range ids {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				fmt.Fprintf(&b, `{"Id":"%s","Names":["/c%d"],"Image":"img","State":"running"}`, id, i)
+			}
+			b.WriteByte(']')
+			_, _ = w.Write([]byte(b.String()))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/containers/") && strings.HasSuffix(r.URL.Path, "/json") {
+			short := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/containers/"), "/json")
+			full := shortToFull[short]
+			if full == "" {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprintf(w, `{"Id":%q,"Name":"/c","Config":{"Image":"img"},"State":{"Status":"running"}}`, full)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/containers/") && strings.HasSuffix(r.URL.Path, "/archive") {
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/containers/"), "/archive")
+			if r.URL.Query().Get("path") == "/etc/ld.so.preload" {
+				preloadRequests.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprintf(w, `{"message":"Could not find the file /etc/ld.so.preload in container %s"}`, id)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	posture, socketActive, err := collectDockerWithOptions(context.Background(), "docker", sockPath, true)
+	if err != nil {
+		t.Fatalf("collectDockerWithOptions: %v", err)
+	}
+	if !socketActive || len(posture.Containers) != maxContainerPreloadChecks+1 {
+		t.Fatalf("socketActive=%v containers=%d", socketActive, len(posture.Containers))
+	}
+	if preloadRequests.Load() != maxContainerPreloadChecks {
+		t.Fatalf("preload archive requests = %d, want %d", preloadRequests.Load(), maxContainerPreloadChecks)
+	}
+	for i := 0; i < maxContainerPreloadChecks; i++ {
+		obs := posture.Containers[i].PreloadObservation
+		if obs == nil || obs.State != models.ObservationStateAbsent {
+			t.Fatalf("container %d observation = %+v, want absent", i, obs)
+		}
+	}
+	last := posture.Containers[maxContainerPreloadChecks].PreloadObservation
+	if last == nil || last.State != models.ObservationStateUnknown || last.Reason != models.ObservationReasonTruncated {
+		t.Fatalf("over-cap observation = %+v, want unknown/truncated", last)
+	}
+}
+
+func TestCollectDockerCLIFallbackPreloadObservations(t *testing.T) {
+	fullID := strings.Repeat("f", 64)
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "ps" ]; then
+  echo %s
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  cat <<'EOF'
+[{"Id":"%s","Name":"/web","Config":{"Image":"nginx:1.25","User":"nginx"},"State":{"Status":"running"}}]
+EOF
+  exit 0
+fi
+exit 1
+`, fullID, fullID)
+	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+	original := safeBinDirs
+	safeBinDirs = []string{binDir}
+	t.Cleanup(func() { safeBinDirs = original })
+
+	missingSocket := filepath.Join(t.TempDir(), "missing.sock")
+	posture, socketActive, err := collectDockerWithOptions(context.Background(), "docker", missingSocket, true)
+	if err != nil {
+		t.Fatalf("collectDockerWithOptions: %v", err)
+	}
+	if socketActive {
+		t.Fatal("CLI fallback reported socketActive true")
+	}
+	if !posture.Available || len(posture.Containers) != 1 {
+		t.Fatalf("posture = %+v, want available CLI fallback container", posture)
+	}
+	ctr := posture.Containers[0]
+	if ctr.FullID != fullID || ctr.Runtime != "docker" || ctr.ID != fullID[:12] {
+		t.Fatalf("CLI container identity = %+v", ctr)
+	}
+	if ctr.PreloadObservation == nil || ctr.PreloadObservation.State != models.ObservationStateUnknown ||
+		ctr.PreloadObservation.Reason != models.ObservationReasonUnsupported {
+		t.Fatalf("CLI preload observation = %+v, want unknown/unsupported", ctr.PreloadObservation)
 	}
 }
 

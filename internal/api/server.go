@@ -713,15 +713,35 @@ type trackedOSVQuerier struct {
 }
 
 func (t *trackedOSVQuerier) QueryBatch(ctx context.Context, pkgs []models.PackageInfo) (map[string][]analyzer.Vulnerability, error) {
+	res, _, err := t.QueryBatchReport(ctx, pkgs)
+	return res, err
+}
+
+func (t *trackedOSVQuerier) QueryBatchReport(ctx context.Context, pkgs []models.PackageInfo) (map[string][]analyzer.Vulnerability, analyzer.OSVBatchReport, error) {
 	st, _ := ctx.Value(osvAttemptKey{}).(*osvAttemptState)
 	if st != nil {
 		st.executed.Store(true)
 	}
-	res, err := t.inner.QueryBatch(ctx, pkgs)
-	if err != nil && st != nil {
+	var res map[string][]analyzer.Vulnerability
+	var report analyzer.OSVBatchReport
+	var err error
+	if reporter, ok := t.inner.(analyzer.OSVBatchReporter); ok {
+		res, report, err = reporter.QueryBatchReport(ctx, pkgs)
+	} else if bundle, ok := t.inner.(*analyzer.OfflineBundle); ok {
+		res, report, err = bundle.QueryBatchOSVReport(ctx, pkgs)
+	} else {
+		res, err = t.inner.QueryBatch(ctx, pkgs)
+		report.OSVEvaluated = true
+		report.OSVErr = err
+		if analyzer.HasPackageKeyEcosystemCollision(pkgs) {
+			report.PackageKeyCollision = true
+			report.CoarseCollisionDiscarded = true
+		}
+	}
+	if st != nil && (err != nil || report.Incomplete()) {
 		st.failed.Store(true)
 	}
-	return res, err
+	return res, report, err
 }
 func withOSVAttemptTracker(ctx context.Context) (context.Context, *osvAttemptState) {
 	st := &osvAttemptState{}

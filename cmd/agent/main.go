@@ -464,7 +464,8 @@ func cmdEnroll(args []string) int {
 
 type scanFlagValues struct {
 	configPath, server, token, enroll, dockerSocket, podmanSocket, nodeName, hostRoot, stateFile, tlsMinVersion *string
-	jsonOut, submit, enrollStdin, nodePosture, useDefaultTLSPaths, enableEBPF, retainArgs                       *bool
+	jsonOut, submit, enrollStdin, nodePosture, useDefaultTLSPaths, enableEBPF, retainArgs, processExeInspection *bool
+	containerPreloadCheck                                                                                       *bool
 	tlsPaths, tlsEndpoints, fimPaths, canaryPaths                                                               stringList
 	tags                                                                                                        tagFlags
 }
@@ -489,6 +490,8 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	sv.tlsMinVersion = fs.String("tls-min-version", "", "minimum TLS version for server connections (1.2 or 1.3)")
 	sv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
 	sv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
+	sv.processExeInspection = fs.Bool("process-exe-inspection", false, "inspect Linux process executables via /proc (opt-in)")
+	sv.containerPreloadCheck = fs.Bool("container-preload-check", false, "check container /etc/ld.so.preload via runtime socket archive API (opt-in)")
 	sv.useDefaultTLSPaths = fs.Bool("use-default-tls-paths", true, "scan default TLS certificate globs when --tls-paths is unset")
 	fs.Var(&sv.tlsPaths, "tls-paths", "TLS certificate path glob (repeatable or comma-separated)")
 	fs.Var(&sv.tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
@@ -574,6 +577,12 @@ func cmdScan(args []string) int {
 	}
 	if set["retain-process-args"] {
 		cfg.RetainProcessArgs = *sv.retainArgs
+	}
+	if set["process-exe-inspection"] {
+		cfg.ProcessExeInspection = *sv.processExeInspection
+	}
+	if set["container-preload-check"] {
+		cfg.ContainerPreloadCheck = *sv.containerPreloadCheck
 	}
 	if cfg.NodePosture {
 		if err := finalizeNodePostureConfig(&cfg, set["host-root"]); err != nil {
@@ -773,6 +782,7 @@ func cmdRun(args []string) int {
 type runFlagValues struct {
 	configPath, server, token, enroll, stateFile, tlsMinVersion, dockerSocket, podmanSocket, nodeName, hostRoot, logCursor *string
 	enrollStdin, nodePosture, useDefaultTLSPaths, journaldFallback, enableLogs, enableEBPF, retainArgs                     *bool
+	processExeInspection, containerPreloadCheck                                                                            *bool
 	interval, fastInterval, inventoryInterval, heartbeat, logsInterval, runtimeInterval                                    *time.Duration
 	tlsPaths, tlsEndpoints, fimPaths, canaryPaths                                                                          stringList
 	logPaths                                                                                                               logPathFlags
@@ -812,6 +822,8 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
 	rv.runtimeInterval = fs.Duration("runtime-interval", 30*time.Second, "runtime event shipping interval")
 	rv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
+	rv.processExeInspection = fs.Bool("process-exe-inspection", false, "inspect Linux process executables via /proc (opt-in)")
+	rv.containerPreloadCheck = fs.Bool("container-preload-check", false, "check container /etc/ld.so.preload via runtime socket archive API (opt-in)")
 	fs.Var(&rv.tlsPaths, "tls-paths", "TLS certificate path glob (repeatable or comma-separated)")
 	fs.Var(&rv.tlsEndpoints, "tls-endpoints", "TLS endpoint host[:port] (repeatable or comma-separated)")
 	fs.Var(&rv.fimPaths, "fim-paths", "additional FIM path (repeatable or comma-separated)")
@@ -863,6 +875,8 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	assignFlag(set, "enable-ebpf", &cfg.EBPFEnabled, rv.enableEBPF)
 	assignFlag(set, "runtime-interval", &cfg.RuntimeInterval, rv.runtimeInterval)
 	assignFlag(set, "retain-process-args", &cfg.RetainProcessArgs, rv.retainArgs)
+	assignFlag(set, "process-exe-inspection", &cfg.ProcessExeInspection, rv.processExeInspection)
+	assignFlag(set, "container-preload-check", &cfg.ContainerPreloadCheck, rv.containerPreloadCheck)
 	if cfg.Interval <= 0 {
 		cfg.Interval = 5 * time.Minute
 	}
@@ -901,6 +915,7 @@ func (rv *runFlagValues) validate(fs *flag.FlagSet) error {
 
 func applyNodePosture(cfg *config.AgentConfig) {
 	cfg.LogsEnabled, cfg.RetainProcessArgs, cfg.JournaldFallback, cfg.UseDefaultTLSPaths = false, false, false, false
+	cfg.ProcessExeInspection, cfg.ContainerPreloadCheck = false, false
 	cfg.FIMPaths, cfg.TLSEndpoints, cfg.TLSPaths, cfg.CanaryPaths, cfg.AuthLogPaths, cfg.AuditLogPaths, cfg.FirewallLogPaths = nil, nil, nil, nil, nil, nil, nil
 }
 
@@ -1545,8 +1560,30 @@ func removePendingPairing(path string) {
 
 var unchangedSnapshotCeiling = 30 * time.Minute
 
+func cloneObservationWithoutTimestamp(obs *models.Observation) *models.Observation {
+	if obs == nil {
+		return nil
+	}
+	cloned := *obs
+	cloned.ObservedAt = nil
+	return &cloned
+}
+
 func fastSnapshotFingerprint(facts models.SnapshotFacts, tags map[string]string) string {
 	facts.Host.UptimeSeconds = 0
+	facts.Host.KernelObservation = cloneObservationWithoutTimestamp(facts.Host.KernelObservation)
+	facts.Processes = slices.Clone(facts.Processes)
+	for i := range facts.Processes {
+		facts.Processes[i].ExeObservation = cloneObservationWithoutTimestamp(facts.Processes[i].ExeObservation)
+	}
+	facts.Docker.Containers = slices.Clone(facts.Docker.Containers)
+	for i := range facts.Docker.Containers {
+		facts.Docker.Containers[i].PreloadObservation = cloneObservationWithoutTimestamp(facts.Docker.Containers[i].PreloadObservation)
+	}
+	facts.FIM = slices.Clone(facts.FIM)
+	for i := range facts.FIM {
+		facts.FIM[i].Observation = cloneObservationWithoutTimestamp(facts.FIM[i].Observation)
+	}
 	facts.Collectors = slices.Clone(facts.Collectors)
 	for i := range facts.Collectors {
 		facts.Collectors[i].DurationMs = 0
@@ -1555,6 +1592,7 @@ func fastSnapshotFingerprint(facts models.SnapshotFacts, tags map[string]string)
 	for name, r := range facts.CollectorReports {
 		r.StartedAt = time.Time{}
 		r.CollectedAt = time.Time{}
+		r.Observation = cloneObservationWithoutTimestamp(r.Observation)
 		facts.CollectorReports[name] = r
 	}
 	if facts.RuntimeSensor != nil {
@@ -1793,18 +1831,20 @@ func collectFacts(ctx context.Context, cfg config.AgentConfig, mode string, sens
 	}
 	epoch := evidenceEpochFromContext(ctx)
 	opts := collectors.Options{
-		DockerSocket:       cfg.DockerSocket,
-		TLSPaths:           cfg.TLSPaths,
-		UseDefaultTLSPaths: &cfg.UseDefaultTLSPaths,
-		TLSEndpoints:       cfg.TLSEndpoints,
-		FIMPaths:           cfg.FIMPaths,
-		RetainProcessArgs:  cfg.RetainProcessArgs,
-		Mode:               mode,
-		PodmanSocket:       cfg.PodmanSocket,
-		NodePosture:        cfg.NodePosture,
-		NodeName:           cfg.NodeName,
-		HostRoot:           cfg.HostRoot,
-		EvidenceEpoch:      epoch,
+		DockerSocket:          cfg.DockerSocket,
+		TLSPaths:              cfg.TLSPaths,
+		UseDefaultTLSPaths:    &cfg.UseDefaultTLSPaths,
+		TLSEndpoints:          cfg.TLSEndpoints,
+		FIMPaths:              cfg.FIMPaths,
+		RetainProcessArgs:     cfg.RetainProcessArgs,
+		ProcessExeInspection:  cfg.ProcessExeInspection,
+		ContainerPreloadCheck: cfg.ContainerPreloadCheck,
+		Mode:                  mode,
+		PodmanSocket:          cfg.PodmanSocket,
+		NodePosture:           cfg.NodePosture,
+		NodeName:              cfg.NodeName,
+		HostRoot:              cfg.HostRoot,
+		EvidenceEpoch:         epoch,
 	}
 	if sensor != nil {
 		status := sensor.Status()

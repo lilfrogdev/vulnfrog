@@ -328,6 +328,7 @@ func newAdvisoryReevalEnv(t *testing.T, fx *advisoryFixture) *reevalEnv {
 }
 
 func reevalFacts() models.SnapshotFacts {
+	now := time.Now().UTC()
 	return models.SnapshotFacts{
 		Host: models.HostMetadata{
 			Hostname:      "reeval-1",
@@ -346,6 +347,15 @@ func reevalFacts() models.SnapshotFacts {
 			{Name: "bash", Version: "5.2", Ecosystem: "Ubuntu", Manager: "apt"},
 		},
 		TLSCerts: []models.TLSCertInfo{},
+		CollectorReports: map[string]models.CollectorReport{
+			"host":     {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"packages": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ports":    {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"firewall": {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"ssh":      {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"docker":   {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+			"tls":      {Status: models.CollectorStatusComplete, Authoritative: true, CollectedAt: now},
+		},
 	}
 }
 

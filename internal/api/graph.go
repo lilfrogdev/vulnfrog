@@ -26,7 +26,7 @@ func (s *Server) graphOptions() analyzer.GraphOptions {
 			score, _ := s.triage.EPSSScore(cveID)
 			return score
 		},
-		Now: time.Now().UTC(),
+		Now: s.now().UTC(),
 	}
 }
 
