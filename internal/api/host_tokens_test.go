@@ -72,7 +72,7 @@ func newHostTokenEnvWithWrapper(t *testing.T, wrap func(*sqlite.SQLiteStore) sto
 
 func newHostTokenEnvAtClock(t *testing.T, clock *hostTokenClock, wrap func(*sqlite.SQLiteStore) store.Store, configure ...func(*api.Options)) *hostTokenEnv {
 	t.Helper()
-	st, _ := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	var serverStore store.Store = st
 	if wrap != nil {
 		serverStore = wrap(st)

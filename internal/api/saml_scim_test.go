@@ -6,7 +6,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -46,9 +45,7 @@ func newSAMLTestSigner(t *testing.T, kind string) *samlTestSigner {
 	)
 	switch kind {
 	case "rsa":
-		var rsaKey *rsa.PrivateKey
-		rsaKey, err = rsa.GenerateKey(rand.Reader, 2048)
-		key = rsaKey
+		key = nextTestRSAKey()
 		alg = "rsa-sha256"
 	case "ecdsa":
 		var ecKey *ecdsa.PrivateKey

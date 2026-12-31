@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -30,6 +29,17 @@ const (
 	preservationUnit       = "[Unit]\nDescription=Custom unit\n[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n"
 	preservationSensors    = "[Service]\nEnvironment=CUSTOM_SENSORS=1\n"
 )
+
+const preservationRSAPublicPEM = `-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxRdkdcH0DaXh+2wnpHFv
+T1sdGYOJoFOBBb3Xvue4h57Tr0Xnd2bpfYqFV1WQ3ZaMyOytsnJji6PurO0ZvqpY
+BBrPzjfIzu/awM+RkAwdQ3salAcaRiZnoE5jh0HfE/7A4Fi79D56gzJNLOKejgXd
+4BJmMMzc2ZSmIjH9OiGRbCH6PlofhAiCIpypbbDSVaYdi2cxYrHo717dbThtogFu
+jl/86Vn//Vg9NP03uN54IiAtb28Pd4ik8G9KJ2DO9n0WgiBX7qD4MHi2hcmFjRls
+9ISiLLlszJvY9IJloM3xKsiYnx3lrgM5y4PgkHUPS0pX6vSZX6Tyv6wn6RyUoZi0
+UQIDAQAB
+-----END PUBLIC KEY-----
+`
 
 func presvPtr[T any](value T) *T { return &value }
 
@@ -1970,11 +1980,7 @@ func TestInstallScriptUpgradePubKeyValidationFailsClosed(t *testing.T) {
 	})
 	t.Run("rsa key", func(t *testing.T) {
 		t.Parallel()
-		priv, err := rsa.GenerateKey(rand.Reader, 2048)
-		if err != nil {
-			t.Fatalf("generate rsa key: %v", err)
-		}
-		runInline(t, encodeTestPublicKeyPEM(t, &priv.PublicKey), "ECDSA P-256")
+		runInline(t, preservationRSAPublicPEM, "ECDSA P-256")
 	})
 	t.Run("ed25519 key", func(t *testing.T) {
 		t.Parallel()

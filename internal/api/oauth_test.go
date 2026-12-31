@@ -1917,15 +1917,23 @@ type oidcMockIdP struct {
 	lastIDToken string
 }
 
-func newOIDCMockIdP(t *testing.T, clientID string) *oidcMockIdP {
-	t.Helper()
+var testRSAKey = sync.OnceValue(func() *rsa.PrivateKey {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatalf("generate idp RSA key: %v", err)
+		panic(fmt.Sprintf("generate test RSA key: %v", err))
 	}
+	return key
+})
+
+func nextTestRSAKey() *rsa.PrivateKey {
+	return testRSAKey()
+}
+
+func newOIDCMockIdP(t *testing.T, clientID string) *oidcMockIdP {
+	t.Helper()
 	m := &oidcMockIdP{
 		t:        t,
-		key:      key,
+		key:      nextTestRSAKey(),
 		kid:      "test-key-1",
 		clientID: clientID,
 		codes:    make(map[string]oidcMockAuthRequest),

@@ -1843,7 +1843,7 @@ func TestDeployVpsWebDryRunDeterministicAndRedacted(t *testing.T) {
 
 func deployWriteExecutable(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+	if err := writeExecutableFile(path, []byte(content)); err != nil {
 		t.Fatalf("write executable %s: %v", path, err)
 	}
 }
@@ -2805,7 +2805,7 @@ func TestDeployPreserveSessionSecretStrictFallbackAndPyYAML(t *testing.T) {
 	}
 	newProfile := buildDeployProfile(newOpts, "amd64", false, "", true, false)
 	toolBin := deployPreserveToolBin(t)
-	hasPyYAML := exec.Command("python3", "-c", "import yaml").Run() == nil
+	hasPyYAML := testHasPyYAML()
 	runScript := func(existingPath, stagedPath, pathEnv string) ([]byte, error) {
 		return runPreserveSessionSecretScript(t, existingPath, stagedPath, pathEnv)
 	}
@@ -4082,7 +4082,7 @@ func TestDeployAgentConfigPrecedenceDefaultTLSMin(t *testing.T) {
 }
 
 func TestDeployProbeFlowStyleWithPyYAML(t *testing.T) {
-	hasPyYAML := exec.Command("python3", "-c", "import yaml").Run() == nil
+	hasPyYAML := testHasPyYAML()
 	t.Run("real PyYAML preserves flow style TLS minimums across redeploy", func(t *testing.T) {
 		if !hasPyYAML {
 			t.Skip("python3 with PyYAML not available")
@@ -4199,6 +4199,7 @@ func TestDeployProbeFlowStyleWithPyYAML(t *testing.T) {
 	})
 
 	t.Run("python yaml path handles nested precedence and scalar types", func(t *testing.T) {
+		t.Parallel()
 		realPython, err := exec.LookPath("python3")
 		if err != nil {
 			t.Skip("python3 not available")

@@ -365,6 +365,7 @@ func newProjectionFixture() (*projTestStore, []models.Case) {
 }
 
 func TestProjectionBatchCasesForPrincipal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, caseList := newProjectionFixture()
 	p := projTestPrincipal(models.PermFindingsRead)
@@ -450,6 +451,7 @@ func TestProjectionBatchCasesForPrincipal(t *testing.T) {
 }
 
 func TestProjectionEmptyCasePermissions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := &projTestStore{
 		cases:    map[string]models.Case{},
@@ -525,6 +527,7 @@ func TestProjectionEmptyCasePermissions(t *testing.T) {
 }
 
 func TestProjectionCaseTokenBinding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	caseA := models.Case{WorkspaceID: projTestWS, ID: "case_a", HostID: "host_a", ActiveFindingCount: 9}
 	caseB := models.Case{WorkspaceID: projTestWS, ID: "case_b", HostID: "host_b"}
@@ -619,6 +622,7 @@ func TestProjectionCaseTokenBinding(t *testing.T) {
 }
 
 func TestProjectionVisibleCaseIDs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, caseList := newProjectionFixture()
 
@@ -712,6 +716,7 @@ func TestProjectionVisibleCaseIDs(t *testing.T) {
 }
 
 func TestProjectionVisibleCaseIDsEmptyAndToken(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	emptyCase := models.Case{WorkspaceID: projTestWS, ID: "case_empty", HostID: "host_empty"}
 	st := &projTestStore{
@@ -773,6 +778,7 @@ func TestProjectionVisibleCaseIDsEmptyAndToken(t *testing.T) {
 }
 
 func TestProjectionLoadProjectedCase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := newProjectionFixture()
 	pRead := projTestPrincipal(models.PermFindingsRead)
@@ -847,6 +853,7 @@ func TestProjectionLoadProjectedCase(t *testing.T) {
 }
 
 func TestProjectionAuthorizedProofs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := &projTestStore{
 		cases: map[string]models.Case{
@@ -1009,6 +1016,7 @@ func TestProjectionAuthorizedProofs(t *testing.T) {
 }
 
 func TestProjectionEmptyFindingCategoryDoesNotFallBackToLinkCategory(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	c := models.Case{WorkspaceID: projTestWS, ID: "case_empty_cat", HostID: "host_empty_cat"}
 	link := models.CaseFinding{

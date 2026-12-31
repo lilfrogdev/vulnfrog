@@ -779,7 +779,7 @@ type runtimeIngestEnv struct {
 
 func newRuntimeIngestEnv(t *testing.T) *runtimeIngestEnv {
 	t.Helper()
-	st, _ := testdb.OpenFile(t, apiTestDBTemplate, "vulnfrog.db", sqlite.Open)
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
 	rawLogs, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)

@@ -874,6 +874,7 @@ func TestCompliancePOAMColumnsIncludeVerifiedE2E(t *testing.T) {
 }
 
 func TestPolicyScanExceptionsFIFORejectsImmediately(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("mkfifo is unavailable on Windows")
 	}

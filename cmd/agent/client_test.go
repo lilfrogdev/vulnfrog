@@ -261,6 +261,7 @@ func TestSubmitSnapshotBoundsOversizedEnvelopeHonestly(t *testing.T) {
 }
 
 func TestTrimSnapshotToEnvelopeTrimsCryptoAssetsFirst(t *testing.T) {
+	t.Parallel()
 	req := SnapshotRequest{
 		Facts: models.SnapshotFacts{
 			CryptoAssets: &models.CryptoAssetEvidence{

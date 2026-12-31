@@ -175,6 +175,7 @@ func stage1RequireCSRFRejected(t *testing.T, a *LocalAdminAuth, token, signedVal
 }
 
 func TestHKDFStage1FrozenVectors(t *testing.T) {
+	t.Parallel()
 	secret := []byte(stage1TestSecret)
 	legacy := sha256.Sum256([]byte("vf-seal-v1|" + stage1TestSecret))
 	vectors := []struct {
@@ -236,6 +237,7 @@ func TestHKDFStage1FrozenVectors(t *testing.T) {
 }
 
 func TestHKDFStage1EmptySecretPreserved(t *testing.T) {
+	t.Parallel()
 	a := NewLocalAdminAuth(nil, "", false)
 	b := NewLocalAdminAuth(nil, "", false)
 	if len(a.secret) != 32 || len(b.secret) != 32 {
@@ -250,6 +252,7 @@ func TestHKDFStage1EmptySecretPreserved(t *testing.T) {
 }
 
 func TestHKDFStage1DefaultWriterIsV1(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	a := NewLocalAdminAuth(st, stage1TestSecret, false)
 	if a.formatVersion != tokenFormatV1 || defaultTokenFormatVersion != tokenFormatV1 {
@@ -340,6 +343,7 @@ func TestHKDFStage1DefaultWriterIsV1(t *testing.T) {
 }
 
 func TestHKDFStage1RoundTripAndInterop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	v1, v2 := stage1AuthPair(t)
 	if v2.formatVersion != tokenFormatV2 {
@@ -469,6 +473,7 @@ func TestHKDFStage1RoundTripAndInterop(t *testing.T) {
 }
 
 func TestHKDFStage1CrossPurposeAndCrossVersionRejections(t *testing.T) {
+	t.Parallel()
 	v1, v2 := stage1AuthPair(t)
 	user := mustSetupAdmin(t, v1, models.DefaultWorkspaceID, "reject@example.com", "supersecret")
 	readers := []struct {
@@ -803,6 +808,7 @@ func TestHKDFStage1CrossPurposeAndCrossVersionRejections(t *testing.T) {
 }
 
 func TestHKDFStage1CSRFValidation(t *testing.T) {
+	t.Parallel()
 	v1, v2 := stage1AuthPair(t)
 	nonce := stage1Nonce("csrf-validation-nonce")
 	for _, a := range []*LocalAdminAuth{v1, v2} {
@@ -828,6 +834,7 @@ func TestHKDFStage1CSRFValidation(t *testing.T) {
 }
 
 func TestHKDFStage1CSRFCanonicalNonceValidation(t *testing.T) {
+	t.Parallel()
 	v1, v2 := stage1AuthPair(t)
 	baseNonce := stage1Nonce("0123456789abcdef")
 	candidates := []struct {
@@ -845,6 +852,7 @@ func TestHKDFStage1CSRFCanonicalNonceValidation(t *testing.T) {
 	signedValue := "canonical-nonce-binding"
 	for _, tc := range candidates {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			for _, a := range []*LocalAdminAuth{v1, v2} {
 				if got := a.SignCSRFToken(tc.nonce, signedValue); got != "" {
 					t.Fatalf("SignCSRFToken(%q) = %q, want empty", tc.nonce, got)
@@ -871,6 +879,7 @@ func TestHKDFStage1CSRFCanonicalNonceValidation(t *testing.T) {
 }
 
 func TestHKDFStage1SessionRevocationParity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	formats := []struct {
 		name string
@@ -880,8 +889,10 @@ func TestHKDFStage1SessionRevocationParity(t *testing.T) {
 		{"v2", true},
 	}
 	t.Run("logout", func(t *testing.T) {
+		t.Parallel()
 		for _, format := range formats {
 			t.Run(format.name, func(t *testing.T) {
+				t.Parallel()
 				v1, v2 := stage1AuthPair(t)
 				user := mustSetupAdmin(t, v1, models.DefaultWorkspaceID, "logout-"+format.name+"@example.com", "supersecret")
 				writer := v1
@@ -909,8 +920,10 @@ func TestHKDFStage1SessionRevocationParity(t *testing.T) {
 	})
 
 	t.Run("password-change", func(t *testing.T) {
+		t.Parallel()
 		for _, format := range formats {
 			t.Run(format.name, func(t *testing.T) {
+				t.Parallel()
 				v1, v2 := stage1AuthPair(t)
 				user := mustSetupAdmin(t, v1, models.DefaultWorkspaceID, "pwchange-"+format.name+"@example.com", "supersecret")
 				writer := v1
@@ -965,6 +978,7 @@ func stage1FrozenAEAD(t *testing.T, keyHex string) cipher.AEAD {
 }
 
 func TestHKDFStage1UninitializedAuthFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cases := []struct {
 		name string
@@ -1055,6 +1069,7 @@ func TestHKDFStage1UninitializedAuthFailsClosed(t *testing.T) {
 }
 
 func TestHKDFStage1EmptyPlaintextBoundaryRejected(t *testing.T) {
+	t.Parallel()
 	v1, v2 := stage1AuthPair(t)
 	fixtures := []struct {
 		label    string
@@ -1085,6 +1100,7 @@ func TestHKDFStage1EmptyPlaintextBoundaryRejected(t *testing.T) {
 }
 
 func TestHKDFStage1IndependentV2Verification(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	v1 := NewLocalAdminAuth(st, stage1TestSecret, false)
@@ -1243,6 +1259,7 @@ func TestHKDFStage1IndependentV2Verification(t *testing.T) {
 }
 
 func TestHKDFStage1ConcurrentSharedInstances(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	v1 := NewLocalAdminAuth(st, stage1TestSecret, false)

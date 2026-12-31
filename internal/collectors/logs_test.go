@@ -17,6 +17,7 @@ import (
 var testNow = time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC)
 
 func TestParseAuthLineSSHFailures(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		line  string
 		actor string
@@ -51,6 +52,7 @@ func TestParseAuthLineSSHFailures(t *testing.T) {
 }
 
 func TestParseAuthLineSSHAccepted(t *testing.T) {
+	t.Parallel()
 	event, ok := ParseAuthLine("Dec  7 01:02:03 web01 sshd[1234]: Accepted publickey for deploy from 10.0.0.5 port 51234 ssh2: RSA SHA256:abc", testNow)
 	if !ok {
 		t.Fatal("publickey accepted line not parsed")
@@ -78,6 +80,7 @@ func TestParseAuthLineSSHAccepted(t *testing.T) {
 }
 
 func TestParseAuthLineSudo(t *testing.T) {
+	t.Parallel()
 	event, ok := ParseAuthLine("Dec  7 01:02:04 web01 sudo: deploy : TTY=pts/0 ; PWD=/home/deploy ; USER=root ; COMMAND=/usr/bin/apt-get update", testNow)
 	if !ok {
 		t.Fatal("sudo line not parsed")
@@ -106,6 +109,7 @@ func TestParseAuthLineSudo(t *testing.T) {
 }
 
 func TestParseAuthLineUserChanges(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		line  string
 		actor string
@@ -134,6 +138,7 @@ func TestParseAuthLineUserChanges(t *testing.T) {
 }
 
 func TestParseAuditLine(t *testing.T) {
+	t.Parallel()
 	success := `type=USER_AUTH msg=audit(1733530000.123:456): pid=1234 uid=0 auid=1000 ses=3 subj=unconfined msg='op=PAM:authentication grantors=pam_unix acct="deploy" exe="/usr/sbin/sshd" hostname=10.0.0.1 addr=203.0.113.5 terminal=ssh res=success'`
 	event, ok := ParseAuditLine(success, testNow)
 	if !ok {
@@ -194,6 +199,7 @@ func TestParseAuditLine(t *testing.T) {
 }
 
 func TestParseFirewallLine(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		line string
 		ip   string
@@ -227,6 +233,7 @@ func TestParseFirewallLine(t *testing.T) {
 }
 
 func TestParseJournaldJSON(t *testing.T) {
+	t.Parallel()
 	line := journalJSONLine(t, map[string]string{
 		"__REALTIME_TIMESTAMP": "1796605323000000",
 		"__CURSOR":             "s=abc;b=1",
@@ -282,6 +289,7 @@ func TestParseJournaldJSON(t *testing.T) {
 }
 
 func TestCollectLogsCursorPersistence(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	writeLogFile(t, auth, sshFailLine("alice"), sshFailLine("bob"))
@@ -326,6 +334,7 @@ func TestCollectLogsCursorPersistence(t *testing.T) {
 }
 
 func TestCollectLogsRotationResetsOffset(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	writeLogFile(t, auth, sshFailLine("before"))
@@ -349,6 +358,7 @@ func TestCollectLogsRotationResetsOffset(t *testing.T) {
 }
 
 func TestCollectLogsTruncationResetsOffset(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	writeLogFile(t, auth, sshFailLine("first"), sshFailLine("second"))
@@ -367,6 +377,7 @@ func TestCollectLogsTruncationResetsOffset(t *testing.T) {
 }
 
 func TestCollectLogsMaxEventsBound(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	actors := []string{"u1", "u2", "u3", "u4", "u5"}
@@ -398,6 +409,7 @@ func TestCollectLogsMaxEventsBound(t *testing.T) {
 }
 
 func TestCollectLogsMaxBytesBound(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	lines := []string{sshFailLine("u1"), sshFailLine("u2"), sshFailLine("u3")}
@@ -424,6 +436,7 @@ func TestCollectLogsMaxBytesBound(t *testing.T) {
 }
 
 func TestCollectLogsCustomTypedPathsAndDeduplication(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	authPath := filepath.Join(dir, "auth-custom.log")
 	auditPath := filepath.Join(dir, "audit-custom.log")
@@ -506,6 +519,7 @@ func TestCollectLogsJournaldFallbackFalseSkipsJournalctl(t *testing.T) {
 }
 
 func TestCollectLogsClampsMaxBytesAndMaxEventsToUpperLimits(t *testing.T) {
+	t.Parallel()
 	t.Run("max bytes", func(t *testing.T) {
 		dir := t.TempDir()
 		auth := filepath.Join(dir, "auth.log")
@@ -554,6 +568,7 @@ func TestCollectLogsClampsMaxBytesAndMaxEventsToUpperLimits(t *testing.T) {
 }
 
 func TestSaveLoadLogCursor(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "nested", "cursor.json")
 	state := LogCursorState{
 		Files: map[string]FileCursor{
@@ -597,6 +612,7 @@ func TestSaveLoadLogCursor(t *testing.T) {
 }
 
 func TestParseAuditLineWithoutExeOrCommEmitsEmptyProcess(t *testing.T) {
+	t.Parallel()
 	line := `type=USER_AUTH msg=audit(1733530000.123:456): pid=1234 uid=0 auid=1000 acct="deploy" res=success`
 	event, ok := ParseAuditLine(line, testNow)
 	if !ok {
@@ -608,6 +624,7 @@ func TestParseAuditLineWithoutExeOrCommEmitsEmptyProcess(t *testing.T) {
 }
 
 func TestParseSyslogTimestampYearRollover(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
 	ts, _, ok := parseSyslogTimestamp("Dec 31 23:59:59 web01 sshd[1]: msg", now)
 	if !ok {
@@ -620,6 +637,7 @@ func TestParseSyslogTimestampYearRollover(t *testing.T) {
 }
 
 func TestCollectLogsOversizedLineAdvances(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	opts := logTestOptions(dir, auth)
@@ -658,6 +676,7 @@ func TestCollectLogsOversizedLineAdvances(t *testing.T) {
 }
 
 func TestCollectLogsPartialLineHoldsCursor(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	opts := logTestOptions(dir, auth)
@@ -695,6 +714,7 @@ func TestCollectLogsPartialLineHoldsCursor(t *testing.T) {
 }
 
 func TestCollectLogsIdleCursorUnchangedAndTruncatedJournaldSkipped(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	writeLogFile(t, auth, sshFailLine("alice"))
@@ -721,6 +741,7 @@ func TestCollectLogsIdleCursorUnchangedAndTruncatedJournaldSkipped(t *testing.T)
 }
 
 func TestReadLogFileStreamsBoundedChunksAndResumes(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	const total = 3000
@@ -791,6 +812,7 @@ func TestReadLogFileStreamsBoundedChunksAndResumes(t *testing.T) {
 }
 
 func TestReadLogFileChunkBoundaryAndOversizedLine(t *testing.T) {
+	t.Parallel()
 	t.Run("chunk boundary", func(t *testing.T) {
 		dir := t.TempDir()
 		auth := filepath.Join(dir, "auth.log")
@@ -838,6 +860,7 @@ func TestReadLogFileChunkBoundaryAndOversizedLine(t *testing.T) {
 }
 
 func TestReadLogFileRejectsSymlinkEscape(t *testing.T) {
+	t.Parallel()
 	outside := t.TempDir()
 	target := filepath.Join(outside, "secret.log")
 	writeLogFile(t, target, sshFailLine("escaped"))
@@ -853,6 +876,7 @@ func TestReadLogFileRejectsSymlinkEscape(t *testing.T) {
 }
 
 func TestCollectLogsSmallRemainderDoesNotDropNextFileLine(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	authA := filepath.Join(dir, "auth-a.log")
 	authB := filepath.Join(dir, "auth-b.log")
@@ -897,6 +921,7 @@ func TestCollectLogsSmallRemainderDoesNotDropNextFileLine(t *testing.T) {
 }
 
 func TestReadLogFileMaxLogLineBoundary(t *testing.T) {
+	t.Parallel()
 	base := sshFailLine("boundary-user")
 	exact := base + " " + strings.Repeat("x", maxLogLineBytes-len(base)-1)
 	if len(exact) != maxLogLineBytes {
@@ -952,6 +977,7 @@ func TestReadLogFileMaxLogLineBoundary(t *testing.T) {
 }
 
 func TestReadLogFileAccountsProbeInBytesRead(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "auth.log")
 	firstLine := sshFailLine("first")
@@ -978,6 +1004,7 @@ func TestReadLogFileAccountsProbeInBytesRead(t *testing.T) {
 }
 
 func TestCollectLogsLaterLargeFileNotStarvedByActiveFirstFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	first := filepath.Join(dir, "auth1.log")
 	second := filepath.Join(dir, "auth2.log")
@@ -1031,6 +1058,7 @@ func TestCollectLogsLaterLargeFileNotStarvedByActiveFirstFile(t *testing.T) {
 }
 
 func TestReadLogFileInitialTailAlignedAndMisaligned(t *testing.T) {
+	t.Parallel()
 	t.Run("aligned tail keeps full tail records", func(t *testing.T) {
 		dir := t.TempDir()
 		auth := filepath.Join(dir, "auth.log")
@@ -1061,6 +1089,7 @@ func TestReadLogFileInitialTailAlignedAndMisaligned(t *testing.T) {
 }
 
 func TestReadLogFileExactBudgetAndOneByteBudget(t *testing.T) {
+	t.Parallel()
 	t.Run("resumed exact-budget record is never dropped", func(t *testing.T) {
 		dir := t.TempDir()
 		auth := filepath.Join(dir, "auth.log")
@@ -1256,6 +1285,7 @@ func TestCollectLogsJournaldFairTurnWithMultipleBusyFirewallFilesAndTinyRemainde
 }
 
 func TestReadLogFileCopytruncateReprobesBoundary(t *testing.T) {
+	t.Parallel()
 	overwriteSameInode := func(t *testing.T, path, content string) {
 		t.Helper()
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -1334,6 +1364,7 @@ func TestReadLogFileCopytruncateReprobesBoundary(t *testing.T) {
 }
 
 func TestReadLogFileSearchOnlyParentDirAndSymlink(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("requires non-root Unix permissions")
 	}
@@ -1439,6 +1470,7 @@ func TestCollectLogsJournaldNotStarvedWhenReducedBudgetEmitsOneRecord(t *testing
 }
 
 func TestLoadLogCursorRejectsOversizedFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	valid := `{"files":{"/var/log/auth.log":{"inode":7,"offset":9}}}`
 	atLimit := filepath.Join(dir, "at-limit.json")

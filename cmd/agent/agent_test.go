@@ -2089,11 +2089,15 @@ func TestDaemonRetryAfterCooldownSuppressesImmediateResubmit(t *testing.T) {
 	var snapCalls atomic.Int32
 	var allowSuccess atomic.Bool
 	succeeded := make(chan struct{}, 1)
+	threeCalls := make(chan struct{})
+	var threeOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case snapshotPath:
-			snapCalls.Add(1)
+			if snapCalls.Add(1) >= 3 {
+				threeOnce.Do(func() { close(threeCalls) })
+			}
 			if !allowSuccess.Load() {
 				w.Header().Set("Retry-After", "15")
 				w.WriteHeader(http.StatusTooManyRequests)
@@ -2133,9 +2137,10 @@ func TestDaemonRetryAfterCooldownSuppressesImmediateResubmit(t *testing.T) {
 	}()
 
 	// Wait for the initial 3 attempts to finish, then confirm subsequent fast ticks are suppressed during cooldown.
-	deadline := time.Now().Add(2 * time.Second)
-	for snapCalls.Load() < 3 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-threeCalls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial snapshot attempts")
 	}
 	if got := snapCalls.Load(); got != 3 {
 		t.Fatalf("initial snapCalls = %d, want 3", got)
@@ -3242,6 +3247,7 @@ func TestRunDaemonHeartbeatsNotBlockedBySlowSnapshotAndDistinctUptime(t *testing
 
 	var hbMu sync.Mutex
 	var heartbeats []HeartbeatRequest
+	hbSeen := make(chan struct{}, 8)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -3254,6 +3260,10 @@ func TestRunDaemonHeartbeatsNotBlockedBySlowSnapshotAndDistinctUptime(t *testing
 			hbMu.Lock()
 			heartbeats = append(heartbeats, req)
 			hbMu.Unlock()
+			select {
+			case hbSeen <- struct{}{}:
+			default:
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
 		default:
@@ -3295,15 +3305,13 @@ func TestRunDaemonHeartbeatsNotBlockedBySlowSnapshotAndDistinctUptime(t *testing
 	}
 
 	// Heartbeat lane must fire repeatedly while snapshot collection is stalled.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		hbMu.Lock()
-		n := len(heartbeats)
-		hbMu.Unlock()
-		if n >= 2 {
-			break
+	for range 2 {
+		select {
+		case <-hbSeen:
+		case <-time.After(2 * time.Second):
+			stopDaemon()
+			t.Fatal("timed out waiting for heartbeats during blocked snapshot")
 		}
-		time.Sleep(15 * time.Millisecond)
 	}
 	hbMu.Lock()
 	got := append([]HeartbeatRequest(nil), heartbeats...)
@@ -3684,8 +3692,13 @@ func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 
 		var collectCount atomic.Int32
 		var port8080 atomic.Bool
+		collect5 := make(chan struct{})
+		var collect5Once sync.Once
 		collectFactsFn = func(ctx context.Context, cfg config.AgentConfig, mode string, sensor *ebpf.Sensor) models.SnapshotFacts {
 			n := collectCount.Add(1)
+			if n >= 5 {
+				collect5Once.Do(func() { close(collect5) })
+			}
 			ports := []models.ListeningSocket{{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 22}}
 			if port8080.Load() {
 				ports = append(ports, models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080})
@@ -3698,11 +3711,16 @@ func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 		}
 
 		var uploads atomic.Int32
+		uploadCh := make(chan int32, 64)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
 			case snapshotPath:
-				uploads.Add(1)
+				n := uploads.Add(1)
+				select {
+				case uploadCh <- n:
+				default:
+				}
 				_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_1", PostureScore: 100})
 			case "/api/v1/ingest/heartbeat":
 				_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
@@ -3727,9 +3745,24 @@ func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 			done <- runDaemonWithClient(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}))
 		}()
 
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && collectCount.Load() < 5 {
-			time.Sleep(10 * time.Millisecond)
+		waitUploads := func(want int32) bool {
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			for uploads.Load() < want {
+				select {
+				case <-uploadCh:
+				case <-timer.C:
+					return false
+				}
+			}
+			return true
+		}
+		select {
+		case <-collect5:
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-done
+			t.Fatalf("timed out waiting for 5 collects, got %d", collectCount.Load())
 		}
 		// Startup full scan + first fast baseline = 2 uploads; subsequent unchanged fast ticks must be suppressed.
 		if got := uploads.Load(); got != 2 {
@@ -3739,11 +3772,7 @@ func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 		}
 
 		port8080.Store(true)
-		deadline = time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && uploads.Load() < 3 {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if uploads.Load() < 3 {
+		if !waitUploads(3) {
 			cancel()
 			<-done
 			t.Fatalf("fact change did not trigger immediate upload: uploads=%d", uploads.Load())
@@ -3751,9 +3780,10 @@ func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 
 		// Wait past unchangedSnapshotCeiling to verify periodic refresh still uploads.
 		beforeCeiling := uploads.Load()
-		deadline = time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && uploads.Load() <= beforeCeiling {
-			time.Sleep(15 * time.Millisecond)
+		if !waitUploads(beforeCeiling + 1) {
+			cancel()
+			<-done
+			t.Fatalf("ceiling did not trigger periodic refresh: uploads remained %d", beforeCeiling)
 		}
 		cancel()
 		<-done
@@ -5008,6 +5038,7 @@ func TestRuntimeShipperPreservesRetryAfterAcrossDispatchTimeout(t *testing.T) {
 }
 
 func TestRuntimeBackoff(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	var b runtimeBackoff
 	if b.active(now) {
@@ -5226,8 +5257,12 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 		runtimeFinalDrainTimeout = 100 * time.Millisecond
 		runtimeDispatchMaxAttempts = 1
 		var requests atomic.Int32
+		firstRequest := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := requests.Add(1)
+			if n == 1 {
+				close(firstRequest)
+			}
 			if _, ok := decodeRuntimeBatchForTest(t, r); !ok {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -5250,9 +5285,10 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
 		}()
 		sensor.Enqueue(models.RuntimeEvent{ID: "rte_fail", Severity: models.SeverityCritical, PID: 1, Comm: "a"})
-		deadline := time.Now().Add(time.Second)
-		for requests.Load() < 1 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
+		select {
+		case <-firstRequest:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for first urgent request")
 		}
 		if requests.Load() != 1 {
 			t.Fatalf("requests = %d, want 1", requests.Load())

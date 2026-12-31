@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -1644,12 +1645,13 @@ func scrubValue(v reflect.Value, redactAll bool) {
 		}
 	case reflect.Struct:
 		t := v.Type()
+		mask := scrubSensitiveFieldMask(t)
 		for i := 0; i < v.NumField(); i++ {
 			f := v.Field(i)
 			if !f.CanSet() {
 				continue
 			}
-			fieldRedact := redactAll || isScrubSensitiveKey(t.Field(i).Name)
+			fieldRedact := redactAll || mask[i]
 			scrubValue(f, fieldRedact)
 		}
 	case reflect.String:
@@ -1734,10 +1736,11 @@ func scrubDeepMode(v reflect.Value, redactAll bool) reflect.Value {
 		out := reflect.New(v.Type()).Elem()
 		out.Set(v)
 		t := v.Type()
+		mask := scrubSensitiveFieldMask(t)
 		for i := 0; i < out.NumField(); i++ {
 			f := out.Field(i)
 			if f.CanSet() {
-				fieldRedact := redactAll || isScrubSensitiveKey(t.Field(i).Name)
+				fieldRedact := redactAll || mask[i]
 				f.Set(scrubDeepMode(f, fieldRedact))
 			}
 		}
@@ -1800,23 +1803,68 @@ var scrubSensitiveKeyTokens = map[string]struct{}{
 	"signingkey":    {},
 }
 
+var scrubSensitiveFragments = []string{"password", "passwd", "secret", "token", "apikey", "authorization", "cookie", "privatekey", "credential", "sharedkey", "accesskey", "sessionid", "signingkey"}
+
+var scrubSensitiveFieldMaskCache sync.Map
+
+func scrubSensitiveFieldMask(t reflect.Type) []bool {
+	if cached, ok := scrubSensitiveFieldMaskCache.Load(t); ok {
+		return cached.([]bool)
+	}
+	mask := make([]bool, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		mask[i] = isScrubSensitiveKey(t.Field(i).Name)
+	}
+	actual, _ := scrubSensitiveFieldMaskCache.LoadOrStore(t, mask)
+	return actual.([]bool)
+}
+
+func normalizeScrubKey(lower string) string {
+	first := strings.IndexAny(lower, "_- .")
+	if first < 0 {
+		return lower
+	}
+	var b strings.Builder
+	b.Grow(len(lower))
+	b.WriteString(lower[:first])
+	for i := first; i < len(lower); i++ {
+		switch lower[i] {
+		case '_', '-', '.', ' ':
+		default:
+			b.WriteByte(lower[i])
+		}
+	}
+	return b.String()
+}
+
+func isScrubAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
 func isScrubSensitiveKey(key string) bool {
 	lower := strings.ToLower(strings.TrimSpace(key))
 	if lower == "" {
 		return false
 	}
-	normalized := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(lower)
+	normalized := normalizeScrubKey(lower)
 	if _, ok := scrubSensitiveKeyTokens[normalized]; ok {
 		return true
 	}
-	for _, part := range strings.FieldsFunc(lower, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
-	}) {
-		if _, ok := scrubSensitiveKeyTokens[part]; ok {
-			return true
+	for i := 0; i < len(lower); {
+		for i < len(lower) && !isScrubAlnum(lower[i]) {
+			i++
+		}
+		start := i
+		for i < len(lower) && isScrubAlnum(lower[i]) {
+			i++
+		}
+		if start < i {
+			if _, ok := scrubSensitiveKeyTokens[lower[start:i]]; ok {
+				return true
+			}
 		}
 	}
-	for _, frag := range []string{"password", "passwd", "secret", "token", "apikey", "authorization", "cookie", "privatekey", "credential", "sharedkey", "accesskey", "sessionid", "signingkey"} {
+	for _, frag := range scrubSensitiveFragments {
 		if strings.Contains(normalized, frag) {
 			return true
 		}

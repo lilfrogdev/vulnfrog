@@ -32,6 +32,7 @@ func finding(id string, category models.FindingCategory, rule string, severity m
 }
 
 func TestComputeCaseKeyDeterministicAndCanonical(t *testing.T) {
+	t.Parallel()
 	target := models.CaseTarget{
 		Kind:        models.CaseKindPackage,
 		Ecosystem:   " Debian ",
@@ -111,6 +112,7 @@ func TestComputeCaseKeyDeterministicAndCanonical(t *testing.T) {
 }
 
 func TestFindingHashesDeterministic(t *testing.T) {
+	t.Parallel()
 	hash1 := ComputeFindingTargetHash(`{"kind":"package"}`)
 	hash2 := ComputeFindingTargetHash(`{"kind":"package"}`)
 	if len(hash1) != 32 || !bytes.Equal(hash1, hash2) {
@@ -134,6 +136,7 @@ func TestFindingHashesDeterministic(t *testing.T) {
 }
 
 func TestGroupHostFindingsDeterministicGroupingAndExclusions(t *testing.T) {
+	t.Parallel()
 	snap := &models.Snapshot{
 		ID: "snap_1",
 		Facts: models.SnapshotFacts{
@@ -315,6 +318,7 @@ func TestGroupHostFindingsDeterministicGroupingAndExclusions(t *testing.T) {
 }
 
 func TestGroupHostFindingsLargeInventoryAndMetadataConflicts(t *testing.T) {
+	t.Parallel()
 	digestA := "sha256:" + strings.Repeat("a", 64)
 	digestB := "sha256:" + strings.Repeat("b", 64)
 	digestC := "sha256:" + strings.Repeat("c", 64)
@@ -450,6 +454,7 @@ func TestGroupHostFindingsLargeInventoryAndMetadataConflicts(t *testing.T) {
 }
 
 func TestParseAdvisoryFixValueFastPathMatchesFallback(t *testing.T) {
+	t.Parallel()
 	item := map[string]any{
 		"advisory_id": "CVE-1", "ecosystem": "debian", "package_name": "openssl",
 		"manager": "apt", "arch": "amd64", "required_fixed_version": "3.0.0", "source_identity": "dsa",
@@ -472,6 +477,7 @@ func TestParseAdvisoryFixValueFastPathMatchesFallback(t *testing.T) {
 }
 
 func TestClassifyFindingTargetKinds(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		f     models.Finding
@@ -561,6 +567,7 @@ func TestClassifyFindingTargetKinds(t *testing.T) {
 }
 
 func TestClassifyContainerFindingsFailClosed(t *testing.T) {
+	t.Parallel()
 	snap := &models.Snapshot{Facts: models.SnapshotFacts{
 		Docker: models.DockerPosture{Containers: []models.DockerContainer{{
 			ID: "cid1", Name: "web", Image: "nginx:latest", ImageID: "sha256:" + strings.Repeat("a", 64),
@@ -655,6 +662,7 @@ func TestClassifyContainerFindingsFailClosed(t *testing.T) {
 }
 
 func TestCompareEcosystemVersionComparators(t *testing.T) {
+	t.Parallel()
 	type cmpCase struct {
 		ecosystem string
 		left      string
@@ -859,6 +867,7 @@ func TestCompareEcosystemVersionComparators(t *testing.T) {
 }
 
 func TestFreezePredicatesPackageMultiAdvisory(t *testing.T) {
+	t.Parallel()
 	f := finding("f_cve", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
 		"package": "openssl", "version": "1.0.0", "ecosystem": "debian", "fixed_version": "3.0.0",
 	})
@@ -953,6 +962,7 @@ func TestFreezePredicatesPackageMultiAdvisory(t *testing.T) {
 }
 
 func TestFreezePredicatesFamilies(t *testing.T) {
+	t.Parallel()
 	snap := &models.Snapshot{Facts: models.SnapshotFacts{
 		TLSCerts: []models.TLSCertInfo{{Source: "probe", Target: "api.example.com:443"}},
 	}}
@@ -1045,6 +1055,7 @@ func TestFreezePredicatesFamilies(t *testing.T) {
 }
 
 func TestFreezePredicatesPortAndFallback(t *testing.T) {
+	t.Parallel()
 	portFinding := finding("f_port", models.CategoryExposure, analyzer.RuleExposureSensitive, models.SeverityCritical, map[string]any{
 		"port": 5432, "protocol": "tcp", "bind_address": "0.0.0.0",
 	})
@@ -1077,6 +1088,7 @@ func TestFreezePredicatesPortAndFallback(t *testing.T) {
 }
 
 func TestMemberHashCoversCVEIdentityAndSuppression(t *testing.T) {
+	t.Parallel()
 	base := finding("f_pkg", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
 		"package": "openssl", "version": "1.0", "ecosystem": "debian", "fixed_version": "2.0",
 		"vulnerabilities": []string{"CVE-2026-0001"},
@@ -1108,6 +1120,7 @@ func TestMemberHashCoversCVEIdentityAndSuppression(t *testing.T) {
 }
 
 func TestMemberHashCoversFrozenAdvisoryInputs(t *testing.T) {
+	t.Parallel()
 	base := finding("f_pkg", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
 		"package":   "openssl",
 		"ecosystem": "debian",
@@ -1156,6 +1169,7 @@ func TestMemberHashCoversFrozenAdvisoryInputs(t *testing.T) {
 }
 
 func TestFreezePredicatesPreservesNestedAdvisoryManagerAndImage(t *testing.T) {
+	t.Parallel()
 	f := finding("f_pkg", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
 		"package":   "openssl",
 		"ecosystem": "debian",
@@ -1205,6 +1219,7 @@ func TestFreezePredicatesPreservesNestedAdvisoryManagerAndImage(t *testing.T) {
 }
 
 func TestFreezePredicatesPopulatesManagerImageAndPolicyWindow(t *testing.T) {
+	t.Parallel()
 	pkgFinding := finding("f_pkg", models.CategoryCVE, analyzer.RuleCVEPackage, models.SeverityHigh, map[string]any{
 		"package": "openssl", "ecosystem": "debian", "fixed_version": "3.0.0",
 	})
@@ -1252,6 +1267,7 @@ func TestFreezePredicatesPopulatesManagerImageAndPolicyWindow(t *testing.T) {
 }
 
 func TestImageOnlyFindingResolvesTaggedPackage(t *testing.T) {
+	t.Parallel()
 	snap := &models.Snapshot{Facts: models.SnapshotFacts{
 		Docker:            models.DockerPosture{Containers: []models.DockerContainer{{ID: "cid", Name: "web", ImageID: containerImageID()}}},
 		ContainerPackages: []models.ContainerPackageInfo{{ContainerID: "cid", Image: "alpine:3.20", Name: "openssl", Ecosystem: "alpine", Manager: "apk", Arch: "amd64"}},
@@ -1267,6 +1283,7 @@ func TestImageOnlyFindingResolvesTaggedPackage(t *testing.T) {
 }
 
 func TestParseAdvisoryFixValueJSONNumberParity(t *testing.T) {
+	t.Parallel()
 	rawEvidence := map[string]any{
 		"package":   "openssl",
 		"ecosystem": "debian",
@@ -1773,6 +1790,7 @@ func TestSnapshotIndexLazyContainerIndexes(t *testing.T) {
 }
 
 func TestParseAdvisoryFixValueRejectsNonFiniteAndCyclic(t *testing.T) {
+	t.Parallel()
 	assertRejected := func(t *testing.T, raw []any) {
 		t.Helper()
 		if got := parseAdvisoryFixValue(raw); got != nil {

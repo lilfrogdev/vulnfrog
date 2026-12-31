@@ -16,6 +16,7 @@ import (
 )
 
 func TestCollectFIMPathsHashesWithoutContents(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "passwd")
 	content := []byte("root:x:0:0:root:/root:/bin/bash\nSECRET-CONTENT-MARKER\n")
@@ -62,6 +63,7 @@ func TestCollectFIMPathsHashesWithoutContents(t *testing.T) {
 }
 
 func TestCollectFIMPathsDetectsTamperAndMode(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sshd_config")
 	if err := os.WriteFile(path, []byte("PermitRootLogin no\n"), 0o600); err != nil {
@@ -104,6 +106,7 @@ func TestCollectFIMPathsDetectsTamperAndMode(t *testing.T) {
 }
 
 func TestCollectFIMPathsMissingAndDirectory(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "does-not-exist")
 	entries, err := collectFIMPaths(context.Background(), []string{missing, dir})
@@ -125,6 +128,7 @@ func TestCollectFIMPathsMissingAndDirectory(t *testing.T) {
 }
 
 func TestCollectFIMPathsMaxSize(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "huge")
 	file, err := os.Create(path)
 	if err != nil {
@@ -154,6 +158,7 @@ func TestCollectFIMPathsMaxSize(t *testing.T) {
 }
 
 func TestCollectFIMPathsRespectsContext(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -167,6 +172,7 @@ func TestCollectFIMPathsRespectsContext(t *testing.T) {
 }
 
 func TestMergeFIMPathsCleansDedupesAndSkipsEmpty(t *testing.T) {
+	t.Parallel()
 	got := mergeFIMPaths(
 		[]string{"/etc/passwd", "/etc/hosts/"},
 		[]string{" /etc/passwd ", "", "/etc/hosts", "/tmp/custom"},
@@ -183,6 +189,7 @@ func TestMergeFIMPathsCleansDedupesAndSkipsEmpty(t *testing.T) {
 }
 
 func TestCollectFIMPathsSpecialModeBits(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "suid")
 	if err := os.WriteFile(path, []byte("x"), 0o755); err != nil {
 		t.Fatalf("write file: %v", err)
@@ -217,6 +224,7 @@ func createNonRegularTestSocket(t *testing.T, path string) {
 }
 
 func TestCollectFIMPathsNonRegularFile(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "sock")
 	createNonRegularTestSocket(t, path)
 

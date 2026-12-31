@@ -89,6 +89,7 @@ func routingFakeOutboxSnapshot(st *fakeStore) []models.DeliveryOutboxItem {
 }
 
 func TestDirectAlertRoutingFiltersBeforeCooldownAndStorm(t *testing.T) {
+	t.Parallel()
 	srv, requests := newRecorder(t)
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	tags := map[string]string{"env": "prod", "owner": "alice"}
@@ -153,6 +154,7 @@ func TestDirectAlertRoutingFiltersBeforeCooldownAndStorm(t *testing.T) {
 }
 
 func TestEnforceMinAlertSeverityFloor(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name    string
@@ -285,6 +287,7 @@ func newFailingThenRecordingServer(t *testing.T, failures int) (*httptest.Server
 }
 
 func TestMixedCategoryCaseUsesChannelEligibleFindings(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	const baseURL = "https://vulnfrog.example"
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
@@ -344,6 +347,7 @@ func TestMixedCategoryCaseUsesChannelEligibleFindings(t *testing.T) {
 }
 
 func TestDispatchCaseEscalationFiltersPerChannel(t *testing.T) {
+	t.Parallel()
 	const baseURL = "https://vulnfrog.example"
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	srv, _ := newRecorder(t)
@@ -399,6 +403,7 @@ func TestDispatchCaseEscalationFiltersPerChannel(t *testing.T) {
 }
 
 func TestDispatchHostOfflineRoutingOptions(t *testing.T) {
+	t.Parallel()
 	const baseURL = "https://vulnfrog.example"
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	srv, requests := newRecorder(t)
@@ -435,6 +440,7 @@ func TestDispatchHostOfflineRoutingOptions(t *testing.T) {
 }
 
 func TestPerChannelCooldownMinutesOverride(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	t.Run("zero disables workspace cooldown", func(t *testing.T) {
 		srv, requests := newRecorder(t)
@@ -499,6 +505,7 @@ func TestPerChannelCooldownMinutesOverride(t *testing.T) {
 }
 
 func TestWorkspaceStormPolicyPausesChannelWithSummary(t *testing.T) {
+	t.Parallel()
 	const baseURL = "https://vulnfrog.example"
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	srv, requests := newRecorder(t)
@@ -554,6 +561,7 @@ func TestWorkspaceStormPolicyPausesChannelWithSummary(t *testing.T) {
 }
 
 func TestLiveRevalidationCancelsMatchingQueuedTrigger(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	const baseURL = "https://vulnfrog.example"
 	ctx := context.Background()
@@ -947,14 +955,18 @@ func TestLiveRevalidationCancelsMatchingQueuedTrigger(t *testing.T) {
 }
 
 func TestPerTargetTimeoutBoundsSlowDelivery(t *testing.T) {
+	t.Parallel()
+	done := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
+		case <-done:
 		case <-time.After(4 * time.Second):
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(done) })
 	timeoutSec := 1
 	ch := webhookChannel("ch_slow", srv, "")
 	ch.TimeoutSeconds = &timeoutSec
@@ -971,6 +983,7 @@ func TestPerTargetTimeoutBoundsSlowDelivery(t *testing.T) {
 }
 
 func TestWebhookPayloadModeCompactAndStandard(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	secretValue := strings.Repeat("k", 32)
 	makeFinding := func() models.Finding {
@@ -1041,6 +1054,7 @@ func TestWebhookPayloadModeCompactAndStandard(t *testing.T) {
 }
 
 func TestTestChannelBypassesRoutingFilters(t *testing.T) {
+	t.Parallel()
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	srv, requests := newRecorder(t)
 	secretValue := strings.Repeat("t", 32)
@@ -1104,6 +1118,7 @@ func (routingPolicyErrorStore) GetPolicy(context.Context, string) (*models.Polic
 }
 
 func TestPolicyLookupFailurePropagates(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -1157,6 +1172,7 @@ func TestPolicyLookupFailurePropagates(t *testing.T) {
 }
 
 func TestOfflineHostRecoveryCancelsQueuedAlert(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -1235,6 +1251,7 @@ func TestOfflineHostRecoveryCancelsQueuedAlert(t *testing.T) {
 }
 
 func TestCaseTriggerRefreshesSeverityAndDescriptionFromLiveFindings(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	const baseURL = "https://vulnfrog.example"
 	ctx := context.Background()
@@ -1271,6 +1288,7 @@ func TestCaseTriggerRefreshesSeverityAndDescriptionFromLiveFindings(t *testing.T
 }
 
 func TestLegacyEscalationWithoutFindingIDsCancels(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -1311,6 +1329,7 @@ func TestLegacyEscalationWithoutFindingIDsCancels(t *testing.T) {
 }
 
 func TestFindingAlertRetryRebuildsMutableFields(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -1378,6 +1397,7 @@ func TestFindingAlertRetryRebuildsMutableFields(t *testing.T) {
 }
 
 func TestUnsendableAlertsCancelInsteadOfReportingDelivered(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -1473,6 +1493,7 @@ func TestUnsendableAlertsCancelInsteadOfReportingDelivered(t *testing.T) {
 }
 
 func TestQueuedEscalationIntersectsOriginalMembers(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -1557,6 +1578,7 @@ func TestQueuedEscalationIntersectsOriginalMembers(t *testing.T) {
 }
 
 func TestAcceptedRiskTriggerCancelsAndResolveStillDelivers(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -1622,6 +1644,7 @@ func TestAcceptedRiskTriggerCancelsAndResolveStillDelivers(t *testing.T) {
 }
 
 func TestConcurrentCaseRechecksDoNotDoubleCountStorm(t *testing.T) {
+	t.Parallel()
 	const ws = models.DefaultWorkspaceID
 	fixed := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	srv, _ := newRecorder(t)

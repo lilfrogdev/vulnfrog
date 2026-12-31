@@ -14,6 +14,7 @@ import (
 )
 
 func TestParseDeletedSharedLibs(t *testing.T) {
+	t.Parallel()
 	input := `55f0d1e2a000-55f0d1e2c000 r--p 00000000 08:01 131072 /usr/bin/bash
 7f8b7c000000-7f8b7c021000 r-xp 00000000 08:01 131075 /usr/lib/x86_64-linux-gnu/libssl.so.3 (deleted)
 7f8b7c021000-7f8b7c023000 r--p 00000000 08:01 131075 /usr/lib/x86_64-linux-gnu/libssl.so.3 (deleted)
@@ -48,6 +49,7 @@ anon_inode:dmabuf (deleted)
 }
 
 func TestParseDeletedSharedLibsEmptyAndNil(t *testing.T) {
+	t.Parallel()
 	if got := ParseDeletedSharedLibs(nil); got != nil {
 		t.Fatalf("nil reader = %#v, want nil", got)
 	}
@@ -60,6 +62,7 @@ func TestParseDeletedSharedLibsEmptyAndNil(t *testing.T) {
 }
 
 func TestParseDeletedSharedLibsLibCap(t *testing.T) {
+	t.Parallel()
 	var input strings.Builder
 	for i := range 20 {
 		fmt.Fprintf(&input, "7f00-7f01 r-xp 00000000 08:01 1 /usr/lib/lib%02d.so.1 (deleted)\n", i)
@@ -79,6 +82,7 @@ func TestParseDeletedSharedLibsLibCap(t *testing.T) {
 }
 
 func TestParseDeletedSharedLibsMapsByteCap(t *testing.T) {
+	t.Parallel()
 	var input strings.Builder
 	filler := "7f0000000000-7f0000001000 r-xp 00000000 08:01 100 /usr/lib/libfiller.so.1\n"
 	for input.Len() <= staleLibsMaxMapsBytes {
@@ -92,6 +96,7 @@ func TestParseDeletedSharedLibsMapsByteCap(t *testing.T) {
 }
 
 func TestParseDeletedSharedLibsLongLine(t *testing.T) {
+	t.Parallel()
 	input := strings.Repeat("a", staleLibsMaxLineBytes+1) + "\n" +
 		"7f00-7f01 r-xp 00000000 08:01 1 /usr/lib/libafter.so.1 (deleted)\n"
 
@@ -102,6 +107,7 @@ func TestParseDeletedSharedLibsLongLine(t *testing.T) {
 }
 
 func TestCorrelateStaleLibraries(t *testing.T) {
+	t.Parallel()
 	raw := []models.StaleLibraryProcess{
 		{PID: 200, DeletedLibs: []string{"/usr/lib/libredis.so.6"}},
 		{PID: 100, DeletedLibs: []string{"/usr/lib/libssl.so.3", "/usr/lib/libssl.so.3"}},
@@ -152,6 +158,7 @@ func TestCorrelateStaleLibraries(t *testing.T) {
 }
 
 func TestCorrelateStaleLibrariesProcessCap(t *testing.T) {
+	t.Parallel()
 	raw := make([]models.StaleLibraryProcess, 0, 100)
 	for pid := 1; pid <= 100; pid++ {
 		raw = append(raw, models.StaleLibraryProcess{
@@ -173,6 +180,7 @@ func TestCorrelateStaleLibrariesProcessCap(t *testing.T) {
 }
 
 func TestCorrelateStaleLibrariesLibCapAndEmpty(t *testing.T) {
+	t.Parallel()
 	libs := make([]string, 0, 20)
 	for i := range 20 {
 		libs = append(libs, fmt.Sprintf("/usr/lib/lib%02d.so.1", 19-i))
@@ -216,6 +224,7 @@ func writeStaleLibsProc(t *testing.T, root string, pid int, comm, maps string) {
 }
 
 func TestCollectStaleLibrariesFromProcMissingRoot(t *testing.T) {
+	t.Parallel()
 	missing := filepath.Join(t.TempDir(), "no-proc")
 	if _, err := collectStaleLibrariesFromProc(context.Background(), missing, 1, nil, nil, nil); err == nil {
 		t.Fatal("missing proc root should return an error")
@@ -223,6 +232,7 @@ func TestCollectStaleLibrariesFromProcMissingRoot(t *testing.T) {
 }
 
 func TestCollectStaleLibrariesFromProcMapsPermissionDenied(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses file permission modes")
 	}
@@ -305,6 +315,7 @@ func TestCollectStaleLibrariesFromProcMapsPermissionDenied(t *testing.T) {
 }
 
 func TestCollectStaleLibrariesFromProcKernelMapsDoNotInflateCoverage(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses file permission modes")
 	}
@@ -334,6 +345,7 @@ func TestCollectStaleLibrariesFromProcKernelMapsDoNotInflateCoverage(t *testing.
 }
 
 func TestCollectStaleLibrariesFromProcNoReadableUserSpaceMaps(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for pid := 100; pid < 103; pid++ {
 		dir := filepath.Join(root, strconv.Itoa(pid))
@@ -358,6 +370,7 @@ func TestCollectStaleLibrariesFromProcNoReadableUserSpaceMaps(t *testing.T) {
 }
 
 func TestCollectStaleLibrariesFromProcScannerError(t *testing.T) {
+	t.Parallel()
 	longLine := strings.Repeat("a", staleLibsMaxLineBytes+1) + "\n"
 
 	root := t.TempDir()
@@ -384,6 +397,7 @@ func TestCollectStaleLibrariesFromProcScannerError(t *testing.T) {
 }
 
 func TestCollectStaleLibrariesFromProcEmptyProcUnavailable(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	got, err := collectStaleLibrariesFromProc(context.Background(), root, 1, nil, nil, nil)
 	if got != nil {
@@ -395,6 +409,7 @@ func TestCollectStaleLibrariesFromProcEmptyProcUnavailable(t *testing.T) {
 }
 
 func TestCollectStaleLibrariesFromProcOversizedMapsPartial(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	line := "7f00-7f01 r-xp 00000000 08:01 1 /usr/lib/libfiller.so.1\n"
 	var maps strings.Builder
@@ -422,6 +437,7 @@ func denyMapsRead(t *testing.T, root string, pid int) {
 }
 
 func TestStaleLibsScanPIDsPrioritizesTrackedThenNumeric(t *testing.T) {
+	t.Parallel()
 	names := []string{"100", "20", "3", "2", "not-a-pid"}
 	got, capped := staleLibsScanPIDs(names, 7, []models.ProcessInfo{{PID: 100}}, []models.ListeningSocket{{PID: 30}})
 	if want := []int{100, 2, 3, 20}; !slices.Equal(got, want) {
@@ -433,6 +449,7 @@ func TestStaleLibsScanPIDsPrioritizesTrackedThenNumeric(t *testing.T) {
 }
 
 func TestCollectStaleLibrariesFromProcPrioritizesAndBounds(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	const selfPID = 42
 	const agentPID = 43
@@ -473,6 +490,7 @@ func TestCollectStaleLibrariesFromProcPrioritizesAndBounds(t *testing.T) {
 }
 
 func TestCorrelateStaleLibrariesPrioritizesListeningDaemonsUnderCap(t *testing.T) {
+	t.Parallel()
 	raw := make([]models.StaleLibraryProcess, 0, staleLibsMaxProcesses+10)
 	for pid := 100; pid < 100+staleLibsMaxProcesses+5; pid++ {
 		raw = append(raw, models.StaleLibraryProcess{

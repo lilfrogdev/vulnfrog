@@ -179,7 +179,7 @@ func TestGovernanceChainMetaTriggersAndPruneBoundary(t *testing.T) {
 func TestGovernanceChainConcurrentWritersAcrossHandles(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "gov-concurrent.db")
+	path := sqliteTestTemplate.CloneFile(t, "gov-concurrent.db")
 	const handleCount = 4
 	const perHandle = 15
 	stores := make([]*SQLiteStore, handleCount)

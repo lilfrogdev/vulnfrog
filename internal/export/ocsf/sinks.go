@@ -42,13 +42,14 @@ func redactURLError(err error) error {
 	return netutil.RedactURLError(err)
 }
 
+var sinkSensitiveKeyFragments = []string{"token", "secret", "password", "passwd", "key", "credential", "authorization", "authheader"}
+
 func isSinkSensitiveKey(key string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(key))
-	normalized = strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(normalized)
+	normalized := normalizeScrubKey(strings.ToLower(strings.TrimSpace(key)))
 	if normalized == "" {
 		return false
 	}
-	for _, frag := range []string{"token", "secret", "password", "passwd", "key", "credential", "authorization", "authheader"} {
+	for _, frag := range sinkSensitiveKeyFragments {
 		if strings.Contains(normalized, frag) {
 			return true
 		}

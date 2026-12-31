@@ -60,7 +60,29 @@ func mustSetupAdmin(t *testing.T, a *LocalAdminAuth, workspaceID, email, passwor
 	return user
 }
 
+func mustSeedAdmin(t *testing.T, a *LocalAdminAuth, workspaceID, email string) *models.User {
+	t.Helper()
+	hash, err := prehashedTestPassword()
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user := models.User{
+		ID:           id.New("usr"),
+		WorkspaceID:  workspaceID,
+		Email:        normalizeEmail(email),
+		PasswordHash: hash,
+		Role:         models.SystemRoleAdmin,
+		AuthProvider: "local",
+		CreatedAt:    a.now().UTC(),
+	}
+	if err := a.st.BootstrapInitialAdmin(context.Background(), workspaceID, user); err != nil {
+		t.Fatalf("BootstrapInitialAdmin: %v", err)
+	}
+	return &user
+}
+
 func TestSetupAdmin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _ := newTestAuth(t)
 
@@ -111,6 +133,7 @@ func TestSetupAdmin(t *testing.T) {
 }
 
 func TestLogin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _ := newTestAuth(t)
 	mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
@@ -135,9 +158,10 @@ func TestLogin(t *testing.T) {
 }
 
 func TestSessionToken(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _ := newTestAuth(t)
-	user := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	user := mustSeedAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com")
 
 	token, err := a.CreateSessionToken(*user)
 	if err != nil {
@@ -170,7 +194,7 @@ func TestSessionToken(t *testing.T) {
 	}
 
 	expiredAuth, _ := newTestAuth(t)
-	expiredUser := mustSetupAdmin(t, expiredAuth, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	expiredUser := mustSeedAdmin(t, expiredAuth, models.DefaultWorkspaceID, "admin@example.com")
 	expiredToken, err := expiredAuth.CreateSessionToken(*expiredUser)
 	if err != nil {
 		t.Fatalf("CreateSessionToken: %v", err)
@@ -182,6 +206,7 @@ func TestSessionToken(t *testing.T) {
 }
 
 func TestEmptySecretStillSigns(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a := NewLocalAdminAuth(newTestStore(t), "", false)
 	other := NewLocalAdminAuth(newTestStore(t), "", false)
@@ -197,6 +222,7 @@ func TestEmptySecretStillSigns(t *testing.T) {
 }
 
 func TestSessionCookieHelpers(t *testing.T) {
+	t.Parallel()
 	a := NewLocalAdminAuth(nil, "session-secret-key-16b", true)
 
 	rec := httptest.NewRecorder()
@@ -225,6 +251,7 @@ func TestSessionCookieHelpers(t *testing.T) {
 }
 
 func TestGenerateTokenAndHashToken(t *testing.T) {
+	t.Parallel()
 	a := NewLocalAdminAuth(nil, "session-secret-key-16b", false)
 
 	raw, hash, shortPrefix, err := a.GenerateToken("vfk")
@@ -254,6 +281,7 @@ func TestGenerateTokenAndHashToken(t *testing.T) {
 }
 
 func TestSessionTokenScopesByRole(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 
@@ -319,6 +347,7 @@ func (n *noRolesStore) ListWorkspaceRoles(context.Context, string) ([]models.Wor
 }
 
 func TestSessionTokenScopesLegacyFallback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := &noRolesStore{SQLiteStore: newTestStore(t)}
 	a := NewLocalAdminAuth(st, "test-session-secret-16b", false)
@@ -361,6 +390,7 @@ func TestSessionTokenScopesLegacyFallback(t *testing.T) {
 }
 
 func TestAPIKeys(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	ws := models.DefaultWorkspaceID
@@ -421,6 +451,7 @@ func TestAPIKeys(t *testing.T) {
 }
 
 func TestAgentTokenVerification(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	ws := models.DefaultWorkspaceID
@@ -451,11 +482,12 @@ func TestAgentTokenVerification(t *testing.T) {
 }
 
 func TestAuthenticateRequestSeparation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	ws := models.DefaultWorkspaceID
 
-	user := mustSetupAdmin(t, a, ws, "admin@example.com", "supersecret")
+	user := mustSeedAdmin(t, a, ws, "admin@example.com")
 	sessionToken, err := a.CreateSessionToken(*user)
 	if err != nil {
 		t.Fatalf("CreateSessionToken: %v", err)
@@ -509,6 +541,7 @@ func TestAuthenticateRequestSeparation(t *testing.T) {
 }
 
 func TestPasswordHashing(t *testing.T) {
+	t.Parallel()
 	hash, err := HashPassword("correct horse battery staple")
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
@@ -539,6 +572,7 @@ func TestPasswordHashing(t *testing.T) {
 }
 
 func TestPrincipalHasPermission(t *testing.T) {
+	t.Parallel()
 	manual := Principal{Scopes: []string{ScopeRead}}
 	if !manual.HasPermission(models.PermHostsRead) {
 		t.Error("read-scoped principal lacks hosts:read")
@@ -557,6 +591,7 @@ func TestPrincipalHasPermission(t *testing.T) {
 }
 
 func TestSignedValues(t *testing.T) {
+	t.Parallel()
 	a := NewLocalAdminAuth(nil, "session-secret-key-16b", true)
 	if !a.CookieSecure() {
 		t.Error("CookieSecure() = false, want true")
@@ -588,6 +623,7 @@ func TestSignedValues(t *testing.T) {
 }
 
 func TestAPIKeyPermissions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _ := newTestAuth(t)
 	ws := models.DefaultWorkspaceID
@@ -647,6 +683,7 @@ func TestAPIKeyPermissions(t *testing.T) {
 }
 
 func TestLoginCrossWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	wsB := models.Workspace{ID: "ws_b", Name: "Beta"}
@@ -789,6 +826,7 @@ func seedOAuthToken(t *testing.T, a *LocalAdminAuth, st *sqlite.SQLiteStore, tok
 }
 
 func TestOAuthTokenPinnedWorkspace(t *testing.T) {
+	t.Parallel()
 	a, st, user := setupMultiWorkspace(t)
 	ctx := context.Background()
 
@@ -867,6 +905,7 @@ func TestOAuthTokenPinnedWorkspace(t *testing.T) {
 }
 
 func TestOAuthTokenMultiWorkspace(t *testing.T) {
+	t.Parallel()
 	a, st, user := setupMultiWorkspace(t)
 	ctx := context.Background()
 
@@ -1076,6 +1115,7 @@ func seedCopiedOAuthToken(t *testing.T, a *LocalAdminAuth, st *sqlite.SQLiteStor
 }
 
 func TestValidateCaseTokenResource(t *testing.T) {
+	t.Parallel()
 	valid := []string{
 		"https://vulnfrog.example/mcp",
 		"https://hub.example.com/mcp",
@@ -1133,6 +1173,7 @@ func TestValidateCaseTokenResource(t *testing.T) {
 }
 
 func TestCanonicalMCPEndpoint(t *testing.T) {
+	t.Parallel()
 	valid := []struct {
 		raw  string
 		want string
@@ -1187,6 +1228,7 @@ func TestCanonicalMCPEndpoint(t *testing.T) {
 }
 
 func TestMintCaseWakeupMCPToken(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st, owner := setupMultiWorkspace(t)
 	wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "mint", models.WakeupDelegatorSession, owner.ID, "")
@@ -1244,6 +1286,7 @@ func TestMintCaseWakeupMCPToken(t *testing.T) {
 	}
 
 	t.Run("validation", func(t *testing.T) {
+		t.Parallel()
 		resource := "https://hub.example.com/mcp"
 		if _, _, err := a.MintCaseWakeupMCPToken(ctx, "   ", wakeup, caseID, c.Version, findingID, triggerEvent, resource, time.Minute); !errors.Is(err, ErrInvalidWorkspace) {
 			t.Fatalf("empty workspace error = %v, want ErrInvalidWorkspace", err)
@@ -1305,8 +1348,10 @@ func TestMintCaseWakeupMCPToken(t *testing.T) {
 	})
 
 	t.Run("trigger finding must be open", func(t *testing.T) {
+		t.Parallel()
 		for _, status := range []models.FindingStatus{models.FindingStatusSuppressed, models.FindingStatusResolved} {
 			t.Run(string(status), func(t *testing.T) {
+				t.Parallel()
 				a, st, owner, dbPath := setupMultiWorkspaceAtPath(t)
 				wakeup, hostID, caseID := setupWakeupCase(t, st, "ws_a", "status_"+string(status), models.WakeupDelegatorSession, owner.ID, "")
 				c, err := st.GetCase(context.Background(), "ws_a", caseID)
@@ -1362,6 +1407,7 @@ func (m *mintErrorStore) MintWakeupOAuthTokenAtomic(context.Context, store.Wakeu
 }
 
 func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const findingID = "fnd_atomic"
 	const triggerEvent = models.WakeupEventFindingOpened
@@ -1373,6 +1419,7 @@ func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
 	}
 
 	t.Run("stale updated_at", func(t *testing.T) {
+		t.Parallel()
 		a, st, ws, w, caseID := newEnv(t)
 		updated := w
 		updated.UpdatedAt = w.UpdatedAt.Add(time.Second)
@@ -1385,6 +1432,7 @@ func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
 	})
 
 	t.Run("changed url", func(t *testing.T) {
+		t.Parallel()
 		a, st, ws, w, caseID := newEnv(t)
 		updated := w
 		updated.Config = map[string]string{"url": "https://hooks.example.com/moved"}
@@ -1398,6 +1446,7 @@ func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
 	})
 
 	t.Run("deleted wakeup", func(t *testing.T) {
+		t.Parallel()
 		a, st, ws, w, caseID := newEnv(t)
 		if err := st.DeleteAgentWakeup(ctx, ws, w.ID); err != nil {
 			t.Fatalf("DeleteAgentWakeup: %v", err)
@@ -1408,6 +1457,7 @@ func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
 	})
 
 	t.Run("transient store error preserved", func(t *testing.T) {
+		t.Parallel()
 		a, st, ws, w, caseID := newEnv(t)
 		transient := errors.New("transient db failure")
 		a.st = &mintErrorStore{SQLiteStore: st, err: transient}
@@ -1422,6 +1472,7 @@ func TestMintWakeupMCPTokenAtomicFailures(t *testing.T) {
 }
 
 func TestWakeupTokenAuthentication(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st, owner := setupMultiWorkspace(t)
 	ws := "ws_a"
@@ -1556,6 +1607,7 @@ func TestWakeupTokenAuthentication(t *testing.T) {
 }
 
 func TestWakeupTokenRejectsExcessiveLifetime(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st, owner := setupMultiWorkspace(t)
 	wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "ttl", models.WakeupDelegatorSession, owner.ID, "")
@@ -1573,9 +1625,11 @@ func TestWakeupTokenRejectsExcessiveLifetime(t *testing.T) {
 }
 
 func TestWakeupTokenLiveRevalidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("deleted delegator user", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner, dbPath := setupMultiWorkspaceAtPath(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "deleted_user", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1589,6 +1643,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("revoked delegator api key", func(t *testing.T) {
+		t.Parallel()
 		a, st, _ := setupMultiWorkspace(t)
 		key, _, err := a.CreateAPIKey(ctx, "ws_a", "delegator", []string{ScopeRead, ScopeWrite}, nil)
 		if err != nil {
@@ -1608,6 +1663,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("expired delegator api key", func(t *testing.T) {
+		t.Parallel()
 		a, st, _ := setupMultiWorkspace(t)
 		base := time.Now().UTC()
 		expiresAt := base.Add(time.Minute)
@@ -1629,6 +1685,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("changed wakeup url", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "changed_url", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1646,6 +1703,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("disabled include mcp token", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "disabled", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1664,6 +1722,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("closed case", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "closed", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1686,6 +1745,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("detached case", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, hostID, caseID := setupWakeupCase(t, st, "ws_a", "detached", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1703,6 +1763,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("tampered binding hash", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "tampered", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1721,6 +1782,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("refresh credentials attached", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "refresh", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1746,6 +1808,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("ttl over max", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "longttl", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1762,6 +1825,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("revoked token", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "revoked_token", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1778,6 +1842,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("expired token", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "expired_token", models.WakeupDelegatorSession, owner.ID, "")
 		raw, expiresAt := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1790,6 +1855,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 	})
 
 	t.Run("missing or malformed binding", func(t *testing.T) {
+		t.Parallel()
 		a, st, owner := setupMultiWorkspace(t)
 		wakeup, _, caseID := setupWakeupCase(t, st, "ws_a", "malformed", models.WakeupDelegatorSession, owner.ID, "")
 		raw, _ := mintCaseWakeupToken(t, a, st, "ws_a", wakeup, caseID, "", time.Minute)
@@ -1820,6 +1886,7 @@ func TestWakeupTokenLiveRevalidation(t *testing.T) {
 }
 
 func TestAPIKeyCaseAndScanPermissions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _, _ := setupMultiWorkspace(t)
 
@@ -1883,6 +1950,7 @@ func TestAPIKeyCaseAndScanPermissions(t *testing.T) {
 }
 
 func TestApplyWakeupDelegation(t *testing.T) {
+	t.Parallel()
 	readOnly := models.ReadOnlyPermissions()
 	admin := &Principal{Kind: PrincipalUser, ID: "usr_1", WorkspaceID: "ws_a", Permissions: append([]string{models.PermAlertsWrite}, readOnly...)}
 	w := models.AgentWakeup{IncludeMCPToken: true}
@@ -1992,6 +2060,7 @@ func TestSaturatedArgonSlotsReturnBusy(t *testing.T) {
 }
 
 func TestSealValueRoundTripAndTamper(t *testing.T) {
+	t.Parallel()
 	a := NewLocalAdminAuth(nil, "test-session-secret-16b", false)
 	plaintext := []byte("oauth-state-and-pkce-verifier")
 
@@ -2034,6 +2103,7 @@ func TestSealValueRoundTripAndTamper(t *testing.T) {
 }
 
 func TestVerifyPasswordRejectsEmptyHash(t *testing.T) {
+	t.Parallel()
 	if VerifyPassword("", "") {
 		t.Fatal("empty hash verified an empty password")
 	}
@@ -2043,6 +2113,7 @@ func TestVerifyPasswordRejectsEmptyHash(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCJITProvisioning(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cases := []struct {
 		role string
@@ -2054,6 +2125,7 @@ func TestLoginOrProvisionOIDCJITProvisioning(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(strings.TrimSpace(tc.role), func(t *testing.T) {
+			t.Parallel()
 			a, st := newTestAuth(t)
 			claims := OIDCClaims{
 				Issuer:        " https://idp.example.com/ ",
@@ -2105,6 +2177,7 @@ func TestLoginOrProvisionOIDCJITProvisioning(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _ := newTestAuth(t)
 	valid := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-1", Email: "a@example.com", EmailVerified: true}
@@ -2124,6 +2197,7 @@ func TestLoginOrProvisionOIDCValidation(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCReusesIdentity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	claims := OIDCClaims{Issuer: "https://idp.example.com/", Subject: "sub-1", Email: "first@example.com", EmailVerified: true}
@@ -2153,6 +2227,7 @@ func TestLoginOrProvisionOIDCReusesIdentity(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCLinksVerifiedEmail(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	local, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "local@example.com", "supersecret", models.SystemRoleViewer)
@@ -2198,6 +2273,7 @@ func TestLoginOrProvisionOIDCLinksVerifiedEmail(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCUnverifiedEmailDoesNotLink(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	const otherWS = "ws_oidc_unverified"
@@ -2230,6 +2306,7 @@ func TestLoginOrProvisionOIDCUnverifiedEmailDoesNotLink(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCIdentityConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _ := newTestAuth(t)
 	local, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "linked@example.com", "supersecret", models.SystemRoleViewer)
@@ -2251,6 +2328,7 @@ func TestLoginOrProvisionOIDCIdentityConflict(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCPreservesLastOwner(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	owner, err := a.CreateUserWithPassword(ctx, models.DefaultWorkspaceID, "owner@example.com", "supersecret", models.SystemRoleOwner)
@@ -2290,6 +2368,7 @@ func TestLoginOrProvisionOIDCPreservesLastOwner(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCCustomRoleCannotHijackMember(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	if err := st.CreateWorkspaceRole(ctx, models.WorkspaceRole{
@@ -2330,6 +2409,7 @@ func TestLoginOrProvisionOIDCCustomRoleCannotHijackMember(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCRejectsUnknownRole(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	claims := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-role", Email: "role@example.com", EmailVerified: true}
@@ -2357,6 +2437,7 @@ func (r *reconcileErrorStore) ReconcileOIDCUser(context.Context, store.OIDCRecon
 }
 
 func TestLoginOrProvisionOIDCStoreErrorFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	a := NewLocalAdminAuth(&reconcileErrorStore{SQLiteStore: st}, "test-session-secret-16b", false)
@@ -2375,9 +2456,10 @@ func TestLoginOrProvisionOIDCStoreErrorFailsClosed(t *testing.T) {
 }
 
 func TestLoginOrProvisionOIDCOwnerNotDowngraded(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
-	owner := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "owner@example.com", "supersecret")
+	owner := mustSeedAdmin(t, a, models.DefaultWorkspaceID, "owner@example.com")
 
 	claims := OIDCClaims{Issuer: "https://idp.example.com", Subject: "sub-owner", Email: "owner@example.com", EmailVerified: true}
 	user, token, provisioned, err := a.LoginOrProvisionOIDCUser(ctx, models.DefaultWorkspaceID, claims, "viewer", true)
@@ -2401,9 +2483,10 @@ func TestLoginOrProvisionOIDCOwnerNotDowngraded(t *testing.T) {
 }
 
 func TestResolvePrincipalWorkspaceEmptyEffectivePermissionsNoLeak(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
-	user := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "multi@example.com", "supersecret")
+	user := mustSeedAdmin(t, a, models.DefaultWorkspaceID, "multi@example.com")
 	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_empty_eff", Name: "EmptyEff"}); err != nil {
 		t.Fatalf("ensure ws: %v", err)
 	}
@@ -2438,6 +2521,7 @@ func TestResolvePrincipalWorkspaceEmptyEffectivePermissionsNoLeak(t *testing.T) 
 }
 
 func TestVerifyAPIKeyTouchDebounceAndCachedAEAD(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
@@ -2484,12 +2568,13 @@ func TestVerifyAPIKeyTouchDebounceAndCachedAEAD(t *testing.T) {
 }
 
 func TestPrincipalExpiresAt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _ := newTestAuth(t)
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
 
-	user := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "exp@example.com", "supersecret")
+	user := mustSeedAdmin(t, a, models.DefaultWorkspaceID, "exp@example.com")
 	sessionToken, err := a.CreateSessionToken(*user)
 	if err != nil {
 		t.Fatalf("CreateSessionToken: %v", err)
@@ -2605,12 +2690,13 @@ func TestPrincipalExpiresAt(t *testing.T) {
 }
 
 func TestCreateSessionTokenRequiresWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	if _, err := a.CreateSessionTokenContext(ctx, models.User{ID: "usr_no_ws", Email: "a@example.com", Role: "admin"}); !errors.Is(err, ErrInvalidWorkspace) {
 		t.Fatalf("empty workspace error = %v, want ErrInvalidWorkspace", err)
 	}
-	user := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	user := mustSeedAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com")
 	sid := "ses_wrong_ws"
 	now := time.Now().UTC()
 	if err := st.CreateAuthSession(ctx, models.AuthSession{
@@ -2646,6 +2732,7 @@ func (s *rotatePasswordStore) GetUserByEmail(ctx context.Context, workspaceID, e
 }
 
 func TestLoginRejectsSessionWhenPasswordChangesDuringLogin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
@@ -2661,9 +2748,10 @@ func TestLoginRejectsSessionWhenPasswordChangesDuringLogin(t *testing.T) {
 }
 
 func TestRevokeSessionToken(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _ := newTestAuth(t)
-	mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	mustSeedAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com")
 	_, token, err := a.Login(ctx, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
 	if err != nil {
 		t.Fatalf("Login: %v", err)
@@ -2683,9 +2771,10 @@ func TestRevokeSessionToken(t *testing.T) {
 }
 
 func TestLegacySessionTokenWithoutSIDRejected(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, _ := newTestAuth(t)
-	user := mustSetupAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com", "supersecret")
+	user := mustSeedAdmin(t, a, models.DefaultWorkspaceID, "admin@example.com")
 	payload, err := json.Marshal(sessionPayload{
 		UID:   user.ID,
 		WID:   user.WorkspaceID,
@@ -2703,6 +2792,7 @@ func TestLegacySessionTokenWithoutSIDRejected(t *testing.T) {
 }
 
 func TestChangeUserPasswordRevokesUserSessions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a, st := newTestAuth(t)
 	if err := st.EnsureWorkspace(ctx, models.Workspace{ID: "ws_b", Name: "Beta"}); err != nil {

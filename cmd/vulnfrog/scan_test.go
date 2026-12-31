@@ -56,6 +56,7 @@ func scanTestArgsContainOption(args []string, option string) bool {
 }
 
 func TestValidateScanSSHOptionsInjectionRejection(t *testing.T) {
+	t.Parallel()
 	invalidTargets := []string{
 		"-oProxyCommand=id",
 		"user@-host",
@@ -171,6 +172,7 @@ func TestCmdScanFlagValidation(t *testing.T) {
 }
 
 func TestParseRemoteScanOutputSecretFreeProcesses(t *testing.T) {
+	t.Parallel()
 	raw := strings.Join([]string{
 		"===VF_FALLBACK===",
 		"===VF_SECTION:HOST===",
@@ -210,6 +212,7 @@ func TestParseRemoteScanOutputSecretFreeProcesses(t *testing.T) {
 }
 
 func TestCollectRemoteSSHAgentPresentAndZeroInstallFallback(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 
 	t.Run("agent present", func(t *testing.T) {
@@ -905,6 +908,7 @@ func TestCmdScanLinuxLocalSucceeds(t *testing.T) {
 }
 
 func TestNormalizeScanFactsUnprivilegedSSHDefaults(t *testing.T) {
+	t.Parallel()
 	const incomplete = "sshd -T unavailable"
 	t.Run("synthesized defaults cleared and report downgraded", func(t *testing.T) {
 		sshCfg := models.SSHConfig{
@@ -1105,6 +1109,7 @@ func scanTestWriteTarGzBundle(t *testing.T, path, content string) {
 }
 
 func TestLoadScanBundleRejectsUnsafeArchives(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	t.Run("path traversal", func(t *testing.T) {
@@ -1157,6 +1162,7 @@ func scanTestRiskText(risk BriefRisk) string {
 }
 
 func TestRunScanOfflineBundleJSONAndTarGz(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	jsonPath := filepath.Join(dir, "bundle.json")
 	if err := os.WriteFile(jsonPath, []byte(scanTestBundleJSON), 0o600); err != nil {
@@ -1262,6 +1268,7 @@ func (f *scanTestTimeoutOSV) QueryBatch(context.Context, []models.PackageInfo) (
 }
 
 func TestRunScanOSVTimeoutGracefulDegradation(t *testing.T) {
+	t.Parallel()
 	fake := &scanTestTimeoutOSV{}
 	factoryCalled := false
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
@@ -1328,6 +1335,7 @@ func TestRunScanOSVTimeoutGracefulDegradation(t *testing.T) {
 }
 
 func TestRunScanOfflineBundleFailureReportsIncomplete(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	jsonPath := filepath.Join(dir, "bundle.json")
 	if err := os.WriteFile(jsonPath, []byte(scanTestBundleJSON), 0o600); err != nil {
@@ -1411,6 +1419,7 @@ func scanTestFinding(id, rule string, category models.FindingCategory, severity 
 }
 
 func TestSecurityBriefSignalVsNoiseRankingAndSanitization(t *testing.T) {
+	t.Parallel()
 	facts := models.SnapshotFacts{
 		Host:      models.HostMetadata{Hostname: "rank-host"},
 		Packages:  make([]models.PackageInfo, 10),
@@ -1551,6 +1560,7 @@ func TestSecurityBriefSignalVsNoiseRankingAndSanitization(t *testing.T) {
 }
 
 func TestSecurityBriefHonestCounts(t *testing.T) {
+	t.Parallel()
 	t.Run("low and info findings counted as filtered", func(t *testing.T) {
 		facts := models.SnapshotFacts{
 			Host:     models.HostMetadata{Hostname: "filtered-host"},
@@ -1664,6 +1674,7 @@ func TestSecurityBriefHonestCounts(t *testing.T) {
 }
 
 func TestParseScanSSHFirewallPrecedenceAndFirewalldPolicy(t *testing.T) {
+	t.Parallel()
 	t.Run("active nftables beats inactive ufw", func(t *testing.T) {
 		raw := strings.Join([]string{
 			"===VF_FALLBACK===",
@@ -1747,6 +1758,7 @@ func TestParseScanSSHFirewallPrecedenceAndFirewalldPolicy(t *testing.T) {
 }
 
 func TestParseScanSSHFallbackMissingSSHConfigDoesNotInventFindings(t *testing.T) {
+	t.Parallel()
 	raw := strings.Join([]string{
 		"===VF_FALLBACK===",
 		"===VF_SECTION:HOST===",
@@ -1785,6 +1797,7 @@ func TestParseScanSSHFallbackMissingSSHConfigDoesNotInventFindings(t *testing.T)
 }
 
 func TestParseScanSSHFallbackProcessTruncationMarksPartial(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	b.WriteString("===VF_FALLBACK===\n")
 	b.WriteString("===VF_SECTION:HOST===\n")
@@ -1816,6 +1829,7 @@ func TestParseScanSSHFallbackProcessTruncationMarksPartial(t *testing.T) {
 }
 
 func TestBuildSecurityBriefAttackPathReachability(t *testing.T) {
+	t.Parallel()
 	path := func(title string, reachability *models.ReachabilityDecision) models.AttackPath {
 		return models.AttackPath{
 			Severity: models.SeverityHigh, Score: 80, Title: title, Summary: title + " summary",
@@ -1844,6 +1858,7 @@ func TestBuildSecurityBriefAttackPathReachability(t *testing.T) {
 }
 
 func TestBuildSecurityBriefAttackPathObservedChainAndMultipleCVEs(t *testing.T) {
+	t.Parallel()
 	path := models.AttackPath{
 		Severity:    models.SeverityCritical,
 		Score:       95,
@@ -1905,6 +1920,7 @@ func TestBuildSecurityBriefAttackPathObservedChainAndMultipleCVEs(t *testing.T) 
 }
 
 func TestMissingSSHConfigClearedAcrossLocalAndAgentPaths(t *testing.T) {
+	t.Parallel()
 	baseFacts := func() models.SnapshotFacts {
 		return models.SnapshotFacts{
 			Host: models.HostMetadata{
@@ -2032,6 +2048,7 @@ func TestMissingSSHConfigClearedAcrossLocalAndAgentPaths(t *testing.T) {
 }
 
 func TestParseScanSSHFallbackByteOverflowPreservesSectionBoundaries(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, section, report string
 		limit                 int
@@ -2082,6 +2099,7 @@ func TestParseScanSSHFallbackByteOverflowPreservesSectionBoundaries(t *testing.T
 }
 
 func TestRunScanSurfacesExistingPartialCollectorReport(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	facts := models.SnapshotFacts{
 		Host: models.HostMetadata{Hostname: "partial-report-host", OS: "linux"},
@@ -2141,6 +2159,7 @@ func TestRunScanSurfacesExistingPartialCollectorReport(t *testing.T) {
 }
 
 func TestParseScanSSHFallbackDpkgQueryRawLineOverflowMarksPartial(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	b.WriteString("===VF_FALLBACK===\n")
 	b.WriteString("===VF_SECTION:HOST===\n")
@@ -2176,6 +2195,7 @@ func TestParseScanSSHFallbackDpkgQueryRawLineOverflowMarksPartial(t *testing.T) 
 }
 
 func TestRunScanRejectsExpiredCollectionAndEmptyFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("expired local collection deadline", func(t *testing.T) {
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		defer cancel()
@@ -2285,6 +2305,7 @@ func TestRunScanRejectsExpiredCollectionAndEmptyFallback(t *testing.T) {
 }
 
 func TestLoadScanBundleSkipsUnrelatedManifestJSON(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	t.Run("manifest first still selects bundle", func(t *testing.T) {
 		path := filepath.Join(dir, "manifest-first.tar.gz")
@@ -2313,9 +2334,11 @@ func TestLoadScanBundleSkipsUnrelatedManifestJSON(t *testing.T) {
 }
 
 func TestScanRound3Regressions(t *testing.T) {
+	t.Parallel()
 	fixedNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 
 	t.Run("host-only fallback and empty agent json rejected", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name string
 			raw  string
@@ -2340,6 +2363,7 @@ func TestScanRound3Regressions(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				deps := scanDeps{
 					collectSSH: func(ctx context.Context, opts scanSSHOptions) (models.SnapshotFacts, []string, error) {
 						return collectRemoteSSH(ctx, opts, func(_ context.Context, _ []string, _ int) ([]byte, string, bool, error) {
@@ -2360,6 +2384,7 @@ func TestScanRound3Regressions(t *testing.T) {
 	})
 
 	t.Run("local and agent firewall backend none does not invent fw-inactive", func(t *testing.T) {
+		t.Parallel()
 		makeNoneFacts := func() models.SnapshotFacts {
 			return models.SnapshotFacts{
 				Host:     models.HostMetadata{Hostname: "fw-none-host", OS: "linux"},
@@ -2487,6 +2512,7 @@ func TestScanRound3Regressions(t *testing.T) {
 	})
 
 	t.Run("ssh drop-in without primary sshd_config does not invent defaults", func(t *testing.T) {
+		t.Parallel()
 		raw := strings.Join([]string{
 			"===VF_FALLBACK===",
 			"===VF_SECTION:HOST===",
@@ -2523,6 +2549,7 @@ func TestScanRound3Regressions(t *testing.T) {
 	})
 
 	t.Run("standalone finding with ssh_publicly_reachable false is not counted reachable", func(t *testing.T) {
+		t.Parallel()
 		brief := BuildSecurityBrief(SecurityBriefInput{
 			Hostname: "ssh-private",
 			Mode:     "local",
@@ -2556,6 +2583,7 @@ func TestScanRound3Regressions(t *testing.T) {
 	})
 
 	t.Run("remote script disables agent process arg retention and guards sshd_config newline", func(t *testing.T) {
+		t.Parallel()
 		for _, useSudo := range []bool{false, true} {
 			script := buildRemoteScanScript(useSudo)
 			if !strings.Contains(script, "VULNFROG_RETAIN_PROCESS_ARGS=false") || !strings.Contains(script, "--retain-process-args=false") {
@@ -2587,6 +2615,7 @@ func TestScanRound3Regressions(t *testing.T) {
 	})
 
 	t.Run("remote collection deadline checked even when collectSSH returns nil error", func(t *testing.T) {
+		t.Parallel()
 		parentCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		deps := scanDeps{
@@ -2616,6 +2645,7 @@ func TestScanRound3Regressions(t *testing.T) {
 	})
 
 	t.Run("invalid manifest types or nulls do not shadow valid bundle", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		for _, tc := range []struct {
 			name     string
@@ -2625,6 +2655,7 @@ func TestScanRound3Regressions(t *testing.T) {
 			{name: "null advisories", manifest: `{"advisories":null}`},
 		} {
 			t.Run(tc.name+" followed by valid bundle", func(t *testing.T) {
+				t.Parallel()
 				p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "-")+"-valid.tar.gz")
 				scanTestWriteTarGzEntries(t, p, []scanTestTarEntry{
 					{Name: "manifest.json", Data: []byte(tc.manifest)},
@@ -2639,6 +2670,7 @@ func TestScanRound3Regressions(t *testing.T) {
 				}
 			})
 			t.Run(tc.name+" alone rejected", func(t *testing.T) {
+				t.Parallel()
 				p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "-")+"-only.tar.gz")
 				scanTestWriteTarGzEntries(t, p, []scanTestTarEntry{
 					{Name: "manifest.json", Data: []byte(tc.manifest)},
@@ -2652,6 +2684,7 @@ func TestScanRound3Regressions(t *testing.T) {
 }
 
 func TestScanGreptileRegressions(t *testing.T) {
+	t.Parallel()
 	t.Run("ssh error output sanitized of ANSI and control sequences", func(t *testing.T) {
 		opts := scanSSHOptions{Target: "ops@host", Port: 22, Timeout: 5 * time.Second}
 		_, _, err := collectRemoteSSH(context.Background(), opts, func(_ context.Context, _ []string, _ int) ([]byte, string, bool, error) {
@@ -3108,6 +3141,7 @@ func TestCmdScanReadsPolicyFileOnce(t *testing.T) {
 }
 
 func TestSecurityBriefAttackPathSixtyCVEsCappedAtThree(t *testing.T) {
+	t.Parallel()
 	nodes := []models.GraphNode{
 		{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
 		{ID: "host", Kind: models.GraphNodeHost, Label: "web-01"},
@@ -3202,6 +3236,7 @@ func TestSecurityBriefAttackPathSixtyCVEsCappedAtThree(t *testing.T) {
 }
 
 func TestSecurityBriefAttackPathDuplicateCVENodes(t *testing.T) {
+	t.Parallel()
 	nodes := []models.GraphNode{
 		{ID: "internet", Kind: models.GraphNodeInternet, Label: "Internet"},
 		{ID: "host", Kind: models.GraphNodeHost, Label: "web-01"},
@@ -3255,6 +3290,7 @@ func TestSecurityBriefAttackPathDuplicateCVENodes(t *testing.T) {
 }
 
 func TestSecurityBriefRenderedCVENonDuplication(t *testing.T) {
+	t.Parallel()
 	t.Run("single CVE attack path", func(t *testing.T) {
 		const cve = "CVE-2026-AAAA"
 		path := models.AttackPath{
@@ -3420,6 +3456,7 @@ func TestSecurityBriefRenderedCVENonDuplication(t *testing.T) {
 }
 
 func TestRunScanOfflineBundleLowSeverityKEVNotFiltered(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	bundlePath := filepath.Join(dir, "kev-low.json")
 	bundleJSON := `{
@@ -3504,6 +3541,7 @@ func TestRunScanOfflineBundleLowSeverityKEVNotFiltered(t *testing.T) {
 }
 
 func TestRunScanOfflineBundleEnrichmentLowersPostureScore(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeBundle := func(name, kev, epss string) string {
 		path := filepath.Join(dir, name)
@@ -3584,6 +3622,7 @@ func TestRunScanOfflineBundleEnrichmentLowersPostureScore(t *testing.T) {
 }
 
 func TestSecurityBriefReachableRiskDoesNotDoubleCountCoveredFindings(t *testing.T) {
+	t.Parallel()
 	covered := scanTestFinding("f-covered", analyzer.RuleCVEPackage, models.CategoryCVE, models.SeverityHigh, "Vulnerable package covered by path")
 	covered.CVEIDs = []string{"CVE-2026-3001"}
 	covered.Evidence = map[string]any{"package": "openssl", "exposed": true, "cve_ids": []string{"CVE-2026-3001"}}
@@ -3621,6 +3660,7 @@ func TestSecurityBriefReachableRiskDoesNotDoubleCountCoveredFindings(t *testing.
 }
 
 func TestSecurityBriefStandaloneLibraryLinkedUsesObservedListener(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		ruleID   string
@@ -3851,6 +3891,7 @@ func (f *scanTestPlainOSV) QueryBatch(context.Context, []models.PackageInfo) (ma
 }
 
 func TestScanBaselineAnchoredFileReadWriteSecurity(t *testing.T) {
+	t.Parallel()
 	t.Run("path validation", func(t *testing.T) {
 		invalid := []string{"", "   ", "a\x00b", "a\nb", ".", "..", "dir/", "dir/..", "dir/."}
 		for _, p := range invalid {
@@ -3976,6 +4017,7 @@ func TestScanBaselineAnchoredFileReadWriteSecurity(t *testing.T) {
 }
 
 func TestScanBaselineHostIdentityAndSSHProvenance(t *testing.T) {
+	t.Parallel()
 	if got := normalizeAndHashMachineID("0123456789abcdef0123456789abcdef"); !isLowerHexSHA256(got) || strings.Contains(got, "0123456789") {
 		t.Fatalf("machine id hash = %q", got)
 	}
@@ -4102,6 +4144,7 @@ func TestScanBaselineHostIdentityAndSSHProvenance(t *testing.T) {
 }
 
 func TestScanBaselineAdvisoryFailureMapping(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	facts := scanTestBaselineFacts(now, "adv-map-host")
 	pkg := models.PackageInfo{Name: "openssl", Version: "3.0.2", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
@@ -4157,6 +4200,7 @@ func TestScanBaselineAdvisoryFailureMapping(t *testing.T) {
 func scanTestBoolPtr(v bool) *bool { return &v }
 
 func TestScanBaselineStrictParsingAndStructure(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	hostPkg := models.PackageInfo{Name: "openssl", Version: "3.0.2", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
 	containerPkg := models.ContainerPackageInfo{ContainerID: "c1", ContainerName: "web", Image: "alpine:3.20", Name: "busybox", Version: "1.36", Arch: "x86_64", Ecosystem: "Alpine:v3.20", Manager: "apk"}
@@ -4420,6 +4464,7 @@ func TestScanBaselineStrictParsingAndStructure(t *testing.T) {
 }
 
 func TestScanBaselineComparisonFailClosed(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	facts := scanTestBaselineFacts(now, "compare-host")
 	base := scanTestBuildBaseline(t, now, facts, nil, []string{"osv"}, true, nil, scanTestAdvisoryEval(true, []string{"osv"}))
@@ -4586,6 +4631,7 @@ func cloneCollectorCoverage(in map[string]models.ScanBaselineCollector) map[stri
 }
 
 func TestScanBaselineRunScanWriteOverwriteAndSecretFree(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "baseline.json")
@@ -4763,6 +4809,7 @@ func TestScanBaselineRunScanWriteOverwriteAndSecretFree(t *testing.T) {
 }
 
 func TestScanBaselineCategorizationAndEdgeCases(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	hostPkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
 	vulnBase := analyzer.Vulnerability{ID: "GHSA-base-0001", Summary: "base advisory", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-0001"}}
@@ -5047,6 +5094,7 @@ func scanTestBundleAdvisory(id, affectedName, version string, eco string) models
 }
 
 func TestScanBaselineBundleComparabilityAndAmendedRanges(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	pkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
 	unrelated := func(id string) models.TriageAdvisory {
@@ -5210,6 +5258,7 @@ func TestScanBaselineBundleComparabilityAndAmendedRanges(t *testing.T) {
 }
 
 func TestBuildTopImpactPlanAndBriefRendering(t *testing.T) {
+	t.Parallel()
 	if plan := BuildTopImpactPlan(nil, nil); plan != nil {
 		t.Fatalf("empty paths plan = %+v, want nil", plan)
 	}
@@ -5391,6 +5440,7 @@ func TestBuildTopImpactPlanAndBriefRendering(t *testing.T) {
 }
 
 func TestScanBaselineRecorderLosslessFallback(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	pkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
 	bundle := scanTestParseBundle(t, now, scanTestBundleAdvisory("CVE-2026-5001", "openssl", "9.9.9", "Ubuntu:24.04"))
@@ -5476,6 +5526,7 @@ func TestScanBaselineRecorderLosslessFallback(t *testing.T) {
 }
 
 func TestScanBaselineCLIFlagValidationAndHardReadErrors(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	facts := scanTestBaselineFacts(now, "cli-baseline-host")
 	makeDeps := func() scanDeps {
@@ -5536,6 +5587,7 @@ func TestScanBaselineCLIFlagValidationAndHardReadErrors(t *testing.T) {
 }
 
 func TestScanBaselineRequiredCollectorRecomputation(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	makeFacts := func(at time.Time) models.SnapshotFacts {
 		f := scanTestBaselineFacts(at, "collector-recompute-host")
@@ -5563,6 +5615,7 @@ func TestScanBaselineRequiredCollectorRecomputation(t *testing.T) {
 }
 
 func TestScanBaselineOverwriteRejectsCollectorCoverageRegression(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "baseline.json")
@@ -5603,6 +5656,7 @@ func TestScanBaselineOverwriteRejectsCollectorCoverageRegression(t *testing.T) {
 }
 
 func TestScanBaselineOverwriteRejectsInvalidBundleHistory(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	pkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
 	bundle := scanTestParseBundle(t, now.Add(-time.Hour),
@@ -5661,6 +5715,7 @@ func TestScanBaselineOverwriteRejectsInvalidBundleHistory(t *testing.T) {
 }
 
 func TestScanBaselineMalformedNestedArraysAndCorpusMetadata(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	pkg := models.PackageInfo{Name: "openssl", Version: "1.0", Arch: "amd64", Ecosystem: "Ubuntu:24.04", Manager: "dpkg"}
 	vuln := analyzer.Vulnerability{ID: "CVE-2026-9001", Summary: "nested advisory", Severity: models.SeverityHigh, Aliases: []string{"CVE-2026-9001", "GHSA-9001"}}
@@ -5779,6 +5834,7 @@ func TestScanBaselineMalformedNestedArraysAndCorpusMetadata(t *testing.T) {
 }
 
 func TestScanBaselineFirewallDefaultAllowNotDeterioration(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	makeFacts := func(at time.Time, defaultInbound string) models.SnapshotFacts {
 		f := scanTestBaselineFacts(at, "firewall-host")
@@ -5802,6 +5858,7 @@ func TestScanBaselineFirewallDefaultAllowNotDeterioration(t *testing.T) {
 }
 
 func TestScanBaselineToxicDockerRequiresContainerPortOwnership(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	c1 := models.DockerContainer{ID: "c1", Name: "web", Image: "nginx", State: "running", Privileged: true}
 	c2 := models.DockerContainer{ID: "c2", Name: "other", Image: "redis", State: "running"}
@@ -5836,6 +5893,7 @@ func TestScanBaselineToxicDockerRequiresContainerPortOwnership(t *testing.T) {
 }
 
 func TestScanBaselineEffectiveEcosystemAndCaseKeyRegressions(t *testing.T) {
+	t.Parallel()
 	now := scanTestBaselineTime()
 	bundle2204 := scanTestParseBundle(t, now.Add(-time.Hour),
 		scanTestBundleAdvisory("CVE-2026-2204", "openssl", "3.0.2-0ubuntu1", "Ubuntu:22.04"))

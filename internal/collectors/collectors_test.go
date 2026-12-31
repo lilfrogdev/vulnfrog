@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -83,6 +84,7 @@ func BenchmarkParseDeletedSharedLibs(b *testing.B) {
 }
 
 func TestParseOSRelease(t *testing.T) {
+	t.Parallel()
 	content := `PRETTY_NAME="Ubuntu 24.04.1 LTS"
 NAME="Ubuntu"
 VERSION_ID="24.04"
@@ -102,6 +104,7 @@ HOME_URL="https://www.ubuntu.com/"
 }
 
 func TestParseProcUptime(t *testing.T) {
+	t.Parallel()
 	if got := ParseProcUptime("123456.78 987654.32\n"); got != 123456 {
 		t.Fatalf("uptime = %d, want 123456", got)
 	}
@@ -111,6 +114,7 @@ func TestParseProcUptime(t *testing.T) {
 }
 
 func TestIsPublicBind(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		addr   string
 		public bool
@@ -144,6 +148,7 @@ func TestIsPublicBind(t *testing.T) {
 }
 
 func TestParseSSOutput(t *testing.T) {
+	t.Parallel()
 	output := `Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
 tcp   LISTEN 0      4096   127.0.0.53%lo:53   0.0.0.0:*
 tcp   LISTEN 0      128    0.0.0.0:22          0.0.0.0:*
@@ -195,6 +200,7 @@ tcp   LISTEN 0      128    0.0.0.0:22          0.0.0.0:*
 }
 
 func TestParseProcNet(t *testing.T) {
+	t.Parallel()
 	tcp4 := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 25236 1
    1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 25237 1
@@ -237,6 +243,7 @@ func TestParseProcNet(t *testing.T) {
 }
 
 func TestParseProcNetInodeEnrichment(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	pidDir := filepath.Join(root, "4321")
 	if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
@@ -263,6 +270,7 @@ func TestParseProcNetInodeEnrichment(t *testing.T) {
 }
 
 func TestEnrichSocketsFromProcNumericOrderAndCanceledContext(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for _, pid := range []string{"10", "2"} {
 		pidDir := filepath.Join(root, pid)
@@ -304,6 +312,7 @@ func TestEnrichSocketsFromProcNumericOrderAndCanceledContext(t *testing.T) {
 }
 
 func TestParseSSOutputPreservesDistinctOwnersSameBinding(t *testing.T) {
+	t.Parallel()
 	tailscaled := `udp   UNCONN 0      0      0.0.0.0:41641       0.0.0.0:*    users:(("tailscaled",pid=100,fd=3))`
 	nc := `udp   UNCONN 0      0      0.0.0.0:41641       0.0.0.0:*    users:(("nc",pid=200,fd=4))`
 	for _, lines := range [][]string{{tailscaled, nc}, {nc, tailscaled}} {
@@ -322,6 +331,7 @@ func TestParseSSOutputPreservesDistinctOwnersSameBinding(t *testing.T) {
 }
 
 func TestProcNetEnrichDedupePreservesDistinctOwnersSameBinding(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for _, tc := range []struct {
 		pid   int
@@ -366,6 +376,7 @@ func TestProcNetEnrichDedupePreservesDistinctOwnersSameBinding(t *testing.T) {
 }
 
 func TestProcNetEnrichDedupePreservesUnresolvedSibling(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for pid := 1; pid <= 520; pid++ {
 		if err := os.MkdirAll(filepath.Join(root, fmt.Sprintf("%d", pid)), 0o755); err != nil {
@@ -415,6 +426,7 @@ func TestProcNetEnrichDedupePreservesUnresolvedSibling(t *testing.T) {
 }
 
 func TestProcNetDedupePreservesUnresolvedSiblingsAbsentMatchingInodes(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	pidDir := filepath.Join(root, "4321")
 	if err := os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755); err != nil {
@@ -457,6 +469,7 @@ func TestProcNetDedupePreservesUnresolvedSiblingsAbsentMatchingInodes(t *testing
 }
 
 func TestParseSSOutputPreservesAttributedAndUnresolvedSibling(t *testing.T) {
+	t.Parallel()
 	tailscaled := `udp   UNCONN 0      0      0.0.0.0:41641       0.0.0.0:*    users:(("tailscaled",pid=100,fd=3))`
 	unresolved := `udp   UNCONN 0      0      0.0.0.0:41641       0.0.0.0:*`
 	for _, lines := range [][]string{{tailscaled, unresolved}, {unresolved, tailscaled}} {
@@ -475,6 +488,7 @@ func TestParseSSOutputPreservesAttributedAndUnresolvedSibling(t *testing.T) {
 }
 
 func TestDedupeSocketsDistinctPIDsAfterNoPIDUpgrade(t *testing.T) {
+	t.Parallel()
 	sockets := []models.ListeningSocket{
 		{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "app", PID: 0, Public: true},
 		{Protocol: "udp", BindAddress: "0.0.0.0", Port: 41641, Process: "app", PID: 100, Public: true},
@@ -491,6 +505,7 @@ func TestDedupeSocketsDistinctPIDsAfterNoPIDUpgrade(t *testing.T) {
 }
 
 func TestEnrichSocketsFromProcFindsLowNumericFDUnderCap(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	pidDir := filepath.Join(root, "4321")
 	fdDir := filepath.Join(pidDir, "fd")
@@ -520,6 +535,7 @@ func TestEnrichSocketsFromProcFindsLowNumericFDUnderCap(t *testing.T) {
 }
 
 func TestCorrelateSocketsWithProcessesPreservesExistingAttribution(t *testing.T) {
+	t.Parallel()
 	procs := []models.ProcessInfo{{PID: 200, Comm: "tailscaled"}}
 	services := []models.ServiceInfo{{Unit: "tailscaled.service", PID: 999}}
 	sockets := []models.ListeningSocket{
@@ -536,6 +552,7 @@ func TestCorrelateSocketsWithProcessesPreservesExistingAttribution(t *testing.T)
 }
 
 func TestCorrelateSocketsWithProcesses(t *testing.T) {
+	t.Parallel()
 	procs := []models.ProcessInfo{
 		{PID: 300, Comm: "tailscaled"},
 		{PID: 200, Comm: "tailscaled"},
@@ -567,6 +584,7 @@ func TestCorrelateSocketsWithProcesses(t *testing.T) {
 }
 
 func TestEnrichSocketsFromProcFindsDaemonBeyond512PIDs(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for pid := 1; pid <= 520; pid++ {
 		if err := os.MkdirAll(filepath.Join(root, fmt.Sprintf("%d", pid)), 0o755); err != nil {
@@ -593,6 +611,7 @@ func TestEnrichSocketsFromProcFindsDaemonBeyond512PIDs(t *testing.T) {
 }
 
 func TestEnrichSocketsFromProcDoesNotMisattributeSiblingListener(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for pid := 1; pid <= 520; pid++ {
 		if err := os.MkdirAll(filepath.Join(root, fmt.Sprintf("%d", pid)), 0o755); err != nil {
@@ -628,6 +647,7 @@ func TestEnrichSocketsFromProcDoesNotMisattributeSiblingListener(t *testing.T) {
 }
 
 func TestCorrelateSocketsWithDocker(t *testing.T) {
+	t.Parallel()
 	sockets := []models.ListeningSocket{
 		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Public: true},
 		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 22, Public: true},
@@ -679,6 +699,7 @@ func TestCorrelateSocketsWithDocker(t *testing.T) {
 }
 
 func TestCorrelateSocketsWithDockerBindAddress(t *testing.T) {
+	t.Parallel()
 	sockets := []models.ListeningSocket{
 		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080, Public: true},
 		{Protocol: "tcp", BindAddress: "127.0.0.1", Port: 8081},
@@ -732,6 +753,7 @@ func TestCorrelateSocketsWithDockerBindAddress(t *testing.T) {
 }
 
 func TestCorrelateSocketsWithDockerHostNetworkName(t *testing.T) {
+	t.Parallel()
 	sockets := []models.ListeningSocket{
 		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9100, Process: "nginx", Public: true},
 		{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 9200, Process: "web", Public: true},
@@ -760,6 +782,7 @@ func TestCorrelateSocketsWithDockerHostNetworkName(t *testing.T) {
 }
 
 func TestCorrelateSocketsWithDockerFamilyAndExplicitNamePrecedence(t *testing.T) {
+	t.Parallel()
 	v4 := models.DockerContainer{
 		ID: "v4container111", Name: "web-v4", State: "running",
 		Ports: []models.DockerPortBinding{{HostIP: "0.0.0.0", HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}},
@@ -808,6 +831,7 @@ func TestCorrelateSocketsWithDockerFamilyAndExplicitNamePrecedence(t *testing.T)
 }
 
 func TestParseUFWStatus(t *testing.T) {
+	t.Parallel()
 	active := `Status: active
 Logging: on (low)
 Default: deny (incoming), allow (outgoing), disabled (routed)
@@ -880,6 +904,7 @@ To                         Action      From
 }
 
 func TestParseUFWStatusApplicationProfiles(t *testing.T) {
+	t.Parallel()
 	output := `Status: active
 Default: deny (incoming), allow (outgoing), disabled (routed)
 
@@ -915,6 +940,7 @@ OpenSSH (v6)               ALLOW IN    Anywhere (v6)
 }
 
 func TestParseNftRuleset(t *testing.T) {
+	t.Parallel()
 	output := `table inet filter {
 	chain input {
 		type filter hook input priority filter; policy drop;
@@ -959,6 +985,7 @@ func TestParseNftRuleset(t *testing.T) {
 }
 
 func TestParseIPTablesSave(t *testing.T) {
+	t.Parallel()
 	output := `-P INPUT DROP
 -P FORWARD DROP
 -P OUTPUT ACCEPT
@@ -992,6 +1019,7 @@ func TestParseIPTablesSave(t *testing.T) {
 }
 
 func TestParseSSHConfig(t *testing.T) {
+	t.Parallel()
 	main := `/etc/ssh/sshd_config`
 	dropIn := `/etc/ssh/sshd_config.d/50-cloud-init.conf`
 	files := map[string]string{
@@ -1051,6 +1079,7 @@ MaxAuthTries 3
 }
 
 func TestParseSSHConfigMatchOnly(t *testing.T) {
+	t.Parallel()
 	main := `/etc/ssh/sshd_config`
 	files := map[string]string{
 		main: `Port 2222
@@ -1065,6 +1094,7 @@ Match User backup
 }
 
 func TestParseSSHConfigIgnoresDropInsWithoutInclude(t *testing.T) {
+	t.Parallel()
 	main := `/etc/ssh/sshd_config`
 	dropIn := `/etc/ssh/sshd_config.d/50-cloud-init.conf`
 	files := map[string]string{
@@ -1101,6 +1131,7 @@ PermitRootLogin no
 }
 
 func TestParseDockerInspectJSON(t *testing.T) {
+	t.Parallel()
 	raw := []byte(`[
   {
     "Id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
@@ -1194,6 +1225,7 @@ func TestParseDockerInspectJSON(t *testing.T) {
 }
 
 func TestParseDockerInspectJSONSummaryShape(t *testing.T) {
+	t.Parallel()
 	raw := []byte(`[
   {
     "Id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
@@ -1228,6 +1260,7 @@ func TestParseDockerInspectJSONSummaryShape(t *testing.T) {
 }
 
 func TestParseDpkgQuery(t *testing.T) {
+	t.Parallel()
 	output := "bash\t5.2.15-2ubuntu1\tamd64\tinstall ok installed\n" +
 		"curl\t8.5.0-2ubuntu10.1\tamd64\tinstall ok installed\n" +
 		"old-lib\t1.0\tall\tdeinstall ok config-files\n"
@@ -1242,6 +1275,7 @@ func TestParseDpkgQuery(t *testing.T) {
 }
 
 func TestParseApkList(t *testing.T) {
+	t.Parallel()
 	output := "musl-1.2.4-r2\nca-certificates-20230506-r0\nnot a package\n"
 	packages := ParseApkList(output)
 	if len(packages) != 2 {
@@ -1256,6 +1290,7 @@ func TestParseApkList(t *testing.T) {
 }
 
 func TestParseRpmQuery(t *testing.T) {
+	t.Parallel()
 	output := "openssl\t3.0.7-24.el9\tx86_64\n"
 	packages := ParseRpmQuery(output)
 	if len(packages) != 1 {
@@ -1268,6 +1303,7 @@ func TestParseRpmQuery(t *testing.T) {
 }
 
 func TestRefinePackageEcosystems(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		distro  string
 		version string
@@ -1307,6 +1343,7 @@ func TestRefinePackageEcosystems(t *testing.T) {
 }
 
 func TestParseCertPEM(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 
 	fresh := newSelfSignedCert(t, now.Add(-time.Hour), now.Add(30*24*time.Hour), "example.test", "www.example.test")
@@ -1357,10 +1394,15 @@ func TestParseCertPEM(t *testing.T) {
 	}
 }
 
+var testParseCertRSAPublicKey = sync.OnceValues(func() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, 2048)
+})
+
 func TestParseCertPEMPublicKeyMetadata(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 
-	rsa2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	rsa2048, err := testParseCertRSAPublicKey()
 	if err != nil {
 		t.Fatalf("generate rsa-2048: %v", err)
 	}
@@ -1413,6 +1455,7 @@ func TestParseCertPEMPublicKeyMetadata(t *testing.T) {
 }
 
 func TestTLSDialAddress(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		endpoint string
 		want     string
@@ -1432,6 +1475,7 @@ func TestTLSDialAddress(t *testing.T) {
 }
 
 func TestProbeTLSEndpoint(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer server.Close()
 
@@ -1453,6 +1497,7 @@ func TestProbeTLSEndpoint(t *testing.T) {
 }
 
 func TestProbeTLSEndpointPQCMetadata(t *testing.T) {
+	t.Parallel()
 	endpoint := startTLSProbeServer(t, netutil.ServerTLSConfig())
 
 	info := ProbeTLSEndpoint(context.Background(), endpoint, time.Now().UTC())
@@ -1477,6 +1522,7 @@ func TestProbeTLSEndpointPQCMetadata(t *testing.T) {
 }
 
 func TestProbeTLSEndpointClassicalKeyExchange(t *testing.T) {
+	t.Parallel()
 	cfg := netutil.ServerTLSConfig()
 	cfg.CurvePreferences = []tls.CurveID{tls.CurveP256}
 	endpoint := startTLSProbeServer(t, cfg)
@@ -1503,6 +1549,7 @@ func startTLSProbeServer(t *testing.T, cfg *tls.Config) string {
 }
 
 func TestCollectAllNonNilSlices(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1549,6 +1596,7 @@ func TestCollectAllNonNilSlices(t *testing.T) {
 }
 
 func TestCollectFastSkipsSlowCollectors(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1575,6 +1623,7 @@ func TestCollectFastSkipsSlowCollectors(t *testing.T) {
 }
 
 func TestCollectAllRecordsCollectorReports(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1630,6 +1679,7 @@ func TestCollectAllRecordsCollectorReports(t *testing.T) {
 }
 
 func TestCollectFastMarksSlowCollectorsSkipped(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1661,6 +1711,7 @@ func TestCollectFastMarksSlowCollectorsSkipped(t *testing.T) {
 }
 
 func TestCollectPackagesAndProcessesReportUnavailable(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1692,6 +1743,7 @@ func statusOf(t *testing.T, err error) string {
 }
 
 func TestParseProcessList(t *testing.T) {
+	t.Parallel()
 	output := `  PID  PPID USER     COMMAND         COMMAND
     1     0 root     systemd         /sbin/init splash
  1024     1 root     sshd            /usr/sbin/sshd -D
@@ -1745,6 +1797,7 @@ bad line
 }
 
 func TestParseProcessListCaps(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("x", 600)
 	processes := ParseProcessList(fmt.Sprintf("1 0 root long %s\n", long))
 	if len(processes) != 1 {
@@ -1772,6 +1825,7 @@ func TestParseProcessListCaps(t *testing.T) {
 }
 
 func TestParseSystemdServices(t *testing.T) {
+	t.Parallel()
 	output := `  ssh.service                  loaded active running OpenBSD Secure Shell server
   nginx.service                loaded active running A high performance web server
   postgresql@16-main.service   loaded active running PostgreSQL Cluster 16-main
@@ -1796,6 +1850,7 @@ func TestParseSystemdServices(t *testing.T) {
 }
 
 func TestCorrelateServicesWithProcesses(t *testing.T) {
+	t.Parallel()
 	services := []models.ServiceInfo{
 		{Unit: "ssh.service", ActiveState: "active", SubState: "running"},
 		{Unit: "nginx.service", ActiveState: "active", SubState: "running"},
@@ -1833,6 +1888,7 @@ func TestCorrelateServicesWithProcesses(t *testing.T) {
 }
 
 func TestParseDpkgStatus(t *testing.T) {
+	t.Parallel()
 	raw := `Package: bash
 Status: install ok installed
 Architecture: amd64
@@ -1869,6 +1925,7 @@ Version: 1.0
 }
 
 func TestParseDpkgStatusHeldAndMalformedStanzas(t *testing.T) {
+	t.Parallel()
 	raw := `Package: heldpkg
 Status: hold ok installed
 Version: 1.2.3
@@ -1897,6 +1954,7 @@ Version: 1.0
 }
 
 func TestCollectContainerPackagesMalformedDatabaseFails(t *testing.T) {
+	t.Parallel()
 	posture := models.DockerPosture{
 		Available:  true,
 		Containers: []models.DockerContainer{{ID: "aa1122334455", Name: "api", State: "running", Image: "debian:12"}},
@@ -1914,6 +1972,7 @@ func TestCollectContainerPackagesMalformedDatabaseFails(t *testing.T) {
 }
 
 func TestParseApkInstalled(t *testing.T) {
+	t.Parallel()
 	raw := `P:musl
 V:1.2.4-r2
 A:x86_64
@@ -1940,6 +1999,7 @@ A:x86_64
 }
 
 func TestCollectContainerPackagesReportsUnavailable(t *testing.T) {
+	t.Parallel()
 	packages, err := CollectContainerPackages(context.Background(), models.DockerPosture{}, "")
 	if got := statusOf(t, err); got != models.CollectorStatusUnavailable {
 		t.Fatalf("status = %q, want %q", got, models.CollectorStatusUnavailable)
@@ -1961,6 +2021,7 @@ func TestCollectContainerPackagesReportsUnavailable(t *testing.T) {
 }
 
 func TestCollectDockerPreservesPartialContainers(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "vf-dk-*")
 	if err != nil {
 		t.Fatalf("mkdirtemp: %v", err)
@@ -2001,6 +2062,7 @@ func TestCollectDockerPreservesPartialContainers(t *testing.T) {
 }
 
 func TestCappedBufferTruncationTrimsToStanzaBoundary(t *testing.T) {
+	t.Parallel()
 	full := "Package: a\nVersion: 1\n\nPackage: b\nVersion: 2\n"
 
 	var buf cappedBuffer
@@ -2036,6 +2098,7 @@ func TestCappedBufferTruncationTrimsToStanzaBoundary(t *testing.T) {
 }
 
 func TestTruncateRunes(t *testing.T) {
+	t.Parallel()
 	if got := truncateRunes("héllo", 2); got != "hé" {
 		t.Fatalf("truncateRunes unicode = %q, want %q", got, "hé")
 	}
@@ -2052,6 +2115,7 @@ func TestTruncateRunes(t *testing.T) {
 }
 
 func TestPackageDBFingerprint(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "status")
 	if got := PackageDBFingerprint([]string{filepath.Join(t.TempDir(), "missing")}); got != "" {
 		t.Fatalf("missing path fingerprint = %q, want empty", got)
@@ -2238,6 +2302,7 @@ func TestSafeCommandEnvStripsVulnfrogSecrets(t *testing.T) {
 }
 
 func TestRunCommandCappedCapsOutput(t *testing.T) {
+	t.Parallel()
 	script := filepath.Join(t.TempDir(), "emit.sh")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'abcdefghij'\n"), 0o755); err != nil {
 		t.Fatalf("write script: %v", err)
@@ -2282,6 +2347,7 @@ func makeSingleFileTar(t *testing.T, name, content string) []byte {
 }
 
 func TestCollectContainerPackagesArchiveAPIAndImageIDDedup(t *testing.T) {
+	t.Parallel()
 	// Unix socket path must stay short (<104 bytes on macOS).
 	sockDir, err := os.MkdirTemp("", "vf-dock-*")
 	if err != nil {
@@ -2390,6 +2456,7 @@ func TestCollectContainerPackagesArchiveAPIAndImageIDDedup(t *testing.T) {
 }
 
 func TestCollectAllTwoStageDeterministicOrder(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	facts := CollectAll(ctx, Options{
@@ -2413,6 +2480,7 @@ func TestCollectAllTwoStageDeterministicOrder(t *testing.T) {
 }
 
 func TestCryptoAssetsSkippedOrUnsupportedDoesNotCreateCollectorGap(t *testing.T) {
+	t.Parallel()
 	for _, status := range []string{models.CollectorStatusSkipped, models.CollectorStatusUnsupported} {
 		facts := models.SnapshotFacts{
 			CollectorReports: map[string]models.CollectorReport{
@@ -2431,6 +2499,7 @@ func TestCryptoAssetsSkippedOrUnsupportedDoesNotCreateCollectorGap(t *testing.T)
 }
 
 func TestCollectorTruncationStatusHelpers(t *testing.T) {
+	t.Parallel()
 	err := truncatedStatusError(models.CollectorStatusPartial, errors.New("cut short"))
 	if got := statusOf(t, err); got != models.CollectorStatusPartial {
 		t.Fatalf("status = %q, want partial", got)
@@ -2451,6 +2520,7 @@ func TestCollectorTruncationStatusHelpers(t *testing.T) {
 }
 
 func TestCollectAllReportFreshnessContract(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	facts := CollectAll(ctx, Options{CommandTimeout: time.Millisecond, EvidenceEpoch: "epoch-contract-1"})
@@ -2500,6 +2570,7 @@ func TestCollectAllReportFreshnessContract(t *testing.T) {
 }
 
 func TestCollectAllMarksTruncatedTLSReport(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for i := 0; i <= maxTLSCertFiles; i++ {
 		path := filepath.Join(dir, fmt.Sprintf("cert-%03d.pem", i))
@@ -2526,6 +2597,7 @@ func TestCollectAllMarksTruncatedTLSReport(t *testing.T) {
 }
 
 func TestCollectorReportPortsCompleteFamiliesJSONRoundTrip(t *testing.T) {
+	t.Parallel()
 	complete := true
 	report := models.CollectorReport{
 		Status:                models.CollectorStatusComplete,
@@ -2569,6 +2641,7 @@ func TestCollectorReportPortsCompleteFamiliesJSONRoundTrip(t *testing.T) {
 }
 
 func TestParseSSHConfigMetadataFields(t *testing.T) {
+	t.Parallel()
 	main := `/etc/ssh/sshd_config`
 	dropIn := `/etc/ssh/sshd_config.d/50-test.conf`
 	files := map[string]string{
@@ -2606,6 +2679,7 @@ Match User backup
 }
 
 func TestCollectSSHFromRootTracksIncludesAndUnreadable(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	mainPath := filepath.Join(root, "etc", "ssh", "sshd_config")
 	if err := os.MkdirAll(filepath.Join(root, "etc", "ssh", "sshd_config.d"), 0o755); err != nil {
@@ -2653,6 +2727,7 @@ func TestCollectSSHFromRootTracksIncludesAndUnreadable(t *testing.T) {
 }
 
 func TestApplySSHDEffectiveParsesOutput(t *testing.T) {
+	t.Parallel()
 	config := ParseSSHConfig(map[string]string{defaultSSHConfigPath: "Port 22\n"}, []string{defaultSSHConfigPath})
 	applySSHDEffective(`port 2222
 permitrootlogin no
@@ -2687,6 +2762,7 @@ acceptenv LANG
 }
 
 func TestSelectContainerRuntime(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		opts        Options
 		wantRuntime string
@@ -2737,6 +2813,7 @@ func TestCollectDockerPodmanCustomSocketNoDockerCLIFallback(t *testing.T) {
 }
 
 func TestSelectContainerSocket(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		docker, podman, want string
 	}{
@@ -2754,6 +2831,7 @@ func TestSelectContainerSocket(t *testing.T) {
 }
 
 func TestDockerImageDigestProvenance(t *testing.T) {
+	t.Parallel()
 	configDigest := "sha256:" + strings.Repeat("a", 64)
 	manifestDigest := "sha256:" + strings.Repeat("b", 64)
 	raw := []byte(fmt.Sprintf(`[
@@ -2781,6 +2859,7 @@ func TestDockerImageDigestProvenance(t *testing.T) {
 }
 
 func TestCollectDockerTruncatesContainerList(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "vf-dkcap-*")
 	if err != nil {
 		t.Fatalf("mkdirtemp: %v", err)
@@ -2828,6 +2907,7 @@ func TestCollectDockerTruncatesContainerList(t *testing.T) {
 }
 
 func TestCollectPortsFromProcPartialSources(t *testing.T) {
+	t.Parallel()
 	header := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 	dir := t.TempDir()
 	for _, name := range []string{"tcp", "udp"} {
@@ -2859,6 +2939,7 @@ func TestCollectPortsFromProcPartialSources(t *testing.T) {
 }
 
 func TestCollectAllAssignsPartialTLSCerts(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	certPath := filepath.Join(dir, "cert.pem")
 	now := time.Now().UTC()
@@ -2894,6 +2975,7 @@ func TestCollectAllAssignsPartialTLSCerts(t *testing.T) {
 }
 
 func TestEffectiveTLSPaths(t *testing.T) {
+	t.Parallel()
 	yes, no := true, false
 	explicit := []string{"/etc/ssl/certs/custom.pem"}
 	cases := []struct {
@@ -2967,6 +3049,7 @@ func TestCollectAllSelectsDefaultTLSPaths(t *testing.T) {
 }
 
 func TestCollectAllNodePostureExcludesTLSAndFIM(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
 		t.Fatalf("mkdir etc: %v", err)
@@ -3004,6 +3087,7 @@ func TestCollectAllNodePostureExcludesTLSAndFIM(t *testing.T) {
 }
 
 func TestMissingPodmanSocketReportsUnavailable(t *testing.T) {
+	t.Parallel()
 	missing := filepath.Join(t.TempDir(), "podman.sock")
 	_, err := collectDockerWithRuntime(context.Background(), "podman", missing)
 	if err == nil {

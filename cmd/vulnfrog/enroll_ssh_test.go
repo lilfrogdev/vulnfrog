@@ -1263,7 +1263,7 @@ exec cp "$src" "$out"
 
 func enrollSSHWriteExecutable(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+	if err := writeExecutableFile(path, []byte(content)); err != nil {
 		t.Fatalf("write executable %s: %v", path, err)
 	}
 }
@@ -1438,6 +1438,7 @@ func TestEnrollApproveWaitAndNonWait(t *testing.T) {
 }
 
 func TestEnrollSSHWaitBoundedByDeadlineAndCancellation(t *testing.T) {
+	t.Parallel()
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))

@@ -1163,6 +1163,7 @@ func seedRetentionPruneFixture(t *testing.T) (*sqlite.SQLiteStore, logstore.LogS
 }
 
 func TestRunRetentionPruneOnceWithOptionsIndependentRetention(t *testing.T) {
+	t.Parallel()
 	t.Run("history only leaves logs and snapshots", func(t *testing.T) {
 		st, ls, svc, ctx, now := seedRetentionPruneFixture(t)
 		runRetentionPruneOnceWithOptions(ctx, st, ls, 0, 7, 0, now)
@@ -2088,6 +2089,7 @@ func TestServeRejectsNonLoopbackMetricsListenBeforeDatabase(t *testing.T) {
 }
 
 func TestMetricsListenerServesBuildInfoAndShutsDown(t *testing.T) {
+	t.Parallel()
 	if _, _, err := startMetricsServer("0.0.0.0:9091", metrics.NewRegistry()); err == nil {
 		t.Fatal("startMetricsServer accepted a non-loopback address")
 	}
@@ -2156,10 +2158,7 @@ func TestServerDBDowngradeV22(t *testing.T) {
 	}
 
 	// Seed a real v23 SQLite database with compressed snapshot, inventory blocks, and compressed evidence metadata.
-	st, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open seed db: %v", err)
-	}
+	st, dbPath := testdb.OpenFile(t, cliTestDBTemplate, "hub.db", sqlite.Open)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	host := models.Host{ID: "h_dg_cli", WorkspaceID: models.DefaultWorkspaceID, Hostname: "dg-cli-host", OS: "linux", Arch: "amd64", Status: "online"}

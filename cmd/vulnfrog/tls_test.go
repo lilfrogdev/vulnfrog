@@ -199,6 +199,7 @@ func TestNewACMEAutocertManager(t *testing.T) {
 }
 
 func TestServeWithTLSManual(t *testing.T) {
+	t.Parallel()
 	certFile, keyFile := writeTestCertificate(t)
 	addr := freeTestAddr(t)
 	cfg := config.HubConfig{
@@ -276,6 +277,7 @@ func TestServeWithTLSManual(t *testing.T) {
 }
 
 func TestACMEHTTPBindFailureRollsBack(t *testing.T) {
+	t.Parallel()
 	// Hold the HTTP-01 address so ACME setup fails after the HTTPS listener is bound.
 	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

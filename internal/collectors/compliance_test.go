@@ -12,6 +12,7 @@ import (
 )
 
 func TestCollectAllIncludesComplianceInBothModes(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -37,6 +38,7 @@ func TestCollectAllIncludesComplianceInBothModes(t *testing.T) {
 }
 
 func TestParseFIPSEnabled(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want bool
@@ -56,6 +58,7 @@ func TestParseFIPSEnabled(t *testing.T) {
 }
 
 func TestParseCryptoPolicy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want string
@@ -73,6 +76,7 @@ func TestParseCryptoPolicy(t *testing.T) {
 }
 
 func TestDetectWeakSSHCryptoFromSshdT(t *testing.T) {
+	t.Parallel()
 	output := `port 22
 ciphers aes256-ctr,3des-cbc,arcfour
 macs hmac-sha2-512,hmac-md5
@@ -92,6 +96,7 @@ hostkeyalgorithms rsa-sha2-512
 }
 
 func TestDetectWeakSSHCryptoFromConfigInclude(t *testing.T) {
+	t.Parallel()
 	files := map[string]string{
 		"/etc/ssh/sshd_config": `# weak demo
 Ciphers AES256-CTR,blowfish-cbc
@@ -112,6 +117,7 @@ KexAlgorithms curve25519-sha256,diffie-hellman-group1-sha1
 }
 
 func TestDetectWeakSSHCryptoStrongAlgorithms(t *testing.T) {
+	t.Parallel()
 	output := `ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
 macs hmac-sha2-512,hmac-sha2-256
 kexalgorithms curve25519-sha256,mlkem768x25519-sha256
@@ -122,6 +128,7 @@ kexalgorithms curve25519-sha256,mlkem768x25519-sha256
 }
 
 func TestDetectWeakSSHCryptoDeduplicates(t *testing.T) {
+	t.Parallel()
 	output := "ciphers 3des-cbc,3DES-CBC\n"
 	got := DetectWeakSSHCrypto(nil, nil, output)
 	if !reflect.DeepEqual(got, []string{"cipher:3des-cbc"}) {
@@ -130,6 +137,7 @@ func TestDetectWeakSSHCryptoDeduplicates(t *testing.T) {
 }
 
 func TestDetectWeakSSHCryptoNegatedModifiers(t *testing.T) {
+	t.Parallel()
 	files := map[string]string{
 		"/etc/ssh/sshd_config": "Ciphers -3des-cbc,-aes128-cbc,+aes256-gcm@openssh.com\nMACs -hmac-sha1\n",
 	}
@@ -139,6 +147,7 @@ func TestDetectWeakSSHCryptoNegatedModifiers(t *testing.T) {
 }
 
 func TestParseAuditdConfig(t *testing.T) {
+	t.Parallel()
 	raw := `# auditd configuration
 log_file = /var/log/audit/audit.log
 max_log_file_action = ROTATE
@@ -155,6 +164,7 @@ space_left_action = SYSLOG
 }
 
 func TestCountAuditRules(t *testing.T) {
+	t.Parallel()
 	auditctlOutput := `No rules
 -a always,exit -F arch=b64 -S execve -k exec
 -w /etc/passwd -p wa -k passwd
@@ -189,6 +199,7 @@ func TestCountAuditRules(t *testing.T) {
 }
 
 func TestParseSysctlInt(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want *int
@@ -216,6 +227,7 @@ func TestParseSysctlInt(t *testing.T) {
 func intPtr(v int) *int { return &v }
 
 func TestParseMACStatus(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		appArmor     string
@@ -245,6 +257,7 @@ func TestParseMACStatus(t *testing.T) {
 }
 
 func TestParseExtraUID0Accounts(t *testing.T) {
+	t.Parallel()
 	passwd := `root:x:0:0:root:/root:/bin/bash
 toor:x:0:0:toor:/root:/bin/sh
 alice:x:1000:1000::/home/alice:/bin/bash
@@ -262,6 +275,7 @@ malformed
 }
 
 func TestCountEmptyPasswordAccounts(t *testing.T) {
+	t.Parallel()
 	shadow := `root:$6$rootHash:19000:0:99999:7:::
 alice::19000:0:99999:7:::
 bob:*:19000:0:99999:7:::
@@ -281,6 +295,7 @@ malformed
 }
 
 func TestParseLoginDefs(t *testing.T) {
+	t.Parallel()
 	raw := `# login.defs
 PASS_MAX_DAYS 90
 PASS_MIN_LEN 12
@@ -298,6 +313,7 @@ UMASK 022
 }
 
 func TestDetectTimeSync(t *testing.T) {
+	t.Parallel()
 	services := []models.ServiceInfo{
 		{Unit: "ssh.service", ActiveState: "active"},
 		{Unit: "chronyd.service", ActiveState: "active", SubState: "running"},
@@ -319,6 +335,7 @@ func TestDetectTimeSync(t *testing.T) {
 }
 
 func TestDetectSSHKexAlgorithms(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		output  string
@@ -402,6 +419,7 @@ func TestDetectSSHKexAlgorithms(t *testing.T) {
 }
 
 func TestParseFapolicydConfig(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name           string
 		raw            string
@@ -455,6 +473,7 @@ func TestParseFapolicydConfig(t *testing.T) {
 }
 
 func TestResolveFapolicydPosture(t *testing.T) {
+	t.Parallel()
 	const conf = "permissive = 1\nintegrity = sha256\n"
 	cases := []struct {
 		name       string
@@ -482,6 +501,7 @@ func TestResolveFapolicydPosture(t *testing.T) {
 }
 
 func TestParseAutoUpdates(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		apt     string
@@ -554,6 +574,7 @@ func TestParseAutoUpdates(t *testing.T) {
 }
 
 func TestDetectSSHCryptoObservedFromSshdT(t *testing.T) {
+	t.Parallel()
 	complete := "ciphers aes256-ctr\nmacs hmac-sha2-256\nkexalgorithms curve25519-sha256\n"
 	if !detectSSHCryptoObserved(nil, nil, complete, false, nil) {
 		t.Fatal("complete sshd -T output must be observed")
@@ -576,6 +597,7 @@ func TestDetectSSHCryptoObservedFromSshdT(t *testing.T) {
 }
 
 func TestDetectSSHCryptoObservedFromConfig(t *testing.T) {
+	t.Parallel()
 	root := defaultSSHConfigPath
 	complete := map[string]string{
 		root: "Ciphers aes256-ctr\nMACs hmac-sha2-256\nKexAlgorithms curve25519-sha256\n",

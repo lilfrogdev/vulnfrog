@@ -2636,6 +2636,7 @@ func TestMCPStdioOversizedSingleOutputAndStrictFinalCorrelation(t *testing.T) {
 }
 
 func TestMCPOutputSpaceRetry(t *testing.T) {
+	t.Parallel()
 	const seed = "seed"
 	newBridge := func(t *testing.T) (*mcpStdioBridge, int) {
 		t.Helper()

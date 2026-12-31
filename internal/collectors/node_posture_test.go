@@ -24,6 +24,7 @@ func writeHostTestFile(t *testing.T, root, rel, content string) {
 }
 
 func TestCollectNodePostureReadsHostRootPackagesAndUnsupportedCollectors(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeHostTestFile(t, root, "etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n")
 	writeHostTestFile(t, root, "proc/sys/kernel/osrelease", "6.8.0-node-test\n")
@@ -122,6 +123,7 @@ func TestCollectNodePostureReadsHostRootPackagesAndUnsupportedCollectors(t *test
 }
 
 func TestCollectNodePostureNeverFallsBackToPodLocalFiles(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeHostTestFile(t, root, "etc/os-release", "ID=alpine\nVERSION_ID=\"3.20\"\n")
 	writeHostTestFile(t, root, "lib/apk/db/installed", "P:busybox\nV:1.36.1-r5\nA:x86_64\n\n")
@@ -144,6 +146,7 @@ func TestCollectNodePostureNeverFallsBackToPodLocalFiles(t *testing.T) {
 }
 
 func TestCollectNodePostureRejectsInvalidHostRoot(t *testing.T) {
+	t.Parallel()
 	for _, root := range []string{"relative/host", "/tmp/../etc", "/host/", "/bad\x00path"} {
 		facts := CollectNodePosture(context.Background(), Options{NodeName: "node-alpha", HostRoot: root})
 		host := facts.CollectorReports["host"]
@@ -161,6 +164,7 @@ func TestCollectNodePostureRejectsInvalidHostRoot(t *testing.T) {
 }
 
 func TestCollectNodePostureRejectsSymlinkEscape(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	outside := t.TempDir()
 	outsideRelease := filepath.Join(outside, "os-release")
@@ -184,6 +188,7 @@ func TestCollectNodePostureRejectsSymlinkEscape(t *testing.T) {
 }
 
 func TestCollectNodePosturePackageDatabaseModes(t *testing.T) {
+	t.Parallel()
 	t.Run("rpm reports unsupported", func(t *testing.T) {
 		root := t.TempDir()
 		writeHostTestFile(t, root, "etc/os-release", "ID=rocky\nVERSION_ID=\"9.4\"\n")
@@ -261,6 +266,7 @@ func TestCollectNodePosturePackageDatabaseModes(t *testing.T) {
 }
 
 func TestCollectNodePostureHeldAndMalformedPackageDatabases(t *testing.T) {
+	t.Parallel()
 	t.Run("held package accepted", func(t *testing.T) {
 		root := t.TempDir()
 		writeHostTestFile(t, root, "etc/os-release", "ID=debian\nVERSION_ID=\"12\"\n")
@@ -305,6 +311,7 @@ func TestCollectNodePostureHeldAndMalformedPackageDatabases(t *testing.T) {
 }
 
 func TestCollectNodePostureDefaultsModeToFull(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeHostTestFile(t, root, "etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n")
 	facts := CollectNodePosture(context.Background(), Options{NodeName: "node-default", HostRoot: root})
@@ -326,6 +333,7 @@ func TestCollectNodePostureDefaultsModeToFull(t *testing.T) {
 }
 
 func TestCollectNodePostureRequiresNodeName(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeHostTestFile(t, root, "etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n")
 	writeHostTestFile(t, root, "var/lib/dpkg/status", "Package: openssl\nStatus: install ok installed\nVersion: 3.0\n\n")
@@ -346,6 +354,7 @@ func TestCollectNodePostureRequiresNodeName(t *testing.T) {
 }
 
 func TestCollectNodePostureRejectsRootHostRootAndAlias(t *testing.T) {
+	t.Parallel()
 	alias := filepath.Join(t.TempDir(), "root-alias")
 	if err := os.Symlink("/", alias); err != nil {
 		t.Fatalf("symlink root: %v", err)
@@ -365,6 +374,7 @@ func TestCollectNodePostureRejectsRootHostRootAndAlias(t *testing.T) {
 }
 
 func TestCollectNodePosturePackageBounds(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeHostTestFile(t, root, "etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n")
 	var raw strings.Builder
@@ -401,6 +411,7 @@ func TestCollectNodePosturePackageBounds(t *testing.T) {
 }
 
 func TestCollectNodePostureStreamsBoundedPackagesAndValidatesLateStanzas(t *testing.T) {
+	t.Parallel()
 	t.Run("dpkg late malformed after count cap", func(t *testing.T) {
 		root := t.TempDir()
 		writeHostTestFile(t, root, "etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n")
@@ -464,6 +475,7 @@ func TestCollectNodePostureStreamsBoundedPackagesAndValidatesLateStanzas(t *test
 }
 
 func TestCollectNodePostureRuntimeSensorAndUnsupportedCollectors(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	writeHostTestFile(t, root, "etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n")
 	sensor := &models.RuntimeSensorStatus{Enabled: false, Active: false, Reason: "not installed"}

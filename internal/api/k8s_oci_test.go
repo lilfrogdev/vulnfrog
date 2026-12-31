@@ -112,6 +112,7 @@ func postRoute(t *testing.T, s *Server, target, token string, body []byte) *http
 }
 
 func TestK8sOCIRoutesRBAC(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer:            analyzer.New(nil),
 		Triage:              offlineTriage(),
@@ -159,6 +160,7 @@ func TestK8sOCIRoutesRBAC(t *testing.T) {
 }
 
 func TestK8sSnapshotToGraphInputSemantics(t *testing.T) {
+	t.Parallel()
 	falseVal := false
 	trueVal := true
 	snap := k8s.ClusterSnapshot{
@@ -260,6 +262,7 @@ func TestK8sSnapshotToGraphInputSemantics(t *testing.T) {
 }
 
 func TestK8sEvaluateEndToEnd(t *testing.T) {
+	t.Parallel()
 	mock := &k8sOCIMockOSV{}
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer:            analyzer.New(nil),
@@ -376,6 +379,7 @@ func TestK8sEvaluateEndToEnd(t *testing.T) {
 func boolPointer(v bool) *bool { return &v }
 
 func TestK8sEvaluateJSONBoundsAndAggregateLimits(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer: analyzer.New(nil),
 		Triage:   offlineTriage(),
@@ -420,6 +424,7 @@ func TestK8sEvaluateJSONBoundsAndAggregateLimits(t *testing.T) {
 }
 
 func TestK8sEvaluateRejectsOversizedIdentifiersAndAllowsLargeAuditLog(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer: analyzer.New(nil),
 		Triage:   offlineTriage(),
@@ -494,6 +499,7 @@ func TestK8sEvaluateRejectsOversizedIdentifiersAndAllowsLargeAuditLog(t *testing
 }
 
 func TestK8sEvaluateGraphTruncationMarksIncomplete(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer: analyzer.New(nil),
 		Triage:   offlineTriage(),
@@ -540,6 +546,7 @@ func TestK8sEvaluateGraphTruncationMarksIncomplete(t *testing.T) {
 }
 
 func TestK8sSnapshotToGraphInputClampsIdentifiersAndCancels(t *testing.T) {
+	t.Parallel()
 	huge := strings.Repeat("x", maxK8sGraphIdentifierBytes*4)
 	snap := k8s.ClusterSnapshot{
 		ClusterName:   huge,
@@ -607,6 +614,7 @@ func TestK8sSnapshotToGraphInputClampsIdentifiersAndCancels(t *testing.T) {
 }
 
 func TestOCIScanReportToGraphInputClampsIdentifiers(t *testing.T) {
+	t.Parallel()
 	huge := strings.Repeat("y", maxK8sGraphIdentifierBytes*4)
 	rep := oci.ScanReport{
 		Image: oci.ImageMetadata{Reference: huge, Digest: huge},
@@ -634,6 +642,7 @@ func TestOCIScanReportToGraphInputClampsIdentifiers(t *testing.T) {
 }
 
 func TestOCIScanReportToGraphInput(t *testing.T) {
+	t.Parallel()
 	rep := oci.ScanReport{
 		Image: oci.ImageMetadata{Reference: "ghcr.io/acme/web:1.0", Digest: "sha256:abc"},
 		Vulnerabilities: []oci.ImageVulnerability{{
@@ -675,6 +684,7 @@ func testOCIBundleBytes(t *testing.T) []byte {
 }
 
 func TestOCIScanOfflinePackagesWithVerifiedBundleAndVEX(t *testing.T) {
+	t.Parallel()
 	priv := newScanSigningKey(t)
 	bundleData := testOCIBundleBytes(t)
 	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
@@ -742,6 +752,7 @@ func TestOCIScanOfflinePackagesWithVerifiedBundleAndVEX(t *testing.T) {
 }
 
 func TestOCIScanBundleExpiryAndUnverifiedIncomplete(t *testing.T) {
+	t.Parallel()
 	bundle, err := analyzer.ParseOfflineBundle(testOCIBundleBytes(t))
 	if err != nil {
 		t.Fatalf("parse bundle: %v", err)
@@ -845,6 +856,7 @@ func hasWarningContaining(warnings []string, needle string) bool {
 }
 
 func TestOCIScanAirgapRejectsRemotePull(t *testing.T) {
+	t.Parallel()
 	mock := &k8sOCIMockOSV{}
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer:            analyzer.New(nil),
@@ -881,6 +893,7 @@ func TestOCIScanAirgapRejectsRemotePull(t *testing.T) {
 }
 
 func TestOCIScanRejectsMixedImageRefAndPackages(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer:            analyzer.New(nil),
 		Triage:              offlineTriage(),
@@ -900,6 +913,7 @@ func TestOCIScanRejectsMixedImageRefAndPackages(t *testing.T) {
 }
 
 func TestOCIScanImageDigestValidation(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer:             analyzer.New(nil),
 		Triage:               offlineTriage(),
@@ -943,6 +957,7 @@ func TestOCIScanImageDigestValidation(t *testing.T) {
 }
 
 func TestK8sEvaluateMalformedAuditReportsIncomplete(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer: analyzer.New(nil),
 		Triage:   offlineTriage(),
@@ -992,6 +1007,7 @@ func assertStreamedJSONMatches(t *testing.T, expected any, streamed []byte) {
 }
 
 func TestK8sOCIStreamingResponseEncoders(t *testing.T) {
+	t.Parallel()
 	evaluatedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	k8sResp := &K8sEvaluateResponse{
 		ClusterName:   "c1",
@@ -1090,6 +1106,7 @@ func TestK8sOCIStreamingResponseEncoders(t *testing.T) {
 }
 
 func TestOCIScanDisableOSVNetworkOverridesInjectedQuerier(t *testing.T) {
+	t.Parallel()
 	packagesReq, err := json.Marshal(OCIScanRequest{Packages: []oci.ImagePackage{{
 		Name: "openssl", Version: "1.0.0", Ecosystem: "npm", Manager: "npm",
 	}}})
@@ -1178,6 +1195,7 @@ func TestOCIScanDisableOSVNetworkOverridesInjectedQuerier(t *testing.T) {
 }
 
 func TestOCIScanJSONBoundsAndAggregateLimits(t *testing.T) {
+	t.Parallel()
 	s, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer:            analyzer.New(nil),
 		Triage:              offlineTriage(),
@@ -1217,6 +1235,7 @@ func TestOCIScanJSONBoundsAndAggregateLimits(t *testing.T) {
 }
 
 func TestRuntimePodFieldSanitizationAndEvidence(t *testing.T) {
+	t.Parallel()
 	ps, err := logstore.NewParquetStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("open parquet log store: %v", err)
@@ -1556,6 +1575,7 @@ const apiTestOCIBundleV2 = `{
 }`
 
 func TestOCIScanAirgapHubOverrideZeroPullZeroOSV(t *testing.T) {
+	t.Parallel()
 	layoutDir, image := apiTestOCINextLayout(t)
 	extractor := &apiTestOCIExtractor{}
 	hub := apiTestNewHub(t, extractor, false)
@@ -1654,6 +1674,7 @@ func TestOCIScanAirgapHubOverrideZeroPullZeroOSV(t *testing.T) {
 }
 
 func TestOCIScanReevaluateCachedChangedAdvisoryAndValidation(t *testing.T) {
+	t.Parallel()
 	layoutDir, _ := apiTestOCINextLayout(t)
 	extractor := &apiTestOCIExtractor{}
 	hub := apiTestNewHub(t, extractor, false)
@@ -1794,6 +1815,7 @@ func TestOCIScanReevaluateCachedChangedAdvisoryAndValidation(t *testing.T) {
 }
 
 func TestOCIScanHubDisabledAndCorrelation(t *testing.T) {
+	t.Parallel()
 	t.Run("hub disabled", func(t *testing.T) {
 		s, _ := newScanHandlerServerWithOptions(t, Options{Analyzer: analyzer.New(nil), Triage: offlineTriage(), DisableOSVNetwork: true})
 		p := k8sOCIAdminPrincipal()
@@ -2050,6 +2072,7 @@ func TestOCIHubScannerEnvPreloadRejectsDockerSaveAndTraversal(t *testing.T) {
 }
 
 func TestOCIScanAirgapMixedInputPrecedence(t *testing.T) {
+	t.Parallel()
 	p := k8sOCIAdminPrincipal()
 	airgapServer, _ := newScanHandlerServerWithOptions(t, Options{
 		Analyzer:   analyzer.New(nil),
@@ -2178,6 +2201,7 @@ func newOCICorrelationTestServer(t *testing.T, hub *oci.HubScanner, hosts []mode
 }
 
 func TestOCIScanWorkspaceCorrelationScansPastPreviousLimits(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	nonMatchDigest := "sha256:" + strings.Repeat("b", 64)
 	hosts := make([]models.Host, 521)
@@ -2254,6 +2278,7 @@ func TestOCIScanWorkspaceCorrelationScansPastPreviousLimits(t *testing.T) {
 }
 
 func TestOCIScanWorkspaceCorrelationMarksTruncatedScanIncomplete(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	hosts := make([]models.Host, maxOCIWorkspaceHosts+1)
 	for i := range hosts {
@@ -2302,6 +2327,7 @@ func TestOCIScanWorkspaceCorrelationMarksTruncatedScanIncomplete(t *testing.T) {
 }
 
 func TestOCIScanCombinedCorrelationPreservesWorkspaceMatchAndMarksOverCapIncomplete(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	hub, key := newOCICorrelationTestHub(t)
 	matchHost := models.Host{

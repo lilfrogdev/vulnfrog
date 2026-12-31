@@ -158,13 +158,33 @@ func cloneMap(cfg map[string]string) map[string]string {
 	return out
 }
 
+var sensitiveParamFragments = []string{"secret", "token", "password", "signature", "apikey"}
+
+func normalizeSensitiveParam(lower string) string {
+	first := strings.IndexAny(lower, "-_. ")
+	if first < 0 {
+		return lower
+	}
+	var b strings.Builder
+	b.Grow(len(lower))
+	b.WriteString(lower[:first])
+	for i := first; i < len(lower); i++ {
+		switch lower[i] {
+		case '-', '_', '.', ' ':
+		default:
+			b.WriteByte(lower[i])
+		}
+	}
+	return b.String()
+}
+
 func isSensitiveParam(key string) bool {
-	normalized := strings.NewReplacer("-", "", "_", "", ".", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(key)))
+	normalized := normalizeSensitiveParam(strings.ToLower(strings.TrimSpace(key)))
 	switch normalized {
 	case "token", "key", "secret", "apikey", "accesstoken", "sig", "signature", "password", "auth", "authorization":
 		return true
 	}
-	for _, fragment := range []string{"secret", "token", "password", "signature", "apikey"} {
+	for _, fragment := range sensitiveParamFragments {
 		if strings.Contains(normalized, fragment) {
 			return true
 		}
