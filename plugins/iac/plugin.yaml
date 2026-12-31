@@ -1,0 +1,48 @@
+api_version: vulnfrog.plugin/v1
+name: iac
+version: v0.1.0
+min_vulnfrog_version: v0.22.0
+license: Apache-2.0
+description: Airgap-native static IaC security scanner plugin for Terraform and Kubernetes/Helm YAML
+capabilities:
+  cli_commands:
+    - name: iac
+      summary: Run static IaC security scan on Terraform and Kubernetes manifests
+      usage: "vulnfrog plugin run iac -- --path <dir-or-file> [--format json|sarif] [--checks tf-aws,tf-gcp,tf-azure,k8s]"
+  scanners:
+    - name: iac-static
+      description: Airgap-native static IaC security scanner for Terraform HCL/JSON/Plan and Kubernetes/Helm YAML
+      capabilities: ["iac-terraform-aws", "iac-terraform-gcp", "iac-terraform-azure", "iac-kubernetes"]
+  mcp_tools:
+    - name: iac_scan_path
+      description: Scan a local directory or file for Terraform (HCL/JSON/Plan) and Kubernetes/Helm YAML security misconfigurations with strict path boundary enforcement
+      read_only: true
+      perm: "hosts:read"
+      input_schema:
+        type: object
+        required: ["path"]
+        properties:
+          path: {type: string, minLength: 1, maxLength: 4096}
+          root: {type: string, minLength: 1, maxLength: 4096}
+          checks: {type: array, items: {type: string}}
+          format: {type: string, enum: ["json", "sarif"]}
+        additionalProperties: false
+  mcp_resources:
+    - uri: "vulnfrog://plugins/iac/findings"
+      name: IaC Static Security Findings
+      description: Offline IaC static security scanner findings and metadata
+      mime_type: "application/json"
+      perm: "hosts:read"
+  egress_domains: []
+  allowed_env_vars: ["IAC_ALLOWED_ROOT"]
+  supports_airgap: true
+artifacts:
+  linux/amd64:
+    bin: vulnfrog-plugin-iac-linux-amd64
+    sha256: ""
+  linux/arm64:
+    bin: vulnfrog-plugin-iac-linux-arm64
+    sha256: ""
+  darwin/arm64:
+    bin: vulnfrog-plugin-iac-darwin-arm64
+    sha256: ""

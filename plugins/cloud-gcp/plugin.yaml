@@ -1,0 +1,75 @@
+api_version: vulnfrog.plugin/v1
+name: gcp
+version: v0.1.0
+min_vulnfrog_version: v0.22.0
+license: Apache-2.0
+description: Read-only GCP CSPM posture evaluator plugin for VulnFrog
+capabilities:
+  cli_commands:
+    - name: gcp
+      summary: Run read-only GCP CSPM posture evaluation
+      usage: "vulnfrog plugin run gcp -- [--snapshot file.json | --live --project PROJECT_ID] [--json]"
+  scanners:
+    - name: gcp-cspm
+      description: Read-only GCP CSPM checks across IAM, GCS, VPC Firewall, KMS, and GKE/IMDS
+      capabilities:
+        - gcp-iam
+        - gcp-gcs
+        - gcp-vpc-fw
+        - gcp-kms
+        - gcp-gke-imds
+  mcp_tools:
+    - name: gcp_scan_project
+      description: Evaluate GCP project security posture (IAM, GCS, VPC Firewall, KMS, GKE/IMDS) from an offline snapshot or read-only GCP APIs
+      read_only: true
+      perm: "hosts:read"
+      input_schema:
+        type: object
+        properties:
+          snapshot_file:
+            type: string
+          snapshot:
+            type: object
+          live:
+            type: boolean
+          project_id:
+            type: string
+          location:
+            type: string
+          checks:
+            type: array
+            items:
+              type: string
+        additionalProperties: false
+  mcp_resources:
+    - uri: "vulnfrog://plugins/gcp/posture"
+      name: GCP CSPM Posture
+      description: Read-only GCP CSPM posture summary
+      mime_type: "application/json"
+      perm: "hosts:read"
+  egress_domains:
+    - oauth2.googleapis.com
+    - www.googleapis.com
+    - cloudresourcemanager.googleapis.com
+    - iam.googleapis.com
+    - storage.googleapis.com
+    - compute.googleapis.com
+    - cloudkms.googleapis.com
+    - container.googleapis.com
+  allowed_env_vars:
+    - GOOGLE_APPLICATION_CREDENTIALS
+    - GCP_SERVICE_ACCOUNT_JSON
+    - GCP_ACCESS_TOKEN
+    - GCP_PROJECT
+    - GOOGLE_CLOUD_PROJECT
+  supports_airgap: true
+artifacts:
+  linux/amd64:
+    bin: vulnfrog-plugin-gcp-linux-amd64
+    sha256: ""
+  linux/arm64:
+    bin: vulnfrog-plugin-gcp-linux-arm64
+    sha256: ""
+  darwin/arm64:
+    bin: vulnfrog-plugin-gcp-darwin-arm64
+    sha256: ""
