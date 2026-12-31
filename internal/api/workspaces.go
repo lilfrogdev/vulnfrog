@@ -183,6 +183,9 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, p
 			if s.behavioral != nil {
 				s.behavioral.ResetWorkspace(target.ID)
 			}
+			if s.ebpfBaselines != nil {
+				s.ebpfBaselines.ResetWorkspace(target.ID)
+			}
 			if s.overseer != nil {
 				s.overseer.DeleteWorkspace(target.ID)
 			}
@@ -326,6 +329,9 @@ func (s *Server) handleMoveHost(w http.ResponseWriter, r *http.Request, p *auth.
 	if err == nil && p.WorkspaceID != target.ID {
 		if s.behavioral != nil {
 			s.behavioral.ResetHost(hostID)
+		}
+		if s.ebpfBaselines != nil {
+			s.ebpfBaselines.ResetHost(hostID)
 		}
 		if s.overseer != nil {
 			s.overseer.DeleteHost(p.WorkspaceID, hostID)

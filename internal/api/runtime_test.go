@@ -185,7 +185,7 @@ func TestRuntimeAgentIngestAndFindings(t *testing.T) {
 		"analysis_jobs", "api_keys", "auth_sessions",
 		"case_changes", "case_external_links", "case_findings", "case_proofs", "cases",
 		"decoy_integrations", "decoy_replay_nonces", "delegated_grants", "delegation_receipts",
-		"delivery_outbox", "drift_events", "enrollment_tokens",
+		"delivery_outbox", "drift_events", "ebpf_workload_baselines", "enrollment_tokens",
 		"findings", "findings_fts", "findings_fts_config", "findings_fts_data", "findings_fts_docsize", "findings_fts_idx",
 		"governance_chain", "governance_chain_dead_letters", "governance_chain_meta", "governance_prune_leases",
 		"ha_rate_limits", "ha_replay_nonces", "ha_stream_leases", "host_pairings", "host_snapshot_projections", "host_tags", "hosts",

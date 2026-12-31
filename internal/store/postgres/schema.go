@@ -11,7 +11,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
-const schemaVersion = 32
+const schemaVersion = 33
 
 const schemaDDL = `
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -1121,6 +1121,46 @@ CREATE TABLE IF NOT EXISTS governance_prune_leases (
 CREATE INDEX IF NOT EXISTS idx_governance_prune_leases_started ON governance_prune_leases(started_at_ms);
 ` + analysisLeaseTriggerDDL
 
+const ebpfBaselineDDL = `
+CREATE TABLE IF NOT EXISTS ebpf_workload_baselines (
+	id TEXT PRIMARY KEY,
+	workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+	workload_key TEXT COLLATE "C" NOT NULL,
+	container_scope TEXT NOT NULL DEFAULT 'host',
+	status TEXT NOT NULL DEFAULT 'learning' CHECK (status IN ('learning','candidate','active','frozen')),
+	observation_count BIGINT NOT NULL DEFAULT 0,
+	critical_alert_count BIGINT NOT NULL DEFAULT 0,
+	poisoned BOOLEAN NOT NULL DEFAULT FALSE,
+	poisoned_reason TEXT NOT NULL DEFAULT '',
+	processes_json TEXT NOT NULL DEFAULT '[]',
+	egress_json TEXT NOT NULL DEFAULT '[]',
+	processes_truncated BOOLEAN NOT NULL DEFAULT FALSE,
+	egress_truncated BOOLEAN NOT NULL DEFAULT FALSE,
+	first_observed_at TEXT COLLATE "C" NOT NULL,
+	last_observed_at TEXT COLLATE "C" NOT NULL,
+	last_critical_alert_at TEXT COLLATE "C",
+	promoted_at TEXT COLLATE "C",
+	promoted_by TEXT NOT NULL DEFAULT '',
+	frozen_at TEXT COLLATE "C",
+	frozen_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT COLLATE "C" NOT NULL,
+	updated_at TEXT COLLATE "C" NOT NULL,
+	UNIQUE(workspace_id, host_id, workload_key)
+);
+CREATE INDEX IF NOT EXISTS idx_ebpf_workload_baselines_ws_host ON ebpf_workload_baselines(workspace_id, host_id, status);
+CREATE INDEX IF NOT EXISTS idx_ebpf_workload_baselines_ws_status ON ebpf_workload_baselines(workspace_id, status, updated_at DESC);
+
+CREATE OR REPLACE FUNCTION clear_host_ebpf_workload_baselines() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	DELETE FROM ebpf_workload_baselines WHERE host_id = OLD.id AND workspace_id = OLD.workspace_id;
+	RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_hosts_clear_ebpf_workload_baselines ON hosts;
+CREATE TRIGGER trg_hosts_clear_ebpf_workload_baselines AFTER UPDATE OF workspace_id ON hosts
+	FOR EACH ROW WHEN (OLD.workspace_id <> NEW.workspace_id) EXECUTE FUNCTION clear_host_ebpf_workload_baselines();
+`
+
 const triggerDDL = analysisLeaseTriggerDDL + `
 CREATE OR REPLACE FUNCTION reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -1236,7 +1276,7 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 		for _, m := range []struct {
 			version int
 			ddl     string
-		}{{28, schemaDDL + triggerDDL}, {29, haDDL}, {30, delegationDDL}, {31, decoyDDL}, {32, haFencingDDL}} {
+		}{{28, schemaDDL + triggerDDL}, {29, haDDL}, {30, delegationDDL}, {31, decoyDDL}, {32, haFencingDDL}, {33, ebpfBaselineDDL}} {
 			if version >= m.version {
 				continue
 			}

@@ -375,6 +375,9 @@ func (a *cliApp) run(args []string) int {
 	case "fim":
 		return a.cmdFIM(cmdArgs, g)
 	case "runtime":
+		if len(cmdArgs) > 0 && cmdArgs[0] == "baselines" {
+			return a.cmdRuntimeBaselines(cmdArgs[1:], g)
+		}
 		return a.cmdRuntime(cmdArgs, g)
 	case "canary":
 		return a.cmdCanary(cmdArgs, g)

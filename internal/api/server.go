@@ -107,6 +107,7 @@ type Options struct {
 	ProofSigningKey         *ecdsa.PrivateKey
 	AutoCloseVerifiedCases  bool
 	Metrics                 *metrics.Registry
+	EBPFBaselineConfig      *ebpf.BaselineConfig
 }
 
 const (
@@ -135,6 +136,7 @@ type Server struct {
 	mcpHandler           http.Handler
 	webhooks             *webhooks.Dispatcher
 	behavioral           *ebpf.BehavioralEngine
+	ebpfBaselines        *service.EBPFBaselineService
 	bgCtx                context.Context
 	bgCancel             context.CancelFunc
 	bgWG                 sync.WaitGroup
@@ -359,6 +361,13 @@ func NewServer(opts Options) *Server {
 	}
 	if s.now == nil {
 		s.now = time.Now
+	}
+	if opts.Store != nil {
+		cfg := ebpf.BaselineConfig{}
+		if opts.EBPFBaselineConfig != nil {
+			cfg = *opts.EBPFBaselineConfig
+		}
+		s.ebpfBaselines = service.NewEBPFBaselineService(opts.Store, cfg)
 	}
 	if opts.OCIHubScanner != nil {
 		s.ociHubScanner = opts.OCIHubScanner
@@ -1392,6 +1401,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/decoys/events", s.handleDecoyEvent)
 	s.registerEventRoutes(mux)
 	s.registerEnterpriseWorkflowRoutes(mux)
+	s.registerEBPFBaselineRoutes(mux)
 	s.registerSCIMRoutes(mux)
 	s.registerDelegationRoutes(mux)
 
