@@ -917,6 +917,11 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 		t.Fatalf("create ring buffer map: %v", err)
 	}
 	defer rbMap.Close()
+	kdropMap, err := ebpf.NewMap(newKernelDropMapSpec())
+	if err != nil {
+		t.Fatalf("create kernel drop map: %v", err)
+	}
+	defer kdropMap.Close()
 
 	var (
 		progs []*ebpf.Program
@@ -931,8 +936,9 @@ func TestExtendedOpenatRealKernelGate(t *testing.T) {
 		}
 	}()
 	selfPID := uint32(os.Getpid())
+	gateCanaries := []string{"/tmp/vf-openat-gate-"}
 	for _, def := range probeDefsFor(true) {
-		spec := buildTracepointProgramSpecWithOptions(def.name, rbMap.FD(), def.eventType, selfPID, nil, true)
+		spec := buildTracepointProgramSpecFull(def.name, rbMap.FD(), kdropMap.FD(), def.eventType, selfPID, gateCanaries, true)
 		prog, err := ebpf.NewProgram(spec)
 		if err != nil {
 			t.Fatalf("load %s/%s: %v", def.group, def.name, err)
