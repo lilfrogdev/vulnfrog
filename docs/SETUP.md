@@ -98,7 +98,7 @@ pure-Go modules with zero external runtime dependencies.
 
 ### Kernel and capability matrix for eBPF runtime detection
 
-`vulnfrog-agent` enables the CO-RE eBPF runtime sensor by default in `v0.23.0`.
+`vulnfrog-agent` enables the CO-RE eBPF runtime sensor by default in `v0.23.1`.
 The shipped `deploy/systemd/vulnfrog-agent.service` grants `CAP_BPF` and
 `CAP_PERFMON` alongside `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`. On hosts that
 cannot run eBPF, the agent logs the reason and continues in posture-only mode;
@@ -127,7 +127,7 @@ curl -fsSL https://vulnfrog.com/install.sh | sh
 vulnfrog version
 ```
 
-GitHub fallback: `curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.0/scripts/install.sh | sh`.
+GitHub fallback: `curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.1/scripts/install.sh | sh`.
 
 `scripts/install.sh` downloads the release binary for your OS and architecture and
 verifies it against the release `SHA256SUMS` before installing to `/usr/local/bin`
@@ -137,7 +137,7 @@ and leaves any existing binary untouched.
 
 | Flag | Use |
 | --- | --- |
-| `--version v0.23.0` | Install a specific release (default: latest stable) |
+| `--version v0.23.1` | Install a specific release (default: latest stable) |
 | `--dir "$HOME/.local/bin"` | Install somewhere other than `/usr/local/bin` |
 | `--dry-run` | Resolve OS/arch and download URLs and print the install plan without downloading or writing |
 | `--verify-signature` | Verify the signature on `SHA256SUMS` with Cosign |
@@ -150,8 +150,8 @@ binaries are `vulnfrog-windows-amd64.exe` and `vulnfrog-windows-arm64.exe`.
 To pass flags or use the GitHub fallback, download the script first:
 
 ```powershell
-irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.0/scripts/install.ps1 -OutFile install.ps1
-.\install.ps1 -Version v0.23.0 -Dir "$HOME\bin" -VerifySignature -DryRun
+irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.1/scripts/install.ps1 -OutFile install.ps1
+.\install.ps1 -Version v0.23.1 -Dir "$HOME\bin" -VerifySignature -DryRun
 ```
 
 Remove `-DryRun` to install. Use `-NoPath` to leave PATH unchanged or `-Uninstall` to remove the CLI.
@@ -163,8 +163,8 @@ Choose the command for your distribution. Replace `amd64` with `arm64` on ARM64.
 The packages install `/usr/bin/vulnfrog` and `/usr/bin/vulnfrog-agent` independently.
 
 ```bash
-sudo dpkg -i vulnfrog_0.23.0_linux_amd64.deb vulnfrog-agent_0.23.0_linux_amd64.deb
-sudo rpm -Uvh vulnfrog_0.23.0_linux_amd64.rpm vulnfrog-agent_0.23.0_linux_amd64.rpm
+sudo dpkg -i vulnfrog_0.23.1_linux_amd64.deb vulnfrog-agent_0.23.1_linux_amd64.deb
+sudo rpm -Uvh vulnfrog_0.23.1_linux_amd64.rpm vulnfrog-agent_0.23.1_linux_amd64.rpm
 ```
 
 ### Ansible role and Homebrew formula
@@ -175,7 +175,7 @@ with `vulnfrog_agent_install_method: binary`), renders `/etc/vulnfrog/agent.yaml
 (`0600`), optionally enrolls the host, and starts the service only when usable
 credentials exist. `packaging/homebrew/generate-formula.sh` renders a Homebrew
 formula (`vulnfrog.rb`) from a release `SHA256SUMS` file. Neither publishes a
-hosted package repository or Homebrew tap in v0.23.0. See
+hosted package repository or Homebrew tap in v0.23.1. See
 [distribution/packaging.md](distribution/packaging.md).
 
 ### Cosign signature verification
@@ -251,7 +251,7 @@ contains the single `vulnfrog` operator binary (CLI + server).
 
 ### Helm chart (Kubernetes)
 
-The official Helm chart (`0.8.0`) is published as an OCI artifact at
+The official Helm chart (`0.8.1`) is published as an OCI artifact at
 `oci://ghcr.io/lilfrogdev/charts/vulnfrog`. It deploys a single-replica server
 StatefulSet with SQLite and Parquet storage, a restricted Linux node-posture agent
 DaemonSet from the `ghcr.io/lilfrogdev/vulnfrog-agent` image with eBPF enabled
@@ -263,7 +263,7 @@ rotation, and the eBPF profile.
 
 ```bash
 helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog \
-  --version 0.8.0 --namespace vulnfrog --values my-values.yaml
+  --version 0.8.1 --namespace vulnfrog --values my-values.yaml
 ```
 
 ### Build from source
@@ -1040,7 +1040,7 @@ Agent configuration is honored equally from `agent.yaml`, environment variables
 `--canary-path`, `--tag`, `--retain-process-args`, `--enable-logs`,
 `--enable-ebpf`, `--disable-ebpf`), and installer flags (`/install.sh`, `enroll ssh`, and
 `setup --deploy` with `--agent-*` names). Later sources win: file, then
-environment, then flags. On `v0.23.0` Linux hosts, eBPF runtime detection is
+environment, then flags. On `v0.23.1` Linux hosts, eBPF runtime detection is
 enabled by default and automatically falls back to posture-only mode when
 unsupported; set `runtime.enabled: false`, `VULNFROG_ENABLE_EBPF=false`,
 `--disable-ebpf`, or install `deploy/systemd/vulnfrog-agent-posture-only.conf`
@@ -1108,7 +1108,7 @@ for the Kubernetes node flow.
 
 ### Enable runtime detection capabilities
 
-In `v0.23.0`, eBPF runtime detection is **enabled by default**. The shipped
+In `v0.23.1`, eBPF runtime detection is **enabled by default**. The shipped
 `deploy/systemd/vulnfrog-agent.service` grants `CAP_BPF` and `CAP_PERFMON` (plus
 `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`), and the sensor runs automatically on
 Linux 5.11+ hosts with BTF (`/sys/kernel/btf/vmlinux`) or Linux 5.8+ hosts with
@@ -1192,7 +1192,7 @@ For script installs, preview the CLI upgrade before applying it:
 
 ```bash
 vulnfrog upgrade --version latest --dry-run --json
-vulnfrog upgrade --version v0.23.0 --verify-signature
+vulnfrog upgrade --version v0.23.1 --verify-signature
 sudo vulnfrog-agent upgrade --config /etc/vulnfrog/agent.yaml --restart --verify-signature
 ```
 
@@ -1270,7 +1270,7 @@ upgrade them with the agent's opt-in, verified upgrade command:
 ```bash
 sudo vulnfrog-agent upgrade --from-server --restart
 sudo vulnfrog-agent upgrade --version latest
-sudo vulnfrog-agent upgrade --version v0.23.0 --dry-run   # verify without replacing
+sudo vulnfrog-agent upgrade --version v0.23.1 --dry-run   # verify without replacing
 sudo vulnfrog-agent upgrade --download-url https://mirror.example/vulnfrog-agent
 sudo vulnfrog-agent upgrade --sha256 <64-hex-digest>      # explicit digest / pinned mirror
 sudo vulnfrog-agent upgrade --download-url http://mirror.internal/vulnfrog-agent \

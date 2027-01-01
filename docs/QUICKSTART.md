@@ -1,7 +1,7 @@
-# Vulnfrog Quickstart (`v0.23.0`)
+# Vulnfrog Quickstart (`v0.23.1`)
 
 Headless, agent-native Linux security in pure-Go binaries with zero telemetry.
-Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.23.0`).
+Canonical short URL: `https://vulnfrog.com/setup.md` (pin a release with `?ref=v0.23.1`).
 
 ## Try It in 10 Seconds
 
@@ -37,12 +37,12 @@ before deploying a server.
 
 The one-line installer above works on macOS and Linux and verifies SHA-256 plus
 Cosign when `cosign` is on `PATH`. Pin the release with `--version`, for example
-`... | sh -s -- --version v0.23.0`, or download the script and run
-`sh install.sh --version v0.23.0`:
+`... | sh -s -- --version v0.23.1`, or download the script and run
+`sh install.sh --version v0.23.1`:
 
 ```bash
 # GitHub raw fallback pinned to a release tag:
-# curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.0/scripts/install.sh | sh
+# curl -fsSL https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.1/scripts/install.sh | sh
 vulnfrog version
 ```
 
@@ -51,23 +51,23 @@ Windows (PowerShell 5.1+ / 7+, CLI only):
 ```powershell
 irm https://vulnfrog.com/install.ps1 | iex
 # GitHub raw fallback pinned to a release tag:
-# irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.0/scripts/install.ps1 | iex
+# irm https://raw.githubusercontent.com/lilfrogdev/vulnfrog/v0.23.1/scripts/install.ps1 | iex
 vulnfrog version
 ```
 
 Download the script to pin the installed binary with `-Version`, for example
-`.\install.ps1 -Version v0.23.0`.
+`.\install.ps1 -Version v0.23.1`.
 
 Native Linux packages (`.deb` / `.rpm` from [GitHub Releases](https://github.com/lilfrogdev/vulnfrog/releases), FHS `/usr/bin/...`):
 
 ```bash
 # Debian / Ubuntu (replace amd64 with arm64 on ARM64)
-sudo dpkg -i vulnfrog_0.23.0_linux_amd64.deb
-sudo dpkg -i vulnfrog-agent_0.23.0_linux_amd64.deb
+sudo dpkg -i vulnfrog_0.23.1_linux_amd64.deb
+sudo dpkg -i vulnfrog-agent_0.23.1_linux_amd64.deb
 
 # RHEL / Rocky / Alma / Fedora
-sudo rpm -Uvh vulnfrog_0.23.0_linux_amd64.rpm
-sudo rpm -Uvh vulnfrog-agent_0.23.0_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog_0.23.1_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog-agent_0.23.1_linux_amd64.rpm
 ```
 
 An Ansible role and Homebrew formula generator are documented in
@@ -150,14 +150,14 @@ docker compose up -d
 docker compose exec vulnfrog /vulnfrog server init --email ops@example.com
 ```
 
-Helm chart `0.8.0` deploys a restricted `vulnfrog-agent` DaemonSet with eBPF
+Helm chart `0.8.1` deploys a restricted `vulnfrog-agent` DaemonSet with eBPF
 enabled by default and fail-closed NetworkPolicies. Check the
 [Helm prerequisites](distribution/helm.md) before installing. For posture-only
 collection, add `--set agent.ebpf.enabled=false`.
 
 ```bash
 helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog \
-  --version 0.8.0 --namespace vulnfrog --values my-values.yaml
+  --version 0.8.1 --namespace vulnfrog --values my-values.yaml
 ```
 
 ## 4. Connect CLI and Coding Agents (MCP)
@@ -208,7 +208,7 @@ single-node SQLite `vulnfrog` Hub (`1-250` hosts); multi-replica HA PostgreSQL
 log storage. See [SETUP.md](SETUP.md#requirements) for the full sizing and
 kernel/capability tables.
 
-eBPF runtime detection is **enabled by default** in `v0.23.0` on capable Linux
+eBPF runtime detection is **enabled by default** in `v0.23.1` on capable Linux
 hosts (kernel 5.11+ with BTF and `CAP_BPF CAP_PERFMON` in
 `deploy/systemd/vulnfrog-agent.service`). On older kernels, LXC, or
 unprivileged containers the agent automatically falls back to posture-only mode.

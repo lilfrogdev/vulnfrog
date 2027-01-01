@@ -2,6 +2,18 @@
 
 All notable changes to Vulnfrog are documented in this file.
 
+## [v0.23.1] - 2026-12-31
+
+### OAuth callbacks and consent (#108)
+- Fixed a Content Security Policy (CSP) issue that blocked multi-hop HTTPS callbacks from opening native apps through schemes such as `cursor://` and `tg://`. Only consent pages and redirects with validated callbacks omit `form-action`.
+- Consent and device approval now use radio buttons on permission cards. Select a card, then click the single **Authorize** button to grant access. Both pages show a concise scope summary badge and a crisp inline vector frog mark.
+- Both OAuth discovery documents now advertise `scopes_supported` as `["read", "write", "admin"]`. Clients can still request explicit fine-grained permissions.
+
+### Upgrade Notes
+- This is a drop-in patch for `v0.23.0`. SQLite and PostgreSQL stay on schema `v34` with zero migrations.
+- Helm chart `0.8.1` sets `appVersion: "0.23.1"` and pins both server and agent images to `0.23.1`.
+- Release `security/vex.json` contains 0 statements, so no release `.openvex.json` asset is emitted.
+
 ## [v0.23.0] - 2026-12-31
 
 ### Default-On CO-RE eBPF Runtime Detection (Option 1) (#106)
