@@ -733,6 +733,18 @@ func TestCompletionScripts(t *testing.T) {
 			t.Fatalf("%s completion enroll subcommands missing ssh: %s", shell, enrollLine)
 		}
 	}
+	for cmd, wantFlags := range map[string][]string{
+		"enroll":     {"--enable-ebpf", "--disable-ebpf"},
+		"enroll ssh": {"--enable-ebpf", "--disable-ebpf"},
+		"setup":      {"--agent-enable-ebpf", "--agent-disable-ebpf"},
+	} {
+		flags := completionFlagsFor(cmd)
+		for _, want := range wantFlags {
+			if !slices.Contains(flags, want) {
+				t.Fatalf("%s completion flags missing %s: %v", cmd, want, flags)
+			}
+		}
+	}
 	if code, _, _ := h.run("completion", "powershell"); code != 2 {
 		t.Fatalf("invalid shell exit = %d, want 2", code)
 	}

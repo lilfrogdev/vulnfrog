@@ -1,4 +1,4 @@
-# Opt-in eBPF profile; see docs/distribution/helm.md for kernel and seccomp prerequisites.
+# Install the Localhost seccomp profile on every target node before using this override.
 agent:
   ebpf:
     enabled: true

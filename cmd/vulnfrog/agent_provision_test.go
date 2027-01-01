@@ -28,6 +28,36 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 )
 
+func TestAgentProvisionEBPFFlags(t *testing.T) {
+	for _, prefix := range []string{"", "agent-"} {
+		enable, disable := "--"+prefix+"enable-ebpf", "--"+prefix+"disable-ebpf"
+		for _, tc := range []struct {
+			args              []string
+			enabled, conflict bool
+		}{
+			{[]string{disable}, false, false},
+			{[]string{disable + "=false"}, true, false},
+			{[]string{enable + "=false", disable}, false, false},
+			{[]string{enable, disable}, false, true},
+			{[]string{enable + "=false", disable + "=false"}, false, true},
+		} {
+			fs := flag.NewFlagSet("provision", flag.ContinueOnError)
+			flags := bindAgentProvisionFlags(fs, prefix)
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			spec, any, err := flags.buildSpec(fs)
+			if tc.conflict {
+				if err == nil || !strings.Contains(err.Error(), "conflict") {
+					t.Errorf("%v: expected conflict, got %v", tc.args, err)
+				}
+			} else if err != nil || !any || spec.EnableEBPF == nil || *spec.EnableEBPF != tc.enabled {
+				t.Errorf("%v: expected explicit enabled=%t, got %v, err %v", tc.args, tc.enabled, spec.EnableEBPF, err)
+			}
+		}
+	}
+}
+
 func TestAgentProvisionFlagsBuildSpec(t *testing.T) {
 	t.Parallel()
 	fs := flag.NewFlagSet("provision", flag.ContinueOnError)
@@ -391,12 +421,15 @@ func TestEnrollSSHConfigOverridesMergeAndSensorSafety(t *testing.T) {
 			t.Fatalf("merge enable-ebpf false failed: %s", subRes.Error)
 		}
 		subCalls := subRunner.snapshot()
-		idx := deployFindText(subCalls, "rm -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf")
+		idx := deployFindText(subCalls, "rm -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf /etc/systemd/system/vulnfrog-agent.service.d/ebpf.conf")
 		if idx < 0 {
-			t.Fatalf("enable-ebpf=false did not remove stale sensors drop-in")
+			t.Fatalf("enable-ebpf=false did not remove stale sensors/ebpf drop-ins")
 		}
 		if _, ok := subRunner.scpFiles["sensors.conf"]; ok {
 			t.Fatalf("enable-ebpf=false uploaded sensors.conf")
+		}
+		if got := string(subRunner.scpFiles["posture-only.conf"]); got != renderAgentPostureOnlyDropIn() {
+			t.Fatalf("enable-ebpf=false did not upload posture-only.conf: %q", got)
 		}
 	})
 }
@@ -499,7 +532,8 @@ func TestEnrollSSHDryRunDescribesConfigModes(t *testing.T) {
 		{"binary only", []string{"enroll", "ssh", "--url", "https://hub.example.com", "--dry-run", "--upgrade", "root@web-1"}, []string{"binary-only config-preserving upgrade", "preserve existing agent.yaml"}},
 		{"surgical merge", []string{"enroll", "ssh", "--url", "https://hub.example.com", "--dry-run", "--tag", "env=prod", "--interval", "2m", "root@web-1"}, []string{"surgical validated YAML merge with backup", "backup", "tag=env=prod", "interval=2m0s"}},
 		{"full replacement", []string{"enroll", "ssh", "--url", "https://hub.example.com", "--dry-run", "--replace-agent-config", "root@web-1"}, []string{"full replacement", "agent.yaml.bak", "preserves agent token"}},
-		{"preserve default", []string{"enroll", "ssh", "--url", "https://hub.example.com", "--dry-run", "root@web-1"}, []string{"preserve existing config when present", "provisioning: none"}},
+		{"preserve default", []string{"enroll", "ssh", "--url", "https://hub.example.com", "--dry-run", "root@web-1"}, []string{"preserve existing config when present", "provisioning: none", "ebpf: true"}},
+		{"posture only", []string{"enroll", "ssh", "--url", "https://hub.example.com", "--dry-run", "--disable-ebpf", "root@web-1"}, []string{"ebpf: false", "surgical validated YAML merge"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -701,11 +735,14 @@ func TestDeployAgentExplicitOverridesMergeAndSensorSafety(t *testing.T) {
 			t.Fatalf("runDeploy exit = %d stderr=%s", code, errOut)
 		}
 		calls := runner.snapshot()
-		if deployFindText(calls, "rm -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf") < 0 {
-			t.Fatalf("enable-ebpf=false did not remove stale sensors drop-in")
+		if deployFindText(calls, "rm -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf /etc/systemd/system/vulnfrog-agent.service.d/ebpf.conf") < 0 {
+			t.Fatalf("enable-ebpf=false did not remove stale sensors/ebpf drop-ins")
 		}
 		if _, ok := runner.scpFiles["sensors.conf"]; ok {
 			t.Fatalf("enable-ebpf=false uploaded sensors.conf")
+		}
+		if got := string(runner.scpFiles["posture-only.conf"]); got != renderAgentPostureOnlyDropIn() {
+			t.Fatalf("enable-ebpf=false did not upload posture-only.conf: %q", got)
 		}
 	})
 
@@ -1119,7 +1156,7 @@ func TestEnrollSSHPreserveRestoresMissingUnitAndSensors(t *testing.T) {
 	if deployFindText(calls, "vulnfrog-agent.service.d/sensors.conf") < 0 {
 		t.Fatalf("unit restore did not install sensors.conf")
 	}
-	if idx := deployFindText(calls, "vulnfrog-agent.service.d/sensors.conf"); !strings.Contains(calls[idx].Args[len(calls[idx].Args)-1], "if ! sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf; then") {
+	if idx := deployFindText(calls, "vulnfrog-agent.service.d/sensors.conf"); !strings.Contains(calls[idx].Args[len(calls[idx].Args)-1], "if ! sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf && ! sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf && ! sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/ebpf.conf; then") {
 		t.Fatalf("unit restore sensors install not guarded:\n%s", calls[idx].Args[len(calls[idx].Args)-1])
 	}
 	if got := countAgentConfigCatCalls(calls); got != 1 {
@@ -1131,6 +1168,67 @@ func TestEnrollSSHPreserveRestoresMissingUnitAndSensors(t *testing.T) {
 	if len(runner.stdinSnapshot()) != 0 {
 		t.Fatalf("unit restore reran enrollment with existing token")
 	}
+}
+
+func TestEnrollSSHRestoresPostureOnlyUnit(t *testing.T) {
+	t.Parallel()
+	existing := strings.Replace(provisionExistingAgentYAML, "ebpf_enabled: true", "runtime: {enabled: false}", 1)
+	for _, tags := range []map[string]string{nil, {"env": "prod"}} {
+		runner := newProvisionAgentRunner(existing)
+		runner.probe = strings.Replace(provisionExistingProbe, "VF_AGENT_UNIT=1\n", "VF_AGENT_UNIT=0\n", 1)
+		opts := enrollSSHOptions{Targets: []string{"root@web-1"}, ServerURL: "https://hub.example.com", NoWait: true, Tags: tags}
+		if res := runProvisionEnrollHost(t, opts, runner); res.Error != "" || !res.AlreadyEnrolled {
+			t.Fatalf("unit restore with tags %v: %+v", tags, res)
+		}
+		if string(runner.scpFiles["posture-only.conf"]) != renderAgentPostureOnlyDropIn() || len(runner.scpFiles["sensors.conf"]) != 0 || len(runner.scpFiles["vulnfrog-agent.service"]) == 0 {
+			t.Fatalf("missing posture-only unit or unexpected sensor upload with tags %v", tags)
+		}
+		if deployFindText(runner.snapshot(), "if ! sudo test -f "+agentSensorsDropInDir+"/posture-only.conf && ! sudo test -f "+agentSensorsDropInDir+"/sensors.conf && ! sudo test -f "+agentSensorsDropInDir+"/ebpf.conf; then") < 0 {
+			t.Fatalf("unit restore did not preserve existing drop-ins symmetrically with tags %v", tags)
+		}
+		if deployFindText(runner.snapshot(), "rm -f "+agentSensorsDropInDir+"/sensors.conf") >= 0 {
+			t.Fatalf("preserve-mode unit restore must not delete existing sensor drop-ins")
+		}
+	}
+	for _, spec := range []agentInstallSpec{
+		{ManageSensors: true, EBPFEnabled: false, PreserveSensors: true, SkipConfig: true, SkipUnit: true},
+		{ManageSensors: true, EBPFEnabled: true, PreserveSensors: true, SkipConfig: true, SkipUnit: true},
+		{ManageSensors: true, EBPFEnabled: true, RefreshSensorsOnly: true, SkipConfig: true, SkipUnit: true},
+		{ManageSensors: true, EBPFEnabled: true, PreserveSensors: true, RefreshSensorsOnly: true, SkipConfig: true, SkipUnit: true},
+	} {
+		script := agentInstallScript("/tmp/vf-stage", spec)
+		for _, sh := range []string{"sh", "bash"} {
+			cmd := exec.Command(sh, "-n")
+			cmd.Stdin = strings.NewReader(script)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s -n failed for spec %+v: %v\n%s", sh, spec, err, out)
+			}
+		}
+	}
+
+	t.Run("logs-only merge preserves posture-only drop-in", func(t *testing.T) {
+		t.Parallel()
+		for _, logs := range []bool{true, false} {
+			runner := newProvisionAgentRunner("server_url: https://hub.example.com\ntls_min_version: \"1.3\"\n")
+			opts := enrollSSHOptions{
+				Targets:        []string{"root@web-1"},
+				ServerURL:      "https://hub.example.com",
+				NoWait:         true,
+				Provision:      config.AgentProvisionSpec{EnableLogs: &logs},
+				provisionBound: true,
+			}
+			if res := runProvisionEnrollHost(t, opts, runner); res.Error != "" {
+				t.Fatalf("logs=%t merge failed: %s", logs, res.Error)
+			}
+			calls := runner.snapshot()
+			if deployFindText(calls, "rm -f /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf") >= 0 {
+				t.Fatalf("logs=%t merge attempted to remove posture-only.conf", logs)
+			}
+			if deployFindText(calls, "if sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf && ! sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf; then") < 0 {
+				t.Fatalf("logs=%t merge did not guard sensors.conf refresh", logs)
+			}
+		}
+	})
 }
 
 func TestEnrollSSHMergeWithTagRestoresMissingUnitAndSensors(t *testing.T) {
@@ -1170,7 +1268,7 @@ func TestEnrollSSHMergeWithTagRestoresMissingUnitAndSensors(t *testing.T) {
 		t.Fatalf("tag-only merge did not restore sensors.conf: %q ok=%v", sensors, ok)
 	}
 	calls := runner.snapshot()
-	if idx := deployFindText(calls, "vulnfrog-agent.service.d/sensors.conf"); idx < 0 || !strings.Contains(calls[idx].Args[len(calls[idx].Args)-1], "if ! sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf; then") {
+	if idx := deployFindText(calls, "vulnfrog-agent.service.d/sensors.conf"); idx < 0 || !strings.Contains(calls[idx].Args[len(calls[idx].Args)-1], "if ! sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf && ! sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf && ! sudo test -f /etc/systemd/system/vulnfrog-agent.service.d/ebpf.conf; then") {
 		t.Fatalf("tag-only merge sensors install not guarded: %+v", calls)
 	}
 	if got := countAgentConfigCatCalls(calls); got != 1 {

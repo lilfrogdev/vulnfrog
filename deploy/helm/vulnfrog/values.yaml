@@ -82,9 +82,9 @@ agent:
   logs:
     enabled: false
   ebpf:
-    enabled: false
+    enabled: true
     seccompProfile:
-      type: Localhost
+      type: RuntimeDefault
       localhostProfile: profiles/vulnfrog-ebpf.json
   podEnrichment:
     enabled: false

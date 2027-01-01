@@ -114,7 +114,7 @@ func DefaultAgentConfig() AgentConfig {
 		ServerURL: "http://127.0.0.1:8080", Interval: 5 * time.Minute, InventoryInterval: 60 * time.Minute, Heartbeat: 60 * time.Second,
 		TLSPaths: slices.Clone(DefaultAgentTLSPaths), TLSMinVersion: netutil.DefaultTLSMinVersion, DockerSocket: "/var/run/docker.sock",
 		Tags: map[string]string{}, LogsEnabled: false, LogsInterval: 60 * time.Second, JournaldFallback: true,
-		LogMaxBytes: DefaultLogMaxBytes, LogMaxEvents: DefaultLogMaxEvents, UseDefaultTLSPaths: true, EBPFEnabled: false, RuntimeInterval: 30 * time.Second,
+		LogMaxBytes: DefaultLogMaxBytes, LogMaxEvents: DefaultLogMaxEvents, UseDefaultTLSPaths: true, EBPFEnabled: true, RuntimeInterval: 30 * time.Second,
 		AutoUpgradeWave: "standard",
 	}
 }
@@ -522,7 +522,7 @@ var agentEnvVars = []struct{ env, field, kind string }{
 	{"VULNFROG_DOCKER_SOCKET", "DockerSocket", "str"}, {"VULNFROG_LOG_CURSOR_FILE", "LogCursorFile", "str"}, {"VULNFROG_PODMAN_SOCKET", "PodmanSocket", "str"}, {"VULNFROG_NODE_NAME", "NodeName", "str"}, {"VULNFROG_HOST_ROOT", "HostRoot", "str"},
 	{"VULNFROG_INTERVAL", "Interval", "dur"}, {"VULNFROG_INVENTORY_INTERVAL", "InventoryInterval", "dur"}, {"VULNFROG_HEARTBEAT", "Heartbeat", "dur"}, {"VULNFROG_LOGS_INTERVAL", "LogsInterval", "dur"}, {"VULNFROG_RUNTIME_INTERVAL", "RuntimeInterval", "dur"},
 	{"VULNFROG_TLS_ENDPOINTS", "TLSEndpoints", "list"}, {"VULNFROG_FIM_PATHS", "FIMPaths", "list"}, {"VULNFROG_CANARY_PATHS", "CanaryPaths", "list"}, {"VULNFROG_AUTH_LOG_PATHS", "AuthLogPaths", "list"}, {"VULNFROG_AUDIT_LOG_PATHS", "AuditLogPaths", "list"}, {"VULNFROG_FIREWALL_LOG_PATHS", "FirewallLogPaths", "list"},
-	{"VULNFROG_INSECURE_SKIP_TLS", "InsecureSkipTLS", "bool"}, {"VULNFROG_ENABLE_LOGS", "LogsEnabled", "bool"}, {"VULNFROG_ENABLE_EBPF", "EBPFEnabled", "bool"}, {"VULNFROG_NODE_POSTURE", "NodePosture", "bool"},
+	{"VULNFROG_INSECURE_SKIP_TLS", "InsecureSkipTLS", "bool"}, {"VULNFROG_ENABLE_LOGS", "LogsEnabled", "bool"}, {"VULNFROG_ENABLE_EBPF", "EBPFEnabled", "boolStrict"}, {"VULNFROG_NODE_POSTURE", "NodePosture", "bool"},
 	{"VULNFROG_PROCESS_EXE_INSPECTION", "ProcessExeInspection", "boolStrict"}, {"VULNFROG_CONTAINER_PRELOAD_CHECK", "ContainerPreloadCheck", "boolStrict"},
 	{"VULNFROG_USE_DEFAULT_TLS_PATHS", "UseDefaultTLSPaths", "boolStrict"}, {"VULNFROG_JOURNALD_FALLBACK", "JournaldFallback", "boolStrict"}, {"VULNFROG_LOG_MAX_BYTES", "LogMaxBytes", "logBytes"}, {"VULNFROG_LOG_MAX_EVENTS", "LogMaxEvents", "logEvents"},
 	{"VULNFROG_RETAIN_PROCESS_ARGS", "RetainProcessArgs", "boolLoose"}, {"VULNFROG_TLS_PATHS", "", "tlsPaths"}, {"VULNFROG_AGENT_TLS_MIN_VERSION", "TLSMinVersion", "tlsMin"},

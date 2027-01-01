@@ -1259,6 +1259,9 @@ for needle in '/install.sh' '--pair' '--enable-logs' '--enable-ebpf' '--canary-p
         || fail "enroll command output missing ${needle}"
 done
 
+ENROLL_POSTURE_OUT="$("$CLI_BIN" enroll command --disable-ebpf 2>&1)" || fail "enroll command --disable-ebpf failed"
+grep -Fq -- '--disable-ebpf' <<< "${ENROLL_POSTURE_OUT}" || fail "enroll command dropped --disable-ebpf"
+
 ENROLL_TOKEN_CMD_OUT="$("$CLI_BIN" enroll command --token --label smoke-tok --ttl 1h --tag env=prod 2>&1)" \
     || fail "vulnfrog enroll command --token failed"
 printf '%s\n' "${ENROLL_TOKEN_CMD_OUT}" | grep -Fq 'VULNFROG_ENROLL_TOKEN=' \
@@ -1453,9 +1456,9 @@ fi
 for shell in bash zsh fish; do
     COMPLETION_OUT="$("$CLI_BIN" completion "${shell}" 2>&1)" || fail "vulnfrog completion ${shell} failed"
     [ -n "${COMPLETION_OUT}" ] || fail "vulnfrog completion ${shell} produced no output"
-    printf '%s\n' "${COMPLETION_OUT}" | grep -q 'doctor' || fail "completion ${shell} does not mention doctor"
-    printf '%s\n' "${COMPLETION_OUT}" | grep -q 'server' || fail "completion ${shell} does not mention server"
-    printf '%s\n' "${COMPLETION_OUT}" | grep -qE "(^|[[:space:]'])mcp([[:space:]:']|$)" || fail "completion ${shell} does not mention mcp"
+    grep -q 'doctor' <<< "${COMPLETION_OUT}" || fail "completion ${shell} does not mention doctor"
+    grep -q 'server' <<< "${COMPLETION_OUT}" || fail "completion ${shell} does not mention server"
+    grep -qE "(^|[[:space:]'])mcp([[:space:]:']|$)" <<< "${COMPLETION_OUT}" || fail "completion ${shell} does not mention mcp"
 done
 
 # --- v0.10.2 installer dry-run (no network, prints the release asset URL) --------------------
@@ -3349,7 +3352,7 @@ PY
 
 COMPLETION_BASH="$("$CLI_BIN" completion bash 2>&1)" || fail "vulnfrog completion bash failed"
 for cmd in scan-gate cases maintenance cbom config; do
-    printf '%s\n' "${COMPLETION_BASH}" | grep -q -- "${cmd}" \
+    grep -q -- "${cmd}" <<< "${COMPLETION_BASH}" \
         || fail "vulnfrog completion bash does not mention ${cmd}"
 done
 

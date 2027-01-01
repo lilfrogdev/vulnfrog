@@ -189,8 +189,9 @@ var completionCommandFlags = map[string][]string{
 	"scan":       {"--policy-file", "--offline", "--bundle", "--top", "--ssh-port", "--ssh-identity", "--sudo", "--timeout"},
 	"config":     {"--out", "--file", "--dry-run"},
 	"upgrade":    {"--version", "--download-url", "--checksums-url", "--sha256", "--target", "--dry-run", "--insecure", "--verify-signature", "--restart", "--mirror-agents", "--agent-mirror-dir", "--release-pubkey"},
-	"setup":      {"--mode", "--deploy", "--profile", "--tls", "--dry-run", "--agent-enable-auto-upgrade", "--agent-upgrade-wave", "--agent-upgrade-pubkey"},
-	"enroll ssh": {"--ssh-port", "--ssh-identity", "--agent-tls-min-version", "--upgrade", "--replace-agent-config", "--no-wait", "--dry-run", "--enable-auto-upgrade", "--upgrade-wave", "--upgrade-pubkey"},
+	"setup":      {"--mode", "--deploy", "--profile", "--tls", "--dry-run", "--agent-enable-ebpf", "--agent-disable-ebpf", "--agent-enable-auto-upgrade", "--agent-upgrade-wave", "--agent-upgrade-pubkey"},
+	"enroll":     {"--enable-ebpf", "--disable-ebpf"},
+	"enroll ssh": {"--enable-ebpf", "--disable-ebpf", "--ssh-port", "--ssh-identity", "--agent-tls-min-version", "--upgrade", "--replace-agent-config", "--no-wait", "--dry-run", "--enable-auto-upgrade", "--upgrade-wave", "--upgrade-pubkey"},
 }
 
 func (a *cliApp) cmdCompletion(args []string, g globalFlags) int {
@@ -431,11 +432,9 @@ func fishCompletionScript() string {
 			for _, item := range items {
 				names = append(names, item.Name)
 			}
+			names = append(names, completionFlagsFor(command)...)
 			if len(names) > 0 {
 				fmt.Fprintf(&b, "complete -c vulnfrog -n '%s' -a '%s'\n", predicate, strings.Join(names, " "))
-			}
-			if flags := completionFlagsFor(command); len(flags) > 0 {
-				fmt.Fprintf(&b, "complete -c vulnfrog -n '%s' -a '%s'\n", predicate, strings.Join(flags, " "))
 			}
 		}
 	}

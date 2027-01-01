@@ -1,4 +1,4 @@
-# Optional eBPF systemd drop-in; requires Linux kernel 5.11+ with kernel BTF.
+# Compatibility drop-in for older units. vulnfrog-agent.service now includes CAP_BPF and CAP_PERFMON by default.
 [Service]
 CapabilityBoundingSet=
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON

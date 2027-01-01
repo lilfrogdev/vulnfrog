@@ -31,6 +31,10 @@ contents:
     dst: /usr/share/vulnfrog-agent/vulnfrog-agent-ebpf.conf
     file_info:
       mode: 0644
+  - src: deploy/systemd/vulnfrog-agent-posture-only.conf
+    dst: /usr/share/vulnfrog-agent/vulnfrog-agent-posture-only.conf
+    file_info:
+      mode: 0644
   - dst: /etc/vulnfrog
     type: dir
     file_info:
