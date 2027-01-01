@@ -408,6 +408,31 @@ func TestCompliancePostureScoreCalibration(t *testing.T) {
 	}
 }
 
+func TestComputePostureScoreRuntimeCapsBounded(t *testing.T) {
+	cases := []struct {
+		name     string
+		severity models.Severity
+		want     int
+	}{
+		{"runtime critical burst", models.SeverityCritical, 48},
+		{"runtime high burst", models.SeverityHigh, 70},
+	}
+	for _, tc := range cases {
+		findings := make([]models.Finding, 0, 100)
+		for range 100 {
+			findings = append(findings, models.Finding{
+				RuleID:   RuleRuntimeReverseShell,
+				Severity: tc.severity,
+				Category: models.CategoryRuntime,
+				Status:   models.FindingStatusOpen,
+			})
+		}
+		if score := ComputePostureScore(findings); score != tc.want {
+			t.Fatalf("%s score = %d, want bounded runtime cap score %d", tc.name, score, tc.want)
+		}
+	}
+}
+
 func TestComputePostureScoreRuntimeImpact(t *testing.T) {
 	staticCritical := []models.Finding{{Severity: models.SeverityCritical, Category: models.CategoryExposure, Status: models.FindingStatusOpen}}
 	runtimeCritical := []models.Finding{{RuleID: RuleRuntimeReverseShell, Severity: models.SeverityCritical, Category: models.CategoryRuntime, Status: models.FindingStatusOpen}}

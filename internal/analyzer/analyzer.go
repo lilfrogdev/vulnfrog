@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -174,140 +175,74 @@ func CountOpenFindings(findings []models.Finding) models.SeverityCounts {
 }
 
 func ComputePostureScore(findings []models.Finding) int {
-	open := make([]models.Finding, 0, len(findings))
-	for _, finding := range findings {
-		if finding.Status == models.FindingStatusOpen {
-			open = append(open, finding)
-		}
-	}
-	if len(open) == 0 {
-		return 100
-	}
-
-	var directCritical, directHigh, directMedium, directLow int
-	var runtimeCritical, runtimeHigh, runtimeMedium, runtimeLow int
-	var cveExposedCritical, cveExposedHigh, cveExposedMedium, cveExposedLow int
-	var compCritical, compHigh, compMedium, compLow int
+	var direct, runtime, comp [4]int
+	var cveT1, cveT2, cveT3f, cveT3u, cveT4f, cveT4u [4]int
 	var toxic int
-	var unexposedRaw, unexposedUnfixableRaw float64
-	var unexposedUnfixableCritical int
+	anyOpen := false
 
-	for _, finding := range open {
+	for _, finding := range findings {
+		if finding.Status != models.FindingStatusOpen {
+			continue
+		}
+		anyOpen = true
 		if finding.Category == models.CategoryToxicCombo {
 			toxic++
 			continue
 		}
+		slot := severitySlot(finding.Severity)
 		if finding.Category == models.CategoryCompliance {
-			switch finding.Severity {
-			case models.SeverityCritical:
-				compCritical++
-			case models.SeverityHigh:
-				compHigh++
-			case models.SeverityMedium:
-				compMedium++
-			case models.SeverityLow:
-				compLow++
+			if slot >= 0 {
+				comp[slot]++
 			}
 			continue
 		}
 		if finding.Category == models.CategoryRuntime {
-			switch finding.Severity {
-			case models.SeverityCritical:
-				runtimeCritical++
-			case models.SeverityHigh:
-				runtimeHigh++
-			case models.SeverityMedium:
-				runtimeMedium++
-			case models.SeverityLow:
-				runtimeLow++
+			if slot >= 0 {
+				runtime[slot]++
 			}
 			continue
 		}
 		if finding.Category != models.CategoryCVE {
-			switch finding.Severity {
-			case models.SeverityCritical:
-				directCritical++
-			case models.SeverityHigh:
-				directHigh++
-			case models.SeverityMedium:
-				directMedium++
-			case models.SeverityLow:
-				directLow++
+			if slot >= 0 {
+				direct[slot]++
 			}
+			continue
+		}
+		if slot < 0 {
+			continue
+		}
+		if isExposedLoadedLibraryUnfixableCVE(finding) {
+			cveT2[slot]++
 			continue
 		}
 		if evidenceBool(finding.Evidence, "exposed") {
-			switch finding.Severity {
-			case models.SeverityCritical:
-				cveExposedCritical++
-			case models.SeverityHigh:
-				cveExposedHigh++
-			case models.SeverityMedium:
-				cveExposedMedium++
-			case models.SeverityLow:
-				cveExposedLow++
+			cveT1[slot]++
+			continue
+		}
+		if isVerifiedDormantCVE(finding) {
+			if isUnfixableBackgroundCVE(finding) {
+				cveT4u[slot]++
+				continue
 			}
+			cveT4f[slot]++
 			continue
 		}
 		if isUnfixableBackgroundCVE(finding) {
-			switch finding.Severity {
-			case models.SeverityCritical:
-				unexposedUnfixableRaw += 0.6
-				unexposedUnfixableCritical++
-			case models.SeverityHigh:
-				unexposedUnfixableRaw += 0.3
-			case models.SeverityMedium:
-				unexposedUnfixableRaw += 0.15
-			case models.SeverityLow:
-				unexposedUnfixableRaw += 0.05
-			}
+			cveT3u[slot]++
 			continue
 		}
-		switch finding.Severity {
-		case models.SeverityCritical:
-			unexposedRaw += 3.0
-		case models.SeverityHigh:
-			unexposedRaw += 1.5
-		case models.SeverityMedium:
-			unexposedRaw += 0.5
-		case models.SeverityLow:
-			unexposedRaw += 0.2
-		}
+		cveT3f[slot]++
+	}
+	if !anyOpen {
+		return 100
 	}
 
 	penalty := 0
 	penalty += diminishingPenalty(toxic, []int{28, 18, 12}, 8, 0)
-	penalty += diminishingPenalty(directCritical, []int{18, 13, 10}, 9, 0)
-	penalty += diminishingPenalty(directHigh, []int{10, 7, 5}, 3, 0)
-	penalty += diminishingPenalty(directMedium, []int{4, 3, 2}, 1, 16)
-	penalty += diminishingPenalty(directLow, []int{1}, 1, 6)
-	penalty += diminishingPenalty(runtimeCritical, []int{24, 16, 12}, 8, 0)
-	penalty += diminishingPenalty(runtimeHigh, []int{14, 10, 6}, 4, 0)
-	penalty += diminishingPenalty(runtimeMedium, []int{6, 4}, 2, 16)
-	penalty += diminishingPenalty(runtimeLow, []int{2}, 1, 6)
-	penalty += diminishingPenalty(cveExposedCritical, []int{14, 10}, 6, 36)
-	penalty += diminishingPenalty(cveExposedHigh, []int{8, 5}, 3, 22)
-	penalty += diminishingPenalty(cveExposedMedium, []int{3, 2}, 1, 8)
-	penalty += diminishingPenalty(cveExposedLow, []int{1}, 1, 3)
-	penalty += diminishingPenalty(compCritical, []int{15, 10}, 6, 25)
-	penalty += diminishingPenalty(compHigh, []int{7, 5}, 3, 14)
-	penalty += diminishingPenalty(compMedium, []int{3, 2}, 1, 8)
-	penalty += diminishingPenalty(compLow, []int{1}, 1, 3)
-	if unexposedRaw > 0 || unexposedUnfixableRaw > 0 {
-		const maxUnfixableEffective = 5.6765
-		unfixableEff := 0.0
-		if unexposedUnfixableRaw > 0 {
-			unfixableEff = maxUnfixableEffective * (1.0 - math.Exp(-unexposedUnfixableRaw/12.0))
-		}
-		combined := unexposedRaw + unfixableEff
-		penalty += int(math.Round(18.0 * (1.0 - math.Exp(-combined/14.0))))
-	}
-	if unexposedUnfixableCritical > 0 {
-		minCriticalPenalty := min(unexposedUnfixableCritical, 3)
-		if penalty < minCriticalPenalty {
-			penalty = minCriticalPenalty
-		}
-	}
+	penalty += monotonicCategoryPenalty(direct, directWeights, directTails, directCaps, directCapCounts)
+	penalty += monotonicCategoryPenalty(runtime, runtimeWeights, runtimeTails, runtimeCaps, runtimeCapCounts)
+	penalty += monotonicCategoryPenalty(comp, compWeights, compTails, compCaps, compCapCounts)
+	penalty = computeCVEPenalty(penalty, cveT1, cveT2, cveT3f, cveT3u, cveT4f, cveT4u)
 
 	score := 100 - penalty
 	if score < 0 {
@@ -340,16 +275,261 @@ func nodePostureScore(facts models.SnapshotFacts, findings []models.Finding, sco
 }
 
 func diminishingPenalty(count int, weights []int, tail, cap int) int {
+	if count <= 0 {
+		return 0
+	}
 	total := 0
-	for i := 0; i < count; i++ {
-		if i < len(weights) {
-			total += weights[i]
-		} else {
-			total += tail
+	for i := 0; i < count && i < len(weights); i++ {
+		total += weights[i]
+		if cap > 0 && total >= cap {
+			return cap
 		}
 	}
+	if count > len(weights) && tail > 0 {
+		rem := count - len(weights)
+		if cap > 0 {
+			need := (cap - total + tail - 1) / tail
+			if rem >= need {
+				return cap
+			}
+		}
+		total += rem * tail
+	}
 	if cap > 0 && total > cap {
-		total = cap
+		return cap
+	}
+	return total
+}
+
+var (
+	directWeights   = [4][]int{{1}, {4, 3, 2}, {10, 7, 5}, {18, 13, 10}}
+	directTails     = [4]int{1, 1, 3, 9}
+	directCaps      = [4]int{6, 16, 28, 45}
+	directCapCounts = [4]int{6, 10, 5, 4}
+
+	runtimeWeights   = [4][]int{{2}, {6, 4}, {14, 10, 6}, {24, 16, 12}}
+	runtimeTails     = [4]int{1, 2, 4, 8}
+	runtimeCaps      = [4]int{6, 16, 30, 52}
+	runtimeCapCounts = [4]int{5, 5, 3, 3}
+
+	compWeights   = [4][]int{{1}, {3, 2}, {7, 5}, {15, 10}}
+	compTails     = [4]int{1, 1, 3, 6}
+	compCaps      = [4]int{3, 8, 14, 25}
+	compCapCounts = [4]int{3, 5, 3, 2}
+
+	tier1Weights   = [4][]int{{1}, {3, 2}, {8, 5}, {14, 10}}
+	tier1Tails     = [4]int{1, 1, 3, 6}
+	tier1Caps      = [4]int{3, 8, 22, 36}
+	tier1CapCounts = [4]int{3, 5, 5, 4}
+
+	tier2Weights   = [4][]int{{1}, {1}, {3, 2}, {6, 4}}
+	tier2Tails     = [4]int{0, 1, 1, 2}
+	tier2Caps      = [4]int{1, 3, 8, 12}
+	tier2CapCounts = [4]int{1, 3, 5, 3}
+)
+
+func severitySlot(severity models.Severity) int {
+	switch severity {
+	case models.SeverityLow:
+		return 0
+	case models.SeverityMedium:
+		return 1
+	case models.SeverityHigh:
+		return 2
+	case models.SeverityCritical:
+		return 3
+	}
+	return -1
+}
+
+func monotonicCategoryPenalty(counts [4]int, weights [4][]int, tails [4]int, caps [4]int, capCounts [4]int) int {
+	nonzero := 0
+	only := 0
+	for i, count := range counts {
+		if count > 0 {
+			nonzero++
+			only = i
+		}
+	}
+	if nonzero == 0 {
+		return 0
+	}
+	if nonzero == 1 {
+		return diminishingPenalty(counts[only], weights[only], tails[only], caps[only])
+	}
+	var capAbove [4]int
+	for i := 2; i >= 0; i-- {
+		capAbove[i] = capAbove[i+1] + capCounts[i+1]
+	}
+	var pref [4][11]int
+	for i := 0; i < 4; i++ {
+		for k := 1; k < capCounts[i]; k++ {
+			w := tails[i]
+			if k-1 < len(weights[i]) {
+				w = weights[i][k-1]
+			}
+			pref[i][k] = pref[i][k-1] + w
+		}
+	}
+	const inf = int(^uint(0) >> 1)
+	var dp [24]int
+	var next [24]int
+	for i := range dp {
+		dp[i] = inf
+	}
+	dp[0] = 0
+	curMax := 0
+	for i := 0; i < 4; i++ {
+		for j := range next {
+			next[j] = inf
+		}
+		nextMax := 0
+		if i < 3 {
+			nextMax = capAbove[i]
+		}
+		for carryIn := 0; carryIn <= curMax; carryIn++ {
+			base := dp[carryIn]
+			if base == inf {
+				continue
+			}
+			avail := counts[i] + carryIn
+			if i == 3 {
+				cost := base + diminishingPenalty(avail, weights[3], tails[3], caps[3])
+				if cost < next[0] {
+					next[0] = cost
+				}
+				continue
+			}
+			limit := min(avail, capCounts[i]-1)
+			if avail <= nextMax {
+				for keep := 0; keep <= limit; keep++ {
+					carryOut := avail - keep
+					cost := base + pref[i][keep]
+					if cost < next[carryOut] {
+						next[carryOut] = cost
+					}
+				}
+			} else {
+				if base < next[nextMax] {
+					next[nextMax] = base
+				}
+				for keep := avail - nextMax + 1; keep <= limit; keep++ {
+					carryOut := avail - keep
+					cost := base + pref[i][keep]
+					if cost < next[carryOut] {
+						next[carryOut] = cost
+					}
+				}
+			}
+			if avail >= capCounts[i] {
+				total := base + caps[i]
+				maxCarry := min(avail-capCounts[i], nextMax)
+				for carryOut := 0; carryOut <= maxCarry; carryOut++ {
+					if total < next[carryOut] {
+						next[carryOut] = total
+					}
+				}
+			}
+		}
+		prevMax := curMax
+		dp = next
+		if i < 3 {
+			curMax = min(nextMax, counts[i]+prevMax)
+		}
+	}
+	return dp[0]
+}
+
+func computeCVEPenalty(basePenalty int, t1, t2, t3f, t3u, t4f, t4u [4]int) int {
+	best := math.MaxInt
+	var p2Saturated [4]int
+	var p2SaturatedReady [4]bool
+	getP2Saturated := func(level int) int {
+		if !p2SaturatedReady[level] {
+			d2 := t2
+			for k := 0; k <= level; k++ {
+				d2[k] = 0
+			}
+			d2[level] = tier2CapCounts[level]
+			p2Saturated[level] = min(12, monotonicCategoryPenalty(d2, tier2Weights, tier2Tails, tier2Caps, tier2CapCounts))
+			p2SaturatedReady[level] = true
+		}
+		return p2Saturated[level]
+	}
+	for s1 := -1; s1 <= 3; s1++ {
+		c1, c2, c3f, c3u, c4f, c4u := t1, t2, t3f, t3u, t4f, t4u
+		if s1 >= 0 {
+			availT1 := 0
+			for k := 0; k <= s1; k++ {
+				availT1 += c1[k] + c2[k] + c3f[k] + c3u[k] + c4f[k] + c4u[k]
+			}
+			if availT1 < tier1CapCounts[s1] {
+				continue
+			}
+			for k := 0; k <= s1; k++ {
+				c1[k], c2[k], c3f[k], c3u[k], c4f[k], c4u[k] = 0, 0, 0, 0, 0, 0
+			}
+			c1[s1] = tier1CapCounts[s1]
+		}
+		p1 := monotonicCategoryPenalty(c1, tier1Weights, tier1Tails, tier1Caps, tier1CapCounts)
+		if basePenalty+p1 >= best {
+			continue
+		}
+		for s2 := -1; s2 <= 3; s2++ {
+			if s2 != -1 && s2 <= s1 {
+				continue
+			}
+			var d3f, d3u, d4f, d4u [4]int
+			var p2 int
+			if s2 >= 0 {
+				availT2 := 0
+				for k := s1 + 1; k <= s2; k++ {
+					availT2 += c2[k] + c3u[k] + c4u[k]
+				}
+				if availT2 < tier2CapCounts[s2] {
+					continue
+				}
+				d3f, d4f = c3f, c4f
+				d3u, d4u = t3u, t4u
+				for k := 0; k <= s2; k++ {
+					d3u[k], d4u[k] = 0, 0
+				}
+				p2 = getP2Saturated(s2)
+			} else {
+				d3f, d3u, d4f, d4u = c3f, c3u, c4f, c4u
+				p2 = min(12, monotonicCategoryPenalty(c2, tier2Weights, tier2Tails, tier2Caps, tier2CapCounts))
+			}
+			if basePenalty+p1+p2 >= best {
+				continue
+			}
+			if cand := evalRawCVEParts(basePenalty, p1, p2, d3f, d3u, d4f, d4u); cand < best {
+				best = cand
+			}
+		}
+	}
+	return best
+}
+
+func evalRawCVEParts(basePenalty, p1, p2 int, t3f, t3u, t4f, t4u [4]int) int {
+	unexposedRaw := 3.0*float64(t3f[3]) + 1.5*float64(t3f[2]) + 0.5*float64(t3f[1]) + 0.2*float64(t3f[0])
+	subRaw := 0.6*float64(t3u[3]) + 0.3*float64(t3u[2]) + 0.15*float64(t3u[1]) + 0.05*float64(t3u[0]) +
+		0.75*float64(t4f[3]) + 0.35*float64(t4f[2]) + 0.12*float64(t4f[1]) + 0.05*float64(t4f[0]) +
+		0.15*float64(t4u[3]) + 0.075*float64(t4u[2]) + 0.0375*float64(t4u[1]) + 0.0125*float64(t4u[0])
+	unexp := 0
+	if unexposedRaw > 0 || subRaw > 0 {
+		subEff := 0.0
+		if subRaw > 0 {
+			subEff = 5.6765 * (1.0 - math.Exp(-subRaw/12.0))
+		}
+		unexp = int(math.Round(18.0 * (1.0 - math.Exp(-(unexposedRaw+subEff)/14.0))))
+	}
+	total := basePenalty + p1 + p2 + unexp
+	minCrit := min(t3u[3], 3)
+	if t4f[3]+t4u[3] > 0 && minCrit < 1 {
+		minCrit = 1
+	}
+	if total < minCrit {
+		total = minCrit
 	}
 	return total
 }
@@ -384,6 +564,112 @@ func evidenceFloat(evidence map[string]any, key string) float64 {
 	return 0
 }
 
+func evidenceFlagSetOrMalformed(evidence map[string]any, key string) bool {
+	if evidence == nil {
+		return false
+	}
+	raw, exists := evidence[key]
+	if !exists {
+		return false
+	}
+	if raw == nil {
+		return true
+	}
+	switch typed := raw.(type) {
+	case bool:
+		return typed
+	case string:
+		s := strings.TrimSpace(typed)
+		if strings.EqualFold(s, "false") || strings.EqualFold(s, "no") || strings.EqualFold(s, "off") || s == "0" {
+			return false
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func evidenceHighEPSS(evidence map[string]any) bool {
+	if evidence == nil {
+		return false
+	}
+	raw, exists := evidence["epss_score"]
+	if !exists {
+		return false
+	}
+	if raw == nil {
+		return true
+	}
+	var v float64
+	switch typed := raw.(type) {
+	case float64:
+		v = typed
+	case float32:
+		v = float64(typed)
+	case int:
+		v = float64(typed)
+	case int8:
+		v = float64(typed)
+	case int16:
+		v = float64(typed)
+	case int32:
+		v = float64(typed)
+	case int64:
+		v = float64(typed)
+	case uint:
+		v = float64(typed)
+	case uint8:
+		v = float64(typed)
+	case uint16:
+		v = float64(typed)
+	case uint32:
+		v = float64(typed)
+	case uint64:
+		v = float64(typed)
+	case json.Number:
+		s := strings.TrimSpace(string(typed))
+		if strings.HasPrefix(s, "-") {
+			return true
+		}
+		parsed, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return true
+		}
+		v = parsed
+	case string:
+		s := strings.TrimSpace(typed)
+		if strings.HasPrefix(s, "-") {
+			return true
+		}
+		parsed, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return true
+		}
+		v = parsed
+	default:
+		return true
+	}
+	return math.IsNaN(v) || math.IsInf(v, 0) || math.Signbit(v) || v < 0 || v >= 0.1
+}
+
+func evidenceHasMalformedOrUnknownFixStatus(evidence map[string]any) bool {
+	raw, exists := evidence["fix_status"]
+	if !exists {
+		return false
+	}
+	s, ok := raw.(string)
+	return !ok || strings.EqualFold(strings.TrimSpace(s), "unknown")
+}
+
+func evidenceHasFixedVersionOrMalformed(evidence map[string]any) bool {
+	raw, exists := evidence["fixed_version"]
+	if !exists {
+		return false
+	}
+	s, ok := raw.(string)
+	return !ok || strings.TrimSpace(s) != ""
+}
+
 func evidenceHasValue(evidence map[string]any, key, value string) bool {
 	if evidence == nil {
 		return false
@@ -392,10 +678,63 @@ func evidenceHasValue(evidence map[string]any, key, value string) bool {
 	return ok && strings.EqualFold(strings.TrimSpace(typed), value)
 }
 
+func isHighRiskExploitCVE(finding models.Finding) bool {
+	return finding.KEV ||
+		evidenceFlagSetOrMalformed(finding.Evidence, "kev") ||
+		evidenceHighEPSS(finding.Evidence)
+}
+
+func isExposedLoadedLibraryUnfixableCVE(finding models.Finding) bool {
+	if !evidenceBool(finding.Evidence, "exposed") {
+		return false
+	}
+	if !evidenceHasValue(finding.Evidence, "exposure_linkage", ExposureLinkageLoadedLibrary) {
+		return false
+	}
+	if isHighRiskExploitCVE(finding) ||
+		evidenceHasMalformedOrUnknownFixStatus(finding.Evidence) ||
+		evidenceHasFixedVersionOrMalformed(finding.Evidence) {
+		return false
+	}
+	fixAvailable, hasFixAvailable := finding.Evidence["fix_available"].(bool)
+	if !hasFixAvailable || fixAvailable {
+		return false
+	}
+	return true
+}
+
+func isVerifiedDormantCVE(finding models.Finding) bool {
+	if evidenceFlagSetOrMalformed(finding.Evidence, "exposed") ||
+		evidenceFlagSetOrMalformed(finding.Evidence, "running") {
+		return false
+	}
+	if finding.Reachability == nil ||
+		finding.Reachability.State != models.NotObserved ||
+		finding.Reachability.Coverage != models.ReachabilityCoverageComplete {
+		return false
+	}
+	if isHighRiskExploitCVE(finding) || evidenceHasMalformedOrUnknownFixStatus(finding.Evidence) {
+		return false
+	}
+	if raw, exists := finding.Evidence["fixed_version"]; exists {
+		if _, ok := raw.(string); !ok {
+			return false
+		}
+	}
+	if raw, exists := finding.Evidence["fix_available"]; exists {
+		fixAvailable, ok := raw.(bool)
+		if !ok || (!fixAvailable && evidenceHasFixedVersionOrMalformed(finding.Evidence)) {
+			return false
+		}
+	}
+	return true
+}
+
 func isUnfixableBackgroundCVE(finding models.Finding) bool {
+	epss := evidenceFloat(finding.Evidence, "epss_score")
 	if evidenceBool(finding.Evidence, "exposed") ||
 		finding.KEV || evidenceBool(finding.Evidence, "kev") ||
-		evidenceFloat(finding.Evidence, "epss_score") >= 0.1 {
+		math.IsNaN(epss) || epss >= 0.1 {
 		return false
 	}
 	if evidenceHasValue(finding.Evidence, "fix_status", "unknown") {
