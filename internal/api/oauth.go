@@ -311,6 +311,9 @@ func validOAuthRedirectURI(raw string) bool {
 			return false
 		}
 	default:
+		if u.Host != "" && u.Hostname() == "" {
+			return false
+		}
 		return u.Host != "" || u.Path != ""
 	}
 }
@@ -1615,7 +1618,7 @@ func (s *Server) oauthPermissionSelection(ctx context.Context, user *models.User
 		selectedWorkspace = boundWS
 	}
 	showReadOnly := hasRead && hasWrite
-	preset := oauthSubmittedPreset(strings.TrimSpace(form.Get("decision")), form)
+	preset, _ := oauthSubmittedPreset(strings.TrimSpace(form.Get("decision")), form)
 	return oauthPermissionView{
 		PermissionGroups:  groups,
 		ShowReadOnly:      showReadOnly,
@@ -1651,20 +1654,37 @@ func oauthCheckedPermissions(form url.Values) map[string]bool {
 	return set
 }
 
-func oauthSubmittedPreset(decision string, form url.Values) string {
-	// Older clients submitted the preset as the decision itself.
+func oauthSubmittedPreset(decision string, form url.Values) (string, bool) {
+	raw := strings.ToLower(strings.TrimSpace(form.Get("preset")))
+	if raw != "" {
+		switch raw {
+		case "readonly", "operator", "custom":
+		default:
+			return "", false
+		}
+	}
+	// Legacy clients submitted the preset in decision without a preset field.
 	switch decision {
 	case "approve_readonly":
-		return "readonly"
+		if raw != "" && raw != "readonly" {
+			return "", false
+		}
+		return "readonly", true
 	case "approve_operator":
-		return "operator"
+		if raw != "" && raw != "operator" {
+			return "", false
+		}
+		return "operator", true
 	default:
-		return strings.ToLower(strings.TrimSpace(form.Get("preset")))
+		return raw, true
 	}
 }
 
 func oauthResolveSubmittedPermissions(decision string, form url.Values, allowedPerms []string) ([]string, string) {
-	preset := oauthSubmittedPreset(decision, form)
+	preset, ok := oauthSubmittedPreset(decision, form)
+	if !ok {
+		return nil, "Select a valid permission level to authorize, or click Deny."
+	}
 	switch preset {
 	case "operator":
 		perms := models.IntersectPermissions(allowedPerms, oauthOperatorPreset)

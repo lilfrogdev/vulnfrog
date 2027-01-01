@@ -119,11 +119,11 @@ func oauthFormActionCSP(redirectURI string) string {
 	if err != nil || u.Scheme == "" || strings.Contains(redirectURI, "#") || u.User != nil {
 		return oauthStrictCSP
 	}
-	if (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() == "" {
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme == "https" || scheme == "http" || u.Host != "") && u.Hostname() == "" {
 		return oauthStrictCSP
 	}
-	// Chromium checks form-action across redirects, including a final app scheme
-	// that the registered HTTPS callback does not reveal.
+	// Omit form-action so Chromium allows multi-hop redirects to downstream app schemes.
 	return oauthConsentCSP
 }
 

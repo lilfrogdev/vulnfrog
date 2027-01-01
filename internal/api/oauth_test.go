@@ -1396,6 +1396,7 @@ func TestOAuthCSPStrictOnErrorsAndDevice(t *testing.T) {
 		"/cb",
 		"https://:443/cb",
 		"http://:8080/cb",
+		"myapp://:8080/cb",
 		"https://client.example/cb\u009f",
 		"javascript:alert(1)",
 		"intent://foo",
@@ -3640,6 +3641,45 @@ func TestOAuthAuthorizeEmptyScopePresetsAndMultiHopCSP(t *testing.T) {
 	requireStatus(t, resp, http.StatusBadRequest)
 	if !strings.Contains(body, "Choose an authorization option to continue, or click Deny.") {
 		t.Fatalf("empty decision did not render visible error banner: %s", body)
+	}
+
+	// Legacy decisions reject invalid or conflicting presets fail-closed on both authorize and device endpoints.
+	for _, tc := range []struct {
+		decision string
+		preset   string
+	}{
+		{"approve_readonly", "bogus"},
+		{"approve_readonly", "operator"},
+		{"approve_operator", "bogus"},
+		{"approve_operator", "readonly"},
+	} {
+		resp, body = oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
+		requireStatus(t, resp, http.StatusOK)
+		badParams := oauthCloneValues(params)
+		badParams.Set("preset", tc.preset)
+		resp, body = oauthSubmitConsent(t, env, browser, badParams, oauthCSRF(t, body), tc.decision, nil, false)
+		requireStatus(t, resp, http.StatusBadRequest)
+		if !strings.Contains(body, "Select a valid permission level to authorize, or click Deny.") {
+			t.Fatalf("%s+%s missing invalid preset error: %s", tc.decision, tc.preset, body)
+		}
+
+		var devResp map[string]any
+		devCreate := env.request(http.MethodPost, "/oauth/device", map[string]any{"scope": "admin"}, "", &devResp)
+		requireStatus(t, devCreate, http.StatusOK)
+		userCode := devResp["user_code"].(string)
+		resp, body = oauthGet(t, browser, env.server.URL+"/oauth/device?user_code="+url.QueryEscape(userCode))
+		requireStatus(t, resp, http.StatusOK)
+		devForm := url.Values{
+			"csrf_token": {oauthCSRF(t, body)},
+			"user_code":  {userCode},
+			"decision":   {tc.decision},
+			"preset":     {tc.preset},
+		}
+		resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/device/approve", devForm)
+		requireStatus(t, resp, http.StatusBadRequest)
+		if !strings.Contains(body, "Select a valid permission level to authorize, or click Deny.") {
+			t.Fatalf("device %s+%s missing invalid preset error: %s", tc.decision, tc.preset, body)
+		}
 	}
 
 	// Legacy decisions still work with an empty client scope and multi-hop redirects.
