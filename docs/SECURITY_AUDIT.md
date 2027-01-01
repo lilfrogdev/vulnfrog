@@ -1,7 +1,7 @@
-# Vulnfrog v0.23.0 Security Audit
+# Vulnfrog v0.23.1 Security Audit
 
-**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta; 2026-12-28 v0.21.0 delta; 2026-12-29 v0.21.1 patch delta; 2026-12-30 v0.22.0 delta; 2026-12-31 v0.23.0 delta
-**Audited release:** `v0.23.0`
+**Audit date:** 2026-12-09 baseline; 2026-12-12 v0.15.0 and v0.16.0 deltas; 2026-12-23 v0.20.0 delta; 2026-12-28 v0.21.0 delta; 2026-12-29 v0.21.1 patch delta; 2026-12-30 v0.22.0 delta; 2026-12-31 v0.23.0 delta and v0.23.1 patch delta
+**Audited release:** `v0.23.1`
 **Security baseline:** `v0.10.0` invariant matrix and counterexample set, carried forward unless the v0.10.2 delta in I6 or the v0.10.3 delta in I7 says otherwise
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
@@ -94,11 +94,17 @@ CSP fix; and default-on eBPF runtime detection with graceful posture-only fallba
 and explicit opt-out. These changes are verified in I12 of §2 and summarized in
 the v0.23.0 architecture delta below.
 
+The v0.23.1 patch (#108) lets validated OAuth callback chains open native
+apps, separates permission selection from approval, and limits scope discovery
+to `read`, `write`, and `admin`. The OAuth tests in I12 cover callback policy,
+preset validation, and role limits on fine-grained grants. Schema `v34` and
+the Go dependencies are unchanged.
+
 ---
 
 ## 1. Executive summary and architecture baseline
 
-The v0.23.0 tree preserves four non-negotiable architectural properties
+The v0.23.1 tree preserves four non-negotiable architectural properties
 introduced in the v0.10.0 two-binary refactor:
 
 | Property | Verified evidence |
@@ -114,7 +120,7 @@ Governance audit events are SHA-256 hash-chained per workspace. SQLite's
 verification is exposed via `GET /api/v1/audit/verify`, `vulnfrog audit verify`,
 and MCP `verify_audit_log` (optional checkpoint anchors).
 
-The v0.23.0 tree also records exactly 8 direct Go dependencies
+The v0.23.1 tree also records exactly 8 direct Go dependencies
 (`github.com/cilium/ebpf`, `github.com/jackc/pgx/v5`,
 `github.com/parquet-go/parquet-go`, `golang.org/x/crypto`, `golang.org/x/sys`,
 `golang.org/x/term`, `gopkg.in/yaml.v3`, `modernc.org/sqlite`) and exactly 48
@@ -159,7 +165,7 @@ agent reads `server_url` / `VULNFROG_SERVER_URL` from
   (`vulnfrog/v2/oidc-tx-aes256-gcm`), and MCP event cursor AEAD
   (`vulnfrog/v2/mcp-event-cursor-aes256-gcm`). Stage 1 uses dual readers: v1
   tokens and cookies remain accepted while v1 writers stay unchanged and remain
-  the default in v0.23.0 (`defaultTokenFormatVersion = tokenFormatV1` in
+  the default in v0.23.1 (`defaultTokenFormatVersion = tokenFormatV1` in
   `internal/auth/local.go:192`; v2 writers remain test-gated for a future
   release), and cross-purpose or cross-version inputs are rejected.
 - **Independent inbound and outbound TLS 1.2/1.3 floors.** Server inbound
@@ -282,14 +288,14 @@ and case-scoped webhook MCP tokens are in
   expiry (max 365 days or policy cap), owner/approver and justification
   validation, verified-proof-only `fixed`, non-destructive suppression union,
   and strict OpenVEX v0.2.0 import/export. Release `security/vex.json` still has 0
-  statements in v0.23.0, so no release `.openvex.json` asset is emitted.
+  statements in v0.23.1, so no release `.openvex.json` asset is emitted.
 - **Opt-in pinned auto-upgrade (`internal/releaseverify`, `cmd/agent/upgrade.go`).**
   Separate `vulnfrog-agent-upgrade.service`/`.timer` disabled by default; Cosign
   keyless OIDC or operator-managed ECDSA P-256 verification over strict
   `SHA256SUMS`, `no-follow` bounded reads, rollout-wave gating, monotonic SemVer
   anti-downgrade, smoke checks, atomic host lock, and rollback with failed-release
   suppression. Hub remains an untrusted mirror. HKDF Stage 1 writers remain v1
-  in v0.23.0.
+  in v0.23.1.
 
 ### v0.22.0 architecture delta
 
@@ -765,7 +771,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Unified signed webhook validation enforces HTTPS token destinations and reserved-header/secret bounds | `webhooks.ValidateTargetURLWithPolicy` requires HTTPS when `include_mcp_token` is true; `ValidateHeaders` caps header counts/sizes and blocks `X-Vulnfrog-*`, hop-by-hop, and reserved names; `ValidateWebhookWithPolicy` enforces a 16-byte minimum HMAC signing secret; payload builders scrub recognized secrets. | `internal/webhooks.TestValidationSSRFHTTPSHeadersAndMasking`, `TestHMACSigningAndAntiReplay`, `TestPayloadFormatsAndOCSFValidation`, `TestDispatcherCaseTokenDeliverySigningAndRevocation` |
 | `base_url` and `public_url` are origin-only; `trusted_proxies` fails startup validation | `netutil.ValidateBaseURL` accepts only `http`/`https` origins, rejects path, query, fragment, userinfo, control characters, whitespace, invalid ports, and malformed hosts, and strips a trailing slash. Config loading and serve startup validate both URLs; invalid `rate_limit.trusted_proxies` entries abort startup before opening the database. | `internal/netutil.TestValidateBaseURL`; `internal/config.TestLoadHubConfigPublicURL`, `TestValidateBaseURL`, `TestLoadHubConfigTrustedProxiesValidation`; `cmd/vulnfrog.TestValidateServeStartup`, `TestInitRejectsInvalidBaseURLBeforeOpeningDB`, `TestBaseURLFlagOverridesInvalidConfiguredBaseURL` |
 | Prometheus metrics listener is disabled by default and loopback-only | `metrics.ValidateLoopbackAddr` accepts only literal `127.0.0.1` or `::1` with a numeric port in `1..65535`; `server.metrics_listen` is validated before database open and the dedicated listener serves `/metrics` in Prometheus text format with bounded label cardinality coercion. Non-loopback addresses are rejected. | `internal/metrics.TestValidateLoopbackAddr`, `TestPrometheusExpositionFormat`, `TestLabelCardinalityCoercion`, `TestHandlerRoutesAndMethods`; `cmd/vulnfrog.TestServeRejectsNonLoopbackMetricsListenBeforeDatabase`, `TestMetricsListenerServesBuildInfoAndShutsDown` |
-| HKDF-SHA256 Stage 1 separates key purposes with dual readers | `internal/auth/local.go` derives 32-byte session HMAC, OAuth CSRF HMAC, OIDC transaction AEAD, and MCP cursor AEAD keys with distinct `vulnfrog/v2/...` info strings through `crypto/hkdf`. Stage 1 accepts v1 and v2 inputs but keeps v1 writers (`defaultTokenFormatVersion = tokenFormatV1` at `internal/auth/local.go:192`) unchanged and the default in v0.23.0 (v2 writers remain test-gated for a future release); cross-purpose and cross-version tokens are rejected, including prefixed or version-tagged masquerades. | `internal/auth.TestHKDFStage1FrozenVectors`, `TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections`, `TestHKDFStage1CSRFValidation`, `TestHKDFStage1SessionRevocationParity`, `TestHKDFStage1IndependentV2Verification`, `TestHKDFStage1ConcurrentSharedInstances` |
+| HKDF-SHA256 Stage 1 separates key purposes with dual readers | `internal/auth/local.go` derives 32-byte session HMAC, OAuth CSRF HMAC, OIDC transaction AEAD, and MCP cursor AEAD keys with distinct `vulnfrog/v2/...` info strings through `crypto/hkdf`. Stage 1 accepts v1 and v2 inputs but keeps v1 writers (`defaultTokenFormatVersion = tokenFormatV1` at `internal/auth/local.go:192`) unchanged and the default in v0.23.1 (v2 writers remain test-gated for a future release); cross-purpose and cross-version tokens are rejected, including prefixed or version-tagged masquerades. | `internal/auth.TestHKDFStage1FrozenVectors`, `TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections`, `TestHKDFStage1CSRFValidation`, `TestHKDFStage1SessionRevocationParity`, `TestHKDFStage1IndependentV2Verification`, `TestHKDFStage1ConcurrentSharedInstances` |
 | Verified closure requires fresh authoritative evidence and an ECDSA P-256 proof | `internal/cases` freezes case membership and predicates at deployment, blocks verification on membership drift, stale or pre-deployment evidence, non-authoritative or legacy collectors, failed/unknown predicates, or missing signing key. `internal/proof` verifies canonical `vulnfrog.proof.v1` payloads signed with `ECDSA-P256-SHA256-DER`. The proof row, `case.verified` audit event, and governance chain entry commit in one transaction; proof rows are update/replace protected by triggers. `vulnfrog cases verify-proof` verifies envelopes offline and requires complete checkpoint flags together. | `internal/cases.TestComputeCaseKeyDeterministicAndCanonical`, `TestGroupHostFindingsDeterministicGroupingAndExclusions`, `TestCompareEcosystemVersionComparators`, `TestReconcilerVerifiedRemediationLoop`, `TestReconcilerMissingSigningKeyBlocks`, `TestReconcilerBlocksPredeploymentAndEpochMismatch`, `TestReconcilerMembershipChangedBlocks`, `TestReconcilerEpisodeReopensAfterManualClose`; `internal/proof.TestSignVerifyRoundTrip`, `TestVerifyRejectsTamperAndNonCanonical`, `TestVerifyEnvelopeOffline`, `TestVerifyEnvelopeCheckpoint`, `TestVerifyEnvelopeGovernanceReceipt`, `TestSigningDigestDomainSeparation`; `internal/api.TestVerifiedCaseEndToEndAndComplianceClosures`, `TestCaseRESTProjectionScrubsHiddenPredicatesAndProofAuth`, `TestVerifiedClosureExportDerivesFromSignedPredicatesAndEnrichesCVE`, `TestVerificationBlocksMissingCollectedAtWithZeroProofs`, `TestMixedCategoryProofAndRestrictedExportsHideRestrictedMembers`; `cmd/vulnfrog.TestCasesVerifyProofOffline` |
 | Case-scoped webhook MCP tokens cannot call tools or escape their case | `MintCaseWebhookMCPToken` fails closed without a case or HTTPS destination URL; validates the active case version and trigger finding at mint time and binds the token, active case, webhook config/destination hash, delegator, and canonical resource in one transaction. Access-time revalidation denies tools, proofs, other resources, workspace switching, revoked delegators, closed or detached cases, and modified webhooks. Tokens are delivered only in `X-Vulnfrog-MCP-Token`, never in webhook bodies, prompts, stored deliveries, or outbox payloads; test deliveries never mint tokens. Prompt placeholders are restricted to six trusted server values (enforced on REST/MCP save and via safe-brief fallback on delivery). | `internal/auth.TestWebhookMCPTokenDelegationMintAndRevalidation`; `internal/webhooks.TestDispatcherCaseTokenDeliverySigningAndRevocation`; `internal/mcp.TestCaseBoundTokenResourceSecurity`, `TestCaseBoundTokenHostProjectionRestricted`, `TestCaseBoundTokenRevokedOnDelegatorRevocation`, `TestCaseWakeupDeliveredTokenScopesBothProtocols`, `TestResourceProofsEnvelopeVerifiesDirectly`, `TestCryptoCBOMResourceProjectionAndCaseTokenDenied`; `internal/api.TestWebhooksAPICRUDRBACMaskingTestAuditAndOutbox` |
 
@@ -783,10 +789,10 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | SCIM 2.0 enforces hashed tokens, role ceilings, and atomic revocation | `internal/auth/scim` implements RFC 7643/7644 with `vf_scim_` tokens stored as SHA-256 hashes, workspace isolation, bounded bodies (1 MiB) and PatchOps (100), role-ceiling checks, persistent denial tombstones, CAS group updates, and atomic revocation of sessions, OAuth tokens, and API keys on deprovisioning. | `internal/auth/scim.TestBearerTokenAuthentication`, `TestUsersCRUDAndPatch`, `TestPutGroupCASConflict`, `TestWorkspaceIsolation`, `TestSCIMPatchPartialFieldsExplicitRemovalAndReprovision`, `TestRequestLimitsAndContentTypes`; `internal/api.TestSCIMProvisioningRevocationAndGroupCeiling`, `TestSCIMHTTPReprovisioningAfterDelete`, `TestOAuthTokenEndpointsRejectSCIMDeniedUsers` |
 | OCSF v1.3.0 export validates schemas and scrubs secrets | `internal/export/ocsf` maps findings/runtime/cases/compliance to classes 2001-2005, validates required structured objects and enums, and scrubs secrets from nested fields. The pull export limits event size for JSON and NDJSON. | `internal/export/ocsf.TestOCSF130StructuredObjectsAndEnums`, `TestValidateEventRejectsInvalidSchemas`, `TestDeepSecretScrubbing`, `TestGoldenFixturesAllClasses`; `internal/api.TestOCSFExportFindingPermissionsAndNDJSON`, `TestOCSFExportRejectsOversizedEventForJSONAndNDJSON` |
 | Signed webhooks, pull events, and case links enforce workspace scoping and bounds | `internal/webhooks` enforces HMAC signing with anti-replay skew, payload schema/OCSF validation, resource controls, secret scrubbing, and airgap blocking; `GET /api/v1/events` filters kinds by permission and validates cursors/filters; case external links validate provider, text, and URL bounds and require `cases:link_change` for writes. | `internal/webhooks.TestHMACSigningAndAntiReplay`, `TestPayloadFormatsAndOCSFValidation`, `TestDispatcherControlsCooldownOnceRateLimitStormMaintenanceAndOutbox`; `internal/api.TestEventsAPIPermissionsCursorsFiltersOCSFAndAirgap`, `TestCaseExternalLinksAPICRUDValidationRBACAndAudit` |
-| Risk acceptance is bounded, non-destructive, and fail-closed on OpenVEX import | `internal/vex` requires target type/owner/approver/justification, mandatory bounded expiry (max 365 days or policy `max_suppression_hours`), verified-proof-only `fixed`, non-destructive suppression union, atomic create/revoke/import, and strict OpenVEX v0.2.0 structure/depth/statement/status validation. Release `security/vex.json` still has 0 statements in v0.23.0. | `internal/vex.TestValidateRiskAcceptanceRejections`, `TestParseAndValidateOpenVEXRejections`, `TestParseAndValidateOpenVEXStatementLimit`, `TestImportOpenVEXMatchesExactlyAndCommitsAtomically`, `TestImportOpenVEXRejections`, `TestGenerateOpenVEXZeroCoverageAcceptanceEmitsNothing`; `internal/api.TestRiskAcceptanceOpenVEXAndFailClosedImport`, `TestRiskAcceptanceAutoExpiry`, `TestRiskAcceptanceDirectFindingAndFingerprintSuppress` |
+| Risk acceptance is bounded, non-destructive, and fail-closed on OpenVEX import | `internal/vex` requires target type/owner/approver/justification, mandatory bounded expiry (max 365 days or policy `max_suppression_hours`), verified-proof-only `fixed`, non-destructive suppression union, atomic create/revoke/import, and strict OpenVEX v0.2.0 structure/depth/statement/status validation. Release `security/vex.json` still has 0 statements in v0.23.1. | `internal/vex.TestValidateRiskAcceptanceRejections`, `TestParseAndValidateOpenVEXRejections`, `TestParseAndValidateOpenVEXStatementLimit`, `TestImportOpenVEXMatchesExactlyAndCommitsAtomically`, `TestImportOpenVEXRejections`, `TestGenerateOpenVEXZeroCoverageAcceptanceEmitsNothing`; `internal/api.TestRiskAcceptanceOpenVEXAndFailClosedImport`, `TestRiskAcceptanceAutoExpiry`, `TestRiskAcceptanceDirectFindingAndFingerprintSuppress` |
 | CIS Linux and crosswalk compliance are honest and evidence packs are tamper-evident | Three CIS Linux catalogs classify `automated`/`partial`/`manual` controls explicitly and the 19 NIST 800-53 controls carry crosswalk tags; manual/unknown evidence never passes silently; evidence packs bound compressed/decompressed/entry counts, canonicalize and hash every entry, sign `ECDSA-P256-SHA256-DER` over a domain-separated manifest digest, reject unsigned downgrades when a key is supplied, and detect tampering. Crypto graphs preserve `unknown` for non-authoritative/stale evidence across CNSA 2.0, NIST IR 8547, and EU DORA. | `internal/compliance.TestFrameworksCatalogMetadata`, `TestFrameworkEvidenceHonesty`, `TestEvidencePackSignedRoundTripAndDeterministicManifest`, `TestEvidencePackUnsignedAndDowngradeProtection`, `TestEvidencePackTamperDetection`; `internal/compliance.TestCryptoGraphReadinessHonesty`, `TestCryptoGraphPolicyCNSA20`, `TestCryptoGraphPolicyNISTIR8547`, `TestCryptoGraphPolicyEUDORA`, `TestCryptoGraphRound3NonAuthoritativeNodesHaveNilPQCReady` |
 | Node-posture disables host-only probes and pod enrichment | `cmd/agent` forces `EnableExtendedProbes = false`, disables the runtime pod enricher, and uses a non-collecting proc root in `node-posture`; Helm `agent.podEnrichment.enabled` injects only Downward API `VULNFROG_POD_NAME`/`VULNFROG_POD_NAMESPACE` env vars with no extra mounts or privileges, and `agent.mode` remains locked to `node-posture`. | `cmd/agent.TestNodePostureForcesExtendedProbesOff`, `TestEBPFExtendedProbesSensorOptions`; `internal/ebpf.TestProbeDefsForExtendedProbes`, `TestOpenatExtendedPrefixesWithCanaryCounts`, `TestPodMetadataCacheSanitizationAndCaps`; Helm manifest verifier |
-| HKDF Stage 1 writers remain v1 in v0.23.0 | `internal/auth/local.go:192` keeps `defaultTokenFormatVersion = tokenFormatV1`; dual readers accept v1 and v2 while v2 writer activation remains test-gated for a future release, preserving rolling upgrade and rollback compatibility and rejecting cross-purpose/cross-version inputs. | `internal/auth.TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1FrozenVectors`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections` |
+| HKDF Stage 1 writers remain v1 in v0.23.1 | `internal/auth/local.go:192` keeps `defaultTokenFormatVersion = tokenFormatV1`; dual readers accept v1 and v2 while v2 writer activation remains test-gated for a future release, preserving rolling upgrade and rollback compatibility and rejecting cross-purpose/cross-version inputs. | `internal/auth.TestHKDFStage1DefaultWriterIsV1`, `TestHKDFStage1FrozenVectors`, `TestHKDFStage1RoundTripAndInterop`, `TestHKDFStage1CrossPurposeAndCrossVersionRejections` |
 
 ### I11. v0.22.0 evidence coverage, eBPF kernel gate, priority/baseline, and shift-left verification invariants
 
@@ -1143,7 +1149,7 @@ risk acceptances suppress matching findings only until their mandatory bounded
 expiry and never delete evidence; expired or revoked acceptances reopen findings
 when no other applicable acceptance or suppression remains.
 OpenVEX import requires an operator-supplied owner and expiry. Workspace OpenVEX
-is distinct from release `security/vex.json` (0 statements in v0.23.0, no release
+is distinct from release `security/vex.json` (0 statements in v0.23.1, no release
 `.openvex.json` emitted).
 
 **G20: CIS Linux benchmarks, crosswalk tags, and evidence packs are not a certification.**
@@ -1693,11 +1699,11 @@ All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12
 
 ## 13. Supply-Chain Hardening: Reproducible Go Binaries, CycloneDX 1.6 SBOMs, OpenVEX v0.2.0 & SLSA v1.0 Build L2
 
-The v0.23.0 release keeps the same supply-chain gates and the artifact inventory
-with the `vulnfrog-agent` container image and OCI Helm chart (`0.8.0`) described
+The v0.23.1 release keeps the same supply-chain gates and the artifact inventory
+with the `vulnfrog-agent` container image and OCI Helm chart (`0.8.1`) described
 in this section. Both CI and Release test jobs run `tools/vfvet` (9 static checks).
-It also adds the dual-arch `ebpf-kernel-gate` job (`ubuntu-24.04`
-amd64 + `ubuntu-24.04-arm` arm64) to CI and the Release workflow, running
+These workflows retain the dual-arch `ebpf-kernel-gate` job (`ubuntu-24.04`
+amd64 + `ubuntu-24.04-arm` arm64), running
 `TestExtendedOpenatRealKernelGate` under strict FIPS and failing closed on skips
 or missing pass output, and a standalone `plugins` job in CI and Release that
 verifies all five first-party plugin modules (`plugins/cloud-aws`,
@@ -1708,7 +1714,7 @@ the race test suite in each module. The Release `binaries` job depends on `test`
 `ebpf-kernel-gate`, and `plugins`, so a plugin regression blocks release binaries
 and the downstream container and Helm jobs.
 
-The v0.23.0 verification surface also expands to the PostgreSQL 16+ HA store
+Verification for v0.23.1 also covers the PostgreSQL 16+ HA store
 (`internal/store/postgres`, including live migration, parity, multi-replica
 concurrency, and DB-fenced lease tests gated by the CI `postgres-ha` job against
 `postgres:16-alpine` with zero skips), the signed subprocess plugin host
@@ -1719,7 +1725,7 @@ guardrails and W9 holdout evaluation (`internal/ebpf/baseline*`,
 `internal/detection/holdout.go`), and the cloud posture store and API/MCP
 resources (`cloud_posture_snapshots`, `cloud_assets`, `internal/api/cloud_posture*`,
 `internal/mcp/resources_cloud*`). Release `security/vex.json` has 0 statements in
-v0.23.0, so no release `.openvex.json` asset is emitted; workspace risk acceptance
+v0.23.1, so no release `.openvex.json` asset is emitted; workspace risk acceptance
 separately supports workspace OpenVEX v0.2.0 export/import and is not a release
 artifact.
 
@@ -1729,7 +1735,7 @@ CLI `vulnfrog-windows-amd64.exe` and `vulnfrog-windows-arm64.exe`), 8 Linux `.de
 and `.rpm` packages for `vulnfrog` and `vulnfrog-agent` on `amd64` and `arm64`, 10
 per-binary CycloneDX 1.6 SBOMs (`<binary>.cdx.json`), `SHA256SUMS` with its keyless
 Cosign Sigstore bundle (`SHA256SUMS.sigstore.json`), the optional OpenVEX v0.2.0
-document only when reviewed statements apply (omitted in v0.23.0 because
+document only when reviewed statements apply (omitted in v0.23.1 because
 `security/vex.json` has 0 statements), the multi-arch GHCR server image (`ghcr.io/lilfrogdev/vulnfrog`,
 `linux/amd64` and `linux/arm64`), the multi-arch `vulnfrog-agent` GHCR image
 (`ghcr.io/lilfrogdev/vulnfrog-agent`, `linux/amd64` and `linux/arm64`), and the
