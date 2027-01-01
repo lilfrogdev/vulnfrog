@@ -372,13 +372,14 @@ func TestOSVQueryBatchParallelDetailsAndCache(t *testing.T) {
 	pkgs := make([]models.PackageInfo, 0, 120)
 	for i := 0; i < 120; i++ {
 		pkgs = append(pkgs, models.PackageInfo{
-			Name:      fmt.Sprintf("pkg-%03d", i),
-			Version:   "1.0",
+			Name:      fmt.Sprintf("pkg-%03d", i/10),
+			Version:   fmt.Sprintf("1.%d", i%10),
 			Ecosystem: "Ubuntu",
 		})
 	}
 
 	client := NewOSVClient(server.URL, server.Client())
+	client.detailLimit = 10
 	vulns, err := client.QueryBatch(context.Background(), pkgs)
 	if err != nil {
 		t.Fatalf("QueryBatch error: %v", err)
@@ -386,8 +387,8 @@ func TestOSVQueryBatchParallelDetailsAndCache(t *testing.T) {
 	if got := batchCalls.Load(); got != 2 {
 		t.Fatalf("batch calls = %d, want 2", got)
 	}
-	if got := detailCalls.Load(); got != osvDetailLimit {
-		t.Fatalf("detail calls = %d, want %d", got, osvDetailLimit)
+	if got := int(detailCalls.Load()); got != client.detailLimit {
+		t.Fatalf("detail calls = %d, want %d", got, client.detailLimit)
 	}
 	if len(vulns) != len(pkgs) {
 		t.Fatalf("vulns = %d packages, want %d", len(vulns), len(pkgs))
@@ -409,6 +410,14 @@ func TestOSVQueryBatchParallelDetailsAndCache(t *testing.T) {
 		t.Fatalf("last package vulns = %+v, want undetailed CVE-B entry", last)
 	}
 
+	recovered, err := client.QueryBatch(context.Background(), pkgs)
+	if err != nil || len(recovered) != len(pkgs) {
+		t.Fatalf("retry returned %d packages, err=%v", len(recovered), err)
+	}
+	last = recovered[pkgKey(pkgs[len(pkgs)-1])]
+	if len(last) != 2 || last[1].Summary != "detail CVE-B-pkg-011" {
+		t.Fatalf("last package after retry = %+v", last)
+	}
 	cached, err := client.QueryBatch(context.Background(), pkgs)
 	if err != nil {
 		t.Fatalf("cached QueryBatch error: %v", err)
@@ -416,11 +425,11 @@ func TestOSVQueryBatchParallelDetailsAndCache(t *testing.T) {
 	if len(cached) != len(pkgs) {
 		t.Fatalf("cached vulns = %d packages, want %d", len(cached), len(pkgs))
 	}
-	if got := batchCalls.Load(); got != 2 {
-		t.Fatalf("cached batch calls = %d, want 2", got)
+	if got := batchCalls.Load(); got != 3 {
+		t.Fatalf("batch calls = %d, want 2 initial and 1 retry", got)
 	}
-	if got := detailCalls.Load(); got != osvDetailLimit {
-		t.Fatalf("cached detail calls = %d, want %d", got, osvDetailLimit)
+	if got := detailCalls.Load(); got != 12 {
+		t.Fatalf("detail calls = %d, want 1 per unique ID", got)
 	}
 }
 
@@ -3575,77 +3584,144 @@ func TestAnalyzePackageKeyCollisionEcosystemIsolation(t *testing.T) {
 	})
 }
 
+func TestOSVBatchReportDetailFetchBudget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		count, limit int
+		primed       []int
+	}{
+		{name: "cold default", count: 1050},
+		{name: "cached before and after limit", count: 9, limit: 5, primed: []int{0, 3, 7, 8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := models.PackageInfo{Name: "budget", Version: "1.0", Ecosystem: "Ubuntu:24.04"}
+			minimal := make([]osvVuln, tc.count)
+			for i := range minimal {
+				minimal[i].ID = fmt.Sprintf("OSV-BUDGET-%04d", i)
+			}
+			var batches, details atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != 2 {
+					http.Error(w, "expected HTTP/2", http.StatusHTTPVersionNotSupported)
+					return
+				}
+				if r.URL.Path == "/v1/querybatch" {
+					batches.Add(1)
+					_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: []osvBatchResult{{Vulns: minimal}}})
+					return
+				}
+				details.Add(1)
+				id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
+				_ = json.NewEncoder(w).Encode(priorityTestCompleteOSVVuln(id, pkg.Name))
+			}))
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			defer server.Close()
+			client := NewOSVClient(server.URL, nil)
+			client.httpClient.Transport.(*http.Transport).TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+			client.detailLimit = tc.limit
+			for _, i := range tc.primed {
+				if _, err := client.GetAdvisory(t.Context(), minimal[i].ID); err != nil {
+					t.Fatalf("prime detail %d: %v", i, err)
+				}
+			}
+			details.Store(0)
+			for _, phase := range []string{"first query", "package cache hit"} {
+				out, report, err := client.QueryBatchReport(t.Context(), []models.PackageInfo{pkg})
+				got := out[pkgKey(pkg)]
+				if err != nil || report.DetailCapTruncated || report.Incomplete() || report.DetailsTruncated || len(got) != tc.count {
+					t.Fatalf("%s: count=%d cap=%v incomplete=%v truncated=%v err=%v", phase, len(got), report.DetailCapTruncated, report.Incomplete(), report.DetailsTruncated, err)
+				}
+				for i, v := range got {
+					if v.ID != minimal[i].ID || v.Summary != "summary "+v.ID || v.Fixed != "2.0" || v.FixUnknown {
+						t.Fatalf("%s: detail %d = %+v", phase, i, v)
+					}
+				}
+				if batches.Load() != 1 || int(details.Load()) != tc.count-len(tc.primed) {
+					t.Fatalf("%s: batches=%d details=%d, want 1 and %d", phase, batches.Load(), details.Load(), tc.count-len(tc.primed))
+				}
+			}
+		})
+	}
+}
+
 func TestOSVBatchReportDetailCapVsFixUnknown(t *testing.T) {
 	t.Parallel()
+	const limit = 10
+	minimal := make([]osvVuln, 15)
+	for i := range minimal {
+		minimal[i].ID = fmt.Sprintf("OSV-CAP-%03d", i)
+	}
+	var batches, details atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/querybatch":
-			var req struct {
-				Queries []struct {
-					Package struct {
-						Name string `json:"name"`
-					} `json:"package"`
-				} `json:"queries"`
-			}
+		if r.URL.Path == "/v1/querybatch" {
+			batches.Add(1)
+			var req osvBatchRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			results := make([]map[string]any, len(req.Queries))
-			for i, q := range req.Queries {
+			priorityTestWriteOSVBatch(t, w, req, func(q osvQuerySpec) osvBatchResult {
 				if q.Package.Name == "capped-pkg" {
-					list := make([]map[string]any, 105)
-					for j := range list {
-						list[j] = map[string]any{"id": fmt.Sprintf("OSV-CAP-%03d", j)}
-					}
-					results[i] = map[string]any{"vulns": list}
-				} else {
-					results[i] = map[string]any{"vulns": []map[string]any{{
-						"id":                "OSV-FIX-UNKNOWN",
-						"summary":           "known advisory without affected ranges",
-						"aliases":           []string{"CVE-2026-5555"},
-						"database_specific": map[string]any{"severity": "HIGH"},
-					}}}
+					return osvBatchResult{Vulns: minimal}
 				}
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
-		default:
-			id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":                id,
-				"summary":           "detail",
-				"aliases":           []string{"CVE-2026-6666"},
-				"database_specific": map[string]any{"severity": "LOW"},
+				return osvBatchResult{Vulns: []osvVuln{{ID: "OSV-FIX-UNKNOWN", Summary: "known advisory without affected ranges"}}}
 			})
+			return
 		}
+		details.Add(1)
+		id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
+		_ = json.NewEncoder(w).Encode(priorityTestCompleteOSVVuln(id, "capped-pkg"))
 	}))
 	defer server.Close()
 
 	client := NewOSVClient(server.URL, server.Client())
-	fixUnknownPkg := []models.PackageInfo{{Name: "ordinary-pkg", Version: "1.0", Ecosystem: "Debian:12"}}
-	_, fixReport, err := client.QueryBatchReport(context.Background(), fixUnknownPkg)
-	if err != nil {
-		t.Fatalf("FixUnknown QueryBatchReport: %v", err)
-	}
-	if !fixReport.DetailsTruncated || fixReport.DetailCapTruncated || fixReport.Incomplete() {
-		t.Fatalf("ordinary FixUnknown report = (DetailsTruncated=%v, DetailCapTruncated=%v, Incomplete=%v), want true/false/false",
-			fixReport.DetailsTruncated, fixReport.DetailCapTruncated, fixReport.Incomplete())
+	client.detailLimit = limit
+	fixUnknownPkg := []models.PackageInfo{{Name: "ordinary-pkg", Version: "1.0", Ecosystem: "Ubuntu:24.04"}}
+	for range 2 {
+		_, rep, err := client.QueryBatchReport(t.Context(), fixUnknownPkg)
+		if err != nil || !rep.DetailsTruncated || rep.DetailCapTruncated || rep.Incomplete() || batches.Load() != 1 {
+			t.Fatalf("ordinary FixUnknown report = %+v, err=%v batches=%d", rep, err, batches.Load())
+		}
 	}
 
-	cappedPkg := []models.PackageInfo{{Name: "capped-pkg", Version: "1.0", Ecosystem: "Debian:12"}}
-	_, capMissReport, err := client.QueryBatchReport(context.Background(), cappedPkg)
-	if err != nil {
-		t.Fatalf("capped QueryBatchReport miss: %v", err)
+	batches.Store(0)
+	pkg := models.PackageInfo{Name: "capped-pkg", Version: "1.0", Ecosystem: "Ubuntu:24.04"}
+	key := osvCacheKey(osvEcosystem(pkg), pkg)
+	out, rep, err := client.QueryBatchReport(t.Context(), []models.PackageInfo{pkg})
+	if err != nil || !rep.DetailsTruncated || !rep.DetailCapTruncated || !rep.Incomplete() || rep.DetailFetchFailed {
+		t.Fatalf("capped report = %+v, err=%v", rep, err)
 	}
-	if !capMissReport.DetailCapTruncated || !capMissReport.Incomplete() {
-		t.Fatalf("capped miss report = (DetailCapTruncated=%v, Incomplete=%v), want true/true", capMissReport.DetailCapTruncated, capMissReport.Incomplete())
+	client.mu.RLock()
+	cached := client.cache.entries[key] != nil
+	rawCount := len(client.rawDetails.entries)
+	historyCount := len(client.pkgVulnIDSet[key])
+	client.mu.RUnlock()
+	if cached || rawCount != limit || historyCount != limit || details.Load() != limit || batches.Load() != 1 {
+		t.Fatalf("first pass cached=%v raw=%d history=%d details=%d batches=%d", cached, rawCount, historyCount, details.Load(), batches.Load())
 	}
-	_, capHitReport, err := client.QueryBatchReport(context.Background(), cappedPkg)
-	if err != nil {
-		t.Fatalf("capped QueryBatchReport hit: %v", err)
+	got := out[pkgKey(pkg)]
+	if len(got) != len(minimal) || got[limit-1].FixUnknown || !got[limit].FixUnknown {
+		t.Fatalf("first pass lost detail boundary: %+v", got)
 	}
-	if !capHitReport.DetailCapTruncated || !capHitReport.Incomplete() {
-		t.Fatalf("capped cache-hit report = (DetailCapTruncated=%v, Incomplete=%v), want true/true", capHitReport.DetailCapTruncated, capHitReport.Incomplete())
+	for _, phase := range []string{"retry", "package cache hit"} {
+		out, rep, err := client.QueryBatchReport(t.Context(), []models.PackageInfo{pkg})
+		got := out[pkgKey(pkg)]
+		if err != nil || rep.DetailCapTruncated || rep.Incomplete() || rep.DetailsTruncated || len(got) != len(minimal) {
+			t.Fatalf("%s report = %+v, err=%v", phase, rep, err)
+		}
+		for i, v := range got {
+			if v.ID != minimal[i].ID || v.Summary != "summary "+v.ID || v.Fixed != "2.0" || v.FixUnknown {
+				t.Fatalf("%s: detail %d = %+v", phase, i, v)
+			}
+		}
+		client.mu.RLock()
+		cached = client.cache.entries[key] != nil
+		client.mu.RUnlock()
+		if !cached || batches.Load() != 2 || int(details.Load()) != len(minimal) {
+			t.Fatalf("%s: cached=%v batches=%d details=%d", phase, cached, batches.Load(), details.Load())
+		}
 	}
 }
 
@@ -5750,12 +5826,12 @@ func TestOSVOrdinaryColdMixedInlineMinimalAndQueuedClearCache(t *testing.T) {
 		t.Fatalf("delayed minimal del-a cached unexpected vulns = %+v, want freshly refreshed HIGH", cachedAVulns)
 	}
 
-	// Queued 7th ordinary detail worker must not populate rawDetails after ClearCache.
+	// Queued ordinary detail worker must not populate rawDetails after ClearCache.
 	started := make(chan struct{}, osvDetailWorkers)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unlock := func() { releaseOnce.Do(func() { close(release) }) }
-	var seventhHit atomic.Bool
+	var queuedHit atomic.Bool
 	qSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/querybatch":
@@ -5767,7 +5843,7 @@ func TestOSVOrdinaryColdMixedInlineMinimalAndQueuedClearCache(t *testing.T) {
 		default:
 			id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
 			if id == fmt.Sprintf("OSV-2026-Q%d", osvDetailWorkers+1) {
-				seventhHit.Store(true)
+				queuedHit.Store(true)
 			} else {
 				started <- struct{}{}
 				<-release
@@ -5790,14 +5866,14 @@ func TestOSVOrdinaryColdMixedInlineMinimalAndQueuedClearCache(t *testing.T) {
 	qClient.ClearCache()
 	unlock()
 	<-done
-	if seventhHit.Load() {
-		t.Fatal("queued 7th ordinary detail worker executed HTTP fetch after ClearCache")
+	if queuedHit.Load() {
+		t.Fatal("queued ordinary detail worker executed HTTP fetch after ClearCache")
 	}
 	qClient.mu.RLock()
 	_, cached := qClient.rawDetails.entries[fmt.Sprintf("OSV-2026-Q%d", osvDetailWorkers+1)]
 	qClient.mu.RUnlock()
 	if cached {
-		t.Fatal("queued 7th ordinary detail worker populated rawDetails after ClearCache")
+		t.Fatal("queued ordinary detail worker populated rawDetails after ClearCache")
 	}
 }
 

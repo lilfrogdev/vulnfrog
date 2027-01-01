@@ -308,7 +308,7 @@ func TestOSVIsolationDeterminismAndBundleParity(t *testing.T) {
 		t.Fatalf("partially warm bundle fixed=%+v != cold fixed=%+v (err=%v)", partWarmB["dup-b@0.5"], plainOut["dup-b@0.5"], err)
 	}
 
-	// Capped minimal ID 101 in a refresh must invalidate cached package B and GetAdvisory(X) without exceeding detail cap.
+	const capLimit = 2
 	var sevX atomic.Value
 	sevX.Store("LOW")
 	var detailFetches atomic.Int32
@@ -320,8 +320,12 @@ func TestOSVIsolationDeterminismAndBundleParity(t *testing.T) {
 			res := make([]osvBatchResult, len(req.Queries))
 			for i, q := range req.Queries {
 				if q.Package.Name == "cap-a" {
-					vulns := make([]osvVuln, 0, osvDetailLimit+1)
-					for j := 0; j < osvDetailLimit; j++ {
+					if sevX.Load() == "LOW" {
+						res[i] = osvBatchResult{Vulns: []osvVuln{{ID: "OSV-CAP-OLD"}}}
+						continue
+					}
+					vulns := make([]osvVuln, 0, capLimit+1)
+					for j := 0; j < capLimit; j++ {
 						vulns = append(vulns, osvVuln{ID: fmt.Sprintf("OSV-CAP-%03d", j)})
 					}
 					vulns = append(vulns, osvVuln{ID: "OSV-CAP-X"})
@@ -343,22 +347,48 @@ func TestOSVIsolationDeterminismAndBundleParity(t *testing.T) {
 	}))
 	defer capSrv.Close()
 	capClient := NewOSVClient(capSrv.URL, capSrv.Client())
+	capClient.detailLimit = capLimit
 	pkgCapB := []models.PackageInfo{{Name: "cap-b", Version: "1.0", Ecosystem: "Ubuntu:24.04"}}
 	pkgCapA := []models.PackageInfo{{Name: "cap-a", Version: "1.0", Ecosystem: "Ubuntu:24.04"}}
+	keyA := osvCacheKey(osvEcosystem(pkgCapA[0]), pkgCapA[0])
+	if _, rep, err := capClient.QueryBatchReport(context.Background(), pkgCapA); err != nil || rep.Incomplete() {
+		t.Fatalf("prime cap-a = (%+v, %v)", rep, err)
+	}
+	if _, err := capClient.GetAdvisory(context.Background(), "OSV-CAP-000"); err != nil {
+		t.Fatalf("prime first refresh detail: %v", err)
+	}
 	if _, _, err := capClient.QueryBatchReport(context.Background(), pkgCapB); err != nil {
 		t.Fatalf("prime cap-b: %v", err)
 	}
 	if adv, err := capClient.GetAdvisory(context.Background(), "OSV-CAP-X"); err != nil || adv.Severity != models.SeverityLow {
 		t.Fatalf("prime GetAdvisory = (%+v, %v), want LOW", adv, err)
 	}
+	capClient.mu.RLock()
+	primedA := capClient.cache.entries[keyA] != nil
+	capClient.mu.RUnlock()
+	if !primedA {
+		t.Fatal("cap-a missing before refresh")
+	}
 	sevX.Store("CRITICAL")
 	detailFetches.Store(0)
-	_, repCapA, err := capClient.RefreshBatchReport(context.Background(), pkgCapA)
-	if err != nil || !repCapA.DetailCapTruncated {
+	outCapA, repCapA, err := capClient.RefreshBatchReport(context.Background(), pkgCapA)
+	if err != nil || !repCapA.DetailCapTruncated || !repCapA.DetailsTruncated || !repCapA.Incomplete() || repCapA.DetailFetchFailed {
 		t.Fatalf("refresh cap-a = (%+v, %v), want DetailCapTruncated=true", repCapA, err)
 	}
-	if gotFetches := int(detailFetches.Load()); gotFetches > osvDetailLimit {
-		t.Fatalf("refresh cap-a fetched %d details, exceeds cap %d", gotFetches, osvDetailLimit)
+	if got := outCapA["cap-a@1.0"]; len(got) != capLimit+1 || got[capLimit].ID != "OSV-CAP-X" || got[capLimit].Summary != "" {
+		t.Fatalf("refresh cap-a = %+v, want truncated X", got)
+	}
+	if gotFetches := detailFetches.Load(); gotFetches != capLimit {
+		t.Fatalf("refresh cap-a fetched %d details, want %d", gotFetches, capLimit)
+	}
+	capClient.mu.RLock()
+	cachedA := capClient.cache.entries[keyA] != nil
+	cachedB := capClient.cache.entries[osvCacheKey(osvEcosystem(pkgCapB[0]), pkgCapB[0])] != nil
+	rawX := capClient.rawDetails.entries["OSV-CAP-X"] != nil
+	advisoryX := capClient.advisoryCache.entries["OSV-CAP-X"] != nil
+	capClient.mu.RUnlock()
+	if cachedA || cachedB || rawX || advisoryX {
+		t.Fatalf("capped refresh retained A=%v B=%v raw X=%v advisory X=%v", cachedA, cachedB, rawX, advisoryX)
 	}
 	outCapB, repCapB, err := capClient.QueryBatchReport(context.Background(), pkgCapB)
 	if err != nil || repCapB.Incomplete() || len(outCapB["cap-b@1.0"]) != 1 || outCapB["cap-b@1.0"][0].Severity != models.SeverityCritical {
@@ -1202,6 +1232,171 @@ func TestOSVAirgapWithoutBundlePreservesOfflineFinding(t *testing.T) {
 	}
 	if !kept {
 		t.Fatalf("third-party-only airgap host dropped offline advisory finding: %+v", res.Findings)
+	}
+}
+
+func TestOSVCachedDetailInvalidationDuringBatch(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"refresh sibling", "clear cache"} {
+		t.Run(action, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			var sharedCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/querybatch":
+					var req osvBatchRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					priorityTestWriteOSVBatch(t, w, req, func(q osvQuerySpec) osvBatchResult {
+						if q.Package.Name == "slow" {
+							return osvBatchResult{Vulns: []osvVuln{{ID: "OSV-SLOW"}}}
+						}
+						return osvBatchResult{Vulns: []osvVuln{{ID: "OSV-SHARED"}}}
+					})
+				case "/v1/vulns/OSV-SLOW":
+					close(started)
+					<-release
+					_ = json.NewEncoder(w).Encode(osvVuln{ID: "OSV-SLOW", Summary: "slow"})
+				case "/v1/vulns/OSV-SHARED":
+					_ = json.NewEncoder(w).Encode(osvVuln{ID: "OSV-SHARED", Summary: fmt.Sprintf("revision %d", sharedCalls.Add(1))})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			defer unblock()
+			client := NewOSVClient(srv.URL, srv.Client())
+			client.maxCacheEntries = 1
+			client.detailLimit = 1
+			owner := models.PackageInfo{Name: "owner", Version: "1", Ecosystem: "Ubuntu"}
+			slow := models.PackageInfo{Name: "slow", Version: "1", Ecosystem: "Ubuntu"}
+			target := models.PackageInfo{Name: "target", Version: "1", Ecosystem: "Ubuntu"}
+			key := osvCacheKey(osvEcosystem(target), target)
+			if _, rep, err := client.QueryBatchReport(t.Context(), []models.PackageInfo{owner}); err != nil || rep.Incomplete() {
+				t.Fatalf("prime shared detail = %+v, err=%v", rep, err)
+			}
+			type result struct {
+				report OSVBatchReport
+				err    error
+			}
+			done := make(chan result, 1)
+			go func() {
+				_, rep, err := client.QueryBatchReport(t.Context(), []models.PackageInfo{slow, target})
+				done <- result{rep, err}
+			}()
+			select {
+			case <-started:
+			case early := <-done:
+				t.Fatalf("batch completed before slow fetch: %+v", early)
+			}
+			client.mu.RLock()
+			active := client.activePkgVulnIDs[key]["OSV-SHARED"]
+			held := client.detailEpochs.active["OSV-SHARED"]
+			evicted := client.rawDetails.entries["OSV-SHARED"] == nil
+			client.mu.RUnlock()
+			if active != 1 || held != 1 || !evicted || sharedCalls.Load() != 1 {
+				t.Fatalf("snapshot after history eviction: active=%d held=%d evicted=%v calls=%d", active, held, evicted, sharedCalls.Load())
+			}
+			if action == "refresh sibling" {
+				if _, rep, err := client.RefreshBatchReport(t.Context(), []models.PackageInfo{owner}); err != nil || rep.Incomplete() {
+					t.Fatalf("refresh sibling = %+v, err=%v", rep, err)
+				}
+			} else {
+				client.ClearCache()
+			}
+			unblock()
+			got := <-done
+			if got.err != nil || !got.report.DetailFetchFailed || got.report.DetailCapTruncated || !got.report.IncompleteKeys[OSVPackageCacheKey(target)] {
+				t.Fatalf("stale snapshot report = %+v, err=%v", got.report, got.err)
+			}
+			client.mu.RLock()
+			cached := client.cache.entries[key] != nil
+			owners, epochs := len(client.activePkgVulnIDs), len(client.detailEpochs.active)
+			client.mu.RUnlock()
+			if cached || owners != 0 || epochs != 0 {
+				t.Fatalf("stale snapshot cached=%v active owners=%d detail epochs=%d", cached, owners, epochs)
+			}
+		})
+	}
+}
+
+func TestOSVInvalidatedOwnerDoesNotSpendDetailBudget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		refresh bool
+	}{
+		{name: "ordinary", refresh: false},
+		{name: "refresh", refresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			var details atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/querybatch" {
+					var req osvBatchRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					if len(req.Queries) == 1 {
+						_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: []osvBatchResult{{}}})
+						return
+					}
+					close(started)
+					<-release
+					_ = json.NewEncoder(w).Encode(osvBatchResponse{Results: []osvBatchResult{
+						{Vulns: []osvVuln{{ID: "OSV-OBSOLETE"}, {ID: "osv-shared"}}},
+						{Vulns: []osvVuln{{ID: "OSV-SHARED"}}},
+					}})
+					return
+				}
+				details.Add(1)
+				if r.URL.Path != "/v1/vulns/OSV-SHARED" {
+					t.Errorf("unexpected detail GET %s", r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(osvVuln{ID: "OSV-SHARED", Summary: "shared"})
+			}))
+			defer srv.Close()
+			defer unblock()
+			client := NewOSVClient(srv.URL, srv.Client())
+			client.detailLimit = 1
+			pkgs := []models.PackageInfo{
+				{Name: "obsolete", Version: "1", Ecosystem: "Ubuntu"},
+				{Name: "current", Version: "1", Ecosystem: "Ubuntu"},
+			}
+			done := make(chan OSVBatchReport, 1)
+			go func() {
+				var (
+					rep OSVBatchReport
+					err error
+				)
+				if tc.refresh {
+					_, rep, err = client.RefreshBatchReport(t.Context(), pkgs)
+				} else {
+					_, rep, err = client.QueryBatchReport(t.Context(), pkgs)
+				}
+				if err != nil {
+					t.Errorf("%s query: %v", tc.name, err)
+				}
+				done <- rep
+			}()
+			<-started
+			if _, rep, err := client.RefreshBatchReport(t.Context(), pkgs[:1]); err != nil || rep.Incomplete() {
+				t.Fatalf("refresh = %+v, err=%v", rep, err)
+			}
+			unblock()
+			rep := <-done
+			if !rep.DetailFetchFailed || rep.DetailCapTruncated || !rep.IncompleteKeys[OSVPackageCacheKey(pkgs[0])] || len(rep.IncompleteKeys) != 1 || details.Load() != 1 {
+				t.Fatalf("superseded owner report = %+v, details=%d", rep, details.Load())
+			}
+		})
 	}
 }
 

@@ -554,7 +554,8 @@ func TestOSVQueryBatchReportBundleErrorAndExpired(t *testing.T) {
 	})
 }
 
-func TestOSVQueryBatchReportDetailCapSurvivesCacheHit(t *testing.T) {
+func TestOSVQueryBatchReportDetailCapCachesOnlyCompletePackages(t *testing.T) {
+	const limit = 10
 	var batchCalls atomic.Int32
 	var detailCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -586,27 +587,28 @@ func TestOSVQueryBatchReportDetailCapSurvivesCacheHit(t *testing.T) {
 	}))
 	defer server.Close()
 
-	pkgs := make([]models.PackageInfo, 0, 120)
-	for i := 0; i < 120; i++ {
-		pkgs = append(pkgs, models.PackageInfo{
+	pkgs := make([]models.PackageInfo, limit+2)
+	for i := range pkgs {
+		pkgs[i] = models.PackageInfo{
 			Name:      fmt.Sprintf("pkg-%03d", i),
 			Version:   "1.0",
 			Ecosystem: "Ubuntu:24.04",
-		})
+		}
 	}
 	client := NewOSVClient(server.URL, server.Client())
+	client.detailLimit = limit
 	first, report, err := client.QueryBatchReport(context.Background(), pkgs)
 	if err != nil {
 		t.Fatalf("first QueryBatchReport error: %v", err)
 	}
-	if batchCalls.Load() != 2 || detailCalls.Load() != osvDetailLimit {
+	if batchCalls.Load() != 1 || detailCalls.Load() != limit {
 		t.Fatalf("first calls batch=%d detail=%d", batchCalls.Load(), detailCalls.Load())
 	}
-	if !report.DetailsTruncated || report.DetailFetchFailed || report.UnconsumedPagination {
+	if !report.DetailsTruncated || !report.DetailCapTruncated || !report.Incomplete() || report.DetailFetchFailed || report.UnconsumedPagination {
 		t.Fatalf("first report flags = %+v", report)
 	}
-	if len(report.PerPackage) != 120 {
-		t.Fatalf("first outcomes = %d, want 120", len(report.PerPackage))
+	if len(report.PerPackage) != len(pkgs) {
+		t.Fatalf("first outcomes = %d, want %d", len(report.PerPackage), len(pkgs))
 	}
 	firstOutcome := report.PerPackage[0]
 	if len(firstOutcome.Vulns) != 2 {
@@ -621,38 +623,29 @@ func TestOSVQueryBatchReportDetailCapSurvivesCacheHit(t *testing.T) {
 	if len(lastOutcome.Vulns) != 2 || !lastOutcome.Vulns[1].FixUnknown {
 		t.Fatalf("truncated detail pkg vulns = %+v, want FixUnknown minimal record", lastOutcome.Vulns)
 	}
-	if len(first) != 120 {
-		t.Fatalf("returned map = %d, want 120", len(first))
+	if len(first) != len(pkgs) {
+		t.Fatalf("returned map = %d, want %d", len(first), len(pkgs))
 	}
 
 	client.mu.RLock()
-	firstFlags := client.cacheFlags[osvCacheKey(osvEcosystem(pkgs[0]), pkgs[0])]
-	lastFlags := client.cacheFlags[osvCacheKey(osvEcosystem(pkgs[len(pkgs)-1]), pkgs[len(pkgs)-1])]
-	cacheCount := len(client.cache.entries)
-	flagCount := len(client.cacheFlags)
+	for i, pkg := range pkgs {
+		key := osvCacheKey(osvEcosystem(pkg), pkg)
+		_, cached := client.cache.entries[key]
+		flags, flagged := client.cacheFlags[key]
+		if cached != (i < limit) || flagged != cached || flags.detailsTruncated || report.IncompleteKeys[OSVPackageCacheKey(pkg)] != (i >= limit) {
+			t.Errorf("package %d cached=%v flags=%+v present=%v incomplete=%v", i, cached, flags, flagged, report.IncompleteKeys)
+		}
+	}
 	client.mu.RUnlock()
-	if firstFlags.detailsTruncated {
-		t.Fatalf("non-truncated package flagged truncated: %+v", firstFlags)
-	}
-	if !lastFlags.detailsTruncated {
-		t.Fatalf("truncated package cache flag missing: %+v", lastFlags)
-	}
-	if cacheCount != 120 || flagCount != cacheCount {
-		t.Fatalf("cache/flags entries = %d/%d, want 120/120", cacheCount, flagCount)
-	}
 
-	_, cachedReport, err := client.QueryBatchReport(context.Background(), pkgs)
-	if err != nil {
-		t.Fatalf("cached QueryBatchReport error: %v", err)
-	}
-	if batchCalls.Load() != 2 || detailCalls.Load() != osvDetailLimit {
-		t.Fatalf("cached calls batch=%d detail=%d, want zero extra HTTP", batchCalls.Load(), detailCalls.Load())
-	}
-	if !cachedReport.DetailsTruncated || cachedReport.DetailFetchFailed || cachedReport.UnconsumedPagination {
-		t.Fatalf("cached report flags = %+v", cachedReport)
-	}
-	if len(cachedReport.PerPackage) != 120 {
-		t.Fatalf("cached outcomes = %d, want 120", len(cachedReport.PerPackage))
+	for _, phase := range []string{"retry", "cache hit"} {
+		_, rep, err := client.QueryBatchReport(context.Background(), pkgs)
+		if err != nil || rep.DetailsTruncated || rep.Incomplete() || len(rep.PerPackage) != len(pkgs) {
+			t.Fatalf("%s report = %+v, err=%v", phase, rep, err)
+		}
+		if batchCalls.Load() != 2 || int(detailCalls.Load()) != len(pkgs) {
+			t.Fatalf("%s calls batch=%d detail=%d", phase, batchCalls.Load(), detailCalls.Load())
+		}
 	}
 	client.ClearCache()
 	client.mu.RLock()
