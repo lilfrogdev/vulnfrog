@@ -150,12 +150,14 @@ docker compose up -d
 docker compose exec vulnfrog /vulnfrog server init --email ops@example.com
 ```
 
-Kubernetes (Helm chart `0.7.0`, with a restricted `vulnfrog-agent` DaemonSet and
-fail-closed NetworkPolicies; see [distribution/helm.md](distribution/helm.md)):
+Helm chart `0.8.0` deploys a restricted `vulnfrog-agent` DaemonSet with eBPF
+enabled by default and fail-closed NetworkPolicies. Check the
+[Helm prerequisites](distribution/helm.md) before installing. For posture-only
+collection, add `--set agent.ebpf.enabled=false`.
 
 ```bash
 helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog \
-  --version 0.7.0 --namespace vulnfrog --values my-values.yaml
+  --version 0.8.0 --namespace vulnfrog --values my-values.yaml
 ```
 
 ## 4. Connect CLI and Coding Agents (MCP)

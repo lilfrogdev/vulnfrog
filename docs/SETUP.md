@@ -111,10 +111,12 @@ snapshot collection, FIM, log shipping, and outbound HTTPS are unaffected.
 | Older kernel without BTF, LXC, or unprivileged container | Default unit capabilities | Automatic graceful fallback to posture-only mode with a logged reason |
 | Explicit opt-out | Any | Posture-only mode via `runtime.enabled: false` (or legacy `ebpf_enabled: false`), `--disable-ebpf`, `VULNFROG_ENABLE_EBPF=false`, or the `deploy/systemd/vulnfrog-agent-posture-only.conf` drop-in |
 
-The Helm chart `node-posture` DaemonSet keeps `agent.ebpf.enabled: false` by
-default, so Kubernetes node-posture collection remains opt-in. See
-[distribution/helm.md](distribution/helm.md) for the eBPF profile and host
-prerequisites.
+The Helm `node-posture` DaemonSet enables eBPF by default with `RuntimeDefault`
+seccomp. It adds only `CAP_BPF` and `CAP_PERFMON` and mounts
+`/sys/kernel/btf/vmlinux` and `/sys/kernel/tracing` read-only. If the paths are
+missing or cluster policy denies these capabilities, Kubernetes can block pod
+startup before the agent can fall back. Use `--set agent.ebpf.enabled=false` to
+omit the kernel mounts and added capabilities.
 
 ## Install the binaries
 
@@ -249,11 +251,11 @@ contains the single `vulnfrog` operator binary (CLI + server).
 
 ### Helm chart (Kubernetes)
 
-The official Helm chart (`v0.7.0`) is published as an OCI artifact at
+The official Helm chart (`0.8.0`) is published as an OCI artifact at
 `oci://ghcr.io/lilfrogdev/charts/vulnfrog`. It deploys a single-replica server
 StatefulSet with SQLite and Parquet storage, a restricted Linux node-posture agent
-DaemonSet from the `ghcr.io/lilfrogdev/vulnfrog-agent` image, fail-closed
-NetworkPolicies, and an opt-in eBPF profile. The chart never creates Secrets,
+DaemonSet from the `ghcr.io/lilfrogdev/vulnfrog-agent` image with eBPF enabled
+by default, and fail-closed NetworkPolicies. The chart never creates Secrets,
 keeps the server Service `ClusterIP`, requires per-node token files provisioned
 out of band, and supports keyless Cosign verification. See
 [distribution/helm.md](distribution/helm.md) for values, prerequisites, credential
@@ -261,7 +263,7 @@ rotation, and the eBPF profile.
 
 ```bash
 helm install vulnfrog oci://ghcr.io/lilfrogdev/charts/vulnfrog \
-  --version 0.7.0 --namespace vulnfrog --values my-values.yaml
+  --version 0.8.0 --namespace vulnfrog --values my-values.yaml
 ```
 
 ### Build from source
@@ -1132,9 +1134,12 @@ sudo systemctl daemon-reload && sudo systemctl restart vulnfrog-agent
 ```
 
 The legacy opt-in drop-in `deploy/systemd/vulnfrog-agent-ebpf.conf` remains
-available for older units that still ship the minimal capability set. The Helm
-chart `node-posture` DaemonSet keeps `agent.ebpf.enabled: false` opt-in by
-default; see [distribution/helm.md](distribution/helm.md).
+available for older units that still ship the minimal capability set.
+
+For Helm, use `--set agent.ebpf.enabled=false` to opt out of the default sensor.
+To keep eBPF enabled with a hardened `Localhost` seccomp profile, install the
+profile on every target node and add `-f deploy/helm/vulnfrog/values-ebpf.yaml`.
+See the [Helm guide](distribution/helm.md).
 
 ### Inspect a host before enrolling
 

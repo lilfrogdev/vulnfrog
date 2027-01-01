@@ -2,10 +2,11 @@
 
 All notable changes to Vulnfrog are documented in this file.
 
-## [0.23.0] - 2026-12-31
+## [v0.23.0] - 2026-12-31
 
-### Default-On CO-RE eBPF Runtime Detection (Option 1)
-- **Default-on eBPF with graceful fallback and explicit opt-out:** On Linux hosts, `vulnfrog-agent` now enables its pure-Go CO-RE eBPF runtime sensor by default, and `deploy/systemd/vulnfrog-agent.service` includes `CAP_BPF` and `CAP_PERFMON` alongside its existing capabilities. Full runtime detection requires Linux 5.11+ with kernel BTF (`/sys/kernel/btf/vmlinux`) plus `CAP_BPF` and `CAP_PERFMON` (or Linux 5.8+ with `CAP_SYS_ADMIN`). On older kernels, hosts without BTF, or unprivileged containers and LXC, the agent logs the reason and automatically degrades gracefully to posture-only mode; snapshot collection, FIM, log shipping, and outbound HTTPS are unaffected. Explicit opt-out is available through `--disable-ebpf`, `runtime.enabled: false` in `agent.yaml`, `VULNFROG_ENABLE_EBPF=false`, or the `deploy/systemd/vulnfrog-agent-posture-only.conf` drop-in. The Kubernetes Helm DaemonSet keeps `agent.ebpf.enabled: false` in `node-posture` mode and opts in through `values-ebpf.yaml` with the `Localhost` seccomp profile.
+### Default-On CO-RE eBPF Runtime Detection (Option 1) (#106)
+- **Default-on eBPF with graceful fallback and explicit opt-out:** On Linux hosts, `vulnfrog-agent` now enables its pure-Go CO-RE eBPF runtime sensor by default, and `deploy/systemd/vulnfrog-agent.service` includes `CAP_BPF` and `CAP_PERFMON` alongside its existing capabilities. Full runtime detection requires Linux 5.11+ with kernel BTF (`/sys/kernel/btf/vmlinux`) plus `CAP_BPF` and `CAP_PERFMON` (or Linux 5.8+ with `CAP_SYS_ADMIN`). On older kernels, hosts without BTF, or unprivileged containers and LXC, the agent logs the reason and falls back to posture-only mode. Snapshot collection, FIM, log shipping, and outbound HTTPS are unaffected. Explicit opt-out is available through `--disable-ebpf`, `runtime.enabled: false` in `agent.yaml`, `VULNFROG_ENABLE_EBPF=false`, or the `deploy/systemd/vulnfrog-agent-posture-only.conf` drop-in.
+- **Kubernetes:** The Helm `node-posture` DaemonSet now enables eBPF by default with `RuntimeDefault` seccomp, `CAP_BPF` and `CAP_PERFMON`, and read-only mounts for `/sys/kernel/btf/vmlinux` and `/sys/kernel/tracing`. The optional `values-ebpf.yaml` selects a preinstalled `Localhost` seccomp profile.
 
 ### Wave 1 (#93-#96)
 - **SQLite and Parquet performance, 7-repository store split (#93):** Optimized SQLite and Parquet paths and split store code across seven repositories.
@@ -39,7 +40,8 @@ All notable changes to Vulnfrog are documented in this file.
 - **Dependencies:** Root `go.mod` has exactly 8 direct pure-Go modules (`github.com/cilium/ebpf`, `github.com/jackc/pgx/v5`, `github.com/parquet-go/parquet-go`, `golang.org/x/crypto`, `golang.org/x/sys`, `golang.org/x/term`, `gopkg.in/yaml.v3`, `modernc.org/sqlite`) with zero CGO. All 5 standalone plugins have zero third-party dependencies.
 - **MCP surface:** Exactly 48 built-in MCP tools (plus optional Hub-configured signed plugin `<plugin>_*` tools and authorized resources). Four MCP prompts: `onboard_workspace`, `add_server`, `setup_webhooks`, `triage_fleet`. Update agents and scripts that referenced the 7 removed tools or the removed `setup_alerts_and_wakeups` prompt.
 - **Pre-1.0 removals:** Hand-rolled SAML 2.0 SSO, vendor alert channels, legacy external agent wakeup adapters, vendor SIEM push sinks, bidirectional ticketing adapters, and Slack/Teams ChatOps handlers were removed. OIDC SSO, OAuth 2.1, SCIM 2.0, Unified Signed Webhooks, pull events, and generic case links remain. Thin organization compliance catalogs were replaced by crosswalk tags on the 19 NIST controls; the ClickHouse log-store driver and `otlp`, `cef`, and `leef` ingest parsers were removed. Update automation that used removed REST endpoints, CLI commands, or ingest formats.
-- **Default-on eBPF rollout:** Review default-on sensor behavior and the explicit opt-out controls before rolling out to older kernels or unprivileged container/LXC hosts. Those hosts fall back automatically to posture-only mode, and Helm `node-posture` remains opt-in.
+- **Helm chart:** Bumped to `0.8.0` (`appVersion: "0.23.0"`).
+- **Default-on eBPF rollout:** A running agent falls back to posture-only mode if BTF or capabilities are unavailable. Kubernetes can block pod startup if the host paths are missing or policy denies the capabilities. In that case, use `--set agent.ebpf.enabled=false` to omit both kernel mounts and the added capabilities.
 - **Release VEX:** `security/vex.json` contains 0 statements in `v0.23.0`, so no release `.openvex.json` asset is emitted. Workspace risk acceptance separately exports and imports workspace OpenVEX v0.2.0 documents.
 
 ## [v0.22.0] - 2026-12-30

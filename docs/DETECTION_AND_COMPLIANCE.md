@@ -308,11 +308,11 @@ to container runtime events.
 
 `node-posture` mode forces `EnableExtendedProbes = false`, disables the runtime
 pod enricher (`startPodEnricher` returns nothing), and uses a non-collecting
-proc root, because the restricted DaemonSet intentionally has no host `/proc`,
-`/var/log/pods`, or tracefs mounts beyond opt-in eBPF files. In Helm, the
-`agent.podEnrichment.enabled` value injects only the Downward API
-`VULNFROG_POD_NAME` and `VULNFROG_POD_NAMESPACE` environment variables; it does
-not widen mounts, privileges, or the ServiceAccount token.
+proc root. The DaemonSet mounts neither host `/proc` nor `/var/log/pods`.
+The default eBPF sensor uses read-only mounts for `/sys/kernel/btf/vmlinux` and
+`/sys/kernel/tracing`. In Helm, `agent.podEnrichment.enabled` injects only the
+Downward API environment variables `VULNFROG_POD_NAME` and `VULNFROG_POD_NAMESPACE`.
+It adds no mounts, privileges, or ServiceAccount token.
 
 ### Behavioral agentic-attack detection (ARTEX)
 
@@ -361,9 +361,13 @@ available for older units that still ship the minimal capability set; it adds
 `CAP_BPF` and `CAP_PERFMON` and sets `VULNFROG_ENABLE_EBPF=true`. Separately,
 `runtime.enabled: true` (or legacy `ebpf_enabled: true`), `--enable-ebpf`, or
 `VULNFROG_ENABLE_EBPF=true` turns the sensor on, and `runtime_interval` /
-`--runtime-interval` (default `30s`) sets the collection cadence. The Helm
-`node-posture` DaemonSet keeps `agent.ebpf.enabled: false` opt-in by default; see
-[distribution/helm.md](distribution/helm.md).
+`--runtime-interval` (default `30s`) sets the collection cadence.
+
+The Helm `node-posture` DaemonSet enables eBPF by default with `RuntimeDefault`
+seccomp, `CAP_BPF` and `CAP_PERFMON`. If the running agent cannot use BTF or
+the required capabilities, it logs the reason and continues collecting posture
+data. To omit the capabilities and kernel mounts, use
+`--set agent.ebpf.enabled=false`. See the [Helm guide](distribution/helm.md).
 
 Detection is tunable per workspace. The detector trusts known system helpers
 (including `(systemd)` PAM session workers and verified root package-maintenance

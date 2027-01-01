@@ -859,10 +859,18 @@ containers the agent logs the reason and automatically falls back to posture-onl
 mode while snapshots, FIM, and log shipping keep working. Opt out explicitly with
 `runtime.enabled: false` (or legacy `ebpf_enabled: false`),
 `VULNFROG_ENABLE_EBPF=false`, `--disable-ebpf`, or the
-`deploy/systemd/vulnfrog-agent-posture-only.conf` systemd drop-in. The Helm
-`node-posture` DaemonSet keeps `agent.ebpf.enabled: false` opt-in. Detection
-rules, canaries, allowlists, and Hub-side deterministic workload auto-baselines
-(`vulnfrog runtime baselines list|show|promote|freeze|delete`) are documented in
+`deploy/systemd/vulnfrog-agent-posture-only.conf` systemd drop-in.
+
+The Helm `node-posture` DaemonSet enables eBPF by default with `RuntimeDefault`
+seccomp. If a running agent cannot start the sensor, it logs a warning and
+continues collecting posture data. If Kubernetes blocks startup because the
+node lacks the BTF or tracefs paths or policy denies `CAP_BPF` or `CAP_PERFMON`,
+use `--set agent.ebpf.enabled=false` to remove both kernel mounts and added
+capabilities. See the [Helm guide](distribution/helm.md) for rollout options.
+
+Detection rules, canaries, allowlists, and Hub-side deterministic workload
+auto-baselines (`vulnfrog runtime baselines list|show|promote|freeze|delete`)
+are documented in
 [DETECTION_AND_COMPLIANCE.md](DETECTION_AND_COMPLIANCE.md#enable-and-tune-the-sensor).
 
 ### Discovery endpoints
