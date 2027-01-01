@@ -652,11 +652,11 @@ rotation (`hosts:rotate-token`). `hosts:rotate-token` is also excluded from the
 API-key scopes; it is granted to `owner` and `admin` system roles (or a custom role
 with that permission). For OAuth callers, rotating or revoking host agent tokens
 requires **both** a workspace role that grants `hosts:rotate-token` **and** OAuth
-consent for it: on the consent page, choose **Authorize selected** and check
-`hosts:rotate-token` under **Admin & Destructive** (Fleet Operator excludes it).
+consent for it. Choose **Custom permissions**, check `hosts:rotate-token`
+under **Admin & Destructive**, and click **Authorize**.
 Explicitly scoped `hosts:rotate-token` API keys and legacy `admin` API keys
 authorize rotation independently without OAuth consent. If you need those
-permissions from the CLI or MCP, choose **Authorize selected** in the consent
+permissions from the CLI or MCP, choose **Custom permissions** in the consent
 picker and check the needed permissions, or run `vulnfrog server key create` on the
 server host.
 
@@ -746,7 +746,7 @@ you approve it in a browser or headlessly on the server with
 `compliance:export`), or `--scope` to pin granular permissions before consent. On
 the consent page, the **Read-only Triage** preset is narrower than the legacy
 `read` scope: it grants only requested permissions ending in `:read` (no
-`compliance:export`), so pick **Authorize selected** if you need
+`compliance:export`), so pick **Custom permissions** if you need
 `compliance:export`. API keys created with the legacy `read` scope likewise include
 `compliance:export`. An explicit `--key` or `VULNFROG_API_KEY` overrides saved
 OAuth tokens; an explicit `--url` preserves saved OAuth credentials when the
@@ -1083,7 +1083,7 @@ without deleting the host record or losing history. For OAuth callers, the
 commands require `hosts:rotate-token` in both the workspace role (`owner`,
 `admin`, or a custom role with that permission; excluded from `member`, `viewer`,
 and legacy `write` API keys) and OAuth consent (excluded from Fleet Operator;
-choose **Authorize selected** and check `hosts:rotate-token` under
+choose **Custom permissions** and check `hosts:rotate-token` under
 **Admin & Destructive**). Explicitly scoped `hosts:rotate-token` API keys and
 legacy `admin` API keys independently authorize rotation.
 

@@ -102,40 +102,58 @@ registration, and runs an authorization-code flow with PKCE `S256`.
 - Revoked OAuth artifacts are pruned automatically; the server keeps a short
   revocation window so replay is rejected before cleanup.
 
-The consent page (`/oauth/authorize`) and device approval page (`/oauth/device`)
-are zero-JS HTML with one-click presets:
+Both discovery documents advertise only `read`, `write`, and `admin` in
+`scopes_supported`. This keeps authorization URLs short for clients that
+request every advertised scope. Clients can still explicitly request any
+fine-grained permission, such as `hosts:read` or `findings:read`, at
+`/oauth/register`, `/oauth/authorize`, and `/oauth/device`.
 
-| Button | `decision` | Grants |
+### Choose a permission level
+
+On the consent page (`/oauth/authorize`) or device page (`/oauth/device`),
+choose a workspace and a permission level, then click **Authorize**.
+Selecting a card only changes the selection. Both forms work without JavaScript.
+
+| Permission level | `preset` | Grants |
 | --- | --- | --- |
-| **Authorize Read-only Triage (Recommended)** | `approve_readonly` | Requested `*:read` permissions only |
-| **Authorize Fleet Operator** | `approve_operator` | Operational scopes such as `hosts:enroll`, `findings:suppress`, `alerts:write`, `compliance:export`, and `compliance:policy`; excludes admin scopes including API key management (`keys:manage`), member/role/workspace administration, and host deletion/moves |
-| **Authorize selected** | `approve` | The permissions currently checked in the picker |
-| **Deny** | `deny` | No token; the redirect carries `error=access_denied` |
+| **Read-only Triage** (recommended) | `readonly` | Requested permissions ending in `:read`. This excludes `compliance:export`. |
+| **Fleet Operator** | `operator` | Read access and operations such as host enrollment, finding suppression, webhook management, policy updates, and compliance exports. |
+| **Custom permissions** | `custom` | Only the permissions checked under **Customize individual permissions**. Review the checked boxes before authorizing. |
 
-A collapsible `<details>` section, **Customize individual permissions**, exposes
-the requested **Read & Inventory**, **Operations & Triage**, and **Admin &
-Destructive** checkboxes for fine-grained downscoping. When an OAuth/MCP client
-omits `scope`, Vulnfrog treats it as requesting the user's available workspace
-role permissions, which you can immediately narrow with either preset or the
-permission picker. Presets are intersected
-with both the requested scopes and the user's workspace RBAC, and the server
-fails closed when the intersection is empty. Fleet Operator never grants
-`hosts:delete`, `hosts:rotate-token`, `keys:manage`, `workspace:manage`,
-role/member administration, or host moves. `hosts:rotate-token` is grouped under
-**Admin & Destructive** as **Rotate & revoke host agent tokens**. When you need
-API-key or admin access from the CLI/MCP, select **Authorize selected** during
-`vulnfrog login` or OAuth consent and check the needed admin permissions in the
-picker, or run `vulnfrog server key create` on the server host.
+The first available level in the table is selected by default. **Deny** cancels
+the request. The header summarizes the client's request. **Full workspace
+access requested** means the client requested all permissions or omitted
+`scope`. The server limits every grant to the requested scopes, the user's workspace role,
+and the chosen permission level. It rejects an empty intersection.
 
-OAuth consent, device-approval, and redirect responses set
+Fleet Operator excludes API keys, member, role and workspace administration,
+host deletion and moves, and host agent token rotation. For these actions,
+choose **Custom permissions** and review **Admin & Destructive**. For example,
+**Rotate & revoke host agent tokens** grants `hosts:rotate-token` if your role
+allows it.
+
+**Authorize** submits `decision=approve` with the selected `preset`. With
+`custom` or no preset, `perm_picker=1` applies the submitted `perm` values.
+Without the picker, the server uses the allowed permissions. The server
+rejects unknown presets and still accepts the legacy `decision=approve_readonly`
+and `decision=approve_operator` submissions.
+
+### OAuth page security
+
+OAuth HTML pages and callback redirects set `Cache-Control: no-store` and
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
-form-action 'self'` plus `X-Frame-Options: DENY`, `X-Content-Type-Options:
-nosniff`, and `Cache-Control: no-store`. For validated redirect URIs,
-`form-action` appends `https:` for HTTPS callbacks, `http://<host> https:` for
-loopback HTTP callbacks, and `<scheme>: https:` for custom-scheme callbacks so
-multi-hop HTTPS callback chains (for example a client callback redirecting
-across domains) can complete after consent. Invalid, control-character-bearing,
-or malformed redirect URIs fall back to strict `'self'`.
+base-uri 'none'; frame-ancestors 'none'`. HTML pages also set
+`X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
+
+Login, device, invitation, and status pages add `form-action 'self'`. Invalid
+or malformed redirect URIs also get this strict policy. Only consent pages and
+redirects for validated callbacks omit `form-action`. Chromium can check the
+original form policy on subsequent redirects, including an HTTPS callback's
+handoff to a native app. The [`form-action` directive](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/form-action)
+has no `default-src` fallback. The server still requires an exact match to a
+registered redirect URI.
+
+### CLI bridge
 
 For clients that need a local command, `vulnfrog mcp` is a built-in stdio bridge
 to `<server>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. It refreshes OAuth 2.1
@@ -491,7 +509,7 @@ built-in `owner` and `admin` roles, grouped under **Admin & Destructive** as
 **Rotate & revoke host agent tokens** on the OAuth consent page, and explicitly
 excluded from `member`, `viewer`, the legacy `write` API-key scope, and the
 `Fleet Operator` OAuth consent preset. A custom role or API key can grant it
-explicitly; a Fleet Operator client that needs it must use **Authorize selected**
+explicitly. A client that needs it must use **Custom permissions**
 and hold the permission in workspace RBAC.
 
 ### Members, invites, and host moves

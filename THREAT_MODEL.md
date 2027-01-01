@@ -238,9 +238,21 @@ Hub-side baselining (`ebpf_workload_baselines`, schema v33) builds deterministic
 
 Cloud posture snapshots (`cloud_posture_snapshots`, `cloud_assets`, schema v34) persist provider, account, region, collector coverage, assets, findings, and content hash per workspace. `POST /api/v1/cloud/snapshots` and `DELETE /api/v1/cloud/snapshots/{id}` require `hosts:enroll`; `GET /api/v1/cloud/snapshots`, `GET /api/v1/cloud/snapshots/{id}`, and `GET /api/v1/cloud/posture` require `hosts:read`; ingest and delete append governance audit events. Payloads are capped at 4 MiB and 5,000 assets plus 5,000 findings per snapshot, scrubbed for secrets, and validated for provider/account consistency. Cloud coverage is treated honestly: incomplete, truncated, non-authoritative, or error-bearing snapshots produce coverage caveats, mark posture incomplete, and carry those caveats into attack paths; missing or unobserved domains are not treated as clean or resolved. Cloud assets link to hosts only through explicit, unambiguous matches (instance ID, canonical IP without ambiguous matches on either side, or cluster name), and every edge records its linkage. Attack paths merge cloud network ingress, host exposure, IMDS or broad service-account pivots, IAM privilege, and public storage, KMS, or Kubernetes API exposure into `GET /api/v1/attack-paths` and cloud posture responses, and are projected through normal host/finding permissions. `vulnfrog://cloud/posture` and `vulnfrog://cloud/snapshots/{id}` require `hosts:read`; delegated and case-scoped tokens are denied.
 
-### OAuth multi-hop HTTPS callback CSP hardening and consent clarity (`internal/api/oauth.go`, `internal/api/oauth_templates.go`)
+### OAuth callback policy and consent (`internal/api/oauth.go`, `internal/api/oauth_templates.go`)
 
-The OAuth authorize form-action CSP permits `https:` for validated HTTPS redirect URIs so multi-hop HTTPS callback chains work, keeps `http://<host> https:` for validated loopback HTTP redirect URIs and `<scheme>: https:` for validated custom-scheme redirect URIs (including error redirects to a validated callback), rejects control characters, whitespace, malformed hosts, userinfo, fragments, and unsafe schemes during redirect URI validation, and falls back to the strict `'self'` CSP on invalid/malformed redirect URIs and strict error pages. Consent and device pages clarify immediate preset actions, explain an empty permission set, and return `400` with guidance when a session user submits without choosing an option.
+Chromium can apply the originating form's CSP to an entire callback chain,
+including a native app handoff after HTTPS redirects. Consent and callback
+redirects omit `form-action` only for a validated redirect URI. This removes the
+browser's form target restriction on the consent page. The form posts to the
+current URL, carries no password or device code, and requires CSRF validation
+and an exact match against the client's registered redirect URIs. The policy
+retains `default-src 'none'`, `base-uri 'none'`, and `frame-ancestors 'none'`.
+Login, device, invitation, and status pages and invalid or malformed callbacks
+keep `form-action 'self'`.
+
+Selecting a permission level does not submit the form. **Authorize** applies
+the chosen level within the requested scopes and workspace role. An unknown
+level or empty permission intersection returns an error without a grant.
 
 ## Prompt-Injection Defenses and Secret Scrubbing
 

@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,7 +148,7 @@ func oauthAuthorizationCode(t *testing.T, env *testEnv, browser *http.Client, cl
 		}
 		csrf = oauthCSRF(t, body)
 	}
-	if !strings.Contains(body, "Authorize selected") {
+	if !strings.Contains(body, oauthAuthorizeButton) {
 		t.Fatalf("authorize did not render consent: %s", body)
 	}
 
@@ -192,6 +193,7 @@ func oauthTokenRequest(t *testing.T, env *testEnv, values url.Values) (*http.Res
 func TestOAuthDiscoveryEndpoints(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t)
+	wantScopes := []string{"read", "write", "admin"}
 
 	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"} {
 		var doc struct {
@@ -208,13 +210,8 @@ func TestOAuthDiscoveryEndpoints(t *testing.T) {
 		if len(doc.AuthorizationServers) != 1 || doc.AuthorizationServers[0] == "" {
 			t.Fatalf("%s authorization_servers = %+v", path, doc.AuthorizationServers)
 		}
-		if len(doc.ScopesSupported) != len(models.AllPermissions())+3 {
-			t.Fatalf("%s scopes_supported = %d entries, want %d", path, len(doc.ScopesSupported), len(models.AllPermissions())+3)
-		}
-		for _, scope := range []string{"read", "write", "admin", models.PermHostsRead} {
-			if !containsString(doc.ScopesSupported, scope) {
-				t.Fatalf("%s missing scope %q", path, scope)
-			}
+		if !slices.Equal(doc.ScopesSupported, wantScopes) {
+			t.Fatalf("%s scopes_supported = %v, want %v", path, doc.ScopesSupported, wantScopes)
 		}
 		if len(doc.BearerMethods) != 1 || doc.BearerMethods[0] != "header" {
 			t.Fatalf("%s bearer methods = %+v", path, doc.BearerMethods)
@@ -236,6 +233,9 @@ func TestOAuthDiscoveryEndpoints(t *testing.T) {
 	}
 	resp := env.request(http.MethodGet, "/.well-known/oauth-authorization-server", nil, "", &server)
 	requireStatus(t, resp, http.StatusOK)
+	if !slices.Equal(server.ScopesSupported, wantScopes) {
+		t.Fatalf("authorization server scopes_supported = %v, want %v", server.ScopesSupported, wantScopes)
+	}
 	for _, endpoint := range []string{server.AuthorizationEnd, server.TokenEndpoint, server.RegistrationEnd, server.DeviceEndpoint, server.RevocationEndpoint} {
 		if !strings.HasPrefix(endpoint, server.Issuer+"/oauth/") {
 			t.Fatalf("endpoint %q does not belong to issuer %q", endpoint, server.Issuer)
@@ -252,6 +252,55 @@ func TestOAuthDiscoveryEndpoints(t *testing.T) {
 	}
 	if len(server.TokenAuthMethods) != 1 || server.TokenAuthMethods[0] != "none" {
 		t.Fatalf("token auth methods = %+v", server.TokenAuthMethods)
+	}
+}
+
+func TestOAuthFineGrainedScopes(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	env.setupAdmin()
+	browser := oauthBrowser(t)
+	oauthSessionLogin(t, env, browser, "admin@example.com", "supersecret")
+	redirect := "https://www.cursor.com/agents/mcp/oauth/callback"
+	all := strings.Join(models.AllPermissions(), " ")
+	for _, tc := range []struct {
+		scope, summary, preset string
+	}{
+		{"hosts:read findings:read", "2 scopes requested", "custom"},
+		{"hosts:enroll", "1 scope requested", "operator"},
+		{all, "Full workspace access requested", "readonly"},
+		{"read write admin " + all, "Full workspace access requested", "readonly"},
+	} {
+		var registration struct {
+			ClientID string `json:"client_id"`
+		}
+		resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+			"redirect_uris": []string{redirect},
+			"scope":         tc.scope,
+		}, "", &registration)
+		requireStatus(t, resp, http.StatusCreated)
+		_, challenge := oauthPKCE(t)
+		params := oauthAuthorizeValues(registration.ClientID, redirect, tc.scope, "fine-grained", challenge)
+		_, consent := oauthConsentPage(t, env, browser, params, "", "")
+		device := oauthStartDevice(t, env, tc.scope)
+		_, approval := oauthDeviceConsent(t, env, browser, device["user_code"].(string))
+		for page, body := range map[string]string{"consent": consent, "device": approval} {
+			header, _, ok := strings.Cut(body, "<form")
+			if !ok || !strings.Contains(header, tc.summary) || strings.Contains(header, tc.scope) {
+				t.Fatalf("%s header should summarize %q as %q", page, tc.scope, tc.summary)
+			}
+			oauthAssertSelectedPreset(t, body, tc.preset)
+			_, picker, _ := strings.Cut(body, `<details class="perm-details">`)
+			want := models.PermissionsForScopes(strings.Fields(tc.scope))
+			if strings.Count(picker, `name="perm"`) != len(want) {
+				t.Fatalf("%s picker should offer %d permissions for %q", page, len(want), tc.scope)
+			}
+			for _, perm := range want {
+				if !strings.Contains(picker, `name="perm" value="`+perm+`"`) {
+					t.Fatalf("%s picker missing %q", page, perm)
+				}
+			}
+		}
 	}
 }
 
@@ -468,7 +517,7 @@ func TestOAuthDeviceFlow(t *testing.T) {
 	if !strings.Contains(body, userCode) {
 		t.Fatalf("device page missing user code %q: %s", userCode, body)
 	}
-	if !strings.Contains(body, "Requested access") {
+	if !strings.Contains(body, "1 scope requested") {
 		t.Fatalf("device page missing requested access: %s", body)
 	}
 	csrf := oauthCSRF(t, body)
@@ -559,6 +608,7 @@ func TestInviteAcceptancePage(t *testing.T) {
 	browser := oauthBrowser(t)
 	resp, body := oauthGet(t, browser, env.server.URL+"/invite/"+rawToken)
 	requireStatus(t, resp, http.StatusOK)
+	oauthAssertCSP(t, resp, oauthStrictCSPValue)
 	for _, want := range []string{"Join Default", "invitee@example.com", "member", "password"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("invite page missing %q: %s", want, body)
@@ -571,6 +621,7 @@ func TestInviteAcceptancePage(t *testing.T) {
 		"password":   {"invitee-pass-123"},
 	})
 	requireStatus(t, resp, http.StatusOK)
+	oauthAssertCSP(t, resp, oauthStrictCSPValue)
 	if !strings.Contains(body, "vulnfrog login") {
 		t.Fatalf("invite confirmation missing login command: %s", body)
 	}
@@ -1053,11 +1104,15 @@ func TestOAuthViewerCannotEscalateToAdminScope(t *testing.T) {
 	}, accessToken, nil), http.StatusForbidden)
 }
 
-const oauthStrictCSPValue = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+const (
+	oauthConsentCSPValue = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+	oauthStrictCSPValue  = oauthConsentCSPValue + "; form-action 'self'"
+	oauthAuthorizeButton = `<button class="primary" type="submit" name="decision" value="approve">Authorize</button>`
+)
 
 func oauthAssertCSP(t *testing.T, resp *http.Response, want string) {
 	t.Helper()
-	if got := resp.Header.Get("Content-Security-Policy"); got != want {
+	if got := resp.Header.Values("Content-Security-Policy"); len(got) != 1 || got[0] != want {
 		t.Fatalf("Content-Security-Policy = %q, want %q", got, want)
 	}
 }
@@ -1237,12 +1292,11 @@ func TestOAuthAuthorizeCSPFormAction(t *testing.T) {
 	cases := []struct {
 		name     string
 		redirect string
-		source   string
 	}{
-		{"localhost", "http://localhost:9999/cb", "http://localhost:9999 https:"},
-		{"loopback", "http://127.0.0.1:9999/cb", "http://127.0.0.1:9999 https:"},
-		{"https", "https://client.example/cb", "https:"},
-		{"custom scheme", "cursor://callback", "cursor: https:"},
+		{"localhost", "http://localhost:9999/cb"},
+		{"loopback", "http://127.0.0.1:9999/cb"},
+		{"https", "https://www.cursor.com/agents/mcp/oauth/callback"},
+		{"custom scheme", "cursor://callback"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1250,7 +1304,6 @@ func TestOAuthAuthorizeCSPFormAction(t *testing.T) {
 			clientID := registration["client_id"].(string)
 			_, challenge := oauthPKCE(t)
 			params := oauthAuthorizeValues(clientID, tc.redirect, "read", "csp-state", challenge)
-			want := oauthStrictCSPValue + " " + tc.source
 			browser := oauthBrowser(t)
 
 			resp, body := oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
@@ -1267,12 +1320,12 @@ func TestOAuthAuthorizeCSPFormAction(t *testing.T) {
 			login.Set("password", "supersecret")
 			resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", login)
 			requireStatus(t, resp, http.StatusOK)
-			oauthAssertCSP(t, resp, want)
+			oauthAssertCSP(t, resp, oauthConsentCSPValue)
 
 			resp, body = oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
 			requireStatus(t, resp, http.StatusOK)
-			oauthAssertCSP(t, resp, want)
-			if !strings.Contains(body, "Authorize selected") {
+			oauthAssertCSP(t, resp, oauthConsentCSPValue)
+			if !strings.Contains(body, oauthAuthorizeButton) {
 				t.Fatalf("consent page missing permission picker: %s", body)
 			}
 
@@ -1281,7 +1334,7 @@ func TestOAuthAuthorizeCSPFormAction(t *testing.T) {
 			approve.Set("decision", "approve")
 			resp, _ = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", approve)
 			requireStatus(t, resp, http.StatusFound)
-			oauthAssertCSP(t, resp, want)
+			oauthAssertCSP(t, resp, oauthConsentCSPValue)
 
 			resp, body = oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
 			requireStatus(t, resp, http.StatusOK)
@@ -1290,13 +1343,13 @@ func TestOAuthAuthorizeCSPFormAction(t *testing.T) {
 			deny.Set("decision", "deny")
 			resp, _ = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", deny)
 			requireStatus(t, resp, http.StatusFound)
-			oauthAssertCSP(t, resp, want)
+			oauthAssertCSP(t, resp, oauthConsentCSPValue)
 
 			invalid := oauthCloneValues(params)
 			invalid.Set("scope", "not-a-scope")
 			resp, _ = oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+invalid.Encode())
 			requireStatus(t, resp, http.StatusFound)
-			oauthAssertCSP(t, resp, want)
+			oauthAssertCSP(t, resp, oauthConsentCSPValue)
 		})
 	}
 }
@@ -1338,26 +1391,26 @@ func TestOAuthCSPStrictOnErrorsAndDevice(t *testing.T) {
 		"http://127.0.0.1:9999/cb\t",
 		"http://127.0.0.1:9999/cb\r",
 		"http://127.0.0.1:9999/cb\u00a0",
-		"http://user:pass@127.0.0.1:9999/cb",
+		"https://client.example/cb#fragment",
+		"https://client.example/%ZZ",
+		"/cb",
 		"https://:443/cb",
 		"http://:8080/cb",
 		"https://client.example/cb\u009f",
 		"javascript:alert(1)",
 		"intent://foo",
 	}
+	for _, redirect := range malicious {
+		resp := env.request(http.MethodPost, "/oauth/register", map[string]any{
+			"client_name": "bad", "redirect_uris": []string{redirect},
+		}, "", nil)
+		requireStatus(t, resp, http.StatusBadRequest)
+	}
+	// The CSP guard is stricter than registration, including for existing clients.
+	malformed := append(malicious, "http://user:pass@127.0.0.1:9999/cb", "https://client.example/cb;param", "https://client.example/cb#")
 	authedBrowser := oauthBrowser(t)
 	oauthSessionLogin(t, env, authedBrowser, "admin@example.com", "supersecret")
-	for i, redirect := range malicious {
-		regBody, _ := json.Marshal(map[string]any{"client_name": "bad", "redirect_uris": []string{redirect}})
-		regResp, err := http.Post(env.server.URL+"/oauth/register", "application/json", bytes.NewReader(regBody))
-		if err != nil {
-			t.Fatalf("register malicious redirect %q: %v", redirect, err)
-		}
-		regResp.Body.Close()
-		if redirect != "http://user:pass@127.0.0.1:9999/cb" && redirect != "http://127.0.0.1:9999/cb; form-action *" && regResp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("register malicious redirect %q status = %d, want 400", redirect, regResp.StatusCode)
-		}
-
+	for i, redirect := range malformed {
 		clientID := fmt.Sprintf("cli_malicious_%d", i)
 		if err := env.store.CreateOAuthClient(context.Background(), models.OAuthClient{
 			ClientID:                clientID,
@@ -1377,6 +1430,10 @@ func TestOAuthCSPStrictOnErrorsAndDevice(t *testing.T) {
 		resp, _ = oauthGet(t, authedBrowser, env.server.URL+"/oauth/authorize?"+params.Encode())
 		requireStatus(t, resp, http.StatusOK)
 		oauthAssertCSP(t, resp, oauthStrictCSPValue)
+		// An invalid scope exercises the callback redirect or its parse-error page.
+		params.Set("scope", "unknown")
+		resp, _ = oauthGet(t, authedBrowser, env.server.URL+"/oauth/authorize?"+params.Encode())
+		oauthAssertCSP(t, resp, oauthStrictCSPValue)
 	}
 }
 
@@ -1394,12 +1451,13 @@ func TestOAuthAuthorizePermissionDownscoping(t *testing.T) {
 	if strings.Contains(strings.ToLower(body), "<script") {
 		t.Fatalf("consent page must not contain scripts")
 	}
-	for _, want := range []string{"Read &amp; Inventory", "Operations &amp; Triage", `name="perm"`, `name="perm_picker" value="1"`, "Authorize selected", "Read-only"} {
+	for _, want := range []string{"Read &amp; Inventory", "Operations &amp; Triage", `name="perm"`, `name="perm_picker" value="1"`, oauthAuthorizeButton, "Read-only"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("consent page missing %q: %s", want, body)
 		}
 	}
 
+	params.Set("preset", "custom")
 	resp, body := oauthSubmitConsent(t, env, browser, params, csrf, "approve", []string{"hosts:read", "findings:read"}, true)
 	requireStatus(t, resp, http.StatusFound)
 	tokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier)
@@ -1427,7 +1485,7 @@ func TestOAuthAuthorizeReadOnlyDecision(t *testing.T) {
 	if strings.Contains(strings.ToLower(body), "<script") {
 		t.Fatalf("consent page must not contain scripts")
 	}
-	if !strings.Contains(body, `value="approve_readonly"`) {
+	if !strings.Contains(body, `type="radio" name="preset" value="readonly" checked`) {
 		t.Fatalf("consent page missing read-only action: %s", body)
 	}
 	resp, _ := oauthSubmitConsent(t, env, browser, params, csrf, "approve_readonly", nil, false)
@@ -1505,37 +1563,51 @@ func oauthAssertOperatorScope(t *testing.T, scope string) {
 	}
 }
 
+func oauthAssertSelectedPreset(t *testing.T, body, want string) {
+	t.Helper()
+	checked := regexp.MustCompile(`type="radio" name="preset" value="([^"]+)" checked`).FindAllStringSubmatch(body, -1)
+	if len(checked) != 1 || checked[0][1] != want {
+		t.Fatalf("checked presets = %v, want only %q", checked, want)
+	}
+}
+
 func oauthAssertPresetConsentHTML(t *testing.T, body string) {
 	t.Helper()
+	oauthAssertSelectedPreset(t, body, "readonly")
 	for _, want := range []string{
-		"<details",
+		`<svg width="34" height="30" viewBox="0 0 64 56"`,
+		"<legend>Permission level</legend>",
+		`<details class="perm-details">`,
 		"<summary>Customize individual permissions",
 		`name="perm_picker" value="1"`,
-		`value="approve_readonly"`,
-		`value="approve_operator"`,
-		`value="approve"`,
-		`value="deny"`,
+		`type="radio" name="preset" value="operator"`,
+		`type="radio" name="preset" value="custom"`,
+		oauthAuthorizeButton,
+		`<button class="ghost" type="submit" name="decision" value="deny">Deny</button>`,
 		"Fleet Operator",
-		"Fleet Operator:",
-		"Read-only Triage:",
-		"Authorize selected:",
+		"Read-only Triage",
+		"Recommended",
+		"Custom permissions",
 		"keys:manage",
-		"excludes",
+		"Excludes",
 		"managing users/roles/workspaces",
 		"host deletion/moves",
-		"admin scopes",
+		"admin or destructive scopes",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("consent page missing %q: %s", want, body)
 		}
 	}
-	formIdx := strings.Index(body, "<form")
-	presetIdx := strings.Index(body, `class="preset-actions"`)
-	guideIdx := strings.Index(body, `class="preset-guide"`)
-	detailsIdx := strings.Index(body, "<details")
-	formCloseIdx := strings.Index(body, "</form>")
-	if formIdx < 0 || presetIdx < 0 || guideIdx < 0 || detailsIdx < 0 || formCloseIdx < 0 || !(formIdx < presetIdx && presetIdx < guideIdx && guideIdx < detailsIdx && detailsIdx < formCloseIdx) {
-		t.Fatalf("consent form/picker ordering invalid: %s", body)
+	if strings.Count(body, `type="submit"`) != 2 || strings.Count(body, `name="preset"`) != 3 {
+		t.Fatalf("expected three preset radios and only Authorize and Deny submit buttons")
+	}
+	rest := body
+	for _, marker := range []string{"<form", `class="presets"`, "<details", "</details>", oauthAuthorizeButton, "</form>"} {
+		var ok bool
+		_, rest, ok = strings.Cut(rest, marker)
+		if !ok {
+			t.Fatalf("consent form missing or misplaced %q", marker)
+		}
 	}
 	if strings.Contains(strings.ToLower(body), "<script") {
 		t.Fatalf("consent page must not contain scripts")
@@ -1556,13 +1628,11 @@ func TestOAuthAuthorizeOperatorPreset(t *testing.T) {
 	resp, body := oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params.Encode())
 	requireStatus(t, resp, http.StatusOK)
 	csrf := oauthCSRF(t, body)
-	oauthAssertCSP(t, resp, oauthStrictCSPValue+" http://127.0.0.1:9999 https:")
+	oauthAssertCSP(t, resp, oauthConsentCSPValue)
 	oauthAssertPresetConsentHTML(t, body)
-	if !strings.Contains(body, "Authorize Read-only Triage (Recommended)") || !strings.Contains(body, "Authorize Fleet Operator") {
-		t.Fatalf("consent page missing clear immediate preset button labels: %s", body)
-	}
 
-	resp, _ = oauthSubmitConsent(t, env, browser, params, csrf, "approve_operator", nil, false)
+	params.Set("preset", "operator")
+	resp, _ = oauthSubmitConsent(t, env, browser, params, csrf, "approve", models.AllPermissions(), true)
 	requireStatus(t, resp, http.StatusFound)
 	tokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier)
 	scope, _ := tokens["scope"].(string)
@@ -1584,8 +1654,8 @@ func TestOAuthAuthorizeOperatorPreset(t *testing.T) {
 	adminVerifier, adminChallenge := oauthPKCE(t)
 	adminParams := oauthAuthorizeValues(clientID, redirectURI, "admin", "admin-approve", adminChallenge)
 	csrf, body = oauthConsentPage(t, env, browser, adminParams, "", "")
-	if !strings.Contains(body, "Authorize selected:") || !strings.Contains(body, "admin scopes") {
-		t.Fatalf("admin consent page missing authorize-selected admin scope description: %s", body)
+	if !strings.Contains(body, "Custom permissions") || !strings.Contains(body, "admin or destructive scopes") {
+		t.Fatalf("admin consent page missing custom permission description: %s", body)
 	}
 	resp, _ = oauthSubmitConsent(t, env, browser, adminParams, csrf, "approve", nil, false)
 	requireStatus(t, resp, http.StatusFound)
@@ -1653,10 +1723,10 @@ func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
 		params := oauthAuthorizeValues(clientID, redirectURI, "admin", "member-operator", challenge)
 
 		csrf, body := oauthConsentPage(t, env, browser, params, "", "")
-		if !strings.Contains(body, `value="approve_operator"`) {
+		if !strings.Contains(body, `type="radio" name="preset" value="operator"`) {
 			t.Fatalf("member consent page missing operator preset: %s", body)
 		}
-		for _, want := range []string{"Fleet Operator:", "excludes", "keys:manage", "Authorize selected:", "admin scopes"} {
+		for _, want := range []string{"Fleet Operator", "Excludes", "keys:manage", "Custom permissions", "admin or destructive scopes"} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("member consent page missing preset description %q: %s", want, body)
 			}
@@ -1684,13 +1754,13 @@ func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
 		params := oauthAuthorizeValues(clientID, redirectURI, "admin", "viewer-operator", challenge)
 
 		csrf, body := oauthConsentPage(t, env, browser, params, "", "")
-		if strings.Contains(body, `value="approve_operator"`) {
+		if strings.Contains(body, `type="radio" name="preset" value="operator"`) {
 			t.Fatalf("viewer consent page should not offer the operator preset: %s", body)
 		}
 		if strings.Contains(body, "Fleet Operator") {
 			t.Fatalf("viewer consent page should not render the Fleet Operator description: %s", body)
 		}
-		if !strings.Contains(body, "Read-only Triage:") || !strings.Contains(body, "Authorize selected:") {
+		if !strings.Contains(body, "Read-only Triage") || !strings.Contains(body, "Custom permissions") {
 			t.Fatalf("viewer consent page missing available preset descriptions: %s", body)
 		}
 		if strings.Contains(strings.ToLower(body), "<script") {
@@ -1727,6 +1797,68 @@ func TestOAuthOperatorPresetRespectsRBAC(t *testing.T) {
 	})
 }
 
+func TestOAuthPresetValidation(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	env.setupAdmin()
+	redirect := "https://client.example/cb"
+	clientID := oauthRegisterClient(t, env, redirect)["client_id"].(string)
+	browser := oauthBrowser(t)
+	oauthSessionLogin(t, env, browser, "admin@example.com", "supersecret")
+
+	for _, path := range []string{"/oauth/authorize", "/oauth/device/approve"} {
+		t.Run(path, func(t *testing.T) {
+			verifier, challenge := oauthPKCE(t)
+			form := oauthAuthorizeValues(clientID, redirect, "admin", "preset", challenge)
+			var csrf, deviceCode string
+			csp := oauthConsentCSPValue
+			if path == "/oauth/device/approve" {
+				device := oauthStartDevice(t, env, "admin")
+				deviceCode = device["device_code"].(string)
+				userCode := device["user_code"].(string)
+				csrf, _ = oauthDeviceConsent(t, env, browser, userCode)
+				form = url.Values{"user_code": {userCode}}
+				csp = oauthStrictCSPValue
+			} else {
+				csrf, _ = oauthConsentPage(t, env, browser, form, "", "")
+			}
+			form.Set("csrf_token", csrf)
+			form.Set("decision", "approve")
+			form.Set("perm_picker", "1")
+			form.Set("perm", "keys:manage")
+			form.Set("preset", "invalid")
+			resp, body := oauthPostForm(t, browser, env.server.URL+path, form)
+			requireStatus(t, resp, http.StatusBadRequest)
+			oauthAssertCSP(t, resp, csp)
+			if resp.Header.Get("Location") != "" || !strings.Contains(body, "Select a valid permission level to authorize, or click Deny.") {
+				t.Fatal("unknown preset must be rejected even with a valid checkbox")
+			}
+
+			form.Set("csrf_token", oauthCSRF(t, body))
+			form.Set("preset", " Operator ")
+			form.Set("workspace_id", "missing-workspace")
+			resp, body = oauthPostForm(t, browser, env.server.URL+path, form)
+			requireStatus(t, resp, http.StatusForbidden)
+			oauthAssertSelectedPreset(t, body, "operator")
+			if !strings.Contains(body, `name="perm" value="keys:manage" checked`) || strings.Contains(body, `name="perm" value="hosts:read" checked`) {
+				t.Fatal("validation should preserve custom checkboxes independently of the preset")
+			}
+
+			form.Set("csrf_token", oauthCSRF(t, body))
+			form.Del("workspace_id")
+			resp, _ = oauthPostForm(t, browser, env.server.URL+path, form)
+			var tokens map[string]any
+			if deviceCode != "" {
+				requireStatus(t, resp, http.StatusOK)
+				tokens = oauthExchangeDevice(t, env, deviceCode)
+			} else {
+				tokens = oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirect, clientID, verifier)
+			}
+			oauthAssertOperatorScope(t, tokens["scope"].(string))
+		})
+	}
+}
+
 func TestOAuthAuthorizeEmptyPermissionSelectionRejected(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t)
@@ -1738,8 +1870,10 @@ func TestOAuthAuthorizeEmptyPermissionSelectionRejected(t *testing.T) {
 	browser := oauthBrowser(t)
 
 	csrf, _ := oauthConsentPage(t, env, browser, params, "admin@example.com", "supersecret")
+	params.Set("preset", "custom")
 	resp, body := oauthSubmitConsent(t, env, browser, params, csrf, "approve", nil, true)
 	requireStatus(t, resp, http.StatusBadRequest)
+	oauthAssertSelectedPreset(t, body, "custom")
 	if !strings.Contains(body, "Select at least one permission to authorize, or click Deny.") {
 		t.Fatalf("missing empty-selection error: %s", body)
 	}
@@ -1817,13 +1951,16 @@ func TestOAuthDevicePermissionDownscoping(t *testing.T) {
 	userCode := device["user_code"].(string)
 	deviceCode := device["device_code"].(string)
 	csrf, body := oauthDeviceConsent(t, env, browser, userCode)
-	for _, want := range []string{"Read &amp; Inventory", `name="perm_picker" value="1"`, `name="perm"`, "Authorize selected", "Read-only"} {
+	for _, want := range []string{"Read &amp; Inventory", `name="perm_picker" value="1"`, `name="perm"`, oauthAuthorizeButton, "Read-only"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("device page missing %q: %s", want, body)
 		}
 	}
 
-	resp, body := oauthSubmitDevice(t, env, browser, userCode, csrf, "approve", []string{"hosts:read"}, true)
+	resp, body := oauthPostForm(t, browser, env.server.URL+"/oauth/device/approve", url.Values{
+		"user_code": {userCode}, "csrf_token": {csrf}, "decision": {"approve"},
+		"preset": {"custom"}, "perm_picker": {"1"}, "perm": {"hosts:read"},
+	})
 	requireStatus(t, resp, http.StatusOK)
 	if !strings.Contains(body, "Device approved") {
 		t.Fatalf("unexpected device approval page: %s", body)
@@ -2305,7 +2442,7 @@ func TestOIDCSSOLoginResumesAuthorizeAndDeviceFlows(t *testing.T) {
 	}
 
 	resp, body = oauthGet(t, browser, env.server.URL+authorizePath)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Authorize selected") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, oauthAuthorizeButton) {
 		t.Fatalf("authorize after SSO status = %d, body = %s", resp.StatusCode, body)
 	}
 	csrf := oauthCSRF(t, body)
@@ -2366,7 +2503,7 @@ func TestOIDCSSOLoginResumesAuthorizeAndDeviceFlows(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("device page status = %d: %s", resp.StatusCode, body)
 	}
-	if !strings.Contains(body, "sso@example.com") || !strings.Contains(body, "Authorize selected") {
+	if !strings.Contains(body, "sso@example.com") || !strings.Contains(body, oauthAuthorizeButton) {
 		t.Fatalf("device page not signed in via SSO: %s", body)
 	}
 	csrf = oauthCSRF(t, body)
@@ -2609,7 +2746,7 @@ func TestOIDCDisablePasswordLogin(t *testing.T) {
 		t.Fatalf("SSO login status = %d: %s", resp.StatusCode, body)
 	}
 	resp, body = oauthGet(t, browser, env.server.URL+authorizePath)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Authorize selected") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, oauthAuthorizeButton) {
 		t.Fatalf("consent after SSO status = %d: %s", resp.StatusCode, body)
 	}
 	form := url.Values{}
@@ -2789,7 +2926,7 @@ func TestOAuthDeviceFreshBrowserShowsPermissionConsentAfterLogin(t *testing.T) {
 	}
 	resp, consentHTML := oauthPostForm(t, browser, env.server.URL+"/oauth/device/approve", login)
 	requireStatus(t, resp, http.StatusOK)
-	if !strings.Contains(consentHTML, `name="perm_picker" value="1"`) || !strings.Contains(consentHTML, `value="approve_readonly"`) {
+	if !strings.Contains(consentHTML, `name="perm_picker" value="1"`) || !strings.Contains(consentHTML, `type="radio" name="preset" value="readonly" checked`) {
 		t.Fatalf("post-login device page missing permission picker/read-only action: %s", consentHTML)
 	}
 
@@ -2805,7 +2942,9 @@ func TestOAuthDeviceFreshBrowserShowsPermissionConsentAfterLogin(t *testing.T) {
 		"csrf_token":  {oauthCSRF(t, consentHTML)},
 		"user_code":   {deviceData.UserCode},
 		"perm_picker": {"1"},
-		"decision":    {"approve_readonly"},
+		"decision":    {"approve"},
+		"preset":      {"readonly"},
+		"perm":        {"hosts:delete", "compliance:export"},
 	}
 	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/device/approve", approve)
 	requireStatus(t, resp, http.StatusOK)
@@ -2821,11 +2960,7 @@ func TestOAuthDeviceFreshBrowserShowsPermissionConsentAfterLogin(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &tok); err != nil {
 		t.Fatalf("decode device token: %v", err)
 	}
-	for _, s := range strings.Fields(tok.Scope) {
-		if !strings.HasSuffix(s, ":read") {
-			t.Fatalf("read-only device approval granted non-read scope %q in %q", s, tok.Scope)
-		}
-	}
+	oauthAssertReadOnlyScope(t, tok.Scope)
 }
 
 type failingRotateStore struct {
@@ -3492,7 +3627,7 @@ func TestOAuthAuthorizeEmptyScopePresetsAndMultiHopCSP(t *testing.T) {
 	login.Set("password", "supersecret")
 	resp, body = oauthPostForm(t, browser, env.server.URL+"/oauth/authorize", login)
 	requireStatus(t, resp, http.StatusOK)
-	oauthAssertCSP(t, resp, oauthStrictCSPValue+" https:")
+	oauthAssertCSP(t, resp, oauthConsentCSPValue)
 	oauthAssertPresetConsentHTML(t, body)
 	if !strings.Contains(body, "Full workspace access") {
 		t.Fatalf("empty scope consent page missing Full workspace access label: %s", body)
@@ -3507,10 +3642,10 @@ func TestOAuthAuthorizeEmptyScopePresetsAndMultiHopCSP(t *testing.T) {
 		t.Fatalf("empty decision did not render visible error banner: %s", body)
 	}
 
-	// Fleet Operator preset succeeds with empty client scope and allows multi-hop HTTPS redirects.
+	// Legacy decisions still work with an empty client scope and multi-hop redirects.
 	resp, _ = oauthSubmitConsent(t, env, browser, params, oauthCSRF(t, body), "approve_operator", nil, false)
 	requireStatus(t, resp, http.StatusFound)
-	oauthAssertCSP(t, resp, oauthStrictCSPValue+" https:")
+	oauthAssertCSP(t, resp, oauthConsentCSPValue)
 	tokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier)
 	oauthAssertOperatorScope(t, tokens["scope"].(string))
 
@@ -3519,14 +3654,11 @@ func TestOAuthAuthorizeEmptyScopePresetsAndMultiHopCSP(t *testing.T) {
 	params2 := oauthAuthorizeValues(clientID, redirectURI, "", "grok-ro", challenge2)
 	resp, body = oauthGet(t, browser, env.server.URL+"/oauth/authorize?"+params2.Encode())
 	requireStatus(t, resp, http.StatusOK)
-	resp, _ = oauthSubmitConsent(t, env, browser, params2, oauthCSRF(t, body), "approve_readonly", nil, false)
+	params2.Set("preset", "readonly")
+	resp, _ = oauthSubmitConsent(t, env, browser, params2, oauthCSRF(t, body), "approve", models.AllPermissions(), true)
 	requireStatus(t, resp, http.StatusFound)
 	roTokens := oauthExchangeCode(t, env, oauthCodeFromRedirect(t, resp), redirectURI, clientID, verifier2)
-	for _, p := range strings.Fields(roTokens["scope"].(string)) {
-		if !strings.HasSuffix(p, ":read") {
-			t.Fatalf("read-only preset leaked non-read permission %q", p)
-		}
-	}
+	oauthAssertReadOnlyScope(t, roTokens["scope"].(string))
 
 	// Multi-workspace user (viewer in default, owner in second) can approve Fleet Operator across all workspaces.
 	ws2 := env.createWorkspace(t, "ProdOps", "prodops")
@@ -3544,8 +3676,8 @@ func TestOAuthAuthorizeEmptyScopePresetsAndMultiHopCSP(t *testing.T) {
 	params3 := oauthAuthorizeValues(clientID, redirectURI, "", "multi-ws", challenge3)
 	resp, body = oauthGet(t, multiBrowser, env.server.URL+"/oauth/authorize?"+params3.Encode())
 	requireStatus(t, resp, http.StatusOK)
-	if !strings.Contains(body, `value="approve_operator"`) {
-		t.Fatalf("multi-workspace owner missing Fleet Operator button: %s", body)
+	if !strings.Contains(body, `type="radio" name="preset" value="operator"`) {
+		t.Fatalf("multi-workspace owner missing Fleet Operator radio: %s", body)
 	}
 	resp, _ = oauthSubmitConsent(t, env, multiBrowser, params3, oauthCSRF(t, body), "approve_operator", nil, false)
 	requireStatus(t, resp, http.StatusFound)

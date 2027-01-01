@@ -19,7 +19,10 @@ const (
 	tplOAuthMessage = "oauth_message"
 )
 
-const oauthStrictCSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+const (
+	oauthConsentCSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+	oauthStrictCSP  = oauthConsentCSP + "; form-action 'self'"
+)
 
 type oauthLoginView struct {
 	Title                string
@@ -45,29 +48,35 @@ type oauthPermissionGroup struct {
 	Permissions []oauthPermissionOption
 }
 
-type oauthConsentView struct {
-	Title             string
-	ClientName        string
-	Email             string
-	Scopes            string
-	Error             string
-	Workspaces        []oauthWorkspaceOption
-	HiddenFields      []oauthHiddenField
-	CSRFToken         string
+type oauthPermissionView struct {
 	PermissionGroups  []oauthPermissionGroup
 	ShowReadOnly      bool
 	ShowOperator      bool
+	SelectedPreset    string
 	SelectedPermCount int
 	SelectedWorkspace string
 	WorkspaceLocked   bool
 }
 
+type oauthConsentView struct {
+	oauthPermissionView
+	Title        string
+	ClientName   string
+	Email        string
+	ScopeSummary string
+	Error        string
+	Workspaces   []oauthWorkspaceOption
+	HiddenFields []oauthHiddenField
+	CSRFToken    string
+}
+
 type oauthDeviceView struct {
+	oauthPermissionView
 	Title                string
 	UserCode             string
 	Email                string
 	Error                string
-	Scope                string
+	ScopeSummary         string
 	LoggedIn             bool
 	Workspaces           []oauthWorkspaceOption
 	CSRFToken            string
@@ -75,12 +84,6 @@ type oauthDeviceView struct {
 	OIDCDisplayName      string
 	OIDCLoginURL         string
 	DisablePasswordLogin bool
-	PermissionGroups     []oauthPermissionGroup
-	ShowReadOnly         bool
-	ShowOperator         bool
-	SelectedPermCount    int
-	SelectedWorkspace    string
-	WorkspaceLocked      bool
 }
 
 type oauthInviteView struct {
@@ -113,24 +116,15 @@ func oauthFormActionCSP(redirectURI string) string {
 		return oauthStrictCSP
 	}
 	u, err := url.Parse(redirectURI)
-	if err != nil || u.Scheme == "" || u.Fragment != "" || u.User != nil {
+	if err != nil || u.Scheme == "" || strings.Contains(redirectURI, "#") || u.User != nil {
 		return oauthStrictCSP
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme == "https" {
-		if u.Hostname() == "" {
-			return oauthStrictCSP
-		}
-		// Allow multi-hop HTTPS callback chains (e.g. client callback redirecting across domains).
-		return oauthStrictCSP + " https:"
+	if (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() == "" {
+		return oauthStrictCSP
 	}
-	if scheme == "http" {
-		if u.Hostname() == "" {
-			return oauthStrictCSP
-		}
-		return oauthStrictCSP + " http://" + u.Host + " https:"
-	}
-	return oauthStrictCSP + " " + scheme + ": https:"
+	// Chromium checks form-action across redirects, including a final app scheme
+	// that the registered HTTPS callback does not reveal.
+	return oauthConsentCSP
 }
 
 type oauthPermissionGroupSpec struct {
@@ -298,8 +292,9 @@ h1,p{margin:0}
 h1{font-size:clamp(23px,5vw,28px);line-height:1.25;letter-spacing:-.035em;text-wrap:balance}
 h1 .chip{font-size:.73em;vertical-align:middle;padding:3px 12px;letter-spacing:-.035em}
 .intro,.meta,.hint{color:var(--muted);margin-top:7px}
-.intro strong,.meta strong,.preset-guide strong{font-weight:600;color:var(--fg)}
+.intro strong,.meta strong,.preset strong{font-weight:600;color:var(--fg)}
 .meta{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;font-size:13px}
+.meta .chip,.preset .chip{font-family:inherit}
 .hint{font-size:13px}
 .banner{padding:10px 12px;margin-top:16px;border-radius:10px;background:var(--danger-bg);color:var(--danger-text);border:1px solid rgba(220,38,38,.25)}
 form,.btn-sso,.actions,.presets{margin-top:22px}
@@ -335,7 +330,7 @@ legend{margin-bottom:8px}
 .choice input,.perm-item input{flex:none;width:16px;height:16px;margin:0;accent-color:var(--primary);cursor:pointer}
 .choice:has(:checked),.perm-item:has(:checked){background:var(--tint);border-color:rgba(61,154,58,.4)}
 .choice:has(:checked),.choice:hover,.perm-item:hover{border-color:var(--brand)}
-.actions,.preset-actions{display:flex;flex-wrap:wrap;gap:10px}
+.actions{display:flex;flex-wrap:wrap;gap:10px}
 button,.btn-sso{
   flex:1 1 auto;display:flex;align-items:center;justify-content:center;gap:8px;min-width:0;min-height:44px;
   padding:10px 16px;border-radius:10px;border:1px solid var(--input);background:var(--card);color:inherit;
@@ -344,26 +339,27 @@ button,.btn-sso{
 }
 .primary{background:var(--primary);border-color:transparent;color:var(--on-primary)}
 .primary:hover{background:var(--hover)}
-.secondary{color:var(--green);border-color:rgba(61,154,58,.48)}
-.secondary:hover,.btn-sso:not(.primary):hover{border-color:var(--brand);background:var(--tint)}
+.btn-sso:not(.primary):hover{border-color:var(--brand);background:var(--tint)}
 .ghost:not(:only-child){flex-grow:.25}
 .ghost:hover{color:var(--danger-text);border-color:var(--danger);background:var(--danger-bg)}
 .divider{display:flex;align-items:center;gap:12px;margin:18px 0;color:var(--muted);font-size:13px}
 .divider::before,.divider::after{content:"";flex:1;height:1px;background:var(--border)}
 .divider+form{margin-top:0}
-.preset-hint{margin:0 0 10px}
-.preset-guide{
-  margin:12px 0 16px;padding:14px 16px;border:1px solid var(--border);border-radius:12px;
-  background:var(--bg);color:var(--muted);font-size:13px;line-height:1.55;
-}
-.preset-guide p+p{margin-top:8px}
-.preset-guide .scope-token{display:inline;white-space:nowrap}
-.perm-details{border:1px solid var(--border);border-radius:12px}
+.preset{align-items:flex-start;padding:12px}
+.preset+.preset{margin-top:8px}
+.preset input{margin-top:3px}
+.preset .chip{margin-left:4px;padding:1px 7px;font-size:11px;vertical-align:middle}
+.preset small{display:block;margin-top:3px;color:var(--muted);font-size:13px;font-weight:400}
+.preset .scope-token{display:inline;white-space:nowrap}
+.perm-details{margin-top:12px;border:1px solid var(--border);border-radius:12px}
+.perm-details .hint{margin:12px}
+.presets:has([value=custom]:checked)+.perm-details .hint,
+.presets:has([value=custom]:not(:checked))+.perm-details summary span{display:none}
 summary{display:flex;align-items:center;gap:10px;cursor:pointer;padding:13px 14px;border-radius:inherit;font-weight:600;list-style:none}
 summary::-webkit-details-marker{display:none}
-summary::after{content:"";flex:none;width:8px;height:8px;margin:0 4px 3px 0;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+summary::after{content:"";flex:none;width:8px;height:8px;margin:0 4px 3px auto;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
 summary:hover{color:var(--green)}
-summary span{margin-left:auto;color:var(--muted);font-size:12px;font-weight:500;white-space:nowrap}
+summary span{color:var(--muted);font-size:12px;font-weight:500;white-space:nowrap}
 .perm-details:has(input[checked]:not(:checked),input:checked:not([checked])) summary span{visibility:hidden}
 .perm-details[open] summary{border-radius:12px 12px 0 0;border-bottom:1px solid var(--border)}
 .perm-details[open] summary::after{transform:rotate(225deg);margin-bottom:-3px}
@@ -378,8 +374,6 @@ summary span{margin-left:auto;color:var(--muted);font-size:12px;font-weight:500;
 @media (max-width:520px){
   .field input,select{font-size:16px}
   .brand{margin-bottom:20px;font-size:18px}
-  .preset-actions button{flex-basis:100%}
-  .preset-guide{padding:12px}
   .perm-item span{flex-direction:column;align-items:flex-start}
   summary{font-size:13px;padding:12px 10px}
 }
@@ -399,12 +393,18 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
 
 {{define "brand"}}
 <header class="brand">
-  <svg width="36" height="30" viewBox="0 0 40 32" aria-hidden="true">
-    <path fill="#3d9a3a" d="M2 12a8 8 0 0 1 13-9q5-1 10 0a8 8 0 0 1 13 9c7 9-12 19-18 20C14 31-5 21 2 12Z"/>
-    <path fill="#9bd35a" d="M2 12a8 8 0 0 1 13-9q5-1 10 0a8 8 0 0 1 13 9c4 8-12 16-18 17C14 28-2 20 2 12Z"/>
-    <g fill="#171717"><circle cx="9" cy="8" r="4.5"/><circle cx="31" cy="8" r="4.5"/></g>
-    <g fill="#fff"><circle cx="10.5" cy="6.5" r="1.5"/><circle cx="29.5" cy="6.5" r="1.5"/></g>
-    <path d="M7 16q13 6 26 0M17 12l1 .5m4 0 1-.5" fill="none" stroke="#171717" stroke-width="1.8" stroke-linecap="round"/>
+  <svg width="34" height="30" viewBox="0 0 64 56" fill="none" aria-hidden="true">
+    <path d="M18 3C11.4 3 6.2 8.2 6.2 14.8c0 1.8.4 3.5 1.1 5.1C4.5 22.3 3 25.5 3 29.1c0 10.6 13.4 20.6 26.6 24.4a8.7 8.7 0 0 0 4.8 0C47.6 49.7 61 39.7 61 29.1c0-3.6-1.5-6.8-4.3-9.2.7-1.6 1.1-3.3 1.1-5.1C57.8 8.2 52.6 3 46 3c-4.7 0-8.8 2.7-10.7 6.7a18.2 18.2 0 0 0-6.6 0C26.8 5.7 22.7 3 18 3Z" fill="#4D7C0F"/>
+    <path d="M18 3.2C11.8 3.2 6.9 8.1 6.9 14.3c0 1.8.4 3.5 1.2 5.1-2.2 2.2-3.3 4.8-3.3 7.7 0 9.6 12.6 18.9 25 22.5a8 8 0 0 0 2.2.3V9.1a18.4 18.4 0 0 0-3.3.4C26.8 5.7 22.7 3.2 18 3.2Z" fill="#84C21E"/>
+    <path d="M46 3.2c-4.7 0-8.8 2.5-10.7 6.3a18.4 18.4 0 0 0-3.3-.4v40.8a8 8 0 0 0 2.2-.3c12.4-3.6 25-12.9 25-22.5 0-2.9-1.1-5.5-3.3-7.7.8-1.6 1.2-3.3 1.2-5.1 0-6.2-4.9-11.1-11.1-11.1Z" fill="#77B118"/>
+    <circle cx="17.5" cy="15.2" r="7.4" fill="#1F2320"/>
+    <circle cx="46.5" cy="15.2" r="7.4" fill="#1F2320"/>
+    <circle cx="19.6" cy="12.5" r="2.9" fill="#FFFFFF"/>
+    <circle cx="48.6" cy="12.5" r="2.9" fill="#FFFFFF"/>
+    <ellipse cx="27.6" cy="24.2" rx="2.1" ry="1.35" transform="rotate(20 27.6 24.2)" fill="#222623"/>
+    <ellipse cx="36.4" cy="24.2" rx="2.1" ry="1.35" transform="rotate(-20 36.4 24.2)" fill="#222623"/>
+    <path d="M13.5 31.8C19 37.8 45 37.8 50.5 31.8" stroke="#1F2320" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M11.6 33.4c.7-1.6 1.9-2.8 3.6-3.3M52.4 33.4c-.7-1.6-1.9-2.8-3.6-3.3" stroke="#1F2320" stroke-width="2.4" stroke-linecap="round"/>
   </svg>
   Vulnfrog
 </header>
@@ -421,23 +421,34 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
 {{end}}
 
 {{define "permissions"}}
-  {{if or .ShowReadOnly .ShowOperator}}
   <fieldset class="presets">
-    <legend>Authorize with a preset</legend>
-    <p class="hint preset-hint">Click a preset to authorize immediately, or expand permissions below and click Authorize selected.</p>
-    <div class="preset-actions">
-      {{if .ShowReadOnly}}<button class="primary" type="submit" name="decision" value="approve_readonly">Authorize Read-only Triage (Recommended)</button>{{end}}
-      {{if .ShowOperator}}<button class="secondary" type="submit" name="decision" value="approve_operator">Authorize Fleet Operator</button>{{end}}
-    </div>
+    <legend>Permission level</legend>
+    {{if .ShowReadOnly}}
+    <label class="choice preset">
+      <input type="radio" name="preset" value="readonly"{{if eq .SelectedPreset "readonly"}} checked{{end}}>
+      <span><strong>Read-only Triage</strong> <span class="chip">Recommended</span>
+        <small>View hosts, inventory, findings, compliance, crypto posture, and logs. No write or destructive actions.</small>
+      </span>
+    </label>
+    {{end}}
+    {{if .ShowOperator}}
+    <label class="choice preset">
+      <input type="radio" name="preset" value="operator"{{if eq .SelectedPreset "operator"}} checked{{end}}>
+      <span><strong>Fleet Operator</strong>
+        <small>Enroll and tag hosts, suppress findings, manage webhooks and policy, and export compliance reports. <strong>Excludes</strong> API keys (<code class="scope-token">keys:manage</code>), managing users/roles/workspaces, and host deletion/moves.</small>
+      </span>
+    </label>
+    {{end}}
+    <label class="choice preset">
+      <input type="radio" name="preset" value="custom"{{if eq .SelectedPreset "custom"}} checked{{end}}>
+      <span><strong>Custom permissions</strong>
+        <small>Use the exact checkboxes selected below, including admin or destructive scopes if enabled.</small>
+      </span>
+    </label>
   </fieldset>
-  {{end}}
-  <div class="preset-guide">
-    {{if .ShowReadOnly}}<p><strong>Read-only Triage:</strong> View hosts, inventory, findings, compliance, crypto, and logs. No writes.</p>{{end}}
-    {{if .ShowOperator}}<p><strong>Fleet Operator:</strong> Enroll and tag hosts, suppress findings, manage webhooks and policy, and export compliance reports. It <strong>excludes</strong> API keys (<code class="scope-token">keys:manage</code>), managing users/roles/workspaces, and host deletion/moves.</p>{{end}}
-    <p><strong>Authorize selected:</strong> Grant the checked permissions below, including any admin scopes your role allows for API keys, roles, workspaces, and destructive actions.</p>
-  </div>
   <details class="perm-details">
     <summary>Customize individual permissions <span>{{.SelectedPermCount}} selected</span></summary>
+    <p class="hint">Select <strong>Custom permissions</strong> above to apply these checkboxes.</p>
     <input type="hidden" name="perm_picker" value="1">
     {{range .PermissionGroups}}
     <fieldset class="perm-group">
@@ -450,7 +461,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     {{end}}
   </details>
   <div class="actions">
-    <button class="{{if .ShowReadOnly}}secondary{{else}}primary{{end}}" type="submit" name="decision" value="approve">Authorize selected</button>
+    <button class="primary" type="submit" name="decision" value="approve">Authorize</button>
     <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
   </div>
 {{end}}
@@ -483,7 +494,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
   <h1>Authorize <bdi class="chip">{{.ClientName}}</bdi></h1>
   <div class="meta">
     <p>Signed in as <strong>{{.Email}}</strong></p>
-    <p>Requested access: <code class="chip">{{.Scopes}}</code></p>
+    <p class="chip">{{.ScopeSummary}}</p>
   </div>
   {{if .Error}}<div class="banner" role="alert">{{.Error}}</div>{{end}}
   <form method="post">
@@ -518,7 +529,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
   <p class="intro">Enter the code shown in your terminal to connect this device.</p>
   <div class="meta">
     {{if .LoggedIn}}<p>Signed in as <strong>{{.Email}}</strong></p>{{end}}
-    <p>Requested access: <code class="chip">{{.Scope}}</code></p>
+    {{if .ScopeSummary}}<p class="chip">{{.ScopeSummary}}</p>{{end}}
   </div>
   {{if .Error}}<div class="banner" role="alert">{{.Error}}</div>{{end}}
   {{if and .OIDCEnabled (not .LoggedIn)}}{{template "sso" .}}{{end}}
@@ -533,7 +544,7 @@ var oauthTemplates = template.Must(template.New("oauth").Parse(`{{define "head"}
     {{template "permissions" .}}
     {{else}}
     <div class="actions">
-      <button class="primary" type="submit" name="decision" value="approve">Approve</button>
+      <button class="primary" type="submit" name="decision" value="approve">Authorize</button>
       <button class="ghost" type="submit" name="decision" value="deny">Deny</button>
     </div>
     {{end}}
