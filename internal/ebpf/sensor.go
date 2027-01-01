@@ -2,6 +2,7 @@ package ebpf
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,7 +12,7 @@ import (
 )
 
 const (
-	DefaultMaxBufferedEvents = 500
+	DefaultMaxBufferedEvents = 1000
 	DefaultMaxCriticalEvents = 128
 )
 
@@ -51,10 +52,16 @@ type Sensor struct {
 	ackedCriticalSeq uint64
 	freshCritCount   int
 	urgentCh         chan struct{}
+	highWaterCh      chan struct{}
 
-	eventsCaptured  atomic.Int64
-	eventsDropped   atomic.Int64
-	deliveryDropped atomic.Int64
+	kernelDropMu     sync.Mutex
+	kernelDropReader func() int64
+	frozenKernelDrop int64
+
+	eventsCaptured    atomic.Int64
+	eventsDropped     atomic.Int64
+	eventsRateLimited atomic.Uint64
+	deliveryDropped   atomic.Int64
 }
 
 // ProbeKernel reports whether the local kernel supports the eBPF runtime sensor.
@@ -73,7 +80,7 @@ func NewSensor(opts SensorOptions) *Sensor {
 		opts.ProcRoot = "/proc"
 	}
 	opts.CanaryPaths = NormalizeCanaryPaths(opts.CanaryPaths)
-	s := &Sensor{opts: opts, urgentCh: make(chan struct{}, 1)}
+	s := &Sensor{opts: opts, urgentCh: make(chan struct{}, 1), highWaterCh: make(chan struct{}, 1)}
 	s.status = models.RuntimeSensorStatus{
 		Enabled:   opts.Enabled,
 		Active:    false,
@@ -155,7 +162,8 @@ func (s *Sensor) Status() models.RuntimeSensorStatus {
 	st := s.status
 	s.mu.Unlock()
 	st.EventsCaptured = s.eventsCaptured.Load()
-	st.EventsDropped = s.eventsDropped.Load()
+	st.EventsDropped = s.eventsDropped.Load() + s.kernelDroppedTotal()
+	st.EventsRateLimited = s.eventsRateLimited.Load()
 	st.DeliveryDropped = s.deliveryDropped.Load()
 	if st.ProbesAttached == nil {
 		st.ProbesAttached = []string{}
@@ -163,6 +171,34 @@ func (s *Sensor) Status() models.RuntimeSensorStatus {
 		st.ProbesAttached = append([]string(nil), st.ProbesAttached...)
 	}
 	return st
+}
+
+func (s *Sensor) recordRateLimited(n uint64) {
+	s.eventsRateLimited.Add(n)
+}
+
+func (s *Sensor) setKernelDropReader(fn func() int64) {
+	s.kernelDropMu.Lock()
+	defer s.kernelDropMu.Unlock()
+	s.kernelDropReader = fn
+}
+
+func (s *Sensor) freezeKernelDropped() {
+	s.kernelDropMu.Lock()
+	defer s.kernelDropMu.Unlock()
+	if s.kernelDropReader != nil {
+		s.frozenKernelDrop = max(s.frozenKernelDrop, s.kernelDropReader())
+		s.kernelDropReader = nil
+	}
+}
+
+func (s *Sensor) kernelDroppedTotal() int64 {
+	s.kernelDropMu.Lock()
+	defer s.kernelDropMu.Unlock()
+	if s.kernelDropReader != nil {
+		return max(s.frozenKernelDrop, s.kernelDropReader())
+	}
+	return s.frozenKernelDrop
 }
 
 // RecordDeliveryDropped tracks runtime events dropped during shipping separately from capture drops.
@@ -189,7 +225,7 @@ func (s *Sensor) signalUrgentLocked() {
 	}
 }
 
-// Enqueue appends evt to the bounded buffer, dropping it when the buffer is full.
+// Enqueue lets high severity events displace the oldest informational event.
 func (s *Sensor) Enqueue(evt models.RuntimeEvent) {
 	if s == nil {
 		return
@@ -210,9 +246,25 @@ func (s *Sensor) Enqueue(evt models.RuntimeEvent) {
 	}
 	if s.opts.MaxBuffer > 0 && len(s.buf) >= s.opts.MaxBuffer {
 		s.eventsDropped.Add(1)
-		return
+		if models.SeverityRank(evt.Severity) < models.SeverityRank(models.SeverityHigh) {
+			return
+		}
+		i := 0
+		for i < len(s.buf) && s.buf[i].Severity != "" && s.buf[i].Severity != models.SeverityInfo {
+			i++
+		}
+		if i == len(s.buf) {
+			return
+		}
+		s.buf = slices.Delete(s.buf, i, i+1)
 	}
 	s.buf = append(s.buf, evt)
+	if s.hasHighWaterLocked() {
+		select {
+		case s.highWaterCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // RequeueFailed prepends failed delivery events ahead of buffered events without signaling fresh urgency.
@@ -327,6 +379,26 @@ func (s *Sensor) UrgentNotify() <-chan struct{} {
 		return nil
 	}
 	return s.urgentCh
+}
+
+func (s *Sensor) hasHighWaterLocked() bool {
+	return s.opts.MaxBuffer > 0 && len(s.buf)*4 >= s.opts.MaxBuffer*3
+}
+
+func (s *Sensor) HasHighWater() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hasHighWaterLocked()
+}
+
+func (s *Sensor) HighWaterNotify() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.highWaterCh
 }
 
 func (s *Sensor) isStopped() bool {

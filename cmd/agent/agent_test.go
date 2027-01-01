@@ -887,6 +887,23 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }
+
+func inMemoryAgentClient(handler http.HandlerFunc) *Client {
+	client := NewClient("https://agent.test", "secret-token", false)
+	client.HTTP.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			defer req.Body.Close()
+		}
+		w := httptest.NewRecorder()
+		handler(w, req)
+		return w.Result(), nil
+	})
+	return client
+}
+
 func TestShouldRunFullInventory(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
@@ -2224,23 +2241,10 @@ func TestPairPollHonorsRetryAfter(t *testing.T) {
 }
 
 func TestDaemonRetryAfterCooldownSuppressesImmediateResubmit(t *testing.T) {
-	origCollect, origSleep, origJitter, origNow, origID := collectFactsFn, retrySleepFn, retryJitterUnitFn, agentNowFn, scheduleIdentityFn
+	origCollect, origSleep, origJitter, origID := collectFactsFn, retrySleepFn, retryJitterUnitFn, scheduleIdentityFn
 	t.Cleanup(func() {
-		collectFactsFn, retrySleepFn, retryJitterUnitFn, agentNowFn, scheduleIdentityFn = origCollect, origSleep, origJitter, origNow, origID
+		collectFactsFn, retrySleepFn, retryJitterUnitFn, scheduleIdentityFn = origCollect, origSleep, origJitter, origID
 	})
-
-	var clockMu sync.Mutex
-	fakeNow := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	agentNowFn = func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return fakeNow
-	}
-	advanceClock := func(d time.Duration) {
-		clockMu.Lock()
-		fakeNow = fakeNow.Add(d)
-		clockMu.Unlock()
-	}
 	retrySleepFn = func(context.Context, time.Duration) error { return nil }
 	retryJitterUnitFn = func() float64 { return 0 }
 	scheduleIdentityFn = func(config.AgentConfig) string { return "" }
@@ -2248,78 +2252,51 @@ func TestDaemonRetryAfterCooldownSuppressesImmediateResubmit(t *testing.T) {
 		return models.SnapshotFacts{SnapshotMode: mode, Host: models.HostMetadata{Hostname: "cool-1"}}
 	}
 
-	var snapCalls atomic.Int32
-	var allowSuccess atomic.Bool
-	succeeded := make(chan struct{}, 1)
-	threeCalls := make(chan struct{})
-	var threeOnce sync.Once
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case snapshotPath:
-			if snapCalls.Add(1) >= 3 {
-				threeOnce.Do(func() { close(threeCalls) })
-			}
-			if !allowSuccess.Load() {
-				w.Header().Set("Retry-After", "15")
-				w.WriteHeader(http.StatusTooManyRequests)
-				_, _ = w.Write([]byte(`{"error":"busy"}`))
-				return
-			}
-			_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_ok", PostureScore: 100})
-			select {
-			case succeeded <- struct{}{}:
+	synctest.Test(t, func(t *testing.T) {
+		var snapCalls atomic.Int32
+		client := inMemoryAgentClient(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case snapshotPath:
+				if snapCalls.Add(1) <= 3 {
+					w.Header().Set("Retry-After", "15")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"error":"busy"}`))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap_ok", PostureScore: 100})
+			case "/api/v1/ingest/heartbeat":
+				_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
 			default:
+				http.NotFound(w, r)
 			}
-		case "/api/v1/ingest/heartbeat":
-			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
-		default:
-			http.NotFound(w, r)
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := config.DefaultAgentConfig()
+		cfg.ServerURL = client.ServerURL
+		cfg.AgentToken = client.Token
+		cfg.Interval = time.Second
+		cfg.InventoryInterval = time.Hour
+		cfg.Heartbeat = time.Hour
+		cfg.LogsEnabled = false
+		cfg.EBPFEnabled = false
+		go runDaemonWithTrigger(ctx, cfg, client, ebpf.NewSensor(ebpf.SensorOptions{}), make(chan os.Signal, 1))
+		synctest.Wait()
+		if got := snapCalls.Load(); got != 3 {
+			t.Fatalf("initial snapCalls = %d, want 3", got)
 		}
-	}))
-	defer srv.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cfg := config.DefaultAgentConfig()
-	cfg.ServerURL = srv.URL
-	cfg.AgentToken = "agent-tok"
-	cfg.Interval = 20 * time.Millisecond
-	cfg.InventoryInterval = time.Hour
-	cfg.Heartbeat = time.Hour
-	cfg.LogsEnabled = false
-	cfg.EBPFEnabled = false
-
-	done := make(chan int, 1)
-	go func() {
-		done <- runDaemonWithTrigger(ctx, cfg, NewClient(srv.URL, "agent-tok", false), ebpf.NewSensor(ebpf.SensorOptions{}), make(chan os.Signal, 1))
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
-
-	// Wait for the initial 3 attempts to finish, then confirm subsequent fast ticks are suppressed during cooldown.
-	select {
-	case <-threeCalls:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for initial snapshot attempts")
-	}
-	if got := snapCalls.Load(); got != 3 {
-		t.Fatalf("initial snapCalls = %d, want 3", got)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if got := snapCalls.Load(); got != 3 {
-		t.Fatalf("snapCalls during Retry-After cooldown = %d, want 3 (no immediate resubmit)", got)
-	}
-
-	// Advancing past the 15s Retry-After window allows scheduled ticks to resume.
-	allowSuccess.Store(true)
-	advanceClock(16 * time.Second)
-	select {
-	case <-succeeded:
-	case <-time.After(2 * time.Second):
-		t.Fatal("snapshot did not resume after Retry-After cooldown elapsed")
-	}
+		<-time.After(15*time.Second - time.Nanosecond)
+		synctest.Wait()
+		if got := snapCalls.Load(); got != 3 {
+			t.Fatalf("snapCalls during Retry-After cooldown = %d, want 3", got)
+		}
+		<-time.After(time.Nanosecond)
+		synctest.Wait()
+		if got := snapCalls.Load(); got != 4 {
+			t.Fatalf("snapCalls at cooldown expiry = %d, want 4", got)
+		}
+	})
 }
 
 func TestDaemonHeartbeatEpochNoImmediateScanAndAbortsSupersededRetry(t *testing.T) {
@@ -3830,7 +3807,7 @@ func TestTelemetryBatchingAndAdaptive413AndDrops(t *testing.T) {
 func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 	t.Run("ignores volatile fields without mutating facts", func(t *testing.T) {
 		now := time.Now().UTC()
-		sensorA := &models.RuntimeSensorStatus{Active: true, UpdatedAt: now, EventsCaptured: 10, EventsDropped: 1, DeliveryDropped: 2}
+		sensorA := &models.RuntimeSensorStatus{Active: true, UpdatedAt: now, EventsCaptured: 10, EventsDropped: 1, DeliveryDropped: 2, EventsRateLimited: 3}
 		a := models.SnapshotFacts{
 			SnapshotMode: models.SnapshotModeFast,
 			Host:         models.HostMetadata{Hostname: "web-1", UptimeSeconds: 100},
@@ -3841,7 +3818,7 @@ func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 			},
 			RuntimeSensor: sensorA,
 		}
-		sensorB := &models.RuntimeSensorStatus{Active: true, UpdatedAt: now.Add(time.Minute), EventsCaptured: 99, EventsDropped: 5, DeliveryDropped: 7}
+		sensorB := &models.RuntimeSensorStatus{Active: true, UpdatedAt: now.Add(time.Minute), EventsCaptured: 99, EventsDropped: 5, DeliveryDropped: 7, EventsRateLimited: 9}
 		b := models.SnapshotFacts{
 			SnapshotMode: models.SnapshotModeFast,
 			Host:         models.HostMetadata{Hostname: "web-1", UptimeSeconds: 160},
@@ -3858,7 +3835,7 @@ func TestFastSnapshotFingerprintAndSuppression(t *testing.T) {
 		if ha == "" || ha != hb {
 			t.Fatalf("volatile fields changed hash: %q vs %q", ha, hb)
 		}
-		if a.Host.UptimeSeconds != 100 || a.Collectors[0].DurationMs != 12 || a.RuntimeSensor.EventsCaptured != 10 {
+		if a.Host.UptimeSeconds != 100 || a.Collectors[0].DurationMs != 12 || a.RuntimeSensor.EventsCaptured != 10 || a.RuntimeSensor.EventsRateLimited != 3 {
 			t.Fatalf("fastSnapshotFingerprint mutated input facts: %+v", a)
 		}
 		b.Ports = append(b.Ports, models.ListeningSocket{Protocol: "tcp", BindAddress: "0.0.0.0", Port: 8080})
@@ -5259,6 +5236,74 @@ func TestRuntimeBackoff(t *testing.T) {
 	}
 }
 
+func TestRunRuntimeShipperHighWater(t *testing.T) {
+	origAttempts, origJitter := runtimeDispatchMaxAttempts, retryJitterUnitFn
+	runtimeDispatchMaxAttempts = 1
+	retryJitterUnitFn = func() float64 { return 0 }
+	t.Cleanup(func() {
+		runtimeDispatchMaxAttempts, retryJitterUnitFn = origAttempts, origJitter
+	})
+	synctest.Test(t, func(t *testing.T) {
+		batches := make(chan []string, 4)
+		var attempts int
+		client := inMemoryAgentClient(func(w http.ResponseWriter, r *http.Request) {
+			req, ok := decodeRuntimeBatchForTest(t, r)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			batches <- runtimeEventIDsForTest(req.Events)
+			attempts++
+			if attempts == 2 {
+				w.Header().Set("Retry-After", "7")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 4})
+		go runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
+		enqueue := func(ids ...string) {
+			for _, id := range ids {
+				sensor.Enqueue(models.RuntimeEvent{ID: id, Severity: models.SeverityInfo})
+			}
+		}
+		checkBatch := func(want ...string) {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case got := <-batches:
+				if !slices.Equal(got, want) {
+					t.Fatalf("shipped %v, want %v", got, want)
+				}
+			default:
+				if len(want) > 0 {
+					t.Fatalf("missing dispatch of %v", want)
+				}
+			}
+		}
+		enqueue("1", "2")
+		checkBatch()
+		enqueue("3")
+		checkBatch("1", "2", "3")
+		enqueue("4", "5", "6")
+		<-time.After(5*time.Second - time.Nanosecond)
+		enqueue("7")
+		checkBatch()
+		<-time.After(time.Nanosecond)
+		checkBatch("4", "5", "6", "7")
+		<-time.After(7*time.Second - time.Nanosecond)
+		checkBatch()
+		<-time.After(time.Nanosecond)
+		checkBatch("4", "5", "6", "7")
+		if sensor.HasHighWater() {
+			t.Fatal("successful retry left events queued at high water")
+		}
+	})
+}
+
 func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 	origSpacing, origTimeout, origFinal, origAttempts, origSleep := runtimeUrgentMinSpacing, runtimeDispatchTimeout, runtimeFinalDrainTimeout, runtimeDispatchMaxAttempts, retrySleepFn
 	retrySleepFn = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
@@ -5270,9 +5315,13 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 		retrySleepFn = origSleep
 	})
 
-	t.Run("stale urgent signal after regular drain is ignored", func(t *testing.T) {
+	runWithClock := func(name string, fn func(*testing.T)) {
+		t.Run(name, func(t *testing.T) { synctest.Test(t, fn) })
+	}
+
+	runWithClock("stale urgent signal after regular drain is ignored", func(t *testing.T) {
 		var requests atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := inMemoryAgentClient(func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
 			if _, ok := decodeRuntimeBatchForTest(t, r); !ok {
 				w.WriteHeader(http.StatusBadRequest)
@@ -5280,9 +5329,7 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: 1})
-		}))
-		defer srv.Close()
-		client := NewClient(srv.URL, "secret-token", false)
+		})
 		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10})
 		sensor.Enqueue(models.RuntimeEvent{ID: "rte_stale", Severity: models.SeverityCritical, PID: 1, Comm: "crit"})
 		if err := shipRuntimeEvents(context.Background(), sensor, client); err != nil {
@@ -5297,7 +5344,7 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 			defer close(done)
 			runRuntimeShipper(ctx, sensor, client, time.Hour, 0, false)
 		}()
-		time.Sleep(80 * time.Millisecond)
+		synctest.Wait()
 		if got := requests.Load(); got != 1 {
 			t.Fatalf("stale urgent signal triggered dispatch: requests = %d, want 1", got)
 		}
@@ -5437,14 +5484,14 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 		}
 	})
 
-	t.Run("backoff cooldown blocks fresh urgent dispatch until expiry", func(t *testing.T) {
+	runWithClock("backoff cooldown blocks fresh urgent dispatch until expiry", func(t *testing.T) {
 		runtimeUrgentMinSpacing = 10 * time.Millisecond
 		runtimeDispatchTimeout = 500 * time.Millisecond
 		runtimeFinalDrainTimeout = 100 * time.Millisecond
 		runtimeDispatchMaxAttempts = 1
 		var requests atomic.Int32
 		firstRequest := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := inMemoryAgentClient(func(w http.ResponseWriter, r *http.Request) {
 			n := requests.Add(1)
 			if n == 1 {
 				close(firstRequest)
@@ -5460,9 +5507,7 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: 1})
-		}))
-		defer srv.Close()
-		client := NewClient(srv.URL, "secret-token", false)
+		})
 		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10, MaxCriticalBuffer: 4})
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -5480,7 +5525,8 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 			t.Fatalf("requests = %d, want 1", requests.Load())
 		}
 		sensor.Enqueue(models.RuntimeEvent{ID: "rte_retry", Severity: models.SeverityCritical, PID: 2, Comm: "b"})
-		time.Sleep(150 * time.Millisecond)
+		<-time.After(150 * time.Millisecond)
+		synctest.Wait()
 		if got := requests.Load(); got != 1 {
 			t.Fatalf("urgent dispatch bypassed backoff cooldown: requests = %d, want 1", got)
 		}
@@ -5492,7 +5538,7 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 		}
 	})
 
-	t.Run("periodic phase preserved across overlapping urgent dispatch", func(t *testing.T) {
+	runWithClock("periodic phase preserved across overlapping urgent dispatch", func(t *testing.T) {
 		runtimeUrgentMinSpacing = 10 * time.Millisecond
 		runtimeDispatchTimeout = 2 * time.Second
 		runtimeFinalDrainTimeout = 200 * time.Millisecond
@@ -5500,7 +5546,7 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 		release := make(chan struct{})
 		var requestNum atomic.Int32
 		periodicAt := make(chan time.Time, 4)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := inMemoryAgentClient(func(w http.ResponseWriter, r *http.Request) {
 			req, ok := decodeRuntimeBatchForTest(t, r)
 			if !ok {
 				w.WriteHeader(http.StatusBadRequest)
@@ -5514,9 +5560,7 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(RuntimeResponse{Accepted: len(req.Events)})
-		}))
-		defer srv.Close()
-		client := NewClient(srv.URL, "secret-token", false)
+		})
 		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 10, MaxCriticalBuffer: 4})
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -5532,7 +5576,7 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 			t.Fatal("timed out waiting for urgent dispatch")
 		}
 		sensor.Enqueue(models.RuntimeEvent{ID: "rte_periodic_1", PID: 2, Comm: "b"})
-		time.Sleep(time.Until(start.Add(600 * time.Millisecond)))
+		<-time.After(time.Until(start.Add(600 * time.Millisecond)))
 		close(release)
 		var catchUpAt time.Time
 		select {
@@ -5544,8 +5588,8 @@ func TestRunRuntimeShipperUrgentScheduling(t *testing.T) {
 		select {
 		case nextAt := <-periodicAt:
 			gap := nextAt.Sub(catchUpAt)
-			if gap < 300*time.Millisecond || gap > 800*time.Millisecond {
-				t.Fatalf("next periodic gap = %s, want near remaining phase (~500ms)", gap)
+			if gap != 500*time.Millisecond {
+				t.Fatalf("next periodic gap = %s, want remaining phase (500ms)", gap)
 			}
 		case <-time.After(1500 * time.Millisecond):
 			t.Fatal("timed out waiting for phase-preserving periodic dispatch")
@@ -5758,6 +5802,33 @@ func TestRunRuntimeShipperFinalDrainAndStorm(t *testing.T) {
 		}))
 		defer srv.Close()
 		client := NewClient(srv.URL, "secret-token", false)
+		var inFlight atomic.Int32
+		baseRT := client.HTTP.Transport
+		if baseRT == nil {
+			baseRT = http.DefaultTransport
+		}
+		client.HTTP.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			inFlight.Add(1)
+			resp, err := baseRT.RoundTrip(req)
+			if err != nil || resp == nil || resp.Body == nil {
+				inFlight.Add(-1)
+				return resp, err
+			}
+			var once sync.Once
+			origBody := resp.Body
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: origBody,
+				Closer: closeFunc(func() error {
+					err := origBody.Close()
+					once.Do(func() { inFlight.Add(-1) })
+					return err
+				}),
+			}
+			return resp, nil
+		})
 		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 4, MaxCriticalBuffer: 8})
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -5782,7 +5853,7 @@ func TestRunRuntimeShipperFinalDrainAndStorm(t *testing.T) {
 			delivered := acceptedCount
 			mu.Unlock()
 			dropped := sensor.Status().EventsDropped
-			if int64(delivered)+dropped >= total || time.Now().After(deadline) {
+			if (int64(delivered)+dropped >= total && inFlight.Load() == 0 && !sensor.HasPendingUrgent()) || time.Now().After(deadline) {
 				break
 			}
 			<-pollTicker.C

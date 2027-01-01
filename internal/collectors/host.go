@@ -365,6 +365,7 @@ func CollectHost(ctx context.Context) (models.HostMetadata, error) {
 		}
 	}
 	host.KernelVersion, host.KernelBuild, host.KernelLivepatch, host.KernelObservation = collectHostKernelPlatform()
+	host.DNSResolvers = collectHostDNSResolversPlatform()
 
 	if data, err := os.ReadFile("/proc/uptime"); err == nil {
 		host.UptimeSeconds = ParseProcUptime(string(data))

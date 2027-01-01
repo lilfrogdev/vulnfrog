@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/notification"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
@@ -2371,5 +2372,122 @@ func TestExpandDeclarativeSecretEnvFallbackAndExistingResource(t *testing.T) {
 	ExpandDeclarative(&headerUnset)
 	if err := ValidateDeclarativeConfig(headerUnset, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "unresolved") {
 		t.Fatalf("header unset password error = %v, want unresolved masked secret", err)
+	}
+}
+
+func TestDeclarativeRuntimeExceptionsAndProviderAgents(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	expires := now.Add(2 * time.Hour)
+	uid := uint32(0)
+	ex := models.RuntimeException{
+		ID: "rex-acme", RuleID: ebpf.RuleMemfdExec, ExeGlob: "/dev/shm/hstgr.*/f",
+		UID: &uid, ParentExe: "/usr/sbin/qemu-ga", CgroupUnit: "qemu-guest-agent.service",
+		HostIDs: []string{"h-1"}, Reason: "hostinger monitor", ExpiresAt: &expires,
+	}
+	exceptions := []models.RuntimeException{ex}
+	spec := &DeclarativePolicy{
+		MaxSuppressionHours:      intPtr(24),
+		AllowKnownProviderAgents: boolPtr(false),
+		RuntimeExceptions:        &exceptions,
+	}
+	policy := models.DefaultPolicy(models.DefaultWorkspaceID)
+	if err := ApplyDeclarativePolicy(&policy, spec, now); err != nil {
+		t.Fatalf("apply runtime exceptions: %v", err)
+	}
+	if policy.AllowKnownProviderAgents == nil || *policy.AllowKnownProviderAgents {
+		t.Fatalf("allow_known_provider_agents = %v, want false", policy.AllowKnownProviderAgents)
+	}
+	if len(policy.RuntimeExceptions) != 1 || policy.RuntimeExceptions[0].ID != "rex-acme" || policy.RuntimeExceptions[0].RuleID != ebpf.RuleMemfdExec {
+		t.Fatalf("runtime_exceptions = %+v", policy.RuntimeExceptions)
+	}
+
+	empty := []models.RuntimeException{}
+	if err := ApplyDeclarativePolicy(&policy, &DeclarativePolicy{RuntimeExceptions: &empty}, now); err != nil {
+		t.Fatalf("clear runtime exceptions: %v", err)
+	}
+	if policy.RuntimeExceptions != nil {
+		t.Fatalf("runtime_exceptions not cleared: %+v", policy.RuntimeExceptions)
+	}
+	if policy.AllowKnownProviderAgents == nil || *policy.AllowKnownProviderAgents {
+		t.Fatalf("omitted allow_known_provider_agents changed policy: %v", policy.AllowKnownProviderAgents)
+	}
+
+	policy.AllowKnownProviderAgents = nil
+	policy.RuntimeExceptions = []models.RuntimeException{ex}
+	for name, bad := range map[string][]models.RuntimeException{
+		"weak_shm_glob":     {{RuleID: ebpf.RuleMemfdExec, ExeGlob: "/dev/shm/*", Reason: "weak"}},
+		"weak_provenance":   {{RuleID: ebpf.RuleMemfdExec, ExeGlob: "/dev/shm/hstgr.*/f", UID: &uid, CgroupUnit: "qemu-guest-agent.service", Reason: "missing host scope"}},
+		"canary_rule":       {{RuleID: ebpf.RuleCanaryAccess, ExeGlob: "/usr/bin/job", Reason: "cannot suppress canary"}},
+		"attack_chain_rule": {{RuleID: ebpf.RuleAgenticAttackChain, ExeGlob: "/usr/bin/job", Reason: "cannot suppress chain"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			list := bad
+			if err := ApplyDeclarativePolicy(&policy, &DeclarativePolicy{RuntimeExceptions: &list}, now); err == nil {
+				t.Fatalf("accepted invalid runtime exception %+v", list)
+			}
+			if len(policy.RuntimeExceptions) != 1 || policy.RuntimeExceptions[0].ID != ex.ID {
+				t.Fatalf("failed validation mutated policy: %+v", policy.RuntimeExceptions)
+			}
+		})
+	}
+}
+
+func TestExpandDeclarativeRuntimeExceptions(t *testing.T) {
+	t.Setenv("REX_ID", "rex-expanded")
+	t.Setenv("REX_RULE", ebpf.RuleMemfdExec)
+	t.Setenv("REX_EXE_GLOB", "/dev/shm/hstgr.*/f")
+	t.Setenv("REX_ARGS", "worker --status")
+	t.Setenv("REX_PARENT", "/usr/sbin/qemu-ga")
+	t.Setenv("REX_CGROUP", "qemu-guest-agent.service")
+	t.Setenv("REX_REASON", "expanded reason")
+	t.Setenv("REX_HOST_ID", "h-1")
+	t.Setenv("REX_TAG_KEY", "role")
+	t.Setenv("REX_TAG_VAL", "kvm")
+	uid := uint32(0)
+	exceptions := []models.RuntimeException{{
+		ID: "${REX_ID}", RuleID: "${REX_RULE}", ExeGlob: "${REX_EXE_GLOB}", ArgsExact: "${REX_ARGS}",
+		UID: &uid, ParentExe: "${REX_PARENT}", CgroupUnit: "${REX_CGROUP}",
+		HostIDs: []string{"${REX_HOST_ID}"}, HostTags: map[string]string{"${REX_TAG_KEY}": "${REX_TAG_VAL}"},
+		Reason: "${REX_REASON}",
+	}}
+	decl := DeclarativeConfig{Workspaces: []DeclarativeWorkspace{{
+		ID: "ws_acme", Name: "Acme",
+		Policy: &DeclarativePolicy{RuntimeExceptions: &exceptions},
+	}}}
+	ExpandDeclarative(&decl)
+	got := (*decl.Workspaces[0].Policy.RuntimeExceptions)[0]
+	if got.ID != "rex-expanded" || got.RuleID != ebpf.RuleMemfdExec || got.ExeGlob != "/dev/shm/hstgr.*/f" ||
+		got.ArgsExact != "worker --status" || got.ParentExe != "/usr/sbin/qemu-ga" || got.CgroupUnit != "qemu-guest-agent.service" ||
+		got.Reason != "expanded reason" || !slices.Equal(got.HostIDs, []string{"h-1"}) || got.HostTags["role"] != "kvm" {
+		t.Fatalf("expanded runtime exception = %+v", got)
+	}
+	policy := models.DefaultPolicy(models.DefaultWorkspaceID)
+	if err := ApplyDeclarativePolicy(&policy, decl.Workspaces[0].Policy, time.Now().UTC()); err != nil {
+		t.Fatalf("apply expanded runtime exception: %v", err)
+	}
+	if len(policy.RuntimeExceptions) != 1 || policy.RuntimeExceptions[0].ID != "rex-expanded" {
+		t.Fatalf("applied runtime exceptions = %+v", policy.RuntimeExceptions)
+	}
+
+	// Omitted IDs are deterministic across repeated applies, and tightening max_suppression_hours validates existing exceptions.
+	noID := []models.RuntimeException{{
+		RuleID: ebpf.RuleMemfdExec, ExeGlob: "/dev/shm/hstgr.*/f", UID: &uid,
+		CgroupUnit: "qemu-guest-agent.service", HostIDs: []string{"h-1"}, Reason: "provider monitor",
+	}}
+	p1 := models.DefaultPolicy(models.DefaultWorkspaceID)
+	p2 := models.DefaultPolicy(models.DefaultWorkspaceID)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	if err := ApplyDeclarativePolicy(&p1, &DeclarativePolicy{RuntimeExceptions: &noID}, now); err != nil {
+		t.Fatalf("first apply omitted-id exception: %v", err)
+	}
+	if err := ApplyDeclarativePolicy(&p2, &DeclarativePolicy{RuntimeExceptions: &noID}, now); err != nil {
+		t.Fatalf("second apply omitted-id exception: %v", err)
+	}
+	if p1.RuntimeExceptions[0].ID != p2.RuntimeExceptions[0].ID {
+		t.Fatalf("omitted-id declarative apply non-idempotent: %q vs %q", p1.RuntimeExceptions[0].ID, p2.RuntimeExceptions[0].ID)
+	}
+	limit := 24
+	if err := ApplyDeclarativePolicy(&p1, &DeclarativePolicy{MaxSuppressionHours: &limit}, now); err == nil {
+		t.Fatal("accepted max_suppression_hours tightening with non-expiring runtime exception")
 	}
 }

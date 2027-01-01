@@ -74,6 +74,8 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 	enableOSV, fedRAMPMode := p.fs.Bool("enable-osv", false, "enable OSV vulnerability lookups"), p.fs.Bool("fedramp-mode", false, "enable FedRAMP mode")
 	enforceMinAlertSeverity, scanFailOnKEV := p.fs.Bool("enforce-min-alert-severity", false, "enforce the minimum alert severity floor"), p.fs.Bool("scan-fail-on-kev", false, "scan gate fail on KEV")
 	scanFailOnUnknown, requireSuppressionReason := p.fs.Bool("scan-fail-on-unknown", true, "scan gate fail when incomplete"), p.fs.Bool("require-suppression-reason", false, "require suppression reason")
+	allowKnownProviderAgents := p.fs.Bool("allow-known-provider-agents", true, "allow verified cloud-provider hypervisor agents")
+	runtimeExceptionsFile := p.fs.String("runtime-exceptions-file", "", "provenance-anchored runtime exceptions YAML/JSON file")
 	var canaryPathList, additionalPorts stringListFlag
 	p.fs.Var(&canaryPathList, "canary-path", "canary path (repeatable; replaces existing list)")
 	p.fs.Var(&additionalPorts, "additional-sensitive-port", "additional sensitive port (repeatable; empty clears)")
@@ -124,6 +126,7 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 		RuntimeAllowlist:         mapPtr(visited, "runtime-allowlist", runtimeAllowlist, func(s string) []string { return splitCSVList(s) }),
 		EnforceMinAlertSeverity:  visitedPtr(visited, "enforce-min-alert-severity", enforceMinAlertSeverity),
 		RequireSuppressionReason: visitedPtr(visited, "require-suppression-reason", requireSuppressionReason),
+		AllowKnownProviderAgents: visitedPtr(visited, "allow-known-provider-agents", allowKnownProviderAgents),
 	}
 	if visited["alert-severity"] {
 		v := strings.ToLower(strings.TrimSpace(*alertSeverity))
@@ -186,6 +189,13 @@ func (a *cliApp) cmdPolicy(args []string, g globalFlags) int {
 		if err := setIntFlag(visited, f.name, f.src, f.val, f.dst); err != nil {
 			return a.usagef("%v", err)
 		}
+	}
+	if visited["runtime-exceptions-file"] {
+		exceptions, err := loadRuntimeExceptions(*runtimeExceptionsFile, req.MaxSuppressionHours)
+		if err != nil {
+			return a.usagef("%v", err)
+		}
+		req.RuntimeExceptions = &exceptions
 	}
 	if visited["scan-fail-on"] || visited["scan-fail-on-kev"] || visited["scan-fail-on-unknown"] || visited["scan-exceptions-file"] {
 		patch := &ScanGatePolicyPatch{FailOn: mapPtr(visited, "scan-fail-on", scanFailOn, func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }), FailOnKEV: visitedPtr(visited, "scan-fail-on-kev", scanFailOnKEV), FailOnUnknown: visitedPtr(visited, "scan-fail-on-unknown", scanFailOnUnknown)}
@@ -269,6 +279,7 @@ var policySetFlags = []string{
 	"scan-fail-on", "scan-fail-on-kev", "scan-fail-on-unknown", "scan-exceptions-file",
 	"sla-kev-days", "sla-critical-days", "sla-high-days", "sla-medium-days", "sla-low-days", "sla-due-soon-days",
 	"additional-sensitive-port", "ssh-failed-threshold", "ssh-quiet-hours", "require-suppression-reason", "max-suppression-hours",
+	"allow-known-provider-agents", "runtime-exceptions-file",
 }
 
 func hasPolicyFlagVisited(visited map[string]bool) bool {
@@ -289,6 +300,7 @@ func opsPrintPolicy(w io.Writer, policy models.Policy) {
 	ports := map[bool]string{true: "none", false: fmt.Sprint(policy.AdditionalSensitivePorts)}[len(policy.AdditionalSensitivePorts) == 0]
 	sla := notification.EffectiveSLAPolicy(&policy)
 	fmt.Fprintf(w, "  SLA days:             kev=%d critical=%d high=%d medium=%d low=%d due_soon=%d\n  Additional sensitive ports: %s\n  SSH failed threshold: %d  SSH quiet hours: %dh\n  Require suppression reason: %s  Max suppression hours: %d\n", sla.KEV, sla.Critical, sla.High, sla.Medium, sla.Low, sla.DueSoon, ports, notification.EffectiveSSHFailedThreshold(&policy), notification.EffectiveSSHQuietHours(&policy), opsYesNo(policy.RequireSuppressionReason), notification.EffectiveMaxSuppressionHours(&policy))
+	fmt.Fprintf(w, "  Allow known provider agents: %s\n  Runtime exceptions:   %d\n", opsYesNo(policy.AllowKnownProviderAgentsEnabled()), len(policy.RuntimeExceptions))
 }
 
 const maxScanExceptionsFileBytes = 64 << 10
@@ -318,6 +330,27 @@ func loadScanExceptions(path string) ([]models.ScanException, error) {
 	}
 	return out, nil
 }
+
+const maxRuntimeExceptionsFileBytes = 256 << 10
+
+func loadRuntimeExceptions(path string, maxHours *int) ([]models.RuntimeException, error) {
+	raw, err := readBoundedRegularFile(path, maxRuntimeExceptionsFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	var list []models.RuntimeException
+	if err := decodeStrictYAML(raw, &list); err != nil {
+		var wrapped struct {
+			RuntimeExceptions []models.RuntimeException `yaml:"runtime_exceptions"`
+		}
+		if err2 := decodeStrictYAML(raw, &wrapped); err2 != nil {
+			return nil, fmt.Errorf("invalid runtime exceptions file %q: %w", path, err)
+		}
+		list = wrapped.RuntimeExceptions
+	}
+	return ebpf.ValidateRuntimeExceptions(list, maxHours, time.Now().UTC())
+}
+
 func splitCSVList(raw string) []string {
 	parts := strings.Split(raw, ",")
 	for i := range parts {

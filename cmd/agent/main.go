@@ -1622,7 +1622,7 @@ func fastSnapshotFingerprint(facts models.SnapshotFacts, tags map[string]string)
 	if facts.RuntimeSensor != nil {
 		s := *facts.RuntimeSensor
 		s.UpdatedAt = time.Time{}
-		s.EventsCaptured, s.EventsDropped, s.DeliveryDropped = 0, 0, 0
+		s.EventsCaptured, s.EventsDropped, s.DeliveryDropped, s.EventsRateLimited = 0, 0, 0, 0
 		facts.RuntimeSensor = &s
 	}
 	data, err := json.Marshal(struct {
@@ -1903,6 +1903,8 @@ func shipLogEvents(ctx context.Context, client *Client, events []models.Security
 	return err
 }
 
+const runtimeHighWaterMinSpacing = 5 * time.Second
+
 type runtimeShipperState struct {
 	maxBatchEvents int
 }
@@ -1945,11 +1947,49 @@ func (s *runtimeShipperState) onCleanSuccess() {
 	s.maxBatchEvents = next
 }
 
+type runtimeShipTimer struct {
+	timer *time.Timer
+}
+
+func (t *runtimeShipTimer) stop() {
+	if t.timer != nil {
+		if !t.timer.Stop() {
+			select {
+			case <-t.timer.C:
+			default:
+			}
+		}
+		t.timer = nil
+	}
+}
+
+func (t *runtimeShipTimer) arm(pending bool, delay time.Duration) <-chan time.Time {
+	if !pending {
+		t.stop()
+		return nil
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	if t.timer == nil {
+		t.timer = time.NewTimer(delay)
+	} else {
+		if !t.timer.Stop() {
+			select {
+			case <-t.timer.C:
+			default:
+			}
+		}
+		t.timer.Reset(delay)
+	}
+	return t.timer.C
+}
+
 func runRuntimeShipper(ctx context.Context, sensor *ebpf.Sensor, client *Client, interval, phase time.Duration, nodePosture bool) {
 	start := agentNowFn()
 	state := newRuntimeShipperState()
 	var backoff runtimeBackoff
-	var lastUrgentShip time.Time
+	var lastUrgentShip, lastHighWaterShip time.Time
 
 	var periodicTimer *time.Timer
 	var periodicTimerC <-chan time.Time
@@ -1967,46 +2007,12 @@ func runRuntimeShipper(ctx context.Context, sensor *ebpf.Sensor, client *Client,
 			periodicTimerC = nil
 		}
 	}
-	var urgentTimer *time.Timer
-	var urgentTimerC <-chan time.Time
-	stopUrgentTimer := func() {
-		if urgentTimer != nil {
-			urgentTimer.Stop()
-			urgentTimer = nil
+	var urgentTimer, highWaterTimer runtimeShipTimer
+	eligibleAt := func(last time.Time, spacing time.Duration) time.Time {
+		if !last.IsZero() && last.Add(spacing).After(backoff.until) {
+			return last.Add(spacing)
 		}
-		urgentTimerC = nil
-	}
-	eligibleAt := func() time.Time {
-		eligible := backoff.until
-		if !lastUrgentShip.IsZero() {
-			if spacing := lastUrgentShip.Add(runtimeUrgentMinSpacing); spacing.After(eligible) {
-				eligible = spacing
-			}
-		}
-		return eligible
-	}
-	armUrgentTimer := func(now time.Time) {
-		if !sensor.HasPendingUrgent() {
-			stopUrgentTimer()
-			return
-		}
-		delay := eligibleAt().Sub(now)
-		if delay < 0 {
-			delay = 0
-		}
-		if urgentTimer == nil {
-			urgentTimer = time.NewTimer(delay)
-			urgentTimerC = urgentTimer.C
-			return
-		}
-		if !urgentTimer.Stop() {
-			select {
-			case <-urgentTimer.C:
-			default:
-			}
-		}
-		urgentTimer.Reset(delay)
-		urgentTimerC = urgentTimer.C
+		return backoff.until
 	}
 	ship := func(now time.Time) {
 		err := shipRuntimeEventsWithState(ctx, sensor, client, state, nodePosture)
@@ -2015,16 +2021,17 @@ func runRuntimeShipper(ctx context.Context, sensor *ebpf.Sensor, client *Client,
 			log.Printf("runtime events: %v", err)
 		}
 	}
-	defer func() {
-		stopPeriodicTimer()
-		stopUrgentTimer()
-	}()
-	armUrgentTimer(agentNowFn())
 	for {
+		now := agentNowFn()
+		urgentEligibleAt := eligibleAt(lastUrgentShip, runtimeUrgentMinSpacing)
+		highWaterEligibleAt := eligibleAt(lastHighWaterShip, runtimeHighWaterMinSpacing)
+		urgentTimerC := urgentTimer.arm(sensor.HasPendingUrgent(), urgentEligibleAt.Sub(now))
+		highWaterTimerC := highWaterTimer.arm(sensor.HasHighWater(), highWaterEligibleAt.Sub(now))
 		select {
 		case <-ctx.Done():
 			stopPeriodicTimer()
-			stopUrgentTimer()
+			urgentTimer.stop()
+			highWaterTimer.stop()
 			_ = stopRuntimeSensorFn(sensor)
 			flushCtx, cancel := context.WithTimeout(context.Background(), runtimeFinalDrainTimeout)
 			err := shipRuntimeEventsWithState(flushCtx, sensor, client, state, nodePosture)
@@ -2045,23 +2052,19 @@ func runRuntimeShipper(ctx context.Context, sensor *ebpf.Sensor, client *Client,
 			if !backoff.active(now) {
 				ship(now)
 			}
-			armUrgentTimer(agentNowFn())
+			continue
 		case <-sensor.UrgentNotify():
-			now := agentNowFn()
-			if sensor.HasPendingUrgent() && !now.Before(eligibleAt()) {
-				lastUrgentShip = now
-				ship(now)
-			}
-			armUrgentTimer(agentNowFn())
 		case <-urgentTimerC:
-			urgentTimer = nil
-			urgentTimerC = nil
-			now := agentNowFn()
-			if sensor.HasPendingUrgent() && !now.Before(eligibleAt()) {
-				lastUrgentShip = now
-				ship(now)
-			}
-			armUrgentTimer(agentNowFn())
+		case <-sensor.HighWaterNotify():
+		case <-highWaterTimerC:
+		}
+		now = agentNowFn()
+		if sensor.HasPendingUrgent() && !now.Before(urgentEligibleAt) {
+			lastUrgentShip = now
+			ship(now)
+		} else if sensor.HasHighWater() && !now.Before(highWaterEligibleAt) {
+			lastHighWaterShip = now
+			ship(now)
 		}
 	}
 }

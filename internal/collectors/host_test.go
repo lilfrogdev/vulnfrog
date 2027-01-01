@@ -6,9 +6,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -304,6 +306,9 @@ func TestCollectHostPopulatesKernelMetadata(t *testing.T) {
 	host, err := CollectHost(context.Background())
 	if err != nil {
 		t.Fatalf("CollectHost: %v", err)
+	}
+	if want := ebpf.ReadVerifiedResolvConfNameservers("/etc/resolv.conf"); !slices.Equal(host.DNSResolvers, want) {
+		t.Fatalf("DNSResolvers = %v, want verified resolvers %v", host.DNSResolvers, want)
 	}
 	if host.KernelObservation == nil || host.KernelObservation.State != models.ObservationStatePresent {
 		t.Fatalf("KernelObservation = %+v, want present", host.KernelObservation)

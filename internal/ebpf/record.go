@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/secret"
@@ -202,9 +203,163 @@ func enrichFromProcWithPodUID(procRoot string, evt *models.RuntimeEvent, buf []b
 		if evt.ContainerID == "" {
 			evt.ContainerID = parseContainerID(cgroup)
 		}
+		if evt.CgroupUnit == "" {
+			evt.CgroupUnit = parseCgroupUnit(cgroup)
+		}
 		podUID = parsePodUID(cgroup)
 	}
 	return podUID
+}
+
+func procText(raw string, limit int) string {
+	return truncateUTF8(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, raw), limit)
+}
+
+func parseCgroupUnit(cgroup string) string {
+	var hierarchy string
+	for line := range strings.SplitSeq(cgroup, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if unified, ok := strings.CutPrefix(line, "0::"); ok {
+			hierarchy = unified
+			break
+		}
+		if !strings.HasPrefix(line, "name=systemd:") {
+			_, line, _ = strings.Cut(line, ":")
+		}
+		if systemd, ok := strings.CutPrefix(line, "name=systemd:"); ok {
+			hierarchy = systemd
+		}
+	}
+	var specific, generic string
+	for hierarchy != "" {
+		i := strings.LastIndexByte(hierarchy, '/')
+		segment := hierarchy[i+1:]
+		hierarchy = hierarchy[:max(0, i)]
+		switch filepath.Ext(segment) {
+		case ".service":
+			return procText(segment, 128)
+		case ".scope", ".timer", ".socket", ".mount", ".slice":
+			switch segment {
+			case "init.scope", "system.slice", "user.slice", "machine.slice":
+				if generic == "" {
+					generic = segment
+				}
+			default:
+				if specific == "" {
+					specific = segment
+				}
+			}
+		}
+	}
+	if specific != "" {
+		return procText(specific, 128)
+	}
+	return generic
+}
+
+func EnrichAncestorsFromProc(procRoot string, evt *models.RuntimeEvent) {
+	if evt == nil || evt.PPID <= 1 {
+		return
+	}
+	enrichAncestorsWithBuf(procRoot, evt, make([]byte, 4096))
+}
+
+func enrichAncestorsWithBuf(procRoot string, evt *models.RuntimeEvent, buf []byte) {
+	if evt == nil || evt.PPID <= 1 {
+		return
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	visited := map[uint32]struct{}{evt.PID: {}}
+	curPID := evt.PPID
+	for hop := 0; hop < 4 && curPID > 1; hop++ {
+		if _, seen := visited[curPID]; seen {
+			break
+		}
+		visited[curPID] = struct{}{}
+		base := filepath.Join(procRoot, strconv.FormatUint(uint64(curPID), 10))
+		var comm string
+		var nextPPID uint32
+		stat, err := readLimitedInto(filepath.Join(base, "stat"), buf)
+		if err == nil {
+			comm, nextPPID = parseAncestorStat(string(stat))
+		}
+		if evt.UID == 0 || err != nil {
+			raw, _ := readLimitedInto(filepath.Join(base, "status"), buf)
+			status := string(raw)
+			if err != nil {
+				comm = procStatusValue(status, "Name:")
+				nextPPID = parsePPID(status)
+			}
+			if evt.UID == 0 {
+				uid, known := procOwnerUID(base, status)
+				if known && uid != 0 {
+					break
+				}
+			}
+		}
+		exe, _ := os.Readlink(filepath.Join(base, "exe"))
+		exe = procText(exe, 256)
+		if hop == 0 {
+			if evt.ParentComm == "" {
+				evt.ParentComm = procText(comm, 128)
+			}
+			if evt.ParentExe == "" {
+				evt.ParentExe = exe
+			}
+		}
+		if exe != "" && len(evt.AncestorExes) < 4 {
+			evt.AncestorExes = append(evt.AncestorExes, exe)
+		}
+		curPID = nextPPID
+	}
+}
+
+func parseAncestorStat(line string) (string, uint32) {
+	left, right := strings.IndexByte(line, '('), strings.LastIndexByte(line, ')')
+	if left < 0 || right <= left {
+		return "", 0
+	}
+	comm := line[left+1 : right]
+	state := true
+	for field := range strings.FieldsSeq(line[right+1:]) {
+		if state {
+			state = false
+			continue
+		}
+		if n, err := strconv.ParseUint(field, 10, 32); err == nil {
+			return comm, uint32(n)
+		}
+		break
+	}
+	return comm, 0
+}
+
+func procStatusValue(status, key string) string {
+	for line := range strings.SplitSeq(status, "\n") {
+		if value, ok := strings.CutPrefix(line, key); ok {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func procOwnerUID(base, status string) (uint32, bool) {
+	if fields := strings.Fields(procStatusValue(status, "Uid:")); len(fields) > 0 {
+		if uid, err := strconv.ParseUint(fields[0], 10, 32); err == nil {
+			return uint32(uid), true
+		}
+	}
+	if info, err := os.Stat(base); err == nil {
+		return fileOwnerUID(info)
+	}
+	return 0, false
 }
 
 func kindForRingEvent(eventType uint32) (string, bool) {

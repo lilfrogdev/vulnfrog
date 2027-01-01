@@ -3264,6 +3264,65 @@ func TestUpdatePolicyTriageAndCanary(t *testing.T) {
 	}
 }
 
+func TestUpdatePolicyRuntimeExceptionsAndProviderAgents(t *testing.T) {
+	t.Parallel()
+	s, _, a := newTestServer(t)
+	token := createKey(t, a, "writer", auth.ScopeRead, auth.ScopeWrite)
+
+	result, text, isErr := callTool(t, s, token, "update_policy", map[string]any{
+		"allow_known_provider_agents": false,
+		"runtime_exceptions": []map[string]any{{
+			"id": "rex-mcp", "rule_id": ebpf.RuleMemfdExec, "exe_glob": "/dev/shm/hstgr.*/f", "uid": 0,
+			"parent_exe": "/usr/sbin/qemu-ga", "cgroup_unit": "qemu-guest-agent.service",
+			"host_ids": []string{"h-1"}, "reason": "maintenance",
+		}},
+	})
+	if isErr {
+		t.Fatalf("update_policy runtime exceptions error: %s", text)
+	}
+	policy := asMap(t, result["policy"])
+	if policy["allow_known_provider_agents"] != false {
+		t.Errorf("allow_known_provider_agents = %v, want false", policy["allow_known_provider_agents"])
+	}
+	exceptions := asSlice(t, policy["runtime_exceptions"])
+	if len(exceptions) != 1 || asMap(t, exceptions[0])["id"] != "rex-mcp" {
+		t.Errorf("runtime_exceptions = %+v", policy["runtime_exceptions"])
+	}
+
+	_, text, isErr = callTool(t, s, token, "update_policy", map[string]any{
+		"runtime_exceptions": []map[string]any{{
+			"rule_id": ebpf.RuleMemfdExec, "exe_glob": "/dev/shm/*", "reason": "weak",
+		}},
+	})
+	if !isErr || !strings.Contains(text, "requires") {
+		t.Fatalf("weak runtime exception error = %q isError = %v", text, isErr)
+	}
+
+	result, text, isErr = callTool(t, s, token, "get_policy", map[string]any{})
+	if isErr {
+		t.Fatalf("get_policy after weak rejection error: %s", text)
+	}
+	stored := asMap(t, result["policy"])
+	if stored["allow_known_provider_agents"] != false || len(asSlice(t, stored["runtime_exceptions"])) != 1 {
+		t.Fatalf("weak runtime exception mutated policy: %+v", stored)
+	}
+
+	result, text, isErr = callTool(t, s, token, "update_policy", map[string]any{
+		"allow_known_provider_agents": nil,
+		"runtime_exceptions":          []map[string]any{},
+	})
+	if isErr {
+		t.Fatalf("clear runtime exceptions error: %s", text)
+	}
+	cleared := asMap(t, result["policy"])
+	if cleared["allow_known_provider_agents"] != nil {
+		t.Fatalf("allow_known_provider_agents not reset: %+v", cleared)
+	}
+	if v, ok := cleared["runtime_exceptions"]; ok && len(asSlice(t, v)) != 0 {
+		t.Fatalf("runtime_exceptions not cleared: %+v", cleared)
+	}
+}
+
 func TestWebhookRepeatMode(t *testing.T) {
 	t.Parallel()
 	s, st, a := newTestServer(t)
@@ -5696,5 +5755,20 @@ func TestMCPToolsSchemaNullableClearingAndScanGateMerging(t *testing.T) {
 	}
 	if stored.ScanGate == nil || stored.ScanGate.FailOn != models.SeverityMedium || !stored.ScanGate.FailOnUnknown || len(stored.ScanGate.Exceptions) != 1 || stored.ScanGate.Exceptions[0].ID != "EX-OLD" {
 		t.Fatalf("inherited expired exception policy = %+v", stored.ScanGate)
+	}
+
+	if _, text, isErr := callTool(t, s, writer, "update_policy", map[string]any{
+		"max_suppression_hours": nil,
+		"runtime_exceptions": []map[string]any{{
+			"rule_id": "runtime-memfd-exec", "exe_glob": "/dev/shm/hstgr.*/f", "uid": 0,
+			"cgroup_unit": "qemu-guest-agent.service", "host_ids": []string{"h1"}, "reason": "provider monitor",
+		}},
+	}); isErr {
+		t.Fatalf("set non-expiring runtime exception failed: %s", text)
+	}
+	if _, _, isErr := callTool(t, s, writer, "update_policy", map[string]any{
+		"max_suppression_hours": 24,
+	}); !isErr {
+		t.Fatal("expected error tightening max_suppression_hours with non-expiring runtime exception")
 	}
 }

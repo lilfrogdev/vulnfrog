@@ -53,18 +53,24 @@ func ComputeEvidenceConfidence(in EvidenceInput) models.EvidenceConfidence {
 	if in.AnalysisPendingOverride != nil {
 		c.AnalysisPending = max(c.AnalysisPending, *in.AnalysisPendingOverride)
 	}
+	var hasActiveRuntimeDrops bool
 	for _, h := range in.Hosts {
 		if h.AwaitingFirstSnapshot() {
 			c.AwaitingFirstSnapshot++
 			continue
 		}
 		c.ObservedHosts++
-		if st, ok := in.RuntimeOverseer[h.ID]; ok {
+		st, hasOverseer := in.RuntimeOverseer[h.ID]
+		hasOverseerSnapshot := hasOverseer && (st.Active || st.LastObservedAt != nil)
+		if hasOverseer {
 			if st.RuntimeStalled {
 				c.RuntimeStalledHosts++
 			}
 			if st.RuntimeSustainedDrops {
 				c.RuntimeSustainedDropHosts++
+			}
+			if st.RuntimeSustainedDrops || st.LastEventsDroppedDelta > 0 || st.LastDeliveryDroppedDelta > 0 {
+				hasActiveRuntimeDrops = true
 			}
 		}
 		summary := in.Summaries[h.ID]
@@ -85,10 +91,13 @@ func ComputeEvidenceConfidence(in EvidenceInput) models.EvidenceConfidence {
 		if summary.HasCollectorGap {
 			c.CollectorGaps++
 		}
+		if !hasOverseerSnapshot && (summary.RuntimeEventsDropped > 0 || summary.RuntimeDeliveryDropped > 0) {
+			hasActiveRuntimeDrops = true
+		}
 		c.RuntimeCaptureDropped += summary.RuntimeEventsDropped
 		c.RuntimeDeliveryDropped += summary.RuntimeDeliveryDropped
 	}
-	c.Reasons = evidenceReasons(c)
+	c.Reasons = evidenceReasons(c, hasActiveRuntimeDrops)
 	switch {
 	case c.ObservedHosts == 0:
 		c.Level = models.EvidenceLevelInsufficient
@@ -105,7 +114,7 @@ func ComputeEvidenceConfidence(in EvidenceInput) models.EvidenceConfidence {
 	return c
 }
 
-func evidenceReasons(c models.EvidenceConfidence) []string {
+func evidenceReasons(c models.EvidenceConfidence, hasActiveRuntimeDrops bool) []string {
 	var reasons []string
 	add := func(n int, noun, suffix string) {
 		if n <= 0 {
@@ -138,7 +147,7 @@ func evidenceReasons(c models.EvidenceConfidence) []string {
 	case models.AdvisoryStatusStale:
 		reasons = append(reasons, "advisory data is stale")
 	}
-	if c.RuntimeCaptureDropped > 0 || c.RuntimeDeliveryDropped > 0 {
+	if c.RuntimeSustainedDropHosts > 0 || hasActiveRuntimeDrops {
 		reasons = append(reasons, "runtime telemetry dropped events")
 	}
 	if c.RuntimeStalledHosts == 1 {

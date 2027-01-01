@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"sort"
@@ -31,6 +32,7 @@ type platformState struct {
 	mu            sync.Mutex
 	wg            sync.WaitGroup
 	rbMap         *ebpf.Map
+	kdropMap      *ebpf.Map
 	progs         []*ebpf.Program
 	links         []io.Closer
 	reader        *ringbuf.Reader
@@ -112,6 +114,11 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 		s.markUnavailableInfo(reason, info)
 		return nil
 	}
+	kdropMap, kdropErr := ebpf.NewMap(newKernelDropMapSpec())
+	kdropFD := -1
+	if kdropErr == nil {
+		kdropFD = kdropMap.FD()
+	}
 
 	var (
 		progs        []*ebpf.Program
@@ -120,7 +127,7 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 		failedProbes []string
 	)
 	for _, def := range probeDefsFor(s.opts.EnableExtendedProbes) {
-		spec := buildTracepointProgramSpecWithOptions(def.name, rbMap.FD(), def.eventType, uint32(os.Getpid()), s.opts.CanaryPaths, s.opts.EnableExtendedProbes)
+		spec := buildTracepointProgramSpecFull(def.name, rbMap.FD(), kdropFD, def.eventType, uint32(os.Getpid()), s.opts.CanaryPaths, s.opts.EnableExtendedProbes)
 		prog, err := ebpf.NewProgram(spec)
 		if err != nil {
 			failedProbes = append(failedProbes, fmt.Sprintf("%s/%s: %v", def.group, def.name, err))
@@ -138,7 +145,7 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 	}
 
 	if len(attached) == 0 {
-		closeProbeResources(links, progs, nil, rbMap)
+		closeProbeResources(links, progs, nil, rbMap, kdropMap)
 		reason := "no tracepoint probes could be attached"
 		if len(failedProbes) > 0 {
 			reason = strings.Join(failedProbes, "; ")
@@ -149,17 +156,39 @@ func (s *Sensor) startPlatform(ctx context.Context) error {
 
 	reader, err := ringbuf.NewReader(rbMap)
 	if err != nil {
-		closeProbeResources(links, progs, nil, rbMap)
+		closeProbeResources(links, progs, nil, rbMap, kdropMap)
 		s.markUnavailableInfo(fmt.Sprintf("open ring buffer reader: %v", err), info)
 		return nil
 	}
 
 	s.plat.mu.Lock()
 	s.plat.rbMap = rbMap
+	s.plat.kdropMap = kdropMap
 	s.plat.progs = progs
 	s.plat.links = links
 	s.plat.reader = reader
 	s.plat.mu.Unlock()
+	if kdropMap != nil {
+		s.setKernelDropReader(func() int64 {
+			s.plat.mu.Lock()
+			defer s.plat.mu.Unlock()
+			if s.plat.kdropMap == nil {
+				return 0
+			}
+			var perCPU []uint64
+			if err := s.plat.kdropMap.Lookup(uint32(0), &perCPU); err != nil {
+				return 0
+			}
+			var total int64
+			for _, v := range perCPU {
+				if v > uint64(math.MaxInt64)-uint64(total) {
+					return math.MaxInt64
+				}
+				total += int64(v)
+			}
+			return total
+		})
+	}
 
 	s.setStatus(func(st *models.RuntimeSensorStatus) {
 		st.Enabled = s.opts.Enabled
@@ -200,9 +229,56 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 	var rec ringbuf.Record
 	procBuf := make([]byte, 4096)
 	selfPID := uint32(os.Getpid())
+	resolvCache := newResolvConfCache("/etc/resolv.conf")
+	passwdCoalescer := newPasswdOpenCoalescer(passwdCoalesceWindow, passwdCoalesceMaxEntries)
+	rfcFilter := newRFC6724ProbeFilter(rfc6724Holdback, rfc6724BurstSpread, rfc6724MaxPending)
+	emitEvent := func(evt models.RuntimeEvent) {
+		var evalCtx EvalContext
+		if evt.Kind == models.RuntimeKindNetConnect && evt.DestPort == 53 && IsPublicIP(evt.DestIP) {
+			evalCtx.HostDNSResolvers = resolvCache.Nameservers()
+		}
+		action := classifySensorEventWithContext(&evt, selfPID, s.opts.CanaryPaths, evalCtx)
+		if action == sensorActionAlert || action == sensorActionBehavioral {
+			if evt.PPID > 1 {
+				enrichAncestorsWithBuf(s.opts.ProcRoot, &evt, procBuf)
+			}
+		}
+		switch action {
+		case sensorActionAlert:
+			RedactRuntimeEvent(&evt)
+			s.Enqueue(evt)
+		case sensorActionBehavioral:
+			if s.allowBehavioralBurst() {
+				RedactRuntimeEvent(&evt)
+				s.Enqueue(evt)
+			} else {
+				s.recordRateLimited(1)
+			}
+		case sensorActionBaseline:
+			if s.allowBaseline() {
+				RedactRuntimeEvent(&evt)
+				s.Enqueue(evt)
+			}
+		}
+	}
 	for {
+		if deadline, ok := rfcFilter.NextDeadline(); ok {
+			// Add 1ms so epoll_wait millisecond truncation does not wake before holdback expiry.
+			reader.SetDeadline(deadline.Add(time.Millisecond))
+		} else {
+			reader.SetDeadline(time.Time{})
+		}
 		err := reader.ReadInto(&rec)
 		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				for _, expired := range rfcFilter.FlushExpired(time.Now()) {
+					emitEvent(expired)
+				}
+				continue
+			}
+			for _, pending := range rfcFilter.FlushAll() {
+				emitEvent(pending)
+			}
 			if !errors.Is(err, ringbuf.ErrClosed) && ctx.Err() == nil && !s.isStopped() {
 				s.setStatus(func(st *models.RuntimeSensorStatus) {
 					st.Active = false
@@ -218,10 +294,21 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 			continue
 		}
 		s.eventsCaptured.Add(1)
+		now := time.Now()
+		// Observe non-53 connects before expiry flush so the inclusive 250ms boundary cancels cleanly.
+		if evt.Kind == models.RuntimeKindNetConnect && IsPublicIP(evt.DestIP) && evt.DestPort != 53 && evt.DestPort != 0 {
+			rfcFilter.ObserveNon53Connect(evt.PID, evt.DestIP, evt.DestPort, now)
+		}
+		for _, expired := range rfcFilter.FlushExpired(now) {
+			emitEvent(expired)
+		}
 		switch evt.Kind {
 		case models.RuntimeKindFileOpen:
 			_, isCanary := matchesNormalizedCanaryPath(evt.FilePath, s.opts.CanaryPaths)
 			if !securityRelevantOpenEvent(evt.FilePath, evt.OpenFlags, s.opts.EnableExtendedProbes) && !isCanary && !isPasswdPath(evt.FilePath) {
+				continue
+			}
+			if !isCanary && isPasswdPath(evt.FilePath) && !passwdCoalescer.allow(evt.UID, evt.PID, now) {
 				continue
 			}
 		case models.RuntimeKindNetConnect:
@@ -240,23 +327,16 @@ func (s *Sensor) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 		if s.opts.PodEnricher != nil {
 			EnrichPodMetadata(&evt, podUID, s.opts.PodEnricher)
 		}
-		switch classifySensorEvent(&evt, selfPID, s.opts.CanaryPaths) {
-		case sensorActionAlert:
-			RedactRuntimeEvent(&evt)
-			s.Enqueue(evt)
-		case sensorActionBehavioral:
-			if s.allowBehavioralBurst() {
-				RedactRuntimeEvent(&evt)
-				s.Enqueue(evt)
-			} else {
-				s.eventsDropped.Add(1)
-			}
-		case sensorActionBaseline:
-			if s.allowBaseline() {
-				RedactRuntimeEvent(&evt)
-				s.Enqueue(evt)
+		if evt.Kind == models.RuntimeKindNetConnect && evt.DestPort == 53 && IsPublicIP(evt.DestIP) {
+			hostResolvers := resolvCache.Nameservers()
+			if isRFC6724ProbeCandidate(&evt, hostResolvers) {
+				for _, evicted := range rfcFilter.AddPort53(evt, now) {
+					emitEvent(evicted)
+				}
+				continue
 			}
 		}
+		emitEvent(evt)
 	}
 }
 
@@ -302,15 +382,18 @@ func (s *Sensor) allowBehavioralBurst() bool {
 }
 
 func (s *Sensor) stopPlatform() error {
+	s.freezeKernelDropped()
 	s.plat.mu.Lock()
 	reader := s.plat.reader
 	links := s.plat.links
 	progs := s.plat.progs
 	rbMap := s.plat.rbMap
+	kdropMap := s.plat.kdropMap
 	s.plat.reader = nil
 	s.plat.links = nil
 	s.plat.progs = nil
 	s.plat.rbMap = nil
+	s.plat.kdropMap = nil
 	s.plat.mu.Unlock()
 
 	var firstErr error
@@ -320,11 +403,11 @@ func (s *Sensor) stopPlatform() error {
 		}
 	}
 	s.plat.wg.Wait()
-	closeProbeResources(links, progs, nil, rbMap)
+	closeProbeResources(links, progs, nil, rbMap, kdropMap)
 	return firstErr
 }
 
-func closeProbeResources(links []io.Closer, progs []*ebpf.Program, reader *ringbuf.Reader, rbMap *ebpf.Map) {
+func closeProbeResources(links []io.Closer, progs []*ebpf.Program, reader *ringbuf.Reader, rbMap, kdropMap *ebpf.Map) {
 	if reader != nil {
 		_ = reader.Close()
 	}
@@ -340,6 +423,9 @@ func closeProbeResources(links []io.Closer, progs []*ebpf.Program, reader *ringb
 	}
 	if rbMap != nil {
 		_ = rbMap.Close()
+	}
+	if kdropMap != nil {
+		_ = kdropMap.Close()
 	}
 }
 

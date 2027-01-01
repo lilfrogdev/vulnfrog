@@ -312,6 +312,79 @@ func TestRuntimeOverseerSharedWithInjectedServices(t *testing.T) {
 	}
 }
 
+func TestOverviewEvidenceConfidenceRecoversAfterRuntimeDrops(t *testing.T) {
+	t.Parallel()
+	st := testdb.OpenMemory(t, apiTestDBTemplate, sqlite.Open)
+	a := auth.NewLocalAdminAuth(st, "0123456789abcdef0123456789abcdef", false)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	svcs := service.New(service.Options{Store: st, Now: func() time.Time { return now }})
+	srv := api.NewServer(api.Options{
+		Store:                  st,
+		Auth:                   a,
+		Services:               svcs,
+		Analyzer:               analyzer.New(nil),
+		BaseURL:                "http://hub.test",
+		DisableRateLimit:       true,
+		AllowHTTPBootstrap:     true,
+		DisableAnalysisWorkers: true,
+		Now:                    func() time.Time { return now },
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookie jar: %v", err)
+	}
+	env := &testEnv{t: t, server: ts, client: &http.Client{Jar: jar}, store: st, auth: a}
+	env.setupAdmin()
+	_, token := env.enrollHost()
+
+	hasDropReason := func(ec *models.EvidenceConfidence) bool {
+		if ec == nil {
+			return false
+		}
+		for _, reason := range ec.Reasons {
+			if reason == "runtime telemetry dropped events" {
+				return true
+			}
+		}
+		return false
+	}
+
+	dropFacts := testSnapshotFacts()
+	dropFacts.RuntimeSensor = &models.RuntimeSensorStatus{
+		Enabled: true, Active: true, Mode: models.RuntimeModeCoreEBPF,
+		EventsCaptured: 100, EventsDropped: 150,
+	}
+	resp := env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"collected_at": now, "facts": dropFacts}, token, nil)
+	requireStatus(t, resp, http.StatusOK)
+
+	var overview models.FleetOverview
+	resp = env.request(http.MethodGet, "/api/v1/overview", nil, "", &overview)
+	requireStatus(t, resp, http.StatusOK)
+	if overview.EvidenceConfidence == nil || overview.EvidenceConfidence.Level == models.EvidenceLevelHigh || !hasDropReason(overview.EvidenceConfidence) {
+		t.Fatalf("initial evidence_confidence = %+v, want degraded with runtime drops", overview.EvidenceConfidence)
+	}
+
+	for _, captured := range []int64{160, 220} {
+		now = now.Add(time.Minute)
+		cleanFacts := testSnapshotFacts()
+		cleanFacts.RuntimeSensor = &models.RuntimeSensorStatus{
+			Enabled: true, Active: true, Mode: models.RuntimeModeCoreEBPF,
+			EventsCaptured: captured, EventsDropped: 150,
+		}
+		resp = env.request(http.MethodPost, "/api/v1/ingest/snapshot", map[string]any{"collected_at": now, "facts": cleanFacts}, token, nil)
+		requireStatus(t, resp, http.StatusOK)
+	}
+
+	overview = models.FleetOverview{}
+	resp = env.request(http.MethodGet, "/api/v1/overview", nil, "", &overview)
+	requireStatus(t, resp, http.StatusOK)
+	if overview.EvidenceConfidence == nil || overview.EvidenceConfidence.Level != models.EvidenceLevelHigh || hasDropReason(overview.EvidenceConfidence) {
+		t.Fatalf("recovered evidence_confidence = %+v, want high without runtime drops", overview.EvidenceConfidence)
+	}
+}
+
 func TestReevaluateWorkspacePagedAndContextCanceled(t *testing.T) {
 	t.Parallel()
 	fx := newAdvisoryFixture(t)
