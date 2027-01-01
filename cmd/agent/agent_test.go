@@ -887,6 +887,10 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }
+
 func inMemoryAgentClient(handler http.HandlerFunc) *Client {
 	client := NewClient("https://agent.test", "secret-token", false)
 	client.HTTP.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
@@ -5798,6 +5802,33 @@ func TestRunRuntimeShipperFinalDrainAndStorm(t *testing.T) {
 		}))
 		defer srv.Close()
 		client := NewClient(srv.URL, "secret-token", false)
+		var inFlight atomic.Int32
+		baseRT := client.HTTP.Transport
+		if baseRT == nil {
+			baseRT = http.DefaultTransport
+		}
+		client.HTTP.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			inFlight.Add(1)
+			resp, err := baseRT.RoundTrip(req)
+			if err != nil || resp == nil || resp.Body == nil {
+				inFlight.Add(-1)
+				return resp, err
+			}
+			var once sync.Once
+			origBody := resp.Body
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: origBody,
+				Closer: closeFunc(func() error {
+					err := origBody.Close()
+					once.Do(func() { inFlight.Add(-1) })
+					return err
+				}),
+			}
+			return resp, nil
+		})
 		sensor := ebpf.NewSensor(ebpf.SensorOptions{MaxBuffer: 4, MaxCriticalBuffer: 8})
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -5822,7 +5853,7 @@ func TestRunRuntimeShipperFinalDrainAndStorm(t *testing.T) {
 			delivered := acceptedCount
 			mu.Unlock()
 			dropped := sensor.Status().EventsDropped
-			if int64(delivered)+dropped >= total || time.Now().After(deadline) {
+			if (int64(delivered)+dropped >= total && inFlight.Load() == 0 && !sensor.HasPendingUrgent()) || time.Now().After(deadline) {
 				break
 			}
 			<-pollTicker.C

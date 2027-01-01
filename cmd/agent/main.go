@@ -1953,7 +1953,12 @@ type runtimeShipTimer struct {
 
 func (t *runtimeShipTimer) stop() {
 	if t.timer != nil {
-		t.timer.Stop()
+		if !t.timer.Stop() {
+			select {
+			case <-t.timer.C:
+			default:
+			}
+		}
 		t.timer = nil
 	}
 }
@@ -1963,9 +1968,18 @@ func (t *runtimeShipTimer) arm(pending bool, delay time.Duration) <-chan time.Ti
 		t.stop()
 		return nil
 	}
+	if delay < 0 {
+		delay = 0
+	}
 	if t.timer == nil {
 		t.timer = time.NewTimer(delay)
 	} else {
+		if !t.timer.Stop() {
+			select {
+			case <-t.timer.C:
+			default:
+			}
+		}
 		t.timer.Reset(delay)
 	}
 	return t.timer.C

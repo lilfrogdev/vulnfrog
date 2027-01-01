@@ -1035,8 +1035,10 @@ func workloadLink(a, b stageContributor, lineage map[uint32]pidLineageEntry) str
 			}
 		}
 	}
-	if hasRealContainerID(a.containerID) && hasRealContainerID(b.containerID) {
-		if a.containerID == b.containerID {
+	aInContainer := hasRealContainerID(a.containerID)
+	bInContainer := hasRealContainerID(b.containerID)
+	if aInContainer || bInContainer {
+		if aInContainer && bInContainer && a.containerID == b.containerID {
 			return "same_container"
 		}
 		return ""
@@ -1049,6 +1051,11 @@ func workloadLink(a, b stageContributor, lineage map[uint32]pidLineageEntry) str
 	}
 	if a.uid != 0 && a.uid == b.uid {
 		return "same_uid"
+	}
+	if a.pid != 0 && b.pid != 0 && a.uid == 0 && b.uid == 0 &&
+		a.cgroupUnit == "" && b.cgroupUnit == "" &&
+		a.ruleID != RuleSuspiciousDNS && b.ruleID != RuleSuspiciousDNS {
+		return "same_root_context"
 	}
 	return ""
 }

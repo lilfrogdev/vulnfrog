@@ -2607,7 +2607,9 @@ func TestBehavioralCorrelationScopes(t *testing.T) {
 	}{
 		{"independent root services", models.RuntimeEvent{PID: 10, CgroupUnit: qemu}, models.RuntimeEvent{PID: 20, CgroupUnit: server}, ""},
 		{"independent users", models.RuntimeEvent{PID: 10, CgroupUnit: qemu}, models.RuntimeEvent{PID: 20, UID: 1000, Comm: "apex_log.py"}, ""},
-		{"independent root processes", models.RuntimeEvent{PID: 10, PPID: 1}, models.RuntimeEvent{PID: 20, PPID: 1}, ""},
+		{"root service vs unscoped root", models.RuntimeEvent{PID: 10, PPID: 1, CgroupUnit: qemu}, models.RuntimeEvent{PID: 20, PPID: 1}, ""},
+		{"container root vs host root", models.RuntimeEvent{PID: 10, PPID: 1, ContainerID: "abc"}, models.RuntimeEvent{PID: 20, PPID: 1}, ""},
+		{"daemonized root chain without cgroups", models.RuntimeEvent{PID: 10, PPID: 1}, models.RuntimeEvent{PID: 20, PPID: 1}, "same_root_context"},
 		{"different containers", models.RuntimeEvent{PID: 10, UID: 42, ContainerID: "a"}, models.RuntimeEvent{PID: 20, UID: 42, ContainerID: "b"}, ""},
 		{"different units same user", models.RuntimeEvent{PID: 10, UID: 42, CgroupUnit: qemu}, models.RuntimeEvent{PID: 20, UID: 42, CgroupUnit: server}, ""},
 		{"dns across units", models.RuntimeEvent{PID: 10, CgroupUnit: qemu}, models.RuntimeEvent{PID: 20, CgroupUnit: server, RuleID: RuleSuspiciousDNS}, ""},
