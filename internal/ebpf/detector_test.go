@@ -3,6 +3,8 @@ package ebpf
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -2021,7 +2023,7 @@ func TestEvaluateAllMatchesWithAllowlistOrderAndNonMutation(t *testing.T) {
 	if matches[0].Severity != models.SeverityCritical || matches[1].Severity != models.SeverityHigh {
 		t.Errorf("match severities = (%q, %q), want critical, high", matches[0].Severity, matches[1].Severity)
 	}
-	if evt != orig {
+	if !reflect.DeepEqual(evt, orig) {
 		t.Errorf("EvaluateAllMatchesWithAllowlist mutated event: %+v", evt)
 	}
 
@@ -2029,14 +2031,14 @@ func TestEvaluateAllMatchesWithAllowlistOrderAndNonMutation(t *testing.T) {
 	if got := EvaluateAllMatchesWithAllowlist(&unscoped, []string{"sshd"}); len(got) != 0 {
 		t.Errorf("unscoped allowlist matches = %+v, want none", got)
 	}
-	if unscoped != orig {
+	if !reflect.DeepEqual(unscoped, orig) {
 		t.Errorf("unscoped allowlist mutated event: %+v", unscoped)
 	}
 	scoped := orig
 	if got := EvaluateAllMatchesWithAllowlist(&scoped, []string{RuleProcessMasquerade + ":/tmp/sshd"}); len(got) != 1 || got[0].RuleID != RuleCredentialAccess {
 		t.Errorf("scoped masquerade allowlist matches = %+v, want only %s", got, RuleCredentialAccess)
 	}
-	if scoped != orig {
+	if !reflect.DeepEqual(scoped, orig) {
 		t.Errorf("scoped allowlist mutated event: %+v", scoped)
 	}
 	scopedCred := orig
@@ -2048,5 +2050,157 @@ func TestEvaluateAllMatchesWithAllowlistOrderAndNonMutation(t *testing.T) {
 	matches = EvaluateAllMatchesWithAllowlist(&off, nil)
 	if len(matches) != 2 || matches[0].RuleID != RuleProcessMasquerade || matches[1].RuleID != RuleOffensiveTooling {
 		t.Fatalf("critical tier order = %+v, want [%s %s]", matches, RuleProcessMasquerade, RuleOffensiveTooling)
+	}
+}
+
+func TestEnrichCgroupUnitAndAncestors(t *testing.T) {
+	for raw, want := range map[string]string{
+		"1:name=systemd:/old.service\n0::/system.slice/sshd.service/session-3.scope": "sshd.service",
+		"1:name=systemd:/old.service\n0::/":                                          "",
+		"2:cpu:/wrong.service\n1:name=systemd:/foo.service/vulnfrog-server.service":  "vulnfrog-server.service",
+		"0::/user.slice/user-42.slice/session-1.scope":                               "session-1.scope",
+		"0::/abc.timer/system.slice":                                                 "abc.timer",
+		"0::/init.scope":                                                             "init.scope",
+		"0::/sys\x01tem.socket":                                                      "system.socket",
+		"0::/" + strings.Repeat("z", 180) + ".service":                               strings.Repeat("z", 128),
+	} {
+		if got := parseCgroupUnit(raw); got != want {
+			t.Errorf("unit for %q = %q, want %q", raw, got, want)
+		}
+	}
+	root := t.TempDir()
+	write := func(pid, name, data string) {
+		t.Helper()
+		dir := filepath.Join(root, pid)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, name)
+		if name == "exe" {
+			if err := os.Symlink(data, file); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("10", "cgroup", "0::/system.slice/qemu-guest-agent.service\n")
+	write("10", "status", "PPid:\t11\n")
+	write("11", "stat", "11 (a ) tricky (name)) S 12 1 2")
+	for i, exe := range []string{"/bin/sh", "/usr/bin/timeout", "/usr/sbin/qemu-ga (deleted)", "/bin/grandparent", "/bin/too-far"} {
+		pid := strconv.Itoa(11 + i)
+		write(pid, "status", "Name:\tfallback\nPPid:\t"+strconv.Itoa(12+i)+"\nUid:\t0 0 0 0\n")
+		write(pid, "exe", exe)
+	}
+	evt := models.RuntimeEvent{PID: 10}
+	EnrichFromProc(root, &evt)
+	EnrichAncestorsFromProc(root, &evt)
+	if evt.CgroupUnit != "qemu-guest-agent.service" || evt.ParentComm != "a ) tricky (name)" || evt.ParentExe != "/bin/sh" ||
+		!slices.Equal(evt.AncestorExes, []string{"/bin/sh", "/usr/bin/timeout", "/usr/sbin/qemu-ga (deleted)", "/bin/grandparent"}) {
+		t.Fatalf("unexpected ancestry: %+v", evt)
+	}
+	write("13", "status", "PPid:\t14\nUid:\t1000 0 0 0\n")
+	evt = models.RuntimeEvent{PID: 11, PPID: 12}
+	EnrichAncestorsFromProc(root, &evt)
+	if evt.ParentComm != "fallback" || !slices.Equal(evt.AncestorExes, []string{"/usr/bin/timeout"}) {
+		t.Fatalf("crossed UID boundary: %+v", evt)
+	}
+	write("12", "status", "PPid:\t11\nUid:\t0\n")
+	evt = models.RuntimeEvent{PID: 10, PPID: 11, ParentComm: "known", ParentExe: "/bin/known"}
+	EnrichAncestorsFromProc(root, &evt)
+	if len(evt.AncestorExes) != 2 || evt.ParentComm != "known" || evt.ParentExe != "/bin/known" {
+		t.Fatalf("cycle or overwritten parent: %+v", evt)
+	}
+}
+
+func TestSuspiciousDNSConfiguredResolver(t *testing.T) {
+	ctx := EvalContext{HostDNSResolvers: []string{"bad", "fe80::1%eth0", "::ffff:8.8.8.8", "2606:4700:4700::1111"}}
+	for _, tc := range []struct {
+		comm, exe, ip string
+		wantDNS       bool
+	}{
+		{"vulnfrog-agent", "/tmp/beacon", "8.8.8.8", true},
+		{"vulnfrog-agent", "/tmp/beacon", "1.1.1.1", true},
+		{"vulnfrog-agent", "/opt/other", "1.1.1.1", true},
+		{"worker", "/usr/bin/worker", "8.8.8.8", false},
+		{"worker", "/usr/bin/worker", "2606:4700:4700:0::1111", false},
+		{"worker", "/usr/bin/worker", "1.1.1.1", true},
+		{"nginx", "/usr/sbin/nginx", "8.8.8.8", true},
+		{"worker", "/usr/bin/iodine", "8.8.8.8", true},
+		{"iodine", "/usr/bin/worker", "8.8.8.8", true},
+	} {
+		evt := models.RuntimeEvent{Kind: models.RuntimeKindNetConnect, Comm: tc.comm, Exe: tc.exe, DestIP: tc.ip, DestPort: 53}
+		got := EvaluateAllMatchesWithContext(&evt, nil, ctx)
+		if slices.ContainsFunc(got, func(m DetectionMatch) bool { return m.RuleID == RuleSuspiciousDNS }) != tc.wantDNS {
+			t.Errorf("%s %s to %s: matches %v, want DNS=%v", tc.comm, tc.exe, tc.ip, got, tc.wantDNS)
+		}
+	}
+	ctx.HostDNSResolvers = []string{"invalid", "1.1.1.1", "1.1.1.2", "1.1.1.3", "1.1.1.4", "1.1.1.5", "1.1.1.6", "1.1.1.7", "1.1.1.8", "1.1.1.9"}
+	evt := models.RuntimeEvent{Kind: models.RuntimeKindNetConnect, Comm: "worker", DestIP: "::ffff:1.1.1.8", DestPort: 53}
+	if _, ok := EvaluateEventWithContext(&evt, nil, ctx); ok {
+		t.Fatal("eighth valid resolver not recognized")
+	}
+	evt.DestIP = "1.1.1.9"
+	if got, ok := EvaluateEventWithContext(&evt, nil, ctx); !ok || got.RuleID != RuleSuspiciousDNS {
+		t.Fatal("resolver beyond limit was trusted")
+	}
+}
+
+func TestPrivEscOpenSSHHelpers(t *testing.T) {
+	for _, name := range []string{"sshd-session", "sshd-auth"} {
+		evt := models.RuntimeEvent{Kind: models.RuntimeKindPrivEsc, Comm: name, Exe: "/usr/lib/openssh/" + name}
+		if m, ok := EvaluateEvent(&evt); ok {
+			t.Errorf("trusted helper matched %q", m.RuleID)
+		}
+		evt.Exe = "/tmp/" + name
+		if m, ok := EvaluateEvent(&evt); !ok || m.RuleID != RuleUnexpectedPrivEsc {
+			t.Errorf("untrusted helper = %q, %v", m.RuleID, ok)
+		}
+	}
+}
+
+func TestEvaluateContextExceptionFallthrough(t *testing.T) {
+	evt := models.RuntimeEvent{Kind: models.RuntimeKindNetConnect, Comm: "nginx", Exe: "/usr/sbin/nginx", DestPort: 53, DestIP: "8.8.8.8", Severity: models.SeverityCritical}
+	ctx := EvalContext{HostID: "h", RuntimeExceptions: []models.RuntimeException{
+		{ID: "one", RuleID: RuleSuspiciousOutbound, ExeGlob: evt.Exe, HostIDs: []string{"h"}, Reason: "known job"},
+	}}
+	got := EvaluateAllMatchesWithContext(&evt, nil, ctx)
+	if len(got) != 1 || got[0].RuleID != RuleSuspiciousDNS || evt.RuleID != "" || evt.Severity != models.SeverityCritical {
+		t.Fatalf("unexpected all-match result %v or mutation %+v", got, evt)
+	}
+	m, ex, ok := EvaluateEventWithContextDetailed(&evt, nil, ctx)
+	if !ok || m.RuleID != RuleSuspiciousDNS || ex != nil || evt.Severity != m.Severity {
+		t.Fatalf("surviving rule = %q, %v, %v", m.RuleID, ex, ok)
+	}
+	ctx.RuntimeExceptions = append(ctx.RuntimeExceptions, models.RuntimeException{ID: "two", RuleID: RuleSuspiciousDNS, ExeGlob: evt.Exe, Reason: "dns"})
+	m, ex, ok = EvaluateEventWithContextDetailed(&evt, nil, ctx)
+	if ok || m.RuleID != "" || ex == nil || ex.ID != "one" || evt.RuleID != "" || evt.Severity != models.SeverityInfo {
+		t.Fatalf("suppressed result = %q, %v, %v, event %+v", m.RuleID, ex, ok, evt)
+	}
+	if matches := EvaluateAllMatchesWithContext(&evt, nil, ctx); len(matches) != 0 {
+		t.Fatalf("all-match returned suppressed rules %v", matches)
+	}
+}
+
+func TestEventToLogEventProvenance(t *testing.T) {
+	evt := models.RuntimeEvent{CgroupUnit: "qemu-guest-agent.service", ParentComm: "a ) name", ParentExe: "/bin/sh", AncestorExes: []string{"/bin/sh", "/bin/foo,bar", "/usr/sbin/qemu-ga (deleted)"}}
+	log := EventToLogEvent(evt)
+	got := LogEventToRuntimeEvent(log)
+	if got.ParentComm != evt.ParentComm || got.CgroupUnit != evt.CgroupUnit || got.ParentExe != evt.ParentExe || !slices.Equal(got.AncestorExes, evt.AncestorExes) {
+		t.Fatalf("round trip = %+v", got)
+	}
+	log.Fields["ancestor_exes"] = `["/usr/sbin/qemu-ga", 1]`
+	if got := LogEventToRuntimeEvent(log); got.AncestorExes != nil {
+		t.Fatalf("partially decoded invalid ancestry: %v", got.AncestorExes)
+	}
+}
+
+func TestDetectorOpenatNarrowAndCustom(t *testing.T) {
+	paths := []string{"/tmp/trap", "/dev/shm/trap", "/memfd:trap", "/etc/custom-canary"}
+	for _, file := range paths {
+		covers := func(prefix string) bool { return strings.HasPrefix(file, prefix) }
+		if slices.ContainsFunc(openatAllowedPrefixes(nil), covers) || !slices.ContainsFunc(openatAllowedPrefixes(paths), covers) {
+			t.Errorf("unexpected base or custom coverage for %s", file)
+		}
 	}
 }

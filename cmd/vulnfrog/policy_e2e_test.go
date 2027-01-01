@@ -16,6 +16,7 @@ import (
 
 	"github.com/lilfrogdev/vulnfrog/internal/api"
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/testdb"
@@ -675,5 +676,25 @@ func TestPolicyScanExceptionsFIFORejectsImmediately(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("scan exceptions FIFO loader hung")
+	}
+}
+
+func TestDeclPolicyFromModelStripsExpiredRuntimeExceptions(t *testing.T) {
+	now := time.Now().UTC()
+	expired := now.Add(-time.Hour)
+	future := now.Add(24 * time.Hour)
+	uid := uint32(0)
+	p := models.DefaultPolicy(models.DefaultWorkspaceID)
+	p.RuntimeExceptions = []models.RuntimeException{
+		{ID: "rex-expired", RuleID: "runtime-memfd-exec", ExeGlob: "/dev/shm/hstgr.*/f", UID: &uid, CgroupUnit: "qemu-guest-agent.service", HostIDs: []string{"h1"}, Reason: "old", ExpiresAt: &expired},
+		{ID: "rex-active", RuleID: "runtime-memfd-exec", ExeGlob: "/dev/shm/hstgr.*/f", UID: &uid, CgroupUnit: "qemu-guest-agent.service", HostIDs: []string{"h1"}, Reason: "active", ExpiresAt: &future},
+	}
+	decl := declPolicyFromModel(p)
+	if decl.RuntimeExceptions == nil || len(*decl.RuntimeExceptions) != 1 || (*decl.RuntimeExceptions)[0].ID != "rex-active" {
+		t.Fatalf("exported runtime_exceptions = %+v, want only rex-active", decl.RuntimeExceptions)
+	}
+	applied := models.DefaultPolicy(models.DefaultWorkspaceID)
+	if err := config.ApplyDeclarativePolicy(&applied, decl, now); err != nil {
+		t.Fatalf("exported policy failed declarative apply: %v", err)
 	}
 }

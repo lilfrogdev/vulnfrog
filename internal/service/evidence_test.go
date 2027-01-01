@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"bufio"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -177,6 +178,63 @@ func TestRuntimeOverseerDropBurstSustainedWindowsAndSteadyRecovery(t *testing.T)
 	st, _ = o.EvaluateHost("ws", "delivery_burst", models.HostStatusOnline, base.Add(time.Minute))
 	if !st.RuntimeSustainedDrops || st.LastDeliveryDroppedDelta != 100 {
 		t.Fatalf("delivery delta burst status = %+v, want sustained", st)
+	}
+}
+
+func TestEvidenceConfidenceRuntimeDropRecovery(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	o := service.NewRuntimeWatchdogOverseer(service.RuntimeOverseerConfig{})
+	in := service.EvidenceInput{
+		Hosts:     []models.Host{{ID: "h1", LatestSnapshotID: "s1", LastSnapshotAt: &now}},
+		Snapshots: map[string]*models.Snapshot{"h1": {}},
+	}
+	for i, tc := range []struct {
+		window            string
+		capture, delivery int64
+		level             string
+	}{
+		{"sustained with zero baseline deltas", 100, 0, models.EvidenceLevelLow},
+		{"clean after burst", 100, 0, models.EvidenceLevelHigh},
+		{"capture delta", 101, 0, models.EvidenceLevelDegraded},
+		{"clean after capture loss", 101, 0, models.EvidenceLevelHigh},
+		{"delivery delta", 101, 1, models.EvidenceLevelDegraded},
+		{"clean after delivery loss", 101, 1, models.EvidenceLevelHigh},
+		{"still clean", 101, 1, models.EvidenceLevelHigh},
+	} {
+		in.Now = now.Add(time.Duration(i) * time.Minute)
+		sensor := activeSensor(int64(i+1), tc.capture, tc.delivery)
+		in.Snapshots["h1"].CollectedAt = in.Now
+		in.Snapshots["h1"].Facts.RuntimeSensor = sensor
+		o.ObserveSnapshot("ws", "h1", in.Now, 100+int64(i)*60, sensor)
+		in.RuntimeOverseer = o.SnapshotWorkspace("ws", in.Hosts, in.Now)
+		got := service.ComputeEvidenceConfidence(in)
+		dropped := slices.Contains(got.Reasons, "runtime telemetry dropped events")
+		if got.Level != tc.level || dropped != (tc.level != models.EvidenceLevelHigh) ||
+			got.RuntimeCaptureDropped != tc.capture || got.RuntimeDeliveryDropped != tc.delivery {
+			t.Errorf("%s: confidence = %+v, want %s with totals %d/%d", tc.window, got, tc.level, tc.capture, tc.delivery)
+		}
+	}
+}
+
+func TestEvidenceConfidenceRuntimeDropSnapshotFallback(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	in := service.EvidenceInput{
+		Now: now,
+		Hosts: []models.Host{
+			{ID: "h1", LatestSnapshotID: "s1", LastSnapshotAt: &now},
+			{ID: "h2", LatestSnapshotID: "s2", LastSnapshotAt: &now},
+		},
+		Snapshots: map[string]*models.Snapshot{
+			"h1": {CollectedAt: now, Facts: models.SnapshotFacts{RuntimeSensor: activeSensor(10, 0, 2)}},
+		},
+	}
+	for _, overseer := range []map[string]models.HostRuntimeOverseerStatus{nil, {"h2": {Active: true}}} {
+		in.RuntimeOverseer = overseer
+		got := service.ComputeEvidenceConfidence(in)
+		if got.Level != models.EvidenceLevelDegraded || got.RuntimeDeliveryDropped != 2 ||
+			!slices.Contains(got.Reasons, "runtime telemetry dropped events") {
+			t.Errorf("overseer %v: confidence = %+v, want snapshot fallback for h1", overseer, got)
+		}
 	}
 }
 
@@ -408,5 +466,36 @@ func TestRuntimeOverseerClockIsolationRetryAndPostRestartBurst(t *testing.T) {
 	st, _ = o.EvaluateHost("ws_a", "h_ge", models.HostStatusOnline, base.Add(3*time.Minute))
 	if st.CounterResets != 1 || !st.RuntimeSustainedDrops || st.EventsCaptured != 25 {
 		t.Fatalf("snapshot-before-heartbeat >= baseline lost burst: %+v", st)
+	}
+}
+
+func TestEvidenceConfidenceHeartbeatOnlyOverseerKeepsSnapshotDropFallback(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	o := service.NewRuntimeWatchdogOverseer(service.RuntimeOverseerConfig{})
+	o.ObserveHeartbeat("ws", "h1", now, 100)
+	hosts := []models.Host{{ID: "h1", Status: models.HostStatusOnline, LatestSnapshotID: "s1", LastSnapshotAt: &now}}
+	snap := map[string]*models.Snapshot{
+		"h1": {CollectedAt: now, Facts: models.SnapshotFacts{RuntimeSensor: activeSensor(10, 500, 0)}},
+	}
+	got := service.ComputeEvidenceConfidence(service.EvidenceInput{
+		Now:             now,
+		Hosts:           hosts,
+		Snapshots:       snap,
+		RuntimeOverseer: o.SnapshotWorkspace("ws", hosts, now),
+	})
+	if got.Level != models.EvidenceLevelDegraded || !strings.Contains(strings.Join(got.Reasons, "; "), "runtime telemetry dropped events") {
+		t.Fatalf("heartbeat-only overseer dropped snapshot fallback: %+v", got)
+	}
+	o.ObserveSnapshot("ws", "h1", now.Add(time.Minute), 160, activeSensor(20, 500, 0))
+	o.ObserveSnapshot("ws", "h1", now.Add(2*time.Minute), 220, activeSensor(30, 500, 0))
+	snap["h1"] = &models.Snapshot{CollectedAt: now.Add(2 * time.Minute), Facts: models.SnapshotFacts{RuntimeSensor: activeSensor(30, 500, 0)}}
+	recovered := service.ComputeEvidenceConfidence(service.EvidenceInput{
+		Now:             now.Add(2 * time.Minute),
+		Hosts:           hosts,
+		Snapshots:       snap,
+		RuntimeOverseer: o.SnapshotWorkspace("ws", hosts, now.Add(2*time.Minute)),
+	})
+	if recovered.Level != models.EvidenceLevelHigh || len(recovered.Reasons) != 0 {
+		t.Fatalf("did not recover after clean snapshots: %+v", recovered)
 	}
 }

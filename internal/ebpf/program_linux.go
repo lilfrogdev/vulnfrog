@@ -15,7 +15,17 @@ func newRingBufMapSpec() *ebpf.MapSpec {
 	return &ebpf.MapSpec{
 		Name:       "vulnfrog_events",
 		Type:       ebpf.RingBuf,
-		MaxEntries: 256 * 1024,
+		MaxEntries: 512 * 1024,
+	}
+}
+
+func newKernelDropMapSpec() *ebpf.MapSpec {
+	return &ebpf.MapSpec{
+		Name:       "vulnfrog_kdrop",
+		Type:       ebpf.PerCPUArray,
+		KeySize:    4,
+		ValueSize:  8,
+		MaxEntries: 1,
 	}
 }
 
@@ -23,10 +33,14 @@ var extendedOpenatPrefixes = []string{"/proc/1/ns/", "/proc/1/root", "/proc/sys/
 
 // buildTracepointProgramSpec emits a verifier-friendly tracepoint program that serializes a fixed 120-byte RingRecord.
 func buildTracepointProgramSpec(name string, ringBufFD int, eventType, selfPID uint32, canaries []string) *ebpf.ProgramSpec {
-	return buildTracepointProgramSpecWithOptions(name, ringBufFD, eventType, selfPID, canaries, false)
+	return buildTracepointProgramSpecFull(name, ringBufFD, -1, eventType, selfPID, canaries, false)
 }
 
 func buildTracepointProgramSpecWithOptions(name string, ringBufFD int, eventType, selfPID uint32, canaries []string, extended bool) *ebpf.ProgramSpec {
+	return buildTracepointProgramSpecFull(name, ringBufFD, -1, eventType, selfPID, canaries, extended)
+}
+
+func buildTracepointProgramSpecFull(name string, ringBufFD, kdropFD int, eventType, selfPID uint32, canaries []string, extended bool) *ebpf.ProgramSpec {
 	insns := asm.Instructions{
 		asm.Mov.Reg(asm.R7, asm.R1),
 		asm.FnGetCurrentPidTgid.Call(),
@@ -50,7 +64,39 @@ func buildTracepointProgramSpecWithOptions(name string, ringBufFD int, eventType
 			asm.FnProbeReadUser.Call(),
 			asm.JNE.Imm(asm.R0, 0, "exit"),
 			asm.LoadMem(asm.R1, asm.R10, -16, asm.Half),
-			asm.JEq.Imm(asm.R1, int32(AFInet), "reserve"), asm.JNE.Imm(asm.R1, int32(AFInet6), "exit"))
+			asm.JEq.Imm(asm.R1, int32(AFInet6), "connect_v6"),
+			asm.JNE.Imm(asm.R1, int32(AFInet), "exit"),
+			asm.LoadMem(asm.R2, asm.R10, -12, asm.Byte),
+			asm.JEq.Imm(asm.R2, 127, "exit"),
+			asm.Ja.Label("reserve"),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("connect_v6"),
+			asm.StoreMem(asm.R10, -32, asm.R0, asm.DWord),
+			asm.StoreMem(asm.R10, -24, asm.R0, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -32),
+			asm.Mov.Imm(asm.R2, 16),
+			asm.Mov.Reg(asm.R3, asm.R8),
+			asm.Add.Imm(asm.R3, 8),
+			asm.FnProbeReadUser.Call(),
+			asm.JNE.Imm(asm.R0, 0, "exit"),
+			asm.LoadMem(asm.R2, asm.R10, -32, asm.DWord),
+			asm.JNE.Imm(asm.R2, 0, "reserve"),
+			asm.LoadMem(asm.R2, asm.R10, -24, asm.Half),
+			asm.JNE.Imm(asm.R2, 0, "reserve"),
+			asm.LoadMem(asm.R2, asm.R10, -22, asm.Half),
+			asm.JEq.Imm(asm.R2, 0xffff, "connect_v6_mapped"),
+			asm.JNE.Imm(asm.R2, 0, "reserve"),
+			asm.LoadMem(asm.R2, asm.R10, -20, asm.Half),
+			asm.JNE.Imm(asm.R2, 0, "reserve"),
+			asm.LoadMem(asm.R2, asm.R10, -18, asm.Byte),
+			asm.JNE.Imm(asm.R2, 0, "reserve"),
+			asm.LoadMem(asm.R2, asm.R10, -17, asm.Byte),
+			asm.JEq.Imm(asm.R2, 1, "exit"),
+			asm.Ja.Label("reserve"),
+			asm.LoadMem(asm.R2, asm.R10, -20, asm.Byte).WithSymbol("connect_v6_mapped"),
+			asm.JEq.Imm(asm.R2, 127, "exit"),
+			asm.Ja.Label("reserve"),
+		)
 	case RingEventNetBind:
 		insns = append(insns,
 			asm.LoadMem(asm.R8, asm.R7, 24, asm.DWord),
@@ -104,12 +150,16 @@ func buildTracepointProgramSpecWithOptions(name string, ringBufFD int, eventType
 		)
 		insns = appendOpenFilterWithOptions(insns, canaries, extended)
 	}
+	reserveFailure := "exit"
+	if kdropFD >= 0 {
+		reserveFailure = "kdrop"
+	}
 	insns = append(insns,
 		asm.LoadMapPtr(asm.R1, ringBufFD).WithSymbol("reserve"),
 		asm.Mov.Imm(asm.R2, int32(RingRecordSize)),
 		asm.Mov.Imm(asm.R3, 0),
 		asm.FnRingbufReserve.Call(),
-		asm.JEq.Imm(asm.R0, 0, "exit"),
+		asm.JEq.Imm(asm.R0, 0, reserveFailure),
 		asm.Mov.Reg(asm.R6, asm.R0),
 		asm.StoreImm(asm.R6, 0, int64(eventType), asm.Word),
 	)
@@ -199,6 +249,20 @@ func buildTracepointProgramSpecWithOptions(name string, ringBufFD int, eventType
 			asm.Mov.Reg(asm.R1, asm.R6),
 			asm.Mov.Imm(asm.R2, 0),
 			asm.FnRingbufSubmit.Call(),
+		)
+	}
+	if kdropFD >= 0 {
+		insns = append(insns,
+			asm.Ja.Label("exit"),
+			asm.StoreImm(asm.R10, -72, 0, asm.Word).WithSymbol("kdrop"),
+			asm.LoadMapPtr(asm.R1, kdropFD),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -72),
+			asm.FnMapLookupElem.Call(),
+			asm.JEq.Imm(asm.R0, 0, "exit"),
+			asm.LoadMem(asm.R1, asm.R0, 0, asm.DWord),
+			asm.Add.Imm(asm.R1, 1),
+			asm.StoreMem(asm.R0, 0, asm.R1, asm.DWord),
 		)
 	}
 	insns = append(insns,

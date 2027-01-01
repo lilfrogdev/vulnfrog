@@ -252,6 +252,7 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			evt.SensorMode = models.RuntimeModeCoreEBPF
 		}
 		sanitizeRuntimePodEvent(evt)
+		sanitizeRuntimeProvenance(evt)
 		liveEvents = append(liveEvents, *evt)
 		prepared = append(prepared, preparedRuntimeEvent{
 			evt:  evt,
@@ -260,6 +261,37 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 	}
 	for leftoverID, leftoverFindings := range resumedIDs {
 		freshPending[leftoverID] = leftoverFindings
+	}
+
+	var hostDNSResolvers []string
+	for _, item := range prepared {
+		if item.evt.Kind == models.RuntimeKindNetConnect && item.evt.DestPort == 53 && ebpf.IsPublicIP(item.evt.DestIP) {
+			snap, snapErr := s.store.GetLatestSnapshot(ctx, p.WorkspaceID, host.ID)
+			if snapErr == nil && snap != nil {
+				hostDNSResolvers = snap.Facts.Host.DNSResolvers
+			}
+			break
+		}
+	}
+	evalCtx := ebpf.EvalContext{
+		HostDNSResolvers:  hostDNSResolvers,
+		RuntimeExceptions: policy.RuntimeExceptions,
+		HostID:            host.ID,
+		HostTags:          host.Tags,
+		Now:               now,
+	}
+	if policy.AllowKnownProviderAgentsEnabled() {
+		filtered := make([]models.RuntimeEvent, 0, len(liveEvents))
+		for i := range liveEvents {
+			evt := liveEvents[i]
+			if _, _, isCanary := ebpf.EvaluateCanaryAccess(&evt, policy.CanaryPaths); !isCanary {
+				if _, ok := ebpf.MatchKnownProviderAgent(&evt); ok {
+					continue
+				}
+			}
+			filtered = append(filtered, evt)
+		}
+		liveEvents = filtered
 	}
 
 	// Evaluate live custom rules before baseline learning so critical custom matches poison profiles.
@@ -285,12 +317,31 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		evt := item.evt
 		meta := item.meta
 		canaryMatch, matchedCanary, isCanary := ebpf.EvaluateCanaryAccess(evt, policy.CanaryPaths)
+		if !isCanary && policy.AllowKnownProviderAgentsEnabled() {
+			if providerAgent, ok := ebpf.MatchKnownProviderAgent(evt); ok {
+				evt.RuleID = ""
+				evt.RuleTitle = ""
+				evt.MITRETechnique = ""
+				evt.Severity = models.SeverityInfo
+				ebpf.RedactRuntimeEvent(evt)
+				truncateRuntimeEventFields(evt)
+				logEvt := ebpf.EventToLogEvent(*evt)
+				if logEvt.Fields == nil {
+					logEvt.Fields = map[string]string{}
+				}
+				logEvt.Fields["provider_agent"] = providerAgent
+				logEvents = append(logEvents, logEvt)
+				freshPending[evt.ID] = nil
+				continue
+			}
+		}
 		var match ebpf.DetectionMatch
+		var matchedEx *models.RuntimeException
 		var matched bool
 		if isCanary {
 			match, matched = canaryMatch, true
 		} else {
-			match, matched = ebpf.EvaluateEventWithAllowlist(evt, policy.RuntimeAllowlist)
+			match, matchedEx, matched = ebpf.EvaluateEventWithContextDetailed(evt, policy.RuntimeAllowlist, evalCtx)
 		}
 		if !matched {
 			evt.RuleID = ""
@@ -304,7 +355,17 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 			if !meta.origTS.IsZero() {
 				behavioralEvt.Timestamp = meta.origTS
 			}
-			behavioralAlerts = tx.ObserveRuntime(behavioralEvt, policy.RuntimeAllowlist, policy.CanaryPaths, now)
+			behavioralAlerts = tx.ObserveRuntimeWithContext(behavioralEvt, policy.RuntimeAllowlist, policy.CanaryPaths, now, evalCtx)
+			if len(behavioralAlerts) > 0 {
+				kept := behavioralAlerts[:0]
+				for j := range behavioralAlerts {
+					if ex, ok := ebpf.MatchRuntimeException(&behavioralAlerts[j].Event, behavioralAlerts[j].Match.RuleID, host.ID, host.Tags, policy.RuntimeExceptions, now); ok && ex != nil {
+						continue
+					}
+					kept = append(kept, behavioralAlerts[j])
+				}
+				behavioralAlerts = kept
+			}
 		}
 		var baselineRes ebpf.BaselineEvalResult
 		if baselineBatch != nil && !meta.historical {
@@ -341,7 +402,14 @@ func (s *Server) handleAgentRuntime(w http.ResponseWriter, r *http.Request, p *a
 		}
 		truncateRuntimeEventFields(evt)
 
-		logEvents = append(logEvents, ebpf.EventToLogEvent(*evt))
+		logEvt := ebpf.EventToLogEvent(*evt)
+		if !matched && matchedEx != nil {
+			if logEvt.Fields == nil {
+				logEvt.Fields = map[string]string{}
+			}
+			logEvt.Fields["runtime_exception_id"] = matchedEx.ID
+		}
+		logEvents = append(logEvents, logEvt)
 		evtFindings := make([]models.Finding, 0)
 		if matched && models.SeverityRank(match.Severity) >= models.SeverityRank(models.SeverityHigh) {
 			finding := runtimeFindingWithMeta(p.WorkspaceID, *host, *evt, match, now, meta)
@@ -486,7 +554,7 @@ func runtimeFindingWithMeta(workspaceID string, host models.Host, evt models.Run
 		HostID:      host.ID,
 		Hostname:    host.Hostname,
 		SnapshotID:  host.LatestSnapshotID,
-		Fingerprint: analyzer.Fingerprint(host.ID, match.RuleID, runtimeFingerprintTarget(evt)),
+		Fingerprint: analyzer.Fingerprint(host.ID, match.RuleID, runtimeFingerprintTargetForRule(match.RuleID, evt)),
 		RuleID:      match.RuleID,
 		Category:    models.CategoryRuntime,
 		Severity:    match.Severity,
@@ -667,6 +735,18 @@ func runtimeEvidenceWithMeta(evt models.RuntimeEvent, match ebpf.DetectionMatch,
 	if evt.ContainerID != "" {
 		evidence["container_id"] = evt.ContainerID
 	}
+	if evt.CgroupUnit != "" {
+		evidence["cgroup_unit"] = evt.CgroupUnit
+	}
+	if evt.ParentComm != "" {
+		evidence["parent_comm"] = evt.ParentComm
+	}
+	if evt.ParentExe != "" {
+		evidence["parent_exe"] = evt.ParentExe
+	}
+	if len(evt.AncestorExes) > 0 {
+		evidence["ancestor_exes"] = evt.AncestorExes
+	}
 	if evt.DestIP != "" {
 		evidence["dest_ip"] = evt.DestIP
 	}
@@ -716,6 +796,34 @@ func sanitizeRuntimePodEvent(evt *models.RuntimeEvent) {
 	evt.ImageDigest = truncateRuntimePodField(evt.ImageDigest, ebpf.MaxImageDigestBytes)
 }
 
+func sanitizeRuntimeProvenance(evt *models.RuntimeEvent) {
+	if evt == nil {
+		return
+	}
+	evt.CgroupUnit = truncateRuntimePodField(evt.CgroupUnit, maxRuntimeShortBytes)
+	evt.ParentComm = truncateRuntimePodField(evt.ParentComm, maxRuntimeShortBytes)
+	evt.ParentExe = truncateRuntimePodField(evt.ParentExe, maxRuntimeFieldBytes)
+	if len(evt.AncestorExes) == 0 {
+		evt.AncestorExes = nil
+		return
+	}
+	ancestors := make([]string, 0, min(len(evt.AncestorExes), 4))
+	for _, raw := range evt.AncestorExes {
+		if len(ancestors) == 4 {
+			break
+		}
+		cleaned := truncateRuntimePodField(raw, maxRuntimeFieldBytes)
+		if cleaned != "" {
+			ancestors = append(ancestors, cleaned)
+		}
+	}
+	if len(ancestors) == 0 {
+		evt.AncestorExes = nil
+		return
+	}
+	evt.AncestorExes = ancestors
+}
+
 func truncateRuntimePodField(value string, limit int) string {
 	var b strings.Builder
 	b.Grow(len(value))
@@ -725,6 +833,13 @@ func truncateRuntimePodField(value string, limit int) string {
 		}
 	}
 	return truncateRuntimeBytes(b.String(), limit)
+}
+
+func runtimeFingerprintTargetForRule(ruleID string, evt models.RuntimeEvent) string {
+	if ruleID == ebpf.RuleMemfdExec {
+		return ebpf.NormalizeMemfdExecFingerprintTarget(evt)
+	}
+	return runtimeFingerprintTarget(evt)
 }
 
 func runtimeFingerprintTarget(evt models.RuntimeEvent) string {
@@ -755,6 +870,7 @@ func truncateRuntimeEventFields(evt *models.RuntimeEvent) {
 	evt.ContainerID = truncateRuntimeBytes(evt.ContainerID, maxRuntimeShortBytes)
 	evt.DestIP = truncateRuntimeBytes(evt.DestIP, maxRuntimeShortBytes)
 	evt.SensorMode = truncateRuntimeBytes(evt.SensorMode, maxRuntimeShortBytes)
+	sanitizeRuntimeProvenance(evt)
 }
 
 func truncateRuntimeBytes(value string, limit int) string {

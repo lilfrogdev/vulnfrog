@@ -1541,11 +1541,21 @@ func jsonOut[T any](in any) (out T) {
 }
 func declPolicyFromModel(p models.Policy) *config.DeclarativePolicy {
 	out := addr(jsonOut[config.DeclarativePolicy](p))
+	now := time.Now().UTC()
 	if sg := out.ScanGate; sg != nil && sg.Exceptions != nil {
-		active := slices.DeleteFunc(*sg.Exceptions, func(ex models.ScanException) bool { return !ex.ExpiresAt.After(time.Now().UTC()) })
+		active := slices.DeleteFunc(*sg.Exceptions, func(ex models.ScanException) bool { return !ex.ExpiresAt.After(now) })
 		sg.Exceptions = nil
 		if len(active) > 0 {
 			sg.Exceptions = &active
+		}
+	}
+	if out.RuntimeExceptions != nil {
+		active := slices.DeleteFunc(*out.RuntimeExceptions, func(ex models.RuntimeException) bool {
+			return ex.ExpiresAt != nil && !ex.ExpiresAt.After(now)
+		})
+		out.RuntimeExceptions = nil
+		if len(active) > 0 {
+			out.RuntimeExceptions = &active
 		}
 	}
 	return out

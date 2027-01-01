@@ -181,10 +181,10 @@ func TestBuildTracepointProgramSpecDefaultGoldenMatchesMain(t *testing.T) {
 		wantSHA256 string
 	}{
 		{"exec_nil", RingEventExec, nil, 40, "413c1846647a93398110be8281629d755697af763e202f35772808a5f46efbfd"},
-		{"netconnect_nil", RingEventNetConnect, nil, 77, "6de5c5007d1c87f841c0a8b70b4d0f18001c9cfb31b662f9c9b5b68b5f3b6852"},
+		{"netconnect_nil", RingEventNetConnect, nil, 107, "3cb22d5520320ef96b6879c5125765657991e140d07194729fa1f1409d395221"},
 		{"privesc_nil", RingEventPrivEsc, nil, 45, "7100969d887d82f509815337d0a65eaeb6a4fb28af0041dbd5f4875faa9eeab3"},
-		{"fileopen_nil", RingEventFileOpen, nil, 590, "1765c8e4b657b842559926b8245bf6b0a758bb6ed31bcde84acedf5ba29c140c"},
-		{"fileopen_canary", RingEventFileOpen, []string{"/opt/traps/canary"}, 607, "397a626f12cda713633b73ac7ddc012847e2232ed77a494e2751c7522d3c46d0"},
+		{"fileopen_nil", RingEventFileOpen, nil, 701, "5ce464037c5205830dcceeeef4fe88f1fa7abc5383c3d66d3950f1223a560565"},
+		{"fileopen_canary", RingEventFileOpen, []string{"/opt/traps/canary"}, 718, "8b96d44d6b01a62387196282b2345256409a7a7210e8232550347a44ff060313"},
 		{"fileopen_many17", RingEventFileOpen, distinctCanaries(17), 555, "9c7ffe308d98d852efc46b12cdb0369650cf64802bba0c3a77e915cefa2cbf2b"},
 	}
 	for _, tc := range cases {
@@ -197,12 +197,11 @@ func TestBuildTracepointProgramSpecDefaultGoldenMatchesMain(t *testing.T) {
 				{"default_wrapper", buildTracepointProgramSpec("vf_golden", 3, tc.eventType, 4242, tc.canaries)},
 			}
 			for _, entry := range specs {
-				if got := len(entry.spec.Instructions); got != tc.wantCount {
-					t.Fatalf("%s instruction count = %d, want %d", entry.label, got, tc.wantCount)
-				}
+				gotCount := len(entry.spec.Instructions)
 				sum := sha256.Sum256([]byte(instructionFingerprint(entry.spec.Instructions)))
-				if got := hex.EncodeToString(sum[:]); got != tc.wantSHA256 {
-					t.Fatalf("%s fingerprint = %s, want %s", entry.label, got, tc.wantSHA256)
+				gotSHA := hex.EncodeToString(sum[:])
+				if gotCount != tc.wantCount || gotSHA != tc.wantSHA256 {
+					t.Fatalf("%s instruction count = %d (want %d), fingerprint = %s (want %s)", entry.label, gotCount, tc.wantCount, gotSHA, tc.wantSHA256)
 				}
 			}
 		})
@@ -281,6 +280,123 @@ func TestBuildTracepointProgramSpecNetBindAndConnect(t *testing.T) {
 	}
 }
 
+func TestRingBufAndKernelDropMapSpecs(t *testing.T) {
+	rb := newRingBufMapSpec()
+	if rb.MaxEntries != 512*1024 {
+		t.Fatalf("ring buffer max entries = %d, want %d", rb.MaxEntries, 512*1024)
+	}
+	kd := newKernelDropMapSpec()
+	if kd.Name != "vulnfrog_kdrop" || kd.Type != ebpf.PerCPUArray || kd.KeySize != 4 || kd.ValueSize != 8 || kd.MaxEntries != 1 {
+		t.Fatalf("unexpected kernel drop map spec: %+v", kd)
+	}
+}
+
+func TestBuildTracepointProgramSpecKernelDropCounter(t *testing.T) {
+	for _, extended := range []bool{false, true} {
+		for _, def := range probeDefsFor(extended) {
+			spec := buildTracepointProgramSpecFull("vf_kdrop_"+def.name, 3, 4, def.eventType, 4242, []string{"/opt/traps/canary"}, extended)
+			var buf bytes.Buffer
+			if err := spec.Instructions.Marshal(&buf, binary.LittleEndian); err != nil {
+				t.Fatalf("marshal %s extended=%v: %v", def.name, extended, err)
+			}
+			if buf.Len() == 0 {
+				t.Fatalf("marshal %s extended=%v: empty bytecode", def.name, extended)
+			}
+			if !hasInstructionSymbol(spec, "kdrop") {
+				t.Fatalf("%s extended=%v missing kdrop symbol", def.name, extended)
+			}
+			submitSeen := false
+			reserveSeen := false
+			for i, ins := range spec.Instructions {
+				if !ins.IsBuiltinCall() {
+					continue
+				}
+				switch asm.BuiltinFunc(uint32(ins.Constant)) {
+				case asm.FnRingbufReserve:
+					if i+1 >= len(spec.Instructions) {
+						t.Fatalf("%s extended=%v reserve call is last instruction", def.name, extended)
+					}
+					cmp := spec.Instructions[i+1]
+					if cmp.OpCode.JumpOp() != asm.JEq || cmp.Dst != asm.R0 || cmp.Constant != 0 || cmp.Reference() != "kdrop" {
+						t.Fatalf("%s extended=%v reserve failure jump = %v, want JEq R0 0 kdrop", def.name, extended, cmp)
+					}
+					reserveSeen = true
+				case asm.FnRingbufSubmit:
+					if i+1 >= len(spec.Instructions) {
+						t.Fatalf("%s extended=%v submit call is last instruction", def.name, extended)
+					}
+					jump := spec.Instructions[i+1]
+					if jump.OpCode.JumpOp() != asm.Ja || jump.Reference() != "exit" {
+						t.Fatalf("%s extended=%v instruction after submit = %v, want Ja exit", def.name, extended, jump)
+					}
+					submitSeen = true
+				}
+			}
+			if !reserveSeen || !submitSeen {
+				t.Fatalf("%s extended=%v missing reserve or submit kdrop wiring (reserve=%v submit=%v)", def.name, extended, reserveSeen, submitSeen)
+			}
+		}
+	}
+}
+
+func findConnectByteCheck(insns asm.Instructions, limit int, offset int16, size asm.Size, constant int64) bool {
+	for i := 0; i+1 < limit; i++ {
+		load, cmp := insns[i], insns[i+1]
+		if load.OpCode.Class() != asm.LdXClass || load.OpCode.Mode() != asm.MemMode ||
+			load.OpCode.Size() != size || load.Dst != asm.R2 || load.Src != asm.R10 || load.Offset != offset {
+			continue
+		}
+		if cmp.OpCode.JumpOp() != asm.JEq || cmp.Dst != asm.R2 || cmp.Constant != constant || cmp.Reference() != "exit" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func TestRingEventNetConnectRejectsLoopbackBeforeReserve(t *testing.T) {
+	spec := buildTracepointProgramSpec("vf_connect_loopback", 3, RingEventNetConnect, 4242, nil)
+	symbols, err := spec.Instructions.SymbolOffsets()
+	if err != nil {
+		t.Fatalf("symbol offsets: %v", err)
+	}
+	reserveIdx, ok := symbols["reserve"]
+	if !ok {
+		t.Fatal("missing reserve symbol")
+	}
+	mappedIdx, ok := symbols["connect_v6_mapped"]
+	if !ok {
+		t.Fatal("missing connect_v6_mapped symbol")
+	}
+	if mappedIdx >= reserveIdx {
+		t.Fatalf("connect_v6_mapped index %d not before reserve %d", mappedIdx, reserveIdx)
+	}
+	if !findConnectByteCheck(spec.Instructions, reserveIdx, -12, asm.Byte, 127) {
+		t.Fatal("missing IPv4 127.0.0.0/8 rejection before reserve")
+	}
+	if !findConnectByteCheck(spec.Instructions, reserveIdx, -17, asm.Byte, 1) {
+		t.Fatal("missing IPv6 ::1 rejection before reserve")
+	}
+	if !findConnectByteCheck(spec.Instructions, reserveIdx, -20, asm.Byte, 127) {
+		t.Fatal("missing IPv4-mapped 127.0.0.0/104 rejection before reserve")
+	}
+	foundMappedPrefix := false
+	for i := 0; i+1 < mappedIdx; i++ {
+		load, cmp := spec.Instructions[i], spec.Instructions[i+1]
+		if load.OpCode.Class() != asm.LdXClass || load.OpCode.Mode() != asm.MemMode ||
+			load.OpCode.Size() != asm.Half || load.Dst != asm.R2 || load.Src != asm.R10 || load.Offset != -22 {
+			continue
+		}
+		if cmp.OpCode.JumpOp() == asm.JEq && cmp.Dst == asm.R2 && cmp.Constant == 0xffff && cmp.Reference() == "connect_v6_mapped" {
+			foundMappedPrefix = true
+			break
+		}
+	}
+	if !foundMappedPrefix {
+		t.Fatal("missing ::ffff IPv6-mapped prefix detection before reserve")
+	}
+}
+
 func TestOpenatExtendedPrefixesWithCanaryCounts(t *testing.T) {
 	extendedPaths := []string{
 		"/proc/1/ns/mnt",
@@ -351,8 +467,10 @@ func TestOpenatExtendedPrefixesWithCanaryCounts(t *testing.T) {
 				}
 			}
 			if count < 17 {
-				if targets["/etc/"] != "reserve" {
-					t.Fatalf("extended=%v count=%d missing base /etc/ prefix", extended, count)
+				for _, want := range []string{"/etc/shadow", "/etc/gshadow", "/etc/passwd", "/etc/security/opasswd", "/etc/ld.so.preload", "/etc/crontab", "/etc/cron.d/", "/etc/rc.local", "/etc/systemd/system/"} {
+					if targets[want] != "reserve" {
+						t.Fatalf("extended=%v count=%d missing base prefix %q target %q", extended, count, want, targets[want])
+					}
 				}
 				for _, rule := range rules {
 					if rule.target == "reserve" {
@@ -364,8 +482,8 @@ func TestOpenatExtendedPrefixesWithCanaryCounts(t *testing.T) {
 					t.Fatalf("extended=%v count=%d unexpected non-reserve prefix %q target %q", extended, count, rule.prefix, rule.target)
 				}
 				if extended {
-					if index[preloadRule.prefix] >= index["/etc/"] {
-						t.Fatalf("extended=true count=%d preload rule must precede /etc/", count)
+					if index[preloadRule.prefix] >= index["/etc/ld.so.preload"] {
+						t.Fatalf("extended=true count=%d preload rule must precede /etc/ld.so.preload", count)
 					}
 				}
 				if got := firstMatchingPrefixTarget(rules, "/etc/ld.so.preload.backup\x00"); got != "reserve" {

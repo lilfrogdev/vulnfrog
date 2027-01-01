@@ -525,6 +525,7 @@ type HostMetadata struct {
 	Arch              string               `json:"arch"`
 	UptimeSeconds     int64                `json:"uptime_seconds"`
 	IPs               []string             `json:"ips"`
+	DNSResolvers      []string             `json:"dns_resolvers,omitempty"`
 	AgentVersion      string               `json:"agent_version"`
 	KernelVersion     string               `json:"kernel_version,omitempty"`
 	KernelBuild       string               `json:"kernel_build,omitempty"`
@@ -1218,17 +1219,18 @@ type HostRuntimeOverseerStatus struct {
 }
 
 type RuntimeSensorStatus struct {
-	Enabled         bool      `json:"enabled"`
-	Active          bool      `json:"active"`
-	Mode            string    `json:"mode"`
-	KernelVersion   string    `json:"kernel_version,omitempty"`
-	BTFAvailable    bool      `json:"btf_available"`
-	ProbesAttached  []string  `json:"probes_attached,omitempty"`
-	EventsCaptured  int64     `json:"events_captured"`
-	EventsDropped   int64     `json:"events_dropped"`
-	DeliveryDropped int64     `json:"delivery_dropped,omitempty"`
-	Reason          string    `json:"reason,omitempty"`
-	UpdatedAt       time.Time `json:"updated_at,omitempty"`
+	Enabled           bool      `json:"enabled"`
+	Active            bool      `json:"active"`
+	Mode              string    `json:"mode"`
+	KernelVersion     string    `json:"kernel_version,omitempty"`
+	BTFAvailable      bool      `json:"btf_available"`
+	ProbesAttached    []string  `json:"probes_attached,omitempty"`
+	EventsCaptured    int64     `json:"events_captured"`
+	EventsDropped     int64     `json:"events_dropped"`
+	EventsRateLimited uint64    `json:"events_rate_limited,omitempty"`
+	DeliveryDropped   int64     `json:"delivery_dropped,omitempty"`
+	Reason            string    `json:"reason,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at,omitempty"`
 }
 
 type RuntimeEvent struct {
@@ -1250,6 +1252,10 @@ type RuntimeEvent struct {
 	ExeDeleted     bool      `json:"exe_deleted,omitempty"`
 	Args           string    `json:"args,omitempty"`
 	ContainerID    string    `json:"container_id,omitempty"`
+	CgroupUnit     string    `json:"cgroup_unit,omitempty"`
+	ParentComm     string    `json:"parent_comm,omitempty"`
+	ParentExe      string    `json:"parent_exe,omitempty"`
+	AncestorExes   []string  `json:"ancestor_exes,omitempty"`
 	PodName        string    `json:"pod_name,omitempty"`
 	PodNamespace   string    `json:"pod_namespace,omitempty"`
 	ContainerName  string    `json:"container_name,omitempty"`

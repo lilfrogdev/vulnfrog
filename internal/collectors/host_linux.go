@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
@@ -97,4 +98,8 @@ func collectHostKernelFromFS(procRoot, sysRoot string) (kernelVersion, kernelBui
 
 func collectHostKernelPlatform() (string, string, *models.KernelLivepatchInfo, *models.Observation) {
 	return collectHostKernelFromFS("/proc", "/sys")
+}
+
+func collectHostDNSResolversPlatform() []string {
+	return ebpf.ReadVerifiedResolvConfNameservers("/etc/resolv.conf")
 }

@@ -31,5 +31,6 @@ func (s *Sensor) startPlatform(_ context.Context) error {
 }
 
 func (s *Sensor) stopPlatform() error {
+	s.freezeKernelDropped()
 	return nil
 }

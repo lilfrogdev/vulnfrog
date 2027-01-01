@@ -17,3 +17,5 @@ func collectHostKernelPlatform() (string, string, *models.KernelLivepatchInfo, *
 		ObservedAt:    &now,
 	}
 }
+
+func collectHostDNSResolversPlatform() []string { return nil }

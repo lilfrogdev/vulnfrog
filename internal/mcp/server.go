@@ -707,6 +707,8 @@ func (s *Server) registerTools() {
 		"sla_days":             nullableObjectSchema(map[string]any{"kev": integerSchema("KEV SLA days.", 1), "critical": integerSchema("Critical SLA days.", 1), "high": integerSchema("High SLA days.", 1), "medium": integerSchema("Medium SLA days.", 1), "low": integerSchema("Low SLA days.", 1), "due_soon": integerSchema("Due soon window days.", 1)}),
 		"ssh_failed_threshold": map[string]any{"type": []string{"integer", "null"}, "description": "Failed SSH attempts threshold; null clears."}, "ssh_quiet_hours": map[string]any{"type": []string{"integer", "null"}, "description": "SSH alert quiet hours; null clears."},
 		"require_suppression_reason": boolSchema("Require a reason when suppressing findings."), "max_suppression_hours": map[string]any{"type": []string{"integer", "null"}, "description": "Maximum suppression lifetime hours; null clears."},
+		"allow_known_provider_agents": map[string]any{"type": []string{"boolean", "null"}, "description": "Allow verified cloud-provider hypervisor agents (default true); null resets to default."},
+		"runtime_exceptions":          map[string]any{"type": []string{"array", "null"}, "description": "Provenance-anchored runtime detection exceptions; null or [] clears.", "items": map[string]any{"type": "object"}},
 	}), s.updatePolicy)
 	s.register("get_compliance_summary", "Return NIST SP 800-53 Rev 5 control family readiness, FedRAMP readiness and ConMon SLA breakdown, open SLA items, and per-host compliance hardening matrix, optionally filtered by host tags. Pass compact: true for routine agent triage to keep payloads small.", models.PermComplianceRead, objectSchema(map[string]any{
 		"tags":    configSchema("Optional AWS-style host tag filter map (AND semantics; empty value matches any value for that key)."),
@@ -2886,31 +2888,33 @@ type scanGatePatch struct {
 
 func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		MinAlertSeverity             *string                        `json:"min_alert_severity"`
-		DefaultAlertSeverity         *string                        `json:"default_alert_severity"`
-		AlertCooldownMinutes         *int                           `json:"alert_cooldown_minutes"`
-		CertWarnDays                 *int                           `json:"cert_warn_days"`
-		CertHighDays                 *int                           `json:"cert_high_days"`
-		HeartbeatOfflineMins         *int                           `json:"heartbeat_offline_mins"`
-		EnableOSV                    *bool                          `json:"enable_osv"`
-		FedRAMPMode                  *bool                          `json:"fedramp_mode"`
-		ComplianceBaseline           *string                        `json:"compliance_baseline"`
-		FapolicydPolicy              *string                        `json:"fapolicyd_policy"`
-		RuntimeAllowlist             *[]string                      `json:"runtime_allowlist"`
-		DefaultTriagePrompt          *string                        `json:"default_triage_prompt"`
-		CanaryPaths                  *[]string                      `json:"canary_paths"`
-		EnforceMinAlertSeverity      *bool                          `json:"enforce_min_alert_severity"`
-		Storm                        optionalField[map[string]*int] `json:"storm"`
-		NotificationMaxAttempts      optionalField[int]             `json:"notification_max_attempts"`
-		NotificationRetrySeconds     optionalField[int]             `json:"notification_retry_seconds"`
-		VerificationFreshnessMinutes optionalField[int]             `json:"verification_freshness_minutes"`
-		ScanGate                     optionalField[scanGatePatch]   `json:"scan_gate"`
-		SLADays                      optionalField[map[string]*int] `json:"sla_days"`
-		AdditionalSensitivePorts     optionalField[[]int]           `json:"additional_sensitive_ports"`
-		SSHFailedThreshold           optionalField[int]             `json:"ssh_failed_threshold"`
-		SSHQuietHours                optionalField[int]             `json:"ssh_quiet_hours"`
-		RequireSuppressionReason     *bool                          `json:"require_suppression_reason"`
-		MaxSuppressionHours          optionalField[int]             `json:"max_suppression_hours"`
+		MinAlertSeverity             *string                                  `json:"min_alert_severity"`
+		DefaultAlertSeverity         *string                                  `json:"default_alert_severity"`
+		AlertCooldownMinutes         *int                                     `json:"alert_cooldown_minutes"`
+		CertWarnDays                 *int                                     `json:"cert_warn_days"`
+		CertHighDays                 *int                                     `json:"cert_high_days"`
+		HeartbeatOfflineMins         *int                                     `json:"heartbeat_offline_mins"`
+		EnableOSV                    *bool                                    `json:"enable_osv"`
+		FedRAMPMode                  *bool                                    `json:"fedramp_mode"`
+		ComplianceBaseline           *string                                  `json:"compliance_baseline"`
+		FapolicydPolicy              *string                                  `json:"fapolicyd_policy"`
+		RuntimeAllowlist             *[]string                                `json:"runtime_allowlist"`
+		DefaultTriagePrompt          *string                                  `json:"default_triage_prompt"`
+		CanaryPaths                  *[]string                                `json:"canary_paths"`
+		EnforceMinAlertSeverity      *bool                                    `json:"enforce_min_alert_severity"`
+		Storm                        optionalField[map[string]*int]           `json:"storm"`
+		NotificationMaxAttempts      optionalField[int]                       `json:"notification_max_attempts"`
+		NotificationRetrySeconds     optionalField[int]                       `json:"notification_retry_seconds"`
+		VerificationFreshnessMinutes optionalField[int]                       `json:"verification_freshness_minutes"`
+		ScanGate                     optionalField[scanGatePatch]             `json:"scan_gate"`
+		SLADays                      optionalField[map[string]*int]           `json:"sla_days"`
+		AdditionalSensitivePorts     optionalField[[]int]                     `json:"additional_sensitive_ports"`
+		SSHFailedThreshold           optionalField[int]                       `json:"ssh_failed_threshold"`
+		SSHQuietHours                optionalField[int]                       `json:"ssh_quiet_hours"`
+		RequireSuppressionReason     *bool                                    `json:"require_suppression_reason"`
+		MaxSuppressionHours          optionalField[int]                       `json:"max_suppression_hours"`
+		AllowKnownProviderAgents     optionalField[bool]                      `json:"allow_known_provider_agents"`
+		RuntimeExceptions            optionalField[[]models.RuntimeException] `json:"runtime_exceptions"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -3072,6 +3076,29 @@ func (s *Server) updatePolicy(ctx context.Context, p *auth.Principal, raw json.R
 		{&policy.SSHQuietHours, args.SSHQuietHours, notification.ValidateSSHQuietHours}, {&policy.MaxSuppressionHours, args.MaxSuppressionHours, notification.ValidateMaxSuppressionHours},
 	} {
 		if err := applyOptionalInt(item.dst, item.field, item.validate); err != nil {
+			return nil, err
+		}
+	}
+	if args.AllowKnownProviderAgents.Set {
+		if args.AllowKnownProviderAgents.Null {
+			policy.AllowKnownProviderAgents = nil
+		} else {
+			v := args.AllowKnownProviderAgents.Value
+			policy.AllowKnownProviderAgents = &v
+		}
+	}
+	if args.RuntimeExceptions.Set {
+		if args.RuntimeExceptions.Null || len(args.RuntimeExceptions.Value) == 0 {
+			policy.RuntimeExceptions = nil
+		} else {
+			validated, err := ebpf.ValidateRuntimeExceptions(args.RuntimeExceptions.Value, policy.MaxSuppressionHours, time.Now().UTC())
+			if err != nil {
+				return nil, err
+			}
+			policy.RuntimeExceptions = validated
+		}
+	} else if args.MaxSuppressionHours.Set {
+		if err := ebpf.ValidateExistingRuntimeExceptionsForMaxHours(policy.RuntimeExceptions, policy.MaxSuppressionHours, time.Now().UTC()); err != nil {
 			return nil, err
 		}
 	}

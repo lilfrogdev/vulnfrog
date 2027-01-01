@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"net/netip"
 	"net/url"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -38,6 +40,7 @@ const (
 const (
 	killChainWindow       = 5 * time.Minute
 	maxEventsPerHost      = 512
+	maxLineageEntries     = 1024
 	reconWindow           = 30 * time.Second
 	exploitWindow         = 30 * time.Second
 	reconProbeThreshold   = 6
@@ -96,12 +99,21 @@ type windowEntry struct {
 	target string
 }
 
-type stageContributor struct {
-	obsID uint64
+type pidLineageEntry struct {
+	ppid  uint32
 	at    time.Time
+	obsID uint64
+}
+
+type stageContributor struct {
+	obsID                                   uint64
+	at                                      time.Time
+	pid, ppid, uid                          uint32
+	containerID, cgroupUnit, ruleID, detail string
 }
 
 type stageVisit struct {
+	ruleID       string
 	stage        string
 	at           time.Time
 	detail       string
@@ -136,6 +148,7 @@ type hostBehavior struct {
 	lastPruneRef   time.Time
 	events         []windowEntry
 	stages         map[string]stageVisit
+	lineage        map[uint32]pidLineageEntry
 	lastReconAlert map[uint32]time.Time
 	lastExploit    map[uint32]time.Time
 	lastChainAlert time.Time
@@ -221,15 +234,37 @@ func isAgentCollectorChild(evt *models.RuntimeEvent, selfPID uint32) bool {
 	if !isExec && !isPasswdOpen {
 		return false
 	}
-	if evt.Exe != "" && !trustedBinaryPath(strings.TrimSuffix(strings.TrimSpace(evt.Exe), " (deleted)")) {
+	cleanExe := cleanExePath(evt.Exe)
+	if evt.Exe != "" && !trustedBinaryPath(cleanExe) {
 		return false
 	}
-	name := baseName(evt.Exe)
+	name := baseName(cleanExe)
+	if cleanExe != "" && isPythonInterpreterName(name) {
+		return isAgentUFWCollectorArgs(evt.Args)
+	}
 	if name == "" {
 		name = baseName(evt.Comm)
 	}
 	_, ok := agentCollectorBinaries[name]
 	return ok
+}
+
+func isAgentUFWCollectorArgs(args string) bool {
+	if args == "" || isTruncatedOrControlArgs(args) || strings.ContainsAny(args, ";&|$`<>(){}[]*?'\"\\") || strings.Contains(args, "..") {
+		return false
+	}
+	fields := strings.Fields(args)
+	if len(fields) != 3 && len(fields) != 4 {
+		return false
+	}
+	interp := fields[0]
+	if !isPythonInterpreterName(path.Base(interp)) || (strings.Contains(interp, "/") && !trustedBinaryPath(interp)) {
+		return false
+	}
+	if (fields[1] != "/usr/sbin/ufw" && fields[1] != "/sbin/ufw") || fields[2] != "status" {
+		return false
+	}
+	return len(fields) == 3 || fields[3] == "verbose" || fields[3] == "numbered"
 }
 
 // IsBehavioralCandidate reports whether evt is a recon probe or exploit-loop tool.
@@ -250,6 +285,10 @@ const (
 )
 
 func classifySensorEvent(evt *models.RuntimeEvent, selfPID uint32, canaries []string) sensorEventAction {
+	return classifySensorEventWithContext(evt, selfPID, canaries, EvalContext{})
+}
+
+func classifySensorEventWithContext(evt *models.RuntimeEvent, selfPID uint32, canaries []string, ctx EvalContext) sensorEventAction {
 	if evt == nil {
 		return sensorActionDrop
 	}
@@ -259,7 +298,7 @@ func classifySensorEvent(evt *models.RuntimeEvent, selfPID uint32, canaries []st
 	if _, _, ok := evaluateCanaryAccessNormalized(evt, canaries); ok {
 		return sensorActionAlert
 	}
-	if _, ok := EvaluateEvent(evt); ok {
+	if _, ok := EvaluateEventWithContext(evt, nil, ctx); ok {
 		return sensorActionAlert
 	}
 	if isAgentCollectorChild(evt, selfPID) {
@@ -276,6 +315,10 @@ func classifySensorEvent(evt *models.RuntimeEvent, selfPID uint32, canaries []st
 
 // ObserveRuntime feeds a runtime event into the per-host sliding windows.
 func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent, allowlist []string, canaryPaths []string, now time.Time) []BehavioralAlert {
+	return e.ObserveRuntimeWithContext(hostID, evt, allowlist, canaryPaths, now, EvalContext{})
+}
+
+func (e *BehavioralEngine) ObserveRuntimeWithContext(hostID string, evt models.RuntimeEvent, allowlist, canaryPaths []string, now time.Time, ctx EvalContext) []BehavioralAlert {
 	if e == nil {
 		return nil
 	}
@@ -286,7 +329,10 @@ func (e *BehavioralEngine) ObserveRuntime(hostID string, evt models.RuntimeEvent
 	obsID := e.nextObsID.Add(1)
 	h := e.lockHost(hostID, ingestNow)
 	pruneRef := h.advanceClock(ingestNow)
-	alerts := e.observeRuntimeLocked(h, evt, allowlist, canaryPaths, obsID, ingestNow, pruneRef)
+	if ctx.HostID == "" {
+		ctx.HostID = hostID
+	}
+	alerts := e.observeRuntimeLocked(h, evt, allowlist, canaryPaths, obsID, ingestNow, pruneRef, ctx)
 	delta := h.evictionsDelta
 	h.evictionsDelta = 0
 	h.mu.Unlock()
@@ -311,8 +357,8 @@ func (e *BehavioralEngine) ObserveAuthBurstScoped(workspaceID, hostID, hostname,
 	obsID := e.nextObsID.Add(1)
 	pruneRef := h.advanceClock(ingestNow)
 	base := models.RuntimeEvent{HostID: hostID, Hostname: hostname, Timestamp: ingestNow, Kind: StageAuthBurst}
-	stage := stageVisit{stage: StageAuthBurst, detail: fmt.Sprintf("src_ip=%s failed=%d", srcIP, failedCount)}
-	alert := e.recordStagesLocked(h, []stageVisit{stage}, obsID, ingestNow, pruneRef, syntheticEvent(base, ruleCatalog[RuleAgenticAttackChain], ingestNow))
+	stage := stageVisit{stage: StageAuthBurst, ruleID: StageAuthBurst, detail: fmt.Sprintf("src_ip=%s failed=%d", srcIP, failedCount)}
+	alert := e.recordStagesLocked(h, []stageVisit{stage}, obsID, ingestNow, pruneRef, base)
 	delta := h.evictionsDelta
 	h.evictionsDelta = 0
 	h.mu.Unlock()
@@ -460,9 +506,15 @@ func (h *hostBehavior) advanceClock(ingestNow time.Time) time.Time {
 	return pruneRef
 }
 
-func (e *BehavioralEngine) observeRuntimeLocked(h *hostBehavior, evt models.RuntimeEvent, allowlist []string, canaryPaths []string, obsID uint64, ingestNow, pruneRef time.Time) []BehavioralAlert {
+func (e *BehavioralEngine) observeRuntimeLocked(h *hostBehavior, evt models.RuntimeEvent, allowlist []string, canaryPaths []string, obsID uint64, ingestNow, pruneRef time.Time, ctx EvalContext) []BehavioralAlert {
 	eventTS := resolveEventTimestamp(evt, ingestNow)
 	evt.Timestamp = eventTS
+	if ctx.Now.IsZero() {
+		ctx.Now = ingestNow
+	}
+	if evt.PID != 0 && !eventTS.Before(pruneRef.Add(-killChainWindow)) {
+		h.recordLineage(evt.PID, pidLineageEntry{ppid: evt.PPID, at: eventTS, obsID: obsID})
+	}
 	summaryInWindow := !eventTS.Before(pruneRef.Add(-summaryWindow))
 	unscopedPatterns, scopedPatterns := partitionAllowlist(allowlist)
 	m := newAllowlistMatcher(&evt)
@@ -470,16 +522,19 @@ func (e *BehavioralEngine) observeRuntimeLocked(h *hostBehavior, evt models.Runt
 
 	var alerts []BehavioralAlert
 	var stages []stageVisit
-	seenStages := make(map[string]struct{})
-	addStage := func(stage, detail string) {
-		if stage == "" {
-			return
+	suppressed := func(ruleID string) bool {
+		return m.matchesPatterns(scopedPatterns[ruleID]) || ctx.exceptionFor(&evt, ruleID) != nil
+	}
+	addStage := func(stage, ruleID, detail string) {
+		for i := range stages {
+			if stages[i].stage == stage {
+				if stages[i].ruleID == RuleSuspiciousDNS {
+					stages[i].ruleID = ruleID
+				}
+				return
+			}
 		}
-		if _, ok := seenStages[stage]; ok {
-			return
-		}
-		seenStages[stage] = struct{}{}
-		stages = append(stages, stageVisit{stage: stage, detail: detail})
+		stages = append(stages, stageVisit{stage: stage, ruleID: ruleID, detail: detail})
 	}
 
 	canaryPath := ""
@@ -504,11 +559,11 @@ func (e *BehavioralEngine) observeRuntimeLocked(h *hostBehavior, evt models.Runt
 		})
 	}
 	if canaryMatched {
-		addStage(StageCanaryAccess, canaryDetail(canaryPath, evt.FilePath))
+		addStage(StageCanaryAccess, RuleCanaryAccess, canaryDetail(canaryPath, evt.FilePath))
 	}
 
 	if !allowlisted {
-		if probe := reconProbeName(&evt); probe != "" && !m.matchesPatterns(scopedPatterns[RuleAgenticReconBurst]) {
+		if probe := reconProbeName(&evt); probe != "" && !suppressed(RuleAgenticReconBurst) {
 			probe = strings.Clone(probe)
 			h.addEvent(windowEntry{at: eventTS, uid: evt.UID, kind: eventKindRecon, label: probe})
 			if summaryInWindow {
@@ -533,7 +588,7 @@ func (e *BehavioralEngine) observeRuntimeLocked(h *hostBehavior, evt models.Runt
 						h.lastReconAlert[evt.UID] = pruneRef
 						capAlertTimes(h.lastReconAlert)
 						sess.lastSummaryRecon = maxTime(sess.lastSummaryRecon, pruneRef)
-						addStage(StageReconBurst, fmt.Sprintf("uid=%d probes=%d", evt.UID, len(distinct)))
+						addStage(StageReconBurst, RuleAgenticReconBurst, fmt.Sprintf("uid=%d probes=%d", evt.UID, len(distinct)))
 						burstFired = true
 					}
 				}
@@ -554,12 +609,12 @@ func (e *BehavioralEngine) observeRuntimeLocked(h *hostBehavior, evt models.Runt
 					})
 					sess.lastSummaryRecon = pruneRef
 					sess.suppressBurstReconUntil = pruneRef.Add(reconAlertCooldown)
-					addStage(StageReconBurst, fmt.Sprintf("uid=%d probes=%d", evt.UID, len(names)))
+					addStage(StageReconBurst, RuleAgenticReconBurst, fmt.Sprintf("uid=%d probes=%d", evt.UID, len(names)))
 				}
 			}
 		}
 
-		if tool := exploitToolName(&evt); tool != "" && !m.matchesPatterns(scopedPatterns[RuleAgenticExploitLoop]) {
+		if tool := exploitToolName(&evt); tool != "" && !suppressed(RuleAgenticExploitLoop) {
 			target := boundedIdentityKey(benignLocalScriptTarget(&evt, tool), maxWindowTargetBytes)
 			h.addEvent(windowEntry{at: eventTS, uid: evt.UID, kind: eventKindExploit, label: strings.Clone(tool), target: target})
 			if summaryInWindow {
@@ -586,7 +641,7 @@ func (e *BehavioralEngine) observeRuntimeLocked(h *hostBehavior, evt models.Runt
 						h.lastExploit[evt.UID] = pruneRef
 						capAlertTimes(h.lastExploit)
 						sess.lastSummaryExploit = maxTime(sess.lastSummaryExploit, pruneRef)
-						addStage(StageExploitLoop, fmt.Sprintf("uid=%d events=%d", evt.UID, count))
+						addStage(StageExploitLoop, RuleAgenticExploitLoop, fmt.Sprintf("uid=%d events=%d", evt.UID, count))
 						burstFired = true
 					}
 				}
@@ -607,24 +662,26 @@ func (e *BehavioralEngine) observeRuntimeLocked(h *hostBehavior, evt models.Runt
 					})
 					sess.lastSummaryExploit = pruneRef
 					sess.suppressBurstExploitUntil = pruneRef.Add(exploitAlertCooldown)
-					addStage(StageExploitLoop, fmt.Sprintf("uid=%d events=%d", evt.UID, len(sess.exploitTimes)))
+					addStage(StageExploitLoop, RuleAgenticExploitLoop, fmt.Sprintf("uid=%d events=%d", evt.UID, len(sess.exploitTimes)))
 				}
 			}
 		}
 
-		if evt.RuleID != "" && evt.RuleID != RuleCanaryAccess && !m.matchesPatterns(scopedPatterns[evt.RuleID]) {
-			if stage, ok := stageForRule(evt.RuleID); ok && stage != StageCanaryAccess {
-				addStage(stage, stageDetail(&evt))
+		// Re-evaluate pre-tagged DNS against the host's current resolver configuration.
+		checkDNS := evt.RuleID == RuleSuspiciousDNS && evt.Kind == models.RuntimeKindNetConnect && len(ctx.HostDNSResolvers) > 0
+		if !checkDNS && evt.RuleID != "" && evt.RuleID != RuleCanaryAccess && !suppressed(evt.RuleID) {
+			if stage, ok := stageForRule(evt.RuleID); ok {
+				addStage(stage, evt.RuleID, stageDetail(&evt))
 			}
 		}
-		for _, match := range EvaluateAllMatchesWithAllowlist(&evt, allowlist) {
+		for _, match := range EvaluateAllMatchesWithContext(&evt, allowlist, ctx) {
 			if stage, ok := stageForRule(match.RuleID); ok && stage != StageCanaryAccess {
-				addStage(stage, stageDetail(&evt))
+				addStage(stage, match.RuleID, stageDetail(&evt))
 			}
 		}
 	}
 
-	if alert := e.recordStagesLocked(h, stages, obsID, eventTS, pruneRef, syntheticEvent(evt, ruleCatalog[RuleAgenticAttackChain], eventTS)); alert != nil {
+	if alert := e.recordStagesLocked(h, stages, obsID, eventTS, pruneRef, evt); alert != nil {
 		alerts = append(alerts, *alert)
 	}
 	return alerts
@@ -917,6 +974,7 @@ func (h *hostBehavior) resetLocked(workspaceID string) {
 	h.count = 0
 	h.events = nil
 	h.stages = make(map[string]stageVisit)
+	h.lineage = nil
 	h.lastReconAlert = make(map[uint32]time.Time)
 	h.lastExploit = make(map[uint32]time.Time)
 	h.lastChainAlert = time.Time{}
@@ -925,59 +983,203 @@ func (h *hostBehavior) resetLocked(workspaceID string) {
 	h.evictionsDelta = 0
 }
 
-// recordStagesLocked adds contributing stages and emits a chain alert when two or more remain active.
+func (h *hostBehavior) recordLineage(pid uint32, entry pidLineageEntry) {
+	if h.lineage == nil {
+		h.lineage = make(map[uint32]pidLineageEntry)
+	}
+	if old, ok := h.lineage[pid]; ok && (old.at.After(entry.at) || (old.at.Equal(entry.at) && old.obsID >= entry.obsID)) {
+		return
+	}
+	h.lineage[pid] = entry
+	if len(h.lineage) > maxLineageEntries {
+		oldest := pid
+		for candidate, item := range h.lineage {
+			current := h.lineage[oldest]
+			if item.at.Before(current.at) || (item.at.Equal(current.at) && item.obsID < current.obsID) {
+				oldest = candidate
+			}
+		}
+		delete(h.lineage, oldest)
+	}
+}
+
+func pidAncestry(c stageContributor, lineage map[uint32]pidLineageEntry) ([9]uint32, int) {
+	var chain [9]uint32
+	n := 0
+	pid := c.pid
+	for pid > 2 && n < len(chain) && !slices.Contains(chain[:n], pid) {
+		chain[n] = pid
+		n++
+		if n == 1 && c.ppid != 0 {
+			pid = c.ppid
+		} else {
+			pid = lineage[pid].ppid
+		}
+	}
+	return chain, n
+}
+
+func workloadLink(a, b stageContributor, lineage map[uint32]pidLineageEntry) string {
+	if a.pid != 0 && b.pid != 0 {
+		if a.pid == b.pid {
+			return "same_pid"
+		}
+		if a.pid == b.ppid || b.pid == a.ppid {
+			return "parent_child"
+		}
+		left, n := pidAncestry(a, lineage)
+		right, m := pidAncestry(b, lineage)
+		for _, pid := range left[:n] {
+			if slices.Contains(right[:m], pid) {
+				return "shared_ancestor"
+			}
+		}
+	}
+	if hasRealContainerID(a.containerID) && hasRealContainerID(b.containerID) {
+		if a.containerID == b.containerID {
+			return "same_container"
+		}
+		return ""
+	}
+	if a.cgroupUnit != "" && b.cgroupUnit != "" {
+		if a.cgroupUnit == b.cgroupUnit {
+			return "same_cgroup_unit"
+		}
+		return ""
+	}
+	if a.uid != 0 && a.uid == b.uid {
+		return "same_uid"
+	}
+	return ""
+}
+
+func contributorsLinked(stageA string, a stageContributor, stageB string, b stageContributor, lineage map[uint32]pidLineageEntry) (bool, string) {
+	if a.obsID == 0 || b.obsID == 0 || a.obsID == b.obsID {
+		return false, ""
+	}
+	if stageA == StageAuthBurst || stageB == StageAuthBurst {
+		if stageA == stageB {
+			return false, ""
+		}
+		return true, "escalation_bridge:auth_burst"
+	}
+	basis := workloadLink(a, b, lineage)
+	if stageA == StagePrivEsc || stageB == StagePrivEsc {
+		if (a.uid != b.uid && (a.uid == 0 || b.uid == 0)) || basis != "" {
+			return true, "escalation_bridge:priv_esc"
+		}
+	}
+	aInContainer := hasRealContainerID(a.containerID)
+	bInContainer := hasRealContainerID(b.containerID)
+	bothContainers := aInContainer && bInContainer
+	if stageA == StageContainerEscape || stageB == StageContainerEscape {
+		if aInContainer != bInContainer || basis != "" {
+			return true, "escalation_bridge:container_escape"
+		}
+	}
+	if basis != "" {
+		return true, basis
+	}
+	if bothContainers || (a.cgroupUnit != "" && b.cgroupUnit != "") {
+		return false, ""
+	}
+	missingA := a.pid == 0 && a.cgroupUnit == ""
+	missingB := b.pid == 0 && b.cgroupUnit == ""
+	if !missingA && !missingB {
+		return false, ""
+	}
+	if (stageA == StageOutboundC2 && a.ruleID == RuleSuspiciousDNS && !missingB) ||
+		(stageB == StageOutboundC2 && b.ruleID == RuleSuspiciousDNS && !missingA) {
+		return false, ""
+	}
+	return true, "host_window_fallback"
+}
+
+type chainComponent struct {
+	stages        map[string]stageContributor
+	bases         map[string]struct{}
+	alreadyLinked bool
+}
+
+func (h *hostBehavior) linkedComponent(obsID uint64) chainComponent {
+	type node struct {
+		stage       string
+		contributor *stageContributor
+	}
+	nodes := make([]node, 0, len(h.stages))
+	queue := make([]int, 0, len(h.stages))
+	for stage, visit := range h.stages {
+		for i := range visit.contributors {
+			c := &visit.contributors[i]
+			if c.obsID == obsID {
+				queue = append(queue, len(nodes))
+			}
+			nodes = append(nodes, node{stage, c})
+		}
+	}
+	seen := make([]bool, len(nodes))
+	for _, i := range queue {
+		seen[i] = true
+	}
+	component := chainComponent{stages: make(map[string]stageContributor), bases: make(map[string]struct{})}
+	priorStages := make(map[string]bool)
+	for head := 0; head < len(queue); head++ {
+		a := nodes[queue[head]]
+		c := a.contributor
+		if c.obsID != obsID {
+			priorStages[a.stage] = true
+		}
+		if prev, ok := component.stages[a.stage]; !ok || c.at.After(prev.at) || (c.at.Equal(prev.at) && c.obsID > prev.obsID) {
+			component.stages[a.stage] = *c
+		}
+		for j, b := range nodes {
+			linked, basis := contributorsLinked(a.stage, *c, b.stage, *b.contributor, h.lineage)
+			if !linked {
+				continue
+			}
+			component.bases[basis] = struct{}{}
+			if c.obsID != obsID && b.contributor.obsID != obsID && a.stage != b.stage {
+				component.alreadyLinked = true
+			}
+			if !seen[j] {
+				seen[j] = true
+				queue = append(queue, j)
+			}
+		}
+	}
+	component.alreadyLinked = component.alreadyLinked && len(priorStages) == len(component.stages)
+	return component
+}
+
 func (e *BehavioralEngine) recordStagesLocked(h *hostBehavior, stages []stageVisit, obsID uint64, eventTS, pruneRef time.Time, base models.RuntimeEvent) *BehavioralAlert {
-	if len(stages) == 0 {
+	if len(stages) == 0 || eventTS.Before(pruneRef.Add(-killChainWindow)) {
 		return nil
 	}
-	cutoff := pruneRef.Add(-killChainWindow)
-	filtered := make([]stageVisit, 0, len(stages))
+	c := stageContributor{obsID: obsID, at: eventTS, pid: base.PID, ppid: base.PPID, uid: base.UID,
+		cgroupUnit: boundedIdentityKey(base.CgroupUnit, maxSyntheticShortBytes)}
+	// An oversized container label is not a reliable container identity.
+	if len(base.ContainerID) <= maxSyntheticShortBytes {
+		c.containerID = strings.Clone(base.ContainerID)
+	}
 	for _, s := range stages {
-		if eventTS.Before(cutoff) {
-			continue
-		}
-		filtered = append(filtered, s)
-	}
-	if len(filtered) == 0 {
-		return nil
-	}
-	prevObs := activeStageObsIDs(h)
-	newStage := false
-	for _, s := range filtered {
-		if h.recordStage(obsID, eventTS, s.stage, s.detail) {
-			newStage = true
-		}
+		c.ruleID = s.ruleID
+		c.detail = boundedOwnedString(s.detail, maxStageDetailBytes)
+		h.mergeStageContributors(s.stage, []stageContributor{c})
 	}
 	if len(h.stages) < 2 {
 		return nil
 	}
-	union := activeStageObsIDs(h)
-	if len(union) < 2 {
+	component := h.linkedComponent(obsID)
+	// A link always spans two distinct observations.
+	if len(component.stages) < 2 || len(component.bases) == 0 {
 		return nil
 	}
-	becameMultiEvent := len(prevObs) < 2
-	if !newStage && !becameMultiEvent && !h.lastChainAlert.IsZero() && pruneRef.Sub(h.lastChainAlert) < killChainWindow {
+	if component.alreadyLinked && !h.lastChainAlert.IsZero() && pruneRef.Sub(h.lastChainAlert) < killChainWindow {
 		return nil
 	}
 	match := ruleCatalog[RuleAgenticAttackChain]
-	base.RuleID = match.RuleID
-	base.RuleTitle = match.Title
-	base.MITRETechnique = match.MITRETechnique
-	base.Severity = match.Severity
 	h.lastChainAlert = pruneRef
-	return &BehavioralAlert{Match: match, Event: base, Evidence: chainEvidence(h)}
-}
-
-func activeStageObsIDs(h *hostBehavior) map[uint64]struct{} {
-	out := make(map[uint64]struct{})
-	for _, visit := range h.stages {
-		for _, c := range visit.contributors {
-			if c.obsID != 0 {
-				out[c.obsID] = struct{}{}
-			}
-		}
-	}
-	return out
+	return &BehavioralAlert{Match: match, Event: syntheticEvent(base, match, eventTS), Evidence: chainEvidence(component)}
 }
 
 // pruneHostsLocked drops idle hosts and enforces the tracked-host cap without locking per-host mutexes under e.mu.
@@ -1034,29 +1236,24 @@ func (h *hostBehavior) addEvent(entry windowEntry) {
 
 func (h *hostBehavior) prune(ref time.Time) {
 	cutoff := ref.Add(-killChainWindow)
+	for pid, entry := range h.lineage {
+		if entry.at.Before(cutoff) {
+			delete(h.lineage, pid)
+		}
+	}
 	for h.count > 0 && h.events[h.head].at.Before(cutoff) {
 		h.events[h.head] = windowEntry{}
 		h.head = (h.head + 1) % len(h.events)
 		h.count--
 	}
 	for stage, visit := range h.stages {
-		kept := make([]stageContributor, 0, len(visit.contributors))
-		var maxAt time.Time
-		for _, c := range visit.contributors {
-			if c.at.Before(cutoff) {
-				continue
-			}
-			kept = append(kept, c)
-			if maxAt.IsZero() || c.at.After(maxAt) {
-				maxAt = c.at
-			}
-		}
-		if len(kept) == 0 {
+		visit.contributors = slices.DeleteFunc(visit.contributors, func(c stageContributor) bool {
+			return c.at.Before(cutoff)
+		})
+		if len(visit.contributors) == 0 {
 			delete(h.stages, stage)
 			continue
 		}
-		visit.contributors = kept
-		visit.at = maxAt
 		h.stages[stage] = visit
 	}
 	for uid, at := range h.lastReconAlert {
@@ -1124,33 +1321,6 @@ func capAlertTimes(m map[uint32]time.Time) {
 	}
 }
 
-func (h *hostBehavior) recordStage(obsID uint64, at time.Time, stage, detail string) bool {
-	if h.stages == nil {
-		h.stages = make(map[string]stageVisit)
-	}
-	visit, existed := h.stages[stage]
-	if !existed {
-		visit = stageVisit{stage: stage}
-	}
-	visit.detail = boundedOwnedString(detail, maxStageDetailBytes)
-	found := false
-	for i := range visit.contributors {
-		if visit.contributors[i].obsID == obsID {
-			if at.After(visit.contributors[i].at) {
-				visit.contributors[i].at = at
-			}
-			found = true
-			break
-		}
-	}
-	if !found {
-		visit.contributors = append(visit.contributors, stageContributor{obsID: obsID, at: at})
-	}
-	visit = boundStageVisit(visit)
-	h.stages[stage] = visit
-	return !existed
-}
-
 func boundStageVisit(visit stageVisit) stageVisit {
 	if len(visit.contributors) > maxStageContributors {
 		sort.Slice(visit.contributors, func(i, j int) bool {
@@ -1164,27 +1334,24 @@ func boundStageVisit(visit stageVisit) stageVisit {
 		visit.contributors = trimmed
 	}
 	if len(visit.contributors) > 0 {
-		maxAt := visit.contributors[0].at
+		latest := visit.contributors[0]
 		for _, c := range visit.contributors[1:] {
-			if c.at.After(maxAt) {
-				maxAt = c.at
+			if c.at.After(latest.at) || (c.at.Equal(latest.at) && c.obsID > latest.obsID) {
+				latest = c
 			}
 		}
-		visit.at = maxAt
+		visit.at, visit.detail, visit.ruleID = latest.at, latest.detail, latest.ruleID
 	}
 	return visit
 }
 
-func (h *hostBehavior) mergeStageContributors(stage, detail string, contributors []stageContributor) {
+func (h *hostBehavior) mergeStageContributors(stage string, contributors []stageContributor) {
 	if h.stages == nil {
 		h.stages = make(map[string]stageVisit)
 	}
 	visit, ok := h.stages[stage]
 	if !ok {
 		visit = stageVisit{stage: stage}
-	}
-	if detail != "" {
-		visit.detail = boundedOwnedString(detail, maxStageDetailBytes)
 	}
 	for _, incoming := range contributors {
 		found := false
@@ -1428,6 +1595,10 @@ func (tx *BehavioralBatchTx) GetPendingFindings(eventID string) (PendingRuntimeF
 
 // ObserveRuntime evaluates an event against the staged draft without mutating live state.
 func (tx *BehavioralBatchTx) ObserveRuntime(evt models.RuntimeEvent, allowlist, canaryPaths []string, ingestNow time.Time) []BehavioralAlert {
+	return tx.ObserveRuntimeWithContext(evt, allowlist, canaryPaths, ingestNow, EvalContext{})
+}
+
+func (tx *BehavioralBatchTx) ObserveRuntimeWithContext(evt models.RuntimeEvent, allowlist, canaryPaths []string, ingestNow time.Time, ctx EvalContext) []BehavioralAlert {
 	if tx == nil || tx.engine == nil || tx.rolledBack {
 		return nil
 	}
@@ -1461,7 +1632,10 @@ func (tx *BehavioralBatchTx) ObserveRuntime(evt models.RuntimeEvent, allowlist, 
 	tx.ensureDraft()
 	obsID := tx.engine.nextObsID.Add(1)
 	pruneRef := tx.draft.advanceClock(ingest)
-	return tx.engine.observeRuntimeLocked(tx.draft, evt, allowlist, canaryPaths, obsID, ingest, pruneRef)
+	if ctx.HostID == "" {
+		ctx.HostID = tx.hostID
+	}
+	return tx.engine.observeRuntimeLocked(tx.draft, evt, allowlist, canaryPaths, obsID, ingest, pruneRef, ctx)
 }
 
 func (tx *BehavioralBatchTx) ensureDraft() {
@@ -1504,6 +1678,7 @@ func cloneHostForBatch(src *hostBehavior, workspaceID string, ingestNow time.Tim
 		d.lastSeen = maxTime(src.lastSeen, ingestNow)
 		d.lastPruneRef = src.lastPruneRef
 		d.lastChainAlert = src.lastChainAlert
+		d.lineage = maps.Clone(src.lineage)
 		d.events = make([]windowEntry, 0, src.count)
 		for i := 0; i < src.count; i++ {
 			d.events = append(d.events, src.events[(src.head+i)%len(src.events)])
@@ -1572,6 +1747,11 @@ func (tx *BehavioralBatchTx) CommitAfterLogAppend(freshPending map[string][]mode
 		if live := e.hosts[tx.hostID]; live != nil && live != draft {
 			live.mu.Lock()
 			if live.workspaceID == "" || live.workspaceID == tx.workspaceID {
+				for pid, entry := range live.lineage {
+					if entry.obsID > tx.baseObsID {
+						draft.recordLineage(pid, entry)
+					}
+				}
 				if auth, ok := live.stages[StageAuthBurst]; ok {
 					newer := make([]stageContributor, 0, len(auth.contributors))
 					for _, c := range auth.contributors {
@@ -1580,7 +1760,7 @@ func (tx *BehavioralBatchTx) CommitAfterLogAppend(freshPending map[string][]mode
 						}
 					}
 					if len(newer) > 0 {
-						draft.mergeStageContributors(StageAuthBurst, auth.detail, newer)
+						draft.mergeStageContributors(StageAuthBurst, newer)
 					}
 				}
 				draft.lastChainAlert = maxTime(draft.lastChainAlert, live.lastChainAlert)
@@ -2186,8 +2366,13 @@ func sudoRequestsList(fields []string, binaries []string) bool {
 	return false
 }
 
+func isLoopbackIP(raw string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
 func exploitToolName(evt *models.RuntimeEvent) string {
-	if evt == nil {
+	if evt == nil || (evt.Kind == models.RuntimeKindNetConnect && isLoopbackIP(evt.DestIP)) {
 		return ""
 	}
 	if evt.Kind != "" && evt.Kind != models.RuntimeKindExec && evt.Kind != models.RuntimeKindNetConnect {
@@ -3046,19 +3231,23 @@ func canaryDetail(canaryPath, filePath string) string {
 	return boundedOwnedString(filePath, maxStageDetailBytes)
 }
 
-func chainEvidence(h *hostBehavior) map[string]any {
-	stages := make([]string, 0, len(h.stages))
-	details := make(map[string]string, len(h.stages))
-	for stage, visit := range h.stages {
-		stages = append(stages, stage)
-		details[stage] = visit.detail
+func chainEvidence(component chainComponent) map[string]any {
+	details := make(map[string]string, len(component.stages))
+	contributors := make(map[string]any, len(component.stages))
+	for stage, c := range component.stages {
+		details[stage] = c.detail
+		contributors[stage] = map[string]any{
+			"pid": c.pid, "ppid": c.ppid, "uid": c.uid,
+			"cgroup_unit": c.cgroupUnit, "rule_id": c.ruleID,
+		}
 	}
-	sort.Strings(stages)
 	return map[string]any{
-		"stages":         stages,
-		"stage_count":    len(stages),
-		"stage_details":  details,
-		"window_seconds": int(killChainWindow.Seconds()),
+		"stages":             slices.Sorted(maps.Keys(component.stages)),
+		"stage_count":        len(component.stages),
+		"stage_details":      details,
+		"window_seconds":     int(killChainWindow.Seconds()),
+		"correlation_basis":  slices.Sorted(maps.Keys(component.bases)),
+		"stage_contributors": contributors,
 	}
 }
 
@@ -3076,6 +3265,13 @@ func syntheticEvent(evt models.RuntimeEvent, match DetectionMatch, ts time.Time)
 	out.FilePath = boundedOwnedString(out.FilePath, maxSyntheticLongBytes)
 	out.Comm = boundedOwnedString(out.Comm, maxSyntheticShortBytes)
 	out.ContainerID = boundedOwnedString(out.ContainerID, maxSyntheticShortBytes)
+	out.CgroupUnit = boundedOwnedString(out.CgroupUnit, maxSyntheticShortBytes)
+	out.ParentComm = boundedOwnedString(out.ParentComm, maxSyntheticShortBytes)
+	out.ParentExe = boundedOwnedString(out.ParentExe, 256)
+	out.AncestorExes = slices.Clone(out.AncestorExes[:min(4, len(out.AncestorExes))])
+	for i, exe := range out.AncestorExes {
+		out.AncestorExes[i] = boundedOwnedString(exe, 256)
+	}
 	out.DestIP = boundedOwnedString(out.DestIP, maxSyntheticShortBytes)
 	out.SensorMode = boundedOwnedString(out.SensorMode, maxSyntheticShortBytes)
 	return out

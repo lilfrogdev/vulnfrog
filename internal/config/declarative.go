@@ -87,6 +87,8 @@ type DeclarativePolicy struct {
 	VerificationFreshnessMinutes *int                       `yaml:"verification_freshness_minutes,omitempty" json:"verification_freshness_minutes,omitempty"`
 	NotificationMaxAttempts      *int                       `yaml:"notification_max_attempts,omitempty" json:"notification_max_attempts,omitempty"`
 	NotificationRetrySeconds     *int                       `yaml:"notification_retry_seconds,omitempty" json:"notification_retry_seconds,omitempty"`
+	RuntimeExceptions            *[]models.RuntimeException `yaml:"runtime_exceptions,omitempty" json:"runtime_exceptions,omitempty"`
+	AllowKnownProviderAgents     *bool                      `yaml:"allow_known_provider_agents,omitempty" json:"allow_known_provider_agents,omitempty"`
 }
 type DeclarativeRole struct {
 	Workspace   string   `yaml:"workspace" json:"workspace"`
@@ -530,6 +532,25 @@ func ApplyDeclarativePolicy(policy *models.Policy, spec *DeclarativePolicy, now 
 	applyIntPtr(&policy.SSHFailedThreshold, spec.SSHFailedThreshold)
 	applyIntPtr(&policy.SSHQuietHours, spec.SSHQuietHours)
 	applyIntPtr(&policy.MaxSuppressionHours, spec.MaxSuppressionHours)
+	if spec.AllowKnownProviderAgents != nil {
+		v := *spec.AllowKnownProviderAgents
+		policy.AllowKnownProviderAgents = &v
+	}
+	if spec.RuntimeExceptions != nil {
+		if len(*spec.RuntimeExceptions) == 0 {
+			policy.RuntimeExceptions = nil
+		} else {
+			validated, err := ebpf.ValidateRuntimeExceptions(*spec.RuntimeExceptions, policy.MaxSuppressionHours, now)
+			if err != nil {
+				return fmt.Errorf("declarative policy: %w", err)
+			}
+			policy.RuntimeExceptions = validated
+		}
+	} else if spec.MaxSuppressionHours != nil {
+		if err := ebpf.ValidateExistingRuntimeExceptionsForMaxHours(policy.RuntimeExceptions, policy.MaxSuppressionHours, now); err != nil {
+			return fmt.Errorf("declarative policy: %w", err)
+		}
+	}
 	applyIntPtr(&policy.VerificationFreshnessMinutes, spec.VerificationFreshnessMinutes)
 	applyIntPtr(&policy.NotificationMaxAttempts, spec.NotificationMaxAttempts)
 	applyIntPtr(&policy.NotificationRetrySeconds, spec.NotificationRetrySeconds)
@@ -901,6 +922,16 @@ func ExpandDeclarative(d *DeclarativeConfig) {
 			expandEnvFields(p.MinAlertSeverity, p.DefaultAlertSeverity, p.ComplianceBaseline, p.FapolicydPolicy, p.DefaultTriagePrompt)
 			expandStringList(p.RuntimeAllowlist)
 			expandStringList(p.CanaryPaths)
+			if p.RuntimeExceptions != nil {
+				for j := range *p.RuntimeExceptions {
+					ex := &(*p.RuntimeExceptions)[j]
+					expandEnvFields(&ex.ID, &ex.RuleID, &ex.ExeGlob, &ex.ArgsExact, &ex.ParentExe, &ex.CgroupUnit, &ex.Reason)
+					expandStringList(&ex.HostIDs)
+					if len(ex.HostTags) > 0 {
+						ex.HostTags = expandDeclarativeMap(ex.HostTags, false)
+					}
+				}
+			}
 			if sg := p.ScanGate; sg != nil {
 				expandEnvFields(sg.FailOn)
 				if sg.Exceptions != nil {

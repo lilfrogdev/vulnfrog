@@ -1,6 +1,7 @@
 package ebpf
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"path"
@@ -8,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
@@ -185,6 +188,7 @@ var credentialTrustedBinaries = map[string]struct{}{
 }
 
 var privEscTrustedBinaries = map[string]struct{}{
+	"sshd-session": {}, "sshd-auth": {},
 	"sudo": {}, "su": {}, "sshd": {}, "login": {}, "passwd": {}, "systemd": {},
 	"(systemd)": {}, "systemd-userwork": {}, "systemd-userwor": {}, "systemd-homed": {},
 	"cron": {}, "crond": {}, "polkit-agent-helper-1": {}, "pkexec": {},
@@ -265,24 +269,22 @@ func IsPublicIP(raw string) bool {
 	return netutil.IsPublicIP(raw)
 }
 
+type EvalContext struct {
+	HostDNSResolvers  []string
+	RuntimeExceptions []models.RuntimeException
+	HostID            string
+	HostTags          map[string]string
+	Now               time.Time
+}
+
+func (ctx EvalContext) exceptionFor(evt *models.RuntimeEvent, ruleID string) *models.RuntimeException {
+	ex, _ := MatchRuntimeException(evt, ruleID, ctx.HostID, ctx.HostTags, ctx.RuntimeExceptions, ctx.Now)
+	return ex
+}
+
 // EvaluateEvent applies the runtime detection rules to evt in priority order.
 func EvaluateEvent(evt *models.RuntimeEvent) (DetectionMatch, bool) {
-	if evt == nil {
-		return DetectionMatch{}, false
-	}
-	if match, ok := evaluate(evt); ok {
-		evt.RuleID = match.RuleID
-		evt.RuleTitle = match.Title
-		evt.MITRETechnique = match.MITRETechnique
-		if evt.Severity == "" || models.SeverityRank(match.Severity) > models.SeverityRank(evt.Severity) {
-			evt.Severity = match.Severity
-		}
-		return match, true
-	}
-	if evt.Severity == "" {
-		evt.Severity = models.SeverityInfo
-	}
-	return DetectionMatch{}, false
+	return EvaluateEventWithContext(evt, nil, EvalContext{})
 }
 
 // MatchesAllowlist reports whether evt matches any unscoped allowlist entry.
@@ -492,7 +494,7 @@ func AllowlistDedupKey(raw string) string {
 }
 
 func matchAllowlistPathGlobSegs(patSegs []string, candidate string) bool {
-	candidate = strings.TrimSuffix(strings.TrimSpace(candidate), " (deleted)")
+	candidate = cleanExePath(candidate)
 	if candidate == "" || !strings.HasPrefix(candidate, "/") || candidate != path.Clean(candidate) {
 		return false
 	}
@@ -501,7 +503,7 @@ func matchAllowlistPathGlobSegs(patSegs []string, candidate string) bool {
 		return false
 	}
 	for i, pat := range patSegs {
-		if !hasPathGlob(pat) {
+		if !hasPathGlob(pat) && !strings.Contains(pat, "\\") {
 			if candSegs[i] != pat {
 				return false
 			}
@@ -806,30 +808,24 @@ func (m *allowlistMatcher) matchPathGlob(pattern string) bool {
 
 // EvaluateEventWithAllowlist suppresses detections matched by allowlist.
 func EvaluateEventWithAllowlist(evt *models.RuntimeEvent, allowlist []string) (DetectionMatch, bool) {
+	return EvaluateEventWithContext(evt, allowlist, EvalContext{})
+}
+
+func EvaluateEventWithContext(evt *models.RuntimeEvent, allowlist []string, ctx EvalContext) (DetectionMatch, bool) {
+	match, _, ok := EvaluateEventWithContextDetailed(evt, allowlist, ctx)
+	return match, ok
+}
+
+func EvaluateEventWithContextDetailed(evt *models.RuntimeEvent, allowlist []string, ctx EvalContext) (DetectionMatch, *models.RuntimeException, bool) {
 	if evt == nil {
-		return DetectionMatch{}, false
+		return DetectionMatch{}, nil, false
 	}
-	m := newAllowlistMatcher(evt)
-	if len(allowlist) > 0 && m.matchesUnscoped(allowlist) {
-		evt.RuleID = ""
-		evt.RuleTitle = ""
-		evt.MITRETechnique = ""
-		evt.Severity = models.SeverityInfo
-		return DetectionMatch{}, false
-	}
-	suppressed := false
-	var skip func(string) bool
-	if len(allowlist) > 0 {
-		skip = func(ruleID string) bool {
-			if m.matchesScoped(ruleID, allowlist) {
-				suppressed = true
-				return true
-			}
-			return false
-		}
-	}
-	match, ok := evaluateWithSkip(evt, skip)
-	if !ok {
+	var match DetectionMatch
+	exception, suppressed := evaluateMatches(evt, allowlist, ctx, func(m DetectionMatch) bool {
+		match = m
+		return false
+	})
+	if match.RuleID == "" {
 		if suppressed {
 			evt.RuleID = ""
 			evt.RuleTitle = ""
@@ -838,17 +834,15 @@ func EvaluateEventWithAllowlist(evt *models.RuntimeEvent, allowlist []string) (D
 		} else if evt.Severity == "" {
 			evt.Severity = models.SeverityInfo
 		}
-		return DetectionMatch{}, false
+		return DetectionMatch{}, exception, false
 	}
 	evt.RuleID = match.RuleID
 	evt.RuleTitle = match.Title
 	evt.MITRETechnique = match.MITRETechnique
-	if suppressed {
-		evt.Severity = match.Severity
-	} else if evt.Severity == "" || models.SeverityRank(match.Severity) > models.SeverityRank(evt.Severity) {
+	if suppressed || evt.Severity == "" || models.SeverityRank(match.Severity) > models.SeverityRank(evt.Severity) {
 		evt.Severity = match.Severity
 	}
-	return match, true
+	return match, nil, true
 }
 
 // EvaluateAndRedactEvent evaluates raw arguments first, then scrubs secrets from the event in place.
@@ -862,6 +856,7 @@ func EvaluateAndRedactEvent(evt *models.RuntimeEvent, allowlist []string) (Detec
 }
 
 type evalView struct {
+	ctx                                          EvalContext
 	evt                                          *models.RuntimeEvent
 	comm, exe, args, filePath, baseComm, baseExe string
 	lowerHay, lowerFile                          string
@@ -910,10 +905,6 @@ func (v *evalView) tokens() []string {
 	return v.hayFields
 }
 
-func evaluate(evt *models.RuntimeEvent) (DetectionMatch, bool) {
-	return evaluateWithSkip(evt, nil)
-}
-
 type evalRule struct {
 	id    string
 	match func() (DetectionMatch, bool)
@@ -945,59 +936,53 @@ func (v *evalView) orderedEvalRules() []evalRule {
 	}
 }
 
-func evaluateWithSkip(evt *models.RuntimeEvent, skip func(ruleID string) bool) (DetectionMatch, bool) {
-	if evt == nil {
-		return DetectionMatch{}, false
+func evaluateMatches(evt *models.RuntimeEvent, allowlist []string, ctx EvalContext, yield func(DetectionMatch) bool) (*models.RuntimeException, bool) {
+	m := newAllowlistMatcher(evt)
+	if m.matchesUnscoped(allowlist) {
+		return nil, true
 	}
 	v := newEvalView(evt)
+	v.ctx = ctx
+	var exception *models.RuntimeException
+	suppressed := false
 	for _, rule := range v.orderedEvalRules() {
 		match, ok := rule.match()
 		if !ok {
 			continue
 		}
-		if skip != nil && skip(rule.id) {
+		if len(allowlist) > 0 && m.matchesScoped(rule.id, allowlist) {
+			suppressed = true
 			continue
 		}
-		return match, true
-	}
-	return DetectionMatch{}, false
-}
-
-func evaluateAllWithSkip(evt *models.RuntimeEvent, skip func(ruleID string) bool) []DetectionMatch {
-	if evt == nil {
-		return nil
-	}
-	v := newEvalView(evt)
-	var matches []DetectionMatch
-	for _, rule := range v.orderedEvalRules() {
-		match, ok := rule.match()
-		if !ok {
+		if ex := ctx.exceptionFor(evt, rule.id); ex != nil {
+			if exception == nil {
+				exception = ex
+			}
+			suppressed = true
 			continue
 		}
-		if skip != nil && skip(rule.id) {
-			continue
+		if !yield(match) {
+			break
 		}
-		matches = append(matches, match)
 	}
-	return matches
+	return exception, suppressed
 }
 
 // EvaluateAllMatchesWithAllowlist returns all non-suppressed matches in precedence order without mutating evt.
 func EvaluateAllMatchesWithAllowlist(evt *models.RuntimeEvent, allowlist []string) []DetectionMatch {
+	return EvaluateAllMatchesWithContext(evt, allowlist, EvalContext{})
+}
+
+func EvaluateAllMatchesWithContext(evt *models.RuntimeEvent, allowlist []string, ctx EvalContext) []DetectionMatch {
 	if evt == nil {
 		return nil
 	}
-	if len(allowlist) == 0 {
-		return evaluateAllWithSkip(evt, nil)
-	}
-	m := newAllowlistMatcher(evt)
-	if m.matchesUnscoped(allowlist) {
-		return nil
-	}
-	skip := func(ruleID string) bool {
-		return m.matchesScoped(ruleID, allowlist)
-	}
-	return evaluateAllWithSkip(evt, skip)
+	var matches []DetectionMatch
+	evaluateMatches(evt, allowlist, ctx, func(match DetectionMatch) bool {
+		matches = append(matches, match)
+		return true
+	})
+	return matches
 }
 
 func (v *evalView) isReverseShell() bool {
@@ -1566,12 +1551,47 @@ func (v *evalView) isSuspiciousDNS() bool {
 	if v.evt.Kind != models.RuntimeKindNetConnect || v.evt.DestPort != 53 || !IsPublicIP(v.evt.DestIP) {
 		return false
 	}
-	for _, name := range [...]string{v.baseComm, v.baseExe} {
-		if _, ok := trustedDNSResolvers[name]; ok {
-			return false
+	if !isUntrustedMaliciousExe(v.evt) && !isSuspiciousDeletedExe(v.evt) && v.hasAnyBinary(trustedDNSResolvers) {
+		return false
+	}
+	return !v.matchesConfiguredDNSResolver() || isNetworkCorroborated(v) || v.isDNSTunnelOrOutboundDaemon()
+}
+
+func (v *evalView) matchesConfiguredDNSResolver() bool {
+	if len(v.ctx.HostDNSResolvers) == 0 {
+		return false
+	}
+	dest, ok := resolverAddress(v.evt.DestIP)
+	if !ok {
+		return false
+	}
+	valid := 0
+	for _, raw := range v.ctx.HostDNSResolvers {
+		addr, ok := resolverAddress(raw)
+		if !ok {
+			continue
+		}
+		if addr == dest {
+			return true
+		}
+		valid++
+		if valid == maxDNSResolvers {
+			break
 		}
 	}
-	return true
+	return false
+}
+
+func (v *evalView) isDNSTunnelOrOutboundDaemon() bool {
+	for _, name := range [...]string{v.baseComm, v.baseExe} {
+		if _, ok := dnsTunnelBinaries[name]; ok {
+			return true
+		}
+		if _, ok := suspiciousOutboundDaemons[name]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *evalView) isUnexpectedBind() bool {
@@ -1730,12 +1750,7 @@ func isTruncatedOrControlArgs(raw string) bool {
 }
 
 func hasControlChar(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return true
-		}
-	}
-	return false
+	return strings.ContainsFunc(s, unicode.IsControl)
 }
 
 // cleanCanaryPath returns a cleaned absolute POSIX path, or "" when invalid.
@@ -1753,7 +1768,11 @@ func cleanCanaryPath(raw string) string {
 
 // openatAllowedPrefixes returns the kernel openat prefix allowlist including any custom canaries.
 func openatAllowedPrefixes(canaries []string) []string {
-	prefixes := []string{"/etc/", "/root/", "/home/", "/var/run/docker.sock", "/run/docker.sock", "/run/containerd/", "/tmp/", "/dev/shm/", "/memfd"}
+	prefixes := []string{
+		"/etc/shadow", "/etc/gshadow", "/etc/passwd", "/etc/security/opasswd",
+		"/etc/ld.so.preload", "/etc/crontab", "/etc/cron.d/", "/etc/rc.local", "/etc/systemd/system/",
+		"/root/", "/home/", "/var/run/docker.sock", "/run/docker.sock", "/run/containerd/",
+	}
 	limit := len(prefixes) + 16
 paths:
 	for _, raw := range canaries {
@@ -2183,6 +2202,15 @@ func LogEventToRuntimeEvent(ev models.SecurityLogEvent) models.RuntimeEvent {
 	evt.ExeDeleted = strings.EqualFold(strings.TrimSpace(ev.Fields["exe_deleted"]), "true")
 	evt.Args = ev.Fields["args"]
 	evt.ContainerID = ev.Fields["container_id"]
+	evt.CgroupUnit = ev.Fields["cgroup_unit"]
+	evt.ParentComm = ev.Fields["parent_comm"]
+	evt.ParentExe = ev.Fields["parent_exe"]
+	if raw := ev.Fields["ancestor_exes"]; raw != "" {
+		var ancestors []string
+		if json.Unmarshal([]byte(raw), &ancestors) == nil {
+			evt.AncestorExes = ancestors
+		}
+	}
 	evt.PodName = ev.Fields["pod_name"]
 	evt.PodNamespace = ev.Fields["pod_namespace"]
 	evt.ContainerName = ev.Fields["container_name"]
@@ -2262,6 +2290,14 @@ func runtimeEventFields(evt models.RuntimeEvent) map[string]string {
 	}
 	set("args", evt.Args)
 	set("container_id", evt.ContainerID)
+	set("cgroup_unit", evt.CgroupUnit)
+	set("parent_comm", evt.ParentComm)
+	set("parent_exe", evt.ParentExe)
+	if len(evt.AncestorExes) > 0 {
+		if raw, err := json.Marshal(evt.AncestorExes); err == nil {
+			set("ancestor_exes", string(raw))
+		}
+	}
 	set("pod_name", evt.PodName)
 	set("pod_namespace", evt.PodNamespace)
 	set("container_name", evt.ContainerName)

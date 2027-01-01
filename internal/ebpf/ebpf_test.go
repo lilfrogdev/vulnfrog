@@ -661,43 +661,48 @@ func TestSensorDeliveryDroppedSeparateFromCaptureDropped(t *testing.T) {
 }
 
 func TestOpenatAllowedPrefixesCoversDetectorPathsAndCustomCanaries(t *testing.T) {
+	covers := func(prefixes []string, path string) bool {
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(path, prefix) {
+				return true
+			}
+		}
+		return false
+	}
 	base := openatAllowedPrefixes(nil)
 	required := []string{
 		"/etc/shadow",
 		"/etc/gshadow",
+		"/etc/passwd",
 		"/etc/security/opasswd",
+		"/etc/ld.so.preload",
+		"/etc/crontab",
+		"/etc/cron.d/job",
+		"/etc/rc.local",
+		"/etc/systemd/system/evil.service",
 		"/root/.ssh/id_rsa",
 		"/home/alice/.ssh/id_ed25519",
 		"/var/run/docker.sock",
 		"/run/docker.sock",
 		"/run/containerd/containerd.sock",
-		"/tmp/payload",
-		"/dev/shm/drop",
-		"/memfd:elf",
 	}
 	for _, p := range required {
-		matched := false
-		for _, prefix := range base {
-			if strings.HasPrefix(p, prefix) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		if !covers(base, p) {
 			t.Fatalf("detector path %q not covered by openatAllowedPrefixes: %v", p, base)
 		}
 	}
-
-	custom := openatAllowedPrefixes([]string{"/opt/traps/honeypot.txt"})
-	foundCustom := false
-	for _, prefix := range custom {
-		if strings.HasPrefix("/opt/traps/honeypot.txt", prefix) {
-			foundCustom = true
-			break
+	for _, p := range []string{"/etc/hosts", "/etc/ld.so.cache", "/tmp/payload", "/dev/shm/drop", "/memfd:elf"} {
+		if covers(base, p) {
+			t.Fatalf("path %q unexpectedly covered by base openatAllowedPrefixes: %v", p, base)
 		}
 	}
-	if !foundCustom {
-		t.Fatalf("custom canary prefix missing from %v", custom)
+
+	customPaths := []string{"/tmp/trap", "/dev/shm/trap", "/etc/custom-canary"}
+	custom := openatAllowedPrefixes(customPaths)
+	for _, p := range customPaths {
+		if !covers(custom, p) {
+			t.Fatalf("custom canary path %q missing from %v", p, custom)
+		}
 	}
 
 	many := make([]string, 0, 20)
