@@ -1170,6 +1170,23 @@ exec cp "$src" "$out"
 		return string(out), string(logData), target, err
 	}
 
+	t.Run("masked posture drop-in stops binary replacement", func(t *testing.T) {
+		hubDir := t.TempDir()
+		writeFixture(t, hubDir, payloadHub, digest(payloadHub)+"  vulnfrog-agent-linux-amd64\n")
+		mask := filepath.Join(hubDir, "posture-only.conf")
+		if err := os.Symlink("/dev/null", mask); err != nil {
+			t.Fatal(err)
+		}
+		script := renderAgentBinaryInstallScriptForSpec(agentInstallSpec{Arch: "amd64", HubBinaryBase: "https://hub.example.com", ManageSensors: true, EBPFEnabled: false})
+		out, _, target, err := runScript(t, strings.ReplaceAll(script, agentSensorsDropInDir, hubDir), hubDir, t.TempDir())
+		if err == nil || !strings.Contains(out, mask+" is masked or non-regular") {
+			t.Fatalf("expected mask rejection, got %v\n%s", err, out)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("binary installed despite mask: %v", err)
+		}
+	})
+
 	t.Run("hub-first installs hub payload", func(t *testing.T) {
 		t.Parallel()
 		hubDir := t.TempDir()
@@ -1606,6 +1623,35 @@ cat "$src" > "$dst" && chmod "$mode" "$dst"
 			if !strings.Contains(string(dropIn), want) {
 				t.Fatalf("installed drop-in missing %q:\n%s", want, dropIn)
 			}
+		}
+	})
+
+	t.Run("masked posture drop-in stops config and unit installation", func(t *testing.T) {
+		root, configDir := runInstall(t, 0, agentInstallSpec{ManageSensors: true, EBPFEnabled: true}, false)
+		dir := filepath.Join(root, agentSensorsDropInDir)
+		mask := filepath.Join(dir, "posture-only.conf")
+		if err := os.Symlink("/dev/null", mask); err != nil {
+			t.Fatal(err)
+		}
+		stage := filepath.Join(root, "stage2")
+		if err := os.Mkdir(stage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		spec := agentInstallSpec{ManageSensors: true, EBPFEnabled: false, BackupConfig: true}
+		script := strings.NewReplacer("/etc/", root+"/etc/", "/var/lib/", root+"/var/lib/").Replace(agentInstallScript(stage, spec))
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=" + filepath.Join(root, "mockbin") + ":" + enrollSSHToolBin(t, "sh", "test", "mkdir", "chmod", "rm", "cat", "flock")}
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), mask+" is masked or non-regular") {
+			t.Fatalf("expected mask rejection, got %v\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(configDir, "agent.yaml.bak")); !os.IsNotExist(err) {
+			t.Fatalf("created backup before checking mask: %v", err)
+		}
+		if dest, err := os.Readlink(mask); err != nil || dest != "/dev/null" {
+			t.Fatalf("lost mask: %q, %v", dest, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "sensors.conf")); err != nil || string(got) != renderAgentSensorsDropIn(false) {
+			t.Fatalf("sensors.conf changed: %q, %v", got, err)
 		}
 	})
 

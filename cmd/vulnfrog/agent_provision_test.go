@@ -29,30 +29,44 @@ import (
 )
 
 func TestAgentProvisionEBPFFlags(t *testing.T) {
-	for _, prefix := range []string{"", "agent-"} {
-		enable, disable := "--"+prefix+"enable-ebpf", "--"+prefix+"disable-ebpf"
-		for _, tc := range []struct {
-			args              []string
-			enabled, conflict bool
-		}{
-			{[]string{disable}, false, false},
-			{[]string{disable + "=false"}, true, false},
-			{[]string{enable + "=false", disable}, false, false},
-			{[]string{enable, disable}, false, true},
-			{[]string{enable + "=false", disable + "=false"}, false, true},
+	h := newOnboardingHarness(t)
+	clearDeployTLSEnv(t)
+	for _, cmd := range []struct {
+		args            []string
+		prefix, on, off string
+	}{
+		{[]string{"enroll", "command", "--url", "https://hub.example.com"}, "", "--enable-ebpf", "--disable-ebpf"},
+		{[]string{"enroll", "ssh", "--url", "https://hub.example.com", "--dry-run", "root@web-1"}, "", "ebpf: true", "ebpf: false"},
+		{[]string{"setup", "--deploy", "root@web-1", "--dry-run", "--tls", "none", "--base-url", "https://hub.example.com", "--install-agent"}, "agent-", "enable-ebpf=true", "enable-ebpf=false"},
+	} {
+		enable, disable := "--"+cmd.prefix+"enable-ebpf", "--"+cmd.prefix+"disable-ebpf"
+		for _, flags := range [][]string{
+			{enable, disable}, {enable + "=false", disable + "=false"},
+			{enable + "=false", enable}, {enable, enable + "=false"},
+			{disable, disable + "=false"}, {disable + "=false", disable},
 		} {
-			fs := flag.NewFlagSet("provision", flag.ContinueOnError)
-			flags := bindAgentProvisionFlags(fs, prefix)
-			if err := fs.Parse(tc.args); err != nil {
-				t.Fatal(err)
+			args := append(cmd.args, flags...)
+			code, _, stderr := h.run(args...)
+			if code != 2 || !strings.Contains(stderr, enable+" conflicts with "+disable) {
+				t.Errorf("%v: expected conflict, got %d: %s", args, code, stderr)
 			}
-			spec, any, err := flags.buildSpec(fs)
-			if tc.conflict {
-				if err == nil || !strings.Contains(err.Error(), "conflict") {
-					t.Errorf("%v: expected conflict, got %v", tc.args, err)
-				}
-			} else if err != nil || !any || spec.EnableEBPF == nil || *spec.EnableEBPF != tc.enabled {
-				t.Errorf("%v: expected explicit enabled=%t, got %v, err %v", tc.args, tc.enabled, spec.EnableEBPF, err)
+		}
+		for _, tc := range []struct {
+			flags []string
+			want  string
+		}{
+			{[]string{disable}, cmd.off},
+			{[]string{disable + "=false"}, cmd.on},
+			{[]string{enable + "=false", disable}, cmd.off},
+			{[]string{enable, disable + "=false"}, cmd.on},
+			{[]string{disable, enable + "=false"}, cmd.off},
+			{[]string{enable, enable}, cmd.on},
+			{[]string{disable, disable}, cmd.off},
+		} {
+			args := append(cmd.args, tc.flags...)
+			code, out, stderr := h.run(args...)
+			if code != 0 || !strings.Contains(out, tc.want) {
+				t.Errorf("%v: expected %q, got %d: %s%s", args, tc.want, code, out, stderr)
 			}
 		}
 	}

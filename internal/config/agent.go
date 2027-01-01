@@ -296,6 +296,12 @@ func parseAgentConfigYAML(raw []byte) (AgentConfig, error) {
 		cfg.UpgradePubKeyConfigured = true
 		cfg.UpgradePubKey = rawPub
 	}
+	// yaml.v3 leaves a preinitialized bool unchanged on explicit null.
+	if ebpf, err := findInheritedMapEntry(node, "ebpf_enabled"); err != nil {
+		return cfg, err
+	} else if ebpf != nil && ebpf.ShortTag() == "!!null" {
+		cfg.EBPFEnabled = false
+	}
 	mergeAgentYAML(&cfg, doc.Logs, doc.Runtime)
 	expandAgentConfig(&cfg)
 	rawValue, present, err := decodeYAMLNodeString(tlsDoc.TLSMinVersion)

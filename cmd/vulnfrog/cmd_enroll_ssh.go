@@ -162,20 +162,16 @@ func renderAgentBinaryInstallScript(arch, hubBaseURL string) string {
 	return renderAgentBinaryInstallScriptWithPolicy(arch, hubBaseURL, false, "")
 }
 
-func renderAgentBinaryInstallScriptForSpec(spec agentInstallSpec) string {
-	requireVerified := spec.RequireVerified || spec.AutoUpgradeEnabled || strings.TrimSpace(spec.UpgradePubKey) != ""
-	return renderAgentBinaryInstallScriptWithPolicyAndConfigHash(spec.Arch, spec.HubBinaryBase, requireVerified, spec.UpgradePubKey, spec.ExpectedConfigSHA256)
-}
-
 const strictSumEntryAwk = `{f=$2; b=f; sub(/^\*+/,"",b); if(b==name){n++; if(NF!=2 || !(f==name || f=="*" name) || length($1)!=64 || $1 !~ /^[0-9a-fA-F]+$/) bad=1; d=tolower($1)}} END {if(bad || n!=1) exit 1; print d "  " name}`
 const strictSumCheckAwk = `{f=$2; b=f; sub(/^\*+/,"",b); if(b==name){n++; if(NF!=2 || !(f==name || f=="*" name) || length($1)!=64 || $1 !~ /^[0-9a-fA-F]+$/) bad=1}} END {exit (bad || n!=1)}`
 
 func renderAgentBinaryInstallScriptWithPolicy(arch, hubBaseURL string, requireVerified bool, upgradePubKey string) string {
-	return renderAgentBinaryInstallScriptWithPolicyAndConfigHash(arch, hubBaseURL, requireVerified, upgradePubKey, "")
+	return renderAgentBinaryInstallScriptForSpec(agentInstallSpec{Arch: arch, HubBinaryBase: hubBaseURL, RequireVerified: requireVerified, UpgradePubKey: upgradePubKey})
 }
 
-func renderAgentBinaryInstallScriptWithPolicyAndConfigHash(arch, hubBaseURL string, requireVerified bool, upgradePubKey, expectedConfigSHA string) string {
-	upgradePubKey = strings.TrimSpace(upgradePubKey)
+func renderAgentBinaryInstallScriptForSpec(spec agentInstallSpec) string {
+	upgradePubKey := strings.TrimSpace(spec.UpgradePubKey)
+	requireVerified := spec.RequireVerified || spec.AutoUpgradeEnabled || upgradePubKey != ""
 	ecdsaPin := upgradePubKey != ""
 	requireCosign := requireVerified && !ecdsaPin
 	optionalCosign := !ecdsaPin && !requireVerified
@@ -188,7 +184,7 @@ func renderAgentBinaryInstallScriptWithPolicyAndConfigHash(arch, hubBaseURL stri
 		}
 	}
 	hubBlock, hubEnd := "", ""
-	if hubBase := strings.TrimRight(strings.TrimSpace(hubBaseURL), "/"); strings.HasPrefix(strings.ToLower(hubBase), "https://") {
+	if hubBase := strings.TrimRight(strings.TrimSpace(spec.HubBinaryBase), "/"); strings.HasPrefix(strings.ToLower(hubBase), "https://") {
 		var b strings.Builder
 		fmt.Fprintf(&b, "hub_base=%s; verified=0\n", posixQuote(hubBase))
 		b.WriteString("if dl --connect-timeout 15 --max-time 30 --max-filesize 262144 \"$hub_base/agent/SHA256SUMS\" -o hub.SHA256SUMS 2>/dev/null \\\n")
@@ -303,7 +299,7 @@ fi
 }
 `
 	}
-	cfgCheck := renderAgentConfigLockGuard(expectedConfigSHA, "during binary install")
+	cfgCheck := spec.installLockGuard("during binary install")
 	lockStep := `if ! command -v flock >/dev/null 2>&1; then echo "agent install: flock is required to serialize agent binary updates" >&2; exit 1; fi
 lock_dir=/var/lib/vulnfrog-agent-upgrade
 lock_file=/var/lib/vulnfrog-agent-upgrade/upgrade.lock
@@ -335,7 +331,7 @@ __RELEASE_VERIFY__verify_sha "$asset" SHA256SUMS
 __HUB_END____LOCK_STEP__VULNFROG_AGENT_INSTALL
 `
 	return strings.NewReplacer(
-		"__ASSET__", posixQuote("vulnfrog-agent-linux-"+arch),
+		"__ASSET__", posixQuote("vulnfrog-agent-linux-"+spec.Arch),
 		"__BASE__", posixQuote(deployReleaseDownloadBase),
 		"__TARGET__", deployRemoteAgentBinary,
 		"__ECDSA_HELPER__", ecdsaHelper,
@@ -605,6 +601,19 @@ func (spec agentInstallSpec) sensorDropIn() (name, content string) {
 	return "posture-only.conf", renderAgentPostureOnlyDropIn()
 }
 
+func (spec agentInstallSpec) installLockGuard(contextLabel string) string {
+	guard := renderAgentConfigLockGuard(spec.ExpectedConfigSHA256, contextLabel)
+	if spec.ManageSensors && !spec.SkipSensors && !spec.EBPFEnabled {
+		guard += `posture=` + agentSensorsDropInDir + `/posture-only.conf
+if { [ -e "$posture" ] || [ -L "$posture" ]; } && [ ! -f "$posture" ]; then
+  echo "agent install: $posture is masked or non-regular; remove it before disabling eBPF so systemd drops CAP_BPF and CAP_PERFMON" >&2
+  exit 1
+fi
+`
+	}
+	return guard
+}
+
 func renderAgentConfigLockGuard(expectedConfigSHA, contextLabel string) string {
 	trimmed := strings.TrimSpace(expectedConfigSHA)
 	if trimmed == "" {
@@ -683,7 +692,7 @@ func agentInstallScript(stageDir string, spec agentInstallSpec) string {
 	}
 	body := strings.Join(parts, " && ")
 	if !spec.SkipConfig || !spec.SkipUnit || spec.TimerAction != timerPreserve || (spec.ManageSensors && !spec.SkipSensors) {
-		guard := renderAgentConfigLockGuard(spec.ExpectedConfigSHA256, "during host install")
+		guard := spec.installLockGuard("during host install")
 		locked := "sudo install -d -o root -g root -m 0700 " + deployRemoteAgentUpgradeStateDir +
 			" && if ! command -v flock >/dev/null 2>&1; then echo \"agent install: flock is required to serialize host updates\" >&2; exit 1; fi" +
 			" && sudo flock -x " + deployRemoteAgentUpgradeStateDir + "/upgrade.lock sh -eu -s <<'VULNFROG_AGENT_STAGE_LOCK'\n" +

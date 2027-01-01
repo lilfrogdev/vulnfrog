@@ -7,13 +7,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/lilfrogdev/vulnfrog/internal/config"
-	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lilfrogdev/vulnfrog/cmd/internal/agentflags"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 type agentProvisionFlags struct {
@@ -24,7 +26,7 @@ type agentProvisionFlags struct {
 	logPaths               opsPathFlags
 	interval, fastInterval time.Duration
 	replaceConfig          bool
-	disableEBPF            *bool
+	enableEBPF             *bool
 }
 
 func isString(s string) (string, error) { return s, nil }
@@ -66,8 +68,8 @@ func bindAgentProvisionFlags(fs *flag.FlagSet, p string) *agentProvisionFlags {
 	add := func(n string) string { f.bound = append(f.bound, p+n); return p + n }
 	sp := &f.spec
 	boolFuncFlag(fs, add("enable-logs"), "enable the logs collector", &sp.EnableLogs)
-	boolFuncFlag(fs, add("enable-ebpf"), "enable the eBPF sensor", &sp.EnableEBPF)
-	boolFuncFlag(fs, add("disable-ebpf"), "disable the eBPF sensor and remove its capabilities", &f.disableEBPF)
+	f.bound = append(f.bound, p+"enable-ebpf", p+"disable-ebpf")
+	f.enableEBPF = agentflags.BindEBPF(fs, p, nil, "enable the eBPF sensor", "disable the eBPF sensor and remove its capabilities")
 	listFlag(fs, add("canary-path"), "canary file path (repeatable or comma-separated)", &sp.CanaryPaths)
 	listFlag(fs, add("fim-path"), "FIM path (repeatable or comma-separated)", &sp.FIMPaths)
 	fs.Var(&f.logPaths, add("log-path"), "log path as auth|audit|firewall=PATH (repeatable)")
@@ -105,11 +107,8 @@ func (f *agentProvisionFlags) buildSpec(fs *flag.FlagSet) (config.AgentProvision
 	set := func(n string) bool { return visited[f.prefix+n] }
 	s := f.spec
 	s.ReplaceConfig = f.replaceConfig
-	if f.disableEBPF != nil {
-		if s.EnableEBPF != nil && *s.EnableEBPF == *f.disableEBPF {
-			return s, any, fmt.Errorf("--%senable-ebpf conflicts with --%sdisable-ebpf", f.prefix, f.prefix)
-		}
-		s.EnableEBPF = new(!*f.disableEBPF)
+	if set("enable-ebpf") || set("disable-ebpf") {
+		s.EnableEBPF = f.enableEBPF
 	}
 	if set("tag") {
 		tags, err := models.ParseTagPairs(f.tags)

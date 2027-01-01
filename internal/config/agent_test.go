@@ -238,6 +238,9 @@ func TestAgentRuntimeYAMLPrecedence(t *testing.T) {
 		{"{runtime: {enabled: false}}", false},
 		{"{ebpf_enabled: true, runtime: {enabled: false}}", false},
 		{"{ebpf_enabled: false}", false},
+		{"{ebpf_enabled: null}", false},
+		{"{ebpf_enabled: null, runtime: {enabled: true}}", true},
+		{"{ebpf_enabled: true, runtime: {enabled: null}}", true},
 		{"{ebpf_enabled: false, runtime: {interval: 20s}}", false},
 		{"{ebpf_enabled: false, runtime: {enabled: true}}", true},
 	} {

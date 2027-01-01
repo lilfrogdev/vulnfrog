@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1419,6 +1420,9 @@ func TestRunEBPFOverrides(t *testing.T) {
 		{[]string{"--disable-ebpf=false"}, false, true},
 		{[]string{"--enable-ebpf=false", "--disable-ebpf"}, true, false},
 		{[]string{"--enable-ebpf", "--disable-ebpf=false"}, false, true},
+		{[]string{"--disable-ebpf", "--enable-ebpf=false"}, true, false},
+		{[]string{"--enable-ebpf", "--enable-ebpf"}, false, true},
+		{[]string{"--disable-ebpf", "--disable-ebpf"}, true, false},
 	} {
 		fs, rv := newRunFlagSet()
 		if err := fs.Parse(tc.flags); err != nil {
@@ -1438,8 +1442,15 @@ func TestRunEBPFOverrides(t *testing.T) {
 
 func TestEBPFFlagConflicts(t *testing.T) {
 	for _, command := range []string{"run", "scan"} {
-		for _, value := range []string{"", "=false"} {
-			args := []string{command, "--enable-ebpf" + value, "--disable-ebpf" + value}
+		for _, flags := range [][]string{
+			{"--enable-ebpf", "--disable-ebpf"},
+			{"--enable-ebpf=false", "--disable-ebpf=false"},
+			{"--enable-ebpf=false", "--enable-ebpf"},
+			{"--enable-ebpf", "--enable-ebpf=false"},
+			{"--disable-ebpf", "--disable-ebpf=false"},
+			{"--disable-ebpf=false", "--disable-ebpf"},
+		} {
+			args := append([]string{command}, flags...)
 			code, _, stderr := captureCLIOutput(t, func() int { return runCLI(args) })
 			if code != 2 || !strings.Contains(stderr, "--enable-ebpf conflicts with --disable-ebpf") {
 				t.Errorf("%v: code %d, stderr %q", args, code, stderr)
@@ -1448,14 +1459,14 @@ func TestEBPFFlagConflicts(t *testing.T) {
 	}
 }
 
-func stubUnavailableSensor(t *testing.T, startErr error) {
+func stubUnavailableSensor(t *testing.T, startErr error, wantStarts int) {
 	t.Helper()
 	start, collect := startRuntimeSensorFn, collectAllFn
 	var starts int
 	t.Cleanup(func() {
 		startRuntimeSensorFn, collectAllFn = start, collect
-		if starts != 1 {
-			t.Errorf("sensor started %d times, want once", starts)
+		if starts != wantStarts {
+			t.Errorf("sensor started %d times, want %d", starts, wantStarts)
 		}
 	})
 	startRuntimeSensorFn = func(*ebpf.Sensor, context.Context) error {
@@ -1468,18 +1479,19 @@ func stubUnavailableSensor(t *testing.T, startErr error) {
 }
 
 func TestScanEBPFRequiresExplicitEnable(t *testing.T) {
-	stubUnavailableSensor(t, nil)
+	stubUnavailableSensor(t, nil, 3)
 	cfg := filepath.Join(t.TempDir(), "agent.yaml")
 	if err := os.WriteFile(cfg, []byte("runtime: {enabled: true}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, flag := range []string{"", "--disable-ebpf", "--enable-ebpf=false", "--disable-ebpf=false", "--enable-ebpf"} {
-		enabled := flag == "--enable-ebpf"
+	for _, flags := range [][]string{
+		nil, {"--disable-ebpf"}, {"--enable-ebpf=false"}, {"--disable-ebpf=false"}, {"--enable-ebpf"},
+		{"--enable-ebpf", "--disable-ebpf=false"}, {"--disable-ebpf", "--enable-ebpf=false"},
+		{"--enable-ebpf", "--enable-ebpf"}, {"--disable-ebpf", "--disable-ebpf"},
+	} {
+		enabled := slices.Contains(flags, "--enable-ebpf")
 		t.Setenv("VULNFROG_ENABLE_EBPF", strconv.FormatBool(!enabled))
-		args := []string{"scan", "--config", cfg, "--json"}
-		if flag != "" {
-			args = append(args, flag)
-		}
+		args := append([]string{"scan", "--config", cfg, "--json"}, flags...)
 		code, stdout, stderr := captureCLIOutput(t, func() int { return runCLI(args) })
 		var facts models.SnapshotFacts
 		if err := json.Unmarshal([]byte(stdout), &facts); err != nil || code != 0 || facts.Host.Hostname != "posture-host" {
@@ -1496,7 +1508,7 @@ func TestScanEBPFRequiresExplicitEnable(t *testing.T) {
 }
 
 func TestRunDaemonEBPFUnavailableContinuesSnapshots(t *testing.T) {
-	stubUnavailableSensor(t, errors.New("sensor start failed"))
+	stubUnavailableSensor(t, errors.New("sensor start failed"), 1)
 	var logs bytes.Buffer
 	orig := log.Writer()
 	log.SetOutput(&logs)

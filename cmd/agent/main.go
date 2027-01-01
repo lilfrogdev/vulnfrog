@@ -27,6 +27,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/lilfrogdev/vulnfrog/cmd/internal/agentflags"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
@@ -466,7 +467,7 @@ func cmdEnroll(args []string) int {
 type scanFlagValues struct {
 	configPath, server, token, enroll, dockerSocket, podmanSocket, nodeName, hostRoot, stateFile, tlsMinVersion *string
 	jsonOut, submit, enrollStdin, nodePosture, useDefaultTLSPaths, enableEBPF, retainArgs, processExeInspection *bool
-	containerPreloadCheck, disableEBPF                                                                          *bool
+	containerPreloadCheck                                                                                       *bool
 	tlsPaths, tlsEndpoints, fimPaths, canaryPaths                                                               stringList
 	tags                                                                                                        tagFlags
 }
@@ -489,8 +490,7 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	sv.hostRoot = fs.String("host-root", "", "host root filesystem for node-posture evidence")
 	sv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	sv.tlsMinVersion = fs.String("tls-min-version", "", "minimum TLS version for server connections (1.2 or 1.3)")
-	sv.enableEBPF = fs.Bool("enable-ebpf", false, "enable the Linux CO-RE eBPF runtime sensor for this scan")
-	sv.disableEBPF = fs.Bool("disable-ebpf", false, "collect posture only without starting eBPF")
+	sv.enableEBPF = agentflags.BindEBPF(fs, "", new(false), "enable the Linux CO-RE eBPF runtime sensor for this scan", "collect posture only without starting eBPF")
 	sv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
 	sv.processExeInspection = fs.Bool("process-exe-inspection", false, "inspect Linux process executables via /proc (opt-in)")
 	sv.containerPreloadCheck = fs.Bool("container-preload-check", false, "check container /etc/ld.so.preload via runtime socket archive API (opt-in)")
@@ -531,13 +531,6 @@ func applyTLSFlags(cfg *config.AgentConfig, set map[string]bool, tlsPaths, tlsEn
 	}
 }
 
-func validateEBPFFlags(set map[string]bool, enable, disable bool) error {
-	if set["enable-ebpf"] && set["disable-ebpf"] && enable == disable {
-		return errors.New("--enable-ebpf conflicts with --disable-ebpf")
-	}
-	return nil
-}
-
 func cmdScan(args []string) int {
 	fs, sv := newScanFlagSet()
 	if err := fs.Parse(args); err != nil {
@@ -547,10 +540,6 @@ func cmdScan(args []string) int {
 		return 2
 	}
 	set := setFlags(fs)
-	if err := validateEBPFFlags(set, *sv.enableEBPF, *sv.disableEBPF); err != nil {
-		fmt.Fprintf(os.Stderr, "scan: %v\n", err)
-		return 2
-	}
 	tlsMinOverride := ""
 	if set["tls-min-version"] {
 		normalized, _, err := netutil.ParseExplicitTLSMinVersion(*sv.tlsMinVersion)
@@ -791,7 +780,7 @@ func cmdRun(args []string) int {
 type runFlagValues struct {
 	configPath, server, token, enroll, stateFile, tlsMinVersion, dockerSocket, podmanSocket, nodeName, hostRoot, logCursor *string
 	enrollStdin, nodePosture, useDefaultTLSPaths, journaldFallback, enableLogs, enableEBPF, retainArgs                     *bool
-	processExeInspection, containerPreloadCheck, disableEBPF                                                               *bool
+	processExeInspection, containerPreloadCheck                                                                            *bool
 	interval, fastInterval, inventoryInterval, heartbeat, logsInterval, runtimeInterval                                    *time.Duration
 	tlsPaths, tlsEndpoints, fimPaths, canaryPaths                                                                          stringList
 	logPaths                                                                                                               logPathFlags
@@ -828,8 +817,7 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.logMaxEvents = fs.Int("log-max-events", config.DefaultLogMaxEvents, "max security log events per collection cycle (1..500)")
 	rv.useDefaultTLSPaths = fs.Bool("use-default-tls-paths", true, "scan default TLS certificate globs when --tls-paths is unset")
 	fs.Var(&rv.logPaths, "log-path", "security log path as auth|audit|firewall=/absolute/path (repeatable)")
-	rv.enableEBPF = fs.Bool("enable-ebpf", true, "enable the Linux CO-RE eBPF runtime sensor")
-	rv.disableEBPF = fs.Bool("disable-ebpf", false, "disable the eBPF runtime sensor")
+	rv.enableEBPF = agentflags.BindEBPF(fs, "", new(true), "enable the Linux CO-RE eBPF runtime sensor", "disable the eBPF runtime sensor")
 	rv.runtimeInterval = fs.Duration("runtime-interval", 30*time.Second, "runtime event shipping interval")
 	rv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
 	rv.processExeInspection = fs.Bool("process-exe-inspection", false, "inspect Linux process executables via /proc (opt-in)")
@@ -882,9 +870,8 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	assignFlag(set, "journald-fallback", &cfg.JournaldFallback, rv.journaldFallback)
 	assignFlag(set, "log-max-bytes", &cfg.LogMaxBytes, rv.logMaxBytes)
 	assignFlag(set, "log-max-events", &cfg.LogMaxEvents, rv.logMaxEvents)
-	assignFlag(set, "enable-ebpf", &cfg.EBPFEnabled, rv.enableEBPF)
-	if set["disable-ebpf"] {
-		cfg.EBPFEnabled = !*rv.disableEBPF
+	if set["enable-ebpf"] || set["disable-ebpf"] {
+		cfg.EBPFEnabled = *rv.enableEBPF
 	}
 	assignFlag(set, "runtime-interval", &cfg.RuntimeInterval, rv.runtimeInterval)
 	assignFlag(set, "retain-process-args", &cfg.RetainProcessArgs, rv.retainArgs)
@@ -915,9 +902,6 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 
 func (rv *runFlagValues) validate(fs *flag.FlagSet) error {
 	set := setFlags(fs)
-	if err := validateEBPFFlags(set, *rv.enableEBPF, *rv.disableEBPF); err != nil {
-		return err
-	}
 	if (set["interval"] && *rv.interval <= 0) || (set["fast-interval"] && *rv.fastInterval <= 0) ||
 		(set["inventory-interval"] && *rv.inventoryInterval <= 0) || (set["heartbeat"] && *rv.heartbeat <= 0) ||
 		(set["logs-interval"] && *rv.logsInterval <= 0) || (set["runtime-interval"] && *rv.runtimeInterval <= 0) {

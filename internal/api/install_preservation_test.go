@@ -165,12 +165,14 @@ func TestInstallScriptEBPF(t *testing.T) {
 	if !strings.Contains(posture, "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN\nEnvironment=VULNFROG_ENABLE_EBPF=false\n") || !strings.Contains(ebpf, "CAP_BPF CAP_PERFMON") {
 		t.Fatal("unexpected systemd sensor templates")
 	}
-	install := func(t *testing.T, h *installHarness, path string, args ...string) {
+	install := func(t *testing.T, h *installHarness, path string, args ...string) string {
 		t.Helper()
 		url, ca := newPreservationAgentServer(t, []byte("#!/bin/sh\nexit 0\n"))
-		if out, err := h.run(append([]string{"--download-url", url}, args...), path, ca); err != nil {
+		out, err := h.run(append([]string{"--download-url", url}, args...), path, ca)
+		if err != nil {
 			t.Fatalf("install %v: %v\n%s", args, err, out)
 		}
+		return out
 	}
 	absent := func(t *testing.T, paths ...string) {
 		t.Helper()
@@ -253,7 +255,24 @@ func TestInstallScriptEBPF(t *testing.T) {
 			})
 		}
 	}
-	for _, name := range []string{"ebpf.conf", "sensors.conf", "posture-only.conf"} {
+	for _, flag := range []string{"--disable-ebpf", "--enable-ebpf=false"} {
+		t.Run("preserve with "+flag, func(t *testing.T) {
+			t.Parallel()
+			h := newPreservationTestHarness(t)
+			seedExistingPreservationHost(t, h)
+			const raw = preservationConfigYAML + "ebpf_enabled: true\n"
+			writePreservationFile(t, h.configFile, raw, 0o600)
+			writePreservationFile(t, h.sensorsUnit, managedSensors, 0o644)
+			out := install(t, h, "", flag)
+			if !strings.Contains(out, "preserving existing "+h.configFile+" (pass --replace-agent-config to rewrite)") {
+				t.Fatalf("missing preservation notice: %s", out)
+			}
+			assertPreservationFile(t, h.configFile, raw)
+			assertPreservationFile(t, h.sensorsUnit, managedSensors)
+			absent(t, filepath.Join(h.dropinDir, "posture-only.conf"))
+		})
+	}
+	for _, name := range []string{"ebpf.conf", "sensors.conf"} {
 		t.Run("protect "+name, func(t *testing.T) {
 			t.Parallel()
 			h := newPreservationTestHarness(t)
@@ -270,12 +289,121 @@ func TestInstallScriptEBPF(t *testing.T) {
 				t.Fatal(err)
 			}
 			install(t, h, "", "--reconfigure", "--disable-ebpf")
+			assertPreservationFile(t, filepath.Join(h.dropinDir, "posture-only.conf"), posture)
 			if target, err := os.Readlink(mask); err != nil || target != "/dev/null" {
 				t.Fatalf("lost %s mask: %q, %v", name, target, err)
 			}
 			for _, file := range []string{h.sensorsUnit, filepath.Join(h.dropinDir, "ebpf.conf")} {
 				if file != mask {
 					assertPreservationFile(t, file, custom)
+				}
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, yaml string
+		flags      []string
+		wantError  bool
+	}{
+		{"fresh enabled", "", nil, false},
+		{"upgrade", "ebpf_enabled: true\n", []string{"--upgrade"}, false},
+		{"reconfigure", "ebpf_enabled: true\n", []string{"--reconfigure", "--tag", "env=prod"}, false},
+		{"disable", "ebpf_enabled: true\n", []string{"--reconfigure", "--disable-ebpf"}, true},
+		{"fresh disable", "", []string{"--disable-ebpf"}, true},
+		{"upgrade disabled", "runtime: {enabled: false}\n", []string{"--upgrade"}, true},
+	} {
+		t.Run("masked posture "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newPreservationTestHarness(t)
+			var oldBinary []byte
+			if tc.yaml != "" {
+				oldBinary = seedExistingPreservationHost(t, h)
+				writePreservationFile(t, h.configFile, tc.yaml, 0o600)
+				writePreservationFile(t, h.sensorsUnit, managedSensors, 0o644)
+			} else {
+				h.precreateToken()
+				if err := os.MkdirAll(h.dropinDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mask := filepath.Join(h.dropinDir, "posture-only.conf")
+			if err := os.Symlink("/dev/null", mask); err != nil {
+				t.Fatal(err)
+			}
+			url, ca := newPreservationAgentServer(t, []byte("#!/bin/sh\nexit 0\n"))
+			out, err := h.run(append([]string{"--download-url", url}, tc.flags...), "", ca)
+			if target, err := os.Readlink(mask); err != nil || target != "/dev/null" {
+				t.Fatalf("lost posture-only.conf mask: %q, %v", target, err)
+			}
+			if !tc.wantError {
+				if err != nil || !strings.Contains(mustReadFile(t, h.configFile), "ebpf_enabled: true") {
+					t.Fatalf("install %v: %v\n%s", tc.flags, err, out)
+				}
+				assertPreservationFile(t, h.sensorsUnit, managedSensors)
+				return
+			}
+			if err == nil || !strings.Contains(out, mask+" is masked or non-regular") {
+				t.Fatalf("expected rejection before install, got %v\n%s", err, out)
+			}
+			absent(t, h.configFile+".bak")
+			if tc.yaml == "" {
+				absent(t, h.configFile, h.unitPath, h.sensorsUnit, h.binPath)
+				return
+			}
+			assertPreservationFile(t, h.binPath, string(oldBinary))
+			assertPreservationFile(t, h.configFile, tc.yaml)
+			assertPreservationFile(t, h.unitPath, preservationUnit)
+			assertPreservationFile(t, h.sensorsUnit, managedSensors)
+		})
+	}
+}
+
+func TestInstallScriptEBPFYAMLParity(t *testing.T) {
+	t.Parallel()
+	for _, path := range preservationPaths {
+		t.Run(path.name, func(t *testing.T) {
+			t.Parallel()
+			h := newInstallHarness(t)
+			if path.name == "system" {
+				if err := exec.Command("python3", "-c", "import yaml").Run(); err != nil {
+					t.Skip("Python sensor detection requires PyYAML")
+				}
+			}
+			script, _, ok := strings.Cut(mustReadFile(t, h.scriptPath), "SERVER_URL=$DEFAULT_SERVER_URL")
+			if !ok {
+				t.Fatal("missing installer entry point")
+			}
+			writeTestExec(t, h.scriptPath, script+"detect_existing_sensors \"$CONFIG_FILE\"\n")
+			bit := map[bool]int{false: 0, true: 1}
+			check := func(raw string) {
+				t.Helper()
+				cfg, parseErr := config.ParseAgentConfigBytes([]byte(raw))
+				writePreservationFile(t, h.configFile, raw, 0o600)
+				out, err := h.run(nil, path.path(h), "")
+				if parseErr != nil {
+					if err == nil {
+						t.Errorf("%q: detector returned %q despite parse error %v", raw, out, parseErr)
+					}
+					return
+				}
+				want := fmt.Sprintf("ebpf=%d logs=%d\n", bit[cfg.EBPFEnabled], bit[cfg.LogsEnabled])
+				if err != nil || out != want {
+					t.Errorf("%q: got %q, %v, want %q", raw, out, err, want)
+				}
+			}
+			values := strings.Fields("true True TRUE false False FALSE null Null NULL ~")
+			values = append(values, "")
+			for _, v := range strings.Fields("y Y yes Yes YES on On ON n N no No NO off Off OFF") {
+				values = append(values, v, "'"+v+"'", `"`+v+`"`)
+			}
+			for _, v := range values {
+				check("ebpf_enabled: " + v + "\nlogs_enabled: " + v + "\n")
+				check("agent: {ebpf_enabled: false, logs_enabled: true, runtime: {enabled: " + v + "}, logs: {enabled: " + v + "}}\n")
+				check("runtime:\n  enabled: " + v + "\nlogs:\n  enabled: " + v + "\n")
+			}
+			for _, v := range []string{"maybe", "123", "0", "1", "tRuE", "oFf", "nUll", `"false"`, `"true"`, "'null'", `""`} {
+				for _, key := range []string{"ebpf_enabled", "logs_enabled", "runtime:\n  enabled", "logs:\n  enabled"} {
+					check(key + ": " + v + "\n")
 				}
 			}
 		})
