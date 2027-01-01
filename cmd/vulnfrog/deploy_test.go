@@ -440,6 +440,9 @@ func TestDeployTLSMinVersionYAMLAndHealthClient(t *testing.T) {
 		if agentDoc.TLSMinVersion != "1.2" {
 			t.Fatalf("agent tls_min_version = %q, want 1.2", agentDoc.TLSMinVersion)
 		}
+		if !agentDoc.EBPFEnabled {
+			t.Fatalf("deploy did not enable eBPF by default:\n%s", agentYAML)
+		}
 
 		opts.TLSMinVersion = "1.3"
 		opts.AgentTLSMinVersion = "1.2"
@@ -1624,12 +1627,15 @@ func TestDeployVpsWebFullFlow(t *testing.T) {
 		}
 
 		agentYAML := string(runner.scpFiles["agent.yaml"])
-		for _, want := range []string{"server_url: https://frog.example.com", "interval: 5m", "inventory_interval: 60m", "logs_enabled: false", "ebpf_enabled: false", "retain_process_args: false"} {
+		for _, want := range []string{"server_url: https://frog.example.com", "interval: 5m", "inventory_interval: 60m", "logs_enabled: false", "ebpf_enabled: true", "retain_process_args: false"} {
 			if !strings.Contains(agentYAML, want) {
 				t.Fatalf("agent.yaml missing %q:\n%s", want, agentYAML)
 			}
 		}
 		agentUnit := string(runner.scpFiles["vulnfrog-agent.service"])
+		requireContains(t, agentUnit, "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON\nAmbientCapabilities=\n")
+		requireNotContains(t, agentUnit, "CAP_SYS_ADMIN")
+		requireNotContains(t, agentUnit, "CAP_SYS_PTRACE")
 		if !strings.Contains(agentUnit, "ExecStart=/usr/local/bin/vulnfrog-agent run --config /etc/vulnfrog/agent.yaml --state-file /var/lib/vulnfrog-agent/agent.token") {
 			t.Fatalf("agent unit ExecStart unexpected:\n%s", agentUnit)
 		}
@@ -4553,6 +4559,8 @@ func TestSystemdUnitParityWithCheckedInFiles(t *testing.T) {
 	}{
 		{"server", filepath.Join("..", "..", "deploy", "systemd", "vulnfrog-server.service"), remoteSystemdUnit()},
 		{"agent", filepath.Join("..", "..", "deploy", "systemd", "vulnfrog-agent.service"), renderDeployAgentServiceUnit()},
+		{"packaged agent", filepath.Join("..", "..", "packaging", "nfpm", "vulnfrog-agent.service"), strings.Replace(renderDeployAgentServiceUnit(), "/usr/local/bin/", "/usr/bin/", 1)},
+		{"agent posture only", filepath.Join("..", "..", "deploy", "systemd", "vulnfrog-agent-posture-only.conf"), renderAgentPostureOnlyDropIn()},
 		{"agent upgrade service", filepath.Join("..", "..", "deploy", "systemd", "vulnfrog-agent-upgrade.service"), renderAgentUpgradeServiceUnit()},
 		{"agent upgrade timer", filepath.Join("..", "..", "deploy", "systemd", "vulnfrog-agent-upgrade.timer"), renderAgentUpgradeTimerUnit()},
 	}

@@ -3967,6 +3967,24 @@ func TestEnrollCommandGeneration(t *testing.T) {
 	requireCode(t, code, 0)
 	requireContains(t, out, httpCurl)
 	requireContains(t, out, "sudo sh -s -- --pair --workspace 'ws_team'")
+	requireContains(t, out, "--enable-ebpf")
+	requireNotContains(t, out, "--disable-ebpf")
+	for _, flag := range []string{"--disable-ebpf", "--enable-ebpf=false"} {
+		code, out, _ := h.run(append([]string{"enroll", "command", flag}, base...)...)
+		requireCode(t, code, 0)
+		requireContains(t, out, "sudo sh -s -- --pair --workspace 'ws_default'")
+		requireNotContains(t, out, "--enable-ebpf")
+		requireContains(t, out, "--disable-ebpf")
+	}
+	code, out, _ = h.run(append([]string{"enroll", "command", "--disable-ebpf=false"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "--enable-ebpf")
+	requireNotContains(t, out, "--disable-ebpf")
+	for _, value := range []string{"", "=false"} {
+		code, _, stderr := h.run(append([]string{"enroll", "command", "--token", "--enable-ebpf" + value, "--disable-ebpf" + value}, base...)...)
+		requireCode(t, code, 2)
+		requireContains(t, stderr, "conflict")
+	}
 	if got := len(hub.requestsFor("/api/v1/enrollment-tokens")); got != 0 {
 		t.Fatalf("enroll command minted %d tokens, want 0", got)
 	}
@@ -3982,14 +4000,19 @@ func TestEnrollCommandGeneration(t *testing.T) {
 	// Regression: --token must never emit --pair, with or without extra flags.
 	code, out, _ = h.run(append([]string{"enroll", "command", "--token"}, base...)...)
 	requireCode(t, code, 0)
-	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && "+httpCurl+" | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh\n")
+	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && "+httpCurl+" | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --enable-ebpf\n")
 	requireNotContains(t, out, "--pair")
-	requireNotContains(t, out, "-s --")
+
+	code, out, _ = h.run(append([]string{"enroll", "command", "--token", "--disable-ebpf"}, base...)...)
+	requireCode(t, code, 0)
+	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && "+httpCurl+" | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --disable-ebpf\n")
+	requireNotContains(t, out, "--enable-ebpf")
+	requireNotContains(t, out, "--pair")
 
 	code, out, _ = h.run(append([]string{"enroll", "command", "--token", "--label", "edge", "--ttl", "1h",
 		"--tag", "env=prod"}, base...)...)
 	requireCode(t, code, 0)
-	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && "+httpCurl+" | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --tag 'env=prod'")
+	requireContains(t, out, "export VULNFROG_ENROLL_TOKEN='vfe_secret_raw_token' && "+httpCurl+" | sudo --preserve-env=VULNFROG_ENROLL_TOKEN sh -s -- --enable-ebpf --tag 'env=prod'")
 	requireNotContains(t, out, "--pair")
 	var tokenBody struct {
 		Label      string `json:"label"`

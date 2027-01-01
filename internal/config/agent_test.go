@@ -147,8 +147,8 @@ func TestLoadAgentConfigLogsEnvDisable(t *testing.T) {
 
 func TestAgentRuntimeDefaults(t *testing.T) {
 	cfg := DefaultAgentConfig()
-	if cfg.EBPFEnabled {
-		t.Error("EBPFEnabled = true, want opt-in default false")
+	if !cfg.EBPFEnabled || cfg.EBPFExtendedProbes {
+		t.Errorf("eBPF enabled/extended = %t/%t, want true/false", cfg.EBPFEnabled, cfg.EBPFExtendedProbes)
 	}
 	if cfg.RuntimeInterval != 30*time.Second {
 		t.Errorf("RuntimeInterval = %s, want 30s", cfg.RuntimeInterval)
@@ -229,15 +229,53 @@ func TestLoadAgentConfigRuntimeEnv(t *testing.T) {
 	}
 }
 
-func TestLoadAgentConfigRuntimeEnvDisable(t *testing.T) {
-	t.Setenv("VULNFROG_ENABLE_EBPF", "false")
-
-	cfg, err := LoadAgentConfig(writeAgentYAML(t, "runtime:\n  enabled: true\n"))
-	if err != nil {
-		t.Fatal(err)
+func TestAgentRuntimeYAMLPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{"{}", true},
+		{"{runtime: {enabled: false}}", false},
+		{"{ebpf_enabled: true, runtime: {enabled: false}}", false},
+		{"{ebpf_enabled: false}", false},
+		{"{ebpf_enabled: null}", false},
+		{"{ebpf_enabled: null, runtime: {enabled: true}}", true},
+		{"{ebpf_enabled: true, runtime: {enabled: null}}", true},
+		{"{ebpf_enabled: false, runtime: {interval: 20s}}", false},
+		{"{ebpf_enabled: false, runtime: {enabled: true}}", true},
+	} {
+		for _, raw := range []string{tc.body, "agent: " + tc.body} {
+			cfg, err := ParseAgentConfigBytes([]byte(raw))
+			if err != nil || cfg.EBPFEnabled != tc.want {
+				t.Errorf("%s: enabled = %t, want %t, err = %v", raw, cfg.EBPFEnabled, tc.want, err)
+			}
+		}
 	}
-	if cfg.EBPFEnabled {
-		t.Error("EBPFEnabled = true, want env override false")
+}
+
+func TestLoadAgentConfigRuntimeEnvOverride(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"false", false}, {"0", false}, {"no", false}, {" NO ", false},
+		{"true", true}, {"1", true}, {" YeS ", true},
+	} {
+		t.Setenv("VULNFROG_ENABLE_EBPF", tc.raw)
+		body := "runtime: {enabled: true}"
+		if tc.want {
+			body = "runtime: {enabled: false}"
+		}
+		cfg, err := LoadAgentConfigFromBytesWithEnv([]byte(body))
+		if err != nil || cfg.EBPFEnabled != tc.want {
+			t.Errorf("%q: enabled = %t, want %t, err = %v", tc.raw, cfg.EBPFEnabled, tc.want, err)
+		}
+	}
+	for _, raw := range []string{"maybe", "2", "on"} {
+		t.Setenv("VULNFROG_ENABLE_EBPF", raw)
+		if _, err := LoadAgentConfig(""); err == nil || !strings.Contains(err.Error(), "VULNFROG_ENABLE_EBPF") {
+			t.Fatalf("invalid eBPF override %q: %v", raw, err)
+		}
 	}
 }
 

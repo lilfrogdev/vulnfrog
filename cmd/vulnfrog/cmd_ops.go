@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/lilfrogdev/vulnfrog/cmd/internal/agentflags"
 	"github.com/lilfrogdev/vulnfrog/internal/compliance"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
@@ -616,7 +617,7 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 	ttl := p.fs.String("ttl", "15m", "token lifetime (e.g. 15m, 1h, 24h, 7d; max 168h)")
 	status := p.fs.String("status", "pending", "pairing status filter (pending, approved, rejected, consumed, all)")
 	enableLogs := p.fs.Bool("enable-logs", false, "enable the logs collector in the generated command")
-	enableEBPF := p.fs.Bool("enable-ebpf", false, "enable the eBPF sensor in the generated command")
+	enableEBPF := agentflags.BindEBPF(p.fs, "", new(true), "enable the eBPF sensor in the generated command", "disable the eBPF sensor in the generated command")
 	useToken := p.fs.Bool("token", false, "mint a one-time enrollment token for the generated command")
 	wait := p.fs.Bool("wait", false, "with approve, wait up to 20s for the host's first snapshot and print risk brief")
 	var canaryPaths, fimPaths opsPathFlags
@@ -651,7 +652,7 @@ func (a *cliApp) cmdEnroll(args []string, g globalFlags) int {
 		return usage()
 	}
 
-	ttlExplicit := false
+	var ttlExplicit bool
 	p.fs.Visit(func(f *flag.Flag) {
 		if f.Name == "ttl" {
 			ttlExplicit = true
@@ -1390,6 +1391,8 @@ func opsEnrollSetupParts(pairMode, enableLogs, enableEBPF bool, workspaceID stri
 	}
 	if enableEBPF {
 		parts = append(parts, "--enable-ebpf")
+	} else {
+		parts = append(parts, "--disable-ebpf")
 	}
 	for _, path := range canaryPaths {
 		parts = append(parts, "--canary-path", opsShellQuote(path))

@@ -3,5 +3,7 @@ server:
   tls:
     existingSecret: vulnfrog-server-tls
 agent:
+  ebpf:
+    enabled: false
   credentials:
     nodeTokenPath: /var/lib/vulnfrog/agent.token

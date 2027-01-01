@@ -6,7 +6,7 @@ Helm chart for the Vulnfrog server and the restricted node-posture agent.
 - Application version: `0.22.0`
 - Server: single-replica StatefulSet with persistent SQLite and Parquet log storage
 - Agent: Linux DaemonSet with per-node host credentials, no host namespaces, no
-  privileged containers, no shared enrollment secret, and an opt-in eBPF profile
+  privileged containers, no shared enrollment secret, and eBPF enabled by default
 
 See [docs/distribution/helm.md](../../../docs/distribution/helm.md) for the fuller
 operational guide. This README is the chart-local reference.
@@ -47,9 +47,10 @@ deploy/helm/vulnfrog/
 - A storage class for the server PVC that provides reliable POSIX file locking and
   `fsync` on a single node (for example local SSD or a block-backed CSI volume).
   **Do not use NFS, SMB, EFS, CephFS, or any `ReadWriteMany` filesystem for SQLite.**
-- Linux nodes for the agent. The opt-in eBPF profile additionally requires kernel
-  BTF (`/sys/kernel/btf/vmlinux`), tracefs (`/sys/kernel/tracing`), and a seccomp
-  profile installed on every node.
+- Linux nodes for the agent. The default eBPF profile mounts kernel BTF
+  (`/sys/kernel/btf/vmlinux`) and tracefs (`/sys/kernel/tracing`) read-only.
+  Use `--set agent.ebpf.enabled=false` if these paths are missing or cluster
+  policy disallows the `BPF` and `PERFMON` capabilities.
 - Secrets created out of band. The chart never renders `Secret` objects and never
   mounts a shared enrollment secret into agents.
 
@@ -159,8 +160,8 @@ Service, and add the proxy/operator sources to `networkPolicy.extraServerIngress
 | `agent.interval` | `5m` | Agent scan interval. |
 | `agent.inventoryInterval` | `60m` | Full inventory interval. |
 | `agent.logs.enabled` | `false` | Must stay `false`; the schema rejects `true`. |
-| `agent.ebpf.enabled` | `false` | Enables the opt-in eBPF runtime profile. |
-| `agent.ebpf.seccompProfile.type` | `Localhost` | `Localhost` or `RuntimeDefault`; `Unconfined` is rejected. |
+| `agent.ebpf.enabled` | `true` | Set to `false` for posture only, with no added capabilities or kernel mounts. |
+| `agent.ebpf.seccompProfile.type` | `RuntimeDefault` | Supports `RuntimeDefault` and `Localhost`. The schema rejects `Unconfined`. |
 | `agent.ebpf.seccompProfile.localhostProfile` | `profiles/vulnfrog-ebpf.json` | Required when type is `Localhost`. |
 | `agent.podEnrichment.enabled` | `false` | Opt-in Downward API pod metadata env injection (`VULNFROG_POD_NAME`, `VULNFROG_POD_NAMESPACE` only). |
 | `agent.hostMounts.*` | os-release on, dpkg/apk off | Restricted enums: `osReleasePath` in `""`, `/etc/os-release`, `/usr/lib/os-release`; `dpkgStatusPath` in `""`, `/var/lib/dpkg/status`; `apkInstalledPath` in `""`, `/lib/apk/db/installed`. |
@@ -474,23 +475,24 @@ node and provision a new token; do not restore the old one.
 
 ## Restricted node-posture limitations
 
-The default profile is intentionally minimal:
+Both agent profiles enforce these restrictions.
 
 - `automountServiceAccountToken: false`, `hostPID: false`, `hostNetwork: false`,
   `hostIPC: false`.
 - Non-root UID/GID `65532`, read-only root filesystem, `allowPrivilegeEscalation:
-  false`, `privileged: false`, all capabilities dropped, `RuntimeDefault` seccomp.
+  false`, and `privileged: false`. The agent drops all capabilities before adding
+  only `BPF` and `PERFMON` when eBPF is enabled.
 - No mount of `/`, `/proc`, Docker/containerd/CRI-O/Podman sockets, or any broad host
-  directory. Only narrow read-only `hostPath` file mounts are used: `/etc/os-release`
-  by default, and optionally `/var/lib/dpkg/status` and `/lib/apk/db/installed`.
+  directory. The agent reads `/etc/os-release` and optionally `/var/lib/dpkg/status`
+  and `/lib/apk/db/installed` through read-only mounts.
 - Log shipping is forced off, process arguments are not retained, and container
   runtime socket collection is disabled.
 
 Consequently, node-posture mode cannot inspect the host process table, host network
 sockets, firewall or SSH configuration, container runtime state, arbitrary file
 integrity paths, or host logs. It reports host identity plus the explicitly mounted
-OS/package metadata. If you need runtime process/network telemetry, use the opt-in
-eBPF profile, which still avoids privileged mode and host namespaces.
+OS/package metadata. An active eBPF sensor also reports runtime process and
+network events.
 
 ## Opt-in Kubernetes collector RBAC and pod enrichment
 
@@ -522,38 +524,37 @@ token, and no extra volumes. In `node-posture` mode (the chart's only supported
 `cmd/agent/main.go`), so the injected env vars do not enable runtime pod
 enrichment or extended probes.
 
-## Opt-in eBPF profile
+## eBPF runtime sensor and posture-only mode
 
-Enable the runtime sensor with:
+The chart enables eBPF with `RuntimeDefault` seccomp. It passes `--enable-ebpf`,
+adds only `BPF` and `PERFMON`, and mounts `/sys/kernel/btf/vmlinux` (`File`) and
+`/sys/kernel/tracing` (`Directory`) read-only. No local seccomp file is required.
+If the container starts but its runtime blocks `bpf(2)` or probes cannot attach,
+the agent logs a warning, reports the inactive sensor, and continues collecting
+posture data.
+
+Kubernetes can prevent the pod from starting when required host paths are
+missing or admission policies prohibit those capabilities. For posture only,
+add `--set agent.ebpf.enabled=false` to the install or upgrade command. For
+example, with the secrets from the quick start, run
 
 ```bash
 helm upgrade --install vulnfrog deploy/helm/vulnfrog \
   --namespace vulnfrog \
-  -f values.yaml \
-  -f values-ebpf.yaml
+  --set server.existingSecret=vulnfrog-server \
+  --set server.tls.existingSecret=vulnfrog-tls \
+  --set agent.ebpf.enabled=false
 ```
 
-(or `-f ci/ebpf-values.yaml` in CI). The eBPF profile keeps non-root, read-only root
-filesystem, no privilege escalation, no host namespaces, no service account token
-automount, and drops `ALL` capabilities, then adds only `BPF` and `PERFMON` (never
-`SYS_ADMIN`). It mounts `/sys/kernel/btf/vmlinux` (`type: File`) and
-`/sys/kernel/tracing` (`type: Directory`) read-only and passes `--enable-ebpf`.
-Logs remain disabled.
+This sets `ebpf_enabled: false`, adds no capabilities, and omits both kernel
+mounts. Log shipping stays disabled in either mode.
 
-Before enabling it:
-
-- Confirm every target Linux node has kernel BTF at `/sys/kernel/btf/vmlinux` and
-  tracefs at `/sys/kernel/tracing` (kernel 5.11+ generally; older kernels may work
-  with the CO-RE sensor depending on backports).
-- If `agent.ebpf.seccompProfile.type=Localhost`, install the seccomp JSON profile on
-  every node at the kubelet seccomp root, for example
-  `/var/lib/kubelet/seccomp/profiles/vulnfrog-ebpf.json`. The chart references
-  `profiles/vulnfrog-ebpf.json` relative to kubelet's seccomp root. Nodes missing the
-  profile will fail to start the agent container. `Unconfined` is rejected by the
-  schema; `RuntimeDefault` is accepted if your kernel and seccomp policy permit the
-  needed BPF syscalls.
-- Validate on a canary node pool first using `agent.nodeSelector` or
-  `agent.tolerations`.
+To use a local seccomp profile, first install the profile on every target node
+at `/var/lib/kubelet/seccomp/profiles/vulnfrog-ebpf.json` or the equivalent path
+under your kubelet seccomp root. Then set `agent.ebpf.seccompProfile.type=Localhost`
+or use `-f deploy/helm/vulnfrog/values-ebpf.yaml`. A missing local profile prevents
+container startup. The schema rejects `Unconfined`. Test changes on a canary node
+pool using `agent.nodeSelector` or `agent.tolerations`.
 
 ## NetworkPolicy and CNI caveats
 

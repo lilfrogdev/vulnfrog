@@ -227,11 +227,12 @@ func renderSpecDoc(s AgentProvisionSpec) (*yaml.Node, error) {
 	for _, kv := range [][3]string{
 		{"server_url", "!!str", d.ServerURL}, {"interval", "!!str", FormatSpecDuration(d.Interval)},
 		{"inventory_interval", "!!str", FormatSpecDuration(d.InventoryInterval)}, {"logs_enabled", "!!bool", "false"},
-		{"ebpf_enabled", "!!bool", "false"}, {"retain_process_args", "!!bool", "false"},
+		{"ebpf_enabled", "!!bool", strconv.FormatBool(d.EBPFEnabled)}, {"retain_process_args", "!!bool", "false"},
 	} {
 		upsertMapNode(root, kv[0], func(n *yaml.Node) { setScalarNode(n, kv[1], kv[2]) })
 	}
-	if err := applySpecToNode(root, s); err != nil {
+	doc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}
+	if err := applySpecToNode(doc, root, s); err != nil {
 		return nil, err
 	}
 	if s.Tags != nil && len(s.Tags) == 0 {
@@ -239,7 +240,7 @@ func renderSpecDoc(s AgentProvisionSpec) (*yaml.Node, error) {
 			return nil, err
 		}
 	}
-	return &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}, nil
+	return doc, nil
 }
 
 func MergeAgentYAML(existingYAML []byte, spec AgentProvisionSpec, opts AgentMergeOptions) ([]byte, AgentConfig, error) {
@@ -266,7 +267,7 @@ func MergeAgentYAML(existingYAML []byte, spec AgentProvisionSpec, opts AgentMerg
 	} else {
 		var root *yaml.Node
 		if doc, root, err = loadAgentYAMLDoc(existingYAML); err == nil {
-			err = applySpecToNode(root, validated)
+			err = applySpecToNode(doc, root, validated)
 		}
 	}
 	if err != nil {
@@ -357,14 +358,7 @@ func loadAgentYAMLDoc(raw []byte) (*yaml.Node, *yaml.Node, error) {
 		}
 		return nil, nil, err
 	}
-	val, idx := findMapEntry(root, "agent")
-	if idx >= 0 {
-		val, err = detachAlias(root, idx, val)
-	} else if val, err = findInheritedMapEntry(root, "agent"); err == nil && val != nil {
-		if val, err = cloneYAMLNode(val, map[*yaml.Node]bool{}, 0); err == nil && val != nil && val.Kind == yaml.MappingNode {
-			root.Content = append(root.Content, strNode("agent"), val)
-		}
-	}
+	val, err := writableMapEntry(doc, root, "agent")
 	if err != nil || val == nil {
 		return doc, root, err
 	}
@@ -372,6 +366,85 @@ func loadAgentYAMLDoc(raw []byte) (*yaml.Node, *yaml.Node, error) {
 		return nil, nil, errors.New("agent config 'agent' value must be a YAML mapping")
 	}
 	return doc, val, nil
+}
+
+func writableMapEntry(doc, root *yaml.Node, key string) (*yaml.Node, error) {
+	if val, idx := findMapEntry(root, key); idx >= 0 {
+		val, err := detachAlias(root, idx, val)
+		if err != nil || val == nil {
+			return val, err
+		}
+		if err := detachAnchoredSubtree(doc, val, false); err != nil {
+			return nil, err
+		}
+		return val, nil
+	}
+	val, err := findInheritedMapEntry(root, key)
+	if err != nil || val == nil {
+		return nil, err
+	}
+	val, err = cloneYAMLNode(val, map[*yaml.Node]bool{}, 0)
+	if err == nil && val != nil && val.Kind == yaml.MappingNode {
+		root.Content = append(root.Content, strNode(key), val)
+	}
+	return val, err
+}
+
+func collectAnchoredNodes(n *yaml.Node, recursive bool, out map[*yaml.Node]bool) {
+	if n == nil {
+		return
+	}
+	if n.Anchor != "" {
+		out[n] = true
+	}
+	if !recursive {
+		return
+	}
+	for _, child := range n.Content {
+		collectAnchoredNodes(child, true, out)
+	}
+}
+
+// detachAnchoredSubtree clones any aliases referencing anchored nodes in target before mutating or deleting target.
+func detachAnchoredSubtree(doc, target *yaml.Node, recursive bool) error {
+	if doc == nil || target == nil {
+		return nil
+	}
+	targets := map[*yaml.Node]bool{}
+	collectAnchoredNodes(target, recursive, targets)
+	if len(targets) == 0 {
+		return nil
+	}
+	var walk func(n *yaml.Node, depth int) error
+	walk = func(n *yaml.Node, depth int) error {
+		if n == nil {
+			return nil
+		}
+		if depth > 64 {
+			return errors.New("agent config YAML nesting depth exceeded")
+		}
+		for i, child := range n.Content {
+			if child != nil && child.Kind == yaml.AliasNode && targets[child.Alias] {
+				cloned, err := cloneYAMLNode(child.Alias, map[*yaml.Node]bool{}, 0)
+				if err != nil {
+					return err
+				}
+				n.Content[i] = cloned
+				continue
+			}
+			if err := walk(child, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(doc, 0); err != nil {
+		return err
+	}
+	for n := range targets {
+		n.Anchor = ""
+	}
+	return nil
 }
 
 var provisionYAMLFields = []struct{ field, section, nestedKey, flatKey string }{
@@ -386,24 +459,73 @@ var provisionYAMLFields = []struct{ field, section, nestedKey, flatKey string }{
 	{"EnableEBPF", "runtime", "enabled", "ebpf_enabled"}, {"RuntimeInterval", "runtime", "interval", "runtime_interval"}, {"CanaryPaths", "runtime", "canary_paths", "canary_paths"},
 }
 
-func applySpecToNode(r *yaml.Node, s AgentProvisionSpec) error {
+func applySpecToNode(doc, r *yaml.Node, s AgentProvisionSpec) error {
 	sections := map[string]*yaml.Node{}
-	for _, k := range []string{"logs", "runtime"} {
-		if v, i := findMapEntry(r, k); i >= 0 {
-			var err error
-			if v, err = detachAlias(r, i, v); err != nil {
-				return err
-			}
-			if v != nil && v.Kind == yaml.MappingNode {
-				sections[k] = v
-			}
+	ensureSection := func(k string) (*yaml.Node, error) {
+		if k == "" {
+			return nil, nil
 		}
+		if v, ok := sections[k]; ok {
+			return v, nil
+		}
+		v, err := writableMapEntry(doc, r, k)
+		if err != nil {
+			return nil, err
+		}
+		if v != nil && v.Kind == yaml.MappingNode {
+			sections[k] = v
+		}
+		return sections[k], nil
+	}
+	if s.EnableEBPF != nil && !*s.EnableEBPF {
+		rt, err := ensureSection("runtime")
+		if err != nil {
+			return err
+		}
+		if rt == nil {
+			if existing, idx := findMapEntry(r, "runtime"); idx >= 0 {
+				if err := detachAnchoredSubtree(doc, existing, true); err != nil {
+					return err
+				}
+			}
+			upsertMapNode(r, "runtime", func(n *yaml.Node) {
+				*n = yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+				rt = n
+			})
+			sections["runtime"] = rt
+		}
+		if err := upsertMapNodeDetached(doc, rt, "enabled", func(n *yaml.Node) { setScalarNode(n, "!!bool", "false") }); err != nil {
+			return err
+		}
+		if err := removeMapEntry(doc, r, "ebpf_enabled"); err != nil {
+			return err
+		}
+		s.EnableEBPF = nil
 	}
 	rv := reflect.ValueOf(s)
 	for _, f := range provisionYAMLFields {
 		if fv := rv.FieldByName(f.field); !fv.IsNil() {
+			var nested *yaml.Node
+			if f.section != "" && f.nestedKey != "" {
+				cand, err := findInheritedMapEntry(r, f.section)
+				if err != nil {
+					return err
+				}
+				if cand, err = resolveAlias(cand, map[*yaml.Node]bool{}); err != nil {
+					return err
+				}
+				if cand != nil && cand.Kind == yaml.MappingNode {
+					if found, err := findInheritedMapEntry(cand, f.nestedKey); err != nil {
+						return err
+					} else if found != nil {
+						if nested, err = ensureSection(f.section); err != nil {
+							return err
+						}
+					}
+				}
+			}
 			val := fv.Elem().Interface()
-			if err := setReconciled(r, sections[f.section], f.nestedKey, f.flatKey, func(node *yaml.Node) {
+			if err := setReconciled(doc, r, nested, f.nestedKey, f.flatKey, func(node *yaml.Node) {
 				switch v := val.(type) {
 				case []string:
 					setSeqNode(node, v)
@@ -568,20 +690,42 @@ func findInheritedMapEntry(m *yaml.Node, key string) (*yaml.Node, error) {
 	})
 	return found, err
 }
-func setReconciled(root, nested *yaml.Node, nestedKey, flatKey string, mutate func(*yaml.Node)) error {
+func upsertMapNodeDetached(doc, m *yaml.Node, key string, mutate func(*yaml.Node)) error {
+	if val, idx := findMapEntry(m, key); idx >= 0 {
+		if err := detachAnchoredSubtree(doc, val, true); err != nil {
+			return err
+		}
+	}
+	upsertMapNode(m, key, mutate)
+	return nil
+}
+func removeMapEntry(doc, m *yaml.Node, key string) error {
+	for {
+		val, idx := findMapEntry(m, key)
+		if idx < 0 {
+			return nil
+		}
+		if err := detachAnchoredSubtree(doc, m.Content[idx-1], true); err != nil {
+			return err
+		}
+		if err := detachAnchoredSubtree(doc, val, true); err != nil {
+			return err
+		}
+		m.Content = slices.Delete(m.Content, idx-1, idx+1)
+	}
+}
+func setReconciled(doc, root, nested *yaml.Node, nestedKey, flatKey string, mutate func(*yaml.Node)) error {
 	if nested != nil && nestedKey != "" {
 		if found, err := findInheritedMapEntry(nested, nestedKey); err != nil {
 			return err
 		} else if found != nil {
-			upsertMapNode(nested, nestedKey, mutate)
-			if _, flat := findMapEntry(root, flatKey); flat >= 0 {
-				root.Content = append(root.Content[:flat-1], root.Content[flat+1:]...)
+			if err := upsertMapNodeDetached(doc, nested, nestedKey, mutate); err != nil {
+				return err
 			}
-			return nil
+			return removeMapEntry(doc, root, flatKey)
 		}
 	}
-	upsertMapNode(root, flatKey, mutate)
-	return nil
+	return upsertMapNodeDetached(doc, root, flatKey, mutate)
 }
 func mergeTagsNode(root *yaml.Node, tags map[string]string) error {
 	node, idx := findMapEntry(root, "tags")

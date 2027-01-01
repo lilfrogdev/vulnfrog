@@ -60,8 +60,12 @@ func InstallScriptFlags(spec config.AgentProvisionSpec) ([]string, error) {
 	if v.EnableLogs != nil && *v.EnableLogs {
 		flags = append(flags, "--enable-logs")
 	}
-	if v.EnableEBPF != nil && *v.EnableEBPF {
-		flags = append(flags, "--enable-ebpf")
+	if v.EnableEBPF != nil {
+		if *v.EnableEBPF {
+			flags = append(flags, "--enable-ebpf")
+		} else {
+			flags = append(flags, "--disable-ebpf")
+		}
 	}
 	rv := reflect.ValueOf(v)
 	for _, x := range []struct{ field, flag, sep string }{
@@ -137,6 +141,8 @@ UPGRADE_TIMER=/etc/systemd/system/vulnfrog-agent-upgrade.timer
 UPGRADE_STATE_DIR=/var/lib/vulnfrog-agent-upgrade
 DROPIN_DIR=/etc/systemd/system/vulnfrog-agent.service.d
 SENSORS_UNIT=/etc/systemd/system/vulnfrog-agent.service.d/sensors.conf
+EBPF_UNIT="$DROPIN_DIR/ebpf.conf"
+POSTURE_UNIT="$DROPIN_DIR/posture-only.conf"
 NL=$(printf '\n_')
 NL=${NL%_}
 CR=$(printf '\r')
@@ -249,34 +255,27 @@ normalize_posix_path() { printf '%s' "$1" | awk '{ n = split($0, p, "/"); out = 
 detect_existing_sensors() {
     if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
         python3 -c 'import sys,yaml
+def sensor_bool(v):
+ if isinstance(v,bool): return v
+ if v in ("y","Y","yes","Yes","YES","on","On","ON"): return True
+ if v is None or v in ("n","N","no","No","NO","off","Off","OFF"): return False
+ raise ValueError("invalid sensor boolean")
+def sensor(m,flat,nested,default):
+ value=sensor_bool(m.get(flat,default))
+ section=m.get(nested)
+ if section is None or section.get("enabled") is None: return value
+ return sensor_bool(section["enabled"])
 try:
- d=yaml.safe_load(open(sys.argv[1]))
+ d=yaml.safe_load(open(sys.argv[1],encoding="utf-8-sig"))
  if d is None: d={}
- if not isinstance(d,dict): sys.exit(1)
- a=d.get("agent"); m=a if isinstance(a,dict) else d
- e=m.get("ebpf_enabled") is True; l=m.get("logs_enabled") is True
- r=m.get("runtime"); g=m.get("logs")
- if isinstance(r,dict) and r.get("enabled") is not None: e=r.get("enabled") is True
- if isinstance(g,dict) and g.get("enabled") is not None: l=g.get("enabled") is True
- print("ebpf=%d logs=%d" % (int(e),int(l)))
+ m=d.get("agent",d)
+ e=sensor(m,"ebpf_enabled","runtime",True)
+ l=sensor(m,"logs_enabled","logs",False)
+ print("ebpf=%d logs=%d" % (e,l))
 except Exception: sys.exit(1)' "$1"
         return $?
     fi
-    awk '
-    { sub(/\r$/, ""); buf = buf $0 "\n" }
-    function bv(v, q,    l) { if (q) return -1; l = tolower(v); return l == "true" ? 1 : (l == "false" ? 0 : -1) }
-    function ws(p, nl,    c) { while (p <= N) { c = substr(buf, p, 1); if (c == " " || c == "\t" || (nl && (c == "\n" || c == "\r"))) { p++; continue } if (nl && c == "#") { while (p <= N && substr(buf, p, 1) != "\n") p++; continue } break } return p }
-    function qe(p, q, ek,    c) { p++; while (p <= N) { c = substr(buf, p, 1); if (c == "\n") { bad = 1; return 0 } if (q == "\"" && c == "\\") { if (ek) { bad = 1; return 0 }; p += 2; continue } if (c == q) return p + 1; p++ } bad = 1; return 0 }
-    function rd(p, ik,    c, st, e) { c = substr(buf, p, 1); rq = 0; if (c == "\"" || c == "\047") { rq = 1; e = qe(p, c, ik); if (!e) return N + 1; rv = substr(buf, p + 1, e - p - 2); return e } st = p; while (p <= N) { c = substr(buf, p, 1); if (ik ? (c ~ /[: \t\n\r,{}\[\]#]/) : (c ~ /[ \t\n\r,#}\]]/)) break; p++ } rv = substr(buf, st, p - st); return p }
-    function child(ctx, k) { if (ctx == "root" && k == "agent") { seen_agent = 1; return "agent" } if ((ctx == "root" || ctx == "agent") && (k == "runtime" || k == "logs")) return ctx "." k; return "other" }
-    function rec(ctx, k, v, q,    b) { if (!q && v ~ /^[&*]/) { bad = 1; return }; b = bv(v, q); if (b >= 0) { S[ctx ":" k] = 1; V[ctx ":" k] = b } }
-    function skipseq(p,    d, c, e) { d = 1; p++; while (p <= N && d > 0 && !bad) { c = substr(buf, p, 1); if (c == "\"" || c == "\047") { e = qe(p, c, 0); if (!e) return N + 1; p = e; continue } if (c == "#") { while (p <= N && substr(buf, p, 1) != "\n") p++; continue } if (c == "[") d++; else if (c == "]") d--; else if (c == "{") { p = fm(p, "other"); continue } p++ } if (d != 0) bad = 1; return p }
-    function fm(p, ctx,    c, k, q, v) { p++; while (p <= N && !bad) { p = ws(p, 1); if (p > N) { bad = 1; return p } c = substr(buf, p, 1); if (c == "}") return p + 1; if (c == ",") { p++; continue } if (c == "{") { p = fm(p, "other"); continue } if (c == "[") { p = skipseq(p); continue } p = rd(p, 1); k = rv; if (!rq && k == "<<") { bad = 1; return p } p = ws(p, 1); if (substr(buf, p, 1) != ":") { while (p <= N && substr(buf, p, 1) !~ /[,}]/) p++; continue } p = ws(p + 1, 1); c = substr(buf, p, 1); if (c == "," || c == "}") continue; if (c == "{") { p = fm(p, child(ctx, k)); continue } if (c == "[") { p = skipseq(p); continue } p = rd(p, 0); q = rq; v = rv; rec(ctx, k, v, q) } if (p > N) bad = 1; return p }
-    function eol(p) { while (p <= N && substr(buf, p, 1) != "\n") p++; return p + 1 }
-    function skipblk(p, base,    ls, ind) { while (p <= N) { ls = p; ind = 0; while (p <= N && (substr(buf, p, 1) == " " || substr(buf, p, 1) == "\t")) { ind++; p++ } if (p > N) break; if (substr(buf, p, 1) == "\n") { p++; continue } if (ind <= base) return ls; p = eol(p) } return p }
-    END { N = length(buf); p = 1; bd = 1; bi[1] = -1; bs[1] = "root"
-      while (p <= N && !bad) { ind = 0; while (p <= N && (substr(buf, p, 1) == " " || substr(buf, p, 1) == "\t")) { ind++; p++ }; if (p > N) break; c = substr(buf, p, 1); if (c == "\n" || c == "#") { p = eol(p); continue }; while (bd > 1 && ind <= bi[bd]) bd--; ctx = bs[bd]; while (c == "-" && (p == N || substr(buf, p + 1, 1) ~ /[ \t\n\r]/)) { bd++; bi[bd] = ind; bs[bd] = "other"; ctx = "other"; ind++; p++; while (p <= N && (substr(buf, p, 1) == " " || substr(buf, p, 1) == "\t")) { ind++; p++ }; c = substr(buf, p, 1) }; if (p > N || c == "\n" || c == "#") { p = eol(p); continue }; if (c == "|" || c == ">") { p = skipblk(eol(p), bi[bd]); continue }; if (c == "}" || c == "]") { bad = 1; break }; if (c == "{") { p = fm(p, ctx); p = eol(p); continue }; if (c == "[") { p = skipseq(p); p = eol(p); continue }; p = rd(p, 1); k = rv; if (!rq && k == "<<") { bad = 1; break }; p = ws(p, 0); if (substr(buf, p, 1) != ":") { p = eol(p); continue }; p = ws(p + 1, 0); c = substr(buf, p, 1); if (c == "\n" || c == "#" || c == "") { bd++; bi[bd] = ind; bs[bd] = child(ctx, k); p = eol(p); continue }; if (c == "|" || c == ">") { p = skipblk(eol(p), ind); continue }; if (c == "{") { p = fm(p, child(ctx, k)); p = eol(p); continue }; if (c == "[") { p = skipseq(p); p = eol(p); continue }; p = rd(p, 0); rec(ctx, k, rv, rq); p = eol(p) }
-      if (bad) exit 1; base = seen_agent ? "agent" : "root"; e = S[base ".runtime:enabled"] ? V[base ".runtime:enabled"] : V[base ":ebpf_enabled"]; l = S[base ".logs:enabled"] ? V[base ".logs:enabled"] : V[base ":logs_enabled"]; printf "ebpf=%d logs=%d\n", (e ? 1 : 0), (l ? 1 : 0) }' "$1"
+    detect_existing_yaml_awk "$1" sensors
 }
 detect_existing_upgrade_policy() {
     if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
@@ -329,15 +328,34 @@ try:
 except Exception: sys.exit(1)' "$1"
         return $?
     fi
-    LC_ALL=C awk -v bom="$(printf '\357\273\277')" '
+    detect_existing_yaml_awk "$1" upgrade
+}
+detect_existing_yaml_awk() {
+    LC_ALL=C awk -v mode="$2" -v bom="$(printf '\357\273\277')" '
     { if (NR == 1 && bom != "" && substr($0, 1, length(bom)) == bom) $0 = substr($0, length(bom) + 1); sub(/\r$/, ""); buf = buf $0 "\n" }
     function eol(p) { while (p <= N && substr(buf, p, 1) != "\n") p++; return (p <= N) ? p + 1 : N + 1 }
     function skip_hspace(p,    c) { while (p <= N) { c = substr(buf, p, 1); if (c == " " || c == "\t") { p++; continue } break } return p }
     function ws(p, nl,    c) { while (p <= N) { c = substr(buf, p, 1); if (c == " " || c == "\t" || (nl && (c == "\n" || c == "\r"))) { p++; continue } if (nl && c == "#") { p = eol(p); continue } break } return p }
     function qe(p, q, ek,    c, nx) { p++; while (p <= N) { c = substr(buf, p, 1); if (c == "\n") { bad = 1; return 0 } if (q == "\"" && c == "\\") { if (ek) { bad = 1; return 0 }; if (p >= N) { bad = 1; return 0 }; nx = substr(buf, p + 1, 1); if (nx == "\"" || nx == "\\" || nx == "/" || nx == "n" || nx == "r" || nx == "t") { p += 2; continue } bad = 1; return 0 } if (c == q) return p + 1; p++ } bad = 1; return 0 }
     function unesc(v,    out, i, c, nx) { out = ""; for (i = 1; i <= length(v); i++) { c = substr(v, i, 1); if (c == "\\" && i < length(v)) { nx = substr(v, i + 1, 1); if (nx == "n") { out = out "\n"; i++; continue } if (nx == "r") { out = out "\r"; i++; continue } if (nx == "t") { out = out "\t"; i++; continue } if (nx == "\\" || nx == "\"" || nx == "/") { out = out nx; i++; continue } } out = out c } return out }
-    function expecting(ctx, k) { return (ctx == "root" || ctx == "agent") && (k == "auto_upgrade" || k == "upgrade_pubkey") }
-    function child_ctx(ctx, k) { if (ctx == "root" && k == "agent") return "agent"; return "other" }
+    function expecting(ctx, k) {
+        if (ctx == "root" || ctx == "agent") {
+            if (mode == "sensors") return k == "ebpf_enabled" || k == "logs_enabled"
+            return k == "auto_upgrade" || k == "upgrade_pubkey"
+        }
+        return mode == "sensors" && ctx ~ /^(root|agent)\.(runtime|logs)$/ && k == "enabled"
+    }
+    function child_ctx(ctx, k) {
+        if (ctx == "root" && k == "agent") return "agent"
+        if (mode == "sensors" && (ctx == "root" || ctx == "agent") && (k == "runtime" || k == "logs")) return ctx "." k
+        return "other"
+    }
+    function sensor_section(ctx) { return mode == "sensors" && ctx != "root" && ctx != "other" }
+    function yaml_null(v) { return v == "" || v ~ /^(~|null|Null|NULL)$/ }
+    function check_section_scalar(ctx, v, quoted) {
+        # Only runtime and logs may be null. The agent wrapper must always be a mapping.
+        if (sensor_section(ctx) && (ctx == "agent" || quoted || !yaml_null(v))) bad = 1
+    }
     function mark_key(mid, k,    id) {
         id = mid SUBSEP k
         if (KDUP[id]) { bad = 1; return 0 }
@@ -345,7 +363,15 @@ except Exception: sys.exit(1)' "$1"
         return 1
     }
     function record_value(ctx, k, v, quoted) {
-        if (!expecting(ctx, k)) return
+        if (!expecting(ctx, k)) { check_section_scalar(child_ctx(ctx, k), v, quoted); return }
+        if (mode == "sensors") {
+            if (!quoted && yaml_null(v)) {
+                if (k != "enabled") sensor[ctx,k] = 0
+            } else if ((!quoted && v ~ /^(true|True|TRUE)$/) || v ~ /^(y|Y|yes|Yes|YES|on|On|ON)$/) sensor[ctx,k] = 1
+            else if ((!quoted && v ~ /^(false|False|FALSE)$/) || v ~ /^(n|N|no|No|NO|off|Off|OFF)$/) sensor[ctx,k] = 0
+            else bad = 1
+            return
+        }
         if (k == "auto_upgrade") {
             if (quoted) { bad = 1; return }
             if (v == "true" || v == "True" || v == "TRUE") { SA[ctx] = 1; VA[ctx] = 1; return }
@@ -488,7 +514,7 @@ except Exception: sys.exit(1)' "$1"
             c = substr(buf, p, 1); child = child_ctx(ctx, k)
             if (c == "," || c == "}") { record_value(ctx, k, "", 0); if (c == "}") return p + 1; p++; expect_key = 1; continue }
             if (c == "{") { if (expecting(ctx, k)) { bad = 1; return p }; if (child == "agent") seen_agent = 1; p = fm(p, child); if (bad) return p; expect_key = 0; continue }
-            if (c == "[") { if (expecting(ctx, k)) { bad = 1; return p }; p = skipseq(p); if (bad) return p; expect_key = 0; continue }
+            if (c == "[") { if (expecting(ctx, k) || sensor_section(child)) { bad = 1; return p }; p = skipseq(p); if (bad) return p; expect_key = 0; continue }
             if (c == "|" || c == ">") { bad = 1; return p }
             if (c == "\"" || c == "\047") { e = qe(p, c, 0); if (!e) return N + 1; v = substr(buf, p + 1, e - p - 2); if (c == "\"") v = unesc(v); record_value(ctx, k, v, 1); p = e; expect_key = 0; continue }
             if (c == "&" || c == "*" || c == "!" || c == "]" || c == "}") { bad = 1; return p }
@@ -537,13 +563,20 @@ except Exception: sys.exit(1)' "$1"
         }
         bad = 1; return N + 1
     }
-    function parse_block_key_value(p, ind, ctx, k,    c, c2, e, v, np) {
+    function parse_block_key_value(p, ind, ctx, k,    c, c2, e, v, np, child) {
+        child = child_ctx(ctx, k)
         p = skip_hspace(p)
         c = (p <= N) ? substr(buf, p, 1) : ""
         if (c == "\r") c = ""
         if (c == "\n") { p = p + 1; c = "" }
         else if (c == "#") { p = eol(p); c = "" }
         if (c == "") {
+            if (sensor_section(child)) {
+                np = peek_content(p)
+                if (child == "agent" && (np > N || PL_IND <= ind)) { bad = 1; return p }
+                # Check the section value here so indentless lists under unrelated keys remain valid.
+                if (np <= N && PL_IND >= ind && substr(buf, np, 2) ~ /^-[ \t\r\n]/) { bad = 1; return p }
+            }
             if (expecting(ctx, k)) {
                 if (peek_content(p) > N || PL_IND <= ind) { record_value(ctx, k, "", 0); return p }
                 c2 = substr(buf, PL_START, 1)
@@ -551,7 +584,7 @@ except Exception: sys.exit(1)' "$1"
                 if (c2 == "?" && (PL_START == N || substr(buf, PL_START + 1, 1) ~ /[ \t\n\r]/)) { bad = 1; return PL_START }
                 if (c2 == "{" || c2 == "[" || c2 == "&" || c2 == "*" || c2 == "!") { bad = 1; return PL_START }
                 if (c2 == "|" || c2 == ">") {
-                    if (k == "auto_upgrade" || c2 == ">") { bad = 1; return PL_START }
+                    if (k != "upgrade_pubkey" || c2 == ">") { bad = 1; return PL_START }
                     np = parse_block_header(PL_START); if (bad) return np
                     np = collect_block(np, ind); if (bad) return np
                     SP[ctx] = 1; VP[ctx] = BLKV; return np
@@ -567,13 +600,13 @@ except Exception: sys.exit(1)' "$1"
                 v = RV; record_value(ctx, k, v, 0); if (bad) return np
                 return ensure_no_deeper(np, ind)
             }
-            bd++; bi[bd] = ind; bs[bd] = child_ctx(ctx, k); bid[bd] = ++mseq
+            bd++; bi[bd] = ind; bs[bd] = child; bid[bd] = ++mseq
             return p
         }
-        if (expecting(ctx, k)) {
+        if (expecting(ctx, k) || (sensor_section(child) && c != "{")) {
             if (c == "&" || c == "*" || c == "!" || c == "{" || c == "[" || c == "}" || c == "]" || c == ",") { bad = 1; return p }
             if (c == "|" || c == ">") {
-                if (k == "auto_upgrade" || c == ">") { bad = 1; return p }
+                if (k != "upgrade_pubkey" || c == ">") { bad = 1; return p }
                 np = parse_block_header(p); if (bad) return np
                 np = collect_block(np, ind); if (bad) return np
                 SP[ctx] = 1; VP[ctx] = BLKV; return np
@@ -592,7 +625,7 @@ except Exception: sys.exit(1)' "$1"
         if (c == "&" || c == "*" || c == "!" || c == "}" || c == "]" || c == ",") { bad = 1; return p }
         if (c == "|" || c == ">") { np = parse_block_header(p); if (bad) return np; return collect_block(np, ind) }
         if (c == "{" || c == "[") {
-            if (c == "{") { if (child_ctx(ctx, k) == "agent") seen_agent = 1; np = fm(p, child_ctx(ctx, k)) } else np = skipseq(p)
+            if (c == "{") { if (child == "agent") seen_agent = 1; np = fm(p, child) } else np = skipseq(p)
             if (bad) return np
             np = finish_scalar_line(np); if (bad) return np
             return ensure_no_deeper(np, ind)
@@ -603,6 +636,7 @@ except Exception: sys.exit(1)' "$1"
     }
     function process_line_content(p, ind, ctx,    c, kp, e, np) {
         c = substr(buf, p, 1)
+        if (sensor_section(ctx) && (c == "[" || c == "|" || c == ">")) { bad = 1; return p }
         if (c == "{" || c == "[") {
             if (bd == 1 && ctx == "root") {
                 if (c == "[") { bad = 1; return p }
@@ -625,6 +659,11 @@ except Exception: sys.exit(1)' "$1"
         }
         if (bd == 1 && ctx == "root") { bad = 1; return p }
         if (c == "&" || c == "*" || c == "!") { bad = 1; return p }
+        if (sensor_section(ctx)) {
+            np = read_plain_scalar_block(p); if (bad) return np
+            check_section_scalar(ctx, RV, 0)
+            return ensure_no_deeper(np, bi[bd])
+        }
         if (c == "\"" || c == "\047") { e = qe(p, c, 0); if (!e) return N + 1; return finish_scalar_line(e) }
         return read_plain_scalar_block(p)
     }
@@ -665,6 +704,14 @@ except Exception: sys.exit(1)' "$1"
         }
         if (bad) exit 1
         base = seen_agent ? "agent" : "root"
+        if (mode == "sensors") {
+            e = (base, "ebpf_enabled") in sensor ? sensor[base,"ebpf_enabled"] : 1
+            l = sensor[base,"logs_enabled"]
+            if ((base ".runtime", "enabled") in sensor) e = sensor[base ".runtime","enabled"]
+            if ((base ".logs", "enabled") in sensor) l = sensor[base ".logs","enabled"]
+            printf "ebpf=%d logs=%d\n", e, l
+            exit
+        }
         a = SA[base] ? VA[base] : 0
         kind = "none"; pk = ""
         if (SP[base]) {
@@ -1162,6 +1209,61 @@ reconcile() {
     if cmp -s "$1" "$2"; then chmod "$3" "$2"; return; fi
     chmod "$3" "$1"; mv -f "$1" "$2"; CHANGED=1
 }
+dropin_present() { [ -e "$1" ] || [ -L "$1" ]; }
+posture_masked() {
+    { [ "$SYSTEMD" -eq 1 ] || [ -d /etc/systemd/system ]; } &&
+        dropin_present "$POSTURE_UNIT" && [ ! -f "$POSTURE_UNIT" ]
+}
+resolve_sensor_settings() {
+    ENABLE_EBPF=${REQUESTED_EBPF:-1}
+    if [ "$PRESERVE_CONFIG" -eq 1 ] || [ -z "$REQUESTED_EBPF" ]; then
+        if [ -f "$POSTURE_UNIT" ]; then
+            ENABLE_EBPF=0
+        elif [ "$EXISTING_CONFIG" -eq 1 ]; then
+            SENSOR_STATE=$(detect_existing_sensors "$CONFIG_FILE") || die "unable to determine existing sensor settings in $CONFIG_FILE"
+            case "$SENSOR_STATE" in ebpf=0*) ENABLE_EBPF=0 ;; *) ENABLE_EBPF=1 ;; esac
+            if [ "$PRESERVE_CONFIG" -eq 1 ]; then
+                case "$SENSOR_STATE" in *" logs=1") ENABLE_LOGS=1 ;; *) ENABLE_LOGS=0 ;; esac
+            fi
+        fi
+    fi
+    if { [ "$ENABLE_EBPF" -eq 0 ] || [ "$REQUESTED_EBPF" = 0 ]; } && posture_masked; then
+        die "$POSTURE_UNIT is masked or non-regular; remove it before disabling eBPF so systemd drops CAP_BPF and CAP_PERFMON"
+    fi
+}
+render_sensor_dropin() {
+    if [ "$1" -eq 0 ]; then
+        printf '# Optional posture-only systemd drop-in: /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf\n'
+    fi
+    printf '[Service]\nCapabilityBoundingSet=\n'
+    if [ "$1" -eq 0 ]; then
+        printf 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN\nEnvironment=VULNFROG_ENABLE_EBPF=false\n'
+    else
+        printf 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON\nEnvironment=VULNFROG_ENABLE_EBPF=true\n'
+        if [ "$2" -eq 1 ]; then printf 'Environment=VULNFROG_ENABLE_LOGS=true\n'; fi
+    fi
+}
+managed_dropin() {
+    [ ! -L "$1" ] && [ -f "$1" ] || return 1
+    case "$1" in
+        "$POSTURE_UNIT") render_sensor_dropin 0 0 | cmp -s - "$1" ;;
+        "$SENSORS_UNIT") render_sensor_dropin 1 0 | cmp -s - "$1" || render_sensor_dropin 1 1 | cmp -s - "$1" ;;
+        "$EBPF_UNIT") [ "$(sed '/^#/d' "$1")" = "$(render_sensor_dropin 1 0)" ] ;;
+    esac
+}
+remove_managed_dropin() {
+    if managed_dropin "$1"; then rm -f "$1"; CHANGED=1; fi
+}
+install_sensor_dropin() {
+    if dropin_present "$1" && ! managed_dropin "$1"; then
+        printf 'vulnfrog-install: preserving operator drop-in %s\n' "$1" >&2
+        return
+    fi
+    install -d -m 0755 "$DROPIN_DIR"
+    TMP_DROPIN=$(mktemp "$DROPIN_DIR/.sensor.XXXXXX")
+    render_sensor_dropin "$ENABLE_EBPF" "$ENABLE_LOGS" > "$TMP_DROPIN"
+    reconcile "$TMP_DROPIN" "$1" 0644
+}
 usage() {
     cat <<'EOF'
 Vulnfrog agent installer
@@ -1204,7 +1306,8 @@ Options:
   --log-cursor <path>         Log cursor file inside /var/lib/vulnfrog-agent
   --tag <key[=value]>         Host tag (repeatable; key-only sets an empty value)
   --enable-logs              Enable the logs collector
-  --enable-ebpf              Enable the eBPF sensor (adds CAP_BPF/CAP_PERFMON)
+  --enable-ebpf[=true|false]  Enable the eBPF sensor (default: true)
+  --disable-ebpf              Disable the sensor and restrict systemd capabilities
   --log-path <kind=path>      auth, audit, or firewall log path (repeatable)
   --journald-fallback[=true|false]  Fall back to journald for logs (default: true)
   --log-max-bytes <bytes>     Log batch max bytes (4096..1048576)
@@ -1237,7 +1340,7 @@ DOWNLOAD_BASE=$DEFAULT_DOWNLOAD_BASE
 ENROLL_TOKEN=${VULNFROG_ENROLL_TOKEN:-${VULNFROG_ENROLLMENT_TOKEN:-}}
 PAIR_MODE=0
 ENABLE_LOGS=0
-ENABLE_EBPF=0
+REQUESTED_EBPF=""
 FIM_BLOCK=""
 CANARY_BLOCK=""
 SHA256=""
@@ -1361,7 +1464,17 @@ while [ $# -gt 0 ]; do
             ;;
         --enroll-stdin) ENROLL_TOKEN=$(cat); shift ;;
         --enable-logs) ENABLE_LOGS=1; CONFIG_FLAGS_SET=1; shift ;;
-        --enable-ebpf) ENABLE_EBPF=1; CONFIG_FLAGS_SET=1; shift ;;
+        --enable-ebpf|--enable-ebpf=*|--disable-ebpf|--disable-ebpf=*)
+            case "$1" in
+                --enable-ebpf|--enable-ebpf=true|--disable-ebpf=false) ebpf_value=1 ;;
+                --disable-ebpf|--disable-ebpf=true|--enable-ebpf=false) ebpf_value=0 ;;
+                *) die "eBPF flags require true or false" ;;
+            esac
+            if [ -n "$REQUESTED_EBPF" ] && [ "$REQUESTED_EBPF" -ne "$ebpf_value" ]; then
+                die "--enable-ebpf conflicts with --disable-ebpf"
+            fi
+            REQUESTED_EBPF=$ebpf_value; CONFIG_FLAGS_SET=1; shift
+            ;;
         --fim-path|--canary-path|--tls-paths)
             [ $# -ge 2 ] || die "$1 requires a path"
             validate_abs_path "$1" "$2" 1
@@ -1551,7 +1664,11 @@ if [ "$UNINSTALL" -eq 1 ]; then
         systemctl stop vulnfrog-agent 2>/dev/null || true
         systemctl disable vulnfrog-agent 2>/dev/null || true
     fi
-    rm -f "$UNIT" "$SENSORS_UNIT" "$UPGRADE_UNIT" "$UPGRADE_TIMER" "$BIN" "${BIN}.prev" "${BIN}.prev.tmp" "${BIN}".tmp.*
+    remove_managed_dropin "$SENSORS_UNIT"
+    remove_managed_dropin "$EBPF_UNIT"
+    remove_managed_dropin "$POSTURE_UNIT"
+    if [ ! -L "$UNIT" ]; then rm -f "$UNIT"; fi
+    rm -f "$UPGRADE_UNIT" "$UPGRADE_TIMER" "$BIN" "${BIN}.prev" "${BIN}.prev.tmp" "${BIN}".tmp.*
     rmdir "$DROPIN_DIR" 2>/dev/null || true
     if [ "$SYSTEMD" -eq 1 ]; then systemctl daemon-reload 2>/dev/null || true; fi
     if [ "$PURGE" -eq 1 ]; then
@@ -1572,6 +1689,8 @@ fi
 EXISTING_CONFIG=0; [ -f "$CONFIG_FILE" ] && EXISTING_CONFIG=1
 EXISTING_UNIT=0; [ -f "$UNIT" ] && EXISTING_UNIT=1
 PRESERVE_CONFIG=0; if [ "$EXISTING_CONFIG" -eq 1 ] && [ "$REPLACE_CONFIG" -eq 0 ]; then PRESERVE_CONFIG=1; fi
+# Reject a blocked opt-out before creating directories or the upgrade lock. Recheck under lock.
+if posture_masked; then resolve_sensor_settings; fi
 EXISTING_AUTO_UPGRADE=0
 EXISTING_UPGRADE_PUBKEY=""
 EXISTING_UPGRADE_PUBKEY_IS_PEM=0
@@ -1692,6 +1811,7 @@ if [ -f "$CONFIG_FILE" ]; then
         die "agent upgrade policy changed concurrently during installation; rerun"
     fi
 fi
+resolve_sensor_settings
 if [ "$NEED_INSTALL" -eq 1 ]; then
     STAGE_BIN="${BIN}.tmp.$$"
     install -m 0755 "$TMP_FILE" "$STAGE_BIN"
@@ -1717,7 +1837,11 @@ else
         printf 'server_url: %s\n' "$(yaml_quote "$SERVER_URL")"
         emit_yaml "interval:" "$INTERVAL"; emit_yaml "inventory_interval:" "$INVENTORY_INTERVAL"; emit_yaml "heartbeat:" "$HEARTBEAT"; emit_yaml "tls_min_version:" "$TLS_MIN_VERSION"
         if [ "$ENABLE_LOGS" -eq 1 ]; then printf 'logs_enabled: true\n'; fi
-        if [ "$ENABLE_EBPF" -eq 1 ]; then printf 'ebpf_enabled: true\n'; fi
+        if [ "$ENABLE_EBPF" -eq 1 ]; then
+            printf 'ebpf_enabled: true\n'
+        else
+            printf 'runtime:\n  enabled: false\n'
+        fi
         emit_raw "retain_process_args:" "$RETAIN_PROCESS_ARGS"; emit_yaml "logs_interval:" "$LOGS_INTERVAL"; emit_yaml "log_cursor_file:" "$LOG_CURSOR"
         emit_raw "journald_fallback:" "$JOURNALD_FALLBACK"; emit_raw "log_max_bytes:" "$LOG_MAX_BYTES"; emit_raw "log_max_events:" "$LOG_MAX_EVENTS"
         emit_yaml "runtime_interval:" "$RUNTIME_INTERVAL"; emit_raw "use_default_tls_paths:" "$USE_DEFAULT_TLS_PATHS"
@@ -1740,7 +1864,7 @@ else
     reconcile "$TMP_CFG" "$CONFIG_FILE" 0600
 fi
 if [ "$SYSTEMD" -eq 1 ] || [ -d /etc/systemd/system ]; then
-    if [ "$EXISTING_UNIT" -eq 0 ] || [ "$REPLACE_CONFIG" -eq 1 ]; then
+    if [ ! -L "$UNIT" ] && { [ "$EXISTING_UNIT" -eq 0 ] || [ "$REPLACE_CONFIG" -eq 1 ]; }; then
         TMP_UNIT=$(mktemp "${UNIT}.XXXXXX")
         cat > "$TMP_UNIT" <<'UNIT'
 [Unit]
@@ -1748,6 +1872,7 @@ Description=Vulnfrog agent
 Documentation=https://github.com/lilfrogdev/vulnfrog
 After=network-online.target tailscaled.service
 Wants=network-online.target
+
 [Service]
 Type=simple
 User=root
@@ -1774,37 +1899,24 @@ RestrictRealtime=true
 LockPersonality=true
 RemoveIPC=true
 UMask=0077
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
 [Install]
 WantedBy=multi-user.target
 UNIT
         reconcile "$TMP_UNIT" "$UNIT" 0644
     fi
-    SENSOR_DETECT=0
-    if [ "$PRESERVE_CONFIG" -eq 1 ] && [ "$EXISTING_UNIT" -eq 0 ] && [ ! -f "$SENSORS_UNIT" ]; then
-        SENSOR_STATE=$(detect_existing_sensors "$CONFIG_FILE") || die "unable to determine existing sensor settings in $CONFIG_FILE"
-        case "$SENSOR_STATE" in ebpf=1*) SENSOR_DETECT=1; ENABLE_EBPF=1; ENABLE_LOGS=0; case "$SENSOR_STATE" in *" logs=1") ENABLE_LOGS=1 ;; esac ;; esac
-    fi
-    if [ "$PRESERVE_CONFIG" -eq 0 ] || { [ "$SENSOR_DETECT" -eq 1 ] && [ ! -f "$SENSORS_UNIT" ]; }; then
-        if [ "$ENABLE_EBPF" -eq 1 ]; then
-            install -d -m 0755 "$DROPIN_DIR"
-            TMP_DROPIN=$(mktemp "$DROPIN_DIR/.sensors.conf.XXXXXX")
-            {
-                printf '[Service]\n'
-                printf 'CapabilityBoundingSet=\n'
-                printf 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON\n'
-                printf 'Environment=VULNFROG_ENABLE_EBPF=true\n'
-                if [ "$ENABLE_LOGS" -eq 1 ]; then
-                    printf 'Environment=VULNFROG_ENABLE_LOGS=true\n'
-                fi
-            } > "$TMP_DROPIN"
-            reconcile "$TMP_DROPIN" "$SENSORS_UNIT" 0644
-        elif [ -f "$SENSORS_UNIT" ]; then
-            rm -f "$SENSORS_UNIT"
-            rmdir "$DROPIN_DIR" 2>/dev/null || true
-            CHANGED=1
+    if [ "$ENABLE_EBPF" -eq 0 ]; then
+        install_sensor_dropin "$POSTURE_UNIT"
+        remove_managed_dropin "$SENSORS_UNIT"
+        remove_managed_dropin "$EBPF_UNIT"
+    else
+        if [ "$PRESERVE_CONFIG" -eq 0 ]; then remove_managed_dropin "$POSTURE_UNIT"; fi
+        if [ ! -f "$POSTURE_UNIT" ] && ! dropin_present "$EBPF_UNIT" &&
+            { [ "$PRESERVE_CONFIG" -eq 0 ] || ! dropin_present "$SENSORS_UNIT"; }; then
+            install_sensor_dropin "$SENSORS_UNIT"
         fi
     fi
     if [ "$PRESERVE_CONFIG" -eq 0 ] && [ "$ENABLE_AUTO_UPGRADE" = "1" ]; then

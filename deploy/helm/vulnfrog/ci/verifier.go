@@ -846,13 +846,29 @@ func checkChartDir(chartDir string) []string {
 	if schema["additionalProperties"] != false {
 		errors = append(errors, "values.schema.json: top-level additionalProperties must be false")
 	}
+	server := asMap(posture["server"])
+	defaults := deepMerge(values, map[string]any{"server": map[string]any{
+		"existingSecret": server["existingSecret"],
+		"tls":            map[string]any{"existingSecret": asMap(server["tls"])["existingSecret"]},
+	}}).(map[string]any)
+	defaultEbpf := asMap(asMap(defaults["agent"])["ebpf"])
+	if defaultEbpf["enabled"] != true {
+		errors = append(errors, "values.yaml: agent.ebpf.enabled must default to true")
+	}
+	if asMap(defaultEbpf["seccompProfile"])["type"] != "RuntimeDefault" {
+		errors = append(errors, "values.yaml: agent.ebpf.seccompProfile.type must default to RuntimeDefault")
+	}
 	mergedPosture := deepMerge(values, posture).(map[string]any)
+	if asMap(asMap(mergedPosture["agent"])["ebpf"])["enabled"] != false {
+		errors = append(errors, "ci/posture-values.yaml must disable agent.ebpf.enabled")
+	}
 	mergedEbpf := deepMerge(deepMerge(values, ebpf), valuesEbpf).(map[string]any)
 	mergedEbpf["server"] = deepMerge(mergedEbpf["server"], posture["server"])
 	for _, cand := range []struct {
 		label string
 		value map[string]any
 	}{
+		{"values+required server secrets", defaults},
 		{"values+posture", mergedPosture},
 		{"values+ebpf-values+ci/ebpf-values", mergedEbpf},
 	} {

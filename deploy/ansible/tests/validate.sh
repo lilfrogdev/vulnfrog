@@ -226,7 +226,6 @@ PY
       -e "vulnfrog_agent_release_base_url=https://127.0.0.1:${PORT}"
       -e "vulnfrog_agent_ca_bundle=${TEST_ROOT}/server.crt"
       -e "vulnfrog_agent_server_url=https://vulnfrog.example.com"
-      -e "vulnfrog_agent_ebpf_enabled=${ebpf}"
       -e "vulnfrog_agent_bin_dir=${prefix}/bin"
       -e "vulnfrog_agent_config_dir=${prefix}/etc"
       -e "vulnfrog_agent_state_dir=${prefix}/state"
@@ -235,6 +234,9 @@ PY
       -e "vulnfrog_agent_owner=$(id -un)"
       -e "vulnfrog_agent_group=$(id -gn)"
     )
+    if [ "${ebpf}" != default ]; then
+      ARGS+=( -e "vulnfrog_agent_ebpf_enabled=${ebpf}" )
+    fi
   }
 
   run_playbook() {
@@ -277,17 +279,39 @@ PY
   fi
   assert_no_vulnfrog_tmpdirs "check mode"
 
-  # First real run installs the verified binary, writes config, leaves eBPF drop-in absent.
+  assert_sensor_config() {
+    local enabled="$1"
+    grep -A1 '^runtime:$' "${MAIN_PREFIX}/etc/agent.yaml" | grep -Fxq "  enabled: ${enabled}" \
+      || fail "runtime.enabled should be ${enabled}"
+    if grep -q '^ebpf_enabled:' "${MAIN_PREFIX}/etc/agent.yaml"; then
+      fail "unexpected legacy ebpf_enabled setting"
+    fi
+    if [ "${enabled}" = true ]; then
+      [ ! -e "${POSTURE}" ] || fail "stale posture-only.conf"
+    else
+      [ ! -e "${DROPIN}" ] || fail "stale ebpf.conf"
+      [ ! -e "${SENSORS}" ] || fail "stale sensors.conf"
+      [ "$(file_mode "${POSTURE}")" = "0644" ] || fail "posture-only.conf mode is not 0644"
+      grep -Fxq 'Environment=VULNFROG_ENABLE_EBPF=false' "${POSTURE}" || fail "missing eBPF opt-out"
+      [ "$(grep '^CapabilityBoundingSet=' "${POSTURE}")" = $'CapabilityBoundingSet=\nCapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN' ] \
+        || fail "incorrect posture-only capabilities"
+      if grep -Eq 'CAP_BPF|CAP_PERFMON|CAP_SYS_ADMIN' "${POSTURE}"; then
+        fail "posture-only.conf must not grant eBPF or SYS_ADMIN capabilities"
+      fi
+    fi
+  }
+
   MAIN_PREFIX="${TEST_ROOT}/main"
+  DROPIN="${MAIN_PREFIX}/systemd/vulnfrog-agent.service.d/ebpf.conf"
+  SENSORS="${MAIN_PREFIX}/systemd/vulnfrog-agent.service.d/sensors.conf"
+  POSTURE="${MAIN_PREFIX}/systemd/vulnfrog-agent.service.d/posture-only.conf"
   make_args "${MAIN_PREFIX}" false
   run_playbook "${TEST_ROOT}/run-first.log" \
     || { cat "${TEST_ROOT}/run-first.log" >&2; fail "first real run failed"; }
   [ -x "${MAIN_PREFIX}/bin/vulnfrog-agent" ] || fail "binary was not installed"
   [ "$(file_mode "${MAIN_PREFIX}/bin/vulnfrog-agent")" = "0755" ] || fail "binary mode is not 0755"
   [ "$(file_mode "${MAIN_PREFIX}/etc/agent.yaml")" = "0600" ] || fail "agent.yaml mode is not 0600"
-  if [ -e "${MAIN_PREFIX}/systemd/vulnfrog-agent.service.d/ebpf.conf" ]; then
-    fail "ebpf.conf should be absent when eBPF is disabled"
-  fi
+  assert_sensor_config false
   assert_no_vulnfrog_tmpdirs "first real run"
 
   # Second real run with identical vars must be strictly idempotent.
@@ -312,25 +336,29 @@ PY
     || { cat "${TEST_ROOT}/run-perm-idem.log" >&2; fail "post-drift rerun was not idempotent"; }
 
   # Enabling eBPF creates the drop-in with only the expected capabilities and env toggle.
-  make_args "${MAIN_PREFIX}" true
+  make_args "${MAIN_PREFIX}" default
   run_playbook "${TEST_ROOT}/run-ebpf-on.log" \
     || { cat "${TEST_ROOT}/run-ebpf-on.log" >&2; fail "eBPF-enabled run failed"; }
-  DROPIN="${MAIN_PREFIX}/systemd/vulnfrog-agent.service.d/ebpf.conf"
+  assert_sensor_config true
   [ -f "${DROPIN}" ] || fail "ebpf.conf was not created when eBPF is enabled"
   [ "$(file_mode "${DROPIN}")" = "0644" ] || fail "ebpf.conf mode is not 0644"
-  grep -Fq 'CAP_BPF CAP_PERFMON' "${DROPIN}" || fail "ebpf.conf missing CAP_BPF CAP_PERFMON"
+  grep -Fxq 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON' "${DROPIN}" || fail "incorrect eBPF capabilities"
   grep -Fq 'VULNFROG_ENABLE_EBPF=true' "${DROPIN}" || fail "ebpf.conf missing VULNFROG_ENABLE_EBPF=true"
   if grep -Eq 'CAP_SYS_ADMIN' "${DROPIN}"; then
     fail "ebpf.conf must not grant CAP_SYS_ADMIN"
   fi
+  make_args "${MAIN_PREFIX}" default
+  run_playbook "${TEST_ROOT}/run-ebpf-on-idem.log" \
+    || { cat "${TEST_ROOT}/run-ebpf-on-idem.log" >&2; fail "eBPF-enabled idempotence run failed"; }
+  grep -Eq 'changed=0[[:space:]]+unreachable=0[[:space:]]+failed=0' "${TEST_ROOT}/run-ebpf-on-idem.log" \
+    || { cat "${TEST_ROOT}/run-ebpf-on-idem.log" >&2; fail "eBPF-enabled rerun was not idempotent"; }
 
-  # Disabling eBPF again must remove the drop-in cleanly.
+  # Disabling eBPF again must remove both ebpf.conf and legacy sensors.conf cleanly.
+  printf '[Service]\nEnvironment=VULNFROG_ENABLE_EBPF=true\n' > "${SENSORS}"
   make_args "${MAIN_PREFIX}" false
   run_playbook "${TEST_ROOT}/run-ebpf-off.log" \
     || { cat "${TEST_ROOT}/run-ebpf-off.log" >&2; fail "eBPF-disable run failed"; }
-  if [ -e "${DROPIN}" ]; then
-    fail "ebpf.conf was not removed when eBPF is disabled"
-  fi
+  assert_sensor_config false
 
   # Static token must never leak through normal or --check --diff output.
   SECRET_PREFIX="${TEST_ROOT}/secret"

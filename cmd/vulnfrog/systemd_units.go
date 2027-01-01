@@ -111,7 +111,7 @@ RestrictRealtime=true
 LockPersonality=true
 RemoveIPC=true
 UMask=0077
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 

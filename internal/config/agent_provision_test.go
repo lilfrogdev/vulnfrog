@@ -340,7 +340,7 @@ func TestRenderAgentYAMLFromSpec(t *testing.T) {
 			"interval: 5m",
 			"inventory_interval: 60m",
 			"logs_enabled: false",
-			"ebpf_enabled: false",
+			"ebpf_enabled: true",
 			"retain_process_args: false",
 		} {
 			if !strings.Contains(text, want) {
@@ -888,6 +888,113 @@ agent: *agent_anchor
 	if !cfg.LogsEnabled || cfg.LogsInterval != 30*time.Second {
 		t.Errorf("cfg logs = %+v", cfg)
 	}
+}
+
+func TestAgentProvisionRuntimeOptOut(t *testing.T) {
+	spec := AgentProvisionSpec{EnableEBPF: agentTestPtr(false)}
+	out, err := RenderAgentYAMLFromSpec(spec, AgentProvisionValidationOptions{})
+	if err != nil || !strings.Contains(string(out), "runtime:\n  enabled: false") || strings.Contains(string(out), "ebpf_enabled:") {
+		t.Fatalf("fresh opt-out: %v\n%s", err, out)
+	}
+	existing := `defaults: &defaults
+  runtime: {enabled: true, interval: 20s}
+  logs: {enabled: false, interval: 15s}
+agent:
+  <<: *defaults
+  ebpf_enabled: true
+`
+	spec.EnableLogs = agentTestPtr(true)
+	out, cfg, err := MergeAgentYAML([]byte(existing), spec, AgentMergeOptions{})
+	if err != nil || cfg.EBPFEnabled || !cfg.LogsEnabled || cfg.RuntimeInterval != 20*time.Second || cfg.LogsInterval != 15*time.Second || strings.Contains(string(out), "ebpf_enabled:") {
+		t.Fatalf("merged opt-out: %v\n%s", err, out)
+	}
+	var doc struct {
+		Defaults struct {
+			Runtime agentRuntimeYAML
+			Logs    agentLogsYAML
+		}
+	}
+	if err := yaml.Unmarshal(out, &doc); err != nil || doc.Defaults.Runtime.Enabled == nil || !*doc.Defaults.Runtime.Enabled || doc.Defaults.Logs.Enabled == nil || *doc.Defaults.Logs.Enabled {
+		t.Fatalf("shared defaults changed: %v\n%s", err, out)
+	}
+	spec.EnableEBPF = agentTestPtr(true)
+	out, cfg, err = MergeAgentYAML(out, spec, AgentMergeOptions{})
+	if err != nil || !cfg.EBPFEnabled || strings.Contains(string(out), "ebpf_enabled:") {
+		t.Fatalf("re-enable: %v\n%s", err, out)
+	}
+
+	t.Run("tag-only merge keeps inherited sections attached to anchor", func(t *testing.T) {
+		out, cfg, err := MergeAgentYAML([]byte(existing), AgentProvisionSpec{Tags: map[string]string{"env": "prod"}}, AgentMergeOptions{})
+		if err != nil || !cfg.EBPFEnabled || cfg.LogsEnabled || cfg.Tags["env"] != "prod" {
+			t.Fatalf("tag-only merge: cfg=%+v err=%v\n%s", cfg, err, out)
+		}
+		_, agentSection, ok := strings.Cut(string(out), "\nagent:\n")
+		if !ok || strings.Contains(agentSection, "\n  runtime:") || strings.Contains(agentSection, "\n  logs:") {
+			t.Fatalf("tag-only merge materialized untouched inherited sections:\n%s", out)
+		}
+	})
+
+	for name, body := range map[string]string{
+		"null runtime":            "ebpf_enabled: true\nruntime: null\n",
+		"aliased null runtime":    "empty: &empty null\nebpf_enabled: true\nruntime: *empty\n",
+		"inherited flat ebpf":     "defaults: &d\n  ebpf_enabled: true\nagent:\n  <<: *d\n",
+		"flat with runtime block": "ebpf_enabled: true\nruntime:\n  interval: 15s\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, cfg, err := MergeAgentYAML([]byte(body), AgentProvisionSpec{EnableEBPF: agentTestPtr(false)}, AgentMergeOptions{})
+			if err != nil || cfg.EBPFEnabled || !strings.Contains(string(out), "enabled: false") {
+				t.Fatalf("%s: cfg=%+v err=%v\n%s", name, cfg, err, out)
+			}
+			if name != "inherited flat ebpf" && strings.Contains(string(out), "ebpf_enabled:") {
+				t.Fatalf("%s: leftover ebpf_enabled:\n%s", name, out)
+			}
+		})
+	}
+
+	t.Run("inherited logs preserves auth_paths", func(t *testing.T) {
+		body := "defaults: &d\n  logs:\n    enabled: false\n    interval: 10s\n    auth_paths: [\"/var/log/auth.log\"]\nagent:\n  <<: *d\n"
+		out, cfg, err := MergeAgentYAML([]byte(body), AgentProvisionSpec{EnableLogs: agentTestPtr(true), LogsInterval: agentTestPtr(45 * time.Second)}, AgentMergeOptions{})
+		if err != nil || !cfg.LogsEnabled || cfg.LogsInterval != 45*time.Second || !reflect.DeepEqual(cfg.AuthLogPaths, []string{"/var/log/auth.log"}) || strings.Contains(string(out), "logs_enabled:") {
+			t.Fatalf("inherited logs: cfg=%+v err=%v\n%s", cfg, err, out)
+		}
+	})
+
+	for name, body := range map[string]string{
+		"anchored runtime aliased by logs":        "runtime: &both\n  enabled: true\n  interval: 30s\nlogs: *both\n",
+		"anchored flat ebpf aliased by logs":      "ebpf_enabled: &both true\nlogs_enabled: *both\n",
+		"anchored leaf bool aliased by logs":      "runtime:\n  enabled: &b true\nlogs:\n  enabled: *b\n",
+		"anchored runtime merged into logs":       "runtime: &both\n  enabled: true\n  interval: 30s\nlogs:\n  <<: *both\n",
+		"anchored null runtime aliased elsewhere": "runtime: &empty null\ncustom: *empty\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, cfg, err := MergeAgentYAML([]byte(body), AgentProvisionSpec{EnableEBPF: agentTestPtr(false)}, AgentMergeOptions{})
+			if err != nil {
+				t.Fatalf("%s: %v\n%s", name, err, out)
+			}
+			if cfg.EBPFEnabled {
+				t.Fatalf("%s: EBPFEnabled = true, want false\n%s", name, out)
+			}
+			if name != "anchored null runtime aliased elsewhere" && !cfg.LogsEnabled {
+				t.Fatalf("%s: opt-out clobbered aliased logs_enabled:\n%s", name, out)
+			}
+		})
+	}
+
+	t.Run("anchored deleted ebpf key preserves alias", func(t *testing.T) {
+		body := "&field ebpf_enabled: true\ntags:\n  collector: *field\n"
+		out, cfg, err := MergeAgentYAML([]byte(body), AgentProvisionSpec{EnableEBPF: agentTestPtr(false)}, AgentMergeOptions{})
+		if err != nil || cfg.EBPFEnabled || cfg.Tags["collector"] != "ebpf_enabled" {
+			t.Fatalf("anchored ebpf key: cfg=%+v err=%v\n%s", cfg, err, out)
+		}
+	})
+
+	t.Run("anchored deleted logs key preserves alias", func(t *testing.T) {
+		body := "logs:\n  enabled: false\n&lk logs_enabled: false\ntags:\n  src: *lk\n"
+		out, cfg, err := MergeAgentYAML([]byte(body), AgentProvisionSpec{EnableLogs: agentTestPtr(true)}, AgentMergeOptions{})
+		if err != nil || !cfg.LogsEnabled || cfg.Tags["src"] != "logs_enabled" {
+			t.Fatalf("anchored logs key: cfg=%+v err=%v\n%s", cfg, err, out)
+		}
+	})
 }
 
 func TestMergeAgentYAMLInheritedTagsViaMergeKey(t *testing.T) {

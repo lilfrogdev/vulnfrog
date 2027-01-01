@@ -225,7 +225,7 @@ agent:
     - "/opt/vulnfrog/honeypot"
   logs_enabled: false    # opt-in log shipping (VULNFROG_ENABLE_LOGS / --enable-logs)
   logs_interval: 60s
-  ebpf_enabled: false    # opt-in runtime detection (VULNFROG_ENABLE_EBPF / --enable-ebpf)
+  ebpf_enabled: true     # set false for posture only (VULNFROG_ENABLE_EBPF=false / --disable-ebpf)
   runtime_interval: 30s
 
 # Mode A pairing: run `vulnfrog-agent pair`, approve the PAIR-XXXX code with `vulnfrog enroll approve PAIR-XXXX`.

@@ -10,14 +10,13 @@
   diff: false
   notify: Restart vulnfrog-agent
 
-- name: Ensure eBPF drop-in directory exists
+- name: Ensure systemd drop-in directory exists
   ansible.builtin.file:
     path: "{{ vulnfrog_agent_ebpf_dropin_dir }}"
     state: directory
     owner: "{{ vulnfrog_agent_owner }}"
     group: "{{ vulnfrog_agent_group }}"
     mode: "0755"
-  when: vulnfrog_agent_ebpf_enabled | bool
 
 - name: Install eBPF systemd drop-in
   ansible.builtin.template:
@@ -31,11 +30,41 @@
     - Reload systemd
     - Restart vulnfrog-agent
 
+- name: Install posture-only systemd drop-in
+  ansible.builtin.template:
+    src: vulnfrog-agent-posture-only.conf.j2
+    dest: "{{ vulnfrog_agent_posture_only_dropin_path }}"
+    owner: "{{ vulnfrog_agent_owner }}"
+    group: "{{ vulnfrog_agent_group }}"
+    mode: "0644"
+  when: not (vulnfrog_agent_ebpf_enabled | bool)
+  notify:
+    - Reload systemd
+    - Restart vulnfrog-agent
+
 - name: Remove eBPF systemd drop-in
   ansible.builtin.file:
     path: "{{ vulnfrog_agent_ebpf_dropin_path }}"
     state: absent
   when: not (vulnfrog_agent_ebpf_enabled | bool)
+  notify:
+    - Reload systemd
+    - Restart vulnfrog-agent
+
+- name: Remove legacy sensors systemd drop-in
+  ansible.builtin.file:
+    path: "{{ vulnfrog_agent_sensors_dropin_path }}"
+    state: absent
+  when: not (vulnfrog_agent_ebpf_enabled | bool)
+  notify:
+    - Reload systemd
+    - Restart vulnfrog-agent
+
+- name: Remove posture-only systemd drop-in
+  ansible.builtin.file:
+    path: "{{ vulnfrog_agent_posture_only_dropin_path }}"
+    state: absent
+  when: vulnfrog_agent_ebpf_enabled | bool
   notify:
     - Reload systemd
     - Restart vulnfrog-agent

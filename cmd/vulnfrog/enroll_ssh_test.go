@@ -911,6 +911,7 @@ func TestEnrollSSHValidationAndLoopbackRefusal(t *testing.T) {
 			want string
 		}{
 			{"no target", []string{"enroll", "ssh"}, "usage: vulnfrog enroll ssh"},
+			{"conflicting sensor flags", []string{"enroll", "ssh", "--enable-ebpf", "--disable-ebpf", "root@host"}, "conflict"},
 			{"bad target", []string{"enroll", "ssh", "root@host;id"}, "invalid SSH target"},
 			{"bad port", []string{"enroll", "ssh", "root@host", "--ssh-port", "70000"}, "--ssh-port"},
 			{"zero port dry run", []string{"enroll", "ssh", "--ssh-port=0", "--dry-run", "root@host"}, "--ssh-port"},
@@ -1168,6 +1169,23 @@ exec cp "$src" "$out"
 		logData, _ := os.ReadFile(logPath)
 		return string(out), string(logData), target, err
 	}
+
+	t.Run("masked posture drop-in stops binary replacement", func(t *testing.T) {
+		hubDir := t.TempDir()
+		writeFixture(t, hubDir, payloadHub, digest(payloadHub)+"  vulnfrog-agent-linux-amd64\n")
+		mask := filepath.Join(hubDir, "posture-only.conf")
+		if err := os.Symlink("/dev/null", mask); err != nil {
+			t.Fatal(err)
+		}
+		script := renderAgentBinaryInstallScriptForSpec(agentInstallSpec{Arch: "amd64", HubBinaryBase: "https://hub.example.com", ManageSensors: true, EBPFEnabled: false})
+		out, _, target, err := runScript(t, strings.ReplaceAll(script, agentSensorsDropInDir, hubDir), hubDir, t.TempDir())
+		if err == nil || !strings.Contains(out, mask+" is masked or non-regular") {
+			t.Fatalf("expected mask rejection, got %v\n%s", err, out)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("binary installed despite mask: %v", err)
+		}
+	})
 
 	t.Run("hub-first installs hub payload", func(t *testing.T) {
 		t.Parallel()
@@ -1518,8 +1536,10 @@ func TestEnrollSSHInstallScriptConfigDirAndDropIn(t *testing.T) {
 			if err := os.MkdirAll(dropInDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dropInDir, "sensors.conf"), []byte("[Service]\nEnvironment=VULNFROG_ENABLE_EBPF=true\n"), 0o644); err != nil {
-				t.Fatal(err)
+			for _, name := range []string{"sensors.conf", "ebpf.conf", "posture-only.conf"} {
+				if err := os.WriteFile(filepath.Join(dropInDir, name), []byte("[Service]\nEnvironment=CUSTOM=true\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		stage := filepath.Join(root, "stage")
@@ -1530,6 +1550,7 @@ func TestEnrollSSHInstallScriptConfigDirAndDropIn(t *testing.T) {
 			"agent.yaml":             "server_url: https://hub.example.com\n",
 			"vulnfrog-agent.service": "[Unit]\nDescription=test\n",
 			"sensors.conf":           renderAgentSensorsDropIn(spec.LogsEnabled),
+			"posture-only.conf":      renderAgentPostureOnlyDropIn(),
 		} {
 			if err := os.WriteFile(filepath.Join(stage, name), []byte(content), 0o600); err != nil {
 				t.Fatal(err)
@@ -1605,6 +1626,35 @@ cat "$src" > "$dst" && chmod "$mode" "$dst"
 		}
 	})
 
+	t.Run("masked posture drop-in stops config and unit installation", func(t *testing.T) {
+		root, configDir := runInstall(t, 0, agentInstallSpec{ManageSensors: true, EBPFEnabled: true}, false)
+		dir := filepath.Join(root, agentSensorsDropInDir)
+		mask := filepath.Join(dir, "posture-only.conf")
+		if err := os.Symlink("/dev/null", mask); err != nil {
+			t.Fatal(err)
+		}
+		stage := filepath.Join(root, "stage2")
+		if err := os.Mkdir(stage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		spec := agentInstallSpec{ManageSensors: true, EBPFEnabled: false, BackupConfig: true}
+		script := strings.NewReplacer("/etc/", root+"/etc/", "/var/lib/", root+"/var/lib/").Replace(agentInstallScript(stage, spec))
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=" + filepath.Join(root, "mockbin") + ":" + enrollSSHToolBin(t, "sh", "test", "mkdir", "chmod", "rm", "cat", "flock")}
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), mask+" is masked or non-regular") {
+			t.Fatalf("expected mask rejection, got %v\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(configDir, "agent.yaml.bak")); !os.IsNotExist(err) {
+			t.Fatalf("created backup before checking mask: %v", err)
+		}
+		if dest, err := os.Readlink(mask); err != nil || dest != "/dev/null" {
+			t.Fatalf("lost mask: %q, %v", dest, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "sensors.conf")); err != nil || string(got) != renderAgentSensorsDropIn(false) {
+			t.Fatalf("sensors.conf changed: %q, %v", got, err)
+		}
+	})
+
 	t.Run("existing /etc/vulnfrog mode is preserved", func(t *testing.T) {
 		t.Parallel()
 		spec := agentInstallSpec{ManageSensors: true, EBPFEnabled: false}
@@ -1620,10 +1670,253 @@ cat "$src" > "$dst" && chmod "$mode" "$dst"
 		if _, err := os.Stat(filepath.Join(dropInDir, "sensors.conf")); !os.IsNotExist(err) {
 			t.Fatalf("stale drop-in not removed: %v", err)
 		}
-		if _, err := os.Stat(dropInDir); !os.IsNotExist(err) {
-			t.Fatalf("empty drop-in dir not removed: %v", err)
+		if _, err := os.Stat(filepath.Join(dropInDir, "ebpf.conf")); !os.IsNotExist(err) {
+			t.Fatalf("stale ebpf.conf not removed: %v", err)
+		}
+		path := filepath.Join(dropInDir, "posture-only.conf")
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != renderAgentPostureOnlyDropIn() {
+			t.Fatalf("posture-only.conf = %q, err = %v", got, err)
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
+			t.Fatalf("posture-only.conf permissions: %v, err = %v", info, err)
 		}
 	})
+
+	t.Run("re-enable removes posture-only and ebpf overrides", func(t *testing.T) {
+		root, _ := runInstall(t, 0, agentInstallSpec{ManageSensors: true, EBPFEnabled: true}, true)
+		dir := filepath.Join(root, "etc", "systemd", "system", "vulnfrog-agent.service.d")
+		if _, err := os.Stat(filepath.Join(dir, "posture-only.conf")); !os.IsNotExist(err) {
+			t.Fatalf("stale posture-only.conf not removed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "ebpf.conf")); !os.IsNotExist(err) {
+			t.Fatalf("stale ebpf.conf not removed: %v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "sensors.conf")); err != nil || string(got) != renderAgentSensorsDropIn(false) {
+			t.Fatalf("sensors.conf = %q, err = %v", got, err)
+		}
+	})
+
+	t.Run("preserve sensors keeps existing posture-only drop-in", func(t *testing.T) {
+		root, _ := runInstall(t, 0, agentInstallSpec{ManageSensors: true, EBPFEnabled: true, PreserveSensors: true}, false)
+		dir := filepath.Join(root, "etc", "systemd", "system", "vulnfrog-agent.service.d")
+		if err := os.Remove(filepath.Join(dir, "sensors.conf")); err != nil {
+			t.Fatal(err)
+		}
+		custom := "[Service]\nEnvironment=VULNFROG_ENABLE_EBPF=false\n"
+		if err := os.WriteFile(filepath.Join(dir, "posture-only.conf"), []byte(custom), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stage := filepath.Join(root, "stage2")
+		if err := os.MkdirAll(stage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, "sensors.conf"), []byte(renderAgentSensorsDropIn(false)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := strings.NewReplacer(
+			"/etc/vulnfrog", filepath.Join(root, "etc", "vulnfrog"),
+			"/var/lib/vulnfrog-agent-upgrade", filepath.Join(root, "var", "lib", "vulnfrog-agent-upgrade"),
+			"/var/lib/vulnfrog-agent", filepath.Join(root, "var", "lib", "vulnfrog-agent"),
+			"/etc/systemd/system", filepath.Join(root, "etc", "systemd", "system"),
+		).Replace(agentInstallScript(stage, agentInstallSpec{ManageSensors: true, EBPFEnabled: true, PreserveSensors: true, SkipConfig: true, SkipUnit: true}))
+		toolBin := enrollSSHToolBin(t, "sh", "test", "mkdir", "chmod", "rm", "cat", "flock", "mv", "awk", "sha256sum")
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=" + filepath.Join(root, "mockbin") + ":" + toolBin}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("preserve install failed: %v\n%s", err, out)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "posture-only.conf")); err != nil || string(got) != custom {
+			t.Fatalf("posture-only.conf was clobbered: %q, err=%v", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "sensors.conf")); !os.IsNotExist(err) {
+			t.Fatalf("sensors.conf was installed over posture-only.conf: %v", err)
+		}
+	})
+
+	t.Run("preserve sensors with ebpf disabled keeps existing ebpf.conf", func(t *testing.T) {
+		root, _ := runInstall(t, 0, agentInstallSpec{ManageSensors: true, EBPFEnabled: true}, false)
+		dir := filepath.Join(root, "etc", "systemd", "system", "vulnfrog-agent.service.d")
+		if err := os.Remove(filepath.Join(dir, "sensors.conf")); err != nil {
+			t.Fatal(err)
+		}
+		custom := "[Service]\nEnvironment=VULNFROG_ENABLE_EBPF=true\n"
+		if err := os.WriteFile(filepath.Join(dir, "ebpf.conf"), []byte(custom), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stage := filepath.Join(root, "stage3")
+		if err := os.MkdirAll(stage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, "posture-only.conf"), []byte(renderAgentPostureOnlyDropIn()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := strings.NewReplacer(
+			"/etc/vulnfrog", filepath.Join(root, "etc", "vulnfrog"),
+			"/var/lib/vulnfrog-agent-upgrade", filepath.Join(root, "var", "lib", "vulnfrog-agent-upgrade"),
+			"/var/lib/vulnfrog-agent", filepath.Join(root, "var", "lib", "vulnfrog-agent"),
+			"/etc/systemd/system", filepath.Join(root, "etc", "systemd", "system"),
+		).Replace(agentInstallScript(stage, agentInstallSpec{ManageSensors: true, EBPFEnabled: false, PreserveSensors: true, SkipConfig: true, SkipUnit: true}))
+		toolBin := enrollSSHToolBin(t, "sh", "test", "mkdir", "chmod", "rm", "cat", "flock", "mv", "awk", "sha256sum")
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=" + filepath.Join(root, "mockbin") + ":" + toolBin}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("preserve posture-only install failed: %v\n%s", err, out)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "ebpf.conf")); err != nil || string(got) != custom {
+			t.Fatalf("ebpf.conf was clobbered: %q, err=%v", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "posture-only.conf")); !os.IsNotExist(err) {
+			t.Fatalf("posture-only.conf was installed over ebpf.conf: %v", err)
+		}
+	})
+
+	t.Run("refresh sensors only preserves posture-only and updates existing sensors.conf", func(t *testing.T) {
+		root, _ := runInstall(t, 0, agentInstallSpec{ManageSensors: true, EBPFEnabled: false}, false)
+		dir := filepath.Join(root, "etc", "systemd", "system", "vulnfrog-agent.service.d")
+		stage := filepath.Join(root, "stage4")
+		if err := os.MkdirAll(stage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, "sensors.conf"), []byte(renderAgentSensorsDropIn(true)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repl := strings.NewReplacer(
+			"/etc/vulnfrog", filepath.Join(root, "etc", "vulnfrog"),
+			"/var/lib/vulnfrog-agent-upgrade", filepath.Join(root, "var", "lib", "vulnfrog-agent-upgrade"),
+			"/var/lib/vulnfrog-agent", filepath.Join(root, "var", "lib", "vulnfrog-agent"),
+			"/etc/systemd/system", filepath.Join(root, "etc", "systemd", "system"),
+		)
+		runRefresh := func() {
+			t.Helper()
+			script := repl.Replace(agentInstallScript(stage, agentInstallSpec{ManageSensors: true, EBPFEnabled: true, LogsEnabled: true, RefreshSensorsOnly: true, SkipConfig: true, SkipUnit: true}))
+			toolBin := enrollSSHToolBin(t, "sh", "test", "mkdir", "chmod", "rm", "cat", "flock", "mv", "awk", "sha256sum")
+			cmd := exec.Command("sh", "-c", script)
+			cmd.Env = []string{"PATH=" + filepath.Join(root, "mockbin") + ":" + toolBin}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("refresh sensors failed: %v\n%s", err, out)
+			}
+		}
+		runRefresh()
+		if _, err := os.Stat(filepath.Join(dir, "posture-only.conf")); err != nil {
+			t.Fatalf("posture-only.conf was removed by logs-only refresh: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "sensors.conf")); !os.IsNotExist(err) {
+			t.Fatalf("sensors.conf was created over posture-only.conf: %v", err)
+		}
+		// Now verify updating an existing sensors.conf when posture-only.conf is absent.
+		if err := os.Remove(filepath.Join(dir, "posture-only.conf")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "sensors.conf"), []byte(renderAgentSensorsDropIn(false)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, "sensors.conf"), []byte(renderAgentSensorsDropIn(true)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runRefresh()
+		if got, err := os.ReadFile(filepath.Join(dir, "sensors.conf")); err != nil || !strings.Contains(string(got), "VULNFROG_ENABLE_LOGS=true") {
+			t.Fatalf("existing sensors.conf not refreshed: %q, err=%v", got, err)
+		}
+	})
+
+	t.Run("refresh sensors with preserve protects custom drop-ins and updates managed sensors.conf", func(t *testing.T) {
+		root, _ := runInstall(t, 0, agentInstallSpec{ManageSensors: true, EBPFEnabled: true}, false)
+		dir := filepath.Join(root, "etc", "systemd", "system", "vulnfrog-agent.service.d")
+		stage := filepath.Join(root, "stage5")
+		repl := strings.NewReplacer(
+			"/etc/vulnfrog", filepath.Join(root, "etc", "vulnfrog"),
+			"/var/lib/vulnfrog-agent-upgrade", filepath.Join(root, "var", "lib", "vulnfrog-agent-upgrade"),
+			"/var/lib/vulnfrog-agent", filepath.Join(root, "var", "lib", "vulnfrog-agent"),
+			"/etc/systemd/system", filepath.Join(root, "etc", "systemd", "system"),
+		)
+		runPreserveRefresh := func(logsEnabled bool) {
+			t.Helper()
+			if err := os.MkdirAll(stage, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stage, "sensors.conf"), []byte(renderAgentSensorsDropIn(logsEnabled)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := repl.Replace(agentInstallScript(stage, agentInstallSpec{
+				ManageSensors: true, EBPFEnabled: true, LogsEnabled: logsEnabled,
+				PreserveSensors: true, RefreshSensorsOnly: true, SkipConfig: true, SkipUnit: true,
+			}))
+			toolBin := enrollSSHToolBin(t, "sh", "test", "mkdir", "chmod", "rm", "cat", "flock", "mv", "awk", "sha256sum")
+			cmd := exec.Command("sh", "-c", script)
+			cmd.Env = []string{"PATH=" + filepath.Join(root, "mockbin") + ":" + toolBin}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("preserve refresh failed: %v\n%s", err, out)
+			}
+		}
+		custom := "[Service]\nEnvironment=CUSTOM_KEEP=true\nEnvironment=VULNFROG_ENABLE_EBPF=false\n"
+		if err := os.WriteFile(filepath.Join(dir, "sensors.conf"), []byte(custom), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runPreserveRefresh(true)
+		if got, err := os.ReadFile(filepath.Join(dir, "sensors.conf")); err != nil || string(got) != custom {
+			t.Fatalf("custom sensors.conf overwritten: %q, err=%v", got, err)
+		}
+		extraNewline := renderAgentSensorsDropIn(false) + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "sensors.conf"), []byte(extraNewline), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runPreserveRefresh(true)
+		if got, err := os.ReadFile(filepath.Join(dir, "sensors.conf")); err != nil || string(got) != extraNewline {
+			t.Fatalf("trailing-newline-modified sensors.conf overwritten: %q, err=%v", got, err)
+		}
+		ebpfCustom := "[Service]\nEnvironment=VULNFROG_ENABLE_EBPF=true\n"
+		if err := os.WriteFile(filepath.Join(dir, "ebpf.conf"), []byte(ebpfCustom), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "sensors.conf"), []byte(renderAgentSensorsDropIn(true)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runPreserveRefresh(false)
+		if got, err := os.ReadFile(filepath.Join(dir, "sensors.conf")); err != nil || string(got) != renderAgentSensorsDropIn(false) {
+			t.Fatalf("managed sensors.conf not refreshed when ebpf.conf coexists: %q, err=%v", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "ebpf.conf")); err != nil || string(got) != ebpfCustom {
+			t.Fatalf("ebpf.conf clobbered: %q, err=%v", got, err)
+		}
+		if err := os.Remove(filepath.Join(dir, "sensors.conf")); err != nil {
+			t.Fatal(err)
+		}
+		runPreserveRefresh(true)
+		if _, err := os.Stat(filepath.Join(dir, "sensors.conf")); !os.IsNotExist(err) {
+			t.Fatalf("sensors.conf created alongside existing ebpf.conf: %v", err)
+		}
+		if err := os.Remove(filepath.Join(dir, "ebpf.conf")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/dev/null", filepath.Join(dir, "ebpf.conf")); err != nil {
+			t.Fatal(err)
+		}
+		runPreserveRefresh(true)
+		if _, err := os.Stat(filepath.Join(dir, "sensors.conf")); !os.IsNotExist(err) {
+			t.Fatalf("sensors.conf created alongside ebpf.conf -> /dev/null mask: %v", err)
+		}
+	})
+}
+
+func TestEnrollSSHRejectsConflictingSensorOptions(t *testing.T) {
+	opts := enrollSSHFreshOptions(false)
+	opts.DisableEBPF = true
+	if err := validateEnrollSSHOptions(&opts); err == nil || !strings.Contains(err.Error(), "conflict") {
+		t.Fatalf("conflicting options: %v", err)
+	}
+	res := enrollSSHHost(context.Background(), opts, opts.Targets[0], enrollSSHDeps{}, nil, io.Discard, io.Discard)
+	if res.State != "failed" || !strings.Contains(res.Error, "conflict") {
+		t.Fatalf("enrollSSHHost direct conflict: %+v", res)
+	}
+
+	disabledYAML, err := renderAgentYAML("https://hub.example.com", "1.3", false, false, nil)
+	if err != nil || !strings.Contains(disabledYAML, "runtime:\n  enabled: false") || strings.Contains(disabledYAML, "ebpf_enabled:") {
+		t.Fatalf("renderAgentYAML disabled: err=%v\n%s", err, disabledYAML)
+	}
 }
 
 func TestEnrollSSHSensorsDropInToggle(t *testing.T) {
@@ -1633,7 +1926,7 @@ func TestEnrollSSHSensorsDropInToggle(t *testing.T) {
 		hub := newEnrollSSHFreshHub(t)
 		runner := &enrollSSHMockRunner{probe: enrollSSHFreshProbe, enrollOut: "Enrolled host hst_fresh\n"}
 		opts := enrollSSHFreshOptions(false)
-		opts.NoWait, opts.EnableEBPF, opts.EnableLogs = true, ebpf, logs
+		opts.NoWait, opts.EnableEBPF, opts.DisableEBPF, opts.EnableLogs = true, false, !ebpf, logs
 		deps := enrollSSHDeps{Runner: runner, Sleep: func(time.Duration) {}, Random: bytes.NewReader(make([]byte, 32))}
 		res := enrollSSHHost(context.Background(), opts, opts.Targets[0], deps, hub.client(), io.Discard, io.Discard)
 		if res.Error != "" {
@@ -1700,9 +1993,13 @@ func TestEnrollSSHSensorsDropInToggle(t *testing.T) {
 			t.Fatalf("install script missing stale drop-in cleanup")
 		}
 		script := calls[idx].Args[len(calls[idx].Args)-1]
-		if !strings.Contains(script, "rmdir /etc/systemd/system/vulnfrog-agent.service.d") {
-			t.Fatalf("cleanup script missing drop-in dir rmdir:\n%s", script)
+		requireContains(t, script, agentSensorsDropInDir+"/ebpf.conf")
+		requireContains(t, script, agentSensorsDropInDir+"/posture-only.conf")
+		if got := string(runner.scpFiles["posture-only.conf"]); got != renderAgentPostureOnlyDropIn() {
+			t.Fatalf("unexpected posture-only.conf: %q", got)
 		}
+		requireContains(t, string(runner.scpFiles["agent.yaml"]), "runtime:\n  enabled: false")
+		requireNotContains(t, string(runner.scpFiles["agent.yaml"]), "ebpf_enabled:")
 	})
 }
 

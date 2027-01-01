@@ -1,0 +1,5 @@
+# Optional posture-only systemd drop-in: /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf
+[Service]
+CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+Environment=VULNFROG_ENABLE_EBPF=false

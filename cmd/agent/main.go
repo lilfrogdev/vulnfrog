@@ -27,6 +27,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/lilfrogdev/vulnfrog/cmd/internal/agentflags"
 	"github.com/lilfrogdev/vulnfrog/internal/collectors"
 	"github.com/lilfrogdev/vulnfrog/internal/config"
 	"github.com/lilfrogdev/vulnfrog/internal/ebpf"
@@ -65,6 +66,7 @@ var (
 	runtimeDispatchTimeout     = 15 * time.Second
 	runtimeDispatchMaxAttempts = 6
 	runtimeFinalDrainTimeout   = 3 * time.Second
+	startRuntimeSensorFn       = (*ebpf.Sensor).Start
 	stopRuntimeSensorFn        = func(s *ebpf.Sensor) error { return s.Stop() }
 )
 
@@ -488,7 +490,7 @@ func newScanFlagSet() (*flag.FlagSet, *scanFlagValues) {
 	sv.hostRoot = fs.String("host-root", "", "host root filesystem for node-posture evidence")
 	sv.stateFile = fs.String("state-file", defaultStateFile, "path to persist the agent token")
 	sv.tlsMinVersion = fs.String("tls-min-version", "", "minimum TLS version for server connections (1.2 or 1.3)")
-	sv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
+	sv.enableEBPF = agentflags.BindEBPF(fs, "", new(false), "enable the Linux CO-RE eBPF runtime sensor for this scan", "collect posture only without starting eBPF")
 	sv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
 	sv.processExeInspection = fs.Bool("process-exe-inspection", false, "inspect Linux process executables via /proc (opt-in)")
 	sv.containerPreloadCheck = fs.Bool("container-preload-check", false, "check container /etc/ld.so.preload via runtime socket archive API (opt-in)")
@@ -622,20 +624,16 @@ func cmdScan(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Avoid attaching and immediately detaching kernel tracepoints during a one-shot scan.
+	cfg.EBPFEnabled = set["enable-ebpf"] && *sv.enableEBPF
 	var sensor *ebpf.Sensor
-	if set["enable-ebpf"] {
-		cfg.EBPFEnabled = *sv.enableEBPF
-	}
 	if cfg.EBPFEnabled {
-		podEnricher, stopPodEnricher := startPodEnricher(ctx, cfg)
-		defer stopPodEnricher()
-		sensorOpts := ebpfSensorOptions(true, cfg)
-		sensorOpts.PodEnricher = podEnricher
-		sensor = ebpf.NewSensor(sensorOpts)
-		if err := sensor.Start(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: ebpf sensor: %v\n", err)
+		var stopSensor func()
+		sensor, stopSensor = startRuntimeSensor(ctx, cfg)
+		defer stopSensor()
+		if status := sensor.Status(); !status.Active {
+			fmt.Fprintln(os.Stderr, ebpfFallbackWarning(status.Reason))
 		}
-		defer func() { _ = sensor.Stop() }()
 	}
 
 	facts := collectFacts(ctx, cfg, models.SnapshotModeFull, sensor)
@@ -819,7 +817,7 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagValues) {
 	rv.logMaxEvents = fs.Int("log-max-events", config.DefaultLogMaxEvents, "max security log events per collection cycle (1..500)")
 	rv.useDefaultTLSPaths = fs.Bool("use-default-tls-paths", true, "scan default TLS certificate globs when --tls-paths is unset")
 	fs.Var(&rv.logPaths, "log-path", "security log path as auth|audit|firewall=/absolute/path (repeatable)")
-	rv.enableEBPF = fs.Bool("enable-ebpf", false, "enable opt-in Linux CO-RE eBPF runtime sensor")
+	rv.enableEBPF = agentflags.BindEBPF(fs, "", new(true), "enable the Linux CO-RE eBPF runtime sensor", "disable the eBPF runtime sensor")
 	rv.runtimeInterval = fs.Duration("runtime-interval", 30*time.Second, "runtime event shipping interval")
 	rv.retainArgs = fs.Bool("retain-process-args", false, "retain process arguments (default strips them; opt-in still scrubs secrets)")
 	rv.processExeInspection = fs.Bool("process-exe-inspection", false, "inspect Linux process executables via /proc (opt-in)")
@@ -872,7 +870,9 @@ func (rv *runFlagValues) apply(fs *flag.FlagSet, cfg *config.AgentConfig) {
 	assignFlag(set, "journald-fallback", &cfg.JournaldFallback, rv.journaldFallback)
 	assignFlag(set, "log-max-bytes", &cfg.LogMaxBytes, rv.logMaxBytes)
 	assignFlag(set, "log-max-events", &cfg.LogMaxEvents, rv.logMaxEvents)
-	assignFlag(set, "enable-ebpf", &cfg.EBPFEnabled, rv.enableEBPF)
+	if set["enable-ebpf"] || set["disable-ebpf"] {
+		cfg.EBPFEnabled = *rv.enableEBPF
+	}
 	assignFlag(set, "runtime-interval", &cfg.RuntimeInterval, rv.runtimeInterval)
 	assignFlag(set, "retain-process-args", &cfg.RetainProcessArgs, rv.retainArgs)
 	assignFlag(set, "process-exe-inspection", &cfg.ProcessExeInspection, rv.processExeInspection)
@@ -987,16 +987,40 @@ func runDaemonWithReload(ctx context.Context, cfg config.AgentConfig, reload <-c
 		return 1
 	}
 	client := NewClient(cfg.ServerURL, cfg.AgentToken, cfg.InsecureSkipTLS, tlsMinVer)
-	podEnricher, stopPodEnricher := startPodEnricher(ctx, cfg)
-	defer stopPodEnricher()
-	sensorOpts := ebpfSensorOptions(cfg.EBPFEnabled, cfg)
-	sensorOpts.PodEnricher = podEnricher
-	sensor := ebpf.NewSensor(sensorOpts)
-	if err := sensor.Start(ctx); err != nil {
-		log.Printf("ebpf sensor: %v", err)
-	}
-	defer func() { _ = sensor.Stop() }()
+	sensor, stopSensor := startRuntimeSensor(ctx, cfg)
+	defer stopSensor()
 	return runDaemonWithTrigger(ctx, cfg, client, sensor, reload)
+}
+
+func startRuntimeSensor(ctx context.Context, cfg config.AgentConfig) (*ebpf.Sensor, func()) {
+	podEnricher, stopPodEnricher := startPodEnricher(ctx, cfg)
+	opts := ebpfSensorOptions(cfg.EBPFEnabled, cfg)
+	opts.PodEnricher = podEnricher
+	sensor := ebpf.NewSensor(opts)
+	// Start records both errors and unsupported platforms in Status.
+	_ = startRuntimeSensorFn(sensor, ctx)
+	active := sensor.Status().Active
+	if !active {
+		stopPodEnricher()
+	}
+	return sensor, func() {
+		_ = sensor.Stop()
+		if active {
+			stopPodEnricher()
+		}
+	}
+}
+
+func ebpfFallbackWarning(reason string) string {
+	// Keep the full probe diagnostics in the snapshot and log only the first failure.
+	if i := strings.IndexAny(reason, ";\r\n"); i >= 0 {
+		reason = reason[:i]
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "sensor did not activate"
+	}
+	return fmt.Sprintf("warning: ebpf sensor unavailable (%s); continuing in posture-only mode", reason)
 }
 
 func ebpfSensorOptions(enabled bool, cfg config.AgentConfig) ebpf.SensorOptions {
@@ -1161,7 +1185,7 @@ func runDaemonWithTrigger(ctx context.Context, cfg config.AgentConfig, client *C
 	sensorStatus := sensor.Status()
 	log.Printf("vulnfrog-agent %s reporting to %s (interval %s, inventory %s, heartbeat %s, logs %s, ebpf %s)", version.Version, cfg.ServerURL, cfg.Interval, cfg.InventoryInterval, cfg.Heartbeat, logsState, sensorStatus.Mode)
 	if sensorStatus.Enabled && !sensorStatus.Active {
-		log.Printf("ebpf sensor inactive: %s", sensorStatus.Reason)
+		log.Printf("%s (pass --disable-ebpf or set runtime.enabled: false to silence)", ebpfFallbackWarning(sensorStatus.Reason))
 	}
 
 	var wg sync.WaitGroup

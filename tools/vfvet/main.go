@@ -1167,6 +1167,7 @@ var layerDAGLayers = map[string]int{
 	"internal/vex/cmd/vexgen":    4,
 	"cmd/vulnfrog":               4,
 	"cmd/agent":                  4,
+	"cmd/internal/agentflags":    4,
 	"cmd/vulnfrog-migrate":       4,
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -42,14 +43,14 @@ type hostRiskBrief struct {
 	TopRisks      []hostRiskItem `json:"top_risks,omitempty"`
 }
 type enrollSSHOptions struct {
-	Targets                                               []string
-	SSHPort                                               int
-	SSHIdentity, AgentTLSMinVersion, ServerURL            string
-	Tags                                                  map[string]string
-	EnableLogs, EnableEBPF, Upgrade, NoWait, DryRun, JSON bool
-	ClientTLSMinVersion                                   uint16
-	Provision                                             config.AgentProvisionSpec
-	provisionBound                                        bool
+	Targets                                                            []string
+	SSHPort                                                            int
+	SSHIdentity, AgentTLSMinVersion, ServerURL                         string
+	Tags                                                               map[string]string
+	EnableLogs, EnableEBPF, DisableEBPF, Upgrade, NoWait, DryRun, JSON bool
+	ClientTLSMinVersion                                                uint16
+	Provision                                                          config.AgentProvisionSpec
+	provisionBound                                                     bool
 }
 type enrollSSHHostResult struct {
 	Target                string         `json:"target"`
@@ -72,13 +73,13 @@ type enrollSSHDeps struct {
 	Random io.Reader
 }
 type agentInstallSpec struct {
-	Arch, ServerURL, HubBinaryBase, TLSMinVersion                                                                                          string
-	LogsEnabled, EBPFEnabled, InstallBinary, ManageSensors, SkipConfig, SkipUnit, SkipSensors, BackupConfig, AtomicConfig, PreserveSensors bool
-	RequireVerified, AutoUpgradeEnabled                                                                                                    bool
-	UpgradePubKey, ExpectedConfigSHA256                                                                                                    string
-	TimerAction                                                                                                                            autoUpgradeTimerAction
-	Tags                                                                                                                                   map[string]string
-	ConfigYAML                                                                                                                             []byte
+	Arch, ServerURL, HubBinaryBase, TLSMinVersion                                                                                                              string
+	LogsEnabled, EBPFEnabled, InstallBinary, ManageSensors, SkipConfig, SkipUnit, SkipSensors, BackupConfig, AtomicConfig, PreserveSensors, RefreshSensorsOnly bool
+	RequireVerified, AutoUpgradeEnabled                                                                                                                        bool
+	UpgradePubKey, ExpectedConfigSHA256                                                                                                                        string
+	TimerAction                                                                                                                                                autoUpgradeTimerAction
+	Tags                                                                                                                                                       map[string]string
+	ConfigYAML                                                                                                                                                 []byte
 }
 
 func normalizeEnrollSSHProvision(opts enrollSSHOptions) config.AgentProvisionSpec {
@@ -93,8 +94,8 @@ func normalizeEnrollSSHProvision(opts enrollSSHOptions) config.AgentProvisionSpe
 	if opts.EnableLogs && s.EnableLogs == nil {
 		s.EnableLogs = &enabled
 	}
-	if opts.EnableEBPF && s.EnableEBPF == nil {
-		s.EnableEBPF = &enabled
+	if (opts.EnableEBPF || opts.DisableEBPF) && s.EnableEBPF == nil {
+		s.EnableEBPF = new(!opts.DisableEBPF)
 	}
 	if tls := strings.TrimSpace(opts.AgentTLSMinVersion); tls != "" && s.TLSMinVersion == nil {
 		s.TLSMinVersion = &tls
@@ -137,34 +138,40 @@ func validateEnrollSSHServerURL(raw string) (string, error) {
 	return trimmed, nil
 }
 func renderAgentYAML(serverURL, tlsMinVersion string, logsEnabled, ebpfEnabled bool, tags map[string]string) (string, error) {
-	doc := map[string]any{"server_url": strings.TrimRight(strings.TrimSpace(serverURL), "/"), "interval": "5m", "inventory_interval": "60m", "logs_enabled": logsEnabled, "ebpf_enabled": ebpfEnabled, "retain_process_args": false}
+	doc := map[string]any{"server_url": strings.TrimRight(strings.TrimSpace(serverURL), "/"), "interval": "5m", "inventory_interval": "60m", "logs_enabled": logsEnabled, "retain_process_args": false}
+	if ebpfEnabled {
+		doc["ebpf_enabled"] = true
+	} else {
+		doc["runtime"] = map[string]bool{"enabled": false}
+	}
 	if v := strings.TrimSpace(tlsMinVersion); v != "" {
 		doc["tls_min_version"] = v
 	}
 	if len(tags) > 0 {
 		doc["tags"] = tags
 	}
-	data, err := yaml.Marshal(doc)
-	return string(data), err
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := errors.Join(enc.Encode(doc), enc.Close()); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
 }
 func renderAgentBinaryInstallScript(arch, hubBaseURL string) string {
 	return renderAgentBinaryInstallScriptWithPolicy(arch, hubBaseURL, false, "")
-}
-
-func renderAgentBinaryInstallScriptForSpec(spec agentInstallSpec) string {
-	requireVerified := spec.RequireVerified || spec.AutoUpgradeEnabled || strings.TrimSpace(spec.UpgradePubKey) != ""
-	return renderAgentBinaryInstallScriptWithPolicyAndConfigHash(spec.Arch, spec.HubBinaryBase, requireVerified, spec.UpgradePubKey, spec.ExpectedConfigSHA256)
 }
 
 const strictSumEntryAwk = `{f=$2; b=f; sub(/^\*+/,"",b); if(b==name){n++; if(NF!=2 || !(f==name || f=="*" name) || length($1)!=64 || $1 !~ /^[0-9a-fA-F]+$/) bad=1; d=tolower($1)}} END {if(bad || n!=1) exit 1; print d "  " name}`
 const strictSumCheckAwk = `{f=$2; b=f; sub(/^\*+/,"",b); if(b==name){n++; if(NF!=2 || !(f==name || f=="*" name) || length($1)!=64 || $1 !~ /^[0-9a-fA-F]+$/) bad=1}} END {exit (bad || n!=1)}`
 
 func renderAgentBinaryInstallScriptWithPolicy(arch, hubBaseURL string, requireVerified bool, upgradePubKey string) string {
-	return renderAgentBinaryInstallScriptWithPolicyAndConfigHash(arch, hubBaseURL, requireVerified, upgradePubKey, "")
+	return renderAgentBinaryInstallScriptForSpec(agentInstallSpec{Arch: arch, HubBinaryBase: hubBaseURL, RequireVerified: requireVerified, UpgradePubKey: upgradePubKey})
 }
 
-func renderAgentBinaryInstallScriptWithPolicyAndConfigHash(arch, hubBaseURL string, requireVerified bool, upgradePubKey, expectedConfigSHA string) string {
-	upgradePubKey = strings.TrimSpace(upgradePubKey)
+func renderAgentBinaryInstallScriptForSpec(spec agentInstallSpec) string {
+	upgradePubKey := strings.TrimSpace(spec.UpgradePubKey)
+	requireVerified := spec.RequireVerified || spec.AutoUpgradeEnabled || upgradePubKey != ""
 	ecdsaPin := upgradePubKey != ""
 	requireCosign := requireVerified && !ecdsaPin
 	optionalCosign := !ecdsaPin && !requireVerified
@@ -177,7 +184,7 @@ func renderAgentBinaryInstallScriptWithPolicyAndConfigHash(arch, hubBaseURL stri
 		}
 	}
 	hubBlock, hubEnd := "", ""
-	if hubBase := strings.TrimRight(strings.TrimSpace(hubBaseURL), "/"); strings.HasPrefix(strings.ToLower(hubBase), "https://") {
+	if hubBase := strings.TrimRight(strings.TrimSpace(spec.HubBinaryBase), "/"); strings.HasPrefix(strings.ToLower(hubBase), "https://") {
 		var b strings.Builder
 		fmt.Fprintf(&b, "hub_base=%s; verified=0\n", posixQuote(hubBase))
 		b.WriteString("if dl --connect-timeout 15 --max-time 30 --max-filesize 262144 \"$hub_base/agent/SHA256SUMS\" -o hub.SHA256SUMS 2>/dev/null \\\n")
@@ -292,7 +299,7 @@ fi
 }
 `
 	}
-	cfgCheck := renderAgentConfigLockGuard(expectedConfigSHA, "during binary install")
+	cfgCheck := spec.installLockGuard("during binary install")
 	lockStep := `if ! command -v flock >/dev/null 2>&1; then echo "agent install: flock is required to serialize agent binary updates" >&2; exit 1; fi
 lock_dir=/var/lib/vulnfrog-agent-upgrade
 lock_file=/var/lib/vulnfrog-agent-upgrade/upgrade.lock
@@ -324,7 +331,7 @@ __RELEASE_VERIFY__verify_sha "$asset" SHA256SUMS
 __HUB_END____LOCK_STEP__VULNFROG_AGENT_INSTALL
 `
 	return strings.NewReplacer(
-		"__ASSET__", posixQuote("vulnfrog-agent-linux-"+arch),
+		"__ASSET__", posixQuote("vulnfrog-agent-linux-"+spec.Arch),
 		"__BASE__", posixQuote(deployReleaseDownloadBase),
 		"__TARGET__", deployRemoteAgentBinary,
 		"__ECDSA_HELPER__", ecdsaHelper,
@@ -578,6 +585,35 @@ func renderAgentSensorsDropIn(logsEnabled bool) string {
 	}
 	return s
 }
+func renderAgentPostureOnlyDropIn() string {
+	return `# Optional posture-only systemd drop-in: /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf
+[Service]
+CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+Environment=VULNFROG_ENABLE_EBPF=false
+`
+}
+
+func (spec agentInstallSpec) sensorDropIn() (name, content string) {
+	if spec.EBPFEnabled {
+		return "sensors.conf", renderAgentSensorsDropIn(spec.LogsEnabled)
+	}
+	return "posture-only.conf", renderAgentPostureOnlyDropIn()
+}
+
+func (spec agentInstallSpec) installLockGuard(contextLabel string) string {
+	guard := renderAgentConfigLockGuard(spec.ExpectedConfigSHA256, contextLabel)
+	if spec.ManageSensors && !spec.SkipSensors && !spec.EBPFEnabled {
+		guard += `posture=` + agentSensorsDropInDir + `/posture-only.conf
+if { [ -e "$posture" ] || [ -L "$posture" ]; } && [ ! -f "$posture" ]; then
+  echo "agent install: $posture is masked or non-regular; remove it before disabling eBPF so systemd drops CAP_BPF and CAP_PERFMON" >&2
+  exit 1
+fi
+`
+	}
+	return guard
+}
+
 func renderAgentConfigLockGuard(expectedConfigSHA, contextLabel string) string {
 	trimmed := strings.TrimSpace(expectedConfigSHA)
 	if trimmed == "" {
@@ -621,18 +657,47 @@ func agentInstallScript(stageDir string, spec agentInstallSpec) string {
 			"sudo rm -f "+deployRemoteAgentUpgradeUnit+" "+deployRemoteAgentUpgradeTimer,
 		)
 	}
-	if spec.ManageSensors && !spec.SkipSensors && spec.EBPFEnabled {
-		cmd := "sudo install -o root -g root -m 0644 " + posixQuote(stageDir+"/sensors.conf") + " " + agentSensorsDropInDir + "/sensors.conf"
-		if spec.PreserveSensors {
-			cmd = "if ! sudo test -f " + agentSensorsDropInDir + "/sensors.conf; then " + cmd + "; fi"
+	if spec.ManageSensors && !spec.SkipSensors {
+		name, _ := spec.sensorDropIn()
+		dest := agentSensorsDropInDir + "/" + name
+		installCmd := "sudo install -o root -g root -m 0644 " + posixQuote(stageDir+"/"+name) + " " + dest
+		posture := agentSensorsDropInDir + "/posture-only.conf"
+		sensors := agentSensorsDropInDir + "/sensors.conf"
+		ebpfDrop := agentSensorsDropInDir + "/ebpf.conf"
+		switch {
+		case spec.RefreshSensorsOnly && spec.PreserveSensors:
+			// Refresh only an exact vulnfrog-managed sensors.conf, or install when no drop-ins/masks exist.
+			managedNoLogs := posixQuote(renderAgentSensorsDropIn(false) + "x")
+			managedLogs := posixQuote(renderAgentSensorsDropIn(true) + "x")
+			cmd := "if ! sudo test -e " + posture + " && ! sudo test -L " + posture + "; then " +
+				"if sudo test -e " + sensors + " || sudo test -L " + sensors + "; then " +
+				"if sudo test -f " + sensors + " && ! sudo test -L " + sensors + "; then cur=$(sudo cat " + sensors + "; printf x); if [ \"$cur\" = " + managedNoLogs + " ] || [ \"$cur\" = " + managedLogs + " ]; then " + installCmd + "; fi; fi; " +
+				"elif ! sudo test -e " + ebpfDrop + " && ! sudo test -L " + ebpfDrop + "; then " + installCmd + "; fi; fi"
+			parts = append(parts, "sudo install -d -o root -g root -m 0755 "+agentSensorsDropInDir, cmd)
+		case spec.RefreshSensorsOnly:
+			// Only update an existing sensors.conf; never remove or override posture-only.conf.
+			cmd := "if sudo test -f " + sensors + " && ! sudo test -f " + posture + "; then " + installCmd + "; fi"
+			parts = append(parts, cmd)
+		case spec.PreserveSensors:
+			// Preserve any existing operator drop-in symmetrically across both eBPF states.
+			cmd := "if ! sudo test -f " + posture + " && ! sudo test -f " + sensors + " && ! sudo test -f " + ebpfDrop + "; then " + installCmd + "; fi"
+			parts = append(parts, "sudo install -d -o root -g root -m 0755 "+agentSensorsDropInDir, cmd)
+		default:
+			// Replacement manages regular drop-ins only. Preserve operator links, including systemd masks.
+			stale := posture
+			if !spec.EBPFEnabled {
+				stale = sensors
+			}
+			parts = append(parts, "sudo install -d -o root -g root -m 0755 "+agentSensorsDropInDir,
+				"if ! sudo test -L "+dest+" && { ! sudo test -e "+dest+" || sudo test -f "+dest+"; }; then "+installCmd+"; fi")
+			for _, path := range []string{stale, ebpfDrop} {
+				parts = append(parts, "if sudo test -f "+path+" && ! sudo test -L "+path+"; then sudo rm -f "+path+"; fi")
+			}
 		}
-		parts = append(parts, "sudo install -d -o root -g root -m 0755 "+agentSensorsDropInDir, cmd)
-	} else if spec.ManageSensors && !spec.SkipSensors {
-		parts = append(parts, "(sudo rm -f "+agentSensorsDropInDir+"/sensors.conf && (sudo rmdir "+agentSensorsDropInDir+" 2>/dev/null || true))")
 	}
 	body := strings.Join(parts, " && ")
 	if !spec.SkipConfig || !spec.SkipUnit || spec.TimerAction != timerPreserve || (spec.ManageSensors && !spec.SkipSensors) {
-		guard := renderAgentConfigLockGuard(spec.ExpectedConfigSHA256, "during host install")
+		guard := spec.installLockGuard("during host install")
 		locked := "sudo install -d -o root -g root -m 0700 " + deployRemoteAgentUpgradeStateDir +
 			" && if ! command -v flock >/dev/null 2>&1; then echo \"agent install: flock is required to serialize host updates\" >&2; exit 1; fi" +
 			" && sudo flock -x " + deployRemoteAgentUpgradeStateDir + "/upgrade.lock sh -eu -s <<'VULNFROG_AGENT_STAGE_LOCK'\n" +
@@ -680,8 +745,9 @@ func stageAndInstallAgent(remote *deployExec, randReader io.Reader, stagePrefix 
 			try(upload("vulnfrog-agent-upgrade.service", renderAgentUpgradeServiceUnit(), 0o644))
 			try(upload("vulnfrog-agent-upgrade.timer", renderAgentUpgradeTimerUnit(), 0o644))
 		}
-		if spec.ManageSensors && !spec.SkipSensors && spec.EBPFEnabled {
-			try(upload("sensors.conf", renderAgentSensorsDropIn(spec.LogsEnabled), 0o644))
+		if spec.ManageSensors && !spec.SkipSensors {
+			name, content := spec.sensorDropIn()
+			try(upload(name, content, 0o644))
 		}
 		if firstErr != nil {
 			return firstErr
@@ -736,6 +802,9 @@ func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, de
 	serverURL, err := validateEnrollSSHServerURL(opts.ServerURL)
 	if err != nil {
 		return fail(err)
+	}
+	if !opts.provisionBound && opts.EnableEBPF && opts.DisableEBPF {
+		return fail(errors.New("--enable-ebpf conflicts with --disable-ebpf"))
 	}
 	provision, err := normalizeEnrollSSHProvision(opts).Validate(config.AgentProvisionValidationOptions{ManagedCursorContainment: true})
 	if err != nil {
@@ -845,6 +914,9 @@ func enrollSSHHost(ctx context.Context, opts enrollSSHOptions, target string, de
 	return res
 }
 func validateEnrollSSHOptions(opts *enrollSSHOptions) error {
+	if !opts.provisionBound && opts.EnableEBPF && opts.DisableEBPF {
+		return errors.New("--enable-ebpf conflicts with --disable-ebpf")
+	}
 	opts.SSHPort = cmp.Or(opts.SSHPort, 22)
 	if len(opts.Targets) == 0 {
 		return errors.New("SSH requires user@host")
@@ -930,7 +1002,7 @@ func printEnrollSSHPlan(opts enrollSSHOptions, serverURL string, stdout io.Write
 	waitLine = map[bool]string{true: "    6. wait up to 15s for the first authoritative snapshot and print posture and top risks\n"}[!opts.NoWait]
 	planSpec := normalizeEnrollSSHProvision(opts)
 	logs := planSpec.EnableLogs != nil && *planSpec.EnableLogs
-	ebpf := planSpec.EnableEBPF != nil && *planSpec.EnableEBPF
+	ebpf := planSpec.EnableEBPF == nil || *planSpec.EnableEBPF
 	agentTLS := *cmp.Or(planSpec.TLSMinVersion, &opts.AgentTLSMinVersion)
 	autoUpgrade := planSpec.AutoUpgrade != nil && *planSpec.AutoUpgrade
 	configMode, configStep := "preserve existing config when present (fresh hosts render agent.yaml)", "stage agent.yaml (0600) and vulnfrog-agent.service (0644) only when needed, preserving existing config on reruns"

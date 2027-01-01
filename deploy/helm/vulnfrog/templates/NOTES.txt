@@ -19,9 +19,18 @@ Per-node agent credentials:
   if the file is missing. No shared enrollment secret is ever mounted.
 {{- if .Values.agent.ebpf.enabled }}
 
-The opt-in eBPF runtime sensor is ENABLED. Verify that every node has BTF and the
-seccomp profile installed at /var/lib/kubelet/seccomp/{{ .Values.agent.ebpf.seccompProfile.localhostProfile }}
-when using a Localhost seccomp profile.
+The eBPF runtime sensor is enabled by default. Verify that each target node has
+/sys/kernel/btf/vmlinux and /sys/kernel/tracing. For posture only, upgrade with
+--set agent.ebpf.enabled=false.
+{{- if eq .Values.agent.ebpf.seccompProfile.type "Localhost" }}
+Install the selected seccomp profile on every target node at
+/var/lib/kubelet/seccomp/{{ .Values.agent.ebpf.seccompProfile.localhostProfile }}.
+{{- else }}
+If RuntimeDefault blocks eBPF, the agent continues collecting posture data.
+{{- end }}
+{{- else }}
+
+Posture-only mode is enabled. The agent has no added capabilities or kernel mounts.
 {{- end }}
 {{- if not .Values.networkPolicy.enabled }}
 

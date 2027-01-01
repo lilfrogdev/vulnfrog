@@ -7,13 +7,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/lilfrogdev/vulnfrog/internal/config"
-	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lilfrogdev/vulnfrog/cmd/internal/agentflags"
+	"github.com/lilfrogdev/vulnfrog/internal/config"
+	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
 type agentProvisionFlags struct {
@@ -24,6 +26,7 @@ type agentProvisionFlags struct {
 	logPaths               opsPathFlags
 	interval, fastInterval time.Duration
 	replaceConfig          bool
+	enableEBPF             *bool
 }
 
 func isString(s string) (string, error) { return s, nil }
@@ -65,7 +68,8 @@ func bindAgentProvisionFlags(fs *flag.FlagSet, p string) *agentProvisionFlags {
 	add := func(n string) string { f.bound = append(f.bound, p+n); return p + n }
 	sp := &f.spec
 	boolFuncFlag(fs, add("enable-logs"), "enable the logs collector", &sp.EnableLogs)
-	boolFuncFlag(fs, add("enable-ebpf"), "enable the eBPF sensor", &sp.EnableEBPF)
+	f.bound = append(f.bound, p+"enable-ebpf", p+"disable-ebpf")
+	f.enableEBPF = agentflags.BindEBPF(fs, p, nil, "enable the eBPF sensor", "disable the eBPF sensor and remove its capabilities")
 	listFlag(fs, add("canary-path"), "canary file path (repeatable or comma-separated)", &sp.CanaryPaths)
 	listFlag(fs, add("fim-path"), "FIM path (repeatable or comma-separated)", &sp.FIMPaths)
 	fs.Var(&f.logPaths, add("log-path"), "log path as auth|audit|firewall=PATH (repeatable)")
@@ -103,6 +107,9 @@ func (f *agentProvisionFlags) buildSpec(fs *flag.FlagSet) (config.AgentProvision
 	set := func(n string) bool { return visited[f.prefix+n] }
 	s := f.spec
 	s.ReplaceConfig = f.replaceConfig
+	if set("enable-ebpf") || set("disable-ebpf") {
+		s.EnableEBPF = f.enableEBPF
+	}
 	if set("tag") {
 		tags, err := models.ParseTagPairs(f.tags)
 		if err != nil {
@@ -298,7 +305,7 @@ func applyAgentProvisionPlan(p agentProvisionPlan) (autoUpgradeTimerAction, erro
 		if err != nil {
 			return timerPreserve, err
 		}
-		st := agentInstallSpec{Arch: p.Arch, ServerURL: p.ServerURL, HubBinaryBase: p.HubBinaryBase, InstallBinary: p.InstallBinary, SkipConfig: true, ManageSensors: cfg.EBPFEnabled, EBPFEnabled: cfg.EBPFEnabled, LogsEnabled: cfg.LogsEnabled, PreserveSensors: true, TimerAction: timerPreserve, ExpectedConfigSHA256: configBytesSHA256(raw, false)}
+		st := agentInstallSpec{Arch: p.Arch, ServerURL: p.ServerURL, HubBinaryBase: p.HubBinaryBase, InstallBinary: p.InstallBinary, SkipConfig: true, ManageSensors: true, EBPFEnabled: cfg.EBPFEnabled, LogsEnabled: cfg.LogsEnabled, PreserveSensors: true, TimerAction: timerPreserve, ExpectedConfigSHA256: configBytesSHA256(raw, false)}
 		st = applyAgentInstallPolicy(st, cfg, existing, p.Spec)
 		return timerPreserve, stageAndInstallAgent(p.Remote, p.Rand, p.StagePrefix, st)
 	}
@@ -360,10 +367,11 @@ func applyAgentProvisionPlan(p agentProvisionPlan) (autoUpgradeTimerAction, erro
 				timerAction = timerDisable
 			}
 		}
-		manage := p.Spec.EnableEBPF != nil || (cfg.EBPFEnabled && (p.Spec.EnableLogs != nil || p.UnitMissing))
+		manage := p.Spec.EnableEBPF != nil || p.UnitMissing || (cfg.EBPFEnabled && p.Spec.EnableLogs != nil)
 		st.ConfigYAML, st.BackupConfig, st.AtomicConfig, st.SkipUnit = out, true, true, p.UnitExists
 		st.ManageSensors, st.SkipSensors = manage, !manage
-		st.PreserveSensors = p.UnitMissing && p.Spec.EnableEBPF == nil && p.Spec.EnableLogs == nil
+		st.PreserveSensors = p.UnitMissing && p.Spec.EnableEBPF == nil
+		st.RefreshSensorsOnly = p.Spec.EnableEBPF == nil && p.Spec.EnableLogs != nil && cfg.EBPFEnabled
 	default:
 		return timerPreserve, errors.New("unknown agent provision mode")
 	}

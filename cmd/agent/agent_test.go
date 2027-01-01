@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1373,7 +1375,7 @@ func TestClientSubmitRuntimeEventsRequiresToken(t *testing.T) {
 	}
 }
 
-func TestRunFlagsRuntimeSensorOptIn(t *testing.T) {
+func TestRunFlagsRuntimeSensor(t *testing.T) {
 	t.Parallel()
 	fs, rv := newRunFlagSet()
 	if err := fs.Parse(nil); err != nil {
@@ -1385,8 +1387,8 @@ func TestRunFlagsRuntimeSensorOptIn(t *testing.T) {
 	cfg := config.DefaultAgentConfig()
 	cfg.RuntimeInterval = 0
 	rv.apply(fs, &cfg)
-	if cfg.EBPFEnabled {
-		t.Error("EBPFEnabled = true by default, want false")
+	if !cfg.EBPFEnabled || fs.Lookup("enable-ebpf").DefValue != "true" {
+		t.Error("run should enable eBPF by default")
 	}
 	if cfg.RuntimeInterval != 30*time.Second {
 		t.Errorf("RuntimeInterval = %s, want 30s fallback", cfg.RuntimeInterval)
@@ -1394,15 +1396,175 @@ func TestRunFlagsRuntimeSensorOptIn(t *testing.T) {
 
 	fs2, rv2 := newRunFlagSet()
 	if err := fs2.Parse([]string{"--enable-ebpf", "--runtime-interval", "15s"}); err != nil {
-		t.Fatalf("parse opt-in flags: %v", err)
+		t.Fatalf("parse flags: %v", err)
 	}
 	cfg2 := config.DefaultAgentConfig()
+	cfg2.EBPFEnabled = false
 	rv2.apply(fs2, &cfg2)
 	if !cfg2.EBPFEnabled {
 		t.Error("EBPFEnabled = false after --enable-ebpf, want true")
 	}
 	if cfg2.RuntimeInterval != 15*time.Second {
 		t.Errorf("RuntimeInterval = %s, want 15s", cfg2.RuntimeInterval)
+	}
+}
+
+func TestRunEBPFOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		flags            []string
+		configured, want bool
+	}{
+		{nil, false, false},
+		{[]string{"--disable-ebpf"}, true, false},
+		{[]string{"--enable-ebpf=false"}, true, false},
+		{[]string{"--disable-ebpf=false"}, false, true},
+		{[]string{"--enable-ebpf=false", "--disable-ebpf"}, true, false},
+		{[]string{"--enable-ebpf", "--disable-ebpf=false"}, false, true},
+		{[]string{"--disable-ebpf", "--enable-ebpf=false"}, true, false},
+		{[]string{"--enable-ebpf", "--enable-ebpf"}, false, true},
+		{[]string{"--disable-ebpf", "--disable-ebpf"}, true, false},
+	} {
+		fs, rv := newRunFlagSet()
+		if err := fs.Parse(tc.flags); err != nil {
+			t.Fatal(err)
+		}
+		if err := rv.validate(fs); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.DefaultAgentConfig()
+		cfg.EBPFEnabled = tc.configured
+		rv.apply(fs, &cfg)
+		if cfg.EBPFEnabled != tc.want {
+			t.Errorf("%v: enabled = %t, want %t", tc.flags, cfg.EBPFEnabled, tc.want)
+		}
+	}
+}
+
+func TestEBPFFlagConflicts(t *testing.T) {
+	for _, command := range []string{"run", "scan"} {
+		for _, flags := range [][]string{
+			{"--enable-ebpf", "--disable-ebpf"},
+			{"--enable-ebpf=false", "--disable-ebpf=false"},
+			{"--enable-ebpf=false", "--enable-ebpf"},
+			{"--enable-ebpf", "--enable-ebpf=false"},
+			{"--disable-ebpf", "--disable-ebpf=false"},
+			{"--disable-ebpf=false", "--disable-ebpf"},
+		} {
+			args := append([]string{command}, flags...)
+			code, _, stderr := captureCLIOutput(t, func() int { return runCLI(args) })
+			if code != 2 || !strings.Contains(stderr, "--enable-ebpf conflicts with --disable-ebpf") {
+				t.Errorf("%v: code %d, stderr %q", args, code, stderr)
+			}
+		}
+	}
+}
+
+func stubUnavailableSensor(t *testing.T, startErr error, wantStarts int) {
+	t.Helper()
+	start, collect := startRuntimeSensorFn, collectAllFn
+	var starts int
+	t.Cleanup(func() {
+		startRuntimeSensorFn, collectAllFn = start, collect
+		if starts != wantStarts {
+			t.Errorf("sensor started %d times, want %d", starts, wantStarts)
+		}
+	})
+	startRuntimeSensorFn = func(*ebpf.Sensor, context.Context) error {
+		starts++
+		return startErr
+	}
+	collectAllFn = func(_ context.Context, opts collectors.Options) models.SnapshotFacts {
+		return models.SnapshotFacts{Host: models.HostMetadata{Hostname: "posture-host"}, RuntimeSensor: opts.RuntimeSensor}
+	}
+}
+
+func TestScanEBPFRequiresExplicitEnable(t *testing.T) {
+	stubUnavailableSensor(t, nil, 3)
+	cfg := filepath.Join(t.TempDir(), "agent.yaml")
+	if err := os.WriteFile(cfg, []byte("runtime: {enabled: true}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range [][]string{
+		nil, {"--disable-ebpf"}, {"--enable-ebpf=false"}, {"--disable-ebpf=false"}, {"--enable-ebpf"},
+		{"--enable-ebpf", "--disable-ebpf=false"}, {"--disable-ebpf", "--enable-ebpf=false"},
+		{"--enable-ebpf", "--enable-ebpf"}, {"--disable-ebpf", "--disable-ebpf"},
+	} {
+		enabled := slices.Contains(flags, "--enable-ebpf")
+		t.Setenv("VULNFROG_ENABLE_EBPF", strconv.FormatBool(!enabled))
+		args := append([]string{"scan", "--config", cfg, "--json"}, flags...)
+		code, stdout, stderr := captureCLIOutput(t, func() int { return runCLI(args) })
+		var facts models.SnapshotFacts
+		if err := json.Unmarshal([]byte(stdout), &facts); err != nil || code != 0 || facts.Host.Hostname != "posture-host" {
+			t.Fatalf("%v: code %d, err %v, stderr %q", args, code, err, stderr)
+		}
+		if enabled {
+			if facts.RuntimeSensor == nil || !facts.RuntimeSensor.Enabled || facts.RuntimeSensor.Active || strings.Count(stderr, "ebpf sensor unavailable") != 1 {
+				t.Errorf("explicit scan: sensor %+v, stderr %q", facts.RuntimeSensor, stderr)
+			}
+		} else if facts.RuntimeSensor != nil || stderr != "" {
+			t.Errorf("%v: sensor %+v, stderr %q", args, facts.RuntimeSensor, stderr)
+		}
+	}
+}
+
+func TestRunDaemonEBPFUnavailableContinuesSnapshots(t *testing.T) {
+	stubUnavailableSensor(t, errors.New("sensor start failed"), 1)
+	var logs bytes.Buffer
+	orig := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(orig)
+
+	snapshots := make(chan SnapshotRequest, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case snapshotPath:
+			req, _, ok := decodeSnapshotBody(t, r)
+			if ok {
+				snapshots <- req
+			}
+			_ = json.NewEncoder(w).Encode(SnapshotResponse{SnapshotID: "snap"})
+		case "/api/v1/ingest/heartbeat":
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: true})
+		default:
+			t.Errorf("unexpected daemon request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cfg := config.DefaultAgentConfig()
+	cfg.ServerURL, cfg.AgentToken = srv.URL, "agent-tok"
+	ctx, cancel := context.WithCancel(t.Context())
+	reload := make(chan os.Signal, 1)
+	done := make(chan int, 1)
+	go func() { done <- runDaemonWithReload(ctx, cfg, reload) }()
+	defer func() {
+		cancel()
+		if code := <-done; code != 0 {
+			t.Errorf("daemon exit %d", code)
+		}
+		if strings.Count(logs.String(), "ebpf sensor") != 1 || !strings.Contains(logs.String(), "continuing in posture-only mode") {
+			t.Errorf("expected one fallback warning, got %s", logs.String())
+		}
+		if strings.Contains(logs.String(), "ebpf sensor:") || strings.Contains(logs.String(), "ebpf sensor inactive:") {
+			t.Errorf("unexpected duplicate legacy ebpf warning:\n%s", logs.String())
+		}
+		if got := ebpfFallbackWarning("  ; ignored\n"); !strings.Contains(got, "(sensor did not activate)") {
+			t.Errorf("empty reason fallback = %q", got)
+		}
+	}()
+	for i := range 2 {
+		if i > 0 {
+			reload <- os.Interrupt
+		}
+		select {
+		case req := <-snapshots:
+			st := req.Facts.RuntimeSensor
+			if req.Facts.Host.Hostname != "posture-host" || st == nil || !st.Enabled || st.Active || st.Mode != models.RuntimeModeUnavailable || st.Reason == "" {
+				t.Fatalf("snapshot %d: host %q, sensor %+v", i, req.Facts.Host.Hostname, st)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing posture snapshot %d", i)
+		}
 	}
 }
 

@@ -1060,7 +1060,7 @@ type deployAgentYAML struct {
 }
 
 func renderDeployAgentYAML(profile deployProfile) (string, error) {
-	return renderAgentYAML(profile.BaseURL, profile.AgentTLSMinVersion, false, false, nil)
+	return renderAgentYAML(profile.BaseURL, profile.AgentTLSMinVersion, false, true, nil)
 }
 func renderDeployAgentServiceUnit() string {
 	return renderAgentSystemdUnit(deployRemoteAgentBinary, deployRemoteAgentConfig, deployRemoteAgentToken, deployRemoteAgentStateDir)

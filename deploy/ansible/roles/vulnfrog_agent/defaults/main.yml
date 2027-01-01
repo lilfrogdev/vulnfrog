@@ -7,7 +7,7 @@ vulnfrog_agent_server_url: "https://vulnfrog.example.com"
 vulnfrog_agent_interval: "5m"
 vulnfrog_agent_inventory_interval: "60m"
 vulnfrog_agent_logs_enabled: false
-vulnfrog_agent_ebpf_enabled: false
+vulnfrog_agent_ebpf_enabled: true
 vulnfrog_agent_retain_process_args: false
 vulnfrog_agent_tags: {}
 # Optional 64-hex SHA-256 override; when empty, SHA256SUMS from the release is used.
@@ -33,4 +33,6 @@ vulnfrog_agent_systemd_dir: /etc/systemd/system
 vulnfrog_agent_unit_path: "{{ vulnfrog_agent_systemd_dir }}/{{ vulnfrog_agent_service_name }}.service"
 vulnfrog_agent_ebpf_dropin_dir: "{{ vulnfrog_agent_systemd_dir }}/{{ vulnfrog_agent_service_name }}.service.d"
 vulnfrog_agent_ebpf_dropin_path: "{{ vulnfrog_agent_ebpf_dropin_dir }}/ebpf.conf"
+vulnfrog_agent_sensors_dropin_path: "{{ vulnfrog_agent_ebpf_dropin_dir }}/sensors.conf"
+vulnfrog_agent_posture_only_dropin_path: "{{ vulnfrog_agent_ebpf_dropin_dir }}/posture-only.conf"
 vulnfrog_agent_manage_service: true
