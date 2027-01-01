@@ -350,6 +350,12 @@ detect_existing_yaml_awk() {
         if (mode == "sensors" && (ctx == "root" || ctx == "agent") && (k == "runtime" || k == "logs")) return ctx "." k
         return "other"
     }
+    function sensor_section(ctx) { return mode == "sensors" && ctx != "root" && ctx != "other" }
+    function yaml_null(v) { return v == "" || v ~ /^(~|null|Null|NULL)$/ }
+    function check_section_scalar(ctx, v, quoted) {
+        # Only runtime and logs may be null. The agent wrapper must always be a mapping.
+        if (sensor_section(ctx) && (ctx == "agent" || quoted || !yaml_null(v))) bad = 1
+    }
     function mark_key(mid, k,    id) {
         id = mid SUBSEP k
         if (KDUP[id]) { bad = 1; return 0 }
@@ -357,9 +363,9 @@ detect_existing_yaml_awk() {
         return 1
     }
     function record_value(ctx, k, v, quoted) {
-        if (!expecting(ctx, k)) return
+        if (!expecting(ctx, k)) { check_section_scalar(child_ctx(ctx, k), v, quoted); return }
         if (mode == "sensors") {
-            if (!quoted && (v == "" || v ~ /^(~|null|Null|NULL)$/)) {
+            if (!quoted && yaml_null(v)) {
                 if (k != "enabled") sensor[ctx,k] = 0
             } else if ((!quoted && v ~ /^(true|True|TRUE)$/) || v ~ /^(y|Y|yes|Yes|YES|on|On|ON)$/) sensor[ctx,k] = 1
             else if ((!quoted && v ~ /^(false|False|FALSE)$/) || v ~ /^(n|N|no|No|NO|off|Off|OFF)$/) sensor[ctx,k] = 0
@@ -508,7 +514,7 @@ detect_existing_yaml_awk() {
             c = substr(buf, p, 1); child = child_ctx(ctx, k)
             if (c == "," || c == "}") { record_value(ctx, k, "", 0); if (c == "}") return p + 1; p++; expect_key = 1; continue }
             if (c == "{") { if (expecting(ctx, k)) { bad = 1; return p }; if (child == "agent") seen_agent = 1; p = fm(p, child); if (bad) return p; expect_key = 0; continue }
-            if (c == "[") { if (expecting(ctx, k)) { bad = 1; return p }; p = skipseq(p); if (bad) return p; expect_key = 0; continue }
+            if (c == "[") { if (expecting(ctx, k) || sensor_section(child)) { bad = 1; return p }; p = skipseq(p); if (bad) return p; expect_key = 0; continue }
             if (c == "|" || c == ">") { bad = 1; return p }
             if (c == "\"" || c == "\047") { e = qe(p, c, 0); if (!e) return N + 1; v = substr(buf, p + 1, e - p - 2); if (c == "\"") v = unesc(v); record_value(ctx, k, v, 1); p = e; expect_key = 0; continue }
             if (c == "&" || c == "*" || c == "!" || c == "]" || c == "}") { bad = 1; return p }
@@ -557,13 +563,20 @@ detect_existing_yaml_awk() {
         }
         bad = 1; return N + 1
     }
-    function parse_block_key_value(p, ind, ctx, k,    c, c2, e, v, np) {
+    function parse_block_key_value(p, ind, ctx, k,    c, c2, e, v, np, child) {
+        child = child_ctx(ctx, k)
         p = skip_hspace(p)
         c = (p <= N) ? substr(buf, p, 1) : ""
         if (c == "\r") c = ""
         if (c == "\n") { p = p + 1; c = "" }
         else if (c == "#") { p = eol(p); c = "" }
         if (c == "") {
+            if (sensor_section(child)) {
+                np = peek_content(p)
+                if (child == "agent" && (np > N || PL_IND <= ind)) { bad = 1; return p }
+                # Check the section value here so indentless lists under unrelated keys remain valid.
+                if (np <= N && PL_IND >= ind && substr(buf, np, 2) ~ /^-[ \t\r\n]/) { bad = 1; return p }
+            }
             if (expecting(ctx, k)) {
                 if (peek_content(p) > N || PL_IND <= ind) { record_value(ctx, k, "", 0); return p }
                 c2 = substr(buf, PL_START, 1)
@@ -587,10 +600,10 @@ detect_existing_yaml_awk() {
                 v = RV; record_value(ctx, k, v, 0); if (bad) return np
                 return ensure_no_deeper(np, ind)
             }
-            bd++; bi[bd] = ind; bs[bd] = child_ctx(ctx, k); bid[bd] = ++mseq
+            bd++; bi[bd] = ind; bs[bd] = child; bid[bd] = ++mseq
             return p
         }
-        if (expecting(ctx, k)) {
+        if (expecting(ctx, k) || (sensor_section(child) && c != "{")) {
             if (c == "&" || c == "*" || c == "!" || c == "{" || c == "[" || c == "}" || c == "]" || c == ",") { bad = 1; return p }
             if (c == "|" || c == ">") {
                 if (k != "upgrade_pubkey" || c == ">") { bad = 1; return p }
@@ -612,7 +625,7 @@ detect_existing_yaml_awk() {
         if (c == "&" || c == "*" || c == "!" || c == "}" || c == "]" || c == ",") { bad = 1; return p }
         if (c == "|" || c == ">") { np = parse_block_header(p); if (bad) return np; return collect_block(np, ind) }
         if (c == "{" || c == "[") {
-            if (c == "{") { if (child_ctx(ctx, k) == "agent") seen_agent = 1; np = fm(p, child_ctx(ctx, k)) } else np = skipseq(p)
+            if (c == "{") { if (child == "agent") seen_agent = 1; np = fm(p, child) } else np = skipseq(p)
             if (bad) return np
             np = finish_scalar_line(np); if (bad) return np
             return ensure_no_deeper(np, ind)
@@ -623,6 +636,7 @@ detect_existing_yaml_awk() {
     }
     function process_line_content(p, ind, ctx,    c, kp, e, np) {
         c = substr(buf, p, 1)
+        if (sensor_section(ctx) && (c == "[" || c == "|" || c == ">")) { bad = 1; return p }
         if (c == "{" || c == "[") {
             if (bd == 1 && ctx == "root") {
                 if (c == "[") { bad = 1; return p }
@@ -645,6 +659,11 @@ detect_existing_yaml_awk() {
         }
         if (bd == 1 && ctx == "root") { bad = 1; return p }
         if (c == "&" || c == "*" || c == "!") { bad = 1; return p }
+        if (sensor_section(ctx)) {
+            np = read_plain_scalar_block(p); if (bad) return np
+            check_section_scalar(ctx, RV, 0)
+            return ensure_no_deeper(np, bi[bd])
+        }
         if (c == "\"" || c == "\047") { e = qe(p, c, 0); if (!e) return N + 1; return finish_scalar_line(e) }
         return read_plain_scalar_block(p)
     }
@@ -1191,6 +1210,27 @@ reconcile() {
     chmod "$3" "$1"; mv -f "$1" "$2"; CHANGED=1
 }
 dropin_present() { [ -e "$1" ] || [ -L "$1" ]; }
+posture_masked() {
+    { [ "$SYSTEMD" -eq 1 ] || [ -d /etc/systemd/system ]; } &&
+        dropin_present "$POSTURE_UNIT" && [ ! -f "$POSTURE_UNIT" ]
+}
+resolve_sensor_settings() {
+    ENABLE_EBPF=${REQUESTED_EBPF:-1}
+    if [ "$PRESERVE_CONFIG" -eq 1 ] || [ -z "$REQUESTED_EBPF" ]; then
+        if [ -f "$POSTURE_UNIT" ]; then
+            ENABLE_EBPF=0
+        elif [ "$EXISTING_CONFIG" -eq 1 ]; then
+            SENSOR_STATE=$(detect_existing_sensors "$CONFIG_FILE") || die "unable to determine existing sensor settings in $CONFIG_FILE"
+            case "$SENSOR_STATE" in ebpf=0*) ENABLE_EBPF=0 ;; *) ENABLE_EBPF=1 ;; esac
+            if [ "$PRESERVE_CONFIG" -eq 1 ]; then
+                case "$SENSOR_STATE" in *" logs=1") ENABLE_LOGS=1 ;; *) ENABLE_LOGS=0 ;; esac
+            fi
+        fi
+    fi
+    if { [ "$ENABLE_EBPF" -eq 0 ] || [ "$REQUESTED_EBPF" = 0 ]; } && posture_masked; then
+        die "$POSTURE_UNIT is masked or non-regular; remove it before disabling eBPF so systemd drops CAP_BPF and CAP_PERFMON"
+    fi
+}
 render_sensor_dropin() {
     if [ "$1" -eq 0 ]; then
         printf '# Optional posture-only systemd drop-in: /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf\n'
@@ -1300,8 +1340,7 @@ DOWNLOAD_BASE=$DEFAULT_DOWNLOAD_BASE
 ENROLL_TOKEN=${VULNFROG_ENROLL_TOKEN:-${VULNFROG_ENROLLMENT_TOKEN:-}}
 PAIR_MODE=0
 ENABLE_LOGS=0
-ENABLE_EBPF=1
-EBPF_SET=0
+REQUESTED_EBPF=""
 FIM_BLOCK=""
 CANARY_BLOCK=""
 SHA256=""
@@ -1431,10 +1470,10 @@ while [ $# -gt 0 ]; do
                 --disable-ebpf|--disable-ebpf=true|--enable-ebpf=false) ebpf_value=0 ;;
                 *) die "eBPF flags require true or false" ;;
             esac
-            if [ "$EBPF_SET" -eq 1 ] && [ "$ENABLE_EBPF" -ne "$ebpf_value" ]; then
+            if [ -n "$REQUESTED_EBPF" ] && [ "$REQUESTED_EBPF" -ne "$ebpf_value" ]; then
                 die "--enable-ebpf conflicts with --disable-ebpf"
             fi
-            ENABLE_EBPF=$ebpf_value; EBPF_SET=1; CONFIG_FLAGS_SET=1; shift
+            REQUESTED_EBPF=$ebpf_value; CONFIG_FLAGS_SET=1; shift
             ;;
         --fim-path|--canary-path|--tls-paths)
             [ $# -ge 2 ] || die "$1 requires a path"
@@ -1650,6 +1689,8 @@ fi
 EXISTING_CONFIG=0; [ -f "$CONFIG_FILE" ] && EXISTING_CONFIG=1
 EXISTING_UNIT=0; [ -f "$UNIT" ] && EXISTING_UNIT=1
 PRESERVE_CONFIG=0; if [ "$EXISTING_CONFIG" -eq 1 ] && [ "$REPLACE_CONFIG" -eq 0 ]; then PRESERVE_CONFIG=1; fi
+# Reject a blocked opt-out before creating directories or the upgrade lock. Recheck under lock.
+if posture_masked; then resolve_sensor_settings; fi
 EXISTING_AUTO_UPGRADE=0
 EXISTING_UPGRADE_PUBKEY=""
 EXISTING_UPGRADE_PUBKEY_IS_PEM=0
@@ -1770,21 +1811,7 @@ if [ -f "$CONFIG_FILE" ]; then
         die "agent upgrade policy changed concurrently during installation; rerun"
     fi
 fi
-if [ "$PRESERVE_CONFIG" -eq 1 ] || [ "$EBPF_SET" -eq 0 ]; then
-    if [ -f "$POSTURE_UNIT" ]; then
-        ENABLE_EBPF=0
-    elif [ "$EXISTING_CONFIG" -eq 1 ]; then
-        SENSOR_STATE=$(detect_existing_sensors "$CONFIG_FILE") || die "unable to determine existing sensor settings in $CONFIG_FILE"
-        case "$SENSOR_STATE" in ebpf=0*) ENABLE_EBPF=0 ;; *) ENABLE_EBPF=1 ;; esac
-        if [ "$PRESERVE_CONFIG" -eq 1 ]; then
-            case "$SENSOR_STATE" in *" logs=1") ENABLE_LOGS=1 ;; *) ENABLE_LOGS=0 ;; esac
-        fi
-    fi
-fi
-if [ "$ENABLE_EBPF" -eq 0 ] && { [ "$SYSTEMD" -eq 1 ] || [ -d /etc/systemd/system ]; } &&
-    dropin_present "$POSTURE_UNIT" && [ ! -f "$POSTURE_UNIT" ]; then
-    die "$POSTURE_UNIT is masked or non-regular; remove it before disabling eBPF so systemd drops CAP_BPF and CAP_PERFMON"
-fi
+resolve_sensor_settings
 if [ "$NEED_INSTALL" -eq 1 ]; then
     STAGE_BIN="${BIN}.tmp.$$"
     install -m 0755 "$TMP_FILE" "$STAGE_BIN"

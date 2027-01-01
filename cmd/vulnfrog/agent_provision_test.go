@@ -435,9 +435,10 @@ func TestEnrollSSHConfigOverridesMergeAndSensorSafety(t *testing.T) {
 			t.Fatalf("merge enable-ebpf false failed: %s", subRes.Error)
 		}
 		subCalls := subRunner.snapshot()
-		idx := deployFindText(subCalls, "rm -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf /etc/systemd/system/vulnfrog-agent.service.d/ebpf.conf")
-		if idx < 0 {
-			t.Fatalf("enable-ebpf=false did not remove stale sensors/ebpf drop-ins")
+		for _, name := range []string{"sensors.conf", "ebpf.conf"} {
+			if deployFindText(subCalls, "rm -f "+agentSensorsDropInDir+"/"+name) < 0 {
+				t.Fatalf("enable-ebpf=false did not remove stale %s", name)
+			}
 		}
 		if _, ok := subRunner.scpFiles["sensors.conf"]; ok {
 			t.Fatalf("enable-ebpf=false uploaded sensors.conf")
@@ -526,6 +527,96 @@ func TestEnrollSSHReplaceConfigPreservesTokenAndTLS13(t *testing.T) {
 	}
 	if len(runner.stdinSnapshot()) != 0 {
 		t.Fatalf("replace config reran enrollment with existing token")
+	}
+}
+
+func TestEnrollSSHReplaceConfigPreservesDropInMasks(t *testing.T) {
+	t.Parallel()
+	tools := enrollSSHToolBin(t, "sh", "test", "install", "flock", "sha256sum", "awk", "rm", "mv")
+	disabled := false
+	for _, tc := range []struct {
+		name    string
+		enabled *bool
+		target  string
+	}{
+		{"enabled masks", nil, "/dev/null"},
+		{"enabled regular links", nil, "operator.conf"},
+		{"disabled masks", &disabled, "/dev/null"},
+		{"disabled dangling links", &disabled, "missing.conf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := newProvisionAgentRunner(provisionExistingAgentYAML)
+			res := runProvisionEnrollHost(t, enrollSSHOptions{
+				ServerURL: "https://hub.example.com", NoWait: true, provisionBound: true,
+				Provision: config.AgentProvisionSpec{ReplaceConfig: true, Tags: map[string]string{"env": "prod"}, EnableEBPF: tc.enabled},
+			}, runner)
+			if res.Error != "" {
+				t.Fatal(res.Error)
+			}
+			calls := runner.snapshot()
+			idx := deployFindText(calls, "mv -f /etc/vulnfrog/agent.yaml.tmp")
+			if idx < 0 {
+				t.Fatal("missing replacement script")
+			}
+			script := calls[idx].Args[len(calls[idx].Args)-1]
+			stageArg, _, ok := strings.Cut(script, ";")
+			if !ok || !strings.HasPrefix(stageArg, "stage='/tmp/vulnfrog-agent-enroll-") {
+				t.Fatalf("unexpected staging directory: %q", stageArg)
+			}
+			root := t.TempDir()
+			stage := filepath.Join(root, "stage")
+			dir := filepath.Join(root, agentSensorsDropInDir)
+			cfg := filepath.Join(root, deployRemoteAgentConfig)
+			for _, path := range []string{stage, dir, filepath.Dir(cfg)} {
+				if err := os.MkdirAll(path, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(cfg, []byte(provisionExistingAgentYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for name, data := range runner.scpFiles {
+				if err := os.WriteFile(filepath.Join(stage, name), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			names := []string{"sensors.conf", "ebpf.conf"}
+			if tc.enabled == nil {
+				names = append(names, "posture-only.conf")
+			}
+			if err := os.WriteFile(filepath.Join(dir, "operator.conf"), []byte("custom\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range names {
+				if err := os.Symlink(tc.target, filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Run the actual staged command with unprivileged install in a temporary root.
+			script = strings.NewReplacer(
+				strings.Trim(strings.TrimPrefix(stageArg, "stage="), "'"), stage,
+				"/etc/", root+"/etc/", "/var/lib/", root+"/var/lib/",
+				"sudo ", "", "-o root -g root ", "",
+			).Replace(script)
+			cmd := exec.Command("sh", "-c", script)
+			cmd.Env = []string{"PATH=" + tools}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("install: %v\n%s", err, out)
+			}
+			for _, name := range names {
+				if got, err := os.Readlink(filepath.Join(dir, name)); err != nil || got != tc.target {
+					t.Errorf("lost %s link: %q, %v", name, got, err)
+				}
+			}
+			raw, err := os.ReadFile(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := config.ParseAgentConfigBytes(raw)
+			if err != nil || got.Tags["env"] != "prod" || got.EBPFEnabled != (tc.enabled == nil) {
+				t.Fatalf("unexpected replacement: %v\n%s", err, raw)
+			}
+		})
 	}
 }
 
@@ -749,8 +840,10 @@ func TestDeployAgentExplicitOverridesMergeAndSensorSafety(t *testing.T) {
 			t.Fatalf("runDeploy exit = %d stderr=%s", code, errOut)
 		}
 		calls := runner.snapshot()
-		if deployFindText(calls, "rm -f /etc/systemd/system/vulnfrog-agent.service.d/sensors.conf /etc/systemd/system/vulnfrog-agent.service.d/ebpf.conf") < 0 {
-			t.Fatalf("enable-ebpf=false did not remove stale sensors/ebpf drop-ins")
+		for _, name := range []string{"sensors.conf", "ebpf.conf"} {
+			if deployFindText(calls, "rm -f "+agentSensorsDropInDir+"/"+name) < 0 {
+				t.Fatalf("enable-ebpf=false did not remove stale %s", name)
+			}
 		}
 		if _, ok := runner.scpFiles["sensors.conf"]; ok {
 			t.Fatalf("enable-ebpf=false uploaded sensors.conf")

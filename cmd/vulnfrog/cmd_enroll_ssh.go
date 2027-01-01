@@ -683,11 +683,16 @@ func agentInstallScript(stageDir string, spec agentInstallSpec) string {
 			cmd := "if ! sudo test -f " + posture + " && ! sudo test -f " + sensors + " && ! sudo test -f " + ebpfDrop + "; then " + installCmd + "; fi"
 			parts = append(parts, "sudo install -d -o root -g root -m 0755 "+agentSensorsDropInDir, cmd)
 		default:
-			stale := posture + " " + ebpfDrop
+			// Replacement manages regular drop-ins only. Preserve operator links, including systemd masks.
+			stale := posture
 			if !spec.EBPFEnabled {
-				stale = sensors + " " + ebpfDrop
+				stale = sensors
 			}
-			parts = append(parts, "sudo install -d -o root -g root -m 0755 "+agentSensorsDropInDir, installCmd, "sudo rm -f "+stale)
+			parts = append(parts, "sudo install -d -o root -g root -m 0755 "+agentSensorsDropInDir,
+				"if ! sudo test -L "+dest+" && { ! sudo test -e "+dest+" || sudo test -f "+dest+"; }; then "+installCmd+"; fi")
+			for _, path := range []string{stale, ebpfDrop} {
+				parts = append(parts, "if sudo test -f "+path+" && ! sudo test -L "+path+"; then sudo rm -f "+path+"; fi")
+			}
 		}
 	}
 	body := strings.Join(parts, " && ")

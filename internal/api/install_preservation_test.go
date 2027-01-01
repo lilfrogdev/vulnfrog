@@ -51,7 +51,7 @@ func newPreservationHarness(t *testing.T) *installHarness {
 	if err != nil {
 		t.Fatalf("read harness script: %v", err)
 	}
-	patched := strings.ReplaceAll(string(raw), "[ -d /etc/systemd/system ]", "[ -d \"$CONFIG_DIR\" ]")
+	patched := strings.ReplaceAll(string(raw), "[ -d /etc/systemd/system ]", "[ -d "+shQuoteTest(filepath.Dir(h.unitPath))+" ]")
 	if patched == string(raw) {
 		t.Fatal("harness script missing systemd directory guard")
 	}
@@ -309,6 +309,8 @@ func TestInstallScriptEBPF(t *testing.T) {
 		{"upgrade", "ebpf_enabled: true\n", []string{"--upgrade"}, false},
 		{"reconfigure", "ebpf_enabled: true\n", []string{"--reconfigure", "--tag", "env=prod"}, false},
 		{"disable", "ebpf_enabled: true\n", []string{"--reconfigure", "--disable-ebpf"}, true},
+		{"preserve disable", "ebpf_enabled: true\n", []string{"--disable-ebpf"}, true},
+		{"preserve explicit false", "ebpf_enabled: true\n", []string{"--enable-ebpf=false"}, true},
 		{"fresh disable", "", []string{"--disable-ebpf"}, true},
 		{"upgrade disabled", "runtime: {enabled: false}\n", []string{"--upgrade"}, true},
 	} {
@@ -345,7 +347,7 @@ func TestInstallScriptEBPF(t *testing.T) {
 			if err == nil || !strings.Contains(out, mask+" is masked or non-regular") {
 				t.Fatalf("expected rejection before install, got %v\n%s", err, out)
 			}
-			absent(t, h.configFile+".bak")
+			absent(t, h.configFile+".bak", h.upgradeStateDir)
 			if tc.yaml == "" {
 				absent(t, h.configFile, h.unitPath, h.sensorsUnit, h.binPath)
 				return
@@ -355,6 +357,56 @@ func TestInstallScriptEBPF(t *testing.T) {
 			assertPreservationFile(t, h.unitPath, preservationUnit)
 			assertPreservationFile(t, h.sensorsUnit, managedSensors)
 		})
+	}
+	for _, kind := range []string{"masked", "dangling", "directory", "fifo"} {
+		for _, flag := range []string{"--disable-ebpf", "--enable-ebpf=false"} {
+			for _, replace := range []bool{false, true} {
+				t.Run(fmt.Sprintf("missing units/%s/%s/replace=%t", kind, flag, replace), func(t *testing.T) {
+					t.Parallel()
+					h := newPreservationTestHarness(t)
+					h.precreateToken()
+					const raw = "ebpf_enabled: true\n"
+					writePreservationFile(t, h.configFile, raw, 0o600)
+					if err := os.MkdirAll(h.dropinDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					mask := filepath.Join(h.dropinDir, "posture-only.conf")
+					var err error
+					switch kind {
+					case "masked":
+						err = os.Symlink("/dev/null", mask)
+					case "dangling":
+						err = os.Symlink("missing.conf", mask)
+					case "directory":
+						err = os.Mkdir(mask, 0o755)
+					case "fifo":
+						err = exec.Command("mkfifo", mask).Run()
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					before, err := os.Lstat(mask)
+					if err != nil {
+						t.Fatal(err)
+					}
+					url, ca := newPreservationAgentServer(t, []byte("#!/bin/sh\nexit 0\n"))
+					args := []string{"--download-url", url, flag}
+					if replace {
+						args = append(args, "--replace-agent-config")
+					}
+					out, err := h.run(args, h.restrictedPath(), ca)
+					if err == nil || !strings.Contains(out, mask+" is masked or non-regular") {
+						t.Fatalf("expected rejection before install, got %v\n%s", err, out)
+					}
+					if after, err := os.Lstat(mask); err != nil || !os.SameFile(before, after) {
+						t.Fatalf("posture drop-in changed: %v, %v", after, err)
+					}
+					assertPreservationFile(t, h.configFile, raw)
+					assertPreservationFile(t, h.tokenFile, "test-token\n")
+					absent(t, h.configFile+".bak", h.unitPath, h.sensorsUnit, h.binPath, h.upgradeStateDir)
+				})
+			}
+		}
 	}
 }
 
@@ -389,6 +441,33 @@ func TestInstallScriptEBPFYAMLParity(t *testing.T) {
 				want := fmt.Sprintf("ebpf=%d logs=%d\n", bit[cfg.EBPFEnabled], bit[cfg.LogsEnabled])
 				if err != nil || out != want {
 					t.Errorf("%q: got %q, %v, want %q", raw, out, err, want)
+				}
+			}
+			for _, raw := range []string{
+				"agent:\n", "agent: # comment\n  # no keys\n", "agent:\nebpf_enabled: false\n",
+				"agent:\n  # no keys\nebpf_enabled: false\n", "agent:\n  {}\n",
+				"agent:\n  # valid mapping\n  ebpf_enabled: false\n",
+				"agent: {runtime: {}, logs: ~}\n", "runtime:\nlogs:\n",
+				"runtime:\n  null\nlogs:\n  {}\n", "agent:\n  runtime:\n  logs: null\n",
+				"agent:\n  runtime:\n  - false\n", "agent:\n  logs:\n  - enabled: true\n",
+				"agent:\n  custom:\n  - enabled: true\n  runtime: {enabled: false}\n",
+			} {
+				check(raw)
+			}
+			for _, key := range []string{"agent", "runtime", "logs"} {
+				for _, v := range []string{"{}", "null", "Null", "NULL", "~", "false", "off", "true", "\"x\"", "\"null\"", "[]"} {
+					check(key + ": " + v + "\n")
+					check("{" + key + ": " + v + "}\n")
+					if key != "agent" {
+						check("agent: {" + key + ": " + v + "}\n")
+					}
+				}
+				for _, v := range []string{" |\n  x", " >\n  x", "\n  - false", "\n  - enabled: true", "\n  []", "\n  false"} {
+					raw := key + ":" + v
+					check(raw + "\n")
+					if key != "agent" {
+						check("agent:\n  " + strings.ReplaceAll(raw, "\n", "\n  ") + "\n")
+					}
 				}
 			}
 			values := strings.Fields("true True TRUE false False FALSE null Null NULL ~")
