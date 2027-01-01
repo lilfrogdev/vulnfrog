@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -750,6 +752,1044 @@ func TestComputePostureScoreUnexposedPenaltyMonotonic(t *testing.T) {
 	promotedScore := ComputePostureScore(promoted)
 	if promotedScore > baseScore {
 		t.Fatalf("promoting unfixable CVE to KEV raised posture score from %d to %d", baseScore, promotedScore)
+	}
+}
+
+func TestComputePostureScoreTierMonotonicity(t *testing.T) {
+	dormantReachability := func() *models.ReachabilityDecision {
+		return &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}
+	}
+	cveFinding := func(severity models.Severity, evidence map[string]any, reachability *models.ReachabilityDecision) models.Finding {
+		return models.Finding{
+			Severity:     severity,
+			Category:     models.CategoryCVE,
+			Status:       models.FindingStatusOpen,
+			Evidence:     evidence,
+			Reachability: reachability,
+		}
+	}
+	target := func(severity models.Severity, state string) models.Finding {
+		switch state {
+		case "dormant_unfixable":
+			return cveFinding(severity, map[string]any{
+				"exposed": false, "running": false, "package": "libssl3", "fix_available": false, "epss_score": 0.01,
+			}, dormantReachability())
+		case "dormant_fixable":
+			return cveFinding(severity, map[string]any{
+				"exposed": false, "running": false, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01,
+			}, dormantReachability())
+		case "active_unfixable":
+			return cveFinding(severity, map[string]any{
+				"exposed": false, "running": true, "package": "libssl3", "fix_available": false, "epss_score": 0.01,
+			}, nil)
+		case "active_fixable":
+			return cveFinding(severity, map[string]any{
+				"exposed": false, "running": true, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01,
+			}, nil)
+		case "loaded_library_unfixable":
+			return cveFinding(severity, map[string]any{
+				"exposed": true, "exposure_linkage": ExposureLinkageLoadedLibrary, "package": "libssl3",
+				"fix_available": false, "epss_score": 0.01,
+			}, nil)
+		case "exposed_fixable":
+			return cveFinding(severity, map[string]any{
+				"exposed": true, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01,
+			}, nil)
+		case "exposed_direct":
+			return cveFinding(severity, map[string]any{
+				"exposed": true, "package": "libssl3", "fix_available": false, "epss_score": 0.01,
+			}, nil)
+		case "exposed_kev":
+			finding := cveFinding(severity, map[string]any{
+				"exposed": true, "exposure_linkage": ExposureLinkageLoadedLibrary, "package": "libssl3",
+				"fix_available": false, "epss_score": 0.01,
+			}, nil)
+			finding.KEV = true
+			return finding
+		case "exposed_high_epss":
+			return cveFinding(severity, map[string]any{
+				"exposed": true, "exposure_linkage": ExposureLinkageLoadedLibrary, "package": "libssl3",
+				"fix_available": false, "epss_score": 0.5,
+			}, nil)
+		case "exposed_nan_epss":
+			return cveFinding(severity, map[string]any{
+				"exposed": true, "exposure_linkage": ExposureLinkageLoadedLibrary, "package": "libssl3",
+				"fix_available": false, "epss_score": math.NaN(),
+			}, nil)
+		case "exposed_unknown_fix":
+			return cveFinding(severity, map[string]any{
+				"exposed": true, "exposure_linkage": ExposureLinkageLoadedLibrary, "package": "libssl3",
+				"fix_available": false, "fix_status": "unknown", "epss_score": 0.01,
+			}, nil)
+		}
+		t.Fatalf("unknown target state %q", state)
+		return models.Finding{}
+	}
+	findings := func(count int, severity models.Severity, state string) []models.Finding {
+		out := make([]models.Finding, 0, count)
+		for range count {
+			out = append(out, target(severity, state))
+		}
+		return out
+	}
+	exposedPort := func() models.Finding {
+		return models.Finding{
+			RuleID:   RuleExposurePublicPort,
+			Severity: models.SeverityMedium,
+			Category: models.CategoryExposure,
+			Status:   models.FindingStatusOpen,
+		}
+	}
+
+	join := func(groups ...[]models.Finding) []models.Finding {
+		var out []models.Finding
+		for _, group := range groups {
+			out = append(out, group...)
+		}
+		return out
+	}
+	backgrounds := map[string][]models.Finding{
+		"empty": nil,
+		"light": {
+			{RuleID: RuleExposurePublicPort, Severity: models.SeverityHigh, Category: models.CategoryExposure, Status: models.FindingStatusOpen},
+			{RuleID: RuleRuntimeSuspiciousOutbound, Severity: models.SeverityMedium, Category: models.CategoryRuntime, Status: models.FindingStatusOpen},
+			{Severity: models.SeverityMedium, Category: models.CategoryCVE, Status: models.FindingStatusOpen, Evidence: map[string]any{
+				"exposed": true, "package": "openssl", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01,
+			}},
+		},
+		"saturated_tier1_caps": join(
+			findings(40, models.SeverityCritical, "exposed_fixable"),
+			findings(40, models.SeverityHigh, "exposed_fixable"),
+			findings(40, models.SeverityMedium, "exposed_fixable"),
+			findings(40, models.SeverityLow, "exposed_fixable"),
+		),
+		"saturated_tier2_caps": join(
+			findings(200, models.SeverityCritical, "loaded_library_unfixable"),
+			findings(200, models.SeverityHigh, "loaded_library_unfixable"),
+			findings(200, models.SeverityMedium, "loaded_library_unfixable"),
+			findings(200, models.SeverityLow, "loaded_library_unfixable"),
+			findings(200, models.SeverityHigh, "active_fixable"),
+		),
+		"saturated_combined_tier2_subcap": join(
+			findings(2, models.SeverityCritical, "loaded_library_unfixable"),
+			findings(1, models.SeverityHigh, "loaded_library_unfixable"),
+			findings(200, models.SeverityHigh, "active_fixable"),
+			[]models.Finding{exposedPort()},
+		),
+		"saturated_unexposed_dormant_curves": join(
+			findings(200, models.SeverityHigh, "active_fixable"),
+			findings(200, models.SeverityHigh, "dormant_fixable"),
+			findings(200, models.SeverityMedium, "dormant_unfixable"),
+		),
+		"mixed_severities": join(
+			findings(1, models.SeverityHigh, "exposed_fixable"),
+			findings(2, models.SeverityHigh, "active_fixable"),
+			findings(1, models.SeverityMedium, "dormant_fixable"),
+			findings(1, models.SeverityHigh, "dormant_unfixable"),
+			findings(2, models.SeverityLow, "active_unfixable"),
+			findings(1, models.SeverityLow, "exposed_fixable"),
+			findings(1, models.SeverityLow, "loaded_library_unfixable"),
+		),
+	}
+
+	transitions := [][2]string{
+		{"dormant_unfixable", "dormant_fixable"},
+		{"dormant_fixable", "active_fixable"},
+		{"active_fixable", "exposed_fixable"},
+		{"dormant_unfixable", "active_unfixable"},
+		{"active_unfixable", "loaded_library_unfixable"},
+		{"loaded_library_unfixable", "exposed_direct"},
+		{"loaded_library_unfixable", "exposed_kev"},
+		{"loaded_library_unfixable", "exposed_high_epss"},
+		{"loaded_library_unfixable", "exposed_nan_epss"},
+		{"loaded_library_unfixable", "exposed_fixable"},
+		{"loaded_library_unfixable", "exposed_unknown_fix"},
+		{"active_unfixable", "active_fixable"},
+		{"dormant_unfixable", "exposed_fixable"},
+		{"dormant_fixable", "exposed_fixable"},
+		{"active_fixable", "exposed_direct"},
+	}
+	severities := []models.Severity{models.SeverityCritical, models.SeverityHigh, models.SeverityMedium, models.SeverityLow}
+	for bgName, background := range backgrounds {
+		for _, severity := range severities {
+			for _, transition := range transitions {
+				base := append([]models.Finding(nil), background...)
+				before := append(append([]models.Finding(nil), base...), target(severity, transition[0]))
+				after := append(append([]models.Finding(nil), base...), target(severity, transition[1]))
+				beforeScore := ComputePostureScore(before)
+				afterScore := ComputePostureScore(after)
+				if afterScore > beforeScore {
+					t.Fatalf("background=%s severity=%s transition=%s->%s raised score from %d to %d",
+						bgName, severity, transition[0], transition[1], beforeScore, afterScore)
+				}
+			}
+		}
+	}
+
+	chain := []string{"dormant_unfixable", "dormant_fixable", "active_fixable", "loaded_library_unfixable", "exposed_fixable"}
+	for _, severity := range severities {
+		prevScore := 101
+		for _, state := range chain {
+			score := ComputePostureScore([]models.Finding{target(severity, state)})
+			if score > prevScore {
+				t.Fatalf("severity=%s single-finding chain at %s raised score from %d to %d", severity, state, prevScore, score)
+			}
+			prevScore = score
+		}
+	}
+
+	for _, severity := range severities {
+		tier2Score := ComputePostureScore([]models.Finding{target(severity, "loaded_library_unfixable")})
+		tier3Score := ComputePostureScore([]models.Finding{target(severity, "active_unfixable")})
+		if tier2Score >= tier3Score {
+			t.Fatalf("severity=%s Tier 2 loaded-library score %d not below Tier 3 unfixable score %d", severity, tier2Score, tier3Score)
+		}
+	}
+
+	for _, state := range []string{"dormant_unfixable", "dormant_fixable"} {
+		if score := ComputePostureScore([]models.Finding{target(models.SeverityCritical, state)}); score != 99 {
+			t.Fatalf("single %s critical score = %d, want 99", state, score)
+		}
+	}
+	for _, state := range []string{"dormant_fixable", "dormant_unfixable"} {
+		large := findings(10000, models.SeverityCritical, state)
+		if score := ComputePostureScore(large); score < 94 {
+			t.Fatalf("10000 %s critical score = %d, want >= 94", state, score)
+		}
+	}
+
+	rng := rand.New(rand.NewPCG(0x5eed, 0xc0ffee))
+	tierStates := []string{"t1", "t2", "af", "au", "df", "du"}
+	upgradeTargets := [6][]int{
+		{},
+		{0},
+		{0},
+		{2, 1, 0},
+		{2, 0},
+		{4, 3, 2, 1, 0},
+	}
+	severityList := []models.Severity{models.SeverityLow, models.SeverityMedium, models.SeverityHigh, models.SeverityCritical}
+	var templates [6][4]models.Finding
+	for tier := 0; tier < 6; tier++ {
+		for sev := 0; sev < 4; sev++ {
+			templates[tier][sev] = postureCVEFinding(severityList[sev], tierStates[tier])
+		}
+	}
+	type tierEdge struct {
+		tier, sev, target int
+	}
+	var tierEdges []tierEdge
+	for tier := 0; tier < 6; tier++ {
+		for sev := 0; sev < 4; sev++ {
+			for _, target := range upgradeTargets[tier] {
+				tierEdges = append(tierEdges, tierEdge{tier: tier, sev: sev, target: target})
+			}
+		}
+	}
+	type sevEdge struct {
+		tier, sev int
+	}
+	var sevEdges []sevEdge
+	for tier := 0; tier < 6; tier++ {
+		for sev := 0; sev < 3; sev++ {
+			sevEdges = append(sevEdges, sevEdge{tier: tier, sev: sev})
+		}
+	}
+	for iter := 0; iter < 50000; iter++ {
+		var cells [6][4]int
+		dense := iter < 10
+		for tier := 0; tier < 6; tier++ {
+			for sev := 0; sev < 4; sev++ {
+				if dense || rng.IntN(100) < 3 {
+					cells[tier][sev] = rng.IntN(7)
+				}
+			}
+		}
+		var sEdge sevEdge
+		var tEdge tierEdge
+		addIndex := 0
+		kind := iter % 3
+		if iter >= 150 {
+			pair := iter / 3
+			switch kind {
+			case 0:
+				sEdge = sevEdges[pair%len(sevEdges)]
+				if cells[sEdge.tier][sEdge.sev] == 0 {
+					cells[sEdge.tier][sEdge.sev] = 1
+				}
+			case 1:
+				tEdge = tierEdges[pair%len(tierEdges)]
+				if cells[tEdge.tier][tEdge.sev] == 0 {
+					cells[tEdge.tier][tEdge.sev] = 1
+				}
+			case 2:
+				addIndex = pair % 24
+			}
+		}
+		addTier, addSev := addIndex/4, addIndex%4
+		total := 0
+		for tier := 0; tier < 6; tier++ {
+			for sev := 0; sev < 4; sev++ {
+				total += cells[tier][sev]
+			}
+		}
+		findings := make([]models.Finding, 0, total+24)
+		var first [6][4]int
+		for tier := 0; tier < 6; tier++ {
+			for sev := 0; sev < 4; sev++ {
+				first[tier][sev] = -1
+			}
+		}
+		for tier := 0; tier < 6; tier++ {
+			for sev := 0; sev < 4; sev++ {
+				for n := 0; n < cells[tier][sev]; n++ {
+					if first[tier][sev] < 0 {
+						first[tier][sev] = len(findings)
+					}
+					findings = append(findings, templates[tier][sev])
+				}
+			}
+		}
+		baseScore := ComputePostureScore(findings)
+		fail := func(kind string, tier, sev, targetTier, targetSev, score int) {
+			t.Fatalf("fuzz iter=%d %s tier=%s sev=%s targetTier=%s targetSev=%s raised score from %d to %d cells=%v",
+				iter, kind, tierStates[tier], severityList[sev],
+				tierStates[targetTier], severityList[targetSev], baseScore, score, cells)
+		}
+		var old models.Finding
+		if iter < 150 {
+			for tier := 0; tier < 6; tier++ {
+				for sev := 0; sev < 4; sev++ {
+					idx := first[tier][sev]
+					if idx < 0 {
+						continue
+					}
+					old = findings[idx]
+					if sev < 3 {
+						findings[idx] = templates[tier][sev+1]
+						if score := ComputePostureScore(findings); score > baseScore {
+							fail("severity_upgrade", tier, sev, tier, sev+1, score)
+						}
+						findings[idx] = old
+					}
+					for _, target := range upgradeTargets[tier] {
+						findings[idx] = templates[target][sev]
+						if score := ComputePostureScore(findings); score > baseScore {
+							fail("tier_upgrade", tier, sev, target, sev, score)
+						}
+						findings[idx] = old
+					}
+				}
+			}
+			baseLen := len(findings)
+			for tier := 0; tier < 6; tier++ {
+				for sev := 0; sev < 4; sev++ {
+					findings = append(findings, templates[tier][sev])
+					if score := ComputePostureScore(findings); score > baseScore {
+						fail("add_finding", tier, sev, tier, sev, score)
+					}
+					findings = findings[:baseLen]
+				}
+			}
+			continue
+		}
+		switch kind {
+		case 0:
+			severityIdx := first[sEdge.tier][sEdge.sev]
+			old = findings[severityIdx]
+			findings[severityIdx] = templates[sEdge.tier][sEdge.sev+1]
+			if score := ComputePostureScore(findings); score > baseScore {
+				fail("severity_upgrade", sEdge.tier, sEdge.sev, sEdge.tier, sEdge.sev+1, score)
+			}
+			findings[severityIdx] = old
+		case 1:
+			tierIdx := first[tEdge.tier][tEdge.sev]
+			old = findings[tierIdx]
+			findings[tierIdx] = templates[tEdge.target][tEdge.sev]
+			if score := ComputePostureScore(findings); score > baseScore {
+				fail("tier_upgrade", tEdge.tier, tEdge.sev, tEdge.target, tEdge.sev, score)
+			}
+			findings[tierIdx] = old
+		case 2:
+			findings = append(findings, templates[addTier][addSev])
+			if score := ComputePostureScore(findings); score > baseScore {
+				fail("add_finding", addTier, addSev, addTier, addSev, score)
+			}
+		}
+	}
+}
+
+func postureCVEFinding(severity models.Severity, state string) models.Finding {
+	dormantReachability := &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}
+	switch state {
+	case "t1":
+		return models.Finding{Severity: severity, Category: models.CategoryCVE, Status: models.FindingStatusOpen, Evidence: map[string]any{
+			"exposed": true, "package": "openssl", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01,
+		}}
+	case "t2":
+		return models.Finding{Severity: severity, Category: models.CategoryCVE, Status: models.FindingStatusOpen, Evidence: map[string]any{
+			"exposed": true, "exposure_linkage": ExposureLinkageLoadedLibrary, "package": "libssl3",
+			"fix_available": false, "epss_score": 0.01,
+		}}
+	case "af":
+		return models.Finding{Severity: severity, Category: models.CategoryCVE, Status: models.FindingStatusOpen, Evidence: map[string]any{
+			"exposed": false, "running": true, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01,
+		}}
+	case "au":
+		return models.Finding{Severity: severity, Category: models.CategoryCVE, Status: models.FindingStatusOpen, Evidence: map[string]any{
+			"exposed": false, "running": true, "package": "libssl3", "fix_available": false, "epss_score": 0.01,
+		}}
+	case "df":
+		return models.Finding{Severity: severity, Category: models.CategoryCVE, Status: models.FindingStatusOpen, Reachability: dormantReachability, Evidence: map[string]any{
+			"exposed": false, "running": false, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01,
+		}}
+	case "du":
+		return models.Finding{Severity: severity, Category: models.CategoryCVE, Status: models.FindingStatusOpen, Reachability: dormantReachability, Evidence: map[string]any{
+			"exposed": false, "running": false, "package": "libssl3", "fix_available": false, "epss_score": 0.01,
+		}}
+	}
+	panic("unknown CVE state: " + state)
+}
+
+func TestComputePostureScoreCVERepros(t *testing.T) {
+	type itemSpec struct {
+		count int
+		sev   models.Severity
+		state string
+	}
+	build := func(specs ...itemSpec) []models.Finding {
+		var out []models.Finding
+		for _, spec := range specs {
+			for range spec.count {
+				out = append(out, postureCVEFinding(spec.sev, spec.state))
+			}
+		}
+		return out
+	}
+	assertNotRaised := func(name string, before, after []models.Finding) {
+		t.Helper()
+		beforeScore := ComputePostureScore(before)
+		afterScore := ComputePostureScore(after)
+		if afterScore > beforeScore {
+			t.Fatalf("%s raised score from %d to %d", name, beforeScore, afterScore)
+		}
+	}
+	upgrades := map[string][]string{
+		"du": {"df", "au", "af", "t2", "t1"},
+		"df": {"af", "t1"},
+		"au": {"af", "t2", "t1"},
+		"af": {"t1"},
+		"t2": {"t1"},
+	}
+	severityNext := map[models.Severity]models.Severity{
+		models.SeverityLow:      models.SeverityMedium,
+		models.SeverityMedium:   models.SeverityHigh,
+		models.SeverityHigh:     models.SeverityCritical,
+		models.SeverityCritical: models.SeverityCritical,
+	}
+	checkAllUpgrades := func(name string, specs []itemSpec) {
+		t.Helper()
+		baseScore := ComputePostureScore(build(specs...))
+		for i, spec := range specs {
+			if spec.count == 0 {
+				continue
+			}
+			for _, targetState := range upgrades[spec.state] {
+				modified := append([]itemSpec(nil), specs...)
+				modified[i].count--
+				modified = append(modified, itemSpec{count: 1, sev: spec.sev, state: targetState})
+				if score := ComputePostureScore(build(modified...)); score > baseScore {
+					t.Fatalf("%s: upgrade %s->%s at %s raised score from %d to %d",
+						name, spec.state, targetState, spec.sev, baseScore, score)
+				}
+			}
+			if spec.sev != models.SeverityCritical {
+				nextSev := severityNext[spec.sev]
+				modified := append([]itemSpec(nil), specs...)
+				modified[i].count--
+				modified = append(modified, itemSpec{count: 1, sev: nextSev, state: spec.state})
+				if score := ComputePostureScore(build(modified...)); score > baseScore {
+					t.Fatalf("%s: severity promotion %s->%s on %s raised score from %d to %d",
+						name, spec.sev, nextSev, spec.state, baseScore, score)
+				}
+			}
+		}
+	}
+
+	before := build(itemSpec{3, models.SeverityCritical, "t1"}, itemSpec{1, models.SeverityCritical, "t2"}, itemSpec{1, models.SeverityCritical, "af"})
+	after := build(itemSpec{3, models.SeverityCritical, "t1"}, itemSpec{1, models.SeverityCritical, "t2"}, itemSpec{1, models.SeverityCritical, "t1"})
+	assertNotRaised("3 T1 Crit + 1 T2 Crit + 1 AF Crit -> expose AF Crit", before, after)
+	checkAllUpgrades("3 T1 Crit + 1 T2 Crit + 1 AF Crit", []itemSpec{
+		{3, models.SeverityCritical, "t1"}, {1, models.SeverityCritical, "t2"}, {1, models.SeverityCritical, "af"},
+	})
+
+	upgradeCases := []struct {
+		name  string
+		specs []itemSpec
+	}{
+		{"2 T1 Crit + 3 T2 Crit + 1 AF Crit", []itemSpec{
+			{2, models.SeverityCritical, "t1"}, {3, models.SeverityCritical, "t2"}, {1, models.SeverityCritical, "af"},
+		}},
+		{"4 T1 High + 1 T2 High + 1 AF High", []itemSpec{
+			{4, models.SeverityHigh, "t1"}, {1, models.SeverityHigh, "t2"}, {1, models.SeverityHigh, "af"},
+		}},
+		{"4 T1 Med + 1 T2 Med + 1 AF Med", []itemSpec{
+			{4, models.SeverityMedium, "t1"}, {1, models.SeverityMedium, "t2"}, {1, models.SeverityMedium, "af"},
+		}},
+		{"2 T1 Low + 1 T2 Low + 2 AF Low", []itemSpec{
+			{2, models.SeverityLow, "t1"}, {1, models.SeverityLow, "t2"}, {2, models.SeverityLow, "af"},
+		}},
+		{"3 T1 Crit + 1 T2 Crit + 1 DF Crit + 1 DF Med", []itemSpec{
+			{3, models.SeverityCritical, "t1"}, {1, models.SeverityCritical, "t2"},
+			{1, models.SeverityCritical, "df"}, {1, models.SeverityMedium, "df"},
+		}},
+		{"4 T1 High + 1 T2 High + 1 DF High + 1 AF Low + 2 AU Low", []itemSpec{
+			{4, models.SeverityHigh, "t1"}, {1, models.SeverityHigh, "t2"}, {1, models.SeverityHigh, "df"},
+			{1, models.SeverityLow, "af"}, {2, models.SeverityLow, "au"},
+		}},
+		{"2 T2 Crit + 1 T2 High + 1 AU Crit + 1 AF Low", []itemSpec{
+			{2, models.SeverityCritical, "t2"}, {1, models.SeverityHigh, "t2"},
+			{1, models.SeverityCritical, "au"}, {1, models.SeverityLow, "af"},
+		}},
+		{"1 T2 Crit + 2 T2 High + 1 T2 Low + 1 AU High + 1 DF Crit", []itemSpec{
+			{1, models.SeverityCritical, "t2"}, {2, models.SeverityHigh, "t2"}, {1, models.SeverityLow, "t2"},
+			{1, models.SeverityHigh, "au"}, {1, models.SeverityCritical, "df"},
+		}},
+		{"2 T2 Crit + 1 T2 Med + 1 T2 Low + 1 AU Med + 1 DF Crit", []itemSpec{
+			{2, models.SeverityCritical, "t2"}, {1, models.SeverityMedium, "t2"}, {1, models.SeverityLow, "t2"},
+			{1, models.SeverityMedium, "au"}, {1, models.SeverityCritical, "df"},
+		}},
+		{"1 T2 Crit + 2 T2 High + 1 T2 Low + 1 DU High + 1 AF Low + 7 AU Low", []itemSpec{
+			{1, models.SeverityCritical, "t2"}, {2, models.SeverityHigh, "t2"}, {1, models.SeverityLow, "t2"},
+			{1, models.SeverityHigh, "du"}, {1, models.SeverityLow, "af"}, {7, models.SeverityLow, "au"},
+		}},
+	}
+	for _, tc := range upgradeCases {
+		checkAllUpgrades(tc.name, tc.specs)
+	}
+
+	auBefore := build(itemSpec{2, models.SeverityCritical, "t2"}, itemSpec{1, models.SeverityHigh, "t2"}, itemSpec{1, models.SeverityCritical, "au"}, itemSpec{1, models.SeverityLow, "af"})
+	auAfter := build(itemSpec{3, models.SeverityCritical, "t2"}, itemSpec{1, models.SeverityHigh, "t2"}, itemSpec{1, models.SeverityLow, "af"})
+	assertNotRaised("promote AU Crit to T2 Crit", auBefore, auAfter)
+
+	caps := []struct {
+		name  string
+		specs []itemSpec
+		want  int
+	}{
+		{"5 T1 Crit", []itemSpec{{5, models.SeverityCritical, "t1"}}, 64},
+		{"5 T2 Crit", []itemSpec{{5, models.SeverityCritical, "t2"}}, 88},
+		{"200 T2 Crit", []itemSpec{{200, models.SeverityCritical, "t2"}}, 88},
+		{"200 T2 High", []itemSpec{{200, models.SeverityHigh, "t2"}}, 92},
+	}
+	for _, tc := range caps {
+		if score := ComputePostureScore(build(tc.specs...)); score != tc.want {
+			t.Fatalf("%s score = %d, want %d", tc.name, score, tc.want)
+		}
+	}
+}
+
+func TestComputePostureScoreSeverityPromotionMonotonic(t *testing.T) {
+	categoryFinding := func(category models.FindingCategory, severity models.Severity) models.Finding {
+		return models.Finding{Severity: severity, Category: category, Status: models.FindingStatusOpen}
+	}
+	checkPromotion := func(name string, before, after []models.Finding) {
+		t.Helper()
+		beforeScore := ComputePostureScore(before)
+		afterScore := ComputePostureScore(after)
+		if afterScore > beforeScore {
+			t.Fatalf("%s raised score from %d to %d", name, beforeScore, afterScore)
+		}
+	}
+	runtimeBefore := []models.Finding{
+		categoryFinding(models.CategoryRuntime, models.SeverityCritical),
+		categoryFinding(models.CategoryRuntime, models.SeverityCritical),
+		categoryFinding(models.CategoryRuntime, models.SeverityCritical),
+		categoryFinding(models.CategoryRuntime, models.SeverityHigh),
+	}
+	runtimeAfter := []models.Finding{
+		categoryFinding(models.CategoryRuntime, models.SeverityCritical),
+		categoryFinding(models.CategoryRuntime, models.SeverityCritical),
+		categoryFinding(models.CategoryRuntime, models.SeverityCritical),
+		categoryFinding(models.CategoryRuntime, models.SeverityCritical),
+	}
+	checkPromotion("3 runtime Crit + 1 High -> 4 runtime Crit", runtimeBefore, runtimeAfter)
+	if ComputePostureScore(runtimeBefore) != ComputePostureScore(runtimeAfter) {
+		t.Fatalf("runtime promotion scores differ: %d vs %d", ComputePostureScore(runtimeBefore), ComputePostureScore(runtimeAfter))
+	}
+
+	directBefore := []models.Finding{
+		categoryFinding(models.CategoryExposure, models.SeverityCritical),
+		categoryFinding(models.CategoryExposure, models.SeverityCritical),
+		categoryFinding(models.CategoryExposure, models.SeverityCritical),
+		categoryFinding(models.CategoryExposure, models.SeverityHigh),
+	}
+	directAfter := []models.Finding{
+		categoryFinding(models.CategoryExposure, models.SeverityCritical),
+		categoryFinding(models.CategoryExposure, models.SeverityCritical),
+		categoryFinding(models.CategoryExposure, models.SeverityCritical),
+		categoryFinding(models.CategoryExposure, models.SeverityCritical),
+	}
+	checkPromotion("3 direct Crit + 1 High -> 4 direct Crit", directBefore, directAfter)
+	if ComputePostureScore(directBefore) != ComputePostureScore(directAfter) {
+		t.Fatalf("direct promotion scores differ: %d vs %d", ComputePostureScore(directBefore), ComputePostureScore(directAfter))
+	}
+
+	t2Before := []models.Finding{
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityMedium, "t2"),
+	}
+	t2After := []models.Finding{
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityHigh, "t2"),
+		postureCVEFinding(models.SeverityHigh, "t2"),
+	}
+	checkPromotion("5 T2 High + 1 Med -> 6 T2 High", t2Before, t2After)
+	if ComputePostureScore(t2Before) != ComputePostureScore(t2After) {
+		t.Fatalf("T2 promotion scores differ: %d vs %d", ComputePostureScore(t2Before), ComputePostureScore(t2After))
+	}
+
+	rng := rand.New(rand.NewPCG(0xabc, 0xdef))
+	severities := []models.Severity{models.SeverityLow, models.SeverityMedium, models.SeverityHigh, models.SeverityCritical}
+	for iter := 0; iter < 1500; iter++ {
+		var counts [4]int
+		for sev := 0; sev < 4; sev++ {
+			counts[sev] = rng.IntN(7)
+		}
+		var candidates []int
+		for sev := 0; sev < 3; sev++ {
+			if counts[sev] > 0 {
+				candidates = append(candidates, sev)
+			}
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+		from := candidates[rng.IntN(len(candidates))]
+		buildCategory := func(levelCounts [4]int, kind string) []models.Finding {
+			var out []models.Finding
+			for sev := 0; sev < 4; sev++ {
+				for range levelCounts[sev] {
+					switch kind {
+					case "runtime":
+						out = append(out, categoryFinding(models.CategoryRuntime, severities[sev]))
+					case "direct":
+						out = append(out, categoryFinding(models.CategoryExposure, severities[sev]))
+					case "comp":
+						out = append(out, categoryFinding(models.CategoryCompliance, severities[sev]))
+					case "t1":
+						out = append(out, postureCVEFinding(severities[sev], "t1"))
+					case "t2":
+						out = append(out, postureCVEFinding(severities[sev], "t2"))
+					}
+				}
+			}
+			return out
+		}
+		for _, kind := range []string{"runtime", "direct", "comp", "t1", "t2"} {
+			promoted := counts
+			promoted[from]--
+			promoted[from+1]++
+			beforeScore := ComputePostureScore(buildCategory(counts, kind))
+			afterScore := ComputePostureScore(buildCategory(promoted, kind))
+			if afterScore > beforeScore {
+				t.Fatalf("%s severity promotion %s->%s counts=%v raised score from %d to %d",
+					kind, severities[from], severities[from+1], counts, beforeScore, afterScore)
+			}
+		}
+	}
+}
+
+func TestComputePostureScoreMalformedEvidenceFailClosed(t *testing.T) {
+	dormantEvidence := func() map[string]any {
+		return map[string]any{
+			"exposed": false, "running": false, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01,
+		}
+	}
+	reachability := func() *models.ReachabilityDecision {
+		return &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}
+	}
+	dormantBaseline := models.Finding{
+		Severity: models.SeverityHigh, Category: models.CategoryCVE, Status: models.FindingStatusOpen,
+		Evidence: dormantEvidence(), Reachability: reachability(),
+	}
+	activeBaseline := models.Finding{
+		Severity: models.SeverityHigh, Category: models.CategoryCVE, Status: models.FindingStatusOpen,
+		Evidence: dormantEvidence(),
+	}
+	dormantScore := ComputePostureScore([]models.Finding{dormantBaseline})
+	activeScore := ComputePostureScore([]models.Finding{activeBaseline})
+	if dormantScore <= activeScore {
+		t.Fatalf("dormant baseline score = %d, want above active score %d", dormantScore, activeScore)
+	}
+
+	malformedDormant := []struct {
+		name  string
+		key   string
+		value any
+	}{
+		{"epss string high", "epss_score", "0.5"},
+		{"epss json number high", "epss_score", json.Number("0.5")},
+		{"epss negative underflow string", "epss_score", "-1e-400"},
+		{"epss negative underflow json number", "epss_score", json.Number("-1e-400")},
+		{"epss negative zero float", "epss_score", math.Copysign(0, -1)},
+		{"epss negative inf", "epss_score", math.Inf(-1)},
+		{"epss positive inf", "epss_score", math.Inf(1)},
+		{"epss nan", "epss_score", math.NaN()},
+		{"epss negative", "epss_score", -0.1},
+		{"epss null", "epss_score", nil},
+		{"epss invalid string", "epss_score", "invalid"},
+		{"epss slice", "epss_score", []any{}},
+		{"running unknown", "running", "unknown"},
+		{"running null", "running", nil},
+		{"running number", "running", 1},
+		{"exposed null", "exposed", nil},
+		{"exposed slice", "exposed", []any{}},
+		{"fixed version slice", "fixed_version", []any{"3.0.14"}},
+		{"fixed version null", "fixed_version", nil},
+		{"fix available null", "fix_available", nil},
+		{"fix available string", "fix_available", "unknown"},
+		{"fix status number", "fix_status", 123},
+		{"fix status null", "fix_status", nil},
+		{"kev unknown", "kev", "unknown"},
+		{"kev null", "kev", nil},
+		{"kev number", "kev", 1},
+	}
+	for _, tc := range malformedDormant {
+		finding := dormantBaseline
+		finding.Evidence = dormantEvidence()
+		finding.Reachability = reachability()
+		finding.Evidence[tc.key] = tc.value
+		if score := ComputePostureScore([]models.Finding{finding}); score != activeScore {
+			t.Fatalf("%s score = %d, want fail-closed active score %d", tc.name, score, activeScore)
+		}
+	}
+	for _, offVal := range []string{"off", "OFF", " false ", "No", "0"} {
+		finding := dormantBaseline
+		finding.Evidence = dormantEvidence()
+		finding.Reachability = reachability()
+		finding.Evidence["running"] = offVal
+		finding.Evidence["exposed"] = offVal
+		if score := ComputePostureScore([]models.Finding{finding}); score != dormantScore {
+			t.Fatalf("valid false flag %q score = %d, want dormant score %d", offVal, score, dormantScore)
+		}
+	}
+
+	t2Valid := []models.Finding{postureCVEFinding(models.SeverityHigh, "t2")}
+	t1Valid := []models.Finding{postureCVEFinding(models.SeverityHigh, "t1")}
+	t2Score := ComputePostureScore(t2Valid)
+	t1Score := ComputePostureScore(t1Valid)
+	if t2Score <= t1Score {
+		t.Fatalf("T2 baseline score = %d, want above T1 score %d", t2Score, t1Score)
+	}
+	malformedT2 := []struct {
+		name  string
+		key   string
+		value any
+	}{
+		{"fixed version slice", "fixed_version", []any{"3.0.14"}},
+		{"fixed version null", "fixed_version", nil},
+		{"fix status number", "fix_status", 123},
+		{"fix status null", "fix_status", nil},
+		{"fix status unknown", "fix_status", "unknown"},
+		{"kev unknown", "kev", "unknown"},
+		{"kev null", "kev", nil},
+		{"fix available string", "fix_available", "false"},
+		{"fix available null", "fix_available", nil},
+		{"epss string high", "epss_score", "0.5"},
+		{"epss json number high", "epss_score", json.Number("0.5")},
+		{"epss negative underflow string", "epss_score", "-1e-400"},
+		{"epss negative underflow json number", "epss_score", json.Number("-1e-400")},
+		{"epss negative zero float", "epss_score", math.Copysign(0, -1)},
+		{"epss negative inf", "epss_score", math.Inf(-1)},
+		{"epss null", "epss_score", nil},
+		{"epss invalid string", "epss_score", "invalid"},
+	}
+	for _, tc := range malformedT2 {
+		finding := postureCVEFinding(models.SeverityHigh, "t2")
+		finding.Evidence[tc.key] = tc.value
+		if score := ComputePostureScore([]models.Finding{finding}); score != t1Score {
+			t.Fatalf("T2 %s score = %d, want T1 fail-closed score %d", tc.name, score, t1Score)
+		}
+	}
+
+	contradictory := func() []models.Finding {
+		target := postureCVEFinding(models.SeverityHigh, "du")
+		target.Evidence["fixed_version"] = "3.0.14"
+		return []models.Finding{
+			postureCVEFinding(models.SeverityLow, "af"),
+			postureCVEFinding(models.SeverityHigh, "du"),
+			target,
+		}
+	}
+	baseContradictory := ComputePostureScore(contradictory())
+	for _, tc := range []struct {
+		name   string
+		mutate func(*models.Finding)
+	}{
+		{"nil reachability", func(f *models.Finding) { f.Reachability = nil }},
+		{"reachable", func(f *models.Finding) {
+			f.Reachability = &models.ReachabilityDecision{State: models.Reachable, Coverage: models.ReachabilityCoverageComplete}
+		}},
+		{"running true", func(f *models.Finding) { f.Evidence["running"] = true }},
+		{"epss nil", func(f *models.Finding) { f.Evidence["epss_score"] = nil }},
+		{"epss neg zero", func(f *models.Finding) { f.Evidence["epss_score"] = math.Copysign(0, -1) }},
+		{"epss string high", func(f *models.Finding) { f.Evidence["epss_score"] = "0.5" }},
+		{"kev unknown", func(f *models.Finding) { f.Evidence["kev"] = "unknown" }},
+	} {
+		findings := contradictory()
+		tc.mutate(&findings[2])
+		if after := ComputePostureScore(findings); after > baseContradictory {
+			t.Fatalf("contradictory dormant fix evidence (%s) raised score from %d to %d", tc.name, baseContradictory, after)
+		}
+	}
+}
+
+func TestComputePostureScoreFailClosedReachabilityAndLinkage(t *testing.T) {
+	dormantReachability := &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}
+	dormantEvidence := func() map[string]any {
+		return map[string]any{
+			"exposed": false, "running": false, "package": "libssl3", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01,
+		}
+	}
+	dormantBaseline := models.Finding{
+		Severity:     models.SeverityHigh,
+		Category:     models.CategoryCVE,
+		Status:       models.FindingStatusOpen,
+		Evidence:     dormantEvidence(),
+		Reachability: dormantReachability,
+	}
+	activeBaseline := models.Finding{
+		Severity: models.SeverityHigh,
+		Category: models.CategoryCVE,
+		Status:   models.FindingStatusOpen,
+		Evidence: dormantEvidence(),
+	}
+	dormantScore := ComputePostureScore([]models.Finding{dormantBaseline})
+	activeScore := ComputePostureScore([]models.Finding{activeBaseline})
+	if dormantScore <= activeScore {
+		t.Fatalf("dormant baseline score = %d, want above active unexposed score %d", dormantScore, activeScore)
+	}
+
+	reachabilityDenied := []struct {
+		name         string
+		reachability *models.ReachabilityDecision
+	}{
+		{"nil reachability", nil},
+		{"unknown state", &models.ReachabilityDecision{State: models.Unknown, Coverage: models.ReachabilityCoverageComplete}},
+		{"reachable state", &models.ReachabilityDecision{State: models.Reachable, Coverage: models.ReachabilityCoverageComplete}},
+		{"partial coverage", &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoveragePartial}},
+		{"unavailable coverage", &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageUnavailable}},
+		{"empty coverage", &models.ReachabilityDecision{State: models.NotObserved, Coverage: ""}},
+	}
+	for _, tc := range reachabilityDenied {
+		finding := dormantBaseline
+		finding.Evidence = dormantEvidence()
+		finding.Reachability = tc.reachability
+		if score := ComputePostureScore([]models.Finding{finding}); score != activeScore {
+			t.Fatalf("%s score = %d, want active unexposed score %d", tc.name, score, activeScore)
+		}
+	}
+	evidenceDenied := []struct {
+		name   string
+		mutate func(*models.Finding)
+	}{
+		{"running true bool", func(f *models.Finding) { f.Evidence["running"] = true }},
+		{"running true string", func(f *models.Finding) { f.Evidence["running"] = "true" }},
+		{"kev field", func(f *models.Finding) { f.KEV = true }},
+		{"kev evidence", func(f *models.Finding) { f.Evidence["kev"] = true }},
+		{"epss threshold", func(f *models.Finding) { f.Evidence["epss_score"] = 0.1 }},
+		{"epss high", func(f *models.Finding) { f.Evidence["epss_score"] = 0.5 }},
+		{"epss nan", func(f *models.Finding) { f.Evidence["epss_score"] = math.NaN() }},
+		{"fix status unknown", func(f *models.Finding) { f.Evidence["fix_status"] = "unknown" }},
+	}
+	for _, tc := range evidenceDenied {
+		finding := dormantBaseline
+		finding.Evidence = dormantEvidence()
+		finding.Reachability = &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}
+		tc.mutate(&finding)
+		if score := ComputePostureScore([]models.Finding{finding}); score != activeScore {
+			t.Fatalf("%s score = %d, want active unexposed score %d", tc.name, score, activeScore)
+		}
+	}
+
+	loadedEvidence := func() map[string]any {
+		return map[string]any{
+			"exposed": true, "exposure_linkage": ExposureLinkageLoadedLibrary, "package": "libssl3",
+			"fix_available": false, "epss_score": 0.01,
+		}
+	}
+	loadedBaseline := models.Finding{
+		Severity: models.SeverityHigh,
+		Category: models.CategoryCVE,
+		Status:   models.FindingStatusOpen,
+		Evidence: loadedEvidence(),
+	}
+	directEvidence := map[string]any{
+		"exposed": true, "package": "libssl3", "fix_available": false, "epss_score": 0.01,
+	}
+	directBaseline := models.Finding{
+		Severity: models.SeverityHigh,
+		Category: models.CategoryCVE,
+		Status:   models.FindingStatusOpen,
+		Evidence: directEvidence,
+	}
+	loadedScore := ComputePostureScore([]models.Finding{loadedBaseline})
+	directScore := ComputePostureScore([]models.Finding{directBaseline})
+	if loadedScore <= directScore {
+		t.Fatalf("loaded library score = %d, want above direct exposed score %d", loadedScore, directScore)
+	}
+
+	tier2Denied := []struct {
+		name   string
+		mutate func(*models.Finding)
+	}{
+		{"linkage absent", func(f *models.Finding) { delete(f.Evidence, "exposure_linkage") }},
+		{"linkage direct", func(f *models.Finding) { f.Evidence["exposure_linkage"] = "direct" }},
+		{"fix available absent", func(f *models.Finding) { delete(f.Evidence, "fix_available") }},
+		{"fix available true", func(f *models.Finding) { f.Evidence["fix_available"] = true }},
+		{"fix status unknown", func(f *models.Finding) { f.Evidence["fix_status"] = "unknown" }},
+		{"fixed version present", func(f *models.Finding) { f.Evidence["fixed_version"] = "3.0.14" }},
+		{"kev field", func(f *models.Finding) { f.KEV = true }},
+		{"kev evidence", func(f *models.Finding) { f.Evidence["kev"] = true }},
+		{"epss threshold", func(f *models.Finding) { f.Evidence["epss_score"] = 0.1 }},
+		{"epss high", func(f *models.Finding) { f.Evidence["epss_score"] = 0.5 }},
+		{"epss nan", func(f *models.Finding) { f.Evidence["epss_score"] = math.NaN() }},
+	}
+	for _, tc := range tier2Denied {
+		finding := loadedBaseline
+		finding.Evidence = loadedEvidence()
+		tc.mutate(&finding)
+		if score := ComputePostureScore([]models.Finding{finding}); score != directScore {
+			t.Fatalf("Tier 2 gate denied (%s) score = %d, want full Tier 1 exposed score %d", tc.name, score, directScore)
+		}
+	}
+}
+
+func TestComputePostureScoreRealisticFleetAndCaps(t *testing.T) {
+	cve := func(severity models.Severity, evidence map[string]any, reachability *models.ReachabilityDecision) models.Finding {
+		return models.Finding{
+			Severity:     severity,
+			Category:     models.CategoryCVE,
+			Status:       models.FindingStatusOpen,
+			Evidence:     evidence,
+			Reachability: reachability,
+		}
+	}
+	fleet := func(dormantFixable bool) []models.Finding {
+		out := make([]models.Finding, 0, 59)
+		for range 2 {
+			out = append(out, models.Finding{
+				RuleID:   RuleExposurePublicPort,
+				Severity: models.SeverityMedium,
+				Category: models.CategoryExposure,
+				Status:   models.FindingStatusOpen,
+			})
+		}
+		for range 5 {
+			out = append(out, cve(models.SeverityHigh, map[string]any{
+				"exposed": true, "exposure_linkage": ExposureLinkageLoadedLibrary, "package": "libssl3",
+				"fix_available": false, "epss_score": 0.01,
+			}, nil))
+		}
+		for range 33 {
+			out = append(out, cve(models.SeverityHigh, map[string]any{
+				"exposed": false, "running": false, "package": "libssl3",
+				"fix_available": dormantFixable, "fixed_version": func() string {
+					if dormantFixable {
+						return "3.0.14"
+					}
+					return ""
+				}(),
+				"epss_score": 0.01,
+			}, &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}))
+		}
+		for range 19 {
+			out = append(out, cve(models.SeverityMedium, map[string]any{
+				"exposed": false, "running": false, "package": "libssl3",
+				"fix_available": dormantFixable, "fixed_version": func() string {
+					if dormantFixable {
+						return "3.0.14"
+					}
+					return ""
+				}(),
+				"epss_score": 0.01,
+			}, &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}))
+		}
+		return out
+	}
+
+	if score := ComputePostureScore(fleet(true)); score < 74 || score > 88 {
+		t.Fatalf("fleet with fixable dormant CVEs score = %d, want 74..88", score)
+	}
+	if score := ComputePostureScore(fleet(false)); score < 74 || score > 88 {
+		t.Fatalf("fleet with unfixable dormant CVEs score = %d, want 74..88", score)
+	}
+
+	exposedToxic := []models.Finding{
+		{RuleID: RuleToxicPublicService, Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen},
+		{RuleID: RuleExposureSensitive, Severity: models.SeverityCritical, Category: models.CategoryExposure, Status: models.FindingStatusOpen},
+		{RuleID: RuleRuntimeReverseShell, Severity: models.SeverityCritical, Category: models.CategoryRuntime, Status: models.FindingStatusOpen},
+		cve(models.SeverityCritical, map[string]any{"exposed": true, "package": "openssl", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01}, nil),
+		cve(models.SeverityHigh, map[string]any{"exposed": true, "package": "openssl", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01}, nil),
+	}
+	if score := ComputePostureScore(exposedToxic); score >= 30 {
+		t.Fatalf("genuinely exposed toxic host score = %d, want < 30", score)
+	}
+
+	multiToxic := []models.Finding{
+		{RuleID: RuleToxicPublicService, Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen},
+		{RuleID: RuleToxicPublicDocker, Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen},
+		{RuleID: RuleRuntimeReverseShell, Severity: models.SeverityCritical, Category: models.CategoryRuntime, Status: models.FindingStatusOpen},
+		cve(models.SeverityCritical, map[string]any{"exposed": true, "package": "openssl", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01}, nil),
+		cve(models.SeverityHigh, map[string]any{"exposed": true, "package": "openssl", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01}, nil),
+		cve(models.SeverityMedium, map[string]any{"exposed": true, "package": "openssl", "fix_available": true, "fixed_version": "3.0.14", "epss_score": 0.01}, nil),
+		{RuleID: RuleRuntimeSuspiciousOutbound, Severity: models.SeverityHigh, Category: models.CategoryRuntime, Status: models.FindingStatusOpen},
+	}
+	if score := ComputePostureScore(multiToxic); score != 0 {
+		t.Fatalf("multi-toxic exposed host score = %d, want 0", score)
+	}
+	twoToxic := []models.Finding{
+		{RuleID: RuleToxicPublicService, Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen},
+		{RuleID: RuleToxicPublicDocker, Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen},
+	}
+	threeToxic := append(append([]models.Finding(nil), twoToxic...), models.Finding{
+		RuleID: RuleToxicPublicSSH, Severity: models.SeverityCritical, Category: models.CategoryToxicCombo, Status: models.FindingStatusOpen,
+	})
+	if threeToxicScore, twoToxicScore := ComputePostureScore(threeToxic), ComputePostureScore(twoToxic); threeToxicScore >= twoToxicScore {
+		t.Fatalf("toxic combos capped: 3 toxic score %d, 2 toxic score %d", threeToxicScore, twoToxicScore)
+	}
+
+	bursts := []struct {
+		name     string
+		category models.FindingCategory
+		severity models.Severity
+		want     int
+	}{
+		{"runtimeCritical", models.CategoryRuntime, models.SeverityCritical, 48},
+		{"runtimeHigh", models.CategoryRuntime, models.SeverityHigh, 70},
+		{"directCritical", models.CategoryExposure, models.SeverityCritical, 55},
+		{"directHigh", models.CategoryExposure, models.SeverityHigh, 72},
+	}
+	for _, burst := range bursts {
+		findings := make([]models.Finding, 0, 100)
+		for range 100 {
+			findings = append(findings, models.Finding{
+				Severity: burst.severity,
+				Category: burst.category,
+				Status:   models.FindingStatusOpen,
+			})
+		}
+		if score := ComputePostureScore(findings); score != burst.want {
+			t.Fatalf("%s burst score = %d, want bounded cap score %d", burst.name, score, burst.want)
+		}
 	}
 }
 
