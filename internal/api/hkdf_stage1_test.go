@@ -447,7 +447,7 @@ func TestHKDFStage1OAuthCSRFRollingInterop(t *testing.T) {
 		loginForm.Set("password", "supersecret")
 		resp, body = stage1PostFormWithCookie(t, fx.v1.server.URL+"/oauth/authorize", "vf_oauth_csrf="+csrfV2, loginForm)
 		requireStatus(t, resp, http.StatusOK)
-		if !strings.Contains(body, "Authorize selected") {
+		if !strings.Contains(body, oauthAuthorizeButton) {
 			t.Fatalf("v1 consent page missing after v2 csrf: %s", body)
 		}
 		consentCSRF := oauthCSRF(t, body)
@@ -487,7 +487,7 @@ func TestHKDFStage1OAuthCSRFRollingInterop(t *testing.T) {
 		loginForm.Set("password", "supersecret")
 		resp, body = stage1PostFormWithCookie(t, fx.v2.server.URL+"/oauth/authorize", "vf_oauth_csrf="+csrfV1, loginForm)
 		requireStatus(t, resp, http.StatusOK)
-		if !strings.Contains(body, "Authorize selected") {
+		if !strings.Contains(body, oauthAuthorizeButton) {
 			t.Fatalf("v2 consent page missing after v1 csrf: %s", body)
 		}
 		consentCSRF := oauthCSRF(t, body)

@@ -73,21 +73,18 @@ evidence, or Vulnfrog itself.
   registration, and completes authorization code + PKCE `S256`. Access tokens
   last 1 hour; rotating refresh tokens last 30 days. Consent, device-approval,
   and invite pages are pure-Go, zero-JS HTML.
-- **Fine-grained consent.** `/oauth/authorize` and `/oauth/device` are zero-JS pages
-  with one-click presets: **Authorize Read-only Triage (Recommended)**
-  (`approve_readonly`), **Authorize Fleet Operator** (`approve_operator`),
-  **Authorize selected** (`approve`), and **Deny** (`deny`). **Fleet Operator**
-  excludes API keys (`keys:manage`), member/role/workspace administration, and
-  host deletion/moves. Grant admin/key scopes with **Authorize selected**
-  (checking the permissions in the picker, `approve`) or run
-  `vulnfrog server key create` on the server host. A collapsible `<details>`
-  permission picker still exposes **Read & Inventory**, **Operations & Triage**,
-  and **Admin & Destructive** checkboxes for downscoping. The server enforces a
-  fail-closed intersection with workspace RBAC and the requested scopes. OAuth
-  authorization form-action CSP permits multi-hop HTTPS callback chains for
-  validated redirect URIs (including error redirects to a validated callback),
-  while invalid or malformed redirect URIs and strict error pages fall back to
-  strict `'self'`.
+- **Fine-grained consent.** On `/oauth/authorize` or `/oauth/device`, select
+  **Read-only Triage** (recommended), **Fleet Operator**, or **Custom permissions**.
+  Click **Authorize** to submit or **Deny** to cancel. Fleet Operator excludes
+  API keys (`keys:manage`), member/role/workspace administration, host deletion
+  and moves, and host agent token rotation. To grant admin permissions, select
+  **Custom permissions**, open **Customize individual permissions**, and review
+  the **Admin & Destructive** checkboxes. The server limits every grant to
+  the requested scopes and workspace RBAC. Discovery advertises only `read`,
+  `write`, and `admin`, but clients can request fine-grained scopes directly.
+  Consent and redirects for validated callbacks omit `form-action` so HTTPS
+  redirects can hand off to native apps. Login, device, invite, and status pages
+  and malformed callbacks keep `form-action 'self'`.
 - **Built-in TLS.** `server.tls` terminates HTTPS with pure-Go ACME (Let's
   Encrypt), manual certificates, or `off`. ACME and manual promote the default
   `listen_addr` from `:8080` to `:443` (an explicit `listen_addr` is respected),
@@ -659,7 +656,7 @@ built-in MCP tools listed below.
   `hosts:rotate-token`, granted to `owner`/`admin` and explicitly excluded from
   `member`, `viewer`, the legacy `write` API-key scope, and the `Fleet Operator`
   OAuth consent preset. OAuth callers need the permission in both workspace RBAC
-  and consent (`Authorize selected`, `hosts:rotate-token` under **Admin &
+  and consent (`Custom permissions`, `hosts:rotate-token` under **Admin &
   Destructive**); explicitly scoped `hosts:rotate-token` API keys and legacy
   `admin` API keys authorize independently.
 - Modes: overlap (default; previous token valid for a grace window 60s to 3600s,

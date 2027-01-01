@@ -2043,6 +2043,7 @@ PR_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth-pr.j
 json_check "${WORK_DIR}/oauth-pr.json" <<'PY' || fail "oauth-protected-resource metadata invalid"
 assert str(d.get("resource", "")).endswith("/mcp"), d
 assert d.get("authorization_servers"), d
+assert d.get("scopes_supported") == ["read", "write", "admin"], d
 PY
 
 AS_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth-as.json" -w '%{http_code}' \
@@ -2054,6 +2055,7 @@ for key in ("authorization_endpoint", "token_endpoint", "registration_endpoint",
     value = d.get(key)
     assert isinstance(value, str) and value, (key, d)
 assert d.get("code_challenge_methods_supported") == ["S256"], d
+assert d.get("scopes_supported") == ["read", "write", "admin"], d
 assert "refresh_token" in (d.get("grant_types_supported") or []), d
 PY
 
@@ -2101,10 +2103,11 @@ AUTH_POST_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "password=${ADMIN_PASSWORD}" \
     --data-urlencode "workspace_id=")" || fail "POST /oauth/authorize failed"
 [ "${AUTH_POST_CODE}" = "302" ] || fail "POST /oauth/authorize returned HTTP ${AUTH_POST_CODE}, want 302"
-grep -Eqi "^content-security-policy:.*form-action 'self'[[:space:]]*$" "${WORK_DIR}/oauth-authorize-get.headers" \
+OAUTH_CONSENT_CSP="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+grep -Eqi "^content-security-policy: ${OAUTH_CONSENT_CSP}; form-action 'self'[[:space:]]*$" "${WORK_DIR}/oauth-authorize-get.headers" \
     || fail "unauthenticated authorize login response missing strict CSP form-action 'self'"
-grep -Eqi "^content-security-policy:.*form-action 'self' http://127.0.0.1:43210 https:" "${WORK_DIR}/oauth-authorize-post.headers" \
-    || fail "authorize redirect response missing CSP form-action in ${WORK_DIR}/oauth-authorize-post.headers"
+grep -Eqi "^content-security-policy: ${OAUTH_CONSENT_CSP}[[:space:]]*$" "${WORK_DIR}/oauth-authorize-post.headers" \
+    || fail "authorize redirect must use the consent CSP without form-action"
 AUTH_CODE="$(extract_auth_code "${WORK_DIR}/oauth-authorize-post.headers")" || fail "authorize redirect did not yield an authorization code"
 
 TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/oauth-token.json" -w '%{http_code}' \
@@ -2387,6 +2390,7 @@ BOOT_CSRF_TOKEN="$(extract_csrf "${WORK_DIR}/boot-oauth-login.html" "bootstrap l
 
 BOOT_LOGIN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     -c "${BOOT_OAUTH_JAR}" -b "${BOOT_OAUTH_JAR}" \
+    -D "${WORK_DIR}/boot-oauth-consent.headers" \
     -o "${WORK_DIR}/boot-oauth-consent.html" -w '%{http_code}' \
     -X POST "${BOOT_URL}/oauth/authorize" \
     --data-urlencode "response_type=code" \
@@ -2401,14 +2405,21 @@ BOOT_LOGIN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "email=ops@example.test" \
     --data-urlencode "password=${BOOT_ADMIN_PASSWORD}")" || fail "POST /oauth/authorize login (bootstrap consent) failed"
 [ "${BOOT_LOGIN_CODE}" = "200" ] || fail "POST /oauth/authorize login returned HTTP ${BOOT_LOGIN_CODE}, want 200"
+grep -Eqi "^content-security-policy: ${OAUTH_CONSENT_CSP}[[:space:]]*$" "${WORK_DIR}/boot-oauth-consent.headers" \
+    || fail "consent page must use the consent CSP without form-action"
 
 python3 - "${WORK_DIR}/boot-oauth-consent.html" <<'PY' || fail "bootstrap consent page is missing the zero-JS presets"
 import sys
 html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-for needle in ("<details", "Customize individual permissions",
-               'value="approve_readonly"', 'value="approve_operator"',
-               'value="approve"', 'value="deny"'):
+for needle in ("Permission level", "<details", "Customize individual permissions",
+               'type="radio" name="preset" value="readonly" checked',
+               'type="radio" name="preset" value="operator"',
+               'type="radio" name="preset" value="custom"',
+               'name="decision" value="approve">Authorize</button>',
+               'name="decision" value="deny">Deny</button>'):
     assert needle in html, needle
+assert html.count('type="submit"') == 2, "only Authorize and Deny should submit"
+assert "1 scope requested" in html.split("<form", 1)[0], "missing scope summary"
 assert "<script" not in html.lower(), "consent page must not contain <script"
 PY
 
@@ -2426,9 +2437,12 @@ BOOT_APPROVE_CODE="$(curl -sS --connect-timeout 2 --max-time 10 \
     --data-urlencode "code_challenge=${BOOT_CODE_CHALLENGE}" \
     --data-urlencode "code_challenge_method=S256" \
     --data-urlencode "csrf_token=${BOOT_CONSENT_CSRF}" \
-    --data-urlencode "decision=approve_operator")" || fail "POST /oauth/authorize (approve_operator) failed"
-[ "${BOOT_APPROVE_CODE}" = "302" ] || fail "POST /oauth/authorize (approve_operator) returned HTTP ${BOOT_APPROVE_CODE}, want 302"
-BOOT_AUTH_CODE="$(extract_auth_code "${WORK_DIR}/boot-oauth-approve.headers")" || fail "approve_operator redirect did not yield an authorization code"
+    --data-urlencode "perm_picker=1" \
+    --data-urlencode "perm=keys:manage" \
+    --data-urlencode "preset=operator" \
+    --data-urlencode "decision=approve")" || fail "POST /oauth/authorize (operator) failed"
+[ "${BOOT_APPROVE_CODE}" = "302" ] || fail "POST /oauth/authorize (operator) returned HTTP ${BOOT_APPROVE_CODE}, want 302"
+BOOT_AUTH_CODE="$(extract_auth_code "${WORK_DIR}/boot-oauth-approve.headers")" || fail "operator redirect did not yield an authorization code"
 
 BOOT_TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/boot-oauth-token.json" -w '%{http_code}' \
     -X POST "${BOOT_URL}/oauth/token" \
@@ -2436,8 +2450,8 @@ BOOT_TOKEN_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/bo
     --data-urlencode "code=${BOOT_AUTH_CODE}" \
     --data-urlencode "redirect_uri=${BOOT_OAUTH_REDIRECT_URI}" \
     --data-urlencode "client_id=${BOOT_OAUTH_CLIENT_ID}" \
-    --data-urlencode "code_verifier=${BOOT_CODE_VERIFIER}")" || fail "POST /oauth/token (approve_operator) failed"
-[ "${BOOT_TOKEN_CODE}" = "200" ] || fail "POST /oauth/token (approve_operator) returned HTTP ${BOOT_TOKEN_CODE}"
+    --data-urlencode "code_verifier=${BOOT_CODE_VERIFIER}")" || fail "POST /oauth/token (operator) failed"
+[ "${BOOT_TOKEN_CODE}" = "200" ] || fail "POST /oauth/token (operator) returned HTTP ${BOOT_TOKEN_CODE}"
 BOOT_OPERATOR_TOKEN="$(json_scalar "${WORK_DIR}/boot-oauth-token.json" access_token)" || fail "operator token response missing access_token"
 
 BOOT_ME_CODE="$(curl -sS --connect-timeout 2 --max-time 10 -o "${WORK_DIR}/boot-oauth-me.json" -w '%{http_code}' \

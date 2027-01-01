@@ -178,21 +178,20 @@ are in [distribution/mcp-clients.md](distribution/mcp-clients.md).
 
 In T3 Code, run `vulnfrog mcp-config --client t3-code --write` and apply the printed `t3_mcp_server_update` payload (defaults to the native `vulnfrog mcp` stdio bridge with cross-process OAuth refresh).
 
-During `vulnfrog login`, the consent presets are: **Read-only Triage** (read-only
-`*:read`), **Fleet Operator** (daily ops: enroll, tags, suppressions, signed
-webhooks, policy, and compliance exports, but excludes API keys (`keys:manage`),
-member/role/workspace administration, host deletion/moves, and host agent token
-rotation (`hosts:rotate-token`)), and **Authorize selected** (the permissions you
-check in the picker). For OAuth callers (`vulnfrog login`), rotating or revoking
-host agent tokens requires **both** a workspace role that grants
-`hosts:rotate-token` (`owner`, `admin`, or a custom role with that permission; it
-is absent from `member`, `viewer`, and legacy `write`) **and** OAuth consent for
-`hosts:rotate-token`: choose **Authorize selected** and check
-`hosts:rotate-token` under **Admin & Destructive** on the consent page, since
-Fleet Operator excludes it. Explicitly scoped `hosts:rotate-token` API keys and
-legacy `admin` API keys authorize rotation directly without OAuth consent. For
-API keys or workspace administration from the CLI/MCP, choose **Authorize
-selected** or run `vulnfrog server key create` on the server host.
+During `vulnfrog login`, choose a permission level and click **Authorize**.
+**Read-only Triage** grants only requested `*:read` permissions. **Fleet Operator**
+adds enrollment, tags, suppressions, webhooks, policy, and compliance exports.
+It excludes API keys, member/role/workspace administration, host deletion and
+moves, and host agent token rotation.
+
+To rotate or revoke host tokens, select **Custom permissions**, open
+**Customize individual permissions**, and check `hosts:rotate-token` under
+**Admin & Destructive**. Your workspace role must grant this permission.
+The `owner` and `admin` roles include it, and custom roles can grant it.
+Explicitly scoped `hosts:rotate-token` API keys and legacy `admin` API keys
+authorize rotation directly without OAuth consent. For
+API keys or workspace administration from the CLI/MCP, choose **Custom
+permissions** or run `vulnfrog server key create` on the server host.
 
 `onboard_workspace` is an **MCP prompt** (served via `prompts/list` and
 `prompts/get`), not a tool call. Invoke it from your client's MCP prompt picker /
