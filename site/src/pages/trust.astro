@@ -107,18 +107,20 @@ const FOOTER_COLUMNS: FooterColumn[] = [
           </p>
           <p>Shipped in v0.23.0:</p>
           <ul>
-            <li>OAuth 2.1, OIDC SSO, SCIM 2.0 provisioning and deprovisioning, RBAC, and multi-workspace isolation.</li>
+            <li>OAuth 2.1, OIDC SSO, SCIM 2.0 provisioning and deprovisioning, RBAC, multi-workspace isolation, and delegated single-action JIT MCP grants (<code>vfg_</code>, max 15m TTL, depth 4) with immutable governance receipts.</li>
             <li>FIPS 140-3 Go module builds.</li>
             <li>SHA-256 governance audit chain.</li>
-            <li>Pure-Go eBPF runtime detection with custom YAML, Sigma, and Falco rule validation and backtesting plus Falco shadow replay, alongside KEV/EPSS triage and OpenVEX risk acceptance.</li>
+            <li>Default-on CO-RE eBPF runtime detection with automatic graceful fallback to posture-only mode, plus custom YAML, Sigma, and Falco rule validation and backtesting plus Falco shadow replay, alongside KEV/EPSS triage and OpenVEX risk acceptance.</li>
             <li>Unified Evidence Coverage Contract (schema v2 / observation v1), opt-in process executable and container preload inspection (disabled by default), authoritative running-kernel posture, server-origin priority scoring, and host-bound scan baselines.</li>
-            <li>Kubernetes posture scanning, native OCI image scanning, and attack paths.</li>
-            <li>NIST 800-53, FedRAMP, STIG, and CIS Linux benchmarks with crosswalk control tags, plus OSCAL 1.1.2 and POA&amp;M.</li>
-            <li>Fleet Crypto Asset Graph (CNSA 2.0, NIST IR 8547, DORA) and signed evidence packs, plus CycloneDX 1.6 CBOM.</li>
+            <li>Unified Cloud-to-Host Security Context Graph, Kubernetes posture and native OCI image scanning, attack paths, and Hub-side deterministic eBPF auto-baselining (<code>learning -&gt; candidate -&gt; active -&gt; frozen</code>, non-suppressible hard-invariant <code>CRITICAL</code> guardrails) with Runtime Watchdog Overseer and external decoy integrations (<code>vfd_</code>).</li>
+            <li>PostgreSQL 16+ multi-replica HA Hub mode with DB-fenced lease coordination (schema <code>v34</code>, alongside single-node SQLite).</li>
+            <li>5 first-party zero-dependency signed subprocess plugins (<code>cloud-aws</code>, <code>cloud-azure</code>, <code>cloud-gcp</code>, <code>iac</code>, <code>migrate-wazuh</code>).</li>
+            <li>NIST 800-53, FedRAMP, STIG, and CIS Linux benchmarks with crosswalk control tags, plus <code>cis_kubernetes</code>, OSCAL 1.1.2, and POA&amp;M.</li>
+            <li>Fleet Crypto Asset Graph (CNSA 2.0, NIST IR 8547, DORA) and signed evidence packs unified onto <code>internal/proof</code> ECDSA P-256 envelopes, plus CycloneDX 1.6 CBOM.</li>
             <li>Universal log ingest (Syslog, JSON/JSONL, Datadog archives, DNS, Suricata), OCSF v1.3.0 export, unified signed webhooks, cursor pull events, and generic case links.</li>
             <li>Signed offline bundles and verified remediation proofs.</li>
             <li>Opt-in pinned auto-upgrade via separate disabled-by-default systemd units.</li>
-            <li>Exactly 48 MCP tools and MCP Events.</li>
+            <li>Exactly 48 built-in MCP tools plus MCP Events, with authorized <code>vulnfrog://lessons</code>, <code>vulnfrog://cloud/*</code>, and <code>vulnfrog://plugins/*</code> resources.</li>
           </ul>
           <p>
             Pre-1.0 architecture change in v0.23.0: the hand-rolled legacy SSO surface and hardcoded vendor
@@ -128,8 +130,8 @@ const FOOTER_COLUMNS: FooterColumn[] = [
             <a href={`${REPO_URL}/blob/main/CORE-COMMITMENT.md`}>CORE-COMMITMENT.md</a>.
           </p>
           <p>
-            Future software capabilities, if implemented, remain Apache-2.0 with zero feature paywalls. This includes
-            capabilities such as HA clustering, which is not shipped in v0.23.0.
+            Future software capabilities, if implemented, remain Apache-2.0 with zero feature paywalls. No feature is
+            held back for a paid tier.
           </p>
           <p>
             The only potential future commercial offering is an optional hosted or managed solution for teams that
@@ -152,10 +154,15 @@ const FOOTER_COLUMNS: FooterColumn[] = [
             is outbound-only: no listening ports, no remote command execution API, and no Hub-to-Host push channel.
             Packaged systemd units enforce <code>ProtectSystem=strict</code> and <code>NoNewPrivileges=true</code> and
             designate <code>/var/lib/vulnfrog-agent</code> for persistent state. <code>PrivateTmp=true</code> leaves
-            private temporary directories writable; the optional eBPF drop-in adds <code>CAP_BPF</code> and{" "}
-            <code>CAP_PERFMON</code>. Opt-in pinned auto-upgrade runs through separate disabled-by-default{" "}
-            <code>vulnfrog-agent-upgrade.service</code> and <code>vulnfrog-agent-upgrade.timer</code> units, preserving
-            the untouched read-only <code>vulnfrog-agent.service</code>.
+            private temporary directories writable. CO-RE eBPF runtime detection is enabled by default on Linux hosts,
+            with <code>CAP_BPF</code> and <code>CAP_PERFMON</code> in <code>vulnfrog-agent.service</code>, and
+            automatically degrades gracefully to posture-only mode on older kernels, hosts without BTF, or unprivileged
+            containers and LXC. Explicit opt-out is available via <code>--disable-ebpf</code>,{" "}
+            <code>runtime.enabled: false</code>, <code>VULNFROG_ENABLE_EBPF=false</code>, or{" "}
+            <code>deploy/systemd/vulnfrog-agent-posture-only.conf</code>. Opt-in pinned auto-upgrade runs through
+            separate disabled-by-default <code>vulnfrog-agent-upgrade.service</code> and{" "}
+            <code>vulnfrog-agent-upgrade.timer</code> units, preserving the untouched read-only{" "}
+            <code>vulnfrog-agent.service</code>.
           </p>
           <p>
             Privileged operator-initiated install and upgrade paths are a separate trust boundary:{" "}
@@ -206,12 +213,14 @@ const FOOTER_COLUMNS: FooterColumn[] = [
             server-origin host tags; scan baselines use anchored <code>O_NOFOLLOW</code>/<code>O_NONBLOCK</code> file
             I/O on Unix (<code>os.Root</code> with <code>Lstat</code>/<code>Stat</code>/<code>SameFile</code> on
             non-Unix). CI (<code>lint-and-fips</code>) and Release (<code>test</code>) run the zero-dependency{" "}
-            <code>tools/vfvet</code> static invariant checker (8 checks), standard CI and Release Go tests exercise
-            the fuzz seed corpora and <code>tools/vfmutate</code> harness unit tests (with{" "}
-            <code>make test-mutate</code> and native Go fuzz targets available in the repository for on-demand runs),
-            and both CI and Release enforce the dual-arch <code>ebpf-kernel-gate</code> job on{" "}
+            <code>tools/vfvet</code> static invariant checker (9 checks, including <code>vf-layer-dag</code>),
+            standard CI and Release Go tests exercise the fuzz seed corpora and <code>tools/vfmutate</code> harness
+            unit tests (with <code>make test-mutate</code> and native Go fuzz targets available in the repository for
+            on-demand runs), and both CI and Release enforce the dual-arch <code>ebpf-kernel-gate</code> job on{" "}
             <code>ubuntu-24.04</code> (amd64) and <code>ubuntu-24.04-arm</code> (arm64), failing closed on skipped or
-            missing anchored pass output.
+            missing anchored pass output. CI runs a live <code>postgres-ha</code> gate on PostgreSQL 16+. A standalone{" "}
+            <code>plugins</code> CI and Release gate verifies zero external dependencies, <code>go vet</code>, strict
+            FIPS, and <code>-race</code> across all 5 first-party plugins, and gates Release <code>binaries</code>.
           </p>
 
           <p>
@@ -265,6 +274,12 @@ const FOOTER_COLUMNS: FooterColumn[] = [
           <DocsCodeBlock label="Inspect SBOM components">
             <pre tabindex="0"><code>jq '.components[].name' vulnfrog-linux-amd64.cdx.json</code></pre>
           </DocsCodeBlock>
+          <p>
+            Vulnfrog core has exactly 8 direct pure-Go module dependencies with zero CGO (including{" "}
+            <code>github.com/jackc/pgx/v5</code>), and all 5 standalone first-party signed plugins
+            (<code>cloud-aws</code>, <code>cloud-azure</code>, <code>cloud-gcp</code>, <code>iac</code>,{" "}
+            <code>migrate-wazuh</code>) carry zero third-party dependencies.
+          </p>
 
           <h3>Reproducible Go binaries (repository root)</h3>
           <p>

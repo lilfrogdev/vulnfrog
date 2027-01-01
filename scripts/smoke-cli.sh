@@ -233,7 +233,7 @@ AIRGAP_PORT="$(alloc_port)" || fail "could not allocate an airgap port"
 USED_PORTS="${USED_PORTS} ${AIRGAP_PORT}"
 AIRGAP_URL="http://127.0.0.1:${AIRGAP_PORT}"
 AIRGAP_SECRET="$(new_secret)"
-EXPECTED_VERSION="${VERSION:-0.22.0}"
+EXPECTED_VERSION="${VERSION:-0.23.0}"
 env VULNFROG_SESSION_SECRET="${AIRGAP_SECRET}" \
     "$CLI_BIN" serve --airgap-mode --listen "127.0.0.1:${AIRGAP_PORT}" --base-url "${AIRGAP_URL}" \
     --db "${WORK_DIR}/airgap.db" --log-dir "${WORK_DIR}/airgap-logs" >"${WORK_DIR}/airgap.log" 2>&1 &

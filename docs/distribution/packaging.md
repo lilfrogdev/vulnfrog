@@ -1,6 +1,6 @@
 # Distribution Packaging
 
-v0.22.0 ships two first-party deployment helpers for the existing signed GitHub Release assets.
+v0.23.0 ships two first-party deployment helpers for the existing signed GitHub Release assets.
 
 ## Ansible role
 
@@ -14,7 +14,7 @@ v0.22.0 ships two first-party deployment helpers for the existing signed GitHub 
 - Renders `/etc/vulnfrog/agent.yaml` (`0600`) with `no_log: true` and `diff: false` unconditionally so static tokens never appear in task output or `--check --diff`.
 - `vulnfrog_agent_token` and `vulnfrog_agent_enrollment_token` are mutually exclusive and setting both fails fast. Enrollment runs before service start using `--enroll-stdin` with `no_log: true` and the resolved executable path; it skips only when a non-empty regular non-symlink `agent.token` exists. The service starts only when credentials are real: a verified non-empty regular non-symlink state token, re-verified enrollment from this run, or a configured static token. Empty, whitespace-only, or symlinked `agent.token` files never count as enrollment.
 - `/etc/vulnfrog` preserves `vulnfrog` group ownership when that system group exists so a non-root server can read `/etc/vulnfrog/server.yaml`; override with `vulnfrog_agent_config_dir_group`.
-- eBPF is explicitly toggled: `vulnfrog_agent_ebpf_enabled: true` writes the drop-in directory and `ebpf.conf` with only `CAP_BPF CAP_PERFMON` and `VULNFROG_ENABLE_EBPF=true`; `false` removes `ebpf.conf` so transitions back to disabled clear the capability and environment settings.
+- eBPF is enabled by default (`vulnfrog_agent_ebpf_enabled: true`, which removes `posture-only.conf` and uses the base unit's `CAP_BPF CAP_PERFMON`); setting `vulnfrog_agent_ebpf_enabled: false` installs `posture-only.conf` to drop `CAP_BPF CAP_PERFMON` and set `VULNFROG_ENABLE_EBPF=false`, removes `ebpf.conf` and `sensors.conf`, and writes `runtime.enabled: false` in `agent.yaml`.
 - Paths and service management are overridable (`vulnfrog_agent_bin_dir`, `vulnfrog_agent_config_dir`, `vulnfrog_agent_state_dir`, `vulnfrog_agent_systemd_dir`, `vulnfrog_agent_manage_service`) for isolated non-root testing.
 
 Validate the role with `deploy/ansible/tests/validate.sh`; when `ansible-playbook` is installed it runs an isolated local HTTPS release-server test covering check mode, idempotence, permission-drift convergence, eBPF enable/disable cleanup, static-token `--diff` redaction, empty/symlink token handling, token mutual exclusion, HTTPS-to-HTTP downgrade rejection, stale unit removal, and negative URL/checksum cases. See `deploy/ansible/README.md` and `deploy/ansible/playbook.example.yml`.
@@ -25,13 +25,13 @@ Validate the role with `deploy/ansible/tests/validate.sh`; when `ansible-playboo
 
 ```bash
 packaging/homebrew/generate-formula.sh \
-  --version v0.22.0 \
+  --version v0.23.0 \
   --checksums dist/SHA256SUMS \
   --output vulnfrog.rb
 ```
 
 Run `packaging/homebrew/test-formula.sh` to verify the generator, including negative cases for multiline, leading-zero, malformed-prerelease, and control-character versions.
 
-## Out of scope for v0.22.0
+## Out of scope for v0.23.0
 
-Hosted APT/RPM repositories, publishing to a Homebrew tap, and Terraform modules are intentionally not included in v0.22.0. The Ansible role consumes GitHub Release assets directly, and the Homebrew generator produces a formula for later tap publication.
+Hosted APT/RPM repositories, publishing to a Homebrew tap, and Terraform modules are intentionally not included in v0.23.0. The Ansible role consumes GitHub Release assets directly, and the Homebrew generator produces a formula for later tap publication.

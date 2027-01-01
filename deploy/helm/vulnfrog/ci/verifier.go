@@ -797,11 +797,11 @@ func checkChartDir(chartDir string) []string {
 	if chart["type"] != "application" {
 		errors = append(errors, "Chart.yaml: type must be application")
 	}
-	if chart["version"] != "0.7.0" {
-		errors = append(errors, "Chart.yaml: version must be 0.7.0")
+	if chart["version"] != "0.8.0" {
+		errors = append(errors, "Chart.yaml: version must be 0.8.0")
 	}
-	if fmt.Sprintf("%v", chart["appVersion"]) != "0.22.0" {
-		errors = append(errors, "Chart.yaml: appVersion must be 0.22.0")
+	if fmt.Sprintf("%v", chart["appVersion"]) != "0.23.0" {
+		errors = append(errors, "Chart.yaml: appVersion must be 0.23.0")
 	}
 	valuesText, err := os.ReadFile(filepath.Join(chartDir, "values.yaml"))
 	if err != nil {
@@ -3527,10 +3527,10 @@ func verifyManifests(docs []any, mode string) []string {
 
 func syntheticLabels(component string) map[string]any {
 	return map[string]any{
-		"helm.sh/chart":                "vulnfrog-0.7.0",
+		"helm.sh/chart":                "vulnfrog-0.8.0",
 		"app.kubernetes.io/name":       "vulnfrog",
 		"app.kubernetes.io/instance":   "vulnfrog",
-		"app.kubernetes.io/version":    "0.22.0",
+		"app.kubernetes.io/version":    "0.23.0",
 		"app.kubernetes.io/managed-by": "Helm",
 		"app.kubernetes.io/component":  component,
 	}
@@ -3656,7 +3656,7 @@ func syntheticValidManifests(mode string) []any {
 					"containers": []any{
 						map[string]any{
 							"name":            "server",
-							"image":           "ghcr.io/lilfrogdev/vulnfrog:0.22.0",
+							"image":           "ghcr.io/lilfrogdev/vulnfrog:0.23.0",
 							"args":            []any{"--config", "/etc/vulnfrog/server.yaml"},
 							"securityContext": syntheticSecurityContext(nil),
 							"ports": []any{
@@ -3802,7 +3802,7 @@ func syntheticValidManifests(mode string) []any {
 					"containers": []any{
 						map[string]any{
 							"name":            "agent",
-							"image":           "ghcr.io/lilfrogdev/vulnfrog-agent:0.22.0",
+							"image":           "ghcr.io/lilfrogdev/vulnfrog-agent:0.23.0",
 							"args":            agentArgs,
 							"securityContext": agentContainerSC,
 							"env":             agentEnv,

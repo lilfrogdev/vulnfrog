@@ -127,6 +127,16 @@ API-key or admin access from the CLI/MCP, select **Authorize selected** during
 `vulnfrog login` or OAuth consent and check the needed admin permissions in the
 picker, or run `vulnfrog server key create` on the server host.
 
+OAuth consent, device-approval, and redirect responses set
+`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
+form-action 'self'` plus `X-Frame-Options: DENY`, `X-Content-Type-Options:
+nosniff`, and `Cache-Control: no-store`. For validated redirect URIs,
+`form-action` appends `https:` for HTTPS callbacks, `http://<host> https:` for
+loopback HTTP callbacks, and `<scheme>: https:` for custom-scheme callbacks so
+multi-hop HTTPS callback chains (for example a client callback redirecting
+across domains) can complete after consent. Invalid, control-character-bearing,
+or malformed redirect URIs fall back to strict `'self'`.
+
 For clients that need a local command, `vulnfrog mcp` is a built-in stdio bridge
 to `<server>/mcp` over HTTPS with FIPS-safe TLS 1.2+ (1.3 preferred) + PQC. It refreshes OAuth 2.1
 tokens under a cross-process lock, preventing refresh-token reuse revocation when

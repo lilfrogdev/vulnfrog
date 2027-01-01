@@ -272,8 +272,19 @@ complete success.
 ### Move the rest of the security workstream
 
 1. Deploy a self-hosted Hub and enroll Linux hosts per [SETUP.md](../SETUP.md).
-2. Enable opt-in eBPF runtime detection and log shipping per
-   [SETUP.md](../SETUP.md) / [DETECTION_AND_COMPLIANCE.md](../DETECTION_AND_COMPLIANCE.md).
+2. eBPF runtime detection is enabled by default on Linux hosts in `v0.23.0`
+   (`CAP_BPF CAP_PERFMON` in the shipped systemd unit) and automatically falls
+   back to posture-only mode when the kernel or container lacks support; opt out
+   explicitly with `runtime.enabled: false`, `--disable-ebpf`,
+   `VULNFROG_ENABLE_EBPF=false`, or `deploy/systemd/vulnfrog-agent-posture-only.conf`.
+   Log shipping remains opt-in. See
+   [SETUP.md](../SETUP.md#requirements) and
+   [DETECTION_AND_COMPLIANCE.md](../DETECTION_AND_COMPLIANCE.md#enable-and-tune-the-sensor).
+   The signed `plugins/migrate-wazuh` subprocess plugin (`vulnfrog plugin run
+   migrate-wazuh -- --export-file agents.json`) is an optional offline
+   airgap-compatible path for Wazuh migration readiness planning alongside the
+   built-in `vulnfrog migrate wazuh` command (`plugins/migrate-wazuh`, `3.0 MB`,
+   zero external dependencies, `egress_domains: []`).
 3. Export OCSF v1.3.0 findings with `vulnfrog export ocsf` or pull cursor events
    from `GET /api/v1/events` / `vulnfrog events`, or configure unified signed
    webhooks with `payload_format: ocsf` (`vulnfrog webhooks`). External bridges

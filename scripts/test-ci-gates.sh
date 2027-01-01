@@ -211,13 +211,13 @@ PY
 parse_workflow_yaml "$ROOT/.github/workflows/ci.yml" "$WORK/ci.json" "$WORK/yaml.err" \
   || die "failed to parse ci.yml with ruby or python3+yaml: $(cat "$WORK/yaml.err" 2>/dev/null || true)"
 
-python3 - "$WORK/ci.json" "$ROOT" "$WORK/aggregator.sh" "$WORK/ci-ebpf-gate.sh" <<'PY'
+python3 - "$WORK/ci.json" "$ROOT" "$WORK/aggregator.sh" "$WORK/ci-ebpf-gate.sh" "$WORK/ci-plugins-gate.sh" <<'PY'
 import json
 import os
 import re
 import sys
 
-json_path, root, aggregator_path, ci_ebpf_script_path = sys.argv[1:5]
+json_path, root, aggregator_path, ci_ebpf_script_path, ci_plugins_script_path = sys.argv[1:6]
 
 
 def fail(msg):
@@ -248,6 +248,7 @@ code_jobs = [
     "linux-packaging",
     "windows-cli",
     "ebpf-kernel-gate",
+    "plugins",
     "postgres-ha",
 ]
 required_jobs = ["changes", "site-check", "docker", "test"] + code_jobs
@@ -307,6 +308,7 @@ expected_env_fields = [
     ("LINUX_PACKAGING_RESULT", "linux-packaging", "result"),
     ("WINDOWS_CLI_RESULT", "windows-cli", "result"),
     ("EBPF_KERNEL_GATE_RESULT", "ebpf-kernel-gate", "result"),
+    ("PLUGINS_RESULT", "plugins", "result"),
     ("POSTGRES_HA_RESULT", "postgres-ha", "result"),
     ("SITE_CHECK_RESULT", "site-check", "result"),
 ]
@@ -346,6 +348,7 @@ expected_cache_markers = {
     "linux-packaging": ".github/ci-cache/linux-cross",
     "windows-cli": ".github/ci-cache/windows-cross",
     "ebpf-kernel-gate": ".github/ci-cache/ebpf-kernel",
+    "plugins": ".github/ci-cache/plugins",
     "postgres-ha": ".github/ci-cache/race",
 }
 variant_contents = {}
@@ -396,14 +399,14 @@ for job_name in code_jobs:
                 variant_contents[expected_marker] = variant_file.read()
 
 distinct_markers = sorted(set(expected_cache_markers.values()))
-if len(distinct_markers) != 8:
-    fail("expected exactly 8 distinct .github/ci-cache marker files")
+if len(distinct_markers) != 9:
+    fail("expected exactly 9 distinct .github/ci-cache marker files")
 for marker in distinct_markers:
     abs_path = os.path.join(root, marker)
     if not os.path.isfile(abs_path) or os.path.getsize(abs_path) == 0:
         fail("cache variant file missing or empty: %s" % marker)
-if len(variant_contents) != 8:
-    fail("expected cache contents for all 8 distinct marker files")
+if len(variant_contents) != 9:
+    fail("expected cache contents for all 9 distinct marker files")
 contents = list(variant_contents.values())
 if len(set(contents)) != len(contents):
     fail(".github/ci-cache variant files must have pairwise-distinct contents")
@@ -545,6 +548,79 @@ for dep in ("internal/pluginhost", "github.com/jackc/pgx/v5", "internal/store/po
     if not re.search(forbidden.group(1), dep):
         fail("Agent dependency isolation must reject %s" % dep)
 
+def verify_plugins_job(job_name, job, require_no_if=False, require_needs_changes=False):
+    if not isinstance(job, dict):
+        fail("%s missing jobs.plugins mapping" % job_name)
+    if require_no_if:
+        if "if" in job or job.get("continue-on-error") not in (None, False):
+            fail("%s jobs.plugins must be unconditional and fail-closed" % job_name)
+    if require_needs_changes:
+        needs_val = job.get("needs")
+        needs_list = [needs_val] if isinstance(needs_val, str) else needs_val
+        if not isinstance(needs_list, list) or needs_list != ["changes"]:
+            fail("%s jobs.plugins must declare needs: changes" % job_name)
+    if job.get("runs-on") != "ubuntu-latest":
+        fail("%s jobs.plugins runs-on must be ubuntu-latest" % job_name)
+    perms = job.get("permissions")
+    if not isinstance(perms, dict) or perms != {"contents": "read"}:
+        fail("%s jobs.plugins permissions must be exactly {'contents': 'read'}" % job_name)
+    if not has_pinned_checkout(job):
+        fail("%s jobs.plugins must unconditionally use pinned actions/checkout" % job_name)
+    setup_steps = [
+        step
+        for step in job.get("steps", [])
+        if isinstance(step, dict)
+        and isinstance(step.get("uses"), str)
+        and step["uses"].startswith("actions/setup-go@")
+    ]
+    if len(setup_steps) != 1:
+        fail("%s jobs.plugins must have exactly one actions/setup-go step" % job_name)
+    step = setup_steps[0]
+    if step["uses"] != pinned_setup_go or not is_unconditional_failing_step(step):
+        fail("%s jobs.plugins actions/setup-go must be unconditional and pinned" % job_name)
+    with_ = step.get("with")
+    if not isinstance(with_, dict):
+        fail("%s jobs.plugins actions/setup-go missing with mapping" % job_name)
+    if with_.get("cache") is not True:
+        fail("%s jobs.plugins actions/setup-go cache must be true" % job_name)
+    if with_.get("go-version") != "1.26.12":
+        fail("%s jobs.plugins actions/setup-go go-version must be 1.26.12" % job_name)
+    cdp = with_.get("cache-dependency-path")
+    if not isinstance(cdp, str) or cdp.splitlines() != ["go.sum", ".github/ci-cache/plugins"]:
+        fail("%s jobs.plugins cache-dependency-path must be go.sum plus .github/ci-cache/plugins" % job_name)
+    commands = unconditional_run_commands(job)
+    matching = None
+    for cmd in commands:
+        if (
+            "set -euo pipefail" in cmd
+            and 'cd "$mod"' in cmd
+            and 'deps="$(go list -m all)"' in cmd
+            and '[ -z "$deps" ]' in cmd
+            and '[ "$deps" != "$expected_mod" ]' in cmd
+            and "exit 1" in cmd
+            and "go vet ./..." in cmd
+            and "CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./..." in cmd
+            and "CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./..." in cmd
+            and all(
+                mod in cmd
+                for mod in (
+                    "plugins/cloud-aws",
+                    "plugins/cloud-gcp",
+                    "plugins/cloud-azure",
+                    "plugins/iac",
+                    "plugins/migrate-wazuh",
+                )
+            )
+        ):
+            matching = cmd
+            break
+    if matching is None:
+        fail("%s jobs.plugins must have an unconditional fail-closed run step verifying all 5 plugins" % job_name)
+    return matching
+
+
+ci_plugins_cmd = verify_plugins_job("ci.yml", jobs.get("plugins"), require_needs_changes=True)
+
 postgres_job = jobs.get("postgres-ha")
 if not isinstance(postgres_job, dict):
     fail("ci.yml missing jobs.postgres-ha mapping")
@@ -571,6 +647,8 @@ with open(aggregator_path, "w", encoding="utf-8") as f:
     f.write(run)
 with open(ci_ebpf_script_path, "w", encoding="utf-8") as f:
     f.write(ebpf_run_cmd + "\n")
+with open(ci_plugins_script_path, "w", encoding="utf-8") as f:
+    f.write(ci_plugins_cmd + "\n")
 PY
 
 echo "PASS ci.yml structure and cache variant checks"
@@ -578,12 +656,12 @@ echo "PASS ci.yml structure and cache variant checks"
 parse_workflow_yaml "$ROOT/.github/workflows/release.yml" "$WORK/release.json" "$WORK/yaml-release.err" \
   || die "failed to parse release.yml with ruby or python3+yaml: $(cat "$WORK/yaml-release.err" 2>/dev/null || true)"
 
-python3 - "$WORK/release.json" "$WORK/release-ebpf-gate.sh" <<'PY'
+python3 - "$WORK/release.json" "$WORK/release-ebpf-gate.sh" "$WORK/release-plugins-gate.sh" <<'PY'
 import json
 import re
 import sys
 
-release_json_path, release_ebpf_script_path = sys.argv[1:3]
+release_json_path, release_ebpf_script_path, release_plugins_script_path = sys.argv[1:4]
 
 
 def fail(msg):
@@ -620,6 +698,86 @@ def unconditional_run_commands(job):
     return commands
 
 
+def has_pinned_checkout(job):
+    checkout_steps = [
+        step
+        for step in job.get("steps", [])
+        if isinstance(step, dict)
+        and isinstance(step.get("uses"), str)
+        and step["uses"].startswith("actions/checkout@")
+    ]
+    return bool(checkout_steps) and all(
+        step["uses"] == pinned_checkout and is_unconditional_failing_step(step)
+        for step in checkout_steps
+    )
+
+
+def verify_plugins_job(job_name, job, require_no_if=False):
+    if not isinstance(job, dict):
+        fail("%s missing jobs.plugins mapping" % job_name)
+    if require_no_if:
+        if "if" in job or job.get("continue-on-error") not in (None, False):
+            fail("%s jobs.plugins must be unconditional and fail-closed" % job_name)
+    if job.get("runs-on") != "ubuntu-latest":
+        fail("%s jobs.plugins runs-on must be ubuntu-latest" % job_name)
+    perms = job.get("permissions")
+    if not isinstance(perms, dict) or perms != {"contents": "read"}:
+        fail("%s jobs.plugins permissions must be exactly {'contents': 'read'}" % job_name)
+    if not has_pinned_checkout(job):
+        fail("%s jobs.plugins must unconditionally use pinned actions/checkout" % job_name)
+    setup_steps = [
+        step
+        for step in job.get("steps", [])
+        if isinstance(step, dict)
+        and isinstance(step.get("uses"), str)
+        and step["uses"].startswith("actions/setup-go@")
+    ]
+    if len(setup_steps) != 1:
+        fail("%s jobs.plugins must have exactly one actions/setup-go step" % job_name)
+    step = setup_steps[0]
+    if step["uses"] != pinned_setup_go or not is_unconditional_failing_step(step):
+        fail("%s jobs.plugins actions/setup-go must be unconditional and pinned" % job_name)
+    with_ = step.get("with")
+    if not isinstance(with_, dict):
+        fail("%s jobs.plugins actions/setup-go missing with mapping" % job_name)
+    if with_.get("cache") is not True:
+        fail("%s jobs.plugins actions/setup-go cache must be true" % job_name)
+    if with_.get("go-version") != "1.26.12":
+        fail("%s jobs.plugins actions/setup-go go-version must be 1.26.12" % job_name)
+    cdp = with_.get("cache-dependency-path")
+    if not isinstance(cdp, str) or cdp.splitlines() != ["go.sum", ".github/ci-cache/plugins"]:
+        fail("%s jobs.plugins cache-dependency-path must be go.sum plus .github/ci-cache/plugins" % job_name)
+    commands = unconditional_run_commands(job)
+    matching = None
+    for cmd in commands:
+        if (
+            "set -euo pipefail" in cmd
+            and 'cd "$mod"' in cmd
+            and 'deps="$(go list -m all)"' in cmd
+            and '[ -z "$deps" ]' in cmd
+            and '[ "$deps" != "$expected_mod" ]' in cmd
+            and "exit 1" in cmd
+            and "go vet ./..." in cmd
+            and "CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./..." in cmd
+            and "CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./..." in cmd
+            and all(
+                mod in cmd
+                for mod in (
+                    "plugins/cloud-aws",
+                    "plugins/cloud-gcp",
+                    "plugins/cloud-azure",
+                    "plugins/iac",
+                    "plugins/migrate-wazuh",
+                )
+            )
+        ):
+            matching = cmd
+            break
+    if matching is None:
+        fail("%s jobs.plugins must have an unconditional fail-closed run step verifying all 5 plugins" % job_name)
+    return matching
+
+
 test_job = jobs.get("test")
 if not isinstance(test_job, dict):
     fail("release.yml missing jobs.test mapping")
@@ -628,6 +786,18 @@ if "if" in test_job or test_job.get("continue-on-error") not in (None, False):
 vfvet = "CGO_ENABLED=0 GOFIPS140=v1.0.0 go run ./tools/vfvet/main.go"
 if not any(cmd == vfvet for cmd in unconditional_run_commands(test_job)):
     fail("release.yml jobs.test must unconditionally run " + vfvet)
+release_agent_steps = [
+    step["run"] for step in test_job.get("steps", [])
+    if is_unconditional_failing_step(step) and step.get("name") == "Agent dependency isolation"
+]
+if len(release_agent_steps) != 1 or 'grep -E "$forbidden"' not in release_agent_steps[0]:
+    fail("release.yml jobs.test must enforce Agent dependency isolation")
+release_forbidden = re.search(r"(?m)^\s*forbidden='([^']+)'$", release_agent_steps[0])
+if not release_forbidden:
+    fail("release.yml Agent dependency isolation missing forbidden pattern")
+for dep in ("internal/webhooks", "internal/pluginhost", "github.com/jackc/pgx/v5", "internal/store/postgres"):
+    if not re.search(release_forbidden.group(1), dep):
+        fail("release.yml Agent dependency isolation must reject %s" % dep)
 
 ebpf_job = jobs.get("ebpf-kernel-gate")
 if not isinstance(ebpf_job, dict):
@@ -726,8 +896,10 @@ if not isinstance(binaries, dict):
 binaries_needs = binaries.get("needs")
 if not isinstance(binaries_needs, list) or not all(isinstance(x, str) for x in binaries_needs):
     fail("release.yml jobs.binaries.needs must be a list of job names")
-if not {"test", "ebpf-kernel-gate"}.issubset(set(binaries_needs)):
-    fail("release.yml jobs.binaries.needs must include test and ebpf-kernel-gate")
+if set(binaries_needs) != {"test", "ebpf-kernel-gate", "plugins"}:
+    fail("release.yml jobs.binaries.needs must be exactly test, ebpf-kernel-gate and plugins")
+
+release_plugins_cmd = verify_plugins_job("release.yml", jobs.get("plugins"), require_no_if=True)
 
 for pub_job in ("docker", "docker-agent", "helm"):
     job = jobs.get(pub_job)
@@ -740,6 +912,8 @@ for pub_job in ("docker", "docker-agent", "helm"):
 
 with open(release_ebpf_script_path, "w", encoding="utf-8") as f:
     f.write(release_ebpf_cmd + "\n")
+with open(release_plugins_script_path, "w", encoding="utf-8") as f:
+    f.write(release_plugins_cmd + "\n")
 PY
 
 # Execute extracted workflow scripts directly against a stub sudo to verify fail-closed runtime behavior.
@@ -793,6 +967,78 @@ for pair in "ci.yml:$WORK/ci-ebpf-gate.sh" "release.yml:$WORK/release-ebpf-gate.
     run_extracted_ebpf_gate "$script" "" 0
 done
 
+# Execute extracted plugin gate scripts against a stub go binary to verify fail-closed runtime behavior.
+mkdir -p "$WORK/plugins-stub-bin"
+cat >"$WORK/plugins-stub-bin/go" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mod_dir="$(basename "$PWD")"
+if [ "$1" = "list" ] && [ "${2:-}" = "-m" ] && [ "${3:-}" = "all" ]; then
+  case "${STUB_PLUGIN_MODE:-valid}" in
+    valid)
+      printf 'github.com/lilfrogdev/vulnfrog/plugins/%s\n' "$mod_dir"
+      ;;
+    empty)
+      ;;
+    extra_dep)
+      printf 'github.com/lilfrogdev/vulnfrog/plugins/%s\ngopkg.in/yaml.v3 v3.0.1\n' "$mod_dir"
+      ;;
+    wrong_mod)
+      printf 'example.com/other/plugins/%s\n' "$mod_dir"
+      ;;
+    *)
+      exit 98
+      ;;
+  esac
+  printf '%s\n' "$mod_dir" >>"${STUB_PLUGIN_LOG}"
+  exit 0
+fi
+if [ "$1" = "vet" ] && [ "${2:-}" = "./..." ]; then
+  [ "${STUB_PLUGIN_FAIL:-}" = "vet" ] && exit 1
+  exit 0
+fi
+if [ "$1" = "test" ]; then
+  [ "${STUB_PLUGIN_FAIL:-}" = "test" ] && exit 1
+  exit 0
+fi
+echo "unexpected go invocation: $*" >&2
+exit 99
+EOF
+chmod +x "$WORK/plugins-stub-bin/go"
+
+run_extracted_plugins_gate() {
+  local script="$1"
+  local mode="$2"
+  local fail_step="${3:-}"
+  : >"$WORK/plugins-seen.log"
+  PATH="$WORK/plugins-stub-bin:$PATH" \
+    STUB_PLUGIN_MODE="$mode" \
+    STUB_PLUGIN_FAIL="$fail_step" \
+    STUB_PLUGIN_LOG="$WORK/plugins-seen.log" \
+    bash "$script" >"$WORK/plugins-run.log" 2>&1
+}
+
+for pair in "ci.yml:$WORK/ci-plugins-gate.sh" "release.yml:$WORK/release-plugins-gate.sh"; do
+  wf="${pair%%:*}"
+  script="${pair#*:}"
+  run_extracted_plugins_gate "$script" valid \
+    || { cat "$WORK/plugins-run.log" >&2 || true; die "$wf extracted plugins script rejected valid modules"; }
+  expected_mods=$'cloud-aws\ncloud-azure\ncloud-gcp\niac\nmigrate-wazuh'
+  actual_mods="$(LC_ALL=C sort "$WORK/plugins-seen.log")"
+  [ "$actual_mods" = "$expected_mods" ] \
+    || die "$wf extracted plugins script did not visit all 5 plugin modules: $actual_mods"
+  expect_fail "$wf plugins gate rejects empty go list -m all output" \
+    run_extracted_plugins_gate "$script" empty
+  expect_fail "$wf plugins gate rejects third-party Go dependency" \
+    run_extracted_plugins_gate "$script" extra_dep
+  expect_fail "$wf plugins gate rejects unexpected module path" \
+    run_extracted_plugins_gate "$script" wrong_mod
+  expect_fail "$wf plugins gate fails on go vet failure" \
+    run_extracted_plugins_gate "$script" valid vet
+  expect_fail "$wf plugins gate fails on go test failure" \
+    run_extracted_plugins_gate "$script" valid test
+done
+
 echo "PASS release.yml structure checks"
 
 CODE_JOB_ENV_VARS="
@@ -808,6 +1054,7 @@ SMOKE_NATIVE_RESULT
 LINUX_PACKAGING_RESULT
 WINDOWS_CLI_RESULT
 EBPF_KERNEL_GATE_RESULT
+PLUGINS_RESULT
 POSTGRES_HA_RESULT
 "
 
@@ -837,6 +1084,7 @@ run_aggregator() {
     LINUX_PACKAGING_RESULT="$code_result" \
     WINDOWS_CLI_RESULT="$code_result" \
     EBPF_KERNEL_GATE_RESULT="$code_result" \
+    PLUGINS_RESULT="$code_result" \
     POSTGRES_HA_RESULT="$code_result" \
     SITE_CHECK_RESULT="$site_check" \
     "$@" \

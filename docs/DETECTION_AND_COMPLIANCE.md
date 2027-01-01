@@ -39,7 +39,7 @@ transition visibility.
 | Loaded libraries | On Linux in full scans, per-process memory-mapped shared libraries (PID, process start, device/inode, build ID, SONAME, package/version ownership, namespace, and deleted flag), bounded to `MaxLoadedLibraries` (128) entries and 256 KiB serialized JSON; skipped in fast scans |
 | File integrity | SHA-256, size, mode, UID/GID, and mtime for critical paths (`/etc/passwd`, `/etc/sudoers`, `/etc/ssh/sshd_config`, `/etc/ld.so.preload`, PAM, auditd, sysctl, and root `authorized_keys`) plus any `fim_paths` you add. Digests and metadata only: file contents are never captured in the snapshot or sent to the server. |
 | Security logs | With log shipping enabled: SSH and sudo auth events, auditd records, firewall blocks, and journald fallback, bounded per collection by byte and event limits. Contents are stored in the external log store, not SQLite. |
-| Runtime detection | With the eBPF sensor enabled: process execution, network connections, and container activity matched against threat signatures (reverse shells, container escapes, fileless `memfd` execution, credential access, crypto miners, suspicious daemon outbound connections, and unexpected privilege escalation), plus behavioral ARTEX recon burst, exploitation loop, offensive tooling, five-minute kill-chain correlation, and canary trap file access. Events carry MITRE ATT&CK technique and NIST 800-53 `SI-4` mappings and are stored in the external log store under `source: "ebpf"`, never in SQLite. |
+| Runtime detection | With the eBPF sensor active (enabled by default in `v0.23.0` on capable Linux hosts with automatic posture-only fallback and explicit opt-out): process execution, network connections, and container activity matched against threat signatures (reverse shells, container escapes, fileless `memfd` execution, credential access, crypto miners, suspicious daemon outbound connections, and unexpected privilege escalation), plus behavioral ARTEX recon burst, exploitation loop, offensive tooling, five-minute kill-chain correlation, canary trap file access, and Hub-side workload baseline deviations. Events carry MITRE ATT&CK technique and NIST 800-53 `SI-4` mappings and are stored in the external log store under `source: "ebpf"`, never in SQLite. |
 | Compliance | FIPS 140-3 kernel mode and crypto policy, weak SSH ciphers/MACs/kex, auditd status and rules, kernel sysctls and ASLR, AppArmor/SELinux mode, fapolicyd mode and integrity, extra UID 0 and empty-password counts (never `/etc/shadow` hashes), time sync, and automatic security updates |
 | TLS | Local certificate paths and remote endpoints, issuer, SANs, expiry, self-signed status |
 | Health | Per-collector status and errors, so missing data is visible instead of silent |
@@ -178,6 +178,45 @@ Equivalent REST and MCP surfaces: `GET /api/v1/attack-paths`,
 `explain_host_risk`. `vulnfrog topology` shows the fleet attack surface behind the
 graph.
 
+### Cloud-to-host security context graph
+
+`v0.23.0` (schema v34) links read-only cloud posture snapshots to monitored hosts
+so cloud exposure and host risk appear in the same Security Context Graph. The
+first-party cloud plugins (`plugins/cloud-aws`, `plugins/cloud-azure`,
+`plugins/cloud-gcp`) and `plugins/iac` emit JSON findings that operators import
+into the Hub (pass `--provider` and `--account-id` explicitly when importing
+`plugins/iac` output, since static IaC scans do not embed cloud account
+metadata); imported snapshots are persisted in `cloud_posture_snapshots` and
+linked assets in `cloud_assets` (workspace-scoped, secrets scrubbed). The graph
+correlates cloud asset identity (provider, account, region, instance ID, IP, and
+cluster metadata) with enrolled hosts and merges cloud findings and incomplete
+coverage caveats into the scored attack paths returned by
+`GET /api/v1/attack-paths`, `vulnfrog paths`, and the `vulnfrog://cloud/posture`
+MCP resource (the `get_attack_paths` MCP tool returns host attack paths).
+
+```bash
+vulnfrog cloud import --file aws-cspm.json --provider aws --account-id 123456789012 --region us-east-1
+vulnfrog cloud posture --provider aws
+vulnfrog cloud snapshots --provider aws --account-id 123456789012 --limit 20 --offset 0
+```
+
+| Surface | Access | Behavior |
+| --- | --- | --- |
+| `vulnfrog cloud import --file FILE [--provider aws\|gcp\|azure] [--account-id ID] [--region REGION]` | `hosts:enroll` | Validate and persist a bounded (`4 MiB`) cloud posture snapshot |
+| `vulnfrog cloud posture [--provider ...]` | `hosts:read` | Latest per-account summary, coverage caveats, drift, and correlated attack paths |
+| `vulnfrog cloud snapshots [--provider ...] [--account-id ID] [--limit N] [--offset N]` | `hosts:read` | Page through persisted snapshots (`limit` 1-200, default 50) |
+| `POST /api/v1/cloud/snapshots` | `hosts:enroll` | Ingest a cloud posture snapshot (JSON, gzip accepted, bounded); audited as `cloud_posture.ingest` |
+| `GET /api/v1/cloud/snapshots` and `GET /api/v1/cloud/snapshots/{id}` | `hosts:read` | List or read persisted workspace snapshots |
+| `DELETE /api/v1/cloud/snapshots/{id}` | `hosts:enroll` | Delete a snapshot; audited as `cloud_posture.delete` |
+| `GET /api/v1/cloud/posture` | `hosts:read` | Workspace cloud posture summary, drift, coverage caveats, and merged attack paths |
+
+Incomplete cloud collector coverage is surfaced as `incomplete_coverage` and
+explicit caveats rather than being treated as an all-clear. Cloud resources are
+never mutated: import only evaluates read-only snapshot JSON. MCP exposes the
+authorized `vulnfrog://cloud/posture` and `vulnfrog://cloud/snapshots/{id}`
+resources (workspace-scoped, secret-scrubbed, and bounded to the MCP response
+cap).
+
 ### Exposure scope honesty and upstream caveats
 
 Every exposed finding and attack path carries a human-facing `exposure_scope`
@@ -224,12 +263,16 @@ maintenance window, then confirm the finding clears on the next snapshot.
 
 ## Runtime detection with eBPF
 
-**Runtime detection is opt-in.** The agent ships a pure-Go Linux CO-RE eBPF sensor
-built on `cilium/ebpf`. It needs no CGo, no clang/llvm toolchain, and no per-host
-compilation: programs load from embedded CO-RE bytecode against the host's BTF. On
-startup the sensor runs a BTF and capability preflight; if eBPF or BTF is
-unavailable it logs the reason and the rest of the agent keeps reporting. Process
-and network collection is unaffected.
+**Runtime detection is enabled by default in `v0.23.0`.** The agent ships a pure-Go
+Linux CO-RE eBPF sensor built on `cilium/ebpf`. It needs no CGo, no clang/llvm
+toolchain, and no per-host compilation: programs load from embedded CO-RE bytecode
+against the host's BTF. The shipped `deploy/systemd/vulnfrog-agent.service` grants
+`CAP_BPF` and `CAP_PERFMON` alongside `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`. On
+startup the sensor runs a BTF and capability preflight; on older kernels without
+BTF, LXC, or unprivileged containers it logs the reason and automatically degrades
+gracefully to posture-only mode so the rest of the agent keeps reporting. Process
+and network collection is unaffected. Hosts that must stay posture-only can opt out
+explicitly as described under [Enable and tune the sensor](#enable-and-tune-the-sensor).
 
 When enabled, the sensor observes process execution, outbound connections, and
 container activity and matches threat signatures, including reverse shells,
@@ -242,8 +285,10 @@ them with `vulnfrog runtime` or the `get_runtime_summary` MCP tool.
 
 The sensor is read-only at the kernel boundary: it observes events, does not modify
 kernel state, does not compile or download anything on the host, and never accepts
-commands from the server. Enabling it requires the explicit `ebpf.conf` drop-in for
-`CAP_BPF` and `CAP_PERFMON`; the default unit keeps its minimal capability set.
+commands from the server. Default-on operation relies on the `CAP_BPF` and
+`CAP_PERFMON` capabilities granted by the shipped systemd unit; the narrower
+minimal-capability setup from earlier releases remains available for operators who
+prefer the legacy opt-in drop-in.
 
 **Extended signals (opt-in).** Setting `runtime.extended_probes: true` (or
 `ebpf_extended_probes: true`) in `agent.yaml` enables additional probes while
@@ -263,11 +308,11 @@ to container runtime events.
 
 `node-posture` mode forces `EnableExtendedProbes = false`, disables the runtime
 pod enricher (`startPodEnricher` returns nothing), and uses a non-collecting
-proc root, because the restricted DaemonSet intentionally has no host `/proc`,
-`/var/log/pods`, or tracefs mounts beyond opt-in eBPF files. In Helm, the
-`agent.podEnrichment.enabled` value injects only the Downward API
-`VULNFROG_POD_NAME` and `VULNFROG_POD_NAMESPACE` environment variables; it does
-not widen mounts, privileges, or the ServiceAccount token.
+proc root. The DaemonSet mounts neither host `/proc` nor `/var/log/pods`.
+The default eBPF sensor uses read-only mounts for `/sys/kernel/btf/vmlinux` and
+`/sys/kernel/tracing`. In Helm, `agent.podEnrichment.enabled` injects only the
+Downward API environment variables `VULNFROG_POD_NAME` and `VULNFROG_POD_NAMESPACE`.
+It adds no mounts, privileges, or ServiceAccount token.
 
 ### Behavioral agentic-attack detection (ARTEX)
 
@@ -288,22 +333,41 @@ activity windows:
 
 ### Enable and tune the sensor
 
-The default `deploy/systemd/vulnfrog-agent.service` stays hardened with
-`CAP_DAC_READ_SEARCH CAP_NET_ADMIN`. Enable runtime detection with the optional
-drop-in instead, which adds only `CAP_BPF` and `CAP_PERFMON`:
+In `v0.23.0`, `deploy/systemd/vulnfrog-agent.service` enables eBPF runtime
+detection by default with `CAP_BPF` and `CAP_PERFMON` (plus `CAP_DAC_READ_SEARCH`
+and `CAP_NET_ADMIN`). On Linux 5.11+ with BTF (`/sys/kernel/btf/vmlinux`) or Linux
+5.8+ with `CAP_SYS_ADMIN`, the sensor starts automatically. On older kernels, LXC,
+or unprivileged containers, the preflight failure is logged and the agent
+automatically degrades to posture-only mode without interrupting snapshots, FIM,
+or log shipping.
+
+Opt out explicitly on hosts that must not run eBPF with any of these controls:
+
+- `runtime.enabled: false` (or legacy `ebpf_enabled: false`) in `agent.yaml`
+- `vulnfrog-agent run --disable-ebpf` (or `--enable-ebpf=false`)
+- `VULNFROG_ENABLE_EBPF=false` in the environment or a systemd drop-in
+- install `deploy/systemd/vulnfrog-agent-posture-only.conf` as a drop-in, which
+  clears `CAP_BPF`/`CAP_PERFMON` and sets `VULNFROG_ENABLE_EBPF=false`:
 
 ```bash
 sudo install -d -m 0755 /etc/systemd/system/vulnfrog-agent.service.d
-sudo install -m 0644 deploy/systemd/vulnfrog-agent-ebpf.conf \
-  /etc/systemd/system/vulnfrog-agent.service.d/ebpf.conf
+sudo install -m 0644 deploy/systemd/vulnfrog-agent-posture-only.conf \
+  /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf
 sudo systemctl daemon-reload && sudo systemctl restart vulnfrog-agent
 ```
 
-The drop-in is required to grant `CAP_BPF` and `CAP_PERFMON` and already sets
-`VULNFROG_ENABLE_EBPF=true`. Separately, the agent switch (`ebpf_enabled: true`,
-`--enable-ebpf`, or `VULNFROG_ENABLE_EBPF=true`) turns the sensor on and
-`runtime_interval` / `--runtime-interval` (default `30s`) sets the collection
-cadence.
+The legacy opt-in drop-in `deploy/systemd/vulnfrog-agent-ebpf.conf` remains
+available for older units that still ship the minimal capability set; it adds
+`CAP_BPF` and `CAP_PERFMON` and sets `VULNFROG_ENABLE_EBPF=true`. Separately,
+`runtime.enabled: true` (or legacy `ebpf_enabled: true`), `--enable-ebpf`, or
+`VULNFROG_ENABLE_EBPF=true` turns the sensor on, and `runtime_interval` /
+`--runtime-interval` (default `30s`) sets the collection cadence.
+
+The Helm `node-posture` DaemonSet enables eBPF by default with `RuntimeDefault`
+seccomp, `CAP_BPF` and `CAP_PERFMON`. If the running agent cannot use BTF or
+the required capabilities, it logs the reason and continues collecting posture
+data. To omit the capabilities and kernel mounts, use
+`--set agent.ebpf.enabled=false`. See the [Helm guide](distribution/helm.md).
 
 Detection is tunable per workspace. The detector trusts known system helpers
 (including `(systemd)` PAM session workers and verified root package-maintenance
@@ -337,6 +401,67 @@ the list with `PUT /api/v1/policy` or the `update_policy` MCP tool
 (`runtime_allowlist` replaces the list wholesale). Keep entries narrow, such as
 one agent binary, one monitoring process, or one rule-scoped exec path and
 argument list, rather than broad paths.
+
+### Deterministic eBPF auto-baselining
+
+Hub-side deterministic workload auto-baselining (schema v33,
+`ebpf_workload_baselines`) learns approved per-host workload process and public
+egress profiles from observed runtime telemetry and turns deviations into findings.
+Workloads are keyed stably by host or container scope plus workload identity, so
+container churn and rollout suffixes do not create new profiles.
+
+Lifecycle: `learning -> candidate -> active -> frozen`.
+
+- **`learning`** accumulates bounded process and egress entries from observed
+  runtime events. A profile becomes a **`candidate`** only after meeting the
+  minimum clean observation count (`50`) and learning window (`24h`) with zero
+  critical alerts. Promoting a candidate requires the clean-observation threshold;
+  **`active`** profiles emit `runtime-baseline-deviation` findings for unexpected
+  processes or public connections and keep updating observation counts, while
+  **`frozen`** profiles preserve the approved profile without updating counts and
+  continue to emit deviation findings for new behavior.
+- **Poisoning guardrails.** A candidate that observes a critical security alert
+  (for example credential access, reverse shell, canary access, or a malicious
+  executable) is marked `poisoned` with a reason and reset to `learning`; poisoned
+  profiles cannot be promoted. Sensitive fields are secret-scrubbed and
+  control-character-stripped before storage.
+- **Non-suppressible hard-invariant `CRITICAL` guardrails.** Workload baselines
+  never suppress any `CRITICAL` detection or any `IsNonSuppressibleRule` /
+  `IsEventNonSuppressible` hard-invariant guardrail (including
+  `runtime-kernel-module-load`, `runtime-preload-write`,
+  `runtime-ptrace-injection`, `runtime-raw-socket`, `runtime-canary-access`,
+  `runtime-memfd-exec`, `runtime-container-escape`, `runtime-reverse-shell`,
+  `runtime-preload-persistence`, `runtime-process-masquerade`,
+  `runtime-offensive-tooling`, `runtime-agentic-attack-chain`,
+  `runtime-crypto-miner`, `runtime-credential-access`, and
+  `runtime-unexpected-privesc`), while `runtime-baseline-deviation` is emitted by
+  the baseline evaluator itself. Separately, workspace `policy.runtime_allowlist`
+  cannot suppress `runtime-canary-access` or rule-scoped
+  `runtime-agentic-attack-chain`, and allowlisted events cannot shift critical
+  custom-rule poisoning onto an innocent workload, though narrow allowlist
+  entries can still suppress other matching runtime rules.
+- **W9 holdout evaluation gates.** Detection and baseline behavior is gated by the
+  holdout corpus and comparator in `internal/detection/holdout.go`
+  (`HoldoutEvalReport`, `CompareHoldoutReports`) and the baseline holdout suite
+  (`internal/ebpf/baseline_holdout_test.go`): a candidate must strictly improve
+  incident recall over the baseline without increasing false positives on the same
+  corpus digest and trace set.
+
+```bash
+vulnfrog runtime baselines list --host web-1 --status candidate
+vulnfrog runtime baselines show <baseline-id>
+vulnfrog runtime baselines promote <baseline-id>
+vulnfrog runtime baselines freeze <baseline-id>
+vulnfrog runtime baselines delete <baseline-id>
+```
+
+| Endpoint | Permission | Use |
+| --- | --- | --- |
+| `GET /api/v1/ebpf/baselines` | `hosts:read` | List workspace baselines (`host_id`, `status`, `limit` 1-500) |
+| `GET /api/v1/ebpf/baselines/{id}` | `hosts:read` | Read one baseline with process/egress entries and poisoning state |
+| `POST /api/v1/ebpf/baselines/{id}/promote` | `compliance:policy` | Promote a clean `candidate` to `active` |
+| `POST /api/v1/ebpf/baselines/{id}/freeze` | `compliance:policy` | Freeze an `active` baseline |
+| `DELETE /api/v1/ebpf/baselines/{id}` | `compliance:policy` | Delete a baseline |
 
 ### Runtime Watchdog Overseer
 
@@ -784,8 +909,12 @@ critical/high CVE findings with authoritative package and completed OSV analysis
 evidence (`1.9.1`, including RHEL), running-kernel reboot-required posture with
 livepatch awareness (`1.9.2`), host FIM `/etc/ld.so.preload` absence and
 critical system file permissions (`1.3.2`), and absence of running processes
-holding deleted shared libraries (`1.9.3`). The RHEL catalog adds SELinux enforcing,
-fapolicyd enforcing, a non-legacy system crypto policy, and FIPS mode. Partially
+holding deleted shared libraries (`1.9.3`). Deepened `cis_ubuntu`, `cis_rhel`, and
+`cis_debian` controls in `v0.23.0` also inspect secure SSH algorithm sets, kernel
+hardening and crypto-policy detail, auditd rule coverage, and package/OSV/kernel
+freshness with the same authoritative-evidence gates. The RHEL catalog adds
+SELinux enforcing, fapolicyd enforcing, a non-legacy system crypto policy, and
+FIPS mode. Partially
 automatable controls such as AppArmor audit module enablement and exposed-workload
 checks remain `partial` with manual review guidance; mount options, GRUB
 bootloader password, RHEL separate `/var/log/audit`, and AIDE scheduling remain
@@ -832,9 +961,12 @@ vulnfrog compliance verify-pack evidence.tar.gz --pubkey signing.pub.pem
 `vulnfrog compliance evidence-pack` builds a bounded tar.gz archive containing
 the framework evaluations, host/finding/compliance context, and a deterministic
 canonical `manifest.json`. Signing uses ECDSA P-256 (`ECDSA-P256-SHA256-DER`
-over a domain-separated manifest digest; ECDSA signatures are randomized): the
-Hub signs when a Hub signing key is configured, or you can sign locally with
-`--sign-key <pem>`. Re-signing a Hub-signed pack locally with `--sign-key`
+over a domain-separated manifest digest; ECDSA signatures are randomized)
+through the unified `internal/proof` digest-envelope primitives
+(`proof.SignDigest` / `proof.VerifyDigest` in `internal/proof/envelope.go`), so
+evidence packs and case closure proofs share one canonical envelope, key-ID, and
+signature-verification path: the Hub signs when a Hub signing key is configured,
+or you can sign locally with `--sign-key <pem>`. Re-signing a Hub-signed pack locally with `--sign-key`
 requires `--source-pubkey <pem>` to verify the Hub's source signature first
 (`--source-pubkey` requires `--sign-key`). `vulnfrog compliance verify-pack`
 checks archive integrity, entry hashes, and the signature against `--pubkey <pem>`;
@@ -1183,8 +1315,14 @@ audit endpoints over the authenticated REST API:
 | `/api/v1/runtime/summary` | `GET` | Per-host runtime event counts and matched signatures, with an optional `host_id` filter |
 | `/api/v1/runtime/events` | `GET` | Query archived runtime events by `host_id`, `kind`, `severity`, `rule_id`, `q`, `since`, and `limit` |
 | `/api/v1/crypto` | `GET` | Fleet cryptographic bill of materials and CNSA 2.0 transition readiness (`kex_ready`, `signature_ready`, `library_ready`), scoped by optional `host` |
-| `/api/v1/attack-paths` | `GET` | Fleet Security Context Graph attack paths, filtered by host, tags, and severity |
+| `/api/v1/attack-paths` | `GET` | Fleet Security Context Graph attack paths (including cloud-to-host merged paths), filtered by host, tags, and severity |
 | `/api/v1/hosts/{id}/risk-graph` | `GET` | Per-host risk graph, attack paths, and ranked remediation |
+| `/api/v1/cloud/snapshots` | `POST`, `GET` | Persist (`hosts:enroll`) or list (`hosts:read`) workspace cloud posture snapshots |
+| `/api/v1/cloud/snapshots/{id}` | `GET`, `DELETE` | Read (`hosts:read`) or delete (`hosts:enroll`) a cloud posture snapshot |
+| `/api/v1/cloud/posture` | `GET` | Workspace cloud posture summary, coverage caveats, drift, and merged attack paths (`hosts:read`) |
+| `/api/v1/ebpf/baselines` | `GET` | List Hub-side deterministic eBPF workload baselines (`hosts:read`) |
+| `/api/v1/ebpf/baselines/{id}` | `GET`, `DELETE` | Read (`hosts:read`) or delete (`compliance:policy`) one baseline |
+| `/api/v1/ebpf/baselines/{id}/promote`, `/freeze` | `POST` | Promote a clean candidate or freeze an active baseline (`compliance:policy`) |
 | `/api/v1/advisories/refresh` | `POST` | Refresh KEV/EPSS advisories and re-evaluate the fleet on demand |
 | `/api/v1/audit` | `GET` | Query the governance audit trail by `action`, `actor`, `q`, `since`, and `limit` |
 
@@ -1210,6 +1348,9 @@ prefixed plugin tools and resources):
 | `vulnfrog://hosts/{host_id}/risk` | Host risk explanation graph; requires `hosts:read` and `findings:read`, supports `detail`. |
 | `vulnfrog://crypto/cbom` | CycloneDX 1.6 CBOM; requires `compliance:export` and `hosts:read`; does not accept `detail` or `compact`. |
 | `vulnfrog://lessons` and `vulnfrog://lessons/{id}` | Read-only operational and triage lessons distilled from active risk acceptances (`ra-<id>`) and closed, verified, or accepted-risk case closures (`case-<id>`) with a recorded resolution; requires `findings:read`. |
+| `vulnfrog://cloud/posture` | Latest workspace cloud posture summaries, coverage caveats, drift, and correlated cloud-to-host attack paths; requires `hosts:read`. |
+| `vulnfrog://cloud/snapshots/{id}` | Full persisted cloud posture snapshot scrubbed for secrets and bounded to the MCP response cap; requires `hosts:read`. |
+| `vulnfrog://plugins/*` | Hub configured signed subprocess plugin resources under `vulnfrog://plugins/<name>/...` (for example `vulnfrog://plugins/aws/posture`), allowed only when the plugin is allowlisted and the caller holds the declared RBAC permission; delegated-grant and case-scoped tokens are denied. |
 
 Ordinary tokens need `findings:read` to read case summary and evidence resources.
 `vulnfrog://lessons` surfaces up to 50 workspace-scoped lessons ordered by most

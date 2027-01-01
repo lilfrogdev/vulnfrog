@@ -10,14 +10,19 @@ major releases.
 - **Patch scope is strict.** Patch releases ship zero SQLite migrations and zero
   eBPF bytecode changes. For `v0.21.x` this means schema `v25` stays unchanged and
   embedded eBPF programs are untouched.
-- **Dependencies stay exact.** The project maintains exactly 7 direct Go
-  dependencies: `github.com/cilium/ebpf`, `github.com/parquet-go/parquet-go`,
-  `golang.org/x/crypto`, `golang.org/x/sys`, `golang.org/x/term`,
-  `gopkg.in/yaml.v3`, and `modernc.org/sqlite`. Adding, removing, or swapping a
-  direct dependency requires a release plan that explicitly accounts for it.
-- **MCP surface stays exact.** The server exposes exactly 48 MCP tools. Tool
-  additions, removals, or schema changes that affect clients require an explicit
-  planned release rather than a patch surprise.
+- **Dependencies stay exact.** The root module maintains exactly 8 direct pure-Go
+  dependencies: `github.com/cilium/ebpf`, `github.com/jackc/pgx/v5`,
+  `github.com/parquet-go/parquet-go`, `golang.org/x/crypto`,
+  `golang.org/x/sys`, `golang.org/x/term`, `gopkg.in/yaml.v3`, and
+  `modernc.org/sqlite` (zero CGO), and all five standalone first-party plugins
+  (`plugins/cloud-aws`, `plugins/cloud-azure`, `plugins/cloud-gcp`,
+  `plugins/iac`, `plugins/migrate-wazuh`) maintain zero third-party Go
+  dependencies. Adding, removing, or swapping a direct dependency requires a
+  release plan that explicitly accounts for it.
+- **MCP surface stays exact.** The server exposes exactly 48 built-in MCP tools
+  (plus optional Hub-configured signed plugin `<plugin>_*` tools and authorized
+  MCP resources). Tool additions, removals, or schema changes that affect clients
+  require an explicit planned release rather than a patch surprise.
 - **Frozen paths stay untouched when out of scope.** Files frozen by a release
   specification remain unchanged except where that specification explicitly
   authorizes a change.
@@ -67,6 +72,11 @@ All required checks pass on the release commit:
 - FIPS build: pure-Go `GOFIPS140=v1.0.0` builds succeed and pass tests.
 - Strict FIPS runtime: tests pass under `GODEBUG=fips140=only`.
 - Installer: `scripts/install.sh` passes POSIX syntax validation (`sh -n`) and executes under `/bin/sh`, while the Bash test harness (`bash scripts/test-install.sh`) passes all cases.
+- Standalone plugins gate: the `plugins` CI and Release job passes across all
+  five standalone first-party plugins (`plugins/cloud-aws`, `plugins/cloud-gcp`,
+  `plugins/cloud-azure`, `plugins/iac`, `plugins/migrate-wazuh`), verifying exact
+  single-module zero-dependency closure, `go vet ./...`, strict FIPS
+  (`GODEBUG=fips140=only`), and `-race`.
 - eBPF kernel gate: whenever eBPF bytecode changes, the real Linux kernel eBPF
   verifier and probe load gate passes on both `amd64` and `arm64` hosts, not only
   in unit tests.

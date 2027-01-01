@@ -87,8 +87,9 @@ func NewAWSClient(opts ClientOptions) (*AWSClient, error) {
 	transport := &http.Transport{
 		Proxy: nil,
 		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    opts.RootCAs,
+			MinVersion:       tls.VersionTLS12,
+			RootCAs:          opts.RootCAs,
+			CurvePreferences: []tls.CurveID{tls.CurveP256, tls.CurveP384},
 		},
 		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        8,
