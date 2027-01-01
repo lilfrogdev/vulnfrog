@@ -2089,12 +2089,17 @@ func TestEvidenceCoverageTrackedOSVPaginationPreservesKernelCVE(t *testing.T) {
 		{name: "detail_cap_truncated", mode: 5},
 	} {
 		mode.Store(tc.mode)
+		if tc.mode == 5 {
+			osvClient.SetDetailLimit(50)
+		} else {
+			osvClient.SetDetailLimit(0)
+		}
 		clock.Advance(time.Minute)
 		osvClient.ClearCache()
 		covIngest(t, env, token, makeFacts(clock.Now()), clock.Now(), false)
 		assertPreserved(tc.name + "_ingest")
 
-		// Warm-cache ingest (including cached detail_cap_truncated / paginated flags) must also preserve findings.
+		// Warm-cache ingest (or still-capped retry) must also preserve findings.
 		clock.Advance(time.Minute)
 		covIngest(t, env, token, makeFacts(clock.Now()), clock.Now(), false)
 		assertPreserved(tc.name + "_cached_ingest")
@@ -2105,6 +2110,7 @@ func TestEvidenceCoverageTrackedOSVPaginationPreservesKernelCVE(t *testing.T) {
 		}
 		assertPreserved(tc.name + "_reeval_warm")
 	}
+	osvClient.SetDetailLimit(0)
 
 	// Prime cache with empty results, then fail detail fetches during RefreshBatchReport while upgrading unrelated page-2 host.
 	mode.Store(4)

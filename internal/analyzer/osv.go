@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -30,8 +31,9 @@ const (
 	osvBatchSize       = 100
 	osvBatchWorkers    = 4
 	osvCacheTTL        = 30 * time.Minute
-	osvDetailWorkers   = 6
-	osvDetailLimit     = 100
+	osvDetailWorkers   = 16
+	osvDetailLimit     = 2000
+	osvRequestTimeout  = 10 * time.Second
 	osvMaxBodyBytes    = 8 << 20
 	osvMaxCacheEntries = 32768
 )
@@ -143,6 +145,7 @@ type OSVClient struct {
 	detailEpochs         keyEpochTracker[string]
 	pkgInFlight          map[osvPackageKey]*osvBatchFlight
 	detailFlights        singleFlight[string, detailFlightResult]
+	detailLimit          int
 	maxCacheEntries      int
 }
 
@@ -659,13 +662,16 @@ func NewOSVClientWithTLS(endpoint string, httpClient *http.Client, tlsMinVersion
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := base.Clone()
 			cloned.TLSClientConfig = netutil.ClientTLSConfigWithMinVersion(tlsMinVersion)
+			cloned.ForceAttemptHTTP2 = true
+			cloned.MaxIdleConnsPerHost = max(cloned.MaxIdleConnsPerHost, osvDetailWorkers)
+			cloned.MaxConnsPerHost = max(cloned.MaxConnsPerHost, osvDetailWorkers+osvBatchWorkers)
 			transport = cloned
 		}
-		httpClient = &http.Client{Timeout: 6 * time.Second, Transport: transport}
+		httpClient = &http.Client{Timeout: osvRequestTimeout, Transport: transport}
 	} else {
 		cp := *httpClient
 		if cp.Timeout == 0 {
-			cp.Timeout = 6 * time.Second
+			cp.Timeout = osvRequestTimeout
 		}
 		httpClient = &cp
 	}
@@ -1827,9 +1833,8 @@ func (c *OSVClient) executeBatchMisses(ctx context.Context, misses []osvQuery, b
 		keySeen map[osvPackageKey]struct{}
 		canonID string
 	}
-	detailIDs := make([]string, 0)
+	var candidateIDs []string
 	detailSeen := make(map[string]string)
-	detailIdx := make(map[string]int)
 	detailOwners := make(map[string][]osvPackageKey)
 	detailOwnerSeen := make(map[string]map[osvPackageKey]struct{})
 	addDetailOwner := func(canonID string, qKey osvPackageKey) {
@@ -1876,69 +1881,85 @@ func (c *OSVClient) executeBatchMisses(ctx context.Context, misses []osvQuery, b
 				}
 				canonID := strings.ToUpper(strings.TrimSpace(v.ID))
 				if !osvMinimal(v) {
-					addUnfetchedRefresh(canonID, qKey)
-					continue
-				}
-				if prevID, ok := detailSeen[canonID]; ok {
-					// Pick lexicographically smallest raw spelling deterministically for case-sensitive endpoints.
-					if v.ID < prevID {
-						detailSeen[canonID] = v.ID
-						detailIDs[detailIdx[canonID]] = v.ID
+					if bypassDetailCache {
+						addUnfetchedRefresh(canonID, qKey)
 					}
-					addDetailOwner(canonID, qKey)
 					continue
 				}
-				if len(detailIDs) >= osvDetailLimit {
-					truncatedDetailIDs[canonID] = struct{}{}
-					addDetailOwner(canonID, qKey)
-					addUnfetchedRefresh(canonID, qKey)
-					continue
+				if prevID, ok := detailSeen[canonID]; !ok {
+					candidateIDs = append(candidateIDs, canonID)
+					detailSeen[canonID] = v.ID
+				} else if v.ID < prevID {
+					detailSeen[canonID] = v.ID
 				}
-				detailSeen[canonID] = v.ID
-				detailIdx[canonID] = len(detailIDs)
 				addDetailOwner(canonID, qKey)
-				detailIDs = append(detailIDs, v.ID)
 			}
 		}
 	}
 
+	guard := &refreshBatchGuard{
+		detailClear:  startDetailClear,
+		detailSeq:    refreshDetailSeq,
+		pkgEpochs:    pkgEpochs,
+		detailOwners: detailOwners,
+	}
+	pkgValid := func(key osvPackageKey) bool {
+		if bypassDetailCache {
+			return c.pkgEpochs.valid(key, pkgEpochs[key])
+		}
+		return c.pkgEpochs.validOrdinary(key, pkgEpochs[key])
+	}
+	var fetchIDs []string
+	var cachedDetails map[string]detailFlightResult
+	c.mu.Lock()
 	now := time.Now()
-	heldDetailKeys := make([]string, 0, len(detailSeen))
-	fetchIDs := detailIDs
-	if len(detailSeen) > 0 {
-		c.mu.Lock()
-		for canonID := range detailSeen {
-			c.detailEpochs.enter(canonID, false)
+	limit := c.detailFetchLimitLocked()
+	if len(candidateIDs) > 0 {
+		fetchIDs = make([]string, 0, min(len(candidateIDs), limit))
+		heldDetailKeys := make([]string, 0, len(candidateIDs))
+		ownerHistoryIDs := make(map[osvPackageKey][]string)
+		for _, canonID := range candidateIDs {
+			var vuln osvVuln
+			var expires time.Time
+			var cached bool
+			if bypassDetailCache {
+				if !guard.ownersValidLocked(c, canonID) || c.detailRefreshStampLocked(canonID, now).startSeq > refreshDetailSeq {
+					continue
+				}
+			} else {
+				if !guard.ownersValidOrdinaryLocked(c, canonID) {
+					continue
+				}
+				vuln, expires, cached = c.rawDetails.getWithExpiry(canonID, now)
+			}
+			if !cached && len(fetchIDs) >= limit {
+				delete(detailSeen, canonID)
+				truncatedDetailIDs[canonID] = struct{}{}
+				if bypassDetailCache {
+					for _, ownerKey := range detailOwners[canonID] {
+						addUnfetchedRefresh(canonID, ownerKey)
+					}
+				}
+				continue
+			}
+			ep := c.detailEpochs.enter(canonID, false)
 			heldDetailKeys = append(heldDetailKeys, canonID)
+			id := detailSeen[canonID]
+			if cached {
+				if cachedDetails == nil {
+					cachedDetails = make(map[string]detailFlightResult)
+				}
+				cachedDetails[id] = detailFlightResult{vuln: vuln, expires: expires, ep: ep, cacheable: c.detailEpochs.validOrdinary(canonID, ep)}
+			} else {
+				fetchIDs = append(fetchIDs, id)
+			}
+			for _, ownerKey := range detailOwners[canonID] {
+				if pkgValid(ownerKey) {
+					ownerHistoryIDs[ownerKey] = append(ownerHistoryIDs[ownerKey], canonID)
+				}
+			}
 		}
 		histExp := now.Add(osvCacheTTL)
-		ownerHistoryIDs := make(map[osvPackageKey][]string)
-		if bypassDetailCache {
-			for _, id := range detailIDs {
-				canonID := strings.ToUpper(strings.TrimSpace(id))
-				for _, ownerKey := range detailOwners[canonID] {
-					if c.pkgEpochs.valid(ownerKey, pkgEpochs[ownerKey]) {
-						ownerHistoryIDs[ownerKey] = append(ownerHistoryIDs[ownerKey], canonID)
-					}
-				}
-			}
-		} else {
-			filtered := make([]string, 0, len(detailIDs))
-			for _, id := range detailIDs {
-				canonID := strings.ToUpper(strings.TrimSpace(id))
-				anyValid := false
-				for _, ownerKey := range detailOwners[canonID] {
-					if c.pkgEpochs.validOrdinary(ownerKey, pkgEpochs[ownerKey]) {
-						anyValid = true
-						ownerHistoryIDs[ownerKey] = append(ownerHistoryIDs[ownerKey], canonID)
-					}
-				}
-				if anyValid {
-					filtered = append(filtered, id)
-				}
-			}
-			fetchIDs = filtered
-		}
 		type activePkgVulnRef struct {
 			key     osvPackageKey
 			canonID string
@@ -1963,7 +1984,6 @@ func (c *OSVClient) executeBatchMisses(ctx context.Context, misses []osvQuery, b
 				heldActiveOwners = append(heldActiveOwners, activePkgVulnRef{key: ownerKey, canonID: canonID})
 			}
 		}
-		c.mu.Unlock()
 		defer func() {
 			c.mu.Lock()
 			if c.detailEpochs.clear == activeGen {
@@ -1986,13 +2006,12 @@ func (c *OSVClient) executeBatchMisses(ctx context.Context, misses []osvQuery, b
 			c.mu.Unlock()
 		}()
 	}
-	guard := &refreshBatchGuard{
-		detailClear:  startDetailClear,
-		detailSeq:    refreshDetailSeq,
-		pkgEpochs:    pkgEpochs,
-		detailOwners: detailOwners,
-	}
+	c.mu.Unlock()
 	details := c.fetchDetailsInternal(ctx, fetchIDs, bypassDetailCache, guard)
+	if cachedDetails != nil {
+		maps.Copy(cachedDetails, details)
+		details = cachedDetails
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2343,7 +2362,9 @@ func (c *OSVClient) executeBatchMisses(ctx context.Context, misses []osvQuery, b
 			if anyIncompleteVulnerability(vulns) {
 				flags.detailsTruncated = true
 			}
-			if !failedDetail && !staleDetail && !comparatorFailed {
+			if failedDetail || flags.detailCapTruncated {
+				evictKeys = append(evictKeys, key)
+			} else if !staleDetail && !comparatorFailed {
 				updates = append(updates, cacheUpdate{
 					key:           key,
 					value:         cloneVulnerabilities(vulns),
@@ -2353,8 +2374,6 @@ func (c *OSVClient) executeBatchMisses(ctx context.Context, misses []osvQuery, b
 					usedInlineIDs: usedInlineIDs,
 					referencedIDs: referencedIDs,
 				})
-			} else if failedDetail {
-				evictKeys = append(evictKeys, key)
 			}
 			packageResults[key] = osvPackageResult{
 				vulns:                vulns,
@@ -2372,12 +2391,6 @@ func (c *OSVClient) executeBatchMisses(ctx context.Context, misses []osvQuery, b
 	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
 		return nil, err
-	}
-	pkgValid := func(key osvPackageKey) bool {
-		if bypassDetailCache {
-			return c.pkgEpochs.valid(key, pkgEpochs[key])
-		}
-		return c.pkgEpochs.validOrdinary(key, pkgEpochs[key])
 	}
 	commitNow := time.Now()
 	var staleInlineIDs map[string]struct{}
@@ -3132,6 +3145,22 @@ func (c *OSVClient) fetchDetailWithExpiryGuard(ctx context.Context, id string, g
 	return c.detailFlights.wait(ctx, detailKey, call)
 }
 
+func (c *OSVClient) SetDetailLimit(limit int) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.detailLimit = limit
+	c.mu.Unlock()
+}
+
+func (c *OSVClient) detailFetchLimitLocked() int {
+	if c == nil || c.detailLimit <= 0 {
+		return osvDetailLimit
+	}
+	return c.detailLimit
+}
+
 func (c *OSVClient) cacheLimit() int {
 	limit := c.maxCacheEntries
 	if limit <= 0 {
@@ -3619,7 +3648,7 @@ func evictCacheLocked[E any](entries map[string]E, limit int, now time.Time, exp
 
 func (c *OSVClient) client() *http.Client {
 	if c == nil || c.httpClient == nil {
-		return &http.Client{Timeout: 6 * time.Second}
+		return &http.Client{Timeout: osvRequestTimeout}
 	}
 	return c.httpClient
 }
