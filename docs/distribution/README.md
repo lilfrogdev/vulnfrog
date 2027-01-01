@@ -15,9 +15,9 @@ The `vulnfrog-agent` image is published at `ghcr.io/lilfrogdev/vulnfrog-agent`, 
 cosign verify \
   --certificate-identity-regexp '^https://github\.com/lilfrogdev/vulnfrog/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/lilfrogdev/vulnfrog-agent:0.22.0
+  ghcr.io/lilfrogdev/vulnfrog-agent:0.23.0
 
-gh attestation verify oci://ghcr.io/lilfrogdev/vulnfrog-agent:0.22.0 \
+gh attestation verify oci://ghcr.io/lilfrogdev/vulnfrog-agent:0.23.0 \
   --repo lilfrogdev/vulnfrog
 ```
 

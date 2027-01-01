@@ -62,12 +62,12 @@ Native Linux packages (`.deb` / `.rpm` from [GitHub Releases](https://github.com
 
 ```bash
 # Debian / Ubuntu (replace amd64 with arm64 on ARM64)
-sudo dpkg -i vulnfrog_0.22.0_linux_amd64.deb
-sudo dpkg -i vulnfrog-agent_0.22.0_linux_amd64.deb
+sudo dpkg -i vulnfrog_0.23.0_linux_amd64.deb
+sudo dpkg -i vulnfrog-agent_0.23.0_linux_amd64.deb
 
 # RHEL / Rocky / Alma / Fedora
-sudo rpm -Uvh vulnfrog_0.22.0_linux_amd64.rpm
-sudo rpm -Uvh vulnfrog-agent_0.22.0_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog_0.23.0_linux_amd64.rpm
+sudo rpm -Uvh vulnfrog-agent_0.23.0_linux_amd64.rpm
 ```
 
 An Ansible role and Homebrew formula generator are documented in
@@ -199,6 +199,22 @@ to start with `get_fleet_overview`, `list_hosts`, and `get_policy` to guide
 workspace setup.
 
 ## 5. Enroll Linux Hosts
+
+Minimum sizing is 1 vCPU, `512 MiB` RAM, and `30 MB` disk for `vulnfrog-agent`
+on Linux `amd64`/`arm64`, and 1-2 vCPU, `1 GiB` RAM, and `2 GiB` disk for a
+single-node SQLite `vulnfrog` Hub (`1-250` hosts); multi-replica HA PostgreSQL
+(`250-5,000+` hosts) needs 2+ Hub replicas plus PostgreSQL 16+ and S3-compatible
+log storage. See [SETUP.md](SETUP.md#requirements) for the full sizing and
+kernel/capability tables.
+
+eBPF runtime detection is **enabled by default** in `v0.23.0` on capable Linux
+hosts (kernel 5.11+ with BTF and `CAP_BPF CAP_PERFMON` in
+`deploy/systemd/vulnfrog-agent.service`). On older kernels, LXC, or
+unprivileged containers the agent automatically falls back to posture-only mode.
+To opt out explicitly, set `runtime.enabled: false` (or legacy
+`ebpf_enabled: false`) in `agent.yaml`, pass `--disable-ebpf`, set
+`VULNFROG_ENABLE_EBPF=false`, or install
+`deploy/systemd/vulnfrog-agent-posture-only.conf`. Log shipping remains opt-in.
 
 ### Push over SSH
 

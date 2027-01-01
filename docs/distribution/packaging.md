@@ -1,6 +1,6 @@
 # Distribution Packaging
 
-v0.22.0 ships two first-party deployment helpers for the existing signed GitHub Release assets.
+v0.23.0 ships two first-party deployment helpers for the existing signed GitHub Release assets.
 
 ## Ansible role
 
@@ -25,13 +25,13 @@ Validate the role with `deploy/ansible/tests/validate.sh`; when `ansible-playboo
 
 ```bash
 packaging/homebrew/generate-formula.sh \
-  --version v0.22.0 \
+  --version v0.23.0 \
   --checksums dist/SHA256SUMS \
   --output vulnfrog.rb
 ```
 
 Run `packaging/homebrew/test-formula.sh` to verify the generator, including negative cases for multiline, leading-zero, malformed-prerelease, and control-character versions.
 
-## Out of scope for v0.22.0
+## Out of scope for v0.23.0
 
-Hosted APT/RPM repositories, publishing to a Homebrew tap, and Terraform modules are intentionally not included in v0.22.0. The Ansible role consumes GitHub Release assets directly, and the Homebrew generator produces a formula for later tap publication.
+Hosted APT/RPM repositories, publishing to a Homebrew tap, and Terraform modules are intentionally not included in v0.23.0. The Ansible role consumes GitHub Release assets directly, and the Homebrew generator produces a formula for later tap publication.

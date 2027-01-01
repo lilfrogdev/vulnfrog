@@ -505,6 +505,42 @@ jobs:
             exit 1
           fi
 
+  plugins:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            .github/ci-cache/plugins
+
+      - name: Verify standalone first-party plugins
+        run: |
+          set -euo pipefail
+          for mod in plugins/cloud-aws plugins/cloud-gcp plugins/cloud-azure plugins/iac plugins/migrate-wazuh; do
+            expected_mod="github.com/lilfrogdev/vulnfrog/${mod}"
+            (
+              cd "$mod"
+              deps="$(go list -m all)"
+              if [ -z "$deps" ] || [ "$deps" != "$expected_mod" ]; then
+                echo "ERROR: $mod must have zero third-party Go dependencies (expected only $expected_mod), got:" >&2
+                printf '%s\n' "$deps" >&2
+                exit 1
+              fi
+              go vet ./...
+              CGO_ENABLED=0 GOFIPS140=v1.0.0 GODEBUG=fips140=only go test -count=1 ./...
+              CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./...
+            )
+          done
+
   postgres-ha:
     runs-on: ubuntu-latest
     needs: changes
@@ -569,7 +605,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    needs: [changes, lint-and-fips, fips-strict, vet-unix, vet-windows, race-api, race-store, race-cli, race-core, smoke-native, linux-packaging, windows-cli, ebpf-kernel-gate, postgres-ha, site-check]
+    needs: [changes, lint-and-fips, fips-strict, vet-unix, vet-windows, race-api, race-store, race-cli, race-core, smoke-native, linux-packaging, windows-cli, ebpf-kernel-gate, plugins, postgres-ha, site-check]
     if: always()
     env:
       CHANGES_RESULT: ${{ needs.changes.result }}
@@ -587,6 +623,7 @@ jobs:
       LINUX_PACKAGING_RESULT: ${{ needs.linux-packaging.result }}
       WINDOWS_CLI_RESULT: ${{ needs.windows-cli.result }}
       EBPF_KERNEL_GATE_RESULT: ${{ needs.ebpf-kernel-gate.result }}
+      PLUGINS_RESULT: ${{ needs.plugins.result }}
       POSTGRES_HA_RESULT: ${{ needs.postgres-ha.result }}
       SITE_CHECK_RESULT: ${{ needs.site-check.result }}
     steps:
@@ -609,6 +646,7 @@ jobs:
           echo "  linux-packaging: ${LINUX_PACKAGING_RESULT:-}"
           echo "  windows-cli: ${WINDOWS_CLI_RESULT:-}"
           echo "  ebpf-kernel-gate: ${EBPF_KERNEL_GATE_RESULT:-}"
+          echo "  plugins: ${PLUGINS_RESULT:-}"
           echo "  postgres-ha: ${POSTGRES_HA_RESULT:-}"
           echo "  site-check: ${SITE_CHECK_RESULT:-}"
 
@@ -650,6 +688,7 @@ jobs:
             check_result "linux-packaging" success "${LINUX_PACKAGING_RESULT:-}"
             check_result "windows-cli" success "${WINDOWS_CLI_RESULT:-}"
             check_result "ebpf-kernel-gate" success "${EBPF_KERNEL_GATE_RESULT:-}"
+            check_result "plugins" success "${PLUGINS_RESULT:-}"
             check_result "postgres-ha" success "${POSTGRES_HA_RESULT:-}"
           elif [ "${CODE_CHANGED:-}" = "false" ]; then
             check_result "lint-and-fips" skipped "${LINT_AND_FIPS_RESULT:-}"
@@ -664,6 +703,7 @@ jobs:
             check_result "linux-packaging" skipped "${LINUX_PACKAGING_RESULT:-}"
             check_result "windows-cli" skipped "${WINDOWS_CLI_RESULT:-}"
             check_result "ebpf-kernel-gate" skipped "${EBPF_KERNEL_GATE_RESULT:-}"
+            check_result "plugins" skipped "${PLUGINS_RESULT:-}"
             check_result "postgres-ha" skipped "${POSTGRES_HA_RESULT:-}"
           fi
 

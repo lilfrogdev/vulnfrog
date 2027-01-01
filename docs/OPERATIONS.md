@@ -310,10 +310,11 @@ raw log, runtime-event, or audit data; those stay in the external log store.
 `host.revision` also lets clients detect ordering: compare the revision before and
 after an asynchronous ingest instead of relying on wall-clock timestamps.
 
-The current SQLite schema is **v32** (migrations 1-32 in
-`internal/store/sqlite/migrations.go`, `migrations_apifirst.go`,
+The current SQLite schema is **v34** with PostgreSQL 16+ parity (migrations 1-34
+in `internal/store/sqlite/migrations.go`, `migrations_apifirst.go`,
 `migrations_k8s_oci.go`, `migrations_delegation.go`, `migrations_decoys.go`,
-`migrations_ha.go`, and `migrations_ha_fencing.go`). Historical migrations remain unchanged.
+`migrations_ha.go`, `migrations_ha_fencing.go`, `migrations_ebpf_baseline.go`,
+and `migrations_cloud.go`). Historical migrations remain unchanged.
 Migration 12 added `hosts.revision` and `analysis_jobs`, 14 added
 `hosts.inventory_hash` and composite indexes, 15 added compact host snapshot
 summaries, 20 added overlapping dual-token agent credential slots, 21-23 added
@@ -332,12 +333,14 @@ tables are workspace-scoped. Migration 29 adds `delegated_grants` and append-onl
 `decoy_replay_nonces`; migration 31 adds the HA coordination tables
 `ha_rate_limits`, `ha_stream_leases`, and `ha_replay_nonces`; migration 32 adds
 DB-fenced cryptographic lease tokens (`analysis_jobs.lease_token`,
-`governance_chain_meta.prune_token`, and `governance_prune_leases`). Raw security logs,
-runtime events, and audit rows remain in the external log store.
+`governance_chain_meta.prune_token`, and `governance_prune_leases`); migration 33
+adds `ebpf_workload_baselines`; migration 34 adds `cloud_posture_snapshots` and
+`cloud_assets`. Raw security logs, runtime events, and audit rows remain in the
+external log store.
 
 ### PostgreSQL HA lease fencing and coordination
 
-The PostgreSQL store (schema version 32) backs multiple active server replicas
+The PostgreSQL store (schema version 34) backs multiple active server replicas
 with shared database coordination, where PostgreSQL is the sole source of truth
 with zero process-local lease or prune tracking state across replicas:
 
@@ -414,6 +417,25 @@ Fleet overview, attack surface, compliance, crypto and attack-path graph queries
 Parquet uses a bounded in-memory footer metadata cache keyed by `(path, size, modTime)`. `Append` encodes and stages a temporary file before taking the write lock for the atomic rename.
 
 ## Performance on small VPSes (v0.16.0)
+
+### Production capacity planning
+
+Use the sizing matrix below for `v0.23.0` deployments. Sizes are the measured
+static binary sizes on `linux/amd64`; memory figures are typical steady-state
+resident memory unless noted.
+
+| Tier | Deployment shape | Host sizing | Storage |
+| --- | --- | --- | --- |
+| `vulnfrog` Hub, single-node SQLite | `1-250` hosts | Linux `amd64`/`arm64`; minimum 1-2 vCPU, `1 GiB` RAM; recommended 2-4 vCPU, `2-4 GiB` RAM (`vulnfrog` `48 MB` static binary) | `2 GiB` minimum, `20 GiB+` SSD recommended; SQLite WAL plus Parquet Zstd (about `63x` compression) |
+| `vulnfrog` Hub, multi-replica HA PostgreSQL | `250-5,000+` hosts | Linux `amd64`/`arm64`; 2+ Hub replicas at 2-4 vCPU and `2-4 GiB` RAM each, plus `vulnfrog` binary (`48 MB` static) | PostgreSQL 16+ with TLS 1.2+/1.3 `verify-full` and SCRAM-SHA-256 authentication; S3-compatible object storage for Parquet logs |
+| `vulnfrog-agent` | Monitored Linux hosts | Linux `amd64`/`arm64`; minimum 1 vCPU, `512 MiB` RAM (`<25 MiB` typical RSS); recommended 1+ vCPU, `1 GiB+` RAM | `30 MB` minimum, `100 MB` recommended; static pure-Go FIPS 140-3 binary (`9.7 MB`) |
+| First-party subprocess plugins | Hub or operator workstation | No external runtime dependencies; static pure-Go FIPS 140-3 binaries | `3.0-6.8 MB` per plugin: `cloud-aws` `6.6 MB`, `cloud-azure` `6.6 MB`, `cloud-gcp` `6.8 MB`, `iac` `3.0 MB`, `migrate-wazuh` `3.0 MB` |
+
+Single-node SQLite keeps one writer and up to four query-only readers with a
+16 MiB cache and a 32 MiB `mmap_size`. Multi-replica HA sets
+`server.database.driver: postgres` and shares metadata, governance chain digests,
+HA rate-limit buckets, MCP stream leases, OIDC replay nonces, and DB-fenced
+analysis job and governance prune lease tokens across replicas.
 
 v0.16.0 targets VPSes with 512 MiB to 1 GiB of RAM. File-backed SQLite in WAL mode uses one writer and up to four query-only readers, a 16 MiB cache and a 32 MiB `mmap_size`.
 
@@ -725,7 +747,7 @@ the minimum (the outbound TLS floor follows `server.tls.outbound_min_version`,
 default `1.2`), `verify-full` enforces the configured hostname, and connection
 fallbacks must satisfy the same TLS policy. PostgreSQL MD5 authentication is
 rejected: the driver sets `!md5` and expects SCRAM-SHA-256. The pure-Go pgx
-driver is FIPS 140-3 compatible. Startup applies schema migrations 28-32 under
+driver is FIPS 140-3 compatible. Startup applies schema migrations 28-34 under
 a `pg_advisory_xact_lock`, then bootstraps the default workspace idempotently.
 PostgreSQL enables the HA middleware described under
 [PostgreSQL HA deployment](SETUP.md#postgresql-ha-deployment) and
@@ -800,7 +822,9 @@ are denied plugin tools/resources.
 ### FIM, log shipping, and runtime detection
 
 FIM baselines for the built-in critical paths are always collected. Add extra paths
-with glob support. Log shipping and runtime detection stay off until you opt in:
+with glob support. Log shipping stays off until you opt in. eBPF runtime detection
+is enabled by default in `v0.23.0` on capable Linux hosts and automatically
+degrades gracefully to posture-only mode when unsupported:
 
 ```yaml
 agent:
@@ -811,7 +835,9 @@ agent:
   logs_enabled: false        # opt-in log shipping
   logs_interval: 60s
   # log_cursor_file: "/var/lib/vulnfrog-agent/logs.cursor.json"
-  ebpf_enabled: false        # opt-in runtime detection
+  runtime:
+    enabled: true            # default on capable hosts; false opts out
+  # legacy alias: ebpf_enabled: true
   runtime_interval: 30s
 ```
 
@@ -825,10 +851,19 @@ line. Opt in with `--retain-process-args`, `retain_process_args: true`, or
 `VULNFROG_RETAIN_PROCESS_ARGS=true`; retained arguments still pass through the
 shared secret scrubber.
 
-Enable runtime detection with `ebpf_enabled: true`, `VULNFROG_ENABLE_EBPF=true`, or
-`--enable-ebpf`; granting the kernel capabilities requires the eBPF systemd drop-in
-described in [DETECTION_AND_COMPLIANCE.md](DETECTION_AND_COMPLIANCE.md#enable-and-tune-the-sensor).
-Detection rules, canaries, and allowlists are documented there as well.
+Runtime detection is enabled by default in `v0.23.0`. The shipped
+`deploy/systemd/vulnfrog-agent.service` grants `CAP_BPF` and `CAP_PERFMON`, and
+the sensor runs automatically on Linux 5.11+ with BTF (`/sys/kernel/btf/vmlinux`)
+or Linux 5.8+ with `CAP_SYS_ADMIN`. On older kernels, LXC, or unprivileged
+containers the agent logs the reason and automatically falls back to posture-only
+mode while snapshots, FIM, and log shipping keep working. Opt out explicitly with
+`runtime.enabled: false` (or legacy `ebpf_enabled: false`),
+`VULNFROG_ENABLE_EBPF=false`, `--disable-ebpf`, or the
+`deploy/systemd/vulnfrog-agent-posture-only.conf` systemd drop-in. The Helm
+`node-posture` DaemonSet keeps `agent.ebpf.enabled: false` opt-in. Detection
+rules, canaries, allowlists, and Hub-side deterministic workload auto-baselines
+(`vulnfrog runtime baselines list|show|promote|freeze|delete`) are documented in
+[DETECTION_AND_COMPLIANCE.md](DETECTION_AND_COMPLIANCE.md#enable-and-tune-the-sensor).
 
 ### Discovery endpoints
 
@@ -1652,19 +1687,23 @@ entry. Unknown commands that match an installed plugin's declared CLI command ar
 dispatched to that plugin after verification; plugin shadowing of built-in
 commands is rejected.
 
-Two first-party plugins ship in the repository, both version `v0.1.0` with
-`min_vulnfrog_version: v0.22.0`, `supports_airgap: true`, and read-only MCP
-declarations:
+Five first-party plugins ship in the repository, all version `v0.1.0` with
+`min_vulnfrog_version: v0.22.0`, `supports_airgap: true`, zero external runtime
+dependencies (static pure-Go FIPS 140-3 binaries), and read-only MCP declarations:
 
-| Plugin | Capabilities and isolation | MCP surface |
-| --- | --- | --- |
-| `plugins/cloud-aws` (name `aws`) | Read-only AWS CSPM snapshot and live SigV4 evaluator. CLI `aws` accepts `--snapshot file.json` or `--live [--region us-east-1] [--endpoint-url URL] [--airgap] [--json]`; scanner `aws-cspm` covers `aws-iam`, `aws-s3`, `aws-ec2-sg`, `aws-kms`, and `aws-imds-eks` with rules `AWS-IAM-001` through `AWS-EKS-002`. Live mode uses read-only AWS APIs and credentials only from allowlisted environment variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`; egress is limited to AWS service domains such as `sts.amazonaws.com`, `iam.amazonaws.com`, `s3.amazonaws.com`, `ec2.amazonaws.com`, `kms.amazonaws.com`, and `eks.amazonaws.com`; `--airgap` or `VULNFROG_AIRGAP_MODE=1` blocks all live network access. | Tool `aws_scan_account` (`read_only: true`, `compliance:read`) and resource `vulnfrog://plugins/aws/posture` (`compliance:read`). |
-| `plugins/migrate-wazuh` (name `migrate-wazuh`) | Offline Wazuh agent migration planner and readiness assessor. CLI `migrate-wazuh` accepts `--export-file agents.json [--out-dir DIR] [--ssh-user root] [--ssh-port 22] [--server-url URL] [--json]`; scanner `wazuh-migration-readiness` covers `wazuh-export` and `linux-readiness`. It parses a bounded Wazuh agents export JSON, reports Linux migration coverage and feature parity, and can render `parity-report.json`, `parity-report.md`, `inventory.ini`, and `rollout-parallel.sh` artifacts. It declares `egress_domains: []` and no allowed environment variables. | Tool `migrate-wazuh_plan` (`read_only: true`, `hosts:read`). |
+| Plugin | Size | Capabilities, isolation, and environment | MCP surface |
+| --- | --- | --- | --- |
+| `plugins/cloud-aws` (name `aws`) | `6.6 MB` | Read-only AWS CSPM snapshot and live SigV4 evaluator. CLI `aws` (`--snapshot file.json` or `--live [--region us-east-1] [--endpoint-url URL] [--airgap] [--json]`); scanner `aws-cspm` covers `aws-iam`, `aws-s3`, `aws-ec2-sg`, `aws-kms`, and `aws-imds-eks` with rules `AWS-IAM-001` through `AWS-EKS-002`. Allowed env: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`. Egress domains: `sts.amazonaws.com`, `iam.amazonaws.com`, `s3.amazonaws.com`, `ec2.amazonaws.com`, `kms.amazonaws.com`, `eks.amazonaws.com`. `--airgap` or `VULNFROG_AIRGAP_MODE=1` blocks all live network access. | Tool `aws_scan_account` (`read_only: true`, `compliance:read`) and resource `vulnfrog://plugins/aws/posture` (`compliance:read`). |
+| `plugins/cloud-azure` (name `azure`) | `6.6 MB` | Read-only Azure CSPM evaluator. CLI `azure`; scanner `azure-cspm` covers `azure-rbac`, `azure-storage`, `azure-nsg`, `azure-keyvault`, and `azure-aks-imds`. Allowed env: `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SUBSCRIPTION_ID`, `AZURE_ACCESS_TOKEN`. Egress domains: `login.microsoftonline.com`, `management.azure.com`. | Tool `azure_scan_subscription` (`read_only: true`, `hosts:read`) and resource `vulnfrog://plugins/azure/posture` (`hosts:read`). |
+| `plugins/cloud-gcp` (name `gcp`) | `6.8 MB` | Read-only GCP CSPM evaluator. CLI `gcp`; scanner `gcp-cspm` covers `gcp-iam`, `gcp-gcs`, `gcp-vpc-fw`, `gcp-kms`, and `gcp-gke-imds`. Allowed env: `GOOGLE_APPLICATION_CREDENTIALS`, `GCP_SERVICE_ACCOUNT_JSON`, `GCP_ACCESS_TOKEN`, `GCP_PROJECT`, `GOOGLE_CLOUD_PROJECT`. Egress domains: `oauth2.googleapis.com`, `www.googleapis.com`, `cloudresourcemanager.googleapis.com`, `iam.googleapis.com`, `storage.googleapis.com`, `compute.googleapis.com`, `cloudkms.googleapis.com`, `container.googleapis.com`. | Tool `gcp_scan_project` (`read_only: true`, `hosts:read`) and resource `vulnfrog://plugins/gcp/posture` (`hosts:read`). |
+| `plugins/iac` (name `iac`) | `3.0 MB` | Airgap-native static IaC scanner. CLI `iac` (`--path <dir-or-file> [--format json\|sarif] [--checks tf-aws,tf-gcp,tf-azure,k8s]`); scanner `iac-static` evaluates Terraform HCL/JSON/Plan plus Kubernetes/Helm YAML and emits SARIF 2.1.0. Allowed env: `IAC_ALLOWED_ROOT`. Egress domains: none (`[]`). | Tool `iac_scan_path` (`read_only: true`, `hosts:read`) and resource `vulnfrog://plugins/iac/findings` (`hosts:read`). |
+| `plugins/migrate-wazuh` (name `migrate-wazuh`) | `3.0 MB` | Offline Wazuh agent migration planner and readiness assessor. CLI `migrate-wazuh` (`--export-file agents.json [--out-dir DIR] [--ssh-user root] [--ssh-port 22] [--server-url URL] [--json]`); scanner `wazuh-migration-readiness` covers `wazuh-export` and `linux-readiness` and can render `parity-report.json`, `parity-report.md`, `inventory.ini`, and `rollout-parallel.sh`. Egress domains: none (`[]`). Allowed env: none (`[]`). | Tool `migrate-wazuh_plan` (`read_only: true`, `hosts:read`). |
 
-Both plugins only publish signed manifests, binaries, and read-only MCP
+All five plugins only publish signed manifests, binaries, and read-only MCP
 capabilities; they never run inside the Hub process and are subject to the same
 subprocess verification, environment scrubbing, timeout, output caps, and audit
-rules as any other plugin.
+rules as any other plugin. CI and Release both run a standalone `plugins` gate
+across all five plugin modules.
 
 ## Backups and routine operations
 
@@ -1713,7 +1752,7 @@ telemetry and no hosted control plane: diagnostics are local unless you send the
 | Host offline after upgrade | fapolicyd may be blocking the new binary; `fapolicyd-cli --file add` then `--update` |
 | Host shows version drift | `vulnfrog hosts --filter drift`, then `vulnfrog-agent upgrade --version latest` |
 | No logs | Log shipping is opt-in; enable `--enable-logs` / `logs_enabled`; check `vulnfrog logs` and the log store path |
-| Runtime sensor silent | eBPF is opt-in and needs BTF; install the `ebpf.conf` drop-in and check agent logs for preflight errors |
+| Runtime sensor silent | eBPF is enabled by default in `v0.23.0` and falls back to posture-only mode on older kernels, LXC, or unprivileged containers without BTF/capabilities; check agent logs for the preflight reason, confirm `runtime.enabled` is not `false`, `--disable-ebpf` is not set, and `VULNFROG_ENABLE_EBPF` is not `false`, and remove any `vulnfrog-agent-posture-only.conf` drop-in to re-enable it |
 | `429 Too Many Requests` | Respect `Retry-After`; raise the tier limit or fix `trusted_proxies` if client IPs collapse to the proxy |
 | `doctor` reports TLS/PQC gaps | Terminate TLS with a PQC-capable proxy; see `vulnfrog crypto` per endpoint |
 
@@ -1728,13 +1767,18 @@ make verify-reproducible  # build twice in clean dirs and compare SHA-256 digest
 
 GitHub Actions keeps the release honest. Every action is pinned to a commit SHA.
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs `gofmt`, `go vet`, the
+`tools/vfvet` static-invariant suite (9 checks, including `vf-layer-dag`), the
 race-enabled FIPS test suite, a `go list -deps ./cmd/agent` isolation gate, a SQLite
-raw-log/audit/runtime table gate, both Linux binaries with checksum verification, and
-the CLI smoke suite. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+raw-log/audit/runtime table gate, a live PostgreSQL 16 `postgres-ha` race gate, a
+standalone `plugins` gate across all five first-party plugin modules, the dual-arch
+`ebpf-kernel-gate`, both Linux binaries with checksum verification, and the CLI
+smoke suite. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
 builds 10 binaries with `GOFIPS140=v1.0.0` (the CMVP-validated Go Cryptographic
 Module v1.0.0, Certificate #5247) across Linux/macOS (`amd64`/`arm64`, CLI and agent)
 and Windows (`amd64`/`arm64`, CLI), 8 Linux `.deb`/`.rpm` packages, and 10 per-binary
-CycloneDX 1.6 SBOMs (`*.cdx.json` via checksum-pinned `cyclonedx-gomod`). It emits the
+CycloneDX 1.6 SBOMs (`*.cdx.json` via checksum-pinned `cyclonedx-gomod`); its
+`binaries` job depends on both `plugins` (all five first-party plugin modules)
+and `ebpf-kernel-gate`. It emits the
 optional OpenVEX v0.2.0 document `vulnfrog_<version>.openvex.json` only when reviewed
 statements in `security/vex.json` apply to the release PURLs, generates `SHA256SUMS`
 before Cosign signing (`SHA256SUMS.sigstore.json`), and attests **SLSA v1.0 Build L2**

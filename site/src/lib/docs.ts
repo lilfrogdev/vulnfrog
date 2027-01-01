@@ -68,7 +68,7 @@ export const setupHeadings = [
 ];
 
 export const guideGroups = [
-  guide("SETUP.md", "Setup", "Scan, deploy, and enroll your first Linux hosts.", Server, [
+  guide("SETUP.md", "Setup", "Scan, deploy, and enroll your first Linux hosts on single-node SQLite or PostgreSQL 16+ HA.", Server, [
     {
       path: "", title: "Overview & Architecture",
       sections: [setupIntroId, "architecture-and-topology", "requirements"],
@@ -87,7 +87,7 @@ export const guideGroups = [
       sections: ["mcp-client-configuration", "cli-reference-and-completions"],
     },
   ]),
-  guide("AUTHENTICATION.md", "Authentication", "Manage identities, OAuth 2.1/OIDC SSO, SCIM provisioning, RBAC, and audit logs.", Fingerprint, [
+  guide("AUTHENTICATION.md", "Authentication", "Manage identities, OAuth 2.1/OIDC SSO, SCIM provisioning, RBAC, delegated JIT MCP grants, and audit logs.", Fingerprint, [
     {
       path: "", title: "OAuth 2.1 & API Keys",
       sections: [
@@ -102,7 +102,7 @@ export const guideGroups = [
       sections: ["workspaces-and-rbac", "field-level-read-projections", "governance-audit-log", "security-notes"],
     },
   ]),
-  guide("DETECTION_AND_COMPLIANCE.md", "Detection & Compliance", "Trace threats, runtime detections, CVE triage, compliance evidence, and CBOM/PQC posture.", Radar, [
+  guide("DETECTION_AND_COMPLIANCE.md", "Detection & Compliance", "Trace threats, runtime eBPF and auto-baselining, cloud posture, CVE triage, compliance evidence, and CBOM/PQC posture.", Radar, [
     {
       path: "", title: "Collectors & Attack Paths",
       sections: [
@@ -130,7 +130,7 @@ export const guideGroups = [
       ],
     },
   ]),
-  guide("OPERATIONS.md", "Operations", "Configure log storage, universal ingest, signed webhooks, events and case links, Kubernetes and OCI, config, and maintenance.", SlidersHorizontal, [
+  guide("OPERATIONS.md", "Operations", "Configure log storage, PostgreSQL HA, universal ingest, signed plugins, webhooks, events and case links, Kubernetes and OCI, config, and maintenance.", SlidersHorizontal, [
     {
       path: "", title: "Storage & Pipeline",
       sections: [

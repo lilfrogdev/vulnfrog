@@ -23,7 +23,7 @@ const CATCHES: BentoFeature[] = [
   {
     art: "paths",
     title: "Doors left open",
-    body: "Maps attack paths across open ports, firewall rules, Kubernetes posture, and OCI image findings to show what an attacker can actually reach.",
+    body: "Maps attack paths across cloud posture, open ports, firewall rules, Kubernetes posture, and OCI image findings to show what an attacker can actually reach.",
   },
   {
     art: "risk",
@@ -33,7 +33,7 @@ const CATCHES: BentoFeature[] = [
   {
     art: "tripwire",
     title: "Tripwires",
-    body: "Plant decoy secrets. Any read alerts you and your agents.",
+    body: "Plant decoy files and external decoy integrations. Any read alerts you and your agents.",
   },
   {
     art: "crypto",
@@ -43,7 +43,7 @@ const CATCHES: BentoFeature[] = [
   {
     art: "runtime",
     title: "Attacks in progress",
-    body: "Catches reverse shells, container escapes, crypto miners, and privilege escalations live with eBPF, plus custom YAML, Sigma, and Falco rule validation and backtesting alongside Falco shadow replay.",
+    body: "Catches reverse shells, container escapes, crypto miners, and privilege escalations live with default-on CO-RE eBPF and deterministic workload baselining, plus custom YAML, Sigma, and Falco rule validation and backtesting alongside Falco shadow replay.",
   },
   {
     art: "audit",
@@ -59,15 +59,15 @@ const FAQS: FaqItem[] = [
   },
   {
     title: "Where does my data live?",
-    body: "Stored on your own infrastructure: your server, your SQLite database, and your Parquet or S3 Parquet logs. There is zero vendor telemetry or SaaS phone-home; by default the server queries api.osv.dev with package names, versions, and ecosystems, fetches the CISA KEV catalog, and queries FIRST EPSS by CVE ID, and airgap_mode disables all outbound advisory lookups in favor of signed offline bundles. Universal log ingest accepts Syslog, JSON/JSONL, Datadog archives, DNS, and Suricata, while unified signed webhooks, cursor pull events, and OCSF v1.3.0 export use SSRF-pinned egress and optional HMAC signing.",
+    body: "Stored on your own infrastructure: your server, your single-node SQLite or multi-replica PostgreSQL 16+ HA database, and your Parquet or S3 Parquet logs. There is zero vendor telemetry or SaaS phone-home; by default the server queries api.osv.dev with package names, versions, and ecosystems, fetches the CISA KEV catalog, and queries FIRST EPSS by CVE ID, and airgap_mode disables all outbound advisory lookups in favor of signed offline bundles. Universal log ingest accepts Syslog, JSON/JSONL, Datadog archives, DNS, and Suricata, while unified signed webhooks, cursor pull events, and OCSF v1.3.0 export use SSRF-pinned egress and optional HMAC signing.",
   },
   {
     title: "Is every change audited?",
-    body: "API, CLI, MCP, and declarative config writes are recorded in a SHA-256 hash-chained audit log capturing who made the change, how it happened, and what changed. High-impact lifecycle operations commit atomically in SQLite; standard writes append after commit and log delivery errors rather than rolling back the mutation.",
+    body: "API, CLI, MCP, and declarative config writes are recorded in a SHA-256 hash-chained audit log capturing who made the change, how it happened, and what changed. High-impact lifecycle operations commit atomically in SQLite or PostgreSQL; standard writes append after commit and log delivery errors rather than rolling back the mutation.",
   },
   {
     title: "How is access controlled and secured?",
-    body: "Vulnfrog ships locked down by default with OAuth 2.1, OIDC SSO, SCIM 2.0 provisioning and deprovisioning, role-based access control, least-privilege workspace scopes, and pure-Go FIPS 140-3 cryptography.",
+    body: "Vulnfrog ships locked down by default with OAuth 2.1, OIDC SSO, SCIM 2.0 provisioning and deprovisioning, role-based access control, least-privilege workspace scopes, delegated single-action JIT MCP grants, and pure-Go FIPS 140-3 cryptography.",
   },
   {
     title: "Why is there no web dashboard?",

@@ -6,10 +6,12 @@
 **Origin baseline:** `v0.9.0`, commit [`850e50c`](https://github.com/lilfrogdev/vulnfrog/commit/850e50c)
 **Toolchain:** Go `1.26.12`, `CGO_ENABLED=0`, `GOFIPS140=v1.0.0`
 **Scope:** Vulnfrog Server (`cmd/vulnfrog`), Vulnfrog Agent (`cmd/agent`),
-REST/MCP/OAuth, OIDC SSO, SCIM 2.0 provisioning, SQLite schema, unified signed
+REST/MCP/OAuth, OIDC SSO, SCIM 2.0 provisioning, SQLite and PostgreSQL 16+ HA
+metadata stores, signed subprocess plugins, unified signed
 webhook and case-scoped token egress, collector and log-store boundaries,
 custom detection and
-universal log ingest, Kubernetes and OCI scanning, OCSF export, cursor pull
+universal log ingest, eBPF runtime baselines, cloud posture and Kubernetes/OCI
+scanning, OCSF export, cursor pull
 events, generic case external links, risk acceptance and OpenVEX, Wazuh
 migration planning, opt-in pinned agent auto-upgrade, host-tag governance, CI
 gates, and release provenance.
@@ -73,13 +75,24 @@ gates and fuzz/property suites, and the automated dual-arch real-kernel
 `ebpf-kernel-gate` CI and Release gate. These are verified in I11 of §2 and
 summarized in the v0.22.0 architecture delta below.
 
-The v0.23.0 delta (schema `v28`, exactly 7 direct Go dependencies, and exactly 48
-MCP tools) consolidates outbound integrations into three API-first primitives
+The v0.23.0 delta (schema `v34`, exactly 8 direct Go dependencies, and exactly 48
+built-in MCP tools) consolidates outbound integrations into three API-first primitives
 (Unified Signed Webhooks, Cursor Pull Events API plus pull OCSF export, and
 Generic Case External Links), removes the hand-rolled SAML 2.0 service provider,
 and trims the thin organization compliance catalogs, the ClickHouse log-store
-driver, and the `otlp`/`cef`/`leef` ingest parsers. These changes are verified in
-I12 of §2 and summarized in the v0.23.0 architecture delta below.
+driver, and the `otlp`/`cef`/`leef` ingest parsers. It also adds the Wave 2 and
+Wave 3 security surfaces: a pure-Go PostgreSQL 16+ HA store with schema v34 parity
+and DB-fenced analysis job and governance prune lease tokens, cross-replica
+rate-limit buckets, MCP stream leases, and OIDC replay nonces; delegated JIT MCP
+grants; the Runtime Watchdog Overseer, external decoy integrations, and
+`vulnfrog://lessons`; a signed subprocess plugin host plus five zero-dependency
+first-party plugins gated by CI and Release `plugins` jobs; Hub-side deterministic
+eBPF auto-baselining with W9 holdout gates; the Cloud-to-Host Security Context
+Graph; unified `internal/proof` ECDSA P-256 digest envelopes for evidence packs;
+deepened CIS Linux and `cis_kubernetes` catalogs; an OAuth multi-hop HTTPS callback
+CSP fix; and default-on eBPF runtime detection with graceful posture-only fallback
+and explicit opt-out. These changes are verified in I12 of §2 and summarized in
+the v0.23.0 architecture delta below.
 
 ---
 
@@ -90,10 +103,10 @@ introduced in the v0.10.0 two-binary refactor:
 
 | Property | Verified evidence |
 | --- | --- |
-| **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite`, not cgo. |
+| **2-binary, pure-Go, headless server + agent** | `cmd/vulnfrog` is the CLI, and `vulnfrog serve` runs the Vulnfrog Server; `cmd/agent` is the host agent. `Makefile` and `.github/workflows/release.yml` build both with `CGO_ENABLED=0`; `Dockerfile` builds the Vulnfrog Server (`./cmd/vulnfrog`) into a non-root distroless image; `internal/store/sqlite` uses `modernc.org/sqlite` and `internal/store/postgres` uses pure-Go `github.com/jackc/pgx/v5`, not cgo. |
 | **Unified FIPS 140-3 builds** | Official builds use the CMVP-validated Go Cryptographic Module v1.0.0 (Certificate #5247), with FIPS 140-3 mode enabled by default. CMVP validation applies to the Go Cryptographic Module under its Security Policy, not an independent certification of the Vulnfrog application itself. `Makefile` (`GOFIPS140 ?= v1.0.0`, conditional `FIPS_BUILD` defaulting to `true`), `Dockerfile` (`ARG GOFIPS140=v1.0.0`), and `.github/workflows/release.yml` pass `CGO_ENABLED=0 GOFIPS140=v1.0.0` and set `-X .../internal/version.FIPSBuild=true`. `version.IsFIPS()` returns true when `FIPSBuild == "true"` or `crypto/fips140.Enabled()`; in the current tree (added post-v0.16.0), `version.FIPSEnabled()`, `version.FIPSEnforced()`, and `version.FIPSModuleVersion()` expose `fips_enabled` (true in default `on` and strict `only`), `fips_enforced` (true only in `only`), and `fips_module_version` (e.g. `v1.0.0`). Default production runtime mode is `GODEBUG=fips140=on`; `GODEBUG=fips140=only` is Go's best-effort strict testing/assessment mode retained in CI and release test gates; `GODEBUG=fips140=off` disables runtime FIPS mode. |
-| **Strict `cmd/agent` dependency isolation** | `.github/workflows/ci.yml` and `.github/workflows/release.yml` verify `cmd/agent` dependency closure fail-closed on both `linux/amd64` and `linux/arm64`, failing on `go list -deps` errors, empty dependency output, `grep` exit errors, or any match against the forbidden package set (including SQLite, `internal/store`, `internal/logstore`, `internal/auth`, `internal/auth/scim`, `internal/api`, `internal/webhooks`, `internal/mcp`, `internal/compliance`, `internal/cases`, `internal/proof`, `internal/externalscan`, `internal/k8s`, `internal/oci`, `internal/export`, `internal/vex`, `cmd/vulnfrog`, and `golang.org/x/term`). |
-| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v28 (`internal/store/sqlite/migrations.go`, `migrations_apifirst.go`, `migrations_k8s_oci.go`) defines relational posture/control-plane tables only; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content; migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers; migrations 21-23 add case/query indexes and content-addressed snapshot inventory blocks; migration 24 adds typed policy/routing option columns (`options_json`, `route_json`, `route_inputs_hash`); migration 25 adds SCIM and risk-acceptance control-plane metadata tables. Migration 26 adds `findings.kev`, FTS5 search, and query indexes. Migration 27 adds `webhooks`, `webhook_deliveries`, and `case_external_links` while dropping the removed SAML tables, still with zero raw log/runtime/audit tables in SQLite. Migration 28 adds Kubernetes posture snapshots and OCI scan reports. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to local Parquet or S3 Parquet. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
+| **Strict `cmd/agent` dependency isolation** | `.github/workflows/ci.yml` and `.github/workflows/release.yml` verify `cmd/agent` dependency closure fail-closed on both `linux/amd64` and `linux/arm64`, failing on `go list -deps` errors, empty dependency output, `grep` exit errors, or any match against the forbidden package set (including SQLite, `internal/store`, `internal/store/postgres`, `internal/logstore`, `internal/auth`, `internal/auth/scim`, `internal/api`, `internal/webhooks`, `internal/mcp`, `internal/compliance`, `internal/cases`, `internal/proof`, `internal/externalscan`, `internal/k8s`, `internal/oci`, `internal/export`, `internal/vex`, `internal/pluginhost`, `cmd/vulnfrog`, `golang.org/x/term`, and `github.com/jackc/pgx`). |
+| **Zero raw logs, runtime events, or audit streams in SQLite** | Schema v34 (`internal/store/sqlite/migrations.go`, `migrations_apifirst.go`, `migrations_k8s_oci.go`, `migrations_delegation.go`, `migrations_decoys.go`, `migrations_ha.go`, `migrations_ha_fencing.go`, `migrations_ebpf_baseline.go`, `migrations_cloud.go`) defines relational posture/control-plane tables only, with PostgreSQL 16+ schema v34 parity; migration 12 adds `hosts.revision` and the `analysis_jobs` queue, which stores job state and no raw event content; migration 20 adds the dual-token rotation slots (`previous_agent_token_hash`, `previous_agent_token_expires_at`, `agent_token_generation`) with strict CHECK constraints, a unique index, and cross-slot conflict triggers; migrations 21-23 add case/query indexes and content-addressed snapshot inventory blocks; migration 24 adds typed policy/routing option columns (`options_json`, `route_json`, `route_inputs_hash`); migration 25 adds SCIM and risk-acceptance control-plane metadata tables. Migration 26 adds `findings.kev`, FTS5 search, and query indexes. Migration 27 adds `webhooks`, `webhook_deliveries`, and `case_external_links` while dropping the removed SAML tables, still with zero raw log/runtime/audit tables in SQLite. Migration 28 adds Kubernetes posture snapshots and OCI scan reports. Migration 29 adds `delegated_grants` and append-only `delegation_receipts`; migration 30 adds `decoy_integrations` and `decoy_replay_nonces`; migration 31 adds HA coordination tables `ha_rate_limits`, `ha_stream_leases`, and `ha_replay_nonces`; migration 32 adds DB-fenced lease/prune tokens (`analysis_jobs.lease_token`, `governance_chain_meta.prune_token`, and `governance_prune_leases`); migration 33 adds `ebpf_workload_baselines`; migration 34 adds `cloud_posture_snapshots` and `cloud_assets`. `internal/api/audit.go` appends governance audit events to the external `logstore.LogStore` (`source: "audit"`), and agent log/runtime events are appended to local Parquet or S3 Parquet. `.github/workflows/ci.yml` fails on a `security_logs`, `runtime_events`, `audit_logs`, or `raw_logs` table in migrations. |
 
 Governance audit events are SHA-256 hash-chained per workspace. SQLite's
 `governance_chain` table stores only 32-byte `payload_hash`, `prev_hash`, and
@@ -101,12 +114,15 @@ Governance audit events are SHA-256 hash-chained per workspace. SQLite's
 verification is exposed via `GET /api/v1/audit/verify`, `vulnfrog audit verify`,
 and MCP `verify_audit_log` (optional checkpoint anchors).
 
-The v0.23.0 tree also records exactly 7 direct Go dependencies
-(`github.com/cilium/ebpf`, `github.com/parquet-go/parquet-go`,
-`golang.org/x/crypto`, `golang.org/x/sys`, `golang.org/x/term`,
-`gopkg.in/yaml.v3`, `modernc.org/sqlite`) and exactly 48 MCP tools. The
-detection, ingest, migrating, Kubernetes, OCI, SCIM, OCSF, webhook, OpenVEX, and
-release-verification packages add no new module dependencies.
+The v0.23.0 tree also records exactly 8 direct Go dependencies
+(`github.com/cilium/ebpf`, `github.com/jackc/pgx/v5`,
+`github.com/parquet-go/parquet-go`, `golang.org/x/crypto`, `golang.org/x/sys`,
+`golang.org/x/term`, `gopkg.in/yaml.v3`, `modernc.org/sqlite`) and exactly 48
+built-in MCP tools (plus allowlisted `<plugin>_*` plugin tools and authorized
+resources). All five first-party plugins under `plugins/` are standalone pure-Go
+modules with zero external dependencies. The detection, ingest, migrating,
+PostgreSQL HA, plugin host, Kubernetes, OCI, SCIM, OCSF, webhook, cloud posture,
+OpenVEX, and release-verification packages add no further module dependencies.
 
 v0.10.3 added a fifth security boundary without changing those four: pure-Go OIDC
 SSO. `internal/auth/oidc.go` performs discovery, JWKS handling, and ID-token
@@ -361,18 +377,119 @@ and case-scoped webhook MCP tokens are in
 - **Compliance, log store, and ingest trims.** Removed the thin organization
   compliance catalogs (`soc2`, `iso27001`, `pci_dss_v4`, `hipaa`) in favor of
   crosswalk control tags on the 19 NIST 800-53 controls; retained NIST 800-53,
-  FedRAMP, STIG, OSCAL 1.1.2, POA&M, CIS Linux benchmarks (`cis_ubuntu`,
-  `cis_rhel`, `cis_debian`), CycloneDX 1.6 CBOM, the Fleet Crypto Asset Graph
-  and PQC planner (`cnsa_2_0`, `nist_ir_8547`, `eu_dora`), and signed Continuous
-  Evidence Packs. Removed the ClickHouse log-store driver, retaining local
-  Parquet and S3 Parquet. Removed the `otlp`, `cef`, and `leef` ingest parsers,
-  retaining `syslog`, `json`/`jsonl`, `datadog-s3`, `dns`, and `suricata`
-  (with `external_decoy` reserved alongside `audit`, `ebpf`, and `runtime`).
+  FedRAMP, STIG, OSCAL 1.1.2, POA&M, deepened CIS Linux benchmarks (`cis_ubuntu`,
+  `cis_rhel`, `cis_debian`), the persisted-posture `cis_kubernetes` catalog,
+  CycloneDX 1.6 CBOM, the Fleet Crypto Asset Graph and PQC planner (`cnsa_2_0`,
+  `nist_ir_8547`, `eu_dora`), and signed Continuous Evidence Packs. Removed the
+  ClickHouse log-store driver, retaining local Parquet and S3 Parquet. Removed
+  the `otlp`, `cef`, and `leef` ingest parsers, retaining `syslog`,
+  `json`/`jsonl`, `datadog-s3`, `dns`, and `suricata` (with `external_decoy`
+  reserved alongside `audit`, `ebpf`, and `runtime`). Signed Continuous Evidence
+  Packs now use the unified `internal/proof` digest-envelope primitives
+  (`proof.SignDigest`/`proof.VerifyDigest`) shared with case closure proofs.
+- **PostgreSQL 16+ HA backend and DB-fenced coordination (schema v34 parity).**
+  `internal/store/postgres` implements the full v34 metadata store behind
+  `server.database.driver: postgres`: remote PostgreSQL connections require TLS
+  (`sslmode=verify-full` default, TLS 1.2+ minimum) and reject MD5 in favor of
+  SCRAM-SHA-256; migrations run under a PostgreSQL advisory lock. Migration 31
+  adds `ha_rate_limits`, `ha_stream_leases`, and `ha_replay_nonces`, which HA
+  middleware uses for shared cross-replica rate-limit buckets (fail-closed `503`
+  on store errors), renewable MCP `events/stream` leases, and single-claim OIDC
+  callback replay nonces. Migration 32 adds DB-fenced cryptographic lease tokens
+  (`analysis_jobs.lease_token`, `governance_chain_meta.prune_token`, and
+  `governance_prune_leases`) so stalled replicas cannot complete, fail, release,
+  or finish another replica's analysis job or governance prune.
+- **Delegated JIT MCP grants (W14).** Migration 29 adds `delegated_grants` and
+  append-only `delegation_receipts`. `vulnfrog grants` mints `vfg_` child tokens
+  accepted only on `/mcp` and the delegation mint endpoint, strictly attenuated
+  from the parent (tool allowlist, permission ceiling, host/case resource scope),
+  depth-limited to 4, default single-use with bounded `max_uses`, cascade-revoked
+  with the whole tree, and audited through per-action receipts linked to the
+  workspace governance chain. Plugin tools/resources, agent tokens, and
+  case-scoped webhook tokens cannot mint or use grants.
+- **Runtime Watchdog Overseer, external decoys, and lessons (W12/W13).** The
+  Hub-side per-workspace and per-host Runtime Watchdog Overseer detects stalled
+  sensors, sustained capture/delivery drops, and counter resets or agent restarts
+  from runtime telemetry, projecting `runtime_overseer` on host detail and fleet
+  overview (gated on `runtime:read`) with loopback Prometheus metrics and
+  evidence-confidence degradation. Migration 30 adds `decoy_integrations` and
+  `decoy_replay_nonces`: host-bound external decoy integrations use hashed
+  `vfd_` tokens, per-minute event quotas, bounded timestamp freshness, SHA-256
+  nonce replay claims, forced `external_decoy` provenance, secret scrubbing, and
+  a 15-minute same-host corroboration requirement before attack-chain
+  eligibility. `vulnfrog://lessons` and `vulnfrog://lessons/{id}` expose
+  read-only, redacted operational lessons from active risk acceptances and
+  closed/verified/accepted-risk cases, gated on `findings:read` and denied to
+  delegated grants and case-scoped tokens.
+- **Signed subprocess plugin host and five zero-dependency plugins.**
+  `internal/pluginhost` verifies signed `vulnfrog.plugin/v1` manifests,
+  `SHA256SUMS` plus detached ECDSA P-256 signatures, pinned keyrings, per-binary
+  digests, strict SemVer anti-downgrade, offline-only install archives, and
+  Hub allowlist pins (`server.plugins`, root-owned non-group/world-writable
+  files). Plugins execute as isolated subprocesses over `--vulnfrog-plugin-rpc`
+  NDJSON JSON-RPC with scrubbed base environment plus allowlisted env, bounded
+  output/stderr, process-group timeout kills on Linux, unprefixed shadowing
+  rejection, prefixed `<name>_` MCP tools and `vulnfrog://plugins/<name>/`
+  resources with RBAC checks and `plugin.tool.call` / `plugin.resource.read`
+  audit, and denial for delegated-grant and case-scoped tokens. Five standalone
+  pure-Go FIPS 140-3 first-party plugins (`cloud-aws`, `cloud-azure`,
+  `cloud-gcp`, `iac`, `migrate-wazuh`) have zero external Go dependencies, no
+  CGO, and are verified by the standalone `plugins` gate in CI and Release.
+- **Deterministic eBPF auto-baselining and W9 holdout gates.** Migration 33 adds
+  `ebpf_workload_baselines`; REST `/api/v1/ebpf/baselines*` and CLI
+  `vulnfrog runtime baselines list|show|promote|freeze|delete` manage per-host
+  workload process and public-egress profiles with lifecycle
+  `learning -> candidate -> active -> frozen`. Promotion requires clean
+  observation thresholds; critical alerts poison learning/candidate baselines and
+  reset them to `learning`; workload baselines never suppress any `CRITICAL`
+  detection or `IsNonSuppressibleRule` / `IsEventNonSuppressible` hard-invariant
+  guardrail (including `runtime-kernel-module-load`, `runtime-preload-write`,
+  `runtime-ptrace-injection`, `runtime-raw-socket`, `runtime-canary-access`,
+  `runtime-memfd-exec`, `runtime-container-escape`, `runtime-reverse-shell`, and
+  related high-signal rules), and allowlisted events cannot shift critical
+  custom-rule poisoning onto an innocent workload (separately,
+  `policy.runtime_allowlist` blocks suppression of `runtime-canary-access` and
+  rule-scoped `runtime-agentic-attack-chain`, while narrow entries can still
+  suppress other runtime rules). W9 holdout evaluation and comparison (`internal/detection/holdout.go`,
+  `internal/ebpf/baseline_holdout_test.go`) must strictly improve incident recall
+  without increasing false positives on the same corpus before a candidate is
+  accepted.
+- **Cloud-to-Host Security Context Graph.** Migration 34 adds
+  `cloud_posture_snapshots` and `cloud_assets`. `vulnfrog cloud
+  import|posture|snapshots`, REST `/api/v1/cloud/snapshots*` (`hosts:enroll`
+  writes, `hosts:read` reads), and `/api/v1/cloud/posture` persist bounded,
+  secret-scrubbed read-only cloud posture snapshots and merge cloud findings,
+  coverage caveats, and linked host assets into `GET /api/v1/attack-paths`.
+  MCP exposes authorized `vulnfrog://cloud/posture` and
+  `vulnfrog://cloud/snapshots/{id}` resources bounded to the MCP response cap and
+  denied to case-scoped and delegated tokens.
+- **OAuth multi-hop HTTPS callback CSP fix.** `oauthFormActionCSP` in
+  `internal/api/oauth_templates.go` keeps the strict
+  `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'` baseline
+  on login, device, and error pages; for validated redirect URIs it appends
+  `https:` for HTTPS callbacks, `http://<host> https:` for loopback HTTP
+  callbacks, and `<scheme>: https:` for custom-scheme callbacks so multi-hop
+  HTTPS callback chains can complete after consent. Invalid, control-character,
+  or malformed redirect URIs fall back to strict `'self'`, and responses keep
+  `Cache-Control: no-store`.
+- **Option 1 default-on eBPF runtime detection.** The shipped
+  `deploy/systemd/vulnfrog-agent.service` grants `CAP_BPF` and `CAP_PERFMON`
+  (with `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`) and enables the CO-RE eBPF
+  runtime sensor by default on Linux hosts. The startup BTF/capability preflight
+  automatically degrades gracefully to posture-only mode on older kernels, LXC,
+  or unprivileged containers without BTF or required capabilities. Explicit
+  opt-out controls are `--disable-ebpf`, `runtime.enabled: false` (legacy
+  `ebpf_enabled: false`), `VULNFROG_ENABLE_EBPF=false`, and
+  `deploy/systemd/vulnfrog-agent-posture-only.conf`. The Helm `node-posture`
+  DaemonSet keeps `agent.ebpf.enabled: false` opt-in.
 
-### Schema v28 surface
+### Schema v34 surface
 
-`migrations.go`, `migrations_apifirst.go`, and `migrations_k8s_oci.go` contain
-migrations 1-28. The resulting application tables include
+`migrations.go`, `migrations_apifirst.go`, `migrations_k8s_oci.go`,
+`migrations_delegation.go`, `migrations_decoys.go`, `migrations_ha.go`,
+`migrations_ha_fencing.go`, `migrations_ebpf_baseline.go`, and
+`migrations_cloud.go` contain migrations 1-34, matching the PostgreSQL 16+ schema
+version 34. The resulting application tables include
 `schema_migrations`, `workspaces`, `policies`, `users`, `api_keys`,
 `enrollment_tokens`, `hosts`, `snapshots`, `findings`, `suppressions`,
 `drift_events`, `inventory_packages`,
@@ -387,8 +504,12 @@ migrations 1-28. The resulting application tables include
 `snapshot_inventory_blocks`, `webhooks`, `webhook_deliveries`,
 `scim_tokens`, `scim_users`,
 `scim_workspace_denials`, `scim_groups`, `scim_group_members`,
-`risk_acceptances`, `risk_acceptance_coverages`, `k8s_posture_snapshots`, and
-`oci_digest_scans`. Migration 7 adds
+`risk_acceptances`, `risk_acceptance_coverages`, `k8s_posture_snapshots`,
+`oci_digest_scans`, `delegated_grants`, `delegation_receipts`,
+`decoy_integrations`, `decoy_replay_nonces`, `ha_rate_limits`,
+`ha_stream_leases`, `ha_replay_nonces`, `governance_prune_leases`,
+`ebpf_workload_baselines`, `cloud_posture_snapshots`, and `cloud_assets`.
+Migration 7 adds
 `oauth_tokens.family_id` and `oauth_tokens.auth_code_hash` plus their indexes;
 migration 8 adds `policies.fapolicyd_policy`; migration 9 adds the `host_tags`
 current-state table keyed by `(host_id, key)` with a `source` column (`agent` or
@@ -427,7 +548,13 @@ virtual tables `findings_fts` and `inventory_packages_fts` with their shadow tab
 Migration 27 adds `webhooks`, `webhook_deliveries`, and `case_external_links`.
 It removes 14 legacy tables for SAML, alerts, wakeups, ticketing, ChatOps, and SIEM
 while retaining all five SCIM tables. Migration 28 adds workspace-scoped
-Kubernetes posture snapshots and OCI reports by digest and platform. `host_tags`
+Kubernetes posture snapshots and OCI reports by digest and platform. Migration
+29 adds `delegated_grants` and append-only `delegation_receipts`; migration 30
+adds `decoy_integrations` and `decoy_replay_nonces`; migration 31 adds
+`ha_rate_limits`, `ha_stream_leases`, and `ha_replay_nonces`; migration 32 adds
+`analysis_jobs.lease_token`, `governance_chain_meta.prune_token`, and
+`governance_prune_leases`; migration 33 adds `ebpf_workload_baselines`; migration
+34 adds `cloud_posture_snapshots` and `cloud_assets`. `host_tags`
 stores current label state only, not tag history; `analysis_jobs` stores queue
 state only, not raw logs, runtime events, or audit records; `case_proofs` stores
 canonical proof payloads, signatures, proof governance linkage
@@ -453,7 +580,7 @@ CGO_ENABLED=1 GOFIPS140=v1.0.0 go test -race -count=1 ./...
 ```bash
 bash <<'BASH'
 set -euo pipefail
-forbidden='modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex)|cmd/vulnfrog|golang\.org/x/term'
+forbidden='modernc\.org/sqlite|sqlite|internal/(store|logstore|auth|auth/scim|api|webhooks|mcp|compliance|cases|proof|externalscan|k8s|oci|export|vex|pluginhost)|cmd/vulnfrog|golang\.org/x/term|github\.com/jackc/pgx|internal/store/postgres'
 for arch in amd64 arm64; do
   deps="$(GOOS=linux GOARCH="$arch" CGO_ENABLED=0 GOFIPS140=v1.0.0 go list -deps ./cmd/agent)"
   if [ -z "$deps" ]; then
@@ -668,7 +795,7 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Shift-left invariants, mutation testing, and fuzz/property suites | `tools/vfvet` enforces 9 zero-dependency static checks in CI (`lint-and-fips`) and Release (`test`) via `go run ./tools/vfvet/main.go`, `tools/vfmutate` provides the mutation harness (`make test-mutate`), `internal/export/ocsf` and `internal/secret` use a zero-allocation fast path for separator-free sensitive keys (with single-builder normalization for separator-containing keys and cached struct-field masks in `internal/export/ocsf`), and native fuzz/property suites cover parser boundaries (seed corpora run under standard `go test`). | `tools/vfvet.TestDualClockFreshness`, `TestSinglePURL`, `TestAgentReadonly`, `TestNoTestSleepRatchet`, `TestStorageBoundary`, `TestSecretLeak`, `TestTypographyDash`, `TestGate1Surface`, `TestLayerDAG`, `TestRealRepoSmoke`; `tools/vfmutate.TestDiffBaseFiltersMutantsToChangedLines`, `TestAllFamiliesGenerateCompilingMutants`; `internal/export/ocsf.TestSensitiveMapKeyOpaqueValueScrubbing`, `TestSensitiveKeyRedactsNestedStructures`; `internal/analyzer.TestGate3FingerprintAndCloudNATParity`; `internal/externalscan.FuzzEvaluateSARIFAndCycloneDX`; `internal/oci.FuzzVEXProductMatch`; `internal/pkgversion.FuzzCompareEcosystem`; `internal/proof.FuzzDecodeAndValidateProof`; `internal/vex.FuzzVEXProductMatch` |
 | Dual-arch real-kernel eBPF gate fails closed and blocks release binaries | `.github/workflows/ci.yml` and `.github/workflows/release.yml` run `ebpf-kernel-gate` on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm` (arm64), compiling the eBPF test binary and running `TestExtendedOpenatRealKernelGate` under sudo with `VULNFROG_EBPF_KERNEL_TEST=1` and `GODEBUG=fips140=only`; both jobs explicitly fail on `--- SKIP:` or missing anchored `^--- PASS: TestExtendedOpenatRealKernelGate([[:space:]]\|$)` output, and Release `binaries` declares `needs: [test, ebpf-kernel-gate]` (which gates `docker`, `docker-agent`, and `helm`). `internal/ebpf/program_linux.go` zeroes the `RingEventFileOpen` stack buffer via `asm.Mov.Imm` + `asm.StoreMem` so all tracepoint specs marshal valid BPF opcodes and attach on real kernels. | `internal/ebpf.TestBuildTracepointProgramSpecAllMarshalCleanly`, `TestExtendedOpenatRealKernelGate`, `TestExtendedOpenatRealKernelGateChild`; `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/test-ci-gates.sh` |
 
-### I12. v0.23.0 API-first outbound, Option B auth, and surface-trim invariants
+### I12. v0.23.0 API-first outbound, Option B auth, surface-trim, Wave 2/3, and default-on eBPF invariants
 
 | Sub-property | Enforcement | Regression tests / gates |
 | --- | --- | --- |
@@ -677,8 +804,16 @@ All sub-properties below are **Verified**: enforcement code paths and regression
 | Cursor pull events and OCSF export are workspace-scoped, permission-filtered, and airgap-safe | `GET /api/v1/events` requires `findings:read` and filters each event kind by its additional read permission (`runtime:read`, `fim:read`), validates `format=native|ocsf`, `min_severity`, `kind`, and `after_id` cursors, and returns `next_after_id`/`has_more`; `GET /api/v1/export/ocsf` requires `compliance:export` and shares the OCSF v1.3.0 serializer; both make no outbound call. | `internal/api.TestEventsAPIPermissionsCursorsFiltersOCSFAndAirgap`; `internal/export/ocsf` test suite |
 | Generic case external links validate inputs and enforce RBAC | `api.validateCaseLinkProvider`, `validateCaseLinkURL`, `validateCaseLinkMetadata`, and bounded text validators reject control characters, userinfo, non-http(s) schemes, oversized fields, and invalid provider labels; reads require `findings:read`, writes require `cases:link_change`, and duplicates per `(workspace, case, provider, external_id)` are rejected. | `internal/api.TestCaseExternalLinksAPICRUDValidationRBACAndAudit` |
 | Hand-rolled SAML 2.0 is removed; OIDC, OAuth 2.1, and SCIM 2.0 remain intact | `internal/auth/saml` and the `/api/v1/saml/*`, `/auth/saml/*`, and `vulnfrog saml` surfaces are removed (routes return `404`; schema migration 27 drops the four `saml_*` tables). OIDC discovery/JWKS verification, OAuth 2.1 PKCE and Device Flow, SCIM 2.0 RFC 7643/7644 provisioning, role ceilings, denial tombstones, and atomic revocation remain. | `internal/api.TestWebhooksAPICRUDRBACMaskingTestAuditAndOutbox`, `TestSCIMProvisioningRevocationAndGroupCeiling`, `TestSCIMHTTPReprovisioningAfterDelete`; `internal/auth` OIDC/HKDF suites; `internal/api` OAuth suites |
-| MCP tool surface is exactly 48 tools | Removed the 6 vendor alert/wakeup tools and duplicate `create_enrollment_token`; added `list_webhooks`, `upsert_webhook`, `delete_webhook`, `test_webhook`, and `list_webhook_deliveries`, plus 12 tools for cases, Kubernetes, OCI, and risk acceptance. Agent isolation excludes `internal/webhooks` and `internal/api`. | `internal/mcp` 48-tool contract tests; `internal/api.TestWebhooksAPICRUDRBACMaskingTestAuditAndOutbox`; CI `cmd/agent` dependency-isolation gate |
-| Compliance catalogs, log-store drivers, and ingest formats are trimmed to the supported set | `/api/v1/compliance/frameworks` lists exactly `cis_ubuntu`, `cis_rhel`, and `cis_debian` (removed thin org catalogs return `404`), and `compliance.ControlCrosswalks` populates non-empty crosswalk tags for all 19 NIST controls; `logstore.Open` accepts only `parquet` and `s3_parquet`; `ingest.ParseFormat` accepts only `syslog`, `json`, `datadog-s3`, `canonical`, `dns`, and `suricata` and reserves `audit`, `ebpf`, `runtime`, and `external_decoy`. | `internal/compliance.TestFrameworksCatalogMetadata`, `TestControlCrosswalksCatalog`; `internal/api.TestCompliancePackFrameworksAndEvaluateEndpoints`; `internal/logstore.TestOpenDispatch`; `internal/ingest.TestParseFormatAndReservedSources`; `internal/api.TestIngestLogsDNSAndSuricataFormats` |
+| MCP tool surface is exactly 48 built-in tools | Removed the 6 vendor alert/wakeup tools and duplicate `create_enrollment_token`; added `list_webhooks`, `upsert_webhook`, `delete_webhook`, `test_webhook`, and `list_webhook_deliveries`, plus 12 tools for cases, Kubernetes, OCI, and risk acceptance. Built-in tool count remains exactly 48, with additional authorized surfaces limited to allowlisted Hub `<plugin>_*` tools and `vulnfrog://lessons`, `vulnfrog://cloud/*`, and `vulnfrog://plugins/*` resources. Agent isolation excludes `internal/webhooks`, `internal/api`, `internal/pluginhost`, `internal/store/postgres`, and `github.com/jackc/pgx`. | `internal/mcp` 48-tool contract tests; `internal/mcp.TestCloudResourceBuiltInToolCountAndExtraURIs`; `internal/api.TestWebhooksAPICRUDRBACMaskingTestAuditAndOutbox`; CI `cmd/agent` dependency-isolation gate |
+| Compliance catalogs, log-store drivers, and ingest formats are trimmed to the supported set | `/api/v1/compliance/frameworks` lists exactly the three host catalogs `cis_ubuntu`, `cis_rhel`, and `cis_debian` (removed thin org catalogs return `404`); `cis_kubernetes` is a valid persisted-posture framework evaluated against `k8s_posture_snapshots`; Linux controls are deepened with SSH algorithm, sysctl, auditd, crypto-policy, OSV/kernel freshness, and file/shared-library checks with authoritative evidence gates; and `compliance.ControlCrosswalks` populates non-empty crosswalk tags for all 19 NIST controls; `logstore.Open` accepts only `parquet` and `s3_parquet`; `ingest.ParseFormat` accepts only `syslog`, `json`, `datadog-s3`, `canonical`, `dns`, and `suricata` and reserves `audit`, `ebpf`, `runtime`, and `external_decoy`. | `internal/compliance.TestFrameworksCatalogMetadata`, `TestFrameworkDeepenedLinuxControls`, `TestFrameworkKubernetesCatalog`, `TestFrameworkKubernetesCleanAndViolations`, `TestControlCrosswalksCatalog`; `internal/api.TestCompliancePackFrameworksAndEvaluateEndpoints`; `internal/logstore.TestOpenDispatch`; `internal/ingest.TestParseFormatAndReservedSources`; `internal/api.TestIngestLogsDNSAndSuricataFormats` |
+| Evidence packs use unified `internal/proof` ECDSA P-256 digest envelopes | `internal/compliance/evidence_pack.go` signs and verifies the manifest digest through `internal/proof` `DigestEnvelope` primitives (`proof.SignDigest` and `proof.VerifyDigest` in `internal/proof/envelope.go`) with domain separation, schema and algorithm checks, canonical base64 strict decoding, key-ID binding, and ECDSA P-256 verification; case closure proofs share the same envelope implementation. | `internal/compliance.TestEvidencePackSignedRoundTripAndDeterministicManifest`, `TestEvidencePackUnsignedAndDowngradeProtection`, `TestEvidencePackTamperDetection`, `TestEvidencePackSignatureInteroperatesWithProofDigest`; `internal/proof.TestDigestEnvelopeRoundTripAndRejections` |
+| PostgreSQL 16+ HA parity and DB-fenced lease/prune tokens | `internal/store/postgres` implements schema v34 parity behind `server.database.driver: postgres`: remote connections require TLS (`verify-full` default, TLS 1.2+ minimum), MD5 is rejected in favor of SCRAM-SHA-256, and migrations run under `pg_advisory_xact_lock`. Shared coordination tables `ha_rate_limits`, `ha_stream_leases`, and `ha_replay_nonces` back cross-replica rate-limit buckets (fail-closed `503` on store errors), renewable MCP stream leases, and OIDC callback replay nonces. Migration 32's `analysis_jobs.lease_token`, `governance_chain_meta.prune_token`, and `governance_prune_leases` fence analysis job and governance prune completion to the lease-holding replica; stale or replayed finishes mutate nothing. CI runs a live PostgreSQL 16 `postgres-ha` race gate with zero skips. | `internal/store/postgres.TestRemoteTLSDefaults`, `TestExplicitTLSModes`, `TestCredentialScrubbing`, `TestPostgresSchemaParity`, `TestPostgresMigrationIdempotencyAndConcurrentBoot`, `TestPostgresMultiReplicaConcurrencyHAAndSkipLocked`, `TestPostgresStaleAnalysisJobFencingRegression`, `TestPostgresExpiredGovernancePruneFencingRegression`, `TestPostgresGovernancePruneRecoveryPreservesLiveLeases`; `internal/store/sqlite.TestGovernancePruneFencingAtEmptyHead`, `TestGovernancePruneAbandonedRecoveryAndLeaseExpiry`, `TestFencedDeliveryTransitionsAndLeaseGenerations`; `.github/workflows/ci.yml` `postgres-ha` |
+| Delegated JIT MCP grants are attenuated, single-use by default, and cascade-revoked | Migration 29 adds `delegated_grants` and append-only `delegation_receipts`. `vfg_` child tokens are accepted only on `/mcp` and the delegation mint endpoint, never REST or the plugin host; child grants cannot widen tools, permissions, host/case scope, expiry, or uses; depth is capped at 4; default `single_use` is true with bounded `max_uses`; every ancestor chain is checked and charged atomically; revocation cascades to all descendants and writes receipts; receipts link to the workspace governance audit chain. Case-scoped webhook tokens and agent tokens cannot mint grants. | `internal/api.TestDelegationMintAndList`, `TestDelegationMintValidation`, `TestDelegationChainedRedelegation`, `TestDelegationRESTIsolation`, `TestDelegationCaseTokenRejected`, `TestDelegationRevocationTreeAndReceipts`, `TestDelegationCrossPrincipalIsolation`; `internal/mcp.TestDelegatedMCPToolOnce`, `TestDelegatedMCPConcurrentUse`, `TestDelegatedMCPPermissionsAndWorkspace`, `TestDelegatedMCPToolScope`, `TestDelegatedMCPResourceRead`, `TestDelegatedMCPChildFilterCannotAddResourceReads`, `TestDelegatedMCPSuppressFindingBlockedUnderHostScope` |
+| Runtime Watchdog Overseer, external decoys, and lessons are bounded and fail closed | W12 projects per-workspace/per-host `runtime_overseer` state (stalled sensor, sustained drops, counter resets) gated on `runtime:read` with loopback Prometheus metrics and confidence degradation. W13 migration 30 adds `decoy_integrations` and `decoy_replay_nonces`: hashed `vfd_` bearer tokens, per-minute quotas, bounded timestamp freshness, SHA-256 nonce replay claims for 10 minutes, forced `external_decoy` provenance, secret scrubbing, and 15-minute same-host corroboration before attack-chain eligibility. `vulnfrog://lessons` and `vulnfrog://lessons/{id}` are workspace-scoped, redacted, bounded to 1024 runes per text field, and denied to delegated grants and case-scoped tokens. | `internal/api.TestDecoyManagementRBACAndAudit`, `TestDecoyEventProvenanceReplayAndCorroboration`; `internal/mcp.TestLessonsResourceVisibilityRedactionAndAudit`, `TestDelegatedMCPLessonsDenied`, `TestLessonsResourceDiscoveryAndCaseWakeup`, `TestLessonsResourceBoundsAndExpiry`, `TestLessonRationaleIsolatedFromWebhookPrompt`; `internal/metrics`, `internal/api` runtime overseer and readiness suites |
+| Signed subprocess plugins verify trust, isolate execution, and gate CI/Release | `internal/pluginhost` verifies signed `vulnfrog.plugin/v1` manifests, `SHA256SUMS` plus detached ECDSA P-256 signatures, pinned keyrings, binary digests, strict SemVer anti-downgrade, offline-only bundles, archive entry/trailing-data limits, and Hub allowlist pins with root-owned/path policy. Hub plugins run as isolated subprocesses via `--vulnfrog-plugin-rpc` NDJSON JSON-RPC with scrubbed base environment plus allowlisted env, bounded output/stderr, process-group timeout kills on Linux, prefixed `<name>_` MCP tools and `vulnfrog://plugins/<name>/` resources with RBAC and audit, and denial for delegated-grant and case-scoped tokens. Five first-party pure-Go FIPS 140-3 plugins (`plugins/cloud-aws`, `plugins/cloud-azure`, `plugins/cloud-gcp`, `plugins/iac`, `plugins/migrate-wazuh`) have zero external Go dependencies and no CGO; CI and Release run a standalone `plugins` gate across all five modules, and Release `binaries` declares `needs: [test, ebpf-kernel-gate, plugins]`. | `internal/pluginhost.TestPackDeterminismAndInstall`, `TestIdentityReplayAndCorruption`, `TestUpgradeAndDowngrade`, `TestUnsignedAndHubTrust`, `TestOfflineArchiveLimits`, `TestLockfileAndRemovalNoFollow`, `TestHubTrustIgnoresCallerOptions`, `TestMinVulnfrogVersionFailClosed`, `TestChildEnvironment`, `TestDescribeRejectsUntrustedDeclarations`, `TestRPCAndLifecycle`, `TestRunCLIReservedFlagVariants`, `TestSignedToolSchemaVerificationAndPreference`, `TestKeyringRotation`, `TestRejectInvalidTrustMaterial`, `TestSignedHeader`, `TestManifestStrict`, `TestWave3PluginsEndToEndSignedHost`, `TestVerifiedDescriptorSurvivesPathReplacement`; `.github/workflows/ci.yml`, `.github/workflows/release.yml` `plugins` jobs |
+| Hub-side eBPF auto-baselining enforces lifecycle, poisoning, guardrails, and W9 holdout gates | Migration 33 adds `ebpf_workload_baselines`; `internal/ebpf/baseline.go` normalizes stable workload identities, bounds process/egress entries and per-host profiles, and enforces `learning -> candidate -> active -> frozen` lifecycle with default `50` clean observations over `24h` before candidate/promotion. Critical alerts poison learning/candidate profiles (`poisoned` with reason) and reset them to `learning`; approved workload baselines never suppress any `CRITICAL` detection or `IsNonSuppressibleRule` / `IsEventNonSuppressible` hard-invariant guardrail (`runtime-kernel-module-load`, `runtime-preload-write`, `runtime-ptrace-injection`, `runtime-raw-socket`, `runtime-canary-access`, and related high-signal rules), and allowlisted events cannot shift critical custom-rule poisoning onto an innocent workload. REST `/api/v1/ebpf/baselines*` requires `hosts:read` for reads and `compliance:policy` for promote/freeze/delete, and delegated grants are rejected. W9 holdout compare requires strictly improved incident recall with no false-positive increase on the same corpus digest and trace set. | `internal/ebpf.TestEBPFBaselineWorkloadIdentity`, `TestEBPFBaselineDestScopes`, `TestEBPFBaselineLearningBoundsAndPoison`, `TestEBPFBaselineProcessDriftAndParent`, `TestEBPFBaselineEgressAndInvariants`, `TestEBPFBaselineCacheIsolationAndBounds`, `TestEBPFBaselineSanitizationAndExactIdentity`, `TestW9HoldoutCleanWorkloadFPReduction`, `TestW9HoldoutHelianAndOffensiveZeroRecallLoss`, `TestW9HoldoutActiveBaselineDriftEscalation`, `TestW9HoldoutPoisonedLearningBlockedFailClosed`; `internal/api.TestEBPFBaselineLifecycleRuntimeIngestAndAPI`, `TestEBPFBaselineHardInvariantGuardrails`, `TestEBPFBaselineAntiPoisoning`, `TestEBPFBaselineReplayAndStaleEventSafety`, `TestEBPFBaselineRBACAndDelegatedGrantRejected`, `TestEBPFBaselineCrossWorkspaceIsolationAndGovernanceAudit`, `TestEBPFBaselineMoveHostResetsPIDCacheAndCommitFailureRetries`, `TestEBPFBaselineMultiProfilePartialRetryAndCriticalCustomRulePoisoning`; `internal/detection.TestHoldoutCompareRejectsIncompleteOrRegressingReports`, `TestHoldoutJustBetterCorpusV022BeatsV021`; `internal/store/sqlite.TestEBPFBaselineMigrationV33Fresh`, `TestEBPFBaselineMigrationV33UpgradeAndCascades`; `cmd/vulnfrog.TestRuntimeBaselinesCLI` |
+| Cloud-to-host Security Context Graph isolates snapshots, bounds reads, and merges paths | Migration 34 adds `cloud_posture_snapshots` and `cloud_assets`. REST `POST /api/v1/cloud/snapshots` and `DELETE /api/v1/cloud/snapshots/{id}` require `hosts:enroll`; `GET /api/v1/cloud/snapshots`, `GET /api/v1/cloud/snapshots/{id}`, and `GET /api/v1/cloud/posture` require `hosts:read`. Snapshots are workspace-scoped, size-capped (`4 MiB`), secret-scrubbed, and audited (`cloud_posture.ingest`, `cloud_posture.delete`); coverage caveats are surfaced and cloud findings merge into `GET /api/v1/attack-paths` without widening host or workspace boundaries. MCP `vulnfrog://cloud/posture` and `vulnfrog://cloud/snapshots/{id}` are authorized, response-capped, and denied to case-scoped/delegated scopes. | `internal/api.TestCloudPostureIngestCanonicalPluginAndAudit`, `TestCloudPostureRBACWorkspaceIsolationAndValidation`, `TestCloudPostureCaseTokenRejected`, `TestCloudPostureBodyCap`, `TestCloudPostureDriftAndCorrelatedPaths`, `TestAttackPathsCloudPostureMerge`, `TestCloudPostureEmptySkipsFleetAndSinglePairQuery`, `TestCloudPostureCrossProviderClusterAmbiguity`, `TestAttackPathsSharedIPAmbiguityUnderFilters`, `TestAttackPathsStandaloneCloudStorageWithZeroHosts`, `TestCloudPostureSnapshotInvalidIDAndStoreErrors`, `TestAttackPathsFilteredHostSnapshotIPsPreserveAmbiguity`, `TestCloudPostureProviderFilterAvoidsGlobalCapAndPreservesClusterAmbiguity`, `TestCloudPostureProviderFilterAvoidsPathBudgetStarvation`, `TestAttackPathsProviderFilterAvoidsPathBudgetStarvation`, `TestCloudPostureSnapshotHistoricalBackfillNot404`; `internal/mcp.TestCloudResourceBuiltInToolCountAndExtraURIs`, `TestCloudPostureResourceSummaryCoverageDriftAndAttackPaths`, `TestCloudSnapshotResourceReadRedactionAndAudit`, `TestCloudResourceAuditWithoutLogStore`, `TestCloudResourceCaseTokenMissingPermissionAndDelegation`, `TestCloudResourcePaginationAndCursorBinding`, `TestCloudPostureResourceCapsAttackPathsAtSizeLimit`, `TestCloudPostureResourceEmptySkipsFleetQueries`, `TestCloudPostureResourceAtomicDriftAndAdvertisedURIs`, `TestCloudPostureResourceOmitsUnreadableSnapshotURI`, `TestCloudPostureResourceOmitsInvalidSnapshotURI`; `internal/store/sqlite.TestCloudMigrationV34`, `TestCloudCRUDAndWorkspaceIsolation`, `TestCloudLatestAndPagination`, `TestCloudRetentionAndSizeLimit`; `cmd/vulnfrog.TestCmdCloudImport`, `TestCmdCloudPostureAndSnapshots` |
+| OAuth multi-hop HTTPS callback CSP and default-on eBPF fallback are fail-closed | `oauthFormActionCSP` keeps `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'` on login, device, and error pages and appends `https:` for validated HTTPS redirect URIs, `http://<host> https:` for validated loopback HTTP redirect URIs, and `<scheme>: https:` for validated custom-scheme redirect URIs so multi-hop HTTPS callback chains work; invalid, control-character, or malformed redirect URIs fall back to strict `'self'`, and all responses keep `Cache-Control: no-store`. `v0.23.0` enables eBPF runtime detection by default on Linux hosts with `CAP_BPF CAP_PERFMON` in `deploy/systemd/vulnfrog-agent.service`; startup preflight degrades gracefully to posture-only mode when BTF/capabilities are unavailable, and explicit opt-out via `--disable-ebpf`, `runtime.enabled: false`, `VULNFROG_ENABLE_EBPF=false`, or `deploy/systemd/vulnfrog-agent-posture-only.conf` stays posture-only. Helm `node-posture` keeps `agent.ebpf.enabled: false` opt-in. | `internal/api.TestOAuthAuthorizeCSPFormAction`, `TestOAuthAuthorizeEmptyScopePresetsAndMultiHopCSP`, `TestOAuthCSPStrictOnErrorsAndDevice`; agent eBPF BTF/capability preflight and `cmd/agent` posture-only flag behavior; Helm manifest verifier default mode |
 
 ---
 
@@ -846,14 +981,37 @@ Both deltas are measured from the same reproducible `make build-linux` output
 the v0.10.3 byte counts are re-measured by the Tier 2 build gate rather than
 estimated here.
 
+For `v0.23.0`, the same pure-Go FIPS 140-3 flags produce the measured sizes below
+(`linux/amd64`; plugin binaries are standalone pure-Go modules with zero external
+dependencies):
+
+| Artifact | v0.23.0 measured size | Notes |
+| --- | ---: | --- |
+| `vulnfrog-linux-amd64` | ~48 MB | CLI plus Hub server |
+| `vulnfrog-agent-linux-amd64` | 9.7 MB | Monitored Linux host agent (`<25 MiB` typical RSS) |
+| `vulnfrog-plugin-aws-linux-amd64` | 6.6 MB | `plugins/cloud-aws` |
+| `vulnfrog-plugin-azure-linux-amd64` | 6.6 MB | `plugins/cloud-azure` |
+| `vulnfrog-plugin-gcp-linux-amd64` | 6.8 MB | `plugins/cloud-gcp` |
+| `vulnfrog-plugin-iac-linux-amd64` | 3.0 MB | `plugins/iac` |
+| `vulnfrog-plugin-migrate-wazuh-linux-amd64` | 3.0 MB | `plugins/migrate-wazuh` |
+
+The v0.23.0 growth reflects PostgreSQL 16+ HA support (`github.com/jackc/pgx/v5`),
+signed subprocess plugin hosting, cloud posture and eBPF baselines, the expanded
+compliance and evidence surface, and the OCSF/webhook APIs, while the agent moved
+from opt-in to default-on CO-RE eBPF with graceful posture-only fallback.
+
 ---
 
 ## 5. Residual risks and known gaps
 
-**G1: rate limits are per process.** `rateLimiter` keeps buckets in memory.
-Multiple server replicas behind a load balancer do not share counters; use sticky
+**G1: rate limits are per process on single-node SQLite.** In the default
+single-node SQLite mode, `rateLimiter` keeps buckets in process memory, so
+multiple server replicas behind a load balancer do not share counters; use sticky
 sessions, a shared edge limiter, or a single server process when strict global
-limits are required.
+limits are required. In PostgreSQL 16+ HA mode
+(`server.database.driver: postgres`), HA middleware backs rate-limit buckets with
+the shared `ha_rate_limits` table across replicas and fails closed with `503` when
+the coordination store is unavailable.
 
 **G2: webhook policy allows loopback and private targets by default.**
 `DefaultWebhookEgressPolicy` is intentionally permissive for self-hosted
@@ -890,12 +1048,18 @@ leave it `false`; the server does not otherwise downgrade an `https` issuer, and
 a plaintext issuer is rejected during config validation unless the switch or a
 loopback host is present.
 
-**G8: MCP stream concurrency quotas and event-notification broker are per process.** The
-8/principal, 64/workspace, and 256/server stream quotas and the in-memory
-event-notification broker live in one server process, the same deployment model as G1
-(`rateLimiter`). Multi-replica deployments do not share stream counts or notification
-fan-out; run a single server process or coordinate shared stream quotas
-externally when strict global workspace/server bounds are required.
+**G8: MCP stream quotas and event-notification broker are per process on single-node SQLite.**
+In default single-node SQLite mode, the 8/principal, 64/workspace, and 256/server
+stream quotas and the in-memory event-notification broker live in one server
+process, the same deployment model as G1 (`rateLimiter`); multiple replicas do not
+share stream counts or notification fan-out. In PostgreSQL 16+ HA mode
+(`server.database.driver: postgres`), HA middleware adds shared per-principal
+`events/stream` leases in `ha_stream_leases` (default 8 concurrent streams per
+principal, renewable 90s lease renewed every 30s) so the per-principal bound is
+shared across replicas; the in-process workspace/server stream counters and
+notification broker fan-out remain per replica. Run a single server process or
+coordinate shared workspace/server quotas and notification fan-out externally when
+strict global bounds are required.
 
 **G9: legacy agents remain usable for detection, not proof.** Agents that
 predate the collector coverage and timestamp contract still submit snapshots and
@@ -924,10 +1088,13 @@ call tools, require an HTTPS webhook destination, and are invalidated on case
 closure or move, webhook modification, or delegator loss. Treat host or finding
 text as untrusted prompt input.
 
-**G13: pairing quotas are per SQLite database.** The 256 per-workspace and 4096
-global pending pairing caps are enforced atomically inside one `BEGIN IMMEDIATE`
-database transaction. Multiple server processes sharing the same SQLite database
-share these atomic quotas; deployments with separate databases do not.
+**G13: pairing quotas are per database.** The 256 per-workspace and 4096 global
+pending pairing caps are enforced atomically inside one `BEGIN IMMEDIATE`
+database transaction in SQLite. Multiple server processes sharing the same SQLite
+database share these atomic quotas; deployments with separate databases do not.
+In PostgreSQL 16+ HA mode (`server.database.driver: postgres`), the same quota
+checks execute under PostgreSQL advisory locks so replicas sharing the PostgreSQL
+database share the atomic quotas.
 
 **G14: custom detection rules are bounded and read-only (no live sensor deployment).** Rule
 validation rejects abuse, unsupported operators, and cycles, but a valid custom
@@ -1002,27 +1169,29 @@ The most relevant packages for this audit:
 - `internal/k8s`, `internal/oci`: strict kubeconfig/TLS/SSRF/redirect bounds and K8S-001..010/K8S-AUDIT-001..006 posture/audit rules; Registry v2/local OCI scanning with auth-realm, traversal, decompression, whiteout, parser, and VEX bounds (`k8s_test.go`, `oci_test.go`).
 - `internal/auth/scim`: SCIM RFC 7643/7644 bearer tokens, role ceilings, denial tombstones, CAS updates, and atomic revocation (`scim_test.go`).
 - `internal/export/ocsf`, `internal/webhooks`: OCSF v1.3.0 schema/enum validation, unified signed webhook validation/signing/payload formats, SSRF-pinned egress, airgap blocking, routing/storm/cooldown controls, and case-scoped token delivery (`ocsf_test.go`, `webhooks_test.go`).
-- `internal/vex`, `internal/compliance`: bounded risk acceptance and strict OpenVEX v0.2.0 import/export; three honest CIS Linux catalogs with NIST crosswalk tags, signed/tamper-evident Continuous Evidence Packs, and Crypto Asset Graph/HNDL planner honesty (`vex_test.go`, `frameworks_test.go`, `evidence_pack_test.go`, `crypto_graph_test.go`).
+- `internal/vex`, `internal/compliance`: bounded risk acceptance and strict OpenVEX v0.2.0 import/export; three honest, deepened CIS Linux catalogs plus the persisted-posture `cis_kubernetes` catalog with NIST crosswalk tags, signed/tamper-evident Continuous Evidence Packs unified onto `internal/proof` ECDSA P-256 digest envelopes, and Crypto Asset Graph/HNDL planner honesty (`vex_test.go`, `frameworks_test.go`, `evidence_pack_test.go`, `crypto_graph_test.go`, `internal/proof/proof_test.go`).
 - `internal/kernelposture`, `internal/purl`, `internal/models/evidence.go`: authoritative running-vs-installed kernel comparison, canonical package PURL/distro parsing, canonical observations (`present`/`absent`/`unknown`), strict raw-report authority, and dual-clock freshness.
 - `internal/collectors/host_test.go`, `internal/collectors/processes_test.go`, `internal/collectors/container_source_test.go`: `/proc/version` build and livepatch inspection, PID start-time-guarded executable inspection, and allowlisted 8 KiB container preload archive reads.
 - `tools/vfvet`, `tools/vfmutate`, `bench/`: 9 static invariant checks in CI (`vfvet`), mutation testing harness (`vfmutate`), deterministic ABBA benchmark comparison, and the dual-arch fail-closed real-kernel `ebpf-kernel-gate` workflow jobs.
 - `internal/releaseverify`: strict `SHA256SUMS`, signed release headers, canonical DER ECDSA P-256 verification, bounded `O_NOFOLLOW` reads (`verify_test.go`); `cmd/agent` auto-upgrade wave/rollback/pin tests (`upgrade_test.go`, `extended_probes_test.go`).
 - `internal/secret` handles masking, merging, URL sanitization, and webhook redaction.
-- `internal/api`: OAuth state machines, pairing and atomic pairing quotas, RBAC handlers, rate limiting, CSRF, body caps, host-tag validation and audit, host token rotation (`hosts:rotate-token`, dual-slot confirm/revoke), case lifecycle and compliance closure exports, unified signed webhook/authz and case-scoped token delivery, cursor events, generic case external links, OIDC callback/cookie/redirect and password-lockdown paths.
+- `internal/api`: OAuth state machines, pairing and atomic pairing quotas, RBAC handlers, rate limiting and PostgreSQL HA coordination middleware (shared buckets, stream leases, OIDC replay nonces), CSRF, body caps, host-tag validation and audit, host token rotation (`hosts:rotate-token`, dual-slot confirm/revoke), case lifecycle and compliance closure exports, unified signed webhook/authz and case-scoped token delivery, cursor events, generic case external links, OIDC callback/cookie/redirect and password-lockdown paths, delegated JIT MCP grants, Runtime Watchdog Overseer, external decoys, cloud posture import/posture endpoints, and eBPF baseline management.
 - `internal/auth`: API keys, sessions, OAuth token verification, Argon2 slots, HKDF-SHA256 Stage 1 purpose-separated dual readers (`local.go`, `hkdf_stage1_test.go`), case-scoped webhook token minting/revalidation, OIDC discovery/JWKS/token verification and role resolution, and field-level host-detail projections (`projection.go`).
-- `internal/store/sqlite`: migrations 1-28, atomic initial-admin bootstrap, dual-token rotation slots with constraints/triggers, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, transactional authorized member/role/invite mutations (`BEGIN IMMEDIATE`), atomic pairing capacity quotas, case and proof tables, snapshot projections and content-addressed inventory blocks, typed policy/routing option columns, unified webhook/delivery and generic case-link tables (migration 27, no raw event rows), SCIM and risk-acceptance control-plane tables, governance chain tables, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors.
+- `internal/store/sqlite`: migrations 1-34, atomic initial-admin bootstrap, dual-token rotation slots with constraints/triggers, OIDC identity linking and role reconciliation, atomic OAuth/pairing/invite transitions, transactional authorized member/role/invite mutations (`BEGIN IMMEDIATE`), atomic pairing capacity quotas, case and proof tables, snapshot projections and content-addressed inventory blocks, typed policy/routing option columns, unified webhook/delivery and generic case-link tables (migration 27, no raw event rows), SCIM and risk-acceptance control-plane tables, governance chain tables and DB-fenced lease/prune tokens, delegated grants and receipts, decoy integrations and replay nonces, HA coordination tables, eBPF workload baselines, cloud posture snapshots and assets, last-owner guards, pruning, monotonic host revisions, the durable `analysis_jobs` queue, and MCP Events signal history/cursors.
+- `internal/store/postgres`: schema v34 parity, remote TLS defaults and explicit sslmode policy, credential scrubbing in errors, advisory-lock migrations, PostgreSQL 16+ HA concurrency with `FOR UPDATE SKIP LOCKED`, DB-fenced analysis job and governance prune leases, shared HA rate-limit/stream-lease/replay-nonce tables, and live integration suites for fleet snapshots, cases, auth/RBAC, SCIM/risk/webhooks/K8s/OCI, and HA concurrency (`postgres_core_test.go`, `postgres_integration_test.go`).
 - `internal/webhooks`, `internal/export/ocsf`: SSRF-pinned egress, redirect blocking, HMAC-SHA256 signing and anti-replay, `native`/`compact`/`ocsf` payload validation, airgap blocking, delivery budgets, case-scoped token delivery and prompt boundaries, HMAC secret minimums, and outbound secret scrubbing.
 - `internal/config`: declarative SSRF and secret-mask validation, OIDC YAML/env validation, HTTP-bootstrap opt-in, 16-byte HMAC secret validation, origin-only `base_url`/`public_url`, startup `trusted_proxies` validation, TLS minimum versions for server and agent, loopback-only metrics listen validation, offline bundle keyring/max-age validation, and proof signing key validation.
-- `internal/analyzer`, `internal/ebpf`: bounded caches, behavioral state, runtime-event argument redaction, multi-key P-256 offline bundle keyring parsing/rotation, bundle `max_age` freshness enforcement, and analyzer TLS floors.
+- `internal/analyzer`, `internal/ebpf`: bounded caches, behavioral state, runtime-event argument redaction, cloud-to-host attack-path graph correlation, multi-key P-256 offline bundle keyring parsing/rotation, bundle `max_age` freshness enforcement, analyzer TLS floors, Hub-side deterministic eBPF workload auto-baselines (`baseline.go`, `baseline_test.go`), and W9 holdout gates (`baseline_holdout_test.go`, `internal/detection/holdout_test.go`).
+- `internal/pluginhost` and `plugins/*`: signed manifest and keyring verification, offline install archives, anti-downgrade lockfile, Hub trust pins, child process environment scrubbing and output/timeout bounds, NDJSON JSON-RPC lifecycle, and end-to-end signed hosting of the five zero-dependency first-party plugins (`cloud-aws`, `cloud-azure`, `cloud-gcp`, `iac`, `migrate-wazuh`).
 - `internal/cases`, `internal/proof`: deterministic case keys and grouping, frozen predicate families and version comparators, reconciler verification gates, signed `vulnfrog.proof.v1` closure proofs (`ECDSA-P256-SHA256-DER`), offline envelope verification, governance checkpoints, and governance receipts.
 - `internal/collectors`: env stripping, caps, FIM/shadow handling, log bounds, default process-argument stripping, and the shared secret scrubber (`redact.go`).
 - `internal/metrics`: loopback address validation, Prometheus exposition format, bounded label cardinality, route/method handling, and concurrent registry updates.
 - `cmd/agent`: atomic upgrade, token persistence, CollectLogs timeout, client TLS floors, and `--tls-min-version` / `VULNFROG_AGENT_TLS_MIN_VERSION` precedence.
 - `cmd/vulnfrog`: password prompt, version drift, report escaping, the concurrent `vulnfrog mcp` stdio bridge (parallel streams + tool calls, cancellation), `cases verify-proof` offline verification, bundle keyring/`--bundle-max-age` verification, metrics listener startup/shutdown, and client TLS floor precedence.
 - `internal/compliance`: POA&M CSV formula neutralization and `include_verified=true` closure projection.
-- `internal/mcp`: 48-tool permission matrix, case resources and proof envelopes, case-scoped webhook token enforcement, prompts, tag filters, workspace isolation, and MCP Events signal catalog, opaque cursors, and live SSE streaming.
+- `internal/mcp`: exactly 48 built-in tools with the permission matrix, case resources and proof envelopes, `vulnfrog://lessons`, cloud posture/snapshot resources, plugin resource/tool gating, case-scoped webhook and delegated JIT token enforcement, prompts, tag filters, workspace isolation, and MCP Events signal catalog, opaque cursors, and live SSE streaming.
 - `internal/logstore`: path traversal, S3 key construction, and TLS minimum floors on S3/custom HTTP clients.
-- `.github/workflows`: SHA-pinned action refs, least-privilege permissions, SLSA v1.0 Build L2 provenance attestations, `vfvet` static invariants, and the dual-arch fail-closed `ebpf-kernel-gate` job.
+- `.github/workflows`: SHA-pinned action refs, least-privilege permissions, SLSA v1.0 Build L2 provenance attestations, the 9-check `vfvet` static invariant suite, the live PostgreSQL 16 `postgres-ha` race gate, the standalone `plugins` gate across all five first-party plugin modules (in both CI and Release, gating Release `binaries`), and the dual-arch fail-closed `ebpf-kernel-gate` job.
 
 ---
 
@@ -1515,14 +1684,33 @@ All 21 findings from the v0.12.0 full-codebase audit are now closed across v0.12
 
 The v0.23.0 release keeps the same supply-chain gates and the artifact inventory
 with the `vulnfrog-agent` container image and OCI Helm chart (`0.7.0`) described
-in this section. Both CI and Release test jobs run `tools/vfvet`. It also adds
-the dual-arch `ebpf-kernel-gate` job (`ubuntu-24.04`
+in this section. Both CI and Release test jobs run `tools/vfvet` (9 static checks).
+It also adds the dual-arch `ebpf-kernel-gate` job (`ubuntu-24.04`
 amd64 + `ubuntu-24.04-arm` arm64) to CI and the Release workflow, running
 `TestExtendedOpenatRealKernelGate` under strict FIPS and failing closed on skips
-or missing pass output; the Release `binaries` job depends on it. Release
-`security/vex.json` has 0 statements in v0.23.0, so no
-release `.openvex.json` asset is emitted; workspace risk acceptance separately
-supports workspace OpenVEX v0.2.0 export/import and is not a release artifact.
+or missing pass output, and a standalone `plugins` job in CI and Release that
+verifies all five first-party plugin modules (`plugins/cloud-aws`,
+`plugins/cloud-azure`, `plugins/cloud-gcp`, `plugins/iac`,
+`plugins/migrate-wazuh`) have exactly one module dependency line (zero external
+Go dependencies), then runs `go vet`, strict `GODEBUG=fips140=only` tests, and
+the race test suite in each module. The Release `binaries` job depends on `test`,
+`ebpf-kernel-gate`, and `plugins`, so a plugin regression blocks release binaries
+and the downstream container and Helm jobs.
+
+The v0.23.0 verification surface also expands to the PostgreSQL 16+ HA store
+(`internal/store/postgres`, including live migration, parity, multi-replica
+concurrency, and DB-fenced lease tests gated by the CI `postgres-ha` job against
+`postgres:16-alpine` with zero skips), the signed subprocess plugin host
+(`internal/pluginhost`, including keyring rotation, offline archive limits,
+manifest strictness, and end-to-end signed plugin hosting), the five standalone
+`plugins/*` modules, Hub-side eBPF baseline lifecycle/poisoning/hard-invariant
+guardrails and W9 holdout evaluation (`internal/ebpf/baseline*`,
+`internal/detection/holdout.go`), and the cloud posture store and API/MCP
+resources (`cloud_posture_snapshots`, `cloud_assets`, `internal/api/cloud_posture*`,
+`internal/mcp/resources_cloud*`). Release `security/vex.json` has 0 statements in
+v0.23.0, so no release `.openvex.json` asset is emitted; workspace risk acceptance
+separately supports workspace OpenVEX v0.2.0 export/import and is not a release
+artifact.
 
 **Release inventory.** Each release publishes 10 pure-Go FIPS 140-3 binaries
 (`vulnfrog` and `vulnfrog-agent` for Linux and macOS `amd64`/`arm64`, plus Windows

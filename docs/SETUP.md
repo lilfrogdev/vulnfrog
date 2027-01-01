@@ -35,20 +35,20 @@ toolchain, and no inbound port on monitored hosts.
 | --- | --- | --- |
 | Operator workstation | `vulnfrog` (CLI) | `vulnfrog login`, fleet queries, triage, exports, MCP client config |
 | Server host | `vulnfrog serve` | REST API, Streamable HTTP MCP, OAuth 2.1/OIDC, `/install.sh`, SQLite, log store |
-| Remote Linux hosts | `vulnfrog-agent` | Read-only collection, FIM baselines, opt-in logs and eBPF, outbound HTTPS only |
+| Remote Linux hosts | `vulnfrog-agent` | Read-only collection, FIM baselines, opt-in logs, default-on eBPF with graceful fallback and opt-out, outbound HTTPS only |
 
 ```text
   Operator workstation                 Server host                        Linux hosts
 ┌──────────────────────┐   HTTPS   ┌─────────────────────────┐  HTTPS  ┌──────────────────┐
 │ vulnfrog CLI         │ ────────► │ vulnfrog serve          │ ◄────── │ vulnfrog-agent   │
-│ Claude/Codex/OpenCode│  REST/MCP │ SQLite + Parquet/S3/CH  │ snapshot│ read-only        │
+│ Claude/Codex/OpenCode│  REST/MCP │ SQLite/PG + Parquet/S3  │ snapshot│ read-only        │
 └──────────────────────┘           └─────────────────────────┘         └──────────────────┘
 ```
 
 | Binary | What it does |
 | --- | --- |
-| `vulnfrog` | The single pure-Go operator binary. It is both the first-class terminal CLI and the headless Vulnfrog Server: `vulnfrog login/status/hosts/findings/...` talks to the server over the authenticated REST API, while `vulnfrog serve` runs the server and `vulnfrog server init\|key\|workspace\|auth` handles headless bootstrap. It stores workspaces, roles, members, hosts, snapshots, findings, suppressions, drift, signed webhooks, API keys, pairing requests, policy, and FIM baselines in pure-Go SQLite; serves Streamable HTTP `/mcp`, an OAuth 2.1 authorization server with OIDC SSO and zero-JS consent/device/invite pages, `/install.sh`, and JSON discovery on `GET /`. |
-| `vulnfrog-agent` | Lean static Go binary on each host. Collects listening sockets, firewall posture, SSH config, Docker posture, packages, TLS certificates, and host metadata. Records SHA-256 file integrity baselines and, when opted in, tails auth, audit, firewall, and journald logs and runs a CO-RE eBPF runtime sensor. Supports zero-secret pairing (`pair`) and one-time-token enrollment (`enroll`). Sends snapshots, heartbeats, and events outbound over HTTPS. |
+| `vulnfrog` | The single pure-Go operator binary. It is both the first-class terminal CLI and the headless Vulnfrog Server: `vulnfrog login/status/hosts/findings/...` talks to the server over the authenticated REST API, while `vulnfrog serve` runs the server and `vulnfrog server init\|key\|workspace\|auth` handles headless bootstrap. It stores workspaces, roles, members, hosts, snapshots, findings, suppressions, drift, signed webhooks, API keys, pairing requests, policy, and FIM baselines in pure-Go SQLite (or PostgreSQL 16+ for multi-replica HA); serves Streamable HTTP `/mcp`, an OAuth 2.1 authorization server with OIDC SSO and zero-JS consent/device/invite pages, `/install.sh`, and JSON discovery on `GET /`. |
+| `vulnfrog-agent` | Lean static Go binary on each host. Collects listening sockets, firewall posture, SSH config, Docker posture, packages, TLS certificates, and host metadata. Records SHA-256 file integrity baselines, tails auth, audit, firewall, and journald logs when opted in, and runs a CO-RE eBPF runtime sensor enabled by default on capable Linux hosts (with automatic graceful fallback to posture-only mode and explicit opt-out controls). Supports zero-secret pairing (`pair`) and one-time-token enrollment (`enroll`). Sends snapshots, heartbeats, and events outbound over HTTPS. |
 | Log store | Pluggable external archive for raw security log and runtime events: local partitioned Parquet (default), or S3-compatible object storage with a pure-Go SigV4 uploader (S3 Parquet). Separate from the SQLite database by design. |
 
 The server evaluates findings and drift from each new snapshot, and appends shipped
@@ -61,8 +61,8 @@ set `server.database.driver: postgres` and `server.database.url` (or
 `VULNFROG_DATABASE_URL`) to share metadata, governance chain digests, delegation
 and decoy state, and cross-replica coordination in PostgreSQL. Signed subprocess
 plugins extend the CLI and Hub MCP surface without being compiled into the server;
-the two first-party plugins are `plugins/cloud-aws` and
-`plugins/migrate-wazuh`.
+the five first-party plugins are `plugins/cloud-aws`, `plugins/cloud-azure`,
+`plugins/cloud-gcp`, `plugins/iac`, and `plugins/migrate-wazuh`.
 
 ## Requirements
 
@@ -70,10 +70,51 @@ the two first-party plugins are `plugins/cloud-aws` and
   a writable data directory, and TLS termination at a reverse proxy.
 - **Build from source:** Go 1.26.12+ and optionally Docker. No Node.js or frontend
   toolchain is required.
-- **Agent:** Linux with systemd for the shipped unit. Runtime detection needs a
-  kernel with BTF and eBPF support.
+- **Agent:** Linux `amd64` or `arm64` with systemd for the shipped unit. The
+  static pure-Go FIPS 140-3 binary is `9.7 MB`.
 - **Network:** agents and operators make outbound HTTPS to the server. Only the
   server listens (default `:8080`); expose it through a reverse proxy.
+
+### Binary sizes and host sizing
+
+All release binaries are static pure-Go FIPS 140-3 builds (`CGO_ENABLED=0`,
+`GOFIPS140=v1.0.0`). The five first-party subprocess plugins are separate
+pure-Go modules with zero external runtime dependencies.
+
+| Component | Binary size | Minimum | Recommended |
+| --- | --- | --- | --- |
+| `vulnfrog-agent` (monitored Linux host) | `9.7 MB` | 1 vCPU, `512 MiB` RAM (`<25 MiB` typical RSS), `30 MB` disk | 1+ vCPU, `1 GiB+` RAM, `100 MB` disk |
+| `vulnfrog` Hub, single-node SQLite (`1-250` hosts) | `48 MB` | Linux `amd64`/`arm64`; 1-2 vCPU, `1 GiB` RAM, `2 GiB` disk (SQLite WAL plus Parquet Zstd at about `63x` compression) | 2-4 vCPU, `2-4 GiB` RAM, `20 GiB+` SSD |
+| `vulnfrog` Hub, multi-replica HA PostgreSQL (`250-5,000+` hosts) | `48 MB` | Linux `amd64`/`arm64`; 2+ Hub replicas at 2-4 vCPU and `2-4 GiB` RAM each, plus PostgreSQL 16+ and S3-compatible object storage for Parquet logs | 3+ replicas, dedicated PostgreSQL 16+ with backups, object storage lifecycle policy |
+| `vulnfrog` CLI / operator workstation (`vulnfrog scan`) | `48 MB` | Linux, macOS, or Windows on `amd64`/`arm64`; `512 MiB` RAM, `60 MB` disk | Any modern workstation |
+
+| First-party plugin | Name | Size | Runtime dependencies |
+| --- | --- | --- | --- |
+| `plugins/cloud-aws` | `aws` | `6.6 MB` | None (static pure-Go FIPS 140-3) |
+| `plugins/cloud-azure` | `azure` | `6.6 MB` | None (static pure-Go FIPS 140-3) |
+| `plugins/cloud-gcp` | `gcp` | `6.8 MB` | None (static pure-Go FIPS 140-3) |
+| `plugins/iac` | `iac` | `3.0 MB` | None (static pure-Go FIPS 140-3) |
+| `plugins/migrate-wazuh` | `migrate-wazuh` | `3.0 MB` | None (static pure-Go FIPS 140-3) |
+
+### Kernel and capability matrix for eBPF runtime detection
+
+`vulnfrog-agent` enables the CO-RE eBPF runtime sensor by default in `v0.23.0`.
+The shipped `deploy/systemd/vulnfrog-agent.service` grants `CAP_BPF` and
+`CAP_PERFMON` alongside `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`. On hosts that
+cannot run eBPF, the agent logs the reason and continues in posture-only mode;
+snapshot collection, FIM, log shipping, and outbound HTTPS are unaffected.
+
+| Host condition | Capabilities | Behavior |
+| --- | --- | --- |
+| Linux 5.11+ with BTF (`/sys/kernel/btf/vmlinux`) | `CAP_BPF` and `CAP_PERFMON` (default unit) | Full default-on CO-RE eBPF runtime detection |
+| Linux 5.8+ with BTF | `CAP_SYS_ADMIN` (or equivalent explicit grant) | Full runtime detection with the broader legacy capability |
+| Older kernel without BTF, LXC, or unprivileged container | Default unit capabilities | Automatic graceful fallback to posture-only mode with a logged reason |
+| Explicit opt-out | Any | Posture-only mode via `runtime.enabled: false` (or legacy `ebpf_enabled: false`), `--disable-ebpf`, `VULNFROG_ENABLE_EBPF=false`, or the `deploy/systemd/vulnfrog-agent-posture-only.conf` drop-in |
+
+The Helm chart `node-posture` DaemonSet keeps `agent.ebpf.enabled: false` by
+default, so Kubernetes node-posture collection remains opt-in. See
+[distribution/helm.md](distribution/helm.md) for the eBPF profile and host
+prerequisites.
 
 ## Install the binaries
 
@@ -120,8 +161,8 @@ Choose the command for your distribution. Replace `amd64` with `arm64` on ARM64.
 The packages install `/usr/bin/vulnfrog` and `/usr/bin/vulnfrog-agent` independently.
 
 ```bash
-sudo dpkg -i vulnfrog_0.22.0_linux_amd64.deb vulnfrog-agent_0.22.0_linux_amd64.deb
-sudo rpm -Uvh vulnfrog_0.22.0_linux_amd64.rpm vulnfrog-agent_0.22.0_linux_amd64.rpm
+sudo dpkg -i vulnfrog_0.23.0_linux_amd64.deb vulnfrog-agent_0.23.0_linux_amd64.deb
+sudo rpm -Uvh vulnfrog_0.23.0_linux_amd64.rpm vulnfrog-agent_0.23.0_linux_amd64.rpm
 ```
 
 ### Ansible role and Homebrew formula
@@ -668,6 +709,8 @@ Global flags: `--url`, `--key`, `--workspace`, `--json`, `--client-tls-min-versi
 | `vulnfrog logs [--limit N]` | Query the archived security log store |
 | `vulnfrog fim` | File integrity summary, monitored paths, and recent changes |
 | `vulnfrog runtime` | eBPF runtime detection summary and active signatures |
+| `vulnfrog runtime baselines list\|show\|promote\|freeze\|delete [--json]` | Manage Hub-side deterministic eBPF workload auto-baselines (`list [--host HOST] [--status learning\|candidate\|active\|frozen] [--limit N]`, `show ID`, `promote ID`, `freeze ID`, `delete ID`); lifecycle is `learning -> candidate -> active -> frozen` with poisoning guardrails and non-suppressible hard-invariant `CRITICAL` guardrails |
+| `vulnfrog cloud import\|posture\|snapshots [--json]` | Import read-only cloud posture snapshots and inspect correlated cloud-to-host posture: `import --file FILE [--provider aws\|gcp\|azure] [--account-id ID] [--region REGION]`, `posture [--provider ...]`, and `snapshots [--provider ...] [--account-id ID] [--limit N] [--offset N]` |
 | `vulnfrog crypto [--host <id\|hostname>] [--tag k=v]...` | Fleet cryptographic bill of materials, split PQC readiness (`kex_ready`, `signature_ready`, `library_ready`), legacy TLS, weak certificates, and SSH key-exchange posture |
 | `vulnfrog crypto cbom [--host <id\|hostname>] [--tag k=v]... [--output FILE]` | Export the fleet CycloneDX 1.6 CBOM JSON (requires `compliance:export` and `hosts:read`); `--host` and `--tag` filter the export |
 | `vulnfrog audit [--action <a>] [--actor <who>] [--q <text>] [--since <dur>]` | Query the workspace governance audit trail and delivery history |
@@ -724,8 +767,9 @@ vulnfrog completion fish   # vulnfrog completion fish > ~/.config/fish/completio
 ## Agent enrollment
 
 The agent needs host visibility. Its systemd unit runs it as root with a capability
-bounding set limited to `CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`, a strict
-read-only filesystem, and one writable state directory, `/var/lib/vulnfrog-agent`.
+bounding set limited to `CAP_DAC_READ_SEARCH`, `CAP_NET_ADMIN`, `CAP_BPF`, and
+`CAP_PERFMON`, a strict read-only filesystem, and one writable state directory,
+`/var/lib/vulnfrog-agent`.
 
 Three onboarding paths are supported. **Push enrollment over SSH**
 installs and enrolls Linux hosts directly from a logged-in workstation. **Mode A**
@@ -992,9 +1036,13 @@ Agent configuration is honored equally from `agent.yaml`, environment variables
 `--log-path auth|audit|firewall=PATH`, `--journald-fallback`, `--log-max-bytes`,
 `--log-max-events`, `--use-default-tls-paths`, `--log-cursor`, `--fim-path`,
 `--canary-path`, `--tag`, `--retain-process-args`, `--enable-logs`,
-`--enable-ebpf`), and installer flags (`/install.sh`, `enroll ssh`, and
+`--enable-ebpf`, `--disable-ebpf`), and installer flags (`/install.sh`, `enroll ssh`, and
 `setup --deploy` with `--agent-*` names). Later sources win: file, then
-environment, then flags. Process arguments are
+environment, then flags. On `v0.23.0` Linux hosts, eBPF runtime detection is
+enabled by default and automatically falls back to posture-only mode when
+unsupported; set `runtime.enabled: false`, `VULNFROG_ENABLE_EBPF=false`,
+`--disable-ebpf`, or install `deploy/systemd/vulnfrog-agent-posture-only.conf`
+to opt out. Process arguments are
 stripped by default; set `retain_process_args: true` only when the extra visibility
 is required, and note that retained values are still secret-scrubbed.
 
@@ -1058,17 +1106,35 @@ for the Kubernetes node flow.
 
 ### Enable runtime detection capabilities
 
-Runtime detection is opt-in and needs kernel eBPF capabilities. Install
-`deploy/systemd/vulnfrog-agent-ebpf.conf` as a unit drop-in to add
-`CAP_BPF CAP_PERFMON` to that host (it also sets `VULNFROG_ENABLE_EBPF=true`). The
-default unit is unchanged.
+In `v0.23.0`, eBPF runtime detection is **enabled by default**. The shipped
+`deploy/systemd/vulnfrog-agent.service` grants `CAP_BPF` and `CAP_PERFMON` (plus
+`CAP_DAC_READ_SEARCH` and `CAP_NET_ADMIN`), and the sensor runs automatically on
+Linux 5.11+ hosts with BTF (`/sys/kernel/btf/vmlinux`) or Linux 5.8+ hosts with
+`CAP_SYS_ADMIN`. When the kernel lacks BTF or the process lacks capabilities, for
+example on older kernels, LXC, or unprivileged containers, the agent logs the
+reason and automatically degrades to posture-only mode while the rest of the
+agent keeps reporting.
+
+Opt out explicitly on hosts that must stay posture-only with any of these
+controls:
+
+- `runtime.enabled: false` (or legacy `ebpf_enabled: false`) in `agent.yaml`
+- `sudo vulnfrog-agent run --disable-ebpf ...` (or `--enable-ebpf=false`)
+- `VULNFROG_ENABLE_EBPF=false` in the environment or a systemd drop-in
+- install `deploy/systemd/vulnfrog-agent-posture-only.conf` as a drop-in, which
+  removes the eBPF capabilities and sets `VULNFROG_ENABLE_EBPF=false`:
 
 ```bash
 sudo install -d -m 0755 /etc/systemd/system/vulnfrog-agent.service.d
-sudo install -m 0644 deploy/systemd/vulnfrog-agent-ebpf.conf \
-  /etc/systemd/system/vulnfrog-agent.service.d/ebpf.conf
+sudo install -m 0644 deploy/systemd/vulnfrog-agent-posture-only.conf \
+  /etc/systemd/system/vulnfrog-agent.service.d/posture-only.conf
 sudo systemctl daemon-reload && sudo systemctl restart vulnfrog-agent
 ```
+
+The legacy opt-in drop-in `deploy/systemd/vulnfrog-agent-ebpf.conf` remains
+available for older units that still ship the minimal capability set. The Helm
+chart `node-posture` DaemonSet keeps `agent.ebpf.enabled: false` opt-in by
+default; see [distribution/helm.md](distribution/helm.md).
 
 ### Inspect a host before enrolling
 

@@ -480,7 +480,12 @@ runtime socket mounts.
 
 ## Opt-in eBPF profile
 
-Enable the eBPF runtime sensor with `values-ebpf.yaml`:
+On Linux hosts installed with the shipped systemd unit, `v0.23.0` enables eBPF
+runtime detection by default (with automatic posture-only fallback and explicit
+opt-out). On Kubernetes, the chart's restricted `node-posture` DaemonSet keeps the
+sensor opt-in: `agent.ebpf.enabled` defaults to `false` and the default profile
+runs without `CAP_BPF` or `CAP_PERFMON`. Enable the eBPF runtime sensor with
+`values-ebpf.yaml`:
 
 ```bash
 helm upgrade --install vulnfrog deploy/helm/vulnfrog \
