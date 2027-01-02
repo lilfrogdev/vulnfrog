@@ -100,6 +100,7 @@ func TestPostgresMigrationIdempotencyAndConcurrentBoot(t *testing.T) {
 		DROP TRIGGER trg_analysis_jobs_clear_lease_token ON analysis_jobs;
 		ALTER TABLE analysis_jobs DROP COLUMN lease_token;
 		ALTER TABLE governance_chain_meta DROP COLUMN prune_token;
+		ALTER TABLE findings DROP COLUMN reachability_json;
 		DELETE FROM schema_migrations WHERE version > 29;
 		INSERT INTO ha_replay_nonces VALUES ('upgrade', 'nonce', '2099-01-01T00:00:00Z')`)
 	mustNoErr(t, err)
@@ -142,8 +143,8 @@ func TestPostgresMigrationIdempotencyAndConcurrentBoot(t *testing.T) {
 
 	var maxVersion, versionCount int
 	mustNoErr(t, s.db.QueryRowContext(ctx,
-		`SELECT MAX(version), COUNT(*) FILTER (WHERE version BETWEEN 28 AND 34) FROM schema_migrations`).Scan(&maxVersion, &versionCount))
-	if schemaVersion != 34 || maxVersion != schemaVersion || versionCount != 7 {
+		`SELECT MAX(version), COUNT(*) FILTER (WHERE version BETWEEN 28 AND 35) FROM schema_migrations`).Scan(&maxVersion, &versionCount))
+	if schemaVersion != 35 || maxVersion != schemaVersion || versionCount != 8 {
 		t.Fatalf("schema version max=%d count=%d constant=%d", maxVersion, versionCount, schemaVersion)
 	}
 	var tables, nonces int

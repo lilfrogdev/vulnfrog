@@ -768,15 +768,17 @@ func caseReconcileExpiredSuppressions(ctx context.Context, tx *sql.Tx, workspace
 	return entApplyHostSuppressionEffects(ctx, tx, workspaceID, changedHosts, now)
 }
 
-const caseOpenFindingColumns = `f.id, f.workspace_id, f.host_id, f.snapshot_id, f.fingerprint, f.rule_id, f.category, f.severity, f.status, f.title, f.description, f.evidence_json, f.remediation, f.remediation_cmd, f.toxic_factors_json, f.cve_ids_json, f.port, f.service, f.first_seen_at, f.last_seen_at, f.resolved_at`
+const caseOpenFindingColumns = `f.id, f.workspace_id, f.host_id, f.snapshot_id, f.fingerprint, f.rule_id, f.category,
+	f.severity, f.status, f.title, f.description, f.evidence_json, f.reachability_json, f.remediation, f.remediation_cmd,
+	f.toxic_factors_json, f.cve_ids_json, f.port, f.service, f.first_seen_at, f.last_seen_at, f.resolved_at`
 
 func scanCaseOpenFinding(row rowScanner) (models.Finding, error) {
 	var f models.Finding
 	var category, severity, status string
-	var evidence, toxic, cves, hostname string
+	var evidence, reachability, toxic, cves, hostname string
 	var resolved sql.NullTime
 	err := row.Scan(&f.ID, &f.WorkspaceID, &f.HostID, &f.SnapshotID, &f.Fingerprint, &f.RuleID, &category, &severity, &status,
-		&f.Title, &f.Description, &evidence, &f.Remediation, &f.RemediationCmd, &toxic, &cves, &f.Port, &f.Service,
+		&f.Title, &f.Description, &evidence, &reachability, &f.Remediation, &f.RemediationCmd, &toxic, &cves, &f.Port, &f.Service,
 		&f.FirstSeenAt, &f.LastSeenAt, &resolved, &hostname)
 	if err != nil {
 		return f, err
@@ -785,6 +787,7 @@ func scanCaseOpenFinding(row rowScanner) (models.Finding, error) {
 	f.Severity = models.Severity(severity)
 	f.Status = models.FindingStatus(status)
 	f.Evidence = caseDecodeAnyMap(evidence)
+	f.Reachability = findingsDecodeReachability(reachability)
 	f.ToxicFactors = decodeStrings(toxic)
 	f.CVEIDs = decodeStrings(cves)
 	f.ResolvedAt = nullTimePtr(resolved)

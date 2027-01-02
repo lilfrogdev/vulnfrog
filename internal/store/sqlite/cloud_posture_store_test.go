@@ -57,7 +57,7 @@ func TestCloudMigrationV34(t *testing.T) {
 			var version, indexes int
 			err = s.db.QueryRow(`SELECT (SELECT MAX(version) FROM schema_migrations), count(*) FROM sqlite_schema
 				WHERE type='index' AND tbl_name='cloud_posture_snapshots' AND name LIKE 'idx_cloud_posture_%'`).Scan(&version, &indexes)
-			if err != nil || version != 34 || indexes != 2 {
+			if err != nil || version != expectedSchemaVersion || indexes != 2 {
 				t.Fatalf("version=%d indexes=%d err=%v", version, indexes, err)
 			}
 			if legacy {
