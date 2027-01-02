@@ -7,6 +7,71 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
+func TestNormalizeWebhookBearerToken(t *testing.T) {
+	t.Parallel()
+	limit := strings.Repeat("a", MaxWebhookHeaderValueBytes-len("Bearer "))
+	for raw, want := range map[string]string{
+		"": "", " \t ": "",
+		"tok": "Bearer tok", "\t tok \t": "Bearer tok",
+		"Bearer tok": "Bearer tok", "bearer tok": "Bearer tok",
+		"Bearer   tok": "Bearer tok", " bEaReR\t tok\t ": "Bearer tok",
+		"bearerValue": "Bearer bearerValue", limit: "Bearer " + limit,
+	} {
+		got, err := NormalizeWebhookBearerToken(raw)
+		if err != nil || got != want {
+			t.Errorf("normalization mismatch for input length %d: %v", len(raw), err)
+		}
+	}
+	for i, raw := range []string{
+		"\rprivate", "pri\nvate", "private\n", "\n", "private\x00", "private\x1f",
+		"private\x7f", "private\v", "\fprivate", "********", "****1234",
+		"Bearer ****1234", "bearer\t********", "Bearer", "Bearer   ", "BEARER\t",
+		"Bearer Bearer tok", "private token", "private\ttoken", "private\u00a0token",
+		"\u2003private", "private\u009ftoken", limit + "x",
+	} {
+		got, err := NormalizeWebhookBearerToken(raw)
+		if err == nil || got != "" {
+			t.Errorf("invalid input %d was accepted", i)
+		} else if strings.Contains(err.Error(), raw) || strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "****") {
+			t.Errorf("error for input %d exposed the token", i)
+		}
+	}
+}
+
+func TestWebhookCredentialHeaderIsolation(t *testing.T) {
+	t.Parallel()
+	existing := models.Webhook{
+		URL:     "https://hooks.example.com",
+		Headers: map[string]string{"aUTHORIZATION": "Bearer old-credential", "X-Team": "ops"},
+	}
+	wh := existing
+	token := "abcd"
+	if err := ApplyWebhookCredentials(&wh, &existing, nil, false, nil, &token); err != nil {
+		t.Fatal(err)
+	}
+	if len(wh.Headers) != 2 || wh.Headers["Authorization"] != "Bearer abcd" || wh.Headers["X-Team"] != "ops" {
+		t.Fatal("did not replace Authorization case-insensitively")
+	}
+	if existing.Headers["aUTHORIZATION"] != "Bearer old-credential" || len(existing.Headers) != 2 {
+		t.Fatal("modified existing headers in place")
+	}
+	if MaskWebhookSecrets(wh).Headers["Authorization"] != "********" {
+		t.Fatal("short token was not fully masked")
+	}
+	lowerBearer := models.Webhook{Headers: map[string]string{"authorization": "bearer abcd"}}
+	if MaskWebhookSecrets(lowerBearer).Headers["authorization"] != "********" {
+		t.Fatal("lowercase short bearer token was not fully masked")
+	}
+	input := map[string]string{"X-Team": "new"}
+	wh.URL += "/new"
+	if err := ApplyWebhookCredentials(&wh, &existing, nil, false, input, &token); err != nil {
+		t.Fatal(err)
+	}
+	if len(input) != 1 || wh.Headers["X-Team"] != "new" || wh.Headers["Authorization"] != "Bearer abcd" {
+		t.Fatal("explicit headers were lost or modified in place")
+	}
+}
+
 func TestValidFindingCategory(t *testing.T) {
 	for _, cat := range AllowedFindingCategories() {
 		if !ValidFindingCategory(cat) {

@@ -10,7 +10,6 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/auth"
 	"github.com/lilfrogdev/vulnfrog/internal/id"
 	"github.com/lilfrogdev/vulnfrog/internal/models"
-	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
 )
@@ -35,24 +34,26 @@ func (s *Server) recordGovernanceAudit(ctx context.Context, workspaceID string, 
 
 type webhookRequest struct {
 	routeOptionsPatch
-	ID              string                            `json:"id"`
-	Name            string                            `json:"name"`
-	URL             string                            `json:"url"`
-	Enabled         *bool                             `json:"enabled"`
-	PayloadFormat   string                            `json:"payload_format"`
-	SigningSecret   *string                           `json:"signing_secret"`
-	Headers         map[string]string                 `json:"headers"`
-	MinSeverity     string                            `json:"min_severity"`
-	Events          []string                          `json:"events"`
-	CooldownMinutes *int                              `json:"cooldown_minutes"`
-	MaxPerHour      *int                              `json:"max_per_hour"`
-	RepeatMode      *string                           `json:"repeat_mode"`
-	IncludeMCPToken *bool                             `json:"include_mcp_token"`
-	PromptTemplate  *string                           `json:"prompt_template"`
-	RouteOptions    *optionalField[routeOptionsPatch] `json:"route_options"`
+	ID                    string                            `json:"id"`
+	Name                  string                            `json:"name"`
+	URL                   string                            `json:"url"`
+	Enabled               *bool                             `json:"enabled"`
+	PayloadFormat         string                            `json:"payload_format"`
+	SigningSecret         *string                           `json:"signing_secret"`
+	GenerateSigningSecret bool                              `json:"generate_signing_secret,omitempty"`
+	BearerToken           *string                           `json:"bearer_token,omitempty"`
+	Headers               map[string]string                 `json:"headers"`
+	MinSeverity           string                            `json:"min_severity"`
+	Events                []string                          `json:"events"`
+	CooldownMinutes       *int                              `json:"cooldown_minutes"`
+	MaxPerHour            *int                              `json:"max_per_hour"`
+	RepeatMode            *string                           `json:"repeat_mode"`
+	IncludeMCPToken       *bool                             `json:"include_mcp_token"`
+	PromptTemplate        *string                           `json:"prompt_template"`
+	RouteOptions          *optionalField[routeOptionsPatch] `json:"route_options"`
 }
 
-func applyWebhookRequest(existing *models.Webhook, req webhookRequest, workspaceID string, now time.Time) models.Webhook {
+func applyWebhookRequest(existing *models.Webhook, req webhookRequest, workspaceID string, now time.Time) (models.Webhook, error) {
 	wh := models.Webhook{
 		ID:              strings.TrimSpace(req.ID),
 		WorkspaceID:     workspaceID,
@@ -62,7 +63,6 @@ func applyWebhookRequest(existing *models.Webhook, req webhookRequest, workspace
 		MaxPerHour:      webhooks.DefaultMaxPerHour,
 		RepeatMode:      models.WebhookRepeatCooldown,
 		CreatedAt:       now,
-		Headers:         req.Headers,
 	}
 	if existing != nil {
 		wh = *existing
@@ -81,26 +81,8 @@ func applyWebhookRequest(existing *models.Webhook, req webhookRequest, workspace
 	setIfSet(&wh.RepeatMode, req.RepeatMode)
 	setIfSet(&wh.IncludeMCPToken, req.IncludeMCPToken)
 	setIfSet(&wh.PromptTemplate, req.PromptTemplate)
-	if existing != nil && existing.URL != "" && wh.URL == secret.SanitizeURLSecrets(existing.URL) {
-		wh.URL = existing.URL
-	}
-	urlChanged := existing != nil && strings.TrimSpace(wh.URL) != strings.TrimSpace(existing.URL)
-	if req.SigningSecret != nil {
-		incoming := strings.TrimSpace(*req.SigningSecret)
-		if !urlChanged && existing != nil && existing.SigningSecret != "" && secret.IsMasked(incoming, existing.SigningSecret, 4) {
-			wh.SigningSecret = existing.SigningSecret
-		} else {
-			wh.SigningSecret = incoming
-		}
-	}
-	if req.Headers != nil {
-		if existing != nil && !urlChanged {
-			wh.Headers = webhooks.MergeMaskedHeaders(req.Headers, existing.Headers)
-		} else {
-			wh.Headers = req.Headers
-		}
-	} else if urlChanged && len(existing.Headers) > 0 {
-		wh.Headers = map[string]string{}
+	if err := webhooks.ApplyCredentials(&wh, existing, req.SigningSecret, req.GenerateSigningSecret, req.Headers, req.BearerToken); err != nil {
+		return models.Webhook{}, err
 	}
 	if req.RouteOptions != nil && req.RouteOptions.Set {
 		if req.RouteOptions.Null {
@@ -112,7 +94,7 @@ func applyWebhookRequest(existing *models.Webhook, req webhookRequest, workspace
 	wh.RouteOptions = req.routeOptionsPatch.applyTo(wh.RouteOptions)
 	wh.ClearRouteOptions = false
 	wh.UpdatedAt = now
-	return wh
+	return wh, nil
 }
 
 func (s *Server) handleListWebhooks(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -191,7 +173,11 @@ func (s *Server) saveWebhook(w http.ResponseWriter, r *http.Request, p *auth.Pri
 		}
 	}
 
-	wh := applyWebhookRequest(existing, req, p.WorkspaceID, s.currentTime())
+	wh, err := applyWebhookRequest(existing, req, p.WorkspaceID, s.currentTime())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if wh.ID == "" {
 		wh.ID = id.New("whk")
 	}
@@ -203,6 +189,14 @@ func (s *Server) saveWebhook(w http.ResponseWriter, r *http.Request, p *auth.Pri
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "unable to load policy")
 		return
+	}
+	if req.GenerateSigningSecret {
+		wh.SigningSecret, err = webhooks.GenerateSigningSecret()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "unable to generate signing secret")
+			return
+		}
+		wh.SigningSecretConfigured = true
 	}
 	if err := webhooks.ValidateWebhookWithDefault(&wh, policy.EffectiveDefaultAlertSeverity()); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -229,10 +223,18 @@ func (s *Server) saveWebhook(w http.ResponseWriter, r *http.Request, p *auth.Pri
 	if existing != nil {
 		action = "webhook.update"
 		msg = "updated webhook"
+		if req.GenerateSigningSecret {
+			msg = "updated webhook (rotated signing secret)"
+		}
 		status = http.StatusOK
 	}
 	s.recordGovernanceAudit(ctx, p.WorkspaceID, p, action, "webhook", wh.ID, "success", msg)
-	writeJSON(w, status, map[string]any{"webhook": webhooks.MaskWebhookSecrets(wh)})
+	result := map[string]any{"webhook": webhooks.MaskWebhookSecrets(wh)}
+	if req.GenerateSigningSecret {
+		w.Header().Set("Cache-Control", "no-store")
+		result["generated_signing_secret"] = wh.SigningSecret
+	}
+	writeJSON(w, status, result)
 }
 
 func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request, p *auth.Principal) {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
@@ -155,6 +156,98 @@ func hasWebhookControlByte(s string) bool {
 	return false
 }
 
+func isMaskedWebhookSecret(value string) bool {
+	return value == secret.Masked || strings.HasPrefix(value, secret.MaskedPrefix)
+}
+
+func NormalizeWebhookBearerToken(raw string) (string, error) {
+	for i := 0; i < len(raw); i++ {
+		if (raw[i] < 0x20 && raw[i] != '\t') || raw[i] == 0x7f {
+			return "", errors.New("webhook: bearer_token contains a control character")
+		}
+	}
+	token := strings.Trim(raw, " \t")
+	if token == "" {
+		return "", nil
+	}
+	if isMaskedWebhookSecret(token) {
+		return "", errors.New("webhook: bearer_token contains an unresolved masked placeholder")
+	}
+	if strings.EqualFold(token, "bearer") {
+		return "", errors.New("webhook: bearer_token requires a token after the scheme")
+	}
+	if i := strings.IndexAny(token, " \t"); i >= 0 && strings.EqualFold(token[:i], "bearer") {
+		token = strings.Trim(token[i+1:], " \t")
+		if token == "" {
+			return "", errors.New("webhook: bearer_token requires a token after the scheme")
+		}
+		if isMaskedWebhookSecret(token) {
+			return "", errors.New("webhook: bearer_token contains an unresolved masked placeholder")
+		}
+	}
+	if strings.IndexFunc(token, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return "", errors.New("webhook: bearer_token contains whitespace or control characters")
+	}
+	if len("Bearer ")+len(token) > MaxWebhookHeaderValueBytes {
+		return "", errors.New("webhook: bearer_token exceeds the header value limit")
+	}
+	return "Bearer " + token, nil
+}
+
+func isWebhookAuthorizationHeader(key string) bool {
+	return strings.EqualFold(strings.TrimSpace(key), "Authorization")
+}
+
+func HasWebhookAuthorizationHeader(headers map[string]string) bool {
+	for key := range headers {
+		if isWebhookAuthorizationHeader(key) {
+			return true
+		}
+	}
+	return false
+}
+
+func ApplyWebhookCredentials(w, existing *models.Webhook, signingSecret *string, generate bool, headers map[string]string, bearerToken *string) error {
+	if generate && signingSecret != nil {
+		return errors.New("webhook: signing_secret and generate_signing_secret cannot both be set")
+	}
+	var authorization string
+	if bearerToken != nil {
+		if HasWebhookAuthorizationHeader(headers) {
+			return errors.New("webhook: bearer_token and Authorization header cannot both be set")
+		}
+		var err error
+		authorization, err = NormalizeWebhookBearerToken(*bearerToken)
+		if err != nil {
+			return err
+		}
+	}
+	if signingSecret != nil {
+		w.SigningSecret = strings.TrimSpace(*signingSecret)
+	}
+	// Only restore omitted headers and masked credentials for the original destination.
+	w.URL = strings.TrimSpace(w.URL)
+	sameURL := existing != nil && (w.URL == strings.TrimSpace(existing.URL) ||
+		(existing.URL != "" && w.URL == secret.SanitizeURLSecrets(existing.URL)))
+	if sameURL {
+		w.Headers = headers
+		*w = MergeMaskedWebhookSecrets(*w, *existing)
+	} else {
+		w.Headers = cloneWebhookHeaders(headers)
+	}
+	if bearerToken != nil {
+		for key := range w.Headers {
+			if isWebhookAuthorizationHeader(key) {
+				delete(w.Headers, key)
+			}
+		}
+		if authorization != "" {
+			w.Headers["Authorization"] = authorization
+		}
+	}
+	return nil
+}
+
 func IsReservedWebhookHeader(key string) bool {
 	lower := strings.ToLower(strings.TrimSpace(key))
 	if strings.HasPrefix(lower, "x-vulnfrog-") {
@@ -220,6 +313,13 @@ func MaskWebhookSecrets(w models.Webhook) models.Webhook {
 		out.SigningSecretMasked = ""
 	}
 	out.Headers = secret.MaskMap(w.Headers, IsSensitiveWebhookHeader, 4, false)
+	for key, value := range w.Headers {
+		if isWebhookAuthorizationHeader(key) && len(value) > 7 && strings.EqualFold(value[:7], "bearer ") {
+			if token := strings.TrimLeft(value[7:], " \t"); token != "" {
+				out.Headers[key] = secret.Mask(token, 4)
+			}
+		}
+	}
 	if out.URL != "" {
 		if sanitized := secret.SanitizeURLSecrets(out.URL); sanitized != "" {
 			out.URL = sanitized
@@ -228,16 +328,17 @@ func MaskWebhookSecrets(w models.Webhook) models.Webhook {
 	return out
 }
 
+func cloneWebhookHeaders(headers map[string]string) map[string]string {
+	out := make(map[string]string, len(headers))
+	for k, v := range headers {
+		out[k] = v
+	}
+	return out
+}
+
 func MergeMaskedWebhookHeaders(incoming, existing map[string]string) map[string]string {
 	if incoming == nil {
-		if existing == nil {
-			return map[string]string{}
-		}
-		out := make(map[string]string, len(existing))
-		for k, v := range existing {
-			out[k] = v
-		}
-		return out
+		return cloneWebhookHeaders(existing)
 	}
 	existingByLower := make(map[string]string, len(existing))
 	for k, v := range existing {
@@ -309,7 +410,7 @@ func ValidateWebhookWithPolicy(w *models.Webhook, defaultSeverity models.Severit
 	}
 	w.SigningSecret = strings.TrimSpace(w.SigningSecret)
 	if w.SigningSecret != "" {
-		if w.SigningSecret == secret.Masked || strings.HasPrefix(w.SigningSecret, secret.MaskedPrefix) {
+		if isMaskedWebhookSecret(w.SigningSecret) {
 			return errors.New("webhook: signing_secret contains an unresolved masked placeholder")
 		}
 		if err := secret.ValidateOptionalHMACSecret("webhook signing_secret", w.SigningSecret); err != nil {

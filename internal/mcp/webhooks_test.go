@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -96,7 +98,8 @@ func TestWebhookSecretsAndDestinationChanges(t *testing.T) {
 	}
 	checkMasked(asMap(t, list[0]))
 	updated := mustCallTool(t, s, writer, "upsert_webhook", map[string]any{
-		"id": id, "name": "SOC v2", "url": wh["url"], "headers": wh["headers"], "signing_secret": wh["signing_secret_masked"],
+		"id": id, "name": "SOC v2", "url": " " + wh["url"].(string) + " ", "headers": wh["headers"],
+		"signing_secret": " " + wh["signing_secret_masked"].(string) + " ",
 	})
 	checkMasked(asMap(t, updated["webhook"]))
 	stored, err := st.GetWebhook(t.Context(), models.DefaultWorkspaceID, id)
@@ -436,5 +439,194 @@ func TestWebhookWorkspaceIsolationAndDeliveryLimits(t *testing.T) {
 				t.Fatalf("unexpected delivery for %v at %d: %v", tc.args, i, d)
 			}
 		}
+	}
+}
+
+func TestWebhookAuthSchema(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newTestServer(t)
+	tools := s.toolList()
+	if len(tools) != 48 {
+		t.Fatalf("got %d built-in tools, want 48", len(tools))
+	}
+	for _, tool := range tools {
+		if tool["name"] != "upsert_webhook" {
+			continue
+		}
+		for _, field := range []string{"X-Vulnfrog-Signature", "generate_signing_secret", "signing_secret", "bearer_token", "headers.Authorization", "generated_signing_secret"} {
+			if !strings.Contains(tool["description"].(string), field) {
+				t.Errorf("upsert_webhook description missing %s", field)
+			}
+		}
+		props := asMap(t, asMap(t, tool["inputSchema"])["properties"])
+		for _, tc := range []struct{ field, kind, hint string }{
+			{"generate_signing_secret", "boolean", "256-bit"},
+			{"generate_signing_secret", "boolean", "X-Vulnfrog-Signature"},
+			{"generate_signing_secret", "boolean", "only once"},
+			{"signing_secret", "string", "X-Vulnfrog-Signature"},
+			{"signing_secret", "string", "generate_signing_secret"},
+			{"bearer_token", "string", "Authorization: Bearer"},
+			{"bearer_token", "string", "same-URL"},
+			{"headers", "object", "masked"},
+			{"headers", "object", "same-URL"},
+		} {
+			prop := asMap(t, props[tc.field])
+			if prop["type"] != tc.kind || !strings.Contains(prop["description"].(string), tc.hint) {
+				t.Errorf("unexpected schema for %s: %v", tc.field, prop)
+			}
+		}
+		return
+	}
+	t.Fatal("missing upsert_webhook")
+}
+
+func TestWebhookGeneratedSigningSecretAndBearerToken(t *testing.T) {
+	t.Parallel()
+	ls, err := logstore.NewParquetStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ls.Close() })
+	s, st, a := newTestServerWithLogStore(t, ls)
+	writer := createKey(t, a, "operator", append(models.ReadOnlyPermissions(), models.PermAlertsWrite)...)
+	type delivery struct {
+		headers http.Header
+		body    []byte
+	}
+	received := make(chan delivery, 1)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		received <- delivery{r.Header.Clone(), body}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(ts.Close)
+	s.webhooks = webhooks.NewDispatcher(st, a, ts.Client())
+	const firstToken, nextToken = "private-mcp-first-1234", "private-mcp-next-5678"
+	var keys []string
+	upsert := func(args map[string]any) map[string]any {
+		t.Helper()
+		result, text, failed := callTool(t, s, writer, "upsert_webhook", args)
+		if failed || strings.Contains(text, firstToken) || strings.Contains(text, nextToken) {
+			t.Fatal("upsert failed or exposed a bearer token")
+		}
+		wh := asMap(t, result["webhook"])
+		if args["generate_signing_secret"] == true {
+			key, _ := result["generated_signing_secret"].(string)
+			if len(key) != 64 || slices.Contains(keys, key) || strings.Count(text, key) != 1 ||
+				wh["signing_secret_configured"] != true || wh["signing_secret_masked"] != "****"+key[60:] {
+				t.Fatal("expected a new signing secret once and a masked webhook")
+			}
+			keys = append(keys, key)
+		} else if len(result) != 1 || strings.Contains(text, "generated_signing_secret") {
+			t.Fatal("ordinary update returned a generated signing secret")
+		}
+		return wh
+	}
+	wh := upsert(map[string]any{
+		"name": "agent", "url": ts.URL, "generate_signing_secret": true,
+		"bearer_token": firstToken, "headers": map[string]string{"X-Team": "ops"},
+	})
+	id := wh["id"].(string)
+	if asMap(t, wh["headers"])["Authorization"] != "****1234" {
+		t.Fatal("unexpected Authorization mask")
+	}
+	checkDelivery := func(authHeader, team string) {
+		t.Helper()
+		if result := mustCallTool(t, s, writer, "test_webhook", map[string]any{"id": id}); result["ok"] != true {
+			t.Fatal("webhook test failed")
+		}
+		got := <-received
+		if got.headers.Get("Authorization") != authHeader || got.headers.Get("X-Team") != team {
+			t.Fatal("unexpected Authorization or X-Team on delivery")
+		}
+		if err := webhooks.VerifySignature(keys[len(keys)-1], got.headers.Get(webhooks.HeaderTimestamp), got.body, got.headers.Get(webhooks.HeaderSignature), time.Now(), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkDelivery("Bearer "+firstToken, "ops")
+	upsert(map[string]any{"id": id, "bearer_token": "bearer  " + nextToken})
+	upsert(map[string]any{"id": id, "enabled": true})
+	upsert(map[string]any{"id": id, "generate_signing_secret": true})
+	checkDelivery("Bearer "+nextToken, "ops")
+	for _, tool := range []string{"list_webhooks", "query_audit_log"} {
+		_, text, failed := callTool(t, s, writer, tool, map[string]any{})
+		if failed || strings.Contains(text, "generated_signing_secret") || strings.Contains(text, keys[0]) ||
+			strings.Contains(text, keys[1]) || strings.Contains(text, firstToken) || strings.Contains(text, nextToken) {
+			t.Fatalf("%s failed or exposed credentials", tool)
+		}
+		if tool == "query_audit_log" && (!strings.Contains(text, "updated webhook (rotated signing secret)") ||
+			!strings.Contains(text, "created webhook")) {
+			t.Fatal("missing webhook creation or rotation audit entry")
+		}
+	}
+	upsert(map[string]any{"id": id, "bearer_token": ""})
+	checkDelivery("", "ops")
+	upsert(map[string]any{"id": id, "headers": map[string]string{}})
+	checkDelivery("", "")
+	upsert(map[string]any{"id": id, "bearer_token": nextToken, "headers": map[string]string{"X-Team": "ops"}})
+	upsert(map[string]any{"id": id, "url": ts.URL + "/new"})
+	checkDelivery("", "")
+}
+
+func TestWebhookCredentialFailures(t *testing.T) {
+	t.Parallel()
+	s, st, a := newTestServer(t)
+	reader := createKey(t, a, "reader", models.PermAlertsRead)
+	writer := createKey(t, a, "writer", models.PermAlertsWrite)
+	owner := createKey(t, a, "owner", append(models.ReadOnlyPermissions(), models.PermAlertsWrite)...)
+	const url = "https://hooks.example.com/"
+	const supplied = "supplied-secret-value-9876"
+	created := mustCallTool(t, s, owner, "upsert_webhook", map[string]any{
+		"name": "original", "url": url, "include_mcp_token": true, "signing_secret": supplied,
+	})
+	id := asMap(t, created["webhook"])["id"].(string)
+	seedCaseResourceFixture(t, st, models.DefaultWorkspaceID, "hst_mcp_case", "cas_mcp_1", "fnd_1", models.CategoryExposure)
+	storedHook, err := st.GetWebhook(t.Context(), models.DefaultWorkspaceID, id)
+	if err != nil {
+		t.Fatalf("GetWebhook: %v", err)
+	}
+	caseToken, _, err := a.MintCaseWebhookMCPToken(t.Context(), models.DefaultWorkspaceID, *storedHook, "cas_mcp_1", 1, "fnd_1", models.WebhookEventCaseOpened, "https://vulnfrog.test/mcp", time.Minute)
+	if err != nil {
+		t.Fatalf("MintCaseWebhookMCPToken: %v", err)
+	}
+	for i, tc := range []struct {
+		args      map[string]any
+		key, want string
+	}{
+		{map[string]any{"signing_secret": supplied}, writer, "signing_secret and generate_signing_secret cannot both be set"},
+		{map[string]any{"signing_secret": ""}, writer, "signing_secret and generate_signing_secret cannot both be set"},
+		{map[string]any{"bearer_token": supplied, "headers": map[string]string{" auTHorization ": "value"}}, writer, "bearer_token and Authorization header cannot both be set"},
+		{map[string]any{"bearer_token": "Bearer ****9876"}, writer, "masked"},
+		{map[string]any{"bearer_token": supplied + "\n"}, writer, "bearer_token"},
+		{map[string]any{"min_severity": "unknown"}, writer, "min_severity"},
+		{map[string]any{"name": "original"}, writer, "conflict"},
+		{map[string]any{}, reader, models.PermAlertsWrite},
+		{map[string]any{"include_mcp_token": true}, writer, "forbidden"},
+		{map[string]any{"id": id, "include_mcp_token": false}, writer, "forbidden"},
+	} {
+		tc.args["generate_signing_secret"] = true
+		if tc.args["name"] == nil {
+			tc.args["name"] = "invalid"
+		}
+		tc.args["url"] = url
+		result, text, failed := callTool(t, s, tc.key, "upsert_webhook", tc.args)
+		if !failed || result != nil || !strings.Contains(text, tc.want) || strings.Contains(text, "generated_signing_secret") || strings.Contains(text, supplied) {
+			t.Errorf("unexpected or sensitive error in case %d", i)
+		}
+	}
+	caseResp := rpc(t, s, caseToken, "tools/call", map[string]any{
+		"name":      "upsert_webhook",
+		"arguments": map[string]any{"name": "case-denied", "url": url, "generate_signing_secret": true},
+	})
+	evExpectError(t, caseResp, errCodeForbidden, caseTokenForbiddenMessage)
+	if strings.Contains(caseResp.Body.String(), "generated_signing_secret") {
+		t.Fatal("case-scoped rejection exposed generated secret")
+	}
+	list, err := st.ListWebhooks(t.Context(), models.DefaultWorkspaceID)
+	if err != nil || len(list) != 1 || list[0].SigningSecret != supplied || !list[0].IncludeMCPToken {
+		t.Fatalf("failed requests changed stored credentials: %v", err)
 	}
 }
