@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"runtime"
 	"sort"
 	"strconv"
@@ -23,7 +25,7 @@ var _ store.FindingsStore = (*PostgresStore)(nil)
 var _ store.SignalReader = (*PostgresStore)(nil)
 
 const findingsColumns = `f.id, f.workspace_id, f.host_id, f.snapshot_id, f.fingerprint, f.rule_id, f.category,
-	f.severity, f.status, f.title, f.description, f.evidence_json, f.kev, f.remediation, f.remediation_cmd,
+	f.severity, f.status, f.title, f.description, f.evidence_json, f.kev, f.reachability_json, f.remediation, f.remediation_cmd,
 	f.toxic_factors_json, f.cve_ids_json, f.port, f.service, f.first_seen_at, f.last_seen_at, f.resolved_at`
 
 const findingsSuppressionColumns = `id, workspace_id, host_id, fingerprint, reason, created_by, expires_at, created_at`
@@ -52,6 +54,106 @@ func findingsEncodeAnyMap(value map[string]any) string {
 		return "{}"
 	}
 	return encodeJSON(value)
+}
+
+func findingsEncodeEvidence(value map[string]any) (string, error) {
+	if value == nil {
+		return "{}", nil
+	}
+	b, err := json.Marshal(value)
+	if err != nil {
+		return "", fmt.Errorf("encode finding evidence: %w", err)
+	}
+	return string(b), nil
+}
+
+func findingsEncodeReachability(r *models.ReachabilityDecision) (string, error) {
+	if r == nil {
+		return "", nil
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return "", fmt.Errorf("encode finding reachability: %w", err)
+	}
+	return string(b), nil
+}
+
+func findingsNormalizeCVEEvidenceEPSS(evidence map[string]any) map[string]any {
+	raw, exists := evidence["epss_score"]
+	if !exists {
+		return evidence
+	}
+	var normalized any
+	switch v := raw.(type) {
+	case float64:
+		return evidence
+	case float32:
+		normalized = float64(v)
+	case int:
+		normalized = float64(v)
+	case int8:
+		normalized = float64(v)
+	case int16:
+		normalized = float64(v)
+	case int32:
+		normalized = float64(v)
+	case int64:
+		normalized = float64(v)
+	case uint:
+		normalized = float64(v)
+	case uint8:
+		normalized = float64(v)
+	case uint16:
+		normalized = float64(v)
+	case uint32:
+		normalized = float64(v)
+	case uint64:
+		normalized = float64(v)
+	case json.Number:
+		s := string(v)
+		if s == "" {
+			normalized = nil
+			break
+		}
+		if (s[0] != '-' && (s[0] < '0' || s[0] > '9')) || !json.Valid([]byte(s)) {
+			return evidence
+		}
+		parsed, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) && math.IsInf(parsed, 0) {
+				normalized = nil
+				break
+			}
+			if !errors.Is(err, strconv.ErrRange) {
+				return evidence
+			}
+		} else if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return evidence
+		}
+		normalized = parsed
+	default:
+		return evidence
+	}
+	cloned := make(map[string]any, len(evidence))
+	for k, v := range evidence {
+		cloned[k] = v
+	}
+	cloned["epss_score"] = normalized
+	return cloned
+}
+
+func findingsDecodeReachability(raw string) *models.ReachabilityDecision {
+	if raw == "" {
+		return nil
+	}
+	var d *models.ReachabilityDecision
+	if err := json.Unmarshal([]byte(raw), &d); err != nil || d == nil {
+		return nil
+	}
+	if !d.ObservedAt.IsZero() {
+		d.ObservedAt = d.ObservedAt.UTC()
+	}
+	return d
 }
 
 func findingsSortedTagKeys(tags map[string]string) []string {
@@ -103,12 +205,12 @@ func findingsMaterializedKEV(category models.FindingCategory, kev bool, evidence
 func findingsScan(row rowScanner) (models.Finding, error) {
 	var f models.Finding
 	var category, severity, status string
-	var evidence, toxic, cves, hostname string
+	var evidence, reachability, toxic, cves, hostname string
 	var kev bool
 	var firstSeen, lastSeen time.Time
 	var resolved sql.NullTime
 	err := row.Scan(&f.ID, &f.WorkspaceID, &f.HostID, &f.SnapshotID, &f.Fingerprint, &f.RuleID,
-		&category, &severity, &status, &f.Title, &f.Description, &evidence, &kev, &f.Remediation,
+		&category, &severity, &status, &f.Title, &f.Description, &evidence, &kev, &reachability, &f.Remediation,
 		&f.RemediationCmd, &toxic, &cves, &f.Port, &f.Service, &firstSeen, &lastSeen, &resolved, &hostname)
 	if err != nil {
 		return f, err
@@ -118,6 +220,7 @@ func findingsScan(row rowScanner) (models.Finding, error) {
 	f.Status = models.FindingStatus(status)
 	f.Evidence = findingsDecodeAnyMap(evidence)
 	f.KEV = kev
+	f.Reachability = findingsDecodeReachability(reachability)
 	f.ToxicFactors = decodeStrings(toxic)
 	f.CVEIDs = decodeStrings(cves)
 	f.FirstSeenAt = firstSeen.UTC()
@@ -824,34 +927,50 @@ func appendSignalsTx(ctx context.Context, tx *sql.Tx, workspaceID string, record
 }
 
 const findingsInsertSQL = `INSERT INTO findings(id, workspace_id, host_id, snapshot_id, fingerprint, rule_id, category,
-	severity, severity_rank, status, title, description, evidence_json, kev, remediation, remediation_cmd,
+	severity, severity_rank, status, title, description, evidence_json, kev, reachability_json, remediation, remediation_cmd,
 	toxic_factors_json, cve_ids_json, port, service, first_seen_at, last_seen_at, resolved_at)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`
 
 const findingsUpdateSQL = `UPDATE findings SET snapshot_id = $1, rule_id = $2, category = $3, severity = $4,
 	severity_rank = $5, status = $6, title = $7, description = $8, evidence_json = $9, kev = $10,
-	remediation = $11, remediation_cmd = $12, toxic_factors_json = $13, cve_ids_json = $14, port = $15,
-	service = $16, first_seen_at = $17, last_seen_at = $18, resolved_at = $19
-	WHERE id = $20 AND workspace_id = $21 AND host_id = $22`
+	reachability_json = $11, remediation = $12, remediation_cmd = $13, toxic_factors_json = $14, cve_ids_json = $15,
+	port = $16, service = $17, first_seen_at = $18, last_seen_at = $19, resolved_at = $20
+	WHERE id = $21 AND workspace_id = $22 AND host_id = $23`
 
-func findingsInsertArgs(f models.Finding) []any {
+func findingsInsertArgs(f models.Finding) ([]any, error) {
+	evidence, err := findingsEncodeEvidence(f.Evidence)
+	if err != nil {
+		return nil, err
+	}
+	reachability, err := findingsEncodeReachability(f.Reachability)
+	if err != nil {
+		return nil, err
+	}
 	return []any{
 		f.ID, f.WorkspaceID, f.HostID, f.SnapshotID, f.Fingerprint, f.RuleID, string(f.Category),
 		string(f.Severity), models.SeverityRank(f.Severity), string(f.Status), f.Title, f.Description,
-		findingsEncodeAnyMap(f.Evidence), findingsMaterializedKEV(f.Category, f.KEV, f.Evidence),
+		evidence, findingsMaterializedKEV(f.Category, f.KEV, f.Evidence), reachability,
 		f.Remediation, f.RemediationCmd, encodeStrings(f.ToxicFactors), encodeStrings(f.CVEIDs),
 		f.Port, f.Service, f.FirstSeenAt, f.LastSeenAt, nullableTimeValue(f.ResolvedAt),
-	}
+	}, nil
 }
 
-func findingsUpdateArgs(f models.Finding) []any {
+func findingsUpdateArgs(f models.Finding) ([]any, error) {
+	evidence, err := findingsEncodeEvidence(f.Evidence)
+	if err != nil {
+		return nil, err
+	}
+	reachability, err := findingsEncodeReachability(f.Reachability)
+	if err != nil {
+		return nil, err
+	}
 	return []any{
 		f.SnapshotID, f.RuleID, string(f.Category), string(f.Severity), models.SeverityRank(f.Severity),
-		string(f.Status), f.Title, f.Description, findingsEncodeAnyMap(f.Evidence),
-		findingsMaterializedKEV(f.Category, f.KEV, f.Evidence), f.Remediation, f.RemediationCmd,
-		encodeStrings(f.ToxicFactors), encodeStrings(f.CVEIDs), f.Port, f.Service,
+		string(f.Status), f.Title, f.Description, evidence,
+		findingsMaterializedKEV(f.Category, f.KEV, f.Evidence), reachability,
+		f.Remediation, f.RemediationCmd, encodeStrings(f.ToxicFactors), encodeStrings(f.CVEIDs), f.Port, f.Service,
 		f.FirstSeenAt, f.LastSeenAt, nullableTimeValue(f.ResolvedAt), f.ID, f.WorkspaceID, f.HostID,
-	}
+	}, nil
 }
 
 func findingsSyncTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string, findings []models.Finding, now time.Time, resolveMissing bool) ([]models.Finding, []store.SignalNotification, error) {
@@ -891,13 +1010,16 @@ func findingsSyncTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string,
 		if f.CVEIDs == nil {
 			f.CVEIDs = []string{}
 		}
-		if f.Category == models.CategoryCVE && f.KEV && !findingsEvidenceBool(f.Evidence, "kev") {
-			cloned := make(map[string]any, len(f.Evidence)+1)
-			for k, v := range f.Evidence {
-				cloned[k] = v
+		if f.Category == models.CategoryCVE {
+			f.Evidence = findingsNormalizeCVEEvidenceEPSS(f.Evidence)
+			if f.KEV && !findingsEvidenceBool(f.Evidence, "kev") {
+				cloned := make(map[string]any, len(f.Evidence)+1)
+				for k, v := range f.Evidence {
+					cloned[k] = v
+				}
+				cloned["kev"] = true
+				f.Evidence = cloned
 			}
-			cloned["kev"] = true
-			f.Evidence = cloned
 		}
 
 		ex, existed := existing[f.Fingerprint]
@@ -931,11 +1053,19 @@ func findingsSyncTx(ctx context.Context, tx *sql.Tx, workspaceID, hostID string,
 		}
 
 		if existed {
-			if _, err := tx.ExecContext(ctx, findingsUpdateSQL, findingsUpdateArgs(f)...); err != nil {
+			args, err := findingsUpdateArgs(f)
+			if err != nil {
+				return nil, nil, err
+			}
+			if _, err := tx.ExecContext(ctx, findingsUpdateSQL, args...); err != nil {
 				return nil, nil, SanitizeError(err)
 			}
 		} else {
-			if _, err := tx.ExecContext(ctx, findingsInsertSQL, findingsInsertArgs(f)...); err != nil {
+			args, err := findingsInsertArgs(f)
+			if err != nil {
+				return nil, nil, err
+			}
+			if _, err := tx.ExecContext(ctx, findingsInsertSQL, args...); err != nil {
 				return nil, nil, mapConflict(err)
 			}
 		}
@@ -1044,7 +1174,7 @@ func (s *PostgresStore) UpsertFindings(ctx context.Context, workspaceID, hostID 
 
 func loadHostFindingsTx(ctx context.Context, q querier, workspaceID, hostID string) ([]models.Finding, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT category, severity, evidence_json, kev FROM findings
+		`SELECT category, severity, evidence_json, reachability_json, kev FROM findings
 		 WHERE workspace_id = $1 AND host_id = $2 AND status = 'open'`, workspaceID, hostID)
 	if err != nil {
 		return nil, SanitizeError(err)
@@ -1052,17 +1182,22 @@ func loadHostFindingsTx(ctx context.Context, q querier, workspaceID, hostID stri
 	defer rows.Close()
 	out := []models.Finding{}
 	for rows.Next() {
-		var category, severity, evidence string
+		var category, severity, evidence, reachability string
 		var kev bool
-		if err := rows.Scan(&category, &severity, &evidence, &kev); err != nil {
+		if err := rows.Scan(&category, &severity, &evidence, &reachability, &kev); err != nil {
 			return nil, SanitizeError(err)
 		}
+		ev := findingsDecodeAnyMap(evidence)
+		// Numeric 1 sets the materialized KEV flag but is malformed evidence for scoring.
+		_, hasKEV := ev["kev"]
+		effectiveKEV := kev && (!hasKEV || findingsEvidenceBool(ev, "kev"))
 		out = append(out, models.Finding{
-			Status:   models.FindingStatusOpen,
-			Category: models.FindingCategory(category),
-			Severity: models.Severity(severity),
-			Evidence: findingsDecodeAnyMap(evidence),
-			KEV:      kev,
+			Status:       models.FindingStatusOpen,
+			Category:     models.FindingCategory(category),
+			Severity:     models.Severity(severity),
+			Evidence:     ev,
+			Reachability: findingsDecodeReachability(reachability),
+			KEV:          effectiveKEV,
 		})
 	}
 	return out, SanitizeError(rows.Err())

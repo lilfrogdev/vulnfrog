@@ -14,7 +14,7 @@ import (
 )
 
 func TestCloudPostureDDL(t *testing.T) {
-	if schemaVersion != 34 {
+	if schemaVersion != 35 {
 		t.Fatalf("unexpected schema version %d", schemaVersion)
 	}
 	for _, clause := range []string{
@@ -65,7 +65,9 @@ func TestCloudPostureBoundsBeforeSQL(t *testing.T) {
 
 func TestCloudPosturePostgresUpgradeAndConcurrentRetention(t *testing.T) {
 	ctx, pg := t.Context(), testPostgres(t)
-	_, err := pg.db.ExecContext(ctx, `DROP TABLE cloud_assets, cloud_posture_snapshots; DELETE FROM schema_migrations WHERE version=34`)
+	_, err := pg.db.ExecContext(ctx, `DROP TABLE cloud_assets, cloud_posture_snapshots;
+		ALTER TABLE findings DROP COLUMN IF EXISTS reachability_json;
+		DELETE FROM schema_migrations WHERE version>=34`)
 	mustNoErr(t, err)
 	ws, at := models.DefaultWorkspaceID, time.Unix(1700000000, 0).UTC()
 	mustNoErr(t, pg.UpsertHost(ctx, models.Host{ID: "host", WorkspaceID: ws, Hostname: "host", CreatedAt: at}))

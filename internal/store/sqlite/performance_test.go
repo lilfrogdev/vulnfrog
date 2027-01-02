@@ -3,9 +3,11 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -152,6 +154,25 @@ func TestSQLiteQueryPlansV27(t *testing.T) {
 	}
 }
 
+func checkHostPosture(t *testing.T, s *SQLiteStore, host string, want []models.Finding) {
+	t.Helper()
+	got, err := loadHostFindingsTx(t.Context(), s.reader(), models.DefaultWorkspaceID, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if analyzer.CountOpenFindings(got) != analyzer.CountOpenFindings(want) {
+		t.Fatalf("posture counts: got %v want %v", analyzer.CountOpenFindings(got), analyzer.CountOpenFindings(want))
+	}
+	// Some tiers round to the same penalty for one critical finding.
+	for _, n := range []int{1, 5} {
+		score := analyzer.ComputePostureScore(slices.Repeat(got, n))
+		expected := analyzer.ComputePostureScore(slices.Repeat(want, n))
+		if score != expected {
+			t.Fatalf("score for %d copies = %d, want %d; aggregate=%+v findings=%+v", n, score, expected, got, want)
+		}
+	}
+}
+
 func TestHostPostureAggregateMatchesAnalyzer(t *testing.T) {
 	t.Parallel()
 	s := newTestStore(t)
@@ -159,7 +180,29 @@ func TestHostPostureAggregateMatchesAnalyzer(t *testing.T) {
 	const host = "posture"
 	mustHost(t, s, ws, host, host)
 	now := time.Now().UTC()
-	for i, ev := range []map[string]any{
+	check := func(ev map[string]any, decision *models.ReachabilityDecision, kev bool) {
+		t.Helper()
+		f := testFinding("cve", models.CategoryCVE, models.SeverityCritical, "rule")
+		f.Evidence, f.Reachability, f.KEV = ev, decision, kev
+		persisted, err := s.ReplaceHostFindings(t.Context(), ws, host, []models.Finding{f}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkHostPosture(t, s, host, persisted)
+	}
+	dormant := &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}
+	for _, decision := range []*models.ReachabilityDecision{
+		nil, {State: models.Reachable, Coverage: models.ReachabilityCoverageComplete},
+		{State: models.Unknown, Coverage: models.ReachabilityCoverageComplete},
+		{State: models.NotObserved, Coverage: models.ReachabilityCoveragePartial},
+		{State: models.NotObserved, Coverage: models.ReachabilityCoverageUnavailable}, dormant,
+	} {
+		check(nil, decision, false)
+		check(map[string]any{"package": "lib"}, decision, false)
+	}
+	check(map[string]any{"package": "lib"}, dormant, true)
+	check(map[string]any{"kev": 1, "package": "lib"}, dormant, true)
+	for _, ev := range []map[string]any{
 		nil, {"exposed": true}, {"exposed": "\tON\n"}, {"exposed": " yEs "}, {"exposed": "1"}, {"exposed": 1, "fix_available": false},
 		{"exposed": false, "package": "lib"}, {"exposed": "no", "package": "lib"}, {"exposed": []any{true}, "package": "lib"},
 		{"kev": true, "package": "lib"}, {"kev": "\u2003TRue\n", "package": "lib"}, {"kev": "on", "package": "lib"},
@@ -171,32 +214,188 @@ func TestHostPostureAggregateMatchesAnalyzer(t *testing.T) {
 		{"fix_available": "false"}, {"fix_available": 0}, {"fix_available": "true", "package": "lib"},
 		{"package": "\u00a0 "}, {"package": 1}, {"package": "lib", "fixed_version": 1}, {"package": "lib", "fixed_version": " \t"},
 		{"package": "lib", "fixed_version": "2"}, {"package": "lib", "fixed_version": nil}, {"package": "lib", "fix_available": nil},
+		{"running": true}, {"running": "falſe"}, {"running": 1}, {"running": []any{}}, {"exposed": "falſe"},
+		{"kev": "falſe", "package": "lib"}, {"kev": []any{false}, "package": "lib"},
+		{"epss_score": "-0.0"}, {"epss_score": "-1e-400"}, {"epss_score": "0.05"}, {"epss_score": "bad"},
+		{"epss_score": 0.0}, {"epss_score": -0.02}, {"epss_score": json.Number("0.5"), "package": "lib"},
+		{"epss_score": json.Number("0.05"), "package": "lib"}, {"epss_score": json.Number("-0.0"), "package": "lib"},
+		{"epss_score": json.Number("-1e-400"), "package": "lib"}, {"epss_score": json.Number("1e400"), "package": "lib"},
+		{"epss_score": json.Number(""), "package": "lib"},
+		{"epss_score": int32(1), "package": "lib"}, {"epss_score": uint(1), "package": "lib"},
+		{"fix_available": true, "fixed_version": "2"},
 	} {
-		f := testFinding("cve", models.CategoryCVE, models.SeverityCritical, "rule")
-		f.Evidence = ev
-		persisted, err := s.ReplaceHostFindings(t.Context(), ws, host, []models.Finding{f}, now)
-		if err != nil {
-			t.Fatal(err)
+		check(ev, dormant, false)
+	}
+	for _, key := range []string{"exposed", "running", "kev", "fix_available", "epss_score", "fix_status", "fixed_version", "exposure_linkage", "package"} {
+		ev := map[string]any{"package": "lib"}
+		ev[key] = nil
+		check(ev, dormant, false)
+	}
+	for _, override := range []map[string]any{
+		nil, {"exposure_linkage": " \tLoAdEd_LiBrArY\u2003"}, {"exposure_linkage": "listening"}, {"exposure_linkage": 1},
+		{"exposure_linkage": nil}, {"exposed": "yes"}, {"kev": true}, {"kev": 1}, {"kev": nil},
+		{"epss_score": 0.1}, {"epss_score": 0.09999}, {"epss_score": "0.5"}, {"epss_score": "0.05"},
+		{"fix_available": true}, {"fix_available": "false"}, {"fixed_version": "2"}, {"fixed_version": nil},
+		{"fix_status": " unknown "}, {"fix_status": "unKnown"}, {"fix_status": 1}, {"fix_status": nil},
+	} {
+		ev := map[string]any{"exposed": true, "exposure_linkage": analyzer.ExposureLinkageLoadedLibrary, "fix_available": false}
+		for k, v := range override {
+			ev[k] = v
 		}
-		got, err := loadHostFindingsTx(t.Context(), s.reader(), ws, host)
-		if err != nil || analyzer.CountOpenFindings(got) != analyzer.CountOpenFindings(persisted) || analyzer.ComputePostureScoreForSnapshot(got, nil) != analyzer.ComputePostureScore(persisted) {
-			t.Fatalf("case %d evidence %v got score %d want %d, err = %v", i, ev, analyzer.ComputePostureScore(got), analyzer.ComputePostureScore(persisted), err)
-		}
+		check(ev, dormant, false)
 	}
 	var input []models.Finding
 	for i, category := range []models.FindingCategory{models.CategoryToxicCombo, models.CategoryRuntime, models.CategoryCVE, models.CategoryCompliance, models.CategoryLogs, models.CategoryCVE, models.CategoryCVE} {
 		input = append(input, testFinding(fmt.Sprint(i), category, models.SeverityHigh, "r"))
 	}
+	input[2].Evidence = map[string]any{"exposed": "yes"}
+	input[5].Evidence = map[string]any{"running": "falſe", "fix_available": false}
+	input[5].Reachability = dormant
 	persisted, err := s.ReplaceHostFindings(t.Context(), ws, host, input, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	markFindingStatus(t, s, ws, "1", models.FindingStatusSuppressed)
 	persisted[1].Status = models.FindingStatusSuppressed
-	got, err := loadHostFindingsTx(t.Context(), s.reader(), ws, host)
-	if err != nil || analyzer.CountOpenFindings(got) != analyzer.CountOpenFindings(persisted) || analyzer.ComputePostureScore(got) != analyzer.ComputePostureScore(persisted) {
-		t.Fatalf("mixed categories = %v, err = %v", got, err)
+	checkHostPosture(t, s, host, persisted)
+}
+
+func TestHostPostureFallbackMatchesHydratedFindings(t *testing.T) {
+	t.Parallel()
+	s, ctx := newTestStore(t), t.Context()
+	const ws, host = models.DefaultWorkspaceID, "fallback"
+	mustHost(t, s, ws, host, host)
+	f := testFinding("fp", models.CategoryCVE, models.SeverityCritical, "rule")
+	f.ID = "f"
+	upsertFindings(t, s, ws, host, time.Now().UTC(), f)
+	const dormant = `{"state":"not_observed","coverage":"complete"}`
+	check := func(evidence, reachability string, kev int, wantKEV bool, wantFallback bool) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, `UPDATE findings SET evidence_json=?, reachability_json=?, kev=? WHERE id='f'`, evidence, reachability, kev); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := classifyOpenCVE([]byte(evidence), []byte(reachability), kev); ok == wantFallback {
+			t.Fatalf("evidence=%q reachability=%q fast-path=%v, want fallback=%v", evidence, reachability, ok, wantFallback)
+		}
+		got, err := s.GetFinding(ctx, ws, f.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got.KEV = wantKEV
+		checkHostPosture(t, s, host, []models.Finding{*got})
 	}
+	for _, ev := range []string{
+		"invalid", "null", "[]", `{"exposed":true,"exposed":false}`, `{"exposed\u0000suffix":true}`, `{"\u0065xposed":true}`,
+		`{"fix_available":false,"epss_score":-0.0}`, `{"exposed":true,"other":1e400}`,
+		`{"epss_score":-1e-400}`, `{"epss_score":1e400}`, `{"fix_available":null}`,
+	} {
+		check(ev, dormant, 0, false, true)
+	}
+	check(`{"package":"lib"}`, dormant, 1, true, true)
+	check(`{"package":"lib","kev":1}`, dormant, 1, false, true)
+	for _, reach := range []string{
+		"invalid", "null", "[]",
+	} {
+		check("{}", reach, 0, false, false)
+	}
+	for _, reach := range []string{
+		`{"State":"not_observed","coverage":"complete"}`,
+		`{"state":"reachable","state":"not_observed","coverage":"complete"}`,
+		`{"state":"not_observed","coverage":"complete","Coverage":"partial"}`,
+		`{"state":"not_observed","coverage":"complete","extra":1}`,
+	} {
+		check("{}", reach, 0, false, true)
+	}
+	for _, field := range []string{
+		`"observed_at":"bad"`, `"observed_at":"2026-02-30T12:00:00Z"`, `"observed_at":"2026-01-01TbadZ"`,
+		`"observed_at":"2026-01-01T12:00:00.12xZ"`, `"observed_at":"2026-01-01T12:00:00\u005a"`,
+		`"highest_stage":123`, `"verdict_version":{}`, `"reasons":["valid",1]`, `"evidence_hashes":[{}]`, `"reasons":false`,
+	} {
+		check("{}", `{"state":"not_observed","coverage":"complete",`+field+`}`, 0, false, true)
+	}
+	check("{}", `{"state":"not_observed","coverage":"complete","observed_at":"2026-01-01T12:00:00+02:00"}`, 0, false, false)
+}
+
+func TestHostPostureSQLBucketsAndStoredScore(t *testing.T) {
+	t.Parallel()
+	s, ctx := newTestStore(t), t.Context()
+	const ws, host = models.DefaultWorkspaceID, "tiers"
+	mustHost(t, s, ws, host, host)
+	h, err := s.GetHost(ctx, ws, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	dormant := &models.ReachabilityDecision{
+		State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete,
+		HighestStage: models.ReachabilityStagePresent, Reasons: []string{"inventory"}, EvidenceHashes: []string{"hash"},
+		ObservedAt: now, VerdictVersion: models.ReachabilityVerdictVersion,
+	}
+	var input []models.Finding
+	for bucket, example := range []models.Finding{
+		{Evidence: map[string]any{"fix_available": true, "epss_score": 0.0}},
+		{Evidence: map[string]any{"exposed": true, "kev": true}},
+		{Evidence: map[string]any{"exposed": true, "fix_available": false, "exposure_linkage": " LOADED_LIBRARY ", "epss_score": 0.05}},
+		{Evidence: map[string]any{"package": "lib", "running": true}, Reachability: dormant},
+		{Evidence: map[string]any{"fixed_version": "2"}, Reachability: dormant},
+		{Evidence: map[string]any{"fix_available": false, "fixed_version": ""}, Reachability: dormant},
+	} {
+		for i := 0; i <= bucket; i++ {
+			f := testFinding(fmt.Sprintf("%d-%d", bucket, i), models.CategoryCVE, models.SeverityCritical, "rule")
+			f.Evidence, f.Reachability = example.Evidence, example.Reachability
+			input = append(input, f)
+		}
+	}
+	persisted, committed, err := s.CommitHostAnalysisIfRevision(ctx, ws, host, h.Revision, input, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := analyzer.ComputePostureScore(persisted)
+	if committed.PostureScore != want {
+		t.Fatalf("committed score = %d, want %d", committed.PostureScore, want)
+	}
+	checkStored := func() {
+		t.Helper()
+		got, err := s.GetHost(ctx, ws, host)
+		if err != nil || got.PostureScore != want || got.FindingCounts != analyzer.CountOpenFindings(persisted) {
+			t.Fatalf("stored host = %+v, err=%v, want score %d", got, err, want)
+		}
+	}
+	checkStored()
+	rows, err := s.reader().QueryContext(ctx, hostPostureFindingsSQL, ws, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	counts := [6]int{}
+	for rows.Next() {
+		var cat, sev string
+		var evRaw, reachRaw []byte
+		var kev int
+		if err := rows.Scan(&cat, &sev, &evRaw, &reachRaw, &kev); err != nil {
+			t.Fatal(err)
+		}
+		bucket, ok := classifyOpenCVE(evRaw, reachRaw, kev)
+		if !ok {
+			t.Fatalf("unexpected fallback for clean finding evidence=%s reachability=%s", evRaw, reachRaw)
+		}
+		counts[bucket]++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for b, n := range counts {
+		if n != b+1 {
+			t.Fatalf("bucket %d count = %d, want %d", b, n, b+1)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE hosts SET posture_score=0, finding_counts_json='{}' WHERE id=?`, host); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RefreshHostPosture(ctx, ws, host); err != nil {
+		t.Fatal(err)
+	}
+	checkStored()
 }
 
 func TestRiskAcceptanceCacheLifecycle(t *testing.T) {
@@ -607,6 +806,35 @@ func BenchmarkSyncHostFindings(b *testing.B) {
 	s, findings := benchmarkFindings(b, 1000)
 	for b.Loop() {
 		if _, err := s.ReplaceHostFindings(b.Context(), models.DefaultWorkspaceID, "bench", findings, time.Now()); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLoadHostFindingsPosture(b *testing.B) {
+	s, findings := benchmarkFindings(b, 1000)
+	dormant := &models.ReachabilityDecision{
+		State: models.NotObserved, HighestStage: models.ReachabilityStagePresent,
+		Coverage: models.ReachabilityCoverageComplete, Reasons: []string{"packages_authoritative", "not_observed"},
+		EvidenceHashes: []string{"sha256:abcdef0123456789"}, ObservedAt: time.Now().UTC(),
+		VerdictVersion: models.ReachabilityVerdictVersion,
+	}
+	for i := range findings {
+		findings[i].Evidence = map[string]any{
+			"package": findings[i].Title, "version": "3.0.13-1", "fixed_version": "3.0.15-1",
+			"ecosystem": "Debian:12", "cve_id": "CVE-2025-12345", "source": "osv",
+			"exposed": false, "running": false, "kev": false, "epss_score": 0.0123,
+			"fix_available": i%2 == 0, "fix_status": "fixed", "exposure_linkage": "none",
+		}
+		findings[i].Reachability = dormant
+	}
+	if _, err := s.ReplaceHostFindings(b.Context(), models.DefaultWorkspaceID, "bench", findings, time.Now()); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := loadHostFindingsTx(b.Context(), s.reader(), models.DefaultWorkspaceID, "bench"); err != nil {
 			b.Fatal(err)
 		}
 	}

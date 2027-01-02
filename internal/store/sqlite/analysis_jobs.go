@@ -1,12 +1,15 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -835,30 +838,490 @@ func (s *SQLiteStore) commitHostAnalysisWithEvidence(ctx context.Context, worksp
 	return persisted, &current, nil
 }
 
-var postureEvidence = [...]map[string]any{
-	nil,
-	{"exposed": true},
-	{"fix_available": false},
+var postureBuckets = [...]models.Finding{
+	{},
+	{Evidence: map[string]any{"exposed": true}},
+	{Evidence: map[string]any{"exposed": true, "exposure_linkage": analyzer.ExposureLinkageLoadedLibrary, "fix_available": false}},
+	{Evidence: map[string]any{"fix_available": false}},
+	{Reachability: &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}},
+	{Evidence: map[string]any{"fix_available": false}, Reachability: &models.ReachabilityDecision{State: models.NotObserved, Coverage: models.ReachabilityCoverageComplete}},
 }
 
-// Preserve JSON types: analyzer accepts boolean and text flags, but only numeric EPSS.
+var (
+	notObservedBytes = []byte(models.NotObserved)
+	completeBytes    = []byte(models.ReachabilityCoverageComplete)
+)
+
 const hostPostureFindingsSQL = `SELECT category, severity,
-	CASE
-		WHEN category <> 'cve' OR NOT json_valid(evidence_json) THEN 0
-		WHEN json_type(evidence_json, '$.exposed') = 'true' OR
-			(json_type(evidence_json, '$.exposed') = 'text' AND
-			 lower(trim(json_extract(evidence_json, '$.exposed'), ` + evidenceSpaceSQL + `)) IN ('yes','true','on','1')) THEN 1
-		WHEN kev = 1 AND json_type(evidence_json, '$.kev') IN ('true','text') THEN 0
-		WHEN json_type(evidence_json, '$.epss_score') IN ('integer','real') AND json_extract(evidence_json, '$.epss_score') >= 0.1 THEN 0
-		WHEN lower(replace(trim(json_extract(evidence_json, '$.fix_status'), ` + evidenceSpaceSQL + `), 'K', 'k')) = 'unknown' THEN 0
-		WHEN json_type(evidence_json, '$.fix_available') = 'true' THEN 0
-		WHEN json_type(evidence_json, '$.fix_available') = 'false' THEN 2
-		WHEN json_type(evidence_json, '$.package') = 'text' AND trim(json_extract(evidence_json, '$.package'), ` + evidenceSpaceSQL + `) <> ''
-			AND (json_type(evidence_json, '$.fixed_version') IS NOT 'text' OR trim(json_extract(evidence_json, '$.fixed_version'), ` + evidenceSpaceSQL + `) = '') THEN 2
-		ELSE 0
-	END AS bucket, COUNT(*)
-	FROM findings WHERE workspace_id = ? AND host_id = ? AND status = 'open'
-	GROUP BY category, severity, bucket`
+	CASE WHEN category = 'cve' THEN evidence_json ELSE '' END,
+	CASE WHEN category = 'cve' THEN reachability_json ELSE '' END,
+	CASE WHEN category = 'cve' THEN kev ELSE 0 END
+FROM findings WHERE workspace_id = ? AND host_id = ? AND status = 'open'`
+
+const (
+	postureBitExposed uint16 = 1 << iota
+	postureBitRunning
+	postureBitKEV
+	postureBitFixAvail
+	postureBitEPSS
+	postureBitFixStatus
+	postureBitFixedVer
+	postureBitLinkage
+	postureBitPkg
+)
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanPlainJSONString(b []byte, i int) ([]byte, int, bool) {
+	if i >= len(b) || b[i] != '"' {
+		return nil, i, false
+	}
+	start := i + 1
+	for j := start; j < len(b); j++ {
+		if b[j] == '\\' {
+			return nil, j, false
+		}
+		if b[j] == '"' {
+			return b[start:j], j + 1, true
+		}
+	}
+	return nil, len(b), false
+}
+
+func scanJSONBool(b []byte, i int) (bool, int, bool) {
+	if i+4 <= len(b) && b[i] == 't' && b[i+1] == 'r' && b[i+2] == 'u' && b[i+3] == 'e' {
+		return true, i + 4, true
+	}
+	if i+5 <= len(b) && b[i] == 'f' && b[i+1] == 'a' && b[i+2] == 'l' && b[i+3] == 's' && b[i+4] == 'e' {
+		return false, i + 5, true
+	}
+	return false, i, false
+}
+
+func scanJSONNull(b []byte, i int) (int, bool) {
+	if i+4 <= len(b) && b[i] == 'n' && b[i+1] == 'u' && b[i+2] == 'l' && b[i+3] == 'l' {
+		return i + 4, true
+	}
+	return i, false
+}
+
+func scanJSONNumberEnd(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '+', '.', 'e', 'E':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanPlainJSONStringArray(b []byte, i int) (int, bool) {
+	if next, ok := scanJSONNull(b, i); ok {
+		return next, true
+	}
+	if i >= len(b) || b[i] != '[' {
+		return i, false
+	}
+	i = skipJSONWS(b, i+1)
+	if i < len(b) && b[i] == ']' {
+		return i + 1, true
+	}
+	for {
+		var ok bool
+		if _, i, ok = scanPlainJSONString(b, i); !ok {
+			return i, false
+		}
+		i = skipJSONWS(b, i)
+		if i >= len(b) {
+			return i, false
+		}
+		if b[i] == ']' {
+			return i + 1, true
+		}
+		if b[i] != ',' {
+			return i, false
+		}
+		i = skipJSONWS(b, i+1)
+	}
+}
+
+func skipJSONValue(b []byte, i int, depth int) (int, bool) {
+	if depth > 32 || i >= len(b) {
+		return i, false
+	}
+	switch b[i] {
+	case '"':
+		i++
+		for i < len(b) {
+			if b[i] == '\\' {
+				i += 2
+				continue
+			}
+			if b[i] == '"' {
+				return i + 1, true
+			}
+			i++
+		}
+		return i, false
+	case '{':
+		i = skipJSONWS(b, i+1)
+		if i < len(b) && b[i] == '}' {
+			return i + 1, true
+		}
+		for {
+			var ok bool
+			if i, ok = skipJSONValue(b, i, depth+1); !ok {
+				return i, false
+			}
+			i = skipJSONWS(b, i)
+			if i >= len(b) || b[i] != ':' {
+				return i, false
+			}
+			i = skipJSONWS(b, i+1)
+			if i, ok = skipJSONValue(b, i, depth+1); !ok {
+				return i, false
+			}
+			i = skipJSONWS(b, i)
+			if i >= len(b) {
+				return i, false
+			}
+			if b[i] == '}' {
+				return i + 1, true
+			}
+			if b[i] != ',' {
+				return i, false
+			}
+			i = skipJSONWS(b, i+1)
+		}
+	case '[':
+		i = skipJSONWS(b, i+1)
+		if i < len(b) && b[i] == ']' {
+			return i + 1, true
+		}
+		for {
+			var ok bool
+			if i, ok = skipJSONValue(b, i, depth+1); !ok {
+				return i, false
+			}
+			i = skipJSONWS(b, i)
+			if i >= len(b) {
+				return i, false
+			}
+			if b[i] == ']' {
+				return i + 1, true
+			}
+			if b[i] != ',' {
+				return i, false
+			}
+			i = skipJSONWS(b, i+1)
+		}
+	case 't':
+		return i + 4, i+4 <= len(b)
+	case 'f':
+		return i + 5, i+5 <= len(b)
+	case 'n':
+		return i + 4, i+4 <= len(b)
+	default:
+		end := scanJSONNumberEnd(b, i)
+		if end == i {
+			return i, false
+		}
+		num := b[i:end]
+		if len(num) > 300 || bytes.IndexByte(num, 'e') >= 0 || bytes.IndexByte(num, 'E') >= 0 {
+			if _, err := strconv.ParseFloat(string(num), 64); err != nil {
+				return end, false
+			}
+		}
+		return end, true
+	}
+}
+
+func parseReachabilityDormant(raw []byte) (bool, bool) {
+	if len(raw) == 0 {
+		return false, true
+	}
+	if !bytes.Contains(raw, notObservedBytes) && bytes.IndexByte(raw, '\\') < 0 {
+		return false, true
+	}
+	if !json.Valid(raw) {
+		return false, false
+	}
+	i := skipJSONWS(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return false, false
+	}
+	i = skipJSONWS(raw, i+1)
+	if i < len(raw) && raw[i] == '}' {
+		return false, true
+	}
+	var seen uint8
+	var isNotObserved, isComplete bool
+	for {
+		key, next, ok := scanPlainJSONString(raw, i)
+		if !ok {
+			return false, false
+		}
+		i = skipJSONWS(raw, next)
+		if i >= len(raw) || raw[i] != ':' {
+			return false, false
+		}
+		i = skipJSONWS(raw, i+1)
+		switch string(key) {
+		case "state":
+			if seen&1 != 0 {
+				return false, false
+			}
+			seen |= 1
+			val, next, ok := scanPlainJSONString(raw, i)
+			if !ok {
+				return false, false
+			}
+			isNotObserved = bytes.Equal(val, notObservedBytes)
+			i = next
+		case "coverage":
+			if seen&2 != 0 {
+				return false, false
+			}
+			seen |= 2
+			val, next, ok := scanPlainJSONString(raw, i)
+			if !ok {
+				return false, false
+			}
+			isComplete = bytes.Equal(val, completeBytes)
+			i = next
+		case "highest_stage":
+			if seen&4 != 0 {
+				return false, false
+			}
+			seen |= 4
+			if _, i, ok = scanPlainJSONString(raw, i); !ok {
+				return false, false
+			}
+		case "verdict_version":
+			if seen&8 != 0 {
+				return false, false
+			}
+			seen |= 8
+			if _, i, ok = scanPlainJSONString(raw, i); !ok {
+				return false, false
+			}
+		case "reasons":
+			if seen&16 != 0 {
+				return false, false
+			}
+			seen |= 16
+			if i, ok = scanPlainJSONStringArray(raw, i); !ok {
+				return false, false
+			}
+		case "evidence_hashes":
+			if seen&32 != 0 {
+				return false, false
+			}
+			seen |= 32
+			if i, ok = scanPlainJSONStringArray(raw, i); !ok {
+				return false, false
+			}
+		case "observed_at":
+			if seen&64 != 0 {
+				return false, false
+			}
+			seen |= 64
+			if next, ok := scanJSONNull(raw, i); ok {
+				i = next
+			} else {
+				start := i
+				_, next, ok := scanPlainJSONString(raw, i)
+				if !ok {
+					return false, false
+				}
+				var ts time.Time
+				if err := ts.UnmarshalJSON(raw[start:next]); err != nil {
+					return false, false
+				}
+				i = next
+			}
+		default:
+			return false, false
+		}
+		i = skipJSONWS(raw, i)
+		if i >= len(raw) {
+			return false, false
+		}
+		if raw[i] == '}' {
+			return isNotObserved && isComplete, true
+		}
+		if raw[i] != ',' {
+			return false, false
+		}
+		i = skipJSONWS(raw, i+1)
+	}
+}
+
+// Classify clean CVE JSON in one scan; bail to full Go decode on ambiguous or malformed inputs.
+func classifyOpenCVE(evRaw, reachRaw []byte, kev int) (uint8, bool) {
+	if !json.Valid(evRaw) {
+		return 0, false
+	}
+	i := skipJSONWS(evRaw, 0)
+	if i >= len(evRaw) || evRaw[i] != '{' {
+		return 0, false
+	}
+	i = skipJSONWS(evRaw, i+1)
+	var seen uint16
+	var exposed, running, kevFlag, fixAvail bool
+	var epss float64
+	var fixStatus, fixedVer, linkage, pkg []byte
+	if i < len(evRaw) && evRaw[i] != '}' {
+		for {
+			key, next, ok := scanPlainJSONString(evRaw, i)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONWS(evRaw, next)
+			if i >= len(evRaw) || evRaw[i] != ':' {
+				return 0, false
+			}
+			i = skipJSONWS(evRaw, i+1)
+			switch string(key) {
+			case "exposed":
+				if seen&postureBitExposed != 0 {
+					return 0, false
+				}
+				seen |= postureBitExposed
+				if exposed, i, ok = scanJSONBool(evRaw, i); !ok {
+					return 0, false
+				}
+			case "running":
+				if seen&postureBitRunning != 0 {
+					return 0, false
+				}
+				seen |= postureBitRunning
+				if running, i, ok = scanJSONBool(evRaw, i); !ok {
+					return 0, false
+				}
+			case "kev":
+				if seen&postureBitKEV != 0 {
+					return 0, false
+				}
+				seen |= postureBitKEV
+				if kevFlag, i, ok = scanJSONBool(evRaw, i); !ok {
+					return 0, false
+				}
+			case "fix_available":
+				if seen&postureBitFixAvail != 0 {
+					return 0, false
+				}
+				seen |= postureBitFixAvail
+				if fixAvail, i, ok = scanJSONBool(evRaw, i); !ok {
+					return 0, false
+				}
+			case "epss_score":
+				if seen&postureBitEPSS != 0 || i >= len(evRaw) || evRaw[i] < '0' || evRaw[i] > '9' {
+					return 0, false
+				}
+				seen |= postureBitEPSS
+				end := scanJSONNumberEnd(evRaw, i)
+				v, err := strconv.ParseFloat(string(evRaw[i:end]), 64)
+				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || math.Signbit(v) || v < 0 {
+					return 0, false
+				}
+				epss, i = v, end
+			case "fix_status":
+				if seen&postureBitFixStatus != 0 {
+					return 0, false
+				}
+				seen |= postureBitFixStatus
+				if fixStatus, i, ok = scanPlainJSONString(evRaw, i); !ok {
+					return 0, false
+				}
+			case "fixed_version":
+				if seen&postureBitFixedVer != 0 {
+					return 0, false
+				}
+				seen |= postureBitFixedVer
+				if fixedVer, i, ok = scanPlainJSONString(evRaw, i); !ok {
+					return 0, false
+				}
+			case "exposure_linkage":
+				if seen&postureBitLinkage != 0 {
+					return 0, false
+				}
+				seen |= postureBitLinkage
+				if linkage, i, ok = scanPlainJSONString(evRaw, i); !ok {
+					return 0, false
+				}
+			case "package":
+				if seen&postureBitPkg != 0 {
+					return 0, false
+				}
+				seen |= postureBitPkg
+				if pkg, i, ok = scanPlainJSONString(evRaw, i); !ok {
+					return 0, false
+				}
+			default:
+				if i, ok = skipJSONValue(evRaw, i, 0); !ok {
+					return 0, false
+				}
+			}
+			i = skipJSONWS(evRaw, i)
+			if i >= len(evRaw) {
+				return 0, false
+			}
+			if evRaw[i] == '}' {
+				break
+			}
+			if evRaw[i] != ',' {
+				return 0, false
+			}
+			i = skipJSONWS(evRaw, i+1)
+		}
+	}
+	if kev == 1 && !kevFlag {
+		return 0, false
+	}
+	dormant, ok := parseReachabilityDormant(reachRaw)
+	if !ok {
+		return 0, false
+	}
+	highRisk := kevFlag || ((seen&postureBitEPSS) != 0 && epss >= 0.1)
+	unknownFix := (seen&postureBitFixStatus) != 0 && strings.EqualFold(string(bytes.TrimSpace(fixStatus)), "unknown")
+	hasFixedVer := (seen&postureBitFixedVer) != 0 && len(bytes.TrimSpace(fixedVer)) > 0
+	loadedLib := (seen&postureBitLinkage) != 0 && strings.EqualFold(string(bytes.TrimSpace(linkage)), analyzer.ExposureLinkageLoadedLibrary)
+	fixFalse := (seen&postureBitFixAvail) != 0 && !fixAvail
+	fixTrue := (seen&postureBitFixAvail) != 0 && fixAvail
+	unfixable := fixFalse || (!fixTrue && len(bytes.TrimSpace(pkg)) > 0 && !hasFixedVer)
+	if exposed {
+		if loadedLib && !highRisk && !unknownFix && !hasFixedVer && fixFalse {
+			return 2, true
+		}
+		return 1, true
+	}
+	if highRisk || unknownFix {
+		return 0, true
+	}
+	if dormant && !running && !(fixFalse && hasFixedVer) {
+		if unfixable {
+			return 5, true
+		}
+		return 4, true
+	}
+	if unfixable {
+		return 3, true
+	}
+	return 0, true
+}
 
 func loadHostFindingsTx(ctx context.Context, tx sqlExecutor, workspaceID, hostID string) ([]models.Finding, error) {
 	rows, err := tx.QueryContext(ctx, hostPostureFindingsSQL, workspaceID, hostID)
@@ -866,31 +1329,60 @@ func loadHostFindingsTx(ctx context.Context, tx sqlExecutor, workspaceID, hostID
 		return nil, err
 	}
 	defer rows.Close()
-	type postureBucket struct {
-		finding models.Finding
-		count   int
+	type postureGroupKey struct {
+		category models.FindingCategory
+		severity models.Severity
+		bucket   uint8
 	}
-	var buckets []postureBucket
+	groups := make(map[postureGroupKey]int, 16)
+	var fallbacks []models.Finding
 	total := 0
+	var cat models.FindingCategory
+	var sev models.Severity
+	var evidence, reachability []byte
+	var kev int
 	for rows.Next() {
-		f := models.Finding{Status: models.FindingStatusOpen}
-		var bucket, count int
-		if err := rows.Scan(&f.Category, &f.Severity, &bucket, &count); err != nil {
+		if err := rows.Scan(&cat, &sev, &evidence, &reachability, &kev); err != nil {
 			return nil, err
 		}
-		f.Evidence = postureEvidence[bucket]
-		buckets = append(buckets, postureBucket{f, count})
-		total += count
+		total++
+		if cat != models.CategoryCVE {
+			groups[postureGroupKey{category: cat, severity: sev, bucket: 0}]++
+			continue
+		}
+		if bucket, ok := classifyOpenCVE(evidence, reachability, kev); ok {
+			groups[postureGroupKey{category: cat, severity: sev, bucket: bucket}]++
+			continue
+		}
+		ev := decodeAnyMap(string(evidence))
+		// A numeric kev of 1 is indexed as true but is not a boolean flag to the analyzer.
+		_, hasKEV := ev["kev"]
+		fallbacks = append(fallbacks, models.Finding{
+			Status:       models.FindingStatusOpen,
+			Category:     cat,
+			Severity:     sev,
+			Evidence:     ev,
+			Reachability: decodeReachability(string(reachability)),
+			KEV:          kev == 1 && (!hasKEV || evidenceBool(ev, "kev")),
+		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	findings := make([]models.Finding, 0, total)
-	for _, b := range buckets {
-		for range b.count {
-			findings = append(findings, b.finding)
+	for key, count := range groups {
+		f := models.Finding{
+			Status:       models.FindingStatusOpen,
+			Category:     key.category,
+			Severity:     key.severity,
+			Evidence:     postureBuckets[key.bucket].Evidence,
+			Reachability: postureBuckets[key.bucket].Reachability,
+		}
+		for range count {
+			findings = append(findings, f)
 		}
 	}
+	findings = append(findings, fallbacks...)
 	return findings, nil
 }
 

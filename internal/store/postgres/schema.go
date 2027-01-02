@@ -11,7 +11,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 )
 
-const schemaVersion = 34
+const schemaVersion = 35
 
 const schemaDDL = `
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -264,6 +264,7 @@ CREATE TABLE IF NOT EXISTS findings (
 	resolved_at TIMESTAMPTZ,
 	severity_rank INTEGER NOT NULL DEFAULT 0,
 	kev BOOLEAN NOT NULL DEFAULT FALSE,
+	reachability_json TEXT NOT NULL DEFAULT '',
 	UNIQUE(workspace_id, host_id, fingerprint)
 );
 CREATE INDEX IF NOT EXISTS idx_findings_host ON findings(workspace_id, host_id);
@@ -1287,6 +1288,8 @@ CREATE TABLE IF NOT EXISTS cloud_assets (
 CREATE INDEX IF NOT EXISTS idx_cloud_assets_kind ON cloud_assets(workspace_id, kind, public_exposed);
 `
 
+const findingReachabilityDDL = `ALTER TABLE findings ADD COLUMN IF NOT EXISTS reachability_json TEXT NOT NULL DEFAULT '';`
+
 const migrationDDL = `CREATE TABLE IF NOT EXISTS schema_migrations (
 	version INTEGER PRIMARY KEY,
 	applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -1318,6 +1321,7 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 			{32, haFencingDDL},
 			{33, ebpfBaselineDDL},
 			{34, cloudPostureDDL},
+			{35, findingReachabilityDDL},
 		} {
 			if version >= m.version {
 				continue
