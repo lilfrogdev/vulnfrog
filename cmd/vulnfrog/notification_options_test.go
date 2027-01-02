@@ -176,10 +176,19 @@ func TestNotificationRequestJSONOptionalFields(t *testing.T) {
 	}
 
 	minimal := marshalMap(WebhookRequest{})
-	for _, key := range []string{"id", "name", "url", "enabled", "payload_format", "signing_secret", "headers", "min_severity", "events", "cooldown_minutes", "max_per_hour", "repeat_mode", "include_mcp_token", "prompt_template", "host_tags", "categories", "timeout_seconds", "payload_mode"} {
+	for _, key := range []string{"id", "name", "url", "enabled", "payload_format", "signing_secret", "generate_signing_secret", "bearer_token", "headers", "min_severity", "events", "cooldown_minutes", "max_per_hour", "repeat_mode", "include_mcp_token", "prompt_template", "host_tags", "categories", "timeout_seconds", "payload_mode"} {
 		if _, ok := minimal[key]; ok {
 			t.Errorf("minimal webhook request sent unset field %q: %v", key, minimal)
 		}
+	}
+
+	generate := marshalMap(WebhookRequest{GenerateSigningSecret: true, BearerToken: addr("my-token")})
+	if len(generate) != 2 || generate["generate_signing_secret"] != true || generate["bearer_token"] != "my-token" {
+		t.Fatal("missing or unexpected credential fields")
+	}
+	clearBearer := marshalMap(WebhookRequest{BearerToken: addr("")})
+	if len(clearBearer) != 1 || clearBearer["bearer_token"] != "" {
+		t.Fatal("explicit bearer token clear was lost")
 	}
 
 	emptyTags := map[string]string{}
@@ -242,7 +251,7 @@ func TestNotificationRequestJSONOptionalFields(t *testing.T) {
 	}
 
 	update := marshalMap(WebhookRequest{Enabled: &enabled, IncludeMCPToken: &include})
-	for _, key := range []string{"name", "url", "min_severity", "events", "cooldown_minutes", "max_per_hour", "repeat_mode", "signing_secret", "headers", "prompt_template", "host_tags", "categories", "timeout_seconds", "payload_mode"} {
+	for _, key := range []string{"name", "url", "min_severity", "events", "cooldown_minutes", "max_per_hour", "repeat_mode", "signing_secret", "generate_signing_secret", "bearer_token", "headers", "prompt_template", "host_tags", "categories", "timeout_seconds", "payload_mode"} {
 		if _, ok := update[key]; ok {
 			t.Errorf("webhook update sent unset field %q: %v", key, update)
 		}

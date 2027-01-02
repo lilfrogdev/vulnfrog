@@ -419,3 +419,109 @@ func TestCaseLinksCLICRUD(t *testing.T) {
 		t.Fatalf("links after delete = %s err=%v", out, err)
 	}
 }
+
+func TestWebhooksCLIGeneratedSecretAndBearerToken(t *testing.T) {
+	t.Parallel()
+	h := newConfigE2EHarness(t)
+	received := make(chan http.Header, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(receiver.Close)
+	const token, replacement, supplied = "cli-token-1234", "new-cli-token-5678", "supplied-signing-secret-0011"
+	run := func(args ...string) string {
+		t.Helper()
+		code, out, stderr := h.run(append([]string{"webhooks"}, args...)...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("webhooks %s exited with %d or wrote to stderr", args[0], code)
+		}
+		if strings.Contains(out, token) || strings.Contains(out, replacement) || strings.Contains(out, supplied) {
+			t.Fatal("CLI printed a supplied credential")
+		}
+		return out
+	}
+	jsonResult := func(out string) WebhookMutationResult {
+		t.Helper()
+		var res WebhookMutationResult
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatal(err)
+		}
+		if len(res.GeneratedSigningSecret) != 64 || strings.Count(out, res.GeneratedSigningSecret) != 1 ||
+			strings.Count(out, "generated_signing_secret") != 1 || !res.Webhook.SigningSecretConfigured {
+			t.Fatal("expected the generated signing secret once in JSON")
+		}
+		return res
+	}
+	created := jsonResult(run("add", "--name", "agent", "--url", receiver.URL, "--generate-secret",
+		"--bearer-token", token, "--header", "X-Team=ops", "--json"))
+	id := created.Webhook.ID
+	checkDelivery := func(want string) {
+		t.Helper()
+		run("test", id)
+		headers := <-received
+		if headers.Get("Authorization") != want || headers.Get("X-Team") != "ops" {
+			t.Fatal("unexpected CLI-configured delivery headers")
+		}
+	}
+	checkDelivery("Bearer " + token)
+	rotated := jsonResult(run("update", id, "--generate-secret", "--bearer-token", "bEaReR\t "+replacement, "--json"))
+	if created.GeneratedSigningSecret == rotated.GeneratedSigningSecret || rotated.Webhook.Headers["Authorization"] != "****5678" {
+		t.Fatal("rotation did not replace the signing secret or mask Authorization")
+	}
+	checkDelivery("Bearer " + replacement)
+	out := run("update", id, "--bearer-token=", "--secret", supplied, "--json")
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &fields); err != nil || len(fields) != 1 || fields["webhook"] == nil {
+		t.Fatal("expected only the webhook in ordinary mutation JSON")
+	}
+	checkDelivery("")
+	textSecret := func(out string) string {
+		t.Helper()
+		const label = "Signing secret (shown once): "
+		_, after, ok := strings.Cut(out, label)
+		key, _, _ := strings.Cut(after, "\n")
+		if !ok || len(key) != 64 || strings.Count(out, label) != 1 || strings.Count(out, key) != 1 {
+			t.Fatal("expected one generated signing secret in text output")
+		}
+		return key
+	}
+	first := textSecret(run("add", "--name", "text", "--url", receiver.URL, "--bearer-token", token, "--generate-secret"))
+	second := textSecret(run("update", id, "--generate-secret"))
+	if first == second {
+		t.Fatal("text mode reused a generated signing secret")
+	}
+	for _, out := range []string{run("get", id, "--json"), run("list", "--json"), run("update", id, "--secret", supplied, "--bearer-token", token)} {
+		for _, hidden := range []string{first, second, created.GeneratedSigningSecret, rotated.GeneratedSigningSecret, "generated_signing_secret", "shown once"} {
+			if strings.Contains(out, hidden) {
+				t.Fatal("ordinary CLI output exposed a generated signing secret")
+			}
+		}
+	}
+}
+
+func TestWebhooksCLIRejectsInvalidCredentials(t *testing.T) {
+	t.Parallel()
+	h := newConfigE2EHarness(t)
+	const private = "private-cli-credential"
+	for _, command := range [][]string{
+		{"webhooks", "add", "--name", "invalid", "--url", "https://hooks.example.com/"},
+		{"webhooks", "update", "whk_missing"},
+	} {
+		for i, flags := range [][]string{
+			{"--secret", private, "--generate-secret"},
+			{"--generate-secret", "--secret="},
+			{"--bearer-token", private, "--header", "authorization=value"},
+			{"--bearer-token=", "--headers", " AuThOrIzAtIoN =" + private},
+			{"--bearer-token", private + "\n"},
+			{"--bearer-token", private + " other"},
+			{"--bearer-token", "Bearer ****1234"},
+			{"--bearer-token", "********"},
+		} {
+			code, out, stderr := h.run(append(command, flags...)...)
+			if code != 2 || out != "" || stderr == "" || strings.Contains(stderr, private) || strings.Contains(stderr, "****") {
+				t.Errorf("webhooks %s did not safely reject case %d, exit %d", command[1], i, code)
+			}
+		}
+	}
+}

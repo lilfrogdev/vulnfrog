@@ -300,3 +300,178 @@ func TestWebhooksAPIAirgapModeBlocksTestDelivery(t *testing.T) {
 		t.Fatalf("airgap test dialed webhook %d times, want 0", hits.Load())
 	}
 }
+
+func TestWebhooksAPIGeneratedSigningSecretAndBearerToken(t *testing.T) {
+	t.Parallel()
+	env := newLogTestEnv(t)
+	t.Cleanup(func() { _ = env.logStore.Close() })
+	env.setupAdmin()
+	type delivery struct {
+		headers http.Header
+		body    []byte
+	}
+	received := make(chan delivery, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		received <- delivery{r.Header.Clone(), body}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(receiver.Close)
+
+	const path = "/api/v1/webhooks"
+	const firstToken, nextToken = "private-first-1234", "private-next-5678"
+	generate := func(method, target string, args map[string]any, status int) (models.Webhook, string) {
+		t.Helper()
+		args["generate_signing_secret"] = true
+		resp, raw := env.rawRequest(method, target, args, "")
+		requireStatus(t, resp, status)
+		var res struct {
+			Webhook   models.Webhook `json:"webhook"`
+			Generated string         `json:"generated_signing_secret"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Header.Get("Cache-Control") != "no-store" || len(res.Generated) != 64 || strings.Count(string(raw), res.Generated) != 1 {
+			t.Fatal("expected a single generated signing secret and no-store")
+		}
+		if !res.Webhook.SigningSecretConfigured || res.Webhook.SigningSecretMasked != "****"+res.Generated[60:] ||
+			strings.Contains(string(raw), firstToken) || strings.Contains(string(raw), nextToken) {
+			t.Fatal("mutation did not mask webhook credentials")
+		}
+		return res.Webhook, res.Generated
+	}
+	wh, first := generate(http.MethodPost, path, map[string]any{
+		"name": "signed", "url": receiver.URL + "/hook?token=private-query",
+		"bearer_token": firstToken, "headers": map[string]string{"X-Team": "ops"},
+	}, http.StatusCreated)
+	if wh.Headers["Authorization"] != "****1234" || wh.URL != receiver.URL+"/hook?token=REDACTED" {
+		t.Fatal("create did not mask authorization or URL")
+	}
+	target := path + "/" + wh.ID
+	checkDelivery := func(key, authHeader, team string) {
+		t.Helper()
+		var result struct {
+			OK bool `json:"ok"`
+		}
+		resp := env.request(http.MethodPost, target+"/test", nil, "", &result)
+		requireStatus(t, resp, http.StatusOK)
+		if !result.OK {
+			t.Fatal("webhook test delivery failed")
+		}
+		got := <-received
+		if got.headers.Get("Authorization") != authHeader || got.headers.Get("X-Team") != team {
+			t.Fatal("unexpected credentials or team on delivery")
+		}
+		if err := webhooks.VerifySignature(key, got.headers.Get(webhooks.HeaderTimestamp), got.body, got.headers.Get(webhooks.HeaderSignature), time.Now(), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkDelivery(first, "Bearer "+firstToken, "ops")
+	rotated, second := generate(http.MethodPatch, target, map[string]any{
+		"url": " " + wh.URL + " ", "bearer_token": " bEaReR\t " + nextToken + " ",
+	}, http.StatusOK)
+	if second == first || rotated.Headers["Authorization"] != "****5678" {
+		t.Fatal("rotation did not replace signing and bearer credentials")
+	}
+	checkDelivery(second, "Bearer "+nextToken, "ops")
+	checkMasked := func(raw []byte) {
+		t.Helper()
+		for _, value := range []string{"generated_signing_secret", first, second, firstToken, nextToken, "private-query"} {
+			if strings.Contains(string(raw), value) {
+				t.Fatal("read, update or audit exposed credentials")
+			}
+		}
+	}
+	for _, endpoint := range []string{target, path, "/api/v1/audit"} {
+		resp, raw := env.rawRequest(http.MethodGet, endpoint, nil, "")
+		requireStatus(t, resp, http.StatusOK)
+		checkMasked(raw)
+		if endpoint == "/api/v1/audit" && (!strings.Contains(string(raw), "created webhook") ||
+			!strings.Contains(string(raw), "updated webhook (rotated signing secret)")) {
+			t.Fatal("missing webhook creation or rotation audit entry")
+		}
+	}
+	update := func(args map[string]any) {
+		t.Helper()
+		resp, raw := env.rawRequest(http.MethodPatch, target, args, "")
+		requireStatus(t, resp, http.StatusOK)
+		checkMasked(raw)
+	}
+	update(map[string]any{"bearer_token": " \t"})
+	checkDelivery(second, "", "ops")
+	update(map[string]any{"bearer_token": firstToken})
+	update(map[string]any{"enabled": true})
+	checkDelivery(second, "Bearer "+firstToken, "ops")
+	update(map[string]any{"headers": map[string]string{}, "bearer_token": nextToken})
+	checkDelivery(second, "Bearer "+nextToken, "")
+	update(map[string]any{"url": receiver.URL + "/changed"})
+	checkDelivery(second, "", "")
+}
+
+func TestWebhooksAPICredentialFailures(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	env.setupAdmin()
+	_, reader := createTestAPIKey(t, env, "webhook-reader", []string{models.PermAlertsRead})
+	_, writer := createTestAPIKey(t, env, "webhook-writer", []string{models.PermAlertsWrite})
+	const path = "/api/v1/webhooks"
+	const url = "https://hooks.example.com/"
+	const supplied = "user-supplied-secret-1234"
+	var created struct {
+		Webhook models.Webhook `json:"webhook"`
+	}
+	resp := env.request(http.MethodPost, path, map[string]any{
+		"name": "existing", "url": url, "include_mcp_token": true, "signing_secret": supplied,
+	}, "", &created)
+	requireStatus(t, resp, http.StatusCreated)
+	storedHook, err := env.store.GetWebhook(t.Context(), models.DefaultWorkspaceID, created.Webhook.ID)
+	if err != nil {
+		t.Fatalf("GetWebhook: %v", err)
+	}
+	caseID := seedCaseForLinksTest(t, env, models.DefaultWorkspaceID)
+	storedCase, err := env.store.GetCase(t.Context(), models.DefaultWorkspaceID, caseID)
+	if err != nil {
+		t.Fatalf("GetCase: %v", err)
+	}
+	caseToken, _, err := env.auth.MintCaseWebhookMCPToken(t.Context(), models.DefaultWorkspaceID, *storedHook, storedCase.ID, storedCase.Version, "", models.WebhookEventCaseOpened, "https://hub.test/mcp", time.Minute)
+	if err != nil {
+		t.Fatalf("MintCaseWebhookMCPToken: %v", err)
+	}
+	for i, tc := range []struct {
+		args   map[string]any
+		key    string
+		status int
+		want   string
+	}{
+		{map[string]any{"signing_secret": ""}, "", 400, "webhook: signing_secret and generate_signing_secret cannot both be set"},
+		{map[string]any{"signing_secret": supplied}, "", 400, "signing_secret and generate_signing_secret"},
+		{map[string]any{"bearer_token": "", "headers": map[string]string{" aUtHoRiZaTiOn ": supplied}}, "", 400, "webhook: bearer_token and Authorization header cannot both be set"},
+		{map[string]any{"bearer_token": "Bearer ****1234"}, "", 400, "masked"},
+		{map[string]any{"bearer_token": supplied + "\n"}, "", 400, "bearer_token"},
+		{map[string]any{"min_severity": "invalid"}, "", 400, "min_severity"},
+		{map[string]any{}, reader, 403, ""},
+		{map[string]any{}, caseToken, 403, ""},
+		{map[string]any{"include_mcp_token": true}, writer, 403, "forbidden"},
+		{map[string]any{"id": created.Webhook.ID, "include_mcp_token": false}, writer, 403, "forbidden"},
+		{map[string]any{"name": "existing"}, "", 409, "conflict"},
+	} {
+		if tc.args["name"] == nil {
+			tc.args["name"] = "invalid"
+		}
+		tc.args["url"] = url
+		tc.args["generate_signing_secret"] = true
+		resp, raw := env.rawRequest(http.MethodPost, path, tc.args, tc.key)
+		requireStatus(t, resp, tc.status)
+		if !strings.Contains(string(raw), tc.want) || strings.Contains(string(raw), "generated_signing_secret") || strings.Contains(string(raw), supplied) {
+			t.Errorf("unexpected or sensitive response for failure case %d", i)
+		}
+	}
+	list, err := env.store.ListWebhooks(t.Context(), models.DefaultWorkspaceID)
+	if err != nil || len(list) != 1 || list[0].SigningSecret != supplied || !list[0].IncludeMCPToken {
+		t.Fatalf("failed requests changed stored credentials: %v", err)
+	}
+}

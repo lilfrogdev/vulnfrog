@@ -31,6 +31,15 @@ func ValidRepeatMode(mode string) bool       { return notification.ValidWebhookR
 func NormalizeRepeatMode(mode string) string { return notification.NormalizeWebhookRepeatMode(mode) }
 func IsReservedHeader(key string) bool       { return notification.IsReservedWebhookHeader(key) }
 func IsSensitiveHeader(key string) bool      { return notification.IsSensitiveWebhookHeader(key) }
+func NormalizeBearerToken(raw string) (string, error) {
+	return notification.NormalizeWebhookBearerToken(raw)
+}
+func HasAuthorizationHeader(headers map[string]string) bool {
+	return notification.HasWebhookAuthorizationHeader(headers)
+}
+func ApplyCredentials(w, existing *models.Webhook, signingSecret *string, generate bool, headers map[string]string, bearerToken *string) error {
+	return notification.ApplyWebhookCredentials(w, existing, signingSecret, generate, headers, bearerToken)
+}
 func MaskWebhookSecrets(w models.Webhook) models.Webhook {
 	return notification.MaskWebhookSecrets(w)
 }

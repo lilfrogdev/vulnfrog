@@ -25,6 +25,7 @@ import (
 	"github.com/lilfrogdev/vulnfrog/internal/models"
 	"github.com/lilfrogdev/vulnfrog/internal/netutil"
 	"github.com/lilfrogdev/vulnfrog/internal/proof"
+	"github.com/lilfrogdev/vulnfrog/internal/secret"
 	"github.com/lilfrogdev/vulnfrog/internal/store"
 	"github.com/lilfrogdev/vulnfrog/internal/store/sqlite"
 	"github.com/lilfrogdev/vulnfrog/internal/webhooks"
@@ -154,6 +155,36 @@ func seedWebhookWorkspaceAndCase(t *testing.T, st *sqlite.SQLiteStore, ws string
 		t.Fatalf("GetCase: %v", err)
 	}
 	return user, host, *loadedCase, finding
+}
+
+func TestWebhookGenerateSigningSecret(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	body := []byte(`{"event":"webhook.test"}`)
+	seen := make(map[string]bool)
+	for range 8 {
+		key, err := webhooks.GenerateSigningSecret()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hex.DecodeString(key); err != nil || len(key) != 64 || strings.ToLower(key) != key {
+			t.Fatal("expected 64 lowercase hex characters")
+		}
+		if seen[key] {
+			t.Fatal("generated a duplicate signing secret")
+		}
+		seen[key] = true
+		if err := secret.ValidateHMACSecret("generated key", key); err != nil {
+			t.Fatal(err)
+		}
+		sig, timestamp, err := webhooks.SignPayload(key, now, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := webhooks.VerifySignature(key, timestamp, body, sig, now, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestHMACSigningAndAntiReplay(t *testing.T) {

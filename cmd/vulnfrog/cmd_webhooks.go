@@ -47,6 +47,8 @@ func (a *cliApp) cmdWebhooks(args []string, g globalFlags) int {
 
 type webhookFlags struct {
 	name, url, format, payloadFormat, secret *string
+	bearerToken                              *string
+	generateSecret                           *bool
 	minSeverity, repeatMode                  *string
 	timeout, payloadMode                     *string
 	promptTemplate, promptFile               *string
@@ -63,6 +65,8 @@ func registerWebhookFlags(p *flagParser, includeEnable bool) *webhookFlags {
 	f.format = p.fs.String("format", "", "payload format (native, compact, ocsf)")
 	f.payloadFormat = p.fs.String("payload-format", "", "alias for --format")
 	f.secret = p.fs.String("secret", "", "HMAC signing secret")
+	f.generateSecret = p.fs.Bool("generate-secret", false, "generate or rotate the HMAC signing secret and show it once")
+	f.bearerToken = p.fs.String("bearer-token", "", "set the Authorization bearer token (empty clears it)")
 	f.minSeverity = p.fs.String("min-severity", "", "minimum severity (critical, high, medium, low, info)")
 	f.repeatMode = p.fs.String("repeat-mode", "", "repeat mode (cooldown, once)")
 	f.cooldown = p.fs.Int("cooldown", 30, "cooldown in minutes")
@@ -97,7 +101,7 @@ func parseWebhookHeaders(values []string) (map[string]string, error) {
 		key, val, ok := strings.Cut(raw, "=")
 		key = strings.TrimSpace(key)
 		if !ok || key == "" {
-			return nil, fmt.Errorf("invalid --header %q (expected key=value)", raw)
+			return nil, fmt.Errorf("invalid --header (expected key=value)")
 		}
 		out[key] = strings.TrimSpace(val)
 	}
@@ -181,7 +185,11 @@ func applyWebhookCommonFlags(req *WebhookRequest, f *webhookFlags, visited map[s
 		}
 		req.Events = &events
 	}
+	req.GenerateSigningSecret = *f.generateSecret
 	if visited["secret"] {
+		if req.GenerateSigningSecret {
+			return fmt.Errorf("--secret and --generate-secret are mutually exclusive")
+		}
 		secret := strings.TrimSpace(*f.secret)
 		req.SigningSecret = &secret
 	}
@@ -191,6 +199,16 @@ func applyWebhookCommonFlags(req *WebhookRequest, f *webhookFlags, visited map[s
 			return err
 		}
 		req.Headers = headers
+	}
+	if visited["bearer-token"] {
+		if webhooks.HasAuthorizationHeader(req.Headers) {
+			return fmt.Errorf("--bearer-token and --header Authorization are mutually exclusive")
+		}
+		token := *f.bearerToken
+		if _, err := webhooks.NormalizeBearerToken(token); err != nil {
+			return fmt.Errorf("invalid --bearer-token: %w", err)
+		}
+		req.BearerToken = &token
 	}
 	if visited["cooldown"] {
 		v := *f.cooldown
@@ -383,7 +401,7 @@ func (a *cliApp) cmdWebhooksAdd(args []string, g globalFlags) int {
 		return code
 	}
 	if len(pos) > 0 {
-		return a.usagef("usage: vulnfrog webhooks add --name <name> --url <url> [--format native|compact|ocsf] [--secret ...] [--header k=v] [--min-severity ...] [--events ...] [--cooldown ...] [--max-per-hour ...] [--repeat-mode cooldown|once] [--include-mcp-token] [--prompt-template ...] [--disabled] [--json]")
+		return a.usagef("usage: vulnfrog webhooks add --name <name> --url <url> [--format native|compact|ocsf] [--secret ... | --generate-secret] [--bearer-token ...] [--header k=v] [--min-severity ...] [--events ...] [--cooldown ...] [--max-per-hour ...] [--repeat-mode cooldown|once] [--include-mcp-token] [--prompt-template ...] [--disabled] [--json]")
 	}
 	visited := map[string]bool{}
 	p.fs.Visit(func(fl *flag.Flag) { visited[fl.Name] = true })
@@ -412,16 +430,11 @@ func (a *cliApp) cmdWebhooksAdd(args []string, g globalFlags) int {
 	if err != nil {
 		return a.errf("%v", err)
 	}
-	wh, err := c.CreateWebhook(context.Background(), req)
+	res, err := c.CreateWebhookWithResult(context.Background(), req)
 	if err != nil {
 		return a.errf("webhooks add: %v", err)
 	}
-	if code, done := writeJSONField(a, g, map[string]any{"webhook": wh}, "webhook"); done {
-		return code
-	}
-	fmt.Fprintln(a.stdout, "Webhook created")
-	opsPrintWebhook(a.stdout, wh)
-	return 0
+	return a.printWebhookMutation(g, "Webhook created", res)
 }
 
 func (a *cliApp) cmdWebhooksUpdate(args []string, g globalFlags) int {
@@ -436,7 +449,7 @@ func (a *cliApp) cmdWebhooksUpdate(args []string, g globalFlags) int {
 		return code
 	}
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
-		return a.usagef("usage: vulnfrog webhooks update <webhook-id> [--name ...] [--url ...] [--format ...] [--secret ...] [--header k=v] [--min-severity ...] [--events ...] [--cooldown ...] [--max-per-hour ...] [--repeat-mode ...] [--include-mcp-token=true|false] [--prompt-template ...] [--enabled=true|false] [--json]")
+		return a.usagef("usage: vulnfrog webhooks update <webhook-id> [--name ...] [--url ...] [--format ...] [--secret ... | --generate-secret] [--bearer-token ...] [--header k=v] [--min-severity ...] [--events ...] [--cooldown ...] [--max-per-hour ...] [--repeat-mode ...] [--include-mcp-token=true|false] [--prompt-template ...] [--enabled=true|false] [--json]")
 	}
 	visited := map[string]bool{}
 	p.fs.Visit(func(fl *flag.Flag) { visited[fl.Name] = true })
@@ -456,15 +469,22 @@ func (a *cliApp) cmdWebhooksUpdate(args []string, g globalFlags) int {
 	if err != nil {
 		return a.errf("%v", err)
 	}
-	wh, err := c.UpdateWebhook(context.Background(), strings.TrimSpace(pos[0]), req)
+	res, err := c.UpdateWebhookWithResult(context.Background(), strings.TrimSpace(pos[0]), req)
 	if err != nil {
 		return a.errf("webhooks update: %v", err)
 	}
-	if code, done := writeJSONField(a, g, map[string]any{"webhook": wh}, "webhook"); done {
+	return a.printWebhookMutation(g, "Webhook updated", res)
+}
+
+func (a *cliApp) printWebhookMutation(g globalFlags, message string, res WebhookMutationResult) int {
+	if code, done := writeJSONField(a, g, res, "webhook"); done {
 		return code
 	}
-	fmt.Fprintln(a.stdout, "Webhook updated")
-	opsPrintWebhook(a.stdout, wh)
+	fmt.Fprintln(a.stdout, message)
+	opsPrintWebhook(a.stdout, res.Webhook)
+	if res.GeneratedSigningSecret != "" {
+		fmt.Fprintf(a.stdout, "Signing secret (shown once): %s\n", res.GeneratedSigningSecret)
+	}
 	return 0
 }
 

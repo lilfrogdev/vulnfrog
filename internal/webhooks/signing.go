@@ -2,6 +2,7 @@ package webhooks
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -27,6 +28,14 @@ var (
 	ErrSignatureExpired = errors.New("webhook: signature timestamp outside allowed skew")
 	ErrInvalidTimestamp = errors.New("webhook: invalid signature timestamp")
 )
+
+func GenerateSigningSecret() (string, error) {
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(key[:]), nil
+}
 
 func SignPayload(signingSecret string, ts time.Time, body []byte) (string, string, error) {
 	if err := secret.ValidateHMACSecret("webhook signing_secret", signingSecret); err != nil {

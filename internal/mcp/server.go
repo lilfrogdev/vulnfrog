@@ -774,21 +774,23 @@ func (s *Server) registerTools() {
 		"code": stringSchema("Pairing code (e.g. PAIR-7K4M) or pairing ID."),
 	}, "code"), s.rejectPairing)
 	s.register("list_webhooks", "List workspace webhooks with secrets masked.", models.PermAlertsRead, objectSchema(map[string]any{}), s.listWebhooks)
-	s.register("upsert_webhook", "Create a webhook with name and url, or update an existing webhook by id. Returns the webhook with secrets masked.", models.PermAlertsWrite, objectSchema(map[string]any{
-		"id":                stringSchema("Existing webhook ID to update. Omit to create a webhook."),
-		"name":              stringSchema("Webhook display name. Required on creation."),
-		"url":               stringSchema("Destination URL. Required on creation. Changing it clears previous headers."),
-		"enabled":           map[string]any{"type": "boolean", "description": "Enable deliveries.", "default": true},
-		"payload_format":    enumSchema("Delivery payload format. Defaults to native.", "native", "compact", "ocsf"),
-		"signing_secret":    stringSchema("HMAC signing secret of at least 16 bytes. An empty string disables signing."),
-		"headers":           configSchema("Custom HTTP headers. Send an empty object to clear them."),
-		"min_severity":      enumSchema("Minimum severity. New webhooks inherit default_alert_severity when omitted.", "critical", "high", "medium", "low", "info"),
-		"events":            map[string]any{"type": "array", "description": "Events to deliver. Defaults to all non-test events.", "items": enumSchema("Event type.", append(webhooks.DefaultEvents(), models.WebhookEventTest)...)},
-		"cooldown_minutes":  map[string]any{"type": "integer", "description": "Minutes between deliveries for a fingerprint.", "minimum": notification.MinCooldownMinutes, "maximum": notification.MaxCooldownMinutes, "default": webhooks.DefaultCooldownMinutes},
-		"max_per_hour":      map[string]any{"type": "integer", "description": "Maximum deliveries per hour. Zero disables the limit.", "minimum": 0, "default": webhooks.DefaultMaxPerHour},
-		"repeat_mode":       enumSchema("Repeat after the cooldown or deliver only once per fingerprint.", "cooldown", "once"),
-		"include_mcp_token": boolSchema("Send a short-lived read-only token for the active case over HTTPS. Requires all workspace read permissions."),
-		"prompt_template":   stringSchema("Optional triage prompt using approved placeholders such as {{case_id}} and {{resource_uri}}."),
+	s.register("upsert_webhook", "Create a webhook with name and url, or update by id. Sign deliveries for X-Vulnfrog-Signature with generate_signing_secret or signing_secret. Authenticate with bearer_token or headers.Authorization (stored masked and preserved on same-URL updates). Webhook secrets are masked; only generate_signing_secret returns generated_signing_secret once.", models.PermAlertsWrite, objectSchema(map[string]any{
+		"id":                      stringSchema("Existing webhook ID to update. Omit to create a webhook."),
+		"name":                    stringSchema("Webhook display name. Required on creation."),
+		"url":                     stringSchema("Destination URL. Required on creation. Changing it clears previous headers."),
+		"enabled":                 map[string]any{"type": "boolean", "description": "Enable deliveries.", "default": true},
+		"payload_format":          enumSchema("Delivery payload format. Defaults to native.", "native", "compact", "ocsf"),
+		"signing_secret":          stringSchema("Supply an HMAC signing secret of at least 16 bytes for X-Vulnfrog-Signature. Omit to preserve it or send an empty string to disable signing. Mutually exclusive with generate_signing_secret."),
+		"generate_signing_secret": boolSchema("Generate or rotate a 256-bit HMAC signing secret server-side for X-Vulnfrog-Signature. Save generated_signing_secret from this response; it is returned only once. Mutually exclusive with signing_secret."),
+		"bearer_token":            stringSchema("Bearer token stored as a masked Authorization: Bearer header (optional leading Bearer prefix is normalized). Preserved on same-URL updates when omitted; cleared by an empty string or URL change. Mutually exclusive with headers.Authorization."),
+		"headers":                 configSchema("Custom HTTP headers, including Authorization: Bearer .... Sensitive values are stored masked. Omit headers to preserve them on same-URL updates. Send {} to clear them. Changing the URL clears previous headers."),
+		"min_severity":            enumSchema("Minimum severity. New webhooks inherit default_alert_severity when omitted.", "critical", "high", "medium", "low", "info"),
+		"events":                  map[string]any{"type": "array", "description": "Events to deliver. Defaults to all non-test events.", "items": enumSchema("Event type.", append(webhooks.DefaultEvents(), models.WebhookEventTest)...)},
+		"cooldown_minutes":        map[string]any{"type": "integer", "description": "Minutes between deliveries for a fingerprint.", "minimum": notification.MinCooldownMinutes, "maximum": notification.MaxCooldownMinutes, "default": webhooks.DefaultCooldownMinutes},
+		"max_per_hour":            map[string]any{"type": "integer", "description": "Maximum deliveries per hour. Zero disables the limit.", "minimum": 0, "default": webhooks.DefaultMaxPerHour},
+		"repeat_mode":             enumSchema("Repeat after the cooldown or deliver only once per fingerprint.", "cooldown", "once"),
+		"include_mcp_token":       boolSchema("Send a short-lived read-only token for the active case over HTTPS. Requires all workspace read permissions."),
+		"prompt_template":         stringSchema("Optional triage prompt using approved placeholders such as {{case_id}} and {{resource_uri}}."),
 		"route_options": nullableObjectSchema(map[string]any{
 			"host_tags":        nullableConfigSchema("Match these host tags. Null or {} clears the filter."),
 			"categories":       nullableStringArraySchema("Match these finding categories. Null or [] clears the filter."),
@@ -2709,21 +2711,23 @@ func (s *Server) webhookForWrite(ctx context.Context, p *auth.Principal, webhook
 
 func (s *Server) upsertWebhook(ctx context.Context, p *auth.Principal, raw json.RawMessage) (any, error) {
 	var args struct {
-		ID              string                           `json:"id"`
-		Name            *string                          `json:"name"`
-		URL             *string                          `json:"url"`
-		Enabled         *bool                            `json:"enabled"`
-		PayloadFormat   *models.WebhookPayloadFormat     `json:"payload_format"`
-		SigningSecret   *string                          `json:"signing_secret"`
-		Headers         map[string]string                `json:"headers"`
-		MinSeverity     *models.Severity                 `json:"min_severity"`
-		Events          *[]string                        `json:"events"`
-		CooldownMinutes *int                             `json:"cooldown_minutes"`
-		MaxPerHour      *int                             `json:"max_per_hour"`
-		RepeatMode      *string                          `json:"repeat_mode"`
-		IncludeMCPToken *bool                            `json:"include_mcp_token"`
-		PromptTemplate  *string                          `json:"prompt_template"`
-		RouteOptions    optionalField[routeOptionsPatch] `json:"route_options"`
+		ID                    string                           `json:"id"`
+		Name                  *string                          `json:"name"`
+		URL                   *string                          `json:"url"`
+		Enabled               *bool                            `json:"enabled"`
+		PayloadFormat         *models.WebhookPayloadFormat     `json:"payload_format"`
+		SigningSecret         *string                          `json:"signing_secret"`
+		GenerateSigningSecret bool                             `json:"generate_signing_secret"`
+		BearerToken           *string                          `json:"bearer_token"`
+		Headers               map[string]string                `json:"headers"`
+		MinSeverity           *models.Severity                 `json:"min_severity"`
+		Events                *[]string                        `json:"events"`
+		CooldownMinutes       *int                             `json:"cooldown_minutes"`
+		MaxPerHour            *int                             `json:"max_per_hour"`
+		RepeatMode            *string                          `json:"repeat_mode"`
+		IncludeMCPToken       *bool                            `json:"include_mcp_token"`
+		PromptTemplate        *string                          `json:"prompt_template"`
+		RouteOptions          optionalField[routeOptionsPatch] `json:"route_options"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -2757,7 +2761,9 @@ func (s *Server) upsertWebhook(ctx context.Context, p *auth.Principal, raw json.
 	setIfSet(&wh.URL, args.URL)
 	setIfSet(&wh.Enabled, args.Enabled)
 	setIfSet(&wh.PayloadFormat, args.PayloadFormat)
-	setIfSet(&wh.SigningSecret, args.SigningSecret)
+	if err := webhooks.ApplyCredentials(&wh, existing, args.SigningSecret, args.GenerateSigningSecret, args.Headers, args.BearerToken); err != nil {
+		return nil, err
+	}
 	setIfSet(&wh.MinSeverity, args.MinSeverity)
 	setIfSet(&wh.Events, args.Events)
 	setIfSet(&wh.CooldownMinutes, args.CooldownMinutes)
@@ -2769,12 +2775,6 @@ func (s *Server) upsertWebhook(ctx context.Context, p *auth.Principal, raw json.
 		return nil, errWebhookDelegation
 	}
 
-	// Only restore masked credentials for the original destination.
-	wh.URL = strings.TrimSpace(wh.URL)
-	wh.Headers = args.Headers
-	if existing != nil && (wh.URL == existing.URL || wh.URL == secret.SanitizeURLSecrets(existing.URL)) {
-		wh = webhooks.MergeMaskedWebhookSecrets(wh, *existing)
-	}
 	if args.RouteOptions.Null {
 		wh.RouteOptions = models.NotificationRouteOptions{}
 	} else if args.RouteOptions.Set {
@@ -2783,6 +2783,13 @@ func (s *Server) upsertWebhook(ctx context.Context, p *auth.Principal, raw json.
 	policy, err := s.policyOrDefault(ctx, p.WorkspaceID)
 	if err != nil {
 		return nil, err
+	}
+	if args.GenerateSigningSecret {
+		wh.SigningSecret, err = webhooks.GenerateSigningSecret()
+		if err != nil {
+			return nil, errors.New("unable to generate signing secret")
+		}
+		wh.SigningSecretConfigured = true
 	}
 	if err := webhooks.ValidateWebhookWithDefault(&wh, policy.EffectiveDefaultAlertSeverity()); err != nil {
 		var urlErr *url.Error
@@ -2796,14 +2803,25 @@ func (s *Server) upsertWebhook(ctx context.Context, p *auth.Principal, raw json.
 		if errors.Is(err, store.ErrForbidden) {
 			return nil, errWebhookDelegation
 		}
-		return nil, err
+		if errors.Is(err, store.ErrConflict) {
+			return nil, errors.New("webhook name or id conflict")
+		}
+		return nil, errors.New("unable to save webhook")
 	}
 	if existing == nil {
 		s.recordAudit(ctx, p, "webhook.create", "webhook", wh.ID, "success", "created webhook")
 	} else {
-		s.recordAudit(ctx, p, "webhook.update", "webhook", wh.ID, "success", "updated webhook")
+		msg := "updated webhook"
+		if args.GenerateSigningSecret {
+			msg = "updated webhook (rotated signing secret)"
+		}
+		s.recordAudit(ctx, p, "webhook.update", "webhook", wh.ID, "success", msg)
 	}
-	return map[string]any{"webhook": webhooks.MaskWebhookSecrets(wh)}, nil
+	result := map[string]any{"webhook": webhooks.MaskWebhookSecrets(wh)}
+	if args.GenerateSigningSecret {
+		result["generated_signing_secret"] = wh.SigningSecret
+	}
+	return result, nil
 }
 
 func webhookIDArg(raw json.RawMessage) (string, error) {

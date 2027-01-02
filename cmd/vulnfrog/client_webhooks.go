@@ -17,24 +17,31 @@ import (
 const declarativeWebhookSentinel = "vfdeclmasked-"
 
 type WebhookRequest struct {
-	ID              string                    `json:"id,omitempty"`
-	Name            string                    `json:"name,omitempty"`
-	URL             string                    `json:"url,omitempty"`
-	Enabled         *bool                     `json:"enabled,omitempty"`
-	PayloadFormat   string                    `json:"payload_format,omitempty"`
-	SigningSecret   *string                   `json:"signing_secret,omitempty"`
-	Headers         map[string]string         `json:"headers,omitempty"`
-	MinSeverity     string                    `json:"min_severity,omitempty"`
-	Events          *[]string                 `json:"events,omitempty"`
-	CooldownMinutes *int                      `json:"cooldown_minutes,omitempty"`
-	MaxPerHour      *int                      `json:"max_per_hour,omitempty"`
-	RepeatMode      string                    `json:"repeat_mode,omitempty"`
-	IncludeMCPToken *bool                     `json:"include_mcp_token,omitempty"`
-	PromptTemplate  *string                   `json:"prompt_template,omitempty"`
-	HostTags        *map[string]string        `json:"host_tags,omitempty"`
-	Categories      *[]models.FindingCategory `json:"categories,omitempty"`
-	TimeoutSeconds  *int                      `json:"timeout_seconds,omitempty"`
-	PayloadMode     *string                   `json:"payload_mode,omitempty"`
+	ID                    string                    `json:"id,omitempty"`
+	Name                  string                    `json:"name,omitempty"`
+	URL                   string                    `json:"url,omitempty"`
+	Enabled               *bool                     `json:"enabled,omitempty"`
+	PayloadFormat         string                    `json:"payload_format,omitempty"`
+	SigningSecret         *string                   `json:"signing_secret,omitempty"`
+	GenerateSigningSecret bool                      `json:"generate_signing_secret,omitempty"`
+	BearerToken           *string                   `json:"bearer_token,omitempty"`
+	Headers               map[string]string         `json:"headers,omitempty"`
+	MinSeverity           string                    `json:"min_severity,omitempty"`
+	Events                *[]string                 `json:"events,omitempty"`
+	CooldownMinutes       *int                      `json:"cooldown_minutes,omitempty"`
+	MaxPerHour            *int                      `json:"max_per_hour,omitempty"`
+	RepeatMode            string                    `json:"repeat_mode,omitempty"`
+	IncludeMCPToken       *bool                     `json:"include_mcp_token,omitempty"`
+	PromptTemplate        *string                   `json:"prompt_template,omitempty"`
+	HostTags              *map[string]string        `json:"host_tags,omitempty"`
+	Categories            *[]models.FindingCategory `json:"categories,omitempty"`
+	TimeoutSeconds        *int                      `json:"timeout_seconds,omitempty"`
+	PayloadMode           *string                   `json:"payload_mode,omitempty"`
+}
+
+type WebhookMutationResult struct {
+	Webhook                models.Webhook `json:"webhook"`
+	GeneratedSigningSecret string         `json:"generated_signing_secret,omitempty"`
 }
 
 type WebhookTestResponse struct {
@@ -68,11 +75,32 @@ func (c *hubClient) GetWebhook(ctx context.Context, id string) (models.Webhook, 
 }
 
 func (c *hubClient) CreateWebhook(ctx context.Context, req WebhookRequest) (models.Webhook, error) {
-	return doKeyed[models.Webhook](c, ctx, http.MethodPost, "/api/v1/webhooks", "webhook", req)
+	res, err := c.CreateWebhookWithResult(ctx, req)
+	return res.Webhook, err
 }
 
 func (c *hubClient) UpdateWebhook(ctx context.Context, id string, req WebhookRequest) (models.Webhook, error) {
-	return doKeyed[models.Webhook](c, ctx, http.MethodPut, "/api/v1/webhooks/"+url.PathEscape(id), "webhook", req)
+	res, err := c.UpdateWebhookWithResult(ctx, id, req)
+	return res.Webhook, err
+}
+
+func (c *hubClient) CreateWebhookWithResult(ctx context.Context, req WebhookRequest) (WebhookMutationResult, error) {
+	return c.mutateWebhook(ctx, http.MethodPost, "/api/v1/webhooks", req)
+}
+
+func (c *hubClient) UpdateWebhookWithResult(ctx context.Context, id string, req WebhookRequest) (WebhookMutationResult, error) {
+	return c.mutateWebhook(ctx, http.MethodPut, "/api/v1/webhooks/"+url.PathEscape(id), req)
+}
+
+func (c *hubClient) mutateWebhook(ctx context.Context, method, path string, req WebhookRequest) (WebhookMutationResult, error) {
+	res, err := doSDK[WebhookRequest, WebhookMutationResult](c, ctx, method, path, nil, &req)
+	if err != nil {
+		return WebhookMutationResult{}, err
+	}
+	if !req.GenerateSigningSecret {
+		res.GeneratedSigningSecret = ""
+	}
+	return res, nil
 }
 
 func (c *hubClient) DeleteWebhook(ctx context.Context, id string) error {
